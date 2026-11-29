@@ -124,6 +124,7 @@ kernel void gi_pixel_trace(
 		velocity = 0;
 	float3 light = 0;
 	float movingReactivity = 0;
+	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
@@ -187,7 +188,7 @@ kernel void gi_pixel_trace(
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
-				                        changes.maximum.w > 0 ? &shadowEdit : nullptr);
+				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr);
 			float pdf, weight;
 			float3 direction =
 				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
@@ -216,7 +217,8 @@ kernel void gi_pixel_trace(
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
-	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), 1), xy);
+	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
+	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), half(1 - sourcePowerChange)), xy);
 	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.plant ? 3 : guide.entity ? 1 : 0), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);

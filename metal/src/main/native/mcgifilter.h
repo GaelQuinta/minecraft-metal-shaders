@@ -27,7 +27,7 @@ static bool giFilterBuild(GiPixel *s) {
 	for (int i = 0; i < 2; i++) {
 		f->color[i] = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, rw, @"GI diffuse irradiance history");
 		f->moments[i] = giPixelTexture(s, MTLPixelFormatRG16Float, s->w, s->h, rw, @"GI log luminance moments");
-		f->surface[i] = giPixelTexture(s, MTLPixelFormatR32Uint, s->w, s->h, rw, @"GI previous surface guides");
+		f->surface[i] = giPixelTexture(s, MTLPixelFormatRG32Uint, s->w, s->h, rw, @"GI surface guides and terrain plane");
 		if (!f->color[i] || !f->moments[i] || !f->surface[i]) {
 			giFilterReleaseImages(f);
 			return false;
@@ -50,13 +50,19 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[c setComputePipelineState:f->temporal];
 	[c setBytes:p length:sizeof(*p) atIndex:0];
 	[c setBytes:&reset length:sizeof(reset) atIndex:1];
+	// Projection jitter is real reprojection motion, but it does not move the camera.
+	simd_float2 jitter = p->projection.columns[2].w != 0
+	    ? p->projection.columns[2].xy / p->projection.columns[2].w : (simd_float2){0, 0};
+	simd_float2 jitterMotion = reset ? (simd_float2){0, 0} : .5f * (s->previousComputeJitter - jitter) * p->screen.zw;
+	s->previousComputeJitter = jitter;
+	[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:2];
 	[c setTextures:temporal withRange:NSMakeRange(0, 12)];
 	[c dispatchThreads:grid threadsPerThreadgroup:group];
 	[c setComputePipelineState:f->spatial];
 	// Alternate the final output and the private scratch image. The last pass
 	// restores albedo into the output, keeping the neural input guides immutable.
 	for (uint32_t step = 1; step <= 4; step *= 2) {
-		id<MTLTexture> spatial[] = {step == 1 ? f->color[j] : step == 2 ? s->output : f->scratch, f->color[j], f->moments[j],
+		id<MTLTexture> spatial[] = {step == 1 ? f->color[j] : step == 2 ? s->output : f->scratch, f->surface[j], f->moments[j],
 		                            s->normal, s->depth, s->diffuse, step == 2 ? f->scratch : s->output};
 		[c setBytes:&step length:sizeof(step) atIndex:1];
 		[c setTextures:spatial withRange:NSMakeRange(0, 7)];

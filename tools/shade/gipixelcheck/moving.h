@@ -8,8 +8,9 @@ typedef struct {
 	simd_float4 grid, params, irradiance;
 	MovingTestSource lights[64];
 	simd_uint2 cells[16 * 12 * 16];
+	float powerChange[64];
 } MovingTestFrame;
-_Static_assert(sizeof(MovingTestFrame) == 28736, "dynamic light ring ABI");
+_Static_assert(sizeof(MovingTestFrame) == 28992, "dynamic light ring ABI");
 
 static void movingMask(MovingTestFrame *frame, uint32_t low, uint32_t high) {
 	frame->info.x = __builtin_popcount(low) + __builtin_popcount(high);

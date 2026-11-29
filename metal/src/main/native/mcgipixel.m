@@ -93,6 +93,7 @@ typedef struct {
 	simd_int4 sceneOrigin;
 	GiChanges edits;
 	int editFrames;
+	simd_float2 previousComputeJitter;
 } GiPixel;
 #import "mcgipixelmeadow.h"
 // Published after opaque lighting and valid for this world frame. The command buffer
@@ -736,6 +737,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	traceParams.conductor.yzw = __builtin_convertvector(g->relayedSun.xyz, simd_float3);
 	id<MTLBuffer> moving = p->moving.w > 0 ? mc_dl_frame_buffer() : nil;
 	if (!moving) traceParams.moving.w = 0;
+	if (p->settings.z > .5 && !s->denoiser) traceParams.settings.z = 2;
 	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;

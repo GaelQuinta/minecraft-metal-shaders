@@ -63,7 +63,7 @@ struct ShadeDynLight {
 	               // (0 or 1 per voxel, shade_dl_vis), w temporal reactivity for path-traced lighting
 };
 
-// Byte layout = mcopt.metal.shade.light.DynLights (Java packer). 28736 bytes.
+// Byte layout = mcopt.metal.shade.light.DynLights (Java packer). 28992 bytes.
 struct ShadeDynLights {
 	uint4 info;      //    0  x light count, y lights with a visibility volume, z frame, w 0
 	float4 grid;     //   16  xyz camera-relative min corner of the light grid, w 1 / cell size (blocks)
@@ -71,6 +71,7 @@ struct ShadeDynLights {
 	float4 irr;      //   48  xyz camera-relative min corner of the irradiance volume (textures 24/25), w 1 when it was computed
 	ShadeDynLight lights[SHADE_DL_MAX];                              // 64
 	uint2 cells[SHADE_DL_GRID_X * SHADE_DL_GRID_Y * SHADE_DL_GRID_Z]; // 4160: per cell the lights that can reach into it
+	float powerChange[SHADE_DL_MAX]; // 28736: source intensity/colour change without motion
 };
 
 // The block-light response the terrain uses for placed lights (shadeLit2's F(b), normalized to 1 at b = 1).

@@ -1,6 +1,6 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Two textured, differently lit surfaces share an image edge. Verify that both
-// temporal reprojection and both spatial passes respect the original geometry.
+// temporal reprojection and the spatial passes respect the original geometry.
 static void filterUpload(Enc *e, id<MTLTexture> t, const void *data, size_t bpp) {
 	size_t width=t.width, height=t.height, pitch=(width*bpp+255)&~(size_t)255;
 	id<MTLBuffer> staging=[e->ctx->device newBufferWithLength:pitch*height options:MTLResourceStorageModeShared];
@@ -151,6 +151,32 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 			free(temporal); free(filtered);
 		}
 	}
+	// Give both walls identical raw rays and identical movement reactivity. Only
+	// the left wall sees a source power drop. Its history must respond immediately;
+	// the neighboring unchanged light should retain its accumulated samples.
+	for (int frame = 0; frame <= 40; frame++) {
+		for (int i = 0; i < count; i++) {
+			bool powerDrop = frame == 40 && i % w < w / 2;
+			albedo[4*i + 3] = powerDrop ? .5 : 1;
+			reactive[i] = frame == 40 ? 38 : 0;
+			for (int c = 0; c < 3; c++) rgba[4*i + c] = frame == 40 ? .125 : 1;
+			rgba[4*i + 3] = 1;
+		}
+		filterUpload(e, s->raw, rgba, 8);
+		filterUpload(e, s->diffuse, albedo, 8);
+		filterUpload(e, s->reactive, reactive, 1);
+		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "receiver-local source power");
+	}
+	float *powerHistory = pixels(e, s->filter.color[s->filter.read]);
+	int fading = 4 * ((h / 2) * w + w / 4);
+	int steady = 4 * ((h / 2) * w + 3 * w / 4);
+	check(powerHistory[fading + 3] == 1 && fabsf(powerHistory[fading] - .125f) < .001f,
+	      "nearby source fading receives the new raw radiance");
+	check(powerHistory[steady + 3] > 32 && powerHistory[steady] > .95f,
+	      "unchanged source retains its accumulated light");
+	printf("COMPUTE-POWER fading_history=%.2f steady_history=%.2f\n",
+	       powerHistory[fading + 3], powerHistory[steady + 3]);
+	free(powerHistory);
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }

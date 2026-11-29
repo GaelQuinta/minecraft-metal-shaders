@@ -28,7 +28,7 @@ static float3 giFilterPosition(uint2 xy, float z, constant GiPixelParams &p) {
 	return giUnproject(src, z, p);
 }
 kernel void gi_filter_temporal(
-    constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]],
+    constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]],
     texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
     texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
     texture2d<half, access::read> motion [[texture(4)]], texture2d<half, access::read> reactive [[texture(5)]],
@@ -47,14 +47,19 @@ kernel void gi_filter_temporal(
 	}
 	float4 n = float4(normals.read(xy));
 	float z = depths.read(xy).x;
-	float3 estimate = sample.rgb / max(float3(albedo.read(xy).rgb), .01);
+	float4 material = float4(albedo.read(xy));
+	float3 estimate = sample.rgb / max(material.rgb, .01);
+	float3 historyColor = 0;
+	float historySecond = 0;
 	float luminance = dot(estimate, float3(.2126, .7152, .0722));
 	float second = luminance * luminance;
 	float count = 1;
-	float2 q = float2(xy) + float2(motion.read(xy).xy);
+	float3 position = giFilterPosition(xy, z, p);
+	float2 velocity = float2(motion.read(xy).xy);
+	float2 q = float2(xy) + velocity;
 	float reactivity = float(reactive.read(xy).x);
 	if (!reset && reactivity < .999 && all(q > -1) && all(q < float2(size))) {
-		float3 pos = giFilterPosition(xy, z, p);
+		float3 pos = position;
 		if (n.w == 1 && p.movers.y) pos -= giEntityTranslation(pos, p);
 		float4 old = p.prevViewProj * float4(pos, 1);
 		float2 f = fract(q);
@@ -73,11 +78,45 @@ kernel void gi_filter_temporal(
 			total += w;
 		}
 		if (total > .01) {
-			count = min(1 + previous.w, mix(32., 2., reactivity));
-			estimate = mix(previous.rgb / total, estimate, 1 / count);
-			second = mix(previousSecond / total, second, 1 / count);
+			// Let stationary receivers integrate longer. A source fading nearby needs
+			// fresh rays sooner than an equally bright source moving with the camera.
+			float2 displacement = abs(velocity - jitterMotion);
+			float historyLimit = mix(80., 32., smoothstep(.03, .5, max(displacement.x, displacement.y)));
+			float powerChange = saturate(1 - material.a);
+			float powerLimit = 1. / clamp(2. * sqrt(powerChange), 1. / 80., 1.);
+			count = min(1 + previous.w, min(mix(historyLimit, 2., reactivity), powerLimit));
+			historyColor = previous.rgb / total;
+			historySecond = previousSecond / total;
 		}
 	}
+	// During the first eight samples, seed the estimate and its variance with
+	// fresh rays from the same physical surface. Albedo stays at raster resolution.
+	if (count <= 8.) {
+		float3 sum = 4 * estimate;
+		float sumSecond = 4 * second;
+		float weight = 4;
+		for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+			if (!(x || y)) continue;
+			int2 tap = int2(xy) + int2(x, y);
+			if (any(tap < 0) || any(tap >= int2(size))) continue;
+			uint2 uv = uint2(tap);
+			float4 neighbor = float4(raw.read(uv));
+			float4 normal = float4(normals.read(uv));
+			if (neighbor.a < .5 || normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - position;
+			float plane = max(abs(dot(delta, normal.xyz)), abs(dot(delta, n.xyz)));
+			float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
+			float3 irradiance = neighbor.rgb / max(float3(albedo.read(uv).rgb), .01);
+			float luma = dot(irradiance, float3(.2126, .7152, .0722));
+			sum += w * irradiance;
+			sumSecond += w * luma * luma;
+			weight += w;
+		}
+		estimate = sum / weight;
+		second = sumSecond / weight;
+	}
+	estimate = mix(historyColor, estimate, 1 / count);
+	second = mix(historySecond, second, 1 / count);
 	color.write(half4(half3(min(estimate, 60000.)), half(count)), xy);
 	// The linear second moment measures intermittent bright paths. Its logarithmic
 	// storage fits the full half-float radiance range without squaring into infinity.
@@ -85,24 +124,31 @@ kernel void gi_filter_temporal(
 	float error = sqrt(max(second - mean*mean, 0.) / max(1., count-1));
 	float sigma = count < 4 ? 64. : .035 + 8. * log2(1 + 16*error/(1 + 16*mean));
 	moments.write(half4(half(log2(1 + 256*second)), half(sigma), 0, 0), xy);
-	surface.write(uint4(giFilterSurface(n, z)), xy);
+	surface.write(uint4(giFilterSurface(n, z), as_type<uint>(dot(n.xyz, position)), 0, 0), xy);
 }
 kernel void gi_filter_spatial(
     constant GiPixelParams &p [[buffer(0)]], constant uint &step [[buffer(1)]],
-    texture2d<half, access::read> input [[texture(0)]], texture2d<half, access::read> history [[texture(1)]],
+    texture2d<half, access::read> input [[texture(0)]], texture2d<uint, access::read> guides [[texture(1)]],
     texture2d<half, access::read> moments [[texture(2)]], texture2d<half, access::read> normals [[texture(3)]],
     texture2d<float, access::read> depths [[texture(4)]], texture2d<half, access::read> albedo [[texture(5)]],
     texture2d<half, access::write> result [[texture(6)]], uint2 xy [[thread_position_in_grid]]) {
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
 	float4 center = float4(input.read(xy));
-	float count = float(history.read(xy).a);
-	if (count < .5) {
+	if (center.a < .5) {
 		result.write(half4(0), xy);
 		return;
 	}
-	float4 n = float4(normals.read(xy));
-	float3 pos = giFilterPosition(xy, depths.read(xy).x, p);
+	uint2 packed = guides.read(xy).xy;
+	// Near and distant block faces have axis-aligned normals. Their plane
+	// separation is the difference of their cached world-space coordinates.
+	bool terrain = (packed.x & (1u << 30)) == 0;
+	float4 n = 0;
+	float3 pos = 0;
+	if (!terrain) {
+		n = float4(normals.read(xy));
+		pos = giFilterPosition(xy, depths.read(xy).x, p);
+	}
 	float sigma = step == 1 ? float(moments.read(xy).y) : center.a - 1;
 	float logCenter = giFilterLogLight(center.rgb);
 	float3 radiance = center.rgb;
@@ -112,11 +158,18 @@ kernel void gi_filter_spatial(
 		if (any(tap < 0) || any(tap >= int2(size))) continue;
 		uint2 uv = uint2(tap);
 		float4 other = float4(input.read(uv));
-		float4 normal = float4(normals.read(uv));
-		if (other.a < .5 || normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
-		float3 neighbor = giFilterPosition(uv, depths.read(uv).x, p);
-		float3 offset = neighbor - pos;
-		float plane = max(abs(dot(offset, n.xyz)), abs(dot(offset, normal.xyz)));
+		if (other.a < .5) continue;
+		float plane;
+		if (terrain) {
+			uint2 g = guides.read(uv).xy;
+			if ((g.x >> 16) != (packed.x >> 16)) continue;
+			plane = abs(as_type<float>(g.y) - as_type<float>(packed.y));
+		} else {
+			float4 normal = float4(normals.read(uv));
+			if (normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - pos;
+			plane = max(abs(dot(delta, n.xyz)), abs(dot(delta, normal.xyz)));
+		}
 		if (plane >= .06) continue;
 		float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
 		// Use the same conductance in both directions. A dark pixel with no

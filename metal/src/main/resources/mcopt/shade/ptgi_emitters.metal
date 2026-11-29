@@ -323,7 +323,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
                              thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0,
-                             thread GiShadowEdit *edit = nullptr) {
+                             thread GiShadowEdit *edit = nullptr, thread float *powerChange = nullptr) {
 	const float3 luminance = float3(.2126, .7152, .0722);
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5) {
@@ -378,6 +378,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			float weight = dot(value, float3(.2126, .7152, .0722));
 			if (weight <= 0) continue;
 			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
+			if (powerChange) *powerChange = max(*powerChange, moving.powerChange[index] * saturate(weight * 12.0));
 			if (exact) {
 				result += value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow,edit);
 			} else {
