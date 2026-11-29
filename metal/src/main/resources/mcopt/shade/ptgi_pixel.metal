@@ -46,6 +46,25 @@ static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float
 struct GiLight {
 	float4 position, power, distribution, areaDistribution;
 };
+struct GiLightBin {float cdf,probability;uint first,count;};
+struct GiLightReference {uint index;float cdf;};
+struct GiLightSampler {
+	device const GiLight *lights;
+	device const GiLightBin *bins;
+	device const GiLightReference *references;
+	uint4 counts; // emitters, occupied bins, tiles per axis
+};
+static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
+	uint side=sampler.counts.z;
+	uint3 tile=uint3(clamp(int3(floor(p*0.125)),int3(0),int3(side-1)));
+	return sampler.bins+giIndex(tile,side)*sampler.counts.y;
+}
+// A light must have the same discrete probability when reached by a BSDF ray as
+// when chosen by next-event estimation from the previous vertex.
+static float giEmitterProbability(float3 p,GiLight l,thread const GiLightSampler &sampler) {
+	if (!sampler.counts.y) return l.areaDistribution.y;
+	return giReceiverBins(p,sampler)[uint(l.areaDistribution.w)].probability*l.areaDistribution.z;
+}
 struct GiPixelParams {
 	float4x4 invViewProj, prevViewProj, view, projection;
 	float4 grid, lightDir, sun, sky;
@@ -106,17 +125,19 @@ static float3 giFaceNormal(uint face) {
 }
 // Conditional face selection skips back-facing/covered faces. The same PDF is used
 // when a cosine-sampled path hits an emitter, including on its terminal segment.
-static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, float3 normal) {
+static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, float3 normal,float selection) {
 	uint visible = giVisibleFaces(l, p), axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	uint face = axis * 2 + (normal[axis] > 0 ? 1u : 0u);
 	float cosine = dot(normal, -direction);
 	if (!(visible & (1u << face)) || cosine <= 0)
 		return 0;
-	return l.areaDistribution.y * distance * distance / (float(popcount(visible)) * cosine);
+	return selection * distance * distance / (float(popcount(visible)) * cosine);
 }
 // A binary search by cell index avoids a per-hit loop over all emitters.
 static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
-                            device const GiLight *lights, uint count) {
+                            thread const GiLightSampler &sampler) {
+	device const GiLight *lights=sampler.lights;
+	uint count=sampler.counts.x;
 	uint lo = 0, hi = count;
 	while (lo < hi) {
 		uint mid = (lo + hi) / 2;
@@ -128,7 +149,7 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 	if (lo >= count || uint(lights[lo].distribution.z) != cell || lights[lo].distribution.w == 0)
 		return 0;
 	GiLight l = lights[lo];
-	float pdf = giAreaPdf(l, origin, direction, distance, normal);
+	float pdf = giAreaPdf(l, origin, direction, distance, normal,giEmitterProbability(origin,l,sampler));
 	if (pdf <= 0)
 		return 0;
 #if defined(GI_AREA_NEE_ONLY)
@@ -141,22 +162,36 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 }
 // One next-event sample per vertex plus the existing cosine continuation. Points
 // remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
-static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, device const GiLight *lights, uint count,
+static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler,
                            bool area, thread uint &rng,
                            intersection_function_table<triangle_data, instancing> alpha) {
-	if (count == 0)
-		return 0;
-	float u = giRandom(rng);
-	uint lo = 0, hi = count - 1;
-	while (lo < hi) {
-		uint mid = (lo + hi) / 2;
-		float cdf = area ? lights[mid].areaDistribution.x : lights[mid].distribution.x;
-		if (cdf < u)
-			lo = mid + 1;
-		else
-			hi = mid;
+	uint count=sampler.counts.x;
+	if(!count)return 0;
+	device const GiLight *lights=sampler.lights;
+	float u=giRandom(rng);
+	uint lo=0;
+	GiLight l;
+	float selection;
+	if (sampler.counts.y) {
+		device const GiLightBin *bins=giReceiverBins(p,sampler);
+		uint hi=sampler.counts.y-1;
+		while(lo<hi){uint mid=(lo+hi)/2;if(bins[mid].cdf<u)lo=mid+1;else hi=mid;}
+		GiLightBin bin=bins[lo];
+		u=giRandom(rng);
+		lo=bin.first;hi=lo+bin.count-1;
+		while(lo<hi){uint mid=(lo+hi)/2;if(sampler.references[mid].cdf<u)lo=mid+1;else hi=mid;}
+		l=lights[sampler.references[lo].index];
+		selection=bin.probability*l.areaDistribution.z;
+	} else {
+		uint hi=count-1;
+		while(lo<hi) {
+			uint mid=(lo+hi)/2;
+			float cdf=area?lights[mid].areaDistribution.x:lights[mid].distribution.x;
+			if(cdf<u)lo=mid+1;else hi=mid;
+		}
+		l=lights[lo];
+		selection=area?l.areaDistribution.y:l.distribution.y;
 	}
-	GiLight l = lights[lo];
 	float3 pos = l.position.xyz, normal = 0;
 	uint visible = 0;
 	bool surface = area && l.distribution.w > 0;
@@ -202,7 +237,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, device cons
 		float cosLight = dot(normal, -direction);
 		if (cosLight <= 0)
 			return 0;
-		pdf = l.areaDistribution.y * d2 / (float(popcount(visible)) * cosLight);
+		pdf = selection * d2 / (float(popcount(visible)) * cosLight);
 #ifndef GI_AREA_NEE_ONLY
 		weight = giMis(pdf, cosine / GI_PI);
 #endif
@@ -215,11 +250,10 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, device cons
 		return 0;
 	if (surface)
 		return l.power.rgb * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
-	float pmf = area ? l.areaDistribution.y : l.distribution.y;
-	return l.power.rgb * (cosine / (max(d2, .25) * max(pmf, 1e-8)));
+	return l.power.rgb * (cosine / (max(d2, .25) * max(selection, 1e-12)));
 }
 static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const float4 *vertices,
-                              device const GiCell *cells, device const GiLight *lights, uint lightCount,
+                              device const GiCell *cells, thread const GiLightSampler &sampler,
                               constant GiPixelParams &p, device const GiGeometry *geometry, float bsdfPdf,
                               thread uint &rng, intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels) {
@@ -262,7 +296,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		}
 		if (p.settings.w > 1.5 && cells[cellIndex].albedo.w == 1 && any(cells[cellIndex].emission.rgb > 0))
 			result += throughput *
-			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, lights, lightCount) *
+			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler) *
 			          (bounce > 0 ? p.settings.x : 1.0);
 		if (bounce == bounces)
 			break;
@@ -280,7 +314,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			result += throughput * p.sun.rgb * cosine * p.settings.x;
 		if (p.settings.w > .5)
 			result += throughput *
-			          giLocalLight(origin, normal, scene, lights, lightCount, p.settings.w > 1.5, rng, alpha) *
+			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, alpha) *
 			          p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
@@ -297,10 +331,11 @@ kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const float4 *vertices [[buffer(1)]],
     device const GiCell *cells [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
     device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]],
-    constant uint &lightCount [[buffer(6)]], constant GiChanges &changes [[buffer(7)]],
+    constant uint4 &lightCounts [[buffer(6)]], constant GiChanges &changes [[buffer(7)]],
     device const GiGeometry *geometry [[buffer(8)]],
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
+    device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
     texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> normalDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
     texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
@@ -340,15 +375,16 @@ kernel void gi_pixel_trace(
 		velocity = 0;
 	float3 light = 0;
 	if (valid) {
+		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;
 		for (uint i = 0; i < samples; i++) {
 			if (p.settings.w > .5)
-				light += giLocalLight(origin, n, scene, lights, lightCount, p.settings.w > 1.5, rng, alpha);
+				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, alpha);
 			float3 direction =
 			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
-			light += giPixelIncoming(origin, direction, scene, vertices, cells, lights, lightCount, p, geometry,
+			light += giPixelIncoming(origin, direction, scene, vertices, cells, sampler, p, geometry,
 			                         max(dot(n, direction), 0.0) / GI_PI, rng, alpha, details, texels);
 		}
 		light *= mat.rgb / float(samples);

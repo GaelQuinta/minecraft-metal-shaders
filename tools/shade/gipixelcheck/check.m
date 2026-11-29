@@ -179,6 +179,76 @@ static void doorway(GiCell *cells, int n, BOOL open) {
 				}
 			}
 }
+// Numerical reference for a single visible emitter. The other 128 equal-power point
+// sources are physically behind the wall but remain eligible for sampling.
+static double expectedEmitter(simd_float3 receiver, bool surface) {
+	simd_float3 center={10.5f,9.5f,10.5f};
+	if(!surface){
+		simd_float3 delta=center-receiver;
+		double d2=simd_length_squared(delta);
+		return .8*2.4*fmax(delta.z,0)/(d2*sqrt(d2));
+	}
+	double sum=0;
+	const int steps=12;
+	for(int axis=0;axis<3;axis++)for(int sign=-1;sign<=1;sign+=2) {
+		simd_float3 faceCenter=center;faceCenter[axis]+=.5f*sign;
+		if((receiver[axis]-faceCenter[axis])*sign<=0)continue;
+		for(int v=0;v<steps;v++)for(int u=0;u<steps;u++) {
+			simd_float3 q=faceCenter;
+			q[(axis+1)%3]+=(u+.5f)/steps-.5f;
+			q[(axis+2)%3]+=(v+.5f)/steps-.5f;
+			simd_float3 delta=q-receiver;double d2=simd_length_squared(delta);
+			sum+=fmax(delta.z,0)*fmax(-delta[axis]*sign,0)/(d2*d2);
+		}
+	}
+	return .8*2.4*1.5*sum/(steps*steps);
+}
+static void manyLights(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene,id<MTLTexture> depth,
+	GiPixelParams p,GiCell *cells,GiParams *gp,float z,bool surface) {
+	int n=gp->info[0];
+	memset(cells,0,n*n*n*sizeof(*cells));
+	for(int y=0;y<n;y++)for(int x=0;x<n;x++)cells[giIndex(x,y,6,n)].albedo[3]=1;
+	for(int y=21;y<29;y++)for(int x=21;x<29;x++)for(int dz=0;dz<2;dz++)
+		cells[giIndex(x,y,2+dz,n)].emission[0]=2.4f;
+	GiCell *nearLight=cells+giIndex(10,9,10,n);
+	nearLight->emission[0]=2.4f;
+	nearLight->albedo[3]=surface?1:0;
+	publish(g,cells,gp);
+	uint32_t binCount=g->current.binCount;
+	check(binCount>1&&g->current.lightCount==129,"many-light fixture spatial table");
+	p.sun=p.sky=(simd_float4){0};
+	p.control=(simd_uint4){1,1,0,1};
+	p.settings=(simd_float4){0,1,0,2};
+	float *expected=calloc(s->w*s->h,sizeof(float));
+	for(int y=s->h/3;y<s->h*2/3;y++)for(int x=s->w/4;x<s->w*3/4;x++) {
+		int rx=(x+.5f)*p.screen.x/s->w,ry=(y+.5f)*p.screen.y/s->h;
+		simd_float4 h=simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,(ry+.5f)/p.screen.y*2-1,z,1});
+		simd_float3 q=h.xyz/h.w-p.grid.xyz;q.z+=.003f;
+		expected[x+y*s->w]=expectedEmitter(q,surface);
+	}
+	double error[2]={0};
+	for(int spatial=0;spatial<=1;spatial++){
+		g->current.binCount=spatial?binCount:0;
+		double measured=0,reference=0;uint32_t count=0;
+		for(int frame=0;frame<64;frame++) {
+			p.control.z=frame+1024;
+			check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"many-light trace");
+			float *sample=pixels(enc,s->raw);
+			for(int y=s->h/3;y<s->h*2/3;y++)for(int x=s->w/4;x<s->w*3/4;x++){
+				int i=x+y*s->w;
+				double value=sample[4*i],delta=value-expected[i];
+				measured+=value;reference+=expected[i];error[spatial]+=delta*delta;count++;
+			}
+			free(sample);
+		}
+		error[spatial]/=count;
+		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n",
+			surface?"area":"point",spatial?"spatial":"global",measured/count,reference/count,error[spatial]);
+		check(fabs(measured/reference-1)<.06,"selection preserves analytic emitted energy within 6 percent");
+	}
+	free(expected);
+	check(error[1]<error[0]*.75,"spatial selection reduces the one-sample error by at least 25 percent");
+}
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -449,6 +519,8 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "foliage composite");
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
+		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,false);
+		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,true);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);

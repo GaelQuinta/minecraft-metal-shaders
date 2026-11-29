@@ -17,6 +17,11 @@ typedef struct {
 typedef struct {
 	simd_float4 position, power, distribution, areaDistribution;
 } GiLight;
+// Conditional sampling: choose a light bin from the receiver's eight-block tile,
+// then an emitter by its flux within that bin. CPU and Metal layouts match.
+typedef struct { float cdf, probability; uint32_t first, count; } GiLightBin;
+typedef struct { uint32_t index; float cdf; } GiLightReference;
+_Static_assert(sizeof(GiLightBin)==16 && sizeof(GiLightReference)==8,"GI light lookup ABI");
 typedef struct {
 	simd_float4 minimum, maximum;
 } GiBox;
@@ -44,10 +49,10 @@ typedef struct {
 } GiChanges;
 typedef struct {
 	id<MTLAccelerationStructure> scene;
-	id<MTLBuffer> vertices, cells, lights, instances, details, texels;
+	id<MTLBuffer> vertices, cells, lights, lightBins, lightReferences, instances, details, texels;
 	NSArray *leaves;
 	GiParams params;
-	uint32_t lightCount, areaLightCount;
+	uint32_t lightCount, areaLightCount, binCount;
 	uint64_t serial;
 	GiChanges changes;
 } GiScene;

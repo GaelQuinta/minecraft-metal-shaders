@@ -347,7 +347,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
 	[c setBuffer:g->lights offset:0 atIndex:4];
 	[c setBuffer:gpu offset:0 atIndex:5];
-	[c setBytes:&g->lightCount length:4 atIndex:6];
+	simd_uint4 lightCounts = { g->lightCount, (p->settings.w>1.5 || !g->areaLightCount) ? g->binCount : 0, g->params.info[0]/8, 0 };
+	[c setBytes:&lightCounts length:sizeof(lightCounts) atIndex:6];
+	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
+	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
 	id<MTLTexture> tex[] = {s->material,  s->normalDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive};

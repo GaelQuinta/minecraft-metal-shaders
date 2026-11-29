@@ -10,6 +10,8 @@ static void giSceneRelease(GiScene *s) {
 	[s->vertices release];
 	[s->cells release];
 	[s->lights release];
+	[s->lightBins release];
+	[s->lightReferences release];
 	[s->instances release];
 	[s->leaves release];
 	[s->details release];
@@ -88,6 +90,82 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, in
 	return buffer;
 }
 
+// Build this table off the render thread as part of the immutable scene. Each eight-block
+// receiver tile has a distribution over occupied emitter bins. At 64^3 blocks even the
+// worst case (512 receiver tiles × 512 occupied emitter bins) takes only 4 MiB.
+typedef struct {
+	double flux, prefix;
+	simd_double3 fluxPosition;
+	uint32_t count, column, first, cursor;
+} GiEmitterBin;
+static uint32_t giEmitterTile(const GiLight *light, uint32_t tiles) {
+	simd_uint3 pos = simd_make_uint3((uint32_t)light->position.x, (uint32_t)light->position.y, (uint32_t)light->position.z) / 8;
+	return pos.x + tiles * (pos.y + tiles * pos.z);
+}
+static void giBuildLightBins(id<MTLDevice> device, GiScene *scene) {
+	if (scene->lightCount < 8) return;
+	uint32_t tiles = scene->params.info[0] / 8;
+	uint32_t volume = tiles * tiles * tiles, columns = 0;
+	GiEmitterBin bins[512] = {0};
+	GiLight *lights = scene->lights.contents;
+	for (uint32_t i=0;i<scene->lightCount;i++) {
+		GiEmitterBin *bin = &bins[giEmitterTile(lights+i,tiles)];
+		uint32_t previous=bin->count++;
+		if (!previous) bin->column=columns++;
+		double flux=lights[i].areaDistribution.y;
+		bin->flux+=flux;
+		bin->fluxPosition+=simd_make_double3(lights[i].position.x,lights[i].position.y,lights[i].position.z)*flux;
+	}
+	if (columns < 2) return;
+	id<MTLBuffer> selections=[device newBufferWithLength:volume*columns*sizeof(GiLightBin) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> members=[device newBufferWithLength:scene->lightCount*sizeof(GiLightReference) options:MTLResourceStorageModeShared];
+	if (!selections||!members) { [selections release]; [members release]; return; } // The global flux distribution is always valid.
+	GiLightReference *refs=members.contents;
+	uint32_t first=0;
+	uint32_t occupied[512];
+	for(uint32_t i=0;i<volume;i++){
+		if(!bins[i].count)continue;
+		bins[i].first=first;
+		first+=bins[i].count;
+		occupied[bins[i].column]=i;
+	}
+	for (uint32_t i=0;i<scene->lightCount;i++) {
+		GiEmitterBin *bin=&bins[giEmitterTile(lights+i,tiles)];
+		double conditional=lights[i].areaDistribution.y/bin->flux;
+		lights[i].areaDistribution.z=conditional;
+		lights[i].areaDistribution.w=bin->column;
+		bin->prefix+=conditional;
+		uint32_t destination=bin->first+bin->cursor++;
+		refs[destination]=(GiLightReference){i,bin->cursor==bin->count?1.0:bin->prefix};
+	}
+	for (uint32_t col=0;col<columns;col++){
+		GiEmitterBin *bin=&bins[occupied[col]];
+		bin->fluxPosition/=bin->flux;
+	}
+	for(uint32_t t=0;t<volume;t++){
+		simd_double3 center=8.0*simd_make_double3(t%tiles,(t/tiles)%tiles,t/(tiles*tiles))+4;
+		GiLightBin *row=(GiLightBin*)selections.contents+t*columns;
+		double total=0;
+		for(uint32_t col=0;col<columns;col++){
+			GiEmitterBin *bin=&bins[occupied[col]];
+			simd_double3 delta=center-bin->fluxPosition;
+			double weight=bin->flux/(16.0+simd_dot(delta,delta));
+			row[col]=(GiLightBin){0,(float)weight,bin->first,bin->count};
+			total+=weight;
+		}
+		double cdf=0;
+		for(uint32_t col=0;col<columns;col++){
+			// A small global proposal keeps even distant, very bright visible paths well represented.
+			double probability=.95 * row[col].probability/total + .05*bins[occupied[col]].flux;
+			row[col].probability=probability;
+			cdf+=probability;
+			row[col].cdf=col+1==columns?1.0:cdf;
+		}
+	}
+	scene->binCount=columns;
+	scene->lightBins=selections;
+	scene->lightReferences=members;
+}
 GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	if (!ctx->device.supportsRaytracing || ![ctx->device supportsFamily:MTLGPUFamilyApple9]) {
 		snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
@@ -547,6 +625,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			[job release];
 			return 0;
 		}
+		giBuildLightBins(d,&next);
 		job.label = @"GI publish cached sections";
 		id<MTLAccelerationStructureCommandEncoder> b = [job accelerationStructureCommandEncoder];
 		[b buildAccelerationStructure:next.scene descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
@@ -555,12 +634,12 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		s->job = job;
 		s->triangles = vertexCount / 3;
 		s->bytes = next.details.length + next.texels.length + next.cells.length + next.vertices.length +
-		           next.lights.length + next.instances.length + next.scene.size + scratch.length;
+		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
 			s->bytes += 4096 * sizeof(GiCell) + c->boxCount * sizeof(GiBox) + c->vertices.length + c->scene.size;
 		}
-		s->bytes += s->current.cells.length + s->current.vertices.length + s->current.lights.length +
+		s->bytes += s->current.cells.length + s->current.vertices.length + s->current.lights.length + s->current.lightBins.length + s->current.lightReferences.length +
 		            s->current.instances.length + s->current.scene.size;
 		[job commit];
 		[descriptors release];
@@ -612,7 +691,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	work->texels = [s->texels retain];
 	GiParams copy = *params;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
-	double oldBytes = s->current.cells.length + s->current.vertices.length + s->current.lights.length +
+	double oldBytes = s->current.cells.length + s->current.vertices.length + s->current.lights.length + s->current.lightBins.length + s->current.lightReferences.length +
 	                  s->current.instances.length + s->current.scene.size;
 	atomic_store(&s->preparing, 1);
 	dispatch_async(s->prepareQueue, ^{
