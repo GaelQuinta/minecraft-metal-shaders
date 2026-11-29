@@ -7,7 +7,7 @@ static void giChunksPoll(GiState *s);
 static void giChunksCollect(GiState *s);
 static void giSceneRelease(GiScene *s) {
 	[s->scene release];
-	[s->vertices release];
+	[s->faces release];
 	[s->cells release];
 	[s->lights release];
 	[s->lightBins release];
@@ -283,10 +283,10 @@ int mc_gi_details(GiState *s, const GiDetail *details, int count, const uint32_t
 typedef struct GiChunk {
 	atomic_int refs;
 	int x, y, z, boxCount;
-	uint32_t opaqueVertices;
+	uint32_t opaqueFaces, faceCount;
 	GiCell *cells;
 	GiBox *boxes;
-	id<MTLBuffer> vertices;
+	uint16_t *faces;
 	id<MTLAccelerationStructure> scene;
 	id<MTLCommandBuffer> job;
 	struct GiChunk *next;
@@ -296,7 +296,7 @@ static void giChunkFree(GiChunk *c) {
 		return;
 	free(c->cells);
 	free(c->boxes);
-	[c->vertices release];
+	free(c->faces);
 	[c->scene release];
 	[c->job release];
 	free(c);
@@ -332,6 +332,7 @@ void mc_gi_chunks_trim(GiState *s, int x, int y, int z, int side) {
 }
 typedef struct {
 	simd_float4 *data;
+	uint16_t *faces;
 	size_t count, capacity;
 } GiVertices;
 static BOOL giFace(GiVertices *v, simd_float3 min, simd_float3 max, int axis, int sign, int cell) {
@@ -341,8 +342,14 @@ static BOOL giFace(GiVertices *v, simd_float3 min, simd_float3 max, int axis, in
 		if (!next)
 			return NO;
 		v->data = next;
+		void *faces = realloc(v->faces, ((cap + 5) / 6) * sizeof(*v->faces));
+		if (!faces)
+			return NO;
+		v->faces = faces;
 		v->capacity = cap;
 	}
+	// Both triangles represent the same axis-aligned block face. Preserve its exact material normal.
+	v->faces[v->count / 6] = (uint16_t)(cell | ((2 * axis + (sign > 0)) << 12));
 	int u = (axis + 1) % 3, w = (axis + 2) % 3;
 	simd_float4 q[4];
 	for (int k = 0; k < 4; k++) {
@@ -419,7 +426,7 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 						break;
 				}
 		}
-		c->opaqueVertices = (uint32_t)v.count;
+		c->opaqueFaces = (uint32_t)(v.count / 6);
 		// Leaves are a separate non-opaque geometry. Solid triangles retain the hardware
 		// fast path; only cutout triangles invoke an intersection function.
 		for (int i = 0; i < 4096 && ok; i++)
@@ -440,6 +447,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 							break;
 					}
 			}
+		c->faces = v.faces;
+		c->faceCount = (uint32_t)(v.count / 6);
 		if (!ok) {
 			free(v.data);
 			giChunkFree(c);
@@ -447,26 +456,26 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		}
 		if (v.count) {
 			id<MTLDevice> d = s->ctx->device;
-			c->vertices = [d newBufferWithBytes:v.data
-			                             length:v.count * sizeof(*v.data)
-			                            options:MTLResourceStorageModeShared];
-			if (!c->vertices) {
+			id<MTLBuffer> vertices = [[d newBufferWithBytes:v.data
+			                                         length:v.count * sizeof(*v.data)
+			                                        options:MTLResourceStorageModeShared] autorelease];
+			if (!vertices) {
 				free(v.data);
 				giChunkFree(c);
 				return 0;
 			}
 			MTLAccelerationStructureTriangleGeometryDescriptor *g =
 			    [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-			g.vertexBuffer = c->vertices;
+			g.vertexBuffer = vertices;
 			g.vertexStride = 16;
 			g.vertexFormat = MTLAttributeFormatFloat3;
-			g.triangleCount = c->opaqueVertices / 3;
+			g.triangleCount = c->opaqueFaces * 2;
 			g.opaque = YES;
 			NSMutableArray *geometries = [NSMutableArray array];
 			if (g.triangleCount)
 				[geometries addObject:g];
 			id<MTLBuffer> cutout = nil;
-			size_t cutCount = (v.count - c->opaqueVertices) / 3;
+			size_t cutCount = (v.count - (c->opaqueFaces * 6)) / 3;
 			if (cutCount) {
 				cutout = [d newBufferWithLength:cutCount * sizeof(GiCutout) options:MTLResourceStorageModeShared];
 				if (!cutout) {
@@ -477,7 +486,7 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 				GiCutout *data = cutout.contents;
 				const GiDetail *detail = s->details.contents;
 				for (size_t t = 0; t < cutCount; t++) {
-					simd_float4 *a = v.data + c->opaqueVertices + t * 3;
+					simd_float4 *a = v.data + (c->opaqueFaces * 6) + t * 3;
 					int cell = a[0].w;
 					simd_float3 normal = simd_cross(a[1].xyz - a[0].xyz, a[2].xyz - a[0].xyz);
 					int axis = fabsf(normal.x) > .5   ? 0
@@ -502,8 +511,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 				}
 				MTLAccelerationStructureTriangleGeometryDescriptor *a =
 				    [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-				a.vertexBuffer = c->vertices;
-				a.vertexBufferOffset = c->opaqueVertices * 16;
+				a.vertexBuffer = vertices;
+				a.vertexBufferOffset = c->opaqueFaces * 6 * 16;
 				a.vertexStride = 16;
 				a.vertexFormat = MTLAttributeFormatFloat3;
 				a.triangleCount = cutCount;
@@ -521,7 +530,7 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 			id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 			                                       options:MTLResourceStorageModePrivate];
 			c->job = [[s->ctx->queue commandBuffer] retain];
-			if (!c->vertices || !c->scene || !scratch || !c->job) {
+			if (!vertices || !c->scene || !scratch || !c->job) {
 				[cutout release];
 				[scratch release];
 				free(v.data);
@@ -552,12 +561,12 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count) {
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
-		size_t vertexCount = 0;
+		size_t faceCount = 0;
 		NSMutableArray *leaves = [NSMutableArray array];
 		for (int i = 0; i < count; i++)
 			if (selected[i]->scene) {
 				[leaves addObject:selected[i]->scene];
-				vertexCount += selected[i]->vertices.length / 16;
+				faceCount += selected[i]->faceCount;
 			}
 		id<MTLDevice> d = s->ctx->device;
 		GiScene next = {0};
@@ -565,14 +574,15 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.leaves = [leaves copy];
 		next.details = [s->details retain];
 		next.texels = [s->texels retain];
-		next.vertices = [d newBufferWithLength:MAX(1, vertexCount) * 16 options:MTLResourceStorageModeShared];
+		next.faces = [d newBufferWithLength:MAX(1, faceCount) * sizeof(uint16_t)
+		                            options:MTLResourceStorageModeShared];
 		next.cells = [d newBufferWithLength:total * sizeof(GiCell) options:MTLResourceStorageModeShared];
 		next.instances = [d newBufferWithLength:MAX(1, leaves.count) * sizeof(GiGeometry)
 		                                options:MTLResourceStorageModeShared];
 		id<MTLBuffer> descriptors =
 		    [d newBufferWithLength:MAX(1, leaves.count) * sizeof(MTLAccelerationStructureInstanceDescriptor)
 		                   options:MTLResourceStorageModeShared];
-		if (!next.vertices || !next.cells || !next.instances || !descriptors) {
+		if (!next.faces || !next.cells || !next.instances || !descriptors) {
 			giSceneRelease(&next);
 			[descriptors release];
 			return 0;
@@ -592,8 +602,9 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 					       16 * sizeof(GiCell));
 			if (!c->scene)
 				continue;
-			memcpy((char *)next.vertices.contents + offset * 16, c->vertices.contents, c->vertices.length);
-			meta[index] = (GiGeometry){.info = {(uint32_t)offset, 16, c->opaqueVertices, 0}, .origin = {x, y, z, 0}};
+			memcpy((uint16_t *)next.faces.contents + offset, c->faces, c->faceCount * sizeof(uint16_t));
+			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, 0, 0},
+			                           .origin = {x, y, z, 0}};
 			inst[index] = (MTLAccelerationStructureInstanceDescriptor){0};
 			inst[index].transformationMatrix.columns[0].x = 1;
 			inst[index].transformationMatrix.columns[1].y = 1;
@@ -605,7 +616,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			inst[index].accelerationStructureIndex = index;
 			inst[index].options = 0; // Respect opaque/cutout geometry flags.
 			index++;
-			offset += c->vertices.length / 16;
+			offset += c->faceCount;
 		}
 		// Empty regions still have a valid (zero-instance) top-level scene.
 		MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
@@ -632,15 +643,18 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		[b endEncoding];
 		s->pending = next;
 		s->job = job;
-		s->triangles = vertexCount / 3;
-		s->bytes = next.details.length + next.texels.length + next.cells.length + next.vertices.length +
-		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.instances.length + next.scene.size + scratch.length;
+		s->triangles = faceCount * 2;
+		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
+		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.instances.length +
+		           next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
-			s->bytes += 4096 * sizeof(GiCell) + c->boxCount * sizeof(GiBox) + c->vertices.length + c->scene.size;
+			s->bytes +=
+			    4096 * sizeof(GiCell) + c->boxCount * sizeof(GiBox) + c->faceCount * sizeof(uint16_t) + c->scene.size;
 		}
-		s->bytes += s->current.cells.length + s->current.vertices.length + s->current.lights.length + s->current.lightBins.length + s->current.lightReferences.length +
-		            s->current.instances.length + s->current.scene.size;
+		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
+		            s->current.lightBins.length + s->current.lightReferences.length + s->current.instances.length +
+		            s->current.scene.size;
 		[job commit];
 		[descriptors release];
 		[scratch release];
@@ -691,8 +705,9 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	work->texels = [s->texels retain];
 	GiParams copy = *params;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
-	double oldBytes = s->current.cells.length + s->current.vertices.length + s->current.lights.length + s->current.lightBins.length + s->current.lightReferences.length +
-	                  s->current.instances.length + s->current.scene.size;
+	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
+	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.instances.length +
+	                  s->current.scene.size;
 	atomic_store(&s->preparing, 1);
 	dispatch_async(s->prepareQueue, ^{
 	  @autoreleasepool {

@@ -342,7 +342,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	for (id<MTLAccelerationStructure> leaf in g->leaves)
 		[c useResource:leaf usage:MTLResourceUsageRead];
 	[c setAccelerationStructure:g->scene atBufferIndex:0];
-	[c setBuffer:g->vertices offset:0 atIndex:1];
+	[c setBuffer:g->faces offset:0 atIndex:1];
 	[c setBuffer:g->cells offset:0 atIndex:2];
 	[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
 	[c setBuffer:g->lights offset:0 atIndex:4];

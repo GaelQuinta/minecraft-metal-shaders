@@ -26,7 +26,7 @@ typedef struct {
 	simd_float4 minimum, maximum;
 } GiBox;
 typedef struct {
-	simd_uint4 info;
+	simd_uint4 info; // Face-buffer offset for each BLAS geometry descriptor.
 	simd_float4 origin;
 } GiGeometry;
 // Affine block-local UVs, untinted linear average, packed ARGB texture range.
@@ -43,13 +43,14 @@ typedef struct {
 _Static_assert(sizeof(GiDetail) == 64, "GI detail ABI");
 _Static_assert(sizeof(GiCutout) == 32, "GI cutout ABI");
 struct GiChunk;
-// Local-cell bounds of edits in an accepted snapshot. minimum.w is the reactive strength.
+// Local-cell bounds of edits in an accepted snapshot. minimum.w is the reactive strength; maximum.w requests
+// disocclusion.
 typedef struct {
 	simd_float4 minimum, maximum;
 } GiChanges;
 typedef struct {
 	id<MTLAccelerationStructure> scene;
-	id<MTLBuffer> vertices, cells, lights, lightBins, lightReferences, instances, details, texels;
+	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, instances, details, texels;
 	NSArray *leaves;
 	GiParams params;
 	uint32_t lightCount, areaLightCount, binCount;

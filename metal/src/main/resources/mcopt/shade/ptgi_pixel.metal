@@ -1,5 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
-// Appended to ptgi.metal. Trace indirect radiance from visible rasterized surfaces.
+// Appended to ptgi.metal and ptgi_guides.metal. Trace indirect radiance from visible rasterized surfaces.
 struct GiChanges {
 	float4 minimum, maximum;
 };
@@ -252,7 +252,17 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 		return l.power.rgb * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
 	return l.power.rgb * (cosine / (max(d2, .25) * max(selection, 1e-12)));
 }
-static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const float4 *vertices,
+// BLAS primitive IDs are local to each geometry descriptor. Every pair of
+// consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
+static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
+                      thread float3 &materialNormal) {
+	uint packed = faces[instance.info[geometryID] + (primitiveID >> 1)];
+	uint local = packed & 4095u;
+	uint3 cell = uint3(local & 15u, (local >> 4) & 15u, local >> 8) + uint3(instance.origin.xyz);
+	materialNormal = giFaceNormal(packed >> 12);
+	return giIndex(cell, n);
+}
+static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
                               device const GiCell *cells, thread const GiLightSampler &sampler,
                               constant GiPixelParams &p, device const GiGeometry *geometry, float bsdfPdf,
                               thread uint &rng, intersection_function_table<triangle_data, instancing> alpha,
@@ -278,15 +288,10 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
-		uint v = hit.primitive_id * 3;
-		GiGeometry instance = geometry[hit.instance_id];
-		v += instance.info.x + (hit.geometry_id > 0 ? instance.info.z : 0);
-		uint localCell = uint(vertices[v].w), side = instance.info.y;
-		uint3 cell = uint3(localCell % side, (localCell / side) % side, localCell / (side * side)) +
-		             uint3(instance.origin.xyz);
-		uint cellIndex = giIndex(cell, n);
-		float3 a = vertices[v].xyz, b = vertices[v + 1].xyz, c = vertices[v + 2].xyz;
-		float3 normal = normalize(cross(b - a, c - a)), materialNormal = normal;
+		float3 materialNormal;
+		uint cellIndex =
+		    giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal);
+		float3 normal = materialNormal;
 		// Cutout faces are two-sided, including rays that entered a leaf through a hole.
 		if (dot(normal, -direction) <= 0) {
 			if (cells[cellIndex].albedo.w == 3)
@@ -328,7 +333,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 	return result;
 }
 kernel void gi_pixel_trace(
-    GiAcceleration scene [[buffer(0)]], device const float4 *vertices [[buffer(1)]],
+    GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const GiCell *cells [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
     device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]],
     constant uint4 &lightCounts [[buffer(6)]], constant GiChanges &changes [[buffer(7)]],
@@ -384,7 +389,7 @@ kernel void gi_pixel_trace(
 				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, alpha);
 			float3 direction =
 			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
-			light += giPixelIncoming(origin, direction, scene, vertices, cells, sampler, p, geometry,
+			light += giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry,
 			                         max(dot(n, direction), 0.0) / GI_PI, rng, alpha, details, texels);
 		}
 		light *= float3(mat.rgb) / float(samples);
