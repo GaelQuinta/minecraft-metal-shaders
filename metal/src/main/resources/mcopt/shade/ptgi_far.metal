@@ -67,11 +67,12 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     float3 at = position - far.origin.xyz, n = guide.normal, origin = at;
     uint metadata=0;
     if (!giFarReceiver(at, n, far.info.x, reinterpret_cast<device const GiFarCell *>(data), origin, metadata) || giFarEdgeWeight(metadata)==0) return;
-    uint pixel = xy.x + xy.y * uint(p.screen.z), samples = clamp(p.control.x, 1u, 8u);
+    GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
+    uint pixel = xy.x + xy.y * uint(p.screen.z), samples = budget.count;
     uint rng = giHash(pixel ^ giHash(p.control.z + 1) * 0x9e3779b9u);
     float3 light = 0;
     for (uint i = 0; i < samples; i++) {
-        float3 direction = giCosineSample(n, giPrimarySample(pixel, p.control.z * samples + i));
+        float3 direction = giCosineSample(n, giPrimarySample(pixel, budget.first + i));
         light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment);
     }
     light *= float3(mat.rgb) / float(samples);

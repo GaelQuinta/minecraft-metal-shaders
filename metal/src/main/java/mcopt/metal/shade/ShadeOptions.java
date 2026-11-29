@@ -109,7 +109,7 @@ public final class ShadeOptions {
 			num("mcopt.shade.ptgi.bounces", "Rebotes difusos", "Diffuse bounces",
 				"Número máximo de rebotes de luz.", "Maximum number of surface bounces along a light path.", 1, 8, () -> 2, 1, ""),
 			num("mcopt.shade.ptgi.pixelSamples", "Rayos por píxel", "Rays per pixel",
-				"Más rayos reducen el ruido y aumentan el tiempo de GPU.", "More paths per traced pixel reduce noise and increase GPU time.", 1, 8, () -> 1, 1, ""),
+				"Más rayos reducen el ruido y aumentan el tiempo de GPU.", "More paths per traced pixel reduce noise and increase GPU time.", 4, 32, () -> 4, 4, ""),
 			toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido MetalFX", "MetalFX denoising",
 				"Filtra la luz indirecta con MetalFX cuando está disponible.", "Reconstruct diffuse lighting with MetalFX when available.", true),
 			toggle("mcopt.shade.ptgi.blockLights", "Luces de bloques trazadas", "Traced block lights",

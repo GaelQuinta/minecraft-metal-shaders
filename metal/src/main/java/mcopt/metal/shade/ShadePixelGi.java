@@ -109,12 +109,13 @@ public final class ShadePixelGi {
 			long now = System.nanoTime();
 			boolean denoise = Live.b("mcopt.shade.ptgi.denoise", true), lights = Live.b("mcopt.shade.ptgi.blockLights", true);
 			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
-			int samples = Math.clamp(Live.i("mcopt.shade.ptgi.pixelSamples", 1), 1, 8);
+			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
+			int samples = quarters >> 2, extra = quarters & 3;
 			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
 			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
-			int options = samples | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
+			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
@@ -148,7 +149,7 @@ public final class ShadePixelGi {
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
 			p.putFloat(300, portals ? 2 : 0);
-			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
+			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
@@ -161,7 +162,7 @@ public final class ShadePixelGi {
 			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
 			if (!history || options != lastOptions || previousSide != side) {
-				status = side + " blocks, " + bounces + " bounce(s), " + samples + " spp at " + (100 / divisor) + "%, "
+				status = side + " blocks, " + bounces + " bounce(s), " + (extra == 0 ? Integer.toString(samples) : Float.toString(quarters / 4f)) + " spp at " + (100 / divisor) + "%, "
 					+ (result == 2 ? "MetalFX denoised" : denoise ? "raw (MetalFX unavailable)" : "raw");
 				System.out.println("[mcopt] PTGI: " + status + (opaque ? " (opaque resolve)" : " (late resolve)"));
 			}

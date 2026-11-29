@@ -101,6 +101,23 @@ static float2 giPrimarySample(uint pixel, uint index) {
 	float u = giRandom(rng), v = giRandom(rng);
 	return (float2(cell & 3u, cell >> 2) + float2(u, v)) * .25;
 }
+// Fractional budgets add one path to whole 8x8 tracing tiles. Every 16x16 area
+// receives the selected fraction each frame, and each tile receives its share
+// in every four frames. Each pixel advances through the original sequence once.
+struct GiPathBudget { uint count, first; };
+static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
+	uint base = clamp(packed & 15u, 1u, 8u);
+	uint quarters = (packed >> 8u) & 3u;
+	if (!quarters || base == 8u) return {base,frame*base};
+	uint2 tile = xy >> 3u, group = tile >> 1u;
+	uint perm = giHash(group.x ^ giHash(group.y) ^ giHash(frame >> 2u));
+	uint rank = (tile.x & 1u) + 2u*(tile.y & 1u);
+	if (perm & 4u) rank ^= rank >> 1u;
+	if (perm & 8u) rank = ((rank & 1u) << 1u) | (rank >> 1u);
+	uint phase = (rank ^ perm) & 3u;
+	uint previous = (frame & 3u)*quarters + phase;
+	return {base+(((previous&3u)+quarters)>>2u),frame*base+(frame>>2u)*quarters+(previous>>2u)};
+}
 // Specializing empty scenes removes the proposal, weights and rectangle state from each path.
 constant bool GI_HAS_APERTURES [[function_constant(0)]];
 constant float GI_PI = 3.14159265358979323846;
@@ -664,7 +681,8 @@ kernel void gi_pixel_trace(
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
-		uint samples = clamp(p.control.x, 1u, 8u);
+		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
+		uint samples = budget.count;
 		float3 origin = local + n * .003;
 		GiPortalGuide aperture = {};
 		if (GI_HAS_APERTURES && p.sun.w > 0 && any(p.sky.rgb > 0))
@@ -674,7 +692,7 @@ kernel void gi_pixel_trace(
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow);
 			float pdf, weight;
 			float3 direction = giGuidedDirection(
-			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i), aperture, pdf,
+			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), budget.first + i), aperture, pdf,
 			    weight);
 			if (weight > 0)
 				light += weight * giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry, pdf,

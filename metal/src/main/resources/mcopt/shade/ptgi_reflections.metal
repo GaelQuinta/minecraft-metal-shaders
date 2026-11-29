@@ -89,7 +89,8 @@ kernel void gi_pixel_mirror(
 		uint3 world = uint3(worldOrigin.xyz) + block;
 		uint seed = giHash(world.x ^ giHash(world.y) ^ giHash(world.z));
 		uint rng = seed;
-		uint samples = clamp(p.control.x*2u,2u,8u);
+		// Mirror rays stay locked to world coordinates while the camera moves.
+		uint samples = clamp((p.control.x & 15u)*2u+(((p.control.x>>8u)&3u)+1u)/2u,2u,8u);
 		float3 diffuse = 0;
 		for (uint i=0;i<samples;i++) {
 			if (p.settings.w > .5 || sampler.moving)

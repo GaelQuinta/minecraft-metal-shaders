@@ -348,6 +348,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "window.h"
 #include "bounce.h"
 #include "emissivesampling.h"
+#include "fractional.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -384,6 +385,7 @@ int main(int argc, char **argv) {
 		Enc enc = {0};
 		enc.ctx = &ctx;
 		if (!getenv("GI_TIMING_ONLY") && !getenv("GI_PORTAL_ONLY")) {
+			fractionalPathCounts(&ctx,source);
 			checkTransmission(&enc, source, 32);
 			checkTransmission(&enc, source, 96);
 		}
