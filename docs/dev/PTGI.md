@@ -2,7 +2,7 @@
 
 Press **K** in a world to switch path-traced lighting on or off from the same camera position. The action bar shows the new setting. Change the shortcut under **Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting**.
 
-In **Shaders → Lighting → Global illumination**, enable **Path-traced lighting**. This requires the HDR shader pipeline, **Improved lighting**, and hardware ray tracing on an Apple9-family GPU or newer, including M3 and M4 Macs. The default uses one path per traced pixel, up to two diffuse bounces, a 64-block scene and automatic tracing resolution. The automatic setting uses one-half of each world-render axis through 2560×1600, one-third at the built-in 3456×2168 full-screen drawable, and one-quarter above 9.44 million output pixels. A 1920×1200 world render traces a 960×600 image. UI resolution is independent.
+In **Shaders → Lighting → Global illumination**, enable **Path-traced lighting**. This requires the HDR shader pipeline, **Improved lighting**, and hardware ray tracing on an Apple9-family GPU or newer, including M3 and M4 Macs. The default uses one path per traced pixel, up to two diffuse bounces, a 64-block scene and automatic tracing resolution. Auto chooses the densest of 50%, 40%, one-third and 25% that fits 500,000 traced pixels at the full output allocation. Each axis rounds up independently. Larger displays use 25% when every tier exceeds the target. At native world resolution, 1600×900 selects 50% (800×450), 1920×1200 selects 40% (768×480), 2560×1440 selects one-third (854×480), and 3456×2168 selects 25% (864×542). UI resolution is independent.
 
 ![Matched stock and path-traced views of a village, library and woodland](../../media/ptgi/stock-and-path-traced-scenes.jpg)
 
@@ -22,7 +22,7 @@ Rates count distinct Metal drawable presentation times. All 2,922 measured path-
 
 | Lighting control | What it changes |
 | --- | --- |
-| **Ray-tracing resolution** | Auto selects a tier from the output allocation. Manual choices trace one-quarter, one-third, two-fifths, one-half or all of each world-render axis. At 1920×1200, 40% traces 768×480. Fractional dimensions round up. Small dynamic world-resolution changes preserve the automatic tier. |
+| **Ray-tracing resolution** | Auto selects a tier from the output allocation. Manual choices trace one-quarter, one-third, two-fifths, one-half or all of each world-render axis. At 1920×1200, 40% traces 768×480. Fractional dimensions round up. World dynamic resolution adjusts the trace dimensions within the selected tier. Small viewport changes can keep the existing grid and history. |
 | **Rays per pixel** | Trace 1–8 paths per receiver. Quarter steps distribute extra paths over different pixels each frame. |
 | **Diffuse bounces** | Follow up to 1–8 surface reflections. An extra bounce lets light reach farther around corners. |
 | **Traced scene width** | Capture a 32-, 64- or 96-block cube, including surfaces and sources outside the camera view. |
@@ -31,7 +31,7 @@ Rates count distinct Metal drawable presentation times. All 2,922 measured path-
 | **Secondary light connections** | At two or more bounces, connect the first camera hit to a source-lit patch. This improves convergence when a torch or sunlit patch reflects from two walls. Defaults off. |
 | **Deep bounces for placed lights** | Reuse estimates of static diffuse illumination on opaque block faces up to eight bounces deep. Uses 2.75 MiB of additional GPU buffers and needs several frames to settle. Defaults off. |
 
-At a 3456×2168 full-screen output, dynamic world resolution targeting 60 and Auto ray resolution delivered 65.3–66.4 real FPS across two workshop passes, an overlook and a forest. The renderer used MetalFX denoising, VSync off and real frames. Median world scale ranged from 63% to 73% per axis. The 99th-percentile physical display interval ranged from 23.3 to 23.4 ms. MetalFX retained more detail through foliage than the compute denoiser in separate matched fixed-camera tests.
+At a 3456×2168 full-screen output, the preceding release’s automatic one-third ray tier and dynamic world resolution targeting 60 delivered 65.3–66.4 real FPS across two workshop passes, an overlook and a forest. The renderer used MetalFX denoising, VSync off and real frames. Median world scale ranged from 63% to 73% per axis. The 99th-percentile physical display interval ranged from 23.3 to 23.4 ms. MetalFX retained more detail through foliage than the compute denoiser in separate matched fixed-camera tests.
 
 With a fixed 2074×1301 world raster and the same 3456×2168 output, the dense workshop displayed 49.4 real FPS at half tracing resolution, 75.5 at one-third and 89.4 at one-quarter using MetalFX denoising. The corresponding ray grids were 1037×651, 692×434 and 519×326. Only the trace grid changed. At a true 3456×2168 world raster in the same dense workshop, the three MetalFX tiers delivered 20.9, 36.4 and 49.3 real FPS. Metal compute delivered 27.3, 44.5 and 57.3. In separate 1920×1200 fixed-camera measurements against an eight-sample full-resolution reference, normalized RGB error in the village was 0.157, 0.204 and 0.288 at those three tiers. In the library it was 0.372, 0.417 and 0.438.
 

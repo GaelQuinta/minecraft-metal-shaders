@@ -59,10 +59,24 @@ public final class ShadePixelGi {
 	private enum TraceScale {
 		QUARTER(1, 4), THIRD(1, 3), TWO_FIFTHS(2, 5), HALF(1, 2), FULL(1, 1);
 
+		private static final TraceScale[] AUTO_TIERS = {HALF, TWO_FIFTHS, THIRD};
+		private static final long AUTO_PIXEL_BUDGET = 500_000;
 		final int numerator, denominator;
 		TraceScale(int numerator, int denominator) {
 			this.numerator = numerator;
 			this.denominator = denominator;
+		}
+
+		long extent(int axis) {
+			return Math.ceilDiv((long) axis * numerator, denominator);
+		}
+
+		static TraceScale automatic(int width, int height) {
+			// Match the rounded Metal texture extents. The output allocation stays
+			// constant as world DRS adjusts the active viewport between frames.
+			for (TraceScale tier : AUTO_TIERS)
+				if (tier.extent(width) * tier.extent(height) <= AUTO_PIXEL_BUDGET) return tier;
+			return QUARTER;
 		}
 	}
 
@@ -72,13 +86,7 @@ public final class ShadePixelGi {
 			case "33" -> TraceScale.THIRD;
 			case "40" -> TraceScale.TWO_FIFTHS;
 			case "100" -> TraceScale.FULL;
-			case "auto" -> {
-				// Use the stable output allocation so world DRS can move without
-				// flipping the trace tier and discarding both temporal histories.
-				long pixels = (long) width * height;
-				long budget = 1024L * 1024;
-				yield pixels > 9 * budget ? TraceScale.QUARTER : pixels > 4 * budget ? TraceScale.THIRD : TraceScale.HALF;
-			}
+			case "auto" -> TraceScale.automatic(width, height);
 			default -> TraceScale.HALF;
 		};
 	}
