@@ -61,7 +61,10 @@ kernel void gi_filter_temporal(
 	// Successive jittered samples of a stationary texel belong to the same
 	// footprint. Repeated bilinear reprojection would diffuse its lighting edges.
 	float stationary = 1 - smoothstep(.025, .25, travel);
-	float2 q = float2(xy) + velocity - stationary * jitterMotion;
+	// Velocity is stored in RG16F. At this tolerance a full 80-frame
+	// history can move less than 0.02 trace texels.
+	bool singleTap = travel < 1. / 4096.;
+	float2 q = singleTap ? float2(xy) : float2(xy) + velocity - stationary * jitterMotion;
 	float reactivity = float(reactive.read(xy).x);
 	if (!reset && reactivity < .999 && all(q > -1) && all(q < float2(size))) {
 		float3 pos = position;
@@ -72,7 +75,7 @@ kernel void gi_filter_temporal(
 		float4 previous = 0;
 		float previousSecond = 0;
 		float total = 0;
-		for (int i = 0; i < 4; i++) {
+		for (int i = 0; i < (singleTap ? 1 : 4); i++) {
 			int2 tap = first + int2(i & 1, i >> 1);
 			if (any(tap < 0) || any(tap >= int2(size)) || old.w <= 0) continue;
 			uint2 uv = uint2(tap);
