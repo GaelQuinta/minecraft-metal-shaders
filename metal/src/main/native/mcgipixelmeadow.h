@@ -3,7 +3,8 @@
 
 @interface GiWindLeaf : NSObject {
   @public
-	MTLPrimitiveAccelerationStructureDescriptor *descriptor;
+	MTLPrimitiveAccelerationStructureDescriptor *descriptor, *foldedDescriptor;
+	bool useFold, lastFull;
 	id<MTLBuffer> vertices, scratch;
 	id<MTLAccelerationStructure> tree;
 }
@@ -11,6 +12,7 @@
 @implementation GiWindLeaf
 - (void)dealloc {
 	[descriptor release];
+	[foldedDescriptor release];
 	[vertices release];
 	[scratch release];
 	[tree release];
@@ -22,7 +24,7 @@
   @public
 	NSArray *sources;
 	NSMutableArray *workingLeaves;
-	NSIndexSet *lastUpdated;
+	NSIndexSet *lastUpdated, *eligible;
 	id<MTLCommandBuffer> last;
 	id<MTLAccelerationStructure> top;
 	id<MTLBuffer> topScratch, posedFaces;
@@ -34,6 +36,7 @@
 	[sources release];
 	[workingLeaves release];
 	[lastUpdated release];
+	[eligible release];
 	[last release];
 	[top release];
 	[topScratch release];
@@ -43,28 +46,61 @@
 @end
 
 extern const void *mco_gi_plant_sway(void);
+static MTLPrimitiveAccelerationStructureDescriptor *giWindDescriptor(MTLPrimitiveAccelerationStructureDescriptor *rest,
+																	 id<MTLBuffer> vertices) {
+	NSMutableArray *geometry = [NSMutableArray array];
+	for (MTLAccelerationStructureTriangleGeometryDescriptor *input in rest.geometryDescriptors) {
+		MTLAccelerationStructureTriangleGeometryDescriptor *posed = [[input copy] autorelease];
+		posed.vertexBuffer = vertices;
+		[geometry addObject:posed];
+	}
+	MTLPrimitiveAccelerationStructureDescriptor *result = [rest copy];
+	result.geometryDescriptors = geometry;
+	return result;
+}
+
 static GiWindLeaf *giWindAllocate(id<MTLDevice> dev, GiWindSource *source, id<MTLCommandBuffer> cb) {
 	GiWindLeaf *w = [[GiWindLeaf new] autorelease];
 	w->vertices = [dev newBufferWithLength:source->rest.length options:MTLResourceStorageModePrivate];
 	if (!w->vertices)
 		return nil;
-	NSMutableArray *geometry = [NSMutableArray array];
-	for (MTLAccelerationStructureTriangleGeometryDescriptor *rest in source->descriptor.geometryDescriptors) {
-		MTLAccelerationStructureTriangleGeometryDescriptor *posed = [[rest copy] autorelease];
-		posed.vertexBuffer = w->vertices;
-		[geometry addObject:posed];
-	}
-	w->descriptor = [source->descriptor copy];
-	w->descriptor.geometryDescriptors = geometry;
+	w->descriptor = giWindDescriptor(source->descriptor, w->vertices);
+	if (source->foldedDescriptor)
+		w->foldedDescriptor = giWindDescriptor(source->foldedDescriptor, w->vertices);
 	MTLAccelerationStructureSizes sz = [dev accelerationStructureSizesWithDescriptor:w->descriptor];
-	w->scratch = [dev newBufferWithLength:MAX(256, sz.refitScratchBufferSize) options:MTLResourceStorageModePrivate];
-	w->tree = [dev newAccelerationStructureWithSize:sz.accelerationStructureSize];
+	MTLAccelerationStructureSizes compact =
+		w->foldedDescriptor ? [dev accelerationStructureSizesWithDescriptor:w->foldedDescriptor] : sz;
+	NSUInteger scratch = MAX(sz.refitScratchBufferSize, compact.refitScratchBufferSize);
+	if (source->paired)
+		scratch = MAX(scratch, sz.buildScratchBufferSize);
+	w->scratch = [dev newBufferWithLength:MAX(256, scratch) options:MTLResourceStorageModePrivate];
+	w->tree =
+		[dev newAccelerationStructureWithSize:MAX(sz.accelerationStructureSize, compact.accelerationStructureSize)];
 	if (!w->scratch || !w->tree)
 		return nil;
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 	[blit copyFromBuffer:source->rest sourceOffset:0 toBuffer:w->vertices destinationOffset:0 size:source->rest.length];
 	[blit endEncoding];
 	return w;
+}
+
+// A full-strength gust translates both ends of each horizontal edge equally.
+// Distance attenuation or a nearby pusher can twist the quad. Restore both
+// original triangle diagonals whenever an affected corner could lie in the bounds.
+static bool giWindPairsPlanar(GiWindSource *source, simd_float3 camera, const simd_float4 *wind, bool gust) {
+	if (!source->paired)
+		return false;
+	simd_float3 lo = camera + source->minimum, hi = camera + source->maximum;
+	simd_float3 farthest = simd_max(simd_abs(lo), simd_abs(hi));
+	if (gust && simd_length_squared(farthest) > 24 * 24)
+		return false;
+	for (int j = 0; j < (int)wind[3].z && wind[3].w > 0; j++) {
+		simd_float4 actor = wind[4 + j];
+		simd_float3 gap = simd_max(simd_max(lo - actor.xyz, actor.xyz - hi), 0);
+		if (simd_length_squared(gap.xz) < actor.w * actor.w && gap.y < wind[12 + j / 4][j % 4] + .5)
+			return false;
+	}
+	return true;
 }
 
 static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTLCommandBuffer> cb, const void *sway) {
@@ -95,7 +131,12 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 		[s->windSlots addObject:slot];
 	}
 	GiWindSlot *prior = s->lastWind;
-	if (!prior || prior->sources != view->windSources)
+	if (slot->last.status == MTLCommandBufferStatusError) {
+		// A failed first build cannot be the source of an in-place refit.
+		[slot->sources release];
+		slot->sources = nil;
+	}
+	if (!prior || prior->last.status == MTLCommandBufferStatusError || prior->sources != view->windSources)
 		prior = nil;
 	[slot->last release];
 	slot->last = [cb retain];
@@ -117,6 +158,7 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 	NSMutableArray *leaves = [[view->leaves mutableCopy] autorelease];
 	NSMutableIndexSet *updated = [NSMutableIndexSet indexSet];
 	NSMutableIndexSet *moving = [NSMutableIndexSet indexSet];
+	NSMutableIndexSet *eligible = [NSMutableIndexSet indexSet];
 	simd_float3 worldCamera =
 		(simd_float3){view->params.worldOrigin[0], view->params.worldOrigin[1], view->params.worldOrigin[2]} -
 		p->grid.xyz;
@@ -130,7 +172,8 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 		if (simd_length_squared(edge) > 48 * 48)
 			continue;
 		const simd_float4 *wind = sway;
-		bool active = source->maxSky >= 9 && (wind[2].y > 0 || wind[2].w > 0) && wind[1].y > 0;
+		bool gust = source->maxSky >= 9 && (wind[2].y > 0 || wind[2].w > 0) && wind[1].y > 0;
+		bool active = gust;
 		for (int j = 0; !active && j < (int)wind[3].z && wind[3].w > 0; j++) {
 			simd_float4 actor = wind[4 + j];
 			simd_float3 gap = simd_max(simd_max(camera - actor.xyz, actor.xyz - camera - 16), 0);
@@ -149,6 +192,15 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 			slot->workingLeaves[i] = leaf;
 			slot->bytes += leaf->vertices.allocatedSize + leaf->scratch.allocatedSize + leaf->tree.allocatedSize;
 		}
+		bool planar = giWindPairsPlanar(source, camera, wind, gust);
+		if (planar)
+			[eligible addIndex:i];
+		// Motion interpolates the previous vertices with the current barycentric weights.
+		// Keep both diagonals for one frame after a nonplanar pose.
+		leaf->useFold =
+			planar && (!prior || ![prior->lastUpdated containsIndex:i] || [prior->eligible containsIndex:i]);
+		if (leaf->useFold)
+			s->windPairs += source->paired;
 		leaves[i] = leaf->tree;
 		s->windQuads += source->quads;
 		s->windSections++;
@@ -209,11 +261,21 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 	id<MTLAccelerationStructureCommandEncoder> b = [cb accelerationStructureCommandEncoder];
 	[updated enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
 	  GiWindLeaf *leaf = slot->workingLeaves[i];
-	  [b refitAccelerationStructure:view->leaves[i]
-						 descriptor:leaf->descriptor
-						destination:leaf->tree
-					  scratchBuffer:leaf->scratch
-				scratchBufferOffset:0];
+	  GiWindSource *source = slot->sources[i];
+	  if (source->paired && !leaf->useFold && !leaf->lastFull) {
+		  [b buildAccelerationStructure:leaf->tree
+							 descriptor:leaf->descriptor
+						  scratchBuffer:leaf->scratch
+					scratchBufferOffset:0];
+	  } else {
+		  bool inPlace = source->paired && !leaf->useFold;
+		  [b refitAccelerationStructure:inPlace ? leaf->tree : view->leaves[i]
+							 descriptor:leaf->useFold ? leaf->foldedDescriptor : leaf->descriptor
+							destination:inPlace ? nil : leaf->tree
+						  scratchBuffer:leaf->scratch
+					scratchBufferOffset:0];
+	  }
+	  leaf->lastFull = source->paired && !leaf->useFold;
 	}];
 	[b buildAccelerationStructure:slot->top descriptor:top scratchBuffer:slot->topScratch scratchBufferOffset:0];
 	[b endEncoding];
@@ -222,6 +284,8 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 		s->windBytes += q->bytes + q->top.allocatedSize + q->topScratch.allocatedSize;
 	[slot->lastUpdated release];
 	slot->lastUpdated = [moving copy];
+	[slot->eligible release];
+	slot->eligible = [eligible copy];
 	s->lastWind = moving.count ? slot : nil;
 	view->scene = slot->top;
 	view->leaves = leaves;

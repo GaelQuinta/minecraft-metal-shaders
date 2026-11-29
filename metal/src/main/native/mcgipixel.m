@@ -57,7 +57,7 @@ typedef struct {
 	id lastWind;
 	id<MTLComputePipelineState> windPipeline;
 	bool windTried;
-	uint32_t windQuads, windSections, windFallbacks;
+	uint32_t windQuads, windSections, windFallbacks, windPairs;
 	uint64_t windBytes;
 	double windMicros;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
@@ -596,6 +596,9 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 		return s->denoiser ? 2 : 1;
 	}
 }
+uint64_t mc_gipixel_folded_pairs(GiPixel *s) {
+	return s ? s->windPairs : 0;
+}
 void mc_gipixel_meadow_stats(GiPixel *s, double *out) {
 	if (!s || !out) return;
 	out[0] = s->windQuads;
@@ -1116,7 +1119,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		}
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		GiScene *g = &gi->current, view;
-		s->windQuads = s->windSections = 0;
+		s->windQuads = s->windSections = s->windPairs = 0;
 		s->windMicros = 0;
 		const void *plantFrame = g->windSources.count ? mco_gi_plant_sway() : NULL;
 		static const simd_float4 restFrame[15];

@@ -62,7 +62,7 @@ kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device 
 		return;
 	float3 n;
 	uint model = 0; float2 plantUV=1e10;
-	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n, &model, hit.triangle_barycentric_coord, &plantUV);
+	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n, &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
 	float3 cell = float3(index % side, (index / side) % side, index / (side*side));
 	out[id].hit = float4(hit.distance, cells[index].albedo.w, float(index), float(hit.geometry_id));
 	out[id].color = float4(
@@ -437,15 +437,17 @@ static bool cpuPlantRay(simd_float3 ro, simd_float3 rd, simd_float3 v0, simd_flo
 	*bary = (simd_float3){u, v, d};
 	return true;
 }
-static void movingMeadow(Fixture *f, NSString *dir) {
+static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
 	char err[4096] = {0};
 	GiPixel *pixel = mc_gipixel_new(&f->ctx, fixtureShaders(dir).UTF8String, err, sizeof(err));
 	check(pixel != NULL, err);
 	GiScene original = f->g->current;
 	enum { N = 2 * 15 * 15 };
 	simd_float3 previous[4];
-	for (int frame = 0; frame < 5; frame++) {
+	for (int frame = 0; frame < 9; frame++) {
 		simd_float3 camera = {10.f + frame, .5f + 10, 8.f + frame};
+		if (frame == 6)
+			camera = (simd_float3){40, 10.5, 11};
 		simd_float3 pusher = {frame % 2 ? 11.5f : 9.7f, 10, frame % 2 ? 11.5f : 10.f};
 		float sway[60] = {0};
 		sway[4] = 1;
@@ -459,7 +461,7 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 		sway[18] = pusher.z - camera.z;
 		sway[19] = 1.6;
 		sway[48] = 2;
-		if (frame == 3) {
+		if (frame >= 3 && frame != 4) {
 			sway[0] = .57;
 			sway[1] = .81;
 			sway[3] = .29;
@@ -473,6 +475,13 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 		p.grid = (simd_float4){-camera.x, -camera.y, -camera.z, 32};
 		GiScene view = original;
 		check(giWindPose(pixel, &view, &p, mc_frame_cmd(&f->enc), sway), "wind GPU refit");
+		if (mirrored) {
+			check(((GiWindSource *)view.windSources[0])->paired == 1, "certified mirror pair");
+			GiWindSlot *slot = pixel->windSlots[0];
+			GiWindLeaf *leaf = slot->workingLeaves[0];
+			check(leaf->useFold == (frame == 4 || frame == 5 || frame == 8),
+				  "fold only affine poses, with a transition frame after localized push");
+		}
 		f->g->current = view;
 		simd_float3 rest[4] = {{10.2, 9.85, 10.25}, {11.2, 9.85, 11.25}, {11.2, 10.85, 11.25}, {10.2, 10.85, 10.25}};
 		simd_float3 point[4];
@@ -492,13 +501,15 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 			float ph = (hash >> 16) * (6.2831853f / 65536.f);
 			float front = .5f + .5f * sinf(sway[7] - 10.7f * 6.2831853f / 24.f);
 			float wob = sinf(sway[1] + ph) + .4f * sinf(sway[3] + 2 * ph);
-			float weight = rest[k].y > 10 ? sway[9] : 0;
+			float dist = simd_length(rest[k] - camera);
+			float t = fminf(1, fmaxf(0, (dist - 24) / 24));
+			float weight = rest[k].y > 10 ? sway[9] * (1 - t * t * (3 - 2 * t)) : 0;
 			point[k] = rest[k] + weight * (simd_float3){.3f + .7f * front * front + .3f * wob, 0,
 														.3f * sinf(sway[0] + 1.7f * ph)};
 		}
 		int face[2][6] = {{0, 1, 2, 0, 2, 3}, {1, 3, 2, 1, 0, 3}};
 		TestRay rays[N];
-		float expected[N], channel[N];
+		float expected[N], channel[N], shadeNormal[N];
 		for (int i = 0; i < N; i++) {
 			int sign = i < 225 ? 1 : -1;
 			float y = 9.82f + ((i % 15) + .371f) * .074f, z = 10.08f + (((i / 15) % 15) + .217f) * .096f;
@@ -516,7 +527,10 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 							  (rest[v[2]].x - 10.2f) * b.y;
 					if ((s == 0 && u < .5f) || (s == 1 && u >= .5f)) {
 						expected[i] = b.z;
-						channel[i] = s == 0 ? .5f : 1.f;
+						simd_float3 normal =
+							simd_normalize(simd_cross(point[v[1]] - point[v[0]], point[v[2]] - point[v[0]]));
+						shadeNormal[i] = simd_dot(normal, (simd_float3){1, 2, 3});
+						channel[i] = (s == 0 || mirrored) ? .5f : 1.f;
 					}
 				}
 		}
@@ -529,7 +543,7 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 		[blit endEncoding];
 		TestHit *hit = query(f, dir, rays, N);
 		unsigned hits = 0, mismatched = 0;
-		float maxDepth = 0, maxRgb = 0, maxMotion = 0;
+		float maxDepth = 0, maxRgb = 0, maxMotion = 0, maxNormal = 0;
 		for (int s = 0; s < 2; s++)
 			for (int k = 0; k < 6; k++)
 				for (int axis = 0; axis < 3; axis++) {
@@ -547,19 +561,20 @@ static void movingMeadow(Fixture *f, NSString *dir) {
 				continue;
 			hits++;
 			maxDepth = fmaxf(maxDepth, fabsf(expected[i] - hit[i].hit.x));
-			maxRgb = fmaxf(maxRgb, fabsf((i < 225 ? hit[i].color.x : hit[i].color.z) - channel[i]));
+			maxNormal = fmaxf(maxNormal, fabsf(shadeNormal[i] - hit[i].color.w));
+			maxRgb = fmaxf(maxRgb, fabsf(((i < 225 || mirrored) ? hit[i].color.x : hit[i].color.z) - channel[i]));
 		}
-		printf(
-			"POSED_PLANTS frame %d exact hits %u/%d mismatches %u max distance %.7f max color %.5f max velocity %.7f\n",
-			frame, hits, N, mismatched, maxDepth, maxRgb, maxMotion);
-		check(hits > 35 && !mismatched && maxDepth < .00004 && maxRgb < .00001 && maxMotion < .0004,
+		printf("POSED_PLANTS frame %d exact hits %u/%d mismatches %u max distance %.7f max color %.5f max velocity "
+			   "%.7f max normal %.5f\n",
+			   frame, hits, N, mismatched, maxDepth, maxRgb, maxMotion, maxNormal);
+		check(hits > 35 && !mismatched && maxDepth < .00004 && maxRgb < .00001 && maxMotion < .0004 && maxNormal < .05,
 			  "posed rays match independent camera, movement, alpha and hit UV");
 		free(hit);
 		f->g->current = original;
 	}
 	mc_gipixel_free(pixel);
 }
-static void meadow(Fixture *f, NSString *dir) {
+static void meadow(Fixture *f, NSString *dir, bool mirrored) {
 	// One front/back sprite pair on a single diagonal, offset to an adjacent
 	// voxel. Opposite winding uses a different material and asymmetric alpha.
 	const int x = 10, y = 10, z = 10, n = 32;
@@ -584,6 +599,15 @@ static void meadow(Fixture *f, NSString *dir) {
 	GiDetail details[2] = {{.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {0, 2, 1, 0}, .mean = {1, 1, 1, 0}},
 						   {.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {2, 2, 1, 0}, .mean = {1, 1, 1, 0}}};
 	uint32_t colors[] = {0xffff0000, 0x00000000, 0x00000000, 0xff0000ff};
+	if (mirrored) {
+		// A solid in the same section forces separate opaque and cutout geometries.
+		section[giIndex(2, 2, 2, 16)].albedo[3] = 1;
+		sheet[0].flags |= 128;
+		sheet[1].flags |= 256;
+		cell->faces[2][3] = 1;
+		details[1].u = (simd_float4){-1, 0, 0, 1};
+		details[1].texture.x = 0;
+	}
 	check(mc_gi_details(f->g, details, 2, colors, 4), "meadow material map");
 	for (int sz = 0; sz < 2; sz++)
 		for (int sy = 0; sy < 2; sy++)
@@ -609,12 +633,12 @@ static void meadow(Fixture *f, NSString *dir) {
 	for (int k = 0; k < 4; k++)
 		printf("PLANT_RAY %d %.4f %.4f %.4f %.4f\n", k, h[k].hit.x, h[k].color.x, h[k].color.y, h[k].color.z);
 	bool red = h[0].hit.y == 2 && fabs(h[0].color.x - .5) < .0001;
-	bool blue = h[3].hit.y == 2 && fabs(h[3].color.z - 1) < .0001;
+	bool blue = h[3].hit.y == 2 && (mirrored ? fabs(h[3].color.x - .5) : fabs(h[3].color.z - 1)) < .0001;
 	check(red && blue && h[1].hit.x < 0 && h[2].hit.x < 0,
 		  "alpha and material match the camera-facing sides of the planted card");
 	check(fabs(h[0].hit.x - 2) < .0001 && fabs(h[3].hit.x - 2) < .0001, "seed-offset plant distance");
 	printf("PASS seeded two-sided meadow card: sided alpha, biome RGB, exact distance outside owner voxel\n");
-	movingMeadow(f, dir);
+	movingMeadow(f, dir, mirrored);
 	free(h);
 	free(section);
 }
@@ -631,7 +655,8 @@ int main(int argc, char **argv) {
 		check(f.g != NULL, error);
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
 		architecture(&f, [NSString stringWithUTF8String:argv[1]]);
-		meadow(&f, [NSString stringWithUTF8String:argv[1]]);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]], false);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]], true);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
 		farScene(&f, [NSString stringWithUTF8String:argv[1]]);

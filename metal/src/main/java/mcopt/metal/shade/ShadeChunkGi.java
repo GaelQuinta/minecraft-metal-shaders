@@ -29,7 +29,7 @@ import static java.lang.foreign.ValueLayout.*;
 final class ShadeChunkGi {
 	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
 	private static final long SCAN_BUDGET_NS = 950_000;
-	private static boolean architecture = true, meadow;
+	private static boolean architecture = true, meadow, folded;
 	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
 	private static int plantFaces;
 	private static final ShadeGiSections sections = new ShadeGiSections();
@@ -126,11 +126,13 @@ final class ShadeChunkGi {
 		float emission = ShadePbr.strength("emission");
 		boolean waterChanged = ShadeGiMaterials.updateWater();
 		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
+		boolean foldPlants = Live.b("mcopt.shade.ptgi.meadowPairs", true);
 		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
-		if (capturePlants != meadow || lightStrength != strength || pbrStrength != emission || waterChanged ||
-			captureModels != architecture) {
+		if (capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
+			pbrStrength != emission || waterChanged || captureModels != architecture) {
 			architecture = captureModels;
 			meadow = capturePlants;
+			folded = foldPlants;
 			lightStrength = strength;
 			pbrStrength = emission;
 			sections.invalidate();
@@ -232,8 +234,10 @@ final class ShadeChunkGi {
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (solid == 2 && modeled) {
 				cells.putFloat(off + 24, -(model.first() + 1)).putFloat(off + 28, model.count());
-				if (model.plant())
+				if (model.plant()) {
 					ShadeGiMaterials.writePlant(cells, off, block, level, pos, model.tint());
+					cells.putFloat(off + 76, folded ? 1 : 0);
+				}
 			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
 			else if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);

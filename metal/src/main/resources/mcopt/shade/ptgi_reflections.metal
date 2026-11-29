@@ -131,7 +131,7 @@ kernel void gi_pixel_mirror(
 		uint model = 0;
 		float2 plantUV = 1e10;
 		uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, faceNormal,
-							   &model, hit.triangle_barycentric_coord, &plantUV);
+							   &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
 		device const GiCell &cell = cells[index];
 		if (cell.albedo.w <= 0 || (dot(faceNormal, -direction) <= 0 && cell.albedo.w != 3 && !model)) {
 			replaced.write(half4(0), xy);

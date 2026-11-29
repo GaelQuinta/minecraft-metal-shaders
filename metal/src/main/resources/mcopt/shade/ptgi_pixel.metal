@@ -28,8 +28,11 @@ bool gi_cutout(float2 bary [[barycentric_coord]], bool front [[front_facing]],
 	GiCutout q = *data;
 	if ((q.offset & 0x80000000u) != 0 && !front)
 		return false;
-	q.offset &= 0x7fffffffu;
+	bool mirrorBack = !front && (q.offset & 0x40000000u);
+	q.offset &= 0x3fffffffu;
 	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
+	if (mirrorBack)
+		uv.x = 1 - uv.x;
 	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
 }
 static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local, device const GiDetail *details,
@@ -677,7 +680,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
 static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
 					  thread float3 &materialNormal, thread uint *modelMaterial = nullptr, float2 bary = 0,
-					  thread float2 *plantUV = nullptr) {
+					  thread float2 *plantUV = nullptr, bool front = true) {
 	uint index = instance.info[geometryID] + (primitiveID >> 1);
 	uint packed = faces[index];
 	if (modelMaterial)
@@ -694,11 +697,13 @@ static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, de
 		float2 o = float2(oct & 255u, oct >> 8) * (2. / 255.) - 1.;
 		float3 normal = float3(o, 1. - abs(o.x) - abs(o.y));
 		normal.xy += select(float2(saturate(-normal.z)), float2(-saturate(-normal.z)), normal.xy >= 0);
-		materialNormal = normalize(normal);
+		materialNormal = front ? normalize(normal) : -normalize(normal);
 		if (plantUV) {
 			device const half *uv = (device const half *)(attrib + 6 * triangle);
 			*plantUV = float2(uv[0], uv[1]) * (1. - bary.x - bary.y) + float2(uv[2], uv[3]) * bary.x +
 					   float2(uv[4], uv[5]) * bary.y;
+			if (!front)
+				plantUV->x = 1. - plantUV->x;
 		}
 	}
 	return giIndex(cell, n);
@@ -835,7 +840,7 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	uint model = 0;
 	float2 plantUV = 1e10;
 	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal, &model,
-						  hit.triangle_barycentric_coord, &plantUV);
+						  hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
 	float3 materialNormal = normal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -d) <= 0)
 		normal = -normal;
@@ -985,7 +990,7 @@ static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAccel
 	uint model = 0;
 	float2 plantUV = 1e10;
 	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal,
-						  &model, hit.triangle_barycentric_coord, &plantUV);
+						  &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
 	float3 normal = materialNormal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -chosen.direction) <= 0)
 		normal = -normal;
@@ -1416,8 +1421,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float3 materialNormal;
 			uint model = 0;
 			float2 plantUV = 1e10;
-			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n,
-									   materialNormal, &model, hit.triangle_barycentric_coord, &plantUV);
+			uint cellIndex =
+				giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal,
+						  &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
 			normal = materialNormal;
 			solarDonor = GI_HAS_APERTURES && giSupportsLightVertex(cells[cellIndex]);
 			diffuseLightDonor = lightConnection && giSupportsLightVertex(cells[cellIndex]);

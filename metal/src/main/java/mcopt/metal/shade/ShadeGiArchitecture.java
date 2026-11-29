@@ -4,6 +4,7 @@ package mcopt.metal.shade;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -25,7 +26,11 @@ import org.lwjgl.system.MemoryUtil;
 final class ShadeGiArchitecture {
 	static final String PLANT_KEY = "mcopt.shade.ptgi.meadow";
 	record Template(int first, int count, int tint, boolean plant) {}
-	private record Surface(int[] bounds, int flags, int material) {}
+	private record Surface(int[] bounds, int flags, int material, BakedQuad quad) {
+		Surface marked(int bit) {
+			return new Surface(bounds, flags | bit, material, quad);
+		}
+	}
 	private static final int STRIDE = 16, LIMIT = 65536, MAX_SURFACES = 96, UNITS = 32768;
 	private static final Template EMPTY = new Template(0, 0, -1, false);
 	private static final Direction[] DIRECTIONS = Direction.values();
@@ -112,11 +117,13 @@ final class ShadeGiArchitecture {
 						flags |= 16;
 					int id = ShadeGiTextures.register(q, ShadeGiMaterials.mean(q.materialInfo().sprite()), mapping);
 					if (id < 2) return EMPTY;
-					faces.add(new Surface(bounds, flags, id));
+					faces.add(new Surface(bounds, flags, id, q));
 				}
 			}
 		}
 		if (faces.isEmpty() || count + faces.size() > LIMIT) return EMPTY;
+		if (plant)
+			pairFaces(faces);
 		if (surfaces == null) surfaces = MemoryUtil.memAlloc(LIMIT*STRIDE).order(ByteOrder.LITTLE_ENDIAN);
 		int first = count;
 		for (Surface face : faces) {
@@ -126,6 +133,67 @@ final class ShadeGiArchitecture {
 		}
 		return new Template(first, faces.size(), tint, plant);
 	}
+	private static final int PLANT_WINDING = 32, PAIRED_FRONT = 128, PAIRED_BACK = 256;
+
+	// A two-sided intersection can represent a single front/back pair. Layered
+	// quads sharing a rectangle retain their original tie ordering.
+	private static void pairFaces(List<Surface> faces) {
+		for (int i = 0; i < faces.size(); i++) {
+			Surface front = faces.get(i);
+			if ((front.flags & (PAIRED_FRONT | PAIRED_BACK)) != 0)
+				continue;
+			int mate = -1;
+			for (int j = 0; j < faces.size(); j++) {
+				Surface other = faces.get(j);
+				if (i == j || (other.flags & 7) != (front.flags & 7) || !Arrays.equals(front.bounds, other.bounds))
+					continue;
+				if (mate >= 0) {
+					mate = -1;
+					break;
+				}
+				mate = j;
+			}
+			if (mate <= i)
+				continue;
+			Surface back = faces.get(mate);
+			if (((front.flags ^ back.flags) & PLANT_WINDING) == 0 || !mirroredSprite(front.quad, back.quad))
+				continue;
+			faces.set(i, front.marked(PAIRED_FRONT));
+			faces.set(mate, back.marked(PAIRED_BACK));
+		}
+	}
+
+	private static boolean sameCorner(BakedQuad a, int i, BakedQuad b, int j) {
+		for (int axis = 0; axis < 3; axis++)
+			if (Math.round(a.position(i).get(axis) * UNITS) != Math.round(b.position(j).get(axis) * UNITS))
+				return false;
+		return true;
+	}
+
+	private static boolean mirroredSprite(BakedQuad a, BakedQuad b) {
+		var front = a.materialInfo();
+		var back = b.materialInfo();
+		var sprite = front.sprite();
+		if (sprite != back.sprite() || front.layer() != back.layer() || front.tintIndex() != back.tintIndex() ||
+			front.lightEmission() != back.lightEmission())
+			return false;
+		for (int i = 0; i < 4; i++) {
+			int j = 0;
+			while (j < 4 && !sameCorner(a, i, b, j))
+				j++;
+			if (j == 4)
+				return false;
+			long uv = a.packedUV(i), opposite = b.packedUV(j);
+			float u = Float.intBitsToFloat((int)(uv >>> 32)), backU = Float.intBitsToFloat((int)(opposite >>> 32));
+			float v = Float.intBitsToFloat((int)uv);
+			boolean mirrored =
+				(u == sprite.getU0() && backU == sprite.getU1()) || (u == sprite.getU1() && backU == sprite.getU0());
+			if (!mirrored || (int)uv != (int)opposite || (v != sprite.getV0() && v != sprite.getV1()))
+				return false;
+		}
+		return true;
+	}
+
 	// The two signed slopes of a vertical crossed card. Restrict each template to
 	// complete planar rectangles with the vanilla 45-degree azimuth.
 	private static int plantFlags(BakedQuad q, int[] bounds) {

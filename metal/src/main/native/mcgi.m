@@ -8,6 +8,7 @@
 	[rest release];
 	[hitAttributes release];
 	[descriptor release];
+	[foldedDescriptor release];
 	[super dealloc];
 }
 @end
@@ -503,8 +504,11 @@ static uint16_t giWindNormal(simd_float3 n) {
 		o = (simd_float2){(1 - fabsf(n.y)) * copysignf(1, n.x), (1 - fabsf(n.x)) * copysignf(1, n.y)};
 	return (uint16_t)lroundf((.5f + .5f * o.x) * 255) | (uint16_t)(lroundf((.5f + .5f * o.y) * 255) << 8);
 }
+typedef enum { GiModelBlock, GiModelPlant, GiModelPlantBack } GiModelPass;
+enum { GiUnpairedFace = 0, GiPairedFront = 1, GiPairedBack = 2 };
+
 static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids, unsigned idCount,
-						 const GiModelFace *models, int modelCount, int detailCount, bool cutout, bool plantsOnly) {
+						 const GiModelFace *models, int modelCount, int detailCount, bool cutout, GiModelPass pass) {
 	for (unsigned i = 0; i < idCount; i++) {
 		int cell = ids[i], first = -(int)cells[cell].sky[2] - 1, count = (int)cells[cell].sky[3];
 		if (!models || first < 0 || count < 1 || count > 96 || first > modelCount - count)
@@ -516,7 +520,9 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 				continue;
 			unsigned direction = face->flags & 7;
 			bool plant = direction >= 6;
-			if (plant != plantsOnly)
+			int pair = plant && cells[cell].faces[2][3] == 1 ? (face->flags >> 7) & 3 : GiUnpairedFace;
+			GiModelPass kind = !plant ? GiModelBlock : pair == GiPairedBack ? GiModelPlantBack : GiModelPlant;
+			if (kind != pass)
 				continue;
 			if ((plant && cells[cell].faces[0][3] != -1) || face->material < 2 || face->material - 2 >= detailCount)
 				return false;
@@ -556,7 +562,7 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 			v->faces[v->count / 6 - 1] |= 0x8000;
 			// w is scratch metadata. The BLAS reads only the XYZ vertex components.
 			for (int k = 1; k <= 6; k++)
-				v->data[v->count - k].w = face->material;
+				v->data[v->count - k].w = face->material | (pair << 16);
 		}
 	}
 	return true;
@@ -641,7 +647,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		}
 		int detailCount = (int)(s->details.length / sizeof(GiDetail));
 		if (ok)
-			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, false, false);
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, false, GiModelBlock);
 		c->opaqueFaces = (uint32_t)(v.count / 6);
 		// Leaves are a separate non-opaque geometry. Solid triangles retain the hardware
 		// fast path; only cutout triangles invoke an intersection function.
@@ -664,10 +670,14 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 					}
 			}
 		if (ok)
-			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, false);
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, GiModelBlock);
 		c->firstPlant = (uint32_t)(v.count / 6);
 		if (ok)
-			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, true);
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, GiModelPlant);
+		uint32_t firstReverse = (uint32_t)(v.count / 6);
+		if (ok && c->firstPlant < firstReverse)
+			ok =
+				giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, GiModelPlantBack);
 		if (c->cornerCount) {
 			c->portalCorners = malloc(c->cornerCount * sizeof(*corners));
 			if (c->portalCorners)
@@ -690,7 +700,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 						break;
 					}
 				}
-				c->modelMaterials[f - c->firstModel] = (uint16_t)v.data[f * 6].w;
+				c->modelMaterials[f - c->firstModel] = (uint16_t)(uint32_t)v.data[f * 6].w;
 			}
 		if (!ok) {
 			free(v.data);
@@ -708,6 +718,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 					hi = simd_max(hi, q[k].xyz);
 				}
 				simd_float3 mid = (lo + hi) * .5f;
+				q[4].w = (uint32_t)q[0].w >> 16;
 				q[0].w = (uint32_t)lroundf(cell->sky[0] * 15) * 8u + (uint32_t)cell->faces[1][3];
 				q[1].w = mid.x;
 				q[2].w = mid.y;
@@ -808,6 +819,43 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 						}
 						words[32 * q + 12 + t] = giWindNormal(simd_cross(vs[1].xyz - vs[0].xyz, vs[2].xyz - vs[0].xyz));
 					}
+				}
+			}
+			if (c->wind && firstReverse < c->faceCount) {
+				GiWindSource *w = c->wind;
+				w->minimum = (simd_float3){INFINITY, INFINITY, INFINITY};
+				w->maximum = -w->minimum;
+				for (uint32_t face = c->firstPlant; face < firstReverse; face++) {
+					if ((int)v.data[face * 6 + 4].w != GiPairedFront)
+						continue;
+					for (int k = 0; k < 6; k++) {
+						w->minimum = simd_min(w->minimum, v.data[face * 6 + k].xyz);
+						w->maximum = simd_max(w->maximum, v.data[face * 6 + k].xyz);
+					}
+				}
+				NSUInteger remaining = (firstReverse - c->opaqueFaces) * 2;
+				id<MTLBuffer> foldedAlpha = [d newBufferWithBytes:cutout.contents
+														   length:remaining * sizeof(GiCutout)
+														  options:MTLResourceStorageModeShared];
+				if (foldedAlpha) {
+					GiCutout *cut = foldedAlpha.contents;
+					for (uint32_t f = c->firstPlant; f < firstReverse; f++)
+						if ((int)v.data[f * 6 + 4].w == GiPairedFront) {
+							uint32_t t = (f - c->opaqueFaces) * 2;
+							cut[t].offset = (cut[t].offset & 0x7fffffffu) | 0x40000000u;
+							cut[t + 1].offset = (cut[t + 1].offset & 0x7fffffffu) | 0x40000000u;
+						}
+					NSMutableArray *compact = [[geometries mutableCopy] autorelease];
+					MTLAccelerationStructureTriangleGeometryDescriptor *alpha = [[compact.lastObject copy] autorelease];
+					alpha.triangleCount = remaining;
+					alpha.primitiveDataBuffer = foldedAlpha;
+					compact[compact.count - 1] = alpha;
+					w->foldedDescriptor = [desc copy];
+					w->foldedDescriptor.geometryDescriptors = compact;
+					desc = w->foldedDescriptor;
+					w->paired = c->faceCount - firstReverse;
+					w->retainedBytes += foldedAlpha.allocatedSize;
+					[foldedAlpha release];
 				}
 			}
 			MTLAccelerationStructureSizes sizes = [d accelerationStructureSizesWithDescriptor:desc];
@@ -1007,6 +1055,9 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		s->pending = next;
 		s->job = job;
 		s->triangles = faceCount * 2;
+		for (int i = 0; i < count; i++)
+			if (selected[i]->wind)
+				s->triangles -= 2 * selected[i]->wind->paired;
 		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
 		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.portals.length + next.mirrorLights.length +
 		           next.instances.length + next.scene.size + scratch.length;
