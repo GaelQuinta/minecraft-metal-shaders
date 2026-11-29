@@ -118,7 +118,7 @@ final class ShadeGiTextures {
 		int off = count * STRIDE;
 		for (int dim = 0; dim < 2; dim++)
 			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
-		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : t.mask != 0 ? 1 : 0);
+		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : 0);
 		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, t.mask);
 		int id = (count++) + 2;
 		mappings.put(key, id);

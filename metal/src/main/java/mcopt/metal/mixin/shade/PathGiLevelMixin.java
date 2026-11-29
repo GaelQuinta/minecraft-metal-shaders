@@ -12,8 +12,11 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class PathGiLevelMixin {
 	@Inject(method = "sendBlockUpdated", at = @At("HEAD"))
 	private void giBlock(BlockPos p, BlockState a, BlockState b, int flags, CallbackInfo ci) {
-		if (a != b)
-			ShadePathGi.changed(p.getX(), p.getY(), p.getZ());
+		if (a == b) return;
+		ShadePathGi.changed(p.getX(), p.getY(), p.getZ());
+		// A liquid's occupied height also depends on the fluid directly above it.
+		if ((p.getY() & 15) == 0 && a.getFluidState() != b.getFluidState())
+			ShadePathGi.changed(p.getX(), p.getY()-1, p.getZ());
 	}
 	@Inject(method = "setSectionDirtyWithNeighbors", at = @At("HEAD"))
 	private void giSection(int x, int y, int z, CallbackInfo ci) {
