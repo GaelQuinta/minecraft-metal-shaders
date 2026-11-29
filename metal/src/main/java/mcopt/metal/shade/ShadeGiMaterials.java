@@ -43,7 +43,9 @@ final class ShadeGiMaterials {
 	private static float waterClarity = Float.NaN;
 	private static final float[] PURE_WATER = {.26f, .07f, .035f};
 	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
-	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
+	private static final Map<BlockState, Material> farModels = new IdentityHashMap<>();
+    private static final Map<TextureAtlasSprite, float[]> farEmission = new IdentityHashMap<>();
+    private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
 	private static Object modelSet;
 	private static int pbrRevision;
 	private static final float[] LINEAR = new float[256];
@@ -60,6 +62,8 @@ final class ShadeGiMaterials {
 	static void clear() {
 		modelSet = null;
 		models.clear();
+		farModels.clear();
+		farEmission.clear();
 		glassDensity.clear();
 		colors.clear();
 		ShadeGiTextures.clear();
@@ -76,6 +80,20 @@ final class ShadeGiMaterials {
 
 	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */
 	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength, float pbrStrength) {
+        Material material = solid && state.getBlock() != Blocks.LAVA ? models.computeIfAbsent(state, ShadeGiMaterials::model) : null;
+        write(cells, offset, state, level, pos, solid, lightStrength, pbrStrength, material);
+    }
+
+    // A far-only block must not allocate texels or material indices in the local scene.
+    static boolean writeFar(ByteBuffer cells, BlockState state, ClientLevel level, BlockPos pos, float lightStrength, float pbrStrength) {
+        Material material = models.get(state);
+        if (material == null) material = farModels.computeIfAbsent(state, key -> model(key, false));
+        write(cells, 0, state, level, pos, true, lightStrength, pbrStrength, material);
+        return material.untinted != null;
+    }
+
+    private static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid,
+                              float lightStrength, float pbrStrength, Material material) {
 		if (state.getBlock() == Blocks.LAVA) {
 			// A fluid surface emits over its exposed area. Source and flowing states use
 			// ninths of a block; a continuous column is full below its topmost cell.
@@ -86,7 +104,6 @@ final class ShadeGiMaterials {
 			return;
 		}
 		if (solid) {
-			Material material = models.computeIfAbsent(state, ShadeGiMaterials::model);
 			float kind = cells.getFloat(offset+12);
 			boolean detailed = kind != 2;
 			boolean authored = kind == 1 && material.emissive && pbrStrength > 0;
@@ -241,7 +258,9 @@ final class ShadeGiMaterials {
 		cells.putFloat(offset, red/6).putFloat(offset+4, green/6).putFloat(offset+8, blue/6);
 	}
 
-	private static Material model(BlockState state) {
+	private static Material model(BlockState state) { return model(state, true); }
+
+    private static Material model(BlockState state, boolean detailedFaces) {
 		Face[] faces = new Face[6];
 		Arrays.fill(faces, UNKNOWN);
 		try {
@@ -264,8 +283,10 @@ final class ShadeGiMaterials {
 				}
 				var sprite = faceQuad == null ? model.particleMaterial().sprite() : faceQuad.materialInfo().sprite();
 				float[] mean = colors.computeIfAbsent(sprite, ShadeGiMaterials::average);
-				int detail = count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
-				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, detail >= 2 ? ShadeGiTextures.emission(sprite) : null);
+				int detail = detailedFaces && count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
+				float[] emission = detailedFaces ? (detail >= 2 ? ShadeGiTextures.emission(sprite) : null)
+                        : farEmission.computeIfAbsent(sprite, ShadeGiTextures::meanEmission);
+                faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, emission);
 			}
 		} catch (RuntimeException ignored) {
 			// A procedural model can lack a readable base sprite. Its known faces still participate.

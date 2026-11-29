@@ -12,6 +12,8 @@ build() {
 build check
 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" "${GI_WIDTH:-320}" "${GI_FILTER:-denoise}" "${GI_DIVISOR:-2}"
 if [ -z "${GI_TIMING_ONLY:-}" ]; then
+    build exterior
+    "$OUT/exterior" "$ROOT/metal/src/main/resources/mcopt/shade"
     build geometry
     "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
 fi

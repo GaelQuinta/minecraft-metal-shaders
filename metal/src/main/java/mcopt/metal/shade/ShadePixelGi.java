@@ -78,7 +78,7 @@ public final class ShadePixelGi {
 		if (!ShadePathGi.ready()) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
@@ -93,7 +93,7 @@ public final class ShadePixelGi {
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
 			movingLights = ShadePathGi.traceMovingLights() && mcopt.metal.shade.light.DynLights.hasGiSources();
-			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (movingLights ? 4 : 0));
+			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLights ? 4 : 0));
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			active = true;

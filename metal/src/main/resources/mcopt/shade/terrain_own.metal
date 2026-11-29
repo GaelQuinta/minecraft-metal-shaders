@@ -82,6 +82,7 @@ struct SoGiReceiver {
 	float emissionRatio;
 	half mirrorNormal;
 	bool mirror;
+	bool far;
 };
 #endif
 
@@ -256,7 +257,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl)
 #ifdef SO_GI_RECEIVER
-			, gi != nullptr ? &gi->replaced : nullptr, sl.giControl.w > 0.5
+			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5
 #endif
 			);
 #ifdef SO_GI_RECEIVER
@@ -269,7 +270,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl
 #ifdef SO_GI_RECEIVER
-			, gi != nullptr && sl.giControl.w > 0.5 ? &gi->replaced : nullptr
+			, gi != nullptr && !gi->far && sl.giControl.w > 0.5 ? &gi->replaced : nullptr
 #endif
 			);
 #ifdef SHADE_COLOR_LIGHT
@@ -277,7 +278,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
 		radiance += colored;
 #ifdef SO_GI_RECEIVER
-		if (gi != nullptr && sl.giControl.w > 0.5) gi->replaced += colored;
+		if (gi != nullptr && !gi->far && sl.giControl.w > 0.5) gi->replaced += colored;
 #endif
 #endif
 #if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT) && !defined(SHADE_LEAN_ABOVE)
@@ -302,7 +303,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		float3 moving = float3(wetAlbedo) * sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
 		radiance += moving;
 #ifdef SO_GI_RECEIVER
-		if (gi != nullptr && (uint(sl.giControl.y) & 4u) != 0) gi->replaced += moving;
+		if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0) gi->replaced += moving;
 #endif
 #endif
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
@@ -339,7 +340,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				radiance = radiance*diffuseShare + (env*F*materialAo+direct*F)*sl.user3.z;
 #ifdef SO_GI_RECEIVER
 				if (gi != nullptr) {
-					if ((uint(sl.giControl.y) & 1u) != 0 && metal && rough <= .075 && sl.user3.z >= 1.0) {
+					if (!gi->far && (uint(sl.giControl.y) & 1u) != 0 && metal && rough <= .075 && sl.user3.z >= 1.0) {
 						// Replace only the environment term. The direct sun highlight, weather, and
 						// the pack's own emissive texels stay in the upstream scene colour.
 						gi->mirror = true;
@@ -369,7 +370,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SO_GI_RECEIVER
 			// Covered opaque emitters get their actual block emission in the resolve. Put the
 			// heuristic in the replacement term so a missed ray keeps its original color.
-			if (gi != nullptr && !foliage && !gi->mirror) gi->replaced += glow;
+			if (gi != nullptr && !foliage && !gi->mirror && !gi->far) gi->replaced += glow;
 #endif
 		}
 #ifdef SHADE_WEATHER
@@ -755,7 +756,12 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 			&& debug == 0 && shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - sl.giScene.xyz;
 		float3 edge = min(local, sl.giScene.w - local);
-		weight = smoothstep(1.0, 3.0, min3(edge.x, edge.y, edge.z));
+		float inside = min3(edge.x, edge.y, edge.z);
+        weight = smoothstep(1.0, 3.0, inside);
+        if ((uint(sl.giControl.y) & 2u) != 0u && !SHADE_CAMERA_UNDERWATER(sf) && !dims && inside < 0 && float(skyLight) > .3 && n.y >= 0.0h) {
+            guide.far = true;
+            weight = smoothstep(0.0, 3.0, -inside);
+        }
 	}
 #endif
 	float3 radiance;
@@ -974,7 +980,8 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
-		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? giPackMirrorGuide(n, weight) : giPackGuide(n, weight, foliage));
+		half geometry = guide.far ? giPackFarGuide(n, weight, foliage) : giPackGuide(n, weight, foliage);
+		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? giPackMirrorGuide(n, weight) : geometry);
 		// Material normal maps affect direct lighting. The traced surface needs its geometric
 		// normal to locate the solid/air boundary of the actual block.
 		out.rasterDepth = in.fragCoord.z;

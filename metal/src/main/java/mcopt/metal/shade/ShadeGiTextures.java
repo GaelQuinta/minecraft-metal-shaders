@@ -156,13 +156,22 @@ final class ShadeGiTextures {
 			for (int b = 0; b < Math.min(4, mask.length-first); b++) word |= (mask[first+b] & 255) << (8*b);
 			pixels.putInt(4*used++, word);
 		}
-		float[] emission = new float[3];
-		for (int i = 0; i < mask.length; i++) {
-			int color = pixels.getInt(4*(start+i));
-			float intensity = (mask[i]&255) / (255f * mask.length);
-			for (int c=0; c<3; c++) emission[c] += intensity * ShadeGiMaterials.linear(color >> (16-c*8) & 255);
-		}
-		return new Texture(start, w, h, firstWord+1, emission);
-	}
+        return new Texture(start, w, h, firstWord+1, meanEmission(sprite));
+    }
+    static float[] meanEmission(TextureAtlasSprite sprite) {
+        var contents = sprite.contents();
+        byte[] mask = ShadePbr.emissionMask(contents.name());
+        if (mask == null) return null;
+        int srcW=contents.width(), srcH=contents.height(), w=Math.min(64,srcW), h=Math.min(64,srcH);
+        if (mask.length != w*h) return null;
+        var image = ((GiSpriteAccess) contents).mcopt$giSourceImage();
+        float[] emission = new float[3];
+        for (int y=0; y<h; y++) for (int x=0; x<w; x++) {
+            int color = image.getPixel((2*x+1)*srcW/(2*w),(2*y+1)*srcH/(2*h));
+            float intensity = (mask[x+y*w]&255) / (255f * mask.length);
+            for (int c=0; c<3; c++) emission[c] += intensity * ShadeGiMaterials.linear(color >> (16-c*8) & 255);
+        }
+        return emission;
+    }
 	private ShadeGiTextures() {}
 }

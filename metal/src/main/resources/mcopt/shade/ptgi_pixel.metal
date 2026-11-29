@@ -580,7 +580,7 @@ kernel void gi_pixel_trace(
 	float3 local = position - p.grid.xyz, n = guide.normal;
 	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
 	int side = int(p.grid.w);
-	bool valid = !guide.mirror && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
+	bool valid = !guide.mirror && !guide.far && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
 	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
 		int3 swap = solid;
@@ -712,6 +712,7 @@ static GiComposed giComposeResult(float4 scene, float3 transported) {
 }
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
+                                 device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
                                  float4 baseColor [[color(0)]], texture2d<half, access::read> filtered [[texture(1)]],
                                  texture2d<half, access::read> raw [[texture(2)]],
                                  texture2d<half, access::read> material [[texture(3)]],
@@ -739,7 +740,12 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		}
 		float3 position = giUnproject(float2(xy) + .5, z, p);
 		if (guide.entity) guide.coverage = float(replaced.read(xy).a);
-		if (p.settings.y == 0 && !guide.foliage && !guide.entity) {
+        if (guide.far) {
+            float3 at=position-far.origin.xyz, origin=at;
+            uint metadata=0;
+            guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
+        }
+		if (p.settings.y == 0 && !guide.foliage && !guide.entity && !guide.far) {
 			bool fluid = false;
 			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
 			// Keep animated primary lava, including on the edge of a traced wall.
@@ -756,7 +762,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			if (sample.a < .5)
 				continue;
 			half4 normalSample = guideNormal.read(uv);
-			if ((normalSample.w > .5h) != guide.entity || dot(float3(normalSample.xyz), guide.normal) < .95)
+			if (normalSample.w != (guide.far ? 2.h : guide.entity ? 1.h : 0.h) || dot(float3(normalSample.xyz), guide.normal) < .95)
 				continue;
 			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
 			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);

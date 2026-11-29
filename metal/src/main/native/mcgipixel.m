@@ -1,5 +1,6 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 #import "mcgi.h"
+#import "mcfargi.h"
 #if __has_include(<MetalFX/MTLFXTemporalDenoisedScaler.h>)
 #import <MetalFX/MetalFX.h>
 #define GI_HAS_METALFX_DENOISER 1
@@ -20,8 +21,14 @@ typedef struct {
 	id<MTLFunction> mirrorFunction, cutout;
 	int mirrorTried;
 	id<MTLFunction> vs, fs, wetFs;
+	id<MTLComputePipelineState> farTrace;
+	bool farTried;
+	id<MTLFunction> farFunction;
+	GiFarState *far;
+	id<MTLBuffer> lastFarData;
 	id<MTLComputePipelineState> environmentPipeline;
 	id<MTLTexture> environment;
+	bool environmentReady;
 	NSMutableDictionary *composites;
 	id<MTLTexture> material, rasterDepth, replaced, waterLight;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
@@ -153,6 +160,9 @@ void mc_gipixel_free(GiPixel *s) {
 	giRayRelease(&s->mirror);
 	[s->mirrorFunction release];
 	[s->cutout release];
+	[s->lastFarData release];
+	[s->farFunction release];
+	[s->farTrace release];
 	[s->vs release];
 	[s->fs release];
 	[s->wetFs release];
@@ -181,6 +191,7 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 			return NULL;
 		}
 		s->ctx = ctx;
+        s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
 		if (environment) s->environmentPipeline = [ctx->device newComputePipelineStateWithFunction:environment error:&e];
@@ -427,7 +438,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		traceParams.settings.w = 1;
 	id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI per-pixel hardware paths";
-	traceParams.environment.w = giPrepareEnvironment(s,c,p);
+	s->environmentReady = giPrepareEnvironment(s,c,p);
+	traceParams.environment.w = s->environmentReady;
 	[c setTexture:s->environment ?: s->material atIndex:22];
 	bool guide = p->sun.w > 0 && g->portalCount && s->guided.pipeline && simd_any(p->sky.xyz > 0);
 	if (!giRayBind(c, guide ? &s->guided : &s->trace, g->texels)) {
@@ -475,6 +487,52 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	s->entityHistoryReady = p->movers.w != 0;
 	return YES;
 }
+
+int mc_gipixel_set_far(GiPixel *s, GiFarState *far) {
+    if (!s) return 0;
+    s->far = far;
+    if (!far) { [s->lastFarData release]; s->lastFarData=nil; return 0; }
+    if (!s->farTried && s->farFunction) {
+        s->farTried = true;
+        NSError *error=nil;
+        s->farTrace=[s->ctx->device newComputePipelineStateWithFunction:s->farFunction error:&error];
+        if (!s->farTrace) fprintf(stderr, "[mcopt] Distant GI pipeline: %s\n",error.localizedDescription.UTF8String);
+    }
+    return s->farTrace && mc_fargi_scene(far);
+}
+static GiFarParams giPixelFarParams(GiPixel *s, const GiPixelParams *p, GiScene *near) {
+    const GiFarScene *far=mc_fargi_scene(s->far);
+    if (!far || !s->farTrace) return (GiFarParams){0};
+    return (GiFarParams){
+        .origin={p->grid.x+(far->worldX-near->params.worldOrigin[0]), p->grid.y-near->params.worldOrigin[1],
+                 p->grid.z+(far->worldZ-near->params.worldOrigin[2]), 0},
+        .info={far->side,far->side*far->side*(sizeof(GiFarCell)/4),!s->lastFarData ? 2u : (s->lastFarData != far->data),0}
+    };
+}
+static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *near,
+                            id<MTLTexture> depth) {
+    const GiFarScene *far=mc_fargi_scene(s->far);
+    if (!far || !s->farTrace) return;
+    GiFarParams params=giPixelFarParams(s,p,near);
+    id<MTLComputeCommandEncoder> c=mc_profiled_compute(enc,cb,MTLDispatchTypeSerial);
+    c.label=@"GI distant exterior hardware paths";
+    [c setComputePipelineState:s->farTrace];
+    [c setAccelerationStructure:far->scene atBufferIndex:16];
+    [c setBuffer:far->data offset:0 atIndex:17];
+    [c setBytes:&params length:sizeof(params) atIndex:18];
+    GiPixelParams skyParams = *p;
+    skyParams.environment.w = s->environmentReady;
+    [c setBytes:&skyParams length:sizeof(skyParams) atIndex:3];
+    [c setTexture:s->environment ?: s->material atIndex:22];
+    id<MTLTexture> tex[]={s->material,s->rasterDepth,depth,s->raw,s->diffuse,s->normal,nil,nil,s->motion,nil,s->mask,nil,s->reactive};
+    [c setTextures:tex withRange:NSMakeRange(0,13)];
+    [c dispatchThreads:MTLSizeMake(s->w,s->h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+    [c endEncoding]; [c release];
+    if (s->lastFarData != far->data) {
+        [s->lastFarData release]; s->lastFarData=[far->data retain];
+    }
+}
+
 static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p) {
 	id<MTLTexture> result = s->raw;
 #if GI_HAS_METALFX_DENOISER
@@ -524,7 +582,7 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 }
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
-                           id<MTLTexture> result, id<MTLBuffer> cells, bool wet) {
+                           id<MTLTexture> result, GiScene *near, bool wet) {
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = scene;
 	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -540,7 +598,11 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[r setRenderPipelineState:compose];
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
-	[r setFragmentBuffer:cells offset:0 atIndex:2];
+	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
+    const GiFarScene *far=mc_fargi_scene(s->far);
+    GiFarParams params=giPixelFarParams(s,p,near);
+    [r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
+    [r setFragmentBytes:&params length:sizeof(params) atIndex:4];
 	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,
 	                        depth,  s->normal, s->depth,    s->diffuse};
 	[r setFragmentTextures:ins withRange:NSMakeRange(1, 9)];
@@ -587,8 +649,9 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 			return 0;
 		if (!giPixelTrace(s, g, enc, cb, p, depth, gpu))
 			return 0;
+		giPixelFarTrace(s, enc, cb, p, g, depth);
 		id<MTLTexture> result = giPixelDenoise(s, cb, p);
-		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g->cells, wet);
+		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		currentWaterLight = wet ? s->waterLight : nil;
 		return s->denoisedLast ? 2 : 1;
 	}

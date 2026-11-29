@@ -25,12 +25,19 @@ static inline half giPackMirrorGuide(half3 normal, float coverage) {
 	uint face = axis*2 + uint(normal[axis] < 0);
 	return as_type<half>(ushort(0x6800u + (face << 8) + uint(round(saturate(coverage) * 255))));
 }
+static inline half giPackFarGuide(half3 n, float coverage, bool foliage) {
+    uint axis = n.x != 0.0h ? 0u : n.y != 0.0h ? 1u : 2u;
+    uint band = axis * 2u + uint(n[axis] < 0.0h) + (foliage ? 6u : 0u);
+    return as_type<half>(ushort(0xc400u + (band << 10u) + uint(round(saturate(coverage) * 1023.0))));
+}
+
 struct GiGuide {
 	float3 normal;
 	float coverage;
 	bool foliage;
 	bool entity;
 	bool mirror;
+	bool far;
 };
 static inline GiGuide giUnpackGuide(half alpha) {
 	uint payload = as_type<ushort>(alpha);
@@ -54,7 +61,15 @@ static inline GiGuide giUnpackGuide(half alpha) {
 		g.mirror = true;
 		return g;
 	}
-	if (band < 1u || band > 12u) return g;
+	if (payload >= 0xc400u && payload < 0xf400u) {
+        uint bits = payload - 0xc400u, code = bits >> 10u, face = code % 6u;
+        g.normal[face >> 1u] = (face & 1u) != 0u ? -1.0 : 1.0;
+        g.foliage = code >= 6u;
+        g.coverage = float(bits & 1023u) / 1023.0;
+        g.far = true;
+        return g;
+    }
+    if (band < 1u || band > 12u) return g;
 	g.foliage = band > 6u;
 	uint face = band - (g.foliage ? 7u : 1u);
 	g.normal[face >> 1u] = (face & 1u) != 0u ? -1.0 : 1.0;

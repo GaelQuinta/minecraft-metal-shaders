@@ -31,6 +31,7 @@ public final class ShadePathGi {
 		running = true;
 		try {
 			ShadeChunkGi.frame(ctx, level, frame);
+			ShadeFarGi.frame(ctx, level, frame);
 		} catch (Throwable e) {
 			fail(e);
 		}
@@ -38,7 +39,7 @@ public final class ShadePathGi {
 
 	/** Dirty callbacks can arrive before entering a world or between rendered frames. */
 	public static void changed(int x, int y, int z) {
-		if (world != null) ShadeChunkGi.blockChanged(x, y, z);
+		if (world != null) { ShadeChunkGi.blockChanged(x, y, z); ShadeFarGi.changed(x>>4, y, z>>4); }
 	}
 
 	public static void skyChanged(int x, int y, int z) {
@@ -46,7 +47,7 @@ public final class ShadePathGi {
 	}
 
 	public static void sectionChanged(int x, int y, int z) {
-		if (world != null) ShadeChunkGi.sectionChanged(x, y, z);
+		if (world != null) { ShadeChunkGi.sectionChanged(x, y, z); ShadeFarGi.changed(x, (y<<4)+15, z); }
 	}
 
 	public static boolean traceMovingLights() {
@@ -66,6 +67,7 @@ public final class ShadePathGi {
 		running = false;
 		failed = false;
 		ShadePixelGi.close();
+		ShadeFarGi.close();
 		ShadeChunkGi.close();
 	}
 
