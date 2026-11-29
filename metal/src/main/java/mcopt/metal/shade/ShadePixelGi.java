@@ -19,7 +19,7 @@ public final class ShadePixelGi {
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, lastFrame;
-	private static boolean active, resolvedThisFrame, history;
+	private static boolean active, resolvedThisFrame, history, mirrors;
 	private static int sequence, lastOptions, previousSide;
 	private static double prevX, prevY, prevZ;
 	private static String status = "preparing";
@@ -31,6 +31,7 @@ public final class ShadePixelGi {
 			return Linker.nativeLinker().downcallHandle(MetalBridge.library().find(name).orElseThrow(), FunctionDescriptor.of(result, args));
 		}
 		static final MethodHandle NEW = function("mc_gipixel_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			BEGIN = function("mc_gipixel_begin", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -77,18 +78,21 @@ public final class ShadePixelGi {
 		if (!ShadePathGi.ready()) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
 					if (state == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 				} finally { MemoryUtil.memFree(source); }
 			}
+			mirrors = Live.b("mcopt.shade.ptgi.reflections", false) && ShadePbr.strength("specular") > 0
+				&& (int) Native.MIRRORS.invokeExact(state) != 0;
 			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, divisor(), dynamic ? 1 : 0);
 			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
+			look.putFloat(ShadeLook.GI_CONTROL + 4, mirrors ? 1f : 0f);
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			active = true;
@@ -126,6 +130,7 @@ public final class ShadePixelGi {
 				p.putFloat(288 + k*4, daylight ? frame.sky.light[k] : 0f);
 				p.putFloat(304 + k*4, daylight ? frame.sky.ambientSky[k] : 0f);
 			}
+			p.putFloat(284, mirrors ? 1f : 0f);
 			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);

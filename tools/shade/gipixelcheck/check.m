@@ -341,6 +341,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 	check(fabs(light[0].areaDistribution.y - low/(low + high)) < 1e-6, "liquid selection tracks exposed area");
 }
 #include "transmission.h"
+#include "reflections.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -662,6 +663,7 @@ int main(int argc, char **argv) {
 		fluidFaces(g, cells, &gp);
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
+		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);

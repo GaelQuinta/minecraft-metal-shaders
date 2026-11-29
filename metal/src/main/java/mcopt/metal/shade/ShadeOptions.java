@@ -108,6 +108,8 @@ public final class ShadeOptions {
 				"Filtra la luz indirecta con MetalFX cuando está disponible.", "Reconstruct diffuse lighting with MetalFX when available.", true),
 			toggle("mcopt.shade.ptgi.blockLights", "Luces de bloques trazadas", "Traced block lights",
 				"Incluye antorchas y bloques emisores en el trazado.", "Trace nearby torches and emissive blocks, including their bounced light.", true),
+			toggle("mcopt.shade.ptgi.reflections", "Reflejos de metal pulido", "Polished metal reflections",
+				"Traza reflejos en metales muy lisos de un pack labPBR.", "Trace reflections on very smooth metals in a labPBR resource pack.", false),
 			pct("mcopt.shade.ptgi.strength", "Intensidad del rebote", "Traced bounce strength",
 				"Al 100% se usa la energía del rebote calculada.", "At 100%, use the calculated bounce energy.", 0, 400, 100),
 			choice("mcopt.shade.ptgi.view", "Vista de iluminación", "Traced lighting view",

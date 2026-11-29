@@ -72,7 +72,7 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 
 static NSString *fixtureShaders(NSString *dir) {
 	NSMutableString *source = [NSMutableString string];
-	for (NSString *name in @[ @"ptgi.metal", @"ptgi_guides.metal", @"ptgi_pixel.metal" ]) {
+	for (NSString *name in @[ @"ptgi.metal", @"ptgi_guides.metal", @"ptgi_pixel.metal", @"ptgi_reflections.metal" ]) {
 		NSError *error = nil;
 		NSString *part = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
 		                                           encoding:NSUTF8StringEncoding

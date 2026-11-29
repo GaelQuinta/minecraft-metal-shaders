@@ -80,6 +80,8 @@ struct SoGiReceiver {
 	float3 albedo;
 	float3 replaced;
 	float emissionRatio;
+	half mirrorNormal;
+	bool mirror;
 };
 #endif
 
@@ -333,8 +335,17 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				radiance = radiance*diffuseShare + (env*F*materialAo+direct*F)*sl.user3.z;
 #ifdef SO_GI_RECEIVER
 				if (gi != nullptr) {
-					gi->albedo *= diffuseShare;
-					gi->replaced *= diffuseShare;
+					if ((uint(sl.giControl.y) & 1u) != 0 && metal && rough <= .075 && sl.user3.z >= 1.0) {
+						// Replace only the environment term. The direct sun highlight, weather, and
+						// the pack's own emissive texels stay in the upstream scene colour.
+						gi->mirror = true;
+						gi->mirrorNormal = dot(float3(n), N) > .99999 ? half(0) : giPackEntityNormal(N);
+						gi->albedo = F * (materialAo * sl.user3.z);
+						gi->replaced = env * gi->albedo;
+					} else {
+						gi->albedo *= diffuseShare;
+						gi->replaced *= diffuseShare;
+					}
 				}
 #endif
 			}
@@ -354,7 +365,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SO_GI_RECEIVER
 			// Covered opaque emitters get their actual block emission in the resolve. Put the
 			// heuristic in the replacement term so a missed ray keeps its original color.
-			if (gi != nullptr && !foliage) gi->replaced += glow;
+			if (gi != nullptr && !foliage && !gi->mirror) gi->replaced += glow;
 #endif
 		}
 #ifdef SHADE_WEATHER
@@ -959,12 +970,12 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float transmission = airTransmission * (1.0 - fogValue * sf.fogColor.a);
-		out.albedo = half4(half3(guide.albedo * transmission), giPackGuide(n, weight, foliage));
+		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? giPackMirrorGuide(n, weight) : giPackGuide(n, weight, foliage));
 		// Material normal maps affect direct lighting. The traced surface needs its geometric
 		// normal to locate the solid/air boundary of the actual block.
 		out.rasterDepth = in.fragCoord.z;
 		out.replaced = half4(half3(clamp(guide.replaced * (ex * transmission), -60000.0, 60000.0)),
-			half(min(guide.emissionRatio, 60000.0)));
+			guide.mirror ? guide.mirrorNormal : half(min(guide.emissionRatio, 60000.0)));
 	}
 #endif
 	return out;

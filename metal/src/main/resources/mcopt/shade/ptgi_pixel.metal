@@ -148,16 +148,12 @@ static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, fl
 }
 // Evaluate the pack's emission mask at the actual sampled surface position for
 // both estimators. Explicit samples and BSDF hits must see the same emitted radiance.
-static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGrid cells,
-                             thread const GiLightSampler &sampler) {
-	if ((uint(light.power.w) & 65536u) == 0) return light.power.rgb;
-	device const GiCell &cell = cells[uint(light.distribution.z)];
+static float3 giAuthoredPower(device const GiCell &cell, float3 local, float3 normal, thread const GiLightSampler &sampler) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float id = cell.faces[axis*2 + uint(normal[axis] > 0)].w;
 	if (id < 2) return 0;
 	GiDetail m = sampler.details[uint(id)-2];
 	if (!m.texture.w) return 0;
-	float3 local = position - floor(light.position.xyz);
 	float4 p = float4(local, 1);
 	float2 uv = saturate(float2(dot(m.u, p), dot(m.v, p)));
 	uint2 size = m.texture.yz, texel = min(uint2(uv*float2(size)), size-1);
@@ -165,6 +161,10 @@ static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGr
 	uint mask = sampler.texels[m.texture.w-1 + index/4];
 	float intensity = float((mask >> (8*(index%4))) & 255u)/255.0;
 	return intensity * cell.sky.w * giTexturedMaterial(cell, normal, local, sampler.details, sampler.texels);
+}
+static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGrid cells, thread const GiLightSampler &sampler) {
+	if ((uint(light.power.w) & 65536u) == 0) return light.power.rgb;
+	return giAuthoredPower(cells[uint(light.distribution.z)],position-floor(light.position.xyz),normal,sampler);
 }
 // A binary search by cell index avoids a per-hit loop over all emitters.
 static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
@@ -424,7 +424,7 @@ kernel void gi_pixel_trace(
 	float3 local = position - p.grid.xyz, n = guide.normal;
 	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
 	int side = int(p.grid.w);
-	bool valid = guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
+	bool valid = !guide.mirror && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
 	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
 		int3 swap = solid;
@@ -552,6 +552,13 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 	float3 irradiance = 0, emission = 0;
 	float total = 0;
 	if (guide.coverage > 0 && z > 0 && abs(rasterDepth.read(xy).x - z) < 1e-7) {
+		if (guide.mirror) {
+			half4 reflection = replaced.read(xy);
+			float weight = guide.coverage * float(reflection.a);
+			if (p.settings.y == 2) return float4(mix(float3(.45,.02,.01),float3(.02,.7,.07),weight), 1);
+			if (p.settings.y == 1 || p.settings.y == 3) return float4(max(float3(reflection.rgb)*weight, 0.0), 1);
+			return float4(clamp(color + float3(reflection.rgb)*weight, 0.0, 60000.0), baseColor.a);
+		}
 		float3 position = giUnproject(float2(xy) + .5, z, p);
 		if (guide.entity) guide.coverage = float(replaced.read(xy).a);
 		if (p.settings.y == 0 && !guide.foliage && !guide.entity) {

@@ -18,11 +18,19 @@ static inline half giPackEntityNormal(float3 n) {
 	return as_type<half>(ushort(0x8400u + q.x + (q.y << 7u)));
 }
 
+// Polished surfaces reuse otherwise unassigned positive half values. Eight bits of
+// range falloff are sufficient for blending at the edge of the traced region.
+static inline half giPackMirrorGuide(half3 normal, float coverage) {
+	uint axis = normal.x != 0 ? 0u : normal.y != 0 ? 1u : 2u;
+	uint face = axis*2 + uint(normal[axis] < 0);
+	return as_type<half>(ushort(0x6800u + (face << 8) + uint(round(saturate(coverage) * 255))));
+}
 struct GiGuide {
 	float3 normal;
 	float coverage;
 	bool foliage;
 	bool entity;
+	bool mirror;
 };
 static inline GiGuide giUnpackGuide(half alpha) {
 	uint payload = as_type<ushort>(alpha);
@@ -37,6 +45,13 @@ static inline GiGuide giUnpackGuide(half alpha) {
 		g.normal = normalize(n);
 		g.coverage = 1;
 		g.entity = true;
+		return g;
+	}
+	if (payload >= 0x6800u && payload < 0x6e00u) {
+		uint face = (payload - 0x6800u) >> 8;
+		g.normal[face >> 1] = face & 1u ? -1.0 : 1.0;
+		g.coverage = float(payload & 255u)/255.0;
+		g.mirror = true;
 		return g;
 	}
 	if (band < 1u || band > 12u) return g;

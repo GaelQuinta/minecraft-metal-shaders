@@ -1,0 +1,91 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Full-resolution first specular hit on opt-in polished labPBR conductors. The original
+// material guide doubles as the Fresnel factor and the replaced guide holds the raster
+// environment. A miss keeps that environment, including the upstream sky and clouds.
+static float3 giMirrorEmission(device const GiCell &cell, float3 localHit, float3 normal, float3 material,
+                               thread const GiLightSampler &sampler) {
+	if (!any(cell.emission.rgb > 0)) return 0;
+	if (cell.emission.w == 2) return giAuthoredPower(cell,localHit,normal,sampler) * (GI_PI*GI_SURFACE_POWER);
+	if (cell.albedo.w == 4) return cell.emission.rgb * (GI_PI*GI_SURFACE_POWER);
+	return material / max(giMaterial(cell,normal), .01) * cell.emission.rgb * GI_VISIBLE_POWER;
+}
+kernel void gi_pixel_mirror(
+    GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
+    device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
+    device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]], constant uint4 &lightCounts [[buffer(6)]],
+    device const GiGeometry *geometry [[buffer(8)]], intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
+    device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
+    device const GiLightBin *bins [[buffer(12)]], device const GiLightReference *references [[buffer(13)]],
+    constant GiAbsorbers &absorbers [[buffer(14)]], constant int4 &worldOrigin [[buffer(15)]],
+    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
+    depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::read_write> replaced [[texture(3)]],
+    uint2 xy [[thread_position_in_grid]]) {
+	if (any(xy >= uint2(p.screen.xy))) return;
+	half4 receiver = material.read(xy);
+	GiGuide guide = giUnpackGuide(receiver.a);
+	if (!guide.mirror) return;
+	half4 original = replaced.read(xy);
+	replaced.write(half4(0), xy);
+	float z = depth.read(xy);
+	if (z <= 0 || abs(rasterDepth.read(xy).x - z) >= 1e-7) return;
+	float2 pixel = float2(xy) + .5;
+	float3 position = giUnproject(pixel, z, p);
+	float3 origin = position - p.grid.xyz + .003*guide.normal;
+	uint n = uint(p.grid.w);
+	if (any(origin < 0) || any(origin >= float(n))) return;
+	float3 shadingNormal = original.a == 0 ? guide.normal : giUnpackGuide(original.a).normal;
+	float3 incident = normalize(position - giUnproject(pixel, 1.0, p));
+	float3 direction = reflect(incident, shadingNormal);
+	if (dot(direction,guide.normal) <= 0) direction = reflect(incident,guide.normal);
+
+	GiGrid cells = giGrid(cellStorage);
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	ray path(origin,direction,.001,max(100.0,p.grid.w*1.75));
+	auto hit = trace.intersect(path,scene,alpha);
+	if (hit.type == intersection_type::none) return;
+	float3 faceNormal;
+	uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
+	device const GiCell &cell = cells[index];
+	if (cell.albedo.w <= 0) return;
+	float3 normal = faceNormal;
+	if (dot(normal,-direction) <= 0) {
+		if (cell.albedo.w != 3) return;
+		normal = -normal;
+	}
+	float3 hitPosition = origin + hit.distance*direction;
+	uint3 block = uint3(index % n,(index/n) % n,index/(n*n));
+	float3 albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
+	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels};
+	float3 radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
+	float3 sampleOrigin = hitPosition + .003*normal;
+	float cosine = max(0.0,dot(normal,p.lightDir.xyz));
+	if (cosine > 0 && any(p.sun.rgb > 0)) {
+		GiIntersector shadow;
+		shadow.assume_geometry_type(geometry_type::triangle);
+		shadow.accept_any_intersection(true);
+		if (shadow.intersect(ray(sampleOrigin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none)
+			radiance += albedo * p.sun.rgb * cosine * giExteriorVisibility(sampleOrigin,p.lightDir.xyz,cells,n)
+			          * giTransmission(sampleOrigin,p.lightDir.xyz,path.max_distance,cells,n,absorbers);
+	}
+	if (any(albedo > 0)) {
+		// Stable world-space samples stop a static reflection from sparkling when the camera
+		// turns or the rolling scene moves by one section. Reflected emissive detail stays sharp.
+		uint3 world = uint3(worldOrigin.xyz) + block;
+		uint seed = giHash(world.x ^ giHash(world.y) ^ giHash(world.z));
+		uint rng = seed;
+		uint samples = clamp(p.control.x*2u,2u,8u);
+		float3 diffuse = 0;
+		for (uint i=0;i<samples;i++) {
+			if (p.settings.w > .5)
+				diffuse += giLocalLight(sampleOrigin,normal,scene,sampler,p.settings.w>1.5,rng,cells,n,absorbers,alpha);
+			float3 d = giCosineSample(normal,giPrimarySample(seed,i));
+			diffuse += giPixelIncoming(sampleOrigin,d,scene,faces,cells,sampler,p,geometry,max(dot(normal,d),0.0)/GI_PI,
+			                           rng,absorbers,alpha,details,texels);
+		}
+		radiance += albedo * diffuse / float(samples);
+	}
+	float3 reflected = radiance * giTransmission(origin,direction,hit.distance,cells,n,absorbers) * float3(receiver.rgb) * gpu[44];
+	float3 correction = p.settings.y == 0 ? reflected - float3(original.rgb) : reflected;
+	replaced.write(half4(half3(clamp(correction,-60000.0,60000.0)),1),xy);
+}
