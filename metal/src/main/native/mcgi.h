@@ -77,7 +77,7 @@ typedef struct {
 	NSArray *leaves, *windSources;
 	GiParams params;
 	uint32_t lightCount, areaLightCount, binCount, portalCount;
-	bool directionalBins;
+	bool directionalBins, localPoints;
 	uint64_t serial;
 	GiChanges changes;
 	GiAbsorbers absorbers;

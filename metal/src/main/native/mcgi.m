@@ -1189,7 +1189,8 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params,
 	                    .lights = [s->current.lights retain], .lightCount = s->current.lightCount,
 	                    .lightBins = [s->current.lightBins retain], .lightReferences = [s->current.lightReferences retain],
-	                    .binCount = s->current.binCount, .directionalBins = s->current.directionalBins};
+	                    .binCount = s->current.binCount, .directionalBins = s->current.directionalBins,
+	                    .localPoints = s->current.localPoints};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
 	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
 	                  s->current.instances.length + s->current.scene.size;

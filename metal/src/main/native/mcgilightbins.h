@@ -142,9 +142,51 @@ static bool giReuseLightBins(const GiScene *old, GiScene *next, GiGrid grid,
 	next->lightReferences = [old->lightReferences retain];
 	next->binCount = old->binCount;
 	next->directionalBins = old->directionalBins;
+	next->localPoints = old->localPoints;
 	return true;
 }
 
+// Score light arriving at the six faces of each two-block cell. A nearby point
+// must supply at least 40% of the estimated local power to receive its own
+// proposal. The estimate chooses a sampling distribution. It never sets visibility.
+static bool giNominateLocalPoints(uint16_t *indices, const GiLight *lights, uint32_t count, uint32_t side) {
+	const uint32_t entries = 6 * side * side * side;
+	memset(indices, 0, entries * sizeof(*indices));
+	float *best = calloc(2 * entries, sizeof(*best));
+	if (!best) return false;
+	float *total = best + entries;
+	const simd_int3 last = {(int)side-1, (int)side-1, (int)side-1};
+	for (uint32_t i = 0; i < count; i++) {
+		simd_float3 emitter = lights[i].position.xyz;
+		bool point = lights[i].position.w == 0;
+		float power = simd_dot(lights[i].power.xyz, (simd_float3){.2126f, .7152f, .0722f});
+		simd_int3 lo = simd_max((simd_int3){0}, __builtin_convertvector((emitter-7.f)*.5f, simd_int3));
+		simd_int3 hi = simd_min(last, __builtin_convertvector((emitter+7.f)*.5f, simd_int3));
+		for (int z = lo.z; z <= hi.z; z++) for (int y = lo.y; y <= hi.y; y++) for (int x = lo.x; x <= hi.x; x++) {
+			simd_float3 delta = emitter - (simd_float3){2*x+1, 2*y+1, 2*z+1};
+			float d2 = fmaxf(.75f, simd_length_squared(delta));
+			if (d2 > 49) continue;
+			float intensity = power * (point ? 1.f : 1.5f) / (d2 * sqrtf(d2));
+			uint32_t row = 6 * (x + side * (y + side*z));
+			for (uint32_t face = 0; face < 6; face++) {
+				float forward = (face & 1) ? delta[face/2] : -delta[face/2];
+				float weight = intensity * (.5f + forward);
+				total[row+face] += fmaxf(0.f, weight);
+				if (point && weight > .035f && weight > best[row+face]) {
+					best[row+face] = weight;
+					indices[row+face] = (uint16_t)(i + 1);
+				}
+			}
+		}
+	}
+	bool active = false;
+	for (uint32_t i = 0; i < entries; i++) {
+		if (best[i] < .4f * total[i]) indices[i] = 0;
+		active |= indices[i] != 0;
+	}
+	free(best);
+	return active;
+}
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) {
 	if (scene->lightCount < 8) return;
 	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
@@ -177,10 +219,26 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 		free(patches); patches=NULL; rows=volume;
 	}
 	size_t header=patches ? volume*6*sizeof(uint16_t) : 0;
-	id<MTLBuffer> selections=[device newBufferWithLength:header+(size_t)rows*columns*sizeof(GiLightBin) options:MTLResourceStorageModeShared];
-	id<MTLBuffer> members=[device newBufferWithLength:scene->lightCount*sizeof(GiLightReference) options:MTLResourceStorageModeShared];
+	size_t selectionBytes = header + (size_t)rows * columns * sizeof(GiLightBin);
+	size_t memberBytes = scene->lightCount * sizeof(GiLightReference);
+	uint32_t localSide = scene->params.info[0] / 2;
+	size_t localBytes = (size_t)6 * localSide * localSide * localSide * sizeof(uint16_t);
+	// Bound the off-thread work to about two million source/cell pairs even in
+	// a densely modded scene, and share the existing eight MiB lookup budget.
+	if (scene->lightCount > 4096 || scene->areaLightCount == scene->lightCount ||
+	    selectionBytes + memberBytes + localBytes > 8*1024*1024) localBytes = 0;
+	id<MTLBuffer> selections=[device newBufferWithLength:selectionBytes options:MTLResourceStorageModeShared];
+	id<MTLBuffer> members=[device newBufferWithLength:memberBytes+localBytes options:MTLResourceStorageModeShared];
+	if (!members && localBytes) {
+		localBytes = 0;
+		members = [device newBufferWithLength:memberBytes options:MTLResourceStorageModeShared];
+	}
 	if (!selections||!members) { free(occupancy); free(patches); [selections release]; [members release]; return; } // The global flux distribution is always valid.
 	GiLightReference *refs=members.contents;
+	if (localBytes) {
+		uint16_t *indices = (uint16_t *)(refs + scene->lightCount);
+		scene->localPoints = giNominateLocalPoints(indices, lights, scene->lightCount, localSide);
+	}
 	uint32_t first=0;
 	uint32_t occupied[512];
 	for(uint32_t i=0;i<volume;i++){

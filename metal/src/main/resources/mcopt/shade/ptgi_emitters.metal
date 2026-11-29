@@ -192,7 +192,7 @@ struct GiDirectSample {
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
-                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false, bool alternateStratum = false) {
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false, bool alternateStratum = false, uint excludedPoint = ~0u) {
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
@@ -210,7 +210,9 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		u=sample.active?choice.y:giRandom(rng);
 		lo=bin.first;hi=lo+bin.count-1;
 		while(lo<hi){uint mid=(lo+hi)/2;if(sampler.references[mid].cdf<u)lo=mid+1;else hi=mid;}
-		l=lights[sampler.references[lo].index];
+		uint index = sampler.references[lo].index;
+		if (index == excludedPoint) return {};
+		l=lights[index];
 		selection=bin.probability*l.areaDistribution.z;
 	} else {
 		uint hi=count-1;
@@ -282,6 +284,28 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	}
 	return {response*emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u};
 }
+// At a primary diffuse receiver, split a dominant point from the ordinary
+// two-stratum estimate. Its selection probability in this separate integral is one.
+static uint giPrimaryPoint(float3 origin, float3 normal, thread const GiLightSampler &sampler,
+                           thread GiDirectSample &point) {
+	if (!(sampler.counts.w & 1024u) || !sampler.counts.y) return ~0u;
+	uint side = (sampler.counts.z << (sampler.counts.w & 255u)) / 2;
+	uint3 cell = min(uint3(max(origin, 0.)) / 2u, uint3(side-1));
+	float3 n = abs(normal);
+	uint axis = n.x > n.y ? 0u : 1u;
+	if (n.z > n[axis]) axis = 2u;
+	device const ushort *indices = reinterpret_cast<device const ushort *>(sampler.references + sampler.counts.x);
+	uint entry = indices[6*giIndex(cell, side) + 2*axis + uint(normal[axis] > 0)];
+	if (!entry) return ~0u;
+	GiLight light = sampler.lights[entry-1];
+	float3 delta = light.position.xyz - origin;
+	if (dot(delta, normal) <= .05) return ~0u;
+	float d2 = dot(delta, delta), distance = sqrt(d2);
+	float3 direction = delta / distance;
+	float cosine = dot(normal, direction);
+	point = {light.power.rgb * (cosine / max(d2, .25)), direction, distance, 0, 0u};
+	return entry-1;
+}
 struct GiShadowEdit {
 	constant GiChanges *bounds;
 	bool crosses;
@@ -328,18 +352,34 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5) {
 		bool area = p.settings.w > 1.5;
-		chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf);
+		GiDirectSample point = {};
+		uint excluded = sample.active && scatter.strength == 0 && cameraAreaPdf == 0
+		              ? giPrimaryPoint(origin, normal, sampler, point) : ~0u;
+		chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf,false,false,excluded);
 		if (sample.active && sampler.counts.x > 1) {
 			// Each candidate estimates the full RGB incident light with its own MIS weight.
 			// Resample their average by luminance so the pair needs one visibility ray.
 			GiDirectSample alternate = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,
-			                                           scatter,sample,cameraAreaPdf,false,true);
+			                                           scatter,sample,cameraAreaPdf,false,true,excluded);
 			float firstWeight = dot(chosen.value,luminance), secondWeight = dot(alternate.value,luminance);
 			float sum = firstWeight + secondWeight;
 			if (sum > 0) {
 				bool chooseSecond = giRandom(rng)*sum < secondWeight || firstWeight == 0;
 				if (chooseSecond) chosen = alternate;
 				chosen.value *= .5*sum / (chooseSecond ? secondWeight : firstWeight);
+			}
+		}
+		if (excluded != ~0u) {
+			// The remaining sources and this point are disjoint. Their sum can use
+			// the same single shadow ray by resampling the two RGB contributions.
+			float remaining = dot(chosen.value, luminance);
+			float pointWeight = dot(point.value, luminance);
+			float combined = remaining + pointWeight;
+			if (pointWeight > 0 && (remaining == 0 || giRandom(rng) * combined < pointWeight)) {
+				chosen = point;
+				chosen.value *= combined / pointWeight;
+			} else if (remaining > 0) {
+				chosen.value *= combined / remaining;
 			}
 		}
 	}

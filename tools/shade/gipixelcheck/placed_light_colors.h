@@ -1,8 +1,26 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Twelve unequal point lights illuminate a neutral wall. A second wall hides seven
 // sources. Analytic per-channel irradiance tests the RGB resampling and visibility PDFs.
+static void checkLocalPointSelection(void) {
+	enum { side = 8, entries = 6 * side * side * side };
+	uint16_t indices[entries];
+	GiLight sources[4] = {0};
+	for (unsigned i = 0; i < 4; i++) {
+		sources[i].position = (simd_float4){9, 7, 7, 0};
+		sources[i].power = (simd_float4){1, 1, 1, 0};
+	}
+	unsigned face = 6 * (3 + side*(3 + side*3));
+	check(giNominateLocalPoints(indices, sources, 1, side), "isolated bright point is eligible");
+	check(indices[face+1] == 1 && indices[face] == 0, "point selection respects receiver facing");
+	check(!giNominateLocalPoints(indices, sources, 4, side) && indices[face+1] == 0,
+	      "four equally bright points retain ordinary stratified sampling");
+	sources[0].position.w = 1;
+	check(!giNominateLocalPoints(indices, sources, 1, side), "finite source keeps its area sampling density");
+}
+
 static void checkPlacedLightColors(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
                                    id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	checkLocalPointSelection();
 	const simd_int3 positions[] = {{11,9,10},{7,10,11},{14,7,12},{12,12,11},{5,6,18},{19,11,16},
 	                               {13,16,17},{22,8,10},{12,12,22},{16,19,14},{4,17,15},{25,15,24}};
 	const simd_float3 power[] = {{2.2,.9,.28},{.35,.65,1.4},{2,.65,.25},{.5,.3,1.6},{.4,1.6,.6},{1.9,.6,.3},
@@ -21,7 +39,7 @@ static void checkPlacedLightColors(GiPixel *s, GiState *g, Enc *enc, id<MTLTextu
 			for (unsigned k=0; k<3; k++) lamp->emission[k]=power[j][k];
 		}
 		publish(g,cells,gp);
-		check(g->current.lightCount==count,"all colored point emitters published");
+		check(g->current.lightCount==count && g->current.localPoints,"all colored points and the receiver lookup published");
 		simd_double3 reference=0, measured=0;
 		for (int y=h/4; y<3*h/4; y++) for (int x=w/4; x<3*w/4; x++) {
 			int rx=(x+.5f)*p.screen.x/w, ry=(y+.5f)*p.screen.y/h;
