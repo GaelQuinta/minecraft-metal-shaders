@@ -27,7 +27,8 @@ enum {
 	GI_RAY_CONDUCTORS = 1u << 6,
 	GI_RAY_MIRROR_POINTS = 1u << 8,
 	GI_RAY_REUSE = 1u << 9,
-	GI_RAY_LIGHT_PATHS = 1u << 10
+	GI_RAY_LIGHT_PATHS = 1u << 10,
+	GI_RAY_SECONDARY = 1u << 11
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
@@ -236,6 +237,7 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 // Optional flags specialize only kernels which actually use them. A failed variant is
 // cached and the caller can retain a simpler working path. Compilation is render-thread only.
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~GI_RAY_SECONDARY;
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
 	for (GiRayVariant *v = s->variants; v; v = v->next)
@@ -248,7 +250,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->ray.flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10};
+	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10, 11};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -700,6 +702,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	if (reuse) flags |= GI_RAY_REUSE;
 	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
+	// Compile the extra source connections only when they can sample a path.
+	// A failed optional specialization keeps the existing diffuse integrator.
+	if (p->control.y > 1 && (p->control.x & (1u<<21)) &&
+	    (lightPaths || (guide && p->sun.w > 3.5f && simd_any(p->sun.xyz > 0)))) {
+		uint32_t requested = rayFlags | GI_RAY_SECONDARY | (connected ? GI_RAY_DISTANT : 0);
+		if (giRayVariant(s, GI_DIFFUSE_KERNEL, requested)) {
+			flags |= GI_RAY_SECONDARY;
+			rayFlags |= GI_RAY_SECONDARY;
+		}
+	}
 	GiRayPipeline *diffuse = connected ? giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_DISTANT) : NULL;
 	if (connected && !diffuse && (flags & GI_RAY_MIRROR_POINTS)) {
 		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,(rayFlags & ~GI_RAY_MIRROR_POINTS) | GI_RAY_DISTANT);

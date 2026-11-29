@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // A neutral near receiver and red patch share the same geometric plane. The
 // visible receiver can get red light only via the white wall across from it.
 // Numerically integrate lamp -> red -> white -> receiver, independently of MIS.
@@ -51,6 +52,7 @@ static void checkSecondaryLightConnection(GiPixel *s, GiState *g, Enc *e, id<MTL
 		publish(g,cells,gp);
 		int candidates[]={0,1,1,4,1},modes[]={0,0,1,1,1};
 		int phases=blocked||removed?1:5;
+		double primaryOnlyMse=0;
 		for(int k=0;k<phases;k++) {
 			int mode=phases==1?1:modes[k],count=phases==1?1:candidates[k],bounces=k==4?1:2;
 			int frames=phases==1||bounces==1?20:320;
@@ -72,6 +74,8 @@ static void checkSecondaryLightConnection(GiPixel *s, GiState *g, Enc *e, id<MTL
 			double mean=sum/(frames*covered),se=sqrt(fmax(0,sumFrame2/frames-mean*mean)/(frames-1));
 			printf("DEEP-EMITTER scene=%d count=%d mode=%d bounces=%d mean=%.9g integral=%.9g se=%.8g raw_mse=%.8g first16_mse=%.8g\n",
 			       variant,count,mode,bounces,mean,reference,se,mse/(frames*covered),denError/(16*covered));fflush(stdout);
+			if(reference && k==1)primaryOnlyMse=mse;
+			if(reference && k==2)check(mse < .12*primaryOnlyMse,"secondary emitter connection reduces folded transport variance");
 			if(!reference)check(mse==0,"shutter, removed light and one-bounce limit reject the folded path");
 			else check(fabs(mean-reference)<reference*.06+4*se,"three-surface transport follows independent quadrature");
 		}

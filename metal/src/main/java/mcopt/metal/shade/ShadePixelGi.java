@@ -164,7 +164,7 @@ public final class ShadePixelGi {
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
 			boolean windowSun = portals && daylight && Live.b("mcopt.shade.ptgi.windowSun", true);
 			int emitterPaths = lights ? Math.clamp(Live.i("mcopt.shade.ptgi.emitterPaths", 0), 0, 8) : 0;
-			boolean secondaryEmitters = emitterPaths > 0 && bounces > 1 && Live.b("mcopt.shade.ptgi.secondaryEmitterPaths", false);
+			boolean secondaryEmitters = bounces > 1 && Live.b("mcopt.shade.ptgi.secondaryEmitterPaths", false);
 			boolean reuse = lights && Live.b(ShadePathGi.DEEP_BOUNCES, false);
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);

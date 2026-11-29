@@ -154,6 +154,8 @@ constant bool GI_HAS_CONDUCTORS [[function_constant(6)]];
 constant bool GI_HAS_MIRROR_POINTS [[function_constant(8)]];
 constant bool GI_LIGHT_PATHS_SWITCH [[function_constant(10)]];
 constant bool GI_HAS_LIGHT_PATHS = is_function_constant_defined(GI_LIGHT_PATHS_SWITCH) && GI_LIGHT_PATHS_SWITCH;
+constant bool GI_SECONDARY_SWITCH [[function_constant(11)]];
+constant bool GI_HAS_SECONDARY = is_function_constant_defined(GI_SECONDARY_SWITCH) && GI_SECONDARY_SWITCH;
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.
@@ -196,6 +198,14 @@ static GiPortalGuide giPortalGuide(float3 p, float3 normal, int3 air, uint side,
 	guide.index = solar ? entry-1u : 0;
 	guide.mix = dot(delta,normal) > 0 ? .5 : 0;
 	return guide;
+}
+// The sun must enter through this opening from the same side as the exterior.
+static GiPortalGuide giSolarWindow(float3 origin, float3 normal, int3 air, uint side, GiGrid cells,
+                                   device const uint *portals, float3 sun) {
+	GiPortalGuide window = giPortalGuide(origin, normal, air, side, cells, portals, true);
+	if ((window.center[window.axis] - origin[window.axis]) * sun[window.axis] <= .001)
+		window.span.x = 0;
+	return window;
 }
 static float giContinuationPdf(float3 p, float3 n, float3 d, GiPortalGuide guide) {
 	float cosine = max(dot(n, d), 0.0) / GI_PI;
@@ -995,6 +1005,11 @@ static float giSolarPatchPdf(GiPortalGuide window, float3 hit, float3 normal, fl
 struct GiSolarSample {
 	float4 atFace, incoming;
 };
+static GiSolarSample giCachedSolar(GiPortalGuide window, device const GiSolarSample *samples, float mode, thread uint &rng) {
+	uint count = 1u << (2u * (uint(mode) - 1u));
+	uint sample = min(uint(giRandom(rng) * count), count - 1u);
+	return samples[window.index * count + sample];
+}
 template <typename Exterior>
 static GiSolarSample giSolarDonor(GiPortalGuide window, float2 uv, GiAcceleration scene, device const ushort *faces,
                                   GiGrid cells, device const GiDetail *details, device const uint *texels,
@@ -1199,7 +1214,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               constant GiAbsorbers &absorbers,
                               intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
-                              device const GiLightVertexPool *secondaryEmitters = nullptr) {
+                              device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -1241,6 +1256,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			receiverNormal = normal;
 			previousCameraAreaPdf=0;
 			lightConnection=false;
+			if (GI_HAS_SECONDARY) sunWindow = {};
 			direction = giCosine(normal,rng);
 			// At an exterior vertex continuation is the sole estimator for a near emitter.
 			bsdfPdf = -1;
@@ -1316,7 +1332,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
 			shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
 				intersection_type::none && giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
-			float solarPdf = bounce == 0 && solarDonor && scatter.strength == 0 ?
+			float solarPdf = (GI_HAS_SECONDARY || bounce == 0) && solarDonor && scatter.strength == 0 ?
 			    giSolarPatchPdf(sunWindow,hitPosition,normal,direction,hit.distance,p.lightDir.xyz) : 0;
 			float weight = solarPdf > 0 ? giMis(bsdfPdf,solarPdf) : 1;
 			float sunPdf;
@@ -1324,6 +1340,18 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			result += throughput * response *
 					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
 					  weight * cosine * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) * p.settings.x;
+		}
+		// Store the window of the competing light path for the next camera hit.
+		// The two techniques share the camera prefix and its diffuse throughput.
+		if (GI_HAS_SECONDARY) sunWindow = {};
+		if (GI_HAS_SECONDARY && GI_HAS_APERTURES && !tail.training && secondarySun && bounce == 0 && bounce + 1 < bounces && scatter.strength == 0) {
+			int3 air = int3(floor(origin));
+			if (all(air >= 0) && all(air < int(n)))
+				sunWindow = giSolarWindow(origin,normal,air,n,cells,sampler.portals,p.lightDir.xyz);
+			if (sunWindow.span.x > 0) {
+				GiSolarSample donor = giCachedSolar(sunWindow,secondarySun,p.sun.w,rng);
+				result += throughput * p.settings.x * giConnectSolar(donor,origin,normal,sunWindow,aperture,scene,cells,p,absorbers,alpha);
+			}
 		}
 		if (!tail.training && GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces)
 			result += throughput *
@@ -1474,9 +1502,7 @@ kernel void gi_pixel_trace(
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		GiPortalGuide sunWindow = {};
 		if (GI_HAS_APERTURES && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
-			sunWindow = giPortalGuide(origin,n,air,side,cells,portals,true);
-			if ((sunWindow.center[sunWindow.axis]-origin[sunWindow.axis])*p.lightDir[sunWindow.axis] <= .001)
-				sunWindow.span.x = 0;
+			sunWindow = giSolarWindow(origin,n,air,side,cells,portals,p.lightDir.xyz);
 		}
 		for (uint i = 0; i < samples; i++) {
 			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
@@ -1490,8 +1516,7 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
 				GiSolarSample donor;
 				if (p.sun.w > 3.5) {
-					uint count=1u<<(2u*(uint(p.sun.w)-1u));
-					donor=solarSamples[sunWindow.index*count + min(uint(giRandom(rng)*count),count-1u)];
+					donor = giCachedSolar(sunWindow,solarSamples,p.sun.w,rng);
 				} else {
 					float2 uv=float2(giRandom(rng),giRandom(rng));
 					if (GI_HAS_REMOTE) {
@@ -1506,7 +1531,8 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			uint connections = GI_HAS_LIGHT_PATHS ? (p.control.x >> 16u) & 15u : 0u;
-			device const GiLightVertexPool *secondaryEmitters = connections && (p.control.x & (1u << 21)) ? &lightVertices : nullptr;
+			device const GiSolarSample *secondarySun = GI_HAS_SECONDARY && GI_HAS_APERTURES && p.sun.w > 3.5 && any(p.sun.rgb > 0) ? solarSamples : nullptr;
+			device const GiLightVertexPool *secondaryEmitters = GI_HAS_SECONDARY && connections ? &lightVertices : nullptr;
 			if (connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
@@ -1519,10 +1545,10 @@ kernel void gi_pixel_trace(
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters);
+					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun);
 				} else {
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters);
+					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun);
 				}
 			}
 		}
