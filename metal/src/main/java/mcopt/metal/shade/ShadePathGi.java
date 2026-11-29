@@ -7,6 +7,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 public final class ShadePathGi {
 	static final String KEY = "mcopt.shade.ptgi";
 	static final String DIRECT_PRESENT = KEY + ".directPresent";
+	static final String FRAME_INTERPOLATION = KEY + ".frameGeneration";
 	static final boolean DIRECT_PRESENT_DEFAULT = true;
 	private static volatile ClientLevel world;
 	private static volatile boolean running;
@@ -63,6 +64,10 @@ public final class ShadePathGi {
 		return running && !failed && Live.b(DIRECT_PRESENT, DIRECT_PRESENT_DEFAULT);
 	}
 
+	public static boolean frameInterpolation() {
+		return running && !failed && Live.b(FRAME_INTERPOLATION, Boolean.getBoolean("mcopt.metal.framegen"));
+	}
+
 	static boolean ready() { return running && !failed && ShadeChunkGi.ready(); }
 
 	static void fail(Throwable cause) {
@@ -83,6 +88,6 @@ public final class ShadePathGi {
 	static String debugPart() {
 		if (!Live.b(KEY, false)) return "";
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
-		return " · GI " + status;
+		return " · GI " + status + mcopt.metal.FrameGen.status();
 	}
 }

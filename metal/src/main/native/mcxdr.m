@@ -372,7 +372,7 @@ static void dumpMaybe(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int valid) {
 
 // Composes src (the game's finished RGBA8 frame) and this frame's excess into dst (RGBA16Float: a staging slot, or the drawable
 // with flip = 1) on cb. Returns 0 if it couldn't (the caller falls back to its own copy).
-int mc_xdr_compose(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int flip) {
+static int xdrComposeImage(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int flip, BOOL consume) {
 	if (!ensurePipelines(cb.device)) return 0;
 	@autoreleasepool {
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -400,10 +400,20 @@ int mc_xdr_compose(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> d
 		[r setFragmentBytes:&p length:sizeof p atIndex:0];
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[r endEncoding];
-		if (!flip) dumpMaybe(cb, dst, valid);
+		if (consume && !flip) dumpMaybe(cb, dst, valid);
 	}
-	xdrValid = 0;
+	if (consume) xdrValid = 0;
 	return 1;
+}
+
+// Before the HUD, MetalFX captures the exact extended-linear world. The actual present
+// still owns the registered highlight/base textures and consumes them after the HUD.
+int mc_xdr_snapshot(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst) {
+	return xdrComposeImage(cb, src, dst, 0, NO);
+}
+
+int mc_xdr_compose(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int flip) {
+	return xdrComposeImage(cb, src, dst, flip, YES);
 }
 
 // ---- the final pass's two targets (shade's MRT variant of mc_shade_pass) ---------------------------------------------------

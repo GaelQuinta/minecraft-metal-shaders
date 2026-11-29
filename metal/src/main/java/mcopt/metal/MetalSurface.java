@@ -67,7 +67,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 	}
 	// Native transition flags leave layer settings to configure or retire a closed window.
 	private static final int RECONFIGURE = -1, CLOSE = -2;
-	private boolean paced, vsync, giDirect;
+	private boolean paced, vsync, giDirect, interpolating;
 	/** (1.1.1) the display whose refreshes the pacer follows, as last logged (PACE_FOLLOW), and a frame counter for the check. */
 	private int loggedDisplay, paceFrames, refreshFrames;
 	private final long ctx;
@@ -85,6 +85,8 @@ final class MetalSurface implements GpuSurfaceBackend {
 	@Override
 	public void configure(GpuSurface.Configuration config) {
 		boolean vsync = config.presentMode() == GpuSurface.PresentMode.FIFO;
+		FrameGen.invalidate();
+		this.interpolating = false;
 		this.vsync = vsync;
 		this.giDirect = mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.directPresentation();
 		this.paced = !vsync && PACE;
@@ -115,8 +117,21 @@ final class MetalSurface implements GpuSurfaceBackend {
 		// mcopt.rec hook: the opt-in recorder (-Dmcopt.rec, mcopt.metal.rec) takes the finished frame, GUI included. Rec.ON is a constant false without it.
 		if (mcopt.metal.rec.Rec.ON) mcopt.metal.rec.Rec.frame(this.encoder, textureView);
 		boolean giDirect = mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.directPresentation();
-		if (giDirect != this.giDirect) {
+		FrameGen generator = FrameGen.forPresent(this.encoder);
+		boolean interpolate = generator != null;
+		if (giDirect != this.giDirect || interpolate != this.interpolating) {
+			if (this.interpolating && !interpolate) FrameGen.suspend();
+			this.interpolating = interpolate;
 			this.giDirect = giDirect;
+			boolean sync = !interpolate && this.vsync && (VSYNC_DIRECT || giDirect);
+			Native.presentTransition(this.layer, interpolate || this.vsync || PACE_SYNC && this.paced && !giDirect ? 1 : 0, interpolate || sync || giDirect);
+			FrameWait.setVsync(sync, sync ? Native.layerRefreshHz(this.layer) : 0);
+		}
+		if (generator != null) {
+			if (generator.frame(textureView, this.layer)) return;
+			// A full interpolation ring still delivers this real image with Minecraft's presentation policy.
+			FrameGen.endUnpaired();
+			this.interpolating = false;
 			boolean sync = this.vsync && (VSYNC_DIRECT || giDirect);
 			Native.presentTransition(this.layer, this.vsync || PACE_SYNC && this.paced && !giDirect ? 1 : 0, sync || giDirect);
 			FrameWait.setVsync(sync, sync ? Native.layerRefreshHz(this.layer) : 0);
@@ -162,7 +177,8 @@ final class MetalSurface implements GpuSurfaceBackend {
 	@Override
 	public void present() {
 		// The present was scheduled on the frame's command buffer in blitFromTexture and happens when it's committed.
-		if (this.vsync && (VSYNC_DIRECT || this.giDirect)) FrameWait.paceVsync();
+		if (this.interpolating) FrameGen.afterPresentation();
+		else if (this.vsync && (VSYNC_DIRECT || this.giDirect)) FrameWait.paceVsync();
 	}
 
 	@Override
@@ -172,6 +188,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 
 	@Override
 	public void close() {
+		FrameGen.release();
 		FrameWait.setVsync(false, 0);
 		Native.presentTransition(this.layer, CLOSE, false);
 		SDLMetal.SDL_Metal_DestroyView(this.view);

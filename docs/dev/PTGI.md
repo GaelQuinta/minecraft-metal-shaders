@@ -6,6 +6,8 @@ The default captures a 64-block cube around the camera. At 50% tracing resolutio
 
 **Direct frame presentation** is enabled while path tracing is active. Each real render presents from its own Metal command buffer. Minecraft VSync uses FIFO when enabled and immediate presentation when disabled. The switch takes effect in game and can also be set at startup with `mcopt.shade.ptgi.directPresent`. Disabling the option restores the renderer’s regular presentation policy. Menus and worlds that cannot run path tracing use that policy automatically.
 
+**Experimental MetalFX frame interpolation** can display one generated image between consecutive game frames. Enable it in Lighting or set `mcopt.shade.ptgi.frameGeneration=true`. It requires macOS 26 or later and a MetalFX-compatible GPU. Both SDR and extended-linear Display P3 output are supported. It synchronizes the generated and real image to separate display refreshes. Menus, world changes, abrupt camera cuts and unsupported configurations use real frames. Each input sample still corresponds to a real game frame. The native status display reports rendered frames and physically displayed real and generated images separately. Run the independent [SDR and HDR midpoint test](../../tools/shade/framegencheck/run.sh) to check reconstruction and dynamic-resolution depth.
+
 ## Rendering
 
 * The renderer builds Metal acceleration structures from loaded Minecraft sections. Full blocks, supported partial-block shapes, alpha-tested leaves and exposed lava surfaces have world-space geometry. Secondary terrain hits read per-face texture coordinates, linear albedo and biome tint.
