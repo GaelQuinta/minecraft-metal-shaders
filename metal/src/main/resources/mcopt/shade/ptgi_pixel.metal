@@ -603,7 +603,7 @@ static float3 giPrimaryEmission(float3 position, float3 normal, float3 material,
 		return 0;
 	return material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
 }
-constant bool giStoreWaterLight [[function_constant(0)]];
+constant bool giStoreWaterLight [[function_constant(7)]];
 struct GiComposed {
 	float4 scene [[color(0)]];
 	float4 waterLight [[color(1), function_constant(giStoreWaterLight)]];

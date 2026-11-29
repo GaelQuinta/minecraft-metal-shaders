@@ -178,10 +178,10 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		s->vs = [lib newFunctionWithName:@"gi_pixel_vs"];
 		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
 		bool wet = false;
-		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:0];
+		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->fs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		wet = true;
-		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:0];
+		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		id<MTLFunction> ifn = [[lib newFunctionWithName:@"gi_pixel_trace"] autorelease];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
