@@ -128,8 +128,10 @@ static void checkWindowCase(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene
 		}
 	double mse[2] = {0}, early[2] = {0}, means[2] = {0}, reference = 0;
 	int count = s->w * s->h;
-    // Absorption reduces the cosine estimator's signal-to-noise ratio in the stained window.
-    int frames=w.redDensity>0 ? 256 : 64;
+	// Keep the number of measured receiver paths at least as large as the default
+	// 320-pixel run. In a small image an unguided ray rarely finds a narrow opening.
+	int frames = w.redDensity > 0 ? 256 : 64;
+	frames = (frames * MAX(valid, 2800) + valid - 1) / MAX(valid, 1);
 	for (int i = 0; i < count; i++)
 		reference += expected[i];
 	for (int mode = 0; mode < 2; mode++) {
