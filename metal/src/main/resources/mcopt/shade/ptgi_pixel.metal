@@ -78,6 +78,7 @@ struct GiLightSampler {
 	device const uint *mirrorLights;
 	device const GiReuseEntry *reuse;
 	device GiReuseSample *training;
+	uint refresh;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -1288,7 +1289,11 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
     bool known = entry.key == key && entry.count >= 2;
     uint stride = known ? 16u : 8u;
     float3 history = known ? float3(entry.r, entry.g, entry.b) : float3(0);
-    if ((giHash(rng ^ 0x48b7e8adu) & (stride - 1)) != 0) return history;
+    // Start with independent updates to learn newly visible surfaces. Once 16
+    // observations have accumulated, neighboring lanes refresh together while
+    // the current pixel continues displaying independent previous-frame history.
+    uint refresh = known && entry.count >= 16 ? sampler.refresh : giHash(rng ^ 0x48b7e8adu);
+    if ((refresh & (stride - 1)) != 0) return history;
 
     GiIntersector trace;
     trace.assume_geometry_type(geometry_type::triangle);
@@ -1672,6 +1677,7 @@ kernel void gi_pixel_trace(
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
 			sunWindow = giSolarWindow(origin,n,air,side,cells,portals,p.lightDir.xyz);
 		}
+		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
 		for (uint i = 0; i < samples; i++) {
 			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
 			if (guide.plant) {
@@ -1684,6 +1690,7 @@ kernel void gi_pixel_trace(
 					sampleKey ^= 0x17e58d5fu;
 				sequence >>= 1;
 			}
+			if (GI_HAS_REUSE) sampler.refresh = refresh + 7u*i;
 			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};

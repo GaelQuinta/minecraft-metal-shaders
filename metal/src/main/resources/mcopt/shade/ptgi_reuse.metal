@@ -75,6 +75,16 @@ static uint giSuffixKey(uint key, uint depth, float3 surface, GiGrid cells, uint
     return key | (depth << 28);
 }
 
+// Keep refresh rays coherent within each 8x8 trace threadgroup. One of every
+// 4x4 groups trains on each frame, and each group trains once per 16 frames.
+// An independent rotation for each larger region breaks a repeating screen grid.
+static uint giReuseRefresh(uint2 pixel, uint frame) {
+    uint2 group = pixel >> 3u;
+    uint rank = (group.x & 3u) | ((group.y & 3u) << 2u);
+    uint rotation = giHash((group.x >> 2u) ^ ((group.y >> 2u) * 0x27d4eb2du));
+    return rank + rotation + 5u*frame;
+}
+
 static bool giReuseContinuation(device const GiReuseEntry *table, device GiReuseSample *samples, uint key, uint frame,
 								uint seed, float3 surfaceWeight, thread float3 &radiance, thread GiReusePath &tail) {
 	uint slot = giReuseSlot(table, key, frame);
