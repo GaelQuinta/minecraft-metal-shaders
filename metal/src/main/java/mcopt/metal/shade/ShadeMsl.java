@@ -154,7 +154,7 @@ public final class ShadeMsl {
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + ShadeWeather.prelude(translucent)
+			+ prelude() + resource("ptgi_guides.metal") + "\n" + ShadeWeather.prelude(translucent)
 			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
 	}
 

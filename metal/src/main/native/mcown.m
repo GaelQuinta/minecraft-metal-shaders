@@ -774,7 +774,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	// including blended surfaces that don't write depth.
 	bool capture = shadeFs >= 0 && hdrTarget && enc->colorCount == 4
 		&& enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
-		&& enc->colors[2].pixelFormat == MTLPixelFormatRGBA32Float
+		&& enc->colors[2].pixelFormat == MTLPixelFormatR32Float
 		&& enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;
 	int fragFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (capture ? 4 : 0);
 	double shadeT0 = shadeFs >= 0 ? CFAbsoluteTimeGetCurrent() : 0;  // (mcopt-shade: mco_shade_built)

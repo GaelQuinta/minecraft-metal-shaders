@@ -15,7 +15,7 @@ import static java.lang.foreign.ValueLayout.*;
 
 /** Traces from rasterized receiver guides and composites diffuse radiance before the HDR post effects. */
 public final class ShadePixelGi {
-	private static final int MATERIAL_FORMAT = 115, NORMAL_DEPTH_FORMAT = 125; // RGBA16F, RGBA32F
+	private static final int MATERIAL_FORMAT = 115, RASTER_DEPTH_FORMAT = 55; // RGBA16F, R32F
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, lastFrame;
@@ -48,7 +48,7 @@ public final class ShadePixelGi {
 	}
 
 	public static boolean captureFormats(int[] formats) {
-		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == NORMAL_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
+		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
 	private static int divisor() {
@@ -57,7 +57,7 @@ public final class ShadePixelGi {
 
 	static boolean active() { return active; }
 	static boolean needsResolve() { return active && !resolvedThisFrame; }
-	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, NORMAL_DEPTH_FORMAT, MATERIAL_FORMAT}; }
+	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, RASTER_DEPTH_FORMAT, MATERIAL_FORMAT}; }
 	static long[] targets(long scene) { return new long[] {scene, guides[0], guides[1], guides[2]}; }
 	static String status() { return status; }
 	static void resetHistory() { history = active = false; }
@@ -77,7 +77,7 @@ public final class ShadePixelGi {
 		if (!ShadePathGi.ready()) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);

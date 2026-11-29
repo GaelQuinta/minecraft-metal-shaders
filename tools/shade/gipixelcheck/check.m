@@ -291,7 +291,9 @@ int main(int argc, char **argv) {
 		char err[8192] = {0};
 		GiState *g = mc_gi_new(&ctx, err, sizeof err);
 		check(g != NULL, err);
-		GiPixel *s = mc_gipixel_new(&ctx, [src stringByAppendingString:pix].UTF8String, err, sizeof err);
+		NSString *guides = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_guides.metal"]
+		                                         encoding:NSUTF8StringEncoding error:nil];
+		GiPixel *s = mc_gipixel_new(&ctx, [[src stringByAppendingString:guides] stringByAppendingString:pix].UTF8String, err, sizeof err);
 		check(s != NULL, err);
 		int n = 32;
 		GiCell *cells = calloc(n * n * n, sizeof(*cells));
@@ -347,9 +349,10 @@ int main(int argc, char **argv) {
 		rp.depthAttachment.storeAction = MTLStoreActionStore;
 		[[mc_frame_cmd(&enc) renderCommandEncoderWithDescriptor:rp] endEncoding];
 		_Float16 a[4] = {.8, .8, .8, 1}, base[4] = {.5, .5, .5, 1};
-		float normal[4] = {0, 0, 1, z};
+		uint16_t encoded = (5u << 11u) | 2047u; // +Z, full coverage
+		memcpy(a + 3, &encoded, sizeof encoded);
 		fill(&enc, s->material, a, 8);
-		fill(&enc, s->normalDepth, normal, 16);
+		fill(&enc, s->rasterDepth, &z, 4);
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);

@@ -336,7 +336,7 @@ kernel void gi_pixel_trace(
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
-    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> normalDepth [[texture(1)]],
+    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
     texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
     texture2d<half, access::write> specular [[texture(6)]], texture2d<half, access::write> roughness [[texture(7)]],
@@ -348,21 +348,21 @@ kernel void gi_pixel_trace(
 	uint2 raster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
 	float2 uv = (float2(raster) + .5) / p.screen.xy;
 	float z = depth.read(raster);
-	float4 nd = normalDepth.read(raster);
-	float4 mat = float4(material.read(raster));
+	half4 mat = material.read(raster);
+	GiGuide guide = giUnpackGuide(mat.a);
 	float4 h = p.invViewProj * float4(uv * 2 - 1, z, 1);
 	float3 position = h.xyz / max(abs(h.w), 1e-8) * sign(h.w);
-	float3 local = position - p.grid.xyz, n = nd.xyz;
+	float3 local = position - p.grid.xyz, n = guide.normal;
 	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
 	int side = int(p.grid.w);
-	bool valid = mat.a > 0 && z > 0 && abs(z - nd.w) < 1e-7 && dot(n, n) > .5 && all(solid >= 0) &&
+	bool valid = guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
 	if (valid && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
 		int3 swap = solid;
 		solid = air;
 		air = swap;
 	}
-	if (valid && mat.a > 1)
+	if (valid && guide.foliage)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w == 3;
 	if (valid)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 &&
@@ -387,11 +387,11 @@ kernel void gi_pixel_trace(
 			light += giPixelIncoming(origin, direction, scene, vertices, cells, sampler, p, geometry,
 			                         max(dot(n, direction), 0.0) / GI_PI, rng, alpha, details, texels);
 		}
-		light *= mat.rgb / float(samples);
+		light *= float3(mat.rgb) / float(samples);
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
-	diffuse.write(half4(half3(valid ? mat.rgb : float3(1)), 1), xy);
+	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), 1), xy);
 	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), 0), xy);
 	specular.write(half4(0), xy);
 	roughness.write(half4(1), xy);
@@ -450,21 +450,22 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
                                  texture2d<half, access::read> raw [[texture(2)]],
                                  texture2d<half, access::read> material [[texture(3)]],
                                  texture2d<half, access::read> replaced [[texture(4)]],
-                                 texture2d<float, access::read> normalDepth [[texture(5)]],
+                                 texture2d<float, access::read> rasterDepth [[texture(5)]],
                                  depth2d<float, access::read> depth [[texture(6)]],
                                  texture2d<half, access::read> guideNormal [[texture(7)]],
                                  texture2d<float, access::read> guideDepth [[texture(8)]],
                                  texture2d<half, access::read> guideAlbedo [[texture(9)]]) {
 	uint2 xy = uint2(in.position.xy);
 	float3 color = baseColor.rgb;
-	float4 mat = float4(material.read(xy)), nd = normalDepth.read(xy);
+	half4 mat = material.read(xy);
+	GiGuide guide = giUnpackGuide(mat.a);
 	float z = depth.read(xy);
 	float3 irradiance = 0, emission = 0;
 	float total = 0;
-	if (mat.a > 0 && z > 0 && abs(nd.w - z) < 1e-7 && dot(nd.xyz, nd.xyz) > .5) {
+	if (guide.coverage > 0 && z > 0 && abs(rasterDepth.read(xy).x - z) < 1e-7) {
 		float3 position = giUnproject(float2(xy) + .5, z, p);
-		if (p.settings.y == 0 && mat.a <= 1)
-			emission = giPrimaryEmission(position, nd.xyz, mat.rgb, float(replaced.read(xy).a), cells, p) * gpu[44];
+		if (p.settings.y == 0 && !guide.foliage)
+			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p) * gpu[44];
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
 		for (int i = 0; i < 4; i++) {
@@ -476,11 +477,11 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 			if (sample.a < .5)
 				continue;
 			float3 n = float3(guideNormal.read(uv).xyz);
-			if (dot(n, nd.xyz) < .95)
+			if (dot(n, guide.normal) < .95)
 				continue;
 			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
 			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);
-			if (abs(dot(neighbor - position, nd.xyz)) > .04)
+			if (abs(dot(neighbor - position, guide.normal)) > .04)
 				continue;
 			float weight = ((i & 1) ? f.x : 1 - f.x) * ((i & 2) ? f.y : 1 - f.y);
 			float3 albedo = float3(guideAlbedo.read(uv).rgb);
@@ -489,8 +490,8 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 			total += weight;
 		}
 	}
-	float weight = total > 1e-6 ? (mat.a > 1 ? mat.a - 2 : mat.a) : 0;
-	float3 light = irradiance / max(total, 1e-6) * mat.rgb * gpu[44];
+	float weight = total > 1e-6 ? guide.coverage : 0;
+	float3 light = irradiance / max(total, 1e-6) * float3(mat.rgb) * gpu[44];
 	if (p.settings.y == 1 || p.settings.y == 3)
 		return float4(clamp(light * weight, 0.0, 60000.0), 1);
 	if (p.settings.y == 2)

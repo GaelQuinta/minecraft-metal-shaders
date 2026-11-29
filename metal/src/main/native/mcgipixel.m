@@ -16,7 +16,7 @@ typedef struct {
 	id<MTLBuffer> alphaTexels;
 	id<MTLFunction> vs, fs;
 	NSMutableDictionary *composites;
-	id<MTLTexture> material, normalDepth, replaced;
+	id<MTLTexture> material, rasterDepth, replaced;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
 	id denoiser; // macOS 26 object, created only after the availability check
@@ -77,7 +77,7 @@ void mc_gipixel_free(GiPixel *s) {
 		return;
 	giPixelReleaseImages(s);
 	[s->material release];
-	[s->normalDepth release];
+	[s->rasterDepth release];
 	[s->replaced release];
 	[s->alphaHandle release];
 	[s->alphaTable release];
@@ -199,14 +199,14 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 
 		s->renderW = rw;
 		s->renderH = rh;
-		if (s->allocW != aw || s->allocH != ah || !s->material || !s->normalDepth || !s->replaced) {
+		if (s->allocW != aw || s->allocH != ah || !s->material || !s->rasterDepth || !s->replaced) {
 			[s->material release];
-			[s->normalDepth release];
+			[s->rasterDepth release];
 			[s->replaced release];
 			MTLTextureUsage use = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 			s->material = giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use, @"GI raster material");
-			s->normalDepth =
-			    giPixelTexture(s, MTLPixelFormatRGBA32Float, aw, ah, use, @"GI raster normal + exact depth");
+			s->rasterDepth =
+			    giPixelTexture(s, MTLPixelFormatR32Float, aw, ah, use, @"GI exact raster depth");
 			s->replaced =
 			    giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use, @"GI previous lighting contribution");
 			s->allocW = aw;
@@ -236,14 +236,14 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			s->w = w;
 			s->h = h;
 		}
-		if (!s->material || !s->normalDepth || !s->replaced || !s->raw || !s->diffuse || !s->normal || !s->specular ||
+		if (!s->material || !s->rasterDepth || !s->replaced || !s->raw || !s->diffuse || !s->normal || !s->specular ||
 		    !s->roughness || !s->motion || !s->depth || !s->mask || !s->reactive || !s->exposure || !s->output) {
 			giPixelReleaseImages(s);
 			return 0;
 		}
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-		id<MTLTexture> ts[] = {s->material, s->normalDepth, s->replaced};
+		id<MTLTexture> ts[] = {s->material, s->rasterDepth, s->replaced};
 		for (int i = 0; i < 3; i++) {
 			rp.colorAttachments[i].texture = ts[i];
 			rp.colorAttachments[i].loadAction = MTLLoadActionClear;
@@ -257,7 +257,7 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 	}
 }
 id<MTLTexture> mc_gipixel_target(GiPixel *s, int i) {
-	return i == 0 ? s->material : i == 1 ? s->normalDepth : s->replaced;
+	return i == 0 ? s->material : i == 1 ? s->rasterDepth : s->replaced;
 }
 #if GI_HAS_METALFX_DENOISER
 // Compare radiance before exposure: ordinary eye adaptation must not flush GI history.
@@ -352,7 +352,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
 	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
-	id<MTLTexture> tex[] = {s->material,  s->normalDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
+	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive};
 	[c setTextures:tex withRange:NSMakeRange(0, 13)];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -421,7 +421,7 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:cells offset:0 atIndex:2];
-	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->normalDepth,
+	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,
 	                        depth,  s->normal, s->depth,    s->diffuse};
 	[r setFragmentTextures:ins withRange:NSMakeRange(1, 9)];
 	[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -470,7 +470,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 int mc_gipixel_resolve_opaque(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                               const GiPixelParams *p) {
 	if (!s || !enc || !enc->render || enc->colorCount != 4 || enc->colors[0] != scene || enc->depth != depth ||
-	    enc->colors[1] != s->material || enc->colors[2] != s->normalDepth || enc->colors[3] != s->replaced)
+	    enc->colors[1] != s->material || enc->colors[2] != s->rasterDepth || enc->colors[3] != s->replaced)
 		return -1;
 	@try {
 		return mc_gipixel_resolve(s, gi, enc, scene, depth, p);

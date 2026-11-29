@@ -82,7 +82,7 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture) {
 	pd.colorAttachments[0].pixelFormat = color;
 	if (capture) {
 		pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
-		pd.colorAttachments[2].pixelFormat = MTLPixelFormatRGBA32Float;
+		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
 		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
 	}
 	pd.colorAttachments[0].writeMask = frag == 6 ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;

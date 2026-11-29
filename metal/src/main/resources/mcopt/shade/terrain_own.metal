@@ -62,14 +62,14 @@ constant bool SO_GI = is_function_constant_defined(SO_GI_SET) && SO_GI_SET;
 struct ShadeOwnOut {
 	float4 color [[color(0)]];
 	half4 albedo [[color(1), function_constant(SO_GI)]];
-	float4 normalDepth [[color(2), function_constant(SO_GI)]];
+	float rasterDepth [[color(2), function_constant(SO_GI)]];
 	half4 replaced [[color(3), function_constant(SO_GI)]];
 };
 static inline ShadeOwnOut soColor(float4 color) {
 	ShadeOwnOut out;
 	out.color = color;
 	out.albedo = 0;
-	out.normalDepth = 0;
+	out.rasterDepth = 0;
 	out.replaced = 0;
 	return out;
 }
@@ -955,10 +955,10 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float transmission = airTransmission * (1.0 - fogValue * sf.fogColor.a);
-		out.albedo = half4(half3(guide.albedo * transmission), half(weight + (foliage ? 2.0 : 0.0)));
+		out.albedo = half4(half3(guide.albedo * transmission), giPackGuide(n, weight, foliage));
 		// Material normal maps affect direct lighting. The traced surface needs its geometric
 		// normal to locate the solid/air boundary of the actual block.
-		out.normalDepth = float4(float3(n), in.fragCoord.z);
+		out.rasterDepth = in.fragCoord.z;
 		out.replaced = half4(half3(clamp(guide.replaced * (ex * transmission), -60000.0, 60000.0)),
 			half(min(guide.emissionRatio, 60000.0)));
 	}
