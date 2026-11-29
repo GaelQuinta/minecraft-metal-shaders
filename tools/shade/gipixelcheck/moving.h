@@ -79,6 +79,39 @@ static void movingLightsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 			      "grid and one-ray weighted selection preserve point-light energy");
 		}
 	}
+	// Place a blue emitter behind two live red/green lamps. A shutter between the
+	// two groups can hide a bright candidate without disturbing the other lights.
+	movingMask(frame,1,2);
+	GiCell *placed = cells+giIndex(11,10,14,n);
+	placed->emission[2]=2.4;
+	placed->emission[3]=1;
+	placed->albedo[3]=1;
+	p.settings.w=2;
+	double mixedTarget[3]={reference[0],reference[1],0};
+	for (int mode=0; mode<3; mode++) {
+		p.moving.w = mode>0;
+		if (mode==2) for(int y=0;y<n;y++)for(int x=0;x<n;x++) cells[giIndex(x,y,13,n)].albedo[3]=1;
+		publish(g,cells,gp);
+		double measured[3]={};
+		for (int f=0; f<48; f++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"joint sampled lights");
+			for(int c=0;c<3;c++) measured[c]+=readMean(enc,s->raw,c,0)/48;
+		}
+		if (mode==0) {
+			check(measured[2]>.015,"blue area reference");
+			mixedTarget[2]=measured[2];
+		} else {
+			if (mode==2) mixedTarget[2]=0;
+			for(int c=0;c<3;c++) {
+				printf("JOINT_LIGHT shutter=%d channel=%d radiance=%.7f reference=%.7f\n",mode==2,c,measured[c],mixedTarget[c]);
+				check(fabs(measured[c]-mixedTarget[c])<.0001+.035*mixedTarget[c],"mixed estimator preserves visible source energy");
+			}
+		}
+	}
+	memset(placed,0,sizeof(*placed));
+	for(int y=0;y<n;y++)for(int x=0;x<n;x++) cells[giIndex(x,y,13,n)].albedo[3]=0;
+	p.settings.w=0;
 	for (int y = 0; y < n; y++) for (int x = 0; x < n; x++)
 		cells[giIndex(x,y,8,n)].albedo[3] = 1;
 	publish(g,cells,gp);

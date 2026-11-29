@@ -309,14 +309,16 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 	return power * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
 #endif
 }
-// One next-event sample per vertex, weighted against its continuation density. Points
-// remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
-static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler, bool area,
-                           GiPortalGuide guide, thread uint &rng, GiGrid cells, uint side,
-                           constant GiAbsorbers &absorbers,
-                           intersection_function_table<triangle_data, instancing> alpha) {
+// Unoccluded contribution of one sampled source. Area/point selection and MIS
+// weights are included before choosing which candidate receives a visibility ray.
+struct GiDirectSample {
+	float3 value, direction;
+	float distance;
+};
+static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells) {
 	uint count=sampler.counts.x;
-	if(!count)return 0;
+	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
 	float u=giRandom(rng);
 	uint lo=0;
@@ -348,12 +350,12 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	bool surface = area && l.distribution.w > 0;
 	if (surface) {
 #ifdef GI_AREA_BSDF_ONLY
-		return 0;
+		return {};
 #endif
 		visible = giVisibleFaces(l, p);
 		uint faces = popcount(visible);
 		if (faces == 0)
-			return 0;
+			return {};
 		uint choice = min(uint(giRandom(rng) * faces), faces - 1), face = 0;
 		for (uint i = 0; i < 6; i++)
 			if (visible & (1u << i)) {
@@ -388,36 +390,26 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	float3 d = pos - p;
 	float d2 = dot(d, d), dist = sqrt(d2);
 	if (dist < .004)
-		return 0;
+		return {};
 	float3 direction = d / dist;
 	float cosine = max(dot(n, direction), 0.0);
 	if (cosine <= 0)
-		return 0;
+		return {};
 	float pdf = 0, weight = 1;
 	if (surface) {
 		float cosLight = dot(normal, -direction);
 		if (cosLight <= 0)
-			return 0;
+			return {};
 		pdf = selection * pointDensity * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
 		weight = giMis(pdf, giContinuationPdf(p, n, direction, guide));
 #endif
 	}
-	GiIntersector shadow;
-	shadow.assume_geometry_type(geometry_type::triangle);
-	shadow.accept_any_intersection(true);
-	if (shadow.intersect(ray(p, direction, .001, max(.001, dist - .003)), scene, alpha).type !=
-	    intersection_type::none)
-		return 0;
-	float3 emitted = surface ? giEmitterPower(l, pos, normal, cells, sampler) : l.power.rgb;
-	float3 filteredPower = emitted * giTransmission(p, direction, dist, cells, side, absorbers);
-	if (surface)
-		return filteredPower * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
-	return filteredPower * (cosine / (max(d2, .25) * max(selection, 1e-12)));
+	float3 emitted = surface ? giEmitterPower(l,pos,normal,cells,sampler) : l.power.rgb;
+	float scale = surface ? GI_SURFACE_POWER*cosine*weight/max(pdf,1e-20) : cosine/(max(d2,.25)*max(selection,1e-12));
+	return {emitted*scale,direction,dist};
 }
-// Delta lights use the same per-frame spatial mask, colours, radius and falloff as the
-// raster renderer. Actual surface visibility comes from the local acceleration structure.
-static float3 giMovingVisibility(float3 origin, float3 direction, float distance, GiAcceleration scene,
+static float3 giLightVisibility(float3 origin, float3 direction, float distance, GiAcceleration scene,
                                  GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                                  intersection_function_table<triangle_data, instancing> alpha) {
 	GiIntersector shadow;
@@ -427,17 +419,27 @@ static float3 giMovingVisibility(float3 origin, float3 direction, float distance
 		return 0;
 	return giTransmission(origin, direction, distance, cells, side, absorbers);
 }
-static float3 giMovingLight(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
-                            thread const GiLightSampler &sampler, constant GiPixelParams &p, thread uint &rng,
-                            constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
-                            thread float *reactivity = nullptr) {
-	if (!sampler.moving) return 0;
+static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
+                             thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
+                             constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
+                             thread float *reactivity = nullptr) {
+	GiDirectSample chosen = {};
+	if (p.settings.w > .5)
+		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells);
+	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
+	if (!sampler.moving) {
+		if (selected<=0) return 0;
+		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,scene,cells,uint(p.grid.w),absorbers,alpha);
+	}
 	constant ShadeDynLights &moving = *sampler.moving;
 	float3 relative = origin + p.grid.xyz;
-	uint2 candidates = shadeDlMask(moving, relative);
-	bool exact = popcount(candidates.x) + popcount(candidates.y) <= 2;
-	float total = 0, selectedWeight = 0, selectedDistance = 0;
-	float3 result = 0, selectedValue = 0, selectedDirection = 0;
+	uint2 candidates = shadeDlMask(moving,relative);
+	// Up to two moving lights can be integrated exactly if there is no competing
+	// placed-light sample. Otherwise a luminance-weighted reservoir combines the
+	// placed-light estimate with every contributing dynamic light. Its reciprocal
+	// selection probability preserves both the static MIS estimator and point lights.
+	bool exact = selected<=0 && popcount(candidates.x)+popcount(candidates.y)<=2;
+	float3 result = 0;
 	for (uint word = 0; word < 2; word++) {
 		uint mask = candidates[word];
 		while (mask) {
@@ -453,29 +455,24 @@ static float3 giMovingLight(float3 origin, float3 normal, GiAcceleration scene, 
 			float3 direction = offset / distance;
 			float cosine = max(dot(normal, direction), 0.0);
 			float level = saturate((reach - max(distance, lamp.shape.x)) / 15.0);
-			float3 value = lamp.color.rgb * p.moving.rgb * (shadeDlCurve(level) * cosine * saturate(cutoff - distance));
+			float3 value = lamp.color.rgb * p.moving.rgb * (moving.params.y * shadeDlCurve(level) * cosine * saturate(cutoff - distance));
 			float weight = dot(value, float3(.2126, .7152, .0722));
 			if (weight <= 0) continue;
 			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
 			if (exact) {
-				result += value * giMovingVisibility(origin, direction, distance, scene, cells, uint(p.grid.w), absorbers, alpha);
+				result += value * giLightVisibility(origin,direction,distance,scene,cells,uint(p.grid.w),absorbers,alpha);
 			} else {
-				// Choose one contributor in proportion to its unoccluded luminance. The inverse
-				// discrete probability preserves energy, with a single shadow ray even in a crowd.
 				total += weight;
-				if (giRandom(rng) * total < weight) {
-					selectedWeight = weight;
-					selectedValue = value;
-					selectedDirection = direction;
-					selectedDistance = distance;
+				if (selected<=0 || giRandom(rng)*total < weight) {
+					selected = weight;
+					chosen = {value,direction,distance};
 				}
 			}
 		}
 	}
-	if (!exact && selectedWeight > 0)
-		result = selectedValue * (total / selectedWeight) *
-		         giMovingVisibility(origin, selectedDirection, selectedDistance, scene, cells, uint(p.grid.w), absorbers, alpha);
-	return result * moving.params.y;
+	if (exact || selected<=0) return result;
+	return chosen.value * (total/selected) *
+		giLightVisibility(origin,chosen.direction,chosen.distance,scene,cells,uint(p.grid.w),absorbers,alpha);
 }
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
@@ -550,13 +547,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
 		        intersection_type::none)
 			result += throughput * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
-		if (p.settings.w > .5)
-			result += throughput *
-			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, aperture, rng, cells,
-			                       uint(p.grid.w), absorbers, alpha) *
-			          p.settings.x;
-		if (sampler.moving)
-			result += throughput * giMovingLight(origin,normal,scene,cells,sampler,p,rng,absorbers,alpha) * p.settings.x;
+		if (p.settings.w > .5 || sampler.moving)
+			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha) * p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
@@ -665,11 +657,8 @@ kernel void gi_pixel_trace(
 		if (GI_HAS_APERTURES && p.sun.w > 0 && any(p.sky.rgb > 0))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		for (uint i = 0; i < samples; i++) {
-			if (p.settings.w > .5)
-				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, aperture, rng, cells,
-				                      uint(p.grid.w), absorbers, alpha);
-			if (sampler.moving)
-				light += giMovingLight(origin,n,scene,cells,sampler,p,rng,absorbers,alpha,&movingReactivity);
+			if (p.settings.w > .5 || sampler.moving)
+				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity);
 			float pdf, weight;
 			float3 direction = giGuidedDirection(
 			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i), aperture, pdf,

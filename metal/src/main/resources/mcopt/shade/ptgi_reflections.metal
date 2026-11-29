@@ -95,11 +95,8 @@ kernel void gi_pixel_mirror(
 		uint samples = clamp(p.control.x*2u,2u,8u);
 		float3 diffuse = 0;
 		for (uint i=0;i<samples;i++) {
-			if (p.settings.w > .5)
-				diffuse += giLocalLight(sampleOrigin, normal, scene, sampler, p.settings.w > 1.5, GiPortalGuide{},
-				                        rng, cells, n, absorbers, alpha);
-			if (sampler.moving)
-				diffuse += giMovingLight(sampleOrigin, normal, scene, cells, sampler, p, rng, absorbers, alpha);
+			if (p.settings.w > .5 || sampler.moving)
+				diffuse += giDirectLights(sampleOrigin,normal,scene,cells,sampler,p,GiPortalGuide{},rng,absorbers,alpha);
 			float3 d = giCosineSample(normal,giPrimarySample(seed,i));
 			diffuse += giPixelIncoming(sampleOrigin,d,scene,faces,cells,sampler,p,geometry,max(dot(normal,d),0.0)/GI_PI,
 			                           rng,absorbers,alpha,details,texels);
