@@ -1,0 +1,472 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Real Metal paths and MetalFX; no game or screen capture required.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "../../../metal/src/main/native/mcgi.m"
+#include "../../../metal/src/main/native/mcgipixel.m"
+#include <math.h>
+#include <unistd.h>
+static id<MTLBuffer> testGpu;
+id<MTLBuffer> mc_shade_gpu_buffer(void) {
+	return testGpu;
+}
+id<MTLCommandBuffer> mc_frame_cmd(Enc *e) {
+	if (e->render) {
+		[e->render endEncoding];
+		e->render = nil;
+	}
+	if (!e->cmd)
+		e->cmd = [[e->ctx->queue commandBuffer] retain];
+	return e->cmd;
+}
+id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *e, id<MTLCommandBuffer> cb, MTLDispatchType t) {
+	return [[cb computeCommandEncoderWithDispatchType:t] retain];
+}
+static void check(int v, const char *msg) {
+	if (!v) {
+		fprintf(stderr, "FAIL %s\n", msg);
+		exit(1);
+	}
+}
+static void finish(Enc *e) {
+	[e->cmd commit];
+	[e->cmd waitUntilCompleted];
+	check(e->cmd.status == MTLCommandBufferStatusCompleted, e->cmd.error.description.UTF8String);
+	[e->cmd release];
+	e->cmd = nil;
+}
+static void fill(Enc *e, id<MTLTexture> t, const void *values, int bytes) {
+	int pitch = (int)((t.width * bytes + 255) & ~255);
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	for (int y = 0; y < t.height; y++)
+		for (int x = 0; x < t.width; x++)
+			memcpy((char *)b.contents + y * pitch + x * bytes, values, bytes);
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromBuffer:b
+	           sourceOffset:0
+	      sourceBytesPerRow:pitch
+	    sourceBytesPerImage:pitch * t.height
+	             sourceSize:MTLSizeMake(t.width, t.height, 1)
+	              toTexture:t
+	       destinationSlice:0
+	       destinationLevel:0
+	      destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[c endEncoding];
+	[b release];
+}
+static double readMean(Enc *e, id<MTLTexture> t, int channel, int lowBand) {
+	int pitch = (int)((t.width * 8 + 255) & ~255);
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromTexture:t
+	                 sourceSlice:0
+	                 sourceLevel:0
+	                sourceOrigin:MTLOriginMake(0, 0, 0)
+	                  sourceSize:MTLSizeMake(t.width, t.height, 1)
+	                    toBuffer:b
+	           destinationOffset:0
+	      destinationBytesPerRow:pitch
+	    destinationBytesPerImage:pitch * t.height];
+	[c endEncoding];
+	finish(e);
+	double sum = 0;
+	int count = 0;
+	for (int y = t.height / 3; y < (lowBand ? t.height / 2 : t.height * 2 / 3); y++)
+		for (int x = t.width / 4; x < t.width * 3 / 4; x++) {
+			float v = ((_Float16 *)((char *)b.contents + y * pitch))[4 * x + channel];
+			check(isfinite(v), "finite output");
+			sum += v;
+			count++;
+		}
+	[b release];
+	return sum / count;
+}
+static float *pixels(Enc *e, id<MTLTexture> t) {
+	int pitch = (int)((t.width * 8 + 255) & ~255);
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromTexture:t
+	                 sourceSlice:0
+	                 sourceLevel:0
+	                sourceOrigin:MTLOriginMake(0, 0, 0)
+	                  sourceSize:MTLSizeMake(t.width, t.height, 1)
+	                    toBuffer:b
+	           destinationOffset:0
+	      destinationBytesPerRow:pitch
+	    destinationBytesPerImage:pitch * t.height];
+	[c endEncoding];
+	finish(e);
+	float *v = calloc(t.width * t.height * 4, sizeof(float));
+	for (int y = 0; y < t.height; y++)
+		for (int x = 0; x < t.width * 4; x++) {
+			float q = ((_Float16 *)((char *)b.contents + y * pitch))[x];
+			check(isfinite(q), "finite image");
+			v[(y * t.width * 4) + x] = q;
+		}
+	[b release];
+	return v;
+}
+static void clearDepth(Enc *e, id<MTLTexture> depth, double z) {
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.depthAttachment.texture = depth;
+	rp.depthAttachment.loadAction = MTLLoadActionClear;
+	rp.depthAttachment.clearDepth = z;
+	rp.depthAttachment.storeAction = MTLStoreActionStore;
+	[[mc_frame_cmd(e) renderCommandEncoderWithDescriptor:rp] endEncoding];
+}
+static void savePpm(const char *file, float *rgb, int w, int h) {
+	FILE *f = fopen(file, "wb");
+	check(f != NULL, "image file");
+	fprintf(f, "P6\n%d %d\n255\n", w, h);
+	for (int y = h - 1; y >= 0; y--)
+		for (int x = 0; x < w; x++)
+			for (int c = 0; c < 3; c++) {
+				float v = fmaxf(rgb[(y * w + x) * 4 + c], 0);
+				unsigned char b = roundf(powf(v / (1 + v), 1 / 2.2f) * 255);
+				fwrite(&b, 1, 1, f);
+			}
+	fclose(f);
+}
+// Feed actual cached sections. The GPU only sees a complete, asynchronously published TLAS.
+static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
+	int n = params->info[0];
+	GiCell *section = malloc(4096 * sizeof(*section));
+	check(section != NULL, "fixture section allocation");
+	for (int z = 0; z < n; z += 16)
+		for (int y = 0; y < n; y += 16)
+			for (int x = 0; x < n; x += 16) {
+				for (int dz = 0; dz < 16; dz++)
+					for (int dy = 0; dy < 16; dy++)
+						memcpy(section + giIndex(0, dy, dz, 16), cells + giIndex(x, y + dy, z + dz, n),
+						       16 * sizeof(*section));
+				check(mc_gi_chunk_put(g, x / 16, y / 16, z / 16, section, NULL, 0) > 0, "chunk upload");
+			}
+	free(section);
+	check(mc_gi_chunks_submit(g, params) == 1, "build streamed scene");
+	int status = 0;
+	for (int i = 0; i < 10000 && status == 0; i++) {
+		status = mc_gi_poll_publish(g, 1);
+		if (!status)
+			usleep(1000);
+	}
+	check(status == 1, "coherent scene publication");
+}
+
+static void doorway(GiCell *cells, int n, BOOL open) {
+	memset(cells, 0, n * n * n * sizeof(*cells));
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				c->sky[0] = 1;
+				BOOL frame = z == 11 && (x < 7 || x > 13 || y <= 6 || y > 10 || !open);
+				BOOL shell = z <= 11 && (x == 5 || x == 15 || z == 6 || y >= 12 || frame);
+				if (y <= 6 || shell)
+					c->albedo[3] = 1;
+				if (y == 6 && z > 11) {
+					c->albedo[0] = .9;
+					c->albedo[1] = .015;
+					c->albedo[2] = .01;
+				}
+			}
+}
+int main(int argc, char **argv) {
+	@autoreleasepool {
+		Ctx ctx = {0};
+		ctx.device = MTLCreateSystemDefaultDevice();
+		check(ctx.device != nil, "device");
+		ctx.queue = [ctx.device newCommandQueue];
+		printf("Device %s\n", ctx.device.name.UTF8String);
+		fflush(stdout);
+		check(argc > 1, "shader directory argument");
+		NSString *dir = [NSString stringWithUTF8String:argv[1]];
+		NSString *src = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi.metal"]
+		                                          encoding:NSUTF8StringEncoding
+		                                             error:nil];
+		NSString *pix = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_pixel.metal"]
+		                                          encoding:NSUTF8StringEncoding
+		                                             error:nil];
+		char err[8192] = {0};
+		GiState *g = mc_gi_new(&ctx, err, sizeof err);
+		check(g != NULL, err);
+		GiPixel *s = mc_gipixel_new(&ctx, [src stringByAppendingString:pix].UTF8String, err, sizeof err);
+		check(s != NULL, err);
+		int n = 32;
+		GiCell *cells = calloc(n * n * n, sizeof(*cells));
+		for (int z = 0; z < n; z++)
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) {
+					GiCell *c = &cells[giIndex(x, y, z, n)];
+					c->sky[0] = 1;
+					if (y <= 6 || x == 5 || x == 15 || z == 6) {
+						c->albedo[0] = .8;
+						c->albedo[1] = c->albedo[2] = y <= 6 ? .02 : .8;
+						c->albedo[3] = 1;
+					}
+				}
+		GiParams gp = {.dir = {0, 1, 0, 0}, .sun = {4, 4, 4, 0}, .sky = {.2, .25, .4, 0}, .info = {32, 0, 0, 0}};
+		publish(g, cells, &gp);
+		testGpu = [ctx.device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+		((float *)testGpu.contents)[44] = 1;
+		Enc enc = {0};
+		enc.ctx = &ctx;
+		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
+		int neural = argc < 4 || strcmp(argv[3], "raw");
+		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);
+		printf("begin=%d %dx%d\n", begin, w, h);
+		fflush(stdout);
+		check(begin == 2, "MetalFX created");
+		float near = .1, far = 100;
+		simd_float4x4 proj = {.columns = {{4.0f * h / w, 0, 0, 0},
+		                                  {0, 4, 0, 0},
+		                                  {0, 0, near / (far - near), -1},
+		                                  {0, 0, near * far / (far - near), 0}}};
+		float z = (near * far / (far - near)) / 9 - near / (far - near);
+		GiPixelParams p = {.invViewProj = simd_inverse(proj),
+		                   .prevViewProj = proj,
+		                   .view = matrix_identity_float4x4,
+		                   .projection = proj,
+		                   .grid = {-10, -8.5, -16, 32},
+		                   .lightDir = {0, 1, 0, 0},
+		                   .sun = {4, 4, 4, 0},
+		                   .sky = {.2, .25, .4, 0},
+		                   .control = {1, 2, 0, 1},
+		                   .screen = {w, h, 0, 0},
+		                   .settings = {1, 1, 1, 0}};
+		p.settings.z = neural;
+		id<MTLTexture> scene = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h,
+		                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"test scene");
+		id<MTLTexture> depth = giPixelTexture(s, MTLPixelFormatDepth32Float, w, h,
+		                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"test depth");
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.depthAttachment.texture = depth;
+		rp.depthAttachment.loadAction = MTLLoadActionClear;
+		rp.depthAttachment.clearDepth = z;
+		rp.depthAttachment.storeAction = MTLStoreActionStore;
+		[[mc_frame_cmd(&enc) renderCommandEncoderWithDescriptor:rp] endEncoding];
+		_Float16 a[4] = {.8, .8, .8, 1}, base[4] = {.5, .5, .5, 1};
+		float normal[4] = {0, 0, 1, z};
+		fill(&enc, s->material, a, 8);
+		fill(&enc, s->normalDepth, normal, 16);
+		fill(&enc, s->replaced, base, 8);
+		fill(&enc, scene, base, 8);
+		finish(&enc);
+		BOOL timings = getenv("GI_TIMING_ONLY") != NULL;
+		if (timings)
+			p.settings.y = 0;
+		for (int i = 0; i < (timings ? 80 : 44); i++) {
+			p.control.z = i;
+			p.control.w = i == 0;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? 2 : 1), "neural resolve");
+			id<MTLCommandBuffer> cb = [enc.cmd retain];
+			finish(&enc);
+			if (i >= (timings ? 32 : 28))
+				printf("FRAME %d %.3f ms\n", i, (cb.GPUEndTime - cb.GPUStartTime) * 1000);
+			[cb release];
+		}
+		if (timings)
+			return 0;
+		float *noisy = pixels(&enc, s->raw), *filtered = pixels(&enc, neural ? s->output : s->raw);
+		double red = readMean(&enc, neural ? s->output : s->raw, 0, 1),
+		       green = readMean(&enc, neural ? s->output : s->raw, 1, 1);
+		printf("DENOISED red %f green %f\n", red, green);
+		check(red > green * 1.5, "red floor bounce remains in denoised wall");
+		p.settings.x = 0;
+		p.control.w = 1;
+		p.control.x = 8;
+		for (int i = 0; i < 16; i++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? 2 : 1), "zero bounce");
+			p.control.w = 0;
+			finish(&enc);
+		}
+		double zero = readMean(&enc, neural ? s->output : s->raw, 0, 1);
+		printf("ZERO strength red %f\n", zero);
+		check(zero < red * .6, "strength changes bounce, not sky");
+		// Compare against an independently accumulated 64-sample reference, in a fixed receiver region.
+		p.settings.x = 1;
+		p.settings.z = 0;
+		p.settings.y = 1;
+		p.control.x = 8;
+		int count = s->w * s->h * 4;
+		float *reference = calloc(count, sizeof(float));
+		for (int i = 0; i < 8; i++) {
+			p.control.z = 100 + i;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "reference resolve");
+			finish(&enc);
+			float *frame = pixels(&enc, s->raw);
+			for (int j = 0; j < count; j++)
+				reference[j] += frame[j] / 8;
+			free(frame);
+		}
+		double rawError = 0, filteredError = 0;
+		int samples = 0;
+		for (int y = s->h / 3; y < s->h * 2 / 3; y++)
+			for (int x = s->w / 4; x < s->w * 3 / 4; x++)
+				for (int c = 0; c < 3; c++) {
+					int i = (y * s->w + x) * 4 + c;
+					rawError += pow(noisy[i] - reference[i], 2);
+					filteredError += pow(filtered[i] - reference[i], 2);
+					samples++;
+				}
+		printf("QUALITY raw_mse=%.6f denoised_mse=%.6f reduction=%.2fx\n", rawError / samples,
+		       filteredError / samples, rawError / fmax(filteredError, 1e-10));
+		if (neural)
+			check(filteredError < rawError * .6, "neural denoising reduces error without losing colour bounce");
+		if (getenv("GI_IMAGE_PREFIX")) {
+			char file[2048];
+			snprintf(file, sizeof file, "%s-raw.ppm", getenv("GI_IMAGE_PREFIX"));
+			savePpm(file, noisy, s->w, s->h);
+			snprintf(file, sizeof file, "%s-denoised.ppm", getenv("GI_IMAGE_PREFIX"));
+			savePpm(file, filtered, s->w, s->h);
+		}
+		free(noisy);
+		free(filtered);
+		free(reference);
+		// Depth disagreement: a later entity covers the terrain. Its base colour must be untouched.
+		p.settings.y = 0;
+		clearDepth(&enc, depth, z + .001);
+		fill(&enc, scene, base, 8);
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "occluder resolve");
+		finish(&enc);
+		check(fabs(readMean(&enc, scene, 0, 0) - .5) < .001, "later opaque occluder keeps its colour");
+		clearDepth(&enc, depth, z);
+		p.settings.y = 1;
+		// Known camera translation gives a known backwards motion vector in the GI raster grid.
+		p.grid.x -= .25;
+		simd_float4x4 translation = matrix_identity_float4x4;
+		translation.columns[3].x = .25;
+		p.prevViewProj = simd_mul(proj, translation);
+		p.control.w = 0;
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "camera motion resolve");
+		finish(&enc);
+		id<MTLBuffer> mb = [ctx.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(&enc) blitCommandEncoder];
+		[blit copyFromTexture:s->motion
+		                 sourceSlice:0
+		                 sourceLevel:0
+		                sourceOrigin:MTLOriginMake(s->w / 2, s->h / 2, 0)
+		                  sourceSize:MTLSizeMake(1, 1, 1)
+		                    toBuffer:mb
+		           destinationOffset:0
+		      destinationBytesPerRow:256
+		    destinationBytesPerImage:256];
+		[blit endEncoding];
+		finish(&enc);
+		float vx = ((_Float16 *)mb.contents)[0], expected = proj.columns[0].x * .25 / 18 * s->w;
+		check(fabsf(vx - expected) < .02, "backwards camera motion has correct sign and input-pixel scale");
+		[mb release];
+		p.grid.x += .25;
+		p.prevViewProj = proj;
+		// With external lighting disabled, no light should be invented.
+		p.sun = p.sky = (simd_float4){0, 0, 0, 0};
+		p.control.w = 1;
+		p.settings.w = 1;
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "unlit resolve");
+		finish(&enc);
+		check(readMean(&enc, s->raw, 0, 0) < 1e-6, "zero-light scene is black");
+		// Nearby point proxy for a placed torch. Both direct light and a red floor bounce are visible.
+		GiCell *torch = &cells[giIndex(10, 9, 9, n)];
+		torch->emission[0] = 2.4;
+		torch->emission[1] = 1.2;
+		torch->emission[2] = .48;
+		publish(g, cells, &gp);
+		check(g->current.lightCount == 1, "local emitter distribution");
+		p.settings.x = 0;
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "direct torch");
+		finish(&enc);
+		double direct = readMean(&enc, s->raw, 0, 0);
+		p.settings.x = 1;
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "bounced torch");
+		finish(&enc);
+		double bounced = readMean(&enc, s->raw, 0, 0);
+		printf("TORCH direct=%.5f with_bounce=%.5f\n", direct, bounced);
+		check(direct > .02 && bounced > direct * 1.02, "torch lights surfaces and adds diffuse bounce");
+		// An abrupt exposure change must remain finite in the half-float HDR scene target.
+		((float *)testGpu.contents)[44] = 100000;
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "high exposure resolve");
+		finish(&enc);
+		float *exposed = pixels(&enc, scene);
+		free(exposed);
+		((float *)testGpu.contents)[44] = 1;
+		// An opaque dividing wall blocks both direct and indirect paths to the torch.
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = &cells[giIndex(x, y, 8, n)];
+				c->albedo[0] = c->albedo[1] = c->albedo[2] = .8;
+				c->albedo[3] = 1;
+			}
+		publish(g, cells, &gp);
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "blocked torch resolve");
+		finish(&enc);
+		check(readMean(&enc, s->raw, 0, 0) < 1e-5, "no torch light leaks through solid wall");
+		// The raster inputs show only the white wall. A black shelter encloses it, except for a
+		// doorway facing a sunlit red floor outside. Closing the doorway removes every such path.
+		p.settings = (simd_float4){1, 1, 1, 2};
+		p.sun = (simd_float4){4, 4, 4, 0};
+		p.sky = (simd_float4){0};
+		p.control.x = 1;
+		p.control.y = 2;
+		doorway(cells, n, YES);
+		publish(g, cells, &gp);
+		p.control.w = 1;
+		for (int i = 0; i < 48; i++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "open doorway");
+			p.control.w = 0;
+			finish(&enc);
+		}
+		double openRed = readMean(&enc, s->output, 0, 0), openGreen = readMean(&enc, s->output, 1, 0);
+		check(openRed > .01 && openRed > openGreen * 10, "offscreen floor lights the wall through the opening");
+		doorway(cells, n, NO);
+		publish(g, cells, &gp);
+		for (int i = 0; i < 48; i++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "closed doorway");
+			finish(&enc);
+			if (i == 0)
+				printf("CLOSED_TRACE frame=%d output=%.7f raw=%.7f activeReactivity=%d\n", i,
+				       readMean(&enc, s->output, 0, 0), readMean(&enc, s->raw, 0, 0), s->editFrames);
+		}
+		double closedRaw = readMean(&enc, s->raw, 0, 0), closedDenoised = readMean(&enc, s->output, 0, 0);
+		printf("DOORWAY open_red=%.8f open_green=%.8f closed_raw_red=%.8f closed_denoised_red=%.8f\n", openRed,
+		       openGreen, closedRaw, closedDenoised);
+		check(closedRaw < 1e-6 && closedDenoised < .02 * openRed,
+		      "closed door blocks transport and temporal history converges");
+		// Terrain alpha now carries the upstream foliage motion signal through the normal composite.
+		p.settings.y = 0;
+		_Float16 foliage[4] = {.5, .5, .5, 2.375};
+		fill(&enc, scene, foliage, 8);
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "foliage composite");
+		finish(&enc);
+		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
+		// A resource resize starts with empty guides and cannot reuse the previous room's history.
+		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
+		finish(&enc);
+		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");
+		int allocatedW = w + 2, allocatedH = h + 2;
+		id initialScaler = s->denoiser;
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w * 9 / 10, h * 9 / 10, 2, 1) == 2,
+		      "small DRS change");
+		finish(&enc);
+		check(s->denoiser == initialScaler && s->renderW == w * 9 / 10 && s->renderH == h * 9 / 10,
+		      "small DRS change preserves MetalFX history and tracks viewport");
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2, h / 2, 2, 1) == 2, "large DRS change");
+		finish(&enc);
+		check(s->reset && s->w == (w / 2 + 1) / 2, "large DRS change reallocates the guide grid");
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2 + 6, h / 2, 2, 0) == 2, "fixed resolution");
+		finish(&enc);
+		check(s->w == (w / 2 + 7) / 2, "fixed resolution follows exact target size");
+		printf("PASS hardware PTGI: bounce, denoising, foreground rejection, motion vectors, torch visibility, "
+		       "offscreen doorway, foliage alpha, resizing and DRS\n");
+
+		mc_gipixel_free(s);
+		mc_gi_free(g);
+		free(cells);
+		[scene release];
+		[depth release];
+		[testGpu release];
+		[ctx.queue release];
+	}
+	return 0;
+}

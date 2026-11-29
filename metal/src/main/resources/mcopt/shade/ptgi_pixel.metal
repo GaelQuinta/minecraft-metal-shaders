@@ -1,0 +1,464 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Appended to ptgi.metal. Trace indirect radiance from visible rasterized surfaces.
+struct GiChanges {
+	float4 minimum, maximum;
+};
+struct GiGeometry {
+	uint4 info;
+	float4 origin;
+};
+using GiAcceleration = instance_acceleration_structure;
+using GiIntersector = intersector<triangle_data, instancing>;
+struct GiDetail {
+	float4 u, v, mean;
+	uint4 texture;
+};
+struct GiCutout {
+	float2 uv[3];
+	uint offset;
+	ushort width, height;
+};
+static uint giTexel(float2 uv, uint offset, uint width, uint height, device const uint *texels) {
+	uint2 pixel = min(uint2(clamp(uv, 0.0, 1.0) * float2(width, height)), uint2(width, height) - 1);
+	return texels[offset + pixel.x + pixel.y * width];
+}
+[[intersection(triangle, triangle_data, instancing)]]
+bool gi_cutout(float2 bary [[barycentric_coord]], device const GiCutout *data [[primitive_data]],
+               device const uint *texels [[buffer(0)]]) {
+	GiCutout q = *data;
+	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
+	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
+}
+static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local,
+                                 device const GiDetail *details, device const uint *texels) {
+	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
+	float4 face = cell.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
+	if (face.w < 2)
+		return giMaterial(cell, normal);
+	GiDetail m = details[uint(face.w) - 2];
+	float4 p = float4(local, 1);
+	uint packed = giTexel(float2(dot(m.u, p), dot(m.v, p)), m.texture.x, m.texture.y, m.texture.z, texels);
+	float3 srgb = float3((packed >> 16) & 255u, (packed >> 8) & 255u, packed & 255u) / 255.0;
+	float3 linear = select(srgb / 12.92, pow((srgb + .055) / 1.055, float3(2.4)), srgb > .04045);
+	// Face RGB already includes the biome tint. Divide out only the untinted average.
+	return clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
+}
+struct GiLight {
+	float4 position, power, distribution, areaDistribution;
+};
+struct GiPixelParams {
+	float4x4 invViewProj, prevViewProj, view, projection;
+	float4 grid, lightDir, sun, sky;
+	uint4 control;
+	float4 screen, settings;
+};
+static float3 giCosineSample(float3 n, float2 sample) {
+	float u = sample.x, a = 6.2831853 * sample.y;
+	float3 t = normalize(cross(abs(n.y) < .9 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+	return t * (sqrt(u) * cos(a)) + cross(n, t) * (sqrt(u) * sin(a)) + n * sqrt(1 - u);
+}
+static float3 giCosine(float3 n, thread uint &rng) {
+	float u = giRandom(rng), v = giRandom(rng);
+	return giCosineSample(n, float2(u, v));
+}
+// Each pixel visits every cell of a 4x4 sample domain once per 16 paths. Independently
+// jittered, pixel-scrambled strata reduce temporal clumping without changing the PDF.
+static float2 giPrimarySample(uint pixel, uint index) {
+	// A separate stream from emitter selection / later bounces avoids correlated path dimensions.
+	uint rng = giHash(pixel ^ giHash(index + 1) * 0x9e3779b9u ^ 0x68bc21ebu);
+	// Visit all four quadrants in every four paths, before filling their finer strata.
+	uint cell = ((index & 1u) << 1) | ((index & 4u) >> 2) | ((index & 2u) << 2) | ((index & 8u) >> 1);
+	cell ^= giHash(pixel ^ giHash(index >> 4)) & 15u;
+	float u = giRandom(rng), v = giRandom(rng);
+	return (float2(cell & 3u, cell >> 2) + float2(u, v)) * .25;
+}
+constant float GI_PI = 3.14159265358979323846;
+// Moderate the placed-light boost while keeping inverse-square falloff and visibility.
+// Keep the native light-selection distribution in sync.
+constant float GI_SURFACE_POWER = 1.5;
+// Visible source glow is an artistic presentation control, separate from transport
+// radiance. Using pi * surface power here washed out textures and drove excess bloom.
+// The existing Glowing blocks slider still multiplies this through the raster guide.
+constant float GI_VISIBLE_POWER = 1.0;
+static float giMis(float a, float b) {
+	float m = max(a, b);
+	if (m <= 0)
+		return 0;
+	a /= m;
+	b /= m;
+	return a * a / (a * a + b * b);
+}
+static uint giVisibleFaces(GiLight l, float3 p) {
+	uint mask = uint(l.distribution.w), visible = 0;
+	for (uint face = 0; face < 6; face++)
+		if (mask & (1u << face)) {
+			uint axis = face / 2;
+			float sign = (face & 1u) ? 1.0 : -1.0;
+			if ((p[axis] - l.position[axis]) * sign > .5)
+				visible |= 1u << face;
+		}
+	return visible;
+}
+static float3 giFaceNormal(uint face) {
+	float3 n = 0;
+	n[face / 2] = (face & 1u) ? 1.0 : -1.0;
+	return n;
+}
+// Conditional face selection skips back-facing/covered faces. The same PDF is used
+// when a cosine-sampled path hits an emitter, including on its terminal segment.
+static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, float3 normal) {
+	uint visible = giVisibleFaces(l, p), axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
+	uint face = axis * 2 + (normal[axis] > 0 ? 1u : 0u);
+	float cosine = dot(normal, -direction);
+	if (!(visible & (1u << face)) || cosine <= 0)
+		return 0;
+	return l.areaDistribution.y * distance * distance / (float(popcount(visible)) * cosine);
+}
+// A binary search by cell index avoids a per-hit loop over all emitters.
+static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
+                            device const GiLight *lights, uint count) {
+	uint lo = 0, hi = count;
+	while (lo < hi) {
+		uint mid = (lo + hi) / 2;
+		if (uint(lights[mid].distribution.z) < cell)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo >= count || uint(lights[lo].distribution.z) != cell || lights[lo].distribution.w == 0)
+		return 0;
+	GiLight l = lights[lo];
+	float pdf = giAreaPdf(l, origin, direction, distance, normal);
+	if (pdf <= 0)
+		return 0;
+#if defined(GI_AREA_NEE_ONLY)
+	return 0; // Independent test estimator: direct-light samples carry all emission.
+#elif defined(GI_AREA_BSDF_ONLY)
+	return l.power.rgb * (GI_PI * GI_SURFACE_POWER);
+#else
+	return l.power.rgb * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
+#endif
+}
+// One next-event sample per vertex plus the existing cosine continuation. Points
+// remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
+static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, device const GiLight *lights, uint count,
+                           bool area, thread uint &rng,
+                           intersection_function_table<triangle_data, instancing> alpha) {
+	if (count == 0)
+		return 0;
+	float u = giRandom(rng);
+	uint lo = 0, hi = count - 1;
+	while (lo < hi) {
+		uint mid = (lo + hi) / 2;
+		float cdf = area ? lights[mid].areaDistribution.x : lights[mid].distribution.x;
+		if (cdf < u)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	GiLight l = lights[lo];
+	float3 pos = l.position.xyz, normal = 0;
+	uint visible = 0;
+	bool surface = area && l.distribution.w > 0;
+	if (surface) {
+#ifdef GI_AREA_BSDF_ONLY
+		return 0;
+#endif
+		visible = giVisibleFaces(l, p);
+		uint faces = popcount(visible);
+		if (faces == 0)
+			return 0;
+		uint choice = min(uint(giRandom(rng) * faces), faces - 1), face = 0;
+		for (uint i = 0; i < 6; i++)
+			if (visible & (1u << i)) {
+				if (choice == 0) {
+					face = i;
+					break;
+				}
+				choice--;
+			}
+		uint axis = face / 2;
+		normal = giFaceNormal(face);
+		pos[axis] += normal[axis] * .5;
+		float u = giRandom(rng), v = giRandom(rng);
+		pos[(axis + 1) % 3] += u - .5;
+		pos[(axis + 2) % 3] += v - .5;
+	} else if (l.position.w > 0) {
+		float3 d = p - pos;
+		uint axis = abs(d.x) > abs(d.y) ? 0 : 1;
+		axis = abs(d[axis]) > abs(d.z) ? axis : 2;
+		pos[axis] += (d[axis] >= 0 ? .501 : -.501);
+	}
+	float3 d = pos - p;
+	float d2 = dot(d, d), dist = sqrt(d2);
+	if (dist < .004)
+		return 0;
+	float3 direction = d / dist;
+	float cosine = max(dot(n, direction), 0.0);
+	if (cosine <= 0)
+		return 0;
+	float pdf = 0, weight = 1;
+	if (surface) {
+		float cosLight = dot(normal, -direction);
+		if (cosLight <= 0)
+			return 0;
+		pdf = l.areaDistribution.y * d2 / (float(popcount(visible)) * cosLight);
+#ifndef GI_AREA_NEE_ONLY
+		weight = giMis(pdf, cosine / GI_PI);
+#endif
+	}
+	GiIntersector shadow;
+	shadow.assume_geometry_type(geometry_type::triangle);
+	shadow.accept_any_intersection(true);
+	if (shadow.intersect(ray(p, direction, .001, max(.001, dist - .003)), scene, alpha).type !=
+	    intersection_type::none)
+		return 0;
+	if (surface)
+		return l.power.rgb * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
+	float pmf = area ? l.areaDistribution.y : l.distribution.y;
+	return l.power.rgb * (cosine / (max(d2, .25) * max(pmf, 1e-8)));
+}
+static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const float4 *vertices,
+                              device const GiCell *cells, device const GiLight *lights, uint lightCount,
+                              constant GiPixelParams &p, device const GiGeometry *geometry, float bsdfPdf,
+                              thread uint &rng, intersection_function_table<triangle_data, instancing> alpha,
+                              device const GiDetail *details, device const uint *texels) {
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	GiIntersector shadow;
+	shadow.assume_geometry_type(geometry_type::triangle);
+	shadow.accept_any_intersection(true);
+	float3 throughput = 1, result = 0;
+	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
+	for (uint bounce = 0; bounce <= bounces; bounce++) {
+		ray path(origin, direction, .001, max(100.0, p.grid.w * 1.75));
+		if (bounce == bounces && p.settings.w < 1.5) {
+			if (direction.y > 0 && giSkyGate(origin, cells, n) > 0 &&
+			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
+				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * p.settings.x;
+			break;
+		}
+		auto hit = trace.intersect(path, scene, alpha);
+		if (hit.type == intersection_type::none) {
+			if (direction.y > 0 && giSkyGate(origin, cells, n) > 0)
+				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * (bounce > 0 ? p.settings.x : 1.0);
+			break;
+		}
+		uint v = hit.primitive_id * 3;
+		GiGeometry instance = geometry[hit.instance_id];
+		v += instance.info.x + (hit.geometry_id > 0 ? instance.info.z : 0);
+		uint localCell = uint(vertices[v].w), side = instance.info.y;
+		uint3 cell = uint3(localCell % side, (localCell / side) % side, localCell / (side * side)) +
+		             uint3(instance.origin.xyz);
+		uint cellIndex = giIndex(cell, n);
+		float3 a = vertices[v].xyz, b = vertices[v + 1].xyz, c = vertices[v + 2].xyz;
+		float3 normal = normalize(cross(b - a, c - a)), materialNormal = normal;
+		// Cutout faces are two-sided, including rays that entered a leaf through a hole.
+		if (dot(normal, -direction) <= 0) {
+			if (cells[cellIndex].albedo.w == 3)
+				normal = -normal;
+			else
+				break;
+		}
+		if (p.settings.w > 1.5 && cells[cellIndex].albedo.w == 1 && any(cells[cellIndex].emission.rgb > 0))
+			result += throughput *
+			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, lights, lightCount) *
+			          (bounce > 0 ? p.settings.x : 1.0);
+		if (bounce == bounces)
+			break;
+		float3 hitPosition = origin + direction * hit.distance;
+		origin = hitPosition + normal * .002;
+		float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
+		throughput *= giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels);
+		float energy = max(throughput.x, max(throughput.y, throughput.z));
+		if (energy <= 0)
+			break;
+		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
+		if (cosine > 0 && giSkyGate(origin, cells, n) > 0 &&
+		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
+		        intersection_type::none)
+			result += throughput * p.sun.rgb * cosine * p.settings.x;
+		if (p.settings.w > .5)
+			result += throughput *
+			          giLocalLight(origin, normal, scene, lights, lightCount, p.settings.w > 1.5, rng, alpha) *
+			          p.settings.x;
+		if (bounce >= 2 && bounce + 1 < bounces) {
+			float survive = clamp(energy, .05, .95);
+			if (giRandom(rng) >= survive)
+				break;
+			throughput /= survive;
+		}
+		direction = giCosine(normal, rng);
+		bsdfPdf = max(dot(normal, direction), 0.0) / GI_PI;
+	}
+	return result;
+}
+kernel void gi_pixel_trace(
+    GiAcceleration scene [[buffer(0)]], device const float4 *vertices [[buffer(1)]],
+    device const GiCell *cells [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
+    device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]],
+    constant uint &lightCount [[buffer(6)]], constant GiChanges &changes [[buffer(7)]],
+    device const GiGeometry *geometry [[buffer(8)]],
+    intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
+    device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
+    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> normalDepth [[texture(1)]],
+    depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
+    texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
+    texture2d<half, access::write> specular [[texture(6)]], texture2d<half, access::write> roughness [[texture(7)]],
+    texture2d<half, access::write> motion [[texture(8)]], texture2d<float, access::write> guideDepth [[texture(9)]],
+    texture2d<half, access::write> mask [[texture(10)]], texture2d<half, access::write> exposure [[texture(11)]],
+    texture2d<half, access::write> reactive [[texture(12)]], uint2 xy [[thread_position_in_grid]]) {
+	if (any(xy >= uint2(p.screen.zw)))
+		return;
+	uint2 raster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	float2 uv = (float2(raster) + .5) / p.screen.xy;
+	float z = depth.read(raster);
+	float4 nd = normalDepth.read(raster);
+	float4 mat = float4(material.read(raster));
+	float4 h = p.invViewProj * float4(uv * 2 - 1, z, 1);
+	float3 position = h.xyz / max(abs(h.w), 1e-8) * sign(h.w);
+	float3 local = position - p.grid.xyz, n = nd.xyz;
+	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
+	int side = int(p.grid.w);
+	bool valid = mat.a > 0 && z > 0 && abs(z - nd.w) < 1e-7 && dot(n, n) > .5 && all(solid >= 0) &&
+	             all(solid < side) && all(air >= 0) && all(air < side);
+	if (valid && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
+		int3 swap = solid;
+		solid = air;
+		air = swap;
+	}
+	if (valid && mat.a > 1)
+		valid = cells[giIndex(uint3(solid), side)].albedo.w == 3;
+	if (valid)
+		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 &&
+		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||
+		         cells[giIndex(uint3(air), side)].albedo.w == 3);
+	float4 old = p.prevViewProj * float4(position, 1);
+	float2 prev = old.xy / max(abs(old.w), 1e-8) * sign(old.w) * .5 + .5;
+	float2 velocity = (prev - uv) * p.screen.zw;
+	if (p.control.w != 0 || old.w <= 0 || !valid || any(abs(velocity) > p.screen.xy))
+		velocity = 0;
+	float3 light = 0;
+	if (valid) {
+		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
+		uint samples = clamp(p.control.x, 1u, 8u);
+		float3 origin = local + n * .003;
+		for (uint i = 0; i < samples; i++) {
+			if (p.settings.w > .5)
+				light += giLocalLight(origin, n, scene, lights, lightCount, p.settings.w > 1.5, rng, alpha);
+			float3 direction =
+			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
+			light += giPixelIncoming(origin, direction, scene, vertices, cells, lights, lightCount, p, geometry,
+			                         max(dot(n, direction), 0.0) / GI_PI, rng, alpha, details, texels);
+		}
+		light *= mat.rgb / float(samples);
+	}
+	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
+	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
+	diffuse.write(half4(half3(valid ? mat.rgb : float3(1)), 1), xy);
+	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), 0), xy);
+	specular.write(half4(0), xy);
+	roughness.write(half4(1), xy);
+	guideDepth.write(float4(z), xy);
+	mask.write(half4(valid ? 0 : 1), xy);
+	// The validity mask disables denoising; this separate mask only reduces temporal reuse.
+	float distance = length(max(max(changes.minimum.xyz - local, local - changes.maximum.xyz), 0.0));
+	float edited = changes.minimum.w * (1.0 - smoothstep(4.0, 12.0, distance));
+	// Invalidate history at changed nearby receivers on the publication frame. The
+	// geometry may be stationary while the surface that illuminated it has disappeared.
+	if (valid && changes.maximum.w > 0 && distance < 6.0)
+		velocity = p.screen.zw * 2.0;
+	motion.write(half4(half2(velocity), 0, 0), xy);
+	reactive.write(half4(valid ? edited : 1.0), xy);
+	if (all(xy == 0))
+		exposure.write(half4(half(clamp(gpu[44], .0001, 60000.0))), uint2(0));
+}
+struct GiFullscreen {
+	float4 position [[position]];
+};
+vertex GiFullscreen gi_pixel_vs(uint id [[vertex_id]]) {
+	GiFullscreen o;
+	o.position = float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
+	return o;
+}
+// Geometry-aware upsampling interpolates irradiance, then applies the full-resolution material.
+// Rejecting different planes/normals keeps coloured light from crossing silhouette edges.
+static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p) {
+	float4 h = p.invViewProj * float4(pixel / p.screen.xy * 2 - 1, depth, 1);
+	return h.xyz / max(abs(h.w), 1e-8) * sign(h.w);
+}
+// Self-emission is a full-resolution material property, independent of normal
+// shading, AO, bounce strength, light sampling, and neural reconstruction. The
+// raster guide carries the unlit/lit albedo ratio; material retains RGB fog and
+// wet-film transmission. Normalizing by the face's mean texture preserves its
+// detail. Visible brightness has its own calibration; ray hits retain physical
+// estimator consistency with the light-directed surface samples.
+static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio,
+                                device const GiCell *cells, constant GiPixelParams &p) {
+	float3 local = position - p.grid.xyz;
+	int side = int(p.grid.w);
+	int3 solid = int3(floor(local - normal * .03)), air = int3(floor(local + normal * .03));
+	if (any(solid < 0) || any(solid >= side) || any(air < 0) || any(air >= side))
+		return 0;
+	device const GiCell &cell = cells[giIndex(uint3(solid), side)];
+	if (cell.albedo.w != 1 || !any(cell.emission.rgb > 0))
+		return 0;
+	float neighbor = cells[giIndex(uint3(air), side)].albedo.w;
+	if (neighbor != 0 && neighbor != 2)
+		return 0;
+	return material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
+}
+fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
+                                 constant float *gpu [[buffer(1)]], device const GiCell *cells [[buffer(2)]],
+                                 float4 baseColor [[color(0)]], texture2d<half, access::read> filtered [[texture(1)]],
+                                 texture2d<half, access::read> raw [[texture(2)]],
+                                 texture2d<half, access::read> material [[texture(3)]],
+                                 texture2d<half, access::read> replaced [[texture(4)]],
+                                 texture2d<float, access::read> normalDepth [[texture(5)]],
+                                 depth2d<float, access::read> depth [[texture(6)]],
+                                 texture2d<half, access::read> guideNormal [[texture(7)]],
+                                 texture2d<float, access::read> guideDepth [[texture(8)]],
+                                 texture2d<half, access::read> guideAlbedo [[texture(9)]]) {
+	uint2 xy = uint2(in.position.xy);
+	float3 color = baseColor.rgb;
+	float4 mat = float4(material.read(xy)), nd = normalDepth.read(xy);
+	float z = depth.read(xy);
+	float3 irradiance = 0, emission = 0;
+	float total = 0;
+	if (mat.a > 0 && z > 0 && abs(nd.w - z) < 1e-7 && dot(nd.xyz, nd.xyz) > .5) {
+		float3 position = giUnproject(float2(xy) + .5, z, p);
+		if (p.settings.y == 0 && mat.a <= 1)
+			emission = giPrimaryEmission(position, nd.xyz, mat.rgb, float(replaced.read(xy).a), cells, p) * gpu[44];
+		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
+		int2 first = int2(floor(q));
+		for (int i = 0; i < 4; i++) {
+			int2 c = first + int2(i & 1, i >> 1);
+			if (any(c < 0) || any(c >= int2(p.screen.zw)))
+				continue;
+			uint2 uv = uint2(c);
+			float4 sample = float4(raw.read(uv));
+			if (sample.a < .5)
+				continue;
+			float3 n = float3(guideNormal.read(uv).xyz);
+			if (dot(n, nd.xyz) < .95)
+				continue;
+			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
+			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);
+			if (abs(dot(neighbor - position, nd.xyz)) > .04)
+				continue;
+			float weight = ((i & 1) ? f.x : 1 - f.x) * ((i & 2) ? f.y : 1 - f.y);
+			float3 albedo = float3(guideAlbedo.read(uv).rgb);
+			float3 value = p.settings.y == 3 ? sample.rgb : float3(filtered.read(uv).rgb);
+			irradiance += max(value, 0.0) / max(albedo, .01) * weight;
+			total += weight;
+		}
+	}
+	float weight = total > 1e-6 ? (mat.a > 1 ? mat.a - 2 : mat.a) : 0;
+	float3 light = irradiance / max(total, 1e-6) * mat.rgb * gpu[44];
+	if (p.settings.y == 1 || p.settings.y == 3)
+		return float4(clamp(light * weight, 0.0, 60000.0), 1);
+	if (p.settings.y == 2)
+		return float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1);
+	return float4(clamp(color + (emission + light - float3(replaced.read(xy).rgb)) * weight, 0.0, 60000.0),
+	              baseColor.a);
+}

@@ -1,0 +1,80 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#pragma once
+#import "mcmetal.h"
+#include <simd/simd.h>
+#include <stdatomic.h>
+#import <dispatch/dispatch.h>
+// Linear reflectance by face (-X,+X,-Y,+Y,-Z,+Z). w=0 means legacy albedo, 1 means face average, >=2 indexes a
+// GiDetail.
+typedef struct {
+	float albedo[4], sky[4], faces[6][4], emission[4];
+} GiCell;
+typedef struct {
+	float dir[4], sun[4], sky[4];
+	uint32_t info[4];
+	int32_t worldOrigin[4];
+} GiParams;
+typedef struct {
+	simd_float4 position, power, distribution, areaDistribution;
+} GiLight;
+typedef struct {
+	simd_float4 minimum, maximum;
+} GiBox;
+typedef struct {
+	simd_uint4 info;
+	simd_float4 origin;
+} GiGeometry;
+// Affine block-local UVs, untinted linear average, packed ARGB texture range.
+typedef struct {
+	simd_float4 u, v, mean;
+	simd_uint4 texture;
+} GiDetail;
+// Copied into the acceleration structure: alpha tests need only UVs and a texel range.
+typedef struct {
+	simd_float2 uv[3];
+	uint32_t offset;
+	uint16_t width, height;
+} GiCutout;
+_Static_assert(sizeof(GiDetail) == 64, "GI detail ABI");
+_Static_assert(sizeof(GiCutout) == 32, "GI cutout ABI");
+struct GiChunk;
+// Local-cell bounds of edits in an accepted snapshot. minimum.w is the reactive strength.
+typedef struct {
+	simd_float4 minimum, maximum;
+} GiChanges;
+typedef struct {
+	id<MTLAccelerationStructure> scene;
+	id<MTLBuffer> vertices, cells, lights, instances, details, texels;
+	NSArray *leaves;
+	GiParams params;
+	uint32_t lightCount, areaLightCount;
+	uint64_t serial;
+	GiChanges changes;
+} GiScene;
+typedef struct GiState {
+	Ctx *ctx;
+	id<MTLCommandBuffer> job;
+	double gpuMs, triangles, bytes;
+	int failed;
+	GiScene current, pending;
+	uint64_t serial;
+	struct GiChunk *chunks;
+	uint64_t chunkBuilds, chunkReuses;
+	id<MTLBuffer> details, texels;
+	dispatch_queue_t prepareQueue;
+	atomic_int preparing;
+	struct GiState *prepared;
+	double prepareMs;
+} GiState;
+_Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
+_Static_assert(sizeof(GiCell) == 144, "GI cell ABI");
+_Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
+// Raster and ray stages exchange camera-relative matrices. Only completed scenes are visible.
+typedef struct {
+	simd_float4x4 invViewProj, prevViewProj, view, projection;
+	simd_float4 grid, lightDir, sun, sky;
+	simd_uint4 control;   // spp, bounces, frame index, reset
+	simd_float4 screen;   // live width/height, GI width/height (filled by native resolve)
+	simd_float4 settings; // strength, debug, denoise requested, lights (0 off / 1 legacy points / 2 surfaces + MIS)
+} GiPixelParams;
+_Static_assert(sizeof(GiPixelParams) == 368, "GI pixel ABI");
