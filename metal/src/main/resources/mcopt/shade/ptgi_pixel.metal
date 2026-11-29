@@ -577,9 +577,25 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	}
 	return {response*emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u};
 }
+struct GiShadowEdit {
+	constant GiChanges *bounds;
+	bool crosses;
+};
 static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
-                                 intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow) {
+                                 intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,
+                                 thread GiShadowEdit *edit = nullptr) {
+	// The segment matters on either side of a change: a newly closed
+	// shutter shadows it, while removing that shutter reveals the light.
+	if (edit && !edit->crosses) {
+		float2 interval = float2(.001,distance);
+		for (uint axis=0; axis<3; axis++) {
+			float d = direction[axis];
+			interval = giClipSlab(interval,origin[axis],abs(d)<1e-8 ? 0 : 1./d,
+			                      edit->bounds->minimum[axis],edit->bounds->maximum[axis]);
+		}
+		edit->crosses = interval.y > interval.x;
+	}
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
 	shadow.accept_any_intersection(!GI_HAS_ACTORS || actors.info.y == 0 || (core == 0 && marker == 0));
@@ -601,14 +617,15 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
-                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0) {
+                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0,
+                             thread GiShadowEdit *edit = nullptr) {
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5)
 		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells,scatter,sample,cameraAreaPdf);
 	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return 0;
-		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow);
+		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
 	}
 	constant ShadeDynLights &moving = *sampler.moving;
 	float3 relative = origin + p.grid.xyz;
@@ -641,7 +658,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			if (weight <= 0) continue;
 			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
 			if (exact) {
-				result += value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow);
+				result += value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow,edit);
 			} else {
 				total += weight;
 				if (selected<=0 || giRandom(rng)*total < weight) {
@@ -653,7 +670,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 	}
 	if (exact || selected<=0) return result;
 	return chosen.value * (total/selected) *
-		giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow);
+		giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
 }
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
@@ -1638,6 +1655,7 @@ kernel void gi_pixel_trace(
 		velocity = 0;
 	float3 light = 0;
 	float movingReactivity = 0;
+	GiShadowEdit shadowEdit{&changes,false};
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -1697,7 +1715,8 @@ kernel void gi_pixel_trace(
 			if (connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true});
+				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
+				                        changes.maximum.w > 0 ? &shadowEdit : nullptr);
 			float pdf, weight;
 			float3 direction =
 				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
@@ -1749,8 +1768,8 @@ kernel void gi_pixel_trace(
 		float visible = max(.001 / max(gpu[44],.001), .10 * max(light.r,max(light.g,light.b)));
 		emitterReject = potential >= visible;
 	}
-	if (emitterReject || entityReject) edited = 1;
-	if (valid && (entityReject || emitterReject || (changes.maximum.w > 0 && distance < 6.0)))
+	if (emitterReject || entityReject || shadowEdit.crosses) edited = 1;
+	if (valid && (entityReject || emitterReject || shadowEdit.crosses || (changes.maximum.w > 0 && distance < 6.0)))
 		velocity = p.screen.zw * 2.0;
 	motion.write(half4(half2(velocity), 0, 0), xy);
 	reactive.write(half4(valid ? edited : 1.0), xy);

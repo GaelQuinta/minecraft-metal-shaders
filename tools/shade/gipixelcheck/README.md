@@ -43,3 +43,5 @@ Set `GI_DEEP_LIGHT_ONLY=1` to test the optional secondary emitter connection. A 
 Use `GI_DEEP_SOLAR_ONLY=1` to check a sunlit donor on the same plane as the receiver. The reference integrates the projected strip of sunlight and both wall-to-wall reflections. Closing the roof, darkening the second wall, or limiting the path to one bounce must remove the signal.
 
 Set `GI_REMOTE_LIGHT_EDIT=1` when running the compiled `check` binary to exercise a placed light 20.5 blocks from a receiver. The fixture compares its steady irradiance with the inverse-square solution, removes and restores the lamp, changes its color at constant power, and checks history on a weak light change and an unrelated block edit. Run once per denoiser.
+
+Use `GI_REMOTE_SHADOW_EDIT=1` to move an opaque or stained shutter across the path from a fixed lamp. The same edit outside the visibility segment must preserve the receiver’s history.

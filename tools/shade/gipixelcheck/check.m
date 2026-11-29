@@ -653,6 +653,10 @@ int main(int argc, char **argv) {
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,3.f/9.f);
 			return 0;
 		}
+		if (getenv("GI_REMOTE_SHADOW_EDIT")) {
+			checkDistantShadowEdits(s,g,&enc,scene,depth,p,cells,&gp,z);
+			return 0;
+		}
 		if (getenv("GI_REMOTE_LIGHT_EDIT")) {
 			checkDistantEmitterEdits(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
