@@ -36,5 +36,6 @@ A perfectly smooth finite mirror fixture compares torch and held-light irradianc
 GI_MIRROR_POINT_COST=1 GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_FILTER=raw tools/shade/gipixelcheck/run.sh
 ```
 
-
 The emitter-path fixtures integrate a finite source, a point source, a mixture, a glass partition and two rotated or mirrored sparse emission masks. A neutral source and colored donor isolate the bounced component of the visible wall. Closing a black shutter must reduce it to zero. Set `GI_AREA_VERTICES_ONLY=1` or `GI_POINT_VERTICES_ONLY=1` when invoking the compiled `check` binary to run each case independently.
+
+Set `GI_DEEP_LIGHT_ONLY=1` to test the optional secondary emitter connection. A torch illuminates a colored donor on the same plane as the receiver. Light from the donor must bounce off a second, neutral wall to reach it. Independent quadrature over both walls checks the transport and its path-depth limit.
