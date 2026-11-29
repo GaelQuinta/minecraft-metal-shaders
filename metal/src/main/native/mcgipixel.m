@@ -16,7 +16,7 @@ typedef struct {
 } GiRayPipeline;
 typedef struct {
 	Ctx *ctx;
-	GiRayPipeline trace, mirror;
+	GiRayPipeline trace, guided, mirror;
 	id<MTLFunction> mirrorFunction, cutout;
 	int mirrorTried;
 	id<MTLFunction> vs, fs, wetFs;
@@ -149,6 +149,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->rasterDepth release];
 	[s->replaced release];
 	giRayRelease(&s->trace);
+	giRayRelease(&s->guided);
 	giRayRelease(&s->mirror);
 	[s->mirrorFunction release];
 	[s->cutout release];
@@ -193,13 +194,26 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		wet = true;
 		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
-		id<MTLFunction> ifn = [[lib newFunctionWithName:@"gi_pixel_trace"] autorelease];
+		MTLFunctionConstantValues *rayOptions = [[MTLFunctionConstantValues new] autorelease];
+		bool apertures = false;
+		[rayOptions setConstantValue:&apertures type:MTLDataTypeBool atIndex:0];
+		id<MTLFunction> ifn = [[lib newFunctionWithName:@"gi_pixel_trace" constantValues:rayOptions
+		                                          error:&e] autorelease];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
-		s->mirrorFunction = [lib newFunctionWithName:@"gi_pixel_mirror"];
+		s->mirrorFunction = [lib newFunctionWithName:@"gi_pixel_mirror" constantValues:rayOptions error:&e];
 		if (!giRayCreate(ctx->device,&s->trace,ifn,s->cutout,&e) || !s->vs || !s->fs) {
 			snprintf(err, cap, "Chunk GI pipeline: %s", e.localizedDescription.UTF8String);
 			mc_gipixel_free(s);
 			return NULL;
+		}
+		apertures = true;
+		[rayOptions setConstantValue:&apertures type:MTLDataTypeBool atIndex:0];
+		id<MTLFunction> guided = [[lib newFunctionWithName:@"gi_pixel_trace" constantValues:rayOptions
+		                                             error:&e] autorelease];
+		if (!giRayCreate(ctx->device, &s->guided, guided, s->cutout, &e)) {
+			giRayRelease(&s->guided);
+			s->guided = (GiRayPipeline){0};
+			fprintf(stderr, "[mcopt] GI aperture pipeline: %s\n", e.localizedDescription.UTF8String);
 		}
 		s->reset = 1;
 		return s;
@@ -415,7 +429,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	c.label = @"GI per-pixel hardware paths";
 	traceParams.environment.w = giPrepareEnvironment(s,c,p);
 	[c setTexture:s->environment ?: s->material atIndex:22];
-	if (!giRayBind(c, &s->trace, g->texels)) {
+	bool guide = p->sun.w > 0 && g->portalCount && s->guided.pipeline && simd_any(p->sky.xyz > 0);
+	if (!giRayBind(c, guide ? &s->guided : &s->trace, g->texels)) {
 		[c endEncoding]; [c release];
 		return NO;
 	}
@@ -440,6 +455,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
 	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
+	[c setBuffer:g->portals ?: g->cells offset:0 atIndex:15];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];

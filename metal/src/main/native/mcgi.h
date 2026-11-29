@@ -66,10 +66,10 @@ typedef struct {
 _Static_assert(sizeof(GiAbsorbers) == 1056, "GI absorption ABI");
 typedef struct {
 	id<MTLAccelerationStructure> scene;
-	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, instances, details, texels;
+	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, portals, instances, details, texels;
 	NSArray *leaves;
 	GiParams params;
-	uint32_t lightCount, areaLightCount, binCount;
+	uint32_t lightCount, areaLightCount, binCount, portalCount;
 	uint64_t serial;
 	GiChanges changes;
 	GiAbsorbers absorbers;
@@ -95,7 +95,7 @@ _Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
 // Raster and ray stages exchange camera-relative matrices. Only completed scenes are visible.
 typedef struct {
 	simd_float4x4 invViewProj, prevViewProj, view, projection;
-	simd_float4 grid, lightDir, sun, sky;
+	simd_float4 grid, lightDir, sun, sky; // lightDir.w selects mirrors; sun.w selects guided primary/secondary paths
 	simd_uint4 control;   // spp, bounces, frame index, reset
 	simd_float4 screen;   // live width/height, GI width/height (filled by native resolve)
 	simd_float4 settings; // strength, debug, denoise requested, lights (0 off / 1 legacy points / 2 surfaces + MIS)

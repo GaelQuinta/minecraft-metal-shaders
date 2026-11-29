@@ -345,6 +345,8 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "moving.h"
 #include "water.h"
 #include "environment.h"
+#include "window.h"
+#include "bounce.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -380,7 +382,7 @@ int main(int argc, char **argv) {
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
 		enc.ctx = &ctx;
-		if (!getenv("GI_TIMING_ONLY")) {
+		if (!getenv("GI_TIMING_ONLY") && !getenv("GI_PORTAL_ONLY")) {
 			checkTransmission(&enc, source, 32);
 			checkTransmission(&enc, source, 96);
 		}
@@ -426,6 +428,14 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_BAFFLE_ONLY")) {
+			checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
+		if (getenv("GI_PORTAL_ONLY")) {
+			checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
 		BOOL timings = getenv("GI_TIMING_ONLY") != NULL;
 		if (timings)
 			p.settings.y = 0;
@@ -668,6 +678,8 @@ int main(int argc, char **argv) {
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		directionalSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
+		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.

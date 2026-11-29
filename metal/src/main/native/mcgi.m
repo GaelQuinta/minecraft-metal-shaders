@@ -13,6 +13,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->lights release];
 	[s->lightBins release];
 	[s->lightReferences release];
+	[s->portals release];
 	[s->instances release];
 	[s->leaves release];
 	[s->details release];
@@ -359,11 +360,14 @@ typedef struct GiChunk {
 	uint32_t opaqueFaces, faceCount;
 	GiSectionCells cells;
 	GiBox *boxes;
-	uint16_t *faces;
+	uint16_t *faces, *portalCorners;
+	uint16_t cornerCount;
+	bool hasSky, hasDimAir;
 	id<MTLAccelerationStructure> scene;
 	id<MTLCommandBuffer> job;
 	struct GiChunk *next;
 } GiChunk;
+#include "mcgiportals.h"
 static void giChunkFree(GiChunk *c) {
 	if (!c || atomic_fetch_sub(&c->refs, 1) != 1)
 		return;
@@ -371,6 +375,7 @@ static void giChunkFree(GiChunk *c) {
 	free(c->cells.indices);
 	free(c->boxes);
 	free(c->faces);
+	free(c->portalCorners);
 	[c->scene release];
 	[c->job release];
 	free(c);
@@ -463,9 +468,22 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		}
 		if (boxCount)
 			memcpy(c->boxes, boxes, boxCount * sizeof(*boxes));
+		uint16_t corners[4096];
+		for (uint32_t id = 0; id < c->cells.count; id++) {
+			const GiCell *m = c->cells.materials + id;
+			if (m->albedo[3] != 0)
+				continue;
+			c->hasSky |= m->sky[0] >= 13.5f / 15;
+			c->hasDimAir |= m->sky[0] >= .5f / 15 && m->sky[0] < 13.5f / 15;
+		}
 		GiVertices v = {0};
 		BOOL ok = YES;
 		for (int i = 0; i < 4096 && ok; i++) {
+			if (cells[i].albedo[3] == 0 && cells[i].sky[0] >= 7.5f / 15) {
+				unsigned mask = giApertureCorner(cells, i);
+				if (mask)
+					corners[c->cornerCount++] = (uint16_t)(i | (mask << 12));
+			}
 			float height = giSolidHeight(&cells[i]);
 			if (height <= 0) continue;
 			int p[3] = {i % 16, (i / 16) % 16, i / 256};
@@ -519,6 +537,13 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 							break;
 					}
 			}
+		if (c->cornerCount) {
+			c->portalCorners = malloc(c->cornerCount * sizeof(*corners));
+			if (c->portalCorners)
+				memcpy(c->portalCorners, corners, c->cornerCount * sizeof(*corners));
+			else
+				c->cornerCount = 0;
+		}
 		c->faces = v.faces;
 		c->faceCount = (uint32_t)(v.count / 6);
 		if (!ok) {
@@ -731,6 +756,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			return 0;
 		}
 		giBuildLightBins(d,&next);
+		giBuildPortals(d, &next, grid, selected, count);
 		job.label = @"GI publish cached sections";
 		id<MTLAccelerationStructureCommandEncoder> b = [job accelerationStructureCommandEncoder];
 		[b buildAccelerationStructure:next.scene descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
@@ -739,16 +765,17 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		s->job = job;
 		s->triangles = faceCount * 2;
 		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
-		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.instances.length +
-		           next.scene.size + scratch.length;
+		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.portals.length +
+		           next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
 			s->bytes += c->cells.count * sizeof(GiCell) + (c->cells.indices ? 4096 * sizeof(uint16_t) : 0) +
-			            c->boxCount * sizeof(GiBox) + c->faceCount * sizeof(uint16_t) + c->scene.size;
+			            c->boxCount * sizeof(GiBox) + (c->faceCount + c->cornerCount) * sizeof(uint16_t) +
+			            c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
-		            s->current.lightBins.length + s->current.lightReferences.length + s->current.instances.length +
-		            s->current.scene.size;
+		            s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length +
+		            s->current.instances.length + s->current.scene.size;
 		[job commit];
 		[descriptors release];
 		[scratch release];
@@ -801,8 +828,8 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	GiParams copy = *params;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
-	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.instances.length +
-	                  s->current.scene.size;
+	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length +
+	                  s->current.instances.length + s->current.scene.size;
 	atomic_store(&s->preparing, 1);
 	dispatch_async(s->prepareQueue, ^{
 	  @autoreleasepool {

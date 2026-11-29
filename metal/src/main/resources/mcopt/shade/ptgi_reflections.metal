@@ -74,7 +74,7 @@ kernel void gi_pixel_mirror(
 	uint3 block = uint3(index % n,(index/n) % n,index/(n*n));
 	float3 albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
 	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
-		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment};
+		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr};
 	float3 radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	float3 sampleOrigin = hitPosition + .003*normal;
 	float cosine = max(0.0,dot(normal,p.lightDir.xyz));
@@ -96,7 +96,8 @@ kernel void gi_pixel_mirror(
 		float3 diffuse = 0;
 		for (uint i=0;i<samples;i++) {
 			if (p.settings.w > .5)
-				diffuse += giLocalLight(sampleOrigin,normal,scene,sampler,p.settings.w>1.5,rng,cells,n,absorbers,alpha);
+				diffuse += giLocalLight(sampleOrigin, normal, scene, sampler, p.settings.w > 1.5, GiPortalGuide{},
+				                        rng, cells, n, absorbers, alpha);
 			if (sampler.moving)
 				diffuse += giMovingLight(sampleOrigin, normal, scene, cells, sampler, p, rng, absorbers, alpha);
 			float3 d = giCosineSample(normal,giPrimarySample(seed,i));

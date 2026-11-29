@@ -12,6 +12,8 @@ The geometry fixture casts rays at individual cube faces and half-height slabs o
 
 For emitter sampling, 128 lights behind the wall compete with one visible source. The fixture compares global and spatial sampling of the same point or area source against its inverse-square solution or a numerical integral over the emitting faces.
 
+A dark-room fixture frames a 2×2 roof opening and two 3×2 side windows, including stained glass on a negative-facing wall. It compares raw and denoised diffuse lighting against an independent area integral through the full thickness of the opening. A closed shutter and an outdoor receiver exercise ordinary cosine sampling. A separate run places an area source behind the opening to check both sampling densities together. A black shelf then blocks the receiver’s direct view of the sky. The only light comes from an offscreen red wall, whose reflected contribution is integrated over both the donor and the roof opening.
+
 For isolated GPU timings, turn off validation and choose output size and tracing divisor. The fixture warms up 32 frames, then prints 48 command-buffer durations in milliseconds.
 
 ```sh

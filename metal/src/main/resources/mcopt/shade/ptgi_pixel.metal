@@ -57,6 +57,7 @@ struct GiLightSampler {
 	device const uint *texels;
 	constant ShadeDynLights *moving;
 	texture2d<half> environment;
+	device const uint *portals;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -99,6 +100,8 @@ static float2 giPrimarySample(uint pixel, uint index) {
 	float u = giRandom(rng), v = giRandom(rng);
 	return (float2(cell & 3u, cell >> 2) + float2(u, v)) * .25;
 }
+// Specializing empty scenes removes the proposal, weights and rectangle state from each path.
+constant bool GI_HAS_APERTURES [[function_constant(0)]];
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.
@@ -107,6 +110,78 @@ constant float GI_SURFACE_POWER = 1.5;
 // radiance. Using pi * surface power here washed out textures and drove excess bloom.
 // The existing Glowing blocks slider still multiplies this through the raster guide.
 constant float GI_VISIBLE_POWER = 1.0;
+// A rectangular opening guides a fraction of primary diffuse rays. The remaining
+// cosine proposal keeps full hemispherical support. Both direct-light MIS and
+// diffuse hits see the same mixture density in units of inverse solid angle.
+struct GiPortalGuide {
+	float3 center;
+	float2 span;
+	uint axis;
+	float mix;
+};
+static GiPortalGuide giPortalGuide(float3 p, float3 normal, int3 air, uint side, GiGrid cells,
+                                   device const uint *portals) {
+	GiPortalGuide guide = {};
+	uint key = portals[giIndex(uint3(air) >> 2, side >> 2)];
+	if (!key)
+		return guide;
+	float sky = cells[giIndex(uint3(air), side)].sky.x;
+	if (sky <= 0 || sky >= .999)
+		return guide;
+	uint axis = (key >> 21) & 3u, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	float sign = (key & (1u << 23)) ? 1.0 : -1.0;
+	float2 span = float2((key >> 24) & 3u, (key >> 26) & 3u) + 1;
+	float3 center = float3(key & 127u, (key >> 7) & 127u, (key >> 14) & 127u);
+	center[axis] += sign > 0;
+	center[u] += .5 * span.x;
+	center[v] += .5 * span.y;
+	float3 delta = center - p;
+	if (delta[axis] * sign < .25 || dot(delta, normal) <= 0)
+		return guide;
+	guide.center = center;
+	guide.axis = axis;
+	guide.span = span;
+	guide.mix = .5;
+	return guide;
+}
+static float giContinuationPdf(float3 p, float3 n, float3 d, GiPortalGuide guide) {
+	float cosine = max(dot(n, d), 0.0) / GI_PI;
+	if (!GI_HAS_APERTURES || guide.mix <= 0)
+		return cosine;
+	uint axis = guide.axis, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	// Intersect the proposed direction with the rectangle to evaluate its area-to-solid-angle Jacobian.
+	float pdf = 0;
+	if (abs(d[axis]) > 1e-7) {
+		float t = (guide.center[axis] - p[axis]) / d[axis];
+		float3 delta = p + t * d - guide.center;
+		if (t > 0 && abs(delta[u]) <= .5 * guide.span.x && abs(delta[v]) <= .5 * guide.span.y)
+			pdf = t * t / (guide.span.x * guide.span.y * abs(d[axis]));
+	}
+	return mix(cosine, pdf, guide.mix);
+}
+static float3 giGuidedDirection(float3 p, float3 normal, float2 sample, GiPortalGuide guide, thread float &pdf,
+                                thread float &weight) {
+	if (!GI_HAS_APERTURES || guide.mix <= 0) {
+		float3 d = giCosineSample(normal, sample);
+		pdf = max(dot(normal, d), 0.0) / GI_PI;
+		weight = 1;
+		return d;
+	}
+	float3 d;
+	if (sample.x < guide.mix) {
+		uint u = (guide.axis + 1) % 3, v = (guide.axis + 2) % 3;
+		float3 target = guide.center;
+		target[u] += (sample.x / guide.mix - .5) * guide.span.x;
+		target[v] += (sample.y - .5) * guide.span.y;
+		d = normalize(target - p);
+	} else {
+		sample.x = (sample.x - guide.mix) / (1 - guide.mix);
+		d = giCosineSample(normal, sample);
+	}
+	pdf = giContinuationPdf(p, normal, d, guide);
+	weight = max(dot(normal, d), 0.0) / (GI_PI * max(pdf, 1e-20));
+	return d;
+}
 static float giMis(float a, float b) {
 	float m = max(a, b);
 	if (m <= 0)
@@ -198,10 +273,11 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 	return power * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
 #endif
 }
-// One next-event sample per vertex plus the existing cosine continuation. Points
+// One next-event sample per vertex, weighted against its continuation density. Points
 // remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
 static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler, bool area,
-                           thread uint &rng, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
+                           GiPortalGuide guide, thread uint &rng, GiGrid cells, uint side,
+                           constant GiAbsorbers &absorbers,
                            intersection_function_table<triangle_data, instancing> alpha) {
 	uint count=sampler.counts.x;
 	if(!count)return 0;
@@ -284,7 +360,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 			return 0;
 		pdf = selection * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
-		weight = giMis(pdf, cosine / GI_PI);
+		weight = giMis(pdf, giContinuationPdf(p, n, direction, guide));
 #endif
 	}
 	GiIntersector shadow;
@@ -423,6 +499,12 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		float energy = max(throughput.x, max(throughput.y, throughput.z));
 		if (energy <= 0)
 			break;
+		GiPortalGuide aperture = {};
+		if (GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
+			int3 air = int3(floor(origin));
+			if (all(air >= 0) && all(air < int(n)))
+				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
+		}
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
 		if (cosine > 0 && any(p.sun.rgb>0) &&
 		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
@@ -430,7 +512,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			result += throughput * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
 		if (p.settings.w > .5)
 			result += throughput *
-			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha) *
+			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, aperture, rng, cells,
+			                       uint(p.grid.w), absorbers, alpha) *
 			          p.settings.x;
 		if (sampler.moving)
 			result += throughput * giMovingLight(origin,normal,scene,cells,sampler,p,rng,absorbers,alpha) * p.settings.x;
@@ -440,8 +523,11 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				break;
 			throughput /= survive;
 		}
-		direction = giCosine(normal, rng);
-		bsdfPdf = max(dot(normal, direction), 0.0) / GI_PI;
+		float u = giRandom(rng), v = giRandom(rng), weight;
+		direction = giGuidedDirection(origin, normal, float2(u, v), aperture, bsdfPdf, weight);
+		throughput *= weight;
+		if (weight <= 0)
+			break;
 	}
 	return result;
 }
@@ -470,7 +556,7 @@ kernel void gi_pixel_trace(
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
-    constant GiAbsorbers &absorbers [[buffer(14)]], constant uint *movingStorage [[buffer(19)]],
+    constant GiAbsorbers &absorbers [[buffer(14)]], device const uint *portals [[buffer(15)]], constant uint *movingStorage [[buffer(19)]],
     texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
@@ -479,8 +565,8 @@ kernel void gi_pixel_trace(
     texture2d<half, access::write> roughness [[texture(7)]], texture2d<half, access::write> motion [[texture(8)]],
     texture2d<float, access::write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
     texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
-    texture2d<uint, access::read> previousEntity [[texture(13)]], texture2d<uint, access::write> currentEntity [[texture(14)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    texture2d<uint, access::read> previousEntity [[texture(13)]],
+    texture2d<uint, access::write> currentEntity [[texture(14)]], uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
@@ -531,19 +617,26 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
-			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment};
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;
+		GiPortalGuide aperture = {};
+		if (GI_HAS_APERTURES && p.sun.w > 0 && any(p.sky.rgb > 0))
+			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		for (uint i = 0; i < samples; i++) {
 			if (p.settings.w > .5)
-				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha);
+				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, aperture, rng, cells,
+				                      uint(p.grid.w), absorbers, alpha);
 			if (sampler.moving)
 				light += giMovingLight(origin,n,scene,cells,sampler,p,rng,absorbers,alpha,&movingReactivity);
-			float3 direction =
-			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
-			light += giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry,
-			                         max(dot(n, direction), 0.0) / GI_PI, rng, absorbers, alpha, details, texels);
+			float pdf, weight;
+			float3 direction = giGuidedDirection(
+			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i), aperture, pdf,
+			    weight);
+			if (weight > 0)
+				light += weight * giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry, pdf,
+				                                  rng, absorbers, alpha, details, texels);
 		}
 		light *= float3(mat.rgb) / float(samples);
 	}
