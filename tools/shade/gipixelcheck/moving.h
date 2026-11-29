@@ -109,15 +109,18 @@ static void movingLightsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 	placed->albedo[3]=1;
 	p.settings.w=2;
 	double mixedTarget[3]={reference[0],reference[1],0};
+	// Small trace grids cover fewer independent spatial sample phases per frame.
+	const unsigned receiverPixels = (3*s->w/4 - s->w/4) * (2*s->h/3 - s->h/3);
+	const unsigned frames = MAX(48u, (98304u + receiverPixels - 1) / MAX(1u, receiverPixels));
 	for (int mode=0; mode<3; mode++) {
 		p.moving.w = mode>0;
 		if (mode==2) for(int y=0;y<n;y++)for(int x=0;x<n;x++) cells[giIndex(x,y,13,n)].albedo[3]=1;
 		publish(g,cells,gp);
 		double measured[3]={};
-		for (int f=0; f<48; f++) {
+		for (unsigned f=0; f<frames; f++) {
 			p.control.z++;
 			check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"joint sampled lights");
-			for(int c=0;c<3;c++) measured[c]+=readMean(enc,s->raw,c,0)/48;
+			for(int c=0;c<3;c++) measured[c]+=readMean(enc,s->raw,c,0)/frames;
 		}
 		if (mode==0) {
 			check(measured[2]>.015,"blue area reference");
