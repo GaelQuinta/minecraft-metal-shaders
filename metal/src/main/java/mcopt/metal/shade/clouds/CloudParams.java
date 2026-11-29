@@ -55,6 +55,7 @@ public final class CloudParams {
 	public int domeUpdates;
 	/** The cloud shadow map is rendered this frame (else consumers keep reading the one rendered on an earlier frame). */
 	public boolean shadowUpdate = true;
+	boolean preciseSunlight;
 	public float base = 200f, top = 350f;
 	/** Accumulated wind displacement (blocks) of the cumulus (2D field), of the 3D noise, and of the cirrus. */
 	public double windX, windZ, wind3X, wind3Z, cirrusX, cirrusZ;
@@ -171,7 +172,7 @@ public final class CloudParams {
 		// (1.1) the player's cloud brightness (mcopt.shade.user.cloudBrightness, live; 1 = as released): the light the layer gets
 		// here and its ambient from above and below (ambTop / ambBottom), so the whole layer, cirrus and dome included, scales
 		float bright = CloudConfig.userBrightness();
-		put4(b, 224, this.light[0] * bright, this.light[1] * bright, this.light[2] * bright, this.sunLit ? 1f : 0f);
+		put4(b, 224, this.light[0] * bright, this.light[1] * bright, this.light[2] * bright, (this.sunLit ? 1 : 0) | (this.preciseSunlight ? 2 : 0));
 		put4(b, 240, this.lightDir[0], this.lightDir[1], this.lightDir[2], this.dev);
 		float[] as = f.sky.ambientSky, ag = f.sky.ambientGround;
 		float albedo = 0.96f - 0.3f * storm;

@@ -338,7 +338,10 @@ public final class ShadeClouds {
 			// (2.0.1 opt) 8-frame shadow map cadence + skip completely when sun/moon shadowStrength <= 0.001
 			boolean shadows = CloudConfig.shadows();
 			float shadowStr = shadows ? CloudConfig.shadowStrength() * CloudParams.smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * p.opacity : 0f;
-			p.shadowUpdate = shadows && shadowStr > 0.001f && ((p.frame & 7) == 7 || p.reset || !lastShadows);
+			boolean precise = shadows && style == 0 && (dev & CloudConfig.DEV_OLD_SHADOW) == 0 && CloudConfig.preciseSunlight();
+			// Refresh immediately in both directions, then resume the selected cadence.
+			p.shadowUpdate = shadows && shadowStr > 0.001f && (precise || p.preciseSunlight || (p.frame & 7) == 7 || p.reset || !lastShadows);
+			p.preciseSunlight = precise;
 			lastShadows = shadows;
 			p.pack(PACKED, f, WEATHER);
 			int flags = 2 | (p.shadowUpdate ? 1 : 0) | (domeFull ? 4 : domeSliced ? (4 | 128) : 0)

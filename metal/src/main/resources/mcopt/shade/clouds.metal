@@ -22,7 +22,7 @@
 // Passes (all fragment passes into private textures; the bakes are compute, once):
 //   cloud_bake_noise   (compute, once)  64^3 RGBA8 tileable 3D noise: r Perlin-Worley (billows), g/b/a Worley fBm at 3 scales
 //   cloud_bake_weather (compute, once)  512^2 RGBA8 tileable 2D noise: r regional coverage, g cumulus cells, b cirrus, a detail
-//   cloud_shadow       (256^2 R16F, every 4th frame) transmittance of the cumulus layer toward the light, on the layer's plane (consumers:
+//   cloud_shadow       (256^2 R8, every eighth frame or every frame with precise shadows) transmittance of the cumulus layer toward the light, on the layer's plane (consumers:
 //                                       terrain, water, volumetric light: shadeCloudShadow)
 //   cloud_march        (1/N x 1/N of the history: this frame's slot of the N x N checkerboard; N = 3 at potato/balanced,
 //                                       2 above) cumulus + cirrus: scattered
@@ -48,7 +48,7 @@ struct CloudParams {
 	float4 origin;         // 192 xy the camera's xz in the weather map's space (blocks, wrapped, wind included), zw the same for
 	                       //     the 3D noise (mcopt.shade.clouds.noiseDrift 0.82 x the wind: the clouds boil a little as they drift)
 	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w rain/storm 0..1
-	float4 light;          // 224 rgb irradiance from the light reaching the cloud layer (sun or moon; before exposure), w 1 sun
+	float4 light;          // 224 rgb irradiance from the light reaching the cloud layer (before exposure), w flags: bit 0 sun, bit 1 precise volumetric shadow
 	float4 lightDir;       // 240 xyz toward the light (unit), w M3.1 dev bits (mcopt.shade.clouds.dev; CLOUD_DEV_*)
 	float4 ambTop;         // 256 rgb mean sky radiance above the layer (before exposure), w albedo
 	float4 ambBottom;      // 272 rgb mean radiance from below (ground and haze), w multiple-scattering boost of the ambient
@@ -1556,6 +1556,7 @@ fragment half cloud_shadow(CloudVsOut in [[stage_in]], constant CloudParams &c [
 	float yRef = c.shadow.y;
 	float sa = (c.layer.x - yRef) / ly, sb = (c.layer.y - yRef) / ly;
 	int N = cloudDev(c, CLOUD_DEV_OLD_SHADOW) ? 6 : clamp(int(ceil((sb - sa) / 36.0)), 6, 24);
+	if ((int(c.light.w) & 2) != 0) N *= 4;
 	float ds = (sb - sa) / float(N);
 	float tau = 0.0;
 	// (2.0.1 opt) stop once transmittance < 0.0025 (below 1 ULP of R8Unorm)

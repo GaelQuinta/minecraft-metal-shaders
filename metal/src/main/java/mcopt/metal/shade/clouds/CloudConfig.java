@@ -199,6 +199,10 @@ public final class CloudConfig {
 		return Live.b("mcopt.shade.clouds.shadows", SHADOWS);
 	}
 
+	public static boolean preciseSunlight() {
+		return Live.b("mcopt.shade.clouds.preciseSunlight", false);
+	}
+
 	/** (1.1) live: mcopt.shade.clouds.shadowStrength ({@link #SHADOW_STRENGTH}, 0..1). */
 	public static float shadowStrength() {
 		return Live.f("mcopt.shade.clouds.shadowStrength", SHADOW_STRENGTH, 0f, 1f);
