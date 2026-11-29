@@ -64,6 +64,7 @@ public final class ShadePixelGi {
 	static void resetHistory() { history = active = false; }
 
 	static void close() {
+		ShadeEntityGeometry.close();
 		resetHistory();
 		status = "preparing";
 		if (state == 0) return;
@@ -75,10 +76,10 @@ public final class ShadePixelGi {
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
 		active = false;
 		resolvedThisFrame = false;
-		if (!ShadePathGi.ready()) { history = false; return; }
+		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
@@ -96,6 +97,7 @@ public final class ShadePixelGi {
 			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLights ? 4 : 0));
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
+			ShadeEntityGeometry.begin(state);
 			active = true;
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
@@ -156,6 +158,7 @@ public final class ShadePixelGi {
 				MetalBridge.restorePass(c.encoder());
 				resolvedThisFrame = true; // no second resolve when more world passes open; active still reports this frame
 			}
+			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
 			if (!history || options != lastOptions || previousSide != side) {
 				status = side + " blocks, " + bounces + " bounce(s), " + samples + " spp at " + (100 / divisor) + "%, "

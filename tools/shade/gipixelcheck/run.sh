@@ -16,4 +16,6 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     "$OUT/exterior" "$ROOT/metal/src/main/resources/mcopt/shade"
     build geometry
     "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
+    build entities
+    "$OUT/entities" "$ROOT/metal/src/main/resources/mcopt/shade"
 fi

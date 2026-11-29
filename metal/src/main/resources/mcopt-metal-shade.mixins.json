@@ -19,6 +19,7 @@
 		"ShadeWindowAccessor",
 		"PathGiLevelMixin",
 		"PathGiSkyLightMixin",
+		"PathGiEntityFrustumMixin",
 		"GiSpriteAccess",
 		"ShadePbrSpritesMixin"
 	],

@@ -68,7 +68,7 @@ typedef struct {
 _Static_assert(sizeof(GiAbsorbers) == 1056, "GI absorption ABI");
 typedef struct {
 	id<MTLAccelerationStructure> scene;
-	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, portals, instances, details, texels;
+	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, portals, instances, instanceDescriptors, details, texels;
 	NSArray *leaves;
 	GiParams params;
 	uint32_t lightCount, areaLightCount, binCount, portalCount;

@@ -1,5 +1,7 @@
 package mcopt.metal;
 
+import com.mojang.renderpearl.api.GpuFormat;
+
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
@@ -98,21 +100,31 @@ final class MetalPipeline implements BackendRenderPipeline {
 		this.depthBiasSlope = depth != null ? depth.depthBiasScaleFactor() : 0;
 		this.primitive = MetalConst.primitive(info.primitiveTopology());
 		// MetalDrawTap (native shading's entity shadow casters): quads with a position at 0 and a uv at location 2, sampled from "Sampler0"
-		int stride = 0, uv = -1, sampler = -1;
+		int stride = 0, uv = -1, color = -1, sampler = -1;
+		boolean actorPosition = false, actorUv = false;
 		if (info.primitiveTopology() == com.mojang.renderpearl.api.pipeline.PrimitiveTopology.QUADS && !info.vertexBuffers().isEmpty()) {
 			stride = info.vertexBuffers().get(0).stride();
 			for (CreateInfo.AttribBinding a : info.attribBindings()) {
-				if (a.location() == 2 && a.bufferSlot() == info.vertexBuffers().get(0).bufferSlot()) uv = a.offset();
+				if (a.bufferSlot() != info.vertexBuffers().get(0).bufferSlot()) continue;
+				if (a.location() == 0 && a.offset() == 0 && a.format() == GpuFormat.RGB32_FLOAT) actorPosition = true;
+				if (a.location() == 2) {
+					uv = a.offset();
+					actorUv = a.format() == GpuFormat.RG32_FLOAT;
+				}
+				if (a.location() == 1 && a.format() == GpuFormat.RGBA8_UNORM) color = a.offset();
 			}
 			for (int i = 0; i < info.uniforms().size(); i++) if (info.uniforms().get(i).name().equals("Sampler0")) sampler = i;
 		}
+		this.tapActorCompatible = actorPosition && actorUv;
 		this.tapStride = stride;
+		this.tapColor = color;
 		this.tapUv = sampler >= 0 ? uv : -1;
 		this.tapSampler = sampler;
 	}
 
 	/** MetalDrawTap: vertex stride, uv offset (-1: not tappable) and the "Sampler0" uniform index of a quad pipeline. */
-	final int tapStride, tapUv, tapSampler;
+	final int tapStride, tapUv, tapColor, tapSampler;
+	final boolean tapActorCompatible;
 
 	/** Time spent creating pipelines so far, by step, for the bench's startup breakdown (read reflectively). */
 	private static long compiled, translateNs, libraryNs, stateNs;

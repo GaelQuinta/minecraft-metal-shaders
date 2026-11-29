@@ -58,6 +58,7 @@ struct GiLightSampler {
 	constant ShadeDynLights *moving;
 	texture2d<half> environment;
 	device const uint *portals;
+	device const GiActorArgs *actors;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -313,7 +314,8 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 // weights are included before choosing which candidate receives a visibility ray.
 struct GiDirectSample {
 	float3 value, direction;
-	float distance;
+	float distance, core;
+	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
                                        bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells) {
@@ -407,29 +409,40 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	}
 	float3 emitted = surface ? giEmitterPower(l,pos,normal,cells,sampler) : l.power.rgb;
 	float scale = surface ? GI_SURFACE_POWER*cosine*weight/max(pdf,1e-20) : cosine/(max(d2,.25)*max(selection,1e-12));
-	return {emitted*scale,direction,dist};
+	return {emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u};
 }
-static float3 giLightVisibility(float3 origin, float3 direction, float distance, GiAcceleration scene,
-                                 GiGrid cells, uint side, constant GiAbsorbers &absorbers,
-                                 intersection_function_table<triangle_data, instancing> alpha) {
+static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,
+                                 device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
+                                 intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow) {
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
-	shadow.accept_any_intersection(true);
-	if (shadow.intersect(ray(origin, direction, .001, max(.001, distance - .003)), scene, alpha).type != intersection_type::none)
-		return 0;
+	shadow.accept_any_intersection(actors.info.y == 0 || (core == 0 && marker == 0));
+	float end = max(.001, distance - .003);
+	auto hit = shadow.intersect(ray(origin, direction, .001, end), scene, alpha);
+	if (hit.type != intersection_type::none) {
+		if (!actors.info.y || hit.instance_id != actors.info.x) return 0;
+		if (hit.distance < distance - core) {
+			if (actorShadow) *actorShadow |= marker;
+			return 0;
+		}
+		// The frame's delta-light centre may lie inside its own torch, held object
+		// or luminous body. Treat geometry inside the source core as part of this
+		// finite emitter. Terrain still shadows right up to the source's centre.
+		if (shadow.intersect(ray(origin, direction, max(.001, hit.distance - .001), end), scene, 1u, alpha).type != intersection_type::none) return 0;
+	}
 	return giTransmission(origin, direction, distance, cells, side, absorbers);
 }
 static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
-                             thread float *reactivity = nullptr) {
+                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr) {
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5)
 		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells);
 	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return 0;
-		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,scene,cells,uint(p.grid.w),absorbers,alpha);
+		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow);
 	}
 	constant ShadeDynLights &moving = *sampler.moving;
 	float3 relative = origin + p.grid.xyz;
@@ -460,19 +473,19 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			if (weight <= 0) continue;
 			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
 			if (exact) {
-				result += value * giLightVisibility(origin,direction,distance,scene,cells,uint(p.grid.w),absorbers,alpha);
+				result += value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow);
 			} else {
 				total += weight;
 				if (selected<=0 || giRandom(rng)*total < weight) {
 					selected = weight;
-					chosen = {value,direction,distance};
+					chosen = {value,direction,distance,min(.75,lamp.shape.x),1u << (index % 15u)};
 				}
 			}
 		}
 	}
 	if (exact || selected<=0) return result;
 	return chosen.value * (total/selected) *
-		giLightVisibility(origin,chosen.direction,chosen.distance,scene,cells,uint(p.grid.w),absorbers,alpha);
+		giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow);
 }
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
@@ -512,27 +525,26 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
-		float3 materialNormal;
-		uint cellIndex =
-		    giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal);
-		float3 normal = materialNormal;
-		// Cutout faces are two-sided, including rays that entered a leaf through a hole.
-		if (dot(normal, -direction) <= 0) {
-			if (cells[cellIndex].albedo.w == 3)
-				normal = -normal;
-			else
-				break;
-		}
-		if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
-			result += throughput *
-			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
-			          (bounce > 0 ? p.settings.x : 1.0);
-		if (bounce == bounces)
-			break;
 		float3 hitPosition = origin + direction * hit.distance;
+		float3 normal, albedo;
+		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
+		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
+			float3 materialNormal;
+			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal);
+			normal = materialNormal;
+			if (dot(normal, -direction) <= 0) {
+				if (cells[cellIndex].albedo.w == 3) normal = -normal;
+				else break;
+			}
+			if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
+				result += throughput * giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
+				          (bounce > 0 ? p.settings.x : 1.0);
+			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
+			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels);
+		}
+		if (bounce == bounces) break;
 		origin = hitPosition + normal * .002;
-		float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
-		throughput *= giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels);
+		throughput *= albedo;
 		float energy = max(throughput.x, max(throughput.y, throughput.z));
 		if (energy <= 0)
 			break;
@@ -589,7 +601,7 @@ kernel void gi_pixel_trace(
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], device const uint *portals [[buffer(15)]], constant uint *movingStorage [[buffer(19)]],
-    texture2d<half> skyEnvironment [[texture(22)]],
+    device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
@@ -628,13 +640,14 @@ kernel void gi_pixel_trace(
 	float3 translation = valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p) : float3(0);
 	float4 old = p.prevViewProj * float4(position - translation, 1);
 	float2 prev = old.xy / max(abs(old.w), 1e-8) * sign(old.w) * .5 + .5;
-	bool entityReject = false;
+	bool entityReject = false, hasPrevious = false;
+	uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
+	uint last = 0, actorShadow = 0;
 	if (p.movers.w != 0) {
-		uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
-		currentEntity.write(uint4(signature), xy);
 		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || old.w <= 0 || any(prev < 0) || any(prev >= 1));
 		if (p.movers.z != 0 && old.w > 0 && all(prev >= 0) && all(prev < 1)) {
-			uint last = previousEntity.read(min(uint2(prev * p.screen.zw), uint2(p.screen.zw) - 1)).r;
+			hasPrevious = true;
+			last = previousEntity.read(min(uint2(prev * p.screen.zw), uint2(p.screen.zw) - 1)).r;
 			entityReject |= (last >> 16u) != (signature >> 16u);
 			if (guide.entity) {
 				float expected = old.z / old.w, sampled = float(as_type<half>(ushort(last & 65535u)));
@@ -649,7 +662,7 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
-			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals};
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;
@@ -658,7 +671,7 @@ kernel void gi_pixel_trace(
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		for (uint i = 0; i < samples; i++) {
 			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity);
+				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow);
 			float pdf, weight;
 			float3 direction = giGuidedDirection(
 			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i), aperture, pdf,
@@ -668,6 +681,15 @@ kernel void gi_pixel_trace(
 				                                  rng, absorbers, alpha, details, texels);
 		}
 		light *= float3(mat.rgb) / float(samples);
+	}
+	if (p.movers.w != 0) {
+		// Terrain uses the otherwise-unused low history bits. Reject an appearing
+		// or departing cast shadow at its reprojected receiver, including offscreen motion.
+		if (!guide.entity) {
+			signature = actorShadow;
+			if (valid && hasPrevious && !(last >> 16u) && (last & 65535u) != actorShadow) entityReject = true;
+		}
+		currentEntity.write(uint4(signature), xy);
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);

@@ -4,6 +4,7 @@
 #import <Metal/Metal.h>
 #include "../../../metal/src/main/native/mcgi.m"
 #include "../../../metal/src/main/native/mcfargi.m"
+#include "../../../metal/src/main/native/mcgientities.m"
 #include "../../../metal/src/main/native/mcgipixel.m"
 #include <math.h>
 #include <unistd.h>
@@ -77,7 +78,7 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 
 static NSString *fixtureShaders(NSString *dir) {
 	NSMutableString *source = [NSMutableString string];
-	for (NSString *name in @[ @"dynlight.metal", @"ptgi.metal", @"ptgi_environment.metal", @"ptgi_guides.metal", @"ptgi_far_guides.metal", @"ptgi_pixel.metal", @"ptgi_far.metal", @"ptgi_reflections.metal" ]) {
+	for (NSString *name in @[ @"dynlight.metal", @"ptgi.metal", @"ptgi_environment.metal", @"ptgi_guides.metal", @"ptgi_far_guides.metal", @"ptgi_entities.metal", @"ptgi_pixel.metal", @"ptgi_far.metal", @"ptgi_reflections.metal" ]) {
 		NSError *error = nil;
 		NSString *part = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
 		                                           encoding:NSUTF8StringEncoding

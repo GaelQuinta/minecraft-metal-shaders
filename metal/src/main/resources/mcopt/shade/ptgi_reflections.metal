@@ -18,7 +18,7 @@ kernel void gi_pixel_mirror(
     device const GiLightBin *bins [[buffer(12)]], device const GiLightReference *references [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], constant int4 &worldOrigin [[buffer(15)]],
     constant uint *movingStorage [[buffer(19)]],
-    texture2d<half> skyEnvironment [[texture(22)]],
+    device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read_write> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::read_write> replaced [[texture(3)]],
     uint2 xy [[thread_position_in_grid]]) {
@@ -55,27 +55,24 @@ kernel void gi_pixel_mirror(
 		replaced.write(half4(0), xy);
 		return;
 	}
-	float3 faceNormal;
-	uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
-	device const GiCell &cell = cells[index];
-	if (cell.albedo.w <= 0) {
-		replaced.write(half4(0), xy);
-		return;
-	}
-	float3 normal = faceNormal;
-	if (dot(normal,-direction) <= 0) {
-		if (cell.albedo.w != 3) {
+	float3 hitPosition = origin + hit.distance*direction;
+	float3 normal, albedo, radiance = 0;
+	uint3 block = uint3(clamp(int3(floor(hitPosition)),int3(0),int3(n-1)));
+	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
+		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors};
+	if (!giActorSurface(actors,hit.instance_id,hit.geometry_id,hit.primitive_id,hit.triangle_barycentric_coord,direction,normal,albedo)) {
+		float3 faceNormal;
+		uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
+		device const GiCell &cell = cells[index];
+		if (cell.albedo.w <= 0 || (dot(faceNormal,-direction) <= 0 && cell.albedo.w != 3)) {
 			replaced.write(half4(0), xy);
 			return;
 		}
-		normal = -normal;
+		normal = dot(faceNormal,-direction) <= 0 ? -faceNormal : faceNormal;
+		block = uint3(index % n,(index/n) % n,index/(n*n));
+		albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
+		radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	}
-	float3 hitPosition = origin + hit.distance*direction;
-	uint3 block = uint3(index % n,(index/n) % n,index/(n*n));
-	float3 albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
-	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
-		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr};
-	float3 radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	float3 sampleOrigin = hitPosition + .003*normal;
 	float cosine = max(0.0,dot(normal,p.lightDir.xyz));
 	if (cosine > 0 && any(p.sun.rgb > 0)) {

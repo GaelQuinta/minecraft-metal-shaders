@@ -15,6 +15,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->lightReferences release];
 	[s->portals release];
 	[s->instances release];
+	[s->instanceDescriptors release];
 	[s->leaves release];
 	[s->details release];
 	[s->texels release];
@@ -743,6 +744,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		desc.instanceDescriptorBuffer = descriptors;
 		desc.instanceCount = leaves.count;
 		MTLAccelerationStructureSizes sizes = [d accelerationStructureSizesWithDescriptor:desc];
+		next.instanceDescriptors = [descriptors retain];
 		next.scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
