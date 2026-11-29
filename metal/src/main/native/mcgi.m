@@ -507,6 +507,56 @@ static uint16_t giWindNormal(simd_float3 n) {
 typedef enum { GiModelBlock, GiModelPlant, GiModelPlantBack } GiModelPass;
 enum { GiUnpairedFace = 0, GiPairedFront = 1, GiPairedBack = 2 };
 
+// Describe each corner of the front triangle in the reverse quad's square.
+// 0 is the shared origin, 3 the opposite end of its diagonal, and 1/2 the
+// other corners. The reverse triangles can use a different diagonal or order.
+static bool giReverseCorners(const simd_float4 *front, const simd_float4 *back, uint16_t *map) {
+	bool firstDiagonal = simd_all(back[1].xyz == back[4].xyz) || simd_all(back[1].xyz == back[5].xyz);
+	simd_float3 diagonal = back[firstDiagonal ? 1 : 2].xyz;
+	bool secondDiagonal = simd_all(back[4].xyz == diagonal);
+	simd_float3 corners[4] = {back[0].xyz, back[firstDiagonal ? 2 : 1].xyz, back[secondDiagonal ? 5 : 4].xyz, diagonal};
+	uint16_t result = ((uint16_t)firstDiagonal << 12) | ((uint16_t)secondDiagonal << 13);
+	for (int k = 0; k < 6; k++) {
+		int i = 0;
+		while (i < 4 && !simd_all(front[k].xyz == corners[i]))
+			i++;
+		if (i == 4)
+			return false;
+		result |= i << (2 * k);
+	}
+	*map = result;
+	return true;
+}
+
+static bool giLinkReverseFaces(const GiVertices *v, GiChunk *chunk, uint32_t firstReverse) {
+	uint16_t *attributes = chunk->wind->hitAttributes.mutableBytes;
+	uint32_t back = firstReverse;
+	for (uint32_t face = chunk->firstPlant; face < firstReverse; face++) {
+		if ((int)v->data[face * 6 + 4].w != GiPairedFront)
+			continue;
+		uint16_t cell = v->faces[face] & 4095;
+		// Both ranges are emitted in ascending cell order, with at most 16 quads per model.
+		while (back < chunk->faceCount && (v->faces[back] & 4095) < cell)
+			back++;
+		bool found = false;
+		for (uint32_t j = back; j < chunk->faceCount && (v->faces[j] & 4095) == cell; j++) {
+			uint16_t corners;
+			if (v->faces[face] != v->faces[j] || j - face > UINT16_MAX ||
+				!giReverseCorners(v->data + face * 6, v->data + j * 6, &corners))
+				continue;
+			// Triangle 1 repeats triangle 0's first UV. Reuse its two words for the original back shading record.
+			uint16_t *words = attributes + 32 * (face - chunk->firstPlant);
+			words[6] = j - face;
+			words[7] = corners;
+			found = true;
+			break;
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
 static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids, unsigned idCount,
 						 const GiModelFace *models, int modelCount, int detailCount, bool cutout, GiModelPass pass) {
 	for (unsigned i = 0; i < idCount; i++) {
@@ -821,7 +871,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 					}
 				}
 			}
-			if (c->wind && firstReverse < c->faceCount) {
+			if (c->wind && firstReverse < c->faceCount && giLinkReverseFaces(&v, c, firstReverse)) {
 				GiWindSource *w = c->wind;
 				w->minimum = (simd_float3){INFINITY, INFINITY, INFINITY};
 				w->maximum = -w->minimum;

@@ -679,6 +679,10 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 }
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
+static float2 giPlantCorner(uint packed, uint shift) {
+	return float2((packed >> shift) & 1u, (packed >> (shift + 1u)) & 1u);
+}
+
 static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
 					  thread float3 &materialNormal, thread uint *modelMaterial = nullptr, float2 bary = 0,
 					  thread float2 *plantUV = nullptr, bool front = true) {
@@ -694,17 +698,30 @@ static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, de
 	} else {
 		uint triangle = primitiveID & 1u;
 		device const ushort *attrib = faces + uint(instance.info.w + 32u * index);
+		if (!front) {
+			// Trace one plane, then use the original reverse triangle's quantized
+			// shading normal and UV, including its independently chosen diagonal.
+			uint map = attrib[7], shift = triangle * 6;
+			float2 square = giPlantCorner(map, shift) * (1. - bary.x - bary.y) +
+							giPlantCorner(map, shift + 2) * bary.x + giPlantCorner(map, shift + 4) * bary.y;
+			triangle = uint(square.y > square.x);
+			float diagonal = min(square.x, square.y), outer = abs(square.x - square.y);
+			bary = ((map >> (12 + triangle)) & 1u) ? float2(diagonal, outer) : float2(outer, diagonal);
+			uint delta = attrib[6];
+			attrib += 32 * delta;
+			if (modelMaterial)
+				*modelMaterial = faces[index + delta + instance.info.z];
+		}
 		uint oct = attrib[12 + triangle];
 		float2 o = float2(oct & 255u, oct >> 8) * (2. / 255.) - 1.;
 		float3 normal = float3(o, 1. - abs(o.x) - abs(o.y));
 		normal.xy += select(float2(saturate(-normal.z)), float2(-saturate(-normal.z)), normal.xy >= 0);
-		materialNormal = front ? normalize(normal) : -normalize(normal);
+		materialNormal = normalize(normal);
 		if (plantUV) {
-			device const half *uv = (device const half *)(attrib + 6 * triangle);
-			*plantUV = float2(uv[0], uv[1]) * (1. - bary.x - bary.y) + float2(uv[2], uv[3]) * bary.x +
+			device const half *first = (device const half *)attrib;
+			device const half *uv = first + 6 * triangle;
+			*plantUV = float2(first[0], first[1]) * (1. - bary.x - bary.y) + float2(uv[2], uv[3]) * bary.x +
 					   float2(uv[4], uv[5]) * bary.y;
-			if (!front)
-				plantUV->x = 1. - plantUV->x;
 		}
 	}
 	return giIndex(cell, n);
