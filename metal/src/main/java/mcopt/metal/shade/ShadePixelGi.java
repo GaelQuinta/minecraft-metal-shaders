@@ -55,12 +55,24 @@ public final class ShadePixelGi {
 		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
-	private static int divisor() {
-		return switch (Live.i("mcopt.shade.ptgi.scale", 50)) { case 25 -> 4; case 33 -> 3; case 100 -> 1; default -> 2; };
+	private static int traceDivisor(int width, int height) {
+		return switch (Live.s("mcopt.shade.ptgi.scale", "auto")) {
+			case "25" -> 4;
+			case "33" -> 3;
+			case "100" -> 1;
+			case "auto" -> {
+				// Use the stable output allocation so world DRS can move without
+				// flipping the trace tier and discarding both temporal histories.
+				long pixels = (long) width * height;
+				long budget = 1024L * 1024;
+				yield pixels > 9 * budget ? 4 : pixels > 4 * budget ? 3 : 2;
+			}
+			default -> 2;
+		};
 	}
 
 	// Frame-local selection also controls which reconstruction resources are allocated.
-	private static int frameFilter;
+	private static int frameFilter, frameDivisor;
 
 	static boolean active() { return active; }
 	/** Full-resolution guides from the current opaque world pass, for MetalFX object motion. */
@@ -129,7 +141,8 @@ public final class ShadePixelGi {
 			frameFilter = !Live.b("mcopt.shade.ptgi.denoise", true) ? 0
 				: "compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1;
 			int allocationFlags = (dynamic ? 1 : 0) | (frameFilter == 1 ? 0 : 2);
-			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, divisor(), allocationFlags);
+			frameDivisor = traceDivisor(allocWidth, allocHeight);
+			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, frameDivisor, allocationFlags);
 			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
@@ -157,7 +170,7 @@ public final class ShadePixelGi {
 			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
 			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
 			int samples = quarters >> 2, extra = quarters & 3;
-			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
+			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = frameDivisor;
 			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
 			boolean end = frame.dimension == ShadeFrame.DIM_END;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);

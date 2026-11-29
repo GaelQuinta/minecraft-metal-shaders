@@ -461,7 +461,7 @@
   "25%": "25%",
   "100%": "100%",
   "Ray-tracing resolution": "光线追踪分辨率",
-  "Fraction of the world render size on each axis. At 50%, one quarter as many pixels are traced.": "每个轴相对于世界渲染尺寸的比例。设为 50% 时，追踪的像素数为原来的四分之一。",
+  "Fraction of the world render size on each axis. Auto uses 50% at 1920×1200 and traces fewer pixels on higher-resolution displays.": "每个轴相对于世界渲染尺寸的比例。自动模式在 1920×1200 时使用 50%，在更高分辨率的屏幕上会降低追踪比例。",
   "Diffuse bounces": "漫反射反弹次数",
   "Maximum number of surface bounces along a light path.": "每条光路在表面反弹的最大次数。",
   "Rays per pixel": "每像素光线数",
