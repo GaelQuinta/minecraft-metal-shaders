@@ -1146,8 +1146,7 @@ kernel void gi_pixel_trace(
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
-    texture2d<half, access::write> normal [[texture(5)]], texture2d<half, access::write> specular [[texture(6)]],
-    texture2d<half, access::write> roughness [[texture(7)]], texture2d<half, access::write> motion [[texture(8)]],
+    texture2d<half, access::write> normal [[texture(5)]], texture2d<half, access::write> motion [[texture(8)]],
     texture2d<float, access::write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
     texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
     texture2d<uint, access::read> previousEntity [[texture(13)]],
@@ -1275,8 +1274,6 @@ kernel void gi_pixel_trace(
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
 	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), 1), xy);
 	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.entity ? 1 : 0), xy);
-	specular.write(half4(0), xy);
-	roughness.write(half4(1), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);
 	// The validity mask disables denoising; this separate mask only reduces temporal reuse.

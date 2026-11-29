@@ -497,18 +497,20 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			s->allocH = ah;
 			s->reset = 1;
 		}
-		if (s->w != w || s->h != h || !s->raw) {
+		bool resized=s->w != w || s->h != h || !s->raw;
+		if (resized) {
 			giPixelReleaseImages(s);
 			GiGuideUsage usage = giCreateDenoiser(s, w, h);
 			MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-			// MetalFX reports its exact required usage. All guides are explicitly initialized by the trace kernel.
+			// MetalFX reports its exact required usage. Constant material guides are cleared at allocation. The trace kernel writes the remaining guides.
 			s->raw = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.raw, @"GI noisy linear radiance");
 			s->diffuse = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.diffuse, @"GI diffuse albedo");
 			s->normal = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.normal, @"GI world normals");
-			s->specular =
-			    giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.specular, @"GI zero specular albedo");
-			s->roughness =
-			    giPixelTexture(s, MTLPixelFormatR8Unorm, w, h, rw | usage.roughness, @"GI diffuse roughness");
+			if (s->denoiser) {
+				MTLTextureUsage fixed=MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+				s->specular=giPixelTexture(s,MTLPixelFormatRGBA16Float,w,h,fixed | usage.specular,@"GI zero specular albedo");
+				s->roughness=giPixelTexture(s,MTLPixelFormatR8Unorm,w,h,fixed | usage.roughness,@"GI diffuse roughness");
+			}
 			s->motion = giPixelTexture(s, MTLPixelFormatRG16Float, w, h, rw | usage.motion, @"GI camera motion");
 			s->depth = giPixelTexture(s, MTLPixelFormatR32Float, w, h, rw | usage.depth, @"GI reversed depth");
 			s->mask = giPixelTexture(s, MTLPixelFormatR8Unorm, w, h, rw | usage.mask, @"GI invalid surface mask");
@@ -522,12 +524,28 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			s->w = w;
 			s->h = h;
 		}
-		if (!s->material || !s->rasterDepth || !s->replaced || !s->raw || !s->diffuse || !s->normal || !s->specular ||
-		    !s->roughness || !s->motion || !s->depth || !s->mask || !s->reactive || !s->exposure || !s->output || !s->entityHistory[0] || !s->entityHistory[1]) {
+		if (!s->material || !s->rasterDepth || !s->replaced || !s->raw || !s->diffuse || !s->normal || (s->denoiser && (!s->specular || !s->roughness)) ||
+		    !s->motion || !s->depth || !s->mask || !s->reactive || !s->exposure || !s->output || !s->entityHistory[0] || !s->entityHistory[1]) {
 			giPixelReleaseImages(s);
 			return 0;
 		}
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
+		// The neural scaler accepts constant diffuse-material guides for the entire
+		// allocated lifetime. A pair of tile clears avoids two stores per traced pixel.
+		if (resized && s->denoiser) {
+			MTLRenderPassDescriptor *fixed=[MTLRenderPassDescriptor renderPassDescriptor];
+			fixed.colorAttachments[0].texture=s->specular;
+			fixed.colorAttachments[0].loadAction=MTLLoadActionClear;
+			fixed.colorAttachments[0].storeAction=MTLStoreActionStore;
+			fixed.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
+			fixed.colorAttachments[1].texture=s->roughness;
+			fixed.colorAttachments[1].loadAction=MTLLoadActionClear;
+			fixed.colorAttachments[1].storeAction=MTLStoreActionStore;
+			fixed.colorAttachments[1].clearColor=MTLClearColorMake(1,1,1,1);
+			id<MTLRenderCommandEncoder> clear=[cb renderCommandEncoderWithDescriptor:fixed];
+			clear.label=@"GI initialize constant denoiser guides";
+			[clear endEncoding];
+		}
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 		id<MTLTexture> ts[] = {s->material, s->rasterDepth, s->replaced};
 		for (int i = 0; i < 3; i++) {
@@ -739,8 +757,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		}
 	}
 	[c setBuffer:s->solarSamples ?: g->cells offset:0 atIndex:24];
-	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
-	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
+	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  nil,
+	                        nil, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {

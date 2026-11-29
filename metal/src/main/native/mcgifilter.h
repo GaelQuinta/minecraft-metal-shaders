@@ -53,11 +53,11 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[c setTextures:temporal withRange:NSMakeRange(0, 12)];
 	[c dispatchThreads:grid threadsPerThreadgroup:group];
 	[c setComputePipelineState:f->spatial];
-	// The ray pass clears the diffuse-only specular guide each frame. It doubles
-	// as a scratch surface when the compute denoiser owns reconstruction.
+	// Alternate the final output and the private scratch image. The last pass
+	// restores albedo into the output, keeping the neural input guides immutable.
 	for (uint32_t step = 1; step <= 4; step *= 2) {
-		id<MTLTexture> spatial[] = {step == 1 ? f->color[j] : step == 2 ? f->scratch : s->specular, f->color[j], f->moments[j],
-		                            s->normal, s->depth, s->diffuse, step == 1 ? f->scratch : step == 2 ? s->specular : s->output};
+		id<MTLTexture> spatial[] = {step == 1 ? f->color[j] : step == 2 ? s->output : f->scratch, f->color[j], f->moments[j],
+		                            s->normal, s->depth, s->diffuse, step == 2 ? f->scratch : s->output};
 		[c setBytes:&step length:sizeof(step) atIndex:1];
 		[c setTextures:spatial withRange:NSMakeRange(0, 7)];
 		[c dispatchThreads:grid threadsPerThreadgroup:group];

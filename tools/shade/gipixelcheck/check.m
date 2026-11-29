@@ -72,6 +72,33 @@ static float *pixels(Enc *e, id<MTLTexture> t) {
 	[b release];
 	return v;
 }
+// The fallback filter shares the output and scratch images. Its writes must
+// never change the all-diffuse material guides consumed by the neural scaler.
+static void checkConstantDenoiserGuides(Enc *enc, GiPixel *s) {
+	if (!s->denoiser) {
+		check(!s->specular && !s->roughness, "compute-only path releases unused MetalFX guides");
+		return;
+	}
+	id<MTLTexture> textures[] = {s->specular, s->roughness};
+	for (int i = 0; i < 2; i++) {
+		id<MTLTexture> texture = textures[i];
+		NSUInteger bytes = i == 0 ? 8 : 1;
+		NSUInteger pitch = (texture.width * bytes + 255) & ~255ul;
+		id<MTLBuffer> copy = [s->device newBufferWithLength:pitch * texture.height options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(enc) blitCommandEncoder];
+		[blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+		           sourceSize:MTLSizeMake(texture.width, texture.height, 1) toBuffer:copy destinationOffset:0
+		   destinationBytesPerRow:pitch destinationBytesPerImage:pitch * texture.height];
+		[blit endEncoding];
+		finish(enc);
+		for (NSUInteger y = 0; y < texture.height; y++) {
+			const uint8_t *row = (const uint8_t *)copy.contents + y * pitch;
+			for (NSUInteger x = 0; x < texture.width * bytes; x++)
+				check(row[x] == (i == 0 ? 0 : 255), "all diffuse guide pixels retain their initialized value");
+		}
+		[copy release];
+	}
+}
 static float motionX(Enc *enc, GiPixel *s) {
 	id<MTLBuffer> mb = [enc->ctx->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
 	id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(enc) blitCommandEncoder];
@@ -530,6 +557,20 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_FIXED_GUIDES_ONLY")) {
+			checkConstantDenoiserGuides(&enc, s);
+			int modes[] = {2, 2, 1, 2, 1};
+			for (int i = 0; i < 5; i++) {
+				p.settings.z = modes[i];
+				p.control.z++;
+				check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=2, "switch denoisers");
+				checkConstantDenoiserGuides(&enc,s);
+			}
+			check(mc_gipixel_begin(s,&enc,w/2+4,h/2+8,w/2+4,h/2+8,1,0)>0, "resize constant denoiser guides");
+			checkConstantDenoiserGuides(&enc,s);
+			printf("PASS immutable denoiser material guides after switching methods and resizing\n");
+			return 0;
+		}
 		if (getenv("GI_END_ONLY")) {
 			endSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
 			return 0;
@@ -829,10 +870,12 @@ int main(int argc, char **argv) {
 		mirrorHistoryTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
 		filterEdges(s,&enc,p,z);
+		checkConstantDenoiserGuides(&enc,s);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);
 		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");
+		checkConstantDenoiserGuides(&enc,s);
 		int allocatedW = w + 2, allocatedH = h + 2;
 		id initialScaler = s->denoiser;
 		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w * 9 / 10, h * 9 / 10, 2, 1) == begin,
