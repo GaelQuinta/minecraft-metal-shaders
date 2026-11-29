@@ -67,6 +67,7 @@ final class ShadeChunkGi {
 	private static int uploadedDetails = -1, uploadedPixels = -1;
 
 	static synchronized void blockChanged(int x, int y, int z) { sections.refresh(x>>4, y>>4, z>>4, true); }
+	static synchronized void skyChanged(int x, int y, int z) { sections.refresh(x, y, z, true); }
 	static synchronized void sectionChanged(int x, int y, int z) { sections.refresh(x, y, z, false); }
 
 	static synchronized void close() {

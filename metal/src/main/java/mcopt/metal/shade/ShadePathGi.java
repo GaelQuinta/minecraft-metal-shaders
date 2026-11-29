@@ -41,6 +41,10 @@ public final class ShadePathGi {
 		if (world != null) ShadeChunkGi.blockChanged(x, y, z);
 	}
 
+	public static void skyChanged(int x, int y, int z) {
+		if (world != null) ShadeChunkGi.skyChanged(x, y, z);
+	}
+
 	public static void sectionChanged(int x, int y, int z) {
 		if (world != null) ShadeChunkGi.sectionChanged(x, y, z);
 	}
