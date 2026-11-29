@@ -35,6 +35,7 @@ typedef struct {
 	int editFrames;
 } GiPixel;
 extern id<MTLBuffer> mc_shade_gpu_buffer(void);
+extern id<MTLBuffer> mc_dl_frame_buffer(void);
 
 static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, int h, MTLTextureUsage usage,
                                      NSString *name) {
@@ -365,6 +366,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	id<MTLBuffer> moving = p->moving.w > 0 ? mc_dl_frame_buffer() : nil;
+	if (!moving) traceParams.moving.w = 0;
 	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
@@ -393,6 +396,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
 	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
+	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};

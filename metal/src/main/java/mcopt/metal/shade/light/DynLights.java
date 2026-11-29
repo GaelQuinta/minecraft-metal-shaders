@@ -132,6 +132,9 @@ public final class DynLights {
 		boolean omni;
 		boolean fire, seen, hand, selected;
 		float cur, target, seed, score;
+		double giX, giY, giZ;
+		float giRed, giGreen, giBlue;
+		int giFrame;
 		int slab = -1, volGen;
 		boolean wantVolume;
 		/** (FT2.11) its slab holds the flood fill's detour (shade_dl_flood) rather than rays' 0/1: ShadeDynLight.shape.z. */
@@ -146,6 +149,22 @@ public final class DynLights {
 	}
 
 	private DynLights() {
+	}
+
+	/** Whether the render thread's current spatial grid contains a dynamic source. */
+	public static boolean hasGiSources() {
+		return state != 0 && ring[slot] != null && ring[slot].getInt(0) > 0;
+	}
+
+	/** World-space change since this source last contributed. The spare shape component
+	 * carries temporal reactivity without assigning unstable IDs to sorted GPU lights. */
+	private static float giReactivity(Src s, float red, float green, float blue) {
+		double dx = s.x - s.giX, dy = s.y - s.giY, dz = s.z - s.giZ;
+		float energy = Math.max(Math.abs(red - s.giRed), Math.max(Math.abs(green - s.giGreen), Math.abs(blue - s.giBlue)));
+		float reactive = s.giFrame != frame - 1 ? 1f : Math.min(1f, (float) Math.sqrt(dx*dx + dy*dy + dz*dz) * 3f + energy * 2f);
+		s.giX = s.x; s.giY = s.y; s.giZ = s.z;
+		s.giRed = red; s.giGreen = green; s.giBlue = blue; s.giFrame = frame;
+		return reactive;
 	}
 
 	/** Binds this frame's lights and the visibility volumes (ShadeBindings.bind / rebind). */
@@ -216,6 +235,7 @@ public final class DynLights {
 		slot = (slot + 1) % RING;
 		DynLightNative.slot(state, slot);
 		ByteBuffer b = ring[slot];
+		boolean trackGi = mcopt.metal.shade.ShadePathGi.traceMovingLights();
 
 		for (Src s : SOURCES.values()) s.seen = false;
 		if (level != null) gather(level, camera, partial);
@@ -326,7 +346,7 @@ public final class DynLights {
 				float flick = s.fire && flickers ? flicker(s.seed) : 1f;
 				float k = s.cur * flick;
 				int at = LIGHTS_OFFSET + i * LIGHT_BYTES;
-				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, 0f);
+				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * k, s.g * k, s.b * k) : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
 				b.putFloat(at + 16, s.r * k).putFloat(at + 20, s.g * k).putFloat(at + 24, s.b * k).putFloat(at + 28, s.spec);

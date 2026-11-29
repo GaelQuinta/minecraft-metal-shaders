@@ -44,6 +44,10 @@ public final class ShadePathGi {
 		if (world != null) ShadeChunkGi.sectionChanged(x, y, z);
 	}
 
+	public static boolean traceMovingLights() {
+		return Live.b(KEY, false) && Live.b("mcopt.shade.ptgi.blockLights", true) && Live.b("mcopt.shade.ptgi.movingLights", true);
+	}
+
 	static boolean ready() { return running && !failed && ShadeChunkGi.ready(); }
 
 	static void fail(Throwable cause) {

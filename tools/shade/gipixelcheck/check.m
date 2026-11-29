@@ -342,6 +342,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 }
 #include "transmission.h"
 #include "reflections.h"
+#include "moving.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -663,6 +664,7 @@ int main(int argc, char **argv) {
 		fluidFaces(g, cells, &gp);
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
+		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");

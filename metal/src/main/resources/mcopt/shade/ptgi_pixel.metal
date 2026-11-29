@@ -55,6 +55,7 @@ struct GiLightSampler {
 	uint4 counts; // emitters, occupied bins, tiles per axis, tile side shift
 	device const GiDetail *details;
 	device const uint *texels;
+	constant ShadeDynLights *moving;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -74,6 +75,7 @@ struct GiPixelParams {
 	float4 screen, settings;
 	uint4 movers;
 	float4 moverBounds[32 * 3];
+	float4 moving;
 };
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
@@ -295,6 +297,68 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 		return filteredPower * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
 	return filteredPower * (cosine / (max(d2, .25) * max(selection, 1e-12)));
 }
+// Delta lights use the same per-frame spatial mask, colours, radius and falloff as the
+// raster renderer. Actual surface visibility comes from the local acceleration structure.
+static float3 giMovingVisibility(float3 origin, float3 direction, float distance, GiAcceleration scene,
+                                 GiGrid cells, uint side, constant GiAbsorbers &absorbers,
+                                 intersection_function_table<triangle_data, instancing> alpha) {
+	GiIntersector shadow;
+	shadow.assume_geometry_type(geometry_type::triangle);
+	shadow.accept_any_intersection(true);
+	if (shadow.intersect(ray(origin, direction, .001, max(.001, distance - .003)), scene, alpha).type != intersection_type::none)
+		return 0;
+	return giTransmission(origin, direction, distance, cells, side, absorbers);
+}
+static float3 giMovingLight(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
+                            thread const GiLightSampler &sampler, constant GiPixelParams &p, thread uint &rng,
+                            constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
+                            thread float *reactivity = nullptr) {
+	if (!sampler.moving) return 0;
+	constant ShadeDynLights &moving = *sampler.moving;
+	float3 relative = origin + p.grid.xyz;
+	uint2 candidates = shadeDlMask(moving, relative);
+	bool exact = popcount(candidates.x) + popcount(candidates.y) <= 2;
+	float total = 0, selectedWeight = 0, selectedDistance = 0;
+	float3 result = 0, selectedValue = 0, selectedDirection = 0;
+	for (uint word = 0; word < 2; word++) {
+		uint mask = candidates[word];
+		while (mask) {
+			uint index = 32 * word + ctz(mask);
+			mask &= mask - 1;
+			constant ShadeDynLight &lamp = moving.lights[index];
+			float3 localLamp = lamp.pos.xyz - p.grid.xyz;
+			if (any(localLamp < 0) || any(localLamp >= p.grid.w)) continue;
+			float3 offset = lamp.pos.xyz - relative;
+			float d2 = dot(offset, offset), reach = lamp.pos.w, cutoff = max(reach - SHADE_DL_CUT, 0.0);
+			if (d2 >= cutoff * cutoff || d2 < 1e-8) continue;
+			float distance = sqrt(d2);
+			float3 direction = offset / distance;
+			float cosine = max(dot(normal, direction), 0.0);
+			float level = saturate((reach - max(distance, lamp.shape.x)) / 15.0);
+			float3 value = lamp.color.rgb * p.moving.rgb * (shadeDlCurve(level) * cosine * saturate(cutoff - distance));
+			float weight = dot(value, float3(.2126, .7152, .0722));
+			if (weight <= 0) continue;
+			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
+			if (exact) {
+				result += value * giMovingVisibility(origin, direction, distance, scene, cells, uint(p.grid.w), absorbers, alpha);
+			} else {
+				// Choose one contributor in proportion to its unoccluded luminance. The inverse
+				// discrete probability preserves energy, with a single shadow ray even in a crowd.
+				total += weight;
+				if (giRandom(rng) * total < weight) {
+					selectedWeight = weight;
+					selectedValue = value;
+					selectedDirection = direction;
+					selectedDistance = distance;
+				}
+			}
+		}
+	}
+	if (!exact && selectedWeight > 0)
+		result = selectedValue * (total / selectedWeight) *
+		         giMovingVisibility(origin, selectedDirection, selectedDistance, scene, cells, uint(p.grid.w), absorbers, alpha);
+	return result * moving.params.y;
+}
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
 static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
@@ -366,6 +430,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			result += throughput *
 			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha) *
 			          p.settings.x;
+		if (sampler.moving)
+			result += throughput * giMovingLight(origin,normal,scene,cells,sampler,p,rng,absorbers,alpha) * p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
@@ -402,7 +468,8 @@ kernel void gi_pixel_trace(
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
-    constant GiAbsorbers &absorbers [[buffer(14)]], texture2d<half, access::read> material [[texture(0)]],
+    constant GiAbsorbers &absorbers [[buffer(14)]], constant uint *movingStorage [[buffer(19)]],
+    texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
     texture2d<half, access::write> normal [[texture(5)]], texture2d<half, access::write> specular [[texture(6)]],
@@ -458,14 +525,18 @@ kernel void gi_pixel_trace(
 	if (p.control.w != 0 || old.w <= 0 || !valid || any(abs(velocity) > p.screen.xy))
 		velocity = 0;
 	float3 light = 0;
+	float movingReactivity = 0;
 	if (valid) {
-		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels};
+		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;
 		for (uint i = 0; i < samples; i++) {
 			if (p.settings.w > .5)
 				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha);
+			if (sampler.moving)
+				light += giMovingLight(origin,n,scene,cells,sampler,p,rng,absorbers,alpha,&movingReactivity);
 			float3 direction =
 			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
 			light += giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry,
@@ -483,7 +554,7 @@ kernel void gi_pixel_trace(
 	mask.write(half4(valid ? 0 : 1), xy);
 	// The validity mask disables denoising; this separate mask only reduces temporal reuse.
 	float distance = length(max(max(changes.minimum.xyz - local, local - changes.maximum.xyz), 0.0));
-	float edited = changes.minimum.w * (1.0 - smoothstep(4.0, 12.0, distance));
+	float edited = max(movingReactivity, changes.minimum.w * (1.0 - smoothstep(4.0, 12.0, distance)));
 	// Invalidate history at changed nearby receivers on the publication frame. The
 	// geometry may be stationary while the surface that illuminated it has disappeared.
 	// Root translation is known; independently animated limbs still need conservative temporal reuse.

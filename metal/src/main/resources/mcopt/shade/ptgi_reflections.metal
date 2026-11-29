@@ -17,6 +17,7 @@ kernel void gi_pixel_mirror(
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *bins [[buffer(12)]], device const GiLightReference *references [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], constant int4 &worldOrigin [[buffer(15)]],
+    constant uint *movingStorage [[buffer(19)]],
     texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::read_write> replaced [[texture(3)]],
     uint2 xy [[thread_position_in_grid]]) {
@@ -56,7 +57,8 @@ kernel void gi_pixel_mirror(
 	float3 hitPosition = origin + hit.distance*direction;
 	uint3 block = uint3(index % n,(index/n) % n,index/(n*n));
 	float3 albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
-	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels};
+	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
+		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr};
 	float3 radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	float3 sampleOrigin = hitPosition + .003*normal;
 	float cosine = max(0.0,dot(normal,p.lightDir.xyz));
@@ -79,6 +81,8 @@ kernel void gi_pixel_mirror(
 		for (uint i=0;i<samples;i++) {
 			if (p.settings.w > .5)
 				diffuse += giLocalLight(sampleOrigin,normal,scene,sampler,p.settings.w>1.5,rng,cells,n,absorbers,alpha);
+			if (sampler.moving)
+				diffuse += giMovingLight(sampleOrigin, normal, scene, cells, sampler, p, rng, absorbers, alpha);
 			float3 d = giCosineSample(normal,giPrimarySample(seed,i));
 			diffuse += giPixelIncoming(sampleOrigin,d,scene,faces,cells,sampler,p,geometry,max(dot(normal,d),0.0)/GI_PI,
 			                           rng,absorbers,alpha,details,texels);

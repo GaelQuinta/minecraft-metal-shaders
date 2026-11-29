@@ -60,7 +60,7 @@ struct ShadeDynLight {
 	float4 vol;    // xyz camera-relative world position of its visibility volume's min corner (block aligned), w slab (< 0: none)
 	float4 shape;  // (FT2.9) x core radius (blocks: the light is as bright as there everywhere nearer; 0.75 = FT2.8.1), y 1 = omnidirectional
 	               // (no N.L: the player's own light), z (FT2.11) 1 = the visibility slab holds the detour (shade_dl_flood), 0 = rays
-	               // (0 or 1 per voxel, shade_dl_vis), w 0
+	               // (0 or 1 per voxel, shade_dl_vis), w temporal reactivity for path-traced lighting
 };
 
 // Byte layout = mcopt.metal.shade.light.DynLights (Java packer). 28736 bytes.

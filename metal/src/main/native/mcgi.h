@@ -98,6 +98,7 @@ typedef struct {
 	simd_float4 settings; // strength, debug, denoise requested, lights (0 off / 1 legacy points / 2 surfaces + MIS)
 	simd_uint4 movers; // count, upstream motion available, previous guide available, entity receivers enabled
 	simd_float4 moverBounds[32 * 3]; // TaaMovers ABI: lower, upper, render-position delta
+	simd_float4 moving; // current torch RGB and whether the live dynamic-light buffer has emitters
 } GiPixelParams;
 _Static_assert(offsetof(GiPixelParams, movers) == 368, "GI entity motion ABI");
-_Static_assert(sizeof(GiPixelParams) == 1920, "GI pixel ABI");
+_Static_assert(sizeof(GiPixelParams) == 1936, "GI pixel ABI");
