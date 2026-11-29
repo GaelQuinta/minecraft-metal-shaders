@@ -14,6 +14,28 @@ static void checkLocalPointSelection(void) {
 	check(indices[face+1] == 1 && indices[face] == 0, "point selection respects receiver facing");
 	check(!giNominateLocalPoints(indices, sources, 4, side) && indices[face+1] == 0,
 	      "four equally bright points retain ordinary stratified sampling");
+	// Place a full voxel plane between every possible receiver in this
+	// two-block cell and a torch. An opening, unknown cell, or surface
+	// touching the receiver/source must preserve the ordinary visibility ray.
+	uint8_t occupancy[16*16*16]={0};
+	sources[0].position=(simd_float4){12.5,7.5,7.5,0};
+	sources[0].power=(simd_float4){2,2,2,0};
+	uint32_t barrier=10;
+	for (unsigned y=6; y<=7; y++) for (unsigned z=6; z<=7; z++)
+		occupancy[giIndex(barrier,y,z,16)] = 1;
+	simd_uint3 receiver={3,3,3}, lamp={12,7,7};
+	check(giPointBehindWall(occupancy,16,receiver,lamp),"opaque plane separates every receiver from nominated light");
+	giNominateLocalPoints(indices,sources,1,side);
+	check(indices[face+1] == 1,"bright neighbor is nominated before occupancy");
+	giDropBlockedLocalPoints(indices,sources,side,occupancy);
+	check(indices[face+1] == 0,"occluded nomination falls back to the original stratified PDF");
+	occupancy[giIndex(barrier,6,6,16)] = 2;
+	check(!giPointBehindWall(occupancy,16,receiver,lamp),"unknown or partial footprint keeps exact visibility");
+	occupancy[giIndex(barrier,6,6,16)] = 0;
+	giNominateLocalPoints(indices,sources,1,side);
+	giDropBlockedLocalPoints(indices,sources,side,occupancy);
+	check(indices[face+1] == 1,"opening preserves the neighboring point proposal");
+	check(!giPointBehindWall(occupancy,16,receiver,(simd_uint3){8,7,7}),"ignore source and receiver voxels");
 	sources[0].position.w = 1;
 	check(!giNominateLocalPoints(indices, sources, 1, side), "finite source keeps its area sampling density");
 }

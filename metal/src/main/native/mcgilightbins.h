@@ -187,6 +187,56 @@ static bool giNominateLocalPoints(uint16_t *indices, const GiLight *lights, uint
 	free(best);
 	return active;
 }
+// A plane of full opaque voxels between the whole two-block receiver cell and
+// a point blocks every segment between them. The swept axis-aligned rectangle
+// deliberately overestimates their footprint: openings and partial blocks
+// retain the original nomination, and the shader always traces real visibility.
+static bool giPointBehindWall(const uint8_t *occupancy, uint32_t n, simd_uint3 cell, simd_uint3 light) {
+	simd_uint3 low = cell * 2, high = low + 1;
+	simd_uint3 footprintLow = simd_min(low,light), footprintHigh = simd_max(high,light);
+	const uint32_t stride[3] = {1,n,n*n};
+	for (uint32_t axis=0; axis<3; axis++) {
+		uint32_t first, end;
+		if (light[axis] > high[axis]) { first=high[axis]+1; end=light[axis]; }
+		else { first=light[axis]+1; end=low[axis]; }
+		if (first >= end) continue;
+		uint32_t a=(axis+1)%3, b=(axis+2)%3;
+		uint32_t corner=footprintLow[a]*stride[a]+footprintLow[b]*stride[b];
+		uint32_t width=footprintHigh[a]-footprintLow[a]+1, height=footprintHigh[b]-footprintLow[b]+1;
+		for (uint32_t plane=first; plane<end; plane++) {
+			const uint8_t *start=occupancy+corner+plane*stride[axis];
+			if (*start != 1) continue;
+			bool solid=true;
+			for (uint32_t y=0; y<height && solid; y++)
+				for (uint32_t x=0; x<width; x++)
+					if (start[x*stride[a]+y*stride[b]] != 1) { solid=false; break; }
+			if (solid) return true;
+		}
+	}
+	return false;
+}
+
+static bool giDropBlockedLocalPoints(uint16_t *indices, const GiLight *lights,
+                                     uint32_t side, const uint8_t *occupancy) {
+	bool active=false;
+	for (uint32_t z=0; z<side; z++) for (uint32_t y=0; y<side; y++) for (uint32_t x=0; x<side; x++) {
+		uint16_t *faces=indices+6*(x+side*(y+side*z));
+		if (!(faces[0]|faces[1]|faces[2]|faces[3]|faces[4]|faces[5])) continue;
+		uint32_t tested=0;
+		for (uint32_t face=0; face<6; face++) {
+			uint16_t entry=faces[face];
+			if (!entry || (tested & (1u<<face))) continue;
+			simd_uint3 light=__builtin_convertvector(lights[entry-1].position.xyz,simd_uint3);
+			bool blocked=giPointBehindWall(occupancy,side*2,(simd_uint3){x,y,z},light);
+			active |= !blocked;
+			for (uint32_t other=face; other<6; other++) if (faces[other]==entry) {
+				tested |= 1u<<other;
+				if (blocked) faces[other]=0;
+			}
+		}
+	}
+	return active;
+}
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) {
 	if (scene->lightCount < 8) return;
 	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
@@ -225,7 +275,7 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	size_t localBytes = (size_t)6 * localSide * localSide * localSide * sizeof(uint16_t);
 	// Bound the off-thread work to about two million source/cell pairs even in
 	// a densely modded scene, and share the existing eight MiB lookup budget.
-	if (scene->lightCount > 4096 || scene->areaLightCount == scene->lightCount ||
+	if (!occupancy || scene->lightCount > 4096 || scene->areaLightCount == scene->lightCount ||
 	    selectionBytes + memberBytes + localBytes > 8*1024*1024) localBytes = 0;
 	id<MTLBuffer> selections=[device newBufferWithLength:selectionBytes options:MTLResourceStorageModeShared];
 	id<MTLBuffer> members=[device newBufferWithLength:memberBytes+localBytes options:MTLResourceStorageModeShared];
@@ -238,6 +288,8 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	if (localBytes) {
 		uint16_t *indices = (uint16_t *)(refs + scene->lightCount);
 		scene->localPoints = giNominateLocalPoints(indices, lights, scene->lightCount, localSide);
+		if (scene->localPoints)
+			scene->localPoints = giDropBlockedLocalPoints(indices,lights,localSide,occupancy);
 	}
 	uint32_t first=0;
 	uint32_t occupied[512];
