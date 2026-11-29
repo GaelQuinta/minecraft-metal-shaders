@@ -450,6 +450,7 @@ struct GiLightVertexPool {
 	uint bounds[3][17];
 	uint order[3][1024];
 };
+static_assert(sizeof(GiLightVertexPool) == 61648, "light vertex pool ABI");
 // Build one compact projection along each coordinate axis. A cardinal receiver
 // can only receive energy from vertices on its side of the plane. Keep its own
 // slice to include coplanar boundaries and use all valid vertices for other normals.

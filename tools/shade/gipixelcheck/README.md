@@ -6,6 +6,8 @@ Run the native fixture on an Apple M3 or newer with a macOS 15 or newer SDK and 
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 tools/shade/gipixelcheck/run.sh
 ```
 
+The standard functional run uses a 320-pixel-wide output. Image-error thresholds compare that fixed workload against its numerical references. Other sizes can be profiled using the timing command below.
+
 The white-wall fixture supplies a fixed camera, exposure, and raster guides. A red floor outside the guides lights the wall through an open doorway. Closing it tests both visibility and the time taken to reject old lighting. A 64-sample reference checks the one-sample reconstruction. Other cases exercise foreground depth rejection, camera motion vectors, scene edits, foliage alpha, and dynamic resolution. The exterior-skylight fixture changes only the Minecraft skylight at the edge of the traced volume.
 
 The posed entity fixture traces the original indexed quad, skin UVs and vertex tint. It checks an opaque texel, a transparent texel, a gap inside the mesh bounds, light-source self-occlusion, camera motion and pose changes. It releases the CPU draw records and linked ray pipeline before submitting the frame. A final pose beyond the local scene must miss.

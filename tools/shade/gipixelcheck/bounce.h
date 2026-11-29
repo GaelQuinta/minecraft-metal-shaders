@@ -127,6 +127,11 @@ static void checkBouncedWindow(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 			free(raw);
 			free(filtered);
 		}
+		printf("BAFFLE mode=%d raw_mean=%.8f physical_reference=%.8f raw_mse=%.9f first16_neural_mse=%.11f "
+		       "red_green_ratio=%.5f\n",
+		       mode, sum / (covered * frames), reference / covered, mse / (covered * frames), early / (covered * 16),
+		       sum / green);
+		fflush(stdout);
 		if (mode == 0) {
 			baselineMse = mse;
 			baselineEarly = early;
@@ -137,11 +142,6 @@ static void checkBouncedWindow(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 			check(mse < .2 * baselineMse && early < .5 * baselineEarly,
 			      "guided indirect daylight lowers raw and early neural error");
 		}
-		printf("BAFFLE mode=%d raw_mean=%.8f physical_reference=%.8f raw_mse=%.9f first16_neural_mse=%.11f "
-		       "red_green_ratio=%.5f\n",
-		       mode, sum / (covered * frames), reference / covered, mse / (covered * frames), early / (covered * 16),
-		       sum / green);
-		fflush(stdout);
 	}
 	free(expected);
 }
