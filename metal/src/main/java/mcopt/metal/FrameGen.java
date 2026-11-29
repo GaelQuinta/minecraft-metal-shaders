@@ -64,6 +64,7 @@ public final class FrameGen {
 	private @Nullable BufferedWriter csv;
 	private boolean logFailed;
 	private String status = "";
+	private final ShadeFrameGen objectMotion = new ShadeFrameGen();
 
 	private FrameGen(MetalEncoder encoder) {
 		this.encoder = encoder;
@@ -147,17 +148,16 @@ public final class FrameGen {
 			reproject.getToAddress(m);
 			int w = taa == null ? main.width : taa.width(0), h = taa == null ? main.height : taa.height(0);
 			long guides = 0, rasterDepth = 0, objects = 0;
-			if (taa != null && previousCamera != null && previousWorld == world && taa.movers() > 0) {
-				guides = mcopt.metal.shade.ShadePixelGi.motionMaterial();
-				if (guides != 0) {
-					rasterDepth = mcopt.metal.shade.ShadePixelGi.motionDepth();
-					int movers = Math.min(32, taa.movers());
-					objects = st.ncalloc(16, 144 + 48*32, 1);
-					inverse.getToAddress(objects);
-					previousView.getToAddress(objects + 64);
-					taa.writeEntityMotion(objects + 128, movers);
-				}
+			guides = mcopt.metal.shade.ShadePixelGi.motionMaterial();
+			int movers = guides != 0 ? objectMotion.collect(taa, camera, view) : 0;
+			if (movers > 0 && previousCamera != null && previousWorld == world) {
+				rasterDepth = mcopt.metal.shade.ShadePixelGi.motionDepth();
+				objects = st.ncalloc(16, 144 + 48*32, 1);
+				inverse.getToAddress(objects);
+				previousView.getToAddress(objects + 64);
+				objectMotion.write(taa, objects + 128, Math.min(32, movers));
 			}
+
 			N.MOTION.invokeExact(encoder.enc, fg, depth.handle, m, w, h, guides, rasterDepth, objects);
 		} catch (Throwable t) {
 			throw failure(t);
@@ -395,6 +395,7 @@ public final class FrameGen {
 	}
 
 	private void clearHistory() {
+		objectMotion.reset();
 		cameraSet = captured = paired = interpolatedLast = false;
 		previousCamera = null;
 		previousWorld = null;

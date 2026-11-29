@@ -61,8 +61,8 @@ public final class ShadePixelGi {
 
 	static boolean active() { return active; }
 	/** Full-resolution guides from the current opaque world pass, for MetalFX object motion. */
-	public static long motionMaterial() { return active && resolvedThisFrame && Live.b("mcopt.shade.ptgi.entityReceivers", true) ? guides[0] : 0; }
-	public static long motionDepth() { return active && resolvedThisFrame ? guides[1] : 0; }
+	public static long motionMaterial() { return active && Live.b("mcopt.shade.ptgi.entityReceivers", true) ? guides[0] : 0; }
+	public static long motionDepth() { return active ? guides[1] : 0; }
 	static boolean needsResolve() { return active && !resolvedThisFrame; }
 	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, RASTER_DEPTH_FORMAT, MATERIAL_FORMAT}; }
 	static long[] targets(long scene) { return new long[] {scene, guides[0], guides[1], guides[2]}; }

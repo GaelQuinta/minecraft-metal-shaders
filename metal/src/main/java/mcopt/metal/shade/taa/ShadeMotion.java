@@ -161,9 +161,14 @@ final class ShadeMotion {
 		}
 	}
 
-	void clear(long taa) {
+	void forget() {
 		this.count = 0;
+		this.movers.clear();
 		this.last.clear();
+	}
+
+	void clear(long taa) {
+		forget();
 		TaaNative.movers(taa, 0, 0);
 	}
 }
