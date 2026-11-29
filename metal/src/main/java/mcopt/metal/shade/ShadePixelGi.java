@@ -18,7 +18,7 @@ public final class ShadePixelGi {
 	private static final int MATERIAL_FORMAT = 115, RASTER_DEPTH_FORMAT = 55; // RGBA16F, R32F
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
-	private static long state, lastFrame;
+	private static long state, preparation, lastFrame;
 	private static boolean active, resolvedThisFrame, history, mirrors, movingLights;
 	private static int sequence, lastOptions, previousSide;
 	private static double prevX, prevY, prevZ;
@@ -31,6 +31,9 @@ public final class ShadePixelGi {
 			return Linker.nativeLinker().downcallHandle(MetalBridge.library().find(name).orElseThrow(), FunctionDescriptor.of(result, args));
 		}
 		static final MethodHandle NEW = function("mc_gipixel_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			PREPARE = function("mc_gipixel_prepare", JAVA_LONG, JAVA_LONG, JAVA_LONG),
+			TAKE = function("mc_gipixel_take", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			BEGIN = function("mc_gipixel_begin", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
@@ -67,8 +70,11 @@ public final class ShadePixelGi {
 		ShadeEntityGeometry.close();
 		resetHistory();
 		status = "preparing";
-		if (state == 0) return;
-		try { Native.FREE.invokeExact(state); }
+		try {
+			if (preparation != 0) Native.END_PREPARE.invokeExact(preparation);
+			if (state != 0) Native.FREE.invokeExact(state);
+			preparation = 0;
+		}
 		catch (Throwable e) { throw new IllegalStateException("Cannot release GI image resources", e); }
 		state = 0;
 	}
@@ -80,11 +86,30 @@ public final class ShadePixelGi {
 		return source.toString();
 	}
 
+	static void prepare(long ctx) throws Throwable {
+		if (state != 0 || preparation != 0 || !ShadeCompile.PARALLEL) return;
+		ByteBuffer source = MemoryUtil.memUTF8(shaderSource());
+		try {
+			preparation = (long) Native.PREPARE.invokeExact(ctx, MemoryUtil.memAddress(source));
+			if (preparation == 0) throw new IllegalStateException("Could not start the GI shader compiler");
+			status = "compiling ray pipelines";
+		} finally { MemoryUtil.memFree(source); }
+	}
+
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
 		active = false;
 		resolvedThisFrame = false;
 		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
+			if (preparation != 0) {
+				long err = stack.ncalloc(1, 1, 4096);
+				long compiled = (long) Native.TAKE.invokeExact(preparation, err, 4096);
+				if (compiled == 0) return;
+				Native.END_PREPARE.invokeExact(preparation);
+				preparation = 0;
+				if (compiled == -1) throw new IllegalStateException(MemoryUtil.memUTF8(err));
+				state = compiled;
+			}
 			if (state == 0) {
 				ByteBuffer source = MemoryUtil.memUTF8(shaderSource());
 				try {

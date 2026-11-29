@@ -16,8 +16,8 @@ static bool giFilterBuild(GiPixel *s) {
 	if (!f->attempted) {
 		f->attempted = true;
 		NSError *error = nil;
-		if (f->temporalFunction) f->temporal = [s->ctx->device newComputePipelineStateWithFunction:f->temporalFunction error:&error];
-		if (f->spatialFunction) f->spatial = [s->ctx->device newComputePipelineStateWithFunction:f->spatialFunction error:&error];
+		if (f->temporalFunction) f->temporal = [s->device newComputePipelineStateWithFunction:f->temporalFunction error:&error];
+		if (f->spatialFunction) f->spatial = [s->device newComputePipelineStateWithFunction:f->spatialFunction error:&error];
 		if (!f->temporal || !f->spatial)
 			fprintf(stderr, "[mcopt] GI compute denoiser: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
 	}

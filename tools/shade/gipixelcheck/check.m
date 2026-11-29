@@ -354,6 +354,46 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "connected.h"
 #include "end.h"
 #include "relay.h"
+// Drop the caller's source and context while the compiler is working. Repeated
+// clipped world lifetimes must leave the published renderer as the sole owner.
+static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
+	double deadline = NSProcessInfo.processInfo.systemUptime + 120;
+	intptr_t result;
+	while ((result = mc_gipixel_take(job,err,cap)) == 0) {
+		check(NSProcessInfo.processInfo.systemUptime < deadline,"background shader compilation completed");
+		usleep(1000);
+	}
+	return result;
+}
+
+static void checkPreparation(Ctx *ctx, NSString *source) {
+	char err[4096] = {};
+	for (int i=0; i<6; i++) {
+		McGiPreparation *unused = mc_gipixel_prepare(ctx,source.UTF8String);
+		check(unused!=nil,"start disposable shader preparation");
+		mc_gipixel_end_prepare(unused);
+	}
+	// Give this ticket only a temporary context and heap-backed C string.
+	Ctx temporary = {0};
+	temporary.device = [ctx->device retain];
+	char *text = strdup(source.UTF8String);
+	double start = NSProcessInfo.processInfo.systemUptime;
+	McGiPreparation *job = mc_gipixel_prepare(&temporary,text);
+	double submitted = NSProcessInfo.processInfo.systemUptime;
+	free(text);
+	[temporary.device release];
+	temporary.device = nil;
+	intptr_t address = waitForPreparation(job,err,sizeof(err));
+	check(address>0,err);
+	mc_gipixel_end_prepare(job);
+	GiPixel *s = (GiPixel *)address;
+	check(s->device==ctx->device && giRayVariant(s,GI_DIFFUSE_KERNEL,0)!=NULL,"compiled state owns the correct device");
+	printf("PREPARATION submit_ms=%.3f ready_ms=%.3f\n",1000*(submitted-start),1000*(NSProcessInfo.processInfo.systemUptime-start));
+	mc_gipixel_free(s);
+	job = mc_gipixel_prepare(ctx,"invalid shader source for failure propagation");
+	check(waitForPreparation(job,err,sizeof(err))==-1 && strstr(err,"shader"),"compiler failure reaches the render thread");
+	mc_gipixel_end_prepare(job);
+}
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -368,6 +408,11 @@ int main(int argc, char **argv) {
 		GiState *g = mc_gi_new(&ctx, err, sizeof err);
 		check(g != NULL, err);
 		NSString *source = fixtureShaders(dir);
+		if (getenv("GI_PREPARE_ONLY")) {
+			checkPreparation(&ctx,source);
+			mc_gi_free(g); [ctx.queue release]; [ctx.device release];
+			return 0;
+		}
 		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
 		if (getenv("GI_VARIANTS_ONLY")) {

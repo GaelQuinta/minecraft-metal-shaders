@@ -33,7 +33,7 @@ typedef struct {
 } GiComputeFilter;
 typedef struct {
 	GiComputeFilter filter;
-	Ctx *ctx;
+	id<MTLDevice> device;
 	GiRayVariant *variants;
 	id<MTLLibrary> rayLibrary;
 	id<MTLFunction> cutout, actorCutout;
@@ -81,7 +81,7 @@ static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, i
 	                                                                         mipmapped:NO];
 	d.storageMode = MTLStorageModePrivate;
 	d.usage = usage;
-	id<MTLTexture> t = [s->ctx->device newTextureWithDescriptor:d];
+	id<MTLTexture> t = [s->device newTextureWithDescriptor:d];
 	t.label = name;
 	return t;
 }
@@ -193,7 +193,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
 	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
-	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->ctx->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
+	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
 		fprintf(stderr,"[mcopt] GI %s variant 0x%x unavailable: %s\n",name.UTF8String,flags,error.localizedDescription.UTF8String ?: "missing function");
 		giRayRelease(&v->ray);
 		v->ray = (GiRayPipeline){0};
@@ -234,17 +234,18 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->wetFs release];
 	[s->environmentPipeline release];
 	[s->environment release];
-	if (currentWaterLight == s->waterLight) currentWaterLight = nil;
+	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
 	[s->waterLight release];
 	[s->composites release];
+	[s->device release];
 	free(s);
 }
-GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
+static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, int cap) {
 	@autoreleasepool {
 		NSError *e = nil;
 		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
 		o.languageVersion = MTLLanguageVersion3_0;
-		id<MTLLibrary> lib = [[ctx->device newLibraryWithSource:[NSString stringWithUTF8String:source]
+		id<MTLLibrary> lib = [[device newLibraryWithSource:source
 		                                                options:o
 		                                                  error:&e] autorelease];
 		if (!lib) {
@@ -256,14 +257,14 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 			snprintf(err, cap, "Cannot allocate GI tracer");
 			return NULL;
 		}
-		s->ctx = ctx;
+		s->device = [device retain];
 		s->rayLibrary = [lib retain];
 		s->filter.temporalFunction = [lib newFunctionWithName:@"gi_filter_temporal"];
 		s->filter.spatialFunction = [lib newFunctionWithName:@"gi_filter_spatial"];
         s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
-		if (environment) s->environmentPipeline = [ctx->device newComputePipelineStateWithFunction:environment error:&e];
+		if (environment) s->environmentPipeline = [device newComputePipelineStateWithFunction:environment error:&e];
 		if (s->environmentPipeline)
 			s->environment = giPixelTexture(s, MTLPixelFormatRGBA16Float, 32, 32, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI atmospheric environment");
 		s->vs = [lib newFunctionWithName:@"gi_pixel_vs"];
@@ -276,7 +277,7 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
 		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
-		s->emptyActors = [ctx->device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+		s->emptyActors = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
 		if (!s->emptyActors || !s->vs || !s->fs || !giRayVariant(s,GI_DIFFUSE_KERNEL,0)) {
 			snprintf(err,cap,"Cannot create baseline hardware ray or composition pipeline");
 			mc_gipixel_free(s);
@@ -288,6 +289,75 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		return s;
 	}
 }
+GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
+	@autoreleasepool {
+		return giPixelBuild(ctx->device, [NSString stringWithUTF8String:source], err, cap);
+	}
+}
+
+// The worker owns only the immutable source and device. A world can be closed
+// while Metal is compiling without waiting or retaining any world resources.
+@interface McGiPreparation : NSObject {
+@public
+	GiPixel *result;
+	BOOL finished, abandoned;
+	char error[4096];
+}
+@end
+@implementation McGiPreparation
+- (void)dealloc {
+	mc_gipixel_free(result);
+	[super dealloc];
+}
+@end
+
+McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
+	@autoreleasepool {
+		id<MTLDevice> device = ctx->device;
+		NSString *text = [NSString stringWithUTF8String:source];
+		if (!device || !text) return nil;
+		McGiPreparation *job = [McGiPreparation new];
+		static dispatch_queue_t queue;
+		static dispatch_once_t once;
+		dispatch_once(&once, ^{
+			queue = dispatch_queue_create("mcopt.gi.pipeline", dispatch_queue_attr_make_with_qos_class(
+				DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+		});
+		dispatch_async(queue, ^{
+			@autoreleasepool {
+				@synchronized(job) {
+					if (job->abandoned) return;
+				}
+				GiPixel *built = giPixelBuild(device, text, job->error, sizeof(job->error));
+				@synchronized(job) {
+					job->result = built;
+					job->finished = YES;
+				}
+			}
+		});
+		return job;
+	}
+}
+
+// 0 while pending, -1 with a diagnostic on failure, owned GiPixel on success.
+// Exactly one render-thread caller takes the result and releases the ticket.
+intptr_t mc_gipixel_take(McGiPreparation *job, char *err, int cap) {
+	@synchronized(job) {
+		if (!job->finished) return 0;
+		if (!job->result) {
+			snprintf(err, cap, "%s", job->error);
+			return -1;
+		}
+		GiPixel *result = job->result;
+		job->result = NULL;
+		return (intptr_t)result;
+	}
+}
+
+void mc_gipixel_end_prepare(McGiPreparation *job) {
+	@synchronized(job) { job->abandoned = YES; }
+	[job release];
+}
 typedef struct {
 	MTLTextureUsage raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, output;
 } GiGuideUsage;
@@ -296,7 +366,7 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 	GiGuideUsage usage = {0};
 #if GI_HAS_METALFX_DENOISER
 	if (@available(macOS 26.0, *)) {
-		if ([MTLFXTemporalDenoisedScalerDescriptor supportsDevice:s->ctx->device]) {
+		if ([MTLFXTemporalDenoisedScalerDescriptor supportsDevice:s->device]) {
 			MTLFXTemporalDenoisedScalerDescriptor *d = [[MTLFXTemporalDenoisedScalerDescriptor new] autorelease];
 			d.inputWidth = w;
 			d.inputHeight = h;
@@ -315,7 +385,7 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 			d.reactiveMaskTextureEnabled = YES;
 			d.reactiveMaskTextureFormat = MTLPixelFormatR8Unorm;
 			d.autoExposureEnabled = NO;
-			id<MTLFXTemporalDenoisedScaler> denoiser = [d newTemporalDenoisedScalerWithDevice:s->ctx->device];
+			id<MTLFXTemporalDenoisedScaler> denoiser = [d newTemporalDenoisedScalerWithDevice:s->device];
 			s->denoiser = denoiser;
 			usage.raw = denoiser.colorTextureUsage;
 			usage.diffuse = denoiser.diffuseAlbedoTextureUsage;
@@ -485,7 +555,7 @@ int mc_gipixel_actor_begin(GiPixel *s, int on) {
 	if (!s) return 0;
 	if (!on) { giActorsFree(s->actors); s->actors=NULL; return 0; }
 	if (!giRayVariant(s, GI_DIFFUSE_KERNEL, GI_RAY_ACTORS)) return 0;
-	if (!s->actors) s->actors=giActorsNew(s->ctx->device);
+	if (!s->actors) s->actors=giActorsNew(s->device);
 	giActorsClear(s->actors);
 	giActorsMeasure(s->actors, (on & 2) != 0);
 	return s->actors!=NULL;
@@ -608,7 +678,7 @@ int mc_gipixel_set_far(GiPixel *s, GiFarState *far) {
     if (!s->farTried && s->farFunction) {
         s->farTried = true;
         NSError *error=nil;
-        s->farTrace=[s->ctx->device newComputePipelineStateWithFunction:s->farFunction error:&error];
+        s->farTrace=[s->device newComputePipelineStateWithFunction:s->farFunction error:&error];
         if (!s->farTrace) fprintf(stderr, "[mcopt] Distant GI pipeline: %s\n",error.localizedDescription.UTF8String);
     }
     return s->farTrace && mc_fargi_scene(far);
@@ -748,7 +818,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 			pd.fragmentFunction = wet ? s->wetFs : s->fs;
 			if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
 			pd.colorAttachments[0].pixelFormat = scene.pixelFormat;
-			compose = [s->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			compose = [s->device newRenderPipelineStateWithDescriptor:pd error:&e];
 			if (!compose) {
 				fprintf(stderr, "[mcopt] GI compose: %s\n", e.localizedDescription.UTF8String);
 				return 0;

@@ -33,6 +33,7 @@ public final class ShadePathGi {
 		world = level;
 		running = true;
 		try {
+			ShadePixelGi.prepare(ctx);
 			ShadeChunkGi.frame(ctx, level, frame);
 			ShadeFarGi.frame(ctx, level, frame);
 		} catch (Throwable e) {
