@@ -1233,6 +1233,89 @@ static float3 giConnectLightVertices(float3 origin, float3 n, GiPortalGuide aper
 	return chosen.value*(total*float(possible)/(1024.*selected*count))*giLightVisibility(origin,chosen.direction,chosen.distance,0,scene,
 	                      *sampler.actors,cells,side,absorbers,alpha,0,nullptr);
 }
+// A shorter cached continuation ends a longer training path after the connecting
+// ray and its surface material have been evaluated. Each entry holds only static
+// indirect irradiance for its own remaining path length.
+struct GiDiffuseSuffixStep {
+    float3 weight, direct;
+    uint slot;
+};
+
+static float3 giPlacedDirect(float3 surface, float3 normal, GiAcceleration scene, GiGrid cells,
+                             thread const GiLightSampler &sampler, constant GiPixelParams &p, thread uint &rng,
+                             constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha) {
+    GiDirectSample sample = giStaticProposal(surface, normal, sampler, p.settings.w > 1.5, GiPortalGuide{},
+                                             rng, cells, GiScatter{}, GiSamplePixel{}, 0, true);
+    if (!any(sample.value > 0)) return 0;
+    return sample.value * p.settings.x * giLightVisibility(surface, sample.direction, sample.distance, sample.core,
+                                                           scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 0u, nullptr);
+}
+
+static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, uint depth, GiAcceleration scene, GiGrid cells,
+                              device const ushort *faces, device const GiGeometry *geometry, thread const GiLightSampler &sampler,
+                              constant GiPixelParams &p, thread uint &rng, constant GiAbsorbers &absorbers,
+                              intersection_function_table<triangle_data, instancing> alpha) {
+    if (!depth) return 0;
+    uint side = uint(p.grid.w), frame = p.control.z;
+    uint key = giSuffixKey(surfaceKey, depth, surface, cells, side);
+    uint slot = giReuseSlot(sampler.reuse, key, frame);
+    GiReuseEntry entry = sampler.reuse[slot];
+    bool known = entry.key == key && entry.count >= 2;
+    uint stride = known ? 16u : 8u;
+    float3 history = known ? float3(entry.r, entry.g, entry.b) : float3(0);
+    if ((giHash(rng ^ 0x48b7e8adu) & (stride - 1)) != 0) return history;
+
+    GiIntersector trace;
+    trace.assume_geometry_type(geometry_type::triangle);
+    GiDiffuseSuffixStep steps[7];
+    uint count = 0;
+    float3 indirect = 0;
+    while (depth && count < 7) {
+        if (count && key) {
+            slot = giReuseSlot(sampler.reuse, key, frame);
+            entry = sampler.reuse[slot];
+            if (entry.key == key && entry.count >= 2 && giRandom(rng) > .125) {
+                indirect = float3(entry.r, entry.g, entry.b);
+                break;
+            }
+        }
+        uint i = count++;
+        steps[i] = {};
+        steps[i].slot = key && giReuseClaim(sampler.training[slot], key) ? slot : 0xffffffffu;
+        float3 direction = giCosine(normal, rng);
+        auto hit = trace.intersect(ray(surface, direction, .001, side * 1.75), scene, alpha);
+        if (hit.type == intersection_type::none) break;
+        float3 materialNormal;
+        uint model = 0;
+        uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal, &model);
+        normal = materialNormal;
+        if (dot(normal, -direction) <= 0) {
+            if (cells[cell].albedo.w != 3 && !model) break;
+            normal = -normal;
+        }
+        float3 point = surface + direction * hit.distance;
+        float3 block = float3(cell % side, cell / side % side, cell / (side * side));
+        float3 albedo = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, nullptr, model);
+        steps[i].weight = giTransmission(surface, direction, hit.distance, cells, side, absorbers) * albedo;
+        if (!any(steps[i].weight > 0)) break;
+        surface = point + normal * .002;
+        // A fresh shadowed emitter sample accounts for direct light. Adding
+        // emission from the subsequent cosine ray would count it a second time.
+        steps[i].direct = giPlacedDirect(surface, normal, scene, cells, sampler, p, rng, absorbers, alpha);
+        --depth;
+        bool cacheable = depth && cells[cell].albedo.w == 1 && !model && !any(cells[cell].emission.rgb > 0);
+        key = cacheable ? giSuffixKey(giReuseKey(cell, normal, point - block), depth, surface, cells, side) : 0;
+    }
+    for (int i = int(count) - 1; i >= 0; --i) {
+        GiDiffuseSuffixStep step = steps[i];
+        indirect = step.weight * (step.direct + indirect);
+        if (step.slot != 0xffffffffu) giReuseRecord(sampler.training[step.slot], indirect);
+    }
+    // Known surfaces show the independently learned value during refresh. Until
+    // then only trained paths contribute, with inverse-probability compensation.
+    return known ? history : indirect * float(stride);
+}
+
 template <typename Exterior>
 static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direction, GiAcceleration scene, device const ushort *faces,
                               GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
@@ -1327,15 +1410,16 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		}
 		bool startTraining = false;
 		if (GI_HAS_REUSE && reuseKey) {
-			// Fresh direct visibility stays local to this point. The first ray past
-			// this surface excludes the area-emitter hit already estimated here.
-			float3 surface = hitPosition + normal*.002;
-			GiDirectSample direct = giStaticProposal(surface,normal,sampler,p.settings.w>1.5,GiPortalGuide{},
-													  rng,cells,GiScatter{},GiSamplePixel{},0,true);
-			if (any(direct.value > 0))
-				result += throughput * albedo * direct.value * p.settings.x *
-						  giLightVisibility(surface,direct.direction,direct.distance,direct.core,scene,
-											*sampler.actors,cells,n,absorbers,alpha,0u,nullptr);
+			float3 surface = hitPosition + normal * .002;
+			float3 weight = throughput * albedo;
+			result += weight * giPlacedDirect(surface, normal, scene, cells, sampler, p, rng, absorbers, alpha);
+			if (!GI_HAS_CONDUCTORS) {
+				result += weight * giDiffuseSuffix(surface, normal, reuseKey, 7u - min(bounce, 7u), scene, cells, faces,
+				                                  geometry, sampler, p, rng, absorbers, alpha);
+				break;
+			}
+			// Specular events carry direction-dependent outgoing radiance. Retain the
+			// complete directional training path when authored conductors participate.
 			startTraining = giReuseContinuation(sampler.reuse,sampler.training,reuseKey,p.control.z,rng,
 											   throughput*albedo,result,tail);
 			if (startTraining) {

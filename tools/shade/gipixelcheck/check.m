@@ -430,6 +430,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 }
 
 #include "upsampling.h"
+#include "reusekeys.h"
 static void checkPreparation(Ctx *ctx, NSString *source) {
 	char err[4096] = {};
 	for (int i=0; i<6; i++) {
@@ -577,6 +578,7 @@ int main(int argc, char **argv) {
 		fill(&enc, scene, base, 8);
 		finish(&enc);
         if (getenv("GI_REUSE_EDITS")) {
+            reuseKeyCases(&ctx,source);
             reuseEdits(s,g,&enc,scene,depth,p,cells,&gp);return 0;
         }
         if (getenv("GI_REUSE_COST")) {

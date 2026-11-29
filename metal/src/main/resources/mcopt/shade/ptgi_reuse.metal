@@ -63,6 +63,18 @@ static uint giReuseKey(uint cell, float3 normal, float3 positionInBlock) {
 	return 1u + cell + (face << 20) + (patch.x << 23) + (patch.y << 26);
 }
 
+// The previous-frame estimate contains only indirectly scattered light. In clear
+// air, four patches per face suffice. A model, leaf or absorbing medium in the
+// adjoining cell retains all sixteen independent surface patches.
+static uint giSuffixKey(uint key, uint depth, float3 surface, GiGrid cells, uint side) {
+    int3 adjacent = int3(floor(surface));
+    if (all(adjacent >= 0) && all(adjacent < int(side))) {
+        device const GiCell &cell = cells[giIndex(uint3(adjacent), side)];
+        if (cell.albedo.w == 0 && cell.sky.z == 0) key &= ~((1u << 23) | (1u << 26));
+    }
+    return key | (depth << 28);
+}
+
 static bool giReuseContinuation(device const GiReuseEntry *table, device GiReuseSample *samples, uint key, uint frame,
 								uint seed, float3 surfaceWeight, thread float3 &radiance, thread GiReusePath &tail) {
 	uint slot = giReuseSlot(table, key, frame);
