@@ -59,6 +59,9 @@ public final class ShadePixelGi {
 		return switch (Live.i("mcopt.shade.ptgi.scale", 50)) { case 25 -> 4; case 100 -> 1; default -> 2; };
 	}
 
+	// Frame-local selection also controls which reconstruction resources are allocated.
+	private static int frameFilter;
+
 	static boolean active() { return active; }
 	/** Full-resolution guides from the current opaque world pass, for MetalFX object motion. */
 	public static long motionMaterial() { return active && Live.b("mcopt.shade.ptgi.entityReceivers", true) ? guides[0] : 0; }
@@ -123,7 +126,10 @@ public final class ShadePixelGi {
 			}
 			mirrors = Live.b("mcopt.shade.ptgi.reflections", false) && ShadePbr.strength("specular") > 0
 				&& (int) Native.MIRRORS.invokeExact(state) != 0;
-			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, divisor(), dynamic ? 1 : 0);
+			frameFilter = !Live.b("mcopt.shade.ptgi.denoise", true) ? 0
+				: "compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1;
+			int allocationFlags = (dynamic ? 1 : 0) | (frameFilter == 1 ? 0 : 2);
+			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, divisor(), allocationFlags);
 			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
@@ -147,8 +153,7 @@ public final class ShadePixelGi {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			ShadeFrame frame = c.frame();
 			long now = System.nanoTime();
-			boolean denoise = Live.b("mcopt.shade.ptgi.denoise", true), lights = Live.b("mcopt.shade.ptgi.blockLights", true);
-			int filter = denoise ? ("compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1) : 0;
+			boolean lights = Live.b("mcopt.shade.ptgi.blockLights", true);
 			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
 			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
 			int samples = quarters >> 2, extra = quarters & 3;
@@ -163,7 +168,7 @@ public final class ShadePixelGi {
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
-			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
+			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
@@ -204,7 +209,7 @@ public final class ShadePixelGi {
 			p.putFloat(300, portals && daylight ? (sharedSun ? sharedMode : windowSun ? 3 : 2) : 0);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0)).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
-			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, filter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
+			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
 			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
 			if (opaque) {

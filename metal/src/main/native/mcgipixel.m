@@ -70,6 +70,7 @@ typedef struct {
 	uint32_t mirrorW, mirrorH, mirrorRead, mirrorEpoch, mirrorDivisor;
 	bool mirrorHistoryValid;
 	id denoiser; // macOS 26 object, created only after the availability check
+	bool skipMetalFX;
 	int allocW, allocH, w, h, renderW, renderH, divisor, reset, denoisedLast, hasLighting, lastReset;
 	simd_float4 previousSun, previousSky, previousLightDir;
 	uint64_t sceneSerial;
@@ -471,7 +472,7 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 }
 
 // Clear only our guides. The world target keeps its normal clear/preserve semantics.
-int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int divisor, int dynamicResolution) {
+int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int divisor, int allocationFlags) {
 	@autoreleasepool {
 		if (rw < 1 || rh < 1 || aw < rw || ah < rh)
 			return 0;
@@ -481,7 +482,7 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 		// to the upstream viewport. Normalize the active viewport to that grid in the trace pass.
 		// Large DRS moves, user-selected resolutions, window resizes and GI scale changes reallocate.
 		bool sameAllocation = s->allocW == aw && s->allocH == ah && s->divisor == divisor;
-		if (dynamicResolution && sameAllocation && s->w > 0 && s->h > 0 && abs(w - s->w) * 6 <= s->w &&
+		if ((allocationFlags & 1) && sameAllocation && s->w > 0 && s->h > 0 && abs(w - s->w) * 6 <= s->w &&
 		    abs(h - s->h) * 6 <= s->h) {
 			w = s->w;
 			h = s->h;
@@ -504,10 +505,14 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			s->allocH = ah;
 			s->reset = 1;
 		}
-		bool resized=s->w != w || s->h != h || !s->raw;
+		// Callers selecting raw or compute lighting do not need the neural scaler or
+		// its material textures. Rendering attachments retain their current lifetime.
+		bool skipMetalFX = (allocationFlags & 2) != 0;
+		bool resized = s->w != w || s->h != h || !s->raw || skipMetalFX != s->skipMetalFX;
 		if (resized) {
 			giPixelReleaseImages(s);
-			GiGuideUsage usage = giCreateDenoiser(s, w, h);
+			s->skipMetalFX = skipMetalFX;
+			GiGuideUsage usage = skipMetalFX ? (GiGuideUsage){0} : giCreateDenoiser(s, w, h);
 			MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			// MetalFX reports its exact required usage. Constant material guides are cleared at allocation. The trace kernel writes the remaining guides.
 			s->raw = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.raw, @"GI noisy linear radiance");

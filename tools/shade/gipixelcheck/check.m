@@ -567,6 +567,29 @@ int main(int argc, char **argv) {
 			checkThinUpsample(s,g,&enc,scene,depth,p);
 			return 0;
 		}
+		if (getenv("GI_FILTER_ALLOCATION_ONLY")) {
+			int flags[] = {0, 2, 2, 0, 2}, modes[] = {2, 2, 2, 1, 0};
+			int div = argc > 4 ? atoi(argv[4]) : 2;
+			id<MTLTexture> raster = s->material;
+			for (int i = 0; i < 5; i++) {
+				@autoreleasepool {
+					check(mc_gipixel_begin(s,&enc,w,h,w,h,div,flags[i]) > 0, "live filter allocation");
+					check(s->material == raster, "switching filters preserves full-resolution raster attachments");
+					check(!flags[i] || (!s->denoiser && !s->specular && !s->roughness), "no neural scaler or fixed textures in compute mode");
+					fill(&enc,s->material,a,8);fill(&enc,s->rasterDepth,&z,4);
+					p.settings.z = modes[i];
+					p.control.w = 0;
+					p.control.z++;
+					int method = mc_gipixel_resolve(s,g,&enc,scene,depth,&p);
+					check(method == (modes[i] == 0 ? 1 : modes[i] == 2 || !s->denoiser ? 3 : 2), "selected denoiser executed");
+					check(s->lastReset == (i != 2), "filter changes reset history, unchanged allocations retain it");
+					finish(&enc);
+				}
+				printf("FILTER-ALLOC phase=%d neural=%d method=%d guides_bytes=%lu device_bytes=%lu\n",i,
+				       s->denoiser != nil,s->denoisedLast,s->specular.allocatedSize+s->roughness.allocatedSize,s->device.currentAllocatedSize);
+			}
+			return 0;
+		}
 		if (getenv("GI_FIXED_GUIDES_ONLY")) {
 			checkConstantDenoiserGuides(&enc, s);
 			int modes[] = {2, 2, 1, 2, 1};
