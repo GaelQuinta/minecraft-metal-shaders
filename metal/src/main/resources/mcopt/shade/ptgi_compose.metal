@@ -190,7 +190,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				albedo = float3(guideAlbedo.read(uv).rgb);
 				value = float3(p.settings.y == 3 ? sample.rgb : filtered.read(uv).rgb);
 			}
-			irradiance += max(value, 0.0) / max(albedo, .01) * weight;
+			irradiance += giIncidentLight(max(value, 0.0), albedo) * weight;
 			total += weight;
 		}
 	}

@@ -684,6 +684,10 @@ int main(int argc, char **argv) {
 			movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 			return 0;
 		}
+		if (getenv("GI_DARK_REFLECTANCE_ONLY")) {
+			checkDarkReflectance(s,g,&enc,scene,depth,p,z,neural);
+			return 0;
+		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
 			return 0;
@@ -1003,6 +1007,7 @@ int main(int argc, char **argv) {
 		checkConstantDenoiserGuides(&enc,s);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		if (s->w<w && s->h<h) checkThinUpsample(s,g,&enc,scene,depth,p);
+		checkDarkReflectance(s,g,&enc,scene,depth,p,z,neural);
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);
 		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");

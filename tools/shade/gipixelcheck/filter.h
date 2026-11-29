@@ -264,3 +264,64 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }
+
+// Verify the complete demodulate, denoise and remodulate path against a
+// known uniform incident light, including a perfectly black color channel.
+static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                                 id<MTLTexture> depth, GiPixelParams p, float z, int method) {
+	const float incident[3] = {.4f, .7f, .9f};
+	const float colors[][3] = {{.2f,.4f,.7f}, {.009f,.005f,.002f},
+	                           {.0003f,.001f,.003f}, {0,.0005f,.01f}};
+	const _Float16 normal[4] = {0,0,1,0}, motion[2] = {0}, exposure = 1;
+	const uint8_t zero = 0;
+	const uint16_t encoded = (5u << 11u) | 2047u;
+	p.screen = (simd_float4){scene.width, scene.height, s->w, s->h};
+	p.prevViewProj = simd_inverse(p.invViewProj);
+	p.movers = (simd_uint4){0};
+	p.settings.y = 1;
+	p.settings.z = method;
+	clearDepth(enc, depth, z);
+	fill(enc, s->rasterDepth, &z, 4);
+	fill(enc, s->depth, &z, 4);
+	fill(enc, s->normal, normal, 8);
+	fill(enc, s->motion, motion, 4);
+	fill(enc, s->reactive, &zero, 1);
+	if (s->mask) fill(enc, s->mask, &zero, 1);
+	if (s->exposure) fill(enc, s->exposure, &exposure, 2);
+
+	double worstError = 0;
+	for (unsigned i = 0; i < sizeof(colors)/sizeof(colors[0]); i++) {
+		_Float16 guide[4] = {0,0,0,1}, reflected[4] = {0,0,0,1}, material[4] = {0};
+		for (int c = 0; c < 3; c++) {
+			material[c] = guide[c] = colors[i][c];
+			reflected[c] = (float)guide[c] * incident[c];
+		}
+		memcpy(&material[3], &encoded, sizeof(encoded));
+		fill(enc, s->material, material, 8);
+		fill(enc, s->diffuse, guide, 8);
+		fill(enc, s->raw, reflected, 8);
+		id<MTLTexture> filtered = nil;
+		for (unsigned frame = 0; frame < 64; frame++) {
+			p.control.w = frame == 0;
+			p.control.z = frame;
+			filtered = giPixelDenoise(s, mc_frame_cmd(enc), &p);
+			finish(enc);
+		}
+		int expectedBackend = method == 0 ? 1 : method == 1 && s->denoiser ? 2 : 3;
+		check(s->denoisedLast == expectedBackend, "dark-material test uses requested denoiser");
+		giPixelCompose(s, mc_frame_cmd(enc), &p, scene, depth, testGpu,
+		               giCompositePipeline(s, scene.pixelFormat, false, false), filtered, &g->current, false);
+		float *output = pixels(enc, scene);
+		size_t center = 4 * (scene.width/2 + scene.width * (scene.height/2));
+		for (int c = 0; c < 3; c++) {
+			double expected = (float)guide[c] * incident[c];
+			double measured = output[center+c];
+			check(isfinite(measured), "dark-material response is finite");
+			if (expected == 0) check(measured == 0, "zero reflectance absorbs all incident light");
+			else worstError = fmax(worstError, fabs(measured/expected - 1));
+		}
+		free(output);
+	}
+	printf("DARK-REFLECTANCE backend=%d max_relative_error=%.6f\n", s->denoisedLast, worstError);
+	check(worstError < .01, "dark materials preserve constant diffuse illumination");
+}

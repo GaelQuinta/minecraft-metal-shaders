@@ -22,6 +22,12 @@ static GiGrid giGrid(device const uint *storage) {
 	device const uint *data = storage + 4;
 	return {count ? data : nullptr, reinterpret_cast<device const GiCell *>(data + count)};
 }
+// A traced channel stores reflected radiance. Recover incoming diffuse
+// light with the real linear reflectance, down to the normal half-float
+// range of the textures used to store the guides and samples.
+static float3 giIncidentLight(float3 reflected, float3 albedo) {
+	return reflected / max(albedo, 1./16384.);
+}
 static float3 giMaterial(device const GiCell &c, float3 normal) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = c.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];

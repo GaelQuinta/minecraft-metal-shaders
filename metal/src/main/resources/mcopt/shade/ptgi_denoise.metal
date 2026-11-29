@@ -48,7 +48,7 @@ kernel void gi_filter_temporal(
 	float4 n = float4(normals.read(xy));
 	float z = depths.read(xy).x;
 	float4 material = float4(albedo.read(xy));
-	float3 estimate = sample.rgb / max(material.rgb, .01);
+	float3 estimate = giIncidentLight(sample.rgb, material.rgb);
 	float3 historyColor = 0;
 	float historySecond = 0;
 	float luminance = dot(estimate, float3(.2126, .7152, .0722));
@@ -113,7 +113,7 @@ kernel void gi_filter_temporal(
 			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - position;
 			float plane = max(abs(dot(delta, normal.xyz)), abs(dot(delta, n.xyz)));
 			float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
-			float3 irradiance = neighbor.rgb / max(float3(albedo.read(uv).rgb), .01);
+			float3 irradiance = giIncidentLight(neighbor.rgb, float3(albedo.read(uv).rgb));
 			float luma = dot(irradiance, float3(.2126, .7152, .0722));
 			sum += w * irradiance;
 			sumSecond += w * luma * luma;
