@@ -153,7 +153,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 				continue;
 		}
 		// Keep the light-selection PDF proportional to calibrated emitted flux.
-		// Surface gain 1.5 matches GI_SURFACE_POWER in ptgi_pixel.metal; point sources retain their calibrated power.
+		// Surface gain 1.5 matches GI_SURFACE_POWER in ptgi_transport_types.metal; point sources retain their calibrated power.
 		if (height > 0)
 			(*areaCount)++;
 		float areaWeight = weight * (height > 0 ? 1.5f * exposedArea : 4);

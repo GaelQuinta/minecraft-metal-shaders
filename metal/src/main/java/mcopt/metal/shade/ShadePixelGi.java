@@ -100,7 +100,8 @@ public final class ShadePixelGi {
 	// The standalone Metal fixtures read this same list in the same compilation order.
 	private static String shaderSource() {
 		StringBuilder source = new StringBuilder();
-		ShadeMsl.resource("ptgi_pipeline.txt").lines().forEach(name -> source.append(ShadeMsl.resource(name)).append('\n'));
+		ShadeMsl.resource("ptgi_pipeline.txt").lines().filter(name -> !name.isBlank()).forEach(name ->
+			source.append("#line 1 \"").append(name).append("\"\n").append(ShadeMsl.resource(name)).append('\n'));
 		return source.toString();
 	}
 

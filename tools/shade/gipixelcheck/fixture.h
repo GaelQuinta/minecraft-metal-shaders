@@ -98,7 +98,7 @@ static NSString *fixtureShaders(NSString *dir) {
 		                                           encoding:NSUTF8StringEncoding
 		                                              error:&error];
 		check(part != nil, error.localizedDescription.UTF8String);
-		[source appendFormat:@"%@\n", part];
+		[source appendFormat:@"#line 1 \"%@\"\n%@\n", name, part];
 	}
 	return source;
 }
