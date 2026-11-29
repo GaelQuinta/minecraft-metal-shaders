@@ -316,4 +316,3 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
     // then only trained paths contribute, with inverse-probability compensation.
     return known ? history : indirect * float(stride);
 }
-
