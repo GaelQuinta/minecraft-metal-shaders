@@ -401,6 +401,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "transmission.h"
 #include "reflections.h"
 #include "moving.h"
+#include "emitteredits.h"
 #include "water.h"
 #include "environment.h"
 #include "window.h"
@@ -647,6 +648,10 @@ int main(int argc, char **argv) {
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,0);
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,1);
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,3.f/9.f);
+			return 0;
+		}
+		if (getenv("GI_REMOTE_LIGHT_EDIT")) {
+			checkDistantEmitterEdits(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_DEEP_SOLAR_ONLY")) { checkSecondarySolar(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }

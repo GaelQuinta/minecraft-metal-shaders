@@ -41,3 +41,5 @@ The emitter-path fixtures integrate a finite source, a point source, a mixture, 
 Set `GI_DEEP_LIGHT_ONLY=1` to test the optional secondary emitter connection. A torch illuminates a colored donor on the same plane as the receiver. Light from the donor must bounce off a second, neutral wall to reach it. Independent quadrature over both walls checks the transport and its path-depth limit.
 
 Use `GI_DEEP_SOLAR_ONLY=1` to check a sunlit donor on the same plane as the receiver. The reference integrates the projected strip of sunlight and both wall-to-wall reflections. Closing the roof, darkening the second wall, or limiting the path to one bounce must remove the signal.
+
+Set `GI_REMOTE_LIGHT_EDIT=1` when running the compiled `check` binary to exercise a placed light 20.5 blocks from a receiver. The fixture compares its steady irradiance with the inverse-square solution, removes and restores the lamp, changes its color at constant power, and checks history on a weak light change and an unrelated block edit. Run once per denoiser.

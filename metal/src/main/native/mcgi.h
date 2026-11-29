@@ -62,6 +62,9 @@ struct GiChunk;
 typedef struct {
 	simd_float4 minimum, maximum;
 } GiChanges;
+// Source bounds in local block coordinates. minimum.w holds the summed
+// maximum channel change in source power for the publication.
+typedef struct { simd_float4 minimum, maximum; } GiEmitterEdit;
 // Half-open local bounds and a bit for each 4³ brick containing an absorbing block.
 typedef struct {
 	simd_int4 minimum, maximum;
@@ -100,6 +103,7 @@ typedef struct GiState {
 	struct GiState *prepared;
 	double prepareMs;
 	GiSectionRevisions currentSections, pendingSections;
+	GiEmitterEdit emitterEdit, pendingEmitterEdit;
 } GiState;
 _Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
 _Static_assert(sizeof(GiCell) == 144, "GI cell ABI");

@@ -1,7 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Appended to ptgi.metal and ptgi_guides.metal. Trace indirect radiance from visible rasterized surfaces.
 struct GiChanges {
-	float4 minimum, maximum;
+	float4 minimum, maximum, emitterMinimum, emitterMaximum;
 };
 struct GiGeometry {
 	uint4 info;
@@ -1739,8 +1739,18 @@ kernel void gi_pixel_trace(
 	if (guide.plant)
 		edited = max(edited, saturate(length(bladeMotion) * 5));
 	if (guide.entity) edited = max(edited, any(abs(translation) > 1e-5) ? .6 : .25);
-	if (entityReject) edited = 1;
-	if (valid && (entityReject || (changes.maximum.w > 0 && distance < 6.0)))
+	// A change to a bright distant lamp can dominate a dark receiver without a
+	// nearby geometry edit. Its inverse-square bound scales with the source
+	// change and is tested only on the frame that publishes the edited scene.
+	bool emitterReject = false;
+	if (valid && changes.emitterMinimum.w > 0 && p.settings.w > .5) {
+		float3 delta = max(max(changes.emitterMinimum.xyz-local,local-changes.emitterMaximum.xyz),0.);
+		float potential = changes.emitterMinimum.w / max(dot(delta,delta),.25);
+		float visible = max(.001 / max(gpu[44],.001), .10 * max(light.r,max(light.g,light.b)));
+		emitterReject = potential >= visible;
+	}
+	if (emitterReject || entityReject) edited = 1;
+	if (valid && (entityReject || emitterReject || (changes.maximum.w > 0 && distance < 6.0)))
 		velocity = p.screen.zw * 2.0;
 	motion.write(half4(half2(velocity), 0, 0), xy);
 	reactive.write(half4(valid ? edited : 1.0), xy);

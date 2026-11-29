@@ -194,6 +194,45 @@ GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	s->prepareQueue = dispatch_queue_create("mcopt.gi.scene-prepare", DISPATCH_QUEUE_SERIAL);
 	return s;
 }
+// The source buffers are ordered by local cell index. Selection probabilities
+// can change for every emitter when one is removed, without changing their light.
+static GiEmitterEdit giChangedEmitters(const GiScene *old, const GiScene *next) {
+	GiEmitterEdit edit = {};
+	const GiLight *before = old->lights.contents, *after = next->lights.contents;
+	GiGrid oldGrid = giGrid(old->cells.contents), newGrid = giGrid(next->cells.contents);
+	int n = next->params.info[0];
+	edit.minimum.xyz = (simd_float3){n,n,n};
+	uint32_t i = 0, j = 0;
+	while (i < old->lightCount || j < next->lightCount) {
+		uint32_t oldCell = i < old->lightCount ? (uint32_t)before[i].distribution.z : UINT32_MAX;
+		uint32_t newCell = j < next->lightCount ? (uint32_t)after[j].distribution.z : UINT32_MAX;
+		uint32_t cell = MIN(oldCell, newCell);
+		const GiLight *a = oldCell == cell ? &before[i++] : NULL;
+		const GiLight *b = newCell == cell ? &after[j++] : NULL;
+		simd_float3 oldPower = a ? a->power.xyz : (simd_float3){0,0,0};
+		simd_float3 newPower = b ? b->power.xyz : (simd_float3){0,0,0};
+		simd_float3 delta = simd_abs(newPower-oldPower);
+		bool surface = (a && a->position.w > 0) || (b && b->position.w > 0);
+		if (a && b && surface) {
+			bool faceChanged = a->distribution.w != b->distribution.w || a->power.w != b->power.w ||
+			                   a->position.w != b->position.w;
+			if (!faceChanged && ((uint32_t)b->power.w & (1u << 16)))
+				faceChanged = memcmp(giGridCell(oldGrid,cell)->faces,giGridCell(newGrid,cell)->faces,
+				                     sizeof(((GiCell *)0)->faces)) != 0;
+			if (faceChanged) delta = simd_max(oldPower,newPower);
+		}
+		// A face source uses a gain of 1.5. No more than three unit faces
+		// project towards one receiver, including partial-height lava.
+		float power = simd_reduce_max(delta) * (surface ? 4.5f : 1.0f);
+		if (power <= 0) continue;
+		simd_float3 position = {cell % n,(cell/n) % n,cell/(n*n)};
+		edit.minimum.xyz = simd_min(edit.minimum.xyz,position);
+		edit.maximum.xyz = simd_max(edit.maximum.xyz,position+1);
+		edit.minimum.w += power;
+	}
+	return edit;
+}
+
 static void giDirtyBounds(GiChanges *changes, simd_float3 low, simd_float3 high) {
 	changes->minimum.xyz = simd_min(changes->minimum.xyz,low);
 	changes->maximum.xyz = simd_max(changes->maximum.xyz,high);
@@ -273,6 +312,7 @@ int mc_gi_poll_publish(GiState *s, int accept) {
 	giSceneRelease(&s->current);
 	s->current = s->pending;
 	s->currentSections = s->pendingSections;
+	s->emitterEdit = s->pendingEmitterEdit;
 	memset(&s->pending, 0, sizeof(s->pending));
 	[s->job release];
 	s->job = nil;
@@ -1010,7 +1050,8 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	work->materialRevision = s->materialRevision;
 	GiParams copy = *params;
 	GiSectionRevisions previousSections = s->currentSections;
-	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
+	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params,
+	                    .lights = [s->current.lights retain], .lightCount = s->current.lightCount};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
 	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
 	                  s->current.instances.length + s->current.scene.size;
@@ -1020,11 +1061,15 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 		  double start = CFAbsoluteTimeGetCurrent();
 		  if (!giChunksAssemble(work, &copy, selected, count))
 			  work->failed = 1;
-		  else
+		  else {
 			  work->pending.changes = giSceneChanges(&previous, &work->pending, &previousSections, &work->pendingSections);
+			  if (work->pending.changes.minimum.w)
+				  work->pendingEmitterEdit = giChangedEmitters(&previous, &work->pending);
+		  }
 		  work->bytes += oldBytes;
 		  work->prepareMs = (CFAbsoluteTimeGetCurrent() - start) * 1000;
 		  [previous.cells release];
+		  [previous.lights release];
 		  for (int i = 0; i < count; i++)
 			  giChunkFree(selected[i]);
 		  free(selected);
@@ -1041,6 +1086,7 @@ static void giChunksCollect(GiState *s) {
 	s->prepared = NULL;
 	s->pending = work->pending;
 	s->pendingSections = work->pendingSections;
+	s->pendingEmitterEdit = work->pendingEmitterEdit;
 	s->job = work->job;
 	s->failed |= work->failed;
 	s->gpuMs = work->gpuMs;

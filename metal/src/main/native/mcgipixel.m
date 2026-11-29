@@ -621,10 +621,17 @@ static BOOL giPixelLightingChanged(GiPixel *s, const GiPixelParams *p) {
 }
 // Retain distant temporal samples across edits. Near changed cells, gently favour new samples
 // for a few frames while keeping spatial denoising enabled. Coalesce rapid successive edits.
-static GiChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
+typedef struct {
+	GiChanges geometry;
+	GiEmitterEdit emitter;
+} GiFrameChanges;
+
+static GiFrameChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p, GiEmitterEdit emitter) {
 	simd_int4 origin = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2],
 	                    g->params.info[0]};
 	BOOL reset = s->reset || p->control.w || !s->sceneSerial || simd_any(origin != s->sceneOrigin);
+	if (reset || g->serial == s->sceneSerial)
+		emitter = (GiEmitterEdit){0};
 	if (reset)
 		s->editFrames = 0;
 	if (g->serial != s->sceneSerial) {
@@ -644,7 +651,7 @@ static GiChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParam
 	out.maximum.w = s->editFrames == 24 ? 1.0f : 0.0f;
 	if (s->editFrames > 0)
 		s->editFrames--;
-	return out;
+	return (GiFrameChanges){out,emitter};
 }
 static BOOL giPrepareEnvironment(GiPixel *s, id<MTLComputeCommandEncoder> c, const GiPixelParams *p) {
 	if (p->environment.w <= 0 || !s->environment || !s->environmentPipeline) return NO;
@@ -683,10 +690,10 @@ uint64_t mc_gipixel_actor_cost(GiPixel *s) {
 }
 static GiFarParams giPixelFarParams(GiPixel *s, const GiPixelParams *p, GiScene *near);
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
-                         id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors) {
+                         id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors, GiEmitterEdit emitter) {
 	const GiFarScene *outer = mc_fargi_scene(s->far);
 	bool connected = outer && s->farTrace;
-	GiChanges changes = giPixelChanges(s, g, p);
+	GiFrameChanges changes = giPixelChanges(s, g, p, emitter);
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
@@ -1133,7 +1140,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		giActorsBuild(s->actors, g, cb, -p->grid.xyz, &actors);
 		s->actorDraws=actors.draws; s->actorQuads=actors.quads;
 		s->actorBytes=actors.allocatedBytes; s->actorMicros=actors.buildMicros;
-		BOOL traced = giPixelTrace(s, g, enc, cb, p, depth, gpu, &actors);
+		BOOL traced = giPixelTrace(s, g, enc, cb, p, depth, gpu, &actors, gi->emitterEdit);
 		giActorsReleaseFrame(&actors);
 		giActorsClear(s->actors);
 		if (!traced)
