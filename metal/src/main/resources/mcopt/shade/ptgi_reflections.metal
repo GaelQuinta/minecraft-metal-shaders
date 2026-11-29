@@ -27,14 +27,20 @@ kernel void gi_pixel_mirror(
 	GiGuide guide = giUnpackGuide(receiver.a);
 	if (!guide.mirror) return;
 	half4 original = replaced.read(xy);
-	replaced.write(half4(0), xy);
+	// A hit still needs the raster environment. Write this read/write texel once per path.
 	float z = depth.read(xy);
-	if (z <= 0 || abs(rasterDepth.read(xy).x - z) >= 1e-7) return;
+	if (z <= 0 || abs(rasterDepth.read(xy).x - z) >= 1e-7) {
+		replaced.write(half4(0), xy);
+		return;
+	}
 	float2 pixel = float2(xy) + .5;
 	float3 position = giUnproject(pixel, z, p);
 	float3 origin = position - p.grid.xyz + .003*guide.normal;
 	uint n = uint(p.grid.w);
-	if (any(origin < 0) || any(origin >= float(n))) return;
+	if (any(origin < 0) || any(origin >= float(n))) {
+		replaced.write(half4(0), xy);
+		return;
+	}
 	float3 shadingNormal = original.a == 0 ? guide.normal : giUnpackGuide(original.a).normal;
 	float3 incident = normalize(position - giUnproject(pixel, 1.0, p));
 	float3 direction = reflect(incident, shadingNormal);
@@ -45,14 +51,23 @@ kernel void gi_pixel_mirror(
 	trace.assume_geometry_type(geometry_type::triangle);
 	ray path(origin,direction,.001,max(100.0,p.grid.w*1.75));
 	auto hit = trace.intersect(path,scene,alpha);
-	if (hit.type == intersection_type::none) return;
+	if (hit.type == intersection_type::none) {
+		replaced.write(half4(0), xy);
+		return;
+	}
 	float3 faceNormal;
 	uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
 	device const GiCell &cell = cells[index];
-	if (cell.albedo.w <= 0) return;
+	if (cell.albedo.w <= 0) {
+		replaced.write(half4(0), xy);
+		return;
+	}
 	float3 normal = faceNormal;
 	if (dot(normal,-direction) <= 0) {
-		if (cell.albedo.w != 3) return;
+		if (cell.albedo.w != 3) {
+			replaced.write(half4(0), xy);
+			return;
+		}
 		normal = -normal;
 	}
 	float3 hitPosition = origin + hit.distance*direction;
