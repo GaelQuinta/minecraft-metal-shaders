@@ -1,49 +1,6 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
-// Real Metal paths and MetalFX; no game or screen capture required.
-#import <Foundation/Foundation.h>
-#import <Metal/Metal.h>
-#include "../../../metal/src/main/native/mcgi.m"
-#include "../../../metal/src/main/native/mcgipixel.m"
-#include <math.h>
-#include <unistd.h>
+#include "fixture.h"
 
-// This fixture has no active render pass to resume. The Prism transparency scene exercises
-// the live split; this guard must reject our between-pass resolve before trying to reopen it.
-const char *mc_reopen_why;
-void mc_render_reopen(Enc *enc) {
-	(void)enc;
-	abort();
-}
-
-static id<MTLBuffer> testGpu;
-id<MTLBuffer> mc_shade_gpu_buffer(void) {
-	return testGpu;
-}
-id<MTLCommandBuffer> mc_frame_cmd(Enc *e) {
-	if (e->render) {
-		[e->render endEncoding];
-		e->render = nil;
-	}
-	if (!e->cmd)
-		e->cmd = [[e->ctx->queue commandBuffer] retain];
-	return e->cmd;
-}
-id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *e, id<MTLCommandBuffer> cb, MTLDispatchType t) {
-	return [[cb computeCommandEncoderWithDispatchType:t] retain];
-}
-static void check(int v, const char *msg) {
-	if (!v) {
-		fprintf(stderr, "FAIL %s\n", msg);
-		exit(1);
-	}
-}
-static void finish(Enc *e) {
-	[e->cmd commit];
-	[e->cmd waitUntilCompleted];
-	check(e->cmd.status == MTLCommandBufferStatusCompleted, e->cmd.error.description.UTF8String);
-	[e->cmd release];
-	e->cmd = nil;
-}
 static void fill(Enc *e, id<MTLTexture> t, const void *values, int bytes) {
 	int pitch = (int)((t.width * bytes + 255) & ~255);
 	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
@@ -136,31 +93,6 @@ static void savePpm(const char *file, float *rgb, int w, int h) {
 			}
 	fclose(f);
 }
-// Feed actual cached sections. The GPU only sees a complete, asynchronously published TLAS.
-static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
-	int n = params->info[0];
-	GiCell *section = malloc(4096 * sizeof(*section));
-	check(section != NULL, "fixture section allocation");
-	for (int z = 0; z < n; z += 16)
-		for (int y = 0; y < n; y += 16)
-			for (int x = 0; x < n; x += 16) {
-				for (int dz = 0; dz < 16; dz++)
-					for (int dy = 0; dy < 16; dy++)
-						memcpy(section + giIndex(0, dy, dz, 16), cells + giIndex(x, y + dy, z + dz, n),
-						       16 * sizeof(*section));
-				check(mc_gi_chunk_put(g, x / 16, y / 16, z / 16, section, NULL, 0) > 0, "chunk upload");
-			}
-	free(section);
-	check(mc_gi_chunks_submit(g, params) == 1, "build streamed scene");
-	int status = 0;
-	for (int i = 0; i < 10000 && status == 0; i++) {
-		status = mc_gi_poll_publish(g, 1);
-		if (!status)
-			usleep(1000);
-	}
-	check(status == 1, "coherent scene publication");
-}
-
 static void doorway(GiCell *cells, int n, BOOL open) {
 	memset(cells, 0, n * n * n * sizeof(*cells));
 	for (int z = 0; z < n; z++)
@@ -182,95 +114,119 @@ static void doorway(GiCell *cells, int n, BOOL open) {
 // Numerical reference for a single visible emitter. The other 128 equal-power point
 // sources are physically behind the wall but remain eligible for sampling.
 static double expectedEmitter(simd_float3 receiver, bool surface) {
-	simd_float3 center={10.5f,9.5f,10.5f};
-	if(!surface){
-		simd_float3 delta=center-receiver;
-		double d2=simd_length_squared(delta);
-		return .8*2.4*fmax(delta.z,0)/(d2*sqrt(d2));
+	simd_float3 center = {10.5f, 9.5f, 10.5f};
+	if (!surface) {
+		simd_float3 delta = center - receiver;
+		double d2 = simd_length_squared(delta);
+		return .8 * 2.4 * fmax(delta.z, 0) / (d2 * sqrt(d2));
 	}
-	double sum=0;
-	const int steps=12;
-	for(int axis=0;axis<3;axis++)for(int sign=-1;sign<=1;sign+=2) {
-		simd_float3 faceCenter=center;faceCenter[axis]+=.5f*sign;
-		if((receiver[axis]-faceCenter[axis])*sign<=0)continue;
-		for(int v=0;v<steps;v++)for(int u=0;u<steps;u++) {
-			simd_float3 q=faceCenter;
-			q[(axis+1)%3]+=(u+.5f)/steps-.5f;
-			q[(axis+2)%3]+=(v+.5f)/steps-.5f;
-			simd_float3 delta=q-receiver;double d2=simd_length_squared(delta);
-			sum+=fmax(delta.z,0)*fmax(-delta[axis]*sign,0)/(d2*d2);
+	double sum = 0;
+	const int steps = 12;
+	for (int axis = 0; axis < 3; axis++)
+		for (int sign = -1; sign <= 1; sign += 2) {
+			simd_float3 faceCenter = center;
+			faceCenter[axis] += .5f * sign;
+			if ((receiver[axis] - faceCenter[axis]) * sign <= 0)
+				continue;
+			for (int v = 0; v < steps; v++)
+				for (int u = 0; u < steps; u++) {
+					simd_float3 q = faceCenter;
+					q[(axis + 1) % 3] += (u + .5f) / steps - .5f;
+					q[(axis + 2) % 3] += (v + .5f) / steps - .5f;
+					simd_float3 delta = q - receiver;
+					double d2 = simd_length_squared(delta);
+					sum += fmax(delta.z, 0) * fmax(-delta[axis] * sign, 0) / (d2 * d2);
+				}
 		}
-	}
-	return .8*2.4*1.5*sum/(steps*steps);
+	return .8 * 2.4 * 1.5 * sum / (steps * steps);
 }
-static void manyLights(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene,id<MTLTexture> depth,
-	GiPixelParams p,GiCell *cells,GiParams *gp,float z,bool surface) {
-	int n=gp->info[0];
-	memset(cells,0,n*n*n*sizeof(*cells));
-	for(int y=0;y<n;y++)for(int x=0;x<n;x++)cells[giIndex(x,y,6,n)].albedo[3]=1;
-	for(int y=21;y<29;y++)for(int x=21;x<29;x++)for(int dz=0;dz<2;dz++)
-		cells[giIndex(x,y,2+dz,n)].emission[0]=2.4f;
-	GiCell *nearLight=cells+giIndex(10,9,10,n);
-	nearLight->emission[0]=2.4f;
-	nearLight->albedo[3]=surface?1:0;
-	publish(g,cells,gp);
-	uint32_t binCount=g->current.binCount;
-	check(binCount>1&&g->current.lightCount==129,"many-light fixture spatial table");
-	p.sun=p.sky=(simd_float4){0};
-	p.control=(simd_uint4){1,1,0,1};
-	p.settings=(simd_float4){0,1,0,2};
-	float *expected=calloc(s->w*s->h,sizeof(float));
-	for(int y=s->h/3;y<s->h*2/3;y++)for(int x=s->w/4;x<s->w*3/4;x++) {
-		int rx=(x+.5f)*p.screen.x/s->w,ry=(y+.5f)*p.screen.y/s->h;
-		simd_float4 h=simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,(ry+.5f)/p.screen.y*2-1,z,1});
-		simd_float3 q=h.xyz/h.w-p.grid.xyz;q.z+=.003f;
-		expected[x+y*s->w]=expectedEmitter(q,surface);
-	}
-	double error[2]={0};
-	for(int spatial=0;spatial<=1;spatial++){
-		g->current.binCount=spatial?binCount:0;
-		double measured=0,reference=0;uint32_t count=0;
-		for(int frame=0;frame<64;frame++) {
-			p.control.z=frame+1024;
-			check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"many-light trace");
-			float *sample=pixels(enc,s->raw);
-			for(int y=s->h/3;y<s->h*2/3;y++)for(int x=s->w/4;x<s->w*3/4;x++){
-				int i=x+y*s->w;
-				double value=sample[4*i],delta=value-expected[i];
-				measured+=value;reference+=expected[i];error[spatial]+=delta*delta;count++;
-			}
+static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                       GiCell *cells, GiParams *gp, float z, bool surface) {
+	int n = gp->info[0];
+	memset(cells, 0, n * n * n * sizeof(*cells));
+	for (int y = 0; y < n; y++)
+		for (int x = 0; x < n; x++)
+			cells[giIndex(x, y, 6, n)].albedo[3] = 1;
+	for (int y = 21; y < 29; y++)
+		for (int x = 21; x < 29; x++)
+			for (int dz = 0; dz < 2; dz++)
+				cells[giIndex(x, y, 2 + dz, n)].emission[0] = 2.4f;
+	GiCell *nearLight = cells + giIndex(10, 9, 10, n);
+	nearLight->emission[0] = 2.4f;
+	nearLight->albedo[3] = surface ? 1 : 0;
+	publish(g, cells, gp);
+	uint32_t binCount = g->current.binCount;
+	check(binCount > 1 && g->current.lightCount == 129, "many-light fixture spatial table");
+	p.sun = p.sky = (simd_float4){0};
+	p.control = (simd_uint4){1, 1, 0, 1};
+	p.settings = (simd_float4){0, 1, 0, 2};
+	float *expected = calloc(s->w * s->h, sizeof(float));
+	for (int y = s->h / 3; y < s->h * 2 / 3; y++)
+		for (int x = s->w / 4; x < s->w * 3 / 4; x++) {
+			int rx = (x + .5f) * p.screen.x / s->w, ry = (y + .5f) * p.screen.y / s->h;
+			simd_float4 h = simd_mul(
+			    p.invViewProj, (simd_float4){(rx + .5f) / p.screen.x * 2 - 1, (ry + .5f) / p.screen.y * 2 - 1, z, 1});
+			simd_float3 q = h.xyz / h.w - p.grid.xyz;
+			q.z += .003f;
+			expected[x + y * s->w] = expectedEmitter(q, surface);
+		}
+	double error[2] = {0};
+	for (int spatial = 0; spatial <= 1; spatial++) {
+		g->current.binCount = spatial ? binCount : 0;
+		double measured = 0, reference = 0;
+		uint32_t count = 0;
+		for (int frame = 0; frame < 64; frame++) {
+			p.control.z = frame + 1024;
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "many-light trace");
+			float *sample = pixels(enc, s->raw);
+			for (int y = s->h / 3; y < s->h * 2 / 3; y++)
+				for (int x = s->w / 4; x < s->w * 3 / 4; x++) {
+					int i = x + y * s->w;
+					double value = sample[4 * i], delta = value - expected[i];
+					measured += value;
+					reference += expected[i];
+					error[spatial] += delta * delta;
+					count++;
+				}
 			free(sample);
 		}
-		error[spatial]/=count;
-		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n",
-			surface?"area":"point",spatial?"spatial":"global",measured/count,reference/count,error[spatial]);
-		check(fabs(measured/reference-1)<.06,"selection preserves analytic emitted energy within 6 percent");
+		error[spatial] /= count;
+		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n", surface ? "area" : "point",
+		       spatial ? "spatial" : "global", measured / count, reference / count, error[spatial]);
+		check(fabs(measured / reference - 1) < .06, "selection preserves analytic emitted energy within 6 percent");
 	}
 	free(expected);
-	check(error[1]<error[0]*.75,"spatial selection reduces the one-sample error by at least 25 percent");
+	check(error[1] < error[0] * .75, "spatial selection reduces the one-sample error by at least 25 percent");
 }
 // A vertical receiver sees an open sky hemisphere in front of a black absorbing
 // wall. Exchanging just the interior and boundary skylight levels isolates the
 // bounded-volume miss rule from visibility inside the captured geometry.
-static void skylightBoundary(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene,id<MTLTexture> depth,
-	GiPixelParams p,GiCell *cells,GiParams *gp) {
-	int n=gp->info[0];
-	memset(cells,0,n*n*n*sizeof(*cells));
-	for(int y=0;y<n;y++)for(int x=0;x<n;x++)cells[giIndex(x,y,6,n)].albedo[3]=1;
-	p.settings=(simd_float4){1,1,0,0};p.control=(simd_uint4){8,1,1234,1};
-	p.sun=(simd_float4){0};p.sky=(simd_float4){1,1,1,0};
-	double mean[2]={0};
-	for(int open=0;open<=1;open++){
-		for(int z=0;z<n;z++)for(int y=0;y<n;y++)for(int x=0;x<n;x++) {
-			bool boundary=x==0||y==0||z==0||x==n-1||y==n-1||z==n-1;
-			cells[giIndex(x,y,z,n)].sky[0]=boundary?open:1-open;
-		}
-		publish(g,cells,gp);
-		check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"bounded skylight resolve");
-		mean[open]=readMean(enc,s->raw,0,0);
+static void skylightBoundary(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                             GiPixelParams p, GiCell *cells, GiParams *gp) {
+	int n = gp->info[0];
+	memset(cells, 0, n * n * n * sizeof(*cells));
+	for (int y = 0; y < n; y++)
+		for (int x = 0; x < n; x++)
+			cells[giIndex(x, y, 6, n)].albedo[3] = 1;
+	p.settings = (simd_float4){1, 1, 0, 0};
+	p.control = (simd_uint4){8, 1, 1234, 1};
+	p.sun = (simd_float4){0};
+	p.sky = (simd_float4){1, 1, 1, 0};
+	double mean[2] = {0};
+	for (int open = 0; open <= 1; open++) {
+		for (int z = 0; z < n; z++)
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) {
+					bool boundary = x == 0 || y == 0 || z == 0 || x == n - 1 || y == n - 1 || z == n - 1;
+					cells[giIndex(x, y, z, n)].sky[0] = boundary ? open : 1 - open;
+				}
+		publish(g, cells, gp);
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "bounded skylight resolve");
+		mean[open] = readMean(enc, s->raw, 0, 0);
 	}
-	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n",mean[0],mean[1]);
-	check(mean[0]<1e-6&&mean[1]>.1,"escaped rays sample the exterior at the boundary instead of the interior light grid");
+	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n", mean[0], mean[1]);
+	check(mean[0] < 1e-6 && mean[1] > .1,
+	      "escaped rays sample the exterior at the boundary instead of the interior light grid");
 }
 #include "transmission.h"
 int main(int argc, char **argv) {
@@ -283,18 +239,11 @@ int main(int argc, char **argv) {
 		fflush(stdout);
 		check(argc > 1, "shader directory argument");
 		NSString *dir = [NSString stringWithUTF8String:argv[1]];
-		NSString *src = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi.metal"]
-		                                          encoding:NSUTF8StringEncoding
-		                                             error:nil];
-		NSString *pix = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_pixel.metal"]
-		                                          encoding:NSUTF8StringEncoding
-		                                             error:nil];
 		char err[8192] = {0};
 		GiState *g = mc_gi_new(&ctx, err, sizeof err);
 		check(g != NULL, err);
-		NSString *guides = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_guides.metal"]
-		                                         encoding:NSUTF8StringEncoding error:nil];
-		GiPixel *s = mc_gipixel_new(&ctx, [[src stringByAppendingString:guides] stringByAppendingString:pix].UTF8String, err, sizeof err);
+		NSString *source = fixtureShaders(dir);
+		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
 		int n = 32;
 		GiCell *cells = calloc(n * n * n, sizeof(*cells));
@@ -315,7 +264,8 @@ int main(int argc, char **argv) {
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
 		enc.ctx = &ctx;
-		checkTransmission(&enc,src);
+		if (!getenv("GI_TIMING_ONLY"))
+			checkTransmission(&enc, source);
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc < 4 || strcmp(argv[3], "raw");
 		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);
@@ -426,6 +376,8 @@ int main(int argc, char **argv) {
 			savePpm(file, noisy, s->w, s->h);
 			snprintf(file, sizeof file, "%s-denoised.ppm", getenv("GI_IMAGE_PREFIX"));
 			savePpm(file, filtered, s->w, s->h);
+			snprintf(file, sizeof file, "%s-reference.ppm", getenv("GI_IMAGE_PREFIX"));
+			savePpm(file, reference, s->w, s->h);
 		}
 		free(noisy);
 		free(filtered);
@@ -490,19 +442,30 @@ int main(int argc, char **argv) {
 		printf("TORCH direct=%.5f with_bounce=%.5f\n", direct, bounced);
 		check(direct > .02 && bounced > direct * 1.02, "torch lights surfaces and adds diffuse bounce");
 		// The ray from the hidden source to the wall crosses one block of red glass.
-		// The source and geometry are identical; absorption acts on the segment even though no glass draws into the guides.
-		p.settings.x=0;
-		for(int yy=0;yy<n;yy++)for(int xx=0;xx<n;xx++){
-			GiCell *c=cells+giIndex(xx,yy,8,n);if(c->albedo[3]!=0)continue;
-			c->sky[2]=1; c->albedo[0]=.05; c->albedo[1]=2; c->albedo[2]=3;
-		}
-		publish(g,cells,&gp);
-		check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)==1,"torch through colored glass"); finish(&enc);
-		double filteredRed=readMean(&enc,s->raw,0,0),filteredGreen=readMean(&enc,s->raw,1,0);
-		printf("GLASS torch red=%.5f green=%.5f open_red=%.5f\n",filteredRed,filteredGreen,direct);
-		check(filteredRed>direct*.7&&filteredRed<direct&&filteredGreen<filteredRed*.15,"colored transmission on a light visibility ray");
-		for(int yy=0;yy<n;yy++)for(int xx=0;xx<n;xx++)cells[giIndex(xx,yy,8,n)].sky[2]=0;
-		p.settings.x=1;
+		// The source and geometry are identical; absorption acts on the segment even though no glass draws into the
+		// guides.
+		p.settings.x = 0;
+		for (int yy = 0; yy < n; yy++)
+			for (int xx = 0; xx < n; xx++) {
+				GiCell *c = cells + giIndex(xx, yy, 8, n);
+				if (c->albedo[3] != 0)
+					continue;
+				c->sky[2] = 1;
+				c->albedo[0] = .05;
+				c->albedo[1] = 2;
+				c->albedo[2] = 3;
+			}
+		publish(g, cells, &gp);
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "torch through colored glass");
+		finish(&enc);
+		double filteredRed = readMean(&enc, s->raw, 0, 0), filteredGreen = readMean(&enc, s->raw, 1, 0);
+		printf("GLASS torch red=%.5f green=%.5f open_red=%.5f\n", filteredRed, filteredGreen, direct);
+		check(filteredRed > direct * .7 && filteredRed < direct && filteredGreen < filteredRed * .15,
+		      "colored transmission on a light visibility ray");
+		for (int yy = 0; yy < n; yy++)
+			for (int xx = 0; xx < n; xx++)
+				cells[giIndex(xx, yy, 8, n)].sky[2] = 0;
+		p.settings.x = 1;
 		// An abrupt exposure change must remain finite in the half-float HDR scene target.
 		((float *)testGpu.contents)[44] = 100000;
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "high exposure resolve");
@@ -561,9 +524,9 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "foliage composite");
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
-		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,false);
-		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,true);
-		skylightBoundary(s,g,&enc,scene,depth,p,cells,&gp);
+		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, false);
+		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, true);
+		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);

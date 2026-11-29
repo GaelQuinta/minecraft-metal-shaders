@@ -5,5 +5,14 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../../.."
 OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/mcopt-gipixel.XXXXXX")}"
 mkdir -p "$OUT"
-clang -fno-objc-arc -mmacosx-version-min=15.0 -O2 -framework Foundation -framework Metal -framework MetalFX "$HERE/check.m" -o "$OUT/check"
+build() {
+    build() {
+    clang -fno-objc-arc -mmacosx-version-min=15.0 -O2 \
+        -framework Foundation -framework Metal -weak_framework MetalFX "$HERE/$1.m" -o "$OUT/$1"
+}
+build check
 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" "${GI_WIDTH:-320}" "${GI_FILTER:-denoise}" "${GI_DIVISOR:-2}"
+if [ -z "${GI_TIMING_ONLY:-}" ]; then
+    build geometry
+    "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
+fi

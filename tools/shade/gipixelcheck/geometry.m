@@ -1,0 +1,288 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "fixture.h"
+
+typedef struct {
+	Ctx ctx;
+	Enc enc;
+	GiState *g;
+	GiParams gp;
+	GiCell *cells;
+	GiDetail detail[6];
+} Fixture;
+typedef struct {
+	simd_float4 origin, direction;
+} TestRay;
+typedef struct {
+	simd_float4 hit, color;
+} TestHit;
+
+static void materials(Fixture *f) {
+	uint32_t texels[] = {0xffff0000, 0x00000000, 0xff00ff00, 0xff0000ff};
+	for (int face = 0; face < 6; face++) {
+		int axis = face / 2;
+		f->detail[face] = (GiDetail){.mean = {1.f / 3, 1.f / 3, 1.f / 3, 0}, .texture = {0, 2, 2, 0}};
+		f->detail[face].u[(axis + 1) % 3] = 1;
+		f->detail[face].v[(axis + 2) % 3] = 1;
+	}
+	check(mc_gi_details(f->g, f->detail, 6, texels, 4), "detail upload");
+}
+static void leafCell(GiCell *c) {
+	memset(c, 0, sizeof(*c));
+	c->albedo[3] = 3;
+	c->sky[0] = 1;
+	for (int face = 0; face < 6; face++) {
+		c->faces[face][0] = 1.f / 3;
+		c->faces[face][1] = .7f / 3;
+		c->faces[face][2] = .5f / 3;
+		c->faces[face][3] = face + 2;
+	}
+}
+static NSString *querySource = @R"(
+
+struct TestRay {
+	float4 origin, direction;
+};
+struct TestHit {
+	float4 hit, color;
+};
+kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
+                    device const GiCell *cells [[buffer(2)]], device const TestRay *rays [[buffer(3)]],
+                    device TestHit *out [[buffer(4)]], device const GiGeometry *geometry [[buffer(8)]],
+                    intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
+                    device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
+                    uint id [[thread_position_in_grid]]) {
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	TestRay r = rays[id];
+	auto hit = trace.intersect(ray(r.origin.xyz, r.direction.xyz, .001, r.direction.w), scene, alpha);
+	out[id].hit = float4(-1);
+	out[id].color = 0;
+	if (hit.type == intersection_type::none)
+		return;
+	float3 n;
+	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, 32, n);
+	float3 cell = float3(index % 32, (index / 32) % 32, index / 1024);
+	out[id].hit = float4(hit.distance, cells[index].albedo.w, float(index), float(hit.geometry_id));
+	out[id].color = float4(
+	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels),
+	    dot(n, float3(1, 2, 3)));
+}
+)";
+static TestHit *query(Fixture *f, NSString *dir, TestRay *rays, int count) {
+	NSError *error = nil;
+	MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
+	o.languageVersion = MTLLanguageVersion3_0;
+	NSString *source = [fixtureShaders(dir) stringByAppendingString:querySource];
+	id<MTLLibrary> lib = [f->ctx.device newLibraryWithSource:source options:o error:&error];
+	check(lib != nil, error.localizedDescription.UTF8String);
+	id<MTLFunction> fn = [lib newFunctionWithName:@"gi_test"], alpha = [lib newFunctionWithName:@"gi_cutout"];
+	MTLComputePipelineDescriptor *pd = [[MTLComputePipelineDescriptor new] autorelease];
+	pd.computeFunction = fn;
+	MTLLinkedFunctions *lf = [[MTLLinkedFunctions new] autorelease];
+	lf.functions = @[ alpha ];
+	pd.linkedFunctions = lf;
+	id<MTLComputePipelineState> pipe = [f->ctx.device newComputePipelineStateWithDescriptor:pd
+	                                                                                options:0
+	                                                                             reflection:nil
+	                                                                                  error:&error];
+	check(pipe != nil, error.localizedDescription.UTF8String);
+	MTLIntersectionFunctionTableDescriptor *td = [[MTLIntersectionFunctionTableDescriptor new] autorelease];
+	td.functionCount = 1;
+	id<MTLIntersectionFunctionTable> table = [pipe newIntersectionFunctionTableWithDescriptor:td];
+	GiScene *g = &f->g->current;
+	[table setFunction:[pipe functionHandleWithFunction:alpha] atIndex:0];
+	[table setBuffer:g->texels offset:0 atIndex:0];
+	id<MTLBuffer> rb = [f->ctx.device newBufferWithBytes:rays
+	                                              length:count * sizeof(*rays)
+	                                             options:MTLResourceStorageModeShared],
+	              ob = [f->ctx.device newBufferWithLength:count * sizeof(TestHit)
+	                                              options:MTLResourceStorageModeShared];
+	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(&f->enc) computeCommandEncoder];
+	[c setComputePipelineState:pipe];
+	[c setAccelerationStructure:g->scene atBufferIndex:0];
+	[c setBuffer:g->faces offset:0 atIndex:1];
+	[c setBuffer:g->cells offset:0 atIndex:2];
+	[c setBuffer:rb offset:0 atIndex:3];
+	[c setBuffer:ob offset:0 atIndex:4];
+	[c setBuffer:g->instances offset:0 atIndex:8];
+	[c setIntersectionFunctionTable:table atBufferIndex:9];
+	[c setBuffer:g->details offset:0 atIndex:10];
+	[c setBuffer:g->texels offset:0 atIndex:11];
+	[c useResource:g->texels usage:MTLResourceUsageRead];
+	for (id<MTLAccelerationStructure> leaf in g->leaves)
+		[c useResource:leaf usage:MTLResourceUsageRead];
+	[c dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[c endEncoding];
+	finish(&f->enc);
+	TestHit *result = malloc(count * sizeof(TestHit));
+	memcpy(result, ob.contents, count * sizeof(TestHit));
+	[rb release];
+	[ob release];
+	[table release];
+	[pipe release];
+	[fn release];
+	[alpha release];
+	[lib release];
+	return result;
+}
+static TestRay axisRay(int face, float u, float v) {
+	int axis = face / 2;
+	float sign = face % 2 ? 1 : -1;
+	TestRay r = {.origin = {10.5, 10.5, 10.5, 0}, .direction = {0, 0, 0, 100}};
+	r.origin[axis] += 3 * sign;
+	r.direction[axis] = -sign;
+	r.origin[(axis + 1) % 3] = 10 + u;
+	r.origin[(axis + 2) % 3] = 10 + v;
+	return r;
+}
+static void intersections(Fixture *f, NSString *dir) {
+	free(f->cells);
+	f->cells = calloc(32 * 32 * 32, sizeof(GiCell));
+	f->gp.info[0] = 32;
+	materials(f);
+	leafCell(f->cells + giIndex(10, 10, 10, 32));
+	publish(f->g, f->cells, &f->gp);
+	TestRay rays[24];
+	for (int face = 0; face < 6; face++)
+		for (int k = 0; k < 4; k++)
+			rays[face * 4 + k] = axisRay(face, (k % 2) ? .75 : .25, k >= 2 ? .75 : .25);
+	TestHit *hits = query(f, dir, rays, 24);
+	for (int face = 0; face < 6; face++)
+		for (int k = 0; k < 4; k++) {
+			TestHit h = hits[face * 4 + k];
+			if (k == 1)
+				check(h.hit.x < 0, "alpha hole passes through both cube faces on all six axes");
+			else {
+				check(fabs(h.hit.x - 2.5) < 1e-5 && h.hit.y == 3, "opaque leaf texel intersects correct face");
+				check(h.color.w == (face % 2 ? 1 : -1) * (face / 2 + 1),
+				      "decoded face normal matches CPU ray on both triangles");
+				int channel = k == 0 ? 0 : k == 2 ? 1 : 2;
+				const float tint[3] = {1.0f, .7f, .5f};
+				for (int c = 0; c < 3; c++)
+					check(fabs(h.color[c] - (c == channel ? tint[c] : 0)) < 1e-5,
+					      "ray-hit texture RGB and tint match independent texel reference");
+			}
+		}
+	free(hits);
+	// A two-sided opaque texel must also intersect when starting inside a cutout cube.
+	for (int face = 0; face < 6; face++) {
+		rays[face] = axisRay(face, .25, .25);
+		rays[face].origin[face / 2] = 10.5;
+		rays[face].direction[face / 2] *= -1;
+	}
+	hits = query(f, dir, rays, 6);
+	for (int i = 0; i < 6; i++)
+		check(fabs(hits[i].hit.x - .5) < 1e-5, "leaf backfaces participate");
+	free(hits);
+	// A leaf-only section has one geometry (ID 0); this now exercises mixed geometry (ID 1).
+	GiCell *wall = f->cells + giIndex(12, 10, 10, 32);
+	wall->albedo[3] = 1;
+	wall->albedo[0] = .4;
+	publish(f->g, f->cells, &f->gp);
+	rays[0] = axisRay(0, .75, .25);
+	rays[1] = axisRay(0, .25, .25);
+	hits = query(f, dir, rays, 2);
+	check(hits[0].hit.y == 1 && fabs(hits[0].hit.x - 4.5) < 1e-5, "hole exposes opaque geometry behind it");
+	check(hits[1].hit.y == 3 && hits[1].hit.w == 1, "mixed leaf/opaque descriptor offsets");
+	free(hits);
+	// A long chain of holes must not acquire an arbitrary traversal/retry limit.
+	memset(f->cells, 0, 32 * 32 * 32 * sizeof(GiCell));
+	for (int x = 2; x < 29; x++)
+		leafCell(f->cells + giIndex(x, 10, 10, 32));
+	wall = f->cells + giIndex(30, 10, 10, 32);
+	wall->albedo[3] = 1;
+	publish(f->g, f->cells, &f->gp);
+	rays[0] = (TestRay){.origin = {0, 10.75, 10.25, 0}, .direction = {1, 0, 0, 100}};
+	hits = query(f, dir, rays, 1);
+	check(hits[0].hit.y == 1 && fabs(hits[0].hit.x - 30) < 1e-5,
+	      "54 transparent leaf faces cross section boundary without a retry cap");
+	free(hits);
+	// Texture snapshots survive append/reload while the old scene is still being rendered.
+	id<MTLBuffer> old = f->g->current.texels;
+	uint32_t opaque[] = {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff};
+	check(mc_gi_details(f->g, f->detail, 6, opaque, 4), "replacement texture upload");
+	check(f->g->current.texels == old && f->g->texels != old, "immutable texture snapshot");
+	hits = query(f, dir, rays, 1);
+	check(hits[0].hit.x == 30, "pending material upload does not mutate visible scene");
+	free(hits);
+	printf("PASS foliage intersections: all six faces, exact texture/tint, two-sided hits, opaque/cutout offsets, 54 "
+	       "transparent faces, section crossing, immutable uploads\n");
+}
+
+// Two rays on opposite sides of the triangulation diagonal hit the same material face.
+// The cube starts exactly at a section boundary (x=16), and the slab lives in that section.
+static void sectionBoundary(Fixture *f, NSString *dir) {
+	memset(f->cells, 0, 32 * 32 * 32 * sizeof(GiCell));
+	GiCell *cube = f->cells + giIndex(16, 10, 8, 32);
+	cube->albedo[3] = 1;
+	for (int face = 0; face < 6; face++) {
+		cube->faces[face][0] = (face + 1) * .1f;
+		cube->faces[face][3] = 1;
+	}
+	publish(f->g, f->cells, &f->gp);
+	TestRay rays[12];
+	for (int face = 0; face < 6; face++)
+		for (int tri = 0; tri < 2; tri++) {
+			int axis = face / 2;
+			float sign = face % 2 ? 1 : -1;
+			TestRay r = {.origin = {16.5f, 10.5f, 8.5f, 0}, .direction = {0, 0, 0, 4}};
+			r.origin[axis] += sign * 1.5f;
+			r.direction[axis] = -sign;
+			r.origin[(axis + 1) % 3] += tri ? .3f : -.3f;
+			r.origin[(axis + 2) % 3] += tri ? -.3f : .3f;
+			rays[2 * face + tri] = r;
+		}
+	TestHit *hits = query(f, dir, rays, 12);
+	for (int i = 0; i < 12; i++) {
+		int face = i / 2;
+		check(hits[i].hit.z == giIndex(16, 10, 8, 32) && fabs(hits[i].hit.x - 1) < 1e-5,
+		      "correct section-edge cube hit");
+		check(fabs(hits[i].color.x - .1f * (1 + face)) < 1e-5 &&
+		          hits[i].color.w == (face % 2 ? 1 : -1) * (face / 2 + 1),
+		      "both triangles recover the exact face and normal");
+	}
+	free(hits);
+	GiCell *section = calloc(4096, sizeof(GiCell));
+	int partial = giIndex(1, 13, 10, 16);
+	section[partial].albedo[3] = 2;
+	GiBox box = {.minimum = {1, 13, 10, partial}, .maximum = {2, 13.5, 11, 0}};
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "partial section build");
+	free(section);
+	check(mc_gi_chunks_submit(f->g, &f->gp) == 1, "partial section scene");
+	int status = 0;
+	for (int i = 0; i < 10000 && status == 0; i++) {
+		status = mc_gi_poll_publish(f->g, 1);
+		if (!status)
+			usleep(1000);
+	}
+	check(status == 1, "partial geometry publication");
+	rays[0] = (TestRay){.origin = {17.25, 14, 10.75, 0}, .direction = {0, -1, 0, 2}};
+	rays[1] = (TestRay){.origin = {17.75, 12.5, 10.25, 0}, .direction = {0, 1, 0, 2}};
+	hits = query(f, dir, rays, 2);
+	for (int i = 0; i < 2; i++)
+		check(fabs(hits[i].hit.x - .5f) < 1e-5 && hits[i].hit.y == 2 && hits[i].color.w == (i ? -2 : 2),
+		      "slab height and both geometric normals");
+	free(hits);
+	printf("PASS packed face metadata: six section-edge normals, both triangles, exact materials, partial-block "
+	       "front/back normals\n");
+}
+int main(int argc, char **argv) {
+	@autoreleasepool {
+		check(argc == 2, "shader directory argument");
+		Fixture f = {0};
+		f.ctx.device = MTLCreateSystemDefaultDevice();
+		check(f.ctx.device != nil, "Metal device");
+		f.ctx.queue = [f.ctx.device newCommandQueue];
+		f.enc.ctx = &f.ctx;
+		char error[4096] = {0};
+		f.g = mc_gi_new(&f.ctx, error, sizeof(error));
+		check(f.g != NULL, error);
+		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
+		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
+		mc_gi_free(f.g);
+		free(f.cells);
+		[f.ctx.queue release];
+		[f.ctx.device release];
+	}
+	return 0;
+}

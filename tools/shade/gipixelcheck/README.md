@@ -1,0 +1,21 @@
+# Path-traced diffuse lighting checks
+
+Run the native fixture on an Apple M3 or newer with a macOS 26 or newer SDK and runtime. It uses real Metal acceleration structures, the production compute and composition shaders, and the MetalFX temporal denoiser.
+
+```sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 tools/shade/gipixelcheck/run.sh
+```
+
+The white-wall fixture supplies a fixed camera, exposure, and raster guides. A red floor outside the guides lights the wall through an open doorway. Closing it tests both visibility and the time taken to reject old lighting. A 64-sample reference checks the one-sample reconstruction. Other cases exercise foreground depth rejection, camera motion vectors, scene edits, foliage alpha, and dynamic resolution. The exterior-skylight fixture changes only the Minecraft skylight at the edge of the traced volume.
+
+The geometry fixture casts rays at individual cube faces and half-height slabs on section boundaries. It checks geometric normals, textured foliage opacity, tint, and immutable material snapshots.
+
+For emitter sampling, 128 lights behind the wall compete with one visible source. The fixture compares global and spatial sampling of the same point or area source against its inverse-square solution or a numerical integral over the emitting faces.
+
+For isolated GPU timings, turn off validation and choose output size and tracing divisor. The fixture warms up 32 frames, then prints 48 command-buffer durations in milliseconds.
+
+```sh
+GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_DIVISOR=2 tools/shade/gipixelcheck/run.sh
+```
+
+Those timings cover tracing, guide generation, denoising, and composition in the synthetic room. Use matched in-game runs to measure gameplay frame times. Set `GI_IMAGE_PREFIX=/path/to/prefix` in a correctness run to save raw, denoised, and reference views.
