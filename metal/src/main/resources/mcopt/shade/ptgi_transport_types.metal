@@ -84,6 +84,7 @@ struct GiLightSampler {
 	device const GiReuseEntry *reuse;
 	device GiReuseSample *training;
 	uint refresh;
+	device const ushort *nearPoints;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;

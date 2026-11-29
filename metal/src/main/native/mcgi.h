@@ -78,6 +78,7 @@ typedef struct {
 	GiParams params;
 	uint32_t lightCount, areaLightCount, binCount, portalCount;
 	bool directionalBins, localPoints;
+	id<MTLBuffer> nearPoints;
 	uint64_t serial;
 	GiChanges changes;
 	GiAbsorbers absorbers;

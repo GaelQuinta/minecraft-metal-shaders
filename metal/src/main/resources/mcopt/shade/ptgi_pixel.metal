@@ -29,7 +29,7 @@ kernel void gi_pixel_trace(
     primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
-    device const uint *mirrorLights [[buffer(23)]],
+    device const uint *mirrorLights [[buffer(23)]], device const ushort *nearPoints [[buffer(28)]],
     device const GiReuseEntry *reuse [[buffer(26), function_constant(GI_HAS_REUSE)]],
     device GiReuseSample *training [[buffer(27), function_constant(GI_HAS_REUSE)]],
     device const GiActorArgs &actors [[buffer(21)]], device const GiSolarSample *solarSamples [[buffer(24)]],
@@ -131,6 +131,7 @@ kernel void gi_pixel_trace(
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
             GI_HAS_REUSE ? reuse : nullptr, GI_HAS_REUSE ? training : nullptr};
+		sampler.nearPoints = nearPoints;
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;

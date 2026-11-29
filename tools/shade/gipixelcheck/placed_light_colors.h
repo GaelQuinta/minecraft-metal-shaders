@@ -40,9 +40,75 @@ static void checkLocalPointSelection(void) {
 	check(!giNominateLocalPoints(indices, sources, 1, side), "finite source keeps its area sampling density");
 }
 
+
+// A red point in the air voxel touching a neutral face competes with a blue point farther
+// away. The red channel has a deterministic reference at every receiver even at one spp.
+static void checkAdjacentPoint(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                               id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	const unsigned side = gp->info[0];
+	const int width = s->w, height = s->h;
+	p.settings = (simd_float4){0, 1, 0, 3};
+	p.sky = p.sun = (simd_float4){0};
+	p.control = (simd_uint4){1, 2, 1244, 1};
+	memset(cells, 0, side*side*side*sizeof(*cells));
+	for (unsigned y = 0; y < side; y++) for (unsigned x = 0; x < side; x++)
+		cells[giIndex(x, y, 6, side)].albedo[3] = 1;
+	cells[giIndex(10, 8, 7, side)].emission[0] = 1;
+	publish(g, cells, gp);
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "single adjacent red light");
+	float *red = pixels(enc, s->raw);
+	cells[giIndex(11, 9, 13, side)].emission[2] = 4;
+	for (int phase = 0; phase < 3; phase++) {
+		if (phase == 1) {
+			// Enough offscreen emitters to enable the directional-bin lookup.
+			for (int x = 3; x < 27; x += 3) cells[giIndex(x, 5, 4, side)].emission[1] = 1;
+		}
+		if (phase == 2) {
+			for (unsigned y = 0; y < side; y++) for (unsigned x = 0; x < side; x++)
+				cells[giIndex(x, y, 10, side)].albedo[3] = 1;
+		}
+		publish(g, cells, gp);
+		check((g->current.binCount != 0) == (phase != 0), "exercise both emitter distributions");
+		double maxRedError = 0, blue = 0, expectedBlue = 0;
+		unsigned count = 0;
+		for (int frame = 0; frame < 64; frame++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "trace adjacent and distant lights");
+			float *mixed = pixels(enc, s->raw);
+			for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
+				int rx = (x+.5f)*p.screen.x/width, ry = (y+.5f)*p.screen.y/height;
+				simd_float4 h = simd_mul(p.invViewProj, (simd_float4){(rx+.5f)/p.screen.x*2-1, (ry+.5f)/p.screen.y*2-1, z, 1});
+				simd_float3 receiver = h.xyz/h.w-p.grid.xyz;
+				if (receiver.x < 10 || receiver.x >= 11 || receiver.y < 8 || receiver.y >= 10) continue;
+				receiver.z += .003f;
+				size_t i = 4*(y*width+x);
+				maxRedError = fmax(maxRedError, fabs(mixed[i]-red[i]));
+				blue += mixed[i+2];
+				simd_float3 delta = (simd_float3){11.5f, 9.5f, 13.5f} - receiver;
+				double d = simd_length(delta);
+				if (phase != 2) expectedBlue += .8 * 4 * delta.z / (d*d*d);
+				count++;
+			}
+			free(mixed);
+		}
+		check(count > 0, "test camera covers the illuminated face");
+		printf("ADJACENT_POINT bins=%u shutter=%d samples=%u red_max_error=%.7f blue=%.7f expected_blue=%.7f\n",
+		       g->current.binCount, phase == 2, count, maxRedError, blue/count, expectedBlue/count);
+		check(maxRedError < .001 && fabs(blue-expectedBlue) < .0001*count + .035*expectedBlue,
+		      "steady nearby light and correct visible or occluded distant energy");
+	}
+	cells[giIndex(10, 8, 7, side)].emission[0] = 0;
+	publish(g, cells, gp);
+	p.control.z++;
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "trace edited light table");
+	check(readMean(enc, s->raw, 0, 0) == 0, "removing the adjacent emitter clears its red light");
+	free(red);
+}
+
 static void checkPlacedLightColors(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
                                    id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
 	checkLocalPointSelection();
+	checkAdjacentPoint(s,g,enc,scene,depth,p,cells,gp,z);
 	const simd_int3 positions[] = {{11,9,10},{7,10,11},{14,7,12},{12,12,11},{5,6,18},{19,11,16},
 	                               {13,16,17},{22,8,10},{12,12,22},{16,19,14},{4,17,15},{25,15,24}};
 	const simd_float3 power[] = {{2.2,.9,.28},{.35,.65,1.4},{2,.65,.25},{.5,.3,1.6},{.4,1.6,.6},{1.9,.6,.3},

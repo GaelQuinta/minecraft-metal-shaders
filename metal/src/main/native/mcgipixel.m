@@ -859,10 +859,11 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	uint32_t tileShift = giLightTileShift(g->params.info[0]);
 	simd_uint4 lightCounts = {g->lightCount, (p->settings.w > 1.5 || !g->areaLightCount) ? g->binCount : 0,
 	                          g->params.info[0] >> tileShift, tileShift | (g->directionalBins ? 256u : 0u) | (p->settings.w>2.5 ? 512u : 0u) |
-	                          (p->settings.w>2.5 && g->localPoints ? 1024u : 0u)};
+	                          (p->settings.w>2.5 && g->localPoints ? 1024u : 0u) | (g->nearPoints ? 2048u : 0u)};
 	[c setBytes:&lightCounts length:sizeof(lightCounts) atIndex:6];
 	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
 	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
+	[c setBuffer:g->nearPoints ?: g->lights offset:0 atIndex:28];
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
 	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];

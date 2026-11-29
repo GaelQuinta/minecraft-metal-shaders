@@ -263,6 +263,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 			float cdf=area?lights[mid].areaDistribution.x:lights[mid].distribution.x;
 			if(cdf<u)lo=mid+1;else hi=mid;
 		}
+		if (lo == excludedPoint) return {};
 		l=lights[lo];
 		selection=area?l.areaDistribution.y:l.distribution.y;
 	}
@@ -398,19 +399,52 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 	}
 	return giTransmission(origin, direction, distance, cells, side, absorbers);
 }
+// The immutable scene table nominates a nearby point. Integrating its visible
+// contribution separately removes rare flashes when a small emitter dominates
+// a face. Its index also excludes it from the ordinary light distribution.
+static uint giAdjacentPoint(float3 origin, float3 normal, uint side, thread const GiLightSampler &sampler,
+                            thread GiDirectSample &point) {
+	if (!(sampler.counts.w & 2048u)) return ~0u;
+	int3 cell = int3(floor(origin));
+	if (any(cell < 0) || any(cell >= int(side))) return ~0u;
+	uint3 voxel = uint3(cell);
+	uint bricks = side / 4;
+	uint page = sampler.nearPoints[giIndex(voxel >> 2, bricks)];
+	if (!page) return ~0u;
+	uint slot = bricks*bricks*bricks + 64*(page-1) + giIndex(voxel & 3u, 4u);
+	uint entry = sampler.nearPoints[slot];
+	if (!entry) return ~0u;
+	GiLight lamp = sampler.lights[entry-1];
+	float3 delta = lamp.position.xyz - origin;
+	float d2 = dot(delta, delta);
+	if (dot(normal, delta) <= 0 || d2 <= .004*.004) return ~0u;
+	float distance = sqrt(d2);
+	float3 direction = delta / distance;
+	point = {lamp.power.rgb * (dot(normal, direction) / max(d2, .25)), direction, distance, 0, 0x8000u};
+	return entry-1;
+}
 static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
                              thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0,
                              thread GiShadowEdit *edit = nullptr, thread float *powerChange = nullptr) {
 	const float3 luminance = float3(.2126, .7152, .0722);
+	float3 adjacentLight = 0;
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5) {
 		bool area = p.settings.w > 1.5;
 		GiDirectSample point = {};
 		GiPointRegion group = {};
-		uint excluded = sample.active && scatter.strength == 0 && cameraAreaPdf == 0
-		              ? giPrimaryPoint(origin, normal, sampler, sample, group, point) : ~0u;
+		uint excluded = ~0u;
+		if (sample.active && scatter.strength == 0 && cameraAreaPdf == 0) {
+			GiDirectSample adjacent = {};
+			excluded = giAdjacentPoint(origin, normal, uint(p.grid.w), sampler, adjacent);
+			if (excluded == ~0u)
+				excluded = giPrimaryPoint(origin, normal, sampler, sample, group, point);
+			else
+				adjacentLight = adjacent.value * giLightVisibility(origin, adjacent.direction, adjacent.distance, 0,
+					scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, adjacent.shadowBit, actorShadow, edit);
+		}
 		chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf,false,false,excluded,group);
 		if (sample.active && sampler.counts.x > 1 && excluded == ~0u && group.density == 0) {
 			// Each candidate estimates the full RGB incident light with its own MIS weight.
@@ -425,7 +459,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 				chosen.value *= .5*sum / (chooseSecond ? secondWeight : firstWeight);
 			}
 		}
-		if (excluded != ~0u || group.density>0) {
+		if (any(point.value > 0)) {
 			// A single nominee is disjoint from its complement. Group members
 			// instead share the balance denominator with the global sample.
 			// Both RGB estimates use one luminance-weighted visibility choice.
@@ -442,18 +476,15 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 	}
 	float selected = dot(chosen.value,luminance), total = selected;
 	if (!sampler.moving) {
-		if (selected<=0) return 0;
-		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
+		if (selected<=0) return adjacentLight;
+		return adjacentLight + chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
 	}
 	constant ShadeDynLights &moving = *sampler.moving;
 	float3 relative = origin + p.grid.xyz;
 	uint2 candidates = shadeDlMask(moving,relative);
-	// Up to two moving lights can be integrated exactly if there is no competing
-	// placed-light sample. Otherwise a luminance-weighted reservoir combines the
-	// placed-light estimate with every contributing dynamic light. Its reciprocal
-	// selection probability preserves both the static MIS estimator and point lights.
+	// Keep a single visibility sample for the remaining placed and moving sources.
 	bool exact = selected<=0 && popcount(candidates.x)+popcount(candidates.y)<=2;
-	float3 result = 0;
+	float3 result = adjacentLight;
 	for (uint word = 0; word < 2; word++) {
 		uint mask = candidates[word];
 		while (mask) {
@@ -488,6 +519,6 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 		}
 	}
 	if (exact || selected<=0) return result;
-	return chosen.value * (total/selected) *
+	return result + chosen.value * (total/selected) *
 		giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
 }

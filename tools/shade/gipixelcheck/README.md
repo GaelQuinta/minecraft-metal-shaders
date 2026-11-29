@@ -48,6 +48,6 @@ Set `GI_REMOTE_LIGHT_EDIT=1` when running the compiled `check` binary to exercis
 
 Use `GI_REMOTE_SHADOW_EDIT=1` to move an opaque or stained shutter across the path from a fixed lamp. The same edit outside the visibility segment must preserve the receiver’s history.
 
-Use `GI_PLACED_COLORS_ONLY=1` with the compiled `check` binary to compare twelve colored point lights against analytic RGB irradiance with and without an opaque partition. `GI_ORIENTED_ONLY=1` also exercises light-table reuse on a color edit, followed by invalidation on geometry and source-power edits.
+Use `GI_PLACED_COLORS_ONLY=1` with the compiled `check` binary to compare twelve colored point lights against analytic RGB irradiance with and without an opaque partition. The same check places a red light beside a wall, adds a distant blue source and checks both the adjacent face and the voxel above it at one sample per pixel. It exercises both scene distributions, closes a shutter on the blue source and removes the red source. `GI_ORIENTED_ONLY=1` also exercises light-table reuse on a color edit, followed by invalidation on geometry and source-power edits.
 
 Set `GI_SEPARATED_EDITS=1` on the `check` executable to publish opposite-side edits on consecutive frames. The fixture reads back motion and reactivity for a stationary point-lit receiver, exercises a real blocking shutter and a removed lamp, then checks that the previous surface’s soft response expires.

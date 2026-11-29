@@ -23,6 +23,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->lights release];
 	[s->lightBins release];
 	[s->lightReferences release];
+	[s->nearPoints release];
 	[s->portals release];
 	[s->mirrorLights release];
 	[s->instances release];
@@ -192,6 +193,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 }
 
 #include "mcgilightbins.h"
+#include "mcginearpoints.h"
 // Rebuilding the section store during a resource-pack reload can preserve the
 // pixel renderer. Published identities remain unique across both scene owners.
 static atomic_uint_fast64_t giPublicationSerial;
@@ -1106,8 +1108,12 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		}
 		if (relayNormals)
 			next.mirrorLights = giMirrorLightTable(d, n, mirrorRects, next.lights.contents, next.lightCount);
-		if (!giReuseLightBins(previous,&next,grid,previousSections,&s->pendingSections))
+		if (!giReuseLightBins(previous,&next,grid,previousSections,&s->pendingSections)) {
 			giBuildLightBins(d,&next,grid);
+			next.nearPoints = giNearPointMap(d,next.lights.contents,next.lightCount,n);
+		} else {
+			next.nearPoints = [previous->nearPoints retain];
+		}
 		giBuildPortals(d, &next, grid, selected, count);
 		job.label = @"GI publish cached sections";
 		id<MTLAccelerationStructureCommandEncoder> b = [job accelerationStructureCommandEncoder];
@@ -1120,7 +1126,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			if (selected[i]->wind)
 				s->triangles -= 2 * selected[i]->wind->paired;
 		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
-		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.portals.length + next.mirrorLights.length +
+		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.nearPoints.length + next.portals.length + next.mirrorLights.length +
 		           next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
@@ -1130,7 +1136,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 						c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
-		            s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
+		            s->current.lightBins.length + s->current.lightReferences.length + s->current.nearPoints.length + s->current.portals.length + s->current.mirrorLights.length +
 		            s->current.instances.length + s->current.scene.size;
 		[job commit];
 		[descriptors release];
@@ -1190,9 +1196,9 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	                    .lights = [s->current.lights retain], .lightCount = s->current.lightCount,
 	                    .lightBins = [s->current.lightBins retain], .lightReferences = [s->current.lightReferences retain],
 	                    .binCount = s->current.binCount, .directionalBins = s->current.directionalBins,
-	                    .localPoints = s->current.localPoints};
+	                    .localPoints = s->current.localPoints, .nearPoints = [s->current.nearPoints retain]};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
-	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
+	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.nearPoints.length + s->current.portals.length + s->current.mirrorLights.length +
 	                  s->current.instances.length + s->current.scene.size;
 	atomic_store(&s->preparing, 1);
 	dispatch_async(s->prepareQueue, ^{
@@ -1207,12 +1213,13 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 		  }
 		  work->bytes += oldBytes;
 		  if (previous.lightBins && work->pending.lightBins == previous.lightBins)
-			  work->bytes -= previous.lights.length + previous.lightBins.length + previous.lightReferences.length;
+			  work->bytes -= previous.lights.length + previous.lightBins.length + previous.lightReferences.length + previous.nearPoints.length;
 		  work->prepareMs = (CFAbsoluteTimeGetCurrent() - start) * 1000;
 		  [previous.cells release];
 		  [previous.lights release];
 		  [previous.lightBins release];
 		  [previous.lightReferences release];
+		  [previous.nearPoints release];
 		  for (int i = 0; i < count; i++)
 			  giChunkFree(selected[i]);
 		  free(selected);

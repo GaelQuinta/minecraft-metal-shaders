@@ -348,7 +348,9 @@ public final class DynLights {
 				float flick = s.fire && flickers ? flicker(s.seed) : 1f;
 				float k = s.cur * flick;
 				int at = LIGHTS_OFFSET + i * LIGHT_BYTES;
-				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * k, s.g * k, s.b * k) : 0f);
+				// Keep the bounded flame oscillation in the emitted radiance. Only a change in
+				// the underlying source or its position should shorten all indirect-light history.
+				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur) : 0f);
 				b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
