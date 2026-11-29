@@ -75,6 +75,7 @@ typedef struct {
 	uint64_t serial;
 	GiChanges changes;
 	GiAbsorbers absorbers;
+	simd_uint4 relayedSun; // packed mirror bounds, outward normal mask, any exposed conductor
 } GiScene;
 typedef struct GiState {
 	Ctx *ctx;
@@ -86,6 +87,9 @@ typedef struct GiState {
 	struct GiChunk *chunks;
 	uint64_t chunkBuilds, chunkReuses;
 	id<MTLBuffer> details, texels;
+	NSData *conductorMaterials;
+	bool conductorMaterialsReady;
+	uint64_t materialRevision;
 	dispatch_queue_t prepareQueue;
 	atomic_int preparing;
 	struct GiState *prepared;
@@ -105,6 +109,7 @@ typedef struct {
 	simd_float4 moverBounds[32 * 3]; // TaaMovers ABI: lower, upper, render-position delta
 	simd_float4 moving; // current torch RGB and whether the live dynamic-light buffer has emitters
 	simd_float4 environment; // sun axis xz, valid cloud dome, directional sky requested
+	simd_float4 conductor;	 // x: authored conductor BSDF weight
 } GiPixelParams;
 _Static_assert(offsetof(GiPixelParams, movers) == 368, "GI entity motion ABI");
-_Static_assert(sizeof(GiPixelParams) == 1952, "GI pixel ABI");
+_Static_assert(sizeof(GiPixelParams) == 1968, "GI pixel ABI");

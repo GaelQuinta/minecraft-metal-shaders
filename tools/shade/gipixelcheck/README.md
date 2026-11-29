@@ -23,3 +23,5 @@ GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_DIVISOR=2 tools/shade/gipixelch
 ```
 
 Those timings cover tracing, guide generation, denoising, and composition in the synthetic room. Use matched in-game runs to measure gameplay frame times. Set `GI_IMAGE_PREFIX=/path/to/prefix` in a correctness run to save raw, denoised, and reference views.
+
+The conductor fixtures compare the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. A black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.

@@ -16,7 +16,7 @@ typedef struct {
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
-enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5 };
+enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5, GI_RAY_CONDUCTORS = 1u << 6 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
@@ -174,7 +174,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 5};
+	const unsigned indices[] = {0, 1, 5, 6};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -495,6 +495,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	traceParams.conductor.yzw = __builtin_convertvector(g->relayedSun.xyz, simd_float3);
 	id<MTLBuffer> moving = p->moving.w > 0 ? mc_dl_frame_buffer() : nil;
 	if (!moving) traceParams.moving.w = 0;
 	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
@@ -509,6 +510,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
+	if (p->conductor.x>0 && g->relayedSun.w) flags |= GI_RAY_CONDUCTORS;
 	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
 	GiRayPipeline *diffuse = connected ? giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_DISTANT) : NULL;
 	connected = diffuse != NULL;
@@ -523,6 +525,11 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	if (s->connectedLast != connected) s->reset = 1;
 	s->connectedLast = connected;
+	if (!diffuse && (flags & GI_RAY_CONDUCTORS)) {
+		flags &= ~GI_RAY_CONDUCTORS;
+		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
+		if (!diffuse && guide) diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
+	}
 	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;
@@ -560,6 +567,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
 		GiRayPipeline *mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags);
+		if (!mirror && (flags & GI_RAY_CONDUCTORS)) mirror=giRayVariant(s,GI_MIRROR_KERNEL,flags & ~GI_RAY_CONDUCTORS);
 		if (!mirror) {
 			mirror = giRayVariant(s, GI_MIRROR_KERNEL, 0);
 			[c setAccelerationStructure:g->scene atBufferIndex:0];

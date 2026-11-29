@@ -14,6 +14,8 @@ build check
 if [ -z "${GI_TIMING_ONLY:-}" ]; then
     build exterior
     "$OUT/exterior" "$ROOT/metal/src/main/resources/mcopt/shade"
+    build conductor
+    "$OUT/conductor" "$ROOT/metal/src/main/resources/mcopt/shade"
     build geometry
     "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
     build entities

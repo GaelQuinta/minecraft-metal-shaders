@@ -351,6 +351,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "fractional.h"
 #include "connected.h"
 #include "end.h"
+#include "relay.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -386,7 +387,7 @@ int main(int argc, char **argv) {
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
 		enc.ctx = &ctx;
-		if (!getenv("GI_TIMING_ONLY") && !getenv("GI_PORTAL_ONLY")) {
+		if (!getenv("GI_TIMING_ONLY") && !getenv("GI_PORTAL_ONLY") && !getenv("GI_CONDUCTOR_ONLY")) {
 			fractionalPathCounts(&ctx,source);
 			checkTransmission(&enc, source, 32);
 			checkTransmission(&enc, source, 96);
@@ -443,6 +444,11 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_BAFFLE_ONLY")) {
 			checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
+		if (getenv("GI_CONDUCTOR_ONLY")) {
+			checkSpecularRelay(s, g, &enc, scene, depth, p, cells, &gp, z);
+			checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_PORTAL_ONLY")) {
@@ -694,10 +700,12 @@ int main(int argc, char **argv) {
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		directionalSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
 		endSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
+		checkSpecularRelay(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
+		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);

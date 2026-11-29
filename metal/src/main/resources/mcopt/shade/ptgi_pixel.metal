@@ -29,15 +29,23 @@ bool gi_cutout(float2 bary [[barycentric_coord]], device const GiCutout *data [[
 	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
 	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
 }
-static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local,
-                                 device const GiDetail *details, device const uint *texels) {
+static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local, device const GiDetail *details,
+								 device const uint *texels, thread uint *conductor = nullptr) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = cell.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
 	if (face.w < 2)
 		return giMaterial(cell, normal);
 	GiDetail m = details[uint(face.w) - 2];
 	float4 p = float4(local, 1);
-	uint packed = giTexel(float2(dot(m.u, p), dot(m.v, p)), m.texture.x, m.texture.y, m.texture.z, texels);
+	float2 uv = float2(dot(m.u, p), dot(m.v, p));
+	uint2 xy = min(uint2(saturate(uv) * float2(m.texture.yz)), m.texture.yz - 1);
+	uint i = xy.x + xy.y * m.texture.y;
+	uint packed = texels[m.texture.x + i];
+	if (conductor && m.mean.w >= 1) {
+		uint offset = texels[uint(m.mean.w)]; // second header word, offset is 1-based
+		if (offset)
+			*conductor = (texels[offset - 1 + i / 2] >> (16 * (i & 1))) & 65535;
+	}
 	float3 srgb = float3((packed >> 16) & 255u, (packed >> 8) & 255u, packed & 255u) / 255.0;
 	float3 linear = select(srgb / 12.92, pow((srgb + .055) / 1.055, float3(2.4)), srgb > .04045);
 	// Face RGB already includes the biome tint. Divide out only the untinted average.
@@ -80,6 +88,7 @@ struct GiPixelParams {
 	float4 moverBounds[32 * 3];
 	float4 moving;
 	float4 environment;
+	float4 conductor;
 };
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
@@ -122,6 +131,7 @@ static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
 constant bool GI_HAS_APERTURES [[function_constant(0)]];
 constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
 constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
+constant bool GI_HAS_CONDUCTORS [[function_constant(6)]];
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.
@@ -178,6 +188,35 @@ static float giContinuationPdf(float3 p, float3 n, float3 d, GiPortalGuide guide
 			pdf = t * t / (guide.span.x * guide.span.y * abs(d[axis]));
 	}
 	return mix(cosine, pdf, guide.mix);
+}
+struct GiScatter {
+	float3 albedo, view;
+	float strength, alpha; // alpha==0 is a delta reflection
+};
+static GiScatter giMaterialScatter(float3 albedo, float3 view, uint conductor, float strength) {
+	GiScatter scatter = {};
+	if (!GI_HAS_CONDUCTORS || !conductor || strength <= 0)
+		return scatter;
+	uint coverage = conductor >> 8, smoothness = conductor & 255u;
+	scatter.albedo = albedo;
+	scatter.view = view;
+	scatter.strength = strength * (coverage == 255u ? 1.0 : float(coverage) / 255.0);
+	// Keep the singular lobe exact under Metal fast reciprocal math.
+	float perceptual = float(255u - smoothness) / 255.0;
+	scatter.alpha = smoothness == 255u ? 0 : max(.004, perceptual * perceptual);
+	return scatter;
+}
+// At ordinary diffuse vertices the caller has already multiplied albedo into throughput.
+static float3 giScatterResponse(float3 p, float3 n, float3 wi, GiPortalGuide guide, GiScatter scatter,
+								thread float &pdf) {
+	pdf = giContinuationPdf(p, n, wi, guide);
+	if (!GI_HAS_CONDUCTORS || scatter.strength <= 0)
+		return 1;
+	float specPdf = 0;
+	float3 spec = scatter.alpha > 0 ? giConductorResponse(n, scatter.view, wi, scatter.albedo, scatter.alpha, specPdf)
+									: float3(0);
+	pdf = mix(pdf, specPdf, scatter.strength);
+	return mix(scatter.albedo, spec, scatter.strength);
 }
 static float3 giGuidedDirection(float3 p, float3 normal, float2 sample, GiPortalGuide guide, thread float &pdf,
                                 thread float &weight) {
@@ -337,7 +376,7 @@ struct GiDirectSample {
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
-                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells) {
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter) {
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
@@ -416,19 +455,20 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	float cosine = max(dot(n, direction), 0.0);
 	if (cosine <= 0)
 		return {};
-	float pdf = 0, weight = 1;
+	float pdf = 0, weight = 1, continuationPdf;
+	float3 response=giScatterResponse(p,n,direction,guide,scatter,continuationPdf);
 	if (surface) {
 		float cosLight = dot(normal, -direction);
 		if (cosLight <= 0)
 			return {};
 		pdf = selection * pointDensity * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
-		weight = giMis(pdf, giContinuationPdf(p, n, direction, guide));
+		weight = giMis(pdf, continuationPdf);
 #endif
 	}
 	float3 emitted = surface ? giEmitterPower(l,pos,normal,cells,sampler) : l.power.rgb;
 	float scale = surface ? GI_SURFACE_POWER*cosine*weight/max(pdf,1e-20) : cosine/(max(d2,.25)*max(selection,1e-12));
-	return {emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u};
+	return {response*emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u};
 }
 static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
@@ -454,10 +494,10 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
-                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr) {
+                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}) {
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5)
-		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells);
+		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells,scatter);
 	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return 0;
@@ -487,7 +527,9 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			float3 direction = offset / distance;
 			float cosine = max(dot(normal, direction), 0.0);
 			float level = saturate((reach - max(distance, lamp.shape.x)) / 15.0);
-			float3 value = lamp.color.rgb * p.moving.rgb * (moving.params.y * shadeDlCurve(level) * cosine * saturate(cutoff - distance));
+			float unused;
+			float3 response=giScatterResponse(origin,normal,direction,guide,scatter,unused);
+			float3 value = response * lamp.color.rgb * p.moving.rgb * (moving.params.y * shadeDlCurve(level) * cosine * saturate(cutoff - distance));
 			float weight = dot(value, float3(.2126, .7152, .0722));
 			if (weight <= 0) continue;
 			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
@@ -591,6 +633,105 @@ static float giBoundarySky(GiOuterScene outer, float3 origin, float3 direction, 
 	return giFarKnownSky(origin+outer.localToFar,direction,outer.side,
 	                     reinterpret_cast<device const GiFarCell *>(outer.data)) ? 1.0 : 0.0;
 }
+static float3 giRelayBoundsPoint(float packed) {
+	uint v = uint(packed);
+	return float3(v & 127u, (v >> 7) & 127u, (v >> 14) & 127u);
+}
+static bool giHitsRelayBounds(float3 origin, float3 d, float3 lo, float3 hi) {
+	bool3 parallel = abs(d) < 1e-7;
+	if (any(parallel & ((origin < lo) | (origin > hi))))
+		return false;
+	float3 inverse = 1.0 / select(d, float3(1), parallel);
+	float3 a = (lo - origin) * inverse, b = (hi - origin) * inverse;
+	float3 enter = select(min(a, b), float3(-INFINITY), parallel);
+	float3 exit = select(max(a, b), float3(INFINITY), parallel);
+	return min(exit.x, min(exit.y, exit.z)) >= max(0.0, max(enter.x, max(enter.y, enter.z)));
+}
+// A delta sun and an ideal mirror have zero probability under ordinary diffuse
+// continuation. A cardinal mirror has at most three possible connections. Sample
+// one surviving direction, test the actual mirror texel and trace the second
+// segment to the sun. There is no competing finite-area technique for this path.
+template <typename Exterior = GiLocalScene>
+static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceleration scene, device const ushort *faces,
+						   GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
+						   device const GiGeometry *geometry, thread uint &rng, constant GiAbsorbers &absorbers,
+						   intersection_function_table<triangle_data, instancing> alpha, Exterior outer = {}) {
+	if (!GI_HAS_CONDUCTORS || p.conductor.x <= 0 || p.conductor.w == 0 || !any(p.sun.rgb > 0) ||
+		(scatter.strength >= 1 && scatter.alpha == 0))
+		return 0;
+	float3 sun = p.lightDir.xyz, lo = giRelayBoundsPoint(p.conductor.y), hi = giRelayBoundsPoint(p.conductor.z),
+		   weights = 0;
+	uint mask = uint(p.conductor.w);
+	for (uint k = 0; k < 3; k++) {
+		uint bit = 1u << (2 * k + (sun[k] > 0));
+		if ((mask & bit) == 0 || abs(sun[k]) < 1e-5)
+			continue;
+		float3 d = sun;
+		d[k] = -d[k];
+		float cosine = dot(n, d);
+		if (cosine > 0 && giHitsRelayBounds(origin, d, lo, hi))
+			weights[k] = cosine;
+	}
+	float sum = weights.x + weights.y + weights.z;
+	if (sum <= 0)
+		return 0;
+	float sample = giRandom(rng) * sum;
+	uint axis = sample < weights.x ? 0u : (sample < weights.x + weights.y ? 1u : 2u);
+	float3 d = sun;
+	d[axis] = -d[axis];
+	float maxDist = giPathLength(outer, p.grid.w);
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	auto hit = trace.intersect(ray(origin, d, .001, maxDist), scene, alpha);
+	if (hit.type == intersection_type::none || (GI_HAS_ACTORS && sampler.actors->info.y && hit.instance_id == sampler.actors->info.x))
+		return 0;
+	float3 normal;
+	uint side = uint(p.grid.w);
+	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal);
+	float3 materialNormal = normal;
+	if (cells[cell].albedo.w == 3 && dot(normal, -d) <= 0)
+		normal = -normal;
+	if (normal[axis] * sun[axis] <= 0)
+		return 0;
+	float3 world = origin + d * hit.distance;
+	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
+	uint map = 0;
+	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, world - block, sampler.details, sampler.texels, &map);
+	if ((map & 255u) != 255u || (map >> 8) == 0)
+		return 0;
+	float3 toSky = world + normal * .002;
+	trace.accept_any_intersection(true);
+	if (trace.intersect(ray(toSky, sun, .001, maxDist), scene, alpha).type != intersection_type::none ||
+	    giOuterHit(outer,toSky,sun,side,maxDist).distance > 0)
+		return 0;
+	float visibility = giExteriorVisibility(toSky, sun, cells, side);
+	float3 transmittance = giTransmission(origin, d, hit.distance, cells, side, absorbers) *
+						   giTransmission(toSky, sun, maxDist, cells, side, absorbers);
+	float unused;
+	float3 response =
+		scatter.strength > 0 ? giScatterResponse(origin, n, d, GiPortalGuide{}, scatter, unused) : float3(1);
+	return response * p.sun.rgb * giConductorFresnel(f0, abs(sun[axis])) * transmittance *
+		   (sum * visibility * p.conductor.x * float(map >> 8) / 255.0);
+}
+// Return the product of BRDF and cosine divided by the selected mixture PDF.
+static float3 giSampleScatter(float3 origin, float3 n, GiPortalGuide aperture, GiScatter scatter, float2 uv,
+							  thread uint &rng, thread float3 &direction, thread float &pdf) {
+	float weight;
+	if (!GI_HAS_CONDUCTORS || scatter.strength <= 0) {
+		direction = giGuidedDirection(origin, n, uv, aperture, pdf, weight);
+		return weight;
+	}
+	bool specular = scatter.strength >= 1 || giRandom(rng) < scatter.strength;
+	if (specular && scatter.alpha == 0) {
+		direction = reflect(-scatter.view, n);
+		pdf = -1; // A singular event has no competing finite-area density.
+		return giConductorFresnel(scatter.albedo, dot(n, scatter.view));
+	}
+	direction = specular ? giConductorSample(n, scatter.view, scatter.alpha, uv)
+						 : giGuidedDirection(origin, n, uv, aperture, pdf, weight);
+	float3 response = giScatterResponse(origin, n, direction, aperture, scatter, pdf);
+	return pdf > 0 ? response * (max(dot(n, direction), 0.0) / (GI_PI * pdf)) : float3(0);
+}
 template <typename Exterior>
 static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
                               GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
@@ -644,6 +785,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		}
 		float3 hitPosition = origin + direction * hit.distance;
 		float3 normal, albedo;
+		uint conductor=0;
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
 			float3 materialNormal;
@@ -657,11 +799,12 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				result += throughput * giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
-			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels);
+			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels, GI_HAS_CONDUCTORS ? &conductor : nullptr);
 		}
 		if (bounce == bounces) break;
 		origin = hitPosition + normal * .002;
-		throughput *= albedo;
+		GiScatter scatter=giMaterialScatter(albedo,-direction,conductor,p.conductor.x);
+		if (!GI_HAS_CONDUCTORS || scatter.strength<=0) throughput*=albedo;
 		float energy = max(throughput.x, max(throughput.y, throughput.z));
 		if (energy <= 0)
 			break;
@@ -672,22 +815,32 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
 		}
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
-		if (cosine > 0 && any(p.sun.rgb>0) &&
-		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type == intersection_type::none &&
-		    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
-			result += throughput * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
+		if (cosine > 0 && any(p.sun.rgb > 0) &&
+			shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
+				intersection_type::none && giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
+			float sunPdf;
+			float3 response = giScatterResponse(origin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, sunPdf);
+			result += throughput * response *
+					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
+					  cosine * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) * p.settings.x;
+		}
+		if (GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces)
+			result += throughput *
+					  giRelayedSun(origin, normal, scatter, scene, faces, cells, sampler, p, geometry, rng, absorbers,
+								   alpha, outer) *
+					  p.settings.x;
 		if (p.settings.w > .5 || sampler.moving)
-			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha) * p.settings.x;
+			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter) * p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
 				break;
 			throughput /= survive;
 		}
-		float u = giRandom(rng), v = giRandom(rng), weight;
-		direction = giGuidedDirection(origin, normal, float2(u, v), aperture, bsdfPdf, weight);
+		float u = giRandom(rng), v = giRandom(rng);
+		float3 weight = giSampleScatter(origin, normal, aperture, scatter, float2(u, v), rng, direction, bsdfPdf);
 		throughput *= weight;
-		if (weight <= 0)
+		if (!any(weight > 0))
 			break;
 	}
 	return result;
@@ -791,6 +944,14 @@ kernel void gi_pixel_trace(
 		if (GI_HAS_APERTURES && p.sun.w > 0 && any(p.sky.rgb > 0))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		for (uint i = 0; i < samples; i++) {
+			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
+				if (GI_HAS_REMOTE) {
+					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
+					light += giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
+				} else {
+					light += giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
+				}
+			}
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow);
 			float pdf, weight;

@@ -32,6 +32,9 @@ public final class ShadePbr {
 	private static Atlas pending, current;
 	private static long normal, specular;
 	private static final Map<Identifier, byte[]> emissionMasks = new HashMap<>();
+	private static final Map<Identifier, short[]> conductorMaps = new HashMap<>();
+	static short[] conductorMap(Identifier sprite) { return conductorMaps.get(sprite); }
+	static boolean hasConductors() { return !conductorMaps.isEmpty(); }
 	private static int materialRevision;
 	static byte[] emissionMask(Identifier sprite) { return emissionMasks.get(sprite); }
 	static int materialRevision() { return materialRevision; }
@@ -100,6 +103,7 @@ public final class ShadePbr {
 	// Preserve the decoded emission channel for world-space light transport. Most sprites
 	// have no emissive texels, so they cost nothing after uploading their raster atlas.
 	private static void retainEmitterMask(Material material) {
+		retainConductors(material);
 		boolean emissive = false;
 		for (int pixel : material.pixels) if ((pixel >>> 24) != 0) { emissive = true; break; }
 		if (!emissive) return;
@@ -117,7 +121,39 @@ public final class ShadePbr {
 		}
 		emissionMasks.put(sprite.name, mask);
 	}
+	// labPBR G >= 230 identifies a conductor. Preserve both its coverage and
+	// its smoothness when the transport texture downsamples a large pack.
+	private static void retainConductors(Material material) {
+		boolean present = false;
+		for (int pixel : material.pixels) if (((pixel >>> 8) & 255) >= 230) { present = true; break; }
+		if (!present) return;
+		Sprite s = material.sprite;
+		int w = Math.min(s.w, 64), h = Math.min(s.h, 64);
+		short[] record = new short[w*h];
+		for (int y=0; y<h; y++) for (int x=0; x<w; x++) {
+			int smooth=0, metal=0, count=0;
+			boolean perfectlySmooth=true;
+			for (int sy=y*s.h/h; sy<(y+1)*s.h/h; sy++) {
+				for (int sx=x*s.w/w; sx<(x+1)*s.w/w; sx++) {
+					int pixel = material.pixels[sy*s.w+sx];
+					if (((pixel >>> 8)&255) >= 230) {
+						int value=pixel&255;
+						smooth+=value;
+						perfectlySmooth &= value==255;
+						metal++;
+					}
+					count++;
+				}
+			}
+			if (metal > 0) {
+				int average=perfectlySmooth ? 255 : Math.min(254,(smooth+metal/2)/metal);
+				record[y*w+x]=(short)(((255*metal+count/2)/count << 8) | average);
+			}
+		}
+		conductorMaps.put(s.name, record);
+	}
 	private static void clear() {
+		conductorMaps.clear();
 		emissionMasks.clear();
 		materialRevision++;
 		ShadeRender.resource(7, 0); ShadeRender.resource(8, 0);

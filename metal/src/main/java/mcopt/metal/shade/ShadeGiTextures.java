@@ -12,7 +12,7 @@ import org.lwjgl.system.MemoryUtil;
 final class ShadeGiTextures {
 	static final int LIMIT = 16384, PIXELS = 4194304, STRIDE = 64;
 	static final int FACE_METADATA_WORDS = 2;
-	private record Texture(int offset, int width, int height, int mask, int distribution, float[] emission) {}
+	private record Texture(int offset, int width, int height, int mask, int distribution, int conductor, float[] emission) {}
 	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
 	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
 	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
@@ -120,11 +120,12 @@ final class ShadeGiTextures {
 		for (int dim = 0; dim < 2; dim++)
 			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
 		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : 0);
-		if (t.distribution != 0 && coversWholeSprite(mapping, q.direction().getAxis().ordinal()) && used+FACE_METADATA_WORDS <= PIXELS) {
+		int distribution = t.distribution != 0 && coversWholeSprite(mapping, q.direction().getAxis().ordinal()) ? t.distribution : 0;
+		if ((distribution != 0 || t.conductor != 0) && used+FACE_METADATA_WORDS <= PIXELS) {
 			// Optional per-face metadata. Each uint offset is 1-based, zero indicates absence.
 			materials.putFloat(off + 44, used+1);
-			pixels.putInt(4*used++, t.distribution);
-			pixels.putInt(4*used++, 0); // conductor map
+			pixels.putInt(4*used++, distribution);
+			pixels.putInt(4*used++, t.conductor);
 		}
 		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, t.mask);
 		int id = (count++) + 2;
@@ -143,19 +144,20 @@ final class ShadeGiTextures {
 		int srcW = contents.width(), srcH = contents.height(), w = Math.min(64, srcW), h = Math.min(64, srcH);
 		if (used + w * h > PIXELS) {
 			limit();
-			return new Texture(0, 0, 0, 0, 0, null);
+			return new Texture(0, 0, 0, 0, 0, 0, null);
 		}
 		if (pixels == null)
 			pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
 		int start = used;
 		for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
+		int conductor = appendConductors(ShadePbr.conductorMap(contents.name()),w*h);
 		byte[] mask = ShadePbr.emissionMask(contents.name());
-		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, null);
+		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, conductor, null);
 		int words = (mask.length + 3)/4;
 		if (used + words > PIXELS) {
 			limit();
-			return new Texture(start, w, h, 0, 0, null);
+			return new Texture(start, w, h, 0, 0, conductor, null);
 		}
 		int firstWord = used;
 		for (int first = 0; first < mask.length; first += 4) {
@@ -163,7 +165,7 @@ final class ShadeGiTextures {
 			for (int b = 0; b < Math.min(4, mask.length-first); b++) word |= (mask[first+b] & 255) << (8*b);
 			pixels.putInt(4*used++, word);
 		}
-		return new Texture(start, w, h, firstWord+1, emissionDistribution(start, w, h, mask), meanEmission(sprite));
+		return new Texture(start, w, h, firstWord+1, emissionDistribution(start, w, h, mask), conductor, meanEmission(sprite));
 	}
 	static float[] meanEmission(TextureAtlasSprite sprite) {
 		var contents = sprite.contents();
@@ -229,5 +231,16 @@ final class ShadeGiTextures {
 		return offset+1;
 	}
 
+	private static int appendConductors(short[] map, int size) {
+		if (map == null || map.length != size) return 0;
+		if (used+(size+1)/2 > PIXELS) { limit(); return 0; }
+		int offset = used+1;
+		for (int i=0; i<size; i+=2) {
+			int word=map[i]&65535;
+			if (i+1<size) word |= (map[i+1]&65535)<<16;
+			pixels.putInt(4*used++,word);
+		}
+		return offset;
+	}
 	private ShadeGiTextures() {}
 }

@@ -79,7 +79,7 @@ public final class ShadePixelGi {
 		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_conductor.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
@@ -102,6 +102,8 @@ public final class ShadePixelGi {
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
 
+	private static float previousConductor;
+
 	static void resolve(ShadePost.Context c, boolean opaque) {
 		if (!active || c.depth() == 0) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -116,18 +118,19 @@ public final class ShadePixelGi {
 			boolean end = frame.dimension == ShadeFrame.DIM_END;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
+			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
-				|| side != previousSide;
+				|| side != previousSide || conductor != previousConductor;
 			if (reset) reprojection.set(frame.viewProj);
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
 
 			// GiPixelParams in mcgi.h. Matrices are camera relative, and radiance is in linear scene space.
-			ByteBuffer p = stack.calloc(1952).order(ByteOrder.LITTLE_ENDIAN);
+			ByteBuffer p = stack.calloc(1968).order(ByteOrder.LITTLE_ENDIAN);
 			var taa = mcopt.metal.shade.taa.ShadeTaa.current();
 			p.putInt(380, entityReceivers ? 1 : 0);
 			if (entityReceivers && taa != null && Live.b("mcopt.shade.ptgi.entityMotion", true)) taa.writeEntityMotion(MemoryUtil.memAddress(p) + 368, 32);
@@ -150,6 +153,7 @@ public final class ShadePixelGi {
 				float[] color = frame.torchLight();
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
+			p.putFloat(1952, conductor);
 			p.putFloat(300, portals && daylight ? 2 : 0);
 			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
@@ -172,6 +176,7 @@ public final class ShadePixelGi {
 			previous.set(frame.viewProj);
 			prevX = frame.cameraX; prevY = frame.cameraY; prevZ = frame.cameraZ;
 			previousSide = side;
+			previousConductor = conductor;
 			lastFrame = now; lastOptions = options; history = true;
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}

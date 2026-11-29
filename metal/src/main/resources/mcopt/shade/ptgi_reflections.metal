@@ -57,6 +57,7 @@ kernel void gi_pixel_mirror(
 	}
 	float3 hitPosition = origin + hit.distance*direction;
 	float3 normal, albedo, radiance = 0;
+	uint conductor=0;
 	uint3 block = uint3(clamp(int3(floor(hitPosition)),int3(0),int3(n-1)));
 	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
 		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors};
@@ -70,20 +71,27 @@ kernel void gi_pixel_mirror(
 		}
 		normal = dot(faceNormal,-direction) <= 0 ? -faceNormal : faceNormal;
 		block = uint3(index % n,(index/n) % n,index/(n*n));
-		albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels);
+		albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr);
 		radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	}
+	GiScatter scatter=giMaterialScatter(albedo,-direction,conductor,p.conductor.x);
+	float3 base=scatter.strength>0 ? float3(1) : albedo;
 	float3 sampleOrigin = hitPosition + .003*normal;
 	float cosine = max(0.0,dot(normal,p.lightDir.xyz));
 	if (cosine > 0 && any(p.sun.rgb > 0)) {
 		GiIntersector shadow;
 		shadow.assume_geometry_type(geometry_type::triangle);
 		shadow.accept_any_intersection(true);
-		if (shadow.intersect(ray(sampleOrigin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none)
-			radiance += albedo * p.sun.rgb * cosine * giExteriorVisibility(sampleOrigin,p.lightDir.xyz,cells,n)
-			          * giTransmission(sampleOrigin,p.lightDir.xyz,path.max_distance,cells,n,absorbers);
+		if (shadow.intersect(ray(sampleOrigin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
+			intersection_type::none) {
+			float unused;
+			float3 response = giScatterResponse(sampleOrigin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, unused);
+			radiance += base * response * p.sun.rgb * cosine *
+						giExteriorVisibility(sampleOrigin, p.lightDir.xyz, cells, n) *
+						giTransmission(sampleOrigin, p.lightDir.xyz, path.max_distance, cells, n, absorbers);
+		}
 	}
-	if (any(albedo > 0)) {
+	if (any(base > 0)) {
 		// Stable world-space samples stop a static reflection from sparkling when the camera
 		// turns or the rolling scene moves by one section. Reflected emissive detail stays sharp.
 		uint3 world = uint3(worldOrigin.xyz) + block;
@@ -94,12 +102,20 @@ kernel void gi_pixel_mirror(
 		float3 diffuse = 0;
 		for (uint i=0;i<samples;i++) {
 			if (p.settings.w > .5 || sampler.moving)
-				diffuse += giDirectLights(sampleOrigin,normal,scene,cells,sampler,p,GiPortalGuide{},rng,absorbers,alpha);
-			float3 d = giCosineSample(normal,giPrimarySample(seed,i));
-			diffuse += giPixelIncoming(sampleOrigin,d,scene,faces,cells,sampler,p,geometry,max(dot(normal,d),0.0)/GI_PI,
-			                           rng,absorbers,alpha,details,texels,GiLocalScene{});
+				diffuse += giDirectLights(sampleOrigin,normal,scene,cells,sampler,p,GiPortalGuide{},rng,absorbers,alpha,nullptr,nullptr,scatter);
+			if (GI_HAS_CONDUCTORS && p.conductor.w > 0)
+				diffuse += giRelayedSun(sampleOrigin, normal, scatter, scene, faces, cells, sampler, p, geometry, rng,
+										absorbers, alpha) *
+						   p.settings.x;
+			float3 d;
+			float pdf;
+			float3 weight =
+				giSampleScatter(sampleOrigin, normal, GiPortalGuide{}, scatter, giPrimarySample(seed, i), rng, d, pdf);
+			if (any(weight > 0))
+				diffuse += weight * giPixelIncoming(sampleOrigin, d, scene, faces, cells, sampler, p, geometry, pdf,
+													rng, absorbers, alpha, details, texels, GiLocalScene{});
 		}
-		radiance += albedo * diffuse / float(samples);
+		radiance += base * diffuse / float(samples);
 	}
 	float3 reflected = radiance * giTransmission(origin,direction,hit.distance,cells,n,absorbers) * float3(receiver.rgb) * gpu[44];
 	// The diffuse pass has finished. Preserve the packed mirror guide while making the

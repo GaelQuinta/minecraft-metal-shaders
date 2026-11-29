@@ -325,6 +325,7 @@ void mc_gi_free(GiState *s) {
 	[s->job release];
 	[s->details release];
 	[s->texels release];
+	[s->conductorMaterials release];
 	free(s);
 }
 
@@ -350,6 +351,10 @@ int mc_gi_details(GiState *s, const GiDetail *details, int count, const uint32_t
 	[s->texels release];
 	s->details = d;
 	s->texels = t;
+	[s->conductorMaterials release];
+	s->conductorMaterials = nil;
+	s->conductorMaterialsReady = false;
+	s->materialRevision++;
 	return 1;
 }
 
@@ -366,6 +371,12 @@ typedef struct GiChunk {
 	bool hasSky, hasDimAir;
 	id<MTLAccelerationStructure> scene;
 	id<MTLCommandBuffer> job;
+	// Written only by the serial scene assembly worker. Geometry and atlas
+	// references remain immutable while submitted ray traces are in flight.
+	uint64_t conductorRevision;
+	simd_int3 conductorMin, conductorMax;
+	unsigned conductorNormals;
+	bool hasConductor;
 	struct GiChunk *next;
 } GiChunk;
 #include "mcgiportals.h"
@@ -656,6 +667,7 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 }
 // Assemble only metadata and immutable shading buffers. Unchanged section acceleration
 // structures are reused, including after the camera crosses a section boundary.
+#include "mcgiconductors.h"
 static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count) {
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
@@ -673,6 +685,14 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.params = *params;
 		next.leaves = [leaves copy];
 		next.details = [s->details retain];
+		if (!s->conductorMaterialsReady) {
+			s->conductorMaterials = [giConductorMaterials(s->details, s->texels) retain];
+			s->conductorMaterialsReady = true;
+		}
+		NSData *relayMaterials = s->conductorMaterials;
+		bool hasConductor = false;
+		simd_int3 relayLow = {127, 127, 127}, relayHigh = {0};
+		unsigned relayNormals = 0;
 		next.texels = [s->texels retain];
 		next.faces = [d newBufferWithLength:MAX(1, faceCount) * sizeof(uint16_t)
 		                            options:MTLResourceStorageModeShared];
@@ -722,6 +742,9 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			materialOffset += c->cells.count;
 			if (!c->scene)
 				continue;
+			if (relayMaterials)
+				giConductorBounds(c, s->materialRevision, (simd_int3){x, y, z}, relayMaterials, &relayLow, &relayHigh,
+								  &relayNormals, &hasConductor);
 			memcpy((uint16_t *)next.faces.contents + offset, c->faces, c->faceCount * sizeof(uint16_t));
 			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, 0, 0},
 			                           .origin = {x, y, z, 0}};
@@ -738,6 +761,9 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			index++;
 			offset += c->faceCount;
 		}
+		if (relayNormals)
+			next.relayedSun = (simd_uint4){giRelayedSunPoint(relayLow), giRelayedSunPoint(relayHigh), relayNormals, 0};
+		next.relayedSun.w = hasConductor;
 		// Empty regions still have a valid (zero-instance) top-level scene.
 		MTLInstanceAccelerationStructureDescriptor *desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
 		desc.instancedAccelerationStructures = leaves;
@@ -827,6 +853,9 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	work->ctx = s->ctx;
 	work->details = [s->details retain];
 	work->texels = [s->texels retain];
+	work->conductorMaterials = [s->conductorMaterials retain];
+	work->conductorMaterialsReady = s->conductorMaterialsReady;
+	work->materialRevision = s->materialRevision;
 	GiParams copy = *params;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
@@ -864,6 +893,11 @@ static void giChunksCollect(GiState *s) {
 	s->bytes = work->bytes;
 	s->triangles = work->triangles;
 	s->prepareMs = work->prepareMs;
+	if (s->details == work->details && !s->conductorMaterialsReady) {
+		s->conductorMaterials = [work->conductorMaterials retain];
+		s->conductorMaterialsReady = work->conductorMaterialsReady;
+	}
+	[work->conductorMaterials release];
 	[work->details release];
 	[work->texels release];
 	free(work);
