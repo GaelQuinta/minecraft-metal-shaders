@@ -107,7 +107,11 @@ final class ShadeChunkGi {
 		}
 		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 		if (lightStrength != strength) { lightStrength = strength; sections.invalidate(); }
-		int range = Live.i("mcopt.shade.ptgi.range", 64) == 32 ? 32 : 64;
+		int range = switch (Live.i("mcopt.shade.ptgi.range", 64)) {
+			case 32 -> 32;
+			case 96 -> 96;
+			default -> 64;
+		};
 		boolean moved = sections.move(frame.cameraX, frame.cameraY, frame.cameraZ, range);
 		if (moved) {
 			Native.TRIM.invokeExact(state, sections.x/16, sections.y/16, sections.z/16, sections.side/16);
@@ -140,7 +144,10 @@ final class ShadeChunkGi {
 
 		long now = System.nanoTime();
 		if (changed && result != 0 && now >= nextPublish) {
-			int desired = sections.ready() ? sections.side : !valid && sections.centerReady() ? 32 : 0;
+			int desired = 0;
+			if (sections.ready()) desired = sections.side;
+			else if (sections.side > 64 && (!valid || side < 64) && sections.centerReady(64)) desired = 64;
+			else if (!valid && sections.centerReady(32)) desired = 32;
 			if (desired != 0) publish(desired, now);
 		}
 		if (valid) {

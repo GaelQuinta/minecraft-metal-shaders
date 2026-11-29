@@ -41,14 +41,14 @@ final class ShadeGiSections {
 		for (int iz=z/16; iz<(z+size)/16; iz++) for (int iy=y/16; iy<(y+size)/16; iy++) for (int ix=x/16; ix<(x+size)/16; ix++) {
 			sections.computeIfAbsent(new Key(ix, iy, iz), Section::new);
 		}
-		// Process the centered 32-block window first. It can go live while the 64-block perimeter is still streaming.
+		// Prioritize complete inner regions so lighting can expand before the outermost sections arrive.
 		var nearby = new ArrayList<Section>();
 		initialized = 0;
 		for (Section s : sections.values()) {
 			if (s.initialized) initialized++;
 			else nearby.add(s);
 		}
-		nearby.sort(Comparator.comparing((Section s) -> !inCenter(s.key)).thenComparingDouble(s -> {
+		nearby.sort(Comparator.comparingInt((Section s) -> inCenter(s.key, 32) ? 0 : inCenter(s.key, 64) ? 1 : 2).thenComparingDouble(s -> {
 			double dx = s.key.x*16 + 8 - cx, dy = s.key.y*16 + 8 - cy, dz = s.key.z*16 + 8 - cz;
 			return dx*dx + dy*dy + dz*dz;
 		}));
@@ -60,8 +60,8 @@ final class ShadeGiSections {
 	private boolean inside(Key k) {
 		return k.x*16 >= x && k.x*16 < x+side && k.y*16 >= y && k.y*16 < y+side && k.z*16 >= z && k.z*16 < z+side;
 	}
-	private boolean inCenter(Key k) {
-		int inset = (side - 32)/2;
+	private boolean inCenter(Key k, int width) {
+		int inset = (side - width)/2;
 		return k.x*16 >= x+inset && k.x*16 < x+side-inset && k.y*16 >= y+inset && k.y*16 < y+side-inset
 			&& k.z*16 >= z+inset && k.z*16 < z+side-inset;
 	}
@@ -97,9 +97,10 @@ final class ShadeGiSections {
 		}
 	}
 	boolean ready() { return initialized != 0 && initialized == sections.size(); }
-	boolean centerReady() {
-		if (initialized < 8) return false;
-		for (Section s : sections.values()) if (inCenter(s.key) && !s.initialized) return false;
+	boolean centerReady(int width) {
+		int sectionsAcross = width/16;
+		if (initialized < sectionsAcross*sectionsAcross*sectionsAcross) return false;
+		for (Section s : sections.values()) if (inCenter(s.key, width) && !s.initialized) return false;
 		return true;
 	}
 	int initialized() { return initialized; }

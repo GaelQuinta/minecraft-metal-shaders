@@ -95,7 +95,7 @@ public final class ShadeOptions {
 			choice("mcopt.shade.ptgi.range", "Anchura de la escena", "Traced scene width",
 				"Anchura del volumen alrededor de la cámara. Un volumen mayor incluye más oclusores y emisores.",
 				"Width of the world-space region around the camera. Larger regions include more occluders and light sources.",
-				new String[] {"32", "64"}, new String[] {"32 bloques", "64 bloques"}, new String[] {"32 blocks", "64 blocks"}, () -> 1),
+				new String[] {"32", "64", "96"}, new String[] {"32 bloques", "64 bloques", "96 bloques"}, new String[] {"32 blocks", "64 blocks", "96 blocks"}, () -> 1),
 			choice("mcopt.shade.ptgi.scale", "Resolución de los rayos", "Ray-tracing resolution",
 				"Fracción de la resolución 3D por eje. Al 50% se traza un cuarto de los píxeles.",
 				"Fraction of the world render size on each axis. At 50%, one quarter as many pixels are traced.",

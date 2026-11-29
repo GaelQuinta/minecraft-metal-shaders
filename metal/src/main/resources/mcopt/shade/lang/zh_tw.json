@@ -439,6 +439,7 @@
   "Width of the world-space region around the camera. Larger regions include more occluders and light sources.": "以攝影機為中心的追蹤區域寬度。範圍越大，納入的遮擋物和光源越多。",
   "32 blocks": "32 格",
   "64 blocks": "64 格",
+  "96 blocks": "96 格",
   "25%": "25%",
   "100%": "100%",
   "Ray-tracing resolution": "光線追蹤解析度",
