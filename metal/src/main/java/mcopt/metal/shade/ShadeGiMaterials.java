@@ -18,8 +18,10 @@ import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CrossCollisionBlock;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.util.RandomSource;
@@ -31,6 +33,7 @@ final class ShadeGiMaterials {
 	private static final Direction[] FACES = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
 	private static final float[] GREY = {.22f, .22f, .22f};
 	private static final Face UNKNOWN = new Face(GREY, -1, 1, null);
+	private static final float[] CLEAR_DENSITY = {0, 0, 0};
 	private static final float[] TINTED_DENSITY = {16, 16, 16};
 	private static final Map<BlockState, float[]> glassDensity = new IdentityHashMap<>();
 	// Base-2 optical depth per block. Water vertices use a 2.2 transfer curve for biome tint
@@ -146,23 +149,41 @@ final class ShadeGiMaterials {
 	}
 
 	static void writeWater(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
+		putWaterDensity(cells, offset, level, pos);
+		cells.putFloat(offset + 24, 2).putFloat(offset + 28, state.getFluidState().getHeight(level, pos));
+	}
+
+	private static void putWaterDensity(ByteBuffer cells, int offset, ClientLevel level, BlockPos pos) {
 		int tint = waterTint[3] > 0 ? 0 : level.getBlockTint(pos, BiomeColors.WATER_COLOR_RESOLVER);
-		float height = state.getFluidState().getHeight(level, pos);
 		cells.putFloat(offset, waterDensity[0][(tint >> 16) & 255])
 			.putFloat(offset + 4, waterDensity[1][(tint >> 8) & 255]).putFloat(offset + 8, waterDensity[2][tint & 255]);
-		cells.putFloat(offset + 24, 2).putFloat(offset + 28, height);
 	}
 
 	// The glass is transparent to hardware intersection queries. Store its optical density
 	// separately so shadow rays and diffuse continuation can integrate the distance inside it.
-	static void writeGlass(ByteBuffer cells, int offset, BlockState state) {
+	static void writeGlass(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
+		boolean pane = state.getBlock() instanceof StainedGlassPaneBlock || state.is(Blocks.GLASS_PANE);
+		boolean wet = pane && state.getValue(CrossCollisionBlock.WATERLOGGED);
 		float[] density;
-		if (state.getBlock() instanceof TintedGlassBlock) density = TINTED_DENSITY;
-		else if (state.getBlock() instanceof StainedGlassBlock) density = glassDensity.computeIfAbsent(state, ShadeGiMaterials::glassDensity);
+		if (state.is(Blocks.GLASS_PANE)) density = CLEAR_DENSITY;
+		else if (state.getBlock() instanceof TintedGlassBlock) density = TINTED_DENSITY;
+		else if (state.getBlock() instanceof StainedGlassBlock || pane)
+			density = glassDensity.computeIfAbsent(state, ShadeGiMaterials::glassDensity);
 		else return;
-		if (density[0] + density[1] + density[2] == 0) return;
-		cells.putFloat(offset, density[0]).putFloat(offset+4, density[1]).putFloat(offset+8, density[2]);
-		cells.putFloat(offset+24, 1f);
+		if (!wet && density[0] + density[1] + density[2] == 0) return;
+		cells.putFloat(offset, density[0]).putFloat(offset + 4, density[1]).putFloat(offset + 8, density[2]);
+		cells.putFloat(offset + 24, pane ? 3 : 1);
+		if (pane) {
+			int arms = (state.getValue(CrossCollisionBlock.WEST) ? 1 : 0) | (state.getValue(CrossCollisionBlock.EAST) ? 2 : 0)
+				| (state.getValue(CrossCollisionBlock.NORTH) ? 4 : 0) | (state.getValue(CrossCollisionBlock.SOUTH) ? 8 : 0);
+			cells.putFloat(offset + 28, arms);
+			if (wet) {
+				// Transparent cells have no opaque face material. Its first slot holds the
+				// surrounding liquid, whose occupied volume excludes the glass itself.
+				putWaterDensity(cells, offset + FACE_OFFSET, level, pos);
+				cells.putFloat(offset + FACE_OFFSET + 12, state.getFluidState().getHeight(level, pos));
+			}
+		}
 	}
 
 	private static float smooth(float a, float b, float value) {

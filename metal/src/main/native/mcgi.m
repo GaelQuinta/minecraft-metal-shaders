@@ -33,6 +33,9 @@ static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
 }
 // A whole brick of equal optical density may be integrated as one segment. Compare
 // only the transport coefficients; light levels and block-state IDs may vary within it.
+static bool giFullMedium(const GiCell *cell) {
+	return cell->sky[2] == 1 || (cell->sky[2] == 2 && cell->sky[3] >= 1);
+}
 static void giUniformAbsorbers(GiAbsorbers *a, GiGrid grid, int n) {
 	if (!a->minimum.w) return;
 	int width = 1 << giAbsorberBrickShift(n), side = n / width;
@@ -41,12 +44,12 @@ static void giUniformAbsorbers(GiAbsorbers *a, GiGrid grid, int n) {
 		if (!(a->bricks[k >> 5] & mask)) continue;
 		int base = width * ((k % side) + n * ((k / side % side) + n * (k / (side * side))));
 		const GiCell *first = giGridCell(grid, base);
-		bool uniform = first->sky[2] > 0 && (first->sky[2] == 1 || first->sky[3] >= 1);
+		bool uniform = giFullMedium(first);
 		for (int z = 0; uniform && z < width; z++)
 			for (int y = 0; uniform && y < width; y++)
 				for (int x = 0; x < width; x++) {
 					const GiCell *c = giGridCell(grid, base + x + n * (y + n * z));
-					if (c->sky[2] <= 0 || (c->sky[2] > 1 && c->sky[3] < 1) ||
+					if (!giFullMedium(c) ||
 					    memcmp(c->albedo, first->albedo, 3 * sizeof(float))) {
 						uniform = false;
 						break;
@@ -82,7 +85,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 		const GiCell *c = giGridCell(grid, i);
 		if (c->sky[2] > 0) {
 			giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
-			if (c->sky[2] == 2) absorbers->maximum.w = 1;
+			if (c->sky[2] == 2 || (c->sky[2] == 3 && c->faces[0][3] > 0)) absorbers->maximum.w = 1;
 		}
 		float weight = c->emission[0] * .2126f + c->emission[1] * .7152f + c->emission[2] * .0722f;
 		if (weight <= 0)

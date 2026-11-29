@@ -68,6 +68,37 @@ struct GiAbsorbers {
 	int4 minimum, maximum;
 	uint bricks[128], uniformBricks[128];
 };
+// Keep ray intervals half open on parallel faces, as in the voxel traversal.
+static float2 giClipSlab(float2 interval, float origin, float inverse, float lower, float upper) {
+	if (inverse == 0) return (origin < lower || origin >= upper) ? float2(0) : interval;
+	float a = (lower-origin)*inverse, b = (upper-origin)*inverse;
+	return float2(max(interval.x,min(a,b)), min(interval.y,max(a,b)));
+}
+static float giIntervalLength(float2 interval) { return max(0.0,interval.y-interval.x); }
+static float giPaneDistance(float2 range, float2 xArm, float2 zArm) {
+	float2 x = float2(max(range.x,xArm.x),min(range.y,xArm.y));
+	float2 z = float2(max(range.x,zArm.x),min(range.y,zArm.y));
+	return giIntervalLength(x) + giIntervalLength(z) - max(0.0,min(x.y,z.y)-max(x.x,z.x));
+}
+// The two 2/16-wide bars share one center post. Clip in XZ because traversal
+// has already clipped the segment in Y. Waterlogged cells remove their glass
+// chord from the portion below the fluid surface.
+static float3 giPaneOpticalDepth(device const GiCell &cell, float3 origin, float3 inverse, int3 voxel, float2 range) {
+	uint arms = uint(cell.sky.w);
+	float2 center = float2(voxel.xz) + 7.0/16.0, end = center + 2.0/16.0;
+	float2 x = giClipSlab(range,origin.z,inverse.z,center.y,end.y);
+	x = giClipSlab(x,origin.x,inverse.x,(arms & 1u) ? float(voxel.x) : center.x,(arms & 2u) ? float(voxel.x+1) : end.x);
+	float2 z = giClipSlab(range,origin.x,inverse.x,center.x,end.x);
+	z = giClipSlab(z,origin.z,inverse.z,(arms & 4u) ? float(voxel.z) : center.y,(arms & 8u) ? float(voxel.z+1) : end.y);
+	float glass = giPaneDistance(range,x,z);
+	float3 density = cell.albedo.rgb * glass;
+	float4 water = cell.faces[0];
+	if (water.w > 0) {
+		float2 wet = giClipSlab(range,origin.y,inverse.y,float(voxel.y),float(voxel.y)+water.w);
+		density += water.xyz * max(0.0,giIntervalLength(wet)-giPaneDistance(wet,x,z));
+	}
+	return density;
+}
 static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
                              constant GiAbsorbers &a) {
 	if (!a.minimum.w) return 1;
@@ -100,7 +131,9 @@ static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid c
 		float next=min(stop,min(exits.x,min(exits.y,exits.z)));
 		if (populated) {
 			device const GiCell &c=cells[giIndex(uint3(cell),side)];
-			if (c.sky.z > 0) {
+			if (c.sky.z == 3) {
+				density += giPaneOpticalDepth(c,origin,inverse,cell,float2(start,next));
+			} else if (c.sky.z > 0) {
 				float lo = start, hi = next;
 				if (c.sky.z > 1 && c.sky.w < 1) {
 					// A liquid occupies the part below its local surface. Clip both ray signs;

@@ -14,13 +14,32 @@ static double mediumChord(simd_float3 origin, simd_float3 direction, double leng
 	return fmax(0,hi-lo);
 }
 
+// Independent reference for a pane: one square post and four disjoint arms.
+static double paneChords(simd_float3 origin, simd_float3 direction, double length, simd_float3 base,
+                         uint32_t arms, float height) {
+	const float a = 7.f/16, b = 9.f/16;
+	const simd_float4 rectangles[] = {{a,a,b,b},{0,a,a,b},{b,a,1,b},{a,0,b,a},{a,b,b,1}};
+	double sum = 0;
+	for (int i=0; i<5; i++) if (i==0 || (arms & (1u<<(i-1)))) {
+		simd_float4 r = rectangles[i];
+		sum += mediumChord(origin,direction,length,base+(simd_float3){r.x,0,r.y},base+(simd_float3){r.z,height,r.w});
+	}
+	return sum;
+}
+
 static void checkTransmission(Enc *enc, NSString *shared, int n) {
-	const int count = 2048;
-	simd_int3 volumes[] = {{8, 9, 12},   {9, 9, 12},   {16, 16, 16}, {3, 23, 24},
+	enum { count = 4096, baseCount = 7, materials = baseCount + 16 };
+	simd_int3 volumes[materials] = {{8, 9, 12},   {9, 9, 12},   {16, 16, 16}, {3, 23, 24},
 	                       {17, 16, 16}, {18, 16, 16}, {19, 16, 16}};
-	const simd_float3 absorption[]={{.1,2.,4.},{.1,2.,4.},{3.,1.,.5},{.2,4.,.9},{.1,.2,.3},{.1,.2,.3},{.1,.2,.3}};
-	const float heights[] = {1, 1, 1, 1, 2.f/9, 8.f/9, 1};
-	const int materials=sizeof(volumes)/sizeof(*volumes);
+	simd_float3 absorption[materials]={{.1,2.,4.},{.1,2.,4.},{3.,1.,.5},{.2,4.,.9},{.1,.2,.3},{.1,.2,.3},{.1,.2,.3}};
+	float heights[materials] = {1, 1, 1, 1, 2.f/9, 8.f/9, 1};
+	simd_float3 paneWater = {.3,.11,.06};
+	for (int mask=0; mask<16; mask++) {
+		int j = baseCount+mask;
+		volumes[j] = (simd_int3){2 + 3*(mask%4), 5, 2 + 3*(mask/4)};
+		absorption[j] = (simd_float3){.11,2.1,4.3};
+		heights[j] = mask%4 == 0 ? 0 : mask%4 == 1 ? 2.f/9 : mask%4 == 2 ? 8.f/9 : 1;
+	}
 	int brickSize = 1 << giAbsorberBrickShift(n);
 	simd_int3 tank = n > 64 ? (simd_int3){80,64,64} : (simd_int3){24,0,0};
 	simd_float3 tankDensity = {.45,.18,.07};
@@ -43,6 +62,12 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		cell->sky[2] = i < 4 ? 1 : 2;
 		cell->sky[3] = heights[i];
 		for(int k=0;k<3;k++)cell->albedo[k]=absorption[i][k];
+		if (i >= baseCount) {
+			cell->sky[2] = 3;
+			cell->sky[3] = i-baseCount;
+			for (int k=0;k<3;k++) cell->faces[0][k]=paneWater[k];
+			cell->faces[0][3] = heights[i];
+		}
 	}
 	GiAbsorbers bounds={0};for(int j=0;j<materials;j++)giRecordAbsorber(&bounds,volumes[j],n);
 	GiCell *water = grid.materials + materials + 1;
@@ -68,8 +93,20 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		} else if (i < 64) {
 			pos = (simd_float3){16, 16, 16} + (n > 64 ? 64 : 0);
 			dir = simd_normalize((simd_float3){(i & 1) ? 1 : -1, (i & 2) ? 1 : -1, (i & 4) ? 1 : -1});
-		} else
+		} else if (i < 128) {
+			// A ray parallel to and exactly on either edge of a pane.
+			int pane = baseCount + i%16;
+			center = __builtin_convertvector(volumes[pane],simd_float3)+.5f;
+			dir = (i & 1) ? (simd_float3){0,0,1} : (simd_float3){1,0,0};
+			center[(i & 1) ? 0 : 2] += (i & 2) ? 1.f/16 : -1.f/16;
+			pos = center - dir;
+		} else {
+			for (int k=0;k<3;k++) {
+				seed = 1664525u * seed + 1013904223u;
+				center[k] += (seed >> 8) / 16777216.f - .5f;
+			}
 			dir = simd_normalize(center - pos);
+		}
 		float length = (i % 5 == 0 ? simd_distance(center, pos) * .8f : n * 2.f);
 		segments[i]=(Segment){.origin={pos.x,pos.y,pos.z,length},.direction={dir.x,dir.y,dir.z,0}};
 	}
@@ -96,13 +133,19 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		for (int j=0; j<materials; j++) {
 			simd_float3 low = __builtin_convertvector(volumes[j],simd_float3);
 			double d = mediumChord(s.origin.xyz,s.direction.xyz,s.origin.w,low,low+(simd_float3){1,heights[j],1});
-			density += __builtin_convertvector(absorption[j],simd_double3)*d;
+			if (j >= baseCount) {
+				unsigned mask = j-baseCount;
+				double glass = paneChords(s.origin.xyz,s.direction.xyz,s.origin.w,low,mask,1);
+				double wetGlass = paneChords(s.origin.xyz,s.direction.xyz,s.origin.w,low,mask,heights[j]);
+				density += __builtin_convertvector(absorption[j],simd_double3)*glass;
+				density += __builtin_convertvector(paneWater,simd_double3)*fmax(0,d-wetGlass);
+			} else density += __builtin_convertvector(absorption[j],simd_double3)*d;
 		}
 		simd_float3 low = __builtin_convertvector(tank,simd_float3);
 		density += __builtin_convertvector(tankDensity,simd_double3)*mediumChord(s.origin.xyz,s.direction.xyz,s.origin.w,low,low+brickSize);
 		for(int k=0;k<3;k++){double expected=exp2(-density[k]);double observed=((simd_float4*)out.contents)[i][k];check(isfinite(observed),"finite segment transmission");maxError=fmax(maxError,fabs(observed-expected));}
 	}
-	printf("GLASS + WATER side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
-	check(maxError < .00008, "glass, flowing water and uniform water bricks match closed-form transmission");
+	printf("GLASS + WATER + PANES side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
+	check(maxError < .00008, "glass, connected panes and water match closed-form transmission");
 	[pipe release];[fun release];[lib release];[out release];[rays release];[cellBuffer release];
 }
