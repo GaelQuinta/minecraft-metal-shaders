@@ -368,12 +368,12 @@ public final class ShadeMsl {
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
 			if (handTarget(colorFormats)) {
-				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true);
+				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
 			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
-			String lit = ShadeEntity.fragment(pipelineName, msl, false);
+			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadePixelGi.captureFormats(colorFormats));
 			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
 		}
 

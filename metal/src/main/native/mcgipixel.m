@@ -19,6 +19,8 @@ typedef struct {
 	id<MTLTexture> material, rasterDepth, replaced;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
+	id<MTLTexture> entityHistory[2];
+	int historyRead, entityHistoryReady;
 	id denoiser; // macOS 26 object, created only after the availability check
 	int allocW, allocH, w, h, renderW, renderH, divisor, reset, denoisedLast, hasLighting, lastReset;
 	simd_float4 previousSun, previousSky, previousLightDir;
@@ -58,6 +60,11 @@ static void giPixelReleaseImages(GiPixel *s) {
 	s->depth = nil;
 	[s->mask release];
 	s->mask = nil;
+	for (int i = 0; i < 2; i++) {
+		[s->entityHistory[i] release];
+		s->entityHistory[i] = nil;
+	}
+	s->entityHistoryReady = 0;
 	[s->reactive release];
 	s->reactive = nil;
 	[s->exposure release];
@@ -233,11 +240,13 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			s->exposure = giPixelTexture(s, MTLPixelFormatR16Float, 1, 1, rw, @"GI exposure hint");
 			s->output = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.output,
 			                           @"GI MetalFX denoised radiance");
+			for (int i = 0; i < 2; i++)
+				s->entityHistory[i] = giPixelTexture(s, MTLPixelFormatR32Uint, w, h, rw, @"GI entity surface history");
 			s->w = w;
 			s->h = h;
 		}
 		if (!s->material || !s->rasterDepth || !s->replaced || !s->raw || !s->diffuse || !s->normal || !s->specular ||
-		    !s->roughness || !s->motion || !s->depth || !s->mask || !s->reactive || !s->exposure || !s->output) {
+		    !s->roughness || !s->motion || !s->depth || !s->mask || !s->reactive || !s->exposure || !s->output || !s->entityHistory[0] || !s->entityHistory[1]) {
 			giPixelReleaseImages(s);
 			return 0;
 		}
@@ -312,6 +321,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
 	id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
@@ -356,11 +366,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
-	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive};
-	[c setTextures:tex withRange:NSMakeRange(0, 13)];
+	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
+	[c setTextures:tex withRange:NSMakeRange(0, 15)];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	[c endEncoding];
 	[c release];
+	s->historyRead ^= 1;
+	s->entityHistoryReady = p->movers.w != 0;
 	return YES;
 }
 static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p) {

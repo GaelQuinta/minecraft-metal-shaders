@@ -88,6 +88,7 @@ public final class ShadePixelGi {
 			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			active = true;
@@ -100,9 +101,10 @@ public final class ShadePixelGi {
 			ShadeFrame frame = c.frame();
 			long now = System.nanoTime();
 			boolean denoise = Live.b("mcopt.shade.ptgi.denoise", true), lights = Live.b("mcopt.shade.ptgi.blockLights", true);
+			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
 			int samples = Math.clamp(Live.i("mcopt.shade.ptgi.pixelSamples", 1), 1, 8);
 			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
-			int options = samples | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0);
+			int options = samples | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
@@ -111,7 +113,10 @@ public final class ShadePixelGi {
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
 
 			// GiPixelParams in mcgi.h. Matrices are camera relative, and radiance is in linear scene space.
-			ByteBuffer p = stack.calloc(368).order(ByteOrder.LITTLE_ENDIAN);
+			ByteBuffer p = stack.calloc(1920).order(ByteOrder.LITTLE_ENDIAN);
+			var taa = mcopt.metal.shade.taa.ShadeTaa.current();
+			p.putInt(380, entityReceivers ? 1 : 0);
+			if (entityReceivers && taa != null && Live.b("mcopt.shade.ptgi.entityMotion", true)) taa.writeEntityMotion(MemoryUtil.memAddress(p) + 368, 32);
 			frame.invViewProj.get(0, p); reprojection.get(64, p); frame.view.get(128, p); frame.proj.get(192, p);
 			p.putFloat(256, (float)(ShadeChunkGi.originX() - frame.cameraX)).putFloat(260, (float)(ShadeChunkGi.originY() - frame.cameraY))
 				.putFloat(264, (float)(ShadeChunkGi.originZ() - frame.cameraZ)).putFloat(268, side);

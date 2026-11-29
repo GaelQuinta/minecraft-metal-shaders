@@ -72,6 +72,24 @@ static float *pixels(Enc *e, id<MTLTexture> t) {
 	[b release];
 	return v;
 }
+static float motionX(Enc *enc, GiPixel *s) {
+	id<MTLBuffer> mb = [enc->ctx->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(enc) blitCommandEncoder];
+	[blit copyFromTexture:s->motion
+	                 sourceSlice:0
+	                 sourceLevel:0
+	                sourceOrigin:MTLOriginMake(s->w / 2, s->h / 2, 0)
+	                  sourceSize:MTLSizeMake(1, 1, 1)
+	                    toBuffer:mb
+	           destinationOffset:0
+	      destinationBytesPerRow:256
+	    destinationBytesPerImage:256];
+	[blit endEncoding];
+	finish(enc);
+	float x = ((_Float16 *)mb.contents)[0];
+	[mb release];
+	return x;
+}
 static void clearDepth(Enc *e, id<MTLTexture> depth, double z) {
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.depthAttachment.texture = depth;
@@ -429,22 +447,40 @@ int main(int argc, char **argv) {
 		p.control.w = 0;
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "camera motion resolve");
 		finish(&enc);
-		id<MTLBuffer> mb = [ctx.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
-		id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(&enc) blitCommandEncoder];
-		[blit copyFromTexture:s->motion
-		                 sourceSlice:0
-		                 sourceLevel:0
-		                sourceOrigin:MTLOriginMake(s->w / 2, s->h / 2, 0)
-		                  sourceSize:MTLSizeMake(1, 1, 1)
-		                    toBuffer:mb
-		           destinationOffset:0
-		      destinationBytesPerRow:256
-		    destinationBytesPerImage:256];
-		[blit endEncoding];
+		float expected = proj.columns[0].x * .25 / 18 * s->w;
+		check(fabsf(motionX(&enc, s) - expected) < .02, "backwards camera motion has correct sign and input-pixel scale");
+
+		// Fill a single plane with an entity receiver. +Z octahedral normal quantizes to (64, 64).
+		uint16_t entity = 0x8400u + 64u + (64u << 7u);
+		memcpy(a+3, &entity, sizeof entity);
+		fill(&enc, s->material, a, 8);
+		p.prevViewProj = proj;
+		p.movers = (simd_uint4){0,1,0,1};
+		for (int i=0; i<2; i++) {
+			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p) == 1, "entity appears on terrain");
+			finish(&enc);
+			check(i==0 ? motionX(&enc,s)>=s->w : fabs(motionX(&enc,s))<.01,
+			      "reject stale terrain; reuse stable entity history");
+		}
+		p.movers.x=1;
+		p.moverBounds[0]=(simd_float4){-100,-100,-100,0};
+		p.moverBounds[1]=(simd_float4){100,100,100,0};
+		p.moverBounds[2]=(simd_float4){.25,0,0,0};
+		check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p) == 1, "translated entity");
 		finish(&enc);
-		float vx = ((_Float16 *)mb.contents)[0], expected = proj.columns[0].x * .25 / 18 * s->w;
-		check(fabsf(vx - expected) < .02, "backwards camera motion has correct sign and input-pixel scale");
-		[mb release];
+		check(fabsf(motionX(&enc,s)+expected)<.02, "object translation reprojects to its previous location");
+		p.movers.y=0;
+		check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p) == 1, "entity tracker unavailable");
+		finish(&enc);
+		check(motionX(&enc,s)>=s->w, "missing motion data rejects entity history");
+		memcpy(a+3, &encoded, sizeof encoded);
+		fill(&enc, s->material, a, 8);
+		p.movers=(simd_uint4){0,0,0,1};
+		check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p) == 1, "entity leaves");
+		finish(&enc);
+		check(motionX(&enc,s)>=s->w, "newly revealed terrain rejects entity history");
+		printf("ENTITY reprojection %.3f pixels, appearance/tracker loss/disocclusion rejected\n",expected);
+
 		p.grid.x += .25;
 		p.prevViewProj = proj;
 		// With external lighting disabled, no light should be invented.

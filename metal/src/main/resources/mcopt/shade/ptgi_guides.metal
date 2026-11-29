@@ -9,15 +9,36 @@ static inline half giPackGuide(half3 normal, float coverage, bool foliage) {
 	return as_type<half>(ushort((band << 11u) | weight));
 }
 
+// Non-axis-aligned entity surfaces use both hemispheres of a 7+7-bit octahedral normal.
+// The negative, normal half range is disjoint from all terrain guide encodings.
+static inline half giPackEntityNormal(float3 n) {
+	float2 oct = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+	if (n.z < 0.0) oct = (1.0 - abs(oct.yx)) * select(float2(-1), float2(1), oct >= 0.0);
+	uint2 q = uint2(round(saturate(oct * .5 + .5) * 127.0));
+	return as_type<half>(ushort(0x8400u + q.x + (q.y << 7u)));
+}
+
 struct GiGuide {
 	float3 normal;
 	float coverage;
 	bool foliage;
+	bool entity;
 };
 static inline GiGuide giUnpackGuide(half alpha) {
 	uint payload = as_type<ushort>(alpha);
 	uint band = payload >> 11u;
 	GiGuide g = {};
+	if (payload >= 0x8400u && payload <= 0xc3ffu) {
+		uint bits = payload - 0x8400u;
+		float2 oct = float2(bits & 127u, bits >> 7u) * (2.0 / 127.0) - 1.0;
+		float3 n = float3(oct, 1.0 - abs(oct.x) - abs(oct.y));
+		float t = saturate(-n.z);
+		n.xy += select(float2(t), float2(-t), n.xy >= 0.0);
+		g.normal = normalize(n);
+		g.coverage = 1;
+		g.entity = true;
+		return g;
+	}
 	if (band < 1u || band > 12u) return g;
 	g.foliage = band > 6u;
 	uint face = band - (g.foliage ? 7u : 1u);

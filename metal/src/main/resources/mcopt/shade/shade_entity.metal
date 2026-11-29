@@ -52,9 +52,16 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 // vanilla's overlay texel (rgb, a = 1 - overlay strength; (0,0,0,1) for none); p: camera-relative world position; nv: world
 // normal (0: derive one); light: lightmap coordinates / 240 (x block, y sky); fog: x/y environmental start/end, z/w render
 // distance start/end (the Fog uniform).
+#ifdef MCOPT_GI_ENTITY
+struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
+#endif
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS) {
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS
+#ifdef MCOPT_GI_ENTITY
+                               , thread ShadeEntityGi &gi
+#endif
+                               ) {
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 #ifdef MCOPT_HAND
@@ -94,6 +101,16 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	}
 	half3 hn = half3(n);
 	half shadow;
+#ifdef MCOPT_GI_ENTITY
+	float weight = 0;
+	float3 replaced = 0;
+	float transmission = 1;
+	if (L.giControl.x > .5 && L.giControl.z > .5 && f.flags.x == SHADE_DIM_OVERWORLD && !SHADE_CAMERA_UNDERWATER(f)
+			&& debug == 0 && shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
+		float3 local = p - L.giScene.xyz, edge = min(local, L.giScene.w - local);
+		weight = smoothstep(1.0, 3.0, min3(edge.x, edge.y, edge.z));
+	}
+#endif
 	float3 radiance;
 	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
 		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, p, hn, thin) : half(1.0);
@@ -112,7 +129,11 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 		// M3 clouds: the volumetric clouds' shadow on mobs like on the terrain (1 when the clouds are off; not the hand: hand-space p)
 		if (sky > 0.3h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
 #endif
-		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L);
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
+#ifdef MCOPT_GI_ENTITY
+			, 1.0, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+#endif
+		);
 		// (FT2.7, audit idx 74) a lightning flash lights mobs, players and chests like the terrain (weather_surface.metal shadeWxFlash):
 		// they stood dark on the flashing ground. Not the hand's normal (hand space): a fixed 0.65 there
 		if (L.flash.w > 0.0) {
@@ -137,7 +158,19 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
-	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R); // (with the clouds' aerial view) Nether/End: the final pass fogs
+	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R
+#ifdef MCOPT_GI_ENTITY
+		, false, weight > 0.0 ? &transmission : nullptr
+#endif
+	); // (with the clouds' aerial view) Nether/End: the final pass fogs
+#endif
+	#ifdef MCOPT_GI_ENTITY
+	if (weight > 0.0 && dot(n, n) > .5) {
+		transmission *= 1.0 - vanillaFog * f.fogColor.a;
+		gi.material = half4(half3(float3(albedo) * transmission), giPackEntityNormal(n));
+		gi.depth = frag.z;
+		gi.replaced = half4(half3(clamp(replaced * (ex * transmission), -60000.0, 60000.0)), half(weight));
+	}
 #endif
 	float3 rgb = shadeFinish2(radiance, vanillaFog, f, L, ex);
 	if (debug == 2) rgb = shadeVanillaOut(n * 0.5 + 0.5, L);

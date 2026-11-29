@@ -141,17 +141,23 @@ final class ShadeMotion {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			int bytes = 16 + Math.max(1, this.count) * 48;
 			long p = stack.ncalloc(16, bytes, 1);
-			MemoryUtil.memPutInt(p, this.count);
-			for (int i = 0; i < this.count; i++) {
-				double[] m = this.movers.get(i);
-				long at = p + 16 + i * 48L;
-				for (int k = 0; k < 3; k++) {
-					MemoryUtil.memPutFloat(at + k * 4L, (float) m[1 + k]);
-					MemoryUtil.memPutFloat(at + 16 + k * 4L, (float) m[4 + k]);
-					MemoryUtil.memPutFloat(at + 32 + k * 4L, (float) m[7 + k]);
-				}
-			}
+			write(p, this.count);
 			TaaNative.movers(taa, p, bytes);
+		}
+	}
+
+	// TaaMovers in taa.metal; the GI denoiser consumes the same interpolated translations.
+	void write(long p, int capacity) {
+		int n = Math.min(this.count, capacity);
+		MemoryUtil.memPutInt(p, n);
+		for (int i = 0; i < n; i++) {
+			double[] m = this.movers.get(i);
+			long at = p + 16 + i * 48L;
+			for (int k = 0; k < 3; k++) {
+				MemoryUtil.memPutFloat(at + k * 4L, (float) m[1 + k]);
+				MemoryUtil.memPutFloat(at + 16 + k * 4L, (float) m[4 + k]);
+				MemoryUtil.memPutFloat(at + 32 + k * 4L, (float) m[7 + k]);
+			}
 		}
 	}
 

@@ -365,11 +365,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/** Packs the pipeline layout into the int array mc_pipeline_new reads (see mcmetal.m); no vertex input for shaders that pull their own. */
 	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput) {
-		return describe(stack, info, hasDepth, vertexInput, null);
+		return describe(stack, info, hasDepth, vertexInput, null, false);
 	}
 
 	/** colorFormats: MTLPixelFormat per color target in place of the pipeline's own (with optional GI guides), or null to keep them. */
-	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats) {
+	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats, boolean writeGuides) {
 		int targetCount = colorFormats != null ? colorFormats.length : info.colorTargetStates().size();
 		IntBuffer d = stack.mallocInt(5 + info.vertexBuffers().size() * 3 + info.attribBindings().size() * 4 + targetCount * 9);
 		List<CreateInfo.VertexBuffer> buffers = vertexInput ? info.vertexBuffers() : List.of();
@@ -402,7 +402,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 		// World pipelines (sky, particles, entities) share the render pass with terrain. Metal requires
 		// their PSOs to describe every attachment, even where these fragment shaders write nothing.
 		while (target < targetCount) {
-			d.put(colorFormats[target++]).put(0);
+			d.put(colorFormats[target++]).put(writeGuides ? 15 : 0);
 			d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
 		}
 		d.put(hasDepth ? MetalConst.pixelFormat(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT) : 0);
@@ -564,7 +564,13 @@ final class MetalPipeline implements BackendRenderPipeline {
 			flib = libraryNew(ctx, stack, fsrc, err);
 			if (flib == 0) throw new IllegalStateException(this.name + " variant fragment: " + MemoryUtil.memUTF8(err));
 			long vname = MemoryUtil.memAddress(stack.UTF8(this.vertexEntry)), fname = MemoryUtil.memAddress(stack.UTF8(this.fragmentEntry));
-			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled, MetalHooks.pixelFormats(colorFormats)), err, 4096);
+			boolean writeGuides = false;
+			if (mcopt.metal.shade.ShadeEntity.writesGiGuides(fsrc)) {
+				var primary = this.info.colorTargetStates().getFirst();
+				var depthState = this.info.depthStencilState();
+				writeGuides = depth && depthState != null && depthState.writeDepth() && primary != null && primary.blendFunction().isEmpty();
+			}
+			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled, MetalHooks.pixelFormats(colorFormats), writeGuides), err, 4096);
 			if (pso == 0) throw new IllegalStateException(this.name + " variant " + key + ": " + MemoryUtil.memUTF8(err));
 		} finally {
 			if (vlib != 0) Native.release(vlib);

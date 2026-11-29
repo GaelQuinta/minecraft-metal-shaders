@@ -70,6 +70,8 @@ struct GiPixelParams {
 	float4 grid, lightDir, sun, sky;
 	uint4 control;
 	float4 screen, settings;
+	uint4 movers;
+	float4 moverBounds[32 * 3];
 };
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
@@ -351,6 +353,22 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 	}
 	return result;
 }
+static float3 giEntityTranslation(float3 position, constant GiPixelParams &p) {
+	for (uint i = 0; i < min(p.movers.x, 32u); i++) {
+		if (all(position >= p.moverBounds[3*i].xyz) && all(position <= p.moverBounds[3*i + 1].xyz))
+			return p.moverBounds[3*i + 2].xyz;
+	}
+	return 0;
+}
+// The previous visible surface must agree before camera/object reprojection can reuse its radiance.
+// Keep a coarse normal and material identity, plus half-precision reversed depth. Zero marks terrain.
+static uint giEntitySignature(half4 material, float depth) {
+	uint oct = uint(as_type<ushort>(material.a)) - 0x8400u;
+	uint2 uv = uint2(oct & 127u, oct >> 7u) >> 4u;
+	uint3 rgb = uint3(round(sqrt(saturate(float3(material.rgb))) * 7.0));
+	return 0x80000000u | (uv.x << 28u) | (uv.y << 25u) | (rgb.x << 22u) | (rgb.y << 19u) | (rgb.z << 16u)
+		| uint(as_type<ushort>(half(depth)));
+}
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
@@ -367,6 +385,7 @@ kernel void gi_pixel_trace(
     texture2d<half, access::write> roughness [[texture(7)]], texture2d<half, access::write> motion [[texture(8)]],
     texture2d<float, access::write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
     texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
+    texture2d<uint, access::read> previousEntity [[texture(13)]], texture2d<uint, access::write> currentEntity [[texture(14)]],
     uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
@@ -383,19 +402,34 @@ kernel void gi_pixel_trace(
 	int side = int(p.grid.w);
 	bool valid = guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
-	if (valid && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
+	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
 		int3 swap = solid;
 		solid = air;
 		air = swap;
 	}
 	if (valid && guide.foliage)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w == 3;
-	if (valid)
+	if (valid && !guide.entity)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 && cells[giIndex(uint3(solid), side)].albedo.w < 4 &&
 		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||
 		         cells[giIndex(uint3(air), side)].albedo.w == 3);
-	float4 old = p.prevViewProj * float4(position, 1);
+	float3 translation = valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p) : float3(0);
+	float4 old = p.prevViewProj * float4(position - translation, 1);
 	float2 prev = old.xy / max(abs(old.w), 1e-8) * sign(old.w) * .5 + .5;
+	bool entityReject = false;
+	if (p.movers.w != 0) {
+		uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
+		currentEntity.write(uint4(signature), xy);
+		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || old.w <= 0 || any(prev < 0) || any(prev >= 1));
+		if (p.movers.z != 0 && old.w > 0 && all(prev >= 0) && all(prev < 1)) {
+			uint last = previousEntity.read(min(uint2(prev * p.screen.zw), uint2(p.screen.zw) - 1)).r;
+			entityReject |= (last >> 16u) != (signature >> 16u);
+			if (guide.entity) {
+				float expected = old.z / old.w, sampled = float(as_type<half>(ushort(last & 65535u)));
+				entityReject |= abs(sampled - expected) > max(1e-5, abs(expected) * .015);
+			}
+		}
+	}
 	float2 velocity = (prev - uv) * p.screen.zw;
 	if (p.control.w != 0 || old.w <= 0 || !valid || any(abs(velocity) > p.screen.xy))
 		velocity = 0;
@@ -418,7 +452,7 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
 	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), 1), xy);
-	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), 0), xy);
+	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.entity ? 1 : 0), xy);
 	specular.write(half4(0), xy);
 	roughness.write(half4(1), xy);
 	guideDepth.write(float4(z), xy);
@@ -428,7 +462,10 @@ kernel void gi_pixel_trace(
 	float edited = changes.minimum.w * (1.0 - smoothstep(4.0, 12.0, distance));
 	// Invalidate history at changed nearby receivers on the publication frame. The
 	// geometry may be stationary while the surface that illuminated it has disappeared.
-	if (valid && changes.maximum.w > 0 && distance < 6.0)
+	// Root translation is known; independently animated limbs still need conservative temporal reuse.
+	if (guide.entity) edited = max(edited, any(abs(translation) > 1e-5) ? .6 : .25);
+	if (entityReject) edited = 1;
+	if (valid && (entityReject || (changes.maximum.w > 0 && distance < 6.0)))
 		velocity = p.screen.zw * 2.0;
 	motion.write(half4(half2(velocity), 0, 0), xy);
 	reactive.write(half4(valid ? edited : 1.0), xy);
@@ -492,7 +529,8 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 	float total = 0;
 	if (guide.coverage > 0 && z > 0 && abs(rasterDepth.read(xy).x - z) < 1e-7) {
 		float3 position = giUnproject(float2(xy) + .5, z, p);
-		if (p.settings.y == 0 && !guide.foliage) {
+		if (guide.entity) guide.coverage = float(replaced.read(xy).a);
+		if (p.settings.y == 0 && !guide.foliage && !guide.entity) {
 			bool fluid = false;
 			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
 			// Keep animated primary lava, including on the edge of a traced wall.
@@ -508,8 +546,8 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 			float4 sample = float4(raw.read(uv));
 			if (sample.a < .5)
 				continue;
-			float3 n = float3(guideNormal.read(uv).xyz);
-			if (dot(n, guide.normal) < .95)
+			half4 normalSample = guideNormal.read(uv);
+			if ((normalSample.w > .5h) != guide.entity || dot(float3(normalSample.xyz), guide.normal) < .95)
 				continue;
 			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
 			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);
