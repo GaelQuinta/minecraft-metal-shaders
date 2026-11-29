@@ -265,7 +265,11 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				/ max(float(shadeLumaH(wetAlbedo)), 1e-4) * sl.user0.w;
 		}
 #endif
-		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
+		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl
+#ifdef SO_GI_RECEIVER
+			, gi != nullptr && sl.giControl.w > 0.5 ? &gi->replaced : nullptr
+#endif
+			);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
@@ -732,7 +736,7 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 #ifdef SO_GI_RECEIVER
 	SoGiReceiver guide = {};
 	float weight = 0.0;
-	if (SO_GI && sl.giControl.z > 0.5 && !dims && !thin && !SHADE_CAMERA_UNDERWATER(sf)
+	if (SO_GI && sl.giControl.z > 0.5 && (!dims || netherLit) && !thin && !SHADE_CAMERA_UNDERWATER(sf)
 			&& debug == 0 && shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - sl.giScene.xyz;
 		float3 edge = min(local, sl.giScene.w - local);

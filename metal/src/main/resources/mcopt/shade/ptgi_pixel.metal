@@ -107,13 +107,22 @@ static float giMis(float a, float b) {
 	b /= m;
 	return a * a / (a * a + b * b);
 }
+// Side offsets share the otherwise unused power.w. Minecraft fluid levels are ninths
+// of a block. The same clipped rectangle drives both explicit and BSDF-hit PDFs.
+static float giSideBase(GiLight l, uint face) {
+	uint slot = face < 2 ? face : face - 2;
+	return float((uint(l.power.w) >> (slot * 4)) & 15u) / 9.0;
+}
+static float giFaceArea(GiLight l, uint face) {
+	return face / 2 == 1 ? 1.0 : l.position.w - giSideBase(l, face);
+}
 static uint giVisibleFaces(GiLight l, float3 p) {
 	uint mask = uint(l.distribution.w), visible = 0;
 	for (uint face = 0; face < 6; face++)
 		if (mask & (1u << face)) {
 			uint axis = face / 2;
 			float sign = (face & 1u) ? 1.0 : -1.0;
-			if ((p[axis] - l.position[axis]) * sign > .5)
+			if ((p[axis] - l.position[axis]) * sign > .5 * (axis == 1 ? l.position.w : 1.0))
 				visible |= 1u << face;
 		}
 	return visible;
@@ -131,7 +140,7 @@ static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, fl
 	float cosine = dot(normal, -direction);
 	if (!(visible & (1u << face)) || cosine <= 0)
 		return 0;
-	return selection * distance * distance / (float(popcount(visible)) * cosine);
+	return selection * distance * distance / (float(popcount(visible)) * giFaceArea(l, face) * cosine);
 }
 // A binary search by cell index avoids a per-hit loop over all emitters.
 static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
@@ -194,6 +203,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	}
 	float3 pos = l.position.xyz, normal = 0;
 	uint visible = 0;
+	float faceArea = 1;
 	bool surface = area && l.distribution.w > 0;
 	if (surface) {
 #ifdef GI_AREA_BSDF_ONLY
@@ -214,15 +224,21 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 			}
 		uint axis = face / 2;
 		normal = giFaceNormal(face);
-		pos[axis] += normal[axis] * .5;
-		float u = giRandom(rng), v = giRandom(rng);
-		pos[(axis + 1) % 3] += u - .5;
-		pos[(axis + 2) % 3] += v - .5;
+		faceArea = giFaceArea(l, face);
+		float3 extent = float3(1, l.position.w, 1);
+		pos[axis] += normal[axis] * extent[axis] * .5;
+		if (axis != 1) {
+			pos.y += .5 * giSideBase(l, face);
+			extent.y = faceArea;
+		}
+		uint u = (axis + 1) % 3, v = (axis + 2) % 3;
+		pos[u] += (giRandom(rng) - .5) * extent[u];
+		pos[v] += (giRandom(rng) - .5) * extent[v];
 	} else if (l.position.w > 0) {
 		float3 d = p - pos;
 		uint axis = abs(d.x) > abs(d.y) ? 0 : 1;
 		axis = abs(d[axis]) > abs(d.z) ? axis : 2;
-		pos[axis] += (d[axis] >= 0 ? .501 : -.501);
+		pos[axis] += copysign((axis == 1 ? l.position.w : 1.0) * .5 + .001, d[axis]);
 	}
 	float3 d = pos - p;
 	float d2 = dot(d, d), dist = sqrt(d2);
@@ -237,7 +253,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 		float cosLight = dot(normal, -direction);
 		if (cosLight <= 0)
 			return 0;
-		pdf = selection * d2 / (float(popcount(visible)) * cosLight);
+		pdf = selection * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
 		weight = giMis(pdf, cosine / GI_PI);
 #endif
@@ -302,7 +318,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			else
 				break;
 		}
-		if (p.settings.w > 1.5 && cells[cellIndex].albedo.w == 1 && any(cells[cellIndex].emission.rgb > 0))
+		if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
 			result += throughput *
 			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler) *
 			          (bounce > 0 ? p.settings.x : 1.0);
@@ -375,7 +391,7 @@ kernel void gi_pixel_trace(
 	if (valid && guide.foliage)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w == 3;
 	if (valid)
-		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 &&
+		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 && cells[giIndex(uint3(solid), side)].albedo.w < 4 &&
 		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||
 		         cells[giIndex(uint3(air), side)].albedo.w == 3);
 	float4 old = p.prevViewProj * float4(position, 1);
@@ -439,14 +455,15 @@ static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p) 
 // wet-film transmission. Normalizing by the face's mean texture preserves its
 // detail. Visible brightness has its own calibration; ray hits retain physical
 // estimator consistency with the light-directed surface samples.
-static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio, GiGrid cells,
-                                constant GiPixelParams &p) {
+static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio,
+                                GiGrid cells, constant GiPixelParams &p, thread bool &fluid) {
 	float3 local = position - p.grid.xyz;
 	int side = int(p.grid.w);
 	int3 solid = int3(floor(local - normal * .03)), air = int3(floor(local + normal * .03));
 	if (any(solid < 0) || any(solid >= side) || any(air < 0) || any(air >= side))
 		return 0;
 	device const GiCell &cell = cells[giIndex(uint3(solid), side)];
+	fluid = cell.albedo.w == 4;
 	if (cell.albedo.w != 1 || !any(cell.emission.rgb > 0))
 		return 0;
 	float neighbor = cells[giIndex(uint3(air), side)].albedo.w;
@@ -475,8 +492,12 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 	float total = 0;
 	if (guide.coverage > 0 && z > 0 && abs(rasterDepth.read(xy).x - z) < 1e-7) {
 		float3 position = giUnproject(float2(xy) + .5, z, p);
-		if (p.settings.y == 0 && !guide.foliage)
-			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p) * gpu[44];
+		if (p.settings.y == 0 && !guide.foliage) {
+			bool fluid = false;
+			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
+			// Keep animated primary lava, including on the edge of a traced wall.
+			if (fluid) return baseColor;
+		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
 		for (int i = 0; i < 4; i++) {

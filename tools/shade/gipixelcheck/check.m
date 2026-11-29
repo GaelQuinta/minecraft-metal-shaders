@@ -113,35 +113,37 @@ static void doorway(GiCell *cells, int n, BOOL open) {
 }
 // Numerical reference for a single visible emitter. The other 128 equal-power point
 // sources are physically behind the wall but remain eligible for sampling.
-static double expectedEmitter(simd_float3 receiver, bool surface) {
+static double expectedEmitter(simd_float3 receiver, float height) {
 	simd_float3 center = {10.5f, 9.5f, 10.5f};
-	if (!surface) {
+	if (height == 0) {
 		simd_float3 delta = center - receiver;
 		double d2 = simd_length_squared(delta);
 		return .8 * 2.4 * fmax(delta.z, 0) / (d2 * sqrt(d2));
 	}
+	center.y = 9 + .5f * height;
+	simd_float3 extent = {1, height, 1};
 	double sum = 0;
 	const int steps = 12;
 	for (int axis = 0; axis < 3; axis++)
 		for (int sign = -1; sign <= 1; sign += 2) {
 			simd_float3 faceCenter = center;
-			faceCenter[axis] += .5f * sign;
+			faceCenter[axis] += .5f * sign * extent[axis];
 			if ((receiver[axis] - faceCenter[axis]) * sign <= 0)
 				continue;
 			for (int v = 0; v < steps; v++)
 				for (int u = 0; u < steps; u++) {
 					simd_float3 q = faceCenter;
-					q[(axis + 1) % 3] += (u + .5f) / steps - .5f;
-					q[(axis + 2) % 3] += (v + .5f) / steps - .5f;
+					q[(axis + 1) % 3] += ((u + .5f) / steps - .5f) * extent[(axis + 1) % 3];
+					q[(axis + 2) % 3] += ((v + .5f) / steps - .5f) * extent[(axis + 2) % 3];
 					simd_float3 delta = q - receiver;
 					double d2 = simd_length_squared(delta);
-					sum += fmax(delta.z, 0) * fmax(-delta[axis] * sign, 0) / (d2 * d2);
+					sum += (axis == 1 ? 1 : height) * fmax(delta.z, 0) * fmax(-delta[axis] * sign, 0) / (d2 * d2);
 				}
 		}
 	return .8 * 2.4 * 1.5 * sum / (steps * steps);
 }
 static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
-                       GiCell *cells, GiParams *gp, float z, bool surface) {
+                       GiCell *cells, GiParams *gp, float z, float height) {
 	int n = gp->info[0];
 	memset(cells, 0, n * n * n * sizeof(*cells));
 	for (int y = 0; y < n; y++)
@@ -153,7 +155,8 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 				cells[giIndex(x, y, 2 + dz, n)].emission[0] = 2.4f;
 	GiCell *nearLight = cells + giIndex(10, 9, 10, n);
 	nearLight->emission[0] = 2.4f;
-	nearLight->albedo[3] = surface ? 1 : 0;
+	nearLight->albedo[3] = height == 0 ? 0 : height < 1 ? 4 : 1;
+	nearLight->sky[3] = height;
 	publish(g, cells, gp);
 	uint32_t binCount = g->current.binCount;
 	check(binCount > 1 && g->current.lightCount == 129, "many-light fixture spatial table");
@@ -168,7 +171,7 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 			    p.invViewProj, (simd_float4){(rx + .5f) / p.screen.x * 2 - 1, (ry + .5f) / p.screen.y * 2 - 1, z, 1});
 			simd_float3 q = h.xyz / h.w - p.grid.xyz;
 			q.z += .003f;
-			expected[x + y * s->w] = expectedEmitter(q, surface);
+			expected[x + y * s->w] = expectedEmitter(q, height);
 		}
 	double error[2] = {0};
 	for (int spatial = 0; spatial <= 1; spatial++) {
@@ -191,7 +194,7 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 			free(sample);
 		}
 		error[spatial] /= count;
-		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n", surface ? "area" : "point",
+		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n", height == 0 ? "point" : height < 1 ? "shallow" : "area",
 		       spatial ? "spatial" : "global", measured / count, reference / count, error[spatial]);
 		check(fabs(measured / reference - 1) < .06, "selection preserves analytic emitted energy within 6 percent");
 	}
@@ -227,6 +230,31 @@ static void skylightBoundary(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n", mean[0], mean[1]);
 	check(mean[0] < 1e-6 && mean[1] > .1,
 	      "escaped rays sample the exterior at the boundary instead of the interior light grid");
+}
+// A stepped pool over a solid bed. Buried emitters must contribute no sampling
+// probability, and the high cell's side starts at the adjacent liquid level.
+static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
+	int n = gp->info[0];
+	memset(cells, 0, n*n*n*sizeof(*cells));
+	for (int x = 9; x <= 12; x++) for (int z = 9; z <= 11; z++)
+		for (int y = 5; y <= 8; y++) cells[giIndex(x,y,z,n)].albedo[3] = 1;
+	for (int x = 10; x <= 11; x++) {
+		for (int y = 6; y <= 9; y++) {
+			GiCell *c = cells + giIndex(x,y,10,n);
+			c->albedo[3] = 4;
+			c->sky[3] = y < 9 ? 1 : x == 10 ? 2.f/9.f : 8.f/9.f;
+			c->emission[0] = 2.4f;
+		}
+	}
+	publish(g, cells, gp);
+	check(g->current.lightCount == 2 && g->current.areaLightCount == 2, "only exposed liquid cells emit");
+	GiLight *light = g->current.lights.contents;
+	check((int)light[0].distribution.w == (1|8|16|32), "low liquid side abutting taller liquid is hidden");
+	check((int)light[1].distribution.w == (1|2|8|16|32) && ((int)light[1].power.w & 15) == 2,
+	      "tall liquid side starts at the neighboring fluid height");
+	// Lower surface area 1 + 3*(2/9). Taller 1 + 3*(8/9) + (8-2)/9.
+	float low = 1 + 3*2.f/9.f, high = 1 + 3*8.f/9.f + 6.f/9.f;
+	check(fabs(light[0].areaDistribution.y - low/(low + high)) < 1e-6, "liquid selection tracks exposed area");
 }
 #include "transmission.h"
 int main(int argc, char **argv) {
@@ -526,8 +554,10 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "foliage composite");
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
-		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, false);
-		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, true);
+		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
+		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
+		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
+		fluidFaces(g, cells, &gp);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");

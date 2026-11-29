@@ -92,8 +92,9 @@ static inline float shadeDimsNoise(texture2d<half> mw, float2 p) {
 // p: camera-relative position. The terrain shader calls shadeLit2 once for every dimension (sky light and shadow 0 here)
 // and adds this term, so shadeLit2 is inlined once (code size / registers of the overworld path unchanged).
 static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
-                                constant ShadeLook &L) {
+                                constant ShadeLook &L, thread float3 *replaced = nullptr) {
 	float3 nn = float3(n);
+	float face = 1.0 - 0.06 * abs(nn.x) * (1.0 - abs(nn.y));
 	float3 side = 0.5 * (f.ambientToward.rgb + f.ambientAway.rgb);
 	float3 light = nn.y >= 0.0 ? mix(side, f.ambientSky.rgb, nn.y) : mix(side, f.ambientGround.rgb, -nn.y);
 	if (foliage || thin) light *= 1.15;
@@ -104,7 +105,9 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 		float h = exp(-max(yAbs - L.dimTint.y, 0.0) / 30.0);
 		float t = f.time.y;
 		float flick = 0.88 + 0.12 * sin(t * 1.3 + (f.cameraBlock.x + p.x) * 0.07) * sin(t * 0.7 + (f.cameraBlock.z + p.z) * 0.05);
-		light += f.horizon[SHADE_DP_LAVA].rgb * (up * h * flick);
+		float3 lava = f.horizon[SHADE_DP_LAVA].rgb * (up * h * flick);
+		light += lava;
+		if (replaced != nullptr) *replaced += float3(albedo) * lava * face;
 	} else {
 		float3 Ld = f.lightDirWorld.xyz;
 		float nl = dot(nn, Ld);
@@ -112,7 +115,6 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 		light += f.sunColor.rgb * (ndl * float(shadow));
 		if (L.flash.w > 0.0) light += float3(0.55, 0.75, 1.0) * (L.flash.w * 1.4 * saturate(dot(nn, L.flash.xyz) * 0.6 + 0.4));
 	}
-	float face = 1.0 - 0.06 * abs(nn.x) * (1.0 - abs(nn.y));
 	return float3(albedo) * light * face;
 }
 

@@ -16,6 +16,7 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
@@ -60,6 +61,15 @@ final class ShadeGiMaterials {
 
 	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */
 	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength) {
+		if (state.getBlock() == Blocks.LAVA) {
+			// A fluid surface emits over its exposed area. Source and flowing states use
+			// ninths of a block; a continuous column is full below its topmost cell.
+			float height = state.getFluidState().getHeight(level, pos);
+			cells.putFloat(offset+12, 4).putFloat(offset+28, Math.round(height*9)/9f);
+			float power = 2.4f * lightStrength;
+			cells.putFloat(offset+128, power).putFloat(offset+132, .28f*power).putFloat(offset+136, .045f*power).putFloat(offset+140, 1);
+			return;
+		}
 		if (solid) {
 			Material material = models.computeIfAbsent(state, ShadeGiMaterials::model);
 			boolean detailed = cells.getFloat(offset+12) != 2;

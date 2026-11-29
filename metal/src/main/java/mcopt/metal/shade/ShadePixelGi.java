@@ -115,10 +115,11 @@ public final class ShadePixelGi {
 			frame.invViewProj.get(0, p); reprojection.get(64, p); frame.view.get(128, p); frame.proj.get(192, p);
 			p.putFloat(256, (float)(ShadeChunkGi.originX() - frame.cameraX)).putFloat(260, (float)(ShadeChunkGi.originY() - frame.cameraY))
 				.putFloat(264, (float)(ShadeChunkGi.originZ() - frame.cameraZ)).putFloat(268, side);
+			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
 			for (int k = 0; k < 3; k++) {
 				p.putFloat(272 + k*4, frame.sky.lightDir[k]);
-				p.putFloat(288 + k*4, frame.sky.light[k]);
-				p.putFloat(304 + k*4, frame.sky.ambientSky[k]);
+				p.putFloat(288 + k*4, daylight ? frame.sky.light[k] : 0f);
+				p.putFloat(304 + k*4, daylight ? frame.sky.ambientSky[k] : 0f);
 			}
 			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());

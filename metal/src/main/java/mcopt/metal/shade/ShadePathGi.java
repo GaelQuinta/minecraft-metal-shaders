@@ -19,8 +19,9 @@ public final class ShadePathGi {
 			return;
 		}
 		if (failed) return;
-		// Stock lighting handles other dimensions and media. Retain the scene while swimming.
-		if (frame.dimension != ShadeFrame.DIM_OVERWORLD || frame.underwater) {
+		// Retain the scene while the camera is submerged. Dimension changes use a new ClientLevel.
+		boolean supportedDimension = frame.dimension == ShadeFrame.DIM_OVERWORLD || frame.dimension == ShadeFrame.DIM_NETHER;
+		if (!supportedDimension || frame.fogType != ShadeFrame.FOG_AIR) {
 			running = false;
 			if (world != null) ShadePixelGi.resetHistory();
 			return;

@@ -31,6 +31,17 @@ static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
 	int k = (p.x >> shift) + bricks * ((p.y >> shift) + bricks * (p.z >> shift));
 	a->bricks[k>>5] |= 1u << (k & 31);
 }
+// Fluids occupy the lower part of their cell. A flat top follows each block's
+// fluid level; identical neighbors share no geometry or emitting area.
+static float giSolidHeight(const GiCell *cell) {
+	float kind = cell->albedo[3];
+	if (kind == 4) return cell->sky[3];
+	return (kind == 1 || kind == -1) ? 1.f : 0.f;
+}
+static float giExposedArea(float height, float neighbor, int axis, int sign) {
+	if (axis == 1) return (sign > 0 ? height < 1 || neighbor == 0 : neighbor < 1) ? 1.f : 0.f;
+	return fmaxf(0, height - neighbor);
+}
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
 // area and treats the remaining emitters as point sources.
 static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uint32_t *count, uint32_t *areaCount,
@@ -50,17 +61,26 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 		if (weight <= 0)
 			continue;
 		int x = i % n, y = (i / n) % n, z = i / (n * n);
-		BOOL cube = c->albedo[3] == 1;
-		uint32_t mask = 0;
-		if (cube) {
+		float height = giSolidHeight(c), exposedArea = 0;
+		uint32_t mask = 0, sideBases = 0;
+		if (height > 0) {
 			for (int axis = 0; axis < 3; axis++)
 				for (int sign = -1; sign <= 1; sign += 2) {
 					int q[3] = {x, y, z};
 					q[axis] += sign;
 					if (q[axis] >= 0 && q[axis] < n) {
-						float a = giGridCell(grid, q[0] + n * (q[1] + n * q[2]))->albedo[3];
-						if (a == 0 || a == 2 || a == 3)
-							mask |= 1u << (axis * 2 + (sign > 0));
+						float neighbor = giSolidHeight(giGridCell(grid, q[0] + n * (q[1] + n * q[2])));
+						float area = giExposedArea(height, neighbor, axis, sign);
+						if (area > 0) {
+							uint32_t face = axis * 2 + (sign > 0);
+							mask |= 1u << face;
+							exposedArea += area;
+							if (axis != 1 && neighbor > 0) {
+								// Four nibble-sized side offsets in units of 1/9 block.
+								uint32_t slot = axis == 0 ? face : face - 2;
+								sideBases |= (uint32_t)lroundf(neighbor * 9) << (slot * 4);
+							}
+						}
 					}
 				}
 			if (!mask)
@@ -68,9 +88,9 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 		}
 		// Keep the light-selection PDF proportional to calibrated emitted flux.
 		// Surface gain 1.5 matches GI_SURFACE_POWER in ptgi_pixel.metal; point sources retain their calibrated power.
-		if (cube)
+		if (height > 0)
 			(*areaCount)++;
-		float areaWeight = weight * (cube ? 1.5f * __builtin_popcount(mask) : 4);
+		float areaWeight = weight * (height > 0 ? 1.5f * exposedArea : 4);
 		sum += weight;
 		areaSum += areaWeight;
 		if (*count == capacity) {
@@ -82,9 +102,9 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 			}
 			lights = larger;
 		}
-		lights[(*count)++] = (GiLight){.position = {x + .5f, y + .5f, z + .5f, cube ? 1 : 0},
-		                               .power = {c->emission[0], c->emission[1], c->emission[2], 0},
-		                               .distribution = {sum, weight, i, cube ? mask : 0},
+		lights[(*count)++] = (GiLight){.position = {x + .5f, y + (height > 0 ? height * .5f : .5f), z + .5f, height},
+		                               .power = {c->emission[0], c->emission[1], c->emission[2], (float)sideBases},
+		                               .distribution = {sum, weight, i, mask},
 		                               .areaDistribution = {areaSum, areaWeight, 0, 0}};
 	}
 	for (int i = 0; i < *count; i++) {
@@ -410,21 +430,21 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		GiVertices v = {0};
 		BOOL ok = YES;
 		for (int i = 0; i < 4096 && ok; i++) {
-			float solid = cells[i].albedo[3];
-			if (solid != 1 && solid != -1)
-				continue;
+			float height = giSolidHeight(&cells[i]);
+			if (height <= 0) continue;
 			int p[3] = {i % 16, (i / 16) % 16, i / 256};
-			simd_float3 min = {p[0], p[1], p[2]}, max = min + 1;
+			simd_float3 min = {p[0], p[1], p[2]}, max = min + (simd_float3){1, height, 1};
 			for (int axis = 0; axis < 3 && ok; axis++)
 				for (int sign = -1; sign <= 1; sign += 2) {
 					int nb[3] = {p[0], p[1], p[2]};
 					nb[axis] += sign;
-					if (nb[axis] >= 0 && nb[axis] < 16) {
-						float a = cells[giIndex(nb[0], nb[1], nb[2], 16)].albedo[3];
-						if (a == 1 || a == -1)
-							continue;
-					}
-					ok = giFace(&v, min, max, axis, sign, i);
+					float neighbor = 0;
+					if (nb[axis] >= 0 && nb[axis] < 16)
+						neighbor = giSolidHeight(&cells[giIndex(nb[0], nb[1], nb[2], 16)]);
+					if (giExposedArea(height, neighbor, axis, sign) <= 0) continue;
+					simd_float3 faceMin = min;
+					if (axis != 1) faceMin.y += neighbor;
+					ok = giFace(&v, faceMin, max, axis, sign, i);
 					if (!ok)
 						break;
 				}
