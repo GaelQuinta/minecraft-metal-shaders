@@ -135,7 +135,7 @@ public final class ShadePixelGi {
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
 			movingLights = ShadePathGi.traceMovingLights() && mcopt.metal.shade.light.DynLights.hasGiSources();
-			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLights ? 4 : 0));
+			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLights ? 4 : 0) | (Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 8 : 0));
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			ShadeEntityGeometry.begin(state);

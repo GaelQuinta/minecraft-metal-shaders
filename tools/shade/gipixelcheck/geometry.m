@@ -61,12 +61,12 @@ kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device 
 	if (hit.type == intersection_type::none)
 		return;
 	float3 n;
-	uint model = 0;
-	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n, &model);
+	uint model = 0; float2 plantUV=1e10;
+	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n, &model, hit.triangle_barycentric_coord, &plantUV);
 	float3 cell = float3(index % side, (index / side) % side, index / (side*side));
 	out[id].hit = float4(hit.distance, cells[index].albedo.w, float(index), float(hit.geometry_id));
 	out[id].color = float4(
-	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels, nullptr, model),
+	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels, nullptr, model, plantUV),
 	    dot(n, float3(1, 2, 3)));
 }
 )";
@@ -376,6 +376,210 @@ static void architecture(Fixture *f, NSString *dir) {
 	free(section);
 }
 
+static simd_float3 plantPush(simd_float3 p, simd_float3 center, float radius) {
+	float height = p.y > 10 ? 1 : 0;
+	simd_float2 r = p.xz - center.xz;
+	float dist = simd_length(r), t = fminf(1, fmaxf(0, (dist - .1f) / (radius - .1f)));
+	float f = 1 - t * t * (3 - 2 * t);
+	f *= f * (3 - 2 * f);
+	simd_float2 a = dist > .001 ? r / dist : (simd_float2){1, 0};
+	return p + (simd_float3){a.x * .55f, -.25f, a.y * .55f} * f * height;
+}
+static bool cpuPlantRay(simd_float3 ro, simd_float3 rd, simd_float3 v0, simd_float3 v1, simd_float3 v2,
+						simd_float3 *bary) {
+	simd_float3 e1 = v1 - v0, e2 = v2 - v0, h = simd_cross(rd, e2);
+	float det = simd_dot(e1, h);
+	if (det < .00001f)
+		return false;
+	float inv = 1 / det;
+	simd_float3 s = ro - v0, q = simd_cross(s, e1);
+	float u = simd_dot(s, h) * inv, v = simd_dot(rd, q) * inv, d = simd_dot(e2, q) * inv;
+	if (u < 0 || v < 0 || u + v > 1 || d < 0)
+		return false;
+	*bary = (simd_float3){u, v, d};
+	return true;
+}
+static void movingMeadow(Fixture *f, NSString *dir) {
+	char err[4096] = {0};
+	GiPixel *pixel = mc_gipixel_new(&f->ctx, fixtureShaders(dir).UTF8String, err, sizeof(err));
+	check(pixel != NULL, err);
+	GiScene original = f->g->current;
+	enum { N = 2 * 15 * 15 };
+	simd_float3 previous[4];
+	for (int frame = 0; frame < 5; frame++) {
+		simd_float3 camera = {10.f + frame, .5f + 10, 8.f + frame};
+		simd_float3 pusher = {frame % 2 ? 11.5f : 9.7f, 10, frame % 2 ? 11.5f : 10.f};
+		float sway[60] = {0};
+		sway[4] = 1;
+		sway[5] = 1;
+		sway[12] = 1;
+		sway[13] = 1;
+		sway[14] = 1;
+		sway[15] = 1;
+		sway[16] = pusher.x - camera.x;
+		sway[17] = pusher.y - camera.y;
+		sway[18] = pusher.z - camera.z;
+		sway[19] = 1.6;
+		sway[48] = 2;
+		if (frame == 3) {
+			sway[0] = .57;
+			sway[1] = .81;
+			sway[3] = .29;
+			sway[7] = 1.7;
+			sway[9] = .27;
+			sway[14] = 0;
+		}
+		if (frame == 4)
+			memset(sway, 0, sizeof(sway));
+		GiPixelParams p = {0};
+		p.grid = (simd_float4){-camera.x, -camera.y, -camera.z, 32};
+		GiScene view = original;
+		check(giWindPose(pixel, &view, &p, mc_frame_cmd(&f->enc), sway), "wind GPU refit");
+		f->g->current = view;
+		simd_float3 rest[4] = {{10.2, 9.85, 10.25}, {11.2, 9.85, 11.25}, {11.2, 10.85, 11.25}, {10.2, 10.85, 10.25}};
+		simd_float3 point[4];
+		for (int k = 0; k < 4; k++) {
+			if (!frame)
+				previous[k] = rest[k];
+			if (frame < 3) {
+				point[k] = plantPush(rest[k], pusher, 1.6);
+				continue;
+			}
+			if (frame == 4) {
+				point[k] = rest[k];
+				continue;
+			}
+			uint32_t hash = (10u * 73856093u) ^ (10u * 19349663u);
+			hash = (hash ^ (hash >> 13)) * 1274126177u;
+			float ph = (hash >> 16) * (6.2831853f / 65536.f);
+			float front = .5f + .5f * sinf(sway[7] - 10.7f * 6.2831853f / 24.f);
+			float wob = sinf(sway[1] + ph) + .4f * sinf(sway[3] + 2 * ph);
+			float weight = rest[k].y > 10 ? sway[9] : 0;
+			point[k] = rest[k] + weight * (simd_float3){.3f + .7f * front * front + .3f * wob, 0,
+														.3f * sinf(sway[0] + 1.7f * ph)};
+		}
+		int face[2][6] = {{0, 1, 2, 0, 2, 3}, {1, 3, 2, 1, 0, 3}};
+		TestRay rays[N];
+		float expected[N], channel[N];
+		for (int i = 0; i < N; i++) {
+			int sign = i < 225 ? 1 : -1;
+			float y = 9.82f + ((i % 15) + .371f) * .074f, z = 10.08f + (((i / 15) % 15) + .217f) * .096f;
+			simd_float3 ro = {sign > 0 ? 8 : 13, y, z}, rd = {sign, 0, 0};
+			rays[i] = (TestRay){.origin = {ro.x, ro.y, ro.z, 0}, .direction = {rd.x, rd.y, rd.z, 8}};
+			expected[i] = -1;
+			channel[i] = 0;
+			for (int s = 0; s < 2; s++)
+				for (int t = 0; t < 2; t++) {
+					int *v = &face[s][3 * t];
+					simd_float3 b;
+					if (!cpuPlantRay(ro, rd, point[v[0]], point[v[1]], point[v[2]], &b))
+						continue;
+					float u = (rest[v[0]].x - 10.2f) * (1 - b.x - b.y) + (rest[v[1]].x - 10.2f) * b.x +
+							  (rest[v[2]].x - 10.2f) * b.y;
+					if ((s == 0 && u < .5f) || (s == 1 && u >= .5f)) {
+						expected[i] = b.z;
+						channel[i] = s == 0 ? .5f : 1.f;
+					}
+				}
+		}
+		GiGeometry meta = ((GiGeometry *)view.instances.contents)[0];
+		GiWindSource *source = view.windSources[0];
+		NSUInteger word = (meta.info.x + source->firstVertex / 6) * 32 + meta.info.w;
+		id<MTLBuffer> flow = [f->ctx.device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> blit = [mc_frame_cmd(&f->enc) blitCommandEncoder];
+		[blit copyFromBuffer:view.faces sourceOffset:word * 2 toBuffer:flow destinationOffset:0 size:128];
+		[blit endEncoding];
+		TestHit *hit = query(f, dir, rays, N);
+		unsigned hits = 0, mismatched = 0;
+		float maxDepth = 0, maxRgb = 0, maxMotion = 0;
+		for (int s = 0; s < 2; s++)
+			for (int k = 0; k < 6; k++)
+				for (int axis = 0; axis < 3; axis++) {
+					int v = face[s][k];
+					float expectedMotion = point[v][axis] - previous[v][axis];
+					float got = ((__fp16 *)flow.contents)[s * 32 + 14 + k * 3 + axis];
+					maxMotion = fmaxf(maxMotion, fabsf(expectedMotion - got));
+				}
+		[flow release];
+		memcpy(previous, point, sizeof(previous));
+		for (int i = 0; i < N; i++) {
+			if ((hit[i].hit.x > 0) != (expected[i] > 0))
+				mismatched++;
+			if (expected[i] <= 0 || hit[i].hit.x <= 0)
+				continue;
+			hits++;
+			maxDepth = fmaxf(maxDepth, fabsf(expected[i] - hit[i].hit.x));
+			maxRgb = fmaxf(maxRgb, fabsf((i < 225 ? hit[i].color.x : hit[i].color.z) - channel[i]));
+		}
+		printf(
+			"POSED_PLANTS frame %d exact hits %u/%d mismatches %u max distance %.7f max color %.5f max velocity %.7f\n",
+			frame, hits, N, mismatched, maxDepth, maxRgb, maxMotion);
+		check(hits > 35 && !mismatched && maxDepth < .00004 && maxRgb < .00001 && maxMotion < .0004,
+			  "posed rays match independent camera, movement, alpha and hit UV");
+		free(hit);
+		f->g->current = original;
+	}
+	mc_gipixel_free(pixel);
+}
+static void meadow(Fixture *f, NSString *dir) {
+	// One front/back sprite pair on a single diagonal, offset to an adjacent
+	// voxel. Opposite winding uses a different material and asymmetric alpha.
+	const int x = 10, y = 10, z = 10, n = 32;
+	GiCell *section = calloc(4096, sizeof(GiCell));
+	memset(f->cells, 0, n * n * n * sizeof(GiCell));
+	GiCell *cell = section + giIndex(x, y, z, 16);
+	cell->albedo[3] = 2;
+	cell->sky[2] = -1;
+	cell->sky[3] = 2;
+	cell->faces[0][0] = .2;
+	cell->faces[0][1] = -.15;
+	cell->faces[0][2] = .25;
+	cell->faces[0][3] = -1;
+	cell->faces[1][0] = .5;
+	cell->faces[1][1] = .75;
+	cell->faces[1][2] = 1;
+	cell->faces[1][3] = 2;
+	cell->sky[0] = 1;
+	GiModelFace sheet[] = {
+		{.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 32, .material = 2},
+		{.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 64, .material = 3}};
+	GiDetail details[2] = {{.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {0, 2, 1, 0}, .mean = {1, 1, 1, 0}},
+						   {.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {2, 2, 1, 0}, .mean = {1, 1, 1, 0}}};
+	uint32_t colors[] = {0xffff0000, 0x00000000, 0x00000000, 0xff0000ff};
+	check(mc_gi_details(f->g, details, 2, colors, 4), "meadow material map");
+	for (int sz = 0; sz < 2; sz++)
+		for (int sy = 0; sy < 2; sy++)
+			for (int sx = 0; sx < 2; sx++)
+				check(mc_gi_chunk_put_models(f->g, sx, sy, sz, (!sx && !sy && !sz) ? section : f->cells, NULL, 0, sheet,
+											 2) > 0,
+					  "meadow section build");
+	check(mc_gi_chunks_submit(f->g, &f->gp), "meadow TLAS");
+	int status = 0;
+	for (int i = 0; i < 10000 && !status; i++) {
+		status = mc_gi_poll_publish(f->g, 1);
+		if (!status)
+			usleep(1000);
+	}
+	check(status == 1, "meadow publication");
+	TestRay r[4];
+	for (int k = 0; k < 4; k++) {
+		float u = k & 1 ? .8 : .2;
+		int sign = k < 2 ? 1 : -1;
+		r[k] = (TestRay){.origin = {x + .2f + u - sign * 2, y + .1f, z + .25f + u, 0}, .direction = {sign, 0, 0, 5}};
+	}
+	TestHit *h = query(f, dir, r, 4);
+	for (int k = 0; k < 4; k++)
+		printf("PLANT_RAY %d %.4f %.4f %.4f %.4f\n", k, h[k].hit.x, h[k].color.x, h[k].color.y, h[k].color.z);
+	bool red = h[0].hit.y == 2 && fabs(h[0].color.x - .5) < .0001;
+	bool blue = h[3].hit.y == 2 && fabs(h[3].color.z - 1) < .0001;
+	check(red && blue && h[1].hit.x < 0 && h[2].hit.x < 0,
+		  "alpha and material match the camera-facing sides of the planted card");
+	check(fabs(h[0].hit.x - 2) < .0001 && fabs(h[3].hit.x - 2) < .0001, "seed-offset plant distance");
+	printf("PASS seeded two-sided meadow card: sided alpha, biome RGB, exact distance outside owner voxel\n");
+	movingMeadow(f, dir);
+	free(h);
+	free(section);
+}
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		check(argc == 2, "shader directory argument");
@@ -389,6 +593,7 @@ int main(int argc, char **argv) {
 		check(f.g != NULL, error);
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
 		architecture(&f, [NSString stringWithUTF8String:argv[1]]);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]]);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
 		farScene(&f, [NSString stringWithUTF8String:argv[1]]);

@@ -55,3 +55,13 @@ For a manual offscreen-light check, build a sealed room with a white wall and a 
 The standalone Metal fixture checks the estimator against numerical references, exercises actual GPU intersections and verifies temporal behavior. The fixture builds with the macOS 15.2 SDK and later. Use a macOS 26 or newer SDK and runtime to exercise MetalFX denoising. [Native GPU test instructions](../../tools/shade/gipixelcheck/README.md)
 
 For gameplay performance, report physical drawable presentation timestamps separately from rendered frame intervals. Measure rendered frame intervals with a warmed world and fixed output size, world scale, preset and ray settings. Record the amount of the image covered by GI. A camera looking toward distant hills can have far fewer active receiver pixels than a camera in an enclosed workshop even when both frames report an active scene.
+
+## Grass and flowers
+
+**Lighting → Trace grass and flowers** enables nearby rooted cutout plant models. The setting defaults to off. The startup property is `-Dmcopt.shade.ptgi.meadow=true`.
+
+The tracer uses the seeded block model, its random placement offset, biome tint and both sides of each alpha-tested sprite. It preserves the raster triangle split when one corner bends around a passing entity. Wind and entity push use the terrain vertex shader’s displacement function. The compute pass refits affected section acceleration structures before tracing and stores each triangle’s current normal and previous-to-current vertex displacement. A short visibility ray checks that each traced receiver lies on the same posed surface as the raster pixel. The temporal filter keeps plant histories separate from terrain, actors and distant surfaces.
+
+The model uploader accepts vertical 45-degree rectangular cards with one tint index. Translucent, emitting, waterlogged and unsupported models keep the game's ordinary rendering. Each model can use up to 16 quads, with a limit of 2,048 plant quads per traced section. The ray scene and the raster wind's 48-block distance bound the pose updates. The setting does not load additional chunks.
+
+On the M4 Pro with a 20-core GPU at 1920 × 1200, a fixed 1,382-block grass field rendered at 96.8 FPS with grass tracing off and 76.8 FPS with wind and grass tracing on. All 4,167 measured presentation intervals in the eight matched phases stayed under 16.67 ms. The 5,528 moving quads used nine refitted sections and 15.2 MiB across three in-flight pose slots.

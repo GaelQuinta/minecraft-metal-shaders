@@ -297,6 +297,10 @@ static uint8_t ownSwayShadow[OWN_SWAY_BYTES];
 static id<MTLTexture> ownSwayTex, ownSwayZero;
 static int ownSwayOn;
 
+const void *mco_gi_plant_sway(void) {
+	const float *s = (const float *)ownSwayFrame;
+	return ownSwayOn && (s[9] > 0 || s[11] > 0 || (s[14] > 0 && s[15] > 0)) ? ownSwayFrame : NULL;
+}
 void mco_sway_frame(const void *bytes) {
 	memcpy(ownSwayFrame, bytes, OWN_SWAY_BYTES);
 	const float *f = (const float *) ownSwayFrame;

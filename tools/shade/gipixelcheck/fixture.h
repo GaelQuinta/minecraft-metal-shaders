@@ -17,6 +17,11 @@ void mc_render_reopen(Enc *enc) {
 	abort();
 }
 
+static const void *testPlantSway;
+const void *mco_gi_plant_sway(void) {
+	return testPlantSway;
+}
+
 static id<MTLTexture> testAtmosphere, testCloudDome;
 id<MTLTexture> mc_gi_atmosphere(void) { return testAtmosphere; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return testCloudDome; }

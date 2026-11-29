@@ -53,6 +53,13 @@ typedef struct {
 	GiActors *actors;
 	id<MTLBuffer> emptyActors, solarSamples, lightVertices;
 	GiDiffuseReuse reuse;
+	NSMutableArray *windSlots;
+	id lastWind;
+	id<MTLComputePipelineState> windPipeline;
+	bool windTried;
+	uint32_t windQuads, windSections, windFallbacks;
+	uint64_t windBytes;
+	double windMicros;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace;
@@ -83,6 +90,7 @@ typedef struct {
 	GiChanges edits;
 	int editFrames;
 } GiPixel;
+#import "mcgipixelmeadow.h"
 // Published after opaque lighting and valid for this world frame. The command buffer
 // retains its resources; GiPixel owns the texture while the water encoder borrows it.
 static id<MTLTexture> currentWaterLight;
@@ -298,6 +306,8 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->lightVertices release];
 	giReuseRelease(&s->reuse);
 	giActorsFree(s->actors);
+	[s->windSlots release];
+	[s->windPipeline release];
 	[s->vs release];
 	[s->fs release];
 	[s->wetFs release];
@@ -579,6 +589,15 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 		return s->denoiser ? 2 : 1;
 	}
 }
+void mc_gipixel_meadow_stats(GiPixel *s, double *out) {
+	if (!s || !out) return;
+	out[0] = s->windQuads;
+	out[1] = s->windSections;
+	out[2] = s->windBytes;
+	out[3] = s->windSlots.count;
+	out[4] = s->windMicros;
+	out[5] = s->windFallbacks;
+}
 id<MTLTexture> mc_gipixel_target(GiPixel *s, int i) {
 	return i == 0 ? s->material : i == 1 ? s->rasterDepth : s->replaced;
 }
@@ -679,7 +698,9 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
 	bool previouslyReused = s->reuse.ready, newEpoch;
-	bool reuse = giReusePrepare(&s->reuse, s->device, s->rayLibrary, cb, g, p, !actors->scene && !connected, &newEpoch);
+	// The deep diffuse cache assumes fixed visibility throughout its epoch.
+	bool staticVisibility = !actors->scene && !connected && s->windQuads == 0;
+	bool reuse = giReusePrepare(&s->reuse, s->device, s->rayLibrary, cb, g, p, staticVisibility, &newEpoch);
 	// A distant donor edit can change the entire visible room. Local voxel
 	// reactivity alone cannot reject the reconstructed radiance at its receiver.
 	if (previouslyReused != reuse || newEpoch) s->reset = 1;
@@ -1080,7 +1101,31 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 			[compose release];
 		}
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
-		GiScene *g = &gi->current;
+		GiScene *g = &gi->current, view;
+		s->windQuads = s->windSections = 0;
+		s->windMicros = 0;
+		const void *plantFrame = g->windSources.count ? mco_gi_plant_sway() : NULL;
+		static const simd_float4 restFrame[15];
+		if (!plantFrame && s->lastWind && g->windSources.count)
+			plantFrame = restFrame;
+		if (plantFrame) {
+			uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+			view = *g;
+			if (giWindPose(s, &view, p, cb, plantFrame))
+				g = &view;
+			else {
+				s->windFallbacks++;
+				s->lastWind = nil;
+			}
+			s->windMicros = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * .001;
+		} else if (s->windSlots && !g->windSources.count) {
+			[s->windSlots release];
+			s->windSlots = nil;
+			s->lastWind = nil;
+			s->windBytes = 0;
+		}
+		if (!plantFrame)
+			s->lastWind = nil;
 		id<MTLBuffer> gpu = mc_shade_gpu_buffer();
 		if (!gpu)
 			return 0;

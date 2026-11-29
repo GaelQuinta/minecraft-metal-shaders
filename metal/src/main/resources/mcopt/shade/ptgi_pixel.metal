@@ -23,27 +23,31 @@ static uint giTexel(float2 uv, uint offset, uint width, uint height, device cons
 	return texels[offset + pixel.x + pixel.y * width];
 }
 [[intersection(triangle, triangle_data, instancing)]]
-bool gi_cutout(float2 bary [[barycentric_coord]], device const GiCutout *data [[primitive_data]],
-               device const uint *texels [[buffer(0)]]) {
+bool gi_cutout(float2 bary [[barycentric_coord]], bool front [[front_facing]],
+			   device const GiCutout *data [[primitive_data]], device const uint *texels [[buffer(0)]]) {
 	GiCutout q = *data;
+	if ((q.offset & 0x80000000u) != 0 && !front)
+		return false;
+	q.offset &= 0x7fffffffu;
 	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
 	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
 }
-static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local,
-                                 device const GiDetail *details, device const uint *texels,
-                                 thread uint *conductor = nullptr, uint modelMaterial = 0) {
+static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local, device const GiDetail *details,
+								 device const uint *texels, thread uint *conductor = nullptr, uint modelMaterial = 0,
+								 float2 plantUV = float2(1e10)) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = cell.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
 	uint material = modelMaterial ? modelMaterial : uint(face.w);
 	if (material < 2)
 		return giMaterial(cell, normal);
 	GiDetail m = details[material - 2];
-	float4 p = float4(local, 1);
-	float2 uv = float2(dot(m.u, p), dot(m.v, p));
+	bool plant = modelMaterial && cell.faces[0].w < 0;
+	float4 p = float4(plant ? local - cell.faces[0].rgb : local, 1);
+	float2 uv = plant && plantUV.x < 32768 ? plantUV : float2(dot(m.u, p), dot(m.v, p));
 	uint2 xy = min(uint2(saturate(uv) * float2(m.texture.yz)), m.texture.yz - 1);
 	uint i = xy.x + xy.y * m.texture.y;
 	uint packed = texels[m.texture.x + i];
-	if (conductor && m.mean.w >= 1) {
+	if (!plant && conductor && m.mean.w >= 1) {
 		uint offset = texels[uint(m.mean.w)]; // second header word, offset is 1-based
 		if (offset)
 			*conductor = (texels[offset - 1 + i / 2] >> (16 * (i & 1))) & 65535;
@@ -51,6 +55,8 @@ static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float
 	float3 srgb = float3((packed >> 16) & 255u, (packed >> 8) & 255u, packed & 255u) / 255.0;
 	float3 linear = select(srgb / 12.92, pow((srgb + .055) / 1.055, float3(2.4)), srgb > .04045);
 	// Face RGB already includes the biome tint. Divide out only the untinted average.
+	if (plant)
+		return linear * cell.faces[1].rgb;
 	return modelMaterial ? linear : clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
 }
 struct GiLight {
@@ -652,14 +658,31 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
 static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
-                      thread float3 &materialNormal, thread uint *modelMaterial = nullptr) {
+					  thread float3 &materialNormal, thread uint *modelMaterial = nullptr, float2 bary = 0,
+					  thread float2 *plantUV = nullptr) {
 	uint index = instance.info[geometryID] + (primitiveID >> 1);
 	uint packed = faces[index];
 	if (modelMaterial)
 		*modelMaterial = packed & 0x8000u ? faces[index + instance.info.z] : 0;
 	uint local = packed & 4095u;
 	uint3 cell = uint3(local & 15u, (local >> 4) & 15u, local >> 8) + uint3(instance.origin.xyz);
-	materialNormal = giFaceNormal((packed >> 12) & 7u);
+	uint face = (packed >> 12) & 7u;
+	if (face < 6) {
+		materialNormal = giFaceNormal(face);
+	} else {
+		uint triangle = primitiveID & 1u;
+		device const ushort *attrib = faces + uint(instance.info.w + 32u * index);
+		uint oct = attrib[12 + triangle];
+		float2 o = float2(oct & 255u, oct >> 8) * (2. / 255.) - 1.;
+		float3 normal = float3(o, 1. - abs(o.x) - abs(o.y));
+		normal.xy += select(float2(saturate(-normal.z)), float2(-saturate(-normal.z)), normal.xy >= 0);
+		materialNormal = normalize(normal);
+		if (plantUV) {
+			device const half *uv = (device const half *)(attrib + 6 * triangle);
+			*plantUV = float2(uv[0], uv[1]) * (1. - bary.x - bary.y) + float2(uv[2], uv[3]) * bary.x +
+					   float2(uv[4], uv[5]) * bary.y;
+		}
+	}
 	return giIndex(cell, n);
 }
 // The near scene contains exact Minecraft geometry, including roofs, tunnels and cutouts.
@@ -792,7 +815,9 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	float3 normal;
 	uint side = uint(p.grid.w);
 	uint model = 0;
-	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal, &model);
+	float2 plantUV = 1e10;
+	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal, &model,
+						  hit.triangle_barycentric_coord, &plantUV);
 	float3 materialNormal = normal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -d) <= 0)
 		normal = -normal;
@@ -801,8 +826,8 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	float3 world = origin + d * hit.distance;
 	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
 	uint map = 0;
-	float3 f0 =
-	    giTexturedMaterial(cells[cell], materialNormal, world - block, sampler.details, sampler.texels, &map, model);
+	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, world - block, sampler.details, sampler.texels, &map,
+								   model, plantUV);
 	if ((map & 255u) != 255u || (map >> 8) == 0)
 		return 0;
 	float3 toSky = world + normal * .002;
@@ -940,8 +965,9 @@ static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAccel
 	float3 materialNormal;
 	uint side = uint(p.grid.w);
 	uint model = 0;
-	uint cell =
-	    giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal, &model);
+	float2 plantUV = 1e10;
+	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal,
+						  &model, hit.triangle_barycentric_coord, &plantUV);
 	float3 normal = materialNormal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -chosen.direction) <= 0)
 		normal = -normal;
@@ -950,8 +976,8 @@ static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAccel
 	float3 point = origin + chosen.direction * hit.distance;
 	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
 	uint map = 0;
-	float3 f0 =
-	    giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, &map, model);
+	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, &map,
+								   model, plantUV);
 	if ((map & 255u) != 255u || (map >> 8) == 0)
 		return 0;
 	float3 start = point + normal * .002, second = lamp.position - start;
@@ -1276,8 +1302,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
 			float3 materialNormal;
 			uint model = 0;
+			float2 plantUV = 1e10;
 			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n,
-			                           materialNormal, &model);
+									   materialNormal, &model, hit.triangle_barycentric_coord, &plantUV);
 			normal = materialNormal;
 			solarDonor = GI_HAS_APERTURES && cells[cellIndex].albedo.w == 1;
 			diffuseLightDonor = lightConnection && cells[cellIndex].albedo.w==1;
@@ -1291,7 +1318,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				          (bounce > 0 ? p.settings.x : 1.0);
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
-			                            GI_HAS_CONDUCTORS ? &conductor : nullptr, model);
+										GI_HAS_CONDUCTORS ? &conductor : nullptr, model, plantUV);
+			if (model && cells[cellIndex].faces[0].w < 0 && giRandom(rng) < .5)
+				normal = -normal;
 			if (GI_HAS_REUSE && !tail.training && bounce == bounces && cells[cellIndex].albedo.w == 1 &&
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
@@ -1408,6 +1437,7 @@ static uint giEntitySignature(half4 material, float depth) {
 	return 0x80000000u | (uv.x << 28u) | (uv.y << 25u) | (rgb.x << 22u) | (rgb.y << 19u) | (rgb.z << 16u)
 		| uint(as_type<ushort>(half(depth)));
 }
+static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p);
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
@@ -1449,9 +1479,34 @@ kernel void gi_pixel_trace(
 	int side = int(p.grid.w);
 	bool valid = !guide.mirror && !guide.far && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
-	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 &&
-	    (cells[giIndex(uint3(air), side)].albedo.w == 3 ||
-	     (cells[giIndex(uint3(air), side)].albedo.w == 2 && cells[giIndex(uint3(air), side)].sky.z < 0))) {
+	float3 bladeMotion = 0;
+	if (valid && guide.plant) {
+		// Identify the same alpha-tested triangle that produced the primary raster
+		// sample. Offset/sway can carry it into a neighboring voxel.
+		float3 front = giUnproject(float2(raster) + .5, 1., p);
+		float3 incident = normalize(position - front);
+		GiIntersector probe;
+		probe.assume_geometry_type(geometry_type::triangle);
+		auto chosen = probe.intersect(ray(local - .025 * incident, incident, .001, .034), scene, alpha);
+		valid = chosen.type == intersection_type::triangle && abs(chosen.distance - .025) < .006 &&
+				!(GI_HAS_ACTORS && actors.info.y && chosen.instance_id == actors.info.x);
+		if (valid) {
+			GiGeometry owner = geometry[chosen.instance_id];
+			uint index = owner.info[chosen.geometry_id] + (chosen.primitive_id >> 1);
+			valid = ((faces[index] >> 12) & 7u) >= 6u;
+			if (valid) {
+				device const half *delta = (device const half *)(faces + uint(owner.info.w + 32 * index) + 14 +
+																 9 * (chosen.primitive_id & 1u));
+				float2 bary = chosen.triangle_barycentric_coord;
+				bladeMotion = float3(delta[0], delta[1], delta[2]) * (1 - bary.x - bary.y) +
+							  float3(delta[3], delta[4], delta[5]) * bary.x +
+							  float3(delta[6], delta[7], delta[8]) * bary.y;
+			}
+		}
+	}
+	if (valid && !guide.entity && !guide.plant && cells[giIndex(uint3(solid), side)].albedo.w == 0 &&
+		(cells[giIndex(uint3(air), side)].albedo.w == 3 ||
+		 (cells[giIndex(uint3(air), side)].albedo.w == 2 && cells[giIndex(uint3(air), side)].sky.z < 0))) {
 		int3 swap = solid;
 		solid = air;
 		air = swap;
@@ -1462,11 +1517,13 @@ kernel void gi_pixel_trace(
 		device const GiCell &cutout = cells[giIndex(uint3(solid), side)];
 		valid = cutout.albedo.w == 3 || (cutout.albedo.w == 2 && cutout.sky.z < 0);
 	}
-	if (valid && !guide.entity)
+	if (valid && !guide.entity && !guide.plant)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 && cells[giIndex(uint3(solid), side)].albedo.w < 4 &&
 		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||
 		         cells[giIndex(uint3(air), side)].albedo.w == 3);
-	float3 translation = valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p) : float3(0);
+	float3 translation = guide.plant								? bladeMotion
+						 : valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p)
+																	: float3(0);
 	float4 old = p.prevViewProj * float4(position - translation, 1);
 	float2 prev = old.xy / max(abs(old.w), 1e-8) * sign(old.w) * .5 + .5;
 	bool entityReject = false, hasPrevious = false;
@@ -1496,15 +1553,27 @@ kernel void gi_pixel_trace(
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;
+		float3 rasterNormal = n;
 		float3 origin = local + n * .003;
 		GiPortalGuide aperture = {};
-		if (GI_HAS_APERTURES && p.sun.w > 0 && (any(p.sky.rgb > 0) || p.sun.w > 2.5))
+		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 0 && (any(p.sky.rgb > 0) || p.sun.w > 2.5))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
 		GiPortalGuide sunWindow = {};
-		if (GI_HAS_APERTURES && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
+		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
 			sunWindow = giSolarWindow(origin,n,air,side,cells,portals,p.lightDir.xyz);
 		}
 		for (uint i = 0; i < samples; i++) {
+			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
+			if (guide.plant) {
+				// Alternate the two lobes of a diffuse sheet. Each hemisphere gets
+				// a complete low-discrepancy angular sequence across successive frames.
+				bool back = ((sequence ^ giHash(sampleKey)) & 1u) != 0;
+				n = back ? -rasterNormal : rasterNormal;
+				origin = local + n * .003;
+				if (back)
+					sampleKey ^= 0x17e58d5fu;
+				sequence >>= 1;
+			}
 			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
@@ -1538,9 +1607,8 @@ kernel void gi_pixel_trace(
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true});
 			float pdf, weight;
-			float3 direction = giGuidedDirection(
-			    origin, n, giScreenSample(xy,xy.x + xy.y * uint(p.screen.z), budget.first + i), aperture, pdf,
-			    weight);
+			float3 direction =
+				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
 			if (weight > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
@@ -1553,6 +1621,7 @@ kernel void gi_pixel_trace(
 			}
 		}
 		light *= float3(mat.rgb) / float(samples);
+		n = rasterNormal;
 	}
 	if ((p.movers.w & 1u) != 0) {
 		// Terrain uses the otherwise-unused low history bits. Reject an appearing
@@ -1566,7 +1635,7 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
 	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), 1), xy);
-	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.entity ? 1 : 0), xy);
+	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.plant ? 3 : guide.entity ? 1 : 0), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);
 	// The validity mask disables denoising; this separate mask only reduces temporal reuse.
@@ -1575,6 +1644,8 @@ kernel void gi_pixel_trace(
 	// Invalidate history at changed nearby receivers on the publication frame. The
 	// geometry may be stationary while the surface that illuminated it has disappeared.
 	// Root translation is known; independently animated limbs still need conservative temporal reuse.
+	if (guide.plant)
+		edited = max(edited, saturate(length(bladeMotion) * 5));
 	if (guide.entity) edited = max(edited, any(abs(translation) > 1e-5) ? .6 : .25);
 	if (entityReject) edited = 1;
 	if (valid && (entityReject || (changes.maximum.w > 0 && distance < 6.0)))
@@ -1660,13 +1731,14 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			return giComposeResult(float4(clamp(color + float3(reflection.rgb)*weight, 0.0, 60000.0), baseColor.a), float3(mat.rgb)*weight);
 		}
 		float3 position = giUnproject(float2(xy) + .5, z, p);
-		if (guide.entity) guide.coverage = float(replaced.read(xy).a);
-        if (guide.far) {
+		if (guide.entity || guide.plant)
+			guide.coverage = float(replaced.read(xy).a);
+		if (guide.far) {
             float3 at=position-far.origin.xyz, origin=at;
             uint metadata=0;
             guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
         }
-		if (p.settings.y == 0 && !guide.foliage && !guide.entity && !guide.far) {
+		if (p.settings.y == 0 && !guide.plant && !guide.foliage && !guide.entity && !guide.far) {
 			bool fluid = false;
 			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
 			// Keep animated primary lava, including on the edge of a traced wall.
@@ -1690,7 +1762,11 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			if (sample.a < .5)
 				continue;
 			half4 normalSample = guideNormal.read(uv);
-			if (normalSample.w != (guide.far ? 2.h : guide.entity ? 1.h : 0.h) || dot(float3(normalSample.xyz), guide.normal) < .95)
+			if (normalSample.w != (guide.plant	  ? 3.h
+								   : guide.far	  ? 2.h
+								   : guide.entity ? 1.h
+												  : 0.h) ||
+				dot(float3(normalSample.xyz), guide.normal) < .95)
 				continue;
 			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
 			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);
@@ -1710,9 +1786,9 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 					GiGuide bridge = giUnpackGuide(material.read(mid).a);
 					float midDepth = depth.read(mid);
 					if (bridge.coverage <= 0 || bridge.entity || bridge.mirror || bridge.far ||
-					    bridge.foliage != guide.foliage || dot(bridge.normal, guide.normal) < .95 ||
-					    abs(rasterDepth.read(mid).x - midDepth) >= 1e-7 ||
-					    abs(dot(giUnproject(float2(mid) + .5, midDepth, p) - position, guide.normal)) > .04)
+						bridge.plant != guide.plant || bridge.foliage != guide.foliage ||
+						dot(bridge.normal, guide.normal) < .95 || abs(rasterDepth.read(mid).x - midDepth) >= 1e-7 ||
+						abs(dot(giUnproject(float2(mid) + .5, midDepth, p) - position, guide.normal)) > .04)
 						continue;
 				}
 				float2 delta = float2(c) - q;

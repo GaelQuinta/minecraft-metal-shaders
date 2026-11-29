@@ -78,6 +78,9 @@ final class ShadeGiTextures {
 			corners |= 1 << ((v.get(a) > (minU+maxU)*.5f ? 1 : 0) + (v.get(b) > (minV+maxV)*.5f ? 2 : 0));
 		}
 		if (corners != 15) return null;
+		return affineMapping(q);
+	}
+	static float[][] affineMapping(BakedQuad q) {
 		var p = q.position0();
 		var e1 = new org.joml.Vector3f(q.position1()).sub(p);
 		var e2 = new org.joml.Vector3f(q.position3()).sub(p);

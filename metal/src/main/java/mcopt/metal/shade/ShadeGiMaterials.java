@@ -178,6 +178,23 @@ final class ShadeGiMaterials {
 			cells.putFloat(channel, -cells.getFloat(channel));
 		cells.putFloat(medium + 12, -fluid.getHeight(level, pos));
 	}
+	static void writePlant(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos,
+						   int tintIndex) {
+		var delta = state.getOffset(pos);
+		cells.putFloat(offset + 32, (float)delta.x)
+			.putFloat(offset + 36, (float)delta.y)
+			.putFloat(offset + 40, (float)delta.z)
+			.putFloat(offset + 44, -1);
+		int tint = 0xffffff;
+		if (tintIndex >= 0) {
+			var source = Minecraft.getInstance().getBlockColors().getTintSource(state, tintIndex);
+			if (source != null)
+				tint = source.colorInWorld(state, level, pos);
+		}
+		for (int c = 0; c < 3; c++)
+			cells.putFloat(offset + 48 + 4 * c, LINEAR[(tint >> (16 - 8 * c)) & 255]);
+		cells.putFloat(offset + 60, ShadeFoliage.tracedPlantClass(state));
+	}
 
 	static void writeWater(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
 		putWaterDensity(cells, offset, level, pos);

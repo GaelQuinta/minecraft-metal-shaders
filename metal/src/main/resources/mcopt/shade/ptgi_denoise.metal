@@ -8,11 +8,15 @@ static uint giFilterSurface(float4 n, float depth) {
 	float2 oct = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-8);
 	if (n.z < 0) oct = (1 - abs(oct.yx)) * select(float2(-1), float2(1), oct >= 0);
 	uint2 code = uint2(round(saturate(oct * .5 + .5) * 127));
-	return uint(as_type<ushort>(half(depth))) | (code.x << 16) | (code.y << 23) | ((uint(n.w) + 1) << 30);
+	// Positive reverse-Z depth leaves its half sign bit available as a validity
+	// bit. The class occupies two independent bits, including crossed plants (3).
+	return (uint(as_type<ushort>(half(depth))) & 0x7fffu) | 0x8000u | (code.x << 16) | (code.y << 23) |
+		   (uint(n.w) << 30);
 }
 static bool giFilterAccept(uint history, float4 n, float z) {
-	if ((history >> 30) != uint(n.w) + 1) return false;
-	float storedZ = float(as_type<half>(ushort(history)));
+	if (!(history & 0x8000u) || (history >> 30) != uint(n.w))
+		return false;
+	float storedZ = float(as_type<half>(ushort(history & 0x7fffu)));
 	if (abs(z - storedZ) > max(1e-6, abs(z) * .012)) return false;
 	float2 oct = float2((history >> 16) & 127, (history >> 23) & 127) * (2. / 127.) - 1.;
 	float3 old = float3(oct, 1 - abs(oct.x) - abs(oct.y));

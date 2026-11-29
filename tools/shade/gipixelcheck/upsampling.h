@@ -50,5 +50,27 @@ static void checkThinUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> sce
 		free(frame);
 		check(covered==(kind==0),"reconstruct only the connected, coplanar, matching terrain sample");
 	}
+    // An interpolated leaf may cross a voxel border, but an opaque wall cannot
+    // bridge disconnected pieces of foliage, even at identical depth and normal.
+    p.invViewProj.columns[0].x=w*.06f;
+    p.invViewProj.columns[1].y=h*.06f;
+    p.invViewProj.columns[3].x=.90f;
+    _Float16 blade[4]={.8,.8,.8,0};
+    uint16_t leafPayload=0x7000u+32u+(16u<<6);
+    memcpy(blade+3,&leafPayload,2);
+    fill(e,s->replaced,sample,8);
+    for(int test=0;test<4;test++){
+        fill(e,s->material,zero,8);
+        giWriteTestTexel(e,s->material,x,y,blade,8);
+        giWriteTestTexel(e,s->material,sx,sy,blade,8);
+        if(test!=2) giWriteTestTexel(e,s->material,mx,my,test==1?material:blade,8);
+        _Float16 leafNormal[4]={0,0,1,test==3?0:3};
+        giWriteTestTexel(e,s->normal,u,v,leafNormal,8);
+        giWriteTestTexel(e,s->depth,u,v,&z,4);
+        giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,s->composites[@(scene.pixelFormat<<1)],s->output,&g->current,false);
+        float *frame=pixels(e,scene);bool covered=frame[4*(x+w*y)+1]>.4f;free(frame);
+        check(covered==(test==0),"reconstruct only continuous foliage with the same receiver class");
+    }
+    printf("UPSAMPLE thin foliage spans a block border; terrain bridge, gap and terrain history rejected\n");
 	printf("UPSAMPLE thin connected terrain recovered, gap, reversed normal, parallel offset and entity rejected\n");
 }

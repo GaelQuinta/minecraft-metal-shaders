@@ -31,11 +31,20 @@ static inline half giPackFarGuide(half3 n, float coverage, bool foliage) {
     return as_type<half>(ushort(0xc400u + (band << 10u) + uint(round(saturate(coverage) * 1023.0))));
 }
 
+// The live geometric normal of a crossed plant. Range coverage is in replaced.a.
+static inline half giPackPlantGuide(float3 n) {
+	float2 oct = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+	if (n.z < 0)
+		oct = (1.0 - abs(oct.yx)) * select(float2(-1), float2(1), oct >= 0);
+	uint2 q = uint2(round(saturate(.5 + .5 * oct) * float2(63, 31)));
+	return as_type<half>(ushort(0x7000u + q.x + (q.y << 6)));
+}
 struct GiGuide {
 	float3 normal;
 	float coverage;
 	bool foliage;
 	bool entity;
+	bool plant;
 	bool mirror;
 	bool far;
 };
@@ -43,6 +52,17 @@ static inline GiGuide giUnpackGuide(half alpha) {
 	uint payload = as_type<ushort>(alpha);
 	uint band = payload >> 11u;
 	GiGuide g = {};
+	if (payload >= 0x7000u && payload < 0x7800u) {
+		uint bits = payload - 0x7000u;
+		float2 oct = float2(bits & 63u, bits >> 6) * float2(2.0 / 63, 2.0 / 31) - 1.;
+		float3 n = float3(oct, 1 - abs(oct.x) - abs(oct.y));
+		float t = saturate(-n.z);
+		n.xy += select(float2(t), float2(-t), n.xy >= 0);
+		g.normal = normalize(n);
+		g.coverage = 1;
+		g.plant = true;
+		return g;
+	}
 	if (payload >= 0x8400u && payload <= 0xc3ffu) {
 		uint bits = payload - 0x8400u;
 		float2 oct = float2(bits & 127u, bits >> 7u) * (2.0 / 127.0) - 1.0;

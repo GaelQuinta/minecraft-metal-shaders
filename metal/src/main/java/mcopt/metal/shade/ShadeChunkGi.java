@@ -29,7 +29,9 @@ import static java.lang.foreign.ValueLayout.*;
 final class ShadeChunkGi {
 	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
 	private static final long SCAN_BUDGET_NS = 950_000;
-	private static boolean architecture = true;
+	private static boolean architecture = true, meadow;
+	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
+	private static int plantFaces;
 	private static final ShadeGiSections sections = new ShadeGiSections();
 	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
 	private static ShadeEndColumns.Column scanningColumn;
@@ -124,8 +126,11 @@ final class ShadeChunkGi {
 		float emission = ShadePbr.strength("emission");
 		boolean waterChanged = ShadeGiMaterials.updateWater();
 		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
-		if (lightStrength != strength || pbrStrength != emission || waterChanged || captureModels != architecture) {
+		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
+		if (capturePlants != meadow || lightStrength != strength || pbrStrength != emission || waterChanged ||
+			captureModels != architecture) {
 			architecture = captureModels;
+			meadow = capturePlants;
 			lightStrength = strength;
 			pbrStrength = emission;
 			sections.invalidate();
@@ -191,7 +196,7 @@ final class ShadeChunkGi {
 		if (scanning == null) return false;
 		scanRevision = scanning.version;
 		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
-		cursor = boxCount = 0;
+		cursor = boxCount = plantFaces = 0;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
 		LevelChunkSection section = scanning.chunk == null || index < 0 || index >= level.getSectionsCount() ? null : scanning.chunk.getSection(index);
@@ -207,8 +212,15 @@ final class ShadeChunkGi {
 			int lx = cursor & 15, ly = cursor>>4 & 15, lz = cursor>>8;
 			BlockState block = palette == null ? AIR : palette.valueFor(indices[(ly<<8) | (lz<<4) | lx]);
 			pos.set(ox+lx, oy+ly, oz+lz);
-			var model = !architecture || block.isSolidRender() || block.isAir() ? null : ShadeGiArchitecture.get(block, pos);
+			var model = (!architecture && !meadow) || block.isSolidRender() || block.isAir()
+							? null
+							: ShadeGiArchitecture.get(block, pos, architecture, meadow);
 			boolean modeled = model != null && model.count() > 0;
+			if (modeled && model.plant()) {
+				modeled = plantFaces + model.count() <= MAX_PLANT_QUADS_PER_SECTION;
+				if (modeled)
+					plantFaces += model.count();
+			}
 			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
 			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 :
 				modeled || shape.length > 0 ? 2 : 0;
@@ -218,7 +230,11 @@ final class ShadeChunkGi {
 				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
-			if (solid == 2 && modeled) cells.putFloat(off+24, -(model.first()+1)).putFloat(off+28, model.count());
+			if (solid == 2 && modeled) {
+				cells.putFloat(off + 24, -(model.first() + 1)).putFloat(off + 28, model.count());
+				if (model.plant())
+					ShadeGiMaterials.writePlant(cells, off, block, level, pos, model.tint());
+			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
 			else if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);

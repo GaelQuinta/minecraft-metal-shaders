@@ -67,6 +67,10 @@ public final class ShadeMsl {
 	private ShadeMsl() {
 	}
 
+	public static String expandTerrainWind(String terrain) {
+		return terrain.replace("#include \"../shade/plant_sway.metal\"", resource("plant_sway.metal"));
+	}
+
 	public static String resource(String name) {
 		try (InputStream in = ShadeMsl.class.getResourceAsStream("/mcopt/shade/" + name)) {
 			return new String(Objects.requireNonNull(in, name).readAllBytes(), StandardCharsets.UTF_8);

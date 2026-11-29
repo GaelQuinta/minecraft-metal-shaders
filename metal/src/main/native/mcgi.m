@@ -2,6 +2,15 @@
 // Experimental bounded diffuse path-traced GI. Jobs run asynchronously on the device queue, at most one in flight.
 #import "mcgi.h"
 #include "mcgicells.h"
+#import "mcgimeadow.h"
+@implementation GiWindSource
+- (void)dealloc {
+	[rest release];
+	[hitAttributes release];
+	[descriptor release];
+	[super dealloc];
+}
+@end
 #include <stdio.h>
 static void giChunksFree(GiState *s);
 static void giChunksPoll(GiState *s);
@@ -18,6 +27,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->instances release];
 	[s->instanceDescriptors release];
 	[s->leaves release];
+	[s->windSources release];
 	[s->details release];
 	[s->texels release];
 	memset(s, 0, sizeof(*s));
@@ -293,7 +303,8 @@ typedef struct { uint8_t u0, v0, u1, v1; } GiMirrorRect;
 typedef struct GiChunk {
 	atomic_int refs;
 	int x, y, z, boxCount;
-	uint32_t opaqueFaces, faceCount, firstModel;
+	uint32_t opaqueFaces, faceCount, firstModel, firstPlant;
+	GiWindSource *wind;
 	uint16_t *modelMaterials;
 	GiSectionCells cells;
 	GiBox *boxes;
@@ -322,6 +333,7 @@ static void giChunkFree(GiChunk *c) {
 	free(c->modelMaterials);
 	free(c->portalCorners);
 	free(c->mirrorRects);
+	[c->wind release];
 	[c->scene release];
 	[c->job release];
 	free(c);
@@ -395,8 +407,15 @@ typedef struct {
 	uint16_t minimum[3], maximum[3], flags, material;
 } GiModelFace;
 _Static_assert(sizeof(GiModelFace) == 16, "GI baked face ABI");
+static uint16_t giWindNormal(simd_float3 n) {
+	n /= fabsf(n.x) + fabsf(n.y) + fabsf(n.z);
+	simd_float2 o = n.xy;
+	if (n.z < 0)
+		o = (simd_float2){(1 - fabsf(n.y)) * copysignf(1, n.x), (1 - fabsf(n.x)) * copysignf(1, n.y)};
+	return (uint16_t)lroundf((.5f + .5f * o.x) * 255) | (uint16_t)(lroundf((.5f + .5f * o.y) * 255) << 8);
+}
 static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids, unsigned idCount,
-                         const GiModelFace *models, int modelCount, int detailCount, bool cutout) {
+						 const GiModelFace *models, int modelCount, int detailCount, bool cutout, bool plantsOnly) {
 	for (unsigned i = 0; i < idCount; i++) {
 		int cell = ids[i], first = -(int)cells[cell].sky[2] - 1, count = (int)cells[cell].sky[3];
 		if (!models || first < 0 || count < 1 || count > 96 || first > modelCount - count)
@@ -407,10 +426,13 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 			if (((face->flags & 8) != 0) != cutout)
 				continue;
 			unsigned direction = face->flags & 7;
-			if (direction >= 6 || face->material < 2 || face->material - 2 >= detailCount)
+			bool plant = direction >= 6;
+			if (plant != plantsOnly)
+				continue;
+			if ((plant && cells[cell].faces[0][3] != -1) || face->material < 2 || face->material - 2 >= detailCount)
 				return false;
 			int axis = direction / 2, sign = (direction & 1) ? 1 : -1;
-			if ((face->flags & 16) && face->minimum[axis] == (sign > 0 ? 32768 : 0)) {
+			if (!plant && (face->flags & 16) && face->minimum[axis] == (sign > 0 ? 32768 : 0)) {
 				int nb = p[axis] + sign;
 				if (nb >= 0 && nb < 16 && cells[cell + sign * (1 << (4 * axis))].albedo[3] == 1)
 					continue;
@@ -420,7 +442,27 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 				lo[a] = p[a] + face->minimum[a] * (1.f / 32768);
 				hi[a] = p[a] + face->maximum[a] * (1.f / 32768);
 			}
-			if (!giFace(v, lo, hi, axis, sign, cell))
+			if (plant) {
+				// Two actual diagonal planes supply the four double-sided faces. Retain the
+				// baked winding and UV for asymmetric sprites on opposite sides.
+				simd_float3 offset = {cells[cell].faces[0][0], cells[cell].faces[0][1], cells[cell].faces[0][2]};
+				lo += offset;
+				hi += offset;
+				if (!giFace(v, lo, hi, 0, 1, cell))
+					return false;
+				bool rising = direction == 6;
+				simd_float4 q[4] = {{lo.x, lo.y, rising ? lo.z : hi.z, 0},
+									{hi.x, lo.y, rising ? hi.z : lo.z, 0},
+									{hi.x, hi.y, rising ? hi.z : lo.z, 0},
+									{lo.x, hi.y, rising ? lo.z : hi.z, 0}};
+				// (p1-p0) × (p2-p0) points toward negative X for a rising XZ slope.
+				bool reverse = ((face->flags & 32) != 0) != rising;
+				const int forward[] = {0, 1, 2, 0, 2, 3}, backward[] = {0, 2, 1, 0, 3, 2};
+				int diagonal = (face->flags & 64) ? 1 : 0;
+				for (int k = 0; k < 6; k++)
+					v->data[v->count - 6 + k] = q[(diagonal + (reverse ? backward[k] : forward[k])) & 3];
+				v->faces[v->count / 6 - 1] = (uint16_t)(cell | (direction << 12));
+			} else if (!giFace(v, lo, hi, axis, sign, cell))
 				return false;
 			v->faces[v->count / 6 - 1] |= 0x8000;
 			// w is scratch metadata. The BLAS reads only the XYZ vertex components.
@@ -509,7 +551,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		}
 		int detailCount = (int)(s->details.length / sizeof(GiDetail));
 		if (ok)
-			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, false);
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, false, false);
 		c->opaqueFaces = (uint32_t)(v.count / 6);
 		// Leaves are a separate non-opaque geometry. Solid triangles retain the hardware
 		// fast path; only cutout triangles invoke an intersection function.
@@ -532,7 +574,10 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 					}
 			}
 		if (ok)
-			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true);
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, false);
+		c->firstPlant = (uint32_t)(v.count / 6);
+		if (ok)
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true, true);
 		if (c->cornerCount) {
 			c->portalCorners = malloc(c->cornerCount * sizeof(*corners));
 			if (c->portalCorners)
@@ -564,6 +609,20 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		}
 		if (v.count) {
 			id<MTLDevice> d = s->ctx->device;
+			for (uint32_t f = c->firstPlant; f < c->faceCount; f++) {
+				simd_float4 *q = v.data + 6 * f;
+				const GiCell *cell = cells + (c->faces[f] & 4095);
+				simd_float3 lo = q[0].xyz, hi = lo;
+				for (int k = 1; k < 6; k++) {
+					lo = simd_min(lo, q[k].xyz);
+					hi = simd_max(hi, q[k].xyz);
+				}
+				simd_float3 mid = (lo + hi) * .5f;
+				q[0].w = (uint32_t)lroundf(cell->sky[0] * 15) * 8u + (uint32_t)cell->faces[1][3];
+				q[1].w = mid.x;
+				q[2].w = mid.y;
+				q[3].w = mid.z;
+			}
 			id<MTLBuffer> vertices = [[d newBufferWithBytes:v.data
 			                                         length:v.count * sizeof(*v.data)
 			                                        options:MTLResourceStorageModeShared] autorelease];
@@ -608,11 +667,14 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 						return 0;
 					}
 					GiDetail m = detail[id];
-					data[t].offset = m.texture.x;
+					data[t].offset = m.texture.x | (face >= 6 ? 0x80000000u : 0);
 					data[t].width = m.texture.y;
 					data[t].height = m.texture.z;
 					for (int k = 0; k < 3; k++) {
 						simd_float4 p = {a[k].x - cell % 16, a[k].y - (cell / 16) % 16, a[k].z - cell / 256, 1};
+						if (face >= 6)
+							for (int d = 0; d < 3; d++)
+								p[d] -= cells[cell].faces[0][d];
 						data[t].uv[k] = (simd_float2){simd_dot(m.u, p), simd_dot(m.v, p)};
 					}
 				}
@@ -632,6 +694,32 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 			MTLPrimitiveAccelerationStructureDescriptor *desc =
 			    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
 			desc.geometryDescriptors = geometries;
+			if (c->firstPlant < c->faceCount) {
+				desc.usage = MTLAccelerationStructureUsageRefit;
+				c->wind = [GiWindSource new];
+				c->wind->world = (simd_int3){16 * x, 16 * y, 16 * z};
+				c->wind->rest = [vertices retain];
+				c->wind->descriptor = [desc retain];
+				c->wind->firstVertex = 6 * c->firstPlant;
+				c->wind->quads = c->faceCount - c->firstPlant;
+				c->wind->hitAttributes = [[NSMutableData alloc] initWithLength:c->wind->quads * 32 * sizeof(uint16_t)];
+				c->wind->retainedBytes = vertices.allocatedSize + cutout.allocatedSize + c->wind->hitAttributes.length;
+				uint16_t *words = c->wind->hitAttributes.mutableBytes;
+				const GiCutout *alpha = cutout.contents;
+				for (uint32_t q = 0; q < c->wind->quads; q++) {
+					size_t face = c->firstPlant + q;
+					c->wind->maxSky = MAX(c->wind->maxSky, (uint32_t)v.data[6 * face].w >> 3);
+					for (uint32_t t = 0; t < 2; t++) {
+						const GiCutout *cut = alpha + 2 * (face - c->opaqueFaces) + t;
+						const simd_float4 *vs = v.data + 6 * face + 3 * t;
+						for (uint32_t k = 0; k < 3; k++) {
+							_Float16 uv[2] = {cut->uv[k].x, cut->uv[k].y};
+							memcpy(words + 32 * q + 6 * t + 2 * k, uv, sizeof(uv));
+						}
+						words[32 * q + 12 + t] = giWindNormal(simd_cross(vs[1].xyz - vs[0].xyz, vs[2].xyz - vs[0].xyz));
+					}
+				}
+			}
 			MTLAccelerationStructureSizes sizes = [d accelerationStructureSizesWithDescriptor:desc];
 			c->scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 			id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
@@ -674,12 +762,21 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
 		size_t faceCount = 0, modelWords = 0, materialCount = 0;
-		NSMutableArray *leaves = [NSMutableArray array];
+		NSMutableArray *leaves = [NSMutableArray array], *wind = nil;
 		for (int i = 0; i < count; i++) {
 			materialCount += selected[i]->cells.count;
 			if (selected[i]->scene) {
+				if (selected[i]->wind && !wind) {
+					wind = [NSMutableArray arrayWithCapacity:count];
+					for (unsigned j = 0; j < leaves.count; j++)
+						[wind addObject:NSNull.null];
+				}
 				[leaves addObject:selected[i]->scene];
+				if (wind)
+					[wind addObject:selected[i]->wind ?: (id)NSNull.null];
 				faceCount += selected[i]->faceCount;
+				if (selected[i]->wind)
+					modelWords += 32 * selected[i]->wind->quads;
 				modelWords += selected[i]->faceCount - selected[i]->firstModel;
 			}
 		}
@@ -687,6 +784,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		GiScene next = {0};
 		next.params = *params;
 		next.leaves = [leaves copy];
+		next.windSources = [wind copy];
 		next.details = [s->details retain];
 		if (!s->conductorMaterialsReady) {
 			s->conductorMaterials = [giConductorMaterials(s->details, s->texels) retain];
@@ -756,6 +854,14 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 				       appended * sizeof(uint16_t));
 			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, appended, 0},
 			                           .origin = {x, y, z, 0}};
+			size_t attributes = c->wind ? 32 * c->wind->quads : 0;
+			if (attributes) {
+				size_t first = offset + c->faceCount + appended;
+				memcpy((uint16_t *)next.faces.contents + first, c->wind->hitAttributes.bytes,
+					   attributes * sizeof(uint16_t));
+				// The shader adds 32 times its global face index to this offset modulo 2^32.
+				meta[index].info.w = (uint32_t)(first - 32 * (offset + c->firstPlant));
+			}
 			inst[index] = (MTLAccelerationStructureInstanceDescriptor){0};
 			inst[index].transformationMatrix.columns[0].x = 1;
 			inst[index].transformationMatrix.columns[1].y = 1;
@@ -767,7 +873,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			inst[index].accelerationStructureIndex = index;
 			inst[index].options = 0; // Respect opaque/cutout geometry flags.
 			index++;
-			offset += c->faceCount + appended;
+			offset += c->faceCount + appended + attributes;
 		}
 		if (relayNormals)
 			next.relayedSun = (simd_uint4){giRelayedSunPoint(relayLow), giRelayedSunPoint(relayHigh), relayNormals, 0};
@@ -806,10 +912,10 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		           next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
-			s->bytes += c->cells.count * sizeof(GiCell) + (c->cells.indices ? 4096 * sizeof(uint16_t) : 0) +
-			            c->boxCount * sizeof(GiBox) +
-			            (c->faceCount + c->cornerCount + c->faceCount - c->firstModel) * sizeof(uint16_t) +
-			            c->scene.size;
+			s->bytes += (c->wind ? c->wind->retainedBytes : 0) + c->cells.count * sizeof(GiCell) +
+						(c->cells.indices ? 4096 * sizeof(uint16_t) : 0) + c->boxCount * sizeof(GiBox) +
+						(c->faceCount + c->cornerCount + c->faceCount - c->firstModel) * sizeof(uint16_t) +
+						c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
 		            s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +

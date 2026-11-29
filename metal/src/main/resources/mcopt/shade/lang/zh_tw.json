@@ -445,6 +445,8 @@
   "Sample input closer to GPU rendering of each real path-traced frame. Direct frame presentation must be on.": "在 GPU 渲染每個路徑追蹤實際畫格前取樣輸入。需要啟用直接畫格呈現。",
   "Direct frame presentation": "直接呈現影格",
   "Present each path-traced frame directly. Minecraft controls VSync. Switch off to use the regular renderer presentation policy.": "直接顯示每個路徑追蹤影格，垂直同步由 Minecraft 控制。關閉後使用算繪器的一般顯示方式。",
+  "Trace grass and flowers": "追蹤草與花",
+  "Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.": "草與花接收反彈光，其隨風擺動的鏤空紋理也會投下陰影。茂密草地會增加 GPU 耗時。",
   "Trace entity models": "追蹤實體模型",
   "Include nearby entity models and their skins in ray-traced shadows, bounced light and reflections. Increases GPU time.": "在光線追蹤陰影、間接光照和反射中使用附近實體的模型和外觀。會增加 GPU 耗時。",
   "Path-traced lighting": "路徑追蹤光照",

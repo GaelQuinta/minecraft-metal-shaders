@@ -70,6 +70,55 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		}
 		free(result);
 	}
+	// Four adjacent surfaces have equal depth and normal. Their class alone must
+	// protect history across an edge. Seed a bright frame and inspect the temporal
+	// count in the alpha channel before spatial reconstruction can hide rejection.
+	for (int i = 0; i < count; i++) {
+		unsigned k = (4 * (i % w)) / w;
+		for (int c = 0; c < 3; c++) {
+			albedo[4 * i + c] = 1;
+			normals[4 * i + c] = c == 2 ? 1 : 0;
+		}
+		albedo[4 * i + 3] = 1;
+		normals[4 * i + 3] = k;
+		motion[2 * i] = motion[2 * i + 1] = 0;
+		reactive[i] = 0;
+		depth[i] = z;
+	}
+	filterUpload(e, s->diffuse, albedo, 8);
+	filterUpload(e, s->normal, normals, 8);
+	filterUpload(e, s->depth, depth, 4);
+	filterUpload(e, s->motion, motion, 4);
+	filterUpload(e, s->reactive, reactive, 1);
+	for (int frame = 0; frame < 4; frame++) {
+		for (int i = 0; i < count; i++) {
+			unsigned c = (4 * (i % w)) / w;
+			float v = frame == 0 ? 1 : .25;
+			rgba[4 * i] = v;
+			rgba[4 * i + 1] = 0;
+			rgba[4 * i + 2] = 0;
+			rgba[4 * i + 3] = !(frame == 2 && c == 3);
+			normals[4 * i + 3] = (frame == 2 && c == 2) ? 1 : c;
+		}
+		filterUpload(e, s->raw, rgba, 8);
+		filterUpload(e, s->normal, normals, 8);
+		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "all four temporal classes");
+		float *temporal = pixels(e, s->filter.color[s->filter.read]);
+		for (int k = 0; k < 4; k++) {
+			int i = ((2 * k + 1) * w / 8) + (h / 2) * w;
+			float expected = frame == 0	  ? 1
+							 : frame == 1 ? 2
+							 : frame == 2 ? (k == 2	  ? 1
+											 : k == 3 ? 0
+													  : 3)
+										  : (k >= 2 ? 1 : 4);
+			check(fabsf(temporal[4 * i + 3] - expected) < .0001,
+				  "matching class reuses history, changed class and returning invalid start fresh");
+		}
+		free(temporal);
+	}
+	printf(
+		"COMPUTE-CLASS terrain, entity, far, and plant histories advance; invalid/changed class histories restart\n");
 	// A few pixels observe a rare bright path to a small skylight. Integrating
 	// the denoised result over each separate planar surface must return all the
 	// light that survived temporal reconstruction, including at the image edges.
