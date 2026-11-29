@@ -139,6 +139,7 @@ public final class ShadePixelGi {
 
 	private static float previousConductor;
 	private static boolean previousMirrorPoints;
+	private static int previousEmitterPaths;
 
 	static void resolve(ShadePost.Context c, boolean opaque) {
 		if (!active || c.depth() == 0) { history = false; return; }
@@ -156,6 +157,7 @@ public final class ShadePixelGi {
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
 			boolean windowSun = portals && daylight && Live.b("mcopt.shade.ptgi.windowSun", true);
+			int emitterPaths = lights ? Math.clamp(Live.i("mcopt.shade.ptgi.emitterPaths", 0), 0, 8) : 0;
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
@@ -165,7 +167,7 @@ public final class ShadePixelGi {
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
-				|| side != previousSide || conductor != previousConductor || mirrorPoints != previousMirrorPoints;
+				|| side != previousSide || conductor != previousConductor || mirrorPoints != previousMirrorPoints || emitterPaths != previousEmitterPaths;
 			if (reset) reprojection.set(frame.viewProj);
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
 
@@ -195,7 +197,7 @@ public final class ShadePixelGi {
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f);
 			p.putFloat(300, portals && daylight ? (sharedSun ? 4 : windowSun ? 3 : 2) : 0);
-			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
+			p.putInt(320, samples | extra << 8 | emitterPaths << 16).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, filter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
@@ -219,6 +221,7 @@ public final class ShadePixelGi {
 			previousSide = side;
 			previousConductor = conductor;
 			previousMirrorPoints=mirrorPoints;
+			previousEmitterPaths = emitterPaths;
 			lastFrame = now; lastOptions = options; history = true;
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}

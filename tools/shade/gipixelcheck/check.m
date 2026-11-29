@@ -406,6 +406,8 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "window.h"
 #include "bounce.h"
 #include "solar.h"
+#include "lightvertices.h"
+#include "areavertices.h"
 #include "emissivesampling.h"
 #include "fractional.h"
 #include "connected.h"
@@ -589,6 +591,8 @@ int main(int argc, char **argv) {
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,3.f/9.f);
 			return 0;
 		}
+		if (getenv("GI_AREA_VERTICES_ONLY")) { areaVertexTest(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
+		if (getenv("GI_POINT_VERTICES_ONLY")) { pointBounceTest(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
 		if (getenv("GI_SOLAR_ONLY")) {
 			solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;

@@ -12,6 +12,7 @@
 
 typedef struct {
 	id<MTLComputePipelineState> pipeline;
+	uint32_t flags;
 	id<MTLFunctionHandle> alpha, actorAlpha;
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
@@ -22,9 +23,10 @@ enum {
 	GI_RAY_MIRROR_HISTORY = 1u << 4,
 	GI_RAY_ACTORS = 1u << 5,
 	GI_RAY_CONDUCTORS = 1u << 6,
-	GI_RAY_MIRROR_POINTS = 1u << 8
+	GI_RAY_MIRROR_POINTS = 1u << 8,
+	GI_RAY_LIGHT_PATHS = 1u << 10
 };
-typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL } GiRayKernel;
+typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
 	GiRayPipeline ray;
@@ -45,7 +47,7 @@ typedef struct {
 	id<MTLLibrary> rayLibrary;
 	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
-	id<MTLBuffer> emptyActors, solarSamples;
+	id<MTLBuffer> emptyActors, solarSamples, lightVertices;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace;
@@ -53,7 +55,8 @@ typedef struct {
 	id<MTLFunction> farFunction;
 	GiFarState *far;
 	id<MTLBuffer> lastFarData;
-	id<MTLComputePipelineState> environmentPipeline;
+	id<MTLComputePipelineState> environmentPipeline, sortVertices;
+	bool triedSortVertices;
 	id<MTLTexture> environment;
 	bool environmentReady, connectedLast;
 	NSMutableDictionary *composites;
@@ -228,7 +231,8 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 // Optional flags specialize only kernels which actually use them. A failed variant is
 // cached and the caller can retain a simpler working path. Compilation is render-thread only.
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
-	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT);
+	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS);
+	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
 	for (GiRayVariant *v = s->variants; v; v = v->next)
 		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
 	GiRayVariant *v = calloc(1, sizeof(*v));
@@ -236,14 +240,15 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->next = s->variants;
 	v->kernel = kernel;
 	v->flags = flags;
+	v->ray.flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 4, 5, 6, 8};
+	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 10};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
 	}
-	NSString *name = kernel == GI_SOLAR_KERNEL ? @"gi_solar_donors" : kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
+	NSString *name = kernel == GI_LIGHT_KERNEL ? @"gi_light_vertices" : kernel == GI_SOLAR_KERNEL ? @"gi_solar_donors" : kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
 	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
@@ -283,11 +288,13 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->actorCutout release];
 	[s->emptyActors release];
 	[s->solarSamples release];
+	[s->lightVertices release];
 	giActorsFree(s->actors);
 	[s->vs release];
 	[s->fs release];
 	[s->wetFs release];
 	[s->environmentPipeline release];
+	[s->sortVertices release];
 	[s->environment release];
 	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
 	[s->waterLight release];
@@ -652,6 +659,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	traceParams.control.x &= ~(1u<<20);
 	traceParams.conductor.yzw = __builtin_convertvector(g->relayedSun.xyz, simd_float3);
 	id<MTLBuffer> moving = p->moving.w > 0 ? mc_dl_frame_buffer() : nil;
 	if (!moving) traceParams.moving.w = 0;
@@ -667,6 +675,9 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
+	bool lightPaths=((p->control.x>>16u)&15u) && p->settings.w>.5f && g->lightCount && (!g->areaLightCount || p->settings.w>1.5f);
+	if (lightPaths) flags |= GI_RAY_LIGHT_PATHS;
+
 	if (p->conductor.x>0 && g->relayedSun.w) flags |= GI_RAY_CONDUCTORS;
 	if ((flags & GI_RAY_CONDUCTORS) && p->conductor.y > 0 && g->mirrorLights) {
 		const uint32_t *counts = g->mirrorLights.contents;
@@ -696,6 +707,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	s->connectedLast = connected;
 	if (!diffuse && (flags & GI_RAY_CONDUCTORS)) {
 		flags &= ~(GI_RAY_CONDUCTORS|GI_RAY_MIRROR_POINTS);
+		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
+		if (!diffuse && guide) diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
+	}
+	// A device may reject a complex specialization. Disable both reciprocal
+	// camera weights and the source pass together in the simpler variant.
+	if (!diffuse && (flags & GI_RAY_LIGHT_PATHS)) {
+		flags &= ~GI_RAY_LIGHT_PATHS;
 		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
 		if (!diffuse && guide) diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
 	}
@@ -757,6 +775,39 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		}
 	}
 	[c setBuffer:s->solarSamples ?: g->cells offset:0 atIndex:24];
+	// Build 1,024 light subpaths for this frame. Receivers share the first light
+	// segment, while the final visibility ray still sees the entire live scene.
+	if (flags & GI_RAY_LIGHT_PATHS) {
+		if (!s->lightVertices) {
+			s->lightVertices=[s->device newBufferWithLength:1024*3*sizeof(simd_float4)+3*(17+1024)*sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+			s->lightVertices.label=@"GI light-launched diffuse vertices";
+		}
+		GiRayPipeline *vertices=s->lightVertices ? giRayVariant(s,GI_LIGHT_KERNEL,diffuse->flags & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES)) : NULL;
+		if (vertices && giRayBind(c,cb,vertices,g->texels,actors->arguments)) {
+			[c setBuffer:s->lightVertices offset:0 atIndex:25];
+			[c dispatchThreads:MTLSizeMake(1024,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+			[c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+			if (!s->triedSortVertices) {
+				s->triedSortVertices=true;
+				NSError *error=nil;
+				id<MTLFunction> fn=[[s->rayLibrary newFunctionWithName:@"gi_sort_light_vertices"] autorelease];
+				if (fn) s->sortVertices=[s->device newComputePipelineStateWithFunction:fn error:&error];
+			}
+			if (s->sortVertices) {
+				traceParams.control.x |= 1u<<20;
+				[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
+				[c setComputePipelineState:s->sortVertices];
+				[c dispatchThreadgroups:MTLSizeMake(3,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+				[c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+			}
+			[c setComputePipelineState:diffuse->pipeline];
+			[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
+		} else {
+			traceParams.control.x &= ~(15u<<16u);
+			[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
+		}
+	}
+	[c setBuffer:s->lightVertices ?: g->cells offset:0 atIndex:25];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  nil,
 	                        nil, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
