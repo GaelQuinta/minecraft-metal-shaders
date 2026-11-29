@@ -365,8 +365,14 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Light sources until a material mask: at block light 14-15, bright warm texels (torch and lantern flames, glowstone, lava,
 		// shroomlights) glow instead of being lit like the rest of the block (stronger in the Nether).
-		if (blockLight > 0.92h && texel.r > 0.9 && texel.r > texel.b + 0.12 && shadeLumaH(half3(texel.rgb)) > 0.62h) {
-			float3 glow = float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w);
+		// Atlas samples already integrate neighboring texels. A hard threshold
+		// turns small subpixel color changes into a full-strength flash at flame edges.
+		if (blockLight > 0.90h && texel.r > 0.86) {
+			float margin = min((float(blockLight) - .92) * 50., (texel.r - .90) * 25.);
+			margin = min(margin, (texel.r - texel.b - .12) * 16.);
+			margin = min(margin, (float(shadeLumaH(half3(texel.rgb))) - .62) * 16.);
+			float glowCoverage = smoothstep(-1., 1., margin);
+			float3 glow = float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w * glowCoverage);
 			radiance += glow;
 #ifdef SO_GI_RECEIVER
 			// Covered opaque emitters get their actual block emission in the resolve. Put the
