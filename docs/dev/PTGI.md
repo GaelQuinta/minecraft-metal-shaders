@@ -8,7 +8,11 @@ In **Shaders → Lighting → Global illumination**, enable **Path-traced lighti
 
 The upper row shows the public 2.0.1-alpha renderer and the lower row shows the path tracer at the same camera position and aim. The sun directions matched and the largest exposure difference was 0.000684 EV. [Courtyard comparison](../../media/ptgi/courtyard.jpg)
 
+Pressing **K** in the portal cave lets you see the surrounding stone pick up violet light. These two screenshots came from the same camera on the .6 preview at 1920 × 1200 with matched exposure and 40% ray resolution. The daylight comparison at the sandstone arcade uses the upstream renderer and an earlier two-bounce preview. The camera and aim matched, and the measured exposure difference was under 0.002%. [Portal cave, GI off and on](../../media/ptgi/portal-cave-gi.jpg) · [Sandstone arcade, upstream and path-traced](../../media/ptgi/sandstone-arcade-gi.jpg)
+
 ## Playing on an M4 Pro
+
+In a candle-lit cave, the .7 renderer delivered 103.1 real FPS with a stationary camera and 105.4 during a lateral sway on a 20-core M4 Pro. The output was 1920 × 1200, the world raster 1440 × 900 and the GI grid 720 × 450. Both views used Metal compute denoising, one path per traced pixel, two diffuse bounces and disabled frame interpolation. Each view ran twice in fresh clients. The largest 99th-percentile interval between real presentations was 16.7 ms. The .8 menu update uses the same native renderer and shaders. Fine flicker remains visible on some dark surfaces near small lights.
 
 On a 20-core M4 Pro at 3456×2168, two lamp-lit interiors illustrate the tradeoff between ray density and world detail. With the world resolution targeting 60 FPS, 25% and one-third ray resolution both delivered 66–70 real FPS during movement. At 25%, the world pass covered 53% and 69% of the display pixels in the two interiors. At one-third, it covered 35% and 45%. These runs used one path per traced pixel, two diffuse bounces, MetalFX denoising, a fixed 77° field of view and disabled interpolation. Each measurement used the actual drawable presentation time.
 
