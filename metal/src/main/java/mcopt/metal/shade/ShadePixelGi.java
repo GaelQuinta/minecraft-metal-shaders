@@ -179,7 +179,7 @@ public final class ShadePixelGi {
 				p.putFloat(288 + k*4, daylight || end ? frame.sky.light[k] : 0f);
 				p.putFloat(304 + k*4, daylight || end ? frame.sky.ambientSky[k] : 0f);
 			}
-			p.putFloat(284, mirrors ? 1f : 0f);
+			p.putFloat(284, mirrors ? (Live.b("mcopt.shade.ptgi.reflectionDenoise", true) ? 2f : 1f) : 0f);
 			p.putFloat(316, end ? 1 : 0);
 			if (directionalSky) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);

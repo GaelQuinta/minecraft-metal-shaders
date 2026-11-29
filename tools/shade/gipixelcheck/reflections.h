@@ -43,3 +43,87 @@ static void mirrorTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 		free(rgb);
 	}
 }
+
+// Reprojection is across the mirror's plane, onto the previous virtual hit. Verify that
+// stable diffuse samples survive a camera translation, while changed geometry and a
+// screen-space gap discard the old estimate. Sharp emission always comes from this frame.
+static void mirrorHistoryTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                              GiPixelParams p, GiCell *cells, GiParams *gp) {
+	int side = gp->info[0], width = (int)scene.width, height = (int)scene.height;
+	memset(cells, 0, side * side * side * sizeof(*cells));
+	for (int y = 0; y < side; y++)
+		for (int x = 0; x < side; x++) {
+			cells[giIndex(x, y, 6, side)].albedo[3] = 1;
+			GiCell *donor = cells + giIndex(x, y, 22, side);
+			for (int c = 0; c < 3; c++)
+				donor->albedo[c] = .6f;
+			donor->albedo[3] = 1;
+			donor->emission[x < 10 ? 0 : 2] = 1;
+		}
+	publish(g, cells, gp);
+	p.settings = (simd_float4){1, 0, 2, 0}; // force the portable compute filter
+	p.grid = (simd_float4){-10, -8.5, -16, side};
+	p.control = (simd_uint4){1, 1, 0, 1};
+	p.sun = p.sky = (simd_float4){0};
+	p.lightDir = (simd_float4){0, 1, 0, 2};
+	_Float16 surface[4] = {1, 1, 1, 0}, empty[4] = {0}, original[4] = {.25, .25, .25, .75};
+	uint16_t tag = 0x6800 + (4u << 8u) + 255u;
+	memcpy(surface + 3, &tag, sizeof tag);
+	for (int frame = 0; frame < 21; frame++) {
+		p.control.z = frame;
+		p.control.w = frame == 0;
+		if (frame == 8) {
+			p.grid.x -= .025f;
+			p.prevViewProj = p.projection;
+			p.prevViewProj.columns[3] += p.projection.columns[0] * .025f;
+		} else
+			p.prevViewProj = p.projection;
+		if (frame == 9) {
+			for (int y = 0; y < side; y++)
+				for (int x = 0; x < 10; x++) {
+					GiCell *wall = cells + giIndex(x, y, 18, side);
+					wall->albedo[3] = 1;
+				}
+			publish(g, cells, gp);
+		}
+		if (frame == 19)
+			p.control.x = 1u | (2u << 8u); // 1.5 rays requests the finer lighting grid
+		if (frame == 20)
+			p.lightDir.w = 1;
+		_Float16 replaced[4] = {0};
+		if (frame >= 12 && frame < 19) {
+			// A spatially flat +X tilt in the authored normal map gives an oblique virtual plane.
+			uint16_t tilted = 0x8400u + 74u + (64u << 7u);
+			memcpy(replaced + 3, &tilted, sizeof tilted);
+		}
+		fill(enc, s->material, frame == 10 ? empty : surface, 8);
+		fill(enc, s->replaced, replaced, 8);
+		fill(enc, scene, original, 8);
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) > 0, "mirror diffuse history resolve");
+		float *radiance = pixels(enc, scene);
+		if (frame != 10 && (frame < 12 || frame >= 19)) {
+			float *left = radiance + 4 * ((height / 2) * width + width / 3),
+			      *right = radiance + 4 * ((height / 2) * width + 2 * width / 3);
+			check((frame < 9 ? left[0] > 1 : left[0] == .25f) && right[2] > 1 && right[3] == .75f,
+			      "sharp current emission and shutter remain at full resolution");
+		}
+		free(radiance);
+		if (frame == 20) {
+			check(!s->mirrorIrradiance[0] && !s->mirrorKeys[0], "disabled reflection filter frees its history");
+		} else if (frame == 0 || frame == 8 || frame == 9 || frame == 11 || frame == 12 || frame == 18 ||
+		           frame == 19) {
+			unsigned stride = s->divisor == 1 || frame == 19 ? 2u : 4u;
+			check(s->mirrorIrradiance[s->mirrorRead].width == (s->allocW + stride - 1) / stride,
+			      "lighting resolution follows the diffuse sample budget");
+			float *prior = pixels(enc, s->mirrorIrradiance[s->mirrorRead]);
+			int w = (int)s->mirrorIrradiance[0].width, h = (int)s->mirrorIrradiance[0].height;
+			float count = prior[4 * ((h / 2) * w + 2 * w / 3) + 3];
+			free(prior);
+			printf("REFLECTED_DIFFUSE frame=%d age=%.3f\n", frame, count);
+			check(frame == 8    ? count >= 7
+			      : frame == 18 ? (count >= 3 && count <= 4)
+			                    : count == 1,
+			      "preserve translated physical hits, invalidate replaced scene and missing guides");
+		}
+	}
+}

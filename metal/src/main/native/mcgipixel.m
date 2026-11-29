@@ -16,7 +16,14 @@ typedef struct {
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
-enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5, GI_RAY_CONDUCTORS = 1u << 6, GI_RAY_MIRROR_POINTS = 1u << 8 };
+enum {
+	GI_RAY_APERTURES = 1u << 0,
+	GI_RAY_DISTANT = 1u << 1,
+	GI_RAY_MIRROR_HISTORY = 1u << 4,
+	GI_RAY_ACTORS = 1u << 5,
+	GI_RAY_CONDUCTORS = 1u << 6,
+	GI_RAY_MIRROR_POINTS = 1u << 8
+};
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
@@ -55,6 +62,10 @@ typedef struct {
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
 	id<MTLTexture> entityHistory[2];
 	int historyRead, entityHistoryReady;
+	id<MTLTexture> mirrorIrradiance[2], mirrorKeys[2];
+	uint64_t mirrorSerial;
+	uint32_t mirrorW, mirrorH, mirrorRead, mirrorEpoch, mirrorDivisor;
+	bool mirrorHistoryValid;
 	id denoiser; // macOS 26 object, created only after the availability check
 	int allocW, allocH, w, h, renderW, renderH, divisor, reset, denoisedLast, hasLighting, lastReset;
 	simd_float4 previousSun, previousSky, previousLightDir;
@@ -86,7 +97,50 @@ static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, i
 	return t;
 }
 #include "mcgifilter.h"
+// Layout shared with the mirror shader. The first pass writes the sparse bank
+// and the second reconstructs incident diffuse irradiance for the other pixels.
+typedef struct {
+	simd_uint2 extent;
+	uint32_t epoch, stride, valid, fill;
+} GiMirrorDispatch;
+_Static_assert(sizeof(GiMirrorDispatch) == 24, "mirror dispatch ABI");
+static void giMirrorBindings(id<MTLComputeCommandEncoder> encoder, GiPixel *s, uint32_t read,
+                             const GiMirrorDispatch *frame) {
+	id<MTLTexture> textures[] = {s->mirrorIrradiance[read], s->mirrorKeys[read], s->mirrorIrradiance[read ^ 1u],
+	                             s->mirrorKeys[read ^ 1u]};
+	[encoder setBytes:frame length:sizeof(*frame) atIndex:22];
+	[encoder setTextures:textures withRange:NSMakeRange(23, 4)];
+}
+static void giMirrorReleaseHistory(GiPixel *s) {
+	for (int i = 0; i < 2; i++) {
+		[s->mirrorIrradiance[i] release];
+		s->mirrorIrradiance[i] = nil;
+		[s->mirrorKeys[i] release];
+		s->mirrorKeys[i] = nil;
+	}
+	s->mirrorHistoryValid = false;
+}
+static bool giMirrorHistory(GiPixel *s, uint32_t divisor) {
+	uint32_t w = (s->allocW + divisor - 1u) / divisor, h = (s->allocH + divisor - 1u) / divisor;
+	if (s->mirrorIrradiance[0] && s->mirrorIrradiance[0].width == w && s->mirrorIrradiance[0].height == h)
+		return true;
+	giMirrorReleaseHistory(s);
+	for (int i = 0; i < 2; i++) {
+		s->mirrorIrradiance[i] =
+		    giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+		                   @"GI reflected diffuse history");
+		s->mirrorKeys[i] =
+		    giPixelTexture(s, MTLPixelFormatR32Uint, w, h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+		                   @"GI reflected hit history");
+		if (!s->mirrorIrradiance[i] || !s->mirrorKeys[i]) {
+			giMirrorReleaseHistory(s);
+			return false;
+		}
+	}
+	return true;
+}
 static void giPixelReleaseImages(GiPixel *s) {
+	giMirrorReleaseHistory(s);
 	giFilterReleaseImages(&s->filter);
 	[s->raw release];
 	s->raw = nil;
@@ -184,7 +238,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 5, 6, 8};
+	const unsigned indices[] = {0, 1, 4, 5, 6, 8};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -690,7 +744,18 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
-		GiRayPipeline *mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags);
+		bool requested = p->lightDir.w > 1.5f && p->settings.z > .5f && p->settings.y != 3;
+		if (!requested && s->mirrorIrradiance[0])
+			giMirrorReleaseHistory(s);
+		uint32_t sampleQuarters = 4u * (p->control.x & 15u) + ((p->control.x >> 8u) & 3u);
+		uint32_t divisor = s->divisor == 1 || sampleQuarters >= 6u ? 2u : 4u;
+		bool reconstruction = requested && giMirrorHistory(s, divisor);
+		GiRayPipeline *mirror =
+		    giRayVariant(s, GI_MIRROR_KERNEL, flags | (reconstruction ? GI_RAY_MIRROR_HISTORY : 0));
+		if (!mirror && reconstruction) {
+			reconstruction = false;
+			mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags);
+		}
 		if (!mirror && (flags & GI_RAY_MIRROR_POINTS))
 			mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags & ~GI_RAY_MIRROR_POINTS);
 		if (!mirror && (flags & GI_RAY_CONDUCTORS))
@@ -699,13 +764,43 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			mirror = giRayVariant(s, GI_MIRROR_KERNEL, 0);
 			[c setAccelerationStructure:g->scene atBufferIndex:0];
 		}
-		if (!giRayBind(c, cb, mirror, g->texels, mirror->actorAlpha ? actors->arguments : nil)) {
+		if (!mirror || !giRayBind(c, cb, mirror, g->texels, mirror->actorAlpha ? actors->arguments : nil)) {
+			s->mirrorHistoryValid = false;
 			[c endEncoding]; [c release];
 			return NO;
 		}
 		[c setTexture:s->replaced atIndex:3];
 		[c setBytes:g->params.worldOrigin length:16 atIndex:15];
+		if (reconstruction) {
+			uint32_t previous = s->mirrorRead;
+			bool valid = s->mirrorHistoryValid && s->mirrorSerial == g->serial && !p->control.w && !s->reset &&
+			             !giPixelLightingChanged(s, p) && s->mirrorW == s->renderW && s->mirrorH == s->renderH &&
+			             s->mirrorDivisor == divisor;
+			// Stamp only the pixels that wrote a new irradiance sample. A skipped or
+			// non-reflective pixel cannot validate its older slot on a later frame.
+			s->mirrorEpoch += 2u;
+			GiMirrorDispatch history = {
+			    .extent = {(s->renderW + divisor - 1) / divisor, (s->renderH + divisor - 1) / divisor},
+			    .epoch = s->mirrorEpoch,
+			    .stride = divisor,
+			    .valid = valid};
+			giMirrorBindings(c, s, previous, &history);
+			[c dispatchThreads:MTLSizeMake(history.extent.x, history.extent.y, 1)
+			    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+			// The full-resolution pass reads current-frame irradiance written above.
+			[c memoryBarrierWithScope:MTLBarrierScopeTextures];
+			history.fill = 1;
+			giMirrorBindings(c, s, previous ^ 1u, &history);
+			s->mirrorRead ^= 1;
+			s->mirrorSerial = g->serial;
+			s->mirrorW = s->renderW;
+			s->mirrorH = s->renderH;
+			s->mirrorDivisor = divisor;
+		}
+		s->mirrorHistoryValid = reconstruction;
 		[c dispatchThreads:MTLSizeMake(s->renderW, s->renderH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	} else if (s->mirrorIrradiance[0]) {
+		giMirrorReleaseHistory(s);
 	}
 	[c endEncoding];
 	[c release];
