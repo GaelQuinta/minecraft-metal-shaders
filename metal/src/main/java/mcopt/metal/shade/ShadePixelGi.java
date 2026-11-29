@@ -56,7 +56,7 @@ public final class ShadePixelGi {
 	}
 
 	private static int divisor() {
-		return switch (Live.i("mcopt.shade.ptgi.scale", 50)) { case 25 -> 4; case 100 -> 1; default -> 2; };
+		return switch (Live.i("mcopt.shade.ptgi.scale", 50)) { case 25 -> 4; case 33 -> 3; case 100 -> 1; default -> 2; };
 	}
 
 	// Frame-local selection also controls which reconstruction resources are allocated.

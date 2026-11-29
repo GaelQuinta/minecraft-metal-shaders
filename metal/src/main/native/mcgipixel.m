@@ -493,7 +493,7 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 	@autoreleasepool {
 		if (rw < 1 || rh < 1 || aw < rw || ah < rh)
 			return 0;
-		divisor = divisor == 4 ? 4 : divisor == 2 ? 2 : 1;
+		if (divisor < 1 || divisor > 4) divisor = 1;
 		int w = (rw + divisor - 1) / divisor, h = (rh + divisor - 1) / divisor;
 		// MetalFX has a fixed-size history. Keep the guide grid while Auto makes small changes
 		// to the upstream viewport. Normalize the active viewport to that grid in the trace pass.

@@ -538,10 +538,13 @@ int main(int argc, char **argv) {
 		}
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc >= 4 && !strcmp(argv[3], "raw") ? 0 : argc >= 4 && !strcmp(argv[3], "compute") ? 2 : 1;
-		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);
+		int divisor = argc > 4 ? atoi(argv[4]) : 2;
+		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, divisor, 0);
 		printf("begin=%d %dx%d\n", begin, w, h);
 		fflush(stdout);
 		check(begin > 0, "GI guides created");
+		if (divisor >= 1 && divisor <= 4)
+			check(s->w == (w+divisor-1)/divisor && s->h == (h+divisor-1)/divisor, "trace grid covers the full viewport");
 		int filteredMethod = (begin == 2 && neural != 2) ? 2 : 3;
 		float near = .1, far = 100;
 		simd_float4x4 proj = {.columns = {{4.0f * h / w, 0, 0, 0},

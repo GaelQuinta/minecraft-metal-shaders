@@ -111,7 +111,7 @@ public final class ShadeOptions {
 			choice("mcopt.shade.ptgi.scale", "Resolución de los rayos", "Ray-tracing resolution",
 				"Fracción de la resolución 3D por eje. Al 50% se traza un cuarto de los píxeles.",
 				"Fraction of the world render size on each axis. At 50%, one quarter as many pixels are traced.",
-				new String[] {"25", "50", "100"}, new String[] {"25%", "50%", "100%"}, new String[] {"25%", "50%", "100%"}, () -> 1),
+				new String[] {"25", "33", "50", "100"}, new String[] {"25%", "33%", "50%", "100%"}, new String[] {"25%", "33%", "50%", "100%"}, () -> 2),
 			num("mcopt.shade.ptgi.bounces", "Rebotes difusos", "Diffuse bounces",
 				"Número máximo de rebotes de luz.", "Maximum number of surface bounces along a light path.", 1, 8, () -> 2, 1, ""),
 			toggle(ShadePathGi.DEEP_BOUNCES, "Rebotes profundos de luces fijas", "Deep bounces for placed lights",
