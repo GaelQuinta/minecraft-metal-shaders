@@ -65,7 +65,9 @@ final class MetalSurface implements GpuSurfaceBackend {
 			return 0.0;
 		}
 	}
-	private boolean paced, vsync;
+	// Native transition flags leave layer settings to configure or retire a closed window.
+	private static final int RECONFIGURE = -1, CLOSE = -2;
+	private boolean paced, vsync, giDirect;
 	/** (1.1.1) the display whose refreshes the pacer follows, as last logged (PACE_FOLLOW), and a frame counter for the check. */
 	private int loggedDisplay, paceFrames, refreshFrames;
 	private final long ctx;
@@ -84,6 +86,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 	public void configure(GpuSurface.Configuration config) {
 		boolean vsync = config.presentMode() == GpuSurface.PresentMode.FIFO;
 		this.vsync = vsync;
+		this.giDirect = mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.directPresentation();
 		this.paced = !vsync && PACE;
 		if (PACE_ADAPT) Native.paceAdapt(this.paced ? 1 : 0);
 		if (PACE_FOLLOW) Native.paceFollow(1);
@@ -91,8 +94,9 @@ final class MetalSurface implements GpuSurfaceBackend {
 		if (PRESENT_FRESH_ACQUIRE) Native.presentFreshAcquire(1);
 		// native shading's XDR output (mcopt.shade.xdr): decided before the layer's format is set; a constant false without shading
 		if (mcopt.metal.shade.Shade.ENABLED) mcopt.metal.shade.dims.ShadeXdr.configure(this.layer);
-		Native.layerConfigure(this.ctx, this.layer, config.width(), config.height(), (vsync || PACE_SYNC && this.paced ? 1 : 0) | DRAWABLES << 8);
-		boolean directVsync = vsync && VSYNC_DIRECT;
+		boolean directVsync = vsync && (VSYNC_DIRECT || this.giDirect);
+		Native.presentTransition(this.layer, RECONFIGURE, directVsync || this.giDirect);
+		Native.layerConfigure(this.ctx, this.layer, config.width(), config.height(), (vsync || PACE_SYNC && this.paced && !this.giDirect ? 1 : 0) | DRAWABLES << 8);
 		FrameWait.setVsync(directVsync, directVsync ? Native.layerRefreshHz(this.layer) : 0);
 	}
 
@@ -110,12 +114,20 @@ final class MetalSurface implements GpuSurfaceBackend {
 	public void blitFromTexture(CommandEncoderBackend commandEncoder, GpuTextureView textureView) {
 		// mcopt.rec hook: the opt-in recorder (-Dmcopt.rec, mcopt.metal.rec) takes the finished frame, GUI included. Rec.ON is a constant false without it.
 		if (mcopt.metal.rec.Rec.ON) mcopt.metal.rec.Rec.frame(this.encoder, textureView);
-		boolean directVsync = this.vsync && VSYNC_DIRECT;
+		boolean giDirect = mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.directPresentation();
+		if (giDirect != this.giDirect) {
+			this.giDirect = giDirect;
+			boolean sync = this.vsync && (VSYNC_DIRECT || giDirect);
+			Native.presentTransition(this.layer, this.vsync || PACE_SYNC && this.paced && !giDirect ? 1 : 0, sync || giDirect);
+			FrameWait.setVsync(sync, sync ? Native.layerRefreshHz(this.layer) : 0);
+		}
+		boolean directVsync = this.vsync && (VSYNC_DIRECT || giDirect);
+		boolean paced = this.paced && !giDirect;
 		if (directVsync && (this.refreshFrames++ & 255) == 0) {
 			int hz = Native.layerRefreshHz(this.layer);
 			if (hz > 0) FrameWait.setVsync(true, hz);
 		}
-		if (this.paced && PACE_FOLLOW && (this.paceFrames++ & 255) == 0) {
+		if (paced && PACE_FOLLOW && (this.paceFrames++ & 255) == 0) {
 			int display = Native.paceDisplay();
 			if (display != 0 && display != this.loggedDisplay) {
 				System.out.println("[mcopt] metal: frames paced to the refreshes of display " + Integer.toUnsignedString(display));
@@ -123,13 +135,13 @@ final class MetalSurface implements GpuSurfaceBackend {
 			}
 		}
 		long t0 = WaitStats.ON ? System.nanoTime() : 0;
-		if (this.paced && !Native.pace(PACE_MARGIN_S)) {
+		if (paced && !Native.pace(PACE_MARGIN_S)) {
 			if (WaitStats.ON) WaitStats.wait(WaitStats.PACE, System.nanoTime() - t0, 0);
 			return;
 		}
 		long t1 = WaitStats.ON ? System.nanoTime() : 0;
-		if (WaitStats.ON && this.paced) WaitStats.wait(WaitStats.PACE, t1 - t0, 0);
-		if (MetalEncoder.PRESENT_ACQUIRE && !directVsync) {
+		if (WaitStats.ON && paced) WaitStats.wait(WaitStats.PACE, t1 - t0, 0);
+		if (MetalEncoder.PRESENT_ACQUIRE && !(directVsync || giDirect)) {
 			this.encoder.presentAcquire(this.layer, textureView); // no nextDrawable here: the present side acquires it
 			return;
 		}
@@ -142,7 +154,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 		}
 		if (WaitStats.ON) WaitStats.wait(WaitStats.DRAWABLE, System.nanoTime() - t1, 0);
 		if (drawable == 0) return; // no drawable (window hidden): skip the frame's present
-		this.encoder.presentTexture(drawable, textureView, directVsync);
+		this.encoder.presentTexture(drawable, textureView, directVsync || giDirect);
 		this.encoder.afterGpuFinishes(() -> Native.release(drawable));
 		if (directVsync) FrameWait.markPresentedVsync(true);
 	}
@@ -150,7 +162,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 	@Override
 	public void present() {
 		// The present was scheduled on the frame's command buffer in blitFromTexture and happens when it's committed.
-		if (this.vsync && VSYNC_DIRECT) FrameWait.paceVsync();
+		if (this.vsync && (VSYNC_DIRECT || this.giDirect)) FrameWait.paceVsync();
 	}
 
 	@Override
@@ -161,6 +173,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 	@Override
 	public void close() {
 		FrameWait.setVsync(false, 0);
+		Native.presentTransition(this.layer, CLOSE, false);
 		SDLMetal.SDL_Metal_DestroyView(this.view);
 	}
 }

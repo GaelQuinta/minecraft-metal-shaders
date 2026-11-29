@@ -6,6 +6,8 @@ import net.minecraft.client.multiplayer.ClientLevel;
 /** Owns the local tracing scene and the screen-space receiver guides together. */
 public final class ShadePathGi {
 	static final String KEY = "mcopt.shade.ptgi";
+	static final String DIRECT_PRESENT = KEY + ".directPresent";
+	static final boolean DIRECT_PRESENT_DEFAULT = true;
 	private static volatile ClientLevel world;
 	private static volatile boolean running;
 	private static boolean failed;
@@ -52,6 +54,11 @@ public final class ShadePathGi {
 
 	public static boolean traceMovingLights() {
 		return Live.b(KEY, false) && Live.b("mcopt.shade.ptgi.blockLights", true) && Live.b("mcopt.shade.ptgi.movingLights", true);
+	}
+
+	/** Render-thread presentation policy. Menus and unsupported worlds use the regular presenter. */
+	public static boolean directPresentation() {
+		return running && !failed && Live.b(DIRECT_PRESENT, DIRECT_PRESENT_DEFAULT);
 	}
 
 	static boolean ready() { return running && !failed && ShadeChunkGi.ready(); }

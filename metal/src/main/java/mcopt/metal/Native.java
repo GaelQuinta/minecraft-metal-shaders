@@ -113,6 +113,7 @@ final class Native {
 	private static final MethodHandle PRESENT_SKIPPED = fn("mc_present_skipped", false, JAVA_LONG);
 	private static final MethodHandle PRESENT_QUEUED_ACQUIRE = fn("mc_present_queued_acquire", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle PRESENT_DROPPED = fn("mc_present_dropped", false, JAVA_LONG);
+	private static final MethodHandle PRESENT_TRANSITION = fn("mc_present_transition", false, null, JAVA_LONG, JAVA_INT, JAVA_INT);
 	private static final MethodHandle PRESENT_FRESH_ACQUIRE = fn("mc_present_fresh_acquire", false, null, JAVA_INT);
 	private static final MethodHandle PACE_ADAPT = fn("mc_pace_adapt", false, null, JAVA_INT);
 	private static final MethodHandle PACE_FOLLOW = fn("mc_pace_follow", false, null, JAVA_INT);
@@ -244,6 +245,7 @@ final class Native {
 	static void paceAdapt(int on) { try { PACE_ADAPT.invokeExact(on); } catch (Throwable t) { throw rethrow(t); } }
 	static void paceFollow(int on) { try { PACE_FOLLOW.invokeExact(on); } catch (Throwable t) { throw rethrow(t); } }
 	static void paceMinRatio(double ratio) { try { PACE_MIN_RATIO.invokeExact(ratio); } catch (Throwable t) { throw rethrow(t); } }
+	static void presentTransition(long layer, int sync, boolean direct) { try { PRESENT_TRANSITION.invokeExact(layer, sync, direct ? 1 : 0); } catch (Throwable t) { throw rethrow(t); } }
 	static void presentFreshAcquire(int on) { try { PRESENT_FRESH_ACQUIRE.invokeExact(on); } catch (Throwable t) { throw rethrow(t); } }
 	static int paceDisplay() { try { return (int) PACE_DISPLAY.invokeExact(); } catch (Throwable t) { throw rethrow(t); } }
 	static void mathMode(int mode) { try { MATH_MODE.invokeExact(mode); } catch (Throwable t) { throw rethrow(t); } }

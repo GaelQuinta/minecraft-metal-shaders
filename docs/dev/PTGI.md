@@ -4,6 +4,8 @@ Open **Shaders → Lighting → Global illumination** and switch on **Path-trace
 
 The default captures a 64-block cube around the camera. At 50% tracing resolution, one ray is generated for each four pixels of the internal 3D render, with up to two diffuse bounces. The world and UI retain their configured resolutions. Wider scenes include more offscreen emitters and occluders. Additional samples reduce noise in difficult rooms and cost the most when nearby terrain fills the screen.
 
+**Direct frame presentation** is enabled while path tracing is active. Each real render presents from its own Metal command buffer. Minecraft VSync uses FIFO when enabled and immediate presentation when disabled. The switch takes effect in game and can also be set at startup with `mcopt.shade.ptgi.directPresent`. Disabling the option restores the renderer’s regular presentation policy. Menus and worlds that cannot run path tracing use that policy automatically.
+
 ## Rendering
 
 * The renderer builds Metal acceleration structures from loaded Minecraft sections. Full blocks, supported partial-block shapes, alpha-tested leaves and exposed lava surfaces have world-space geometry. Secondary terrain hits read per-face texture coordinates, linear albedo and biome tint.
@@ -23,4 +25,4 @@ For a manual offscreen-light check, build a sealed room with a white wall and a 
 
 The standalone Metal fixture checks the estimator against numerical references, exercises actual GPU intersections and verifies temporal behavior. Run it on a supported Mac with the macOS 26 or newer SDK. [Native GPU test instructions](../../tools/shade/gipixelcheck/README.md)
 
-For gameplay performance, measure rendered frame intervals with a warmed world and fixed output size, world scale, preset and ray settings. Record the amount of the image covered by GI. A camera looking toward distant hills can have far fewer active receiver pixels than a camera in an enclosed workshop even when both frames report an active scene.
+For gameplay performance, report physical drawable presentation timestamps separately from rendered frame intervals. Measure rendered frame intervals with a warmed world and fixed output size, world scale, preset and ray settings. Record the amount of the image covered by GI. A camera looking toward distant hills can have far fewer active receiver pixels than a camera in an enclosed workshop even when both frames report an active scene.

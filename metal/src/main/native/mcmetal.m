@@ -1936,10 +1936,13 @@ id<CAMetalDrawable> mc_layer_next(CAMetalLayer *layer) {
 	}
 }
 
+static void pqWaitForRetiredPresents(Enc *enc);
+
 // Draws src into the drawable (flipped back to top-down) and schedules the present on the current command buffer.
 void mc_present(Enc *enc, id<CAMetalDrawable> drawable, id<MTLTexture> src) {
 	endBlit(enc);
 	endRender(enc);
+	pqWaitForRetiredPresents(enc);
 	@autoreleasepool {
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 		rp.colorAttachments[0].texture = drawable.texture;
@@ -1983,7 +1986,7 @@ static int pqSlot;
 static uint64_t pqWait;
 static _Atomic long pqSkipped;
 static Ctx *pqCtx;
-static int pqFreshAcquire;
+static _Atomic int pqFreshAcquire;
 void mc_present_fresh_acquire(int on) { pqFreshAcquire = on; }
 
 // Fills the next staging slot with src in the frame's command buffer and signals pqEvent; the slot index, or -1 if that slot
@@ -2085,17 +2088,78 @@ static dispatch_queue_t pqWorker;
 static _Atomic uint64_t pqHandoff;  // fill value << 2 | slot; 0 = none
 static _Atomic int pqScheduled;
 static _Atomic long pqDropped;
+// Only the worker's acquisition of a drawable can block. Keep the layer alive during
+// that call and reject stale acquisitions after a resize or presentation-mode change.
+static os_unfair_lock pqLock = OS_UNFAIR_LOCK_INIT;
 static CAMetalLayer *pqLayer;
+static uint64_t pqGeneration;
+static id<MTLEvent> pqTransitionEvent;
+
 static long pqCadence[PQ_SLOTS];
 static double pqQueuedAt[PQ_SLOTS];
 static uint64_t pqAcq;  // this frame's hand-off, published by pqSubmit after the commit
 void mc_cadence_present(id<CAMetalDrawable> drawable, int slot);
 
+// Called on the render thread. Already submitted drawable work finishes before the first
+// direct present. The GPU fence never waits for the worker to receive a hidden window's drawable.
+void mc_present_transition(CAMetalLayer *layer, int displaySync, int direct) {
+	os_unfair_lock_lock(&pqLock);
+	pqGeneration++;
+	if (pqAcq) {
+		atomic_store(&pqBusy[pqAcq & 3], 0);
+		pqAcq = 0;
+	}
+	uint64_t old = atomic_exchange(&pqHandoff, 0);
+	if (old) {
+		atomic_store(&pqBusy[old & 3], 0);
+		atomic_fetch_add(&pqDropped, 1);
+	}
+	if (pqDrawable) {
+		[pqDrawable release];
+		pqDrawable = nil;
+		atomic_store(&pqBusy[pqSlot], 0);
+	}
+	if (pqLayer == layer) {
+		[pqLayer release];
+		pqLayer = nil;
+	}
+	[pqTransitionEvent release];
+	pqTransitionEvent = nil;
+	if (displaySync == -2) {
+		if (paceLayer == layer) paceLayer = nil;
+	} else if (direct && pqQueue) {
+		// The event lives through the transition only. Both command buffers hold
+		// a reference while their signal or wait is in flight.
+		pqTransitionEvent = [pqCtx->device newEvent];
+		if (pqTransitionEvent) {
+			id<MTLCommandBuffer> marker = [pqQueue commandBuffer];
+			[marker encodeSignalEvent:pqTransitionEvent value:1];
+			[marker commit];
+		}
+	}
+	os_unfair_lock_unlock(&pqLock);
+	if (displaySync >= 0) layer.displaySyncEnabled = displaySync != 0;
+}
+
+static void pqWaitForRetiredPresents(Enc *enc) {
+	if (!pqTransitionEvent) return;
+	[cmd(enc) encodeWaitForEvent:pqTransitionEvent value:1];
+	[pqTransitionEvent release];
+	pqTransitionEvent = nil;
+}
+
 int mc_present_queued_acquire(Enc *enc, CAMetalLayer *layer, id<MTLTexture> src, long cadence) {
 	int k = pqFill(enc, src);
 	if (k < 0) return 0;
 	if (pqAcq) atomic_store(&pqBusy[pqAcq & 3], 0);  // two presents in one frame: the newer one wins
-	pqLayer = layer;
+	// The render thread is the sole writer. Ordinary submissions can reuse the layer
+	// without contending with the worker encoding the previous presentation.
+	if (pqLayer != layer) {
+		os_unfair_lock_lock(&pqLock);
+		[pqLayer release];
+		pqLayer = [layer retain];
+		os_unfair_lock_unlock(&pqLock);
+	}
 	pqCadence[k] = cadence;
 	pqQueuedAt[k] = CACurrentMediaTime();
 	pqAcq = pqValue << 2 | (uint64_t) k;
@@ -2105,36 +2169,30 @@ int mc_present_queued_acquire(Enc *enc, CAMetalLayer *layer, id<MTLTexture> src,
 static void pqWork(void) {
 	for (;;) {
 		atomic_store(&pqScheduled, 0);
-		if (pqFreshAcquire) {
-			// (2.0.1g) Acquire the drawable BEFORE popping pqHandoff so we don't hold a staging slot while waiting for
-			// vblank and always present the freshest completed frame sitting in the mailbox when the drawable arrives.
-			if (!atomic_load(&pqHandoff)) return;
-			CAMetalLayer *layer = pqLayer;
-			@autoreleasepool {
-				id<CAMetalDrawable> drawable = [layer nextDrawable];
-				uint64_t h = atomic_exchange(&pqHandoff, 0);
-				if (!h) return;
-				int slot = (int) (h & 3);
-				if (!drawable) {  // window hidden: drop this present
+		os_unfair_lock_lock(&pqLock);
+		uint64_t generation = pqGeneration;
+		bool fresh = atomic_load(&pqFreshAcquire);
+		uint64_t handoff = fresh ? atomic_load(&pqHandoff) : atomic_exchange(&pqHandoff, 0);
+		CAMetalLayer *layer = handoff ? [pqLayer retain] : nil;
+		os_unfair_lock_unlock(&pqLock);
+		if (!handoff) return;
+		@autoreleasepool {
+			id<CAMetalDrawable> drawable = [layer nextDrawable];
+			[layer release];
+			os_unfair_lock_lock(&pqLock);
+			bool current = generation == pqGeneration;
+			// Fresh acquire pops the newest image only after receiving its drawable.
+			if (fresh) handoff = current ? atomic_exchange(&pqHandoff, 0) : 0;
+			if (handoff) {
+				int slot = (int)(handoff & 3);
+				if (current && drawable) {
+					if (pqCadence[slot] >= 0) mc_cadence_present(drawable, (int)pqCadence[slot]);
+					pqEncodePresent(drawable, slot, handoff >> 2, pqQueuedAt[slot]);
+				} else {
 					atomic_store(&pqBusy[slot], 0);
-					continue;
 				}
-				if (pqCadence[slot] >= 0) mc_cadence_present(drawable, (int) pqCadence[slot]);
-				pqEncodePresent(drawable, slot, h >> 2, pqQueuedAt[slot]);
 			}
-		} else {
-			uint64_t h = atomic_exchange(&pqHandoff, 0);
-			if (!h) return;
-			int slot = (int) (h & 3);
-			@autoreleasepool {
-				id<CAMetalDrawable> drawable = [pqLayer nextDrawable];
-				if (!drawable) {  // window hidden: drop this present
-					atomic_store(&pqBusy[slot], 0);
-					continue;
-				}
-				if (pqCadence[slot] >= 0) mc_cadence_present(drawable, (int) pqCadence[slot]);
-				pqEncodePresent(drawable, slot, h >> 2, pqQueuedAt[slot]);
-			}
+			os_unfair_lock_unlock(&pqLock);
 		}
 	}
 }
