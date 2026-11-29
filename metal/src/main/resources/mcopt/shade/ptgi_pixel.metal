@@ -416,11 +416,11 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
                                  intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow) {
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
-	shadow.accept_any_intersection(actors.info.y == 0 || (core == 0 && marker == 0));
+	shadow.accept_any_intersection(!GI_HAS_ACTORS || actors.info.y == 0 || (core == 0 && marker == 0));
 	float end = max(.001, distance - .003);
 	auto hit = shadow.intersect(ray(origin, direction, .001, end), scene, alpha);
 	if (hit.type != intersection_type::none) {
-		if (!actors.info.y || hit.instance_id != actors.info.x) return 0;
+		if (!GI_HAS_ACTORS || !actors.info.y || hit.instance_id != actors.info.x) return 0;
 		if (hit.distance < distance - core) {
 			if (actorShadow) *actorShadow |= marker;
 			return 0;

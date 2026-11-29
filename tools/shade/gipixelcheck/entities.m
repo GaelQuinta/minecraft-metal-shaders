@@ -119,7 +119,10 @@ int main(int argc, char **argv) {
 		opt.languageVersion = MTLLanguageVersion3_0;
 		id<MTLLibrary> lib = [ctx.device newLibraryWithSource:src options:opt error:&err];
 		check(lib != nil, err.description.UTF8String);
-		id<MTLFunction> kernel = [lib newFunctionWithName:@"actor_test"],
+		MTLFunctionConstantValues *testOptions = [[MTLFunctionConstantValues new] autorelease];
+		bool withActors = true;
+		[testOptions setConstantValue:&withActors type:MTLDataTypeBool atIndex:5];
+		id<MTLFunction> kernel = [lib newFunctionWithName:@"actor_test" constantValues:testOptions error:&err],
 		                cutout = [lib newFunctionWithName:@"gi_cutout"],
 		                actor = [lib newFunctionWithName:@"gi_entity_cutout"];
 		char e[1024] = {};

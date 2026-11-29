@@ -16,14 +16,22 @@ typedef struct {
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
+enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_ACTORS = 1u << 5 };
+typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL } GiRayKernel;
+typedef struct GiRayVariant {
+	struct GiRayVariant *next;
+	GiRayPipeline ray;
+	GiRayKernel kernel;
+	uint32_t flags;
+} GiRayVariant;
 typedef struct {
 	Ctx *ctx;
-	GiRayPipeline trace, guided, mirror;
-	id<MTLFunction> mirrorFunction, cutout, actorCutout;
+	GiRayVariant *variants;
+	id<MTLLibrary> rayLibrary;
+	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
 	id<MTLBuffer> emptyActors;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
-	int mirrorTried;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace;
 	bool farTried;
@@ -114,27 +122,29 @@ static void giRayRelease(GiRayPipeline *ray) {
 	[ray->texels release];
 }
 static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction> kernel, id<MTLFunction> cutout, id<MTLFunction> actorCutout, NSError **error) {
-	if (!kernel || !cutout || !actorCutout) return false;
+	if (!kernel || !cutout) return false;
 	MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor new] autorelease];
 	desc.computeFunction = kernel;
 	MTLLinkedFunctions *linked = [[MTLLinkedFunctions new] autorelease];
-	linked.functions = @[cutout,actorCutout];
+	linked.functions = actorCutout ? @[cutout,actorCutout] : @[cutout];
 	desc.linkedFunctions = linked;
 	ray->pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:error];
 	ray->alpha = [[ray->pipeline functionHandleWithFunction:cutout] retain];
-	ray->actorAlpha = [[ray->pipeline functionHandleWithFunction:actorCutout] retain];
-	return ray->pipeline != nil && ray->alpha != nil && ray->actorAlpha != nil;
+	if (actorCutout) ray->actorAlpha = [[ray->pipeline functionHandleWithFunction:actorCutout] retain];
+	return ray->pipeline != nil && ray->alpha != nil && (!actorCutout || ray->actorAlpha != nil);
 }
 // Intersection tables and their atlas bindings remain immutable for each in-flight scene.
 static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb, GiRayPipeline *ray, id<MTLBuffer> texels, id<MTLBuffer> actors) {
-	if (ray->texels != texels || ray->actors != actors) {
+	if (!ray->table || ray->texels != texels || ray->actors != actors) {
 		MTLIntersectionFunctionTableDescriptor *desc = [[MTLIntersectionFunctionTableDescriptor new] autorelease];
-		desc.functionCount = 2;
+		desc.functionCount = ray->actorAlpha ? 2 : 1;
 		id<MTLIntersectionFunctionTable> table = [ray->pipeline newIntersectionFunctionTableWithDescriptor:desc];
 		if (!table) return false;
 		[table setFunction:ray->alpha atIndex:0];
-		[table setFunction:ray->actorAlpha atIndex:1];
-		[table setBuffer:actors offset:0 atIndex:1];
+		if (ray->actorAlpha) {
+			[table setFunction:ray->actorAlpha atIndex:1];
+			[table setBuffer:actors offset:0 atIndex:1];
+		}
 		[table setBuffer:texels offset:0 atIndex:0];
 		[ray->table release];
 		[ray->texels release];
@@ -145,23 +155,44 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 	}
 	// Linked tables are mutable driver resources. Replacing or tearing down this pipeline
 	// while a command is in flight can silently discard all cutout intersections.
-	NSArray *bindings = [@[ray->pipeline, ray->table, ray->alpha, ray->actorAlpha] retain];
+	NSArray *bindings = [[NSArray alloc] initWithObjects:ray->pipeline, ray->table, ray->alpha, ray->actorAlpha, nil];
 	[cb addCompletedHandler:^(id<MTLCommandBuffer> completed) { [bindings release]; }];
 	[enc setComputePipelineState:ray->pipeline];
 	[enc setIntersectionFunctionTable:ray->table atBufferIndex:9];
 	return true;
 }
-int mc_gipixel_mirrors(GiPixel *s) {
-	if (!s) return 0;
-	if (!s->mirrorTried) {
-		s->mirrorTried = 1;
-		NSError *error = nil;
-		if (!giRayCreate(s->ctx->device,&s->mirror,s->mirrorFunction,s->cutout,s->actorCutout,&error)) {
-			fprintf(stderr, "[mcopt] Polished reflection pipeline unavailable: %s\n", error.localizedDescription.UTF8String ?: "missing kernel");
-			return 0;
-		}
+// Optional flags specialize only kernels which actually use them. A failed variant is
+// cached and the caller can retain a simpler working path. Compilation is render-thread only.
+static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+	if (kernel == GI_MIRROR_KERNEL) flags &= ~GI_RAY_APERTURES;
+	for (GiRayVariant *v = s->variants; v; v = v->next)
+		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
+	GiRayVariant *v = calloc(1, sizeof(*v));
+	if (!v) return NULL;
+	v->next = s->variants;
+	v->kernel = kernel;
+	v->flags = flags;
+	s->variants = v;
+	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
+	const unsigned indices[] = {0, 5};
+	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
+		bool value = (flags & (1u << indices[i])) != 0;
+		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
 	}
-	return s->mirror.pipeline != nil && s->mirror.alpha != nil;
+	NSString *name = kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
+	NSError *error = nil;
+	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
+	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
+	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->ctx->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
+		fprintf(stderr,"[mcopt] GI %s variant 0x%x unavailable: %s\n",name.UTF8String,flags,error.localizedDescription.UTF8String ?: "missing function");
+		giRayRelease(&v->ray);
+		v->ray = (GiRayPipeline){0};
+		return NULL;
+	}
+	return &v->ray;
+}
+int mc_gipixel_mirrors(GiPixel *s) {
+	return s && giRayVariant(s, GI_MIRROR_KERNEL, 0) != NULL;
 }
 void mc_gipixel_free(GiPixel *s) {
 	if (!s)
@@ -170,10 +201,13 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->material release];
 	[s->rasterDepth release];
 	[s->replaced release];
-	giRayRelease(&s->trace);
-	giRayRelease(&s->guided);
-	giRayRelease(&s->mirror);
-	[s->mirrorFunction release];
+	while (s->variants) {
+		GiRayVariant *current = s->variants;
+		s->variants = current->next;
+		giRayRelease(&current->ray);
+		free(current);
+	}
+	[s->rayLibrary release];
 	[s->cutout release];
 	[s->lastFarData release];
 	[s->farFunction release];
@@ -209,6 +243,7 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 			return NULL;
 		}
 		s->ctx = ctx;
+		s->rayLibrary = [lib retain];
         s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -223,29 +258,16 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		wet = true;
 		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
-		MTLFunctionConstantValues *rayOptions = [[MTLFunctionConstantValues new] autorelease];
-		bool apertures = false;
-		[rayOptions setConstantValue:&apertures type:MTLDataTypeBool atIndex:0];
-		id<MTLFunction> ifn = [[lib newFunctionWithName:@"gi_pixel_trace" constantValues:rayOptions
-		                                          error:&e] autorelease];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
 		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
 		s->emptyActors = [ctx->device newBufferWithLength:32 options:MTLResourceStorageModeShared];
-		s->mirrorFunction = [lib newFunctionWithName:@"gi_pixel_mirror" constantValues:rayOptions error:&e];
-		if (!giRayCreate(ctx->device,&s->trace,ifn,s->cutout,s->actorCutout,&e) || !s->emptyActors || !s->vs || !s->fs) {
-			snprintf(err, cap, "Chunk GI pipeline: %s", e.localizedDescription.UTF8String);
+		if (!s->emptyActors || !s->vs || !s->fs || !giRayVariant(s,GI_DIFFUSE_KERNEL,0)) {
+			snprintf(err,cap,"Cannot create baseline hardware ray or composition pipeline");
 			mc_gipixel_free(s);
 			return NULL;
 		}
-		apertures = true;
-		[rayOptions setConstantValue:&apertures type:MTLDataTypeBool atIndex:0];
-		id<MTLFunction> guided = [[lib newFunctionWithName:@"gi_pixel_trace" constantValues:rayOptions
-		                                             error:&e] autorelease];
-		if (!giRayCreate(ctx->device, &s->guided, guided, s->cutout, s->actorCutout, &e)) {
-			giRayRelease(&s->guided);
-			s->guided = (GiRayPipeline){0};
-			fprintf(stderr, "[mcopt] GI aperture pipeline: %s\n", e.localizedDescription.UTF8String);
-		}
+		// Preserve the existing prewarm. Actor and mirror combinations remain lazy.
+		giRayVariant(s,GI_DIFFUSE_KERNEL,GI_RAY_APERTURES);
 		s->reset = 1;
 		return s;
 	}
@@ -448,6 +470,7 @@ static BOOL giPrepareEnvironment(GiPixel *s, id<MTLComputeCommandEncoder> c, con
 int mc_gipixel_actor_begin(GiPixel *s, int on) {
 	if (!s) return 0;
 	if (!on) { giActorsFree(s->actors); s->actors=NULL; return 0; }
+	if (!giRayVariant(s, GI_DIFFUSE_KERNEL, GI_RAY_ACTORS)) return 0;
 	if (!s->actors) s->actors=giActorsNew(s->ctx->device);
 	giActorsClear(s->actors);
 	giActorsMeasure(s->actors, (on & 2) != 0);
@@ -479,10 +502,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	s->environmentReady = giPrepareEnvironment(s,c,p);
 	traceParams.environment.w = s->environmentReady;
 	[c setTexture:s->environment ?: s->material atIndex:22];
-	bool guide = p->sun.w > 0 && g->portalCount && s->guided.pipeline && simd_any(p->sky.xyz > 0);
+	bool guide = p->sun.w > 0 && g->portalCount && simd_any(p->sky.xyz > 0);
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
-	if (!giRayBind(c, cb, guide ? &s->guided : &s->trace, g->texels, actorArgs)) {
+	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
+	GiRayPipeline *diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags | (guide ? GI_RAY_APERTURES : 0));
+	if (!diffuse && guide) diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags);
+	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;
 	}
@@ -517,8 +543,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-	if (p->lightDir.w > .5f && s->mirror.pipeline) {
-		if (!giRayBind(c, cb, &s->mirror, g->texels, actorArgs)) {
+	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
+		GiRayPipeline *mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags);
+		if (!mirror) {
+			mirror = giRayVariant(s, GI_MIRROR_KERNEL, 0);
+			[c setAccelerationStructure:g->scene atBufferIndex:0];
+		}
+		if (!giRayBind(c, cb, mirror, g->texels, mirror->actorAlpha ? actors->arguments : nil)) {
 			[c endEncoding]; [c release];
 			return NO;
 		}

@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Tier-2 argument buffer ABI. The vertex pointer addresses an immutable copy of the
 // actual pose-transformed game draw. Every geometry in the BLAS corresponds to one skin.
+constant bool GI_HAS_ACTORS [[function_constant(5)]];
 struct GiActorDraw {
 	device const uchar *vertices;
 	texture2d<half> skin;
@@ -49,7 +50,7 @@ bool gi_entity_cutout(float2 bary [[barycentric_coord]], uint primitive [[primit
 }
 static bool giActorSurface(device const GiActorArgs &args, uint instance, uint geometry, uint primitive, float2 bary,
                            float3 direction, thread float3 &normal, thread float3 &albedo) {
-	if (args.info.y == 0 || instance != args.info.x) return false;
+	if (!GI_HAS_ACTORS || args.info.y == 0 || instance != args.info.x) return false;
 	device const GiActorDraw &d = giActorDraws(args)[geometry];
 	GiActorTriangle tri = giActorTriangle(d, primitive, bary);
 	normal = normalize(cross(tri.position[1] - tri.position[0], tri.position[2] - tri.position[0]));
