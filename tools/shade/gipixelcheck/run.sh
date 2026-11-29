@@ -6,7 +6,6 @@ ROOT="$HERE/../../.."
 OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/mcopt-gipixel.XXXXXX")}"
 mkdir -p "$OUT"
 build() {
-    build() {
     clang -fno-objc-arc -mmacosx-version-min=15.0 -O2 \
         -framework Foundation -framework Metal -weak_framework MetalFX "$HERE/$1.m" -o "$OUT/$1"
 }
