@@ -13,6 +13,7 @@
 		"ShadeTaaGameRendererMixin",
 		"ShadeTaaCameraMixin",
 		"ShadePauseScreenMixin",
+		"PathGiKeyOptionsMixin",
 		"ShadeOitMixin",
 		"ShadeDebugMixin",
 		"ShadeWindowMixin",

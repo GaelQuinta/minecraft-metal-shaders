@@ -1,5 +1,7 @@
 # Native path-traced global illumination
 
+Press **K** in a world to switch path-traced lighting on or off from the same camera position. The action bar shows the new setting. Change the shortcut under **Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting**.
+
 In **Shaders → Lighting → Global illumination**, enable **Path-traced lighting**. This requires the HDR shader pipeline, **Improved lighting**, and hardware ray tracing on an Apple9-family GPU or newer, including M3 and M4 Macs. The default uses one path per traced pixel, up to two diffuse bounces, a 64-block scene and automatic tracing resolution. The automatic setting uses one-half of each world-render axis through 2560×1600, one-third at the built-in 3456×2168 full-screen drawable, and one-quarter above 9.44 million output pixels. A 1920×1200 world render traces a 960×600 image. UI resolution is independent.
 
 ![Matched stock and path-traced views of a village, library and woodland](../../media/ptgi/stock-and-path-traced-scenes.jpg)

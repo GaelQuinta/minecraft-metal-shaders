@@ -65,6 +65,10 @@ public final class ShadeOptions {
 		"New: golden afternoon light, deeper shade, darker evenings and higher clouds. Classic: the 1.2.8 look.",
 		new String[] {"true", "false"}, new String[] {"Nueva", "Clásica (1.2.8)"}, new String[] {"New", "Classic (1.2.8)"}, () -> 0);
 
+	static final ShadeOption PATH_TRACING = toggle(ShadePathGi.KEY, "Iluminación trazada", "Path-traced lighting",
+		"Traza luz indirecta en los bloques cercanos del mundo principal, del Nether y del End. Requiere HDR, iluminación mejorada y un Mac M3 o posterior.",
+		"Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.", false);
+
 	public static final List<Page> PAGES = new ArrayList<>();
 
 	private static Page page(String es, String en, String tipEs, String tipEn, Object... items) {
@@ -89,9 +93,7 @@ public final class ShadeOptions {
 				"In Natural mode: 0% = Current, 50% = the original Natural look, 100% = stronger daylight/interior contrast. Adjust live.",
 				0, 100, () -> 50, 2f),
 			h("Iluminación global", "Global illumination"),
-			toggle(ShadePathGi.KEY, "Iluminación trazada", "Path-traced lighting",
-				"Traza luz indirecta en los bloques cercanos del mundo principal, del Nether y del End. Requiere HDR, iluminación mejorada y un Mac M3 o posterior.",
-				"Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.", false),
+			PATH_TRACING,
 			toggle(ShadePathGi.DIRECT_PRESENT, "Presentación directa de cuadros", "Direct frame presentation",
 				"Presenta cada cuadro trazado directamente. Minecraft controla VSync. Desactiva esta opción para usar el presentador habitual.",
 				"Present each path-traced frame directly. Minecraft controls VSync. Switch off to use the regular renderer presentation policy.", ShadePathGi.DIRECT_PRESENT_DEFAULT),

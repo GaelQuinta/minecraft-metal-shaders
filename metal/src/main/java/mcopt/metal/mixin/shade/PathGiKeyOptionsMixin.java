@@ -1,0 +1,27 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.mixin.shade;
+
+import java.util.Arrays;
+import mcopt.metal.shade.PathGiKey;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Options;
+import org.spongepowered.asm.mixin.Final;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Mutable;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(Options.class)
+public abstract class PathGiKeyOptionsMixin {
+	@Shadow @Final @Mutable public KeyMapping[] keyMappings;
+
+	// Include the binding before vanilla reads any saved keyboard or mouse assignment.
+	@Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;load()V"))
+	private void mcopt$registerPathGiKey(CallbackInfo ci) {
+		int index = keyMappings.length;
+		keyMappings = Arrays.copyOf(keyMappings, index + 1);
+		keyMappings[index] = new PathGiKey();
+	}
+}
