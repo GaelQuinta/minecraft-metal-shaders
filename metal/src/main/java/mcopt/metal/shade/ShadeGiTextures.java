@@ -1,0 +1,145 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import java.nio.*;
+import java.util.*;
+import mcopt.metal.mixin.shade.GiSpriteAccess;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+import org.lwjgl.system.MemoryUtil;
+
+/** Append-only material IDs keep cached sections and in-flight snapshots valid across reloads. */
+final class ShadeGiTextures {
+	static final int LIMIT = 16384, PIXELS = 4194304, STRIDE = 64;
+	private record Texture(int offset, int width, int height) {}
+	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
+	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
+	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
+	private static ByteBuffer materials, pixels;
+	private static int count, used;
+	private static boolean warned;
+	static void clear() {
+		textures.clear();
+		mappings.clear();
+		count = used = 0;
+		warned = false;
+		if (materials != null) {
+			MemoryUtil.memFree(materials);
+			materials = null;
+		}
+		if (pixels != null) {
+			MemoryUtil.memFree(pixels);
+			pixels = null;
+		}
+	}
+	static int count() {
+		return count;
+	}
+	static int pixels() {
+		return used;
+	}
+	static long materialsAddress() {
+		return materials == null ? 0 : MemoryUtil.memAddress(materials);
+	}
+	static long pixelsAddress() {
+		return pixels == null ? 0 : MemoryUtil.memAddress(pixels);
+	}
+	// Validate a complete cube face. Partial/procedural/multi-quad faces retain averages.
+	static float[][] mapping(BakedQuad q) {
+		if (q == null)
+			return null;
+		var normal = q.direction().getUnitVec3f();
+		int axis = Math.abs(normal.x()) > .5 ? 0 : Math.abs(normal.y()) > .5 ? 1 : 2;
+		int a = (axis + 1) % 3, b = (axis + 2) % 3;
+		float plane = normal.get(axis) > 0 ? 1 : 0;
+		int corners = 0;
+		for (int k = 0; k < 4; k++) {
+			var p = q.position(k);
+			if (Math.abs(p.get(axis) - plane) > .00001)
+				return null;
+			float u = p.get(a), v = p.get(b);
+			if (Math.min(Math.abs(u), Math.abs(u - 1)) > .00001 || Math.min(Math.abs(v), Math.abs(v - 1)) > .00001)
+				return null;
+			corners |= 1 << ((u > .5 ? 1 : 0) + (v > .5 ? 2 : 0));
+		}
+		if (corners != 15)
+			return null;
+		var p = q.position0();
+		var e1 = new org.joml.Vector3f(q.position1()).sub(p);
+		var e2 = new org.joml.Vector3f(q.position3()).sub(p);
+		if (Math.abs(e1.lengthSquared() - 1) > .00001 || Math.abs(e2.lengthSquared() - 1) > .00001 || Math.abs(e1.dot(e2)) > .00001)
+			return null;
+		var sprite = q.materialInfo().sprite();
+		float[][] out = new float[2][4];
+		for (int dim = 0; dim < 2; dim++) {
+			float lo = dim == 0 ? sprite.getU0() : sprite.getV0(), span = (dim == 0 ? sprite.getU1() : sprite.getV1()) - lo;
+			if (span <= 0)
+				return null;
+			float v0 = (uv(q, 0, dim) - lo) / span, d1 = (uv(q, 1, dim) - uv(q, 0, dim)) / span, d2 = (uv(q, 3, dim) - uv(q, 0, dim)) / span;
+			for (int k = 0; k < 3; k++) out[dim][k] = e1.get(k) * d1 + e2.get(k) * d2;
+			out[dim][3] = v0 - out[dim][0] * p.x() - out[dim][1] * p.y() - out[dim][2] * p.z();
+			for (int k = 0; k < 4; k++) {
+				var v = q.position(k);
+				float actual = out[dim][0] * v.x() + out[dim][1] * v.y() + out[dim][2] * v.z() + out[dim][3];
+				if (!Float.isFinite(actual) || Math.abs(actual - (uv(q, k, dim) - lo) / span) > .0001)
+					return null;
+			}
+		}
+		return out;
+	}
+	private static float uv(BakedQuad q, int k, int dim) {
+		long uv = q.packedUV(k);
+		return Float.intBitsToFloat((int) (dim == 0 ? uv >>> 32 : uv));
+	}
+	static int register(BakedQuad q, float[] mean) {
+		float[][] mapping = mapping(q);
+		if (mapping == null)
+			return 1;
+		Texture t = textures.computeIfAbsent(q.materialInfo().sprite(), ShadeGiTextures::load);
+		if (t.width == 0)
+			return 1;
+		List<Float> uv = new ArrayList<>(8);
+		for (float[] axis : mapping)
+			for (float v : axis) uv.add(v);
+		MaterialKey key = new MaterialKey(t, List.copyOf(uv), List.of(mean[0], mean[1], mean[2]));
+		Integer previous = mappings.get(key);
+		if (previous != null)
+			return previous;
+		if (count >= LIMIT) {
+			limit();
+			return 1;
+		}
+		if (materials == null)
+			materials = MemoryUtil.memAlloc(LIMIT * STRIDE).order(ByteOrder.LITTLE_ENDIAN);
+		int off = count * STRIDE;
+		for (int dim = 0; dim < 2; dim++)
+			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
+		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : 0);
+		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, 0);
+		int id = (count++) + 2;
+		mappings.put(key, id);
+		return id; // 0/1 retain the legacy face-average ABI.
+	}
+	private static void limit() {
+		if (!warned) {
+			warned = true;
+			System.err.println("[mcopt] GI texture cache limit reached; new materials use face averages.");
+		}
+	}
+	private static Texture load(TextureAtlasSprite sprite) {
+		var contents = sprite.contents();
+		var image = ((GiSpriteAccess) contents).mcopt$giSourceImage();
+		int srcW = contents.width(), srcH = contents.height(), w = Math.min(64, srcW), h = Math.min(64, srcH);
+		if (used + w * h > PIXELS) {
+			limit();
+			return new Texture(0, 0, 0);
+		}
+		if (pixels == null)
+			pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
+		int start = used;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
+		return new Texture(start, w, h);
+	}
+	private ShadeGiTextures() {}
+}

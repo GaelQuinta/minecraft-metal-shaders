@@ -85,6 +85,8 @@ struct ShadeLook {
 	// (1.2.9 look pass, Look2.java; 0 / 1 with mcopt.shade.look2=false)
 	float4 look2a;        // 1104 x the foliage sheen against the sun (shade_m2.metal shadeLit2: x sun colour x shadow x sky gate on plants, half on leaves), y the side faces' extra darkening, z the sheen's share of the plant's hue, w (candidate 4) the distance (blocks) past which the sheen and the side darkening are gone, faded from half of it (0 = everywhere)
 	float4 look2b;        // 1120 rgb the sky's gain (sky_lut.metal: the sky, its reflections and the fog into it), w (candidate 8) the soft shadows' smallest penumbra radius in blocks (mcopt.shade.shadowMinBlur; shade_m2.metal shadeShadow2)
+	float4 giScene;       // 1136 camera-relative scene origin, width in blocks (0 before publication)
+	float4 giControl;     // 1152 z = pixel capture active, w = replacing baked block light
 };
 
 // ShadeLook.tier.y feature bits

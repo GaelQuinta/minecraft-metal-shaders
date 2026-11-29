@@ -1,0 +1,136 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import mcopt.metal.MetalBridge;
+import org.joml.Matrix4f;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import static java.lang.foreign.ValueLayout.*;
+
+/** Traces from rasterized receiver guides and composites diffuse radiance before the HDR post effects. */
+public final class ShadePixelGi {
+	private static final int MATERIAL_FORMAT = 115, NORMAL_DEPTH_FORMAT = 125; // RGBA16F, RGBA32F
+	private static final long[] guides = new long[3];
+	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
+	private static long state, lastFrame;
+	private static boolean active, history;
+	private static int sequence, lastOptions, previousSide;
+	private static double prevX, prevY, prevZ;
+	private static String status = "preparing";
+
+	private ShadePixelGi() {}
+
+	private static final class Native {
+		static MethodHandle function(String name, MemoryLayout result, MemoryLayout... args) {
+			return Linker.nativeLinker().downcallHandle(MetalBridge.library().find(name).orElseThrow(), FunctionDescriptor.of(result, args));
+		}
+		static final MethodHandle NEW = function("mc_gipixel_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			BEGIN = function("mc_gipixel_begin", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
+			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
+			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
+			FREE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_free").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG));
+	}
+
+	public static int debug() {
+		return switch (Live.s("mcopt.shade.ptgi.view", "scene")) {
+			case "indirect" -> 1;
+			case "coverage" -> 2;
+			case "raw" -> 3;
+			default -> 0;
+		};
+	}
+
+	public static boolean captureFormats(int[] formats) {
+		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == NORMAL_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
+	}
+
+	private static int divisor() {
+		return switch (Live.i("mcopt.shade.ptgi.scale", 50)) { case 25 -> 4; case 100 -> 1; default -> 2; };
+	}
+
+	static boolean active() { return active; }
+	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, NORMAL_DEPTH_FORMAT, MATERIAL_FORMAT}; }
+	static long[] targets(long scene) { return new long[] {scene, guides[0], guides[1], guides[2]}; }
+	static String status() { return status; }
+	static void resetHistory() { history = active = false; }
+
+	static void close() {
+		resetHistory();
+		status = "preparing";
+		if (state == 0) return;
+		try { Native.FREE.invokeExact(state); }
+		catch (Throwable e) { throw new IllegalStateException("Cannot release GI image resources", e); }
+		state = 0;
+	}
+
+	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
+		active = false;
+		if (!ShadePathGi.ready()) { history = false; return; }
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			if (state == 0) {
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal"));
+				try {
+					long err = stack.ncalloc(1, 1, 4096);
+					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
+					if (state == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
+				} finally { MemoryUtil.memFree(source); }
+			}
+			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, divisor(), dynamic ? 1 : 0);
+			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
+			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
+			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
+			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
+			active = true;
+		} catch (Throwable e) { ShadePathGi.fail(e); }
+	}
+
+	static void resolve(ShadePost.Context c) {
+		if (!active || c.depth() == 0) { history = false; return; }
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			ShadeFrame frame = c.frame();
+			long now = System.nanoTime();
+			boolean denoise = Live.b("mcopt.shade.ptgi.denoise", true), lights = Live.b("mcopt.shade.ptgi.blockLights", true);
+			int samples = Math.clamp(Live.i("mcopt.shade.ptgi.pixelSamples", 1), 1, 8);
+			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
+			int options = samples | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0);
+			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
+			int side = ShadeChunkGi.size();
+			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
+				|| side != previousSide;
+			if (reset) reprojection.set(frame.viewProj);
+			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
+
+			// GiPixelParams in mcgi.h. Matrices are camera relative, and radiance is in linear scene space.
+			ByteBuffer p = stack.calloc(368).order(ByteOrder.LITTLE_ENDIAN);
+			frame.invViewProj.get(0, p); reprojection.get(64, p); frame.view.get(128, p); frame.proj.get(192, p);
+			p.putFloat(256, (float)(ShadeChunkGi.originX() - frame.cameraX)).putFloat(260, (float)(ShadeChunkGi.originY() - frame.cameraY))
+				.putFloat(264, (float)(ShadeChunkGi.originZ() - frame.cameraZ)).putFloat(268, side);
+			for (int k = 0; k < 3; k++) {
+				p.putFloat(272 + k*4, frame.sky.lightDir[k]);
+				p.putFloat(288 + k*4, frame.sky.light[k]);
+				p.putFloat(304 + k*4, frame.sky.ambientSky[k]);
+			}
+			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence++).putInt(332, reset ? 1 : 0);
+			p.putFloat(336, c.width()).putFloat(340, c.height());
+			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);
+			int result = (int) Native.RESOLVE.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
+			if (result == 0) throw new IllegalStateException("GI resolve failed");
+			if (!history || options != lastOptions || previousSide != side) {
+				status = side + " blocks, " + bounces + " bounce(s), " + samples + " spp at " + (100 / divisor) + "%, "
+					+ (result == 2 ? "MetalFX denoised" : denoise ? "raw (MetalFX unavailable)" : "raw");
+				System.out.println("[mcopt] PTGI: " + status);
+			}
+			previous.set(frame.viewProj);
+			prevX = frame.cameraX; prevY = frame.cameraY; prevZ = frame.cameraZ;
+			previousSide = side;
+			lastFrame = now; lastOptions = options; history = true;
+		} catch (Throwable e) { ShadePathGi.fail(e); }
+	}
+}

@@ -197,6 +197,15 @@ public final class ColorLights {
 		return classes.getOrDefault(b, 0);
 	}
 
+	// Linear RGB relative to the warm torch. Matches the hue of the existing flood fill
+	// (SHADE_CL_CLASS), normalized to peak 1 for the path tracer's emitter power.
+	private static final float[][] EMITTER_COLORS = {null, {.285f,.781f,1f}, {1f,.125f,.062f}, {.563f,1f,.345f},
+		{.682f,.423f,1f}, {.535f,1f,.470f}, {1f,.608f,.896f}, {.631f,.841f,1f}};
+
+	public static float[] emitterColor(Block block) {
+		return EMITTER_COLORS[classOf(block)];
+	}
+
 	private static int idOf(BlockState s) {
 		Byte c = IDS.get(s);
 		if (c != null) return c & 255;

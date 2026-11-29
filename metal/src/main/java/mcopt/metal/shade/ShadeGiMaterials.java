@@ -1,0 +1,166 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import mcopt.metal.mixin.shade.GiSpriteAccess;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.util.RandomSource;
+
+/** Secondary-hit materials. The six face records and radiance match GiCell in mcgi.h. */
+final class ShadeGiMaterials {
+	static final int STRIDE = 144;
+	private static final int FACE_OFFSET = 32, EMISSION_OFFSET = 128;
+	private static final Direction[] FACES = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
+	private static final float[] GREY = {.22f, .22f, .22f};
+	private static final Face UNKNOWN = new Face(GREY, -1, 1);
+	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
+	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
+	private static Object modelSet;
+	private static final float[] LINEAR = new float[256];
+	static {
+		for (int i = 0; i < LINEAR.length; i++) {
+			float s = i / 255f;
+			LINEAR[i] = s <= .04045f ? s / 12.92f : (float) Math.pow((s + .055f) / 1.055f, 2.4);
+		}
+	}
+	private record Face(float[] rgb, int tint, int detail) {}
+	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady) {}
+
+	static void clear() {
+		modelSet = null;
+		models.clear();
+		colors.clear();
+		ShadeGiTextures.clear();
+	}
+
+	static boolean reloadChanged() {
+		Object current = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
+		if (modelSet == null) modelSet = current;
+		return current != modelSet;
+	}
+
+	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */
+	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength) {
+		if (solid) {
+			Material material = models.computeIfAbsent(state, ShadeGiMaterials::model);
+			boolean detailed = cells.getFloat(offset+12) != 2;
+			if (material.untinted != null) {
+				cells.put(offset, material.untinted, 0, 12);
+				cells.put(offset+FACE_OFFSET, material.untinted, FACE_OFFSET, 96);
+			} else {
+				packFaces(cells, offset, material.faces, state, level, pos);
+			}
+			if (!detailed) {
+				for (int i = 0; i < FACES.length; i++) cells.putFloat(offset+FACE_OFFSET+i*16+12, 1);
+			}
+		}
+		int emission = state.getLightEmission();
+		if (emission == 0) return;
+
+		float[] palette = mcopt.metal.shade.light.ColorLights.emitterColor(state.getBlock());
+		float r, g, b;
+		if (palette != null) {
+			r = palette[0]; g = palette[1]; b = palette[2];
+		} else if (solid) {
+			float peak = Math.max(cells.getFloat(offset), Math.max(cells.getFloat(offset+4), cells.getFloat(offset+8)));
+			r = peak > .01f ? cells.getFloat(offset)/peak : 1;
+			g = peak > .01f ? cells.getFloat(offset+4)/peak : .8f;
+			b = peak > .01f ? cells.getFloat(offset+8)/peak : .55f;
+		} else {
+			r = 1; g = .5f; b = .2f;
+		}
+		float levelFraction = emission / 15f;
+		float power = 2.4f * levelFraction * levelFraction * lightStrength;
+		cells.putFloat(offset+EMISSION_OFFSET, r*power).putFloat(offset+132, g*power).putFloat(offset+136, b*power).putFloat(offset+140, 1);
+	}
+
+	static boolean leaf(BlockState state) {
+		return state.getBlock() instanceof LeavesBlock && models.computeIfAbsent(state, ShadeGiMaterials::model).cutoutReady;
+	}
+
+	private static void packFaces(ByteBuffer cells, int offset, Face[] faces, BlockState state, ClientLevel level, BlockPos pos) {
+		float red = 0, green = 0, blue = 0;
+		int lastIndex = -1, tint = 0xffffff;
+		for (int i = 0; i < faces.length; i++) {
+			Face face = faces[i];
+			if (face.tint != lastIndex) {
+				lastIndex = face.tint;
+				var source = lastIndex >= 0 ? Minecraft.getInstance().getBlockColors().getTintSource(state, lastIndex) : null;
+				tint = source == null ? 0xffffff : source.colorInWorld(state, level, pos);
+			}
+			float r = face.rgb[0] * LINEAR[tint>>16 & 255], g = face.rgb[1] * LINEAR[tint>>8 & 255], b = face.rgb[2] * LINEAR[tint & 255];
+			int faceOffset = offset + FACE_OFFSET + i*16;
+			cells.putFloat(faceOffset, r).putFloat(faceOffset+4, g).putFloat(faceOffset+8, b).putFloat(faceOffset+12, face.detail);
+			red += r; green += g; blue += b;
+		}
+		cells.putFloat(offset, red/6).putFloat(offset+4, green/6).putFloat(offset+8, blue/6);
+	}
+
+	private static Material model(BlockState state) {
+		Face[] faces = new Face[6];
+		Arrays.fill(faces, UNKNOWN);
+		try {
+			var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
+			List<BlockStateModelPart> parts = new ArrayList<>();
+			model.collectParts(RandomSource.create(42), parts);
+			for (int i = 0; i < FACES.length; i++) {
+				int count = 0;
+				BakedQuad faceQuad = null;
+				for (var part : parts) {
+					for (var q : part.getQuads(FACES[i])) {
+						if (faceQuad == null) faceQuad = q;
+						count++;
+					}
+					for (var q : part.getQuads(null)) {
+						if (q.direction() != FACES[i]) continue;
+						if (faceQuad == null) faceQuad = q;
+						count++;
+					}
+				}
+				var sprite = faceQuad == null ? model.particleMaterial().sprite() : faceQuad.materialInfo().sprite();
+				float[] mean = colors.computeIfAbsent(sprite, ShadeGiMaterials::average);
+				int detail = count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
+				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail);
+			}
+		} catch (RuntimeException ignored) {
+			// A procedural model can lack a readable base sprite. Its known faces still participate.
+		}
+		boolean tinted = false, detailed = true;
+		for (Face face : faces) { tinted |= face.tint >= 0; detailed &= face.detail >= 2; }
+		byte[] untinted = null;
+		if (!tinted) {
+			untinted = new byte[STRIDE];
+			packFaces(ByteBuffer.wrap(untinted).order(ByteOrder.LITTLE_ENDIAN), 0, faces, state, null, null);
+		}
+		return new Material(faces, untinted, detailed);
+	}
+
+	private static float[] average(TextureAtlasSprite sprite) {
+		var contents = sprite.contents();
+		var image = ((GiSpriteAccess) contents).mcopt$giSourceImage();
+		int width = contents.width(), height = contents.height();
+		int step = Math.max(1, Math.max(width, height) / 32);
+		double r = 0, g = 0, b = 0, total = 0;
+		for (int y = 0; y < height; y += step) for (int x = 0; x < width; x += step) {
+			int pixel = image.getPixel(x, y), alpha = pixel >>> 24;
+			if (alpha < 16) continue;
+			r += LINEAR[pixel>>16 & 255]*alpha; g += LINEAR[pixel>>8 & 255]*alpha; b += LINEAR[pixel & 255]*alpha; total += alpha;
+		}
+		return total > 0 ? new float[] {(float)(r/total), (float)(g/total), (float)(b/total)} : GREY;
+	}
+	private ShadeGiMaterials() {}
+}

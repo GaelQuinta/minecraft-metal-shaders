@@ -321,6 +321,7 @@ public final class ShadePost {
 		long prevDepth = taa != null && prevValid ? taa.historyDepth() : 0;
 		ShadeRender.resource(5, prevDepth);
 		ShadeBindings.setPrevDepthValid(prevDepth != 0);
+		ShadePixelGi.begin(enc, width, height, liveWidth, liveHeight, taa != null && !ShadeResolution.fixed());
 	}
 
 	private static void resize(int w, int h) {
@@ -524,14 +525,18 @@ public final class ShadePost {
 			clears = new float[][] {{h[0], h[1], h[2], clear[3]}};
 		}
 		// M3.1: this frame's lean tag (ShadeLean) selects the Sodium terrain's variant without the module code it can't use
-		int[] formats = {ShadeConfig.HDR_FORMAT | ShadeLean.tag() << ShadeMsl.LEAN_SHIFT};
+		int sceneFormat = ShadeConfig.HDR_FORMAT | ShadeLean.tag() << ShadeMsl.LEAN_SHIFT;
+		boolean capture = ShadePixelGi.active();
+		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
+		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
+		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
 		// (FT2.8, audit idx 110) DH's composite (no depth test, no depth write: its own depth is a dummy) on the world's depth,
 		// loaded: the game's 'Main' pass right after it then continues the same encoder instead of storing the HDR target and
 		// loading it again (and the dummy depth's load + store). mcopt.shade.dh.mergeMain=false: on its own depth, as FT2.7
 		if (dhComposite && worldDepth != null && DH_MERGE_MAIN)
-			return new MetalHooks.Redirect(new long[] {hdr[frame & 1]}, clears, width, height, MetalBridge.textureHandle(worldDepth),
+			return new MetalHooks.Redirect(targets, clears, width, height, MetalBridge.textureHandle(worldDepth),
 				MetalHooks.Redirect.NO_CLEAR, null, formats);
-		return MetalHooks.Redirect.formats(new long[] {hdr[frame & 1]}, clears, width, height, formats);
+		return MetalHooks.Redirect.formats(targets, clears, width, height, formats);
 	}
 
 	/**
@@ -611,8 +616,9 @@ public final class ShadePost {
 		ShadeFrame f = ShadeFrameUpdater.FRAME;
 		ShadeLook look = ShadeFrameUpdater.LOOK;
 		Ordered[] hooks = beforeSnapshot;
-		if (hooks.length > 0) {
+		if (hooks.length > 0 || ShadePixelGi.active()) {
 			Context c = new Context(enc, encoder, scene, prev, depth, liveWidth, liveHeight, ShadeConfig.HDR_FORMAT, f, look, width, height);
+			if (ShadePixelGi.active()) ShadePixelGi.resolve(c);
 			for (Ordered o : hooks) {
 				try {
 					o.hook.run(c);
@@ -678,7 +684,7 @@ public final class ShadePost {
 			}
 			// (FT2.8, audit idx 45) the exposure histogram of bloom level 2 is dispatched after the final pass, next to the exposure
 			// kernel: here, mid-chain, its ShadeGpu writes made the bloom up passes and the final pass (which bind ShadeGpu) wait for it
-			if (ShadeConfig.AUTO_EXPOSURE && n > 2) histogramSource = bloomLevels[2];
+			if (ShadeConfig.AUTO_EXPOSURE && n > 2 && (!ShadePixelGi.active() || ShadePixelGi.debug() == 0)) histogramSource = bloomLevels[2];
 			float spectrum = ShadeSettings.look() == 1 ? 0.9f : ShadeSettings.look() == 2 ? 0.3f : 0.6f;
 			float sum = 0f;
 			// U_i = w_i L_i + tent(U_i+1) down to U_1; level 0 (half size) is added in the final pass (w0 L0 + bilinear U1):

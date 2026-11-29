@@ -17,6 +17,8 @@
 		"ShadeDebugMixin",
 		"ShadeWindowMixin",
 		"ShadeWindowAccessor",
+		"PathGiLevelMixin",
+		"GiSpriteAccess",
 		"ShadePbrSpritesMixin"
 	],
 	"injectors": {

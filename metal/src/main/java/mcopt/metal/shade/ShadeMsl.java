@@ -339,7 +339,7 @@ public final class ShadeMsl {
 
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1) return false;
+		if (colorFormats.length != 1 && !ShadePixelGi.captureFormats(colorFormats)) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -380,12 +380,15 @@ public final class ShadeMsl {
 		@Override
 		public int[] canonical(String pipelineName, int[] colorFormats) {
 			// M3.1: the lean tags only mean something to the Sodium terrain; any other pipeline keeps one HDR variant
-			if (colorFormats.length != 1 || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
+			if (!hdrTarget(colorFormats) || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
 			// the terrain keeps its three bits, the sky its aurora bit (M3.1 aurora lean), any other pipeline none
 			int keep = leanTerrain(pipelineName) ? LEAN_TERRAIN | (TRANSLUCENT_TERRAIN.equals(pipelineName) ? LEAN_WATER : 0)
 				: SKY.equals(pipelineName) ? LEAN_NOAURORA : 0;
 			int f = colorFormats[0] & ~LEAN_MASK | colorFormats[0] & keep << LEAN_SHIFT;
-			return f == colorFormats[0] ? colorFormats : new int[] {f};
+			if (f == colorFormats[0]) return colorFormats;
+			int[] formats = colorFormats.clone();
+			formats[0] = f;
+			return formats;
 		}
 	};
 
@@ -394,6 +397,19 @@ public final class ShadeMsl {
 	 * world frame that uses one doesn't compile it on the render thread: everything but the GUI and full-screen game passes.
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
+		int[][] sets = prewarmWorld(name);
+		if (sets == null || !Live.b("mcopt.shade.ptgi", false)) return sets;
+		// The same pipeline may draw before the scene is ready, during capture, and after a live
+		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
+		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
+		for (int[] formats : sets) {
+			expanded.add(formats);
+			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+		}
+		return expanded.toArray(int[][]::new);
+	}
+
+	private static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarmWorld(String name) {
 		if (!ShadeConfig.HDR) return null;
 		String n = name.toLowerCase(java.util.Locale.ROOT);
 		if (n.contains("gui") || n.contains("panorama") || n.contains("lightmap") || n.contains("blit") || n.contains("blur") || n.contains("oit_")

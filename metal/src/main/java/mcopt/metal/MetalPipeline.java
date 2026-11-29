@@ -67,7 +67,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private final @Nullable String vertexMsl, fragmentMsl, pulledMsl, vertexEntry, fragmentEntry;
 	/** Whether the registry replaced the vertex / fragment stage (told to MetalShaderRegistry's format adapter). */
 	private final boolean registryVertex, registryFragment;
-	/** The RGBA8 color target count was 1: what format redirects (one color) can draw with. */
+	/** The pipeline's declared color targets. A GI world pass can append read-only guide attachments. */
 	private final int colorTargets;
 	/** variant() PSOs by key, released with the pipeline. */
 	private final Map<String, Long> variants = new java.util.HashMap<>();
@@ -368,9 +368,10 @@ final class MetalPipeline implements BackendRenderPipeline {
 		return describe(stack, info, hasDepth, vertexInput, null);
 	}
 
-	/** colorFormats: MTLPixelFormat per color target in place of the pipeline's own (same count), or null to keep them. */
+	/** colorFormats: MTLPixelFormat per color target in place of the pipeline's own (with optional GI guides), or null to keep them. */
 	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats) {
-		IntBuffer d = stack.mallocInt(5 + info.vertexBuffers().size() * 3 + info.attribBindings().size() * 4 + info.colorTargetStates().size() * 9);
+		int targetCount = colorFormats != null ? colorFormats.length : info.colorTargetStates().size();
+		IntBuffer d = stack.mallocInt(5 + info.vertexBuffers().size() * 3 + info.attribBindings().size() * 4 + targetCount * 9);
 		List<CreateInfo.VertexBuffer> buffers = vertexInput ? info.vertexBuffers() : List.of();
 		List<CreateInfo.AttribBinding> attributes = vertexInput ? info.attribBindings() : List.of();
 		d.put(buffers.size());
@@ -379,7 +380,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 		for (CreateInfo.AttribBinding a : attributes) {
 			d.put(a.location()).put(MetalConst.VERTEX_BUFFER_BASE + a.bufferSlot()).put(a.offset()).put(MetalConst.vertexFormat(a.format()));
 		}
-		d.put(info.colorTargetStates().size());
+		d.put(targetCount);
 		int target = 0;
 		for (@Nullable ColorTargetState c : info.colorTargetStates()) {
 			int index = target++;
@@ -397,6 +398,12 @@ final class MetalPipeline implements BackendRenderPipeline {
 			} else {
 				d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
 			}
+		}
+		// World pipelines (sky, particles, entities) share the render pass with terrain. Metal requires
+		// their PSOs to describe every attachment, even where these fragment shaders write nothing.
+		while (target < targetCount) {
+			d.put(colorFormats[target++]).put(0);
+			d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
 		}
 		d.put(hasDepth ? MetalConst.pixelFormat(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT) : 0);
 		d.put(MetalConst.topologyClass(info.primitiveTopology()));
@@ -529,7 +536,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	 */
 	long variant(int[] colorFormats, boolean depth, boolean pulled) {
 		if (this.info == null) throw new IllegalStateException("MetalPipeline.variant needs -Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true");
-		if (colorFormats.length != this.info.colorTargetStates().size()) {
+		if (!acceptsFormats(colorFormats)) {
 			throw new IllegalArgumentException(this.name + " has " + this.info.colorTargetStates().size() + " color targets, not " + colorFormats.length);
 		}
 		if (pulled && this.pulledMsl == null) return 0;
@@ -578,7 +585,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	 */
 	long state(int @Nullable [] formats, boolean depth) {
 		long own = depth ? this.withDepth : this.withoutDepth;
-		if (formats == null || this.info == null || formats.length != this.colorTargets) return own;
+		if (formats == null || this.info == null || !acceptsFormats(formats)) return own;
 		try {
 			return this.variant(formats, depth, false);
 		} catch (RuntimeException e) {
@@ -587,9 +594,14 @@ final class MetalPipeline implements BackendRenderPipeline {
 		}
 	}
 
+	private boolean acceptsFormats(int[] formats) {
+		return formats.length == this.colorTargets
+			|| this.colorTargets == 1 && mcopt.metal.shade.ShadePixelGi.captureFormats(formats);
+	}
+
 	/** state() for the MetalTerrain pulled twin. */
 	long pulledState(int @Nullable [] formats) {
-		if (formats == null || this.info == null || formats.length != this.colorTargets) return this.pulled;
+		if (formats == null || this.info == null || !acceptsFormats(formats)) return this.pulled;
 		try {
 			long v = this.variant(formats, true, true);
 			return v != 0 ? v : this.pulled;
@@ -621,7 +633,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 			return;
 		}
 		for (int[] formats : sets) {
-			if (formats == null || formats.length != this.colorTargets) continue;
+			if (formats == null || !acceptsFormats(formats)) continue;
 			this.state(formats, true);
 			if (this.withoutDepth != 0) this.state(formats, false);
 			if (this.pulled != 0) this.pulledState(formats);
@@ -638,7 +650,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private void prewarm(int[][] sets, MetalShaderRegistry.PrewarmRunner runner) {
 		List<Runnable> builds = new java.util.ArrayList<>(), again = new java.util.ArrayList<>();
 		for (int[] formats : sets) {
-			if (formats == null || formats.length != this.colorTargets) continue;
+			if (formats == null || !acceptsFormats(formats)) continue;
 			builds.add(() -> this.variant(formats, true, false));
 			again.add(() -> this.state(formats, true));
 			if (this.withoutDepth != 0) {

@@ -1,0 +1,67 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import net.minecraft.client.multiplayer.ClientLevel;
+
+/** Owns the local tracing scene and the screen-space receiver guides together. */
+public final class ShadePathGi {
+	static final String KEY = "mcopt.shade.ptgi";
+	private static volatile ClientLevel world;
+	private static volatile boolean running;
+	private static boolean failed;
+
+	private ShadePathGi() {}
+
+	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
+		if (world != null && world != level) close();
+		if (level == null || !Live.b(KEY, false) || !ShadeConfig.HDR || ShadeBindings.fallback()) {
+			if (world != null || failed) close();
+			return;
+		}
+		if (failed) return;
+		// Stock lighting handles other dimensions and media. Retain the scene while swimming.
+		if (frame.dimension != ShadeFrame.DIM_OVERWORLD || frame.underwater) {
+			running = false;
+			if (world != null) ShadePixelGi.resetHistory();
+			return;
+		}
+		world = level;
+		running = true;
+		try {
+			ShadeChunkGi.frame(ctx, level, frame);
+		} catch (Throwable e) {
+			fail(e);
+		}
+	}
+
+	/** Dirty callbacks can arrive before entering a world or between rendered frames. */
+	public static void changed(int x, int y, int z) {
+		if (world != null) ShadeChunkGi.blockChanged(x, y, z);
+	}
+
+	public static void sectionChanged(int x, int y, int z) {
+		if (world != null) ShadeChunkGi.sectionChanged(x, y, z);
+	}
+
+	static boolean ready() { return running && !failed && ShadeChunkGi.ready(); }
+
+	static void fail(Throwable cause) {
+		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
+		close();
+		failed = true;
+	}
+
+	public static void close() {
+		world = null;
+		running = false;
+		failed = false;
+		ShadePixelGi.close();
+		ShadeChunkGi.close();
+	}
+
+	static String debugPart() {
+		if (!Live.b(KEY, false)) return "";
+		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
+		return " · GI " + status;
+	}
+}

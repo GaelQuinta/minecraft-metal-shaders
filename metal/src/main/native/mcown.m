@@ -606,7 +606,7 @@ void mco_cull(Own *w, Enc *enc, const void *frame, int frameLength, id<MTLBuffer
 // 22 F_REVERSE, 23 mesh with a thread per vertex, 25 F_TIGHT, 26 F_POSONLY (fragment kind 7 = own_fs_pos), 27 F_OCCA, 28 F_OCCB),
 // made on first use and kept. vertex: 0 the fragment stage, 1 the vertex stage, 2 the mesh stage. nil (err set) if it can't be made.
 // shadeHdr (mcopt-shade): bit 0 the fragment stage with terrain.metal's SHADE_OWN_HDR (function constant 40) set; bit 1 the
-// fragment stage is shade_own_fs from this frame's shade library (opaque or translucent), specialized with the same constants.
+// fragment stage is shade_own_fs from this frame's shade library; bit 2 enables its GI guide attachments.
 static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, int kind, int vertex, int shadeHdr, NSError **e);
 
 static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char *err, int errCap) {
@@ -691,6 +691,10 @@ static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, 
 			bool hdr = true;
 			[cv setConstantValue:&hdr type:MTLDataTypeBool atIndex:40];  // (mcopt-shade: terrain.metal SHADE_OWN_HDR)
 		}
+		if (shadeHdr & 4) {
+			bool capture = true;
+			[cv setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
+		}
 		if ((shadeHdr & 2) && ((unsigned) kind >> 31)) {
 			bool wfar = true;  // (mcopt-shade 1.2.9: kind bit 31, the far water draw: terrain_own.metal SO_WFAR)
 			[cv setConstantValue:&wfar type:MTLDataTypeBool atIndex:41];
@@ -710,11 +714,11 @@ static NSString *ownLayerName(int kind) {
 
 // kind cutout's colour and depth attachments (writes, vanilla's translucent blending), as ownPipeline sets them (mcopt-shade:
 // shared with mco_shade_prewarm, which must describe the same states)
-static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth) {
+static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture) {
 	for (int c = 0; c < colorCount; c++) {
 		if (colors[c] == MTLPixelFormatInvalid) continue;
 		pd.colorAttachments[c].pixelFormat = colors[c];
-		pd.colorAttachments[c].writeMask = c == 0 && (cutout & 15) != 6 && !(cutout & (1 << 30)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+		pd.colorAttachments[c].writeMask = (c == 0 || capture) && (cutout & 15) != 6 && !(cutout & (1 << 30)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
 		if (c == 0 && (cutout & 15) == 3) {
 			// vanilla's BlendFunction.TRANSLUCENT
 			pd.colorAttachments[c].blendingEnabled = YES;
@@ -734,7 +738,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 // for the shaded stage's other variants off the render thread, so a variant met later (rain, a light, the Nether) finds its
 // pipelines in Metal's cache instead of compiling them in the frame that needs them
 #define OWN_SEEN_MAX 64
-typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout; int hdr; } OwnSeen;
+typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout; int hdr; bool capture; } OwnSeen;
 static OwnSeen ownSeen[OWN_SEEN_MAX];
 static int ownSeenCount;
 static os_unfair_lock ownSeenLock = OS_UNFAIR_LOCK_INIT;
@@ -766,6 +770,13 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 			if ((enc->colors[c] ? enc->colors[c].pixelFormat : MTLPixelFormatInvalid) != k->colors[c]) same = 0;
 		if (same) return k->pso;
 	}
+	// Match the exact ShadePixelGi layout. Translucents invalidate guides for covered pixels,
+	// including blended surfaces that don't write depth.
+	bool capture = shadeFs >= 0 && hdrTarget && enc->colorCount == 4
+		&& enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
+		&& enc->colors[2].pixelFormat == MTLPixelFormatRGBA32Float
+		&& enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;
+	int fragFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (capture ? 4 : 0);
 	double shadeT0 = shadeFs >= 0 ? CFAbsoluteTimeGetCurrent() : 0;  // (mcopt-shade: mco_shade_built)
 	@autoreleasepool {
 		MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
@@ -780,7 +791,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		if ((cutout & ((0x1f << 18) | (0x3f << 25) | (7 << 13) | (1 << 12) | (1 << 11))) || frag >= 8 || shadeHdr || shadeFs >= 0) {  // (kinds 8-10: own_fs_tex / _nofade / _nofog, made only as variants)
 			// frag variants: both stages specialized alike (the vertex outputs and fragment inputs must match)
 			pd.vertexFunction = ownStage(w, cutout, 1, 0, err, errCap);
-			pd.fragmentFunction = ownStage(w, cutout, 0, shadeHdr | (shadeFs >= 0 ? 2 : 0), err, errCap);
+			pd.fragmentFunction = ownStage(w, cutout, 0, fragFlags, err, errCap);
 			if (!pd.vertexFunction || !pd.fragmentFunction) return nil;
 		}
 		MTLMeshRenderPipelineDescriptor *md = nil;
@@ -789,7 +800,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 			md = [[MTLMeshRenderPipelineDescriptor new] autorelease];
 			md.label = pd.label;
 			md.meshFunction = ownStage(w, cutout, 2, 0, err, errCap);
-			md.fragmentFunction = ownStage(w, cutout, 0, shadeHdr | (shadeFs >= 0 ? 2 : 0), err, errCap);
+			md.fragmentFunction = ownStage(w, cutout, 0, fragFlags, err, errCap);
 			if (!md.meshFunction || !md.fragmentFunction) return nil;
 			md.maxTotalThreadsPerMeshThreadgroup = (cutout & (1 << 23)) ? 128 : 32;
 		}
@@ -800,7 +811,8 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		seen.depth = enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid;
 		seen.cutout = cutout;
 		seen.hdr = hdrTarget;
-		ownAttachments(pd, cutout, enc->colorCount, seen.colors, seen.depth);
+		seen.capture = capture;
+		ownAttachments(pd, cutout, enc->colorCount, seen.colors, seen.depth, capture);
 		NSError *e = nil;
 		id<MTLRenderPipelineState> pso;
 		if (md) {
@@ -856,13 +868,13 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 		@autoreleasepool {
 			NSError *e = nil;
 			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, 0, &e);
-			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k->cutout, 0, (k->hdr ? 1 : 0) | 2, &e) : nil;
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k->cutout, 0, (k->hdr ? 1 : 0) | 2 | (k->capture ? 4 : 0), &e) : nil;
 			if (vs && fs) {
 				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 				pd.label = ownLayerName(k->cutout);
 				pd.vertexFunction = vs;
 				pd.fragmentFunction = fs;
-				ownAttachments(pd, k->cutout, k->colorCount, k->colors, k->depth);
+				ownAttachments(pd, k->cutout, k->colorCount, k->colors, k->depth, k->capture);
 				id<MTLRenderPipelineState> pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
 				if (pso) built++;
 				[pso release];

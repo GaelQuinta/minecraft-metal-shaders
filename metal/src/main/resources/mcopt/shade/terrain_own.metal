@@ -55,6 +55,34 @@ constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
 
+// Four color targets only in the path-tracing capture pass. Other variants specialize to
+// their original single target and don't evaluate any receiver data.
+constant bool SO_GI_SET [[function_constant(42)]];
+constant bool SO_GI = is_function_constant_defined(SO_GI_SET) && SO_GI_SET;
+struct ShadeOwnOut {
+	float4 color [[color(0)]];
+	half4 albedo [[color(1), function_constant(SO_GI)]];
+	float4 normalDepth [[color(2), function_constant(SO_GI)]];
+	half4 replaced [[color(3), function_constant(SO_GI)]];
+};
+static inline ShadeOwnOut soColor(float4 color) {
+	ShadeOwnOut out;
+	out.color = color;
+	out.albedo = 0;
+	out.normalDepth = 0;
+	out.replaced = 0;
+	return out;
+}
+
+#if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+#define SO_GI_RECEIVER
+struct SoGiReceiver {
+	float3 albedo;
+	float3 replaced;
+	float emissionRatio;
+};
+#endif
+
 // own/terrain.metal's VOut, the members this stage reads (names and types as own_vs writes them)
 struct ShadeOwnIn {
 	float4 fragCoord [[position]];
@@ -174,6 +202,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_WATER
 	, texture2d<half> sceneCopy, depth2d<float> depthCopy, constant ShadeWaterParams &wp, texture2d<float> waterCoarse
 #endif
+#ifdef SO_GI_RECEIVER
+	, thread SoGiReceiver *gi
+#endif
 	) {
 #ifdef SHADE_LEAN_OW
 	const bool dims = false, netherLit = false;
@@ -221,11 +252,27 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		half3 wetAlbedo = albedo;
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
-		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl)
+#ifdef SO_GI_RECEIVER
+			, gi != nullptr ? &gi->replaced : nullptr, sl.giControl.w > 0.5
+#endif
+			);
+#ifdef SO_GI_RECEIVER
+		if (gi != nullptr) {
+			gi->albedo = float3(wetAlbedo);
+			// Undo baked face shading for the source block's own glow. Transmission is applied below.
+			gi->emissionRatio = float(shadeLumaH(shadeToLinear(half3(texel.rgb))))
+				/ max(float(shadeLumaH(wetAlbedo)), 1e-4) * sl.user0.w;
+		}
+#endif
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
-		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
+		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
+		radiance += colored;
+#ifdef SO_GI_RECEIVER
+		if (gi != nullptr && sl.giControl.w > 0.5) gi->replaced += colored;
+#endif
 #endif
 #if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT) && !defined(SHADE_LEAN_ABOVE)
 		// (1.2.8, issue #61; 2.0.1, issue #68) underwater caustics belong on solid floors/walls (!thin), not stacked double-sided kelp/seagrass fronds
@@ -252,6 +299,12 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (pbr) {
 			float3 materialLit = radiance;
 			radiance *= materialAo;
+#ifdef SO_GI_RECEIVER
+			if (gi != nullptr) {
+				gi->albedo *= materialAo;
+				gi->replaced *= materialAo;
+			}
+#endif
 			// G is linear F0 below 230, otherwise an albedo-coloured conductor.
 			bool metal = materialS.g * 255.0 > 229.5;
 			float3 F0 = metal ? float3(albedo) : float3(materialS.g);
@@ -272,17 +325,34 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				env += materialLit / max(float3(wetAlbedo),0.02) * ((1.0-open)*0.5);
 				float3 direct = dims ? float3(0.0) : sf.sunColor.rgb * min(soPbrGgx(N,V,sf.lightDirWorld.xyz,max(rough*rough,0.0025)),60.0)
 				    * float(shadow)*float(smoothstep(0.3h,0.8h,skyLight))*(1.0-sl.wet.w);
-				radiance = radiance*(1.0-min(sl.user3.z,1.0)*(metal ? float3(1.0) : F0))
-				    + (env*F*materialAo+direct*F)*sl.user3.z;
+				float3 diffuseShare = 1.0 - min(sl.user3.z, 1.0) * (metal ? float3(1.0) : F0);
+				radiance = radiance*diffuseShare + (env*F*materialAo+direct*F)*sl.user3.z;
+#ifdef SO_GI_RECEIVER
+				if (gi != nullptr) {
+					gi->albedo *= diffuseShare;
+					gi->replaced *= diffuseShare;
+				}
+#endif
 			}
 			float emission = materialS.a; // CPU decoded labPBR A=255 to zero before filtering
 			radiance += float3(albedo)*sf.ambientBlock.xyz*(emission*4.0*sl.user3.w);
+#ifdef SO_GI_RECEIVER
+			// An authored labPBR emission map already supplies this texel's visible glow.
+			if (gi != nullptr && emission * sl.user3.w > 0.0) gi->emissionRatio = 0.0;
+#endif
 		}
 #endif
 		// Light sources until a material mask: at block light 14-15, bright warm texels (torch and lantern flames, glowstone, lava,
 		// shroomlights) glow instead of being lit like the rest of the block (stronger in the Nether).
-		if (blockLight > 0.92h && texel.r > 0.9 && texel.r > texel.b + 0.12 && shadeLumaH(half3(texel.rgb)) > 0.62h)
-			radiance += float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w); // (1.1) user0.w: glowing blocks
+		if (blockLight > 0.92h && texel.r > 0.9 && texel.r > texel.b + 0.12 && shadeLumaH(half3(texel.rgb)) > 0.62h) {
+			float3 glow = float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w);
+			radiance += glow;
+#ifdef SO_GI_RECEIVER
+			// Covered opaque emitters get their actual block emission in the resolve. Put the
+			// heuristic in the replacement term so a missed ray keeps its original color.
+			if (gi != nullptr && !foliage) gi->replaced += glow;
+#endif
+		}
 #ifdef SHADE_WEATHER
 #if defined(SHADE_COLOR_SHADOW) && defined(MCOPT_HDR)
 		// light that came through stained glass, ice or water takes their colour (the shadow pass's tint map, near cascade)
@@ -303,7 +373,20 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef MCOPT_HDR
 			wl.prevExposure = sl.ssr.x > 0.5 ? sg.exposure.z : 0.0;
 			wl.histOk = sl.ssr.x > 0.5 && sl.ssr.y > 0.5;
-			radiance = shadeWetShade(radiance, wetAlbedo, wet, wl, sf, sl, skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth);
+#ifdef SO_GI_RECEIVER
+			float3 transmission;
+#endif
+			radiance = shadeWetShade(radiance, wetAlbedo, wet, wl, sf, sl, skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth
+#ifdef SO_GI_RECEIVER
+				, gi != nullptr ? &transmission : nullptr
+#endif
+				);
+#ifdef SO_GI_RECEIVER
+			if (gi != nullptr) {
+				gi->albedo *= transmission;
+				gi->replaced *= transmission;
+			}
+#endif
 #else
 			wl.prevExposure = 0.0;
 			wl.histOk = false;
@@ -403,7 +486,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 }
 #endif
 
-fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
+fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
 	constant SoFog &fog [[buffer(30)]], texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]],
 	texture2d<float> lightmap [[texture(27)]], sampler lightSampler [[sampler(15)]],
 	constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
@@ -436,7 +519,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (2026-11-06) the reflection history's write is a side effect: the GPU must then run this function even for fragments the depth
 	// test will drop (the water of a lake behind a hill). Those behind the opaque scene (this frame's depth copy) leave at once,
 	// whole quads only (the water's SSR works across the quad); their output is dropped by the depth test anyway.
-	if (wp.state.x > 0.5 && shadeQuadMax(in.fragCoord.z - depthCopy.read(uint2(in.fragCoord.xy))) < 0.0) return float4(0.0);
+	if (wp.state.x > 0.5 && shadeQuadMax(in.fragCoord.z - depthCopy.read(uint2(in.fragCoord.xy))) < 0.0) return soColor(float4(0.0));
 #endif
 	float2 uv = in.texCoord0;
 	float2 pixelSize = 1.0 / float2(t.TextureSize);
@@ -542,9 +625,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		}
 #endif
 		float fogValue = SHADE_FOG_VALUE;
-		return float4(shadeVanillaOut(mix(color.rgb, fogColor.rgb, float3(fogValue * fogColor.a)), sl), color.a);
+		return soColor(float4(shadeVanillaOut(mix(color.rgb, fogColor.rgb, float3(fogValue * fogColor.a)), sl), color.a));
 	}
-	if (shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(color.rgb, sl), color.a);
+	if (shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) return soColor(float4(shadeVanillaOut(color.rgb, sl), color.a));
 	float ex = shadeExposure(sf, sg);
 	int debug = sf.flags.w;
 	bool foliage = SO_CUTOUT_PASS && !thin; // the cutout pass (not translucent): leaves, vines and the like
@@ -645,6 +728,16 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 	}
 #endif
+#endif
+#ifdef SO_GI_RECEIVER
+	SoGiReceiver guide = {};
+	float weight = 0.0;
+	if (SO_GI && sl.giControl.z > 0.5 && !dims && !thin && !SHADE_CAMERA_UNDERWATER(sf)
+			&& debug == 0 && shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
+		float3 local = p - sl.giScene.xyz;
+		float3 edge = min(local, sl.giScene.w - local);
+		weight = smoothstep(1.0, 3.0, min3(edge.x, edge.y, edge.z));
+	}
 #endif
 	float3 radiance;
 #ifdef SHADE_WATER
@@ -825,8 +918,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_WATER
 		, sceneCopy, depthCopy, wp, waterCoarse
 #endif
+#ifdef SO_GI_RECEIVER
+		, weight > 0.0 ? &guide : nullptr
+#endif
 		);
 	}
+#endif
+#ifdef SO_GI_RECEIVER
+	float airTransmission = 1.0;
 #endif
 	float fogValue = (SO_LEAN && sf.fogColor.a <= 0.0 && sl.fogMisc.z <= 0.0) ? 0.0 : SHADE_FOG_VALUE;
 #undef SHADE_FOG_VALUE
@@ -836,7 +935,11 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (!dims && !(waterFull && SHADE_WDEV_IS(sf, SHADE_WDEV_NO_FOG))) { // Nether/End: the final pass fogs
 #endif
 #ifdef MCOPT_HDR
-		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, &sr, SO_LEAN);
+		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, &sr, SO_LEAN
+#ifdef SO_GI_RECEIVER
+			, weight > 0.0 ? &airTransmission : nullptr
+#endif
+			);
 #else
 		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, nullptr, SO_LEAN);
 #endif
@@ -848,5 +951,17 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		float3 tint1 = sf.flags.z == 0 ? float3(1.0, 0.3, 0.3) : d < sf.cascadeSplits.x ? float3(0.4, 1.0, 0.4) : d < sf.cascadeSplits.y ? float3(0.4, 0.6, 1.0) : float3(1.0);
 		rgb = shadeVanillaOut(tint1 * (0.25 + 0.75 * float(shadow)), sl);
 	}
-	return float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha);
+	ShadeOwnOut out = soColor(float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha));
+#ifdef SO_GI_RECEIVER
+	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
+		float transmission = airTransmission * (1.0 - fogValue * sf.fogColor.a);
+		out.albedo = half4(half3(guide.albedo * transmission), half(weight + (foliage ? 2.0 : 0.0)));
+		// Material normal maps affect direct lighting. The traced surface needs its geometric
+		// normal to locate the solid/air boundary of the actual block.
+		out.normalDepth = float4(float3(n), in.fragCoord.z);
+		out.replaced = half4(half3(clamp(guide.replaced * (ex * transmission), -60000.0, 60000.0)),
+			half(min(guide.emissionRatio, 60000.0)));
+	}
+#endif
+	return out;
 }

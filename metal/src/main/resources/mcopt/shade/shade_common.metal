@@ -492,9 +492,11 @@ static inline float3 shadeSkyLookup(float3 dir, texture2d<half> lut, sampler s, 
 
 // Air fog for lit terrain (pre-exposure): fade into the sky behind it (the LUT toward p), with vanilla's distances
 // (vanillaFog) plus a light aerial haze, so far terrain melts into the sky exactly where the sky meets the horizon.
-static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
+static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f,
+                                  thread float *transmission = nullptr) {
 	float haze = (1.0 - exp(-length(p) * f.fogSky.z)) * f.fogSky.w;
 	float a = max(vanillaFog, haze) * (1.0 - f.fogColor.a);
+	if (transmission != nullptr) *transmission = shadeDev(f, SHADE_DEV_NO_FOG_LUT) || a > 0.002 ? 1.0 - a : 1.0;
 	if (shadeDev(f, SHADE_DEV_NO_FOG_LUT)) return mix(radiance, f.horizon[4].rgb, a);
 	return a > 0.002 ? mix(radiance, shadeSkyLookup(normalize(p), lut, s, f), a) : radiance; // near the camera: no lookup
 }
