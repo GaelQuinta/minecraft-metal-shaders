@@ -6,6 +6,12 @@ static float2 giEnvironmentUv(float3 d) {
 	float2 h = d.xz / max(abs(d.x) + d.y + abs(d.z), 1e-8);
 	return .5 + .5 * float2(h.x + h.y, h.x - h.y);
 }
+static float4 giEnvironmentDirection(float2 uv) {
+	float2 h = float2(uv.x + uv.y - 1, uv.x - uv.y);
+	float3 v = float3(h.x, 1 - abs(h.x) - abs(h.y), h.y);
+	float inv = rsqrt(dot(v, v));
+	return float4(v * inv, inv * inv * inv);
+}
 static float3 giEnvironmentLight(float3 sky, float3 d, bool directional, texture2d<half> environment, bool end = false) {
 	// Isotropic plus first and second angular moments. Its cosine convolution on
 	// up, horizontal and down faces gives the End's 1.0 / 0.8 / 0.55 irradiance.
@@ -43,9 +49,21 @@ kernel void gi_prepare_environment(texture2d<half> atmosphere [[texture(0)]], te
 		sum += float4(clear*w,w);
 		float3 color = clear;
 		if (settings.z > 0) {
-			float2 domeUv = float2(atan2(d.z,d.x) * .159154943, sqrt(saturate(d.y)));
-			float4 clouds = float4(cloudDome.sample(domeSampler,domeUv,level(0)));
-			color = mix(clear, clouds.rgb + clouds.a*clear, smoothstep(0.0,.02,d.y));
+			// Each diffuse environment texel covers many rays of the 256 × 128 cloud dome.
+			// Integrate the cloud contribution over solid angle and retain the calibrated
+			// clear-atmosphere response when these samples contain transparent sky.
+			float4 cloudIntegral = 0;
+			float area = 0;
+			for (uint k = 0; k < 9; k++) {
+				float2 offset = (float2(k % 3u, k / 3u) - 1.) / (3. * 32.);
+				float4 ray = giEnvironmentDirection(uv + offset);
+				float2 domeUv = float2(atan2(ray.z, ray.x) * .159154943, sqrt(saturate(ray.y)));
+				float4 clouds = float4(cloudDome.sample(domeSampler, domeUv, level(0)));
+				cloudIntegral += ray.w * mix(float4(0., 0., 0., 1.), clouds, smoothstep(0., .02, ray.y));
+				area += ray.w;
+			}
+			float4 clouds = cloudIntegral / area;
+			color = clouds.rgb + clouds.a * clear;
 		}
 		sampleColor[i] = half3(min(color,60000.0));
 	}

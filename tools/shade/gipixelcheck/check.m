@@ -663,6 +663,10 @@ int main(int argc, char **argv) {
 			printf("PASS immutable denoiser material guides after switching methods and resizing\n");
 			return 0;
 		}
+		if (getenv("GI_ENVIRONMENT_ONLY")) {
+			directionalSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
+			return 0;
+		}
 		if (getenv("GI_END_ONLY")) {
 			endSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
 			return 0;
