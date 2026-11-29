@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Build this table off the render thread. Each receiver tile has a distribution over occupied emitter bins.
-// Tiles span 8 blocks at widths up to 64 and 16 blocks at width 96. The worst case is 512 × 512 bins (4 MiB).
+// A tile spans 8 blocks at scene widths up to 64, or 16 blocks at width 96. The spatial rows use at most 4 MiB.
+// The optional surface-oriented rows share the eight MiB selection-table budget below.
 typedef struct {
 	double flux, prefix;
 	simd_double3 fluxPosition, minimum, maximum;
