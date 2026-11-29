@@ -9,6 +9,19 @@ struct GiCell {
 	float4 faces[6];
 	float4 emission;
 }; // albedo.w: 1 solid, 0 air, -1 unknown
+// The immutable scene buffer starts with a 16-byte header, an optional lookup, then aligned exact materials.
+struct GiGrid {
+	device const uint *indices;
+	device const GiCell *materials;
+	device const GiCell &operator[](uint i) const thread {
+		return materials[indices ? indices[i] : i];
+	}
+};
+static GiGrid giGrid(device const uint *storage) {
+	uint count = storage[0];
+	device const uint *data = storage + 4;
+	return {count ? data : nullptr, reinterpret_cast<device const GiCell *>(data + count)};
+}
 static float3 giMaterial(device const GiCell &c, float3 normal) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = c.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
@@ -42,7 +55,7 @@ static float giVolumeExitDistance(float3 origin,float3 direction,uint side) {
 	float3 distances=max(toBoundary,0.0)/max(abs(direction),1e-7);
 	return min(distances.x,min(distances.y,distances.z));
 }
-static float giExteriorVisibility(float3 origin,float3 direction,device const GiCell *cells,uint side) {
+static float giExteriorVisibility(float3 origin, float3 direction, GiGrid cells, uint side) {
 	float exitDistance=giVolumeExitDistance(origin,direction,side);
 	float3 exitPoint=origin+direction*max(exitDistance-.002,0.0);
 	uint3 cell=uint3(clamp(int3(floor(exitPoint)),int3(0),int3(side-1)));
@@ -55,8 +68,8 @@ struct GiAbsorbers {
 	int4 minimum, maximum;
 	uint bricks[128];
 };
-static float3 giTransmission(float3 origin, float3 dir, float distance, device const GiCell *cells, uint side,
-							 constant GiAbsorbers &a) {
+static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
+                             constant GiAbsorbers &a) {
 	if (!a.minimum.w) return 1;
 	float start=0, stop=distance;
 	float3 inverse;

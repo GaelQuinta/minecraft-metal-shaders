@@ -162,8 +162,8 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 }
 // One next-event sample per vertex plus the existing cosine continuation. Points
 // remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
-static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler,
-                           bool area, thread uint &rng, device const GiCell *cells, uint side, constant GiAbsorbers &absorbers,
+static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler, bool area,
+                           thread uint &rng, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                            intersection_function_table<triangle_data, instancing> alpha) {
 	uint count=sampler.counts.x;
 	if(!count)return 0;
@@ -264,9 +264,10 @@ static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, de
 	return giIndex(cell, n);
 }
 static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
-                              device const GiCell *cells, thread const GiLightSampler &sampler,
-                              constant GiPixelParams &p, device const GiGeometry *geometry, float bsdfPdf,
-                              thread uint &rng, constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
+                              GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
+                              device const GiGeometry *geometry, float bsdfPdf, thread uint &rng,
+                              constant GiAbsorbers &absorbers,
+                              intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
@@ -336,21 +337,22 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 }
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
-    device const GiCell *cells [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
+    device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
     device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]],
     constant uint4 &lightCounts [[buffer(6)]], constant GiChanges &changes [[buffer(7)]],
     device const GiGeometry *geometry [[buffer(8)]],
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
-    constant GiAbsorbers &absorbers [[buffer(14)]],
-    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
-    depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
-    texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
-    texture2d<half, access::write> specular [[texture(6)]], texture2d<half, access::write> roughness [[texture(7)]],
-    texture2d<half, access::write> motion [[texture(8)]], texture2d<float, access::write> guideDepth [[texture(9)]],
-    texture2d<half, access::write> mask [[texture(10)]], texture2d<half, access::write> exposure [[texture(11)]],
-    texture2d<half, access::write> reactive [[texture(12)]], uint2 xy [[thread_position_in_grid]]) {
+    constant GiAbsorbers &absorbers [[buffer(14)]], texture2d<half, access::read> material [[texture(0)]],
+    texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
+    texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
+    texture2d<half, access::write> normal [[texture(5)]], texture2d<half, access::write> specular [[texture(6)]],
+    texture2d<half, access::write> roughness [[texture(7)]], texture2d<half, access::write> motion [[texture(8)]],
+    texture2d<float, access::write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
+    texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
+    uint2 xy [[thread_position_in_grid]]) {
+	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
 	uint2 raster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
@@ -437,8 +439,8 @@ static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p) 
 // wet-film transmission. Normalizing by the face's mean texture preserves its
 // detail. Visible brightness has its own calibration; ray hits retain physical
 // estimator consistency with the light-directed surface samples.
-static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio,
-                                device const GiCell *cells, constant GiPixelParams &p) {
+static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio, GiGrid cells,
+                                constant GiPixelParams &p) {
 	float3 local = position - p.grid.xyz;
 	int side = int(p.grid.w);
 	int3 solid = int3(floor(local - normal * .03)), air = int3(floor(local + normal * .03));
@@ -453,7 +455,7 @@ static float3 giPrimaryEmission(float3 position, float3 normal, float3 material,
 	return material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
 }
 fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
-                                 constant float *gpu [[buffer(1)]], device const GiCell *cells [[buffer(2)]],
+                                 constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  float4 baseColor [[color(0)]], texture2d<half, access::read> filtered [[texture(1)]],
                                  texture2d<half, access::read> raw [[texture(2)]],
                                  texture2d<half, access::read> material [[texture(3)]],
@@ -463,6 +465,7 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
                                  texture2d<half, access::read> guideNormal [[texture(7)]],
                                  texture2d<float, access::read> guideDepth [[texture(8)]],
                                  texture2d<half, access::read> guideAlbedo [[texture(9)]]) {
+	GiGrid cells = giGrid(cellStorage);
 	uint2 xy = uint2(in.position.xy);
 	float3 color = baseColor.rgb;
 	half4 mat = material.read(xy);

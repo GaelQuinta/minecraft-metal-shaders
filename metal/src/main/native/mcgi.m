@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Experimental bounded diffuse path-traced GI. Jobs run asynchronously on the device queue, at most one in flight.
 #import "mcgi.h"
+#include "mcgicells.h"
 #include <stdio.h>
 static void giChunksFree(GiState *s);
 static void giChunksPoll(GiState *s);
@@ -31,8 +32,8 @@ static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
 }
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
 // area and treats the remaining emitters as point sources.
-static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, int n, uint32_t *count,
-                                   uint32_t *areaCount, GiAbsorbers *absorbers) {
+static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uint32_t *count, uint32_t *areaCount,
+                                   GiAbsorbers *absorbers) {
 	int total = n * n * n;
 	size_t capacity = 8;
 	GiLight *lights = calloc(capacity, sizeof(*lights));
@@ -42,7 +43,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, in
 	*count = 0;
 	*areaCount = 0;
 	for (int i = 0; i < total; i++) {
-		const GiCell *c = cells + i;
+		const GiCell *c = giGridCell(grid, i);
 		if (c->sky[2] > 0) giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
 		float weight = c->emission[0] * .2126f + c->emission[1] * .7152f + c->emission[2] * .0722f;
 		if (weight <= 0)
@@ -56,7 +57,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, in
 					int q[3] = {x, y, z};
 					q[axis] += sign;
 					if (q[axis] >= 0 && q[axis] < n) {
-						float a = cells[q[0] + n * (q[1] + n * q[2])].albedo[3];
+						float a = giGridCell(grid, q[0] + n * (q[1] + n * q[2]))->albedo[3];
 						if (a == 0 || a == 2 || a == 3)
 							mask |= 1u << (axis * 2 + (sign > 0));
 					}
@@ -200,10 +201,10 @@ static GiChanges giSceneChanges(const GiScene *old, const GiScene *next) {
 	if (!old->cells || old->params.info[0] != n ||
 	    memcmp(old->params.worldOrigin, next->params.worldOrigin, sizeof(old->params.worldOrigin)))
 		return changes;
-	const GiCell *a = old->cells.contents, *b = next->cells.contents;
+	GiGrid a = giGrid(old->cells.contents), b = giGrid(next->cells.contents);
 	changes.minimum = (simd_float4){n, n, n, 0};
 	for (int i = 0; i < n * n * n; i++)
-		if (memcmp(a + i, b + i, sizeof(GiCell))) {
+		if (memcmp(giGridCell(a, i), giGridCell(b, i), sizeof(GiCell))) {
 			simd_float3 cell = {i % n, (i / n) % n, i / (n * n)};
 			changes.minimum.xyz = simd_min(changes.minimum.xyz, cell);
 			changes.maximum.xyz = simd_max(changes.maximum.xyz, cell + 1);
@@ -296,7 +297,7 @@ typedef struct GiChunk {
 	atomic_int refs;
 	int x, y, z, boxCount;
 	uint32_t opaqueFaces, faceCount;
-	GiCell *cells;
+	GiSectionCells cells;
 	GiBox *boxes;
 	uint16_t *faces;
 	id<MTLAccelerationStructure> scene;
@@ -306,7 +307,8 @@ typedef struct GiChunk {
 static void giChunkFree(GiChunk *c) {
 	if (!c || atomic_fetch_sub(&c->refs, 1) != 1)
 		return;
-	free(c->cells);
+	free(c->cells.materials);
+	free(c->cells.indices);
 	free(c->boxes);
 	free(c->faces);
 	[c->scene release];
@@ -380,7 +382,7 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 	if (s->failed || boxCount < 0 || boxCount > 4096 * 16)
 		return 0;
 	GiChunk *old = giChunkFind(s, x, y, z);
-	if (old && old->boxCount == boxCount && !memcmp(old->cells, cells, 4096 * sizeof(*cells)) &&
+	if (old && old->boxCount == boxCount && giSameSection(&old->cells, cells) &&
 	    (!boxCount || !memcmp(old->boxes, boxes, boxCount * sizeof(*boxes)))) {
 		s->chunkReuses++;
 		return 2;
@@ -394,13 +396,11 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		c->y = y;
 		c->z = z;
 		c->boxCount = boxCount;
-		c->cells = malloc(4096 * sizeof(*cells));
 		c->boxes = boxCount ? malloc(boxCount * sizeof(*boxes)) : NULL;
-		if (!c->cells || (boxCount && !c->boxes)) {
+		if ((boxCount && !c->boxes) || !giPackSection(&c->cells, cells)) {
 			giChunkFree(c);
 			return 0;
 		}
-		memcpy(c->cells, cells, 4096 * sizeof(*cells));
 		if (boxCount)
 			memcpy(c->boxes, boxes, boxCount * sizeof(*boxes));
 		GiVertices v = {0};
@@ -573,13 +573,15 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count) {
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
-		size_t faceCount = 0;
+		size_t faceCount = 0, materialCount = 0;
 		NSMutableArray *leaves = [NSMutableArray array];
-		for (int i = 0; i < count; i++)
+		for (int i = 0; i < count; i++) {
+			materialCount += selected[i]->cells.count;
 			if (selected[i]->scene) {
 				[leaves addObject:selected[i]->scene];
 				faceCount += selected[i]->faceCount;
 			}
+		}
 		id<MTLDevice> d = s->ctx->device;
 		GiScene next = {0};
 		next.params = *params;
@@ -588,7 +590,10 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.texels = [s->texels retain];
 		next.faces = [d newBufferWithLength:MAX(1, faceCount) * sizeof(uint16_t)
 		                            options:MTLResourceStorageModeShared];
-		next.cells = [d newBufferWithLength:total * sizeof(GiCell) options:MTLResourceStorageModeShared];
+		size_t denseBytes = total * sizeof(GiCell);
+		size_t paletteBytes = total * sizeof(uint32_t) + materialCount * sizeof(GiCell);
+		BOOL usePalette = paletteBytes < denseBytes;
+		next.cells = [d newBufferWithLength:16 + MIN(denseBytes, paletteBytes) options:MTLResourceStorageModeShared];
 		next.instances = [d newBufferWithLength:MAX(1, leaves.count) * sizeof(GiGeometry)
 		                                options:MTLResourceStorageModeShared];
 		id<MTLBuffer> descriptors =
@@ -599,7 +604,10 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			[descriptors release];
 			return 0;
 		}
-		GiCell *cells = next.cells.contents;
+		uint32_t *cellHeader = next.cells.contents;
+		cellHeader[0] = usePalette ? total : 0;
+		GiGrid grid = giGrid(cellHeader);
+		uint32_t materialOffset = 0;
 		GiGeometry *meta = next.instances.contents;
 		MTLAccelerationStructureInstanceDescriptor *inst = descriptors.contents;
 		int index = 0;
@@ -608,10 +616,24 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			GiChunk *c = selected[k];
 			int x = c->x * 16 - params->worldOrigin[0], y = c->y * 16 - params->worldOrigin[1],
 			    z = c->z * 16 - params->worldOrigin[2];
+			if (usePalette)
+				memcpy(grid.materials + materialOffset, c->cells.materials, c->cells.count * sizeof(GiCell));
 			for (int dz = 0; dz < 16; dz++)
-				for (int dy = 0; dy < 16; dy++)
-					memcpy(cells + giIndex(x, y + dy, z + dz, n), c->cells + giIndex(0, dy, dz, 16),
-					       16 * sizeof(GiCell));
+				for (int dy = 0; dy < 16; dy++) {
+					int world = giIndex(x, y + dy, z + dz, n);
+					int local = giIndex(0, dy, dz, 16);
+					if (usePalette) {
+						for (int dx = 0; dx < 16; dx++)
+							grid.indices[world + dx] =
+							    materialOffset + (c->cells.indices ? c->cells.indices[local + dx] : local + dx);
+					} else if (!c->cells.indices) {
+						memcpy(grid.materials + world, c->cells.materials + local, 16 * sizeof(GiCell));
+					} else {
+						for (int dx = 0; dx < 16; dx++)
+							grid.materials[world + dx] = *giSectionCell(&c->cells, local + dx);
+					}
+				}
+			materialOffset += c->cells.count;
 			if (!c->scene)
 				continue;
 			memcpy((uint16_t *)next.faces.contents + offset, c->faces, c->faceCount * sizeof(uint16_t));
@@ -639,7 +661,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
-		next.lights = giLightBuffer(d, cells, n, &next.lightCount, &next.areaLightCount, &next.absorbers);
+		next.lights = giLightBuffer(d, grid, n, &next.lightCount, &next.areaLightCount, &next.absorbers);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
 			giSceneRelease(&next);
@@ -661,8 +683,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		           next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
-			s->bytes +=
-			    4096 * sizeof(GiCell) + c->boxCount * sizeof(GiBox) + c->faceCount * sizeof(uint16_t) + c->scene.size;
+			s->bytes += c->cells.count * sizeof(GiCell) + (c->cells.indices ? 4096 * sizeof(uint16_t) : 0) +
+			            c->boxCount * sizeof(GiBox) + c->faceCount * sizeof(uint16_t) + c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
 		            s->current.lightBins.length + s->current.lightReferences.length + s->current.instances.length +

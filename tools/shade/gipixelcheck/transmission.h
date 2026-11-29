@@ -21,10 +21,13 @@ static void checkTransmission(Enc *enc, NSString *shared) {
 	const int materials=sizeof(volumes)/sizeof(*volumes);
 	typedef struct { simd_float4 origin, direction; } Segment;
 	id<MTLDevice> dev=enc->ctx->device;
-	id<MTLBuffer> cellBuffer=[dev newBufferWithLength:n*n*n*sizeof(GiCell) options:MTLResourceStorageModeShared];
+	id<MTLBuffer> cellBuffer = [dev newBufferWithLength:16 + n * n * n * sizeof(GiCell)
+	                                            options:MTLResourceStorageModeShared];
 	id<MTLBuffer> rays=[dev newBufferWithLength:count*sizeof(Segment) options:MTLResourceStorageModeShared];
 	id<MTLBuffer> out=[dev newBufferWithLength:count*sizeof(simd_float4) options:MTLResourceStorageModeShared];
-	GiCell *cells=cellBuffer.contents;
+	uint32_t *header = cellBuffer.contents;
+	header[0] = 0;
+	GiCell *cells = giGrid(header).materials;
 	for(int i=0;i<materials;i++){
 		simd_int3 c=volumes[i];GiCell *cell=cells+giIndex(c.x,c.y,c.z,n);cell->sky[2]=1;
 		for(int k=0;k<3;k++)cell->albedo[k]=absorption[i][k];
@@ -40,7 +43,10 @@ static void checkTransmission(Enc *enc, NSString *shared) {
 		float length=(i%5==0?simd_distance(center,pos)*.8f:64.f);
 		segments[i]=(Segment){.origin={pos.x,pos.y,pos.z,length},.direction={dir.x,dir.y,dir.z,0}};
 	}
-	NSString *kernel=@"\nkernel void check_glass(constant GiAbsorbers& a [[buffer(0)]],device const GiCell* c [[buffer(1)]], device const float4* r [[buffer(2)]],device float4* out [[buffer(3)]],uint i [[thread_position_in_grid]]){out[i]=float4(giTransmission(r[2*i].xyz,r[2*i+1].xyz,r[2*i].w,c,32,a),1);}";
+	NSString *kernel = @"\nkernel void check_glass(constant GiAbsorbers& a [[buffer(0)]],device const uint* c "
+	                   @"[[buffer(1)]], device const float4* r [[buffer(2)]],device float4* out [[buffer(3)]],uint i "
+	                   @"[[thread_position_in_grid]]){out[i]=float4(giTransmission(r[2*i].xyz,r[2*i+1].xyz,r[2*i].w,"
+	                   @"giGrid(c),32,a),1);}";
 	NSError *err=nil;id<MTLLibrary> lib=[dev newLibraryWithSource:[shared stringByAppendingString:kernel] options:nil error:&err];
 	check(lib!=nil,err.localizedDescription.UTF8String);
 	id<MTLFunction> fun=[lib newFunctionWithName:@"check_glass"];

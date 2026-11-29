@@ -46,11 +46,12 @@ struct TestHit {
 	float4 hit, color;
 };
 kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
-                    device const GiCell *cells [[buffer(2)]], device const TestRay *rays [[buffer(3)]],
+                    device const uint *storage [[buffer(2)]], device const TestRay *rays [[buffer(3)]],
                     device TestHit *out [[buffer(4)]], device const GiGeometry *geometry [[buffer(8)]],
                     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
                     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
                     uint id [[thread_position_in_grid]]) {
+	GiGrid cells = giGrid(storage);
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	TestRay r = rays[id];
@@ -209,6 +210,39 @@ static void intersections(Fixture *f, NSString *dir) {
 	       "transparent faces, section crossing, immutable uploads\n");
 }
 
+// High-entropy sections select the same flat representation as the input. Mixed scenes
+// combine such sections with exact low-entropy palettes in a single immutable GPU buffer.
+static void paletteLayouts(Fixture *f, NSString *dir) {
+	const int n = 32;
+	const int target = giIndex(16, 10, 8, n);
+	const TestRay ray = {.origin = {15.5f, 10.25f, 8.75f, 0}, .direction = {1, 0, 0, 4}};
+	for (int mixed = 0; mixed < 2; mixed++) {
+		memset(f->cells, 0, n * n * n * sizeof(GiCell));
+		for (int z = 0; z < n; z++)
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) {
+					int i = giIndex(x, y, z, n);
+					if (!mixed || (x < 16 && y < 16 && z < 16))
+						f->cells[i].sky[3] = i + .125f;
+				}
+		f->cells[target].albedo[3] = 1;
+		f->cells[target].albedo[2] = .875f;
+		publish(f->g, f->cells, &f->gp);
+		GiGrid grid = giGrid(f->g->current.cells.contents);
+		check((grid.indices != NULL) == mixed, "adaptive transport layout");
+		check(f->g->current.cells.length <= 16 + n * n * n * sizeof(GiCell), "bounded worst-case transport memory");
+		for (int i = 0; i < n * n * n; i++)
+			check(!memcmp(giGridCell(grid, i), f->cells + i, sizeof(GiCell)),
+			      "transport record bytes survive packing");
+		TestRay source = ray;
+		TestHit *hit = query(f, dir, &source, 1);
+		check(hit->hit.z == target && hit->color.z == .875f, "hardware hit uses exact material in either layout");
+		free(hit);
+	}
+	printf("PASS transport records: every byte in dense and mixed sections, bounded high-entropy memory, identical "
+	       "GPU hits\n");
+}
+
 // Two rays on opposite sides of the triangulation diagonal hit the same material face.
 // The cube starts exactly at a section boundary (x=16), and the slab lives in that section.
 static void sectionBoundary(Fixture *f, NSString *dir) {
@@ -278,6 +312,7 @@ int main(int argc, char **argv) {
 		f.g = mc_gi_new(&f.ctx, error, sizeof(error));
 		check(f.g != NULL, error);
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
+		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
 		mc_gi_free(f.g);
 		free(f.cells);
