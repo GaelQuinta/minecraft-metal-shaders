@@ -18,10 +18,21 @@ static void giSceneRelease(GiScene *s) {
 	[s->texels release];
 	memset(s, 0, sizeof(*s));
 }
+static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
+	if (!a->minimum.w) {
+		a->minimum = (simd_int4){p.x,p.y,p.z,1};
+		a->maximum.xyz = p+1;
+	} else {
+		a->minimum.xyz = simd_min(a->minimum.xyz,p);
+		a->maximum.xyz = simd_max(a->maximum.xyz,p+1);
+	}
+	int bricks=n/4, k=p.x/4 + bricks*(p.y/4 + bricks*(p.z/4));
+	a->bricks[k>>5] |= 1u << (k & 31);
+}
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
 // area and treats the remaining emitters as point sources.
 static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, int n, uint32_t *count,
-                                   uint32_t *areaCount) {
+                                   uint32_t *areaCount, GiAbsorbers *absorbers) {
 	int total = n * n * n;
 	size_t capacity = 8;
 	GiLight *lights = calloc(capacity, sizeof(*lights));
@@ -32,6 +43,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, const GiCell *cells, in
 	*areaCount = 0;
 	for (int i = 0; i < total; i++) {
 		const GiCell *c = cells + i;
+		if (c->sky[2] > 0) giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
 		float weight = c->emission[0] * .2126f + c->emission[1] * .7152f + c->emission[2] * .0722f;
 		if (weight <= 0)
 			continue;
@@ -627,7 +639,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
-		next.lights = giLightBuffer(d, cells, n, &next.lightCount, &next.areaLightCount);
+		next.lights = giLightBuffer(d, cells, n, &next.lightCount, &next.areaLightCount, &next.absorbers);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
 			giSceneRelease(&next);

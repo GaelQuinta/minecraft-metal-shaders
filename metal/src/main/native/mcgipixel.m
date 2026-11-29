@@ -352,6 +352,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
 	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
+	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive};
 	[c setTextures:tex withRange:NSMakeRange(0, 13)];

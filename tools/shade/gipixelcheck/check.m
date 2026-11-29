@@ -272,6 +272,7 @@ static void skylightBoundary(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene
 	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n",mean[0],mean[1]);
 	check(mean[0]<1e-6&&mean[1]>.1,"escaped rays sample the exterior at the boundary instead of the interior light grid");
 }
+#include "transmission.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -314,6 +315,7 @@ int main(int argc, char **argv) {
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
 		enc.ctx = &ctx;
+		checkTransmission(&enc,src);
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc < 4 || strcmp(argv[3], "raw");
 		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);
@@ -487,6 +489,20 @@ int main(int argc, char **argv) {
 		double bounced = readMean(&enc, s->raw, 0, 0);
 		printf("TORCH direct=%.5f with_bounce=%.5f\n", direct, bounced);
 		check(direct > .02 && bounced > direct * 1.02, "torch lights surfaces and adds diffuse bounce");
+		// The ray from the hidden source to the wall crosses one block of red glass.
+		// The source and geometry are identical; absorption acts on the segment even though no glass draws into the guides.
+		p.settings.x=0;
+		for(int yy=0;yy<n;yy++)for(int xx=0;xx<n;xx++){
+			GiCell *c=cells+giIndex(xx,yy,8,n);if(c->albedo[3]!=0)continue;
+			c->sky[2]=1; c->albedo[0]=.05; c->albedo[1]=2; c->albedo[2]=3;
+		}
+		publish(g,cells,&gp);
+		check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)==1,"torch through colored glass"); finish(&enc);
+		double filteredRed=readMean(&enc,s->raw,0,0),filteredGreen=readMean(&enc,s->raw,1,0);
+		printf("GLASS torch red=%.5f green=%.5f open_red=%.5f\n",filteredRed,filteredGreen,direct);
+		check(filteredRed>direct*.7&&filteredRed<direct&&filteredGreen<filteredRed*.15,"colored transmission on a light visibility ray");
+		for(int yy=0;yy<n;yy++)for(int xx=0;xx<n;xx++)cells[giIndex(xx,yy,8,n)].sky[2]=0;
+		p.settings.x=1;
 		// An abrupt exposure change must remain finite in the half-float HDR scene target.
 		((float *)testGpu.contents)[44] = 100000;
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 1, "high exposure resolve");

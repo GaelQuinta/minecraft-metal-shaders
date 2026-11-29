@@ -48,3 +48,49 @@ static float giExteriorVisibility(float3 origin,float3 direction,device const Gi
 	uint3 cell=uint3(clamp(int3(floor(exitPoint)),int3(0),int3(side-1)));
 	return saturate(cells[giIndex(cell,side)].sky.x);
 }
+
+// Integrate colored absorption only to the nearest opaque hit (or the light).
+// dist is in blocks, dir is unit length. Bricks without glass skip up to 4³ cells.
+struct GiAbsorbers {
+	int4 minimum, maximum;
+	uint bricks[128];
+};
+static float3 giTransmission(float3 origin, float3 dir, float distance, device const GiCell *cells, uint side,
+							 constant GiAbsorbers &a) {
+	if (!a.minimum.w) return 1;
+	float start=0, stop=distance;
+	float3 inverse;
+	for (uint axis=0; axis<3; axis++) {
+		if (abs(dir[axis]) < 1e-8) {
+			if (origin[axis] < a.minimum[axis] || origin[axis] >= a.maximum[axis]) return 1;
+			inverse[axis]=0;
+		} else {
+			inverse[axis]=1/dir[axis];
+			float t0=(float(a.minimum[axis])-origin[axis])*inverse[axis];
+			float t1=(float(a.maximum[axis])-origin[axis])*inverse[axis];
+			start=max(start,min(t0,t1)); stop=min(stop,max(t0,t1));
+		}
+	}
+	if (start>=stop) return 1;
+	int3 cell=clamp(int3(floor(fma(dir,float3(start),origin))),a.minimum.xyz,a.maximum.xyz-1);
+	float3 density=0;
+	for (uint i=0; i<3*side+3; i++) {
+		uint brick=giIndex(uint3(cell)>>2,side>>2);
+		bool populated=(a.bricks[brick>>5] & (1u<<(brick&31u))) != 0;
+		int3 low=populated?cell:(cell&~3), high=low+(populated?1:4);
+		int3 boundary=select(low,high,dir>0);
+		float3 exits=select(float3(INFINITY),(float3(boundary)-origin)*inverse,inverse!=0);
+		float next=min(stop,min(exits.x,min(exits.y,exits.z)));
+		if (populated) {
+			device const GiCell &c=cells[giIndex(uint3(cell),side)];
+			if (c.sky.z>0) density += c.albedo.rgb*max(0.0,next-start);
+		}
+		if (next>=stop) break;
+		// Use the exact index of each crossed plane; no epsilon can skip thin grazing segments.
+		cell=int3(floor(fma(dir,float3(next),origin)));
+		cell=select(cell,select(low-1,high,dir>0),exits<=next);
+		if (any(cell<a.minimum.xyz) || any(cell>=a.maximum.xyz)) break;
+		start=next;
+	}
+	return exp2(-density);
+}

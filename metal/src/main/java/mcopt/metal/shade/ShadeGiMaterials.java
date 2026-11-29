@@ -17,6 +17,8 @@ import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.util.RandomSource;
 
@@ -27,6 +29,8 @@ final class ShadeGiMaterials {
 	private static final Direction[] FACES = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
 	private static final float[] GREY = {.22f, .22f, .22f};
 	private static final Face UNKNOWN = new Face(GREY, -1, 1);
+	private static final float[] TINTED_DENSITY = {16, 16, 16};
+	private static final Map<BlockState, float[]> glassDensity = new IdentityHashMap<>();
 	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
 	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
 	private static Object modelSet;
@@ -43,6 +47,7 @@ final class ShadeGiMaterials {
 	static void clear() {
 		modelSet = null;
 		models.clear();
+		glassDensity.clear();
 		colors.clear();
 		ShadeGiTextures.clear();
 	}
@@ -86,6 +91,45 @@ final class ShadeGiMaterials {
 		float levelFraction = emission / 15f;
 		float power = 2.4f * levelFraction * levelFraction * lightStrength;
 		cells.putFloat(offset+EMISSION_OFFSET, r*power).putFloat(offset+132, g*power).putFloat(offset+136, b*power).putFloat(offset+140, 1);
+	}
+
+	// The glass is transparent to hardware intersection queries. Store its optical density
+	// separately so shadow rays and diffuse continuation can integrate the distance inside it.
+	static void writeGlass(ByteBuffer cells, int offset, BlockState state) {
+		float[] density;
+		if (state.getBlock() instanceof TintedGlassBlock) density = TINTED_DENSITY;
+		else if (state.getBlock() instanceof StainedGlassBlock) density = glassDensity.computeIfAbsent(state, ShadeGiMaterials::glassDensity);
+		else return;
+		if (density[0] + density[1] + density[2] == 0) return;
+		cells.putFloat(offset, density[0]).putFloat(offset+4, density[1]).putFloat(offset+8, density[2]);
+		cells.putFloat(offset+24, 1f);
+	}
+
+	private static float smooth(float a, float b, float value) {
+		float t = Math.clamp((value-a)/(b-a), 0f, 1f);
+		return t*t*(3-2*t);
+	}
+
+	/** Mean unit-thickness transmission, following the existing shadow_tint_fs glass colour transform. */
+	private static float[] glassDensity(BlockState state) {
+		var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
+		var sprite = model.particleMaterial().sprite().contents();
+		var image = ((GiSpriteAccess)sprite).mcopt$giSourceImage();
+		float[] transmission = new float[3];
+		int samples = 0, step = Math.max(1, Math.max(sprite.width(),sprite.height())/32);
+		for (int y=0; y<sprite.height(); y+=step) for (int x=0; x<sprite.width(); x+=step) {
+			int pixel = image.getPixel(x,y);
+			float r=(pixel>>16 & 255)/255f, g=(pixel>>8 & 255)/255f, b=(pixel & 255)/255f;
+			float peak=Math.max(1e-4f,Math.max(r*r*r,Math.max(g*g*g,b*b*b)));
+			float luma=smooth(.02f,.25f, .2126f*r + .7152f*g + .0722f*b);
+			float alpha=smooth(.03f,.3f,(pixel>>>24)/255f);
+			transmission[0] += 1-alpha + alpha*r*r*r/peak*luma;
+			transmission[1] += 1-alpha + alpha*g*g*g/peak*luma;
+			transmission[2] += 1-alpha + alpha*b*b*b/peak*luma;
+			samples++;
+		}
+		for (int i=0;i<3;i++) transmission[i]=(float)(-Math.log(Math.clamp(transmission[i]/samples,1f/65536f,1f))/Math.log(2));
+		return transmission;
 	}
 
 	static boolean leaf(BlockState state) {

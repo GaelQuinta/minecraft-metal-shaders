@@ -48,6 +48,12 @@ struct GiChunk;
 typedef struct {
 	simd_float4 minimum, maximum;
 } GiChanges;
+// Half-open local bounds and a bit for each 4³ brick containing an absorbing block.
+typedef struct {
+	simd_int4 minimum, maximum;
+	uint32_t bricks[128];
+} GiAbsorbers;
+_Static_assert(sizeof(GiAbsorbers) == 544, "GI absorption ABI");
 typedef struct {
 	id<MTLAccelerationStructure> scene;
 	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, instances, details, texels;
@@ -56,6 +62,7 @@ typedef struct {
 	uint32_t lightCount, areaLightCount, binCount;
 	uint64_t serial;
 	GiChanges changes;
+	GiAbsorbers absorbers;
 } GiScene;
 typedef struct GiState {
 	Ctx *ctx;

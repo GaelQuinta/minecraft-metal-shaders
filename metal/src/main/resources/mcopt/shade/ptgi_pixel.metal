@@ -163,7 +163,7 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 // One next-event sample per vertex plus the existing cosine continuation. Points
 // remain delta lights; they cannot be hit by a diffuse ray and receive no MIS weight.
 static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread const GiLightSampler &sampler,
-                           bool area, thread uint &rng,
+                           bool area, thread uint &rng, device const GiCell *cells, uint side, constant GiAbsorbers &absorbers,
                            intersection_function_table<triangle_data, instancing> alpha) {
 	uint count=sampler.counts.x;
 	if(!count)return 0;
@@ -248,9 +248,10 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	if (shadow.intersect(ray(p, direction, .001, max(.001, dist - .003)), scene, alpha).type !=
 	    intersection_type::none)
 		return 0;
+	float3 filteredPower = l.power.rgb * giTransmission(p, direction, dist, cells, side, absorbers);
 	if (surface)
-		return l.power.rgb * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
-	return l.power.rgb * (cosine / (max(d2, .25) * max(selection, 1e-12)));
+		return filteredPower * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
+	return filteredPower * (cosine / (max(d2, .25) * max(selection, 1e-12)));
 }
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
@@ -265,7 +266,7 @@ static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, de
 static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
                               device const GiCell *cells, thread const GiLightSampler &sampler,
                               constant GiPixelParams &p, device const GiGeometry *geometry, float bsdfPdf,
-                              thread uint &rng, intersection_function_table<triangle_data, instancing> alpha,
+                              thread uint &rng, constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
@@ -279,10 +280,11 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		if (bounce == bounces && p.settings.w < 1.5) {
 			if (direction.y > 0 && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
+				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
+		throughput *= giTransmission(origin, direction, hit.type == intersection_type::none ? path.max_distance : hit.distance, cells, n, absorbers);
 		if (hit.type == intersection_type::none) {
 			if (direction.y > 0 && any(p.sky.rgb>0))
 				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
@@ -316,10 +318,10 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		if (cosine > 0 && any(p.sun.rgb>0) &&
 		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
 		        intersection_type::none)
-			result += throughput * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
+			result += throughput * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
 		if (p.settings.w > .5)
 			result += throughput *
-			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, alpha) *
+			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha) *
 			          p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
@@ -341,6 +343,7 @@ kernel void gi_pixel_trace(
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
+    constant GiAbsorbers &absorbers [[buffer(14)]],
     texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
     texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
@@ -386,11 +389,11 @@ kernel void gi_pixel_trace(
 		float3 origin = local + n * .003;
 		for (uint i = 0; i < samples; i++) {
 			if (p.settings.w > .5)
-				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, alpha);
+				light += giLocalLight(origin, n, scene, sampler, p.settings.w > 1.5, rng, cells, uint(p.grid.w), absorbers, alpha);
 			float3 direction =
 			    giCosineSample(n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), p.control.z * samples + i));
 			light += giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry,
-			                         max(dot(n, direction), 0.0) / GI_PI, rng, alpha, details, texels);
+			                         max(dot(n, direction), 0.0) / GI_PI, rng, absorbers, alpha, details, texels);
 		}
 		light *= float3(mat.rgb) / float(samples);
 	}
