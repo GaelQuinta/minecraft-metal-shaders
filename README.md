@@ -127,6 +127,9 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
+- **Path-traced global illumination** is available under **Shaders → Lighting → Global illumination** on M3 and newer Macs.
+  Offscreen terrain and emitters contribute bounced light to nearby blocks and supported entities. The HDR pipeline
+  supports MetalFX denoising on compatible systems. The feature is opt-in. [Settings and verification](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,
   metal reflections and emissive pixels on near-terrain blocks. Enable a labPBR pack in Minecraft's Resource Packs, then
   **Shaders → Lighting → PBR (resource packs)** controls normals, specular and emission (0–200%). No change without a pack.
