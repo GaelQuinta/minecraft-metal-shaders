@@ -112,7 +112,7 @@ static void mirrorHistoryTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 			check(!s->mirrorIrradiance[0] && !s->mirrorKeys[0], "disabled reflection filter frees its history");
 		} else if (frame == 0 || frame == 8 || frame == 9 || frame == 11 || frame == 12 || frame == 18 ||
 		           frame == 19) {
-			unsigned stride = s->divisor == 1 || frame == 19 ? 2u : 4u;
+			unsigned stride = s->scaleNumerator == s->scaleDenominator || frame == 19 ? 2u : 4u;
 			check(s->mirrorIrradiance[s->mirrorRead].width == (s->allocW + stride - 1) / stride,
 			      "lighting resolution follows the diffuse sample budget");
 			float *prior = pixels(enc, s->mirrorIrradiance[s->mirrorRead]);

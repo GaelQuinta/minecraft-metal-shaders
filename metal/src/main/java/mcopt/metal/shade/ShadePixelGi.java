@@ -21,6 +21,7 @@ public final class ShadePixelGi {
 	private static long state, preparation, lastFrame;
 	private static boolean active, resolvedThisFrame, history, mirrors, movingLights;
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
+	private static long frameTraceSize, lastTraceSize;
 	private static double prevX, prevY, prevZ;
 	private static String status = "preparing";
 
@@ -35,7 +36,7 @@ public final class ShadePixelGi {
 			TAKE = function("mc_gipixel_take", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
-			BEGIN = function("mc_gipixel_begin", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
+			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			RESOLVE_OPAQUE = function("mc_gipixel_resolve_opaque", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -55,24 +56,36 @@ public final class ShadePixelGi {
 		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
-	private static int traceDivisor(int width, int height) {
+	private enum TraceScale {
+		QUARTER(1, 4), THIRD(1, 3), TWO_FIFTHS(2, 5), HALF(1, 2), FULL(1, 1);
+
+		final int numerator, denominator;
+		TraceScale(int numerator, int denominator) {
+			this.numerator = numerator;
+			this.denominator = denominator;
+		}
+	}
+
+	private static TraceScale traceScale(int width, int height) {
 		return switch (Live.s("mcopt.shade.ptgi.scale", "auto")) {
-			case "25" -> 4;
-			case "33" -> 3;
-			case "100" -> 1;
+			case "25" -> TraceScale.QUARTER;
+			case "33" -> TraceScale.THIRD;
+			case "40" -> TraceScale.TWO_FIFTHS;
+			case "100" -> TraceScale.FULL;
 			case "auto" -> {
 				// Use the stable output allocation so world DRS can move without
 				// flipping the trace tier and discarding both temporal histories.
 				long pixels = (long) width * height;
 				long budget = 1024L * 1024;
-				yield pixels > 9 * budget ? 4 : pixels > 4 * budget ? 3 : 2;
+				yield pixels > 9 * budget ? TraceScale.QUARTER : pixels > 4 * budget ? TraceScale.THIRD : TraceScale.HALF;
 			}
-			default -> 2;
+			default -> TraceScale.HALF;
 		};
 	}
 
 	// Frame-local selection also controls which reconstruction resources are allocated.
-	private static int frameFilter, frameDivisor;
+	private static int frameFilter;
+	private static TraceScale frameScale;
 
 	static boolean active() { return active; }
 	/** Full-resolution guides from the current opaque world pass, for MetalFX object motion. */
@@ -142,9 +155,10 @@ public final class ShadePixelGi {
 			frameFilter = !Live.b("mcopt.shade.ptgi.denoise", true) ? 0
 				: "compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1;
 			int allocationFlags = (dynamic ? 1 : 0) | (frameFilter == 1 ? 0 : 2);
-			frameDivisor = traceDivisor(allocWidth, allocHeight);
-			int result = (int) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height, frameDivisor, allocationFlags);
-			if (result == 0) throw new IllegalStateException("Could not allocate GI guides");
+			frameScale = traceScale(allocWidth, allocHeight);
+			frameTraceSize = (long) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height,
+				frameScale.numerator, frameScale.denominator, allocationFlags);
+			if (frameTraceSize == 0) throw new IllegalStateException("Could not allocate GI guides");
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
@@ -171,7 +185,7 @@ public final class ShadePixelGi {
 			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
 			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
 			int samples = quarters >> 2, extra = quarters & 3;
-			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = frameDivisor;
+			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug();
 			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
 			boolean end = frame.dimension == ShadeFrame.DIM_END;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
@@ -183,7 +197,7 @@ public final class ShadePixelGi {
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
-			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
+			int options = samples | extra << 25 | bounces << 4 | view << 8 | frameScale.ordinal() << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
@@ -234,10 +248,12 @@ public final class ShadePixelGi {
 			}
 			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
-			if (!history || options != lastOptions || previousSide != side || result != lastResolveMethod) {
+			if (!history || options != lastOptions || previousSide != side || result != lastResolveMethod || frameTraceSize != lastTraceSize) {
 				lastResolveMethod = result;
-				status = side + " blocks, " + bounces + " bounce(s), " + (extra == 0 ? Integer.toString(samples) : Float.toString(quarters / 4f)) + " spp at " + (100 / divisor) + "%, "
-					+ (result == 2 ? "MetalFX denoised" : result == 3 ? "Metal compute denoised" : "raw");
+				lastTraceSize = frameTraceSize;
+				status = side + " blocks, " + bounces + " bounce(s), " + (extra == 0 ? Integer.toString(samples) : Float.toString(quarters / 4f)) + " spp at " + (100 * frameScale.numerator / frameScale.denominator) + "%, "
+					+ (result == 2 ? "MetalFX denoised" : result == 3 ? "Metal compute denoised" : "raw")
+					+ " (" + (frameTraceSize >>> 32) + "×" + (int) frameTraceSize + " trace grid)";
 				System.out.println("[mcopt] PTGI: " + status + (opaque ? " (opaque resolve)" : " (late resolve)"));
 			}
 			sequence++;

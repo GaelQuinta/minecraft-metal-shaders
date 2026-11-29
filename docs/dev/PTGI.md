@@ -22,7 +22,7 @@ Rates count distinct Metal drawable presentation times. All 2,922 measured path-
 
 | Lighting control | What it changes |
 | --- | --- |
-| **Ray-tracing resolution** | Auto selects a tier from the output allocation. Manual choices trace one-quarter, one-third, one-half or all of each world-render axis. Small dynamic world-resolution changes preserve the automatic tier. |
+| **Ray-tracing resolution** | Auto selects a tier from the output allocation. Manual choices trace one-quarter, one-third, two-fifths, one-half or all of each world-render axis. At 1920×1200, 40% traces 768×480. Fractional dimensions round up. Small dynamic world-resolution changes preserve the automatic tier. |
 | **Rays per pixel** | Trace 1–8 paths per receiver. Quarter steps distribute extra paths over different pixels each frame. |
 | **Diffuse bounces** | Follow up to 1–8 surface reflections. An extra bounce lets light reach farther around corners. |
 | **Traced scene width** | Capture a 32-, 64- or 96-block cube, including surfaces and sources outside the camera view. |

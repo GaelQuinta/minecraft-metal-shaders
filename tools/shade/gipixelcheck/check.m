@@ -538,13 +538,19 @@ int main(int argc, char **argv) {
 		}
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc >= 4 && !strcmp(argv[3], "raw") ? 0 : argc >= 4 && !strcmp(argv[3], "compute") ? 2 : 1;
-		int divisor = argc > 4 ? atoi(argv[4]) : 2;
-		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, divisor, 0);
-		printf("begin=%d %dx%d\n", begin, w, h);
+		const char *divisor = argc > 4 ? argv[4] : "2";
+		bool twoFifths = !strcmp(divisor, "2.5");
+		int numerator = twoFifths ? 2 : 1, denominator = twoFifths ? 5 : atoi(divisor);
+		check(twoFifths || (*divisor && !divisor[1] && denominator >= 1 && denominator <= 4),
+		      "trace divisor must be 1, 2, 2.5, 3 or 4");
+		uint64_t extent = mc_gipixel_begin_scaled(s, &enc, w, h, w, h, numerator, denominator, 0);
+		check(extent != 0, "GI guides created");
+		int begin = s->denoiser ? 2 : 1;
+		printf("begin=%d %dx%d, trace grid %dx%d\n", begin, w, h, s->w, s->h);
 		fflush(stdout);
-		check(begin > 0, "GI guides created");
-		if (divisor >= 1 && divisor <= 4)
-			check(s->w == (w+divisor-1)/divisor && s->h == (h+divisor-1)/divisor, "trace grid covers the full viewport");
+		check(s->w == (int)ceil(w / atof(divisor)) && s->h == (int)ceil(h / atof(divisor)) &&
+		      (extent >> 32) == (uint32_t)s->w && (uint32_t)extent == (uint32_t)s->h,
+		      "reported trace grid covers the full viewport");
 		int filteredMethod = (begin == 2 && neural != 2) ? 2 : 3;
 		float near = .1, far = 100;
 		simd_float4x4 proj = {.columns = {{4.0f * h / w, 0, 0, 0},
@@ -600,11 +606,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FILTER_ALLOCATION_ONLY")) {
 			int flags[] = {0, 2, 2, 0, 2}, modes[] = {2, 2, 2, 1, 0};
-			int div = argc > 4 ? atoi(argv[4]) : 2;
 			id<MTLTexture> raster = s->material;
 			for (int i = 0; i < 5; i++) {
 				@autoreleasepool {
-					check(mc_gipixel_begin(s,&enc,w,h,w,h,div,flags[i]) > 0, "live filter allocation");
+					check(mc_gipixel_begin_scaled(s, &enc, w, h, w, h, numerator, denominator, flags[i]) != 0, "live filter allocation");
 					check(s->material == raster, "switching filters preserves full-resolution raster attachments");
 					check(!flags[i] || (!s->denoiser && !s->specular && !s->roughness), "no neural scaler or fixed textures in compute mode");
 					fill(&enc,s->material,a,8);fill(&enc,s->rasterDepth,&z,4);
@@ -966,6 +971,20 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2 + 6, h / 2, 2, 0) == begin, "fixed resolution");
 		finish(&enc);
 		check(s->w == (w / 2 + 7) / 2, "fixed resolution follows exact target size");
+		// Both changes below fit the normal DRS hysteresis. A deliberate tier change
+		// must allocate its exact grid, even when the two sizes happen to be nearby.
+		uint64_t forty = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 2, 5, 3);
+		finish(&enc);
+		check((forty >> 32) == 79 && (uint32_t)forty == 55, "40% rounds odd axes up");
+		id<MTLTexture> fortyRaw = s->raw;
+		s->reset = 0;
+		check(mc_gipixel_begin_scaled(s, &enc, 197, 137, 184, 127, 2, 5, 3) == forty &&
+		      s->raw == fortyRaw && !s->reset && s->renderW == 184 && s->renderH == 127,
+		      "40% retains its grid and history during small DRS changes");
+		finish(&enc);
+		uint64_t third = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 1, 3, 3);
+		finish(&enc);
+		check((third >> 32) == 66 && (uint32_t)third == 46 && s->reset, "33% after 40% clears history");
 		printf("PASS hardware PTGI: bounce, denoising, foreground rejection, motion vectors, torch visibility, "
 		       "offscreen doorway, foliage alpha, resizing and DRS\n");
 

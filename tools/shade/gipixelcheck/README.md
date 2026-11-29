@@ -26,7 +26,7 @@ For isolated GPU timings, turn off validation and choose output size and tracing
 GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_DIVISOR=2 tools/shade/gipixelcheck/run.sh
 ```
 
-Those timings cover tracing, guide generation, denoising, and composition in the synthetic room. Use matched in-game runs to measure gameplay frame times. Set `GI_IMAGE_PREFIX=/path/to/prefix` in a correctness run to save raw, denoised, and reference views.
+The fixture accepts trace divisors 1, 2, 2.5, 3 and 4. Set `GI_DIVISOR=2.5` for the 40% tier. The startup line reports the actual trace grid. Those timings cover tracing, guide generation, denoising, and composition in the synthetic room. Use matched in-game runs to measure gameplay frame times. Set `GI_IMAGE_PREFIX=/path/to/prefix` in a correctness run to save raw, denoised, and reference views.
 
 The conductor fixtures compare the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. A black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.
 

@@ -83,7 +83,8 @@ typedef struct {
 	bool mirrorHistoryValid;
 	id denoiser; // macOS 26 object, created only after the availability check
 	bool skipMetalFX;
-	int allocW, allocH, w, h, renderW, renderH, divisor, reset, denoisedLast, hasLighting, lastReset;
+	int allocW, allocH, w, h, renderW, renderH, scaleNumerator, scaleDenominator;
+	int reset, denoisedLast, hasLighting, lastReset;
 	simd_float4 previousSun, previousSky, previousLightDir;
 	uint64_t sceneSerial;
 	simd_int4 sceneOrigin;
@@ -496,22 +497,24 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 }
 
 // Clear only our guides. The world target keeps its normal clear/preserve semantics.
-int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int divisor, int allocationFlags) {
+static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int numerator, int denominator,
+                        int allocationFlags) {
 	@autoreleasepool {
-		if (rw < 1 || rh < 1 || aw < rw || ah < rh)
+		if (rw < 1 || rh < 1 || aw < rw || ah < rh || numerator < 1 || denominator < numerator)
 			return 0;
-		if (divisor < 1 || divisor > 4) divisor = 1;
-		int w = (rw + divisor - 1) / divisor, h = (rh + divisor - 1) / divisor;
+		int w = (int)(((int64_t)rw * numerator + denominator - 1) / denominator);
+		int h = (int)(((int64_t)rh * numerator + denominator - 1) / denominator);
 		// MetalFX has a fixed-size history. Keep the guide grid while Auto makes small changes
 		// to the upstream viewport. Normalize the active viewport to that grid in the trace pass.
 		// Large DRS moves, user-selected resolutions, window resizes and GI scale changes reallocate.
-		bool sameAllocation = s->allocW == aw && s->allocH == ah && s->divisor == divisor;
+		bool sameAllocation = s->allocW == aw && s->allocH == ah && s->scaleNumerator == numerator && s->scaleDenominator == denominator;
 		if ((allocationFlags & 1) && sameAllocation && s->w > 0 && s->h > 0 && abs(w - s->w) * 6 <= s->w &&
 		    abs(h - s->h) * 6 <= s->h) {
 			w = s->w;
 			h = s->h;
 		}
-		s->divisor = divisor;
+		s->scaleNumerator = numerator;
+		s->scaleDenominator = denominator;
 
 		s->renderW = rw;
 		s->renderH = rh;
@@ -596,6 +599,19 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 		return s->denoiser ? 2 : 1;
 	}
 }
+// The caller reports the actual grid. Small DRS changes can retain an earlier allocation.
+uint64_t mc_gipixel_begin_scaled(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int numerator, int denominator,
+                                 int allocationFlags) {
+	if (!giPixelBegin(s, enc, aw, ah, rw, rh, numerator, denominator, allocationFlags)) return 0;
+	return ((uint64_t)s->w << 32) | (uint32_t)s->h;
+}
+
+// Preserve the integer-divisor API and its denoiser availability return value.
+int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int divisor, int allocationFlags) {
+	if (divisor < 1 || divisor > 4) divisor = 1;
+	return giPixelBegin(s, enc, aw, ah, rw, rh, 1, divisor, allocationFlags);
+}
+
 uint64_t mc_gipixel_folded_pairs(GiPixel *s) {
 	return s ? s->windPairs : 0;
 }
@@ -900,7 +916,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		if (!requested && s->mirrorIrradiance[0])
 			giMirrorReleaseHistory(s);
 		uint32_t sampleQuarters = 4u * (p->control.x & 15u) + ((p->control.x >> 8u) & 3u);
-		uint32_t divisor = s->divisor == 1 || sampleQuarters >= 6u ? 2u : 4u;
+		uint32_t divisor = s->scaleNumerator == s->scaleDenominator || sampleQuarters >= 6u ? 2u : 4u;
 		bool reconstruction = requested && giMirrorHistory(s, divisor);
 		GiRayPipeline *mirror =
 		    giRayVariant(s, GI_MIRROR_KERNEL, flags | (reconstruction ? GI_RAY_MIRROR_HISTORY : 0));
