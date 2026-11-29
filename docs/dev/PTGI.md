@@ -4,19 +4,19 @@ In **Shaders → Lighting → Global illumination**, enable **Path-traced lighti
 
 ![Matched stock and path-traced views of a village, library and woodland](../../media/ptgi/stock-and-path-traced-scenes.jpg)
 
-The upper row shows the public 2.0.1-alpha renderer and the lower row shows this implementation. Each pair has the same camera position and aim. The largest daylight-direction difference was 0.05° and the exposure difference stayed under 0.005 EV. [Courtyard comparison](../../media/ptgi/courtyard.jpg)
+The upper row shows the public 2.0.1-alpha renderer and the lower row shows the path tracer at the same camera position and aim. The sun directions matched and the largest exposure difference was 0.000684 EV. [Courtyard comparison](../../media/ptgi/courtyard.jpg)
 
 ## Playing on an M4 Pro
 
-The following measurements on the earlier d4f3c158 implementation used Minecraft 26.3, Fabric 0.19.5, Java 25 and macOS 27.2 on an M4 Pro with its built-in 120 Hz display. The world render was fixed at 1920×1200. The public Lighting menu enabled the default path tracer, MetalFX denoising and direct presentation. Minecraft VSync was on and frame interpolation was off.
+These measurements compare public 2.0.1-alpha and the renderer at `f4f95d8f` on a 20-GPU-core M4 Pro with 24 GB of memory and the built-in 120 Hz display. They used Minecraft 26.3, Fabric Loader 0.19.5, Java 25 and macOS 27.2. World and output resolution were fixed at 1920×1200. The Lighting menu enabled the default path tracer, MetalFX denoising and direct presentation. Minecraft VSync was on and frame interpolation was off.
 
-| Warm route | Real images displayed per second | Median input poll to display | 99th-percentile display interval |
-| --- | ---: | ---: | ---: |
-| Village | 71.6 | 40.4 ms | 16.7 ms |
-| Library | 64.4 | 42.0 ms | 16.7 ms |
-| Forest | 80.3 | 39.0 ms | 16.7 ms |
+| Scene | Stock real FPS | Path-traced real FPS | Path-traced median input poll to display | Path-traced 99th-percentile display interval |
+| --- | ---: | ---: | ---: | ---: |
+| Village | 119.6 | 68.2 | 39.8 ms | 16.7 ms |
+| Library | 118.4 | 60.9 | 42.4 ms | 25.0 ms |
+| Forest | 116.5 | 79.3 | 39.7 ms | 16.7 ms |
 
-All 3,032 measured frames had active GI. Camera coverage, world resolution, source count and path depth affect frame cost. In an earlier preview, fixed 2560×1600 world resolution and three bounces delivered 41–52 real FPS. Dynamic world resolution targeting 60 on the same output delivered 65–70 real FPS across four other routes. The median world width ranged from 66% to 91% of output width.
+Rates count distinct Metal drawable presentation times. All 2,922 measured path-traced frames had active GI. Scene coverage, world resolution, source count and path depth affect frame cost. In an earlier preview, fixed 2560×1600 world resolution and three bounces delivered 41–52 real FPS.
 
 | Lighting control | What it changes |
 | --- | --- |
@@ -29,7 +29,7 @@ All 3,032 measured frames had active GI. Camera coverage, world resolution, sour
 | **Secondary light connections** | At two or more bounces, connect the first camera hit to a source-lit patch. This improves convergence when a torch or sunlit patch reflects from two walls. Defaults off. |
 | **Deep bounces for placed lights** | Reuse estimates of static diffuse illumination on opaque block faces up to eight bounces deep. Uses 2.75 MiB of additional GPU buffers and needs several frames to settle. Defaults off. |
 
-At a 3456×2168 full-screen drawable, an earlier build compared both denoisers with a 60% dynamic world-scale floor. MetalFX delivered 47.8 real FPS on both dense workshop passes and 63.2–63.3 outdoors. Metal compute delivered 65.5 and 59.2 on the workshop passes, and 66.3–70.1 outdoors. Median outdoor world scale rose from 60% with MetalFX to 81–84% with compute. In separate fixed-camera images, MetalFX had slightly lower normalized RGB error in a village and lower error through foliage against each run’s own high-sample reference.
+At a 3456×2168 full-screen output, dynamic world resolution targeting 60 and Auto ray resolution delivered 65.3–66.4 real FPS across two workshop passes, an overlook and a forest. The renderer used MetalFX denoising, VSync off and real frames. Median world scale ranged from 63% to 73% per axis. The 99th-percentile physical display interval ranged from 23.3 to 23.4 ms. MetalFX retained more detail through foliage than the compute denoiser in separate matched fixed-camera tests.
 
 With a fixed 2074×1301 world raster and the same 3456×2168 output, the dense workshop displayed 49.4 real FPS at half tracing resolution, 75.5 at one-third and 89.4 at one-quarter using MetalFX denoising. The corresponding ray grids were 1037×651, 692×434 and 519×326. Only the trace grid changed. At a true 3456×2168 world raster in the same dense workshop, the three MetalFX tiers delivered 20.9, 36.4 and 49.3 real FPS. Metal compute delivered 27.3, 44.5 and 57.3. In separate 1920×1200 fixed-camera measurements against an eight-sample full-resolution reference, normalized RGB error in the village was 0.157, 0.204 and 0.288 at those three tiers. In the library it was 0.372, 0.417 and 0.438.
 
