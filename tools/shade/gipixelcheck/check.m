@@ -340,6 +340,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 	float low = 1 + 3*2.f/9.f, high = 1 + 3*8.f/9.f + 6.f/9.f;
 	check(fabs(light[0].areaDistribution.y - low/(low + high)) < 1e-6, "liquid selection tracks exposed area");
 }
+#include "filter.h"
 #include "transmission.h"
 #include "reflections.h"
 #include "moving.h"
@@ -408,11 +409,12 @@ int main(int argc, char **argv) {
 			checkTransmission(&enc, source, 96);
 		}
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
-		int neural = argc < 4 || strcmp(argv[3], "raw");
+		int neural = argc >= 4 && !strcmp(argv[3], "raw") ? 0 : argc >= 4 && !strcmp(argv[3], "compute") ? 2 : 1;
 		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);
 		printf("begin=%d %dx%d\n", begin, w, h);
 		fflush(stdout);
-		check(begin == 2, "MetalFX created");
+		check(begin > 0, "GI guides created");
+		int filteredMethod = (begin == 2 && neural != 2) ? 2 : 3;
 		float near = .1, far = 100;
 		simd_float4x4 proj = {.columns = {{4.0f * h / w, 0, 0, 0},
 		                                  {0, 4, 0, 0},
@@ -457,6 +459,10 @@ int main(int argc, char **argv) {
 			connectionTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
+		if (getenv("GI_FILTER_ONLY")) {
+			filterEdges(s,&enc,p,z);
+			return 0;
+		}
 		if (getenv("GI_BAFFLE_ONLY")) {
 			checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 			return 0;
@@ -476,7 +482,7 @@ int main(int argc, char **argv) {
 		for (int i = 0; i < (timings ? 80 : 44); i++) {
 			p.control.z = i;
 			p.control.w = i == 0;
-			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? 2 : 1), "neural resolve");
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? filteredMethod : 1), "neural resolve");
 			id<MTLCommandBuffer> cb = [enc.cmd retain];
 			finish(&enc);
 			if (i >= (timings ? 32 : 28))
@@ -495,7 +501,7 @@ int main(int argc, char **argv) {
 		p.control.x = 8;
 		for (int i = 0; i < 16; i++) {
 			p.control.z++;
-			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? 2 : 1), "zero bounce");
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == (neural ? filteredMethod : 1), "zero bounce");
 			p.control.w = 0;
 			finish(&enc);
 		}
@@ -677,7 +683,7 @@ int main(int argc, char **argv) {
 		p.control.w = 1;
 		for (int i = 0; i < 48; i++) {
 			p.control.z++;
-			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "open doorway");
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) >= 2, "open doorway");
 			p.control.w = 0;
 			finish(&enc);
 		}
@@ -687,7 +693,7 @@ int main(int argc, char **argv) {
 		publish(g, cells, &gp);
 		for (int i = 0; i < 48; i++) {
 			p.control.z++;
-			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "closed doorway");
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) >= 2, "closed doorway");
 			finish(&enc);
 			if (i == 0)
 				printf("CLOSED_TRACE frame=%d output=%.7f raw=%.7f activeReactivity=%d\n", i,
@@ -702,7 +708,7 @@ int main(int argc, char **argv) {
 		p.settings.y = 0;
 		_Float16 foliage[4] = {.5, .5, .5, 2.375};
 		fill(&enc, scene, foliage, 8);
-		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) == 2, "foliage composite");
+		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) >= 2, "foliage composite");
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
@@ -721,18 +727,19 @@ int main(int argc, char **argv) {
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
+		filterEdges(s,&enc,p,z);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);
 		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");
 		int allocatedW = w + 2, allocatedH = h + 2;
 		id initialScaler = s->denoiser;
-		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w * 9 / 10, h * 9 / 10, 2, 1) == 2,
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w * 9 / 10, h * 9 / 10, 2, 1) == begin,
 		      "small DRS change");
 		finish(&enc);
 		check(s->denoiser == initialScaler && s->renderW == w * 9 / 10 && s->renderH == h * 9 / 10,
 		      "small DRS change preserves MetalFX history and tracks viewport");
-		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2, h / 2, 2, 1) == 2, "large DRS change");
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2, h / 2, 2, 1) == begin, "large DRS change");
 		finish(&enc);
 		check(s->reset && s->w == (w / 2 + 1) / 2, "large DRS change reallocates the guide grid");
 		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2 + 6, h / 2, 2, 0) == 2, "fixed resolution");

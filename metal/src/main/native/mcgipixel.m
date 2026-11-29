@@ -25,6 +25,14 @@ typedef struct GiRayVariant {
 	uint32_t flags;
 } GiRayVariant;
 typedef struct {
+	id<MTLFunction> temporalFunction, spatialFunction;
+	id<MTLComputePipelineState> temporal, spatial;
+	id<MTLTexture> color[2], moments[2], surface[2], scratch;
+	bool attempted;
+	int read;
+} GiComputeFilter;
+typedef struct {
+	GiComputeFilter filter;
 	Ctx *ctx;
 	GiRayVariant *variants;
 	id<MTLLibrary> rayLibrary;
@@ -77,7 +85,9 @@ static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, i
 	t.label = name;
 	return t;
 }
+#include "mcgifilter.h"
 static void giPixelReleaseImages(GiPixel *s) {
+	giFilterReleaseImages(&s->filter);
 	[s->raw release];
 	s->raw = nil;
 	[s->diffuse release];
@@ -198,6 +208,10 @@ void mc_gipixel_free(GiPixel *s) {
 	if (!s)
 		return;
 	giPixelReleaseImages(s);
+	[s->filter.temporalFunction release];
+	[s->filter.spatialFunction release];
+	[s->filter.temporal release];
+	[s->filter.spatial release];
 	[s->material release];
 	[s->rasterDepth release];
 	[s->replaced release];
@@ -244,6 +258,8 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		}
 		s->ctx = ctx;
 		s->rayLibrary = [lib retain];
+		s->filter.temporalFunction = [lib newFunctionWithName:@"gi_filter_temporal"];
+		s->filter.spatialFunction = [lib newFunctionWithName:@"gi_filter_spatial"];
         s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -375,7 +391,7 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			    giPixelTexture(s, MTLPixelFormatR8Unorm, w, h, rw | usage.reactive, @"GI local edit history mask");
 			s->exposure = giPixelTexture(s, MTLPixelFormatR16Float, 1, 1, rw, @"GI exposure hint");
 			s->output = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.output,
-			                           @"GI MetalFX denoised radiance");
+			                           @"GI denoised radiance");
 			for (int i = 0; i < 2; i++)
 				s->entityHistory[i] = giPixelTexture(s, MTLPixelFormatR32Uint, w, h, rw, @"GI entity surface history");
 			s->w = w;
@@ -404,7 +420,6 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 id<MTLTexture> mc_gipixel_target(GiPixel *s, int i) {
 	return i == 0 ? s->material : i == 1 ? s->rasterDepth : s->replaced;
 }
-#if GI_HAS_METALFX_DENOISER
 // Compare radiance before exposure: ordinary eye adaptation must not flush GI history.
 // Gradual day/weather changes retain history; abrupt intensity/colour/direction changes do not.
 static BOOL giPixelRadianceChanged(simd_float4 a, simd_float4 b) {
@@ -423,7 +438,6 @@ static BOOL giPixelLightingChanged(GiPixel *s, const GiPixelParams *p) {
 	}
 	return NO;
 }
-#endif
 // Retain distant temporal samples across edits. Near changed cells, gently favour new samples
 // for a few frames while keeping spatial denoising enabled. Coalesce rapid successive edits.
 static GiChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
@@ -634,10 +648,11 @@ static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
 
 static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p) {
 	id<MTLTexture> result = s->raw;
+	int method = p->settings.z > .5 && p->settings.y != 3 ? (s->denoiser && p->settings.z < 1.5 ? 2 : 3) : 1;
+	s->lastReset = s->reset || p->control.w != 0 || s->denoisedLast != method || giPixelLightingChanged(s, p);
 #if GI_HAS_METALFX_DENOISER
-	BOOL denoise = p->settings.z > .5 && p->settings.y != 3;
 	if (@available(macOS 26.0, *)) {
-		if (s->denoiser && denoise) {
+		if (method == 2) {
 			id<MTLFXTemporalDenoisedScaler> d = s->denoiser;
 			d.colorTexture = s->raw;
 			d.depthTexture = s->depth;
@@ -658,7 +673,6 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 			// remains responsible for antialiasing/upscaling the composed scene, so no second unjitter occurs.
 			d.jitterOffsetX = 0;
 			d.jitterOffsetY = 0;
-			s->lastReset = s->reset || p->control.w != 0 || !s->denoisedLast || giPixelLightingChanged(s, p);
 			d.shouldResetHistory = s->lastReset;
 			d.worldToViewMatrix = p->view;
 			simd_float4x4 projection = p->projection;
@@ -671,7 +685,8 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 		}
 	}
 #endif
-	s->denoisedLast = result == s->output;
+	if (method == 3 && giFilterEncode(s, cb, p, s->lastReset)) result = s->output;
+	s->denoisedLast = result == s->raw ? 1 : method;
 	s->reset = 0;
 	s->previousSun = p->sun;
 	s->previousSky = p->sky;
@@ -759,7 +774,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		id<MTLTexture> result = giPixelDenoise(s, cb, p);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		currentWaterLight = wet ? s->waterLight : nil;
-		return s->denoisedLast ? 2 : 1;
+		return s->denoisedLast;
 	}
 }
 

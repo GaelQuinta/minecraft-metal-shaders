@@ -112,7 +112,7 @@ static void checkBouncedWindow(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 		for (int j = 0; j < frames; j++) {
 			p.control.z = j;
 			p.control.w = j == 0;
-			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 2, "baffled resolve");
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 2, "baffled resolve");
 			float *raw = pixels(enc, s->raw), *filtered = j < 16 ? pixels(enc, s->output) : NULL;
 			for (int y = s->h / 3; y < s->h * 2 / 3; y++)
 				for (int x = s->w / 4; x < s->w * 3 / 4; x++) {

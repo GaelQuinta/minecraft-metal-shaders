@@ -1,6 +1,6 @@
 # Path-traced diffuse lighting checks
 
-Run the native fixture on an Apple M3 or newer with a macOS 26 or newer SDK and runtime. It uses real Metal acceleration structures, the production compute and composition shaders, and the MetalFX temporal denoiser.
+Run the native fixture on an Apple M3 or newer with a macOS 15 or newer SDK and runtime. It uses real Metal acceleration structures, the production compute and composition shaders, and the available temporal denoising backend.
 
 ```sh
 MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 tools/shade/gipixelcheck/run.sh
@@ -25,3 +25,5 @@ GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_DIVISOR=2 tools/shade/gipixelch
 Those timings cover tracing, guide generation, denoising, and composition in the synthetic room. Use matched in-game runs to measure gameplay frame times. Set `GI_IMAGE_PREFIX=/path/to/prefix` in a correctness run to save raw, denoised, and reference views.
 
 The conductor fixtures compare the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. A black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.
+
+Use `GI_FILTER=compute` to exercise the temporal Metal compute backend. `GI_FILTER_ONLY=1` checks exact material colors across motion, changes in depth, local edits and disappearing receivers. The shipped mod selects MetalFX when available. To compare the compute backend on the same Mac, set `mcopt.shade.ptgi.denoiser=compute`.

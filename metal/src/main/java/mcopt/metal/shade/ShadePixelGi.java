@@ -79,7 +79,7 @@ public final class ShadePixelGi {
 		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_conductor.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_conductor.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal") + "\n" + ShadeMsl.resource("ptgi_denoise.metal"));
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
@@ -110,6 +110,7 @@ public final class ShadePixelGi {
 			ShadeFrame frame = c.frame();
 			long now = System.nanoTime();
 			boolean denoise = Live.b("mcopt.shade.ptgi.denoise", true), lights = Live.b("mcopt.shade.ptgi.blockLights", true);
+			int filter = denoise ? ("compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1) : 0;
 			boolean entityReceivers = Live.b("mcopt.shade.ptgi.entityReceivers", true);
 			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
 			int samples = quarters >> 2, extra = quarters & 3;
@@ -157,7 +158,7 @@ public final class ShadePixelGi {
 			p.putFloat(300, portals && daylight ? 2 : 0);
 			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
-			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);
+			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, filter).putFloat(364, lights ? 2 : 0);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
 			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
 			if (opaque) {
@@ -169,7 +170,7 @@ public final class ShadePixelGi {
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
 			if (!history || options != lastOptions || previousSide != side) {
 				status = side + " blocks, " + bounces + " bounce(s), " + (extra == 0 ? Integer.toString(samples) : Float.toString(quarters / 4f)) + " spp at " + (100 / divisor) + "%, "
-					+ (result == 2 ? "MetalFX denoised" : denoise ? "raw (MetalFX unavailable)" : "raw");
+					+ (result == 2 ? "MetalFX denoised" : result == 3 ? "Metal compute denoised" : "raw");
 				System.out.println("[mcopt] PTGI: " + status + (opaque ? " (opaque resolve)" : " (late resolve)"));
 			}
 			sequence++;

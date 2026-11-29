@@ -139,7 +139,7 @@ static void checkWindowCase(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene
 		for (int frame = 0; frame < frames; frame++) {
 			p.control.z = frame;
 			p.control.w = frame == 0;
-			check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 2, "window neural resolve");
+			check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 2, "window neural resolve");
 			float *raw = pixels(e, s->raw), *filtered = pixels(e, s->output);
 			double noise = 0, denoised = 0, rawMean = 0, filteredMean = 0;
 			for (int y = s->h / 3; y < s->h * 2 / 3; y++)
@@ -175,16 +175,16 @@ static void checkWindowCase(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene
 	publish(g, cells, gp);
 	check(!g->current.portalCount, "closed aperture removes the guide");
 	p.control.w = 1;
-	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 2, "closed room");
+	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 2, "closed room");
 	check(readMean(e, s->raw, 0, 0) == 0, "closed room dark");
 	windowWorld(cells, n, 12, true, w);
 	publish(g, cells, gp);
 	check(g->current.portalCount > 0, "nearby portal for outdoor counterexample");
 	p.control.z = 11;
-	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 2, "outdoors with neighboring portal");
+	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 2, "outdoors with neighboring portal");
 	float *outside = pixels(e, s->raw);
 	g->current.portalCount = 0;
-	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 2, "unchanged outdoor reference");
+	check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 2, "unchanged outdoor reference");
 	float *baseline = pixels(e, s->raw);
 	int dif = 0;
 	for (int y = s->h / 3; y < s->h * 2 / 3; y++)

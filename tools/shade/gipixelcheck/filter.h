@@ -1,0 +1,75 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Two textured, differently lit surfaces share an image edge. Verify that both
+// temporal reprojection and both spatial passes respect the original geometry.
+static void filterUpload(Enc *e, id<MTLTexture> t, const void *data, size_t bpp) {
+	size_t width=t.width, height=t.height, pitch=(width*bpp+255)&~(size_t)255;
+	id<MTLBuffer> staging=[e->ctx->device newBufferWithLength:pitch*height options:MTLResourceStorageModeShared];
+	for(size_t y=0;y<height;y++)
+		memcpy((char *)staging.contents + pitch*y,(const char *)data + width*bpp*y,width*bpp);
+	id<MTLBlitCommandEncoder> blit=[mc_frame_cmd(e) blitCommandEncoder];
+	[blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch*height
+	          sourceSize:MTLSizeMake(width,height,1) toTexture:t destinationSlice:0 destinationLevel:0
+	   destinationOrigin:MTLOriginMake(0,0,0)];
+	[blit endEncoding];
+	[staging release];
+}
+static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
+	int w=s->w,h=s->h,count=w*h;
+	_Float16 *rgba=calloc(count*4,sizeof(*rgba)),*albedo=calloc(count*4,sizeof(*albedo));
+	_Float16 *normals=calloc(count*4,sizeof(*normals)),*motion=calloc(count*2,sizeof(*motion));
+	uint8_t *reactive=calloc(count,sizeof(*reactive));
+	float *depth=calloc(count,sizeof(*depth));
+	params.screen.z=w;params.screen.w=h;
+	params.prevViewProj=simd_inverse(params.invViewProj);
+	params.movers=(simd_uint4){0};
+	for(int i=0;i<count;i++) {
+		float tint=(i%w+i/w)&1 ? .25 : .75;
+		for(int c=0;c<3;c++) albedo[4*i+c]=tint;
+		albedo[4*i+3]=1;
+	}
+	filterUpload(e,s->diffuse,albedo,8);
+	// The first eight frames observe unbiased, alternating 0x and 2x samples. The
+	// red wall and blue model translate together by two pixels. Their depths then
+	// swap, and the local reactive mask ends all remaining samples on the left.
+	for(int frame=0;frame<=11;frame++) {
+		int split=w/2+(frame>=8?2:0);
+		for(int i=0;i<count;i++) {
+			int x=i%w,y=i/w;
+			bool left=x<split;
+			float shade=frame<8 ? 2*((x+y+frame)&1) : 1;
+			float tint=albedo[4*i];
+			memset(rgba+4*i,0,8);
+			bool green=frame>=9 && !left;
+			rgba[4*i+(left?0:green?1:2)] = (frame>=10 && left ? 0 : shade*tint);
+			rgba[4*i+3] = frame==11 && left ? 0 : 1;
+			normals[4*i+2]=1;
+			normals[4*i+3]=left?0:1;
+			depth[i]=frame>=9 && !left ? z*1.8f : z;
+			motion[2*i]=frame==8?-2:0;
+			reactive[i]=frame>=10 && left ? 255 : 0;
+		}
+		filterUpload(e,s->raw,rgba,8);filterUpload(e,s->normal,normals,8);filterUpload(e,s->depth,depth,4);
+		filterUpload(e,s->motion,motion,4);filterUpload(e,s->reactive,reactive,1);
+		check(giFilterEncode(s,mc_frame_cmd(e),&params,frame==0),"compute filter dispatch");
+		float *result=pixels(e,s->output);
+		if (frame>=7) {
+			double maxError=0,leak=0;
+			for(int y=2;y<h-2;y++) for(int x=3;x<w-3;x++) {
+				int i=x+y*w;
+				bool left=x<split;
+				int color=left?0:frame>=9?1:2;
+				for(int c=0;c<3;c++) {
+					float expected=(c==color && !(frame>=10 && left))?albedo[4*i+c]:0;
+					maxError=fmax(maxError,fabs(result[4*i+c]-expected));
+					if(expected==0) leak=fmax(leak,result[4*i+c]);
+				}
+				if(frame==11 && left) check(result[4*i+3]==0,"invalid receivers clear coverage");
+			}
+			printf("COMPUTE-FILTER frame=%d max_RGB_error=%.6g cross_surface=%.6g\n",frame,maxError,leak);
+			check(maxError<.002 && leak==0,"preserve albedo detail, edited lighting and reprojected silhouettes");
+		}
+		free(result);
+	}
+	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
+	s->reset=1;
+}
