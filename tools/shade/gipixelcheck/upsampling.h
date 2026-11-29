@@ -1,0 +1,54 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+static void giWriteTestTexel(Enc *e, id<MTLTexture> image, int x, int y, const void *value, int bytes) {
+	id<MTLBuffer> upload=[e->ctx->device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+	memcpy(upload.contents,value,bytes);
+	id<MTLBlitCommandEncoder> b=[mc_frame_cmd(e) blitCommandEncoder];
+	[b copyFromBuffer:upload sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:256
+	           sourceSize:MTLSizeMake(1,1,1) toTexture:image destinationSlice:0 destinationLevel:0
+	    destinationOrigin:MTLOriginMake(x,y,0)];
+	[b endEncoding];
+	[upload release];
+}
+
+// A thin surface falls between the conventional taps. Its only valid sample is
+// in the next ring across a block boundary. Isolate each geometric rejection.
+static void checkThinUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,
+                              GiPixelParams p) {
+	int w=(int)scene.width,h=(int)scene.height;
+	check(s->w<w && s->h<h,"thin upsampling fixture needs a reduced trace grid");
+	p.settings.y=2;
+	p.screen=(simd_float4){w,h,s->w,s->h};
+	p.invViewProj=matrix_identity_float4x4;
+	p.invViewProj.columns[0].x=w*.5f;
+	p.invViewProj.columns[1].y=h*.5f;
+	p.invViewProj.columns[2].z=10;
+	p.grid.xyz=0;
+	int x=w/2,y=h/2;
+	int u=(int)floor((x+.5)*s->w/w-.5)+2, v=(int)floor((y+.5)*s->h/h-.5);
+	int sx=(int)floor((u+.5)*w/s->w),sy=(int)floor((v+.5)*h/s->h);
+	int mx=(x+sx+1)/2,my=(y+sy+1)/2;
+	float z=.03f;
+	_Float16 zero[4]={0}, material[4]={.8,.8,.8,0}, sample[4]={.5,.5,.5,1};
+	uint16_t payload=(5u<<11u)|2047u;
+	memcpy(material+3,&payload,2);
+	fill(e,s->raw,zero,8);fill(e,s->diffuse,sample,8);fill(e,s->output,sample,8);
+	clearDepth(e,depth,z);fill(e,s->rasterDepth,&z,4);
+	giWriteTestTexel(e,s->raw,u,v,sample,8);
+	for(int kind=0;kind<5;kind++) {
+		fill(e,s->material,zero,8);
+		giWriteTestTexel(e,s->material,x,y,material,8);
+		giWriteTestTexel(e,s->material,sx,sy,material,8);
+		if (kind!=1) giWriteTestTexel(e,s->material,mx,my,material,8);
+		_Float16 normal[4]={0,0,kind==2?-1:1,kind==4?1:0};
+		float sampleDepth=kind==3?z+.01f:z;
+		giWriteTestTexel(e,s->normal,u,v,normal,8);
+		giWriteTestTexel(e,s->depth,u,v,&sampleDepth,4);
+		giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,s->composites[@(scene.pixelFormat<<1)],
+		               s->output,&g->current,false);
+		float *frame=pixels(e,scene);
+		bool covered=frame[4*(x+w*y)+1]>.4f;
+		free(frame);
+		check(covered==(kind==0),"reconstruct only the connected, coplanar, matching terrain sample");
+	}
+	printf("UPSAMPLE thin connected terrain recovered, gap, reversed normal, parallel offset and entity rejected\n");
+}

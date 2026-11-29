@@ -426,6 +426,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 	return result;
 }
 
+#include "upsampling.h"
 static void checkPreparation(Ctx *ctx, NSString *source) {
 	char err[4096] = {};
 	for (int i=0; i<6; i++) {
@@ -559,6 +560,12 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_UPSAMPLE_ONLY")) {
+			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=2,"create composition pipeline");
+			finish(&enc);
+			checkThinUpsample(s,g,&enc,scene,depth,p);
+			return 0;
+		}
 		if (getenv("GI_FIXED_GUIDES_ONLY")) {
 			checkConstantDenoiserGuides(&enc, s);
 			int modes[] = {2, 2, 1, 2, 1};
@@ -876,6 +883,7 @@ int main(int argc, char **argv) {
 		filterEdges(s,&enc,p,z);
 		checkConstantDenoiserGuides(&enc,s);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
+		if (s->w<w && s->h<h) checkThinUpsample(s,g,&enc,scene,depth,p);
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);
 		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");
