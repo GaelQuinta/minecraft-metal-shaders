@@ -64,15 +64,11 @@ public final class DynamicResolution {
 	private static final double HOLD_FIXED = TaaConfig.clamp(floatProp("mcopt.shade.drsFixed", 0.5f), 0f, 0.9f);
 	/**
 	 * (2.0.1g) Share of single-command-buffer GPU wall-time span (gpuEnd - gpuStart) used as a floor under overlapping-frame
-	 * busy time (mcopt.shade.drsSpanWeight, 0..1, default 0.75; 0 = legacy busy-only). Under VSync at 120 Hz, overlapping frames
+	 * busy time under VSync (mcopt.shade.drsSpanWeight overrides either mode, 0..1). Under VSync at 120 Hz, overlapping frames
 	 * cap busy at 8.33 ms even when each frame spends 12-15 ms on the GPU (causing 35-38 ms latency and late presents); a 0.75
 	 * floor stays quiet during healthy ~9-10.5 ms TBDR overlap (<= 7.9 ms) and triggers step-down once span exceeds ~10.8 ms.
 	 */
-	private static final float SPAN_WEIGHT = TaaConfig.clamp(floatProp("mcopt.shade.drsSpanWeight", 0.75f), 0f, 1f);
-
-	static float spanWeight() {
-		return mcopt.metal.shade.Live.f("mcopt.shade.drsSpanWeight", SPAN_WEIGHT, 0f, 1f);
-	}
+	private static final float VSYNC_SPAN_WEIGHT = 0.75f;
 
 	private final float min, max;
 	/** (1.1) mutable: mcopt.shade.drsFps is live ({@link #retarget}). */
@@ -80,6 +76,7 @@ public final class DynamicResolution {
 	private double targetSeconds;
 	private float scale;
 	private double average, lastEnd;
+	private boolean spanFloor = true;
 	private int samples, sinceChange, skip, pinned, outlierStreak;
 	private volatile boolean paused;
 	/** M3.3 (mcopt.shade.drsLog): a status line about once a second: what the controller sees, frames and changes since. */
@@ -126,6 +123,13 @@ public final class DynamicResolution {
 		this.pinned = 0;
 	}
 
+	/** Direct unsynchronized frames can overlap. Measure their busy time without the VSync latency floor. */
+	void setSpanFloor(boolean enabled) {
+		if (this.spanFloor == enabled) return;
+		this.spanFloor = enabled;
+		this.restart(this.scale);
+	}
+
 	/** Average GPU time per frame (ms) as the controller sees it, 0 before any frame. */
 	public double averageMs() {
 		return this.average * 1e3;
@@ -154,7 +158,7 @@ public final class DynamicResolution {
 		this.lastEnd = Math.max(this.lastEnd, gpuEnd);
 		if (this.paused || busy <= 0 || busy > 0.5) return; // unfocused, overlapped entirely, or a stall (loading, a hitch): not the steady cost
 		double span = gpuEnd - gpuStart;
-		float sw = spanWeight();
+		float sw = mcopt.metal.shade.Live.f("mcopt.shade.drsSpanWeight", this.spanFloor ? VSYNC_SPAN_WEIGHT : 0f, 0f, 1f);
 		double sample = sw > 0f && span <= 0.5 ? Math.max(busy, span * sw) : busy;
 		if (this.skip > 0) {
 			this.skip--;

@@ -216,6 +216,7 @@ public final class ShadeTaa {
 					DRS.restart(TaaConfig.SCALE);
 				}
 				Minecraft mc = Minecraft.getInstance();
+				DRS.setSpanFloor(mc.options.enableVsync().get() || !mcopt.metal.shade.ShadePathGi.directPresentation());
 				var screen = mc.gui.screen();
 				boolean pauseDrs = !mc.isWindowActive()
 					|| (mcopt.metal.shade.Live.b("mcopt.shade.drsPauseMenu", true)
