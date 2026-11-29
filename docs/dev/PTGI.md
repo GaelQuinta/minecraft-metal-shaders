@@ -10,6 +10,10 @@ The upper row shows the public 2.0.1-alpha renderer and the lower row shows the 
 
 ## Playing on an M4 Pro
 
+On a 20-core M4 Pro at 3456×2168, two lamp-lit interiors illustrate the tradeoff between ray density and world detail. With the world resolution targeting 60 FPS, 25% and one-third ray resolution both delivered 66–70 real FPS during movement. At 25%, the world pass covered 53% and 69% of the display pixels in the two interiors. At one-third, it covered 35% and 45%. These runs used one path per traced pixel, two diffuse bounces, MetalFX denoising, a fixed 77° field of view and disabled interpolation. Each measurement used the actual drawable presentation time.
+
+The placed-light sampler tests a pair of candidate sources at each primary receiver. The source probabilities account for nearby geometry and light color, and the selected source gets a visibility ray. In a fixed 1920×1200 portal-wall view, normalized luminance error against a full-resolution, eight-sample reference fell from 36% with the previous one-third setting to 4.2% with the revised sampling at 40%. On a moving lantern edge, smoothing the rasterized emissive coverage reduced measured temporal variation by 14% at the same one-third ray setting. Both measures depend on the scene and camera.
+
 These measurements compare public 2.0.1-alpha and the renderer at `f4f95d8f` on a 20-GPU-core M4 Pro with 24 GB of memory and the built-in 120 Hz display. They used Minecraft 26.3, Fabric Loader 0.19.5, Java 25 and macOS 27.2. World and output resolution were fixed at 1920×1200. The Lighting menu enabled the default path tracer, MetalFX denoising and direct presentation. Minecraft VSync was on and frame interpolation was off.
 
 | Scene | Stock real FPS | Path-traced real FPS | Path-traced median input poll to display | Path-traced 99th-percentile display interval |
