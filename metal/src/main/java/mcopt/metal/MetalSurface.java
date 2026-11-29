@@ -86,6 +86,7 @@ final class MetalSurface implements GpuSurfaceBackend {
 	public void configure(GpuSurface.Configuration config) {
 		boolean vsync = config.presentMode() == GpuSurface.PresentMode.FIFO;
 		FrameGen.invalidate();
+		this.encoder.resetInputPacing();
 		this.interpolating = false;
 		this.vsync = vsync;
 		this.giDirect = mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.directPresentation();

@@ -201,6 +201,7 @@ final class MetalDevice implements GpuDeviceBackend {
 
 	@Override
 	public void close() {
+		this.encoder.resetInputPacing();
 		this.encoder.waitIdle();
 	}
 

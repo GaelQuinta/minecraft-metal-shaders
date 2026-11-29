@@ -7,6 +7,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 public final class ShadePathGi {
 	static final String KEY = "mcopt.shade.ptgi";
 	static final String DIRECT_PRESENT = KEY + ".directPresent";
+	static final String LOW_LATENCY = KEY + ".lowLatency";
 	static final String FRAME_INTERPOLATION = KEY + ".frameGeneration";
 	static final boolean DIRECT_PRESENT_DEFAULT = true;
 	private static volatile ClientLevel world;
@@ -62,6 +63,10 @@ public final class ShadePathGi {
 	/** Render-thread presentation policy. Menus and unsupported worlds use the regular presenter. */
 	public static boolean directPresentation() {
 		return running && !failed && Live.b(DIRECT_PRESENT, DIRECT_PRESENT_DEFAULT);
+	}
+
+	public static boolean lowLatency() {
+		return directPresentation() && !frameInterpolation() && Live.b(LOW_LATENCY, true);
 	}
 
 	public static boolean frameInterpolation() {

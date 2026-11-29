@@ -8,6 +8,8 @@ The default captures a 64-block cube around the camera. At 50% tracing resolutio
 
 **Experimental MetalFX frame interpolation** can display one generated image between consecutive game frames. Enable it in Lighting or set `mcopt.shade.ptgi.frameGeneration=true`. It requires macOS 26 or later and a MetalFX-compatible GPU. Both SDR and extended-linear Display P3 output are supported. It synchronizes the generated and real image to separate display refreshes. Menus, world changes, abrupt camera cuts and unsupported configurations use real frames. Each input sample still corresponds to a real game frame. The native status display reports rendered frames and physically displayed real and generated images separately. Run the independent [SDR and HDR midpoint test](../../tools/shade/framegencheck/run.sh) to check reconstruction and dynamic-resolution depth.
 
+**Late input sampling** schedules Minecraft’s next input poll using recently completed GPU commands and the CPU time needed to prepare a new real frame. It applies to direct real-frame presentation. The normal in-flight policy is available by switching off this setting or setting `mcopt.shade.ptgi.lowLatency=false`.
+
 ## In game on the M4 Pro
 
 ![Stock shading and path tracing on the same Minecraft courtyard](../../media/ptgi/courtyard.jpg)

@@ -131,7 +131,10 @@ final class MetalEncoder implements CommandEncoderBackend {
 	private long waitNanos, statStart, statTerrainFrames;
 	private int statFrames, statPresents;
 
-	private record Frame(long index, long cmd, List<Runnable> after) {
+	private final DirectFramePacer directPacer = new DirectFramePacer();
+	private boolean directPacing;
+
+	private record Frame(long index, long cmd, List<Runnable> after, boolean paced) {
 	}
 
 	/** Native shading's dynamic resolution (MetalBridge.setSubRect): passes on these textures draw into (0, 0, subWidth, subHeight). */
@@ -236,6 +239,10 @@ final class MetalEncoder implements CommandEncoderBackend {
 			GpuTexture depth = game != null ? game.mainRenderTarget().getDepthTexture() : null;
 			if (depth instanceof MetalTexture t) Native.discard(this.enc, t.handle);  // (no-op unless it is the open encoder's depth)
 		}
+		boolean paced = this.directPacing;
+		if (paced) this.directPacer.submitted();
+		else if (this.presentedThisSubmit) this.directPacer.suspend();
+		this.directPacing = false;
 		this.presentedThisSubmit = false;
 		MetalEvents.Operation commitEvent = MetalEvents.begin("commit", this.submitIndex, 0);
 		long cmd;
@@ -257,7 +264,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 				this.afterThisFrame.add(() -> this.accumulateProfile(cmd, s, n));
 			}
 		}
-		this.inFlight.add(new Frame(this.submitIndex++, cmd, this.afterThisFrame));
+		this.inFlight.add(new Frame(this.submitIndex++, cmd, this.afterThisFrame, paced));
 		if (TracePhase.PHASE != null && TRACE_SUBMIT < 0 && TracePhase.in()) TRACE_SUBMIT = this.submitIndex + TracePhase.OFFSET;
 		if (TRACE_SUBMIT >= 0) Native.rpLog(this.submitIndex == TRACE_SUBMIT);  // (measurement: the traced submit's render encoders, mcmetal.m rpLog)
 		if (mcopt.metal.cpu.Cpu.FENCE_STATS) mcopt.metal.cpu.Cpu.fenceTick(this.submitIndex); // opt-in
@@ -275,7 +282,9 @@ final class MetalEncoder implements CommandEncoderBackend {
 			this.passTestPending = false;
 		}
 		int maxInFlight = FrameWait.isVsyncDirect() && VSYNC_IN_FLIGHT >= 0 ? Math.min(MAX_IN_FLIGHT, VSYNC_IN_FLIGHT) : MAX_IN_FLIGHT;
+		if (paced) maxInFlight = Math.min(maxInFlight, 1);
 		while (this.inFlight.size() > maxInFlight) this.retire(this.inFlight.poll(), WaitStats.INFLIGHT);
+		if (paced && maxInFlight == 1) this.directPacer.deferInput(cmd);
 		if (STATS) this.stats();
 		if (WaitStats.ON) WaitStats.frame(this.submitIndex - 1);
 	}
@@ -343,7 +352,12 @@ final class MetalEncoder implements CommandEncoderBackend {
 			Native.cmdWait(frame.cmd);
 			if (WaitStats.ON) WaitStats.wait(site, System.nanoTime() - waitStart, this.submitIndex - frame.index);
 			if (GPU_TIMES) GpuTimes.retire(frame.index, frame.cmd);
-			if (mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.taa.ShadeTaa.ON) mcopt.metal.shade.taa.ShadeTaa.gpuFrame(Native.cmdGpuStart(frame.cmd), Native.cmdGpuEnd(frame.cmd));
+			boolean taa = mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.taa.ShadeTaa.ON;
+			if (frame.paced || taa) {
+				double start = Native.cmdGpuStart(frame.cmd), end = Native.cmdGpuEnd(frame.cmd);
+				if (taa) mcopt.metal.shade.taa.ShadeTaa.gpuFrame(start, end);
+				if (frame.paced) this.directPacer.completed(start, end);
+			}
 			if (event != null) event.gpuMicros = Native.cmdGpuMicros(frame.cmd);
 		} finally {
 			MetalEvents.end(event);
@@ -352,6 +366,11 @@ final class MetalEncoder implements CommandEncoderBackend {
 		frame.after.forEach(Runnable::run);
 		Native.release(frame.cmd);
 		this.completedIndex = frame.index;
+	}
+
+	void resetInputPacing() {
+		this.directPacing = false;
+		this.directPacer.suspend();
 	}
 
 	void waitIdle() {
@@ -862,6 +881,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 		try {
 			this.trace("present", view);
 			this.presentedThisSubmit = true;
+			this.directPacing = direct && mcopt.metal.shade.Shade.ENABLED && mcopt.metal.shade.ShadePathGi.lowLatency();
 			this.flushClear(view.texture());
 			this.discardMainDepth();
 			if (!direct && PRESENT_QUEUE) {

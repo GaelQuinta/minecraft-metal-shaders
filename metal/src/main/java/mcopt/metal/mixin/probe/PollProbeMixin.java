@@ -13,6 +13,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class PollProbeMixin {
 	@Inject(method = "pollEvents", at = @At("HEAD"))
 	private static void mcopt$poll(SDLEventHandler handler, CallbackInfo ci) {
-		if (Latency.ON) Latency.lastPollNs = System.nanoTime();
+		if (Latency.ON || Latency.trackPacing) Latency.lastPollNs = System.nanoTime();
 	}
 }

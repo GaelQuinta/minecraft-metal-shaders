@@ -439,6 +439,8 @@
   "When what is mirrored is off screen past a side, the reflection continues with what you saw a moment ago. Off = only the sky there (a little more FPS with a lot of water).": "当反射的物体移出屏幕侧边时，使用刚才看到的画面延续反射。关闭后只反射天空，水面较多时帧率略高。",
   "Experimental MetalFX frame interpolation": "实验性 MetalFX 帧插值",
   "Generate an image between two path-traced frames on macOS 26 or later. Supports SDR and HDR output and synchronizes presentation to the display. Menus show real frames.": "在 macOS 26 或更高版本上，在两帧路径追踪图像之间生成一帧图像。支持 SDR 和 HDR 输出，并与显示器刷新同步。菜单显示实际渲染帧。",
+  "Late input sampling": "延迟采样输入",
+  "Sample input closer to GPU rendering of each real path-traced frame. Direct frame presentation must be on.": "在 GPU 渲染每个路径追踪真实帧前采样输入。需要启用直接帧呈现。",
   "Direct frame presentation": "直接呈现帧",
   "Present each path-traced frame directly. Minecraft controls VSync. Switch off to use the regular renderer presentation policy.": "直接显示每个路径追踪帧，垂直同步由 Minecraft 控制。关闭后使用渲染器的常规显示方式。",
   "Trace entity models": "追踪实体模型",
