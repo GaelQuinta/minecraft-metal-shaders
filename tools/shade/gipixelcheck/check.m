@@ -405,6 +405,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "environment.h"
 #include "window.h"
 #include "bounce.h"
+#include "modeldonor.h"
 #include "solar.h"
 #include "lightvertices.h"
 #include "areavertices.h"
@@ -651,8 +652,8 @@ int main(int argc, char **argv) {
 		if (getenv("GI_DEEP_SOLAR_ONLY")) { checkSecondarySolar(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
 		if (getenv("GI_DEEP_LIGHT_ONLY")) { checkSecondaryLightConnection(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
 		if (getenv("GI_AREA_VERTICES_ONLY")) { areaVertexTest(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
-		if (getenv("GI_POINT_VERTICES_ONLY")) { pointBounceTest(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
-		if (getenv("GI_SOLAR_ONLY")) {
+		if (getenv("GI_POINT_VERTICES_ONLY") || getenv("GI_MODEL_VERTICES_ONLY")) { pointBounceTest(s,g,&enc,scene,depth,p,cells,&gp,z); return 0; }
+		if (getenv("GI_SOLAR_ONLY") || getenv("GI_MODEL_SOLAR_ONLY")) {
 			solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}

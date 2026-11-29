@@ -1014,6 +1014,10 @@ static float3 giSampleScatter(float3 origin, float3 n, GiPortalGuide aperture, G
 	float3 response = giScatterResponse(origin, n, direction, aperture, scatter, pdf);
 	return pdf > 0 ? response * (max(dot(n, direction), 0.0) / (GI_PI * pdf)) : float3(0);
 }
+// Opaque blocks and baked cardinal faces have a signed, diffuse surface.
+static bool giSupportsLightVertex(device const GiCell &cell) {
+	return cell.albedo.w == 1 || (cell.albedo.w == 2 && cell.faces[0].w >= 0);
+}
 // A point chosen uniformly on a window projects along the sun direction onto a
 // lit diffuse surface. Convert the window's projected area to receiver solid angle.
 // The BSDF estimator evaluates this same density only after its sun ray proves visibility.
@@ -1051,13 +1055,15 @@ static GiSolarSample giSolarDonor(GiPortalGuide window, float2 uv, GiAcceleratio
 	trace.assume_geometry_type(geometry_type::triangle);
 	auto donor=trace.intersect(ray(target,-sun,.001,limit),scene,alpha);
 	if (donor.type==intersection_type::none || (GI_HAS_ACTORS && actors.info.y && donor.instance_id==actors.info.x)) return {};
-	float3 normal;
-	uint index=giHitCell(donor.primitive_id,donor.geometry_id,geometry[donor.instance_id],faces,side,normal);
-	if (cells[index].albedo.w!=1 || dot(normal,sun)<=0) return {};
+	float3 materialNormal;
+	uint model = 0;
+	uint index=giHitCell(donor.primitive_id,donor.geometry_id,geometry[donor.instance_id],faces,side,materialNormal,&model);
+	float3 normal = model && dot(materialNormal,sun) < 0 ? -materialNormal : materialNormal;
+	if (!giSupportsLightVertex(cells[index]) || dot(normal,sun)<=0) return {};
 	float3 at=target-sun*donor.distance;
 	float3 block=float3(index%side,(index/side)%side,index/(side*side));
 	uint conductor=0;
-	float3 albedo=giTexturedMaterial(cells[index],normal,at-block,details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr);
+	float3 albedo=giTexturedMaterial(cells[index],materialNormal,at-block,details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr,model);
 	if ((GI_HAS_CONDUCTORS && p.conductor.x>0 && (conductor>>8)!=0) || !any(albedo>0)) return {};
 	trace.accept_any_intersection(true);
 	if (trace.intersect(ray(target,sun,.001,limit),scene,alpha).type!=intersection_type::none ||
@@ -1158,13 +1164,15 @@ kernel void gi_light_vertices(
 	trace.assume_geometry_type(geometry_type::triangle);
 	auto hit=trace.intersect(ray(source,d,.001,p.grid.w*1.75),scene,alpha);
 	if (hit.type==intersection_type::none || (GI_HAS_ACTORS && actors.info.y && hit.instance_id==actors.info.x)) return;
-	float3 normal; uint side=uint(p.grid.w);
-	uint cell=giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,side,normal);
+	float3 materialNormal;
+	uint side=uint(p.grid.w), model=0;
+	uint cell=giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,side,materialNormal,&model);
+	float3 normal = model && dot(d,materialNormal) > 0 ? -materialNormal : materialNormal;
 	float cosine=-dot(d,normal);
-	if (cells[cell].albedo.w!=1 || cosine<=0) return;
+	if (!giSupportsLightVertex(cells[cell]) || cosine<=0) return;
 	float3 at=source+d*hit.distance, block=float3(cell%side,cell/side%side,cell/(side*side));
 	uint conductor=0;
-	float3 albedo=giTexturedMaterial(cells[cell],normal,at-block,details,texels,GI_HAS_CONDUCTORS?&conductor:nullptr);
+	float3 albedo=giTexturedMaterial(cells[cell],materialNormal,at-block,details,texels,GI_HAS_CONDUCTORS?&conductor:nullptr,model);
 	if (!any(albedo>0) || (p.conductor.x>0 && (conductor>>8)!=0)) return;
 	float d2=hit.distance*hit.distance;
 	float pdf=sourcePdf*(area ? cosLight/GI_PI : 1./(4*GI_PI))*cosine/d2;
@@ -1389,8 +1397,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n,
 									   materialNormal, &model, hit.triangle_barycentric_coord, &plantUV);
 			normal = materialNormal;
-			solarDonor = GI_HAS_APERTURES && cells[cellIndex].albedo.w == 1;
-			diffuseLightDonor = lightConnection && cells[cellIndex].albedo.w==1;
+			solarDonor = GI_HAS_APERTURES && giSupportsLightVertex(cells[cellIndex]);
+			diffuseLightDonor = lightConnection && giSupportsLightVertex(cells[cellIndex]);
 			if (dot(normal, -direction) <= 0) {
 				if (cells[cellIndex].albedo.w == 3 || model)
 					normal = -normal;

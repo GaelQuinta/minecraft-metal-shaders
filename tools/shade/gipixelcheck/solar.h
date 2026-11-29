@@ -10,8 +10,8 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	p.sky=(simd_float4){1e-8,1e-8,1e-8,0};
 	p.settings=(simd_float4){1,1,1,0};
 	simd_double3 sun=__builtin_convertvector(p.lightDir.xyz,simd_double3);
-	for(int variant=0;variant<4;variant++) {
-		bool closed=variant==2, blocked=variant==3;
+	for(int variant=getenv("GI_MODEL_SOLAR_ONLY")?4:0;variant<6;variant++) {
+		bool closed=variant==2, blocked=variant==3, model=variant>=4;
 		w.redDensity=variant==1?2:0;
 		windowWorld(cells,n,0,!closed,w);
 		for(int y=14;y<n;y++)for(int x=0;x<n;x++) {
@@ -19,12 +19,19 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 		}
 		for(int x=6;x<=14;x++) {
 			for(int zz=7;zz<=11;zz++) { GiCell *c=cells+giIndex(x,11,zz,n);memset(c,0,sizeof(*c));c->albedo[3]=1; }
-			for(int y=6;y<=12;y++) { GiCell *c=cells+giIndex(x,y,17,n);c->albedo[0]=.8;c->albedo[1]=.06;c->albedo[2]=.01; }
+			for(int y=6;y<=12;y++) {
+				GiCell *c=cells+giIndex(x,y,17,n);
+				if (model) {
+					c->albedo[3]=2; c->sky[2]=-1; c->sky[3]=1;
+					cells[giIndex(x,y,18,n)].albedo[3]=1;
+				} else { c->albedo[0]=.8;c->albedo[1]=.06;c->albedo[2]=.01; }
+			}
 		}
 		if(blocked) for(int x=6;x<=14;x++)for(int y=6;y<=12;y++) {
 			GiCell *c=cells+giIndex(x,y,12,n);memset(c,0,sizeof(*c));c->albedo[3]=1;
 		}
-		publish(g,cells,gp);
+		if (model) publishCutoutDonor(g,cells,gp,0,variant==5);
+		else publish(g,cells,gp);
 		check(closed || g->current.portalCount>0,"sunlit room has a framed opening");
 		float *expected=calloc(s->w*s->h,sizeof(float));
 		double reference=0;int covered=0,withGuide=0,withSolar=0;
@@ -49,9 +56,9 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 				simd_double3 exit=donor+sun*((14-donor.y)/sun.y);
 				if(!throughWindow(donor,exit,w) || shelfBlocks(start,donor) || shelfBlocks(donor,exit))continue;
 				simd_double3 d=donor-start;double d2=simd_length_squared(d);
-				sum+=d.z*d.z/(M_PI*d2*d2);
+				sum+=(model?donorRed(donor):.8)*d.z*d.z/(M_PI*d2*d2);
 			}
-			double truth=sum*2*(dy1-dy0)/(segments*segments)*.8*.8*p.sun.x*(-sun.z)*exp2(-w.redDensity/sun.y);
+			double truth=sum*2*(dy1-dy0)/(segments*segments)*.8*p.sun.x*(-sun.z)*exp2(-w.redDensity/sun.y);
 			expected[x+y*s->w]=truth;reference+=truth;covered++;
 		}
 		reference/=covered;
@@ -59,7 +66,7 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 		double baseline=0,earlyBaseline=0;
 		for(int mode=(closed || blocked)?1:0;mode<5;mode++) {
 			p.sun.w=2+mode;
-			int frames=closed || blocked?4:128;
+			int frames=closed || blocked?4:model?512:128;
 			double mean=0,error=0,early=0,frameError=0;
 			for(int f=0;f<frames;f++) {
 				p.control=(simd_uint4){1,1,77u+f,f==0};
@@ -78,7 +85,14 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 			printf("SOLAR variant=%d sampling=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f frame_mse=%.10g\n",variant,mode,mean,reference,error,early,frameError/frames);
 			if(closed || blocked)check(mean<1e-6,"occlusion at either leg rejects all solar bounce");
 			else {
-				check(fabs(mean/reference-1)<(mode?.012:.095),"sunlit donor agrees with independent projected patch");
+				// The table is shared across receivers. The independent draws for this
+				// mean are whole frames, so estimate its uncertainty from frame means.
+				double limit = reference*(mode?.012:.095);
+				if (model) {
+					double variance = fmax(0,frameError/frames-pow(mean-reference,2));
+					limit = .0075*reference+4*sqrt(variance/(frames-1));
+				}
+				check(fabs(mean-reference)<limit,"sunlit donor agrees with independent projected patch");
 				if(!mode){baseline=error;earlyBaseline=early;}
 				else check(error<baseline*.1 && early<earlyBaseline*.9,"sample the lit patch without waiting for a chance hit");
 			}

@@ -57,7 +57,7 @@ static void finish(Enc *e) {
 }
 
 // Feed actual cached sections. The GPU only sees a complete, asynchronously published TLAS.
-static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
+static void publishModels(GiState *g, const GiCell *cells, const GiParams *params, const GiModelFace *models, int count) {
 	int n = params->info[0];
 	GiCell *section = malloc(4096 * sizeof(*section));
 	check(section != NULL, "fixture section allocation");
@@ -68,7 +68,7 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 					for (int dy = 0; dy < 16; dy++)
 						memcpy(section + giIndex(0, dy, dz, 16), cells + giIndex(x, y + dy, z + dz, n),
 						       16 * sizeof(*section));
-				check(mc_gi_chunk_put(g, x / 16, y / 16, z / 16, section, NULL, 0) > 0, "chunk upload");
+				check(mc_gi_chunk_put_models(g, x / 16, y / 16, z / 16, section, NULL, 0, models, count) > 0, "chunk upload");
 			}
 	free(section);
 	check(mc_gi_chunks_submit(g, params) == 1, "build streamed scene");
@@ -79,6 +79,10 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 			usleep(1000);
 	}
 	check(status == 1, "coherent scene publication");
+}
+
+static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
+	publishModels(g, cells, params, NULL, 0);
 }
 
 static NSString *fixtureShaders(NSString *dir) {

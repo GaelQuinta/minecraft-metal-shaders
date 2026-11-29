@@ -2,20 +2,26 @@
 // direct component is gray, so R-G isolates only the light-diffuse-diffuse path.
 static void pointBounceTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,
                             GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
-	enum { subdivisions=80, frames=120 };
+	enum { subdivisions=96, frames=120 };
 	int n=gp->info[0], w=s->w, h=s->h;
 	p.sun=p.sky=(simd_float4){0};
 	p.settings=(simd_float4){1,1,1,3};
-	for(int variant=0;variant<5;variant++) {
+	for(int variant=getenv("GI_MODEL_VERTICES_ONLY")?5:0;variant<7;variant++) {
 		memset(cells,0,n*n*n*sizeof(*cells));
 		bool closed=variant==3,glass=variant==2, bright=variant==4;
+		bool model=variant>=5;
 		int gap=variant==1?4:1;
 		double power=bright?7:2.4;
 		// The full backstop makes the small red patch visible only from the front.
 		for(int y=0;y<n;y++)for(int x=0;x<n;x++) {
 			cells[giIndex(x,y,6,n)].albedo[3]=1;
-			GiCell *wall=cells+giIndex(x,y,17,n); wall->albedo[3]=1;
-			if(x>=9 && x<12 && y>=8 && y<11)wall->albedo[0]=.8;
+			GiCell *wall=cells+giIndex(x,y,17,n);
+			cells[giIndex(x,y,model?18:17,n)].albedo[3]=1;
+			if(x>=9 && x<12 && y>=8 && y<11) {
+				if(model) {
+					wall->albedo[3]=2;wall->sky[2]=-1;wall->sky[3]=1;
+				} else wall->albedo[0]=.8;
+			}
 			if(closed) cells[giIndex(x,y,12,n)].albedo[3]=1;
 			if(glass) {
 				GiCell *medium=cells+giIndex(x,y,13,n);
@@ -25,7 +31,12 @@ static void pointBounceTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene
 		int lampZ=17-gap;
 		GiCell *lamp=cells+giIndex(10,9,lampZ,n);
 		lamp->emission[0]=lamp->emission[1]=lamp->emission[2]=power;
-		publish(g,cells,gp); check(g->current.lightCount==1,"one point emitter");
+		if (model) {
+			// A quarter-block inset and a cutout texel distinguish this surface from the cube face.
+			// Reverse its winding on the second trial to exercise the back of a two-sided model.
+			publishCutoutDonor(g,cells,gp,8192,variant==6);
+		} else publish(g,cells,gp);
+		check(g->current.lightCount==1,"one point emitter");
 		double *truth=calloc(w*h,sizeof(*truth)),*direct=calloc(w*h,sizeof(*direct));
 		double expected=0; int pixelsIn=0;
 		for(int y=h/3;y<2*h/3;y++)for(int x=w/4;x<3*w/4;x++) {
@@ -38,15 +49,16 @@ static void pointBounceTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene
 			direct[x+y*w]=closed?0:.8*power*dl.z/pow(d2,1.5)*(glass?exp2(-1.5*sqrt(d2)/dl.z):1.);
 			double sum=0;
 			if(!closed)for(int v=0;v<subdivisions;v++)for(int u=0;u<subdivisions;u++) {
-				simd_double3 donor={9+3.*(u+.5)/subdivisions,8+3.*(v+.5)/subdivisions,17.};
+				simd_double3 donor={9+3.*(u+.5)/subdivisions,8+3.*(v+.5)/subdivisions,model?17.25:17.};
 				simd_double3 a=donor-receiver,b=light-donor;
 				double a2=simd_length_squared(a), b2=simd_length_squared(b);
 				// Both normals face along the receiver-to-donor axis.
 				double factor=a.z*a.z/(M_PI*a2*a2);
 				if(glass) factor*=exp2(-1.5*sqrt(a2)/a.z);
-				sum+=factor*(-b.z/sqrt(b2))/fmax(b2,.25);
+				double reflectance=model?donorRed(donor):.8;
+				sum+=reflectance*factor*(-b.z/sqrt(b2))/fmax(b2,.25);
 			}
-			truth[x+y*w]=sum*9./(subdivisions*subdivisions)*.8*.8*power;
+			truth[x+y*w]=sum*9./(subdivisions*subdivisions)*.8*power;
 			expected+=truth[x+y*w];pixelsIn++;
 		}
 		expected/=pixelsIn;
