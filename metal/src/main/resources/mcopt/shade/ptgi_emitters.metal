@@ -233,7 +233,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
-	float2 choice=sample.active ? giLightPair(sample,1u) : float2(0);
+	float2 choice=sample.active ? giLightPair(sample,1u,count>1 && excludedPoint==~0u && localGroup.density==0) : float2(0);
 	if (alternateStratum) choice = fract(choice + .5);
 	float u=sample.active?choice.x:giRandom(rng);
 	uint lo=0;

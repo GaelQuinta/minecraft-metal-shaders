@@ -105,7 +105,7 @@ static float2 giScreenSample(uint2 xy, uint pixel, uint index) {
 // Emitter, face and position each use a separate stream. A fresh pseudorandom
 // rotation over time decouples these dimensions from the primary direction.
 struct GiSamplePixel { uint2 xy; uint index; bool active; };
-static float2 giLightPair(GiSamplePixel sample, uint stream) {
+static float2 giLightPair(GiSamplePixel sample, uint stream, bool paired = false) {
 	uint salt=giHash(stream*0x7f4a7c15u);
 	uint2 tile=sample.xy>>5u;
 	uint group=giHash(tile.x^giHash(tile.y)^salt);
@@ -116,6 +116,22 @@ static float2 giLightPair(GiSamplePixel sample, uint stream) {
 	uint subpixel=giHash(sample.xy.x^giHash(sample.xy.y)^salt);
 	phase|=uint2(subpixel,giHash(subpixel))>>8u;
 	uint time=giHash(sample.index^group);
-	phase+=uint2(giHash(time),giHash(time^0x7f6ec143u));
+	uint2 rotation=uint2(giHash(time),giHash(time^0x7f6ec143u));
+	if (stream==1u) {
+		// Stratify bin and member selection over 32 paths. Two proposals
+		// use the even Sobol sample and its (.5,.5) sibling. Independent
+		// digital shifts per epoch and jitter inside each stratum retain the
+		// continuous distribution while the per-pixel phase spreads neighbors.
+		uint index=(paired?2u*sample.index:sample.index)&63u;
+		uint gray=index^(index>>1u);
+		uint y=0;
+		const uint directions[6]={32u,48u,40u,60u,34u,51u};
+		for (uint bit=0;bit<6u;bit++)
+			if (gray&(1u<<bit)) y^=directions[bit];
+		uint epoch=giHash((sample.index>>5u)^group);
+		uint2 rank=uint2(reverse_bits(gray),y<<26u)^uint2(epoch,giHash(epoch));
+		rotation=(rank&0xfc000000u)|(rotation>>6u);
+	}
+	phase+=rotation;
 	return float2(phase>>8u)*(1./16777216.);
 }
