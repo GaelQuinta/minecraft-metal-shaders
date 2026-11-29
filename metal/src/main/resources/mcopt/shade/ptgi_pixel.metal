@@ -1052,12 +1052,13 @@ kernel void gi_solar_donors(
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
     device const GiActorArgs &actors [[buffer(21)]], device GiSolarSample *samples [[buffer(24)]], uint i [[thread_position_in_grid]]) {
-	uint side=uint(p.grid.w), key=portals[2u*(side*side*side/64u)+i/64u];
+	uint bits=clamp(uint(p.sun.w)-1u,3u,5u), sideLength=1u<<bits;
+	uint side=uint(p.grid.w), key=portals[2u*(side*side*side/64u)+(i>>(2u*bits))];
 	GiPortalGuide window=giDecodePortal(key);
 	if (p.lightDir[window.axis] * ((key & (1u<<23)) ? 1.0 : -1.0) <= 0) { samples[i] = {}; return; }
 	uint rng=giHash(i ^ giHash(p.control.z+1));
 	float2 jitter=float2(giRandom(rng),giRandom(rng));
-	float2 uv=(float2(i & 7u,(i >> 3u) & 7u)+jitter)/8.0;
+	float2 uv=(float2(i & (sideLength-1u),(i >> bits) & (sideLength-1u))+jitter)/float(sideLength);
 	GiGrid cells=giGrid(cellStorage);
 	if (GI_HAS_REMOTE) {
 		GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
@@ -1442,7 +1443,8 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
 				GiSolarSample donor;
 				if (p.sun.w > 3.5) {
-					donor=solarSamples[sunWindow.index*64u + min(uint(giRandom(rng)*64),63u)];
+					uint count=1u<<(2u*(uint(p.sun.w)-1u));
+					donor=solarSamples[sunWindow.index*count + min(uint(giRandom(rng)*count),count-1u)];
 				} else {
 					float2 uv=float2(giRandom(rng),giRandom(rng));
 					if (GI_HAS_REMOTE) {

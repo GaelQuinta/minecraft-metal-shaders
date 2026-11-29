@@ -749,10 +749,15 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	[c setBuffer:g->portals ?: g->cells offset:0 atIndex:15];
-	// Cache the incoming surface radiance along 64 stratified sun rays per aperture.
+	// Small scenes use finer strata to avoid visible early spatial correlation.
+	// The complete buffer stays below 16,384 samples for any supported portal count.
 	// A failed allocation or PSO keeps exactly the same per-receiver estimator.
 	if (guide && traceParams.sun.w > 3.5f && simd_any(p->sun.xyz > 0)) {
-		NSUInteger count = (NSUInteger)g->portalCount * 64;
+		unsigned maximumMode=g->portalCount<=8 ? 6 : g->portalCount<=32 ? 5 : 4;
+		unsigned mode=MIN(maximumMode,(unsigned)p->sun.w);
+		NSUInteger count=(NSUInteger)g->portalCount << (2u*(mode-1u));
+		traceParams.sun.w=mode;
+		[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
 		NSUInteger bytes = count * 2 * sizeof(simd_float4);
 		if (s->solarSamples.length < bytes) {
 			id<MTLBuffer> storage = [s->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];

@@ -57,23 +57,25 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 		reference/=covered;
 		printf("SOLAR visible_window=%d projected_sun=%d receivers=%d patchY %.6f .. %.6f\n",withGuide,withSolar,covered,dy0,dy1);
 		double baseline=0,earlyBaseline=0;
-		for(int mode=(closed || blocked)?1:0;mode<3;mode++) {
+		for(int mode=(closed || blocked)?1:0;mode<5;mode++) {
 			p.sun.w=2+mode;
 			int frames=closed || blocked?4:128;
-			double mean=0,error=0,early=0;
+			double mean=0,error=0,early=0,frameError=0;
 			for(int f=0;f<frames;f++) {
 				p.control=(simd_uint4){1,1,77u+f,f==0};
 				check(mc_gipixel_resolve(s,g,e,scene,depth,&p)>=2,"sun aperture trace and reconstruction");
 				float *raw=pixels(e,s->raw),*smooth=f<16?pixels(e,s->output):NULL;
+				double total=0;
 				for(int y=s->h/3;y<2*s->h/3;y++)for(int x=s->w/4;x<3*s->w/4;x++) {
 					int i=x+y*s->w;double r=raw[4*i];
-					mean+=r;error+=(r-expected[i])*(r-expected[i]);
+					total+=r;mean+=r;error+=(r-expected[i])*(r-expected[i]);
 					if(smooth)early+=pow(smooth[4*i]-expected[i],2);
 				}
+				frameError+=pow(total/covered-reference,2);
 				free(raw);free(smooth);
 			}
 			mean/=frames*covered;error/=frames*covered;early/=MIN(frames,16)*covered;
-			printf("SOLAR variant=%d sampling=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f\n",variant,mode,mean,reference,error,early);
+			printf("SOLAR variant=%d sampling=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f frame_mse=%.10g\n",variant,mode,mean,reference,error,early,frameError/frames);
 			if(closed || blocked)check(mean<1e-6,"occlusion at either leg rejects all solar bounce");
 			else {
 				check(fabs(mean/reference-1)<(mode?.012:.095),"sunlit donor agrees with independent projected patch");
