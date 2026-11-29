@@ -671,6 +671,10 @@ int main(int argc, char **argv) {
 			connectionTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
+		if (getenv("GI_MOVING_ONLY")) {
+			movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
 			return 0;

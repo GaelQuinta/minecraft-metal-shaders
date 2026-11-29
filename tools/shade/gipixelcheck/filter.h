@@ -154,8 +154,16 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	// Give both walls identical raw rays and identical movement reactivity. Only
 	// the left wall sees a source power drop. Its history must respond immediately;
 	// the neighboring unchanged light should retain its accumulated samples.
+	float previousJitter = 0;
 	for (int frame = 0; frame <= 40; frame++) {
+		// Alternate the projection by one trace pixel in total. A stationary
+		// receiver must reproject by that amount without triggering the motion cap.
+		float jitter = frame & 1 ? 1.f / w : -1.f / w;
+		params.projection.columns[2].w = -1;
+		params.projection.columns[2].x = -jitter;
+		params.projection.columns[2].y = 0;
 		for (int i = 0; i < count; i++) {
+			motion[2*i] = frame ? .5f * (previousJitter - jitter) * w : 0;
 			bool powerDrop = frame == 40 && i % w < w / 2;
 			albedo[4*i + 3] = powerDrop ? .5 : 1;
 			reactive[i] = frame == 40 ? 38 : 0;
@@ -165,7 +173,9 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		filterUpload(e, s->raw, rgba, 8);
 		filterUpload(e, s->diffuse, albedo, 8);
 		filterUpload(e, s->reactive, reactive, 1);
+		filterUpload(e, s->motion, motion, 4);
 		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "receiver-local source power");
+		previousJitter = jitter;
 	}
 	float *powerHistory = pixels(e, s->filter.color[s->filter.read]);
 	int fading = 4 * ((h / 2) * w + w / 4);
@@ -177,6 +187,18 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	printf("COMPUTE-POWER fading_history=%.2f steady_history=%.2f\n",
 	       powerHistory[fading + 3], powerHistory[steady + 3]);
 	free(powerHistory);
+
+	// Keep the projection fixed and give the same steady wall a genuine two-pixel
+	// displacement. The selected history length must now fall to the moving limit.
+	for (int i = 0; i < count; i++) motion[2*i] = 2;
+	filterUpload(e, s->motion, motion, 4);
+	check(giFilterEncode(s, mc_frame_cmd(e), &params, 0), "physical receiver motion");
+	float *movingHistory = pixels(e, s->filter.color[s->filter.read]);
+	// The existing movement reactivity (38/255) also shortens the 32-sample limit.
+	check(movingHistory[steady + 3] <= 32 && movingHistory[steady + 3] > 25,
+	      "real motion shortens history while raster jitter alone does not");
+	printf("COMPUTE-MOTION moving_history=%.2f\n", movingHistory[steady + 3]);
+	free(movingHistory);
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }

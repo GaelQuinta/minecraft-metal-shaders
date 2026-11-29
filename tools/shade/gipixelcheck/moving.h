@@ -80,6 +80,26 @@ static void movingLightsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 			      "grid and one-ray weighted selection preserve point-light energy");
 		}
 	}
+	// Isolate the high-word green lamp. A source may move without changing its
+	// output. MetalFX and the compute fallback consume different diffuse alpha.
+	movingMask(frame, 0, 2);
+	p.settings.z = 2;
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 3, "trace a steady moving source with compute");
+	check(readMean(enc, s->diffuse, 3, 0) == 1., "steady moving light preserves power confidence");
+	frame->powerChange[33] = 1;
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 3, "trace fading high-word source with compute");
+	double confidence = readMean(enc, s->diffuse, 3, 0);
+	check(confidence < .95, "compute receives an influence-weighted power change at the receiver");
+	p.settings.z = 1;
+	int automatic = mc_gipixel_resolve(s, g, enc, scene, depth, &p);
+	double autoAlpha = readMean(enc, s->diffuse, 3, 0);
+	check(automatic == (s->denoiser ? 2 : 3), "automatic selects the available denoiser");
+	check(fabs(autoAlpha - (s->denoiser ? 1. : confidence)) < 1e-4,
+	      "automatic supplies the guide expected by the active backend");
+	printf("SOURCE-POWER high_word_id=33 compute_confidence=%.5f automatic_method=%d automatic_alpha=%.5f\n",
+	       confidence, automatic, autoAlpha);
+	frame->powerChange[33] = 0;
+	p.settings.z = 0;
 	// Place a blue emitter behind two live red/green lamps. A shutter between the
 	// two groups can hide a bright candidate without disturbing the other lights.
 	movingMask(frame,1,2);
