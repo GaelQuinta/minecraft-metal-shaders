@@ -17,7 +17,7 @@ typedef struct {
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
 enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5, GI_RAY_CONDUCTORS = 1u << 6, GI_RAY_MIRROR_POINTS = 1u << 8 };
-typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL } GiRayKernel;
+typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
 	GiRayPipeline ray;
@@ -38,7 +38,7 @@ typedef struct {
 	id<MTLLibrary> rayLibrary;
 	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
-	id<MTLBuffer> emptyActors;
+	id<MTLBuffer> emptyActors, solarSamples;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace;
@@ -189,7 +189,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
 	}
-	NSString *name = kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
+	NSString *name = kernel == GI_SOLAR_KERNEL ? @"gi_solar_donors" : kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
 	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
@@ -228,6 +228,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->farTrace release];
 	[s->actorCutout release];
 	[s->emptyActors release];
+	[s->solarSamples release];
 	giActorsFree(s->actors);
 	[s->vs release];
 	[s->fs release];
@@ -658,6 +659,32 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	[c setBuffer:g->portals ?: g->cells offset:0 atIndex:15];
+	// Cache the incoming surface radiance along 64 stratified sun rays per aperture.
+	// A failed allocation or PSO keeps exactly the same per-receiver estimator.
+	if (guide && traceParams.sun.w > 3.5f && simd_any(p->sun.xyz > 0)) {
+		NSUInteger count = (NSUInteger)g->portalCount * 64;
+		NSUInteger bytes = count * 2 * sizeof(simd_float4);
+		if (s->solarSamples.length < bytes) {
+			id<MTLBuffer> storage = [s->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+			if (storage) {
+				storage.label = @"GI sunlit donor positions and radiance";
+				[s->solarSamples release];
+				s->solarSamples = storage;
+			}
+		}
+		GiRayPipeline *solar = s->solarSamples.length >= bytes ? giRayVariant(s,GI_SOLAR_KERNEL,flags | (connected ? GI_RAY_DISTANT : 0)) : NULL;
+		if (solar && giRayBind(c,cb,solar,g->texels,actors->arguments)) {
+			[c setBuffer:s->solarSamples offset:0 atIndex:24];
+			[c dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+			[c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+			[c setComputePipelineState:diffuse->pipeline];
+			[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
+		} else {
+			traceParams.sun.w = 3;
+			[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
+		}
+	}
+	[c setBuffer:s->solarSamples ?: g->cells offset:0 atIndex:24];
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->specular,
 	                        s->roughness, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];

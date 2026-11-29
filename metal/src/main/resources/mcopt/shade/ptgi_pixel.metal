@@ -160,31 +160,32 @@ constant float GI_VISIBLE_POWER = 1.0;
 struct GiPortalGuide {
 	float3 center;
 	float2 span;
-	uint axis;
+	uint axis, index;
 	float mix;
 };
+static GiPortalGuide giDecodePortal(uint key) {
+	GiPortalGuide guide = {};
+	uint axis = (key >> 21) & 3u, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	guide.axis = axis;
+	guide.span = float2((key >> 24) & 3u, (key >> 26) & 3u) + 1;
+	guide.center = float3(key & 127u, (key >> 7) & 127u, (key >> 14) & 127u);
+	guide.center[axis] += bool(key & (1u << 23));
+	guide.center[u] += .5 * guide.span.x;
+	guide.center[v] += .5 * guide.span.y;
+	return guide;
+}
 static GiPortalGuide giPortalGuide(float3 p, float3 normal, int3 air, uint side, GiGrid cells,
                                    device const uint *portals, bool solar = false) {
-	GiPortalGuide guide = {};
-	uint key = portals[giIndex(uint3(air) >> 2, side >> 2) + (solar ? side*side*side/64u : 0)];
-	if (!key)
-		return guide;
+	uint tiles = side*side*side/64u;
+	uint entry = portals[giIndex(uint3(air) >> 2, side >> 2) + (solar ? tiles : 0u)];
+	if (!entry) return {};
 	float sky = cells[giIndex(uint3(air), side)].sky.x;
-	if ((!solar && sky <= 0) || sky >= .999)
-		return guide;
-	uint axis = (key >> 21) & 3u, u = (axis + 1) % 3, v = (axis + 2) % 3;
-	float sign = (key & (1u << 23)) ? 1.0 : -1.0;
-	float2 span = float2((key >> 24) & 3u, (key >> 26) & 3u) + 1;
-	float3 center = float3(key & 127u, (key >> 7) & 127u, (key >> 14) & 127u);
-	center[axis] += sign > 0;
-	center[u] += .5 * span.x;
-	center[v] += .5 * span.y;
-	float3 delta = center - p;
-	if (delta[axis] * sign < .25)
-		return guide;
-	guide.center = center;
-	guide.axis = axis;
-	guide.span = span;
+	if ((!solar && sky <= 0) || sky >= .999) return {};
+	uint key = solar ? portals[2u*tiles+entry-1u] : entry;
+	GiPortalGuide guide = giDecodePortal(key);
+	float3 delta = guide.center - p;
+	if (delta[guide.axis] * ((key & (1u << 23)) ? 1.0 : -1.0) < .25) return {};
+	guide.index = solar ? entry-1u : 0;
 	guide.mix = dot(delta,normal) > 0 ? .5 : 0;
 	return guide;
 }
@@ -908,45 +909,85 @@ static float giSolarPatchPdf(GiPortalGuide window, float3 hit, float3 normal, fl
 	if (t <= .001 || abs(at[u]) > .5*window.span.x || abs(at[v]) > .5*window.span.y || sourceCos <= 0 || viewCos <= 0) return 0;
 	return sourceCos*distance*distance / (window.span.x*window.span.y*abs(sun[axis])*viewCos);
 }
+// Uniform strata are shared across receivers, with fresh jitter every world frame.
+// The donor ray and its sun visibility depend only on the opening and the scene.
+struct GiSolarSample {
+	float4 atFace, incoming;
+};
 template <typename Exterior>
-static float3 giSolarPatch(float3 receiver, float3 receiverNormal, GiPortalGuide window, GiPortalGuide continuation,
-                           GiAcceleration scene, device const ushort *faces, GiGrid cells, thread const GiLightSampler &sampler,
-                           constant GiPixelParams &p, device const GiGeometry *geometry, thread uint &rng,
-                           constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha, Exterior outer) {
+static GiSolarSample giSolarDonor(GiPortalGuide window, float2 uv, GiAcceleration scene, device const ushort *faces,
+                                  GiGrid cells, device const GiDetail *details, device const uint *texels,
+                                  device const GiActorArgs &actors, constant GiPixelParams &p,
+                                  device const GiGeometry *geometry, constant GiAbsorbers &absorbers,
+                                  intersection_function_table<triangle_data, instancing> alpha, Exterior outer) {
 	uint axis=window.axis, side=uint(p.grid.w);
 	float3 sun=p.lightDir.xyz, target=window.center;
-	target[(axis+1)%3] += (giRandom(rng)-.5)*window.span.x;
-	target[(axis+2)%3] += (giRandom(rng)-.5)*window.span.y;
+	target[(axis+1)%3] += (uv.x-.5)*window.span.x;
+	target[(axis+2)%3] += (uv.y-.5)*window.span.y;
 	float limit=giPathLength(outer,p.grid.w);
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	auto donor=trace.intersect(ray(target,-sun,.001,limit),scene,alpha);
-	if (donor.type==intersection_type::none || (GI_HAS_ACTORS && sampler.actors->info.y && donor.instance_id==sampler.actors->info.x)) return 0;
+	if (donor.type==intersection_type::none || (GI_HAS_ACTORS && actors.info.y && donor.instance_id==actors.info.x)) return {};
 	float3 normal;
 	uint index=giHitCell(donor.primitive_id,donor.geometry_id,geometry[donor.instance_id],faces,side,normal);
-	if (cells[index].albedo.w!=1 || dot(normal,sun)<=0) return 0;
-	float3 at=target-sun*donor.distance, delta=at-receiver;
-	float distance=length(delta);
-	if (distance<.01) return 0;
-	float3 direction=delta/distance;
-	float cosine=dot(direction,receiverNormal);
-	float pdf=giSolarPatchPdf(window,at,normal,direction,distance,sun);
-	if (cosine<=0 || pdf<=0) return 0;
+	if (cells[index].albedo.w!=1 || dot(normal,sun)<=0) return {};
+	float3 at=target-sun*donor.distance;
 	float3 block=float3(index%side,(index/side)%side,index/(side*side));
 	uint conductor=0;
-	float3 albedo=giTexturedMaterial(cells[index],normal,at-block,sampler.details,sampler.texels,GI_HAS_CONDUCTORS ? &conductor : nullptr);
-	if (GI_HAS_CONDUCTORS && p.conductor.x>0 && (conductor>>8)!=0) return 0;
-	if (!any(albedo>0)) return 0;
+	float3 albedo=giTexturedMaterial(cells[index],normal,at-block,details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr);
+	if ((GI_HAS_CONDUCTORS && p.conductor.x>0 && (conductor>>8)!=0) || !any(albedo>0)) return {};
 	trace.accept_any_intersection(true);
-	if (trace.intersect(ray(receiver,direction,.001,distance-.003),scene,alpha).type!=intersection_type::none ||
-	    trace.intersect(ray(target,sun,.001,limit),scene,alpha).type!=intersection_type::none ||
-	    giOuterHit(outer,target,sun,side,limit).distance>0) return 0;
+	if (trace.intersect(ray(target,sun,.001,limit),scene,alpha).type!=intersection_type::none ||
+	    giOuterHit(outer,target,sun,side,limit).distance>0) return {};
 	float3 donorOrigin=at+normal*.002;
 	float exterior=giExteriorVisibility(donorOrigin,sun,cells,side);
+	float3 transmission=giTransmission(donorOrigin,sun,limit,cells,side,absorbers);
+	uint faceAxis=abs(normal.x)>.5 ? 0 : abs(normal.y)>.5 ? 1 : 2;
+	uint face=2*faceAxis+uint(normal[faceAxis]>0);
+	return {float4(at,face+1u),float4(albedo*p.sun.rgb*transmission*(exterior*dot(normal,sun)),0)};
+}
+static float3 giConnectSolar(GiSolarSample sample, float3 receiver, float3 receiverNormal, GiPortalGuide window,
+                             GiPortalGuide continuation, GiAcceleration scene, GiGrid cells, constant GiPixelParams &p,
+                             constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha) {
+	if (sample.atFace.w==0) return 0;
+	float3 delta=sample.atFace.xyz-receiver;
+	float distance=length(delta);
+	if (distance<.01) return 0;
+	float3 direction=delta/distance, normal=giFaceNormal(uint(sample.atFace.w)-1u);
+	float cosine=dot(direction,receiverNormal);
+	float pdf=giSolarPatchPdf(window,sample.atFace.xyz,normal,direction,distance,p.lightDir.xyz);
+	if (cosine<=0 || pdf<=0) return 0;
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	trace.accept_any_intersection(true);
+	if (trace.intersect(ray(receiver,direction,.001,distance-.003),scene,alpha).type!=intersection_type::none) return 0;
 	float weight=giMis(pdf,giContinuationPdf(receiver,receiverNormal,direction,continuation));
-	float3 transmission=giTransmission(receiver,direction,distance,cells,side,absorbers) *
-	                    giTransmission(donorOrigin,sun,limit,cells,side,absorbers);
-	return albedo*p.sun.rgb*transmission*(exterior*dot(normal,sun)*cosine*weight/(GI_PI*pdf));
+	return sample.incoming.xyz*giTransmission(receiver,direction,distance,cells,uint(p.grid.w),absorbers)*(cosine*weight/(GI_PI*pdf));
+}
+kernel void gi_solar_donors(
+    GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
+    device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
+    device const GiGeometry *geometry [[buffer(8)]], intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
+    device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
+    constant GiAbsorbers &absorbers [[buffer(14)]], device const uint *portals [[buffer(15)]],
+    primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
+    device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
+    constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
+    device const GiActorArgs &actors [[buffer(21)]], device GiSolarSample *samples [[buffer(24)]], uint i [[thread_position_in_grid]]) {
+	uint side=uint(p.grid.w), key=portals[2u*(side*side*side/64u)+i/64u];
+	GiPortalGuide window=giDecodePortal(key);
+	if (p.lightDir[window.axis] * ((key & (1u<<23)) ? 1.0 : -1.0) <= 0) { samples[i] = {}; return; }
+	uint rng=giHash(i ^ giHash(p.control.z+1));
+	float2 jitter=float2(giRandom(rng),giRandom(rng));
+	float2 uv=(float2(i & 7u,(i >> 3u) & 7u)+jitter)/8.0;
+	GiGrid cells=giGrid(cellStorage);
+	if (GI_HAS_REMOTE) {
+		GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
+		samples[i]=giSolarDonor(window,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,outer);
+	} else {
+		samples[i]=giSolarDonor(window,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,GiLocalScene{});
+	}
 }
 template <typename Exterior>
 static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direction, GiAcceleration scene, device const ushort *faces,
@@ -1100,7 +1141,8 @@ kernel void gi_pixel_trace(
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
     device const uint *mirrorLights [[buffer(23)]],
-    device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
+    device const GiActorArgs &actors [[buffer(21)]], device const GiSolarSample *solarSamples [[buffer(24)]],
+    texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
@@ -1185,12 +1227,19 @@ kernel void gi_pixel_trace(
 				}
 			}
 			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
-				if (GI_HAS_REMOTE) {
-					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
-					light += giSolarPatch(origin,n,sunWindow,aperture,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
+				GiSolarSample donor;
+				if (p.sun.w > 3.5) {
+					donor=solarSamples[sunWindow.index*64u + min(uint(giRandom(rng)*64),63u)];
 				} else {
-					light += giSolarPatch(origin,n,sunWindow,aperture,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,GiLocalScene{})*p.settings.x;
+					float2 uv=float2(giRandom(rng),giRandom(rng));
+					if (GI_HAS_REMOTE) {
+						GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
+						donor=giSolarDonor(sunWindow,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,outer);
+					} else {
+						donor=giSolarDonor(sunWindow,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,GiLocalScene{});
+					}
 				}
+				light += giConnectSolar(donor,origin,n,sunWindow,aperture,scene,cells,p,absorbers,alpha)*p.settings.x;
 			}
 			if (GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;

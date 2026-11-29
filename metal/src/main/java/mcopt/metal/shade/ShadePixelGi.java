@@ -154,9 +154,10 @@ public final class ShadePixelGi {
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
 			boolean windowSun = portals && daylight && Live.b("mcopt.shade.ptgi.windowSun", true);
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
+			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
-				| (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
+				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
@@ -190,7 +191,7 @@ public final class ShadePixelGi {
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f);
-			p.putFloat(300, portals && daylight ? (windowSun ? 3 : 2) : 0);
+			p.putFloat(300, portals && daylight ? (sharedSun ? 4 : windowSun ? 3 : 2) : 0);
 			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, filter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

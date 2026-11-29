@@ -57,8 +57,8 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 		reference/=covered;
 		printf("SOLAR visible_window=%d projected_sun=%d receivers=%d patchY %.6f .. %.6f\n",withGuide,withSolar,covered,dy0,dy1);
 		double baseline=0,earlyBaseline=0;
-		for(int mode=0;mode<((closed || blocked)?1:2);mode++) {
-			p.sun.w=mode || closed || blocked?3:2;
+		for(int mode=(closed || blocked)?1:0;mode<3;mode++) {
+			p.sun.w=2+mode;
 			int frames=closed || blocked?4:128;
 			double mean=0,error=0,early=0;
 			for(int f=0;f<frames;f++) {
@@ -73,7 +73,7 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 				free(raw);free(smooth);
 			}
 			mean/=frames*covered;error/=frames*covered;early/=MIN(frames,16)*covered;
-			printf("SOLAR variant=%d guided=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f\n",variant,p.sun.w>2.5,mean,reference,error,early);
+			printf("SOLAR variant=%d sampling=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f\n",variant,mode,mean,reference,error,early);
 			if(closed || blocked)check(mean<1e-6,"occlusion at either leg rejects all solar bounce");
 			else {
 				check(fabs(mean/reference-1)<(mode?.012:.095),"sunlit donor agrees with independent projected patch");

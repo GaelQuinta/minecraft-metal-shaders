@@ -87,7 +87,7 @@ static bool giApertureReachable(GiGrid grid, int n, simd_float3 mouth, simd_floa
 	return false;
 }
 static void giAssignAperture(uint32_t *table, float *scores, int n, GiGrid grid, simd_int3 p, int axis, int sign,
-                             int w, int h) {
+                             int w, int h, uint32_t id) {
 	int side = n / 4, u = (axis + 1) % 3, v = (axis + 2) % 3;
 	simd_float3 center = __builtin_convertvector(p, simd_float3);
 	center[axis] += sign > 0;
@@ -98,6 +98,7 @@ static void giAssignAperture(uint32_t *table, float *scores, int n, GiGrid grid,
 	// Bits 0..20 hold a 7-bit XYZ corner, followed by axis, orientation, width-1 and height-1.
 	uint32_t key = (uint32_t)p.x | ((uint32_t)p.y << 7) | ((uint32_t)p.z << 14) | ((uint32_t)axis << 21) |
 	               ((uint32_t)(sign > 0) << 23) | ((uint32_t)(w - 1) << 24) | ((uint32_t)(h - 1) << 26) | (1u << 31);
+	table[2 * side * side * side + id] = key;
 	simd_int3 lo = simd_clamp(__builtin_convertvector((center - GI_PORTAL_RADIUS) / 4.f, simd_int3), 0, side - 1);
 	simd_int3 hi = simd_clamp(__builtin_convertvector((center + GI_PORTAL_RADIUS) / 4.f, simd_int3), 0, side - 1);
 	for (int z = lo.z; z <= hi.z; z++)
@@ -117,7 +118,7 @@ static void giAssignAperture(uint32_t *table, float *scores, int n, GiGrid grid,
 				// A receiver behind a shelf can see the sunlit floor without
 				// seeing the window itself. Keep an independent suggestion for it.
 				int solar = tile + side*side*side;
-				if (score > scores[solar]) { scores[solar] = score; table[solar] = key; }
+				if (score > scores[solar]) { scores[solar] = score; table[solar] = id + 1; }
 				if (score > scores[tile] && giApertureReachable(grid, n, mouth, (simd_float3){x, y, z} * 4 + 2)) {
 					scores[tile] = score;
 					table[tile] = key;
@@ -178,7 +179,7 @@ static uint32_t *giFindPortals(const GiParams *params, GiGrid grid, GiChunk **se
 	if (!found)
 		return NULL;
 	float *scores = calloc(2*tileCount, sizeof(*scores));
-	uint32_t *table = calloc(2*tileCount, sizeof(*table));
+	uint32_t *table = calloc(2*tileCount + found, sizeof(*table));
 	if (!scores || !table) {
 		free(scores);
 		free(table);
@@ -186,7 +187,7 @@ static uint32_t *giFindPortals(const GiParams *params, GiGrid grid, GiChunk **se
 	}
 	for (uint32_t i = 0; i < found; i++) {
 		GiAperture a = openings[i];
-		giAssignAperture(table, scores, n, grid, a.corner, a.axis, a.sign, a.width, a.height);
+		giAssignAperture(table, scores, n, grid, a.corner, a.axis, a.sign, a.width, a.height, i);
 	}
 	free(scores);
 	*portalCount = found;
@@ -199,7 +200,7 @@ static void giBuildPortals(id<MTLDevice> d, GiScene *scene, GiGrid grid, GiChunk
 	if (!table)
 		return;
 	scene->portals = [d newBufferWithBytes:table
-	                                length:2 * (n * n * n / 64) * sizeof(*table)
+	                                length:(2 * (n * n * n / 64) + count) * sizeof(*table)
 	                               options:MTLResourceStorageModeShared];
 	if (scene->portals)
 		scene->portalCount = count;
