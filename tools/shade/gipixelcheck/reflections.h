@@ -19,8 +19,8 @@ static void mirrorTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	_Float16 mirror[4] = {1,1,1,0}, environment[4] = {.25,.25,.25,0}, base[4] = {.25,.25,.25,.75};
 	uint16_t encoding = 0x6800 + (4u << 8) + 255; // +Z mirror with full local coverage
 	memcpy(mirror+3,&encoding,2);
-	fill(enc,s->material,mirror,8);
 	for (int mode=0;mode<3;mode++) {
+		fill(enc,s->material,mirror,8);
 		for (int y=0;y<n;y++) for (int x=0;x<n;x++) {
 			if (mode==1 && x<10) cells[giIndex(x,y,18,n)].albedo[3] = 1;
 			if (mode==2) {
