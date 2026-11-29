@@ -27,15 +27,44 @@ static NSString *fgSource =
 	"#include <metal_stdlib>\n"
 	 "using namespace metal;\n"
 	 "struct Reproject { float4x4 prevFromCurrent; float2 size; float2 live; };\n"
-	 "kernel void fg_motion(texture2d<float,access::read> src [[texture(0)]], texture2d<float,access::write> depth "
-	 "[[texture(1)]],\n"
-	 "    texture2d<half,access::write> motion [[texture(2)]], constant Reproject &r [[buffer(0)]], uint2 id "
-	 "[[thread_position_in_grid]]) {\n"
-	 "  if(any(id>=uint2(r.size))) return; float2 uv=(float2(id)+0.5)/r.size;\n"
-	 "  float d=src.read(min(uint2(uv*r.live),uint2(r.live)-1u)).r;\n"
-	 "  float4 p=r.prevFromCurrent*float4(uv*2.0-1.0,d,1.0);\n"
-	 "  float2 mv=(p.w>0.0 && d<0.43) ? p.xy/p.w*0.5+0.5-uv : float2(0);\n"
-	 "  depth.write(float4(d),id); motion.write(half4(half2(mv),0,0),id);\n"
+	 "struct ObjectMotion { float4x4 inverse, previous; uint4 info; float4 bounds[96]; };\n"
+	 "static float2 fgVelocity(float4 previous, float2 uv, float d) {\n"
+	 "    return previous.w>0 && d<.43 ? previous.xy/previous.w*.5+.5-uv : float2(0);\n"
+	 "}\n"
+	 "kernel void fg_motion(texture2d<float,access::read> src [[texture(0)]], texture2d<float,access::write> depth [[texture(1)]],\n"
+	 "                      texture2d<half,access::write> motion [[texture(2)]], constant Reproject &r [[buffer(0)]],\n"
+	 "                      uint2 id [[thread_position_in_grid]]) {\n"
+	 "    if(any(id>=uint2(r.size))) return;\n"
+	 "    float2 uv=(float2(id)+.5)/r.size;\n"
+	 "    float d=src.read(min(uint2(uv*r.live),uint2(r.live)-1)).r;\n"
+	 "    float4 previous=r.prevFromCurrent*float4(uv*2-1,d,1);\n"
+	 "    depth.write(float4(d),id); motion.write(half4(half2(fgVelocity(previous,uv,d)),0,0),id);\n"
+	 "}\n"
+	 "kernel void fg_motion_objects(texture2d<float,access::read> src [[texture(0)]], texture2d<float,access::write> depth [[texture(1)]],\n"
+	 "                              texture2d<half,access::write> motion [[texture(2)]], texture2d<half,access::read> material [[texture(3)]],\n"
+	 "                              texture2d<float,access::read> rasterDepth [[texture(4)]], constant Reproject &r [[buffer(0)]],\n"
+	 "                              constant ObjectMotion &objects [[buffer(1)]], uint2 id [[thread_position_in_grid]]) {\n"
+	 "    if(any(id>=uint2(r.size))) return;\n"
+	 "    float2 uv=(float2(id)+.5)/r.size;\n"
+	 "    uint2 sample=min(uint2(uv*r.live),uint2(r.live)-1);\n"
+	 "    float d=src.read(sample).r;\n"
+	 "    float4 clip=float4(uv*2-1,d,1), previous=r.prevFromCurrent*clip;\n"
+	 "    // The raster material's negative half range exclusively identifies actual entity fragments.\n"
+	 "    uint tag=as_type<ushort>(material.read(sample).a);\n"
+	 "    if (tag>=0x8400u && tag<=0xc3ffu && d>0 && abs(rasterDepth.read(sample).r-d)<1e-7) {\n"
+	 "        float4 h=objects.inverse*clip;\n"
+	 "        float3 pos=h.xyz/h.w;\n"
+	 "        float3 translate=0; bool matched=false;\n"
+	 "        for(uint i=0; i<min(32u,objects.info.x); i++) {\n"
+	 "            if (all(pos>=objects.bounds[3*i].xyz) && all(pos<=objects.bounds[3*i+1].xyz)) {\n"
+	 "                float3 delta=objects.bounds[3*i+2].xyz;\n"
+	 "                if (matched && any(abs(delta-translate)>1e-5)) { translate=0; break; }\n"
+	 "                translate=delta; matched=true;\n"
+	 "            }\n"
+	 "        }\n"
+	 "        previous-=h.w*(objects.previous*float4(translate,0));\n"
+	 "    }\n"
+	 "    depth.write(float4(d),id); motion.write(half4(half2(fgVelocity(previous,uv,d)),0,0),id);\n"
 	 "}\n"
 	 // The level image, and (shaders off) the camera-locked hand: after the game's hand pass the main depth holds only
 	 // the hand's depth, where the level's motion and depth are replaced (it moves with the camera).
@@ -96,7 +125,7 @@ typedef struct {
 	os_unfair_lock lock;
 	pthread_mutex_t scheduleMutex;
 	pthread_cond_t scheduleCond;
-	id<MTLComputePipelineState> motionPipeline, capture;
+	id<MTLComputePipelineState> motionPipeline, objectMotionPipeline, capture;
 	id<MTLRenderPipelineState> composite, plain, copy, hdrGui;
 	MTLPixelFormat displayFormat;
 	id<MTLSamplerState> sampler;
@@ -141,6 +170,7 @@ static void releaseFg(Fg *fg) {
 	for (int i = 0; i < FG_RING; i++)
 		[fg->images[i] release];
 	[fg->motionPipeline release];
+	[fg->objectMotionPipeline release];
 	[fg->capture release];
 	[fg->composite release];
 	[fg->plain release];
@@ -262,6 +292,7 @@ Fg *mcf_new(Ctx *ctx, char *err, int cap) {
 		pthread_cond_init(&fg->scheduleCond, NULL);
 		pthread_mutex_init(&fg->scheduleMutex, NULL);
 		fg->motionPipeline = compute(d, lib, @"fg_motion", &e);
+		fg->objectMotionPipeline = compute(d, lib, @"fg_motion_objects", NULL);
 		fg->capture = compute(d, lib, @"fg_capture", &e);
 		fg->displayFormat = mc_xdr_on() ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
 		fg->composite = render(d, lib, @"fg_vs", @"fg_composite", fg->displayFormat, &e);
@@ -341,7 +372,13 @@ int mcf_resize(Ctx *ctx, Fg *fg, int w, int h, int format, char *err, int cap) {
 	return 0;
 }
 
-void mcf_motion(Enc *enc, Fg *fg, id<MTLTexture> source, const float *matrix, int width, int height) {
+typedef struct {
+	simd_float4x4 inverse, previous;
+	simd_uint4 info;
+	simd_float4 bounds[96];
+} FgObjectMotion;
+void mcf_motion_objects(Enc *enc, Fg *fg, id<MTLTexture> source, const float *matrix, int width, int height,
+						id<MTLTexture> material, id<MTLTexture> rasterDepth, const FgObjectMotion *objects) {
 	struct {
 		simd_float4x4 matrix;
 		simd_float2 size, live;
@@ -350,14 +387,24 @@ void mcf_motion(Enc *enc, Fg *fg, id<MTLTexture> source, const float *matrix, in
 	p.size = simd_make_float2(fg->width, fg->height);
 	p.live = simd_make_float2(MAX(1, MIN(width, (int)source.width)), MAX(1, MIN(height, (int)source.height)));
 	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
-	c.label = @"MetalFX camera motion";
-	[c setComputePipelineState:fg->motionPipeline];
+	bool active=objects && objects->info.x && objects->info.x<=32 && material && rasterDepth && fg->objectMotionPipeline &&
+				material.width>=p.live.x && material.height>=p.live.y && rasterDepth.width>=p.live.x && rasterDepth.height>=p.live.y;
+	c.label = active ? @"MetalFX camera and object motion" : @"MetalFX camera motion";
+	[c setComputePipelineState:active ? fg->objectMotionPipeline : fg->motionPipeline];
+	if (active) {
+		[c setTexture:material atIndex:3];
+		[c setTexture:rasterDepth atIndex:4];
+		[c setBytes:objects length:sizeof(*objects) atIndex:1];
+	}
 	[c setTexture:source atIndex:0];
 	[c setTexture:fg->depth atIndex:1];
 	[c setTexture:fg->motion atIndex:2];
 	[c setBytes:&p length:sizeof(p) atIndex:0];
 	[c dispatchThreads:MTLSizeMake(fg->width, fg->height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	[c endEncoding];
+}
+void mcf_motion(Enc *enc, Fg *fg, id<MTLTexture> source, const float *matrix, int width, int height) {
+	mcf_motion_objects(enc,fg,source,matrix,width,height,nil,nil,NULL);
 }
 void mcf_capture(Enc *enc, Fg *fg, id<MTLTexture> color, id<MTLTexture> hand) {
 	fg->current ^= 1;

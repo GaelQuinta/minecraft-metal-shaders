@@ -81,6 +81,50 @@ static void put(id<MTLTexture> tex, int w, int h, float time) {
 
 #if FG_HAS_METALFX
 API_AVAILABLE(macos(26.0))
+static void checkObjectMotion(Enc *enc, Fg *fg, Ctx *ctx, id<MTLTexture> depth, int w, int h) {
+	int liveW=w/2,liveH=h/2;
+	id<MTLTexture> guide=shared(ctx->device,MTLPixelFormatRGBA16Float,w,h);
+	id<MTLTexture> raster=shared(ctx->device,MTLPixelFormatR32Float,w,h);
+	uint16_t *tags=calloc(w*h*4,sizeof(*tags));
+	float *z=calloc(w*h,sizeof(*z)),*recorded=calloc(w*h,sizeof(*recorded));
+	for (int y=0; y<liveH; y++) for (int x=0; x<liveW; x++) {
+		int i=x+w*y;
+		z[i]=.03f;
+		recorded[i]=(y<liveH/4) ? .08f : z[i];
+		tags[4*i+3]=(x%5==0) ? 0x1000u : 0x8400u;
+	}
+	MTLRegion region=MTLRegionMake2D(0,0,w,h);
+	[guide replaceRegion:region mipmapLevel:0 withBytes:tags bytesPerRow:w*8];
+	[raster replaceRegion:region mipmapLevel:0 withBytes:recorded bytesPerRow:w*4];
+	[depth replaceRegion:region mipmapLevel:0 withBytes:z bytesPerRow:w*4];
+	free(tags);free(z);free(recorded);
+	FgObjectMotion objects={.inverse=matrix_identity_float4x4,.previous=matrix_identity_float4x4,.info={2,1,0,0}};
+	objects.bounds[0]=(simd_float4){-1,-1,0,0};objects.bounds[1]=(simd_float4){.2,1,1,0};
+	objects.bounds[2]=(simd_float4){.2,0,0,0};
+	objects.bounds[3]=(simd_float4){-.2,-1,0,0};objects.bounds[4]=(simd_float4){1,1,1,0};
+	objects.bounds[5]=(simd_float4){-.1,0,0,0};
+	simd_float4x4 camera=matrix_identity_float4x4;
+	camera.columns[3].x=.04;
+	mcf_motion_objects(enc,fg,depth,(float*)&camera,liveW,liveH,guide,raster,&objects);
+	id<MTLBuffer> read=[ctx->device newBufferWithLength:w*h*4 options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> copy=[mc_frame_cmd(enc) blitCommandEncoder];
+	[copy copyFromTexture:fg->motion sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+			   sourceSize:MTLSizeMake(w,h,1) toBuffer:read destinationOffset:0 destinationBytesPerRow:w*4 destinationBytesPerImage:w*h*4];
+	[copy endEncoding];finish(enc);
+	double error=0;int objectPixels=0,staticPixels=0;
+	for (int y=0; y<h; y++) for(int x=0; x<w; x++) {
+		float px=2*(x+.5f)/w-1;
+		bool valid=(x/2)%5 && y/2>=liveH/4;
+		float dx=valid && px<-.2 ? .2 : valid && px>.2 ? -.1 : 0;
+		if(dx) objectPixels++;else staticPixels++;
+		float observed=((_Float16*)read.contents)[2*(x+w*y)];
+		error=fmax(error,fabs(observed-(.04-dx)*.5));
+	}
+	printf("OBJECT-MOTION actor=%d camera=%d max_normalized_error=%.8f\n",objectPixels,staticPixels,error);
+	require(error<.0001,"opposing objects, overlapping bounds, depth occlusion, terrain and DRS use the appropriate motion");
+	[read release];[guide release];[raster release];
+}
+API_AVAILABLE(macos(26.0))
 static void checkMode(Ctx *ctx) {
 	const int w = 384, h = 240;
 	char err[512] = {0};
@@ -173,6 +217,7 @@ static void checkMode(Ctx *ctx) {
 			require(((float *)result.contents)[x + y * w] == depthPattern[x / 2 + (y / 2) * w],
 					"dynamic-resolution depth rectangle");
 	free(depthPattern);
+	checkObjectMotion(&enc,fg,ctx,depth,w,h);
 
 	[result release];
 	[source release];

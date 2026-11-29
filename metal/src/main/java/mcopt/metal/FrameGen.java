@@ -146,7 +146,19 @@ public final class FrameGen {
 			long m = st.nmalloc(16, 64);
 			reproject.getToAddress(m);
 			int w = taa == null ? main.width : taa.width(0), h = taa == null ? main.height : taa.height(0);
-			N.MOTION.invokeExact(encoder.enc, fg, depth.handle, m, w, h);
+			long guides = 0, rasterDepth = 0, objects = 0;
+			if (taa != null && previousCamera != null && previousWorld == world && taa.movers() > 0) {
+				guides = mcopt.metal.shade.ShadePixelGi.motionMaterial();
+				if (guides != 0) {
+					rasterDepth = mcopt.metal.shade.ShadePixelGi.motionDepth();
+					int movers = Math.min(32, taa.movers());
+					objects = st.ncalloc(16, 144 + 48*32, 1);
+					inverse.getToAddress(objects);
+					previousView.getToAddress(objects + 64);
+					taa.writeEntityMotion(objects + 128, movers);
+				}
+			}
+			N.MOTION.invokeExact(encoder.enc, fg, depth.handle, m, w, h, guides, rasterDepth, objects);
 		} catch (Throwable t) {
 			throw failure(t);
 		}
@@ -440,7 +452,7 @@ public final class FrameGen {
 		static final MethodHandle RESIZE =
 			fn("mcf_resize", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
 		static final MethodHandle MOTION =
-			fn("mcf_motion", null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+			fn("mcf_motion_objects", null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 		static final MethodHandle CAPTURE = fn("mcf_capture", null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 		static final MethodHandle PAIR =
 			fn("mcf_pair", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT,
