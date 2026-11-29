@@ -13,6 +13,35 @@ static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p) 
 	float4 h = p.invViewProj * float4(pixel / p.screen.xy * 2 - 1, depth, 1);
 	return h.xyz / max(abs(h.w), 1e-8) * sign(h.w);
 }
+// Neighboring full-resolution pixels reuse the same reduced-resolution samples.
+// Keep the original six half floats bit-for-bit and precompute a signed plane
+// coordinate only for axis-aligned terrain. Plants and actors keep raster depth.
+constant bool giPackedTapsSwitch [[function_constant(12)]];
+constant bool giPackedTaps = is_function_constant_defined(giPackedTapsSwitch) ? giPackedTapsSwitch : false;
+constant uint giInvalidTap = 0xffffffffu;
+kernel void gi_prepare_compose(constant GiPixelParams &p [[buffer(0)]],
+                               texture2d<half, access::read> filtered [[texture(0)]],
+                               texture2d<half, access::read> raw [[texture(1)]],
+                               texture2d<half, access::read> albedo [[texture(2)]],
+                               texture2d<half, access::read> normals [[texture(3)]],
+                               texture2d<float, access::read> depth [[texture(4)]],
+                               texture2d<uint, access::write> taps [[texture(5)]],
+                               uint2 uv [[thread_position_in_grid]]) {
+	if (any(uv >= uint2(p.screen.zw))) return;
+	if (raw.read(uv).a < .5h) {
+		taps.write(uint4(0, 0, 0, giInvalidTap), uv);
+		return;
+	}
+	half4 normal = normals.read(uv);
+	float geometry = depth.read(uv).x;
+	if (normal.w == 0 || normal.w == 2) {
+		float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
+		geometry = dot(giUnproject(src, geometry, p), float3(normal.xyz));
+	}
+	uint3 radiance = uint3(as_type<ushort3>(filtered.read(uv).rgb));
+	uint3 diffuse = uint3(as_type<ushort3>(albedo.read(uv).rgb));
+	taps.write(uint4((radiance << 16) | diffuse, as_type<uint>(geometry)), uv);
+}
 // Self-emission is a full-resolution material property, independent of normal
 // shading, AO, bounce strength, light sampling, and neural reconstruction. The
 // raster guide carries the unlit/lit albedo ratio; material retains RGB fog and
@@ -57,7 +86,8 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
                                  depth2d<float, access::read> depth [[texture(6)]],
                                  texture2d<half, access::read> guideNormal [[texture(7)]],
                                  texture2d<float, access::read> guideDepth [[texture(8)]],
-                                 texture2d<half, access::read> guideAlbedo [[texture(9)]]) {
+                                 texture2d<half, access::read> guideAlbedo [[texture(9)]],
+                                 texture2d<uint, access::read> prepared [[texture(10), function_constant(giPackedTaps)]]) {
 	GiGrid cells = giGrid(cellStorage);
 	uint2 xy = uint2(in.position.xy);
 	float3 color = baseColor.rgb;
@@ -90,6 +120,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
+		float receiverPlane = dot(position, guide.normal);
 		// Thin rails and grates can fall between all four primary taps. Search
 		// the next ring only after the ordinary bilinear footprint fails.
 		constexpr int2 ring[] = {int2(-1,-1), int2(0,-1), int2(1,-1), int2(2,-1),
@@ -102,9 +133,15 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			if (any(c < 0) || any(c >= int2(p.screen.zw)))
 				continue;
 			uint2 uv = uint2(c);
-			float4 sample = float4(raw.read(uv));
-			if (sample.a < .5)
-				continue;
+			uint4 tap;
+			half4 sample;
+			if (giPackedTaps) {
+				tap = prepared.read(uv);
+				if (tap.w == giInvalidTap) continue;
+			} else {
+				sample = raw.read(uv);
+				if (sample.a < .5h) continue;
+			}
 			half4 normalSample = guideNormal.read(uv);
 			if (normalSample.w != (guide.plant	  ? 3.h
 								   : guide.far	  ? 2.h
@@ -113,9 +150,16 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				dot(float3(normalSample.xyz), guide.normal) < .95)
 				continue;
 			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
-			float3 neighbor = giUnproject(src, guideDepth.read(uv).x, p);
-			if (abs(dot(neighbor - position, guide.normal)) > .04)
-				continue;
+			float3 neighbor;
+			if (giPackedTaps && !guide.entity && !guide.plant) {
+				if (abs(receiverPlane - as_type<float>(tap.w)) > .04) continue;
+				// Only the outer ring needs the 3D position for its bridge test.
+				if (i >= 4) neighbor = giUnproject(src, guideDepth.read(uv).x, p);
+			} else {
+				float zSample = giPackedTaps ? as_type<float>(tap.w) : guideDepth.read(uv).x;
+				neighbor = giUnproject(src, zSample, p);
+				if (abs(dot(neighbor - position, guide.normal)) > .04) continue;
+			}
 			float weight;
 			if (i < 4) {
 				weight = ((i & 1) ? f.x : 1 - f.x) * ((i & 2) ? f.y : 1 - f.y);
@@ -138,8 +182,14 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				float2 delta = float2(c) - q;
 				weight = 1.0 / (1.0 + dot(delta, delta));
 			}
-			float3 albedo = float3(guideAlbedo.read(uv).rgb);
-			float3 value = p.settings.y == 3 ? sample.rgb : float3(filtered.read(uv).rgb);
+			float3 albedo, value;
+			if (giPackedTaps) {
+				albedo = float3(as_type<half3>(ushort3(tap.xyz)));
+				value = float3(as_type<half3>(ushort3(tap.xyz >> 16)));
+			} else {
+				albedo = float3(guideAlbedo.read(uv).rgb);
+				value = float3(p.settings.y == 3 ? sample.rgb : filtered.read(uv).rgb);
+			}
 			irradiance += max(value, 0.0) / max(albedo, .01) * weight;
 			total += weight;
 		}

@@ -10,6 +10,30 @@ static void giWriteTestTexel(Enc *e, id<MTLTexture> image, int x, int y, const v
 	[upload release];
 }
 
+// Compare both implementations against identical raw and neural guides on the
+// same frame. Diagnostic lighting overwrites every pixel, including uncovered sky.
+static void checkPreparedUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
+                                  id<MTLTexture> depth, GiPixelParams p) {
+	if (s->w == s->renderW && s->h == s->renderH) return;
+	id<MTLComputePipelineState> prepare = s->prepareCompose;
+	check(prepare && giCompositePipeline(s,scene.pixelFormat,false,true), "prepared upsampling available");
+	id<MTLRenderPipelineState> direct = giCompositePipeline(s,scene.pixelFormat,false,false);
+	p.screen.z = s->w;
+	p.screen.w = s->h;
+	for (int mode = 1; mode <= 3; mode += 2) {
+		p.settings.y = mode;
+		s->prepareCompose = nil;
+		giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,direct,s->output,&g->current,false);
+		float *reference = pixels(e,scene);
+		s->prepareCompose = prepare;
+		giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,direct,s->output,&g->current,false);
+		float *packed = pixels(e,scene);
+		check(!memcmp(reference,packed,scene.width*scene.height*4*sizeof(float)),
+		      "identical full-resolution color from packed and direct reconstruction");
+		free(reference);
+		free(packed);
+	}
+}
 // A thin surface falls between the conventional taps. Its only valid sample is
 // in the next ring across a block boundary. Isolate each geometric rejection.
 static void checkThinUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,
@@ -43,7 +67,7 @@ static void checkThinUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> sce
 		float sampleDepth=kind==3?z+.01f:z;
 		giWriteTestTexel(e,s->normal,u,v,normal,8);
 		giWriteTestTexel(e,s->depth,u,v,&sampleDepth,4);
-		giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,s->composites[@(scene.pixelFormat<<1)],
+		giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,giCompositePipeline(s,scene.pixelFormat,false,false),
 		               s->output,&g->current,false);
 		float *frame=pixels(e,scene);
 		bool covered=frame[4*(x+w*y)+1]>.4f;
@@ -67,7 +91,7 @@ static void checkThinUpsample(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> sce
         _Float16 leafNormal[4]={0,0,1,test==3?0:3};
         giWriteTestTexel(e,s->normal,u,v,leafNormal,8);
         giWriteTestTexel(e,s->depth,u,v,&z,4);
-        giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,s->composites[@(scene.pixelFormat<<1)],s->output,&g->current,false);
+        giPixelCompose(s,mc_frame_cmd(e),&p,scene,depth,testGpu,giCompositePipeline(s,scene.pixelFormat,false,false),s->output,&g->current,false);
         float *frame=pixels(e,scene);bool covered=frame[4*(x+w*y)+1]>.4f;free(frame);
         check(covered==(test==0),"reconstruct only continuous foliage with the same receiver class");
     }

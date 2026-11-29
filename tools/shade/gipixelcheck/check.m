@@ -623,6 +623,7 @@ int main(int argc, char **argv) {
 		if (getenv("GI_UPSAMPLE_ONLY")) {
 			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=2,"create composition pipeline");
 			finish(&enc);
+			checkPreparedUpsample(s,g,&enc,scene,depth,p);
 			checkThinUpsample(s,g,&enc,scene,depth,p);
 			return 0;
 		}
@@ -737,6 +738,7 @@ int main(int argc, char **argv) {
 		}
 		if (timings)
 			return 0;
+		if (neural) checkPreparedUpsample(s,g,&enc,scene,depth,p);
 		float *noisy = pixels(&enc, s->raw), *filtered = pixels(&enc, neural ? s->output : s->raw);
 		double red = readMean(&enc, neural ? s->output : s->raw, 0, 1),
 		       green = readMean(&enc, neural ? s->output : s->raw, 1, 1);

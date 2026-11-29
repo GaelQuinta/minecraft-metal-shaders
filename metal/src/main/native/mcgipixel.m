@@ -72,6 +72,9 @@ typedef struct {
 	id<MTLTexture> environment;
 	bool environmentReady, connectedLast;
 	NSMutableDictionary *composites;
+	id<MTLComputePipelineState> prepareCompose;
+	id<MTLTexture> composeTaps;
+	bool composeTapsTried;
 	id<MTLTexture> material, rasterDepth, replaced, waterLight;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
@@ -160,6 +163,9 @@ static bool giMirrorHistory(GiPixel *s, uint32_t divisor) {
 static void giPixelReleaseImages(GiPixel *s) {
 	giMirrorReleaseHistory(s);
 	giFilterReleaseImages(&s->filter);
+	[s->composeTaps release];
+	s->composeTaps = nil;
+	s->composeTapsTried = false;
 	[s->raw release];
 	s->raw = nil;
 	[s->diffuse release];
@@ -318,6 +324,7 @@ void mc_gipixel_free(GiPixel *s) {
 	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
 	[s->waterLight release];
 	[s->composites release];
+	[s->prepareCompose release];
 	[s->device release];
 	free(s);
 }
@@ -344,6 +351,8 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->filter.spatialFunction = [lib newFunctionWithName:@"gi_filter_spatial"];
         s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
+		id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
+		if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:&e];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
 		if (environment) s->environmentPipeline = [device newComputePipelineStateWithFunction:environment error:&e];
 		if (s->environmentPipeline)
@@ -1071,9 +1080,59 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 	s->hasLighting = 1;
 	return result;
 }
+static id<MTLRenderPipelineState> giCompositePipeline(GiPixel *s, MTLPixelFormat format, bool wet, bool packed) {
+	NSNumber *key = @((format << 2) | (packed << 1) | wet);
+	id cached = s->composites[key];
+	if (cached) return cached == NSNull.null ? nil : cached;
+	NSError *error = nil;
+	id<MTLFunction> fragment = wet ? s->wetFs : s->fs;
+	if (packed) {
+		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
+		[constants setConstantValue:&packed type:MTLDataTypeBool atIndex:12];
+		fragment = [[s->rayLibrary newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&error] autorelease];
+	}
+	id<MTLRenderPipelineState> pipeline = nil;
+	if (fragment) {
+		MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+		pd.vertexFunction = s->vs;
+		pd.fragmentFunction = fragment;
+		pd.colorAttachments[0].pixelFormat = format;
+		if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
+		pipeline = [[s->device newRenderPipelineStateWithDescriptor:pd error:&error] autorelease];
+	}
+	if (!pipeline) fprintf(stderr, "[mcopt] GI compose: %s\n", error.localizedDescription.UTF8String);
+	s->composites[key] = (id)pipeline ?: NSNull.null;
+	return pipeline;
+}
+static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p,
+                                                   id<MTLTexture> result, MTLPixelFormat format, bool wet) {
+	// A 1:1 ray grid has no spatial reuse. Keep the direct gather there and
+	// whenever the optional pipeline or scratch texture is unavailable.
+	if (!s->prepareCompose || (s->w == s->renderW && s->h == s->renderH)) return nil;
+	id<MTLRenderPipelineState> compose = giCompositePipeline(s, format, wet, true);
+	if (!compose) return nil;
+	if (!s->composeTapsTried) {
+		s->composeTapsTried = true;
+		s->composeTaps = giPixelTexture(s, MTLPixelFormatRGBA32Uint, s->w, s->h,
+		                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI composition samples");
+	}
+	if (!s->composeTaps) return nil;
+	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	if (!c) return nil;
+	c.label = @"GI prepare composition samples";
+	[c setComputePipelineState:s->prepareCompose];
+	[c setBytes:p length:sizeof(*p) atIndex:0];
+	id<MTLTexture> textures[] = {p->settings.y == 3 ? s->raw : result, s->raw, s->diffuse, s->normal, s->depth, s->composeTaps};
+	[c setTextures:textures withRange:NSMakeRange(0, 6)];
+	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+	return compose;
+}
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
                            id<MTLTexture> result, GiScene *near, bool wet) {
+	id<MTLRenderPipelineState> packed = giPrepareCompose(s, cb, p, result, scene.pixelFormat, wet);
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = scene;
 	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
@@ -1086,7 +1145,7 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
 	r.label = @"GI composite or diagnostic";
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
-	[r setRenderPipelineState:compose];
+	[r setRenderPipelineState:packed ?: compose];
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
@@ -1097,6 +1156,7 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,
 	                        depth,  s->normal, s->depth,    s->diffuse};
 	[r setFragmentTextures:ins withRange:NSMakeRange(1, 9)];
+	if (packed) [r setFragmentTexture:s->composeTaps atIndex:10];
 	[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[r endEncoding];
 }
@@ -1116,23 +1176,8 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 			                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"GI transported water-bed light");
 			wet = s->waterLight != nil;
 		}
-		NSNumber *key = @((scene.pixelFormat << 1) | wet);
-		id<MTLRenderPipelineState> compose = s->composites[key];
-		if (!compose) {
-			NSError *e = nil;
-			MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
-			pd.vertexFunction = s->vs;
-			pd.fragmentFunction = wet ? s->wetFs : s->fs;
-			if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
-			pd.colorAttachments[0].pixelFormat = scene.pixelFormat;
-			compose = [s->device newRenderPipelineStateWithDescriptor:pd error:&e];
-			if (!compose) {
-				fprintf(stderr, "[mcopt] GI compose: %s\n", e.localizedDescription.UTF8String);
-				return 0;
-			}
-			s->composites[key] = compose;
-			[compose release];
-		}
+		id<MTLRenderPipelineState> compose = giCompositePipeline(s, scene.pixelFormat, wet, false);
+		if (!compose) return 0;
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		GiScene *g = &gi->current, view;
 		s->windQuads = s->windSections = s->windPairs = 0;
