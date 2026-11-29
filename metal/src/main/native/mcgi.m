@@ -165,6 +165,10 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 }
 
 #include "mcgilightbins.h"
+// Rebuilding the section store during a resource-pack reload can preserve the
+// pixel renderer. Published identities remain unique across both scene owners.
+static atomic_uint_fast64_t giPublicationSerial;
+
 GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	if (!ctx->device.supportsRaytracing || ![ctx->device supportsFamily:MTLGPUFamilyApple9]) {
 		snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
@@ -223,7 +227,8 @@ int mc_gi_poll_publish(GiState *s, int accept) {
 		s->job = nil;
 		return 2;
 	}
-	s->pending.serial = ++s->serial;
+	s->serial = atomic_fetch_add_explicit(&giPublicationSerial, 1, memory_order_relaxed) + 1;
+	s->pending.serial = s->serial;
 	giSceneRelease(&s->current);
 	s->current = s->pending;
 	memset(&s->pending, 0, sizeof(s->pending));

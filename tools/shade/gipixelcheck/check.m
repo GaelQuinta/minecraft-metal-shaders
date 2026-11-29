@@ -510,6 +510,19 @@ int main(int argc, char **argv) {
 				}
 		GiParams gp = {.dir = {0, 1, 0, 0}, .sun = {4, 4, 4, 0}, .sky = {.2, .25, .4, 0}, .info = {32, 0, 0, 0}};
 		publish(g, cells, &gp);
+		if (!getenv("GI_TIMING_ONLY") || getenv("GI_RECREATE_ONLY")) {
+			// Resource reload replaces the scene owner while the lighting pipeline survives.
+			GiState *reloaded = mc_gi_new(&ctx,err,sizeof(err));
+			check(reloaded != NULL, "create replacement scene store");
+			publish(reloaded,cells,&gp);
+			check(reloaded->current.serial > g->current.serial, "a fresh scene cannot reuse the old cache revision");
+			printf("RECREATE first=%llu replacement=%llu\n",g->current.serial,reloaded->current.serial);
+			mc_gi_free(reloaded);
+			if (getenv("GI_RECREATE_ONLY")) {
+				free(cells); mc_gipixel_free(s); mc_gi_free(g); [ctx.queue release]; [ctx.device release];
+				return 0;
+			}
+		}
 		testGpu = [ctx.device newBufferWithLength:512 options:MTLResourceStorageModeShared];
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
