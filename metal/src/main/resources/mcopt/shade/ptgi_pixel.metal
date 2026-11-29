@@ -1340,7 +1340,9 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
         if (hit.type == intersection_type::none) break;
         float3 materialNormal;
         uint model = 0;
-        uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal, &model);
+        float2 plantUV = 1e10;
+        uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal,
+                              &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
         normal = materialNormal;
         if (dot(normal, -direction) <= 0) {
             if (cells[cell].albedo.w != 3 && !model) break;
@@ -1348,7 +1350,9 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
         }
         float3 point = surface + direction * hit.distance;
         float3 block = float3(cell % side, cell / side % side, cell / (side * side));
-        float3 albedo = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, nullptr, model);
+        float3 albedo = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, nullptr, model, plantUV);
+        if (model && cells[cell].faces[0].w < 0 && giRandom(rng) < .5)
+            normal = -normal;
         steps[i].weight = giTransmission(surface, direction, hit.distance, cells, side, absorbers) * albedo;
         if (!any(steps[i].weight > 0)) break;
         surface = point + normal * .002;
