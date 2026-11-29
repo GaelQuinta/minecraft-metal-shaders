@@ -130,6 +130,46 @@ kernel void gi_filter_temporal(
 	moments.write(half4(half(log2(1 + 256*second)), half(sigma), 0, 0), xy);
 	surface.write(uint4(giFilterSurface(n, z), as_type<uint>(dot(n.xyz, position)), 0, 0), xy);
 }
+// Terrain and model surfaces have different geometric tests. Specialize the traversal
+// so a block face can reject its neighbor from the packed guide before fetching color.
+template <bool Terrain>
+static float3 giFilterGather(
+    uint2 xy, uint2 size, uint step, uint2 packed, float4 n, float3 pos, float sigma, float4 center,
+    constant GiPixelParams &p, texture2d<half, access::read> input, texture2d<uint, access::read> guides,
+    texture2d<half, access::read> moments, texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
+	float logCenter = giFilterLogLight(center.rgb);
+	float3 radiance = center.rgb;
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		if (!(x || y)) continue;
+		int2 tap = int2(xy) + int2(x,y) * int(step);
+		if (any(tap < 0) || any(tap >= int2(size))) continue;
+		uint2 uv = uint2(tap);
+		float4 other = 0;
+		float plane;
+		if (Terrain) {
+			uint2 g = guides.read(uv).xy;
+			// The temporal pass sets this bit together with a valid color. Each spatial pass preserves validity.
+			if (!(g.x & 0x8000u) || (g.x >> 16) != (packed.x >> 16)) continue;
+			plane = abs(as_type<float>(g.y) - as_type<float>(packed.y));
+		} else {
+			other = float4(input.read(uv));
+			if (other.a < .5) continue;
+			float4 normal = float4(normals.read(uv));
+			if (normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - pos;
+			plane = max(abs(dot(delta, n.xyz)), abs(dot(delta, normal.xyz)));
+		}
+		if (plane >= .06) continue;
+		if (Terrain) other = float4(input.read(uv));
+		float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
+		// Use the same conductance in both directions. A dark pixel with no
+		// observed bright paths must still receive energy from its bright neighbor.
+		float otherSigma = step == 1 ? float(moments.read(uv).y) : other.a - 1;
+		w *= exp2(-abs(giFilterLogLight(other.rgb) - logCenter) / max(sigma,otherSigma));
+		radiance += (other.rgb - center.rgb) * (w / 16);
+	}
+	return radiance;
+}
 kernel void gi_filter_spatial(
     constant GiPixelParams &p [[buffer(0)]], constant uint &step [[buffer(1)]],
     texture2d<half, access::read> input [[texture(0)]], texture2d<uint, access::read> guides [[texture(1)]],
@@ -154,34 +194,9 @@ kernel void gi_filter_spatial(
 		pos = giFilterPosition(xy, depths.read(xy).x, p);
 	}
 	float sigma = step == 1 ? float(moments.read(xy).y) : center.a - 1;
-	float logCenter = giFilterLogLight(center.rgb);
-	float3 radiance = center.rgb;
-	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-		if (!(x || y)) continue;
-		int2 tap = int2(xy) + int2(x,y) * int(step);
-		if (any(tap < 0) || any(tap >= int2(size))) continue;
-		uint2 uv = uint2(tap);
-		float4 other = float4(input.read(uv));
-		if (other.a < .5) continue;
-		float plane;
-		if (terrain) {
-			uint2 g = guides.read(uv).xy;
-			if ((g.x >> 16) != (packed.x >> 16)) continue;
-			plane = abs(as_type<float>(g.y) - as_type<float>(packed.y));
-		} else {
-			float4 normal = float4(normals.read(uv));
-			if (normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
-			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - pos;
-			plane = max(abs(dot(delta, n.xyz)), abs(dot(delta, normal.xyz)));
-		}
-		if (plane >= .06) continue;
-		float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
-		// Use the same conductance in both directions. A dark pixel with no
-		// observed bright paths must still receive energy from its bright neighbor.
-		float otherSigma = step == 1 ? float(moments.read(uv).y) : other.a - 1;
-		w *= exp2(-abs(giFilterLogLight(other.rgb) - logCenter) / max(sigma,otherSigma));
-		radiance += (other.rgb - center.rgb) * (w / 16);
-	}
+	float3 radiance = terrain
+	    ? giFilterGather<true>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths)
+	    : giFilterGather<false>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths);
 	if (step == 4) radiance *= float3(albedo.read(xy).rgb);
 	result.write(half4(half3(clamp(radiance, 0., 60000.)), step == 4 ? 1 : half(1 + sigma)), xy);
 }
