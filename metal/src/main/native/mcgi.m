@@ -194,22 +194,53 @@ GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	s->prepareQueue = dispatch_queue_create("mcopt.gi.scene-prepare", DISPATCH_QUEUE_SERIAL);
 	return s;
 }
-// Compare immutable CPU snapshots only at publication, never against a half-finished scan.
-static GiChanges giSceneChanges(const GiScene *old, const GiScene *next) {
+static void giDirtyBounds(GiChanges *changes, simd_float3 low, simd_float3 high) {
+	changes->minimum.xyz = simd_min(changes->minimum.xyz,low);
+	changes->maximum.xyz = simd_max(changes->maximum.xyz,high);
+	changes->minimum.w = 1;
+}
+
+static void giCompareCells(GiGrid before, GiGrid after, int n, int first, int count, GiChanges *changes) {
+	for (int i=first; i<first+count; i++) {
+		if (!memcmp(giGridCell(before,i),giGridCell(after,i),sizeof(GiCell))) continue;
+		simd_float3 cell = {i%n,(i/n)%n,i/(n*n)};
+		giDirtyBounds(changes,cell,cell+1);
+	}
+}
+
+// Revisions belong to immutable section snapshots. An edit normally changes
+// one or two of the 216 sections in a 96-block scene.
+static GiChanges giSceneChanges(const GiScene *old, const GiScene *next,
+                                const GiSectionRevisions *oldSections, const GiSectionRevisions *newSections) {
 	GiChanges changes = {0};
 	int n = next->params.info[0];
 	if (!old->cells || old->params.info[0] != n ||
 	    memcmp(old->params.worldOrigin, next->params.worldOrigin, sizeof(old->params.worldOrigin)))
 		return changes;
-	GiGrid a = giGrid(old->cells.contents), b = giGrid(next->cells.contents);
+	GiGrid before = giGrid(old->cells.contents), after = giGrid(next->cells.contents);
 	changes.minimum = (simd_float4){n, n, n, 0};
-	for (int i = 0; i < n * n * n; i++)
-		if (memcmp(giGridCell(a, i), giGridCell(b, i), sizeof(GiCell))) {
-			simd_float3 cell = {i % n, (i / n) % n, i / (n * n)};
-			changes.minimum.xyz = simd_min(changes.minimum.xyz, cell);
-			changes.maximum.xyz = simd_max(changes.maximum.xyz, cell + 1);
-			changes.minimum.w = 1;
+	int side=n/16, total=side*side*side, dirtyCount=0;
+	simd_int3 dirty[6*6*6];
+	for (int section=0; section<total; section++) {
+		if (oldSections->cells[section] == newSections->cells[section]) continue;
+		simd_int3 origin = 16 * (simd_int3){section%side,(section/side)%side,section/(side*side)};
+		if (oldSections->boxes[section] != newSections->boxes[section]) {
+			// The shape can change even when all voxel material records match.
+			simd_float3 lo=__builtin_convertvector(origin,simd_float3);
+			giDirtyBounds(&changes,lo,lo+16);
+		} else {
+			dirty[dirtyCount++]=origin;
 		}
+	}
+	// Bulk changes favor a single contiguous sweep over strided section rows.
+	if (dirtyCount*4 >= total) {
+		giCompareCells(before,after,n,0,n*n*n,&changes);
+	} else for (int i=0; i<dirtyCount; i++) {
+		simd_int3 origin=dirty[i];
+		for (int z=origin.z; z<origin.z+16; z++)
+			for (int y=origin.y; y<origin.y+16; y++)
+				giCompareCells(before,after,n,origin.x+n*(y+n*z),16,&changes);
+	}
 	return changes;
 }
 // 0 busy, 1 published, 2 idle/discarded, -1 failed. Never blocks the render thread.
@@ -241,6 +272,7 @@ int mc_gi_poll_publish(GiState *s, int accept) {
 	s->pending.serial = s->serial;
 	giSceneRelease(&s->current);
 	s->current = s->pending;
+	s->currentSections = s->pendingSections;
 	memset(&s->pending, 0, sizeof(s->pending));
 	[s->job release];
 	s->job = nil;
@@ -321,6 +353,7 @@ typedef struct GiChunk {
 	bool hasConductor;
 	GiMirrorRect *mirrorRects; // 17 integer planes per signed face orientation in this section
 	struct GiChunk *next;
+	uint64_t revision, boxRevision;
 } GiChunk;
 #include "mcgiportals.h"
 static void giChunkFree(GiChunk *c) {
@@ -477,8 +510,8 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 	if (s->failed || boxCount < 0 || boxCount > 4096 * 16 || modelCount < 0 || modelCount > 65536)
 		return 0;
 	GiChunk *old = giChunkFind(s, x, y, z);
-	if (old && old->boxCount == boxCount && giSameSection(&old->cells, cells) &&
-	    (!boxCount || !memcmp(old->boxes, boxes, boxCount * sizeof(*boxes)))) {
+	bool sameBoxes = old && old->boxCount == boxCount && (!boxCount || !memcmp(old->boxes,boxes,boxCount*sizeof(*boxes)));
+	if (sameBoxes && giSameSection(&old->cells, cells)) {
 		s->chunkReuses++;
 		return 2;
 	}
@@ -744,10 +777,11 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		GiChunk **link = &s->chunks;
 		while (*link && *link != old)
 			link = &(*link)->next;
+		c->revision = ++s->chunkBuilds;
+		c->boxRevision = sameBoxes ? old->boxRevision : boxCount ? c->revision : 0;
 		c->next = old ? old->next : NULL;
 		*link = c;
 		giChunkFree(old);
-		s->chunkBuilds++;
 		return 1;
 	}
 }
@@ -764,6 +798,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		size_t faceCount = 0, modelWords = 0, materialCount = 0;
 		NSMutableArray *leaves = [NSMutableArray array], *wind = nil;
 		for (int i = 0; i < count; i++) {
+			s->pendingSections.cells[i] = selected[i]->revision;
+			s->pendingSections.boxes[i] = selected[i]->boxRevision;
 			materialCount += selected[i]->cells.count;
 			if (selected[i]->scene) {
 				if (selected[i]->wind && !wind) {
@@ -973,6 +1009,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	work->conductorMaterialsReady = s->conductorMaterialsReady;
 	work->materialRevision = s->materialRevision;
 	GiParams copy = *params;
+	GiSectionRevisions previousSections = s->currentSections;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
 	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
@@ -984,7 +1021,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 		  if (!giChunksAssemble(work, &copy, selected, count))
 			  work->failed = 1;
 		  else
-			  work->pending.changes = giSceneChanges(&previous, &work->pending);
+			  work->pending.changes = giSceneChanges(&previous, &work->pending, &previousSections, &work->pendingSections);
 		  work->bytes += oldBytes;
 		  work->prepareMs = (CFAbsoluteTimeGetCurrent() - start) * 1000;
 		  [previous.cells release];
@@ -1003,6 +1040,7 @@ static void giChunksCollect(GiState *s) {
 	GiState *work = s->prepared;
 	s->prepared = NULL;
 	s->pending = work->pending;
+	s->pendingSections = work->pendingSections;
 	s->job = work->job;
 	s->failed |= work->failed;
 	s->gpuMs = work->gpuMs;

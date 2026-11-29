@@ -245,6 +245,17 @@ static void paletteLayouts(Fixture *f, NSString *dir) {
 	       "GPU hits\n");
 }
 
+static void publishSections(Fixture *f) {
+	check(mc_gi_chunks_submit(f->g, &f->gp) == 1, "submit updated sections");
+	int status = 0;
+	for (int i = 0; i < 10000 && status == 0; i++) {
+		status = mc_gi_poll_publish(f->g, 1);
+		if (!status)
+			usleep(1000);
+	}
+	check(status == 1, "publish updated sections");
+}
+
 // Two rays on opposite sides of the triangulation diagonal hit the same material face.
 // The cube starts exactly at a section boundary (x=16), and the slab lives in that section.
 static void sectionBoundary(Fixture *f, NSString *dir) {
@@ -283,15 +294,7 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 	section[partial].albedo[3] = 2;
 	GiBox box = {.minimum = {1, 13, 10, partial}, .maximum = {2, 13.5, 11, 0}};
 	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "partial section build");
-	free(section);
-	check(mc_gi_chunks_submit(f->g, &f->gp) == 1, "partial section scene");
-	int status = 0;
-	for (int i = 0; i < 10000 && status == 0; i++) {
-		status = mc_gi_poll_publish(f->g, 1);
-		if (!status)
-			usleep(1000);
-	}
-	check(status == 1, "partial geometry publication");
+	publishSections(f);
 	rays[0] = (TestRay){.origin = {17.25, 14, 10.75, 0}, .direction = {0, -1, 0, 2}};
 	rays[1] = (TestRay){.origin = {17.75, 12.5, 10.25, 0}, .direction = {0, 1, 0, 2}};
 	hits = query(f, dir, rays, 2);
@@ -299,6 +302,25 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 		check(fabs(hits[i].hit.x - .5f) < 1e-5 && hits[i].hit.y == 2 && hits[i].color.w == (i ? -2 : 2),
 		      "slab height and both geometric normals");
 	free(hits);
+	// Unchanged snapshots preserve all history. Material changes cover the
+	// edited cell, while mesh changes can affect any surface within its section.
+	publishSections(f);
+	check(f->g->current.changes.minimum.w == 0, "unchanged snapshot preserves history");
+	section[giIndex(7, 1, 9, 16)].emission[0] = .25;
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "edit one optical cell");
+	publishSections(f);
+	GiChanges changed = f->g->current.changes;
+	check(changed.minimum.w && simd_all(changed.minimum.xyz == (simd_float3){23, 1, 9}) &&
+	      simd_all(changed.maximum.xyz == (simd_float3){24, 2, 10}), "precise optical edit bounds");
+	box.maximum[1] = 13.75;
+	section[giIndex(7, 1, 9, 16)].emission[0] = .5;
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "edit mesh and another optical cell");
+	publishSections(f);
+	changed = f->g->current.changes;
+	check(changed.minimum.w && simd_all(changed.minimum.xyz == (simd_float3){16, 0, 0}) &&
+	      simd_all(changed.maximum.xyz == (simd_float3){32, 16, 16}), "mesh change invalidates section");
+	free(section);
+	printf("PASS immutable section revisions: unchanged geometry, single-cell edit and simultaneous mesh edit\n");
 	printf("PASS packed face metadata: six section-edge normals, both triangles, exact materials, partial-block "
 	       "front/back normals\n");
 }

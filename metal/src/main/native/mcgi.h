@@ -80,6 +80,8 @@ typedef struct {
 	GiAbsorbers absorbers;
 	simd_uint4 relayedSun; // packed mirror bounds, outward normal mask, any exposed conductor
 } GiScene;
+// The largest local cube contains six sections per axis.
+typedef struct { uint64_t cells[6 * 6 * 6], boxes[6 * 6 * 6]; } GiSectionRevisions;
 typedef struct GiState {
 	Ctx *ctx;
 	id<MTLCommandBuffer> job;
@@ -97,6 +99,7 @@ typedef struct GiState {
 	atomic_int preparing;
 	struct GiState *prepared;
 	double prepareMs;
+	GiSectionRevisions currentSections, pendingSections;
 } GiState;
 _Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
 _Static_assert(sizeof(GiCell) == 144, "GI cell ABI");
