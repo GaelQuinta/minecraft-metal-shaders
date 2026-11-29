@@ -70,6 +70,38 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		}
 		free(result);
 	}
+	// A few pixels observe a rare bright path to a small skylight. Integrating
+	// the denoised result over each separate planar surface must return all the
+	// light that survived temporal reconstruction, including at the image edges.
+	for (int i=0; i<count; i++) {
+		for (int c=0; c<4; c++) albedo[4*i+c]=1;
+		normals[4*i+3]=(i%w>=w/2);
+		motion[2*i]=0; reactive[i]=0; depth[i]=z;
+	}
+	filterUpload(e,s->diffuse,albedo,8); filterUpload(e,s->normal,normals,8);
+	filterUpload(e,s->depth,depth,4); filterUpload(e,s->motion,motion,4); filterUpload(e,s->reactive,reactive,1);
+	for (int frame=0; frame<40; frame++) {
+		for (int i=0; i<count; i++) {
+			bool sample=((i*73 + frame*191) % 337)==0;
+			rgba[4*i]=sample && i%w<w/2 ? 4 : 0;
+			rgba[4*i+1]=0; rgba[4*i+2]=sample && i%w>=w/2 ? 8 : 0;
+			rgba[4*i+3]=1;
+		}
+		filterUpload(e,s->raw,rgba,8);
+		check(giFilterEncode(s,mc_frame_cmd(e),&params,frame==0),"sparse irradiance reconstruction");
+		if (frame==3 || frame==15 || frame==39) {
+			float *temporal=pixels(e,s->filter.color[s->filter.read]),*filtered=pixels(e,s->output);
+			double a[2]={},b[2]={};
+			for (int i=0; i<count; i++) {
+				int side=i%w>=w/2, channel=side*2;
+				a[side]+=temporal[4*i+channel]; b[side]+=filtered[4*i+channel];
+				check(filtered[4*i+2-channel]==0,"sparse energy stays on the original surface");
+			}
+			printf("COMPUTE-ENERGY frame=%d red=%.6f blue=%.6f\n",frame,b[0]/a[0],b[1]/a[1]);
+			check(fabs(b[0]/a[0]-1)<.003 && fabs(b[1]/a[1]-1)<.003,"spatial reconstruction conserves sparse light");
+			free(temporal); free(filtered);
+		}
+	}
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }

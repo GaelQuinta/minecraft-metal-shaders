@@ -44,8 +44,8 @@ kernel void gi_filter_temporal(
 	float4 n = float4(normals.read(xy));
 	float z = depths.read(xy).x;
 	float3 estimate = sample.rgb / max(float3(albedo.read(xy).rgb), .01);
-	float logLight = giFilterLogLight(estimate);
-	float2 m = float2(logLight, logLight * logLight);
+	float luminance = dot(estimate, float3(.2126, .7152, .0722));
+	float second = luminance * luminance;
 	float count = 1;
 	float2 q = float2(xy) + float2(motion.read(xy).xy);
 	float reactivity = float(reactive.read(xy).x);
@@ -56,7 +56,7 @@ kernel void gi_filter_temporal(
 		float2 f = fract(q);
 		int2 first = int2(floor(q));
 		float4 previous = 0;
-		float2 prevMoments = 0;
+		float previousSecond = 0;
 		float total = 0;
 		for (int i = 0; i < 4; i++) {
 			int2 tap = first + int2(i & 1, i >> 1);
@@ -65,17 +65,22 @@ kernel void gi_filter_temporal(
 			if (!giFilterAccept(oldSurface.read(uv).x, n, old.z / old.w)) continue;
 			float w = ((i & 1) ? f.x : 1 - f.x) * ((i & 2) ? f.y : 1 - f.y);
 			previous += w * float4(oldColor.read(uv));
-			prevMoments += w * float2(oldMoments.read(uv).xy);
+			previousSecond += w * ((exp2(float(oldMoments.read(uv).x)) - 1) / 256);
 			total += w;
 		}
 		if (total > .01) {
 			count = min(1 + previous.w, mix(32., 2., reactivity));
 			estimate = mix(previous.rgb / total, estimate, 1 / count);
-			m = mix(prevMoments / total, m, 1 / count);
+			second = mix(previousSecond / total, second, 1 / count);
 		}
 	}
 	color.write(half4(half3(min(estimate, 60000.)), half(count)), xy);
-	moments.write(half4(half2(m), 0, 0), xy);
+	// The linear second moment measures intermittent bright paths. Its logarithmic
+	// storage fits the full half-float radiance range without squaring into infinity.
+	float mean = dot(estimate, float3(.2126, .7152, .0722));
+	float error = sqrt(max(second - mean*mean, 0.) / max(1., count-1));
+	float sigma = count < 4 ? 64. : .035 + 8. * log2(1 + 16*error/(1 + 16*mean));
+	moments.write(half4(half(log2(1 + 256*second)), half(sigma), 0, 0), xy);
 	surface.write(uint4(giFilterSurface(n, z)), xy);
 }
 kernel void gi_filter_spatial(
@@ -92,22 +97,11 @@ kernel void gi_filter_spatial(
 		result.write(half4(0), xy);
 		return;
 	}
-	// A new surface needs a larger support. Established histories already have
-	// enough samples; this final pass only restores their primary material.
-	if (step == 4 && count >= 12) {
-		result.write(half4(half3(min(center.rgb * float3(albedo.read(xy).rgb), 60000.)), 1), xy);
-		return;
-	}
 	float4 n = float4(normals.read(xy));
 	float3 pos = giFilterPosition(xy, depths.read(xy).x, p);
-	float2 m = float2(moments.read(xy).xy);
-	float variance = max(m.y - m.x * m.x, 0.);
-	// At disocclusions a single path cannot estimate variance. Reconstruct spatially
-	// until enough temporal observations exist to distinguish noise from a shadow edge.
-	float sigma = count < 4 ? 64. : .035 + 3 * sqrt(variance / count);
+	float sigma = step == 1 ? float(moments.read(xy).y) : center.a - 1;
 	float logCenter = giFilterLogLight(center.rgb);
-	float3 sum = 4 * center.rgb;
-	float weights = 4;
+	float3 radiance = center.rgb;
 	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 		if (!(x || y)) continue;
 		int2 tap = int2(xy) + int2(x,y) * int(step);
@@ -117,14 +111,16 @@ kernel void gi_filter_spatial(
 		float4 normal = float4(normals.read(uv));
 		if (other.a < .5 || normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
 		float3 neighbor = giFilterPosition(uv, depths.read(uv).x, p);
-		float plane = abs(dot(neighbor - pos, n.xyz));
+		float3 offset = neighbor - pos;
+		float plane = max(abs(dot(offset, n.xyz)), abs(dot(offset, normal.xyz)));
 		if (plane >= .06) continue;
 		float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
-		w *= exp2(-abs(giFilterLogLight(other.rgb) - logCenter) / sigma);
-		sum += other.rgb * w;
-		weights += w;
+		// Use the same conductance in both directions. A dark pixel with no
+		// observed bright paths must still receive energy from its bright neighbor.
+		float otherSigma = step == 1 ? float(moments.read(uv).y) : other.a - 1;
+		w *= exp2(-abs(giFilterLogLight(other.rgb) - logCenter) / max(sigma,otherSigma));
+		radiance += (other.rgb - center.rgb) * (w / 16);
 	}
-	float3 radiance = sum / weights;
 	if (step == 4) radiance *= float3(albedo.read(xy).rgb);
-	result.write(half4(half3(min(radiance, 60000.)), 1), xy);
+	result.write(half4(half3(clamp(radiance, 0., 60000.)), step == 4 ? 1 : half(1 + sigma)), xy);
 }
