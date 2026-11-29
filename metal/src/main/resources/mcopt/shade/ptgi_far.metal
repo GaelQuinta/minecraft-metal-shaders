@@ -1,15 +1,4 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
-static bool giFarKnownSky(float3 origin, float3 direction, uint side, device const GiFarCell *cells) {
-    if (direction.y <= 0) return false;
-    // A ray crossing an absent chunk below the nearby horizon cannot establish visibility.
-    for (int k = 1; k <= 3; k++) {
-        float dist = 12.0 * float(k*k);
-        if (direction.y * dist > 32.0) break;
-        uint i = giFarCellIndex((origin + direction * dist).xz, side);
-        if (i == 0xffffffffu || !(cells[i].flags & 15u)) return false;
-    }
-    return true;
-}
 static float3 giFarIncoming(float3 origin, float3 direction, primitive_acceleration_structure scene,
                             device const uint *data, constant GiFarParams &far, constant GiPixelParams &p, thread uint &rng, bool traceDirectEmission, texture2d<half> environment) {
     intersector<triangle_data> trace, shadow;
@@ -36,7 +25,7 @@ static float3 giFarIncoming(float3 origin, float3 direction, primitive_accelerat
         device const GiFarCell &c = cells[index];
         // The exterior raster receiver retains its placed-block direct lighting and visible glow.
         if (p.settings.w > .5 && (bounce > 0 || traceDirectEmission))
-            light += throughput * giFarRgb(c.emission[sub]) * 4.0 * (bounce ? p.settings.x : 1.0);
+            light += throughput * giFarRgb(c.emission[sub]) * (4.0*GI_PI*GI_SURFACE_POWER) * (bounce ? p.settings.x : 1.0);
         if (bounce == bounces) break;
         throughput *= giFarRgb(n.y > .5 ? c.topColor[sub] : c.wallColor[sub]);
         origin = at + n * .005;

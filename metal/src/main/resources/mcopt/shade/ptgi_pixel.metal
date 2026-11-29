@@ -120,6 +120,8 @@ static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
 }
 // Specializing empty scenes removes the proposal, weights and rectangle state from each path.
 constant bool GI_HAS_APERTURES [[function_constant(0)]];
+constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
+constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.
@@ -324,7 +326,7 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 #elif defined(GI_AREA_BSDF_ONLY)
 	return power * (GI_PI * GI_SURFACE_POWER);
 #else
-	return power * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
+	return power * (GI_PI * GI_SURFACE_POWER * (bsdfPdf < 0 ? 1.0 : giMis(bsdfPdf, pdf)));
 #endif
 }
 // Unoccluded contribution of one sampled source. Area/point selection and MIS
@@ -514,12 +516,88 @@ static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, de
 	materialNormal = giFaceNormal(packed >> 12);
 	return giIndex(cell, n);
 }
+// The near scene contains exact Minecraft geometry, including roofs, tunnels and cutouts.
+// Only the parts of the ray outside that cube may intersect the approximate exterior mesh.
+struct GiLocalScene {};
+struct GiOuterScene {
+	primitive_acceleration_structure tree;
+	device const uint *data;
+	uint side, faceOffset;
+	float3 localToFar;
+};
+struct GiOuterContact { float distance; float3 normal; uint albedo, emission; };
+static float2 giLocalInterval(float3 origin, float3 direction, uint n, float limit) {
+	float2 interval = float2(.001, limit);
+	for (uint axis = 0; axis < 3; axis++) {
+		float d = direction[axis];
+		interval = giClipSlab(interval, origin[axis], abs(d) < 1e-8 ? 0 : 1.0/d, 0, float(n));
+	}
+	return interval;
+}
+static float giPathLength(GiLocalScene, float n) { return max(100.0, n*1.75); }
+static float giPathLength(GiOuterScene outer, float n) { return max(n*1.75, 4.0*float(outer.side)+512.0); }
+static bool giHasOuter(GiLocalScene) { return false; }
+static bool giHasOuter(GiOuterScene) { return true; }
+static GiOuterContact giOuterHit(GiLocalScene, float3, float3, uint, float) { return {}; }
+static GiOuterContact giOuterHit(GiOuterScene outer, float3 origin, float3 direction, uint n, float limit) {
+	GiOuterContact contact = {};
+	bool inside = all(origin >= 0) && all(origin < float(n));
+	float2 interior = inside ? float2(.001, giVolumeExitDistance(origin,direction,n)) :
+	                           giLocalInterval(origin,direction,n,1e7);
+	if (inside && limit < interior.y-.0005) return contact;
+	float3 farOrigin = origin + outer.localToFar;
+	intersector<triangle_data> probe;
+	probe.assume_geometry_type(geometry_type::triangle);
+	// End/start intervals touch the exact cube. At that shared face, choose the
+	// representation which owns the block just behind the outward surface normal.
+	bool crosses = interior.y > interior.x;
+	uint segments = crosses ? 2u : 1u;
+	for (uint k = inside && crosses ? 1u : 0u; k < segments; k++) {
+		float start = k ? max(.001,interior.y-.0005) : .001;
+		float stop = !k && crosses ? min(limit,interior.x+.0005) : limit;
+		if (stop <= start+.00001) continue;
+		for (uint seam = 0; seam < 2; seam++) {
+			auto hit = probe.intersect(ray(farOrigin, direction, start, stop), outer.tree);
+			if (hit.type == intersection_type::none) break;
+			float3 normal = giFaceNormal(outer.data[outer.faceOffset+(hit.primitive_id>>1)]);
+			float3 voxel = origin+direction*hit.distance-normal*.002;
+			if (all(voxel >= 0) && all(voxel < float(n))) {
+				start = hit.distance+.0005;
+				if (start >= stop) break;
+				continue;
+			}
+			float2 xz = (voxel+outer.localToFar).xz;
+			uint index = giFarCellIndex(xz,outer.side);
+			if (index == 0xffffffffu) break;
+			uint sub = giFarSub(xz);
+			device const GiFarCell &cell = reinterpret_cast<device const GiFarCell *>(outer.data)[index];
+			contact.distance = hit.distance;
+			contact.normal = normal;
+			contact.albedo = normal.y > .5 ? cell.topColor[sub] : cell.wallColor[sub];
+			contact.emission = cell.emission[sub];
+			return contact;
+		}
+	}
+	return contact;
+}
+static float giBoundarySky(GiLocalScene, float3 origin, float3 direction, GiGrid cells, uint side) {
+	return giExteriorVisibility(origin,direction,cells,side);
+}
+static float giBoundarySky(GiOuterScene outer, float3 origin, float3 direction, GiGrid cells, uint side) {
+	if (all(origin>=0) && all(origin<float(side))) return giExteriorVisibility(origin,direction,cells,side);
+	float2 interval = giLocalInterval(origin,direction,side,giPathLength(outer,float(side)));
+	if (interval.y > interval.x)
+		return giExteriorVisibility(origin+direction*(interval.x+.001),direction,cells,side);
+	return giFarKnownSky(origin+outer.localToFar,direction,outer.side,
+	                     reinterpret_cast<device const GiFarCell *>(outer.data)) ? 1.0 : 0.0;
+}
+template <typename Exterior>
 static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
                               GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
                               device const GiGeometry *geometry, float bsdfPdf, thread uint &rng,
                               constant GiAbsorbers &absorbers,
                               intersection_function_table<triangle_data, instancing> alpha,
-                              device const GiDetail *details, device const uint *texels) {
+                              device const GiDetail *details, device const uint *texels, Exterior outer) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -528,18 +606,40 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 	float3 throughput = 1, result = 0;
 	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
-		ray path(origin, direction, .001, max(100.0, p.grid.w * 1.75));
-		if (bounce == bounces && p.settings.w < 1.5) {
+		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
+		if (bounce == bounces && p.settings.w < 1.5 && !giHasOuter(outer)) {
 			if (direction.y > 0 && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
+				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
-		throughput *= giTransmission(origin, direction, hit.type == intersection_type::none ? path.max_distance : hit.distance, cells, n, absorbers);
+		float limit = hit.type == intersection_type::none ? path.max_distance : hit.distance;
+		GiOuterContact contact = giOuterHit(outer,origin,direction,n,limit);
+		throughput *= giTransmission(origin,direction,contact.distance > 0 ? contact.distance : limit,cells,n,absorbers);
+		if (contact.distance > 0) {
+			float3 normal = contact.normal;
+			if (dot(normal,-direction) <= 0) break;
+			if (p.settings.w > .5)
+				result += throughput * giFarRgb(contact.emission)*(4.0*GI_PI*GI_SURFACE_POWER) * (bounce ? p.settings.x : 1.0);
+			if (bounce == bounces) break;
+			throughput *= giFarRgb(contact.albedo);
+			if (!any(throughput > 0)) break;
+			origin += direction*contact.distance + normal*.003;
+			float cosine = max(dot(normal,p.lightDir.xyz),0.0);
+			if (cosine > 0 && any(p.sun.rgb > 0) &&
+			    shadow.intersect(ray(origin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none &&
+			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
+				result += throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
+				          * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
+			direction = giCosine(normal,rng);
+			// At an exterior vertex continuation is the sole estimator for a near emitter.
+			bsdfPdf = -1;
+			continue;
+		}
 		if (hit.type == intersection_type::none) {
 			if (direction.y > 0 && any(p.sky.rgb>0))
-				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
+				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
 		float3 hitPosition = origin + direction * hit.distance;
@@ -573,8 +673,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		}
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
 		if (cosine > 0 && any(p.sun.rgb>0) &&
-		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
-		        intersection_type::none)
+		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type == intersection_type::none &&
+		    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
 			result += throughput * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
 		if (p.settings.w > .5 || sampler.moving)
 			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha) * p.settings.x;
@@ -618,6 +718,9 @@ kernel void gi_pixel_trace(
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], device const uint *portals [[buffer(15)]], constant uint *movingStorage [[buffer(19)]],
+    primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
+    device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
+    constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
     device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
@@ -694,9 +797,16 @@ kernel void gi_pixel_trace(
 			float3 direction = giGuidedDirection(
 			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), budget.first + i), aperture, pdf,
 			    weight);
-			if (weight > 0)
-				light += weight * giPixelIncoming(origin, direction, scene, faces, cells, sampler, p, geometry, pdf,
-				                                  rng, absorbers, alpha, details, texels);
+			if (weight > 0) {
+				if (GI_HAS_REMOTE) {
+					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
+					light += weight * giPixelIncoming(origin,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					                                  rng,absorbers,alpha,details,texels,outer);
+				} else {
+					light += weight * giPixelIncoming(origin,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					                                  rng,absorbers,alpha,details,texels,GiLocalScene{});
+				}
+			}
 		}
 		light *= float3(mat.rgb) / float(samples);
 	}

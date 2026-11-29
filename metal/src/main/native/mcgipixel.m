@@ -16,7 +16,7 @@ typedef struct {
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
-enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_ACTORS = 1u << 5 };
+enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
@@ -40,7 +40,7 @@ typedef struct {
 	id<MTLBuffer> lastFarData;
 	id<MTLComputePipelineState> environmentPipeline;
 	id<MTLTexture> environment;
-	bool environmentReady;
+	bool environmentReady, connectedLast;
 	NSMutableDictionary *composites;
 	id<MTLTexture> material, rasterDepth, replaced, waterLight;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
@@ -164,7 +164,7 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 // Optional flags specialize only kernels which actually use them. A failed variant is
 // cached and the caller can retain a simpler working path. Compilation is render-thread only.
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
-	if (kernel == GI_MIRROR_KERNEL) flags &= ~GI_RAY_APERTURES;
+	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT);
 	for (GiRayVariant *v = s->variants; v; v = v->next)
 		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
 	GiRayVariant *v = calloc(1, sizeof(*v));
@@ -174,7 +174,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 5};
+	const unsigned indices[] = {0, 1, 5};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -486,8 +486,11 @@ uint64_t mc_gipixel_actor_stats(GiPixel *s) {
 uint64_t mc_gipixel_actor_cost(GiPixel *s) {
 	return s ? ((uint64_t)s->actorBytes << 32u) | s->actorMicros : 0;
 }
+static GiFarParams giPixelFarParams(GiPixel *s, const GiPixelParams *p, GiScene *near);
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
                          id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors) {
+	const GiFarScene *outer = mc_fargi_scene(s->far);
+	bool connected = outer && s->farTrace;
 	GiChanges changes = giPixelChanges(s, g, p);
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
@@ -506,8 +509,20 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
-	GiRayPipeline *diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags | (guide ? GI_RAY_APERTURES : 0));
-	if (!diffuse && guide) diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags);
+	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
+	GiRayPipeline *diffuse = connected ? giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_DISTANT) : NULL;
+	connected = diffuse != NULL;
+	if (connected) {
+		GiFarParams region = giPixelFarParams(s, p, g);
+		[c setAccelerationStructure:outer->scene atBufferIndex:16];
+		[c setBuffer:outer->data offset:0 atIndex:17];
+		[c setBytes:&region length:sizeof(region) atIndex:18];
+	} else {
+		diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags);
+		if (!diffuse && guide) diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags);
+	}
+	if (s->connectedLast != connected) s->reset = 1;
+	s->connectedLast = connected;
 	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;

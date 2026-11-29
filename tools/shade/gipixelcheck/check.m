@@ -349,6 +349,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "bounce.h"
 #include "emissivesampling.h"
 #include "fractional.h"
+#include "connected.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -431,6 +432,10 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_CONNECTED_ONLY")) {
+			connectionTest(s,g,&enc,scene,depth,p,cells,&gp,z);
+			return 0;
+		}
 		if (getenv("GI_BAFFLE_ONLY")) {
 			checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 			return 0;
@@ -680,6 +685,7 @@ int main(int argc, char **argv) {
 		fluidFaces(g, cells, &gp);
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		sparseEmitterTest(s, g, &enc, scene, depth, p, cells, &gp, z);
+		connectionTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		directionalSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);

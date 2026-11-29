@@ -45,3 +45,15 @@ static bool giFarReceiver(float3 at, float3 n, uint side, device const GiFarCell
 static float giFarEdgeWeight(uint flags) {
     return smoothstep(0.0, 7.0, float((flags >> 4u) & 15u));
 }
+
+static bool giFarKnownSky(float3 origin, float3 direction, uint side, device const GiFarCell *cells) {
+    if (direction.y <= 0) return false;
+    // A ray crossing an absent chunk below the nearby horizon cannot establish visibility.
+    for (int k = 1; k <= 3; k++) {
+        float dist = 12.0 * float(k*k);
+        if (direction.y * dist > 32.0) break;
+        uint i = giFarCellIndex((origin + direction * dist).xz, side);
+        if (i == 0xffffffffu || !(cells[i].flags & 15u)) return false;
+    }
+    return true;
+}

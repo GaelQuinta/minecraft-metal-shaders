@@ -97,7 +97,7 @@ kernel void gi_pixel_mirror(
 				diffuse += giDirectLights(sampleOrigin,normal,scene,cells,sampler,p,GiPortalGuide{},rng,absorbers,alpha);
 			float3 d = giCosineSample(normal,giPrimarySample(seed,i));
 			diffuse += giPixelIncoming(sampleOrigin,d,scene,faces,cells,sampler,p,geometry,max(dot(normal,d),0.0)/GI_PI,
-			                           rng,absorbers,alpha,details,texels);
+			                           rng,absorbers,alpha,details,texels,GiLocalScene{});
 		}
 		radiance += albedo * diffuse / float(samples);
 	}
