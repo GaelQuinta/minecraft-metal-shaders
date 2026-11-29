@@ -86,9 +86,10 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 	*areaCount = 0;
 	for (int i = 0; i < total; i++) {
 		const GiCell *c = giGridCell(grid, i);
-		if (c->sky[2] > 0) {
+		bool waterlogged = c->albedo[3] == 2 && c->emission[3] < 0;
+		if (c->sky[2] > 0 || waterlogged) {
 			giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
-			if (c->sky[2] == 2 || (c->sky[2] == 3 && c->faces[0][3] > 0)) absorbers->maximum.w = 1;
+			if (waterlogged || c->sky[2] == 2 || (c->sky[2] == 3 && c->faces[0][3] > 0)) absorbers->maximum.w = 1;
 		}
 		float weight = c->emission[0] * .2126f + c->emission[1] * .7152f + c->emission[2] * .0722f;
 		if (weight <= 0)

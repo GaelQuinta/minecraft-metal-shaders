@@ -7,6 +7,7 @@
 // Linear reflectance by face (-X,+X,-Y,+Y,-Z,+Z). w=0 means legacy albedo, 1 means face average, >=2 indexes a
 // GiDetail. A full-block pack emitter sets emission.w=2 and stores its power scale in sky.w.
 // A baked partial model uses sky.z = -(first model face + 1), sky.w = face count.
+// A nonemitting, waterlogged partial stores negative RGB medium density and negative fluid height in emission.
 // For transparent cells albedo.rgb is optical density. sky.z selects full glass (1), water (2)
 // or a pane (3). A pane stores four horizontal connection bits in sky.w and liquid density
 // and height in faces[0] when waterlogged.

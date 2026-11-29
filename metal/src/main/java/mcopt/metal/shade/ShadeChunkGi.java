@@ -219,7 +219,8 @@ final class ShadeChunkGi {
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (solid == 2 && modeled) cells.putFloat(off+24, -(model.first()+1)).putFloat(off+28, model.count());
-			if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
+			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
+			else if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
 				int b = boxCount++ * BOX_STRIDE;

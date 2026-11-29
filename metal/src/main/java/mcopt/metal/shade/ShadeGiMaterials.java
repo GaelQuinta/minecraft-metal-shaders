@@ -17,6 +17,7 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CrossCollisionBlock;
 import net.minecraft.world.level.block.LeavesBlock;
@@ -164,6 +165,18 @@ final class ShadeGiMaterials {
 			}
 		}
 		return true;
+	}
+
+	static void writeWaterloggedModel(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
+		var fluid = state.getFluidState();
+		if (!fluid.is(FluidTags.WATER) || state.getLightEmission() != 0) return;
+		// Keep the model's albedo and face data. Negative radiance components are reserved
+		// for the liquid around a nonemitting partial block.
+		int medium = offset + EMISSION_OFFSET;
+		putWaterDensity(cells, medium, level, pos);
+		for (int channel = medium; channel < medium + 12; channel += 4)
+			cells.putFloat(channel, -cells.getFloat(channel));
+		cells.putFloat(medium + 12, -fluid.getHeight(level, pos));
 	}
 
 	static void writeWater(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {

@@ -28,11 +28,11 @@ static double paneChords(simd_float3 origin, simd_float3 direction, double lengt
 }
 
 static void checkTransmission(Enc *enc, NSString *shared, int n) {
-	enum { count = 4096, baseCount = 7, materials = baseCount + 16 };
+	enum { count = 4096, baseCount = 8, materials = baseCount + 16 };
 	simd_int3 volumes[materials] = {{8, 9, 12},   {9, 9, 12},   {16, 16, 16}, {3, 23, 24},
-	                       {17, 16, 16}, {18, 16, 16}, {19, 16, 16}};
-	simd_float3 absorption[materials]={{.1,2.,4.},{.1,2.,4.},{3.,1.,.5},{.2,4.,.9},{.1,.2,.3},{.1,.2,.3},{.1,.2,.3}};
-	float heights[materials] = {1, 1, 1, 1, 2.f/9, 8.f/9, 1};
+	                       {17, 16, 16}, {18, 16, 16}, {19, 16, 16}, {20, 16, 16}};
+	simd_float3 absorption[materials]={{.1,2.,4.},{.1,2.,4.},{3.,1.,.5},{.2,4.,.9},{.1,.2,.3},{.1,.2,.3},{.1,.2,.3},{.3,.11,.06}};
+	float heights[materials] = {1, 1, 1, 1, 2.f/9, 8.f/9, 1, 8.f/9};
 	simd_float3 paneWater = {.3,.11,.06};
 	for (int mask=0; mask<16; mask++) {
 		int j = baseCount+mask;
@@ -62,6 +62,13 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		cell->sky[2] = i < 4 ? 1 : 2;
 		cell->sky[3] = heights[i];
 		for(int k=0;k<3;k++)cell->albedo[k]=absorption[i][k];
+		if (i == baseCount-1) {
+			cell->albedo[3] = 2;
+			cell->sky[2] = -1;
+			cell->sky[3] = 6;
+			cell->emission[3] = -heights[i];
+			for (int k=0;k<3;k++) cell->emission[k] = -absorption[i][k];
+		}
 		if (i >= baseCount) {
 			cell->sky[2] = 3;
 			cell->sky[3] = i-baseCount;
@@ -69,22 +76,24 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 			cell->faces[0][3] = heights[i];
 		}
 	}
-	GiAbsorbers bounds={0};for(int j=0;j<materials;j++)giRecordAbsorber(&bounds,volumes[j],n);
+	GiAbsorbers bounds={0};
 	GiCell *water = grid.materials + materials + 1;
 	water->sky[2] = 2; water->sky[3] = 1;
 	for (int k = 0; k < 3; k++) water->albedo[k] = tankDensity[k];
 	for (int z=0; z<brickSize; z++) for (int y=0; y<brickSize; y++) for (int x=0; x<brickSize; x++) {
 		simd_int3 q = tank + (simd_int3){x,y,z};
 		grid.indices[giIndex(q.x,q.y,q.z,n)] = materials + 1;
-		giRecordAbsorber(&bounds,q,n);
 	}
-	giUniformAbsorbers(&bounds,grid,n);
+	uint32_t emitters=0, areaEmitters=0;
+    id<MTLBuffer> lights=giLightBuffer(dev,grid,n,NULL,0,&emitters,&areaEmitters,&bounds);
+    check(lights && !emitters && !areaEmitters && bounds.maximum.w, "real scene catalogs wet partials as absorbers only");
+    [lights release];
 	int tile = giIndex(tank.x/brickSize,tank.y/brickSize,tank.z/brickSize,n/brickSize);
 	check((bounds.uniform[tile >> 5] & (1u << (tile & 31))) != 0, "uniform water brick detected");
 	Segment *segments=rays.contents;uint32_t seed=19793;
 	for(int i=0;i<count;i++){
 		simd_float3 pos,dir,center=__builtin_convertvector(volumes[i%materials],simd_float3)+.5f;
-		if (i % 8 == 7) center = __builtin_convertvector(tank,simd_float3) + .5f * brickSize;
+		if (i % 13 == 7) center = __builtin_convertvector(tank,simd_float3) + .5f * brickSize;
 		for (int k = 0; k < 3; k++) {
 			seed = 1664525u * seed + 1013904223u;
 			pos[k] = -3 + (n + 6.) * (seed >> 8) / 16777216.0;
@@ -145,7 +154,7 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		density += __builtin_convertvector(tankDensity,simd_double3)*mediumChord(s.origin.xyz,s.direction.xyz,s.origin.w,low,low+brickSize);
 		for(int k=0;k<3;k++){double expected=exp2(-density[k]);double observed=((simd_float4*)out.contents)[i][k];check(isfinite(observed),"finite segment transmission");maxError=fmax(maxError,fabs(observed-expected));}
 	}
-	printf("GLASS + WATER + PANES side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
+	printf("GLASS + WATER + PANES + WATERLOGGED MODELS side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
 	check(maxError < .00008, "glass, connected panes and water match closed-form transmission");
 	[pipe release];[fun release];[lib release];[out release];[rays release];[cellBuffer release];
 }

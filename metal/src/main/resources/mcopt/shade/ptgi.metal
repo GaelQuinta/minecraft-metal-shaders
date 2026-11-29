@@ -153,6 +153,10 @@ static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid c
 					}
 				}
 				density += c.albedo.rgb * max(0.0, hi-lo);
+			} else if (c.emission.w < 0) {
+				// Opaque intersection bounds the segment, so only the water-filled void is integrated.
+				float2 wet = giClipSlab(float2(start,next),origin.y,inverse.y,float(cell.y),float(cell.y)-c.emission.w);
+				density -= c.emission.rgb * giIntervalLength(wet);
 			}
 		}
 		if (next>=stop) break;
