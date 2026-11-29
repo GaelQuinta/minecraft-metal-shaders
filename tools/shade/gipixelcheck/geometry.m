@@ -336,9 +336,25 @@ static void farScene(Fixture *f, NSString *dir) {
 	for (int i = 0; i < 10; i++) {
 		GiCell *lamp = f->cells + giIndex(3 + i * 9, 48, 55, n);
 		lamp->emission[0] = .8f;
+		if (i == 2) lamp->albedo[3] = 1;
 	}
 	f->cells[giIndex(90, 91, 92, n)].sky[2] = 1;
 	publish(f->g, f->cells, &f->gp);
+	// Compare the sparse scene publication byte-for-byte with a complete
+	// ordered scan, including surface masks, normalized CDFs and absorbers.
+	GiScene *current = &f->g->current;
+	GiAbsorbers expectedBounds = {};
+	uint32_t expectedLights = 0, expectedArea = 0;
+	id<MTLBuffer> full = giLightBuffer(f->ctx.device,giGrid(current->cells.contents),n,current->details.contents,
+	                                  current->details.length/sizeof(GiDetail),&expectedLights,&expectedArea,&expectedBounds,NULL);
+	GiScene reference = {.lights=full,.params=current->params,.lightCount=expectedLights,.areaLightCount=expectedArea};
+	giBuildLightBins(f->ctx.device,&reference,giGrid(current->cells.contents));
+	check(full && current->lightCount == expectedLights && current->areaLightCount == expectedArea &&
+	      expectedArea == 1 && expectedLights == 10 && !memcmp(full.contents,current->lights.contents,full.length) &&
+	      !memcmp(&expectedBounds,&current->absorbers,sizeof(expectedBounds)), "sparse and complete light publication agree");
+	[reference.lightBins release];
+	[reference.lightReferences release];
+	[full release];
 	check(f->g->current.binCount > 1, "bounded emitter distributions cover extended coordinates");
 	check(f->g->current.absorbers.maximum.x == 91, "extended glass bounds");
 	TestRay ray = {.origin = {48, 48.25, 48.75, 0}, .direction = {1, 0, 0, 96}};

@@ -82,10 +82,17 @@ static float giExposedArea(float height, float neighbor, int axis, int sign) {
 	if (axis == 1) return (sign > 0 ? height < 1 || neighbor == 0 : neighbor < 1) ? 1.f : 0.f;
 	return fmaxf(0, height - neighbor);
 }
+// Full light publication remains sorted by cell, including across section
+// boundaries. Each mask identifies the optically active X sections in one
+// row of 16-block-wide sections.
+static bool giOpticalMaterial(const GiCell *cell) {
+	return cell->sky[2] > 0 || (cell->albedo[3] == 2 && cell->emission[3] < 0) ||
+	       cell->emission[0] > 0 || cell->emission[1] > 0 || cell->emission[2] > 0;
+}
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
 // area and treats the remaining emitters as point sources.
 static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, const GiDetail *details, size_t detailCount, uint32_t *count,
-                                   uint32_t *areaCount, GiAbsorbers *absorbers) {
+                                   uint32_t *areaCount, GiAbsorbers *absorbers, const uint8_t *sectionRows) {
 	int total = n * n * n;
 	size_t capacity = 8;
 	GiLight *lights = calloc(capacity, sizeof(*lights));
@@ -95,6 +102,15 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 	*count = 0;
 	*areaCount = 0;
 	for (int i = 0; i < total; i++) {
+		if (sectionRows && (i & 15) == 0) {
+			int side = n/16, x = i%n/16, row = i/n%n/16 + side*(i/(n*n)/16);
+			unsigned active = sectionRows[row] >> x;
+			if (!(active & 1u)) {
+				int skip = active ? __builtin_ctz(active) : side-x;
+				i += 16*skip-1;
+				continue;
+			}
+		}
 		const GiCell *c = giGridCell(grid, i);
 		bool waterlogged = c->albedo[3] == 2 && c->emission[3] < 0;
 		if (c->sky[2] > 0 || waterlogged) {
@@ -382,7 +398,7 @@ typedef struct GiChunk {
 	GiBox *boxes;
 	uint16_t *faces, *portalCorners;
 	uint16_t cornerCount;
-	bool hasSky, hasDimAir;
+	bool hasSky, hasDimAir, hasOptics;
 	id<MTLAccelerationStructure> scene;
 	id<MTLCommandBuffer> job;
 	// Written only by the serial scene assembly worker. Geometry and atlas
@@ -575,6 +591,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		unsigned modeledCount = 0;
 		for (uint32_t id = 0; id < c->cells.count; id++) {
 			const GiCell *m = c->cells.materials + id;
+			c->hasOptics |= giOpticalMaterial(m);
 			if (m->albedo[3] != 0)
 				continue;
 			c->hasSky |= m->sky[0] >= 13.5f / 15;
@@ -836,8 +853,14 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
 		size_t faceCount = 0, modelWords = 0, materialCount = 0;
+		uint8_t opticalRows[6*6] = {};
+		int opticalCount = 0, sectionSide = n/16;
 		NSMutableArray *leaves = [NSMutableArray array], *wind = nil;
 		for (int i = 0; i < count; i++) {
+			if (selected[i]->hasOptics) {
+				opticalRows[i/sectionSide] |= 1u << (i%sectionSide);
+				opticalCount++;
+			}
 			s->pendingSections.cells[i] = selected[i]->revision;
 			s->pendingSections.boxes[i] = selected[i]->boxRevision;
 			materialCount += selected[i]->cells.count;
@@ -964,7 +987,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
-		next.lights = giLightBuffer(d, grid, n, next.details.contents, next.details.length/sizeof(GiDetail), &next.lightCount, &next.areaLightCount, &next.absorbers);
+		next.lights = giLightBuffer(d, grid, n, next.details.contents, next.details.length/sizeof(GiDetail), &next.lightCount, &next.areaLightCount, &next.absorbers,
+		                            opticalCount == count ? NULL : opticalRows);
 		if (relayNormals) next.mirrorLights=giMirrorLightTable(d,n,mirrorRects,next.lights.contents,next.lightCount);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
