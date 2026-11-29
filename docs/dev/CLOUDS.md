@@ -1,5 +1,9 @@
 # Volumetric clouds (M3 module, branch `m3-clouds` from `m2.1`)
 
+## Precise cloud shadows
+
+**Shaders → Shadows → Precise cloud shadows** updates the 256 × 256 sunlight transmittance map every active frame and samples the cloud layer 24–96 times along each light ray. This reduces the sharp brightness changes that can appear as a volumetric cloud passes over terrain or water. The setting takes effect immediately. It defaults to off, which uses 6–24 samples every eighth frame. Blocky clouds retain their original map cadence. Cloud shadows and their strength still control whether the map is drawn. The equivalent property is `mcopt.shade.clouds.preciseSunlight`.
+
 ## M3.3 Status (2026-10-08 11:40, resumed session, merged in m3-int) - DONE
 
 Run 4 (`bench-results/20261008-112734-m33c-4`, jar 2f215b7, **battery**, in-session so valid as A/B; `abprice.py`): 24 interleaved

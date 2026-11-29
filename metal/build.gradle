@@ -2,7 +2,7 @@ plugins {
 	id 'net.fabricmc.fabric-loom' version "${loom_version}"
 }
 
-version = '2.0.1-alpha+ptgi.3'
+version = '2.0.1-alpha+ptgi.4'
 
 dependencies {
 	minecraft "com.mojang:minecraft:${minecraft_version}"
