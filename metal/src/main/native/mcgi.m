@@ -847,13 +847,21 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 			desc.geometryDescriptors = geometries;
 			if (c->firstPlant < c->faceCount) {
 				desc.usage = MTLAccelerationStructureUsageRefit;
+				uint32_t quads = c->faceCount - c->firstPlant;
 				c->wind = [GiWindSource new];
+				if (c->wind)
+					c->wind->hitAttributes = [[NSMutableData alloc] initWithLength:quads * 32 * sizeof(uint16_t)];
+				if (!c->wind || !c->wind->hitAttributes) {
+					[cutout release];
+					free(v.data);
+					giChunkFree(c);
+					return 0;
+				}
 				c->wind->world = (simd_int3){16 * x, 16 * y, 16 * z};
 				c->wind->rest = [vertices retain];
 				c->wind->descriptor = [desc retain];
 				c->wind->firstVertex = 6 * c->firstPlant;
-				c->wind->quads = c->faceCount - c->firstPlant;
-				c->wind->hitAttributes = [[NSMutableData alloc] initWithLength:c->wind->quads * 32 * sizeof(uint16_t)];
+				c->wind->quads = quads;
 				c->wind->retainedBytes = vertices.allocatedSize + cutout.allocatedSize + c->wind->hitAttributes.length;
 				uint16_t *words = c->wind->hitAttributes.mutableBytes;
 				const GiCutout *alpha = cutout.contents;
@@ -1087,7 +1095,6 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		                                       options:MTLResourceStorageModePrivate];
 		next.lights = giLightBuffer(d, grid, n, next.details.contents, next.details.length/sizeof(GiDetail), &next.lightCount, &next.areaLightCount, &next.absorbers,
 		                            opticalCount == count ? NULL : opticalRows);
-		if (relayNormals) next.mirrorLights=giMirrorLightTable(d,n,mirrorRects,next.lights.contents,next.lightCount);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
 			giSceneRelease(&next);
@@ -1096,6 +1103,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			[job release];
 			return 0;
 		}
+		if (relayNormals)
+			next.mirrorLights = giMirrorLightTable(d, n, mirrorRects, next.lights.contents, next.lightCount);
 		giBuildLightBins(d,&next,grid);
 		giBuildPortals(d, &next, grid, selected, count);
 		job.label = @"GI publish cached sections";

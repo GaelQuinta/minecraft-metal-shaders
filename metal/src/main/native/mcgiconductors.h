@@ -26,8 +26,10 @@ static NSData *giConductorMaterials(id<MTLBuffer> detailBuffer, id<MTLBuffer> pi
 			}
 		}
 		if (flags) {
-			if (!result)
+			if (!result) {
 				result = [NSMutableData dataWithLength:count];
+				if (!result) return nil;
+			}
 			((uint8_t *)result.mutableBytes)[i] = flags;
 		}
 	}
