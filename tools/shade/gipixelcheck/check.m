@@ -354,6 +354,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "connected.h"
 #include "end.h"
 #include "relay.h"
+#include "mirrorpoint.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
 static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
@@ -517,8 +518,13 @@ int main(int argc, char **argv) {
 			checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 			return 0;
 		}
+		if (getenv("GI_MIRROR_POINT_ONLY") || getenv("GI_MIRROR_POINT_COST")) {
+			checkMirrorPoint(s,g,&enc,scene,depth,p,cells,&gp,z);
+			return 0;
+		}
 		if (getenv("GI_CONDUCTOR_ONLY")) {
 			checkSpecularRelay(s, g, &enc, scene, depth, p, cells, &gp, z);
+			checkMirrorPoint(s, g, &enc, scene, depth, p, cells, &gp, z);
 			checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
@@ -772,6 +778,7 @@ int main(int argc, char **argv) {
 		directionalSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
 		endSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
 		checkSpecularRelay(s, g, &enc, scene, depth, p, cells, &gp, z);
+		checkMirrorPoint(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);

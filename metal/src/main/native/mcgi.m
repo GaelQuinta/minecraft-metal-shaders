@@ -14,6 +14,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->lightBins release];
 	[s->lightReferences release];
 	[s->portals release];
+	[s->mirrorLights release];
 	[s->instances release];
 	[s->instanceDescriptors release];
 	[s->leaves release];
@@ -360,6 +361,7 @@ int mc_gi_details(GiState *s, const GiDetail *details, int count, const uint32_t
 
 // Section geometry is immutable once submitted. The scene retains its own leaf references,
 // so replacing/evicting cached sections never changes geometry used by an in-flight frame.
+typedef struct { uint8_t u0, v0, u1, v1; } GiMirrorRect;
 typedef struct GiChunk {
 	atomic_int refs;
 	int x, y, z, boxCount;
@@ -377,6 +379,7 @@ typedef struct GiChunk {
 	simd_int3 conductorMin, conductorMax;
 	unsigned conductorNormals;
 	bool hasConductor;
+	GiMirrorRect *mirrorRects; // 17 integer planes per signed face orientation in this section
 	struct GiChunk *next;
 } GiChunk;
 #include "mcgiportals.h"
@@ -388,6 +391,7 @@ static void giChunkFree(GiChunk *c) {
 	free(c->boxes);
 	free(c->faces);
 	free(c->portalCorners);
+	free(c->mirrorRects);
 	[c->scene release];
 	[c->job release];
 	free(c);
@@ -691,6 +695,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		}
 		NSData *relayMaterials = s->conductorMaterials;
 		bool hasConductor = false;
+		GiMirrorRect mirrorRects[6][97]={0};
 		simd_int3 relayLow = {127, 127, 127}, relayHigh = {0};
 		unsigned relayNormals = 0;
 		next.texels = [s->texels retain];
@@ -744,7 +749,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 				continue;
 			if (relayMaterials)
 				giConductorBounds(c, s->materialRevision, (simd_int3){x, y, z}, relayMaterials, &relayLow, &relayHigh,
-								  &relayNormals, &hasConductor);
+								  &relayNormals, &hasConductor, mirrorRects);
 			memcpy((uint16_t *)next.faces.contents + offset, c->faces, c->faceCount * sizeof(uint16_t));
 			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, 0, 0},
 			                           .origin = {x, y, z, 0}};
@@ -775,6 +780,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
 		next.lights = giLightBuffer(d, grid, n, next.details.contents, next.details.length/sizeof(GiDetail), &next.lightCount, &next.areaLightCount, &next.absorbers);
+		if (relayNormals) next.mirrorLights=giMirrorLightTable(d,n,mirrorRects,next.lights.contents,next.lightCount);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
 			giSceneRelease(&next);
@@ -793,7 +799,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		s->job = job;
 		s->triangles = faceCount * 2;
 		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
-		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.portals.length +
+		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.portals.length + next.mirrorLights.length +
 		           next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
@@ -802,7 +808,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			            c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
-		            s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length +
+		            s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
 		            s->current.instances.length + s->current.scene.size;
 		[job commit];
 		[descriptors release];
@@ -859,7 +865,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	GiParams copy = *params;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
-	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length +
+	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
 	                  s->current.instances.length + s->current.scene.size;
 	atomic_store(&s->preparing, 1);
 	dispatch_async(s->prepareQueue, ^{

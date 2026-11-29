@@ -17,7 +17,7 @@ kernel void gi_pixel_mirror(
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *bins [[buffer(12)]], device const GiLightReference *references [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], constant int4 &worldOrigin [[buffer(15)]],
-    constant uint *movingStorage [[buffer(19)]],
+    constant uint *movingStorage [[buffer(19)]], device const uint *mirrorLights [[buffer(23)]],
     device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read_write> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::read_write> replaced [[texture(3)]],
@@ -60,7 +60,7 @@ kernel void gi_pixel_mirror(
 	uint conductor=0;
 	uint3 block = uint3(clamp(int3(floor(hitPosition)),int3(0),int3(n-1)));
 	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
-		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors};
+		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors, mirrorLights};
 	if (!giActorSurface(actors,hit.instance_id,hit.geometry_id,hit.primitive_id,hit.triangle_barycentric_coord,direction,normal,albedo)) {
 		float3 faceNormal;
 		uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
@@ -101,6 +101,8 @@ kernel void gi_pixel_mirror(
 		uint samples = clamp((p.control.x & 15u)*2u+(((p.control.x>>8u)&3u)+1u)/2u,2u,8u);
 		float3 diffuse = 0;
 		for (uint i=0;i<samples;i++) {
+			if(GI_HAS_MIRROR_POINTS)
+				diffuse+=giRelayedPoint(sampleOrigin,normal,scatter,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
 			if (p.settings.w > .5 || sampler.moving)
 				diffuse += giDirectLights(sampleOrigin,normal,scene,cells,sampler,p,GiPortalGuide{},rng,absorbers,alpha,nullptr,nullptr,scatter);
 			if (GI_HAS_CONDUCTORS && p.conductor.w > 0)

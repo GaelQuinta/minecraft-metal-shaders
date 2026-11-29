@@ -29,3 +29,9 @@ Those timings cover tracing, guide generation, denoising, and composition in the
 The conductor fixtures compare the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. A black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.
 
 Use `GI_FILTER=compute` to exercise the temporal Metal compute backend. `GI_FILTER_ONLY=1` checks exact material colors across motion, changes in depth, local edits and disappearing receivers. The shipped mod selects MetalFX when available. To compare the compute backend on the same Mac, set `mcopt.shade.ptgi.denoiser=compute`.
+
+A perfectly smooth finite mirror fixture compares torch and held-light irradiance against their unfolded point-source positions. Cases include a shutter, a tinted pane crossed twice, and more candidate planes than the fixed sampling budget. To measure full-resolution trace and composition with the mirror sampler toggled on the same scene, run:
+
+```sh
+GI_MIRROR_POINT_COST=1 GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_FILTER=raw tools/shade/gipixelcheck/run.sh
+```

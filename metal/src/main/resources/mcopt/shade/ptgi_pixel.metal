@@ -67,6 +67,7 @@ struct GiLightSampler {
 	texture2d<half> environment;
 	device const uint *portals;
 	device const GiActorArgs *actors;
+	device const uint *mirrorLights;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -132,6 +133,7 @@ constant bool GI_HAS_APERTURES [[function_constant(0)]];
 constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
 constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
 constant bool GI_HAS_CONDUCTORS [[function_constant(6)]];
+constant bool GI_HAS_MIRROR_POINTS [[function_constant(8)]];
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.
@@ -713,6 +715,153 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	return response * p.sun.rgb * giConductorFresnel(f0, abs(sun[axis])) * transmittance *
 		   (sum * visibility * p.conductor.x * float(map >> 8) / 255.0);
 }
+// A point source reflected in a planar mirror has a virtual image at its
+// reflected position. The incident intensity obeys the inverse square of the
+// complete path. A projection into the physical mirror and two visibility
+// tests enforce its finite footprint and any intervening occluders.
+struct GiReflectedPoint {
+	float3 position, power;
+	float reach, core, inverseProbability;
+	bool moving;
+};
+static GiReflectedPoint giChooseMirrorPoint(float3 origin, thread const GiLightSampler &sampler,
+											constant GiPixelParams &p, thread uint &rng) {
+	device const uint *table = sampler.mirrorLights;
+	uint placed = p.settings.w > .5 ? table[1] : 0;
+	uint2 mask = sampler.moving ? shadeDlMask(*sampler.moving, origin + p.grid.xyz) : uint2(0);
+	uint low = popcount(mask.x), dynamic = low + popcount(mask.y);
+	if (!(placed | dynamic))
+		return {};
+	float classes = placed && dynamic ? 2.0 : 1.0;
+	if (placed && (!dynamic || giRandom(rng) < .5)) {
+		uint selected = min(uint(giRandom(rng) * placed), placed - 1);
+		GiLight l = sampler.lights[table[table[2] + selected]];
+		return {l.position.xyz, l.power.rgb, 0, 0, classes * placed, false};
+	}
+	uint rank = min(uint(giRandom(rng) * dynamic), dynamic - 1);
+	uint word = rank < low ? 0u : 1u, bits = mask[word];
+	if (word)
+		rank -= low;
+	for (uint i = 0; i < rank; i++)
+		bits &= bits - 1;
+	constant ShadeDynLight &lamp = sampler.moving->lights[32 * word + ctz(bits)];
+	if (any(lamp.pos.xyz - p.grid.xyz < 0) || any(lamp.pos.xyz - p.grid.xyz >= p.grid.w))
+		return {};
+	return {lamp.pos.xyz - p.grid.xyz,
+			lamp.color.rgb * p.moving.rgb * sampler.moving->params.y,
+			lamp.pos.w,
+			lamp.shape.x,
+			classes * dynamic,
+			true};
+}
+struct GiMirrorConnection {
+	float3 direction, value;
+	float distance;
+	uint face;
+};
+static GiMirrorConnection giMirrorCandidate(float3 origin, float3 n, GiScatter scatter, GiReflectedPoint lamp,
+											uint plane, uint rect) {
+	uint face = plane & 7u, axis = face / 2, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	float coord = float(plane >> 3), sign = (face & 1) ? 1.0 : -1.0;
+	if ((origin[axis] - coord) * sign <= .001 || (lamp.position[axis] - coord) * sign <= .001)
+		return {};
+	float3 virtualPos = lamp.position;
+	virtualPos[axis] = 2 * coord - virtualPos[axis];
+	float3 connection = virtualPos - origin;
+	float t = (coord - origin[axis]) / connection[axis];
+	float3 target = origin + t * connection;
+	uint4 bounds = uint4(rect, rect >> 7, rect >> 14, rect >> 21) & 127u;
+	if (target[u] < bounds.x || target[u] >= bounds.z || target[v] < bounds.y || target[v] >= bounds.w)
+		return {};
+	float dist = length(connection);
+	float3 direction = connection / dist;
+	float cosine = dot(n, direction);
+	if (cosine <= 0)
+		return {};
+	float gain;
+	if (lamp.moving) {
+		float remaining = lamp.reach - SHADE_DL_CUT - dist;
+		if (remaining <= 0)
+			return {};
+		float level = saturate((lamp.reach - max(dist, lamp.core)) / 15.0);
+		gain = shadeDlCurve(level) * saturate(remaining);
+	} else
+		gain = 1.0 / max(dist * dist, .25);
+	float unused;
+	float3 response = giScatterResponse(origin, n, direction, GiPortalGuide{}, scatter, unused);
+	return {direction, lamp.power * response * (cosine * gain), t * dist, face};
+}
+static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAcceleration scene,
+							 device const ushort *faces, GiGrid cells, thread const GiLightSampler &sampler,
+							 constant GiPixelParams &p, device const GiGeometry *geometry, thread uint &rng,
+							 constant GiAbsorbers &absorbers,
+							 intersection_function_table<triangle_data, instancing> alpha,
+							 thread float *movingReactivity = nullptr) {
+	if (!GI_HAS_MIRROR_POINTS || p.conductor.x <= 0 || !sampler.mirrorLights ||
+		(scatter.strength >= 1 && scatter.alpha == 0))
+		return 0;
+	device const uint *table = sampler.mirrorLights;
+	uint planes = table[0];
+	if (!planes)
+		return 0;
+	GiReflectedPoint lamp = giChooseMirrorPoint(origin, sampler, p, rng);
+	if (lamp.inverseProbability <= 0 || !any(lamp.power > 0))
+		return 0;
+	uint count = min(planes, 8u);
+	float shift = count == planes ? 0.0 : giRandom(rng);
+	GiMirrorConnection chosen = {};
+	float selected = 0, total = 0;
+	for (uint i = 0; i < count; i++) {
+		// At most eight rectangles per vertex. Every stored plane has equal
+		// inclusion probability even when the plane count exceeds the budget.
+		uint which = min(uint((i + shift) * float(planes) / float(count)), planes - 1);
+		GiMirrorConnection c = giMirrorCandidate(origin, n, scatter, lamp, table[4 + 2 * which], table[5 + 2 * which]);
+		float weight = dot(c.value, float3(.2126, .7152, .0722));
+		if (weight <= 0)
+			continue;
+		total += weight;
+		if (selected == 0 || giRandom(rng) * total < weight) {
+			chosen = c;
+			selected = weight;
+		}
+	}
+	if (selected <= 0)
+		return 0;
+	GiIntersector trace;
+	trace.assume_geometry_type(geometry_type::triangle);
+	auto hit = trace.intersect(ray(origin, chosen.direction, .001, chosen.distance + .004), scene, alpha);
+	if (hit.type == intersection_type::none || abs(hit.distance - chosen.distance) > .002 ||
+		(GI_HAS_ACTORS && sampler.actors->info.y && hit.instance_id == sampler.actors->info.x))
+		return 0;
+	float3 materialNormal;
+	uint side = uint(p.grid.w);
+	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal);
+	float3 normal = materialNormal;
+	if (cells[cell].albedo.w == 3 && dot(normal, -chosen.direction) <= 0)
+		normal = -normal;
+	if (dot(normal, giFaceNormal(chosen.face)) < .99)
+		return 0;
+	float3 point = origin + chosen.direction * hit.distance;
+	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
+	uint map = 0;
+	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, &map);
+	if ((map & 255u) != 255u || (map >> 8) == 0)
+		return 0;
+	float3 start = point + normal * .002, second = lamp.position - start;
+	float remaining = length(second);
+	if (remaining <= .003)
+		return 0;
+	float3 visibility = giLightVisibility(start, second / remaining, remaining, min(.75f, lamp.core), scene,
+										  *sampler.actors, cells, side, absorbers, alpha, 0u, nullptr);
+	visibility *= giTransmission(origin, chosen.direction, hit.distance, cells, side, absorbers);
+	float3 result = chosen.value * visibility * giConductorFresnel(f0, abs(dot(chosen.direction, normal))) *
+					(lamp.inverseProbability * float(planes) / float(count) * total / selected * p.conductor.x *
+					 float(map >> 8) / 255.0);
+	if (movingReactivity && lamp.moving)
+		*movingReactivity = max(*movingReactivity, saturate(dot(result, float3(.2126, .7152, .0722))));
+	return result;
+}
+
 // Return the product of BRDF and cosine divided by the selected mixture PDF.
 static float3 giSampleScatter(float3 origin, float3 n, GiPortalGuide aperture, GiScatter scatter, float2 uv,
 							  thread uint &rng, thread float3 &direction, thread float &pdf) {
@@ -886,6 +1035,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 					  giRelayedSun(origin, normal, scatter, scene, faces, cells, sampler, p, geometry, rng, absorbers,
 								   alpha, outer) *
 					  p.settings.x;
+		if (GI_HAS_MIRROR_POINTS && bounce+1<bounces)
+			result+=throughput*giRelayedPoint(origin,normal,scatter,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
 		if (p.settings.w > .5 || sampler.moving)
 			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter) * p.settings.x;
 		if (bounce >= 2 && bounce + 1 < bounces) {
@@ -931,6 +1082,7 @@ kernel void gi_pixel_trace(
     primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
+    device const uint *mirrorLights [[buffer(23)]],
     device const GiActorArgs &actors [[buffer(21)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
@@ -992,7 +1144,7 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
-			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors};
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;
@@ -1023,6 +1175,8 @@ kernel void gi_pixel_trace(
 					light += giSolarPatch(origin,n,sunWindow,aperture,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,GiLocalScene{})*p.settings.x;
 				}
 			}
+			if (GI_HAS_MIRROR_POINTS)
+				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow);
 			float pdf, weight;

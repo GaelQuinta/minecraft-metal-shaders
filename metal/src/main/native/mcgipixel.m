@@ -16,7 +16,7 @@ typedef struct {
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
-enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5, GI_RAY_CONDUCTORS = 1u << 6 };
+enum { GI_RAY_APERTURES = 1u << 0, GI_RAY_DISTANT = 1u << 1, GI_RAY_ACTORS = 1u << 5, GI_RAY_CONDUCTORS = 1u << 6, GI_RAY_MIRROR_POINTS = 1u << 8 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
@@ -184,7 +184,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 5, 6};
+	const unsigned indices[] = {0, 1, 5, 6, 8};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -595,8 +595,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
 	if (p->conductor.x>0 && g->relayedSun.w) flags |= GI_RAY_CONDUCTORS;
+	if ((flags & GI_RAY_CONDUCTORS) && p->conductor.y > 0 && g->mirrorLights) {
+		const uint32_t *counts = g->mirrorLights.contents;
+		if (moving || (p->settings.w > .5f && counts[1])) flags |= GI_RAY_MIRROR_POINTS;
+	}
 	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
 	GiRayPipeline *diffuse = connected ? giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_DISTANT) : NULL;
+	if (connected && !diffuse && (flags & GI_RAY_MIRROR_POINTS)) {
+		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,(rayFlags & ~GI_RAY_MIRROR_POINTS) | GI_RAY_DISTANT);
+		if (diffuse) flags &= ~GI_RAY_MIRROR_POINTS;
+	}
 	connected = diffuse != NULL;
 	if (connected) {
 		GiFarParams region = giPixelFarParams(s, p, g);
@@ -605,12 +613,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setBytes:&region length:sizeof(region) atIndex:18];
 	} else {
 		diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags);
+		if (!diffuse && (flags & GI_RAY_MIRROR_POINTS)) {
+			flags &= ~GI_RAY_MIRROR_POINTS;
+			diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
+		}
 		if (!diffuse && guide) diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, flags);
 	}
 	if (s->connectedLast != connected) s->reset = 1;
 	s->connectedLast = connected;
 	if (!diffuse && (flags & GI_RAY_CONDUCTORS)) {
-		flags &= ~GI_RAY_CONDUCTORS;
+		flags &= ~(GI_RAY_CONDUCTORS|GI_RAY_MIRROR_POINTS);
 		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
 		if (!diffuse && guide) diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
 	}
@@ -620,6 +632,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	[c setBuffer:g->details offset:0 atIndex:10];
 	[c setBuffer:g->texels offset:0 atIndex:11];
+	[c setBuffer:(flags & GI_RAY_MIRROR_POINTS) ? g->mirrorLights : s->emptyActors offset:0 atIndex:23];
 	[c useResource:g->texels usage:MTLResourceUsageRead];
 	[c setBuffer:g->instances offset:0 atIndex:8];
 	for (id<MTLAccelerationStructure> leaf in g->leaves)
@@ -651,7 +664,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
 		GiRayPipeline *mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags);
-		if (!mirror && (flags & GI_RAY_CONDUCTORS)) mirror=giRayVariant(s,GI_MIRROR_KERNEL,flags & ~GI_RAY_CONDUCTORS);
+		if (!mirror && (flags & GI_RAY_MIRROR_POINTS))
+			mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags & ~GI_RAY_MIRROR_POINTS);
+		if (!mirror && (flags & GI_RAY_CONDUCTORS))
+			mirror = giRayVariant(s, GI_MIRROR_KERNEL, flags & ~(GI_RAY_CONDUCTORS | GI_RAY_MIRROR_POINTS));
 		if (!mirror) {
 			mirror = giRayVariant(s, GI_MIRROR_KERNEL, 0);
 			[c setAccelerationStructure:g->scene atBufferIndex:0];

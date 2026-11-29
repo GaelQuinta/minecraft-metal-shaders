@@ -135,6 +135,7 @@ public final class ShadePixelGi {
 	}
 
 	private static float previousConductor;
+	private static boolean previousMirrorPoints;
 
 	static void resolve(ShadePost.Context c, boolean opaque) {
 		if (!active || c.depth() == 0) { history = false; return; }
@@ -152,6 +153,7 @@ public final class ShadePixelGi {
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
 			boolean windowSun = portals && daylight && Live.b("mcopt.shade.ptgi.windowSun", true);
+			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
@@ -159,7 +161,7 @@ public final class ShadePixelGi {
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
-				|| side != previousSide || conductor != previousConductor;
+				|| side != previousSide || conductor != previousConductor || mirrorPoints != previousMirrorPoints;
 			if (reset) reprojection.set(frame.viewProj);
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
 
@@ -187,7 +189,7 @@ public final class ShadePixelGi {
 				float[] color = frame.torchLight();
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
-			p.putFloat(1952, conductor);
+			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f);
 			p.putFloat(300, portals && daylight ? (windowSun ? 3 : 2) : 0);
 			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
@@ -211,6 +213,7 @@ public final class ShadePixelGi {
 			prevX = frame.cameraX; prevY = frame.cameraY; prevZ = frame.cameraZ;
 			previousSide = side;
 			previousConductor = conductor;
+			previousMirrorPoints=mirrorPoints;
 			lastFrame = now; lastOptions = options; history = true;
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
