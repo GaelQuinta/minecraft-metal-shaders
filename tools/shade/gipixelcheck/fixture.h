@@ -78,7 +78,12 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 
 static NSString *fixtureShaders(NSString *dir) {
 	NSMutableString *source = [NSMutableString string];
-	for (NSString *name in @[ @"dynlight.metal", @"ptgi.metal", @"ptgi_environment.metal", @"ptgi_guides.metal", @"ptgi_far_guides.metal", @"ptgi_entities.metal", @"ptgi_conductor.metal", @"ptgi_pixel.metal", @"ptgi_far.metal", @"ptgi_reflections.metal", @"ptgi_denoise.metal" ]) {
+	NSError *listError = nil;
+	NSString *list = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_pipeline.txt"]
+	                                           encoding:NSUTF8StringEncoding error:&listError];
+	check(list != nil, listError.localizedDescription.UTF8String);
+	for (NSString *name in [list componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+		if (!name.length) continue;
 		NSError *error = nil;
 		NSString *part = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
 		                                           encoding:NSUTF8StringEncoding

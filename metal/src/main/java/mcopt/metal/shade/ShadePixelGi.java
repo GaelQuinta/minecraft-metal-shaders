@@ -73,13 +73,20 @@ public final class ShadePixelGi {
 		state = 0;
 	}
 
+	// The standalone Metal fixtures read this same list in the same compilation order.
+	private static String shaderSource() {
+		StringBuilder source = new StringBuilder();
+		ShadeMsl.resource("ptgi_pipeline.txt").lines().forEach(name -> source.append(ShadeMsl.resource(name)).append('\n'));
+		return source.toString();
+	}
+
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
 		active = false;
 		resolvedThisFrame = false;
 		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
-				ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("dynlight.metal") + "\n" + ShadeMsl.resource("ptgi.metal") + "\n" + ShadeMsl.resource("ptgi_environment.metal") + "\n" + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("ptgi_far_guides.metal") + "\n" + ShadeMsl.resource("ptgi_entities.metal") + "\n" + ShadeMsl.resource("ptgi_conductor.metal") + "\n" + ShadeMsl.resource("ptgi_pixel.metal") + "\n" + ShadeMsl.resource("ptgi_far.metal") + "\n" + ShadeMsl.resource("ptgi_reflections.metal") + "\n" + ShadeMsl.resource("ptgi_denoise.metal"));
+				ByteBuffer source = MemoryUtil.memUTF8(shaderSource());
 				try {
 					long err = stack.ncalloc(1, 1, 4096);
 					state = (long) Native.NEW.invokeExact(ShadeBindings.ctx(), MemoryUtil.memAddress(source), err, 4096);
