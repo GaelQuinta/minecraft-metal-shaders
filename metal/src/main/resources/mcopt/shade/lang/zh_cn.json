@@ -458,6 +458,8 @@
   "Reconstruct diffuse lighting with MetalFX when available.": "在支持的设备上使用 MetalFX 重建漫反射光照。",
   "Traced block lights": "方块光源追踪",
   "Trace nearby torches and emissive blocks, including their bounced light.": "追踪附近火把及发光方块的直射光和反弹光。",
+  "Metallic light bounces": "金属反射的间接光",
+  "Metals in a labPBR pack reflect light onto other surfaces according to their color and roughness.": "根据 labPBR 资源包中金属的颜色和粗糙度，将光反射到其他表面。",
   "Polished metal reflections": "抛光金属反射",
   "Trace reflections on very smooth metals in a labPBR resource pack.": "为 labPBR 资源包中的高光滑度金属追踪反射。",
   "Traced moving lights": "追踪移动光源",

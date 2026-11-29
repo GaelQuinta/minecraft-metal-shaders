@@ -368,6 +368,21 @@ int main(int argc, char **argv) {
 		NSString *source = fixtureShaders(dir);
 		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
+		if (getenv("GI_VARIANTS_ONLY")) {
+			for (unsigned bits=0;bits<16;bits++) {
+				uint32_t flags=(bits&1 ? GI_RAY_APERTURES : 0) | (bits&2 ? GI_RAY_DISTANT : 0)
+				              | (bits&4 ? GI_RAY_ACTORS : 0) | (bits&8 ? GI_RAY_CONDUCTORS : 0);
+				GiRayPipeline *diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
+				GiRayPipeline *mirror=giRayVariant(s,GI_MIRROR_KERNEL,flags);
+				check(diffuse && mirror,"all GI feature combinations specialize");
+				check(diffuse==giRayVariant(s,GI_DIFFUSE_KERNEL,flags) &&
+				      mirror==giRayVariant(s,GI_MIRROR_KERNEL,flags & ~(GI_RAY_APERTURES|GI_RAY_DISTANT)),
+				      "diffuse and mirror pipeline caches reuse the correct variant");
+				printf("VARIANT apertures=%u distant=%u actors=%u conductors=%u compiled\n",bits&1,(bits>>1)&1,(bits>>2)&1,(bits>>3)&1);
+			}
+			mc_gipixel_free(s);mc_gi_free(g);[ctx.queue release];[ctx.device release];
+			return 0;
+		}
 		int n = 32;
 		GiCell *cells = calloc(n * n * n, sizeof(*cells));
 		for (int z = 0; z < n; z++)
