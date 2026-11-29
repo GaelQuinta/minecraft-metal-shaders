@@ -225,6 +225,11 @@ kernel void gi_pixel_trace(
 	// The validity mask disables denoising; this separate mask only reduces temporal reuse.
 	float distance = length(max(max(changes.minimum.xyz - local, local - changes.maximum.xyz), 0.0));
 	float edited = max(movingReactivity, changes.minimum.w * (1.0 - smoothstep(4.0, 12.0, distance)));
+	for (uint i = 0; i < 3 && changes.earlier[i].minimum.w > 0; i++) {
+		constant GiChangedRegion &region = changes.earlier[i];
+		float oldDistance = length(max(max(region.minimum.xyz-local, local-region.maximum.xyz), 0.0));
+		edited = max(edited, region.minimum.w * (1.0 - smoothstep(4.0, 12.0, oldDistance)));
+	}
 	// Invalidate history at changed nearby receivers on the publication frame. The
 	// geometry may be stationary while the surface that illuminated it has disappeared.
 	// Root translation is known; independently animated limbs still need conservative temporal reuse.

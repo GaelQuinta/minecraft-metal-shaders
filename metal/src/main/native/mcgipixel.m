@@ -93,6 +93,7 @@ typedef struct {
 	simd_int4 sceneOrigin;
 	GiChanges edits;
 	int editFrames;
+	GiChanges earlierEdits[3]; // minimum.w stores the remaining soft-reactive frames.
 	simd_float2 previousComputeJitter;
 } GiPixel;
 #import "mcgipixelmeadow.h"
@@ -655,11 +656,12 @@ static BOOL giPixelLightingChanged(GiPixel *s, const GiPixelParams *p) {
 	}
 	return NO;
 }
-// Retain distant temporal samples across edits. Near changed cells, gently favour new samples
-// for a few frames while keeping spatial denoising enabled. Coalesce rapid successive edits.
+// The newest published geometry can invalidate reprojection on its first frame. Keep
+// the temporal response to older publications spatially separate from that hard reject.
 typedef struct {
 	GiChanges geometry;
 	GiEmitterEdit emitter;
+	GiChanges earlier[3];
 } GiFrameChanges;
 
 static GiFrameChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p, GiEmitterEdit emitter) {
@@ -668,26 +670,37 @@ static GiFrameChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixel
 	BOOL reset = s->reset || p->control.w || !s->sceneSerial || simd_any(origin != s->sceneOrigin);
 	if (reset || g->serial == s->sceneSerial)
 		emitter = (GiEmitterEdit){0};
-	if (reset)
+	if (reset) {
 		s->editFrames = 0;
+		memset(s->earlierEdits, 0, sizeof(s->earlierEdits));
+	}
 	if (g->serial != s->sceneSerial) {
 		if (!reset && g->changes.minimum.w > 0) {
-			if (s->editFrames > 0) {
-				s->edits.minimum.xyz = simd_min(s->edits.minimum.xyz, g->changes.minimum.xyz);
-				s->edits.maximum.xyz = simd_max(s->edits.maximum.xyz, g->changes.maximum.xyz);
-			} else
-				s->edits = g->changes;
+			// On a fifth overlapping publication the oldest has already received four
+			// publication-frame updates. Discard its soft tail, never its original hard reject.
+			if (s->editFrames > 0 && (simd_any(s->edits.minimum.xyz != g->changes.minimum.xyz) ||
+			                          simd_any(s->edits.maximum.xyz != g->changes.maximum.xyz))) {
+				s->earlierEdits[2] = s->earlierEdits[1];
+				s->earlierEdits[1] = s->earlierEdits[0];
+				s->earlierEdits[0] = s->edits;
+				s->earlierEdits[0].minimum.w = s->editFrames;
+			}
+			s->edits = g->changes;
 			s->editFrames = 24;
 		}
 		s->sceneSerial = g->serial;
 		s->sceneOrigin = origin;
 	}
-	GiChanges out = s->edits;
-	out.minimum.w = MIN(1.0f, s->editFrames / 8.0f);
-	out.maximum.w = s->editFrames == 24 ? 1.0f : 0.0f;
-	if (s->editFrames > 0)
-		s->editFrames--;
-	return (GiFrameChanges){out,emitter};
+	GiFrameChanges out = {.geometry = s->edits, .emitter = emitter};
+	out.geometry.minimum.w = MIN(1.0f, s->editFrames / 8.0f);
+	out.geometry.maximum.w = s->editFrames == 24 ? 1.0f : 0.0f;
+	if (s->editFrames > 0) s->editFrames--;
+	for (int i = 0; i < 3 && s->earlierEdits[i].minimum.w > 0; i++) {
+		out.earlier[i] = s->earlierEdits[i];
+		out.earlier[i].minimum.w = MIN(1.0f, s->earlierEdits[i].minimum.w / 8.0f);
+		s->earlierEdits[i].minimum.w--;
+	}
+	return out;
 }
 static BOOL giPrepareEnvironment(GiPixel *s, id<MTLComputeCommandEncoder> c, const GiPixelParams *p) {
 	if (p->environment.w <= 0 || !s->environment || !s->environmentPipeline) return NO;

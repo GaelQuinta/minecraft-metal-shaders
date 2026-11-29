@@ -1,7 +1,9 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Appended to ptgi.metal and ptgi_guides.metal. Trace indirect radiance from visible rasterized surfaces.
+struct GiChangedRegion { float4 minimum, maximum; };
 struct GiChanges {
 	float4 minimum, maximum, emitterMinimum, emitterMaximum;
+	GiChangedRegion earlier[3];
 };
 struct GiGeometry {
 	uint4 info;

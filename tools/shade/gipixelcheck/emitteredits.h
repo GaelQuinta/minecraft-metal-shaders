@@ -93,3 +93,58 @@ static void checkDistantShadowEdits(GiPixel *s, GiState *g, Enc *e, id<MTLTextur
 		}
 	}
 }
+
+// Two different walls outside the center receiver lie on opposite sides of it.
+// Neither changes its point light. Their enclosing AABB would intersect that receiver
+// or its shadow ray. Then move a real shutter and change the distant source itself.
+static void checkSeparatedEdits(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,
+                                GiPixelParams p, GiCell *cells, GiParams *gp) {
+	int n=gp->info[0];
+	memset(cells,0,(size_t)n*n*n*sizeof(*cells));
+	for(int y=0;y<n;y++) for(int x=0;x<n;x++) cells[giIndex(x,y,6,n)].albedo[3]=1;
+	p.grid.x=-16; p.sun=p.sky=(simd_float4){0}; p.settings.w=3;
+	GiCell *light=&cells[giIndex(16,9,27,n)]; light->emission[0]=3;
+	for(int state=0;state<12;state++) {
+		if(state>=1 && state<=4) {
+			int x=(state==1 || state==3) ? 0 : 31, z=state<=2 ? 7 : 22;
+			for(int y=6;y<=12;y++) cells[giIndex(x,y,z,n)].albedo[3]=1;
+		} else if(state==5 || state==6) {
+			for(int y=4;y<14;y++) for(int x=13;x<20;x++) cells[giIndex(x,y,22,n)].albedo[3]=state==5;
+		} else if(state==7 || state==8) light->emission[0]=state==7 ? 0 : 3;
+		else if(state==9) cells[giIndex(20,8,8,n)].albedo[3]=1;
+		else if(state==10) cells[giIndex(0,8,30,n)].albedo[3]=1;
+		publish(g,cells,gp);
+		if(state==11) {
+			for(int f=0;f<24;f++) {
+				p.control=(simd_uint4){1,1,200u+f,0};
+				check(mc_gipixel_resolve(s,g,e,scene,depth,&p)>=2,"settle local change");finish(e);
+			}
+		}
+		p.control=(simd_uint4){1,1,100u+state,state==0};
+		check(mc_gipixel_resolve(s,g,e,scene,depth,&p)>=2,"trace separated edits");
+		int w=s->w/2,h=s->h/3,pitch=(w*4+255)&~255,off=pitch*h;
+		id<MTLBuffer> data=[e->ctx->device newBufferWithLength:2*off options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> b=[mc_frame_cmd(e) blitCommandEncoder];
+		MTLOrigin origin=MTLOriginMake((s->w-w)/2,(s->h-h)/2,0); MTLSize size=MTLSizeMake(w,h,1);
+		[b copyFromTexture:s->motion sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+		           toBuffer:data destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:off];
+		[b copyFromTexture:s->reactive sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+		           toBuffer:data destinationOffset:off destinationBytesPerRow:pitch destinationBytesPerImage:off];
+		[b endEncoding];finish(e);
+		int hard=0,soft=0;
+		for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+			uint8_t *row=(uint8_t *)data.contents+y*pitch;
+			hard+=fabs((float)((_Float16 *)row)[2*x])>=s->w;
+			soft+=row[off+x]>0;
+		}
+		[data release];
+		double raw=readMean(e,s->raw,0,0);
+		printf("SEPARATED-EDITS state=%d samples=%d hard=%d soft=%d raw=%.8f\n",state,w*h,hard,soft,raw);fflush(stdout);
+		if(state>=1 && state<=4) check(!hard && !soft,"unrelated publications preserve central history and weight");
+		if(state>=5 && state<=8) check(hard==w*h,"genuine shadow or source edit rejects old radiance");
+		if(state==9) check(hard>0 && soft==w*h,"near changed surface rejects stale history");
+		if(state==10) check(!hard && soft==w*h,"previously changed surface retains its own soft reactivity");
+		if(state==11) check(!hard && !soft,"soft reactivity expires after 24 frames");
+		check((state==5 || state==7) ? raw<1e-8 : raw>.0001,"actual light tracks shutter/source only");
+	}
+}
