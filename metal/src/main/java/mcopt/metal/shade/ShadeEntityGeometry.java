@@ -17,7 +17,7 @@ import net.minecraft.world.entity.item.ItemEntity;
 
 /** Snapshots this frame's actual posed model draws before opaque GI is resolved. */
 public final class ShadeEntityGeometry {
-	private static final String KEY = "mcopt.shade.ptgi.entityGeometry";
+	static final String KEY = "mcopt.shade.ptgi.entityGeometry";
 	private static final boolean STATS = Boolean.getBoolean(KEY + ".stats");
 	private static long recording, nextLog;
 	private static boolean enabled;
