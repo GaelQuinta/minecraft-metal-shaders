@@ -29,6 +29,7 @@ import static java.lang.foreign.ValueLayout.*;
 final class ShadeChunkGi {
 	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
 	private static final long SCAN_BUDGET_NS = 950_000;
+	private static boolean architecture = true;
 	private static final ShadeGiSections sections = new ShadeGiSections();
 	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
 	private static ShadeEndColumns.Column scanningColumn;
@@ -60,7 +61,7 @@ final class ShadeChunkGi {
 		static final MethodHandle NEW = fn("mc_gi_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			POLL = fn("mc_gi_poll_publish", JAVA_INT, JAVA_LONG, JAVA_INT),
 			DETAIL = fn("mc_gi_details", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
-			PUT = fn("mc_gi_chunk_put", JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			PUT = fn("mc_gi_chunk_put_models", JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
 			SUBMIT = fn("mc_gi_chunks_submit", JAVA_INT, JAVA_LONG, JAVA_LONG),
 			FREE = action("mc_gi_free", JAVA_LONG),
 			TRIM = action("mc_gi_chunks_trim", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
@@ -122,7 +123,9 @@ final class ShadeChunkGi {
 		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 		float emission = ShadePbr.strength("emission");
 		boolean waterChanged = ShadeGiMaterials.updateWater();
-		if (lightStrength != strength || pbrStrength != emission || waterChanged) {
+		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
+		if (lightStrength != strength || pbrStrength != emission || waterChanged || captureModels != architecture) {
+			architecture = captureModels;
 			lightStrength = strength;
 			pbrStrength = emission;
 			sections.invalidate();
@@ -204,14 +207,18 @@ final class ShadeChunkGi {
 			int lx = cursor & 15, ly = cursor>>4 & 15, lz = cursor>>8;
 			BlockState block = palette == null ? AIR : palette.valueFor(indices[(ly<<8) | (lz<<4) | lx]);
 			pos.set(ox+lx, oy+ly, oz+lz);
-			float[] shape = shape(block, level, pos);
-			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 : shape.length > 0 ? 2 : 0;
+			var model = !architecture || block.isSolidRender() || block.isAir() ? null : ShadeGiArchitecture.get(block, pos);
+			boolean modeled = model != null && model.count() > 0;
+			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
+			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 :
+				modeled || shape.length > 0 ? 2 : 0;
 			int off = cursor * ShadeGiMaterials.STRIDE;
 			cells.putFloat(off+12, solid);
 			cells.putFloat(off+16, scanningColumn != null ? scanningColumn.visibility(lx,oy+ly,lz) :
 				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
+			if (solid == 2 && modeled) cells.putFloat(off+24, -(model.first()+1)).putFloat(off+28, model.count());
 			if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
@@ -231,7 +238,7 @@ final class ShadeChunkGi {
 			uploadedDetails = ShadeGiTextures.count(); uploadedPixels = ShadeGiTextures.pixels();
 		}
 		var key = scanning.key;
-		int put = (int) Native.PUT.invokeExact(state, key.x(), key.y(), key.z(), MemoryUtil.memAddress(cells), MemoryUtil.memAddress(boxes), boxCount);
+		int put = (int) Native.PUT.invokeExact(state, key.x(), key.y(), key.z(), MemoryUtil.memAddress(cells), MemoryUtil.memAddress(boxes), boxCount, ShadeGiArchitecture.address(), ShadeGiArchitecture.count());
 		if (put == 0) throw new IllegalStateException("Could not build GI section " + key);
 		changed |= put == 1;
 		sections.completed(scanning);

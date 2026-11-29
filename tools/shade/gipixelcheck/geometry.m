@@ -61,11 +61,12 @@ kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device 
 	if (hit.type == intersection_type::none)
 		return;
 	float3 n;
-	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n);
+	uint model = 0;
+	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n, &model);
 	float3 cell = float3(index % side, (index / side) % side, index / (side*side));
 	out[id].hit = float4(hit.distance, cells[index].albedo.w, float(index), float(hit.geometry_id));
 	out[id].color = float4(
-	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels),
+	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels, nullptr, model),
 	    dot(n, float3(1, 2, 3)));
 }
 )";
@@ -325,6 +326,56 @@ static void farScene(Fixture *f, NSString *dir) {
 	free(hit);
 	printf("PASS 96-block volume: 216 sections, distant material at 41 blocks, outer absorbers and emitter bins\n");
 }
+static void architecture(Fixture *f, NSString *dir) {
+	// A physical gap separates two finite rails. An alpha aperture opens through the low rail.
+	const int n = 32, x = 10, y = 10, z = 10;
+	memset(f->cells, 0, n * n * n * sizeof(GiCell));
+	GiCell *section = calloc(4096, sizeof(GiCell));
+	check(section != NULL, "architecture section allocation");
+	GiCell *cell = section + giIndex(x, y, z, 16);
+	cell->albedo[3] = 2;
+	cell->sky[2] = -1;
+	cell->sky[3] = 2;
+	section[giIndex(12, y, z, 16)].albedo[3] = 1;
+	GiModelFace rails[] = {
+	    {.minimum = {8192, 0, 0}, .maximum = {8192, 12288, 32768}, .flags = 8, .material = 2},
+	    {.minimum = {16384, 20480, 0}, .maximum = {16384, 32768, 32768}, .flags = 0, .material = 2}};
+	uint32_t texels[] = {0xffff0000, 0x00000000, 0xff00ff00, 0xff0000ff};
+	GiDetail texture = {.u = {0, 0, 1, 0}, .v = {0, 1, 0, 0}, .texture = {0, 2, 2, 0}, .mean = {.33, .33, .33, 0}};
+	check(mc_gi_details(f->g, &texture, 1, texels, 4), "architecture materials");
+	for (int sz = 0; sz < 2; sz++)
+		for (int sy = 0; sy < 2; sy++)
+			for (int sx = 0; sx < 2; sx++) {
+				const GiCell *data = (!sx && !sy && !sz) ? section : f->cells;
+				check(mc_gi_chunk_put_models(f->g, sx, sy, sz, data, NULL, 0, rails, 2) > 0, "baked section upload");
+			}
+	check(mc_gi_chunks_submit(f->g, &f->gp), "architecture TLAS");
+	int status = 0;
+	for (int i = 0; i < 10000 && !status; i++) {
+		status = mc_gi_poll_publish(f->g, 1);
+		if (!status)
+			usleep(1000);
+	}
+	check(status == 1, "architecture publication");
+	TestRay rays[4];
+	const float yz[4][2] = {{.2, .25}, {.2, .75}, {.5, .25}, {.8, .75}};
+	for (int i = 0; i < 4; i++)
+		rays[i] = (TestRay){.origin = {8, y + yz[i][0], z + yz[i][1], 0}, .direction = {1, 0, 0, 7}};
+	TestHit *h = query(f, dir, rays, 4);
+
+	check(h[0].hit.y == 2 && fabs(h[0].hit.x - 2.25) < 1e-5 && fabs(h[0].color.x - 1) < 1e-5 && h[0].color.y == 0,
+	      "cutout rail keeps actual depth and unmodified material texel");
+	check(h[1].hit.y == 1 && fabs(h[1].hit.x - 4) < 1e-5, "alpha aperture reaches the donor");
+	check(h[2].hit.y == 1 && fabs(h[2].hit.x - 4) < 1e-5, "physical opening between rails reaches donor");
+	check(h[3].hit.y == 2 && fabs(h[3].hit.x - 2.5) < 1e-5 && fabs(h[3].color.z - 1) < 1e-5 && h[3].color.w == -1,
+	      "opaque rail keeps separate planar depth, normal and authored UVs");
+	printf(
+	    "ARCHITECTURE depths=%.3f,%.3f,%.3f,%.3f opaque rail, alpha aperture, geometric aperture and colored rail\n",
+	    h[0].hit.x, h[1].hit.x, h[2].hit.x, h[3].hit.x);
+	free(h);
+	free(section);
+}
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		check(argc == 2, "shader directory argument");
@@ -337,6 +388,7 @@ int main(int argc, char **argv) {
 		f.g = mc_gi_new(&f.ctx, error, sizeof(error));
 		check(f.g != NULL, error);
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
+		architecture(&f, [NSString stringWithUTF8String:argv[1]]);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
 		farScene(&f, [NSString stringWithUTF8String:argv[1]]);

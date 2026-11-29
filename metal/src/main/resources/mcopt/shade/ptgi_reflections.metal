@@ -128,15 +128,18 @@ kernel void gi_pixel_mirror(
 	                            hit.triangle_barycentric_coord, direction, normal, albedo);
 	if (!actor) {
 		float3 faceNormal;
-		uint index = giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,n,faceNormal);
+		uint model = 0;
+		uint index =
+		    giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, faceNormal, &model);
 		device const GiCell &cell = cells[index];
-		if (cell.albedo.w <= 0 || (dot(faceNormal,-direction) <= 0 && cell.albedo.w != 3)) {
+		if (cell.albedo.w <= 0 || (dot(faceNormal, -direction) <= 0 && cell.albedo.w != 3 && !model)) {
 			replaced.write(half4(0), xy);
 			return;
 		}
 		normal = dot(faceNormal,-direction) <= 0 ? -faceNormal : faceNormal;
 		block = uint3(index % n,(index/n) % n,index/(n*n));
-		albedo = giTexturedMaterial(cell,faceNormal,hitPosition-float3(block),details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr);
+		albedo = giTexturedMaterial(cell, faceNormal, hitPosition - float3(block), details, texels,
+		                            GI_HAS_CONDUCTORS ? &conductor : nullptr, model);
 		radiance = giMirrorEmission(cell,hitPosition-float3(block),faceNormal,albedo,sampler);
 	}
 	GiScatter scatter=giMaterialScatter(albedo,-direction,conductor,p.conductor.x);

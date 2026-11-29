@@ -67,6 +67,7 @@ final class ShadeGiMaterials {
 		glassDensity.clear();
 		colors.clear();
 		ShadeGiTextures.clear();
+		ShadeGiArchitecture.clear();
 	}
 
 	static boolean reloadChanged() {
@@ -299,6 +300,10 @@ final class ShadeGiMaterials {
 			packFaces(ByteBuffer.wrap(untinted).order(ByteOrder.LITTLE_ENDIAN), 0, faces, state, null, null, emissive);
 		}
 		return new Material(faces, untinted, detailed, emissive);
+	}
+
+	static float[] mean(TextureAtlasSprite sprite) {
+		return colors.computeIfAbsent(sprite, ShadeGiMaterials::average);
 	}
 
 	private static float[] average(TextureAtlasSprite sprite) {

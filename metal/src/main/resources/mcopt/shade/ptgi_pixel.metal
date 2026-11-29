@@ -29,13 +29,15 @@ bool gi_cutout(float2 bary [[barycentric_coord]], device const GiCutout *data [[
 	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
 	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
 }
-static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local, device const GiDetail *details,
-								 device const uint *texels, thread uint *conductor = nullptr) {
+static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local,
+                                 device const GiDetail *details, device const uint *texels,
+                                 thread uint *conductor = nullptr, uint modelMaterial = 0) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = cell.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
-	if (face.w < 2)
+	uint material = modelMaterial ? modelMaterial : uint(face.w);
+	if (material < 2)
 		return giMaterial(cell, normal);
-	GiDetail m = details[uint(face.w) - 2];
+	GiDetail m = details[material - 2];
 	float4 p = float4(local, 1);
 	float2 uv = float2(dot(m.u, p), dot(m.v, p));
 	uint2 xy = min(uint2(saturate(uv) * float2(m.texture.yz)), m.texture.yz - 1);
@@ -49,7 +51,7 @@ static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float
 	float3 srgb = float3((packed >> 16) & 255u, (packed >> 8) & 255u, packed & 255u) / 255.0;
 	float3 linear = select(srgb / 12.92, pow((srgb + .055) / 1.055, float3(2.4)), srgb > .04045);
 	// Face RGB already includes the biome tint. Divide out only the untinted average.
-	return clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
+	return modelMaterial ? linear : clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
 }
 struct GiLight {
 	float4 position, power, distribution, areaDistribution;
@@ -569,11 +571,14 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 // BLAS primitive IDs are local to each geometry descriptor. Every pair of
 // consecutive triangles belongs to the same axis-aligned voxel or partial-box quad.
 static uint giHitCell(uint primitiveID, uint geometryID, GiGeometry instance, device const ushort *faces, uint n,
-                      thread float3 &materialNormal) {
-	uint packed = faces[instance.info[geometryID] + (primitiveID >> 1)];
+                      thread float3 &materialNormal, thread uint *modelMaterial = nullptr) {
+	uint index = instance.info[geometryID] + (primitiveID >> 1);
+	uint packed = faces[index];
+	if (modelMaterial)
+		*modelMaterial = packed & 0x8000u ? faces[index + instance.info.z] : 0;
 	uint local = packed & 4095u;
 	uint3 cell = uint3(local & 15u, (local >> 4) & 15u, local >> 8) + uint3(instance.origin.xyz);
-	materialNormal = giFaceNormal(packed >> 12);
+	materialNormal = giFaceNormal((packed >> 12) & 7u);
 	return giIndex(cell, n);
 }
 // The near scene contains exact Minecraft geometry, including roofs, tunnels and cutouts.
@@ -705,7 +710,8 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 		return 0;
 	float3 normal;
 	uint side = uint(p.grid.w);
-	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal);
+	uint model = 0;
+	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, normal, &model);
 	float3 materialNormal = normal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -d) <= 0)
 		normal = -normal;
@@ -714,7 +720,8 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	float3 world = origin + d * hit.distance;
 	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
 	uint map = 0;
-	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, world - block, sampler.details, sampler.texels, &map);
+	float3 f0 =
+	    giTexturedMaterial(cells[cell], materialNormal, world - block, sampler.details, sampler.texels, &map, model);
 	if ((map & 255u) != 255u || (map >> 8) == 0)
 		return 0;
 	float3 toSky = world + normal * .002;
@@ -851,7 +858,9 @@ static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAccel
 		return 0;
 	float3 materialNormal;
 	uint side = uint(p.grid.w);
-	uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal);
+	uint model = 0;
+	uint cell =
+	    giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal, &model);
 	float3 normal = materialNormal;
 	if (cells[cell].albedo.w == 3 && dot(normal, -chosen.direction) <= 0)
 		normal = -normal;
@@ -860,7 +869,8 @@ static float3 giRelayedPoint(float3 origin, float3 n, GiScatter scatter, GiAccel
 	float3 point = origin + chosen.direction * hit.distance;
 	float3 block = float3(cell % side, (cell / side) % side, cell / (side * side));
 	uint map = 0;
-	float3 f0 = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, &map);
+	float3 f0 =
+	    giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, &map, model);
 	if ((map & 255u) != 255u || (map >> 8) == 0)
 		return 0;
 	float3 start = point + normal * .002, second = lamp.position - start;
@@ -1048,18 +1058,22 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
 			float3 materialNormal;
-			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal);
+			uint model = 0;
+			uint cellIndex = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n,
+			                           materialNormal, &model);
 			normal = materialNormal;
 			solarDonor = GI_HAS_APERTURES && cells[cellIndex].albedo.w == 1;
 			if (dot(normal, -direction) <= 0) {
-				if (cells[cellIndex].albedo.w == 3) normal = -normal;
+				if (cells[cellIndex].albedo.w == 3 || model)
+					normal = -normal;
 				else break;
 			}
 			if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
 				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
-			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels, GI_HAS_CONDUCTORS ? &conductor : nullptr);
+			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
+			                            GI_HAS_CONDUCTORS ? &conductor : nullptr, model);
 		}
 		if (bounce == bounces) break;
 		origin = hitPosition + normal * .002;
@@ -1166,13 +1180,19 @@ kernel void gi_pixel_trace(
 	int side = int(p.grid.w);
 	bool valid = !guide.mirror && !guide.far && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
-	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 && cells[giIndex(uint3(air), side)].albedo.w == 3) {
+	if (valid && !guide.entity && cells[giIndex(uint3(solid), side)].albedo.w == 0 &&
+	    (cells[giIndex(uint3(air), side)].albedo.w == 3 ||
+	     (cells[giIndex(uint3(air), side)].albedo.w == 2 && cells[giIndex(uint3(air), side)].sky.z < 0))) {
 		int3 swap = solid;
 		solid = air;
 		air = swap;
 	}
-	if (valid && guide.foliage)
-		valid = cells[giIndex(uint3(solid), side)].albedo.w == 3;
+	if (valid && guide.foliage) {
+		// Terrain's cutout draw also contains door windows, trapdoors and iron bars.
+		// Require an actual captured model or a leaf at this rasterized surface.
+		device const GiCell &cutout = cells[giIndex(uint3(solid), side)];
+		valid = cutout.albedo.w == 3 || (cutout.albedo.w == 2 && cutout.sky.z < 0);
+	}
 	if (valid && !guide.entity)
 		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 && cells[giIndex(uint3(solid), side)].albedo.w < 4 &&
 		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||

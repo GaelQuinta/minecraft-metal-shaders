@@ -287,7 +287,8 @@ typedef struct { uint8_t u0, v0, u1, v1; } GiMirrorRect;
 typedef struct GiChunk {
 	atomic_int refs;
 	int x, y, z, boxCount;
-	uint32_t opaqueFaces, faceCount;
+	uint32_t opaqueFaces, faceCount, firstModel;
+	uint16_t *modelMaterials;
 	GiSectionCells cells;
 	GiBox *boxes;
 	uint16_t *faces, *portalCorners;
@@ -312,6 +313,7 @@ static void giChunkFree(GiChunk *c) {
 	free(c->cells.indices);
 	free(c->boxes);
 	free(c->faces);
+	free(c->modelMaterials);
 	free(c->portalCorners);
 	free(c->mirrorRects);
 	[c->scene release];
@@ -381,8 +383,50 @@ static BOOL giFace(GiVertices *v, simd_float3 min, simd_float3 max, int axis, in
 	return YES;
 }
 // Returns 1 changed, 2 identical, 0 allocation/build failure. GPU work is queued, never waited on.
-int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount) {
-	if (s->failed || boxCount < 0 || boxCount > 4096 * 16)
+// Baked model rectangles, quantized in units of 1/32768 block. Transparent quads
+// and non-rectangular models retain their normal renderer treatment.
+typedef struct {
+	uint16_t minimum[3], maximum[3], flags, material;
+} GiModelFace;
+_Static_assert(sizeof(GiModelFace) == 16, "GI baked face ABI");
+static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids, unsigned idCount,
+                         const GiModelFace *models, int modelCount, int detailCount, bool cutout) {
+	for (unsigned i = 0; i < idCount; i++) {
+		int cell = ids[i], first = -(int)cells[cell].sky[2] - 1, count = (int)cells[cell].sky[3];
+		if (!models || first < 0 || count < 1 || count > 96 || first > modelCount - count)
+			return false;
+		int p[3] = {cell & 15, (cell >> 4) & 15, cell >> 8};
+		for (int j = 0; j < count; j++) {
+			const GiModelFace *face = models + first + j;
+			if (((face->flags & 8) != 0) != cutout)
+				continue;
+			unsigned direction = face->flags & 7;
+			if (direction >= 6 || face->material < 2 || face->material - 2 >= detailCount)
+				return false;
+			int axis = direction / 2, sign = (direction & 1) ? 1 : -1;
+			if ((face->flags & 16) && face->minimum[axis] == (sign > 0 ? 32768 : 0)) {
+				int nb = p[axis] + sign;
+				if (nb >= 0 && nb < 16 && cells[cell + sign * (1 << (4 * axis))].albedo[3] == 1)
+					continue;
+			}
+			simd_float3 lo, hi;
+			for (int a = 0; a < 3; a++) {
+				lo[a] = p[a] + face->minimum[a] * (1.f / 32768);
+				hi[a] = p[a] + face->maximum[a] * (1.f / 32768);
+			}
+			if (!giFace(v, lo, hi, axis, sign, cell))
+				return false;
+			v->faces[v->count / 6 - 1] |= 0x8000;
+			// w is scratch metadata. The BLAS reads only the XYZ vertex components.
+			for (int k = 1; k <= 6; k++)
+				v->data[v->count - k].w = face->material;
+		}
+	}
+	return true;
+}
+int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount,
+                           const GiModelFace *models, int modelCount) {
+	if (s->failed || boxCount < 0 || boxCount > 4096 * 16 || modelCount < 0 || modelCount > 65536)
 		return 0;
 	GiChunk *old = giChunkFind(s, x, y, z);
 	if (old && old->boxCount == boxCount && giSameSection(&old->cells, cells) &&
@@ -406,7 +450,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		}
 		if (boxCount)
 			memcpy(c->boxes, boxes, boxCount * sizeof(*boxes));
-		uint16_t corners[4096];
+		uint16_t corners[4096], modeled[4096];
+		unsigned modeledCount = 0;
 		for (uint32_t id = 0; id < c->cells.count; id++) {
 			const GiCell *m = c->cells.materials + id;
 			if (m->albedo[3] != 0)
@@ -422,6 +467,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 				if (mask)
 					corners[c->cornerCount++] = (uint16_t)(i | (mask << 12));
 			}
+			if (cells[i].albedo[3] == 2 && cells[i].sky[2] < 0)
+				modeled[modeledCount++] = (uint16_t)i;
 			float height = giSolidHeight(&cells[i]);
 			if (height <= 0) continue;
 			int p[3] = {i % 16, (i / 16) % 16, i / 256};
@@ -454,6 +501,9 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 						break;
 				}
 		}
+		int detailCount = (int)(s->details.length / sizeof(GiDetail));
+		if (ok)
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, false);
 		c->opaqueFaces = (uint32_t)(v.count / 6);
 		// Leaves are a separate non-opaque geometry. Solid triangles retain the hardware
 		// fast path; only cutout triangles invoke an intersection function.
@@ -475,6 +525,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 							break;
 					}
 			}
+		if (ok)
+			ok = giModelQuads(&v, cells, modeled, modeledCount, models, modelCount, detailCount, true);
 		if (c->cornerCount) {
 			c->portalCorners = malloc(c->cornerCount * sizeof(*corners));
 			if (c->portalCorners)
@@ -484,6 +536,21 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		}
 		c->faces = v.faces;
 		c->faceCount = (uint32_t)(v.count / 6);
+		c->firstModel = c->faceCount;
+		if (modeledCount && ok)
+			for (uint32_t f = 0; f < c->faceCount; f++) {
+				if (!(c->faces[f] & 0x8000))
+					continue;
+				if (!c->modelMaterials) {
+					c->firstModel = f;
+					c->modelMaterials = calloc(c->faceCount - f, sizeof(uint16_t));
+					if (!c->modelMaterials) {
+						ok = NO;
+						break;
+					}
+				}
+				c->modelMaterials[f - c->firstModel] = (uint16_t)v.data[f * 6].w;
+			}
 		if (!ok) {
 			free(v.data);
 			giChunkFree(c);
@@ -522,13 +589,12 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 				const GiDetail *detail = s->details.contents;
 				for (size_t t = 0; t < cutCount; t++) {
 					simd_float4 *a = v.data + (c->opaqueFaces * 6) + t * 3;
-					int cell = a[0].w;
-					simd_float3 normal = simd_cross(a[1].xyz - a[0].xyz, a[2].xyz - a[0].xyz);
-					int axis = fabsf(normal.x) > .5   ? 0
-					           : fabsf(normal.y) > .5 ? 1
-					                                  : 2,
-					    face = axis * 2 + (normal[axis] > 0);
-					int id = (int)cells[cell].faces[face][3] - 2;
+					uint32_t index = c->opaqueFaces + (uint32_t)t / 2;
+					uint16_t packed = c->faces[index];
+					int cell = packed & 4095, face = (packed >> 12) & 7;
+					int id = (packed & 0x8000 ? c->modelMaterials[index - c->firstModel]
+					                          : (int)cells[cell].faces[face][3]) -
+					         2;
 					if (id < 0 || id >= s->details.length / sizeof(GiDetail)) {
 						[cutout release];
 						free(v.data);
@@ -591,19 +657,24 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 		return 1;
 	}
 }
+int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount) {
+	return mc_gi_chunk_put_models(s, x, y, z, cells, boxes, boxCount, NULL, 0);
+}
+
 // Assemble only metadata and immutable shading buffers. Unchanged section acceleration
 // structures are reused, including after the camera crosses a section boundary.
 #include "mcgiconductors.h"
 static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count) {
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
-		size_t faceCount = 0, materialCount = 0;
+		size_t faceCount = 0, modelWords = 0, materialCount = 0;
 		NSMutableArray *leaves = [NSMutableArray array];
 		for (int i = 0; i < count; i++) {
 			materialCount += selected[i]->cells.count;
 			if (selected[i]->scene) {
 				[leaves addObject:selected[i]->scene];
 				faceCount += selected[i]->faceCount;
+				modelWords += selected[i]->faceCount - selected[i]->firstModel;
 			}
 		}
 		id<MTLDevice> d = s->ctx->device;
@@ -621,7 +692,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		simd_int3 relayLow = {127, 127, 127}, relayHigh = {0};
 		unsigned relayNormals = 0;
 		next.texels = [s->texels retain];
-		next.faces = [d newBufferWithLength:MAX(1, faceCount) * sizeof(uint16_t)
+		next.faces = [d newBufferWithLength:MAX(1, faceCount + modelWords) * sizeof(uint16_t)
 		                            options:MTLResourceStorageModeShared];
 		size_t denseBytes = total * sizeof(GiCell);
 		size_t paletteBytes = total * sizeof(uint32_t) + materialCount * sizeof(GiCell);
@@ -673,7 +744,11 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 				giConductorBounds(c, s->materialRevision, (simd_int3){x, y, z}, relayMaterials, &relayLow, &relayHigh,
 								  &relayNormals, &hasConductor, mirrorRects);
 			memcpy((uint16_t *)next.faces.contents + offset, c->faces, c->faceCount * sizeof(uint16_t));
-			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, 0, 0},
+			uint32_t appended = c->faceCount - c->firstModel;
+			if (appended)
+				memcpy((uint16_t *)next.faces.contents + offset + c->faceCount, c->modelMaterials,
+				       appended * sizeof(uint16_t));
+			meta[index] = (GiGeometry){.info = {(uint32_t)offset, (uint32_t)offset + c->opaqueFaces, appended, 0},
 			                           .origin = {x, y, z, 0}};
 			inst[index] = (MTLAccelerationStructureInstanceDescriptor){0};
 			inst[index].transformationMatrix.columns[0].x = 1;
@@ -686,7 +761,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			inst[index].accelerationStructureIndex = index;
 			inst[index].options = 0; // Respect opaque/cutout geometry flags.
 			index++;
-			offset += c->faceCount;
+			offset += c->faceCount + appended;
 		}
 		if (relayNormals)
 			next.relayedSun = (simd_uint4){giRelayedSunPoint(relayLow), giRelayedSunPoint(relayHigh), relayNormals, 0};
@@ -726,7 +801,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		for (int i = 0; i < count; i++) {
 			GiChunk *c = selected[i];
 			s->bytes += c->cells.count * sizeof(GiCell) + (c->cells.indices ? 4096 * sizeof(uint16_t) : 0) +
-			            c->boxCount * sizeof(GiBox) + (c->faceCount + c->cornerCount) * sizeof(uint16_t) +
+			            c->boxCount * sizeof(GiBox) +
+			            (c->faceCount + c->cornerCount + c->faceCount - c->firstModel) * sizeof(uint16_t) +
 			            c->scene.size;
 		}
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +

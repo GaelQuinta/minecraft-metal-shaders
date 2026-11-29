@@ -53,27 +53,37 @@ final class ShadeGiTextures {
 	static float[][] mapping(BakedQuad q) {
 		if (q == null)
 			return null;
+		return mapping(q, true);
+	}
+	static float[][] mapping(BakedQuad q, boolean cube) {
 		var normal = q.direction().getUnitVec3f();
 		int axis = Math.abs(normal.x()) > .5 ? 0 : Math.abs(normal.y()) > .5 ? 1 : 2;
 		int a = (axis + 1) % 3, b = (axis + 2) % 3;
-		float plane = normal.get(axis) > 0 ? 1 : 0;
+		float plane = q.position0().get(axis);
+		if (cube && Math.abs(plane - (normal.get(axis) > 0 ? 1 : 0)) > .00001f) return null;
+		float minU = 1, minV = 1, maxU = 0, maxV = 0;
+		for (int k = 0; k < 4; k++) {
+			var v = q.position(k);
+			if (Math.abs(v.get(axis) - plane) > .00001f) return null;
+			minU = Math.min(minU, v.get(a)); maxU = Math.max(maxU, v.get(a));
+			minV = Math.min(minV, v.get(b)); maxV = Math.max(maxV, v.get(b));
+		}
+		if (maxU - minU <= .00001f || maxV - minV <= .00001f) return null;
+		if (cube && (Math.abs(minU) + Math.abs(minV) + Math.abs(1-maxU) + Math.abs(1-maxV) > .00001f)) return null;
 		int corners = 0;
 		for (int k = 0; k < 4; k++) {
-			var p = q.position(k);
-			if (Math.abs(p.get(axis) - plane) > .00001)
-				return null;
-			float u = p.get(a), v = p.get(b);
-			if (Math.min(Math.abs(u), Math.abs(u - 1)) > .00001 || Math.min(Math.abs(v), Math.abs(v - 1)) > .00001)
-				return null;
-			corners |= 1 << ((u > .5 ? 1 : 0) + (v > .5 ? 2 : 0));
+			var v = q.position(k);
+			if (Math.min(Math.abs(v.get(a) - minU), Math.abs(v.get(a) - maxU)) > .00001f ||
+				Math.min(Math.abs(v.get(b) - minV), Math.abs(v.get(b) - maxV)) > .00001f) return null;
+			corners |= 1 << ((v.get(a) > (minU+maxU)*.5f ? 1 : 0) + (v.get(b) > (minV+maxV)*.5f ? 2 : 0));
 		}
-		if (corners != 15)
-			return null;
+		if (corners != 15) return null;
 		var p = q.position0();
 		var e1 = new org.joml.Vector3f(q.position1()).sub(p);
 		var e2 = new org.joml.Vector3f(q.position3()).sub(p);
-		if (Math.abs(e1.lengthSquared() - 1) > .00001 || Math.abs(e2.lengthSquared() - 1) > .00001 || Math.abs(e1.dot(e2)) > .00001)
-			return null;
+		if (Math.abs(e1.dot(e2)) > .00001f) return null;
+		e1.div(e1.lengthSquared());
+		e2.div(e2.lengthSquared());
 		var sprite = q.materialInfo().sprite();
 		float[][] out = new float[2][4];
 		for (int dim = 0; dim < 2; dim++) {
@@ -97,7 +107,9 @@ final class ShadeGiTextures {
 		return Float.intBitsToFloat((int) (dim == 0 ? uv >>> 32 : uv));
 	}
 	static int register(BakedQuad q, float[] mean) {
-		float[][] mapping = mapping(q);
+		return register(q, mean, mapping(q));
+	}
+	static int register(BakedQuad q, float[] mean, float[][] mapping) {
 		if (mapping == null)
 			return 1;
 		Texture t = textures.computeIfAbsent(q.materialInfo().sprite(), ShadeGiTextures::load);

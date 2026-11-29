@@ -57,11 +57,11 @@ static void giConductorBounds(GiChunk *section, uint64_t revision, simd_int3 off
 		const uint8_t *flags = materials.bytes;
 		size_t count = materials.length;
 		for (unsigned i = 0; i < section->faceCount; i++) {
-			unsigned quad = section->faces[i], local = quad & 4095, face = quad >> 12;
+			unsigned quad = section->faces[i], local = quad & 4095, face = (quad >> 12) & 7;
 			if (face >= 6)
 				continue;
 			const GiCell *c = giSectionCell(&section->cells, local);
-			int id = (int)c->faces[face][3] - 2;
+			int id = (quad & 0x8000 ? section->modelMaterials[i - section->firstModel] : (int)c->faces[face][3]) - 2;
 			if (id < 0 || (size_t)id >= count || !flags[id])
 				continue;
 			section->hasConductor = true;
