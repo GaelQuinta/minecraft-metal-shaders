@@ -90,12 +90,19 @@ public final class FrameGen {
 	}
 
 	public static String status() {
+		if (unavailable) return " · MetalFX interpolation unavailable";
 		return instance == null ? "" : instance.status;
 	}
 
+	public static boolean unavailable() { return unavailable; }
+
 	public static void levelDrawn(RenderTarget main, Matrix4fc projection, CameraRenderState state,
 								  boolean consistentDepth) {
-		if (!requested() || unavailable || !inGame())
+		if (!requested()) {
+			unavailable = false;
+			return;
+		}
+		if (unavailable || !inGame())
 			return;
 		try {
 			if (instance == null) {
@@ -106,9 +113,9 @@ public final class FrameGen {
 			}
 			instance.record(main, projection, state, consistentDepth);
 		} catch (RuntimeException | LinkageError e) {
-			unavailable = true;
 			System.err.println("[mcopt] MetalFX frame interpolation unavailable: " + e.getMessage());
 			release();
+			unavailable = true;
 		}
 	}
 
@@ -411,6 +418,7 @@ public final class FrameGen {
 	}
 
 	static void release() {
+		unavailable = false;
 		FrameGen g = instance;
 		if (g == null)
 			return;

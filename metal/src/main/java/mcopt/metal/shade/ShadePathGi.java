@@ -66,13 +66,13 @@ public final class ShadePathGi {
 		return enabled() && Live.b("mcopt.shade.ptgi.blockLights", true) && Live.b("mcopt.shade.ptgi.movingLights", true);
 	}
 
-	/** Render-thread presentation policy. Menus and unsupported worlds use the regular presenter. */
+	/** Render-thread presentation policy for a world with the path tracer running. */
 	public static boolean directPresentation() {
 		return running && !failed && Live.b(DIRECT_PRESENT, DIRECT_PRESENT_DEFAULT);
 	}
 
 	public static boolean lowLatency() {
-		return directPresentation() && !frameInterpolation() && Live.b(LOW_LATENCY, true);
+		return directPresentation() && (!frameInterpolation() || mcopt.metal.FrameGen.unavailable()) && Live.b(LOW_LATENCY, true);
 	}
 
 	public static boolean frameInterpolation() {

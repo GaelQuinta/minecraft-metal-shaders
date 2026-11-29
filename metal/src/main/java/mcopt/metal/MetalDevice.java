@@ -202,6 +202,10 @@ final class MetalDevice implements GpuDeviceBackend {
 	@Override
 	public void close() {
 		this.encoder.resetInputPacing();
+		if (mcopt.metal.shade.Shade.ENABLED) {
+			FrameGen.release();
+			mcopt.metal.shade.ShadePathGi.close();
+		}
 		this.encoder.waitIdle();
 	}
 
