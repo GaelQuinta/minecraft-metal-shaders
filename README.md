@@ -37,6 +37,8 @@ compressed render targets, a custom temporal upscaler, and true 120 Hz ProMotion
 
 ## Videos
 
+Watch on YouTube: **[Metal Shaders 2.0.1-alpha Showcase + Real-time 140+ FPS F3 Benchmark (1440p 60fps)](https://youtu.be/ZF8D87UaFPY)**
+
 Recorded in-game on a base 14" MacBook Pro M4 (10-core GPU), unedited:
 
 | [![2.0 Showcase video](media/2.0/video-showcase-2.0.jpg)](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/download/v2.0.1-alpha/metal-shaders-2.0-alpha.mp4) | [![2.0.1 Real-time 1440p F3 gameplay](media/2.0/video-f3-2.0.1.jpg)](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/download/v2.0.1-alpha/metal-shaders-2.0.1-1440p-lake-f3.mp4) |
