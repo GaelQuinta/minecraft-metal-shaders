@@ -955,7 +955,8 @@ int mc_gi_chunk_put(GiState *s, int x, int y, int z, const GiCell *cells, const 
 // Assemble only metadata and immutable shading buffers. Unchanged section acceleration
 // structures are reused, including after the camera crosses a section boundary.
 #include "mcgiconductors.h"
-static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count) {
+static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **selected, int count,
+                            const GiScene *previous, const GiSectionRevisions *previousSections) {
 	@autoreleasepool {
 		int n = params->info[0], total = n * n * n;
 		size_t faceCount = 0, modelWords = 0, materialCount = 0;
@@ -1105,7 +1106,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		}
 		if (relayNormals)
 			next.mirrorLights = giMirrorLightTable(d, n, mirrorRects, next.lights.contents, next.lightCount);
-		giBuildLightBins(d,&next,grid);
+		if (!giReuseLightBins(previous,&next,grid,previousSections,&s->pendingSections))
+			giBuildLightBins(d,&next,grid);
 		giBuildPortals(d, &next, grid, selected, count);
 		job.label = @"GI publish cached sections";
 		id<MTLAccelerationStructureCommandEncoder> b = [job accelerationStructureCommandEncoder];
@@ -1185,7 +1187,9 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	GiParams copy = *params;
 	GiSectionRevisions previousSections = s->currentSections;
 	GiScene previous = {.cells = [s->current.cells retain], .params = s->current.params,
-	                    .lights = [s->current.lights retain], .lightCount = s->current.lightCount};
+	                    .lights = [s->current.lights retain], .lightCount = s->current.lightCount,
+	                    .lightBins = [s->current.lightBins retain], .lightReferences = [s->current.lightReferences retain],
+	                    .binCount = s->current.binCount, .directionalBins = s->current.directionalBins};
 	double oldBytes = s->current.cells.length + s->current.faces.length + s->current.lights.length +
 	                  s->current.lightBins.length + s->current.lightReferences.length + s->current.portals.length + s->current.mirrorLights.length +
 	                  s->current.instances.length + s->current.scene.size;
@@ -1193,7 +1197,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	dispatch_async(s->prepareQueue, ^{
 	  @autoreleasepool {
 		  double start = CFAbsoluteTimeGetCurrent();
-		  if (!giChunksAssemble(work, &copy, selected, count))
+		  if (!giChunksAssemble(work, &copy, selected, count,&previous,&previousSections))
 			  work->failed = 1;
 		  else {
 			  work->pending.changes = giSceneChanges(&previous, &work->pending, &previousSections, &work->pendingSections);
@@ -1201,9 +1205,13 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 				  work->pendingEmitterEdit = giChangedEmitters(&previous, &work->pending);
 		  }
 		  work->bytes += oldBytes;
+		  if (previous.lightBins && work->pending.lightBins == previous.lightBins)
+			  work->bytes -= previous.lights.length + previous.lightBins.length + previous.lightReferences.length;
 		  work->prepareMs = (CFAbsoluteTimeGetCurrent() - start) * 1000;
 		  [previous.cells release];
 		  [previous.lights release];
+		  [previous.lightBins release];
+		  [previous.lightReferences release];
 		  for (int i = 0; i < count; i++)
 			  giChunkFree(selected[i]);
 		  free(selected);

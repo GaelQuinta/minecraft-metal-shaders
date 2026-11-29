@@ -47,3 +47,5 @@ Use `GI_DEEP_SOLAR_ONLY=1` to check a sunlit donor on the same plane as the rece
 Set `GI_REMOTE_LIGHT_EDIT=1` when running the compiled `check` binary to exercise a placed light 20.5 blocks from a receiver. The fixture compares its steady irradiance with the inverse-square solution, removes and restores the lamp, changes its color at constant power, and checks history on a weak light change and an unrelated block edit. Run once per denoiser.
 
 Use `GI_REMOTE_SHADOW_EDIT=1` to move an opaque or stained shutter across the path from a fixed lamp. The same edit outside the visibility segment must preserve the receiver’s history.
+
+Use `GI_PLACED_COLORS_ONLY=1` with the compiled `check` binary to compare twelve colored point lights against analytic RGB irradiance with and without an opaque partition. `GI_ORIENTED_ONLY=1` also exercises light-table reuse on a color edit, followed by invalidation on geometry and source-power edits.

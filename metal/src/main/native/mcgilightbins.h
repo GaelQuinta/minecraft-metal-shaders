@@ -35,15 +35,19 @@ static void giRecordPatch(GiReceiverPatch *patches, simd_int3 air, int axis, int
 	patch->count++;
 }
 
-static GiReceiverPatch *giReceiverPatches(GiGrid grid, uint32_t n, uint32_t shift, uint32_t tiles) {
+static uint8_t giReceiverOccupancy(const GiCell *cell) {
+	float kind = cell->albedo[3];
+	return kind == 1 ? 1 : kind < 0 ? 2 : 0;
+}
+
+static GiReceiverPatch *giReceiverPatches(GiGrid grid, uint32_t n, uint32_t shift, uint32_t tiles,
+                                          uint8_t **occupancy) {
 	size_t cells = (size_t)n*n*n;
 	uint8_t *solid = malloc(cells);
 	GiReceiverPatch *patches = calloc(tiles*tiles*tiles*6,sizeof(*patches));
 	if (!solid || !patches) { free(solid); free(patches); return NULL; }
-	for (size_t i=0; i<cells; i++) {
-		float kind = giGridCell(grid,(uint32_t)i)->albedo[3];
-		solid[i] = kind==1 ? 1 : kind<0 ? 2 : 0;
-	}
+	for (size_t i=0; i<cells; i++)
+		solid[i] = giReceiverOccupancy(giGridCell(grid,(uint32_t)i));
 	int stride[3]={1,(int)n,(int)(n*n)};
 	for (int z=0; z<n; z++) for (int y=0; y<n; y++) for (int x=0; x<n; x++) {
 		int index=x+n*(y+n*z);
@@ -57,12 +61,29 @@ static GiReceiverPatch *giReceiverPatches(GiGrid grid, uint32_t n, uint32_t shif
 			giRecordPatch(patches,air,axis,a?1:-1,shift,tiles);
 		}
 	}
-	free(solid);
+	*occupancy = solid;
 	return patches;
 }
 
+// A receiver patch and a group of emitters both have finite extent. A few samples of
+// their centre line can suggest a wall between them, but cannot prove occlusion.
+// Keep support in both the conditional estimate and the global flux mixture. The
+// selected light still traces exact visibility, including cutouts and transmitting media.
+static double giBinVisibility(simd_double3 origin, simd_double3 delta, const uint8_t *occupancy, uint32_t side) {
+	double span = simd_reduce_max(simd_abs(delta));
+	if (span < 2) return 1;
+	unsigned steps = (unsigned)fmin(12,ceil(span));
+	simd_double3 step = delta/(steps+1);
+	for (unsigned i=1; i<=steps; i++) {
+		simd_uint3 cell = __builtin_convertvector(origin+i*step,simd_uint3);
+		if (occupancy[cell.x + side*(cell.y + side*cell.z)] == 1) return .18;
+	}
+	return 1;
+}
+
 static void giFillBinRow(GiLightBin *row, GiEmitterBin *bins, const uint32_t *occupied, uint32_t columns,
-						 double tileSize, simd_double3 center, int face, const GiReceiverPatch *patch) {
+						 double tileSize, simd_double3 center, int face, const GiReceiverPatch *patch,
+                        const uint8_t *occupancy, uint32_t side) {
 	double total=0;
 	for (uint32_t col=0; col<columns; col++) {
 		const GiEmitterBin *bin=&bins[occupied[col]];
@@ -77,6 +98,7 @@ static void giFillBinRow(GiLightBin *row, GiEmitterBin *bins, const uint32_t *oc
 			// global mixture below preserves support for small or unobserved faces.
 			double positive=hi<=0 ? 0 : lo>=0 ? sign*delta[axis] : .5*hi*hi/(hi-lo);
 			weight*=fmax(.005,fmin(1.0,positive/sqrt(distance2)));
+			if (occupancy) weight*=giBinVisibility(center,delta,occupancy,side);
 		}
 		row[col]=(GiLightBin){0,(float)weight,bin->first,bin->count};
 		total+=weight;
@@ -89,6 +111,39 @@ static void giFillBinRow(GiLightBin *row, GiEmitterBin *bins, const uint32_t *oc
 		row[col].cdf=col+1==columns?1.0:cdf;
 	}
 }
+// Only solid, empty and unknown cells influence the receiver patches and occlusion
+// weights. Texture edits and changes to other material channels leave these tables exact.
+static bool giReuseLightBins(const GiScene *old, GiScene *next, GiGrid grid,
+                             const GiSectionRevisions *oldSections, const GiSectionRevisions *newSections) {
+	uint32_t n = next->params.info[0];
+	if (!old->binCount || old->lightCount != next->lightCount || old->params.info[0] != n ||
+	    memcmp(old->params.worldOrigin,next->params.worldOrigin,sizeof(next->params.worldOrigin)))
+		return false;
+	const GiLight *before = old->lights.contents, *after = next->lights.contents;
+	// The last two floats hold the bin membership, assigned by the previous build.
+	size_t sourceBytes = offsetof(GiLight,areaDistribution) + 2*sizeof(float);
+	for (uint32_t i=0; i<next->lightCount; i++)
+		if (memcmp(before+i,after+i,sourceBytes)) return false;
+	GiGrid previousGrid = giGrid(old->cells.contents);
+	uint32_t side = n/16;
+	for (uint32_t section=0; section<side*side*side; section++) {
+		if (oldSections->cells[section] == newSections->cells[section]) continue;
+		uint32_t base = 16*(section%side + n*(section/side%side + n*(section/(side*side))));
+		for (uint32_t z=0; z<16; z++) for (uint32_t y=0; y<16; y++) for (uint32_t x=0; x<16; x++) {
+			uint32_t i = base + x + n*(y+n*z);
+			if (giReceiverOccupancy(giGridCell(previousGrid,i)) != giReceiverOccupancy(giGridCell(grid,i)))
+				return false;
+		}
+	}
+	[next->lights release];
+	next->lights = [old->lights retain];
+	next->lightBins = [old->lightBins retain];
+	next->lightReferences = [old->lightReferences retain];
+	next->binCount = old->binCount;
+	next->directionalBins = old->directionalBins;
+	return true;
+}
+
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) {
 	if (scene->lightCount < 8) return;
 	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
@@ -112,7 +167,8 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 		bin->fluxPosition+=simd_make_double3(lights[i].position.x,lights[i].position.y,lights[i].position.z)*flux;
 	}
 	if (columns < 2) return;
-	GiReceiverPatch *patches=giReceiverPatches(grid,scene->params.info[0],shift,tiles);
+	uint8_t *occupancy = NULL;
+	GiReceiverPatch *patches=giReceiverPatches(grid,scene->params.info[0],shift,tiles,&occupancy);
 	uint32_t rows=volume;
 	if (patches) for (uint32_t i=0; i<volume*6; i++) rows+=patches[i].count>0;
 	// Keep the complete selection lookup within eight MiB on a heavily modded scene.
@@ -122,7 +178,7 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	size_t header=patches ? volume*6*sizeof(uint16_t) : 0;
 	id<MTLBuffer> selections=[device newBufferWithLength:header+(size_t)rows*columns*sizeof(GiLightBin) options:MTLResourceStorageModeShared];
 	id<MTLBuffer> members=[device newBufferWithLength:scene->lightCount*sizeof(GiLightReference) options:MTLResourceStorageModeShared];
-	if (!selections||!members) { free(patches); [selections release]; [members release]; return; } // The global flux distribution is always valid.
+	if (!selections||!members) { free(occupancy); free(patches); [selections release]; [members release]; return; } // The global flux distribution is always valid.
 	GiLightReference *refs=members.contents;
 	uint32_t first=0;
 	uint32_t occupied[512];
@@ -150,17 +206,18 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	uint32_t next=volume;
 	for (uint32_t t=0; t<volume; t++) {
 		simd_double3 center=tileSize*(simd_make_double3(t%tiles,t/tiles%tiles,t/(tiles*tiles))+.5);
-		giFillBinRow(table+t*columns,bins,occupied,columns,tileSize,center,0,NULL);
+		giFillBinRow(table+t*columns,bins,occupied,columns,tileSize,center,0,NULL,NULL,0);
 		if (!patches) continue;
 		for (int face=0; face<6; face++) {
 			const GiReceiverPatch *patch=patches+t*6+face;
 			selectionIndex[t*6+face]=(uint16_t)(patch->count ? next : t);
 			if (!patch->count) continue;
 			simd_double3 pos=__builtin_convertvector(patch->sum,simd_double3)/patch->count;
-			giFillBinRow(table+next*columns,bins,occupied,columns,tileSize,pos,face,patch);
+			giFillBinRow(table+next*columns,bins,occupied,columns,tileSize,pos,face,patch,occupancy,scene->params.info[0]);
 			next++;
 		}
 	}
+	free(occupancy);
 	free(patches);
 	scene->directionalBins=header!=0;
 	scene->binCount=columns;

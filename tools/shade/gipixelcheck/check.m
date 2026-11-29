@@ -191,7 +191,8 @@ static void directionalRows(void) {
 	enum { side=16, tiles=2, shift=3 };
 	GiCell *cells=calloc(side*side*side,sizeof(*cells));
 	cells[giIndex(8,8,8,side)].albedo[3]=1;
-	GiReceiverPatch *patches=giReceiverPatches((GiGrid){NULL,cells},side,shift,tiles);
+	uint8_t *occupancy=NULL;
+	GiReceiverPatch *patches=giReceiverPatches((GiGrid){NULL,cells},side,shift,tiles,&occupancy);
 	check(patches!=NULL,"allocate receiver surface rows");
 	for (int face=0;face<6;face++) {
 		int axis=face/2, sign=(face&1)?1:-1;
@@ -208,11 +209,16 @@ static void directionalRows(void) {
 			bins[i]=(GiEmitterBin){.flux=.5,.fluxPosition=light,.minimum=light,.maximum=light,.count=1};
 		}
 		GiLightBin row[2];
-		giFillBinRow(row,bins,occupied,2,8,at,face,patch);
+		giFillBinRow(row,bins,occupied,2,8,at,face,patch,NULL,0);
 		check(row[1].probability>.95 && row[0].probability>=.025 && fabs(row[0].probability+row[1].probability-1)<1e-5 &&
 		      row[0].cdf==row[0].probability && row[1].cdf==1,"hemisphere row favors visible side and preserves support");
 	}
-	free(patches); free(cells);
+	simd_double3 start={4.5,8.5,8.5}, end={12.5,8.5,8.5};
+	check(giBinVisibility(start,end-start,occupancy,side)>0 &&
+	      giBinVisibility(start,end-start,occupancy,side)<.5,"opaque wall reduces sampling weight while preserving support");
+	occupancy[giIndex(8,8,8,side)]=2;
+	check(giBinVisibility(start,end-start,occupancy,side)==1,"unknown cells do not screen an emitter");
+	free(occupancy); free(patches); free(cells);
 }
 static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                        GiCell *cells, GiParams *gp, float z, float height) {
@@ -275,6 +281,21 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	free(expected);
 	check(error[1] < error[0] * .75, "spatial selection reduces the one-sample error by at least 25 percent");
 	check(error[2] < error[1] * .5, "hemisphere selection reduces samples spent behind the receiver");
+	if (height == 0) {
+		id<MTLBuffer> original = [g->current.lightBins retain];
+		cells[giIndex(8,8,6,n)].albedo[0] = .3;
+		publish(g,cells,gp);
+		check(g->current.lightBins == original,"color-only edit reuses the entire immutable light table");
+		cells[giIndex(8,8,7,n)].albedo[3] = 1;
+		publish(g,cells,gp);
+		check(g->current.lightBins != original,"solid edit rebuilds receiver and occlusion weights");
+		[original release];
+		id<MTLBuffer> rebuilt = [g->current.lightBins retain];
+		nearLight->emission[1] = .4;
+		publish(g,cells,gp);
+		check(g->current.lightBins != rebuilt,"light power edit rebuilds the selection table");
+		[rebuilt release];
+	}
 }
 // A vertical receiver sees an open sky hemisphere in front of a black absorbing
 // wall. Exchanging just the interior and boundary skylight levels isolates the
@@ -413,6 +434,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "deeplight.h"
 #include "deepsolar.h"
 #include "emissivesampling.h"
+#include "placed_light_colors.h"
 #include "fractional.h"
 #include "connected.h"
 #include "end.h"
@@ -650,6 +672,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
+			return 0;
+		}
+		if (getenv("GI_PLACED_COLORS_ONLY")) {
+			checkPlacedLightColors(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_ORIENTED_ONLY")) {
@@ -931,6 +957,7 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_resolve(s, g, &enc, scene, depth, &p) >= 2, "foliage composite");
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
+		checkPlacedLightColors(s,g,&enc,scene,depth,p,cells,&gp,z);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);

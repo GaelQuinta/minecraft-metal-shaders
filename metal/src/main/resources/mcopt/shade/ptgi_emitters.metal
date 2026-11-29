@@ -192,11 +192,12 @@ struct GiDirectSample {
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
-                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false) {
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false, bool alternateStratum = false) {
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
 	float2 choice=sample.active ? giLightPair(sample,1u) : float2(0);
+	if (alternateStratum) choice = fract(choice + .5);
 	float u=sample.active?choice.x:giRandom(rng);
 	uint lo=0;
 	GiLight l;
@@ -323,10 +324,26 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
                              thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0,
                              thread GiShadowEdit *edit = nullptr) {
+	const float3 luminance = float3(.2126, .7152, .0722);
 	GiDirectSample chosen = {};
-	if (p.settings.w > .5)
-		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells,scatter,sample,cameraAreaPdf);
-	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
+	if (p.settings.w > .5) {
+		bool area = p.settings.w > 1.5;
+		chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf);
+		if (sample.active && sampler.counts.x > 1) {
+			// Each candidate estimates the full RGB incident light with its own MIS weight.
+			// Resample their average by luminance so the pair needs one visibility ray.
+			GiDirectSample alternate = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,
+			                                           scatter,sample,cameraAreaPdf,false,true);
+			float firstWeight = dot(chosen.value,luminance), secondWeight = dot(alternate.value,luminance);
+			float sum = firstWeight + secondWeight;
+			if (sum > 0) {
+				bool chooseSecond = giRandom(rng)*sum < secondWeight || firstWeight == 0;
+				if (chooseSecond) chosen = alternate;
+				chosen.value *= .5*sum / (chooseSecond ? secondWeight : firstWeight);
+			}
+		}
+	}
+	float selected = dot(chosen.value,luminance), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return 0;
 		return chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
