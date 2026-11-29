@@ -233,6 +233,34 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	contrast /= MAX(1, edges);
 	printf("COMPUTE-SHADOW-EDGE temporal_contrast=%.5f input_contrast=.87500\n", contrast);
 	check(contrast > .80, "stationary subpixel phases preserve a sharp irradiance footprint");
+	// A red and a blue light cast adjacent equal-luminance regions on the same wall.
+	const float red = 1.f, low = .05f, blue = low + (red-low)*.2126f/.0722f;
+	for (int i = 0; i < count; i++) {
+		bool redSide = ((i % w) & 7) < 4;
+		rgba[4*i] = redSide ? red : low;
+		rgba[4*i+1] = low;
+		rgba[4*i+2] = redSide ? low : blue;
+		for (int c = 0; c < 4; c++) albedo[4*i+c] = 1;
+		motion[2*i] = motion[2*i+1] = 0;
+	}
+	filterUpload(e, s->raw, rgba, 8);
+	filterUpload(e, s->diffuse, albedo, 8);
+	filterUpload(e, s->motion, motion, 4);
+	for (int frame = 0; frame < 80; frame++)
+		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "equal-luminance color edge");
+	float *colored = pixels(e, s->output);
+	double redContrast = 0, blueContrast = 0;
+	edges = 0;
+	for (int x = 11; x < w-8; x += 8) {
+		int at = 4 * (x + w*(h/2));
+		redContrast += (colored[at] - colored[at+4]) / (red-low);
+		blueContrast += (colored[at+6] - colored[at+2]) / (blue-low);
+		edges++;
+	}
+	free(colored);
+	printf("COMPUTE-COLOR-EDGE red_fraction=%.5f blue_fraction=%.5f\n", redContrast/edges, blueContrast/edges);
+	check(redContrast/edges > .90 && blueContrast/edges > .90, "separate equal-luminance colored illumination");
+
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }

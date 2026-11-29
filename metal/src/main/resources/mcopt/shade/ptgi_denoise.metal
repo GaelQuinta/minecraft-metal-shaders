@@ -141,6 +141,7 @@ static float3 giFilterGather(
     constant GiPixelParams &p, texture2d<half, access::read> input, texture2d<uint, access::read> guides,
     texture2d<half, access::read> moments, texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
 	float logCenter = giFilterLogLight(center.rgb);
+	float3 centerChroma = center.rgb / (.0625 + max3(center.r, center.g, center.b));
 	float3 radiance = center.rgb;
 	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 		if (!(x || y)) continue;
@@ -168,7 +169,12 @@ static float3 giFilterGather(
 		// Use the same conductance in both directions. A dark pixel with no
 		// observed bright paths must still receive energy from its bright neighbor.
 		float otherSigma = step == 1 ? float(moments.read(uv).y) : other.a - 1;
-		w *= exp2(-abs(giFilterLogLight(other.rgb) - logCenter) / max(sigma,otherSigma));
+		// Differently colored lights can have the same luminance. The offset
+		// suppresses hue differences in dark, noisy irradiance estimates.
+		float3 chroma = other.rgb / (.0625 + max3(other.r, other.g, other.b));
+		float3 difference = abs(chroma - centerChroma);
+		float edge = max(abs(giFilterLogLight(other.rgb) - logCenter), 2. * max3(difference.r, difference.g, difference.b));
+		w *= exp2(-edge / max(sigma, otherSigma));
 		radiance += (other.rgb - center.rgb) * (w / 16);
 	}
 	return radiance;
