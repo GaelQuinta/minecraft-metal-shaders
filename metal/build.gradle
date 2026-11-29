@@ -17,7 +17,7 @@ def nativeOut = layout.buildDirectory.dir('natives/natives')
 tasks.register('compileNative', Exec) {
 	def sources = ['mcmetal.m', 'mclod.m', 'lodseam.m', 'lodmesh.c', 'lodnoise.c', 'rec.m', 'mcown.m', 'mccap.m', 'mcshade.m', 'mcshadow.m', 'mcwater.m', 'mcvl.m', 'mctaa.m', 'mcdynlight.m', 'mcxdr.m', 'mcclouds.m', 'mccompile.m', 'mcgi.m', 'mcfargi.m', 'mcgientities.m', 'mcgipixel.m', 'mcframegen.m'].collect { file("src/main/native/$it") }
 	def output = nativeOut.get().file('libmcmetal.dylib').asFile
-	inputs.files sources, file('src/main/native/mcmetal.h'), file('src/main/native/lodmesh.h'), file('src/main/native/mcgi.h'), file('src/main/native/mcgicells.h'), file('src/main/native/mcfargi.h'), file('src/main/native/mcgientities.h'), file('src/main/native/mcgiportals.h'), file('src/main/native/mcgiconductors.h'), file('src/main/native/mcgifilter.h'), file('src/main/native/mcgilightbins.h')
+	inputs.files sources, fileTree('src/main/native') { include '*.h' }
 	outputs.file output
 	doFirst { output.parentFile.mkdirs() }
 	commandLine(['clang', '-fno-objc-arc', '-O2', '-Wall', '-arch', 'arm64', '-mmacosx-version-min=15.0', '-dynamiclib', '-install_name', '@rpath/libmcmetal.dylib',
