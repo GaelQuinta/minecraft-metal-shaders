@@ -144,7 +144,7 @@ public final class ShadePixelGi {
 	}
 
 	private static float previousConductor;
-	private static boolean previousMirrorPoints;
+	private static boolean previousMirrorPoints, previousDiffuseReuse;
 	private static int previousEmitterPaths;
 	private static boolean previousSecondaryEmitters;
 
@@ -165,6 +165,7 @@ public final class ShadePixelGi {
 			boolean windowSun = portals && daylight && Live.b("mcopt.shade.ptgi.windowSun", true);
 			int emitterPaths = lights ? Math.clamp(Live.i("mcopt.shade.ptgi.emitterPaths", 0), 0, 8) : 0;
 			boolean secondaryEmitters = emitterPaths > 0 && bounces > 1 && Live.b("mcopt.shade.ptgi.secondaryEmitterPaths", false);
+			boolean reuse = lights && Live.b(ShadePathGi.DEEP_BOUNCES, false);
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
@@ -175,7 +176,7 @@ public final class ShadePixelGi {
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
 				|| side != previousSide || conductor != previousConductor || mirrorPoints != previousMirrorPoints || emitterPaths != previousEmitterPaths
-				|| secondaryEmitters != previousSecondaryEmitters;
+				|| secondaryEmitters != previousSecondaryEmitters || reuse != previousDiffuseReuse;
 			if (reset) reprojection.set(frame.viewProj);
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
 
@@ -203,7 +204,7 @@ public final class ShadePixelGi {
 				float[] color = frame.torchLight();
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
-			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f);
+			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f).putFloat(1960, reuse ? 1f : 0f);
 			int maxSunSamples = Live.i("mcopt.shade.ptgi.windowSunSamples", 1024);
 			int sharedMode = maxSunSamples >= 1024 ? 6 : maxSunSamples >= 256 ? 5 : 4;
 			p.putFloat(300, portals && daylight ? (sharedSun ? sharedMode : windowSun ? 3 : 2) : 0);
@@ -231,6 +232,7 @@ public final class ShadePixelGi {
 			previousSide = side;
 			previousConductor = conductor;
 			previousMirrorPoints=mirrorPoints;
+			previousDiffuseReuse = reuse;
 			previousEmitterPaths = emitterPaths;
 			previousSecondaryEmitters = secondaryEmitters;
 			lastFrame = now; lastOptions = options; history = true;

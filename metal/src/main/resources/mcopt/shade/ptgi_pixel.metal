@@ -70,6 +70,8 @@ struct GiLightSampler {
 	device const uint *portals;
 	device const GiActorArgs *actors;
 	device const uint *mirrorLights;
+	device const GiReuseEntry *reuse;
+	device GiReuseSample *training;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -146,6 +148,8 @@ static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
 constant bool GI_HAS_APERTURES [[function_constant(0)]];
 constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
 constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
+constant bool GI_REUSE_SWITCH [[function_constant(9)]];
+constant bool GI_HAS_REUSE = is_function_constant_defined(GI_REUSE_SWITCH) && GI_REUSE_SWITCH;
 constant bool GI_HAS_CONDUCTORS [[function_constant(6)]];
 constant bool GI_HAS_MIRROR_POINTS [[function_constant(8)]];
 constant bool GI_LIGHT_PATHS_SWITCH [[function_constant(10)]];
@@ -468,7 +472,7 @@ struct GiDirectSample {
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
-                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf) {
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false) {
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
@@ -546,7 +550,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		pdf = selection * pointDensity * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
 		float launched=GI_HAS_LIGHT_PATHS && cameraAreaPdf>0 ? giLaunchedAreaPdf(l,selectedFace,pointDensity)*cosine/(GI_PI*cameraAreaPdf) : 0;
-		weight = giMis3(pdf,continuationPdf,launched);
+		if (!unpaired) weight = giMis3(pdf,continuationPdf,launched);
 #endif
 	}
 	float3 emitted = surface ? giEmitterPower(l,pos,normal,cells,sampler) : l.power.rgb;
@@ -1204,10 +1208,12 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	float3 throughput = 1, result = 0;
 	float previousCameraAreaPdf=0;
 	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
+	GiReusePath tail = {};
+	GiLightSampler pathLights = sampler;
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
-		if (bounce == bounces && p.settings.w < 1.5 && !giHasOuter(outer)) {
-			if ((direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) &&
+		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && p.settings.w < 1.5 && !giHasOuter(outer)) {
+			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
 				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
 			break;
@@ -1217,6 +1223,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		GiOuterContact contact = giOuterHit(outer,origin,direction,n,limit);
 		throughput *= giTransmission(origin,direction,contact.distance > 0 ? contact.distance : limit,cells,n,absorbers);
 		if (contact.distance > 0) {
+			if (tail.training) break;
 			float3 normal = contact.normal;
 			if (dot(normal,-direction) <= 0) break;
 			if (p.settings.w > .5)
@@ -1226,7 +1233,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (!any(throughput > 0)) break;
 			origin += direction*contact.distance + normal*.003;
 			float cosine = max(dot(normal,p.lightDir.xyz),0.0);
-			if (cosine > 0 && any(p.sun.rgb > 0) &&
+			if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
 			    shadow.intersect(ray(origin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none &&
 			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
 				result += throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
@@ -1240,7 +1247,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if ((direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0))
+			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0))
 				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
@@ -1248,6 +1255,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		float3 normal, albedo;
 		uint conductor=0;
 		bool solarDonor=false, diffuseLightDonor=false;
+		uint reuseKey=0;
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
 			float3 materialNormal;
@@ -1262,28 +1270,50 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 					normal = -normal;
 				else break;
 			}
-			if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
+			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
 				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
 			                            GI_HAS_CONDUCTORS ? &conductor : nullptr, model);
+			if (GI_HAS_REUSE && !tail.training && bounce == bounces && cells[cellIndex].albedo.w == 1 &&
+				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
+				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
+		}
+		bool startTraining = false;
+		if (GI_HAS_REUSE && reuseKey) {
+			// Fresh direct visibility stays local to this point. The first ray past
+			// this surface excludes the area-emitter hit already estimated here.
+			float3 surface = hitPosition + normal*.002;
+			GiDirectSample direct = giStaticProposal(surface,normal,sampler,p.settings.w>1.5,GiPortalGuide{},
+													  rng,cells,GiScatter{},GiSamplePixel{},0,true);
+			if (any(direct.value > 0))
+				result += throughput * albedo * direct.value * p.settings.x *
+						  giLightVisibility(surface,direct.direction,direct.distance,direct.core,scene,
+											*sampler.actors,cells,n,absorbers,alpha,0u,nullptr);
+			startTraining = giReuseContinuation(sampler.reuse,sampler.training,reuseKey,p.control.z,rng,
+											   throughput*albedo,result,tail);
+			if (startTraining) {
+				throughput = 1;
+				pathLights.moving = nullptr;
+				bounces = 8;
+			}
 		}
 		if (bounce == bounces) break;
 		origin = hitPosition + normal * .002;
 		GiScatter scatter=giMaterialScatter(albedo,-direction,conductor,p.conductor.x);
-		if (!GI_HAS_CONDUCTORS || scatter.strength<=0) throughput*=albedo;
+		if (!startTraining && (!GI_HAS_CONDUCTORS || scatter.strength<=0)) throughput*=albedo;
 		float energy = max(throughput.x, max(throughput.y, throughput.z));
 		if (energy <= 0)
 			break;
 		GiPortalGuide aperture = {};
-		if (GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
+		if (!tail.training && GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
 			int3 air = int3(floor(origin));
 			if (all(air >= 0) && all(air < int(n)))
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
 		}
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
-		if (cosine > 0 && any(p.sun.rgb > 0) &&
+		if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
 			shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
 				intersection_type::none && giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
 			float solarPdf = bounce == 0 && solarDonor && scatter.strength == 0 ?
@@ -1295,17 +1325,17 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
 					  weight * cosine * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) * p.settings.x;
 		}
-		if (GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces)
+		if (!tail.training && GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces)
 			result += throughput *
 					  giRelayedSun(origin, normal, scatter, scene, faces, cells, sampler, p, geometry, rng, absorbers,
 								   alpha, outer) *
 					  p.settings.x;
 		if (GI_HAS_MIRROR_POINTS && bounce+1<bounces)
-			result+=throughput*giRelayedPoint(origin,normal,scatter,scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
-		if (p.settings.w > .5 || sampler.moving) {
+			result+=throughput*giRelayedPoint(origin,normal,scatter,scene,faces,cells,pathLights,p,geometry,rng,absorbers,alpha)*p.settings.x;
+		if (!startTraining && (p.settings.w > .5 || sampler.moving)) {
 			float cameraAreaPdf=diffuseLightDonor && scatter.strength==0 ? bsdfPdf*max(-dot(normal,direction),0.0)/(hit.distance*hit.distance) : 0;
 			previousCameraAreaPdf=cameraAreaPdf;
-			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter,GiSamplePixel{},cameraAreaPdf) * p.settings.x;
+			result += throughput * giDirectLights(origin,normal,scene,cells,pathLights,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter,GiSamplePixel{},cameraAreaPdf) * p.settings.x;
 		}
 		// All strategies now share the camera prefix through this vertex.
 		// Connecting its next diffuse hit to a source and sampling a cached
@@ -1327,6 +1357,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		throughput *= weight;
 		if (!any(weight > 0))
 			break;
+	}
+	if (GI_HAS_REUSE && tail.training) {
+		if (tail.writable) giReuseRecord(sampler.training[tail.slot],result);
+		return tail.prefix + tail.weight*result;
 	}
 	return result;
 }
@@ -1360,6 +1394,8 @@ kernel void gi_pixel_trace(
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
     device const uint *mirrorLights [[buffer(23)]],
+    device const GiReuseEntry *reuse [[buffer(26), function_constant(GI_HAS_REUSE)]],
+    device GiReuseSample *training [[buffer(27), function_constant(GI_HAS_REUSE)]],
     device const GiActorArgs &actors [[buffer(21)]], device const GiSolarSample *solarSamples [[buffer(24)]],
     device const GiLightVertexPool &lightVertices [[buffer(25)]], texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
@@ -1427,7 +1463,8 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
-			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights};
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
+            GI_HAS_REUSE ? reuse : nullptr, GI_HAS_REUSE ? training : nullptr};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;

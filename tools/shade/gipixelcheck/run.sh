@@ -12,6 +12,7 @@ build() {
 build check
 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" "${GI_WIDTH:-320}" "${GI_FILTER:-denoise}" "${GI_DIVISOR:-2}"
 if [ -z "${GI_TIMING_ONLY:-}" ]; then
+    GI_REUSE_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 144 raw 1
     build exterior
     "$OUT/exterior" "$ROOT/metal/src/main/resources/mcopt/shade"
     build conductor

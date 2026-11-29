@@ -10,6 +10,8 @@
 #endif
 #include <stdio.h>
 
+#import "mcgireuse.h"
+
 typedef struct {
 	id<MTLComputePipelineState> pipeline;
 	uint32_t flags;
@@ -24,6 +26,7 @@ enum {
 	GI_RAY_ACTORS = 1u << 5,
 	GI_RAY_CONDUCTORS = 1u << 6,
 	GI_RAY_MIRROR_POINTS = 1u << 8,
+	GI_RAY_REUSE = 1u << 9,
 	GI_RAY_LIGHT_PATHS = 1u << 10
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL } GiRayKernel;
@@ -48,6 +51,7 @@ typedef struct {
 	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
 	id<MTLBuffer> emptyActors, solarSamples, lightVertices;
+	GiDiffuseReuse reuse;
 	uint32_t actorDraws, actorQuads, actorBytes, actorMicros;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace;
@@ -232,7 +236,7 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 // Optional flags specialize only kernels which actually use them. A failed variant is
 // cached and the caller can retain a simpler working path. Compilation is render-thread only.
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
-	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS);
+	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
 	for (GiRayVariant *v = s->variants; v; v = v->next)
 		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
@@ -244,7 +248,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->ray.flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 10};
+	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -290,6 +294,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->emptyActors release];
 	[s->solarSamples release];
 	[s->lightVertices release];
+	giReuseRelease(&s->reuse);
 	giActorsFree(s->actors);
 	[s->vs release];
 	[s->fs release];
@@ -671,8 +676,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
-	id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
-	c.label = @"GI per-pixel hardware paths";
+	bool previouslyReused = s->reuse.ready, newEpoch;
+	bool reuse = giReusePrepare(&s->reuse, s->device, s->rayLibrary, cb, g, p, !actors->scene && !connected, &newEpoch);
+	// A distant donor edit can change the entire visible room. Local voxel
+	// reactivity alone cannot reject the reconstructed radiance at its receiver.
+	if (previouslyReused != reuse || newEpoch) s->reset = 1;
+    id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
+    c.label = @"GI per-pixel hardware paths";
 	s->environmentReady = giPrepareEnvironment(s,c,p);
 	traceParams.environment.w = s->environmentReady;
 	[c setTexture:s->environment ?: s->material atIndex:22];
@@ -688,6 +698,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		const uint32_t *counts = g->mirrorLights.contents;
 		if (moving || (p->settings.w > .5f && counts[1])) flags |= GI_RAY_MIRROR_POINTS;
 	}
+	if (reuse) flags |= GI_RAY_REUSE;
 	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
 	GiRayPipeline *diffuse = connected ? giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_DISTANT) : NULL;
 	if (connected && !diffuse && (flags & GI_RAY_MIRROR_POINTS)) {
@@ -702,6 +713,14 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setBytes:&region length:sizeof(region) atIndex:18];
 	} else {
 		diffuse = giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags);
+		if (!diffuse && reuse) {
+			giReuseDiscard(&s->reuse);
+			s->reuse.failed = true;
+			s->reset = 1;
+			flags &= ~GI_RAY_REUSE;
+			reuse = false;
+			diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
+		}
 		if (!diffuse && (flags & GI_RAY_MIRROR_POINTS)) {
 			flags &= ~GI_RAY_MIRROR_POINTS;
 			diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
@@ -725,6 +744,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;
+	}
+	if (reuse) {
+		[c setBuffer:s->reuse.table offset:0 atIndex:26];
+		[c setBuffer:s->reuse.samples offset:0 atIndex:27];
 	}
 	[c setBuffer:g->details offset:0 atIndex:10];
 	[c setBuffer:g->texels offset:0 atIndex:11];
@@ -883,7 +906,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	[c endEncoding];
 	[c release];
-	s->historyRead ^= 1;
+	if (reuse) giReuseMerge(&s->reuse, cb, p->control.z);
+    s->historyRead ^= 1;
 	s->entityHistoryReady = p->movers.w != 0;
 	return YES;
 }

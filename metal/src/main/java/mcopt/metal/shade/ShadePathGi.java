@@ -7,6 +7,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 public final class ShadePathGi {
 	static final String KEY = "mcopt.shade.ptgi";
 	static final String DIRECT_PRESENT = KEY + ".directPresent";
+	static final String DEEP_BOUNCES = KEY + ".diffuseReuse";
 	static final String LOW_LATENCY = KEY + ".lowLatency";
 	static final String FRAME_INTERPOLATION = KEY + ".frameGeneration";
 	static final boolean DIRECT_PRESENT_DEFAULT = true;

@@ -123,7 +123,7 @@ kernel void gi_pixel_mirror(
 	uint conductor=0;
 	uint3 block = uint3(clamp(int3(floor(hitPosition)),int3(0),int3(n-1)));
 	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
-		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors, mirrorLights};
+		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors, mirrorLights,nullptr,nullptr};
 	bool actor = giActorSurface(actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 	                            hit.triangle_barycentric_coord, direction, normal, albedo);
 	if (!actor) {

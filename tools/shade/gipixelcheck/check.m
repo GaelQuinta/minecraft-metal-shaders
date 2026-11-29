@@ -415,6 +415,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "end.h"
 #include "relay.h"
 #include "mirrorpoint.h"
+#include "reuse.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
 static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
@@ -561,6 +562,15 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+        if (getenv("GI_REUSE_EDITS")) {
+            reuseEdits(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+        }
+        if (getenv("GI_REUSE_COST")) {
+            reuseCost(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+        }
+		if (getenv("GI_REUSE_ONLY")) {
+			reuseCorridor(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+		}
 		if (getenv("GI_UPSAMPLE_ONLY")) {
 			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=2,"create composition pipeline");
 			finish(&enc);
