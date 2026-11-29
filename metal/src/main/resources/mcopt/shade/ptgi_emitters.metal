@@ -356,7 +356,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 		uint excluded = sample.active && scatter.strength == 0 && cameraAreaPdf == 0
 		              ? giPrimaryPoint(origin, normal, sampler, point) : ~0u;
 		chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf,false,false,excluded);
-		if (sample.active && sampler.counts.x > 1) {
+		if (sample.active && sampler.counts.x > 1 && excluded == ~0u) {
 			// Each candidate estimates the full RGB incident light with its own MIS weight.
 			// Resample their average by luminance so the pair needs one visibility ray.
 			GiDirectSample alternate = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,
