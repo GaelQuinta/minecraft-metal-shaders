@@ -652,6 +652,7 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_POINT_GROUPS_ONLY")) {
 			checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
+			checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_FIXED_GUIDES_ONLY")) {
@@ -984,6 +985,7 @@ int main(int argc, char **argv) {
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
 		checkPlacedLightColors(s,g,&enc,scene,depth,p,cells,&gp,z);
 		checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
+		checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
