@@ -249,6 +249,29 @@ static void manyLights(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene,id<MT
 	free(expected);
 	check(error[1]<error[0]*.75,"spatial selection reduces the one-sample error by at least 25 percent");
 }
+// A vertical receiver sees an open sky hemisphere in front of a black absorbing
+// wall. Exchanging just the interior and boundary skylight levels isolates the
+// bounded-volume miss rule from visibility inside the captured geometry.
+static void skylightBoundary(GiPixel *s,GiState *g,Enc *enc,id<MTLTexture> scene,id<MTLTexture> depth,
+	GiPixelParams p,GiCell *cells,GiParams *gp) {
+	int n=gp->info[0];
+	memset(cells,0,n*n*n*sizeof(*cells));
+	for(int y=0;y<n;y++)for(int x=0;x<n;x++)cells[giIndex(x,y,6,n)].albedo[3]=1;
+	p.settings=(simd_float4){1,1,0,0};p.control=(simd_uint4){8,1,1234,1};
+	p.sun=(simd_float4){0};p.sky=(simd_float4){1,1,1,0};
+	double mean[2]={0};
+	for(int open=0;open<=1;open++){
+		for(int z=0;z<n;z++)for(int y=0;y<n;y++)for(int x=0;x<n;x++) {
+			bool boundary=x==0||y==0||z==0||x==n-1||y==n-1||z==n-1;
+			cells[giIndex(x,y,z,n)].sky[0]=boundary?open:1-open;
+		}
+		publish(g,cells,gp);
+		check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"bounded skylight resolve");
+		mean[open]=readMean(enc,s->raw,0,0);
+	}
+	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n",mean[0],mean[1]);
+	check(mean[0]<1e-6&&mean[1]>.1,"escaped rays sample the exterior at the boundary instead of the interior light grid");
+}
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -521,6 +544,7 @@ int main(int argc, char **argv) {
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
 		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,false);
 		manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,true);
+		skylightBoundary(s,g,&enc,scene,depth,p,cells,&gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);

@@ -267,15 +267,15 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		ray path(origin, direction, .001, max(100.0, p.grid.w * 1.75));
 		if (bounce == bounces && p.settings.w < 1.5) {
-			if (direction.y > 0 && giSkyGate(origin, cells, n) > 0 &&
+			if (direction.y > 0 && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * p.settings.x;
+				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
 		if (hit.type == intersection_type::none) {
-			if (direction.y > 0 && giSkyGate(origin, cells, n) > 0)
-				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * (bounce > 0 ? p.settings.x : 1.0);
+			if (direction.y > 0 && any(p.sky.rgb>0))
+				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
 		uint v = hit.primitive_id * 3;
@@ -308,10 +308,10 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		if (energy <= 0)
 			break;
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
-		if (cosine > 0 && giSkyGate(origin, cells, n) > 0 &&
+		if (cosine > 0 && any(p.sun.rgb>0) &&
 		    shadow.intersect(ray(origin, p.lightDir.xyz, .001, max(100.0, p.grid.w * 1.75)), scene, alpha).type ==
 		        intersection_type::none)
-			result += throughput * p.sun.rgb * cosine * p.settings.x;
+			result += throughput * p.sun.rgb * cosine * giExteriorVisibility(origin,p.lightDir.xyz,cells,n) * p.settings.x;
 		if (p.settings.w > .5)
 			result += throughput *
 			          giLocalLight(origin, normal, scene, sampler, p.settings.w > 1.5, rng, alpha) *

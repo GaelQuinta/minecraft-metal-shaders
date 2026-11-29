@@ -33,9 +33,18 @@ static float giRandom(thread uint &v) {
 static uint giIndex(uint3 p, uint n) {
 	return p.x + n * (p.y + n * p.z);
 }
-static float giSkyGate(float3 p, device const GiCell *cells, uint n) {
-	int3 c = int3(floor(p));
-	if (any(c < 0) || any(c >= int(n)))
-		return 0;
-	return cells[giIndex(uint3(c), n)].sky.x;
+// A ray that escapes our finite volume still has world terrain beyond its endpoint.
+// Use the game's skylight at that boundary as an exterior visibility estimate. A
+// dark interior receiver can see a real opening along the ray, and dark terrain
+// outside the traced region can attenuate an otherwise unblocked environment ray.
+static float giVolumeExitDistance(float3 origin,float3 direction,uint side) {
+	float3 toBoundary=select(origin,float(side)-origin,direction>=0.0);
+	float3 distances=max(toBoundary,0.0)/max(abs(direction),1e-7);
+	return min(distances.x,min(distances.y,distances.z));
+}
+static float giExteriorVisibility(float3 origin,float3 direction,device const GiCell *cells,uint side) {
+	float exitDistance=giVolumeExitDistance(origin,direction,side);
+	float3 exitPoint=origin+direction*max(exitDistance-.002,0.0);
+	uint3 cell=uint3(clamp(int3(floor(exitPoint)),int3(0),int3(side-1)));
+	return saturate(cells[giIndex(cell,side)].sky.x);
 }
