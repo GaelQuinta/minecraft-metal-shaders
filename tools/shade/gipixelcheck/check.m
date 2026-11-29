@@ -264,8 +264,10 @@ int main(int argc, char **argv) {
 		((float *)testGpu.contents)[44] = 1;
 		Enc enc = {0};
 		enc.ctx = &ctx;
-		if (!getenv("GI_TIMING_ONLY"))
-			checkTransmission(&enc, source);
+		if (!getenv("GI_TIMING_ONLY")) {
+			checkTransmission(&enc, source, 32);
+			checkTransmission(&enc, source, 96);
+		}
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc < 4 || strcmp(argv[3], "raw");
 		int begin = mc_gipixel_begin(s, &enc, w, h, w, h, argc > 4 ? atoi(argv[4]) : 2, 0);

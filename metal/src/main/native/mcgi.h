@@ -17,7 +17,14 @@ typedef struct {
 typedef struct {
 	simd_float4 position, power, distribution, areaDistribution;
 } GiLight;
-// Conditional sampling: choose a light bin from the receiver's eight-block tile,
+// Keep emitter sampling and absorption metadata bounded as the traced volume grows.
+static inline unsigned giLightTileShift(unsigned side) {
+	return side > 64 ? 4 : 3;
+}
+static inline unsigned giAbsorberBrickShift(unsigned side) {
+	return side > 64 ? 3 : 2;
+}
+// Conditional sampling: choose a light bin from the receiver's tile,
 // then an emitter by its flux within that bin. CPU and Metal layouts match.
 typedef struct { float cdf, probability; uint32_t first, count; } GiLightBin;
 typedef struct { uint32_t index; float cdf; } GiLightReference;

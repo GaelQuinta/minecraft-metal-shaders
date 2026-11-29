@@ -52,11 +52,11 @@ struct GiLightSampler {
 	device const GiLight *lights;
 	device const GiLightBin *bins;
 	device const GiLightReference *references;
-	uint4 counts; // emitters, occupied bins, tiles per axis
+	uint4 counts; // emitters, occupied bins, tiles per axis, tile side shift
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
-	uint3 tile=uint3(clamp(int3(floor(p*0.125)),int3(0),int3(side-1)));
+	uint3 tile = min(uint3(max(p, 0.0)) >> sampler.counts.w, uint3(side - 1));
 	return sampler.bins+giIndex(tile,side)*sampler.counts.y;
 }
 // A light must have the same discrete probability when reached by a BSDF ray as

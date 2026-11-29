@@ -50,7 +50,7 @@ kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device 
                     device TestHit *out [[buffer(4)]], device const GiGeometry *geometry [[buffer(8)]],
                     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
                     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
-                    uint id [[thread_position_in_grid]]) {
+                    constant uint &side [[buffer(15)]], uint id [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(storage);
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
@@ -61,8 +61,8 @@ kernel void gi_test(instance_acceleration_structure scene [[buffer(0)]], device 
 	if (hit.type == intersection_type::none)
 		return;
 	float3 n;
-	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, 32, n);
-	float3 cell = float3(index % 32, (index / 32) % 32, index / 1024);
+	uint index = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, n);
+	float3 cell = float3(index % side, (index / side) % side, index / (side*side));
 	out[id].hit = float4(hit.distance, cells[index].albedo.w, float(index), float(hit.geometry_id));
 	out[id].color = float4(
 	    giTexturedMaterial(cells[index], n, r.origin.xyz + r.direction.xyz * hit.distance - cell, details, texels),
@@ -100,6 +100,7 @@ static TestHit *query(Fixture *f, NSString *dir, TestRay *rays, int count) {
 	                                              options:MTLResourceStorageModeShared];
 	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(&f->enc) computeCommandEncoder];
 	[c setComputePipelineState:pipe];
+	[c setBytes:&f->gp.info[0] length:4 atIndex:15];
 	[c setAccelerationStructure:g->scene atBufferIndex:0];
 	[c setBuffer:g->faces offset:0 atIndex:1];
 	[c setBuffer:g->cells offset:0 atIndex:2];
@@ -300,6 +301,30 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 	printf("PASS packed face metadata: six section-edge normals, both triangles, exact materials, partial-block "
 	       "front/back normals\n");
 }
+static void farScene(Fixture *f, NSString *dir) {
+	const int n = 96;
+	free(f->cells);
+	f->cells = calloc(n * n * n, sizeof(*f->cells));
+	check(f->cells != NULL, "extended fixture cells");
+	f->gp.info[0] = n;
+	GiCell *wall = f->cells + giIndex(89, 48, 48, n);
+	wall->albedo[3] = 1;
+	wall->albedo[0] = .875;
+	for (int i = 0; i < 10; i++) {
+		GiCell *lamp = f->cells + giIndex(3 + i * 9, 48, 55, n);
+		lamp->emission[0] = .8f;
+	}
+	f->cells[giIndex(90, 91, 92, n)].sky[2] = 1;
+	publish(f->g, f->cells, &f->gp);
+	check(f->g->current.binCount > 1, "bounded emitter distributions cover extended coordinates");
+	check(f->g->current.absorbers.maximum.x == 91, "extended glass bounds");
+	TestRay ray = {.origin = {48, 48.25, 48.75, 0}, .direction = {1, 0, 0, 96}};
+	TestHit *hit = query(f, dir, &ray, 1);
+	check(fabs(hit->hit.x - 41) < 1e-6 && hit->hit.z == giIndex(89, 48, 48, n) && hit->color.x == .875,
+	      "trace beyond 64-block scene perimeter");
+	free(hit);
+	printf("PASS 96-block volume: 216 sections, distant material at 41 blocks, outer absorbers and emitter bins\n");
+}
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		check(argc == 2, "shader directory argument");
@@ -314,6 +339,7 @@ int main(int argc, char **argv) {
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
+		farScene(&f, [NSString stringWithUTF8String:argv[1]]);
 		mc_gi_free(f.g);
 		free(f.cells);
 		[f.ctx.queue release];

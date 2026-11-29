@@ -63,7 +63,7 @@ static float giExteriorVisibility(float3 origin, float3 direction, GiGrid cells,
 }
 
 // Integrate colored absorption only to the nearest opaque hit (or the light).
-// dist is in blocks, dir is unit length. Bricks without glass skip up to 4³ cells.
+// dist is in blocks, dir is unit length. Empty bricks skip 4³ cells, or 8³ in a 96-block scene.
 struct GiAbsorbers {
 	int4 minimum, maximum;
 	uint bricks[128];
@@ -86,11 +86,13 @@ static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid c
 	}
 	if (start>=stop) return 1;
 	int3 cell=clamp(int3(floor(fma(dir,float3(start),origin))),a.minimum.xyz,a.maximum.xyz-1);
+	uint shift = side > 64 ? 3u : 2u;
+	int brickSize = 1 << shift;
 	float3 density=0;
 	for (uint i=0; i<3*side+3; i++) {
-		uint brick=giIndex(uint3(cell)>>2,side>>2);
+		uint brick = giIndex(uint3(cell) >> shift, side >> shift);
 		bool populated=(a.bricks[brick>>5] & (1u<<(brick&31u))) != 0;
-		int3 low=populated?cell:(cell&~3), high=low+(populated?1:4);
+		int3 low = populated ? cell : (cell & ~(brickSize - 1)), high = low + (populated ? 1 : brickSize);
 		int3 boundary=select(low,high,dir>0);
 		float3 exits=select(float3(INFINITY),(float3(boundary)-origin)*inverse,inverse!=0);
 		float next=min(stop,min(exits.x,min(exits.y,exits.z)));

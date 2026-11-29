@@ -27,7 +27,8 @@ static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
 		a->minimum.xyz = simd_min(a->minimum.xyz,p);
 		a->maximum.xyz = simd_max(a->maximum.xyz,p+1);
 	}
-	int bricks=n/4, k=p.x/4 + bricks*(p.y/4 + bricks*(p.z/4));
+	int shift = giAbsorberBrickShift(n), bricks = n >> shift;
+	int k = (p.x >> shift) + bricks * ((p.y >> shift) + bricks * (p.z >> shift));
 	a->bricks[k>>5] |= 1u << (k & 31);
 }
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
@@ -103,26 +104,28 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 	return buffer;
 }
 
-// Build this table off the render thread as part of the immutable scene. Each eight-block
-// receiver tile has a distribution over occupied emitter bins. At 64^3 blocks even the
-// worst case (512 receiver tiles × 512 occupied emitter bins) takes only 4 MiB.
+// Build this table off the render thread. Each receiver tile has a distribution over occupied emitter bins.
+// Tiles span 8 blocks at widths up to 64 and 16 blocks at width 96. The worst case is 512 × 512 bins (4 MiB).
 typedef struct {
 	double flux, prefix;
 	simd_double3 fluxPosition;
 	uint32_t count, column, first, cursor;
 } GiEmitterBin;
-static uint32_t giEmitterTile(const GiLight *light, uint32_t tiles) {
-	simd_uint3 pos = simd_make_uint3((uint32_t)light->position.x, (uint32_t)light->position.y, (uint32_t)light->position.z) / 8;
+static uint32_t giEmitterTile(const GiLight *light, uint32_t tiles, uint32_t shift) {
+	simd_uint3 pos =
+	    simd_make_uint3((uint32_t)light->position.x, (uint32_t)light->position.y, (uint32_t)light->position.z) >>
+	    shift;
 	return pos.x + tiles * (pos.y + tiles * pos.z);
 }
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene) {
 	if (scene->lightCount < 8) return;
-	uint32_t tiles = scene->params.info[0] / 8;
+	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
+	uint32_t tiles = scene->params.info[0] >> shift;
 	uint32_t volume = tiles * tiles * tiles, columns = 0;
 	GiEmitterBin bins[512] = {0};
 	GiLight *lights = scene->lights.contents;
 	for (uint32_t i=0;i<scene->lightCount;i++) {
-		GiEmitterBin *bin = &bins[giEmitterTile(lights+i,tiles)];
+		GiEmitterBin *bin = &bins[giEmitterTile(lights + i, tiles, shift)];
 		uint32_t previous=bin->count++;
 		if (!previous) bin->column=columns++;
 		double flux=lights[i].areaDistribution.y;
@@ -143,7 +146,7 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene) {
 		occupied[bins[i].column]=i;
 	}
 	for (uint32_t i=0;i<scene->lightCount;i++) {
-		GiEmitterBin *bin=&bins[giEmitterTile(lights+i,tiles)];
+		GiEmitterBin *bin = &bins[giEmitterTile(lights + i, tiles, shift)];
 		double conditional=lights[i].areaDistribution.y/bin->flux;
 		lights[i].areaDistribution.z=conditional;
 		lights[i].areaDistribution.w=bin->column;
@@ -156,13 +159,14 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene) {
 		bin->fluxPosition/=bin->flux;
 	}
 	for(uint32_t t=0;t<volume;t++){
-		simd_double3 center=8.0*simd_make_double3(t%tiles,(t/tiles)%tiles,t/(tiles*tiles))+4;
+		simd_double3 center =
+		    tileSize * (simd_make_double3(t % tiles, (t / tiles) % tiles, t / (tiles * tiles)) + .5);
 		GiLightBin *row=(GiLightBin*)selections.contents+t*columns;
 		double total=0;
 		for(uint32_t col=0;col<columns;col++){
 			GiEmitterBin *bin=&bins[occupied[col]];
 			simd_double3 delta=center-bin->fluxPosition;
-			double weight=bin->flux/(16.0+simd_dot(delta,delta));
+			double weight = bin->flux / (.25 * tileSize * tileSize + simd_dot(delta, delta));
 			row[col]=(GiLightBin){0,(float)weight,bin->first,bin->count};
 			total+=weight;
 		}
@@ -700,10 +704,11 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	if (s->failed || s->job || atomic_load(&s->preparing))
 		return 0;
 	int n = params->info[0];
-	if ((n != 32 && n != 64) || params->worldOrigin[0] % 16 || params->worldOrigin[1] % 16 ||
+	if ((n != 32 && n != 64 && n != 96) || params->worldOrigin[0] % 16 || params->worldOrigin[1] % 16 ||
 	    params->worldOrigin[2] % 16)
 		return 0;
-	GiChunk **selected = calloc(64, sizeof(*selected));
+	int sections = n / 16;
+	GiChunk **selected = calloc(sections * sections * sections, sizeof(*selected));
 	if (!selected)
 		return 0;
 	int count = 0;
