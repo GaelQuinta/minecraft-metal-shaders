@@ -1194,7 +1194,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               device const GiGeometry *geometry, float bsdfPdf, thread uint &rng,
                               constant GiAbsorbers &absorbers,
                               intersection_function_table<triangle_data, instancing> alpha,
-                              device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false) {
+                              device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
+                              device const GiLightVertexPool *secondaryEmitters = nullptr) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -1232,6 +1233,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				          * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
 			receiverNormal = normal;
 			previousCameraAreaPdf=0;
+			lightConnection=false;
 			direction = giCosine(normal,rng);
 			// At an exterior vertex continuation is the sole estimator for a near emitter.
 			bsdfPdf = -1;
@@ -1254,7 +1256,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			                           materialNormal, &model);
 			normal = materialNormal;
 			solarDonor = GI_HAS_APERTURES && cells[cellIndex].albedo.w == 1;
-			diffuseLightDonor = lightConnection && bounce==0 && cells[cellIndex].albedo.w==1;
+			diffuseLightDonor = lightConnection && cells[cellIndex].albedo.w==1;
 			if (dot(normal, -direction) <= 0) {
 				if (cells[cellIndex].albedo.w == 3 || model)
 					normal = -normal;
@@ -1305,6 +1307,14 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			previousCameraAreaPdf=cameraAreaPdf;
 			result += throughput * giDirectLights(origin,normal,scene,cells,sampler,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter,GiSamplePixel{},cameraAreaPdf) * p.settings.x;
 		}
+		// All strategies now share the camera prefix through this vertex.
+		// Connecting its next diffuse hit to a source and sampling a cached
+		// source vertex are the same two reciprocal estimators as at the eye.
+		lightConnection = GI_HAS_LIGHT_PATHS && secondaryEmitters && bounce == 0 &&
+		                  bounce+1 < bounces && scatter.strength == 0;
+		if (lightConnection)
+			result += throughput * p.settings.x * giConnectLightVertices(origin,normal,aperture,*secondaryEmitters,
+			          (p.control.x & (1u<<20)) != 0,sampler,(p.control.x>>16u)&15u,scene,cells,n,absorbers,rng,alpha);
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
@@ -1459,6 +1469,7 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			uint connections = GI_HAS_LIGHT_PATHS ? (p.control.x >> 16u) & 15u : 0u;
+			device const GiLightVertexPool *secondaryEmitters = connections && (p.control.x & (1u << 21)) ? &lightVertices : nullptr;
 			if (connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
@@ -1471,10 +1482,10 @@ kernel void gi_pixel_trace(
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections>0);
+					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters);
 				} else {
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections>0);
+					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters);
 				}
 			}
 		}

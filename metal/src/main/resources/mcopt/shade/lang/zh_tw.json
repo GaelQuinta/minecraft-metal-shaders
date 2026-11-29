@@ -468,6 +468,8 @@
   "Trace nearby torches and emissive blocks, including their bounced light.": "追蹤附近火把及發光方塊的直射光和反彈光。",
   "Metallic light bounces": "金屬反射的間接光",
   "Metals in a labPBR pack reflect light onto other surfaces according to their color and roughness.": "依照 labPBR 資源包中金屬的顏色和粗糙度，將光反射至其他表面。",
+  "Secondary emitter connections": "次級發光體連接",
+  "Connect the first diffuse bounce to emitter paths as well. Requires at least two bounces and adds up to one visibility ray per camera path.": "也將第一次漫反射與發光體路徑連接。需要至少兩次反彈，每條攝影機路徑最多增加一條可見性光線。",
   "Emitter path samples": "發光體路徑樣本",
   "Connect paths launched by torches and glowing block faces to reduce noise in their bounced light. Zero disables this sampling method.": "連接從火把和發光方塊表面發出的光路，減少反彈光的雜訊。設為零可關閉此取樣方式。",
   "Mirror-reflected point lights": "鏡面反射的點光源",
