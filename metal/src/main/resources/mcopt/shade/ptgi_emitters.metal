@@ -194,8 +194,40 @@ struct GiDirectSample {
 // Sample actual members of a compact rectangle. Its point sources use
 // p_global + p_local in both estimators. Finite emitters have no local mass.
 struct GiPointGroup { uint lower, upperCount; ushort source[16]; };
-struct GiPointRegion { uint lower, upper; float density; };
+struct GiPointRegion {
+	uint lower, upper;
+	float density, focused;
+	float3 focus;
+};
 static uint3 giPointCorner(uint packed) { return uint3(packed,packed>>8,packed>>16)&255u; }
+static float giGroupDensity(GiPointRegion region, float3 point) {
+	float3 tent = saturate(1 - abs(point - .5 - region.focus));
+	return region.density + region.focused * tent.x * tent.y * tent.z;
+}
+// Shift the receiver's projection along its diffuse normal. For a tangent
+// normal, cosine / distance² peaks at an offset of plane distance / sqrt(2).
+// Mix a bilinear footprint around that focus with a uniform group draw.
+static uint giChooseGroupMember(device const GiPointGroup &group, float3 origin, float3 normal,
+                                float2 sample, thread GiPointRegion &region) {
+	uint3 low = giPointCorner(group.lower), high = giPointCorner(group.upperCount), span = high - low;
+	uint count = group.upperCount >> 24;
+	uint fixedAxis = span.x == 0 ? 0u : span.y == 0 ? 1u : 2u;
+	float3 lower = float3(low) + .5, upper = float3(high) + .5;
+	float3 delta = clamp(origin, lower, upper) - origin;
+	float mix = min(.5, .5 / (.5 + dot(delta, delta)));
+	float3 target = origin + normal * (abs(origin[fixedAxis] - lower[fixedAxis]) * .70710678);
+	float3 focus = clamp(target, lower, upper) - .5;
+	region = {group.lower, group.upperCount, (1-mix)/count, mix, focus};
+	if (sample.x >= mix)
+		return min(uint((sample.x-mix) / (1-mix) * count), count-1);
+
+	uint firstAxis = span.x == 0 ? 1u : 0u, secondAxis = span.z == 0 ? 1u : 2u;
+	float3 jitter = 0;
+	jitter[firstAxis] = sample.x/mix;
+	jitter[secondAxis] = sample.y;
+	uint3 local = min(uint3(max(focus - float3(low) + jitter, 0.)), span);
+	return local.x + (span.x+1) * (local.y + (span.y+1) * local.z);
+}
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
                                        bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false, bool alternateStratum = false, uint excludedPoint = ~0u, GiPointRegion localGroup = {}) {
 	uint count=sampler.counts.x;
@@ -222,7 +254,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		if (localGroup.density>0 && l.position.w==0) {
 			uint3 cell=uint3(l.position.xyz);
 			if (all(cell>=giPointCorner(localGroup.lower)) && all(cell<=giPointCorner(localGroup.upper)))
-				selection+=localGroup.density;
+				selection+=giGroupDensity(localGroup,l.position.xyz);
 		}
 	} else {
 		uint hi=count-1;
@@ -311,9 +343,7 @@ static uint giPrimaryPoint(float3 origin, float3 normal, thread const GiLightSam
 	if (entry & 0x8000u) {
 		device const GiPointGroup *groups=reinterpret_cast<device const GiPointGroup *>(indices+6u*side*side*side);
 		device const GiPointGroup &group=groups[entry&0x7fffu];
-		uint count=group.upperCount>>24;
-		region={group.lower,group.upperCount,1./float(count)};
-		uint pick=min(uint(giLightPair(sample,4u).x*count),count-1);
+		uint pick=giChooseGroupMember(group,origin,normal,giLightPair(sample,4u),region);
 		index=group.source[pick];
 	}
 	GiLight light = sampler.lights[index];
@@ -326,7 +356,7 @@ static uint giPrimaryPoint(float3 origin, float3 normal, thread const GiLightSam
 	float scale=cosine/max(d2,.25);
 	if (region.density>0) {
 		if (distance<.004) return ~0u;
-		scale/=region.density+giEmitterProbability(origin,normal,light,sampler);
+		scale/=giGroupDensity(region,light.position.xyz)+giEmitterProbability(origin,normal,light,sampler);
 	}
 	point = {light.power.rgb * scale, direction, distance, 0, 0u};
 	return region.density>0 ? ~0u : index;
