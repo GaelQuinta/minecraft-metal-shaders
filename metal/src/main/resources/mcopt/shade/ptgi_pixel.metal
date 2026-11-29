@@ -122,7 +122,8 @@ kernel void gi_pixel_trace(
 	float2 velocity = (prev - uv) * p.screen.zw;
 	if (p.control.w != 0 || old.w <= 0 || !valid || any(abs(velocity) > p.screen.xy))
 		velocity = 0;
-	float3 light = 0;
+	float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
+    float3 light = 0;
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
@@ -203,7 +204,7 @@ kernel void gi_pixel_trace(
 				}
 			}
 		}
-		light *= float3(mat.rgb) / float(samples);
+		light *= filteringAlbedo / float(samples);
 		n = rasterNormal;
 	}
 	if ((p.movers.w & 1u) != 0) {
@@ -218,7 +219,7 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
-	diffuse.write(half4(half3(valid ? float3(mat.rgb) : float3(1)), half(1 - sourcePowerChange)), xy);
+	diffuse.write(half4(half3(valid ? filteringAlbedo : float3(1)), half(1 - sourcePowerChange)), xy);
 	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.plant ? 3 : guide.entity ? 1 : 0), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);

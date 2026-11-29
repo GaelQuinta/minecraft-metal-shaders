@@ -96,6 +96,11 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	float z = depth.read(xy);
 	float3 irradiance = 0, emission = 0;
 	float total = 0;
+	float3 reflectanceWeight = 0;
+	// MetalFX filters reflected color. A dark tap can contain neighboring
+	// color, so normalize the footprint by its summed reflectance. The
+	// compute and raw paths need this conditioning only near black.
+	float albedoFloor = p.settings.z > .5 && p.settings.z < 1.5 && p.settings.y != 3 ? 1. : .01;
 	if (guide.coverage > 0 && z > 0 && abs(rasterDepth.read(xy).x - z) < 1e-7) {
 		if (guide.mirror) {
 			half4 reflection = replaced.read(xy);
@@ -190,12 +195,14 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				albedo = float3(guideAlbedo.read(uv).rgb);
 				value = float3(p.settings.y == 3 ? sample.rgb : filtered.read(uv).rgb);
 			}
-			irradiance += giIncidentLight(max(value, 0.0), albedo) * weight;
+			float3 channelWeight = weight / max(albedo, albedoFloor);
+			irradiance += max(value, 0.0) * channelWeight;
+			reflectanceWeight += albedo * channelWeight;
 			total += weight;
 		}
 	}
 	float weight = total > 1e-6 ? guide.coverage : 0;
-	float3 light = irradiance / max(total, 1e-6) * float3(mat.rgb) * gpu[44];
+	float3 light = irradiance / max(reflectanceWeight, max(total, 1e-6) * (1./16384.)) * float3(mat.rgb) * gpu[44];
 	if (p.settings.y == 1 || p.settings.y == 3)
 		return giComposeResult(float4(clamp(light * weight, 0.0, 60000.0), 1), light * weight);
 	if (p.settings.y == 2)

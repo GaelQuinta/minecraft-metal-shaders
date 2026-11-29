@@ -28,6 +28,13 @@ static GiGrid giGrid(device const uint *storage) {
 static float3 giIncidentLight(float3 reflected, float3 albedo) {
 	return reflected / max(albedo, 1./16384.);
 }
+// The neural filter works on reflected color. Keep its internal guide
+// away from zero so color from a neighboring bright texel stays bounded
+// during division. The full-resolution material supplies the physical
+// reflectance in the compositor.
+static float3 giDenoisingAlbedo(float3 albedo, float4 settings) {
+	return settings.z > .5 && settings.z < 1.5 && settings.y != 3 ? max(albedo, .125) : albedo;
+}
 static float3 giMaterial(device const GiCell &c, float3 normal) {
 	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
 	float4 face = c.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];

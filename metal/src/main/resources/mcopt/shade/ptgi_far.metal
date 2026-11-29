@@ -59,12 +59,13 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
     uint pixel = xy.x + xy.y * uint(p.screen.z), samples = budget.count;
     uint rng = giHash(pixel ^ giHash(p.control.z + 1) * 0x9e3779b9u);
+    float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
     float3 light = 0;
     for (uint i = 0; i < samples; i++) {
         float3 direction = giCosineSample(n, giScreenSample(xy, pixel, budget.first + i));
         light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment);
     }
-    light *= float3(mat.rgb) / float(samples);
+    light *= filteringAlbedo / float(samples);
     float4 previous = p.prevViewProj * float4(position, 1);
     float2 velocity = previous.w > 0 ? ((previous.xy / previous.w) * .5 + .5 - uv) * p.screen.zw : float2(0);
     float reactiveWeight=0;
@@ -72,7 +73,7 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
         reactiveWeight=far.info.z==2 ? 1 : 1-smoothstep(1.0,12.0,float((metadata>>12u)&15u));
     if (p.control.w || reactiveWeight==1) velocity = p.screen.zw * 2.0;
     radiance.write(half4(half3(min(light, 60000.0)), 1), xy);
-    diffuse.write(half4(mat.rgb, 1), xy);
+    diffuse.write(half4(half3(filteringAlbedo), 1), xy);
     normal.write(half4(half3(n), 2), xy);
     motion.write(half4(half2(velocity), 0, 0), xy);
     mask.write(half4(0), xy);

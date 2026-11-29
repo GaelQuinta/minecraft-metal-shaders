@@ -265,6 +265,63 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	s->reset=1;
 }
 
+// Dark colored texels alternate on one continuous, uniformly lit face. A
+// filtered signal leaking out of a bright channel must stay bounded after
+// reconstruction with the much darker material guide of its neighbor.
+static void checkDarkMaterialEdges(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                                   id<MTLTexture> depth, GiPixelParams p, bool raisedGuide) {
+	const simd_float3 colors[] = {{.15,.22,.32},{.009,.004,.002},{.002,.03,.48},
+	                              {0,.5,.0005},{.21,0,.31},{.5,.15,0}};
+	const simd_float3 incident = {.4,.7,.9};
+	const uint16_t code = (5u << 11u) | 2047u;
+	unsigned w = (unsigned)scene.width, h = (unsigned)scene.height;
+	_Float16 *material = calloc(4*w*h,sizeof(*material));
+	_Float16 *albedo = calloc(4*s->w*s->h,sizeof(*albedo));
+	_Float16 *reflected = calloc(4*s->w*s->h,sizeof(*reflected));
+	for (unsigned y=0; y<h; y++) for (unsigned x=0; x<w; x++) {
+		size_t at = 4*(x+w*y);
+		simd_float3 color = colors[(x/3 + 3*(y/5)) % 6];
+		for (int c=0; c<3; c++) material[at+c] = color[c];
+		memcpy(material+at+3,&code,sizeof(code));
+	}
+	for (unsigned y=0; y<s->h; y++) for (unsigned x=0; x<s->w; x++) {
+		unsigned rx = (x+.5)*w/s->w, ry = (y+.5)*h/s->h;
+		size_t at = 4*(x+s->w*y);
+		for (int c=0; c<3; c++) {
+			albedo[at+c] = fmaxf((float)material[4*(rx+w*ry)+c], raisedGuide ? .125f : 0.f);
+			reflected[at+c] = (float)albedo[at+c]*incident[c];
+		}
+		albedo[at+3] = reflected[at+3] = 1;
+	}
+	filterUpload(enc,s->material,material,8);
+	filterUpload(enc,s->raw,reflected,8);
+	filterUpload(enc,s->diffuse,albedo,8);
+	id<MTLTexture> filtered = nil;
+	for (unsigned frame=0; frame<64; frame++) {
+		p.control.w = frame == 0;
+		p.control.z = frame;
+		filtered = giPixelDenoise(s,mc_frame_cmd(enc),&p);
+		finish(enc);
+	}
+	giPixelCompose(s,mc_frame_cmd(enc),&p,scene,depth,testGpu,
+	               giCompositePipeline(s,scene.pixelFormat,false,false),filtered,&g->current,false);
+	float *result = pixels(enc,scene);
+	double error = 0, energy = 0;
+	for (unsigned y=4; y+4<h; y++) for (unsigned x=4; x+4<w; x++) for (int c=0;c<3;c++) {
+		size_t k = 4*(x+w*y)+c;
+		double expected = (float)material[k]*incident[c], delta = result[k]-expected;
+		error += delta*delta;
+		energy += expected*expected;
+	}
+	double rms = sqrt(error/energy);
+	printf("DARK-MATERIAL-EDGES backend=%d relative_RMS=%.5f\n",s->denoisedLast,rms);
+	check(rms < (s->denoisedLast == 2 ? .50 : .15), "preserve dark patterned materials under uniform light");
+	free(material);
+	free(albedo);
+	free(reflected);
+	free(result);
+}
+
 // Verify the complete demodulate, denoise and remodulate path against a
 // known uniform incident light, including a perfectly black color channel.
 static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
@@ -324,4 +381,5 @@ static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	}
 	printf("DARK-REFLECTANCE backend=%d max_relative_error=%.6f\n", s->denoisedLast, worstError);
 	check(worstError < .01, "dark materials preserve constant diffuse illumination");
+	checkDarkMaterialEdges(s,g,enc,scene,depth,p,method == 1 && s->denoiser);
 }
