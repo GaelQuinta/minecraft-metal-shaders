@@ -149,7 +149,8 @@ static bool giReuseLightBins(const GiScene *old, GiScene *next, GiGrid grid,
 // Score light arriving at the six faces of each two-block cell. A nearby point
 // must supply at least 40% of the estimated local power to receive its own
 // proposal. The estimate chooses a sampling distribution. It never sets visibility.
-static bool giNominateLocalPoints(uint16_t *indices, const GiLight *lights, uint32_t count, uint32_t side) {
+static bool giNominateScoredPoints(uint16_t *indices, const GiLight *lights, uint32_t count, uint32_t side,
+                                  float **keepScores) {
 	const uint32_t entries = 6 * side * side * side;
 	memset(indices, 0, entries * sizeof(*indices));
 	float *best = calloc(2 * entries, sizeof(*best));
@@ -184,8 +185,12 @@ static bool giNominateLocalPoints(uint16_t *indices, const GiLight *lights, uint
 		if (best[i] < .4f * total[i]) indices[i] = 0;
 		active |= indices[i] != 0;
 	}
-	free(best);
+	if (keepScores) *keepScores=best;
+	else free(best);
 	return active;
+}
+static bool giNominateLocalPoints(uint16_t *indices, const GiLight *lights, uint32_t count, uint32_t side) {
+	return giNominateScoredPoints(indices,lights,count,side,NULL);
 }
 // A plane of full opaque voxels between the whole two-block receiver cell and
 // a point blocks every segment between them. The swept axis-aligned rectangle
@@ -237,6 +242,95 @@ static bool giDropBlockedLocalPoints(uint16_t *indices, const GiLight *lights,
 	}
 	return active;
 }
+// A compact rectangular set is a proposal over real point sources, including
+// the adjacent cells of a Nether portal. RGB and distance still come from the
+// sampled source. Only complete equal-power rectangles get a uniform proposal.
+enum { GI_POINT_GROUPS = 64, GI_POINT_GROUP_TAG = 0x8000 };
+typedef struct { uint32_t lower, upperCount; uint16_t source[16]; } GiPointGroup;
+_Static_assert(sizeof(GiPointGroup)==40,"GI point group ABI");
+static uint32_t giGroupPack(simd_uint3 p) { return p.x | (p.y<<8) | (p.z<<16); }
+static simd_uint3 giGroupUnpack(uint32_t p) { return (simd_uint3){p&255,(p>>8)&255,(p>>16)&255}; }
+static uint32_t giGroupMember(const GiLight *lights, uint32_t count, uint32_t cell, simd_float3 power,
+                              const uint8_t *assigned) {
+	uint32_t lo=0,hi=count;
+	while (lo<hi) { uint32_t mid=(lo+hi)/2; if ((uint32_t)lights[mid].distribution.z<cell) lo=mid+1; else hi=mid; }
+	if (lo==count || (uint32_t)lights[lo].distribution.z!=cell || assigned[lo] || lights[lo].position.w!=0 ||
+	    simd_any(lights[lo].power.xyz!=power)) return UINT32_MAX;
+	return lo;
+}
+static uint32_t giFindPointGroups(GiPointGroup *groups, const GiLight *lights, uint32_t count, uint32_t n) {
+	uint8_t assigned[4096]={0};
+	if (count>sizeof(assigned)) return 0;
+	uint32_t found=0, stride[3]={1,n,n*n};
+	for (uint32_t i=0; i<count && found<GI_POINT_GROUPS; i++) {
+		if (assigned[i] || lights[i].position.w!=0) continue;
+		simd_uint3 base=__builtin_convertvector(lights[i].position.xyz,simd_uint3);
+		uint32_t cell=(uint32_t)lights[i].distribution.z, best=0;
+		GiPointGroup *g=groups+found;
+		for (uint32_t a=0; a<2; a++) for (uint32_t b=a+1; b<3; b++) {
+			uint32_t width=MIN(4u,n-base[a]), height=MIN(4u,n-base[b]);
+			if (width<2 || height<2) continue;
+			uint16_t members[4][4];
+			for (uint32_t y=0; y<height; y++) {
+				for (uint32_t x=0; x<width; x++) {
+					uint32_t member=giGroupMember(lights,count,cell+x*stride[a]+y*stride[b],lights[i].power.xyz,assigned);
+					if (member==UINT32_MAX) { width=x; break; }
+					members[y][x]=(uint16_t)member;
+				}
+				if (width<2) break;
+				uint32_t size=width*(y+1);
+				if (!y || size<=best) continue;
+				best=size;
+				simd_uint3 high=base; high[a]+=width-1; high[b]+=y;
+				g->lower=giGroupPack(base);g->upperCount=giGroupPack(high)|(size<<24);
+				for (uint32_t v=0;v<=y;v++) memcpy(g->source+v*width,members[v],width*sizeof(uint16_t));
+			}
+		}
+		if (best) {
+			for (uint32_t j=0;j<best;j++) assigned[g->source[j]]=1;
+			found++;
+		}
+	}
+	return found;
+}
+
+// Reuse the original scratch arrays: [0,entries) tracks the strongest
+// surviving group, [entries,2*entries) already contains total local power.
+static bool giNominatePointGroups(uint16_t *indices,const GiLight *lights,uint32_t side,const uint8_t *occupancy,
+                                  const GiPointGroup *groups,uint32_t count,float *scores) {
+	uint32_t entries=6*side*side*side;
+	const float *total=scores+entries;
+	memset(scores,0,entries*sizeof(float));
+	bool active=false;
+	for (uint32_t g=0;g<count;g++) {
+		const GiPointGroup *group=groups+g;
+		simd_uint3 low=giGroupUnpack(group->lower), high=giGroupUnpack(group->upperCount);
+		uint32_t members=group->upperCount>>24;
+		simd_uint3 first=(simd_max(low,(simd_uint3){7,7,7})-7)/2;
+		simd_uint3 last=simd_min((high+8)/2,(simd_uint3){side-1,side-1,side-1});
+		float power=simd_dot(lights[group->source[0]].power.xyz,(simd_float3){.2126f,.7152f,.0722f});
+		for (uint32_t z=first.z;z<=last.z;z++) for (uint32_t y=first.y;y<=last.y;y++) for(uint32_t x=first.x;x<=last.x;x++) {
+			uint32_t row=6*(x+side*(y+side*z));
+			float weight[6]={0};
+			simd_uint3 cell={x,y,z};
+			simd_float3 center=__builtin_convertvector(cell*2+1,simd_float3);
+			for (uint32_t member=0;member<members;member++) {
+				simd_float3 p=lights[group->source[member]].position.xyz, delta=p-center;
+				float d2=fmaxf(.75f,simd_length_squared(delta));
+				if (d2>49 || giPointBehindWall(occupancy,2*side,cell,__builtin_convertvector(p,simd_uint3))) continue;
+				float intensity=power/(d2*sqrtf(d2));
+				for (uint32_t f=0;f<6;f++) weight[f]+=intensity*fmaxf(0,.5f+((f&1)?delta[f/2]:-delta[f/2]));
+			}
+			for (uint32_t f=0;f<6;f++) {
+				uint32_t slot=row+f;
+				if ((indices[slot] && indices[slot]<GI_POINT_GROUP_TAG) || weight[f]<.4f*total[slot] ||
+				    weight[f]<=fmaxf(.035f,scores[slot])) continue;
+				scores[slot]=weight[f];indices[slot]=(uint16_t)(GI_POINT_GROUP_TAG|g);active=true;
+			}
+		}
+	}
+	return active;
+}
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) {
 	if (scene->lightCount < 8) return;
 	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
@@ -277,8 +371,16 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	// a densely modded scene, and share the existing eight MiB lookup budget.
 	if (!occupancy || scene->lightCount > 4096 || scene->areaLightCount == scene->lightCount ||
 	    selectionBytes + memberBytes + localBytes > 8*1024*1024) localBytes = 0;
+	GiPointGroup groups[GI_POINT_GROUPS]={0};
+	uint32_t groupsUsed=localBytes?giFindPointGroups(groups,lights,scene->lightCount,scene->params.info[0]):0;
+	size_t groupBytes=groupsUsed*sizeof(GiPointGroup);
+	if (selectionBytes+memberBytes+localBytes+groupBytes>8*1024*1024) { groupsUsed=0; groupBytes=0; }
 	id<MTLBuffer> selections=[device newBufferWithLength:selectionBytes options:MTLResourceStorageModeShared];
-	id<MTLBuffer> members=[device newBufferWithLength:memberBytes+localBytes options:MTLResourceStorageModeShared];
+	id<MTLBuffer> members=[device newBufferWithLength:memberBytes+localBytes+groupBytes options:MTLResourceStorageModeShared];
+	if (!members && groupBytes) {
+		groupsUsed=0;groupBytes=0;
+		members=[device newBufferWithLength:memberBytes+localBytes options:MTLResourceStorageModeShared];
+	}
 	if (!members && localBytes) {
 		localBytes = 0;
 		members = [device newBufferWithLength:memberBytes options:MTLResourceStorageModeShared];
@@ -287,9 +389,18 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 	GiLightReference *refs=members.contents;
 	if (localBytes) {
 		uint16_t *indices = (uint16_t *)(refs + scene->lightCount);
-		scene->localPoints = giNominateLocalPoints(indices, lights, scene->lightCount, localSide);
+		float *scores=NULL;
+		scene->localPoints = groupsUsed ? giNominateScoredPoints(indices,lights,scene->lightCount,localSide,&scores)
+		                               : giNominateLocalPoints(indices,lights,scene->lightCount,localSide);
 		if (scene->localPoints)
 			scene->localPoints = giDropBlockedLocalPoints(indices,lights,localSide,occupancy);
+		if (scores) {
+			if (giNominatePointGroups(indices,lights,localSide,occupancy,groups,groupsUsed,scores)) {
+				memcpy((char*)indices+localBytes,groups,groupBytes);
+				scene->localPoints=true;
+			}
+			free(scores);
+		}
 	}
 	uint32_t first=0;
 	uint32_t occupied[512];

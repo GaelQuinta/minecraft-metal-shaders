@@ -435,6 +435,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "deepsolar.h"
 #include "emissivesampling.h"
 #include "placed_light_colors.h"
+#include "placed_light_groups.h"
 #include "fractional.h"
 #include "connected.h"
 #include "end.h"
@@ -647,6 +648,10 @@ int main(int argc, char **argv) {
 				printf("FILTER-ALLOC phase=%d neural=%d method=%d guides_bytes=%lu device_bytes=%lu\n",i,
 				       s->denoiser != nil,s->denoisedLast,s->specular.allocatedSize+s->roughness.allocatedSize,s->device.currentAllocatedSize);
 			}
+			return 0;
+		}
+		if (getenv("GI_POINT_GROUPS_ONLY")) {
+			checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_FIXED_GUIDES_ONLY")) {
@@ -974,6 +979,7 @@ int main(int argc, char **argv) {
 		finish(&enc);
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
 		checkPlacedLightColors(s,g,&enc,scene,depth,p,cells,&gp,z);
+		checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
