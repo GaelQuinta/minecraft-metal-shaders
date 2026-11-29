@@ -174,7 +174,7 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	GiCell *nearLight = cells + giIndex(10, 9, 10, n);
 	nearLight->emission[0] = 2.4f;
 	nearLight->albedo[3] = height == 0 ? 0 : height < 1 ? 4 : 1;
-	nearLight->sky[3] = height;
+	nearLight->sky[3] = height < 1 ? height : 0;
 	publish(g, cells, gp);
 	uint32_t binCount = g->current.binCount;
 	check(binCount > 1 && g->current.lightCount == 129, "many-light fixture spatial table");
@@ -248,6 +248,72 @@ static void skylightBoundary(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 	printf("SKY_BOUNDARY exterior_dark=%.8f exterior_sky=%.8f\n", mean[0], mean[1]);
 	check(mean[0] < 1e-6 && mean[1] > .1,
 	      "escaped rays sample the exterior at the boundary instead of the interior light grid");
+}
+// Integrate a patterned, single-sided rectangular source on the back wall.
+// The left half emits red; the blue right half is quarter strength. The other five faces
+// use an identical base material but have no emission mask.
+static void authoredLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                          GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	int n = gp->info[0];
+	memset(cells, 0, n*n*n*sizeof(*cells));
+	for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) cells[giIndex(x,y,6,n)].albedo[3] = 1;
+	GiDetail detail = {.u = {1,0,0,0}, .v = {0,1,0,0}, .mean = {.5,0,.5,0}, .texture = {0,4,4,17}};
+	uint32_t texels[20];
+	for (int y = 0; y < 4; y++) {
+		for (int x = 0; x < 4; x++) texels[4*y+x] = x < 2 ? 0xffff0000u : 0xff0000ffu;
+		texels[16+y] = 0x4040ffffu;
+	}
+	check(mc_gi_details(g, &detail, 1, texels, 20), "authored emitter textures");
+	GiCell *source = &cells[giIndex(10,9,10,n)];
+	source->albedo[3] = 1;
+	source->sky[3] = 1;
+	source->emission[3] = 2;
+	source->emission[0] = .5/6;
+	source->emission[2] = (64.f/255)*.5/6;
+	source->faces[4][0] = source->faces[4][2] = .5;
+	source->faces[4][3] = 2;
+	publish(g, cells, gp);
+	check(g->current.lightCount == 1 && ((GiLight*)g->current.lights.contents)[0].distribution.w == 16,
+	      "only the authored face enters the light distribution");
+	p.settings = (simd_float4){0, 1, 0, 2};
+	p.control = (simd_uint4){8, 2, 123, 1};
+	p.sky = p.sun = (simd_float4){0};
+	double reference[2] = {}, measured[2] = {};
+	int pixelsRead = 0, frames = 12, samples = 32;
+	for (int y = s->h/3; y < 2*s->h/3; y++) for (int x = s->w/4; x < 3*s->w/4; x++) {
+		int rx = (x+.5f)*p.screen.x/s->w, ry = (y+.5f)*p.screen.y/s->h;
+		simd_float4 h = simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,(ry+.5f)/p.screen.y*2-1,z,1});
+		simd_float3 receiver = h.xyz/h.w - p.grid.xyz;
+		receiver.z += .003;
+		for (int v = 0; v < samples; v++) for (int u = 0; u < samples; u++) {
+			simd_float3 toLight = (simd_float3){10+(u+.5f)/samples,9+(v+.5f)/samples,10} - receiver;
+			double d2 = simd_length_squared(toLight);
+			int channel = u < samples/2 ? 0 : 1;
+			double power = channel == 0 ? 1 : 64./255;
+			reference[channel] += .8*1.5*power*toLight.z*toLight.z/(d2*d2*samples*samples);
+		}
+		pixelsRead++;
+	}
+	for (int frame = 0; frame < frames; frame++) {
+		p.control.z++;
+		check(mc_gipixel_resolve(s,g,enc,scene,depth,&p) == 1,"authored lamp resolve");
+		float *rgb = pixels(enc,s->raw);
+		for (int y = s->h/3; y < 2*s->h/3; y++) for (int x = s->w/4; x < 3*s->w/4; x++) {
+			measured[0] += rgb[4*(x+y*s->w)];
+			measured[1] += rgb[4*(x+y*s->w)+2];
+		}
+		free(rgb);
+	}
+	for (int ch=0; ch<2; ch++) {
+		double value = measured[ch]/(pixelsRead*frames), truth = reference[ch]/pixelsRead;
+		printf("AUTHORED %s measured=%.8f reference=%.8f\n",ch == 0 ? "red" : "blue",value,truth);
+		check(fabs(value/truth - 1) < .02,"sampled and hit emissive texels preserve reference energy");
+	}
+	memcpy(source->faces[5],source->faces[4],sizeof(source->faces[4]));
+	memset(source->faces[4],0,sizeof(source->faces[4]));
+	publish(g,cells,gp);
+	check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"back-facing authored emission");
+	check(readMean(enc,s->raw,0,0) < 1e-6,"the unpainted reverse face emits no light");
 }
 // A stepped pool over a solid bed. Buried emitters must contribute no sampling
 // probability, and the high cell's side starts at the adjacent liquid level.
@@ -594,6 +660,7 @@ int main(int argc, char **argv) {
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
 		fluidFaces(g, cells, &gp);
+		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");

@@ -42,6 +42,7 @@ final class ShadeChunkGi {
 	private static ShadeGiSections.Section scanning;
 	private static ByteBuffer cells, boxes;
 	private static boolean valid, changed;
+	private static float pbrStrength;
 	private static float lightStrength;
 	private static double scanMs, submitMs, frameTotalMs, framePeakMs;
 	private static long frameCount;
@@ -106,7 +107,12 @@ final class ShadeChunkGi {
 			boxes = MemoryUtil.memAlloc(CELL_COUNT * MAX_BOXES * BOX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
 		}
 		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
-		if (lightStrength != strength) { lightStrength = strength; sections.invalidate(); }
+		float emission = ShadePbr.strength("emission");
+		if (lightStrength != strength || pbrStrength != emission) {
+			lightStrength = strength;
+			pbrStrength = emission;
+			sections.invalidate();
+		}
 		int range = switch (Live.i("mcopt.shade.ptgi.range", 64)) {
 			case 32 -> 32;
 			case 96 -> 96;
@@ -184,7 +190,7 @@ final class ShadeChunkGi {
 			cells.putFloat(off+12, solid);
 			cells.putFloat(off+16, above ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
-			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength);
+			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
 				int b = boxCount++ * BOX_STRIDE;

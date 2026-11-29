@@ -29,12 +29,13 @@ final class ShadeGiMaterials {
 	private static final int FACE_OFFSET = 32, EMISSION_OFFSET = 128;
 	private static final Direction[] FACES = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
 	private static final float[] GREY = {.22f, .22f, .22f};
-	private static final Face UNKNOWN = new Face(GREY, -1, 1);
+	private static final Face UNKNOWN = new Face(GREY, -1, 1, null);
 	private static final float[] TINTED_DENSITY = {16, 16, 16};
 	private static final Map<BlockState, float[]> glassDensity = new IdentityHashMap<>();
 	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
 	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
 	private static Object modelSet;
+	private static int pbrRevision;
 	private static final float[] LINEAR = new float[256];
 	static {
 		for (int i = 0; i < LINEAR.length; i++) {
@@ -42,8 +43,9 @@ final class ShadeGiMaterials {
 			LINEAR[i] = s <= .04045f ? s / 12.92f : (float) Math.pow((s + .055f) / 1.055f, 2.4);
 		}
 	}
-	private record Face(float[] rgb, int tint, int detail) {}
-	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady) {}
+	static float linear(int component) { return LINEAR[component]; }
+	private record Face(float[] rgb, int tint, int detail, float[] emission) {}
+	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady, boolean emissive) {}
 
 	static void clear() {
 		modelSet = null;
@@ -55,12 +57,15 @@ final class ShadeGiMaterials {
 
 	static boolean reloadChanged() {
 		Object current = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
-		if (modelSet == null) modelSet = current;
-		return current != modelSet;
+		if (modelSet == null) {
+			modelSet = current;
+			pbrRevision = ShadePbr.materialRevision();
+		}
+		return current != modelSet || pbrRevision != ShadePbr.materialRevision();
 	}
 
 	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */
-	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength) {
+	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength, float pbrStrength) {
 		if (state.getBlock() == Blocks.LAVA) {
 			// A fluid surface emits over its exposed area. Source and flowing states use
 			// ninths of a block; a continuous column is full below its topmost cell.
@@ -72,12 +77,26 @@ final class ShadeGiMaterials {
 		}
 		if (solid) {
 			Material material = models.computeIfAbsent(state, ShadeGiMaterials::model);
-			boolean detailed = cells.getFloat(offset+12) != 2;
+			float kind = cells.getFloat(offset+12);
+			boolean detailed = kind != 2;
+			boolean authored = kind == 1 && material.emissive && pbrStrength > 0;
 			if (material.untinted != null) {
 				cells.put(offset, material.untinted, 0, 12);
 				cells.put(offset+FACE_OFFSET, material.untinted, FACE_OFFSET, 96);
+				if (authored) cells.put(offset+EMISSION_OFFSET, material.untinted, EMISSION_OFFSET, 12);
 			} else {
-				packFaces(cells, offset, material.faces, state, level, pos);
+				packFaces(cells, offset, material.faces, state, level, pos, authored);
+			}
+			if (authored) {
+				// GI_SURFACE_POWER × pi converts the emitter's sampled power to emitted radiance.
+				// Four matches the visible labPBR emission multiplier in terrain_own.metal.
+				float scale = 4f * pbrStrength * lightStrength / (1.5f * (float)Math.PI);
+				cells.putFloat(offset+28, scale).putFloat(offset+140, 2);
+				for (int k=0; k<3; k++) {
+					int channel = offset+EMISSION_OFFSET+k*4;
+					cells.putFloat(channel, cells.getFloat(channel)*scale);
+				}
+				return;
 			}
 			if (!detailed) {
 				for (int i = 0; i < FACES.length; i++) cells.putFloat(offset+FACE_OFFSET+i*16+12, 1);
@@ -146,7 +165,7 @@ final class ShadeGiMaterials {
 		return state.getBlock() instanceof LeavesBlock && models.computeIfAbsent(state, ShadeGiMaterials::model).cutoutReady;
 	}
 
-	private static void packFaces(ByteBuffer cells, int offset, Face[] faces, BlockState state, ClientLevel level, BlockPos pos) {
+	private static void packFaces(ByteBuffer cells, int offset, Face[] faces, BlockState state, ClientLevel level, BlockPos pos, boolean emissive) {
 		float red = 0, green = 0, blue = 0;
 		int lastIndex = -1, tint = 0xffffff;
 		for (int i = 0; i < faces.length; i++) {
@@ -159,6 +178,12 @@ final class ShadeGiMaterials {
 			float r = face.rgb[0] * LINEAR[tint>>16 & 255], g = face.rgb[1] * LINEAR[tint>>8 & 255], b = face.rgb[2] * LINEAR[tint & 255];
 			int faceOffset = offset + FACE_OFFSET + i*16;
 			cells.putFloat(faceOffset, r).putFloat(faceOffset+4, g).putFloat(faceOffset+8, b).putFloat(faceOffset+12, face.detail);
+			if (emissive && face.emission != null) {
+				for (int k = 0; k < 3; k++) {
+					int channel = offset+EMISSION_OFFSET+k*4;
+					cells.putFloat(channel, cells.getFloat(channel) + face.emission[k]*LINEAR[tint>>(16-8*k) & 255]/6);
+				}
+			}
 			red += r; green += g; blue += b;
 		}
 		cells.putFloat(offset, red/6).putFloat(offset+4, green/6).putFloat(offset+8, blue/6);
@@ -188,19 +213,19 @@ final class ShadeGiMaterials {
 				var sprite = faceQuad == null ? model.particleMaterial().sprite() : faceQuad.materialInfo().sprite();
 				float[] mean = colors.computeIfAbsent(sprite, ShadeGiMaterials::average);
 				int detail = count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
-				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail);
+				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, detail >= 2 ? ShadeGiTextures.emission(sprite) : null);
 			}
 		} catch (RuntimeException ignored) {
 			// A procedural model can lack a readable base sprite. Its known faces still participate.
 		}
-		boolean tinted = false, detailed = true;
-		for (Face face : faces) { tinted |= face.tint >= 0; detailed &= face.detail >= 2; }
+		boolean tinted = false, detailed = true, emissive = false;
+		for (Face face : faces) { tinted |= face.tint >= 0; detailed &= face.detail >= 2; emissive |= face.emission != null; }
 		byte[] untinted = null;
 		if (!tinted) {
 			untinted = new byte[STRIDE];
-			packFaces(ByteBuffer.wrap(untinted).order(ByteOrder.LITTLE_ENDIAN), 0, faces, state, null, null);
+			packFaces(ByteBuffer.wrap(untinted).order(ByteOrder.LITTLE_ENDIAN), 0, faces, state, null, null, emissive);
 		}
-		return new Material(faces, untinted, detailed);
+		return new Material(faces, untinted, detailed, emissive);
 	}
 
 	private static float[] average(TextureAtlasSprite sprite) {

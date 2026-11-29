@@ -44,8 +44,8 @@ static float giExposedArea(float height, float neighbor, int axis, int sign) {
 }
 // Sorted by cell for MIS lookup. Surface-light sampling weights cubes by exposed
 // area and treats the remaining emitters as point sources.
-static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uint32_t *count, uint32_t *areaCount,
-                                   GiAbsorbers *absorbers) {
+static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, const GiDetail *details, size_t detailCount, uint32_t *count,
+                                   uint32_t *areaCount, GiAbsorbers *absorbers) {
 	int total = n * n * n;
 	size_t capacity = 8;
 	GiLight *lights = calloc(capacity, sizeof(*lights));
@@ -62,6 +62,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 			continue;
 		int x = i % n, y = (i / n) % n, z = i / (n * n);
 		float height = giSolidHeight(c), exposedArea = 0;
+		bool authored = c->emission[3] == 2;
 		uint32_t mask = 0, sideBases = 0;
 		if (height > 0) {
 			for (int axis = 0; axis < 3; axis++)
@@ -73,6 +74,10 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 						float area = giExposedArea(height, neighbor, axis, sign);
 						if (area > 0) {
 							uint32_t face = axis * 2 + (sign > 0);
+							if (authored) {
+								int id = (int)c->faces[face][3] - 2;
+								if (id < 0 || (size_t)id >= detailCount || !details[id].texture.w) continue;
+							}
 							mask |= 1u << face;
 							exposedArea += area;
 							if (axis != 1 && neighbor > 0) {
@@ -103,7 +108,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, uin
 			lights = larger;
 		}
 		lights[(*count)++] = (GiLight){.position = {x + .5f, y + (height > 0 ? height * .5f : .5f), z + .5f, height},
-		                               .power = {c->emission[0], c->emission[1], c->emission[2], (float)sideBases},
+		                               .power = {c->emission[0], c->emission[1], c->emission[2], (float)(sideBases | (authored ? 1u<<16 : 0))},
 		                               .distribution = {sum, weight, i, mask},
 		                               .areaDistribution = {areaSum, areaWeight, 0, 0}};
 	}
@@ -685,7 +690,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 		id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
 		                                       options:MTLResourceStorageModePrivate];
-		next.lights = giLightBuffer(d, grid, n, &next.lightCount, &next.areaLightCount, &next.absorbers);
+		next.lights = giLightBuffer(d, grid, n, next.details.contents, next.details.length/sizeof(GiDetail), &next.lightCount, &next.areaLightCount, &next.absorbers);
 		id<MTLCommandBuffer> job = [[s->ctx->queue commandBuffer] retain];
 		if (!next.scene || !scratch || !next.lights || !job) {
 			giSceneRelease(&next);

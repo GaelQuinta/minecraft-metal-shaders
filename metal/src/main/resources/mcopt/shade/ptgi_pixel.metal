@@ -53,6 +53,8 @@ struct GiLightSampler {
 	device const GiLightBin *bins;
 	device const GiLightReference *references;
 	uint4 counts; // emitters, occupied bins, tiles per axis, tile side shift
+	device const GiDetail *details;
+	device const uint *texels;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -144,9 +146,29 @@ static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, fl
 		return 0;
 	return selection * distance * distance / (float(popcount(visible)) * giFaceArea(l, face) * cosine);
 }
+// Evaluate the pack's emission mask at the actual sampled surface position for
+// both estimators. Explicit samples and BSDF hits must see the same emitted radiance.
+static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGrid cells,
+                             thread const GiLightSampler &sampler) {
+	if ((uint(light.power.w) & 65536u) == 0) return light.power.rgb;
+	device const GiCell &cell = cells[uint(light.distribution.z)];
+	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
+	float id = cell.faces[axis*2 + uint(normal[axis] > 0)].w;
+	if (id < 2) return 0;
+	GiDetail m = sampler.details[uint(id)-2];
+	if (!m.texture.w) return 0;
+	float3 local = position - floor(light.position.xyz);
+	float4 p = float4(local, 1);
+	float2 uv = saturate(float2(dot(m.u, p), dot(m.v, p)));
+	uint2 size = m.texture.yz, texel = min(uint2(uv*float2(size)), size-1);
+	uint index = texel.x + size.x*texel.y;
+	uint mask = sampler.texels[m.texture.w-1 + index/4];
+	float intensity = float((mask >> (8*(index%4))) & 255u)/255.0;
+	return intensity * cell.sky.w * giTexturedMaterial(cell, normal, local, sampler.details, sampler.texels);
+}
 // A binary search by cell index avoids a per-hit loop over all emitters.
 static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
-                            thread const GiLightSampler &sampler) {
+                            thread const GiLightSampler &sampler, GiGrid cells) {
 	device const GiLight *lights=sampler.lights;
 	uint count=sampler.counts.x;
 	uint lo = 0, hi = count;
@@ -163,12 +185,13 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 	float pdf = giAreaPdf(l, origin, direction, distance, normal,giEmitterProbability(origin,l,sampler));
 	if (pdf <= 0)
 		return 0;
+	float3 power = giEmitterPower(l, origin + distance*direction, normal, cells, sampler);
 #if defined(GI_AREA_NEE_ONLY)
 	return 0; // Independent test estimator: direct-light samples carry all emission.
 #elif defined(GI_AREA_BSDF_ONLY)
-	return l.power.rgb * (GI_PI * GI_SURFACE_POWER);
+	return power * (GI_PI * GI_SURFACE_POWER);
 #else
-	return l.power.rgb * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
+	return power * (GI_PI * GI_SURFACE_POWER * giMis(bsdfPdf, pdf));
 #endif
 }
 // One next-event sample per vertex plus the existing cosine continuation. Points
@@ -266,7 +289,8 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	if (shadow.intersect(ray(p, direction, .001, max(.001, dist - .003)), scene, alpha).type !=
 	    intersection_type::none)
 		return 0;
-	float3 filteredPower = l.power.rgb * giTransmission(p, direction, dist, cells, side, absorbers);
+	float3 emitted = surface ? giEmitterPower(l, pos, normal, cells, sampler) : l.power.rgb;
+	float3 filteredPower = emitted * giTransmission(p, direction, dist, cells, side, absorbers);
 	if (surface)
 		return filteredPower * (GI_SURFACE_POWER * cosine * weight / max(pdf, 1e-20));
 	return filteredPower * (cosine / (max(d2, .25) * max(selection, 1e-12)));
@@ -322,7 +346,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		}
 		if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
 			result += throughput *
-			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler) *
+			          giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
 			          (bounce > 0 ? p.settings.x : 1.0);
 		if (bounce == bounces)
 			break;
@@ -435,7 +459,7 @@ kernel void gi_pixel_trace(
 		velocity = 0;
 	float3 light = 0;
 	if (valid) {
-		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts};
+		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;
@@ -501,7 +525,7 @@ static float3 giPrimaryEmission(float3 position, float3 normal, float3 material,
 		return 0;
 	device const GiCell &cell = cells[giIndex(uint3(solid), side)];
 	fluid = cell.albedo.w == 4;
-	if (cell.albedo.w != 1 || !any(cell.emission.rgb > 0))
+	if (cell.albedo.w != 1 || cell.emission.w == 2 || !any(cell.emission.rgb > 0))
 		return 0;
 	float neighbor = cells[giIndex(uint3(air), side)].albedo.w;
 	if (neighbor != 0 && neighbor != 2)

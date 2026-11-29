@@ -11,7 +11,7 @@ import org.lwjgl.system.MemoryUtil;
 /** Append-only material IDs keep cached sections and in-flight snapshots valid across reloads. */
 final class ShadeGiTextures {
 	static final int LIMIT = 16384, PIXELS = 4194304, STRIDE = 64;
-	private record Texture(int offset, int width, int height) {}
+	private record Texture(int offset, int width, int height, int mask, float[] emission) {}
 	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
 	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
 	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
@@ -37,6 +37,10 @@ final class ShadeGiTextures {
 	}
 	static int pixels() {
 		return used;
+	}
+	static float[] emission(TextureAtlasSprite sprite) {
+		Texture texture = textures.get(sprite);
+		return texture == null ? null : texture.emission;
 	}
 	static long materialsAddress() {
 		return materials == null ? 0 : MemoryUtil.memAddress(materials);
@@ -114,8 +118,8 @@ final class ShadeGiTextures {
 		int off = count * STRIDE;
 		for (int dim = 0; dim < 2; dim++)
 			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
-		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : 0);
-		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, 0);
+		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : t.mask != 0 ? 1 : 0);
+		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, t.mask);
 		int id = (count++) + 2;
 		mappings.put(key, id);
 		return id; // 0/1 retain the legacy face-average ABI.
@@ -132,14 +136,33 @@ final class ShadeGiTextures {
 		int srcW = contents.width(), srcH = contents.height(), w = Math.min(64, srcW), h = Math.min(64, srcH);
 		if (used + w * h > PIXELS) {
 			limit();
-			return new Texture(0, 0, 0);
+			return new Texture(0, 0, 0, 0, null);
 		}
 		if (pixels == null)
 			pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
 		int start = used;
 		for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
-		return new Texture(start, w, h);
+		byte[] mask = ShadePbr.emissionMask(contents.name());
+		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, null);
+		int words = (mask.length + 3)/4;
+		if (used + words > PIXELS) {
+			limit();
+			return new Texture(start, w, h, 0, null);
+		}
+		int firstWord = used;
+		for (int first = 0; first < mask.length; first += 4) {
+			int word = 0;
+			for (int b = 0; b < Math.min(4, mask.length-first); b++) word |= (mask[first+b] & 255) << (8*b);
+			pixels.putInt(4*used++, word);
+		}
+		float[] emission = new float[3];
+		for (int i = 0; i < mask.length; i++) {
+			int color = pixels.getInt(4*(start+i));
+			float intensity = (mask[i]&255) / (255f * mask.length);
+			for (int c=0; c<3; c++) emission[c] += intensity * ShadeGiMaterials.linear(color >> (16-c*8) & 255);
+		}
+		return new Texture(start, w, h, firstWord+1, emission);
 	}
 	private ShadeGiTextures() {}
 }

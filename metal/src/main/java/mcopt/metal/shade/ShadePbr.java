@@ -11,6 +11,8 @@ package mcopt.metal.shade;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import mcopt.metal.mixin.AtlasDoubleAtlasAccess;
 import mcopt.metal.mixin.AtlasDoubleSpriteAccess;
@@ -29,6 +31,10 @@ public final class ShadePbr {
 	private record Material(Sprite sprite, int[] pixels) {}
 	private static Atlas pending, current;
 	private static long normal, specular;
+	private static final Map<Identifier, byte[]> emissionMasks = new HashMap<>();
+	private static int materialRevision;
+	static byte[] emissionMask(Identifier sprite) { return emissionMasks.get(sprite); }
+	static int materialRevision() { return materialRevision; }
 	private static boolean attempted;
 	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
 
@@ -71,7 +77,11 @@ public final class ShadePbr {
 		try {
 			List<Material> ns = load(a, "_n"), ss = load(a, "_s");
 			if (!ns.isEmpty()) normal = upload(a, ns, true);
-			if (!ss.isEmpty()) specular = upload(a, ss, false);
+			if (!ss.isEmpty()) {
+				specular = upload(a, ss, false);
+				for (Material material : ss) retainEmitterMask(material);
+				materialRevision++;
+			}
 			// Each slot needs valid defaults, even when a pack contains only one kind of map.
 			if (!ns.isEmpty() || !ss.isEmpty()) {
 				if (normal == 0) normal = defaultTexture(true);
@@ -87,7 +97,29 @@ public final class ShadePbr {
 		}
 	}
 
+	// Preserve the decoded emission channel for world-space light transport. Most sprites
+	// have no emissive texels, so they cost nothing after uploading their raster atlas.
+	private static void retainEmitterMask(Material material) {
+		boolean emissive = false;
+		for (int pixel : material.pixels) if ((pixel >>> 24) != 0) { emissive = true; break; }
+		if (!emissive) return;
+		Sprite sprite = material.sprite;
+		int w = Math.min(sprite.w, 64), h = Math.min(sprite.h, 64);
+		byte[] mask = new byte[w*h];
+		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+			int sum = 0, samples = 0;
+			for (int sy = y*sprite.h/h; sy < (y+1)*sprite.h/h; sy++)
+				for (int sx = x*sprite.w/w; sx < (x+1)*sprite.w/w; sx++) {
+					sum += material.pixels[sy*sprite.w + sx] >>> 24;
+					samples++;
+				}
+			mask[y*w + x] = (byte)((sum + samples/2)/samples);
+		}
+		emissionMasks.put(sprite.name, mask);
+	}
 	private static void clear() {
+		emissionMasks.clear();
+		materialRevision++;
 		ShadeRender.resource(7, 0); ShadeRender.resource(8, 0);
 		if (normal != 0) ShadeNative.textureRelease(normal);
 		if (specular != 0) ShadeNative.textureRelease(specular);

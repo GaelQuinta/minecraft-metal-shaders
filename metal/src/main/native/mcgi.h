@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #import <dispatch/dispatch.h>
 // Linear reflectance by face (-X,+X,-Y,+Y,-Z,+Z). w=0 means legacy albedo, 1 means face average, >=2 indexes a
-// GiDetail.
+// GiDetail. A full-block pack emitter sets emission.w=2 and stores its power scale in sky.w.
 typedef struct {
 	float albedo[4], sky[4], faces[6][4], emission[4];
 } GiCell;
