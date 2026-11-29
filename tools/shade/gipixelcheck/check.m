@@ -348,6 +348,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "environment.h"
 #include "window.h"
 #include "bounce.h"
+#include "solar.h"
 #include "emissivesampling.h"
 #include "fractional.h"
 #include "connected.h"
@@ -461,6 +462,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
+			return 0;
+		}
+		if (getenv("GI_SOLAR_ONLY")) {
+			solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_BAFFLE_ONLY")) {
@@ -724,6 +729,7 @@ int main(int argc, char **argv) {
 		checkSpecularRelay(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+		solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
@@ -742,7 +748,7 @@ int main(int argc, char **argv) {
 		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2, h / 2, 2, 1) == begin, "large DRS change");
 		finish(&enc);
 		check(s->reset && s->w == (w / 2 + 1) / 2, "large DRS change reallocates the guide grid");
-		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2 + 6, h / 2, 2, 0) == 2, "fixed resolution");
+		check(mc_gipixel_begin(s, &enc, allocatedW, allocatedH, w / 2 + 6, h / 2, 2, 0) == begin, "fixed resolution");
 		finish(&enc);
 		check(s->w == (w / 2 + 7) / 2, "fixed resolution follows exact target size");
 		printf("PASS hardware PTGI: bounce, denoising, foreground rejection, motion vectors, torch visibility, "

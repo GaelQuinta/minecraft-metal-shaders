@@ -114,6 +114,10 @@ static void giAssignAperture(uint32_t *table, float *scores, int n, GiGrid grid,
 				float extent = w * h * fmaxf(.5f, depth), distance = 1.f + d2;
 				float score = extent * extent / (distance * distance * distance);
 				int tile = x + side * (y + side * z);
+				// A receiver behind a shelf can see the sunlit floor without
+				// seeing the window itself. Keep an independent suggestion for it.
+				int solar = tile + side*side*side;
+				if (score > scores[solar]) { scores[solar] = score; table[solar] = key; }
 				if (score > scores[tile] && giApertureReachable(grid, n, mouth, (simd_float3){x, y, z} * 4 + 2)) {
 					scores[tile] = score;
 					table[tile] = key;
@@ -173,8 +177,8 @@ static uint32_t *giFindPortals(const GiParams *params, GiGrid grid, GiChunk **se
 	}
 	if (!found)
 		return NULL;
-	float *scores = calloc(tileCount, sizeof(*scores));
-	uint32_t *table = calloc(tileCount, sizeof(*table));
+	float *scores = calloc(2*tileCount, sizeof(*scores));
+	uint32_t *table = calloc(2*tileCount, sizeof(*table));
 	if (!scores || !table) {
 		free(scores);
 		free(table);
@@ -195,7 +199,7 @@ static void giBuildPortals(id<MTLDevice> d, GiScene *scene, GiGrid grid, GiChunk
 	if (!table)
 		return;
 	scene->portals = [d newBufferWithBytes:table
-	                                length:(n * n * n / 64) * sizeof(*table)
+	                                length:2 * (n * n * n / 64) * sizeof(*table)
 	                               options:MTLResourceStorageModeShared];
 	if (scene->portals)
 		scene->portalCount = count;
