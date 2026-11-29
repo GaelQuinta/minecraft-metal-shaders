@@ -56,7 +56,12 @@ kernel void gi_filter_temporal(
 	float count = 1;
 	float3 position = giFilterPosition(xy, z, p);
 	float2 velocity = float2(motion.read(xy).xy);
-	float2 q = float2(xy) + velocity;
+	float2 displacement = abs(velocity - jitterMotion);
+	float travel = max(displacement.x, displacement.y);
+	// Successive jittered samples of a stationary texel belong to the same
+	// footprint. Repeated bilinear reprojection would diffuse its lighting edges.
+	float stationary = 1 - smoothstep(.025, .25, travel);
+	float2 q = float2(xy) + velocity - stationary * jitterMotion;
 	float reactivity = float(reactive.read(xy).x);
 	if (!reset && reactivity < .999 && all(q > -1) && all(q < float2(size))) {
 		float3 pos = position;
@@ -80,8 +85,7 @@ kernel void gi_filter_temporal(
 		if (total > .01) {
 			// Let stationary receivers integrate longer. A source fading nearby needs
 			// fresh rays sooner than an equally bright source moving with the camera.
-			float2 displacement = abs(velocity - jitterMotion);
-			float historyLimit = mix(80., 32., smoothstep(.03, .5, max(displacement.x, displacement.y)));
+			float historyLimit = mix(80., 32., smoothstep(.03, .5, travel));
 			float powerChange = saturate(1 - material.a);
 			float powerLimit = 1. / clamp(2. * sqrt(powerChange), 1. / 80., 1.);
 			count = min(1 + previous.w, min(mix(historyLimit, 2., reactivity), powerLimit));

@@ -199,6 +199,40 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	      "real motion shortens history while raster jitter alone does not");
 	printf("COMPUTE-MOTION moving_history=%.2f\n", movingHistory[steady + 3]);
 	free(movingHistory);
+
+	// Both jitter phases stay on the same side of each four-texel shadow stripe.
+	for (int i = 0; i < count; i++) {
+		for (int c = 0; c < 3; c++) rgba[4*i+c] = ((i % w) & 7) < 4 ? .125 : 1;
+		rgba[4*i+3] = albedo[4*i+3] = 1;
+		normals[4*i] = normals[4*i+1] = normals[4*i+3] = 0;
+		normals[4*i+2] = 1;
+		reactive[i] = 0;
+		motion[2*i+1] = 0;
+	}
+	filterUpload(e, s->raw, rgba, 8);
+	filterUpload(e, s->normal, normals, 8);
+	filterUpload(e, s->diffuse, albedo, 8);
+	filterUpload(e, s->reactive, reactive, 1);
+	for (int frame = 0; frame < 96; frame++) {
+		float jitter = (frame & 1 ? .375f : -.375f) / w;
+		params.projection.columns[2].x = -jitter;
+		for (int i = 0; i < count; i++) motion[2*i] = frame ? .5f * (previousJitter-jitter) * w : 0;
+		filterUpload(e, s->motion, motion, 4);
+		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "jittered stationary shadow");
+		previousJitter = jitter;
+	}
+	float *shadow = pixels(e, s->filter.color[s->filter.read]);
+	double contrast = 0;
+	int edges = 0;
+	for (int x = 11; x < w-8; x += 8) {
+		int at = 4 * (x + w*(h/2));
+		contrast += shadow[at+4] - shadow[at];
+		edges++;
+	}
+	free(shadow);
+	contrast /= MAX(1, edges);
+	printf("COMPUTE-SHADOW-EDGE temporal_contrast=%.5f input_contrast=.87500\n", contrast);
+	check(contrast > .80, "stationary subpixel phases preserve a sharp irradiance footprint");
 	free(rgba);free(albedo);free(normals);free(motion);free(reactive);free(depth);
 	s->reset=1;
 }
