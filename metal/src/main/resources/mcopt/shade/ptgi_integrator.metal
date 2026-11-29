@@ -28,7 +28,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		auto hit = trace.intersect(path, scene, alpha);
 		float limit = hit.type == intersection_type::none ? path.max_distance : hit.distance;
 		GiOuterContact contact = giOuterHit(outer,origin,direction,n,limit);
-		throughput *= giTransmission(origin,direction,contact.distance > 0 ? contact.distance : limit,cells,n,absorbers);
+		// A terminal, non-emissive hit contributes no radiance. Defer its optical
+		// depth calculation until we know it reached an emitting surface.
+		bool terminalHit = !GI_HAS_REUSE && bounce == bounces && contact.distance <= 0 && hit.type != intersection_type::none;
+		if (!terminalHit)
+			throughput *= giTransmission(origin,direction,contact.distance > 0 ? contact.distance : limit,cells,n,absorbers);
 		if (contact.distance > 0) {
 			if (tail.training) break;
 			float3 normal = contact.normal;
@@ -80,9 +84,16 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 					normal = -normal;
 				else break;
 			}
-			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
+			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
+				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
 				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf) *
 				          (bounce > 0 ? p.settings.x : 1.0);
+			}
+			if (terminalHit) {
+				// Preserve the path sequence when this terminal hit is a two-sided plant.
+				if (model && cells[cellIndex].faces[0].w < 0) giRandom(rng);
+				break;
+			}
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
 										GI_HAS_CONDUCTORS ? &conductor : nullptr, model, plantUV);
@@ -126,8 +137,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
 		}
 		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
-		if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
-			shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
+		float sunlight = !tail.training && cosine > 0 && any(p.sun.rgb > 0)
+			? giExteriorVisibility(origin, p.lightDir.xyz, cells, n) : 0;
+		if (sunlight > 0 && shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
 				intersection_type::none && giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
 			float solarPdf = (GI_HAS_SECONDARY || bounce == 0) && solarDonor && scatter.strength == 0 ?
 			    giSolarPatchPdf(sunWindow,hitPosition,normal,direction,hit.distance,p.lightDir.xyz) : 0;
@@ -136,7 +148,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float3 response = giScatterResponse(origin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, sunPdf);
 			result += throughput * response *
 					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
-					  weight * cosine * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) * p.settings.x;
+					  weight * cosine * sunlight * p.settings.x;
 		}
 		// Store the window of the competing light path for the next camera hit.
 		// The two techniques share the camera prefix and its diffuse throughput.
