@@ -20,7 +20,7 @@ public final class ShadePixelGi {
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, preparation, lastFrame;
 	private static boolean active, resolvedThisFrame, history, mirrors, movingLights;
-	private static int sequence, lastOptions, previousSide;
+	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static double prevX, prevY, prevZ;
 	private static String status = "preparing";
 
@@ -207,7 +207,8 @@ public final class ShadePixelGi {
 			}
 			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
-			if (!history || options != lastOptions || previousSide != side) {
+			if (!history || options != lastOptions || previousSide != side || result != lastResolveMethod) {
+				lastResolveMethod = result;
 				status = side + " blocks, " + bounces + " bounce(s), " + (extra == 0 ? Integer.toString(samples) : Float.toString(quarters / 4f)) + " spp at " + (100 / divisor) + "%, "
 					+ (result == 2 ? "MetalFX denoised" : result == 3 ? "Metal compute denoised" : "raw");
 				System.out.println("[mcopt] PTGI: " + status + (opaque ? " (opaque resolve)" : " (late resolve)"));
