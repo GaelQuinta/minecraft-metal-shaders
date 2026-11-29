@@ -15,6 +15,9 @@ void mc_render_reopen(Enc *enc) {
 	abort();
 }
 
+static id<MTLTexture> testAtmosphere, testCloudDome;
+id<MTLTexture> mc_gi_atmosphere(void) { return testAtmosphere; }
+id<MTLTexture> mc_gi_cloud_dome(void) { return testCloudDome; }
 static id<MTLBuffer> testGpu, testMoving;
 id<MTLBuffer> mc_dl_frame_buffer(void) { return testMoving; }
 id<MTLBuffer> mc_shade_gpu_buffer(void) {
@@ -73,7 +76,7 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 
 static NSString *fixtureShaders(NSString *dir) {
 	NSMutableString *source = [NSMutableString string];
-	for (NSString *name in @[ @"dynlight.metal", @"ptgi.metal", @"ptgi_guides.metal", @"ptgi_pixel.metal", @"ptgi_reflections.metal" ]) {
+	for (NSString *name in @[ @"dynlight.metal", @"ptgi.metal", @"ptgi_environment.metal", @"ptgi_guides.metal", @"ptgi_pixel.metal", @"ptgi_reflections.metal" ]) {
 		NSError *error = nil;
 		NSString *part = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
 		                                           encoding:NSUTF8StringEncoding

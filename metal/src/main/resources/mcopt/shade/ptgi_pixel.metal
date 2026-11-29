@@ -56,6 +56,7 @@ struct GiLightSampler {
 	device const GiDetail *details;
 	device const uint *texels;
 	constant ShadeDynLights *moving;
+	texture2d<half> environment;
 };
 static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z;
@@ -76,6 +77,7 @@ struct GiPixelParams {
 	uint4 movers;
 	float4 moverBounds[32 * 3];
 	float4 moving;
+	float4 environment;
 };
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
@@ -387,14 +389,14 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 		if (bounce == bounces && p.settings.w < 1.5) {
 			if (direction.y > 0 && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
+				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giExteriorVisibility(origin,direction,cells,n) * p.settings.x;
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
 		throughput *= giTransmission(origin, direction, hit.type == intersection_type::none ? path.max_distance : hit.distance, cells, n, absorbers);
 		if (hit.type == intersection_type::none) {
 			if (direction.y > 0 && any(p.sky.rgb>0))
-				result += throughput * giSkyRadiance(p.sky.rgb, direction.y) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
+				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giExteriorVisibility(origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
 		float3 materialNormal;
@@ -469,6 +471,7 @@ kernel void gi_pixel_trace(
     device const GiDetail *details [[buffer(10)]], device const uint *texels [[buffer(11)]],
     device const GiLightBin *lightBins [[buffer(12)]], device const GiLightReference *lightReferences [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], constant uint *movingStorage [[buffer(19)]],
+    texture2d<half> skyEnvironment [[texture(22)]],
     texture2d<half, access::read> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
@@ -528,7 +531,7 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
-			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr};
+			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment};
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		uint samples = clamp(p.control.x, 1u, 8u);
 		float3 origin = local + n * .003;

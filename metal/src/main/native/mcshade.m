@@ -64,6 +64,9 @@ static int resourceSlot;
 #define resourceBuffer resourceBuffers[resourceSlot]
 #define resourceTextures resourceSlots[resourceSlot]
 static id<MTLTexture> dummyTexture;
+// Borrowed render-thread resources. Metal retains each texture when it is encoded.
+id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
+id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
 
 ShadeState *mc_shade_new(Ctx *ctx) {
 	@autoreleasepool {

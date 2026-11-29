@@ -20,6 +20,8 @@ typedef struct {
 	id<MTLFunction> mirrorFunction, cutout;
 	int mirrorTried;
 	id<MTLFunction> vs, fs, wetFs;
+	id<MTLComputePipelineState> environmentPipeline;
+	id<MTLTexture> environment;
 	NSMutableDictionary *composites;
 	id<MTLTexture> material, rasterDepth, replaced, waterLight;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
@@ -41,6 +43,8 @@ void mc_gipixel_clear_water_light(void) { currentWaterLight = nil; }
 id<MTLTexture> mc_gipixel_water_light(void) { return currentWaterLight; }
 extern id<MTLBuffer> mc_shade_gpu_buffer(void);
 extern id<MTLBuffer> mc_dl_frame_buffer(void);
+extern id<MTLTexture> mc_gi_atmosphere(void);
+extern id<MTLTexture> mc_gi_cloud_dome(void);
 
 static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, int h, MTLTextureUsage usage,
                                      NSString *name) {
@@ -151,6 +155,8 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->vs release];
 	[s->fs release];
 	[s->wetFs release];
+	[s->environmentPipeline release];
+	[s->environment release];
 	if (currentWaterLight == s->waterLight) currentWaterLight = nil;
 	[s->waterLight release];
 	[s->composites release];
@@ -175,6 +181,10 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		}
 		s->ctx = ctx;
 		s->composites = [NSMutableDictionary new];
+		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
+		if (environment) s->environmentPipeline = [ctx->device newComputePipelineStateWithFunction:environment error:&e];
+		if (s->environmentPipeline)
+			s->environment = giPixelTexture(s, MTLPixelFormatRGBA16Float, 32, 32, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI atmospheric environment");
 		s->vs = [lib newFunctionWithName:@"gi_pixel_vs"];
 		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
 		bool wet = false;
@@ -374,6 +384,22 @@ static GiChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParam
 		s->editFrames--;
 	return out;
 }
+static BOOL giPrepareEnvironment(GiPixel *s, id<MTLComputeCommandEncoder> c, const GiPixelParams *p) {
+	if (p->environment.w <= 0 || !s->environment || !s->environmentPipeline) return NO;
+	id<MTLTexture> lut = mc_gi_atmosphere();
+	if (!lut) return NO;
+	id<MTLTexture> dome = p->environment.z > 0 ? mc_gi_cloud_dome() : nil;
+	simd_float4 settings = p->environment;
+	settings.z = dome && dome.width > 1;
+	[c setComputePipelineState:s->environmentPipeline];
+	[c setTexture:lut atIndex:0];
+	[c setTexture:dome ?: lut atIndex:1];
+	[c setTexture:s->environment atIndex:2];
+	[c setBytes:&p->sky length:16 atIndex:0];
+	[c setBytes:&settings length:16 atIndex:1];
+	[c dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+	return YES;
+}
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
                          id<MTLTexture> depth, id<MTLBuffer> gpu) {
 	GiChanges changes = giPixelChanges(s, g, p);
@@ -387,6 +413,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		traceParams.settings.w = 1;
 	id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI per-pixel hardware paths";
+	traceParams.environment.w = giPrepareEnvironment(s,c,p);
+	[c setTexture:s->environment ?: s->material atIndex:22];
 	if (!giRayBind(c, &s->trace, g->texels)) {
 		[c endEncoding]; [c release];
 		return NO;
