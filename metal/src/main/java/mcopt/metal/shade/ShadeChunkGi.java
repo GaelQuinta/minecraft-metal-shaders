@@ -30,6 +30,9 @@ final class ShadeChunkGi {
 	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
 	private static final long SCAN_BUDGET_NS = 950_000;
 	private static final ShadeGiSections sections = new ShadeGiSections();
+	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
+	private static ShadeEndColumns.Column scanningColumn;
+	private static boolean end;
 	private static final Map<BlockState, float[]> shapes = new IdentityHashMap<>();
 	private static final float[] NO_SHAPE = {};
 	private static final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
@@ -66,13 +69,22 @@ final class ShadeChunkGi {
 
 	private static int uploadedDetails = -1, uploadedPixels = -1;
 
-	static synchronized void blockChanged(int x, int y, int z) { sections.refresh(x>>4, y>>4, z>>4, true); }
+	static synchronized void blockChanged(int x, int y, int z) {
+		sections.refresh(x>>4, y>>4, z>>4, true);
+		if (end) endColumns.blockChanged(x,y,z);
+	}
 	static synchronized void skyChanged(int x, int y, int z) { sections.refresh(x, y, z, true); }
-	static synchronized void sectionChanged(int x, int y, int z) { sections.refresh(x, y, z, false); }
+	static synchronized void sectionChanged(int x, int y, int z) {
+		sections.refresh(x,y,z,false);
+		if (end) endColumns.sectionChanged(x,y,z);
+	}
 
 	static synchronized void close() {
 		valid = changed = false;
 		sections.clear();
+		endColumns.clear();
+		scanningColumn = null;
+		end = false;
 		shapes.clear();
 		scanning = null;
 		palette = null;
@@ -120,7 +132,12 @@ final class ShadeChunkGi {
 			case 96 -> 96;
 			default -> 64;
 		};
+		end = frame.dimension == ShadeFrame.DIM_END;
 		boolean moved = sections.move(frame.cameraX, frame.cameraY, frame.cameraZ, range);
+		if (end) {
+			if (moved) endColumns.trim(sections);
+			endColumns.refresh(sections);
+		}
 		if (moved) {
 			Native.TRIM.invokeExact(state, sections.x/16, sections.y/16, sections.z/16, sections.side/16);
 			changed = true;
@@ -170,6 +187,7 @@ final class ShadeChunkGi {
 		scanning = sections.take();
 		if (scanning == null) return false;
 		scanRevision = scanning.version;
+		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
 		cursor = boxCount = 0;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
@@ -180,7 +198,7 @@ final class ShadeChunkGi {
 
 	private static boolean scanSection(ClientLevel level, long scanStart) {
 		int ox = scanning.key.x()*16, oy = scanning.key.y()*16, oz = scanning.key.z()*16;
-		boolean missing = scanning.chunk == null || oy < level.getMinY(), above = oy > level.getMaxY();
+		boolean missing = scanning.chunk == null || (!end && oy < level.getMinY()), above = oy > level.getMaxY();
 		do {
 			// GPU cells are ordered z/y/x; the Minecraft block palette is ordered y/z/x.
 			int lx = cursor & 15, ly = cursor>>4 & 15, lz = cursor>>8;
@@ -190,7 +208,8 @@ final class ShadeChunkGi {
 			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 : shape.length > 0 ? 2 : 0;
 			int off = cursor * ShadeGiMaterials.STRIDE;
 			cells.putFloat(off+12, solid);
-			cells.putFloat(off+16, above ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
+			cells.putFloat(off+16, scanningColumn != null ? scanningColumn.visibility(lx,oy+ly,lz) :
+				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);

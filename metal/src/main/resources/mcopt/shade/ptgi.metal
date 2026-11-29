@@ -59,7 +59,12 @@ static float giExteriorVisibility(float3 origin, float3 direction, GiGrid cells,
 	float exitDistance=giVolumeExitDistance(origin,direction,side);
 	float3 exitPoint=origin+direction*max(exitDistance-.002,0.0);
 	uint3 cell=uint3(clamp(int3(floor(exitPoint)),int3(0),int3(side-1)));
-	return saturate(cells[giIndex(cell,side)].sky.x);
+	float encoded = cells[giIndex(cell,side)].sky.x;
+	if (encoded < 0) {
+		uint open = uint(-encoded)-1u;
+		return (open & (direction.y >= 0 ? 1u : 2u)) ? 1.0 : 0.0;
+	}
+	return saturate(encoded);
 }
 
 // Integrate colored absorption only to the nearest opaque hit (or the light).

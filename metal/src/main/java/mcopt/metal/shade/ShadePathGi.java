@@ -22,7 +22,8 @@ public final class ShadePathGi {
 		}
 		if (failed) return;
 		// Keep the last scene while an unsupported medium is visible. Dimension changes use a new ClientLevel.
-		boolean supportedDimension = frame.dimension == ShadeFrame.DIM_OVERWORLD || frame.dimension == ShadeFrame.DIM_NETHER;
+		boolean supportedDimension = frame.dimension == ShadeFrame.DIM_OVERWORLD || frame.dimension == ShadeFrame.DIM_NETHER
+			|| (frame.dimension == ShadeFrame.DIM_END && mcopt.metal.shade.dims.ShadeDims.on());
 		boolean supportedMedium = frame.fogType == ShadeFrame.FOG_AIR || frame.fogType == ShadeFrame.FOG_WATER;
 		if (!supportedDimension || !supportedMedium) {
 			running = false;

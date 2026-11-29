@@ -105,7 +105,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	float weight = 0;
 	float3 replaced = 0;
 	float transmission = 1;
-	if (L.giControl.x > .5 && L.giControl.z > .5 && f.flags.x == SHADE_DIM_OVERWORLD
+	if (L.giControl.x > .5 && L.giControl.z > .5 && (f.flags.x == SHADE_DIM_OVERWORLD || dimsLit)
 			&& debug == 0 && shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - L.giScene.xyz, edge = min(local, L.giScene.w - local);
 		weight = smoothstep(1.0, 3.0, min3(edge.x, edge.y, edge.z));
@@ -114,7 +114,11 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	float3 radiance;
 	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
 		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, p, hn, thin) : half(1.0);
-		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L);
+		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L
+#ifdef MCOPT_GI_ENTITY
+			, weight > 0 ? &replaced : nullptr, weight > 0 && L.giControl.w > .5
+#endif
+		);
 	} else {
 #ifndef MCOPT_HAND
 		// (FT2.8, audit idx 99) the receiver 0.1 block toward the light: the entity casters are last frame's positions, so a mob,

@@ -109,6 +109,7 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 		light += lava;
 		if (replaced != nullptr) *replaced += float3(albedo) * lava * face;
 	} else {
+		if (replaced != nullptr) *replaced += float3(albedo) * light * face;
 		float3 Ld = f.lightDirWorld.xyz;
 		float nl = dot(nn, Ld);
 		float ndl = thin ? 0.3 + 0.5 * abs(nl) : foliage ? 0.25 + 0.75 * saturate(nl) + 0.5 * saturate(-nl) : (nl > 0.0 ? (nl + 0.08) / 1.08 : 0.0);
@@ -120,8 +121,9 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 
 // The whole Nether/End lighting of a surface (for callers that don't share a shadeLit2 call with the overworld path).
 static float3 shadeLitDims(half3 albedo, half3 n, half block, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
-                           constant ShadeLook &L) {
-	return shadeLit2(albedo, n, half(0.0), block, half(0.0), thin, foliage, f, L) + shadeLitDimsExtra(albedo, n, shadow, thin, foliage, p, f, L);
+                           constant ShadeLook &L, thread float3 *replaced = nullptr, bool traceBlock = false) {
+	return shadeLit2(albedo,n,half(0),block,half(0),thin,foliage,f,L,1.0,replaced,traceBlock)
+	     + shadeLitDimsExtra(albedo,n,shadow,thin,foliage,p,f,L,(f.flags.x == SHADE_DIM_END || traceBlock) ? replaced : nullptr);
 }
 
 // Stars for the End (no atmosphere: no twinkle, no extinction): the overworld's cube-map cells (shadeStars), but only the

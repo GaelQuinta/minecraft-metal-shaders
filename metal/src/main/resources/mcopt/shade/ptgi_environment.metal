@@ -6,7 +6,10 @@ static float2 giEnvironmentUv(float3 d) {
 	float2 h = d.xz / max(abs(d.x) + d.y + abs(d.z), 1e-8);
 	return .5 + .5 * float2(h.x + h.y, h.x - h.y);
 }
-static float3 giEnvironmentLight(float3 sky, float3 d, bool directional, texture2d<half> environment) {
+static float3 giEnvironmentLight(float3 sky, float3 d, bool directional, texture2d<half> environment, bool end = false) {
+	// Isotropic plus first and second angular moments. Its cosine convolution on
+	// up, horizontal and down faces gives the End's 1.0 / 0.8 / 0.55 irradiance.
+	if (end) return sky*(.825 + .3375*d.y - .1*d.y*d.y);
 	if (!directional) return giSkyRadiance(sky, d.y);
 	constexpr sampler linearSampler(filter::linear, address::clamp_to_edge);
 	return float3(environment.sample(linearSampler, giEnvironmentUv(d), level(0)).rgb);

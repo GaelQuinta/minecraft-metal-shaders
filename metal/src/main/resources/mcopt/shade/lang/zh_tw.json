@@ -434,7 +434,7 @@
   "Classic (1.2.8)": "經典 (1.2.8)",
   "Global illumination": "全域光照",
   "Path-traced lighting": "路徑追蹤光照",
-  "Trace bounced light on nearby terrain in the Overworld and Nether. Requires the HDR pipeline and an M3 or later Mac.": "追蹤主世界和地獄中附近地形的反彈光。需要 HDR 算繪管線及配備 M3 或更新晶片的 Mac。",
+  "Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires the HDR pipeline and an M3 or later Mac.": "在主世界、地獄和終界追蹤附近地形的反彈光照。需要 HDR 算繪管線以及 M3 或更新的 Mac。",
   "Distant terrain lighting": "遠處地形光照",
   "Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.": "將反彈光延伸到主世界已載入的地表，距離攝影機最遠約 192 格。",
   "Traced scene width": "追蹤區域寬度",

@@ -113,6 +113,7 @@ public final class ShadePixelGi {
 			int samples = quarters >> 2, extra = quarters & 3;
 			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
 			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
+			boolean end = frame.dimension == ShadeFrame.DIM_END;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
 			boolean portals = Live.b("mcopt.shade.ptgi.portals", true);
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
@@ -135,10 +136,11 @@ public final class ShadePixelGi {
 				.putFloat(264, (float)(ShadeChunkGi.originZ() - frame.cameraZ)).putFloat(268, side);
 			for (int k = 0; k < 3; k++) {
 				p.putFloat(272 + k*4, frame.sky.lightDir[k]);
-				p.putFloat(288 + k*4, daylight ? frame.sky.light[k] : 0f);
-				p.putFloat(304 + k*4, daylight ? frame.sky.ambientSky[k] : 0f);
+				p.putFloat(288 + k*4, daylight || end ? frame.sky.light[k] : 0f);
+				p.putFloat(304 + k*4, daylight || end ? frame.sky.ambientSky[k] : 0f);
 			}
 			p.putFloat(284, mirrors ? 1f : 0f);
+			p.putFloat(316, end ? 1 : 0);
 			if (directionalSky) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 				boolean clouds = look.getFloat(ShadeLook.CLOUDS0 + 12) > .5f && look.getFloat(ShadeLook.CLOUDS1) > .5f;
@@ -148,7 +150,7 @@ public final class ShadePixelGi {
 				float[] color = frame.torchLight();
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
 			}
-			p.putFloat(300, portals ? 2 : 0);
+			p.putFloat(300, portals && daylight ? 2 : 0);
 			p.putInt(320, samples | extra << 8).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);

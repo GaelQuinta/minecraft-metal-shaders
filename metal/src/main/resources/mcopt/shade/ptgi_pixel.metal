@@ -608,9 +608,9 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
 		if (bounce == bounces && p.settings.w < 1.5 && !giHasOuter(outer)) {
-			if (direction.y > 0 && any(p.sky.rgb>0) &&
+			if ((direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) &&
 			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
+				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
@@ -638,8 +638,8 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if (direction.y > 0 && any(p.sky.rgb>0))
-				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
+			if ((direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0))
+				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 			break;
 		}
 		float3 hitPosition = origin + direction * hit.distance;
