@@ -438,6 +438,13 @@ void mc_gipixel_end_prepare(McGiPreparation *job) {
 	@synchronized(job) { job->abandoned = YES; }
 	[job release];
 }
+// Matches the Metal GiLightVertexPool, including its final 16-byte alignment.
+typedef struct {
+	simd_float4 vertices[1024][3];
+	uint32_t bounds[3][17], order[3][1024];
+} GiLightVertexPoolStorage;
+_Static_assert(sizeof(GiLightVertexPoolStorage) == 61648, "light vertex pool ABI");
+
 typedef struct {
 	MTLTextureUsage raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, output;
 } GiGuideUsage;
@@ -852,7 +859,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// segment, while the final visibility ray still sees the entire live scene.
 	if (flags & GI_RAY_LIGHT_PATHS) {
 		if (!s->lightVertices) {
-			s->lightVertices=[s->device newBufferWithLength:1024*3*sizeof(simd_float4)+3*(17+1024)*sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+			s->lightVertices=[s->device newBufferWithLength:sizeof(GiLightVertexPoolStorage) options:MTLResourceStorageModePrivate];
 			s->lightVertices.label=@"GI light-launched diffuse vertices";
 		}
 		GiRayPipeline *vertices=s->lightVertices ? giRayVariant(s,GI_LIGHT_KERNEL,diffuse->flags & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES)) : NULL;
