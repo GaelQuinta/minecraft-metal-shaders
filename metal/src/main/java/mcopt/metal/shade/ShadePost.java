@@ -526,7 +526,7 @@ public final class ShadePost {
 		}
 		// M3.1: this frame's lean tag (ShadeLean) selects the Sodium terrain's variant without the module code it can't use
 		int sceneFormat = ShadeConfig.HDR_FORMAT | ShadeLean.tag() << ShadeMsl.LEAN_SHIFT;
-		boolean capture = ShadePixelGi.active();
+		boolean capture = ShadePixelGi.needsResolve();
 		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
 		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
 		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
@@ -594,6 +594,17 @@ public final class ShadePost {
 		pass(psoDecode, hdr[frame & 1], ShadeRender.LOAD, new long[] {main}, null, "mcopt shade: DH bridge decode");
 	}
 
+	/** Opaque terrain and opaque features are complete. Water's scene copy, translucents, and particles
+	 * can now draw over the GI-lit background. Keep the late resolve for diagnostics or a different world pass.
+	 */
+	public static void afterOpaque() {
+		if (!ShadePixelGi.needsResolve() || !world || bridgeOpen || worldDepth == null || ShadePixelGi.debug() != 0
+			|| !Live.b("mcopt.shade.ptgi.opaqueResolve", true)) return;
+		Context c = new Context(enc, encoder, hdr[frame & 1], 0, MetalBridge.textureHandle(worldDepth), liveWidth, liveHeight,
+			ShadeConfig.HDR_FORMAT, ShadeFrameUpdater.FRAME, ShadeFrameUpdater.LOOK, width, height);
+		ShadePixelGi.resolve(c, true);
+	}
+
 	// ---- before the hand: hooks, bloom, exposure, tone map ---------------------------------------------------------------
 	/** GameRenderer.render3dHud HEAD (and FogRenderer.endFrame as a fallback): ends the world phase and tone-maps into main. */
 	static void beforeHand(RenderTarget main) {
@@ -616,9 +627,9 @@ public final class ShadePost {
 		ShadeFrame f = ShadeFrameUpdater.FRAME;
 		ShadeLook look = ShadeFrameUpdater.LOOK;
 		Ordered[] hooks = beforeSnapshot;
-		if (hooks.length > 0 || ShadePixelGi.active()) {
+		if (hooks.length > 0 || ShadePixelGi.needsResolve()) {
 			Context c = new Context(enc, encoder, scene, prev, depth, liveWidth, liveHeight, ShadeConfig.HDR_FORMAT, f, look, width, height);
-			if (ShadePixelGi.active()) ShadePixelGi.resolve(c);
+			if (ShadePixelGi.needsResolve()) ShadePixelGi.resolve(c, false);
 			for (Ordered o : hooks) {
 				try {
 					o.hook.run(c);

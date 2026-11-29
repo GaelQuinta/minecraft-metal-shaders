@@ -461,3 +461,20 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		return s->denoisedLast ? 2 : 1;
 	}
 }
+
+// Classic transparency shares its logical pass with solid draws. Restore the live attachments
+// and renderer state so water refraction, glass and particles consume the lit opaque scene.
+int mc_gipixel_resolve_opaque(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                              const GiPixelParams *p) {
+	if (!s || !enc || !enc->render || enc->colorCount != 4 || enc->colors[0] != scene || enc->depth != depth ||
+	    enc->colors[1] != s->material || enc->colors[2] != s->normalDepth || enc->colors[3] != s->replaced)
+		return -1;
+	@try {
+		return mc_gipixel_resolve(s, gi, enc, scene, depth, p);
+	} @finally {
+		if (!enc->render) {
+			mc_reopen_why = "after diffuse GI";
+			mc_render_reopen(enc);
+		}
+	}
+}

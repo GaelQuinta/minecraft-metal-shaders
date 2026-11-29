@@ -19,7 +19,7 @@ public final class ShadePixelGi {
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, lastFrame;
-	private static boolean active, history;
+	private static boolean active, resolvedThisFrame, history;
 	private static int sequence, lastOptions, previousSide;
 	private static double prevX, prevY, prevZ;
 	private static String status = "preparing";
@@ -34,6 +34,7 @@ public final class ShadePixelGi {
 			BEGIN = function("mc_gipixel_begin", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
+			RESOLVE_OPAQUE = function("mc_gipixel_resolve_opaque", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			FREE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_free").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG));
 	}
 
@@ -55,6 +56,7 @@ public final class ShadePixelGi {
 	}
 
 	static boolean active() { return active; }
+	static boolean needsResolve() { return active && !resolvedThisFrame; }
 	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, NORMAL_DEPTH_FORMAT, MATERIAL_FORMAT}; }
 	static long[] targets(long scene) { return new long[] {scene, guides[0], guides[1], guides[2]}; }
 	static String status() { return status; }
@@ -71,6 +73,7 @@ public final class ShadePixelGi {
 
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
 		active = false;
+		resolvedThisFrame = false;
 		if (!ShadePathGi.ready()) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (state == 0) {
@@ -91,7 +94,7 @@ public final class ShadePixelGi {
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
 
-	static void resolve(ShadePost.Context c) {
+	static void resolve(ShadePost.Context c, boolean opaque) {
 		if (!active || c.depth() == 0) { history = false; return; }
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			ShadeFrame frame = c.frame();
@@ -117,16 +120,23 @@ public final class ShadePixelGi {
 				p.putFloat(288 + k*4, frame.sky.light[k]);
 				p.putFloat(304 + k*4, frame.sky.ambientSky[k]);
 			}
-			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence++).putInt(332, reset ? 1 : 0);
+			p.putInt(320, samples).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, denoise ? 1 : 0).putFloat(364, lights ? 2 : 0);
-			int result = (int) Native.RESOLVE.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
+			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
+			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
+			if (opaque) {
+				if (result < 0) return; // pass belongs to another target: late resolve still owns this frame
+				MetalBridge.restorePass(c.encoder());
+				resolvedThisFrame = true; // no second resolve when more world passes open; active still reports this frame
+			}
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
 			if (!history || options != lastOptions || previousSide != side) {
 				status = side + " blocks, " + bounces + " bounce(s), " + samples + " spp at " + (100 / divisor) + "%, "
 					+ (result == 2 ? "MetalFX denoised" : denoise ? "raw (MetalFX unavailable)" : "raw");
-				System.out.println("[mcopt] PTGI: " + status);
+				System.out.println("[mcopt] PTGI: " + status + (opaque ? " (opaque resolve)" : " (late resolve)"));
 			}
+			sequence++;
 			previous.set(frame.viewProj);
 			prevX = frame.cameraX; prevY = frame.cameraY; prevZ = frame.cameraZ;
 			previousSide = side;
