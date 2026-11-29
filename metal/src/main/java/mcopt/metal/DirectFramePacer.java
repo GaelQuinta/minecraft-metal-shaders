@@ -37,6 +37,10 @@ final class DirectFramePacer {
 	void completed(double start, double end) {
 		double cost = end - start;
 		if (!active || cost <= 0 || cost > .25) return;
+		// Metal can overlap commands or mark them started before a dependency clears.
+		// Adjacent completion times bound the sustainable work of one real frame.
+		double interval = end - previousGpuEnd;
+		if (previousGpuEnd > 0 && interval > 0) cost = Math.min(cost, interval);
 		previousGpuEnd = end;
 		gpuSeconds[gpuIndex] = cost;
 		gpuIndex = (gpuIndex + 1) % HISTORY;
