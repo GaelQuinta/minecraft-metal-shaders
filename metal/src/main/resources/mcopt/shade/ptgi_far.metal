@@ -61,7 +61,7 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     uint rng = giHash(pixel ^ giHash(p.control.z + 1) * 0x9e3779b9u);
     float3 light = 0;
     for (uint i = 0; i < samples; i++) {
-        float3 direction = giCosineSample(n, giPrimarySample(pixel, budget.first + i));
+        float3 direction = giCosineSample(n, giScreenSample(xy, pixel, budget.first + i));
         light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment);
     }
     light *= float3(mat.rgb) / float(samples);

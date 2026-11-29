@@ -5,6 +5,7 @@ ptgi_guides.metal
 ptgi_far_guides.metal
 ptgi_entities.metal
 ptgi_conductor.metal
+ptgi_sampling.metal
 ptgi_pixel.metal
 ptgi_far.metal
 ptgi_reflections.metal

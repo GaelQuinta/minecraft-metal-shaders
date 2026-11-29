@@ -390,11 +390,12 @@ struct GiDirectSample {
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 };
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
-                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter) {
+                                       bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter, GiSamplePixel sample) {
 	uint count=sampler.counts.x;
 	if(!count)return {};
 	device const GiLight *lights=sampler.lights;
-	float u=giRandom(rng);
+	float2 choice=sample.active ? giLightPair(sample,1u) : float2(0);
+	float u=sample.active?choice.x:giRandom(rng);
 	uint lo=0;
 	GiLight l;
 	float selection;
@@ -403,7 +404,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		uint hi=sampler.counts.y-1;
 		while(lo<hi){uint mid=(lo+hi)/2;if(bins[mid].cdf<u)lo=mid+1;else hi=mid;}
 		GiLightBin bin=bins[lo];
-		u=giRandom(rng);
+		u=sample.active?choice.y:giRandom(rng);
 		lo=bin.first;hi=lo+bin.count-1;
 		while(lo<hi){uint mid=(lo+hi)/2;if(sampler.references[mid].cdf<u)lo=mid+1;else hi=mid;}
 		l=lights[sampler.references[lo].index];
@@ -430,7 +431,8 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		uint faces = popcount(visible);
 		if (faces == 0)
 			return {};
-		uint choice = min(uint(giRandom(rng) * faces), faces - 1), face = 0;
+		float pick=sample.active?giLightPair(sample,2u).x:giRandom(rng);
+		uint choice = min(uint(pick * faces), faces - 1), face = 0;
 		for (uint i = 0; i < 6; i++)
 			if (visible & (1u << i)) {
 				if (choice == 0) {
@@ -449,7 +451,8 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 			extent.y = faceArea;
 		}
 		uint u = (axis + 1) % 3, v = (axis + 2) % 3;
-		float rx = giRandom(rng), ry = giRandom(rng);
+		float2 positionSample=sample.active?giLightPair(sample,3u):float2(giRandom(rng),giRandom(rng));
+		float rx=positionSample.x, ry=positionSample.y;
 		float2 point = float2(rx,ry)-.5;
 		GiDetail m;
 		uint table = giFaceDistribution(l,face,cells,sampler,m);
@@ -508,10 +511,10 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene, GiGrid cells,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
-                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}) {
+                             thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}) {
 	GiDirectSample chosen = {};
 	if (p.settings.w > .5)
-		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells,scatter);
+		chosen = giStaticProposal(origin,normal,sampler,p.settings.w>1.5,guide,rng,cells,scatter,sample);
 	float selected = dot(chosen.value,float3(.2126,.7152,.0722)), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return 0;
@@ -1139,7 +1142,7 @@ kernel void gi_pixel_trace(
 	bool entityReject = false, hasPrevious = false;
 	uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
 	uint last = 0, actorShadow = 0;
-	if (p.movers.w != 0) {
+	if ((p.movers.w & 1u) != 0) {
 		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || old.w <= 0 || any(prev < 0) || any(prev >= 1));
 		if (p.movers.z != 0 && old.w > 0 && all(prev >= 0) && all(prev < 1)) {
 			hasPrevious = true;
@@ -1192,10 +1195,10 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow);
+				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true});
 			float pdf, weight;
 			float3 direction = giGuidedDirection(
-			    origin, n, giPrimarySample(xy.x + xy.y * uint(p.screen.z), budget.first + i), aperture, pdf,
+			    origin, n, giScreenSample(xy,xy.x + xy.y * uint(p.screen.z), budget.first + i), aperture, pdf,
 			    weight);
 			if (weight > 0) {
 				if (GI_HAS_REMOTE) {
@@ -1210,7 +1213,7 @@ kernel void gi_pixel_trace(
 		}
 		light *= float3(mat.rgb) / float(samples);
 	}
-	if (p.movers.w != 0) {
+	if ((p.movers.w & 1u) != 0) {
 		// Terrain uses the otherwise-unused low history bits. Reject an appearing
 		// or departing cast shadow at its reprojected receiver, including offscreen motion.
 		if (!guide.entity) {
