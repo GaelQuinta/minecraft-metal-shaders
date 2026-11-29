@@ -19,9 +19,9 @@ typedef struct {
 	GiRayPipeline trace, mirror;
 	id<MTLFunction> mirrorFunction, cutout;
 	int mirrorTried;
-	id<MTLFunction> vs, fs;
+	id<MTLFunction> vs, fs, wetFs;
 	NSMutableDictionary *composites;
-	id<MTLTexture> material, rasterDepth, replaced;
+	id<MTLTexture> material, rasterDepth, replaced, waterLight;
 	// Full-screen composition fetches the loaded scene colour directly from the tile.
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
 	id<MTLTexture> entityHistory[2];
@@ -34,6 +34,11 @@ typedef struct {
 	GiChanges edits;
 	int editFrames;
 } GiPixel;
+// Published after opaque lighting and valid for this world frame. The command buffer
+// retains its resources; GiPixel owns the texture while the water encoder borrows it.
+static id<MTLTexture> currentWaterLight;
+void mc_gipixel_clear_water_light(void) { currentWaterLight = nil; }
+id<MTLTexture> mc_gipixel_water_light(void) { return currentWaterLight; }
 extern id<MTLBuffer> mc_shade_gpu_buffer(void);
 extern id<MTLBuffer> mc_dl_frame_buffer(void);
 
@@ -145,6 +150,9 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->cutout release];
 	[s->vs release];
 	[s->fs release];
+	[s->wetFs release];
+	if (currentWaterLight == s->waterLight) currentWaterLight = nil;
+	[s->waterLight release];
 	[s->composites release];
 	free(s);
 }
@@ -168,7 +176,13 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 		s->ctx = ctx;
 		s->composites = [NSMutableDictionary new];
 		s->vs = [lib newFunctionWithName:@"gi_pixel_vs"];
-		s->fs = [lib newFunctionWithName:@"gi_pixel_compose"];
+		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+		bool wet = false;
+		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:0];
+		s->fs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
+		wet = true;
+		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:0];
+		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		id<MTLFunction> ifn = [[lib newFunctionWithName:@"gi_pixel_trace"] autorelease];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
 		s->mirrorFunction = [lib newFunctionWithName:@"gi_pixel_mirror"];
@@ -256,7 +270,7 @@ int mc_gipixel_begin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int d
 			[s->rasterDepth release];
 			[s->replaced release];
 			MTLTextureUsage use = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-			s->material = giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use, @"GI raster material");
+			s->material = giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use | MTLTextureUsageShaderWrite, @"GI raster material");
 			s->rasterDepth =
 			    giPixelTexture(s, MTLPixelFormatR32Float, aw, ah, use, @"GI exact raster depth");
 			s->replaced =
@@ -466,11 +480,16 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 }
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
-                           id<MTLTexture> result, id<MTLBuffer> cells) {
+                           id<MTLTexture> result, id<MTLBuffer> cells, bool wet) {
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	rp.colorAttachments[0].texture = scene;
 	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
 	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	if (wet) {
+		rp.colorAttachments[1].texture = s->waterLight;
+		rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+		rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+	}
 	id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
 	r.label = @"GI composite or diagnostic";
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
@@ -493,13 +512,21 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		packed.screen.z = s->w;
 		packed.screen.w = s->h;
 		p = &packed;
-		NSNumber *key = @(scene.pixelFormat);
+		bool wet = gi->current.absorbers.maximum.w != 0 && s->wetFs;
+		if (wet && (!s->waterLight || s->waterLight.width != s->allocW || s->waterLight.height != s->allocH)) {
+			[s->waterLight release];
+			s->waterLight = giPixelTexture(s, MTLPixelFormatRG11B10Float, s->allocW, s->allocH,
+			                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, @"GI transported water-bed light");
+			wet = s->waterLight != nil;
+		}
+		NSNumber *key = @((scene.pixelFormat << 1) | wet);
 		id<MTLRenderPipelineState> compose = s->composites[key];
 		if (!compose) {
 			NSError *e = nil;
 			MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 			pd.vertexFunction = s->vs;
-			pd.fragmentFunction = s->fs;
+			pd.fragmentFunction = wet ? s->wetFs : s->fs;
+			if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
 			pd.colorAttachments[0].pixelFormat = scene.pixelFormat;
 			compose = [s->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
 			if (!compose) {
@@ -517,7 +544,8 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		if (!giPixelTrace(s, g, enc, cb, p, depth, gpu))
 			return 0;
 		id<MTLTexture> result = giPixelDenoise(s, cb, p);
-		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g->cells);
+		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g->cells, wet);
+		currentWaterLight = wet ? s->waterLight : nil;
 		return s->denoisedLast ? 2 : 1;
 	}
 }

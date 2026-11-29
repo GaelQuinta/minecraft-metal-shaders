@@ -63,13 +63,20 @@ static inline float3 shadeVanillaOut(float3 srgb, constant ShadeLook &L) {
 #endif
 }
 
+// Exact multiplicative part of the final environmental fog. The GI resolve
+// applies the same RGB transmission to replacement and newly traced radiance.
+static inline float3 shadeFogTransmission(float opacity, constant ShadeFrame &f) {
+	float transmittance = 1.0 - saturate(opacity);
+	return f.flags.y == 1 ? pow(transmittance, float3(2.6, 1.25, 1.0)) : float3(transmittance);
+}
+
 // shadeFinish for both targets: exposure (+ tone curve in RGBA8), then the game's own fog colour where it applies.
 static inline float3 shadeFinish2(float3 radiance, float vanillaFog, constant ShadeFrame &f, constant ShadeLook &L, float ex) {
 #ifdef MCOPT_HDR
 	float3 c = shadeOut(radiance, f, ex);
 	float a = vanillaFog * f.fogColor.a;
 	if (a <= 0.0) return c;
-	float3 t = f.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
+	float3 t = shadeFogTransmission(a, f);
 	return c * t + shadeLdrToHdr(f.fogColor.rgb, L) * (1.0 - t);
 #else
 	return shadeFinish(radiance, vanillaFog, f);

@@ -31,6 +31,30 @@ static void giRecordAbsorber(GiAbsorbers *a, simd_int3 p, int n) {
 	int k = (p.x >> shift) + bricks * ((p.y >> shift) + bricks * (p.z >> shift));
 	a->bricks[k>>5] |= 1u << (k & 31);
 }
+// A whole brick of equal optical density may be integrated as one segment. Compare
+// only the transport coefficients; light levels and block-state IDs may vary within it.
+static void giUniformAbsorbers(GiAbsorbers *a, GiGrid grid, int n) {
+	if (!a->minimum.w) return;
+	int width = 1 << giAbsorberBrickShift(n), side = n / width;
+	for (int k = 0; k < side * side * side; k++) {
+		uint32_t mask = 1u << (k & 31);
+		if (!(a->bricks[k >> 5] & mask)) continue;
+		int base = width * ((k % side) + n * ((k / side % side) + n * (k / (side * side))));
+		const GiCell *first = giGridCell(grid, base);
+		bool uniform = first->sky[2] > 0 && (first->sky[2] == 1 || first->sky[3] >= 1);
+		for (int z = 0; uniform && z < width; z++)
+			for (int y = 0; uniform && y < width; y++)
+				for (int x = 0; x < width; x++) {
+					const GiCell *c = giGridCell(grid, base + x + n * (y + n * z));
+					if (c->sky[2] <= 0 || (c->sky[2] > 1 && c->sky[3] < 1) ||
+					    memcmp(c->albedo, first->albedo, 3 * sizeof(float))) {
+						uniform = false;
+						break;
+					}
+				}
+		if (uniform) a->uniform[k >> 5] |= mask;
+	}
+}
 // Fluids occupy the lower part of their cell. A flat top follows each block's
 // fluid level; identical neighbors share no geometry or emitting area.
 static float giSolidHeight(const GiCell *cell) {
@@ -56,7 +80,10 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 	*areaCount = 0;
 	for (int i = 0; i < total; i++) {
 		const GiCell *c = giGridCell(grid, i);
-		if (c->sky[2] > 0) giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
+		if (c->sky[2] > 0) {
+			giRecordAbsorber(absorbers,(simd_int3){i%n,i/n%n,i/(n*n)},n);
+			if (c->sky[2] == 2) absorbers->maximum.w = 1;
+		}
 		float weight = c->emission[0] * .2126f + c->emission[1] * .7152f + c->emission[2] * .0722f;
 		if (weight <= 0)
 			continue;
@@ -112,6 +139,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 		                               .distribution = {sum, weight, i, mask},
 		                               .areaDistribution = {areaSum, areaWeight, 0, 0}};
 	}
+	giUniformAbsorbers(absorbers, grid, n);
 	for (int i = 0; i < *count; i++) {
 		lights[i].distribution.x /= sum;
 		lights[i].distribution.y /= sum;

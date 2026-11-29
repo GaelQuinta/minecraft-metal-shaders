@@ -11,6 +11,7 @@ import java.util.Map;
 import mcopt.metal.mixin.shade.GiSpriteAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
@@ -32,6 +33,12 @@ final class ShadeGiMaterials {
 	private static final Face UNKNOWN = new Face(GREY, -1, 1, null);
 	private static final float[] TINTED_DENSITY = {16, 16, 16};
 	private static final Map<BlockState, float[]> glassDensity = new IdentityHashMap<>();
+	// Base-2 optical depth per block. Water vertices use a 2.2 transfer curve for biome tint
+	// and a linear color for the user override, matching shadeWaterSigmaA / shadeWaterSigmaALin.
+	private static final float[][] waterDensity = new float[3][256];
+	private static final float[] waterTint = new float[4], previousWaterTint = new float[4];
+	private static float waterClarity = Float.NaN;
+	private static final float[] PURE_WATER = {.26f, .07f, .035f};
 	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
 	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
 	private static Object modelSet;
@@ -120,6 +127,30 @@ final class ShadeGiMaterials {
 		float levelFraction = emission / 15f;
 		float power = 2.4f * levelFraction * levelFraction * lightStrength;
 		cells.putFloat(offset+EMISSION_OFFSET, r*power).putFloat(offset+132, g*power).putFloat(offset+136, b*power).putFloat(offset+140, 1);
+	}
+
+	static boolean updateWater() {
+		float clarity = ShadeSettings.clarity();
+		ShadeSettings.waterTint(waterTint);
+		if (clarity == waterClarity && Arrays.equals(previousWaterTint, waterTint)) return false;
+		System.arraycopy(waterTint, 0, previousWaterTint, 0, 4);
+		waterClarity = clarity;
+		for (int c = 0; c < 3; c++) {
+			for (int v = 0; v < 256; v++) {
+				double tint = waterTint[3] > 0 ? waterTint[c] : Math.pow(v / 255.0, 2.2);
+				double sigma = (PURE_WATER[c] - .09 * Math.log(Math.max(tint, .004))) / clarity + .022;
+				waterDensity[c][v] = (float)(sigma / Math.log(2));
+			}
+		}
+		return true;
+	}
+
+	static void writeWater(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
+		int tint = waterTint[3] > 0 ? 0 : level.getBlockTint(pos, BiomeColors.WATER_COLOR_RESOLVER);
+		float height = state.getFluidState().getHeight(level, pos);
+		cells.putFloat(offset, waterDensity[0][(tint >> 16) & 255])
+			.putFloat(offset + 4, waterDensity[1][(tint >> 8) & 255]).putFloat(offset + 8, waterDensity[2][tint & 255]);
+		cells.putFloat(offset + 24, 2).putFloat(offset + 28, height);
 	}
 
 	// The glass is transparent to hardware intersection queries. Store its optical density

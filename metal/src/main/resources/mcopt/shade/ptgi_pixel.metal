@@ -603,7 +603,18 @@ static float3 giPrimaryEmission(float3 position, float3 normal, float3 material,
 		return 0;
 	return material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
 }
-fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
+constant bool giStoreWaterLight [[function_constant(0)]];
+struct GiComposed {
+	float4 scene [[color(0)]];
+	float4 waterLight [[color(1), function_constant(giStoreWaterLight)]];
+};
+static GiComposed giComposeResult(float4 scene, float3 transported) {
+	GiComposed result;
+	result.scene = scene;
+	if (giStoreWaterLight) result.waterLight = float4(min(max(transported, 0.0), max(scene.rgb, 0.0)), 0);
+	return result;
+}
+fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  float4 baseColor [[color(0)]], texture2d<half, access::read> filtered [[texture(1)]],
                                  texture2d<half, access::read> raw [[texture(2)]],
@@ -626,9 +637,9 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		if (guide.mirror) {
 			half4 reflection = replaced.read(xy);
 			float weight = guide.coverage * float(reflection.a);
-			if (p.settings.y == 2) return float4(mix(float3(.45,.02,.01),float3(.02,.7,.07),weight), 1);
-			if (p.settings.y == 1 || p.settings.y == 3) return float4(max(float3(reflection.rgb)*weight, 0.0), 1);
-			return float4(clamp(color + float3(reflection.rgb)*weight, 0.0, 60000.0), baseColor.a);
+			if (p.settings.y == 2) return giComposeResult(float4(mix(float3(.45,.02,.01),float3(.02,.7,.07),weight), 1), 0);
+			if (p.settings.y == 1 || p.settings.y == 3) return giComposeResult(float4(max(float3(reflection.rgb)*weight, 0.0), 1), float3(mat.rgb)*weight);
+			return giComposeResult(float4(clamp(color + float3(reflection.rgb)*weight, 0.0, 60000.0), baseColor.a), float3(mat.rgb)*weight);
 		}
 		float3 position = giUnproject(float2(xy) + .5, z, p);
 		if (guide.entity) guide.coverage = float(replaced.read(xy).a);
@@ -636,7 +647,7 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 			bool fluid = false;
 			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
 			// Keep animated primary lava, including on the edge of a traced wall.
-			if (fluid) return baseColor;
+			if (fluid) return giComposeResult(baseColor, 0);
 		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
@@ -665,9 +676,9 @@ fragment float4 gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 	float weight = total > 1e-6 ? guide.coverage : 0;
 	float3 light = irradiance / max(total, 1e-6) * float3(mat.rgb) * gpu[44];
 	if (p.settings.y == 1 || p.settings.y == 3)
-		return float4(clamp(light * weight, 0.0, 60000.0), 1);
+		return giComposeResult(float4(clamp(light * weight, 0.0, 60000.0), 1), light * weight);
 	if (p.settings.y == 2)
-		return float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1);
-	return float4(clamp(color + (emission + light - float3(replaced.read(xy).rgb)) * weight, 0.0, 60000.0),
-	              baseColor.a);
+		return giComposeResult(float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1), 0);
+	float3 transported = (emission + light) * weight;
+	return giComposeResult(float4(clamp(color + transported - float3(replaced.read(xy).rgb) * weight, 0.0, 60000.0), baseColor.a), transported);
 }

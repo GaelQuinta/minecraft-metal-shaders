@@ -343,6 +343,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "transmission.h"
 #include "reflections.h"
 #include "moving.h"
+#include "water.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -596,6 +597,7 @@ int main(int argc, char **argv) {
 		printf("GLASS torch red=%.5f green=%.5f open_red=%.5f\n", filteredRed, filteredGreen, direct);
 		check(filteredRed > direct * .7 && filteredRed < direct && filteredGreen < filteredRed * .15,
 		      "colored transmission on a light visibility ray");
+		checkWaterComposite(s, g, &enc, scene, depth, p, cells, &gp);
 		for (int yy = 0; yy < n; yy++)
 			for (int xx = 0; xx < n; xx++)
 				cells[giIndex(xx, yy, 8, n)].sky[2] = 0;

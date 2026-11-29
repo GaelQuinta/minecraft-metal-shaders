@@ -2567,7 +2567,7 @@ static inline float3 shadeWaterMirrorN(float3 n, float3 nFace, float calm, float
 // in-scattering along the path through the water, caustics on the bottom, shoreline foam. Composites what is behind the
 // water itself (draw with alpha 1). Radiance before exposure, without air fog between the camera and the surface.
 static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
-                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS) {
+                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi SHADE_RH_PARAMS) {
 	float3 pe = w.p - shadeEye(f.invViewProj); // from the eye: view bobbing moves it (shade_common.metal)
 	float dist = length(pe);
 	float3 v = pe / max(dist, 1e-4);
@@ -2692,12 +2692,21 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	// floor is visible (or transmittance is extinguished to < 2e-4), skip both sceneCopy.sample and caustics completely!
 	half3 tBottom = hasFloor ? exp(-sigmaT * half(min(lView + dy, 512.0))) : half3(0.0h);
 	half3 tView = hasFloor ? exp(-sigmaT * half(min(lView, 512.0))) : half3(0.0h);
-	float3 bottom = float3(0.0);
+	float3 bottom = float3(0.0), tracedBottom = 0;
+	bool hasTracedLight = waterGi.get_width() > 1;
 #ifdef SHADE_PRICE_NOBOTTOM
 	bottom = float3(0.02, 0.05, 0.08);
 #else
-	if (hasFloor && max3(tBottom.r, tBottom.g, tBottom.b) * half(1.0 - fres) > 2e-4h) {
+	half3 visible = hasTracedLight ? tView : tBottom;
+	if (hasFloor && max3(visible.r, visible.g, visible.b) * half(1.0 - fres) > 2e-4h) {
 		bottom = shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, uvR * size / tex).rgb, w.exposure);
+		// The GI paths already integrated attenuation from the source to the riverbed.
+		// Apply only the water-to-camera leg to this part of the refracted scene.
+		if (hasTracedLight) {
+			float2 giSize = float2(waterGi.get_width(), waterGi.get_height());
+			tracedBottom = min(bottom, shadeWaterSceneRadiance(waterGi.sample(shadeWaterLinear, uvR * size / giSize).rgb, w.exposure));
+			bottom -= tracedBottom;
+		}
 #if defined(SHADE_CAUSTICS) && !defined(SHADE_PRICE_NOCAUSTICS)
 		if (!SHADE_FAR_NOCAUS && top && wp.tune.w > 0.0 && dy > 0.05 && dy < 18.0) {
 			float sv = saturate(float(w.shadow));
@@ -2718,7 +2727,7 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #endif
 	// light scattered toward the eye inside the water: what reaches a mean depth of ~2 blocks, single-scattering albedo
 	float3 inScatter = w.lit * float3(exp(-sigmaT * 2.0h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT) * 0.8h);
-	float3 body = bottom * float3(tBottom) + inScatter * float3(1.0h - tView);
+	float3 body = bottom * float3(tBottom) + tracedBottom * float3(tView) + inScatter * float3(1.0h - tView);
 #if defined(SHADE_WATER_DETAIL) && !defined(SHADE_WATER_SMOOTH)
 	body *= 1.0 + 0.13 * clamp(pattern, -1.5, 2.5) + 0.35 * smoothstep(0.9, 2.0, pattern);
 #endif
@@ -3024,9 +3033,9 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 
 // Entry point for the translucent terrain fragment: picks the side the camera is on.
 static float3 shadeWaterSurface(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
-                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS) {
+                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi SHADE_RH_PARAMS) {
 	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz);
-	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz SHADE_RH_ARGS);
+	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterGi SHADE_RH_ARGS);
 }
 
 // ---- glossy translucents (bible E15 basics) ------------------------------------------------------------------------------

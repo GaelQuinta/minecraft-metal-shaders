@@ -19,9 +19,10 @@ public final class ShadePathGi {
 			return;
 		}
 		if (failed) return;
-		// Retain the scene while the camera is submerged. Dimension changes use a new ClientLevel.
+		// Keep the last scene while an unsupported medium is visible. Dimension changes use a new ClientLevel.
 		boolean supportedDimension = frame.dimension == ShadeFrame.DIM_OVERWORLD || frame.dimension == ShadeFrame.DIM_NETHER;
-		if (!supportedDimension || frame.fogType != ShadeFrame.FOG_AIR) {
+		boolean supportedMedium = frame.fogType == ShadeFrame.FOG_AIR || frame.fogType == ShadeFrame.FOG_WATER;
+		if (!supportedDimension || !supportedMedium) {
 			running = false;
 			if (world != null) ShadePixelGi.resetHistory();
 			return;

@@ -66,7 +66,7 @@ static float giExteriorVisibility(float3 origin, float3 direction, GiGrid cells,
 // dist is in blocks, dir is unit length. Empty bricks skip 4³ cells, or 8³ in a 96-block scene.
 struct GiAbsorbers {
 	int4 minimum, maximum;
-	uint bricks[128];
+	uint bricks[128], uniformBricks[128];
 };
 static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
                              constant GiAbsorbers &a) {
@@ -91,14 +91,31 @@ static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid c
 	float3 density=0;
 	for (uint i=0; i<3*side+3; i++) {
 		uint brick = giIndex(uint3(cell) >> shift, side >> shift);
-		bool populated=(a.bricks[brick>>5] & (1u<<(brick&31u))) != 0;
-		int3 low = populated ? cell : (cell & ~(brickSize - 1)), high = low + (populated ? 1 : brickSize);
+		uint bit = 1u << (brick & 31u);
+		bool populated = (a.bricks[brick >> 5] & bit) != 0;
+		bool individual = populated && (a.uniformBricks[brick >> 5] & bit) == 0;
+		int3 low = individual ? cell : (cell & ~(brickSize - 1)), high = low + (individual ? 1 : brickSize);
 		int3 boundary=select(low,high,dir>0);
 		float3 exits=select(float3(INFINITY),(float3(boundary)-origin)*inverse,inverse!=0);
 		float next=min(stop,min(exits.x,min(exits.y,exits.z)));
 		if (populated) {
 			device const GiCell &c=cells[giIndex(uint3(cell),side)];
-			if (c.sky.z>0) density += c.albedo.rgb*max(0.0,next-start);
+			if (c.sky.z > 0) {
+				float lo = start, hi = next;
+				if (c.sky.z > 1 && c.sky.w < 1) {
+					// A liquid occupies the part below its local surface. Clip both ray signs;
+					// a horizontal segment exactly along the top belongs to the air cell.
+					float surface = float(cell.y) + c.sky.w;
+					if (inverse.y == 0) {
+						if (origin.y >= surface) hi = lo;
+					} else {
+						float crossing = (surface - origin.y) * inverse.y;
+						if (dir.y > 0) hi = min(hi, crossing);
+						else lo = max(lo, crossing);
+					}
+				}
+				density += c.albedo.rgb * max(0.0, hi-lo);
+			}
 		}
 		if (next>=stop) break;
 		// Use the exact index of each crossed plane; no epsilon can skip thin grazing segments.

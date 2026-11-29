@@ -108,7 +108,8 @@ final class ShadeChunkGi {
 		}
 		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 		float emission = ShadePbr.strength("emission");
-		if (lightStrength != strength || pbrStrength != emission) {
+		boolean waterChanged = ShadeGiMaterials.updateWater();
+		if (lightStrength != strength || pbrStrength != emission || waterChanged) {
 			lightStrength = strength;
 			pbrStrength = emission;
 			sections.invalidate();
@@ -191,7 +192,8 @@ final class ShadeChunkGi {
 			cells.putFloat(off+16, above ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
-			if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block);
+			if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
+			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
 				int b = boxCount++ * BOX_STRIDE;
 				boxes.putFloat(b, lx+shape[i]).putFloat(b+4, ly+shape[i+1]).putFloat(b+8, lz+shape[i+2]).putFloat(b+12, cursor);

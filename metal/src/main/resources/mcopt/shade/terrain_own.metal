@@ -516,7 +516,7 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 	, texture3d<half> dlDir [[texture(25)]]
 #endif
 #ifdef SHADE_WATER
-	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], constant ShadeWaterParams &wp [[buffer(23)]]
+	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], texture2d<half> waterGi [[texture(32)]], constant ShadeWaterParams &wp [[buffer(23)]]
 #ifdef SHADE_PRICE_OLD
 	, texture2d<half> waterWaves [[texture(20)]], texture2d<float> waterCoarse [[texture(31)]], texture2d<half> waterDetail [[texture(22)]]
 #else
@@ -751,7 +751,7 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 #ifdef SO_GI_RECEIVER
 	SoGiReceiver guide = {};
 	float weight = 0.0;
-	if (SO_GI && sl.giControl.z > 0.5 && (!dims || netherLit) && !thin && !SHADE_CAMERA_UNDERWATER(sf)
+	if (SO_GI && sl.giControl.z > 0.5 && (!dims || netherLit) && !thin
 			&& debug == 0 && shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - sl.giScene.xyz;
 		float3 edge = min(local, sl.giScene.w - local);
@@ -857,7 +857,7 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 		wi.fog = SHADE_CAMERA_UNDERWATER(sf) ? shadeWaterDisplayRadiance(half3(sf.fogColor.rgb), ex) : float3(0.0);
 		texture2d<half> prevScene = sceneCopy;
 #endif
-		radiance = shadeWaterSurface(wi, sf, wp, skyLut, skyLutSmplr, sceneCopy, depthCopy, prevScene, waterWaves, waterCoarse SHADE_RH_ARGS);
+		radiance = shadeWaterSurface(wi, sf, wp, skyLut, skyLutSmplr, sceneCopy, depthCopy, prevScene, waterWaves, waterCoarse, waterGi SHADE_RH_ARGS);
 #if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
 		// (FT2.11) and its white water over the result, lit like the shore's foam (wi.lit is live to the water's end anyway)
 		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) radiance = mix(radiance, wi.lit * 0.55, shadeWaterFallFoam(p, float3(n), waterFootprint, sl.bloom.w, sf));
@@ -973,7 +973,7 @@ fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals
 	ShadeOwnOut out = soColor(float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha));
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
-		float transmission = airTransmission * (1.0 - fogValue * sf.fogColor.a);
+		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
 		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? giPackMirrorGuide(n, weight) : giPackGuide(n, weight, foliage));
 		// Material normal maps affect direct lighting. The traced surface needs its geometric
 		// normal to locate the solid/air boundary of the actual block.

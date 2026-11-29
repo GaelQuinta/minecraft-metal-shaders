@@ -1,13 +1,13 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Independent double-precision reference: intersect the ray with every absorbing cube,
 // then sum the distance inside each one. Includes negative directions, clipped rays and ties.
-static double glassChord(simd_float3 origin, simd_float3 direction, double length, simd_int3 cell) {
+static double mediumChord(simd_float3 origin, simd_float3 direction, double length, simd_float3 low, simd_float3 high) {
 	double lo=0,hi=length;
 	for (int k=0;k<3;k++) {
 		if (fabs(direction[k])<1e-8) {
-			if (origin[k]<cell[k] || origin[k]>=cell[k]+1) return 0;
+			if (origin[k]<low[k] || origin[k]>=high[k]) return 0;
 		} else {
-			double a=(cell[k]-(double)origin[k])/direction[k], b=(cell[k]+1-(double)origin[k])/direction[k];
+			double a=(low[k]-(double)origin[k])/direction[k], b=(high[k]-(double)origin[k])/direction[k];
 			lo=fmax(lo,fmin(a,b)); hi=fmin(hi,fmax(a,b));
 		}
 	}
@@ -19,13 +19,17 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 	simd_int3 volumes[] = {{8, 9, 12},   {9, 9, 12},   {16, 16, 16}, {3, 23, 24},
 	                       {17, 16, 16}, {18, 16, 16}, {19, 16, 16}};
 	const simd_float3 absorption[]={{.1,2.,4.},{.1,2.,4.},{3.,1.,.5},{.2,4.,.9},{.1,.2,.3},{.1,.2,.3},{.1,.2,.3}};
+	const float heights[] = {1, 1, 1, 1, 2.f/9, 8.f/9, 1};
 	const int materials=sizeof(volumes)/sizeof(*volumes);
+	int brickSize = 1 << giAbsorberBrickShift(n);
+	simd_int3 tank = n > 64 ? (simd_int3){80,64,64} : (simd_int3){24,0,0};
+	simd_float3 tankDensity = {.45,.18,.07};
 	if (n > 64)
 		for (int i = 0; i < materials; i++)
 			volumes[i] += 64;
 	typedef struct { simd_float4 origin, direction; } Segment;
 	id<MTLDevice> dev=enc->ctx->device;
-	id<MTLBuffer> cellBuffer = [dev newBufferWithLength:16 + n * n * n * 4 + (materials + 1) * sizeof(GiCell)
+	id<MTLBuffer> cellBuffer = [dev newBufferWithLength:16 + n * n * n * 4 + (materials + 2) * sizeof(GiCell)
 	                                            options:MTLResourceStorageModeShared];
 	id<MTLBuffer> rays=[dev newBufferWithLength:count*sizeof(Segment) options:MTLResourceStorageModeShared];
 	id<MTLBuffer> out=[dev newBufferWithLength:count*sizeof(simd_float4) options:MTLResourceStorageModeShared];
@@ -36,13 +40,26 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		simd_int3 c = volumes[i];
 		grid.indices[giIndex(c.x, c.y, c.z, n)] = i + 1;
 		GiCell *cell = grid.materials + i + 1;
-		cell->sky[2] = 1;
+		cell->sky[2] = i < 4 ? 1 : 2;
+		cell->sky[3] = heights[i];
 		for(int k=0;k<3;k++)cell->albedo[k]=absorption[i][k];
 	}
 	GiAbsorbers bounds={0};for(int j=0;j<materials;j++)giRecordAbsorber(&bounds,volumes[j],n);
+	GiCell *water = grid.materials + materials + 1;
+	water->sky[2] = 2; water->sky[3] = 1;
+	for (int k = 0; k < 3; k++) water->albedo[k] = tankDensity[k];
+	for (int z=0; z<brickSize; z++) for (int y=0; y<brickSize; y++) for (int x=0; x<brickSize; x++) {
+		simd_int3 q = tank + (simd_int3){x,y,z};
+		grid.indices[giIndex(q.x,q.y,q.z,n)] = materials + 1;
+		giRecordAbsorber(&bounds,q,n);
+	}
+	giUniformAbsorbers(&bounds,grid,n);
+	int tile = giIndex(tank.x/brickSize,tank.y/brickSize,tank.z/brickSize,n/brickSize);
+	check((bounds.uniform[tile >> 5] & (1u << (tile & 31))) != 0, "uniform water brick detected");
 	Segment *segments=rays.contents;uint32_t seed=19793;
 	for(int i=0;i<count;i++){
 		simd_float3 pos,dir,center=__builtin_convertvector(volumes[i%materials],simd_float3)+.5f;
+		if (i % 8 == 7) center = __builtin_convertvector(tank,simd_float3) + .5f * brickSize;
 		for (int k = 0; k < 3; k++) {
 			seed = 1664525u * seed + 1013904223u;
 			pos[k] = -3 + (n + 6.) * (seed >> 8) / 16777216.0;
@@ -76,10 +93,16 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 	double maxError=0;
 	for(int i=0;i<count;i++){
 		Segment s=segments[i];simd_double3 density={0,0,0};
-		for(int j=0;j<materials;j++){double d=glassChord(s.origin.xyz,s.direction.xyz,s.origin.w,volumes[j]);density+=__builtin_convertvector(absorption[j],simd_double3)*d;}
+		for (int j=0; j<materials; j++) {
+			simd_float3 low = __builtin_convertvector(volumes[j],simd_float3);
+			double d = mediumChord(s.origin.xyz,s.direction.xyz,s.origin.w,low,low+(simd_float3){1,heights[j],1});
+			density += __builtin_convertvector(absorption[j],simd_double3)*d;
+		}
+		simd_float3 low = __builtin_convertvector(tank,simd_float3);
+		density += __builtin_convertvector(tankDensity,simd_double3)*mediumChord(s.origin.xyz,s.direction.xyz,s.origin.w,low,low+brickSize);
 		for(int k=0;k<3;k++){double expected=exp2(-density[k]);double observed=((simd_float4*)out.contents)[i][k];check(isfinite(observed),"finite segment transmission");maxError=fmax(maxError,fabs(observed-expected));}
 	}
-	printf("GLASS side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
-	check(maxError < .00008, "glass paths match closed-form transmission");
+	printf("GLASS + WATER side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
+	check(maxError < .00008, "glass, flowing water and uniform water bricks match closed-form transmission");
 	[pipe release];[fun release];[lib release];[out release];[rays release];[cellBuffer release];
 }

@@ -110,7 +110,8 @@ public final class ShadePixelGi {
 			int samples = Math.clamp(Live.i("mcopt.shade.ptgi.pixelSamples", 1), 1, 8);
 			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug(), divisor = divisor();
 			int options = samples | bounces << 4 | view << 8 | divisor << 12 | (lights ? 1 << 16 : 0) | (denoise ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
-				| (movingLights ? 1 << 19 : 0);
+				| (movingLights ? 1 << 19 : 0)
+				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions

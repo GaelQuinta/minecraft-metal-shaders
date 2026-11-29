@@ -18,7 +18,7 @@ kernel void gi_pixel_mirror(
     device const GiLightBin *bins [[buffer(12)]], device const GiLightReference *references [[buffer(13)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], constant int4 &worldOrigin [[buffer(15)]],
     constant uint *movingStorage [[buffer(19)]],
-    texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
+    texture2d<half, access::read_write> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::read_write> replaced [[texture(3)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.xy))) return;
@@ -90,6 +90,9 @@ kernel void gi_pixel_mirror(
 		radiance += albedo * diffuse / float(samples);
 	}
 	float3 reflected = radiance * giTransmission(origin,direction,hit.distance,cells,n,absorbers) * float3(receiver.rgb) * gpu[44];
+	// The diffuse pass has finished. Preserve the packed mirror guide while making the
+	// absolute reflected component available to the following water-refraction pass.
+	material.write(half4(half3(clamp(reflected, 0.0, 60000.0)),receiver.a),xy);
 	float3 correction = p.settings.y == 0 ? reflected - float3(original.rgb) : reflected;
 	replaced.write(half4(half3(clamp(correction,-60000.0,60000.0)),1),xy);
 }

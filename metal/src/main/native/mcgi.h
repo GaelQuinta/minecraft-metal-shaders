@@ -58,9 +58,9 @@ typedef struct {
 // Half-open local bounds and a bit for each 4³ brick containing an absorbing block.
 typedef struct {
 	simd_int4 minimum, maximum;
-	uint32_t bricks[128];
+	uint32_t bricks[128], uniform[128];
 } GiAbsorbers;
-_Static_assert(sizeof(GiAbsorbers) == 544, "GI absorption ABI");
+_Static_assert(sizeof(GiAbsorbers) == 1056, "GI absorption ABI");
 typedef struct {
 	id<MTLAccelerationStructure> scene;
 	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, instances, details, texels;
