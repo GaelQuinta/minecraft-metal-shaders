@@ -114,7 +114,7 @@ kernel void gi_pixel_mirror(
 			float3 weight =
 				giSampleScatter(sampleOrigin, normal, GiPortalGuide{}, scatter, giPrimarySample(seed, i), rng, d, pdf);
 			if (any(weight > 0))
-				diffuse += weight * giPixelIncoming(sampleOrigin, d, scene, faces, cells, sampler, p, geometry, pdf,
+				diffuse += weight * giPixelIncoming(sampleOrigin, normal, d, scene, faces, cells, sampler, p, geometry, pdf,
 													rng, absorbers, alpha, details, texels, GiLocalScene{});
 		}
 		radiance += base * diffuse / float(samples);

@@ -160,6 +160,33 @@ static double expectedEmitter(simd_float3 receiver, float height) {
 		}
 	return .8 * 2.4 * 1.5 * sum / (steps * steps);
 }
+static void directionalRows(void) {
+	enum { side=16, tiles=2, shift=3 };
+	GiCell *cells=calloc(side*side*side,sizeof(*cells));
+	cells[giIndex(8,8,8,side)].albedo[3]=1;
+	GiReceiverPatch *patches=giReceiverPatches((GiGrid){NULL,cells},side,shift,tiles);
+	check(patches!=NULL,"allocate receiver surface rows");
+	for (int face=0;face<6;face++) {
+		int axis=face/2, sign=(face&1)?1:-1;
+		simd_int3 air={8,8,8};
+		air[axis]+=sign;
+		int tile=giIndex(air.x>>shift,air.y>>shift,air.z>>shift,tiles);
+		GiReceiverPatch *patch=patches+6*tile+face;
+		check(patch->count==1,"oriented receiver is indexed by its air-side tile");
+		simd_double3 at=__builtin_convertvector(patch->sum,simd_double3);
+		GiEmitterBin bins[2]={0};
+		uint32_t occupied[2]={0,1};
+		for(int i=0;i<2;i++) {
+			simd_double3 light=at; light[axis]+=(i?1:-1)*sign*8;
+			bins[i]=(GiEmitterBin){.flux=.5,.fluxPosition=light,.minimum=light,.maximum=light,.count=1};
+		}
+		GiLightBin row[2];
+		giFillBinRow(row,bins,occupied,2,8,at,face,patch);
+		check(row[1].probability>.95 && row[0].probability>=.025 && fabs(row[0].probability+row[1].probability-1)<1e-5 &&
+		      row[0].cdf==row[0].probability && row[1].cdf==1,"hemisphere row favors visible side and preserves support");
+	}
+	free(patches); free(cells);
+}
 static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                        GiCell *cells, GiParams *gp, float z, float height) {
 	int n = gp->info[0];
@@ -177,7 +204,8 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	nearLight->sky[3] = height < 1 ? height : 0;
 	publish(g, cells, gp);
 	uint32_t binCount = g->current.binCount;
-	check(binCount > 1 && g->current.lightCount == 129, "many-light fixture spatial table");
+	check(binCount > 1 && g->current.lightCount == 129 && g->current.directionalBins, "many-light oriented spatial table");
+	directionalRows();
 	p.sun = p.sky = (simd_float4){0};
 	p.control = (simd_uint4){1, 1, 0, 1};
 	p.settings = (simd_float4){0, 1, 0, 2};
@@ -191,8 +219,9 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 			q.z += .003f;
 			expected[x + y * s->w] = expectedEmitter(q, height);
 		}
-	double error[2] = {0};
-	for (int spatial = 0; spatial <= 1; spatial++) {
+	double error[3] = {0};
+	for (int spatial = 0; spatial <= 2; spatial++) {
+		p.settings.w=spatial==2?3:2;
 		g->current.binCount = spatial ? binCount : 0;
 		double measured = 0, reference = 0;
 		uint32_t count = 0;
@@ -213,11 +242,12 @@ static void manyLights(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 		}
 		error[spatial] /= count;
 		printf("LIGHTS kind=%s proposal=%s mean=%.8f reference=%.8f mse=%.8f\n", height == 0 ? "point" : height < 1 ? "shallow" : "area",
-		       spatial ? "spatial" : "global", measured / count, reference / count, error[spatial]);
+		       spatial==2 ? "oriented" : spatial ? "spatial" : "global", measured / count, reference / count, error[spatial]);
 		check(fabs(measured / reference - 1) < .06, "selection preserves analytic emitted energy within 6 percent");
 	}
 	free(expected);
 	check(error[1] < error[0] * .75, "spatial selection reduces the one-sample error by at least 25 percent");
+	check(error[2] < error[1] * .5, "hemisphere selection reduces samples spent behind the receiver");
 }
 // A vertical receiver sees an open sky hemisphere in front of a black absorbing
 // wall. Exchanging just the interior and boundary skylight levels isolates the
@@ -508,6 +538,12 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
+			return 0;
+		}
+		if (getenv("GI_ORIENTED_ONLY")) {
+			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,0);
+			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,1);
+			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,3.f/9.f);
 			return 0;
 		}
 		if (getenv("GI_SOLAR_ONLY")) {

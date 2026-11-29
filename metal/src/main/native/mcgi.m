@@ -163,85 +163,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 	return buffer;
 }
 
-// Build this table off the render thread. Each receiver tile has a distribution over occupied emitter bins.
-// Tiles span 8 blocks at widths up to 64 and 16 blocks at width 96. The worst case is 512 × 512 bins (4 MiB).
-typedef struct {
-	double flux, prefix;
-	simd_double3 fluxPosition;
-	uint32_t count, column, first, cursor;
-} GiEmitterBin;
-static uint32_t giEmitterTile(const GiLight *light, uint32_t tiles, uint32_t shift) {
-	simd_uint3 pos =
-	    simd_make_uint3((uint32_t)light->position.x, (uint32_t)light->position.y, (uint32_t)light->position.z) >>
-	    shift;
-	return pos.x + tiles * (pos.y + tiles * pos.z);
-}
-static void giBuildLightBins(id<MTLDevice> device, GiScene *scene) {
-	if (scene->lightCount < 8) return;
-	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
-	uint32_t tiles = scene->params.info[0] >> shift;
-	uint32_t volume = tiles * tiles * tiles, columns = 0;
-	GiEmitterBin bins[512] = {0};
-	GiLight *lights = scene->lights.contents;
-	for (uint32_t i=0;i<scene->lightCount;i++) {
-		GiEmitterBin *bin = &bins[giEmitterTile(lights + i, tiles, shift)];
-		uint32_t previous=bin->count++;
-		if (!previous) bin->column=columns++;
-		double flux=lights[i].areaDistribution.y;
-		bin->flux+=flux;
-		bin->fluxPosition+=simd_make_double3(lights[i].position.x,lights[i].position.y,lights[i].position.z)*flux;
-	}
-	if (columns < 2) return;
-	id<MTLBuffer> selections=[device newBufferWithLength:volume*columns*sizeof(GiLightBin) options:MTLResourceStorageModeShared];
-	id<MTLBuffer> members=[device newBufferWithLength:scene->lightCount*sizeof(GiLightReference) options:MTLResourceStorageModeShared];
-	if (!selections||!members) { [selections release]; [members release]; return; } // The global flux distribution is always valid.
-	GiLightReference *refs=members.contents;
-	uint32_t first=0;
-	uint32_t occupied[512];
-	for(uint32_t i=0;i<volume;i++){
-		if(!bins[i].count)continue;
-		bins[i].first=first;
-		first+=bins[i].count;
-		occupied[bins[i].column]=i;
-	}
-	for (uint32_t i=0;i<scene->lightCount;i++) {
-		GiEmitterBin *bin = &bins[giEmitterTile(lights + i, tiles, shift)];
-		double conditional=lights[i].areaDistribution.y/bin->flux;
-		lights[i].areaDistribution.z=conditional;
-		lights[i].areaDistribution.w=bin->column;
-		bin->prefix+=conditional;
-		uint32_t destination=bin->first+bin->cursor++;
-		refs[destination]=(GiLightReference){i,bin->cursor==bin->count?1.0:bin->prefix};
-	}
-	for (uint32_t col=0;col<columns;col++){
-		GiEmitterBin *bin=&bins[occupied[col]];
-		bin->fluxPosition/=bin->flux;
-	}
-	for(uint32_t t=0;t<volume;t++){
-		simd_double3 center =
-		    tileSize * (simd_make_double3(t % tiles, (t / tiles) % tiles, t / (tiles * tiles)) + .5);
-		GiLightBin *row=(GiLightBin*)selections.contents+t*columns;
-		double total=0;
-		for(uint32_t col=0;col<columns;col++){
-			GiEmitterBin *bin=&bins[occupied[col]];
-			simd_double3 delta=center-bin->fluxPosition;
-			double weight = bin->flux / (.25 * tileSize * tileSize + simd_dot(delta, delta));
-			row[col]=(GiLightBin){0,(float)weight,bin->first,bin->count};
-			total+=weight;
-		}
-		double cdf=0;
-		for(uint32_t col=0;col<columns;col++){
-			// A small global proposal keeps even distant, very bright visible paths well represented.
-			double probability=.95 * row[col].probability/total + .05*bins[occupied[col]].flux;
-			row[col].probability=probability;
-			cdf+=probability;
-			row[col].cdf=col+1==columns?1.0:cdf;
-		}
-	}
-	scene->binCount=columns;
-	scene->lightBins=selections;
-	scene->lightReferences=members;
-}
+#include "mcgilightbins.h"
 GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	if (!ctx->device.supportsRaytracing || ![ctx->device supportsFamily:MTLGPUFamilyApple9]) {
 		snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
@@ -789,7 +711,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			[job release];
 			return 0;
 		}
-		giBuildLightBins(d,&next);
+		giBuildLightBins(d,&next,grid);
 		giBuildPortals(d, &next, grid, selected, count);
 		job.label = @"GI publish cached sections";
 		id<MTLAccelerationStructureCommandEncoder> b = [job accelerationStructureCommandEncoder];

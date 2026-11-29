@@ -69,16 +69,28 @@ struct GiLightSampler {
 	device const GiActorArgs *actors;
 	device const uint *mirrorLights;
 };
-static device const GiLightBin *giReceiverBins(float3 p,thread const GiLightSampler &sampler) {
-	uint side=sampler.counts.z;
-	uint3 tile = min(uint3(max(p, 0.0)) >> sampler.counts.w, uint3(side - 1));
-	return sampler.bins+giIndex(tile,side)*sampler.counts.y;
+static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
+	uint side=sampler.counts.z, flags=sampler.counts.w;
+	uint3 tile=min(uint3(max(p,0.))>>(flags&255u),uint3(side-1));
+	uint row=giIndex(tile,side);
+	device const GiLightBin *table=sampler.bins;
+	if (flags & 256u) {
+		device const ushort *rows=reinterpret_cast<device const ushort *>(table);
+		if (flags & 512u) {
+			float3 a=abs(normal);
+			uint axis=a.x>a.y?0:1;
+			if (a.z>a[axis]) axis=2;
+			if (a[axis]>.98) row=rows[6*row+axis*2+uint(normal[axis]>0)];
+		}
+		table=reinterpret_cast<device const GiLightBin *>(rows+6*side*side*side);
+	}
+	return table+row*sampler.counts.y;
 }
 // A light must have the same discrete probability when reached by a BSDF ray as
 // when chosen by next-event estimation from the previous vertex.
-static float giEmitterProbability(float3 p,GiLight l,thread const GiLightSampler &sampler) {
+static float giEmitterProbability(float3 p,float3 receiverNormal,GiLight l,thread const GiLightSampler &sampler) {
 	if (!sampler.counts.y) return l.areaDistribution.y;
-	return giReceiverBins(p,sampler)[uint(l.areaDistribution.w)].probability*l.areaDistribution.z;
+	return giReceiverBins(p,receiverNormal,sampler)[uint(l.areaDistribution.w)].probability*l.areaDistribution.z;
 }
 struct GiPixelParams {
 	float4x4 invViewProj, prevViewProj, view, projection;
@@ -334,7 +346,7 @@ static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGr
 	return giAuthoredPower(cells[uint(light.distribution.z)],position-floor(light.position.xyz),normal,sampler);
 }
 // A binary search by cell index avoids a per-hit loop over all emitters.
-static float3 giHitEmission(uint cell, float3 origin, float3 direction, float distance, float3 normal, float bsdfPdf,
+static float3 giHitEmission(uint cell, float3 origin, float3 receiverNormal, float3 direction, float distance, float3 normal, float bsdfPdf,
                             thread const GiLightSampler &sampler, GiGrid cells) {
 	device const GiLight *lights=sampler.lights;
 	uint count=sampler.counts.x;
@@ -350,7 +362,7 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 		return 0;
 	GiLight l = lights[lo];
 	float3 hit = origin + distance*direction;
-	float pdf = giAreaPdf(l, origin, direction, distance, normal,giEmitterProbability(origin,l,sampler));
+	float pdf = giAreaPdf(l, origin, direction, distance, normal,giEmitterProbability(origin,receiverNormal,l,sampler));
 	if (pdf <= 0)
 		return 0;
 	uint axis = abs(normal.x)>.5 ? 0 : abs(normal.y)>.5 ? 1 : 2;
@@ -387,7 +399,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	GiLight l;
 	float selection;
 	if (sampler.counts.y) {
-		device const GiLightBin *bins=giReceiverBins(p,sampler);
+		device const GiLightBin *bins=giReceiverBins(p,n,sampler);
 		uint hi=sampler.counts.y-1;
 		while(lo<hi){uint mid=(lo+hi)/2;if(bins[mid].cdf<u)lo=mid+1;else hi=mid;}
 		GiLightBin bin=bins[lo];
@@ -934,7 +946,7 @@ static float3 giSolarPatch(float3 receiver, float3 receiverNormal, GiPortalGuide
 	return albedo*p.sun.rgb*transmission*(exterior*dot(normal,sun)*cosine*weight/(GI_PI*pdf));
 }
 template <typename Exterior>
-static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration scene, device const ushort *faces,
+static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direction, GiAcceleration scene, device const ushort *faces,
                               GiGrid cells, thread const GiLightSampler &sampler, constant GiPixelParams &p,
                               device const GiGeometry *geometry, float bsdfPdf, thread uint &rng,
                               constant GiAbsorbers &absorbers,
@@ -974,6 +986,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
 				result += throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
 				          * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
+			receiverNormal = normal;
 			direction = giCosine(normal,rng);
 			// At an exterior vertex continuation is the sole estimator for a near emitter.
 			bsdfPdf = -1;
@@ -999,7 +1012,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				else break;
 			}
 			if (p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0))
-				result += throughput * giHitEmission(cellIndex, origin, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
+				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels, GI_HAS_CONDUCTORS ? &conductor : nullptr);
@@ -1045,6 +1058,7 @@ static float3 giPixelIncoming(float3 origin, float3 direction, GiAcceleration sc
 				break;
 			throughput /= survive;
 		}
+		receiverNormal = normal;
 		float u = giRandom(rng), v = giRandom(rng);
 		float3 weight = giSampleScatter(origin, normal, aperture, scatter, float2(u, v), rng, direction, bsdfPdf);
 		throughput *= weight;
@@ -1186,10 +1200,10 @@ kernel void gi_pixel_trace(
 			if (weight > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
-					light += weight * giPixelIncoming(origin,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                                  rng,absorbers,alpha,details,texels,outer,sunWindow);
 				} else {
-					light += weight * giPixelIncoming(origin,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow);
 				}
 			}
