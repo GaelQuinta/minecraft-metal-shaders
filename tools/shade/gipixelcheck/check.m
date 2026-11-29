@@ -347,6 +347,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "environment.h"
 #include "window.h"
 #include "bounce.h"
+#include "emissivesampling.h"
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -676,6 +677,7 @@ int main(int argc, char **argv) {
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
 		fluidFaces(g, cells, &gp);
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
+		sparseEmitterTest(s, g, &enc, scene, depth, p, cells, &gp, z);
 		skylightBoundary(s, g, &enc, scene, depth, p, cells, &gp);
 		directionalSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);

@@ -11,7 +11,8 @@ import org.lwjgl.system.MemoryUtil;
 /** Append-only material IDs keep cached sections and in-flight snapshots valid across reloads. */
 final class ShadeGiTextures {
 	static final int LIMIT = 16384, PIXELS = 4194304, STRIDE = 64;
-	private record Texture(int offset, int width, int height, int mask, float[] emission) {}
+	static final int FACE_METADATA_WORDS = 2;
+	private record Texture(int offset, int width, int height, int mask, int distribution, float[] emission) {}
 	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
 	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
 	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
@@ -119,6 +120,12 @@ final class ShadeGiTextures {
 		for (int dim = 0; dim < 2; dim++)
 			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
 		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? mean[k] : 0);
+		if (t.distribution != 0 && coversWholeSprite(mapping, q.direction().getAxis().ordinal()) && used+FACE_METADATA_WORDS <= PIXELS) {
+			// Optional per-face metadata. Each uint offset is 1-based, zero indicates absence.
+			materials.putFloat(off + 44, used+1);
+			pixels.putInt(4*used++, t.distribution);
+			pixels.putInt(4*used++, 0); // conductor map
+		}
 		materials.putInt(off + 48, t.offset).putInt(off + 52, t.width).putInt(off + 56, t.height).putInt(off + 60, t.mask);
 		int id = (count++) + 2;
 		mappings.put(key, id);
@@ -136,7 +143,7 @@ final class ShadeGiTextures {
 		int srcW = contents.width(), srcH = contents.height(), w = Math.min(64, srcW), h = Math.min(64, srcH);
 		if (used + w * h > PIXELS) {
 			limit();
-			return new Texture(0, 0, 0, 0, null);
+			return new Texture(0, 0, 0, 0, 0, null);
 		}
 		if (pixels == null)
 			pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
@@ -144,11 +151,11 @@ final class ShadeGiTextures {
 		for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
 		byte[] mask = ShadePbr.emissionMask(contents.name());
-		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, null);
+		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, null);
 		int words = (mask.length + 3)/4;
 		if (used + words > PIXELS) {
 			limit();
-			return new Texture(start, w, h, 0, null);
+			return new Texture(start, w, h, 0, 0, null);
 		}
 		int firstWord = used;
 		for (int first = 0; first < mask.length; first += 4) {
@@ -156,22 +163,71 @@ final class ShadeGiTextures {
 			for (int b = 0; b < Math.min(4, mask.length-first); b++) word |= (mask[first+b] & 255) << (8*b);
 			pixels.putInt(4*used++, word);
 		}
-        return new Texture(start, w, h, firstWord+1, meanEmission(sprite));
-    }
-    static float[] meanEmission(TextureAtlasSprite sprite) {
-        var contents = sprite.contents();
-        byte[] mask = ShadePbr.emissionMask(contents.name());
-        if (mask == null) return null;
-        int srcW=contents.width(), srcH=contents.height(), w=Math.min(64,srcW), h=Math.min(64,srcH);
-        if (mask.length != w*h) return null;
-        var image = ((GiSpriteAccess) contents).mcopt$giSourceImage();
-        float[] emission = new float[3];
-        for (int y=0; y<h; y++) for (int x=0; x<w; x++) {
-            int color = image.getPixel((2*x+1)*srcW/(2*w),(2*y+1)*srcH/(2*h));
-            float intensity = (mask[x+y*w]&255) / (255f * mask.length);
-            for (int c=0; c<3; c++) emission[c] += intensity * ShadeGiMaterials.linear(color >> (16-c*8) & 255);
-        }
-        return emission;
-    }
+		return new Texture(start, w, h, firstWord+1, emissionDistribution(start, w, h, mask), meanEmission(sprite));
+	}
+	static float[] meanEmission(TextureAtlasSprite sprite) {
+		var contents = sprite.contents();
+		byte[] mask = ShadePbr.emissionMask(contents.name());
+		if (mask == null) return null;
+		int srcW=contents.width(), srcH=contents.height(), w=Math.min(64,srcW), h=Math.min(64,srcH);
+		if (mask.length != w*h) return null;
+		var image = ((GiSpriteAccess) contents).mcopt$giSourceImage();
+		float[] emission = new float[3];
+		for (int y=0; y<h; y++) for (int x=0; x<w; x++) {
+			int color = image.getPixel((2*x+1)*srcW/(2*w),(2*y+1)*srcH/(2*h));
+			float intensity = (mask[x+y*w]&255) / (255f * mask.length);
+			for (int c=0; c<3; c++) emission[c] += intensity * ShadeGiMaterials.linear(color >> (16-c*8) & 255);
+		}
+		return emission;
+	}
+	// A full, possibly rotated/flipped square has an orthonormal UV transform and
+	// maps its center to (.5,.5). Cropped or tiled faces keep uniform area sampling.
+	private static boolean coversWholeSprite(float[][] mapping, int axis) {
+		int a = (axis+1)%3, b = (axis+2)%3;
+		for (float[] row : mapping) {
+			float x = Math.abs(row[a]), y = Math.abs(row[b]);
+			if (Math.abs(x+y-1) > .0001f || Math.min(x,y) > .0001f ||
+				Math.abs(.5f*(row[a]+row[b])+row[3]-.5f) > .0001f) return false;
+		}
+		return Math.abs(mapping[0][a]*mapping[1][b]-mapping[0][b]*mapping[1][a]) > .9999f;
+	}
+
+	// Integrate the linear RGB magnitude over each eighth of the texture in both
+	// axes, including partial texels for unusual image sizes. One table serves all
+	// rotated/mirrored faces using the same sprite.
+	private static int emissionDistribution(int base, int w, int h, byte[] mask) {
+		final int tiles = 8, count = tiles*tiles;
+		if (used + count > PIXELS) return 0;
+		double[] mass = new double[count];
+		double total = 0, largest = 0;
+		for (int ty=0; ty<tiles; ty++) for (int tx=0; tx<tiles; tx++) {
+			double x0 = tx*w/(double)tiles, x1 = (tx+1)*w/(double)tiles;
+			double y0 = ty*h/(double)tiles, y1 = (ty+1)*h/(double)tiles;
+			double value = 0;
+			for (int y=(int)y0; y<Math.ceil(y1); y++) {
+				double dy = Math.min(y1,y+1)-Math.max(y0,y);
+				for (int x=(int)x0; x<Math.ceil(x1); x++) {
+					int i = x+y*w, color = pixels.getInt(4*(base+i));
+					float r = ShadeGiMaterials.linear((color>>16)&255), g = ShadeGiMaterials.linear((color>>8)&255);
+					float b = ShadeGiMaterials.linear(color&255);
+					double dx = Math.min(x1,x+1)-Math.max(x0,x);
+					value += dx*dy*(mask[i]&255)*Math.sqrt(r*r+g*g+b*b);
+				}
+			}
+			mass[tx+tiles*ty] = value;
+			total += value;
+			largest = Math.max(largest,value);
+		}
+		if (largest*count < total*1.25 || total <= 0) return 0;
+		int offset = used;
+		double cumulative = 0;
+		for (int i=0; i<count; i++) {
+			// Retain uniform support even with dark tints or a new material mapping.
+			cumulative += (63.0/64)*mass[i]/total + 1.0/(64*count);
+			pixels.putFloat(4*used++, i+1==count ? 1 : (float)cumulative);
+		}
+		return offset+1;
+	}
+
 	private ShadeGiTextures() {}
 }

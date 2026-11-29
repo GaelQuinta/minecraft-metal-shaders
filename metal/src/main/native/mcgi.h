@@ -40,6 +40,8 @@ typedef struct {
 	simd_float4 origin;
 } GiGeometry;
 // Affine block-local UVs, untinted linear average, packed ARGB texture range.
+// mean.w optionally indexes a two-word header in texels: emissive face CDF and
+// conductor material map. All offsets use 1+index; zero means absent.
 typedef struct {
 	simd_float4 u, v, mean;
 	simd_uint4 texture;

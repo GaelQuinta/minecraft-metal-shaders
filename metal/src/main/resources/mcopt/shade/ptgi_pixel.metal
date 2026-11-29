@@ -215,6 +215,33 @@ static float3 giFaceNormal(uint face) {
 	n[face / 2] = (face & 1u) ? 1.0 : -1.0;
 	return n;
 }
+// Packed tables store the cumulative probability of an 8x8 partition in sprite
+// space. Per-face metadata supplies the CDF only for full, isometric sprite mappings.
+static uint giFaceDistribution(GiLight l, uint face, GiGrid cells, thread const GiLightSampler &sampler,
+                               thread GiDetail &m) {
+	if (!(uint(l.power.w) & 65536u)) return 0;
+	float id = cells[uint(l.distribution.z)].faces[face].w;
+	if (id < 2) return 0;
+	m = sampler.details[uint(id)-2];
+	uint header = uint(m.mean.w);
+	return header ? sampler.texels[header-1] : 0;
+}
+static float giTileDensity(uint id, device const float *cdf) {
+	return 64.0*(cdf[id]-(id>0 ? cdf[id-1] : 0.0));
+}
+static float2 giEmitterPoint(float2 random, uint axis, GiDetail m, device const float *cdf, thread float &density) {
+	uint low = 0, high = 63;
+	while (low < high) {
+		uint mid = (low+high)/2;
+		if (cdf[mid] <= random.x) low = mid+1; else high = mid;
+	}
+	float before = low ? cdf[low-1] : 0;
+	density = 64.0*(cdf[low]-before);
+	float2 jitter = float2(min((random.x-before)*64.0/density,0.99999994),random.y);
+	float2 uv = (float2(low & 7u, low >> 3u)+jitter)/8.0-.5;
+	uint a = (axis+1)%3, b = (axis+2)%3;
+	return float2(dot(uv,float2(m.u[a],m.v[a])),dot(uv,float2(m.u[b],m.v[b])));
+}
 // Conditional face selection skips back-facing/covered faces. The same PDF is used
 // when a cosine-sampled path hits an emitter, including on its terminal segment.
 static float giAreaPdf(GiLight l, float3 p, float3 direction, float distance, float3 normal,float selection) {
@@ -261,10 +288,19 @@ static float3 giHitEmission(uint cell, float3 origin, float3 direction, float di
 	if (lo >= count || uint(lights[lo].distribution.z) != cell || lights[lo].distribution.w == 0)
 		return 0;
 	GiLight l = lights[lo];
+	float3 hit = origin + distance*direction;
 	float pdf = giAreaPdf(l, origin, direction, distance, normal,giEmitterProbability(origin,l,sampler));
 	if (pdf <= 0)
 		return 0;
-	float3 power = giEmitterPower(l, origin + distance*direction, normal, cells, sampler);
+	uint axis = abs(normal.x)>.5 ? 0 : abs(normal.y)>.5 ? 1 : 2;
+	GiDetail m;
+	uint table = giFaceDistribution(l,axis*2+uint(normal[axis]>0),cells,sampler,m);
+	if (table) {
+		float4 local = float4(hit-floor(l.position.xyz),1);
+		uint2 tile = min(uint2(saturate(float2(dot(m.u,local),dot(m.v,local)))*8.0),uint2(7));
+		pdf *= giTileDensity(tile.x+tile.y*8u,reinterpret_cast<device const float *>(sampler.texels)+table-1);
+	}
+	float3 power = giEmitterPower(l, hit, normal, cells, sampler);
 #if defined(GI_AREA_NEE_ONLY)
 	return 0; // Independent test estimator: direct-light samples carry all emission.
 #elif defined(GI_AREA_BSDF_ONLY)
@@ -308,7 +344,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 	}
 	float3 pos = l.position.xyz, normal = 0;
 	uint visible = 0;
-	float faceArea = 1;
+	float faceArea = 1, pointDensity = 1;
 	bool surface = area && l.distribution.w > 0;
 	if (surface) {
 #ifdef GI_AREA_BSDF_ONLY
@@ -337,8 +373,12 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 			extent.y = faceArea;
 		}
 		uint u = (axis + 1) % 3, v = (axis + 2) % 3;
-		pos[u] += (giRandom(rng) - .5) * extent[u];
-		pos[v] += (giRandom(rng) - .5) * extent[v];
+		float rx = giRandom(rng), ry = giRandom(rng);
+		float2 point = float2(rx,ry)-.5;
+		GiDetail m;
+		uint table = giFaceDistribution(l,face,cells,sampler,m);
+		if (table) point = giEmitterPoint(float2(rx,ry),axis,m,reinterpret_cast<device const float *>(sampler.texels)+table-1,pointDensity);
+		pos[u] += point.x * extent[u]; pos[v] += point.y * extent[v];
 	} else if (l.position.w > 0) {
 		float3 d = p - pos;
 		uint axis = abs(d.x) > abs(d.y) ? 0 : 1;
@@ -358,7 +398,7 @@ static float3 giLocalLight(float3 p, float3 n, GiAcceleration scene, thread cons
 		float cosLight = dot(normal, -direction);
 		if (cosLight <= 0)
 			return 0;
-		pdf = selection * d2 / (float(popcount(visible)) * faceArea * cosLight);
+		pdf = selection * pointDensity * d2 / (float(popcount(visible)) * faceArea * cosLight);
 #ifndef GI_AREA_NEE_ONLY
 		weight = giMis(pdf, giContinuationPdf(p, n, direction, guide));
 #endif
