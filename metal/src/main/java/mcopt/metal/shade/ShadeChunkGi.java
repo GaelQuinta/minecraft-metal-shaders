@@ -63,6 +63,7 @@ final class ShadeChunkGi {
 		static final MethodHandle NEW = fn("mc_gi_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			POLL = fn("mc_gi_poll_publish", JAVA_INT, JAVA_LONG, JAVA_INT),
 			DETAIL = fn("mc_gi_details", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
+			MODELS = fn("mc_gi_model_registry", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			PUT = fn("mc_gi_chunk_put_models", JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
 			SUBMIT = fn("mc_gi_chunks_submit", JAVA_INT, JAVA_LONG, JAVA_LONG),
 			FREE = action("mc_gi_free", JAVA_LONG),
@@ -70,7 +71,7 @@ final class ShadeChunkGi {
 			STATS = action("mc_gi_chunks_stats", JAVA_LONG, JAVA_LONG);
 	}
 
-	private static int uploadedDetails = -1, uploadedPixels = -1;
+	private static int uploadedDetails = -1, uploadedPixels = -1, uploadedModels = -1;
 
 	static synchronized void blockChanged(int x, int y, int z) {
 		sections.refresh(x>>4, y>>4, z>>4, true);
@@ -92,7 +93,7 @@ final class ShadeChunkGi {
 		scanning = null;
 		palette = null;
 		nextPublish = nextLog = nextChunkCheck = 0;
-		uploadedDetails = uploadedPixels = -1;
+		uploadedDetails = uploadedPixels = uploadedModels = -1;
 		side = 0;
 		scanMs = frameTotalMs = framePeakMs = 0;
 		frameCount = 0;
@@ -274,6 +275,11 @@ final class ShadeChunkGi {
 			ByteBuffer params = stack.calloc(80).order(ByteOrder.LITTLE_ENDIAN);
 			params.putInt(48, desiredSide).putInt(64, jobX).putInt(68, jobY).putInt(72, jobZ);
 			long t = System.nanoTime();
+			int models = ShadeGiArchitecture.count();
+			if (uploadedModels != models) {
+				int copied = (int) Native.MODELS.invokeExact(state, ShadeGiArchitecture.address(), models);
+				if (copied != 0) uploadedModels = models;
+			}
 			int ok = (int) Native.SUBMIT.invokeExact(state, MemoryUtil.memAddress(params));
 			submitMs = (System.nanoTime()-t)/1e6;
 			if (ok == 0) throw new IllegalStateException("Could not submit GI scene");

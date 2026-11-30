@@ -28,7 +28,9 @@ enum {
 	GI_RAY_MIRROR_POINTS = 1u << 8,
 	GI_RAY_REUSE = 1u << 9,
 	GI_RAY_LIGHT_PATHS = 1u << 10,
-	GI_RAY_SECONDARY = 1u << 11
+	GI_RAY_SECONDARY = 1u << 11,
+	GI_RAY_SINGLE_PATH = 1u << 13,
+	GI_RAY_PREPARED_RECEIVER = 1u << 14
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
@@ -40,7 +42,13 @@ typedef struct GiRayVariant {
 typedef struct {
 	id<MTLFunction> temporalFunction, spatialFunction;
 	id<MTLComputePipelineState> temporal, spatial;
-	id<MTLTexture> color[2], moments[2], surface[2], scratch;
+	id<MTLTexture> color[2], moments[2], surface[2], scratch, alternate;
+	simd_float4x4 alternateView;
+	simd_float4 alternateGrid;
+	simd_float2 alternateFov;
+	uint32_t alternateFrame;
+	uint64_t alternateScene;
+	bool alternateActive, alternateTried;
 	bool attempted;
 	int read;
 } GiComputeFilter;
@@ -72,7 +80,7 @@ typedef struct {
 	id<MTLTexture> environment;
 	bool environmentReady, connectedLast;
 	NSMutableDictionary *composites;
-	id<MTLComputePipelineState> prepareCompose;
+	id<MTLComputePipelineState> prepareCompose, prepareReceiver;
 	id<MTLTexture> composeTaps;
 	bool composeTapsTried;
 	id<MTLTexture> material, rasterDepth, replaced, waterLight;
@@ -95,12 +103,63 @@ typedef struct {
 	int editFrames;
 	GiChanges earlierEdits[3]; // minimum.w stores the remaining soft-reactive frames.
 	simd_float2 previousComputeJitter;
+	uint32_t separatedHand;
+	unsigned sustainedGuideExcess, sustainedGuideGrowth;
 } GiPixel;
 #import "mcgipixelmeadow.h"
 // Published after opaque lighting and valid for this world frame. The command buffer
 // retains its resources; GiPixel owns the texture while the water encoder borrows it.
 static id<MTLTexture> currentWaterLight;
+// The scene can republish or be destroyed between the GI and TAA command buffers.
+// Hold the exact snapshot through TAA's binding, even across an intervening submit.
+static GiPixel *taaGuideOwner;
+static id<MTLTexture> taaWorldDepth;
+_Static_assert(sizeof(GiCell) == 9 * sizeof(simd_float4) && offsetof(GiCell, sky) == sizeof(simd_float4), "TAA scene cell ABI");
+static id<MTLBuffer> taaCells, taaModels;
+static simd_float4 taaGrid;
+static void giClearTaaGuides(void) {
+	taaGuideOwner = NULL;
+	[taaWorldDepth release];
+	[taaCells release];
+	[taaModels release];
+	taaWorldDepth = nil;
+	taaCells = nil;
+	taaModels = nil;
+}
+static void giDropTaaOwner(GiPixel *s) {
+	// The pipeline worker may destroy an unpublished state. Only the render thread allocates raster targets.
+	if (s->allocW > 0 && taaGuideOwner == s) giClearTaaGuides();
+}
+static void giPublishTaaGuides(GiPixel *s, id<MTLTexture> depth, id<MTLBuffer> cells, id<MTLBuffer> models, simd_float4 grid) {
+	// Retain the incoming resources first; consecutive passes may use the same snapshot.
+	[depth retain];
+	[cells retain];
+	[models retain];
+	giClearTaaGuides();
+	taaGuideOwner = s;
+	taaWorldDepth = depth;
+	taaCells = cells;
+	taaModels = models;
+	taaGrid = grid;
+}
+bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid) {
+	if (!taaGuideOwner || !taaCells || !taaModels) return false;
+	*cells = taaCells;
+	*rectangles = taaModels;
+	*grid = taaGrid;
+	return true;
+}
 void mc_gipixel_clear_water_light(void) { currentWaterLight = nil; }
+void mc_gipixel_clear_frame_guides(void) {
+	currentWaterLight = nil;
+	giClearTaaGuides();
+}
+bool mc_gipixel_taa_guides(id<MTLTexture> depth, id<MTLTexture> *material, id<MTLTexture> *rasterDepth) {
+	if (!taaGuideOwner || depth != taaWorldDepth) return false;
+	*material = taaGuideOwner->material;
+	*rasterDepth = taaGuideOwner->rasterDepth;
+	return *material && *rasterDepth;
+}
 id<MTLTexture> mc_gipixel_water_light(void) { return currentWaterLight; }
 extern id<MTLBuffer> mc_shade_gpu_buffer(void);
 extern id<MTLBuffer> mc_dl_frame_buffer(void);
@@ -163,6 +222,7 @@ static bool giMirrorHistory(GiPixel *s, uint32_t divisor) {
 	return true;
 }
 static void giPixelReleaseImages(GiPixel *s) {
+	giDropTaaOwner(s);
 	giMirrorReleaseHistory(s);
 	giFilterReleaseImages(&s->filter);
 	[s->composeTaps release];
@@ -253,8 +313,8 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 }
 // Optional flags specialize only kernels which actually use them. A failed variant is
 // cached and the caller can retain a simpler working path. Compilation is render-thread only.
-static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~GI_RAY_SECONDARY;
+static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_SECONDARY | GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER);
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
 	for (GiRayVariant *v = s->variants; v; v = v->next)
@@ -267,7 +327,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	v->ray.flags = flags;
 	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10, 11};
+	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10, 11, 13, 14};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -283,6 +343,13 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 		return NULL;
 	}
 	return &v->ray;
+}
+static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+	GiRayPipeline *ray = giRayCompileVariant(s, kernel, flags);
+	uint32_t fast = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
+	if (!ray && kernel == GI_DIFFUSE_KERNEL && (flags & fast))
+		ray = giRayCompileVariant(s, kernel, flags & ~fast);
+	return ray;
 }
 int mc_gipixel_mirrors(GiPixel *s) {
 	return s && giRayVariant(s, GI_MIRROR_KERNEL, 0) != NULL;
@@ -327,6 +394,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->waterLight release];
 	[s->composites release];
 	[s->prepareCompose release];
+	[s->prepareReceiver release];
 	[s->device release];
 	free(s);
 }
@@ -353,6 +421,8 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->filter.spatialFunction = [lib newFunctionWithName:@"gi_filter_spatial"];
         s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
+		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
+		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
 		id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
 		if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:&e];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -519,10 +589,28 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 		// to the upstream viewport. Normalize the active viewport to that grid in the trace pass.
 		// Large DRS moves, user-selected resolutions, window resizes and GI scale changes reallocate.
 		bool sameAllocation = s->allocW == aw && s->allocH == ah && s->scaleNumerator == numerator && s->scaleDenominator == denominator;
-		if ((allocationFlags & 1) && sameAllocation && s->w > 0 && s->h > 0 && abs(w - s->w) * 6 <= s->w &&
-		    abs(h - s->h) * 6 <= s->h) {
+		// When the compute grid stays materially over budget, let DRS reduce the ray count.
+		// Brief dips keep their history; regrowth keeps the usual hysteresis to avoid oscillation.
+		bool dynamicGrid = (allocationFlags & 1) && sameAllocation && s->w > 0 && s->h > 0;
+		bool smallChange = dynamicGrid && abs(w - s->w) * 6 <= s->w && abs(h - s->h) * 6 <= s->h;
+		bool overBudget = smallChange && (allocationFlags & 2) && w <= s->w && h <= s->h &&
+		                  (int64_t)w*h*8 < (int64_t)s->w*s->h*7;
+		// A brief recovery in the world pass must not immediately grow the freshly
+		// reduced ray grid and discard its history again. Wait for two seconds at 60 FPS.
+		bool growing = dynamicGrid && (allocationFlags & 2) && !smallChange && w >= s->w && h >= s->h;
+		s->sustainedGuideExcess = overBudget ? s->sustainedGuideExcess + 1 : 0;
+		s->sustainedGuideGrowth = growing ? s->sustainedGuideGrowth + 1 : 0;
+		if ((smallChange && s->sustainedGuideExcess < 12) || (growing && s->sustainedGuideGrowth < 120)) {
 			w = s->w;
 			h = s->h;
+		} else {
+			if (growing) {
+				// DRS measured the available headroom with the smaller grid. Grow by
+				// one sixteenth per axis so a single step cannot consume that budget.
+				w = MIN(w, s->w + MAX(1, s->w / 16));
+				h = MIN(h, s->h + MAX(1, s->h / 16));
+			}
+			s->sustainedGuideExcess = s->sustainedGuideGrowth = 0;
 		}
 		s->scaleNumerator = numerator;
 		s->scaleDenominator = denominator;
@@ -530,6 +618,7 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 		s->renderW = rw;
 		s->renderH = rh;
 		if (s->allocW != aw || s->allocH != ah || !s->material || !s->rasterDepth || !s->replaced) {
+			giDropTaaOwner(s);
 			[s->material release];
 			[s->rasterDepth release];
 			[s->replaced release];
@@ -769,6 +858,11 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	uint32_t flags = actors->scene ? GI_RAY_ACTORS : 0;
+	// A fixed one-path budget removes the sample loop without changing its sequence.
+	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
+	if ((p->control.x & 0x30fu) == 1u) flags |= GI_RAY_SINGLE_PATH;
+	if (s->prepareReceiver && p->settings.z > 1.5f && simd_all(p->screen.xy > 1.9f * p->screen.zw) &&
+	    simd_all(p->screen.xy <= 4.f * p->screen.zw)) flags |= GI_RAY_PREPARED_RECEIVER;
 	bool lightPaths=((p->control.x>>16u)&15u) && p->settings.w>.5f && g->lightCount && (!g->areaLightCount || p->settings.w>1.5f);
 	if (lightPaths) flags |= GI_RAY_LIGHT_PATHS;
 
@@ -830,6 +924,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags | (guide ? GI_RAY_APERTURES : 0));
 		if (!diffuse && guide) diffuse=giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
 	}
+	// Keep the same Metal pipeline as the hand appears or disappears. A valid
+	// output binding is available even when this dispatch does not write it.
+	s->separatedHand = traceParams.moving.w > 1.5f && traceParams.settings.z > 1.5f && traceParams.settings.y != 3 && giFilterBuild(s);
+	if (!s->separatedHand && traceParams.moving.w > 1.5f) traceParams.moving.w = 1;
 	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;
@@ -859,11 +957,21 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	uint32_t tileShift = giLightTileShift(g->params.info[0]);
 	simd_uint4 lightCounts = {g->lightCount, (p->settings.w > 1.5 || !g->areaLightCount) ? g->binCount : 0,
 	                          g->params.info[0] >> tileShift, tileShift | (g->directionalBins ? 256u : 0u) | (p->settings.w>2.5 ? 512u : 0u) |
-	                          (p->settings.w>2.5 && g->localPoints ? 1024u : 0u) | (g->nearPoints ? 2048u : 0u)};
+	                          (p->settings.w>2.5 && g->localPoints ? 1024u : 0u) | (g->nearPoints && g->areaLightCount < g->lightCount ? 2048u : 0u) |
+	                          (p->settings.w>2.5 && g->solePointPanel ? 4096u : 0u) |
+	                          (g->nearPoints && g->areaLightCount && g->lightCount > 1 ? 8192u : 0u)};
 	[c setBytes:&lightCounts length:sizeof(lightCounts) atIndex:6];
+	simd_float2 rasterJitter = !s->reset && !p->control.w && s->denoisedLast == 3
+	    ? giFilterJitterMotion(s, p) : (simd_float2){1e6f,1e6f};
+	[c setBytes:&rasterJitter length:sizeof(rasterJitter) atIndex:29];
 	[c setBuffer:g->lightBins ?: g->lights offset:0 atIndex:12];
 	[c setBuffer:g->lightReferences ?: g->lights offset:0 atIndex:13];
 	[c setBuffer:g->nearPoints ?: g->lights offset:0 atIndex:28];
+	if (g->modelRects) [c setBuffer:g->modelRects offset:0 atIndex:30];
+	else {
+		simd_uint4 empty = {};
+		[c setBytes:&empty length:sizeof(empty) atIndex:30];
+	}
 	[c setBytes:&changes length:sizeof(changes) atIndex:7];
 	[c setBuffer:moving ?: gpu offset:0 atIndex:19];
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
@@ -932,9 +1040,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		}
 	}
 	[c setBuffer:s->lightVertices ?: g->cells offset:0 atIndex:25];
-	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  nil,
+	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->separatedHand ? s->filter.scratch : s->output,
 	                        nil, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
+	if (diffuse->flags & GI_RAY_PREPARED_RECEIVER) {
+		[c setComputePipelineState:s->prepareReceiver];
+		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[c memoryBarrierWithScope:MTLBarrierScopeTextures];
+		[c setComputePipelineState:diffuse->pipeline];
+		[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
+	}
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
 		bool requested = p->lightDir.w > 1.5f && p->settings.z > .5f && p->settings.y != 3;
@@ -1038,6 +1153,8 @@ static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
     GiPixelParams skyParams = *p;
     skyParams.environment.w = s->environmentReady;
     [c setBytes:&skyParams length:sizeof(skyParams) atIndex:3];
+    simd_float2 rasterJitter = giFilterJitterMotion(s, p);
+    [c setBytes:&rasterJitter length:sizeof(rasterJitter) atIndex:29];
     [c setTexture:s->environment ?: s->material atIndex:22];
     id<MTLTexture> tex[]={s->material,s->rasterDepth,depth,s->raw,s->diffuse,s->normal,nil,nil,s->motion,nil,s->mask,nil,s->reactive};
     [c setTextures:tex withRange:NSMakeRange(0,13)];
@@ -1048,7 +1165,7 @@ static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
     }
 }
 
-static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p) {
+static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, const GiScene *scene) {
 	id<MTLTexture> result = s->raw;
 	int method = p->settings.z > .5 && p->settings.y != 3 ? (s->denoiser && p->settings.z < 1.5 ? 2 : 3) : 1;
 	s->lastReset = s->reset || p->control.w != 0 || s->denoisedLast != method || giPixelLightingChanged(s, p);
@@ -1087,7 +1204,7 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 		}
 	}
 #endif
-	if (method == 3 && giFilterEncode(s, cb, p, s->lastReset)) result = s->output;
+	if (method == 3 && giFilterEncode(s, cb, p, s->lastReset, scene)) result = s->output;
 	s->denoisedLast = result == s->raw ? 1 : method;
 	s->reset = 0;
 	s->previousSun = p->sun;
@@ -1165,6 +1282,12 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
+	if (near->modelRects) {
+		[r setFragmentBuffer:near->modelRects offset:0 atIndex:5];
+	} else {
+		simd_uint4 empty = {};
+		[r setFragmentBytes:&empty length:sizeof(empty) atIndex:5];
+	}
     const GiFarScene *far=mc_fargi_scene(s->far);
     GiFarParams params=giPixelFarParams(s,p,near);
     [r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
@@ -1234,9 +1357,11 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		if (!traced)
 			return 0;
 		giPixelFarTrace(s, enc, cb, p, g, depth);
-		id<MTLTexture> result = giPixelDenoise(s, cb, p);
+		id<MTLTexture> result = giPixelDenoise(s, cb, p, g);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		currentWaterLight = wet ? s->waterLight : nil;
+		if (p->settings.y == 0) giPublishTaaGuides(s, depth, g->cells, g->modelRects, p->grid);
+		else giClearTaaGuides();
 		return s->denoisedLast;
 	}
 }

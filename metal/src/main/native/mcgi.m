@@ -26,6 +26,7 @@ static void giSceneRelease(GiScene *s) {
 	[s->nearPoints release];
 	[s->portals release];
 	[s->mirrorLights release];
+	[s->modelRects release];
 	[s->instances release];
 	[s->instanceDescriptors release];
 	[s->leaves release];
@@ -353,6 +354,7 @@ void mc_gi_free(GiState *s) {
 	giSceneRelease(&s->current);
 	giSceneRelease(&s->pending);
 	[s->job release];
+	[s->modelRects release];
 	[s->details release];
 	[s->texels release];
 	[s->conductorMaterials release];
@@ -499,6 +501,23 @@ typedef struct {
 	uint16_t minimum[3], maximum[3], flags, material;
 } GiModelFace;
 _Static_assert(sizeof(GiModelFace) == 16, "GI baked face ABI");
+// Only callers with one scene-wide model index space opt into face continuity.
+// The async build and previously published scenes retain their immutable copy.
+int mc_gi_model_registry(GiState *s, const GiModelFace *faces, int count) {
+	if (!s || count < 0 || count > 65536 || (count && !faces)) return 0;
+	id<MTLBuffer> table = nil;
+	if (count) {
+		NSUInteger bytes = (NSUInteger)count * sizeof(*faces);
+		table = [s->ctx->device newBufferWithLength:16 + bytes options:MTLResourceStorageModeShared];
+		if (!table) return 0;
+		uint32_t *header = table.contents;
+		header[0] = (uint32_t)count;
+		memcpy(header + 4, faces, bytes);
+	}
+	[s->modelRects release];
+	s->modelRects = table;
+	return 1;
+}
 static uint16_t giWindNormal(simd_float3 n) {
 	n /= fabsf(n.x) + fabsf(n.y) + fabsf(n.z);
 	simd_float2 o = n.xy;
@@ -994,6 +1013,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		next.leaves = [leaves copy];
 		next.windSources = [wind copy];
 		next.details = [s->details retain];
+		next.modelRects = [s->modelRects retain];
 		if (!s->conductorMaterialsReady) {
 			s->conductorMaterials = [giConductorMaterials(s->details, s->texels) retain];
 			s->conductorMaterialsReady = true;
@@ -1110,7 +1130,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			next.mirrorLights = giMirrorLightTable(d, n, mirrorRects, next.lights.contents, next.lightCount);
 		if (!giReuseLightBins(previous,&next,grid,previousSections,&s->pendingSections)) {
 			giBuildLightBins(d,&next,grid);
-			next.nearPoints = giNearPointMap(d,next.lights.contents,next.lightCount,n);
+			next.nearPoints = giNearPointMap(d,next.lights.contents,next.lightCount,n, next.areaLightCount && next.lightCount > 1);
 		} else {
 			next.nearPoints = [previous->nearPoints retain];
 		}
@@ -1125,7 +1145,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		for (int i = 0; i < count; i++)
 			if (selected[i]->wind)
 				s->triangles -= 2 * selected[i]->wind->paired;
-		s->bytes = next.details.length + next.texels.length + next.cells.length + next.faces.length +
+		s->bytes = next.modelRects.length + next.details.length + next.texels.length + next.cells.length + next.faces.length +
 		           next.lights.length + next.lightBins.length + next.lightReferences.length + next.nearPoints.length + next.portals.length + next.mirrorLights.length +
 		           next.instances.length + next.scene.size + scratch.length;
 		for (int i = 0; i < count; i++) {
@@ -1186,6 +1206,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 	}
 	work->ctx = s->ctx;
 	work->details = [s->details retain];
+	work->modelRects = [s->modelRects retain];
 	work->texels = [s->texels retain];
 	work->conductorMaterials = [s->conductorMaterials retain];
 	work->conductorMaterialsReady = s->conductorMaterialsReady;
@@ -1249,6 +1270,7 @@ static void giChunksCollect(GiState *s) {
 	}
 	[work->conductorMaterials release];
 	[work->details release];
+	[work->modelRects release];
 	[work->texels release];
 	free(work);
 	atomic_store(&s->preparing, 0);

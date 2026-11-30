@@ -19,7 +19,8 @@ public final class ShadePixelGi {
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, preparation, lastFrame;
-	private static boolean active, resolvedThisFrame, history, mirrors, movingLights;
+	private static boolean active, resolvedThisFrame, history, mirrors;
+	private static int movingLightMode;
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static long frameTraceSize, lastTraceSize;
 	private static double prevX, prevY, prevZ;
@@ -170,8 +171,8 @@ public final class ShadePixelGi {
 			for (int i = 0; i < guides.length; i++) guides[i] = (long) Native.TARGET.invokeExact(state, i);
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
-			movingLights = ShadePathGi.traceMovingLights() && mcopt.metal.shade.light.DynLights.hasGiSources();
-			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLights ? 4 : 0) | (Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 8 : 0));
+			movingLightMode = ShadePathGi.traceMovingLights() ? mcopt.metal.shade.light.DynLights.giSourceMode() : 0;
+			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLightMode != 0 ? 4 : 0) | (Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 8 : 0));
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			ShadeEntityGeometry.begin(state);
@@ -206,7 +207,7 @@ public final class ShadePixelGi {
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | frameScale.ordinal() << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
-				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLights ? 1 << 19 : 0)
+				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLightMode != 0 ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
@@ -236,9 +237,9 @@ public final class ShadePixelGi {
 				boolean clouds = look.getFloat(ShadeLook.CLOUDS0 + 12) > .5f && look.getFloat(ShadeLook.CLOUDS1) > .5f;
 				p.putFloat(1936, frame.sunDir.x).putFloat(1940, frame.sunDir.z).putFloat(1944, clouds ? 1f : 0f).putFloat(1948, 1);
 			}
-			if (movingLights) {
+			if (movingLightMode != 0) {
 				float[] color = frame.torchLight();
-				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,1);
+				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,movingLightMode);
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f).putFloat(1960, reuse ? 1f : 0f);
 			int maxSunSamples = Live.i("mcopt.shade.ptgi.windowSunSamples", 1024);

@@ -6,7 +6,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               constant GiAbsorbers &absorbers,
                               intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
-                              device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr) {
+                              device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -86,7 +86,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			}
 			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
 				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
-				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf) *
+				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			}
 			if (terminalHit) {
@@ -172,7 +172,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (!startTraining && (p.settings.w > .5 || sampler.moving)) {
 			float cameraAreaPdf=diffuseLightDonor && scatter.strength==0 ? bsdfPdf*max(-dot(normal,direction),0.0)/(hit.distance*hit.distance) : 0;
 			previousCameraAreaPdf=cameraAreaPdf;
-			result += throughput * giDirectLights(origin,normal,scene,cells,pathLights,p,aperture,rng,absorbers,alpha,nullptr,nullptr,scatter,GiSamplePixel{},cameraAreaPdf) * p.settings.x;
+			result += throughput * giDirectLights(origin, normal, scene, cells, pathLights, p, aperture, rng, absorbers, alpha,
+			                                     nullptr, nullptr, scatter, {}, cameraAreaPdf, nullptr, nullptr, bounce == 0) * p.settings.x;
 		}
 		// All strategies now share the camera prefix through this vertex.
 		// Connecting its next diffuse hit to a source and sampling a cached

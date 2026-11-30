@@ -73,11 +73,11 @@ typedef struct {
 _Static_assert(sizeof(GiAbsorbers) == 1056, "GI absorption ABI");
 typedef struct {
 	id<MTLAccelerationStructure> scene;
-	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, portals, instances, instanceDescriptors, details, texels, mirrorLights;
+	id<MTLBuffer> faces, cells, lights, lightBins, lightReferences, portals, instances, instanceDescriptors, details, texels, modelRects, mirrorLights;
 	NSArray *leaves, *windSources;
 	GiParams params;
 	uint32_t lightCount, areaLightCount, binCount, portalCount;
-	bool directionalBins, localPoints;
+	bool directionalBins, localPoints, solePointPanel;
 	id<MTLBuffer> nearPoints;
 	uint64_t serial;
 	GiChanges changes;
@@ -95,7 +95,7 @@ typedef struct GiState {
 	uint64_t serial;
 	struct GiChunk *chunks;
 	uint64_t chunkBuilds, chunkReuses;
-	id<MTLBuffer> details, texels;
+	id<MTLBuffer> details, texels, modelRects;
 	NSData *conductorMaterials;
 	bool conductorMaterialsReady;
 	uint64_t materialRevision;
@@ -118,7 +118,7 @@ typedef struct {
 	simd_float4 settings; // strength, debug, denoise requested, lights (0 off / 1 legacy points / 2 surfaces + MIS)
 	simd_uint4 movers; // count, upstream motion available, previous guide available, entity receivers enabled
 	simd_float4 moverBounds[32 * 3]; // TaaMovers ABI: lower, upper, render-position delta
-	simd_float4 moving; // current torch RGB and whether the live dynamic-light buffer has emitters
+	simd_float4 moving; // current torch RGB and live light mode (0 empty, 1 other emitters, 2 includes camera-held source)
 	simd_float4 environment; // sun axis xz, valid cloud dome, directional sky requested
 	simd_float4 conductor;	 // x: authored conductor BSDF weight
 } GiPixelParams;

@@ -38,7 +38,7 @@ static float3 giFarIncoming(float3 origin, float3 direction, primitive_accelerat
     return light;
 }
 kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], device const uint *data [[buffer(17)]],
-                         constant GiFarParams &far [[buffer(18)]], constant GiPixelParams &p [[buffer(3)]],
+                         constant GiFarParams &far [[buffer(18)]], constant GiPixelParams &p [[buffer(3)]], constant float2 &rasterJitter [[buffer(29)]],
                          texture2d<half> environment [[texture(22)]], texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
                          depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
                          texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
@@ -67,10 +67,13 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     }
     light *= filteringAlbedo / float(samples);
     float4 previous = p.prevViewProj * float4(position, 1);
-    float2 velocity = previous.w > 0 ? ((previous.xy / previous.w) * .5 + .5 - uv) * p.screen.zw : float2(0);
+    float2 prev = previous.w > 0 ? previous.xy / previous.w * .5 + .5 : float2(-1);
+    float2 velocity = (prev - uv) * p.screen.zw;
     float reactiveWeight=0;
     if (far.info.z != 0)
         reactiveWeight=far.info.z==2 ? 1 : 1-smoothstep(1.0,12.0,float((metadata>>12u)&15u));
+    if (previous.w <= 0 || ((any(prev < 0) || any(prev >= 1)) &&
+        (guide.foliage || !giStationaryViewportEdge(prev, velocity, rasterJitter, p)))) reactiveWeight = 1;
     if (p.control.w || reactiveWeight==1) velocity = p.screen.zw * 2.0;
     radiance.write(half4(half3(min(light, 60000.0)), 1), xy);
     diffuse.write(half4(half3(filteringAlbedo), 1), xy);

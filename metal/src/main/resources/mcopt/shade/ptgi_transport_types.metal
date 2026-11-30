@@ -84,7 +84,7 @@ struct GiLightSampler {
 	device const GiReuseEntry *reuse;
 	device GiReuseSample *training;
 	uint refresh;
-	device const ushort *nearPoints;
+	device const ushort *nearPoints, *nearAreas;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -159,6 +159,10 @@ static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
 }
 // Specializing empty scenes removes the proposal, weights and rectangle state from each path.
 constant bool GI_HAS_APERTURES [[function_constant(0)]];
+constant bool GI_PREPARED_RECEIVER_SWITCH [[function_constant(14)]];
+constant bool GI_PREPARED_RECEIVER = is_function_constant_defined(GI_PREPARED_RECEIVER_SWITCH) && GI_PREPARED_RECEIVER_SWITCH;
+constant bool GI_SINGLE_PATH_SWITCH [[function_constant(13)]];
+constant bool GI_SINGLE_PATH = is_function_constant_defined(GI_SINGLE_PATH_SWITCH) && GI_SINGLE_PATH_SWITCH;
 constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
 constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
 constant bool GI_REUSE_SWITCH [[function_constant(9)]];

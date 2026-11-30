@@ -244,7 +244,7 @@ static bool giDropBlockedLocalPoints(uint16_t *indices, const GiLight *lights,
 }
 // A compact rectangular set is a proposal over real point sources, including
 // the adjacent cells of a Nether portal. RGB and distance still come from the
-// sampled source. Only complete equal-power rectangles get a uniform proposal.
+// sampled source. Only complete equal-power rectangles can be integrated as a group.
 enum { GI_POINT_GROUPS = 64, GI_POINT_GROUP_TAG = 0x8000 };
 typedef struct { uint32_t lower, upperCount; uint16_t source[16]; } GiPointGroup;
 _Static_assert(sizeof(GiPointGroup)==40,"GI point group ABI");
@@ -331,8 +331,20 @@ static bool giNominatePointGroups(uint16_t *indices,const GiLight *lights,uint32
 	}
 	return active;
 }
+// With no competing stationary emitters, a filled panel needs neither a spatial
+// selection table nor an index buffer. Its sources already have voxel scan order.
+static bool giSolePointPanel(const GiScene *scene) {
+	uint32_t count = scene->lightCount;
+	if (count < 4 || count > 16 || scene->areaLightCount) return false;
+	GiPointGroup groups[GI_POINT_GROUPS];
+	return giFindPointGroups(groups, scene->lights.contents, count, scene->params.info[0]) == 1 &&
+	       (groups[0].upperCount >> 24) == count;
+}
 static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) {
-	if (scene->lightCount < 8) return;
+	if (scene->lightCount < 8) {
+		scene->solePointPanel = giSolePointPanel(scene);
+		return;
+	}
 	uint32_t shift = giLightTileShift(scene->params.info[0]), tileSize = 1u << shift;
 	uint32_t tiles = scene->params.info[0] >> shift;
 	uint32_t volume = tiles * tiles * tiles, columns = 0;
@@ -353,7 +365,10 @@ static void giBuildLightBins(id<MTLDevice> device, GiScene *scene, GiGrid grid) 
 		bin->flux+=flux;
 		bin->fluxPosition+=simd_make_double3(lights[i].position.x,lights[i].position.y,lights[i].position.z)*flux;
 	}
-	if (columns < 2) return;
+	if (columns < 2) {
+		scene->solePointPanel = giSolePointPanel(scene);
+		return;
+	}
 	uint8_t *occupancy = NULL;
 	GiReceiverPatch *patches=giReceiverPatches(grid,scene->params.info[0],shift,tiles,&occupancy);
 	uint32_t rows=volume;

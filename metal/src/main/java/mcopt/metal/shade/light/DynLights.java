@@ -157,6 +157,13 @@ public final class DynLights {
 		return state != 0 && ring[slot] != null && ring[slot].getInt(0) > 0;
 	}
 
+	/** 0 for an empty frame, 1 for other lights, 2 when the selected lights include the local player. */
+	public static int giSourceMode() {
+		if (!hasGiSources()) return 0;
+		for (int i = 0; i < lastCount; i++) if (ACTIVE.get(i).omni) return 2;
+		return 1;
+	}
+
 	/** World-space change since this source last contributed. The spare shape component
 	 * carries temporal reactivity without assigning unstable IDs to sorted GPU lights. */
 	private static float giReactivity(Src s, float red, float green, float blue) {

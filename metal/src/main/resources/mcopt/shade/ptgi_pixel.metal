@@ -16,6 +16,153 @@ static uint giEntitySignature(half4 material, float depth) {
 		| uint(as_type<ushort>(half(depth)));
 }
 static float3 giUnproject(float2 pixel, float depth, constant GiPixelParams &p);
+
+// At the two lowest ray densities any grazing opaque face may be sampled.
+// At 40% and 50%, reserve this relocation for a published partial block model.
+static bool giAdaptiveFootprint(constant GiPixelParams &p) {
+	return p.settings.z > 1.5 && all(p.screen.xy > 2.8 * p.screen.zw) && all(p.screen.xy <= 4. * p.screen.zw);
+}
+// Near terrain normally has class zero. Negative values record an exact integer
+// offset within the four-pixel footprint. Other surface classes keep their codes.
+static int2 giRasterOffset(float surfaceClass) {
+	if (surfaceClass >= 0.) return int2(0);
+	uint code = uint(-surfaceClass) - 1u;
+	return int2(code % 5u, code / 5u) - 2;
+}
+static float2 giObservedRaster(uint2 tap, float surfaceClass, constant GiPixelParams &p) {
+	return floor((float2(tap) + .5) * p.screen.xy / p.screen.zw) + float2(giRasterOffset(surfaceClass)) + .5;
+}
+static uint giOpaqueFaceBand(half encoded) {
+	uint bits = as_type<ushort>(encoded), band = bits >> 11u;
+	return (band <= 6u && (bits & 2047u)) ? band : 0u;
+}
+static uint2 giChooseGrazingRaster(uint2 center, uint2 xy, texture2d<half> material,
+                                   texture2d<float, access::read> rasterDepth, depth2d<float, access::read> depth,
+                                   constant GiPixelParams &p) {
+	if (p.settings.z <= 1.5 || any(p.screen.xy <= 1.9 * p.screen.zw) ||
+	    any(p.screen.xy > 4. * p.screen.zw) || ((xy.x + xy.y) & 1u)) return center;
+	uint centerBand = giOpaqueFaceBand(material.read(center).a);
+	if (!centerBand) return center;
+	float3 incidence = abs(normalize(giUnproject(float2(center) + .5, 1., p)));
+	uint grazingBands = (incidence.x < .25 ? 6u : 0u) | (incidence.y < .25 ? 24u : 0u) | (incidence.z < .25 ? 96u : 0u);
+	if (!grazingBands || (grazingBands & (1u << centerBand))) return center;
+	float2 scale = p.screen.xy / p.screen.zw;
+	uint2 begin = uint2(max(ceil(float2(xy) * scale - .5), 0.));
+	uint2 end = min(uint2(ceil(float2(xy + 1u) * scale - .5)), uint2(p.screen.xy));
+	// Each gather reads four exact face codes. Bit order follows the raster
+	// traversal so equally close candidates keep the same tie breaker.
+	constexpr sampler nearby(filter::nearest, address::clamp_to_edge);
+	float2 texel = 1. / float2(material.get_width(), material.get_height());
+	uint candidates = 0;
+	uint span = all(p.screen.xy <= 2. * p.screen.zw) ? 2u : 4u;
+	for (uint y = 0; y < span; y += 2) for (uint x = 0; x < span; x += 2) {
+		float2 at = (float2(begin + uint2(x, y)) + 1.) * texel;
+		ushort4 bits = as_type<ushort4>(material.gather(nearby, at, int2(0), component::w));
+		bool4 fits = ((uint4(1u) << uint4(bits >> 11u)) & grazingBands) != 0u && (bits & 2047u) != 0u;
+		uint group = uint(fits.w) | (uint(fits.z) << 1u) | (uint(fits.x) << 4u) | (uint(fits.y) << 5u);
+		candidates |= group << (4u * y + x);
+	}
+	uint2 chosen = center;
+	int nearest = 10;
+	while (candidates) {
+		uint index = ctz(candidates);
+		candidates &= candidates - 1u;
+		uint2 pixel = begin + uint2(index & 3u, index >> 2u);
+		if (any(pixel >= end)) continue;
+		int2 delta = int2(pixel) - int2(center);
+		int distanceSquared = delta.x*delta.x + delta.y*delta.y;
+		if (distanceSquared >= nearest) continue;
+		float z = rasterDepth.read(pixel).x;
+		if (z <= 0 || abs(depth.read(pixel) - z) >= 1e-7) continue;
+		if (distanceSquared == 1) return pixel;
+		chosen = pixel;
+		nearest = distanceSquared;
+	}
+	return chosen;
+}
+
+// A baked model can own art on the other side of a voxel boundary. Both the
+// adaptive selection and the actual path origin use the same pair of cells.
+static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air) {
+	device const GiCell &back = cells[giIndex(uint3(solid), side)];
+	device const GiCell &front = cells[giIndex(uint3(air), side)];
+	float backType = back.albedo.w, frontType = front.albedo.w;
+	bool frontModel = frontType == 3 || (frontType == 2 && front.sky.z < 0);
+	if (backType == 0 && frontModel) {
+		int3 oldSolid = solid;
+		solid = air;
+		air = oldSolid;
+		return true;
+	}
+	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
+	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3);
+}
+
+// Immutable registry of baked rectangle bounds in units of 1/32768 block.
+// A shared voxel alone does not connect two rail or stair faces.
+static uint giBakedFace(float3 receiver, float3 donor, int3 voxel, float3 normal,
+                            uint first, uint count, device const uint *registry) {
+	if (count == 0 || count > 96 || first >= registry[0] || count > registry[0] - first) return ~0u;
+	if (any(int3(floor(donor - .003 * normal)) != voxel)) return ~0u;
+	float3 a = receiver - float3(voxel), b = donor - float3(voxel);
+	uint axis = normal.x != 0 ? 0 : normal.y != 0 ? 1 : 2;
+	uint face = 2 * axis + uint(normal[axis] > 0);
+	uint u = (axis + 1) % 3, v = (axis + 2) % 3;
+	float3 lo = min(a,b), hi = max(a,b);
+	device const ushort *records = reinterpret_cast<device const ushort *>(registry + 4) + 8 * first;
+	for (uint i = 0; i < count; i++) {
+		device const ushort *quad = records + 8 * i;
+		if ((quad[6] & 15u) != face || quad[axis] != quad[axis+3]) continue; // Exclude cutouts and diagonal plant geometry.
+		float plane = float(quad[axis]) / 32768.;
+		if (max(abs(lo[axis] - plane), abs(hi[axis] - plane)) > .002) continue;
+		constexpr float epsilon = 1. / 32768.;
+		if (lo[u] >= float(quad[u]) / 32768. - epsilon && hi[u] <= float(quad[u+3]) / 32768. + epsilon &&
+		    lo[v] >= float(quad[v]) / 32768. - epsilon && hi[v] <= float(quad[v+3]) / 32768. + epsilon) return first+i;
+	}
+	return ~0u;
+}
+
+// A projection-only subpixel shift can move the last raster sample just
+// beyond the previous viewport while it still observes the same ray texel.
+static bool giStationaryViewportEdge(float2 previous, float2 velocity, float2 jitter, constant GiPixelParams &p) {
+	return p.settings.z > 1.5 && all(abs(velocity - jitter) < 1. / 256.) &&
+           all(previous >= -1. / p.screen.xy) && all(previous < 1. + 1. / p.screen.xy);
+}
+static uint2 giReceiverRaster(uint2 centerRaster, uint2 xy, texture2d<half> material,
+                              texture2d<float, access::read> rasterDepth, depth2d<float, access::read> depth,
+                              constant GiPixelParams &p, GiGrid cells) {
+	uint2 raster = giChooseGrazingRaster(centerRaster, xy, material, rasterDepth, depth, p);
+	if (any(raster != centerRaster)) {
+		// The raster can appear before its ray geometry has finished publishing.
+		// Keep the original observation when a candidate lies in such a cell.
+		uint band = giOpaqueFaceBand(material.read(raster).a) - 1u;
+		float3 face = 0.;
+		face[band >> 1u] = (band & 1u) ? -1. : 1.;
+		float3 local = giUnproject(float2(raster) + .5, rasterDepth.read(raster).x, p) - p.grid.xyz;
+		int3 back = int3(floor(local - face * .03)), front = int3(floor(local + face * .03));
+		int side = int(p.grid.w);
+		if (any(min(back, front) < 0) || any(max(back, front) >= side) || !giTerrainReceiver(cells, side, false, back, front)) {
+			raster = centerRaster;
+		} else if (!giAdaptiveFootprint(p)) {
+			device const GiCell &cell = cells[giIndex(uint3(back), side)];
+			if (cell.albedo.w != 2. || cell.sky.z >= 0.) raster = centerRaster;
+		}
+	}
+	return raster;
+}
+
+// Preparing the observed texel in a short compute pass keeps the geometric
+// search out of the hardware path kernel. Reuse its depth target until tracing.
+kernel void gi_prepare_receiver(device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
+                                texture2d<half> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
+                                depth2d<float, access::read> depth [[texture(2)]], texture2d<float, access::write> selection [[texture(9)]],
+                                uint2 xy [[thread_position_in_grid]]) {
+	if (any(xy >= uint2(p.screen.zw))) return;
+	uint2 center = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	int2 delta = int2(giReceiverRaster(center, xy, material, rasterDepth, depth, p, giGrid(cellStorage))) - int2(center);
+	selection.write(float4(any(delta != 0) ? -(1 + (delta.x + 2) + 5 * (delta.y + 2)) : 0), xy);
+}
+
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
@@ -29,23 +176,27 @@ kernel void gi_pixel_trace(
     primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
-    device const uint *mirrorLights [[buffer(23)]], device const ushort *nearPoints [[buffer(28)]],
+    device const uint *modelRects [[buffer(30)]], device const uint *mirrorLights [[buffer(23)]], device const ushort *nearPoints [[buffer(28)]],
     device const GiReuseEntry *reuse [[buffer(26), function_constant(GI_HAS_REUSE)]],
     device GiReuseSample *training [[buffer(27), function_constant(GI_HAS_REUSE)]],
-    device const GiActorArgs &actors [[buffer(21)]], device const GiSolarSample *solarSamples [[buffer(24)]],
+    constant float2 &rasterJitter [[buffer(29)]], device const GiActorArgs &actors [[buffer(21)]], device const GiSolarSample *solarSamples [[buffer(24)]],
     device const GiLightVertexPool &lightVertices [[buffer(25)]], texture2d<half> skyEnvironment [[texture(22)]],
-    texture2d<half, access::read> material [[texture(0)]],
+    texture2d<half> material [[texture(0)]],
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::write> radiance [[texture(3)]], texture2d<half, access::write> diffuse [[texture(4)]],
-    texture2d<half, access::write> normal [[texture(5)]], texture2d<half, access::write> motion [[texture(8)]],
-    texture2d<float, access::write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
+    texture2d<half, access::write> normal [[texture(5)]],
+    texture2d<half, access::write> handDirect [[texture(6)]],
+    texture2d<half, access::write> motion [[texture(8)]],
+    texture2d<float, access::read_write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
     texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
     texture2d<uint, access::read> previousEntity [[texture(13)]],
     texture2d<uint, access::write> currentEntity [[texture(14)]], uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
-	uint2 raster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	uint2 centerRaster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	uint2 raster = GI_PREPARED_RECEIVER ? uint2(int2(centerRaster) + giRasterOffset(guideDepth.read(xy).x))
+	                                  : giReceiverRaster(centerRaster, xy, material, rasterDepth, depth, p, cells);
 	float2 uv = (float2(raster) + .5) / p.screen.xy;
 	float z = depth.read(raster);
 	half4 mat = material.read(raster);
@@ -82,36 +233,29 @@ kernel void gi_pixel_trace(
 			}
 		}
 	}
-	if (valid && !guide.entity && !guide.plant && cells[giIndex(uint3(solid), side)].albedo.w == 0 &&
-		(cells[giIndex(uint3(air), side)].albedo.w == 3 ||
-		 (cells[giIndex(uint3(air), side)].albedo.w == 2 && cells[giIndex(uint3(air), side)].sky.z < 0))) {
-		int3 swap = solid;
-		solid = air;
-		air = swap;
-	}
-	if (valid && guide.foliage) {
-		// Terrain's cutout draw also contains door windows, trapdoors and iron bars.
-		// Require an actual captured model or a leaf at this rasterized surface.
-		device const GiCell &cutout = cells[giIndex(uint3(solid), side)];
-		valid = cutout.albedo.w == 3 || (cutout.albedo.w == 2 && cutout.sky.z < 0);
-	}
 	if (valid && !guide.entity && !guide.plant)
-		valid = cells[giIndex(uint3(solid), side)].albedo.w > 0 && cells[giIndex(uint3(solid), side)].albedo.w < 4 &&
-		        (cells[giIndex(uint3(air), side)].albedo.w == 0 || cells[giIndex(uint3(air), side)].albedo.w == 2 ||
-		         cells[giIndex(uint3(air), side)].albedo.w == 3);
+		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air);
 	float3 translation = guide.plant								? bladeMotion
 						 : valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p)
 																	: float3(0);
 	float4 old = p.prevViewProj * float4(position - translation, 1);
 	float2 prev = old.xy / max(abs(old.w), 1e-8) * sign(old.w) * .5 + .5;
+	bool previousVisible = old.w > 0 && all(prev >= 0) && all(prev < 1);
+	float2 velocity = (prev - uv) * p.screen.zw;
+	// The last raster-pixel center can fall just outside the preceding view
+	// when projection jitter reverses. Only an otherwise stationary receiver
+	// may keep its edge texel, and the filter still checks the actual surface.
+	bool jitterEdge = !previousVisible && valid && old.w > 0 && !guide.entity && !guide.plant && !guide.foliage &&
+	                  giStationaryViewportEdge(prev, velocity, rasterJitter, p);
+	bool usablePrevious = previousVisible || jitterEdge;
 	bool entityReject = false, hasPrevious = false;
 	uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
 	uint last = 0, actorShadow = 0;
 	if ((p.movers.w & 1u) != 0) {
-		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || old.w <= 0 || any(prev < 0) || any(prev >= 1));
-		if (p.movers.z != 0 && old.w > 0 && all(prev >= 0) && all(prev < 1)) {
+		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || !previousVisible);
+		if (p.movers.z != 0 && usablePrevious) {
 			hasPrevious = true;
-			last = previousEntity.read(min(uint2(prev * p.screen.zw), uint2(p.screen.zw) - 1)).r;
+			last = previousEntity.read(min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1)).r;
 			entityReject |= (last >> 16u) != (signature >> 16u);
 			if (guide.entity) {
 				float expected = old.z / old.w, sampled = float(as_type<half>(ushort(last & 65535u)));
@@ -119,11 +263,11 @@ kernel void gi_pixel_trace(
 			}
 		}
 	}
-	float2 velocity = (prev - uv) * p.screen.zw;
-	if (p.control.w != 0 || old.w <= 0 || !valid || any(abs(velocity) > p.screen.xy))
+	if (p.control.w != 0 || !usablePrevious || !valid)
 		velocity = 0;
 	float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
-    float3 light = 0;
+    const bool separateHand = p.moving.w > 1.5;
+    float3 light = 0, hand = 0;
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
@@ -132,8 +276,15 @@ kernel void gi_pixel_trace(
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
             GI_HAS_REUSE ? reuse : nullptr, GI_HAS_REUSE ? training : nullptr};
 		sampler.nearPoints = nearPoints;
+		if (lightCounts.w & 8192u) {
+			uint bricks = side / 4;
+			sampler.nearPoints += bricks*bricks*bricks;
+			// Connected light vertices keep their original reciprocal densities.
+			if (p.settings.w > 2.5 && (!GI_HAS_LIGHT_PATHS || ((p.control.x >> 16u) & 15u) == 0))
+				sampler.nearAreas = nearPoints;
+		}
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
-		GiPathBudget budget = giPathBudget(xy,p.control.z,p.control.x);
+		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, p.control.z} : giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;
 		float3 rasterNormal = n;
 		float3 origin = local + n * .003;
@@ -144,6 +295,7 @@ kernel void gi_pixel_trace(
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
 			sunWindow = giSolarWindow(origin,n,air,side,cells,portals,p.lightDir.xyz);
 		}
+		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
 		for (uint i = 0; i < samples; i++) {
 			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
@@ -190,7 +342,8 @@ kernel void gi_pixel_trace(
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
-				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr);
+				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
+				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea);
 			float pdf, weight;
 			float3 direction =
 				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
@@ -198,14 +351,15 @@ kernel void gi_pixel_trace(
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun);
+					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea);
 				} else {
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun);
+					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea);
 				}
 			}
 		}
 		light *= filteringAlbedo / float(samples);
+		if (separateHand) hand *= filteringAlbedo / float(samples);
 		n = rasterNormal;
 	}
 	if ((p.movers.w & 1u) != 0) {
@@ -219,9 +373,27 @@ kernel void gi_pixel_trace(
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
+	if (separateHand) handDirect.write(half4(half3(min(hand, 60000.)), 1), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
-	diffuse.write(half4(half3(valid ? filteringAlbedo : float3(1)), half(1 - sourcePowerChange)), xy);
-	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), guide.plant ? 3 : guide.entity ? 1 : 0), xy);
+	bool partialReceiver = p.settings.z > 1.5 && valid && !guide.entity && !guide.plant &&
+	                     abs(dot(position,n)) < .25 * length(position) && cells[giIndex(uint3(solid),side)].albedo.w != 1.;
+	ushort powerBits = as_type<ushort>(half(1. - sourcePowerChange)) | (partialReceiver ? 0x8000u : 0u);
+	// At stable power the unused range below -1 stores the global quad ID.
+	// Large registries use the range above +1 for an exact local ordinal.
+	// A changed source keeps its full signed power, including negative zero.
+	if (partialReceiver && any(p.screen.xy != p.screen.zw) && sourcePowerChange == 0 && !guide.foliage) {
+		device const GiCell &cell = cells[giIndex(uint3(solid), side)];
+		if (cell.albedo.w == 2 && cell.sky.z < 0) {
+			uint face = giBakedFace(local, local, solid, n, uint(-cell.sky.z-1), uint(cell.sky.w), modelRects);
+			if (face < 0x3fffu) powerBits = ushort(0xbc01u + face);
+			else if (face != ~0u) powerBits = ushort(0x3c01u + face - uint(-cell.sky.z-1));
+		}
+	}
+	diffuse.write(half4(half3(valid ? filteringAlbedo : float3(1)), as_type<half>(powerBits)), xy);
+	half surfaceClass = guide.plant ? 3 : guide.entity ? 1 : 0;
+	int2 offset = int2(raster) - int2(centerRaster);
+	if (valid && any(offset != 0)) surfaceClass = -half(1 + (offset.x + 2) + 5 * (offset.y + 2));
+	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), surfaceClass), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);
 	// The validity mask disables denoising; this separate mask only reduces temporal reuse.
@@ -248,8 +420,11 @@ kernel void gi_pixel_trace(
 		float visible = max(.001 / max(gpu[44],.001), .10 * max(light.r,max(light.g,light.b)));
 		emitterReject = potential >= visible;
 	}
-	if (emitterReject || entityReject || shadowEdit.crosses) edited = 1;
-	if (valid && (entityReject || emitterReject || shadowEdit.crosses || (changes.maximum.w > 0 && distance < 6.0)))
+	// An offscreen receiver has no prior observation. A zero motion vector at a
+	// camera cut would instead point to a different patch of the same wall.
+	bool rejectHistory = !usablePrevious || emitterReject || entityReject || shadowEdit.crosses;
+	if (rejectHistory) edited = 1;
+	if (valid && (rejectHistory || (changes.maximum.w > 0 && distance < 6.0)))
 		velocity = p.screen.zw * 2.0;
 	motion.write(half4(half2(velocity), 0, 0), xy);
 	reactive.write(half4(valid ? edited : 1.0), xy);

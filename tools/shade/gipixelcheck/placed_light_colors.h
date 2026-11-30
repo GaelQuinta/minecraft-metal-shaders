@@ -105,10 +105,170 @@ static void checkAdjacentPoint(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 	free(red);
 }
 
+// Two point lights straddle an exposed voxel. A receiver can be substantially
+// closer to either source than the coarse voxel centre. The open, equal-color
+// pair is deterministic. Distinct spectra and partial shadows must retain the
+// independent sum of both RGB contributions after material and source edits.
+static void checkOverlappingPoints(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                                   id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	const unsigned side = gp->info[0], width = s->w, height = s->h;
+	p.settings = (simd_float4){0,1,0,3};
+	p.sky = p.sun = (simd_float4){0};
+	p.control = (simd_uint4){1,2,4000,1};
+	const simd_float3 positions[] = {{9.5,8.5,8.5},{11.5,8.5,8.5}};
+	const simd_float3 absorption = {.2f,2.f,4.f};
+	for (unsigned state=0; state<5; state++) {
+		memset(cells,0,(size_t)side*side*side*sizeof(*cells));
+		for (unsigned y=0; y<side; y++) for (unsigned x=0; x<side; x++)
+			cells[giIndex(x,y,6,side)].albedo[3]=1;
+		GiCell *screen = cells+giIndex(10,8,8,side);
+		if (state==2) {
+			screen->sky[2]=2; screen->sky[3]=1;
+			for (unsigned k=0; k<3; k++) screen->albedo[k]=absorption[k];
+		} else if (state==3) screen->albedo[3]=1;
+		simd_float3 power[] = {{1,1,1},{1,1,1}};
+		if (state) { power[0]=(simd_float3){.2f,1.f,.3f}; power[1]=(simd_float3){1.f,.1f,.7f}; }
+		if (state==4) power[1]=0;
+		for (unsigned j=0; j<2; j++) {
+			simd_uint3 xyz = __builtin_convertvector(positions[j],simd_uint3);
+			GiCell *lamp = cells+giIndex(xyz.x,xyz.y,xyz.z,side);
+			for (unsigned k=0; k<3; k++) lamp->emission[k]=power[j][k];
+		}
+		publish(g,cells,gp);
+		simd_double3 actual=0, reference=0;
+		double worst=0;
+		unsigned samples=0;
+		for (unsigned f=0; f<64; f++) {
+			p.control.z++;
+			check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"trace overlapping point sources");
+			float *image=pixels(enc,s->raw);
+			for (unsigned y=0; y<height; y++) for (unsigned x=0; x<width; x++) {
+				unsigned rx=(x+.5f)*p.screen.x/width, ry=(y+.5f)*p.screen.y/height;
+				simd_float4 h=simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,(ry+.5f)/p.screen.y*2-1,z,1});
+				simd_float3 at=h.xyz/h.w-p.grid.xyz;
+				if (at.x<10 || at.x>=11 || at.y<8 || at.y>=9) continue;
+				at.z+=.003f;
+				simd_double3 expected=0;
+				for (unsigned j=0; j<2; j++) {
+					simd_float3 delta=positions[j]-at;
+					double distance=simd_length(delta);
+					simd_float3 direction=delta/distance;
+					double chord=mediumChord(at,direction,distance,(simd_float3){10,8,8},(simd_float3){11,9,9});
+					if (state==3 && chord>.001) continue;
+					for (unsigned k=0; k<3; k++)
+						expected[k]+=.8*power[j][k]*direction.z/(distance*distance)*(state==2 ? exp2(-absorption[k]*chord) : 1.);
+				}
+				for (unsigned k=0; k<3; k++) {
+					double observed=image[4*(x+y*width)+k];
+					actual[k]+=observed;
+					worst=fmax(worst,fabs(observed-expected[k]));
+				}
+				reference+=expected;
+				samples++;
+			}
+			free(image);
+		}
+		check(samples>0,"camera covers the receiver between both lamps");
+		double error=simd_reduce_max(simd_abs(actual-reference)/simd_max(reference,(simd_double3){.001,.001,.001}));
+		printf("OVERLAPPING_POINTS state=%u samples=%u energy_error=%.6f max_sample_error=%.6f\n",state,samples,error,worst);
+		check(error<.025,"two points retain their measured RGB flux through the edited scene");
+		if (state==0 || state==4) check(worst<.002,"open equal-color pair or remaining single source is steady");
+	}
+}
+
+// Jitter a fixed receiving wall by two millimetres across the boundary between
+// two light-table voxels. The table's brighter slot swaps at the boundary even
+// though each lamp's true contribution changes by less than one percent.
+static void checkAdjacentOrder(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                               id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	const int side=gp->info[0], width=s->w, height=s->h;
+	memset(cells,0,(size_t)side*side*side*sizeof(*cells));
+	for (int y=0; y<side; y++) for (int x=0; x<side; x++) cells[giIndex(x,y,6,side)].albedo[3]=1;
+	cells[giIndex(9,8,8,side)].emission[0]=1;
+	cells[giIndex(10,8,8,side)].emission[2]=.2126f/.0722f;
+	publish(g,cells,gp);
+	p.settings=(simd_float4){0,1,0,3}; p.sky=p.sun=(simd_float4){0}; p.control=(simd_uint4){1,2,187223,1};
+	int column=width/2;
+	int rx=(column+.5f)*p.screen.x/width;
+	simd_float4 center=simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,0,z,1});
+	float boundaryOrigin=center.x/center.w-10.f;
+	double *errors=calloc(height,sizeof(*errors)); double square=0; unsigned groups=0;
+	for (unsigned f=0; f<64; f++) {
+		p.grid.x=boundaryOrigin+((f&1) ? .001f : -.001f);
+		p.control.z++;
+		check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==1,"trace sub-voxel camera jitter");
+		float *image=pixels(enc,s->raw);
+		for (int y=0; y<height; y++) {
+			int ry=(y+.5f)*p.screen.y/height;
+			simd_float4 h=simd_mul(p.invViewProj,(simd_float4){(rx+.5f)/p.screen.x*2-1,(ry+.5f)/p.screen.y*2-1,z,1});
+			simd_float3 at=h.xyz/h.w-p.grid.xyz;
+			if (at.y<8 || at.y>=9) continue;
+			at.z+=.003f;
+			simd_float3 d=(simd_float3){9.5f,8.5f,8.5f}-at;
+			double length=simd_length(d);
+			double red=.8*d.z/(length*length*length);
+			errors[y]+=image[4*(y*width+column)]/red-1;
+			if ((f&3)==3) { square+=errors[y]*errors[y]/16; errors[y]=0; groups++; }
+		}
+		free(image);
+	}
+	free(errors);
+	double rms=sqrt(square/groups);
+	printf("ADJACENT_ORDER groups=%u shifted_four_frame_rms=%.6f\n",groups,rms);
+	check(groups>0 && rms<.18,"rank changes retain emitter identity in short path windows");
+}
+
+// Equal-luminance red and blue sources occupy opposite halves of the source CDF.
+static void checkColoredLightOrder(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
+                                   id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
+	const int side = gp->info[0], w = s->w, h = s->h;
+	memset(cells, 0, side * side * side * sizeof(*cells));
+	for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+		cells[giIndex(x, y, 6, side)].albedo[3] = 1;
+		cells[giIndex(8, y, x, side)].albedo[3] = 1; // shutter between the red source and receiver
+	}
+	cells[giIndex(6, 8, 12, side)].emission[0] = 1;
+	cells[giIndex(13, 8, 12, side)].emission[2] = .2126f / .0722f;
+	publish(g, cells, gp);
+	check(g->current.lightCount == 2 && !g->current.binCount, "two equally probable point emitters");
+	p.settings = (simd_float4){0, 1, 0, 3};
+	p.sky = p.sun = p.moving = (simd_float4){0};
+	uint8_t *blue = calloc(w*h, sizeof(*blue));
+	for (uint32_t path = 0; path < 32; path++) {
+		p.control = (simd_uint4){1, 2, 32768 + path, path == 0};
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "one visibility sample for both emitters");
+		float *raw = pixels(enc, s->raw);
+		for (int y = h/4; y < 3*h/4; y++) for (int x = 7*w/16; x < 9*w/16; x++) {
+			int k = x + y*w;
+			check(raw[4*k] == 0, "red emitter stays behind its shutter");
+			blue[k] += raw[4*k+2] > 0;
+		}
+		free(raw);
+	}
+	double maxDiscrepancy = 0;
+	for (int y = h/4; y < 3*h/4; y++) for (int x = 7*w/16; x < 9*w/16; x++) {
+		int rx = (x+.5f)*p.screen.x/w, ry = (y+.5f)*p.screen.y/h;
+		simd_float4 q = simd_mul(p.invViewProj, (simd_float4){(rx+.5f)*2/p.screen.x-1, (ry+.5f)*2/p.screen.y-1, z, 1});
+		simd_double3 receiver = __builtin_convertvector(q.xyz/q.w - p.grid.xyz, simd_double3);
+		receiver.z += .003;
+		simd_double3 a = (simd_double3){6.5, 8.5, 12.5} - receiver;
+		simd_double3 b = (simd_double3){13.5, 8.5, 12.5} - receiver;
+		double redWeight = a.z / pow(simd_length(a), 3), blueWeight = b.z / pow(simd_length(b), 3);
+		double expected = 32 * blueWeight / (redWeight + blueWeight);
+		maxDiscrepancy = fmax(maxDiscrepancy, fabs(blue[x+y*w] - expected));
+	}
+	printf("PLACED_COLOR_STRATA worst_path_count_error=%.5f\n", maxDiscrepancy);
+	check(maxDiscrepancy < 1.01, "an unobscured emitter gets its weighted share within one path in every 32");
+	free(blue);
+}
+
 static void checkPlacedLightColors(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
                                    id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
 	checkLocalPointSelection();
+	checkColoredLightOrder(s, g, enc, scene, depth, p, cells, gp, z);
 	checkAdjacentPoint(s,g,enc,scene,depth,p,cells,gp,z);
+	checkOverlappingPoints(s,g,enc,scene,depth,p,cells,gp,z);
+	checkAdjacentOrder(s,g,enc,scene,depth,p,cells,gp,z);
 	const simd_int3 positions[] = {{11,9,10},{7,10,11},{14,7,12},{12,12,11},{5,6,18},{19,11,16},
 	                               {13,16,17},{22,8,10},{12,12,22},{16,19,14},{4,17,15},{25,15,24}};
 	const simd_float3 power[] = {{2.2,.9,.28},{.35,.65,1.4},{2,.65,.25},{.5,.3,1.6},{.4,1.6,.6},{1.9,.6,.3},

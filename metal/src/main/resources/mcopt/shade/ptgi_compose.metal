@@ -34,8 +34,8 @@ kernel void gi_prepare_compose(constant GiPixelParams &p [[buffer(0)]],
 	}
 	half4 normal = normals.read(uv);
 	float geometry = depth.read(uv).x;
-	if (normal.w == 0 || normal.w == 2) {
-		float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
+	if (normal.w <= 0 || normal.w == 2) {
+		float2 src = giObservedRaster(uv, float(normal.w), p);
 		geometry = dot(giUnproject(src, geometry, p), float3(normal.xyz));
 	}
 	uint3 radiance = uint3(as_type<ushort3>(filtered.read(uv).rgb));
@@ -75,9 +75,43 @@ static GiComposed giComposeResult(float4 scene, float3 transported) {
 	if (giStoreWaterLight) result.waterLight = float4(min(max(transported, 0.0), max(scene.rgb, 0.0)), 0);
 	return result;
 }
+// A solid cube proves continuity between two points on its own planar face.
+// Adjacent cubes can share the face only when the cells in front are open.
+static bool giContinuousCubeFace(float3 target, float3 donor, float3 normal, GiGrid cells, constant GiPixelParams &p) {
+	float3 local = target - p.grid.xyz;
+	float plane = dot(local, normal);
+	if (abs(plane - round(plane)) >= .015) return false;
+	int3 a = int3(floor(local - .003 * normal));
+	int3 b = int3(floor(donor - p.grid.xyz - .003 * normal));
+	int3 delta = abs(a - b);
+	if (delta.x + delta.y + delta.z > 1) return false;
+	int3 frontA = a + int3(normal), frontB = b + int3(normal);
+	int side = int(p.grid.w);
+	if (any(min(min(a, b), min(frontA, frontB)) < 0) || any(max(max(a, b), max(frontA, frontB)) >= side)) return false;
+	if (cells[giIndex(uint3(a), side)].albedo.w != 1 || cells[giIndex(uint3(frontA), side)].albedo.w != 0) return false;
+	return all(a == b) || (cells[giIndex(uint3(b), side)].albedo.w == 1 && cells[giIndex(uint3(frontB), side)].albedo.w == 0);
+}
+// An opaque beam may continue through the next block. Accept that seam only
+// when the same authored face spans both ends of the shared in-plane axis.
+static bool giConnectedBakedDonor(float3 donor, int3 targetVoxel, float3 n, uint face,
+                                  uint first, uint count, GiGrid cells, uint side, device const uint *registry) {
+	int3 voxel = int3(floor(donor - .003 * n));
+	int3 offset = abs(voxel - targetVoxel);
+	if (any(offset != 0)) {
+		if (offset.x + offset.y + offset.z != 1 || any(voxel < 0) || any(voxel >= int(side))) return false;
+		uint seam = offset.x ? 0 : offset.y ? 1 : 2;
+		if (n[seam] != 0) return false;
+		device const GiCell &cell = cells[giIndex(uint3(voxel),side)];
+		if (cell.albedo.w != 2 || cell.sky.z != -float(first+1) || cell.sky.w != float(count)) return false;
+		device const ushort *quad = reinterpret_cast<device const ushort *>(registry+4) + 8 * face;
+		if (quad[seam] != 0 || quad[seam+3] != 32768) return false;
+	}
+	return giBakedFace(donor, donor, voxel, n, face, 1, registry) == face;
+}
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
+                                 device const uint *modelRects [[buffer(5)]],
                                  float4 baseColor [[color(0)]], texture2d<half, access::read> filtered [[texture(1)]],
                                  texture2d<half, access::read> raw [[texture(2)]],
                                  texture2d<half, access::read> material [[texture(3)]],
@@ -123,15 +157,40 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			// Keep animated primary lava, including on the edge of a traced wall.
 			if (fluid) return giComposeResult(baseColor, 0);
 		}
+		// A reduced ray can hit a valid surface next to a raster-only block. Check
+		// that this exact receiver also belongs to the published terrain before
+		// substituting traced radiance, as a full-resolution primary ray would.
+		float3 local = position - p.grid.xyz;
+		bool reconstruct = true;
+		if (any(p.screen.xy != p.screen.zw) && !guide.entity && !guide.plant && !guide.far) {
+			int3 solid = int3(floor(local - guide.normal * .03)), air = int3(floor(local + guide.normal * .03));
+			int side = int(p.grid.w);
+			reconstruct = all(min(solid, air) >= 0) && all(max(solid, air) < side) && giTerrainReceiver(cells, side, guide.foliage, solid, air);
+		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
 		float receiverPlane = dot(position, guide.normal);
+		bool grazing = p.settings.z > 1.5 && any(p.screen.xy != p.screen.zw) &&
+		               !guide.entity && !guide.plant && !guide.far && abs(receiverPlane) < .25 * length(position);
+		int3 voxel = int3(floor(local - .003 * guide.normal));
+		uint firstFace = 0, faceCount = 0;
+		if (grazing && !guide.foliage && all(voxel >= 0) && all(voxel < int(p.grid.w)) && modelRects[0] > 0) {
+			device const GiCell &cell = cells[giIndex(uint3(voxel), uint(p.grid.w))];
+			if (cell.albedo.w == 2 && cell.sky.z < 0) {
+				firstFace = uint(-cell.sky.z - 1);
+				faceCount = uint(cell.sky.w);
+			}
+		}
+		bool narrow = grazing && (giAdaptiveFootprint(p) || faceCount > 0);
+		uint receiverFace = faceCount ? giBakedFace(local, local, voxel, guide.normal, firstFace, faceCount, modelRects) : ~0u;
+		float3 axisWeight = abs(position) * (1 - abs(guide.normal));
+		uint shortAxis = axisWeight.x >= max(axisWeight.y, axisWeight.z) ? 0 : axisWeight.y >= axisWeight.z ? 1 : 2;
 		// Thin rails and grates can fall between all four primary taps. Search
 		// the next ring only after the ordinary bilinear footprint fails.
 		constexpr int2 ring[] = {int2(-1,-1), int2(0,-1), int2(1,-1), int2(2,-1),
 			int2(-1,0), int2(2,0), int2(-1,1), int2(2,1),
 			int2(-1,2), int2(0,2), int2(1,2), int2(2,2)};
-		for (int i = 0; i < 16; i++) {
+		for (int i = 0; i < (reconstruct ? 16 : 0); i++) {
 			if (i == 4 && (total > 1e-6 || guide.entity || guide.far || all(p.screen.xy == p.screen.zw)))
 				break;
 			int2 c = first + (i < 4 ? int2(i & 1, i >> 1) : ring[i - 4]);
@@ -148,22 +207,34 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				if (sample.a < .5h) continue;
 			}
 			half4 normalSample = guideNormal.read(uv);
-			if (normalSample.w != (guide.plant	  ? 3.h
+			if (max(normalSample.w, 0.h) != (guide.plant	  ? 3.h
 								   : guide.far	  ? 2.h
 								   : guide.entity ? 1.h
 												  : 0.h) ||
 				dot(float3(normalSample.xyz), guide.normal) < .95)
 				continue;
-			float2 src = floor((float2(uv) + .5) * p.screen.xy / p.screen.zw) + .5;
+			float2 src = giObservedRaster(uv, float(normalSample.w), p);
 			float3 neighbor;
 			if (giPackedTaps && !guide.entity && !guide.plant) {
 				if (abs(receiverPlane - as_type<float>(tap.w)) > .04) continue;
 				// Only the outer ring needs the 3D position for its bridge test.
-				if (i >= 4) neighbor = giUnproject(src, guideDepth.read(uv).x, p);
+				if (i >= 4 || narrow) neighbor = giUnproject(src, guideDepth.read(uv).x, p);
 			} else {
 				float zSample = giPackedTaps ? as_type<float>(tap.w) : guideDepth.read(uv).x;
 				neighbor = giUnproject(src, zSample, p);
 				if (abs(dot(neighbor - position, guide.normal)) > .04) continue;
+			}
+			if (receiverFace != ~0u && !giConnectedBakedDonor(neighbor - p.grid.xyz, voxel, guide.normal,
+			    receiverFace, firstFace, faceCount, cells, uint(p.grid.w), modelRects)) continue;
+			if (narrow && abs(neighbor[shortAxis] - position[shortAxis]) > .125) {
+				if (receiverFace == ~0u && !giContinuousCubeFace(position, neighbor, guide.normal, cells, p)) continue;
+				uint2 mid = uint2((float2(xy) + .5 + src) * .5);
+				GiGuide bridge = giUnpackGuide(material.read(mid).a);
+				float midDepth = depth.read(mid);
+				if (bridge.coverage <= 0 || bridge.entity || bridge.plant || bridge.foliage || bridge.far || bridge.mirror ||
+				    dot(bridge.normal, guide.normal) < .95 || abs(rasterDepth.read(mid).x - midDepth) >= 1e-7 ||
+				    abs(dot(giUnproject(float2(mid) + .5, midDepth, p) - position, guide.normal)) > .04)
+					continue;
 			}
 			float weight;
 			if (i < 4) {
@@ -207,6 +278,11 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		return giComposeResult(float4(clamp(light * weight, 0.0, 60000.0), 1), light * weight);
 	if (p.settings.y == 2)
 		return giComposeResult(float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1), 0);
+	float3 replacedLight = float3(replaced.read(xy).rgb);
 	float3 transported = (emission + light) * weight;
-	return giComposeResult(float4(clamp(color + transported - float3(replaced.read(xy).rgb) * weight, 0.0, 60000.0), baseColor.a), transported);
+	// A distant lamp face can fit between all diffuse rays. The raster still
+	// identifies its emission. Preserve any brighter raster lighting there.
+	if (total <= 1e-6)
+		transported = guide.coverage * max(emission - replacedLight, 0.);
+	return giComposeResult(float4(clamp(color + transported - replacedLight * weight, 0.0, 60000.0), baseColor.a), transported);
 }

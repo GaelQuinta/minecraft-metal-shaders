@@ -1,4 +1,14 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Inject exact ray and guide textures, then enter the same denoising path as
+// the game. It also advances the previous sunlight and sky each frame.
+static bool denoiseFixtureFrame(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, bool reset, const GiScene *scene) {
+	GiPixelParams frame = *p;
+	frame.settings.y = 0;
+	frame.settings.z = 2;
+	frame.control.w = reset;
+	return giPixelDenoise(s, cb, &frame, scene) == s->output && s->denoisedLast == 3;
+}
+
 // Two textured, differently lit surfaces share an image edge. Verify that both
 // temporal reprojection and the spatial passes respect the original geometry.
 static void filterUpload(Enc *e, id<MTLTexture> t, const void *data, size_t bpp) {
@@ -13,7 +23,218 @@ static void filterUpload(Enc *e, id<MTLTexture> t, const void *data, size_t bpp)
 	[blit endEncoding];
 	[staging release];
 }
+// One spatial pass over an irregular block face with a bright incident sample.
+// A camera roll rotates the face's projected tangent. Energy must be conserved
+// through that rotation and at the silhouette, including the end of a thin strip.
+static void filterTangentSupport(GiPixel *s, Enc *e, GiPixelParams p) {
+	int w = s->w, h = s->h, count = w * h, center = w/2 + w*(h/2);
+	check(w >= 8 && h >= 8 && giFilterBuild(s), "allocate grazing spatial fixture");
+	GiComputeFilter *f = &s->filter;
+	_Float16 *light = calloc(count*4,sizeof(*light)), *moments = calloc(count*2,sizeof(*moments));
+	uint32_t *keys = calloc(count*2,sizeof(*keys));
+	for (int i=0; i<count; i++) {
+		int x = i%w, y = i/w;
+		bool valid = x < w-2 || y%5 != 2;
+		light[4*i+3] = valid;
+		keys[2*i] = valid ? 0x8000u | (127u << 16) | (64u << 23) : 0; // +X face
+		keys[2*i+1] = 1; // cardinal-world plane at zero
+		moments[2*i+1] = 8;
+	}
+	light[4*center] = 1;
+	// Keep the blue impulse valid at any supported fixture resolution.
+	int blue = w-1+w*(h-2);
+	keys[2*blue] = keys[2*center]; light[4*blue+2] = light[4*blue+3] = 1;
+	filterUpload(e,f->color[0],light,8); filterUpload(e,f->surface[0],keys,8); filterUpload(e,f->moments[0],moments,4);
+	const simd_float3 directions[] = {{1,0,0},{0,1,0},{.70710678f,.70710678f,0},{0,0,1}};
+	for (int orientation=0; orientation<4; orientation++) {
+		p.view = matrix_identity_float4x4;
+		simd_float3 face = directions[orientation];
+		simd_float3 up = orientation == 3 ? (simd_float3){0,1,0} : (simd_float3){0,0,1};
+		p.view.columns[0].xyz = face;
+		p.view.columns[1].xyz = simd_normalize(simd_cross(up,face));
+		p.view.columns[2].xyz = simd_cross(face,p.view.columns[1].xyz);
+		p.screen.z = w; p.screen.w = h;
+		uint32_t step = 1, separateHand = 0;
+		id<MTLComputeCommandEncoder> encoder = [mc_frame_cmd(e) computeCommandEncoder];
+		[encoder setComputePipelineState:f->spatial];
+		[encoder setBytes:&p length:sizeof(p) atIndex:0]; [encoder setBytes:&step length:sizeof(step) atIndex:1];
+		[encoder setBytes:&separateHand length:sizeof(separateHand) atIndex:4];
+		id<MTLTexture> textures[] = {f->color[0], f->surface[0], f->moments[0], s->normal, s->depth, s->diffuse, f->scratch, f->color[1]};
+		[encoder setTextures:textures withRange:NSMakeRange(0,8)];
+		[encoder dispatchThreads:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		[encoder endEncoding];
+		float *out = pixels(e,f->scratch);
+		double red = 0, blueEnergy = 0;
+		for (int i=0;i<count;i++) {red+=out[4*i];blueEnergy+=out[4*i+2];}
+		check(fabs(red-1)<.001 && fabs(blueEnergy-1)<.001,"grazing exchange conserves each color across clipped neighborhoods");
+		float across=out[4*(center+1)], along=out[4*(center+w)];
+		if (orientation==0) check(along>.1 && across<.001,"vertical grazing face filters along the edge");
+		if (orientation==1) check(across>.1 && along<.001,"camera roll rotates the filter");
+		if (orientation==2) check(out[4*(center+w-1)]>.05 && out[4*(center+w+1)]<.001,"diagonal projected tangent");
+		if (orientation==3) check(across>.04 && fabsf(across-along)<.001,"front-facing block keeps equal axial weights");
+		free(out);
+	}
+	free(keys); free(moments); free(light);
+}
+// Exercise a real grazing X plane. Subpixel projection jitter changes its
+// depth by several percent while the world face and its incident light stay put.
+static void filterGrazingFace(GiPixel *s, Enc *enc, GiPixelParams p) {
+	int w = s->w, h = s->h, count = w * h;
+	if (w < 20 || h < 3) return;
+	int column = w / 2 + 5, center = column + (h / 2) * w;
+	_Float16 *raw = calloc(count * 4, sizeof(*raw)), *material = calloc(count * 4, sizeof(*material));
+	_Float16 *normals = calloc(count * 4, sizeof(*normals)), *motion = calloc(count * 2, sizeof(*motion));
+	float *depths = calloc(count, sizeof(*depths));
+	uint8_t *reactive = calloc(count, 1);
+	for (int i = 0; i < count * 4; i++) material[i] = 1;
+	filterUpload(enc, s->diffuse, material, 8);
+	simd_float4x4 projection = p.projection;
+	// Keep the receiver nearly edge-on even at small test resolutions.
+	projection.columns[0].x = fmaxf(projection.columns[0].x,
+	                                (2.f * (column + .5f) / w - 1) / .075f);
+	simd_float4x4 previous = projection;
+	float plane = 4.f * (2.f * (column + .5f) / w - 1) / projection.columns[0].x;
+	float previousCamera = 0, previousHeight = 0, gridX = p.grid.x, gridY = p.grid.y;
+	simd_int4 savedOrigin = s->sceneOrigin;
+	p.screen.z = w; p.screen.w = h;
+	enum { dim = 90, off = dim + 1, replace = 96, edit = replace + 1,
+	       tilt = replace + 2, untilt = replace + 4, frames = untilt + 1 };
+	float steadyAge = INFINITY, edgeAge = INFINITY, movingAge = 0, freshAge = 0, leakage = 0;
+	float dimAge = 0, dimLight = 0, darkAge = 0, darkLight = 0;
+	for (int step = 0; step < 2 * frames; step++) {
+		int frame = step % frames;
+		if (frame == 0) { previous = projection; previousCamera = previousHeight = 0; }
+		float jitter = (frame > replace || (frame & 1) ? .3f : -.3f) / w;
+		float camera = frame < 30 ? 0 : .001f * fminf(frame - 30, 18);
+		// A slow walking bob moves the sample along the wall. The receiver stays
+		// on the same world plane while the projection crosses trace texels.
+		float bob = sinf((frame - 48) * (2.f * M_PI / 20));
+		float height = frame < 48 ? 0 : 20.f * bob / (projection.columns[1].y * h);
+		// Cross the 256-block coordinate seam while the same face is visible.
+		int rebase = frame >= 16 && frame != edit;
+		s->sceneOrigin.x = (step < frames ? 255 : -257) + rebase;
+		p.grid.x = gridX + rebase - camera;
+		p.grid.y = gridY - height;
+		p.projection = projection;
+		p.projection.columns[2].x = -jitter;
+		p.invViewProj = simd_inverse(p.projection);
+		simd_float4x4 translation = matrix_identity_float4x4;
+		translation.columns[3].x = camera - previousCamera;
+		translation.columns[3].y = height - previousHeight;
+		p.prevViewProj = simd_mul(previous, translation);
+		p.control.z = frame;
+		bool tilted = frame >= tilt && frame < untilt;
+		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+			int i = x + y * w;
+			float sx = floorf((x + .5f) * p.screen.x / w) + .5f;
+			float sy = floorf((y + .5f) * p.screen.y / h) + .5f;
+			float ndcX = 2 * sx / p.screen.x - 1, ndcY = 2 * sy / p.screen.y - 1;
+			bool front = x <= w/2 + 1 || (x == column+1 && (frame & 1));
+			float dirX = (ndcX - jitter) / projection.columns[0].x;
+			float di = front ? 3.f : (plane + (frame >= replace ? .125f : 0) - camera) / dirX;
+			simd_float4 position = {dirX*di, ndcY*di/projection.columns[1].y, -di, 1};
+			simd_float4 clip = simd_mul(p.projection, position);
+			simd_float4 old = simd_mul(p.prevViewProj, position);
+			depths[i] = clip.z / clip.w;
+			normals[4*i] = front ? 0 : -1;
+			normals[4*i+1] = !front && tilted ? .001f : 0;
+			normals[4*i+2] = front ? 1 : 0;
+			motion[2*i] = (old.x / old.w - ndcX) * .5f * w;
+			motion[2*i+1] = (old.y / old.w - ndcY) * .5f * h;
+			reactive[i] = frame == edit ? 255 : 0;
+			bool lampChanged = !front && (frame == dim || frame == off);
+			// The source-power guide limits evidence independently of incidence.
+			material[4*i+3] = lampChanged ? (frame == dim ? .984375 : .5) : 1;
+			raw[4*i] = !front && !lampChanged && (frame < replace || tilted);
+			raw[4*i+1] = !front && (frame == replace || frame == untilt);
+			raw[4*i+2] = front || frame == edit;
+			raw[4*i+3] = 1;
+		}
+		filterUpload(enc,s->raw,raw,8); filterUpload(enc,s->normal,normals,8);
+		filterUpload(enc,s->depth,depths,4); filterUpload(enc,s->motion,motion,4);
+		filterUpload(enc,s->reactive,reactive,1);
+		if (frame >= dim && frame <= off+1) filterUpload(enc,s->diffuse,material,8);
+		check(denoiseFixtureFrame(s,mc_frame_cmd(enc),&p,frame==0, NULL), "grazing plane reconstruction");
+		if (frame == 28 || frame == 46 || frame == 88 || frame == dim || frame == off || frame >= replace) {
+			float *history = pixels(enc, s->filter.color[s->filter.read]);
+			if (frame == 28) steadyAge = fminf(steadyAge, history[4*center+3]);
+			if (frame == 46) edgeAge = fminf(edgeAge, history[4*(center+1)+3]);
+			if (frame == 88) {
+				check(fabsf(motion[2*center+1]) > .5, "walking motion exceeds half a trace texel");
+				movingAge = history[4*center+3];
+			}
+			if (frame == dim) { dimAge = history[4*center+3]; dimLight = history[4*center]; }
+			if (frame == off) { darkAge = history[4*center+3]; darkLight = history[4*center]; }
+			if (frame >= replace && frame != tilt+1) freshAge = fmaxf(freshAge, history[4*center+3]);
+			if (frame == tilt+1) check(history[4*center+3] > 1.5, "the same tilted model retains valid history");
+			// The first dimmed frame deliberately retains three old estimates.
+			for (int i = center; frame != dim && i <= center + (frame < replace); i++)
+				for (int c = 0; c < 3; c++)
+					if (!raw[4*i+c]) leakage = fmaxf(leakage, history[4*i+c]);
+			free(history);
+		}
+		previous = p.projection; previousCamera = camera; previousHeight = height;
+	}
+	printf("COMPUTE-GRAZING static_age=%.1f disoccluded_moving_age=%.1f replaced_age=%.1f wrong_light=%.6f\n",
+	       steadyAge, edgeAge, freshAge, leakage);
+	check(steadyAge > 20 && edgeAge > 8 && freshAge == 1 && leakage == 0,
+	      "retain a grazing plane through jitter and movement, reject a replacement plane");
+	printf("COMPUTE-GRAZING-POWER moving_age=%.1f dimmed_age=%.1f dimmed_red=%.4f extinguished_red=%.6f\n",
+	       movingAge, dimAge, dimLight, darkLight);
+	check(movingAge > 36 && dimAge == 4 && fabsf(dimLight - .75f) < .002 && darkAge == 1 && darkLight == 0,
+	      "longer grazing history still responds immediately to a fading and extinguished source");
+	free(raw);free(material);free(normals);free(motion);free(depths);free(reactive);
+	s->sceneOrigin = savedOrigin;
+	s->reset = 1;
+}
+
+// A camera turn can expose a different part of the same planar wall while
+// the old and current center rays have indistinguishable normal and depth.
+static void turnedWallHistory(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p) {
+	int w = depth.width, h = depth.height;
+	float *zd = calloc(w*h, sizeof(*zd));
+	p.grid.z = -8;
+	p.sun = p.sky = (simd_float4){0};
+	p.settings.z = 2;
+	p.control.w = 1;
+	simd_float4x4 oldVP = p.projection;
+	for (int view = 0; view < 2; view++) {
+		float turn = view ? 68 * M_PI / 180 : 0;
+		float c = cosf(turn), sn = sinf(turn);
+		p.view = (simd_float4x4){.columns={{c,0,-sn,0},{0,1,0,0},{sn,0,c,0},{0,0,0,1}}};
+		simd_float4x4 vp = simd_mul(p.projection,p.view);
+		p.invViewProj = simd_inverse(vp);
+		p.prevViewProj = oldVP;
+		for (int y=0; y<h; y++) for(int x=0; x<w; x++) {
+			float viewX = ((x+.5f)*2/w - 1) / p.projection.columns[0].x;
+			float invDistance = c - sn*viewX;
+			zd[x+y*w] = fmaxf(0, p.projection.columns[3].z * invDistance - p.projection.columns[2].z);
+		}
+		filterUpload(enc,s->rasterDepth,zd,4);
+		filterUpload(enc,depth,zd,4);
+		check(mc_gipixel_resolve(s,g,enc,scene,depth,&p)==3,"native turned wall");
+		finish(enc);
+		if (!view) {
+			// Mark the old, visible patch red. The newly revealed patch receives no light.
+			_Float16 redHistory[4] = {4,0,0,80};
+			fill(enc,s->filter.color[s->filter.read],redHistory,8);
+			finish(enc);
+		} else {
+			int pixel = 4 * ((s->h/2)*s->w+s->w/2);
+			float *raw = pixels(enc,s->raw), *history = pixels(enc,s->filter.color[s->filter.read]);
+			printf("COMPUTE-CUT valid=%.1f rawRed=%.6f historyRed=%.6f age=%.1f reset=%d\n",raw[pixel+3],raw[pixel],history[pixel],history[pixel+3],s->lastReset);
+			check(raw[pixel+3] == 1 && raw[pixel] < .001 && history[pixel] < .001 && history[pixel+3]==1,
+			      "a wall outside the previous view cannot inherit the old screen-center lighting");
+			free(raw);free(history);
+		}
+		oldVP = vp; p.control.w = 0; p.control.z++;
+	}
+	free(zd);
+}
+
 static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
+	filterTangentSupport(s, e, params);
+	filterGrazingFace(s, e, params);
 	int w=s->w,h=s->h,count=w*h;
 	_Float16 *rgba=calloc(count*4,sizeof(*rgba)),*albedo=calloc(count*4,sizeof(*albedo));
 	_Float16 *normals=calloc(count*4,sizeof(*normals)),*motion=calloc(count*2,sizeof(*motion));
@@ -50,7 +271,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		}
 		filterUpload(e,s->raw,rgba,8);filterUpload(e,s->normal,normals,8);filterUpload(e,s->depth,depth,4);
 		filterUpload(e,s->motion,motion,4);filterUpload(e,s->reactive,reactive,1);
-		check(giFilterEncode(s,mc_frame_cmd(e),&params,frame==0),"compute filter dispatch");
+		check(denoiseFixtureFrame(s,mc_frame_cmd(e),&params,frame==0, NULL),"compute filter dispatch");
 		float *result=pixels(e,s->output);
 		if (frame>=7) {
 			double maxError=0,leak=0;
@@ -102,7 +323,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		}
 		filterUpload(e, s->raw, rgba, 8);
 		filterUpload(e, s->normal, normals, 8);
-		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "all four temporal classes");
+		check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, frame == 0, NULL), "all four temporal classes");
 		float *temporal = pixels(e, s->filter.color[s->filter.read]);
 		for (int k = 0; k < 4; k++) {
 			int i = ((2 * k + 1) * w / 8) + (h / 2) * w;
@@ -137,7 +358,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 			rgba[4*i+3]=1;
 		}
 		filterUpload(e,s->raw,rgba,8);
-		check(giFilterEncode(s,mc_frame_cmd(e),&params,frame==0),"sparse irradiance reconstruction");
+		check(denoiseFixtureFrame(s,mc_frame_cmd(e),&params,frame==0, NULL),"sparse irradiance reconstruction");
 		if (frame==3 || frame==15 || frame==39) {
 			float *temporal=pixels(e,s->filter.color[s->filter.read]),*filtered=pixels(e,s->output);
 			double a[2]={},b[2]={};
@@ -174,7 +395,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		filterUpload(e, s->diffuse, albedo, 8);
 		filterUpload(e, s->reactive, reactive, 1);
 		filterUpload(e, s->motion, motion, 4);
-		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "receiver-local source power");
+		check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, frame == 0, NULL), "receiver-local source power");
 		previousJitter = jitter;
 	}
 	float *powerHistory = pixels(e, s->filter.color[s->filter.read]);
@@ -192,7 +413,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	// displacement. The selected history length must now fall to the moving limit.
 	for (int i = 0; i < count; i++) motion[2*i] = 2;
 	filterUpload(e, s->motion, motion, 4);
-	check(giFilterEncode(s, mc_frame_cmd(e), &params, 0), "physical receiver motion");
+	check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, 0, NULL), "physical receiver motion");
 	float *movingHistory = pixels(e, s->filter.color[s->filter.read]);
 	// The existing movement reactivity (38/255) also shortens the 32-sample limit.
 	check(movingHistory[steady + 3] <= 32 && movingHistory[steady + 3] > 25,
@@ -218,7 +439,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 		params.projection.columns[2].x = -jitter;
 		for (int i = 0; i < count; i++) motion[2*i] = frame ? .5f * (previousJitter-jitter) * w : 0;
 		filterUpload(e, s->motion, motion, 4);
-		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "jittered stationary shadow");
+		check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, frame == 0, NULL), "jittered stationary shadow");
 		previousJitter = jitter;
 	}
 	float *shadow = pixels(e, s->filter.color[s->filter.read]);
@@ -247,7 +468,7 @@ static void filterEdges(GiPixel *s, Enc *e, GiPixelParams params, float z) {
 	filterUpload(e, s->diffuse, albedo, 8);
 	filterUpload(e, s->motion, motion, 4);
 	for (int frame = 0; frame < 80; frame++)
-		check(giFilterEncode(s, mc_frame_cmd(e), &params, frame == 0), "equal-luminance color edge");
+		check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, frame == 0, NULL), "equal-luminance color edge");
 	float *colored = pixels(e, s->output);
 	double redContrast = 0, blueContrast = 0;
 	edges = 0;
@@ -300,7 +521,7 @@ static void checkDarkMaterialEdges(GiPixel *s, GiState *g, Enc *enc, id<MTLTextu
 	for (unsigned frame=0; frame<64; frame++) {
 		p.control.w = frame == 0;
 		p.control.z = frame;
-		filtered = giPixelDenoise(s,mc_frame_cmd(enc),&p);
+		filtered = giPixelDenoise(s,mc_frame_cmd(enc),&p, &g->current);
 		finish(enc);
 	}
 	giPixelCompose(s,mc_frame_cmd(enc),&p,scene,depth,testGpu,
@@ -325,7 +546,14 @@ static void checkDarkMaterialEdges(GiPixel *s, GiState *g, Enc *enc, id<MTLTextu
 // Verify the complete demodulate, denoise and remodulate path against a
 // known uniform incident light, including a perfectly black color channel.
 static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
-                                 id<MTLTexture> depth, GiPixelParams p, float z, int method) {
+                                 id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp, float z, int method) {
+	// At the fixture camera distance the raster plane is the +Z face of layer six.
+	// Publish the full face so every measured texel can receive traced lighting.
+	int side = gp->info[0];
+	memset(cells, 0, side*side*side*sizeof(*cells));
+	for (int y = 0; y < side; y++) for (int x = 0; x < side; x++)
+		cells[giIndex(x,y,6,side)] = (GiCell){.albedo = {.5,.5,.5,1}};
+	publish(g, cells, gp);
 	const float incident[3] = {.4f, .7f, .9f};
 	const float colors[][3] = {{.2f,.4f,.7f}, {.009f,.005f,.002f},
 	                           {.0003f,.001f,.003f}, {0,.0005f,.01f}};
@@ -361,7 +589,7 @@ static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 		for (unsigned frame = 0; frame < 64; frame++) {
 			p.control.w = frame == 0;
 			p.control.z = frame;
-			filtered = giPixelDenoise(s, mc_frame_cmd(enc), &p);
+			filtered = giPixelDenoise(s, mc_frame_cmd(enc), &p, &g->current);
 			finish(enc);
 		}
 		int expectedBackend = method == 0 ? 1 : method == 1 && s->denoiser ? 2 : 3;
@@ -382,4 +610,136 @@ static void checkDarkReflectance(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	printf("DARK-REFLECTANCE backend=%d max_relative_error=%.6f\n", s->denoisedLast, worstError);
 	check(worstError < .01, "dark materials preserve constant diffuse illumination");
 	checkDarkMaterialEdges(s,g,enc,scene,depth,p,method == 1 && s->denoiser);
+}
+
+// Alternate nearly one raster pixel of projection jitter on a stationary wall.
+// At the upper edge the previous subpixel center can be outside the viewport.
+static void checkProjectionBoundary(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
+                                    id<MTLTexture> depth, GiPixelParams p, int surfaceClass) {
+	p.settings.z = 2;
+	simd_float4x4 previous = p.projection, base = p.projection;
+	float edgeAge[2] = {0}, interiorAge[2] = {0}, turned = 0;
+	for (int frame = 0; frame <= 32; frame++) {
+		p.projection = base;
+		p.projection.columns[2].y = (frame & 1 ? .96f : -.96f) / scene.height;
+		p.invViewProj = simd_inverse(simd_mul(p.projection, p.view));
+		simd_float4x4 old = previous;
+		if (frame == 32) old.columns[2].y = -12.f / scene.height;
+		p.prevViewProj = simd_mul(old, p.view);
+		p.control.z = frame + 1;
+		p.control.w = frame == 0;
+		check(mc_gipixel_resolve(s,g,e,scene,depth,&p) == 3, "resolve jitter at the frame boundary");
+		float *history = pixels(e,s->filter.color[s->filter.read]);
+		int x = s->w / 2;
+		if (!frame) {
+			float *normal = pixels(e, s->normal);
+			check(normal[4*(x + s->w*(s->h-1)) + 3] == surfaceClass, "edge belongs to the expected near or distant terrain");
+			free(normal);
+		}
+		float top = history[4*(x + s->w*(s->h-1)) + 3];
+		if (frame >= 24 && frame < 32) {
+			edgeAge[frame & 1] += top / 4;
+			interiorAge[frame & 1] += history[4*(x + s->w*(s->h/2)) + 3] / 4;
+		}
+		if (frame == 32) turned = top;
+		free(history);
+		previous = p.projection;
+	}
+	printf("EDGE class=%d top_age=[%.2f %.2f] inner_age=[%.2f %.2f] real_cut=%.2f\n", surfaceClass,
+	       edgeAge[0], edgeAge[1], interiorAge[0], interiorAge[1], turned);
+	check(edgeAge[0] == interiorAge[0] && edgeAge[1] == interiorAge[1] && edgeAge[0] > 20,
+	      "stationary edge history matches the interior under projection jitter");
+	check(turned == 1, "a newly exposed offscreen surface resets on a real view change");
+}
+
+// Illumination at a bright texel must survive when projection jitter lands
+// every reduced-grid observation on a black channel of the same surface.
+static void checkPrimaryTexture(GiPixel *s, GiState *g, Enc *e, GiPixelParams p,
+								id<MTLTexture> scene, id<MTLTexture> depth) {
+	const int w = scene.width, h = scene.height, length = w * h;
+	_Float16 *material = malloc(length * 4 * sizeof(*material));
+	bool *observed = calloc(length, sizeof(*observed));
+	float *reference = NULL;
+	for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
+		int sx = floorf((x + .5f) * w / s->w), sy = floorf((y + .5f) * h / s->h);
+		observed[sx + w * sy] = true;
+	}
+	for (int pattern = 0; pattern < 3; pattern++) {
+		for (int i = 0; i < length; i++) {
+			material[4*i] = .375; material[4*i+1] = .625; material[4*i+2] = .25;
+			if (observed[i] && pattern == 1) material[4*i] = material[4*i+1] = material[4*i+2] = 0;
+			if (observed[i] && pattern == 2) material[4*i + ((i/w + i%w)/2)%3] = 0;
+			uint16_t payload = (5u << 11) | 2047u;
+			memcpy(material + 4*i+3, &payload, sizeof(payload));
+		}
+		filterUpload(e, s->material, material, 8);
+		for (int frame = 0; frame < 16; frame++) {
+			p.control.z = 13 + frame; p.control.w = frame == 0;
+			check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 3, "trace colored diffuse illumination through the compute denoiser");
+			finish(e);
+		}
+		float *result = pixels(e, scene);
+		if (!pattern) { reference = result; continue; }
+		double error = 0, energy = 0;
+		float black = 0;
+		for (int y = h/5; y < 4*h/5; y++) for (int x = w/5; x < 4*w/5; x++) {
+			int i = x + y*w;
+			for (int c = 0; c < 3; c++) {
+				int k = 4*i+c;
+				if (!material[k]) black = fmaxf(black, fabsf(result[k]));
+				if (observed[i]) continue;
+				double delta = result[k] - reference[k];
+				error += delta*delta;
+				energy += reference[k]*reference[k];
+			}
+		}
+		check(energy > .1, "the unchanged bright texels see diffuse illumination");
+		printf("PRIMARY-TEXTURE pattern=%d relative_rgb_error=%.6f black_peak=%.6f\n", pattern, sqrt(error/energy), black);
+		check(sqrt(error/energy) < .002 && black < .0005, "black texels retain their color and supply light to bright neighbors");
+		free(result);
+	}
+	free(reference); free(material); free(observed);
+}
+
+// A long, settled estimate should follow a gradual lighting change even when
+// no single frame crosses the renderer's cut threshold.
+static void steadyLightResponse(GiPixel *s, GiState *g, Enc *e, GiPixelParams p, float z) {
+	const _Float16 white[4]={1,1,1,1}, normal[4]={0,0,1,0}, still[2]={0,0};
+	const uint8_t zero=0;
+	fill(e,s->normal,normal,8); fill(e,s->depth,&z,4); fill(e,s->diffuse,white,8);
+	fill(e,s->raw,white,8); fill(e,s->motion,still,4); fill(e,s->reactive,&zero,1);
+	p.screen.zw=(simd_float2){s->w,s->h};
+	p.prevViewProj=simd_inverse(p.invViewProj);
+	p.movers=(simd_uint4){0}; p.settings.y=1; p.settings.z=2;
+	p.lightDir=(simd_float4){0,1,0,0}; p.sun.xyz=(simd_float3){1,1,1};
+	int center=4*(s->w/2+s->w*(s->h/2));
+	float age=0, lag=0, turning=0, edited=0;
+	for(int frame=0;frame<=426;frame++) {
+		@autoreleasepool {
+			p.control.w=frame==0; p.control.z=frame;
+			float value=frame<335 ? 1 : fmaxf(.55f,1-.005f*(frame-334));
+			p.sky.xyz=(simd_float3){value,value,value};
+			if(frame>=335) {
+				_Float16 raw[4]={value,value,value,1};
+				fill(e,s->raw,raw,8);
+			}
+			if(frame==425) p.lightDir.xyz=(simd_float3){sinf(.003),cosf(.003),0};
+			if(frame==426) {
+				const uint8_t changed=255;const _Float16 unlit[4]={0,0,0,1};
+				fill(e,s->raw,unlit,8);fill(e,s->reactive,&changed,1);
+			}
+			giPixelDenoise(s,mc_frame_cmd(e),&p,&g->current);
+			if(frame==333 || frame==408 || frame>=425) {
+				float *history=pixels(e,s->filter.color[s->filter.read]);
+				if(frame==333) age=history[center+3];
+				if(frame==408) lag=fabsf(history[center]-value)/value;
+				if(frame==425) turning=history[center+3];
+				if(frame==426) edited=fmaxf(history[center],fabsf(history[center+3]-1));
+				free(history);
+			} else if(!(frame%12)) finish(e);
+		}
+	}
+	printf("STEADY-LIGHT settled_age=%.1f sky_ramp_relative_lag=%.4f rotating_sun_age=%.1f edit_error=%.4f\n",age,lag,turning,edited);
+	check(age>=319 && lag<.075 && turning<=8.1 && edited==0,
+	      "fixed planes converge, follow daylight and reject edited light immediately");
 }

@@ -420,6 +420,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 }
 #include "filter.h"
 #include "transmission.h"
+#include "nearby_area.h"
 #include "reflections.h"
 #include "moving.h"
 #include "emitteredits.h"
@@ -455,6 +456,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 }
 
 #include "upsampling.h"
+#include "railplacement.h"
 #include "reusekeys.h"
 static void checkPreparation(Ctx *ctx, NSString *source) {
 	char err[4096] = {};
@@ -484,6 +486,7 @@ static void checkPreparation(Ctx *ctx, NSString *source) {
 	check(waitForPreparation(job,err,sizeof(err))==-1 && strstr(err,"shader"),"compiler failure reaches the render thread");
 	mc_gipixel_end_prepare(job);
 }
+
 int main(int argc, char **argv) {
 	@autoreleasepool {
 		Ctx ctx = {0};
@@ -611,6 +614,37 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_STEADY_LIGHT_ONLY")) {
+			steadyLightResponse(s, g, &enc, p, z);
+			return 0;
+		}
+		if (getenv("GI_TEXTURE_ONLY")) {
+			checkPrimaryTexture(s, g, &enc, p, scene, depth);
+			return 0;
+		}
+		if (getenv("GI_FRAME_EDGE_ONLY")) {
+			checkProjectionBoundary(s, g, &enc, scene, depth, p, 0);
+			GiFarState *outer = mc_fargi_new(&ctx);
+			connectionWorld(outer,false,false,68,false);
+			check(mc_gipixel_set_far(s,outer), "attach the surrounding heightfield");
+			// The camera faces straight down at an opaque, flat distant roof.
+			p.view = (simd_float4x4){.columns={{1,0,0,0},{0,0,1,0},{0,-1,0,0},{0,0,0,1}}};
+			p.grid.y = -9;
+			uint16_t top = 0xc400u + (2u << 10) + 1023u;
+			memcpy(a+3,&top,sizeof(top)); fill(&enc,s->material,a,8);
+			checkProjectionBoundary(s, g, &enc, scene, depth, p, 2);
+			mc_gipixel_set_far(s,NULL); mc_fargi_free(outer);
+			return 0;
+		}
+		if (getenv("GI_ALTERNATE_MODEL_ONLY")) {
+			alternateRailHistory(s,g,&enc,p,cells,&gp,z);
+			return 0;
+		}
+		if (getenv("GI_RAIL_SEAMS")) checkRailSeams(&ctx,source);
+		if (getenv("GI_RAILS_ONLY")) {
+			checkRailPlacement(s,g,&enc,scene,depth,p,cells,&gp);
+			return 0;
+		}
         if (getenv("GI_REUSE_EDITS")) {
             reuseKeyCases(&ctx,source);
             reuseEdits(s,g,&enc,scene,depth,p,cells,&gp);return 0;
@@ -620,6 +654,12 @@ int main(int argc, char **argv) {
         }
 		if (getenv("GI_REUSE_ONLY")) {
 			reuseCorridor(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+		}
+		if (getenv("GI_SELF_EMISSION_ONLY")) {
+			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=1,"create composition pipeline");
+			finish(&enc);
+			checkEmitterCoverage(s,g,&enc,scene,depth,p,cells,&gp,z);
+			return 0;
 		}
 		if (getenv("GI_UPSAMPLE_ONLY")) {
 			check(mc_gipixel_resolve(s,g,&enc,scene,depth,&p)>=2,"create composition pipeline");
@@ -652,7 +692,8 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_POINT_GROUPS_ONLY")) {
 			checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
-			checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z);
+			checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z,false);
+			checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z,true);
 			return 0;
 		}
 		if (getenv("GI_FIXED_GUIDES_ONLY")) {
@@ -686,8 +727,11 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_DARK_REFLECTANCE_ONLY")) {
-			checkDarkReflectance(s,g,&enc,scene,depth,p,z,neural);
+			checkDarkReflectance(s,g,&enc,scene,depth,p,cells,&gp,z,neural);
 			return 0;
+		}
+		if (getenv("GI_CUT_ONLY")) {
+			turnedWallHistory(s,g,&enc,scene,depth,p); return 0;
 		}
 		if (getenv("GI_FILTER_ONLY")) {
 			filterEdges(s,&enc,p,z);
@@ -701,6 +745,7 @@ int main(int argc, char **argv) {
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,0);
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,1);
 			manyLights(s,g,&enc,scene,depth,p,cells,&gp,z,3.f/9.f);
+			checkNearbyArea(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
 		if (getenv("GI_SEPARATED_EDITS")) {
@@ -985,10 +1030,12 @@ int main(int argc, char **argv) {
 		check(fabs(readMean(&enc, scene, 3, 0) - 2.375) < .0001, "preserve upstream foliage alpha");
 		checkPlacedLightColors(s,g,&enc,scene,depth,p,cells,&gp,z);
 		checkPlacedLightGroups(s,g,&enc,scene,depth,p,cells,&gp,z);
-		checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z);
+		checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z,false);
+		checkIndirectPanel(s,g,&enc,scene,depth,p,cells,&gp,z,true);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 0);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 1);
 		manyLights(s, g, &enc, scene, depth, p, cells, &gp, z, 3.f/9.f);
+		checkNearbyArea(s,g,&enc,scene,depth,p,cells,&gp,z);
 		fluidFaces(g, cells, &gp);
 		authoredLight(s, g, &enc, scene, depth, p, cells, &gp, z);
 		sparseEmitterTest(s, g, &enc, scene, depth, p, cells, &gp, z);
@@ -1009,7 +1056,8 @@ int main(int argc, char **argv) {
 		checkConstantDenoiserGuides(&enc,s);
 		// A resource resize starts with empty guides and cannot reuse the previous room's history.
 		if (s->w<w && s->h<h) checkThinUpsample(s,g,&enc,scene,depth,p);
-		checkDarkReflectance(s,g,&enc,scene,depth,p,z,neural);
+		checkEmitterCoverage(s,g,&enc,scene,depth,p,cells,&gp,z);
+		checkDarkReflectance(s,g,&enc,scene,depth,p,cells,&gp,z,neural);
 		check(mc_gipixel_begin(s, &enc, w + 2, h + 2, w + 2, h + 2, 2, 0) > 0, "resize targets");
 		finish(&enc);
 		check(s->reset && s->w == (w + 3) / 2, "resize resets denoising history");
@@ -1038,9 +1086,38 @@ int main(int argc, char **argv) {
 		      s->raw == fortyRaw && !s->reset && s->renderW == 184 && s->renderH == 127,
 		      "40% retains its grid and history during small DRS changes");
 		finish(&enc);
+		// A brief or interrupted decrease keeps the compute history. Sustained pressure
+		// under Auto must eventually honor the requested number of rays.
+		for (int i=0; i<8; i++)
+			check(mc_gipixel_begin_scaled(s,&enc,197,137,170,118,2,5,3) == forty, "short DRS drop keeps GI history");
+		check(mc_gipixel_begin_scaled(s,&enc,197,137,197,137,2,5,3) == forty, "viewport recovery clears delayed resize");
+		for (int i=0; i<11; i++)
+			check(mc_gipixel_begin_scaled(s,&enc,197,137,170,118,2,5,3) == forty, "interrupted DRS pressure starts a new count");
+		uint64_t reduced = mc_gipixel_begin_scaled(s,&enc,197,137,170,118,2,5,3);
+		check((reduced >> 32) == 68 && (uint32_t)reduced == 48 && s->reset, "sustained compute DRS drop reduces traced pixels");
+		finish(&enc);
+		s->reset = 0;
+		check(mc_gipixel_begin_scaled(s,&enc,197,137,181,125,2,5,3) == reduced && !s->reset,
+		      "small DRS recovery preserves the new compute history");
+		finish(&enc);
 		uint64_t third = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 1, 3, 3);
 		finish(&enc);
 		check((third >> 32) == 66 && (uint32_t)third == 46 && s->reset, "33% after 40% clears history");
+		uint64_t lowGrid = mc_gipixel_begin_scaled(s,&enc,257,161,145,91,1,2,3);
+		finish(&enc);
+		for (int i=0; i<119; i++) {
+			check(mc_gipixel_begin_scaled(s,&enc,257,161,185,117,1,2,3) == lowGrid, "brief DRS recovery retains ray history");
+			finish(&enc);
+		}
+		uint64_t recoveredGrid = mc_gipixel_begin_scaled(s,&enc,257,161,185,117,1,2,3);
+		check((recoveredGrid >> 32) == 77 && (uint32_t)recoveredGrid == 48 && s->reset, "persistent DRS recovery increases the ray budget in small steps");
+		finish(&enc);
+		s->reset = 0;
+		for (int i=0; i<24; i++) {
+			check(mc_gipixel_begin_scaled(s,&enc,257,161,145,91,1,2,3) == recoveredGrid && !s->reset,
+			      "a return to the previous DRS budget preserves the newly grown grid");
+			finish(&enc);
+		}
 		printf("PASS hardware PTGI: bounce, denoising, foreground rejection, motion vectors, torch visibility, "
 		       "offscreen doorway, foliage alpha, resizing and DRS\n");
 

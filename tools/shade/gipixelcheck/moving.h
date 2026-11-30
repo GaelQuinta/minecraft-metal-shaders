@@ -26,6 +26,77 @@ static double expectedMoving(simd_float3 receiver, MovingTestSource source) {
 	return .8 * curve * fmax(offset.z / d, 0) * fmin(1, fmax(0, source.position.w - 2 - d));
 }
 
+// The camera's own light and a colored placed source have separate visibility.
+static void handAndPlacedLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                               GiPixelParams p, GiCell *cells, GiParams *gp, float z, MovingTestFrame *frame) {
+	const int side = gp->info[0];
+	const simd_float3 placedPosition = {16.5, 8.5, 12.5}, placedPower = {.88, .546, 1.29};
+	p.settings = (simd_float4){0, 1, 0, 3};
+	p.sky = p.sun = (simd_float4){0};
+	p.moving = (simd_float4){2.4, 1.2, .48, 1};
+	MovingTestSource *hand = &frame->lights[0];
+	*hand = (MovingTestSource){.position = {0, 0, 0, 14}, .shape = {1.5, 1, 0, 0}, .volume = {0, 0, 0, -1}};
+	for (int shutter = 0; shutter <= 1; shutter++) {
+		memset(cells, 0, side * side * side * sizeof(*cells));
+		for (int y = 0; y < side; y++) for (int x = 0; x < side; x++) {
+			cells[giIndex(x, y, 6, side)].albedo[3] = 1;
+			if (shutter) cells[giIndex(14, y, x, side)].albedo[3] = 1;
+		}
+		memcpy(cells[giIndex(16, 8, 12, side)].emission, &placedPower, 3 * sizeof(float));
+		publish(g, cells, gp);
+		for (int step = 0; step <= 2; step++) {
+			float power = 1 - .5f * step;
+			movingMask(frame, power > 0, 0);
+			p.moving.w = power > 0;
+			hand->color.xyz = (simd_float3){power, power, power};
+			p.control = (simd_uint4){1, 2, 12157 + step, 1};
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "trace competing placed and held lights");
+			float *raw = pixels(enc, s->raw);
+			double maxError = 0;
+			for (int y = s->h/4; y < 3*s->h/4; y++) for (int x = s->w/4; x < 3*s->w/4; x++) {
+				int rx = (x + .5f) * p.screen.x / s->w, ry = (y + .5f) * p.screen.y / s->h;
+				simd_float4 q = simd_mul(p.invViewProj, (simd_float4){(rx+.5f)*2/p.screen.x-1, (ry+.5f)*2/p.screen.y-1, z, 1});
+				simd_float3 receiver = q.xyz/q.w;
+				receiver.z += .003f;
+				simd_float3 delta = placedPosition - (receiver - p.grid.xyz);
+				float d2 = simd_length_squared(delta);
+				simd_float3 value = p.moving.xyz * (power * expectedMoving(receiver, *hand));
+				if (!shutter) value += .8f * placedPower * (delta.z / (d2 * sqrtf(d2)));
+				for (int k = 0; k < 3; k++) maxError = fmax(maxError, fabs(raw[4*(x+y*s->w)+k] - value[k]));
+			}
+			free(raw);
+			printf("HELD-COMPETITION shutter=%d hand=%.1f max_rgb_error=%.7f\n", shutter, power, maxError);
+			check(maxError < .00005, "one primary path keeps each visible source's RGB and follows putting away the torch");
+		}
+	}
+	// The shutter hides the placed source. Only the held lamp emits red, so
+	// its current contribution can be checked while another mobile joins or leaves.
+	frame->lights[33] = (MovingTestSource){.position = {0, 0, -2, 14}, .color = {0, 1, 0, 1},
+	                                      .shape = {.75, 0, 0, 0}, .volume = {0, 0, 0, -1}};
+	p.settings.z = 2;
+	double fullRed = 0;
+	for (int f = 0; f < 36; f++) {
+		bool other = f >= 12 && f < 32;
+		float power = f < 22 || f >= 28 ? 1 : f == 22 ? .5 : 0;
+		movingMask(frame, power > 0, other ? 2 : 0);
+		hand->color.xyz = (simd_float3){power, power, power};
+		p.moving.w = power > 0 ? 2 : other;
+		p.control = (simd_uint4){1, 2, 47111 + f, f == 0};
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 3, "compute with changing held and mobile lights");
+		check(s->separatedHand == (power > 0), "ordinary moving lights keep the usual filter inputs");
+		double red = readMean(enc, s->output, 0, 0);
+		if (f == 0) fullRed = readMean(enc, s->raw, 0, 0);
+		check(fullRed > .005 && fabs(red - fullRed * power) < .00002,
+		      "changing source membership, dimming and removal retain the current hand radiance");
+	}
+	p.settings.z = 1;
+	p.control.z++;
+	int automatic = mc_gipixel_resolve(s, g, enc, scene, depth, &p);
+	check(automatic == (s->denoiser ? 2 : 3) && s->separatedHand == !s->denoiser,
+	      "only the compute backend separates the held light");
+	check(fabs(readMean(enc, s->raw, 0, 0) - fullRed) < .00002, "automatic retains full physical raw radiance");
+}
+
 static void movingLightsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                              GiPixelParams p, GiCell *cells, GiParams *gp, float z) {
 	int n = gp->info[0];
@@ -157,6 +228,7 @@ static void movingLightsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 	double red = readMean(enc,s->raw,0,0), green = readMean(enc,s->raw,1,0);
 	printf("MOVING white lamp red wall red=%.7f green=%.7f direct=%.7f\n",red,green,reference[0]);
 	check(red > green + .002 && fabs(green - reference[0]) < .002, "indirect path carries red from offscreen material");
+	handAndPlacedLight(s, g, enc, scene, depth, p, cells, gp, z, frame);
 	[testMoving release];
 	testMoving = nil;
 }

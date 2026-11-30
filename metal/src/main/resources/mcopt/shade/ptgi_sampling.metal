@@ -105,6 +105,14 @@ static float2 giScreenSample(uint2 xy, uint pixel, uint index) {
 // Emitter, face and position each use a separate stream. A fresh pseudorandom
 // rotation over time decouples these dimensions from the primary direction.
 struct GiSamplePixel { uint2 xy; uint index; bool active; };
+// Third Sobol coordinate at five bits. The other two select the emitter bin and its member.
+constant uchar giVisibilityOrder[32] = {0, 16, 8, 24, 20, 4, 28, 12, 30, 14, 22, 6, 10, 26, 2, 18, 15, 31, 7, 23, 27, 11, 19, 3, 17, 1, 25, 9, 5, 21, 13, 29};
+// Independently shift each pixel's 32-path block and jitter within its chosen stratum.
+static float giPrimaryVisibilityChoice(GiSamplePixel sample, float uniform, uint stream) {
+	uint pixel = giHash(sample.xy.x ^ giHash(sample.xy.y) ^ stream);
+	uint shift = giHash((sample.index >> 5u) ^ pixel) & 31u;
+	return (float(giVisibilityOrder[sample.index & 31u] ^ shift) + uniform) * (1. / 32.);
+}
 static float2 giLightPair(GiSamplePixel sample, uint stream, bool paired = false) {
 	uint salt=giHash(stream*0x7f4a7c15u);
 	uint2 tile=sample.xy>>5u;
