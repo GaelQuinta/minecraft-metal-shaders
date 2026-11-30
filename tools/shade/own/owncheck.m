@@ -68,16 +68,24 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	return cv;
 }
 
-static void pso(int kind, MTLPixelFormat color, int shade) {
+static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool waterGi) {
 	int frag = kind & 15;
 	gShade = shade;
 	int hdr = shade && (color == MTLPixelFormatRGBA16Float || color == MTLPixelFormatRG11B10Float);
 	NSString *fname = frag == 6 ? @"own_fs_alpha" : frag == 2 ? @"own_fs_flat" : @"own_fs";
 	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 	pd.vertexFunction = fnc(@"own_vs", stageConstants(kind, 1, 0));
-	pd.fragmentFunction = fragLib ? fncIn(fragLib, @"shade_own_fs", stageConstants(kind, 0, hdr)) : fnc(fname, stageConstants(kind, 0, hdr));
+	MTLFunctionConstantValues *fragmentConstants = stageConstants(kind, 0, hdr);
+	if (capture) [fragmentConstants setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
+	if (waterGi) [fragmentConstants setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
+	pd.fragmentFunction = fragLib ? fncIn(fragLib, @"shade_own_fs", fragmentConstants) : fnc(fname, fragmentConstants);
 	if (!pd.vertexFunction || !pd.fragmentFunction) return;
 	pd.colorAttachments[0].pixelFormat = color;
+	if (capture) {
+		pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
+		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
+	}
 	pd.colorAttachments[0].writeMask = frag == 6 ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
 	if (frag == 3) {
 		pd.colorAttachments[0].blendingEnabled = YES;
@@ -91,11 +99,17 @@ static void pso(int kind, MTLPixelFormat color, int shade) {
 	NSError *e = nil;
 	MTLAutoreleasedRenderPipelineReflection refl = nil;
 	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionBindingInfo reflection:&refl error:&e];
-	if (!p) { printf("FAIL pso kind 0x%x format %d hdr %d: %s\n", kind, (int) color, hdr, e.localizedDescription.UTF8String); fails++; return; }
+	if (!p) { printf("FAIL pso kind 0x%x format %d hdr %d capture %d: %s\n", kind, (int) color, hdr, capture, e.localizedDescription.UTF8String); fails++; return; }
 	// fragment bindings: report the buffer / texture slots the stage reads (they must be the shade layout with "shade")
 	NSMutableString *b = [NSMutableString string];
 	for (id<MTLBinding> x in refl.fragmentBindings) if (x.used) [b appendFormat:@" %@:%d", x.type == MTLBindingTypeBuffer ? @"b" : x.type == MTLBindingTypeTexture ? @"t" : x.type == MTLBindingTypeSampler ? @"s" : @"?", (int) [(id) x index]];
-	printf("OK   pso kind 0x%08x format %3d hdr %d %s fragment%s\n", kind, (int) color, hdr, fragLib ? "shade_own_fs" : "own", b.UTF8String);
+	for (id<MTLBinding> x in refl.fragmentBindings) {
+		if (x.used && x.type == MTLBindingTypeTexture && [(id)x index] == 32 && !waterGi) {
+			printf("FAIL ordinary terrain requires the GI water texture (kind 0x%x)\n", kind);
+			fails++;
+		}
+	}
+	printf("OK   pso kind 0x%08x format %3d hdr %d capture %d %s fragment%s\n", kind, (int) color, hdr, capture, fragLib ? "shade_own_fs" : "own", b.UTF8String);
 }
 
 int main(int argc, const char **argv) {
@@ -179,7 +193,7 @@ int main(int argc, const char **argv) {
 		MTLPixelFormat formats[] = {MTLPixelFormatRGBA16Float, MTLPixelFormatRG11B10Float, MTLPixelFormatBGRA8Unorm};
 		t0 = [NSDate date];
 		for (int k = 0; k < (int) (sizeof kinds / sizeof kinds[0]); k++)
-			for (int f = 0; f < 3; f++) pso(kinds[k], formats[f], shade);
+			for (int f = 0; f < 3; f++) pso(kinds[k], formats[f], shade, false, false);
 		printf("%s  %d failures (pipelines %.0f ms)\n", fails ? "FAIL" : "OK  ", fails, -[t0 timeIntervalSinceNow] * 1000);
 		// the shaded fragment stage's libraries, linked with own_vs
 		int oKinds[] = {0, 1, 1 << 18, 1 | 1 << 18, (1 << 18) | (1 << 19), 1 | (1 << 18) | (1 << 19), (1 << 18) | (1 << 25), (1 << 18) | (1 << 11), (1 << 18) | (1 << 12)};
@@ -195,7 +209,11 @@ int main(int argc, const char **argv) {
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
-				for (int f = 0; f < 2; f++) pso(ks[k], formats[f], 1);
+				for (int f = 0; f < 2; f++) {
+					pso(ks[k], formats[f], 1, false, false);
+					pso(ks[k], formats[f], 1, true, false);
+					if (translucent) pso(ks[k], formats[f], 1, true, true);
+				}
 			printf("%s  %s (%.0f ms compile)\n", fails == failsBefore ? "OK  " : "FAIL", argv[a], fms);
 			fragLib = nil;
 		}

@@ -8,7 +8,7 @@ public class OwnDump {
 	public static void main(String[] a) throws Exception {
 		Path out = Path.of(a[0]);
 		Files.createDirectories(out);
-		String terrain = new String(OwnDump.class.getResourceAsStream("/mcopt/own/terrain.metal").readAllBytes());
+		String terrain = ShadeMsl.expandTerrainWind(new String(OwnDump.class.getResourceAsStream("/mcopt/own/terrain.metal").readAllBytes()));
 		// indie: mesh.exactPos (OWN_EXACT_POS) and mesh.qrec (OWN_QREC) on; vcount, tflat, tprobe off; A1_SH default
 		String defines = "#define OWN_EXACT_POS 1\n#define OWN_QREC 1\n";
 		Files.writeString(out.resolve("own_plain.metal"), defines + terrain);
