@@ -13,10 +13,15 @@
 		"ShadeTaaGameRendererMixin",
 		"ShadeTaaCameraMixin",
 		"ShadePauseScreenMixin",
+		"PathGiKeyOptionsMixin",
 		"ShadeOitMixin",
 		"ShadeDebugMixin",
 		"ShadeWindowMixin",
 		"ShadeWindowAccessor",
+		"PathGiLevelMixin",
+		"PathGiSkyLightMixin",
+		"PathGiEntityFrustumMixin",
+		"GiSpriteAccess",
 		"ShadePbrSpritesMixin"
 	],
 	"injectors": {

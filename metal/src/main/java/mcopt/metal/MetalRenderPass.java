@@ -347,7 +347,9 @@ final class MetalRenderPass implements RenderPassBackend {
 		if (indexCount <= 0 || instanceCount <= 0) return; // an empty draw (Metal's validation rejects zero counts)
 		Native.drawIndexed(this.enc, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
 		MetalDrawTap.Listener tap = MetalDrawTap.listener;
-		if (tap != null && this.formats != null) this.tap(tap, Objects.requireNonNull(this.pipeline), indexCount, vertexOffset);
+		MetalDrawTap.EntityListener entityTap = MetalDrawTap.entityListener;
+		if (this.formats != null && (tap != null || entityTap != null))
+			this.tap(tap, instanceCount == 1 && firstInstance == 0 ? entityTap : null, Objects.requireNonNull(this.pipeline), indexCount, firstIndex, vertexOffset);
 	}
 
 	/**
@@ -355,12 +357,21 @@ final class MetalRenderPass implements RenderPassBackend {
 	 * byte offset, quad count and "Sampler0" texture. The quads are vertexOffset.. + indexCount / 6 * 4 (the game's sequential
 	 * quad indices, or a sorted permutation of the same quads).
 	 */
-	private void tap(MetalDrawTap.Listener tap, MetalPipeline p, int indexCount, int vertexOffset) {
+	private void tap(MetalDrawTap.Listener tap, MetalDrawTap.EntityListener entityTap, MetalPipeline p, int indexCount, int firstIndex, int vertexOffset) {
 		GpuBufferSlice vb = this.vertexBuffer0;
 		if (p.tapUv < 0 || vb == null || this.delegate != null) return;
 		if (!(this.bound[p.tapSampler] instanceof TextureViewAndSampler ts)) return;
-		tap.draw(p.name, this.encoder.use(vb.buffer()).handle, vb.offset() + (long) vertexOffset * p.tapStride, indexCount / 6, p.tapStride, p.tapUv,
-			((MetalTexture.View) ts.view()).handle);
+		long buffer = this.encoder.use(vb.buffer()).handle;
+		long offset = vb.offset() + (long)vertexOffset * p.tapStride;
+		long skin = ((MetalTexture.View) ts.view()).handle;
+		if (tap != null) tap.draw(p.name,buffer,offset,indexCount/6,p.tapStride,p.tapUv,skin);
+		if (entityTap != null && p.tapActorCompatible && firstIndex >= 0 && firstIndex % 6 == 0 && indexCount % 6 == 0) {
+			long firstQuad = (long)(firstIndex / 6) * 4;
+			long start = offset + firstQuad * p.tapStride;
+			long bytes = (long)(indexCount / 6) * 4 * p.tapStride;
+			if (start >= vb.offset() && start - vb.offset() <= vb.length() - bytes)
+				entityTap.draw(p.name, buffer, start, indexCount / 6, p.tapStride, p.tapUv, p.tapColor, skin);
+		}
 	}
 
 	/**

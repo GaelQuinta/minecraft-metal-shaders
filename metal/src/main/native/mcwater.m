@@ -161,12 +161,19 @@ static id<MTLTexture> copyTarget(Ctx *ctx, id<MTLTexture> old, id<MTLTexture> li
 }
 
 // Binds the copies (or the dummies) and the parameters into enc's open render encoder, fragment stage.
+extern id<MTLTexture> mc_gipixel_water_light(void);
+id<MTLTexture> mc_water_gi_light(void) {
+	return water && water->params.state[0] > 0.5f ? mc_gipixel_water_light() : nil;
+}
+
 void mc_water_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	WaterState *s = water;
 	if (!r || !s) return;
 	int valid = s->params.state[0] > 0.5f;
 	[r setFragmentTexture:valid ? s->color : s->dummyColor atIndex:18];
+	id<MTLTexture> traced = mc_water_gi_light();
+	if (traced) [r setFragmentTexture:traced atIndex:32];
 	[r setFragmentTexture:valid ? s->depth : s->dummyDepth atIndex:19];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? s->waves : s->dummyColor atIndex:20];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? (s->detailBaked && s->detail ? s->detail : s->waves) : s->dummyColor atIndex:22];

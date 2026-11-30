@@ -136,6 +136,10 @@ public final class ShadeFoliage {
 		return classOf(id); // (leaves, vines, saplings and the small plants: the block's id is its vanilla sprite's name)
 	}
 
+	static int tracedPlantClass(BlockState state) {
+		return classOfBlock(BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath(), state);
+	}
+
 	private static volatile IdentityHashMap<Block, Boolean> rooted;
 
 	/**

@@ -32,6 +32,11 @@ public final class MetalDrawTap {
 		void draw(String pipeline, long vertexBuffer, long firstVertex, int quads, int stride, int uvOffset, long texture);
 	}
 
+	public interface EntityListener {
+		void draw(String pipeline, long buffer, long offset, int quads, int stride, int uv, int color, long texture);
+	}
+	// Set and consumed on the render thread.
+	public static @Nullable EntityListener entityListener;
 	public static volatile @Nullable Listener listener;
 
 	private MetalDrawTap() {

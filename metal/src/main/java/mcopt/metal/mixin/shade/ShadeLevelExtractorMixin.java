@@ -38,6 +38,11 @@ abstract class ShadeLevelExtractorMixin {
 	@Shadow
 	private @Nullable ClientLevel level;
 
+	@Inject(method = "setLevel", at = @At("RETURN"))
+	private void mcopt$closeGiOnDisconnect(ClientLevel level, CallbackInfo ci) {
+		if (level == null) mcopt.metal.shade.ShadePathGi.close();
+	}
+
 	@Inject(method = "extractVisibleEntities", at = @At("HEAD"))
 	private void mcopt$beginEntityCull(Camera camera, Frustum frustum, DeltaTracker deltaTracker, LevelRenderState output, CallbackInfo ci) {
 		if (!ShadeEntityCull.ON || this.level == null) return;

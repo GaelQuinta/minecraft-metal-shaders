@@ -113,6 +113,8 @@ struct ShadeLook {
 	// chromatic dispersion (the hue shift per octave and the outer mip's split: shade_post.metal's bloom passes). 0 = off (and
 	// y/z are 0 unless the player or the profile turns them on), and the other styles keep their exact numbers.
 	float4 fantasyMagic;   // 1200
+	float4 giScene;       // 1216 camera-relative scene origin, width in blocks (0 before publication)
+	float4 giControl;     // 1232 x = entity receivers, z = pixel capture active, w = replacing baked block light
 };
 
 // ShadeLook.tier.y feature bits

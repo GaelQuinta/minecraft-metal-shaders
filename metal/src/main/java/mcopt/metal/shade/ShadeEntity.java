@@ -72,7 +72,27 @@ public final class ShadeEntity {
 	 */
 	private static final ThreadLocal<boolean[]> VERTEX_LIT = ThreadLocal.withInitial(() -> new boolean[1]);
 	private static final Set<String> LOGGED = ConcurrentHashMap.newKeySet();
-	private static volatile @Nullable String library;
+	private static volatile @Nullable String library, receiverLibrary;
+	private static final String GI_SOURCE = "#define MCOPT_GI_ENTITY\n";
+
+	/** True only for adapted fragment sources with actual GI outputs. Fallback and glint variants can share a pipeline name. */
+	public static boolean writesGiGuides(String source) { return source.startsWith(GI_SOURCE); }
+
+	private static boolean opaqueReceiver(String name) {
+		return switch (name) {
+			case "minecraft:pipeline/entity_solid", "minecraft:pipeline/entity_solid_offset_forward",
+				"minecraft:pipeline/entity_cutout", "minecraft:pipeline/entity_cutout_cull", "minecraft:pipeline/entity_cutout_z_offset",
+				"minecraft:pipeline/entity_cutout_dissolve", "minecraft:pipeline/armor_cutout_no_cull",
+				"minecraft:pipeline/item_cutout", "minecraft:pipeline/solid_block", "minecraft:pipeline/cutout_block" -> true;
+			default -> false;
+		};
+	}
+
+	private static String receiverLibrary() {
+		String l = receiverLibrary;
+		if (l == null) receiverLibrary = l = ShadeMsl.prelude() + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
+		return l;
+	}
 
 	private ShadeEntity() {
 	}
@@ -141,11 +161,11 @@ public final class ShadeEntity {
 	private static final Pattern FRAG_COLOR = Pattern.compile("float4 (\\w+) \\[\\[color\\(0\\)\\]\\]");
 
 	/** The HDR variant's fragment stage, patched, or null to take the M2 path (ShadeMsl.hdrFragment). */
-	static @Nullable String fragment(String pipelineName, String msl, boolean hand) {
+	static @Nullable String fragment(String pipelineName, String msl, boolean hand, boolean capture) {
 		boolean[] lit = VERTEX_LIT.get();
 		if (!ON || !lit[0]) return null;
 		lit[0] = false;
-		return fragmentPatch(pipelineName, msl, hand);
+		return fragmentPatch(pipelineName, msl, hand, capture && opaqueReceiver(pipelineName));
 	}
 
 	static @Nullable String fragmentPatch(String pipelineName, String msl) {
@@ -154,6 +174,10 @@ public final class ShadeEntity {
 
 	/** hand: the first-person hand's variant (display-referred output into RGBA8, no fog). */
 	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand) {
+		return fragmentPatch(pipelineName, msl, hand, false);
+	}
+
+	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture) {
 		if (!PIPELINES.containsKey(pipelineName)) return null;
 		String in = struct(msl, "main0_in"), outS = struct(msl, "main0_out");
 		Matcher dt = DT_PARAM.matcher(msl), fog = FOG_PARAM.matcher(msl), color = FRAG_COLOR.matcher(outS == null ? "" : outS);
@@ -194,15 +218,20 @@ public final class ShadeEntity {
 		String modulator = hasDt ? dt.group(1) + ".ColorModulator" : "float4(1.0)";
 		String fogV = hasFog ? "float4(" + fog.group(1) + ".FogEnvironmentalStart, " + fog.group(1) + ".FogEnvironmentalEnd, " + fog.group(1)
 			+ ".FogRenderDistanceStart, " + fog.group(1) + ".FogRenderDistanceEnd)" : "float4(1e6, 1e6, 1e6, 1e6)";
-		String shade = "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
+		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
-			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS);\n    ";
+			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS" + (capture ? ", gi" : "") + ");\n    ";
+		if (capture) shade += "out.mcoptGiMaterial = gi.material; out.mcoptGiDepth = gi.depth; out.mcoptGiReplaced = gi.replaced;\n    ";
 		String patched = msl.substring(0, close) + params + msl.substring(close, ret) + shade + msl.substring(ret);
 		// the four extra inputs, at the end of main0_in
 		int inAt = patched.indexOf("struct main0_in\n{");
 		int inEnd = patched.indexOf("};", inAt);
 		patched = patched.substring(0, inEnd) + OUT_MEMBERS + patched.substring(inEnd);
-		return "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + library() + patched;
+		if (capture) {
+			int end = patched.indexOf("};", patched.indexOf("struct main0_out\n{"));
+			patched = patched.substring(0, end) + "    half4 mcoptGiMaterial [[color(1)]];\n    float mcoptGiDepth [[color(2)]];\n    half4 mcoptGiReplaced [[color(3)]];\n" + patched.substring(end);
+		}
+		return (capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
 	}
 
 }

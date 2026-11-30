@@ -387,6 +387,12 @@ public final class ShadeTaa {
 
 	private final ShadeMotion motion = new ShadeMotion();
 
+	/** Supply interpolated object translations to a denoiser while this world frame is active. */
+	public void writeEntityMotion(long destination, int capacity) {
+		if (!this.swapped || !ShadeMotion.ON) return;
+		this.motion.write(destination, capacity);
+		MemoryUtil.memPutInt(destination + 4, 1);
+	}
 	/** Movers (entities that moved since last frame) this frame, for logs. */
 	public int movers() {
 		return this.motion.count;
