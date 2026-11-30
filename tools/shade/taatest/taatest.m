@@ -30,7 +30,9 @@ typedef struct {
 	simd_float4x4 invCur, prevVP;
 	simd_float4 curRowW, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj; // prevVP x invCur (FT2.8)
+	simd_float4 leafNow, leafPrev, leafCam;
 } Params;
+_Static_assert(sizeof(Params) == 352, "TaaParams shader ABI");
 
 static NSString *sceneSource = @
 	"#include <metal_stdlib>\n"
