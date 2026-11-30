@@ -1,0 +1,334 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.IdentityHashMap;
+import java.util.Locale;
+import java.util.Map;
+import mcopt.metal.MetalBridge;
+import mcopt.metal.own.OwnPalette;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.Palette;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
+import static java.lang.foreign.ValueLayout.*;
+
+/** Incrementally snapshots loaded sections. GPU builds publish immutable geometry and its matching origin together. */
+final class ShadeChunkGi {
+	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
+	private static final long SCAN_BUDGET_NS = 950_000;
+	private static boolean architecture = true, meadow, folded;
+	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
+	private static int plantFaces;
+	private static final ShadeGiSections sections = new ShadeGiSections();
+	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
+	private static ShadeEndColumns.Column scanningColumn;
+	private static boolean end;
+	private static final Map<BlockState, float[]> shapes = new IdentityHashMap<>();
+	private static final float[] NO_SHAPE = {};
+	private static final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+	private static final int[] indices = new int[CELL_COUNT];
+	private static Palette<BlockState> palette;
+	private static final BlockState AIR = Blocks.AIR.defaultBlockState();
+
+	private static long state, scanRevision, nextPublish, nextLog, nextChunkCheck;
+	private static int x, y, z, side, jobX, jobY, jobZ, jobSide, cursor, boxCount;
+	private static ShadeGiSections.Section scanning;
+	private static ByteBuffer cells, boxes;
+	private static boolean valid, changed;
+	private static float pbrStrength;
+	private static float lightStrength;
+	private static double scanMs, submitMs, frameTotalMs, framePeakMs;
+	private static long frameCount;
+
+	private static final class Native {
+		static MethodHandle fn(String name, MemoryLayout result, MemoryLayout... args) {
+			return Linker.nativeLinker().downcallHandle(MetalBridge.library().find(name).orElseThrow(), FunctionDescriptor.of(result, args));
+		}
+		static MethodHandle action(String name, MemoryLayout... args) {
+			return Linker.nativeLinker().downcallHandle(MetalBridge.library().find(name).orElseThrow(), FunctionDescriptor.ofVoid(args));
+		}
+		static final MethodHandle NEW = fn("mc_gi_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			POLL = fn("mc_gi_poll_publish", JAVA_INT, JAVA_LONG, JAVA_INT),
+			DETAIL = fn("mc_gi_details", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
+			MODELS = fn("mc_gi_model_registry", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			PUT = fn("mc_gi_chunk_put_models", JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT),
+			SUBMIT = fn("mc_gi_chunks_submit", JAVA_INT, JAVA_LONG, JAVA_LONG),
+			FREE = action("mc_gi_free", JAVA_LONG),
+			TRIM = action("mc_gi_chunks_trim", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
+			STATS = action("mc_gi_chunks_stats", JAVA_LONG, JAVA_LONG);
+	}
+
+	private static int uploadedDetails = -1, uploadedPixels = -1, uploadedModels = -1;
+
+	static synchronized void blockChanged(int x, int y, int z) {
+		sections.refresh(x>>4, y>>4, z>>4, true);
+		if (end) endColumns.blockChanged(x,y,z);
+	}
+	static synchronized void skyChanged(int x, int y, int z) { sections.refresh(x, y, z, true); }
+	static synchronized void sectionChanged(int x, int y, int z) {
+		sections.refresh(x,y,z,false);
+		if (end) endColumns.sectionChanged(x,y,z);
+	}
+
+	static synchronized void close() {
+		valid = changed = false;
+		sections.clear();
+		endColumns.clear();
+		scanningColumn = null;
+		end = false;
+		shapes.clear();
+		scanning = null;
+		palette = null;
+		nextPublish = nextLog = nextChunkCheck = 0;
+		uploadedDetails = uploadedPixels = uploadedModels = -1;
+		side = 0;
+		scanMs = frameTotalMs = framePeakMs = 0;
+		frameCount = 0;
+		if (state != 0) {
+			try { Native.FREE.invokeExact(state); }
+			catch (Throwable e) { throw new IllegalStateException("Cannot release the GI scene", e); }
+			state = 0;
+		}
+		if (cells != null) { MemoryUtil.memFree(cells); cells = null; }
+		if (boxes != null) { MemoryUtil.memFree(boxes); boxes = null; }
+		ShadeGiMaterials.clear();
+	}
+
+	static synchronized void frame(long ctx, ClientLevel level, ShadeFrame frame) throws Throwable {
+		long start = System.nanoTime();
+		if (state == 0) {
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long err = stack.ncalloc(1, 1, 4096);
+				state = (long) Native.NEW.invokeExact(ctx, err, 4096);
+				if (state == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
+			}
+			cells = MemoryUtil.memAlloc(CELL_COUNT * ShadeGiMaterials.STRIDE).order(ByteOrder.LITTLE_ENDIAN);
+			boxes = MemoryUtil.memAlloc(CELL_COUNT * MAX_BOXES * BOX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
+		}
+		ShadePbr.prepareGiMaterials();
+		if (ShadeGiMaterials.reloadChanged()) {
+			// Retire all sections before recycling texture IDs. In-flight GPU work retains its own buffers.
+			close();
+			return;
+		}
+		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
+		float emission = ShadePbr.strength("emission");
+		boolean waterChanged = ShadeGiMaterials.updateWater();
+		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
+		boolean foldPlants = Live.b("mcopt.shade.ptgi.meadowPairs", true);
+		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
+		if (capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
+			pbrStrength != emission || waterChanged || captureModels != architecture) {
+			architecture = captureModels;
+			meadow = capturePlants;
+			folded = foldPlants;
+			lightStrength = strength;
+			pbrStrength = emission;
+			sections.invalidate();
+		}
+		int range = switch (Live.i("mcopt.shade.ptgi.range", 64)) {
+			case 32 -> 32;
+			case 96 -> 96;
+			default -> 64;
+		};
+		end = frame.dimension == ShadeFrame.DIM_END;
+		boolean moved = sections.move(frame.cameraX, frame.cameraY, frame.cameraZ, range);
+		if (end) {
+			if (moved) endColumns.trim(sections);
+			endColumns.refresh(sections);
+		}
+		if (moved) {
+			Native.TRIM.invokeExact(state, sections.x/16, sections.y/16, sections.z/16, sections.side/16);
+			changed = true;
+			if (scanning != null && !sections.contains(scanning)) scanning = null;
+		}
+		// getChunk(..., false) never generates or requests chunks. Also catch unload/reload at the same coordinate.
+		if (moved || start >= nextChunkCheck) {
+			nextChunkCheck = start + 100_000_000L;
+			for (var s : sections.entries()) sections.loaded(s, level.getChunkSource().getChunk(s.key.x(), s.key.z(), ChunkStatus.FULL, false));
+		}
+		int result = (int) Native.POLL.invokeExact(state, 1);
+		if (result < 0) throw new IllegalStateException("Metal acceleration-structure build failed");
+		if (result == 1) {
+			x = jobX; y = jobY; z = jobZ; side = jobSide;
+			valid = true;
+		}
+		if (valid) valid = frame.cameraX >= x+2 && frame.cameraX <= x+side-2 && frame.cameraY >= y+2 && frame.cameraY <= y+side-2
+			&& frame.cameraZ >= z+2 && frame.cameraZ <= z+side-2;
+
+		// Preserve the last coherent scene while building edits. Successive edits cannot starve publication.
+		if (scanning != null && scanning.version != scanRevision) { sections.enqueue(scanning); scanning = null; }
+		long scanStart = System.nanoTime();
+		while (System.nanoTime() - scanStart < SCAN_BUDGET_NS) {
+			if (scanning == null && !startSection(level)) break;
+			if (!scanSection(level, scanStart)) break;
+			uploadSection();
+		}
+		scanMs += (System.nanoTime()-scanStart)/1e6;
+
+		long now = System.nanoTime();
+		if (changed && result != 0 && now >= nextPublish) {
+			int desired = 0;
+			if (sections.ready()) desired = sections.side;
+			else if (sections.side > 64 && (!valid || side < 64) && sections.centerReady(64)) desired = 64;
+			else if (!valid && sections.centerReady(32)) desired = 32;
+			if (desired != 0) publish(desired, now);
+		}
+		if (valid) {
+			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+			look.putFloat(ShadeLook.GI_SCENE, (float)(x-frame.cameraX)).putFloat(ShadeLook.GI_SCENE+4, (float)(y-frame.cameraY))
+				.putFloat(ShadeLook.GI_SCENE+8, (float)(z-frame.cameraZ)).putFloat(ShadeLook.GI_SCENE+12, side);
+		}
+		if (Live.b("mcopt.shade.ptgi.timings", false)) logTimings(start);
+	}
+
+	private static boolean startSection(ClientLevel level) {
+		scanning = sections.take();
+		if (scanning == null) return false;
+		scanRevision = scanning.version;
+		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
+		cursor = boxCount = plantFaces = 0;
+		MemoryUtil.memSet(cells, 0);
+		int index = scanning.key.y() - level.getMinSectionY();
+		LevelChunkSection section = scanning.chunk == null || index < 0 || index >= level.getSectionsCount() ? null : scanning.chunk.getSection(index);
+		palette = section == null || section.hasOnlyAir() ? null : OwnPalette.unpack(section.getStates(), indices);
+		return true;
+	}
+
+	private static boolean scanSection(ClientLevel level, long scanStart) {
+		int ox = scanning.key.x()*16, oy = scanning.key.y()*16, oz = scanning.key.z()*16;
+		boolean missing = scanning.chunk == null || (!end && oy < level.getMinY()), above = oy > level.getMaxY();
+		do {
+			// GPU cells are ordered z/y/x; the Minecraft block palette is ordered y/z/x.
+			int lx = cursor & 15, ly = cursor>>4 & 15, lz = cursor>>8;
+			BlockState block = palette == null ? AIR : palette.valueFor(indices[(ly<<8) | (lz<<4) | lx]);
+			pos.set(ox+lx, oy+ly, oz+lz);
+			var model = (!architecture && !meadow) || block.isSolidRender() || block.isAir()
+							? null
+							: ShadeGiArchitecture.get(block, pos, architecture, meadow);
+			boolean modeled = model != null && model.count() > 0;
+			if (modeled && model.plant()) {
+				modeled = plantFaces + model.count() <= MAX_PLANT_QUADS_PER_SECTION;
+				if (modeled)
+					plantFaces += model.count();
+			}
+			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
+			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 :
+				modeled || shape.length > 0 ? 2 : 0;
+			int off = cursor * ShadeGiMaterials.STRIDE;
+			cells.putFloat(off+12, solid);
+			cells.putFloat(off+16, scanningColumn != null ? scanningColumn.visibility(lx,oy+ly,lz) :
+				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
+			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
+			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
+			if (solid == 2 && modeled) {
+				cells.putFloat(off + 24, -(model.first() + 1)).putFloat(off + 28, model.count());
+				if (model.plant()) {
+					ShadeGiMaterials.writePlant(cells, off, block, level, pos, model.tint());
+					cells.putFloat(off + 76, folded ? 1 : 0);
+				}
+			}
+			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
+			else if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
+			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
+			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
+				int b = boxCount++ * BOX_STRIDE;
+				boxes.putFloat(b, lx+shape[i]).putFloat(b+4, ly+shape[i+1]).putFloat(b+8, lz+shape[i+2]).putFloat(b+12, cursor);
+				boxes.putFloat(b+16, lx+shape[i+3]).putFloat(b+20, ly+shape[i+4]).putFloat(b+24, lz+shape[i+5]).putFloat(b+28, 0);
+			}
+			cursor++;
+		} while (cursor < CELL_COUNT && ((cursor & 31) != 0 || System.nanoTime()-scanStart < SCAN_BUDGET_NS));
+		return cursor == CELL_COUNT;
+	}
+
+	private static void uploadSection() throws Throwable {
+		if (uploadedDetails != ShadeGiTextures.count() || uploadedPixels != ShadeGiTextures.pixels()) {
+			int ok = (int) Native.DETAIL.invokeExact(state, ShadeGiTextures.materialsAddress(), ShadeGiTextures.count(), ShadeGiTextures.pixelsAddress(), ShadeGiTextures.pixels());
+			if (ok == 0) throw new IllegalStateException("Could not upload GI material textures");
+			uploadedDetails = ShadeGiTextures.count(); uploadedPixels = ShadeGiTextures.pixels();
+		}
+		var key = scanning.key;
+		int put = (int) Native.PUT.invokeExact(state, key.x(), key.y(), key.z(), MemoryUtil.memAddress(cells), MemoryUtil.memAddress(boxes), boxCount, ShadeGiArchitecture.address(), ShadeGiArchitecture.count());
+		if (put == 0) throw new IllegalStateException("Could not build GI section " + key);
+		changed |= put == 1;
+		sections.completed(scanning);
+		scanning = null;
+		palette = null;
+	}
+
+	private static void publish(int desiredSide, long now) throws Throwable {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			int inset = (sections.side - desiredSide)/2;
+			jobX = sections.x+inset; jobY = sections.y+inset; jobZ = sections.z+inset; jobSide = desiredSide;
+			ByteBuffer params = stack.calloc(80).order(ByteOrder.LITTLE_ENDIAN);
+			params.putInt(48, desiredSide).putInt(64, jobX).putInt(68, jobY).putInt(72, jobZ);
+			long t = System.nanoTime();
+			int models = ShadeGiArchitecture.count();
+			if (uploadedModels != models) {
+				int copied = (int) Native.MODELS.invokeExact(state, ShadeGiArchitecture.address(), models);
+				if (copied != 0) uploadedModels = models;
+			}
+			int ok = (int) Native.SUBMIT.invokeExact(state, MemoryUtil.memAddress(params));
+			submitMs = (System.nanoTime()-t)/1e6;
+			if (ok == 0) throw new IllegalStateException("Could not submit GI scene");
+			changed = desiredSide != sections.side;
+			nextPublish = now + 100_000_000L;
+		}
+	}
+
+	static float[] shape(BlockState state, BlockGetter level, BlockPos pos) {
+		if (state.isSolidRender() || state.isAir()) return NO_SHAPE;
+		Block b = state.getBlock();
+		if (!(b instanceof SlabBlock || b instanceof StairBlock || b instanceof WallBlock || b instanceof FenceBlock ||
+			b instanceof FenceGateBlock || b instanceof DoorBlock || b instanceof TrapDoorBlock)) return NO_SHAPE;
+		return shapes.computeIfAbsent(state, s -> {
+			var boxes = s.getShape(level, pos).toAabbs();
+			if (boxes.size() > MAX_BOXES) return NO_SHAPE;
+			float[] out = new float[boxes.size()*6];
+			int i = 0;
+			for (var box : boxes) {
+				if (box.minX < 0 || box.minY < 0 || box.minZ < 0 || box.maxX > 1 || box.maxY > 1 || box.maxZ > 1) return NO_SHAPE;
+				out[i++] = (float)box.minX; out[i++] = (float)box.minY; out[i++] = (float)box.minZ;
+				out[i++] = (float)box.maxX; out[i++] = (float)box.maxY; out[i++] = (float)box.maxZ;
+			}
+			return out;
+		});
+	}
+
+	private static void logTimings(long start) throws Throwable {
+		double ms = (System.nanoTime()-start)/1e6;
+		frameTotalMs += ms; framePeakMs = Math.max(framePeakMs, ms); frameCount++;
+		if (start < nextLog) return;
+		nextLog = start + 5_000_000_000L;
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long stats = stack.ncalloc(8, 7, 8);
+			Native.STATS.invokeExact(state, stats);
+			System.out.printf(Locale.ROOT,"[mcopt] PTGI %s: %.0f cached sections, %.0f changed builds, %.0f unchanged refreshes; scan %.2f ms total, enqueue %.2f ms CPU / %.2f ms GPU, %.1f MiB resources, prepare %.2f ms off-thread; frame update CPU %.3f mean / %.3f peak ms%n",
+				status(), MemoryUtil.memGetDouble(stats), MemoryUtil.memGetDouble(stats+8), MemoryUtil.memGetDouble(stats+16), scanMs, submitMs,
+				MemoryUtil.memGetDouble(stats+24), MemoryUtil.memGetDouble(stats+40)/(1024*1024), MemoryUtil.memGetDouble(stats+48), frameTotalMs/frameCount, framePeakMs);
+		}
+		scanMs = frameTotalMs = framePeakMs = 0; frameCount = 0;
+	}
+
+	static boolean ready() { return valid; }
+	static long handle() { return state; }
+	static int originX() { return x; }
+	static int originY() { return y; }
+	static int originZ() { return z; }
+	static int size() { return side; }
+	static String status() { return valid ? side+"-block scene" : "loading "+sections.initialized()+"/"+sections.entries().size()+" sections"; }
+	private ShadeChunkGi() {}
+}

@@ -1,0 +1,309 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// Appended to ptgi.metal and ptgi_guides.metal. Trace indirect radiance from visible rasterized surfaces.
+struct GiChangedRegion { float4 minimum, maximum; };
+struct GiChanges {
+	float4 minimum, maximum, emitterMinimum, emitterMaximum;
+	GiChangedRegion earlier[3];
+};
+struct GiGeometry {
+	uint4 info;
+	float4 origin;
+};
+using GiAcceleration = instance_acceleration_structure;
+using GiIntersector = intersector<triangle_data, instancing>;
+struct GiDetail {
+	float4 u, v, mean;
+	uint4 texture;
+};
+struct GiCutout {
+	float2 uv[3];
+	uint offset;
+	ushort width, height;
+};
+static uint giTexel(float2 uv, uint offset, uint width, uint height, device const uint *texels) {
+	uint2 pixel = min(uint2(clamp(uv, 0.0, 1.0) * float2(width, height)), uint2(width, height) - 1);
+	return texels[offset + pixel.x + pixel.y * width];
+}
+[[intersection(triangle, triangle_data, instancing)]]
+bool gi_cutout(float2 bary [[barycentric_coord]], bool front [[front_facing]],
+			   device const GiCutout *data [[primitive_data]], device const uint *texels [[buffer(0)]]) {
+	GiCutout q = *data;
+	if ((q.offset & 0x80000000u) != 0 && !front)
+		return false;
+	bool mirrorBack = !front && (q.offset & 0x40000000u);
+	q.offset &= 0x3fffffffu;
+	float2 uv = q.uv[0] * (1 - bary.x - bary.y) + q.uv[1] * bary.x + q.uv[2] * bary.y;
+	if (mirrorBack)
+		uv.x = 1 - uv.x;
+	return (giTexel(uv, q.offset, q.width, q.height, texels) >> 24) >= 128;
+}
+static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float3 local, device const GiDetail *details,
+								 device const uint *texels, thread uint *conductor = nullptr, uint modelMaterial = 0,
+								 float2 plantUV = float2(1e10)) {
+	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
+	float4 face = cell.faces[axis * 2 + (normal[axis] > 0 ? 1 : 0)];
+	uint material = modelMaterial ? modelMaterial : uint(face.w);
+	if (material < 2)
+		return giMaterial(cell, normal);
+	GiDetail m = details[material - 2];
+	bool plant = modelMaterial && cell.faces[0].w < 0;
+	float4 p = float4(plant ? local - cell.faces[0].rgb : local, 1);
+	float2 uv = plant && plantUV.x < 32768 ? plantUV : float2(dot(m.u, p), dot(m.v, p));
+	uint2 xy = min(uint2(saturate(uv) * float2(m.texture.yz)), m.texture.yz - 1);
+	uint i = xy.x + xy.y * m.texture.y;
+	uint packed = texels[m.texture.x + i];
+	if (!plant && conductor && m.mean.w >= 1) {
+		uint offset = texels[uint(m.mean.w)]; // second header word, offset is 1-based
+		if (offset)
+			*conductor = (texels[offset - 1 + i / 2] >> (16 * (i & 1))) & 65535;
+	}
+	float3 srgb = float3((packed >> 16) & 255u, (packed >> 8) & 255u, packed & 255u) / 255.0;
+	float3 linear = select(srgb / 12.92, pow((srgb + .055) / 1.055, float3(2.4)), srgb > .04045);
+	// Face RGB already includes the biome tint. Divide out only the untinted average.
+	if (plant)
+		return linear * cell.faces[1].rgb;
+	return modelMaterial ? linear : clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
+}
+struct GiLight {
+	float4 position, power, distribution, areaDistribution;
+};
+struct GiLightBin {float cdf,probability;uint first,count;};
+struct GiLightReference {uint index;float cdf;};
+struct GiLightSampler {
+	device const GiLight *lights;
+	device const GiLightBin *bins;
+	device const GiLightReference *references;
+	uint4 counts; // emitters, occupied bins, tiles per axis, tile side shift
+	device const GiDetail *details;
+	device const uint *texels;
+	constant ShadeDynLights *moving;
+	texture2d<half> environment;
+	device const uint *portals;
+	device const GiActorArgs *actors;
+	device const uint *mirrorLights;
+	device const GiReuseEntry *reuse;
+	device GiReuseSample *training;
+	uint refresh;
+	device const ushort *nearPoints, *nearAreas;
+};
+static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
+	uint side=sampler.counts.z, flags=sampler.counts.w;
+	uint3 tile=min(uint3(max(p,0.))>>(flags&255u),uint3(side-1));
+	uint row=giIndex(tile,side);
+	device const GiLightBin *table=sampler.bins;
+	if (flags & 256u) {
+		device const ushort *rows=reinterpret_cast<device const ushort *>(table);
+		if (flags & 512u) {
+			float3 a=abs(normal);
+			uint axis=a.x>a.y?0:1;
+			if (a.z>a[axis]) axis=2;
+			if (a[axis]>.98) row=rows[6*row+axis*2+uint(normal[axis]>0)];
+		}
+		table=reinterpret_cast<device const GiLightBin *>(rows+6*side*side*side);
+	}
+	return table+row*sampler.counts.y;
+}
+// A light must have the same discrete probability when reached by a BSDF ray as
+// when chosen by next-event estimation from the previous vertex.
+static float giEmitterProbability(float3 p,float3 receiverNormal,GiLight l,thread const GiLightSampler &sampler) {
+	if (!sampler.counts.y) return l.areaDistribution.y;
+	return giReceiverBins(p,receiverNormal,sampler)[uint(l.areaDistribution.w)].probability*l.areaDistribution.z;
+}
+struct GiPixelParams {
+	float4x4 invViewProj, prevViewProj, view, projection;
+	float4 grid, lightDir, sun, sky;
+	uint4 control;
+	float4 screen, settings;
+	uint4 movers;
+	float4 moverBounds[32 * 3];
+	float4 moving;
+	float4 environment;
+	float4 conductor;
+};
+static float3 giCosineSample(float3 n, float2 sample) {
+	float u = sample.x, a = 6.2831853 * sample.y;
+	float3 t = normalize(cross(abs(n.y) < .9 ? float3(0, 1, 0) : float3(1, 0, 0), n));
+	return t * (sqrt(u) * cos(a)) + cross(n, t) * (sqrt(u) * sin(a)) + n * sqrt(1 - u);
+}
+static float3 giCosine(float3 n, thread uint &rng) {
+	float u = giRandom(rng), v = giRandom(rng);
+	return giCosineSample(n, float2(u, v));
+}
+// Each pixel visits every cell of a 4x4 sample domain once per 16 paths. Independently
+// jittered, pixel-scrambled strata reduce temporal clumping without changing the PDF.
+static float2 giPrimarySample(uint pixel, uint index) {
+	// A separate stream from emitter selection / later bounces avoids correlated path dimensions.
+	uint rng = giHash(pixel ^ giHash(index + 1) * 0x9e3779b9u ^ 0x68bc21ebu);
+	// Visit all four quadrants in every four paths, before filling their finer strata.
+	uint cell = ((index & 1u) << 1) | ((index & 4u) >> 2) | ((index & 2u) << 2) | ((index & 8u) >> 1);
+	cell ^= giHash(pixel ^ giHash(index >> 4)) & 15u;
+	float u = giRandom(rng), v = giRandom(rng);
+	return (float2(cell & 3u, cell >> 2) + float2(u, v)) * .25;
+}
+// Fractional budgets add one path to whole 8x8 tracing tiles. Every 16x16 area
+// receives the selected fraction each frame, and each tile receives its share
+// in every four frames. Each pixel advances through the original sequence once.
+struct GiPathBudget { uint count, first; };
+static GiPathBudget giPathBudget(uint2 xy, uint frame, uint packed) {
+	uint base = clamp(packed & 15u, 1u, 8u);
+	uint quarters = (packed >> 8u) & 3u;
+	if (!quarters || base == 8u) return {base,frame*base};
+	uint2 tile = xy >> 3u, group = tile >> 1u;
+	uint perm = giHash(group.x ^ giHash(group.y) ^ giHash(frame >> 2u));
+	uint rank = (tile.x & 1u) + 2u*(tile.y & 1u);
+	if (perm & 4u) rank ^= rank >> 1u;
+	if (perm & 8u) rank = ((rank & 1u) << 1u) | (rank >> 1u);
+	uint phase = (rank ^ perm) & 3u;
+	uint previous = (frame & 3u)*quarters + phase;
+	return {base+(((previous&3u)+quarters)>>2u),frame*base+(frame>>2u)*quarters+(previous>>2u)};
+}
+// Specializing empty scenes removes the proposal, weights and rectangle state from each path.
+constant bool GI_HAS_APERTURES [[function_constant(0)]];
+constant bool GI_PREPARED_RECEIVER_SWITCH [[function_constant(14)]];
+constant bool GI_PREPARED_RECEIVER = is_function_constant_defined(GI_PREPARED_RECEIVER_SWITCH) && GI_PREPARED_RECEIVER_SWITCH;
+constant bool GI_SINGLE_PATH_SWITCH [[function_constant(13)]];
+constant bool GI_SINGLE_PATH = is_function_constant_defined(GI_SINGLE_PATH_SWITCH) && GI_SINGLE_PATH_SWITCH;
+constant bool GI_REMOTE_SWITCH [[function_constant(1)]];
+constant bool GI_HAS_REMOTE = is_function_constant_defined(GI_REMOTE_SWITCH) && GI_REMOTE_SWITCH;
+constant bool GI_REUSE_SWITCH [[function_constant(9)]];
+constant bool GI_HAS_REUSE = is_function_constant_defined(GI_REUSE_SWITCH) && GI_REUSE_SWITCH;
+constant bool GI_HAS_CONDUCTORS [[function_constant(6)]];
+constant bool GI_HAS_MIRROR_POINTS [[function_constant(8)]];
+constant bool GI_LIGHT_PATHS_SWITCH [[function_constant(10)]];
+constant bool GI_HAS_LIGHT_PATHS = is_function_constant_defined(GI_LIGHT_PATHS_SWITCH) && GI_LIGHT_PATHS_SWITCH;
+constant bool GI_SECONDARY_SWITCH [[function_constant(11)]];
+constant bool GI_HAS_SECONDARY = is_function_constant_defined(GI_SECONDARY_SWITCH) && GI_SECONDARY_SWITCH;
+constant float GI_PI = 3.14159265358979323846;
+// Moderate the placed-light boost while keeping inverse-square falloff and visibility.
+// Keep the native light-selection distribution in sync.
+constant float GI_SURFACE_POWER = 1.5;
+// Visible source glow is an artistic presentation control, separate from transport
+// radiance. Using pi * surface power here washed out textures and drove excess bloom.
+// The existing Glowing blocks slider still multiplies this through the raster guide.
+constant float GI_VISIBLE_POWER = 1.0;
+// A rectangular opening guides a fraction of primary diffuse rays. The remaining
+// cosine proposal keeps full hemispherical support. Both direct-light MIS and
+// diffuse hits see the same mixture density in units of inverse solid angle.
+struct GiPortalGuide {
+	float3 center;
+	float2 span;
+	uint axis, index;
+	float mix;
+};
+static GiPortalGuide giDecodePortal(uint key) {
+	GiPortalGuide guide = {};
+	uint axis = (key >> 21) & 3u, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	guide.axis = axis;
+	guide.span = float2((key >> 24) & 3u, (key >> 26) & 3u) + 1;
+	guide.center = float3(key & 127u, (key >> 7) & 127u, (key >> 14) & 127u);
+	guide.center[axis] += bool(key & (1u << 23));
+	guide.center[u] += .5 * guide.span.x;
+	guide.center[v] += .5 * guide.span.y;
+	return guide;
+}
+static GiPortalGuide giPortalGuide(float3 p, float3 normal, int3 air, uint side, GiGrid cells,
+                                   device const uint *portals, bool solar = false) {
+	uint tiles = side*side*side/64u;
+	uint entry = portals[giIndex(uint3(air) >> 2, side >> 2) + (solar ? tiles : 0u)];
+	if (!entry) return {};
+	float sky = cells[giIndex(uint3(air), side)].sky.x;
+	if ((!solar && sky <= 0) || sky >= .999) return {};
+	uint key = solar ? portals[2u*tiles+entry-1u] : entry;
+	GiPortalGuide guide = giDecodePortal(key);
+	float3 delta = guide.center - p;
+	if (delta[guide.axis] * ((key & (1u << 23)) ? 1.0 : -1.0) < .25) return {};
+	guide.index = solar ? entry-1u : 0;
+	guide.mix = dot(delta,normal) > 0 ? .5 : 0;
+	return guide;
+}
+// The sun must enter through this opening from the same side as the exterior.
+static GiPortalGuide giSolarWindow(float3 origin, float3 normal, int3 air, uint side, GiGrid cells,
+                                   device const uint *portals, float3 sun) {
+	GiPortalGuide window = giPortalGuide(origin, normal, air, side, cells, portals, true);
+	if ((window.center[window.axis] - origin[window.axis]) * sun[window.axis] <= .001)
+		window.span.x = 0;
+	return window;
+}
+static float giContinuationPdf(float3 p, float3 n, float3 d, GiPortalGuide guide) {
+	float cosine = max(dot(n, d), 0.0) / GI_PI;
+	if (!GI_HAS_APERTURES || guide.mix <= 0)
+		return cosine;
+	uint axis = guide.axis, u = (axis + 1) % 3, v = (axis + 2) % 3;
+	// Intersect the proposed direction with the rectangle to evaluate its area-to-solid-angle Jacobian.
+	float pdf = 0;
+	if (abs(d[axis]) > 1e-7) {
+		float t = (guide.center[axis] - p[axis]) / d[axis];
+		float3 delta = p + t * d - guide.center;
+		if (t > 0 && abs(delta[u]) <= .5 * guide.span.x && abs(delta[v]) <= .5 * guide.span.y)
+			pdf = t * t / (guide.span.x * guide.span.y * abs(d[axis]));
+	}
+	return mix(cosine, pdf, guide.mix);
+}
+struct GiScatter {
+	float3 albedo, view;
+	float strength, alpha; // alpha==0 is a delta reflection
+};
+static GiScatter giMaterialScatter(float3 albedo, float3 view, uint conductor, float strength) {
+	GiScatter scatter = {};
+	if (!GI_HAS_CONDUCTORS || !conductor || strength <= 0)
+		return scatter;
+	uint coverage = conductor >> 8, smoothness = conductor & 255u;
+	scatter.albedo = albedo;
+	scatter.view = view;
+	scatter.strength = strength * (coverage == 255u ? 1.0 : float(coverage) / 255.0);
+	// Keep the singular lobe exact under Metal fast reciprocal math.
+	float perceptual = float(255u - smoothness) / 255.0;
+	scatter.alpha = smoothness == 255u ? 0 : max(.004, perceptual * perceptual);
+	return scatter;
+}
+// At ordinary diffuse vertices the caller has already multiplied albedo into throughput.
+static float3 giScatterResponse(float3 p, float3 n, float3 wi, GiPortalGuide guide, GiScatter scatter,
+								thread float &pdf) {
+	pdf = giContinuationPdf(p, n, wi, guide);
+	if (!GI_HAS_CONDUCTORS || scatter.strength <= 0)
+		return 1;
+	float specPdf = 0;
+	float3 spec = scatter.alpha > 0 ? giConductorResponse(n, scatter.view, wi, scatter.albedo, scatter.alpha, specPdf)
+									: float3(0);
+	pdf = mix(pdf, specPdf, scatter.strength);
+	return mix(scatter.albedo, spec, scatter.strength);
+}
+static float3 giGuidedDirection(float3 p, float3 normal, float2 sample, GiPortalGuide guide, thread float &pdf,
+                                thread float &weight) {
+	if (!GI_HAS_APERTURES || guide.mix <= 0) {
+		float3 d = giCosineSample(normal, sample);
+		pdf = max(dot(normal, d), 0.0) / GI_PI;
+		weight = 1;
+		return d;
+	}
+	float3 d;
+	if (sample.x < guide.mix) {
+		uint u = (guide.axis + 1) % 3, v = (guide.axis + 2) % 3;
+		float3 target = guide.center;
+		target[u] += (sample.x / guide.mix - .5) * guide.span.x;
+		target[v] += (sample.y - .5) * guide.span.y;
+		d = normalize(target - p);
+	} else {
+		sample.x = (sample.x - guide.mix) / (1 - guide.mix);
+		d = giCosineSample(normal, sample);
+	}
+	pdf = giContinuationPdf(p, normal, d, guide);
+	weight = max(dot(normal, d), 0.0) / (GI_PI * max(pdf, 1e-20));
+	return d;
+}
+static float giMis(float a, float b) {
+	float m = max(a, b);
+	if (m <= 0)
+		return 0;
+	a /= m;
+	b /= m;
+	return a * a / (a * a + b * b);
+}
+// Compare three path constructions in a common measure.
+static float giMis3(float a,float b,float c) {
+	if (!GI_HAS_LIGHT_PATHS) return giMis(a,b);
+	float m=max(a,max(b,c));
+	if (m<=0) return 0;
+	float3 pdf=float3(a,b,c)/m;
+	return pdf.x*pdf.x/dot(pdf,pdf);
+}

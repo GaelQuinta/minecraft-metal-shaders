@@ -201,6 +201,7 @@ final class MetalDevice implements GpuDeviceBackend {
 
 	@Override
 	public void close() {
+		if (mcopt.metal.shade.Shade.ENABLED) mcopt.metal.shade.ShadePathGi.close();
 		this.encoder.waitIdle();
 	}
 

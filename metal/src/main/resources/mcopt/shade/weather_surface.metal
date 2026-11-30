@@ -520,7 +520,8 @@ struct ShadeWetLight {
 // The water film's specular on top of the diffuse radiance: sky (or SSR on puddles) reflection and the sun's highlight, with
 // the diffuse part dimmed by what the film reflects. Radiance before exposure.
 static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetLight in, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> lut,
-                            sampler lutS, texture2d<half> hist, texture2d<half> histDepth) {
+                            sampler lutS, texture2d<half> hist, texture2d<half> histDepth, thread float3 *transmission = nullptr) {
+	if (transmission != nullptr) *transmission = 1.0;
 	half wet = max(w.omega, w.puddle);
 #if defined(SHADE_PUDDLE_SSR) && defined(SHADE_PUDDLE_QUAD)
 	// the quad-shared march needs all four lanes: only a quad without any puddle may leave early
@@ -622,6 +623,7 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	if (sunW > 0.0) sun = float3(f.sunColor.rgb) * (min(shadeWxGgx(n, v, f.lightDirWorld.xyz, a), 60.0) * float(in.shadow)
 		* float(smoothstep(0.3h, 0.8h, in.sky)) * sunW);
 	float k = mix(w.film > 0.0h ? film : float(w.omega) * 0.65 * (1.0 - 0.5 * veg), 1.0, P); // (M3.3: the film's k)
+	if (transmission != nullptr) *transmission = 1.0 - F * k;
 	return radiance * (1.0 - F * k) + (refl * F + sun * F) * k;
 }
 
