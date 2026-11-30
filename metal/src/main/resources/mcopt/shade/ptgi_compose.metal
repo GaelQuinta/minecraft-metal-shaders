@@ -207,7 +207,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 				if (sample.a < .5h) continue;
 			}
 			half4 normalSample = guideNormal.read(uv);
-			if (max(normalSample.w, 0.h) != (guide.plant	  ? 3.h
+			if (giReceiverClass(float(normalSample.w)) != (guide.plant	  ? 3.h
 								   : guide.far	  ? 2.h
 								   : guide.entity ? 1.h
 												  : 0.h) ||

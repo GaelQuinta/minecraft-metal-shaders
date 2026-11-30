@@ -456,6 +456,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 }
 
 #include "upsampling.h"
+#include "actorcoverage.h"
 #include "railplacement.h"
 #include "reusekeys.h"
 static void checkPreparation(Ctx *ctx, NSString *source) {
@@ -614,6 +615,10 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_ACTOR_COVERAGE_ONLY")) {
+			checkActorCoverage(s,g,&enc,scene,depth,p,z);
+			return 0;
+		}
 		if (getenv("GI_STEADY_LIGHT_ONLY")) {
 			steadyLightResponse(s, g, &enc, p, z);
 			return 0;

@@ -25,9 +25,12 @@ static bool giAdaptiveFootprint(constant GiPixelParams &p) {
 // Near terrain normally has class zero. Negative values record an exact integer
 // offset within the four-pixel footprint. Other surface classes keep their codes.
 static int2 giRasterOffset(float surfaceClass) {
-	if (surfaceClass >= 0.) return int2(0);
-	uint code = uint(-surfaceClass) - 1u;
+	if (surfaceClass >= 0. && surfaceClass < 4.) return int2(0);
+	uint code = surfaceClass >= 4. ? uint(surfaceClass) - 4u : uint(-surfaceClass) - 1u;
 	return int2(code % 5u, code / 5u) - 2;
+}
+static float giReceiverClass(float encoded) {
+	return encoded >= 4. ? 1. : max(encoded, 0.);
 }
 static float2 giObservedRaster(uint2 tap, float surfaceClass, constant GiPixelParams &p) {
 	return floor((float2(tap) + .5) * p.screen.xy / p.screen.zw) + float2(giRasterOffset(surfaceClass)) + .5;
@@ -128,6 +131,63 @@ static bool giStationaryViewportEdge(float2 previous, float2 velocity, float2 ji
 	return p.settings.z > 1.5 && all(abs(velocity - jitter) < 1. / 256.) &&
            all(previous >= -1. / p.screen.xy) && all(previous < 1. + 1. / p.screen.xy);
 }
+// The centers of a half-resolution ray grid can miss a grazing foreground actor for
+// an entire jitter phase. Use the opposite checkerboard parity to the terrain selector.
+static uint2 giChooseActorRaster(uint2 center, uint2 xy, texture2d<half> material,
+                                 texture2d<float, access::read> rasterDepth, depth2d<float, access::read> depth,
+                                 constant GiPixelParams &p) {
+	if (p.settings.z <= 1.5 || (p.movers.w & 1u) == 0u || ((xy.x + xy.y) & 1u) == 0u ||
+	    any(p.screen.xy < 1.9 * p.screen.zw) || any(p.screen.xy > 2. * p.screen.zw) ||
+	    any(xy == 0u) || any(xy+1u >= uint2(p.screen.zw))) return center;
+	float2 scale = p.screen.xy / p.screen.zw;
+	uint2 begin = uint2(max(ceil(float2(xy)*scale-.5), 0.));
+	uint2 end = min(uint2(ceil(float2(xy+1u)*scale-.5)), uint2(p.screen.xy));
+	constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+	float2 uv = (float2(begin) + 1.) / float2(material.get_width(), material.get_height());
+	ushort4 packed = as_type<ushort4>(material.gather(nearest, uv, int2(0), component::w)).wzxy;
+	bool4 actors = (packed >= 0x8400u) & (packed < 0xc400u);
+	if (!any(actors)) return center;
+	uint band = giOpaqueFaceBand(material.read(center).a);
+	if (!band) return center;
+	float oldZ = rasterDepth.read(center).x;
+	if (oldZ <= 0 || abs(depth.read(center) - oldZ) >= 1e-7) return center;
+	float3 oldPosition = giUnproject(float2(center)+.5, oldZ, p);
+	uint axis = (band-1u) >> 1u;
+	uint2 best = center;
+	int bestDistance = 3;
+	constexpr int2 cross[] = {int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+	for (uint i = 0; i < 4; i++) {
+		if (!actors[i]) continue;
+		uint2 at = begin + uint2(i&1u,i>>1u);
+		if (any(at >= end)) continue;
+		int2 step = int2(at)-int2(center);
+		int distanceSquared = step.x*step.x + step.y*step.y;
+		if (distanceSquared >= bestDistance) continue;
+		float z = rasterDepth.read(at).x;
+		if (z <= oldZ || abs(depth.read(at)-z) >= 1e-7) continue;
+		float3 pos = giUnproject(float2(at)+.5, z, p);
+		float3 n = giUnpackGuide(as_type<half>(packed[i])).normal;
+		if (abs(dot(n,pos)) >= .25*length(pos)) continue;
+		uint otherTerrain = 0;
+		uint actorSupport = 0;
+		for (uint k=0; k<4; k++) {
+			uint2 nearRay = uint2(int2(xy)+cross[k]);
+			uint2 pixel = uint2((float2(nearRay)+.5)*scale);
+			half key = material.read(pixel).a;
+			GiGuide near = giUnpackGuide(key);
+			bool sameTerrain = giOpaqueFaceBand(key) == band;
+			bool sameActorFacing = near.entity && dot(n,near.normal) >= .95;
+			if (!(sameTerrain || sameActorFacing)) continue;
+			float nz = rasterDepth.read(pixel).x;
+			if (nz <= 0 || abs(depth.read(pixel)-nz) >= 1e-7) continue;
+			float3 neighbor = giUnproject(float2(pixel)+.5,nz,p);
+			if (sameActorFacing && abs(dot(neighbor-pos,n)) <= .04 && ++actorSupport >= 2u) break;
+			if (sameTerrain && abs(neighbor[axis]-oldPosition[axis]) <= .04) otherTerrain++;
+		}
+		if (actorSupport < 2u && otherTerrain >= 2u) { best = at; bestDistance = distanceSquared; }
+	}
+	return best;
+}
 static uint2 giReceiverRaster(uint2 centerRaster, uint2 xy, texture2d<half> material,
                               texture2d<float, access::read> rasterDepth, depth2d<float, access::read> depth,
                               constant GiPixelParams &p, GiGrid cells) {
@@ -148,7 +208,7 @@ static uint2 giReceiverRaster(uint2 centerRaster, uint2 xy, texture2d<half> mate
 			if (cell.albedo.w != 2. || cell.sky.z >= 0.) raster = centerRaster;
 		}
 	}
-	return raster;
+	return all(raster == centerRaster) ? giChooseActorRaster(centerRaster, xy, material, rasterDepth, depth, p) : raster;
 }
 
 // Preparing the observed texel in a short compute pass keeps the geometric
@@ -255,7 +315,15 @@ kernel void gi_pixel_trace(
 		entityReject = guide.entity && (!valid || p.movers.y == 0 || p.movers.z == 0 || !previousVisible);
 		if (p.movers.z != 0 && usablePrevious) {
 			hasPrevious = true;
-			last = previousEntity.read(min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1)).r;
+			uint2 historyRay = min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1);
+			// Under projection jitter the compute denoiser reads the identical ray texel.
+			// An off-center grazing actor can project onto the next cell even though this
+			// surface is stationary. Validate the actual source of the lighting history.
+			if (guide.entity && p.settings.z > 1.5 && ((xy.x + xy.y) & 1u) &&
+			    all(p.screen.xy >= 1.9 * p.screen.zw) && all(p.screen.xy <= 2. * p.screen.zw) &&
+			    abs(dot(position,n)) < .25 * length(position) && all(translation == 0.) &&
+			    all(abs(float2(half2(velocity))-rasterJitter) < 1./4096.)) historyRay = xy;
+			last = previousEntity.read(historyRay).r;
 			entityReject |= (last >> 16u) != (signature >> 16u);
 			if (guide.entity) {
 				float expected = old.z / old.w, sampled = float(as_type<half>(ushort(last & 65535u)));
@@ -392,7 +460,10 @@ kernel void gi_pixel_trace(
 	diffuse.write(half4(half3(valid ? filteringAlbedo : float3(1)), as_type<half>(powerBits)), xy);
 	half surfaceClass = guide.plant ? 3 : guide.entity ? 1 : 0;
 	int2 offset = int2(raster) - int2(centerRaster);
-	if (valid && any(offset != 0)) surfaceClass = -half(1 + (offset.x + 2) + 5 * (offset.y + 2));
+	if (valid && any(offset != 0)) {
+		int code = (offset.x + 2) + 5 * (offset.y + 2);
+		surfaceClass = guide.entity ? half(4 + code) : -half(1 + code);
+	}
 	normal.write(half4(half3(valid ? n : float3(0, 1, 0)), surfaceClass), xy);
 	guideDepth.write(float4(z), xy);
 	mask.write(half4(valid ? 0 : 1), xy);

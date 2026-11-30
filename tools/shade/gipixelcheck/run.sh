@@ -25,6 +25,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     GI_FRAME_EDGE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 160 compute 2
     GI_CUT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 1
     GI_REUSE_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 144 raw 1
+    for divisor in 4 3 2.5 2 1; do
+        GI_ACTOR_COVERAGE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 100 compute "$divisor"
+    done
     build exterior
     "$OUT/exterior" "$ROOT/metal/src/main/resources/mcopt/shade"
     build conductor

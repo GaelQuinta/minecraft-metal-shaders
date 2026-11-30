@@ -113,7 +113,7 @@ kernel void gi_filter_temporal(
 	float count = 1;
 	float3 position = giFilterPosition(xy, z, p, n.w);
 	float2 rayShift = float2(giRasterOffset(n.w)) * p.screen.zw / p.screen.xy;
-	n.w = max(n.w, 0.);
+	n.w = giReceiverClass(n.w);
 	float2 velocity = float2(motion.read(xy).xy);
 	float2 displacement = abs(velocity - jitterMotion);
 	float travel = max(displacement.x, displacement.y);
@@ -255,7 +255,7 @@ kernel void gi_filter_temporal(
 			uint2 uv = uint2(tap);
 			float4 neighbor = float4(raw.read(uv));
 			float4 normal = float4(normals.read(uv));
-			if (neighbor.a < .5 || max(normal.w, 0.) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			if (neighbor.a < .5 || giReceiverClass(normal.w) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
 			float3 delta = giFilterPosition(uv, depths.read(uv).x, p, normal.w) - position;
 			half4 tapMaterial = albedo.read(uv);
 			if (giPartialPower(tapMaterial.a) != partial) continue;
@@ -328,8 +328,8 @@ static float3 giFilterGather(
 			other = float4(input.read(uv));
 			if (other.a < .5) continue;
 			float4 normal = float4(normals.read(uv));
-			if (normal.w != n.w || dot(n.xyz, normal.xyz) < .94) continue;
-			float3 delta = giFilterPosition(uv, depths.read(uv).x, p) - pos;
+			if (giReceiverClass(normal.w) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			float3 delta = giFilterPosition(uv, depths.read(uv).x, p, normal.w) - pos;
 			plane = max(abs(dot(delta, n.xyz)), abs(dot(delta, normal.xyz)));
 		}
 		if (plane >= .06) continue;
@@ -374,7 +374,8 @@ kernel void gi_filter_spatial(
 	}
 	if (!terrain) {
 		n = float4(normals.read(xy));
-		pos = giFilterPosition(xy, depths.read(xy).x, p);
+		pos = giFilterPosition(xy, depths.read(xy).x, p, n.w);
+		n.w = giReceiverClass(n.w);
 	}
 	float sigma = step == 1 ? float(moments.read(xy).y) : center.a - 1;
 	float3 radiance = terrain
