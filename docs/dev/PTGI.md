@@ -1,42 +1,108 @@
 # Path-traced global illumination
 
-The native Metal renderer rasterizes the visible world. With GI enabled, hardware rays trace light through loaded terrain and replace the corresponding portion of the rasterized lighting on supported surfaces. A portal can cast violet light on a stone overhang, and a patch of sunlit sandstone can brighten a shaded interior even when the source is outside the camera view.
+A torch around a corner can light the wall in front of you. Sunlight hitting a sandstone floor can carry its color onto the ceiling. The native Metal renderer computes these effects by tracing light through a finite piece of the Minecraft world, including surfaces outside the camera view. Rasterization still determines which surface is visible at each world pixel. The path tracer estimates illumination for that surface, and the compositor applies it to the original texture.
 
 ## Trying it
 
-In a world, press K or open Shaders → Lighting → Global illumination. The key is rebindable under Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting. Stand in one spot, toggle, and give the scene and lighting history time to settle. The HUD action bar reports the setting.
+Global illumination (GI) defaults to off. Enable the HDR shader pipeline and Improved lighting, then press K in a world. The action bar shows the new setting. The controls are at the bottom of Shaders → Lighting → Global illumination. Rebind the shortcut under Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting. To compare the lighting, keep the camera still after each toggle and allow the new estimate to settle.
 
-GI defaults to off and requires the HDR pipeline, Improved lighting, and a Metal device that supports both ray tracing and Apple GPU family 9 (M3 or later on Mac). Automatic denoising uses the MetalFX temporal denoised scaler on supported macOS 26+ systems. Metal compute provides an alternative on hardware that supports GI. Selecting Metal compute in the menu lets players compare the two filters on the same scene.
+GI requires the native shader pipeline and a Metal device reporting both hardware ray tracing and Apple GPU family 9 support, which includes M3 and later Macs. Automatic denoising selects the MetalFX temporal denoised scaler on a compatible macOS 26+ runtime and device when the build includes its SDK interface. The Metal compute denoiser is available on hardware supported by GI. Use the debug HUD to confirm the active method.
 
-| Control | Default | Effect |
+| Control | Default | What it changes |
 | --- | --- | --- |
-| Traced scene width | 64 blocks | Size of the near-world cube used for intersections. |
-| Ray-tracing resolution | Auto | Selects a fraction of the world raster per axis. Manual tiers are 25%, 33%, 40%, 50%, and 100%. A setting of 50% traces about one quarter as many locations as the full world raster. |
-| Rays per pixel | 1 | Paths launched at each traced location. More samples cost GPU time. |
-| Diffuse bounces | 2 | Maximum surface bounces along each path. |
-| Denoising method | Automatic | Selects MetalFX when supported, with Metal compute as the fallback. |
+| Traced scene width | 64 blocks | Width of the near-world cube. Choose 32, 64 or 96 blocks to trade scene coverage for build and tracing cost. |
+| Ray-tracing resolution | Auto | Manual tiers are 25%, 33%, 40%, 50% and 100% of the world raster on each axis. Half resolution traces about a quarter of the locations. |
+| Rays per pixel | 1 | Camera paths at each traced location, adjustable up to 8. Fractional settings distribute the extra paths across pixels and frames. |
+| Diffuse bounces | 2 | Maximum number of surface bounces on a path, adjustable from 1 to 8. |
+| Denoising method | Automatic | Automatic selection or explicit Metal compute. Denoise traced lighting also exposes the unfiltered result when disabled. |
 
-Start at 33% for fullscreen play on a 20-GPU-core M4 Pro. At a fixed world resolution, 50% gives thin geometry more samples and costs more GPU time. At 100% an earlier preview showed markedly worse low-light instability after a live switch from 50%. Its behavior on a cold start remains unverified.
+World resolution controls the rasterized geometry and texture detail. GI resolution controls how many of those locations get fresh lighting estimates. Auto evaluates 50%, 40% and one-third against a target of 500,000 traced locations at the output allocation size, then falls back to 25%. The active ray grid follows the world viewport. For a repeatable test, fix both resolutions and record the actual world and ray dimensions from the HUD. [Settings](../../metal/src/main/java/mcopt/metal/shade/ShadeOptions.java) · [Grid selection](../../metal/src/main/java/mcopt/metal/shade/ShadePixelGi.java)
 
-## Rendering and integration
+## From a loaded world to a lit pixel
 
-1. The render thread takes snapshots of loaded sections. A worker builds acceleration structures and publishes matching geometry, materials, emitters and scene origin together. Supported partial blocks use baked surface rectangles and sprite UVs. Optional modes include local held or dropped lights, posed entity geometry, wind-deformed plants, and smooth labPBR metal reflections.
-2. The opaque HDR pass records the visible receiver's material, depth and lighting to replace. The path tracer samples directional sky, sun, local emitters and diffuse reflections in world space. Colored glass and water attenuate transmitted light. Surfaces outside supported coverage retain their existing lighting.
-3. Metal compute or the MetalFX temporal denoised scaler reconstructs the lighting. The composition pass keeps the rasterized surface texture and applies the reconstructed irradiance before translucent geometry. The compute filter uses geometry, material identity, depth and reprojection to reject history when a surface or its lighting changes.
-4. When traced guides are available, a specialized temporal upscale pass can reconstruct the coverage of thin, stationary edges. The world resolution controller still determines the raster size. The GI pass can resize its own ray grid to follow it.
+### Publishing a ray scene
 
-The opt-in entry point is ShadePathGi. The near scene is in ShadeChunkGi and mcgi.m. Per-pixel guides, tracing, reconstruction and denoising are in ShadePixelGi, mcgipixel.m and the Metal modules listed in ptgi_pipeline.txt. The GI setting does not select a presentation path. Frame submission, VSync, ProMotion pacing and world dynamic resolution use the upstream implementation.
+`ShadePathGi.frame` gates the feature on shader, HDR and lighting settings. It starts the near scene and asks Metal to accept the device before enabling GI work. With the feature disabled, the renderer uses its ordinary raster path. An unsupported device can keep a saved GI preference without starting section capture or prewarming GI shader variants. Disconnecting or changing worlds releases the old scene and image history. Passing through an unsupported fog medium suspends tracing and clears history so a later frame can resume on the retained world. [Lifecycle](../../metal/src/main/java/mcopt/metal/shade/ShadePathGi.java) · [Near-scene controller](../../metal/src/main/java/mcopt/metal/shade/ShadeChunkGi.java)
+
+The render thread snapshots loaded 16³ block sections around the camera. A worker builds Metal acceleration structures for intersections, alongside material and emitter data. A publication keeps the geometry, origin and associated data together. This matters when walking across a section boundary or placing a block while the GPU is tracing an earlier frame. Local block and skylight changes mark sections for an update. Until a usable publication covers a visible receiver, that surface can retain its raster lighting. [Section capture](../../metal/src/main/java/mcopt/metal/shade/ShadeGiSections.java) · [Native publication](../../metal/src/main/native/mcgi.m)
+
+Full blocks supply faces directly. Supported partial models supply baked rectangles with their sprite coordinates. A fence rail and a stair tread can then receive and occlude light at their actual positions. Material data provides the color that a bounce carries onward. Optional modes add posed entity models and alpha-tested grass or flowers, increasing geometry and update work. Distant terrain lighting extends transport to the surface of loaded Overworld terrain out to about 192 blocks. Its simplified exterior cannot reconstruct the cavities or interiors beyond the detailed near scene. [Baked model geometry](../../metal/src/main/java/mcopt/metal/shade/ShadeGiArchitecture.java) · [Materials](../../metal/src/main/java/mcopt/metal/shade/ShadeGiMaterials.java) · [Distant terrain](../../metal/src/main/java/mcopt/metal/shade/ShadeFarGi.java)
+
+### Following the light
+
+The opaque HDR pass records a material guide, the depth of the exact rasterized receiver and the lighting contribution eligible for replacement. The tracer reconstructs a world position at selected locations on the ray grid. The visible surface provides the start of the path, so an offscreen lamp or sunlit wall can contribute if a ray reaches it. The module manifest lists the production Metal sources in compilation order and is also used by the native test harness. [Frame integration](../../metal/src/main/java/mcopt/metal/shade/ShadePost.java) · [Receiver guides](../../metal/src/main/resources/mcopt/shade/ptgi_guides.metal) · [Shader manifest](../../metal/src/main/resources/mcopt/shade/ptgi_pipeline.txt)
+
+At a diffuse surface the integrator samples an outgoing direction, weights the remaining light by the surface response and intersects the ray with the scene. A hit can contribute emission or another reflected bounce. A ray that reaches the environment can sample directional sky light. The renderer also samples likely light sources and tests visibility to them. This helps a small lamp or a sunlit opening contribute even when an unguided diffuse ray would seldom find it. Source selection probabilities enter the estimate. Colored glass and water attenuate paths as they cross supported volumes. The finite scene, simplified materials, bounce limit and user-adjustable bounce strength all affect how closely the result approximates light transport. [Path integrator](../../metal/src/main/resources/mcopt/shade/ptgi_integrator.metal) · [Intersections](../../metal/src/main/resources/mcopt/shade/ptgi_world_trace.metal) · [Emitter sampling](../../metal/src/main/resources/mcopt/shade/ptgi_emitters.metal)
+
+Traced block lights, moving lights and secondary light connections have separate controls. On the compute path the primary handheld light can be evaluated separately from the accumulated indirect light, so a moving hand can change a shadow while a static wall retains its bounce estimate. Smooth metals in a compatible labPBR pack can also opt into polished reflections. These material and source paths have different visibility costs. A one-path setting therefore describes the camera sampling budget, and the actual number of hardware intersections depends on the lights and surfaces encountered. [Light connections](../../metal/src/main/resources/mcopt/shade/ptgi_light_paths.metal) · [Mirror paths](../../metal/src/main/resources/mcopt/shade/ptgi_mirror_paths.metal)
+
+### Reconstructing a sparse estimate
+
+One sample on a dark receiver might reach a bright lamp while the next misses it. Metal compute reprojects prior observations using backward motion, then checks depth, orientation and surface identity before blending them. A steady block face can accumulate up to 320 observations. Ordinary movement brings the limit down to 32, or up to 64 for a validated grazing plane. Changes in lighting shorten the history. A camera jump of more than four blocks in one frame, a long frame gap or a change in sampling configuration resets it. When an edited scene is published, local rejection also lets a lamp or a newly placed shutter change the affected region without clearing an entire settled room. [Compute filter](../../metal/src/main/resources/mcopt/shade/ptgi_denoise.metal) · [Native filter dispatch](../../metal/src/main/native/mcgifilter.h)
+
+At reduced ray resolution, a thin model can fall between regular sample centers. The compute path can move selected observations within their original pixel footprints and carry their true positions through reconstruction. Baked face identity helps stop disconnected, coplanar slats from sharing light. Spatial filtering and composition check neighboring observations against the surface being shaded. Reconstruction estimates lighting per color channel, then applies the world-raster texture. This distinction matters for saturated book spines or a dark mortar line beside bright stone. Missing support at a thin edge can still reveal raster lighting or produce a visible transition. [Composition](../../metal/src/main/resources/mcopt/shade/ptgi_compose.metal)
+
+MetalFX consumes the same traced scene but runs Apple's temporal denoiser, with linear HDR color, diffuse and specular material guides, normal, roughness, depth, backward motion and a reactive mask. It denoises the ray grid at 1:1. The existing temporal upscaler handles antialiasing and display resolution after composition. The composed opaque lighting is normally available before water, translucent geometry and particles. Farther downstream, the temporal upscaler can use GI guides at a stationary, validated geometric edge to resolve partial pixel coverage. Two intersecting opaque faces or a supported foreground model can supply that evidence. Motion or an ambiguous silhouette returns the pixel to ordinary temporal reconstruction. [MetalFX setup and resolve](../../metal/src/main/native/mcgipixel.m) · [Temporal upscale](../../metal/src/main/resources/mcopt/shade/taa.metal)
+
+## Measurements
+
+### Standalone fullscreen performance
+
+A 20-GPU-core M4 Pro rendered a torch-lit bookshelf at 3456 × 2168 on its 120 Hz built-in display. World resolution was fixed at 59%. Both GI runs used one-third ray resolution, one path and two diffuse bounces. Each entry covers ten seconds in the same scene. The moving camera followed a repeated lateral sway. Native drawable presentation timestamps measured displayed frames, with image readback disabled during timing.
+
+| Renderer | Fixed camera FPS | Moving camera FPS | Moving 99th-percentile presentation interval |
+| --- | ---: | ---: | ---: |
+| Upstream `7135513`, GI off | 115.6 | 119.7 | 8.3 ms |
+| Standalone, GI off | 120.0 | 117.5 | 16.7 ms |
+| Standalone, MetalFX GI | — | 50.9 | 25.0 ms |
+| Standalone, Metal compute GI | — | 59.6 | 25.0 ms |
+
+One-third resolution with Metal compute is a practical starting point on this Mac. The GI-off trials were close to the 120 FPS cap and varied between runs. A longer paired route is needed to estimate small overheads or predict sustained performance. The standalone client also accepted K during play, selected MetalFX automatically on this system and stayed on raster lighting when the master shader switch was disabled with GI still requested.
+
+### Earlier low-light stability survey
+
+The following image-quality measurements come from the earlier `.10` preview. They have a different purpose and configuration from the standalone timing above. A fixed bookshelf scene at 1920 × 1200 used a 59% world raster, Metal compute, one path and two bounces. Each tier settled for 320 frames and was recorded for 92 frames, covering four complete 23-phase jitter cycles. The analysis sampled one display texel per 2 × 2 area. It selected 256,319 dark sites that varied by less than one 8-bit luminance code in GI-off imagery and two independently seeded 512-path full-grid references.
+
+| GI tier | Active ray grid | Dark sites with temporal standard deviation above 4 codes |
+| --- | ---: | ---: |
+| Off | — | 0 |
+| 25% | 284 × 177 | 43 |
+| 33% | 378 × 236 | 3 |
+| 40% | 454 × 284 | 1 |
+| 50% | 567 × 354 | 0 |
+| 100% | 1133 × 708 | 5,043 |
+
+Each count identifies a screen location over the whole sequence. A count of zero still permits a short single-frame jump or fluctuations below the threshold. Full resolution was measured after a live switch from 50%. The cause of its regression and the result of starting cold at 100% remain open. For gameplay on the M4 Pro, use 33% to 50% as a starting range. At 50%, the ray grid samples more thin geometry at a higher frame cost.
 
 ## Visual reference
 
-These comparisons were captured with earlier builds of the same lighting implementation. They document the visual effect. Use the K toggle for comparisons on the standalone branch.
+The portal cave was captured on an earlier preview at 1920 × 1200 and 40% ray resolution, using the same camera and matched exposure. Look at the stone under the overhang, where light from the portal reaches beyond the emissive blocks.
 
-![Portal cave, with GI off on the left and on on the right. Violet light reaches the stone under the overhang.](../../media/ptgi/portal-cave-gi.jpg)
+![Portal cave with GI off on the left and on on the right. Violet light reaches the stone under the overhang.](../../media/ptgi/portal-cave-gi.jpg)
 
-![Sandstone arcade, with upstream lighting on the left and GI on the right. Sunlight bounces onto the wall behind the bookcase.](../../media/ptgi/sandstone-arcade-gi.jpg)
+The arcade compares upstream lighting with an earlier two-bounce preview. Camera position and aim matched, and the measured exposure difference was under 0.002%. The sandstone floor in sunlight adds warm reflected light to the wall behind the bookcase and the shaded ceiling.
 
-## Validation and remaining work
+![Sandstone arcade with upstream lighting on the left and GI on the right. Warm reflected light reaches the shaded wall.](../../media/ptgi/sandstone-arcade-gi.jpg)
 
-Build with JDK 25 and `./gradlew :metal:build`. On a Mac with hardware ray tracing, run `tools/shade/gipixelcheck/run.sh` to exercise light transport, model coverage, moving receivers, denoising and scene edits. Set `GI_FILTER=compute` to exercise the compute denoiser explicitly. The temporal upscaler has separate `compile`, `crease` and `moments` checks under `tools/shade/taatest/run.sh`.
+## Reproducing and extending the tests
 
-Low-light areas and small moving details can still show noise. Unsupported custom models, some translucent surfaces, and geometry outside the finite ray scene can lack a traced contribution. A change of world, camera cut or ray-grid resize can discard history and temporarily reveal noise. Physical base-M4 testing, M1/M2 fallback, Distant Horizons compatibility and broader VSync/DRS coverage are still needed before release.
+From the repository root, build with JDK 25 and run the hardware fixtures on a supported Mac with Xcode command-line tools. The native suite uses the production shaders and includes independent area-light integrals, real intersections, moving receivers, local edits and disconnected rails. The upscale fixtures isolate temporal edge coverage and HDR neighborhood variance. [Native fixture runner](../../tools/shade/gipixelcheck/run.sh) · [Temporal upscale runner](../../tools/shade/taatest/run.sh)
+
+```sh
+./gradlew :metal:build
+GI_FILTER=compute tools/shade/gipixelcheck/run.sh
+tools/shade/taatest/run.sh compile
+tools/shade/taatest/run.sh crease
+tools/shade/taatest/run.sh moments
+```
+
+For an isolated GPU timing run at one-third scale, use `GI_TIMING_ONLY=1 GI_WIDTH=1920 GI_HEIGHT=1200 GI_DIVISOR=3 GI_FILTER=compute tools/shade/gipixelcheck/run.sh`. Its timing covers the fixture workload. Use physical presentation timestamps from the running game for FPS comparisons. Record the device, drawable, world and ray extents, active denoiser, paths, bounces, camera motion, warmup and capture length alongside the result.
+
+| Regression to look for | Check in game |
+| --- | --- |
+| Lost offscreen transport or light leaking through a wall | Face a white wall in a sealed room with sea lanterns behind the camera. Add an opaque divider, then try red and blue stained glass. Compare the Indirect only view with exposure held fixed. |
+| Stale lighting after edits or motion | Remove a torch, close a doorway and walk sideways past a bright opening. Watch the newly exposed wall in motion and after stopping. Compare Raw rays and Scene to separate sampling from history. |
+| Detail loss or flicker around thin geometry | Frame a fence against a differently lit wall. Compare 33% and 50%, then check Coverage. Green indicates where traced lighting is applied. Check the contrast on both sides of the edge. |
+| Incorrect state after a change | Toggle GI and Improved lighting, change world, and return from an unsupported fog medium. Check the HUD and compare GI off against the same camera in upstream. |
+
+Further tests that would narrow the remaining uncertainties include a cold-start versus live-switch 100% capture with the same random seeds, long moving low-light comparisons of both denoisers, and physically measured fallback on M1/M2. Base M4 performance, Distant Horizons compatibility and sustained fullscreen behavior across VSync and dynamic world-resolution settings also need independent runs.
