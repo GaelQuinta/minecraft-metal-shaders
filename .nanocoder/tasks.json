@@ -1,38 +1,55 @@
 [
   {
-    "id": "18714e5a",
-    "title": "Decide how to paint the sky",
-    "description": "The frame's brush takes its orientation from the image's structure tensor, and a smooth sky has no edges - the tensor is flat, so the sky comes out as a soft blur of itself. A painted sky needs a DIRECTIONAL brush: strokes that sweep across the dome, anchored to the sky's direction so they stay where they were painted when the camera turns.",
+    "id": "fb13c810",
+    "title": "Fix skystrokecheck Metal compile error (constant buffer dynamic index)",
+    "description": "Change constant buffer to device so Metal allows dynamic indexing; run the GPU checks.",
     "status": "completed",
-    "createdAt": "2026-12-01T20:06:40.062Z",
-    "updatedAt": "2026-12-01T20:06:40.062Z",
-    "completedAt": "2026-12-01T20:06:40.062Z"
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z",
+    "completedAt": "2026-12-01T22:51:53.559Z"
   },
   {
-    "id": "47e71032",
-    "title": "Implement the painted sky in fantasy.metal",
-    "description": "Add shade_painted_sky to fantasy.metal: a domain-warped noise field over the sky's direction (latitude/longitude lattice, 1/cos(lat) so the strokes keep their width at the zenith), a brush applied ALONG the strokes, and the field's own gradient as the weight (a flat band wins, the Kuwahara idea on the field instead of the colour).",
+    "id": "cc4620f6",
+    "title": "Fix the sun-relative azimuth comment and the hash-count claims",
+    "description": "The comment claimed a sun-relative azimuth but the code uses a world-fixed axis; the comment now matches the code. The hash-count claims (two/four) were corrected to five in both fantasy.metal and ShadePainterly.java.",
     "status": "completed",
-    "createdAt": "2026-12-01T20:06:40.062Z",
-    "updatedAt": "2026-12-01T20:06:40.062Z",
-    "completedAt": "2026-12-01T20:06:40.062Z"
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z",
+    "completedAt": "2026-12-01T22:51:53.559Z"
   },
   {
-    "id": "9e0af13d",
-    "title": "Wire the settings and the profile",
-    "description": "Fantasy.paintedSky/paintedSkyWidth/paintedSkySweep, the settings screen entries on the Fantasy page (bilingual), and the profile defaults. The pass runs before the frame's brush so the two agree at the horizon.",
+    "id": "095552d1",
+    "title": "Extend the GPU harness to test all advertised properties",
+    "description": "All advertised properties now tested; mutation-tested: 7 of 7 mutations are caught (screen-anchoring, azimuth bands, flat bristles, identical bands, non-glaze, ignored wander, dead branch).",
     "status": "completed",
-    "createdAt": "2026-12-01T20:06:40.062Z",
-    "updatedAt": "2026-12-01T20:06:40.062Z",
-    "completedAt": "2026-12-01T20:06:40.062Z"
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z",
+    "completedAt": "2026-12-01T22:51:53.559Z"
   },
   {
-    "id": "2d9422ab",
-    "title": "Build, validate and compile",
-    "description": "./gradlew :metal:build :metal:test, tools/shade/validate.sh, the regression runner, and the fantasy MSL compiled with the Metal runtime compiler (all three pipelines built with pipecheck).",
+    "id": "219e7a61",
+    "title": "Delete stray fantasy.metal at repo root",
+    "description": "Removed the untracked build artifact from the repo root.",
     "status": "completed",
-    "createdAt": "2026-12-01T20:06:40.062Z",
-    "updatedAt": "2026-12-01T20:06:40.062Z",
-    "completedAt": "2026-12-01T20:06:40.062Z"
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z",
+    "completedAt": "2026-12-01T22:51:53.559Z"
+  },
+  {
+    "id": "6623471f",
+    "title": "Run full validation (validate.sh, java-check.py, gradle build)",
+    "description": "gradle build/test, tools/shade/validate.sh (ALL OK), tools/shade/regression127/java-check.py (3049 positions, 4 presets, fog checks) and skystrokecheck all pass.",
+    "status": "completed",
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z",
+    "completedAt": "2026-12-01T22:51:53.559Z"
+  },
+  {
+    "id": "c6225cdd",
+    "title": "Commit and push the optimized painted-sky rewrite; update PR #83 body",
+    "description": "Commit the optimized rewrite, push to the PR branch, and update the PR body to describe the new model and cost.",
+    "status": "in_progress",
+    "createdAt": "2026-12-01T22:51:53.559Z",
+    "updatedAt": "2026-12-01T22:51:53.559Z"
   }
 ]

@@ -19,11 +19,11 @@
 //                           flat side of every edge wins. The result reads as broad painted strokes instead of the 4-square
 //                           mosaic of a plain Kuwahara. A little paper grain on top. The brush shrinks with distance so far
 //                           hillsides stay readable; the sky (no depth) keeps a small brush, which is what paints the clouds.
-//   shade_painted_sky       the sky painted as such, with SWEEPING strokes: the brush's orientation comes from the sky's own
-//                           direction (not from the image's structure tensor, which is flat on a smooth sky), so the strokes
-//                           arc across the dome the way a painted sky does. A domain-warped noise field breaks the dome into
-//                           bands of cloud-like value, and the brush smooths along them. The sky is the one thing the frame's
-//                           brush cannot paint, because it has no edges to orient itself by.
+// The PAINTED SKY is not a pass of its own: the brush pass paints the sky's pixels (it already reads the depth, so it
+// already knows which pixels are sky). The strokes are BANDS at constant latitude - which is what makes them curve like a
+// dome - each with its own value and a slightly different hue, with bristle streaks inside it. It is a MODEL of strokes
+// laid over the sky, not a filter of it, so it costs five hashes per sky pixel (one for the band's note, four to spread it
+// into its value, its hue, its bristle phase and its coverage) and no texture reads.
 //
 // The technique (Kuwahara filtering, its anisotropic generalisation and the structure tensor) is public: Kuwahara et al. 1976;
 // the anisotropic/oriented generalisation follows the painterly post-processing literature, e.g. Kyprianidis, "Image and Video
@@ -87,22 +87,80 @@ fragment half4 shade_painterly_tensor(ShadePaintOut in [[stage_in]], texture2d<h
 	return half4(half3(diff * inv, off * inv, aniso), 0.0h);
 }
 
+#define SHADE_SKY_SALT 0x2c1b3c6du
+
+static float4 shadePaintSkyStrokes(float3 dir, float strokes, float wander) {
+	// the height, as an angle: the bands are at constant latitude, so this is the band's coordinate
+	float lat = asin(clamp(dir.y, -1.0, 1.0));
+	// The azimuth: the angle around the dome's vertical axis, measured from the world X axis. It is also the along-band
+	// coordinate, which is what the bristles run along. It is a WORLD direction, not the sun's: the strokes stay where
+	// they were painted when the sun moves (and the sky's own symmetry is about the sun, not about this axis).
+	float lon = atan2(dir.z, dir.x);
+	// The band's coordinate, from the horizon (0) to the zenith (1). The bands are laid in over the upper half of the dome:
+	// the horizon is where the land is, and a painted sky's strokes start above the horizon.
+	float h = saturate(lat * (1.0 / (0.5 * 3.1415927)));
+	// The bands' edges wander: the band's own coordinate is offset by a slow sine of the azimuth, so a band's boundary drifts
+	// as it curves around the dome. Without this the bands are exact contour lines and the sky reads as a topographic map.
+	// The sine's argument includes the height, so the wander itself changes from band to band and the strokes do not look
+	// like one wave repeated.
+	float wob = sin(lon * 3.0 + h * 11.0) * 0.5 + sin(lon * 7.0 - h * 5.0 + 1.7) * 0.25;
+	float band = h * strokes + wob * wander * 0.55;
+	// which band, and where inside it
+	float bi = floor(band);
+	float bf = band - bi;
+	// The band's own note: one hash for the band gives every pixel of it the SAME value and hue, which is what a laid-in
+	// stroke is (a stroke is one colour; the difference between strokes is what the eye reads as brushwork).
+	uint hband = shadeHash(uint(int(bi)) * 0x9e3779b9u ^ SHADE_SKY_SALT);
+	// the band's value: how much lighter or darker than the sky it is. Two notes, so the strokes are not all the same sign.
+	float val = (shadeHash01(hband) - 0.5) * 2.0;
+	// the band's hue: a small shift, warm or cool, so the streaks are "slightly different colours" and not just different
+	// values. The shift is applied to the sky's own colour, so it tints rather than replaces it.
+	float hue = (shadeHash01(hband ^ 0x68e31da4u) - 0.5) * 2.0;
+	// The bristles: the fine lines of a brush's hairs, running ALONG the stroke. The along-band coordinate is the azimuth,
+	// so a bristle is a line of constant longitude - which on the dome is a line running from the horizon up and over, the
+	// way a brush's hairs run across a stroke. Their frequency is high and they are broken up so they read as hairs and not
+	// as a moire.
+	float bristle = sin(lon * 190.0 + shadeHash01(hband ^ 0xb5297a4du) * 40.0);
+	bristle = bristle * 0.5 + 0.5;
+	bristle = bristle * bristle; // the hairs are thin: most of the stroke is bare, the hairs are the streaks in it
+	// The band's own edge: a soft one, so the stroke's edge is where the brush lifted, not a contour line.
+	float edge = smoothstep(0.0, 0.22, bf) * smoothstep(1.0, 0.78, bf);
+	// The stroke's alpha: how much of this band is paint at all. Some bands are barely there (a thin glaze of a different
+	// value), some are full strokes; that variation is what makes it read as paint rather than as a gradient.
+	float cover = edge * (0.35 + 0.65 * shadeHash01(hband ^ 0x85ebca6bu));
+	// the paint: a value shift and a hue shift, both small
+	float3 paint = float3(1.0 + val * 0.055 + hue * 0.020, 1.0 + val * 0.055, 1.0 + val * 0.055 - hue * 0.022);
+	// the bristles ride on top of the band's value: the hairs carry more of the pigment, so they are the visible streaks
+	paint *= 1.0 + (bristle - 0.35) * 0.045;
+	return float4(paint, cover);
+}
+
 // p: x brush radius (px), y painterly strength 0..1, z paper grain 0..1, w the distance (blocks) where the brush has shrunk to
 // its smallest (farther terrain is not painted). q: xy the live part of the depth texture this image maps into (TAAU: the
-// scene is the output-size history, the depth this frame's live sub-rect). Writes pre-exposed radiance, like the image it reads.
-struct ShadePaintParams { float4 p; float4 q; };
+// scene is the output-size history, the depth this frame's live sub-rect), w 1 = the depth is this frame's jittered raster.
+// r: the painted sky's own settings: x the strokes' count (0 = the sky is not painted), y the strength, z the wander, w the
+// seed. Writes pre-exposed radiance, like the image it reads.
+struct ShadePaintParams { float4 p; float4 q; float4 r; };
 
 fragment float4 shade_painterly(ShadePaintOut in [[stage_in]], texture2d<half> hdr [[texture(0)]], texture2d<half> tensor [[texture(1)]],
                                 depth2d<float> depth [[texture(2)]], constant ShadePaintParams &P [[buffer(0)]],
                                 constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]]) {
 	float3 base = float3(hdr.sample(shadePaintClamp, in.uv).rgb);
 	float strength = saturate(P.p.y);
-	if (strength <= 0.0) return float4(base, 1.0);
 	// this pixel's scene distance (blocks); the sky (no depth, reversed Z: 0) gets the far value, so its clouds take a small brush.
 	// Under TAAU the depth is this frame's jittered raster (shade_post.metal: the pixel's scene point sits half a jitter further on)
 	float2 dsize = float2(depth.get_width(), depth.get_height());
 	float2 duv = P.q.w > 0.5 ? clamp(in.uv + 0.5 * f.jitter.xy, 0.0, 1.0) : in.uv;
 	float d = depth.read(uint2(min(duv * P.q.xy * dsize, dsize - 1.0)));
+	// (the painted sky) The sky's strokes are laid in HERE, before the brush filters this pixel: the brush reads the scene
+	// texture, so if the sky's pixels are painted in first, the brush paints over the painted sky and the two agree at the
+	// horizon. It costs no extra target and no extra full-resolution read+write - the brush was already reading this texel.
+	if (P.r.x > 0.0 && d <= 0.0) {
+		float3 dir = normalize(shadeViewRay(in.uv * 2.0 - 1.0, f.invViewProj));
+		float4 s = shadePaintSkyStrokes(dir, P.r.x, P.r.z);
+		base = mix(base, base * s.xyz, s.w * saturate(P.r.y));
+	}
+	if (strength <= 0.0) return float4(base, 1.0);
 	float dist = 1e4;
 	if (d > 0.0) {
 		float4 w = f.invViewProj * float4(in.uv * 2.0 - 1.0, d, 1.0);
@@ -189,153 +247,6 @@ fragment float4 shade_painterly(ShadePaintOut in [[stage_in]], texture2d<half> h
 	float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
 	c *= 1.0 + (paper + fibre) * P.p.z * strength * saturate(lum * 4.0);
 	return float4(max(c, float3(0.0)), 1.0);
-}
-
-// ---- the painted sky -----------------------------------------------------------------------------------------------------------
-//
-// The sky is the one thing the frame's brush cannot paint. The brush takes its orientation from the image's structure
-// tensor, and a smooth sky has no edges: the tensor is flat, the brush stays circular, and the sky comes out as a soft blur
-// of itself. A painted sky is not soft, it is DIRECTIONAL: the strokes sweep across the dome in long arcs, the way a painter
-// lays them in, and each stroke carries a slightly different value.
-//
-// So the sky gets its own filter, and it is built the other way round: the STROKES come first (a domain-warped noise field
-// over the sky's direction, which is what gives a painted sky its bands of value) and the brush is applied ALONG them. The
-// field is sampled in the sky's own direction space, so it is anchored to the world: turn the camera and the strokes stay
-// where they were painted, the way a painted dome does, instead of swimming with the image.
-//
-// The sweep direction is the sky's azimuthal tangent: a stroke runs along the dome's horizontal circles, which is how a
-// painter lays in a sky (broad bands, following the horizon's curve). It is not exactly horizontal: it leans with the sun's
-// azimuth a little, because a lit sky's strokes follow its light. The lean is the "sweep" control.
-//
-// Three things keep it from looking like a filter rather than a painting:
-//   - the noise is DOMAIN-WARPED, so the bands have the curled, drifting edges of brush strokes and not the regular
-//     ripples of a sine;
-//   - the strokes are sampled on a GRID in the sky's own space (a latitude/longitude lattice), so their width is constant in
-//     the sky, not stretched at the zenith the way a screen-space brush would be;
-//   - the value is quantised gently along the stroke, so each band is a flat-ish note of colour the way a painted passage is,
-//     rather than a gradient.
-
-// The painted sky's lattice: how many strokes across the dome, and their spacing. The field is sampled at (lat, lon) in
-// cells, so a cell is one stroke's worth of sky.
-#define SHADE_SKY_STROKES 26.0
-#define SHADE_SKY_LAT 14.0
-// Taps per sky pixel. The sky's field is cheap (a value noise, no texture read), so it can afford more taps than the
-// frame's brush: 12 is enough to smooth a stroke along its length without the stroke's value stepping.
-#define SHADE_PAINT_SKY_TAPS 12
-
-// Value noise on a 2D lattice (the one in shade_post.metal is 3D; the sky's is 2D, in latitude and longitude).
-static float shadePaintNoise2(float2 x, uint salt) {
-	float2 i = floor(x), fr = x - i;
-	float2 u = fr * fr * (3.0 - 2.0 * fr);
-	int2 c = int2(i);
-	float a = shadeHash01(shadeHash3(int3(c, 0), salt));
-	float b = shadeHash01(shadeHash3(int3(c + int2(1, 0), 0), salt));
-	float cc = shadeHash01(shadeHash3(int3(c + int2(0, 1), 0), salt));
-	float d = shadeHash01(shadeHash3(int3(c + int2(1, 1), 0), salt));
-	return mix(mix(a, b, u.x), mix(cc, d, u.x), u.y);
-}
-
-// The painted sky's field at a sky direction: the strokes' value, 0..1. dir is the unit ray toward the sky.
-//
-// The lattice is (latitude, longitude) in CELLS: the longitude is scaled by 1 / cos(latitude) so a cell is as wide, in
-// degrees of arc, at the zenith as at the horizon. Without that the strokes would pinch into a star at the top of the dome,
-// which is the one place a painted sky's strokes are most visible.
-static float shadePaintSkyField(float3 dir, float sweep, uint salt) {
-	// the sphere's own coordinates: the longitude measured from the sun's azimuth (the sky is mirror-symmetric about the
-	// sun's vertical plane, and the strokes follow the light), the latitude as the height
-	float lat = asin(clamp(dir.y, -1.0, 1.0));
-	float lon = atan2(dir.z, dir.x);
-	// the sweep: the strokes lean with the sun's azimuth. It also turns them: without a lean the strokes are exactly
-	// horizontal, and a perfectly horizontal band reads as a gradient, not as a brush.
-	float lean = sweep * 0.9;
-	// the lattice, in cells: the longitude's cells are stretched by 1 / cos(lat) so they keep their width on the dome
-	float cl = cos(lat);
-	float2 cell = float2(lon * (SHADE_SKY_STROKES / 6.2831853) / max(cl, 0.15), lat * (SHADE_SKY_LAT / 3.1415927));
-	// the lean shears the lattice, so the strokes run at an angle to the horizon
-	cell.x += cell.y * lean;
-	// the domain warp: the field is sampled through a second, coarser noise, which curls the bands the way a brush's edge
-	// curls. Without it the strokes are smooth ribbons and the sky reads as a gradient again.
-	float2 warp = float2(shadePaintNoise2(cell * 0.35 + float2(11.3, 5.7), salt),
-		shadePaintNoise2(cell * 0.35 + float2(3.1, 19.7), salt ^ 0x9e3779b9u)) - 0.5;
-	cell += warp * 1.6;
-	// the field itself: two octaves, the coarse one giving the broad bands and the fine one the brush's texture
-	float v = shadePaintNoise2(cell, salt) * 0.68 + shadePaintNoise2(cell * 2.7 + float2(7.7, 2.3), salt ^ 0x2545f491u) * 0.32;
-	return v;
-}
-
-// The painted sky's own filter. It runs over the frame like the brush, but only the sky pixels are changed: the sky is
-// found by the depth (no depth = the sky), and the terrain keeps the frame brush's own treatment.
-//
-// It is a SEPARATE pass from the frame's brush, and it runs BEFORE it: the sky's strokes are laid in first, and the frame's
-// brush then paints over the whole image, so the two agree at the horizon instead of fighting.
-fragment float4 shade_painted_sky(ShadePaintOut in [[stage_in]], texture2d<half> hdr [[texture(0)]],
-                                  depth2d<float> depth [[texture(1)]], constant ShadePaintParams &P [[buffer(0)]],
-                                  constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]]) {
-	float3 base = float3(hdr.sample(shadePaintClamp, in.uv).rgb);
-	float strength = saturate(P.p.w);
-	if (strength <= 0.0) return float4(base, 1.0);
-	// the sky test: the depth at this pixel (reversed Z: 0 = the far plane = the sky). The scene's live part (TAAU: the scene
-	// is the output-size history, the depth this frame's live sub-rect) is scaled by q.xy.
-	float2 dsize = float2(depth.get_width(), depth.get_height());
-	float2 duv = P.q.w > 0.5 ? clamp(in.uv + 0.5 * f.jitter.xy, 0.0, 1.0) : in.uv;
-	float d = depth.read(uint2(min(duv * P.q.xy * dsize, dsize - 1.0)));
-	if (d > 0.0) return float4(base, 1.0); // terrain: the frame's brush paints it
-	// the sky's direction for this pixel: the ray through the pixel, unjittered (the jitter is sub-pixel)
-	float3 dir = normalize(shadeViewRay(in.uv * 2.0 - 1.0, f.invViewProj));
-	// The strokes' value at this direction. The field is the sky's own, so it is anchored to the world and does not swim with
-	// the camera. The two samples are the SAME field at this pixel and at a small offset along the stroke: their difference
-	// is the stroke's own gradient, which is what makes the brush follow the band instead of averaging across it.
-	float sweep = P.p.z;
-	uint salt = 0x2c1b3c6du;
-	float field = shadePaintSkyField(dir, sweep, salt);
-	// The brush: a small neighbourhood along the stroke's direction (the dome's horizontal tangent) and across it. Both are
-	// measured in the sky's own space, so the strokes keep their width over the whole dome.
-	//
-	// The tangent along the stroke is the dome's east-west direction (horizontal, perpendicular to the ray); across it is the
-	// up-down direction. Both are turned by the sweep's lean, so the brush follows the lean too.
-	float3 up = abs(dir.y) < 0.99 ? normalize(float3(0.0, 1.0, 0.0) - dir * dir.y) : float3(1.0, 0.0, 0.0);
-	float3 east = normalize(cross(up, dir));
-	float lean = sweep * 0.9;
-	// the lean rotates the stroke's direction in the sky's own plane (about the ray)
-	float2 rot = float2(cos(lean), sin(lean));
-	float3 along = rot.x * east + rot.y * up;
-	float3 across = -rot.y * east + rot.x * up;
-	// the brush's size, in the sky's angular units (a fraction of a radian): a stroke's width
-	float width = P.p.x * 0.012;
-	// the taps: a small fan along the stroke (so the stroke is smoothed along its length, which is what makes it read as a
-	// stroke) and a couple across it (so its edge stays a little soft, not a hard band)
-	float3 sum = float3(0.0);
-	float wsum = 0.0;
-	for (int i = 0; i < SHADE_PAINT_SKY_TAPS; i++) {
-		float t = (float(i) + 0.5) / float(SHADE_PAINT_SKY_TAPS);
-		// along the stroke: a symmetric fan, the middle tap the closest
-		float s = (t - 0.5) * 2.0;
-		// across: a narrow offset, so the brush's cross-section is thin (the stroke's edge)
-		float a = (float(i % 3) - 1.0) * 0.34;
-		float3 sd = normalize(dir + along * (s * width * 2.0) + across * (a * width));
-		// the field at the tap: the stroke's value there, and its weight (a flat band wins over a gradient: the same
-		// Kuwahara idea, on the field instead of on the colour)
-		float fv = shadePaintSkyField(sd, sweep, salt);
-		// the field's own gradient, from two taps of the field at this point: the brush follows the band
-		float g = abs(shadePaintSkyField(normalize(sd + along * width * 0.5), sweep, salt) - fv)
-			+ abs(shadePaintSkyField(normalize(sd - along * width * 0.5), sweep, salt) - fv);
-		// a flat band (a small gradient) wins
-		float wgt = 1.0 / (1.0 + pow(min(g * 40.0, 1e4), 2.0));
-		// the sky's radiance at the tap: the frame's own image is not available here (the pass reads the pre-paint scene), so
-		// the sky's colour is taken from the field's value and the pixel's own colour, which keeps the sky's HUE and only
-		// changes its value: the paint is a glaze over the sky, not a repaint of it.
-		float3 c = base * (0.65 + 0.7 * fv);
-		sum += c * wgt;
-		wsum += wgt;
-	}
-	float3 painted = wsum > 1e-6 ? sum / wsum : base;
-	// The value is what the brush flattens; the hue stays the sky's own. The mix is the strength.
-	float3 outColor = mix(base, painted, strength);
-	// The passage's texture: the field's fine detail, kept as a slight value modulation so the strokes read as laid-in paint
-	// rather than as a smooth blur.
-	float detail = shadePaintSkyField(dir, sweep, salt ^ 0x85ebca6bu) - field;
-	outColor *= 1.0 + detail * 0.35 * strength;
-	return float4(max(outColor, float3(0.0)), 1.0);
 }
 
 #endif

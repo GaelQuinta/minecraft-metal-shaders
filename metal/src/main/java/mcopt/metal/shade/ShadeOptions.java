@@ -449,18 +449,16 @@ public final class ShadeOptions {
 				"Paints the sky with strokes sweeping across the dome, like a painting. The world's brush cannot paint the sky "
 					+ "(it is smooth, and the brush has nothing to follow), so this uses its own stroke. 0%: off.",
 				0, 100, () -> 0, 1f),
-			custom(Fantasy.KEY + ".paintedSkyWidth", "Grosor del trazo", "Stroke width",
-				"Qué tan anchas son las pinceladas en el cielo. Más anchas = pasajes más amplios.",
-				"How broad the strokes are on the sky. Broader = wider passages.",
-				4, 30, () -> 12, p -> ShadeOption.fmt(p / 1000f),
-				v -> ShadeOption.roundOr(ShadeOption.parse(v, Float.NaN) * 1000f), p -> p + " mrad"),
-			custom(Fantasy.KEY + ".paintedSkySweep", "Inclinación del trazo", "Stroke sweep",
-				"Cuánto se inclinan las pinceladas respecto al horizonte. 0 = siguen el horizonte; a un lado o al otro = más "
-					+ "diagonales, como un pincel cargado.",
-				"How much the strokes lean away from the horizon. 0 = they follow the horizon; either way = more diagonal, "
-					+ "like a loaded brush.",
-				-100, 100, () -> 35, p -> ShadeOption.fmt(p / 100f),
-				v -> ShadeOption.roundOr(ShadeOption.parse(v, Float.NaN) * 100f), p -> p + "%"),
+			num(Fantasy.KEY + ".paintedSkyStrokes", "Pinceladas", "Strokes",
+				"Cuántas pinceladas hay entre el horizonte y el cenit. Menos = más anchas.",
+				"How many strokes lie between the horizon and the zenith. Fewer = broader.",
+				2, 40, () -> 9, 1, ""),
+			pctOf(Fantasy.KEY + ".paintedSkyWander", "Desvío del trazo", "Stroke wander",
+				"Cuánto se desvían los bordes de las pinceladas al rodear la bóveda. 0% = líneas exactas (parece un mapa); "
+					+ "100% = muy sueltas, como pintadas a mano.",
+				"How much the strokes' edges drift as they curve around the dome. 0%: exact lines (it reads as a map); "
+					+ "100%: very loose, like paint laid by hand.",
+				0, 100, () -> 50, 1f),
 			h("Luz de fantasía", "Fantasy light"),
 			pctOf(Fantasy.KEY + ".softness", "Suavidad de la luz", "Light softness",
 				"Qué tan suave es la línea entre el sol y la sombra. 100%: un degradado suave; 0%: el corte de siempre. Solo con el estilo Fantasía.",
