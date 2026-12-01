@@ -9,7 +9,6 @@ import java.util.ArrayList;
 import java.util.List;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.OptionsList;
 import net.minecraft.client.gui.components.Tooltip;
@@ -41,8 +40,8 @@ final class ShadeExperimentalToggle {
 	static void addTo(ShadeSettingsScreen screen, OptionsList list) {
 		Minecraft mc = Minecraft.getInstance();
 		list.addHeader(Component.literal(ShadeLang.t("Experimental", "Experimental")).withStyle(ChatFormatting.UNDERLINE, ChatFormatting.BOLD));
-		List<AbstractWidget> row = new ArrayList<>();
-		row.add(Button.builder(label(), b -> {
+		// full-width rows, as the Shaders switch and the Fantasy page above them
+		list.addBig(Button.builder(label(), b -> {
 			set(mc.gameDirectory.toPath(), !target());
 			b.setMessage(label());
 		}).tooltip(Tooltip.create(Component.literal(ShadeLang.t(
@@ -50,10 +49,9 @@ final class ShadeExperimentalToggle {
 			"Show features that are still being tested, such as path-traced lighting. They may have bugs or cost performance. Applies after restarting the game.")))).build());
 		if (ShadeExperimental.PTGI) {
 			ShadeOptions.Page page = ShadeGiOptions.PAGE;
-			row.add(Button.builder(Component.literal(page.title() + "..."), b -> mc.gui.setScreen(new ShadeSettingsScreen(screen, page)))
+			list.addBig(Button.builder(Component.literal(page.title() + "..."), b -> mc.gui.setScreen(new ShadeSettingsScreen(screen, page)))
 				.tooltip(Tooltip.create(Component.literal(ShadeLang.t(page.tipEs(), page.tipEn())))).build());
 		}
-		list.addSmall(row);
 	}
 
 	/** Writes mcopt.shade.experimental=true or false to config/mcopt.properties (its line replaced, or added at the end). */
