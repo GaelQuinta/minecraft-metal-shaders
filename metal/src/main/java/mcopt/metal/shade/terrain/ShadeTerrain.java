@@ -137,7 +137,8 @@ public final class ShadeTerrain {
 		int woff = ShadeLean.waterOff();
 		if (woff != 0 && (translucentBits & ShadeMsl.LEAN_ABOVE) != 0) {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
-			if (woffReady(want)) translucentBits = want;
+			boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
+			if (woffReady(want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
 		}
 		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
 		boolean gi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()
@@ -146,10 +147,11 @@ public final class ShadeTerrain {
 			opaqueBits |= ShadeMsl.GI;
 			translucentBits |= ShadeMsl.GI;
 		}
-		giVariant = gi;
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
+		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
+		giVariant = gi;
 		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0);
@@ -262,27 +264,44 @@ public final class ShadeTerrain {
 			giStart(true, translucentBits);
 			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & ShadeMsl.GI) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
 		}
-		if (giVariant) return giNow(false, opaqueBits) != 0 && giNow(true, translucentBits) != 0;
 		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
-		return o.isDone() && t.isDone() && o.join() != 0 && t.join() != 0;
+		if (giVariant) { // tracing: built here if the background hasn't started on it
+			giNow(false, opaqueBits);
+			giNow(true, translucentBits);
+		}
+		if (!o.isDone() || !t.isDone()) return false;
+		if (o.join() != 0 && t.join() != 0) return true;
+		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
+		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
+		return false;
 	}
 
 	private static CompletableFuture<Long> giStart(boolean translucent, int bits) {
 		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		CompletableFuture<Long> f = LIBRARIES.get(key);
+		if (f != null) return f;
+		// whoever takes the claim compiles it, once: the background task, or giNow in a frame that needs it first
+		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicBoolean());
 		CompletableFuture<Long> mine = new CompletableFuture<>();
-		CompletableFuture<Long> f = LIBRARIES.putIfAbsent(key, mine);
+		f = LIBRARIES.putIfAbsent(key, mine);
 		if (f != null) return f;
 		Runnable task = () -> {
-			if (!mine.isDone()) mine.complete(compile(translucent, bits));
+			if (claim.compareAndSet(false, true)) mine.complete(compile(translucent, bits));
 		};
 		if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 		return mine;
 	}
 
-	/** A GI variant needed in this frame: built here if the background hasn't reached it yet (not behind its queue). */
+	private static final Map<Integer, java.util.concurrent.atomic.AtomicBoolean> GI_CLAIMS = new ConcurrentHashMap<>();
+
+	/**
+	 * A GI variant needed in this frame: built here if the background hasn't started on it (not behind its queue), else its
+	 * build in progress is waited for.
+	 */
 	private static long giNow(boolean translucent, int bits) {
 		CompletableFuture<Long> f = giStart(translucent, bits);
-		if (!f.isDone()) f.complete(compile(translucent, bits));
+		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.get((translucent ? TRANSLUCENT : 0) | bits);
+		if (!f.isDone() && claim != null && claim.compareAndSet(false, true)) f.complete(compile(translucent, bits));
 		return f.join();
 	}
 

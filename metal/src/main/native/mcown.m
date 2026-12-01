@@ -772,7 +772,8 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	int shadeFrag = cutout & 15;
 	int shadeFs = w->shade && (shadeFrag == 0 || shadeFrag == 1 || shadeFrag == 3) && w->shadeLib[shadeFrag == 3] && hdrTarget == w->shadeHdrLib
 		&& !(cutout & ((1 << 26) | (1 << 30))) ? w->shadeKey : -1;
-	bool waterGi = shadeFrag == 3 && shadeFs >= 0 && hdrTarget && mc_water_gi_light() != nil;
+	bool giStages = shadeFs >= 0 && (w->shadeKey & (1 << 29));  // (experimental path-traced GI: this frame's stages are its variant, ShadeTerrain)
+	bool waterGi = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_light() != nil;
 	for (int i = 0; i < w->layoutCount; i++) {
 		OwnLayout *k = &w->layouts[i];
 		if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi) continue;
@@ -784,7 +785,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	}
 	// Match the exact ShadePixelGi layout. Translucents invalidate guides for covered pixels,
 	// including blended surfaces that don't write depth.
-	bool capture = shadeFs >= 0 && hdrTarget && enc->colorCount == 4
+	bool capture = giStages && hdrTarget && enc->colorCount == 4
 		&& enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
 		&& enc->colors[2].pixelFormat == MTLPixelFormatR32Float
 		&& enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;

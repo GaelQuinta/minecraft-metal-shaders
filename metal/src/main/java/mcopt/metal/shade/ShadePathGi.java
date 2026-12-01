@@ -69,7 +69,7 @@ public final class ShadePathGi {
 	// The terrain stages must be the GI variant (ShadeTerrain builds it in the background after a toggle): only they write guides.
 	static boolean ready() { return running && !failed && mcopt.metal.shade.terrain.ShadeTerrain.giVariant() && ShadeChunkGi.ready(); }
 
-	static void fail(Throwable cause) {
+	public static void fail(Throwable cause) {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
 		close();
 		failed = true;

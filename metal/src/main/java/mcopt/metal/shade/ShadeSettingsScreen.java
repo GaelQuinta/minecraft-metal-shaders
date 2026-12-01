@@ -131,6 +131,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		footer.addChild(Button.builder(Component.literal(main ? t("Restaurar todo", "Reset all") : t("Restaurar página", "Reset page")), button -> {
 			// everything back to the released look (the preset stays: a performance choice, not a look)
 			for (ShadeOption o : main ? ShadeOptions.all() : this.page.options()) if (o != ShadeOptions.PRESET) o.reset();
+			if (main && ShadeExperimental.PTGI) for (ShadeOption o : ShadeGiOptions.PAGE.options()) o.reset(); // (its page is not in PAGES)
 			this.minecraft.gui.setScreen(new ShadeSettingsScreen(this.lastScreen, this.page));
 		}).tooltip(Tooltip.create(Component.literal(main ? t("Todos los ajustes como vienen (el preset no cambia).", "Every setting back to default (the preset stays).")
 			: t("Los ajustes de esta página como vienen.", "This page's settings back to default.")))).build());

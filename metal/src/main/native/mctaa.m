@@ -49,7 +49,8 @@ static id<MTLTexture> taaTarget(id<MTLDevice> device, MTLPixelFormat format, int
 
 // Compiles taa.metal. flags: bit 0 = the input is linear HDR (function constant TAA_HDR), else display-encoded LDR (M1's
 // RGBA8); bit 1 = lossy-compressed history (only where the GPU supports it, Apple8+); bit 2 = debug view (taau_debug_fs
-// writes the view into the destination, no output pass). NULL with the compiler's message in err.
+// writes the view into the destination, no output pass); bit 3 = experimental path-traced GI may ask for its variant later (the
+// source is kept for it). NULL with the compiler's message in err.
 Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) {
 	int hdr = flags & 1;
 	@autoreleasepool {
@@ -98,7 +99,7 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		t->outputFs = [lib newFunctionWithName:@"taa_output_fs"];
 		t->debug = [NSMutableDictionary new];
 		if (flags & 4) t->debugFs = [lib newFunctionWithName:@"taau_debug_fs" constantValues:fc error:&e];
-		if (h && !(flags & 4)) t->giSource = [[NSString alloc] initWithUTF8String:source];
+		if (h && !(flags & 4) && (flags & 8)) t->giSource = [[NSString alloc] initWithUTF8String:source];
 		[lib release];
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
 		d.storageMode = MTLStorageModeShared;

@@ -56,7 +56,7 @@ final class ShadeExperimentalToggle {
 		list.addSmall(row);
 	}
 
-	/** Writes mcopt.shade.experimental=on to config/mcopt.properties (its line replaced, or added at the end). */
+	/** Writes mcopt.shade.experimental=true or false to config/mcopt.properties (its line replaced, or added at the end). */
 	private static synchronized void set(Path gameDir, boolean on) {
 		Path file = gameDir.resolve("config").resolve("mcopt.properties");
 		try {
