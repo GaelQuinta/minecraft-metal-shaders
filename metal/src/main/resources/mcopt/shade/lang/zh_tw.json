@@ -458,7 +458,6 @@
   "How far the ground mist drops and rises: 100% gathers it in rivers, valleys and forests. 0%: as before. Only with the Fantasy style.": "地面薄霧下沉和上升的程度：100% 時會聚集在河流、山谷和森林中。0%：和以前一樣。僅在奇幻風格下有效。",
   "Golden sunlight": "金色陽光",
   "How much warmer and stronger the direct sunlight gets by day. 0%: the usual light. Only with the Fantasy style.": "白天直射陽光變暖變強的程度。0%：和以前一樣的光。僅在奇幻風格下有效。",
-  "Global illumination": "全域光照",
   "Deep bounces for placed lights": "放置光源的深度反彈",
   "Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.": "在靜態室內重複利用放置光源產生的漫反射光，最多反彈八次。會增加 GPU 耗時，需要數幀才能穩定。",
   "Trace grass and flowers": "追蹤草與花",
@@ -508,5 +507,9 @@
   "Scene": "場景",
   "Indirect only": "僅間接光",
   "Coverage": "涵蓋範圍",
-  "Raw rays": "原始光線"
+  "Raw rays": "原始光線",
+  "Experimental": "實驗性",
+  "Experimental features": "實驗性功能",
+  "Show features that are still being tested, such as path-traced lighting. They may have bugs or cost performance. Applies after restarting the game.": "顯示仍在測試中的功能，例如路徑追蹤光照。它們可能有問題或降低效能。重新啟動遊戲後生效。",
+  "Experimental: hardware path-traced bounced light. Turn it on here or with its key (K).": "實驗性：硬體路徑追蹤的反彈光。可在此處或用對應按鍵（K）開啟。"
 }

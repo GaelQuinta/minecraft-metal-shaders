@@ -1,0 +1,98 @@
+# How path-traced GI is kept apart from the renderer
+
+Path-traced global illumination ([PTGI.md](PTGI.md)) is an experimental feature. This page describes how it is separated from the rest of Metal Shaders, what a player or maintainer who never turns it on is exposed to, and how to check that.
+
+## The three states
+
+| State | How you get there | What exists |
+| --- | --- | --- |
+| Experimental off | The default | No GI mixin is applied, no key binding is registered, no GI option is shown, no GI class is loaded by the renderer's hooks, and every shared shader is compiled from the same text as before the feature existed |
+| Experimental on, path tracing off | Shader settings → Experimental → Experimental features: On, then restart | The GI mixins and the K binding exist and the Path-traced lighting page is reachable. The renderer still draws with the ordinary shader variants |
+| Path tracing on | The toggle on that page, or K in a world | GI variants of the terrain, entity and TAA shaders are built in the background and used while a traced scene runs |
+
+The switch is `mcopt.shade.experimental` in `config/mcopt.properties`. It is read once at startup into `ShadeExperimental.PTGI`, a `static final boolean`, the same pattern as `Shade.ENABLED`. Changing it needs a restart, like the main Shaders switch. Once it is on, path tracing itself toggles live.
+
+## What the feature does not touch
+
+These files are byte-identical to the base commit:
+
+- `mcmetal.m`, `mcxdr.m`, `MetalSurface.java`, `MetalEncoder.java`, `Native.java`, `Latency.java`: presentation, frame submission and pacing.
+- `DynamicResolution.java`: dynamic resolution.
+- `own/terrain.metal` and `OwnTerrain.java`: the base terrain shader, which also runs with `mcopt.shade=false`.
+- `ShadeOptions.java`, the shade mixin config and every existing shade mixin.
+
+GI reads the dynamic-resolution and TAA state. It does not write to either.
+
+## Shared shaders
+
+Ten shared shader files carry GI code: `taa.metal`, `terrain_own.metal`, `shade_entity.metal`, `shade_m2.metal`, `shade_dims.metal`, `shade_common.metal`, `shade_look.metal`, `dynlight.metal`, `water.metal` and `weather_surface.metal`.
+
+Every GI line in them sits inside an `#ifdef MCOPT_GI` block (or a `SO_GI_RECEIVER` / `MCOPT_GI_ENTITY` block, both of which are only defined under `MCOPT_GI`). Where GI needed to change an existing line, such as a function signature that gains an optional output, the block has an `#else` holding the original line unchanged.
+
+`MCOPT_GI` is never defined in a shader file. It is put in front of a source only when that source is being built for path tracing:
+
+| Source | Without path tracing | For path tracing |
+| --- | --- | --- |
+| Terrain fragment stage (`ShadeMsl.ownFragmentSource`) | As before | A separate library per variant, selected by the `ShadeMsl.GI` bit, next to the existing lean and PBR bits. `ShadeTerrain` builds it in the background and switches to it only while a traced scene runs |
+| Entity fragment stage (`ShadeEntity`) | As before | The capture variant, which already existed as its own source |
+| `taa.metal` | The library `mc_taa_new` has always built | A second library, built on the first eligible GI frame, with `ptgi_taa.metal` placed where `taa.metal` includes it |
+| The GI passes (`ptgi_pipeline.txt`) | Not built | Built by the GI module only |
+
+The result is a property that can be checked without running the game: remove the `MCOPT_GI` blocks from a shared shader and the text that remains is the base commit's file, byte for byte.
+
+Inside the GI variants, Metal function constants (42 and 43 in `terrain_own.metal`, 2 in `taa.metal`) still select the capture attachments and the crease resolve per pipeline. They only exist in the GI variants.
+
+## Shared Java and native code
+
+The remaining edits to existing files are additions. Each call from a shared file into the GI module starts with `ShadeExperimental.PTGI`, so with the switch off it is dead code.
+
+| File | What was added | Runs when |
+| --- | --- | --- |
+| `MetalPipeline.java` | A world pipeline can describe three extra colour attachments (the receiver guides), with writes masked off unless its fragment stage writes them | A pass uses the four-target GI layout |
+| `MetalRenderPass.java`, `MetalDrawTap.java` | A second draw tap that reports entity quads with their colour offset | The GI module registers a listener |
+| `MetalDevice.java` | Releases the traced scene on close | Experimental on |
+| `ShadeFrameUpdater.java`, `ShadePost.java` | The GI frame step; the capture targets on the world pass; the resolve before the hand and after the opaque world | Path tracing on |
+| `ShadeMsl.java`, `ShadeEntity.java`, `ShadeTerrain.java` | The GI variant bit and sources described above | Path tracing on |
+| `ShadeLook.java` | Two `float4` fields at the end of the struct (1168 → 1200 bytes) | Experimental on. Off, the struct and its size are the base's |
+| `DynLights.java`, `dynlight.metal` | A per-light change value at the end of the buffer, and the light's reactivity in a spare component | Experimental on. Off, the buffer size is the base's |
+| `ShadePbr.java` | A read-only accessor for the loaded pack's specular sprites | The GI module asks for them |
+| `ShadeMotion.java`, `ShadeTaa.java` | A copy of the frame's entity motion for the GI denoiser | The GI denoiser asks for it |
+| `ColorLights.java`, `EntityCasters.java`, `ShadeFoliage.java` | Small read-only accessors | The GI module calls them |
+| `ShadeResolution.java` | The GI status in the debug line | Experimental on |
+| `ShadeSettingsScreen.java` | The Experimental section on the main page | Always. It is one row with the switch |
+| `mcown.m` | Capture and water-light variants of the terrain pipelines, keyed separately | A pass uses the four-target GI layout |
+| `mctaa.m` | The GI variant library and its two resolve pipelines | The first eligible GI frame |
+| `mcshade.m`, `mcwater.m`, `mcdynlight.m` | Accessors for resources GI borrows, a per-frame guide reset, and the water-bed light binding | Every frame, as a null check, when no guides exist |
+
+## Mixins and the key binding
+
+The GI mixins are in their own package (`mcopt.metal.mixin.ptgi`) and their own config (`mcopt-metal-shade-ptgi.mixins.json`). `PtgiMixinPlugin` applies them only when `ShadeExperimental.PTGI` is true. This covers the K key binding, the block, section and sky-light change callbacks, the offscreen-entity redirect, the sprite pixel accessor, and the two hooks (leaving a world, the end of the opaque world) that previously sat in existing shade mixins.
+
+## Checking it
+
+```sh
+./gradlew :metal:build
+tools/shade/gioffcheck/run.sh <base-commit>      # text only: no game, no GPU
+tools/shade/own/check.sh                          # terrain pipelines, ordinary and GI variants
+tools/shade/taatest/run.sh compile && tools/shade/taatest/run.sh
+tools/shade/taatest/run.sh crease && tools/shade/taatest/run.sh moments
+GI_FILTER=compute tools/shade/gipixelcheck/run.sh && tools/shade/gipixelcheck/run.sh
+```
+
+`gioffcheck` verifies three things: the files listed under "What the feature does not touch" are unmodified; every shared shader with its `MCOPT_GI` blocks removed equals the base commit's file byte for byte; and the plant-sway function GI uses is the base terrain shader's, statement for statement. Given a second commit it also checks that the shared shaders with `MCOPT_GI` defined contain that commit's code.
+
+## What stays coupled, and why
+
+- **The lighting functions.** `shadeLit2`, `shadeLitDimsExtra`, `shadeFogAir2`, `shadeWetShade` and the water surface gain optional outputs in the GI variant. GI replaces the baked diffuse term with traced light, so it needs to know exactly what the raster shader added. Recomputing that in GI-only code would drift whenever the look changes.
+- **The world pass.** The receiver guides are written as extra colour attachments of the existing world pass. A separate guide pass would rasterize the terrain twice.
+- **Plant sway.** `ptgi_plant_sway.metal` is a copy of the rooted-plant sway in `own/terrain.metal`, used when "Trace grass and flowers" is on. The base shader was left alone rather than refactored to share it. `gioffcheck` fails if the two diverge.
+
+## Costs of the separation
+
+- Enabling experimental features needs one restart.
+- The first time path tracing is turned on in a session, the GI terrain variants compile in the background before tracing starts. A lean variant met for the first time while tracing is compiled in the frame that needs it, as any lean variant is.
+- `taa.metal` is compiled a second time for the GI variant on the first eligible GI frame.
+
+## Removing the feature
+
+Delete the `ptgi_*` shader files, the `mcgi*` and `mcfargi*` native files, the `Shade*Gi*`, `PathGiKey` and `ShadeEntityGeometry`/`ShadeEndColumns` classes, the `mixin/ptgi` package and its config, then remove the `MCOPT_GI` blocks (`unifdef -UMCOPT_GI`) and the lines that mention `ShadeExperimental.PTGI`.
