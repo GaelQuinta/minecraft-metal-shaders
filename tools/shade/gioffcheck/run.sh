@@ -3,7 +3,7 @@
 # Checks that path-traced GI stays out of the renderer while it is off (docs/dev/PTGI_ISOLATION.md). No game, no GPU:
 #   tools/shade/gioffcheck/run.sh [base]              base: the commit without path tracing (default: merge-base with upstream/main or origin/main)
 #   tools/shade/gioffcheck/run.sh base reference      also: with MCOPT_GI defined, the shared shaders are the reference commit's code
-# 1. The presentation, pacing and resolution files and the base terrain shader are byte-identical to base.
+# 1. The presentation, pacing and dynamic-resolution files and the base terrain shader are byte-identical to base.
 # 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
 #    compiler is given the same text as before path tracing existed.
 # 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
@@ -50,7 +50,14 @@ for f in $(git diff --name-only --diff-filter=M "$BASE" -- "$SHADE" metal/src/ma
 	case " $(echo $shared) " in *" $f "*) ;; *) fail "modified without an MCOPT_GI fence: $f" ;; esac
 done
 # MCOPT_GI is defined in front of GI's own sources only (ShadeMsl.GI_DEFINE, mctaa.m's GI variant), never in a shader file
-if grep -rnE '#[[:space:]]*define[[:space:]]+MCOPT_GI\b' "$SHADE" metal/src/main/resources/mcopt/own >/dev/null; then fail "a shader file defines MCOPT_GI itself"; else ok "MCOPT_GI is defined by the GI module only"; fi
+if grep -rnE '#[[:space:]]*define[[:space:]]+MCOPT_GI\b' "$SHADE" metal/src/main/resources/mcopt/own >/dev/null; then fail "a shader file defines MCOPT_GI itself"; else ok "no shader file defines MCOPT_GI"; fi
+# ... and in code only at ShadeMsl.GI_DEFINE and mctaa.m's GI variant; GI_DEFINE goes in front of GI's own sources only
+defs=$(grep -rlF '#define MCOPT_GI\n' metal/src/main/java metal/src/main/native | sort | tr '\n' ' ')
+uses=$(grep -rlw 'GI_DEFINE' metal/src/main/java | sort | tr '\n' ' ')
+if [ "$defs" = "metal/src/main/java/mcopt/metal/shade/ShadeMsl.java metal/src/main/native/mctaa.m " ] \
+	&& [ "$uses" = "metal/src/main/java/mcopt/metal/shade/ShadeEntity.java metal/src/main/java/mcopt/metal/shade/ShadeMsl.java metal/src/main/java/mcopt/metal/shade/ShadePixelGi.java " ]; then
+	ok "MCOPT_GI is put in front of GI sources only (ShadeMsl.GI_DEFINE, mctaa.m)"
+else fail "MCOPT_GI defined or used somewhere new: $defs| $uses"; fi
 
 # 3. the sway copy against the base terrain shader's own lines
 squeeze() { sed -n '/rooted plants: weight by height/,/^[[:space:]]*return d;/p' | code | tr -d ' \t\n'; }
