@@ -8,7 +8,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
-import mcopt.metal.mixin.shade.GiSpriteAccess;
+import mcopt.metal.mixin.ptgi.GiSpriteAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
@@ -75,9 +75,9 @@ final class ShadeGiMaterials {
 		Object current = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
 		if (modelSet == null) {
 			modelSet = current;
-			pbrRevision = ShadePbr.materialRevision();
+			pbrRevision = ShadeGiPbr.materialRevision();
 		}
-		return current != modelSet || pbrRevision != ShadePbr.materialRevision();
+		return current != modelSet || pbrRevision != ShadeGiPbr.materialRevision();
 	}
 
 	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */

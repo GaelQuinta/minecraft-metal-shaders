@@ -73,7 +73,7 @@ public final class ShadeEntity {
 	private static final ThreadLocal<boolean[]> VERTEX_LIT = ThreadLocal.withInitial(() -> new boolean[1]);
 	private static final Set<String> LOGGED = ConcurrentHashMap.newKeySet();
 	private static volatile @Nullable String library, receiverLibrary;
-	private static final String GI_SOURCE = "#define MCOPT_GI_ENTITY\n";
+	private static final String GI_SOURCE = ShadeMsl.GI_DEFINE + "#define MCOPT_GI_ENTITY\n";
 
 	/** True only for adapted fragment sources with actual GI outputs. Fallback and glint variants can share a pipeline name. */
 	public static boolean writesGiGuides(String source) { return source.startsWith(GI_SOURCE); }

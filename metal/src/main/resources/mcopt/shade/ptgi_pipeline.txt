@@ -1,6 +1,6 @@
 dynlight.metal
 ptgi.metal
-plant_sway.metal
+ptgi_plant_sway.metal
 ptgi_meadow.metal
 ptgi_environment.metal
 ptgi_guides.metal

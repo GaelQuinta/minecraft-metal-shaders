@@ -11,9 +11,7 @@ package mcopt.metal.shade;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import mcopt.metal.mixin.AtlasDoubleAtlasAccess;
 import mcopt.metal.mixin.AtlasDoubleSpriteAccess;
 import net.minecraft.client.Minecraft;
@@ -31,14 +29,6 @@ public final class ShadePbr {
 	private record Material(Sprite sprite, int[] pixels) {}
 	private static Atlas pending, current;
 	private static long normal, specular;
-	private static final Map<Identifier, byte[]> emissionMasks = new HashMap<>();
-	private static final Map<Identifier, short[]> conductorMaps = new HashMap<>();
-	static short[] conductorMap(Identifier sprite) { return conductorMaps.get(sprite); }
-	static boolean hasConductors() { return !conductorMaps.isEmpty(); }
-	private static int materialRevision;
-	private static boolean specularMaps, giMaterialsReady;
-	static byte[] emissionMask(Identifier sprite) { return emissionMasks.get(sprite); }
-	static int materialRevision() { return materialRevision; }
 	private static boolean attempted;
 	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
 
@@ -81,10 +71,7 @@ public final class ShadePbr {
 		try {
 			List<Material> ns = load(a, "_n"), ss = load(a, "_s");
 			if (!ns.isEmpty()) normal = upload(a, ns, true);
-			if (!ss.isEmpty()) {
-				specular = upload(a, ss, false);
-				specularMaps = true;
-			}
+			if (!ss.isEmpty()) specular = upload(a, ss, false);
 			// Each slot needs valid defaults, even when a pack contains only one kind of map.
 			if (!ns.isEmpty() || !ss.isEmpty()) {
 				if (normal == 0) normal = defaultTexture(true);
@@ -100,82 +87,15 @@ public final class ShadePbr {
 		}
 	}
 
-	// Preserve the decoded emission channel for world-space light transport. Most sprites
-	// have no emissive texels, so they cost nothing after uploading their raster atlas.
-	private static void retainEmitterMask(Material material) {
-		retainConductors(material);
-		boolean emissive = false;
-		for (int pixel : material.pixels) if ((pixel >>> 24) != 0) { emissive = true; break; }
-		if (!emissive) return;
-		Sprite sprite = material.sprite;
-		int w = Math.min(sprite.w, 64), h = Math.min(sprite.h, 64);
-		byte[] mask = new byte[w*h];
-		for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
-			int sum = 0, samples = 0;
-			for (int sy = y*sprite.h/h; sy < (y+1)*sprite.h/h; sy++)
-				for (int sx = x*sprite.w/w; sx < (x+1)*sprite.w/w; sx++) {
-					sum += material.pixels[sy*sprite.w + sx] >>> 24;
-					samples++;
-				}
-			mask[y*w + x] = (byte)((sum + samples/2)/samples);
-		}
-		emissionMasks.put(sprite.name, mask);
-	}
-	// labPBR G >= 230 identifies a conductor. Preserve both its coverage and
-	// its smoothness when the transport texture downsamples a large pack.
-	private static void retainConductors(Material material) {
-		boolean present = false;
-		for (int pixel : material.pixels) if (((pixel >>> 8) & 255) >= 230) { present = true; break; }
-		if (!present) return;
-		Sprite s = material.sprite;
-		int w = Math.min(s.w, 64), h = Math.min(s.h, 64);
-		short[] record = new short[w*h];
-		for (int y=0; y<h; y++) for (int x=0; x<w; x++) {
-			int smooth=0, metal=0, count=0;
-			boolean perfectlySmooth=true;
-			for (int sy=y*s.h/h; sy<(y+1)*s.h/h; sy++) {
-				for (int sx=x*s.w/w; sx<(x+1)*s.w/w; sx++) {
-					int pixel = material.pixels[sy*s.w+sx];
-					if (((pixel >>> 8)&255) >= 230) {
-						int value=pixel&255;
-						smooth+=value;
-						perfectlySmooth &= value==255;
-						metal++;
-					}
-					count++;
-				}
-			}
-			if (metal > 0) {
-				int average=perfectlySmooth ? 255 : Math.min(254,(smooth+metal/2)/metal);
-				record[y*w+x]=(short)(((255*metal+count/2)/count << 8) | average);
-			}
-		}
-		conductorMaps.put(s.name, record);
-	}
-	// Build the transport-only CPU maps when a supported GI scene requests them. A late
-	// K toggle or resource reload reads the current pack without re-uploading the raster atlas.
-	static void prepareGiMaterials() {
-		if (!specularMaps || !enabled()) {
-			clearGiMaterials();
-			return;
-		}
-		if (giMaterialsReady) return;
-		giMaterialsReady = true;
-		for (Material material : load(current, "_s")) retainEmitterMask(material);
-		materialRevision++;
-	}
-
-	static void clearGiMaterials() {
-		if (!giMaterialsReady) return;
-		giMaterialsReady = false;
-		conductorMaps.clear();
-		emissionMasks.clear();
-		materialRevision++;
+	// ---- path-traced GI (ShadeGiPbr, experimental): the loaded pack's specular sprites as decoded pixels ----
+	interface SpecularSink { void accept(Identifier sprite, int w, int h, int[] pixels); }
+	/** What identifies the specular maps now in use (a new object after a resource reload), or null without any. */
+	static Object specularSource() { return enabled() && specular != 0 ? current : null; }
+	static void specularSprites(SpecularSink sink) {
+		if (current != null) for (Material m : load(current, "_s")) sink.accept(m.sprite.name, m.sprite.w, m.sprite.h, m.pixels);
 	}
 
 	private static void clear() {
-		specularMaps = false;
-		clearGiMaterials();
 		ShadeRender.resource(7, 0); ShadeRender.resource(8, 0);
 		if (normal != 0) ShadeNative.textureRelease(normal);
 		if (specular != 0) ShadeNative.textureRelease(specular);

@@ -27,7 +27,7 @@ public final class PathGiKey extends KeyMapping {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.player == null || mc.gui.screen() != null || mc.gui.overlay() != null) return;
 
-		ShadeOption option = ShadeOptions.PATH_TRACING;
+		ShadeOption option = ShadeGiOptions.PATH_TRACING;
 		int next = option.pos() == 0 ? 1 : 0;
 		option.set(next);
 		ShadeSettings.save(mc.gameDirectory.toPath());

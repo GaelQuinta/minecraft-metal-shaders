@@ -1,5 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
-package mcopt.metal.mixin.shade;
+package mcopt.metal.mixin.ptgi;
 import mcopt.metal.shade.ShadePathGi;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;

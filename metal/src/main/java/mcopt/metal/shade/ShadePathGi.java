@@ -14,7 +14,7 @@ public final class ShadePathGi {
 	private ShadePathGi() {}
 
 	private static boolean enabled() {
-		return Shade.ENABLED && Live.b(KEY, false) && ShadeConfig.HDR && !ShadeBindings.fallback()
+		return ShadeExperimental.PTGI && Live.b(KEY, false) && ShadeConfig.HDR && !ShadeBindings.fallback()
 			&& Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2);
 	}
 
@@ -59,13 +59,14 @@ public final class ShadePathGi {
 	}
 
 	// Read by the pipeline compiler as well as the render thread. Only publish success after the device accepts the scene.
-	static boolean running() { return running && enabled(); }
+	public static boolean running() { return running && enabled(); }
 
 	public static boolean traceMovingLights() {
 		return running() && Live.b("mcopt.shade.ptgi.blockLights", true) && Live.b("mcopt.shade.ptgi.movingLights", true);
 	}
 
-	static boolean ready() { return running && !failed && ShadeChunkGi.ready(); }
+	// The terrain stages must be the GI variant (ShadeTerrain builds it in the background after a toggle): only they write guides.
+	static boolean ready() { return running && !failed && mcopt.metal.shade.terrain.ShadeTerrain.giVariant() && ShadeChunkGi.ready(); }
 
 	static void fail(Throwable cause) {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
@@ -81,11 +82,11 @@ public final class ShadePathGi {
 		ShadePixelGi.close();
 		ShadeFarGi.close();
 		ShadeChunkGi.close();
-		ShadePbr.clearGiMaterials();
+		ShadeGiPbr.clear();
 	}
 
 	static String debugPart() {
-		if (!Live.b(KEY, false)) return "";
+		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return "";
 		if (!Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return " · GI inactive (Improved lighting off)";
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
 		return " · GI " + status;
