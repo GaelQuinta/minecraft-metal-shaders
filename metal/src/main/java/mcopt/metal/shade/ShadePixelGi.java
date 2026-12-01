@@ -34,6 +34,7 @@ public final class ShadePixelGi {
 		}
 		static final MethodHandle NEW = function("mc_gipixel_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			PREPARE = function("mc_gipixel_prepare", JAVA_LONG, JAVA_LONG, JAVA_LONG),
+			TAA_SOURCE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_taa_source").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			TAKE = function("mc_gipixel_take", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
@@ -114,6 +115,20 @@ public final class ShadePixelGi {
 		}
 		catch (Throwable e) { throw new IllegalStateException("Cannot release GI image resources", e); }
 		state = 0;
+	}
+
+	private static boolean taaSourceSent;
+
+	/** taa.metal's GI variant includes ptgi_taa.metal: mctaa.m takes its text from here when it first builds that variant. */
+	static void taaSource() throws Throwable {
+		if (taaSourceSent) return;
+		ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.resource("ptgi_taa.metal"));
+		try {
+			Native.TAA_SOURCE.invokeExact(MemoryUtil.memAddress(source));
+		} finally {
+			MemoryUtil.memFree(source);
+		}
+		taaSourceSent = true;
 	}
 
 	// The standalone Metal fixtures read this same list in the same compilation order.

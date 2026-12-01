@@ -25,6 +25,10 @@ public class OwnDump {
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
+		// (experimental path-traced GI) its variants of the same stages: the receiver guides and the capture attachments
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI));
+		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI));
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS));
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }

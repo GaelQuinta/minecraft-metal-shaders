@@ -17,6 +17,7 @@
 #import "mcmetal.h"
 #import <simd/simd.h>
 bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid);
+NSString *mc_gipixel_taa_helpers(void);
 
 typedef struct {
 	id<MTLRenderPipelineState> resolve, resolveNoMovers; // (FT2.8, audit idx 63) resolveNoMovers: TAA_MOVERS_ON false, for frames with no mover
@@ -112,13 +113,16 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 // Compile once, on the first eligible PTGI frame with current depth and material guides: taa.metal with MCOPT_GI, a library of
 // its own, so the ordinary resolve above is built from the source as shipped whether or not path tracing ever runs.
 static bool giPipelines(Taa *t) {
-	if (t->giSource) {
+	NSString *helpers = t->giSource ? mc_gipixel_taa_helpers() : nil;
+	if (helpers) {
 		id<MTLDevice> device = t->vs.device;
 		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
 		o.languageVersion = MTLLanguageVersion3_0;
 		o.mathMode = mc_math();
 		NSError *error = nil;
-		id<MTLLibrary> library = [[device newLibraryWithSource:[@"#define MCOPT_GI\n" stringByAppendingString:t->giSource] options:o error:&error] autorelease];
+		NSString *source = [@"#define MCOPT_GI\n" stringByAppendingString:
+			[t->giSource stringByReplacingOccurrencesOfString:@"#include \"ptgi_taa.metal\"" withString:helpers]];
+		id<MTLLibrary> library = [[device newLibraryWithSource:source options:o error:&error] autorelease];
 		[t->giSource release];
 		t->giSource = nil;
 		if (library) {

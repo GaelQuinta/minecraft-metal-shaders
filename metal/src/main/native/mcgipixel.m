@@ -142,6 +142,14 @@ static void giPublishTaaGuides(GiPixel *s, id<MTLTexture> depth, id<MTLBuffer> c
 	taaModels = models;
 	taaGrid = grid;
 }
+// ptgi_taa.metal: the GI variant of taa.metal includes it (mctaa.m builds that variant on the first eligible frame).
+static NSString *giTaaSource;
+void mc_gipixel_taa_source(const char *source) {
+	[giTaaSource release];
+	giTaaSource = source ? [[NSString alloc] initWithUTF8String:source] : nil;
+}
+NSString *mc_gipixel_taa_helpers(void) { return giTaaSource; }
+
 bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid) {
 	if (!taaGuideOwner || !taaCells || !taaModels) return false;
 	*cells = taaCells;

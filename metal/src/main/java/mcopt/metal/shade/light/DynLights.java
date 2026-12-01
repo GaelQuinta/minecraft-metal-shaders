@@ -246,7 +246,7 @@ public final class DynLights {
 		slot = (slot + 1) % RING;
 		DynLightNative.slot(state, slot);
 		ByteBuffer b = ring[slot];
-		boolean trackGi = mcopt.metal.shade.ShadePathGi.traceMovingLights();
+		boolean trackGi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.traceMovingLights();
 
 		for (Src s : SOURCES.values()) s.seen = false;
 		if (level != null) gather(level, camera, partial);

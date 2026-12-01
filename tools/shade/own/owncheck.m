@@ -211,6 +211,7 @@ int main(int argc, const char **argv) {
 			for (int k = 0; k < nk; k++)
 				for (int f = 0; f < 2; f++) {
 					pso(ks[k], formats[f], 1, false, false);
+					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
 					pso(ks[k], formats[f], 1, true, false);
 					if (translucent) pso(ks[k], formats[f], 1, true, true);
 				}

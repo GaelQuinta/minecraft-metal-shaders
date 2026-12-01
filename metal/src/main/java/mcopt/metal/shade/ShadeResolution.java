@@ -109,12 +109,12 @@ public final class ShadeResolution {
 		int[] size = worldSize();
 		mcopt.metal.shade.taa.ShadeTaa taa = mcopt.metal.shade.taa.ShadeTaa.current();
 		if (size == null || taa == null) {
-			return "Shaders: mundo a la resolución de la ventana (sin TAAU) · " + preset + ShadePathGi.debugPart();
+			return "Shaders: mundo a la resolución de la ventana (sin TAAU) · " + preset + (ShadeExperimental.PTGI ? ShadePathGi.debugPart() : "");
 		}
 		// (2026-10-09) with a lower output resolution (ShadeOutput): "→ salida 1920x1080"
 		var o = taa.outputTarget();
 		String out = o == null ? "" : ShadeOutput.debugPart(taa.outWidth(), taa.outHeight(), o.width, o.height);
-		return String.format(Locale.ROOT, "Shaders: mundo %dx%d (%d %%)%s · %s · %s", size[0], size[1], Math.round(taa.scale() * 100f), out, name(choice()), preset) + ShadePathGi.debugPart();
+		return String.format(Locale.ROOT, "Shaders: mundo %dx%d (%d %%)%s · %s · %s", size[0], size[1], Math.round(taa.scale() * 100f), out, name(choice()), preset) + (ShadeExperimental.PTGI ? ShadePathGi.debugPart() : "");
 	}
 
 	/** The menu label for the current choice (short: it must fit the pause menu's 204-pixel button). */
