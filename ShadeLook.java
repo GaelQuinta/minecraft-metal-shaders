@@ -33,7 +33,7 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	public static final int SIZE = 1168;
+	public static final int SIZE = 1184;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -45,7 +45,11 @@ public final class ShadeLook {
 		// (1.2.9 look pass, Look2) the new atmosphere's shader values (shade_look.metal look2a, look2b)
 		LOOK2A = 1104, LOOK2B = 1120,
 		// (2.1 PBR SSR) labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr; ShadePbr.packSsr)
-		PBR_SSR = 1136, DH_LOOK = 1152;
+		PBR_SSR = 1136,
+		// (DH look) Distant Horizons' LODs: x colour vibrance, y haze taken back, z blocks where that tapers to nothing (shade_look.metal dh)
+		DH = 1152,
+		// (DH weather / water) x reserved, y the near water's ripples on the LODs' sea, zw reserved
+		DH2 = 1168;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -502,9 +506,9 @@ public final class ShadeLook {
 		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f));
 		// (2.1 PBR SSR) x strength, y gate, z roughness cut-off, w blur scale (all live; 0s when the module is not compiled in)
 		ShadePbr.packSsr(b, PBR_SSR);
-		// (2.1.1) user controls: cloud-dome reflection blur, Distant Horizons colour saturation and atlas mip detail.
-		put4(b, DH_LOOK, Live.f("mcopt.shade.clouds.reflectionBlur", 1.15f, 0f, 3.45f),
-			Live.f("mcopt.shade.dh.saturation", 1.12f, 0.5f, 1.6f), Live.f("mcopt.shade.dh.detail", 0.90f, 0.6f, 1.2f), 0f);
+		// (DH look) live: mcopt.shade.dh.sat (1 = the model's own colours), .fogReduce (0..1), .fogReduceEnd (blocks); settings > Distant Horizons
+		put4(b, DH2, 0f, Live.f("mcopt.shade.dh.waterRipples", 1f, 0f, 2f), 0f, 0f);
+		put4(b, DH, Live.f("mcopt.shade.dh.sat", 1.3f, 1f, 3f), Live.f("mcopt.shade.dh.fogReduce", 0.5f, 0f, 1f), Live.f("mcopt.shade.dh.fogReduceEnd", 1000f, 100f, 8000f), 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 	}
 

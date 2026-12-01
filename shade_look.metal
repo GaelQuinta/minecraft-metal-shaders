@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1168 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1024 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -89,7 +89,8 @@ struct ShadeLook {
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
 	float4 pbrSsr;        // 1136
-	float4 dhLook;        // 1152 x cloud-dome reflection blur radius (texels), y Distant Horizons saturation, z DH atlas mip scale, w reserved
+	float4 dh;            // 1152 (DH look) Distant Horizons' LODs: x colour vibrance (1 = none), y the share of the aerial haze toward the sky taken back (0 = none), z blocks where that tapers to nothing, w reserved
+	float4 dh2;           // 1168 (DH weather / water) x reserved, y the near water's ripples on the LODs' sea (mcopt.shade.dh.waterRipples), zw reserved
 };
 
 // ShadeLook.tier.y feature bits

@@ -35,7 +35,7 @@ public final class ShadeBindings {
 	public static final boolean ON = Shade.ENABLED;
 	/** Ring slots: more than the frames that can be in flight (-Dmcopt.metal.inFlight, 2 by default) plus the one being written. */
 	private static final int RING = Math.max(3, Integer.getInteger("mcopt.metal.inFlight", 2) + 1);
-	/** ShadeFrame (1008 B) at 0, ShadeLook (1168 B since 2.1.1: DH/cloud controls; 1152 B in 2.1) at LOOK_OFFSET (ends at 2192 of the 2304). */
+	/** ShadeFrame (1008 B) at 0, ShadeLook (1184 B with the DH look's two vectors; 1152 B since 2.1: pbrSsr; 1104 B in 1.2.9) at LOOK_OFFSET (ends at 2208 of the 2304). */
 	private static final int SLOT_SIZE = 2304, LOOK_OFFSET = 1024;
 
 	private static long ctx, state, compareSampler, dummyShadow, shadowMap, gpuBuffer;

@@ -93,6 +93,38 @@ static float4 dhWaterSwell(float2 x, float t, float4 dxz, float amp) {
 	}
 	return o;
 }
+// (DH ripples) the near water's wave set (water.metal SHADE_WAVES / SHADE_WAVE_LATTICE / shadeWavesTiled, its 7 main trains on the 64-block
+// lattice, same clock and same absolute coordinates, so the ripples line up where the chunks end), evaluated per pixel with a footprint fade
+// in place of the near water's mips: a train fades out once its wavelength nears a few pixels. xy = slope; lost = the slope variance of the
+// faded trains (roughness). KEEP IN SYNC with water.metal.
+constant int2 DH_WAVE_LAT[7] = { int2(7, 3), int2(7, 9), int2(17, -2), int2(8, 25), int2(33, -24), int2(-12, 63), int2(73, 73) };
+constant float DH_WAVE_AMP[7] = {0.060, 0.040, 0.024, 0.015, 0.009, 0.0055, 0.0032};
+constant float DH_WAVE_PHASE[7] = {0.0, 1.7, 4.1, 2.3, 5.2, 0.6, 3.4};
+constant int2 DH_WAVE_CREST[3] = { int2(-1, 1), int2(-2, 1), int2(0, 4) };
+static float2 dhWaves(float2 x, float t, float4 dxz, float amp, thread float &lost) {
+	float2 g = 0.0;
+	lost = 0.0;
+	const float base = 6.2831853 / 64.0;
+	float fp = max(length(dxz.xy), length(dxz.zw)); // blocks per pixel
+	for (int i = 0; i < 7; i++) {
+		float2 kv = float2(DH_WAVE_LAT[i]) * base;
+		float k = length(kv);
+		float2 dir = kv / k;
+		float lod = smoothstep(2.0 * fp, 5.0 * fp, 6.2831853 / k);
+		float a = DH_WAVE_AMP[i] * amp;
+		lost += 0.08 * a * k * a * k * (1.0 - lod * lod);
+		if (lod <= 0.0) continue;
+		a *= lod;
+		if (i < 3) a *= 0.55 + 0.45 * sin(dot(float2(DH_WAVE_CREST[i]) * base, x) + DH_WAVE_PHASE[i] * 2.3 + t * dhWaterOmega(0.13));
+		float th = dot(kv, x) + dhWaterOmega(sqrt(9.81 * k) * 0.62) * t + DH_WAVE_PHASE[i];
+		float c;
+		float s = sincos(th, c);
+		float e = exp(s - 1.0);
+		g += dir * (a * k * c * e);
+		x -= dir * (c * e * a * 1.6);
+	}
+	return g;
+}
 static inline float2 dhWaterSwellMask(float2 s, float3 v, float k) {
 	float2 vh = v.xz * rsqrt(max(dot(v.xz, v.xz), 1e-8));
 	float al = dot(s, vh);
@@ -117,7 +149,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	// the tile's mip gradients, before any discard (the whole 2x2 quad takes part), as at native resolution under TAAU
 	// (cameraBlock.w: the render scale, mip bias log2(scale), like Sodium's terrain)
 	float2 fc = dhFaceCoord(in.cell, face);
-	float mipScale = (sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0) * 16.0 * clamp(sl.dhLook.z, 0.6, 1.2);
+	float mipScale = (sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0) * 16.0;
 	float2 tdx = dfdx(fc) * mipScale, tdy = dfdy(fc) * mipScale;
 #ifdef SHADE_DH_TRANSLUCENT
 	float4 pdxz = float4(dfdx(p).xz, dfdy(p).xz); // (candidate 6) the swell's footprint, here where the whole quad runs
@@ -151,10 +183,16 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half3 n = dhNormal(face);
 	half block = light.x, sky = light.y;
 	half3 albedo = shadeToLinear(srgb);
-	// DH LOD vertex colours and tiny atlas tiles can look desaturated beside the near terrain.
-	// Restore a little chroma in linear light without changing luminance.
-	float dhLuma = dot(float3(albedo), float3(0.2126, 0.7152, 0.0722));
-	albedo = half3(max(mix(float3(dhLuma), float3(albedo), clamp(sl.dhLook.y, 0.5, 1.6)), float3(0.0)));
+#ifndef SHADE_DH_TRANSLUCENT
+	if (sl.dh.x > 1.001) { // livelier LOD colours (mcopt.shade.dh.sat): a vibrance boost in linear light, strongest on the dull colours, so the far
+	  // terrain keeps its hue instead of reading as grey-green mush; luma is preserved
+		half luma = half(shadeLuma(float3(albedo)));
+		half mx = max(albedo.r, max(albedo.g, albedo.b)), mn = min(albedo.r, min(albedo.g, albedo.b));
+		half chroma = (mx - mn) / max(mx, 1e-4h);
+		half k = 1.0h + half(sl.dh.x - 1.0) * (1.0h - 0.6h * chroma);
+		albedo = max(half3(luma) + (albedo - half3(luma)) * k, half3(0.0h));
+	}
+#endif
 	bool overworld = sf.flags.x == SHADE_DIM_OVERWORLD;
 	float ex = max(sg.exposure.x, 1e-6);
 	float3 radiance;
@@ -215,6 +253,11 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			// direction with its share (sl.user2.w, mcopt.shade.water.swellRefl) as the near water's, the faded trains as roughness
 			float3 ns = float3(0.0, 1.0, 0.0), nr = ns;
 			float lost = 0.0;
+			// (DH ripples, mcopt.shade.dh.waterRipples, live) the near water's ripples, fading out toward 900 blocks
+			float2 dg = float2(0.0);
+			float dlost = 0.0;
+			float rip = sl.dh2.y * (1.0 + 0.6 * sf.weather.y) * (1.0 - smoothstep(300.0, 900.0, d));
+			if (rip > 0.001) dg = dhWaves(p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0), sf.sunPath.w, pdxz, rip, dlost);
 			if (sl.user2.z > 0.0) {
 				float2 x = p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
 				float amp = sl.user2.z * (1.0 + 0.6 * sf.weather.y);
@@ -227,10 +270,15 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 				} else {
 					sw = dhWaterSwell(x, sf.sunPath.w, pdxz, amp);
 				}
-				float2 s = dhWaterSwellMask(sw.xy, v, 0.45);
+				float2 s = dhWaterSwellMask(sw.xy + dg, v, 0.45);
 				ns = normalize(float3(-s.x, 1.0, -s.y));
 				nr = normalize(float3(-s.x * sl.user2.w, 1.0, -s.y * sl.user2.w));
-				lost = sw.w;
+				lost = sw.w + dlost;
+			} else if (rip > 0.001) { // no swell: the ripples alone
+				float2 s = dhWaterSwellMask(dg, v, 0.45);
+				ns = normalize(float3(-s.x, 1.0, -s.y));
+				nr = normalize(float3(-s.x * sl.user2.w, 1.0, -s.y * sl.user2.w));
+				lost = dlost;
 			}
 			float c0 = max(dot(-v, ns), 0.0), cr = max(dot(-v, nr), 0.0);
 			float cosV = sqrt(c0 * c0 + slope2 + lost);
@@ -298,7 +346,14 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			outAlpha = half(aw);
 		}
 #endif
-		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
+		if (sl.dh.y > 0.001) { // less white haze on the LODs (mcopt.shade.dh.fogReduce, live): part of the aerial blend toward the sky is taken back, tapering
+		  // to none toward the far edge (sl.dh.z blocks) so the LODs still melt into the sky there
+			float3 clear = radiance;
+			radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
+			radiance = mix(radiance, clear, sl.dh.y * (1.0 - smoothstep(0.6 * sl.dh.z, sl.dh.z, d)));
+		} else {
+			radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
+		}
 	}
 	if (shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) radiance = float3(albedo) * sf.ambientSky.xyz;
 	if (sf.flags.w == 2) radiance = (float3(n) * 0.5 + 0.5) / ex * 0.18; // debug view 2: normals

@@ -26,8 +26,13 @@ import mcopt.metal.shade.ShadeMsl;
  * <li><b>Its LODs lit by the shade model</b> ({@link #LIGHT}, mcopt.shade.dh.light, default true): our own stages for its
  * two terrain pipelines (dh_terrain.{vs,fs}.metal) through MetalShaderRegistry, so the LODs get the sun / moon, sky and
  * torch light, cloud shadows and aerial perspective of the near terrain instead of DH's lightmap look and grey fog.</li>
- * <li><b>Its own screen effects tuned while the shade frame runs</b>: DH's SSAO is enabled by default so its LOD terrain
- * receives ambient occlusion; set {@code mcopt.shade.dh.ssao=off} to disable it or {@code dh} to follow DH's own setting. DH's TAA and AA stay off (our frame has
+ * <li><b>Custom ambient occlusion</b> ({@link #AO}, mcopt.shade.dh.ao, default true, needs {@link #DIRECT}): our own SSAO
+ * (dh_ao.metal, run inside dh_far_fade.fs on DH's depth) replaces DH's. Compile-time parameters, read once at startup:
+ * {@code mcopt.shade.dh.ao.radius} (blocks, 4), {@code .scale} (extra blocks per block of distance, 0.02), {@code .strength}
+ * (0..1, 0.85), {@code .power} (1.0), {@code .bias} (0.12), {@code .dirs} (4), {@code .steps} (5), {@code .maxpx} (pixels at
+ * 1080 rows, 40), {@code .fadeStart} / {@code .fadeEnd} (blocks, 350 / 1100).</li>
+ * <li><b>Its own screen effects tuned while the shade frame runs</b>: DH's own SSAO is off by default now (our AO replaces
+ * it; without {@link #AO} it is on as before); {@code mcopt.shade.dh.ssao=on} / {@code off} forces it, {@code dh} follows DH's own setting. DH's TAA and AA stay off (our frame has
  * its own TAAU). DH's fog (ours replaces it) and baked face shading (ours lights faces by N.L) also stay off.</li>
  * </ul>
  * The settings go through DH's config API overrides (values DH holds in memory only: its DistantHorizons.toml and its settings
@@ -43,6 +48,8 @@ public final class ShadeDh {
 	public static final boolean LOADED = mcopt.metal.DhCompat.loaded();
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = LOADED && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
+	/** Custom SSAO for the LODs (dh_ao.metal, in the far fade stage, so it needs the direct composite). */
+	public static final boolean AO = LIGHT && !"false".equals(System.getProperty("mcopt.shade.dh.ao")) && !"off".equals(System.getProperty("mcopt.shade.dh.ao.quality")) && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
 	public static final List<String> PIPELINES = List.of("distanthorizons:opaque_terrain", "distanthorizons:transparent_terrain");
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
@@ -109,12 +116,50 @@ public final class ShadeDh {
 	private ShadeDh() {
 	}
 
+	private static float aoF(String key, float def, float lo, float hi) {
+		return aoF(key, def, lo, hi, "mcopt.shade.dh.ao.");
+	}
+
+	private static float aoF(String key, float def, float lo, float hi, String prefix) {
+		try {
+			return Math.clamp(Float.parseFloat(System.getProperty(prefix + key, Float.toString(def))), lo, hi);
+		} catch (NumberFormatException e) {
+			return def;
+		}
+	}
+
+	/** mcopt.shade.dh.ao.quality (settings: Distant Horizons > SSAO quality; read at startup): off, low 3x3, medium 4x5 (default), high 6x6, ultra 8x8 (directions x steps). */
+	private static int[] quality() {
+		return switch (System.getProperty("mcopt.shade.dh.ao.quality", "medium").toLowerCase(java.util.Locale.ROOT)) {
+			case "low" -> new int[] {3, 3};
+			case "high" -> new int[] {6, 6};
+			case "ultra" -> new int[] {8, 8};
+			default -> new int[] {4, 5};
+		};
+	}
+
+	/** The custom SSAO's compile-time parameters (dh_ao.metal): -Dmcopt.shade.dh.ao.* , read once when the shaders are registered. */
+	private static String aoDefines() {
+		return "#define SHADE_DH_AO 1\n"
+			+ "#define SHADE_DH_AO_DIRS " + Math.round(aoF("dirs", quality()[0], 1, 8)) + "\n"
+			+ "#define SHADE_DH_AO_STEPS " + Math.round(aoF("steps", quality()[1], 1, 10)) + "\n"
+			+ "#define SHADE_DH_AO_RADIUS " + aoF("radius", 4f, 0.5f, 64f) + "\n"
+			+ "#define SHADE_DH_AO_SCALE " + aoF("scale", 0.02f, 0f, 0.2f) + "\n"
+			+ "#define SHADE_DH_AO_MAXPX " + aoF("maxpx", 40f, 4f, 160f) + "\n"
+			+ "#define SHADE_DH_AO_STRENGTH " + aoF("strength", 0.85f, 0f, 1f) + "\n"
+			+ "#define SHADE_DH_AO_POWER " + aoF("power", 1f, 0.25f, 4f) + "\n"
+			+ "#define SHADE_DH_AO_BIAS " + aoF("bias", 0.12f, 0f, 0.5f) + "\n"
+			+ "#define SHADE_DH_AO_FADE_START " + aoF("fadeStart", 350f, 0f, 4000f) + "\n"
+			+ "#define SHADE_DH_AO_FADE_END " + aoF("fadeEnd", 1100f, 1f, 8000f) + "\n";
+	}
+
 	/** ShadeMsl.register (HDR shading on): our stages for DH's two terrain pipelines. */
 	public static void register() {
 		if (!LIGHT) return;
 		String defines = (Boolean.getBoolean("mcopt.shade.dh.jitter") ? "#define SHADE_DH_JITTER\n" : "") // (audit idx 109: doubles the jitter, DH already copies the jittered projection; dev only, off)
 			+ (Boolean.getBoolean("mcopt.shade.dh.skyHigh") ? "#define SHADE_DH_SKY_HIGH\n" : "")
 			+ (Boolean.getBoolean("mcopt.shade.dh.noclip") ? "#define SHADE_DH_NOCLIP\n" : ""); // (dev, FT2: the cost of the discard)
+
 		String vertex = ShadeMsl.prelude() + defines + ShadeMsl.resource("dh_terrain.vs.metal");
 		for (String name : PIPELINES) {
 			// FT2.5: the translucent pipeline's water mirrors the sky (mcopt.shade.dh.water=false: lit as terrain, FT2's look)
@@ -124,13 +169,14 @@ public final class ShadeDh {
 				List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
 		}
 		if (DIRECT) { // FT2: the far fade and the copy, fragment stages only (DH's full-screen vertex stage stays)
-			String fade = ShadeMsl.prelude() + ShadeMsl.resource("dh_far_fade.fs.metal");
+			String fade = ShadeMsl.prelude() + (AO ? aoDefines() + ShadeMsl.resource("dh_ao.metal") + "\n" : "") + ShadeMsl.resource("dh_far_fade.fs.metal");
 			String copy = ShadeMsl.prelude() + ShadeMsl.resource("dh_copy.fs.metal");
 			MetalShaderRegistry.register("distanthorizons:far_fade", new MetalShaderRegistry.Variant(null, generated -> fade,
 				List.of("fragUniformBlock", "uMcColorTexture", "uDhColorTexture", "uDhDepthTexture")));
 			MetalShaderRegistry.register("distanthorizons:copy", new MetalShaderRegistry.Variant(null, generated -> copy, List.of("uCopyTexture")));
 		}
 		System.out.println("[mcopt] shade dh: Distant Horizons' LOD terrain lit by the shade model (mcopt.shade.dh.light=false: DH's own look)");
+		if (DIRECT) System.out.println(AO ? "[mcopt] shade dh: custom SSAO on the LODs (mcopt.shade.dh.ao=false: none; DH's own: mcopt.shade.dh.ssao=on)" : "[mcopt] shade dh: custom SSAO off");
 	}
 
 	/** Once per level frame. shading: the HDR shade frame draws this frame (not fallback). */
@@ -138,7 +184,7 @@ public final class ShadeDh {
 		if (!LOADED || failed) return;
 		if (!resolved && !resolve()) return;
 		try {
-			apply(SSAO, shading ? toggle("mcopt.shade.dh.ssao", "on") : null);
+			apply(SSAO, shading ? toggle("mcopt.shade.dh.ssao", AO ? "off" : "on") : null); // (our own SSAO replaces DH's)
 			apply(AA, shading ? off("mcopt.shade.dh.aa") : null);
 			// (FT2.8, audit idx 100) DH's DOUBLE_PASS vanilla fade (DH's default) wipes the near world while DH composites
 			// straight into the HDR target (fade28-DOUBLE_PASS: only the LODs' dark silhouette left). An override to SINGLE_PASS from the

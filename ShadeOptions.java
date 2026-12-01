@@ -289,6 +289,8 @@ public final class ShadeOptions {
 			pct("mcopt.shade.clouds.alto", "Altocúmulos", "Altocumulus", "Un campo alto de nubecitas (\"borreguitos\") algunos días.",
 				"A high field of small puffy clouds on some days.", 0, 200, 100),
 			pct(U + "cloudBrightness", "Brillo", "Brightness", "Qué tan iluminadas se ven.", "How bright they look.", 25, 200, 100),
+			pct("mcopt.shade.clouds.cumulonimbus", "Cumulonimbos", "Cumulonimbus", "Torres de tormenta con yunque durante las tormentas eléctricas y un rato después.",
+				"Towering anvil storm clouds during thunderstorms and for a while after.", 0, 100, 100),
 			pct(U + "cloudOpacity", "Opacidad", "Opacity", "Qué tan transparentes son.", "How see-through they are.", 0, 100, 100),
 			custom("mcopt.shade.clouds.base", "Altura", "Height", "Dónde empiezan. Automática: a la altura de las nubes de Minecraft.",
 				"Where they start. Automatic: at Minecraft's cloud height.", 0, 60, () -> 0, p -> p == 0 ? "NaN" : Integer.toString(100 + p * 10), v -> {
@@ -304,8 +306,6 @@ public final class ShadeOptions {
 			pct(U + "cirrusAmount", "Cantidad de cirros", "Cirrus amount", "Cuántos cirros hay.", "How many cirrus clouds there are.", 0, 200, 100),
 			toggle("mcopt.shade.clouds.dome", "Nubes en reflejos", "Reflected clouds", "El agua refleja también las nubes fuera de la pantalla.",
 				"Water also mirrors clouds outside the screen.", true),
-			pctOf("mcopt.shade.clouds.reflectionBlur", "Suavidad de nubes reflejadas", "Reflected cloud softness", "Difumina solo las nubes en los reflejos; no cambia las nubes visibles.",
-				"Blurs clouds only in reflections; visible clouds are unchanged.", 0, 300, () -> 100, 1.15f),
 			h("Calidad", "Quality"),
 			pctOf("mcopt.shade.clouds.scale", "Resolución", "Resolution", "Resolución de las nubes. Más alta = más nítidas y más lentas.",
 				"Cloud resolution. Higher = sharper and slower.", 20, 100, tier(40, 45, 50, 67), 1f),
@@ -458,14 +458,17 @@ public final class ShadeOptions {
 				"Distance and detail of the far terrain, tested with the shaders. \"DH's own\": uses your Distant Horizons settings. With DH, 8 to 12 normal chunks look and run well.",
 				new String[] {"dh", "performance", "balanced", "quality", "ultra"}, new String[] {"Los de DH", "Rendimiento", "Balanceado", "Calidad", "Ultra"},
 				new String[] {"DH's own", "Performance", "Balanced", "Quality", "Ultra"}, () -> 2),
-			toggle("mcopt.shade.dh.ssao", "Oclusión ambiental (SSAO)", "Ambient occlusion (SSAO)",
-				"Activa el sombreado suave de contacto en el terreno lejano de Distant Horizons.",
-				"Enables soft contact shading on Distant Horizons distant terrain.", true),
-			pctOf("mcopt.shade.dh.saturation", "Color del terreno lejano", "Distant terrain colour",
-				"Ajusta la saturación del terreno lejano sin cambiar su brillo.", "Adjusts distant terrain saturation without changing its brightness.", 50, 160, () -> 112, 1f),
-			pctOf("mcopt.shade.dh.detail", "Nitidez de texturas lejanas", "Distant texture detail",
-				"Ajusta el nivel de detalle de las texturas lejanas. Menos = más nítido; demasiado puede producir aliasing.",
-				"Adjusts distant texture mip detail. Lower is sharper; too low can cause aliasing.", 60, 120, () -> 90, 1f)));
+			choice("mcopt.shade.dh.ao.quality", "Calidad del SSAO", "SSAO quality",
+				"Calidad de la oclusión ambiental del terreno lejano. Más alta = más suave y precisa, pero cuesta FPS. Requiere reiniciar.",
+				"Quality of the far terrain's ambient occlusion. Higher = smoother and more accurate, but costs FPS. Needs a restart.",
+				new String[] {"off", "low", "medium", "high", "ultra"}, new String[] {"Apagado", "Baja", "Media", "Alta", "Ultra"},
+				new String[] {"Off", "Low", "Medium", "High", "Ultra"}, () -> 2).restart(),
+			pctOf("mcopt.shade.dh.sat", "Color del terreno lejano", "Far terrain color", "Qué tan vivos son los colores de los LODs de Distant Horizons (100% = sin cambios).",
+				"How vivid the colors of Distant Horizons' far terrain are (100% = unchanged).", 100, 250, () -> 130, 1f),
+			pctOf("mcopt.shade.dh.waterRipples", "Olas del agua lejana", "Far water ripples", "Cuánto del oleaje del agua cercana se ve en el agua lejana de Distant Horizons.",
+				"How much of the near water's ripples show on Distant Horizons' far water.", 0, 200, () -> 100, 1f),
+			pctOf("mcopt.shade.dh.fogReduce", "Bruma en el terreno lejano", "Far terrain haze removed", "Cuánta de la bruma blanca sobre el terreno lejano se quita (0% = toda la bruma).",
+				"How much of the white haze over the far terrain is removed (0% = all the haze stays).", 0, 100, () -> 50, 1f)));
 	}
 
 	private ShadeOptions() {
