@@ -135,8 +135,9 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
-- Path-traced global illumination is available under Shaders → Lighting → Global illumination on Macs with hardware ray tracing.
-  It adds light reflected from loaded terrain and nearby emitters. Press K in a world to toggle it. The feature defaults to off.
+- Experimental: path-traced global illumination on Macs with hardware ray tracing. Turn on Shaders → Experimental → Experimental features
+  and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
+  to toggle it. The feature defaults to off.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,
   metal reflections and emissive pixels on near-terrain blocks. Enable a labPBR pack in Minecraft's Resource Packs, then

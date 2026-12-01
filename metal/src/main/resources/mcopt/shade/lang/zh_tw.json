@@ -515,7 +515,6 @@
   "Blue motes": "藍色光塵",
   "Small blue points of light inside the fog. Each mote lights the fog around it, the fog in front of it dims it, and the bloom picks the bright ones up. 0%: off. Only with the Fantasy style.": "漂浮在霧氣中的藍色微光粒子。每顆光塵都會照亮周圍霧氣，也會被前方的霧遮擋，明亮的還會觸發泛光。0%：關閉。僅在奇幻風格下有效。",
   "Fantasy settings...": "奇幻設定...",
-  "Global illumination": "全域光照",
   "Deep bounces for placed lights": "放置光源的深度反彈",
   "Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.": "在靜態室內重複利用放置光源產生的漫反射光，最多反彈八次。會增加 GPU 耗時，需要數幀才能穩定。",
   "Trace grass and flowers": "追蹤草與花",
@@ -564,5 +563,9 @@
   "Inspect indirect light, traced coverage, or unfiltered rays.": "檢視間接光、追蹤涵蓋範圍或未降噪的光線。",
   "Scene": "場景",
   "Indirect only": "僅間接光",
-  "Raw rays": "原始光線"
+  "Raw rays": "原始光線",
+  "Experimental": "實驗性",
+  "Experimental features": "實驗性功能",
+  "Show features that are still being tested, such as path-traced lighting. They may have bugs or cost performance. Applies after restarting the game.": "顯示仍在測試中的功能，例如路徑追蹤光照。它們可能有問題或降低效能。重新啟動遊戲後生效。",
+  "Experimental: hardware path-traced bounced light. Turn it on here or with its key (K).": "實驗性：硬體路徑追蹤的反彈光。可在此處或用對應按鍵（K）開啟。"
 }
