@@ -139,11 +139,20 @@ public final class ShadeTerrain {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
 			if (woffReady(want)) translucentBits = want;
 		}
+		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
+		boolean gi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()
+			&& giReady(opaqueBits | ShadeMsl.GI, translucentBits | ShadeMsl.GI);
+		if (gi) {
+			opaqueBits |= ShadeMsl.GI;
+			translucentBits |= ShadeMsl.GI;
+		}
+		giVariant = gi;
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
-			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19;
+			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
+			| (gi ? 1 << 29 : 0);
 		try {
 			shadeFs.invokeExact(own, opaque, translucent, key, ShadeConfig.HDR ? 1 : 0);
 		} catch (Throwable t) {
@@ -231,6 +240,50 @@ public final class ShadeTerrain {
 			});
 		}
 		return false;
+	}
+
+	private static volatile boolean giVariant;
+	private static boolean giPrewarmed;
+
+	/** (experimental path-traced GI) Whether this frame's terrain stages are the GI variant: only then can a frame capture its guides. */
+	public static boolean giVariant() {
+		return giVariant;
+	}
+
+	/**
+	 * (experimental path-traced GI) Whether the GI variants of this frame's two stages can be drawn with. Turning path tracing on
+	 * builds them in the background and starts tracing once they are ready, then the other lean variants' behind them; a variant
+	 * met later while tracing is built in the frame that needs it, as any lean variant is, so the traced history is kept.
+	 */
+	private static boolean giReady(int opaqueBits, int translucentBits) {
+		if (!giPrewarmed) {
+			giPrewarmed = true;
+			giStart(false, opaqueBits);
+			giStart(true, translucentBits);
+			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & ShadeMsl.GI) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
+		}
+		if (giVariant) return giNow(false, opaqueBits) != 0 && giNow(true, translucentBits) != 0;
+		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
+		return o.isDone() && t.isDone() && o.join() != 0 && t.join() != 0;
+	}
+
+	private static CompletableFuture<Long> giStart(boolean translucent, int bits) {
+		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		CompletableFuture<Long> mine = new CompletableFuture<>();
+		CompletableFuture<Long> f = LIBRARIES.putIfAbsent(key, mine);
+		if (f != null) return f;
+		Runnable task = () -> {
+			if (!mine.isDone()) mine.complete(compile(translucent, bits));
+		};
+		if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+		return mine;
+	}
+
+	/** A GI variant needed in this frame: built here if the background hasn't reached it yet (not behind its queue). */
+	private static long giNow(boolean translucent, int bits) {
+		CompletableFuture<Long> f = giStart(translucent, bits);
+		if (!f.isDone()) f.complete(compile(translucent, bits));
+		return f.join();
 	}
 
 	/** Variant (translucent, bits)'s library handle, built now if nobody has started it; 0 if it failed. */

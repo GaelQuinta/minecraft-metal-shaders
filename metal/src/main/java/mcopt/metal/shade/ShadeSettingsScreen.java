@@ -47,7 +47,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		this(lastScreen, null);
 	}
 
-	private ShadeSettingsScreen(Screen lastScreen, ShadeOptions.Page page) {
+	ShadeSettingsScreen(Screen lastScreen, ShadeOptions.Page page) {
 		super(lastScreen, Minecraft.getInstance().options,
 			Component.literal(page == null ? ShadeLang.t("Ajustes de shaders", "Shader settings") : page.title()));
 		this.page = page;
@@ -100,6 +100,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 			// (1.2.1) the shaders' on/off switch, applied at the next start (off: plain mcopt 0.3)
 			this.list.addHeader(header("General", "General"));
 			this.list.addBig(ShadeToggle.button(this.minecraft.gameDirectory.toPath()));
+			ShadeExperimentalToggle.addTo(this, this.list); // experimental features: off by default, applied at the next start
 			return;
 		}
 		// a page: pairs of options under their headers (an odd one out takes the left half)

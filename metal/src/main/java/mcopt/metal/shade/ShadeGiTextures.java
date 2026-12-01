@@ -3,7 +3,7 @@ package mcopt.metal.shade;
 
 import java.nio.*;
 import java.util.*;
-import mcopt.metal.mixin.shade.GiSpriteAccess;
+import mcopt.metal.mixin.ptgi.GiSpriteAccess;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import org.lwjgl.system.MemoryUtil;
@@ -166,8 +166,8 @@ final class ShadeGiTextures {
 		int start = used;
 		for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
-		int conductor = appendConductors(ShadePbr.conductorMap(contents.name()),w*h);
-		byte[] mask = ShadePbr.emissionMask(contents.name());
+		int conductor = appendConductors(ShadeGiPbr.conductorMap(contents.name()),w*h);
+		byte[] mask = ShadeGiPbr.emissionMask(contents.name());
 		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, conductor, null);
 		int words = (mask.length + 3)/4;
 		if (used + words > PIXELS) {
@@ -184,7 +184,7 @@ final class ShadeGiTextures {
 	}
 	static float[] meanEmission(TextureAtlasSprite sprite) {
 		var contents = sprite.contents();
-		byte[] mask = ShadePbr.emissionMask(contents.name());
+		byte[] mask = ShadeGiPbr.emissionMask(contents.name());
 		if (mask == null) return null;
 		int srcW=contents.width(), srcH=contents.height(), w=Math.min(64,srcW), h=Math.min(64,srcH);
 		if (mask.length != w*h) return null;

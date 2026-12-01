@@ -118,7 +118,7 @@ public final class ShadePixelGi {
 
 	// The standalone Metal fixtures read this same list in the same compilation order.
 	private static String shaderSource() {
-		StringBuilder source = new StringBuilder();
+		StringBuilder source = new StringBuilder(ShadeMsl.GI_DEFINE);
 		ShadeMsl.resource("ptgi_pipeline.txt").lines().filter(name -> !name.isBlank()).forEach(name ->
 			source.append("#line 1 \"").append(name).append("\"\n").append(ShadeMsl.resource(name)).append('\n'));
 		return source.toString();
@@ -202,7 +202,7 @@ public final class ShadePixelGi {
 			boolean reuse = lights && Live.b(ShadePathGi.DEEP_BOUNCES, false);
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
-			float conductor = ShadePbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
+			float conductor = ShadeGiPbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | frameScale.ordinal() << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
 				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLightMode != 0 ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);

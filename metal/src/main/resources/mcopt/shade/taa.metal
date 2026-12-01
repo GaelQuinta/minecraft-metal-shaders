@@ -104,9 +104,11 @@ constant bool taaHdr = is_function_constant_defined(TAA_HDR) && TAA_HDR;
 // mover: -0.025 ms at Retina 0.8, taatest perf TAAHDR=1); unset: with it
 constant bool TAA_MOVERS_ON [[function_constant(1)]];
 constant bool taaMoversOn = !is_function_constant_defined(TAA_MOVERS_ON) || TAA_MOVERS_ON;
+#ifdef MCOPT_GI
 // A stationary PTGI upscale may reconstruct the actual coverage of two certified terrain planes.
 constant bool TAA_GI_CREASES [[function_constant(2)]];
 constant bool taaGiCreases = is_function_constant_defined(TAA_GI_CREASES) && TAA_GI_CREASES;
+#endif
 static inline half3 taaCompress(half3 c) {
 	return taaHdr ? c / (1.0h + dot(c, half3(0.2126h, 0.7152h, 0.0722h))) : c;
 }
@@ -156,6 +158,7 @@ static inline half3 taaCatmullRom(texture2d<half> tex, sampler s, float2 uv, flo
 	return max(c / wsum, 0.0h); // the spline's negative lobes can ring below 0 at hard edges
 }
 
+#ifdef MCOPT_GI
 static inline float4 taaMatrixRow(float4x4 m, uint row) {
 	return float4(m[0][row], m[1][row], m[2][row], m[3][row]);
 }
@@ -413,6 +416,7 @@ static bool taaModelEdge(texture2d<half> color, depth2d<float> depth, texture2d<
 	return true;
 }
 
+#endif
 static inline bool taaSameLayer(float a, float b) {
 	bool sa = a > 60000.0, sb = b > 60000.0;
 	if (sa || sb) return sa == sb;
@@ -429,9 +433,13 @@ struct TaaOut {
 // The resolve of output pixel centre q; debug (mcopt.shade.taaDebug views) gets the colour to show instead, so the
 // history itself is never polluted by a debug view.
 static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float4 &exposure, constant TaaMovers &movers, texture2d<half> cur,
+#ifdef MCOPT_GI
                                  depth2d<float> curDepth, texture2d<half> hist, texture2d<half> histDepth, texture2d<half> reactive,
                                  texture2d<half, access::read> material, texture2d<float, access::read> opaqueDepth,
                                  device const uint *cells, device const uint *models, constant float4 &grid, thread half3 &debug)
+#else
+                                 depth2d<float> curDepth, texture2d<half> hist, texture2d<half> histDepth, texture2d<half> reactive, thread half3 &debug)
+#endif
 {
 	// history rescale (exposure now / when the history was made): M2 binds ShadeGpu.exposure here (x now, z last frame's),
 	// M1 and the headless test (misc.x, -, 1, -)
@@ -452,7 +460,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 ox = half3(off.x - 1.0h, off.x, off.x + 1.0h), oy = half3(off.y - 1.0h, off.y, off.y + 1.0h);
 	half3 wx = exp2(-3.30377h * ox * ox), wy = exp2(-3.30377h * oy * oy);
 	half3 sum = 0.0h, m1 = 0.0h, m2 = 0.0h;
+#ifdef MCOPT_GI
 	half3 anchor = 0.h;
+#endif
 	uint leafCount = 0u;
 	constexpr sampler texel(coord::pixel, filter::nearest, address::clamp_to_edge);
 	float2 centre = float2(base) + 0.5;
@@ -464,12 +474,17 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			leafCount += uint(s.a > 1.5h);
 			half3 c = taaCompress(clamp(s.rgb, 0.0h, 60000.0h));
 			row += c * wx[dx];
+#ifdef MCOPT_GI
 			// Center the moments before accumulating them. A nearly uniform color
 			// channel can otherwise lose its entire variance to FP16 cancellation.
 			if (taaGiCreases && dx == 0 && dy == 0) anchor = c;
 			half3 offset = c - anchor;
 			m1 += offset;
 			m2 += offset * offset;
+#else
+			m1 += c;
+			m2 += c * c;
+#endif
 		}
 		sum += row * wy[dy];
 	}
@@ -479,7 +494,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 current = sum / wsum;
 	half3 mean = m1 * (1.0h / 9.0h);
 	half3 sigma = sqrt(max(m2 * (1.0h / 9.0h) - mean * mean, 0.0h));
+#ifdef MCOPT_GI
 	mean += anchor;
+#endif
 
 	// Camera motion from depth: this pixel's (nearest) surface in last frame's clip space
 	float2 ndc = q * p.output.zw * 2.0 - 1.0;
@@ -534,12 +551,16 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half age = 0.0h;
 	half3 history = current;
 	half disocclusion = 0.0h;
+#ifdef MCOPT_GI
 	bool sameStationaryDepth = false;
+#endif
 	o.depth = half4(half(vdNear), 1.0h, half(vdNear), half(vdNear));
 	if (valid) {
 		uint2 hp = stillPx ? uint2(q) : uint2(min(uvPrev * p.output.xy, p.output.xy - 1.0));
 		half4 pd = histDepth.read(hp);
+#ifdef MCOPT_GI
 		sameStationaryDepth = taaGiCreases && stillPx && !skyNow && abs(float(pd.r) - vdNear) < .015 + .008 * vdNear;
+#endif
 		// (2.0.1c anti-flicker) on stillPx (still camera, outside mover boxes, non-swaying surface), depth jumps across
 		// static silhouettes come from Halton(2,3) jitter flipping zmax (especially on RG11B10F balanced/performance where
 		// leafCount is unavailable); color variance clipping handles real block edits cleanly, so keep disocclusion = 0.
@@ -665,6 +686,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 v = history - mean;
 	half3 a = abs(v) / extent;
 	half outside = max3(a.x, a.y, a.z);
+#ifdef MCOPT_GI
 	half creaseResponse = 0.h;
 	uint2 reactivePixel = uint2(clamp(base, int2(0), int2(reactive.get_width(), reactive.get_height()) - 1));
 	if (taaGiCreases && stillPx && !skyNow && age >= 2.h &&
@@ -684,8 +706,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			v = history - current;
 		}
 	}
+#endif
 	half3 clipped = outside > 1.0h ? mean + v / outside : history;
+#ifdef MCOPT_GI
 	if (taaGiCreases) clipped = mix(clipped, current, creaseResponse);
+#endif
 	age *= 1.0h - disocclusion;
 	// Blend weight of this frame: running average over the pixel's age, never below the minimum (responsiveness), scaled by
 	// the confidence that an input sample actually landed near this output pixel (upscaling: output pixels between input
@@ -730,7 +755,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		}
 	}
 	alpha = max(alpha, half(p.sharpen.y) * floorW * kf);
+#ifdef MCOPT_GI
 	if (p.misc.z > 0.0 && alpha < 1.0h) alpha = max(alpha, reactive.read(reactivePixel).r * half(p.misc.z));
+#else
+	if (p.misc.z > 0.0 && alpha < 1.0h) alpha = max(alpha, reactive.read(uint2(clamp(base, int2(0), int2(reactive.get_width(), reactive.get_height()) - 1))).r * half(p.misc.z));
+#endif
 	half3 resolved = mix(clipped, current, saturate(alpha));
 	float3 rgb = taaExpand(float3(resolved));
 	half newAge = min(age + 1.0h, half(p.blend.z));
@@ -756,15 +785,23 @@ fragment TaaOut taau_fs(TaaVOut in [[stage_in]], constant TaaParams &p [[buffer(
                         constant TaaMovers &movers [[buffer(2)]],
                         texture2d<half> cur [[texture(0)]], depth2d<float> curDepth [[texture(1)]],
                         texture2d<half> hist [[texture(2)]], texture2d<half> histDepth [[texture(3)]],
+#ifdef MCOPT_GI
                         texture2d<half> reactive [[texture(4)]],
                         texture2d<half, access::read> material [[texture(5), function_constant(taaGiCreases)]],
                         texture2d<float, access::read> opaqueDepth [[texture(6), function_constant(taaGiCreases)]],
                         device const uint *cells [[buffer(3), function_constant(taaGiCreases)]],
                         device const uint *models [[buffer(4), function_constant(taaGiCreases)]],
                         constant float4 &grid [[buffer(5), function_constant(taaGiCreases)]])
+#else
+                        texture2d<half> reactive [[texture(4)]])
+#endif
 {
 	half3 debug;
+#ifdef MCOPT_GI
 	return taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
+#else
+	return taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, debug);
+#endif
 }
 
 // mcopt.shade.taaDebug: the same resolve, plus the debug view straight into the destination (no output pass).
@@ -778,15 +815,23 @@ fragment TaaDebugOut taau_debug_fs(TaaVOut in [[stage_in]], constant TaaParams &
                                    constant TaaMovers &movers [[buffer(2)]],
                                    texture2d<half> cur [[texture(0)]], depth2d<float> curDepth [[texture(1)]],
                                    texture2d<half> hist [[texture(2)]], texture2d<half> histDepth [[texture(3)]],
+#ifdef MCOPT_GI
                                    texture2d<half> reactive [[texture(4)]],
                         texture2d<half, access::read> material [[texture(5), function_constant(taaGiCreases)]],
                         texture2d<float, access::read> opaqueDepth [[texture(6), function_constant(taaGiCreases)]],
                         device const uint *cells [[buffer(3), function_constant(taaGiCreases)]],
                         device const uint *models [[buffer(4), function_constant(taaGiCreases)]],
                         constant float4 &grid [[buffer(5), function_constant(taaGiCreases)]])
+#else
+                                   texture2d<half> reactive [[texture(4)]])
+#endif
 {
 	half3 debug;
+#ifdef MCOPT_GI
 	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
+#else
+	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, debug);
+#endif
 	TaaDebugOut o;
 	o.color = r.color;
 	o.depth = r.depth;

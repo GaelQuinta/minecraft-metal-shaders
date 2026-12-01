@@ -67,10 +67,6 @@ public final class ShadeMsl {
 	private ShadeMsl() {
 	}
 
-	public static String expandTerrainWind(String terrain) {
-		return terrain.replace("#include \"../shade/plant_sway.metal\"", resource("plant_sway.metal"));
-	}
-
 	public static String resource(String name) {
 		try (InputStream in = ShadeMsl.class.getResourceAsStream("/mcopt/shade/" + name)) {
 			return new String(Objects.requireNonNull(in, name).readAllBytes(), StandardCharsets.UTF_8);
@@ -134,6 +130,11 @@ public final class ShadeMsl {
 	 */
 	/** Own-terrain-only variant bit: no PBR instructions/registers at all without a loaded material pack. */
 	public static final int PBR_MATERIALS = 1 << 8;
+	/**
+	 * Own-terrain-only variant bit (experimental path-traced GI): MCOPT_GI, the receiver guides (ptgi_guides.metal) and the code
+	 * the shared shaders keep under that define. Without the bit the source is exactly the one without path tracing.
+	 */
+	public static final int GI = 1 << 9;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -152,13 +153,14 @@ public final class ShadeMsl {
 	}
 
 	public static String ownFragmentSource(boolean translucent, int leanBits) {
-		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
+		boolean gi = (leanBits & GI) != 0;
+		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + resource("ptgi_guides.metal") + "\n" + ShadeWeather.prelude(translucent)
+			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
 			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
 	}
 
@@ -167,6 +169,9 @@ public final class ShadeMsl {
 	 * passes), so Metal's cache has none of their pipelines: the first launch after an install or an OS update, on demand.
 	 */
 	private static final Integer OWN_NONCE = Integer.getInteger("mcopt.shade.terrain.nonce");
+
+	/** In front of every source compiled for path-traced GI: turns on the shared shaders' MCOPT_GI blocks. */
+	public static final String GI_DEFINE = "#define MCOPT_GI\n";
 
 	/** shade_look.metal alone (self-contained): what the game's own fragments need for shadeLdrToHdr. */
 	public static String look() {

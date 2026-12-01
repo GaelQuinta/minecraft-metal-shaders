@@ -27,7 +27,7 @@ typedef struct {
 	id<MTLTexture> noReactive;  // 1x1 R8 zero: bound when no reactive mask is given
 	int width, height, cur;     // history size; hist[cur] is the latest
 	bool lossy;                 // history targets use lossy framebuffer compression (Apple8+, guaranteed 2:1)
-	id<MTLLibrary> giLibrary;
+	NSString *giSource;         // (experimental path-traced GI) taa.metal, kept for the MCOPT_GI variant; nil once built or not eligible
 	id<MTLRenderPipelineState> giResolve, giResolveNoMovers;
 	bool hdr;                   // HDR input (M2): the history rescale comes from ShadeGpu.exposure on the GPU
 	uint8_t movers[16 + 32 * 48]; // M3 per-object motion (taa.metal TaaMovers): count + boxes, set by mc_taa_movers; zeroed = none
@@ -97,7 +97,7 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		t->outputFs = [lib newFunctionWithName:@"taa_output_fs"];
 		t->debug = [NSMutableDictionary new];
 		if (flags & 4) t->debugFs = [lib newFunctionWithName:@"taau_debug_fs" constantValues:fc error:&e];
-		if (h && !(flags & 4)) t->giLibrary = [lib retain];
+		if (h && !(flags & 4)) t->giSource = [[NSString alloc] initWithUTF8String:source];
 		[lib release];
 		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
 		d.storageMode = MTLStorageModeShared;
@@ -109,29 +109,37 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 	}
 }
 
-// Compile once, on the first eligible PTGI frame with current depth and material guides.
+// Compile once, on the first eligible PTGI frame with current depth and material guides: taa.metal with MCOPT_GI, a library of
+// its own, so the ordinary resolve above is built from the source as shipped whether or not path tracing ever runs.
 static bool giPipelines(Taa *t) {
-	if (t->giLibrary) {
-		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
-		bool yes = true, no = false;
-		[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:0];
-		[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:2];
-		MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
-		pd.vertexFunction = t->vs;
-		pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-		pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
-		pd.label = @"mcopt shade: TAAU GI crease resolve";
+	if (t->giSource) {
+		id<MTLDevice> device = t->vs.device;
+		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
+		o.languageVersion = MTLLanguageVersion3_0;
+		o.mathMode = mc_math();
 		NSError *error = nil;
-		id<MTLDevice> device = t->giLibrary.device;
-		pd.fragmentFunction = [[t->giLibrary newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
-		if (pd.fragmentFunction) t->giResolve = [device newRenderPipelineStateWithDescriptor:pd error:&error];
-		if (t->giResolve) {
-			[constants setConstantValue:&no type:MTLDataTypeBool atIndex:1];
-			pd.fragmentFunction = [[t->giLibrary newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
-			if (pd.fragmentFunction) t->giResolveNoMovers = [device newRenderPipelineStateWithDescriptor:pd error:&error];
-		} else NSLog(@"mcopt shade: TAA GI crease pipeline: %@", error);
-		[t->giLibrary release];
-		t->giLibrary = nil;
+		id<MTLLibrary> library = [[device newLibraryWithSource:[@"#define MCOPT_GI\n" stringByAppendingString:t->giSource] options:o error:&error] autorelease];
+		[t->giSource release];
+		t->giSource = nil;
+		if (library) {
+			MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+			bool yes = true, no = false;
+			[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:0];
+			[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:2];
+			MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+			pd.vertexFunction = t->vs;
+			pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+			pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+			pd.label = @"mcopt shade: TAAU GI crease resolve";
+			pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+			if (pd.fragmentFunction) t->giResolve = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+			if (t->giResolve) {
+				[constants setConstantValue:&no type:MTLDataTypeBool atIndex:1];
+				pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+				if (pd.fragmentFunction) t->giResolveNoMovers = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+			}
+		}
+		if (!t->giResolve) NSLog(@"mcopt shade: TAA GI crease pipeline: %@", error);
 	}
 	return t->giResolve != nil;
 }
@@ -303,7 +311,7 @@ id<MTLTexture> mc_taa_history_depth(Taa *t) { return t->depth[t->cur]; }
 
 void mc_taa_free(Taa *t) {
 	if (!t) return;
-	[t->giLibrary release];
+	[t->giSource release];
 	[t->giResolve release];
 	[t->giResolveNoMovers release];
 	[t->resolve release];

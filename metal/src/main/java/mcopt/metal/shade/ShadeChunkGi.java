@@ -118,7 +118,7 @@ final class ShadeChunkGi {
 			cells = MemoryUtil.memAlloc(CELL_COUNT * ShadeGiMaterials.STRIDE).order(ByteOrder.LITTLE_ENDIAN);
 			boxes = MemoryUtil.memAlloc(CELL_COUNT * MAX_BOXES * BOX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
 		}
-		ShadePbr.prepareGiMaterials();
+		ShadeGiPbr.prepare();
 		if (ShadeGiMaterials.reloadChanged()) {
 			// Retire all sections before recycling texture IDs. In-flight GPU work retains its own buffers.
 			close();

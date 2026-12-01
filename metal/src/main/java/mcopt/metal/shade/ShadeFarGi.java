@@ -188,12 +188,12 @@ final class ShadeFarGi {
 			float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 			float pbr = ShadePbr.strength("emission");
 			if (modelSet != models || strength != lastStrength || pbr != lastPbr ||
-				pbrRevision != ShadePbr.materialRevision()) {
+				pbrRevision != ShadeGiPbr.materialRevision()) {
 				close();
 				modelSet = models;
 				lastStrength = strength;
 				lastPbr = pbr;
-				pbrRevision = ShadePbr.materialRevision();
+				pbrRevision = ShadeGiPbr.materialRevision();
 			}
 			if (state == 0) {
 				state = (long)Native.NEW.invokeExact(ctx);

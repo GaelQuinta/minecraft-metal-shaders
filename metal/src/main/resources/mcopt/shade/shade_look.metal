@@ -95,8 +95,10 @@ struct ShadeLook {
 	// display value, lifted so blacks sit at a paint-like grey instead of black), z the bloom-vignette coupling 0..1 (the
 	// vignette is spared where bloom is bright, so a glowing border keeps its glow), w 0
 	float4 fantasyPost;    // 1152
+#ifdef MCOPT_GI
 	float4 giScene;       // 1168 camera-relative scene origin, width in blocks (0 before publication)
 	float4 giControl;     // 1184 x = entity receivers, z = pixel capture active, w = replacing baked block light
+#endif
 };
 
 // ShadeLook.tier.y feature bits

@@ -85,7 +85,9 @@ public final class DynLights {
 	static final int IRR_X = 96, IRR_Y = 64, IRR_Z = 96;
 	/** ShadeDynLights in dynlight.metal. The grid and light records retain their original offsets. */
 	static final int LIGHT_BYTES = 64, LIGHTS_OFFSET = 64, CELLS_OFFSET = LIGHTS_OFFSET + MAX * LIGHT_BYTES;
-	static final int POWER_CHANGE_OFFSET = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8, BYTES = POWER_CHANGE_OFFSET + MAX * Float.BYTES;
+	static final int POWER_CHANGE_OFFSET = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8;
+	/** (experimental path-traced GI: + powerChange per light, dynlight.metal under MCOPT_GI) */
+	static final int BYTES = POWER_CHANGE_OFFSET + (mcopt.metal.shade.ShadeExperimental.PTGI ? MAX * Float.BYTES : 0);
 	/**
 	 * Ring slots of the light buffer and of the occupancy copies: more than the frames that can be in flight
 	 * (-Dmcopt.metal.inFlight, 2 by default) plus the one being written; mcdynlight.m holds at most 8.
@@ -358,7 +360,7 @@ public final class DynLights {
 				// Keep the bounded flame oscillation in the emitted radiance. Only a change in
 				// the underlying source or its position should shorten all indirect-light history.
 				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur) : 0f);
-				b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
+				if (mcopt.metal.shade.ShadeExperimental.PTGI) b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
 				b.putFloat(at + 16, s.r * k).putFloat(at + 20, s.g * k).putFloat(at + 24, s.b * k).putFloat(at + 28, s.spec);
