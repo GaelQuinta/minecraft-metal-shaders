@@ -1,0 +1,893 @@
+// Copyright 2026 mcopt-shade contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the
+// License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by applicable
+// law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES
+// OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// Native shading's terrain fragment stage on mcopt 0.3's own near-terrain renderer (v12 port, P2/P3): the texel lit per pixel
+// in the overworld (sun or moon light with the shadow map, directional sky light by sky level, warm block light, vanilla's
+// baked AO kept in the vertex colour, wet surfaces / puddles / snow, dynamic lights, glowing blocks, coloured shadows, the
+// lightning's flash, height haze and fog into the sky); the Nether and the End lit by the dims module or, without it,
+// vanilla's lightmapped colour; then exposure (pre-exposed radiance into the HDR world target with MCOPT_HDR, M1's tone curve
+// into RGBA8 without). The translucent variant (SHADE_OWN_TRANSLUCENT) adds the water module (SHADE_WATER: waves, reflections,
+// refraction, absorption, caustics, foam, falls, the surface from below), M1's water stand-in and the glossy translucents.
+// Debug views (mcopt.shade.debug): 1 shadow / cascades, 2 normals, 3 lighting only, 7 water, 8 weather.
+//
+// Up to 1.1 this shading lived in sodium_terrain.fs.metal, inside Sodium's (PolyForm Shield) shader; only mcopt-shade's own
+// lines came over, rewritten against own's vertex data. The texture sampling (soSampleNearestG, soSampleRgss) is adapted from
+// mcopt's own/terrain.metal (Apache-2.0, Noah Dunnagan), with the TAA mip scale and the RGSS gate added.
+//
+// Built as a library of its own per variant (ShadeTerrain, ShadeMsl.ownFragmentSource): "#define MCOPT_HDR" for the HDR world
+// target, the lean defines (ShadeLean: SHADE_LEAN_*), [SHADE_OWN_TRANSLUCENT,] ShadeMsl.prelude(), the weather module, [the
+// water module,] then this file. mcown.m draws own_vs (own/terrain.metal, built with MCOPT_SHADE) with shade_own_fs as the
+// fragment stage of solid, cutout and translucent draws, specialized with the same function constants as own's stages: the
+// stage_in below names VOut's members as own_vs writes them (the colour as float4 or half4 by F_HALF, the chunk's visibility
+// only outside F_LEAN), so the two link. Slots: own's game uniforms at buffers 28-30, its atlas at texture 26 / sampler 14
+// and its lightmap at texture 27 / sampler 15 (mcown.m with a shade library); the shade globals where every shaded pipeline
+// has them (shade_common.metal).
+//
+// What own's vertices carry and what was rebuilt from them (Sodium gave these directly):
+//   - the face normal: from the camera-relative position's screen derivatives (shadePos), as before: exact for planar quads;
+//   - block and sky light: own's light bytes (vanilla's UV2, 0-240) as shadeLight, the same scale as Sodium's;
+//   - the vertex colour: biome tint x vanilla's AO (and the "up" face's shade: ShadeFaceShadeMixin flattens the rest), without
+//     the lightmap (own_vs leaves it out under MCOPT_SHADE); outside the overworld without the dims module the lightmap is
+//     sampled here, per pixel, from the interpolated light (Sodium's path multiplied it per vertex);
+//   - the chunk's fade-in: vanilla's chunk visibility (own's chunkVisibility; 1 in F_LEAN units, which are faded in);
+//   - no block id: water by its atlas sprites, foliage = the cutout pass and not slanted, glowing blocks by their texels.
+
+#include <metal_stdlib>
+using namespace metal;
+
+// own's draw-kind function constants (mcown.m ownStage sets them for both stages alike)
+constant bool SO_CUTOUT [[function_constant(0)]];
+constant float SO_CUTOUT_LIMIT [[function_constant(5)]];  // vanilla's ALPHA_CUTOUT: 0.5 cutout, 0.1 translucent
+constant bool SO_HALF_SET [[function_constant(9)]];
+constant bool SO_LEAN_SET [[function_constant(10)]];
+constant bool SO_POSONLY_SET [[function_constant(14)]];
+constant bool SO_HALF = is_function_constant_defined(SO_HALF_SET) && SO_HALF_SET;
+constant bool SO_LEAN = is_function_constant_defined(SO_LEAN_SET) && SO_LEAN_SET;
+constant bool SO_VARY = !(is_function_constant_defined(SO_POSONLY_SET) && SO_POSONLY_SET);
+constant bool SO_RICH = !SO_LEAN && SO_VARY;
+constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
+constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
+// the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
+constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+
+// own/terrain.metal's VOut, the members this stage reads (names and types as own_vs writes them)
+struct ShadeOwnIn {
+	float4 fragCoord [[position]];
+	float4 vertexColor [[function_constant(SO_FLOATCOLOR)]];
+	half4 vertexColorH [[function_constant(SO_HALFCOLOR)]];
+	float2 texCoord0 [[function_constant(SO_VARY)]];
+	float chunkVisibility [[function_constant(SO_RICH)]];
+	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
+	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+#ifdef SHADE_COLOR_LIGHT
+	half3 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
+#endif
+};
+
+// vanilla's std140 uniform blocks as own binds them (own/terrain.metal Globals, Terrain, Fog)
+struct SoGlobals {
+	packed_int3 CameraBlockPos;
+	float GlintAlpha;
+	packed_float3 CameraOffset;
+	float GameTime;
+	float2 ScreenSize;
+	int MenuBlurRadius;
+	int UseRgss;
+};
+struct SoTerrain {
+	float4x4 ModelViewMat;
+	int2 TextureSize;
+};
+struct SoFog {
+	packed_float4 FogColor;
+	float FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, FogSkyEnd, FogCloudsEnd;
+};
+
+// own's anti-aliased nearest sample (own/terrain.metal sampleNearestG): du, dv are the gradients to sample with
+static float4 soSampleNearestG(texture2d<float> source, sampler s, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 texelScreenSize) {
+	float2 uvTexelCoords = uv / pixelSize;
+	float2 texelCenter = round(uvTexelCoords) - 0.5f;
+	float2 texelOffset = uvTexelCoords - texelCenter;
+	texelOffset = (texelOffset - 0.5f) * pixelSize / texelScreenSize + 0.5f;
+	texelOffset = clamp(texelOffset, 0.0f, 1.0f);
+	return source.sample(s, (texelCenter + texelOffset) * pixelSize, gradient2d(du, dv));
+}
+
+// own's RGSS sample (own/terrain.metal sampleRGSS) with the gradients given (the TAA mip scale is in them) and the
+// mcopt-shade FT2.8 gate (audit idx 82): the nearest tap only where it still counts (blend < 1), the 8 RGSS taps only where
+// they do (blend > 0: none wherever a texel covers a pixel or more, most of the near view at Retina). The same image.
+static float4 soSampleRgss(texture2d<float> source, sampler s, float2 uv, float2 pixelSize, float2 du, float2 dv) {
+	float2 texelScreenSize = sqrt(du * du + dv * dv);
+	float minPixelSize = min(pixelSize.x, pixelSize.y);
+	float blend = smoothstep(minPixelSize, minPixelSize * 2.0, max(texelScreenSize.x, texelScreenSize.y));
+	float4 color = float4(0.0);
+	if (blend < 1.0) color = soSampleNearestG(source, s, uv, pixelSize, du, dv, texelScreenSize);
+	if (blend > 0.0) {
+		// (2.0.1 opt) algebraic identity: log2(sqrt(length(du)*length(dv))/minPixelSize) = 0.25*log2(dot(du,du)*dot(dv,dv)) - log2(minPixelSize)
+		float mipExact = max(0.0, 0.25 * log2(max(dot(du, du), 1e-10) * max(dot(dv, dv), 1e-10)) - log2(minPixelSize));
+		float mipLow = floor(mipExact);
+		const float2 offsets[4] = {float2(0.125, 0.375), float2(-0.125, -0.375), float2(0.375, -0.125), float2(-0.375, 0.125)};
+#ifdef SHADE_RGSS_ONE
+		// (v12, ShadeMsl: on unless -Dmcopt.shade.rgssOne=false) 4 taps at the nearest whole mip instead of 8 across two: as 1.1
+		float mipNearest = floor(mipExact + 0.5);
+		float4 rgss = float4(0.0);
+		for (int i = 0; i < 4; ++i) rgss += source.sample(s, uv + offsets[i] * pixelSize, level(mipNearest));
+		rgss *= 0.25;
+#else
+		float4 low = float4(0.0), high = float4(0.0);
+		for (int i = 0; i < 4; ++i) {
+			float2 at = uv + offsets[i] * pixelSize;
+			low += source.sample(s, at, level(mipLow));
+			high += source.sample(s, at, level(mipLow + 1.0));
+		}
+		float4 rgss = mix(low, high, fract(mipExact)) * 0.25;
+#endif
+		color = blend >= 1.0 ? rgss : mix(color, rgss, blend);
+	}
+	return color;
+}
+
+// M3.1 lean variants (ShadeLean, the defines in front): code this frame cannot use is compiled out (SHADE_LEAN_OW: overworld,
+// no Nether/End paths; SHADE_LEAN_DRY: no rain, wetness or snow cover; SHADE_LEAN_NODL: no dynamic light in range;
+// SHADE_LEAN_NETHER: the Nether's; SHADE_LEAN_ABOVE / _NOFALLS: the water seen from above / without moving water near).
+#ifdef SHADE_LEAN_NODL
+#undef SHADE_DYNLIGHT
+#endif
+
+static inline float soPbrGgx(float3 n, float3 v, float3 l, float alpha) {
+	float3 h = normalize(l - v);
+	float nh = saturate(dot(n, h)), nl = saturate(dot(n, l)), nv = max(dot(n, -v), 1e-3);
+	float a2 = alpha * alpha;
+	float dd = nh * nh * (a2 - 1.0) + 1.0;
+	float D = a2 / (3.14159265 * dd * dd);
+	float gv = nl * sqrt(nv * nv * (1.0 - a2) + a2), gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+	return 3.14159265 * D * (0.5 / max(gv + gl, 1e-5)) * nl;
+}
+
+
+// (1.2.9, issue #68) What the translucent stage draws for glass, ice, slime, honey (and M1's water stand-in): not inlined in the
+// translucent stage with the water module (SO_OTHER_ATTR), so its code doesn't weigh on every water pixel (priced 0.6-0.9 ms over the
+// sea on an M4, notes/2026-11-23); the opaque stages keep it inline, as before. dims / netherLit as the caller found them.
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+#define SO_OTHER_ATTR __attribute__((noinline))
+#else
+#define SO_OTHER_ATTR __attribute__((always_inline))
+#endif
+static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
+	float4 texel, half3 albedo, half3 tint, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half3 shadeColor, texture2d<float> atlas, sampler atlasSampler,
+	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
+#ifdef SHADE_DYNLIGHT
+	, constant ShadeDynLights &dl, texture3d<half> dlIrr, texture3d<half> dlDir
+#endif
+#ifdef MCOPT_HDR
+	, constant ShadeResources &sr
+#endif
+#if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT)
+	, constant ShadeWaterHead &wph
+#endif
+#ifdef SHADE_WATER
+	, texture2d<half> sceneCopy, depth2d<float> depthCopy, constant ShadeWaterParams &wp, texture2d<float> waterCoarse
+#endif
+	) {
+#ifdef SHADE_LEAN_OW
+	const bool dims = false, netherLit = false;
+#elif defined(SHADE_LEAN_NETHER)
+	const bool dims = dimsIn, netherLit = true;
+#else
+	bool dims = dimsIn, netherLit = netherLitIn;
+#endif
+	float3 radiance = 0.0;
+	if (water) {
+#ifdef SHADE_OWN_TRANSLUCENT
+		float3 lit = shadeLit2(half3(1.0h), n, skyLight, blockLight, shadow, false, false, sf, sl);
+#ifdef SHADE_COLOR_LIGHT
+		lit += sf.ambientBlock.xyz * float3(shadeColor);
+#endif
+#ifdef SHADE_DYNLIGHT
+		lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
+#endif
+		float4 w = shadeWater(lit, tint, shadeLumaH(half3(texel.rgb)), alpha, p, skyLight, shadow, skyLut, skyLutSmplr, sf);
+		radiance = w.rgb;
+		alpha = w.a;
+#endif
+	} else {
+#if defined(SHADE_WEATHER) && !defined(SHADE_LEAN_DRY)
+		// M3 weather (weather_surface.metal): rain-soaked, darker albedo, puddles on open top faces, snow cover
+#ifdef MCOPT_HDR
+		ShadeWet wet = shadeWetSurface(p, n, skyLight, thin, foliage, max(length(dpx), length(dpy)), sf, sl, sr.weatherNoise, sl.ssr.z > 0.5, shadeWxVegHue(albedo));
+#else
+		ShadeWet wet = shadeWetSurface(p, n, skyLight, thin, foliage, max(length(dpx), length(dpy)), sf, sl, skyLut, false, shadeWxVegHue(albedo));
+#endif
+#ifdef SHADE_WET_ALL
+		// M3.3 wet ground: the film gathers in the texture's darker texels (a height proxy: the texel against its sprite's mean,
+		// the atlas' coarsest mip; far away the texture's own mip evens it out) instead of lying on the block like varnish
+		if (wet.film > 0.0h && wet.omega > 0.05h && sl.waterAbs.z > 0.0)
+			wet.tex = shadeWetTexHeight(half3(texel.rgb), half3(atlas.sample(atlasSampler, uv, level(4.0)).rgb), sl);
+#endif
+#ifdef SHADE_SNOW_GRAIN
+		// (2026-10-11) the snow cover keeps a trace of the block's texture (the texel against its sprite's mean): snow lying on
+		// the block instead of a flat white sheet
+		if (wet.snow > 0.0h)
+			wet.grain = half(clamp(float(shadeLumaH(half3(texel.rgb))) / max(float(shadeLumaH(half3(atlas.sample(atlasSampler, uv, level(4.0)).rgb))), 0.02) - 1.0, -0.5, 0.5));
+#endif
+		half3 wetAlbedo = debug == 3 ? albedo : shadeWetAlbedo(albedo, wet);
+#else
+		half3 wetAlbedo = albedo;
+#endif
+		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
+		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
+#ifdef SHADE_COLOR_LIGHT
+		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
+		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
+#endif
+#if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT) && !defined(SHADE_LEAN_ABOVE)
+		// (1.2.8, issue #61; 2.0.1, issue #68) underwater caustics belong on solid floors/walls (!thin), not stacked double-sided kelp/seagrass fronds
+		if (!thin && SHADE_CAMERA_UNDERWATER(sf) && !dims && wph.tune.w > 0.0) {
+			float dy = wph.state.y - p.y; // depth under the surface above the eye
+			if (dy > 0.05 && dy < 18.0) {
+				float2 lod = shadeCausticLod(max(length(dpx), length(dpy))); // fine lines alias far away: softened, then faded
+				float fade = exp(-dy * 0.2) * saturate(dy * 3.0) * lod.y;
+				half3 direct = shadeLit2Direct(materialN, skyLight, shadow, thin, foliage, sf, sl);
+				if (fade > 0.02 && max3(direct.r, direct.g, direct.b) > 1e-4h) {
+					float3 l = sf.lightDirWorld.xyz;
+					float2 x = p.xz + l.xz / max(l.y, 0.25) * dy + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
+					float kk = min(dy, 5.0) * 0.25 * 3.2 * wph.tune.x * (1.0 + 0.8 * wph.state.z) * lod.x;
+					float c = shadeCausticFocus(x, sf.sunPath.w, kk);
+					radiance += float3(wetAlbedo) * float3(direct) * ((c * 0.8 - 1.0) * min(0.75 * fade * wph.tune.w, 1.0));
+				}
+			}
+		}
+#endif
+#ifdef SHADE_DYNLIGHT
+		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
+#endif
+#if defined(MCOPT_HDR) && defined(SHADE_PBR)
+		if (pbr) {
+			float3 materialLit = radiance;
+			radiance *= materialAo;
+			// G is linear F0 below 230, otherwise an albedo-coloured conductor.
+			bool metal = materialS.g * 255.0 > 229.5;
+			float3 F0 = metal ? float3(albedo) : float3(materialS.g);
+#ifdef SHADE_PBR_SSR
+			// (2.1, pbr_ssr.metal) the screen's mirror image along this pixel's mirror ray, rough materials filtered by their
+			// roughness. Its march is shared by the 2x2 quad (shuffles), so every lane of the quad reaches it: it sits before the
+			// lane-dependent specular branch below, and the per-pixel gate is 0 where no mirror shows (F x gloss x specular below
+			// the gate: dielectrics seen head-on, rough materials, no specular). The frame's flags decide uniformly.
+			float4 ssrHit = float4(0.0);
+			if (sl.pbrSsr.x > 0.0 && sl.user3.z > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5) {
+				float roughS = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
+				float3 Ns = float3(materialN), Vs = normalize(p-shadeEye(sf.invViewProj));
+				// Double-sided cutout materials (leaves) can deliver a back-facing tangent-space normal.
+				// Face it toward the eye before computing Fresnel or the mirror ray.
+				if (dot(Ns, -Vs) < 0.0) Ns = -Ns;
+				float3 Fs = F0 + (1.0-F0)*pow(1.0-saturate(dot(Ns,-Vs)),5.0);
+				float gloss = 1.0 - smoothstep(sl.pbrSsr.z*0.6, sl.pbrSsr.z, roughS); // 0 beyond the cut-off: the sky/ambient stays
+				ShadePbrSsrIn si;
+				si.p = p;
+				si.r = reflect(Vs,Ns);
+				si.nf = float3(n);
+				si.pixel = fragXY;
+				si.rough = roughS;
+				si.gate = smoothstep(sl.pbrSsr.y, sl.pbrSsr.y*1.8, max3(Fs.r,Fs.g,Fs.b)*min(sl.user3.z,1.0)*gloss);
+				ssrHit = shadePbrSsr(si, sg.exposure.z, sf, sl, sr.prevScene, sr.prevDepth);
+				ssrHit.w = saturate(ssrHit.w*sl.pbrSsr.x);
+			}
+#endif
+			if (sl.user3.z > 0.0 && max3(F0.r,F0.g,F0.b) > 0.0) {
+				float rough = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
+				float3 N = float3(materialN), V = normalize(p-shadeEye(sf.invViewProj));
+				// Match the normal orientation used by the SSR ray on double-sided foliage.
+				if (dot(N, -V) < 0.0) N = -N;
+				float nv = saturate(dot(N,-V));
+				float3 F = F0 + (1.0-F0)*pow(1.0-nv,5.0);
+				float3 R = reflect(V,N);
+				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
+				    sf.ambientSky.rgb, saturate(rough*2.2));
+				float open = float(shadeSkyCurve(skyLight));
+				// Nether/End have their own ambient environment, even with zero vanilla skylight.
+				if (dims) env = mix(sf.ambientGround.rgb,sf.ambientSky.rgb,saturate(R.y*0.5+0.5));
+				else env = mix(sf.ambientGround.rgb,env,smoothstep(-0.15,0.15,R.y))*open;
+#ifdef MCOPT_HDR
+				// Volumetric clouds live in a direction dome, not in the opaque scene history. Add them to the
+				// environment ray so metals can reflect clouds even when the cloud layer is outside the viewport.
+				if (!dims && open > 0.001 && sl.clouds0.w > 0.5 && sl.clouds1.x > 0.5) {
+					float4 cloudEnv = shadeCloudsDome(R, sl, sr.cloudDome);
+					// Cloud reflections follow the reflecting block's skylight, not the camera's location.
+					// Fully enclosed cave blocks (open == 0) retain the ordinary cave environment.
+					float3 withClouds = env * cloudEnv.a + cloudEnv.rgb;
+					env = mix(env, withClouds, saturate(open));
+				}
+#endif
+				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
+				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
+				env += materialLit / max(float3(wetAlbedo),0.02) * ((1.0-open)*0.5);
+#ifdef SHADE_PBR_SSR
+				env = mix(env, ssrHit.rgb, ssrHit.w); // (2.1) where the screen has the reflected thing, it replaces the sky/cave environment
+#endif
+				float3 direct = dims ? float3(0.0) : sf.sunColor.rgb * min(soPbrGgx(N,V,sf.lightDirWorld.xyz,max(rough*rough,0.0025)),60.0)
+				    * float(shadow)*float(smoothstep(0.3h,0.8h,skyLight))*(1.0-sl.wet.w);
+				radiance = radiance*(1.0-min(sl.user3.z,1.0)*(metal ? float3(1.0) : F0))
+				    + (env*F*materialAo+direct*F)*sl.user3.z;
+			}
+			float emission = materialS.a; // CPU decoded labPBR A=255 to zero before filtering
+			radiance += float3(albedo)*sf.ambientBlock.xyz*(emission*4.0*sl.user3.w);
+		}
+#endif
+		// Light sources until a material mask: at block light 14-15, bright warm texels (torch and lantern flames, glowstone, lava,
+		// shroomlights) glow instead of being lit like the rest of the block (stronger in the Nether).
+		if (blockLight > 0.92h && texel.r > 0.9 && texel.r > texel.b + 0.12 && shadeLumaH(half3(texel.rgb)) > 0.62h)
+			radiance += float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w); // (1.1) user0.w: glowing blocks
+#ifdef SHADE_WEATHER
+#if defined(SHADE_COLOR_SHADOW) && defined(MCOPT_HDR)
+		// light that came through stained glass, ice or water takes their colour (the shadow pass's tint map, near cascade)
+		if (!dims && shadow > 0.0h && skyLight > 0.3h && sl.ssr.w > 0.5 && !shadeDev(sf, SHADE_DEV_WX_NO_TINT))
+			radiance += shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint), thin, foliage, sf);
+#endif
+#if defined(SHADE_LIGHTNING) && !defined(SHADE_LEAN_DRY)
+		if (!dims) radiance += shadeWxFlash(wetAlbedo, n, skyLight, sl); // ShadeLook.flash is the End flash in the End
+#endif
+#ifndef SHADE_LEAN_DRY
+		{
+			ShadeWetLight wl;
+			wl.p = p;
+			wl.n = n;
+			wl.sky = skyLight;
+			wl.shadow = shadow;
+			wl.pixel = fragXY;
+#ifdef MCOPT_HDR
+			wl.prevExposure = sl.ssr.x > 0.5 ? sg.exposure.z : 0.0;
+			wl.histOk = sl.ssr.x > 0.5 && sl.ssr.y > 0.5;
+			radiance = shadeWetShade(radiance, wetAlbedo, wet, wl, sf, sl, skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth);
+#else
+			wl.prevExposure = 0.0;
+			wl.histOk = false;
+			radiance = shadeWetShade(radiance, wetAlbedo, wet, wl, sf, sl, skyLut, skyLutSmplr, skyLut, skyLut);
+#endif
+		}
+		if (debug == 8) radiance = float3(float(wet.omega), float(wet.puddle), float(wet.snow)) * 0.25 / max(ex, 1e-3);
+#endif
+#endif
+#if defined(SHADE_WATER) && defined(SHADE_GLOSSY)
+		// the water module's glossy translucents (stained glass, ice, slime, honey): mirror reflection over the lit colour
+		if (!thin && !shadeDev(sf, SHADE_DEV_NO_WATER)) {
+#ifdef MCOPT_HDR
+#ifdef SHADE_SSR_PREV
+			float prevEx = sl.ssr.x > 0.5 ? sg.exposure.z : 0.0;
+#else
+			float prevEx = 0.0;
+#endif
+			float4 gl = shadeGlossy(radiance, alpha, p, float3(n), fragXY, skyLight, shadow, ex, prevEx, sf, &sl, &sr, wp, skyLut,
+			                        skyLutSmplr, sceneCopy, depthCopy, sr.prevScene, waterCoarse);
+#else
+			float4 gl = shadeGlossy(radiance, alpha, p, float3(n), fragXY, skyLight, shadow, ex, 0.0, sf, nullptr, nullptr, wp, skyLut,
+			                        skyLutSmplr, sceneCopy, depthCopy, sceneCopy, waterCoarse);
+#endif
+			radiance = gl.rgb;
+			alpha = gl.a;
+		}
+#endif
+	}
+	return radiance;
+}
+
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, thread half &shadowOut, bool water, float3 p, half3 n, float4 vertexColor,
+	half skyLight, half blockLight, half shadowSky, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
+	float3 dpx, float3 dpy, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 pbrDu, float2 pbrDv, int useRgss, int debug, float ex, float2 fragXY, half3 shadeColor,
+	texture2d<float> atlas, sampler atlasSampler, depth2d_array<float> shadowMap, sampler shadowCompare,
+	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
+#ifdef SHADE_DYNLIGHT
+	, constant ShadeDynLights &dl, texture3d<half> dlIrr, texture3d<half> dlDir
+#endif
+#ifdef MCOPT_HDR
+	, constant ShadeResources &sr
+#endif
+	, texture2d<half> sceneCopy, depth2d<float> depthCopy, constant ShadeWaterParams &wp, texture2d<float> waterCoarse) {
+	float4 texel = useRgss == 1 ? soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv)
+	                            : soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+	float4 color = texel * vertexColor;
+	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+	alpha = color.a;
+	half3 albedo = debug == 3 ? half3(0.45h) : shadeToLinear(half3(texel.rgb) * half3(vertexColor.rgb));
+	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, fragXY, shadowSky);
+#ifdef MCOPT_HDR
+	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+#endif
+	shadowOut = shadow;
+	half3 materialN = n;
+	float4 materialS = float4(0.0);
+	float materialAo = 1.0;
+#if defined(MCOPT_HDR) && defined(SHADE_PBR)
+	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !water;
+	if (pbr) {
+		if (abs(sl.user3.y) > 0.0) {
+			float4 nm = useRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+			float2 xy = nm.rg * 2.0 - 1.0;
+			if (all(abs(nm.rg - 128.0 / 255.0) < 0.001)) xy = float2(0.0);
+			if (sl.user3.y < 0.0) xy.y = -xy.y;
+			xy *= abs(sl.user3.y);
+			float3 nn = normalize(float3(xy, sqrt(max(1.0 - dot(xy, xy), 0.001))));
+			float det = pbrDu.x * pbrDv.y - pbrDu.y * pbrDv.x;
+			float3 T = (dpx * pbrDv.y - dpy * pbrDu.y) * sign(det);
+			float3 B = (dpy * pbrDu.x - dpx * pbrDv.x) * sign(det);
+			T -= float3(n) * dot(T, float3(n)); B -= float3(n) * dot(B, float3(n));
+			if (dot(T, T) > 1e-20 && dot(B, B) > 1e-20)
+				materialN = half3(normalize(normalize(T) * nn.x + normalize(B) * nn.y + float3(n) * nn.z));
+			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y), 1.0));
+		}
+		if (sl.user3.z > 0.0 || sl.user3.w > 0.0)
+			materialS = useRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+	}
+#else
+	const bool pbr = false;
+#endif
+	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb),
+		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
+		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
+#ifdef SHADE_DYNLIGHT
+		, dl, dlIrr, dlDir
+#endif
+#ifdef MCOPT_HDR
+		, sr
+#endif
+		, sceneCopy, depthCopy, wp, waterCoarse);
+}
+#endif
+
+fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
+	constant SoFog &fog [[buffer(30)]], texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]],
+	texture2d<float> lightmap [[texture(27)]], sampler lightSampler [[sampler(15)]],
+	constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
+	depth2d_array<float> shadowMap [[texture(16)]], sampler shadowCompare [[sampler(12)]],
+	texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]]
+#ifdef SHADE_DYNLIGHT
+	, constant ShadeDynLights &dl [[buffer(24)]], texture3d<half> dlVis [[texture(23)]], texture3d<half> dlIrr [[texture(24)]]
+	, texture3d<half> dlDir [[texture(25)]]
+#endif
+#ifdef SHADE_WATER
+	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], constant ShadeWaterParams &wp [[buffer(23)]]
+#ifdef SHADE_PRICE_OLD
+	, texture2d<half> waterWaves [[texture(20)]], texture2d<float> waterCoarse [[texture(31)]], texture2d<half> waterDetail [[texture(22)]]
+#else
+	, texture2d<half> waterWaves [[texture(20)]], texture2d<float> waterCoarse [[texture(21)]], texture2d<half> waterDetail [[texture(22)]]
+#endif
+#ifdef SHADE_WATER_RHIST
+	// (2026-11-06) the reflection's own history (water.metal SHADE_RH_PARAMS; mcwater.m): last frame's, and this frame's to write
+	, texture2d<half> rhPrev [[texture(29)]], texture2d<half, access::write> rhOut [[texture(30)]]
+#endif
+#endif
+#ifdef MCOPT_HDR
+	, constant ShadeResources &sr [[buffer(19)]]
+#endif
+#if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT)
+	, constant ShadeWaterHead &wph [[buffer(23)]]
+#endif
+	) {
+#if defined(SHADE_WATER) && defined(SHADE_WATER_RHIST)
+	// (2026-11-06) the reflection history's write is a side effect: the GPU must then run this function even for fragments the depth
+	// test will drop (the water of a lake behind a hill). Those behind the opaque scene (this frame's depth copy) leave at once,
+	// whole quads only (the water's SSR works across the quad); their output is dropped by the depth test anyway.
+	if (wp.state.x > 0.5 && shadeQuadMax(in.fragCoord.z - depthCopy.read(uint2(in.fragCoord.xy))) < 0.0) return float4(0.0);
+#endif
+	float2 uv = in.texCoord0;
+	float2 pixelSize = 1.0 / float2(t.TextureSize);
+	float2 du = dfdx(uv);
+	float2 pbrDu = du;
+	float2 dv = dfdy(uv);
+	float2 pbrDv = dv;
+	float3 p = in.shadePos;
+	half blockLight = in.shadeLight.x, skyLight = in.shadeLight.y;
+	half fade = SO_RICH ? half(in.chunkVisibility) : half(1.0); // the chunk's fade-in (1: faded in)
+	float4 vertexColor = SO_HALF ? float4(in.vertexColorH) : in.vertexColor;
+	// (1.2.7 candidate 7) a waving leaf's or vine's sway amplitude, carried above 1 in the colour's alpha by own_vs: back to 1 here
+	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
+	float swayA = 0.0;
+	if (vertexColor.a > 1.0005) {
+		swayA = (vertexColor.a - 1.0) * 0.5;
+		vertexColor.a = 1.0;
+	}
+	float3 dpx = dfdx(p), dpy = dfdy(p);
+	float3 nf = cross(dpx, dpy); // before any discard: the whole 2x2 quad takes part
+#ifdef SHADE_WATER
+	float waterFootprint = max(length(dpx), length(dpy));
+#endif
+	// TAA render scale (cameraBlock.w, 1 at native): gradients as at native resolution, i.e. mip bias log2(scale), so textures
+	// keep their native sharpness; the jitter and the temporal resolve take care of the extra texture aliasing
+	float mipScale = sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0;
+	du *= mipScale;
+	dv *= mipScale;
+#ifdef SHADE_WATER
+	// (2.0.1 opt) skip block atlas sampling for ALL full-water quads (including underwater!), not just LEAN_ABOVE
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, wp))));
+	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
+	bool skipTex = waterFull;
+#else
+	const bool skipTex = false;
+#endif
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+	// (2.0.1 opt) Defer atlas sampling + albedo + PBR + non-water PCSS into noinline shadeOwnOther so the hot water
+	// fragment shader stays lean and free of RGSS / PCSS / labPBR register bloat!
+	float4 texel = float4(1.0);
+	float4 color = vertexColor;
+#else
+	float4 texel = float4(1.0);
+	if (!skipTex) {
+		if (g.UseRgss == 1) {
+			texel = soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv);
+		} else {
+			texel = soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+		}
+	}
+	float4 color = texel * vertexColor;
+#ifdef SHADE_OWN_NONCE
+	if (in.fragCoord.x < -float(SHADE_OWN_NONCE)) discard_fragment(); // (dev: -Dmcopt.shade.terrain.nonce, a cold Metal cache)
+#endif
+	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+#endif
+	float2 envFog = float2(fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd), renderFog = float2(fog.FogRenderDistanceStart, fog.FogRenderDistanceEnd);
+	float4 fogColor = float4(fog.FogColor);
+	// (FT2.8, audit idx 60) vanilla's fog amount where it is used (the Nether/End's unlit path, then after the shading): not live
+	// through the water's SSR march
+#define SHADE_FOG_VALUE (max(shadeVanillaFog(p, envFog, renderFog), 1.0 - float(fade)))
+	// The face normal from the position's screen derivatives: a 2x2 pixel quad always shades one triangle, so this is that
+	// triangle's plane (flat, exact). Its sign is arbitrary: turned toward the camera, which also lights both sides of
+	// two-sided cutouts. Axis-aligned faces (nearly all of them) are snapped to their axis.
+	nf *= rsqrt(max(dot(nf, nf), 1e-30));
+	if (dot(nf, p) > 0.0) nf = -nf;
+	half3 n = half3(nf);
+	half3 a = abs(n);
+	half amax = max(max(a.x, a.y), a.z);
+	bool thin = amax < 0.9h; // crossed plants and other slanted cutouts
+	if (!thin) n = half3(a.x == amax ? sign(n.x) : 0.0h, a.x != amax && a.y == amax ? sign(n.y) : 0.0h, a.x != amax && a.y != amax ? sign(n.z) : 0.0h);
+	// outside the overworld: vanilla's lightmapped colour, unless the dims module (M3, shade_dims.metal) lights it below
+#ifdef SHADE_LEAN_OW
+	const bool dims = false;
+#elif defined(SHADE_LEAN_NETHER)
+	const bool dims = true; // M3.3: the Nether's lean variant (ShadeLean): no sun, shadow map, clouds or overworld fog code
+#else
+	bool dims = sf.flags.x != SHADE_DIM_OVERWORLD;
+#endif
+	if (dims && !shadeDimsLit(sf)) {
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+		if (!skipTex) {
+			texel = g.UseRgss == 1 ? soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv)
+			                       : soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+			color = texel * vertexColor;
+			if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+		}
+#endif
+		// vanilla's lightmap (own's vertices leave it out under shading: sampled here from the interpolated light) and its
+		// directional face shade (ShadeFaceShadeMixin flattened it in the vertices)
+		float2 lightUv = clamp(float2(in.shadeLight) * (240.0 / 256.0) + 0.5 / 16.0, float2(0.5 / 16.0), float2(15.5 / 16.0));
+		color.rgb *= lightmap.sample(lightSampler, lightUv, level(0.0)).rgb * float(shadeVanillaFace(n, sf.flags.x));
+#ifdef SHADE_DYNLIGHT
+		{
+			// vanilla's colour carries its lightmap (block light curve b / (4 - 3b), the dimension's ambient floor): a carried
+			// light raises it toward the level reaching it (display-referred: sqrt of the response, warm like the lightmap)
+			float3 dyn = shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), thin, half(0.0));
+			if (dyn.x + dyn.y + dyn.z > 1e-4) {
+				float b = float(blockLight), have = max(b / (4.0 - 3.0 * b), 0.12);
+				float3 want = sqrt(dyn) * float3(1.0, 0.86, 0.72);
+				color.rgb *= min(max(want / have, 1.0), 12.0);
+			}
+		}
+#endif
+		float fogValue = SHADE_FOG_VALUE;
+		return float4(shadeVanillaOut(mix(color.rgb, fogColor.rgb, float3(fogValue * fogColor.a)), sl), color.a);
+	}
+	if (shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(color.rgb, sl), color.a);
+	float ex = shadeExposure(sf, sg);
+	int debug = sf.flags.w;
+	bool foliage = SO_CUTOUT_PASS && !thin; // the cutout pass (not translucent): leaves, vines and the like
+#ifndef SHADE_WATER
+	bool waterFull = false;
+#endif
+#ifdef SHADE_LEAN_OW
+	const bool endLit = false, netherLit = false;
+#elif defined(SHADE_LEAN_NETHER)
+	const bool endLit = false, netherLit = true;
+#else
+	bool endLit = sf.flags.x == SHADE_DIM_END, netherLit = sf.flags.x == SHADE_DIM_NETHER;
+#endif
+	half shadowSky = endLit ? half(1.0) : skyLight;
+	float alpha = color.a;
+#ifdef SHADE_OWN_TRANSLUCENT
+	half3 tint = half3(vertexColor.rgb);
+	bool water = n.y > 0.5h && max3(tint.r, tint.g, tint.b) - min3(tint.r, tint.g, tint.b) > 0.08h && !SHADE_CAMERA_UNDERWATER(sf)
+		&& !shadeDev(sf, SHADE_DEV_NO_WATER);
+#ifdef SHADE_WATER
+	if (waterSprite == 0) water = false;
+#endif
+#else
+	bool water = false;
+#endif
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+	half shadow = half(1.0);
+	if (waterFull) {
+#ifndef SHADE_PRICE_NOWSHADOW
+		shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+#ifdef SHADE_WOFF_WSHADOW
+			: shadeShadow(shadowMap, shadowCompare, sf, p, n, false);
+#elif defined(SHADE_WFAR_SHADOW)
+			: (n.y > 0.5h && sl.waterShadow.x > 0.0 ? (SHADE_FAR_NOSHADOW ? shadeWaterShadowFar(shadowMap, shadowCompare, sf, p, n)
+				: shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x * (1.0 - shadeWaterFarT(wp, length(p))), in.fragCoord.xy, sl.waterShadow.z))
+			                                        : shadeShadow(shadowMap, shadowCompare, sf, p, n, false));
+#else
+			: (n.y > 0.5h && sl.waterShadow.x > 0.0 ? shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x, in.fragCoord.xy, sl.waterShadow.z)
+			                                        : shadeShadow(shadowMap, shadowCompare, sf, p, n, false));
+#endif
+#endif
+#ifdef MCOPT_HDR
+		if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+#endif
+	}
+#else
+	half3 albedo = shadeToLinear(half3(texel.rgb) * half3(vertexColor.rgb));
+	if (debug == 3) albedo = half3(0.45h);
+#ifdef SHADE_PRICE_NOWSHADOW
+	half shadow = (skyLight <= 0.3h && !endLit) || netherLit || waterFull ? half(1.0)
+#else
+	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+#endif
+		// M3.4 (mcopt.shade.waterShadowSoft, ShadeLook.waterShadow.x, read every frame): up-facing water gets a soft-edged shadow
+#ifdef SHADE_WOFF_WSHADOW
+		: waterFull ? shadeShadow(shadowMap, shadowCompare, sf, p, n, false) // (1.2.9: Water shadow blur 0, the soft one compiled out)
+#elif defined(SHADE_WFAR_SHADOW)
+		// (1.2.9 far water) the far draw: one tap; the near draw's soft radius fades to 0 toward D
+		: waterFull ? (n.y > 0.5h && sl.waterShadow.x > 0.0 ? (SHADE_FAR_NOSHADOW ? shadeWaterShadowFar(shadowMap, shadowCompare, sf, p, n)
+			: shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x * (1.0 - shadeWaterFarT(wp, length(p))), in.fragCoord.xy, sl.waterShadow.z))
+		                                                    : shadeShadow(shadowMap, shadowCompare, sf, p, n, false))
+#else
+		: waterFull ? (n.y > 0.5h && sl.waterShadow.x > 0.0 ? shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x, in.fragCoord.xy, sl.waterShadow.z)
+		                                                    : shadeShadow(shadowMap, shadowCompare, sf, p, n, false))
+#endif
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky);
+#ifdef MCOPT_HDR
+	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
+	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
+	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+#endif
+	// labPBR: derivatives are captured before discard; shadows continue to use the geometric normal.
+	half3 materialN = n;
+	float4 materialS = float4(0.0);
+	float materialAo = 1.0;
+#if defined(MCOPT_HDR) && defined(SHADE_PBR)
+	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !waterFull && !water;
+	if (pbr) {
+		if (abs(sl.user3.y) > 0.0) {
+			float4 nm = g.UseRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
+			float2 xy = nm.rg * 2.0 - 1.0;
+			// Make the canonical flat 128,128 exactly neutral.
+			if (all(abs(nm.rg - 128.0/255.0) < 0.001)) xy = float2(0.0);
+			if (sl.user3.y < 0.0) xy.y = -xy.y;
+			xy *= abs(sl.user3.y);
+			float3 nn = normalize(float3(xy, sqrt(max(1.0-dot(xy,xy), 0.001))));
+			float det = pbrDu.x*pbrDv.y - pbrDu.y*pbrDv.x;
+			float3 T = (dpx*pbrDv.y - dpy*pbrDu.y) * sign(det);
+			float3 B = (dpy*pbrDu.x - dpx*pbrDv.x) * sign(det);
+			T -= float3(n)*dot(T,float3(n)); B -= float3(n)*dot(B,float3(n));
+			if (dot(T,T)>1e-20 && dot(B,B)>1e-20)
+				materialN = half3(normalize(normalize(T)*nn.x + normalize(B)*nn.y + float3(n)*nn.z));
+			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y),1.0));
+		}
+		if (sl.user3.z > 0.0 || sl.user3.w > 0.0)
+			materialS = g.UseRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
+	}
+#endif
+#endif
+	float3 radiance;
+#ifdef SHADE_WATER
+	if (waterFull) {
+		half3 up = half3(0.0h, 1.0h, 0.0h);
+		ShadeWaterIn wi;
+		wi.p = p;
+		wi.nFace = float3(n);
+		wi.footprint = waterFootprint;
+		// (2.0.1 opt) only compute shadeWaterFlowDir on flowing top faces (saves 2x2 determinant + length + div on every still water pixel)
+		wi.flowDir = waterSprite == 2 && n.y > 0.5h ? shadeWaterFlowDir(dpx, dpy, pbrDu, pbrDv) : float2(0.0);
+		wi.pixel = in.fragCoord.xy;
+		wi.depth = in.fragCoord.z;
+		wi.tint = tint;
+		wi.sky = skyLight;
+		wi.shadow = shadow;
+		{
+			float b = float(blockLight), s = saturate(float(skyLight) * 2.0), c = 1.0 - s * s;
+			wi.cave = half4(half(smoothstep(0.3, 0.8, b) * sl.waterShadow.w), half(c * sl.eye.z), half(saturate(c * sl.eye.y)), half(sl.bloom.w));
+		}
+		wi.dxz = float4(dpx.xz, dpy.xz);
+		wi.detail = float4(0.0);
+#ifdef SHADE_WATER_DETAIL
+#ifndef SHADE_PRICE_NODETAIL
+		if (!SHADE_FAR_NODETAIL && !SHADE_WDEV_IS(sf, SHADE_WDEV_NO_DETAIL) && (n.y > 0.5h || (n.y < -0.5h && SHADE_CAMERA_UNDERWATER(sf))) && wp.state.w > 0.5) wi.detail = shadeWaterDetailIn(wi, sf, waterDetail);
+#endif
+#endif
+#ifdef SHADE_WATER_SWELL
+		wi.swell = float4(0.0);
+		float swellOpen = 0.0;
+		if (n.y > 0.5h && waterSprite == 1 && wp.swell.x > 0.0 && !SHADE_CAMERA_UNDERWATER(sf)) {
+#ifdef MCOPT_HDR
+			swellOpen = shadeWaterOpen(p, sf, wp, sr.waterOpen);
+#else
+			swellOpen = 1.0;
+#endif
+			float amp = wp.swell.x * (1.0 + 0.8 * wp.state.z) * (1.0 + 0.6 * sf.weather.y) * swellOpen;
+#ifndef SHADE_PRICE_NOSWELL
+			if (amp > 0.0) {
+#if defined(MCOPT_HDR) && defined(SHADE_WATER_SWELL_BAKED)
+				// (2.0.1 opt) baked swell only: strips dead SHADE_COLD shadeWaterSwell call from waterFull
+				if (wp.far.w > 0.5) wi.swell = shadeWaterSwellSample(shadeWaterXZ(p.xz, sf), wi.dxz, amp, sr.waterSwell);
+#elif defined(MCOPT_HDR)
+				wi.swell = wp.far.w > 0.5 ? shadeWaterSwellSample(shadeWaterXZ(p.xz, sf), wi.dxz, amp, sr.waterSwell)
+				                          : shadeWaterSwell(shadeWaterXZ(p.xz, sf), shadeWaterTime(sf), wi.dxz, amp);
+#else
+				wi.swell = shadeWaterSwell(shadeWaterXZ(p.xz, sf), shadeWaterTime(sf), wi.dxz, amp);
+#endif
+			}
+#endif
+		}
+#endif
+#if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
+		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) wi.nFace = shadeWaterFallNormal(wi, sf, waterWaves);
+#endif
+		// (2.0.1 opt) shadeWaterBelow never reads wi.lit or dlSpec: skip shadeLit2 + dynlights when looking up from underwater!
+		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
+		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl);
+#ifdef SHADE_COLOR_LIGHT
+		if (!underBelow) wi.lit += sf.ambientBlock.xyz * float3(in.shadeColor);
+#endif
+#ifdef SHADE_DYNLIGHT
+		float3 dlSpec = float3(0.0);
+		if (!underBelow && dl.info.x > 0u) {
+			if (n.y > 0.5h) { // the surface seen from above: torchlight on the water body and its glint on the ripples
+				uint2 dlm = shadeDlMask(dl, p);
+				if ((dlm.x | dlm.y) != 0u) {
+					float3 V = -normalize(p - shadeEye(sf.invViewProj)); // toward the eye (view bobbing moves it)
+					float3 dlN = normalize(float3(0.0, 1.0, 0.0) + float3(wi.detail.x, 0.0, wi.detail.y) * 0.35);
+					wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsSpec(dl, dlVis, p, dlN, blockLight, V, 160.0, dlSpec);
+					float fm = 1.0 - saturate(dot(dlN, V));
+					float fm2 = fm * fm;
+					float fres = 0.02 + 0.98 * fm2 * fm2 * fm;
+					dlSpec *= sf.ambientBlock.xyz * (0.25 + 3.0 * fres);
+				}
+			} else {
+				wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
+			}
+		}
+#endif
+		wi.exposure = ex;
+#ifdef MCOPT_HDR
+#ifdef SHADE_SSR_PREV
+		// last frame's finished HDR world (ShadeLook.ssr.x: it was written): SSR colour, rendered sky in the reflections
+		wi.prevExposure = sl.ssr.x > 0.5 ? sg.exposure.z : 0.0;
+		wi.look = &sl;
+#else
+		wi.prevExposure = 0.0;
+		wi.look = nullptr;
+#endif
+		wi.res = &sr;
+		wi.fog = SHADE_CAMERA_UNDERWATER(sf) ? shadeLdrToHdr(sf.fogColor.rgb, sl) / max(ex, 1e-6) : float3(0.0); // only read from below
+		texture2d<half> prevScene = sr.prevScene;
+#else
+		wi.prevExposure = 0.0;
+		wi.look = nullptr;
+		wi.res = nullptr;
+		wi.fog = SHADE_CAMERA_UNDERWATER(sf) ? shadeWaterDisplayRadiance(half3(sf.fogColor.rgb), ex) : float3(0.0);
+		texture2d<half> prevScene = sceneCopy;
+#endif
+		radiance = shadeWaterSurface(wi, sf, wp, skyLut, skyLutSmplr, sceneCopy, depthCopy, prevScene, waterWaves, waterCoarse SHADE_RH_ARGS);
+#if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
+		// (FT2.11) and its white water over the result, lit like the shore's foam (wi.lit is live to the water's end anyway)
+		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) radiance = mix(radiance, wi.lit * 0.55, shadeWaterFallFoam(p, float3(n), waterFootprint, sl.bloom.w, sf));
+#endif
+#ifdef SHADE_DYNLIGHT
+		radiance += dlSpec;
+#endif
+		alpha = 1.0; // the water composited what is behind it from the scene copy
+		if (debug == 7) radiance = float3(saturate(wi.footprint * 4.0), float(waterSprite == 2), saturate(length(p) / 128.0)) / max(ex, 1e-3);
+#ifdef SHADE_WATER_SWELL
+		// (2026-11-02, mcopt.shade.debug=9) the swell: r its open-water share, g its resolved slope (0.1 = 1), b the faded trains' roughness
+		if (debug == 9) radiance = float3(swellOpen, saturate(length(wi.swell.xy) * 10.0), saturate(sqrt(wi.swell.w) * 20.0)) / max(ex, 1e-3);
+#endif
+	} else
+#endif
+#if defined(SHADE_OWN_TRANSLUCENT) && (defined(SHADE_PRICE_NONW) || defined(SHADE_PRICE_NOM1))
+	// (1.2.9 pricing, -Dmcopt.shade.leanDev=SHADE_PRICE_NONW / _NOM1: what the translucent stage's code for glass and ice (NONW) or
+	// M1's water stand-in (NOM1) costs the water's pixels; the image of those blocks is wrong in that variant)
+	if (true) {
+		radiance = float3(albedo) * 0.5;
+#ifndef SHADE_PRICE_NOM1
+		if (water) radiance = shadeWater(float3(1.0), tint, shadeLumaH(half3(texel.rgb)), alpha, p, skyLight, shadow, skyLut, skyLutSmplr, sf).rgb;
+#endif
+#ifndef SHADE_PRICE_NONW
+		if (!water) radiance = shadeLit2(albedo, materialN, skyLight, blockLight, shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+#endif
+	} else
+#endif
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
+	{
+	radiance = shadeOwnOtherFull(alpha, shadow, water, p, n, vertexColor, skyLight, blockLight, shadowSky, thin, foliage, dims, endLit, netherLit,
+		dpx, dpy, uv, pixelSize, du, dv, pbrDu, pbrDv, g.UseRgss, debug, ex, in.fragCoord.xy,
+#ifdef SHADE_COLOR_LIGHT
+		in.shadeColor,
+#else
+		half3(0.0h),
+#endif
+		atlas, atlasSampler, shadowMap, shadowCompare, sf, sl, sg, skyLut, skyLutSmplr
+#ifdef SHADE_DYNLIGHT
+		, dl, dlIrr, dlDir
+#endif
+#ifdef MCOPT_HDR
+		, sr
+#endif
+		, sceneCopy, depthCopy, wp, waterCoarse);
+	}
+#else
+	{
+	radiance = shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo,
+#if defined(MCOPT_HDR) && defined(SHADE_PBR)
+		pbr,
+#else
+		false,
+#endif
+		texel, albedo,
+#ifdef SHADE_OWN_TRANSLUCENT
+		tint,
+#else
+		half3(0.0h),
+#endif
+		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
+#ifdef SHADE_COLOR_LIGHT
+		in.shadeColor,
+#else
+		half3(0.0h),
+#endif
+		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
+#ifdef SHADE_DYNLIGHT
+		, dl, dlIrr, dlDir
+#endif
+#ifdef MCOPT_HDR
+		, sr
+#endif
+#if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT)
+		, wph
+#endif
+#ifdef SHADE_WATER
+		, sceneCopy, depthCopy, wp, waterCoarse
+#endif
+		);
+	}
+#endif
+	float fogValue = (SO_LEAN && sf.fogColor.a <= 0.0 && sl.fogMisc.z <= 0.0) ? 0.0 : SHADE_FOG_VALUE;
+#undef SHADE_FOG_VALUE
+#ifdef SHADE_PRICE_NOWFOG
+	if (!dims && !waterFull) {
+#else
+	if (!dims && !(waterFull && SHADE_WDEV_IS(sf, SHADE_WDEV_NO_FOG))) { // Nether/End: the final pass fogs
+#endif
+#ifdef MCOPT_HDR
+		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, &sr, SO_LEAN);
+#else
+		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, nullptr, SO_LEAN);
+#endif
+	}
+	float3 rgb = shadeFinish2(radiance, fogValue, sf, sl, ex);
+	if (debug == 2) rgb = shadeVanillaOut(float3(n) * 0.5 + 0.5, sl);
+	if (debug == 1) {
+		float d = length(p);
+		float3 tint1 = sf.flags.z == 0 ? float3(1.0, 0.3, 0.3) : d < sf.cascadeSplits.x ? float3(0.4, 1.0, 0.4) : d < sf.cascadeSplits.y ? float3(0.4, 0.6, 1.0) : float3(1.0);
+		rgb = shadeVanillaOut(tint1 * (0.25 + 0.75 * float(shadow)), sl);
+	}
+	return float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha);
+}

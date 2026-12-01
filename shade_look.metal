@@ -1,0 +1,213 @@
+// Copyright 2026 mcopt-shade contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the
+// License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0. Unless required by applicable
+// law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES
+// OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and
+// limitations under the License.
+//
+// M2: the art layer and the GPU-written state every shaded pipeline (and every pipeline drawn into the HDR world target)
+// can read, plus the display transform ("Shade Filmic") and its inverse. Self-contained (only metal_stdlib): it is
+// prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
+// display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
+//
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1024 B)
+//   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
+//
+// HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
+// radiance (scene radiance x ShadeGpu.exposure.x). The final pass (shade_post.metal) applies bloom, Purkinje, vignette and
+// shadeDisplay(), writing sRGB into the game's RGBA8 main target before the hand and the GUI.
+#ifndef MCOPT_SHADE_LOOK
+#define MCOPT_SHADE_LOOK
+#include <metal_stdlib>
+using namespace metal;
+
+struct ShadeLook {
+	float4x4 viewProjNoJitter;     //   0  this frame's view-projection without TAA jitter (camera-relative world -> clip)
+	float4x4 prevViewProjNoJitter; //  64  last frame's, re-based on this frame's camera (camera-relative world now -> last clip)
+	float4x4 celestial;            // 128  rows: world dir -> star space (sun-fixed frame of the tilted sky; stars, Milky Way)
+	float4x4 cloudShadowVP;        // 192  M3 clouds: camera-relative world -> cloud shadow map uv (xy), along the light onto the layer (shade_clouds.metal)
+	float4 sunGeom;    // 256  x sun path tilt (rad), y sun disc angular radius (rad), z moon disc radius (rad), w sun elevation (rad)
+	float4 sunArt;     // 272  rgb art-graded direct light (= ShadeFrame.sunColor after the art layer), w sun/moon crossfade 0..1
+	float4 ambientArt; // 288  rgb ambient tint applied to the sky light, w ground-bounce strength
+	float4 bounce;     // 304  rgb ground albedo for bounce light, w cave minimum light
+	float4 grade0;     // 320  x EV bias, y saturation, z vibrance, w (1.1) the water's clarity (its absorption divided by it; was the unused scene contrast)
+	float4 grade1;     // 336  rgb white-balance gain, w Purkinje strength
+	float4 grade2;     // 352  rgb lift (display), w black floor phi
+	float4 grade3;     // 368  rgb gain (display), w inset s_in
+	float4 tonemap;    // 384  Lottes curve f(x) = x^a / (x^(a d) b + beta): x a, y d, z b, w beta (b, beta solved on the CPU)
+	float4 output;     // 400  x peak P (1 = SDR), y paper white, z dither amplitude (LSB), w largest display value the inverse maps (LDR->HDR)
+	float4 bloom;      // 416  x mix m, y octave spectrum exponent, z fog-glow k, w (FT2.11) moving water's look for the water module (mcopt.shade.water.falls; was the unused lens dirt)
+	float4 fogR;       // 432  rgb haze extinction sigma (1/block, at the base height), w scale height (blocks)
+	float4 fogM;       // 448  x mist sigma (1/block), y mist scale height, z mist base y (absolute), w mist albedo
+	float4 fogMisc;    // 464  x haze base y (absolute), y border fog start fraction, z border fog radius (blocks, 0 = off), w evening glow (strength x its bell around the sun's elevation, made by ShadeLook)
+	float4 vl;         // 480  (1.1) the water colour the player chose (ShadeSettings): rgb linear, as a biome water colour, w its weight (0 = the biome's own); was reserved for the volumetric light module, read by no shader
+	float4 wet;        // 496  (M3 weather) x wetness, y puddles, z snow cover, w rain intensity (smoothed), all 0..1
+	float4 wind;       // 512  (M3 weather) xy wind direction (unit, world xz), z rain slant (blocks per block of fall), w snowfall at the camera 0..1
+	float4 clouds0;    // 528  M3 clouds: x cumulus base y, y top y (relative to the camera), z cloud shadow strength (0 off), w 1 = volumetric clouds on (vanilla's off)
+	float4 clouds1;    // 544  M3 clouds: x 1 = the reflection dome holds clouds, y cirrus altitude (relative), zw reserved
+	float4 waterShadow; // 560  M3.4 x the water surface's soft shadow radius (blocks, mcopt.shade.waterShadowSoft; 0 = M3.3's), y FT2 1 = Distant Horizons composites straight into the HDR target (ShadeDh.directFrame), z (FT2.8) the soft shadow's contact
+	                    //       growth (blocks of radius per block of caster height; 0 = M3.4's fixed disc), w (FT2.10) the torch light's
+	                    //       caustics on the bottom of water (mcopt.shade.water.torchCaustics; 0 = FT2.9's water)
+	float4 water;      // 576  (M3.3 wet ground, mcopt.shade.wetAll; was reserved for the water module, unused by it) x 1 = wet-all look, y soaked film roughness, z vegetation's extra roughness, w film reflections' gate (weather_surface.metal)
+	float4 waterAbs;   // 592  (M3.3 wet ground, look development) x extra darkening exponent of the film, y vegetation's film share, z texel height proxy strength, w rim band width
+	float4 tintRect;   // 608  (M3 weather) the coloured-shadow casters in the near cascade's light clip space: xy min, zw max (none: min > max); written after the shadow pass (ShadeBindings.setShadowTint)
+	float4 eye;        // 624  x (FT2.10) the cave air's glow: share of the minimum cave light (ShadeFrame.ambientBlock.w) it scatters, neutral
+	                   //      grey (mcopt.shade.caveFog; 0 = toward black), y (FT2.10) the share of its surroundings in the reflections of water the
+	                   //      sky doesn't light (mcopt.shade.water.caveSky), z (FT2.10) how far the reflections of
+	                   //      water the sky doesn't light follow its ripples (mcopt.shade.water.caveRipples), w smoothed sky light at the eye 0..1
+	float4 skyGoldH;   // 640  rgb golden-hour gain of the sky toward the horizon (sky LUT pass: sky, reflections, fog behind), w 0
+	float4 skyGoldZ;   // 656  rgb the same toward the zenith (rose at sunset), w M3 evening rose hue weight (sky LUT)
+	float4 night;      // 672  x star brightness, y Milky Way, z aurora (unused), w moon phase angle (rad, 0 = full)
+	float4 ssr;        // 688  x 1 = ShadeResources.prevScene holds a finished frame (0: just allocated, undefined), y 1 = ShadeResources.prevDepth is its depth (TAAU), z 1 = ShadeResources.weatherNoise is baked (M3 weather), w 1 = ShadeResources.shadowTint holds casters this frame (M3 weather, written after the shadow pass; M3.3: 2 = only their rectangle, top-left at texel 0)
+	float4 clock2;     // 704  (FT2.8, audit idx 78) x the sky's slow clock (s): real time like the water's, wrapped every 65536 s (the
+	                   //      water's 4096-s wrap made the aurora and the End sky jump once every 68 min: their speeds aren't whole
+	                   //      noise tiles per 4096 s), y (FT2.9) the sky light the air around the camera gets (shadeAirSky), z (FT2.9) 1 =
+	                   //      mcopt.shade.caveAir (y follows the eye, no hard steps in the haze near the camera), w (FT2.10) the sunlight the air
+	                   //      around the camera gets (shadeAirSun; 1 with mcopt.shade.caveAir.sun=false)
+	float4 renderScale;// 720  TAAU dynamic resolution: x render scale (live / output), y texture mip bias (log2), zw live render size (px)
+	float4 exposureCfg;// 736  x EV below the reference, y EV above it (bounds), z adapt-up tau (s), w adapt-down tau (s)
+	float4 dimTint;    // 752  reserved
+	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
+	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z day index, w +1 morning / -1 evening
+	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
+	float4 gradeIn[3];    // 816  rows of the scene grade + inset matrix (white balance, saturation, inset): c' = (dot(row_i, c))
+	float4 gradeOut[3];   // 864  rows of the outset matrix (applied after the curve)
+	float4 gradeInInv[3]; // 912  inverse of gradeIn
+	float4 gradeOutInv[3];// 960  inverse of gradeOut
+	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
+	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)
+	float4 user0;         // 1024 x soft shadows' sun radius (rad), y vignette strength (0.12), z leaves' / plants' light through them, w glowing blocks
+	float4 user1;         // 1040 x Distant Horizons' far water reflection strength, y its screen-space part on (1) / off (0), z foam, w refraction
+	float4 user2;         // 1056 x the sun's glint on water, y beacon radiance multiplier, z (cand. 6) Distant Horizons' sea swell, w its mirrored share
+	float4 user3;         // 1072 x Natural lighting daylight strength 0..2 (0 = Current, 1 = original Natural), y signed normal strength (negative flips Y), z specular, w emission (0 without PBR)
+	float4 user4;         // 1088 (1.2.9) x 1 = the haze and mist over the sky too, up to the border fog's radius (mcopt.shade.skyHaze; shade_post.metal shadeHazeSkyEnd), y > 0 = Minecraft's own sun texture instead of the sky's disc, at this HDR gain (issue #67, mcopt.shade.sun=false, mcopt.shade.sunTexGain; celestial.fs.metal), z the border fog's clouds behind terrain: 0 late ramp, 1 from the fog's start, 2 late only toward a low sun (mcopt.shade.clouds.fogBlend), w the mist's sunlit part's multiple-scattering gain (mcopt.shade.mistSun, 1 = before; shadeHazeInscatterFrom)
+	// (1.2.9 look pass, Look2.java; 0 / 1 with mcopt.shade.look2=false)
+	float4 look2a;        // 1104 x the foliage sheen against the sun (shade_m2.metal shadeLit2: x sun colour x shadow x sky gate on plants, half on leaves), y the side faces' extra darkening, z the sheen's share of the plant's hue, w (candidate 4) the distance (blocks) past which the sheen and the side darkening are gone, faded from half of it (0 = everywhere)
+	float4 look2b;        // 1120 rgb the sky's gain (sky_lut.metal: the sky, its reflections and the fog into it), w (candidate 8) the soft shadows' smallest penumbra radius in blocks (mcopt.shade.shadowMinBlur; shade_m2.metal shadeShadow2)
+	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
+	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
+	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
+	float4 pbrSsr;        // 1136
+	float4 dh;            // 1152 (DH look) Distant Horizons' LODs: x colour vibrance (1 = none), y the share of the aerial haze toward the sky taken back (0 = none), z blocks where that tapers to nothing, w reserved
+	float4 dh2;           // 1168 (DH weather / water) x reserved, y the near water's ripples on the LODs' sea (mcopt.shade.dh.waterRipples), zw reserved
+};
+
+// ShadeLook.tier.y feature bits
+#define SHADE_FEATURE_HDR 1        // the world draws into the HDR target (shaders output pre-exposed linear radiance)
+#define SHADE_FEATURE_BLOOM 2
+#define SHADE_FEATURE_AUTO_EXPOSURE 4
+#define SHADE_FEATURE_PCSS 8
+#define SHADE_FEATURE_STARS 16     // procedural stars, Milky Way and moon (vanilla's stars and moon are dropped)
+#define SHADE_FEATURE_HAZE 32      // height haze and mist, border fog
+#define SHADE_FEATURE_LIGHT_V2 64  // lighting model v2
+#define SHADE_FEATURE_CLOUDS 4096  // M3 volumetric clouds (mcopt.shade.clouds): ShadeLook.clouds0.w says whether they draw this frame
+
+struct ShadeGpu {
+	float4 sh[9];          //   0  reserved (M2b: irradiance SH)
+	float4 sunAtCamera;    // 144  reserved
+	float4 moonAtCamera;   // 160  reserved
+	float4 exposure;       // 176  x exposure applied this frame (pre-exposure), y metered target, z last frame's, w log2 of x
+	float4 scene;          // 192  x mean log2 scene luminance (metered), y canopy factor (reserved), z sun visibility (reserved), w frames
+	uint histogram[64];    // 208  log-luminance histogram being accumulated this frame (cleared by the reduce)
+	uint xdrHot;           // 464  M3.3 (dims, XDR skip): bloom's first downsample sets it when a pixel nears the XDR knee; the CPU reads and clears it
+};                         // 468 bytes (the buffer is 512)
+
+// buffer(19): an argument buffer (tier 2: each entry is the texture's MTLResourceID) with the textures shade keeps for the
+// whole session or the frame (mcshade.m, mc_shade_resource). Entries nobody filled hold a 1x1 dummy. Add new entries at the
+// end (ShadeResources.java keeps the indices).
+struct ShadeResources {
+	texture2d<half> milkyWay;    // 0  RGBA16F equirectangular in galactic longitude/latitude (baked once)
+	texture2d<half> prevScene;   // 1  last frame's HDR world (pre-exposed with ShadeGpu.exposure.z), before the tonemap: SSR source
+	texture2d<half> scene;       // 2  this frame's HDR world target (read it only outside the world passes: it is their attachment)
+	texture2d<half> bloom;       // 3  bloom accumulation from level 1 down (quarter size), after the post chain of the previous frame
+	texture2d<half> weatherNoise;// 4  (M3 weather) RG16F 1024^2 tile of 256 blocks: r puddle field, g snow drift (baked once; weather_surface.metal)
+	texture2d<half> prevDepth;   // 5  (TAAU) linear view depth of prevScene (R16F, blocks along last frame's view axis, ~65000 = sky); valid when ssr.y == 1
+	texture2d<half> shadowTint;  // 6  (M3 weather) coloured shadows: near cascade tint map (RGBA16F, rgb transmittance, a reversed-Z light depth of the nearest translucent caster)
+	texture2d<float> pbrNormal;
+	texture2d<float> pbrSpecular;
+	texture2d<half> waterOpen;   // 9  (2026-11-02, water round 1) RGBA8 128^2 toroidal open-water map, 2 blocks per texel (water.metal shadeWaterOpen; ShadeWater.openMap)
+	texture2d<half> reflPano;    // 10 (1.2.7 candidate 8) RGBA16F 2048x512: what the view has shown, by direction from the eye (water.metal SHADE_WATER_PANO; ShadeWaterPano)
+	texture2d<half> aurora;      // 11 (M3.3 dims) RGBA16F the aurora for this frame's view at a fraction of the output size (aurora.metal; read when ShadeLook bit SHADE_DIMS_AURORA_TEX)
+	texture2d<half> cloudShadow; // 12 M3 clouds: R16F cumulus transmittance toward the light (ShadeLook.cloudShadowVP), 256^2
+	texture2d<half> cloudDome;   // 13 M3 clouds: RGBA16F (scattered light before exposure, transmittance) by direction, upper hemisphere
+	texture2d<half> cloudScreen; // 14 M3 clouds: RGBA16F the same for this frame's view (no TAA jitter), reconstructed history
+	texture2d<half> waterSwell;  // 15 (2.0.1 opt) RGBA16F 256^2 mipmapped baked sea swell (xy unit slope, z height, w |slope|^2 for Toksvig variance)
+};
+
+// (FT2.9, mcopt.shade.caveAir) the share of the sky's light that reaches the air around the camera: from the sky light at the eye
+// smoothed over ~1.5 s (ShadeLook.clock2.y; Photon's eye_skylight). Inside a cave the air is not lit by the sky: the haze's sky
+// glow (and the aerial blend toward the sky behind) lit the cave walls a few blocks away in a blue fog under the cave-adapted
+// exposure, starting at hard steps 2 and ~5 blocks from the eye (Gael, 2026-10-10: "una esfera rodeando el cuerpo... como si el
+// mundo se dividiera por capas"). 1 with the option off (FT2.8.1).
+static inline float shadeAirSky(constant ShadeLook &L) { return L.clock2.z > 0.5 ? L.clock2.y : 1.0; }
+static inline bool shadeAirSmooth(constant ShadeLook &L) { return L.clock2.z > 0.5; }
+// (FT2.10, mcopt.shade.caveAir.sun) the same for the sun's light: none in a cave, where the haze and the mist (densest below their
+// bases, i.e. in every cave) still glowed in the low sun's colour and its forward lobe (Gael 2026-10-10: red fog in a cave at sunset,
+// a yellow "bloom" looking west underground). Photon fades its air fog out below sea level, Complementary (x (1 - cave factor)) and BSL
+// (its exterior factor) by the eye's sky light: no sunlit air underground. 1 with the option off (FT2.9).
+static inline float shadeAirSun(constant ShadeLook &L) { return L.clock2.w; }
+
+// ---- display transform ("Shade Filmic") ---------------------------------------------------------------------------------
+// Structure: desaturate (white balance + saturation + inset, one matrix) -> per-channel Lottes 2016 curve anchored at
+// mid-grey and white -> resaturate (outset) -> display gain/lift. The inset/outset pair gives saturated highlights a path
+// to white without hue skews, the curve gives contrast, and the same parameters invert exactly (shadeLdrToHdr), so
+// display-referred content drawn into the HDR target survives the round trip.
+static inline float3 shadeRows(const constant float4 *m, float3 c) {
+	return float3(dot(m[0].xyz, c), dot(m[1].xyz, c), dot(m[2].xyz, c));
+}
+
+// (2.0.1 opt) share log2(x)*t.x across both powers: 3 log2 + 6 exp2 instead of 6 log2 + 6 exp2 (-17.8M log2/frame at Retina)
+static inline float3 shadeLottes(float3 x, float4 t) {
+	float3 lx = log2(max(x, 1e-7)) * t.x;
+	float3 xa = exp2(lx);
+	float3 xad = exp2(lx * t.y);
+	return xa / (xad * t.z + t.w);
+}
+
+// Inverse of shadeLottes per channel: with u = x^a, y = u / (b u^d + beta), i.e. g(u) = u - y (b u^d + beta) = 0. g is
+// convex and increasing past its root, so Newton from an upper bound converges monotonically; the bound comes from the
+// tangent of u^d at 1 (u^d <= 1 + d (u - 1)) and needs y b d < 1, which the clamp (output.w, at most 0.95 / (b d)) keeps.
+// (FT2.8, audit idx 114) 3 steps: converged to float precision for every contrast 0.8-1.8 over [0, output.w] (worst relative
+// difference to 8 steps 1.3e-6, the same as 4 steps; 2 steps 1.2e-3, which would flip RG11B10 roundings): notes/ft28-2026-10-09
+static inline float3 shadeLottesInverse(float3 y, float4 t) {
+	float a = t.x, d = t.y, b = t.z, beta = t.w;
+	y = clamp(y, 0.0, 0.95 / (b * d));
+	float3 u = (y * b * (1.0 - d) + y * beta) / (1.0 - y * b * d);
+	for (int i = 0; i < 3; i++) {
+		float3 ud = pow(max(u, 1e-9), float3(d));
+		float3 g = u - y * (b * ud + beta);
+		float3 dg = 1.0 - y * b * d * ud / max(u, 1e-9);
+		u = max(u - g / max(dg, 0.05), 0.0);
+	}
+	return pow(u, float3(1.0 / a));
+}
+
+// Scene-linear, pre-exposed Rec.709 -> linear display value (0..output.x), without the dither and the OETF.
+static inline float3 shadeDisplay(float3 x, constant ShadeLook &L) {
+	float3 c = max(shadeRows(L.gradeIn, max(x, 0.0)), 0.0);
+	c = min(shadeLottes(c, L.tonemap), L.output.x);
+	float3 y = max(shadeRows(L.gradeOut, c), 0.0);
+	return max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
+}
+
+static inline float3 shadeSrgbToLinearExact(float3 c) {
+	return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+static inline float3 shadeLinearToSrgbExact(float3 c) {
+	return select(1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+}
+
+// A display-referred colour (what an unshaded pipeline wrote for an RGBA8 target: sRGB-encoded, vanilla-lit) -> the
+// pre-exposed scene-linear value that shadeDisplay maps back to it (up to output.w, so white texels don't become lights).
+static inline float3 shadeLdrToHdr(float3 srgb, constant ShadeLook &L) {
+	float3 y = shadeSrgbToLinearExact(saturate(srgb));
+	y = (y - L.grade2.rgb) / max(L.grade3.rgb, 1e-3);
+	y = clamp(shadeRows(L.gradeOutInv, max(y, 0.0)), 0.0, L.output.w);
+	float3 c = shadeLottesInverse(y, L.tonemap);
+	return max(shadeRows(L.gradeInInv, c), 0.0);
+}
+static inline half4 shadeLdrToHdr(half4 c, constant ShadeLook &L) { return half4(half3(min(shadeLdrToHdr(float3(c.rgb), L), 60000.0)), c.a); }
+static inline float4 shadeLdrToHdr(float4 c, constant ShadeLook &L) { return float4(shadeLdrToHdr(c.rgb, L), c.a); }
+
+#endif
