@@ -7,7 +7,13 @@ Retina display.
 ![Jungle island at sunset — Metal Shaders 2.0](media/2.0/jungle_island_sunset.jpg)
 
 <p align="center">
-  <a href="https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest"><b>Download</b></a> ·
+  <a href="https://www.curseforge.com/minecraft/mc-mods/metal-shaders"><img alt="Download on CurseForge" src="https://img.shields.io/badge/CurseForge-Download-F16436?logo=curseforge&logoColor=white"></a>
+  <a href="https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest"><img alt="GitHub Releases" src="https://img.shields.io/badge/GitHub-Releases-181717?logo=github&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.curseforge.com/minecraft/mc-mods/metal-shaders"><b>CurseForge</b></a> ·
+  <a href="https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest"><b>GitHub Releases</b></a> ·
   <a href="#install">Install</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#features">Features</a> ·
@@ -30,6 +36,8 @@ compressed render targets, a custom temporal upscaler, and true 120 Hz ProMotion
 3024×1964.
 
 ## Videos
+
+Watch on YouTube: **[Metal Shaders 2.0.1-alpha Showcase + Real-time 140+ FPS F3 Benchmark (1440p 60fps)](https://youtu.be/ZF8D87UaFPY)**
 
 Recorded in-game on a base 14" MacBook Pro M4 (10-core GPU), unedited:
 
@@ -165,9 +173,8 @@ installed next to it.
 
 Steps:
 
-1. Install Fabric for 26.3 ([installer](https://fabricmc.net/use/installer/), or in Prism Launcher: new instance → 26.3 → Fabric).
-2. Put `metal-shaders-<version>.jar` (from [Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest))
-   in your `mods` folder.
+1. Install Fabric for 26.3 ([installer](https://fabricmc.net/use/installer/), or in Prism Launcher / CurseForge App: new instance → 26.3 → Fabric).
+2. Download **Metal Shaders** from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/metal-shaders) or put `metal-shaders-<version>.jar` (from [GitHub Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest)) in your `mods` folder.
 3. Start the game. The shaders are on from the first launch (balanced preset).
 
 **Updating from 1.0:** take Sodium out of the `mods` folder and replace the old Metal Shaders jar. Your settings are kept
@@ -260,7 +267,7 @@ la misma Mac da **140–160 FPS** a 1440p (preset balanceado + resolución diná
 
 **Instalación:** Mac con Apple Silicon y macOS 15 Sequoia o más nuevo (también 26 y 27), Minecraft 26.3 con Fabric 0.19.5 y
 Java 25. Desde la 1.2 **ya no hace falta Sodium** (mcopt 0.3 dibuja el terreno por su cuenta; con Sodium instalado el juego no
-arranca). Pon el jar de [Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest) en la carpeta `mods`
+arranca). Descárgalo desde [CurseForge](https://www.curseforge.com/minecraft/mc-mods/metal-shaders) o pon el jar de [Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest) en la carpeta `mods`
 y abre el juego: los shaders se activan solos (preset balanceado). **Si vienes de la 1.0:** quita Sodium de `mods` y cambia el
 jar viejo por el nuevo; tus ajustes se conservan. **¿Fabric dice "Incompatible mods found!" por Sodium?** Te sugiere cambiar
 Metal Shaders por una versión compatible con Sodium, pero no existe ni hace falta: **quita Sodium** (`sodium-*.jar`) de `mods`,
