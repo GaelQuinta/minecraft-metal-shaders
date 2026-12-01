@@ -86,7 +86,7 @@ static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
 }
 
 static NSString *fixtureShaders(NSString *dir) {
-	NSMutableString *source = [NSMutableString string];
+	NSMutableString *source = [NSMutableString stringWithString:@"#define MCOPT_GI\n"]; // as ShadePixelGi.shaderSource
 	NSError *listError = nil;
 	NSString *list = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"ptgi_pipeline.txt"]
 	                                           encoding:NSUTF8StringEncoding error:&listError];

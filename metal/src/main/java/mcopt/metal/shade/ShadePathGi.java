@@ -36,6 +36,7 @@ public final class ShadePathGi {
 		}
 		world = level;
 		try {
+			ShadePixelGi.taaSource();
 			ShadeChunkGi.frame(ctx, level, frame);
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);

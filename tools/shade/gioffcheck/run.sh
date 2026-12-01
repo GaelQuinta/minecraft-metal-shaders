@@ -1,0 +1,72 @@
+#!/bin/sh
+# Copyright 2026 mcopt-shade contributors. Apache-2.0.
+# Checks that path-traced GI stays out of the renderer while it is off (docs/dev/PTGI_ISOLATION.md). No game, no GPU:
+#   tools/shade/gioffcheck/run.sh [base]              base: the commit without path tracing (default: merge-base with upstream/main or origin/main)
+#   tools/shade/gioffcheck/run.sh base reference      also: with MCOPT_GI defined, the shared shaders are the reference commit's code
+# 1. The presentation, pacing and resolution files and the base terrain shader are byte-identical to base.
+# 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
+#    compiler is given the same text as before path tracing existed.
+# 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
+# Needs: git, unifdef (Xcode command line tools).
+set -eu
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$ROOT"
+BASE="${1:-$(git merge-base HEAD upstream/main 2>/dev/null || git merge-base HEAD origin/main)}"
+REFERENCE="${2:-}"
+SHADE=metal/src/main/resources/mcopt/shade
+fails=0
+ok() { printf 'OK   %s\n' "$1"; }
+fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+strip() { unifdef "$@" || [ $? -eq 1 ]; }   # unifdef exits 1 when it removed something
+# comments, indentation and blank lines aside (for the comparisons that are about code, not bytes)
+code() { sed -e 's|//.*$||' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' | grep -v '^$' || true; }
+
+echo "base $(git rev-parse --short "$BASE")"
+for f in metal/src/main/native/mcmetal.m metal/src/main/native/mcxdr.m metal/src/main/java/mcopt/metal/MetalSurface.java \
+	metal/src/main/java/mcopt/metal/MetalEncoder.java metal/src/main/java/mcopt/metal/Native.java metal/src/main/java/mcopt/metal/Latency.java \
+	metal/src/main/java/mcopt/metal/shade/taa/DynamicResolution.java metal/src/main/resources/mcopt/own/terrain.metal \
+	metal/src/main/java/mcopt/metal/own/OwnTerrain.java; do
+	if git diff --quiet "$BASE" -- "$f"; then ok "untouched       $f"; else fail "modified        $f"; fi
+done
+
+shared=$(grep -lE '^[[:space:]]*#[[:space:]]*if(n?def)?[[:space:]].*MCOPT_GI' "$SHADE"/*.metal | grep -v '/ptgi' || true)
+for f in $shared; do
+	if ! git cat-file -e "$BASE:$f" 2>/dev/null; then fail "not in base     $f"; continue; fi
+	if strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" | cmp -s - /dev/fd/3 3<<EOF
+$(git show "$BASE:$f")
+EOF
+	then ok "off = base      $f"; else
+		# (the here-document drops a missing final newline: compare through files to be exact)
+		a=$(mktemp) b=$(mktemp)
+		strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" > "$a"; git show "$BASE:$f" > "$b"
+		if cmp -s "$a" "$b"; then ok "off = base      $f"; else fail "off differs     $f"; fi
+		rm -f "$a" "$b"
+	fi
+	# the two helper defines must not exist without MCOPT_GI, or removing their blocks above would prove nothing
+	if strip -UMCOPT_GI "$f" | grep -qE '#[[:space:]]*define[[:space:]]+(SO_GI_RECEIVER|MCOPT_GI_ENTITY)'; then fail "helper define outside MCOPT_GI in $f"; fi
+done
+# shaders the change must not have touched at all without a fence
+for f in $(git diff --name-only --diff-filter=M "$BASE" -- "$SHADE" metal/src/main/resources/mcopt/own | grep '\.metal$'); do
+	case " $(echo $shared) " in *" $f "*) ;; *) fail "modified without an MCOPT_GI fence: $f" ;; esac
+done
+# MCOPT_GI is defined in front of GI's own sources only (ShadeMsl.GI_DEFINE, mctaa.m's GI variant), never in a shader file
+if grep -rnE '#[[:space:]]*define[[:space:]]+MCOPT_GI\b' "$SHADE" metal/src/main/resources/mcopt/own >/dev/null; then fail "a shader file defines MCOPT_GI itself"; else ok "MCOPT_GI is defined by the GI module only"; fi
+
+# 3. the sway copy against the base terrain shader's own lines
+squeeze() { sed -n '/rooted plants: weight by height/,/^[[:space:]]*return d;/p' | code | tr -d ' \t\n'; }
+own=$(git show "$BASE:metal/src/main/resources/mcopt/own/terrain.metal" | squeeze | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
+gi=$(squeeze < "$SHADE/ptgi_plant_sway.metal")
+if [ -n "$own" ] && [ "$own" = "$gi" ]; then ok "traced plant sway = the terrain shader's"; else fail "ptgi_plant_sway.metal no longer matches own/terrain.metal's sway"; fi
+
+if [ -n "$REFERENCE" ]; then
+	echo "reference $(git rev-parse --short "$REFERENCE")"
+	for f in $shared; do
+		a=$(mktemp) b=$(mktemp)
+		# (taa.metal: with ptgi_taa.metal where it is included, as its GI variant is compiled)
+		strip -DMCOPT_GI "$f" | awk -v inc="$SHADE/ptgi_taa.metal" '/^#include "ptgi_taa.metal"/ { while ((getline line < inc) > 0) print line; next } { print }' | code > "$a"
+		git show "$REFERENCE:$f" | code > "$b"
+		if cmp -s "$a" "$b"; then ok "on = reference  $f"; else fail "on differs      $f"; fi
+		rm -f "$a" "$b"
+	done
+fi
+[ "$fails" -eq 0 ] && echo "OK   path-traced GI is fenced off" || { echo "FAIL $fails check(s)"; exit 1; }

@@ -577,7 +577,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 			if (flib == 0) throw new IllegalStateException(this.name + " variant fragment: " + MemoryUtil.memUTF8(err));
 			long vname = MemoryUtil.memAddress(stack.UTF8(this.vertexEntry)), fname = MemoryUtil.memAddress(stack.UTF8(this.fragmentEntry));
 			boolean writeGuides = false;
-			if (mcopt.metal.shade.ShadeEntity.writesGiGuides(fsrc)) {
+			if (mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadeEntity.writesGiGuides(fsrc)) {
 				var primary = this.info.colorTargetStates().getFirst();
 				var depthState = this.info.depthStencilState();
 				writeGuides = depth && depthState != null && depthState.writeDepth() && primary != null && primary.blendFunction().isEmpty();
@@ -614,7 +614,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private boolean acceptsFormats(int[] formats) {
 		return formats.length == this.colorTargets
-			|| this.colorTargets == 1 && mcopt.metal.shade.ShadePixelGi.captureFormats(formats);
+			|| mcopt.metal.shade.ShadeExperimental.PTGI && this.colorTargets == 1 && mcopt.metal.shade.ShadePixelGi.captureFormats(formats);
 	}
 
 	/** state() for the MetalTerrain pulled twin. */

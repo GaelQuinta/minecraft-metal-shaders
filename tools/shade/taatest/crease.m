@@ -21,6 +21,14 @@ static NSString *source(const char *path) {
 	NSError *error = nil;
 	NSString *text = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path] encoding:NSUTF8StringEncoding error:&error];
 	require(text, error);
+	// taa.metal as path-traced GI compiles it: MCOPT_GI, with ptgi_taa.metal where it is included
+	NSString *include = @"#include \"ptgi_taa.metal\"";
+	if ([text containsString:include]) {
+		NSString *helpers = [NSString stringWithContentsOfFile:[[[NSString stringWithUTF8String:path] stringByDeletingLastPathComponent]
+			stringByAppendingPathComponent:@"ptgi_taa.metal"] encoding:NSUTF8StringEncoding error:&error];
+		require(helpers, error);
+		text = [@"#define MCOPT_GI\n" stringByAppendingString:[text stringByReplacingOccurrencesOfString:include withString:helpers]];
+	}
 	return text;
 }
 static id<MTLTexture> target(id<MTLDevice> device, MTLPixelFormat format, int width, int height) {

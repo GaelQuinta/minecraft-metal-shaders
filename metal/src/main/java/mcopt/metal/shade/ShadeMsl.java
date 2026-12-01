@@ -357,7 +357,7 @@ public final class ShadeMsl {
 
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1 && !ShadePixelGi.captureFormats(colorFormats)) return false;
+		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -391,7 +391,7 @@ public final class ShadeMsl {
 			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
-			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadePixelGi.captureFormats(colorFormats));
+			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
 			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
 		}
 
@@ -416,7 +416,7 @@ public final class ShadeMsl {
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
 		int[][] sets = prewarmWorld(name);
-		if (sets == null || !ShadePathGi.running()) return sets;
+		if (sets == null || !ShadeExperimental.PTGI || !ShadePathGi.running()) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
 		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);

@@ -339,7 +339,7 @@ public final class ShadePost {
 		long prevDepth = taa != null && prevValid ? taa.historyDepth() : 0;
 		ShadeRender.resource(5, prevDepth);
 		ShadeBindings.setPrevDepthValid(prevDepth != 0);
-		ShadePixelGi.begin(enc, width, height, liveWidth, liveHeight, taa != null && !ShadeResolution.fixed());
+		if (ShadeExperimental.PTGI) ShadePixelGi.begin(enc, width, height, liveWidth, liveHeight, taa != null && !ShadeResolution.fixed());
 	}
 
 	private static void resize(int w, int h) {
@@ -544,7 +544,7 @@ public final class ShadePost {
 		}
 		// M3.1: this frame's lean tag (ShadeLean) selects the Sodium terrain's variant without the module code it can't use
 		int sceneFormat = ShadeConfig.HDR_FORMAT | ShadeLean.tag() << ShadeMsl.LEAN_SHIFT;
-		boolean capture = ShadePixelGi.needsResolve();
+		boolean capture = ShadeExperimental.PTGI && ShadePixelGi.needsResolve(); // (experimental path-traced GI: its guide attachments)
 		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
 		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
 		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
@@ -616,7 +616,7 @@ public final class ShadePost {
 	 * can now draw over the GI-lit background. Keep the late resolve for diagnostics or a different world pass.
 	 */
 	public static void afterOpaque() {
-		if (!ShadePixelGi.needsResolve() || !world || bridgeOpen || worldDepth == null || ShadePixelGi.debug() != 0
+		if (!ShadeExperimental.PTGI || !ShadePixelGi.needsResolve() || !world || bridgeOpen || worldDepth == null || ShadePixelGi.debug() != 0
 			|| !Live.b("mcopt.shade.ptgi.opaqueResolve", true)) return;
 		Context c = new Context(enc, encoder, hdr[frame & 1], 0, MetalBridge.textureHandle(worldDepth), liveWidth, liveHeight,
 			ShadeConfig.HDR_FORMAT, ShadeFrameUpdater.FRAME, ShadeFrameUpdater.LOOK, width, height);
@@ -645,9 +645,10 @@ public final class ShadePost {
 		ShadeFrame f = ShadeFrameUpdater.FRAME;
 		ShadeLook look = ShadeFrameUpdater.LOOK;
 		Ordered[] hooks = beforeSnapshot;
-		if (hooks.length > 0 || ShadePixelGi.needsResolve()) {
+		boolean giResolve = ShadeExperimental.PTGI && ShadePixelGi.needsResolve();
+		if (hooks.length > 0 || giResolve) {
 			Context c = new Context(enc, encoder, scene, prev, depth, liveWidth, liveHeight, ShadeConfig.HDR_FORMAT, f, look, width, height);
-			if (ShadePixelGi.needsResolve()) ShadePixelGi.resolve(c, false);
+			if (giResolve) ShadePixelGi.resolve(c, false);
 			for (Ordered o : hooks) {
 				try {
 					o.hook.run(c);
@@ -728,7 +729,7 @@ public final class ShadePost {
 			}
 			// (FT2.8, audit idx 45) the exposure histogram of bloom level 2 is dispatched after the final pass, next to the exposure
 			// kernel: here, mid-chain, its ShadeGpu writes made the bloom up passes and the final pass (which bind ShadeGpu) wait for it
-			if (ShadeConfig.AUTO_EXPOSURE && n > 2 && (!ShadePixelGi.active() || ShadePixelGi.debug() == 0)) histogramSource = bloomLevels[2];
+			if (ShadeConfig.AUTO_EXPOSURE && n > 2 && (!ShadeExperimental.PTGI || !ShadePixelGi.active() || ShadePixelGi.debug() == 0)) histogramSource = bloomLevels[2];
 			float spectrum = ShadeSettings.look() == 1 ? 0.9f : ShadeSettings.look() == 2 ? 0.3f : 0.6f;
 			float sum = 0f;
 			// U_i = w_i L_i + tent(U_i+1) down to U_1; level 0 (half size) is added in the final pass (w0 L0 + bilinear U1):
