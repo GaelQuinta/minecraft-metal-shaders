@@ -441,6 +441,26 @@ public final class ShadeOptions {
 				"La distancia (en bloques) a la que el pincel se reduce del todo; más lejos no se pinta.",
 				"The distance (in blocks) where the brush has shrunk to its smallest; farther terrain is not painted.",
 				16, 512, () -> 96, 1, ShadeOption.BLOCKS),
+			h("Cielo pintado", "Painted sky"),
+			pctOf(Fantasy.KEY + ".paintedSky", "Cielo pintado", "Painted sky",
+				"Pinta el cielo con pinceladas que barren la bóveda, como un cuadro. El cielo no lo puede pintar el pincel del "
+					+ "mundo (es liso, y el pincel no tiene nada a qué agarrarse), así que este usa su propio trazo. "
+					+ "0% = apagado.",
+				"Paints the sky with strokes sweeping across the dome, like a painting. The world's brush cannot paint the sky "
+					+ "(it is smooth, and the brush has nothing to follow), so this uses its own stroke. 0%: off.",
+				0, 100, () -> 0, 1f),
+			custom(Fantasy.KEY + ".paintedSkyWidth", "Grosor del trazo", "Stroke width",
+				"Qué tan anchas son las pinceladas en el cielo. Más anchas = pasajes más amplios.",
+				"How broad the strokes are on the sky. Broader = wider passages.",
+				4, 30, () -> 12, p -> ShadeOption.fmt(p / 1000f),
+				v -> ShadeOption.roundOr(ShadeOption.parse(v, Float.NaN) * 1000f), p -> p + " mrad"),
+			custom(Fantasy.KEY + ".paintedSkySweep", "Inclinación del trazo", "Stroke sweep",
+				"Cuánto se inclinan las pinceladas respecto al horizonte. 0 = siguen el horizonte; a un lado o al otro = más "
+					+ "diagonales, como un pincel cargado.",
+				"How much the strokes lean away from the horizon. 0 = they follow the horizon; either way = more diagonal, "
+					+ "like a loaded brush.",
+				-100, 100, () -> 35, p -> ShadeOption.fmt(p / 100f),
+				v -> ShadeOption.roundOr(ShadeOption.parse(v, Float.NaN) * 100f), p -> p + "%"),
 			h("Luz de fantasía", "Fantasy light"),
 			pctOf(Fantasy.KEY + ".softness", "Suavidad de la luz", "Light softness",
 				"Qué tan suave es la línea entre el sol y la sombra. 100%: un degradado suave; 0%: el corte de siempre. Solo con el estilo Fantasía.",

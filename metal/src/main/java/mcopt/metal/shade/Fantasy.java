@@ -38,6 +38,11 @@ package mcopt.metal.shade;
  * that turns the frame into broad painted strokes, with a paper grain. Off by default (0 = the passes are not even encoded, so
  * it costs nothing) and independent of the style, so it can be tried with any look. {@code mcopt.shade.fantasy.painterly},
  * {@code .brush}.</li>
+ * <li><b>Painted sky</b> (fantasy.metal, ShadePainterly): the sky painted with sweeping strokes. The brush above cannot paint
+ * it - the brush takes its orientation from the image's structure tensor, and a smooth sky has no edges, so the tensor is
+ * flat and the sky comes out as a soft blur of itself. The sky gets its own pass with its own field, anchored to the sky's
+ * direction, so the strokes sweep across the dome and stay where they were painted when the camera turns.
+ * {@code mcopt.shade.fantasy.paintedSky}, {@code .paintedSkyWidth}, {@code .paintedSkySweep}.</li>
  * <li><b>Magic light</b> (shade_m2.metal, fog.metal): the iridescent rim (a cyan-to-violet Fresnel edge around every silhouette, on the
  * terrain, the foliage and the water), the magic bloom (the halo's chromatic dispersion and its starburst streaks) and the blue
  * motes, which are points of light inside the fog's own march so the medium around them scatters their light.
@@ -74,6 +79,38 @@ public final class Fantasy {
 	/** Painterly brush strength 0..1, any style (0 = the painterly passes are skipped entirely on the command encoder). */
 	public static float painterly() {
 		return Live.f(PAINTERLY, 0f, 0f, 1f);
+	}
+
+	/**
+	 * The painted sky's strength 0..1 (mcopt.shade.fantasy.paintedSky): how much the sky is painted with sweeping strokes.
+	 *
+	 * <p>The frame's brush cannot paint the sky: it takes its orientation from the image's structure tensor, and a smooth sky
+	 * has no edges, so the tensor is flat, the brush stays circular, and the sky comes out as a soft blur of itself. This is a
+	 * separate pass with its own field, anchored to the sky's direction (so the strokes stay where they were painted when the
+	 * camera turns, the way a painted dome does).
+	 *
+	 * <p>Like the brush, it is independent of the style, so it can be tried with any look; 0 skips the pass entirely.
+	 */
+	public static float paintedSky() {
+		return Live.f(KEY + ".paintedSky", 0f, 0f, 1f);
+	}
+
+	/**
+	 * The painted sky's stroke width, in radians of arc (mcopt.shade.fantasy.paintedSkyWidth; 0.004..0.03): how broad the
+	 * strokes are on the dome. Bigger = broader passages.
+	 */
+	public static float paintedSkyWidth() {
+		return Live.f(KEY + ".paintedSkyWidth", 0.012f, 0.004f, 0.03f);
+	}
+
+	/**
+	 * The painted sky's sweep (mcopt.shade.fantasy.paintedSkySweep; -1..1): how much the strokes lean away from the horizon.
+	 *
+	 * <p>0 = the strokes run along the dome's horizontal circles (a painter laying in a sky). Positive leans them one way,
+	 * negative the other. A lean is what stops the bands from reading as a plain gradient.
+	 */
+	public static float paintedSkySweep() {
+		return Live.f(KEY + ".paintedSkySweep", 0.35f, -1f, 1f);
 	}
 
 	/** The brush's radius in output pixels (2.0..5.0; it shrinks with distance in the shader, kept small for M-series occupancy). */

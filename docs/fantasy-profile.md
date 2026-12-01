@@ -22,6 +22,7 @@ The painterly pass is enabled at 35% by this profile. Set `mcopt.shade.fantasy.p
 - A pale, high sky: the chroma is pulled out of the sky LUT at constant luminance and the top of the dome is lifted a little, so a deep blue reads as a light lilac and an evening stays softly pink. Because it is baked into the LUT, the water's reflections and the fog fading into the sky follow it.
 - The existing HDR bloom and filmic tone curve. The bloom's fog glow is a separate, player-facing knob (`mcopt.shade.user.fogGlow`) rather than something this profile pins.
 - An optional structure-tensor pass and oriented 8-sector Kuwahara filter after temporal resolve and before bloom/tonemapping, with a distance-scaled brush and subtle grain.
+- A painted sky: the world's brush cannot paint the sky (it takes its orientation from the image's structure tensor, and a smooth sky has no edges, so the tensor is flat and the sky comes out as a soft blur of itself), so the sky gets its own pass with its own field, anchored to the sky's direction. The strokes sweep across the dome and stay where they were painted when the camera turns, the way a painted dome does.
 - The existing layered wave water/reflection renderer, with the profile choosing a turquoise palette.
 
 Foliage backlighting and volumetric cloud scattering remain provided by the renderer's existing foliage and cloud systems; this profile does not add a new foliage vertex format or replace the cloud marcher.
@@ -36,6 +37,9 @@ The profile values can be overridden in `config/mcopt.properties`:
 | `mcopt.shade.fantasy.brush` | `3.0` | Brush radius in output pixels, 2–5 |
 | `mcopt.shade.fantasy.grain` | `0.35` | Paper-grain mix, 0–1 |
 | `mcopt.shade.fantasy.paintFade` | `96` | Distance in blocks where the brush has fully shrunk, 16–512 |
+| `mcopt.shade.fantasy.paintedSky` | `0.55` | The painted sky's strength, 0–1; zero skips the pass |
+| `mcopt.shade.fantasy.paintedSkyWidth` | `0.012` | The strokes' width in radians of arc, 0.004–0.03 |
+| `mcopt.shade.fantasy.paintedSkySweep` | `0.35` | How much the strokes lean off the horizon, −1–1 |
 | `mcopt.shade.fantasy.softness` | `0.85` | Soft terminator strength, 0–1 |
 | `mcopt.shade.fantasy.shadowTint` | `0.55` | Cool shaded-side fill, 0–1 |
 | `mcopt.shade.fantasy.blockLight` | `0.5` | Broader torch-light falloff, 0–1 |

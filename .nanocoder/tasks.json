@@ -1,56 +1,38 @@
 [
   {
-    "id": "61e29c2f",
-    "title": "Make FogDefaults the single source of the fog's defaults and ranges",
-    "description": "Rewrite FogDefaults to hold each key's default, clamp range and the settings screen's slider shape (positions, resolution, offset), with accessors the module and the menu both read.",
+    "id": "18714e5a",
+    "title": "Decide how to paint the sky",
+    "description": "The frame's brush takes its orientation from the image's structure tensor, and a smooth sky has no edges - the tensor is flat, so the sky comes out as a soft blur of itself. A painted sky needs a DIRECTIONAL brush: strokes that sweep across the dome, anchored to the sky's direction so they stay where they were painted when the camera turns.",
     "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
+    "createdAt": "2026-12-01T20:06:40.062Z",
+    "updatedAt": "2026-12-01T20:06:40.062Z",
+    "completedAt": "2026-12-01T20:06:40.062Z"
   },
   {
-    "id": "dc41e8ba",
-    "title": "Rewire the module to read FogDefaults",
-    "description": "ShadeFog, FogConfig and ShadeLook read every fog knob through FogDefaults.live; the module's own Live.f defaults go away.",
+    "id": "47e71032",
+    "title": "Implement the painted sky in fantasy.metal",
+    "description": "Add shade_painted_sky to fantasy.metal: a domain-warped noise field over the sky's direction (latitude/longitude lattice, 1/cos(lat) so the strokes keep their width at the zenith), a brush applied ALONG the strokes, and the field's own gradient as the weight (a flat band wins, the Kuwahara idea on the field instead of the colour).",
     "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
+    "createdAt": "2026-12-01T20:06:40.062Z",
+    "updatedAt": "2026-12-01T20:06:40.062Z",
+    "completedAt": "2026-12-01T20:06:40.062Z"
   },
   {
-    "id": "92bd723b",
-    "title": "Rewire the Fog settings page to FogDefaults",
-    "description": "The Fog page's sliders take their range and default from FogDefaults; no hard-coded default or range left in ShadeOptions.",
+    "id": "9e0af13d",
+    "title": "Wire the settings and the profile",
+    "description": "Fantasy.paintedSky/paintedSkyWidth/paintedSkySweep, the settings screen entries on the Fantasy page (bilingual), and the profile defaults. The pass runs before the frame's brush so the two agree at the horizon.",
     "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
+    "createdAt": "2026-12-01T20:06:40.062Z",
+    "updatedAt": "2026-12-01T20:06:40.062Z",
+    "completedAt": "2026-12-01T20:06:40.062Z"
   },
   {
-    "id": "7d6f9810",
-    "title": "Extend and integrate the FogModeCheck regression",
-    "description": "Extend FogModeCheck to walk every slider position round the property and to require every knob with a slider to have one; wire it into java-check.py and document it in the README.",
+    "id": "2d9422ab",
+    "title": "Build, validate and compile",
+    "description": "./gradlew :metal:build :metal:test, tools/shade/validate.sh, the regression runner, and the fantasy MSL compiled with the Metal runtime compiler (all three pipelines built with pipecheck).",
     "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
-  },
-  {
-    "id": "fbef6b87",
-    "title": "Build, test, validate and compile the shaders",
-    "description": "./gradlew :metal:build :metal:test, tools/shade/validate.sh, tools/shade/regression127/java-check.py, and the fog and water Metal dump compiles.",
-    "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
-  },
-  {
-    "id": "6205f500",
-    "title": "Audit the remaining fog default copies and document the module",
-    "description": "Check the whole tree for other duplicated fog defaults and document the module in docs/dev/FOG.md.",
-    "status": "completed",
-    "createdAt": "2026-12-01T19:16:52.394Z",
-    "updatedAt": "2026-12-01T19:16:52.394Z",
-    "completedAt": "2026-12-01T19:16:52.394Z"
+    "createdAt": "2026-12-01T20:06:40.062Z",
+    "updatedAt": "2026-12-01T20:06:40.062Z",
+    "completedAt": "2026-12-01T20:06:40.062Z"
   }
 ]
