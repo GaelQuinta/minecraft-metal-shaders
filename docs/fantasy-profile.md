@@ -19,7 +19,8 @@ The painterly pass is enabled at 35% by this profile. Set `mcopt.shade.fantasy.p
 - Softened direct-light terminators and violet-blue shadow fill, with warmer, stronger daytime sun.
 - Broader block-light falloff; the existing coloured-light system remains active.
 - Lower valley mist, using the shader's height-aware atmosphere.
-- The existing HDR bloom and filmic tone curve.
+- A pale, high sky: the chroma is pulled out of the sky LUT at constant luminance and the top of the dome is lifted a little, so a deep blue reads as a light lilac and an evening stays softly pink. Because it is baked into the LUT, the water's reflections and the fog fading into the sky follow it.
+- The existing HDR bloom and filmic tone curve. The bloom's fog glow is a separate, player-facing knob (`mcopt.shade.user.fogGlow`) rather than something this profile pins.
 - An optional structure-tensor pass and oriented 8-sector Kuwahara filter after temporal resolve and before bloom/tonemapping, with a distance-scaled brush and subtle grain.
 - The existing layered wave water/reflection renderer, with the profile choosing a turquoise palette.
 
@@ -34,9 +35,19 @@ The profile values can be overridden in `config/mcopt.properties`:
 | `mcopt.shade.fantasy.painterly` | `0.35` | Brush strength, 0–1; zero skips both passes |
 | `mcopt.shade.fantasy.brush` | `3.0` | Brush radius in output pixels, 2–5 |
 | `mcopt.shade.fantasy.grain` | `0.35` | Paper-grain mix, 0–1 |
+| `mcopt.shade.fantasy.paintFade` | `96` | Distance in blocks where the brush has fully shrunk, 16–512 |
 | `mcopt.shade.fantasy.softness` | `0.85` | Soft terminator strength, 0–1 |
 | `mcopt.shade.fantasy.shadowTint` | `0.55` | Cool shaded-side fill, 0–1 |
 | `mcopt.shade.fantasy.blockLight` | `0.5` | Broader torch-light falloff, 0–1 |
-| `mcopt.shade.fantasy.mist` | `1.0` | Valley mist strength, 0–2 |
+| `mcopt.shade.fantasy.sunColor` | `1.0` | Warmer, stronger direct sunlight, 0–1 |
+| `mcopt.shade.fantasy.mist` | `1.0` | Valley mist strength, 0–1 |
+| `mcopt.shade.fantasy.pastelSky` | `0.55` | Chroma pulled out of the sky at constant luminance, 0–1 |
+| `mcopt.shade.fantasy.splitTone` | `0.45` | Cool shade / warm light split-tone grade, 0–1 |
+| `mcopt.shade.fantasy.shadowLift` | `1.6` | Lifted blacks (the black floor's multiplier), 0–4 |
+| `mcopt.shade.fantasy.bloomVignette` | `0.7` | The vignette sparing what glows, 0–1 |
+| `mcopt.shade.fantasy.iridescence` | `0.5` | Iridescent rim on silhouettes, 0–1; scaled by the surface's own light, so it stays a glint at night |
+| `mcopt.shade.fantasy.bloomDispersion` | `0.5` | Chromatic dispersion and starburst in the bloom, 0–1 |
+| `mcopt.shade.fantasy.mistGlow` | `0` | The mist's own violet light; off, so the air stays what the sun makes of it |
+| `mcopt.shade.fantasy.motes` | `0.7` | Blue points of light inside the fog march, 0–1 |
 
 For a lighter GPU load, turn the painterly setting off or choose the `performance` shader quality preset. The painterly filter is an optional additional cost when enabled.

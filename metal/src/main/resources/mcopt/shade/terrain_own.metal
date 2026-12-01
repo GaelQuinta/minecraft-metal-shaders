@@ -185,7 +185,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 	float3 radiance = 0.0;
 	if (water) {
 #ifdef SHADE_OWN_TRANSLUCENT
-		float3 lit = shadeLit2(half3(1.0h), n, skyLight, blockLight, shadow, false, false, sf, sl);
+		float3 lit = shadeLit2(half3(1.0h), n, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, p);
 #ifdef SHADE_COLOR_LIGHT
 		lit += sf.ambientBlock.xyz * float3(shadeColor);
 #endif
@@ -221,7 +221,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		half3 wetAlbedo = albedo;
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
-		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
+			shadeLook2Near(p, sl), p);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
@@ -702,7 +703,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit or dlSpec: skip shadeLit2 + dynlights when looking up from underwater!
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl);
+		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, p);
 #ifdef SHADE_COLOR_LIGHT
 		if (!underBelow) wi.lit += sf.ambientBlock.xyz * float3(in.shadeColor);
 #endif
@@ -770,7 +771,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (water) radiance = shadeWater(float3(1.0), tint, shadeLumaH(half3(texel.rgb)), alpha, p, skyLight, shadow, skyLut, skyLutSmplr, sf).rgb;
 #endif
 #ifndef SHADE_PRICE_NONW
-		if (!water) radiance = shadeLit2(albedo, materialN, skyLight, blockLight, shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl));
+		if (!water) radiance = shadeLit2(albedo, materialN, skyLight, blockLight, shadow, thin, foliage, sf, sl, shadeLook2Near(p, sl), p);
 #endif
 	} else
 #endif

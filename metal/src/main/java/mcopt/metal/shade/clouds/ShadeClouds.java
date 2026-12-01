@@ -42,6 +42,10 @@ public final class ShadeClouds {
 	public static final boolean ON = CloudConfig.ENABLED;
 	public static final int RESOURCE_SHADOW = 12, RESOURCE_DOME = 13, RESOURCE_SCREEN = 14;
 	private static final int ERR = 4096;
+	/** The 64^3 RGBA8 noise the cumulus erode with (MTLTexture as a long; 0 when the clouds are off or not yet made). */
+	private static long noiseTexture;
+	/** The 512^2 weather map the cumulus cells come from (the fog's banks); same lifetime as noiseTexture. */
+	private static long weatherTexture;
 
 	private static long state;
 	private static boolean failed, active, wasActive;
@@ -96,9 +100,23 @@ public final class ShadeClouds {
 		}
 	}
 
-	/** Whether vanilla's clouds are replaced this frame (MetalRenderPass skips their draw). */
+	/** Whether vanilla's clouds are replaced this frame (MetalRenderPass skips its draw). */
 	public static boolean replacesVanilla() {
 		return ON && (active || userOff);
+	}
+
+	/**
+	 * The 64^3 RGBA8 noise the cumulus erode with, as a native texture handle (0 when the clouds are off, failed or not yet
+	 * made). The fog module (mcopt.metal.shade.fog) marches this same field, so a fog band and the cloud above it share their
+	 * density shapes instead of merely resembling each other: that is the whole reason the fog is not an analytic sheet.
+	 */
+	public static long noise() {
+		return active ? noiseTexture : 0L;
+	}
+
+	/** The 512^2 weather map the cumulus cells come from (0 when the clouds are off): the fog's banks are its cells. */
+	public static long weather() {
+		return active ? weatherTexture : 0L;
 	}
 
 	/** (1.1) The settings screen's "Clouds: Off" this frame (in the overworld): neither ours nor vanilla's draw. */
@@ -364,6 +382,11 @@ public final class ShadeClouds {
 			ShadeRender.resource(RESOURCE_SHADOW, MemoryUtil.memGetAddress(OUT));
 			ShadeRender.resource(RESOURCE_DOME, MemoryUtil.memGetAddress(OUT + 8));
 			ShadeRender.resource(RESOURCE_SCREEN, MemoryUtil.memGetAddress(OUT + 16));
+			// the fog module's density field: the clouds' own 3D noise and the weather map its cells come from
+			if (noiseTexture == 0) {
+				noiseTexture = CloudNative.noise(state);
+				weatherTexture = CloudNative.weather(state);
+			}
 			active = true;
 			wasActive = true;
 			// up at (or above) the cloud layer, clouds stand in front of the world too: composited before the tone map

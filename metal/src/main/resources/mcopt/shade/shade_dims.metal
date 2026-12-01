@@ -119,7 +119,7 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 // The whole Nether/End lighting of a surface (for callers that don't share a shadeLit2 call with the overworld path).
 static float3 shadeLitDims(half3 albedo, half3 n, half block, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
                            constant ShadeLook &L) {
-	return shadeLit2(albedo, n, half(0.0), block, half(0.0), thin, foliage, f, L) + shadeLitDimsExtra(albedo, n, shadow, thin, foliage, p, f, L);
+	return shadeLit2(albedo, n, half(0.0), block, half(0.0), thin, foliage, f, L, 1.0, p) + shadeLitDimsExtra(albedo, n, shadow, thin, foliage, p, f, L);
 }
 
 // Stars for the End (no atmosphere: no twinkle, no extinction): the overworld's cube-map cells (shadeStars), but only the

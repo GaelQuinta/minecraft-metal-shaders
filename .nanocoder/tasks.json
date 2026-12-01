@@ -1,0 +1,56 @@
+[
+  {
+    "id": "61e29c2f",
+    "title": "Make FogDefaults the single source of the fog's defaults and ranges",
+    "description": "Rewrite FogDefaults to hold each key's default, clamp range and the settings screen's slider shape (positions, resolution, offset), with accessors the module and the menu both read.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  },
+  {
+    "id": "dc41e8ba",
+    "title": "Rewire the module to read FogDefaults",
+    "description": "ShadeFog, FogConfig and ShadeLook read every fog knob through FogDefaults.live; the module's own Live.f defaults go away.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  },
+  {
+    "id": "92bd723b",
+    "title": "Rewire the Fog settings page to FogDefaults",
+    "description": "The Fog page's sliders take their range and default from FogDefaults; no hard-coded default or range left in ShadeOptions.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  },
+  {
+    "id": "7d6f9810",
+    "title": "Extend and integrate the FogModeCheck regression",
+    "description": "Extend FogModeCheck to walk every slider position round the property and to require every knob with a slider to have one; wire it into java-check.py and document it in the README.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  },
+  {
+    "id": "fbef6b87",
+    "title": "Build, test, validate and compile the shaders",
+    "description": "./gradlew :metal:build :metal:test, tools/shade/validate.sh, tools/shade/regression127/java-check.py, and the fog and water Metal dump compiles.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  },
+  {
+    "id": "6205f500",
+    "title": "Audit the remaining fog default copies and document the module",
+    "description": "Check the whole tree for other duplicated fog defaults and document the module in docs/dev/FOG.md.",
+    "status": "completed",
+    "createdAt": "2026-12-01T19:16:52.394Z",
+    "updatedAt": "2026-12-01T19:16:52.394Z",
+    "completedAt": "2026-12-01T19:16:52.394Z"
+  }
+]

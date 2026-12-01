@@ -115,10 +115,27 @@ fragment float4 shade_painterly(ShadePaintOut in [[stage_in]], texture2d<half> h
 	float aniso = clamp(float(tn.z), 0.0, 1.0);
 	// (Apple tip: keep the brush small and let it shrink with distance: a few dependent reads stay cheap, occupancy stays high)
 	float radius = P.p.x * mix(1.0, 0.55, smoothstep(P.p.w * 0.3, P.p.w, dist));
+	float2 texel = 1.0 / float2(hdr.get_width(), hdr.get_height());
+	// (fantasy) The emissive preservation: a light source (a torch, a lantern, a glowing block, a lava vein) is a small bright
+	// point, and the brush would smear it into the shape of a stroke: a lantern became a blob of paint instead of a point of
+	// light, and the bloom chain then had a soft patch to work with instead of a crisp core.
+	//
+	// So where the pixel is much brighter than its neighbourhood, the brush's radius is pulled in: the point keeps its own
+	// colour (the wedges around it see the same bright value, so the weighted mean IS the point) and its core survives. The
+	// pull is on the RADIUS only, not on the weight: the wedges still average, so the surroundings stay painted.
+	//
+	// The guide is the pixel's own luminance against the neighbourhood's mean (the four neighbours a brush's radius out, the
+	// same scale the brush works at): a lit pixel reads high against them, a painted stroke's own pixels read about the same.
+	float2 nb = texel * radius;
+	float lHere = shadePaintLuma(hdr, in.uv);
+	float lAround = 0.25 * (shadePaintLuma(hdr, in.uv + float2(nb.x, 0.0)) + shadePaintLuma(hdr, in.uv - float2(nb.x, 0.0))
+		+ shadePaintLuma(hdr, in.uv + float2(0.0, nb.y)) + shadePaintLuma(hdr, in.uv - float2(0.0, nb.y)));
+	// the ratio, mapped to a radius factor: 1 (the brush as it is) for an ordinary pixel, down to 0.35 for a bright one
+	float emissive = saturate((lHere / max(lAround, 1e-4) - 1.0) * 0.5);
+	radius *= mix(1.0, 0.35, emissive);
 	float a = radius * (1.0 + aniso);       // along the edge
 	float b = radius / (1.0 + 0.6 * aniso); // across it
 	float ca = cos(angle), sa = sin(angle);
-	float2 texel = 1.0 / float2(hdr.get_width(), hdr.get_height());
 	float3 outColor = float3(0.0);
 	float totalW = 0.0;
 	for (int k = 0; k < SHADE_PAINT_SECTORS; k++) {

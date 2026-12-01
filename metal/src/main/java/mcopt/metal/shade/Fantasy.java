@@ -30,10 +30,18 @@ package mcopt.metal.shade;
  * blocks. {@code mcopt.shade.fantasy.blockLight}.</li>
  * <li><b>Low valley mist</b> (ShadeLook.pack): the mist layer sits lower and is denser, so rivers, valleys and forest floors
  * gather a morning haze while the hills above stay clear. {@code mcopt.shade.fantasy.mist}.</li>
+ * <li><b>Pastel sky</b> (sky_lut.metal shade_lut_fs): the chroma is pulled out of the sky at constant luminance toward a pale
+ * violet-white and the top of the dome is lifted a little, so a deep blue reads as a light lilac and an evening stays softly
+ * pink. Baked into the LUT, so the water's reflections and the fog fading into the sky follow it. {@code
+ * mcopt.shade.fantasy.pastelSky}.</li>
  * <li><b>Painterly brush</b> (fantasy.metal, ShadePainterly): an optional structure-tensor + 8-sector oriented Kuwahara pass
  * that turns the frame into broad painted strokes, with a paper grain. Off by default (0 = the passes are not even encoded, so
  * it costs nothing) and independent of the style, so it can be tried with any look. {@code mcopt.shade.fantasy.painterly},
  * {@code .brush}.</li>
+ * <li><b>Magic light</b> (shade_m2.metal, fog.metal): the iridescent rim (a cyan-to-violet Fresnel edge around every silhouette, on the
+ * terrain, the foliage and the water), the magic bloom (the halo's chromatic dispersion and its starburst streaks) and the blue
+ * motes, which are points of light inside the fog's own march so the medium around them scatters their light.
+ * {@code mcopt.shade.fantasy.iridescence}, {@code .bloomDispersion}, {@code .motes}.</li>
  * </ul>
  * Everything is live. Like Look2, the style is the master switch for the lighting items: {@link #k} is 0 for every item while
  * another style is selected, so epic / storybook / natural keep their exact numbers and this file costs them nothing.
@@ -79,12 +87,24 @@ public final class Fantasy {
 	}
 
 	/**
-	 * A 0..1 post-effect strength of the style (live, mcopt.shade.fantasy.<name>): the split-tone grade, the shadow toe's lift
-	 * and the bloom-vignette coupling (ShadeLook packs them at FANTASY_POST; see shadeSplitTone in shade_look.metal and
-	 * shadeFinalEncode / shadeFinalScene in shade_post.metal). 0 disables each effect on the GPU with one compare.
+	 * A 0..1 post-effect strength of the style (live, mcopt.shade.fantasy.<name>): the scene grade (the teal-magenta-gold
+	 * three-way split), the shadow toe's lift, the bloom-vignette coupling, the pastel sky and the magic bloom's dispersion
+	 * (ShadeLook packs the first four at FANTASY_POST and the last at FANTASY_MAGIC; see shadeSceneSplit in shade_look.metal,
+	 * sky_lut.metal's shade_lut_fs and shadeFinalScene / shade_bloom_up in shade_post.metal). 0 disables each effect on the GPU
+	 * with one compare.
 	 */
 	public static float pct(String name, float def, float min, float max) {
 		return Live.f(KEY + "." + name, def, min, max);
+	}
+
+	/**
+	 * A magic effect's strength (live, mcopt.shade.fantasy.<name>): the iridescent rim, the glowing mist, the fog's blue motes
+	 * and the magic bloom's dispersion. ShadeLook packs the rim, the mist and the motes at FANTASY_MAGIC.x/y/z (the motes are
+	 * then read by the fog's own march through FogParams.view.y, which is what scatters their light), the dispersion at .w
+	 * (shade_bloom_up in shade_post.metal). 0 disables each effect with one compare.
+	 */
+	public static float magic(String name, float def) {
+		return style() ? Live.f(KEY + "." + name, def, 0f, 1f) : 0f;
 	}
 
 }

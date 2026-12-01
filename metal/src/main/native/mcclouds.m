@@ -492,6 +492,19 @@ void mc_clouds_outputs(CloudState *s, id<MTLTexture> *out) {
 	out[2] = s ? s->hist[s->cur] : nil;
 }
 
+// The 64^3 RGBA8 3D noise the cumulus erode with (7 mips, baked periodically at mc_clouds_new), nil without clouds. The fog
+// module (mc_fog.m, fog.metal) samples it as its own density field: fog and cloud density are the same field, so a fog band
+// and the cloud above it share their shapes rather than merely resembling each other.
+id<MTLTexture> mc_clouds_noise(CloudState *s) {
+	return s ? s->noise : nil;
+}
+
+// The 512^2 RGBA8 weather map the cumulus cells come from (r regional coverage, g the cells, b the cirrus, a fine detail),
+// mipmapped. The fog samples it at a multiple of its frequency to size its banks: see mc_fog.m / fog.metal.
+id<MTLTexture> mc_clouds_weather(CloudState *s) {
+	return s ? s->weather : nil;
+}
+
 // (parallel compile, mcopt.metal.shade.ShadeCompile) mc_clouds_new's pipelines, built from lib (the clouds source compiled
 // with the same options) through the same helpers, so with the same descriptors, and released again: run off the render
 // thread before the clouds start, it leaves them in Metal's shader cache for mc_clouds_new. Returns how many failed.
