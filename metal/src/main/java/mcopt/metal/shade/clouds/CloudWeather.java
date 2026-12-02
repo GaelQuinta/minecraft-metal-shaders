@@ -34,8 +34,12 @@ public final class CloudWeather {
 	static final boolean VANILLA_DIRECTION = !"weather".equalsIgnoreCase(System.getProperty("mcopt.shade.clouds.windDir", "vanilla").trim());
 	/** (1.1) The player's coverage offset and type last frame (a change takes the new coverage and type at once). */
 	private float lastUserCoverage, lastUserType = -1f;
+	/** (clear skies) The player's clear-day share last frame (a change shows at once, as the coverage setting). */
+	private float lastClearDays = -1f;
+	/** (clear skies) clearSky's answer this frame. */
+	private final float[] clearOut = new float[2];
 
-	/** Day values: humidity, warmth, wind, cirrus, wind angle (radians), altocumulus (2026-11). */
+	/** Day values: humidity, warmth, wind, cirrus, wind angle (radians), altocumulus (2026-11), clear-day roll (clear skies). */
 	static float[] day(long day, long seed) {
 		long h = mix(day * 0x9E3779B97F4A7C15L + seed * 0xD1B54A32D192ED03L + 0x2545F4914F6CDD1DL);
 		float humidity = unit(h);
@@ -44,7 +48,76 @@ public final class CloudWeather {
 		float cirrus = unit(h = mix(h));
 		float angle = unit(mix(h)) * 6.2831853f;
 		float alto = unit(mix(mix(h))); // (2026-11, after the others: they stay as they were)
-		return new float[] {humidity, warmth, wind, cirrus, angle, alto};
+		float clear = unit(mix(mix(mix(h)))); // (clear skies, after the others too)
+		return new float[] {humidity, warmth, wind, cirrus, angle, alto, clear};
+	}
+
+	/**
+	 * (clear skies) Whether day (the world's day number: 0 = from the sunrise of day 0) is a clear one, for the player's share of
+	 * clear days (CloudConfig.clearDays): its own roll among the day values, so a day keeps its answer. Its night is clear too
+	 * (it turns over the next morning, CLEAR_FROM..CLEAR_TO), and the aurora is likelier on it (dims.AuroraNights).
+	 */
+	public static boolean clearDay(long day, long seed, float share) {
+		return day(day, seed)[6] < share;
+	}
+
+	/** (clear skies) A clear day's coverage: spotless at the low end, a few small cumulus at the high one (clearCover). */
+	static final float CLEAR_COVER_MIN = 0.02f, CLEAR_COVER_MAX = 0.12f;
+	/**
+	 * (clear skies) The clear sky's turnover around a sunrise (06:00), in days: from 05:00 (the aurora fades from about 05:10 to
+	 * 05:45, still in the night's sky: the clouds are only about a tenth of the way by then) to 09:00, so the new day's clouds
+	 * build, or the night's burn off, through the morning.
+	 */
+	static final double CLEAR_FROM = -1.0 / 24.0, CLEAR_TO = 3.0 / 24.0;
+	/** (clear skies) The day values' blend at midnight (update's w at u 0.75, 00:00): the night's humidity (nightHumidity). */
+	static final float MIDNIGHT = smoothstep(0.55f, 1.0f, 0.75f);
+
+	/**
+	 * (clear skies) A clear day's cap on the daily weather's coverage, by its roll: from spotless (CLEAR_COVER_MIN) to a few small
+	 * cumulus (CLEAR_COVER_MAX), so clear days differ too. The roll is uniform over the clear days and the days just inside the
+	 * share are the cloudiest, so raising the share brings new clear days in at that end. NaN on a day that isn't clear.
+	 */
+	static float clearCover(long day, long seed, float share) {
+		float r = day(day, seed)[6];
+		return r < share ? CLEAR_COVER_MIN + (CLEAR_COVER_MAX - CLEAR_COVER_MIN) * (r / share) : Float.NaN;
+	}
+
+	/**
+	 * (clear skies) The clear sky at days (the world's clock in days, 0 = sunrise of day 0) over the daily weather's coverage
+	 * cov: out[0] how clear (1 on a clear day and its night, 0 on the others), out[1] the coverage (a clear day's cap on cov).
+	 * Both turn over the next morning, CLEAR_FROM..CLEAR_TO, unlike the other day values (from 19:00 to sunrise).
+	 */
+	static void clearSky(double days, long seed, float share, float cov, float[] out) {
+		long sunrise = Math.round(days); // the nearest one (the turnover stays well inside half a day of it)
+		double t = days - sunrise;
+		long before = (long) Math.floor(days), after = before;
+		float turn = 0f;
+		if (t > CLEAR_FROM && t < CLEAR_TO) {
+			before = sunrise - 1;
+			after = sunrise;
+			turn = smoothstep((float) CLEAR_FROM, (float) CLEAR_TO, (float) t);
+		}
+		float capB = clearCover(before, seed, share), capA = clearCover(after, seed, share);
+		out[0] = lerp(Float.isNaN(capB) ? 0f : 1f, Float.isNaN(capA) ? 0f : 1f, turn);
+		out[1] = lerp(Float.isNaN(capB) ? cov : Math.min(cov, capB), Float.isNaN(capA) ? cov : Math.min(cov, capA), turn);
+	}
+
+	/**
+	 * The daily weather's coverage from its humidity and warmth, 0.10..0.72: fair-weather days stay open, humid ones crowd, warm
+	 * dry ones open up a little more. (2026-12) That last dip ramps in around warmth 0.7 and humidity 0.35, 0.05 on each side,
+	 * instead of a hard cut: the night's blend of two days crossed the cut, and on about one night in five the coverage dropped
+	 * by 0.12 within a few seconds and came back a little later.
+	 */
+	static float baseCover(float humidity, float warmth) {
+		return 0.22f + 0.5f * humidity - 0.12f * smoothstep(0.65f, 0.75f, warmth) * (1f - smoothstep(0.3f, 0.4f, humidity));
+	}
+
+	/**
+	 * (clear skies) The daily weather's humidity at midnight of night day (between day and day + 1), 0..1: how cloudy that night
+	 * is, before the clear days and rain. Symmetric about 0.5 (a blend of two uniform days). For dims.AuroraNights.
+	 */
+	public static float nightHumidity(long day, long seed) {
+		return lerp(day(day, seed)[0], day(day + 1, seed)[0], MIDNIGHT);
 	}
 
 	/**
@@ -66,7 +139,7 @@ public final class CloudWeather {
 		// style's vanilla drift); the tops' shear and the cloud shadows follow the same vector
 		if (VANILLA_DIRECTION) { dx = 1f; dz = 0f; dl = 1f; }
 		// fair-weather days stay open; humid ones crowd; warm humid windy days tower
-		float cov = 0.22f + 0.5f * humidity - (warmth > 0.7f && humidity < 0.35f ? 0.12f : 0f);
+		float cov = baseCover(humidity, warmth);
 		float typ = clamp01(0.15f + 0.75f * humidity * warmth + 0.35f * wind - 0.1f);
 		float cirrusAmount = clamp01(cir * 1.3f - 0.25f) * (1f - 0.5f * humidity) + 0.1f;
 		// (2026-11) the altocumulus: none on about one day in six, a full field on about one in six, some in between; less on humid
@@ -78,9 +151,20 @@ public final class CloudWeather {
 		float userCoverage = CloudConfig.userCoverage(), userType = CloudConfig.userType();
 		cov = clamp01(cov + userCoverage);
 		if (userType >= 0f) typ = clamp01(userType);
-		boolean userChanged = userCoverage != this.lastUserCoverage || userType != this.lastUserType;
+		float clearShare = CloudConfig.clearDays();
+		boolean userChanged = userCoverage != this.lastUserCoverage || userType != this.lastUserType || clearShare != this.lastClearDays;
 		this.lastUserCoverage = userCoverage;
 		this.lastUserType = userType;
+		this.lastClearDays = clearShare;
+		// (clear skies) a clear day (the player's share of days, by the day's own roll): none or a few small, flat fair-weather
+		// cumulus (clearCover), no altocumulus, thinner cirrus. Unlike the other day values it holds through its night (the
+		// aurora's likelier on it, dims.AuroraNights) and turns over the next morning, 05:00 to 09:00
+		clearSky(days, seed, clearShare, cov, this.clearOut);
+		float clear = this.clearOut[0];
+		cov = this.clearOut[1];
+		if (userType < 0f) typ = lerp(typ, Math.min(typ, 0.3f), clear); // (a shape the player forced stays)
+		altoAmount *= 1f - clear;
+		cirrusAmount *= 1f - 0.6f * clear;
 		// rain: overcast, darker; thunder: towering storm clouds
 		cov = cov + (0.92f - cov) * rain;
 		typ = lerp(typ, 0.9f, thunder);
