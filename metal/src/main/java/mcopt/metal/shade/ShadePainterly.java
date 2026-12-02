@@ -24,18 +24,33 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The Fantasy style's painterly brush (fantasy.metal): a structure-tensor pass and an 8-sector oriented Kuwahara pass over the
- * HDR world, encoded between the TAA resolve and bloom.
+ * HDR world, encoded between the TAA resolve and bloom. The same Kuwahara pass also paints the SKY with sweeping strokes.
  *
- * <p>Cost when off is zero, by construction: with {@code mcopt.shade.fantasy.painterly} at 0 (the default) the textures are
- * never allocated and neither pass is encoded, and the whole thing is one branch per frame on the CPU. Turned on, the tensor
- * pass runs at half size and the Kuwahara at the image's size (48 taps), both in scene radiance, so the tone map keeps the
- * strokes. The brush radius (2.0..5.0 px, {@code mcopt.shade.fantasy.brush}) shrinks with distance in the shader, which keeps
- * far hillsides readable and the dependent-read loop short on M-series GPUs.
+ * <p>Cost when off is zero, by construction: with {@code mcopt.shade.fantasy.painterly} AND {@code
+ * mcopt.shade.fantasy.paintedSky} both at 0 (the defaults) the textures are never allocated and the pass is not encoded, and
+ * the whole thing is one branch per frame on the CPU. Turned on, the tensor pass runs at half size and the Kuwahara at the
+ * image's size (48 taps), both in scene radiance, so the tone map keeps the strokes. The brush radius (2.0..5.0 px,
+ * {@code mcopt.shade.fantasy.brush}) shrinks with distance in the shader, which keeps far hillsides readable and the
+ * dependent-read loop short on M-series GPUs.
+ *
+ * <p><b>The painted sky</b> ({@code mcopt.shade.fantasy.paintedSky}) rides on the same pass, not one of its own: that pass
+ * already reads the depth, so it already knows which pixels are sky, and folding the painting in here means the sky costs no
+ * extra full-resolution target and no extra full-resolution read+write. It is independent of the brush setting: the fragment
+ * paints the sky before it checks the brush's strength, so {@code painterly=0} with {@code paintedSky>0} paints the sky and
+ * leaves the world alone (the tensor pass is skipped, since nothing reads it then). It is a MODEL of strokes rather than a
+ * filter over the sky: the strokes are bands at constant latitude (so they curve like a dome), each with its own slightly
+ * different value and hue, with bristle streaks inside it. Five hashes per sky pixel, no texture reads.
+ *
+ * <p>The first version of the painted sky was a filter (a domain-warped noise field with a brush applied along it) and it was
+ * ruinously expensive: twelve taps, each evaluating the field three times, each field evaluation eight value-noise samples
+ * of four hashes apiece - about 1,200 hash operations PER SKY PIXEL, and a second full-resolution target. The model above
+ * replaced all of it with five hashes and no extra memory.
  *
  * <p>Install it once ({@link #install()}, from the shade setup) and it stays out of the way until the setting is changed.
  */
 public final class ShadePainterly {
-	public static final int PARAMS_SIZE = 32;
+	/** The params buffer's size: three float4s (the brush's, the depth's and the sky's own). */
+	public static final int PARAMS_SIZE = 48;
 	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(PARAMS_SIZE).order(ByteOrder.LITTLE_ENDIAN);
 	private static final ByteBuffer TENSOR_PARAMS = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 
@@ -66,11 +81,22 @@ public final class ShadePainterly {
 	private static long filter(ShadePost.Context c, long scene) {
 		frame++;
 		releaseRetired();
-		if (Fantasy.painterly() <= 0f || c.depth() == 0) return 0; // no depth: the brush needs to know the sky
+		// The painted sky rides on the brush's pass (that pass already reads the depth, so it already knows which pixels are
+		// sky), but it does NOT need the brush itself: the sky is painted by its own model before the brush's loop, and the
+		// fragment returns as soon as the brush's strength is 0. So either setting alone turns this pass on. With the brush
+		// at 0 the tensor pass is skipped (nothing samples it) and the painted sky still applies: a user who wants a painted
+		// sky but an unpainted world sets painterly=0 and paintedSky>0 and gets exactly that.
+		boolean brushOn = Fantasy.painterly() > 0f;
+		boolean skyOn = Fantasy.paintedSky() > 0f;
+		if ((!brushOn && !skyOn) || c.depth() == 0) return 0; // no depth: the pass needs to know which pixels are sky
 		try {
 			if (!ready()) return 0;
 			int w = ShadeRender.width(scene), h = ShadeRender.height(scene);
 			if (w <= 0 || h <= 0) return 0;
+			// q: xy the live part of the depth texture this image maps into (TAAU: the scene is the output-size history, the
+			// depth this frame's live sub-rect), w 1 = the depth is this frame's jittered raster (f.jitter applies)
+			boolean live = (float) c.width() != w;
+			float qx = (float) c.width() / w, qy = (float) c.height() / h;
 			int tw = Math.max(1, w / 2), th = Math.max(1, h / 2);
 			if (tensor == 0 || tw != tensorW || th != tensorH) {
 				retire(tensor);
@@ -87,14 +113,20 @@ public final class ShadePainterly {
 			}
 			TENSOR_PARAMS.clear();
 			TENSOR_PARAMS.putFloat(1f / w).putFloat(1f / h).putFloat(0f).putFloat(0f).flip();
-			ShadeRender.pass(c.enc(), psoTensor, tensor, ShadeRender.DONT_CARE, new long[] {scene}, TENSOR_PARAMS, "mcopt shade: painterly tensor");
-			// q: xy the live part of the depth texture this image maps into (TAAU: the scene is the output-size history, the
-			// depth this frame's live sub-rect), w 1 = the depth is this frame's jittered raster (f.jitter applies)
-			boolean live = (float) c.width() != w;
+			// The tensor only guides the brush, and the fragment samples it after the strength check: with the brush at 0 the
+			// texture is bound but never read, so the pass that fills it would be work for nothing.
+			if (brushOn) {
+				ShadeRender.pass(c.enc(), psoTensor, tensor, ShadeRender.DONT_CARE, new long[] {scene}, TENSOR_PARAMS, "mcopt shade: painterly tensor");
+			}
 			PARAMS.clear();
+			// p: x brush radius (px), y painterly strength, z paper grain, w the distance (blocks) where the brush has shrunk to
+			// its smallest. q: xy the live part of the depth, w 1 = the depth is this frame's jittered raster.
+			// r: the painted sky's own settings (x the strokes' count, y the strength, z the wander, w the seed).
 			PARAMS.putFloat(Fantasy.brushRadius()).putFloat(Fantasy.painterly()).putFloat(Fantasy.grain())
 				.putFloat(Fantasy.v("paintFade", 96f, 16f, 512f))
-				.putFloat((float) c.width() / w).putFloat((float) c.height() / h).putFloat(live ? 1f : 0f).putFloat(0f).flip();
+				.putFloat(qx).putFloat(qy).putFloat(live ? 1f : 0f).putFloat(0f)
+				.putFloat(skyOn ? Fantasy.paintedSkyStrokes() : 0f).putFloat(Fantasy.paintedSky())
+				.putFloat(Fantasy.paintedSkyWander()).putFloat(0f).flip();
 			ShadeRender.pass(c.enc(), psoPaint, painted, ShadeRender.DONT_CARE, new long[] {scene, tensor, c.depth()}, PARAMS,
 				"mcopt shade: painterly");
 			return painted;
@@ -122,7 +154,7 @@ public final class ShadePainterly {
 			psoPaint = ShadeRender.pipeline(library, "shade_painterly_vs", "shade_painterly", ShadeRender.RGBA16F, 0);
 			ShadeCompile.setup("painterly brush", t0);
 			System.out.println("[mcopt] shade: painterly brush ready (brush " + Fantasy.brushRadius() + " px, strength "
-				+ Fantasy.painterly() + ")");
+				+ Fantasy.painterly() + ", painted sky " + Fantasy.paintedSky() + ")");
 			return true;
 		} catch (RuntimeException e) {
 			failed = true;

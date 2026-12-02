@@ -53,8 +53,21 @@ public final class ShadeVl {
 	private static final int PARAM_BYTES = 528; // VlParams (vl.metal), 33 x float4 since 2026-11 (air9; mcvl.m copies up to 640)
 	private static final int ERR = 2048;
 	private static final float SEA = 63f;
-	/** M2: the open-air medium = the base's haze / mist sigma x these (see pack). */
-	private static final float HDR_HAZE = 4.6f, HDR_MIST = 4.2f;
+	/**
+	 * M2: the open-air medium = the base's haze / mist sigma x these (see pack).
+	 *
+	 * HDR_HAZE 4.6 -> 1.6 (2026-11, "the fog doesn't appear"), alongside the base haze going up 6x (ShadeLook.HAZE_SIGMA).
+	 * This marcher does not answer density linearly -- it integrates the optical depth through 1 - exp(-tau) -- so leaving
+	 * 4.6 would have taken it to tau 1.31 over 256 blocks (transmittance 0.27): a fog wall, and exactly the "milky veil"
+	 * the look below was tuned away from.
+	 *
+	 * 1.6 is NOT a neutral compensation: it roughly doubles this marcher's own optical depth, tau 0.218 -> 0.454 over 256
+	 * blocks (T 0.80 -> 0.63). That is deliberate -- the marcher is the volumetric part the fog was missing, and doubling
+	 * is what makes it read as a body of air -- while staying far short of the wall 4.6 would have given. If the shafts
+	 * come out too heavy, HDR_HAZE is the one knob: 0.77 would hold the old optical depth exactly.
+	 * HDR_MIST is unchanged: the mist layer's density did not move.
+	 */
+	private static final float HDR_HAZE = 1.6f, HDR_MIST = 4.2f;
 	/**
 	 * M2 look (tuned in game against VL off and Complementary, bench vi*): HDR shows the in-scattering without M1's curve
 	 * compressing it, so the shafts are scaled down (air, under water), the canopy mist's grey veil and its extinction are

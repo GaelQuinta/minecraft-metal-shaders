@@ -45,6 +45,32 @@ fragment half4 shade_lut_fs(ShadeLutOut in [[stage_in]], constant ShadeFrame &f 
 		float w = rose * (0.55 + 0.45 * toward) * (1.0 - 0.3 * smoothstep(0.55, 1.0, dir.y)) * smoothstep(0.03, 0.2, dir.y);
 		sky = mix(sky, l * tint, w);
 	}
+	// (fantasy style) The pastel sky (Fantasy.pct("pastelSky"), ShadeLook.fantasyPost.w). A sky's two dials are how bright it is
+	// and how much colour it carries, and pastel is the one corner every other control here moves away from: the gold, rose and
+	// blue-hour terms all push CHROMA, so a high, soft storybook sky had no way to be asked for.
+	//
+	// Two steps. First the chroma is pulled out at constant luminance, so at a full pull the hue is kept and only its distance
+	// from neutral shrinks, toward a faint violet-white rather than a flat grey. Then the high sky is lifted by up to 18%,
+	// weighted toward what is already bright: a pastel sky is also a HIGH one, and that small brightening is the half of it that
+	// no amount of desaturation buys. The lift is the only thing here that moves exposure, and it only reaches the top of the
+	// dome, so what the sky lights the world with is otherwise left alone.
+	//
+	// It runs AFTER the rose and the blue-hour gain, so a pastel evening is still a pink evening: the warm hues survive, thin. It
+	// is baked into the LUT, not applied to the finished frame, so the water's reflections, the fog fading into the sky behind
+	// terrain and the clouds' sky light all agree with the sky above them (no seam at the horizon).
+	float pastel = L.fantasyPost.w;
+	if (pastel > 0.0) {
+		float3 lw = float3(0.2126, 0.7152, 0.0722);
+		float l = dot(sky, lw);
+		// the tint the colour is pulled toward: very slightly cool and violet, never a neutral grey. Normalised by its own
+		// luma, so at a full pull the sky keeps exactly the brightness it had and only its chroma has moved.
+		float3 pale = float3(0.94, 0.96, 1.10);
+		pale *= l / max(dot(pale, lw), 1e-4);
+		float k = saturate(pastel);
+		sky = mix(sky, pale, k);
+		// and the high sky lifted, most where the sky is already bright: a soft, open vault
+		sky *= 1.0 + k * 0.18 * smoothstep(0.3, 1.0, saturate(l / max(l + 1.0, 1e-3)));
+	}
 	// Apply also to the art tint added above, so reducing the atmospheric chroma can't be undone by the rose overlay.
 	return half4(half3(min(shadeAwaySunset(sky, dir, f), 60000.0)), 1.0h);
 }

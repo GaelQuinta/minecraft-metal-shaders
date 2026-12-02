@@ -32,6 +32,8 @@ final class CloudNative {
 	private static final MethodHandle SIZE = fn("mc_clouds_size", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT);
 	private static final MethodHandle RENDER = fn("mc_clouds_render", null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
 	private static final MethodHandle OUTPUTS = fn("mc_clouds_outputs", null, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle NOISE = fn("mc_clouds_noise", JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle WEATHER = fn("mc_clouds_weather", JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle TIMES = fn("mc_clouds_times", null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle FREE = fn("mc_clouds_free", null, JAVA_LONG);
 	private static final MethodHandle VANILLA = fn("mc_clouds_vanilla", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
@@ -123,6 +125,27 @@ final class CloudNative {
 	static void outputs(long state, long out) {
 		try {
 			OUTPUTS.invokeExact(state, out);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	/**
+	 * The 64^3 3D noise the cumulus erode with (0 without clouds). The fog module (mcopt.metal.shade.fog) samples it as its
+	 * own density field, so a fog band and the cloud above it share their shapes instead of merely resembling each other.
+	 */
+	static long noise(long state) {
+		try {
+			return (long) NOISE.invokeExact(state);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	/** The 512^2 weather map the cumulus cells come from (0 without clouds); the fog samples it for its banks. */
+	static long weather(long state) {
+		try {
+			return (long) WEATHER.invokeExact(state);
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}

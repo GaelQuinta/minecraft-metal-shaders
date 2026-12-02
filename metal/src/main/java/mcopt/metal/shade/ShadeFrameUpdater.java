@@ -301,6 +301,9 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.clouds.ShadeClouds.ON && ShadeConfig.HDR && !ShadeBindings.fallback()) {
 			mcopt.metal.shade.clouds.ShadeClouds.update(ShadeBindings.ctx(), enc, f, ShadeBindings.currentLook());
 		}
+		// cloudlike fog: registers its before-tonemap hook (the work happens there, on the HDR scene with the depth still live)
+		// and publishes this frame's haze scale for ShadeLook. After the clouds: it marches their noise texture.
+		if (mcopt.metal.shade.fog.ShadeFog.on() && ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.fog.ShadeFog.frame(f, LOOK);
 		// FT1: Distant Horizons' own SSAO / TAA / vanilla fade off while the shade frame runs (back to its settings otherwise)
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(ShadeConfig.HDR && !ShadeBindings.fallback());
 		// M3 dynamic lights: this frame's lights into their ring slot, occupancy refresh, visibility volumes (before the world)
