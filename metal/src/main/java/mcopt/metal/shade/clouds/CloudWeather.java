@@ -103,6 +103,16 @@ public final class CloudWeather {
 	}
 
 	/**
+	 * The daily weather's coverage from its humidity and warmth, 0.10..0.72: fair-weather days stay open, humid ones crowd, warm
+	 * dry ones open up a little more. (2026-12) That last dip ramps in around warmth 0.7 and humidity 0.35, 0.05 on each side,
+	 * instead of a hard cut: the night's blend of two days crossed the cut, and on about one night in five the coverage dropped
+	 * by 0.12 within a few seconds and came back a little later.
+	 */
+	static float baseCover(float humidity, float warmth) {
+		return 0.22f + 0.5f * humidity - 0.12f * smoothstep(0.65f, 0.75f, warmth) * (1f - smoothstep(0.3f, 0.4f, humidity));
+	}
+
+	/**
 	 * (clear skies) The daily weather's humidity at midnight of night day (between day and day + 1), 0..1: how cloudy that night
 	 * is, before the clear days and rain. Symmetric about 0.5 (a blend of two uniform days). For dims.AuroraNights.
 	 */
@@ -129,7 +139,7 @@ public final class CloudWeather {
 		// style's vanilla drift); the tops' shear and the cloud shadows follow the same vector
 		if (VANILLA_DIRECTION) { dx = 1f; dz = 0f; dl = 1f; }
 		// fair-weather days stay open; humid ones crowd; warm humid windy days tower
-		float cov = 0.22f + 0.5f * humidity - (warmth > 0.7f && humidity < 0.35f ? 0.12f : 0f);
+		float cov = baseCover(humidity, warmth);
 		float typ = clamp01(0.15f + 0.75f * humidity * warmth + 0.35f * wind - 0.1f);
 		float cirrusAmount = clamp01(cir * 1.3f - 0.25f) * (1f - 0.5f * humidity) + 0.1f;
 		// (2026-11) the altocumulus: none on about one day in six, a full field on about one in six, some in between; less on humid
