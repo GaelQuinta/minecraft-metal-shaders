@@ -310,13 +310,20 @@ public final class ShadeDims {
 		}
 		long day = Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L); // a night belongs to the day it starts in (1.2.7, audit D1: days
 			// from noon to noon; "+ 6000" turned the day over at midnight, 18000, so a night's aurora chance flipped halfway through)
-		float chance = mcHash(day) < 0.35f ? 1f : 0f;
-		// auto (Gael, 2026-10-08, "frecuentes"): every clear night in cold biomes (0.6 in cool ones), and on about one night in
-		// three anywhere else at half strength; rare = M3's auto (cold biomes, those nights only); always = every night
+		// (clear skies) the aurora follows the daily weather (AuroraNights): mostly on clear nights (the night of a clear day), on
+		// cloudy ones likelier the drier, as often overall as before. Only when the clouds drawn follow the weather (vanilla's or
+		// none: the nights as before)
+		float share = mcopt.metal.shade.clouds.ShadeClouds.followsWeather() ? mcopt.metal.shade.clouds.CloudConfig.clearDays() : 0f;
+		int tonight = AuroraNights.tonight(day, share, mcopt.metal.shade.clouds.CloudConfig.SEED);
+		float chance = (tonight & AuroraNights.MILD) != 0 ? 1f : 0f;
+		float coldNight = (tonight & AuroraNights.COLD) != 0 ? 1f : 0f;
+		// auto (Gael, 2026-10-08, "frecuentes"): every clear night in cold biomes (0.6 in cool ones; (clear skies) and half the
+		// cloudy ones), and on about one night in three anywhere else at half strength; rare = M3's auto (cold biomes, those
+		// nights only); always = every night
 		float want = switch (DimsConfig.aurora()) {
 			case 2 -> 1f;
 			case 3 -> cold * chance;
-			default -> Math.max(cold, 0.5f * chance);
+			default -> Math.max(cold * coldNight, 0.5f * chance);
 		};
 		float night = 1f - smooth(-0.22f, -0.06f, f.sunDir.y);
 		want *= night * (1f - f.rain);
@@ -385,14 +392,6 @@ public final class ShadeDims {
 	}
 
 	// ---- helpers ---------------------------------------------------------------------------------------------------------
-	private static float mcHash(long day) {
-		long x = day * 0x9E3779B97F4A7C15L + 0x632BE59BD9B4E019L;
-		x ^= x >>> 31;
-		x *= 0xBF58476D1CE4E5B9L;
-		x ^= x >>> 29;
-		return (x >>> 40) / (float) (1L << 24);
-	}
-
 	private static float[] srgbLin(int hex) {
 		float[] c = {((hex >> 16) & 255) / 255f, ((hex >> 8) & 255) / 255f, (hex & 255) / 255f};
 		for (int i = 0; i < 3; i++) c[i] = c[i] <= 0.04045f ? c[i] / 12.92f : (float) Math.pow((c[i] + 0.055f) / 1.055f, 2.4f);
