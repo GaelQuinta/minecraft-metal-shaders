@@ -19,10 +19,15 @@ package mcopt.metal.shade.clouds;
  * The daily weather of the sky (bible E05, original): every Minecraft day gets its own humidity, warmth and wind from a
  * hash of the day number (and mcopt.shade.clouds.seed), so some days are clear with a few small fair-weather cumulus,
  * others crowded with tall ones, with streaky cirrus or without, calm or windy. The day's values hold from morning to
- * evening and change overnight (smoothly, between dusk and the next sunrise). Rain and thunder take over on top: coverage
- * closes in, bases darken, storms tower. Cosmetic and per client. Pure maths, no game types.
+ * evening and change overnight (smoothly, between dusk and the next sunrise). Rain and thunder take over on top: the sky
+ * closes into one continuous deck (coverage above 1), bases darken, storms tower. Cosmetic and per client. Pure maths, no game types.
  */
 public final class CloudWeather {
+	/**
+	 * (overcast) The coverage rain and thunder take the sky to. Above 1 the cells merge into one continuous deck; the thinnest
+	 * regions (the weather map's r at its lowest, -0.275) close from 1.4, so 1.6 leaves a margin.
+	 */
+	static final float RAIN_COVER = 1.6f;
 	/** Smoothed values for this frame. */
 	public float coverage = 0.45f, type = 0.5f, cirrus = 0.4f, storm, windSpeed = 4f;
 	/** (2026-11) The day's altocumulus amount (0..1; CloudParams x the player's mcopt.shade.clouds.alto). */
@@ -165,8 +170,8 @@ public final class CloudWeather {
 		if (userType < 0f) typ = lerp(typ, Math.min(typ, 0.3f), clear); // (a shape the player forced stays)
 		altoAmount *= 1f - clear;
 		cirrusAmount *= 1f - 0.6f * clear;
-		// rain: overcast, darker; thunder: towering storm clouds
-		cov = cov + (0.92f - cov) * rain;
+		// (overcast) rain: the sky closes into one continuous deck (coverage above 1), darker; thunder: towering storm clouds
+		cov = cov + (RAIN_COVER - cov) * rain;
 		typ = lerp(typ, 0.9f, thunder);
 		typ = lerp(typ, Math.max(typ, 0.55f), rain);
 		float stormy = Math.max(rain * 0.75f, thunder);

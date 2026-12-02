@@ -114,6 +114,8 @@ public final class CloudParams {
 		float camY = (float) f.cameraY;
 		put4(b, 160, this.base, this.top, camY, 1f / (2f * CURVATURE_RADIUS));
 		float storm = w.storm;
+		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good
+		float closed = smoothstep(1f, 1.35f, w.coverage);
 		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale)
 		put4(b, 176, w.coverage, w.type, sigma, 0.78f);
 		if (this.vanillaCells) {
@@ -227,7 +229,8 @@ public final class CloudParams {
 		float yRef = this.shadowRefY;
 		float relX = (float) (this.shadowOriginX - f.cameraX), relZ = (float) (this.shadowOriginZ - f.cameraZ);
 		put4(b, 320, extent, yRef, relX, relZ);
-		put4(b, 336, 0.8f, 0.12f, 0.8f, this.opacity);
+		// (overcast) the silver lining fades out as the deck closes: its HG 0.97 peak drew the sun's disc through the opaque deck
+		put4(b, 336, 0.8f, 0.12f * (1f - closed), 0.8f, this.opacity);
 		// y (FT2.10): the far clouds' bases spread (mcopt.shade.clouds.baseSpread, live: share of the layer's thickness by which a
 		// base rises with the weather map's fine fBm, from ~400 blocks out, full from ~1500; 0 = every base on the layer's floor,
 		// FT2.9; 0.25: no more stacked plates toward the sunset horizon, ft210-t13/t14)
