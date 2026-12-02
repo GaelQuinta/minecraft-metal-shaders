@@ -262,11 +262,13 @@ render3dHud -> ShadePost.beforeHand hooks:
   mean/deviation: `cloudpreview ... stats`), so coverage c covers about c of the sky.
   Rain and thunder take the coverage to 1.6 (`CloudWeather.RAIN_COVER`): above 1 the cells merge into one continuous
   deck, and the thinnest regions close from about 1.4, so the sky has no gaps.
-- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows),
-  4 multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver
-  lining peak (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky
-  light from above through what is left above (one sample) and bounce from below, the light at the layer from the sky model at the cloud's altitude (sunset light lingers),
-  then the moon. Aerial perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured).
+- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows), 4
+  multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver lining peak
+  (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky light from
+  above through what is left above (one sample) and bounce from below (both dying out 2.5x faster in thunder, for a dark,
+  mottled base), the light at the layer from the sky model at the cloud's altitude (sunset light lingers), then the moon. Aerial
+  perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured; shorter in rain,
+  except under a closed deck, which has no clear sky behind it).
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to
