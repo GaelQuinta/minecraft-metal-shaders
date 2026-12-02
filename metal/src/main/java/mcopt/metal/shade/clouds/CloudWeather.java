@@ -25,7 +25,7 @@ package mcopt.metal.shade.clouds;
 public final class CloudWeather {
 	/**
 	 * (overcast) The coverage rain and thunder take the sky to. Above 1 the cells merge into one continuous deck; the thinnest
-	 * regions (the weather map's r at its lowest, -0.275) close from 1.4, so 1.6 leaves a margin.
+	 * regions (the regional offset at its lowest, -0.275) close from 1.4, so 1.6 leaves a margin.
 	 */
 	static final float RAIN_COVER = 1.6f;
 	/** Smoothed values for this frame. */
