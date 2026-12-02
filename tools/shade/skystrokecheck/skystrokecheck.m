@@ -12,16 +12,19 @@
 //   5. the strokes DO NOT MOVE WITH THE CAMERA: the same world direction gives the same paint, whatever the view;
 //   6. the WANDER control does something: the bands' edges drift with the azimuth.
 //
-// How the model's own numbers are read (fantasy.metal):
+// How the model's own numbers are read (fantasy.metal), with A = SHADE_SKY_VAL, B = SHADE_SKY_BRISTLE, C = SHADE_SKY_HUE:
 //
-//   paint.r = (1 + val * 0.055 + hue * 0.020) * f
-//   paint.g = (1 + val * 0.055)          * f
-//   paint.b = (1 + val * 0.055 - hue * 0.022) * f
-//   f      = 1 + (bristle - 0.35) * 0.045          <- the bristles' scalar factor
-//   alpha  = edge * (0.35 + 0.65 * hash(band))     <- no bristle in it
+//   paint.r = (1 + val * A + hue * C) * f
+//   paint.g = (1 + val * A)          * f
+//   paint.b = (1 + val * A - hue * C * 1.1) * f
+//   f      = 1 + (bristle - 0.35) * B               <- the bristles' scalar factor
+//   alpha  = edge * (0.35 + 0.65 * hash(band))      <- no bristle in it
 //
-// so (r - g) / g = hue * 0.020 / (1 + val * 0.055) is the band's own HUE, free of the bristles, and the alpha is a
+// so (r - g) / g = hue * C / (1 + val * A) is the band's own HUE, free of the bristles, and the alpha is a
 // per-band identifier, also free of them. The raw (r - g) is NOT: the bristles scale it along with everything else.
+//
+// See the tolerances block below the helpers: the bounds are written in terms of A, B and C so that changing the stroke's
+// amplitude moves them, rather than failing five checks that were really measuring "the amplitude it used to have".
 //
 // The bands are sampled at their own middles: with 9 strokes over the upper half of the dome, band k's middle is at
 // 5 + 10 * k degrees. With the wander OFF those middles are exact, so every ring is in exactly one band and the band's
@@ -259,13 +262,18 @@ static int runPainterly(id<MTLDevice> dev, id<MTLRenderPipelineState> pipe, cons
 		const float *frame, const float *look, float *out, int w, int h) {
 	NSError *e = nil;
 	// the scene is a flat grey (the sky), the tensor is flat (no edges) and the depth is 0 (reversed Z: 0 is the sky)
+	//
+	// RGBA32Float, NOT RGBA16Float: makeTexture writes the fill as float32 bytes, and a 16-bit-per-channel texture would read
+	// those bits back as garbage (the flat 0.5 scene came out as values around 1.8, which no pixel-to-pixel check noticed but
+	// the closed-form check below does). The fragment declares texture2d<half> and Metal converts on read, so the shader is
+	// unchanged by the format.
 	int n = w * h;
 	float *scene = (float *)malloc(n * 4 * sizeof(float));
 	for (int i = 0; i < n; i++) { scene[i * 4 + 0] = 0.5f; scene[i * 4 + 1] = 0.5f; scene[i * 4 + 2] = 0.5f; scene[i * 4 + 3] = 1.0f; }
 	float *zero4 = (float *)calloc(n * 4, sizeof(float));
 	float *zero1 = (float *)calloc(n, sizeof(float));
-	id<MTLTexture> hdr = makeTexture(dev, MTLPixelFormatRGBA16Float, w, h, scene, 4);
-	id<MTLTexture> tensor = makeTexture(dev, MTLPixelFormatRGBA16Float, w, h, zero4, 4);
+	id<MTLTexture> hdr = makeTexture(dev, MTLPixelFormatRGBA32Float, w, h, scene, 4);
+	id<MTLTexture> tensor = makeTexture(dev, MTLPixelFormatRGBA32Float, w, h, zero4, 4);
 	id<MTLTexture> depth = makeTexture(dev, MTLPixelFormatDepth32Float, w, h, zero1, 1);
 	free(scene);
 	free(zero4);
@@ -310,6 +318,29 @@ static int runPainterly(id<MTLDevice> dev, id<MTLRenderPipelineState> pipe, cons
 		fromRegion:region mipmapLevel:0 slice:0];
 	return 0;
 }
+
+// ---- tolerances -------------------------------------------------------------------------------------------------------
+//
+// This harness checks the SHAPE of the stroke model (a dome, one note per band, hairs along a band, a glaze, world-anchored),
+// not its strength. The strength is fantasy.metal's SHADE_SKY_VAL / _BRISTLE / _HUE, and the bounds below are written in terms
+// of those so they follow the shader instead of being tuned to whatever amplitude it happened to have (they were absolute
+// numbers once, calibrated to val 0.055, and when the amplitude was raised to make the sky actually visible - it was invisible
+// at 0.055 - five checks failed on the old numbers while the model was still correct).
+//
+// The numbers below are what the model can reach given the shader's constants; a change to the shader's amplitude is meant to
+// move these. If a bound fails, work out whether the shader changed or the model broke.
+#define SKY_VAL 0.22      // was 0.055: the amplitude that made the sky invisible
+#define SKY_BRI 0.14      // was 0.045
+#define SKY_HUE 0.06      // was 0.020
+#define SKY_BRI_UP (1.0 + (1.0 - 0.35) * SKY_BRI) // the bristle factor at its brightest
+#define SKY_BRI_DN (1.0 + (0.0 - 0.35) * SKY_BRI) // and at its bareest
+
+// the paint's furthest departure from the sky it tints, per channel, over every band and every bristle phase
+#define SKY_MAXDEPTH ((1.0 + SKY_VAL + SKY_HUE) * SKY_BRI_UP - 1.0)
+// the band-to-band spread of the value note (what must not read as stripes: at 0.54 it is under +-30 % of the sky)
+#define SKY_BANDVAL ((1.0 + SKY_VAL) * SKY_BRI_UP - (1.0 - SKY_VAL) * SKY_BRI_DN)
+// the band-to-band spread of the hue note, as (r - g) / g
+#define SKY_BANDHUE (2.0 * SKY_HUE / (1.0 - SKY_VAL))
 
 // The band's own HUE, free of the bristles: (r - g) / g. The bristles scale all three channels alike, so they cancel.
 #define BAND_HUE(p) (((double)(p)[0] - (double)(p)[1]) / (double)(p)[1])
@@ -401,13 +432,16 @@ int main(int argc, const char **argv) {
 
 			// ---- 3. the BRISTLES vary ALONG a band: on those rings the value must drift (the hairs carry pigment) but
 			// the band's hue must not (a hair is not a new note). A flat blur would have no drift at all.
+			//
+			// The upper bound is the bristles' own reach (SKY_BRI x the 0.35 the hair phase is offset by), doubled: past
+			// that the "hair" is carrying as much as the band's note and the stroke has become a gradient.
 			printf("the largest value drift along a ring: %.5f (the band's hue drift %.8f)\n", worstValue, worstHue);
 			if (worstValue < 0.005) {
 				printf("FAIL: the bristles do not vary along the band (%.5f)\n", worstValue);
 				fails++;
 			}
-			if (worstValue > 0.30) {
-				printf("FAIL: the band is a gradient, not one note (%.5f)\n", worstValue);
+			if (worstValue > 2.0 * SKY_VAL) {
+				printf("FAIL: the band is a gradient, not one note (%.5f > %.5f)\n", worstValue, 2.0 * SKY_VAL);
 				fails++;
 			}
 		}
@@ -433,10 +467,19 @@ int main(int argc, const char **argv) {
 				if (vmax > vhi) vhi = vmax;
 			}
 			printf("the bands' notes: hue from %.6f to %.6f, value from %.4f to %.4f\n", hlo, hhi, vlo, vhi);
+			// The bounds follow the shader's own amplitude (see the tolerances block): the notes must differ at all, and
+			// must stay short of repainting the sky. SKY_BANDHUE / SKY_BANDVAL are what the model can reach at the constants
+			// it is built with; a 15 % margin on top absorbs the hashes' sampling.
 			if (hhi - hlo < 0.002) { printf("FAIL: the bands do not differ in hue (%.6f)\n", hhi - hlo); fails++; }
-			if (hhi - hlo > 0.05) { printf("FAIL: the bands are too different to be one painting (%.6f)\n", hhi - hlo); fails++; }
+			if (hhi - hlo > SKY_BANDHUE * 1.15) {
+				printf("FAIL: the bands are too different to be one painting (%.6f > %.6f)\n", hhi - hlo, SKY_BANDHUE * 1.15);
+				fails++;
+			}
 			if (vhi - vlo < 0.004) { printf("FAIL: the bands do not differ in value (%.5f)\n", vhi - vlo); fails++; }
-			if (vhi - vlo > 0.25) { printf("FAIL: the bands are too different in value to be one painting (%.5f)\n", vhi - vlo); fails++; }
+			if (vhi - vlo > SKY_BANDVAL * 1.15) {
+				printf("FAIL: the bands are too different in value to be one painting (%.5f > %.5f)\n", vhi - vlo, SKY_BANDVAL * 1.15);
+				fails++;
+			}
 		}
 
 		// ---- 4. the paint is a GLAZE near 1: it must tint the sky, not repaint it, and its coverage must be a valid alpha.
@@ -450,7 +493,12 @@ int main(int argc, const char **argv) {
 				if (a > maxA) maxA = a;
 			}
 			printf("the paint's largest departure from 1: %.4f, its coverage from %.4f to %.4f\n", maxdev, minA, maxA);
-			if (maxdev > 0.15) { printf("FAIL: the paint is not a glaze (%.4f)\n", maxdev); fails++; }
+			// The glaze bound: the paint tints the sky, it does not repaint it. What "repaint" means is set by the
+			// shader's amplitude (SKY_MAXDEPTH), not by a number that only suited the old, invisible one.
+			if (maxdev > SKY_MAXDEPTH * 1.15) {
+				printf("FAIL: the paint is not a glaze (%.4f > %.4f)\n", maxdev, SKY_MAXDEPTH * 1.15);
+				fails++;
+			}
 			if (minA < 0.0 || maxA > 1.0) { printf("FAIL: the coverage is not an alpha (%.4f..%.4f)\n", minA, maxA); fails++; }
 		}
 
@@ -512,7 +560,10 @@ int main(int argc, const char **argv) {
 					if (d > maxDev) maxDev = d;
 				}
 			}
-			if (maxDev > 0.15) { printf("FAIL: the paint is not a glaze at the edges (%.4f)\n", maxDev); fails++; }
+			if (maxDev > SKY_MAXDEPTH * 1.15) {
+				printf("FAIL: the paint is not a glaze at the edges (%.4f > %.4f)\n", maxDev, SKY_MAXDEPTH * 1.15);
+				fails++;
+			}
 			free(edgeDirs);
 			free(edgeOn);
 			free(edgeOff);
@@ -675,19 +726,56 @@ int main(int argc, const char **argv) {
 					}
 					if (d > worstPaint) worstPaint = d;
 				}
+				// The paint difference between two matched pixels is the LOOSE check, and it must stay loose: the two
+				// pixels see directions up to a degree apart, and the bristles have a period of about 1.9 degrees, so their
+				// phases can be opposite and the paint differs by its full range. It is reported, and bounded by half a
+				// band's step (SKY_BANDVAL / 2): beyond that the two pixels would be in different BANDS, which would be a
+				// screen-anchored model. The exact check is the one below it.
 				printf("the production path: %d of %d pixels matched the same world direction, the largest angle %.4f degrees, the largest paint difference %.6f\n",
 					matched, examined, worstAngle, worstPaint);
 				if (matched < examined / 4) {
 					printf("FAIL: the two cameras barely overlap (only %d of %d pixels matched)\n", matched, examined);
 					fails++;
 				}
-				// The tolerance: two pixels that see nearly the same direction do NOT see exactly the same one (the pixel
-				// grid quantises it), and the bristles are a high-frequency function of the azimuth, so their own value
-				// differs by its full range (0.045) between the two. The coverage's soft edge adds a little more. Measured:
-				// the real model reaches 0.067, a screen-space band reaches 0.159. The tolerance sits between them.
-				if (worstPaint > 0.10) {
-					printf("FAIL: the painted sky is not the same world direction under two cameras (%.6f)\n", worstPaint);
+				if (worstPaint > SKY_BANDVAL * 0.5) {
+					printf("FAIL: the painted sky is in different bands under two cameras (%.6f > %.6f)\n",
+						worstPaint, SKY_BANDVAL * 0.5);
 					fails++;
+				}
+
+				// THE EXACT CHECK: the fragment must paint a pixel with the model's own value for the world direction that
+				// pixel sees. That is a closed form and needs no tolerance for bristle phase, because it uses each pixel's
+				// OWN direction rather than a nearby pixel's.
+				//
+				// The fragment's sky path is: base = mix(base, base * paint, cover * strength), with the brush off (p.y 0)
+				// so it returns straight after that. The scene is a flat 0.5, the strength is 1 (r.y), so for each channel
+				//   out = 0.5 * (1 + (paint - 1) * cover)
+				// and shadePaintSkyStrokes returns exactly (paint, cover). A fragment that derived the direction from the
+				// SCREEN (or skipped the depth test, or used the wrong strength) cannot satisfy this.
+				{
+					float *modelA = (float *)malloc(W * H * 16 * sizeof(float));
+					if (runDirs(dev, pipe, dirA, modelA, W * H)) { free(modelA); free(ndcAll); free(dirA); free(dirB); return 1; }
+					double worstExact = 0;
+					int exactChecked = 0;
+					for (int i = 0; i < W * H; i++) {
+						// the sky only: the fragment paints a pixel when the depth says so, and the harness's depth is 0
+						double cover = (double)modelA[i * 4 + 3];
+						for (int c = 0; c < 3; c++) {
+							double paint = (double)modelA[i * 4 + c];
+							double expected = 0.5 * (1.0 + (paint - 1.0) * cover);
+							double d = fabs((double)pixA[i * 4 + c] - expected);
+							if (d > worstExact) worstExact = d;
+						}
+						exactChecked++;
+					}
+					printf("the production path vs the model at each pixel's own direction: %d pixels, the largest difference %.6f\n",
+						exactChecked, worstExact);
+					// The scene texture is RGBA16Float (half precision): 0.5 and the product round to ~1e-4.
+					if (worstExact > 2e-3) {
+						printf("FAIL: the fragment does not paint the model's value for its own world direction (%.6f)\n", worstExact);
+						fails++;
+					}
+					free(modelA);
 				}
 				// and the paint must be there at all (not the untouched scene)
 				double spread = 0, mean = 0;

@@ -89,6 +89,16 @@ fragment half4 shade_painterly_tensor(ShadePaintOut in [[stage_in]], texture2d<h
 
 #define SHADE_SKY_SALT 0x2c1b3c6du
 
+// The stroke's amplitude: the whole visible effect, so its size IS the feature. (Gael 2026-12-01: "the painted sky doesn't
+// seem to apply" - it was applying, at 0.055 / 0.045, which is 2.7 % of radiance at the profile's 0.55, about three code
+// values of 255 on a bright sky behind TAA: invisible.) The final radiance is mix(base, base * paint, cover * strength), so
+// what reaches the screen is (paint - 1) * cover * strength; these are the values BEFORE that coverage and strength, which
+// is why they are larger than the visible amount. Measured over the dome at the profile's 0.55: -6 % .. +15 % (about a
+// quarter of the sky's own range between adjacent bands, which is what "clearly visible" means here). At 1.0: -11 % .. +28 %.
+#define SHADE_SKY_VAL 0.22f     // the band's value note, +-22 % before coverage
+#define SHADE_SKY_BRISTLE 0.14f // the hairs inside a stroke, on top of the band's value
+#define SHADE_SKY_HUE 0.06f     // the band's hue note, +-6 % on red (and 1.1x that off blue), so a stroke reads warm or cool
+
 static float4 shadePaintSkyStrokes(float3 dir, float strokes, float wander) {
 	// the height, as an angle: the bands are at constant latitude, so this is the band's coordinate
 	float lat = asin(clamp(dir.y, -1.0, 1.0));
@@ -128,10 +138,11 @@ static float4 shadePaintSkyStrokes(float3 dir, float strokes, float wander) {
 	// The stroke's alpha: how much of this band is paint at all. Some bands are barely there (a thin glaze of a different
 	// value), some are full strokes; that variation is what makes it read as paint rather than as a gradient.
 	float cover = edge * (0.35 + 0.65 * shadeHash01(hband ^ 0x85ebca6bu));
-	// the paint: a value shift and a hue shift, both small
-	float3 paint = float3(1.0 + val * 0.055 + hue * 0.020, 1.0 + val * 0.055, 1.0 + val * 0.055 - hue * 0.022);
+	// the paint: a value shift and a hue shift, at the amplitude set by SHADE_SKY_VAL / SHADE_SKY_BRISTLE / SHADE_SKY_HUE
+	float3 paint = float3(1.0 + val * SHADE_SKY_VAL + hue * SHADE_SKY_HUE, 1.0 + val * SHADE_SKY_VAL,
+		1.0 + val * SHADE_SKY_VAL - hue * (SHADE_SKY_HUE * 1.1));
 	// the bristles ride on top of the band's value: the hairs carry more of the pigment, so they are the visible streaks
-	paint *= 1.0 + (bristle - 0.35) * 0.045;
+	paint *= 1.0 + (bristle - 0.35) * SHADE_SKY_BRISTLE;
 	return float4(paint, cover);
 }
 

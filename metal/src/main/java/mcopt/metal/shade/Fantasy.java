@@ -42,7 +42,8 @@ package mcopt.metal.shade;
  * it - the brush takes its orientation from the image's structure tensor, and a smooth sky has no edges, so the tensor is
  * flat and the sky comes out as a soft blur of itself. So the sky is painted by a MODEL rather than a filter: the strokes
  * are bands at constant latitude (so they curve like a dome), each with its own slightly different value and hue, with
- * bristle streaks inside it. Painted by the brush's own pass, so it costs no extra target.
+ * bristle streaks inside it. Painted by the brush's pass, so it costs no extra target, but independent of the brush setting:
+ * it is painted before the brush's loop and applies with {@code .painterly} at 0 (the tensor pass is then skipped).
  * {@code mcopt.shade.fantasy.paintedSky}, {@code .paintedSkyStrokes}, {@code .paintedSkyWander}.</li>
  * <li><b>Magic light</b> (shade_m2.metal, fog.metal): the iridescent rim (a cyan-to-violet Fresnel edge around every silhouette, on the
  * terrain, the foliage and the water), the magic bloom (the halo's chromatic dispersion and its starburst streaks) and the blue
@@ -86,11 +87,12 @@ public final class Fantasy {
 	 * The painted sky's strength 0..1 (mcopt.shade.fantasy.paintedSky): how much the sky is painted with sweeping strokes.
 	 *
 	 * <p>The frame's brush cannot paint the sky: it takes its orientation from the image's structure tensor, and a smooth sky
-	 * has no edges, so the tensor is flat, the brush stays circular, and the sky comes out as a soft blur of itself. This is a
-	 * separate pass with its own field, anchored to the sky's direction (so the strokes stay where they were painted when the
+	 * has no edges, so the tensor is flat, the brush stays circular, and the sky comes out as a soft blur of itself. So the
+	 * sky gets its own stroke model, anchored to the sky's direction (so the strokes stay where they were painted when the
 	 * camera turns, the way a painted dome does).
 	 *
-	 * <p>Like the brush, it is independent of the style, so it can be tried with any look; 0 skips the pass entirely.
+	 * <p>It rides on the painterly pass (no extra target) but does NOT require the brush: with {@code .painterly} at 0 this
+	 * still paints the sky and leaves the world unpainted. Like the brush, it is independent of the style; 0 skips it.
 	 */
 	public static float paintedSky() {
 		return Live.f(KEY + ".paintedSky", 0f, 0f, 1f);
