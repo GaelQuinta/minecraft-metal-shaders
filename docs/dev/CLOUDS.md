@@ -261,7 +261,8 @@ render3dHud -> ShadePost.beforeHand hooks:
   height; wind shear leans the tops downwind. Noise is spread to ~uniform at bake time (logistic CDF with measured
   mean/deviation: `cloudpreview ... stats`), so coverage c covers about c of the sky.
   Rain and thunder take the coverage to 1.6 (`CloudWeather.RAIN_COVER`): above 1 the cells merge into one continuous
-  deck, and the thinnest regions close from about 1.4, so the sky has no gaps.
+  deck, and the thinnest regions close from about 1.4, so the sky has no gaps. The blocky style with the game's cloud texture
+  keeps its own cells and today's rain light.
 - **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows), 4
   multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver lining peak
   (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky light from

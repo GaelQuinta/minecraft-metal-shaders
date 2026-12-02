@@ -114,8 +114,9 @@ public final class CloudParams {
 		float camY = (float) f.cameraY;
 		put4(b, 160, this.base, this.top, camY, 1f / (2f * CURVATURE_RADIUS));
 		float storm = w.storm;
-		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good
-		float closed = smoothstep(1f, 1.35f, w.coverage);
+		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good. With the game's cloud
+		// texture the cells come from clouds.png and never close, so that style keeps today's rain light (closed stays 0)
+		float closed = this.vanillaCells ? 0f : smoothstep(1f, 1.35f, w.coverage);
 		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale)
 		put4(b, 176, w.coverage, w.type, sigma, 0.78f);
 		if (this.vanillaCells) {
