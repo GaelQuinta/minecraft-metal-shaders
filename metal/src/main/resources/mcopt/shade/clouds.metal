@@ -44,7 +44,8 @@ struct CloudParams {
 	float4 size;           // 128 xy history size (px), zw march size (px)
 	float4 frame;          // 144 xy this frame's checkerboard slot (0..N-1 each), z 1 = drop the history, w most frames blended (age cap)
 	float4 layer;          // 160 x cumulus base y, y cumulus top y (absolute), z camera y (absolute), w curvature 1/(2 R) (1/blocks)
-	float4 shape;          // 176 x coverage 0..1, y type (0 flat .. 1 towering), z extinction per block at density 1, w erosion
+	float4 shape;          // 176 x coverage (to 1 the sky's fraction; past 1, in rain and thunder (CloudWeather), the cells merge into a deck, thicker
+	                       //     under them), y type (0 flat .. 1 towering), z extinction per block at density 1, w erosion
 	float4 origin;         // 192 xy the camera's xz in the weather map's space (blocks, wrapped, wind included), zw the same for
 	                       //     the 3D noise (mcopt.shade.clouds.noiseDrift 0.82 x the wind: the clouds boil a little as they drift)
 	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w rain/storm 0..1
@@ -347,7 +348,7 @@ static inline bool cloudBlockFilled(float2 cell, constant CloudParams &c, textur
 		return weather.sample(cloudRep, (cell + 0.5) / size, level(0.0)).r > 0.5h;
 	}
 	half4 w = weather.sample(cloudRep, (cell + 0.5) * (CLOUD_BLOCK / CLOUD_WEATHER_TILE), level(0.0));
-	float cov = saturate(c.shape.x + (float(w.r) - 0.5) * 0.55);
+	float cov = c.shape.x + (float(w.r) - 0.5) * 0.55;
 	return float(w.g) > 1.0 - cov;
 }
 static inline bool cloudBlockCell(float2 xz, constant CloudParams &c, texture2d<half> weather) {
@@ -402,8 +403,9 @@ static float cloudDensity(float3 p, float y, int q, constant CloudParams &c, tex
 	float spread = cloudSpreadDist(distXZ, c);
 	h = cloudBaseH(h, w, spread);
 	if (h <= 0.0) return 0.0;
-	// coverage varies by region (the weather map's r), the cells (g) say where the cumulus stand
-	float cov = saturate(c.shape.x + (float(w.r) - 0.5) * 0.55);
+	// coverage varies by region (the weather map's r), the cells (g) say where the cumulus stand;
+	// past 1 (overcast) there is cloud between the cells too, because core > 0 everywhere
+	float cov = c.shape.x + (float(w.r) - 0.5) * 0.55;
 	float cell = float(w.g);
 	float core = saturate((cell - (1.0 - cov)) / max(cov, 0.08)); // 0 at a cloud's footprint edge, 1 in its core
 	// vertical profile (after Photon's cumulus shaping): a flat base, the footprint shrinking toward an egg-shaped top; the
@@ -448,7 +450,7 @@ static inline float cloudDensityMath(half4 w, half4 n, half4 m, float h, int q, 
 	h = cloudBaseH(h, w, spread);
 	if (h <= 0.0) return 0.0;
 	half hh = half(h);
-	half cov = saturate(half(c.shape.x) + (w.r - 0.5h) * 0.55h);
+	half cov = half(c.shape.x) + (w.r - 0.5h) * 0.55h;
 	half core = saturate((w.g - (1.0h - cov)) / max(cov, 0.08h));
 	half sy = half(c.shape.y);
 	half topH = mix(0.38h, 1.0h, sy) * (0.45h + 0.55h * core);
