@@ -382,6 +382,12 @@ public final class OwnTerrain {
 		int slot = -1, recStart = -1, recCount;
 		/** Translucent: the sorted quad order (arena units), and where its units' records are. */
 		int permStart = -1, permUnits, tRecStart, tRecCount;
+		/**
+		 * OwnWaterMerge: the layer's last tSeams quads are a lake's seams: not in the order (nor in its copies and filtered versions);
+		 * their own units' records (seamRecCount of them at seamRec, read directly as tsorted's: meta bit 18, and bit 19) are listed
+		 * ahead of every section's order (drawTranslucent).
+		 */
+		int tSeams, seamRec = -1, seamRecCount;
 		/** TCULL: per translucent quad (compile order) its facing bucket (OwnTerrain.facing: 0-5, 6 any) and plane coordinate. */
 		byte @Nullable [] tFace;
 		float @Nullable [] tPlane;
@@ -464,8 +470,8 @@ public final class OwnTerrain {
 		this.encoder = encoder;
 		this.ctx = MetalBridge.ctx(encoder);
 		this.enc = MetalBridge.enc(encoder);
-		this.own = OwnNative.create(this.ctx, (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + (mcopt.metal.shade.terrain.ShadeTerrain.ON ? mcopt.metal.shade.terrain.ShadeTerrain.prefix() : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
-		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.created(this.own); // mcopt-shade: its slots
+		this.own = OwnNative.create(this.ctx, (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (OwnWaterMerge.ON ? "#define OWN_WATER_SEAMS " + OwnWaterMerge.SEAM_PX + "\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + (mcopt.metal.shade.terrain.ShadeTerrain.ON ? mcopt.metal.shade.terrain.ShadeTerrain.prefix() : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
+		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.created(this.own, OwnWaterMerge.ON); // mcopt-shade: its slots
 		// -Dmcopt.own.hizTile=true: the per-quad path's pyramid in one tiled pass for its first five levels (padded to 32 texels)
 		applyNativeFlags();
 		// -Dmcopt.own.gputime=true: GPU timestamps of our compute encoders (cull, list build, pyramid + test), logged per 500 frames
@@ -856,19 +862,27 @@ public final class OwnTerrain {
 		return Math.max(1, (n * 4 + ARENA_QUAD - 1) / ARENA_QUAD);
 	}
 
-	/** Vanilla's sorted index buffer (6 indices a quad, the quad's first vertex first) as a quad order into the arena at unit start. */
-	private void writeOrder(ByteBuffer indices, int n, int start) {
-		int bytes = indices.remaining(), size = bytes / (n * 6);
+	/**
+	 * Vanilla's sorted index buffer (6 indices a quad, the quad's first vertex first) as a quad order into the arena at unit start;
+	 * the layer's last seams quads (OwnMesh.tSeams) are left out of it.
+	 */
+	private void writeOrder(ByteBuffer indices, int n, int start, int seams) {
+		int bytes = indices.remaining(), size = bytes / (n * 6), ordered = n - seams;
 		long src = MemoryUtil.memAddress(indices), dst = this.arenaAddress + (long) start * ARENA_QUAD;
-		for (int q = 0; q < n; q++) {
-			int first = size == 2 ? Short.toUnsignedInt(MemoryUtil.memGetShort(src + q * 12L)) : MemoryUtil.memGetInt(src + q * 24L);
-			MemoryUtil.memPutInt(dst + q * 4L, first >> 2);
+		for (int q = 0, k = 0; q < n; q++) {
+			int first = (size == 2 ? Short.toUnsignedInt(MemoryUtil.memGetShort(src + q * 12L)) : MemoryUtil.memGetInt(src + q * 24L)) >> 2;
+			if (first < ordered) MemoryUtil.memPutInt(dst + 4L * k++, first);
 		}
 	}
 
-	/** A meshing worker's translucent layer: vertices in compile order, and the compile's sorted quad order. */
-	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices) {
+	/**
+	 * A meshing worker's translucent layer: vertices in compile order, and the compile's sorted quad order. seams: how many of the
+	 * quads, the last, are a lake's seams (OwnWaterMerge; 0 from vanilla's compile).
+	 */
+	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices, int seams) {
 		int n = vertices.remaining() / QUAD_BYTES;
+		if (seams < 0 || seams > n) seams = 0;
+		int ordered = n - seams;
 		if (TSTAT) {
 			TS_STORES.increment();
 			TS_STORE_QUADS.add(n);
@@ -885,14 +899,15 @@ public final class OwnTerrain {
 		} finally {
 			this.arenaLock.readLock().unlock();
 		}
-		int units = permUnits(n), perm = this.allocLocked(units);
+		int units = permUnits(ordered), perm = this.allocLocked(units);
 		try {
-			this.writeOrder(indices, n, perm);
+			this.writeOrder(indices, n, perm, seams);
 		} finally {
 			this.arenaLock.readLock().unlock();
 		}
 		OwnMesh m = this.meshes.computeIfAbsent(mesh, k -> new OwnMesh());
 		m.layers[2] = new Layer(start, n, new int[0], -1);
+		m.tSeams = seams;
 		if (TFRUSTUM || TFR_PROBE) {
 			float[] box = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
 			for (int v = 0, nv = n * 4; v < nv; v++) {
@@ -908,14 +923,14 @@ public final class OwnTerrain {
 		m.permStart = perm;
 		m.permUnits = units;
 		if (TS_BUILD) {
-			m.sortStart = this.sortedCopy(start, perm, n);
-			m.sortUnits = n;
+			m.sortStart = this.sortedCopy(start, perm, ordered, n);
+			m.sortUnits = ordered;
 		}
 		if (TCULL) {
 			// (the quads' facing and plane from vanilla's floats, as the opaque buckets: the winding of both triangles decides)
-			byte[] face = new byte[n];
-			float[] plane = new float[n];
-			for (int q = 0; q < n; q++) face[q] = (byte) facing(src + (long) q * QUAD_BYTES, plane, q);
+			byte[] face = new byte[ordered];
+			float[] plane = new float[ordered];
+			for (int q = 0; q < ordered; q++) face[q] = (byte) facing(src + (long) q * QUAD_BYTES, plane, q);
 			m.tPlane = plane;
 			m.tFace = face;
 		}
@@ -931,14 +946,15 @@ public final class OwnTerrain {
 			TS_RESORTS.increment();
 			TS_RESORT_QUADS.add(l.quadCount);
 		}
-		int units = permUnits(l.quadCount), perm = this.allocLocked(units);
+		int ordered = l.quadCount - m.tSeams;
+		int units = permUnits(ordered), perm = this.allocLocked(units);
 		try {
-			this.writeOrder(indices, l.quadCount, perm);
+			this.writeOrder(indices, l.quadCount, perm, m.tSeams);
 		} finally {
 			this.arenaLock.readLock().unlock();
 		}
-		int sort = TS_BUILD ? this.sortedCopy(l.quadStart, perm, l.quadCount) : -1;
-		this.events.add(new Resort(mesh, perm, units, sort, sort < 0 ? 0 : l.quadCount));
+		int sort = TS_BUILD ? this.sortedCopy(l.quadStart, perm, ordered, l.quadCount) : -1;
+		this.events.add(new Resort(mesh, perm, units, sort, sort < 0 ? 0 : ordered));
 		if (TSTAT) TS_RESORT_NS.add(System.nanoTime() - t0);
 	}
 
@@ -1297,11 +1313,15 @@ public final class OwnTerrain {
 		int n = 0;
 		for (int li = 0; li < 2; li++) if (m.layers[li] != null) n += m.layers[li].runs.length / RUN_INTS;
 		Layer t = m.layers[2];
-		m.tRecCount = t == null ? 0 : (t.quadCount + RUN - 1) / RUN;
+		int ordered = t == null ? 0 : t.quadCount - m.tSeams;
+		m.tRecCount = (ordered + RUN - 1) / RUN;
 		m.tRecStart = n;
 		n += m.tRecCount;
 		boolean sorted = TS_BUILD && m.tRecCount > 0 && m.sortStart >= 0;
 		if (sorted) n += m.tRecCount;
+		m.seamRecCount = m.tRecCount == 0 ? 0 : (m.tSeams + RUN - 1) / RUN;
+		m.seamRec = -1;
+		n += m.seamRecCount;
 		m.recCount = n;
 		if (n == 0) {
 			m.recStart = 0;
@@ -1363,7 +1383,7 @@ public final class OwnTerrain {
 		}
 		m.tRecStart += start;
 		for (int i = 0; i < m.tRecCount; i++, a += REC_BYTES) {
-			int c = Math.min(RUN, t.quadCount - i * RUN);
+			int c = Math.min(RUN, ordered - i * RUN);
 			MemoryUtil.memPutInt(a, m.permStart * (ARENA_QUAD / 4) + i * RUN);
 			MemoryUtil.memPutInt(a + 4, slot);
 			MemoryUtil.memPutInt(a + 8, (c - 1) | 6 << 6 | 2 << 9);
@@ -1375,17 +1395,27 @@ public final class OwnTerrain {
 		}
 		if (sorted) {
 			m.sRecStart = m.tRecStart + m.tRecCount;
-			writeSortedRecs(a, m.tRecCount, t.quadCount, m.sortStart, slot);
+			writeSortedRecs(a, m.tRecCount, ordered, m.sortStart, slot, 0);
+			a += (long) m.tRecCount * REC_BYTES;
+		}
+		if (m.seamRecCount > 0) {
+			// (a lake's seams: the layer's last quads where the worker stored them, read directly; bit 19 tells them from a sorted copy.
+			// The shadow tint's cull passes over both, own_shadow_tcull: water isn't in that map)
+			m.seamRec = (int) ((a - this.recAddress) / REC_BYTES);
+			writeSortedRecs(a, m.seamRecCount, m.tSeams, t.quadStart + ordered, slot, 1 << 19);
 		}
 	}
 
-	/** TS_BUILD: units records of a sorted translucent copy at quad index first (64-byte quads), n quads, meta bit 18. */
-	private static void writeSortedRecs(long a, int units, int n, int first, int slot) {
+	/**
+	 * TS_BUILD: units records of a sorted translucent copy at quad index first (64-byte quads), n quads, meta bit 18. Also a lake's
+	 * seams (flags 1 << 19: the same direct read, of the layer's own quads).
+	 */
+	private static void writeSortedRecs(long a, int units, int n, int first, int slot, int flags) {
 		for (int i = 0; i < units; i++, a += REC_BYTES) {
 			int c = Math.min(RUN, n - i * RUN);
 			MemoryUtil.memPutInt(a, first + i * RUN);
 			MemoryUtil.memPutInt(a + 4, slot);
-			MemoryUtil.memPutInt(a + 8, (c - 1) | 6 << 6 | 2 << 9 | 1 << 18);
+			MemoryUtil.memPutInt(a + 8, (c - 1) | 6 << 6 | 2 << 9 | 1 << 18 | flags);
 			MemoryUtil.memPutInt(a + 12, 0);
 			MemoryUtil.memPutInt(a + 16, 0);
 			MemoryUtil.memPutInt(a + 20, 255 | 255 << 8 | 255 << 16);
@@ -1398,10 +1428,6 @@ public final class OwnTerrain {
 	 * TS_BUILD: the n quads of the layer at quad index quadStart copied in the order at arena units perm (u32 entries) into new arena
 	 * units; returns the first (also the copy's first quad index: 64-byte units).
 	 */
-	private int sortedCopy(int quadStart, int perm, int n) {
-		return this.sortedCopy(quadStart, perm, n, n);
-	}
-
 	/** count entries of the order at perm, quad indices below layerQuads. */
 	private int sortedCopy(int quadStart, int perm, int count, int layerQuads) {
 		int n = count;
@@ -2430,6 +2456,11 @@ public final class OwnTerrain {
 			this.shCap[slot], this.maxSlot + 1};
 	}
 
+	/** mcopt-shade: a lake's faces merge, and the translucent layer holds their seams (OwnWaterMerge; the water's stage knows their mark). */
+	public static boolean waterSeams() {
+		return OwnWaterMerge.ON;
+	}
+
 	public static boolean compact() {
 		return COMPACT;
 	}
@@ -2498,14 +2529,19 @@ public final class OwnTerrain {
 		if (!TFLAT) return units;
 		Layer t = m.layers[2];
 		if (m.tRecCount == 0 || t == null) return 0;
-		return TCULL && m.tUse ? m.fKept : t.quadCount;
+		return TCULL && m.tUse ? m.fKept : t.quadCount - m.tSeams;
+	}
+
+	/** OwnWaterMerge: mesh m's list entries for its seams (units; with TFLAT quads), listed whenever the mesh is. */
+	private int tSeamCount(OwnMesh m) {
+		return m.tRecCount == 0 || m.seamRec < 0 ? 0 : TFLAT ? m.tSeams : m.seamRecCount;
 	}
 
 	/** TFLAT: mesh m's entries for the version tCount picked (built once per version): unit record << 6 | quad, in order. */
 	private long tEntries(OwnMesh m) {
 		boolean filtered = TCULL && m.tUse;
 		if (filtered ? m.eFiltN >= 0 : m.eFull != 0) return filtered ? m.eFilt : m.eFull;
-		int n = filtered ? m.fKept : m.layers[2].quadCount, first = filtered ? m.fRec : m.tRecStart;
+		int n = filtered ? m.fKept : m.layers[2].quadCount - m.tSeams, first = filtered ? m.fRec : m.tRecStart;
 		long e = MemoryUtil.nmemAlloc(Math.max(4L, 4L * n));
 		for (int q = 0; q < n; q++) MemoryUtil.memPutInt(e + 4L * q, (first + q / RUN) << 6 | q % RUN);
 		if (filtered) {
@@ -2590,7 +2626,7 @@ public final class OwnTerrain {
 		m.eFiltN = -1;
 		m.fFor = m.permStart;
 		m.fSlot = slot;
-		int n = t.quadCount;
+		int n = t.quadCount - m.tSeams;  // (the order's quads: a lake's seams aren't in it)
 		byte[] face = m.tFace;
 		float[] plane = m.tPlane;
 		double[] cam = {x, y, z};
@@ -2645,7 +2681,7 @@ public final class OwnTerrain {
 			m.fSort = this.sortedCopy(t.quadStart, perm, kept, n);
 			m.fSortUnits = kept;
 			m.fsRec = this.allocRecs(rc);
-			writeSortedRecs(this.recAddress + (long) m.fsRec * REC_BYTES, rc, kept, m.fSort, slot);
+			writeSortedRecs(this.recAddress + (long) m.fsRec * REC_BYTES, rc, kept, m.fSort, slot, 0);
 		}
 		long a = this.recAddress + (long) start * REC_BYTES;
 		for (int i = 0; i < rc; i++, a += REC_BYTES) {
@@ -2682,6 +2718,34 @@ public final class OwnTerrain {
 			start = this.recAlloc.alloc(n);
 		}
 		return start;
+	}
+
+	/** The frame's translucent list at out: units records first .. first + units of the section at slot, from entry at; returns the next entry. */
+	private int tListUnits(long out, int at, int first, int units, int slot) {
+		for (int r = 0; r < units; r++, at++) {
+			int rec = first + r;
+			if (FAT) {
+				long e = out + (long) at * 32, ra = this.recAddress + (long) rec * REC_BYTES, sa = this.master + (long) slot * SECTION_BYTES;
+				MemoryUtil.memPutInt(e, MemoryUtil.memGetInt(ra));
+				MemoryUtil.memPutInt(e + 4, MemoryUtil.memGetInt(ra + 8));
+				MemoryUtil.memPutInt(e + 8, MemoryUtil.memGetInt(sa));
+				MemoryUtil.memPutInt(e + 12, MemoryUtil.memGetInt(sa + 4));
+				MemoryUtil.memPutInt(e + 16, MemoryUtil.memGetInt(sa + 8));
+				MemoryUtil.memPutInt(e + 20, MemoryUtil.memGetInt(sa + 12));
+				MemoryUtil.memPutInt(e + 24, MemoryUtil.memGetInt(ra + 12));
+				MemoryUtil.memPutInt(e + 28, 0);
+			} else {
+				MemoryUtil.memPutInt(out + (long) at * 4, rec);
+			}
+		}
+		return at;
+	}
+
+	/** Mesh m's seams (OwnWaterMerge) into the frame's translucent list: their units, or with TFLAT an entry a quad (unit record << 6 | quad). */
+	private int tListSeams(long out, int at, OwnMesh m, int slot) {
+		if (!TFLAT) return this.tListUnits(out, at, m.seamRec, m.seamRecCount, slot);
+		for (int q = 0; q < m.tSeams; q++, at++) MemoryUtil.memPutInt(out + (long) at * 4, (m.seamRec + q / RUN) << 6 | q % RUN);
+		return at;
 	}
 
 	/** Translucent instance lists (one per frame slot, CPU-written) and their draws' arguments (20 bytes per slot). */
@@ -2805,13 +2869,13 @@ public final class OwnTerrain {
 		if (order != null) {
 			for (int j = 0; j < orderCount; j++) {
 				OwnMesh m = this.slotMesh[order[j]];
-				if (m != null && !(m.tOut = this.tFrNow && this.tOutside(m, order[j], cx, cy, cz))) n += this.tCount(m, order[j], cx, cy, cz);
+				if (m != null && !(m.tOut = this.tFrNow && this.tOutside(m, order[j], cx, cy, cz))) n += this.tCount(m, order[j], cx, cy, cz) + this.tSeamCount(m);
 			}
 		} else {
 			for (int i = visible.size() - 1; i >= 0; i--) {
 				int slot = visible.get(i).index;
 				OwnMesh m = slot < this.slotCap ? this.slotMesh[slot] : null;
-				if (m != null && !(m.tOut = this.tFrNow && this.tOutside(m, slot, cx, cy, cz))) n += this.tCount(m, slot, cx, cy, cz);
+				if (m != null && !(m.tOut = this.tFrNow && this.tOutside(m, slot, cx, cy, cz))) n += this.tCount(m, slot, cx, cy, cz) + this.tSeamCount(m);
 			}
 		}
 		if (this.tFrNow && ++this.tFrFrames % 600 == 0) {
@@ -2853,6 +2917,21 @@ public final class OwnTerrain {
 		float wFar = !this.tHalfNow && !TFLAT && mcopt.metal.shade.terrain.ShadeTerrain.ON ? mcopt.metal.shade.terrain.ShadeTerrain.waterFar() : 0f;
 		boolean farOpen = wFar > 0f;
 		int farN = 0;
+		// OwnWaterMerge: the lakes' seams of every listed section first, then the sections far to near. A seam is water over the
+		// T-junctions of a lake's merged faces, a pixel or none each; the water stage puts water in place of what the pass drew there,
+		// so it shows the same drawn before the faces as among them. Among them it cost the pass 1.0 ms of a lake's 0.7 (M1 Max, a
+		// lake to the horizon): a blended quad over fragments not shaded yet has the GPU shade those first, in a batch far from full.
+		// (the far water stage on: a section's seams ahead of its own order instead, the far run and the near each with theirs)
+		boolean seamsFirst = OwnWaterMerge.ON && wFar <= 0f;
+		if (seamsFirst) {
+			for (int i = order != null ? orderCount - 1 : visible.size() - 1; i >= 0; i--) {
+				int slot = order != null ? order[orderCount - 1 - i] : visible.get(i).index;
+				OwnMesh m = slot < this.slotCap ? this.slotMesh[slot] : null;
+				if (m == null || m.tRecCount == 0 || m.seamRec < 0 || this.tFrNow && m.tOut) continue;
+				at = this.tListSeams(out, at, m, slot);
+			}
+			tSplit = at;  // (thalf: the seams with the rich part, which draws any section right)
+		}
 		for (int i = order != null ? orderCount - 1 : visible.size() - 1; i >= 0; i--) {
 			int slot = order != null ? order[orderCount - 1 - i] : visible.get(i).index;
 			OwnMesh m = slot < this.slotCap ? this.slotMesh[slot] : null;
@@ -2883,13 +2962,15 @@ public final class OwnTerrain {
 			boolean filtered = TCULL && m.tUse;
 			int units = filtered ? m.fRecCount : m.tRecCount, first = filtered ? m.fRec : m.tRecStart;
 			if (this.tSortedNow) first = filtered ? (m.fsRec >= 0 ? m.fsRec : first) : (m.sRecStart >= 0 ? m.sRecStart : first);
-			if (farOpen && units > 0) {
+			int seamUnits = seamsFirst ? 0 : this.tSeamCount(m);
+			if (farOpen && units + seamUnits > 0) {
 				long sa = this.master + (long) slot * SECTION_BYTES;
 				double ox = MemoryUtil.memGetInt(sa) - cx, oy = MemoryUtil.memGetInt(sa + 4) - cy, oz = MemoryUtil.memGetInt(sa + 8) - cz;
 				double dx = Math.max(0, Math.max(ox, -ox - 16)), dy = Math.max(0, Math.max(oy, -oy - 16)), dz = Math.max(0, Math.max(oz, -oz - 16));
-				if (dx * dx + dy * dy + dz * dz > (double) wFar * wFar) farN = at + units;
+				if (dx * dx + dy * dy + dz * dz > (double) wFar * wFar) farN = at + units + seamUnits;
 				else farOpen = false;
 			}
+			if (seamUnits > 0) at = this.tListSeams(out, at, m, slot);
 			if (this.tHalfNow && units > 0) {
 				// lean: faded in and the section box wholly inside the render-distance fog start (frag_cull's rule, on the CPU); the list's
 				// nearest run of such sections is drawn lean, everything before it rich (one split: the order is kept)
@@ -2902,22 +2983,7 @@ public final class OwnTerrain {
 				}
 				if (!lean) tSplit = at + units;
 			}
-			for (int r = 0; r < units; r++, at++) {
-				int rec = first + r;
-				if (FAT) {
-					long e = out + (long) at * 32, ra = this.recAddress + (long) rec * REC_BYTES, sa = this.master + (long) slot * SECTION_BYTES;
-					MemoryUtil.memPutInt(e, MemoryUtil.memGetInt(ra));
-					MemoryUtil.memPutInt(e + 4, MemoryUtil.memGetInt(ra + 8));
-					MemoryUtil.memPutInt(e + 8, MemoryUtil.memGetInt(sa));
-					MemoryUtil.memPutInt(e + 12, MemoryUtil.memGetInt(sa + 4));
-					MemoryUtil.memPutInt(e + 16, MemoryUtil.memGetInt(sa + 8));
-					MemoryUtil.memPutInt(e + 20, MemoryUtil.memGetInt(sa + 12));
-					MemoryUtil.memPutInt(e + 24, MemoryUtil.memGetInt(ra + 12));
-					MemoryUtil.memPutInt(e + 28, 0);
-				} else {
-					MemoryUtil.memPutInt(out + (long) at * 4, rec);
-				}
-			}
+			at = this.tListUnits(out, at, first, units, slot);
 		}
 		long args = this.tArgsAddress + k * 64L;
 		// (thalf: the rich part [0, split) here, the lean part [split, at) at +32)

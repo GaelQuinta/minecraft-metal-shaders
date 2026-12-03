@@ -102,8 +102,14 @@ public final class ShadeTerrain {
 		return ShadeMsl.ownPrefix();
 	}
 
-	/** OwnTerrain's constructor, right after OwnNative.create built the library with {@link #prefix} (own: the native Own*). */
-	public static void created(long own) {
+	/** Own's translucent layer holds lakes merged into rectangles and their seams (OwnWaterMerge): the translucent stage is built for them. */
+	private static boolean waterSeams;
+
+	/**
+	 * OwnTerrain's constructor, right after OwnNative.create built the library with {@link #prefix} (own: the native Own*;
+	 * waterSeams: its translucent layer holds a lake's seams).
+	 */
+	public static void created(long own, boolean waterSeams) {
 		try {
 			Linker linker = Linker.nativeLinker();
 			MethodHandle shade = linker.downcallHandle(native_("mco_shade"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
@@ -115,6 +121,7 @@ public final class ShadeTerrain {
 			throw new IllegalStateException("mcopt-shade: own terrain's shade slots", t);
 		}
 		ShadeTerrain.own = own;
+		ShadeTerrain.waterSeams = waterSeams;
 		prewarm();
 	}
 
@@ -251,7 +258,7 @@ public final class ShadeTerrain {
 	private static long compile(boolean translucent, int bits) {
 		long t0 = System.nanoTime();
 		try {
-			long lib = ShadeRender.library(ShadeMsl.ownFragmentSource(translucent, bits));
+			long lib = ShadeRender.library(ShadeMsl.ownFragmentSource(translucent, bits, waterSeams));
 			if (Boolean.getBoolean("mcopt.shade.terrain.log")) {
 				System.out.println(String.format("[mcopt] shade: own terrain stage %s lean %d built in %.0f ms", translucent ? "translucent" : "opaque", bits,
 					(System.nanoTime() - t0) / 1e6));
