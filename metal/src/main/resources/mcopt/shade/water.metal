@@ -240,11 +240,22 @@ static half shadeWaterShadowFar(depth2d_array<float> map, sampler cmp, constant 
 constexpr sampler shadeWaterLinear(filter::linear, address::clamp_to_edge, coord::normalized);
 
 // 1 still water, 2 flowing water, 0 another translucent sprite, -1 the sprites are unknown (resource reload).
-static inline int shadeWaterSprite(float2 uv, constant ShadeWaterParams &wp) {
+// tol (shadeWaterSpriteTol): how far outside a sprite's rectangle the uv may lie. A water face's uv runs to the rectangle's very
+// edge, and where a pixel's centre lies on the face's edge the interpolated uv comes out beyond it by rounding: an exact test
+// called that fragment another sprite, and a face under a pixel high has no lane beside it in its 2x2 quad to say otherwise (a
+// row of the module's stand-in across a lake seen along an axis, single pixels elsewhere).
+static inline int shadeWaterSprite(float2 uv, float2 tol, constant ShadeWaterParams &wp) {
 	if (wp.still.z <= 0.0) return -1;
-	if (all(uv >= wp.still.xy) && all(uv <= wp.still.zw)) return 1;
-	if (all(uv >= wp.flow.xy) && all(uv <= wp.flow.zw)) return 2;
+	if (all(uv >= wp.still.xy - tol) && all(uv <= wp.still.zw + tol)) return 1;
+	if (all(uv >= wp.flow.xy - tol) && all(uv <= wp.flow.zw + tol)) return 2;
 	return 0;
+}
+// The tolerance for a fragment whose uv changes by du and dv a pixel: 1/16 of a pixel, and 4e-6 (67 ulp at 0.5, 0.004 texels of a
+// 1024 atlas) for where the uv hardly changes. Measured on the M1 Max (tools/shade/uvedge.m: a lake of unit faces, the eye 0.06 to
+// 48 blocks above it): the uv lands beyond the rectangle by 169 ulp at most where it changes fastest (a grazing view: 2e-5 pixels)
+// and by 3 ulp where it hardly changes (the eye just over the water, looking down: 0.11 pixels); either term alone leaves some.
+static inline float2 shadeWaterSpriteTol(float2 du, float2 dv) {
+	return (abs(du) + abs(dv)) * (1.0 / 16.0) + 4e-6;
 }
 
 // ---- reading the copies --------------------------------------------------------------------------------------------------

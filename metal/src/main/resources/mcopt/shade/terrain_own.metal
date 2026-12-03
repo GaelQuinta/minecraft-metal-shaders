@@ -467,7 +467,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	dv *= mipScale;
 #ifdef SHADE_WATER
 	// (2.0.1 opt) skip block atlas sampling for ALL full-water quads (including underwater!), not just LEAN_ABOVE
-	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, wp))));
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, shadeWaterSpriteTol(pbrDu, pbrDv), wp))));
 	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
 	bool skipTex = waterFull;
 #ifdef SHADE_WATER_SEAMS
