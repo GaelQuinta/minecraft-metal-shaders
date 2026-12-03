@@ -206,13 +206,14 @@ public final class DynamicResolution {
 	}
 
 	/**
-	 * The hold controller's lowest scale: on the presets that hold the 120 Hz panel (performance, balanced) its floor, or the
-	 * preset's minimum when that is lower; quality and ultra keep their own (they are for sharpness at 80 / 60 fps).
+	 * The hold controller's lowest scale: on the presets that hold the 120 Hz panel (performance, balanced) its floor, the options
+	 * screen's "Lowest resolution", up to the preset's maximum (a floor above the preset's minimum was not taken before: 60 % to
+	 * 100 % of that option did nothing); quality and ultra keep their own (they are for sharpness at 80 / 60 fps).
 	 */
 	private float holdMin() {
 		// (an explicit mcopt.shade.scaleMin from the player is kept as the floor: code review M3.4)
 		// ((1.1) the floor read live)
-		return TaaConfig.PRESET.ordinal() <= TaaConfig.Preset.BALANCED.ordinal() && !USER_MIN ? Math.min(this.min, holdFloor()) : this.min;
+		return TaaConfig.PRESET.ordinal() <= TaaConfig.Preset.BALANCED.ordinal() && !USER_MIN ? Math.min(holdFloor(), this.max) : this.min;
 	}
 
 	/** The scale at which the model puts the frame at time goal (seconds), from time t at the current scale. */
@@ -225,6 +226,8 @@ public final class DynamicResolution {
 	private float updateHold() {
 		double budget = 1.0 / this.fps, t = this.average;
 		float lo = this.holdMin(), next;
+		// (under the floor: the player raised it, or it lies above the preset's start: up to it whatever the frame takes)
+		if (this.scale < lo - QUANTUM * 0.5f) return this.change(lo);
 		if (t > HOLD_DOWN * budget) {
 			if (this.scale <= lo) {
 				if (++this.pinned % 600 == 0 && TaaConfig.DRS_LOG) {
