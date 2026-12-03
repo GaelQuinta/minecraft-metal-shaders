@@ -467,9 +467,29 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	dv *= mipScale;
 #ifdef SHADE_WATER
 	// (2.0.1 opt) skip block atlas sampling for ALL full-water quads (including underwater!), not just LEAN_ABOVE
-	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, wp))));
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, shadeWaterSpriteTol(pbrDu, pbrDv), wp))));
 	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
 	bool skipTex = waterFull;
+#ifdef SHADE_WATER_SEAMS
+	// (OwnWaterMerge: a lake's flat faces come merged into rectangles) A seam, its colour's alpha below 0 (own_vs' mark; it draws
+	// the seam a fraction of a pixel wide over an edge where the corner of one quad lies on the side of another): the same water in
+	// the same plane as the faces beside it, where the module draws them. Its stand-in blends, a second layer would show: none there.
+	if (vertexColor.a < -0.5) {
+		if (!waterFull) {
+			discard_fragment();
+			return float4(0.0);
+		}
+		vertexColor.a = 1.0;
+	}
+	// the stand-in's texture: a rectangle carries the still sprite once over all its blocks, so by the block from the position
+	// (vanilla's mapping of a still face: u along x, v along z)
+	if (!waterFull && waterSprite == 1) {
+		float2 spriteSize = wp.still.zw - wp.still.xy;
+		uv = wp.still.xy + fract(p.xz + sf.cameraFract.xz) * spriteSize;
+		du = float2(dpx.x, dpx.z) * spriteSize * mipScale;
+		dv = float2(dpy.x, dpy.z) * spriteSize * mipScale;
+	}
+#endif
 #else
 	const bool skipTex = false;
 #endif

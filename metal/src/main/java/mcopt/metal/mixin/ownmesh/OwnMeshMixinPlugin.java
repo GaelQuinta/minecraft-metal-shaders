@@ -40,6 +40,9 @@ public final class OwnMeshMixinPlugin implements IMixinConfigPlugin {
 		if (mixinClassName.endsWith("RegionStateMixin")) return frapiRegion;
 		if (mixinClassName.endsWith("RegionAccessMixin") || mixinClassName.endsWith("SectionCopyMixin")) return region && (Boolean.getBoolean("mcopt.own.mesh.prefill") || frapiRegion);
 		if (mixinClassName.endsWith("TintMixin")) return region && Boolean.getBoolean("mcopt.own.mesh.tint");
+		// (OwnWaterMerge's dirty reach: with our mesher feeding our translucent path, unless the merge is switched off)
+		if (mixinClassName.endsWith("WaterReachMixin"))
+			return "true".equals(MODE) && Boolean.getBoolean("mcopt.own.translucent") && !"false".equals(System.getProperty("mcopt.own.mesh.waterMerge"));
 		return mixinClassName.endsWith("CompilerMixin") || "true".equals(MODE);
 	}
 

@@ -14,7 +14,8 @@ public class OwnDump {
 		Files.writeString(out.resolve("own_plain.metal"), defines + terrain);
 		Files.writeString(out.resolve("own_plain_nodef.metal"), terrain);
 		String prefix = ShadeMsl.ownPrefix();
-		Files.writeString(out.resolve("own_shade.metal"), defines + prefix + terrain);
+		// (with the shading: a lake's seams, OwnWaterMerge's OWN_WATER_SEAMS, as the indie profile has them)
+		Files.writeString(out.resolve("own_shade.metal"), defines + "#define OWN_WATER_SEAMS 0.125\n" + prefix + terrain);
 		// the shaded fragment stage's libraries (ShadeTerrain): the full ones and a lean variant of each kind
 		int ow = ShadeMsl.LEAN_OW, dry = ShadeMsl.LEAN_DRY, nodl = ShadeMsl.LEAN_NODL;
 		int[] opaque = {0, ow, ow | dry | nodl, ShadeMsl.LEAN_NETHER, ShadeMsl.LEAN_NETHER | dry | nodl};
@@ -22,6 +23,8 @@ public class OwnDump {
 			ShadeMsl.LEAN_NETHER | dry};
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
+		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
+		for (int b : translucent) Files.writeString(out.resolve("frag_t_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b, true));
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
