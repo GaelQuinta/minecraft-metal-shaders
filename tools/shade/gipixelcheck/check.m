@@ -2,8 +2,8 @@
 #include "fixture.h"
 
 // GI_TRY=<mask> runs every resolve with the estimators compared in play, added together:
-// 1 remembers visible lights, 2 skips rays that cannot return light, 8 reuses bounced
-// light, 32 tries the filter changes, 64 uses the cheaper traversal.
+// 1 remembers visible lights, 8 reuses bounced light, 32 tries the filter changes; 41 sets them
+// all. 2 (short rays) and 64 (the fast trace, now always on) were dropped: they change nothing.
 static uint32_t giTrialsWithheld; // a check that compares a switch with its absence sets it itself
 static uint32_t giTrials(void) {
 	static int trials = -1;

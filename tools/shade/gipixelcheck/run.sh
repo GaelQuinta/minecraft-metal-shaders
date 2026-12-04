@@ -76,6 +76,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
     build entities
     "$OUT/entities" "$ROOT/metal/src/main/resources/mcopt/shade"
+    # The shared absorption march returns the inlined march's frames in every scene and ray-pipeline variant.
+    build fasttrace
+    "$OUT/fasttrace" "$ROOT/metal/src/main/resources/mcopt/shade"
     # Two replays of one published scene give identical frames; two that each build the scene are judged by their
     # statistics, since rebuilt acceleration structures may pick the other of two coincident triangles (README).
     GI_CHECK_TRY= "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" check

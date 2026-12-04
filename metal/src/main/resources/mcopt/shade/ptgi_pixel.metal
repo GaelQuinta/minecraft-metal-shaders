@@ -373,7 +373,7 @@ kernel void gi_pixel_trace(
 		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
 		// A two-sided sheet alternates its receiving side, and light paths share emitter densities.
-		bool remember = (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
+		bool remember = GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
 		                !(GI_HAS_LIGHT_PATHS && ((p.control.x >> 16u) & 15u));
 		GiLightMemory memory = giNoLightMemory(remember);
 		if (remember && (p.control.x & GI_LIGHT_MEMORY_READY) && usablePrevious) {
@@ -388,7 +388,7 @@ kernel void gi_pixel_trace(
 		}
 		// A two-sided sheet alternates its receiving side, so it keeps the ordinary sequence and no memory.
 		// Each texel keeps its sampling memory at even x and its learning memory at odd x.
-		bool reuseBounces = (p.control.x & GI_TRY_BOUNCE_REUSE) && !guide.plant && !GI_HAS_REUSE;
+		bool reuseBounces = GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE) && !guide.plant && !GI_HAS_REUSE;
 		GiBounceMemory bounces = giNoBounceMemory(), learned = bounces;
 		if (reuseBounces && (p.control.x & GI_BOUNCE_REUSE_READY) && usablePrevious) {
 			int2 last = int2(p.screen.zw) - 1;
@@ -434,7 +434,7 @@ kernel void gi_pixel_trace(
 			}
 			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
 				GiSolarSample donor;
-				if (p.sun.w > 3.5) {
+				if (!GI_LIVE_SOLAR || p.sun.w > 3.5) {
 					donor = giCachedSolar(sunWindow,solarSamples,p.sun.w,rng);
 				} else {
 					float2 uv=float2(giRandom(rng),giRandom(rng));
@@ -511,8 +511,8 @@ kernel void gi_pixel_trace(
 	// Alpha: zero marks an invalid texel; otherwise 1 + the share of the light that is not daylight. The compute
 	// filter (settings.z 2) scales its steady history limit by the daylight share. MetalFX keeps the plain 1.
 	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 + (p.settings.z > 1.5 ? lampShare : 0) : 0), xy);
-	if (p.control.x & GI_TRY_LIGHT_MEMORY) lightMemoryAfter.write(rememberedLights, xy);
-	if (p.control.x & GI_TRY_BOUNCE_REUSE) {
+	if (GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY)) lightMemoryAfter.write(rememberedLights, xy);
+	if (GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE)) {
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
 		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
 	}

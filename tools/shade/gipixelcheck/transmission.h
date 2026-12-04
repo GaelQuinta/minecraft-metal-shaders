@@ -126,16 +126,33 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 	    @"a),1);}";
 	NSError *err=nil;id<MTLLibrary> lib=[dev newLibraryWithSource:[shared stringByAppendingString:kernel] options:nil error:&err];
 	check(lib!=nil,err.localizedDescription.UTF8String);
-	id<MTLFunction> fun=[lib newFunctionWithName:@"check_glass"];
-	id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:fun error:&err];check(pipe!=nil,"absorption validation pipeline");
-	id<MTLComputeCommandEncoder> cmd = [mc_frame_cmd(enc) computeCommandEncoder];
-	[cmd setComputePipelineState:pipe];
-	[cmd setBytes:&bounds length:sizeof(bounds) atIndex:0];
-	[cmd setBuffer:cellBuffer offset:0 atIndex:1];
-	[cmd setBuffer:rays offset:0 atIndex:2];
-	[cmd setBuffer:out offset:0 atIndex:3];
-	[cmd setBytes:&n length:4 atIndex:4];
-	[cmd dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];[cmd endEncoding];finish(enc);
+	// The kernels call one out-of-line copy of the march (giSharedMarch). It must give the same
+	// float for every segment as the march inlined (fast 0), not merely agree within the analytic bound.
+	NSString *inlinedSource = [[shared stringByAppendingString:kernel]
+	    stringByReplacingOccurrencesOfString:@"return giSharedMarch(origin, dir, distance, cells, side, a);"
+	                              withString:@"return giMarch(origin, dir, distance, cells, side, a);"];
+	check(![inlinedSource isEqualToString:[shared stringByAppendingString:kernel]], "giTransmission calls the shared march");
+	id<MTLLibrary> inlinedLib=[dev newLibraryWithSource:inlinedSource options:nil error:&err];
+	check(inlinedLib!=nil,err.localizedDescription.UTF8String);
+	id<MTLBuffer> outOfLine = [dev newBufferWithLength:count*sizeof(simd_float4) options:MTLResourceStorageModeShared];
+	id<MTLFunction> fun=nil;
+	for (int fast = 0; fast < 2; fast++) {
+		[fun release];
+		fun=[fast ? lib : inlinedLib newFunctionWithName:@"check_glass"];
+		check(fun!=nil,err.localizedDescription.UTF8String);
+		id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:fun error:&err];check(pipe!=nil,"absorption validation pipeline");
+		id<MTLComputeCommandEncoder> cmd = [mc_frame_cmd(enc) computeCommandEncoder];
+		[cmd setComputePipelineState:pipe];
+		[cmd setBytes:&bounds length:sizeof(bounds) atIndex:0];
+		[cmd setBuffer:cellBuffer offset:0 atIndex:1];
+		[cmd setBuffer:rays offset:0 atIndex:2];
+		[cmd setBuffer:fast ? outOfLine : out offset:0 atIndex:3];
+		[cmd setBytes:&n length:4 atIndex:4];
+		[cmd dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];[cmd endEncoding];finish(enc);
+		[pipe release];
+	}
+	check(!memcmp(out.contents, outOfLine.contents, count*sizeof(simd_float4)), "the shared march returns the inlined march's transmittance");
+	[outOfLine release];
 	double maxError=0;
 	for(int i=0;i<count;i++){
 		Segment s=segments[i];simd_double3 density={0,0,0};
@@ -156,5 +173,5 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 	}
 	printf("GLASS + WATER + PANES + WATERLOGGED MODELS side=%d %d segments, max absolute analytic transmittance error %.7g\n", n, count, maxError);
 	check(maxError < .00008, "glass, connected panes and water match closed-form transmission");
-	[pipe release];[fun release];[lib release];[out release];[rays release];[cellBuffer release];
+	[fun release];[lib release];[inlinedLib release];[out release];[rays release];[cellBuffer release];
 }

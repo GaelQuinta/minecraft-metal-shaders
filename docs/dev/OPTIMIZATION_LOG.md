@@ -202,3 +202,50 @@ texels and sky texels all included in those captures).
 | Skip the publication's top-level structure build when every leaf is the one already published (now common: a material-only edit keeps its leaf) | One small build per publication (216 instances), well under 0.05 ms a frame at 10 publications a second |
 | Queue scene build jobs after the frame's command buffer instead of whenever the render thread scans a section | Same GPU work; only keeps it out of the GI stage spans the HUD shows |
 | Limit every world pass's render area to the live viewport (the attachments are allocated for the whole output) | Lives in `mcmetal.m`, which GI must not touch; the guide targets' load and store at full size cost ~0.02 ms a pass with lossless compression, so little to gain |
+
+## PTGI trace kernel
+
+Measured headless, not in game: an A/B replay timing harness built on `tools/shade/gipixelcheck/replay.m` replays a
+real GI capture through two shader directories with the same switches and seeds, alternating which side traces first on
+every frame (ABBA), and reads the trace stage's GPU time (`GI_STAGE_TIMES`) for each. `fasttrace ... time|versus|ablate`
+does the same for the synthetic fixture scenes (whole raw resolve time). Every number below was measured with no
+other GPU work running (no other fixture, replay or game process); medians over 32 frames (captures) or 24 seed pairs
+(fixtures), spread is the interquartile range of the per-frame difference. The captures are of real scenes (not
+included in the repository), 864x542 unless noted: a lantern-lit room, a lit flower wall, a froglight-lit room, two
+rooms with fence-filled windows (A and B), and a porch at night and by day (both 480x300).
+
+Identity: raw frames are hashed per frame on both sides. The lantern room, froglight room, fence windows B and porch
+day captures repeat bit for bit run to run, so there an unchanged image means every frame's hash matches across builds;
+the flower wall, fence windows A and porch night do not repeat even on one build, so there the check is seed-paired
+image statistics.
+
+| Change | Trace ms before → after (saved) | Proof that the image is unchanged |
+|---|---|---|
+| **Trial switches' trace state compiled only when on**: the light memory's and remembered bounces' per-texel state sits behind function constants 2 and 3 (`GI_RAY_LIGHT_MEMORY`, `GI_RAY_BOUNCE_REUSE`), set only on frames with the switch on | Lantern room 12.77 → 9.12 (3.6 ms, 28%), flower wall 10.21 → 7.36 (27%), froglight room 12.48 → 9.01 (27%), fence windows A 12.89 → 9.35 (24–27%) and B 12.45 → 9.24 (27–29%), porch night 2.64 → 1.99 and porch day 2.83 → 1.89 (24–25%, 480x300). Earlier figures for this change came from a timing pass with other GPU work running; these were re-taken with none | Raw frames bit-identical to the base build on every frame of the repeatable captures (`replay ... GI_HASH=1`); with `GI_TRY=9` identical frames in the lantern room; memory and bounce mean checks pass |
+| **Shared absorption march, the only trace** (was the fast-trace switch, bit 30): every caller of `giTransmission` calls one out-of-line copy of the glass and water march instead of a dozen inlined copies | Captures, both side orders: lantern room 9.09 → 8.93 (1.8%), flower wall 7.35 → 7.01 (4.7%), froglight room 9.01 → 8.75 (2.7%), fence windows A 9.35 → 9.08 (2.9%) and B 9.24 → 8.97 (2.2%), porch night 1.99 → 1.93 (3.0%), porch day 1.89 → 1.87 (4.5%); every per-frame IQR above zero. Fixtures (`fasttrace time`, raw single path / in-game variant): water cave 7.21 → 6.26 and panes 7.98 → 6.81 ms at 864x542, 0.01–0.5 ms elsewhere; absorber-free scenes within ±0.03 ms (cave with torches −0.03 ms, open unlit −0.02 ms in the in-game variant at 864x542) | `fasttrace` equality: raw frames of the shipped kernel and of an inlined reference copy identical in every scene and ray variant; the closed-form glass/water check compares the two marches per segment |
+| **Per-receiver window-sun donor compiled only for sun mode 3** (`GI_RAY_LIVE_SOLAR`, function constant 15): the primary path traced its own sunlit donor point (`giSolarDonor`: a ray, a textured material, a sun ray and the absorption march) only without the shared donor cache, yet the code sat in every daylit pipeline with a window | On top of the above: lantern room 8.96 → 8.56 (0.38 ms, 4.3%), flower wall −0.30 (3.5%), froglight room 8.76 → 8.43 (3.8%), fence windows A 9.10 → 8.72 (3.8%) and B 9.01 → 8.43 (5.1%) at 864x542; porch night and day −0.07 to −0.15 ms (2.6–3.7%). Two separate passes agree within 0.08 ms | Same frames: raw hashes identical on all 40 frames of the lantern room, froglight room, porch night and porch day; 34/40 in fence windows B, which repeats only 38/40 against itself; `GI_SOLAR_ONLY` (modes 2–6 against the projected-patch truth, mode 3 included) passes; `fasttrace` runs the mode-3 pipeline (`livesun` variant) |
+
+Where the remaining trace time sits (lantern room, 864x542, kernel with all of the above but the last row, one part removed
+at a time). "Compiled out" removes the code; "off at run time" leaves it compiled and makes its condition false, so the
+difference between the two is what the code costs by being present (registers and code size), not by running:
+
+| Part | Compiled out | Off at run time |
+|---|---|---|
+| Every window (aperture) feature (`GI_HAS_APERTURES` false) | −1.27 ms (14%) | — |
+| Window-sun estimators (`sunWindow` never set) | −0.80 ms | −0.03 ms |
+| Per-receiver donor trace at the primary hit (fixed by the last row) | −0.49 ms | (dead at run time in mode 4–6) |
+| Window-guided bounce sampling (`giContinuationPdf`/`giGuidedDirection` rectangle) | −0.35 ms | +0.09 ms |
+| Solar MIS flag at bounce hits | −0.17 ms | +0.13 ms |
+| Window guide at bounce vertices / at the primary hit | −0.08 / −0.05 ms | +0.10 / 0.00 ms |
+| All runtime parts together | — | +0.02 ms |
+
+Fence windows B and porch day give the same picture. Direct lights are about half of the trace; their
+cost barely grows with the number of emitters (fixture cavern at 864x542: 5.74 ms with 4 glowing blocks, 6.32 ms with
+1,024; 4.64 → 5.19 ms with point lights), because light choice is a binned CDF lookup per sample.
+
+| Tried | Result |
+|---|---|
+| Out-of-line copy of the guide rectangle's density (`giPortalDensity`) | **Rejected**: 0.20 ms slower in both window rooms, and frames differ |
+| Portal guide carried as its 32-bit key and decoded where used (two words instead of eight through every bounce) | **Rejected**: 0.06–0.20 ms faster, but frames are not bit-identical (26/40 in the lantern room with the mixture weight folded to a constant; with it kept as a float, 40/40 there but 24/40 in fence windows B) for about 1% |
+| Out-of-line `giDirectLights`, `giStaticProposal`, `giHitEmission`, `giConnectSolar`, `giTexturedMaterial`, `giLightVisibility` (probes from an earlier pass with other GPU work running) | **Rejected**: each 3–10% slower |
+| Shared march in scenes with no glass or water | Costs 0.02–0.04 ms (0.5–0.9%) at 864x542 in the in-game variant (torch cave, unlit open field; four repeats), within noise at 480x300. Kept: every real capture is 2–5% faster |
