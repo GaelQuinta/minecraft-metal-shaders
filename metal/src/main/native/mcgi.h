@@ -117,6 +117,15 @@ _Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
 #define GI_BOUNCE_REUSE_READY (1u << 28) // set here, never by the caller: last frame wrote the state this one reads
 #define GI_TRY_FILTER (1u << 29)        // compute filter changes for revealed areas, thin geometry and moving lights
 // Bit 30 was the fast trace (GI_TRY_FAST_TRACE), now always on: one shared absorption march.
+// Below the GI_TRY_* byte, beside the path-configuration bits: every still texel keeps the one global steady history
+// limit instead of one scaled by its own sky and sun share (mcopt.shade.ptgi.perTexelSteadyLimit=false), for comparison.
+#define GI_STEADY_GLOBAL (1u << 22)
+// Read only by the native code, never by a shader: the global steady history limit follows each frame's change in sky,
+// sun and light direction, as before it followed their lag over many frames (mcopt.shade.ptgi.averagedSteadyLimit=false),
+// for comparison. The tracer and filter compile the same either way.
+#define GI_STEADY_PER_FRAME (1u << 23)
+// History lengths at which giSteadyHistoryLimit (mcgifilter.h) remembers the sky, sun and light direction.
+enum { GI_STEADY_LENGTHS = 24 };
 // Raster and ray stages exchange camera-relative matrices. Only completed scenes are visible.
 typedef struct {
 	simd_float4x4 invViewProj, prevViewProj, view, projection;

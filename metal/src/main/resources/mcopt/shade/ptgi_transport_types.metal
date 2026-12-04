@@ -114,6 +114,8 @@ constant uint GI_TRY_LIGHT_MEMORY = 1u << 24;
 // The native resolve sets this when the preceding frame wrote the light memory read here.
 constant uint GI_LIGHT_MEMORY_READY = 1u << 26;
 constant uint GI_TRY_BOUNCE_REUSE = 1u << 27, GI_BOUNCE_REUSE_READY = 1u << 28, GI_TRY_FILTER = 1u << 29;
+// Comparison only: every still texel keeps the one global steady history limit (GI_STEADY_GLOBAL in mcgi.h).
+constant uint GI_STEADY_GLOBAL = 1u << 22;
 struct GiPixelParams {
 	float4x4 invViewProj, prevViewProj, view, projection;
 	float4 grid, lightDir, sun, sky;

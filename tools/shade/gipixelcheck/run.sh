@@ -42,6 +42,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # specks to the porch, nor flicker at thin columns, and it still follows moving lights.
     GI_SPECKS=1 GI_SPECK_STRICT=1 GI_SPECK_TRY=32 GI_SPECK_SCENE=porch GI_SPECK_SEEDS=4 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     GI_ROBUST_ONLY=1 GI_ROBUST_CASES=tl GI_ROBUST_ASSERT=1 GI_TRY=32 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 2
+    # The per-texel steady history limit: under a held sky the frames are the same bit for bit with it on and off; while
+    # the sky rises, a lamp-lit room keeps its specks and sky-lit texels follow the sky as closely as before.
+    GI_STEADY_SKY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do
@@ -68,4 +71,11 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     "$OUT/geometry" "$ROOT/metal/src/main/resources/mcopt/shade"
     build entities
     "$OUT/entities" "$ROOT/metal/src/main/resources/mcopt/shade"
+    # Two replays of one published scene give identical frames; two that each build the scene are judged by their
+    # statistics, since rebuilt acceleration structures may pick the other of two coincident triangles (README).
+    GI_CHECK_TRY= "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" check
+    # that hold no usable capture (no manifest, an unfinished or older capture) are passed over with a SKIP line.
+                # The steady history limits: lamp-lit texels keep their histories under a rising sky, the per-texel
+                # limit adds no specks over the global one, and a sky stepped once a tick keeps the smooth rise's.
+                "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" steady
 fi

@@ -57,8 +57,11 @@ static float giRelativeRadiance(simd_float3 a, simd_float3 b) {
 	float peak = fmaxf(.001f, fmaxf(simd_reduce_max(a), simd_reduce_max(b)));
 	return simd_reduce_max(simd_abs(a-b)) / peak;
 }
-static float giSteadyHistoryLimit(GiPixel *s, const GiPixelParams *p) {
-	if (!s->hasLighting) return 320;
+// GI_STEADY_PER_FRAME: the limit from this frame's change alone. The game moves its sky and light direction in steps
+// (the atmosphere is recomputed only once the sun has moved 1e-4, every two or three frames; the shadow maps' light
+// direction is quantized to 0.1 degree, a step every ~30 frames at 120 fps), so this reads 8 on a step frame and 320
+// between, whatever the average rate.
+static float giSteadyFrameLimit(GiPixel *s, const GiPixelParams *p) {
 	float radiance = fmaxf(giRelativeRadiance(s->previousSky.xyz, p->sky.xyz),
 	                       giRelativeRadiance(s->previousSun.xyz, p->sun.xyz));
 	// Limit lag to about 4% of radiance or 0.01 radian of solar movement.
@@ -69,6 +72,63 @@ static float giSteadyHistoryLimit(GiPixel *s, const GiPixelParams *p) {
 		limit = fminf(limit, .01f / fmaxf(direction, .01f / 320));
 	}
 	return fmaxf(8, limit);
+}
+// The history lengths the lag is measured at: 9 to 321 frames, geometric.
+static float giSteadyLength(int i) { return 9.f * powf(321.f / 9.f, (float)i / (GI_STEADY_LENGTHS - 1)); }
+// The light direction counts only while the sun shines this frame and the last, as in the per-frame rule.
+static bool giSteadySunShines(const GiPixel *s, const GiPixelParams *p) {
+	return simd_reduce_max(p->sun.xyz) > .001f && simd_reduce_max(s->previousSun.xyz) > .001f &&
+	       simd_length_squared(p->lightDir.xyz) > 1e-8f && simd_length_squared(s->previousLightDir.xyz) > 1e-8f;
+}
+// The longest history whose light stays within the bound of the sky and sun it follows. The state holds the sky, sun
+// and light direction as a history of n = giSteadyLength(i) frames (blend 1/n, as the filter's) would hold them; the
+// lag of each, after this frame's blend, is its distance from this frame's value, against 4%/1.04 of the radiance and
+// 0.01 radian of the direction. The limit is n - 1 for the longest n within both, interpolated between the lengths.
+// For a sky rising smoothly by r a frame a history of n lags by r (n - 1) / (1 + r n), so this is .04 (1 + r) / r, the
+// per-frame rule's limit; a direction turning by d a frame lags by about d (n - 1), so .01 / d. A sky or direction that
+// moves in steps gets the limit of its average rate: a step adds only its own size to the lag, half of it on average.
+// A jump that alone exceeds the bound gives 8 on its frame, and the limit grows back as the short histories catch up.
+// A held sky and sun stay at their own values bit for bit: 320, as before.
+static float giSteadyHistoryLimit(GiPixel *s, const GiPixelParams *p) {
+	if (!s->hasLighting) return 320;
+	if (p->control.x & GI_STEADY_PER_FRAME) return giSteadyFrameLimit(s, p);
+	const bool direction = giSteadySunShines(s, p);
+	const simd_float3 dir = direction ? simd_normalize(p->lightDir.xyz) : (simd_float3){0};
+	float before = 0;
+	for (int i = 0; i < GI_STEADY_LENGTHS; i++) {
+		const float n = giSteadyLength(i);
+		simd_float3 sky = s->steadySky[i].xyz + (p->sky.xyz - s->steadySky[i].xyz) / n;
+		simd_float3 sun = s->steadySun[i].xyz + (p->sun.xyz - s->steadySun[i].xyz) / n;
+		float lag = fmaxf(giRelativeRadiance(sky, p->sky.xyz), giRelativeRadiance(sun, p->sun.xyz)) * (1.04f / .04f);
+		if (direction) {
+			simd_float3 held = s->steadyDir[i].xyz + (p->lightDir.xyz - s->steadyDir[i].xyz) / n;
+			if (simd_length_squared(held) > 1e-12f) lag = fmaxf(lag, simd_distance(simd_normalize(held), dir) / .01f);
+		}
+		if (lag > 1) {
+			if (i == 0) return 8;
+			const float shorter = giSteadyLength(i - 1);
+			return fminf(320, fmaxf(8, shorter + (n - shorter) * (1 - before) / (lag - before) - 1));
+		}
+		before = lag;
+	}
+	return 320;
+}
+// After the frame: blend this frame's sky, sun and direction into each length's. snap (no lighting yet, or a history
+// reset) starts every length at this frame's values; the direction also restarts while the sun does not shine.
+static void giSteadyRemember(GiPixel *s, const GiPixelParams *p, bool snap) {
+	const bool direction = !snap && giSteadySunShines(s, p);
+	for (int i = 0; i < GI_STEADY_LENGTHS; i++) {
+		const float n = giSteadyLength(i);
+		if (snap) {
+			s->steadySky[i] = p->sky;
+			s->steadySun[i] = p->sun;
+		} else {
+			s->steadySky[i].xyz += (p->sky.xyz - s->steadySky[i].xyz) / n;
+			s->steadySun[i].xyz += (p->sun.xyz - s->steadySun[i].xyz) / n;
+		}
+		if (direction) s->steadyDir[i].xyz += (p->lightDir.xyz - s->steadyDir[i].xyz) / n;
+		else s->steadyDir[i] = p->lightDir;
+	}
 }
 // Only an unchanged camera can revisit the same two authored faces at this
 // texel. Camera motion, quality changes and a new scene publication invalidate it.

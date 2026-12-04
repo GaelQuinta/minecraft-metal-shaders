@@ -219,6 +219,18 @@ public final class ShadePixelGi {
 	private static long flickerStart;
 	private static int flickerFrames, flickerResets, flickerGrids;
 
+	private static boolean perTexelSteadyLimit() {
+		float alternate = Live.f("mcopt.shade.ptgi.perTexelSteadyLimit.alternate", 0);
+		if (alternate >= .001f) return (System.nanoTime() / (long) (alternate * 1e9) & 1) != 0;
+		return Live.b("mcopt.shade.ptgi.perTexelSteadyLimit", true);
+	}
+
+	private static boolean averagedSteadyLimit() {
+		float alternate = Live.f("mcopt.shade.ptgi.averagedSteadyLimit.alternate", 0);
+		if (alternate >= .001f) return (System.nanoTime() / (long) (alternate * 1e9) & 1) != 0;
+		return Live.b("mcopt.shade.ptgi.averagedSteadyLimit", true);
+	}
+
 	private static void flicker(MemoryStack stack, long now, boolean reset, boolean grid, boolean still) throws Throwable {
 		if (flickerStart == 0) {
 			// Start an interval: discard what the meter summed before it.
@@ -236,8 +248,8 @@ public final class ShadePixelGi {
 		long out = stack.nmalloc(8, 33 * 8);
 		if ((int) Native.FLICKER.invokeExact(state, out, 33) != 33) return;
 		String tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 : 0) + (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 8 : 0) + (Live.b(GiTestKey.FILTER, false) ? 32 : 0) + "";
-		System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] PTGI flicker: tries=%s frames=%d measured=%.0f still=%d resets=%d grids=%d | filtered %s | raw %s",
-			tries, flickerFrames, MemoryUtil.memGetDouble(out + 32 * 8), flickerStill ? 1 : 0, flickerResets, flickerGrids,
+		System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] PTGI flicker: tries=%s steady=%s%s frames=%d measured=%.0f still=%d resets=%d grids=%d | filtered %s | raw %s",
+			tries, perTexelSteadyLimit() ? "texel" : "global", averagedSteadyLimit() ? "" : ",frame", flickerFrames, MemoryUtil.memGetDouble(out + 32 * 8), flickerStill ? 1 : 0, flickerResets, flickerGrids,
 			flickerImage(out, false), flickerImage(out + 16 * 8, true)));
 		flickerStart = now;
 		flickerFrames = flickerResets = flickerGrids = 0;
@@ -333,6 +345,15 @@ public final class ShadePixelGi {
 			}
 			int tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 << 24 : 0)
 				| (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 1 << 27 : 0) | (Live.b(GiTestKey.FILTER, false) ? 1 << 29 : 0);
+			// The compute filter scales each still texel's steady history limit by its sky and sun share. False keeps the
+			// one global limit (GI_STEADY_GLOBAL), for comparison. Test aid: ...perTexelSteadyLimit.alternate=<seconds>
+			// flips it that often for the flicker meter, whose lines then carry steady=texel or steady=global. Never saved.
+			if (!perTexelSteadyLimit()) tries |= 1 << 22; // GI_STEADY_GLOBAL
+			// The global steady limit follows the lag of a history behind the sky, sun and light direction over many frames, so
+			// the game's stepped sky and light direction get the limit of their average rate. False takes it from each frame's
+			// change alone, as before (GI_STEADY_PER_FRAME, read only natively), for comparison; .alternate=<seconds> as above,
+			// flicker meter lines then add ",frame" to steady=. Never saved.
+			if (!averagedSteadyLimit()) tries |= 1 << 23; // GI_STEADY_PER_FRAME
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

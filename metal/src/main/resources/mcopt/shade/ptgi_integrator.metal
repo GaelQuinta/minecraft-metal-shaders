@@ -7,7 +7,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
-                              uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr) {
+                              uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr,
+                              thread float *daylight = nullptr) {
+	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
+	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
+	// mirrors.
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -22,8 +26,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
 		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && p.settings.w < 1.5 && !giHasOuter(outer)) {
 			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) &&
-			    shadow.intersect(path, scene, alpha).type == intersection_type::none)
-				result += throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
+			    shadow.intersect(path, scene, alpha).type == intersection_type::none) {
+				float3 sky = throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
+				result += sky;
+				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
+			}
 			break;
 		}
 		auto hit = trace.intersect(path, scene, alpha);
@@ -47,9 +54,12 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float cosine = max(dot(normal,p.lightDir.xyz),0.0);
 			if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
 			    shadow.intersect(ray(origin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none &&
-			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0)
-				result += throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
-				          * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
+			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
+				float3 sun = throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
+				             * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
+				result += sun;
+				if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
+			}
 			receiverNormal = normal;
 			previousCameraAreaPdf=0;
 			lightConnection=false;
@@ -60,8 +70,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0))
-				result += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
+			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0)) {
+				float3 sky = throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
+				result += sky;
+				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
+			}
 			break;
 		}
 		float3 hitPosition = origin + direction * hit.distance;
@@ -148,9 +161,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float weight = solarPdf > 0 ? giMis(bsdfPdf,solarPdf) : 1;
 			float sunPdf;
 			float3 response = giScatterResponse(origin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, sunPdf);
-			result += throughput * response *
+			float3 sun = throughput * response *
 					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
 					  weight * cosine * sunlight * p.settings.x;
+			result += sun;
+			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 		}
 		// Store the window of the competing light path for the next camera hit.
 		// The two techniques share the camera prefix and its diffuse throughput.
@@ -161,14 +176,19 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				sunWindow = giSolarWindow(origin,normal,air,n,cells,sampler.portals,p.lightDir.xyz);
 			if (sunWindow.span.x > 0) {
 				GiSolarSample donor = giCachedSolar(sunWindow,secondarySun,p.sun.w,rng);
-				result += throughput * p.settings.x * giConnectSolar(donor,origin,normal,sunWindow,aperture,scene,cells,p,absorbers,alpha);
+				float3 sun = throughput * p.settings.x * giConnectSolar(donor,origin,normal,sunWindow,aperture,scene,cells,p,absorbers,alpha);
+				result += sun;
+				if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 			}
 		}
-		if (!tail.training && GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces)
-			result += throughput *
+		if (!tail.training && GI_HAS_CONDUCTORS && p.conductor.w > 0 && bounce + 1 < bounces) {
+			float3 sun = throughput *
 					  giRelayedSun(origin, normal, scatter, scene, faces, cells, sampler, p, geometry, rng, absorbers,
 								   alpha, outer) *
 					  p.settings.x;
+			result += sun;
+			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
+		}
 		if (GI_HAS_MIRROR_POINTS && bounce+1<bounces)
 			result+=throughput*giRelayedPoint(origin,normal,scatter,scene,faces,cells,pathLights,p,geometry,rng,absorbers,alpha)*p.settings.x;
 		if (!startTraining && (p.settings.w > .5 || sampler.moving)) {
@@ -200,7 +220,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	}
 	if (GI_HAS_REUSE && tail.training) {
 		if (tail.writable) giReuseRecord(sampler.training[tail.slot],result);
-		return tail.prefix + tail.weight*result;
+		result = tail.prefix + tail.weight*result;
 	}
+	// A reused suffix holds every source in one cached value. Count all of it as daylight, so the texel keeps the
+	// global steady limit as before.
+	if (GI_HAS_REUSE && daylight) *daylight = dot(result, float3(.2126, .7152, .0722));
 	return result;
 }
