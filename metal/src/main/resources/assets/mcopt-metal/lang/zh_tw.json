@@ -1,3 +1,7 @@
 {
-  "Toggle path-traced lighting": "切換路徑追蹤光照"
+  "Toggle path-traced lighting": "切換路徑追蹤光照",
+  "Capture GI scene (test)": "擷取 GI 場景（測試）",
+  "Toggle visibility-aware lights (test)": "切換依可見性選擇光源（測試）",
+  "Toggle faster light changes (test)": "切換更快的光照變化（測試）",
+  "Toggle remembered bounces (test)": "切換記憶反彈光（測試）"
 }

@@ -62,8 +62,8 @@ final class ShadeGiPreset {
 			screen.reopen(); // the rows below show the values they were built with
 		});
 		row.setTooltip(Tooltip.create(Component.literal(ShadeLang.t(
-			"Ajusta juntas las opciones que más cuestan: Baja para un M3 o más FPS, Media como viene, Alta y Ultra para un M4 Pro o Max. Cambiar una opción la deja en Personalizada. La intensidad y la vista de iluminación no cambian.",
-			"Sets the costly options together: Low for a base M3 or more FPS, Medium as shipped, High and Ultra for an M4 Pro or Max. Changing any option makes it Custom. Strength and the lighting view stay as they are."))));
+			"Ajusta juntas las opciones que más cuestan: Baja para más FPS en GPU pequeñas, Media como viene, Alta y Ultra para GPU más rápidas. Cambiar una opción la deja en Personalizada. La intensidad y la vista de iluminación no cambian.",
+			"Sets the costly options together: Low for more FPS on smaller GPUs, Medium as shipped, High and Ultra for faster GPUs. Changing any option makes it Custom. Strength and the lighting view stay as they are."))));
 		list.addBig(row);
 	}
 

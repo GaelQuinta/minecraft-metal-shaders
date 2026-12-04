@@ -2,20 +2,93 @@
 
 Run the native fixture on an Apple M3 or newer with a macOS 15 or newer SDK and runtime. It uses real Metal acceleration structures, the production compute and composition shaders, and the available temporal denoising backend.
 
+## At a glance
+
+This folder is the offline test suite for path-traced lighting. Its programs link the mod's own native GI code and compile the shipped shaders in `metal/src/main/resources/mcopt/shade`, then trace small scenes built in code whose answer is known: an analytic or numerical reference, the same frames with a switch off, or the same frames from a second path through the code. The game is never started. One command builds and runs everything:
+
 ```sh
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 tools/shade/gipixelcheck/run.sh
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 tools/shade/gipixelcheck/run.sh [output dir]
 ```
+
+A full run takes about half an hour on an M4 Pro. The binaries go to the output directory (a new temporary one if none is given), so a single check can be run again from there. Each program prints measurement lines and `PASS` lines as it goes; a failed check prints `FAIL <what was checked>` and stops the run with exit status 1 (`GI_KEEP_GOING=1` lists every failure instead). A pass is `run.sh` exiting 0, with `SKIP real GI captures: set GI_CAPTURES=<dir> to replay them` as its last line.
+
+Nothing private or external is needed. The scenes are built in code, and the two captures replayed by default (`captures/models`, `captures/actors`, about 160 KB) are synthetic ones committed here. Captures of real worlds are optional: set `GI_CAPTURES=<dir>` to replay them as well. Each folder in it is first asked `replay ... usable`, which passes over, with a `SKIP capture` line, anything unfinished, from an older format or missing a file; and the step is skipped with one `SKIP` line when the variable is unset or nothing in the directory is usable.
+
+The programs `run.sh` builds:
+
+| Program | What it is | What it proves |
+| --- | --- | --- |
+| `check` (`check.m` and most `.h` files here) | The main fixture: the production resolve, filters and composition on synthetic rooms | Light arrives where it should, in the right amount and colour; history is kept and dropped at the right moments; no test switch biases the image or adds flicker |
+| `exterior` | The distant-terrain exterior mesher and rays that leave the near volume | Every exposed face of the distant terrain is meshed exactly once, and escaping rays pick up its colour, its emission and the live sky |
+| `conductor` | The metal (GGX visible-normal) sampler against independent hemisphere quadrature | Metal reflections carry the right energy at four roughnesses and three viewing angles |
+| `geometry` | Rays cast at single block faces, slabs, foliage cards and packed section records | The traced scene is the block world: right faces, normals, materials, tint and alpha, every transport byte, a 96-block volume, immutable section snapshots across edits |
+| `entities` | A posed, skinned entity in the combined acceleration structure | Entities are traced with their real skin texels, holes in a model pass light, and a ray does not hit the surface it left |
+| `fasttrace` | The shipped kernels against a reference copy with the absorption march inlined | The shared march returns identical frames in every scene and ray-pipeline variant (its timing modes are for profiling and are not run by `run.sh`) |
+| `replay` | Replays GI test captures through the real resolve | A capture written through the game's capture path replays bit for bit, two replays of one scene are identical, and real captures can be used as regression checks |
+
+What `run.sh` runs, in order. A row with a selector runs on the compiled `check` binary; the size, filter and divisor each one uses are on its line in `run.sh`:
+
+| Behaviour guarded | Selector or command |
+| --- | --- |
+| The base behaviour in one long run: bounced light and its colour, denoising error against a 64-sample reference, foreground and depth rejection, motion vectors, torch and glass visibility, transmission through glass, panes and water, placed and many lights, sky, sun and End sky, windows, mirrors and metal, dark textures, resizing and dynamic resolution | `check <shaders> 320 denoise 2`, no selector (`GI_TIMING_ONLY=1` turns this into a timing run and skips everything below) |
+| Background pipeline preparation hands over what the first traced frame needs; a non-finite path sample stores no light | `GI_PREPARE_ONLY=1` |
+| The in-game timing readout changes no pixel and fits inside the frame's GPU time, for both filters | `GI_STAGE_TIMES=1` |
+| Thin models (rails) give their light to the right surface at all five resolution tiers, across the whole range of face IDs and across block seams | `GI_RAILS_ONLY=1`, with `GI_RAIL_FIRST`/`GI_RAIL_CLOSE` and `GI_RAIL_SEAMS=1` |
+| Two faces sharing one ray texel keep their own colour and history, and edits, motion and cuts drop it at once | `GI_ALTERNATE_MODEL_ONLY=1` |
+| A settled history follows a skylight ramp, a turning sun and a removed light | `GI_STEADY_LIGHT_ONLY=1` |
+| Brightness is unbiased: the light memory returns the same mean as ordinary sampling over a long run, just after a reset and while its slots change hands | `GI_MEMORY_MEAN_ONLY=1` (three regimes) |
+| The flicker meter matches a CPU replica, reads zero on a still scene and changes nothing | `GI_FLICKER_ONLY=1` |
+| No added flicker: each test switch, against none on the same seeds, adds no bright specks to a held view (night porch, flash scenes, random scenes) | `GI_SPECKS=1` |
+| The filter trial adds nothing to a held porch view, under the stricter rule | `GI_SPECKS=1 GI_SPECK_STRICT=1 GI_SPECK_TRY=32` |
+| The filter trial adds no flicker at thin columns and follows moving and removed lights in time, without overshoot | `GI_ROBUST_ONLY=1 GI_ROBUST_CASES=tl GI_ROBUST_ASSERT=1 GI_TRY=32` |
+| The per-texel steady history limit: identical frames under a held sky with it on and off; under a rising sky lamp-lit texels keep their history and sky-lit ones follow the sky | `GI_STEADY_SKY=1` |
+| History survives scene edits light cannot cross (a redstone clock behind a wall), while a visible edit still restarts it | `GI_HIDDEN_EDITS=1` |
+| Fence-filled windows pass the sky and sun their gaps allow, lone posts more, a wall none | `GI_FENCE_ONLY=1` |
+| Remembered bounces are unbiased, alone and beside the light memory, in the same three regimes, and stay off while the deep-bounce cache is on | `GI_MEMORY_MEAN_ONLY=1 GI_MEAN_TRY=8` and `9`, then `GI_MEAN_REUSE=1` |
+| A frame number traced again, or a step back, starts the bounce memory empty | `GI_MEMORY_MEAN_ONLY=1 GI_MEAN_EPOCH=1` |
+| Incident light is right beside black and single-channel texture texels | `GI_TEXTURE_ONLY=1` |
+| Jitter at the edge of the view keeps history; a real camera cut drops it | `GI_FRAME_EDGE_ONLY=1` |
+| A camera turn onto another part of the same flat wall does not reuse the old history there | `GI_CUT_ONLY=1` |
+| The deep-bounce cache's surface keys and its response to scene edits | `GI_REUSE_EDITS=1` |
+| A thin foreground model gives its ray to the right surface at all five resolution tiers, through actor motion, removal and camera motion | `GI_ACTOR_COVERAGE_ONLY=1` |
+| Distant-terrain mesh and escaping rays (table above) | `exterior <shaders>` |
+| Metal reflection energy (table above) | `conductor <shaders>` |
+| Block geometry and section records (table above) | `geometry <shaders>` |
+| Traced entities (table above) | `entities <shaders>` |
+| The shared absorption march gives the inlined march's frames | `fasttrace <shaders>` |
+| Replay round trip: synthetic scenes captured through the game's capture code replay bit for bit, and so do the committed captures; a held capture looped over its jitter period matches a longer one | `replay <shaders> roundtrip captures/models captures/actors` |
+| Identical frames with switches off: two replays of one published scene match bit for bit; replays that rebuild the scene agree within their statistics | `GI_CHECK_TRY= replay <shaders> captures/models check` |
+| Optional: each real capture in `GI_CAPTURES` replays within thresholds, and a held one adds no specks and keeps its steady history limits | `replay <shaders> <capture> usable`, `check`, then `cycle`, `specks`, `steady` |
+
+`<shaders>` is `metal/src/main/resources/mcopt/shade`. The sections below describe each check in detail, and the main run's parts that have selectors of their own (`GI_PLACED_COLORS_ONLY`, `GI_CONDUCTOR_ONLY`, `GI_AREA_VERTICES_ONLY` and others).
+
+Some test aids live in the mod itself: the GI scene capture (`GiCapture.java`, `mcgicapture.m`), the flicker meter (`mcgiflicker.h`, `ptgi_flicker.metal`), the unattended screenshot (`TestScreenshot.java`) and the test switches (`GI_TRY_*` bits in `mcgi.h`, `GiTestKey`). All are off by default and exist only with the experimental switch on (`mcopt.shade.experimental`); their key bindings are unbound until assigned. [`docs/dev/PTGI_ISOLATION.md`](../../../docs/dev/PTGI_ISOLATION.md) describes each one under "Test switches" and lists what to delete to ship without them under "Removing the feature".
+
+## Details
 
 The standard functional run uses a 320-pixel-wide output. Image-error thresholds compare that fixed workload against its numerical references. Other sizes can be profiled using the timing command below.
 
-Two more binaries are built and run by `run.sh`: `fasttrace` checks the shared absorption march and times the trace (below), and `replay` replays GI test captures (below).
+A full `run.sh` takes about half an hour on an M4 Pro; `GI_TIMING_ONLY=1` runs only the first fixture, and `GI_KEEP_GOING=1` lists every failing check instead of stopping at the first. Each selector below runs one part of the suite on the compiled `check` binary (`run.sh` shows the size, filter and divisor each one uses):
+
+| Selector | What it runs |
+| --- | --- |
+| `GI_PREPARE_ONLY=1` | Background pipeline preparation hands over the pipelines the first traced frame uses, and a non-finite path sample stores no light |
+| `GI_FLICKER_ONLY=1` | The in-game flicker meter (`mcgiflicker.h`) against CPU statistics of the same frames; a static scene must read zero |
+| `GI_FLICKER_PORCH=1` | The meter's statistics with the light memory clear and set in a night porch scene (`porch.h`; `GI_PORCH_RAILING`, `GI_PORCH_JITTER`, `GI_PORCH_SEEDS`, `GI_PORCH_FRAMES`) |
+| `GI_MEMORY_MEAN_ONLY=1` | A trial switch must return the same mean as the ordinary estimator, in batches with standard errors (`flash.h`; `GI_MEAN_TRY=<mask>`, `GI_MEAN_RESTARTS`, `GI_MEAN_PATHS`, `GI_MEAN_FRAMES`, `GI_MEAN_BATCHES`, `GI_MEAN_SCENES`) |
+| `GI_FLASH_ONLY=1` | Low-light stability of the compute filter beside a hidden bright lamp: bias, spread and largest jumps after a reset and once settled (`flash.h`; `GI_FLASH_SCENES`, `GI_FLASH_SEED`, `GI_FLASH_JITTER`) |
+| `GI_CUT_ONLY=1` | A camera turn that exposes a different part of the same planar wall must not reuse the old history there |
+| `GI_REUSE_EDITS=1` | The deep-bounce cache's surface keys and its response to scene edits |
+
+Six more binaries are built and run by `run.sh` (see the table above): `exterior`, `conductor`, `geometry` and `entities` (described below with the fixtures they belong to), `fasttrace`, which checks the shared absorption march and can time the trace (below), and `replay`, which replays GI test captures (below).
 
 `GI_TRY=<mask>` (and `GI_SPECK_TRY`, `GI_MEAN_TRY`, `GI_CHECK_TRY`) sets the trial switches as the game does: 1 the light memory, 8 bounce reuse, 32 the filter trial, so `GI_TRY=41` sets them all. Bit 2 was short rays, since dropped, and bit 64 the fast trace, which has become the only trace (`docs/dev/PTGI_ISOLATION.md`); a mask that still has either, such as 105 or 107, runs the same as without them.
+
 The white-wall fixture supplies a fixed camera, exposure, and raster guides. A red floor outside the guides lights the wall through an open doorway. Closing it tests both visibility and the time taken to reject old lighting. A 64-sample reference checks the one-sample reconstruction. Other cases exercise foreground depth rejection, camera motion vectors, scene edits, foliage alpha, and dynamic resolution. The exterior-skylight fixture changes only the Minecraft skylight at the edge of the traced volume.
 
 The posed entity fixture traces the original indexed quad, skin UVs and vertex tint. It checks an opaque texel, a transparent texel, a gap inside the mesh bounds, light-source self-occlusion, camera motion and pose changes. It releases the CPU draw records and linked ray pipeline before submitting the frame. A final pose beyond the local scene must miss.
 
-The geometry fixture casts rays at individual cube faces and half-height slabs on section boundaries. It checks geometric normals, textured foliage opacity, tint, and immutable material snapshots. All transport bytes are compared for both a fully dense, high-entropy scene and a scene containing a mix of dense sections and palette-compressed sections. The 96-block fixture builds all 216 sections and hits a material 41 blocks from the receiver. Ray-segment transmission is checked in both 32- and 96-block scenes, including colored glass, all sixteen stained pane connections, waterlogged panes, shallow flowing water and full homogeneous bricks. The refraction fixture checks the transported component of the finished HDR receiver in the water pass’s packed RGB format.
+The geometry fixture casts rays at individual cube faces and half-height slabs on section boundaries. It checks geometric normals, textured foliage opacity, tint, and immutable material snapshots. All transport bytes are compared for both a fully dense, high-entropy scene and a scene containing a mix of dense sections and palette-compressed sections. The 96-block fixture builds all 216 sections and hits a material 41 blocks from the receiver. The main `check` run (not `geometry`) checks ray-segment transmission in both 32- and 96-block scenes, including colored glass, all sixteen stained pane connections, waterlogged panes, shallow flowing water and full homogeneous bricks. Its refraction fixture checks the transported component of the finished HDR receiver in the water pass’s packed RGB format.
 
 For emitter sampling, 128 lights behind the wall compete with one visible source. The fixture compares global and spatial sampling of the same point or area source against its inverse-square solution or a numerical integral over the emitting faces.
 
@@ -35,7 +108,7 @@ The fixture accepts trace divisors 1, 2, 2.5, 3 and 4. Set `GI_DIVISOR=2.5` for 
 
 `GI_MEMORY_MEAN_ONLY=1` (`check <shaders> 240 raw 2`, `GI_HEIGHT=160`) compares the raw mean of a test switch with its absence in the flash scenes (`flash.h`): `GI_MEAN_TRY=<mask>` picks the switch (default 1, the light memory; 8 is remembered bounces), `GI_MEAN_RESTARTS`, `GI_MEAN_PATHS`, `GI_MEAN_FRAMES` and `GI_MEAN_BATCHES` the regime, `GI_MEAN_SCENES` the scenes and `GI_MEAN_SEED` other paths. `GI_MEAN_REUSE=1` turns the deep-bounce cache on for both sides, each from an empty cache. Remembered bounces then stay off (with the cache they brightened the bounce-lit ceiling by 1-3% over four seeds), and the check requires their memory never to be allocated: the cache merges its samples with atomics, so equal seeds do not give equal frames to compare. `GI_MEAN_EPOCH=1` instead traces the same frame number twice at a bounce-memory epoch start, and steps back into an epoch already traced, and requires the frame a reset gives there. `GI_BOUNCE_TIMING_ONLY=1` times remembered bounces off and on in paired blocks on warm memory (the command buffer, and the trace stage from the timing readout); `GI_BOUNCE_TIMING_SCENES` lists flash scene numbers and `porch` or `railing` (default `3,7,8,4`).
 
-The conductor fixtures compare the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. A black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.
+The `conductor` binary compares the GPU's visible-normal GGX sampler with independent hemisphere quadrature at four roughnesses and three viewing angles. In the main `check` run (alone: `GI_CONDUCTOR_ONLY=1`), a black room routes daylight or a directional sun via an offscreen colored metal plate. The checks include Fresnel tint, two finite roughnesses, an opaque shutter and a two-mirror reflection of an area source.
 
 Use `GI_FILTER=compute` to exercise the temporal Metal compute backend. `GI_FILTER_ONLY=1` checks exact material colors across motion, changes in depth, local edits and disappearing receivers. The fixture also measures stationary shadow-edge contrast through 96 alternating projection phases, separates raster jitter from actual motion, and confirms that a nearby drop in light output shortens only the affected history. For the full moving-source and fallback guide check, use `GI_MOVING_ONLY=1 GI_TIMING_ONLY=1 GI_WIDTH=192 GI_FILTER=compute tools/shade/gipixelcheck/run.sh`. The shipped mod selects MetalFX when available. To compare the compute backend on the same Mac, set `mcopt.shade.ptgi.denoiser=compute`.
 
@@ -115,6 +188,7 @@ replay <shaders> <capture> check              # equal runs give equal frames on 
 replay <shaders> <capture> usable             # a finished capture this replay reads? (exit 3 and a SKIP line when not)
 GI_SEED=5000 GI_FRAMES=300 replay <shaders> <capture>   # other seeds; longer than captured by holding the last camera
 GI_DUMP=/tmp/frames GI_DUMP_FRAMES=0,47,95 replay <shaders> <capture> compare           # tone-mapped PNGs
+GI_PORTAL_PRINT=1 replay <shaders> <capture>   # each published scene's openings (window detection): corner, axis, size
 replay <shaders> <capture> stages             # the in-game stage times (mcgitiming.h) of every frame: median and quartiles
 ```
 
@@ -140,7 +214,7 @@ GI_SPECK_TRY=1 GI_SPECK_SEEDS=6 replay <shaders> <capture> specks
 
 `specks` replays the held view in a loop of whole periods, captured frame f mod L for the largest multiple L of P in the capture, for as long as the runs need. The first frame of each later pass takes what the resolve carries from the frame before (the reprojection, the reset flag, the motion flags and the entity deltas) from frame P, whose predecessor has the jitter of the loop's last frame, and the sequence counts on, so the loop is the capture continuing. Each run resets the history, settles for 96 frames, takes a reference window of at least eight periods (256 frames at 32 a period) and measures `GI_SPECK_FRAMES` frames (default 384), for `GI_SPECK_SEEDS` seeds (default 4) and every switch with all the game's switches cleared. Seeds start at sequence `GI_SEED` (default 1000000) and are a run's length apart, so no two share a sequence. A texel is judged against its own settled level at the same jitter phase: jitter moves texels across block and shadow edges in a pattern that repeats every period and that the game's TAA averages away. The same runs are also printed against one level for all phases, as `specks.h` judges, for comparison; only the per-phase lines decide. Counts are scaled to the 480×300 trace grid at 60 frames a second from the capture's own grid, the header says how many seconds of play each comparison watches, and the lines and the pass rule are those of `specks.h` (both use `speckcount.h`). It exits 1 when a switch adds visible specks and 2, without running, when the camera is not held.
 
-The loop is exact for what the resolve reads from the parameters: the round trip checks that two periods looped twice give the raw, filtered and composed frames of four periods captured, bit for bit. What moved during the capture (swaying plants, clouds, animated textures, entities, the ShadeGpu buffer) jumps back at each wrap, once every L frames. So does the sky: in a capture taken at dawn or dusk the sky radiance can change by more than 15% over 96 frames, and the jump back at the wrap counts as a lighting change that restarts the history. `GI_SKY=hold` keeps the first frame's sky, sun and light direction for the whole replay; `GI_SKY=ramp:<r>` also scales that sky by (1+r) every frame, a smooth dawn without the jumps; `GI_SKY=tick:<r>` scales it in steps every third frame, as the game's sky moves once a tick (at 60 frames a second the global steady limit then reads 8 to 10 on every step frame, and since a history shortens at once and regrows a frame at a time, the step frames set it). `GI_SKY=step:<r>:<p>` steps every p frames (p may be fractional) and `GI_SKY=jump:<k>:<n>` scales the sky by k from frame n on; `GI_SUN=hold`, `turn:<a>`, `step:<a>:<p>` and `jump:<a>:<n>` do the same for the light direction, turning it by a radians a frame (the game's shadow-map direction moves in steps of 0.1 degree, about every 34 frames on the 120-frame-a-second porch capture). `GI_STEADY_PRINT=1` prints every frame's global steady limit (2 also the history lengths after it, over all texels and the daylit ones), `GI_STEADY_RATE=frame` sets `GI_STEADY_PER_FRAME`, `GI_STEADY=global` sets `GI_STEADY_GLOBAL`, and `GI_HASH=1` prints a hash of every frame's raw colour, filtered and composed images for bit-for-bit comparisons between builds.
+The loop is exact for what the resolve reads from the parameters: the round trip checks that two periods looped twice give the raw, filtered and composed frames of four periods captured, bit for bit. What moved during the capture (swaying plants, clouds, animated textures, entities, the ShadeGpu buffer) jumps back at each wrap, once every L frames. So does the sky: in a capture taken at dawn or dusk the sky radiance can change by more than 15% over 96 frames, and the jump back at the wrap counts as a lighting change that restarts the history. `GI_SKY=hold` keeps the first frame's sky, sun and light direction for the whole replay; `GI_SKY=ramp:<r>` also scales that sky by (1+r) every frame, a smooth dawn without the jumps; `GI_SKY=tick:<r>` scales it in steps every third frame, as the game's sky moves once a tick (at 60 frames a second the global steady limit then reads 8 to 10 on every step frame, and since a history shortens at once and regrows a frame at a time, the step frames set it). `GI_SKY=step:<r>:<p>` steps every p frames (p may be fractional) and `GI_SKY=jump:<k>:<n>` scales the sky by k from frame n on; `GI_SUN=hold`, `turn:<a>`, `step:<a>:<p>` and `jump:<a>:<n>` do the same for the light direction, turning it by a radians a frame (the game's shadow-map direction moves in steps of 0.1 degree, about every 34 frames in a capture at 120 frames a second). `GI_STEADY_PRINT=1` prints every frame's global steady limit (2 also the history lengths after it, over all texels and the daylit ones), `GI_STEADY_RATE=frame` sets `GI_STEADY_PER_FRAME`, `GI_STEADY=global` sets `GI_STEADY_GLOBAL`, and `GI_HASH=1` prints a hash of every frame's raw colour, filtered and composed images for bit-for-bit comparisons between builds.
 
 `trend` follows one long held run under a switch schedule, the history kept across switch changes as the game keeps it:
 

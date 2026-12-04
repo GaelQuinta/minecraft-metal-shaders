@@ -4,19 +4,21 @@ A torch around a corner can light the wall in front of you. Sunlight hitting a s
 
 ## Trying it
 
-Global illumination (GI) is an experimental feature and defaults to off. First turn on Shaders → Experimental → Experimental features and restart the game; until then GI has no options, no key and no code in the renderer. After that, enable the HDR shader pipeline and Improved lighting, then press K in a world. The action bar shows the new setting. The controls are on their own page, Shaders → Experimental → Path-traced lighting. [How GI is kept apart from the rest of the renderer](PTGI_ISOLATION.md) Rebind the shortcut under Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting. To compare the lighting, keep the camera still after each toggle and allow the new estimate to settle.
+Global illumination (GI) is an experimental feature and defaults to off. First turn on Shaders → Experimental → Experimental features and restart the game; until then GI has no options, no key and no code in the renderer. After that, enable the HDR shader pipeline and Improved lighting, then press K in a world. The action bar shows the new setting. The controls are on their own page, Shaders → Experimental → Path-traced lighting. [How GI is kept apart from the rest of the renderer](PTGI_ISOLATION.md) Rebind the shortcut under Options → Controls → Key Binds → Gameplay → Toggle path-traced lighting. Test switches for estimators still being compared are off by default and their bindings are unbound; they are described in [PTGI_ISOLATION.md](PTGI_ISOLATION.md#test-switches). To compare the lighting, keep the camera still after each toggle and allow the new estimate to settle.
 
 GI requires the native shader pipeline and a Metal device reporting both hardware ray tracing and Apple GPU family 9 support, which includes M3 and later Macs. Automatic denoising selects the MetalFX temporal denoised scaler on a compatible macOS 26+ runtime and device when the build includes its SDK interface. The Metal compute denoiser is available on hardware supported by GI. Use the debug HUD to confirm the active method.
 
 | Control | Default | What it changes |
 | --- | --- | --- |
+| Path tracing quality | Medium | Low, Medium, High or Ultra set the costly options together; changing any of them shows Custom. |
 | Traced scene width | 64 blocks | Width of the near-world cube. Choose 32, 64 or 96 blocks to trade scene coverage for build and tracing cost. |
 | Ray-tracing resolution | Auto | Manual tiers are 25%, 33%, 40%, 50% and 100% of the world raster on each axis. Half resolution traces about a quarter of the locations. |
 | Rays per pixel | 1 | Camera paths at each traced location, adjustable up to 8. Fractional settings distribute the extra paths across pixels and frames. |
 | Diffuse bounces | 2 | Maximum number of surface bounces on a path, adjustable from 1 to 8. |
 | Denoising method | Automatic | Automatic selection or explicit Metal compute. Denoise traced lighting also exposes the unfiltered result when disabled. |
+| Show path-tracing timings | Off | GPU time of tracing, denoising and scene upkeep in the top left corner (also in F3). |
 
-World resolution controls the rasterized geometry and texture detail. GI resolution controls how many of those locations get fresh lighting estimates. Auto evaluates 50%, 40% and one-third against a target of 500,000 traced locations at the output allocation size, then falls back to 25%. The active ray grid follows the world viewport. For a repeatable test, fix both resolutions and record the actual world and ray dimensions from the HUD. [Settings](../../metal/src/main/java/mcopt/metal/shade/ShadeOptions.java) · [Grid selection](../../metal/src/main/java/mcopt/metal/shade/ShadePixelGi.java)
+World resolution controls the rasterized geometry and texture detail. GI resolution controls how many of those locations get fresh lighting estimates. Auto evaluates 50%, 40% and one-third against a target of 500,000 traced locations at the output allocation size, then falls back to 25%. The active ray grid follows the world viewport. For a repeatable test, fix both resolutions and record the actual world and ray dimensions from the HUD. [Settings](../../metal/src/main/java/mcopt/metal/shade/ShadeGiOptions.java) · [Grid selection](../../metal/src/main/java/mcopt/metal/shade/ShadePixelGi.java)
 
 ## From a loaded world to a lit pixel
 
@@ -106,3 +108,5 @@ For an isolated GPU timing run at one-third scale, use `GI_TIMING_ONLY=1 GI_WIDT
 | Incorrect state after a change | Toggle GI and Improved lighting, change world, and return from an unsupported fog medium. Check the HUD and compare GI off against the same camera in upstream. |
 
 Further tests that would narrow the remaining uncertainties include a cold-start versus live-switch 100% capture with the same random seeds, long moving low-light comparisons of both denoisers, and physically measured fallback on M1/M2. Base M4 performance, Distant Horizons compatibility and sustained fullscreen behavior across VSync and dynamic world-resolution settings also need independent runs.
+
+Planned work: [PTGI_ROADMAP.md](PTGI_ROADMAP.md).

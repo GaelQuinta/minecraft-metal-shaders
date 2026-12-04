@@ -12,7 +12,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Util;
 
 /**
- * Unattended screenshots for tests (nobody can press F2 or record the screen during an agent's run): the final frame,
+ * Unattended screenshots for tests (nobody can press F2 or record the screen during a scripted run): the final frame,
  * HUD included, as the game's own F2 grab sees it, written to PNG.
  * mcopt.test.screenshot.after=<seconds>  first shot once a world has been loaded that long (unset: off, the default)
  * mcopt.test.screenshot.every=<seconds>  interval between shots (default 5)

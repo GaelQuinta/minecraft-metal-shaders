@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Independent area quadrature over the illuminated wall. The sun direction must pass
 // through both faces of the thick roof opening before this surface can reflect any light.
 static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,

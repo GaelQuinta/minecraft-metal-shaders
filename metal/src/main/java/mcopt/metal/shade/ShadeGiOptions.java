@@ -34,8 +34,8 @@ final class ShadeGiOptions {
 	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes difusos", "Diffuse bounces",
 		"Número máximo de rebotes de luz.", "Maximum number of surface bounces along a light path.", 1, 8, () -> 2, 1, "");
 	static final ShadeOption DEEP_BOUNCES = toggle(ShadePathGi.DEEP_BOUNCES, "Rebotes profundos de luces fijas", "Deep bounces for placed lights",
-                "Reutiliza luz difusa de bloques emisores en interiores estáticos con hasta ocho rebotes. Aumenta el tiempo de GPU y tarda varios cuadros en estabilizarse.",
-                "Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.", false);
+		"Reutiliza luz difusa de bloques emisores en interiores estáticos con hasta ocho rebotes. Aumenta el tiempo de GPU y tarda varios cuadros en estabilizarse.",
+		"Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.", false);
 	static final ShadeOption PIXEL_SAMPLES = num("mcopt.shade.ptgi.pixelSamples", "Rayos por píxel", "Rays per pixel",
 		"Más rayos reducen el ruido y aumentan el tiempo de GPU.", "More paths per traced pixel reduce noise and increase GPU time.", 4, 32, () -> 4, 4, "");
 	static final ShadeOption DENOISE = toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido", "Denoise traced lighting",
@@ -61,8 +61,8 @@ final class ShadeGiOptions {
 	static final ShadeOption REFLECTIONS = toggle("mcopt.shade.ptgi.reflections", "Reflejos de metal pulido", "Polished metal reflections",
 		"Traza reflejos en metales muy lisos de un pack labPBR.", "Trace reflections on very smooth metals in a labPBR resource pack.", false);
 	static final ShadeOption PLANTS = toggle(ShadeGiArchitecture.PLANT_KEY, "Trazar hierba y flores", "Trace grass and flowers",
-                "La hierba y las flores reciben luz rebotada y proyectan sombras según su textura, incluso al moverse. Aumenta el tiempo de GPU en prados densos.",
-                "Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.", false);
+		"La hierba y las flores reciben luz rebotada y proyectan sombras según su textura, incluso al moverse. Aumenta el tiempo de GPU en prados densos.",
+		"Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.", false);
 	static final ShadeOption ENTITIES = toggle(ShadeEntityGeometry.KEY, "Modelos en los rayos", "Trace entity models",
 		"Incluye los modelos y las texturas de las entidades cercanas en sombras, rebotes y reflejos. Aumenta el tiempo de GPU.",
 		"Include nearby entity models and their skins in ray-traced shadows, bounced light and reflections. Increases GPU time.", false);

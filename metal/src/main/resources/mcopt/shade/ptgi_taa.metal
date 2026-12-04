@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 static inline float4 taaMatrixRow(float4x4 m, uint row) {
 	return float4(m[0][row], m[1][row], m[2][row], m[3][row]);
 }

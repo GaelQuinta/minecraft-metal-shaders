@@ -1425,7 +1425,7 @@ static int modeTrend(Replay *r, NSString *dir) { return trendRun(r, dir, NULL); 
 // whole dawn) by the specks on screen at +50% against each run's own settled levels and by the compute filter's mean
 // history length (sampled every eighth frame):
 //   held     a held sky
-// rising one, GI_STEADY_SKY (default ramp:0.002, a dawn as fast as the indoor capture's), over frames 257-768 (the
+//   rising   GI_STEADY_SKY (default ramp:0.002, a dawn as fast as an indoor capture's)
 //   global   the same rise under the one global limit (GI_STEADY=global), the rule before the per-texel limit
 //   stepped  GI_STEADY_STEP (default tick:0.002), the same rise in the game's steps of a tick
 // A texel lit by the sky must shorten its history to follow it, so a rising sky adds specks wherever the limit is right
