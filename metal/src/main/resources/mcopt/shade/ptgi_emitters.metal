@@ -589,14 +589,16 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                                  intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,
                                  thread GiShadowEdit *edit = nullptr) {
-	// The segment matters on either side of a change: a newly closed
-	// shutter shadows it, while removing that shutter reveals the light.
-	if (edit && !edit->crosses) edit->crosses = giCrossesEdit(origin,direction,distance,*edit->bounds);
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
-	shadow.accept_any_intersection(!GI_HAS_ACTORS || actors.info.y == 0 || (core == 0 && marker == 0));
+	// On a publication frame the nearest blocker says how much of the segment the edit could change.
+	shadow.accept_any_intersection(!edit && (!GI_HAS_ACTORS || actors.info.y == 0 || (core == 0 && marker == 0)));
 	float end = max(.001, distance - .003);
 	auto hit = shadow.intersect(ray(origin, direction, .001, end), scene, alpha);
+	// The segment matters on either side of a change: a newly closed shutter shadows it (its nearest blocker then lies
+	// in the changed cells), while removing that shutter reveals the light. The part beyond a nearer blocker does not.
+	if (edit && !edit->crosses)
+		edit->crosses = giCrossesEdit(origin,direction,hit.type != intersection_type::none ? hit.distance + .01 : distance,*edit->bounds);
 	if (hit.type != intersection_type::none) {
 		if (!GI_HAS_ACTORS || !actors.info.y || hit.instance_id != actors.info.x) return 0;
 		if (hit.distance < distance - core) {

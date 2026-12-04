@@ -85,7 +85,8 @@ typedef struct {
 	simd_uint4 relayedSun; // packed mirror bounds, outward normal mask, any exposed conductor
 } GiScene;
 // The largest local cube contains six sections per axis.
-typedef struct { uint64_t cells[6 * 6 * 6], boxes[6 * 6 * 6]; } GiSectionRevisions;
+// boxBases and boxDiff: the box revision each section was built over and the cells whose boxes changed (GiChunk).
+typedef struct { uint64_t cells[6 * 6 * 6], boxes[6 * 6 * 6], boxBases[6 * 6 * 6]; int8_t boxDiff[6 * 6 * 6][6]; } GiSectionRevisions;
 typedef struct GiState {
 	Ctx *ctx;
 	id<MTLCommandBuffer> job;

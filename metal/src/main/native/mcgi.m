@@ -260,7 +260,8 @@ static void giDirtyBounds(GiChanges *changes, simd_float3 low, simd_float3 high)
 	changes->minimum.w = 1;
 }
 
-// An edit restarts the history of every receiver within 12 blocks for 24 frames. Two kinds of cell change cannot
+// An edit shortens the history of receivers within 12 blocks for 24 frames (under the compute filter only those that
+// see the changed cells, gi_filter_temporal). Two kinds of cell change cannot
 // move the light that much: a new block state id alone (sky[1]; an observer or repeater ticking, a crop growing) and,
 // on an opaque full block that keeps its shape, opacity and emission, a reflectance change below this much on every
 // face (an observer's face swapping its lit texture changes it by about .015). Such a face is at most one of the
@@ -306,13 +307,19 @@ static GiChanges giSceneChanges(const GiScene *old, const GiScene *next,
 	for (int section=0; section<total; section++) {
 		if (oldSections->cells[section] == newSections->cells[section]) continue;
 		simd_int3 origin = 16 * (simd_int3){section%side,(section/side)%side,section/(side*side)};
+		simd_float3 lo=__builtin_convertvector(origin,simd_float3);
 		if (oldSections->boxes[section] != newSections->boxes[section]) {
-			// The shape can change even when all voxel material records match.
-			simd_float3 lo=__builtin_convertvector(origin,simd_float3);
-			giDirtyBounds(&changes,lo,lo+16);
-		} else {
-			dirty[dirtyCount++]=origin;
+			// The shape can change even when all voxel material records match. Built over the published boxes, the
+			// section knows which cells' boxes changed; otherwise the whole section counts.
+			const int8_t *diff = newSections->boxDiff[section];
+			if (newSections->boxBases[section] != oldSections->boxes[section]) {
+				giDirtyBounds(&changes,lo,lo+16);
+				continue;
+			}
+			if (diff[0] <= diff[3])
+				giDirtyBounds(&changes,lo+(simd_float3){diff[0],diff[1],diff[2]},lo+(simd_float3){diff[3],diff[4],diff[5]});
 		}
+		dirty[dirtyCount++]=origin;
 	}
 	// Bulk changes favor a single contiguous sweep over strided section rows.
 	if (dirtyCount*4 >= total) {
@@ -443,6 +450,10 @@ typedef struct GiChunk {
 	GiMirrorRect *mirrorRects; // 17 integer planes per signed face orientation in this section
 	struct GiChunk *next;
 	uint64_t revision, boxRevision;
+	// The box revision this one was built over and the section cells whose boxes differ from it (low and high corner,
+	// section-local, high exclusive; empty when low > high). GI_BOX_BASE_UNKNOWN: no earlier section to compare.
+	uint64_t boxBase;
+	int8_t boxDiff[6];
 } GiChunk;
 #include "mcgiportals.h"
 static void giChunkFree(GiChunk *c) {
@@ -691,6 +702,38 @@ static void giGeometryHash(const simd_float4 *vertices, size_t count, const void
 	out[0] = a;
 	out[1] = b ^ cutoutBytes;
 }
+// Shape boxes carry their cell's index in the section in minimum.w. A door, trapdoor, fence gate or slab changes only its
+// own cell's boxes, so the region a shape edit can touch is those cells and the boxes in them, not the whole section.
+static void giBoxDiff(const GiBox *a, int na, const GiBox *b, int nb, int8_t out[6]) {
+	static const int8_t whole[6] = {0, 0, 0, 16, 16, 16};
+	uint64_t *hash = calloc(2 * 4096, sizeof(*hash));
+	if (!hash) { memcpy(out, whole, 6); return; }
+	const GiBox *lists[2] = {a, b};
+	int counts[2] = {na, nb};
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < counts[k]; i++) {
+			int cell = (int)lists[k][i].minimum.w;
+			if (cell < 0 || cell >= 4096) { free(hash); memcpy(out, whole, 6); return; }
+			const uint8_t *bytes = (const uint8_t *)&lists[k][i];
+			uint64_t h = hash[k * 4096 + cell] ^ 0xcbf29ce484222325ull;
+			for (size_t j = 0; j < sizeof(GiBox); j++) h = (h ^ bytes[j]) * 0x100000001b3ull;
+			hash[k * 4096 + cell] = h;
+		}
+	simd_float3 low = 16, high = 0;
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < counts[k]; i++) {
+			int cell = (int)lists[k][i].minimum.w;
+			if (hash[cell] == hash[4096 + cell]) continue;
+			simd_float3 at = {cell & 15, (cell >> 4) & 15, cell >> 8};
+			low = simd_min(low, simd_min(at, __tg_floor(lists[k][i].minimum.xyz)));
+			high = simd_max(high, simd_max(at + 1, __tg_ceil(lists[k][i].maximum.xyz)));
+		}
+	free(hash);
+	low = simd_clamp(low, -1, 17);
+	high = simd_clamp(high, -1, 17);
+	for (int i = 0; i < 3; i++) out[i] = (int8_t)low[i], out[3 + i] = (int8_t)high[i];
+}
+static const uint64_t GI_BOX_BASE_UNKNOWN = ~0ull;
 int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount,
                            const GiModelFace *models, int modelCount) {
 	if (s->failed || boxCount < 0 || boxCount > 4096 * 16 || modelCount < 0 || modelCount > 65536)
@@ -717,6 +760,11 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 		}
 		if (boxCount)
 			memcpy(c->boxes, boxes, boxCount * sizeof(*boxes));
+		c->boxBase = GI_BOX_BASE_UNKNOWN;
+		if (old && !sameBoxes) {
+			c->boxBase = old->boxRevision;
+			giBoxDiff(old->boxes, old->boxCount, boxes, boxCount, c->boxDiff);
+		}
 		uint16_t corners[4096], modeled[4096];
 		unsigned modeledCount = 0;
 		for (uint32_t id = 0; id < c->cells.count; id++) {
@@ -1060,6 +1108,8 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 			}
 			s->pendingSections.cells[i] = selected[i]->revision;
 			s->pendingSections.boxes[i] = selected[i]->boxRevision;
+			s->pendingSections.boxBases[i] = selected[i]->boxBase;
+			memcpy(s->pendingSections.boxDiff[i], selected[i]->boxDiff, 6);
 			materialCount += selected[i]->cells.count;
 			if (selected[i]->scene) {
 				if (selected[i]->wind && !wind) {

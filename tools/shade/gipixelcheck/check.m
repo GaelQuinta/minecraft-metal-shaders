@@ -466,6 +466,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "specks.h"
 #include "steady.h"
 #include "hiddenedits.h"
+#include "dooredits.h"
 #include "fence.h"
 #include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
@@ -715,6 +716,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_HIDDEN_EDITS")) {
 			hiddenEdits(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_DOOR_EDITS")) {
+			doorEdits(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_FENCE_ONLY")) {

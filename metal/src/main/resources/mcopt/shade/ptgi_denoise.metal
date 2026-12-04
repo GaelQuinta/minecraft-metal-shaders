@@ -91,10 +91,54 @@ static float3 giFilterPosition(uint2 xy, float z, constant GiPixelParams &p, flo
 	float2 src = giObservedRaster(xy, surfaceClass, p);
 	return giUnproject(src, z, p);
 }
+// A geometry edit (a door, trapdoor or fence gate turning, a block placed or broken) changes the light of receivers that
+// see the changed cells: their direct light may pass through them and their first bounce may land on them. Those keep a
+// history of at most GI_EDIT_HISTORY frames while the edit is marked (24 frames, mcgipixel.m). With 6 the light that
+// changed reaches 90% of its new level in 16 to 19 frames (GI_DOOR_EDITS over 6 seeds; a 6-frame history alone takes 13,
+// and the mark fades back to the full history from frame 16 on; 8 and 12 take about twice and three times as long), and
+// the history is barely noisier than with 8 or 12. Receivers that see
+// none of the changed cells keep their own history: light that reaches them only over two bounces through the cells
+// follows within their ordinary history. A receiver whose sampled direct light crosses the changed cells, or that lies
+// on them, restarts in gi_pixel_trace on the publication frame (GiShadowEdit). Sight is walked through the cells (3D DDA, Amanatides & Woo 1987): only full opaque blocks stop it, so slabs,
+// panes and the edited shapes themselves count as seen through. Two lines are tried, to the nearest point of the changed
+// cells and to their middle.
+constant float GI_EDIT_HISTORY = 6.;
+static bool giEditSight(float3 from, float3 to, float3 low, float3 high, GiGrid cells, int side) {
+	float3 d = to - from;
+	int3 cell = int3(floor(from)), step = int3(sign(d));
+	float3 inverse = 1. / max(abs(d), float3(1e-6));
+	float3 next = select(from - floor(from), floor(from) + 1. - from, d > 0) * inverse;
+	for (uint k = 0; k < 64; k++) {
+		if (all(float3(cell) >= low) && all(float3(cell) < high)) return true;
+		if (k > 0 && all(cell >= 0) && all(cell < side) && cells[giIndex(uint3(cell), uint(side))].albedo.w == 1) return false;
+		float t = min(next.x, min(next.y, next.z));
+		if (t >= 1.) return true;
+		if (next.x == t) { cell.x += step.x; next.x += inverse.x; }
+		else if (next.y == t) { cell.y += step.y; next.y += inverse.y; }
+		else { cell.z += step.z; next.z += inverse.z; }
+	}
+	return true;
+}
+static float giEditStrength(float3 local, float3 normal, constant GiChangedRegion *edits, device const uint *cellStorage, int side) {
+	GiGrid cells = giGrid(cellStorage);
+	float3 from = local + .02 * normal;
+	float strength = 0;
+	for (uint i = 0; i < 4; i++) {
+		constant GiChangedRegion &edit = edits[i];
+		if (edit.minimum.w <= 0) continue;
+		float distance = length(max(max(edit.minimum.xyz - local, local - edit.maximum.xyz), 0.));
+		float near = edit.minimum.w * (1. - smoothstep(4., 12., distance));
+		if (near <= strength) continue;
+		if (giEditSight(from, clamp(from, edit.minimum.xyz, edit.maximum.xyz), edit.minimum.xyz, edit.maximum.xyz, cells, side) ||
+		    giEditSight(from, .5 * (edit.minimum.xyz + edit.maximum.xyz), edit.minimum.xyz, edit.maximum.xyz, cells, side))
+			strength = near;
+	}
+	return strength;
+}
 kernel void gi_filter_temporal(
     constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]], constant uint &alternateMode [[buffer(7)]],
     constant uint &separateHand [[buffer(4)]], constant float &steadyLimit [[buffer(6)]],
-    constant float4 &planeOrigin [[buffer(3)]], device const uint *cellStorage [[buffer(5)]],
+    constant float4 &planeOrigin [[buffer(3)]], device const uint *cellStorage [[buffer(5)]], constant GiChangedRegion *edits [[buffer(8)]],
     texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
     texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
     texture2d<half, access::read> motion [[texture(4)]], texture2d<half, access::read> reactive [[texture(5)]],
@@ -275,6 +319,10 @@ kernel void gi_filter_temporal(
 				evidence = min(previous.w / total, mix(mix(16., 32., grazing), historyLimit, total));
 			}
 			count = min(1 + evidence, min(mix(historyLimit, 2., reactivity), powerLimit));
+			if (edits[0].minimum.w > 0) {
+				float edited = giEditStrength(position - p.grid.xyz, n.xyz, edits, cellStorage, int(p.grid.w));
+				if (edited > 0) count = min(count, mix(historyLimit, GI_EDIT_HISTORY, edited));
+			}
 			historySecond = previousSecond / total;
 			historyFast = fastWeight > 0 ? previousFast / fastWeight : 0;
 		}

@@ -376,7 +376,11 @@ kernel void gi_pixel_trace(
 		bool remember = GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
 		                !(GI_HAS_LIGHT_PATHS && ((p.control.x >> 16u) & 15u));
 		GiLightMemory memory = giNoLightMemory(remember);
-		if (remember && (p.control.x & GI_LIGHT_MEMORY_READY) && usablePrevious) {
+		// On the frame that publishes a geometry edit, receivers near it start both memories anew: a door that opened
+		// may reveal a lamp the light memory had written off, or a bright bounce the bounce memory never proposes.
+		bool memoryEdited = (remember || (GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE))) && changes.maximum.w > 0 &&
+		                    length(max(max(changes.minimum.xyz - local, local - changes.maximum.xyz), 0.)) < 12.;
+		if (remember && (p.control.x & GI_LIGHT_MEMORY_READY) && usablePrevious && !memoryEdited) {
 			int2 last = int2(p.screen.zw) - 1;
 			int2 from = min(int2(saturate(prev) * p.screen.zw), last);
 			memory = giRecallLights(lightMemoryBefore.read(uint2(from)), sampler);
@@ -390,7 +394,7 @@ kernel void gi_pixel_trace(
 		// Each texel keeps its sampling memory at even x and its learning memory at odd x.
 		bool reuseBounces = GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE) && !guide.plant && !GI_HAS_REUSE;
 		GiBounceMemory bounces = giNoBounceMemory(), learned = bounces;
-		if (reuseBounces && (p.control.x & GI_BOUNCE_REUSE_READY) && usablePrevious) {
+		if (reuseBounces && (p.control.x & GI_BOUNCE_REUSE_READY) && usablePrevious && !memoryEdited) {
 			int2 last = int2(p.screen.zw) - 1;
 			int2 from = min(int2(saturate(prev) * p.screen.zw), last);
 			uint turn = giBounceEpochStart(p.control.z) ? 1u : 0u;
@@ -570,7 +574,7 @@ kernel void gi_pixel_trace(
 	// camera cut would instead point to a different patch of the same wall.
 	bool rejectHistory = !usablePrevious || emitterReject || entityReject || shadowEdit.crosses;
 	if (rejectHistory) edited = 1;
-	if (valid && (rejectHistory || (changes.maximum.w > 0 && distance < 6.0)))
+	if (valid && (rejectHistory || distance < changes.maximum.w))
 		velocity = p.screen.zw * 2.0;
 	motion.write(half4(half2(velocity), 0, 0), xy);
 	reactive.write(half4(valid ? edited : 1.0), xy);

@@ -118,6 +118,8 @@ typedef struct {
 	GiChanges edits;
 	int editFrames;
 	GiChanges earlierEdits[3]; // minimum.w stores the remaining soft-reactive frames.
+	// This frame's edit regions for the compute filter (newest first, minimum.w the strength; gi_filter_temporal).
+	GiChanges filterEdits[4];
 	simd_float2 previousComputeJitter;
 	uint32_t separatedHand;
 	unsigned sustainedGuideExcess, sustainedGuideGrowth;
@@ -905,6 +907,20 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	const GiFarScene *outer = mc_fargi_scene(s->far);
 	bool connected = outer && s->farTrace;
 	GiFrameChanges changes = giPixelChanges(s, g, p, emitter);
+	// The compute filter answers a geometry edit itself: it shortens the history of receivers that can see the changed
+	// cells (gi_filter_temporal) instead of the trace restarting every receiver near them. The trace still restarts
+	// receivers whose sampled light passes through the changed cells (GiShadowEdit) and those on the cells themselves.
+	bool filterEdits = p->settings.z > .5 && p->settings.y != 3 && !(s->denoiser && p->settings.z < 1.5);
+	memset(s->filterEdits, 0, sizeof(s->filterEdits));
+	if (filterEdits) {
+		s->filterEdits[0] = changes.geometry;
+		s->filterEdits[0].maximum.w = 0;
+		for (int i = 0; i < 3; i++) s->filterEdits[1 + i] = changes.earlier[i];
+		changes.geometry.minimum.w = 0;
+		for (int i = 0; i < 3; i++) changes.earlier[i].minimum.w = 0;
+	}
+	// Receivers this close to the changed cells lose their reprojection on the publication frame.
+	if (changes.geometry.maximum.w > 0) changes.geometry.maximum.w = filterEdits ? 1e-6f : 6.0f;
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
