@@ -68,6 +68,8 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 			p.sun.w=2+mode;
 			int frames=closed || blocked?4:model?512:128;
 			double mean=0,error=0,early=0,frameError=0;
+			// Remembered bounces would also find the patch: the chance-hit baseline is ordinary sampling.
+			giTrialsWithheld=mode?0:GI_TRY_BOUNCE_REUSE;
 			for(int f=0;f<frames;f++) {
 				p.control=(simd_uint4){1,1,77u+f,f==0};
 				check(mc_gipixel_resolve(s,g,e,scene,depth,&p)>=2,"sun aperture trace and reconstruction");
@@ -81,6 +83,7 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 				frameError+=pow(total/covered-reference,2);
 				free(raw);free(smooth);
 			}
+			giTrialsWithheld=0;
 			mean/=frames*covered;error/=frames*covered;early/=MIN(frames,16)*covered;
 			printf("SOLAR variant=%d sampling=%d mean=%.7f truth=%.7f raw_mse=%.9f early_mse=%.9f frame_mse=%.10g\n",variant,mode,mean,reference,error,early,frameError/frames);
 			if(closed || blocked)check(mean<1e-6,"occlusion at either leg rejects all solar bounce");

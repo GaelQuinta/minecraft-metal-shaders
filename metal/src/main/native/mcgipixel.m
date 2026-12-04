@@ -92,6 +92,12 @@ typedef struct {
 	id<MTLTexture> lightMemory[2];
 	struct GiFlicker *flicker; // mcgiflicker.h, only while the meter is on
 	int lightMemoryReady;
+	// GI_TRY_BOUNCE_REUSE: per-texel remembered secondary hit points in grid-local coordinates, the
+	// sampling and the learning memory side by side (64 bytes per traced texel over both textures).
+	id<MTLTexture> bounceMemory[2];
+	int bounceMemoryReady;
+	simd_int4 bounceOrigin;
+	uint32_t bounceFrame; // control.z of the last frame traced with it
 	id<MTLTexture> mirrorIrradiance[2], mirrorKeys[2];
 	uint64_t mirrorSerial;
 	uint32_t mirrorW, mirrorH, mirrorRead, mirrorEpoch, mirrorDivisor;
@@ -263,9 +269,12 @@ static void giPixelReleaseImages(GiPixel *s) {
 		s->entityHistory[i] = nil;
 		[s->lightMemory[i] release];
 		s->lightMemory[i] = nil;
+		[s->bounceMemory[i] release];
+		s->bounceMemory[i] = nil;
 	}
 	s->entityHistoryReady = 0;
 	s->lightMemoryReady = 0;
+	s->bounceMemoryReady = 0;
 	[s->reactive release];
 	s->reactive = nil;
 	[s->exposure release];
@@ -914,6 +923,26 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// A distant donor edit can change the entire visible room. Local voxel
 	// reactivity alone cannot reject the reconstructed radiance at its receiver.
 	if (previouslyReused != reuse || newEpoch) s->reset = 1;
+	// Remembered points are grid-local, so a moved volume starts the memory again. Its epochs follow
+	// control.z: a frame number that does not advance would read what its own paths learned (at an
+	// epoch start, or after stepping back into an epoch already traced), so that frame starts empty.
+	// The deep-bounce cache (GI_HAS_REUSE) learns from the same first hits, which the remembered
+	// points crowd towards: the two together brighten a bounce-lit ceiling by 1-3% (flash.h,
+	// GI_MEAN_REUSE), so the cache keeps ordinary sampling.
+	bool reuseBounces = (p->control.x & GI_TRY_BOUNCE_REUSE) != 0 && !reuse;
+	traceParams.control.x &= ~(GI_TRY_BOUNCE_REUSE | GI_BOUNCE_REUSE_READY);
+	for (int i = 0; i < 2; i++)
+		if (reuseBounces && !s->bounceMemory[i])
+			s->bounceMemory[i] = giPixelTexture(s, MTLPixelFormatRGBA32Uint, 2 * s->w, s->h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+			                                    @"GI remembered bounce hit points");
+	reuseBounces = reuseBounces && s->bounceMemory[0] && s->bounceMemory[1];
+	simd_int4 bounceOrigin = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2], (int32_t)g->params.info[0]};
+	if (reuseBounces)
+		traceParams.control.x |= GI_TRY_BOUNCE_REUSE | (s->bounceMemoryReady && !s->reset && !p->control.w &&
+		                                                 simd_all(bounceOrigin == s->bounceOrigin) &&
+		                                                 (int32_t)(p->control.z - s->bounceFrame) > 0 ? GI_BOUNCE_REUSE_READY : 0);
+	s->bounceOrigin = bounceOrigin;
+	s->bounceFrame = p->control.z;
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
     c.label = @"GI per-pixel hardware paths";
@@ -1112,6 +1141,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// Unused slots still need a texture of the declared type.
 	[c setTexture:remember ? s->lightMemory[s->historyRead] : s->entityHistory[s->historyRead] atIndex:15];
 	[c setTexture:remember ? s->lightMemory[s->historyRead ^ 1] : s->entityHistory[s->historyRead ^ 1] atIndex:16];
+	[c setTexture:reuseBounces ? s->bounceMemory[s->historyRead] : s->entityHistory[s->historyRead] atIndex:17];
+	[c setTexture:reuseBounces ? s->bounceMemory[s->historyRead ^ 1] : s->entityHistory[s->historyRead ^ 1] atIndex:18];
 	if (diffuse->flags & GI_RAY_PREPARED_RECEIVER) {
 		[c setComputePipelineState:s->prepareReceiver];
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -1185,6 +1216,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
     s->historyRead ^= 1;
 	s->entityHistoryReady = p->movers.w != 0;
 	s->lightMemoryReady = remember;
+	s->bounceMemoryReady = reuseBounces;
 	return YES;
 }
 

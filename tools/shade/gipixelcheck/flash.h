@@ -4,8 +4,9 @@
 // under it onto the floor. Each case reports the filtered estimate's bias against a
 // many-path reference, its temporal spread and its largest single-frame jumps, shortly
 // after a reset (short history) and once settled. Run with GI_FLASH_ONLY=1, and with
-// GI_TRY=1 to measure remembered emitters. The settled bias of a clean signal wanders
-// by about a percent between runs: the faint bounce off the occluder arrives rarely.
+// GI_TRY=1 to measure remembered emitters, GI_TRY=8 for remembered bounces. The settled bias
+// of a clean signal wanders by about a percent between runs: the faint bounce off the occluder
+// arrives rarely. GI_FLASH_SCENES=<bit mask> selects scenes, GI_FLASH_SEED=<n> other paths.
 typedef struct {
 	double mean, spread, regionSpread, maxJump, bigJumps;
 } FlashWindow;
@@ -48,16 +49,37 @@ static FlashWindow flashWindow(const float *luma, const uint8_t *mask, unsigned 
 	return r;
 }
 
-static const char *flashNames[] = {"visible-lamp", "blocked-30x", "blocked-300x", "leak-under-wall", "five-lamps-blocked", "glowing-blocks", "five-lamps-open"};
+enum { FLASH_SCENES = 10 };
+static const char *flashNames[FLASH_SCENES] = {"visible-lamp", "blocked-30x", "blocked-300x", "leak-under-wall", "five-lamps-blocked",
+                                               "glowing-blocks", "five-lamps-open", "doorway", "lit-ceiling", "post-shadows"};
+static void flashBlock(GiCell *cells, uint32_t side, uint32_t x, uint32_t y, uint32_t z, float albedo) {
+	GiCell *c = cells + giIndex(x, y, z, side);
+	c->albedo[0] = c->albedo[1] = c->albedo[2] = albedo;
+	c->albedo[3] = 1;
+}
 // Scene 4 puts five dim lamps in view of the wall, more than a texel remembers, beside the hidden one.
 // Scene 5 repeats scene 2 with luminous solid blocks, whose faces are also found by bounce rays.
 // Scene 6 is scene 4 with nothing hidden: ordinary sampling at its best.
-// Scene 7 puts posts between three lamps and the wall and shades a slightly different point
+// Scenes 7 and 8 reach the wall only by bounce, unlike scene 3 from a broad patch: a lamp in the
+// next room lights the floor through a doorway, and a lamp in a pit under the floor lights a ceiling.
+// Scene 9 puts posts between three lamps and the wall and shades a slightly different point
 // of each texel every frame, as the game's projection jitter does. Along every shadow edge a
 // lamp is then visible in some frames only, which a memory of visibility must survive.
 static void flashScene(GiCell *cells, uint32_t side, unsigned scenario) {
 	memset(cells, 0, (size_t)side * side * side * sizeof(*cells));
-	for (uint32_t y = 0; y < side; y++) for (uint32_t x = 0; x < side; x++) {
+	for (uint32_t y = 0; y < side; y++) for (uint32_t x = 0; x < side; x++) flashBlock(cells, side, x, y, 6, .8f);
+	if (scenario == 7 || scenario == 8) {
+		for (uint32_t zz = 7; zz < side; zz++) for (uint32_t x = 0; x < side; x++) {
+			if (scenario == 8 && x == 10 && zz == 12) continue;
+			flashBlock(cells, side, x, 4, zz, .8f);
+			if (scenario == 8) flashBlock(cells, side, x, 14, zz, .8f);
+		}
+		if (scenario == 7)
+			for (uint32_t y = 5; y <= 12; y++) for (uint32_t zz = 7; zz < side; zz++)
+				if (y > 6 || zz < 10 || zz > 11) flashBlock(cells, side, 13, y, zz, .8f);
+		unsigned lamp = scenario == 7 ? giIndex(19, 7, 11, side) : giIndex(10, 3, 12, side);
+		for (unsigned c = 0; c < 3; c++) cells[lamp].emission[c] = 30;
+		return;
 	}
 	if (scenario == 3)
 		for (uint32_t zz = 7; zz < side; zz++) for (uint32_t x = 0; x < side; x++) {
@@ -67,7 +89,7 @@ static void flashScene(GiCell *cells, uint32_t side, unsigned scenario) {
 		}
 	if (scenario != 3)
 		for (unsigned c = 0; c < 3; c++) cells[giIndex(10, 8, 12, side)].emission[c] = 1;
-	if (scenario == 7) {
+	if (scenario == 9) {
 		static const uint8_t lamps[2][3] = {{7, 9, 13}, {13, 7, 12}};
 		for (unsigned i = 0; i < 2; i++)
 			for (unsigned c = 0; c < 3; c++) cells[giIndex(lamps[i][0], lamps[i][1], lamps[i][2], side)].emission[c] = 1;
@@ -100,7 +122,7 @@ static void flashScene(GiCell *cells, uint32_t side, unsigned scenario) {
 	}
 }
 // Sixteen Halton offsets within a raster pixel, applied to the projection as the game applies them.
-static bool flashJittered(unsigned scenario) { return scenario == 7 || getenv("GI_FLASH_JITTER") != NULL; }
+static bool flashJittered(unsigned scenario) { return scenario == 9 || getenv("GI_FLASH_JITTER") != NULL; }
 static void flashJitter(GiPixelParams *p, simd_float4x4 base, unsigned frame) {
 	unsigned i = frame % 16 + 1;
 	float x = 0, y = 0, f = .5f;
@@ -115,29 +137,46 @@ static void flashJitter(GiPixelParams *p, simd_float4x4 base, unsigned frame) {
 }
 // The remembered-emitter estimator must return the same light as the ordinary one. Compare
 // the raw eight-path mean with the switch off and on over many frames, in batches that
-// give the standard error of each mean. Run with GI_MEMORY_MEAN_ONLY=1.
+// give the standard error of each mean. Run with GI_MEMORY_MEAN_ONLY=1. GI_MEAN_TRY=<mask>
+// compares other switches the same way (8 remembered bounces, also in the scenes lit by bounce),
+// and GI_MEAN_SCENES=<bit mask> selects scenes. GI_MEAN_REUSE=1 turns the deep-bounce cache
+// (GI_HAS_REUSE, "Deep bounces") on for both sides, each side starting from an empty cache;
+// GI_MEAN_SEED=<n> takes other paths.
+static void bounceEpochGuard(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                             GiPixelParams p, GiCell *cells, GiParams *gp);
 static void lightMemoryMean(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                             GiPixelParams p, GiCell *cells, GiParams *gp) {
+	if (getenv("GI_MEAN_EPOCH")) {
+		bounceEpochGuard(s, g, enc, scene, depth, p, cells, gp);
+		return;
+	}
 	const uint32_t side = gp->info[0], width = s->w, height = s->h;
 	// GI_MEAN_RESTARTS=1 clears the history before each batch, which measures the frames spent learning.
 	const unsigned batches = getenv("GI_MEAN_BATCHES") ? atoi(getenv("GI_MEAN_BATCHES")) : 16, perBatch = getenv("GI_MEAN_FRAMES") ? atoi(getenv("GI_MEAN_FRAMES")) : 96;
 	const bool restarts = getenv("GI_MEAN_RESTARTS") != NULL;
 	const unsigned paths = getenv("GI_MEAN_PATHS") ? atoi(getenv("GI_MEAN_PATHS")) : 8;
-	giTrialsWithheld = GI_TRY_LIGHT_MEMORY;
+	const uint32_t trial = (getenv("GI_MEAN_TRY") ? (uint32_t)atoi(getenv("GI_MEAN_TRY")) & 255 : 1) << 24;
+	const bool bounces = (trial & GI_TRY_BOUNCE_REUSE) != 0, cache = getenv("GI_MEAN_REUSE") != NULL;
+	const unsigned seed = getenv("GI_MEAN_SEED") ? atoi(getenv("GI_MEAN_SEED")) : 0;
+	const unsigned scenes = getenv("GI_MEAN_SCENES") ? (unsigned)strtoul(getenv("GI_MEAN_SCENES"), NULL, 0) : ~0u;
+	giTrialsWithheld = trial;
 	GiParams dark = *gp;
 	for (unsigned k = 0; k < 4; k++) dark.sun[k] = dark.sky[k] = 0;
 	p.sun = p.sky = (simd_float4){0};
 	p.settings = (simd_float4){1, 1, 0, 3};
+	p.conductor.z = cache ? 1 : 0;
 	const simd_float4x4 base = p.projection;
-	for (unsigned scenario = 1; scenario < 8; scenario++) {
-		if (scenario == 3) continue;
+	for (unsigned scenario = bounces ? 0 : 1; scenario < FLASH_SCENES; scenario++) {
+		// Scenes 3, 7 and 8 are lit by bounce alone.
+		if ((!bounces && (scenario == 3 || scenario == 7 || scenario == 8)) || !(scenes & (1u << scenario))) continue;
 		flashScene(cells, side, scenario);
 		publish(g, cells, &dark);
 		double mean[2], error[2];
 		for (unsigned on = 0; on < 2; on++) {
+			if (cache && on) publish(g, cells, &dark); // a new scene revision empties the cache
 			p.projection = p.prevViewProj = base;
 			p.invViewProj = simd_inverse(base);
-			p.control = (simd_uint4){(on ? paths | GI_TRY_LIGHT_MEMORY : 8), 2, 40000 + 5000 * scenario, 1};
+			p.control = (simd_uint4){(on ? paths | trial : 8), 2, 40000 + 5000 * scenario + 100000 * seed, 1};
 			double sum = 0, square = 0;
 			for (unsigned b = 0; b < batches; b++) {
 				double batch = 0;
@@ -167,12 +206,77 @@ static void lightMemoryMean(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 			error[on] = sqrt(fmax(square / batches - mean[on] * mean[on], 0) / (batches - 1));
 		}
 		double difference = mean[1] / mean[0] - 1, noise = sqrt(error[0]*error[0] + error[1]*error[1]) / mean[0];
-		printf("MEMORY_MEAN %-18s off=%.6f on=%.6f difference=%+.4f standard_error=%.4f (off %.4f, on %.4f)\n", flashNames[scenario],
+		printf("%s%s %-18s off=%.6f on=%.6f difference=%+.4f standard_error=%.4f (off %.4f, on %.4f)\n",
+		       trial == GI_TRY_LIGHT_MEMORY ? "MEMORY_MEAN" : "TRIAL_MEAN", cache ? "_CACHE" : "", flashNames[scenario],
 		       mean[0], mean[1], difference, noise, error[0] / mean[0], error[1] / mean[0]);
 		fflush(stdout);
-		check(fabs(difference) < 4 * noise + .002, "remembered emitters change the expected light");
+		check(fabs(difference) < 4 * noise + .002, "a GI_TRY estimator changes the expected light");
+		// With the cache on, remembered bounces stay off (mcgipixel.m): their memory is never even allocated.
+		// (The cache merges its samples with atomics, so equal seeds do not give equal frames to compare.)
+		if (cache && bounces) {
+			printf("TRIAL_MEAN_CACHE %-18s bounce memory %s\n", flashNames[scenario], s->bounceMemory[0] ? "used" : "never allocated");
+			check(!s->bounceMemory[0] && !s->bounceMemoryReady, "the deep-bounce cache keeps ordinary sampling with GI_TRY_BOUNCE_REUSE set");
+		}
 	}
 	giTrialsWithheld = 0;
+}
+
+// Remembered bounces follow the caller's frame number in eight-frame epochs, and a frame must never
+// sample from what its own paths learned. Tracing a frame number again (here the epoch start, where
+// the learning memory becomes the sampling one) or stepping back into an epoch already traced must
+// give the frame that a reset gives; the next frame on must use the memory (it differs from a reset).
+// Run with GI_MEMORY_MEAN_ONLY=1 GI_MEAN_EPOCH=1.
+enum { BOUNCE_EPOCH = 81920 }; // a multiple of the eight-frame epoch
+// Warms the memory from a reset across two epoch starts up to `last`, then traces `frame`.
+static float *bounceEpochFrame(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                               GiPixelParams p, uint32_t last, uint32_t frame, bool reset) {
+	p.control = (simd_uint4){1 | GI_TRY_BOUNCE_REUSE, 2, 0, 1};
+	for (uint32_t z = BOUNCE_EPOCH - 15; z <= last; z++) {
+		@autoreleasepool {
+			p.control.z = z;
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "bounce epoch warm resolve");
+			p.control.w = 0;
+			finish(enc);
+		}
+	}
+	p.control.z = frame;
+	p.control.w = reset;
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "bounce epoch resolve");
+	return pixels(enc, s->raw);
+}
+static void bounceEpochGuard(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                             GiPixelParams p, GiCell *cells, GiParams *gp) {
+	giTrialsWithheld = GI_TRY_BOUNCE_REUSE;
+	GiParams dark = *gp;
+	for (unsigned k = 0; k < 4; k++) dark.sun[k] = dark.sky[k] = 0;
+	p.sun = p.sky = (simd_float4){0};
+	p.settings = (simd_float4){1, 1, 0, 3};
+	const size_t channels = (size_t)s->w * s->h * 4;
+	static const unsigned scenarios[] = {8, 3};
+	static const struct { const char *name; uint32_t last, frame; bool fresh; } cases[] = {
+		{"repeated-epoch-start", BOUNCE_EPOCH, BOUNCE_EPOCH, true},
+		{"stepped-back", BOUNCE_EPOCH + 3, BOUNCE_EPOCH - 2, true},
+		{"next", BOUNCE_EPOCH, BOUNCE_EPOCH + 1, false}};
+	for (unsigned i = 0; i < sizeof scenarios / sizeof *scenarios; i++) {
+		flashScene(cells, gp->info[0], scenarios[i]);
+		publish(g, cells, &dark);
+		for (unsigned c = 0; c < sizeof cases / sizeof *cases; c++) {
+			float *again = bounceEpochFrame(s, g, enc, scene, depth, p, cases[c].last, cases[c].frame, false);
+			float *reset = bounceEpochFrame(s, g, enc, scene, depth, p, cases[c].last, cases[c].frame, true);
+			size_t differing = 0;
+			for (size_t k = 0; k < channels; k++) differing += again[k] != reset[k];
+			printf("BOUNCE_EPOCH %-16s %-20s frame=%u after=%u differing_channels=%zu\n", flashNames[scenarios[i]], cases[c].name,
+			       cases[c].frame, cases[c].last, differing);
+			fflush(stdout);
+			check(cases[c].fresh ? differing == 0 : differing > 0,
+			      cases[c].fresh ? "a frame number that does not advance starts the bounce memory empty"
+			                     : "the next frame samples from the bounce memory");
+			free(again);
+			free(reset);
+		}
+	}
+	giTrialsWithheld = 0;
+	printf("PASS remembered bounces never steer the frame that learned them\n");
 }
 
 static void flashStatistics(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
@@ -190,14 +294,17 @@ static void flashStatistics(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	float *luma = malloc((size_t)frames * texels * sizeof(float));
 	check(mask && luma, "flash statistics storage");
 	const simd_float4x4 base = p.projection;
-	for (unsigned scenario = 0; scenario < 7; scenario++) {
+	const unsigned seed = getenv("GI_FLASH_SEED") ? atoi(getenv("GI_FLASH_SEED")) : 0;
+	const unsigned chosen = getenv("GI_FLASH_SCENES") ? (unsigned)strtoul(getenv("GI_FLASH_SCENES"), NULL, 0) : (1u << FLASH_SCENES) - 1;
+	for (unsigned scenario = 0; scenario < FLASH_SCENES; scenario++) {
+		if (!(chosen & (1u << scenario))) continue;
 		flashScene(cells, side, scenario);
 		publish(g, cells, &dark);
 		p.projection = p.prevViewProj = base;
 		p.invViewProj = simd_inverse(base);
 		// Reference: unfiltered, eight paths per texel, averaged over many frames.
 		p.settings = (simd_float4){1, 1, 0, 3};
-		p.control = (simd_uint4){8, 2, 9000 + 1000 * scenario, 1};
+		p.control = (simd_uint4){8, 2, 9000 + 1000 * scenario + 100000 * seed, 1};
 		double reference = 0;
 		unsigned counted = 0;
 		for (unsigned f = 0; f < referenceFrames; f++) {
@@ -241,4 +348,92 @@ static void flashStatistics(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	}
 	free(mask);
 	free(luma);
+}
+
+// Paired GPU time of the raw one-path resolve with remembered bounces off and on, in blocks of
+// frames that repeat the same seeds, alternating which state goes first. The first frames of
+// each block are not timed, so the memory has refilled. Run with GI_BOUNCE_TIMING_ONLY=1.
+// GI_BOUNCE_TIMING_SCENES lists flash scene numbers and porch or railing (porch.h, dim night sky),
+// default 3,7,8,4. Besides the command buffer, the trace stage is read from the timing readout.
+static void porchScene(GiCell *cells, uint32_t n, bool railing);
+static void bounceTiming(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                         GiPixelParams p, GiCell *cells, GiParams *gp) {
+	const uint32_t side = gp->info[0];
+	const unsigned blocks = getenv("GI_TIMING_BLOCKS") ? atoi(getenv("GI_TIMING_BLOCKS")) : 24, warm = 8, timed = 16;
+	giTrialsWithheld = GI_TRY_BOUNCE_REUSE;
+	p.sun = (simd_float4){0};
+	p.settings = (simd_float4){1, 0, 0, 3};
+	char list[256];
+	snprintf(list, sizeof list, "%s", getenv("GI_BOUNCE_TIMING_SCENES") ? getenv("GI_BOUNCE_TIMING_SCENES") : "3,7,8,4");
+	// One timed frame starts the clock calibration, which needs 20 ms between its two samples.
+	mc_gi_timing_enable(1);
+	p.control = (simd_uint4){1, 2, 69000, 1};
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "first timed resolve");
+	finish(enc);
+	usleep(30000);
+	for (char *next = list, *name; (name = strsep(&next, ",")) != NULL;) {
+		if (!*name) continue;
+		GiParams world = *gp;
+		for (unsigned k = 0; k < 4; k++) world.sun[k] = world.sky[k] = 0;
+		const char *label;
+		if (!strcmp(name, "porch") || !strcmp(name, "railing")) {
+			porchScene(cells, side, name[0] == 'r');
+			world.sky[0] = .004f; world.sky[1] = .005f; world.sky[2] = .012f;
+			label = name[0] == 'r' ? "porch-railing" : "porch-open";
+		} else {
+			unsigned scenario = (unsigned)atoi(name);
+			check(scenario < FLASH_SCENES, "GI_BOUNCE_TIMING_SCENES: flash scene numbers, porch or railing");
+			flashScene(cells, side, scenario);
+			label = flashNames[scenario];
+		}
+		p.sky = (simd_float4){world.sky[0], world.sky[1], world.sky[2], 0};
+		publish(g, cells, &world);
+		double sum[2] = {0}, trace[2] = {0}, ratio = 0, ratioSquare = 0, traceRatio = 0, traceSquare = 0;
+		for (unsigned b = 0; b < blocks; b++) {
+			double block[2] = {0}, stage[2] = {0};
+			for (unsigned order = 0; order < 2; order++) {
+				unsigned on = order ^ (b & 1);
+				p.control = (simd_uint4){1 | (on ? GI_TRY_BOUNCE_REUSE : 0), 2, 70000 + 100 * b, 1};
+				for (unsigned f = 0; f < warm + timed; f++) {
+					@autoreleasepool {
+						p.control.z++;
+						// (off and on again: the next frame's times replace the smoothed ones, so each frame is read alone)
+						mc_gi_timing_enable(0);
+						mc_gi_timing_enable(1);
+						check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "bounce timing resolve");
+						p.control.w = 0;
+						id<MTLCommandBuffer> cb = [enc->cmd retain];
+						finish(enc);
+						if (f >= warm) {
+							block[on] += (cb.GPUEndTime - cb.GPUStartTime) * 1000 / timed;
+							float v[GI_TIMING_VALUES];
+							int read = 0;
+							for (int tries = 0; tries < 2000 && (read = mc_gi_timing_read(v, GI_TIMING_VALUES)) == 0; tries++) usleep(100);
+							check(read > 0, "a timed frame reports its trace time");
+							stage[on] += v[GI_TIMING_TRACE] / timed;
+						}
+						[cb release];
+					}
+				}
+			}
+			sum[0] += block[0] / blocks;
+			sum[1] += block[1] / blocks;
+			trace[0] += stage[0] / blocks;
+			trace[1] += stage[1] / blocks;
+			ratio += block[1] / block[0];
+			ratioSquare += (block[1] / block[0]) * (block[1] / block[0]);
+			traceRatio += stage[1] / stage[0];
+			traceSquare += (stage[1] / stage[0]) * (stage[1] / stage[0]);
+		}
+		ratio /= blocks;
+		traceRatio /= blocks;
+		double error = sqrt(fmax(ratioSquare / blocks - ratio * ratio, 0) / (blocks - 1));
+		double traceError = sqrt(fmax(traceSquare / blocks - traceRatio * traceRatio, 0) / (blocks - 1));
+		printf("BOUNCE_TIMING %-18s trace %ux%u off=%.3f ms on=%.3f ms paired_ratio=%.4f standard_error=%.4f"
+		       " | trace stage off=%.3f ms on=%.3f ms paired_ratio=%.4f standard_error=%.4f blocks=%u\n",
+		       label, s->w, s->h, sum[0], sum[1], ratio, error, trace[0], trace[1], traceRatio, traceError, blocks);
+		fflush(stdout);
+	}
+	mc_gi_timing_enable(0);
+	giTrialsWithheld = 0;
 }

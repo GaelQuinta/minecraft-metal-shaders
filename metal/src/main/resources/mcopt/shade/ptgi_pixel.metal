@@ -252,6 +252,7 @@ kernel void gi_pixel_trace(
     texture2d<uint, access::read> previousEntity [[texture(13)]],
     texture2d<uint, access::write> currentEntity [[texture(14)]],
     texture2d<uint, access::read> lightMemoryBefore [[texture(15)]], texture2d<uint, access::write> lightMemoryAfter [[texture(16)]],
+    texture2d<uint, access::read> bounceMemoryBefore [[texture(17)]], texture2d<uint, access::write> bounceMemoryAfter [[texture(18)]],
     uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
@@ -341,7 +342,7 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
-	uint4 rememberedLights = 0;
+	uint4 rememberedLights = 0, rememberedBounces = 0, samplingBounces = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -382,6 +383,27 @@ kernel void gi_pixel_trace(
 			// A changed emitter may be one that the ordinary sample had written off.
 			if (changes.emitterMinimum.w > 0) memory.others = 1;
 		}
+		// A two-sided sheet alternates its receiving side, so it keeps the ordinary sequence and no memory.
+		// Each texel keeps its sampling memory at even x and its learning memory at odd x.
+		bool reuseBounces = (p.control.x & GI_TRY_BOUNCE_REUSE) && !guide.plant && !GI_HAS_REUSE;
+		GiBounceMemory bounces = giNoBounceMemory(), learned = bounces;
+		if (reuseBounces && (p.control.x & GI_BOUNCE_REUSE_READY) && usablePrevious) {
+			int2 last = int2(p.screen.zw) - 1;
+			int2 from = min(int2(saturate(prev) * p.screen.zw), last);
+			uint turn = giBounceEpochStart(p.control.z) ? 1u : 0u;
+			uint pick = giHash(rng ^ 0x5be0cd19u);
+			int2 near = clamp(from + int2(pick % 7u, (pick / 7u) % 7u) - 3, int2(0), last);
+			bounces = giRecallBounce(bounceMemoryBefore.read(uint2(2 * from.x + turn, from.y)), side);
+			giBorrowBounce(bounces, giRecallBounce(bounceMemoryBefore.read(uint2(2 * near.x + turn, near.y)), side));
+			// A guest kept by the learning memory spreads a first sighting across the surface.
+			learned = bounces;
+			if (!turn) {
+				learned = giRecallBounce(bounceMemoryBefore.read(uint2(2 * from.x + 1, from.y)), side);
+				giBorrowBounce(learned, giRecallBounce(bounceMemoryBefore.read(uint2(2 * near.x + 1, near.y)), side));
+			}
+		}
+		GiBounceMixture bounceMixture = reuseBounces ? giBounceMixture(bounces, origin, n) : GiBounceMixture{};
+		if (reuseBounces) samplingBounces = giStoreBounce(bounces, side);
 		for (uint i = 0; i < samples; i++) {
 			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
 			if (guide.plant) {
@@ -430,20 +452,34 @@ kernel void gi_pixel_trace(
 				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
 				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
 			float pdf, weight;
-			float3 direction =
-				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
+			uint lobe = 4;
+			float4 hit = 0;
+			float3 direction = reuseBounces
+				? giBounceDirection(bounceMixture, origin, n, giBounceSample(xy, sampleKey, sequence, p.control.z), aperture, pdf, weight, lobe)
+				: giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
 			if (weight > 0) {
+				float3 incoming;
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
-					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held);
+					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
+					                           reuseBounces ? &hit : nullptr);
 				} else {
-					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held);
+					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
+					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
+					                           reuseBounces ? &hit : nullptr);
 				}
+				light += weight * incoming;
+				if (reuseBounces) {
+					float luma = dot(incoming, float3(.2126, .7152, .0722));
+					giLearnBounce(learned, hit, luma * max(dot(n, direction), 0.), luma * weight, lobe < 4 ? float4(bounces.point[lobe], 1) : float4(0));
+				}
+			} else if (reuseBounces) {
+				giLearnBounce(learned, float4(0), 0, 0, lobe < 4 ? float4(bounces.point[lobe], 1) : float4(0));
 			}
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
+		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
 		light *= filteringAlbedo / float(samples);
 		if (separateHand) hand *= filteringAlbedo / float(samples);
 		n = rasterNormal;
@@ -460,6 +496,10 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 : 0), xy);
 	if (p.control.x & GI_TRY_LIGHT_MEMORY) lightMemoryAfter.write(rememberedLights, xy);
+	if (p.control.x & GI_TRY_BOUNCE_REUSE) {
+		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
+		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
+	}
 	if (separateHand) handDirect.write(half4(half3(giStoredRadiance(hand)), 1), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
 	bool partialReceiver = p.settings.z > 1.5 && valid && !guide.entity && !guide.plant &&

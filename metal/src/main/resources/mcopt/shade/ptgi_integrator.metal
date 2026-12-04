@@ -7,7 +7,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
-                              uint3 primaryHeld = uint3(0)) {
+                              uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -65,6 +65,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			break;
 		}
 		float3 hitPosition = origin + direction * hit.distance;
+		if (firstHit && bounce == 0) *firstHit = float4(hitPosition, 1);
 		float3 normal, albedo;
 		uint conductor=0;
 		bool solarDonor=false, diffuseLightDonor=false;
