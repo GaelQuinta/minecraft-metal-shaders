@@ -7,7 +7,7 @@ OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/mcopt-gipixel.XXXXXX")}"
 mkdir -p "$OUT"
 build() {
     clang -fno-objc-arc -mmacosx-version-min=15.0 -O2 \
-        -framework Foundation -framework Metal -weak_framework MetalFX "$HERE/$1.m" -o "$OUT/$1"
+        -framework Foundation -framework Metal -framework CoreGraphics -framework ImageIO -weak_framework MetalFX -lcompression "$HERE/$1.m" -o "$OUT/$1"
 }
 build check
 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" "${GI_WIDTH:-320}" "${GI_FILTER:-denoise}" "${GI_DIVISOR:-2}"
@@ -79,11 +79,32 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The shared absorption march returns the inlined march's frames in every scene and ray-pipeline variant.
     build fasttrace
     "$OUT/fasttrace" "$ROOT/metal/src/main/resources/mcopt/shade"
+    # GI test captures (mcgicapture.m): synthetic scenes written through the game's capture path replay bit for bit,
+    # and so do the committed ones (regenerate with: replay <shaders> write <scene> <new dir>). A held capture
+    # looped over its jitter period gives the frames of a capture that goes on, bit for bit.
+    build replay
+    "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" roundtrip "$HERE/captures/models" "$HERE/captures/actors"
     # Two replays of one published scene give identical frames; two that each build the scene are judged by their
     # statistics, since rebuilt acceleration structures may pick the other of two coincident triangles (README).
     GI_CHECK_TRY= "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" check
+    # Real captures stay on this machine: GI_CAPTURES=<dir> replays every capture in it as a regression check,
+    # and counts specks (specks.h) in those that hold the camera still, looped over their jitter period. Folders
     # that hold no usable capture (no manifest, an unfinished or older capture) are passed over with a SKIP line.
+    if [ -n "${GI_CAPTURES:-}" ] && [ -d "$GI_CAPTURES" ]; then
+        found=0
+        for capture in "$GI_CAPTURES"/*/; do
+            "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" usable || continue
+            found=1
+            "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" check
+            if "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" cycle >/dev/null; then
+                "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" specks
                 # The steady history limits: lamp-lit texels keep their histories under a rising sky, the per-texel
                 # limit adds no specks over the global one, and a sky stepped once a tick keeps the smooth rise's.
                 "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" steady
+            fi
+        done
+        [ "$found" = 1 ] || echo "SKIP no usable GI captures in $GI_CAPTURES"
+    else
+        echo "SKIP real GI captures: set GI_CAPTURES=<dir> to replay them"
+    fi
 fi

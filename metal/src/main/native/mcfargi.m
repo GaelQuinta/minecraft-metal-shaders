@@ -11,6 +11,7 @@ struct GiFarState {
 	atomic_int building;
 	GiFarScene active, pending;
 	unsigned published;
+	NSData *activeCells, *pendingCells; // the submitted columns behind each scene, for the GI test capture
 };
 
 typedef struct {
@@ -299,6 +300,7 @@ int mc_fargi_submit(GiFarState *s, int x, int z, int side, const GiFarCell *cell
 	dispatch_async(s->worker, ^{
 	  @autoreleasepool {
 		  s->pending = farBuild(s, snapshot.bytes, side, x, z);
+		  s->pendingCells = [snapshot retain];
 		  atomic_store(&s->building, 2);
 	  }
 	});
@@ -312,12 +314,17 @@ int mc_fargi_poll(GiFarState *s) {
 	if (state == 2) {
 		if (s->pending.failed) {
 			farDrop(&s->pending);
+			[s->pendingCells release];
+			s->pendingCells = nil;
 			atomic_store(&s->building, 0);
 			return (s->active.scene ? 2 : 0) | 8;
 		}
 		farDrop(&s->active);
 		s->active = s->pending;
 		memset(&s->pending, 0, sizeof(s->pending));
+		[s->activeCells release];
+		s->activeCells = s->pendingCells;
+		s->pendingCells = nil;
 		atomic_store(&s->building, 0);
 		s->published++;
 		return (s->active.scene ? 2 : 0) | 4;
@@ -325,6 +332,7 @@ int mc_fargi_poll(GiFarState *s) {
 	return (s->active.scene ? 2 : 0) | state;
 }
 const GiFarScene *mc_fargi_scene(GiFarState *s) { return s && s->active.scene ? &s->active : NULL; }
+NSData *mc_fargi_cells(GiFarState *s) { return mc_fargi_scene(s) ? s->activeCells : nil; }
 void mc_fargi_stats(GiFarState *s, double *stats) {
 	const GiFarScene *scene = mc_fargi_scene(s);
 	stats[0] = scene ? scene->quadCount * 2 : 0;
@@ -344,6 +352,8 @@ void mc_fargi_free(GiFarState *s) {
 	}
 	farDrop(&s->pending);
 	farDrop(&s->active);
+	[s->pendingCells release];
+	[s->activeCells release];
 	[s->queue release];
 	[s->device release];
 	free(s);

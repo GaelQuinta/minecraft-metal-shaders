@@ -28,3 +28,5 @@ int mc_fargi_submit(GiFarState *s, int x, int z, int side, const GiFarCell *cell
 int mc_fargi_poll(GiFarState *s);
 void mc_fargi_stats(GiFarState *s, double *stats);
 const GiFarScene *mc_fargi_scene(GiFarState *s);
+// The side × side columns submitted for the active scene (GI test capture). The scene's own worldX/worldZ/side locate them.
+NSData *mc_fargi_cells(GiFarState *s);

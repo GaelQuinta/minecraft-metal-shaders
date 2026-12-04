@@ -1345,6 +1345,21 @@ static void giChunksCollect(GiState *s) {
 	free(work);
 	atomic_store(&s->preparing, 0);
 }
+// The GI test capture (mcgicapture.m) rebuilds a published scene from its cells and boxes. The cells are in the
+// scene itself; the boxes only in the cached section, which is valid while its box revision is the published one.
+// Returns the box count, or -1 when that section's boxes have since been replaced.
+int mc_gi_section_boxes(GiState *s, int section, const GiBox **boxes) {
+	*boxes = NULL;
+	int side = s->current.params.info[0] / 16;
+	if (side < 1 || section < 0 || section >= side * side * side) return -1;
+	if (!s->currentSections.boxes[section]) return 0;
+	GiChunk *c = giChunkFind(s, s->current.params.worldOrigin[0] / 16 + section % side,
+	                         s->current.params.worldOrigin[1] / 16 + section / side % side,
+	                         s->current.params.worldOrigin[2] / 16 + section / (side * side));
+	if (!c || c->boxRevision != s->currentSections.boxes[section]) return -1;
+	*boxes = c->boxes;
+	return c->boxCount;
+}
 void mc_gi_chunks_stats(GiState *s, double *out) {
 	int count = 0;
 	for (GiChunk *c = s->chunks; c; c = c->next)

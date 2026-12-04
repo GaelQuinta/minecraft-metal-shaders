@@ -20,3 +20,7 @@ int giActorsRecord(GiActors *actors, id<MTLBuffer> vertices, uint64_t offset, ui
 bool giActorsBuild(GiActors *actors, GiScene *terrain, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid,
                    GiActorFrame *frame);
 void giActorsReleaseFrame(GiActorFrame *frame);
+// What this frame recorded, for the GI test capture (mcgicapture.m).
+uint32_t giActorsCount(GiActors *actors);
+bool giActorsInput(GiActors *actors, uint32_t i, id<MTLBuffer> *vertices, uint64_t *offset, uint32_t *quads,
+                   uint32_t *stride, uint32_t *uv, int32_t *color, id<MTLTexture> *skin, float *alpha);

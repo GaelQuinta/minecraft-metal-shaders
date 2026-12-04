@@ -2,6 +2,7 @@
 package mcopt.metal.mixin.ptgi;
 
 import java.util.Arrays;
+import mcopt.metal.shade.GiCapture;
 import mcopt.metal.shade.GiTestKey;
 import mcopt.metal.shade.PathGiKey;
 import net.minecraft.client.KeyMapping;
@@ -23,8 +24,9 @@ public abstract class PathGiKeyOptionsMixin {
 	private void mcopt$registerPathGiKey(CallbackInfo ci) {
 		KeyMapping[] tests = GiTestKey.all();
 		int index = keyMappings.length;
-		keyMappings = Arrays.copyOf(keyMappings, index + 1 + tests.length);
+		keyMappings = Arrays.copyOf(keyMappings, index + 2 + tests.length);
 		keyMappings[index] = new PathGiKey();
 		System.arraycopy(tests, 0, keyMappings, index + 1, tests.length);
+		keyMappings[index + 1 + tests.length] = new GiCapture.Key();
 	}
 }
