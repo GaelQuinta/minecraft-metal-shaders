@@ -107,6 +107,8 @@ typedef struct {
 	int allocW, allocH, w, h, renderW, renderH, scaleNumerator, scaleDenominator;
 	int reset, denoisedLast, hasLighting, lastReset;
 	simd_float4 previousSun, previousSky, previousLightDir;
+	// The sky, sun and light direction as histories of giSteadyLength(i) frames would hold them (mcgifilter.h).
+	simd_float4 steadySky[GI_STEADY_LENGTHS], steadySun[GI_STEADY_LENGTHS], steadyDir[GI_STEADY_LENGTHS];
 	uint64_t sceneSerial;
 	simd_int4 sceneOrigin;
 	GiChanges edits;
@@ -1310,6 +1312,7 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 	if (method == 3 && giFilterEncode(s, cb, p, s->lastReset, scene)) result = s->output;
 	s->denoisedLast = result == s->raw ? 1 : method;
 	s->reset = 0;
+	giSteadyRemember(s, p, !s->hasLighting || s->lastReset);
 	s->previousSun = p->sun;
 	s->previousSky = p->sky;
 	s->previousLightDir = p->lightDir;

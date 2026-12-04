@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 static float3 giFarIncoming(float3 origin, float3 direction, primitive_acceleration_structure scene,
-                            device const uint *data, constant GiFarParams &far, constant GiPixelParams &p, thread uint &rng, bool traceDirectEmission, texture2d<half> environment) {
+                            device const uint *data, constant GiFarParams &far, constant GiPixelParams &p, thread uint &rng, bool traceDirectEmission, texture2d<half> environment,
+                            thread float *daylight = nullptr) {
     intersector<triangle_data> trace, shadow;
     trace.assume_geometry_type(geometry_type::triangle);
     shadow.assume_geometry_type(geometry_type::triangle);
@@ -12,8 +13,11 @@ static float3 giFarIncoming(float3 origin, float3 direction, primitive_accelerat
     for (uint bounce = 0; bounce <= bounces; bounce++) {
         auto hit = trace.intersect(ray(origin, direction, .002, range), scene);
         if (hit.type == intersection_type::none) {
-            if (giFarKnownSky(origin, direction, side, cells))
-                light += throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, environment) * (bounce ? p.settings.x : 1.0);
+            if (giFarKnownSky(origin, direction, side, cells)) {
+                float3 sky = throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, environment) * (bounce ? p.settings.x : 1.0);
+                light += sky;
+                if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
+            }
             break;
         }
         float3 n = giFaceNormal(data[far.info.y + (hit.primitive_id >> 1)]);
@@ -31,8 +35,11 @@ static float3 giFarIncoming(float3 origin, float3 direction, primitive_accelerat
         origin = at + n * .005;
         float cosine = max(dot(n, p.lightDir.xyz), 0.0);
         if (cosine > 0 && any(p.sun.rgb > 0) && giFarKnownSky(origin, p.lightDir.xyz, side, cells) &&
-            shadow.intersect(ray(origin, p.lightDir.xyz, .002, range), scene).type == intersection_type::none)
-            light += throughput * p.sun.rgb * cosine * p.settings.x;
+            shadow.intersect(ray(origin, p.lightDir.xyz, .002, range), scene).type == intersection_type::none) {
+            float3 sun = throughput * p.sun.rgb * cosine * p.settings.x;
+            light += sun;
+            if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
+        }
         direction = giCosine(n, rng);
     }
     return light;
@@ -61,10 +68,14 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     uint rng = giHash(pixel ^ giHash(p.control.z + 1) * 0x9e3779b9u);
     float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
     float3 light = 0;
+    float daylight = 0; // luminance
     for (uint i = 0; i < samples; i++) {
         float3 direction = giCosineSample(n, giScreenSample(xy, pixel, budget.first + i));
-        light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment);
+        light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment, &daylight);
     }
+    // As gi_pixel_trace: alpha 1 + the share of the light that is not daylight, for the compute filter.
+    const float3 luminance = float3(.2126, .7152, .0722);
+    float total = dot(light, luminance), lampShare = total > 0 ? saturate(1. - daylight / total) : 0.;
     light *= filteringAlbedo / float(samples);
     float4 previous = p.prevViewProj * float4(position, 1);
     float2 prev = previous.w > 0 ? previous.xy / previous.w * .5 + .5 : float2(-1);
@@ -75,7 +86,7 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     if (previous.w <= 0 || ((any(prev < 0) || any(prev >= 1)) &&
         (guide.foliage || !giStationaryViewportEdge(prev, velocity, rasterJitter, p)))) reactiveWeight = 1;
     if (p.control.w || reactiveWeight==1) velocity = p.screen.zw * 2.0;
-    radiance.write(half4(half3(giStoredRadiance(light)), 1), xy);
+    radiance.write(half4(half3(giStoredRadiance(light)), 1 + (p.settings.z > 1.5 ? lampShare : 0)), xy);
     diffuse.write(half4(half3(filteringAlbedo), 1), xy);
     normal.write(half4(half3(n), 2), xy);
     motion.write(half4(half2(velocity), 0, 0), xy);

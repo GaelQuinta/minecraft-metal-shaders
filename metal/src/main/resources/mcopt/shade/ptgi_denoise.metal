@@ -73,6 +73,20 @@ static bool giPartialSupport(uint a, uint b, uint normalAxis) {
 	return gap[normalAxis] < 2u && max(gap.x,max(gap.y,gap.z)) < 32u &&
 	       gap[(a >> 2) & 3u] <= 8u && gap[(b >> 2) & 3u] <= 8u;
 }
+// The steady history limit is set for light that follows the sky and sun. A still texel lit mostly by placed
+// lights keeps a longer history: the limit is divided by its daylight share, never by less than this floor.
+constant float GI_STEADY_SHARE_FLOOR = .0625;
+// The share is taken this much larger than its estimate, which trails a rising sky and whose noise, through the
+// history length it sets, darkens a rising texel a little. Above 1/margin a texel keeps the global limit exactly.
+constant float GI_STEADY_SHARE_MARGIN = 1.25;
+// The daylight mean behind that share forgets at least this fast, so light that newly reaches a texel (a sunlit
+// patch moving onto it) shortens its history within about this many frames.
+constant float GI_DAYLIGHT_RATE = 1. / 64.;
+// Daylight luminance of a traced texel: its alpha is 1 + the share of its light that is not daylight (gi_pixel_trace).
+static float giDaylight(float4 sample, float3 albedo, float luminance) {
+	float3 light = giIncidentLight(sample.rgb, albedo);
+	return min(saturate(2. - sample.a) * dot(light, float3(.2126, .7152, .0722)), luminance);
+}
 static float3 giFilterPosition(uint2 xy, float z, constant GiPixelParams &p, float surfaceClass = 0.) {
 	float2 src = giObservedRaster(xy, surfaceClass, p);
 	return giUnproject(src, z, p);
@@ -110,6 +124,7 @@ kernel void gi_filter_temporal(
 	float historySecond = 0, historyFast = 0; // zero: no fast mean stored
 	float luminance = dot(estimate, float3(.2126, .7152, .0722));
 	float second = luminance * luminance;
+	float daylight = giDaylight(sample, material.rgb, luminance), historyDaylight = 0;
 	float count = 1;
 	float3 position = giFilterPosition(xy, z, p, n.w);
 	float2 rayShift = float2(giRasterOffset(n.w)) * p.screen.zw / p.screen.xy;
@@ -159,8 +174,9 @@ kernel void gi_filter_temporal(
 		float2 f = fract(q);
 		int2 first = int2(floor(q));
 		float4 previous = 0;
-		float previousSecond = 0, previousFast = 0, fastWeight = 0;
+		float previousSecond = 0, previousFast = 0, fastWeight = 0, previousDaylight = 0;
 		float total = 0;
+		bool daylightKnown = true;
 		for (int i = 0; i < (singleTap ? 1 : 4); i++) {
 			int2 tap = first + int2(i & 1, i >> 1);
 			if (any(tap < 0) || any(tap >= int2(size)) || old.w <= 0) continue;
@@ -181,6 +197,7 @@ kernel void gi_filter_temporal(
 			previousSecond += w * ((exp2(float(stored.x)) - 1) / 256);
 			previousFast += w * float(stored.z);
 			fastWeight += stored.z > 0 ? w : 0;
+			previousDaylight += w * float(stored.w);
 			total += w;
 		}
 		// Prefer the exact observation from this texel before borrowing a neighbor.
@@ -191,6 +208,8 @@ kernel void gi_filter_temporal(
 				half2 bm = as_type<half2>(recalled.y);
 				previous = float4(float2(as_type<half2>(recalled.x)), float(bm.x), float((recalled.z >> 15) & 511u));
 				previousSecond = (exp2(float(bm.y)) - 1) / 256;
+				// The recalled observation keeps no daylight mean: take all of its light as daylight.
+				daylightKnown = false;
 				total = 1;
 			}
 		}
@@ -225,6 +244,7 @@ kernel void gi_filter_temporal(
 				previousSecond = (exp2(float(stored.x)) - 1) / 256;
 				previousFast = float(stored.z);
 				fastWeight = float(stored.z > 0);
+				previousDaylight = float(stored.w);
 				total = 1;
 			}
 		}
@@ -233,7 +253,18 @@ kernel void gi_filter_temporal(
 			// Retain more observations there once the physical plane is confirmed.
 			float incidence = abs(dot(n.xyz, position)) / max(cameraDistance, .001);
 			float grazing = planeHistory ? 1. - smoothstep(.08, .25, incidence) : 0.;
-			float settled = planeHistory && travel < 1./512. && reactivity == 0 ? steadyLimit : 80.;
+			historyColor = previous.rgb / total;
+			float historyMean = dot(historyColor, float3(.2126, .7152, .0722));
+			historyDaylight = daylightKnown ? previousDaylight / total : historyMean;
+			// The global steady limit bounds the lag of light that follows the sky and sun. Light from placed
+			// lights does not change with them, so a texel's own limit is the global one over its daylight share.
+			// A steady sky (320) or a share of 1 leaves the limit as it was; GI_STEADY_GLOBAL keeps it for comparison.
+			float steady = steadyLimit;
+			if (steadyLimit < 320. && !(p.control.x & GI_STEADY_GLOBAL)) {
+				float share = saturate(GI_STEADY_SHARE_MARGIN * (historyDaylight + 1e-6) / (historyMean + 1e-6));
+				steady = min(320., steadyLimit / max(share, GI_STEADY_SHARE_FLOOR));
+			}
+			float settled = planeHistory && travel < 1./512. && reactivity == 0 ? steady : 80.;
 			float historyLimit = mix(settled, mix(32., 64., grazing), smoothstep(.03, .5, travel));
 			float powerChange = saturate(1 - abs(material.a));
 			float powerLimit = 1. / clamp(2. * sqrt(powerChange), 1. / historyLimit, 1.);
@@ -244,7 +275,6 @@ kernel void gi_filter_temporal(
 				evidence = min(previous.w / total, mix(mix(16., 32., grazing), historyLimit, total));
 			}
 			count = min(1 + evidence, min(mix(historyLimit, 2., reactivity), powerLimit));
-			historyColor = previous.rgb / total;
 			historySecond = previousSecond / total;
 			historyFast = fastWeight > 0 ? previousFast / fastWeight : 0;
 		}
@@ -276,7 +306,7 @@ kernel void gi_filter_temporal(
 	// fresh rays from the same physical surface. Albedo stays at raster resolution.
 	if (count <= 8. || abs(drift) > 3.) {
 		float3 sum = 4 * estimate;
-		float sumSecond = 4 * second;
+		float sumSecond = 4 * second, sumDaylight = 4 * daylight;
 		float weight = 4, votes = 1, above = 0, below = 0;
 		for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 			if (!(x || y)) continue;
@@ -298,6 +328,7 @@ kernel void gi_filter_temporal(
 			float luma = dot(irradiance, float3(.2126, .7152, .0722));
 			sum += w * irradiance;
 			sumSecond += w * luma * luma;
+			sumDaylight += w * giDaylight(neighbor, float3(tapMaterial.rgb), luma);
 			weight += w;
 			if (w > 0) { votes++; above += float(luma > historyMean); below += float(luma < historyMean); }
 		}
@@ -308,18 +339,20 @@ kernel void gi_filter_temporal(
 		if (count <= 8.) {
 			estimate = sum / weight;
 			second = sumSecond / weight;
+			daylight = sumDaylight / weight;
 		}
 	}
 	if (tryFilter) fast = float(as_type<half>(ushort((as_type<ushort>(half(min(fast, 60000.))) & ~1u) | uint(parted))));
 	estimate = mix(historyColor, estimate, 1 / count);
 	second = mix(historySecond, second, 1 / count);
+	daylight = mix(historyDaylight, daylight, max(1 / count, GI_DAYLIGHT_RATE));
 	color.write(half4(half3(min(estimate, 60000.)), half(count)), xy);
 	// The linear second moment measures intermittent bright paths. Its logarithmic
 	// storage fits the full half-float radiance range without squaring into infinity.
 	float mean = dot(estimate, float3(.2126, .7152, .0722));
 	float error = sqrt(max(second - mean*mean, 0.) / max(1., count-1));
 	float sigma = count < 4 ? 64. : .035 + 8. * log2(1 + 16*error/(1 + 16*mean));
-	moments.write(half4(half(log2(1 + 256*second)), half(sigma), half(min(fast, 60000.)), 0), xy);
+	moments.write(half4(half(log2(1 + 256*second)), half(sigma), half(min(fast, 60000.)), half(min(daylight, 60000.))), xy);
 	surface.write(uint4(surfaceKey, coord, 0, 0), xy);
 }
 // Terrain and model surfaces have different geometric tests. Specialize the traversal

@@ -23,6 +23,9 @@ static void stageTimes(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	// GI_SPP and GI_BOUNCES compare the cost of the quality presets' path budgets in this room.
 	if (getenv("GI_SPP")) p.control.x = (p.control.x & ~15u) | (uint32_t)atoi(getenv("GI_SPP"));
 	if (getenv("GI_BOUNCES")) p.control.y = (uint32_t)atoi(getenv("GI_BOUNCES"));
+	// GI_STAGE_SKY_RAMP=<r>: the sky rises by r a frame, so the filter works under a changing sky as at dawn.
+	const float skyRamp = getenv("GI_STAGE_SKY_RAMP") ? (float)atof(getenv("GI_STAGE_SKY_RAMP")) : 0;
+	const simd_float4 sky = p.sky;
 	id<MTLTexture> result = p.settings.z > .5f ? s->output : s->raw;
 	// One timed frame starts the clock calibration, which needs 20 ms between its two samples.
 	mc_gi_timing_enable(1);
@@ -39,6 +42,7 @@ static void stageTimes(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 		for (int i = 0; i < frames; i++) {
 			p.control.z = i;
 			p.control.w = i == 0;
+			p.sky.xyz = sky.xyz * powf(1 + skyRamp, (float)i);
 			// (off and on again: the next frame's times replace the smoothed ones, so each frame is read alone)
 			if (timed) { mc_gi_timing_enable(0); mc_gi_timing_enable(1); }
 			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == expect, "timed resolve");

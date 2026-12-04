@@ -339,6 +339,9 @@ kernel void gi_pixel_trace(
 	float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
     const bool separateHand = p.moving.w > 1.5;
     float3 light = 0, hand = 0;
+    float daylight = 0; // luminance of the part of light that the sky and sun carry
+    // The share of the traced light that is not daylight, stored beside it for the filter.
+    float lampShare = 0;
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
@@ -420,9 +423,13 @@ kernel void gi_pixel_trace(
 			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
-					light += giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
+					float3 sun = giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
+					light += sun;
+					daylight += dot(sun, float3(.2126, .7152, .0722));
 				} else {
-					light += giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
+					float3 sun = giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha)*p.settings.x;
+					light += sun;
+					daylight += dot(sun, float3(.2126, .7152, .0722));
 				}
 			}
 			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
@@ -438,7 +445,9 @@ kernel void gi_pixel_trace(
 						donor=giSolarDonor(sunWindow,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,GiLocalScene{});
 					}
 				}
-				light += giConnectSolar(donor,origin,n,sunWindow,aperture,scene,cells,p,absorbers,alpha)*p.settings.x;
+				float3 sun = giConnectSolar(donor,origin,n,sunWindow,aperture,scene,cells,p,absorbers,alpha)*p.settings.x;
+				light += sun;
+				daylight += dot(sun, float3(.2126, .7152, .0722));
 			}
 			if (GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
@@ -459,17 +468,19 @@ kernel void gi_pixel_trace(
 				: giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
 			if (weight > 0) {
 				float3 incoming;
+				float incomingDaylight = 0;
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight);
 				} else {
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight);
 				}
 				light += weight * incoming;
+				daylight += weight * incomingDaylight;
 				if (reuseBounces) {
 					float luma = dot(incoming, float3(.2126, .7152, .0722));
 					giLearnBounce(learned, hit, luma * max(dot(n, direction), 0.), luma * weight, lobe < 4 ? float4(bounces.point[lobe], 1) : float4(0));
@@ -480,6 +491,9 @@ kernel void gi_pixel_trace(
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
+		const float3 luminance = float3(.2126, .7152, .0722);
+		float total = dot(light, luminance);
+		if (total > 0) lampShare = saturate(1. - daylight / total);
 		light *= filteringAlbedo / float(samples);
 		if (separateHand) hand *= filteringAlbedo / float(samples);
 		n = rasterNormal;
@@ -494,7 +508,9 @@ kernel void gi_pixel_trace(
 		currentEntity.write(uint4(signature), xy);
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
-	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 : 0), xy);
+	// Alpha: zero marks an invalid texel; otherwise 1 + the share of the light that is not daylight. The compute
+	// filter (settings.z 2) scales its steady history limit by the daylight share. MetalFX keeps the plain 1.
+	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 + (p.settings.z > 1.5 ? lampShare : 0) : 0), xy);
 	if (p.control.x & GI_TRY_LIGHT_MEMORY) lightMemoryAfter.write(rememberedLights, xy);
 	if (p.control.x & GI_TRY_BOUNCE_REUSE) {
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
