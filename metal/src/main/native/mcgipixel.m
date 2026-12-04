@@ -914,7 +914,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// A distant donor edit can change the entire visible room. Local voxel
 	// reactivity alone cannot reject the reconstructed radiance at its receiver.
 	if (previouslyReused != reuse || newEpoch) s->reset = 1;
-    id<MTLComputeCommandEncoder> c = mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
     c.label = @"GI per-pixel hardware paths";
 	s->environmentReady = giPrepareEnvironment(s,c,p);
 	traceParams.environment.w = s->environmentReady;
@@ -1213,7 +1214,8 @@ static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
     const GiFarScene *far=mc_fargi_scene(s->far);
     if (!far || !s->farTrace) return;
     GiFarParams params=giPixelFarParams(s,p,near);
-    id<MTLComputeCommandEncoder> c=mc_profiled_compute(enc,cb,MTLDispatchTypeSerial);
+    MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_DISTANT, MTLDispatchTypeSerial) : nil;
+    id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc,cb,MTLDispatchTypeSerial);
     c.label=@"GI distant exterior hardware paths";
     [c setComputePipelineState:s->farTrace];
     [c setAccelerationStructure:far->scene atBufferIndex:16];
@@ -1320,7 +1322,8 @@ static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuff
 		                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI composition samples");
 	}
 	if (!s->composeTaps) return nil;
-	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_COMPOSE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
 	if (!c) return nil;
 	c.label = @"GI prepare composition samples";
 	[c setComputePipelineState:s->prepareCompose];
@@ -1344,6 +1347,7 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 		rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
 		rp.colorAttachments[1].storeAction = MTLStoreActionStore;
 	}
+	if (mc_gi_timing_on) mc_gi_time_render(cb, rp, GI_TIME_COMPOSE);
 	id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
 	r.label = @"GI composite or diagnostic";
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
@@ -1368,10 +1372,8 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 	[r endEncoding];
 }
-int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
-                       const GiPixelParams *p) {
-	if (!s || !gi || !gi->current.scene || !depth || !scene)
-		return 0;
+static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                          const GiPixelParams *p) {
 	@autoreleasepool {
 		GiPixelParams packed = *p;
 		packed.screen.z = s->w;
@@ -1434,6 +1436,21 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 		else giClearTaaGuides();
 		return s->denoisedLast;
 	}
+}
+
+int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                       const GiPixelParams *p) {
+	if (!s || !gi || !gi->current.scene || !depth || !scene)
+		return 0;
+	if (!mc_gi_timing_on) return giPixelResolve(s, gi, enc, scene, depth, p);
+	mc_gi_time_begin(s->device, enc);
+	int method = 0;
+	@try {
+		method = giPixelResolve(s, gi, enc, scene, depth, p);
+	} @finally {
+		mc_gi_time_end(method);
+	}
+	return method;
 }
 
 // Classic transparency shares its logical pass with solid draws. Restore the live attachments

@@ -2,6 +2,7 @@
 #import "mcfargi.h"
 #import <Foundation/Foundation.h>
 #include <stdatomic.h>
+void mc_gi_time_job(id<MTLCommandBuffer> job); // mcgitiming.h: distant builds count as scene upkeep
 
 struct GiFarState {
 	id<MTLDevice> device;
@@ -234,6 +235,7 @@ static GiFarScene farBuild(GiFarState *s, const GiFarCell *cells, int side, int 
 	id<MTLAccelerationStructureCommandEncoder> encoder = [cb accelerationStructureCommandEncoder];
 	[encoder buildAccelerationStructure:result.scene descriptor:d scratchBuffer:scratch scratchBufferOffset:0];
 	[encoder endEncoding];
+	mc_gi_time_job(cb);
 	[cb commit];
 	[cb waitUntilCompleted];
 	if (cb.status == MTLCommandBufferStatusError) {

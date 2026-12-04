@@ -82,7 +82,8 @@ static id<MTLAccelerationStructure> actorBuildStructure(id<MTLDevice> device, id
 	if (result && scratch) {
 		result.label = label;
 		if (bytes) *bytes += (uint32_t)(result.allocatedSize + scratch.allocatedSize);
-		id<MTLAccelerationStructureCommandEncoder> encoder = [cb accelerationStructureCommandEncoder];
+		MTLAccelerationStructurePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_structure(cb, GI_TIME_MODELS) : nil;
+		id<MTLAccelerationStructureCommandEncoder> encoder = timed ? [cb accelerationStructureCommandEncoderWithDescriptor:timed] : [cb accelerationStructureCommandEncoder];
 		[encoder buildAccelerationStructure:result descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
 		[encoder endEncoding];
 	} else {

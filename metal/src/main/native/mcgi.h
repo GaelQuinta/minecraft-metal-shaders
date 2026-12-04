@@ -132,3 +132,17 @@ typedef struct {
 } GiPixelParams;
 _Static_assert(offsetof(GiPixelParams, movers) == 368, "GI entity motion ABI");
 _Static_assert(sizeof(GiPixelParams) == 1968, "GI pixel ABI");
+// GPU timing of the GI stages (mcgitiming.h). Stages tag the encoders; values are what mc_gi_timing_read returns.
+enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_MODELS, GI_TIME_PLANTS, GI_TIME_STAGES };
+enum { GI_TIMING_TOTAL, GI_TIMING_TRACE, GI_TIMING_DISTANT, GI_TIMING_DENOISE, GI_TIMING_COMPOSE, GI_TIMING_REFIT,
+	GI_TIMING_BUILDS, GI_TIMING_JOBS, GI_TIMING_VALUES };
+extern int mc_gi_timing_on;
+void mc_gi_timing_enable(int on);
+int mc_gi_timing_read(float *out, int count);
+void mc_gi_time_begin(id<MTLDevice> device, Enc *enc);
+void mc_gi_time_end(int method);
+void mc_gi_time_job(id<MTLCommandBuffer> job);
+// nil (or rp left alone) when this frame is not timed: the caller then makes its encoder as it always has.
+MTLComputePassDescriptor *mc_gi_time_compute(id<MTLCommandBuffer> cb, int stage, MTLDispatchType type);
+MTLAccelerationStructurePassDescriptor *mc_gi_time_structure(id<MTLCommandBuffer> cb, int stage);
+void mc_gi_time_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, int stage);

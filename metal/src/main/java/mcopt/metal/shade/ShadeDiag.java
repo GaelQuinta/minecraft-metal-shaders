@@ -76,7 +76,7 @@ public final class ShadeDiag {
 		var taa = mcopt.metal.shade.taa.ShadeTaa.current();
 		System.out.println(String.format(Locale.ROOT, "[mcopt] shade: diag %.0f s: %.1f fps, %d hitches > 50 ms (longest %.0f ms), GC %d ms in %d, thermal %s, render scale %s, GPU memory %s",
 			(now - start) * 1e-9, frames / ((now - start) * 1e-9), hitches, worst * 1e-6, gc[0] - gcStart, gc[1] - gcCountStart, name(th),
-			taa != null ? String.format(Locale.ROOT, "%.2f", taa.scale()) : "-", gpuMemory()));
+			taa != null ? String.format(Locale.ROOT, "%.2f", taa.scale()) : "-", gpuMemory()) + (ShadeExperimental.PTGI ? ShadePathGi.diagPart() : ""));
 		start = now;
 		frames = hitches = 0;
 		worst = 0;

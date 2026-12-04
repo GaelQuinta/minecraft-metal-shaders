@@ -3,7 +3,8 @@
 # Checks that path-traced GI stays out of the renderer while it is off (docs/dev/PTGI_ISOLATION.md). No game, no GPU:
 #   tools/shade/gioffcheck/run.sh [base]              base: the commit without path tracing (default: merge-base with upstream/main or origin/main)
 #   tools/shade/gioffcheck/run.sh base reference      also: with MCOPT_GI defined, the shared shaders are the reference commit's code
-# 1. The presentation, pacing and dynamic-resolution files and the base terrain shader are byte-identical to base.
+# 1. The presentation, pacing and dynamic-resolution files, the base terrain shader, ShadeOptions.java, every mixin and every
+#    mixin config that exists in base are byte-identical to base (GI's own mixins are new files in their own package and config).
 # 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
 #    compiler is given the same text as before path tracing existed.
 # 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
@@ -25,9 +26,16 @@ echo "base $(git rev-parse --short "$BASE")"
 for f in metal/src/main/native/mcmetal.m metal/src/main/native/mcxdr.m metal/src/main/java/mcopt/metal/MetalSurface.java \
 	metal/src/main/java/mcopt/metal/MetalEncoder.java metal/src/main/java/mcopt/metal/Native.java metal/src/main/java/mcopt/metal/Latency.java \
 	metal/src/main/java/mcopt/metal/shade/taa/DynamicResolution.java metal/src/main/resources/mcopt/own/terrain.metal \
-	metal/src/main/java/mcopt/metal/own/OwnTerrain.java; do
+	metal/src/main/java/mcopt/metal/own/OwnTerrain.java metal/src/main/java/mcopt/metal/shade/ShadeOptions.java; do
 	if git diff --quiet "$BASE" -- "$f"; then ok "untouched       $f"; else fail "modified        $f"; fi
 done
+# every mixin and mixin config of base: one line for all of them, plus one per file that changed
+mixins=$(git ls-tree -r --name-only "$BASE" -- metal/src/main/java/mcopt/metal/mixin; git ls-tree --name-only "$BASE" -- metal/src/main/resources/ | grep '\.mixins\.json$')
+before=$fails
+for f in $mixins; do
+	if git diff --quiet "$BASE" -- "$f"; then :; else fail "modified        $f"; fi
+done
+[ "$fails" -eq "$before" ] && ok "untouched       all $(echo "$mixins" | wc -l | tr -d ' ') mixins and mixin configs of base"
 
 shared=$(grep -lE '^[[:space:]]*#[[:space:]]*if(n?def)?[[:space:]].*MCOPT_GI' "$SHADE"/*.metal | grep -v '/ptgi' || true)
 for f in $shared; do

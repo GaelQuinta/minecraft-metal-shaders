@@ -19,7 +19,7 @@ These files are byte-identical to the base commit:
 - `mcmetal.m`, `mcxdr.m`, `MetalSurface.java`, `MetalEncoder.java`, `Native.java`, `Latency.java`: presentation, frame submission and pacing.
 - `DynamicResolution.java`: dynamic resolution.
 - `own/terrain.metal` and `OwnTerrain.java`: the base terrain shader, which also runs with `mcopt.shade=false`.
-- `ShadeOptions.java`, the shade mixin config and every existing shade mixin.
+- `ShadeOptions.java`, every existing mixin and every existing mixin config. GI's mixins are new files in their own package and config (below).
 
 GI reads the dynamic-resolution and TAA state. It does not write to either.
 
@@ -58,8 +58,8 @@ The remaining edits to existing files are additions. Each call from a shared fil
 | `ShadePbr.java` | A read-only accessor for the loaded pack's specular sprites | The GI module asks for them |
 | `ShadeMotion.java`, `ShadeTaa.java` | A copy of the frame's entity motion for the GI denoiser | The GI denoiser asks for it |
 | `ColorLights.java`, `EntityCasters.java`, `ShadeFoliage.java` | Small read-only accessors | The GI module calls them |
-| `ShadeResolution.java` | The GI status in the debug line | Experimental on |
-| `ShadeSettingsScreen.java` | The Experimental section on the main page | Always. It is one row with the switch |
+| `ShadeDiag.java` | The GI GPU times at the end of the once-a-minute diag line | Experimental on, while a scene is traced |
+| `ShadeSettingsScreen.java` | The Experimental section on the main page; the quality preset row at the top of the GI page | Always. It is one row with the switch |
 | `mcown.m` | Capture and water-light variants of the terrain pipelines, keyed separately | A pass uses the four-target GI layout |
 | `mctaa.m` | The GI variant library and its two resolve pipelines | The first eligible GI frame |
 | `mcshade.m`, `mcwater.m`, `mcdynlight.m` | Accessors for resources GI borrows, a per-frame guide reset, and the water-bed light binding | Every frame, as a null check, when no guides exist |
@@ -67,7 +67,7 @@ The remaining edits to existing files are additions. Each call from a shared fil
 ## Mixins and the key binding
 
 The GI mixins are in their own package (`mcopt.metal.mixin.ptgi`) and their own config (`mcopt-metal-shade-ptgi.mixins.json`). `PtgiMixinPlugin` applies them only when `ShadeExperimental.PTGI` is true. This covers the K key binding, the block, section and sky-light change callbacks, the offscreen-entity redirect, the sprite pixel accessor, and the two hooks (leaving a world, the end of the opaque world) that previously sat in existing shade mixins.
-For an unattended comparison, `mcopt.shade.ptgi.try.alternate=<seconds>` flips the light memory at that interval without saving it, so one held view under `mcopt.shade.ptgi.flickerMeter` logs both states.
+For an unattended comparison, `mcopt.shade.ptgi.try.alternate=<seconds>` flips the light memory at that interval without saving it, so one held view under `mcopt.shade.ptgi.flickerMeter` logs both states. While any switch is on, F3's GI lines and the `showTimings` HUD line gain a short line naming them by key, such as `GI try [ ;` (`fast` for the fast trace).
 
 
 ## Checking it
@@ -81,7 +81,7 @@ tools/shade/taatest/run.sh crease && tools/shade/taatest/run.sh moments
 GI_FILTER=compute tools/shade/gipixelcheck/run.sh && tools/shade/gipixelcheck/run.sh
 ```
 
-`gioffcheck` verifies three things: the files listed under "What the feature does not touch" are unmodified; every shared shader with its `MCOPT_GI` blocks removed equals the base commit's file byte for byte; and the plant-sway function GI uses is the base terrain shader's, statement for statement. Given a second commit it also checks that the shared shaders with `MCOPT_GI` defined contain that commit's code.
+`gioffcheck` verifies three things: the files listed under "What the feature does not touch" are unmodified, including every mixin and mixin config that exists in the base commit; every shared shader with its `MCOPT_GI` blocks removed equals the base commit's file byte for byte; and the plant-sway function GI uses is the base terrain shader's, statement for statement. Given a second commit it also checks that the shared shaders with `MCOPT_GI` defined contain that commit's code.
 
 ## What stays coupled, and why
 

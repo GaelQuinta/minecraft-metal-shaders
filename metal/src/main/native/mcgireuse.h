@@ -80,7 +80,8 @@ static bool giReusePrepare(GiDiffuseReuse *cache, id<MTLDevice> device, id<MTLLi
 }
 
 static void giReuseMerge(GiDiffuseReuse *cache, id<MTLCommandBuffer> command, uint32_t frame) {
-	id<MTLComputeCommandEncoder> merge = [command computeCommandEncoder];
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(command, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> merge = timed ? [command computeCommandEncoderWithDescriptor:timed] : [command computeCommandEncoder];
 	merge.label = @"GI merge diffuse continuation samples";
 	[merge setComputePipelineState:cache->merge];
 	[merge setBuffer:cache->table offset:0 atIndex:0];

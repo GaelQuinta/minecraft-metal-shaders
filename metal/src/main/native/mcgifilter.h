@@ -91,7 +91,8 @@ static uint32_t giAlternateMode(GiPixel *s, const GiPixelParams *p, const GiScen
 static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, uint32_t reset, const GiScene *scene) {
 	if (!giFilterBuild(s)) return false;
 	GiComputeFilter *f = &s->filter;
-	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_FILTER, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
 	if (!c) return false;
 	c.label = @"GI temporal and spatial irradiance denoising";
 	int i = f->read, j = i ^ 1;

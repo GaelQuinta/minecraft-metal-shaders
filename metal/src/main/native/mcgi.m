@@ -13,6 +13,7 @@
 }
 @end
 #include <stdio.h>
+#include "mcgitiming.h"
 static void giChunksFree(GiState *s);
 static void giChunksPoll(GiState *s);
 static void giChunksCollect(GiState *s);
@@ -953,6 +954,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 			id<MTLAccelerationStructureCommandEncoder> b = [c->job accelerationStructureCommandEncoder];
 			[b buildAccelerationStructure:c->scene descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
 			[b endEncoding];
+			mc_gi_time_job(c->job);
 			[c->job commit];
 			[cutout release];
 			[scratch release];
@@ -1158,6 +1160,7 @@ static int giChunksAssemble(GiState *s, const GiParams *params, GiChunk **select
 		s->bytes += s->current.cells.length + s->current.faces.length + s->current.lights.length +
 		            s->current.lightBins.length + s->current.lightReferences.length + s->current.nearPoints.length + s->current.portals.length + s->current.mirrorLights.length +
 		            s->current.instances.length + s->current.scene.size;
+		mc_gi_time_job(job);
 		[job commit];
 		[descriptors release];
 		[scratch release];

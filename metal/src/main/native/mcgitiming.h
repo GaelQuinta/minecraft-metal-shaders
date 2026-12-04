@@ -1,0 +1,218 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+// GPU time of the GI stages, for the in-game readout (ShadeGiTimings). Included once, by mcgi.m.
+//
+// The resolve encodes into the frame's shared command buffer, so its stages are timed with stage-boundary
+// timestamps attached to their own encoders (the one sampling point Apple GPUs support). Scene builds run in
+// command buffers of their own and are timed from those. Off (the default) every site takes its usual path:
+// the only cost is one load of mc_gi_timing_on. On, the encoders, their order and their work are the same;
+// only their descriptors carry a sample buffer.
+#include <os/lock.h>
+
+int mc_gi_timing_on;
+
+#define GI_TIME_RING 4
+#define GI_TIME_PAIRS 16
+
+typedef struct {
+	id<MTLCounterSampleBuffer> samples;
+	id<MTLCommandBuffer> cb; // weak: set while recording, cleared once the handler is attached
+	_Atomic int busy;
+	int pairs, method;
+	uint8_t stage[GI_TIME_PAIRS];
+} GiTimeFrame;
+
+static struct {
+	int support; // -1 unknown, 0 unavailable, 1 stage-boundary timestamps
+	id<MTLDevice> device;
+	GiTimeFrame ring[GI_TIME_RING];
+	int next;
+	GiTimeFrame *recording; // the frame being encoded, or NULL (not timed)
+	MTLTimestamp cpu0, gpu0;
+	double nsPerTick; // 0 until two calibration samples are far enough apart
+	os_unfair_lock lock;
+	float smooth[GI_TIMING_VALUES];
+	uint32_t frames;
+	_Atomic uint64_t jobNanos, jobCount;
+	uint64_t readJobNanos;
+	uint32_t readFrames;
+} giTime = {.support = -1, .lock = OS_UNFAIR_LOCK_INIT};
+
+// A readout turned on again starts from fresh numbers, not from where it was left minutes ago.
+void mc_gi_timing_enable(int on) {
+	if (on && !mc_gi_timing_on) {
+		os_unfair_lock_lock(&giTime.lock);
+		giTime.frames = giTime.readFrames = 0;
+		giTime.readJobNanos = atomic_load(&giTime.jobNanos);
+		os_unfair_lock_unlock(&giTime.lock);
+	}
+	mc_gi_timing_on = on != 0;
+}
+
+static bool giTimeSupported(id<MTLDevice> device) {
+	if (giTime.support >= 0 && giTime.device == device) return giTime.support == 1;
+	giTime.device = device;
+	giTime.support = 0;
+	if (![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return false;
+	id<MTLCounterSet> timestamps = nil;
+	for (id<MTLCounterSet> set in device.counterSets)
+		if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) timestamps = set;
+	if (!timestamps) return false;
+	for (int i = 0; i < GI_TIME_RING; i++) {
+		MTLCounterSampleBufferDescriptor *d = [[MTLCounterSampleBufferDescriptor new] autorelease];
+		d.counterSet = timestamps;
+		d.storageMode = MTLStorageModeShared;
+		d.sampleCount = 2 * GI_TIME_PAIRS;
+		d.label = @"GI stage timestamps";
+		[giTime.ring[i].samples release];
+		giTime.ring[i].samples = [device newCounterSampleBufferWithDescriptor:d error:nil];
+		if (!giTime.ring[i].samples) return false;
+	}
+	[device sampleTimestamps:&giTime.cpu0 gpuTimestamp:&giTime.gpu0];
+	giTime.support = 1;
+	return true;
+}
+
+// Start of a resolve: claim a free ring slot. A slot still in flight (or the encoder profiler, which owns the
+// sample attachments of mc_profiled_compute) leaves this frame untimed.
+void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
+	giTime.recording = NULL;
+	if (!mc_gi_timing_on || (enc && enc->samples) || !giTimeSupported(device)) return;
+	MTLTimestamp cpu, gpu;
+	[device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+	if (cpu - giTime.cpu0 > 20000000ull && gpu > giTime.gpu0)
+		giTime.nsPerTick = (double)(cpu - giTime.cpu0) / (double)(gpu - giTime.gpu0);
+	GiTimeFrame *f = &giTime.ring[giTime.next];
+	if (atomic_load(&f->busy)) return;
+	giTime.next = (giTime.next + 1) % GI_TIME_RING;
+	f->pairs = 0;
+	f->method = 0;
+	f->cb = nil;
+	giTime.recording = f;
+}
+
+// The sample indices for one more encoder of a stage, or false (untimed frame, full slot, other command buffer).
+static bool giTimePair(id<MTLCommandBuffer> cb, int stage, NSUInteger *start, NSUInteger *end) {
+	GiTimeFrame *f = giTime.recording;
+	if (!f || f->pairs >= GI_TIME_PAIRS || (f->cb && f->cb != cb)) return false;
+	f->cb = cb;
+	f->stage[f->pairs] = (uint8_t)stage;
+	*start = 2 * f->pairs;
+	*end = 2 * f->pairs + 1;
+	f->pairs++;
+	return true;
+}
+
+MTLComputePassDescriptor *mc_gi_time_compute(id<MTLCommandBuffer> cb, int stage, MTLDispatchType type) {
+	NSUInteger a, b;
+	if (!giTimePair(cb, stage, &a, &b)) return nil;
+	MTLComputePassDescriptor *d = [MTLComputePassDescriptor computePassDescriptor];
+	d.dispatchType = type;
+	d.sampleBufferAttachments[0].sampleBuffer = giTime.recording->samples;
+	d.sampleBufferAttachments[0].startOfEncoderSampleIndex = a;
+	d.sampleBufferAttachments[0].endOfEncoderSampleIndex = b;
+	return d;
+}
+
+MTLAccelerationStructurePassDescriptor *mc_gi_time_structure(id<MTLCommandBuffer> cb, int stage) {
+	NSUInteger a, b;
+	if (!giTimePair(cb, stage, &a, &b)) return nil;
+	MTLAccelerationStructurePassDescriptor *d = [MTLAccelerationStructurePassDescriptor accelerationStructurePassDescriptor];
+	d.sampleBufferAttachments[0].sampleBuffer = giTime.recording->samples;
+	d.sampleBufferAttachments[0].startOfEncoderSampleIndex = a;
+	d.sampleBufferAttachments[0].endOfEncoderSampleIndex = b;
+	return d;
+}
+
+// A render pass is timed by its fragment stage: the vertex stage of a full-screen triangle may start while
+// the compute work it waits on is still running, which would count that work twice.
+void mc_gi_time_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, int stage) {
+	NSUInteger a, b;
+	if (!giTimePair(cb, stage, &a, &b)) return;
+	MTLRenderPassSampleBufferAttachmentDescriptor *s = rp.sampleBufferAttachments[0];
+	s.sampleBuffer = giTime.recording->samples;
+	s.startOfVertexSampleIndex = MTLCounterDontSample;
+	s.endOfVertexSampleIndex = MTLCounterDontSample;
+	s.startOfFragmentSampleIndex = a;
+	s.endOfFragmentSampleIndex = b;
+}
+
+static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
+	if (nsPerTick <= 0) return;
+	const MTLCounterResultTimestamp *ts = [f->samples resolveCounterRange:NSMakeRange(0, 2 * f->pairs)].bytes;
+	if (!ts) return;
+	double stage[GI_TIME_STAGES] = {0};
+	uint64_t first = UINT64_MAX, last = 0, traceEnd = 0, composeStart = UINT64_MAX;
+	for (int i = 0; i < f->pairs; i++) {
+		uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
+		if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || a == 0 || b < a) continue;
+		stage[f->stage[i]] += (double)(b - a);
+		first = MIN(first, a);
+		last = MAX(last, b);
+		if (f->stage[i] == GI_TIME_TRACE || f->stage[i] == GI_TIME_DISTANT) traceEnd = MAX(traceEnd, b);
+		if (f->stage[i] == GI_TIME_COMPOSE) composeStart = MIN(composeStart, a);
+	}
+	if (last <= first) return;
+	float v[GI_TIMING_VALUES] = {0};
+	float ms = (float)(nsPerTick * 1e-6);
+	v[GI_TIMING_TOTAL] = (float)(last - first) * ms;
+	v[GI_TIMING_TRACE] = (float)stage[GI_TIME_TRACE] * ms;
+	v[GI_TIMING_DISTANT] = (float)stage[GI_TIME_DISTANT] * ms;
+	// MetalFX encodes its own passes: its time is the gap between the last trace and the composition.
+	v[GI_TIMING_DENOISE] = f->method == 2 && traceEnd && composeStart != UINT64_MAX && composeStart > traceEnd
+		? (float)(composeStart - traceEnd) * ms : (float)stage[GI_TIME_FILTER] * ms;
+	v[GI_TIMING_COMPOSE] = (float)stage[GI_TIME_COMPOSE] * ms;
+	v[GI_TIMING_REFIT] = (float)(stage[GI_TIME_MODELS] + stage[GI_TIME_PLANTS]) * ms;
+	os_unfair_lock_lock(&giTime.lock);
+	// About a third of a second at 60 fps: steady enough to read, quick enough to follow a settings change.
+	float k = giTime.frames ? .05f : 1.f;
+	for (int i = 0; i < GI_TIMING_BUILDS; i++) giTime.smooth[i] += k * (v[i] - giTime.smooth[i]);
+	giTime.frames++;
+	os_unfair_lock_unlock(&giTime.lock);
+}
+
+// End of a resolve: read the stamps once the frame's command buffer has completed. method: the resolve's
+// return value (2 MetalFX, 3 compute filter), 0 if it failed.
+void mc_gi_time_end(int method) {
+	GiTimeFrame *f = giTime.recording;
+	giTime.recording = NULL;
+	if (!f || !f->pairs || !f->cb) return;
+	// (a failed resolve may already have encoded stamps: keep the slot until the GPU is done with it)
+	f->method = method;
+	atomic_store(&f->busy, 1);
+	double nsPerTick = giTime.nsPerTick;
+	[f->cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+	  if (method && done.status == MTLCommandBufferStatusCompleted) giTimeResolve(f, nsPerTick);
+	  atomic_store(&f->busy, 0);
+	}];
+	f->cb = nil;
+}
+
+// Scene builds and refits in command buffers of their own (section builds, publications, distant terrain).
+void mc_gi_time_job(id<MTLCommandBuffer> job) {
+	if (!mc_gi_timing_on || !job) return;
+	[job addCompletedHandler:^(id<MTLCommandBuffer> done) {
+	  if (done.status != MTLCommandBufferStatusCompleted || done.GPUEndTime <= done.GPUStartTime) return;
+	  atomic_fetch_add(&giTime.jobNanos, (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+	  atomic_fetch_add(&giTime.jobCount, 1);
+	}];
+}
+
+// Smoothed milliseconds by GI_TIMING_*; builds are the GPU time of scene jobs since the previous read, per
+// timed frame. Returns the number of frames timed so far, 0 before the first, -1 if this GPU cannot time stages.
+int mc_gi_timing_read(float *out, int count) {
+	if (giTime.support == 0) return -1;
+	if (!out || count < GI_TIMING_VALUES) return 0;
+	os_unfair_lock_lock(&giTime.lock);
+	memcpy(out, giTime.smooth, sizeof(giTime.smooth));
+	uint32_t frames = giTime.frames;
+	os_unfair_lock_unlock(&giTime.lock);
+	uint64_t jobs = atomic_load(&giTime.jobNanos);
+	uint32_t timed = frames - giTime.readFrames;
+	out[GI_TIMING_BUILDS] = timed ? (float)((jobs - giTime.readJobNanos) * 1e-6 / timed) : 0;
+	out[GI_TIMING_JOBS] = (float)atomic_load(&giTime.jobCount);
+	if (timed) {
+		giTime.readJobNanos = jobs;
+		giTime.readFrames = frames;
+	}
+	return (int)frames;
+}
