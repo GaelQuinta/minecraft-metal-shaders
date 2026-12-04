@@ -121,3 +121,84 @@ Method notes for future pricing: pin `-Dmcopt.metal.occ` (MetalOccPick alternate
 trials and the profile otherwise compares different render paths; its pick is now logged with println), interleave
 A/B runs, and check `ioreg -r -c IOAccelerator | grep "Device Utilization"` before a run: during this review other apps
 kept the GPU 50-90 % busy with no game running, which doubled shade-off frame times in some runs.
+
+# PTGI frame path outside the trace kernel
+
+Setup: M4 Pro (20 GPU cores), built-in 120 Hz display, macOS 27 with a 5K external display attached. A
+lantern-lit room with the camera held still by a tick data pack, noon, clear weather. Settings: shader preset
+balanced, world resolution 50%, ray-tracing resolution 50%, traced scene 96 blocks, compute denoiser, no trial
+switches, dynamic resolution off, vsync on, max fps 120. The window asked for 1728x1084 and macOS fitted it to
+1728x1056 points (render 1728x1056, trace grid 864x528 instead of the 864x542 a 1728x1084 window gives). PTGI flipped
+live every 20 s by the screenshot aid (on, off, on, off, on). Measured with an instrumented build (not in the repository): one log line a second with frames,
+frame wall time and the GPU time of the command buffers that ended in that second (`GpuTimes`), plus the GI stage
+readout, and `mcopt.own.int.frameLog` for per-frame render-thread CPU time and waits.
+
+**Measurement trap: the game's idle frame-rate cap.** `options.txt` has `inactivityFpsLimit:"afk"` (the vanilla
+default). After a minute without keyboard or mouse input the game caps itself at 30 fps: every frame then takes exactly
+33.3 ms, with PTGI on or off (GPU 18-76% busy). Every unattended run without input hits it after 60 s, and so does a
+player who stands still reading F3. The runs below set `inactivityFpsLimit:"minimized"`. At the lower load the GPU also clocks down, so the
+stage times read higher (trace 15.5 ms capped against 12.6 ms uncapped in the same view).
+
+## Where the frame goes (lantern room, medians over 55 s on / 32 s off)
+
+| | PTGI on | PTGI off |
+|---|---|---|
+| fps (frame wall time) | 45.8 (21.8 ms) | 120.0 (8.33 ms, vsync) |
+| render thread CPU per frame | 7.8 ms | 5.5 ms |
+| render thread waiting for a frame in flight (GPU) | 13.5 ms | 0 |
+| render thread waiting for a drawable (display) | 0.03 ms | 2.8 ms |
+| GPU time per command buffer | 24.9 ms (busy 117%: frames overlap on the GPU) | 6.3 ms (76%) |
+| GI stages (GPU) | 15.5: trace 13.7, denoise 0.80, compose 0.97, scene builds 0.38 | - |
+| GPU frame outside the GI stages | ~6.3 ms (21.8 - 15.5) | 6.3 ms |
+
+The frame is GPU-bound with PTGI on: the render thread spends 13.5 of its 21.8 ms waiting for the GPU, its own CPU work
+(7.8 ms) is hidden. Frames are not quantized to vsync steps (wall times spread over 2 and 3 display intervals). The
+part of the frame outside the GI stages costs the same GPU time as the whole PTGI-off frame, so path tracing adds no
+measurable GPU work outside its own stages (the guide attachments, the extra render-pass break and the GI TAA variant
+are within the ~0.5 ms this method resolves). Render-thread CPU per frame is 2.1 ms higher with PTGI on (7.9 against
+5.8 ms means: frame render +0.9 ms, the GI scene upkeep and resolve encoding; frame extract +0.5 ms; client tick +0.6 ms,
+mostly because at 46 fps each frame carries more of the 20 ticks a second), but per second the render thread does less
+work and allocates less (33 against 60 MB/s) than at 120 fps without it. At 7.9 ms the CPU would allow ~125 fps: it is
+far from limiting the frame. A reading of 28 fps, 36 ms with 21 ms of GI matches the idle cap (33.3 ms) plus a view
+whose GPU frame is over 33 ms at the cap's lower clocks, not ~15 ms of unexplained work.
+
+Outdoors, looking up past banners and leaves: 35.5 fps, 28.2 ms; GI 21.2 ms (trace 19.6,
+denoise 0.74, compose 0.90, scene builds 0.59), render thread CPU 8.0 ms, waiting for the GPU 19.9 ms.
+
+## The 3 ms denoise reading
+
+The denoise stage costs 0.74-0.80 ms in game in both views when nothing else uses the GPU, and 0.60-0.82 ms in replays of
+five 864x542 captures of real scenes (not included in the repository; `replay ... stages`, with no other GPU work
+running): temporal pass 0.20-0.25 ms, spatial passes 0.17-0.23, 0.11-0.16 and 0.13-0.19 ms (timed as separate encoders
+in an instrumented build). No frame of 160 replayed frames had a pass over
+1.6 ms. The stage times are spans between timestamps at the start and end of the stage's encoder, so any other GPU work
+that runs in that span counts in it. With other GPU work running (two fixture processes), the same replays read
+denoise 1.4-3.6 ms: a block of 2-3 ms appears in one of the four passes, a different one each frame, never in an
+uncontended run. So a 3.0 ms denoise reading in game is the denoiser's span with something else on the GPU in it, not
+the filter doing 4x the work: candidates are other applications and the mod's own scene build jobs, which run in their
+own command buffers on the same queue at any time in the frame (the view that read 3.0 ms also showed "scene 2.0 ms").
+Nothing in the filter's own cost depends on the view enough to explain it (young texels' seed path, foliage and entity
+texels and sky texels all included in those captures).
+
+## Done (kept)
+
+| Change | Effect | Proof |
+|---|---|---|
+| **A rebuilt section with unchanged geometry keeps its acceleration structure** (`mc_gi_chunk_put_models`). An edit that changes only materials (an observer clock behind a wall, redstone power) rebuilt the section's BLAS from identical triangles every pulse; now the section's triangle counts and two 64-bit hashes of every vertex position and cutout record are compared with the old section's, and on a match the old structure (and its build job, if still running) is kept | Lantern room in game, four runs in ABBA order (old, new, new, old, ~56 s of PTGI each): scene builds 0.38/0.07/0.07/0.36 ms GPU per frame, GPU jobs 2.8x fewer; fps 45.8/45.9/45.8/45.7 and frame 21.83/21.77/21.85/21.87 ms, so no frame-rate change beyond noise (the builds ran in GPU time the frame did not need); render-thread CPU 7.76/7.31/7.30/7.33 ms, no change either. Outdoor banner view (old and new, one run each): scene builds 0.59 -> 0.10 ms per frame, GPU jobs 4.6x fewer, fps 35.5 -> 35.4. Replay of a lantern room capture (40 publications in 192 frames), ABBA x2: scene builds 0.29 -> 0.057 ms per frame, trace mean 10.5-10.7 -> 10.2-10.3 ms (builds no longer run beside it), GI mean 11.8-12.1 -> 11.55-11.66 ms | `GI_HIDDEN_EDITS`: the hidden clock's 12 republications keep their structure, and 48 raw and filtered frames are bit-identical to a run with the reuse switched off; synthetic captures (`held`, `models`, `actors`) hash-identical between builds; screenshots old vs new differ less than two screenshots of one build |
+
+## Tried / measured, not kept
+
+| Idea | Result |
+|---|---|
+| Clear only the live render region of the three guide targets (they are allocated for the whole 3456x2112 output) | The clear pass costs 0.05 ms at full size and 0.05 ms at the region (tile clears with lossless compression): nothing to gain |
+| Filter and composition at the bandwidth they move | Temporal 0.2 ms, spatial 0.11-0.23 ms each, preparation 0.09 ms, composition 0.66-0.89 ms at 864x542 / 1728x1084. Each pass is within about 1.5x of the memory traffic it must do, so only format changes (which change output) or merging passes (two dispatches of ~0.1 ms) could pay; not attempted |
+
+## Left as options (they change output or design)
+
+| Idea | Estimate |
+|---|---|
+| The trace kernel is 13.7 of the 15.5 ms of GI in the lantern room and 19.6 of 21.2 in the outdoor banner view | The only lever that moves the frame rate much; see the next section |
+| Separate edits in one publication are merged into one bounding box (`giSceneChanges`), so two clocks far apart restart the history of everything between them | A list of boxes would restart less history: a quality gain, not a cost one (fewer young texels take the 3x3 seed path, about 0.05 ms at most); it changes output, so not done here |
+| Skip the publication's top-level structure build when every leaf is the one already published (now common: a material-only edit keeps its leaf) | One small build per publication (216 instances), well under 0.05 ms a frame at 10 publications a second |
+| Queue scene build jobs after the frame's command buffer instead of whenever the render thread scans a section | Same GPU work; only keeps it out of the GI stage spans the HUD shows |
+| Limit every world pass's render area to the live viewport (the attachments are allocated for the whole output) | Lives in `mcmetal.m`, which GI must not touch; the guide targets' load and store at full size cost ~0.02 ms a pass with lossless compression, so little to gain |

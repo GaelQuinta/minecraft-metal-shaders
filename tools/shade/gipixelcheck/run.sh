@@ -45,6 +45,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The per-texel steady history limit: under a held sky the frames are the same bit for bit with it on and off; while
     # the sky rises, a lamp-lit room keeps its specks and sky-lit texels follow the sky as closely as before.
     GI_STEADY_SKY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    # A redstone clock hidden behind a lit wall republishes the scene every few frames without changing its light: the
+    # wall keeps its history and stillness, while a visible edit still restarts it.
+    GI_HIDDEN_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do
