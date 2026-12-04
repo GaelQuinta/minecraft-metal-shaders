@@ -260,9 +260,31 @@ static void giDirtyBounds(GiChanges *changes, simd_float3 low, simd_float3 high)
 	changes->minimum.w = 1;
 }
 
+// An edit restarts the history of every receiver within 12 blocks for 24 frames. Two kinds of cell change cannot
+// move the light that much: a new block state id alone (sky[1]; an observer or repeater ticking, a crop growing) and,
+// on an opaque full block that keeps its shape, opacity and emission, a reflectance change below this much on every
+// face (an observer's face swapping its lit texture changes it by about .015). Such a face is at most one of the
+// surfaces a receiver's light bounces off, so its light moves by less than the 4% the steady history limit already
+// lets daylight lag. A redstone clock hidden in a wall republishes the scene every few ticks and otherwise keeps
+// every receiver near it at a two-frame history.
+static const float GI_REFLECTANCE_EDIT_FLOOR = .04f;
+static bool giCellLightChanged(const GiCell *a, const GiCell *b) {
+	GiCell x = *a, y = *b;
+	x.sky[1] = y.sky[1] = 0;
+	if (!memcmp(&x, &y, sizeof(GiCell))) return false;
+	if (x.sky[2] != 0 || y.sky[2] != 0 || x.albedo[3] != y.albedo[3] || x.sky[0] != y.sky[0] || x.sky[3] != y.sky[3] ||
+	    memcmp(x.emission, y.emission, sizeof(x.emission)))
+		return true;
+	float change = 0;
+	for (int c = 0; c < 3; c++) {
+		change = fmaxf(change, fabsf(x.albedo[c] - y.albedo[c]));
+		for (int face = 0; face < 6; face++) change = fmaxf(change, fabsf(x.faces[face][c] - y.faces[face][c]));
+	}
+	return change >= GI_REFLECTANCE_EDIT_FLOOR;
+}
 static void giCompareCells(GiGrid before, GiGrid after, int n, int first, int count, GiChanges *changes) {
 	for (int i=first; i<first+count; i++) {
-		if (!memcmp(giGridCell(before,i),giGridCell(after,i),sizeof(GiCell))) continue;
+		if (!giCellLightChanged(giGridCell(before,i),giGridCell(after,i))) continue;
 		simd_float3 cell = {i%n,(i/n)%n,i/(n*n)};
 		giDirtyBounds(changes,cell,cell+1);
 	}
@@ -407,6 +429,11 @@ typedef struct GiChunk {
 	bool hasSky, hasDimAir, hasOptics;
 	id<MTLAccelerationStructure> scene;
 	id<MTLCommandBuffer> job;
+	// What scene was built from: triangle counts and two hashes of every vertex position and cutout record. An edit that
+	// changes only materials (an observer clock's lit face, redstone power) rebuilds the section with the same geometry,
+	// which then keeps this acceleration structure instead of building an identical one.
+	uint32_t builtOpaque, builtCutout;
+	uint64_t builtHash[2];
 	// Written only by the serial scene assembly worker. Geometry and atlas
 	// references remain immutable while submitted ray traces are in flight.
 	uint64_t conductorRevision;
@@ -638,6 +665,31 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 		}
 	}
 	return true;
+}
+// A section rebuilt with the geometry it had keeps its acceleration structure. Off only in the fixture that proves a
+// rebuild gives the same frames (GI_HIDDEN_EDITS).
+static bool giSectionGeometryReuse = true;
+// Two independent 64-bit hashes over the vertex positions (not the w lane, which no acceleration structure reads) and
+// the cutout records a section's acceleration structure is built from.
+static void giGeometryHash(const simd_float4 *vertices, size_t count, const void *cutout, size_t cutoutBytes, uint64_t out[2]) {
+	uint64_t a = 0xcbf29ce484222325ull, b = 0x9e3779b97f4a7c15ull ^ count;
+	for (size_t i = 0; i < count; i++) {
+		uint32_t w[3];
+		memcpy(w, &vertices[i], sizeof w);
+		for (int k = 0; k < 3; k++) {
+			a = (a ^ w[k]) * 0x100000001b3ull;
+			b = (b ^ w[k]) * 0xff51afd7ed558ccdull;
+			b ^= b >> 33;
+		}
+	}
+	const uint8_t *c = cutout;
+	for (size_t i = 0; i < cutoutBytes; i++) {
+		a = (a ^ c[i]) * 0x100000001b3ull;
+		b = (b ^ c[i]) * 0xc4ceb9fe1a85ec53ull;
+		b ^= b >> 29;
+	}
+	out[0] = a;
+	out[1] = b ^ cutoutBytes;
 }
 int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount,
                            const GiModelFace *models, int modelCount) {
@@ -938,6 +990,20 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 					[foldedAlpha release];
 				}
 			}
+			c->builtOpaque = c->opaqueFaces * 2;
+			c->builtCutout = (uint32_t)cutCount;
+			giGeometryHash(v.data, v.count, cutout ? cutout.contents : NULL, cutCount * sizeof(GiCutout), c->builtHash);
+			if (giSectionGeometryReuse && !c->wind && old && old->scene && !old->wind && old->builtOpaque == c->builtOpaque && old->builtCutout == c->builtCutout &&
+			    old->builtHash[0] == c->builtHash[0] && old->builtHash[1] == c->builtHash[1]) {
+				// The same triangles in the same order: the old structure is the one a build would give. Its build may
+				// still be running; publication waits for it as before, through the same queue.
+				c->scene = [old->scene retain];
+				c->job = [old->job retain];
+				s->chunkGeometryReuses++;
+				[cutout release];
+				free(v.data);
+				goto linked;
+			}
 			MTLAccelerationStructureSizes sizes = [d accelerationStructureSizesWithDescriptor:desc];
 			c->scene = [d newAccelerationStructureWithSize:sizes.accelerationStructureSize];
 			id<MTLBuffer> scratch = [d newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
@@ -960,6 +1026,7 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 			[scratch release];
 		}
 		free(v.data);
+	linked:;
 		GiChunk **link = &s->chunks;
 		while (*link && *link != old)
 			link = &(*link)->next;

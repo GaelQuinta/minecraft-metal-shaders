@@ -94,7 +94,7 @@ typedef struct GiState {
 	GiScene current, pending;
 	uint64_t serial;
 	struct GiChunk *chunks;
-	uint64_t chunkBuilds, chunkReuses;
+	uint64_t chunkBuilds, chunkReuses, chunkGeometryReuses;
 	id<MTLBuffer> details, texels, modelRects;
 	NSData *conductorMaterials;
 	bool conductorMaterialsReady;

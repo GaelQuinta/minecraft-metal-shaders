@@ -465,6 +465,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "porch.h"
 #include "specks.h"
 #include "steady.h"
+#include "hiddenedits.h"
 #include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
@@ -709,6 +710,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_SPECKS")) {
 			speckComparison(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_HIDDEN_EDITS")) {
+			hiddenEdits(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_STEADY_SKY")) {
