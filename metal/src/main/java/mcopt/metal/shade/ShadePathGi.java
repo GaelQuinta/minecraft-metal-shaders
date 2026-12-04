@@ -86,10 +86,22 @@ public final class ShadePathGi {
 		ShadeGiPbr.clear();
 	}
 
-	static String debugPart() {
-		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return "";
-		if (!Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return " · GI inactive (Improved lighting off)";
+	/**
+	 * F3's GI lines (PathGiDebugMixin): the status, then the stage times while tracing, then the test switches that are on,
+	 * if any. Kept apart and short, so no line reaches the other column.
+	 */
+	public static java.util.List<String> debugLines() {
+		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return java.util.List.of();
+		if (!Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return java.util.List.of("GI inactive (Improved lighting off)");
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
-		return " · GI " + status;
+		String times = running && ready() ? ShadeGiTimings.debugPart() : "";
+		String tries = running && ready() ? ShadeGiTimings.tries() : "";
+		if (tries.isEmpty()) return times.isEmpty() ? java.util.List.of("GI " + status) : java.util.List.of("GI " + status, "GI " + times);
+		return times.isEmpty() ? java.util.List.of("GI " + status, "GI " + tries) : java.util.List.of("GI " + status, "GI " + times, "GI " + tries);
+	}
+
+	/** The diag log line's GI GPU times (ShadeDiag), or nothing while no scene is traced. */
+	static String diagPart() {
+		return running() ? ShadeGiTimings.diagPart() : "";
 	}
 }

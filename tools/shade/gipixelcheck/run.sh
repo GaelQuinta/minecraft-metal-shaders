@@ -15,6 +15,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Background preparation hands over the pipelines that the first traced frame uses,
     # and a non-finite path sample stores no light.
     GI_PREPARE_ONLY=1 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade"
+    # The timing readout's stage stamps leave the image unchanged and fit inside the frame's GPU time.
+    for filter in compute denoise; do
+        GI_STAGE_TIMES=1 GI_TIMING_ONLY=1 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 "$filter" 2
+    done
     for divisor in 4 3 2.5 2 1; do
         GI_RAILS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute "$divisor"
     done

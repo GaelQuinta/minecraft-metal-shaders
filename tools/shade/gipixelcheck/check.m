@@ -480,6 +480,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "actorcoverage.h"
 #include "railplacement.h"
 #include "reusekeys.h"
+#include "stagetimes.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
 static void checkStoredRadiance(Ctx *ctx, NSString *source) {
@@ -688,6 +689,10 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_STAGE_TIMES")) {
+			stageTimes(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, a, base, z);
+			return 0;
+		}
 		if (getenv("GI_ACTOR_COVERAGE_ONLY")) {
 			checkActorCoverage(s,g,&enc,scene,depth,p,z);
 			return 0;

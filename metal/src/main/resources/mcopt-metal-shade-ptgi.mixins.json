@@ -10,7 +10,9 @@
 		"PathGiLevelRendererMixin",
 		"PathGiSkyLightMixin",
 		"PathGiEntityFrustumMixin",
-		"GiSpriteAccess"
+		"GiSpriteAccess",
+		"PathGiHudMixin"
+		"PathGiDebugMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

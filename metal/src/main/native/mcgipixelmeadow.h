@@ -258,7 +258,8 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 	}
 	if (!slot->top || !slot->topScratch)
 		return false;
-	id<MTLAccelerationStructureCommandEncoder> b = [cb accelerationStructureCommandEncoder];
+	MTLAccelerationStructurePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_structure(cb, GI_TIME_PLANTS) : nil;
+	id<MTLAccelerationStructureCommandEncoder> b = timed ? [cb accelerationStructureCommandEncoderWithDescriptor:timed] : [cb accelerationStructureCommandEncoder];
 	[updated enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
 	  GiWindLeaf *leaf = slot->workingLeaves[i];
 	  GiWindSource *source = slot->sources[i];

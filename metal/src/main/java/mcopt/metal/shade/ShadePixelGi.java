@@ -110,6 +110,7 @@ public final class ShadePixelGi {
 	static void close() {
 		flickerOn = false; // the meter goes with the native state
 		ShadeEntityGeometry.close();
+		ShadeGiTimings.close();
 		resetHistory();
 		status = "preparing";
 		try {
@@ -192,6 +193,7 @@ public final class ShadePixelGi {
 			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			ShadeEntityGeometry.begin(state);
+			ShadeGiTimings.frame();
 			active = true;
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
