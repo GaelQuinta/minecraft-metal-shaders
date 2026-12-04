@@ -237,7 +237,7 @@ public final class ShadePixelGi {
 			flickerStart = now;
 			flickerFrames = flickerResets = flickerGrids = 0;
 			flickerStill = true;
-			int discarded = (int) Native.FLICKER.invokeExact(state, stack.nmalloc(8, 33 * 8), 33);
+			int discarded = (int) Native.FLICKER.invokeExact(state, stack.nmalloc(8, 33 * 8), 33); // unused: invokeExact needs the int result
 			return;
 		}
 		flickerFrames++;

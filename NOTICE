@@ -48,3 +48,10 @@ adapted from the same Photon Shaders commit 26c2906e, Copyright (c) 2025 Benjami
 text: LICENSES/MIT-Photon.txt): the mist's density by the time of day and the blue hour (program/c0_vl.vsh,
 air_fog_mie_coeff), the time weights behind it (shaders.properties: me_fade, me_weight, time_sunrise, time_noon,
 time_sunset) and the evening glow (include/fog/air_fog_vl.glsl). The rest of the file is original (Apache-2.0).
+
+Native shading path-traced GI (metal/src/main/resources/mcopt/shade/ptgi_*.metal, metal/src/main/native/mcgi*, mcfargi*
+and the GI classes under metal/src/main/java/mcopt/metal/shade/): an original Metal implementation after public
+techniques: multiple importance sampling with the power heuristic (Veach 1997), visible-normal GGX sampling by spherical
+caps (Dupuy and Benyoub 2023), the R2 low-discrepancy sequence (Roberts 2018) and a Sobol sequence table; the integer
+hash is Chris Wellons' lowbias32 (public domain), as in M2. Denoising can use Apple's MetalFX, a system framework that is
+not included.

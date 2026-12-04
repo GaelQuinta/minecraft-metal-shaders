@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // A white area light in a black wall at x=13 reflects first from a red rectangle
 // at z=17, then to a white camera receiver at z=7. R-G removes direct emission.
 // Quadrature integrates both finite surfaces independently of the path sampler.

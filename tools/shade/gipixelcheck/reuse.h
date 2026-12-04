@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Diffuse transport into a sealed, staggered corridor from an unseen placed reflector/light.
 static void reuseWorld(GiCell *cells, int n, int closed, int lamp) {
 	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));

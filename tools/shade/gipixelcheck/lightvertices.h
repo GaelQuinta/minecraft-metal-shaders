@@ -1,3 +1,4 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // A neutral point source lights a small red rectangle on the facing wall. The
 // direct component is gray, so R-G isolates only the light-diffuse-diffuse path.
 static void pointBounceTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth,

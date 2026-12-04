@@ -1,4 +1,7 @@
 {
   "Toggle path-traced lighting": "Alternar iluminación trazada",
-  "Capture GI scene (test)": "Capturar escena de GI (prueba)"
+  "Capture GI scene (test)": "Capturar escena de GI (prueba)",
+  "Toggle visibility-aware lights (test)": "Alternar luces según visibilidad (prueba)",
+  "Toggle faster light changes (test)": "Alternar cambios de luz más rápidos (prueba)",
+  "Toggle remembered bounces (test)": "Alternar rebotes recordados (prueba)"
 }

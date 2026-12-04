@@ -116,8 +116,8 @@ public final class ShadeGiTimings {
 	}
 
 	/**
-	 * The GI_TRY test switches that are on, read from the same properties as ShadePixelGi and named by their GiTestKey keys
-	 * ("try [ ] ; '"; the fast trace has no key), or "" with none on. The text is rebuilt only when the set changes.
+	 * The GI_TRY test switches that are on, read from the same properties as ShadePixelGi and named in a word each
+	 * ("try lights filter bounces"), or "" with none on. The text is rebuilt only when the set changes.
 	 */
 	static String tries() {
 		int on = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 : 0)
@@ -125,9 +125,9 @@ public final class ShadeGiTimings {
 		if (on != triesSeen) {
 			triesSeen = on;
 			StringBuilder s = new StringBuilder(ShadeLang.t("prueba", "try"));
-			if ((on & 1) != 0) s.append(" [");
-			if ((on & 4) != 0) s.append(" ;");
-			if ((on & 8) != 0) s.append(" '");
+			if ((on & 1) != 0) s.append(ShadeLang.t(" luces", " lights"));
+			if ((on & 4) != 0) s.append(ShadeLang.t(" filtro", " filter"));
+			if ((on & 8) != 0) s.append(ShadeLang.t(" rebotes", " bounces"));
 			triesText = on == 0 ? "" : s.toString();
 		}
 		return triesText;
