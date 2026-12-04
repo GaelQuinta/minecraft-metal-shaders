@@ -701,6 +701,10 @@ int main(int argc, char **argv) {
 			lightMemoryMean(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_BOUNCE_TIMING_ONLY")) {
+			bounceTiming(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_SPECKS")) {
 			speckComparison(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;

@@ -37,7 +37,18 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     GI_FLICKER_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
     # No test switch adds bright specks to a held view: the porch, the flash scenes and random scenes
     # at the game's trace grid, each switch against none over the same seeds.
-    GI_SPECKS=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    GI_SPECKS=1 GI_SPECK_SEEDS=3 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
+    # memory, in every scene and in the same three regimes.
+    for mask in 8 9; do
+        GI_MEAN_TRY=$mask GI_MEMORY_MEAN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+        GI_MEAN_TRY=$mask GI_MEMORY_MEAN_ONLY=1 GI_MEAN_RESTARTS=1 GI_MEAN_PATHS=1 GI_MEAN_FRAMES=32 GI_MEAN_BATCHES=96 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+        GI_MEAN_TRY=$mask GI_MEMORY_MEAN_ONLY=1 GI_MEAN_RESTARTS=1 GI_MEAN_PATHS=8 GI_MEAN_FRAMES=32 GI_MEAN_BATCHES=96 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+        # With the deep-bounce cache on they stay off (together the two brighten a bounce-lit ceiling).
+        GI_MEAN_REUSE=1 GI_MEAN_TRY=$mask GI_MEMORY_MEAN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+    done
+    # A frame number traced again, or stepped back into an epoch already traced, starts the bounce memory empty.
+    GI_MEAN_EPOCH=1 GI_MEMORY_MEAN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
     GI_TEXTURE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 160 compute 2
     GI_FRAME_EDGE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 160 compute 2
     GI_CUT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 1
