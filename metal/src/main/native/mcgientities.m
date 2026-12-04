@@ -65,6 +65,23 @@ int giActorsRecord(GiActors *a, id<MTLBuffer> vertices, uint64_t offset, uint32_
 	a->largest = MAX(a->largest, quads);
 	return 1;
 }
+uint32_t giActorsCount(GiActors *a) {
+	return a ? a->count : 0;
+}
+bool giActorsInput(GiActors *a, uint32_t i, id<MTLBuffer> *vertices, uint64_t *offset, uint32_t *quads, uint32_t *stride,
+                   uint32_t *uv, int32_t *color, id<MTLTexture> *skin, float *alpha) {
+	if (!a || i >= a->count) return false;
+	const GiActorInput *d = &a->input[i];
+	*vertices = d->buffer;
+	*offset = d->source;
+	*quads = d->quads;
+	*stride = d->stride;
+	*uv = d->uv;
+	*color = d->color;
+	*skin = d->skin;
+	*alpha = d->alpha;
+	return true;
+}
 void giActorsReleaseFrame(GiActorFrame *f) {
 	[f->leaf release];
 	[f->scene release];

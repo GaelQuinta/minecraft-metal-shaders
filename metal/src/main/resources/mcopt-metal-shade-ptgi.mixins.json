@@ -11,7 +11,8 @@
 		"PathGiSkyLightMixin",
 		"PathGiEntityFrustumMixin",
 		"GiSpriteAccess",
-		"PathGiHudMixin"
+		"PathGiHudMixin",
+		"PathGiScreenshotMixin",
 		"PathGiDebugMixin"
 	],
 	"injectors": {

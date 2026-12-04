@@ -6,6 +6,7 @@
 #include "../../../metal/src/main/native/mcfargi.m"
 #include "../../../metal/src/main/native/mcgientities.m"
 #include "../../../metal/src/main/native/mcgipixel.m"
+#include "../../../metal/src/main/native/mcgicapture.m"
 #include <math.h>
 #include <unistd.h>
 

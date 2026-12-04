@@ -123,6 +123,7 @@ typedef struct {
 	unsigned sustainedGuideExcess, sustainedGuideGrowth;
 } GiPixel;
 #import "mcgipixelmeadow.h"
+#import "mcgipixelcapture.h"
 // Published after opaque lighting and valid for this world frame. The command buffer
 // retains its resources; GiPixel owns the texture while the water encoder borrows it.
 static id<MTLTexture> currentWaterLight;
@@ -651,6 +652,7 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 // Clear only our guides. The world target keeps its normal clear/preserve semantics.
 static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, int numerator, int denominator,
                         int allocationFlags) {
+	giCaptureNotes[GI_NOTE_ALLOCATION] = allocationFlags;
 	@autoreleasepool {
 		if (rw < 1 || rh < 1 || aw < rw || ah < rh || numerator < 1 || denominator < numerator)
 			return 0;
@@ -1039,6 +1041,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c endEncoding]; [c release];
 		return NO;
 	}
+	giCaptureNotes[GI_NOTE_DIFFUSE] = diffuse->flags;
 	if (reuse) {
 		[c setBuffer:s->reuse.table offset:0 atIndex:26];
 		[c setBuffer:s->reuse.samples offset:0 atIndex:27];
@@ -1114,6 +1117,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			if (live && giRayBind(c, cb, live, g->texels, actors->arguments)) {
 				diffuse = live;
 				s->tracedFlags = diffuse->flags;
+				giCaptureNotes[GI_NOTE_DIFFUSE] = diffuse->flags;
 				traceParams.sun.w = 3;
 			} else {
 				traceParams.sun.w = 2;
@@ -1197,6 +1201,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			[c endEncoding]; [c release];
 			return NO;
 		}
+		giCaptureNotes[GI_NOTE_MIRROR] = mirror->flags;
 		[c setTexture:s->replaced atIndex:3];
 		[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 		if (reconstruction) {
@@ -1428,6 +1433,7 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                           const GiPixelParams *p) {
 	@autoreleasepool {
+		if (giCaptureArmed == 1) giCaptureResolve(s, gi, enc, scene, depth, p);
 		GiPixelParams packed = *p;
 		packed.screen.z = s->w;
 		packed.screen.w = s->h;

@@ -41,6 +41,7 @@ public final class ShadePathGi {
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);
 			running = true;
+			GiCapture.frame(level, frame);
 		} catch (Throwable e) {
 			fail(e);
 		}
@@ -80,6 +81,7 @@ public final class ShadePathGi {
 		if (world == null) return;
 		world = null;
 		running = false;
+		GiCapture.close();
 		ShadePixelGi.close();
 		ShadeFarGi.close();
 		ShadeChunkGi.close();
