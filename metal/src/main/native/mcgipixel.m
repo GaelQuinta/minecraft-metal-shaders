@@ -319,27 +319,25 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 	[enc setIntersectionFunctionTable:ray->table atBufferIndex:9];
 	return true;
 }
-// Optional flags specialize only kernels which actually use them. A failed variant is
-// cached and the caller can retain a simpler working path. Compilation is render-thread only.
-static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+// Optional flags specialize only kernels which actually use them.
+static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_SECONDARY | GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER);
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
-	for (GiRayVariant *v = s->variants; v; v = v->next)
-		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
-	GiRayVariant *v = calloc(1, sizeof(*v));
-	if (!v) return NULL;
-	v->next = s->variants;
-	v->kernel = kernel;
-	v->flags = flags;
+	return flags;
+}
+// Compiles one specialization into its own record. It reads only the tracer's immutable
+// library and functions, so the preparation worker can build several records at once.
+static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
+	uint32_t flags = v->flags;
 	v->ray.flags = flags;
-	s->variants = v;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
 	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10, 11, 13, 14};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
 	}
+	GiRayKernel kernel = v->kernel;
 	NSString *name = kernel == GI_LIGHT_KERNEL ? @"gi_light_vertices" : kernel == GI_SOLAR_KERNEL ? @"gi_solar_donors" : kernel == GI_MIRROR_KERNEL ? @"gi_pixel_mirror" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
@@ -348,9 +346,48 @@ static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32
 		fprintf(stderr,"[mcopt] GI %s variant 0x%x unavailable: %s\n",name.UTF8String,flags,error.localizedDescription.UTF8String ?: "missing function");
 		giRayRelease(&v->ray);
 		v->ray = (GiRayPipeline){0};
-		return NULL;
 	}
-	return &v->ray;
+}
+// A failed variant is cached and the caller can retain a simpler working path. A variant
+// that the preparation worker did not build is compiled here, on the render thread.
+static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+	flags = giRayVariantFlags(kernel, flags);
+	for (GiRayVariant *v = s->variants; v; v = v->next)
+		if (v->kernel == kernel && v->flags == flags) return v->ray.pipeline ? &v->ray : NULL;
+	GiRayVariant *v = calloc(1, sizeof(*v));
+	if (!v) return NULL;
+	v->next = s->variants;
+	v->kernel = kernel;
+	v->flags = flags;
+	s->variants = v;
+	giRayBuildVariant(s, v);
+	return v->ray.pipeline ? &v->ray : NULL;
+}
+// The first traced frame at the default one-path budget asks for a single-path diffuse
+// specialization: with prepared receivers under Metal compute at a 2x to 4x grid, and with
+// sun apertures once a window is in the scene (giPixelTrace). Build those on the
+// preparation worker so that starting GI does not compile a ray pipeline on the render thread.
+static void giRayPrewarm(GiPixel *s) {
+	enum { count = 5 };
+	const uint32_t single = GI_RAY_SINGLE_PATH, prepared = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
+	const uint32_t flags[count] = {GI_RAY_APERTURES, single, single | GI_RAY_APERTURES, prepared, prepared | GI_RAY_APERTURES};
+	GiRayVariant **records = calloc(count, sizeof(*records));
+	if (!records) return;
+	for (int i = 0; i < count; i++) {
+		if ((flags[i] & GI_RAY_PREPARED_RECEIVER) && !s->prepareReceiver) continue;
+		if (!(records[i] = calloc(1, sizeof(GiRayVariant)))) continue;
+		records[i]->kernel = GI_DIFFUSE_KERNEL;
+		records[i]->flags = flags[i];
+	}
+	dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+		if (records[i]) @autoreleasepool { giRayBuildVariant(s, records[i]); }
+	});
+	for (int i = 0; i < count; i++) {
+		if (!records[i]) continue;
+		records[i]->next = s->variants;
+		s->variants = records[i];
+	}
+	free(records);
 }
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
 	GiRayPipeline *ray = giRayCompileVariant(s, kernel, flags);
@@ -453,8 +490,9 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 			mc_gipixel_free(s);
 			return NULL;
 		}
-		// Preserve the existing prewarm. Actor and mirror combinations remain lazy.
-		giRayVariant(s,GI_DIFFUSE_KERNEL,GI_RAY_APERTURES);
+		// Actor, conductor, distant and mirror combinations remain lazy.
+		giRayPrewarm(s);
+		giFilterCompile(s);
 		s->reset = 1;
 		return s;
 	}

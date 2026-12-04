@@ -459,6 +459,40 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "actorcoverage.h"
 #include "railplacement.h"
 #include "reusekeys.h"
+// min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
+// would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
+static void checkStoredRadiance(Ctx *ctx, NSString *source) {
+	NSString *kernel = @"\nkernel void testStoredRadiance(device const float *in [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+		"                               uint i [[thread_position_in_grid]]) {\n"
+		"  float a = in[2*i], b = in[2*i+1];\n"
+		"  out[i] = float4(giStoredRadiance(float3(a / b, a, 70000.0 * b)), 0);\n}\n";
+	MTLCompileOptions *options = [[MTLCompileOptions new] autorelease];
+	options.languageVersion = MTLLanguageVersion3_0; // as giPixelBuild: the default math mode
+	NSError *error = nil;
+	id<MTLLibrary> library = [[ctx->device newLibraryWithSource:[source stringByAppendingString:kernel] options:options error:&error] autorelease];
+	check(library != nil, error.localizedDescription.UTF8String);
+	id<MTLComputePipelineState> pipeline = [[ctx->device newComputePipelineStateWithFunction:
+		[[library newFunctionWithName:@"testStoredRadiance"] autorelease] error:&error] autorelease];
+	check(pipeline != nil, error.localizedDescription.UTF8String);
+	const float in[6] = {0, 0, 1, 0, 3, 2}; // 0/0 is NaN, 1/0 is infinite, 3/2 is finite
+	id<MTLBuffer> input = [[ctx->device newBufferWithBytes:in length:sizeof(in) options:MTLResourceStorageModeShared] autorelease];
+	id<MTLBuffer> output = [[ctx->device newBufferWithLength:3*sizeof(simd_float4) options:MTLResourceStorageModeShared] autorelease];
+	id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	[c setComputePipelineState:pipeline];
+	[c setBuffer:input offset:0 atIndex:0];
+	[c setBuffer:output offset:0 atIndex:1];
+	[c dispatchThreads:MTLSizeMake(3,1,1) threadsPerThreadgroup:MTLSizeMake(3,1,1)];
+	[c endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	const simd_float4 *r = output.contents;
+	printf("STORED_RADIANCE nan=(%g %g %g) infinite=(%g %g %g) finite=(%g %g %g)\n",
+	       r[0].x,r[0].y,r[0].z, r[1].x,r[1].y,r[1].z, r[2].x,r[2].y,r[2].z);
+	check(r[0].x == 0 && r[0].y == 0 && r[0].z == 0, "a NaN channel stores no light");
+	check(r[1].x == 0 && r[1].y == 1 && r[1].z == 0, "an infinite channel stores no light beside a finite one");
+	check(r[2].x == 1.5f && r[2].y == 3 && r[2].z == 60000, "finite light keeps its value and ceiling");
+}
 static void checkPreparation(Ctx *ctx, NSString *source) {
 	char err[4096] = {};
 	for (int i=0; i<6; i++) {
@@ -482,6 +516,23 @@ static void checkPreparation(Ctx *ctx, NSString *source) {
 	GiPixel *s = (GiPixel *)address;
 	check(s->device==ctx->device && giRayVariant(s,GI_DIFFUSE_KERNEL,0)!=NULL,"compiled state owns the correct device");
 	printf("PREPARATION submit_ms=%.3f ready_ms=%.3f\n",1000*(submitted-start),1000*(NSProcessInfo.processInfo.systemUptime-start));
+	// The one-path budget is the default, with or without prepared receivers (Metal
+	// compute at a 2x-4x grid) and sun apertures. The first traced frame must find
+	// each of those pipelines and the compute filter already built by the worker.
+	const uint32_t first[] = {GI_RAY_SINGLE_PATH, GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER};
+	for (unsigned i = 0; i < 4; i++) {
+		uint32_t flags = first[i >> 1] | (i & 1 ? GI_RAY_APERTURES : 0);
+		bool cached = false;
+		for (GiRayVariant *v = s->variants; v; v = v->next)
+			cached |= v->kernel == GI_DIFFUSE_KERNEL && v->flags == flags && v->ray.pipeline;
+		double before = NSProcessInfo.processInfo.systemUptime;
+		GiRayPipeline *ray = giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
+		printf("FIRST_FRAME_VARIANT flags=0x%x prepared=%d request_ms=%.3f\n",flags,cached,
+		       1000*(NSProcessInfo.processInfo.systemUptime-before));
+		check(ray && ray->flags == flags,"default one-path variant specializes");
+		check(cached,"default one-path variants are built before the first traced frame");
+	}
+	check(s->filter.attempted && s->filter.temporal && s->filter.spatial,"compute filter kernels are built before the first traced frame");
 	mc_gipixel_free(s);
 	job = mc_gipixel_prepare(ctx,"invalid shader source for failure propagation");
 	check(waitForPreparation(job,err,sizeof(err))==-1 && strstr(err,"shader"),"compiler failure reaches the render thread");
@@ -504,6 +555,7 @@ int main(int argc, char **argv) {
 		NSString *source = fixtureShaders(dir);
 		if (getenv("GI_PREPARE_ONLY")) {
 			checkPreparation(&ctx,source);
+			checkStoredRadiance(&ctx,source);
 			mc_gi_free(g); [ctx.queue release]; [ctx.device release];
 			return 0;
 		}

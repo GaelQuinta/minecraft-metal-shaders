@@ -13,16 +13,20 @@ static void giFilterReleaseImages(GiComputeFilter *f) {
 	f->alternateActive = f->alternateTried = false;
 	f->read = 0;
 }
+// Kernels only, no images: the preparation worker calls this before the tracer is handed over.
+static void giFilterCompile(GiPixel *s) {
+	GiComputeFilter *f = &s->filter;
+	if (f->attempted) return;
+	f->attempted = true;
+	NSError *error = nil;
+	if (f->temporalFunction) f->temporal = [s->device newComputePipelineStateWithFunction:f->temporalFunction error:&error];
+	if (f->spatialFunction) f->spatial = [s->device newComputePipelineStateWithFunction:f->spatialFunction error:&error];
+	if (!f->temporal || !f->spatial)
+		fprintf(stderr, "[mcopt] GI compute denoiser: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
+}
 static bool giFilterBuild(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
-	if (!f->attempted) {
-		f->attempted = true;
-		NSError *error = nil;
-		if (f->temporalFunction) f->temporal = [s->device newComputePipelineStateWithFunction:f->temporalFunction error:&error];
-		if (f->spatialFunction) f->spatial = [s->device newComputePipelineStateWithFunction:f->spatialFunction error:&error];
-		if (!f->temporal || !f->spatial)
-			fprintf(stderr, "[mcopt] GI compute denoiser: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
-	}
+	giFilterCompile(s);
 	if (!f->temporal || !f->spatial) return false;
 	if (f->scratch) return true;
 	MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;

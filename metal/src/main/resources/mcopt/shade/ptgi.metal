@@ -22,6 +22,14 @@ static GiGrid giGrid(device const uint *storage) {
 	device const uint *data = storage + 4;
 	return {count ? data : nullptr, reinterpret_cast<device const GiCell *>(data + count)};
 }
+// Traced light as the half-float images store it. min() returns its finite operand
+// for a NaN, so an invalid channel would be stored at the ceiling and then held in the
+// temporal history. Test the exponent bits, which fast math cannot fold away, and let
+// a non-finite channel contribute no light.
+static float3 giStoredRadiance(float3 light) {
+	bool3 finite = (as_type<uint3>(light) & 0x7f800000u) != 0x7f800000u;
+	return select(float3(0), min(light, 60000.0), finite);
+}
 // A traced channel stores reflected radiance. Recover incoming diffuse
 // light with the real linear reflectance, down to the normal half-float
 // range of the textures used to store the guides and samples.
