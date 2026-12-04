@@ -125,9 +125,7 @@ static float3 giPaneOpticalDepth(device const GiCell &cell, float3 origin, float
 	}
 	return density;
 }
-static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
-                             constant GiAbsorbers &a) {
-	if (!a.minimum.w) return 1;
+static float3 giMarch(float3 origin, float3 dir, float distance, GiGrid cells, uint side, constant GiAbsorbers &a) {
 	float start=0, stop=distance;
 	float3 inverse;
 	for (uint axis=0; axis<3; axis++) {
@@ -188,4 +186,17 @@ static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid c
 		start=next;
 	}
 	return exp2(-density);
+}
+// Every caller shares one copy of the march instead of inlining it at each of its dozen call
+// sites. The arithmetic is the same; the path kernels keep fewer registers and less code live
+// through every bounce (2-5% of trace time in real captures; fasttrace checks the frames against
+// the inlined march).
+__attribute__((noinline)) static float3 giSharedMarch(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
+                                                      constant GiAbsorbers &a) {
+	return giMarch(origin, dir, distance, cells, side, a);
+}
+static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
+                             constant GiAbsorbers &a) {
+	if (!a.minimum.w) return 1;
+	return giSharedMarch(origin, dir, distance, cells, side, a);
 }

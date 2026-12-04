@@ -4,8 +4,8 @@
 //                       fixed reference the meter's big jumps and largest jump equal
 //                       flashWindow's; with its running mean every counter equals a CPU
 //                       replica; a static scene reads zero.
-//   GI_FLICKER_PORCH=1  the four GI_TRY combinations of the light memory and short rays in a
-//                       night porch, per image region, over several seeds.
+//   GI_FLICKER_PORCH=1  the light memory clear and set in a night porch, per image region,
+//                       over several seeds.
 typedef struct {
 	double v[GI_FLICKER_VALUES];
 } FlickerTotals;

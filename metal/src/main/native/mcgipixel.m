@@ -22,6 +22,8 @@ typedef struct {
 enum {
 	GI_RAY_APERTURES = 1u << 0,
 	GI_RAY_DISTANT = 1u << 1,
+	GI_RAY_LIGHT_MEMORY = 1u << 2,  // GI_TRY_LIGHT_MEMORY is on: its per-texel state is compiled in
+	GI_RAY_BOUNCE_REUSE = 1u << 3,  // GI_TRY_BOUNCE_REUSE likewise
 	GI_RAY_MIRROR_HISTORY = 1u << 4,
 	GI_RAY_ACTORS = 1u << 5,
 	GI_RAY_CONDUCTORS = 1u << 6,
@@ -30,7 +32,8 @@ enum {
 	GI_RAY_LIGHT_PATHS = 1u << 10,
 	GI_RAY_SECONDARY = 1u << 11,
 	GI_RAY_SINGLE_PATH = 1u << 13,
-	GI_RAY_PREPARED_RECEIVER = 1u << 14
+	GI_RAY_PREPARED_RECEIVER = 1u << 14,
+	GI_RAY_LIVE_SOLAR = 1u << 15 // window sun mode 3: each receiver traces its own donor point
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
@@ -56,6 +59,7 @@ typedef struct {
 	GiComputeFilter filter;
 	id<MTLDevice> device;
 	GiRayVariant *variants;
+	uint32_t tracedFlags; // the diffuse variant of the last trace
 	id<MTLLibrary> rayLibrary;
 	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
@@ -341,7 +345,7 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 }
 // Optional flags specialize only kernels which actually use them.
 static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_SECONDARY | GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER);
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_SECONDARY | GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER | GI_RAY_LIGHT_MEMORY | GI_RAY_BOUNCE_REUSE | GI_RAY_LIVE_SOLAR);
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT;
 	return flags;
@@ -352,7 +356,7 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	uint32_t flags = v->flags;
 	v->ray.flags = flags;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
-	const unsigned indices[] = {0, 1, 4, 5, 6, 8, 9, 10, 11, 13, 14};
+	const unsigned indices[] = {0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
 		bool value = (flags & (1u << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
@@ -969,6 +973,11 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		if (moving || (p->settings.w > .5f && counts[1])) flags |= GI_RAY_MIRROR_POINTS;
 	}
 	if (reuse) flags |= GI_RAY_REUSE;
+	if (remember) flags |= GI_RAY_LIGHT_MEMORY;
+	if (reuseBounces) flags |= GI_RAY_BOUNCE_REUSE;
+	// Sun mode 3 traces each receiver's window-sun donor in the path kernel; higher modes read the shared cache
+	// below, which falls back to mode 3 (and this variant) if its pass cannot run.
+	if (guide && p->sun.w > 2.5f && p->sun.w <= 3.5f && simd_any(p->sun.xyz > 0)) flags |= GI_RAY_LIVE_SOLAR;
 	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
 	// Compile the extra source connections only when they can sample a path.
 	// A failed optional specialization keeps the existing diffuse integrator.
@@ -1025,6 +1034,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// output binding is available even when this dispatch does not write it.
 	s->separatedHand = traceParams.moving.w > 1.5f && traceParams.settings.z > 1.5f && traceParams.settings.y != 3 && giFilterBuild(s);
 	if (!s->separatedHand && traceParams.moving.w > 1.5f) traceParams.moving.w = 1;
+	if (diffuse) s->tracedFlags = diffuse->flags;
 	if (!diffuse || !giRayBind(c, cb, diffuse, g->texels, actors->arguments)) {
 		[c endEncoding]; [c release];
 		return NO;
@@ -1099,7 +1109,15 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			[c setComputePipelineState:diffuse->pipeline];
 			[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
 		} else {
-			traceParams.sun.w = 3;
+			// Mode 3 needs the variant that traces donors; without it, no window sun rather than unwritten samples.
+			GiRayPipeline *live = giRayVariant(s, GI_DIFFUSE_KERNEL, diffuse->flags | GI_RAY_LIVE_SOLAR);
+			if (live && giRayBind(c, cb, live, g->texels, actors->arguments)) {
+				diffuse = live;
+				s->tracedFlags = diffuse->flags;
+				traceParams.sun.w = 3;
+			} else {
+				traceParams.sun.w = 2;
+			}
 			[c setBytes:&traceParams length:sizeof(traceParams) atIndex:3];
 		}
 	}

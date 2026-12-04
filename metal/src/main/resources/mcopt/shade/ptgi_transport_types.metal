@@ -180,6 +180,16 @@ constant bool GI_LIGHT_PATHS_SWITCH [[function_constant(10)]];
 constant bool GI_HAS_LIGHT_PATHS = is_function_constant_defined(GI_LIGHT_PATHS_SWITCH) && GI_LIGHT_PATHS_SWITCH;
 constant bool GI_SECONDARY_SWITCH [[function_constant(11)]];
 constant bool GI_HAS_SECONDARY = is_function_constant_defined(GI_SECONDARY_SWITCH) && GI_SECONDARY_SWITCH;
+// The trial switches' state (GI_TRY_LIGHT_MEMORY, GI_TRY_BOUNCE_REUSE) is compiled only into the pipelines of a
+// frame that has the switch on. Left in while off, it kept registers live through every path at no use.
+constant bool GI_LIGHT_MEMORY_SWITCH [[function_constant(2)]];
+constant bool GI_HAS_LIGHT_MEMORY = is_function_constant_defined(GI_LIGHT_MEMORY_SWITCH) && GI_LIGHT_MEMORY_SWITCH;
+constant bool GI_BOUNCE_REUSE_SWITCH [[function_constant(3)]];
+constant bool GI_HAS_BOUNCE_REUSE = is_function_constant_defined(GI_BOUNCE_REUSE_SWITCH) && GI_BOUNCE_REUSE_SWITCH;
+// The window sun's donor point is traced per receiver only without the shared donor cache (sun mode 3: the cache is
+// off or its pass failed). Compiled in only then: present in every daylit pipeline it cost about 5% of trace time.
+constant bool GI_LIVE_SOLAR_SWITCH [[function_constant(15)]];
+constant bool GI_LIVE_SOLAR = is_function_constant_defined(GI_LIVE_SOLAR_SWITCH) && GI_LIVE_SOLAR_SWITCH;
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.

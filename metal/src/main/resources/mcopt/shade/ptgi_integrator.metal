@@ -24,12 +24,18 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	GiLightSampler pathLights = sampler;
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
-		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && p.settings.w < 1.5 && !giHasOuter(outer)) {
-			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) &&
-			    shadow.intersect(path, scene, alpha).type == intersection_type::none) {
-				float3 sky = throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * p.settings.x;
-				result += sky;
-				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
+		// A terminal hit returns light only from a surface emitter. With none in the
+		// scene (native code then lowers the light mode), the sky is the only source and
+		// an any-hit query decides it. A zero boundary skylight (closed caves) makes even
+		// that ray unnecessary.
+		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && !giHasOuter(outer) && p.settings.w < 1.5) {
+			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0)) {
+				float exterior = giBoundarySky(outer,origin,direction,cells,n);
+				if (exterior > 0 && shadow.intersect(path, scene, alpha).type == intersection_type::none) {
+					float3 sky = throughput * giTransmission(origin,direction,path.max_distance,cells,n,absorbers) * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * exterior * p.settings.x;
+					result += sky;
+					if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
+				}
 			}
 			break;
 		}
