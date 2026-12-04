@@ -187,6 +187,12 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[c setTextures:temporal withRange:NSMakeRange(0, 13)];
 	uint32_t alternateMode = giAlternateMode(s, p, scene, reset);
 	[c setBytes:&alternateMode length:sizeof(alternateMode) atIndex:7];
+	// The edit test walks the cells; without model rects planeOrigin.w stays 0, so partial keys still ignore them.
+	GiChanges edits[4];
+	memcpy(edits, s->filterEdits, sizeof(edits));
+	if (!scene || !scene->cells) memset(edits, 0, sizeof(edits));
+	else if (!scene->modelRects && edits[0].minimum.w > 0) [c setBuffer:scene->cells offset:0 atIndex:5];
+	[c setBytes:edits length:sizeof(edits) atIndex:8];
 	[c setTexture:f->alternate ?: f->surface[i] atIndex:13];
 	[c dispatchThreads:grid threadsPerThreadgroup:group];
 	[c setComputePipelineState:f->spatial];

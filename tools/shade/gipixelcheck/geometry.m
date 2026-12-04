@@ -302,8 +302,9 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 		check(fabs(hits[i].hit.x - .5f) < 1e-5 && hits[i].hit.y == 2 && hits[i].color.w == (i ? -2 : 2),
 		      "slab height and both geometric normals");
 	free(hits);
-	// Unchanged snapshots preserve all history. Material changes cover the
-	// edited cell, while mesh changes can affect any surface within its section.
+	// Unchanged snapshots preserve all history. Material changes cover the edited cell. A shape box change covers the
+	// cells whose boxes changed and the boxes' own extent, when the section was built over the published boxes; built
+	// over boxes never published (two rebuilds between publications), it covers the whole section.
 	publishSections(f);
 	check(f->g->current.changes.minimum.w == 0, "unchanged snapshot preserves history");
 	section[giIndex(7, 1, 9, 16)].emission[0] = .25;
@@ -317,10 +318,27 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "edit mesh and another optical cell");
 	publishSections(f);
 	changed = f->g->current.changes;
+	// The slab's cell (1, 13, 10) and the optical cell (7, 1, 9), section origin x = 16.
+	check(changed.minimum.w && simd_all(changed.minimum.xyz == (simd_float3){17, 1, 9}) &&
+	      simd_all(changed.maximum.xyz == (simd_float3){24, 14, 11}), "mesh change covers the changed box's cell");
+	// A box reaching past its cell (a fence post) counts its whole extent.
+	box.maximum[1] = 14.5;
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "edit a box past its cell");
+	publishSections(f);
+	changed = f->g->current.changes;
+	check(changed.minimum.w && simd_all(changed.minimum.xyz == (simd_float3){17, 13, 10}) &&
+	      simd_all(changed.maximum.xyz == (simd_float3){18, 15, 11}), "mesh change covers the box's extent");
+	// Two rebuilds before one publication: the second was built over boxes never published.
+	box.maximum[1] = 13.5;
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "first of two mesh edits");
+	box.maximum[1] = 13.25;
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &box, 1) == 1, "second of two mesh edits");
+	publishSections(f);
+	changed = f->g->current.changes;
 	check(changed.minimum.w && simd_all(changed.minimum.xyz == (simd_float3){16, 0, 0}) &&
-	      simd_all(changed.maximum.xyz == (simd_float3){32, 16, 16}), "mesh change invalidates section");
+	      simd_all(changed.maximum.xyz == (simd_float3){32, 16, 16}), "mesh change over unpublished boxes invalidates section");
 	free(section);
-	printf("PASS immutable section revisions: unchanged geometry, single-cell edit and simultaneous mesh edit\n");
+	printf("PASS immutable section revisions: unchanged geometry, single-cell edit, mesh edit bounds and unpublished mesh edits\n");
 	printf("PASS packed face metadata: six section-edge normals, both triangles, exact materials, partial-block "
 	       "front/back normals\n");
 }

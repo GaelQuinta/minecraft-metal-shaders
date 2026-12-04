@@ -139,12 +139,24 @@ static void checkSeparatedEdits(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> s
 		}
 		[data release];
 		double raw=readMean(e,s->raw,0,0);
-		printf("SEPARATED-EDITS state=%d samples=%d hard=%d soft=%d raw=%.8f\n",state,w*h,hard,soft,raw);fflush(stdout);
+		// The compute filter answers a geometry edit itself (gi_filter_temporal): instead of the trace's disocclusion
+		// radius and soft reactivity, receivers that see the changed cells keep a history of at most GI_EDIT_HISTORY (6).
+		bool filtered=p.settings.z>1.5;
+		double age=0;
+		if(filtered) {
+			float *history=pixels(e,s->filter.color[s->filter.read]);
+			for(int y=0;y<h;y++) for(int x=0;x<w;x++) age+=history[4*((x+(s->w-w)/2)+(y+(s->h-h)/2)*s->w)+3];
+			age/=w*h;
+			free(history);
+		}
+		printf("SEPARATED-EDITS state=%d samples=%d hard=%d soft=%d raw=%.8f%s",state,w*h,hard,soft,raw,filtered ? "" : "\n");
+		if(filtered) printf(" history=%.1f\n",age);
+		fflush(stdout);
 		if(state>=1 && state<=4) check(!hard && !soft,"unrelated publications preserve central history and weight");
 		if(state>=5 && state<=8) check(hard==w*h,"genuine shadow or source edit rejects old radiance");
-		if(state==9) check(hard>0 && soft==w*h,"near changed surface rejects stale history");
-		if(state==10) check(!hard && soft==w*h,"previously changed surface retains its own soft reactivity");
-		if(state==11) check(!hard && !soft,"soft reactivity expires after 24 frames");
+		if(state==9) check(filtered ? !hard && !soft && age<=6.5 : hard>0 && soft==w*h,"near changed surface rejects stale history");
+		if(state==10) check(filtered ? !hard && !soft && age<=6.5 : !hard && soft==w*h,"previously changed surface retains its own soft reactivity");
+		if(state==11) check(!hard && !soft && (!filtered || age>12),"soft reactivity expires after 24 frames");
 		check((state==5 || state==7) ? raw<1e-8 : raw>.0001,"actual light tracks shutter/source only");
 	}
 }
