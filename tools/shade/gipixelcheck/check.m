@@ -1,6 +1,23 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 #include "fixture.h"
 
+// GI_TRY=<mask> runs every resolve with the estimators compared in play, added together:
+// 1 remembers visible lights, 2 skips rays that cannot return light, 8 reuses bounced
+// light, 32 tries the filter changes, 64 uses the cheaper traversal.
+static uint32_t giTrialsWithheld; // a check that compares a switch with its absence sets it itself
+static uint32_t giTrials(void) {
+	static int trials = -1;
+	if (trials < 0) trials = getenv("GI_TRY") ? atoi(getenv("GI_TRY")) & 255 : 0;
+	return (uint32_t)trials << 24;
+}
+static int resolveWithTrials(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
+                             const GiPixelParams *p) {
+	GiPixelParams copy = *p;
+	copy.control.x |= giTrials() & ~giTrialsWithheld;
+	return mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
+}
+#define mc_gipixel_resolve resolveWithTrials
+
 static void fill(Enc *e, id<MTLTexture> t, const void *values, int bytes) {
 	int pitch = (int)((t.width * bytes + 255) & ~255);
 	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
@@ -443,6 +460,10 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "relay.h"
 #include "mirrorpoint.h"
 #include "reuse.h"
+#include "flash.h"
+#include "flicker.h"
+#include "porch.h"
+#include "specks.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
 static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
@@ -669,6 +690,26 @@ int main(int argc, char **argv) {
 		finish(&enc);
 		if (getenv("GI_ACTOR_COVERAGE_ONLY")) {
 			checkActorCoverage(s,g,&enc,scene,depth,p,z);
+			return 0;
+		}
+		if (getenv("GI_MEMORY_MEAN_ONLY")) {
+			lightMemoryMean(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_SPECKS")) {
+			speckComparison(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FLICKER_PORCH")) {
+			porchComparison(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FLICKER_ONLY")) {
+			flickerValidation(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FLASH_ONLY")) {
+			flashStatistics(s, g, &enc, scene, depth, p, cells, &gp, z);
 			return 0;
 		}
 		if (getenv("GI_STEADY_LIGHT_ONLY")) {

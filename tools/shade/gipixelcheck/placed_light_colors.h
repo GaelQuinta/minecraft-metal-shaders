@@ -245,7 +245,7 @@ static void checkColoredLightOrder(GiPixel *s, GiState *g, Enc *enc, id<MTLTextu
 		}
 		free(raw);
 	}
-	double maxDiscrepancy = 0;
+	double maxDiscrepancy = 0, deficit = 0;
 	for (int y = h/4; y < 3*h/4; y++) for (int x = 7*w/16; x < 9*w/16; x++) {
 		int rx = (x+.5f)*p.screen.x/w, ry = (y+.5f)*p.screen.y/h;
 		simd_float4 q = simd_mul(p.invViewProj, (simd_float4){(rx+.5f)*2/p.screen.x-1, (ry+.5f)*2/p.screen.y-1, z, 1});
@@ -256,9 +256,12 @@ static void checkColoredLightOrder(GiPixel *s, GiState *g, Enc *enc, id<MTLTextu
 		double redWeight = a.z / pow(simd_length(a), 3), blueWeight = b.z / pow(simd_length(b), 3);
 		double expected = 32 * blueWeight / (redWeight + blueWeight);
 		maxDiscrepancy = fmax(maxDiscrepancy, fabs(blue[x+y*w] - expected));
+		deficit += blue[x+y*w] - expected;
 	}
 	printf("PLACED_COLOR_STRATA worst_path_count_error=%.5f\n", maxDiscrepancy);
-	check(maxDiscrepancy < 1.01, "an unobscured emitter gets its weighted share within one path in every 32");
+	// A memory of which emitter arrived gives the unobscured one more than its share instead.
+	if (giTrials() & GI_TRY_LIGHT_MEMORY) check(deficit > 0, "a remembered unobscured emitter gets more than its weighted share");
+	else check(maxDiscrepancy < 1.01, "an unobscured emitter gets its weighted share within one path in every 32");
 	free(blue);
 }
 

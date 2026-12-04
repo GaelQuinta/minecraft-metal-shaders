@@ -6,7 +6,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               constant GiAbsorbers &absorbers,
                               intersection_function_table<triangle_data, instancing> alpha,
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
-                              device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0) {
+                              device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
+                              uint3 primaryHeld = uint3(0)) {
 	GiIntersector trace;
 	trace.assume_geometry_type(geometry_type::triangle);
 	GiIntersector shadow;
@@ -86,7 +87,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			}
 			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
 				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
-				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u) *
+				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			}
 			if (terminalHit) {

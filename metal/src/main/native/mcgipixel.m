@@ -88,6 +88,10 @@ typedef struct {
 	id<MTLTexture> raw, diffuse, normal, specular, roughness, motion, depth, mask, reactive, exposure, output;
 	id<MTLTexture> entityHistory[2];
 	int historyRead, entityHistoryReady;
+	// GI_TRY_LIGHT_MEMORY: per-texel remembered emitters, read and written on the entity history's turn.
+	id<MTLTexture> lightMemory[2];
+	struct GiFlicker *flicker; // mcgiflicker.h, only while the meter is on
+	int lightMemoryReady;
 	id<MTLTexture> mirrorIrradiance[2], mirrorKeys[2];
 	uint64_t mirrorSerial;
 	uint32_t mirrorW, mirrorH, mirrorRead, mirrorEpoch, mirrorDivisor;
@@ -187,6 +191,8 @@ static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, i
 	return t;
 }
 #include "mcgifilter.h"
+typedef struct GiFlicker GiFlicker;
+#include "mcgiflicker.h"
 // Layout shared with the mirror shader. The first pass writes the sparse bank
 // and the second reconstructs incident diffuse irradiance for the other pixels.
 typedef struct {
@@ -255,8 +261,11 @@ static void giPixelReleaseImages(GiPixel *s) {
 	for (int i = 0; i < 2; i++) {
 		[s->entityHistory[i] release];
 		s->entityHistory[i] = nil;
+		[s->lightMemory[i] release];
+		s->lightMemory[i] = nil;
 	}
 	s->entityHistoryReady = 0;
+	s->lightMemoryReady = 0;
 	[s->reactive release];
 	s->reactive = nil;
 	[s->exposure release];
@@ -423,6 +432,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->farTrace release];
 	[s->actorCutout release];
 	[s->emptyActors release];
+	giFlickerFree(s);
 	[s->solarSamples release];
 	[s->lightVertices release];
 	giReuseRelease(&s->reuse);
@@ -886,6 +896,15 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> moving = p->moving.w > 0 ? mc_dl_frame_buffer() : nil;
 	if (!moving) traceParams.moving.w = 0;
 	traceParams.movers.z = s->entityHistoryReady && !s->reset && !p->control.w;
+	// The memory costs 32 bytes per traced texel, so it exists only once the switch has been used.
+	bool remember = (p->control.x & GI_TRY_LIGHT_MEMORY) != 0;
+	traceParams.control.x &= ~(GI_TRY_LIGHT_MEMORY | GI_LIGHT_MEMORY_READY);
+	for (int i = 0; i < 2; i++)
+		if (remember && !s->lightMemory[i])
+			s->lightMemory[i] = giPixelTexture(s, MTLPixelFormatRGBA32Uint, s->w, s->h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+			                                   @"GI remembered visible emitters");
+	remember = remember && s->lightMemory[0] && s->lightMemory[1];
+	if (remember) traceParams.control.x |= GI_TRY_LIGHT_MEMORY | (s->lightMemoryReady && !s->reset && !p->control.w ? GI_LIGHT_MEMORY_READY : 0);
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
 	bool previouslyReused = s->reuse.ready, newEpoch;
@@ -1089,6 +1108,9 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLTexture> tex[] = {s->material,  s->rasterDepth, depth,    s->raw,  s->diffuse,  s->normal,  s->separatedHand ? s->filter.scratch : s->output,
 	                        nil, s->motion,      s->depth, s->mask, s->exposure, s->reactive, s->entityHistory[s->historyRead], s->entityHistory[s->historyRead ^ 1]};
 	[c setTextures:tex withRange:NSMakeRange(0, 15)];
+	// Unused slots still need a texture of the declared type.
+	[c setTexture:remember ? s->lightMemory[s->historyRead] : s->entityHistory[s->historyRead] atIndex:15];
+	[c setTexture:remember ? s->lightMemory[s->historyRead ^ 1] : s->entityHistory[s->historyRead ^ 1] atIndex:16];
 	if (diffuse->flags & GI_RAY_PREPARED_RECEIVER) {
 		[c setComputePipelineState:s->prepareReceiver];
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -1161,6 +1183,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (reuse) giReuseMerge(&s->reuse, cb, p->control.z);
     s->historyRead ^= 1;
 	s->entityHistoryReady = p->movers.w != 0;
+	s->lightMemoryReady = remember;
 	return YES;
 }
 
@@ -1404,6 +1427,7 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 			return 0;
 		giPixelFarTrace(s, enc, cb, p, g, depth);
 		id<MTLTexture> result = giPixelDenoise(s, cb, p, g);
+		giFlickerMeasure(s, cb, result, s->lastReset);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		currentWaterLight = wet ? s->waterLight : nil;
 		if (p->settings.y == 0) giPublishTaaGuides(s, depth, g->cells, g->modelRects, p->grid);

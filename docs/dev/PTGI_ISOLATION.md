@@ -67,6 +67,8 @@ The remaining edits to existing files are additions. Each call from a shared fil
 ## Mixins and the key binding
 
 The GI mixins are in their own package (`mcopt.metal.mixin.ptgi`) and their own config (`mcopt-metal-shade-ptgi.mixins.json`). `PtgiMixinPlugin` applies them only when `ShadeExperimental.PTGI` is true. This covers the K key binding, the block, section and sky-light change callbacks, the offscreen-entity redirect, the sprite pixel accessor, and the two hooks (leaving a world, the end of the opaque world) that previously sat in existing shade mixins.
+For an unattended comparison, `mcopt.shade.ptgi.try.alternate=<seconds>` flips the light memory at that interval without saving it, so one held view under `mcopt.shade.ptgi.flickerMeter` logs both states.
+
 
 ## Checking it
 

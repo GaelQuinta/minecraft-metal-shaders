@@ -20,3 +20,4 @@ ptgi_compose.metal
 ptgi_far.metal
 ptgi_reflections.metal
 ptgi_denoise.metal
+ptgi_flicker.metal

@@ -24,6 +24,16 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     GI_RAIL_SEAMS=1 GI_RAILS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 denoise 4
     GI_ALTERNATE_MODEL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 2
     GI_STEADY_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 2
+    # Remembered emitters (GI_TRY_LIGHT_MEMORY) return the same light as ordinary sampling:
+    # over a long run, in the first frames after a reset, and while slots still change hands.
+    GI_MEMORY_MEAN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+    GI_MEMORY_MEAN_ONLY=1 GI_MEAN_RESTARTS=1 GI_MEAN_PATHS=1 GI_MEAN_FRAMES=32 GI_MEAN_BATCHES=96 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+    GI_MEMORY_MEAN_ONLY=1 GI_MEAN_RESTARTS=1 GI_MEAN_PATHS=8 GI_MEAN_FRAMES=32 GI_MEAN_BATCHES=96 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 raw 2
+    # The GI flicker meter equals flashWindow and a CPU replica, reads zero when static, changes nothing.
+    GI_FLICKER_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
+    # No test switch adds bright specks to a held view: the porch, the flash scenes and random scenes
+    # at the game's trace grid, each switch against none over the same seeds.
+    GI_SPECKS=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     GI_TEXTURE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 160 compute 2
     GI_FRAME_EDGE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 160 compute 2
     GI_CUT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 1
