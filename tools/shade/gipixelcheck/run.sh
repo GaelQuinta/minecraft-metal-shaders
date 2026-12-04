@@ -48,6 +48,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # A redstone clock hidden behind a lit wall republishes the scene every few frames without changing its light: the
     # wall keeps its history and stillness, while a visible edit still restarts it.
     GI_HIDDEN_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # A window filled with joined fences passes the sky and sun its gaps allow, lone posts more, a solid wall none.
+    GI_FENCE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do

@@ -580,7 +580,8 @@ final class MetalPipeline implements BackendRenderPipeline {
 			if (mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadeEntity.writesGiGuides(fsrc)) {
 				var primary = this.info.colorTargetStates().getFirst();
 				var depthState = this.info.depthStencilState();
-				writeGuides = depth && depthState != null && depthState.writeDepth() && primary != null && primary.blendFunction().isEmpty();
+				writeGuides = depth && depthState != null && primary != null
+					&& (depthState.writeDepth() && primary.blendFunction().isEmpty() || mcopt.metal.shade.ShadeEntity.blendsGiGuides(fsrc));
 			}
 			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled, MetalHooks.pixelFormats(colorFormats), writeGuides), err, 4096);
 			if (pso == 0) throw new IllegalStateException(this.name + " variant " + key + ": " + MemoryUtil.memUTF8(err));
