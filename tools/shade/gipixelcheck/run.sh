@@ -12,6 +12,9 @@ build() {
 build check
 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" "${GI_WIDTH:-320}" "${GI_FILTER:-denoise}" "${GI_DIVISOR:-2}"
 if [ -z "${GI_TIMING_ONLY:-}" ]; then
+    # Background preparation hands over the pipelines that the first traced frame uses,
+    # and a non-finite path sample stores no light.
+    GI_PREPARE_ONLY=1 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade"
     for divisor in 4 3 2.5 2 1; do
         GI_RAILS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute "$divisor"
     done

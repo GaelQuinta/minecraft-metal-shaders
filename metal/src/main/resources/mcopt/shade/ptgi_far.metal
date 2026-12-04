@@ -75,7 +75,7 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
     if (previous.w <= 0 || ((any(prev < 0) || any(prev >= 1)) &&
         (guide.foliage || !giStationaryViewportEdge(prev, velocity, rasterJitter, p)))) reactiveWeight = 1;
     if (p.control.w || reactiveWeight==1) velocity = p.screen.zw * 2.0;
-    radiance.write(half4(half3(min(light, 60000.0)), 1), xy);
+    radiance.write(half4(half3(giStoredRadiance(light)), 1), xy);
     diffuse.write(half4(half3(filteringAlbedo), 1), xy);
     normal.write(half4(half3(n), 2), xy);
     motion.write(half4(half2(velocity), 0, 0), xy);

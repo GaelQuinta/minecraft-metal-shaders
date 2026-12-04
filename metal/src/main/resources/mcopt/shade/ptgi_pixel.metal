@@ -440,8 +440,8 @@ kernel void gi_pixel_trace(
 		currentEntity.write(uint4(signature), xy);
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
-	radiance.write(half4(half3(min(light, 60000.0)), valid ? 1 : 0), xy);
-	if (separateHand) handDirect.write(half4(half3(min(hand, 60000.)), 1), xy);
+	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 : 0), xy);
+	if (separateHand) handDirect.write(half4(half3(giStoredRadiance(hand)), 1), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
 	bool partialReceiver = p.settings.z > 1.5 && valid && !guide.entity && !guide.plant &&
 	                     abs(dot(position,n)) < .25 * length(position) && cells[giIndex(uint3(solid),side)].albedo.w != 1.;
