@@ -109,11 +109,19 @@ typedef struct GiState {
 _Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
 _Static_assert(sizeof(GiCell) == 144, "GI cell ABI");
 _Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
+// Estimators under comparison in play. Each has the same expectation as the one it
+// replaces, so switching one needs neither a history reset nor another ray pipeline.
+#define GI_TRY_LIGHT_MEMORY (1u << 24) // first-surface light choice remembers which lights were visible
+#define GI_LIGHT_MEMORY_READY (1u << 26) // set here, never by the caller: last frame wrote the memory this one reads
+#define GI_TRY_BOUNCE_REUSE (1u << 27)  // bounced light reuses what earlier paths found
+#define GI_BOUNCE_REUSE_READY (1u << 28) // set here, never by the caller: last frame wrote the state this one reads
+#define GI_TRY_FILTER (1u << 29)        // compute filter changes for revealed areas, thin geometry and moving lights
+// Bit 30 was the fast trace (GI_TRY_FAST_TRACE), now always on: one shared absorption march.
 // Raster and ray stages exchange camera-relative matrices. Only completed scenes are visible.
 typedef struct {
 	simd_float4x4 invViewProj, prevViewProj, view, projection;
 	simd_float4 grid, lightDir, sun, sky; // lightDir.w selects mirrors; sun.w selects guided primary/secondary paths
-	simd_uint4 control;   // spp, bounces, frame index, reset
+	simd_uint4 control;   // spp, bounces, frame index, reset; the top byte of x holds GI_TRY_* bits
 	simd_float4 screen;   // live width/height, GI width/height (filled by native resolve)
 	simd_float4 settings; // strength, debug, denoise requested, lights (0 off / 1 legacy points / 2 surfaces + MIS)
 	simd_uint4 movers; // count, upstream motion available, previous guide available, entity receivers enabled

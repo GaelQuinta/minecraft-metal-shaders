@@ -250,7 +250,9 @@ kernel void gi_pixel_trace(
     texture2d<float, access::read_write> guideDepth [[texture(9)]], texture2d<half, access::write> mask [[texture(10)]],
     texture2d<half, access::write> exposure [[texture(11)]], texture2d<half, access::write> reactive [[texture(12)]],
     texture2d<uint, access::read> previousEntity [[texture(13)]],
-    texture2d<uint, access::write> currentEntity [[texture(14)]], uint2 xy [[thread_position_in_grid]]) {
+    texture2d<uint, access::write> currentEntity [[texture(14)]],
+    texture2d<uint, access::read> lightMemoryBefore [[texture(15)]], texture2d<uint, access::write> lightMemoryAfter [[texture(16)]],
+    uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
@@ -339,6 +341,7 @@ kernel void gi_pixel_trace(
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
+	uint4 rememberedLights = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -365,6 +368,20 @@ kernel void gi_pixel_trace(
 		}
 		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
+		// A two-sided sheet alternates its receiving side, and light paths share emitter densities.
+		bool remember = (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
+		                !(GI_HAS_LIGHT_PATHS && ((p.control.x >> 16u) & 15u));
+		GiLightMemory memory = giNoLightMemory(remember);
+		if (remember && (p.control.x & GI_LIGHT_MEMORY_READY) && usablePrevious) {
+			int2 last = int2(p.screen.zw) - 1;
+			int2 from = min(int2(saturate(prev) * p.screen.zw), last);
+			memory = giRecallLights(lightMemoryBefore.read(uint2(from)), sampler);
+			uint pick = giHash(rng ^ 0x3b9f1d27u);
+			int2 near = clamp(from + int2(pick % 7u, (pick / 7u) % 7u) - 3, int2(0), last);
+			giBorrowLight(memory, giRecallLights(lightMemoryBefore.read(uint2(near)), sampler), pick >> 8u);
+			// A changed emitter may be one that the ordinary sample had written off.
+			if (changes.emitterMinimum.w > 0) memory.others = 1;
+		}
 		for (uint i = 0; i < samples; i++) {
 			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
 			if (guide.plant) {
@@ -411,7 +428,7 @@ kernel void gi_pixel_trace(
 			if (p.settings.w > .5 || sampler.moving)
 				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
 				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
-				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea);
+				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
 			float pdf, weight;
 			float3 direction =
 				giGuidedDirection(origin, n, giScreenSample(xy, sampleKey, sequence), aperture, pdf, weight);
@@ -419,13 +436,14 @@ kernel void gi_pixel_trace(
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea);
+					                                  rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held);
 				} else {
 					light += weight * giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
-					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea);
+					                                  rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held);
 				}
 			}
 		}
+		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		light *= filteringAlbedo / float(samples);
 		if (separateHand) hand *= filteringAlbedo / float(samples);
 		n = rasterNormal;
@@ -441,6 +459,7 @@ kernel void gi_pixel_trace(
 	}
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 : 0), xy);
+	if (p.control.x & GI_TRY_LIGHT_MEMORY) lightMemoryAfter.write(rememberedLights, xy);
 	if (separateHand) handDirect.write(half4(half3(giStoredRadiance(hand)), 1), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.
 	bool partialReceiver = p.settings.z > 1.5 && valid && !guide.entity && !guide.plant &&

@@ -2,6 +2,7 @@
 package mcopt.metal.mixin.ptgi;
 
 import java.util.Arrays;
+import mcopt.metal.shade.GiTestKey;
 import mcopt.metal.shade.PathGiKey;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Options;
@@ -20,8 +21,10 @@ public abstract class PathGiKeyOptionsMixin {
 	// Include the binding before vanilla reads any saved keyboard or mouse assignment.
 	@Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;load()V"))
 	private void mcopt$registerPathGiKey(CallbackInfo ci) {
+		KeyMapping[] tests = GiTestKey.all();
 		int index = keyMappings.length;
-		keyMappings = Arrays.copyOf(keyMappings, index + 1);
+		keyMappings = Arrays.copyOf(keyMappings, index + 1 + tests.length);
 		keyMappings[index] = new PathGiKey();
+		System.arraycopy(tests, 0, keyMappings, index + 1, tests.length);
 	}
 }

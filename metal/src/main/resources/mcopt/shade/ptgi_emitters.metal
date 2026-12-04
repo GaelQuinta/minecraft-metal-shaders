@@ -116,9 +116,136 @@ static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGr
 	if ((uint(light.power.w) & 65536u) == 0) return light.power.rgb;
 	return giAuthoredPower(cells[uint(light.distribution.z)],position-floor(light.position.xyz),normal,sampler);
 }
+// Each traced texel remembers three stationary emitters and how often their shadow rays
+// arrived. At the first surface they are nominated apart from the ordinary emitter sample,
+// which excludes them. Every candidate then competes for the one visibility ray in
+// proportion to its contribution times its remembered visibility, so a bright emitter
+// behind a wall stops taking the ray from a dim one in view. The weights come from earlier
+// frames and stay positive, which leaves the expected light unchanged.
+//
+// Without the memory the ordinary sample is stratified over epochs of 32 paths: each
+// stratum is drawn once, so what is yet to be drawn depends on what was. The slots are
+// filled and emptied by those draws. An emitter admitted when its stratum came up would
+// then be counted there and again in its slot, about one percent too bright in a room of
+// five lamps. Where the memory steers the sample, every choice is therefore drawn
+// independently of the past.
+//
+// Stratification is worth more than the memory wherever most of the light arrives: each
+// lamp gets its exact share every 32 paths, which the filter turns into a still image, and
+// independent draws flicker along every shadow edge instead. So the memory only steers a
+// texel while less than a quarter of its unshadowed light is arriving. That is decided when
+// an epoch begins, from what earlier epochs learned, and holds until it ends. Otherwise
+// the sample is the ordinary one, path for path, and the memory only watches it.
+struct GiLightMemory {
+	uint light[4]; // emitter index or ~0u; the fourth is this frame's guest from a neighbour
+	float seen[4]; // running share of that emitter's shadow rays that arrived
+	float rank[4]; // contribution worth holding apart, measured at this receiver
+	uint fresh[4]; // counts down from 7 with each shadow ray lost since one arrived; 0 is believed hidden
+	float others;  // the arrived share for all emitters outside the slots
+	float lit;     // the share of this texel's unshadowed light that arrives
+	uint turn;     // 1 + parity of the epoch for which engaged was decided; 0 with no history
+	bool engaged;  // the memory steers this epoch's samples
+	uint young;    // samples since this texel had no history, up to 7: fewer are too few to decide on
+	uint3 held;    // 1 + index of each emitter nominated at this vertex; BSDF hits use the same split
+	bool recall;
+};
+// A hidden emitter keeps a small share so that it is found again without a scene edit.
+// The ordinary sample keeps an eighth of the rays while anything is remembered: lights
+// outside the slots can then lose at most that factor against plain sampling.
+constant float GI_MEMORY_RATE = .25, GI_MEMORY_FLOOR = 1./4096., GI_MEMORY_OTHERS_FLOOR = 1./1024., GI_MEMORY_ORDINARY = 1./7.;
+// A lamp whose rays arrive in some frames and not in others sits on a shadow edge. Its share
+// is then a real fraction, learned slowly so that it holds still. One ray per sample is best
+// spent in proportion to light times the square root of that fraction: in proportion to the
+// fraction itself, a lamp seen one frame in ten would be scaled up tenfold when it arrives.
+constant float GI_MEMORY_STEADY = 1./16., GI_MEMORY_ENGAGE = .25;
+constant float GI_MEMORY_OWNED = 3e38;
+// The memory is often wrong at a shadow edge, where projection jitter shows a lamp in some
+// frames only. A lamp believed hidden and then picked is scaled by the inverse of its share,
+// so no share may fall below this fraction of what ordinary sampling gives it: the memory
+// then moves at most three quarters of the rays, and no sample exceeds four ordinary ones.
+constant float GI_MEMORY_TRUST = 3;
+static GiLightMemory giNoLightMemory(bool recall) {
+	return {{~0u, ~0u, ~0u, ~0u}, {0, 0, 0, 0}, {-1, -1, -1, -1}, {0, 0, 0, 0}, 1, 1, 0, false, 0, uint3(0), recall};
+}
+static uint giLightAtCell(uint cell, thread const GiLightSampler &sampler) {
+	uint lo = 0, hi = sampler.counts.x;
+	while (lo < hi) {
+		uint mid = (lo + hi) / 2;
+		if (uint(sampler.lights[mid].distribution.z) < cell) lo = mid + 1; else hi = mid;
+	}
+	return lo < sampler.counts.x && uint(sampler.lights[lo].distribution.z) == cell ? lo : ~0u;
+}
+// A slot names its emitter by cell, which survives a rebuilt emitter list, with eight
+// logarithmic bits of visibility. The fourth word holds the others' share in six bits,
+// each slot's three-bit count of freshness, the lit share in six, and the epoch's decision.
+static float giMemoryShare(uint code, uint top, float floor) { return exp2((float(code) - float(top)) * (log2(floor) / -float(top - 1u))); }
+static uint giMemoryCode(float share, uint top, float floor) {
+	return uint(clamp(float(top) + .5 + log2(max(share, floor)) * (-float(top - 1u) / log2(floor)), 1., float(top)));
+}
+// The share of a candidate's rays that the memory expects to arrive, as its weight uses it.
+static float giMemoryWeight(float seen, uint fresh) { return fresh ? sqrt(seen) : seen; }
+static GiLightMemory giRecallLights(uint4 stored, thread const GiLightSampler &sampler) {
+	GiLightMemory m = giNoLightMemory(true);
+	for (uint k = 0; k < 3; k++) {
+		uint cell = stored[k] & 0xffffffu;
+		if (!cell) continue;
+		m.light[k] = giLightAtCell(cell - 1, sampler);
+		m.seen[k] = giMemoryShare(stored[k] >> 24, 255u, GI_MEMORY_FLOOR);
+		m.fresh[k] = (stored.a >> (6u + 3u * k)) & 7u;
+	}
+	if (stored.a & 63u) {
+		m.others = giMemoryShare(stored.a & 63u, 63u, GI_MEMORY_OTHERS_FLOOR);
+		m.lit = giMemoryShare(max((stored.a >> 15u) & 63u, 1u), 63u, GI_MEMORY_OTHERS_FLOOR);
+		m.turn = (stored.a >> 21u) & 3u;
+		m.engaged = (stored.a >> 23u) & 1u;
+		m.young = (stored.a >> 24u) & 7u;
+	}
+	return m;
+}
+static uint4 giStoreLights(GiLightMemory m, thread const GiLightSampler &sampler) {
+	uint4 stored = 0;
+	stored.a = giMemoryCode(m.others, 63u, GI_MEMORY_OTHERS_FLOOR) | (giMemoryCode(m.lit, 63u, GI_MEMORY_OTHERS_FLOOR) << 15u) |
+	           (m.turn << 21u) | (uint(m.engaged) << 23u) | (min(m.young, 7u) << 24u);
+	for (uint k = 0; k < 3; k++)
+		if (m.light[k] != ~0u) {
+			stored[k] = (uint(sampler.lights[m.light[k]].distribution.z) + 1) | (giMemoryCode(m.seen[k], 255u, GI_MEMORY_FLOOR) << 24);
+			stored.a |= min(m.fresh[k], 7u) << (6u + 3u * k);
+		}
+	return stored;
+}
+// One nearby texel a frame offers an emitter it holds, at half its standing there. A first
+// sighting crosses a surface in a few frames, and the guest stays only if it outranks a slot.
+static void giBorrowLight(thread GiLightMemory &m, GiLightMemory near, uint first) {
+	m.others = max(m.others, .5 * near.others);
+	for (uint i = 0; i < 3; i++) {
+		uint k = (first + i) % 3u, light = near.light[k];
+		if (light == ~0u || light == m.light[0] || light == m.light[1] || light == m.light[2]) continue;
+		m.light[3] = light;
+		m.seen[3] = max(.5 * near.seen[k], GI_MEMORY_FLOOR);
+		m.fresh[3] = near.fresh[k];
+		return;
+	}
+}
+// The emitter takes the weakest slot it clearly outranks. Returns that slot, or 3.
+static uint giAdmitLight(thread GiLightMemory &m, uint light, float seen, float rank, uint fresh) {
+	uint slot = 0;
+	for (uint k=1; k<3; k++)
+		if (m.light[slot] != ~0u && (m.light[k] == ~0u || m.rank[k] < m.rank[slot])) slot = k;
+	if (m.light[slot] != ~0u && rank <= 1.5*m.rank[slot]) return 3;
+	m.light[slot] = light;
+	m.seen[slot] = seen;
+	m.rank[slot] = rank;
+	m.fresh[slot] = fresh;
+	return slot;
+}
+// The discrete probability with which the ordinary sample proposes this emitter.
+static float giOrdinaryChance(float3 p, float3 n, GiLight l, uint index, thread const GiLightSampler &sampler, bool area, uint localArea) {
+	float base = sampler.counts.y ? giEmitterProbability(p,n,l,sampler) : area ? l.areaDistribution.y : l.distribution.y;
+	return giAreaSelection(base,index,localArea);
+}
 // A binary search by cell index avoids a per-hit loop over all emitters.
 static float3 giHitEmission(uint cell, float3 origin, float3 receiverNormal, float3 direction, float distance, float3 normal, float bsdfPdf,
-                            thread const GiLightSampler &sampler, GiGrid cells, float previousCameraAreaPdf, uint localArea) {
+                            thread const GiLightSampler &sampler, GiGrid cells, float previousCameraAreaPdf, uint localArea, uint3 held = uint3(0)) {
 	device const GiLight *lights=sampler.lights;
 	uint count=sampler.counts.x;
 	uint lo = 0, hi = count;
@@ -134,7 +261,8 @@ static float3 giHitEmission(uint cell, float3 origin, float3 receiverNormal, flo
 	GiLight l = lights[lo];
 	float3 hit = origin + distance*direction;
 	float base = giEmitterProbability(origin,receiverNormal,l,sampler);
-	float selection = giAreaSelection(base,lo,localArea);
+	// A remembered emitter is nominated outright at the previous vertex.
+	float selection = any(held == lo+1) ? 1. : giAreaSelection(base,lo,localArea);
 	float pdf = giAreaPdf(l,origin,direction,distance,normal,selection);
 	if (pdf <= 0)
 		return 0;
@@ -211,6 +339,8 @@ struct GiDirectSample {
 	float distance, core;
 	uint shadowBit; // deterministic single-source visibility; area and reservoir samples leave this zero
 	uint sourceIndex;
+	float strength; // luminance this emitter sends here unoccluded: the value times its selection probability
+	float chance;   // that selection probability
 };
 // A nominated rectangle contains at most sixteen equal-RGB, cell-centred point
 // lights. Integrate the unobstructed cosine falloff and sample a real member
@@ -261,7 +391,8 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
                                        bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter,
                                        GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false,
                                        bool alternateStratum = false, uint excludedPoint = ~0u,
-                                       GiPointRegion localGroup = {}, float2 sourceChoice = -1, uint excludedSecond = ~0u, uint localArea = 0) {
+                                       GiPointRegion localGroup = {}, float2 sourceChoice = -1, uint excludedSecond = ~0u, uint localArea = 0,
+                                       uint3 held = uint3(0), uint nominated = ~0u) {
 	uint count=sampler.counts.x;
 	if (!count || (localGroup.upperCount >> 24) == count) return {};
 	device const GiLight *lights=sampler.lights;
@@ -274,7 +405,11 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	float selection;
 	bool nearby = localArea && u < GI_NEAR_AREA_FRACTION;
 	if (localArea && !nearby) u = (u-GI_NEAR_AREA_FRACTION)/(1-GI_NEAR_AREA_FRACTION);
-	if (nearby) {
+	if (nominated != ~0u) {
+		sourceIndex = nominated;
+		l = lights[sourceIndex];
+		selection = 1;
+	} else if (nearby) {
 		sourceIndex = localArea-1;
 		l = lights[sourceIndex];
 		selection = giEmitterProbability(p,n,l,sampler);
@@ -308,7 +443,10 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		l=lights[lo];
 		selection=area?l.areaDistribution.y:l.distribution.y;
 	}
-	selection = giAreaSelection(selection,sourceIndex,localArea);
+	if (nominated == ~0u) {
+		if (any(held == sourceIndex+1)) return {};
+		selection = giAreaSelection(selection,sourceIndex,localArea);
+	}
 	float3 pos = l.position.xyz, normal = 0;
 	uint visible = 0, selectedFace=0;
 	float faceArea = 1, pointDensity = 1;
@@ -367,7 +505,8 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		float lightAreaPdf=l.areaDistribution.y*cosine/(4*GI_PI*d2);
 		scale*=giMis(selection*cameraAreaPdf,lightAreaPdf);
 	}
-	return {response*emitted*scale,direction,dist,0,count==1 && !surface ? 0x8000u : 0u, sourceIndex};
+	float3 value = response*emitted*scale;
+	return {value,direction,dist,0,count==1 && !surface ? 0x8000u : 0u, sourceIndex, dot(value,float3(.2126,.7152,.0722))*selection, selection};
 }
 // The receiver table nominates a point or a coplanar group. Its contribution
 // is a separate integral, excluded from ordinary emitter sampling at this vertex.
@@ -407,21 +546,52 @@ struct GiShadowEdit {
 	constant GiChanges *bounds;
 	bool crosses;
 };
+static bool giCrossesEdit(float3 origin, float3 direction, float distance, constant GiChanges &bounds) {
+	float2 interval = float2(.001,distance);
+	for (uint axis=0; axis<3; axis++) {
+		float d = direction[axis];
+		interval = giClipSlab(interval,origin[axis],abs(d)<1e-8 ? 0 : 1./d,bounds.minimum[axis],bounds.maximum[axis]);
+	}
+	return interval.y > interval.x;
+}
+// After the visibility ray: a remembered emitter updates its own share and the ordinary
+// sample the share of everything else. An emitter that arrived may take a slot. So may
+// a hidden one that takes half the ordinary proposals or more: holding it apart is what
+// lets the remaining emitters be proposed at all. While the memory only watches, the
+// ordinary sample may have drawn an emitter that a slot holds.
+static void giLearnLight(thread GiLightMemory &m, bool engaged, uint picked, GiDirectSample traced, float3 arrived, float expected) {
+	float visible = saturate(max(arrived.r,max(arrived.g,arrived.b)));
+	uint slot = 3;
+	if (engaged) {
+		m.lit = mix(m.lit,expected,.5);
+		if (picked >= 3) slot = picked-3;
+	} else if (picked == 1) {
+		// An ordinary sample arrives as often as the unshadowed light does.
+		m.lit = mix(m.lit,visible,.125);
+		for (uint i=0; i<3; i++)
+			if (m.light[i] == traced.sourceIndex) slot = i;
+	}
+	if (slot < 3) {
+		uint k = slot;
+		// Quick while the lamp is believed hidden or has just been found, steady once it comes and goes.
+		bool known = m.fresh[k] > 0;
+		m.fresh[k] = visible > 0 ? 7u : max(m.fresh[k],1u)-1u;
+		m.seen[k] = max(mix(m.seen[k],visible,known && m.fresh[k] ? GI_MEMORY_STEADY : GI_MEMORY_RATE),GI_MEMORY_FLOOR);
+		return;
+	}
+	if (picked != 1) return;
+	m.others = max(mix(m.others,visible,GI_MEMORY_RATE),GI_MEMORY_OTHERS_FLOOR);
+	float gain = traced.strength*max(visible,traced.chance >= .5 ? 1. : 0.);
+	if (gain <= 0 || any(uint3(m.light[0],m.light[1],m.light[2]) == traced.sourceIndex)) return;
+	giAdmitLight(m,traced.sourceIndex,visible > 0 ? .5+.5*visible : .125,gain,visible > 0 ? 7u : 0u);
+}
 static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                                  intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,
                                  thread GiShadowEdit *edit = nullptr) {
 	// The segment matters on either side of a change: a newly closed
 	// shutter shadows it, while removing that shutter reveals the light.
-	if (edit && !edit->crosses) {
-		float2 interval = float2(.001,distance);
-		for (uint axis=0; axis<3; axis++) {
-			float d = direction[axis];
-			interval = giClipSlab(interval,origin[axis],abs(d)<1e-8 ? 0 : 1./d,
-			                      edit->bounds->minimum[axis],edit->bounds->maximum[axis]);
-		}
-		edit->crosses = interval.y > interval.x;
-	}
+	if (edit && !edit->crosses) edit->crosses = giCrossesEdit(origin,direction,distance,*edit->bounds);
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
 	shadow.accept_any_intersection(!GI_HAS_ACTORS || actors.info.y == 0 || (core == 0 && marker == 0));
@@ -491,10 +661,16 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
                              thread const GiLightSampler &sampler, constant GiPixelParams &p, GiPortalGuide guide, thread uint &rng,
                              constant GiAbsorbers &absorbers, intersection_function_table<triangle_data, instancing> alpha,
                              thread float *reactivity = nullptr, thread uint *actorShadow = nullptr, GiScatter scatter = {}, GiSamplePixel sample = {}, float cameraAreaPdf = 0,
-                             thread GiShadowEdit *edit = nullptr, thread float *powerChange = nullptr, bool pairIndirect = false, thread float3 *directHand = nullptr, uint localArea = 0) {
+                             thread GiShadowEdit *edit = nullptr, thread float *powerChange = nullptr, bool pairIndirect = false, thread float3 *directHand = nullptr, uint localArea = 0,
+                             thread GiLightMemory *memory = nullptr) {
 	const float3 luminance = float3(.2126, .7152, .0722);
 	float3 adjacentLight = 0;
 	GiDirectSample chosen = {};
+	// Which static candidate holds the visibility ray: 1 the ordinary sample, 2 the local point, 3+ a remembered emitter.
+	uint picked = 1;
+	bool recall = false, engaged = false;
+	float expected = 1;
+	if (memory) memory->held = 0;
 	if (p.settings.w > .5) {
 		bool area = p.settings.w > 1.5;
 		GiDirectSample point = {};
@@ -530,18 +706,75 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			suffixChoice.x = giRandom(rng);
 			suffixChoice.y = giRandom(rng);
 		}
-		chosen = giStaticProposal(origin, normal, sampler, area, guide, rng, cells, scatter, sample, cameraAreaPdf,
-		                          false, false, excluded, group, suffixChoice, excludedSecond, localArea);
+		recall = memory && memory->recall && sample.active && scatter.strength == 0 && cameraAreaPdf == 0 &&
+		         sampler.counts.x > 1 && !(sampler.counts.w & 4096u);
+		if (recall) {
+			uint turn = 1u + ((sample.index >> 5u) & 1u);
+			if (memory->turn != turn) {
+				// A texel without history is steered until it has enough samples to decide on.
+				memory->engaged = !memory->turn || memory->young < 7u || memory->lit < GI_MEMORY_ENGAGE;
+				memory->turn = turn;
+			}
+			memory->young = min(memory->young+1u,7u);
+			engaged = memory->engaged;
+			memory->held = uint3(0);
+			expected = memory->others;
+		}
+		GiDirectSample remembered[4] = {};
+		float3 standing = 0, reach = 0;
+		uint3 held = 0;
+		uint uncovered = 0;
+		// The ordinary sample of this vertex: stratified with its epoch, or independent where the memory steers.
+		GiSamplePixel ordinarySample = sample;
+		if (engaged) {
+			ordinarySample.active = false;
+			for (uint k=0; k<4; k++) {
+				uint index = memory->light[k];
+				memory->rank[k] = -1;
+				if (index == ~0u) continue;
+				GiLight l = sampler.lights[index];
+				// The adjacent, local and nearby-area estimators already own their emitters.
+				bool owned = index == excluded || index == excludedSecond || index+1 == localArea;
+				if (!owned && group.upperCount && l.position.w == 0) {
+					uint3 cell = uint3(l.position.xyz);
+					owned = all(cell >= giPointCorner(group.lower)) && all(cell <= giPointCorner(group.upperCount));
+				}
+				if (owned) { memory->rank[k] = GI_MEMORY_OWNED; continue; }
+				remembered[k] = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,sample,cameraAreaPdf,
+				                                 false,false,~0u,{},-1,~0u,0,uint3(0),index);
+				// With nothing to send here it stays nominated, as this sample stood for it,
+				// and gives its slot to the first emitter that has.
+				if (remembered[k].strength <= 0) { memory->rank[k] = 0; continue; }
+				bool dominant = giOrdinaryChance(origin,normal,l,index,sampler,area,localArea) >= .5;
+				memory->rank[k] = remembered[k].strength*(dominant ? 1. : memory->seen[k]);
+			}
+			if (memory->light[3] != ~0u && memory->rank[3] > 0 && memory->rank[3] != GI_MEMORY_OWNED) {
+				uint slot = giAdmitLight(*memory,memory->light[3],memory->seen[3],memory->rank[3],memory->fresh[3]);
+				if (slot < 3) remembered[slot] = remembered[3];
+			}
+			memory->light[3] = ~0u;
+			for (uint k=0; k<3; k++) {
+				if (memory->light[k] == ~0u || memory->rank[k] == GI_MEMORY_OWNED) continue;
+				held[k] = memory->light[k]+1;
+				reach[k] = remembered[k].strength;
+				standing[k] = reach[k]*giMemoryWeight(memory->seen[k],memory->fresh[k]);
+				// A scene edit on the way can uncover it. Applied after this frame's choice.
+				if (edit && giCrossesEdit(origin,remembered[k].direction,remembered[k].distance,*edit->bounds)) uncovered |= 1u << k;
+			}
+			memory->held = held;
+		}
+		chosen = giStaticProposal(origin, normal, sampler, area, guide, rng, cells, scatter, ordinarySample, cameraAreaPdf,
+		                          false, false, excluded, group, suffixChoice, excludedSecond, localArea, held);
 		if (pairSuffix || (sample.active && sampler.counts.x > 1 && excluded == ~0u && !group.upperCount)) {
 			// Each candidate estimates the full RGB incident light with its own MIS weight.
 			// Resample their average by luminance so the pair needs one visibility ray.
 			GiDirectSample alternate = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,
-			                                           scatter,sample,cameraAreaPdf,false,true,excluded,{},suffixChoice,~0u,localArea);
+			                                           scatter,ordinarySample,cameraAreaPdf,false,true,excluded,{},suffixChoice,~0u,localArea,held);
 			float firstWeight = dot(chosen.value,luminance), secondWeight = dot(alternate.value,luminance);
 			float sum = firstWeight + secondWeight;
 			if (sum > 0) {
 				float decision = giRandom(rng);
-				if (sample.active) {
+				if (ordinarySample.active) {
 					// The antithetic samples can exchange places each frame. Tie the
 					// stratum to the emitter identity so the same source keeps its interval.
 					decision = giPrimaryVisibilityChoice(sample, decision, 0x55a351bbu);
@@ -552,7 +785,37 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 				chosen.value *= .5*sum / (chooseSecond ? secondWeight : firstWeight);
 			}
 		}
-		if (any(point.value > 0)) {
+		if (recall && edit && any(chosen.value > 0) && giCrossesEdit(origin,chosen.direction,chosen.distance,*edit->bounds))
+			uncovered |= 16u;
+		if (any(standing > 0)) {
+			// The candidates cover disjoint emitters, so one of them may carry the whole
+			// estimate at any positive probability.
+			float ordinary = dot(chosen.value,luminance), nominated = dot(point.value,luminance);
+			// Unshadowed light of all candidates, and how much of it the memory expects to arrive.
+			float open = ordinary+nominated+reach.x+reach.y+reach.z;
+			expected = (ordinary*memory->others+nominated+reach.x*memory->seen[0]+reach.y*memory->seen[1]+reach.z*memory->seen[2])/open;
+			float others = sqrt(memory->others);
+			float believed = ordinary*others+nominated+standing.x+standing.y+standing.z;
+			float least = believed/(open*GI_MEMORY_TRUST);
+			standing = max(standing,reach*least);
+			float kept = standing.x+standing.y+standing.z;
+			if (ordinary > 0) ordinary = max(ordinary*max(others,least),kept*GI_MEMORY_ORDINARY);
+			float weights[5] = {ordinary, nominated, standing.x, standing.y, standing.z};
+			float all = weights[0]+weights[1]+kept;
+			// The weights follow earlier choices, so this one must not be stratified with them.
+			float target = giRandom(rng)*all;
+			uint pick = 0;
+			for (uint i=0; i<5; i++) {
+				if (weights[i] <= 0) continue;
+				pick = i;
+				if (target < weights[i]) break;
+				target -= weights[i];
+			}
+			if (pick == 1) chosen = point;
+			else if (pick > 1) chosen = remembered[pick-2];
+			chosen.value *= all/weights[pick];
+			picked = pick+1;
+		} else if (any(point.value > 0)) {
 			// The nominated point or panel is disjoint from its complement. Both estimates
 			// share one luminance-weighted visibility sample.
 			float remaining = dot(chosen.value, luminance);
@@ -561,20 +824,26 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			float choice = 0;
 			if (remaining > 0) {
 				choice = giRandom(rng);
-				if (sample.active) choice = giPrimaryVisibilityChoice(sample, choice, 0x9da02b9du);
+				if (sample.active && !engaged) choice = giPrimaryVisibilityChoice(sample, choice, 0x9da02b9du);
 			}
 			if (pointWeight > 0 && choice * combined < pointWeight) {
 				chosen = point;
 				chosen.value *= combined / pointWeight;
+				picked = 2;
 			} else if (remaining > 0) {
 				chosen.value *= combined / remaining;
 			}
 		}
+		if (uncovered & 16u) memory->others = 1;
+		for (uint k=0; k<3; k++)
+			if (uncovered & (1u << k)) { memory->seen[k] = max(memory->seen[k],.5); memory->fresh[k] = 7u; }
 	}
 	float selected = dot(chosen.value,luminance), total = selected;
 	if (!sampler.moving) {
 		if (selected<=0) return adjacentLight;
-		return adjacentLight + chosen.value*giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
+		float3 arrived = giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
+		if (recall) giLearnLight(*memory,engaged,picked,chosen,arrived,expected);
+		return adjacentLight + chosen.value*arrived;
 	}
 	constant ShadeDynLights &moving = *sampler.moving;
 	float3 relative = origin + p.grid.xyz;
@@ -616,11 +885,13 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 				if (selected<=0 || giRandom(rng)*total < weight) {
 					selected = weight;
 					chosen = {value,direction,distance,min(.75,lamp.shape.x),1u << (index % 15u)};
+					picked = 0;
 				}
 			}
 		}
 	}
 	if (exact || selected<=0) return result;
-	return result + chosen.value * (total/selected) *
-		giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
+	float3 arrived = giLightVisibility(origin,chosen.direction,chosen.distance,chosen.core,scene,*sampler.actors,cells,uint(p.grid.w),absorbers,alpha,selected == total ? chosen.shadowBit : 0u,actorShadow,edit);
+	if (recall) giLearnLight(*memory,engaged,picked,chosen,arrived,expected);
+	return result + chosen.value * (total/selected) * arrived;
 }

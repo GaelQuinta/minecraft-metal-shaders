@@ -42,6 +42,9 @@ public final class ShadePixelGi {
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			RESOLVE_OPAQUE = function("mc_gipixel_resolve_opaque", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
+			FLICKER = function("mc_gipixel_flicker", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			FLICKER_CONFIGURE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_flicker_configure").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT)),
 			FREE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_free").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG));
 	}
 
@@ -105,6 +108,7 @@ public final class ShadePixelGi {
 	static void resetHistory() { history = active = false; }
 
 	static void close() {
+		flickerOn = false; // the meter goes with the native state
 		ShadeEntityGeometry.close();
 		resetHistory();
 		status = "preparing";
@@ -192,6 +196,66 @@ public final class ShadePixelGi {
 		} catch (Throwable e) { ShadePathGi.fail(e); }
 	}
 
+	/**
+	 * Off by default. Measures the frame-to-frame instability of the filtered GI image and of the raw traced radiance on
+	 * the GPU (mcgiflicker.h, ptgi_flicker.metal) and logs one line a second. The image is unchanged; when off, nothing
+	 * is allocated or dispatched.
+	 */
+	static final String FLICKER_KEY = "mcopt.shade.ptgi.flickerMeter";
+	private static boolean flickerOn, flickerStill;
+	private static final Matrix4f meterView = new Matrix4f(), meterProj = new Matrix4f();
+
+	// The world projection carries TAA's sub-pixel jitter in m20 and m21 (ShadeTaa.jitter):
+	// a held camera still changes those every frame.
+	private static boolean unjitteredEqual(ShadeFrame frame, Matrix4f view, Matrix4f proj) {
+		Matrix4f a = frame.proj;
+		return frame.view.equals(view) && a.m00() == proj.m00() && a.m01() == proj.m01() && a.m02() == proj.m02() && a.m03() == proj.m03()
+			&& a.m10() == proj.m10() && a.m11() == proj.m11() && a.m12() == proj.m12() && a.m13() == proj.m13()
+			&& a.m22() == proj.m22() && a.m23() == proj.m23() && a.m30() == proj.m30() && a.m31() == proj.m31()
+			&& a.m32() == proj.m32() && a.m33() == proj.m33();
+	}
+	private static long flickerStart;
+	private static int flickerFrames, flickerResets, flickerGrids;
+
+	private static void flicker(MemoryStack stack, long now, boolean reset, boolean grid, boolean still) throws Throwable {
+		if (flickerStart == 0) {
+			// Start an interval: discard what the meter summed before it.
+			flickerStart = now;
+			flickerFrames = flickerResets = flickerGrids = 0;
+			flickerStill = true;
+			int discarded = (int) Native.FLICKER.invokeExact(state, stack.nmalloc(8, 33 * 8), 33);
+			return;
+		}
+		flickerFrames++;
+		if (reset) flickerResets++;
+		if (grid) flickerGrids++;
+		flickerStill &= still;
+		if (now - flickerStart < 1_000_000_000L) return;
+		long out = stack.nmalloc(8, 33 * 8);
+		if ((int) Native.FLICKER.invokeExact(state, out, 33) != 33) return;
+		String tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 : 0) + (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 8 : 0) + (Live.b(GiTestKey.FILTER, false) ? 32 : 0) + "";
+		System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] PTGI flicker: tries=%s frames=%d measured=%.0f still=%d resets=%d grids=%d | filtered %s | raw %s",
+			tries, flickerFrames, MemoryUtil.memGetDouble(out + 32 * 8), flickerStill ? 1 : 0, flickerResets, flickerGrids,
+			flickerImage(out, false), flickerImage(out + 16 * 8, true)));
+		flickerStart = now;
+		flickerFrames = flickerResets = flickerGrids = 0;
+		flickerStill = true;
+	}
+
+	// GI_FLICKER_* order in mcgiflicker.h: valid, energy, compared, up 25/50/100, down 25/50/100,
+	// up and down jump energy, largest jump, outliers over 8x and 32x and their energy.
+	private static String flickerImage(long v, boolean raw) {
+		double[] d = new double[16];
+		for (int i = 0; i < 16; i++) d[i] = MemoryUtil.memGetDouble(v + 8L * i);
+		double valid = Math.max(d[0], 1), energy = Math.max(d[1], 1e-30), compared = Math.max(d[2], 1);
+		String line = String.format(java.util.Locale.ROOT,
+			"mean=%.5g texels=%.0f compared=%.0f up25=%.4g up50=%.4g up100=%.4g down25=%.4g down50=%.4g down100=%.4g upE=%.4g downE=%.4g max=%.3g",
+			d[1] / valid, d[0], d[2], d[3] / compared, d[4] / compared, d[5] / compared, d[6] / compared, d[7] / compared, d[8] / compared,
+			d[9] / energy, d[10] / energy, d[11]);
+		return raw ? line + String.format(java.util.Locale.ROOT, " out8=%.4g out32=%.4g out8E=%.4g out32E=%.4g",
+			d[12] / valid, d[13] / valid, d[14] / energy, d[15] / energy) : line;
+	}
+
 	private static float previousConductor;
 	private static boolean previousMirrorPoints, previousDiffuseReuse;
 	private static int previousEmitterPaths;
@@ -257,9 +321,27 @@ public final class ShadePixelGi {
 			int maxSunSamples = Live.i("mcopt.shade.ptgi.windowSunSamples", 1024);
 			int sharedMode = maxSunSamples >= 1024 ? 6 : maxSunSamples >= 256 ? 5 : 4;
 			p.putFloat(300, portals && daylight ? (sharedSun ? sharedMode : windowSun ? 3 : 2) : 0);
-			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0)).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
+			// GI_TRY_* (GiTestKey): outside options and reset on purpose, so an A/B toggle keeps the lighting history.
+			// Test aid: mcopt.shade.ptgi.try.alternate=<seconds> flips the light memory that often, so one held
+			// view measures both states under the flicker meter, whose lines carry tries=. Never saved.
+			float alternate = Live.f("mcopt.shade.ptgi.try.alternate", 0);
+			if (alternate >= .001f) {
+				boolean on = (System.nanoTime() / (long) (alternate * 1e9) & 1) != 0;
+				if (on != Live.b(GiTestKey.LIGHT_MEMORY, false)) System.setProperty(GiTestKey.LIGHT_MEMORY, Boolean.toString(on));
+			}
+			int tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 << 24 : 0);
+			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
+			boolean meter = Live.b(FLICKER_KEY, false);
+			if (meter != flickerOn) {
+				Native.FLICKER_CONFIGURE.invokeExact(state, meter ? 1 : 0, 0f);
+				flickerOn = meter;
+				flickerStart = 0;
+			}
+			boolean still = !reset && dx == 0 && dy == 0 && dz == 0 && unjitteredEqual(frame, meterView, meterProj);
+			meterView.set(frame.view);
+			meterProj.set(frame.proj);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
 			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
 			if (opaque) {
@@ -269,6 +351,13 @@ public final class ShadePixelGi {
 			}
 			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
+			// The meter only reads: a failure in it ends it, never the lighting.
+			try {
+				if (meter) flicker(stack, now, reset, frameTraceSize != lastTraceSize, still);
+			} catch (Throwable e) {
+				System.err.println("[mcopt] PTGI test readout unavailable: " + e);
+				System.clearProperty(FLICKER_KEY);
+			}
 			if (!history || options != lastOptions || previousSide != side || result != lastResolveMethod || frameTraceSize != lastTraceSize) {
 				lastResolveMethod = result;
 				lastTraceSize = frameTraceSize;

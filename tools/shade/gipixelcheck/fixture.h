@@ -42,10 +42,14 @@ id<MTLCommandBuffer> mc_frame_cmd(Enc *e) {
 id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *e, id<MTLCommandBuffer> cb, MTLDispatchType t) {
 	return [[cb computeCommandEncoderWithDispatchType:t] retain];
 }
+static void failed(void) { _exit(1); }
+// GI_KEEP_GOING=1 lists every failing check of a run instead of stopping at the first.
 static void check(int v, const char *msg) {
+	static int failures;
 	if (!v) {
 		fprintf(stderr, "FAIL %s\n", msg);
-		exit(1);
+		if (!getenv("GI_KEEP_GOING")) exit(1);
+		if (!failures++) atexit(failed);
 	}
 }
 static void finish(Enc *e) {
@@ -79,6 +83,34 @@ static void publishModels(GiState *g, const GiCell *cells, const GiParams *param
 			usleep(1000);
 	}
 	check(status == 1, "coherent scene publication");
+}
+
+// A held camera under TAA, as in play: ShadeTaa.jitter shifts the world projection by a
+// Halton (2, 3) sub-pixel offset of the world raster, cycling over `phases` frames (32 at
+// 50% resolution), and the GI resolve unprojects its receivers with that projection
+// (ShadeFrameUpdater, ShadePixelGi, gi_pixel_trace). Sets this frame's jittered matrices
+// and the previous frame's as the reprojection. `base` is the unjittered projection, the view is identity.
+static float fixtureHalton(int index, int base) {
+	float result = 0, f = 1;
+	for (int i = index; i > 0; i /= base) {
+		f /= base;
+		result += f * (i % base);
+	}
+	return result;
+}
+static simd_float4x4 fixtureJitteredProjection(simd_float4x4 base, unsigned frame, unsigned phases, int width, int height) {
+	int phase = (int)(frame % phases) + 1;
+	float jx = fixtureHalton(phase, 2) - .5f, jy = fixtureHalton(phase, 3) - .5f;
+	simd_float4x4 shift = matrix_identity_float4x4;
+	shift.columns[3].x = 2 * jx / width;
+	shift.columns[3].y = 2 * jy / height;
+	return simd_mul(shift, base);
+}
+static void fixtureJitter(GiPixelParams *p, simd_float4x4 base, unsigned frame, unsigned phases, int width, int height) {
+	simd_float4x4 now = fixtureJitteredProjection(base, frame, phases, width, height);
+	p->prevViewProj = fixtureJitteredProjection(base, frame + phases - 1, phases, width, height);
+	p->projection = now;
+	p->invViewProj = simd_inverse(now);
 }
 
 static void publish(GiState *g, const GiCell *cells, const GiParams *params) {
