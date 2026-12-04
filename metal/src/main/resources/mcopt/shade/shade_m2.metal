@@ -63,13 +63,26 @@ static inline float3 shadeVanillaOut(float3 srgb, constant ShadeLook &L) {
 #endif
 }
 
+#ifdef MCOPT_GI
+// Exact multiplicative part of the final environmental fog. The GI resolve
+// applies the same RGB transmission to replacement and newly traced radiance.
+static inline float3 shadeFogTransmission(float opacity, constant ShadeFrame &f) {
+	float transmittance = 1.0 - saturate(opacity);
+	return f.flags.y == 1 ? pow(transmittance, float3(2.6, 1.25, 1.0)) : float3(transmittance);
+}
+
+#endif
 // shadeFinish for both targets: exposure (+ tone curve in RGBA8), then the game's own fog colour where it applies.
 static inline float3 shadeFinish2(float3 radiance, float vanillaFog, constant ShadeFrame &f, constant ShadeLook &L, float ex) {
 #ifdef MCOPT_HDR
 	float3 c = shadeOut(radiance, f, ex);
 	float a = vanillaFog * f.fogColor.a;
 	if (a <= 0.0) return c;
+#ifdef MCOPT_GI
+	float3 t = shadeFogTransmission(a, f);
+#else
 	float3 t = f.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
+#endif
 	return c * t + shadeLdrToHdr(f.fogColor.rgb, L) * (1.0 - t);
 #else
 	return shadeFinish(radiance, vanillaFog, f);
@@ -113,7 +126,11 @@ static inline half3 shadeFantasyFill(half3 ambient, constant ShadeLook &L) {
 }
 
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
+#ifdef MCOPT_GI
+                        constant ShadeLook &L, float look2Near = 1.0, thread float3 *replaceDiffuse = nullptr, bool traceBlock = false) {
+#else
                         constant ShadeLook &L, float look2Near = 1.0) {
+#endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nl = half(dot(float3(n), Ld));
@@ -165,6 +182,12 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	}
 	half face = half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y));
 	if (L.look2a.y > 0.0 && !thin) face *= half(1.0 - L.look2a.y * look2Near * (1.0 - abs(float(n.y)))); // (1.2.9 look pass) side faces darker
+#ifdef MCOPT_GI
+	// The GI resolve replaces the baked diffuse terms while retaining sun, held lights and the
+	// cave floor. Capturing these here also respects the current Natural lighting and face grading.
+	if (replaceDiffuse != nullptr)
+		*replaceDiffuse = float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+#endif
 	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through
 	// the thin blades, in the light's colour partly tinted by the plant's own hue (look2a.z: a yellow-green glow), plants x1, leaves x0.5
@@ -429,8 +452,14 @@ static float3 shadeHazeInscatter(float3 p, constant ShadeFrame &f, constant Shad
 // M3: R (ShadeResources, may be nullptr): the sky behind includes the volumetric clouds there (distant terrain melts into the
 // cloudy sky the sky pass drew, not into a clear one).
 static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float chunkFade, texture2d<half> lut, sampler s,
+#ifdef MCOPT_GI
+                           constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false,
+                           thread float *hdrTransmission = nullptr) {
+	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) return shadeFogAir(radiance, p, vanillaFog, lut, s, f, hdrTransmission);
+#else
                            constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false) {
 	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) return shadeFogAir(radiance, p, vanillaFog, lut, s, f);
+#endif
 	float d = length(p);
 	float3 v = p / max(d, 1e-4);
 	bool air = f.fogColor.a < 0.5;
@@ -439,6 +468,9 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 	if (smoothAir) ap *= shadeAirSky(L);
 	float apMix = smoothAir ? ap * 0.6 * smoothstep(0.002, 0.004, ap) : (ap > 0.002 ? ap * 0.6 : 0.0);
 	if (shadeCloudDev(L, SHADE_CLOUD_DEV_NO_AP)) apMix = 0.0;
+#ifdef MCOPT_GI
+	if (hdrTransmission != nullptr) *hdrTransmission = 1.0 - apMix;
+#endif
 	// (2.0.1 opt) SO_LEAN units are guaranteed inside the border-fog start and faded in (edge == 0): compile out L4 norm + all cloud lookups!
 	if (leanFog) {
 		if (apMix > 0.0) {
@@ -528,7 +560,14 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 		radiance = radiance * T + S;
 	}
 #endif
+#ifdef MCOPT_GI
+	if (air && edge > 0.002) {
+		radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+		if (hdrTransmission != nullptr) *hdrTransmission *= 1.0 - edge;
+	}
+#else
 	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+#endif
 	return radiance;
 }
 

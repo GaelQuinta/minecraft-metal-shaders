@@ -47,7 +47,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		this(lastScreen, null);
 	}
 
-	private ShadeSettingsScreen(Screen lastScreen, ShadeOptions.Page page) {
+	ShadeSettingsScreen(Screen lastScreen, ShadeOptions.Page page) {
 		super(lastScreen, Minecraft.getInstance().options,
 			Component.literal(page == null ? ShadeLang.t("Ajustes de shaders", "Shader settings") : page.title()));
 		this.page = page;
@@ -100,9 +100,11 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 			// (1.2.1) the shaders' on/off switch, applied at the next start (off: plain mcopt 0.3)
 			this.list.addHeader(header("General", "General"));
 			this.list.addBig(ShadeToggle.button(this.minecraft.gameDirectory.toPath()));
+			ShadeExperimentalToggle.addTo(this, this.list); // experimental features: off by default, applied at the next start
 			return;
 		}
 		// a page: pairs of options under their headers (an odd one out takes the left half)
+		if (ShadeExperimental.PTGI && this.page == ShadeGiOptions.PAGE) ShadeGiPreset.addTo(this, this.list); // its quality preset first
 		List<OptionInstance<?>> row = new ArrayList<>();
 		for (Object item : this.page.items()) {
 			if (item instanceof String[] h) {
@@ -130,10 +132,16 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		footer.addChild(Button.builder(Component.literal(main ? t("Restaurar todo", "Reset all") : t("Restaurar página", "Reset page")), button -> {
 			// everything back to the released look (the preset stays: a performance choice, not a look)
 			for (ShadeOption o : main ? ShadeOptions.all() : this.page.options()) if (o != ShadeOptions.PRESET) o.reset();
-			this.minecraft.gui.setScreen(new ShadeSettingsScreen(this.lastScreen, this.page));
+			if (main && ShadeExperimental.PTGI) for (ShadeOption o : ShadeGiOptions.PAGE.options()) o.reset(); // (its page is not in PAGES)
+			reopen();
 		}).tooltip(Tooltip.create(Component.literal(main ? t("Todos los ajustes como vienen (el preset no cambia).", "Every setting back to default (the preset stays).")
 			: t("Los ajustes de esta página como vienen.", "This page's settings back to default.")))).build());
 		footer.addChild(Button.builder(CommonComponents.GUI_DONE, button -> this.onClose()).build());
+	}
+
+	/** The same page built again, its widgets showing the values set now. */
+	void reopen() {
+		this.minecraft.gui.setScreen(new ShadeSettingsScreen(this.lastScreen, this.page));
 	}
 
 	/** No blur: the world behind shows each change as it is made. */

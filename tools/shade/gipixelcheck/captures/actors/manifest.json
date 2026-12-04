@@ -1,0 +1,371 @@
+{
+  "abi" : [
+    144,
+    1968,
+    64,
+    16,
+    32,
+    68,
+    80,
+    160
+  ],
+  "bytes" : {
+    "raw" : 5953384,
+    "stored" : 46731
+  },
+  "codec" : "lzfse",
+  "complete" : true,
+  "distantScenes" : 1,
+  "format" : "mcopt GI test capture",
+  "frame" : [
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0000.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 1,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3000,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.020000457763672,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0001.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3001,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.039999961853027,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0002.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3002,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.060000419616699,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0003.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3003,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.079999923706055,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0004.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3004,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.100000381469727,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0005.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3005,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.119999885559082,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0006.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3006,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.140000343322754,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0007.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3007,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.159999847412109,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0008.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3008,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    },
+    {
+      "actors" : 1,
+      "allocation" : [
+        104,
+        72
+      ],
+      "allocationFlags" : 3,
+      "cameraInScene" : [
+        10.180000305175781,
+        8.5,
+        16
+      ],
+      "diffuseFlags" : 24610,
+      "diffuseVariant" : "distant|actors|singlePath|preparedReceiver",
+      "far" : 0,
+      "file" : "frame-0009.bin",
+      "method" : 3,
+      "mirrorFlags" : 4294967295,
+      "mirrorVariant" : "none",
+      "render" : [
+        96,
+        64
+      ],
+      "reset" : 0,
+      "scale" : "1\/2",
+      "scene" : 0,
+      "sequence" : 3009,
+      "trace" : [
+        48,
+        32
+      ],
+      "tries" : "0x0"
+    }
+  ],
+  "frames" : 10,
+  "game" : {
+    "frames" : 10,
+    "synthetic" : "actors"
+  },
+  "problems" : [
+
+  ],
+  "requestedFrames" : 10,
+  "sceneColour" : 1,
+  "scenes" : 1,
+  "timing" : {
+    "captureSeconds" : 0.14248087500000001,
+    "hookMaxMs" : 0.29233300000000001,
+    "hookMeanMs" : 0.10611230000000001,
+    "renderStallMs" : 0.070083000000000006,
+    "untilWrittenSeconds" : 0.14413345800000002
+  },
+  "version" : 1
+}

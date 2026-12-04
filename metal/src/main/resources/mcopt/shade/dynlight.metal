@@ -71,6 +71,10 @@ struct ShadeDynLights {
 	float4 irr;      //   48  xyz camera-relative min corner of the irradiance volume (textures 24/25), w 1 when it was computed
 	ShadeDynLight lights[SHADE_DL_MAX];                              // 64
 	uint2 cells[SHADE_DL_GRID_X * SHADE_DL_GRID_Y * SHADE_DL_GRID_Z]; // 4160: per cell the lights that can reach into it
+#ifdef MCOPT_GI
+	// (experimental path-traced GI: 28992 bytes with it) lights[i].shape.w then carries the light's temporal reactivity
+	float powerChange[SHADE_DL_MAX]; // 28736: source intensity/colour change without motion
+#endif
 };
 
 // The block-light response the terrain uses for placed lights (shadeLit2's F(b), normalized to 1 at b = 1).

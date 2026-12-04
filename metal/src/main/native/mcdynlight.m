@@ -195,6 +195,11 @@ void mc_dl_slot(DlState *s, int slot) {
 // Binds this frame's lights and the visibility volumes into enc's open render encoder (vertex and fragment stages).
 static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r);
 
+// The GI pass reads the same fenced, immutable per-frame source list and spatial grid.
+id<MTLBuffer> mc_dl_frame_buffer(void) {
+	return dl ? dl->ring[dl->slot] : nil;
+}
+
 void mc_dl_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume: fragment buffers 20 and 21

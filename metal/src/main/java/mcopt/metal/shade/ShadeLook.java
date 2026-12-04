@@ -34,7 +34,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyPost at 1152 = 1168 bytes). */
-	public static final int SIZE = 1168;
+	public static final int SIZE = ShadeExperimental.PTGI ? 1200 : 1168; // (experimental path-traced GI: + giScene, giControl)
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -48,7 +48,9 @@ public final class ShadeLook {
 		// (fantasy style, Fantasy) x the soft terminator's softness, y the shaded side's violet fill, z the block light's extra reach
 		FANTASY = 1136,
 		// (fantasy style, post) x the split-tone grade's strength, y the shadow toe's lift, z the bloom-vignette coupling
-		FANTASY_POST = 1152;
+		FANTASY_POST = 1152,
+		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
+		GI_SCENE = 1168, GI_CONTROL = 1184;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -518,6 +520,10 @@ public final class ShadeLook {
 		// exact numbers), y the shadow toe's lift (the black floor's multiplier: 1 = as released), z the bloom-vignette coupling
 		put4(b, FANTASY_POST, Fantasy.style() ? Fantasy.pct("splitTone", 0.45f, 0f, 1f) : 0f,
 			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f, 0f);
+		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
+			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
+			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
+		}
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 	}
 

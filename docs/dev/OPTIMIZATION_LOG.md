@@ -121,3 +121,131 @@ Method notes for future pricing: pin `-Dmcopt.metal.occ` (MetalOccPick alternate
 trials and the profile otherwise compares different render paths; its pick is now logged with println), interleave
 A/B runs, and check `ioreg -r -c IOAccelerator | grep "Device Utilization"` before a run: during this review other apps
 kept the GPU 50-90 % busy with no game running, which doubled shade-off frame times in some runs.
+
+# PTGI frame path outside the trace kernel
+
+Setup: M4 Pro (20 GPU cores), built-in 120 Hz display, macOS 27 with a 5K external display attached. A
+lantern-lit room with the camera held still by a tick data pack, noon, clear weather. Settings: shader preset
+balanced, world resolution 50%, ray-tracing resolution 50%, traced scene 96 blocks, compute denoiser, no trial
+switches, dynamic resolution off, vsync on, max fps 120. The window asked for 1728x1084 and macOS fitted it to
+1728x1056 points (render 1728x1056, trace grid 864x528 instead of the 864x542 a 1728x1084 window gives). PTGI flipped
+live every 20 s by the screenshot aid (on, off, on, off, on). Measured with an instrumented build (not in the repository): one log line a second with frames,
+frame wall time and the GPU time of the command buffers that ended in that second (`GpuTimes`), plus the GI stage
+readout, and `mcopt.own.int.frameLog` for per-frame render-thread CPU time and waits.
+
+**Measurement trap: the game's idle frame-rate cap.** `options.txt` has `inactivityFpsLimit:"afk"` (the vanilla
+default). After a minute without keyboard or mouse input the game caps itself at 30 fps: every frame then takes exactly
+33.3 ms, with PTGI on or off (GPU 18-76% busy). Every unattended run without input hits it after 60 s, and so does a
+player who stands still reading F3. The runs below set `inactivityFpsLimit:"minimized"`. At the lower load the GPU also clocks down, so the
+stage times read higher (trace 15.5 ms capped against 12.6 ms uncapped in the same view).
+
+## Where the frame goes (lantern room, medians over 55 s on / 32 s off)
+
+| | PTGI on | PTGI off |
+|---|---|---|
+| fps (frame wall time) | 45.8 (21.8 ms) | 120.0 (8.33 ms, vsync) |
+| render thread CPU per frame | 7.8 ms | 5.5 ms |
+| render thread waiting for a frame in flight (GPU) | 13.5 ms | 0 |
+| render thread waiting for a drawable (display) | 0.03 ms | 2.8 ms |
+| GPU time per command buffer | 24.9 ms (busy 117%: frames overlap on the GPU) | 6.3 ms (76%) |
+| GI stages (GPU) | 15.5: trace 13.7, denoise 0.80, compose 0.97, scene builds 0.38 | - |
+| GPU frame outside the GI stages | ~6.3 ms (21.8 - 15.5) | 6.3 ms |
+
+The frame is GPU-bound with PTGI on: the render thread spends 13.5 of its 21.8 ms waiting for the GPU, its own CPU work
+(7.8 ms) is hidden. Frames are not quantized to vsync steps (wall times spread over 2 and 3 display intervals). The
+part of the frame outside the GI stages costs the same GPU time as the whole PTGI-off frame, so path tracing adds no
+measurable GPU work outside its own stages (the guide attachments, the extra render-pass break and the GI TAA variant
+are within the ~0.5 ms this method resolves). Render-thread CPU per frame is 2.1 ms higher with PTGI on (7.9 against
+5.8 ms means: frame render +0.9 ms, the GI scene upkeep and resolve encoding; frame extract +0.5 ms; client tick +0.6 ms,
+mostly because at 46 fps each frame carries more of the 20 ticks a second), but per second the render thread does less
+work and allocates less (33 against 60 MB/s) than at 120 fps without it. At 7.9 ms the CPU would allow ~125 fps: it is
+far from limiting the frame. A reading of 28 fps, 36 ms with 21 ms of GI matches the idle cap (33.3 ms) plus a view
+whose GPU frame is over 33 ms at the cap's lower clocks, not ~15 ms of unexplained work.
+
+Outdoors, looking up past banners and leaves: 35.5 fps, 28.2 ms; GI 21.2 ms (trace 19.6,
+denoise 0.74, compose 0.90, scene builds 0.59), render thread CPU 8.0 ms, waiting for the GPU 19.9 ms.
+
+## The 3 ms denoise reading
+
+The denoise stage costs 0.74-0.80 ms in game in both views when nothing else uses the GPU, and 0.60-0.82 ms in replays of
+five 864x542 captures of real scenes (not included in the repository; `replay ... stages`, with no other GPU work
+running): temporal pass 0.20-0.25 ms, spatial passes 0.17-0.23, 0.11-0.16 and 0.13-0.19 ms (timed as separate encoders
+in an instrumented build). No frame of 160 replayed frames had a pass over
+1.6 ms. The stage times are spans between timestamps at the start and end of the stage's encoder, so any other GPU work
+that runs in that span counts in it. With other GPU work running (two fixture processes), the same replays read
+denoise 1.4-3.6 ms: a block of 2-3 ms appears in one of the four passes, a different one each frame, never in an
+uncontended run. So a 3.0 ms denoise reading in game is the denoiser's span with something else on the GPU in it, not
+the filter doing 4x the work: candidates are other applications and the mod's own scene build jobs, which run in their
+own command buffers on the same queue at any time in the frame (the view that read 3.0 ms also showed "scene 2.0 ms").
+Nothing in the filter's own cost depends on the view enough to explain it (young texels' seed path, foliage and entity
+texels and sky texels all included in those captures).
+
+## Done (kept)
+
+| Change | Effect | Proof |
+|---|---|---|
+| **A rebuilt section with unchanged geometry keeps its acceleration structure** (`mc_gi_chunk_put_models`). An edit that changes only materials (an observer clock behind a wall, redstone power) rebuilt the section's BLAS from identical triangles every pulse; now the section's triangle counts and two 64-bit hashes of every vertex position and cutout record are compared with the old section's, and on a match the old structure (and its build job, if still running) is kept | Lantern room in game, four runs in ABBA order (old, new, new, old, ~56 s of PTGI each): scene builds 0.38/0.07/0.07/0.36 ms GPU per frame, GPU jobs 2.8x fewer; fps 45.8/45.9/45.8/45.7 and frame 21.83/21.77/21.85/21.87 ms, so no frame-rate change beyond noise (the builds ran in GPU time the frame did not need); render-thread CPU 7.76/7.31/7.30/7.33 ms, no change either. Outdoor banner view (old and new, one run each): scene builds 0.59 -> 0.10 ms per frame, GPU jobs 4.6x fewer, fps 35.5 -> 35.4. Replay of a lantern room capture (40 publications in 192 frames), ABBA x2: scene builds 0.29 -> 0.057 ms per frame, trace mean 10.5-10.7 -> 10.2-10.3 ms (builds no longer run beside it), GI mean 11.8-12.1 -> 11.55-11.66 ms | `GI_HIDDEN_EDITS`: the hidden clock's 12 republications keep their structure, and 48 raw and filtered frames are bit-identical to a run with the reuse switched off; synthetic captures (`held`, `models`, `actors`) hash-identical between builds; screenshots old vs new differ less than two screenshots of one build |
+
+## Tried / measured, not kept
+
+| Idea | Result |
+|---|---|
+| Clear only the live render region of the three guide targets (they are allocated for the whole 3456x2112 output) | The clear pass costs 0.05 ms at full size and 0.05 ms at the region (tile clears with lossless compression): nothing to gain |
+| Filter and composition at the bandwidth they move | Temporal 0.2 ms, spatial 0.11-0.23 ms each, preparation 0.09 ms, composition 0.66-0.89 ms at 864x542 / 1728x1084. Each pass is within about 1.5x of the memory traffic it must do, so only format changes (which change output) or merging passes (two dispatches of ~0.1 ms) could pay; not attempted |
+
+## Left as options (they change output or design)
+
+| Idea | Estimate |
+|---|---|
+| The trace kernel is 13.7 of the 15.5 ms of GI in the lantern room and 19.6 of 21.2 in the outdoor banner view | The only lever that moves the frame rate much; see the next section |
+| Separate edits in one publication are merged into one bounding box (`giSceneChanges`), so two clocks far apart restart the history of everything between them | A list of boxes would restart less history: a quality gain, not a cost one (fewer young texels take the 3x3 seed path, about 0.05 ms at most); it changes output, so not done here |
+| Skip the publication's top-level structure build when every leaf is the one already published (now common: a material-only edit keeps its leaf) | One small build per publication (216 instances), well under 0.05 ms a frame at 10 publications a second |
+| Queue scene build jobs after the frame's command buffer instead of whenever the render thread scans a section | Same GPU work; only keeps it out of the GI stage spans the HUD shows |
+| Limit every world pass's render area to the live viewport (the attachments are allocated for the whole output) | Lives in `mcmetal.m`, which GI must not touch; the guide targets' load and store at full size cost ~0.02 ms a pass with lossless compression, so little to gain |
+
+## PTGI trace kernel
+
+Measured headless, not in game: an A/B replay timing harness built on `tools/shade/gipixelcheck/replay.m` replays a
+real GI capture through two shader directories with the same switches and seeds, alternating which side traces first on
+every frame (ABBA), and reads the trace stage's GPU time (`GI_STAGE_TIMES`) for each. `fasttrace ... time|versus|ablate`
+does the same for the synthetic fixture scenes (whole raw resolve time). Every number below was measured with no
+other GPU work running (no other fixture, replay or game process); medians over 32 frames (captures) or 24 seed pairs
+(fixtures), spread is the interquartile range of the per-frame difference. The captures are of real scenes (not
+included in the repository), 864x542 unless noted: a lantern-lit room, a lit flower wall, a froglight-lit room, two
+rooms with fence-filled windows (A and B), and a porch at night and by day (both 480x300).
+
+Identity: raw frames are hashed per frame on both sides. The lantern room, froglight room, fence windows B and porch
+day captures repeat bit for bit run to run, so there an unchanged image means every frame's hash matches across builds;
+the flower wall, fence windows A and porch night do not repeat even on one build, so there the check is seed-paired
+image statistics.
+
+| Change | Trace ms before → after (saved) | Proof that the image is unchanged |
+|---|---|---|
+| **Trial switches' trace state compiled only when on**: the light memory's and remembered bounces' per-texel state sits behind function constants 2 and 3 (`GI_RAY_LIGHT_MEMORY`, `GI_RAY_BOUNCE_REUSE`), set only on frames with the switch on | Lantern room 12.77 → 9.12 (3.6 ms, 28%), flower wall 10.21 → 7.36 (27%), froglight room 12.48 → 9.01 (27%), fence windows A 12.89 → 9.35 (24–27%) and B 12.45 → 9.24 (27–29%), porch night 2.64 → 1.99 and porch day 2.83 → 1.89 (24–25%, 480x300). Earlier figures for this change came from a timing pass with other GPU work running; these were re-taken with none | Raw frames bit-identical to the base build on every frame of the repeatable captures (`replay ... GI_HASH=1`); with `GI_TRY=9` identical frames in the lantern room; memory and bounce mean checks pass |
+| **Shared absorption march, the only trace** (was the fast-trace switch, bit 30): every caller of `giTransmission` calls one out-of-line copy of the glass and water march instead of a dozen inlined copies | Captures, both side orders: lantern room 9.09 → 8.93 (1.8%), flower wall 7.35 → 7.01 (4.7%), froglight room 9.01 → 8.75 (2.7%), fence windows A 9.35 → 9.08 (2.9%) and B 9.24 → 8.97 (2.2%), porch night 1.99 → 1.93 (3.0%), porch day 1.89 → 1.87 (4.5%); every per-frame IQR above zero. Fixtures (`fasttrace time`, raw single path / in-game variant): water cave 7.21 → 6.26 and panes 7.98 → 6.81 ms at 864x542, 0.01–0.5 ms elsewhere; absorber-free scenes within ±0.03 ms (cave with torches −0.03 ms, open unlit −0.02 ms in the in-game variant at 864x542) | `fasttrace` equality: raw frames of the shipped kernel and of an inlined reference copy identical in every scene and ray variant; the closed-form glass/water check compares the two marches per segment |
+| **Per-receiver window-sun donor compiled only for sun mode 3** (`GI_RAY_LIVE_SOLAR`, function constant 15): the primary path traced its own sunlit donor point (`giSolarDonor`: a ray, a textured material, a sun ray and the absorption march) only without the shared donor cache, yet the code sat in every daylit pipeline with a window | On top of the above: lantern room 8.96 → 8.56 (0.38 ms, 4.3%), flower wall −0.30 (3.5%), froglight room 8.76 → 8.43 (3.8%), fence windows A 9.10 → 8.72 (3.8%) and B 9.01 → 8.43 (5.1%) at 864x542; porch night and day −0.07 to −0.15 ms (2.6–3.7%). Two separate passes agree within 0.08 ms | Same frames: raw hashes identical on all 40 frames of the lantern room, froglight room, porch night and porch day; 34/40 in fence windows B, which repeats only 38/40 against itself; `GI_SOLAR_ONLY` (modes 2–6 against the projected-patch truth, mode 3 included) passes; `fasttrace` runs the mode-3 pipeline (`livesun` variant) |
+
+Where the remaining trace time sits (lantern room, 864x542, kernel with all of the above but the last row, one part removed
+at a time). "Compiled out" removes the code; "off at run time" leaves it compiled and makes its condition false, so the
+difference between the two is what the code costs by being present (registers and code size), not by running:
+
+| Part | Compiled out | Off at run time |
+|---|---|---|
+| Every window (aperture) feature (`GI_HAS_APERTURES` false) | −1.27 ms (14%) | — |
+| Window-sun estimators (`sunWindow` never set) | −0.80 ms | −0.03 ms |
+| Per-receiver donor trace at the primary hit (fixed by the last row) | −0.49 ms | (dead at run time in mode 4–6) |
+| Window-guided bounce sampling (`giContinuationPdf`/`giGuidedDirection` rectangle) | −0.35 ms | +0.09 ms |
+| Solar MIS flag at bounce hits | −0.17 ms | +0.13 ms |
+| Window guide at bounce vertices / at the primary hit | −0.08 / −0.05 ms | +0.10 / 0.00 ms |
+| All runtime parts together | — | +0.02 ms |
+
+Fence windows B and porch day give the same picture. Direct lights are about half of the trace; their
+cost barely grows with the number of emitters (fixture cavern at 864x542: 5.74 ms with 4 glowing blocks, 6.32 ms with
+1,024; 4.64 → 5.19 ms with point lights), because light choice is a binned CDF lookup per sample.
+
+| Tried | Result |
+|---|---|
+| Out-of-line copy of the guide rectangle's density (`giPortalDensity`) | **Rejected**: 0.20 ms slower in both window rooms, and frames differ |
+| Portal guide carried as its 32-bit key and decoded where used (two words instead of eight through every bounce) | **Rejected**: 0.06–0.20 ms faster, but frames are not bit-identical (26/40 in the lantern room with the mixture weight folded to a constant; with it kept as a float, 40/40 there but 24/40 in fence windows B) for about 1% |
+| Out-of-line `giDirectLights`, `giStaticProposal`, `giHitEmission`, `giConnectSolar`, `giTexturedMaterial`, `giLightVisibility` (probes from an earlier pass with other GPU work running) | **Rejected**: each 3–10% slower |
+| Shared march in scenes with no glass or water | Costs 0.02–0.04 ms (0.5–0.9%) at 864x542 in the in-game variant (torch cave, unlit open field; four repeats), within noise at 480x300. Kept: every real capture is 2–5% faster |

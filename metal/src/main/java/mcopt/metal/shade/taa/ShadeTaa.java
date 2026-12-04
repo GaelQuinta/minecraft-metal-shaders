@@ -156,7 +156,8 @@ public final class ShadeTaa {
 			long err = stack.nmalloc(1, 4096);
 			mcopt.metal.shade.ShadeRobust.maybeFail("taa"); // M3.3: dev-only injected failure; inert unset
 			long t0 = mcopt.metal.shade.ShadeCompile.now();
-			long taa = TaaNative.create(MetalBridge.ctx(encoder), MemoryUtil.memAddress(source), (hdrInput ? 1 : 0) | (TaaConfig.LOSSY ? 2 : 0) | (TaaConfig.DEBUG != 0 ? 4 : 0), err, 4096);
+			long taa = TaaNative.create(MetalBridge.ctx(encoder), MemoryUtil.memAddress(source), (hdrInput ? 1 : 0) | (TaaConfig.LOSSY ? 2 : 0) | (TaaConfig.DEBUG != 0 ? 4 : 0)
+				| (mcopt.metal.shade.ShadeExperimental.PTGI ? 8 : 0), err, 4096);
 			mcopt.metal.shade.ShadeCompile.setup("TAAU", t0);
 			if (taa == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 			instance = new ShadeTaa(encoder, taa);
@@ -384,6 +385,12 @@ public final class ShadeTaa {
 
 	private final ShadeMotion motion = new ShadeMotion();
 
+	/** Supply interpolated object translations to a denoiser while this world frame is active. */
+	public void writeEntityMotion(long destination, int capacity) {
+		if (!this.swapped || !ShadeMotion.ON) return;
+		this.motion.write(destination, capacity);
+		MemoryUtil.memPutInt(destination + 4, 1);
+	}
 	/** Movers (entities that moved since last frame) this frame, for logs. */
 	public int movers() {
 		return this.motion.count;
