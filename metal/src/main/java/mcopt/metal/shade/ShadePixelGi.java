@@ -332,7 +332,7 @@ public final class ShadePixelGi {
 				if (on != Live.b(GiTestKey.LIGHT_MEMORY, false)) System.setProperty(GiTestKey.LIGHT_MEMORY, Boolean.toString(on));
 			}
 			int tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 << 24 : 0)
-				| (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 1 << 27 : 0);
+				| (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 1 << 27 : 0) | (Live.b(GiTestKey.FILTER, false) ? 1 << 29 : 0);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

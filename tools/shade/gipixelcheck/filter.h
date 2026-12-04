@@ -30,7 +30,7 @@ static void filterTangentSupport(GiPixel *s, Enc *e, GiPixelParams p) {
 	int w = s->w, h = s->h, count = w * h, center = w/2 + w*(h/2);
 	check(w >= 8 && h >= 8 && giFilterBuild(s), "allocate grazing spatial fixture");
 	GiComputeFilter *f = &s->filter;
-	_Float16 *light = calloc(count*4,sizeof(*light)), *moments = calloc(count*2,sizeof(*moments));
+	_Float16 *light = calloc(count*4,sizeof(*light)), *moments = calloc(count*4,sizeof(*moments));
 	uint32_t *keys = calloc(count*2,sizeof(*keys));
 	for (int i=0; i<count; i++) {
 		int x = i%w, y = i/w;
@@ -38,13 +38,13 @@ static void filterTangentSupport(GiPixel *s, Enc *e, GiPixelParams p) {
 		light[4*i+3] = valid;
 		keys[2*i] = valid ? 0x8000u | (127u << 16) | (64u << 23) : 0; // +X face
 		keys[2*i+1] = 1; // cardinal-world plane at zero
-		moments[2*i+1] = 8;
+		moments[4*i+1] = 8;
 	}
 	light[4*center] = 1;
 	// Keep the blue impulse valid at any supported fixture resolution.
 	int blue = w-1+w*(h-2);
 	keys[2*blue] = keys[2*center]; light[4*blue+2] = light[4*blue+3] = 1;
-	filterUpload(e,f->color[0],light,8); filterUpload(e,f->surface[0],keys,8); filterUpload(e,f->moments[0],moments,4);
+	filterUpload(e,f->color[0],light,8); filterUpload(e,f->surface[0],keys,8); filterUpload(e,f->moments[0],moments,8);
 	const simd_float3 directions[] = {{1,0,0},{0,1,0},{.70710678f,.70710678f,0},{0,0,1}};
 	for (int orientation=0; orientation<4; orientation++) {
 		p.view = matrix_identity_float4x4;

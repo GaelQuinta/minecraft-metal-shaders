@@ -107,7 +107,7 @@ kernel void gi_filter_temporal(
 	if (separateHand) incident = max(0., incident - float3(handDirect.read(xy).rgb));
 	float3 estimate = giIncidentLight(incident, material.rgb);
 	float3 historyColor = 0;
-	float historySecond = 0;
+	float historySecond = 0, historyFast = 0; // zero: no fast mean stored
 	float luminance = dot(estimate, float3(.2126, .7152, .0722));
 	float second = luminance * luminance;
 	float count = 1;
@@ -159,7 +159,7 @@ kernel void gi_filter_temporal(
 		float2 f = fract(q);
 		int2 first = int2(floor(q));
 		float4 previous = 0;
-		float previousSecond = 0;
+		float previousSecond = 0, previousFast = 0, fastWeight = 0;
 		float total = 0;
 		for (int i = 0; i < (singleTap ? 1 : 4); i++) {
 			int2 tap = first + int2(i & 1, i >> 1);
@@ -177,7 +177,10 @@ kernel void gi_filter_temporal(
 			} else if (bool(prior.y & 1u) != blockFace || !giFilterAccept(prior.x, n, old.z / old.w)) continue;
 			float w = ((i & 1) ? f.x : 1 - f.x) * ((i & 2) ? f.y : 1 - f.y);
 			previous += w * float4(oldColor.read(uv));
-			previousSecond += w * ((exp2(float(oldMoments.read(uv).x)) - 1) / 256);
+			half4 stored = oldMoments.read(uv);
+			previousSecond += w * ((exp2(float(stored.x)) - 1) / 256);
+			previousFast += w * float(stored.z);
+			fastWeight += stored.z > 0 ? w : 0;
 			total += w;
 		}
 		// Prefer the exact observation from this texel before borrowing a neighbor.
@@ -218,7 +221,10 @@ kernel void gi_filter_temporal(
 			if (bestUV.x < size.x) {
 				previous = float4(oldColor.read(bestUV));
 				previous.w = min(previous.w, 24.);
-				previousSecond = (exp2(float(oldMoments.read(bestUV).x)) - 1) / 256;
+				half4 stored = oldMoments.read(bestUV);
+				previousSecond = (exp2(float(stored.x)) - 1) / 256;
+				previousFast = float(stored.z);
+				fastWeight = float(stored.z > 0);
 				total = 1;
 			}
 		}
@@ -240,14 +246,38 @@ kernel void gi_filter_temporal(
 			count = min(1 + evidence, min(mix(historyLimit, 2., reactivity), powerLimit));
 			historyColor = previous.rgb / total;
 			historySecond = previousSecond / total;
+			historyFast = fastWeight > 0 ? previousFast / fastWeight : 0;
 		}
+	}
+	// GI_TRY_FILTER keeps a second, four-frame mean of this texel's fresh rays beside its
+	// history. Both estimate the same light, whatever the noise looks like, so they part only
+	// when the light changes: a lamp moved, dimmed or went away. The history then restarts
+	// short enough to follow, and the spatial seed below fills its first frames.
+	bool tryFilter = (p.control.x & GI_TRY_FILTER) != 0;
+	float historyMean = dot(historyColor, float3(.2126, .7152, .0722)), fast = 0, change = 0, drift = 0;
+	// Both tests below also pass by chance: one bright path lifts the fast mean of a settled texel well past
+	// three spreads, and on about one such texel in a hundred the 3x3 vote agrees by luck, which in a held
+	// view is about ten restarts a frame at 480x300, each of which then shows its bright path at half weight.
+	// The luck does not repeat, a real change does: restart only when both passed the frame before too.
+	// The previous verdict is the low bit of the stored fast mean, a 2^-11 nudge to that mean.
+	bool parted = false, partedBefore = false;
+	if (tryFilter) {
+		float rate = max(1. / count, .25);
+		fast = mix(historyFast > 0 ? historyFast : historyMean, luminance, rate);
+		// The fast mean's own spread follows from the history's per-ray spread.
+		float spread = sqrt(max(historySecond - historyMean * historyMean, 0.) * rate / (2. - rate));
+		drift = count > 4. ? (fast - historyMean) / max(spread, .02 * historyMean + 1e-7) : 0.;
+		change = abs(fast - historyMean) / max(max(fast, historyMean), 1e-7);
+		int2 nearest = int2(floor(q + .5));
+		if (abs(drift) > 3. && all(nearest >= 0) && all(nearest < int2(size)))
+			partedBefore = (as_type<ushort>(oldMoments.read(uint2(nearest)).z) & 1u) != 0;
 	}
 	// During the first eight samples, seed the estimate and its variance with
 	// fresh rays from the same physical surface. Albedo stays at raster resolution.
-	if (count <= 8.) {
+	if (count <= 8. || abs(drift) > 3.) {
 		float3 sum = 4 * estimate;
 		float sumSecond = 4 * second;
-		float weight = 4;
+		float weight = 4, votes = 1, above = 0, below = 0;
 		for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 			if (!(x || y)) continue;
 			int2 tap = int2(xy) + int2(x, y);
@@ -269,10 +299,18 @@ kernel void gi_filter_temporal(
 			sum += w * irradiance;
 			sumSecond += w * luma * luma;
 			weight += w;
+			if (w > 0) { votes++; above += float(luma > historyMean); below += float(luma < historyMean); }
 		}
-		estimate = sum / weight;
-		second = sumSecond / weight;
+		// A run of unlucky frames can move the fast mean too. A real change also moves
+		// most of the fresh rays around the texel to the same side of its history.
+		parted = abs(drift) > 3. && 3. * (drift > 0. ? above : below) > 2. * votes;
+		if (parted && partedBefore) count = max(min(count, .25 / change), 2.);
+		if (count <= 8.) {
+			estimate = sum / weight;
+			second = sumSecond / weight;
+		}
 	}
+	if (tryFilter) fast = float(as_type<half>(ushort((as_type<ushort>(half(min(fast, 60000.))) & ~1u) | uint(parted))));
 	estimate = mix(historyColor, estimate, 1 / count);
 	second = mix(historySecond, second, 1 / count);
 	color.write(half4(half3(min(estimate, 60000.)), half(count)), xy);
@@ -281,7 +319,7 @@ kernel void gi_filter_temporal(
 	float mean = dot(estimate, float3(.2126, .7152, .0722));
 	float error = sqrt(max(second - mean*mean, 0.) / max(1., count-1));
 	float sigma = count < 4 ? 64. : .035 + 8. * log2(1 + 16*error/(1 + 16*mean));
-	moments.write(half4(half(log2(1 + 256*second)), half(sigma), 0, 0), xy);
+	moments.write(half4(half(log2(1 + 256*second)), half(sigma), half(min(fast, 60000.)), 0), xy);
 	surface.write(uint4(surfaceKey, coord, 0, 0), xy);
 }
 // Terrain and model surfaces have different geometric tests. Specialize the traversal

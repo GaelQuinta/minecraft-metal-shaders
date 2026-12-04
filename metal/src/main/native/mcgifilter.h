@@ -32,7 +32,8 @@ static bool giFilterBuild(GiPixel *s) {
 	MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 	for (int i = 0; i < 2; i++) {
 		f->color[i] = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, rw, @"GI diffuse irradiance history");
-		f->moments[i] = giPixelTexture(s, MTLPixelFormatRG16Float, s->w, s->h, rw, @"GI log luminance moments");
+		// Log second moment, spatial sigma and the GI_TRY_FILTER four-frame mean luminance.
+		f->moments[i] = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, rw, @"GI log luminance moments");
 		f->surface[i] = giPixelTexture(s, MTLPixelFormatRG32Uint, s->w, s->h, rw, @"GI surface guides and terrain plane");
 		if (!f->color[i] || !f->moments[i] || !f->surface[i]) {
 			giFilterReleaseImages(f);

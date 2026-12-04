@@ -464,6 +464,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "flicker.h"
 #include "porch.h"
 #include "specks.h"
+#include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
 static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
@@ -719,6 +720,14 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FLASH_ONLY")) {
 			flashStatistics(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
+		if (getenv("GI_ROBUST_ONLY")) {
+			robustnessStatistics(s, g, &enc, scene, depth, p, &gp);
+			return 0;
+		}
+		if (getenv("GI_ROBUST_COST")) {
+			robustnessCost(s, g, &enc, scene, depth, p);
 			return 0;
 		}
 		if (getenv("GI_STEADY_LIGHT_ONLY")) {

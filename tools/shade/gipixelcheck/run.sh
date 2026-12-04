@@ -38,6 +38,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # No test switch adds bright specks to a held view: the porch, the flash scenes and random scenes
     # at the game's trace grid, each switch against none over the same seeds.
     GI_SPECKS=1 GI_SPECK_SEEDS=3 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # The filter trial (GI_TRY_FILTER) restarts no history of a held view by chance: under the stricter rule it adds no
+    # specks to the porch, nor flicker at thin columns, and it still follows moving lights.
+    GI_SPECKS=1 GI_SPECK_STRICT=1 GI_SPECK_TRY=32 GI_SPECK_SCENE=porch GI_SPECK_SEEDS=4 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    GI_ROBUST_ONLY=1 GI_ROBUST_CASES=tl GI_ROBUST_ASSERT=1 GI_TRY=32 GI_TIMING_ONLY=1 GI_HEIGHT=64 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 96 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do
