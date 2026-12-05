@@ -51,7 +51,7 @@ struct CloudParams {
 	float4 origin;         // 192 xy the camera's xz in the weather map's space (blocks, wrapped, wind included), zw the same for
 	                       //     the 3D noise (mcopt.shade.clouds.noiseDrift 0.82 x the wind: the clouds boil a little as they drift)
 	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w (storm bases) the storm
-	                       //     deck's relief: the storm amount (0.75 in rain, 1 in thunder) x
+	                       //     deck's relief: the storm amount (0.75 in rain, 1 in thunder, rising before the rain) x
 	                       //     mcopt.shade.clouds.stormRelief; 0 = none (every day without rain: the same picture as before)
 	float4 light;          // 224 rgb irradiance from the light reaching the cloud layer (sun or moon; before exposure), w 1 sun
 	float4 lightDir;       // 240 xyz toward the light (unit), w M3.1 dev bits (mcopt.shade.clouds.dev; CLOUD_DEV_*)
@@ -288,7 +288,7 @@ kernel void cloud_bake_weather(texture2d<half, access::write> out [[texture(0)]]
 #define CLOUD_DETAIL_SCALE (1.0 / 60.0)
 #define CLOUD_NOISE_TEXEL (120.0 / 64.0) // blocks per texel of the billow noise
 // (storm bases) The rain's closed deck seen from below was one evenly lit grey sheet: every column is thick, so the light from
-// below (ambBottom, the same everywhere) is all a base shows. With wind.w > 0 (rain, thunder) a base
+// below (ambBottom, the same everywhere) is all a base shows. With wind.w > 0 (rain, thunder, the minutes before them) a base
 // is darker the more cloud stands above it (cloudSampleLight): dark masses with lighter seams, as a storm's deck has.
 // CLOUD_STORM_SHADE: the most of the light from below a base loses, from none where CLOUD_STORM_U0 of a full column stands
 // above it to all of that from CLOUD_STORM_U1 (the share, not the optical depth: that one is past 10 under the whole deck

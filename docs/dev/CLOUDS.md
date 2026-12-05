@@ -253,6 +253,13 @@ render3dHud -> ShadePost.beforeHand hooks:
 
 ## 4. How it works (short)
 
+- **Coherent weather** (2026-12, `mcopt.shade.clouds.coherent`, live, default true; CPU only, `CloudWeather`): the daily
+  weather follows the game's. The clouds gather over the 3 minutes before rain (single player only: the world's rain timer,
+  which servers don't send) to a nearly closed sky (coverage 0.95) and break up over 150 s after it (0.95 / 0.81 at 20 / 75 s
+  after the last drop on a day whose own coverage is 0.53), instead of the deck coming out of the day's sky and going back
+  into it within seconds. The camera biome's humidity shifts the coverage (-0.25 over a desert, +0.18 over a jungle, followed
+  over 45 s) and the hour scales it (most at 14:00, least at 02:00, by 10 to 25 % with the day's warmth). Each day keeps its
+  own hashed values. false = the daily weather alone; the benchmarks and the offline preview pin it false.
 - **Slab on a curved world**: base..top (vanilla cloud height + 8 .. +150), altitude along a ray `y0 + t dy + t^2 (1 - dy^2) / 2R`
   with R = 40 000 blocks, so the layer bends down to the horizon (clouds reach it) and a high camera sees over it.
 - **Density** (blocks): the 512^2 weather map (tile 4096 blocks) gives regional coverage (r) and cumulus cells (g); with the
@@ -274,7 +281,7 @@ render3dHud -> ShadePost.beforeHand hooks:
   except under a closed deck, which has no clear sky behind it).
 - **Storm bases** (2026-12, `mcopt.shade.clouds.stormRelief`, live, default 1): at coverage 1.6 every column of the rain's deck
   is thick, so its underside showed only the light from below (`ambBottom`, the same everywhere) and read as one flat grey
-  sheet. With rain (`wind.w` = `CloudWeather.storm` x the option: 0.75 in rain, 1 in thunder) a base
+  sheet. With rain (`wind.w` = `CloudWeather.storm` x the option: 0.75 in rain, 1 in thunder, rising before the rain) a base
   loses up to 85 % of that light where much cloud stands above it (`cloudSampleLight`: the share of a full column above the
   sample, half from the column's shape, half from the sample's own density, none under 0.15 and all from 0.55): dark masses
   under the cells with ragged, lighter seams between them, which keep the brightness the flat deck had. Sky looking up in a

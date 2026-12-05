@@ -43,6 +43,23 @@ public final class CloudWeather {
 	private float lastClearDays = -1f;
 	/** (clear skies) clearSky's answer this frame. */
 	private final float[] clearOut = new float[2];
+	/** (coherent weather) The temperate biomes' humidity on ShadeVl.biomeHumidity's scale: no bias on the coverage. */
+	public static final float TEMPERATE = 0.6f;
+	/**
+	 * (coherent weather) What the game knows about the weather around the player, set before update (ShadeClouds); the defaults
+	 * leave the daily weather alone. rainSoon: 0..1, how near the next rain is, where the client can know it (the single-player
+	 * world's rain timer over its last minutes). biomeHumidity: the camera's biome, 0 arid .. 1 jungle.
+	 */
+	public float rainSoon, biomeHumidity = TEMPERATE;
+	/** (coherent weather) The biome's humidity as the sky follows it (BIOME_SECONDS), and the rain's memory once it stops (AFTER_SECONDS). */
+	private float biome = TEMPERATE, after;
+	/**
+	 * (coherent weather) How much of the biome's humidity (around TEMPERATE) goes into the coverage; over how long the sky
+	 * follows a new biome (a border is crossed in a step, a sky changes with the region); how long the rain's clouds take to
+	 * break up after the last drop; and the coverage they gather to before the rain and break up from after it (under 1: only
+	 * the rain itself merges the cells into the deck).
+	 */
+	static final float BIOME_GAIN = 0.5f, BIOME_SECONDS = 45f, AFTER_SECONDS = 150f, GATHER_COVER = 0.95f;
 
 	/** Day values: humidity, warmth, wind, cirrus, wind angle (radians), altocumulus (2026-11), clear-day roll (clear skies). */
 	static float[] day(long day, long seed) {
@@ -118,6 +135,17 @@ public final class CloudWeather {
 	}
 
 	/**
+	 * (coherent weather) The daily weather's coverage where and when the player is. The clouds build through the day to
+	 * mid-afternoon (14:00) and thin out through the night (least at 02:00), by 10 % on a cool day to 25 % on a warm one
+	 * (convection); dry biomes open the sky and humid ones crowd it (BIOME_GAIN around the temperate 0.6: -0.25 over a desert,
+	 * +0.18 over a jungle). u: the day's fraction from sunrise. 0.02..0.9: under 1, where only rain merges the cells.
+	 */
+	public static float coherentCover(float cov, float warmth, float u, float biome) {
+		float day = 1f + (0.10f + 0.15f * warmth) * (float) Math.sin(6.2831853f * (u - 0.08f));
+		return Math.max(0.02f, Math.min(cov * day + BIOME_GAIN * (biome - TEMPERATE), 0.9f));
+	}
+
+	/**
 	 * (clear skies) The daily weather's humidity at midnight of night day (between day and day + 1), 0..1: how cloudy that night
 	 * is, before the clear days and rain. Symmetric about 0.5 (a blend of two uniform days). For dims.AuroraNights.
 	 */
@@ -145,6 +173,11 @@ public final class CloudWeather {
 		if (VANILLA_DIRECTION) { dx = 1f; dz = 0f; dl = 1f; }
 		// fair-weather days stay open; humid ones crowd; warm humid windy days tower
 		float cov = baseCover(humidity, warmth);
+		// (coherent weather) where and when the player is: the biome (the sky follows a new one over BIOME_SECONDS) and the hour
+		boolean coherent = CloudConfig.coherent();
+		if (!this.started || snap || !coherent) this.biome = coherent ? this.biomeHumidity : TEMPERATE;
+		else this.biome += (this.biomeHumidity - this.biome) * (1f - (float) Math.exp(-Math.max(dt, 0f) / BIOME_SECONDS));
+		if (coherent) cov = coherentCover(cov, warmth, u, this.biome);
 		float typ = clamp01(0.15f + 0.75f * humidity * warmth + 0.35f * wind - 0.1f);
 		float cirrusAmount = clamp01(cir * 1.3f - 0.25f) * (1f - 0.5f * humidity) + 0.1f;
 		// (2026-11) the altocumulus: none on about one day in six, a full field on about one in six, some in between; less on humid
@@ -171,11 +204,18 @@ public final class CloudWeather {
 		altoAmount *= 1f - clear;
 		cirrusAmount *= 1f - 0.6f * clear;
 		// (overcast) rain: the sky closes into one continuous deck (coverage above 1), darker; thunder: towering storm clouds
+		// (coherent weather) the rain announces itself (single player: its timer's last minutes) and leaves slowly (its memory
+		// fades over AFTER_SECONDS): the clouds gather to a nearly closed sky before the first drop and break up from one after
+		// the last, instead of the deck coming out of the day's sky, and going back into it, in a few seconds. On a clear day too
+		this.after = !this.started || snap || !coherent ? rain : Math.max(rain, this.after - Math.max(dt, 0f) / AFTER_SECONDS);
+		float soon = coherent ? smoothstep(0f, 1f, this.rainSoon) : 0f, gather = coherent ? Math.max(soon, smoothstep(0f, 1f, this.after)) : 0f;
+		cov = lerp(cov, Math.max(cov, GATHER_COVER), gather);
+		cirrusAmount = lerp(cirrusAmount, Math.max(cirrusAmount, 0.8f), soon); // the high veil comes first
 		cov = cov + (RAIN_COVER - cov) * rain;
 		typ = lerp(typ, 0.9f, thunder);
-		typ = lerp(typ, Math.max(typ, 0.55f), rain);
-		float stormy = Math.max(rain * 0.75f, thunder);
-		speed *= 1f + 0.8f * rain + 0.6f * thunder;
+		typ = lerp(typ, Math.max(typ, 0.55f), Math.max(rain, gather));
+		float stormy = Math.max(Math.max(rain * 0.75f, thunder), 0.4f * soon); // (coherent weather) the bases darken before the rain
+		speed *= 1f + 0.8f * Math.max(rain, 0.5f * soon) + 0.6f * thunder; // ... and the wind picks up
 		if (CloudConfig.COVERAGE >= 0f) cov = clamp01(CloudConfig.COVERAGE);
 		if (CloudConfig.TYPE >= 0f) typ = clamp01(CloudConfig.TYPE);
 		speed *= CloudConfig.wind(); // (1.1: live)

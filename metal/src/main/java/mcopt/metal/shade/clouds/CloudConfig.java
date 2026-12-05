@@ -46,8 +46,8 @@ import mcopt.metal.shade.Shade;
  * <li>(1.1, live) {@code mcopt.shade.user.cloudCoverage} (0: -0.5..0.5 on the day's coverage), {@code .cloudType} (-1 = the
  * day's), {@code .cloudBrightness} (1), {@code .cloudOpacity} (1), {@code .cirrusAmount} (1): the player's cloud settings.</li>
  * <li>(live) {@code mcopt.shade.user.clearDays} (0.35, 0..1): the share of days (and their nights) that are clear.</li>
- * <li>(live) {@code mcopt.shade.clouds.stormRelief} (1, 0..1): the rain's deck with dark masses and lighter seams (0 = evenly
- * lit).</li>
+ * <li>(live) {@code mcopt.shade.clouds.coherent} (true): the daily weather follows the game's (clouds gather before rain and
+ * break up after it); {@code .stormRelief} (1, 0..1): the rain's deck with dark masses and lighter seams (0 = evenly lit).</li>
  * <li>{@code mcopt.shade.clouds.gpuTimer} (false) / {@code .log} (false): a log line every 2 s with the passes' GPU ms and
  * the weather.</li>
  * </ul>
@@ -280,6 +280,16 @@ public final class CloudConfig {
 	 */
 	public static float clearDays() {
 		return Live.f("mcopt.shade.user.clearDays", 0.35f, 0f, 1f);
+	}
+
+	/**
+	 * (coherent weather) live: mcopt.shade.clouds.coherent (true): the daily weather follows the game's. The clouds gather
+	 * before the rain (single player, where the world's rain timer is known) and break up slowly after it, dry biomes get
+	 * clearer skies and humid ones cloudier, and the clouds build through the day and thin out at night (CloudWeather). false =
+	 * the daily weather alone, as before (the benchmarks and the offline preview pin it: their results stay comparable).
+	 */
+	public static boolean coherent() {
+		return Live.b("mcopt.shade.clouds.coherent", true);
 	}
 
 	/** (1.1) live, new: mcopt.shade.user.cirrusAmount (1, 0..2): a multiplier on the cirrus layer's coverage. */
