@@ -315,10 +315,17 @@ public final class ShadeOptions {
 			toggle(U + "moonPhases", "Fases de la luna", "Moon phases", "No = siempre luna llena.", "Off = always a full moon.", true),
 			pct(U + "sunSize", "Tamaño del sol", "Sun size", "Tamaño del disco del sol (las sombras no cambian).", "Size of the sun's disc (shadows don't change).", 30, 400, 100),
 			pct(U + "moonSize", "Tamaño de la luna", "Moon size", "Tamaño del disco de la luna.", "Size of the moon's disc.", 30, 400, 100),
-			toggle("mcopt.shade.stars", "Cielo propio", "Shader sky", "Luna con fases, estrellas y Vía Láctea del shader. No = las de Minecraft.",
-				"The shader's moon with phases, stars and Milky Way. Off = Minecraft's.", true),
+			toggle("mcopt.shade.stars", "Cielo propio", "Shader sky", "Estrellas y Vía Láctea del shader. No = las de Minecraft (y también su luna, salvo que elijas Luna del shader).",
+				"The shader's stars and Milky Way. Off = Minecraft's stars (and its moon too, unless you set Shader moon).", true),
 			toggle("mcopt.shade.sun", "Sol del shader", "Shader sun", "El disco del sol del shader. No = el sol de Minecraft o de tu resource pack.",
-				"The shader's sun disc. Off = Minecraft's sun, or your resource pack's.", true));
+				"The shader's sun disc. Off = Minecraft's sun, or your resource pack's.", true),
+			// (pack moon) unset, the moon follows "Shader sky", which decided it before this option existed (ShadeLook.ownMoon)
+			toggle("mcopt.shade.moon", "Luna del shader", "Shader moon", "La luna con fases del shader. No = la luna de Minecraft o de tu resource pack, bajo las estrellas del shader.",
+				"The shader's moon with phases. Off = Minecraft's moon, or your resource pack's, under the shader's stars.", () -> Live.b("mcopt.shade.stars", ShadeConfig.STARS)),
+			num("mcopt.shade.sunTexGain", "Brillo del sol del pack", "Pack sun brightness", "Brillo del sol de Minecraft o de tu resource pack (con Sol del shader en No).",
+				"Brightness of Minecraft's or your resource pack's sun (Shader sun off).", 1, 400, () -> 15, 1, ""),
+			pct("mcopt.shade.moonTexGain", "Brillo de la luna del pack", "Pack moon brightness", "Brillo de la luna de Minecraft o de tu resource pack (con Luna del shader en No).",
+				"Brightness of Minecraft's or your resource pack's moon (Shader moon off).", 10, 1000, 100));
 
 		page("Agua", "Water", "Color, olas, reflejos, espuma y vista bajo el agua.", "Colour, waves, reflections, foam and underwater view.",
 			choice("mcopt.shade.water.color", "Color", "Colour", "Natural: el color de cada bioma, como en Minecraft. Los demás: el mismo color en todo el mundo.",
