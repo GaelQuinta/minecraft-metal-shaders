@@ -94,6 +94,14 @@ struct ShadeFrame {
 	                            //      grass tops hold about a third of the puddles, shallower
 };
 
+// (new moon) the sun's or moon's mirrored glint relative to the light it shines with: 1 by day; by night the moon disc's
+// brightness (moonDirWorld.w, 0 new .. 1 full) over the moonlight's (0.35 + 0.65 phase, ShadeSky.moonIntensity), so the new
+// moon, which has no disc in the sky, leaves no road on the water either
+static inline float shadeGlintDisc(constant ShadeFrame &f) {
+	float p = f.moonDirWorld.w;
+	return f.lightDirWorld.w > 0.5 ? 1.0 : p / (0.35 + 0.65 * p);
+}
+
 // (2026-10-11, ShadeFrame.wxLine) how much of the snow cover (x) and of the rain's wetness and puddles (y) reaches a surface at
 // absolute height yAbs: snow above the camera biome's snow line (blended over the game's +-8 blocks of noise), rain fully up to
 // the line and fading over the 16 blocks above it (rain still falls on some columns there; better wet than white)
