@@ -754,15 +754,16 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 // it. The drops are a curtain of rain as well: grey with the sky's light, it takes a share of what lies behind it, most low
 // over the horizon opposite the sun (the eye looks through the most rain there; the horizon's own haze stands in front of
 // it), less higher up and to the sides: the dark ground a bow stands out against. Rain hangs under the clouds, between the
-// eye and them, so the sky draws all of this over its clouds (sky.fs.metal) and the land hides its feet. The shower has moved off, though: where the clouds' base is nearer than its
-// near edge the eye reaches no drop under them, and the bow fades toward its top with the eye close under the clouds (user6.w,
+// eye and them, so the sky draws all of this over its clouds (sky.fs.metal). The rings' light reaches distant terrain
+// through its air fog (rainbowLand). Where the clouds' base is nearer than the shower's near edge the
+// eye reaches no drop under them, and the bow fades toward its top with the eye close under the clouds (user6.w,
 // the base's height over the eye in shower distances). The sun it stands opposite of is user6.yz, not the frame's: a
 // Minecraft day lasts twenty minutes, its sun moves 0.3 degrees a second, and a bow that followed it rose or sank by 18
 // degrees a minute, so it keeps the place it formed at (weather.Rainbow). (As it first was, added last over the land too, it
 // showed in patches against the near clouds and seemed to ride toward the player with them; behind every cloud, as it was
-// next, a clouded sky hid it; behind the near clouds only, they still covered its top.) Own code and constants; the colours
-// are three smooth bands (red, with a little of it again at the violet end, green and blue) across the bow's width t (0
-// inside, 1 outside), faded out at both edges, the outer one sharper.
+// next, a clouded sky hid it; behind the near clouds only, they still covered its top.) Own code and constants. The legacy
+// colours are three bands (red, with a little of it again at the violet end, green and blue) across the bow's width t
+// (0 inside, 1 outside), faded out at both edges, the outer one sharper.
 #define SHADE_RAINBOW_GAIN 0.15 // the bow's radiance over the sun's light at the ground, at full strength and 100 % (0.20 was
                                  // too strong next to the sky in game: 75 % of it read as the natural bow)
 #define SHADE_RAINBOW_SECOND 0.2 // the secondary bow's light over the primary's
@@ -782,9 +783,33 @@ static inline float3 shadeBowColour(float t) {
 		1.15 * shadeBowBand((t - 0.24) / 0.30));
 	return c * (smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.93, t));
 }
-static __attribute__((noinline)) float4 shadeRainbow(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
+static inline float4 shadeBowProfile(float t, constant ShadeLook &L) {
+	if (L.rainbow.x <= 0.5) return float4(shadeBowColour(t), 0.0);
+	// Overlap the channel responses across the band, like a spectrum blurred by a spread of drop sizes. The weaker
+	// red response at the inner end gives violet as it overlaps blue.
+	float r = shadeBowBand((t - 0.88) / 0.47), v = shadeBowBand((t - 0.08) / 0.29);
+	float g = shadeBowBand((t - 0.55) / 0.45), b = shadeBowBand((t - 0.24) / 0.40);
+	float fade = smoothstep(0.0, 0.18, t) * (1.0 - smoothstep(0.89, 1.0, t));
+	// The red crest gets a narrow lift and less green overlap. Keep more of the blue trim through its outer fade,
+	// where pink reappeared as the trim fell away. Both the lift and trim ease back into the original overlap toward yellow.
+	float crest = shadeBowBand((t - 0.92) / 0.20);
+	float3 colour = float3(1.12 * r + 0.43 * v + 0.16 * crest, (0.91 * g + 0.045 * r) * (1.0 - 0.90 * crest), 0.96 * b);
+	float mask = r * fade, keep = 1.0 - mask;
+	keep *= keep;
+	return float4(colour * fade, mix(0.90 * mask, 1.0 - keep * keep, crest));
+}
+static inline float shadeRainbowCos(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
 	// the cosine of the angle from the point opposite the bow's sun (user6.yz along the sun's path, tilted as the frame's)
-	float c = -dot(dir, float3(L.user6.y, L.user6.z * f.sunPath.y, L.user6.z * f.sunPath.x));
+	return -dot(dir, float3(L.user6.y, L.user6.z * f.sunPath.y, L.user6.z * f.sunPath.x));
+}
+static inline float4 shadeRainbowRings(float a, constant ShadeLook &L) {
+	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
+	if (t1 > 0.0 && t1 < 1.0) return shadeBowProfile(t1, L);
+	if (t2 > 0.0 && t2 < 1.0) return shadeBowProfile(t2, L) * SHADE_RAINBOW_SECOND;
+	return float4(0.0);
+}
+static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	float c = shadeRainbowCos(dir, f, L);
 	if (dir.y <= -0.2 || f.lightDirWorld.w < 0.5 || c < 0.17) return float4(0.0); // by day only
 	// the drops the eye reaches under the clouds: fewer where the clouds' base is nearer than the shower; and down to the land
 	// that hides the bow's feet (from a hill the sky shows below the horizon)
@@ -798,15 +823,48 @@ static __attribute__((noinline)) float4 shadeRainbow(float3 dir, constant ShadeF
 	// the bow: 55 .. 39 degrees, .. 15.6 with the veil inside
 	if (c < 0.574 || c > 0.963) return float4(light, dark);
 	float a = acos(c) * 57.29578;
-	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
-	float3 bow = float3(0.0);
-	if (t1 > 0.0 && t1 < 1.0) bow = shadeBowColour(t1);
-	else if (t2 > 0.0 && t2 < 1.0) bow = shadeBowColour(t2) * SHADE_RAINBOW_SECOND;
-	// the veil inside the primary: whole up to its colours, gone 24 degrees further in; and a rosy edge under the violet, 5 degrees
-	// wide (the supernumerary bows, too fine to tell apart)
-	float veil = saturate(1.0 - (39.6 - a) / 24.0), edge = saturate(1.0 - (39.6 - a) / 5.0);
-	bow += SHADE_RAINBOW_VEIL * (veil * veil + float3(2.0, 1.44, 2.0) * (edge * edge)) * (1.0 - smoothstep(39.6, 42.2, a));
+	float4 rings = shadeRainbowRings(a, L);
+	float3 bow = rings.rgb;
+	float veil = saturate(1.0 - (39.6 - a) / 24.0);
+	if (L.rainbow.x > 0.5) {
+		bow += SHADE_RAINBOW_VEIL * veil * veil * (1.0 - smoothstep(39.0, 41.1, a));
+		// Red light over a blue sky reads pink. At the red lobe only, trim the blue above green in the light behind
+		// the curtain. With a grey or warm background there is no blue excess to take away.
+		light.b -= max(0.0, sky.b - sky.g) * (1.0 - dark) * saturate(rings.w * L.user6.x * reach);
+	} else {
+		// the legacy veil's rosy edge under the violet, 5 degrees wide (the supernumerary bows, too fine to tell apart)
+		float edge = saturate(1.0 - (39.6 - a) / 5.0);
+		bow += SHADE_RAINBOW_VEIL * (veil * veil + float3(2.0, 1.44, 2.0) * (edge * edge)) * (1.0 - smoothstep(39.6, 42.2, a));
+	}
 	return float4(light + f.sunColor.rgb * bow * (SHADE_RAINBOW_GAIN * L.user6.x * reach), dark);
+}
+
+// (rainbowLand) The rings' light from the part of the shower in front of a distant surface. The cloud ceiling and the
+// surface both stop the ray through the drops. Added to the terrain's air fog before exposure and foreground clouds, with
+// none of the broad sky curtain or inner veil. Even with a shower starting at the eye, the first 96 blocks stay clear.
+static __attribute__((noinline)) float3 shadeRainInscatter(float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	if (f.flags.x != SHADE_DIM_OVERWORLD || f.flags.y != 0 || f.fogColor.a >= 0.5 || f.lightDirWorld.w < 0.5
+		|| (L.clouds0.w > 0.5 && L.clouds0.x <= 0.0) || shadeAirSun(L) <= 0.0) return float3(0.0);
+	float near = L.rainbow.z;
+	float3 ray = p - shadeEye(f.invViewProj); // the same eye as the sky's, including view bobbing
+	float d2 = dot(ray, ray), start = max(96.0, near);
+	if (d2 <= start * start) return float3(0.0);
+	float invDist = rsqrt(d2);
+	float3 dir = ray * invDist;
+	if (dir.y <= -0.2) return float3(0.0);
+	float c = shadeRainbowCos(dir, f, L);
+	// Cosines of 54.6..50.2 and 42.8..39.6 degrees, rounded out so the shared ring profile owns the edges.
+	if (c < 0.57928 || c > 0.77052 || (c > 0.64012 && c < 0.73372)) return float3(0.0);
+	float d = d2 * invDist;
+	float showerEnd = min(d / max(near, 1e-3), L.user6.w / max(dir.y, 1e-3));
+	float reach = smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd) * smoothstep(-0.2, -0.03, dir.y) * smoothstep(96.0, 192.0, d);
+	if (reach <= 0.0) return float3(0.0);
+	float3 bow = shadeRainbowRings(acos(c) * 57.29578, L).rgb;
+	return f.sunColor.rgb * bow * (0.55 * SHADE_RAINBOW_GAIN * L.user6.x * L.rainbow.y * reach * shadeAirSun(L));
+}
+static inline float3 shadeRainbowFog(float3 radiance, float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	if (L.rainbow.y <= 0.0 || L.user6.x <= 0.0) return radiance;
+	return radiance + shadeRainInscatter(p, f, L);
 }
 
 #endif

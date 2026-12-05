@@ -56,7 +56,7 @@ static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSm
 	// (rainbow) the shower's drops hang under the clouds, between the eye and them: their light (the bow) and their curtain
 	// over the sky and its clouds (shadeRainbow, shade_m2.metal)
 	if (sl.user6.x > 0.0) {
-		float4 bow = shadeRainbow(dir, sf, sl);
+		float4 bow = shadeRainbow(dir, sky, sf, sl);
 		sky = sky * (1.0 - bow.a) + bow.rgb;
 	}
 	float vanillaSky = dir.y <= 0.0 ? 1.0 : saturate(min(16.0 / max(dir.y, 1e-3), 512.0) / max(sf.fogSky.x, 1.0));
