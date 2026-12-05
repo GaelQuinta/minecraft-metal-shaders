@@ -434,6 +434,8 @@ public final class ShadeOptions {
 		page("Clima", "Weather", "Suelo mojado, charcos, nieve, lluvia y relámpagos.", "Wet ground, puddles, snow, rain and lightning.",
 			pct(U + "wetness", "Suelo mojado", "Wet ground", "Qué tan mojado se ve todo con la lluvia.", "How wet things look in the rain.", 0, 200, 100),
 			pct(U + "puddles", "Charcos", "Puddles", "Cuántos charcos se forman.", "How many puddles form.", 0, 200, 100),
+			pct(U + "rainbow", "Arcoíris", "Rainbow", "El arcoíris que sale después de la lluvia, con el sol bajo y a tu espalda. 0 = ninguno.",
+				"The rainbow that comes out after rain, with a low sun behind you. 0 = none.", 0, 200, 100),
 			pct(U + "snow", "Nieve acumulada", "Snow cover", "Cuánta nieve se junta al nevar.", "How much snow builds up.", 0, 200, 100),
 			toggle("mcopt.shade.wetAll", "Todo se moja", "Everything gets wet", "Con lluvia, todo el suelo al aire libre se moja (no solo los charcos).",
 				"In rain all open ground gets wet (not just puddles).", true),

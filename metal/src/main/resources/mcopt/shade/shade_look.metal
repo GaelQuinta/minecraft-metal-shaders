@@ -101,6 +101,11 @@ struct ShadeLook {
 	// (user.moonSize), w (moon halo) the glow around the moon (user.moonHalo; 0 = none). While the moon is kept, sunGeom.z is
 	// its texture's disc (PackMoon): the stars hide behind it
 	float4 user5;          // 1168
+	// (rainbow) x how much of the rainbow shows (0 = none: after rain, with the sun out and low, weather.Rainbow; times
+	// user.rainbow), yz the sun it stands opposite of along the sun's path (x along the world's x, y up the path: the sun it
+	// formed under, not the frame's), w the clouds' base over the eye in shower distances (the eye reaches no drop under clouds
+	// nearer than the shower; 0 = no bow). The sky adds it over its clouds (sky.fs.metal, shadeRainbow in shade_m2.metal)
+	float4 user6;          // 1184
 };
 
 // ShadeLook.tier.y feature bits

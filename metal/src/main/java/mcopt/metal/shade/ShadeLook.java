@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (user5 at 1168 = 1184 bytes). */
-	public static final int SIZE = 1184;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (user6 at 1184 = 1200 bytes). */
+	public static final int SIZE = 1200;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -51,7 +51,10 @@ public final class ShadeLook {
 		FANTASY_POST = 1152,
 		// (pack moon) Minecraft's own sun and moon textures while the player keeps them: x the kept moon's brightness (0 = the sky's
 		// own moon), y the kept sun quad's size, z the kept moon quad's, w the moon's halo (shade_look.metal user5)
-		USER5 = 1168;
+		USER5 = 1168,
+		// (rainbow) x how much of the rainbow shows (weather.Rainbow; 0 = none), yz the sun it stands opposite of along the sun's
+		// path, w the clouds' base over the eye in shower distances (shade_look.metal user6)
+		USER6 = 1184;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -424,6 +427,16 @@ public final class ShadeLook {
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
 		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
+		// (rainbow) x how much of the bow shows this frame: the weather's (after rain, weather.Rainbow) times user.rainbow (live).
+		// yz the sun it stands opposite of, along the sun's path (x along the world's x, y up the path): the one it formed under,
+		// not this frame's (weather.Rainbow). w the eye's reach under the clouds: the shower's near edge is
+		// mcopt.shade.rainbowNear blocks away (live, 60), its far one three times that, and where the clouds' base is nearer
+		// along a ray the eye reaches no drop under them; the base's height over the eye in those units (0 with the eye in or
+		// over the clouds; all of the bow where these clouds don't draw, and with the key at 0)
+		float bowBase = mcopt.metal.shade.clouds.ShadeClouds.layerBase(), bowNear = Live.f("mcopt.shade.rainbowNear", 60f, 0f, 1e6f);
+		float bowReach = Float.isNaN(bowBase) || bowNear <= 0f ? 1e6f : Math.max(bowBase - (float) f.cameraY, 0f) / bowNear;
+		put4(b, USER6, mcopt.metal.shade.weather.Rainbow.amount(), mcopt.metal.shade.weather.Rainbow.placeX(f.sunDir.x),
+			mcopt.metal.shade.weather.Rainbow.placeY(f.sunDir.x), bowReach);
 		float[] l = f.sky.light;
 		put4(b, SUN_ART, l[0], l[1], l[2], 1f);
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);

@@ -282,6 +282,12 @@ public final class ShadeFrameUpdater {
 				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
 		}
 
+		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
+		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
+			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
+			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
+			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap);
+
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;

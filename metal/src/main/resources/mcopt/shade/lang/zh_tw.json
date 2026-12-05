@@ -315,6 +315,8 @@
   "How wet things look in the rain.": "雨中物體看起來的潮溼程度。",
   "Puddles": "水坑",
   "How many puddles form.": "形成水坑的多少。",
+  "Rainbow": "彩虹",
+  "The rainbow that comes out after rain, with a low sun behind you. 0 = none.": "雨後出現的彩虹，需要太陽較低並在你身後。0 = 不顯示。",
   "Snow cover": "積雪",
   "How much snow builds up.": "積雪的多少。",
   "Everything gets wet": "處處淋溼",

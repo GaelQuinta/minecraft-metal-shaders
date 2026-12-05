@@ -214,6 +214,9 @@ ARGS=("-Dmcbench.out=$RD" "-Dmcbench.scenes=$SCENES" "-Dmcbench.seconds=$SECONDS
 ARGS+=("-Dmcopt.shade.user.clearDays=0")
 # (coherent weather) and without the biome's and the hour's share of the coverage, for the same reason
 ARGS+=("-Dmcopt.shade.clouds.coherent=false")
+# (rainbow) and no rainbow: after a rain scene it would show in the next ones' sky for minutes, and their pictures and the
+# sky's cost would depend on the scene before
+ARGS+=("-Dmcopt.shade.user.rainbow=0")
 [ $GPU_TIMES = 1 ] && ARGS+=("-Dmcopt.metal.gpuTimes=true")
 # per-instance base flags (the wrapper drops Prism's own -Dmcopt.* args, so they must come from here)
 [ "$INSTANCE" = "mcopt DEV-IRIS" ] && ARGS+=("-Dmcopt.metal=false" "-Dmcopt.chunk.mesh=air,bounds,vis,biome")

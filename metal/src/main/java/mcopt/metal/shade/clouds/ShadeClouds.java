@@ -171,6 +171,22 @@ public final class ShadeClouds {
 	}
 
 	/**
+	 * (rainbow) The sky's coverage as of the last frame these clouds drew (CloudWeather; above 1 = the rain's deck), NaN while
+	 * they don't (vanilla's clouds, or none): for weather.Rainbow, which runs before update in the frame.
+	 */
+	public static float skyCoverage() {
+		return ON && !failed && wasActive ? WEATHER.coverage : Float.NaN;
+	}
+
+	/**
+	 * (rainbow) The cumulus layer's base (absolute y) as of the last frame these clouds drew, NaN while they don't: for the bow's
+	 * place among the clouds (ShadeLook.user6.y).
+	 */
+	public static float layerBase() {
+		return ON && !failed && wasActive ? PARAMS.base : Float.NaN;
+	}
+
+	/**
 	 * (dark nights) The share of the direct light these clouds keep from the land, on average: their shadows' strength (before the
 	 * low light's fade, CloudParams.shadowStrength) x the covered share of the sky (the coverage up to 1: the rain's deck covers
 	 * it all, and keeps covering it for the minutes it takes to break up). 0 while they don't draw or cast no shadows. As of the
