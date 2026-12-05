@@ -42,8 +42,8 @@ takes under 20 s on an M1 Max:
 - When a check fails, run it on `main` before debugging your change. Not every script under `tools/` has kept up with
   the shaders: several benches and one-off checks no longer run, and `tools/lang/check.py` also lists the entries that
   were already missing (compare the counts).
-- The scripts that need LWJGL look for it in PrismLauncher's `libraries` folder, or where `LWJGL_DIR` points.
-  `tools/shade/clouds/run.sh` also looks in the official launcher's.
+- The scripts that need LWJGL look for it in PrismLauncher's `libraries` folder, or where `LWJGL_DIR` points. The cloud
+  preview's and lightingcheck's `run.sh` also look in the official launcher's.
 
 ## Before diagnosing or optimising
 
