@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyPost at 1152 = 1168 bytes). */
-	public static final int SIZE = 1168;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (user5 at 1168 = 1184 bytes). */
+	public static final int SIZE = 1184;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -48,7 +48,10 @@ public final class ShadeLook {
 		// (fantasy style, Fantasy) x the soft terminator's softness, y the shaded side's violet fill, z the block light's extra reach
 		FANTASY = 1136,
 		// (fantasy style, post) x the split-tone grade's strength, y the shadow toe's lift, z the bloom-vignette coupling
-		FANTASY_POST = 1152;
+		FANTASY_POST = 1152,
+		// (pack moon) Minecraft's own sun and moon textures while the player keeps them: x the kept moon's brightness (0 = the sky's
+		// own moon), y the kept sun quad's size, z the kept moon quad's (shade_look.metal user5)
+		USER5 = 1168;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -369,6 +372,15 @@ public final class ShadeLook {
 		this.features = bits;
 	}
 
+	/**
+	 * (pack moon) The sky draws its own moon (mcopt.shade.moon, live); false = Minecraft's, or the resource pack's, is kept and
+	 * drawn in HDR behind the clouds (celestial.fs.metal). Unset, it follows "Shader sky" (mcopt.shade.stars), which decided the
+	 * moon too before this option existed: a player who had turned the shader's sky off keeps Minecraft's moon.
+	 */
+	public static boolean ownMoon() {
+		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -384,8 +396,13 @@ public final class ShadeLook {
 			// w (FT2.10): the torch light's caustics on the bottom of water (mcopt.shade.water.torchCaustics, live; 0 = FT2.9)
 			Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.torchCaustics", 1f), 0f));
 		// (1.1) user.sunSize / user.moonSize: the discs (and what is masked around them); the soft shadows keep the real sun's size (user0.x)
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_RADIUS * Live.f(U + "sunSize", 1f, 0.3f, 4f), MOON_RADIUS * Live.f(U + "moonSize", 1f, 0.3f, 4f),
+		// (pack moon) while Minecraft's / the resource pack's moon is kept (mcopt.shade.moon=false, live), z is that texture's disc
+		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
+		float sunSize = Live.f(U + "sunSize", 1f, 0.3f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.3f, 4f);
+		boolean ownMoon = ownMoon();
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_RADIUS * sunSize, ownMoon ? MOON_RADIUS * moonSize : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, 0f);
 		float[] l = f.sky.light;
 		put4(b, SUN_ART, l[0], l[1], l[2], 1f);
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
