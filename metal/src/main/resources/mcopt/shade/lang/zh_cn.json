@@ -37,6 +37,8 @@
   "How deep the light's colour is (gold at sunset).": "光线颜色的浓度（日落时为金色）。",
   "Night brightness": "夜间亮度",
   "More or less light at night, in exposure steps.": "夜间增减光照，以曝光档位计。",
+  "Night adaptation": "夜间适应",
+  "How far the eye adapts when the night gets darker than its moon: at dusk and dawn, under clouds, in rain and storms. 0 = as dark as before.": "当夜晚比月光更暗时（黄昏与黎明、云层下、雨天和雷暴）眼睛适应的程度。0 = 和以前一样暗。",
   "Improved lighting": "改进光照",
   "Warm bounce light, softer torches and cool caves. Off = the early lighting model.": "暖色反射光、更柔和的火把和冷色洞穴。关 = 早期光照模型。",
   "Torches and caves": "火把与洞穴",

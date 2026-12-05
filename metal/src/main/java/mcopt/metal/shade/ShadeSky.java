@@ -116,15 +116,18 @@ public final class ShadeSky {
 		return 0.1193662f * (1f - g2) * (1f + mu * mu) / ((2f + g2) * (float) Math.pow(Math.max(1f + g2 - 2f * g * mu, 1e-4f), 1.5));
 	}
 
-	/** shadeScatter: radiance along unit dir (x, y, z) from a light of intensity at unit lightDir; adds into out[0..2]. */
-	static void scatter(float dx, float dy, float dz, float lx, float ly, float lz, float intensity, float mie, float[] tint, float[] out) {
+	/**
+	 * shadeScatter: radiance along unit dir (x, y, z) from a light of intensity at unit lightDir; adds into out[0..2]. forward:
+	 * how much of the haze's glow around the light shows (1; 0 = the same light scattered evenly, shadeMoonGlow).
+	 */
+	static void scatter(float dx, float dy, float dz, float lx, float ly, float lz, float intensity, float mie, float forward, float[] tint, float[] out) {
 		float r0 = R_GROUND + ALTITUDE;
 		float b = r0 * dy;
 		float tEnd = -b + (float) Math.sqrt(Math.max(b * b - r0 * r0 + R_TOP * R_TOP, 0f));
 		float dg = b * b - r0 * r0 + R_GROUND * R_GROUND;
 		if (dy < 0f && dg > 0f) tEnd = -b - (float) Math.sqrt(dg);
 		float mu = dx * lx + dy * ly + dz * lz;
-		float pr = phaseR(mu), pm = phaseM(mu, MIE_G);
+		float pr = phaseR(mu), pm = 0.0795775f + (phaseM(mu, MIE_G) - 0.0795775f) * forward;
 		float betaM = BETA_M * mie, betaMExt = BETA_M_EXT * mie;
 		float odR = 0, odM = 0, tPrev = 0;
 		float sr0 = 0, sr1 = 0, sr2 = 0, sm0 = 0, sm1 = 0, sm2 = 0;
@@ -168,6 +171,16 @@ public final class ShadeSky {
 		}
 
 		/**
+		 * (storm nights) shadeMoonGlow: how much of the haze's glow around the moon's place in the sky shows. The disc's brightness
+		 * over its light's, as the water's glint (shadeGlintDisc): the new moon keeps 35 % of the light and has no disc, so its
+		 * glow was a bright patch on the horizon around nothing. And none in the rain, whose closed deck hides the moon (the
+		 * rain's haze, mie x4.3, made it a white patch under the clouds).
+		 */
+		float moonGlow() {
+			return this.moonPhase / (0.35f + 0.65f * this.moonPhase) * (1f - this.rain);
+		}
+
+		/**
 		 * Exposure bias by sun height: sunsets and twilight darken (the eye doesn't fully adapt back to day brightness, which
 		 * made a sunset read like an afternoon); 1 by day and at night.
 		 */
@@ -179,9 +192,9 @@ public final class ShadeSky {
 	/** shadeSkyRadiance: sky radiance (linear, pre-exposure, with SKY_BRIGHTNESS) along unit dir into out. */
 	public static void radiance(Sky s, float dx, float dy, float dz, float[] out) {
 		out[0] = out[1] = out[2] = 0f;
-		if (s.sunY > -0.22f) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), WHITE, out);
+		if (s.sunY > -0.22f) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), 1f, WHITE, out);
 		float moon = s.moonIntensity();
-		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), MOON_TINT, out);
+		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), MOON_TINT, out);
 		for (int k = 0; k < 3; k++) out[k] += AIRGLOW[k] * (1f - 0.5f * s.rain);
 		float l = luma(out[0], out[1], out[2]);
 		for (int k = 0; k < 3; k++) out[k] = Math.max(l + (out[k] - l) * SKY_SATURATION, out[k] * 0.5f);

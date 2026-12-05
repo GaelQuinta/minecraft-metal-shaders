@@ -92,6 +92,12 @@ public final class ShadeFrame {
 	public float fogEnvStart, fogEnvEnd = 1e6f, fogRenderStart, fogRenderEnd = 1e6f, fogSkyEnd = 1e6f, fogCloudEnd = 1e6f, hazeDensity = 0.0008f, hazeStrength = 0.45f;
 	public final float[] skyColor = {0.5f, 0.7f, 1f};
 	public float rain, thunder, nightVision, starBrightness;
+	/**
+	 * (dark nights) The share of the direct light the clouds keep from the land, on average (ShadeClouds.groundShade: their
+	 * shadows' strength x the covered share of the sky; 0 without them). A raw input like rain, for ShadeLook's ground meter
+	 * (darkNightEv); not packed.
+	 */
+	public float cloudShade;
 	/** Issue #18: chroma on the side opposite the low sun, 1 keeps the released sky. Stored in zenithColor.w. */
 	public float sunsetAway = 1f;
 	public float cascadeSplit0 = 32, cascadeSplit1 = 128, cascadeTexel0 = 1f / 32f, cascadeTexel1 = 1f / 8f;

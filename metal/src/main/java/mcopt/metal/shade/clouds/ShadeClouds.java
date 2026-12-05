@@ -171,6 +171,17 @@ public final class ShadeClouds {
 	}
 
 	/**
+	 * (dark nights) The share of the direct light these clouds keep from the land, on average: their shadows' strength (before the
+	 * low light's fade, CloudParams.shadowStrength) x the covered share of the sky (the coverage up to 1: the rain's deck covers
+	 * it all, and keeps covering it for the minutes it takes to break up). 0 while they don't draw or cast no shadows. As of the
+	 * last frame, for ShadeFrame.cloudShade.
+	 */
+	public static float groundShade() {
+		if (!(ON && !failed && wasActive) || !CloudConfig.shadows()) return 0f;
+		return CloudConfig.shadowStrength() * CloudConfig.userOpacity() * Math.min(Math.max(WEATHER.coverage, 0f), 1f);
+	}
+
+	/**
 	 * Called once per level frame before the sky pass, after ShadeLook was packed (look: this frame's ShadeLook bytes).
 	 * ctx/enc: the backend context and the frame's native encoder.
 	 */

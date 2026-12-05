@@ -284,7 +284,7 @@ static inline float shadePhaseM(float mu, float g) { // Cornette-Shanks
 
 // Radiance scattered toward the camera along dir by a light of the given intensity from lightDir. mie scales the Mie
 // coefficients (haze, rain). transmittance: of the view ray, through the whole atmosphere (0 toward the ground).
-static float3 shadeScatter(float3 dir, float3 lightDir, float intensity, float mie, thread float3 &transmittance) {
+static float3 shadeScatter(float3 dir, float3 lightDir, float intensity, float mie, float forward, thread float3 &transmittance) {
 	float r0 = SHADE_R_GROUND + SHADE_ALTITUDE;
 	float b = r0 * dir.y;
 	float tEnd = -b + sqrt(max(b * b - r0 * r0 + SHADE_R_TOP * SHADE_R_TOP, 0.0));
@@ -292,7 +292,7 @@ static float3 shadeScatter(float3 dir, float3 lightDir, float intensity, float m
 	bool ground = dir.y < 0.0 && dg > 0.0;
 	if (ground) tEnd = -b - sqrt(dg);
 	float mu = dot(dir, lightDir);
-	float pr = shadePhaseR(mu), pm = shadePhaseM(mu, SHADE_MIE_G);
+	float pr = shadePhaseR(mu), pm = mix(0.0795775, shadePhaseM(mu, SHADE_MIE_G), forward); // forward 0: scattered evenly (1 / 4 pi)
 	float betaM = SHADE_BETA_M * mie, betaMExt = SHADE_BETA_M_EXT * mie;
 	float odR = 0.0, odM = 0.0, tPrev = 0.0;
 	float3 sumR = 0.0, sumM = 0.0;
@@ -367,6 +367,14 @@ static inline float3 shadeSunsetStretch(float3 dir, float3 sun, float sunY, floa
 	return float3(dir.xz * sqrt(max(1.0 - y * y, 0.0) / max(dl, 1e-8)), y).xzy;
 }
 
+// (storm nights) How much of the haze's glow around the moon's place in the sky shows (shadeScatter's forward): the disc's
+// brightness over its light's, as the water's glint (shadeGlintDisc), so the new moon, which has no disc, leaves no bright
+// patch on the horizon either; and none in the rain, whose closed deck hides the moon. ShadeSky.Sky.moonGlow mirrors it.
+static inline float shadeMoonGlow(constant ShadeFrame &f) {
+	float p = f.moonDirWorld.w;
+	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x);
+}
+
 // The sky's radiance along dir (no sun disc): sun and moon scattering, faint airglow, overcast in rain. Linear, pre-exposure.
 // art: M3 sunset art (shadeSunsetGrade) instead of M2's shadeGoldenHour.
 static inline float3 shadeAwaySunset(float3 sky, float3 dir, constant ShadeFrame &f) {
@@ -381,8 +389,8 @@ static float3 shadeSkyRadiance(float3 dir, constant ShadeFrame &f, thread float3
 	float3 sky = float3(0.0);
 	float3 tr = float3(1.0);
 	float mie = f.atmosphere.z;
-	if (f.sunDirWorld.w > -0.22) sky += shadeScatter(dir, f.sunDirWorld.xyz, f.atmosphere.x, mie, tr);
-	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, tr) * float3(0.85, 0.95, 1.25);
+	if (f.sunDirWorld.w > -0.22) sky += shadeScatter(dir, f.sunDirWorld.xyz, f.atmosphere.x, mie, 1.0, tr);
+	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, shadeMoonGlow(f), tr) * float3(0.85, 0.95, 1.25);
 	sky += float3(0.0003, 0.00045, 0.0009) * (1.0 - 0.5 * f.weather.x);  // airglow: the night sky is never black
 	float rain = f.weather.x;
 	float l = shadeLuma(sky);

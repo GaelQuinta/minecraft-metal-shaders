@@ -112,6 +112,17 @@ public final class ShadeLook {
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
 	static final float MID_IN = 0.18f, MID_OUT = 0.20f, WHITE = 12f, SHOULDER = 0.92f;
+	/**
+	 * (dark nights) darkNightEv's levels, as the ground's light before exposure at the night's own exposure (ShadeSky.EXPOSURE_MAX
+	 * with the player's EV): without rain DARK_CLEAR of the same night's clear midnight (its moon at the highest) and never less
+	 * than DARK_STORM, which a new moon's midnight just reaches; in full rain DARK_STORM (0.052 exposed), x(1 + DARK_THUNDER) in
+	 * a thunderstorm, whose darker sky and fog make the same ground read darker; and the most stops it may take. The rain's set
+	 * in game (2026-12, a hilltop over a lake at midnight; picture mean of 255, black is 16): rain 40 at the full moon and 28 at
+	 * the new moon, thunder 36 and 26, against 44 and 25 on clear nights; the ground close by 23 and 20, against 27 and 18.
+	 */
+	static final float DARK_CLEAR = 0.8f, DARK_STORM = 0.0325f, DARK_THUNDER = 0.2f, DARK_MAX_EV = 3f;
+	/** (dark nights) Stops a dark scene sits under the meter's key, about (the night's metered scenes: 3.3 to 4.6): its share of them is what the meter asks for. */
+	static final float DARK_SCENE_EV = 4f;
 	/** Auto-exposure metering key (the metered mean luminance maps to this, pre-exposed) and bounds around the reference. */
 	static final float METER_KEY = 0.30f, EV_DOWN = 1.75f, EV_UP = 1.75f, EV_UP_NIGHT = 0.6f, TAU_UP = 0.6f, TAU_DOWN = 2.2f;
 	/** Haze (Rayleigh-like) extinction at its base, per block, and scale height; base height above sea level. */
@@ -348,8 +359,11 @@ public final class ShadeLook {
 		// overcast is darker than a clear day (rain palette, bible §3.3): -0.7 EV at full rain
 		// (1.1) user.nightEv: the player's night brightness, EV added in the dark (the same night weight as the grade's above)
 		// (1.2.9, issue #66) the overcast's -0.7 EV only under the sky (outdoor, above)
-		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + Live.f(U + "nightEv", 0f, -2f, 3f) * night - 0.7f * rain * this.outdoor
-			+ this.l2Ev * this.outdoor);
+		float nightEv = Live.f(U + "nightEv", 0f, -2f, 3f);
+		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + nightEv * night - 0.7f * rain * this.outdoor + this.l2Ev * this.outdoor);
+		// (dark nights) ... and the eye keeps adapting while the land is darker than its night: storms, their end, dusk and dawn
+		this.darkLift = (float) Math.pow(2, darkNightEv(f, rain, thunder, nightEv));
+		this.exposureRef *= this.darkLift;
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
 		// night sky
 		this.starBrightness = f.starBrightness * (1f - rain) * Live.f(U + "stars", 1f, 0f, 4f); // (1.1) user.stars
@@ -469,13 +483,12 @@ public final class ShadeLook {
 		put4(b, RENDER_SCALE, f.renderScale, (float) (Math.log(f.mipScale) / Math.log(2)), f.width, f.height);
 		// at night the meter may brighten less (night stays night: the reference is already lifted for it)
 		// (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's tighter bound kept torch-lit tunnels ~1.4x darker than at noon
-		float nightUp = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, this.elevation)) * this.outdoor;
+		float nightUp = meterUp(f, this.elevation);
 		// (1.1) user.exposureSpeed: how fast the eye adapts (2 = twice as fast)
 		float speed = Live.f(U + "exposureSpeed", 1f, 0.2f, 5f);
 		float tauUp = TAU_UP, tauDown = TAU_DOWN;
 		if (f.naturalLighting > 0f) {
 			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
-			nightUp += blend * (0.75f - 0.4f * extra - nightUp);
 			tauUp += blend * (2.5f + extra - tauUp);
 			tauDown += blend * (0.45f - 0.1f * extra - tauDown);
 		}
@@ -500,8 +513,7 @@ public final class ShadeLook {
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
-		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
-		float lambda = autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) * this.l2Lambda : 0f;
+		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
 		this.snapped = this.snapExposure;
 		this.snapExposure = false;
@@ -543,6 +555,80 @@ public final class ShadeLook {
 		put4(b, FANTASY_POST, Fantasy.style() ? Fantasy.pct("splitTone", 0.45f, 0f, 1f) : 0f,
 			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
+		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
+		// picture as it was before the eye opened up for the storm night
+		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
+	}
+
+	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
+	private float darkLift = 1f;
+	/** (dark nights) This night's clear midnight, the moon at its highest: its own result, so it keeps its own cache (ShadeSky.compute). */
+	private final ShadeSky.Result midnight = new ShadeSky.Result();
+	private ShadeSky.Sky midnightSky;
+
+	/**
+	 * (dark nights) Stops of exposure the eye gains while the land under the open sky is darker than its night. Every night's
+	 * exposure sits pinned at ShadeSky.EXPOSURE_MAX with the meter's +0.6 EV on top, so whatever takes light away from there on
+	 * lands on the picture whole and the land reads black. Measured in game (picture mean of 255, black at 16; the ground close by
+	 * on a clear night 27 at the full moon, 18 at the new): a rainy night (85 % of the moonlight gone, the closed deck's shadow,
+	 * the overcast's -0.7 EV in update) 16.0 to 16.4; the minute after the rain, while its deck still covers the moon, 17.2 to
+	 * 18.0, and 27 only two minutes on; and every dusk and dawn 18.5 under a full moon: the meter may add 1.75 EV while the sun
+	 * is near the horizon and 0.6 at night (meterUp), an allowance that leaves between 2 and 10 degrees of sun under the horizon,
+	 * while the moon's light only comes in from 6 to 13 and grows with its height. The eye now keeps adapting until the ground's
+	 * own light (the moon's or the sun's under the clouds, the sky's, the game's Brightness) reaches a level: DARK_CLEAR of the
+	 * same night's clear midnight, so a night stays about as bright from dusk to dawn and under its clouds as its moon makes it,
+	 * and at least DARK_STORM; in rain DARK_STORM whatever the moon. Nothing while the ground is brighter than that (by day, in
+	 * the twilight the meter still covers, at midnight under a clear sky), nothing in a cave, nothing outside the overworld. The
+	 * levels stand above the look's own darkening of the evening and of the rain (l2Ev): those keep working on everything
+	 * brighter. mcopt.shade.user.darkAdapt (live): the levels' multiplier, 0 = the nights as they were. Call after the light is
+	 * graded (f.sky.light carries its multipliers; the midnight's moon gets the night's here). nightEv: the player's night
+	 * brightness.
+	 */
+	private float darkNightEv(ShadeFrame f, float rain, float thunder, float nightEv) {
+		float amount = Live.f(U + "darkAdapt", 1f, 0f, 2f);
+		if (this.outdoor <= 0f || amount <= 0f || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0f;
+		if (this.midnightSky == null || this.midnightSky.moonPhase() != f.moonPhase) {
+			double[] sun = new double[3];
+			ShadeSky.celestial(Math.PI, sun); // the sun straight under, the moon opposite it
+			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) -sun[0], (float) -sun[1], (float) -sun[2], f.moonPhase, 0f, 0f);
+		}
+		ShadeSky.Result s = f.sky, m = this.midnight;
+		ShadeSky.compute(this.midnightSky, m);
+		float moonGain = KEYS[0][K_LIGHT] * Live.f(U + "moonLight", 1f, 0.2f, 4f) * (1f + 0.35f * f.naturalLighting); // as update grades it
+		float clear = Math.max(DARK_CLEAR * (moonGain * ShadeSky.luma(m.light[0], m.light[1], m.light[2]) * Math.max(m.lightDir[1], 0f)
+			+ ShadeSky.luma(m.ambientSky[0], m.ambientSky[1], m.ambientSky[2]) + f.minAmbient), DARK_STORM);
+		float want = (clear + (DARK_STORM * (1f + DARK_THUNDER * thunder) - clear) * rain) * amount;
+		// the clouds' shadow on the light (ShadeFrame.cloudShade), faded out toward a low light as CloudParams.shadowStrength is
+		float shade = f.cloudShade * smooth(0.04f, 0.18f, s.lightDir[1]);
+		float ground = ShadeSky.luma(s.light[0], s.light[1], s.light[2]) * Math.max(s.lightDir[1], 0f) * (1f - shade)
+			+ ShadeSky.luma(s.ambientSky[0], s.ambientSky[1], s.ambientSky[2]) + f.minAmbient;
+		// the night's own exposure: the cap every night sits at, with the player's EV
+		float night = ShadeSky.EXPOSURE_MAX * (1f + f.nightVision) * (float) Math.pow(2, ShadeSettings.ev() + nightEv);
+		// the meter's part of the picture's exposure, now and at night: in a dark scene all it may add, or its share of the scene's stops
+		float share = meterShare();
+		float meterNow = Math.min(meterUp(f, this.elevation), share * this.l2Lambda * DARK_SCENE_EV), meterNight = Math.min(meterUp(f, -90f), share * DARK_SCENE_EV);
+		float ev = (float) (Math.log(want * night / Math.max(this.exposureRef * ground, 1e-6f)) / Math.log(2.0)) + meterNight - meterNow;
+		return Math.min(Math.max(ev, 0f), DARK_MAX_EV) * this.outdoor;
+	}
+
+	/**
+	 * The most the meter may add to the exposure reference (EV) at a sun elevation (degrees): at night it may brighten less (night
+	 * stays night: the reference is already lifted for it). (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's
+	 * tighter bound kept torch-lit tunnels ~1.4x darker than at noon.
+	 */
+	private float meterUp(ShadeFrame f, float elevation) {
+		float up = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, elevation)) * this.outdoor;
+		if (f.naturalLighting > 0f) {
+			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
+			up += blend * (0.75f - 0.4f * extra - up);
+		}
+		return up;
+	}
+
+	/** (1.1) How much of the metered scene the exposure follows, before the look's own share (l2Lambda); 0 with a fixed exposure. */
+	private static float meterShare() {
+		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
+		return autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) : 0f;
 	}
 
 	// ---- (1.2.9 look pass) the new atmosphere (Look2): all 1 / 0 with mcopt.shade.look2=false ---------------------------------
