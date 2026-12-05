@@ -155,8 +155,30 @@ public final class ShadeClouds {
 		return blocky() ? 2f : 0f;
 	}
 
+	/**
+	 * (clear skies) Whether the clouds drawn follow the daily weather (its clear days): the volumetric style, or the blocky one on
+	 * the weather map's cells (no game texture). Not vanilla's, nor none. For ShadeDims (the aurora's likelier on a clear night),
+	 * which runs before update in the frame, so it doesn't read this frame's active.
+	 */
+	public static boolean followsWeather() {
+		if (!ON || failed) return false;
+		int mode = mcopt.metal.shade.ShadeSettings.clouds();
+		return mode == mcopt.metal.shade.ShadeSettings.CLOUDS_VOLUMETRIC || mode == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY && vanillaTried && !vanillaMask;
+	}
+
 	public static boolean blocky() {
 		return mcopt.metal.shade.ShadeSettings.clouds() == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY;
+	}
+
+	/**
+	 * (dark nights) The share of the direct light these clouds keep from the land, on average: their shadows' strength (before the
+	 * low light's fade, CloudParams.shadowStrength) x the covered share of the sky (the coverage up to 1: the rain's deck covers
+	 * it all, and keeps covering it for the minutes it takes to break up). 0 while they don't draw or cast no shadows. As of the
+	 * last frame, for ShadeFrame.cloudShade.
+	 */
+	public static float groundShade() {
+		if (!(ON && !failed && wasActive) || !CloudConfig.shadows()) return 0f;
+		return CloudConfig.shadowStrength() * CloudConfig.userOpacity() * Math.min(Math.max(WEATHER.coverage, 0f), 1f);
 	}
 
 	/**

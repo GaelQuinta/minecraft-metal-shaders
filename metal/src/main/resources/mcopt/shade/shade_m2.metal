@@ -682,13 +682,30 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float3 u = float3(0.40, 0.55, 0.70), v = float3(0.25, 0.20, 0.12);
 				float3 I = 1.0 - u * (1.0 - mu) - v * (1.0 - mu) * (1.0 - mu);
 				float edge = smoothstep(1.0 + w, 1.0 - w, rho);
-				sky += sunLight * (160.0 * (1.0 - 0.9 * rain)) * I * edge * above;
+				// (bigger discs) the disc is twice as wide as it was (ShadeLook.SUN_DISC): a quarter of the radiance keeps its light,
+				// and with it the bloom around it, as they were
+				sky += sunLight * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above;
 			}
 		}
 	}
-	bool procedural = shadeFeature(L, SHADE_FEATURE_STARS);
-	float night = L.night.x;
-	if (procedural && dir.y > -0.03 && (night > 0.0 || dot(dir, f.moonDirWorld.xyz) > 0.999)) {
+	// (moon halo) the moon's aureole: the glow the sun has above, from the moonlight (the frame's light by night, which
+	// already fades in rain and at dusk). It follows the disc's brightness, not the light's (shadeGlintDisc: the new moon
+	// keeps 35 % of the light and shows no disc, so no halo either). L.user5.w = user.moonHalo
+	if (L.user5.w > 0.0 && f.lightDirWorld.w < 0.5) {
+		float cosM = dot(dir, f.moonDirWorld.xyz);
+		// (0.2, against the sun's 0.35: the moon's disc is dim next to its light, and a stronger glow washed its edge out)
+		float aureole = (shadeHG(cosM, 0.85) - shadeHG(cosM, 0.6)) * 0.2 * f.atmosphere.z * (1.0 - 0.7 * rain);
+		sky += f.sunColor.rgb * (max(aureole, 0.0) * L.user5.w * shadeGlintDisc(f)) * above;
+	}
+	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
+	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
+	bool ownMoon = L.user5.x <= 0.0;
+	float night = shadeFeature(L, SHADE_FEATURE_STARS) ? L.night.x : 0.0;
+	float3 md = f.moonDirWorld.xyz;
+	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
+	float cm = dot(dir, md);
+	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
+	if (dir.y > -0.03 && (night > 0.0 || (ownMoon && atMoon))) {
 		// star space (wheels with the tilted sun path)
 		float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
 		float clear = (1.0 - rain) * above;
@@ -705,20 +722,22 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
 		// moon
-		float3 md = f.moonDirWorld.xyz;
-		float rm = L.sunGeom.z;
-		float cm = dot(dir, md);
-		if (cm > cos(rm * 1.2)) {
-			float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
-			float3 right = cross(up, md);
-			float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
-			if (dot(q, q) < 1.0) {
-				float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
-				float moonUp = smoothstep(-0.02, 0.02, md.y);
-				// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
-				// horizon at dusk, on the unlit part of the moon)
-				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
-				moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+		if (atMoon) {
+			float moonUp = smoothstep(-0.02, 0.02, md.y);
+			if (ownMoon) {
+				float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
+				float3 right = cross(up, md);
+				float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
+				if (dot(q, q) < 1.0) {
+					float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
+					// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
+					// horizon at dusk, on the unlit part of the moon)
+					cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
+					moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+				}
+			} else {
+				// (pack moon) the kept texture's disc hides what lies behind it too; its light is the texture's (celestial.fs.metal)
+				cover = moonUp * (1.0 - smoothstep(0.9, 1.0, acos(clamp(cm, -1.0, 1.0)) / rm));
 			}
 		}
 		sky += behind * (1.0 - cover) + moonLight * cover;

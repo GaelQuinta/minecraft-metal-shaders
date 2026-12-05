@@ -105,4 +105,14 @@ static inline float4 shadeCloudsDome(float3 dir, constant ShadeLook &L, texture2
 	return float4(c.rgb * k, mix(1.0, c.a, k));
 }
 
+// (moon glint) How much of the sun's or the moon's mirror image on water the clouds in front of the disc leave. With the
+// light high in the sky the clouds' shadow on the water hides the glint already (the shadow term it is masked with); toward
+// a low light that shadow fades out (clouds0.z: CloudParams.shadowStrength, 0.8 at its strongest), and the clouds toward the
+// disc, from the reflection dome, take over. Before, a low moon behind the clouds kept its road on the water.
+static inline float shadeGlintClouds(float3 lightDir, constant ShadeLook &L, texture2d<half> dome) {
+	float low = 1.0 - saturate(L.clouds0.z * 1.25);
+	if (low <= 0.0) return 1.0;
+	return mix(1.0, shadeCloudsDome(lightDir, L, dome).a, low);
+}
+
 #endif
