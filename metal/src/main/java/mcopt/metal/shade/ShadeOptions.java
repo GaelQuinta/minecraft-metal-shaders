@@ -100,6 +100,9 @@ public final class ShadeOptions {
 				"How deep the light's colour is (gold at sunset).", 50, 160, 100),
 			num(U + "nightEv", "Brillo de noche", "Night brightness", "Más o menos luz de noche, en pasos de exposición.", "More or less light at night, in exposure steps.",
 				-20, 30, () -> 0, 10, " EV"),
+			pct(U + "darkAdapt", "Adaptación nocturna", "Night adaptation",
+				"Cuánto se adapta el ojo cuando la noche se oscurece más que su luna: al anochecer y al amanecer, bajo las nubes, con lluvia y tormenta. 0 = tan oscuro como antes.",
+				"How far the eye adapts when the night gets darker than its moon: at dusk and dawn, under clouds, in rain and storms. 0 = as dark as before.", 0, 200, 100),
 			toggle("mcopt.shade.light2", "Iluminación mejorada", "Improved lighting", "Luz rebotada cálida, antorchas más suaves y cuevas frías. No = la luz de la versión 1.0 temprana.",
 				"Warm bounce light, softer torches and cool caves. Off = the early lighting model.", true),
 			h("Antorchas y cuevas", "Torches and caves"),
@@ -269,6 +272,12 @@ public final class ShadeOptions {
 					float t = ShadeOption.parse(v, Float.NaN);
 					return Float.isNaN(t) ? Integer.MIN_VALUE : t < 0f ? -1 : Math.round(t * 100f);
 				}, p -> p < 0 ? ShadeLang.t("Del clima", "Weather") : p + "%"),
+			pct(U + "clearDays", "Días despejados", "Clear days",
+				"Cuántos días tienen el cielo despejado, con pocas nubes pequeñas. Su noche también, y las auroras salen más en ella.",
+				"How many days have a clear sky, with a few small clouds. Their night too, where auroras show more often.", 0, 100, 35),
+			toggle("mcopt.shade.clouds.coherent", "Clima coherente", "Coherent weather",
+				"Las nubes se juntan antes de la lluvia (un jugador) y se abren poco a poco después; menos nubes en biomas secos y de noche, más por la tarde.",
+				"Clouds gather before rain (single player) and break up slowly after it; fewer clouds in dry biomes and at night, more in the afternoon.", true),
 			pct("mcopt.shade.clouds.density", "Densidad", "Density", "Nubes más gruesas y oscuras o más ligeras.", "Thicker, darker clouds or lighter ones.", 30, 300, 100),
 			pct("mcopt.shade.clouds.detail", "Detalle", "Detail", "Los rizos finos de los bordes.", "The fine curls on their edges.", 0, 300, 100),
 			pct("mcopt.shade.clouds.size", "Tamaño", "Size", "Nubes más grandes y pocas, o más chicas y muchas.", "Bigger, fewer clouds, or smaller and more of them.",
@@ -310,12 +319,20 @@ public final class ShadeOptions {
 			pct(U + "stars", "Estrellas", "Stars", "Brillo de las estrellas.", "How bright the stars are.", 0, 400, 100),
 			pct(U + "milkyWay", "Vía Láctea", "Milky Way", "Brillo de la Vía Láctea.", "How bright the Milky Way is.", 0, 400, 100),
 			toggle(U + "moonPhases", "Fases de la luna", "Moon phases", "No = siempre luna llena.", "Off = always a full moon.", true),
-			pct(U + "sunSize", "Tamaño del sol", "Sun size", "Tamaño del disco del sol (las sombras no cambian).", "Size of the sun's disc (shadows don't change).", 30, 400, 100),
-			pct(U + "moonSize", "Tamaño de la luna", "Moon size", "Tamaño del disco de la luna.", "Size of the moon's disc.", 30, 400, 100),
-			toggle("mcopt.shade.stars", "Cielo propio", "Shader sky", "Luna con fases, estrellas y Vía Láctea del shader. No = las de Minecraft.",
-				"The shader's moon with phases, stars and Milky Way. Off = Minecraft's.", true),
+			pct(U + "sunSize", "Tamaño del sol", "Sun size", "Tamaño del disco del sol (las sombras no cambian).", "Size of the sun's disc (shadows don't change).", 25, 400, 100),
+			pct(U + "moonSize", "Tamaño de la luna", "Moon size", "Tamaño del disco de la luna.", "Size of the moon's disc.", 25, 400, 100),
+			pct(U + "moonHalo", "Halo de la luna", "Moon halo", "El resplandor alrededor de la luna.", "The glow around the moon.", 0, 400, 100),
+			toggle("mcopt.shade.stars", "Cielo propio", "Shader sky", "Estrellas y Vía Láctea del shader. No = las de Minecraft (y también su luna, salvo que elijas Luna del shader).",
+				"The shader's stars and Milky Way. Off = Minecraft's stars (and its moon too, unless you set Shader moon).", true),
 			toggle("mcopt.shade.sun", "Sol del shader", "Shader sun", "El disco del sol del shader. No = el sol de Minecraft o de tu resource pack.",
-				"The shader's sun disc. Off = Minecraft's sun, or your resource pack's.", true));
+				"The shader's sun disc. Off = Minecraft's sun, or your resource pack's.", true),
+			// (pack moon) unset, the moon follows "Shader sky", which decided it before this option existed (ShadeLook.ownMoon)
+			toggle("mcopt.shade.moon", "Luna del shader", "Shader moon", "La luna con fases del shader. No = la luna de Minecraft o de tu resource pack, bajo las estrellas del shader.",
+				"The shader's moon with phases. Off = Minecraft's moon, or your resource pack's, under the shader's stars.", () -> Live.b("mcopt.shade.stars", ShadeConfig.STARS)),
+			num("mcopt.shade.sunTexGain", "Brillo del sol del pack", "Pack sun brightness", "Brillo del sol de Minecraft o de tu resource pack (con Sol del shader en No).",
+				"Brightness of Minecraft's or your resource pack's sun (Shader sun off).", 1, 400, () -> 15, 1, ""),
+			pct("mcopt.shade.moonTexGain", "Brillo de la luna del pack", "Pack moon brightness", "Brillo de la luna de Minecraft o de tu resource pack (con Luna del shader en No).",
+				"Brightness of Minecraft's or your resource pack's moon (Shader moon off).", 10, 1000, 100));
 
 		page("Agua", "Water", "Color, olas, reflejos, espuma y vista bajo el agua.", "Colour, waves, reflections, foam and underwater view.",
 			choice("mcopt.shade.water.color", "Color", "Colour", "Natural: el color de cada bioma, como en Minecraft. Los demás: el mismo color en todo el mundo.",

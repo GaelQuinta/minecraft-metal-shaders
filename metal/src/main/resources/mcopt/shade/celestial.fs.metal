@@ -13,7 +13,11 @@
 // follows the day (warm and dim low down, gone with the light at night) and fades in rain as the disc does (x (1 - 0.9 rain)),
 // exposed into the HDR target, and times the volumetric clouds' transmittance toward the pixel (shadeCloudsScreen, as
 // sky.fs.metal composites the clouds over its disc). The blend is additive (OVERLAY), so the clouds drawn already stay in front.
-struct CelestialOut { float4 gl_Position [[position]]; float2 texCoord0 [[user(locn0)]]; float sunK [[user(locn1)]]; float3 dir [[user(locn2)]]; };
+// (pack moon) The moon quad, while the player keeps Minecraft's / the resource pack's moon (mcopt.shade.moon=false;
+// ShadeLook.user5.x = its brightness, mcopt.shade.moonTexGain), is drawn the same way: the texture (linearized) as the
+// moon's radiance, exposed into the HDR target, behind the clouds. Before, a kept moon was vanilla's fragment: display values
+// written unexposed into the HDR target, over the volumetric clouds.
+struct CelestialOut { float4 gl_Position [[position]]; float2 texCoord0 [[user(locn0)]]; float kind [[user(locn1)]]; float3 dir [[user(locn2)]]; };
 
 fragment float4 main0(CelestialOut in [[stage_in]], constant ShadeFrame& sf [[buffer(16)]], constant ShadeLook& sl [[buffer(17)]],
                       constant ShadeGpu& sg [[buffer(18)]], constant ShadeResources& sr [[buffer(19)]],
@@ -22,13 +26,21 @@ fragment float4 main0(CelestialOut in [[stage_in]], constant ShadeFrame& sf [[bu
 {
 	float4 color = Sampler0.sample(Sampler0Smplr, in.texCoord0);
 	if (color.a == 0.0) discard_fragment();
-	if (in.sunK < 0.5 || sl.user4.y < 0.5) return color * dt.ColorModulator;
+	bool sun = in.kind > 0.5 && in.kind < 1.5 && sl.user4.y >= 0.5, moon = in.kind > 1.5 && sl.user5.x > 0.0;
+	if (!sun && !moon) return color * dt.ColorModulator;
 #ifdef MCOPT_HDR
 	float3 dir = normalize(in.dir);
-	float3 sunLight = sf.lightDirWorld.w > 0.5 ? sf.sunColor.rgb : float3(0.0);
 	float above = smoothstep(-0.03, 0.01, dir.y);
 	float3 tex = pow(max(color.rgb * dt.ColorModulator.rgb, 0.0), float3(2.2));
-	float3 rad = sunLight * (sl.user4.y * (1.0 - 0.9 * sf.weather.x)) * tex * above;
+	float3 rad;
+	if (sun) {
+		float3 sunLight = sf.lightDirWorld.w > 0.5 ? sf.sunColor.rgb : float3(0.0);
+		rad = sunLight * (sl.user4.y * (1.0 - 0.9 * sf.weather.x)) * tex * above;
+	} else {
+		// (pack moon) a white texel is as bright as the sky's own full moon at its brightest (shade_m2.metal shadeMoonDisc: albedo
+		// 0.17 x 3.2 x 0.9) and fades in rain as that disc does; the texture brings its own phase and colour
+		rad = (0.5 * sl.user5.x * (1.0 - 0.85 * sf.weather.x)) * tex * above;
+	}
 	float4 clouds = shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_SKY) ? float4(0.0, 0.0, 0.0, 1.0) : shadeCloudsScreen(dir, sl, sr.cloudScreen);
 	return float4(shadeOut(rad * clouds.a, sf, shadeExposure(sf, sg)), color.a * dt.ColorModulator.a);
 #else

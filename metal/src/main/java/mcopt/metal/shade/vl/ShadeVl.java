@@ -301,11 +301,15 @@ public final class ShadeVl {
 
 	/** 0 (arid) .. 1 (jungle, swamp) at the camera, smoothed over a few seconds (biome borders don't pop). */
 	private static float humidity(ClientLevel level, BlockPos pos, float dt) {
-		Biome b = level.getBiome(pos).value();
-		float t = b.getBaseTemperature();
-		float target = !b.hasPrecipitation() ? 0.1f : t >= 0.9f ? 0.95f : t >= 0.75f ? 0.75f : t < 0.2f ? 0.45f : 0.6f;
+		float target = biomeHumidity(level.getBiome(pos).value());
 		humidity = humidity < 0f ? target : mix(humidity, target, 1f - (float) Math.exp(-dt / 6f));
 		return humidity;
+	}
+
+	/** A biome's humidity, 0 (arid: no precipitation) .. 1 (jungle, swamp); temperate 0.6. Also the clouds' (CloudWeather). */
+	public static float biomeHumidity(Biome b) {
+		float t = b.getBaseTemperature();
+		return !b.hasPrecipitation() ? 0.1f : t >= 0.9f ? 0.95f : t >= 0.75f ? 0.75f : t < 0.2f ? 0.45f : 0.6f;
 	}
 
 	/** The water surface above the camera (absolute y), scanning up through water blocks; NaN if none within 32 blocks. */

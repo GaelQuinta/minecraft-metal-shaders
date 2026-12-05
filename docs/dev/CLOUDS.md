@@ -247,11 +247,19 @@ render3dHud -> ShadePost.beforeHand hooks:
 | `.density` / `.detail` | 1 / 1 | extinction / fine detail multipliers |
 | `.altitudeScale` | 4 | blocks -> metres of the sky model's air for the light the layer gets (sunset light lingers on the clouds) |
 | `.octaveWeight` / `.octaveExtinction` / `.skyExtinction` / `.sunsetFill` / `.apSunset` / `.lightStep` / `.odStep` / `.odMin` | 0.68 / 0.48 / 0.2 / 0.4 / 1.5 / 4 / 2.5 / 0.5 | art and sampling knobs (see CloudParams) |
+| `.stormRelief` | 1 (live, 0..1) | the rain's and the storm's deck with dark masses and lighter seams ("Storm bases" below); 0 = the evenly lit deck |
 | `.withDh` | true | with Distant Horizons (which sets the Clouds option OFF) the volumetric clouds still draw |
 | `.log` / `.gpuTimer` | false | a log line every 2 s (weather, sizes, light; with the timer: GPU ms per pass, upper bounds) |
 
 ## 4. How it works (short)
 
+- **Coherent weather** (2026-12, `mcopt.shade.clouds.coherent`, live, default true; CPU only, `CloudWeather`): the daily
+  weather follows the game's. The clouds gather over the 3 minutes before rain (single player only: the world's rain timer,
+  which servers don't send) to a nearly closed sky (coverage 0.95) and break up over 150 s after it (0.95 / 0.81 at 20 / 75 s
+  after the last drop on a day whose own coverage is 0.53), instead of the deck coming out of the day's sky and going back
+  into it within seconds. The camera biome's humidity shifts the coverage (-0.25 over a desert, +0.18 over a jungle, followed
+  over 45 s) and the hour scales it (most at 14:00, least at 02:00, by 10 to 25 % with the day's warmth). Each day keeps its
+  own hashed values. false = the daily weather alone; the benchmarks and the offline preview pin it false.
 - **Slab on a curved world**: base..top (vanilla cloud height + 8 .. +150), altitude along a ray `y0 + t dy + t^2 (1 - dy^2) / 2R`
   with R = 40 000 blocks, so the layer bends down to the horizon (clouds reach it) and a high camera sees over it.
 - **Density** (blocks): the 512^2 weather map (tile 4096 blocks) gives regional coverage (r) and cumulus cells (g); with the
@@ -260,11 +268,32 @@ render3dHud -> ShadePost.beforeHand hooks:
   squared (more where the cloud is thin), a 60-block-tile octave adds detail (faded with step size); edges sharpen with
   height; wind shear leans the tops downwind. Noise is spread to ~uniform at bake time (logistic CDF with measured
   mean/deviation: `cloudpreview ... stats`), so coverage c covers about c of the sky.
-- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows),
-  4 multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver
-  lining peak (HG 0.97) + a back lobe, powder on the sunlit side, sky light from above through what is left above (one
-  sample) and bounce from below, the light at the layer from the sky model at the cloud's altitude (sunset light lingers),
-  then the moon. Aerial perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured).
+  Rain and thunder take the coverage to 1.6 (`CloudWeather.RAIN_COVER`): above 1 the cells merge into one continuous
+  deck, and the thinnest regions close from about 1.4, so the sky has no gaps. The blocky style with the game's cloud texture
+  keeps its own cells and today's rain light. The regional
+  coverage passes 1 only once the base does, so days without rain look the same at any Amount.
+- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows), 4
+  multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver lining peak
+  (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky light from
+  above through what is left above (one sample) and bounce from below (both dying out 2.5x faster in thunder, for a dark,
+  mottled base), the light at the layer from the sky model at the cloud's altitude (sunset light lingers), then the moon. Aerial
+  perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured; shorter in rain,
+  except under a closed deck, which has no clear sky behind it).
+- **Storm bases** (2026-12, `mcopt.shade.clouds.stormRelief`, live, default 1): at coverage 1.6 every column of the rain's deck
+  is thick, so its underside showed only the light from below (`ambBottom`, the same everywhere) and read as one flat grey
+  sheet. With rain (`wind.w` = `CloudWeather.storm` x the option: 0.75 in rain, 1 in thunder, rising before the rain) a base
+  loses up to 85 % of that light where much cloud stands above it (`cloudSampleLight`: the share of a full column above the
+  sample, half from the column's shape, half from the sample's own density, none under 0.15 and all from 0.55): dark masses
+  under the cells with ragged, lighter seams between them, which keep the brightness the flat deck had. Sky looking up in a
+  thunderstorm, picture luma p10 / p50 / p90: 54 / 60 / 67 before, 34 / 44 / 59 now offline, and 48 / 57 / 67 against 32 /
+  42 / 64 in game. Light only: the deck's shape and opacity are untouched, and with the option at 0 or without rain the picture is the one
+  of before (0 to 7 pixels of 1 064 960 differ by one level of 255 in 17 offline scenes: the compiler's code, not the look).
+  Cost: none measured (march at 3024x1964 balanced, M1 Max, medians of 3 alternating runs before -> after: clear noon 1.66 ->
+  1.68 ms, rain 1.02 -> 1.02, thunder toward the horizon 0.99 -> 1.01, thunder looking up 0.93 -> 0.93; the runs spread
+  0.02 to 0.05). Tried and dropped: lumps hanging under the thick columns (the base rising with the billow noise): a finer,
+  more ragged underside, for 0.41 ms more march in a storm (rays cross the open pockets) and 0.11 ms on every clear day (the
+  code alone, never run); the optical depth above a base as the measure (past 10 under the whole deck: it only darkened all
+  of it); a lower rain coverage (blue holes from 1.4 down).
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to
@@ -339,7 +368,7 @@ Screenshots (full size JPEG) and a video: `work/release/M3-clouds-screenshots/`.
 | sunset toward the sun (`sunset_west`), dusk (`dusk`) | The best scenes: gold-lit sides, darker violet/grey bodies, orange-red undersides at dusk, god rays through the gaps. Close to Photon's look. |
 | sunset away from the sun (`sunset_east`) | Correct but dull: taupe/brown clouds against a blue-grey sky (Photon gets pinker tops here). A variant with more sky fill (`sunsetFill=0.75`, run c15) changed little; left for the art pass. |
 | night (`night`) | Moonlit grey-white cumulus with stars and the Milky Way between them. Very nice. |
-| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. |
+| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. (2026-12: no gaps now, rain and thunder close the sky into a deck, see section 4.) |
 | above the clouds (`above`, 380 high) | **Fixed this session**: from above, the whole deck showed as flat grey haze (the "fade into the horizon" from the afternoon only makes sense for a camera below the layer). Now: white cauliflower tops in front of the hazy ground. `clouds_above_BEFORE-fix.jpg` vs `clouds_above.jpg`. |
 | inside the cloud layer (`inside`, 250 high) | **Fixed by the WIP finished this session** (finer steps near the camera inside the layer): the checkerboard pattern on the clouds against the sky is gone; a little speckle remains on far clouds seen through near fog. `clouds_inside_BEFORE-fix.jpg` vs `clouds_inside.jpg`. |
 

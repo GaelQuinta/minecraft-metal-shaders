@@ -119,6 +119,15 @@ public final class ShadeOption {
 		return toggle(key, es, en, tipEs, tipEn, def, false);
 	}
 
+	/** On / off whose default follows something else (another option) until the player sets it. */
+	static ShadeOption toggle(String key, String es, String en, String tipEs, String tipEn, java.util.function.BooleanSupplier def) {
+		return new ShadeOption(key, Kind.TOGGLE, es, en, tipEs, tipEn, 0, 1, () -> def.getAsBoolean() ? 1 : 0, p -> Boolean.toString(p == 1), v -> {
+			String s = v.trim();
+			if (!s.equalsIgnoreCase("true") && !s.equalsIgnoreCase("false")) return Integer.MIN_VALUE;
+			return s.equalsIgnoreCase("true") ? 1 : 0;
+		}, p -> null, null, null);
+	}
+
 	/** Applies at the next start (the label says so while the choice differs from what runs). */
 	ShadeOption restart() {
 		this.restart = true;
