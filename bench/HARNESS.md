@@ -63,8 +63,13 @@ Exit codes: **0** results.json written, no error.txt, no crash report · **1** r
 **3** the user is playing (a Minecraft JVM outside the dev instances ran for the whole wait) · **4** lock wait timed out (90 min).
 
 Always added JVM args: `-Dmcbench.out=<result dir> -Dmcbench.scenes -Dmcbench.seconds -Dmcbench.label -Dmcbench.timeoutSec
--Dmcbench.display -Dmcbench.fullscreen -Dmcopt.edgeCap=false -Dmcopt.metal.gpuTimes=true`, and for `mcopt DEV-IRIS`
-also `-Dmcopt.metal=false -Dmcopt.chunk.mesh=air,bounds,vis,biome` (see gotchas).
+-Dmcbench.display -Dmcbench.fullscreen -Dmcopt.edgeCap=false -Dmcopt.shade.user.clearDays=0 -Dmcopt.shade.clouds.coherent=false
+-Dmcopt.shade.user.rainbow=0 -Dmcopt.metal.gpuTimes=true`,
+and for `mcopt DEV-IRIS` also `-Dmcopt.metal=false -Dmcopt.chunk.mesh=air,bounds,vis,biome` (see gotchas). `clearDays=0`
+keeps the daily weather from before the clear skies: every scene's `time set` is a time of the world's first day, which the
+default weather seed makes a clear day (`--jvm "-Dmcopt.shade.user.clearDays=0.35"` brings the clear days back). `coherent=false`
+and `rainbow=0` keep the coherent weather (the biome's and the hour's share of the cloud coverage) and the rainbow after a rain
+scene (it shows in the next scenes' sky for minutes) out of the runs, for the same reason.
 
 What it does, in order: take the global lock (FIFO: a ticket in `.gamelock-queue/<epoch>-<pid>`, only the oldest live
 ticket may `mkdir .gamelock`; pid file; stale = dead pid; polls every 10 s, gives up after 90 min) → refuse to start while

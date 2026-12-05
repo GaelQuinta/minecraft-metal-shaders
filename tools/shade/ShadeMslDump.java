@@ -69,6 +69,9 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("aurora_pass.metal"), mcopt.metal.shade.ShadeRender.prelude() + "\n" + mcopt.metal.shade.ShadeRender.postSource() + "\n" + ShadeMsl.resource("aurora.metal"));
 		String s2 = MetalShaderRegistry.slotDefines(List.of("Projection", "DynamicTransforms", "Sampler0"));
 		Files.writeString(out.resolve("celestial.vs.metal"), s2 + ShadeMsl.skyStage("celestial.vs.metal"));
+		// (pack moon) the mod's own celestial fragment (1.2.9: a kept sun in HDR behind the clouds; now a kept moon too)
+		Files.writeString(out.resolve("celestial.fs.metal"), s2 + ShadeMsl.skyStage("celestial.fs.metal"));
+		Files.writeString(out.resolve("hdrcelestial.fs.metal"), "#define MCOPT_HDR\n" + s2 + ShadeMsl.skyStage("celestial.fs.metal"));
 		String s3 = MetalShaderRegistry.slotDefines(List.of("DynamicTransforms", "Projection"));
 		Files.writeString(out.resolve("sunrise.vs.metal"), s3 + ShadeMsl.skyStage("sunrise_sunset.vs.metal"));
 		Files.writeString(out.resolve("stars.vs.metal"), s3 + ShadeMsl.skyStage("stars.vs.metal"));

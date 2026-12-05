@@ -33,10 +33,10 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyPost at 1152 = 1168 bytes). */
-	public static final int SIZE = 1168;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (user6 at 1184 = 1200 bytes). */
+	public static final int SIZE = 1200;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
-	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, SUN_ART = 272, AMBIENT_ART = 288,
+	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
 		FOG_MISC = 464, VL = 480, WET = 496, WIND = 512, CLOUDS0 = 528, CLOUDS1 = 544, WATER_SHADOW = 560, WATER = 576, WATER_ABS = 592, TINT_RECT = 608,
 		EYE = 624, SKY_GOLD_H = 640, SKY_GOLD_Z = 656, NIGHT = 672, SSR = 688, CLOCK2 = 704, RENDER_SCALE = 720, EXPOSURE_CFG = 736, DIM_TINT = 752, FLASH = 768,
@@ -48,7 +48,13 @@ public final class ShadeLook {
 		// (fantasy style, Fantasy) x the soft terminator's softness, y the shaded side's violet fill, z the block light's extra reach
 		FANTASY = 1136,
 		// (fantasy style, post) x the split-tone grade's strength, y the shadow toe's lift, z the bloom-vignette coupling
-		FANTASY_POST = 1152;
+		FANTASY_POST = 1152,
+		// (pack moon) Minecraft's own sun and moon textures while the player keeps them: x the kept moon's brightness (0 = the sky's
+		// own moon), y the kept sun quad's size, z the kept moon quad's, w the moon's halo (shade_look.metal user5)
+		USER5 = 1168,
+		// (rainbow) x how much of the rainbow shows (weather.Rainbow; 0 = none), yz the sun it stands opposite of along the sun's
+		// path, w the clouds' base over the eye in shower distances (shade_look.metal user6)
+		USER6 = 1184;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -109,6 +115,17 @@ public final class ShadeLook {
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
 	static final float MID_IN = 0.18f, MID_OUT = 0.20f, WHITE = 12f, SHOULDER = 0.92f;
+	/**
+	 * (dark nights) darkNightEv's levels, as the ground's light before exposure at the night's own exposure (ShadeSky.EXPOSURE_MAX
+	 * with the player's EV): without rain DARK_CLEAR of the same night's clear midnight (its moon at the highest) and never less
+	 * than DARK_STORM, which a new moon's midnight just reaches; in full rain DARK_STORM (0.052 exposed), x(1 + DARK_THUNDER) in
+	 * a thunderstorm, whose darker sky and fog make the same ground read darker; and the most stops it may take. The rain's set
+	 * in game (2026-12, a hilltop over a lake at midnight; picture mean of 255, black is 16): rain 40 at the full moon and 28 at
+	 * the new moon, thunder 36 and 26, against 44 and 25 on clear nights; the ground close by 23 and 20, against 27 and 18.
+	 */
+	static final float DARK_CLEAR = 0.8f, DARK_STORM = 0.0325f, DARK_THUNDER = 0.2f, DARK_MAX_EV = 3f;
+	/** (dark nights) Stops a dark scene sits under the meter's key, about (the night's metered scenes: 3.3 to 4.6): its share of them is what the meter asks for. */
+	static final float DARK_SCENE_EV = 4f;
 	/** Auto-exposure metering key (the metered mean luminance maps to this, pre-exposed) and bounds around the reference. */
 	static final float METER_KEY = 0.30f, EV_DOWN = 1.75f, EV_UP = 1.75f, EV_UP_NIGHT = 0.6f, TAU_UP = 0.6f, TAU_DOWN = 2.2f;
 	/** Haze (Rayleigh-like) extinction at its base, per block, and scale height; base height above sea level. */
@@ -116,8 +133,14 @@ public final class ShadeLook {
 	/** The keyframes' mist sigma column (x 1e-3 / block) is scaled by this: at full strength a low sun drowns the near field. */
 	static final float MIST_SCALE = 0.35f;
 	public static final float HAZE_H = 48f, HAZE_BASE = 16f, MIST_H = 10f, MIST_BASE = 4f, MIST_ALBEDO = 0.9f, SEA = 63f;
-	/** Sun and moon disc angular radius (radians). */
-	static final float SUN_RADIUS = (float) Math.toRadians(1.0), MOON_RADIUS = (float) Math.toRadians(0.65);
+	/** The sun's angular radius for the soft shadows (radians); the discs in the sky are SUN_DISC and MOON_DISC. */
+	static final float SUN_RADIUS = (float) Math.toRadians(1.0);
+	/**
+	 * (bigger discs) The sun's and the moon's discs in the sky at Sun size / Moon size 100 %: 4 and 5 degrees wide. Before, 2
+	 * and 1.3 (the real ones are 0.5): small next to Minecraft's own 8.6 and 5.7, and timid in a sky this size. The soft
+	 * shadows keep SUN_RADIUS; the sun's disc keeps its light (shade_m2.metal shadeSkyRadiance2: a quarter of the radiance).
+	 */
+	static final float SUN_DISC = (float) Math.toRadians(2.0), MOON_DISC = (float) Math.toRadians(2.5);
 
 	/** Full-scene EDR curve through the same mid-grey and a headroom-dependent white. */
 	public void putHdrCurve(ByteBuffer b, float peak) {
@@ -339,8 +362,11 @@ public final class ShadeLook {
 		// overcast is darker than a clear day (rain palette, bible §3.3): -0.7 EV at full rain
 		// (1.1) user.nightEv: the player's night brightness, EV added in the dark (the same night weight as the grade's above)
 		// (1.2.9, issue #66) the overcast's -0.7 EV only under the sky (outdoor, above)
-		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + Live.f(U + "nightEv", 0f, -2f, 3f) * night - 0.7f * rain * this.outdoor
-			+ this.l2Ev * this.outdoor);
+		float nightEv = Live.f(U + "nightEv", 0f, -2f, 3f);
+		this.exposureRef = f.exposure * (float) Math.pow(2, ShadeSettings.ev() + nightEv * night - 0.7f * rain * this.outdoor + this.l2Ev * this.outdoor);
+		// (dark nights) ... and the eye keeps adapting while the land is darker than its night: storms, their end, dusk and dawn
+		this.darkLift = (float) Math.pow(2, darkNightEv(f, rain, thunder, nightEv));
+		this.exposureRef *= this.darkLift;
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
 		// night sky
 		this.starBrightness = f.starBrightness * (1f - rain) * Live.f(U + "stars", 1f, 0f, 4f); // (1.1) user.stars
@@ -369,6 +395,15 @@ public final class ShadeLook {
 		this.features = bits;
 	}
 
+	/**
+	 * (pack moon) The sky draws its own moon (mcopt.shade.moon, live); false = Minecraft's, or the resource pack's, is kept and
+	 * drawn in HDR behind the clouds (celestial.fs.metal). Unset, it follows "Shader sky" (mcopt.shade.stars), which decided the
+	 * moon too before this option existed: a player who had turned the shader's sky off keeps Minecraft's moon.
+	 */
+	public static boolean ownMoon() {
+		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -384,10 +419,26 @@ public final class ShadeLook {
 			// w (FT2.10): the torch light's caustics on the bottom of water (mcopt.shade.water.torchCaustics, live; 0 = FT2.9)
 			Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.torchCaustics", 1f), 0f));
 		// (1.1) user.sunSize / user.moonSize: the discs (and what is masked around them); the soft shadows keep the real sun's size (user0.x)
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_RADIUS * Live.f(U + "sunSize", 1f, 0.3f, 4f), MOON_RADIUS * Live.f(U + "moonSize", 1f, 0.3f, 4f),
+		// (pack moon) while Minecraft's / the resource pack's moon is kept (mcopt.shade.moon=false, live), z is that texture's disc
+		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
+		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
+		boolean ownMoon = ownMoon();
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
-		float[] l = f.sky.light;
-		put4(b, SUN_ART, l[0], l[1], l[2], 1f);
+		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
+		// (rainbow) x how much of the bow shows this frame: the weather's (after rain, weather.Rainbow) times user.rainbow (live).
+		// yz the sun it stands opposite of, along the sun's path (x along the world's x, y up the path): the one it formed under,
+		// not this frame's (weather.Rainbow). w the eye's reach under the clouds: the shower's near edge is
+		// mcopt.shade.rainbowNear blocks away (live, 60), its far one three times that, and where the clouds' base is nearer
+		// along a ray the eye reaches no drop under them; the base's height over the eye in those units (0 with the eye in or
+		// over the clouds; all of the bow where these clouds don't draw, and with the key at 0)
+		float bowBase = mcopt.metal.shade.clouds.ShadeClouds.layerBase(), bowNear = Live.f("mcopt.shade.rainbowNear", 60f, 0f, 1e6f);
+		float bowReach = Float.isNaN(bowBase) || bowNear <= 0f ? 1e6f : Math.max(bowBase - (float) f.cameraY, 0f) / bowNear;
+		put4(b, USER6, mcopt.metal.shade.weather.Rainbow.amount(), mcopt.metal.shade.weather.Rainbow.placeX(f.sunDir.x),
+			mcopt.metal.shade.weather.Rainbow.placeY(f.sunDir.x), bowReach);
+		// (rainbow) live controls in the old, unread sunArt slot: colours, land strength, the shower's near edge in blocks
+		put4(b, RAINBOW, Live.i("mcopt.shade.rainbowColours", 1) == 1 ? 1f : 0f, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
@@ -445,13 +496,12 @@ public final class ShadeLook {
 		put4(b, RENDER_SCALE, f.renderScale, (float) (Math.log(f.mipScale) / Math.log(2)), f.width, f.height);
 		// at night the meter may brighten less (night stays night: the reference is already lifted for it)
 		// (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's tighter bound kept torch-lit tunnels ~1.4x darker than at noon
-		float nightUp = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, this.elevation)) * this.outdoor;
+		float nightUp = meterUp(f, this.elevation);
 		// (1.1) user.exposureSpeed: how fast the eye adapts (2 = twice as fast)
 		float speed = Live.f(U + "exposureSpeed", 1f, 0.2f, 5f);
 		float tauUp = TAU_UP, tauDown = TAU_DOWN;
 		if (f.naturalLighting > 0f) {
 			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
-			nightUp += blend * (0.75f - 0.4f * extra - nightUp);
 			tauUp += blend * (2.5f + extra - tauUp);
 			tauDown += blend * (0.45f - 0.1f * extra - tauDown);
 		}
@@ -476,8 +526,7 @@ public final class ShadeLook {
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
-		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
-		float lambda = autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) * this.l2Lambda : 0f;
+		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
 		this.snapped = this.snapExposure;
 		this.snapExposure = false;
@@ -519,6 +568,80 @@ public final class ShadeLook {
 		put4(b, FANTASY_POST, Fantasy.style() ? Fantasy.pct("splitTone", 0.45f, 0f, 1f) : 0f,
 			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
+		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
+		// picture as it was before the eye opened up for the storm night
+		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
+	}
+
+	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
+	private float darkLift = 1f;
+	/** (dark nights) This night's clear midnight, the moon at its highest: its own result, so it keeps its own cache (ShadeSky.compute). */
+	private final ShadeSky.Result midnight = new ShadeSky.Result();
+	private ShadeSky.Sky midnightSky;
+
+	/**
+	 * (dark nights) Stops of exposure the eye gains while the land under the open sky is darker than its night. Every night's
+	 * exposure sits pinned at ShadeSky.EXPOSURE_MAX with the meter's +0.6 EV on top, so whatever takes light away from there on
+	 * lands on the picture whole and the land reads black. Measured in game (picture mean of 255, black at 16; the ground close by
+	 * on a clear night 27 at the full moon, 18 at the new): a rainy night (85 % of the moonlight gone, the closed deck's shadow,
+	 * the overcast's -0.7 EV in update) 16.0 to 16.4; the minute after the rain, while its deck still covers the moon, 17.2 to
+	 * 18.0, and 27 only two minutes on; and every dusk and dawn 18.5 under a full moon: the meter may add 1.75 EV while the sun
+	 * is near the horizon and 0.6 at night (meterUp), an allowance that leaves between 2 and 10 degrees of sun under the horizon,
+	 * while the moon's light only comes in from 6 to 13 and grows with its height. The eye now keeps adapting until the ground's
+	 * own light (the moon's or the sun's under the clouds, the sky's, the game's Brightness) reaches a level: DARK_CLEAR of the
+	 * same night's clear midnight, so a night stays about as bright from dusk to dawn and under its clouds as its moon makes it,
+	 * and at least DARK_STORM; in rain DARK_STORM whatever the moon. Nothing while the ground is brighter than that (by day, in
+	 * the twilight the meter still covers, at midnight under a clear sky), nothing in a cave, nothing outside the overworld. The
+	 * levels stand above the look's own darkening of the evening and of the rain (l2Ev): those keep working on everything
+	 * brighter. mcopt.shade.user.darkAdapt (live): the levels' multiplier, 0 = the nights as they were. Call after the light is
+	 * graded (f.sky.light carries its multipliers; the midnight's moon gets the night's here). nightEv: the player's night
+	 * brightness.
+	 */
+	private float darkNightEv(ShadeFrame f, float rain, float thunder, float nightEv) {
+		float amount = Live.f(U + "darkAdapt", 1f, 0f, 2f);
+		if (this.outdoor <= 0f || amount <= 0f || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0f;
+		if (this.midnightSky == null || this.midnightSky.moonPhase() != f.moonPhase) {
+			double[] sun = new double[3];
+			ShadeSky.celestial(Math.PI, sun); // the sun straight under, the moon opposite it
+			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) -sun[0], (float) -sun[1], (float) -sun[2], f.moonPhase, 0f, 0f);
+		}
+		ShadeSky.Result s = f.sky, m = this.midnight;
+		ShadeSky.compute(this.midnightSky, m);
+		float moonGain = KEYS[0][K_LIGHT] * Live.f(U + "moonLight", 1f, 0.2f, 4f) * (1f + 0.35f * f.naturalLighting); // as update grades it
+		float clear = Math.max(DARK_CLEAR * (moonGain * ShadeSky.luma(m.light[0], m.light[1], m.light[2]) * Math.max(m.lightDir[1], 0f)
+			+ ShadeSky.luma(m.ambientSky[0], m.ambientSky[1], m.ambientSky[2]) + f.minAmbient), DARK_STORM);
+		float want = (clear + (DARK_STORM * (1f + DARK_THUNDER * thunder) - clear) * rain) * amount;
+		// the clouds' shadow on the light (ShadeFrame.cloudShade), faded out toward a low light as CloudParams.shadowStrength is
+		float shade = f.cloudShade * smooth(0.04f, 0.18f, s.lightDir[1]);
+		float ground = ShadeSky.luma(s.light[0], s.light[1], s.light[2]) * Math.max(s.lightDir[1], 0f) * (1f - shade)
+			+ ShadeSky.luma(s.ambientSky[0], s.ambientSky[1], s.ambientSky[2]) + f.minAmbient;
+		// the night's own exposure: the cap every night sits at, with the player's EV
+		float night = ShadeSky.EXPOSURE_MAX * (1f + f.nightVision) * (float) Math.pow(2, ShadeSettings.ev() + nightEv);
+		// the meter's part of the picture's exposure, now and at night: in a dark scene all it may add, or its share of the scene's stops
+		float share = meterShare();
+		float meterNow = Math.min(meterUp(f, this.elevation), share * this.l2Lambda * DARK_SCENE_EV), meterNight = Math.min(meterUp(f, -90f), share * DARK_SCENE_EV);
+		float ev = (float) (Math.log(want * night / Math.max(this.exposureRef * ground, 1e-6f)) / Math.log(2.0)) + meterNight - meterNow;
+		return Math.min(Math.max(ev, 0f), DARK_MAX_EV) * this.outdoor;
+	}
+
+	/**
+	 * The most the meter may add to the exposure reference (EV) at a sun elevation (degrees): at night it may brighten less (night
+	 * stays night: the reference is already lifted for it). (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's
+	 * tighter bound kept torch-lit tunnels ~1.4x darker than at noon.
+	 */
+	private float meterUp(ShadeFrame f, float elevation) {
+		float up = EV_UP - (EV_UP - EV_UP_NIGHT) * (1f - smooth(-10f, -2f, elevation)) * this.outdoor;
+		if (f.naturalLighting > 0f) {
+			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
+			up += blend * (0.75f - 0.4f * extra - up);
+		}
+		return up;
+	}
+
+	/** (1.1) How much of the metered scene the exposure follows, before the look's own share (l2Lambda); 0 with a fixed exposure. */
+	private static float meterShare() {
+		boolean autoExposure = ShadeConfig.AUTO_EXPOSURE && !"fixed".equals(Live.s("mcopt.shade.exposure", "auto"));
+		return autoExposure ? Math.min(PRESET_LAMBDA[ShadeSettings.look()] * Live.f(U + "autoExposure", 1f, 0f, 2f), 1f) : 0f;
 	}
 
 	// ---- (1.2.9 look pass) the new atmosphere (Look2): all 1 / 0 with mcopt.shade.look2=false ---------------------------------

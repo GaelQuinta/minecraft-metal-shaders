@@ -199,6 +199,7 @@ public final class ShadeFrameUpdater {
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
 		f.thunder = level != null ? level.getThunderLevel(partial) : 0f;
+		f.cloudShade = mcopt.metal.shade.clouds.ShadeClouds.groundShade(); // (dark nights) as of last frame
 		f.gameTimeSeconds = ((state.gameTime % 72000L) + partial) / 20f;
 		f.partialTick = partial;
 
@@ -280,6 +281,12 @@ public final class ShadeFrameUpdater {
 			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
 				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
 		}
+
+		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
+		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
+			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
+			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
+			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap);
 
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed

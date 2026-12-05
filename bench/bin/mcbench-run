@@ -208,6 +208,15 @@ if [ $FRESH = 1 ]; then rm -rf "$MCDIR/saves/mcbench-world"; log "deleted mcbenc
 ARGS=("-Dmcbench.out=$RD" "-Dmcbench.scenes=$SCENES" "-Dmcbench.seconds=$SECONDS_ARG" "-Dmcbench.label=$LABEL"
 	"-Dmcbench.timeoutSec=$(( TIMEOUT_MIN * 60 - 30 ))" "-Dmcbench.display=$DISPLAY_T"
 	"-Dmcbench.fullscreen=$([ "$FULLSCREEN" = 1 ] && echo true || echo false)" "-Dmcopt.edgeCap=false")
+# (clear skies) every scene's "time set" is a time of the world's first day, which the default weather seed makes a clear day
+# (the cloud passes cost about half there, offline): the runs keep the daily weather from before, so results stay comparable
+# with older ones (--jvm "-Dmcopt.shade.user.clearDays=0.35" brings the clear days back: the later -D wins)
+ARGS+=("-Dmcopt.shade.user.clearDays=0")
+# (coherent weather) and without the biome's and the hour's share of the coverage, for the same reason
+ARGS+=("-Dmcopt.shade.clouds.coherent=false")
+# (rainbow) and no rainbow: after a rain scene it would show in the next ones' sky for minutes, and their pictures and the
+# sky's cost would depend on the scene before
+ARGS+=("-Dmcopt.shade.user.rainbow=0")
 [ $GPU_TIMES = 1 ] && ARGS+=("-Dmcopt.metal.gpuTimes=true")
 # per-instance base flags (the wrapper drops Prism's own -Dmcopt.* args, so they must come from here)
 [ "$INSTANCE" = "mcopt DEV-IRIS" ] && ARGS+=("-Dmcopt.metal=false" "-Dmcopt.chunk.mesh=air,bounds,vis,biome")

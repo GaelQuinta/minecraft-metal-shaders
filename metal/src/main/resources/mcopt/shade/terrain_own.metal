@@ -840,6 +840,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 		radiance = shadeFogAir2(radiance, p, fogValue, 1.0 - float(fade), skyLut, skyLutSmplr, sf, sl, nullptr, SO_LEAN);
 #endif
+#ifndef SHADE_OWN_TRANSLUCENT
+		radiance = shadeRainbowFog(radiance, p, sf, sl);
+#endif
 	}
 	float3 rgb = shadeFinish2(radiance, fogValue, sf, sl, ex);
 	if (debug == 2) rgb = shadeVanillaOut(float3(n) * 0.5 + 0.5, sl);
