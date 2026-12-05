@@ -45,6 +45,7 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.density} (1), {@code .detail} (1): extinction and fine-detail multipliers.</li>
  * <li>(1.1, live) {@code mcopt.shade.user.cloudCoverage} (0: -0.5..0.5 on the day's coverage), {@code .cloudType} (-1 = the
  * day's), {@code .cloudBrightness} (1), {@code .cloudOpacity} (1), {@code .cirrusAmount} (1): the player's cloud settings.</li>
+ * <li>(live) {@code mcopt.shade.user.clearDays} (0.35, 0..1): the share of days (and their nights) that are clear.</li>
  * <li>{@code mcopt.shade.clouds.gpuTimer} (false) / {@code .log} (false): a log line every 2 s with the passes' GPU ms and
  * the weather.</li>
  * </ul>
@@ -266,6 +267,17 @@ public final class CloudConfig {
 	/** (1.1) live, new: mcopt.shade.user.cloudOpacity (1, 0..1): the clouds' overall opacity (CloudParams.opacity), which also scales their shadows. */
 	public static float userOpacity() {
 		return Live.f("mcopt.shade.user.cloudOpacity", 1f, 0f, 1f);
+	}
+
+	/**
+	 * (clear skies) live: mcopt.shade.user.clearDays (0.35, 0..1), the share of days that are clear: none or a few small, flat
+	 * cumulus, no altocumulus, thinner cirrus (CloudWeather), and its night clear too, where the aurora's likelier
+	 * (dims.AuroraNights; 35%: enough clear nights that 70% of the auroras fall on them with 30% of them left starry). Which
+	 * days is hashed from the day number, so a day keeps its sky. 0 = only the daily weather's own spread (no day goes clear)
+	 * and the aurora's nights as before.
+	 */
+	public static float clearDays() {
+		return Live.f("mcopt.shade.user.clearDays", 0.35f, 0f, 1f);
 	}
 
 	/** (1.1) live, new: mcopt.shade.user.cirrusAmount (1, 0..2): a multiplier on the cirrus layer's coverage. */

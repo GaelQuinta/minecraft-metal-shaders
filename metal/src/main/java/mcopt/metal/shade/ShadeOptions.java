@@ -269,6 +269,9 @@ public final class ShadeOptions {
 					float t = ShadeOption.parse(v, Float.NaN);
 					return Float.isNaN(t) ? Integer.MIN_VALUE : t < 0f ? -1 : Math.round(t * 100f);
 				}, p -> p < 0 ? ShadeLang.t("Del clima", "Weather") : p + "%"),
+			pct(U + "clearDays", "Días despejados", "Clear days",
+				"Cuántos días tienen el cielo despejado, con pocas nubes pequeñas. Su noche también, y las auroras salen más en ella.",
+				"How many days have a clear sky, with a few small clouds. Their night too, where auroras show more often.", 0, 100, 35),
 			pct("mcopt.shade.clouds.density", "Densidad", "Density", "Nubes más gruesas y oscuras o más ligeras.", "Thicker, darker clouds or lighter ones.", 30, 300, 100),
 			pct("mcopt.shade.clouds.detail", "Detalle", "Detail", "Los rizos finos de los bordes.", "The fine curls on their edges.", 0, 300, 100),
 			pct("mcopt.shade.clouds.size", "Tamaño", "Size", "Nubes más grandes y pocas, o más chicas y muchas.", "Bigger, fewer clouds, or smaller and more of them.",

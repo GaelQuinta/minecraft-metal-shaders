@@ -260,11 +260,17 @@ render3dHud -> ShadePost.beforeHand hooks:
   squared (more where the cloud is thin), a 60-block-tile octave adds detail (faded with step size); edges sharpen with
   height; wind shear leans the tops downwind. Noise is spread to ~uniform at bake time (logistic CDF with measured
   mean/deviation: `cloudpreview ... stats`), so coverage c covers about c of the sky.
-- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows),
-  4 multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver
-  lining peak (HG 0.97) + a back lobe, powder on the sunlit side, sky light from above through what is left above (one
-  sample) and bounce from below, the light at the layer from the sky model at the cloud's altitude (sunset light lingers),
-  then the moon. Aerial perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured).
+  Rain and thunder take the coverage to 1.6 (`CloudWeather.RAIN_COVER`): above 1 the cells merge into one continuous
+  deck, and the thinnest regions close from about 1.4, so the sky has no gaps. The blocky style with the game's cloud texture
+  keeps its own cells and today's rain light. The regional
+  coverage passes 1 only once the base does, so days without rain look the same at any Amount.
+- **Lighting**: light march 3-6 steps from 4 blocks growing (reach ~90-110 blocks; first two with billows), 4
+  multiple-scattering octaves (weight 0.68^i, extinction 0.48^i, phase lobes narrowing), phase = forward HG + a silver lining peak
+  (HG 0.97, fading out as the deck closes, coverage 1 to 1.35) + a back lobe, powder on the sunlit side, sky light from
+  above through what is left above (one sample) and bounce from below (both dying out 2.5x faster in thunder, for a dark,
+  mottled base), the light at the layer from the sky model at the cloud's altitude (sunset light lingers), then the moon. Aerial
+  perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured; shorter in rain,
+  except under a closed deck, which has no clear sky behind it).
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to
@@ -339,7 +345,7 @@ Screenshots (full size JPEG) and a video: `work/release/M3-clouds-screenshots/`.
 | sunset toward the sun (`sunset_west`), dusk (`dusk`) | The best scenes: gold-lit sides, darker violet/grey bodies, orange-red undersides at dusk, god rays through the gaps. Close to Photon's look. |
 | sunset away from the sun (`sunset_east`) | Correct but dull: taupe/brown clouds against a blue-grey sky (Photon gets pinker tops here). A variant with more sky fill (`sunsetFill=0.75`, run c15) changed little; left for the art pass. |
 | night (`night`) | Moonlit grey-white cumulus with stars and the Milky Way between them. Very nice. |
-| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. |
+| rain, thunder (`rain`, `thunder`) | The sky closes in: dark, heavy storm bases with lighter tops, a few blue gaps. (2026-12: no gaps now, rain and thunder close the sky into a deck, see section 4.) |
 | above the clouds (`above`, 380 high) | **Fixed this session**: from above, the whole deck showed as flat grey haze (the "fade into the horizon" from the afternoon only makes sense for a camera below the layer). Now: white cauliflower tops in front of the hazy ground. `clouds_above_BEFORE-fix.jpg` vs `clouds_above.jpg`. |
 | inside the cloud layer (`inside`, 250 high) | **Fixed by the WIP finished this session** (finer steps near the camera inside the layer): the checkerboard pattern on the clouds against the sky is gone; a little speckle remains on far clouds seen through near fog. `clouds_inside_BEFORE-fix.jpg` vs `clouds_inside.jpg`. |
 
