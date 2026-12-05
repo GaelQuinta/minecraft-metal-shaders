@@ -8,8 +8,15 @@ OUT="${1:-$(mktemp -d "${TMPDIR:-/tmp}/mcopt-lightingcheck.XXXXXX")}"
 mkdir -p "$OUT/classes"
 JOML="$(find "$HOME/.gradle/caches/modules-2/files-2.1/org.joml/joml" -name 'joml-*.jar' ! -name '*sources*' | head -1)"
 DEPS="$JOML"
-LW="$HOME/Library/Application Support/PrismLauncher/libraries/org/lwjgl"
-for j in "$LW/lwjgl/3.4.3/lwjgl-3.4.3.jar" "$LW/lwjgl-natives-macos-arm64/3.4.3/lwjgl-natives-macos-arm64-3.4.3.jar"; do DEPS="$DEPS:$j"; done
+# LWJGL (jar + its macOS natives), for what the packing classes load: LWJGL_DIR, else PrismLauncher's libraries, else the
+# official launcher's (which keeps the natives beside the jar)
+for LW in "${LWJGL_DIR:-}" "$HOME/Library/Application Support/PrismLauncher/libraries/org/lwjgl" "$HOME/Library/Application Support/minecraft/libraries/org/lwjgl"; do
+  [ -f "$LW/lwjgl/3.4.3/lwjgl-3.4.3.jar" ] || continue
+  for j in "$LW/lwjgl/3.4.3/lwjgl-3.4.3.jar" "$LW/lwjgl-natives-macos-arm64/3.4.3/lwjgl-natives-macos-arm64-3.4.3.jar" "$LW/lwjgl/3.4.3/lwjgl-3.4.3-natives-macos-arm64.jar"; do
+    if [ -f "$j" ]; then DEPS="$DEPS:$j"; fi
+  done
+  break
+done
 CP="$ROOT/metal/build/classes/java/main:$ROOT/metal/src/main/resources:$DEPS"
 JAVABIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
 "${JAVABIN}javac" -cp "$CP" -d "$OUT/classes" "$HERE/Fixtures.java"

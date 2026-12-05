@@ -4,7 +4,10 @@
 #include <math.h>
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
-enum { COUNT=384, FRAME=1024, LOOK=1088 };
+enum { COUNT=384 };
+// sizeof(ShadeFrame) and sizeof(ShadeLook), read from the compiled probe (sizes): written here as constants, the look's went
+// stale the first time ShadeLook grew, and every run since stopped at "uniform size".
+static int FRAME, LOOK;
 static void check(BOOL ok,const char *why){if(!ok){fprintf(stderr,"FAIL %s\n",why);exit(1);}}
 static void complete(id<MTLCommandBuffer> cb){[cb commit];[cb waitUntilCompleted];check(cb.status==MTLCommandBufferStatusCompleted,cb.error.description.UTF8String);}
 static NSData *readData(NSString *path){NSData *d=[NSData dataWithContentsOfFile:path];check(d!=nil,path.UTF8String);return d;}
@@ -16,6 +19,12 @@ static id<MTLLibrary> library(NSString *folder,NSString *probe){
 }
 static id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib,NSString *name){NSError *error=nil;
  id<MTLComputePipelineState> p=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&error];check(p!=nil,error.description.UTF8String);return p;}
+static void sizes(id<MTLLibrary> lib,NSData *packed){NSError *error=nil;MTLComputePipelineReflection *r=nil;
+ check([dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"probe"] options:MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo reflection:&r error:&error]!=nil,error.description.UTF8String);
+ for(id<MTLBinding> b in r.bindings)if(b.type==MTLBindingTypeBuffer){int n=(int)((id<MTLBufferBinding>)b).bufferDataSize;if(b.index==16)FRAME=n;else if(b.index==17)LOOK=n;}
+ check(FRAME>0&&LOOK>0,"ShadeFrame and ShadeLook among the probe's buffers");
+ if(packed.length!=FRAME+LOOK+96){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 96 are %d + %d + 96\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
+}
 static double render(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu){
  const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+96,"uniform size");
  id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
@@ -38,7 +47,8 @@ static double median(NSArray<NSNumber *> *a){NSArray *s=[a sortedArrayUsingSelec
 int main(int argc,const char **argv){@autoreleasepool{
  check(argc==4,"fixture folder, probe source, mode");dev=MTLCreateSystemDefaultDevice();check(dev!=nil,"Metal device");queue=[dev newCommandQueue];
  NSString *folder=@(argv[1]),*probe=@(argv[2]);BOOL perf=strcmp(argv[3],"perf")==0;
- id<MTLLibrary> lib=library(folder,probe);id<MTLComputePipelineState> p=pipeline(lib,@"probe"),display=pipeline(lib,@"displayProbe"),meter=pipeline(lib,@"shade_exposure");
+ id<MTLLibrary> lib=library(folder,probe);sizes(lib,readData([folder stringByAppendingPathComponent:@"outdoor-current.bin"]));
+ id<MTLComputePipelineState> p=pipeline(lib,@"probe"),display=pipeline(lib,@"displayProbe"),meter=pipeline(lib,@"shade_exposure");
  NSString *baselineFolder=[folder stringByAppendingPathComponent:@"baseline"];
  BOOL baseline=[[NSFileManager defaultManager] fileExistsAtPath:[baselineFolder stringByAppendingPathComponent:@"post.metal"]];
  id<MTLLibrary> oldlib=baseline?library(baselineFolder,probe):nil;
