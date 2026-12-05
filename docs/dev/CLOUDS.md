@@ -1,5 +1,30 @@
 # Volumetric clouds (M3 module, branch `m3-clouds` from `m2.1`)
 
+## Light after the density hit (2026-12-05, M1 Max)
+
+`cloudMarch` issued the light march's fetches (`cloudLightDepthB` and the density above) in the same batch as the density
+sample whenever the previous step was inside a cloud (`preL`, "2.0.1 opt"), and threw them away when the sample missed. It
+now runs the light march only after a hit, the way the non-batched path always did: same positions and maths, the light
+routine still batches its own fetches. Dev bit `PRE_LIGHT` (16777216, `mcopt.shade.clouds.dev`, read every frame) brings the
+old pre-batched path back for in-session pricing.
+
+- Offline (`tools/shade/clouds/run.sh time 3024 1964 0.4 24`, balanced, medians of three alternated runs, measured on the
+  integration branch = main + the open PRs, as the tool does not run on main, #85): mean over the 17 scenes march
+  **1.308 -> 0.932 ms**, dome **0.363 -> 0.271**, total **1.857 -> 1.389** (every scene faster: noon_toward 2.264 -> 1.659,
+  noon_up 1.288 -> 1.010). Reference against itself: 0.020 ms march, 0.028 total at most. The bit's own test costs nothing
+  measurable (bit clear 0.915 ms march, bit set 1.320, the old 1.307). `run.sh png` (1280x832): the 17 PNGs byte-identical
+  to the old code, with the bit clear and set.
+- In game (2560x1440 fullscreen, `sophie` hilltop 1265.9,111,1049.8 yaw -107.7 pitch -15, noon, `clearDays=0`, coherent
+  weather off; `mcbench.ab` 6 x 20 s alternating the bit): GPU per frame **7.221 / 7.250 / 7.259 ms** against
+  **7.904 / 7.941 / 7.893** with the bit, median **-0.65 ms** (the frame stayed on the 120 Hz cap, 8.33 ms, in both).
+  Frozen-cloud shots new / bit / new, 8 s apart: the bit-vs-new difference (mean 0.84 / 255) looks like the new-vs-new
+  one (0.50 / 255): speckle at terrain edges, no cloud shape. Motion not looked at.
+- Tried and reverted (offline, same method; all PNGs identical): a paired coarse max map of the weather field to skip
+  empty air (next step 1 below) **+0.064 ms** march: the extra fetch costs more than the steps it skips; an analytic cutoff
+  of the empty tail above the cumulus **+0.065**; an out-of-line sequential light fallback on top of this change
+  **+0.044**; a three-step light specialisation **-0.025** (noise). A step cap growing from 24 to 48 blocks between 500 and
+  2500 blocks saved **0.211** ms but changed 15 of 17 scenes (horizon_sunset: 15.7 % of pixels, up to 45 / 255): not kept.
+
 ## M3.3 Status (2026-10-08 11:40, resumed session, merged in m3-int) - DONE
 
 Run 4 (`bench-results/20261008-112734-m33c-4`, jar 2f215b7, **battery**, in-session so valid as A/B; `abprice.py`): 24 interleaved
