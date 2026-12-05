@@ -98,7 +98,8 @@ struct ShadeLook {
 	// (pack moon) Minecraft's own sun and moon textures (a resource pack's) while the player keeps them (celestial.vs.metal,
 	// celestial.fs.metal): x > 0 = the moon's texture instead of the sky's disc, at this brightness (mcopt.shade.moon=false,
 	// mcopt.shade.moonTexGain; 0 = the sky's own moon), y the kept sun quad's size (user.sunSize), z the kept moon quad's
-	// (user.moonSize), w 0. While the moon is kept, sunGeom.z is its texture's disc (PackMoon): the stars hide behind it
+	// (user.moonSize), w (moon halo) the glow around the moon (user.moonHalo; 0 = none). While the moon is kept, sunGeom.z is
+	// its texture's disc (PackMoon): the stars hide behind it
 	float4 user5;          // 1168
 };
 

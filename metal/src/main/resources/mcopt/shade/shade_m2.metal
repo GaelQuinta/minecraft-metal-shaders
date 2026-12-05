@@ -682,9 +682,20 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float3 u = float3(0.40, 0.55, 0.70), v = float3(0.25, 0.20, 0.12);
 				float3 I = 1.0 - u * (1.0 - mu) - v * (1.0 - mu) * (1.0 - mu);
 				float edge = smoothstep(1.0 + w, 1.0 - w, rho);
-				sky += sunLight * (160.0 * (1.0 - 0.9 * rain)) * I * edge * above;
+				// (bigger discs) the disc is twice as wide as it was (ShadeLook.SUN_DISC): a quarter of the radiance keeps its light,
+				// and with it the bloom around it, as they were
+				sky += sunLight * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above;
 			}
 		}
+	}
+	// (moon halo) the moon's aureole: the glow the sun has above, from the moonlight (the frame's light by night, which
+	// already fades in rain and at dusk). It follows the disc's brightness, not the light's (shadeGlintDisc: the new moon
+	// keeps 35 % of the light and shows no disc, so no halo either). L.user5.w = user.moonHalo
+	if (L.user5.w > 0.0 && f.lightDirWorld.w < 0.5) {
+		float cosM = dot(dir, f.moonDirWorld.xyz);
+		// (0.2, against the sun's 0.35: the moon's disc is dim next to its light, and a stronger glow washed its edge out)
+		float aureole = (shadeHG(cosM, 0.85) - shadeHG(cosM, 0.6)) * 0.2 * f.atmosphere.z * (1.0 - 0.7 * rain);
+		sky += f.sunColor.rgb * (max(aureole, 0.0) * L.user5.w * shadeGlintDisc(f)) * above;
 	}
 	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
 	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc

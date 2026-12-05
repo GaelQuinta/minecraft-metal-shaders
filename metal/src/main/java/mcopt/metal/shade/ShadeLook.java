@@ -50,7 +50,7 @@ public final class ShadeLook {
 		// (fantasy style, post) x the split-tone grade's strength, y the shadow toe's lift, z the bloom-vignette coupling
 		FANTASY_POST = 1152,
 		// (pack moon) Minecraft's own sun and moon textures while the player keeps them: x the kept moon's brightness (0 = the sky's
-		// own moon), y the kept sun quad's size, z the kept moon quad's (shade_look.metal user5)
+		// own moon), y the kept sun quad's size, z the kept moon quad's, w the moon's halo (shade_look.metal user5)
 		USER5 = 1168;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
@@ -119,8 +119,14 @@ public final class ShadeLook {
 	/** The keyframes' mist sigma column (x 1e-3 / block) is scaled by this: at full strength a low sun drowns the near field. */
 	static final float MIST_SCALE = 0.35f;
 	public static final float HAZE_H = 48f, HAZE_BASE = 16f, MIST_H = 10f, MIST_BASE = 4f, MIST_ALBEDO = 0.9f, SEA = 63f;
-	/** Sun and moon disc angular radius (radians). */
-	static final float SUN_RADIUS = (float) Math.toRadians(1.0), MOON_RADIUS = (float) Math.toRadians(0.65);
+	/** The sun's angular radius for the soft shadows (radians); the discs in the sky are SUN_DISC and MOON_DISC. */
+	static final float SUN_RADIUS = (float) Math.toRadians(1.0);
+	/**
+	 * (bigger discs) The sun's and the moon's discs in the sky at Sun size / Moon size 100 %: 4 and 5 degrees wide. Before, 2
+	 * and 1.3 (the real ones are 0.5): small next to Minecraft's own 8.6 and 5.7, and timid in a sky this size. The soft
+	 * shadows keep SUN_RADIUS; the sun's disc keeps its light (shade_m2.metal shadeSkyRadiance2: a quarter of the radiance).
+	 */
+	static final float SUN_DISC = (float) Math.toRadians(2.0), MOON_DISC = (float) Math.toRadians(2.5);
 
 	/** Full-scene EDR curve through the same mid-grey and a headroom-dependent white. */
 	public void putHdrCurve(ByteBuffer b, float peak) {
@@ -398,11 +404,12 @@ public final class ShadeLook {
 		// (1.1) user.sunSize / user.moonSize: the discs (and what is masked around them); the soft shadows keep the real sun's size (user0.x)
 		// (pack moon) while Minecraft's / the resource pack's moon is kept (mcopt.shade.moon=false, live), z is that texture's disc
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
-		float sunSize = Live.f(U + "sunSize", 1f, 0.3f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.3f, 4f);
+		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
 		boolean ownMoon = ownMoon();
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_RADIUS * sunSize, ownMoon ? MOON_RADIUS * moonSize : PackMoon.discRadius(moonSize),
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
-		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, 0f);
+		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
 		float[] l = f.sky.light;
 		put4(b, SUN_ART, l[0], l[1], l[2], 1f);
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);

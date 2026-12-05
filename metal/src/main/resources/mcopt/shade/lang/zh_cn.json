@@ -253,6 +253,8 @@
   "Size of the sun's disc (shadows don't change).": "太阳圆盘的大小（不影响阴影）。",
   "Moon size": "月亮大小",
   "Size of the moon's disc.": "月亮圆盘的大小。",
+  "Moon halo": "月晕",
+  "The glow around the moon.": "月亮周围的光晕。",
   "Shader sky": "光影天空",
   "The shader's stars and Milky Way. Off = Minecraft's stars (and its moon too, unless you set Shader moon).": "光影自带的星星和银河。关 = 使用原版的星星（月亮也一样，除非另行设置“光影月亮”）。",
   "Shader sun": "光影太阳",
