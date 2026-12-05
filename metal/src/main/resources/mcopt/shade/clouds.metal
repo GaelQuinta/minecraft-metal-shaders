@@ -50,7 +50,9 @@ struct CloudParams {
 	                       //     density 1, w erosion
 	float4 origin;         // 192 xy the camera's xz in the weather map's space (blocks, wrapped, wind included), zw the same for
 	                       //     the 3D noise (mcopt.shade.clouds.noiseDrift 0.82 x the wind: the clouds boil a little as they drift)
-	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w rain/storm 0..1
+	float4 wind;           // 208 xy how far the clouds moved since last frame (blocks), z cirrus coverage, w (storm bases) the storm
+	                       //     deck's relief: the storm amount (0.75 in rain, 1 in thunder) x
+	                       //     mcopt.shade.clouds.stormRelief; 0 = none (every day without rain: the same picture as before)
 	float4 light;          // 224 rgb irradiance from the light reaching the cloud layer (sun or moon; before exposure), w 1 sun
 	float4 lightDir;       // 240 xyz toward the light (unit), w M3.1 dev bits (mcopt.shade.clouds.dev; CLOUD_DEV_*)
 	float4 ambTop;         // 256 rgb mean sky radiance above the layer (before exposure), w albedo
@@ -285,6 +287,21 @@ kernel void cloud_bake_weather(texture2d<half, access::write> out [[texture(0)]]
 #define CLOUD_NOISE_SCALE (1.0 / 120.0)
 #define CLOUD_DETAIL_SCALE (1.0 / 60.0)
 #define CLOUD_NOISE_TEXEL (120.0 / 64.0) // blocks per texel of the billow noise
+// (storm bases) The rain's closed deck seen from below was one evenly lit grey sheet: every column is thick, so the light from
+// below (ambBottom, the same everywhere) is all a base shows. With wind.w > 0 (rain, thunder) a base
+// is darker the more cloud stands above it (cloudSampleLight): dark masses with lighter seams, as a storm's deck has.
+// CLOUD_STORM_SHADE: the most of the light from below a base loses, from none where CLOUD_STORM_U0 of a full column stands
+// above it to all of that from CLOUD_STORM_U1 (the share, not the optical depth: that one is past 10 under the whole deck
+// and tells nothing apart; the seams keep the brightness the flat deck had); CLOUD_STORM_FINE: how much of that share is
+// the sample's own density (the billows: finer, ragged masses) instead of the column's shape above it (the cells: broad
+// ones). Light only: the deck's shape and opacity stay as they were, and so does the march's cost (lumps hanging under the
+// thick columns were tried with it: 0.41 ms of march in a storm for the ragged base, and 0.11 ms on a clear day for the code).
+#ifndef CLOUD_STORM_SHADE
+#define CLOUD_STORM_SHADE 0.85
+#define CLOUD_STORM_U0 0.15
+#define CLOUD_STORM_U1 0.55
+#define CLOUD_STORM_FINE 0.5
+#endif
 
 struct CloudRay {
 	float a, b, y0; // altitude above the curved ground along the ray: y0 + b t + a t^2
@@ -609,6 +626,12 @@ static inline float3 cloudSampleLight(float tauL, float dUp, float d, float st, 
 	half tauUp = half((dUp * 0.7 + d * 0.3) * sigma * above * c.art.z);
 	half tauDown = half(d * sigma * (y - c.layer.x) * c.art.z * 0.75);
 	half eDown = exp(-tauDown);
+	// (storm bases) under a storm the light from below is what little comes through the deck and back off the dark land: less
+	// where much cloud stands above than under a seam
+	if (c.wind.w > 0.0) {
+		half u = half(mix(dUp, d, CLOUD_STORM_FINE) * above / (c.layer.y - c.layer.x)); // the share of a full column that stands above
+		eDown *= 1.0h - half(c.wind.w * CLOUD_STORM_SHADE) * smoothstep(half(CLOUD_STORM_U0), half(CLOUD_STORM_U1), u);
+	}
 	half eU0 = exp(-tauUp);
 	half tauLh = half(tauL);
 	half eL0 = hasLight ? exp(-tauLh) : 0.0h;

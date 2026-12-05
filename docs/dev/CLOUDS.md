@@ -247,6 +247,7 @@ render3dHud -> ShadePost.beforeHand hooks:
 | `.density` / `.detail` | 1 / 1 | extinction / fine detail multipliers |
 | `.altitudeScale` | 4 | blocks -> metres of the sky model's air for the light the layer gets (sunset light lingers on the clouds) |
 | `.octaveWeight` / `.octaveExtinction` / `.skyExtinction` / `.sunsetFill` / `.apSunset` / `.lightStep` / `.odStep` / `.odMin` | 0.68 / 0.48 / 0.2 / 0.4 / 1.5 / 4 / 2.5 / 0.5 | art and sampling knobs (see CloudParams) |
+| `.stormRelief` | 1 (live, 0..1) | the rain's and the storm's deck with dark masses and lighter seams ("Storm bases" below); 0 = the evenly lit deck |
 | `.withDh` | true | with Distant Horizons (which sets the Clouds option OFF) the volumetric clouds still draw |
 | `.log` / `.gpuTimer` | false | a log line every 2 s (weather, sizes, light; with the timer: GPU ms per pass, upper bounds) |
 
@@ -271,6 +272,21 @@ render3dHud -> ShadePost.beforeHand hooks:
   mottled base), the light at the layer from the sky model at the cloud's altitude (sunset light lingers), then the moon. Aerial
   perspective toward the LUT sky by apparent distance (lighter at low sun so sunsets stay coloured; shorter in rain,
   except under a closed deck, which has no clear sky behind it).
+- **Storm bases** (2026-12, `mcopt.shade.clouds.stormRelief`, live, default 1): at coverage 1.6 every column of the rain's deck
+  is thick, so its underside showed only the light from below (`ambBottom`, the same everywhere) and read as one flat grey
+  sheet. With rain (`wind.w` = `CloudWeather.storm` x the option: 0.75 in rain, 1 in thunder) a base
+  loses up to 85 % of that light where much cloud stands above it (`cloudSampleLight`: the share of a full column above the
+  sample, half from the column's shape, half from the sample's own density, none under 0.15 and all from 0.55): dark masses
+  under the cells with ragged, lighter seams between them, which keep the brightness the flat deck had. Sky looking up in a
+  thunderstorm, picture luma p10 / p50 / p90: 54 / 60 / 67 before, 34 / 44 / 59 now offline, and 48 / 57 / 67 against 32 /
+  42 / 64 in game. Light only: the deck's shape and opacity are untouched, and with the option at 0 or without rain the picture is the one
+  of before (0 to 7 pixels of 1 064 960 differ by one level of 255 in 17 offline scenes: the compiler's code, not the look).
+  Cost: none measured (march at 3024x1964 balanced, M1 Max, medians of 3 alternating runs before -> after: clear noon 1.66 ->
+  1.68 ms, rain 1.02 -> 1.02, thunder toward the horizon 0.99 -> 1.01, thunder looking up 0.93 -> 0.93; the runs spread
+  0.02 to 0.05). Tried and dropped: lumps hanging under the thick columns (the base rising with the billow noise): a finer,
+  more ragged underside, for 0.41 ms more march in a storm (rays cross the open pockets) and 0.11 ms on every clear day (the
+  code alone, never run); the optical depth above a base as the measure (past 10 under the whole deck: it only darkened all
+  of it); a lower rain coverage (blue holes from 1.4 down).
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to

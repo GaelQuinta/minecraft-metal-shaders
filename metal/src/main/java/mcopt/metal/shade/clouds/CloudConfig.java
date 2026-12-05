@@ -46,6 +46,8 @@ import mcopt.metal.shade.Shade;
  * <li>(1.1, live) {@code mcopt.shade.user.cloudCoverage} (0: -0.5..0.5 on the day's coverage), {@code .cloudType} (-1 = the
  * day's), {@code .cloudBrightness} (1), {@code .cloudOpacity} (1), {@code .cirrusAmount} (1): the player's cloud settings.</li>
  * <li>(live) {@code mcopt.shade.user.clearDays} (0.35, 0..1): the share of days (and their nights) that are clear.</li>
+ * <li>(live) {@code mcopt.shade.clouds.stormRelief} (1, 0..1): the rain's deck with dark masses and lighter seams (0 = evenly
+ * lit).</li>
  * <li>{@code mcopt.shade.clouds.gpuTimer} (false) / {@code .log} (false): a log line every 2 s with the passes' GPU ms and
  * the weather.</li>
  * </ul>
@@ -309,6 +311,15 @@ public final class CloudConfig {
 	/** live: mcopt.shade.clouds.photonLight, Photon's octaves blended in (0 = M3's multiple scattering, 1 = Photon's, 0..1). */
 	public static float photonLight() {
 		return Live.f("mcopt.shade.clouds.photonLight", PHOTON_LIGHT, 0f, 1f);
+	}
+
+	/**
+	 * (storm bases) live: mcopt.shade.clouds.stormRelief (1, 0..1): how much of the storm deck's relief shows (clouds.metal
+	 * CLOUD_STORM_*: darker bases where much cloud stands above, lighter seams between them). 0 = the flat, evenly lit deck of
+	 * before.
+	 */
+	public static float stormRelief() {
+		return Live.f("mcopt.shade.clouds.stormRelief", 1f, 0f, 1f);
 	}
 
 	/** live: mcopt.shade.clouds.sigmaScale, the cumulus extinction x this under the player's density (1 = M3, 0.25..4). */
