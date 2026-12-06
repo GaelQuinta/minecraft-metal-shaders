@@ -7,12 +7,16 @@
 // 1470 x 864) in seven views, 16 x 16 sprites of three atlases. Per view: the fragments beyond the rectangle a frame (the exact
 // test) and those the 2x2 quad's other lanes don't make up for (shadeQuadMax, as the terrain's stage takes it), the largest
 // overshoot (uv units, ulp, and in pixels: over the uv's change a pixel) by how fast the uv changes, and what a tolerance of
-// <px> pixels + <uv> leaves (shadeWaterSpriteTol: 1/16 and 4e-6).
+// <px> pixels + <uv>, <cap> at most, leaves (shadeWaterSpriteTol: 1/16, 4e-6 and 2e-5).
 // 2026-12-03, M1 Max, macOS 26: about 500 fragments a frame beyond the rectangle grazing along an axis (whole rows of pixels),
 // 2 to 20 a frame in the other views; by 1.0e-5 = 169 ulp at most where the uv changes fastest (2e-5 pixels there) and by 3 ulp
 // where it hardly changes (the eye 0.06 over the water looking down: 0.11 pixels there). 1/16 pixel alone leaves 100 fragments in
 // 300 frames of that last view, 4e-6 alone 1506 in 300 frames of the grazing, turned one; both together none in 2100 frames.
-//   clang -fobjc-arc -O1 -framework Foundation -framework Metal uvedge.m -o uvedge && ./uvedge [px [uv [frames]]]
+// 2026-12-06: shadeWaterSpriteTol stops at 2e-5 since 5ef4992 (a sixteenth of the uv's change a pixel is several sprites wide
+// where the uv changes by more than 1 a pixel, the far rows of the two grazing views), and the test here stops with it (cap, the
+// fourth argument; 1 = none). Same machine, 2100 frames each: none left at 2e-5, at 1.5e-5, at 1.1e-5 or without the cap; 1 at
+// 1e-5 (the largest overshoot), 70 at 8e-6, 867 at 5e-6. The cap is twice what the rounding reaches here.
+//   clang -fobjc-arc -O1 -framework Foundation -framework Metal uvedge.m -o uvedge && ./uvedge [px [uv [frames [cap]]]]
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <simd/simd.h>
@@ -21,7 +25,7 @@ static NSString *SRC = @""
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct V { float4 pos [[position]]; float2 uv; };\n"
-"struct U { float4x4 mvp; float4 rect; float4 tol; };\n" // tol.x: pixels (times the uv's change a pixel), tol.y: uv units
+"struct U { float4x4 mvp; float4 rect; float4 tol; };\n" // tol.x: pixels (times the uv's change a pixel), tol.y: uv units, tol.z: the most (uv units)
 "struct In { packed_float3 p; float pad; packed_float2 uv; packed_float2 pad2; };\n"
 "vertex V vs(uint vid [[vertex_id]], const device In *v [[buffer(1)]], constant U &u [[buffer(0)]]) {\n"
 "	V o; o.pos = u.mvp * float4(float3(v[vid].p), 1.0); o.uv = float2(v[vid].uv); return o;\n"
@@ -32,7 +36,7 @@ static NSString *SRC = @""
 "	float2 g = abs(dfdx(uv)) + abs(dfdy(uv));\n"
 "	float2 o2 = max(u.rect.xy - uv, uv - u.rect.zw);\n" // above 0: beyond the rectangle
 "	float pass = (all(uv >= u.rect.xy) && all(uv <= u.rect.zw)) ? 1.0 : 0.0;\n" // the exact test
-"	float2 e = g * u.tol.x + u.tol.y;\n"
+"	float2 e = min(g * u.tol.x + u.tol.y, u.tol.z);\n"
 "	float passT = (all(uv >= u.rect.xy - e) && all(uv <= u.rect.zw + e)) ? 1.0 : 0.0;\n" // with the tolerance
 "	float opx = max(g.x > 0.0 ? o2.x / g.x : 0.0, g.y > 0.0 ? o2.y / g.y : 0.0);\n"
 "	return float4(max(o2.x, o2.y), opx, 1.0 + pass + 2.0 * qmax(pass) + 4.0 * passT + 8.0 * qmax(passT), max(g.x, g.y));\n"
@@ -72,6 +76,7 @@ int main(int argc, char **argv) {
 		const int W = 1470, H = 864, N = 320; // blocks a side
 		const float tolPx = argc > 1 ? atof(argv[1]) : 1.0f / 16, tolUv = argc > 2 ? atof(argv[2]) : 4e-6f;
 		const int FRAMES = argc > 3 ? atoi(argv[3]) : 100;
+		const float tolCap = argc > 4 ? atof(argv[4]) : 2e-5f;
 		MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO];
 		cd.usage = MTLTextureUsageRenderTarget;
 		cd.storageMode = MTLStorageModeShared;
@@ -101,7 +106,7 @@ int main(int argc, char **argv) {
 		float *px = malloc(sizeof(float) * 4 * W * H);
 		long leftAll = 0;
 		for (int r = 0; r < 3; r++) {
-			printf("== sprite rectangle: %s; tolerance %g px + %g uv; %d frames a view\n", rectName[r], tolPx, tolUv, FRAMES);
+			printf("== sprite rectangle: %s; tolerance %g px + %g uv, at most %g; %d frames a view\n", rectName[r], tolPx, tolUv, tolCap, FRAMES);
 			for (int vw = 0; vw < VIEWS; vw++) {
 				long covered = 0, fail = 0, qfail = 0, failT = 0, qfailT = 0, envN[8] = {0};
 				double envUv[8] = {0}, envPx[8] = {0};
@@ -121,7 +126,7 @@ int main(int argc, char **argv) {
 					}
 					id<MTLBuffer> buf = [dev newBufferWithBytes:v length:sizeof(In) * n options:MTLResourceStorageModeShared];
 					free(v);
-					U u = {simd_mul(perspective(70.0f * (float) M_PI / 180.0f, (float) W / H, 0.05f, 1024.0f), rotation(yaw, pitch)), {q[0], q[1], q[2], q[3]}, {tolPx, tolUv, 0, 0}};
+					U u = {simd_mul(perspective(70.0f * (float) M_PI / 180.0f, (float) W / H, 0.05f, 1024.0f), rotation(yaw, pitch)), {q[0], q[1], q[2], q[3]}, {tolPx, tolUv, tolCap, 0}};
 					id<MTLCommandBuffer> cb = [queue commandBuffer];
 					MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
 					rp.colorAttachments[0].texture = tex;
