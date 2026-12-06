@@ -339,6 +339,7 @@ render3dHud -> ShadePost.beforeHand hooks:
 | `.altitudeScale` | 4 | blocks -> metres of the sky model's air for the light the layer gets (sunset light lingers on the clouds) |
 | `.octaveWeight` / `.octaveExtinction` / `.skyExtinction` / `.sunsetFill` / `.apSunset` / `.lightStep` / `.odStep` / `.odMin` | 0.68 / 0.48 / 0.2 / 0.4 / 1.5 / 4 / 2.5 / 0.5 | art and sampling knobs (see CloudParams) |
 | `.stormRelief` | 1 (live, 0..1) | the rain's and the storm's deck with dark masses and lighter seams ("Storm bases" below); 0 = the evenly lit deck |
+| `.stormDeck` / `.stormHorizon` / `.stormCells` | 0 / 0 / 0 (live, 0..1) | the storm sky ("Storm sky" below), off by default: more contrast under the rain's deck / its far underside lighter low over the horizon / the thunder's deck in light and dark areas. At 0 the deck is the one of before, and no pipeline holds their code |
 | `.withDh` | true | with Distant Horizons (which sets the Clouds option OFF) the volumetric clouds still draw |
 | `.log` / `.gpuTimer` | false | a log line every 2 s (weather, sizes, light; with the timer: GPU ms per pass, upper bounds) |
 
@@ -385,6 +386,53 @@ render3dHud -> ShadePost.beforeHand hooks:
   more ragged underside, for 0.41 ms more march in a storm (rays cross the open pockets) and 0.11 ms on every clear day (the
   code alone, never run); the optical depth above a base as the measure (past 10 under the whole deck: it only darkened all
   of it); a lower rain coverage (blue holes from 1.4 down).
+- **Storm sky** (2026-12, `mcopt.shade.clouds.stormDeck`, `.stormHorizon`, `.stormCells`, live, 0..1, all 0 by default): with
+  the storm bases the rain's deck still had one tone from overhead to the horizon, and thunder only made that tone darker
+  everywhere. Three looks for it, each on its own key. Light only: the deck's shape, opacity, shadow map and march are the
+  ones of before.
+  - `stormDeck`: more contrast under the deck. One grade per ray, after the march and before the air, by what the storm
+    bases already measure (how much of the ground's bounce the ray kept, `cloudSampleLight`): the dark masses go down to
+    0.71 of their light (0.57 in thunder), the seams up to 1.37.
+  - `stormHorizon`: the closed deck's far underside (from 1100 blocks, under 11 degrees) takes the grey of the rain's haze
+    behind it: a lighter band behind the dark near bases, which gives the deck its depth.
+  - Both follow `CloudWeather.wetLook`: the rain or the thunder and, with the coherent weather, the gathering before it (up
+    to 0.62) and the breaking up after it (0.68), over 9 s up and 16 s down (`rainSoon` drops to 0 at the first drops,
+    before the rain's own level has risen: followed, the look crosses that handoff without a step).
+  - `stormCells` (x the thunder's level): the thunder's deck in broad light and dark areas instead of one even darkness.
+    One mip-filtered read of the weather map at 0.75 of its frequency, 18 blocks inside the deck where the ray enters it (a
+    place the march's jitter cannot move, and the wind carries it with the clouds): thin stretches at 2.5 to 3.4 times
+    their light with a little of the ground's bounce, cores at 0.4 to 0.7. Faded out over the lowest degrees above the
+    horizon (the fog's colour stays the deck's), from 2800 to 5000 blocks, and for a camera in or above the deck. The
+    reflection dome gets the same.
+  - Pictures, offline (1280x832, luma p10 / p50 / p90, keys at 0 -> deck + horizon -> all three): thunder looking up 30 / 41 /
+    58 -> 23 / 38 / 64 -> 21 / 46 / 80; thunder toward the horizon 52 / 82 / 133 -> 50 / 82 / 146 -> 50 / 83 / 149; rain
+    toward the horizon 88 / 99 / 150 -> 90 / 106 / 163; rain looking up 68 / 82 / 102 -> 79 / 97 / 118 (in plain rain most
+    of the underside counts as seam, so the deck gets lighter there as well as wider in range).
+    In game (M1 Max, 2706x1440, the keys switched live in one run with the clouds frozen, the sky's luma in the same
+    order): thunder toward the horizon 32 / 46 / 66 -> 28 / 47 / 69 -> 25 / 52 / 81 (its deviation 13.1 -> 15.5 -> 20.5)
+    and 31 / 46 / 67 with the keys back at 0; thunder looking up 32 / 45 / 66 -> 26 / 52 / 85 with all three; rain over a
+    lake 72 / 95 / 115 -> 77 / 102 / 124 with deck + horizon, and the same with the cells added (they need thunder); a
+    fair afternoon with all three at 1 differs from the keys at 0 by 0.61 of a level in the mean, two shots with the keys
+    at 0 by 0.56.
+  - Pipelines: the looks are code in the march and in the dome, so a pipeline is built with them or without (function
+    constant 3, `CLOUD_FC_SKY_LOOKS`: bit 0 the two wet looks, bit 1 the cells), and `CloudParams.looks` names the frame's
+    (flag bits 8-9 of `mc_clouds_render`). mcclouds.m builds a look's march, dome and lean march the first time a frame
+    needs them (`cloudLook`, `cloudLookLean`), and the warm-up compiles ahead only the looks the startup keys can reach
+    (`CloudConfig.stormLooks`): a game with the keys at 0 compiles nothing more. A look is three pipelines, about 0.55 s
+    cold on an M1 Max (march 230 ms, dome 165, lean march 145; the Metal cache emptied before each of 3 runs).
+    `tools/shade/cloudcheck.m` builds them too, so validate.sh covers them.
+  - Cost (offline, 3024x1964 balanced, M1 Max, medians of 3 alternated runs, the cloud passes' total). Keys at 0 against
+    the code of before, 28 scenes: 1.617 -> 1.619 ms (the runs spread 0.01 to 0.06), and 41 scenes' screen, dome and
+    shadow pictures pixel for pixel.
+    Deck + horizon, 11 rain, thunder, gathering and clearing scenes: 1.233 -> 1.258 (+0.025, worst +0.046). All three:
+    1.228 -> 1.296 (+0.068; worst +0.099, thunder toward the horizon; march +0.057, dome +0.010). The cells alone, 5
+    thunder scenes: 1.102 -> 1.168 (+0.066). Outside rain, thunder and the minutes around them `looks` is 0 and the frame
+    runs the pipelines of before, whatever the keys.
+  - Tried and dropped: a low, fast scud layer under the deck (ragged patches at twice the deck's wind, +0.10 ms). With the
+    clouds moving its patches smeared into streaks from the wind's vanishing point (the cloud history follows the deck's
+    wind and depth, not a second layer's), a striped band showed where the flat layer was seen edge-on at the horizon, and
+    with the clouds still the patches were flat dark cut-outs. `stormDeck` as the thunder's only look: more contrast, but
+    the dark stayed over the whole sky, which is what the cells are for.
 - **Cirrus**: one sample on a curved plane 900 blocks above the cumulus base, streaks along a fixed world axis, broad lobes.
 - **Reconstruction**: march 1/N^2 of the history pixels per frame (N = 3 balanced), Bayer-like slot order, jittered
   start (IGN + golden ratio per visit), empty air crossed at double steps on the 2D footprint, in-cloud steps limited to

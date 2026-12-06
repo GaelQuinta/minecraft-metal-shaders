@@ -18,15 +18,21 @@ void mc_shade_bind_frame_look_gpu(id<MTLRenderCommandEncoder> r);
 
 #define CLOUD_TIME_RING 4
 #define CLOUD_PASSES 4
+// (storm sky) clouds.metal CLOUD_FC_SKY_LOOKS, function constant 3 (bit 0 the rain deck's contrast and far underside, bit 1 the
+// thunder's light and dark areas): the march and the dome exist once per value. 0, the sky without these looks, is built with
+// the rest. The others are built the first frame that asks for them (mc_clouds_render's flag bits 8-9), from Metal's shader
+// cache when mc_clouds_warm made them ahead: a game whose storm keys stay at 0 never compiles them.
+#define CLOUD_LOOKS 4
 
 typedef struct {
 	id<MTLLibrary> lib;
 	id<MTLComputePipelineState> bakeNoise, bakeWeather;
-	id<MTLRenderPipelineState> march, resolve, dome, shadow;
+	id<MTLRenderPipelineState> march[CLOUD_LOOKS], resolve, dome[CLOUD_LOOKS], shadow; // march, dome: per storm look
 	id<MTLRenderPipelineState> resolveSt; // M3.3 cloud_resolve_st (flag 16): its data target is R16Uint (age + the clouds' distance)
 	// (v12-opt, mc_clouds_lean) the march and resolves specialized for one set of dev bits, mode bits and style (clouds.metal
 	// CLOUD_FC_*), bound (flag 64) on the frames whose CloudParams carry exactly those values
-	id<MTLRenderPipelineState> marchLean, resolveLean, resolveStLean;
+	id<MTLRenderPipelineState> marchLean[CLOUD_LOOKS], resolveLean, resolveStLean; // marchLean: per storm look
+	int lookFailed; // (storm sky) bit n: look n's march or dome did not build, bit CLOUD_LOOKS + n: its lean march (said once)
 	int leanDev, leanMode;
 	float leanStyle;
 	id<MTLRenderPipelineState> over;  // cloud_over for the HDR scene's format (made on first use)
@@ -46,9 +52,10 @@ typedef struct {
 	int timeRan[CLOUD_TIME_RING];  // bit p: pass p was encoded with this ring slot's samples
 } CloudState;
 
-// lean: specialize CLOUD_FC_DEV / MODE / STYLE (function constants 0-2) to dev / mode / style; else none (read from CloudParams)
+// lean: specialize CLOUD_FC_DEV / MODE / STYLE (function constants 0-2) to dev / mode / style; else none (read from CloudParams).
+// looks: the storm looks compiled in (function constant 3; 0 leaves it unset, the pipeline of before)
 static id<MTLRenderPipelineState> cloudPsoFc(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat f0, MTLPixelFormat f1, int lean,
-	int devBits, int modeBits, float style, char *err, int errCap) {
+	int devBits, int modeBits, float style, int looks, char *err, int errCap) {
 	MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 	pd.label = fs;
 	pd.vertexFunction = [[lib newFunctionWithName:@"cloud_vs"] autorelease];
@@ -58,6 +65,7 @@ static id<MTLRenderPipelineState> cloudPsoFc(id<MTLDevice> dev, id<MTLLibrary> l
 		[fc setConstantValue:&modeBits type:MTLDataTypeInt atIndex:1];
 		[fc setConstantValue:&style type:MTLDataTypeFloat atIndex:2];
 	}
+	if (looks) [fc setConstantValue:&looks type:MTLDataTypeInt atIndex:3];
 	NSError *fe = nil;
 	pd.fragmentFunction = [[lib newFunctionWithName:fs constantValues:fc error:&fe] autorelease];
 	if (!pd.vertexFunction || !pd.fragmentFunction) {
@@ -72,16 +80,17 @@ static id<MTLRenderPipelineState> cloudPsoFc(id<MTLDevice> dev, id<MTLLibrary> l
 	return p;
 }
 
-static id<MTLRenderPipelineState> cloudPso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat f0, MTLPixelFormat f1, char *err, int errCap) {
-	return cloudPsoFc(dev, lib, fs, f0, f1, 0, 0, 0, 0.0f, err, errCap);
+static id<MTLRenderPipelineState> cloudPso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *fs, MTLPixelFormat f0, MTLPixelFormat f1, int looks,
+	char *err, int errCap) {
+	return cloudPsoFc(dev, lib, fs, f0, f1, 0, 0, 0, 0.0f, looks, err, errCap);
 }
 
 // The three lean pipelines for one key (march, resolve, resolve_st), as mc_clouds_lean and mc_clouds_warm_lean build them.
 static int cloudLeanPsos(id<MTLDevice> dev, id<MTLLibrary> lib, int devBits, int modeBits, float style, id<MTLRenderPipelineState> out[3]) {
 	char err[512];
-	out[0] = cloudPsoFc(dev, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 1, devBits, modeBits, style, err, sizeof err);
-	out[1] = cloudPsoFc(dev, lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, 1, devBits, modeBits, style, err, sizeof err);
-	out[2] = cloudPsoFc(dev, lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, 1, devBits, modeBits, style, err, sizeof err);
+	out[0] = cloudPsoFc(dev, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 1, devBits, modeBits, style, 0, err, sizeof err);
+	out[1] = cloudPsoFc(dev, lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, 1, devBits, modeBits, style, 0, err, sizeof err);
+	out[2] = cloudPsoFc(dev, lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, 1, devBits, modeBits, style, 0, err, sizeof err);
 	if (out[0] && out[1] && out[2]) return 1;
 	NSLog(@"mcopt clouds: lean pipelines: %s", err);
 	for (int i = 0; i < 3; i++) {
@@ -89,6 +98,34 @@ static int cloudLeanPsos(id<MTLDevice> dev, id<MTLLibrary> lib, int devBits, int
 		out[i] = nil;
 	}
 	return 0;
+}
+
+// (storm sky) Look n's march and dome (n > 0), built the first time a frame needs them. 0 when they don't build: the frame
+// draws with look 0's, the sky of before.
+static int cloudLook(CloudState *s, id<MTLDevice> dev, int looks) {
+	if (s->march[looks] && s->dome[looks]) return 1;
+	if (s->lookFailed & (1 << looks)) return 0;
+	char err[512] = "";
+	if (!s->march[looks]) s->march[looks] = cloudPso(dev, s->lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, looks, err, sizeof err);
+	if (!s->dome[looks]) s->dome[looks] = cloudPso(dev, s->lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, looks, err, sizeof err);
+	if (s->march[looks] && s->dome[looks]) return 1;
+	s->lookFailed |= 1 << looks;
+	NSLog(@"mcopt clouds: storm look %d: %s", looks, err);
+	return 0;
+}
+
+// (storm sky) The lean march of look n (n > 0) for the key the lean set was built with, on first use; nil when it doesn't build
+// (the frame then takes the generic march of that look).
+static id<MTLRenderPipelineState> cloudLookLean(CloudState *s, id<MTLDevice> dev, int looks) {
+	if (s->marchLean[looks] || (s->lookFailed & (1 << (CLOUD_LOOKS + looks)))) return s->marchLean[looks];
+	char err[512] = "";
+	s->marchLean[looks] = cloudPsoFc(dev, s->lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 1, s->leanDev, s->leanMode,
+		s->leanStyle, looks, err, sizeof err);
+	if (!s->marchLean[looks]) {
+		s->lookFailed |= 1 << (CLOUD_LOOKS + looks);
+		NSLog(@"mcopt clouds: storm look %d, lean march: %s", looks, err);
+	}
+	return s->marchLean[looks];
 }
 
 static id<MTLComputePipelineState> cloudKernel(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name, char *err, int errCap) {
@@ -193,12 +230,12 @@ CloudState *mc_clouds_new(Ctx *ctx, const char *source, char *err, int errCap) {
 		}
 		s->bakeNoise = cloudKernel(dev, s->lib, @"cloud_bake_noise", err, errCap);
 		s->bakeWeather = cloudKernel(dev, s->lib, @"cloud_bake_weather", err, errCap);
-		s->march = cloudPso(dev, s->lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, err, errCap);
-		s->resolve = cloudPso(dev, s->lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, err, errCap);
-		s->resolveSt = cloudPso(dev, s->lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, err, errCap);
-		s->dome = cloudPso(dev, s->lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, err, errCap);
-		s->shadow = cloudPso(dev, s->lib, @"cloud_shadow", MTLPixelFormatR8Unorm, MTLPixelFormatInvalid, err, errCap);
-		if (!s->bakeNoise || !s->bakeWeather || !s->march || !s->resolve || !s->resolveSt || !s->dome || !s->shadow) {
+		s->march[0] = cloudPso(dev, s->lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 0, err, errCap);
+		s->resolve = cloudPso(dev, s->lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, 0, err, errCap);
+		s->resolveSt = cloudPso(dev, s->lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, 0, err, errCap);
+		s->dome[0] = cloudPso(dev, s->lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 0, err, errCap);
+		s->shadow = cloudPso(dev, s->lib, @"cloud_shadow", MTLPixelFormatR8Unorm, MTLPixelFormatInvalid, 0, err, errCap);
+		if (!s->bakeNoise || !s->bakeWeather || !s->march[0] || !s->resolve || !s->resolveSt || !s->dome[0] || !s->shadow) {
 			mc_clouds_free(s);
 			return NULL;
 		}
@@ -248,13 +285,15 @@ void mc_clouds_free(CloudState *s) {
 	[s->lib release];
 	[s->bakeNoise release];
 	[s->bakeWeather release];
-	[s->march release];
+	for (int looks = 0; looks < CLOUD_LOOKS; looks++) {
+		[s->march[looks] release];
+		[s->dome[looks] release];
+		[s->marchLean[looks] release];
+	}
 	[s->resolve release];
 	[s->resolveSt release];
-	[s->marchLean release];
 	[s->resolveLean release];
 	[s->resolveStLean release];
-	[s->dome release];
 	[s->shadow release];
 	[s->over release];
 	[s->noise release];
@@ -368,13 +407,16 @@ int mc_clouds_vanilla(CloudState *s, Ctx *ctx, const uint8_t *mask, int w, int h
 // One frame of clouds on the frame's command buffer (ending any open render encoder; the backend reopens its own).
 // params: CloudParams (clouds.metal), bytes long. flags: 1 shadow map, 2 screen (march + resolve), 4 dome, 8 GPU timer,
 // 16 the M3.3 resolve (cloud_resolve_st with its R16Uint data; the Java side drops the history when this changes), 32 (1.1) the
-// vanilla cloud mask (mc_clouds_vanilla) bound in place of the weather map (texture 0).
+// vanilla cloud mask (mc_clouds_vanilla) bound in place of the weather map (texture 0), bits 8-9 (storm sky) the storm looks of
+// this frame's march and dome (CLOUD_LOOKS).
 void mc_clouds_render(Enc *enc, CloudState *s, const void *params, int bytes, int flags) {
 	if (!s || !s->hist[0]) return;
 	@autoreleasepool {
 		id<MTLTexture> weather = (flags & 32) && s->vanilla ? s->vanilla : s->weather;
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		id<MTLDevice> dev = cb.device;
+		int looks = (flags >> 8) & (CLOUD_LOOKS - 1);
+		if (looks && !cloudLook(s, dev, looks)) looks = 0;
 		id<MTLCounterSampleBuffer> times = nil;
 		int base = 0;
 		if (flags & 8) {
@@ -396,9 +438,10 @@ void mc_clouds_render(Enc *enc, CloudState *s, const void *params, int bytes, in
 			// (v12-opt, flag 64: mcopt.shade.cloudLean) the specialized march and resolve when this frame's dev bits (lightDir.w, float
 			// 63), mode bits (shadowDir.w, float 103) and style (art.w, float 107) are the ones they were built for
 			const float *pf = (const float *) params;
-			int lean = (flags & 64) && s->marchLean && bytes >= 448 && (int) pf[63] == s->leanDev && (int) pf[103] == s->leanMode && pf[107] == s->leanStyle;
+			int lean = (flags & 64) && s->marchLean[0] && bytes >= 448 && (int) pf[63] == s->leanDev && (int) pf[103] == s->leanMode && pf[107] == s->leanStyle;
 			id<MTLTexture> in[2] = {weather, s->noise};
-			cloudPass(cb, lean ? s->marchLean : s->march, s->marchColor, s->marchDist, lean ? @"mcopt shade: cloud march (lean)" : @"mcopt shade: cloud march", params,
+			id<MTLRenderPipelineState> march = lean ? (looks ? cloudLookLean(s, dev, looks) : s->marchLean[0]) : nil;
+			cloudPass(cb, march ? march : s->march[looks], s->marchColor, s->marchDist, march ? @"mcopt shade: cloud march (lean)" : @"mcopt shade: cloud march", params,
 				bytes, in, 2, 1, MTLLoadActionDontCare, NULL, times, base + 2);
 			int next = s->cur ^ 1;
 			BOOL st = (flags & 16) != 0;
@@ -420,14 +463,14 @@ void mc_clouds_render(Enc *enc, CloudState *s, const void *params, int bytes, in
 				int sw = slice == 3 ? (s->dw - x0) : w0;
 				MTLScissorRect sc = {(NSUInteger) x0, 0, (NSUInteger) sw, (NSUInteger) s->dh};
 				MTLLoadAction la = slice == 0 ? MTLLoadActionDontCare : MTLLoadActionLoad;
-				cloudPass(cb, s->dome, s->domeTex[next], nil, @"mcopt shade: cloud dome", params, bytes, in, 3, 1, la, &sc, times, base + 6);
+				cloudPass(cb, s->dome[looks], s->domeTex[next], nil, @"mcopt shade: cloud dome", params, bytes, in, 3, 1, la, &sc, times, base + 6);
 				if (++s->domeSlice >= 4) {
 					s->domeSlice = 0;
 					s->domeCur = next;
 				}
 			} else {
 				s->domeSlice = 0;
-				cloudPass(cb, s->dome, s->domeTex[next], nil, @"mcopt shade: cloud dome", params, bytes, in, 3, 1, MTLLoadActionDontCare, NULL, times, base + 6);
+				cloudPass(cb, s->dome[looks], s->domeTex[next], nil, @"mcopt shade: cloud dome", params, bytes, in, 3, 1, MTLLoadActionDontCare, NULL, times, base + 6);
 				s->domeCur = next;
 			}
 		}
@@ -508,21 +551,28 @@ id<MTLTexture> mc_clouds_weather(CloudState *s) {
 // (parallel compile, mcopt.metal.shade.ShadeCompile) mc_clouds_new's pipelines, built from lib (the clouds source compiled
 // with the same options) through the same helpers, so with the same descriptors, and released again: run off the render
 // thread before the clouds start, it leaves them in Metal's shader cache for mc_clouds_new. Returns how many failed.
-int mc_clouds_warm(Ctx *ctx, id<MTLLibrary> lib) {
+// looks (storm sky): bit n set = also look n's march and dome (n = 1 .. CLOUD_LOOKS - 1), for cloudLook.
+int mc_clouds_warm(Ctx *ctx, id<MTLLibrary> lib, int looks) {
 	@autoreleasepool {
 		id<MTLDevice> dev = ctx->device;
 		char err[512];
-		id built[7] = {
+		id built[7 + 2 * (CLOUD_LOOKS - 1)] = {
 			cloudKernel(dev, lib, @"cloud_bake_noise", err, sizeof err),
 			cloudKernel(dev, lib, @"cloud_bake_weather", err, sizeof err),
-			cloudPso(dev, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, err, sizeof err),
-			cloudPso(dev, lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, err, sizeof err),
-			cloudPso(dev, lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, err, sizeof err),
-			cloudPso(dev, lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, err, sizeof err),
-			cloudPso(dev, lib, @"cloud_shadow", MTLPixelFormatR8Unorm, MTLPixelFormatInvalid, err, sizeof err),
+			cloudPso(dev, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 0, err, sizeof err),
+			cloudPso(dev, lib, @"cloud_resolve", MTLPixelFormatRGBA16Float, MTLPixelFormatR8Unorm, 0, err, sizeof err),
+			cloudPso(dev, lib, @"cloud_resolve_st", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Uint, 0, err, sizeof err),
+			cloudPso(dev, lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 0, err, sizeof err),
+			cloudPso(dev, lib, @"cloud_shadow", MTLPixelFormatR8Unorm, MTLPixelFormatInvalid, 0, err, sizeof err),
 		};
+		int n = 7;
+		for (int k = 1; k < CLOUD_LOOKS; k++) {
+			if (!(looks & (1 << k))) continue;
+			built[n++] = cloudPso(dev, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, k, err, sizeof err);
+			built[n++] = cloudPso(dev, lib, @"cloud_dome", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, k, err, sizeof err);
+		}
 		int failed = 0;
-		for (int i = 0; i < 7; i++) {
+		for (int i = 0; i < n; i++) {
 			if (!built[i]) failed++;
 			[built[i] release];
 		}
@@ -532,15 +582,20 @@ int mc_clouds_warm(Ctx *ctx, id<MTLLibrary> lib) {
 
 // (v12-opt) The march and resolves specialized for these dev bits, mode bits and style (clouds.metal CLOUD_FC_*), bound by
 // mc_clouds_render (flag 64) on the frames whose CloudParams carry exactly them. Replaces any earlier set; 1 when built.
+// (storm sky) The lean marches of the storm looks belong to the earlier key: dropped, cloudLookLean builds them again.
 int mc_clouds_lean(CloudState *s, Ctx *ctx, int devBits, int modeBits, float style) {
 	if (!s || !s->lib) return 0;
 	@autoreleasepool {
 		id<MTLRenderPipelineState> p[3];
 		if (!cloudLeanPsos(ctx->device, s->lib, devBits, modeBits, style, p)) return 0;
-		[s->marchLean release];
+		for (int looks = 0; looks < CLOUD_LOOKS; looks++) {
+			[s->marchLean[looks] release];
+			s->marchLean[looks] = nil;
+		}
+		s->lookFailed &= (1 << CLOUD_LOOKS) - 1;
 		[s->resolveLean release];
 		[s->resolveStLean release];
-		s->marchLean = p[0];
+		s->marchLean[0] = p[0];
 		s->resolveLean = p[1];
 		s->resolveStLean = p[2];
 		s->leanDev = devBits;
@@ -551,11 +606,21 @@ int mc_clouds_lean(CloudState *s, Ctx *ctx, int devBits, int modeBits, float sty
 }
 
 // (parallel compile) mc_clouds_lean's pipelines from lib, built and released (Metal's shader cache keeps them): how many failed.
-int mc_clouds_warm_lean(Ctx *ctx, id<MTLLibrary> lib, int devBits, int modeBits, float style) {
+// looks (storm sky): bit n set = also look n's lean march, for cloudLookLean.
+int mc_clouds_warm_lean(Ctx *ctx, id<MTLLibrary> lib, int devBits, int modeBits, float style, int looks) {
 	@autoreleasepool {
 		id<MTLRenderPipelineState> p[3];
 		if (!cloudLeanPsos(ctx->device, lib, devBits, modeBits, style, p)) return 3;
 		for (int i = 0; i < 3; i++) [p[i] release];
-		return 0;
+		int failed = 0;
+		char err[512];
+		for (int k = 1; k < CLOUD_LOOKS; k++) {
+			if (!(looks & (1 << k))) continue;
+			id<MTLRenderPipelineState> m = cloudPsoFc(ctx->device, lib, @"cloud_march", MTLPixelFormatRGBA16Float, MTLPixelFormatR16Float, 1, devBits,
+				modeBits, style, k, err, sizeof err);
+			if (!m) failed++;
+			[m release];
+		}
+		return failed;
 	}
 }

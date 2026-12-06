@@ -32,6 +32,11 @@ public final class CloudWeather {
 	public float coverage = 0.45f, type = 0.5f, cirrus = 0.4f, storm, windSpeed = 4f;
 	/** (2026-11) The day's altocumulus amount (0..1; CloudParams x the player's mcopt.shade.clouds.alto). */
 	public float alto;
+	/**
+	 * (storm sky) How far the sky is in its rain (0..1): the rain or the thunder itself and, with the coherent weather, the
+	 * minutes of gathering before it (up to 0.62) and of breaking up after it (up to 0.68). The storm looks follow it.
+	 */
+	float wetLook;
 	/** Unit wind direction (xz). */
 	public float windX = 1f, windZ = 0f;
 	private boolean started;
@@ -209,6 +214,14 @@ public final class CloudWeather {
 		// the last, instead of the deck coming out of the day's sky, and going back into it, in a few seconds. On a clear day too
 		this.after = !this.started || snap || !coherent ? rain : Math.max(rain, this.after - Math.max(dt, 0f) / AFTER_SECONDS);
 		float soon = coherent ? smoothstep(0f, 1f, this.rainSoon) : 0f, gather = coherent ? Math.max(soon, smoothstep(0f, 1f, this.after)) : 0f;
+		float wetLook = Math.max(rain, thunder);
+		if (coherent) {
+			wetLook = Math.max(wetLook, 0.62f * smoothstep(0.25f, 0.92f, this.rainSoon));
+			wetLook = Math.max(wetLook, 0.68f * smoothstep(0.13f, 0.90f, this.after));
+		}
+		// (rainSoon drops to 0 as the first drops fall, before the rain's own level has risen: followed over 9 s up, 16 s
+		// down, the look crosses that handoff without a step)
+		this.wetLook = !this.started || snap ? wetLook : follow(this.wetLook, wetLook, dt, 9f, 16f);
 		cov = lerp(cov, Math.max(cov, GATHER_COVER), gather);
 		cirrusAmount = lerp(cirrusAmount, Math.max(cirrusAmount, 0.8f), soon); // the high veil comes first
 		cov = cov + (RAIN_COVER - cov) * rain;
@@ -252,6 +265,11 @@ public final class CloudWeather {
 			this.windX = nx / nl;
 			this.windZ = nz / nl;
 		}
+	}
+
+	/** current toward target, with a time constant of grow seconds on the way up and decay on the way down. */
+	private static float follow(float current, float target, float dt, float grow, float decay) {
+		return lerp(current, target, 1f - (float) Math.exp(-Math.max(dt, 0f) / (target > current ? grow : decay)));
 	}
 
 	private static long mix(long z) { // SplitMix64 finalizer (public domain)

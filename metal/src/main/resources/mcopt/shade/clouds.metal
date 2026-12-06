@@ -37,7 +37,7 @@
 #ifndef MCOPT_SHADE_CLOUDS_PASSES
 #define MCOPT_SHADE_CLOUDS_PASSES
 
-// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 25 float4 = 528 bytes).
+// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 27 float4 = 560 bytes).
 struct CloudParams {
 	float4x4 invViewProj;  //   0 this frame's clip -> camera-relative world, without the TAA jitter
 	float4x4 prevViewProj; //  64 last frame's camera-relative world (re-based on this camera) -> clip, without jitter
@@ -99,8 +99,12 @@ struct CloudParams {
 	float4 look2;          // 528 (1.2.9 look pass, Look2 clouds; (1, 0, 0, 1) = 1.2.8) the fine detail: x its frequency (x 1/60 blocks), y the
 	                       //     curl-like warp of its sample position (blocks; 0 = none), z that warp's frequency (radians per block), w the
 	                       //     detail's mip offset over the billows' (1 = M3: one mip blurrier)
+	float4 storm;          // 544 (storm sky; all 0 = the deck of before) x the rain deck's contrast (mcopt.shade.clouds.stormDeck x
+	                       //     CloudWeather.wetLook, how far the sky is in its rain), y how much its far underside lightens
+	                       //     (.stormHorizon, the same x the closed deck), z the thunder (0..1), w the thunder's light and dark
+	                       //     areas (.stormCells x the thunder)
 };
-static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)");
+static_assert(sizeof(CloudParams) == 560, "CloudParams layout (CloudParams.java)");
 
 // M3.1 dev bits (CloudParams.lightDir.w; CloudConfig.DEV_*): an M3.1 saving switched back to M3's way, for pricing in game
 #define CLOUD_DEV_OLD_RESOLVE 1024 // the resolve reads its five march distances one by one (M3)
@@ -115,6 +119,18 @@ static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)
 constant int CLOUD_FC_DEV [[function_constant(0)]];
 constant int CLOUD_FC_MODE [[function_constant(1)]];
 constant float CLOUD_FC_STYLE [[function_constant(2)]];
+// (storm sky) function constant 3: the storm looks a pipeline is built with. Bit 0: the rain deck's contrast and its lighter
+// far underside (storm.x, storm.y); bit 1: the thunder's light and dark areas (storm.w). mcclouds.m builds the march and the
+// dome per value and CloudParams.looks names this frame's, so the pipelines of a sky without these looks (their keys are 0
+// by default) hold none of their code: unset = 0. Where nothing sets function constants (an offline tool that compiles this
+// file), a #define CLOUD_DEFAULT_SKY_LOOKS ahead of it stands in.
+#ifndef CLOUD_DEFAULT_SKY_LOOKS
+#define CLOUD_DEFAULT_SKY_LOOKS 0
+#endif
+constant int CLOUD_FC_SKY_LOOKS [[function_constant(3)]];
+constant int cloudLooks = is_function_constant_defined(CLOUD_FC_SKY_LOOKS) ? CLOUD_FC_SKY_LOOKS : CLOUD_DEFAULT_SKY_LOOKS;
+constant bool cloudWetLooks = (cloudLooks & 1) != 0;
+constant bool cloudStormCells = (cloudLooks & 2) != 0;
 constant bool cloudFc = is_function_constant_defined(CLOUD_FC_DEV) && is_function_constant_defined(CLOUD_FC_MODE) && is_function_constant_defined(CLOUD_FC_STYLE);
 constant int cloudFcDev = cloudFc ? CLOUD_FC_DEV : 0;
 constant int cloudFcMode = cloudFc ? CLOUD_FC_MODE : 0;
@@ -1154,6 +1170,36 @@ static inline bool cloudRayMissesAll(float3 dir, constant CloudParams &c, float 
 	return c.layer.z + dy * maxT + c.layer.w * maxT * maxT < c.layer.x;
 }
 
+// (storm sky, storm.w) The thunder's deck in broad light and dark areas instead of one even darkness: thin stretches let the
+// light above through (2.5 to 3.4 times the scattered light, with a little of the ground's bounce) and the cores keep 0.4 to
+// 0.7 of it. One mip-filtered read of the weather map at 0.75 of its frequency, taken 18 blocks inside the deck where the ray
+// enters it: a place that depends on the ray alone, so the march's jitter cannot move the pattern and the wind carries it with
+// the clouds. Faded out over the lowest degrees above the horizon (the fog's colour stays the deck's there), with distance
+// (2800 to 5000 blocks) and for a camera inside or above the deck. Light only: the deck's shape and opacity are untouched.
+static __attribute__((noinline)) float3 cloudStormCellLight(CloudResult cu, float3 dir, CloudRay ray, float entry,
+                                                            float foot, constant CloudParams &c, texture2d<half> weather) {
+	float t = entry + 18.0;
+	float below = 1.0 - smoothstep(c.layer.x - 30.0, c.layer.x + 8.0, c.layer.z);
+	float aboveHaze = smoothstep(0.025, 0.085, dir.y);
+	float weight = c.storm.w * below * aboveHaze * (1.0 - smoothstep(2800.0, 5000.0, t));
+	if (weight <= 0.0) return cu.S;
+	float scale = 0.75 * c.art2.x / CLOUD_WEATHER_TILE; // three repeats across the ordinary weather origin wrap
+	float2 uv = (c.origin.xy + dir.xz * t) * scale + float2(0.19, 0.37);
+	float footprint = t * foot / max(dir.y + 2.0 * ray.a * t, 0.12);
+	float lod = max(log2(max(footprint * scale * 512.0, 1.0)), 2.0);
+	float4 w = float4(weather.sample(cloudRepMip, uv, level(lod)));
+	float field = 0.68 * w.r + 0.32 * w.b;
+	float core = smoothstep(0.32, 0.66, field);
+	// some bounce stays under the nearest cores, and the thinner cloud above shows its light more the steeper the ray
+	float steeper = smoothstep(0.16, 0.58, dir.y);
+	float3 thin = float3(2.55, 2.55, 2.48) + 0.90 * steeper;
+	float3 thick = float3(0.42, 0.47, 0.53) + 0.20 * steeper;
+	float3 gain = mix(thin, thick, core);
+	float bounce = shadeLuma(c.ambBottom.rgb) * c.ambBottom.w * c.ambTop.w;
+	float fill = (0.17 + 0.09 * steeper) * bounce * (1.0 - core) * (1.0 - core) * (1.0 - cu.T);
+	return mix(cu.S, cu.S * gain + fill * float3(0.91, 0.98, 1.04), weight);
+}
+
 // Cumulus + cirrus toward dir with aerial perspective: (S, T) and the apparent distance (-1: no cloud).
 static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitter, constant ShadeFrame &f, constant CloudParams &c,
                             texture2d<half> weather, texture3d<half> noise, texture2d<half> lut, sampler lutS, float foot,
@@ -1202,7 +1248,30 @@ static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitt
 		float3 sky = batch ? skyPre : shadeSkyLookup(dir, lut, lutS, f);
 		float hf = cloudHorizonFade(dir, c);
 		if (c.hz.x > 0.0) hf *= mix(1.0, smoothstep(-0.5 * c.hz.y, c.hz.y, dir.y), c.hz.x);
+		if (cloudWetLooks && c.storm.x > 0.0 && cu.dist > 0.0) {
+			// (storm sky, storm.x) more contrast under the rain's deck. The storm bases (cloudSampleLight) already tell the dark
+			// masses from the seams by how much of the ground's bounce a ray kept: that measure grades the light once per ray,
+			// before the air softens it. The masses go down to 0.71 of their light (0.57 in thunder), the seams up to 1.37
+			float bounce = shadeLuma(c.ambBottom.rgb) * c.ambBottom.w * c.ambTop.w;
+			float lowLight = shadeLuma(cu.S) / max(bounce * (1.0 - cu.T), 1e-4);
+			// a broad shoulder, so the small differences between the march's samples of the deck stay small
+			float seam = smoothstep(0.16, 1.05, lowLight);
+			float relief = mix(mix(0.71, 0.57, c.storm.z), 1.37, seam);
+			float below = 1.0 - smoothstep(c.layer.x - 32.0, c.layer.x + 25.0, c.layer.z);
+			cu.S *= 1.0 + c.storm.x * below * (relief - 1.0);
+		}
+		if (cloudStormCells && c.storm.w > 0.0 && hitCu && cu.dist > 0.0)
+			cu.S = cloudStormCellLight(cu, dir, rs, cu0, foot, c, weather);
 		cu = cloudAerial(cu, sky, hf, c);
+		if (cloudWetLooks && c.storm.y > 0.0 && cu.dist > 0.0) {
+			// (storm sky, storm.y) the deck's far underside, low over the horizon, takes the rain haze's colour: a lighter band
+			// behind the nearer, darker bases, which gives the deck its depth. Scattered light only, the opacity stays
+			float low = 1.0 - smoothstep(0.015, 0.19, dir.y);
+			float distant = smoothstep(1100.0, 4100.0, cu.dist);
+			float below = 1.0 - smoothstep(c.layer.x - 48.0, c.layer.x + 10.0, c.layer.z);
+			float3 veil = mix(float3(shadeLuma(sky)), sky, 0.24) * (0.68 * (1.0 - cu.T));
+			cu.S = mix(cu.S, veil, c.storm.y * low * distant * below * hf);
+		}
 		ci = cloudAerial(ci, sky, hf, c);
 		al = cloudAerial(al, sky, hf, c);
 	}

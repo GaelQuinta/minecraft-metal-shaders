@@ -79,7 +79,7 @@ int main(int argc, const char **argv) {
 		NSData *frame = [NSData dataWithContentsOfFile:[dir stringByAppendingFormat:@"/%@.frame", name]];
 		NSData *look = [NSData dataWithContentsOfFile:[dir stringByAppendingFormat:@"/%@.look", name]];
 		NSData *params = [NSData dataWithContentsOfFile:[dir stringByAppendingFormat:@"/%@.params", name]];
-		const int PB = 544; // CloudParams.SIZE (clouds.metal; 2026-11: + art2, alto, art3, alto2, hz, look2)
+		const int PB = 560; // CloudParams.SIZE (clouds.metal; + storm at 544)
 		// a stale PB still runs: it draws the same deck at any weather, from misaligned parameters. Refuse what doesn't fit.
 		if (params.length == 0 || params.length % PB != 0) {
 			fprintf(stderr, "%s.params: %lu bytes is not a multiple of PB = %d: has CloudParams.SIZE changed?\n", name.UTF8String, (unsigned long) params.length, PB);
