@@ -288,7 +288,7 @@ public final class ShadeClouds {
 			double days = (ticks + f.partialTick) / 24000.0;
 			// (coherent weather) what the game knows: the next rain (single player only) and the camera's biome
 			boolean coherent = CloudConfig.coherent();
-			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc) : 0f;
+			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc, f.rain) : 0f;
 			WEATHER.biomeHumidity = coherent ? CloudGame.biomeHumidity(level, f) : CloudWeather.TEMPERATE;
 			WEATHER.update(days, f.rain, f.thunder, dt, snap, CloudConfig.SEED);
 			// (M3.3: mcopt.shade.clouds.freeze, read every frame, default false: the clouds stand still, no wind displacement at

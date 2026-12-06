@@ -5,36 +5,39 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 int main(int argc, const char **argv) {
+	if (argc < 3) {
+		fprintf(stderr, "usage: fragbench <library.metal> <fragment name>...\n");
+		return 1;
+	}
 	@autoreleasepool {
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 		NSError *e = nil;
 		NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]] encoding:NSUTF8StringEncoding error:&e];
+		if (!src) { printf("read %s: %s\n", argv[1], e.localizedDescription.UTF8String); return 1; }
 		MTLCompileOptions *o = [MTLCompileOptions new];
 		o.languageVersion = MTLLanguageVersion3_0;
 		o.mathMode = MTLMathModeFast;
 		id<MTLLibrary> lib = [dev newLibraryWithSource:src options:o error:&e];
 		if (!lib) { printf("compile: %s\n", e.localizedDescription.UTF8String); return 1; }
+		id<MTLCommandQueue> q = [dev newCommandQueue];
 		int W = 3024, H = 1964;
 		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:W height:H mipmapped:NO];
 		td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 		td.storageMode = MTLStorageModePrivate;
 		id<MTLTexture> target = [dev newTextureWithDescriptor:td];
-		// the noise texture (milkyWay.a stand-in): random halves
+		// the real bake (shade_post.metal shade_milkyway_bake: Milky Way + the tileable fbm in alpha)
 		MTLTextureDescriptor *nd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1024 height:512 mipmapped:NO];
+		nd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		nd.storageMode = MTLStorageModePrivate;
 		id<MTLTexture> noise = [dev newTextureWithDescriptor:nd];
-		uint16_t *buf = malloc(1024 * 512 * 8);
-		for (int i = 0; i < 1024 * 512 * 4; i++) buf[i] = 0x3800 + (arc4random() & 0x3ff); // 0.5 .. 1
-		[noise replaceRegion:MTLRegionMake2D(0, 0, 1024, 512) mipmapLevel:0 withBytes:buf bytesPerRow:1024 * 8];
-		if (1) { // the real bake (shade_post.metal shade_milkyway_bake: Milky Way + the tileable fbm in alpha)
-			nd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-			nd.storageMode = MTLStorageModePrivate;
-			noise = [dev newTextureWithDescriptor:nd];
+		{
 			MTLRenderPipelineDescriptor *bp = [MTLRenderPipelineDescriptor new];
 			bp.vertexFunction = [lib newFunctionWithName:@"shade_fs_vs"];
 			bp.fragmentFunction = [lib newFunctionWithName:@"shade_milkyway_bake"];
 			bp.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
 			id<MTLRenderPipelineState> bake = [dev newRenderPipelineStateWithDescriptor:bp error:&e];
-			id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+			if (!bake) { printf("bake pso: %s\n", e.localizedDescription.UTF8String); return 1; }
+			id<MTLCommandBuffer> cb = [q commandBuffer];
 			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 			rp.colorAttachments[0].texture = noise;
 			rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -70,7 +73,6 @@ int main(int argc, const char **argv) {
 			// Timed like the repo's benches (docs/research/apple-gpu.md): the command buffers go back to back so the GPU clocks
 			// ramp (one at a time, the same fragment read up to 2x slower on some runs), and the image shifts 16 px every other
 			// frame, since identical re-renders into a compressible target can be short-circuited. Cost = GPU span / frames.
-			id<MTLCommandQueue> q = [dev newCommandQueue];
 			int frames = 240, from = 40;
 			NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
 			for (int it = 0; it < frames; it++) {

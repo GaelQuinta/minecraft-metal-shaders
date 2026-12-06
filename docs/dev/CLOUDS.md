@@ -71,7 +71,7 @@ for the experiments (the step cap and the empty-air tests are not in this change
 `cloudMarch` issued the light march's fetches (`cloudLightDepthB` and the density above) in the same batch as the density
 sample whenever the previous step was inside a cloud (`preL`, "2.0.1 opt"), and threw them away when the sample missed. It
 now runs the light march only after a hit, the way the non-batched path always did: same positions and maths, the light
-routine still batches its own fetches. Dev bit `PRE_LIGHT` (16777216, `mcopt.shade.clouds.dev`, read every frame) brings the
+routine still batches its own fetches. Dev bit `PRE_LIGHT` (64, `mcopt.shade.clouds.dev`, read every frame) brings the
 old pre-batched path back for in-session pricing.
 
 - Offline (`tools/shade/clouds/run.sh time 3024 1964 0.4 24`, balanced, medians of three alternated runs, measured on the

@@ -103,7 +103,7 @@ public final class ShadeTerrain {
 	}
 
 	/** Own's translucent layer holds lakes merged into rectangles and their seams (OwnWaterMerge): the translucent stage is built for them. */
-	private static boolean waterSeams;
+	private static volatile boolean waterSeams;
 
 	/**
 	 * OwnTerrain's constructor, right after OwnNative.create built the library with {@link #prefix} (own: the native Own*;

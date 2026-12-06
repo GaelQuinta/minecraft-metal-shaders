@@ -255,7 +255,7 @@ static inline int shadeWaterSprite(float2 uv, float2 tol, constant ShadeWaterPar
 // 48 blocks above it): the uv lands beyond the rectangle by 169 ulp at most where it changes fastest (a grazing view: 2e-5 pixels)
 // and by 3 ulp where it hardly changes (the eye just over the water, looking down: 0.11 pixels); either term alone leaves some.
 static inline float2 shadeWaterSpriteTol(float2 du, float2 dv) {
-	return (abs(du) + abs(dv)) * (1.0 / 16.0) + 4e-6;
+	return min((abs(du) + abs(dv)) * (1.0 / 16.0) + 4e-6, 2e-5);
 }
 
 // ---- reading the copies --------------------------------------------------------------------------------------------------

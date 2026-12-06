@@ -1,3 +1,18 @@
+/*
+ * Copyright 2026 mcopt-shade contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
 package mcopt.metal.own;
 
 import com.mojang.blaze3d.vertex.BufferBuilder;
@@ -622,10 +637,16 @@ final class OwnWaterMerge implements VertexConsumer {
 	 */
 	static @Nullable MeshData build(BufferBuilder builder, ByteBufferBuilder buffer, OwnQuads quads) {
 		OwnWaterMerge m = LOCAL.get();
-		if (!m.active) return builder.build();
+		if (!m.active) {
+			m.out = null;
+			m.model = null;
+			return builder.build();
+		}
 		m.active = false;
 		long t0 = STAT ? System.nanoTime() : 0;
 		MeshData mesh = m.write(builder, buffer, quads);
+		m.out = null;
+		m.model = null;
 		if (STAT && m.faces > 0) S_NS.add(System.nanoTime() - t0);
 		return mesh;
 	}

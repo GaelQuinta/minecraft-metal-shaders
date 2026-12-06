@@ -107,7 +107,7 @@ static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)
 #define CLOUD_DEV_OLD_MARCH 2048   // the march looks the sky up for every ray, cloud or not (M3)
 #define CLOUD_DEV_OLD_MIP 8192     // the billow noise from its full-size level at any distance (M3)
 #define CLOUD_DEV_OLD_SHADOW 1048576 // (FT2.7) the shadow map's 6 fixed slices through the slab at any sun height (FT2.6)
-#define CLOUD_DEV_PRE_LIGHT 16777216 // (2026-12-05) the light fetches issued ahead of the density test inside a cloud (the old march): in-session pricing
+#define CLOUD_DEV_PRE_LIGHT 64 // (2026-12-05) the light fetches issued ahead of the density test inside a cloud (the old march): in-session pricing (free bit 64, safely inside float32's 2^24 exact-integer range)
 // (v12-opt) function constants 0-2: the dev bits, mode bits and style (art.w) compiled in. mcclouds.m's lean march and resolves
 // (mc_clouds_lean) are specialized for the values the settings had at startup and bound on the frames whose CloudParams carry
 // exactly those values; unset (every other pipeline), the passes read them from CloudParams as before. The same arithmetic

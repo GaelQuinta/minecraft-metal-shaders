@@ -673,7 +673,7 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		sky += sunLight * max(aureole, 0.0) * above;
 		float rs = L.sunGeom.y;
 		// (2.0.1 opt) skip acos on 99.8% of sky pixels outside the sun disc neighborhood
-		if (cosA > 0.99 && L.user4.y < 0.5) {
+		if (cosA > 0.985 && L.user4.y < 0.5) {
 			float ang = acos(clamp(cosA, -1.0, 1.0));
 			float rho = ang / rs;
 			if (rho < 1.3) { // (1.2.9, issue #67) user4.y 1: Minecraft's sun draws instead (celestial.vs.metal), the aureole stays

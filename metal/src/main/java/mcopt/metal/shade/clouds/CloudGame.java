@@ -41,12 +41,14 @@ final class CloudGame {
 	 * timer at 1 meanwhile, ServerLevel.advanceWeatherCycle), so there the clear time is what counts. Plain reads of the server
 	 * thread's values.
 	 */
-	static float rainSoon(Minecraft mc) {
+	static float rainSoon(Minecraft mc, float rainLevel) {
 		try {
 			var server = mc.getSingleplayerServer();
 			if (server == null) return 0f;
 			var weather = server.getWeatherData();
-			if (weather.isRaining() || !server.getGameRules().get(GameRules.ADVANCE_WEATHER)) return 0f;
+			// Keep gather=1 across the onset ramp while the server has flipped to raining and the client rainLevel is still rising 0->1.
+			if (weather.isRaining()) return rainLevel < 1f ? 1f : 0f;
+			if (!server.getGameRules().get(GameRules.ADVANCE_WEATHER)) return 0f;
 			int ticks = weather.getClearWeatherTime() > 0 ? weather.getClearWeatherTime() : weather.getRainTime();
 			return ticks <= 0 ? 0f : Math.max(0f, 1f - ticks / RAIN_LEAD_TICKS);
 		} catch (RuntimeException e) {
