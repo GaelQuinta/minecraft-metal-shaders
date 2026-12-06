@@ -231,8 +231,10 @@ public final class CloudParams {
 		// y (FT2.10): the far clouds' bases spread (mcopt.shade.clouds.baseSpread, live: share of the layer's thickness by which a
 		// base rises with the weather map's fine fBm, from ~400 blocks out, full from ~1500; 0 = every base on the layer's floor,
 		// FT2.9; 0.25: no more stacked plates toward the sunset horizon, ft210-t13/t14)
+		// z: each update's share of the dome (CloudConfig.domeBlend). After a reset the first updates take 1/2, 1/3, ... instead:
+		// the plain mean of the marches so far, so the fresh dome's noise settles in a few updates, not at the blend's own pace
 		put4(b, 352, this.domeUpdates & 0xffff, Math.min(Math.max(CloudConfig.floatProperty("mcopt.shade.clouds.baseSpread", 0.25f), 0f), 0.6f),
-			0.4f, CloudConfig.domeSteps()); // (1.1: dome steps live)
+			Math.max(CloudConfig.domeBlend(), 1f / (this.domeUpdates + 1f)), CloudConfig.domeSteps()); // (1.1: dome steps live)
 		put4(b, 368, this.frame & 0xffff, LIGHT_STEP, SEA - 6f, CloudConfig.detail()); // (1.1: detail live)
 		// the angle one march sample covers: the vertical field of view over the history's rows, times the checkerboard (M3.3: at
 		// most 3, so a 4x4 checkerboard reads the noise from the same mip levels as 3x3: the same far billows)
