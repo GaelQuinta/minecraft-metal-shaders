@@ -487,11 +487,27 @@ static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, fl
 	return float4(c, h.z);
 }
 
+// (moon on wet ground) The moon's disc toward r, as the sky draws it (shade_m2.metal shadeSkyRadiance2: the same disc, phase
+// and light): what standing water mirrors of it where the mirror ray leaves the screen. Nothing with a resource pack's moon
+// texture kept (ShadeLook.user5.x), which this pass has no copy of.
+static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &L) {
+	float3 md = f.moonDirWorld.xyz;
+	float rm = L.sunGeom.z;
+	if (L.user5.x > 0.0 || dot(r, md) <= cos(rm)) return float3(0.0);
+	float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
+	float2 q = float2(dot(r, cross(up, md)), dot(r, up)) / sin(rm);
+	if (dot(q, q) >= 1.0) return float3(0.0);
+	float cover = smoothstep(-0.02, 0.02, md.y) * (1.0 - smoothstep(0.9, 1.0, length(q)));
+	return shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05) * (0.9 * (1.0 - 0.85 * f.weather.x) * cover);
+}
+
 // The sky in reflected direction r: the atmosphere LUT, or last frame's rendered sky where r lands on screen and the history
-// depth says sky or clouds there (clouds, sun aureole, stars, rain over the sky).
+// depth says sky or clouds there (clouds, sun aureole, stars, rain over the sky). moon: how much of the moon's disc the LUT's
+// sky gets (0 = none; the history's sky has its own).
 static float3 shadeWxSkyRefl(float3 r, float prevExposure, bool histOk, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> lut, sampler lutS,
-                             texture2d<half> hist, texture2d<half> histDepth) {
+                             texture2d<half> hist, texture2d<half> histDepth, float moon) {
 	float3 sky = shadeSkyLookup(float3(r.x, max(r.y, 0.0), r.z), lut, lutS, f);
+	if (moon > 0.0) sky += shadeWxMoon(r, f, L) * moon;
 	if (histOk) {
 		float4 c = L.prevViewProjNoJitter * float4(r, 0.0);
 		if (c.w > 1e-4) {
@@ -520,7 +536,7 @@ struct ShadeWetLight {
 // The water film's specular on top of the diffuse radiance: sky (or SSR on puddles) reflection and the sun's highlight, with
 // the diffuse part dimmed by what the film reflects. Radiance before exposure.
 static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetLight in, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> lut,
-                            sampler lutS, texture2d<half> hist, texture2d<half> histDepth) {
+                            sampler lutS, texture2d<half> hist, texture2d<half> histDepth, texture2d<half> dome) {
 	half wet = max(w.omega, w.puddle);
 #if defined(SHADE_PUDDLE_SSR) && defined(SHADE_PUDDLE_QUAD)
 	// the quad-shared march needs all four lanes: only a quad without any puddle may leave early
@@ -602,9 +618,20 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 		wHit = hit.w * ssrW;
 	}
 #endif
+	// (moon on wet ground; ShadeFrame.sunDirView.w = mcopt.shade.wetMoon, 0 = as before) By night the highlight below stood
+	// for the moon's mirror image with the sun's numbers: a plateau of 60 x the light, 1.5 x the sun's disc but about 20 x the
+	// full moon's (its disc is dim next to its light), as wide as the full disc whatever the phase (the light keeps 35 % at
+	// the new moon), and seen through the clouds in front of a low moon: a white patch on the puddles under a thin crescent.
+	// Now the plateau stops at the moon's own level (wetMoon x the light: 3 is about the full disc's radiance over the full
+	// moon's light), the highlight follows the disc and the clouds as the water's glint does (shadeGlintDisc,
+	// shadeGlintClouds), and standing water mirrors the disc itself (shadeWxMoon), fading in with the moonlight
+	// (ShadeSky.moonIntensity's ramp on the sun's depth below the horizon)
+	float moonCap = f.lightDirWorld.w < 0.5 ? f.sunDirView.w : 0.0;
+	float moonSeen = moonCap > 0.0 ? shadeGlintClouds(f.lightDirWorld.xyz, L, dome) : 1.0;
 	float3 refl = float3(0.0);
 	if (wHit < 1.0) {
-		refl = blur < 1.0 ? shadeWxSkyRefl(r, in.prevExposure, in.histOk && P > 0.0, f, L, lut, lutS, hist, histDepth) : float3(0.0);
+		float moonDisc = moonCap > 0.0 && P > 0.0 ? moonSeen * float(in.shadow) * P * (1.0 - smoothstep(-0.22, -0.10, f.sunDirWorld.w)) : 0.0;
+		refl = blur < 1.0 ? shadeWxSkyRefl(r, in.prevExposure, in.histOk && P > 0.0, f, L, lut, lutS, hist, histDepth, moonDisc) : float3(0.0);
 		refl = mix(refl, float3(f.ambientSky.rgb) * 1.1, blur) * open;
 		// (2026-10-12, shadeWxWalls) a mirror ray below the horizon sees the ground (a pit's floor, the far wall, the slope below
 		// a terrace), not the sky: shadeWxSkyRefl clamps it to the horizon, the brightest part of an overcast sky, which lit wet
@@ -619,7 +646,8 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	// (SHADE_DEV_WX_SUN_GATE: in heavy rain the sun is behind the clouds, the highlight fades out over rain 0.5-0.8 and is not
 	// computed above it; per frame, so the branch is uniform)
 	float sunW = SHADE_WX_BUDGET(f, SHADE_DEV_WX_SUN_GATE) ? 1.0 - smoothstep(0.5, 0.8, L.wet.w) : 1.0;
-	if (sunW > 0.0) sun = float3(f.sunColor.rgb) * (min(shadeWxGgx(n, v, f.lightDirWorld.xyz, a), 60.0) * float(in.shadow)
+	if (moonCap > 0.0) sunW *= shadeGlintDisc(f) * moonSeen;
+	if (sunW > 0.0) sun = float3(f.sunColor.rgb) * (min(shadeWxGgx(n, v, f.lightDirWorld.xyz, a), moonCap > 0.0 ? moonCap : 60.0) * float(in.shadow)
 		* float(smoothstep(0.3h, 0.8h, in.sky)) * sunW);
 	float k = mix(w.film > 0.0h ? film : float(w.omega) * 0.65 * (1.0 - 0.5 * veg), 1.0, P); // (M3.3: the film's k)
 	return radiance * (1.0 - F * k) + (refl * F + sun * F) * k;
