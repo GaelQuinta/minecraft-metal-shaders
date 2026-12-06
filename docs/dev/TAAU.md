@@ -169,6 +169,10 @@ Band: rms of each pixel's 3–25 Hz part.
 | 0.80 (`drs.pause`) | 0 | 1.12 / 1.12 | 0.85 / 0.84 | 12.2 / 12.0 | 3.2 % / 0.9 % |
 | | 1 | 1.04 / 1.05 | 0.78 / 0.78 | 7.8 / 8.0 | 2.7 % / 0.6 % |
 
+Responsive (`mcopt.shade.taaMode=responsive`, α_min 0.12; the table is Stable's, the preset's), same view and run setup,
+0.55, two pairs: frame difference 2.60 / 2.68 → 1.10 / 1.13, band 1.79 / 1.86 → 0.86 / 0.87, jumps 57.1 / 65.5 → 1.16 / 1.31
+(Stable in that run: 22.1 → 0.98). Its ghost after a change of light was not measured: `taatest ripple` packs Stable's weights.
+
 With the cloud shadows on, as by default (pairs in the order run): jumps 1.3 → 0.6 with 5–6 % of the hillside lit,
 9.8 → 1.0 and 12.8 → 1.1 with 10–13 %; at 0.65, 15.5 → 1.3. With a 64x resource pack and the open pull requests merged
 (~142 fps at 0.55): 13.1 / 13.1 → 0.49 / 0.53. In the reporter's own game: the ripple is gone, and nothing is left behind a
