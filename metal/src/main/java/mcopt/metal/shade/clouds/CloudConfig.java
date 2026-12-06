@@ -332,6 +332,41 @@ public final class CloudConfig {
 		return Live.f("mcopt.shade.clouds.stormRelief", 1f, 0f, 1f);
 	}
 
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormDeck (0, 0..1): more contrast under the rain's deck, its dark masses darker and
+	 * its seams lighter (clouds.metal storm.x), from the minutes before the rain to the ones after it. 0 = the deck of before.
+	 */
+	public static float stormDeck() {
+		return Live.f("mcopt.shade.clouds.stormDeck", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormHorizon (0, 0..1): the closed deck's far underside lightens toward the rain
+	 * haze's colour low over the horizon (clouds.metal storm.y). 0 = as before.
+	 */
+	public static float stormHorizon() {
+		return Live.f("mcopt.shade.clouds.stormHorizon", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) live: mcopt.shade.clouds.stormCells (0, 0..1): the thunder's deck in broad light and dark areas instead of one
+	 * even darkness (clouds.metal cloudStormCellLight). 0 = as before.
+	 */
+	public static float stormCells() {
+		return Live.f("mcopt.shade.clouds.stormCells", 0f, 0f, 1f);
+	}
+
+	/**
+	 * (storm sky) The storm looks (CloudParams.looks, 1..3) the three keys as they are now can lead to, bit n for look n: the
+	 * pipelines warmUp compiles ahead. With the keys at 0 that is none, and no game without them compiles any; a key switched on
+	 * while playing has its pipelines built on the first frame that needs them (mcclouds.m cloudLook).
+	 */
+	static int stormLooks() {
+		boolean wet = stormDeck() > 0f || stormHorizon() > 0f, cells = stormCells() > 0f;
+		// (the thunder's first seconds can run ahead of the deck's own looks: cells alone, look 2, even with the others on)
+		return (wet ? 1 << 1 : 0) | (cells ? 1 << 2 : 0) | (wet && cells ? 1 << 3 : 0);
+	}
+
 	/** live: mcopt.shade.clouds.sigmaScale, the cumulus extinction x this under the player's density (1 = M3, 0.25..4). */
 	public static float sigmaScale() {
 		return Live.f("mcopt.shade.clouds.sigmaScale", SIGMA_SCALE, 0.25f, 4f);
@@ -565,10 +600,11 @@ public final class CloudConfig {
 	public static void warmUp(long ctx) {
 		long lib = mcopt.metal.shade.ShadeCompile.library(ctx, source());
 		try {
-			int failed = CloudNative.warm(ctx, lib);
+			int looks = stormLooks();
+			int failed = CloudNative.warm(ctx, lib, looks);
 			if (failed != 0) throw new IllegalStateException(failed + " cloud pipelines failed");
 			// (v12-opt) and the specialized march and resolves for the startup settings (ShadeClouds.init builds the same)
-			if (LEAN_PASSES) CloudNative.warmLean(ctx, lib, devBits(), modeBits(), ShadeClouds.leanStyle());
+			if (LEAN_PASSES) CloudNative.warmLean(ctx, lib, devBits(), modeBits(), ShadeClouds.leanStyle(), looks);
 		} finally {
 			mcopt.metal.MetalBridge.release(lib);
 		}

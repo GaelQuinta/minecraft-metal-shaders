@@ -29,7 +29,7 @@ import org.joml.Matrix4f;
  * ShadeFrame and CloudWeather, no game types: the offline preview packs it too.
  */
 public final class CloudParams {
-	public static final int SIZE = 544;
+	public static final int SIZE = 560;
 	/** Art knobs: multiple-scattering octave weight and extinction factors, sky-light extinction (diffuse) factor. */
 	static final float OCTAVE_WEIGHT = CloudConfig.floatProperty("mcopt.shade.clouds.octaveWeight", 0.68f),
 		OCTAVE_EXTINCTION = CloudConfig.floatProperty("mcopt.shade.clouds.octaveExtinction", 0.48f),
@@ -81,6 +81,12 @@ public final class CloudParams {
 	public final float[] lightDir = new float[3];
 	public float shadowStrength;
 	public boolean sunLit;
+	/**
+	 * (storm sky) This frame's storm looks, for the pipelines built with them (clouds.metal CLOUD_FC_SKY_LOOKS, mc_clouds_render's
+	 * flag bits 8-9): bit 0 the rain deck's contrast or its lighter far underside, bit 1 the thunder's light and dark areas. 0
+	 * with the keys at their default, or in a sky without rain.
+	 */
+	int looks;
 
 	private final Matrix4f m = new Matrix4f(), inv = new Matrix4f();
 	private final float[] t = new float[3], tint = new float[3];
@@ -274,6 +280,13 @@ public final class CloudParams {
 		float kd = ShadeClouds.blocky() ? 0f : Math.min(mcopt.metal.shade.Look2.k("clouds"), 1f);
 		put4(b, 528, 1f + (mcopt.metal.shade.Look2.v("cloudDetailFreq", 1.4f, 0.5f, 3f) - 1f) * kd, mcopt.metal.shade.Look2.v("cloudCurl", 9f, 0f, 40f) * kd,
 			6.2831853f / mcopt.metal.shade.Look2.v("cloudCurlSize", 55f, 10f, 400f), 1f + (mcopt.metal.shade.Look2.v("cloudDetailMip", 0.5f, 0f, 2f) - 1f) * kd);
+		// (storm sky) the rain deck's looks, each on its own key and 0 by default: light only, the deck's shape stays. The
+		// blocky styles keep their own light. wetLook fades them in with the gathering sky and out after the rain
+		float wet = ShadeClouds.blocky() || this.vanillaCells ? 0f : w.wetLook * smoothstep(0.02f, 0.14f, w.wetLook);
+		float deck = CloudConfig.stormDeck() * wet, horizon = CloudConfig.stormHorizon() * wet * closed;
+		float cells = ShadeClouds.blocky() || this.vanillaCells ? 0f : CloudConfig.stormCells() * smoothstep(0f, 1f, f.thunder);
+		this.looks = (deck > 0f || horizon > 0f ? 1 : 0) | (cells > 0f ? 2 : 0);
+		put4(b, 544, deck, horizon, f.thunder, cells);
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
 		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 
