@@ -1230,27 +1230,32 @@ fragment CloudMarchOut cloud_march(CloudVsOut in [[stage_in]], constant ShadeFra
 	return o;
 }
 
-// 5-tap Catmull-Rom of the history (rgb and transmittance) in FP16 math (exact float2 UVs)
+// 5-tap Catmull-Rom of the history (rgb and transmittance): the wind moves the clouds a fraction of a pixel every frame, and
+// bilinear reprojection would blur the history a little more each frame. In FP32, as before 2.0.1: in FP16 a reprojection a
+// few thousandths of a pixel long (a still camera, clouds near the direction the wind blows to or from) was not the near-copy
+// it should be, the error took the offset's sign, and the unmarched pixels carry it for ~80 frames: a vertical seam through
+// the clouds where the wind's reprojection changes sign (due east and west with the default wind), 1 to 2 display levels,
+// back 1 to 3 s after every history reset. Offline (300 frames toward +X, coverage 0.9): there in FP16, gone without wind
+// and in FP32; the resolve costs +0.007 ms at 3024x1964 (0.141 -> 0.147, 0.171 -> 0.178, 0.127 -> 0.134 in three scenes).
 static inline half4 cloudCatmullRom(texture2d<half> tex, float2 uv, float2 size) {
 	float2 pos = uv * size;
 	float2 t1 = floor(pos - 0.5) + 0.5;
-	half2 f = half2(pos - t1);
-	half2 f2 = f * f;
-	half2 w0 = f * (-0.5h + f * (1.0h - 0.5h * f));
-	half2 w1 = 1.0h + f2 * (-2.5h + 1.5h * f);
-	half2 w2 = f * (0.5h + f * (2.0h - 1.5h * f));
-	half2 w3 = f2 * (-0.5h + 0.5h * f);
-	half2 w12 = w1 + w2;
+	float2 f = pos - t1;
+	float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	float2 w3 = f * f * (-0.5 + 0.5 * f);
+	float2 w12 = w1 + w2;
 	float2 inv = 1.0 / size;
-	float2 t0 = (t1 - 1.0) * inv, t3 = (t1 + 2.0) * inv, t12 = (t1 + float2(w2 / w12)) * inv;
-	half4 c = tex.sample(cloudClamp, float2(t12.x, t0.y)) * (w12.x * w0.y)
-		+ tex.sample(cloudClamp, float2(t0.x, t12.y)) * (w0.x * w12.y)
-		+ tex.sample(cloudClamp, t12) * (w12.x * w12.y)
-		+ tex.sample(cloudClamp, float2(t3.x, t12.y)) * (w3.x * w12.y)
-		+ tex.sample(cloudClamp, float2(t12.x, t3.y)) * (w12.x * w3.y);
-	half wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	float2 t0 = (t1 - 1.0) * inv, t3 = (t1 + 2.0) * inv, t12 = (t1 + w2 / w12) * inv;
+	float4 c = float4(tex.sample(cloudClamp, float2(t12.x, t0.y))) * (w12.x * w0.y)
+		+ float4(tex.sample(cloudClamp, float2(t0.x, t12.y))) * (w0.x * w12.y)
+		+ float4(tex.sample(cloudClamp, t12)) * (w12.x * w12.y)
+		+ float4(tex.sample(cloudClamp, float2(t3.x, t12.y))) * (w3.x * w12.y)
+		+ float4(tex.sample(cloudClamp, float2(t12.x, t3.y))) * (w12.x * w3.y);
+	float wsum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
 	c /= wsum;
-	return half4(max(c.rgb, 0.0h), saturate(c.a));
+	return half4(half3(max(c.rgb, 0.0)), half(saturate(c.a)));
 }
 
 struct CloudResolveOut {
