@@ -35,7 +35,7 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.shadows} (true) / {@code .shadowStrength} (0.8): cloud shadows on terrain, water and
  * god rays.</li>
  * <li>{@code mcopt.shade.clouds.dome} (true): the reflection dome (clouds in water reflections of directions off
- * screen), {@code .domeSteps} (P 8, B 10, Q 12, U 16).</li>
+ * screen), {@code .domeSteps} (P 8, B 10, Q 12, U 16), {@code .domeBlend} (0.15: each update's share of it).</li>
  * <li>{@code mcopt.shade.clouds.cirrus} (true): the high cirrus layer.</li>
  * <li>{@code mcopt.shade.clouds.base} / {@code .thickness}: the cumulus layer (default: vanilla's cloud height + 8, 150
  * blocks thick).</li>
@@ -223,6 +223,20 @@ public final class CloudConfig {
 	public static int domeSteps() {
 		return clampInt(Live.i("mcopt.shade.clouds.domeSteps", DOME_STEPS), 4, 64);
 	}
+
+	/**
+	 * live: mcopt.shade.clouds.domeBlend, the share of the reflection dome that each update's march replaces (0.05..1; 0.4 = up
+	 * to 2.0.1). One march of the dome is noisy: few samples per texel, their offsets drawn again at every update. At 0.4 each
+	 * update moved a texel by up to 40 % of that noise, and the clouds mirrored in the water blinked at the dome's cadence
+	 * wherever the water reads the dome (the mirrored sky off screen, and far water always). At 0.15 the jumps fall below what
+	 * shows (CLOUDS.md, "The reflection dome blinked") for the same GPU time; the dome follows a change over ~6 updates
+	 * (~50 frames at performance / balanced) instead of ~2.
+	 */
+	public static float domeBlend() {
+		return Live.f("mcopt.shade.clouds.domeBlend", DOME_BLEND, 0.05f, 1f);
+	}
+
+	static final float DOME_BLEND = 0.15f;
 
 	/**
 	 * (1.1) live: mcopt.shade.clouds.scale, the history's resolution relative to the output ({@link #SCALE}: the preset's,

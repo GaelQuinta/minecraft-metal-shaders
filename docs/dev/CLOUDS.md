@@ -1,5 +1,71 @@
 # Volumetric clouds (M3 module, branch `m3-clouds` from `m2.1`)
 
+## The reflection dome blinked (2026-12-05, M1 Max)
+
+A player's report: the clouds mirrored in a river or lake blink while the camera aims below the horizon and stop as soon
+as the sky is on screen; the rate follows the frame rate; of all the switches only `mcopt.shade.clouds.dome=false` stops it.
+
+- Cause: `cloud_dome` marches every texel once per update with few samples (10 at balanced, steps up to 64 blocks since
+  2.0.1) at offsets drawn again at every update, and replaced 0.4 of the dome with that one march. So each update (every
+  8th frame at performance / balanced) moved a texel by 40 % of the difference between two noisy marches: blobs one or two
+  dome texels wide popping in the reflection, 7.5 times a second at 60 fps and 15 at 120. The water shows them wherever it
+  reads the dome: where the mirrored sky is off screen (the camera aimed down), and on far water, which always reads it.
+  Where the mirrored sky is on screen the reflection is last frame's image, which is why it stops there.
+- It is in main 7135513 as it is in a build with the open sky pull requests merged (below): none of them brought it.
+- Fix: `mcopt.shade.clouds.domeBlend` (live), **0.15** by default (0.4 = before). After a reset the first updates take
+  1/2, 1/3, ... (the plain mean of the marches so far), so a fresh dome settles in a few updates. Same passes, same GPU time.
+- Method: `mcbench.ab=still=...`, drifting clouds, 60 fps cap, 1920x1022-point window recorded at 60 fps (ffmpeg
+  avfoundation, x264 crf 12, halved to 1920 wide), 10 s phases switching live keys. Over the water's crop, 8x8-pixel block
+  means; **jump** = RMS of the blocks' frame-to-frame change on the frames where the dome flips, in excess of the other
+  frames (levels of 255); **blocks** = blocks moving by more than 2 levels, per dome update. Dome GPU ms: the mod's timer
+  (`mcopt.shade.clouds.gpuTimer`), per strip (a strip every 2nd frame at balanced). `sophie` hilltop 1264.7,111,1043.95,
+  morning, clear; pose A yaw -121 pitch 20 (day time 1167), pose B yaw -100 pitch 22 (day time 1800). The clouds differ
+  from run to run and drift within one: the same setting measured twice in a run differs by up to a third.
+
+What was tried, on a build of main with the open pull requests #84 to #96 merged (the fork's `dev` 669feff) and switches
+for the experiments (the step cap and the empty-air tests are not in this change):
+
+| Setting (the rest as shipped) | Pose A: jump / blocks / dome ms | Pose B: jump / blocks / dome ms |
+|---|---|---|
+| blend 0.4 (before), start and end of the run | 0.277 / 3.4 / 0.357 and 0.367 / 7.3 / 0.343 | 0.284 / 9.5 / 0.362 and 0.287 / 9.8 / 0.353 |
+| blend 0.3 | | 0.124 / 1.2 / 0.374 |
+| blend 0.2 | | 0.056 / 0.1 / 0.378 |
+| **blend 0.15** | 0.057 / 0.1 / 0.342 | 0.038 / 0.0 / 0.369 |
+| blend 0.1 | | 0.038 / 0.0 / 0.373 |
+| dome off (the method's floor) | 0.047 / 0.0 / 0 | 0.037 / 0.0 / 0 |
+| `domeSteps` 40 | 0.071 / 0.1 / 0.633 | 0.049 / 0.0 / 0.675 |
+| `domeSteps` 20 | 0.206 / 1.7 / 0.453 | |
+| step cap 24 (the screen march's, the dome's before 2.0.1) | 0.127 / 0.6 / 0.525 | 0.081 / 0.6 / 0.573 |
+| step cap 32 | 0.163 / 1.2 / 0.466 | |
+| step cap 40 | 0.195 / 1.7 / 0.447 | |
+| step cap 24 and `domeSteps` 20 | 0.174 / 1.0 / 0.609 | |
+| empty-air tests at most 48 blocks apart (cap 64) | 0.246 / 3.1 / 0.474 | |
+
+- main against that build, pose A, blend 0.4, start and end of each run: main 7135513 0.387 / 8.2 and 0.369 / 7.0;
+  669feff 0.271 / 3.3 and 0.242 / 2.9 (and the table's 0.277 / 3.4, 0.367 / 7.3 in another run).
+- **The fix on main 7135513**, 0.15 and 0.4 alternated in one run per pose, three 10 s phases each (jump / blocks):
+
+  | | blend 0.4 (before) | blend 0.15 | dome off |
+  |---|---|---|---|
+  | Pose A | 0.237 / 3.2, 0.276 / 4.1, 0.269 / 3.8 | **0.037 / 0.0, 0.043 / 0.0, 0.026 / 0.0** | 0.032 / 0.0 |
+  | Pose B | 0.262 / 7.6, 0.351 / 14.3, 0.359 / 14.2 | **0.130 / 0.0** (the first phase after the warm-up), **0.022 / 0.0, 0.048 / 0.0** | 0.037 / 0.0 |
+
+  Dome GPU 0.41 to 0.45 ms per strip with either blend. (On 669feff, pose B: 0.15 0.043 / 0.0 and 0.053 / 0.0; 0.4
+  0.280 / 9.6 and 0.340 / 14.4.)
+- Tried and not kept: finer marches. The 2.0.1 step cap (64 blocks, was the screen march's 24) about doubled the jumps,
+  but going back costs +0.17 to +0.21 ms per strip and still leaves 0.08 to 0.13; 40 steps reach the floor for +0.3 ms.
+  Closer empty-air tests alone change nothing: the noise is in the in-cloud samples, not in clouds a long step misses.
+- What the slower blend costs: the dome follows a change over ~6 updates instead of ~2 (~50 frames at performance /
+  balanced: 0.4 s at 120 fps, 0.8 s at 60; half that at quality / ultra). The wind and the time of day are far slower.
+  In a fast flight the mirrored clouds trail by that time: at 22 blocks/s and 60 fps about 18 blocks, 2 to 3 degrees for
+  clouds 400 blocks away (two dome texels). Looked at after a dome off -> on switch (a reset): the mirrored clouds are
+  there on the first frame and settle without speckle.
+- Not looked at: motion over water by eye; quality / ultra (updates every 4th frame); the blocky style.
+- The offline preview never drew new offsets for its dome (its `domeUpdates` stays 0, which now also makes its blend 1):
+  its screen and shadow pictures are byte-identical with the fix, its 17 `_dome.png` change a little (mean 0.01 to 0.09 /
+  255, the drifting clouds no longer averaged over the frames), and it cannot show this noise either way. (Run on 669feff,
+  where #94 has the preview back in step with the shaders; on main it stops at its size check, issue #85.)
+
 ## M3.3 Status (2026-10-08 11:40, resumed session, merged in m3-int) - DONE
 
 Run 4 (`bench-results/20261008-112734-m33c-4`, jar 2f215b7, **battery**, in-session so valid as A/B; `abprice.py`): 24 interleaved

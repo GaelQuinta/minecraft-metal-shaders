@@ -58,7 +58,8 @@ struct CloudParams {
 	float4 look;           // 336 x powder, y silver lining, z forward g, w overall opacity (fades the clouds in/out)
 	float4 dome;           // 352 x dome updates so far (wrapped; FT2.8 audit idx 28, was the width: the size is the history's), y (FT2.10)
 	                       //     the bases' spread (share of the thickness a base rises by with the weather map's fine fBm, cloudBaseH),
-	                       //     z blend of the new march, w primary steps of the dome march
+	                       //     z the share of the dome the new march replaces (mcopt.shade.clouds.domeBlend; over the first updates
+	                       //     after a reset 1/2, 1/3, ...: the mean of the marches so far), w primary steps of the dome march
 	float4 misc;           // 368 x frame counter, y first light step (blocks; 0 = 4), z ground height (absolute y: rays stop there), w detail strength
 	float4 windDir;        // 384 xy unit axis of the cirrus streaks (fixed in the world; cirrus.zw is in its frame), z checkerboard N (1-4),
 	                       //     w radians a march sample covers (history pixel angle x N; the noise mip by distance)

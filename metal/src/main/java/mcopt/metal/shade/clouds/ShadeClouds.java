@@ -315,7 +315,7 @@ public final class ShadeClouds {
 			p.checker = checker;
 			p.frame = frame++;
 			// (1.1: the dome live; turned on, the history drops once so the dome pass writes a fresh one: its texels are stale, or
-			// were never written when it was off from the start, and the pass blends 0.4 of a new march into them otherwise)
+			// were never written when it was off from the start, and the pass blends only a share of a new march into them otherwise)
 			boolean domeOn = CloudConfig.dome();
 			if (domeOn && !lastDome) modeChanged = true;
 			lastDome = domeOn;
