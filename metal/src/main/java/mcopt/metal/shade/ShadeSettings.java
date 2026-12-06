@@ -54,13 +54,23 @@ public final class ShadeSettings {
 		SATURATION = "mcopt.shade.user.saturation", BLOOM = "mcopt.shade.user.bloom", GODRAYS = "mcopt.shade.user.godrays",
 		HAZE = "mcopt.shade.user.haze", CLOUDS = "mcopt.shade.clouds.mode", AURORA = "mcopt.shade.aurora",
 		SSR = "mcopt.shade.user.ssr", WATER_COLOR = "mcopt.shade.water.color", WATER_CLARITY = "mcopt.shade.water.clarity", WAVES = "mcopt.shade.waterWaves",
-		REFLECT = "mcopt.shade.waterReflect";
+		REFLECT = "mcopt.shade.waterReflect", FOG = "mcopt.shade.fog.mode";
 
 	public static final String[] PRESETS = {"performance", "balanced", "quality", "ultra"};
 	/** The styles (Fantasy, index 3, is new: Fantasy.LOOK). Every per-style table in ShadeLook has 4 entries, in this order. */
 	public static final String[] LOOKS = {"epic", "storybook", "natural", "fantasy"};
 	public static final int CLOUDS_VOLUMETRIC = 0, CLOUDS_BLOCKY = 1, CLOUDS_VANILLA = 2, CLOUDS_OFF = 3;
 	public static final String[] CLOUD_MODES = {"volumetric", "blocky", "vanilla", "off"};
+	/**
+	 * The fog's modes, like the clouds': volumetric (the cloudlike march: a real medium with banks, wisps and its own light),
+	 * classic (the analytic haze and ground mist the look always had: one flat exponential layer, cheap, and what the look was
+	 * tuned around) and off (no fog at all).
+	 *
+	 * <p>Classic is not "the module off": with the module off the analytic haze takes the distance back, which is exactly the
+	 * classic look, but the module's own pass would still be encoded. Classic runs neither.
+	 */
+	public static final int FOG_VOLUMETRIC = 0, FOG_CLASSIC = 1, FOG_OFF = 2;
+	public static final String[] FOG_MODES = {"volumetric", "classic", "off"};
 	/** In menu order; DimsConfig's codes are 0 off, 1 auto, 2 always, 3 rare. */
 	public static final String[] AURORAS = {"off", "rare", "auto", "always"};
 	public static final String[] WATER_COLORS = {"natural", "blue", "turquoise", "green", "clear"};
@@ -77,6 +87,8 @@ public final class ShadeSettings {
 		godrays = percent(GODRAYS, 100, 0, 200), haze = percent(HAZE, 100, 0, 200), clarity = percent(WATER_CLARITY, 100, 25, 300);
 	/** When no cloud mode is set, the default follows the current look (or the legacy cloud style override). */
 	private static volatile int clouds = indexOf(CLOUD_MODES, System.getProperty(CLOUDS, ""), defaultCloudMode());
+	/** The fog's mode (FOG_VOLUMETRIC, FOG_CLASSIC or FOG_OFF). Classic by default to preserve baseline look & performance. */
+	private static volatile int fog = indexOf(FOG_MODES, System.getProperty(FOG, ""), FOG_CLASSIC);
 	private static volatile int aurora = indexOf(AURORAS, System.getProperty(AURORA, "auto"), 2);
 	private static volatile int waterColor = indexOf(WATER_COLORS, System.getProperty(WATER_COLOR, "natural"), 0);
 	private static volatile float waves = clamp(floatProp(WAVES, 1f), 0f, 2f), reflect = clamp(floatProp(REFLECT, 1f), 0f, 2f);
@@ -102,6 +114,7 @@ public final class ShadeSettings {
 		haze = percent(HAZE, 100, 0, 200);
 		clarity = percent(WATER_CLARITY, 100, 25, 300);
 		clouds = indexOf(CLOUD_MODES, System.getProperty(CLOUDS, ""), defaultCloudMode());
+		fog = indexOf(FOG_MODES, System.getProperty(FOG, ""), FOG_CLASSIC);
 		aurora = indexOf(AURORAS, System.getProperty(AURORA, "auto"), 2);
 		waterColor = indexOf(WATER_COLORS, System.getProperty(WATER_COLOR, "natural"), 0);
 		waves = clamp(floatProp(WAVES, 1f), 0f, 2f);
@@ -139,6 +152,16 @@ public final class ShadeSettings {
 	/** CLOUDS_VOLUMETRIC, CLOUDS_BLOCKY, CLOUDS_VANILLA or CLOUDS_OFF. */
 	public static int clouds() {
 		return clouds;
+	}
+
+	/**
+	 * The fog's mode: FOG_VOLUMETRIC (the cloudlike march), FOG_CLASSIC (the analytic haze and ground mist) or FOG_OFF.
+	 *
+	 * <p>Read live, so the settings screen switches it without a restart - unlike the module's own flag (mcopt.shade.fog), which
+	 * is a startup one because the pass's pipelines are built at setup.
+	 */
+	public static int fog() {
+		return fog;
 	}
 
 	/** DimsConfig's aurora code: 0 off, 1 auto, 2 always, 3 rare. */

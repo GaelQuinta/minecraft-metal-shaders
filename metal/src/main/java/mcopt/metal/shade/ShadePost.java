@@ -717,6 +717,10 @@ public final class ShadePost {
 			// U_i = w_i L_i + tent(U_i+1) down to U_1; level 0 (half size) is added in the final pass (w0 L0 + bilinear U1):
 			// one half-size pass less, the biggest one. (2.0.1 opt) For n >= 3 also fold coarsest level (i = n - 1) straight
 			// into i = n - 2 as coarser = bloomLevels[n - 1] with weight wLast (drops 1 bloom_up pass + 1 texture).
+			// (fantasy style) The magic bloom's strength: the chromatic dispersion, the hue-shifted octaves and the starburst
+			// streaks (shade_post.metal shade_bloom_up). 0 with another style: the bloom is then exactly as released.
+			float magicBloom = mcopt.metal.shade.Fantasy.style()
+				? mcopt.metal.shade.Fantasy.pct("bloomDispersion", 0.5f, 0f, 1f) : 0f;
 			if (n >= 3) {
 				float wLast = (float) Math.pow(n + bloomShift, spectrum);
 				sum += wLast;
@@ -724,7 +728,8 @@ public final class ShadePost {
 					float w = (float) Math.pow(i + 1 + bloomShift, spectrum);
 					sum += w;
 					params.clear();
-					params.putFloat(w).putFloat(i == n - 2 ? wLast : 1f).putFloat(0f).putFloat(0f).flip();
+					// z: this octave's index (1 = the first up pass: the outer octaves are the wider ones), w: the magic's strength
+					params.putFloat(w).putFloat(i == n - 2 ? wLast : 1f).putFloat(n - 1 - i).putFloat(magicBloom).flip();
 					TMP2[0] = bloomLevels[i];
 					TMP2[1] = i == n - 2 ? bloomLevels[n - 1] : bloomAccum[i + 1];
 					passPlain(psoUp, bloomAccum[i], ShadeRender.DONT_CARE, TMP2, params, false, "mcopt shade: bloom up");
@@ -734,7 +739,7 @@ public final class ShadePost {
 					float w = (float) Math.pow(i + 1 + bloomShift, spectrum);
 					sum += w;
 					params.clear();
-					params.putFloat(w).putFloat(i == n - 1 ? 0f : 1f).putFloat(0f).putFloat(0f).flip();
+					params.putFloat(w).putFloat(i == n - 1 ? 0f : 1f).putFloat(n - i).putFloat(magicBloom).flip();
 					TMP2[0] = bloomLevels[i];
 					TMP2[1] = i == n - 1 ? bloomLevels[i] : bloomAccum[i + 1];
 					passPlain(psoUp, bloomAccum[i], ShadeRender.DONT_CARE, TMP2, params, false, "mcopt shade: bloom up");

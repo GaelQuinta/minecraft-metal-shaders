@@ -5,7 +5,9 @@ import java.util.*;
 /** Exercises actual menu positions, property values, save/reload and default removal for issue #21. */
 public class PercentCheck {
  public static void main(String[] args) throws Exception {
-  String[] keys={"caveFog","dynLights.strength","clouds.shadowStrength","sharpen","hdrSceneBrightness","hdrUiBrightness","vl.scaleLive","clouds.scale","water.falls","water.torchCaustics","weatherTime","drsFloor"};
+  String[] keys={"caveFog","dynLights.strength","clouds.shadowStrength","sharpen","hdrSceneBrightness","hdrUiBrightness","vl.scaleLive","clouds.scale","water.falls","water.torchCaustics","weatherTime","drsFloor",
+   // (fantasy style) the same unit multipliers: the pastel sky and the mist's glow, so the style's sliders round-trip too
+   "fantasy.pastelSky","fantasy.mistGlow"};
   Path dir=Path.of(args[0]);int count=0;
   for(String key:keys) {
    ShadeOption o=ShadeOptions.all().stream().filter(s->s.key.equals("mcopt.shade."+key)).findFirst().orElseThrow();
@@ -32,6 +34,6 @@ public class PercentCheck {
 	  float expected=value.equals("0.2")?.2f:value.equals("1")?1f:.5f;
 	  if(mcopt.metal.shade.vl.VlConfig.scaleLive(.5f)!=expected)throw new AssertionError("invalid VL resolution "+value);
 	 }
-  System.out.println("OK "+count+" percentage positions; 12 save/reload/reset cases; physical bases preserved");
+  System.out.println("OK "+count+" percentage positions; "+keys.length+" save/reload/reset cases; physical bases preserved");
  }
 }

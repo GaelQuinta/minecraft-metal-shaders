@@ -86,20 +86,69 @@ fragment half4 shade_bloom_down(ShadeFsOut in [[stage_in]], texture2d<half> src 
 	return half4(shadeDown13(src, in.uv, texel, false), 1.0h);
 }
 
-// x: weight of this level, y: weight of the coarser accumulation (1, or 0 for the coarsest level)
+// x: weight of this level, y: weight of the coarser accumulation (1, or 0 for the coarsest level), z this octave's index
+// (1 = the first up pass: the outer octaves are the wider ones), w the magic bloom's strength (the Fantasy style's
+// chromatic dispersion: 0 = off, and the bloom is then exactly as released)
 struct ShadeBloomUp { float4 w; };
+
+// (fantasy) The halo's colour slid toward the magic hue: the outer octaves' glow moves from the highlight's own warm
+// colour toward the style's violet (the rim's hue), the core keeps the source's colour. A per-channel GAIN, so it shifts the
+// hue and not the exposure, and the luminance is kept: only the hue may move.
+static inline float3 shadeBloomMagicTint(float3 c, float t) {
+	if (t <= 0.0) return c;
+	const float3 magic = float3(0.66, 0.38, 1.30); // violet: less green, more blue
+	float3 g = mix(float3(1.0), magic, saturate(t));
+	float3 tint = c * g;
+	float l0 = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-5);
+	float l1 = max(dot(tint, float3(0.2126, 0.7152, 0.0722)), 1e-5);
+	return max(tint * (l0 / l1), float3(0.0));
+}
 
 fragment half4 shade_bloom_up(ShadeFsOut in [[stage_in]], texture2d<half> level [[texture(0)]], texture2d<half> coarser [[texture(1)]],
                               constant ShadeBloomUp &p [[buffer(0)]]) {
-	half3 l = level.sample(shadeLinearClamp, in.uv).rgb;
+	float magic = p.w.w;   // the magic bloom's strength (0 = off: the other styles' exact image)
+	float lv = p.w.z;      // this octave's index (1 = the first up pass)
+	half3 l;
+	if (magic > 0.0) {
+		// (fantasy) The radial direction from the frame's centre: the direction the channels split along, so the fringe reads
+		// as a rainbow ring around a highlight rather than a smear.
+		float2 rc = in.uv - float2(0.5);
+		float rl = length(rc);
+		float2 rd = rl > 1e-5 ? rc / rl : float2(0.0);
+		// (fantasy) The dispersion: this octave's own contribution read once per channel, each at its own radial offset (red
+		// pulled in, blue pushed out), and the offset grows with the octave: the wide halos split more than the tight ones.
+		// The channels are misregistered against each other, so a halo fringes into a rainbow.
+		float d = magic * lv * 0.0013;
+		float3 rgb;
+		rgb.r = level.sample(shadeLinearClamp, in.uv - rd * d).r;
+		rgb.g = level.sample(shadeLinearClamp, in.uv).g;
+		rgb.b = level.sample(shadeLinearClamp, in.uv + rd * d).b;
+		l = half3(rgb);
+		// (fantasy) and the octave's own hue slides toward the magic violet: the outer glows turn violet, the core keeps its warmth
+		l = half3(shadeBloomMagicTint(float3(l), magic * lv * 0.15));
+	} else {
+		l = level.sample(shadeLinearClamp, in.uv).rgb;
+	}
 	float2 t = 1.0 / float2(coarser.get_width(), coarser.get_height());
 	// (2.0.1 opt) variance-matched 4-tap bilinear tent (sigma^2 = 0.5 texel^2, matching the 3x3 tent with 55% fewer taps);
 	// each tap weighted by 0.25h before sum and combined in FP32 capped at 60000 so sun cores never overflow half/RG11B10F (issue #8)
 	float2 o = t * 0.70710678;
-	half3 u = coarser.sample(shadeLinearClamp, in.uv + o).rgb * 0.25h
-	        + coarser.sample(shadeLinearClamp, in.uv - o).rgb * 0.25h
-	        + coarser.sample(shadeLinearClamp, in.uv + float2(o.x, -o.y)).rgb * 0.25h
-	        + coarser.sample(shadeLinearClamp, in.uv + float2(-o.x, o.y)).rgb * 0.25h;
+	half3 u;
+	if (magic > 0.0) {
+		// (fantasy) The starburst: the four taps along the AXES, not the square's corners: a plus-shaped kernel grows streaks
+		// out of a highlight instead of a round blob, and the arms grow with the octave (the widest halo has the longest
+		// streaks). The same circumradius as the square's, so the bloom's energy barely moves.
+		float arm = 0.70710678 + 0.45 * magic * lv;
+		u = coarser.sample(shadeLinearClamp, in.uv + float2(o.x * arm, 0.0)).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv - float2(o.x * arm, 0.0)).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv + float2(0.0, o.y * arm)).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv - float2(0.0, o.y * arm)).rgb * 0.25h;
+	} else {
+		u = coarser.sample(shadeLinearClamp, in.uv + o).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv - o).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv + float2(o.x, -o.y)).rgb * 0.25h
+		  + coarser.sample(shadeLinearClamp, in.uv + float2(-o.x, o.y)).rgb * 0.25h;
+	}
 	return half4(half3(min(float3(l) * p.w.x + float3(u) * p.w.y, 60000.0)), 1.0h);
 }
 
@@ -700,6 +749,31 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		bloomLum = shadeLuma(max(b, 0.0));
 		c = mix(c, b, saturate(m));
 	}
+	// (fantasy style, magic) The glowing mist: light that lives in the AIR between the camera and this pixel. It is added
+	// here, once per pixel, after the haze has already fogged the surface (the mist's glow is on top of the air the haze drew)
+	// and before the grade (which then shapes it like the rest of the image). It reads no surface normal or block face: it
+	// cannot land on geometry, which is what went wrong when the mist glow lived in shadeLit2.
+	//
+	// The blue motes used to be added here too. They are not any more: they are points of light inside the fog, so the fog's
+	// own march (fog.metal fogMoteGlow) finds them and scatters their light, and the fog in front of each one dims it. A mote
+	// added to the finished pixel could not be occluded by a bank and never reached the bloom.
+	//
+	// d > 0: there is a surface here and wp is where the ray stops. The sky (d <= 0) gets no mist: the layer sits at the
+	// ground and needs a distance, not a direction to infinity. The glow self-gates on its strength, so with the look's 0
+	// (another style, or the profile unset) this costs one compare per pixel.
+	if (L.fantasyMagic.y > 0.0 && d > 0.0) {
+		c += shadeFantasyMistGlow(wp, f, L) * ex;
+	}
+	// (fantasy style) The scene grade: teal shadows, magenta midtones, gold highlights (shade_look.metal shadeSceneSplit). It
+	// runs HERE, on the exposed scene radiance, before the tone curve: the curve then shapes what it graded, so the gold of the
+	// highlights rolls off into the shoulder instead of clipping at white. It is NOT in shadeDisplay (that must stay exactly
+	// invertible for the Distant Horizons bridge), and NOT in shadeFinalEncode (that is display space, and the bands would then
+	// follow the display's own curve instead of the scene's). The bands are on the exposed luminance, so they follow the display:
+	// a mid-grey stays in the midtone band whatever the hour's exposure is.
+	//
+	// It runs AFTER the bloom, so the halo of a light is graded with the image that made it (the glow of a sunlit wall turns
+	// gold with the wall, instead of staying the source's own hue next to a gold wall).
+	if (L.fantasyPost.x > 0.0) c = shadeSceneSplit(c, L.fantasyPost.x);
 	// (2.0.1 opt) Purkinje, vignette, vibrance in FP16 on Apple9 dual-issue ALUs (luma/ex kept FP32 for debug/threshold precision)
 	half3 ch = half3(min(max(c, 0.0), 60000.0));
 	half lch = shadeLumaH(ch);
@@ -754,8 +828,6 @@ static inline float3 shadeFinalEncode(float3 y, float4 position, constant ShadeF
 	// Upstream's FP16 tail: 1.0 + fantasyPost.y stays exact (it is a small float either way).
 	y = shadeBlackFloor(y, L.grade2.w * (1.0 + L.fantasyPost.y));
 	half3 yh = half3(saturate(y));
-	// (fantasy) split-tone grade: cool shadows, warm highlights. Lossy by nature, so it lives in the final pass only.
-	if (L.fantasyPost.x > 0.0) yh = half3(shadeSplitTone(float3(yh), L.fantasyPost.x));
 	half3 srgb = shadeLinearToSrgbFast(yh);
 	// (2.0.1 opt) single-IGN triangular dither (+-1 LSB, identical PDF with 1 IGN hash instead of 2)
 	half n = half(shadeNoise(position.xy, int(P.p.z))) * 2.0h - 1.0h;
@@ -774,7 +846,8 @@ static inline float3 shadeFinalEncode(float3 y, float4 position, constant ShadeF
 template <bool DIMS, bool LEAN = false>
 static inline float4 shadeFinalSdr(ShadeFsOut in, texture2d<half> scene, texture2d<half> bloom, depth2d<float> depth, texture2d<half> bloom0,
                                    texture2d<half> vlT, texture2d<half> vlD, texture2d<half> taaDepth, constant ShadeFinalParams &P, constant ShadeFrame &f,
-                                   constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &sr, texture2d<half> skyLut, sampler lutS) {
+                                   constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &sr,
+                                   texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
 	return float4(shadeFinalEncode<LEAN>(shadeDisplay(c, L), in.position, P, L, lum), 1.0);
@@ -830,7 +903,8 @@ template <bool DIMS, bool LEAN = false>
 static inline ShadeFinalXdrOut shadeFinalHdr(ShadeFsOut in, texture2d<half> scene, texture2d<half> bloom, depth2d<float> depth,
                                              texture2d<half> bloom0, texture2d<half> vlT, texture2d<half> vlD, texture2d<half> taaDepth,
                                              constant ShadeFinalParams &P, constant ShadeFrame &f, constant ShadeLook &L,
-                                             constant ShadeGpu &g, constant ShadeResources &sr, texture2d<half> skyLut, sampler lutS) {
+                                             constant ShadeGpu &g, constant ShadeResources &sr,
+                                             texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
 	ShadeFinalXdrOut o;

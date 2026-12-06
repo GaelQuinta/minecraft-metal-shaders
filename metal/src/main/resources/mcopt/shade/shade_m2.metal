@@ -108,12 +108,78 @@ static inline half shadeBlockCurve(half block, float reach) {
 // reach reads as twilight instead of grey. w = 0 in the other styles.
 static inline half3 shadeFantasyFill(half3 ambient, constant ShadeLook &L) {
 	if (L.fantasy.y <= 0.0) return ambient;
-	half3 tinted = ambient * half3(0.86h, 0.92h, 1.25h);
-	return mix(ambient, tinted, half(L.fantasy.y)) * half(1.0 + 0.12 * L.fantasy.y);
+	// A gentle violet cast, not a purple one: this multiplies the AMBIENT of every surface (terrain and entities alike),
+	// and at night the ambient is nearly all the light there is, so the previous 1.25 blue turned the whole world lilac.
+	half3 tinted = ambient * half3(0.94h, 0.96h, 1.10h);
+	return mix(ambient, tinted, half(L.fantasy.y)) * half(1.0 + 0.05 * L.fantasy.y);
 }
 
+// ---- (fantasy style) the magical effects --------------------------------------------------------------------------------
+// The iridescent rim: the light that wraps around a silhouette, its hue sliding from cyan at the grazing angle to violet
+// as the surface turns toward the eye. It is a Fresnel term on the surface's own normal against the eye's direction, so it
+// costs one dot and one pow, and it needs no texture.
+//
+// The exponent is 8, not the Schlick's 4: with 4 the whole ground plane at a grazing angle lights up (a flat plane seen
+// at 5 degrees has N.V = 0.09, and (1 - N.V)^4 = 0.7 there: the far ground would read as one violet sheet). With 8 that
+// plane reads 0.03 and only the last few degrees before a silhouette glow: a hill's edge against the sky, a wall's side.
+//
+// The hue slide is on the FRESNEL itself, not on the angle: f = 1 - (N.V)^8 is 0 facing the eye and 1 at the silhouette.
+// The cyan sits at the mid of the band (where the rim is strongest) and the violet at its ends, so the rim's edge reads
+// violet against the scene and its heart cyan: the oil-slick look, without the oil.
+//
+// strength 0 = off (the other styles: 0, and the branch costs one compare).
+// sceneLight: what the surface itself is lit by (direct + ambient + torch), before the rim is added. The rim is a fraction of
+// it, not a fixed radiance: see the note at its end.
+static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float dist, float3 sceneLight, constant ShadeLook &L) {
+	float strength = L.fantasyMagic.x;
+	if (strength <= 0.0) return float3(0.0);
+	// The rim is a CLOSE-UP effect, and it has to be bounded by distance as well as by angle. A flat ground plane running
+	// away from the eye is grazed at a tiny angle however far it goes: at 50 blocks from a 2-block eye it is lit at 2.3
+	// degrees, so N.V is 0.04, the Fresnel is 0.72 and the rim landed on the whole far field in a pale wash. That is
+	// exactly the band the height haze lives in, so it greyed the fog out and read as a violet sheet over the distance.
+	// Fading it out by 48 blocks (inside the border fog's band) keeps it on the silhouettes a player reads up close: a
+	// hill's edge, a wall's corner, the leaves against the sky.
+	float near = 1.0 - smoothstep(16.0, 48.0, dist);
+	if (near <= 0.0) return float3(0.0);
+	float3 v = normalize(-viewDir);
+	half nv = half(saturate(dot(float3(n), v)));
+	// f = (1 - N.V)^8: 0 facing the eye, 1 at the silhouette, and near 0 over a whole plane at a grazing angle
+	float f = pow(1.0 - float(nv), 8.0);
+	// The rim only exists in the last sliver before the silhouette: a hard cut below 0.55 of the Fresnel keeps it off the
+	// broad shallow-angle faces (a wall seen at 10 degrees) where it read as a violet wash instead of an edge.
+	float edge = smoothstep(0.55, 1.0, f);
+	if (edge <= 0.0) return float3(0.0);
+	// the hue slide: cyan in the middle of the band, violet at its edges; pulled most of the way to white, so the rim reads
+	// as a pale coloured glint rather than a saturated cyan/violet line
+	float3 cyan = float3(0.30, 0.95, 1.00);
+	float3 violet = float3(0.75, 0.40, 1.00);
+	float3 hue = mix(float3(1.0), mix(cyan, violet, saturate(f * 1.6 - 0.3)), 0.35);
+	// The sky's share: what reaches the surface is what can wrap around it (a cave has no sky to wrap). Linear in the sky
+	// light, not the display curve's: the curve would leave the rim on the lit surfaces only (shadeSkyCurve(0.5) = 0.2,
+	// and its square 0.04: nothing).
+	float gate = saturate(float(sky) * 1.2);
+	// (2026-11, Gael: "some faces are whitish and the line between blocks is white") THE RIM MUST BE LIT IN PROPORTION TO THE
+	// SCENE, because it is ADDITIVE radiance and the grade is not. `sky` above is the surface's sky ACCESS, not how bright the
+	// sky is: in the open it is 1 at midnight as much as at noon. So the rim ran at its full strength onto a scene that was
+	// nearly black, and any face seen at a grazing angle - a wall looked along, the tops in a row of blocks - had f = (1-N.V)^8
+	// near 1 and went white; turning away from it and looking at another read as if the glitch moved. The same face at noon
+	// was a pale glint because the scene behind it was bright.
+	//
+	// It is now scaled by the light the surface actually receives (the direct sun/moon term plus the ambient, already in `lit`
+	// before this is added): linear in the light, so the rim keeps its share of the image at any hour instead of its absolute
+	// radiance. A rim is a wrapped specular and reads as a FRACTION of what the surface is lit by; a fixed radiance is only
+	// right at one exposure. Capped so a torch-lit face's rim stays a glint rather than becoming a lamp.
+	float litLuma = shadeLuma(max(sceneLight, 0.0));
+	float lightK = saturate(litLuma * 6.0) * saturate(0.25 + 0.75 * gate);
+	return hue * (edge * near * gate * lightK * strength * 0.30);
+}
+
+// (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
+//
+// p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
+// float3(0.0), and the rim is then skipped by its own guard.
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
-                        constant ShadeLook &L, float look2Near = 1.0) {
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0)) {
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nl = half(dot(float3(n), Ld));
@@ -171,6 +237,14 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	if ((thin || foliage) && L.look2a.x > 0.0 && !SHADE_CAMERA_UNDERWATER(f))
 		lit += float3(sun) * mix(float3(1.0), saturate(float3(albedo) / max(dot(float3(albedo), float3(0.2126, 0.7152, 0.0722)), 0.02)) , L.look2a.z)
 			* (L.look2a.x * look2Near * float(shadow * gate) * (thin ? 1.0 : 0.5));
+	// (fantasy) the iridescent rim. It is ADDITIVE: a rim is a light of its own, not a tint of the surface. It needs the
+	// fragment's own position (p), for the direction to the eye. A caller with no position passes float3(0.0), and the rim
+	// is then skipped (its direction would be degenerate).
+	if (L.fantasyMagic.x > 0.0) {
+		float3 pe = p - shadeEye(f.invViewProj); // from the eye: view bobbing moves it
+		float pe2 = dot(pe, pe);
+		if (pe2 > 1e-4) lit += shadeFantasyRim(n, pe, sky, sqrt(pe2), lit, L);
+	}
 	return lit;
 }
 
@@ -409,7 +483,8 @@ static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f,
 	// (FT2.10) what the cave air scatters instead: neutral grey at a share of the minimum cave light (L.eye.x, BSL's "minimum light
 	// x 0.5" fog colour, Photon's faint dark cave fog), so far walls fade into the cave's darkness, never into a tint
 	float cave = (1.0 - airSun) * L.eye.x * f.ambientBlock.w;
-	return w * (tauR * sR + tauM * sM) + (1.0 - T) * cave;
+	float3 inscatter = w * (tauR * sR + tauM * sM) + (1.0 - T) * cave;
+	return inscatter;
 }
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T) {
 	float3 Ssun;
@@ -421,6 +496,42 @@ static float3 shadeHazeInscatter(float3 p, constant ShadeFrame &f, constant Shad
 static float3 shadeHazeInscatter(float3 p, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T, thread float3 &Ssun) {
 	return shadeHazeInscatterFrom(p, f.cameraBlock.y + f.cameraFract.y, f, L, sunVis, T, Ssun);
 }
+
+// (fantasy style, magic; Fantasy.magic("mistGlow"), ShadeLook.fantasyMagic.y) The glowing mist: the low mist layer carries a
+// faint violet light of its own, so the air of a valley at dawn reads as lit rather than grey.
+//
+// It is a term of its OWN, added once per pixel by the final pass to the air between the camera and the surface
+// (shade_post.metal shadeFinalScene). The first version of this effect ran inside shadeHazeInscatterFrom above, which
+// every lit surface's own haze calls: there it added its light to the haze of every surface in the world and tinted the
+// whole scene blue. Here it can only ever touch the pixel being drawn, and only as light.
+//
+// Bounded in distance, faded out by 80 blocks: an emissive medium's glow grows with the mist along the ray, so left
+// unbounded it would lay a violet sheet over the far field (the same failure the rim had before its distance gate).
+// The near band is also where the player stands, which is the effect wanted: mist around the body, not over the horizon.
+static inline float3 shadeFantasyMistGlow(float3 p, constant ShadeFrame &f, constant ShadeLook &L) {
+	float strength = L.fantasyMagic.y;
+	if (strength <= 0.0) return float3(0.0);
+	float t = length(p);
+	if (t < 1e-3) return float3(0.0);
+	float3 v = p / max(t, 1e-4);
+	float yc = f.cameraBlock.y + f.cameraFract.y;
+	// The mist's optical depth along this ray, in the fog's own closed form (L.fogM: x sigma, y scale height, z base y):
+	// the glow exists only where the mist is, so it gathers in the low ground the layer sits on and vanishes above it.
+	float dM = shadeLayerDepth(yc, v.y, t, L.fogM.z, L.fogM.y);
+	// Saturating in the optical depth: a thin veil glows more per unit than a dense wall right in front of the eye.
+	// x12 lifts the layer's (deliberately low) density into a visible band; the strength knob scales the rest.
+	float mist = 1.0 - exp(-L.fogM.x * dM * 12.0);
+	float near = 1.0 - smoothstep(24.0, 80.0, t);
+	// a violet-white, the fantasy shade: it must read as light IN the air, never as a filter over the image
+	return float3(0.52, 0.66, 1.05) * (strength * mist * near * 0.15);
+}
+
+// (fantasy style, magic; Fantasy.magic("motes")) The blue motes now live in the FOG MARCH (fog.metal fogMoteGlow): they are
+// points of light inside the medium, found by the same march that integrates it, so the fog in front of a mote dims it, the
+// fog around it scatters its light, and the bloom chain picks up the bright ones with the rest of the scene. The version
+// this replaces marched the view ray here, in the final pass, and added the result to the already tone-mapped pixel: it could
+// not be occluded by a bank, did not feed the bloom, and kept a hard-coded copy of the fog's weather map, frequency and
+// coverage. Nothing of it is left here, and the shader is the smaller for it.
 
 // Air fog for lit surfaces (pre-exposure radiance): M1's aerial blend into the sky behind (sky-view LUT), then the local
 // haze and mist, then a chunk-shaped border fog into the sky's horizon (vanilla render distance only: when another mod

@@ -26,6 +26,7 @@ import static mcopt.metal.shade.ShadeOption.toggle;
 
 import java.util.ArrayList;
 import java.util.List;
+import mcopt.metal.shade.fog.FogDefaults;
 
 /**
  * (1.1, Gael: "deja la configuración totalmente abierta, como los otros shaderpacks") Every setting of the shader settings
@@ -77,6 +78,29 @@ public final class ShadeOptions {
 
 	private static String[] h(String es, String en) {
 		return new String[] {es, en};
+	}
+
+	/**
+	 * One of the fog module's knobs, as the settings screen shows it: the positions, the default and the way the value is
+	 * written all come from {@link FogDefaults}, so the menu and the shader read the same numbers.
+	 *
+	 * <p>Before this the page repeated every default as a literal (0.13, 0.72, 22...), which is a second copy of each number:
+	 * the menu could show one value while the shader used another, and nothing would say so. Now there is one copy, and the
+	 * regression check (FogModeCheck) re-derives the menu's positions from it.
+	 *
+	 * @param name the key's short name ("sigma"); the full key is mcopt.shade.fog.<name>
+	 */
+	private static ShadeOption fogSlider(String name, String es, String en, String tipEs, String tipEn) {
+		FogDefaults.Slider s = FogDefaults.slider(name);
+		if (s == null) throw new IllegalArgumentException("no fog slider for " + name);
+		return custom(FogDefaults.PREFIX + name, es, en, tipEs, tipEn, s.posMin(), s.posMax(), s::defaultPos,
+			p -> ShadeOption.fmt(s.valueAt(p)),
+			v -> ShadeOption.roundOr((ShadeOption.parse(v, Float.NaN) - s.offset()) / s.scale()),
+			p -> switch (s.show()) {
+				case PERCENT -> p + "%";
+				case VALUE -> ShadeOption.fmt(s.valueAt(p)) + (ShadeOption.BLOCKS.equals(s.unit()) ? ShadeLang.t(" bloques", " blocks") : s.unit());
+				case Y -> "y " + p;
+			});
 	}
 
 	static {
@@ -201,6 +225,12 @@ public final class ShadeOptions {
 				"Beam intensity before bloom and tone mapping; 1x restores the original brightness.", 1, 8, () -> 1, 1, "x"),
 			pctInt(U + "bloom", "Resplandor", "Bloom", "El brillo que se esparce alrededor del sol, las antorchas y la lava.", "The glow around the sun, torches and lava.",
 				0, 200, 100),
+			pctOf(U + "fogGlow", "Brillo de la niebla", "Fog glow",
+				"El resplandor extra que se acumula donde la neblina tapa la vista: el aire lejano brilla. 0%: la niebla no brilla, "
+					+ "solo el resplandor normal de las luces.",
+				"The extra glow that builds up where the haze or the mist has dimmed the view: the far air itself shines. "
+					+ "0%: the fog doesn't glow, only the usual bloom around lights.",
+				0, 300, () -> 100, 1f),
 			pct(U + "vignette", "Viñeta", "Vignette", "Bordes de la imagen un poco más oscuros.", "Slightly darker image corners.", 0, 400, 100),
 			pctOf("mcopt.shade.sharpen", "Nitidez", "Sharpening", "Afila la imagen después del antialiasing.", "Sharpens the image after anti-aliasing.", 0, 100,
 				() -> 30, 1f),
@@ -311,6 +341,44 @@ public final class ShadeOptions {
 			num("mcopt.shade.clouds.lightSteps", "Pasos de luz", "Light steps", "Muestras de luz. Más = sombras internas más finas.",
 				"Light samples. More = finer inner shading.", 1, 8, tier(3, 3, 4, 5), 1, ""));
 
+		// (the cloudlike fog module: its own page, like the clouds' one)
+		page("Niebla", "Fog", "Tipo de niebla, densidad, altura, forma y calidad de la niebla con volumen.",
+			"Fog type, density, height, shape and the quality of the volumetric fog.",
+			choice(ShadeSettings.FOG, "Niebla", "Fog",
+				"Con volumen: la niebla de verdad, con bancos, jirones y su propia luz. Clásica: la neblina y la neblina del suelo "
+					+ "de siempre, más barata. Sin niebla: ninguna.",
+				"Volumetric: real fog, with banks, wisps and its own light. Classic: the usual haze and ground mist, cheaper. Off: none.",
+				new String[] {"volumetric", "classic", "off"}, new String[] {"Con volumen", "Clásica", "Sin niebla"},
+				new String[] {"Volumetric", "Classic", "Off"}, () -> ShadeSettings.FOG_CLASSIC),
+			// Every knob below is described by FogDefaults: the default, the range and the way it is shown all come from
+			// there, and the module reads the same numbers. A hard-coded default here would be a second copy of a number that
+			// already exists, and the two would eventually disagree - the menu would show one number and the shader would use
+			// another, with nothing to say so.
+			fogSlider("sigma", "Densidad", "Density", "Qué tan espesa es la niebla: más densa tapa más lejos.",
+				"How thick the fog is: denser hides more of the distance."),
+			fogSlider("coverage", "Cobertura", "Coverage", "Cuánta parte del paisaje tiene niebla encima: más = una manta continua, "
+				+ "menos = bancos separados.",
+				"How much of the landscape holds fog: more = one continuous sheet, less = separate banks."),
+			fogSlider("type", "Forma", "Shape", "Plana como una manta o alta como torres. Las torres salen de los bancos.",
+				"Flat like a sheet or tall like towers. The towers rise out of the banks."),
+			fogSlider("base", "Altura", "Height", "A qué altura empieza la capa de niebla.",
+				"Where the fog layer starts."),
+			fogSlider("lid", "Grosor", "Thickness", "Qué tan alta es la capa de niebla.",
+				"How tall the fog layer is."),
+			fogSlider("burnOff", "La niebla se disipa", "Fog burns off",
+				"La niebla de la mañana se va sola con el sol: primero pierde tamaño y se rompe en jirones, después se adelgaza y "
+					+ "desaparece, y vuelve al atardecer. 100%: se va del todo hacia media mañana. 0%: se queda todo el día.",
+				"The morning fog goes away by itself as the sun climbs: first it loses size and breaks into wisps, then it thins "
+					+ "out and is gone, and it comes back at dusk. 100%: gone by mid-morning. 0%: it stays all day."),
+			fogSlider("hazeResidual", "Neblina de siempre", "Classic haze",
+				"Cuánta neblina normal se mezcla con la niebla con volumen. 0%: solo la niebla con volumen.",
+				"How much of the usual haze mixes with the volumetric fog. 0%: only the volumetric fog."),
+			h("Calidad", "Quality"),
+			fogSlider("scale", "Resolución", "Resolution", "Resolución de la niebla. Más alta = más nítida y más lenta.",
+				"Fog resolution. Higher = sharper and slower."),
+			fogSlider("steps", "Pasos", "Steps", "Muestras por rayo. Más = menos ruido y más lento.",
+				"Samples per ray. More = less noise and slower."));
+
 		page("Cielo de noche", "Night sky", "Estrellas, Vía Láctea, luna, sol y auroras.", "Stars, Milky Way, moon, sun and auroras.",
 			choice("mcopt.shade.aurora", "Auroras", "Auroras", "Cada cuánto salen auroras en las noches despejadas (más en biomas fríos).",
 				"How often auroras show on clear nights (more in cold biomes).", new String[] {"off", "rare", "auto", "always"},
@@ -390,6 +458,24 @@ public final class ShadeOptions {
 				"La distancia (en bloques) a la que el pincel se reduce del todo; más lejos no se pinta.",
 				"The distance (in blocks) where the brush has shrunk to its smallest; farther terrain is not painted.",
 				16, 512, () -> 96, 1, ShadeOption.BLOCKS),
+			h("Cielo pintado", "Painted sky"),
+			pctOf(Fantasy.KEY + ".paintedSky", "Cielo pintado", "Painted sky",
+				"Pinta el cielo con pinceladas que barren la bóveda, como un cuadro. El cielo no lo puede pintar el pincel del "
+					+ "mundo (es liso, y el pincel no tiene nada a qué agarrarse), así que este usa su propio trazo. "
+					+ "0% = apagado.",
+				"Paints the sky with strokes sweeping across the dome, like a painting. The world's brush cannot paint the sky "
+					+ "(it is smooth, and the brush has nothing to follow), so this uses its own stroke. 0%: off.",
+				0, 100, () -> 0, 1f),
+			num(Fantasy.KEY + ".paintedSkyStrokes", "Pinceladas", "Strokes",
+				"Cuántas pinceladas hay entre el horizonte y el cenit. Menos = más anchas.",
+				"How many strokes lie between the horizon and the zenith. Fewer = broader.",
+				2, 40, () -> 9, 1, ""),
+			pctOf(Fantasy.KEY + ".paintedSkyWander", "Desvío del trazo", "Stroke wander",
+				"Cuánto se desvían los bordes de las pinceladas al rodear la bóveda. 0% = líneas exactas (parece un mapa); "
+					+ "100% = muy sueltas, como pintadas a mano.",
+				"How much the strokes' edges drift as they curve around the dome. 0%: exact lines (it reads as a map); "
+					+ "100%: very loose, like paint laid by hand.",
+				0, 100, () -> 50, 1f),
 			h("Luz de fantasía", "Fantasy light"),
 			pctOf(Fantasy.KEY + ".softness", "Suavidad de la luz", "Light softness",
 				"Qué tan suave es la línea entre el sol y la sombra. 100%: un degradado suave; 0%: el corte de siempre. Solo con el estilo Fantasía.",
@@ -407,6 +493,14 @@ public final class ShadeOptions {
 				"Cuánto baja y sube la neblina del suelo: 100% la junta en ríos, valles y bosques. 0%: como siempre. Solo con el estilo Fantasía.",
 				"How far the ground mist drops and rises: 100% gathers it in rivers, valleys and forests. 0%: as before. Only with the Fantasy style.",
 				0, 100, () -> 100, 1f),
+			pctOf(Fantasy.KEY + ".pastelSky", "Cielo pastel", "Pastel sky",
+				"Le quita color al cielo hacia un pastel pálido y alto: el azul profundo se vuelve lila claro y el atardecer "
+					+ "rosado sigue siendo rosado, pero suave. Casi no cambia el brillo; lo que cambia es el color. Se refleja "
+					+ "también en el agua y en la niebla. 0%: el cielo de siempre. Solo con el estilo Fantasía.",
+				"Pulls the colour out of the sky toward a pale, high pastel: a deep blue becomes a light lilac, and a sunset still "
+					+ "reads pink, only softer. It barely moves the brightness; what moves is the colour. The water's reflections "
+					+ "and the fog follow it. 0%: the usual sky. Only with the Fantasy style.",
+				0, 100, () -> 0, 1f),
 			h("Color", "Colour"),
 			pctOf(Fantasy.KEY + ".sunColor", "Oro del sol", "Golden sunlight",
 				"Cuánto más cálida y fuerte es la luz directa del sol de día. 0%: la luz de siempre. Solo con el estilo Fantasía.",
@@ -430,7 +524,32 @@ public final class ShadeOptions {
 					+ "0%: viñeteado normal. Solo con el estilo Fantasía.",
 				"The vignette spares what glows: a torch or a lantern at the edge of the view keeps its glow. "
 					+ "0%: the usual vignette. Only with the Fantasy style.",
-				0, 100, () -> 70, 1f));
+				0, 100, () -> 70, 1f),
+			h("Magia", "Magic"),
+			pctOf(Fantasy.KEY + ".iridescence", "Borde iridiscente", "Iridescent rim",
+				"Una orla de arcoíris en el borde de las siluetas, del cian al violeta: la piedra y las hojas se ven como cristal. "
+					+ "0%: apagado. Solo con el estilo Fantasía.",
+				"A rainbow edge around every silhouette, from cyan to violet: stone and leaves read as crystal. "
+					+ "0%: off. Only with the Fantasy style.",
+				0, 100, () -> 50, 1f),
+			pctOf(Fantasy.KEY + ".bloomDispersion", "Halo mágico", "Magic halo",
+				"El resplandor de las luces se abre en un arcoíris y deja rayas de estrella. 0%: el halo de siempre. Solo con el estilo Fantasía.",
+				"The glow of the lights opens into a rainbow and leaves starburst streaks. 0%: the usual halo. Only with the Fantasy style.",
+				0, 100, () -> 50, 1f),
+			pctOf(Fantasy.KEY + ".mistGlow", "Neblina luminosa", "Glowing mist",
+				"El aire de la neblina brilla con luz propia, violeta, en vez de gris. Cuanto más brilla la niebla entera, más se "
+					+ "lava el aire y más se ve. Las motas azules no necesitan esto: son luces dentro de la niebla. "
+					+ "0%: apagado (el perfil Fantasía lo trae así). Solo con el estilo Fantasía.",
+				"The mist's air glows with a violet light of its own instead of reading grey. The higher it is the more the whole "
+					+ "medium is washed with light. The blue motes don't need it: they are lights inside the fog. "
+					+ "0%: off (the Fantasy profile ships it that way). Only with the Fantasy style.",
+				0, 100, () -> 0, 1f),
+			pctOf(Fantasy.KEY + ".motes", "Motas azules", "Blue motes",
+				"Pequeños puntos de luz azul dentro de la niebla. Cada mota alumbra la niebla que la rodea, la niebla de delante "
+					+ "la atenúa y el resplandor la recoge. 0%: apagado. Solo con el estilo Fantasía.",
+				"Small blue points of light inside the fog. Each mote lights the fog around it, the fog in front of it dims it, "
+					+ "and the bloom picks the bright ones up. 0%: off. Only with the Fantasy style.",
+				0, 100, () -> 0, 1f));
 		page("Clima", "Weather", "Suelo mojado, charcos, nieve, lluvia y relámpagos.", "Wet ground, puddles, snow, rain and lightning.",
 			pct(U + "wetness", "Suelo mojado", "Wet ground", "Qué tan mojado se ve todo con la lluvia.", "How wet things look in the rain.", 0, 200, 100),
 			pct(U + "puddles", "Charcos", "Puddles", "Cuántos charcos se forman.", "How many puddles form.", 0, 200, 100),

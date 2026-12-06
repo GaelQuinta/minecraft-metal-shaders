@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1200 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1216 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -87,13 +87,13 @@ struct ShadeLook {
 	float4 look2b;        // 1120 rgb the sky's gain (sky_lut.metal: the sky, its reflections and the fog into it), w (candidate 8) the soft shadows' smallest penumbra radius in blocks (mcopt.shade.shadowMinBlur; shade_m2.metal shadeShadow2)
 	// (fantasy style, Fantasy.java; 0 = the other styles' exact numbers) x the soft terminator's softness 0..1 (shade_m2.metal
 	// shadeSunShape: 0 = max(N.L, 0)), y the violet fill the shaded side keeps (shadeLit2), z the block light's extra reach (its
-	// F(b) curve mixed toward a broad falloff), w the split-tone grade's strength 0..1 (shade_post.metal shadeSplitTone: warm
-	// highlights, cool shadows, in display space inside shadeFinalEncode; 0 = off)
+	// F(b) curve mixed toward a broad falloff), w 0
 	float4 fantasy;        // 1136
-	// (fantasy style, post) the display-space effects. x the split-tone grade's strength 0..1 (shadeSplitTone: warm highlights,
-	// cool shadows, luma-preserving; 0 = off), y the shadow toe's multiplier on grade2.w (the black floor phi: the darkest
-	// display value, lifted so blacks sit at a paint-like grey instead of black), z the bloom-vignette coupling 0..1 (the
-	// vignette is spared where bloom is bright, so a glowing border keeps its glow), w 0
+	// (fantasy style, post) the display-space effects. x the scene grade's strength 0..1 (shadeSceneSplit: teal shadows, magenta
+	// midtones, gold highlights, on the exposed radiance before the tone curve), y the shadow toe's multiplier on grade2.w (the
+	// black floor phi: the darkest display value, lifted so blacks sit at a paint-like grey instead of black), z the bloom-vignette
+	// coupling 0..1 (the vignette is spared where bloom is bright, so a glowing border keeps its glow), w the pastel sky 0..1
+	// (the sky LUT's chroma pulled out toward a bright pale tint: a storybook's high, soft skies instead of a deep blue)
 	float4 fantasyPost;    // 1152
 	// (pack moon) Minecraft's own sun and moon textures (a resource pack's) while the player keeps them (celestial.vs.metal,
 	// celestial.fs.metal): x > 0 = the moon's texture instead of the sky's disc, at this brightness (mcopt.shade.moon=false,
@@ -106,6 +106,13 @@ struct ShadeLook {
 	// formed under, not the frame's), w the clouds' base over the eye in shower distances (the eye reaches no drop under clouds
 	// nearer than the shower; 0 = no bow). The sky adds it over its clouds (sky.fs.metal, shadeRainbow in shade_m2.metal)
 	float4 user6;          // 1184
+	// (fantasy style, magic) the magical effects' strengths. x the iridescent rim (the cyan->violet Fresnel edge on terrain,
+	// foliage and water: shadeLit2 / shadeWater), y the glowing mist (the low mist layer's own violet light: shadeFantasyMistGlow),
+	// z the drifting motes (small blue points of light in the mist: the fog march's fogMoteGlow reads them through
+	// FogParams.view.y, so this lane is packed into the fog's own parameters, not read by the final pass), w the bloom chain's
+	// chromatic dispersion (the hue shift per octave and the outer mip's split: shade_post.metal's bloom passes). 0 = off (and
+	// y/z are 0 unless the player or the profile turns them on), and the other styles keep their exact numbers.
+	float4 fantasyMagic;   // 1200
 };
 
 // ShadeLook.tier.y feature bits
@@ -149,6 +156,11 @@ struct ShadeResources {
 	texture2d<half> cloudScreen; // 14 M3 clouds: RGBA16F the same for this frame's view (no TAA jitter), reconstructed history
 	texture2d<half> waterSwell;  // 15 (2.0.1 opt) RGBA16F 256^2 mipmapped baked sea swell (xy unit slope, z height, w |slope|^2 for Toksvig variance)
 };
+
+// (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
+// the fog's parameters (ShadeFogHead, fragment buffer 25) and the clouds' weather map (ShadeResources slot 16) to place them.
+// It no longer does: the march has the whole FogParams and the texture, so there is no second copy of the fog's numbers to
+// keep in step, and both slots are unused now.
 
 // (FT2.9, mcopt.shade.caveAir) the share of the sky's light that reaches the air around the camera: from the sky light at the eye
 // smoothed over ~1.5 s (ShadeLook.clock2.y; Photon's eye_skylight). Inside a cave the air is not lit by the sky: the haze's sky
@@ -206,35 +218,49 @@ static inline float3 shadeDisplay(float3 x, constant ShadeLook &L) {
 	return max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
 }
 
-// ---- (fantasy style) split-tone grade ------------------------------------------------------------------------------------
-// A luminance-gated duotone: shadows toward a cool violet-blue, highlights toward a warm gold, mid-grey untouched. This is the
-// one grade that reads as "painted illustration" rather than "photograph with soft light": it is what a painter does by mixing
-// ultramarine into the darks and ochre into the lights instead of using black and white. Luma-preserving (the tint is scaled
-// back to the pixel's own luminance) so it shifts colour without changing exposure or crushing detail.
+// ---- (fantasy style) the scene grade: teal shadows, magenta midtones, gold highlights -------------------------------
+// The three-way split a painter works with: one colour for the darks, one for the mids, one for the lights. Teal in the
+// shadows, magenta through the midtones, gold in the highlights: the classic fairy-tale palette, and the one that makes
+// a sunlit field read as an illustration rather than a photograph.
 //
-// Applied in DISPLAY space, inside shadeFinalEncode, and NOT in shadeDisplay: shadeDisplay must stay exactly invertible
-// (shadeLdrToHdr is its inverse, and the Distant Horizons bridge round-trips every display-referred pixel through the pair at
-// 1.5 LSB). A non-invertible grade there would make the bridge's decode disagree with its encode and bleed colour into DH's
-// terrain. The final pass is the one place a look may be lossy.
+// It is applied to the EXPOSED scene radiance, before the tone curve (shadeFinalScene, before shadeDisplay): the tone curve
+// then shapes what it graded, so the gold of the highlights rolls off into the shoulder instead of clipping at white.
+//
+// It is a per-channel GAIN, so it shifts hue without changing the exposure, and it keeps the pixel's luminance: only the
+// hue may move.
+//
+// The bands are on the exposed luminance, so they follow the display: a mid-grey stays in the midtone band whatever the
+// hour's exposure is. The luma is inlined (not shadeLuma): shade_look.metal is prepended BEFORE shade_common.metal, so
+// shadeLuma is not declared yet here.
+//
+// It is applied in the FINAL pass, on the exposed radiance, and NOT inside shadeDisplay: shadeDisplay must stay exactly
+// invertible (shadeLdrToHdr is its inverse, and the Distant Horizons bridge round-trips every display-referred pixel
+// through the pair at 1.5 LSB). A non-invertible grade there would make the bridge's decode disagree with its encode and
+// bleed colour into DH's terrain. The final pass is the one place a look may be lossy.
 // strength 0 = off (the other styles: 0, and the branch costs one compare).
-static inline float3 shadeSplitTone(float3 y, float strength) {
-	if (strength <= 0.0) return y;
-	// Rec.709 luma inline, not shadeLuma: shade_look.metal is prepended BEFORE shade_common.metal (ShadeMsl.prelude), so
-	// shadeLuma is not declared yet here, and this file also compiles on its own for the game's unshaded pipelines.
-	float l = dot(y, float3(0.2126, 0.7152, 0.0722));
-	// shadows cool, highlights warm; smoothstep so the crossover through mid-grey is gradual (no colour band at 0.5)
-	float sh = 1.0 - smoothstep(0.0, 0.55, l);  // 1 in the darkest tones, 0 by mid-grey
-	float hi = smoothstep(0.45, 1.0, l);        // 0 at mid-grey, 1 in the brightest
-	// The tint is a GAIN on the pixel's own value, not an amount added to it. An additive tint is absolute, so at low
-	// display values (a dark cave, a shadowed tree) it swamps the pixel's own colour while at bright values it is invisible:
-	// the same shadow would grade violet underground and barely at noon, and a channel could be pushed below zero. A gain
-	// keeps the shift proportional to the value, so a tone reads the same at any exposure, and it cannot go negative.
-	float3 gain = 1.0 + float3(-0.18, 0.02, 0.45) * sh + float3(0.22, 0.06, -0.16) * hi;
-	float3 tinted = y * max(gain, 0.0);
-	// keep the pixel's luminance: only the hue may move, so the tone curve's detail survives (a tint would otherwise
-	// brighten or darken it, and the effect would read as a contrast change instead of a colour one)
-	float3 scaled = tinted * (l / max(dot(tinted, float3(0.2126, 0.7152, 0.0722)), 1e-4));
-	return mix(y, max(scaled, 0.0), saturate(strength));
+static inline float3 shadeSceneSplit(float3 c, float strength) {
+	if (strength <= 0.0) return c;
+	float3 v = max(c, 0.0);
+	float l = dot(v, float3(0.2126, 0.7152, 0.0722));
+	// Three bands, smooth at their edges so no tone shows a seam. The bands are on the EXPOSED luminance, whose scale the
+	// tone curve fixes (ShadeLook.MID_IN 0.18 = mid-grey in, WHITE 12 = the white point): so the darks end below the
+	// mid-grey and the lights begin where the curve's shoulder is (a sunlit wall reads as a highlight, a shaded one as a
+	// midtone). A fixed 0..1 scale would put everything in the midtone band.
+	float sh = 1.0 - smoothstep(0.02, 0.09, l);  // 1 in the deepest shadows only, 0 by a dark grey
+	float hi = smoothstep(2.50, 9.00, l);        // 0 well below the shoulder, 1 only in the brightest
+	float mid = saturate(1.0 - sh - hi);
+	// The gains are deliberately small: this grade runs over the WHOLE frame, so anything stronger tinted the entire
+	// image (dim night surfaces went teal, a bright white particle went gold) instead of shaping a painted palette. The
+	// gold band also starts well above mid-grey, so only real highlights take it and a white object in moonlight stays white.
+	float3 gain = float3(1.0)
+		+ float3(-0.07, 0.02, 0.05) * sh    // teal: the darks lose a little red and gain a little blue-green
+		+ float3(0.03, -0.02, 0.02) * mid   // magenta: the mids gain a touch of red and blue
+		+ float3(0.05, 0.01, -0.06) * hi;   // gold: the lights gain a little red, lose a little blue
+	float3 tinted = v * mix(float3(1.0), gain, saturate(strength));
+	// keep the luminance: only the hue may move (a tint would read as a contrast change)
+	float l0 = max(dot(v, float3(0.2126, 0.7152, 0.0722)), 1e-5);
+	float l1 = max(dot(tinted, float3(0.2126, 0.7152, 0.0722)), 1e-5);
+	return max(tinted * (l0 / l1), 0.0);
 }
 
 static inline float3 shadeSrgbToLinearExact(float3 c) {

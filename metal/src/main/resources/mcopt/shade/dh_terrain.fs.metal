@@ -157,7 +157,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half outAlpha = in.color.a;
 	if (!overworld) {
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
-		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl);
+		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, 1.0, p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
 	} else {
 		// no terrain shadow map out here: direct light where the sky is open (shadeLit2 gates it by sky light), dimmed by
@@ -188,7 +188,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			albedo = half3(mix(float3(albedo), min(u * k, float3(1.0)), sl.vl.w));
 		}
 #endif
-		radiance = shadeLit2(albedo, n, sky, block, shadow, false, false, sf, sl);
+		radiance = shadeLit2(albedo, n, sky, block, shadow, false, false, sf, sl, 1.0, p);
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
 			half gk = shadeSkyCurve(sky);

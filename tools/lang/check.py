@@ -15,7 +15,7 @@ JAVA = ROOT / 'metal/src/main/java'
 LANG = ROOT / 'metal/src/main/resources/mcopt/shade/lang'
 
 # call -> the 0-based argument positions holding English texts (a String[] literal: each of its items)
-BUILDERS = {'pct': (2, 4), 'pctOf': (2, 4), 'pctInt': (2, 4), 'num': (2, 4), 'custom': (2, 4), 'toggle': (2, 4), 'choice': (2, 4, 7)}
+BUILDERS = {'pct': (2, 4), 'pctOf': (2, 4), 'pctInt': (2, 4), 'num': (2, 4), 'custom': (2, 4), 'fogSlider': (2, 4), 'toggle': (2, 4), 'choice': (2, 4, 7)}
 PAIRS = {'t': (1,), 'h': (1,), 'header': (1,), 'page': (1, 3)}
 CALL = re.compile(r'(?<![\w$])(?:mcopt\.metal\.shade\.)?(?:ShadeLang\.)?(\w+)\s*\(')
 STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')

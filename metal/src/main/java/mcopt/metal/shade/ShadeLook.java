@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (user6 at 1184 = 1200 bytes). */
-	public static final int SIZE = 1200;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyMagic at 1200 = 1216 bytes). */
+	public static final int SIZE = 1216;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -54,7 +54,11 @@ public final class ShadeLook {
 		USER5 = 1168,
 		// (rainbow) x how much of the rainbow shows (weather.Rainbow; 0 = none), yz the sun it stands opposite of along the sun's
 		// path, w the clouds' base over the eye in shower distances (shade_look.metal user6)
-		USER6 = 1184;
+		USER6 = 1184,
+		// (fantasy style, magic) x the iridescent rim's strength (the cyan->violet Fresnel edge on terrain, foliage and
+		// water), y the glowing mist (the low mist layer's own violet light), z the drifting motes (blue points of light in
+		// that mist), w the bloom chain's chromatic dispersion (the hue shift per octave, and the outer mip's split)
+		FANTASY_MAGIC = 1200;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -155,6 +159,16 @@ public final class ShadeLook {
 	public final float[] ambientTint = new float[3], wbGain = new float[3];
 	public float toneB, toneBeta, inset, exposureRef;
 	public float starBrightness, moonPhaseAngle, borderRadius;
+	/**
+	 * (cloudlike fog, the morning burn-off) How much of a dawn fog is still standing, 0..1: 1 from before dawn through roughly an
+	 * hour after sunrise, down to 0 by the time the sun reaches {@link #FOG_BURN_TOP} degrees, and 1 again from dusk onward. It
+	 * is a SHAPE, not a strength: the fog module turns it into the medium thinning, the banks shrinking and their edges fraying
+	 * (ShadeFog), and the player's own knobs scale the whole thing. Only fog is meant to burn off - the ground mist's own keyframe
+	 * is left alone, since a mist that vanishes at 9 am would be missed in a valley that wants it all day.
+	 */
+	public float fogBurn = 1f;
+	/** The sun elevation (degrees) by which a dawn fog has fully burned off. */
+	public static final float FOG_BURN_TOP = 22f;
 	private float eyeSky = 1f;
 	/** (1.2.9, issue #66) How far the hour's and the weather's grade applies: 1 under the sky, 0 where no sky light reaches the eye. */
 	public float outdoor = 1f;
@@ -266,6 +280,17 @@ public final class ShadeLook {
 			float photon = (this.rising > 0f ? 7f : 5f) * me + (sunY > 0f ? 0.1f * (1f - me) : 0f) + 2f * blue;
 			this.mistSigma = Math.max(this.mistSigma, gm * photon / MIST_SCALE);
 		}
+		// (cloudlike fog) The morning burn-off, fogBurn: a dawn fog is still whole through the blue hour and the first hour of sun,
+		// thins as the ground warms, and has gone by the time the sun is FOG_BURN_TOP degrees up; on the way down it comes back
+		// from that same elevation, so an evening fog forms rather than snapping in at sunset. Only the RISING side burns:
+		// descending, the sun is losing its heat and a fog that has formed stays. Rain holds it (the ground does not warm), and
+		// the fog module reads this as the medium thinning, the banks shrinking and their edges fraying - the order a real bank
+		// goes, its wisps separating long before it is gone. mcopt.shade.fog.burnOff (live, 0..1) is how far the player wants it:
+		// 0 = a fog that never burns off, 1 = the full morning.
+		float burnTop = FOG_BURN_TOP;
+		float burnUp = this.rising > 0f ? 1f - smooth(6f, burnTop, this.elevation) : 1f;
+		float burnK = mcopt.metal.shade.fog.FogDefaults.live("burnOff") * (1f - 0.6f * rain);
+		this.fogBurn = 1f - (1f - burnUp) * burnK;
 		// golden-hour sky gain (mornings a little less warm), none in rain
 		float[] sg = SKY_GOLD[SKY_GOLD.length - 1];
 		if (this.elevation <= SKY_GOLD[0][0]) sg = SKY_GOLD[0];
@@ -451,15 +476,43 @@ public final class ShadeLook {
 		put4(b, OUTPUT, 1f, 1f, 1f, inverseMax);
 		// w (FT2.11): moving water's look (mcopt.shade.water.falls, live, 0..2; 0 = FT2.10): ripples sliding down falling water's sides and
 		// streaky, rougher currents (water.metal shadeWaterFallNormal / shadeWaterAlong); the bloom never used w (lens dirt, reserved)
-		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain),
+		// x: the bloom's base mix. z: the fog glow (the extra bloom where the haze or the mist has dimmed the pixel), scaled by
+		// the player's mcopt.shade.user.fogGlow (1 = as released): the "the distance glows" look. At 0 the bloom stays a glow
+		// around bright things and no longer thickens the air, which is what a look whose light comes from the fog's own motes
+		// wants (the motes are picked up by the base mix, as any other light of the scene).
+		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain) * Live.f(U + "fogGlow", 1f, 0f, 3f),
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.falls", 1f), 0f), 2f));
 		float haze = (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
-		put4(b, FOG_R, HAZE_SIGMA[0] * haze, HAZE_SIGMA[1] * haze, HAZE_SIGMA[2] * haze, HAZE_H);
+		// (cloudlike fog, mcopt.metal.shade.fog) While the marcher is the fog, the analytic haze stands down: the scene is already
+		// fogged by the march's own extinction, and letting both run would put two extinctions on the far field (the "milky
+		// veil" the look was tuned away from, doubled). hazeScale is 1 with the module off or not the fog this frame, so nothing
+		// changes for it.
+		//
+		// The weight does NOT follow the march's density any more. It used to, so that a low sigma would not snap the analytic
+		// haze off while the march added almost nothing; but that made a thin bank - or a fog burnt off at 9 am - hand the
+		// distance back to a haze nobody had been seeing, so the fog vanished and a veil appeared in its place. Now the module
+		// either owns the distance or it does not (ShadeFog.weight: 0 when it is not the fog, 1 inside its band, fading out over
+		// 24 blocks above the band and 16 below it, where one slab of air can no longer fog the whole view).
+		// NOTE this scales what the FINAL PASS fogs with only: hazeSigmaLuma() deliberately stays unscaled, because the
+		// volumetric light's shafts must keep carving a medium of the old density even while the analytic fog stands down
+		// (zeroing it there would silently switch the god rays off).
+		float fogWeight = Math.clamp(mcopt.metal.shade.fog.ShadeFog.weight(), 0f, 1f);
+		float hazeScale = 1f - fogWeight * (1f - Math.clamp(mcopt.metal.shade.fog.FogDefaults.live("hazeResidual"), 0f, 1f));
+		// (the fog's mode) OFF means no fog of any kind, so the analytic haze goes to zero here too. Classic leaves it alone
+		// (weight() is 0 in that mode, so hazeScale is 1: the haze IS the classic fog). The mode is read here, live: this pack
+		// runs BEFORE ShadeFog.frame() in the frame, so a cached mode would be a frame behind the player's switch.
+		int fogMode = mcopt.metal.shade.ShadeSettings.fog();
+		boolean fogOff = fogMode == ShadeSettings.FOG_OFF;
+		if (fogOff) hazeScale = 0f;
+		put4(b, FOG_R, HAZE_SIGMA[0] * haze * hazeScale, HAZE_SIGMA[1] * haze * hazeScale, HAZE_SIGMA[2] * haze * hazeScale, HAZE_H);
 		// (FT2.7, audit idx 49) the mist's albedo goes to 0.6 with the rain as its other terms do, linearly: a step at rain 0.5 cut its
 		// in-scatter (aM / (1 - aM / 2)) by half in one frame, the fog popped darker as the rain came in
 		// (fantasy style) the mist layer sits lower and reaches higher, so valleys, rivers and forest floors gather it and the hills
 		// above stay clear (fantasyMistBase / fantasyMistHeight; 0 / 1 in the other styles)
-		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE, MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
+		// The ground mist is its OWN layer and is NOT scaled by hazeScale: it is the low mist in the valleys, not the haze's
+		// distance, and it stays in the volumetric mode (where the haze stands down) exactly as it did before this module. Only
+		// the fog's OFF mode takes it away, since that means no fog at all.
+		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE * (fogOff ? 0f : 1f), MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
 			SEA + MIST_BASE + this.fantasyMistBase, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * f.rain);
 		// w: the haze's evening glow, its strength times its bell around the sun's elevation (-1 degree, 2.5 wide): the same for
 		// every pixel, so made here once instead of in shadeHazeInscatter per pixel (2026-10-08 optimisation)
@@ -564,9 +617,19 @@ public final class ShadeLook {
 		put4(b, FANTASY, Fantasy.k("softness") * Fantasy.v("terminator", 0.85f, 0f, 1f),
 			Fantasy.k("shadowTint") * Fantasy.v("shadeFill", 0.55f, 0f, 1f), Fantasy.k("blockLight") * Fantasy.v("torchReach", 0.5f, 0f, 1f), 0f);
 		// (fantasy style, post; ShadePainterly and the final pass) x the split-tone grade's strength (0 with another style: their
-		// exact numbers), y the shadow toe's lift (the black floor's multiplier: 1 = as released), z the bloom-vignette coupling
+		// exact numbers), y the shadow toe's lift (the black floor's multiplier: 1 = as released), z the bloom-vignette coupling,
+		// w the pastel sky (sky_lut.metal: the chroma pulled out of the sky toward a pale violet-white at the same luminance)
 		put4(b, FANTASY_POST, Fantasy.style() ? Fantasy.pct("splitTone", 0.45f, 0f, 1f) : 0f,
-			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f, 0f);
+			Fantasy.style() ? Fantasy.pct("shadowLift", 1.6f, 0f, 4f) : 1f, Fantasy.style() ? Fantasy.pct("bloomVignette", 0.7f, 0f, 1f) : 0f,
+			Fantasy.style() ? Fantasy.pct("pastelSky", 0f, 0f, 1f) : 0f);
+		// (fantasy style, magic) x the iridescent rim, y the glowing mist, z the drifting motes, w the bloom chain's
+		// chromatic dispersion. All 0 with another style: their exact numbers.
+		// The rim's and the motes' hues (cyan->violet, blue) are the style's identity and live in the shader; only their
+		// strengths are the player's, so each knob is one number and the shader has one branch.
+		// The mist glow and the motes are 0 by default: they are opt-in effects (the look's value is 0, the profile sets
+		// them), and at 0 the final pass skips them with one compare and draws exactly what it drew before they existed.
+		put4(b, FANTASY_MAGIC, Fantasy.magic("iridescence", 0.5f), Fantasy.magic("mistGlow", 0f),
+			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
