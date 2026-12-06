@@ -48,11 +48,14 @@ final class OwnFrapi implements OwnApi.Mesher {
 		f.translucent = translucent;
 		f.translucentSink = null;
 		f.leafCullMask = 0;
+		f.cutoutPlant = false;
 		return f;
 	}
 
+	private boolean cutoutPlant;
+
 	@Override
-	public void block(float x, float y, float z, BlockAndTintGetter level, BlockPos pos, BlockState state, BlockStateModel model, long seed) {
+	public void block(float x, float y, float z, BlockAndTintGetter level, BlockPos pos, BlockState state, BlockStateModel model, long seed, boolean cutoutPlant) {
 		int mask = 0;
 		if (OwnBlockRenderer.CULL_LEAVES && state.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock) {
 			int px = pos.getX(), py = pos.getY(), pz = pos.getZ();
@@ -75,8 +78,13 @@ final class OwnFrapi implements OwnApi.Mesher {
 			}
 		}
 		this.leafCullMask = mask;
-		this.blocks.tesselateBlock(this.emitter, x, y, z, level, pos, state, model, seed);
-		this.leafCullMask = 0;
+		this.cutoutPlant = cutoutPlant;
+		try {
+			this.blocks.tesselateBlock(this.emitter, x, y, z, level, pos, state, model, seed);
+		} finally {
+			this.leafCullMask = 0;
+			this.cutoutPlant = false;
+		}
 	}
 
 	private void emitted(MutableQuadView quad) {
@@ -100,7 +108,8 @@ final class OwnFrapi implements OwnApi.Mesher {
 				abgr[v] = c & 0xFF00FF00 | (c & 0xFF0000) >> 16 | (c & 0xFF) << 16;
 				light[v] = quad.lightmap(v);
 			}
-			this.quads.layers[layer == ChunkSectionLayer.SOLID ? 0 : 1].quad(p, abgr, uv, light);
+			// mcopt-shade (issue #76): route a rooted plant's solid quads to cutout under FRAPI too, matching OwnMesher's non-FRAPI path
+			this.quads.layers[layer == ChunkSectionLayer.SOLID && !this.cutoutPlant ? 0 : 1].quad(p, abgr, uv, light);
 			return;
 		}
 		VertexConsumer sink = this.translucentSink;

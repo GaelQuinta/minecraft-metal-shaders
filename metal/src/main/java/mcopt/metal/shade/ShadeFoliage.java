@@ -92,10 +92,17 @@ public final class ShadeFoliage {
 	/** The block atlas was uploaded (render thread): its foliage sprites' map, built here and uploaded at the next frame. */
 	static void atlasUploaded(int atlasW, int atlasH, List<Sprite> sprites) {
 		if (!Shade.ENABLED || atlasW <= 0 || atlasH <= 0) return;
-		int min = Integer.MAX_VALUE;
-		for (Sprite s : sprites) min = Math.min(min, Math.min(s.w, s.h));
-		// a texel per `cell` atlas pixels: the smallest sprite's size (at least 8), doubled until the map is at most 1024 wide and high
-		int cell = Integer.highestOneBit(Math.max(8, min == Integer.MAX_VALUE ? 16 : min));
+		int min = Integer.MAX_VALUE, align = 0;
+		for (Sprite s : sprites) {
+			min = Math.min(min, Math.min(s.w, s.h));
+			align |= s.x | s.y | s.w | s.h;
+		}
+		// a texel per `cell` atlas pixels: aligned to padded sprite boundaries (down to 4), capped so the map is at most 1024 wide and high
+		int cell = Integer.highestOneBit(Math.max(4, min == Integer.MAX_VALUE ? 16 : min));
+		if (align != 0) {
+			int step = Math.max(4, Integer.lowestOneBit(align));
+			cell = Math.min(cell, step);
+		}
 		while (atlasW / cell > 1024 || atlasH / cell > 1024) cell *= 2;
 		int w = Math.max(1, (atlasW + cell - 1) / cell), h = Math.max(1, (atlasH + cell - 1) / cell);
 		byte[] map = new byte[w * h];
@@ -172,7 +179,7 @@ public final class ShadeFoliage {
 				int k = classOfBlock(id, state);
 				if (k == 0) break; // (the class is the block's, but for a double plant's halves: both are > 0)
 				var model = models.get(state);
-				for (long seed = 0; seed < 24; seed++) {
+				for (long seed = 0; seed < 64; seed++) {
 					random.setSeed(seed * 0x9E3779B97F4A7C15L + 1);
 					parts.clear();
 					model.collectParts(random, parts);

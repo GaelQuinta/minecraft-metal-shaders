@@ -1838,12 +1838,18 @@ static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arena
 	// lower by their position (vanilla's XYZ offset), so their feet sit at 0.8..1 of the block below, and from 0.8 to 0.9 this test
 	// took them for raised plants: about half of them stood still and ignored passers-by. Only a tall quad counts as raised now,
 	// and only up to 0.78.
-	float yq = min(p.y, float(o.pos.y)), base = fract(yq);
-	bool tall = abs(dy) >= 0.7;
-	if (tall && base > 0.06 && base < 0.78) return float3(0);
-	// (1 at a tall quad's top corners, 0 at its bottom ones. 1.2.8: a model made of smaller pieces, a resource pack's 3D flower or a
-	// sunflower's head, by each corner's height over its block's floor, so its pieces move together instead of each shearing alone)
-	float h = tall ? (dy > 0.0 ? 1.0 : 0.0) : saturate(p.y - (yq - base + (base >= 0.78 ? 1.0 : 0.0)));
+	// (issue #76) custom 3D plant/flower/sapling models:
+	// 1. Only single plants (k == 2) can sit in a flower pot (vanilla flower_pot_cross: y = 4/16..16/16, base = 0.25, |dy| = 0.75);
+	//    don't freeze double plants (large_fern) or tall 3D stems/leaves starting > 1px off the floor.
+	// 2. Only shift floorY up to floor(yq) + 1 when a quad starts near the top of block floor(yq) (vanilla OffsetType.XYZ downward
+	//    shift or crop on farmland) AND crosses into the block above (yhi > floor(yq) + 1); small 3D quads sitting in the top 22%
+	//    of their own block (y = 0.78..1.0) stay anchored to floor(yq) instead of getting h = 0.
+	// 3. Only full-height crosses (|dy| >= 0.95) snap to 0/1; 3D pieces use continuous p.y - floorY so stems join canopies seamlessly.
+	float yq = min(p.y, float(o.pos.y)), yhi = max(p.y, float(o.pos.y)), base = fract(yq);
+	if (k == 2 && abs(base - 0.25) < 0.04 && abs(abs(dy) - 0.75) < 0.04) return float3(0);
+	float blockFloor = yq - base;
+	float floorY = blockFloor + (base >= 0.78 && yhi > blockFloor + 1.001 ? 1.0 : 0.0);
+	float h = abs(dy) >= 0.95 ? (dy > 0.0 ? 1.0 : 0.0) : saturate(p.y - floorY);
 	float hw = k == 3 ? 0.5 * h : k == 4 ? 0.5 + 0.5 * h : h;
 	float w = hw * hw;
 	if (w <= 0.0) return float3(0);

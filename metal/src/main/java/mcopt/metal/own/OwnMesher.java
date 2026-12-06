@@ -211,7 +211,7 @@ public final class OwnMesher {
 					if (blockState.getRenderShape() == RenderShape.MODEL && api != null) {
 						// vanilla's region, not OwnRegion: Fabric API extends RenderSectionRegion (block entity render data, biomes) for FRAPI models
 						api.block(SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), region, pos,
-							blockState, blockModelSet.get(blockState), blockState.getSeed(pos));
+							blockState, blockModelSet.get(blockState), blockState.getSeed(pos), plant[0]);
 					} else if (blockState.getRenderShape() == RenderShape.MODEL && ownRenderer != null) {
 						ownRenderer.tesselateBlock(ModelBlockRenderer.forceOpaque(cutoutLeaves, blockState) ? opaqueQuadOutput : quadOutput,
 							SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), own, pos,
