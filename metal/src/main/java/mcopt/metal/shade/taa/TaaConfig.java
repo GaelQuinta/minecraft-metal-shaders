@@ -239,7 +239,17 @@ public final class TaaConfig {
 
 	/** taa.metal as ShadeTaa compiles it ((FT2.8) -Dmcopt.shade.taaCompressTaps=true: the history's Catmull-Rom on compressed taps). */
 	public static String source() {
-		return (Boolean.getBoolean("mcopt.shade.taaCompressTaps") ? "" : "#define TAA_LINEAR_HISTORY\n") + mcopt.metal.shade.ShadeMsl.resource("taa.metal");
+		// (DH smear fix from #82, mcopt.shade.dh.taaFix, default on with Distant Horizons; .taaRef = assumed LOD distance in blocks, 250)
+		String dh = "";
+		if (mcopt.metal.DhCompat.loaded() && !"false".equals(System.getProperty("mcopt.shade.dh.taaFix"))) {
+			float ref = 250f;
+			try {
+				ref = Float.parseFloat(System.getProperty("mcopt.shade.dh.taaRef", "250"));
+			} catch (NumberFormatException ignored) {
+			}
+			dh = "#define TAA_DH_SKY " + Math.clamp(ref, 20f, 4000f) + "\n";
+		}
+		return dh + (Boolean.getBoolean("mcopt.shade.taaCompressTaps") ? "" : "#define TAA_LINEAR_HISTORY\n") + mcopt.metal.shade.ShadeMsl.resource("taa.metal");
 	}
 
 	/**

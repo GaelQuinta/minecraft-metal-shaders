@@ -258,12 +258,19 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			if (sl.user3.z > 0.0 && max3(F0.r,F0.g,F0.b) > 0.0) {
 				float rough = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
 				float3 N = float3(materialN), V = normalize(p-shadeEye(sf.invViewProj));
+				if (dot(N, -V) < 0.0) N = -N; // double-sided foliage / thin quads
 				float nv = saturate(dot(N,-V));
 				float3 F = F0 + (1.0-F0)*pow(1.0-nv,5.0);
 				float3 R = reflect(V,N);
 				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
 				    sf.ambientSky.rgb, saturate(rough*1.6));
 				float open = float(shadeSkyCurve(skyLight));
+				// Off-screen cloud reflections on glossy PBR surfaces (roughness-attenuated, cave-safe via open).
+				if (!dims && R.y > 0.005 && open > 0.001) {
+					float4 dc = shadeCloudsDome(R, sl, sr.cloudDome);
+					float cloudW = (1.0 - smoothstep(0.15, 0.75, rough)) * saturate(open);
+					env = mix(env, env * dc.a + dc.rgb, cloudW);
+				}
 				// Nether/End have their own ambient environment, even with zero vanilla skylight.
 				if (dims) env = mix(sf.ambientGround.rgb,sf.ambientSky.rgb,saturate(R.y*0.5+0.5));
 				else env = mix(sf.ambientGround.rgb,env,smoothstep(-0.15,0.15,R.y))*open;

@@ -453,6 +453,20 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		}
 	}
 	alpha = max(alpha, half(p.sharpen.y) * floorW * kf);
+#ifdef TAA_DH_SKY
+	// (ported from #82) Distant Horizons' LODs are not in the world depth, so they pass as sky here (zmax <= 0) and are
+	// reprojected for camera rotation only. Walking or flying shifts them against the view by |camera move| / distance, and
+	// resampling history every frame smears far LODs. Reduce history trust proportionally to the expected shift at TAA_DH_SKY
+	// blocks while leaving a still camera (stillPx) untouched. Placed after o.depth collapse so 2-layer taaDepth is unaffected.
+	if (skyNow && !stillPx && valid) {
+		float3 dirNow = normalize((p.invCur * v4).xyz);
+		float4 pr = p.prevVP * float4(dirNow * TAA_DH_SKY, 1.0);
+		if (pr.w > 1e-4) {
+			float2 shift = (pr.xy / pr.w * 0.5 + 0.5 - uvPrev) * p.output.xy;
+			alpha = max(alpha, half(saturate(length(shift))));
+		}
+	}
+#endif
 	if (p.misc.z > 0.0 && alpha < 1.0h) alpha = max(alpha, reactive.read(uint2(clamp(base, int2(0), int2(reactive.get_width(), reactive.get_height()) - 1))).r * half(p.misc.z));
 	half3 resolved = mix(clipped, current, saturate(alpha));
 	float3 rgb = taaExpand(float3(resolved));
