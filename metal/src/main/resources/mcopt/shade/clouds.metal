@@ -107,6 +107,7 @@ static_assert(sizeof(CloudParams) == 544, "CloudParams layout (CloudParams.java)
 #define CLOUD_DEV_OLD_MARCH 2048   // the march looks the sky up for every ray, cloud or not (M3)
 #define CLOUD_DEV_OLD_MIP 8192     // the billow noise from its full-size level at any distance (M3)
 #define CLOUD_DEV_OLD_SHADOW 1048576 // (FT2.7) the shadow map's 6 fixed slices through the slab at any sun height (FT2.6)
+#define CLOUD_DEV_PRE_LIGHT 16777216 // (2026-12-05) the light fetches issued ahead of the density test inside a cloud (the old march): in-session pricing
 // (v12-opt) function constants 0-2: the dev bits, mode bits and style (art.w) compiled in. mcclouds.m's lean march and resolves
 // (mc_clouds_lean) are specialized for the values the settings had at startup and bound on the frames whose CloudParams carry
 // exactly those values; unset (every other pipeline), the passes read them from CloudParams as before. The same arithmetic
@@ -714,6 +715,8 @@ static CloudResult cloudMarch(float3 dir, CloudRay r, bool hasSeg, float t0, flo
 	bool light2 = cloudMode(c, CLOUD_MODE_LIGHT2), haveL = false, odd = false;
 	// M3.3 (CLOUD_MODE_BATCH): fetches issued together (the M3 noise sampler, dev bit OLD_MIP, and > 4 light steps keep the chain)
 	bool batch = cloudMode(c, CLOUD_MODE_BATCH) && !cloudDev(c, CLOUD_DEV_OLD_MIP) && lsteps <= 4;
+	// (2026-12-05) the light march runs only after a density hit; dev bit PRE_LIGHT issues it ahead of the test, as before
+	bool preLight = cloudDev(c, CLOUD_DEV_PRE_LIGHT);
 	float lastTauL = 0.0, lastUp = 0.0, pw0 = 0.0, pd = 0.0, pst = 0.0, ph = 0.0, py = 0.0;
 	// inside the layer the steps start short and grow with distance
 	float dtl = inside ? dt * 0.08 : dt;
@@ -769,7 +772,7 @@ static CloudResult cloudMarch(float3 dir, CloudRay r, bool hasSeg, float t0, flo
 		float above = c.layer.y - y;
 		bool needL = !(light2 && haveL && !odd);
 		// (2.0.1 opt) only pre-batch light fetches when already actively inside a cloud (miss == 0 && haveL): avoids 7 wasted fetches on exit misses
-		bool preL = batch && needL && miss == 0 && haveL;
+		bool preL = preLight && batch && needL && miss == 0 && haveL;
 		float d, tauL = 0.0, dUp = 0.0;
 		if (preL) {
 			d = cloudDensityB(p, y, T > 0.25 ? q : 1, c, weather, noise, detail, lod, distXZ);

@@ -437,7 +437,9 @@ public final class CloudConfig {
 		// (FT2.12) diagnosis: shadeFogAir2 without its aerial blend toward the sky behind
 		DEV_NO_AP = 4194304,
 		// (FT2.12) FT2.11's aerial blend toward the sky behind with its glow around the sun: set while mcopt.shade.aerialSun is true
-		DEV_AP_SUN = 8388608;
+		DEV_AP_SUN = 8388608,
+		// (2026-12-05) the march's light fetches issued ahead of the density test inside a cloud, as before light-after-hit (pricing)
+		DEV_PRE_LIGHT = 16777216;
 	/**
 	 * (FT2.12) mcopt.shade.aerialSun (false; read every frame): true = FT2.11, the land within the render distance blends toward the
 	 * sky behind it with that sky's glow around the sun, unshadowed (a sun set behind a mountain glowed orange through it).
