@@ -2,8 +2,12 @@
 # Copyright 2026 mcopt-shade contributors. Licensed under the Apache License, Version 2.0 (LICENSE).
 # Headless checks of the TAAU passes (no game): builds taatest.m against the jar build's libmcmetal.dylib.
 #   tools/shade/taatest/run.sh                 correctness: plain vs TAAU error against a 4x4 supersampled truth
-#   tools/shade/taatest/run.sh perf [W H S]    GPU time of the TAAU passes (default 3024 1964 0.67)
+#   tools/shade/taatest/run.sh perf [W H S]    GPU time of the TAAU passes (default 3024 1964 0.67; TAASTILL=1: the still camera's
+#                                              path, TAASTILL=2: with the still cycle)
 #   tools/shade/taatest/run.sh compile         both shader variants build and run (validate.sh calls this)
+#   tools/shade/taatest/run.sh ripple [S ...]  a still camera at each scale (default 1.0 0.8 0.67 0.55), without / with
+#                                              mcopt.shade.taa.stillCycle: the settled picture's ripple, its ghosting after a
+#                                              change, the trail behind a moving ball (TAAHDR=1 for the variant the game runs)
 # Needs: ./gradlew :metal:build (or :metal:compileNative) first, clang.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -18,5 +22,9 @@ if [ "$1" = compile ]; then
 fi
 if [ "$1" = perf ]; then
 	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" perf "${2:-3024}" "${3:-1964}" "${4:-0.67}"
+fi
+if [ "$1" = ripple ]; then
+	shift
+	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" ripple "$@"
 fi
 exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" correct

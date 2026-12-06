@@ -30,6 +30,7 @@ VL, water, Distant Horizons): see "Integration into M2" here and M2_STATUS.md fo
 | `mcopt.shade.mipBias` | `true` | Texture LOD bias log2(scale): textures stay as sharp as at native. |
 | `mcopt.shade.taaLossy` | `false` | Lossy framebuffer compression for the colour history (Apple8+). Measured no faster (the pass is ALU/latency bound); kept for M2's heavier frames. |
 | `mcopt.shade.taaDebug` | `0` | 1 history age (red→green), 2 rejection (red clip, green disocclusion, blue off-screen/no history), 3 no history (raw jittered input). |
+| `mcopt.shade.taa.stillCycle` | `1` | Live. On a still camera below ~0.8x the history spans the jitter cycle and a still pixel takes a clip over a few frames ("The still picture rippled"). `0` = as up to 2.0.1. |
 | `mcopt.shade.drsLog` | `false` | Log every scale change with the controller's GPU ms. |
 
 Presets (bible §5; "never default below 0.67x", critique C2):
@@ -109,6 +110,104 @@ mean abs error /255, flicker = mean frame-to-frame change of a still scene):
 | still 0.67 + sharpen 0.4 | 4.92 | 3.04 | 0.83 |
 
 (The flicker of a moving camera includes real image change; compare it between variants, not with still.)
+
+## The still picture rippled (2026-12-06, M1 Max)
+
+A player's report: with the camera still, a far terraced hillside flickers about 5 times a second (a screen recording: pixel
+sized dark dips on the lit tops of the steps, coming back slowly; peaks at 4.9 / 9.9 / 14.8 Hz). Dynamic resolution was holding
+0.55–0.65.
+
+- Cause: one frame holds scale² of the output's pixels and the jitter needs 8 / scale² frames to visit them all (`phases`: 12
+  at 0.8, 19 at 0.65, 26 at 0.55). Below ~0.8 two things then go wrong on a still camera, on detail finer than an input pixel:
+  - Stable's α_min 0.08 keeps about 12 frames, less than a cycle: the average never spans one and the picture ripples at
+    fps / phases (5.0 Hz at 130 fps and 0.55, 6.8 Hz at 0.65, 9.8 Hz at 118 fps and 0.8).
+  - On the phases whose nine samples all miss the detail (the lit top of a far step), the clip box closes on what they did
+    hit, and the history, which was right, is clipped at once and built up again: the dips. In the game this is the larger part.
+- Why it showed here: with the frame cap off (130 fps, target 120) the controller sits at its floor, 0.55, reading 13–14 ms
+  of GPU time against its 7.5 ms target, for frames a 60 Hz display never shows. With `mcopt.shade.drsFps=60` it left the
+  floor: up to 0.90 and held in one run, wandering between 0.64 and 0.81 in another.
+- Fix: `mcopt.shade.taa.stillCycle` (live, **1**; 0 = before), three parts, all three for still pixels only (what moves on
+  a still camera, an entity or a leaf with its sway mask, is resolved as before) and none of them at native scale:
+  - `TaaParams.still.z` (`TaaConfig.alphaMin(stillFrames, phases)`): their floor follows a running average since the camera
+    stopped, 1 / (stillFrames + 1), never above α_min and never below one cycle, 1 / phases.
+  - `TaaParams.still.x` (`TaaConfig.stillSoft`): a still pixel holds back 1 − √(8 / phases) of each clip and of its boost
+    (0 at native, 0.18 at 0.8, 0.35 at 0.65, 0.45 at 0.55), over the first cycle after a stop. A rejection has to last a few
+    frames, which a real change does and one phase's miss does not.
+  - `TaaParams.still.y` (`TaaConfig.stillAge`): where the depth the resolve stores has two layers (an edge, or a surface that
+    came or went in the last ~10 frames: a mob that walked on, a block broken) the pixel is kept at the age of a moving one,
+    1 / α_min − 1, and the share above grows with the age from there: such a pixel has the weights and the whole clip of
+    before.
+
+Headless (`TAAHDR=1 tools/shade/taatest/run.sh ripple`, new: 960x600 output, still camera, Stable; levels of 255). Ripple:
+each pixel's peak-to-peak luma over two cycles once settled. Change: a shadow and a dark patch appear at once (59.7 levels
+on the pixels they touch), mean error on those N frames later. Trail: a ball crosses in front of the ground at ~7 px a
+frame, mean error on the ground it uncovered N frames ago.
+
+| scale (phases) | still cycle | ripple, mean | pixels over 8 / 16 levels | flicker | change, +1 / +4 / +16 | trail, +1 / +2 / +8 |
+|---|---|---|---|---|---|---|
+| 1.00 (8) | off = on | 0.68 | 0.56 % / 0.06 % | 0.260 | 9.5 / 5.2 / 3.3 | 16.2 / 7.9 / 5.4 |
+| 0.80 (12) | off | 0.97 | 1.05 % / 0.12 % | 0.281 | 10.3 / 5.7 / 3.7 | 19.2 / 8.9 / 6.2 |
+| | on | 0.94 | 0.85 % / 0.08 % | 0.272 | 14.8 / 7.0 / 3.9 | 19.3 / 9.1 / 6.3 |
+| 0.67 (18) | off | 1.31 | 1.79 % / 0.22 % | 0.300 | 11.0 / 6.1 / 4.1 | 22.3 / 9.9 / 6.9 |
+| | on | 0.92 | 0.63 % / 0.08 % | 0.206 | 20.3 / 8.5 / 5.0 | 22.4 / 10.1 / 7.0 |
+| 0.55 (26) | off | 1.70 | 2.98 % / 0.31 % | 0.319 | 11.6 / 6.6 / 4.5 | 26.2 / 11.1 / 7.7 |
+| | on | **0.89** | **0.56 % / 0.03 %** | 0.157 | 24.9 / 10.3 / 6.1 | 26.3 / 11.3 / 7.7 |
+
+In game (main 7135513 + this; 2560x1440 output, frame cap off, ~130 fps at 0.55, render distance 32, vanilla textures, the
+report's view, camera still; `mcbench.ab` switching the key live in one run, 9 s phases; a 60 Hz recording of the display's
+own pixels, a 1400x300 crop of the far hillside, 6 s of each phase). Cloud shadows were off for the run
+(`mcopt.shade.clouds.shadows=false`): with them the lit share of that hillside went from 5 % to 14 % within one run, and
+its flicker with it. Jumps: pixel changes of more than 12 levels between two recorded frames, per 10 000 pixels a frame.
+Band: rms of each pixel's 3–25 Hz part.
+
+| scale | still cycle | rms frame difference | band | jumps | pixels whose band is over 2 / 4 levels |
+|---|---|---|---|---|---|
+| 0.55 (DRS at its floor) | 0 | 1.93 / 1.93 / 1.96 | 1.43 / 1.43 / 1.44 | 20.4 / 20.6 / 22.0 | 13.2 % / 2.3 % |
+| | 1 | 1.06 / 1.08 / 1.07 | 0.83 / 0.83 / 0.82 | **0.92 / 0.99 / 0.97** | 2.3 % / 0.09 % |
+| 0.65 (`drs.pause`) | 0 | 1.79 / 1.79 | 1.25 / 1.25 | 26.6 / 26.9 | 9.0 % / 2.0 % |
+| | 1 | 1.17 / 1.17 | 0.84 / 0.84 | 2.4 / 2.4 | 3.8 % / 0.11 % |
+| 0.80 (`drs.pause`) | 0 | 1.12 / 1.12 | 0.85 / 0.84 | 12.2 / 12.0 | 3.2 % / 0.9 % |
+| | 1 | 1.04 / 1.05 | 0.78 / 0.78 | 7.8 / 8.0 | 2.7 % / 0.6 % |
+
+Responsive (`mcopt.shade.taaMode=responsive`, α_min 0.12; the table is Stable's, the preset's), same view and run setup,
+0.55, two pairs: frame difference 2.60 / 2.68 → 1.10 / 1.13, band 1.79 / 1.86 → 0.86 / 0.87, jumps 57.1 / 65.5 → 1.16 / 1.31
+(Stable in that run: 22.1 → 0.98). Its ghost after a change of light was not measured: `taatest ripple` packs Stable's weights.
+
+With the cloud shadows on, as by default (pairs in the order run): jumps 1.3 → 0.6 with 5–6 % of the hillside lit,
+9.8 → 1.0 and 12.8 → 1.1 with 10–13 %; at 0.65, 15.5 → 1.3. With a 64x resource pack and the open pull requests merged
+(~142 fps at 0.55): 13.1 / 13.1 → 0.49 / 0.53. In the reporter's own game: the ripple is gone, and nothing is left behind a
+mob that walks past or a block placed and removed.
+
+GPU, the two TAAU passes (`taatest perf`, `TAAHDR=1`, medians of 5, variants alternated, the first figure being main's
+`taa.metal` under the same binary): 2560x1440 from 0.55, moving 0.970 → 0.973 ms, still (`TAASTILL=1` / `2`) 0.781 →
+0.789 / 0.788; 3024x1964 from 0.67, moving 1.568 → 1.576, still 1.265 → 1.278 / 1.281. The clip multiplies by a reciprocal
+where it divided: of the figures `taatest` prints by default, one moves in its last digit (4.23 → 4.22 % bad pixels) and one
+with `TAAHDR=1` (3.39 → 3.40 %); the rest are main's.
+
+- What is left: the cycle's rate is still the band's largest peak, at about half its amplitude (band × √share: 1.20 →
+  0.58 at 0.55). At 0.8 less changes (12 phases: the floor is α_min, the share 0.18). A reduced scale still shows scale² of
+  the samples a frame; pixels at an edge (two layers: leaves against the sky, a skyline) are as before.
+- The price: a change of light on a still pixel's own surface (a lamp lit, a shadow's edge) takes about 4 frames more to
+  settle at 0.55 (the change column). What comes or goes in front is as before (the trail column).
+- What animates on a still camera without being a mover (the resolve gets no reactive mask: water is a still pixel, and so
+  is a swaying plant where the leaf mask does not cover it): another view at 0.55 and 95 fps, three pairs. A river: mean
+  gradient (sharpness) 1.81 / 1.80 / 1.79 → 1.80 / 1.79 / 1.79, 3–25 Hz band 0.49 / 0.49 / 0.52 → 0.41 / 0.42 / 0.43,
+  jumps 0.11 → 0. Grass swaying up close: gradient 2.01 / 2.02 / 2.02 → 2.00 / 2.00 / 1.99 (1 % softer; 3 % on its most
+  moving pixels), jumps 15.0 / 13.9 / 14.4 → 13.0 / 11.1 / 15.1.
+- Dropped on the way:
+  - no clip on a still camera (γ 100): the calmest and it ghosts, 44.6 / 34.9 / 14.5 levels 1 / 4 / 16 frames after the change;
+  - the share on every still pixel: the trail grew, 40.0 / 23.5 / 11.4 against 26.2 / 11.1 / 7.7 at 0.55;
+  - a depth test of its own (the stored depth against the range of the frame's four samples, 3 % + 0.1): the trail of the
+    two-layer test, and +0.04 ms on a still camera at 2560x1440 from 0.55 (0.779 → 0.819, on or off);
+  - the clip as it was, `mean + v / outside`, then a `mix` toward the history: +0.009 ms on the moving path too;
+  - a larger share (0.7 at 0.55, headless only): 0.19 % of pixels over 8 levels, and 17.2 levels of error 4 frames after a
+    change instead of 10.3.
+- Ruled out while diagnosing (with the open pull requests merged, a 64x pack): the cloud dome and PCSS off change nothing.
+- Measuring it again: the harness' phase starts are known to the second, so keep the analysed window 2 s inside each phase
+  (a first table had 1–2 s of the next phase in every row, and a variant looked worse only because "0" came after it).
+  Cloud shadows drifting over the view change how much of it flickers from one phase to the next: switch them off for the
+  run, and judge a variant against its neighbour in time.
+  `taatest`'s `run.sh` builds to the same `$TMPDIR/mcopt-taatest/taatest` from every checkout: the last one run wins.
 
 ## Dynamic resolution (`DynamicResolution.java`)
 

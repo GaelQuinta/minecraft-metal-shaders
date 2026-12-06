@@ -47,6 +47,8 @@ struct TaaParams {
 	float4 leafNow;   // 304
 	float4 leafPrev;  // 320
 	float4 leafCam;   // 336
+	float4 still;     // 352  the still cycle (TaaConfig.stillCycle), for still pixels: x the share of a clip held back each frame (0: off),
+	                  //      y the age one with two depth layers is kept at, z their minimum weight of the current frame (blend.x: off)
 };
 
 // (1.2.7 candidate 7) The leaves' and vines' wobble at absolute (mod 1024) position a for phases ph, times amplitude A: own/terrain.metal
@@ -364,7 +366,10 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		if (disocclusion < 1.0h || p.misc.w >= 0.5) {
 			if (stillPx) {
 				half4 hc0 = hist.read(hp);
-				age = hc0.a;
+				// (still cycle) Where the depth just resolved has two layers, an edge or a surface that came or went in the last
+				// frames (a mob that walked on, a block broken), the pixel goes back to still.y, the age of a moving one: it
+				// settles at that pace and gets the whole clip (soft, below), as before.
+				age = min(hc0.a, o.depth.z != o.depth.w && p.still.x > 0.0 ? half(p.still.y) : half(p.blend.z));
 #ifndef TAA_LINEAR_HISTORY
 				history = taaTap(hc0.rgb, float(rescale), taaHdr);
 #else
@@ -395,13 +400,21 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 v = history - mean;
 	half3 a = abs(v) / extent;
 	half outside = max3(a.x, a.y, a.z);
-	half3 clipped = outside > 1.0h ? mean + v / outside : history;
+	// (still cycle, TaaConfig.stillCycle) A still pixel takes only a share of the clip each frame. One frame's nine samples cover
+	// scale^2 of the output pixels they span: where the picture has detail finer than an input pixel (far terraces, leaves), some
+	// jitter phases draw nine samples that all miss it, the box closes on them, and a history that was right was thrown away at
+	// once and built up again: such pixels blinked once per jitter cycle. Held back (still.x = 1 - sqrt(8 / phases), about
+	// 1 - scale, 0 at native), a rejection has to last a few frames, which a real change does and one phase's miss does not. The
+	// clip boost below is held back alike: it pulls toward the same nine samples. Only for a pixel with a long history of one
+	// surface: the share grows with the age, from still.y (where two depth layers keep it, above) to the age cap.
+	half soft = stillPx ? half(p.still.x) * saturate((age - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h)) : 0.0h;
+	half3 clipped = outside > 1.0h ? mean + v * mix(1.0h / outside, 1.0h, soft) : history;
 	age *= 1.0h - disocclusion;
 	// Blend weight of this frame: running average over the pixel's age, never below the minimum (responsiveness), scaled by
 	// the confidence that an input sample actually landed near this output pixel (upscaling: output pixels between input
 	// samples rely on the history), raised where the history had to be clipped hard (something changed: anti-ghosting)
 	// and where the reactive mask says the input is not reprojectable (particles, animated translucents).
-	half alpha = age < 0.5h ? 1.0h : max(1.0h / (age + 1.0h), half(p.blend.x)) * mix(0.35h, 1.0h, wnear);
+	half alpha = age < 0.5h ? 1.0h : max(1.0h / (age + 1.0h), half(stillPx ? p.still.z : p.blend.x)) * mix(0.35h, 1.0h, wnear);
 	// (1.2.7 candidate 7) anti-flicker (Karis 2014, slide 43, as Blender EEVEE does it): a history near the edge of the box (or past
 	// it) is where a pixel flips between being clipped and not, frame after frame: lean on the (clipped) history there instead of
 	// the current frame. 1 at the box's centre, 0 at its edge, below 0 outside. Applied to the running average and the motion floor;
@@ -424,7 +437,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	alpha *= kf * hold;
 	// (candidate 7) misc.y: where the boost starts. From 1 (the box's edge) it fired on every pixel that oscillates around the edge,
 	// i.e. on the flicker itself; from 3 only on a real change (anti-ghosting).
-	alpha = max(alpha, saturate((outside - half(max(p.misc.y, 1.0))) * 0.25h) * 0.5h);
+	alpha = max(alpha, saturate((outside - half(max(p.misc.y, 1.0))) * 0.25h) * 0.5h * (1.0h - soft));
 	// Motion: every frame in motion resamples the history at a new sub-pixel offset. Catmull-Rom at a half-pixel offset
 	// passes a 2.5 px period at 0.45, and fed back with a weight of 0.07 that leaves 0.12 of it: pixel-art detail melts
 	// while strafing even though the reprojection is exact (taaDebug 4). A floor on the current frame's weight as soon as

@@ -6,7 +6,11 @@
 // Depth32Float, like the game's world target), resolved by the real mc_taa_resolve into an output-size RGBA8 target, and
 // compared with a 4x4-supersampled, unjittered ground truth at output size.
 //   taatest <taa.metal> correct      error vs ground truth: plain (no AA) vs TAAU, still / turning / moving camera, 3 scales
-//   taatest <taa.metal> perf W H S   GPU time of the two TAAU passes alone at output W x H from scale S
+//   taatest <taa.metal> perf W H S   GPU time of the two TAAU passes alone at output W x H from scale S (TAASTILL=1: the still
+//                                    camera's path, TAASTILL=2: with the still cycle)
+//   taatest <taa.metal> ripple [S..] a still camera at each scale (1.0 0.8 0.67 0.55), without / with the still cycle
+//                                    (mcopt.shade.taa.stillCycle): how much the settled picture still moves, how fast it takes a
+//                                    change of the scene, and the trail on the ground behind a ball that crosses it
 // Links the jar build's libmcmetal.dylib (Ctx/Enc from mcmetal.m, mc_taa_* from mctaa.m).
 #import <Metal/Metal.h>
 #import <simd/simd.h>
@@ -30,20 +34,31 @@ typedef struct {
 	simd_float4x4 invCur, prevVP;
 	simd_float4 curRowW, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj; // prevVP x invCur (FT2.8)
+	simd_float4 leafNow, leafPrev, leafCam, still; // 0: no swaying leaves, the whole clip at once
 } Params;
 
 static NSString *sceneSource = @
 	"#include <metal_stdlib>\n"
 	"using namespace metal;\n"
-	"struct Scene { float4x4 invVP; float4x4 VP; float4 camera; float4 size; };\n"
+	"struct Scene { float4x4 invVP; float4x4 VP; float4 camera; float4 size; float4 mover; };\n"
 	"struct V { float4 position [[position]]; };\n"
 	"vertex V scene_vs(uint id [[vertex_id]]) { float2 p = float2((id << 1) & 2, id & 2); V v; v.position = float4(p * 2.0 - 1.0, 0.0, 1.0); return v; }\n"
 	// the scene at NDC ndc: rgb (an sRGB-like value, like the game's tonemapped output) and reversed-Z depth
 	"static float4 shadeAt(float2 ndc, constant Scene &s, thread float &depth) {\n"
 	"  float4 a = s.invVP * float4(ndc, 1.0, 1.0), b = s.invVP * float4(ndc, 0.0, 1.0);\n"
 	"  float3 o = a.xyz / a.w, d = normalize(b.xyz / b.w - o);\n"
+	"  float t = d.y > -1e-4 ? 1e9 : (-2.0 - o.y) / d.y;\n"
+	"  if (s.mover.w > 0.0) {\n"                                         // a ball in front of the ground (trail): xyz centre, w radius
+	"    float3 oc = o - s.mover.xyz;\n"
+	"    float bq = dot(d, oc), h = bq * bq - dot(oc, oc) + s.mover.w * s.mover.w, ts = -bq - sqrt(max(h, 0.0));\n"
+	"    if (h > 0.0 && ts > 0.0 && ts < t) {\n"
+	"      float3 ps = o + d * ts;\n"
+	"      float4 cs = s.VP * float4(ps, 1.0);\n"
+	"      depth = cs.z / cs.w;\n"
+	"      return float4(float3(0.75, 0.1, 0.55) * (0.7 + 0.3 * (ps.y - s.mover.y) / s.mover.w), 1.0);\n"
+	"    }\n"
+	"  }\n"
 	"  if (d.y > -1e-4) { depth = 0.0; return float4(mix(float3(0.75, 0.85, 1.0), float3(0.3, 0.5, 0.9), saturate(d.y * 2.0)), 1.0); }\n"
-	"  float t = (-2.0 - o.y) / d.y;\n"
 	"  float3 p = o + d * t;\n"
 	"  float4 c = s.VP * float4(p, 1.0);\n"
 	"  depth = c.z / c.w;\n"
@@ -55,6 +70,8 @@ static NSString *sceneSource = @
 	"  if (f.x < 0.03 || f.y < 0.03) col = float3(0.95, 0.95, 0.9);\n"   // thin lines every 4 blocks (aliasing bait)
 	"  float2 g = fract(w.xz * 16.0);\n"                                // 1/16-block texels, like a pixel-art atlas
 	"  col *= (g.x < 0.5) == (g.y < 0.5) ? 1.0 : 0.85;\n"
+	"  if (s.camera.w > 0.5 && w.x > 6.0) col *= 0.45;\n"              // camera.w 1 (ripple): the scene changed, a shadow over one side
+	"  if (s.camera.w > 0.5 && w.x > -6.0 && w.x < -2.0 && w.z < -10.0 && w.z > -40.0) col = float3(0.1, 0.1, 0.5);\n" // and a dark patch
 	"  return float4(col, 1.0);\n"
 	"}\n"
 	"struct Out { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
@@ -77,7 +94,7 @@ static NSString *sceneSource = @
 	"  return t.sample(lin, v.position.xy / s.size.xy * s.size.zw / float2(t.get_width(), t.get_height()));\n"
 	"}\n";
 
-typedef struct { simd_float4x4 invVP, VP; simd_float4 camera, size; } Scene;
+typedef struct { simd_float4x4 invVP, VP; simd_float4 camera, size, mover; } Scene;
 
 static simd_float4x4 perspective(float fovY, float aspect, float n, float f) {
 	float y = 1.0f / tanf(fovY * 0.5f), x = y / aspect;
@@ -204,6 +221,7 @@ static void run(Ctx *ctx, Enc *enc, Taa *taa, const char *name, Motion m, float 
 		drawScene(cb, scenePso, color, depth, aw, ah, &sc, nil);
 		[cb commit];
 		Params p;
+		memset(&p, 0, sizeof p);
 		p.invCur = simd_inverse(vp);
 		p.prevVP = f == 0 ? vp : simd_mul(prevVP, translation(cam.x - prevCam.x, cam.y - prevCam.y, cam.z - prevCam.z));
 		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
@@ -263,6 +281,216 @@ static void run(Ctx *ctx, Enc *enc, Taa *taa, const char *name, Motion m, float 
 		}
 	}
 	free(last);
+}
+
+static inline float lumaOf(const uint8_t *p) { return 0.25f * p[0] + 0.5f * p[1] + 0.25f * p[2]; }
+
+// TaaParams.still as ShadeTaa packs it on Stable (TaaConfig.stillSoft, stillAge), stillFrames frames after the camera stopped
+static simd_float4 stillOf(int cycle, int phases, int stillFrames) {
+	float soft = cycle ? 1 - sqrtf(8.0f / phases) : 0;
+	float floor = cycle ? fminf(0.08f, fmaxf(1.0f / phases, 1.0f / (stillFrames + 1.0f))) : 0.08f;
+	return simd_make_float4(soft * fminf(1, stillFrames / (float) phases), 1 / 0.08f - 1, floor, 0);
+}
+
+// The game's still camera at scale s (blend.w = -1: the resolve's still path), with (cycle 1) or without (0) TaaConfig's
+// stillCycle. After a warm-up of six jitter cycles: the output's ripple over two more cycles (each pixel's peak-to-peak luma,
+// and the share of pixels moving by more than 8 and 16 levels), its mean frame-to-frame change, its error against the truth.
+// Then the scene changes at once (a shadow over one side and a dark patch, 15 % of the picture): the mean error of the changed
+// pixels against the new truth, 1 to 48 frames later (what a slower clip costs: ghosting).
+static void ripple(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycle) {
+	int aw = (int) lroundf(W * s), ah = (int) lroundf(H * s), n = W * H;
+	id<MTLTexture> color = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> depth = tex(MTLPixelFormatDepth32Float, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> truth = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	mc_taa_resize(taa, ctx, 1, 1);
+	mc_taa_resize(taa, ctx, W, H);
+	int phases = (int) fmaxf(8, fminf(32, roundf(8 / (s * s))));
+	int warm = phases * 6 < 96 ? 96 : phases * 6, meas = phases * 2, switchAt = warm + meas, after = 48;
+	simd_float3 cam = {0.3f, 0.0f, 0.0f};
+	simd_float4x4 vp = simd_mul(perspective(70.0f * M_PI / 180.0f, (float) W / H, 0.05f, 512.0f), rotation(0.4f, 0.35f));
+	uint8_t *tr[2]; // the truth before and after the change
+	for (int c = 0; c < 2; c++) {
+		Scene ts = {simd_inverse(vp), vp, simd_make_float4(cam, c), simd_make_float4(W, H, W, H)};
+		id<MTLCommandBuffer> tb = [ctx->queue commandBuffer];
+		drawScene(tb, truthPso, truth, nil, W, H, &ts, nil);
+		[tb commit];
+		[tb waitUntilCompleted];
+		tr[c] = readback(truth, ctx->queue);
+	}
+	uint8_t *mask = malloc(n); // the pixels the change touches, and by how much on average
+	long maskN = 0;
+	double step = 0;
+	for (int i = 0; i < n; i++) {
+		int e = 0, sum = 0;
+		for (int c = 0; c < 3; c++) {
+			int d = abs(tr[0][i * 4 + c] - tr[1][i * 4 + c]);
+			sum += d;
+			if (d > e) e = d;
+		}
+		maskN += mask[i] = e > 8;
+		if (mask[i]) step += sum / 3.0;
+	}
+	step /= maskN ? maskN : 1;
+	float *mn = malloc(sizeof(float) * n), *mx = malloc(sizeof(float) * n);
+	for (int i = 0; i < n; i++) { mn[i] = 1e9f; mx[i] = -1e9f; }
+	double flicker = 0, err = 0, bad, resid[48];
+	uint8_t *last = NULL;
+	for (int f = 0; f < switchAt + after; f++) {
+		int changed = f >= switchAt;
+		float jx = halton(f % phases + 1, 2) - 0.5f, jy = halton(f % phases + 1, 3) - 0.5f;
+		simd_float4x4 vpJit = simd_mul(translation(2 * jx / aw, 2 * jy / ah, 0), vp);
+		Scene sc = {simd_inverse(vpJit), vpJit, simd_make_float4(cam, changed), simd_make_float4(aw, ah, aw, ah)};
+		id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+		drawScene(cb, scenePso, color, depth, aw, ah, &sc, nil);
+		[cb commit];
+		Params p;
+		memset(&p, 0, sizeof p);
+		p.invCur = simd_inverse(vp);
+		p.prevVP = vp;
+		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
+		p.reproj = simd_mul(p.prevVP, p.invCur);
+		p.input = simd_make_float4(aw, ah, 0, 0);
+		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
+		p.jitter = simd_make_float4(jx, jy, (float) aw / W, (float) ah / H);
+		// Stable's weights; the still cycle's in still
+		p.blend = simd_make_float4(0.08f, 1.75f, 32, f == 0 ? 1 : -1);
+		p.misc = simd_make_float4(1, 3, 0, 0);
+		p.sharpen = simd_make_float4(0, 0.18f, 0, 1);
+		p.still = stillOf(cycle, phases, f);
+		mc_taa_resolve(enc, taa, color, depth, nil, out, &p, sizeof p);
+		id<MTLCommandBuffer> c = mc_enc_commit(enc);
+		[c waitUntilCompleted];
+		if (c.error) { printf("GPU error: %s\n", c.error.description.UTF8String); exit(1); }
+		if (f < warm) continue;
+		uint8_t *now = readback(out, ctx->queue);
+		if (!changed) {
+			for (int i = 0; i < n; i++) {
+				float l = lumaOf(now + i * 4);
+				mn[i] = fminf(mn[i], l);
+				mx[i] = fmaxf(mx[i], l);
+			}
+			if (last) { double mae; compare(now, last, n, &mae, &bad); flicker += mae / (meas - 1); }
+			if (f == switchAt - 1) compare(now, tr[0], n, &err, &bad);
+			free(last);
+			last = now;
+		} else {
+			double r = 0;
+			for (int i = 0; i < n; i++) if (mask[i]) for (int ch = 0; ch < 3; ch++) r += abs(now[i * 4 + ch] - tr[1][i * 4 + ch]);
+			resid[f - switchAt] = r / (3.0 * (maskN ? maskN : 1));
+			free(now);
+		}
+	}
+	double p2p = 0;
+	long over8 = 0, over16 = 0;
+	for (int i = 0; i < n; i++) {
+		float d = mx[i] - mn[i];
+		p2p += d;
+		over8 += d > 8;
+		over16 += d > 16;
+	}
+	printf("ripple  scale %.2f (%2d phases) still cycle %s  peak-to-peak %4.2f, over 8: %4.2f%%, over 16: %4.2f%%  flicker %5.3f  err %4.2f  |  "
+		"after a change of %4.1f, frames +1 %4.1f  +2 %4.1f  +4 %4.1f  +8 %4.1f  +16 %4.1f  +48 %4.1f\n", s, phases, cycle ? "on " : "off", p2p / n,
+		100.0 * over8 / n, 100.0 * over16 / n, flicker, err, step, resid[0], resid[1], resid[3], resid[7], resid[15], resid[47]);
+	free(mn); free(mx); free(mask); free(last); free(tr[0]); free(tr[1]);
+}
+
+// The same still camera, and a ball that crosses the picture in front of the ground (about 7 output pixels a frame): the mean
+// error against the truth on the ground it uncovered 1, 2, 4 and 8 frames ago (a trail behind what moves), without / with the
+// still cycle. The ball has no entry in TaaMovers: only the ground behind it is judged.
+static void trail(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycle) {
+	int aw = (int) lroundf(W * s), ah = (int) lroundf(H * s), n = W * H;
+	id<MTLTexture> color = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> depth = tex(MTLPixelFormatDepth32Float, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	id<MTLTexture> truth = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+	mc_taa_resize(taa, ctx, 1, 1);
+	mc_taa_resize(taa, ctx, W, H);
+	int phases = (int) fmaxf(8, fminf(32, roundf(8 / (s * s))));
+	int warm = phases * 6 < 96 ? 96 : phases * 6, cross = 56;
+	enum { KEEP = 9 };
+	static const int ages[4] = {1, 2, 4, 8};
+	simd_float3 cam = {0.3f, 0.0f, 0.0f};
+	simd_float4x4 vp = simd_mul(perspective(70.0f * M_PI / 180.0f, (float) W / H, 0.05f, 512.0f), rotation(0.4f, 0.35f));
+	simd_float4x4 inv = simd_inverse(vp);
+	// the ball's path: across the middle of the picture, 0.6 of the way to the ground
+	simd_float4 a4 = simd_mul(inv, simd_make_float4(0, 0, 1, 1)), b4 = simd_mul(inv, simd_make_float4(0, 0, 0, 1));
+	simd_float3 o = simd_make_float3(a4.x, a4.y, a4.z) / a4.w, d = simd_normalize(simd_make_float3(b4.x, b4.y, b4.z) / b4.w - o);
+	simd_float3 right = simd_normalize(simd_cross(d, simd_make_float3(0, 1, 0)));
+	simd_float3 mid = o + d * (0.6f * (-2.0f - o.y) / d.y);
+	Scene ts = {inv, vp, simd_make_float4(cam, 0), simd_make_float4(W, H, W, H)};
+	id<MTLCommandBuffer> tb = [ctx->queue commandBuffer];
+	drawScene(tb, truthPso, truth, nil, W, H, &ts, nil);
+	[tb commit];
+	[tb waitUntilCompleted];
+	uint8_t *tr = readback(truth, ctx->queue), *masks[KEEP] = {0};
+	double err[4] = {0}, steady = 0, bad;
+	long count[4] = {0};
+	for (int f = 0; f < warm + cross; f++) {
+		int j = f - warm; // the crossing's frame
+		simd_float4 mover = j < 0 ? simd_make_float4(0, 0, 0, 0) : simd_make_float4(mid + right * (-1.75f + 0.0625f * j), 0.5f);
+		float jx = halton(f % phases + 1, 2) - 0.5f, jy = halton(f % phases + 1, 3) - 0.5f;
+		simd_float4x4 vpJit = simd_mul(translation(2 * jx / aw, 2 * jy / ah, 0), vp);
+		Scene sc = {simd_inverse(vpJit), vpJit, simd_make_float4(cam, 0), simd_make_float4(aw, ah, aw, ah), mover};
+		id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+		drawScene(cb, scenePso, color, depth, aw, ah, &sc, nil);
+		[cb commit];
+		Params p;
+		memset(&p, 0, sizeof p);
+		p.invCur = inv;
+		p.prevVP = vp;
+		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
+		p.reproj = simd_mul(p.prevVP, p.invCur);
+		p.input = simd_make_float4(aw, ah, 0, 0);
+		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
+		p.jitter = simd_make_float4(jx, jy, (float) aw / W, (float) ah / H);
+		p.blend = simd_make_float4(0.08f, 1.75f, 32, f == 0 ? 1 : -1);
+		p.misc = simd_make_float4(1, 3, 0, 0);
+		p.sharpen = simd_make_float4(0, 0.18f, 0, 1);
+		p.still = stillOf(cycle, phases, f);
+		mc_taa_resolve(enc, taa, color, depth, nil, out, &p, sizeof p);
+		id<MTLCommandBuffer> c = mc_enc_commit(enc);
+		[c waitUntilCompleted];
+		if (c.error) { printf("GPU error: %s\n", c.error.description.UTF8String); exit(1); }
+		if (j < -1) continue;
+		uint8_t *now = readback(out, ctx->queue);
+		if (j == -1) {
+			compare(now, tr, n, &steady, &bad);
+			free(now);
+			continue;
+		}
+		// where the ball is this frame: where the truth with it differs from the truth without
+		Scene tm = {inv, vp, simd_make_float4(cam, 0), simd_make_float4(W, H, W, H), mover};
+		id<MTLCommandBuffer> mb = [ctx->queue commandBuffer];
+		drawScene(mb, truthPso, truth, nil, W, H, &tm, nil);
+		[mb commit];
+		[mb waitUntilCompleted];
+		uint8_t *with = readback(truth, ctx->queue), *mask = malloc(n);
+		for (int i = 0; i < n; i++) {
+			int e = 0;
+			for (int ch = 0; ch < 3; ch++) e = fmax(e, abs(with[i * 4 + ch] - tr[i * 4 + ch]));
+			mask[i] = e > 8;
+		}
+		free(with);
+		free(masks[KEEP - 1]);
+		memmove(masks + 1, masks, sizeof(masks[0]) * (KEEP - 1));
+		masks[0] = mask; // masks[k]: k frames ago
+		for (int a = 0; a < 4; a++) {
+			int k = ages[a];
+			if (j < k) continue;
+			for (int i = 0; i < n; i++) {
+				if (!masks[k][i] || masks[k - 1][i]) continue; // uncovered k frames ago
+				for (int ch = 0; ch < 3; ch++) err[a] += abs(now[i * 4 + ch] - tr[i * 4 + ch]);
+				count[a]++;
+			}
+		}
+		free(now);
+	}
+	printf("trail   scale %.2f (%2d phases) still cycle %s  error on the ground the ball uncovered, frames +1 %4.1f  +2 %4.1f  +4 %4.1f  +8 %4.1f"
+		"  (settled, no ball: %4.2f)\n", s, phases, cycle ? "on " : "off", err[0] / (3.0 * fmax(count[0], 1)), err[1] / (3.0 * fmax(count[1], 1)),
+		err[2] / (3.0 * fmax(count[2], 1)), err[3] / (3.0 * fmax(count[3], 1)), steady);
+	for (int k = 0; k < KEEP; k++) free(masks[k]);
+	free(tr);
 }
 
 int main(int argc, const char **argv) {
@@ -348,13 +576,17 @@ int main(int argc, const char **argv) {
 				[cb waitUntilCompleted];
 			}
 			int frames = 400, from = 80;
+			int stillMode = getenv("TAASTILL") ? atoi(getenv("TAASTILL")) : 0; // 1: the still camera's path, 2: with the still cycle
+			int phases = (int) fmaxf(8, fminf(32, roundf(8 / (s * s))));
 			NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
 			for (int f = 0; f < frames; f++) {
 				float jx = halton(f % 2 + 1, 2) - 0.5f, jy = halton(f % 2 + 1, 3) - 0.5f;
 				Params p = {simd_inverse(vp), vp, simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w),
 					simd_make_float4(aw, ah, 0, 0), simd_make_float4(W, H, 1.0f / W, 1.0f / H), simd_make_float4(jx, jy, (float) aw / W, (float) ah / H),
-					simd_make_float4(0.08f, 1.25f, 32, f == 0), simd_make_float4(1, 0, 0, 0), simd_make_float4(getenv("NOSHARP") ? 0.0f : 0.3f, 0, 0, 0)};
+					simd_make_float4(0.08f, stillMode ? 1.75f : 1.25f, 32, f == 0 ? 1 : stillMode ? -1 : 0),
+					simd_make_float4(1, 0, 0, 0), simd_make_float4(getenv("NOSHARP") ? 0.0f : 0.3f, 0, 0, 0)};
 				p.reproj = simd_mul(p.prevVP, p.invCur);
+				p.still = stillOf(stillMode == 2, phases, f);
 				mc_taa_resolve(enc, taa, f % 2 ? color2 : color, f % 2 ? depth2 : depth, nil, getenv("NOOUT") ? nil : out, &p, sizeof p);
 				[cbs addObject:mc_enc_commit(enc)];
 				if (cbs.count > 3) [cbs[cbs.count - 4] waitUntilCompleted];
@@ -362,7 +594,20 @@ int main(int argc, const char **argv) {
 			[cbs.lastObject waitUntilCompleted];
 			int n = frames - from;
 			double total = cbs.lastObject.GPUEndTime - cbs[from].GPUStartTime;
-			printf("perf: %dx%d -> %dx%d (scale %.2f): TAAU resolve%s %.3f ms GPU (GPU span / %d frames, queue kept full)\n", aw, ah, W, H, s, getenv("NOOUT") ? "" : " + output", total / n * 1e3, n);
+			printf("perf: %dx%d -> %dx%d (scale %.2f%s): TAAU resolve%s %.3f ms GPU (GPU span / %d frames, queue kept full)\n", aw, ah, W, H, s,
+				stillMode == 2 ? ", still camera, still cycle" : stillMode ? ", still camera" : "", getenv("NOOUT") ? "" : " + output", total / n * 1e3, n);
+			return 0;
+		}
+
+		if (strcmp(argv[2], "ripple") == 0) { // the still camera's ripple and its ghosting, without and with the still cycle
+			static const char *defaults[] = {"1.0", "0.8", "0.67", "0.55"};
+			for (int i = 0; i < (argc > 3 ? argc - 3 : 4); i++) {
+				float s = (float) atof(argc > 3 ? argv[i + 3] : defaults[i]);
+				ripple(ctx, enc, taa, s, 960, 600, 0);
+				ripple(ctx, enc, taa, s, 960, 600, 1);
+				trail(ctx, enc, taa, s, 960, 600, 0);
+				trail(ctx, enc, taa, s, 960, 600, 1);
+			}
 			return 0;
 		}
 

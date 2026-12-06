@@ -56,7 +56,7 @@ public final class ShadeTaa {
 	private static final double TELEPORT = 8;
 	/** Frames further apart than this (a menu, a loading screen) start a fresh history. */
 	private static final long GAP_NANOS = 500_000_000L;
-	private static final int PARAMS = 352; // (1.2.7 candidate 7: + leafNow, leafPrev, leafCam)
+	private static final int PARAMS = 368; // (1.2.7 candidate 7: + leafNow, leafPrev, leafCam; then + still)
 
 	private static @Nullable ShadeTaa instance;
 	private static boolean failed;
@@ -226,6 +226,7 @@ public final class ShadeTaa {
 		} else this.scale = FIXED_FOR_DH ? Math.min(TaaConfig.SCALE, this.allocScale) : TaaConfig.SCALE;
 		this.updateSize();
 		int phases = Math.clamp(Math.round(8 / (this.scale * this.scale)), 8, 32); // ~8 samples per output pixel (MetalFX/FSR guidance)
+		this.phases = phases;
 		this.frame = this.frame % phases + 1;
 		this.jitterX = halton(this.frame, 2) - 0.5f;
 		this.jitterY = halton(this.frame, 3) - 0.5f;
@@ -337,6 +338,8 @@ public final class ShadeTaa {
 	}
 
 	private boolean still;
+	/** The jitter cycle's length this frame, and the frames since the camera last moved (0 while it moves): TaaConfig.stillCycle. */
+	private int phases = 8, stillFrames;
 
 	public boolean swapped() {
 		return this.swapped;
@@ -425,6 +428,7 @@ public final class ShadeTaa {
 			still = d.lengthSqr() < 1e-8 && this.reprojection.equals(this.viewProj, 1e-6f);
 		}
 		this.still = still;
+		this.stillFrames = still ? Math.min(this.stillFrames + 1, 1 << 20) : 0;
 		this.viewProj.invert(this.invViewProj);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long p = stack.nmalloc(16, PARAMS);
@@ -449,6 +453,7 @@ public final class ShadeTaa {
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
 			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
+			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), 0);
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);
