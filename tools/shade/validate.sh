@@ -60,6 +60,8 @@ done
 ./pipecheck compile variants/post.metal || fail=1
 ./pipecheck compile "$METAL/src/main/resources/mcopt/shade/shadow.metal" || fail=1 # shadow pass + coloured-shadow tint pass
 ./pipecheck postex variants/celestial.vs.metal gen_position_tex.fs.metal || fail=1
+./pipecheck postex variants/celestial.vs.metal variants/celestial.fs.metal || fail=1 # the mod's own fragment: a kept sun / moon
+./pipecheck postex variants/celestial.vs.metal variants/hdrcelestial.fs.metal || fail=1
 ./pipecheck poscolor variants/sunrise.vs.metal gen_position_color.fs.metal || fail=1
 ./pipecheck lut variants/sky_lut.metal variants/sky_lut.metal shade_lut_vs shade_lut_fs || fail=1
 # the shadow pass (mcshadow.m): terrain casters and M3 entity casters

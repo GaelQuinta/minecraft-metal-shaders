@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1024 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1200 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -28,7 +28,7 @@ struct ShadeLook {
 	float4x4 celestial;            // 128  rows: world dir -> star space (sun-fixed frame of the tilted sky; stars, Milky Way)
 	float4x4 cloudShadowVP;        // 192  M3 clouds: camera-relative world -> cloud shadow map uv (xy), along the light onto the layer (shade_clouds.metal)
 	float4 sunGeom;    // 256  x sun path tilt (rad), y sun disc angular radius (rad), z moon disc radius (rad), w sun elevation (rad)
-	float4 sunArt;     // 272  rgb art-graded direct light (= ShadeFrame.sunColor after the art layer), w sun/moon crossfade 0..1
+	float4 rainbow;    // 272  x bow colours (1, 0 = legacy), y bow strength over land (1, 0 = sky only), z shower's near edge (blocks), w 0
 	float4 ambientArt; // 288  rgb ambient tint applied to the sky light, w ground-bounce strength
 	float4 bounce;     // 304  rgb ground albedo for bounce light, w cave minimum light
 	float4 grade0;     // 320  x EV bias, y saturation, z vibrance, w (1.1) the water's clarity (its absorption divided by it; was the unused scene contrast)
@@ -95,6 +95,17 @@ struct ShadeLook {
 	// display value, lifted so blacks sit at a paint-like grey instead of black), z the bloom-vignette coupling 0..1 (the
 	// vignette is spared where bloom is bright, so a glowing border keeps its glow), w 0
 	float4 fantasyPost;    // 1152
+	// (pack moon) Minecraft's own sun and moon textures (a resource pack's) while the player keeps them (celestial.vs.metal,
+	// celestial.fs.metal): x > 0 = the moon's texture instead of the sky's disc, at this brightness (mcopt.shade.moon=false,
+	// mcopt.shade.moonTexGain; 0 = the sky's own moon), y the kept sun quad's size (user.sunSize), z the kept moon quad's
+	// (user.moonSize), w (moon halo) the glow around the moon (user.moonHalo; 0 = none). While the moon is kept, sunGeom.z is
+	// its texture's disc (PackMoon): the stars hide behind it
+	float4 user5;          // 1168
+	// (rainbow) x how much of the rainbow shows (0 = none: after rain, with the sun out and low, weather.Rainbow; times
+	// user.rainbow), yz the sun it stands opposite of along the sun's path (x along the world's x, y up the path: the sun it
+	// formed under, not the frame's), w the clouds' base over the eye in shower distances (the eye reaches no drop under clouds
+	// nearer than the shower; 0 = no bow). The sky adds it over its clouds (sky.fs.metal, shadeRainbow in shade_m2.metal)
+	float4 user6;          // 1184
 };
 
 // ShadeLook.tier.y feature bits

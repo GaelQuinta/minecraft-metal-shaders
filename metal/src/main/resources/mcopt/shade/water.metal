@@ -2857,7 +2857,10 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	// the sun's (or moon's) glint: rougher with distance (normals average out: long glitter roads) and in rain; it carries
 	// its own Fresnel, hidden where SSR found something in front of the sky
 	float soft = smoothstep(0.15, 0.85, float(w.shadow));
-	float glintMask = soft * open * (1.0 - hitWeight);
+	// (new moon) by night the glint is the moon's disc mirrored: it follows the disc's brightness (moonDirWorld.w, 0 at the new
+	// moon) over the moonlight's (0.35 + 0.65 phase: the light keeps a floor so new-moon nights aren't black). Before, the new
+	// moon's 35 % lit a full moon road on the water under a sky with no moon
+	float glintMask = soft * open * (1.0 - hitWeight) * shadeGlintDisc(f);
 	float3 glint = float3(0.0);
 #if !defined(SHADE_PRICE_NOGLINT) && !defined(SHADE_WOFF_GLINT) && !defined(SHADE_WOFF_REFL)
 	// (2.0.1 opt) skip GGX roughness/spec and sparkle ALU when shadowed, occluded by SSR hit, or in a cave (glintMask == 0: exact)
@@ -2910,7 +2913,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			}
 		}
 #endif
-		glint = f.sunColor.rgb * min(spec, 60.0) * glintMask;
+		// (moon glint) hidden with the disc behind the clouds where their shadow doesn't reach (shade_clouds.metal shadeGlintClouds)
+		float seen = w.look != nullptr && w.res != nullptr ? shadeGlintClouds(f.lightDirWorld.xyz, *w.look, w.res->cloudDome) : 1.0;
+		glint = f.sunColor.rgb * min(spec, 60.0) * (glintMask * seen);
 	}
 #endif
 
@@ -3068,7 +3073,7 @@ static float4 shadeGlossy(float3 radiance, float alpha, float3 p, float3 n, floa
 	}
 #endif
 	float3 glint = f.sunColor.rgb * min(shadeGgxSpec(n, v, f.lightDirWorld.xyz, 0.03), 40.0) * smoothstep(0.15, 0.85, float(shadow)) * open
-		* (1.0 - hitWeight) * (f.lightDirWorld.w > 0.5 ? 1.0 : 0.3);
+		* (1.0 - hitWeight) * (f.lightDirWorld.w > 0.5 ? 1.0 : 0.3 * shadeGlintDisc(f));
 	// shadeGgxSpec carries water's Fresnel (f0 0.02): glass reflects about twice as much at normal incidence
 	float3 front = radiance * alpha * (1.0 - fres) + refl * fres + glint * 2.0 * wp.tune.z;
 	float outA = alpha + (1.0 - alpha) * fres;

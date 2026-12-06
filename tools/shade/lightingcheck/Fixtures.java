@@ -21,6 +21,13 @@ public class Fixtures {
         f.dimension = name.equals("nether") ? ShadeFrame.DIM_NETHER : name.equals("end") ? ShadeFrame.DIM_END : ShadeFrame.DIM_OVERWORLD;
         return f;
     }
+    /** A frame under the open sky at a sun angle (0 noon, 90 sunset, 180 midnight); shade: the clouds' share of the light (ShadeFrame.cloudShade). */
+    static ShadeFrame at(int sunAngleDeg, float moonPhase, float rain, float thunder, float shade) {
+        ShadeFrame f = frame("night"); double[] d = new double[3]; ShadeSky.celestial(Math.toRadians(sunAngleDeg), d);
+        f.sunDir.set((float)d[0], (float)d[1], (float)d[2]); f.moonDir.set(f.sunDir).negate();
+        f.moonPhase = moonPhase; f.rain = rain; f.thunder = thunder; f.cloudShade = shade; f.updateAtmosphere(0, true);
+        return f;
+    }
     static byte[] pack(ShadeFrame f, ShadeLook l) {
         ByteBuffer b = ByteBuffer.allocateDirect(ShadeFrame.SIZE + ShadeLook.SIZE + 96).order(ByteOrder.LITTLE_ENDIAN);
         f.pack(b.slice(0, ShadeFrame.SIZE)); l.pack(b.slice(ShadeFrame.SIZE, ShadeLook.SIZE), f);
@@ -120,5 +127,82 @@ public class Fixtures {
         }
         Files.writeString(out.resolve("adaptation.csv"), trace);
         System.out.println("OK live setting/save/reset, default, reference cap, adaptation, weather/night/dimension/vision guards and return to Current");
+        // Dark nights (ShadeLook.darkNightEv): every night's exposure sits pinned at the cap, so whatever took light away at night
+        // (the rain, the deck the rain leaves behind, the meter's allowance leaving at dusk before the moon's light is there) read
+        // black. Under the open sky the eye now adapts until the ground's light reaches a level: 0.8 of the same night's clear
+        // midnight and at least the rain's without rain, the rain's in rain (0.0325 before exposure, x1.2 in thunder). Days, clear
+        // midnights, caves and other dimensions keep the exposure they had.
+        System.setProperty(KEY, "current");
+        String[] weathers = {"clear", "under clouds", "rain", "thunder"};
+        for (float phase : new float[] {0f, 0.25f, 0.5f, 1f}) {
+            ShadeFrame mid = at(180, phase, 0, 0, 0);
+            ShadeLook midLook = settle(mid, 1);
+            float midShown = shown(mid, midLook), midGround = midShown * ground(mid);
+            check(midLook.exposureRef == ref(mid, 0), "a clear midnight keeps its exposure at moon phase " + phase + ": " + midLook.exposureRef + " vs " + ref(mid, 0));
+            for (int w = 0; w < 4; w++) {
+                float level = w < 2 ? Math.max(.8f * midGround, .0325f * midShown) : .0325f * midShown * (w == 3 ? 1.2f : 1f), before = 0;
+                for (int deg = 0; deg <= 360; deg += 2) {
+                    String where = " (" + weathers[w] + ", sun angle " + deg + ", moon phase " + phase + ")";
+                    ShadeFrame f = at(deg, phase, w >= 2 ? 1 : 0, w == 3 ? 1 : 0, w >= 1 ? .8f : 0f);
+                    ShadeLook on = settle(f, 1);
+                    float r = on.exposureRef, g = shown(f, on) * ground(f);
+                    ShadeLook off = settle(f, 0);
+                    float r0 = off.exposureRef, g0 = shown(f, off) * ground(f);
+                    check(r >= r0 && r <= r0 * 8.001f, "the eye gains 0 to 3 stops" + where + ": " + r + " vs " + r0);
+                    if (deg <= 80 || deg >= 280) check(r == r0, "the day keeps its exposure" + where + ": " + r + " vs " + r0);
+                    // the ground's light on the picture reaches the level (as far as 3 stops go), and the eye adapts no further than that
+                    check(g >= Math.min(level, g0 * 8f) * .995f, "the ground is held at its level" + where + ": " + g + " vs " + level);
+                    if (r > r0 * 1.0001f) check(g <= level * 1.005f, "the eye adapts no further than the level" + where + ": " + g + " vs " + level);
+                    if (w >= 2 && deg >= 110 && deg <= 250) check(r > r0 * 1.5f, "a rainy night adapts" + where + ": " + r + " vs " + r0);
+                    // the picture never jumps as the light goes: from sunset on the rain's ground falls to its level and stays there
+                    if (w >= 2 && deg > 90 && deg <= 180) check(g < before * 1.01f && g > before / 1.6f, "the rain's ground only darkens toward the night, without a jump" + where + ": " + before + " -> " + g);
+                    before = g;
+                }
+            }
+        }
+        // the levels are below what the moon gives: a full moon's storm stays well under its clear night, and its clouded night under it too
+        ShadeFrame fullClear = at(180, 1f, 0, 0, 0), fullStorm = at(180, 1f, 1, 1, .8f), fullClouds = at(180, 1f, 0, 0, .8f);
+        float clearGround = ref(fullClear, 1) * ground(fullClear);
+        check(ref(fullStorm, 1) * ground(fullStorm) < 0.7f * clearGround, "under the full moon a storm night stays well below the clear one");
+        check(ref(fullClouds, 1) * ground(fullClouds) < 0.85f * clearGround, "under the full moon a clouded night stays below the clear one");
+        // the twilight the meter still covers keeps its exposure: the sun 3 degrees under the horizon, any moon
+        ShadeFrame twilight = at(93, 1f, 0, 0, 0);
+        check(ref(twilight, 1) == ref(twilight, 0), "the twilight keeps its exposure: " + ref(twilight, 1) + " vs " + ref(twilight, 0));
+        // twice the level is one more stop
+        ShadeFrame early = at(110, 0.5f, 0, 0, 0);
+        check(ref(early, 1) > ref(early, 0) * 1.2f && Math.abs(ref(early, 2) / ref(early, 1) - 2f) < 0.01f, "the option at 200 % is one more stop: " + ref(early, 2) + " vs " + ref(early, 1) + " vs " + ref(early, 0));
+        // (a cave: the eye's sky light is smoothed over 1.5 s, after ref's 10 s a trace of the open sky is left)
+        ShadeFrame cave = at(180, 1f, 1, 1, .8f), nether = frame("nether");
+        cave.eyeSkyLight = 0;
+        check(Math.abs(ref(cave, 1) / ref(cave, 0) - 1f) < 1e-4f, "a cave keeps its exposure on a storm night: " + ref(cave, 1) + " vs " + ref(cave, 0));
+        check(ref(nether, 1) == ref(nether, 0), "the Nether keeps its exposure: " + ref(nether, 1) + " vs " + ref(nether, 0));
+        System.clearProperty("mcopt.shade.user.darkAdapt");
+        System.out.println("OK dark nights: the eye adapts under the open sky from dusk to dawn, under clouds and in rain, at every moon phase; days, twilights, clear midnights, caves and the Nether keep their exposure");
+    }
+    /** The look for a frame, once the eye's sky light has settled; adapt: mcopt.shade.user.darkAdapt. */
+    static ShadeLook settle(ShadeFrame f, int adapt) {
+        System.setProperty("mcopt.shade.user.darkAdapt", String.valueOf(adapt));
+        ShadeLook l = new ShadeLook();
+        for (int i = 0; i < 40; i++) { f.updateAtmosphere(0, true); l.update(f, 0, .25f); } // (the game's order: the look grades the frame's light in place)
+        return l;
+    }
+    /** That look's exposure reference. */
+    static float ref(ShadeFrame f, int adapt) {
+        return settle(f, adapt).exposureRef;
+    }
+    /**
+     * The picture's exposure in a dark scene: the reference with what the meter adds to it, all it may (ShadeLook.exposureCfg.y) or
+     * its share (exposureRef.y) of the 4 stops such a scene sits under its key.
+     */
+    static float shown(ShadeFrame f, ShadeLook l) {
+        ByteBuffer b = ByteBuffer.wrap(pack(f, l)).order(ByteOrder.LITTLE_ENDIAN);
+        float up = b.getFloat(ShadeFrame.SIZE + 736 + 4), share = b.getFloat(ShadeFrame.SIZE + 1008 + 4);
+        return l.exposureRef * (float) Math.pow(2, Math.min(up, share * 4f));
+    }
+    /** The light on open ground (the graded light under the clouds' shadow, the sky's, the minimum), as darkNightEv meters it; after ref. */
+    static float ground(ShadeFrame f) {
+        float[] l = f.sky.light, a = f.sky.ambientSky;
+        float y = Math.max(f.sky.lightDir[1], 0), t = Math.max(0, Math.min(1, (y - .04f) / .14f)), shade = f.cloudShade * t * t * (3 - 2 * t);
+        return (.2126f * l[0] + .7152f * l[1] + .0722f * l[2]) * y * (1 - shade) + .2126f * a[0] + .7152f * a[1] + .0722f * a[2] + f.minAmbient;
     }
 }
