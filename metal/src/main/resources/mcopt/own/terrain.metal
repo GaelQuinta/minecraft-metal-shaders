@@ -1690,9 +1690,10 @@ constant bool FAT [[function_constant(2)]];
 constant bool CPU_CLIP [[function_constant(3)]];
 
 static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
-	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0));
+	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0),
+	bool seam = false);
 static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, constant Projection &proj, constant Globals &g,
-	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0));
+	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0), bool seam = false);
 
 // -Dmcopt.own.mesh.qrec (OWN_QREC, prepended by OwnTerrain; OwnQrec): every solid / cutout quad id is a 40-byte record id, and
 // its corner c is decoded into exactly the compact vertex it replaces. Words: 0 corner selections (bits 3c + axis: x / y / z takes
@@ -2015,13 +2016,19 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	// (mcopt-shade 1.2.7) waving foliage: the cutout kinds' displacement, camera-relative
 	float swA = 0.0;
 	float3 disp = F_SWAY ? ownSway(vi, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA) : float3(0);
+#ifdef OWN_WATER_SEAMS
+	// (OwnWaterMerge) a lake's seam: a quad of the units listed apart, meta bit 19 (ownShade draws it a fraction of a pixel wide)
+	bool seam = TRANSLUCENT && !QUADS && (meta & (1u << 19)) != 0;
+#else
+	const bool seam = false;
+#endif
 	if (F_ORACLE) {
-		VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp);
+		VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 		ov.oracleUnit = unitRec;
 		if (quad == 0 && corner == 0 && unitRec != 0xffffffffu) oracleKept[unitRec] = oracleFrame;
 		return ov;
 	}
-	VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp);
+	VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	// (mcopt-shade 1.2.8) the coloured block light at this vertex (only where vanilla's block light reaches)
 	if (F_VARY && ov.shadeLight.x >= 0.02h) {
@@ -2065,7 +2072,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 
 // one arena vertex as vanilla's terrain.vsh shades it (own_vs, own_mesh); rel: its section-relative position
 static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
-	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp) {
+	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	Vtx v;
 	if (OWN_REC && COMPACT && !TRANSLUCENT) {
 		v = ownQrec(arenaRaw, vi >> 2, vi & 3);  // (solid / cutout: vi = record id * 4 + corner)
@@ -2085,12 +2092,12 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 	} else {
 		v = ((device const Vtx *) arenaRaw)[vi];
 	}
-	return ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp);
+	return ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 }
 
 // a vertex as vanilla's terrain.vsh shades it (ownVertex's fetched one, or own_vs' from a quad record)
 static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, constant Projection &proj, constant Globals &g,
-	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp) {
+	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {
@@ -2100,7 +2107,39 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 #endif
 	rel = float3(v.pos);
 	int3 cbp = int3(g.CameraBlockPos);
+#ifdef OWN_WATER_SEAMS
+	// (OwnWaterMerge) a lake's seam (seam: own_vs has it from the unit's record): its vertices are stored half a block to either
+	// side of the seam's line, a block line; their colour's alpha says which (254 / 253: the line runs along z, the vertex at
+	// x + / -; 252 / 251: along x, at z + / -). They are drawn OWN_WATER_SEAMS pixels to that side of it, half a block at most: the
+	// pixels the rasterizer may leave open over the line lie within its vertex rounding of it (tools/shade/tjunction.m: none left
+	// from 1/256 pixel up, some at 1/1024), and a seam half a block wide put 19 % more fragments through the water's stage than
+	// the lake has.
+	float seamSide = 0.0;
+	float3 seamAcross = float3(0.0), seamAt = float3(v.pos);
+	if (seam) {
+		seamSide = (v.color.a & 1) == 0 ? 1.0 : -1.0;
+		seamAcross = v.color.a >= 253 ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+		seamAt -= seamSide * 0.5 * seamAcross;  // (on the line: where a face's vertex there is, to the bit)
+	}
+	float3 pos = seamAt + float3(origin - cbp) + float3(g.CameraOffset) + disp;  // (disp: mcopt-shade's waving foliage, else 0)
+	if (seamSide != 0.0) {
+		float4x4 m = CPU_CLIP ? df.clip : proj.ProjMat * t.ModelViewMat;
+		float4 c = m * float4(pos, 1.0), ca = m * float4(seamAcross, 0.0), cl = m * float4(seamAcross.zyx, 0.0);
+		float w = 0.5;  // (a line point at or behind the eye's plane: the stored width)
+		if (c.w > 1e-3) {
+			// pixels a block at the line point, across the line and along it (the projection's derivative); across, the part square
+			// to the line as the screen shows it
+			float2 da = (ca.xy * c.w - c.xy * ca.w) / (c.w * c.w) * (0.5 * g.ScreenSize);
+			float2 dl = (cl.xy * c.w - c.xy * cl.w) / (c.w * c.w) * (0.5 * g.ScreenSize);
+			float ll = length(dl);
+			float perp = ll > 1e-6 ? abs(da.x * dl.y - da.y * dl.x) / ll : length(da);
+			w = min(0.5, OWN_WATER_SEAMS / max(perp, 1e-6));
+		}
+		pos += seamSide * w * seamAcross;
+	}
+#else
 	float3 pos = float3(v.pos) + float3(origin - cbp) + float3(g.CameraOffset) + disp;  // (disp: mcopt-shade's waving foliage, else 0)
+#endif
 	if (CPU_CLIP) o.pos = df.clip * float4(pos, 1.0);
 	else o.pos = (proj.ProjMat * t.ModelViewMat) * float4(pos, 1.0);
 	o.pos.y = -o.pos.y;  // the backend's row order (SPIRV-Cross flip_vert_y)
@@ -2129,6 +2168,10 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	o.shadePos = pos;
 	o.shadeLight = half2(saturate(float2(int2(v.uv2)) / 240.0));
 	putColor(o, float4(v.color) / 255.0);
+#ifdef OWN_WATER_SEAMS
+	// (a seam's mark for the water's stage: an alpha below 0, which no vertex colour has, nor any blend of them)
+	if (seam) putColor(o, float4(float3(v.color.rgb) / 255.0, -1.0));
+#endif
 #else
 	float2 luv = clamp(float2(int2(v.uv2)) / 256.0 + 0.5 / 16.0, float2(0.5 / 16.0), float2(15.5 / 16.0));
 	putColor(o, VS_MODE == 1 ? float4(v.color) / 255.0 : float4(v.color) / 255.0 * lightmap.sample(lightSampler, luv, level(0.0)));

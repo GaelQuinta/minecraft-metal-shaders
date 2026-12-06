@@ -148,10 +148,19 @@ public final class ShadeMsl {
 	}
 
 	public static String ownFragmentSource(boolean translucent, int leanBits) {
+		return ownFragmentSource(translucent, leanBits, false);
+	}
+
+	/**
+	 * waterSeams: own's translucent layer holds lakes merged into rectangles and their seams (OwnWaterMerge): the translucent stage
+	 * then knows a seam's mark and maps the stand-in's sprite by the block (SHADE_WATER_SEAMS).
+	 */
+	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
 		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
+			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
 			+ prelude() + ShadeWeather.prelude(translucent)

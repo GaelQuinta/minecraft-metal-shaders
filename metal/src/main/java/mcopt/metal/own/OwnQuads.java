@@ -733,6 +733,14 @@ public final class OwnQuads {
 		this.layers[1].reset();
 		this.fluidVertex = 0;
 		this.groups = null;
+		this.seams = 0;
+	}
+
+	/** OwnWaterMerge: how many of this compile's translucent quads, its last, are a lake's seams (listed apart: OwnTerrain.storeTranslucent). */
+	int seams;
+
+	public int seams() {
+		return this.seams;
 	}
 
 	/** -Dmcopt.own.mesh.tieGroups: this compile's identical-corner groups (OwnTieGroups.build's mesh-relative form), or null. */

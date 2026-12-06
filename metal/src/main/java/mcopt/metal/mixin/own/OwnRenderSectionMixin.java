@@ -58,7 +58,9 @@ abstract class OwnRenderSectionMixin {
 				cir.setReturnValue(true);
 				return;
 			}
-			own.storeTranslucent(key, vertexBuffer, indexBuffer);
+			// (OwnWaterMerge: the compile's seams, the layer's last quads, go out of the sorted order)
+			mcopt.metal.own.OwnQuads compiled = key instanceof mcopt.metal.own.OwnQuadHolder h ? h.mcopt$quads() : null;
+			own.storeTranslucent(key, vertexBuffer, indexBuffer, compiled == null ? 0 : compiled.seams());
 		} else {
 			if (vertexBuffer == null) return;
 			// -Dmcopt.own.mesh: our mesher's quads (the MeshData is a placeholder)

@@ -113,7 +113,8 @@ public final class OwnMesher {
 		}
 		for (Map.Entry<ChunkSectionLayer, BufferBuilder> entry : startedLayers.entrySet()) {
 			ChunkSectionLayer layer = entry.getKey();
-			MeshData mesh = entry.getValue().build();
+			// (a lake's faces merged, with their seams: OwnWaterMerge)
+			MeshData mesh = OwnWaterMerge.ON && layer == ChunkSectionLayer.TRANSLUCENT ? OwnWaterMerge.build(entry.getValue(), builders.buffer(layer), quads) : entry.getValue().build();
 			if (mesh != null) {
 				if (layer == ChunkSectionLayer.TRANSLUCENT) results.transparencyState = mesh.sortQuads(builders.buffer(layer), vertexSorting);
 				results.renderedLayers.put(layer, mesh);
@@ -155,23 +156,33 @@ public final class OwnMesher {
 		OwnBlockRenderer ownRenderer = own != null && OwnBlockRenderer.ON ? OwnBlockRenderer.get(ambientOcclusion, blockColors) : null;
 		if (ownRenderer != null) ownRenderer.qrecSink = OwnQrec.ON ? quads : null;
 		VertexConsumer[] translucent = new VertexConsumer[1];
+		// mcopt-shade: a lake's flat faces merged into rectangles (not in verify mode: vanilla's is a quad a block)
+		OwnWaterMerge merge = OwnWaterMerge.ON && startedLayers != null ? OwnWaterMerge.begin() : null;
 		// mcopt-shade (1.2.8, issue #61): a rooted plant's solid quads in the cutout layer, where the foliage sways (ShadeFoliage.rootedPlant)
 		boolean[] plant = new boolean[1];
 		BlockQuadOutput quadOutput = (x, y, z, quad, instance) -> {
 			ChunkSectionLayer layer = quad.materialInfo().layer();
 			if (layer == ChunkSectionLayer.SOLID) quads.put(plant[0] ? 1 : 0, x, y, z, quad, instance);
 			else if (layer == ChunkSectionLayer.CUTOUT) quads.put(1, x, y, z, quad, instance);
-			else if (startedLayers != null) translucent(startedLayers, builders, translucent).putBlockBakedQuad(x, y, z, quad, instance);
+			else if (startedLayers != null) {
+				if (merge != null) merge.other();
+				translucent(startedLayers, builders, translucent).putBlockBakedQuad(x, y, z, quad, instance);
+			}
 		};
 		BlockQuadOutput opaqueQuadOutput = (x, y, z, quad, instance) -> quads.put(0, x, y, z, quad, instance);
 		FluidRenderer.Output fluidOutput = layer -> layer == ChunkSectionLayer.SOLID ? quads.fluid[0]
 			: layer == ChunkSectionLayer.CUTOUT ? quads.fluid[1]
-			: startedLayers != null ? translucent(startedLayers, builders, translucent) : Discard.INSTANCE;
+			: startedLayers == null ? Discard.INSTANCE
+			: merge != null ? merge.through(translucent(startedLayers, builders, translucent)) : translucent(startedLayers, builders, translucent);
 		// mcopt-shade (1.2.4, issue #9): water lit per corner, not one flat value per block (not in verify mode: vanilla's is flat)
 		mcopt.metal.shade.terrain.ShadeFluidLight[] fluidLight = new mcopt.metal.shade.terrain.ShadeFluidLight[1];
 		if (mcopt.metal.shade.terrain.ShadeFluidLight.ON && startedLayers != null) fluidOutput = mcopt.metal.shade.terrain.ShadeFluidLight.wrap(fluidOutput, level, minPos, fluidLight);
 		// With Fabric API's renderer API loaded, blocks go through its renderer as Fabric API's own compile patch does
-		OwnApi.Mesher api = OwnApi.mesher(ambientOcclusion, blockColors, quads, () -> startedLayers != null ? translucent(startedLayers, builders, translucent) : Discard.INSTANCE);
+		OwnApi.Mesher api = OwnApi.mesher(ambientOcclusion, blockColors, quads, () -> {
+			if (startedLayers == null) return Discard.INSTANCE;
+			if (merge != null) merge.other();
+			return translucent(startedLayers, builders, translucent);
+		});
 		// BlockPos.betweenClosed's order (x fastest, then y, then z) with its one mutable cursor, without the iterator
 		BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 		int minX = minPos.getX(), minY = minPos.getY(), minZ = minPos.getZ();
@@ -193,6 +204,7 @@ public final class OwnMesher {
 					FluidState fluidState = blockState.getFluidState();
 					if (!fluidState.isEmpty()) {
 						if (fluidLight[0] != null) fluidLight[0].water = fluidState.is(net.minecraft.tags.FluidTags.WATER);
+						if (merge != null) merge.fluid(fluidState, fluidModelSet);
 						fluidRenderer.tesselate(level, pos, fluidOutput, blockState, fluidState);
 					}
 					plant[0] = PLANT_CUTOUT && startedLayers != null && mcopt.metal.shade.ShadeFoliage.rootedPlant(blockState);
@@ -218,6 +230,8 @@ public final class OwnMesher {
 			}
 		}
 		BlockModelLighter.clearCache();
+		// (while the region is open: the faces beside the section's borders are read from it)
+		if (merge != null) merge.analyze(level, fluidModelSet, minPos);
 		if (own != null) own.release();
 		// (verify reads it too: our visibility is compared with vanilla's)
 		results.visibilitySet = ownVis != null ? ownVis.resolve() : visGraph.resolve();
