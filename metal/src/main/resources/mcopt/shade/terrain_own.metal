@@ -638,7 +638,11 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (vertexColor.a < -0.5) {
 		if (!waterFull) {
 			discard_fragment();
+#ifdef MCOPT_GI
+			return soColor(float4(0.0));
+#else
 			return float4(0.0);
+#endif
 		}
 		vertexColor.a = 1.0;
 	}
