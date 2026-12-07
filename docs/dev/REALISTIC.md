@@ -7,7 +7,8 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 0 | `mcbench-run --resourcepack <zip\|dir>\|none`, `mcbench-setup-official` (no Prism) | done, used in the runs below |
 | 1 | the style, the rest of labPBR, SSR on glossy blocks | done, seen and timed in the game |
 | 2 | soft block edges (shading from the block occupancy) | done, seen and timed in the game |
-| 3 | GTAO with bent normals (quality, ultra) | open |
+| 3 | GTAO (quality, ultra, Realistic) | done, seen and timed in the game (no bent normals yet) |
+| 3b | natural terrain: the top corners of exposed natural blocks lowered in the mesher (slopes for steps; render only, collision stays blocky) | open (user's choice 2026-12-07: this rather than full marching cubes) |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 
 ## What phase 1 changed
@@ -57,6 +58,39 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
   code compiles under `SHADE_DL_OCC` (set with the module and its occlusion), which unlike `SHADE_DYNLIGHT` stays in the
   `SHADE_LEAN_NODL` variants. Without the dynamic lights module the edges are off.
 - Default: strength 1 with the Realistic style, 0 with the others.
+
+## Phase 3: GTAO (`mcopt.shade.ao`, `.radius`, `.slices`, `.steps`, `.thickness`, `.blend`, `.maxDist`)
+
+- `ao.metal` + `mcao.m` + `shade/ao/` (ShadeAo, AoNative, AoLook): a before-tonemap hook (order 50) computes GTAO
+  (Jimenez et al. 2016, our own code) at half the world target from the main depth (normals from depth, 2 slices x 4
+  steps on ultra / 3 below, radius 1.75 blocks, thickness 1.5), a depth-aware cross filter and a temporal blend (0.15)
+  into an RG16F history (AO, view depth). Drawn in the live part only (TAAU dynamic resolution).
+- The next frame's terrain reads it (`ShadeResources.aoHist`, slot 16, SHADE_RESOURCES 17; `ShadeLook.ao` at 1264:
+  strength, live fraction; SIZE 1280 = the ring slot's room) at the point's reprojection where the view depth agrees,
+  and `shadeLit2(..., aoAmb)` darkens sky, bounce, block light and minimum only, with GTAO's multi-bounce fit.
+- Default: strength 1 with Realistic or from the quality preset up. Offline: a compile of the library as ShadeAo builds
+  it (prelude + ao.metal) and both pipelines (scratch tool, not in tools/).
+
+## Optimising Ultra with the pack (after phase 3)
+
+Same-run A/B on the route (ultra, 3024x1964, DRS off; runs opt2, ao1, opt3):
+
+| Block | Cost |
+|---|---|
+| labPBR maps (normal 1.1, specular 2.0-2.3, glossy SSR 0.75) | 4.5 ms |
+| water SSR (ultra: 32 steps, 512 blocks) | 2.6 ms |
+| volumetric clouds | 2.3 ms |
+| VL scale 0.5 -> 0.25 saves | 1.0 ms |
+| GTAO | 1.1 ms (3 instead of 4 steps: no measurable difference) |
+| dynamic lights | ~0 |
+| PBR maps with one tap instead of RGSS (`mcopt.shade.pbr.singleTap`) | 0.07 ms: not the bottleneck (key kept, default off) |
+| specular: skip the sky LUT past roughness 0.625 and the cloud dome past 0.75 (exact) | 2.25 -> 2.0 ms (noise level) |
+
+Dynamic resolution (`mcopt.shade.scaleMin=0.67`, now in `profile=realistic`): ultra 20 ms (~50 fps), quality 19 ms
+(~52 fps) at scale 0.67 (runs drs1, drs2). 27 -> 20 ms for 0.45x the pixels: most of the frame does not scale with the
+render scale here. Not yet found where; candidates: the shadow cascades and the terrain's geometry, the output-size
+passes (TAA, bloom, final, XDR). Runs final-a/final-b could not enter fullscreen (CGDisplaySwitchToMode error: the Mac was
+probably locked) and benched at 3024x1382: not comparable.
 
 ## Checks run (M4 Pro, no game)
 

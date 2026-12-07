@@ -178,8 +178,10 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 //
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
 // float3(0.0), and the rim is then skipped by its own guard.
+// (realistic) aoAmb: ambient occlusion (GTAO, ao.metal) on the ambient terms only: sky, bounce fill, block light and the
+// minimum; 1 = none (every caller but the terrain's)
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
-                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0)) {
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half aoAmb = 1.0h) {
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nl = half(dot(float3(n), Ld));
@@ -231,7 +233,14 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	}
 	half face = half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y));
 	if (L.look2a.y > 0.0 && !thin) face *= half(1.0 - L.look2a.y * look2Near * (1.0 - abs(float(n.y)))); // (1.2.9 look pass) side faces darker
-	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
+	half3 indirect = ambient + fill + torch + minimum;
+	if (aoAmb < 1.0h) {
+		// GTAO's multi-bounce fit (Jimenez et al. 2016): light bounced inside the occluded corner by a bright albedo gives back part of what AO takes
+		half rho = dot(albedo, half3(0.2126h, 0.7152h, 0.0722h));
+		half a = 2.0404h * rho - 0.3324h, b = -4.7951h * rho + 0.6417h, c = 2.7552h * rho + 0.6903h;
+		indirect *= max(aoAmb, ((a * aoAmb + b) * aoAmb + c) * aoAmb);
+	}
+	float3 lit = float3(albedo) * float3((direct + indirect) * face);
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through
 	// the thin blades, in the light's colour partly tinted by the plant's own hue (look2a.z: a yellow-green glow), plants x1, leaves x0.5
 	if ((thin || foliage) && L.look2a.x > 0.0 && !SHADE_CAMERA_UNDERWATER(f))

@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (occOrigin at 1248 = 1264 bytes). */
-	public static final int SIZE = 1264;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (ao at 1264 = 1280 bytes: the ring slot's room, ShadeBindings). */
+	public static final int SIZE = 1280;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -63,7 +63,9 @@ public final class ShadeLook {
 		PBR2 = 1216,
 		// (realistic) x the roughness-aware Fresnel of the labPBR specular, y the soft edges' strength, z their width (blocks), w
 		// reserved (shade_look.metal pbr3); OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
-		PBR3 = 1232, OCC_ORIGIN = 1248;
+		PBR3 = 1232, OCC_ORIGIN = 1248,
+		// (realistic) x the ambient occlusion's strength on the terrain (0 = none: no history from last frame), yzw reserved
+		AO = 1264;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -651,13 +653,16 @@ public final class ShadeLook {
 		// (realistic) x: the labPBR specular's Fresnel damped by roughness at grazing angles (Lagarde 2011), as the puddles' film
 		// already is. Without it a rough, normal-mapped surface (leaves, grass: roughness ~0.85) turns sky-coloured wherever its
 		// normals graze the view: a frost-like speckle (Optimum Realism, 2026-12-07). Default on with the Realistic style only.
-		put4(b, PBR3, ShadePbr.extra("roughFresnel", Realistic.style()), 0f, 0f, 0f);
+		// w: the labPBR maps with one tap where the colour takes RGSS's four (mcopt.shade.pbr.singleTap, live)
+		put4(b, PBR3, ShadePbr.extra("roughFresnel", Realistic.style()), 0f, 0f, Live.b("mcopt.shade.pbr.singleTap", false) ? 1f : 0f);
 		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
 		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
 		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
 		b.putFloat(PBR3 + 4, edges).putFloat(PBR3 + 8, Realistic.edgeWidth());
 		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
 			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
+		// (realistic) the ambient occlusion (ao.metal, ShadeAo: last frame's, at ShadeResources.aoHist)
+		put4(b, AO, mcopt.metal.shade.ao.AoLook.strength, 0f, mcopt.metal.shade.ao.AoLook.fracX, mcopt.metal.shade.ao.AoLook.fracY);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

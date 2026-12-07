@@ -206,7 +206,7 @@ static inline float3 soPbrSss(half3 albedo, half3 n, half sky, half shadow, floa
 #else
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
-static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
+static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr, half aoG,
 	float4 texel, half3 albedo, half3 tint, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half3 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
@@ -274,7 +274,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-			shadeLook2Near(p, sl), p);
+			shadeLook2Near(p, sl), p, aoG);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		if (pbr && sl.pbr2.z > 0.0 && !dims && !thin && !foliage && shadow > 0.0h) {
@@ -336,13 +336,17 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 					F = mix(F, soConductorFresnel(nv, SO_METAL_N[gid - 230u], SO_METAL_K[gid - 230u]) * detail, hard);
 				}
 				float3 R = reflect(V,N);
-				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
-				    sf.ambientSky.rgb, saturate(rough*1.6));
+				// (realistic, 2026-12-07 opt) the sky LUT and the cloud dome are read only where they count: past roughness
+				// 0.625 the ambient colour replaces the LUT entirely, past 0.75 the clouds' weight is 0 (exactly the same
+				// result; most of a pack's blocks are that rough: grass 0.92)
+				float skyMix = saturate(rough*1.6);
+				float3 env = skyMix < 1.0 ? mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
+				    sf.ambientSky.rgb, skyMix) : sf.ambientSky.rgb;
 				float open = float(shadeSkyCurve(skyLight));
 				// Off-screen cloud reflections on glossy PBR surfaces (roughness-attenuated, cave-safe via open).
-				if (!dims && R.y > 0.005 && open > 0.001) {
+				float cloudW = (1.0 - smoothstep(0.15, 0.75, rough)) * saturate(open);
+				if (!dims && R.y > 0.005 && open > 0.001 && cloudW > 0.0) {
 					float4 dc = shadeCloudsDome(R, sl, sr.cloudDome);
-					float cloudW = (1.0 - smoothstep(0.15, 0.75, rough)) * saturate(open);
 					env = mix(env, env * dc.a + dc.rgb, cloudW);
 				}
 				// Nether/End have their own ambient environment, even with zero vanilla skylight.
@@ -463,7 +467,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !water;
 	if (pbr) {
 		if (abs(sl.user3.y) > 0.0) {
-			float4 nm = useRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			float4 nm = (useRgss == 1 && sl.pbr3.w < 0.5) ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 			float2 xy = nm.rg * 2.0 - 1.0;
 			if (all(abs(nm.rg - 128.0 / 255.0) < 0.001)) xy = float2(0.0);
@@ -479,13 +483,13 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y), 1.0));
 		}
 		if (sl.user3.z > 0.0 || sl.user3.w > 0.0 || sl.pbr2.y > 0.0 || sl.pbr2.z > 0.0)
-			materialS = useRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			materialS = (useRgss == 1 && sl.pbr3.w < 0.5) ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 	}
 #else
 	const bool pbr = false;
 #endif
-	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb),
+	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, 1.0h, texel, albedo, half3(vertexColor.rgb),
 		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -742,7 +746,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !waterFull && !water;
 	if (pbr) {
 		if (abs(sl.user3.y) > 0.0) {
-			float4 nm = g.UseRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			float4 nm = (g.UseRgss == 1 && sl.pbr3.w < 0.5) ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 			float2 xy = nm.rg * 2.0 - 1.0;
 			// Make the canonical flat 128,128 exactly neutral.
@@ -759,7 +763,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y),1.0));
 		}
 		if (sl.user3.z > 0.0 || sl.user3.w > 0.0 || sl.pbr2.y > 0.0 || sl.pbr2.z > 0.0)
-			materialS = g.UseRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			materialS = (g.UseRgss == 1 && sl.pbr3.w < 0.5) ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 	}
 #endif
@@ -770,6 +774,20 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	    && !waterFull
 #endif
 	    ) materialN = shadeEdgeNormal(p, n, materialN, dpx, dpy, dlOcc, sf, sl);
+#endif
+	// (realistic, mcopt.shade.ao) last frame's ambient occlusion (ao.metal) where this point was then, if the depth agrees
+	half aoG = 1.0h;
+#if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+	if (sl.ao.x > 0.0 && !water) {
+		float4 ac = sl.prevViewProjNoJitter * float4(p, 1.0);
+		if (ac.w > 0.05) {
+			float2 auv = ac.xy / ac.w * 0.5 + 0.5;
+			if (all(auv > float2(0.0)) && all(auv < float2(1.0))) {
+				float2 ah = float2(sr.aoHist.sample(shadeSsrLinear, auv * sl.ao.zw, level(0.0)).xy); // (zw: its live part)
+				if (abs(ah.y - ac.w) < 0.05 * ac.w + 0.15) aoG = half(pow(saturate(ah.x), sl.ao.x));
+			}
+		}
+	}
 #endif
 #endif
 	float3 radiance;
@@ -927,7 +945,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 		false,
 #endif
-		texel, albedo,
+		aoG, texel, albedo,
 #ifdef SHADE_OWN_TRANSLUCENT
 		tint,
 #else

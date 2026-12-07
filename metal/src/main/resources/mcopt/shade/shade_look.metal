@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1264 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1280 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -119,11 +119,14 @@ struct ShadeLook {
 	float4 pbr2;           // 1216
 	// (realistic) x the labPBR specular's roughness-aware Fresnel (0 = plain Schlick, which turns rough normal-mapped leaves and
 	// grass sky-coloured at grazing angles), y the soft block edges' strength (shade_edges.metal; 0 = off), z their band width in
-	// blocks, w reserved
+	// blocks, w 1 = the labPBR maps sampled with one tap even where the colour takes RGSS's four (mcopt.shade.pbr.singleTap)
 	float4 pbr3;           // 1232
 	// (realistic, soft edges) the dynamic lights' block occupancy window that buffer(22) holds: xyz its min block corner
 	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off
 	int4 occOrigin;        // 1248
+	// (realistic) x the ambient occlusion's strength (ao.metal, ShadeAo; 0 = none: ShadeResources.aoHist holds no last frame),
+	// y reserved, zw the part of aoHist that frame drew (its live size / its size: TAAU dynamic resolution)
+	float4 ao;             // 1264
 };
 
 // ShadeLook.tier.y feature bits
@@ -166,6 +169,7 @@ struct ShadeResources {
 	texture2d<half> cloudDome;   // 13 M3 clouds: RGBA16F (scattered light before exposure, transmittance) by direction, upper hemisphere
 	texture2d<half> cloudScreen; // 14 M3 clouds: RGBA16F the same for this frame's view (no TAA jitter), reconstructed history
 	texture2d<half> waterSwell;  // 15 (2.0.1 opt) RGBA16F 256^2 mipmapped baked sea swell (xy unit slope, z height, w |slope|^2 for Toksvig variance)
+	texture2d<half> aoHist;      // 16 (realistic) RG16F last frame's ambient occlusion (x AO, y view depth along last frame's unjittered view axis), half size (ao.metal; ShadeAo)
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
