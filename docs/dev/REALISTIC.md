@@ -86,8 +86,9 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 - Seen (runs smooth1-smooth4): grass terraces become rolling slopes, cliff tops rounded, plants and torches follow the
   ground. Left: steps that run diagonally to the grid keep a zigzag in their shading (the former risers become slopes of
   another orientation with their own vanilla AO); only a re-triangulation (marching cubes) would remove it.
-- Not measured: the meshing cost (cells and corners per section on the compile threads) and the frame cost (more quads in
-  the any-facing bucket, which the facing cull can't skip). Collision stays blocky (up to 3/4 block).
+- Frame cost: none measurable (run smooth-cost, route, ultra native, DRS off: 28.20 ms on / 28.24 ms off, 2 phases each),
+  though the sloped quads land in the any-facing bucket the facing cull can't skip. Not measured: the meshing cost on the
+  compile threads (22^3 cells and 21^3 corners per section). Collision stays blocky (up to 3/4 block).
 - On in `profile=realistic`, off otherwise.
 
 ## Optimising Ultra with the pack (after phase 3)
