@@ -64,6 +64,7 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+	half3 shadeNrm [[function_constant(SO_VARY)]];    // (natural terrain) the ground's smooth normal, else 0 (own_vs)
 #ifdef SHADE_COLOR_LIGHT
 	half3 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
 #endif
@@ -630,6 +631,17 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	half amax = max(max(a.x, a.y), a.z);
 	bool thin = amax < 0.9h; // crossed plants and other slanted cutouts
 	if (!thin) n = half3(a.x == amax ? sign(n.x) : 0.0h, a.x != amax && a.y == amax ? sign(n.y) : 0.0h, a.x != amax && a.y != amax ? sign(n.z) : 0.0h);
+#ifndef SHADE_OWN_TRANSLUCENT
+	// (realistic, natural terrain: OwnSmooth) the ground's smooth normal where its quad carries one: it shades (and offsets the
+	// shadow lookup) in the triangle's place, so the slopes show no triangles. Ground, not a plant: a slope steeper than the
+	// snap above (~26 degrees) was lit as a two-sided cutout before.
+	half3 smoothNrm = in.shadeNrm;
+	bool smoothN = dot(smoothNrm, smoothNrm) > 0.01h;
+	if (smoothN) {
+		n = normalize(smoothNrm);
+		thin = false;
+	}
+#endif
 	// outside the overworld: vanilla's lightmapped colour, unless the dims module (M3, shade_dims.metal) lights it below
 #ifdef SHADE_LEAN_OW
 	const bool dims = false;
@@ -769,7 +781,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #if defined(SHADE_DL_OCC) && !defined(SHADE_OWN_TRANSLUCENT)
 	// (realistic, mcopt.shade.edges) soft block edges: the shading normal turns round the outside edges of full blocks
-	if (sl.occOrigin.w != 0 && !thin && !foliage && !water
+	if (sl.occOrigin.w != 0 && !thin && !foliage && !water && !smoothN
 #ifdef SHADE_WATER
 	    && !waterFull
 #endif

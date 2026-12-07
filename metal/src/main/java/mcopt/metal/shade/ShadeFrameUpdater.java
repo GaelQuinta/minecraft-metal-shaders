@@ -56,6 +56,7 @@ public final class ShadeFrameUpdater {
 	/** (realistic, phase 3b) The natural terrain switch as last seen (a change remeshes). */
 	private static boolean smoothSeen, lastSmooth;
 	private static float lastSmoothAmount = 1f;
+	private static int lastSmoothShape;
 	private static final double[] DIR = new double[3];
 	private static final float[] MOON_BRIGHTNESS = {1f, 0.75f, 0.5f, 0.25f, 0f, 0.25f, 0.5f, 0.75f};
 
@@ -300,13 +301,17 @@ public final class ShadeFrameUpdater {
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		mcopt.metal.shade.ao.ShadeAo.frame(); // (realistic) last frame's ambient occlusion for this frame's terrain (before LOOK.pack)
-		// (realistic, phase 3b) natural terrain switched (mcopt.own.mesh.smooth, live): every section meshed again
+		// (realistic, phase 3b) natural terrain switched (mcopt.own.mesh.smooth, live): every section meshed again; also when its
+		// amount, passes, smooth shading (.normals) or vanilla's AO on it (.vanillaAo) change
 		boolean smooth = Live.b("mcopt.own.mesh.smooth", false);
 		float smoothAmount = Live.f("mcopt.own.mesh.smooth.amount", 1f);
-		if (smoothSeen && (smooth != lastSmooth || (smooth && smoothAmount != lastSmoothAmount))) rebuildChunks();
+		int smoothShape = Live.i("mcopt.own.mesh.smooth.passes", 2) | (Live.b("mcopt.own.mesh.smooth.normals", true) ? 16 : 0)
+			| (Live.b("mcopt.own.mesh.smooth.vanillaAo", false) ? 32 : 0);
+		if (smoothSeen && (smooth != lastSmooth || (smooth && (smoothAmount != lastSmoothAmount || smoothShape != lastSmoothShape)))) rebuildChunks();
 		smoothSeen = true;
 		lastSmooth = smooth;
 		lastSmoothAmount = smoothAmount;
+		lastSmoothShape = smoothShape;
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
 		LOOK.pack(ShadeBindings.currentLook(), f);
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);

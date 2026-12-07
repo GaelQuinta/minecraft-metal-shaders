@@ -109,7 +109,10 @@ final class OwnFrapi implements OwnApi.Mesher {
 				light[v] = quad.lightmap(v);
 			}
 			// mcopt-shade (issue #76): route a rooted plant's solid quads to cutout under FRAPI too, matching OwnMesher's non-FRAPI path
-			this.quads.layers[layer == ChunkSectionLayer.SOLID && !this.cutoutPlant ? 0 : 1].quad(p, abgr, uv, light);
+			OwnQuads.Layer l = this.quads.layers[layer == ChunkSectionLayer.SOLID && !this.cutoutPlant ? 0 : 1];
+			// mcopt-shade (realistic, natural terrain): moved and smooth-shaded as OwnQuads.put does (phase 3b had left this path cubic)
+			if (this.quads.smooth != null) this.quads.smoothQuad(l, p, abgr, false, null);
+			l.quad(p, abgr, uv, light);
 			return;
 		}
 		VertexConsumer sink = this.translucentSink;

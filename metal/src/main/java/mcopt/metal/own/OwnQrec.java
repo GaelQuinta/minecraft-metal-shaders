@@ -13,7 +13,9 @@ import org.lwjgl.system.MemoryUtil;
  * Record, 10 little-endian words:
  * 0: corner selections: bits 3k..3k+2 corner k's x / y / z takes the second code; bits 12 + 2k, 13 + 2k its u / v the second;
  *    bit 20 colour mode (0: channel c = grey * T.c / 255 in integers as ARGB.multiply, alpha T.a; 1: rgb T, alpha = grey);
- *    bit 31 STUB: word 1 is the index of the quad's 64-byte copy (a quad the record can't hold; other words unused)
+ *    bit 31 STUB: word 1 is the index of the quad's 64-byte copy (a quad the record can't hold; other words unused);
+ *    bit 30 with it, NORMALS (natural terrain's smooth shading, OwnSmooth): words 2..5 are corner k's normal, octahedral
+ *    (OwnSmooth.oct; terrain.metal ownQrecNormal)
  * 1, 2, 3: x, y, z position codes (first | second << 16; OwnQuads' codes, exactPos table codes included)
  * 4, 5: u, v codes (first | second << 16; unorm16 as the compact vertex)
  * 6: tint T, as the compact vertex's colour int (r | g << 8 | b << 16 | a << 24)
@@ -21,7 +23,7 @@ import org.lwjgl.system.MemoryUtil;
  * 8, 9: light: corner k's lu, lv bytes at word 8 + (k >> 1), bits 16 * (k & 1)
  */
 final class OwnQrec {
-	static final int BYTES = 40, META = 1 << 17, STUB = 1 << 31, MODE_ALPHA = 1 << 20;
+	static final int BYTES = 40, META = 1 << 17, STUB = 1 << 31, NORMALS = 1 << 30, MODE_ALPHA = 1 << 20;
 	/** -Dmcopt.own.mesh.qrecCheck: every record decoded back on the CPU and compared with the 64 bytes it replaces (logged). */
 	static final boolean CHECK = Boolean.getBoolean("mcopt.own.mesh.qrecCheck");
 	static final boolean ON = on();
@@ -31,7 +33,8 @@ final class OwnQrec {
 	 */
 	static final boolean VERIFY = ON && Boolean.getBoolean("mcopt.own.mesh.qrecVerify") && !OwnMaterials.ON;  // (the unit's +24 is the materials' otherwise)
 	private static final AtomicLong QUADS = new AtomicLong(), LAYERS = new AtomicLong(), STUBS = new AtomicLong(), RAW_LAYERS = new AtomicLong(),
-		HINTED = new AtomicLong(), UNIFORM = new AtomicLong(), GREY = new AtomicLong(), ALPHA = new AtomicLong(), CHECKED = new AtomicLong(), BAD = new AtomicLong();
+		HINTED = new AtomicLong(), UNIFORM = new AtomicLong(), GREY = new AtomicLong(), ALPHA = new AtomicLong(), CHECKED = new AtomicLong(), BAD = new AtomicLong(),
+		WITH_NORMALS = new AtomicLong();
 	private static final long[] WHY = new long[4];
 	private static long logAt;
 
@@ -118,6 +121,15 @@ final class OwnQrec {
 		STUBS.incrementAndGet();
 	}
 
+	/** A stub at r that also carries the quad's 4 corner normals (octahedral codes, OwnSmooth.oct), the 64 bytes as stub(). */
+	static void stubNormals(long r, int raw, int[] normals) {
+		MemoryUtil.memPutInt(r, STUB | NORMALS);
+		MemoryUtil.memPutInt(r + 4, raw);
+		for (int k = 0; k < 4; k++) MemoryUtil.memPutInt(r + 8 + 4 * k, normals[k]);
+		STUBS.incrementAndGet();
+		WITH_NORMALS.incrementAndGet();
+	}
+
 	static boolean isStub(long r) {
 		return (MemoryUtil.memGetInt(r) & STUB) != 0;
 	}
@@ -193,8 +205,8 @@ final class OwnQrec {
 			synchronized (WHY) {
 				if (now <= logAt) return;
 				logAt = now + 5_000_000_000L;
-				System.out.printf("mcopt-own mesh qrec: layers %d (%d from vanilla meshes), records %d (hinted %d, uniform %d, grey %d, alpha %d), stubs %d (position %d, uv %d, alpha %d, colour %d)%s%n",
-					LAYERS.get(), RAW_LAYERS.get(), QUADS.get(), HINTED.get(), UNIFORM.get(), GREY.get(), ALPHA.get(), STUBS.get(), WHY[0], WHY[1], WHY[2], WHY[3],
+				System.out.printf("mcopt-own mesh qrec: layers %d (%d from vanilla meshes), records %d (hinted %d, uniform %d, grey %d, alpha %d), stubs %d (position %d, uv %d, alpha %d, colour %d; with normals %d)%s%n",
+					LAYERS.get(), RAW_LAYERS.get(), QUADS.get(), HINTED.get(), UNIFORM.get(), GREY.get(), ALPHA.get(), STUBS.get(), WHY[0], WHY[1], WHY[2], WHY[3], WITH_NORMALS.get(),
 					CHECK ? "; check: " + CHECKED.get() + " quads, " + BAD.get() + " differ" : "");
 			}
 		}

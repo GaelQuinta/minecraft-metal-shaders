@@ -1635,6 +1635,9 @@ struct VOut {
 	// camera-relative position and the block / sky light 0..1; vertexColor then leaves the lightmap out
 	float3 shadePos [[function_constant(F_VARY)]];
 	half2 shadeLight [[function_constant(F_VARY)]];
+	// (realistic, natural terrain: OwnSmooth) the ground's smooth normal from a quad record that carries one (ownQrecNormal),
+	// else 0: shade_own_fs then shades with the triangle's own plane
+	half3 shadeNrm [[function_constant(F_VARY)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half3 shadeColor [[function_constant(F_VARY)]];
@@ -1740,6 +1743,19 @@ static float3 ownQrecPos(device const void *arenaRaw, uint r, uint c) {
 	uint ps = w01.x >> (3 * c);
 	uint x = (w01.y >> ((ps & 1) * 16)) & 0xffff, y = (w23.x >> (((ps >> 1) & 1) * 16)) & 0xffff, z = (w23.y >> (((ps >> 2) & 1) * 16)) & 0xffff;
 	return OWN_POS3(arenaRaw, x, y, z);
+}
+
+// (realistic, natural terrain: OwnSmooth, OwnQrec.stubNormals) record r's corner c normal: a stub with bit 30 carries one per
+// corner in words 2..5, octahedral, 16 bits a component (OwnSmooth.oct); 0 for every other record
+static half3 ownQrecNormal(device const void *arenaRaw, uint r, uint c) {
+	device const uint *w = ((device const uint *) arenaRaw) + r * 10;
+	if ((w[0] & 0xC0000000u) != 0xC0000000u) return half3(0.0h);
+	uint e = w[2 + c];
+	float2 f = float2(float(e & 0xffffu), float(e >> 16)) * (2.0 / 65535.0) - 1.0;
+	float3 n = float3(f, 1.0 - abs(f.x) - abs(f.y));
+	float t = saturate(-n.z);
+	n.xy += select(float2(t), float2(-t), n.xy >= 0.0);
+	return half3(normalize(n));
 }
 
 #ifdef OWN_QREC
@@ -2098,13 +2114,22 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 	} else {
 		v = ((device const Vtx *) arenaRaw)[vi];
 	}
+#ifdef MCOPT_SHADE
+	VOut o = ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+	if (F_VARY && OWN_REC && COMPACT && !TRANSLUCENT) o.shadeNrm = ownQrecNormal(arenaRaw, vi >> 2, vi & 3);
+	return o;
+#else
 	return ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+#endif
 }
 
 // a vertex as vanilla's terrain.vsh shades it (ownVertex's fetched one, or own_vs' from a quad record)
 static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, constant Projection &proj, constant Globals &g,
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
+#ifdef MCOPT_SHADE
+	if (F_VARY) o.shadeNrm = half3(0.0h);
+#endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {
 		o.shadeColor = half3(0.0h);
