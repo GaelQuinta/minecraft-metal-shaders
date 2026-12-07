@@ -1,5 +1,9 @@
 #!/bin/sh
 # Copyright 2026 mcopt-shade contributors. Apache-2.0.
+# The offline suite for path-traced GI (README.md): builds the fixtures against the mod's native GI code and the shipped
+# shaders and traces small scenes built in code whose answer is known. Exit 0 proves the light transport, the denoisers,
+# the GI-only pipeline variants and the capture round trip on this GPU; it says nothing about frame time in the game.
+#   tools/shade/gipixelcheck/run.sh [output dir]   (Apple M3 or newer; no game is launched)
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../../.."
@@ -90,7 +94,7 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Two replays of one published scene give identical frames; two that each build the scene are judged by their
     # statistics, since rebuilt acceleration structures may pick the other of two coincident triangles (README).
     GI_CHECK_TRY= "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" check
-    # Real captures stay on this machine: GI_CAPTURES=<dir> replays every capture in it as a regression check,
+    # Real captures are not committed: GI_CAPTURES=<dir> replays every capture in it as a regression check,
     # and counts specks (specks.h) in those that hold the camera still, looped over their jitter period. Folders
     # that hold no usable capture (no manifest, an unfinished or older capture) are passed over with a SKIP line.
     if [ -n "${GI_CAPTURES:-}" ] && [ -d "$GI_CAPTURES" ]; then

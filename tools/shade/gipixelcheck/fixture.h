@@ -10,7 +10,7 @@
 #include <math.h>
 #include <unistd.h>
 
-// This fixture has no active render pass to resume. The Prism transparency scene exercises
+// This fixture has no active render pass to resume. In the game, a scene with translucent layers exercises
 // the live split; this guard must reject our between-pass resolve before trying to reopen it.
 const char *mc_reopen_why;
 void mc_render_reopen(Enc *enc) {

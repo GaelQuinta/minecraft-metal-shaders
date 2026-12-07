@@ -59,7 +59,7 @@ A 20-GPU-core M4 Pro rendered a torch-lit bookshelf at 3456 × 2168 on its 120 H
 | Standalone, MetalFX GI | — | 50.9 | 25.0 ms |
 | Standalone, Metal compute GI | — | 59.6 | 25.0 ms |
 
-One-third resolution with Metal compute is a practical starting point on this Mac. The GI-off trials were close to the 120 FPS cap and varied between runs. A longer paired route is needed to estimate small overheads or predict sustained performance. The standalone client also accepted K during play, selected MetalFX automatically on this system and stayed on raster lighting when the master shader switch was disabled with GI still requested.
+One-third resolution with Metal compute is a practical starting point on that M4 Pro. The GI-off trials were close to the 120 FPS cap and varied between runs. A longer paired route is needed to estimate small overheads or predict sustained performance. The standalone client also accepted K during play, selected MetalFX automatically on that system and stayed on raster lighting when the master shader switch was disabled with GI still requested.
 
 ### Earlier low-light stability survey
 
