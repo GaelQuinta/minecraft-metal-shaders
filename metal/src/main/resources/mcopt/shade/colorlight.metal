@@ -240,6 +240,18 @@ static inline float shadeClInside(int3 qi, int4 mn, int4 dm, int u) {
 	return float(min(min(min(lo.x, lo.z), min(hi.x, hi.z)), min(lo.y, hi.y)));
 }
 
+// Weak-source attribution for receivers that need the block-light response without the RGB volume.
+static float shadeClWeakAt(constant ShadeColorLights &H, texture3d<float> fineTex, int3 qi, float3 qf,
+                          float block, float sky) {
+	if (H.tune.w <= 0.0 || block < 0.02 || sky >= 5.0 / 15.0) return 0.0;
+	float level = block * 15.0;
+	float fallback = shadeClWeakCoverage(float2(0.0), level);
+	if ((H.fineDim.w & 2) == 0) return fallback;
+	float weight = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / max(H.tune.z, 1.0));
+	if (weight <= 0.0) return fallback;
+	return mix(fallback, shadeClSample(H, fineTex, qi, qf, false, level).a, weight);
+}
+
 // What the coloured light adds to a surface's block-light term, in the units shadeLit2's torch term uses (times albedo x
 // ShadeFrame.ambientBlock), at point qi + qf (blocks, qi integer: own terrain's vertex stage evaluates it at each vertex, as vanilla
 // lights its vertices; shade_own_fs adds it per pixel), block its vanilla block light 0..1. Where the light reaching it is a torch's,
