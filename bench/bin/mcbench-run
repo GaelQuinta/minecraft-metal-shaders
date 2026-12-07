@@ -202,8 +202,9 @@ if [ -n "$WINDOW" ]; then set_opt overrideWidth "${WINDOW%x*}"; set_opt override
 # the game always starts windowed on the main display; mcbench then moves it to --display and goes fullscreen
 set_opt fullscreen false
 # resource pack (e.g. a labPBR pack for mcopt.shade.pbr): copied into resourcepacks/ (a zip, or a folder pack) and enabled on top of
-# vanilla; listed as incompatible too, so a pack made for another pack_format loads without the game's confirmation screen.
-# none: vanilla only. Unset: options.txt's packs stay as they are.
+# vanilla. Not listed in incompatibleResourcePacks: for a pack the game finds compatible, that listing makes Options only take it
+# off the list and leave it unselected for this launch (seen 2026-12-07: "Removed resource pack ... from incompatibility list",
+# then vanilla only). A pack of another pack_format is dropped by the game. none: vanilla only. Unset: options.txt stays.
 if [ -n "$RESOURCEPACK" ]; then
 	if [ "$RESOURCEPACK" = none ]; then
 		set_opt resourcePacks '["vanilla"]'; set_opt incompatibleResourcePacks '[]'
@@ -212,7 +213,7 @@ if [ -n "$RESOURCEPACK" ]; then
 		mkdir -p "$MCDIR/resourcepacks"
 		rm -rf "$MCDIR/resourcepacks/$RP_NAME"
 		cp -R "$RESOURCEPACK" "$MCDIR/resourcepacks/$RP_NAME"
-		set_opt resourcePacks "[\"vanilla\",\"file/$RP_NAME\"]"; set_opt incompatibleResourcePacks "[\"file/$RP_NAME\"]"
+		set_opt resourcePacks "[\"vanilla\",\"file/$RP_NAME\"]"; set_opt incompatibleResourcePacks '[]'
 	fi
 fi
 grep -E '^(fullscreen|exclusiveFullscreen|overrideWidth|overrideHeight|renderDistance|simulationDistance|maxFps|enableVsync|resourcePacks|incompatibleResourcePacks):' "$MCDIR/options.txt" > "$RD/options-bench.txt"
