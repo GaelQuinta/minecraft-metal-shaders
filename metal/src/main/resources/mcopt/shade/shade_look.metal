@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1216 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1232 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -70,7 +70,7 @@ struct ShadeLook {
 	float4 dimTint;    // 752  reserved
 	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
 	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z day index, w +1 morning / -1 evening
-	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
+	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural, 3 fantasy, 4 realistic), w debug view
 	float4 gradeIn[3];    // 816  rows of the scene grade + inset matrix (white balance, saturation, inset): c' = (dot(row_i, c))
 	float4 gradeOut[3];   // 864  rows of the outset matrix (applied after the curve)
 	float4 gradeInInv[3]; // 912  inverse of gradeIn
@@ -113,6 +113,10 @@ struct ShadeLook {
 	// chromatic dispersion (the hue shift per octave and the outer mip's split: shade_post.metal's bloom passes). 0 = off (and
 	// y/z are 0 unless the player or the profile turns them on), and the other styles keep their exact numbers.
 	float4 fantasyMagic;   // 1200
+	// (realistic) the rest of the labPBR material model (terrain_own.metal; ShadePbr.extra): x the hard-coded metals 230-237 as
+	// conductors (labPBR 1.3's n, k; 0 = every G >= 230 takes the albedo as F0), y the porosity's share of the wet darkening (B
+	// 0-64), z the subsurface scattering (B 65-255), w the scene reflections on glossy blocks (shade_ssr.metal). 0 without a pack.
+	float4 pbr2;           // 1216
 };
 
 // ShadeLook.tier.y feature bits

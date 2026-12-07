@@ -21,7 +21,9 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 /** Parallel labPBR 1.3 atlases. Render thread only; no allocations or lookups per frame once built.
- * Animated materials use their first frame. Height/POM, porosity and SSS are reserved for a later version.
+ * Animated materials use their first frame. Height/POM is not used. Porosity, subsurface scattering and the hard-coded
+ * metals are read by the shaders through {@link #extra} (ShadeLook.pbr2). A sprite without a specular map reads B = 64
+ * (100 % porous, no SSS): it darkens in the rain exactly as the shaders darken every block without a pack.
  */
 public final class ShadePbr {
 	private record Sprite(Identifier name, int x, int y, int pad, int w, int h) {}
@@ -104,6 +106,17 @@ public final class ShadePbr {
 		return key.equals("normal") && Live.b("mcopt.shade.pbr.flipY", false) ? -v : v;
 	}
 
+	/**
+	 * A strength of the material model's later parts (mcopt.shade.pbr.KEY, live: metals, porosity, sss, ssr): 0 without loaded
+	 * maps or with the specular maps' strength at 0; else the key's value (true = 1), def when unset.
+	 */
+	static float extra(String key, boolean def) {
+		if (!enabled() || normal == 0 || strength("specular") <= 0f) return 0f;
+		String k = "mcopt.shade.pbr." + key;
+		boolean on = Live.b(k, def); // true / false, or def for a number or nothing
+		return Live.f(k, on ? 1f : 0f, 0f, 2f); // a number wins
+	}
+
 	private static List<Material> load(Atlas a, String suffix) {
 		List<Material> out = new ArrayList<>();
 		var manager = Minecraft.getInstance().getResourceManager();
@@ -137,7 +150,7 @@ public final class ShadePbr {
 		}
 	}
 
-	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00000000; }
+	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00400000; }
 	private static long defaultTexture(boolean n) {
 		long tex = create(1, 1, 1, "mcopt PBR default");
 		ByteBuffer b = MemoryUtil.memAlloc(4);

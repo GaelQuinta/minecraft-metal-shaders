@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyMagic at 1200 = 1216 bytes). */
-	public static final int SIZE = 1216;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (pbr2 at 1216 = 1232 bytes). */
+	public static final int SIZE = 1232;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -58,7 +58,9 @@ public final class ShadeLook {
 		// (fantasy style, magic) x the iridescent rim's strength (the cyan->violet Fresnel edge on terrain, foliage and
 		// water), y the glowing mist (the low mist layer's own violet light), z the drifting motes (blue points of light in
 		// that mist), w the bloom chain's chromatic dispersion (the hue shift per octave, and the outer mip's split)
-		FANTASY_MAGIC = 1200;
+		FANTASY_MAGIC = 1200,
+		// (realistic) x the hard-coded metals, y porosity, z subsurface scattering, w glossy-block SSR (shade_look.metal pbr2)
+		PBR2 = 1216;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -95,8 +97,8 @@ public final class ShadeLook {
 	private static final float[][] SKY_ROSE = {{-6, 0f}, {-3, 0.32f}, {0, 0.64f}, {4, 0.70f}, {9, 0.56f}, {16, 0.28f}, {26, 0.07f}, {34, 0f}};
 	/** This frame's rose weight (0 by day and in rain). */
 	public float skyRose;
-	/** Rose strength per look (epic, storybook, natural, fantasy: a storybook evening keeps the rose). */
-	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f};
+	/** Rose strength per look (epic, storybook, natural, fantasy, realistic: a storybook evening keeps the rose). */
+	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f, 0.5f};
 	/** (2026-11) The evening rose's default share (mcopt.shade.skyRoseAmount; 1 = M3 to candidate 4). */
 	static final float ROSE_AMOUNT = 0.25f; // (run at-e: 0.25-0.3 keeps a warm hint low down, the upper sky blue as Photon's)
 	/**
@@ -108,13 +110,16 @@ public final class ShadeLook {
 	}
 	private static final int K_GAMMA = 1, K_LIGHT = 2, K_AMB = 3, K_SAT = 6, K_CONTRAST = 7, K_BLOOM = 8, K_VL = 9, K_MIST = 10, K_WB = 11;
 
-	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy -----------------------------------------------------
+	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy, realistic --------------------------------------------
 	// (fantasy, index 3, Fantasy.java: soft warm light and a lilac shade: more saturation than storybook with a softer, lower
 	// contrast curve, so nothing crushes to black; a wide, soft bloom; a slightly lower auto-exposure share so the golden hour holds)
-	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f},
-		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f},
-		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f}, PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f},
-		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f};
+	// (realistic, index 4, Realistic.java: Natural's restraint with less art: no added saturation, a neutral contrast, a weaker and
+	// less coloured bloom, and an exposure that follows the scene a little more, as a camera's meter does)
+	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f, 0.9f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f, 0f},
+		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f, 1.0f},
+		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f, 0.6f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f, 0.75f},
+		PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f, 0.24f},
+		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f, 0.8f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f, 0.2f};
 
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
@@ -467,7 +472,7 @@ public final class ShadeLook {
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
-		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
+		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : Realistic.style() ? 0.04f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
 		put4(b, GRADE1, this.wbGain[0], this.wbGain[1], this.wbGain[2], 0.55f * Live.f(U + "purkinje", 1f, 0f, 2f)); // (1.1) user.purkinje: the night's blue shift
 		put4(b, GRADE2, 0f, 0f, 0f, 0.0025f);
 		put4(b, GRADE3, 1f, 1f, 1f, this.inset);
@@ -630,6 +635,11 @@ public final class ShadeLook {
 		// them), and at 0 the final pass skips them with one compare and draws exactly what it drew before they existed.
 		put4(b, FANTASY_MAGIC, Fantasy.magic("iridescence", 0.5f), Fantasy.magic("mistGlow", 0f),
 			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
+		// (realistic) the rest of the labPBR material model (terrain_own.metal): x the hard-coded metals' conductor Fresnel, y the
+		// porosity's share of the wet darkening, z the subsurface scattering, w the scene reflections on glossy blocks. All 0
+		// without a labPBR pack; x-z default on with the Realistic style only, w from the quality preset up (ShadePbr.extra).
+		put4(b, PBR2, ShadePbr.extra("metals", Realistic.style()), ShadePbr.extra("porosity", Realistic.style()),
+			ShadePbr.extra("sss", Realistic.style()), ShadePbr.extra("ssr", Realistic.byDefault()));
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
