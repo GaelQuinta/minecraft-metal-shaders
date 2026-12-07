@@ -158,13 +158,13 @@ int main(int argc, const char **argv) {
 				@"sideHit=probe.intersect(ray(float3(5.7,8.5,4.5),float3(-1,0,0),.001,1),a);"
 				@"valid=valid && sideHit.type!=intersection_type::none && abs(sideHit.distance-.7)<.001;"
 				@"uint rng=giHash(i+332351u); float3 dir=giCosineSample(up,giPrimarySample(192u,i)); "
-				@"result[i]=float4(giFarIncoming(o,dir,a,d,f,p,rng,true,environment),float(valid));}"];
+				@"result[i]=float4(giFarIncoming(o,dir,a,d,f,p,rng,true,environment,nullptr,nullptr,environment),float(valid));}"];
 		NSError *error = nil;
 		MTLCompileOptions *opts = [MTLCompileOptions new];
 		opts.languageVersion = MTLLanguageVersion3_0;
 		id<MTLLibrary> lib = [ctx.device newLibraryWithSource:source options:opts error:&error];
 		check(lib != nil, error.localizedDescription.UTF8String);
-		id<MTLFunction> fn = [lib newFunctionWithName:@"exterior_test"];
+		id<MTLFunction> fn = [lib newFunctionWithName:@"exterior_test" constantValues:[[MTLFunctionConstantValues new] autorelease] error:nil]; // (the distant march declares function constant 55: left undefined)
 		id<MTLComputePipelineState> pso = [ctx.device newComputePipelineStateWithFunction:fn error:&error];
 		check(pso != nil, error.localizedDescription.UTF8String);
 		GiFarState *s = mc_fargi_new(&ctx);

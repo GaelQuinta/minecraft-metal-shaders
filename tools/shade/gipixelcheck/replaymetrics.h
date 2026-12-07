@@ -6,6 +6,8 @@
 //                temporal mean): spread over frames, largest single-frame jump, and the share of jumps above GI_JUMP
 //   outliers     raw samples brighter than GI_OUTLIER_K times the local raw brightness: count and share of energy
 //   identical    frames whose raw image is bit-identical between the sides (same seeds)
+//   means        GI_MEANS=1, one side: the filtered image's mean against the raw image's over the same frames and texels
+//                (every texel traced in the frame), with the view's travel, for the run and per window of frames
 // The first GI_WARMUP frames after the reset are left out of everything but the identical count.
 typedef struct {
 	NSString *name, *dumpDir;
@@ -15,6 +17,7 @@ typedef struct {
 	const char *scene; // "shared" or "rebuilt" (replay.m compareMask)
 	_Float16 *rawLuma[2], *outLuma[2];
 	uint8_t *valid[2];
+	float *travel; // per frame, side 0 (FrameResult.travel)
 	int identicalFrames, comparedFrames;
 	long long differing;
 	double maxDiff;
@@ -26,6 +29,7 @@ static void metricsOpen(Metrics *m, NSString *name, int frames, int sides) {
 	m->frames = frames;
 	m->sides = sides;
 	m->warmup = MIN((int)envNumber("GI_WARMUP", 16), frames / 2);
+	m->travel = calloc(MAX(frames, 1), sizeof(float));
 	if (getenv("GI_DUMP")) {
 		m->dumpDir = [[NSString stringWithUTF8String:getenv("GI_DUMP")] retain];
 		[NSFileManager.defaultManager createDirectoryAtPath:m->dumpDir withIntermediateDirectories:YES attributes:nil error:NULL];
@@ -42,6 +46,7 @@ static void metricsClose(Metrics *m) {
 		free(m->outLuma[k]);
 		free(m->valid[k]);
 	}
+	free(m->travel);
 	[m->name release];
 	[m->dumpDir release];
 	[m->dumpFrames release];
@@ -101,6 +106,7 @@ static void metricsFrame(Metrics *m, int f, const FrameResult *r, int sides) {
 		}
 	}
 	size_t texels = (size_t)m->w * m->h;
+	m->travel[f] = r[0].travel;
 	for (int k = 0; k < sides; k++) {
 		if (r[k].w != m->w || r[k].h != m->h) { m->resized++; continue; }
 		const _Float16 *raw = r[k].raw.bytes, *out = r[k].output.bytes;
@@ -234,6 +240,26 @@ static void metricsSingle(Metrics *m) {
 	free(mask);
 	free(ref);
 	free(rawRef);
+	if (!getenv("GI_MEANS")) return;
+	// The filtered light against the raw light of the same frames and texels: the whole run first, then each window.
+	const int window = MAX((int)envNumber("GI_MEANS_WINDOW", 16), 1);
+	for (int from = m->warmup - window; from < m->frames; from += window) {
+		const bool whole = from < m->warmup;
+		int first = whole ? m->warmup : from, last = whole ? m->frames : MIN(from + window, m->frames);
+		double rawSum = 0, outSum = 0, travel = 0;
+		long long counted = 0;
+		for (int f = first; f < last; f++) {
+			travel += m->travel[f] / (last - first);
+			for (size_t i = 0; i < texels; i++) {
+				if (!m->valid[0][f * texels + i]) continue;
+				rawSum += m->rawLuma[0][f * texels + i];
+				outSum += m->outLuma[0][f * texels + i];
+				counted++;
+			}
+		}
+		printf("REPLAY_MEANS capture=%s %s frames=%d-%d travel=%.2f raw=%.6g filtered=%.6g filtered_against_raw=%+.4f texel_frames=%lld\n", m->name.UTF8String,
+		       whole ? "run   " : "window", first, last - 1, travel, rawSum / fmax(counted, 1), outSum / fmax(counted, 1), outSum / fmax(rawSum, 1e-30) - 1, counted);
+	}
 }
 
 static bool verdict(bool pass, bool ok, const char *what, const char *detail) {

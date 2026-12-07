@@ -7,6 +7,13 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	int n=gp->info[0];
 	Window w={.axis=1,.outward=1,.corner={10,13,13},.width=2,.height=2};
 	p.sun=(simd_float4){2,1.5,.8,2};
+	// GI_SOLAR_LIGHT=r,g,b: another light of the same direction, such as the moon at a phase (Weather.java's moon mode).
+	if (getenv("GI_SOLAR_LIGHT")) {
+		float l[3]={0};
+		check(sscanf(getenv("GI_SOLAR_LIGHT"),"%f,%f,%f",&l[0],&l[1],&l[2])==3 && l[0]>0,"GI_SOLAR_LIGHT=r,g,b");
+		p.sun.xyz=(simd_float3){l[0],l[1],l[2]};
+		printf("SOLAR light %.6g %.6g %.6g\n",p.sun.x,p.sun.y,p.sun.z);
+	}
 	p.lightDir=(simd_float4){0,.8660254,-.5,0};
 	p.sky=(simd_float4){1e-8,1e-8,1e-8,0};
 	p.settings=(simd_float4){1,1,1,0};
@@ -98,7 +105,13 @@ static void solarPatchTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 				}
 				check(fabs(mean-reference)<limit,"sunlit donor agrees with independent projected patch");
 				if(!mode){baseline=error;earlyBaseline=early;}
-				else check(error<baseline*.1 && early<earlyBaseline*.9,"sample the lit patch without waiting for a chance hit");
+				else {
+					// The filtered frames' early error is judged only at the sun's level: under the moon's (GI_SOLAR_LIGHT) the
+					// patch is about 1e-4 and the compute filter, whose luminance terms are absolute (log2(1 + 16 L)), blurs it
+					// alike with and without the guide, so only the raw error has to fall there.
+					check(error<baseline*.1 && (getenv("GI_SOLAR_LIGHT") || early<earlyBaseline*.9),"sample the lit patch without waiting for a chance hit");
+					if (getenv("GI_SOLAR_LIGHT")) printf("SOLAR filtered early error against no guide: %.3f\n",early/fmax(earlyBaseline,1e-30));
+				}
 			}
 		}
 		free(expected);

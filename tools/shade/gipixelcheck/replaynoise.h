@@ -13,6 +13,18 @@
 // replay. GI_NOISE_PNG=<prefix> writes run a's last phase-0 frame, the mean of both runs' phase-0 frames, that frame's
 // blotch map (red brighter, blue darker, full colour at +-GI_NOISE_RANGE of the texel's mean, default 0.25) and the
 // per-texel temporal error (white at 50%).
+// GI_NOISE_SETTLE frames (default SPECK_SETTLE) run before the measurement, so a held view can reach its longest history
+// first. GI_NOISE_RECT=x0,y0,x1,y1 judges only that rectangle of the trace grid (end exclusive; the composed frame takes
+// the same rectangle scaled to the render size), for one surface such as a lamp-lit wall seen close up. The filtered
+// image is also judged by each texel's history length at the last frame (NOISE history lines), and GI_NOISE_REF=<file>
+// (written by the noiseref mode below) adds each texel's many-sample mean: the bias of the filtered mean against it,
+// over the judged texels and per history bin.
+//
+// replay <shaders> <capture> noiseref <file>: the many-sample reference of a held view. The loop runs GI_REF_FRAMES
+// frames (default 1024, whole jitter periods) after GI_NOISE_SETTLE, every test switch cleared and GI_TRY set, and
+// writes each trace texel's mean raw luminance and per-frame variance (header: w, h, frames as uint32; then w*h floats of
+// mean, w*h of variance). Run it with GI_FILTER=raw and GI_SPP=8 for a reference, or GI_SPP=1 to measure one path's
+// variance; GI_NOISE_RECT prints that rectangle's mean and relative per-frame spread.
 
 // Luminance (and colour) of the top-left w x h of an RGBA image with rows of stride texels, half or float.
 static float *noiseTight(const void *pixels, int bytes, uint32_t stride, uint32_t w, uint32_t h, float **rgb) {
@@ -203,6 +215,110 @@ static void noisePNGs(const char *prefix, const char *what, const NoiseImage *n,
 	free(ref), free(map);
 	printf("NOISE images %s-%s-{frame,mean,blotch,temporal}.png\n", prefix, what);
 }
+// GI_NOISE_RECT on a w x h grid whose trace grid is tw x th: a mask of the rectangle, or NULL for all.
+static uint8_t *noiseRect(uint32_t w, uint32_t h, uint32_t tw, uint32_t th) {
+	const char *v = getenv("GI_NOISE_RECT");
+	if (!v || !*v) return NULL;
+	int x0, y0, x1, y1;
+	check(sscanf(v, "%d,%d,%d,%d", &x0, &y0, &x1, &y1) == 4 && x0 < x1 && y0 < y1, "GI_NOISE_RECT=x0,y0,x1,y1");
+	uint8_t *m = calloc((size_t)w * h, 1);
+	for (uint32_t y = 0; y < h; y++)
+		for (uint32_t x = 0; x < w; x++) {
+			double tx = (x + .5) * tw / w, ty = (y + .5) * th / h;
+			m[(size_t)y * w + x] = tx >= x0 && tx < x1 && ty >= y0 && ty < y1;
+		}
+	return m;
+}
+typedef struct {
+	uint32_t w, h, frames;
+	float *mean, *variance;
+} NoiseReference;
+static bool noiseReferenceLoad(NoiseReference *ref, uint32_t w, uint32_t h) {
+	memset(ref, 0, sizeof *ref);
+	const char *path = getenv("GI_NOISE_REF");
+	if (!path || !*path) return false;
+	NSData *d = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+	check(d.length >= 12, "GI_NOISE_REF: a file written by the noiseref mode");
+	memcpy(ref, d.bytes, 12);
+	check(ref->w == w && ref->h == h && d.length == 12 + (size_t)w * h * 8, "GI_NOISE_REF: same trace grid");
+	ref->mean = malloc((size_t)w * h * 4), ref->variance = malloc((size_t)w * h * 4);
+	memcpy(ref->mean, (const uint8_t *)d.bytes + 12, (size_t)w * h * 4);
+	memcpy(ref->variance, (const uint8_t *)d.bytes + 12 + (size_t)w * h * 4, (size_t)w * h * 4);
+	return true;
+}
+// The filtered image's noise and bias by history length (the last frame's), over the judged texels.
+static void noiseHistory(const char *name, const NoiseImage *n, int frames, const float *length, const NoiseReference *ref) {
+	static const float edges[] = {0, 8, 32, 80, 160, 300, 1e9};
+	const double level = noiseLevel(n, frames);
+	for (int b = 0; b < 6; b++) {
+		double e2 = 0, mean = 0, refMean = 0, count = 0;
+		for (size_t i = 0; i < (size_t)n->w * n->h; i++) {
+			double m = n->sum[i] / (2. * frames);
+			if (m <= 0 || (n->keep && !n->keep[i]) || length[i] < edges[b] || length[i] >= edges[b + 1]) continue;
+			e2 += n->err2[i] / frames, mean += m, count++;
+			if (ref) refMean += ref->mean[i];
+		}
+		if (count < 1) continue;
+		printf("NOISE history %s %3.0f-%-4.0f texels %7.0f share %.3f temporal %.4f level %.5g", name, edges[b], fmin(edges[b + 1], 9999), count,
+		       count / fmax(n->count / frames, 1), sqrt(e2 / count) / fmax(mean / count, .05 * level), mean / count);
+		if (ref) printf(" bias %+.4f", mean / fmax(refMean, 1e-12) - 1);
+		printf("\n");
+	}
+}
+static int modeNoiseReference(Replay *r, NSString *dir, const char *path) {
+	Capture c;
+	captureOpen(&c, dir);
+	const char *name = dir.lastPathComponent.UTF8String;
+	Cycle cy = captureCycle(&c);
+	cyclePrint(name, &cy);
+	if (!cy.held) {
+		captureClose(&c);
+		return 2;
+	}
+	const int P = cy.period;
+	const int frames = ((int)envNumber("GI_REF_FRAMES", 1024) + P - 1) / P * P;
+	const int settle = (int)envNumber("GI_NOISE_SETTLE", SPECK_SETTLE);
+	const uint32_t mask = (uint32_t)envNumber("GI_TRY", 0) & 255u;
+	const long long first = getenv("GI_SEED") ? atoll(getenv("GI_SEED")) : 5000000;
+	Side d;
+	sideOpen(r, &d, NULL, nil);
+	RunSpec spec = {255u << 24, mask << 24, first, false, cy.loop, &cy.across, true};
+	RunCheck rc = {0};
+	double *sum = NULL, *sum2 = NULL;
+	uint32_t w = 0, h = 0;
+	for (int f = 0; f < settle + frames; f++) @autoreleasepool {
+		FrameResult result = sideFrame(r, &d, &c, f, &spec, &rc);
+		if (!sum) {
+			w = (uint32_t)result.w, h = (uint32_t)result.h;
+			sum = calloc((size_t)w * h, sizeof(double)), sum2 = calloc((size_t)w * h, sizeof(double));
+		}
+		if (f >= settle) {
+			float *L = noiseTight(result.raw.bytes, 8, w, w, h, NULL);
+			for (size_t i = 0; i < (size_t)w * h; i++) sum[i] += L[i], sum2[i] += (double)L[i] * L[i];
+			free(L);
+		}
+		frameRelease(&result);
+	}
+	NSMutableData *out = [NSMutableData dataWithLength:12 + (size_t)w * h * 8];
+	uint32_t header[3] = {w, h, (uint32_t)frames};
+	memcpy(out.mutableBytes, header, 12);
+	float *mean = (float *)((uint8_t *)out.mutableBytes + 12), *variance = mean + (size_t)w * h;
+	uint8_t *rect = noiseRect(w, h, w, h);
+	double rm = 0, rv = 0, rn = 0;
+	for (size_t i = 0; i < (size_t)w * h; i++) {
+		mean[i] = (float)(sum[i] / frames);
+		variance[i] = (float)fmax(sum2[i] / frames - (double)mean[i] * mean[i], 0);
+		if (mean[i] > 0 && (!rect || rect[i])) rm += mean[i], rv += variance[i], rn++;
+	}
+	check([out writeToFile:[NSString stringWithUTF8String:path] atomically:YES], "reference file written");
+	printf("REFERENCE %s grid=%ux%u frames=%d spp=%s try=%u rect=%s: mean %.5g relative spread %.4f texels %.0f\n", name, w, h, frames,
+	       getenv("GI_SPP") ? getenv("GI_SPP") : "game", mask, getenv("GI_NOISE_RECT") ? getenv("GI_NOISE_RECT") : "all", rm / fmax(rn, 1),
+	       sqrt(rv / fmax(rn, 1)) / fmax(rm / fmax(rn, 1), 1e-12), rn);
+	free(rect), free(sum), free(sum2);
+	sideClose(&d);
+	captureClose(&c);
+	return 0;
+}
 static int modeNoise(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
@@ -226,7 +342,8 @@ static int modeNoise(Replay *r, NSString *dir) {
 	sideOpen(r, &d[1], NULL, nil);
 	NoiseImage img[2]; // filtered (trace grid), composed (render size)
 	bool open = false;
-	const int length = SPECK_SETTLE + frames;
+	const int settle = (int)envNumber("GI_NOISE_SETTLE", SPECK_SETTLE);
+	const int length = settle + frames;
 	RunSpec spec[2];
 	for (int k = 0; k < 2; k++)
 		spec[k] = (RunSpec){255u << 24, mask << 24, first + (long long)k * (length + 1000), false, cy.loop, &cy.across, true};
@@ -240,13 +357,18 @@ static int modeNoise(Replay *r, NSString *dir) {
 			check(result[k].method > 1, "noise judges the filtered image: GI_FILTER=compute or game");
 		}
 		if (!open) {
-			noiseOpen(&img[0], (uint32_t)result[0].w, (uint32_t)result[0].h, NULL);
+			noiseOpen(&img[0], (uint32_t)result[0].w, (uint32_t)result[0].h,
+			          noiseRect((uint32_t)result[0].w, (uint32_t)result[0].h, (uint32_t)result[0].w, (uint32_t)result[0].h));
 			check(cw <= (uint32_t)result[0].colorW && ch <= (uint32_t)result[0].colorH, "scene colour region inside the composed frame");
+			uint8_t *rect = noiseRect(cw, ch, (uint32_t)result[0].w, (uint32_t)result[0].h);
+			if (rect)
+				for (size_t i = 0; i < (size_t)cw * ch; i++) keep[i] &= rect[i];
+			free(rect);
 			noiseOpen(&img[1], cw, ch, keep);
 			open = true;
 		}
-		if (f >= SPECK_SETTLE) {
-			const int phase = (f - SPECK_SETTLE) % P;
+		if (f >= settle) {
+			const int phase = (f - settle) % P;
 			const bool keepFrame = png && phase == 0 && f + P >= length;
 			for (int k = 0; k < 2; k++) {
 				float *rgb[2] = {NULL, NULL}, *L[2];
@@ -273,6 +395,26 @@ static int modeNoise(Replay *r, NSString *dir) {
 		frameRelease(&result[0]);
 		frameRelease(&result[1]);
 	}
+	float *history = malloc((size_t)img[0].w * img[0].h * sizeof(float));
+	historyShares(r, d[0].s, img[0].w, img[0].h, history);
+	NoiseReference ref;
+	const bool hasRef = noiseReferenceLoad(&ref, img[0].w, img[0].h);
+	noiseHistory(name, &img[0], frames, history, hasRef ? &ref : NULL);
+	if (hasRef) {
+		double m = 0, rm = 0, d2 = 0, r2 = 0, n = 0;
+		for (size_t i = 0; i < (size_t)img[0].w * img[0].h; i++) {
+			if (img[0].sum[i] <= 0 || (img[0].keep && !img[0].keep[i])) continue;
+			const double mi = img[0].sum[i] / (2. * frames);
+			m += mi, rm += ref.mean[i], n++;
+			d2 += (mi - ref.mean[i]) * (mi - ref.mean[i]), r2 += ref.variance[i] / ref.frames;
+		}
+		// detail: the rms over texels of the filtered mean's difference from the reference, which a filter that blurs light
+		// detail raises; the reference's own sampling noise (ref_noise) is part of it.
+		printf("NOISE %s bias filtered mean %.5g reference %.5g (%d frames): %+.4f detail %.4f ref_noise %.4f\n", name, m, rm, ref.frames,
+		       m / fmax(rm, 1e-12) - 1, sqrt(d2 / fmax(n, 1)) / fmax(rm / fmax(n, 1), 1e-12), sqrt(r2 / fmax(n, 1)) / fmax(rm / fmax(n, 1), 1e-12));
+		free(ref.mean), free(ref.variance);
+	}
+	free(history);
 	const char *what[2] = {"filtered", "composed"};
 	for (int k = 0; k < 2; k++) {
 		NoiseResult s = noiseSummary(&img[k], frames);

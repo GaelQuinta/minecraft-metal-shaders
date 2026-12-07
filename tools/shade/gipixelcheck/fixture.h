@@ -2,6 +2,9 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+// Ray pipeline variants compile when first asked for, so a check sees a feature from its first frame (mcgipixel.m GI_RAY_SYNC;
+// GI_ASYNC_ONLY in check.m covers the game's deferred compiles).
+#define GI_RAY_SYNC 1
 #include "../../../metal/src/main/native/mcgi.m"
 #include "../../../metal/src/main/native/mcfargi.m"
 #include "../../../metal/src/main/native/mcgientities.m"
@@ -26,6 +29,8 @@ const void *mco_gi_plant_sway(void) {
 static id<MTLTexture> testAtmosphere, testCloudDome;
 id<MTLTexture> mc_gi_atmosphere(void) { return testAtmosphere; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return testCloudDome; }
+static id<MTLTexture> testCloudShadow;
+id<MTLTexture> mc_gi_cloud_shadow(void) { return testCloudShadow; }
 static id<MTLBuffer> testGpu, testMoving;
 id<MTLBuffer> mc_dl_frame_buffer(void) { return testMoving; }
 id<MTLBuffer> mc_shade_gpu_buffer(void) {
@@ -40,10 +45,14 @@ id<MTLCommandBuffer> mc_frame_cmd(Enc *e) {
 		e->cmd = [[e->ctx->queue commandBuffer] retain];
 	return e->cmd;
 }
+MTLMathMode mc_math(void) { return MTLMathModeFast; } // (mcmetal.m's default: the volumetric light's march as GI rebuilds it)
 id<MTLComputeCommandEncoder> mc_profiled_compute(Enc *e, id<MTLCommandBuffer> cb, MTLDispatchType t) {
 	return [[cb computeCommandEncoderWithDispatchType:t] retain];
 }
-static void failed(void) { _exit(1); }
+// Output into a file or pipe (run.sh's logged steps) stays line-buffered as on a terminal, so measurement lines and the
+// FAIL lines on stderr keep their order, and a kept-going run that ends through _exit loses nothing it printed.
+__attribute__((constructor)) static void fixtureLineBuffered(void) { setvbuf(stdout, NULL, _IOLBF, 0); }
+static void failed(void) { fflush(stdout); _exit(1); }
 // GI_KEEP_GOING=1 lists every failing check of a run instead of stopping at the first.
 static void check(int v, const char *msg) {
 	static int failures;

@@ -1,0 +1,432 @@
+// Copyright 2026 mcopt-shade contributors. Licensed under the Apache License, Version 2.0. Dev tool, not part of the mod.
+package mcopt.metal.shade;
+
+import java.util.Locale;
+import java.util.Random;
+
+/**
+ * Offline checks of path-traced lighting's quality levels and frame budget (GiBudget): each decision as a pure function of
+ * the measured stage times, the target and the state, and a closed loop on a model of the frame that must settle without
+ * oscillating. Run by tools/shade/gibudget/check.sh.
+ */
+public class GiBudgetCheck {
+	static int checks;
+
+	static void check(boolean ok, String what) {
+		if (!ok) throw new AssertionError(what);
+		checks++;
+	}
+
+	static final int ALL = (1 << GiBudget.FEATURES) - 1;
+	static final float BUDGET = 1000f / 60f; // 16.67 ms
+	/** Frames from one drop to the next while the frame stays over: the over count starts again at each change. */
+	static final int GAP = Math.max(GiBudget.SETTLE, GiBudget.OVER_FRAMES);
+
+	static float[] features(float water, float glass, float shafts) {
+		float[] f = new float[GiBudget.FEATURES];
+		f[GiBudget.WATER] = water;
+		f[GiBudget.GLASS] = glass;
+		f[GiBudget.SHAFTS] = shafts;
+		return f;
+	}
+
+	/** Runs n frames of the same measurement and room; returns the state and counts the changes in changes[0]. */
+	static GiBudget.State run(GiBudget.State s, GiBudget.Measure m, GiBudget.Room r, int n, int[] changes) {
+		for (int i = 0; i < n; i++) {
+			GiBudget.State next = GiBudget.step(s, m, BUDGET, r);
+			if (next.stack().length != s.stack().length) changes[0]++;
+			s = next;
+		}
+		return s;
+	}
+
+	public static void main(String[] args) {
+		if (args.length > 0 && args[0].equals("replay")) { // the in-game replay alone
+			replay();
+			System.out.println("OK " + checks + " checks: in-game replay" + replayLog);
+			return;
+		}
+		levels();
+		custom();
+		decisions();
+		closedLoop();
+		replay();
+		System.out.println("OK " + checks + " checks: levels, custom, governor decisions, closed loop settles without oscillating, in-game replay" + replayLog);
+	}
+
+	static void levels() {
+		check(GiBudget.KNOBS.length == GiBudget.FEATURE0 + GiBudget.FEATURES, "one knob per feature");
+		check(GiBudget.FEATURE_NAMES.length == GiBudget.FEATURES && GiBudget.FEATURE_DEFAULTS.length == GiBudget.FEATURES, "feature tables");
+		for (int k = 0; k < GiBudget.KNOBS.length; k++) check(GiBudget.levelValue(GiBudget.OFF, k) == null, "off sets nothing: " + GiBudget.KNOBS[k]);
+		check(GiBudget.level(null) == GiBudget.OFF && GiBudget.level("junk") == GiBudget.OFF, "unknown level is off");
+		// the shader preset implies the level, by the preset's own names (Shade.TIER 0..3: performance, balanced, quality, ultra)
+		String[] presets = {"performance", "balanced", "quality", "ultra"};
+		for (int tier = 0; tier < 4; tier++) {
+			check(GiBudget.LEVEL_NAMES[GiBudget.levelFor("auto", tier)].equals(presets[tier]), "preset " + presets[tier] + " implies its own level");
+			check(GiBudget.levelFor(null, tier) == GiBudget.levelFor("auto", tier) && GiBudget.levelFor("junk", tier) == GiBudget.levelFor("auto", tier),
+				"unset or unknown override follows the preset");
+			check(GiBudget.levelFor("off", tier) == GiBudget.OFF, "override off");
+			for (int l = 1; l < GiBudget.LEVEL_NAMES.length; l++) check(GiBudget.levelFor(GiBudget.LEVEL_NAMES[l], tier) == l, "override alone wins over the preset");
+		}
+		check(GiBudget.LEVEL_NAMES.length == 5, "one level per shader preset, and off");
+		for (int l = 1; l < GiBudget.LEVEL_NAMES.length; l++) {
+			check(GiBudget.level(GiBudget.LEVEL_NAMES[l]) == l, "level by name " + l);
+			int scale = Integer.parseInt(GiBudget.levelValue(l, GiBudget.SCALE));
+			check(GiBudget.LADDER[GiBudget.ladderIndex(scale)] == scale, "level scale on the ladder " + scale);
+			int bounces = Integer.parseInt(GiBudget.levelValue(l, GiBudget.BOUNCES));
+			check(bounces >= 1 && bounces <= 8, "bounces in range");
+			String range = GiBudget.levelValue(l, GiBudget.RANGE);
+			check(range.equals("32") || range.equals("64") || range.equals("96"), "range is a choice of the page");
+			check(GiBudget.levelValue(l, GiBudget.PIXEL_SAMPLES).equals("1"), "one ray per pixel in every level (more multiplies the trace)");
+			// the earlier quality row by the author's names: held lights and metal bounces off only in performance, polished
+			// metals and models from quality, plants in ultra
+			check(GiBudget.levelValue(l, GiBudget.MOVING).equals(l >= GiBudget.BALANCED ? "true" : "false"), "held lights from balanced");
+			check(GiBudget.levelValue(l, GiBudget.CONDUCTORS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "metal bounces from balanced");
+			check(GiBudget.levelValue(l, GiBudget.POLISHED).equals(l >= GiBudget.QUALITY ? "true" : "false"), "polished metals from quality");
+			check(GiBudget.levelValue(l, GiBudget.MODELS).equals(l >= GiBudget.QUALITY ? "true" : "false"), "models from quality");
+			check(GiBudget.levelValue(l, GiBudget.PLANTS).equals(l == GiBudget.ULTRA ? "true" : "false"), "plants in ultra");
+			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++) {
+				if (k == GiBudget.GLASS_SCALE || k == GiBudget.PIXEL_SAMPLES) continue;
+				String v = GiBudget.levelValue(l, k);
+				check(v.equals("true") || v.equals("false"), "switch text " + GiBudget.KNOBS[k]);
+			}
+			String glassScale = GiBudget.levelValue(l, GiBudget.GLASS_SCALE);
+			check(glassScale.equals("1") || glassScale.equals("2"), "glass scale 1 or 2");
+			check(glassScale.equals(l == GiBudget.ULTRA ? "1" : "2"), "glass mirror at half resolution below ultra");
+			// traced shafts are in no level (the mod's own volumetric light gives the same beams); the look switches and the
+			// Nether's ambient, which bring traced light in line with the mod's look, are in every level
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.SHAFTS).equals("false"), "no level turns traced shafts on");
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN).equals("false"), "no level turns the cloud-dimmed sun on (cost and picture not judged)");
+			for (int f : new int[] {GiBudget.LOOK_SKY, GiBudget.LOOK_LAMPS, GiBudget.DIMENSIONS})
+				check(GiBudget.levelValue(l, GiBudget.FEATURE0 + f).equals("true"), "every level follows the mod's look: " + GiBudget.FEATURE_NAMES[f]);
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT).equals(l >= GiBudget.BALANCED ? "true" : "false"), "player in the light from balanced");
+			// the built-in materials add 0.35 ms on top of quality in an ordinary view (1.09 ms at worst): quality and ultra
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.MATERIALS).equals(l >= GiBudget.QUALITY ? "true" : "false"), "materials from quality");
+			// far range brings distant terrain; glass and the player only run under the water mirror
+			if (GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.FAR).equals("true"))
+				check(GiBudget.levelValue(l, GiBudget.DISTANT).equals("true"), "far range with distant terrain");
+			if (GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.GLASS).equals("true"))
+				check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.WATER).equals("true"), "glass under the water mirror");
+		}
+		// each level costs no less than the one below it: scale and bounces never fall, no feature turns off going up
+		for (int l = 2; l < GiBudget.LEVEL_NAMES.length; l++) {
+			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.SCALE)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.SCALE)), "scale rises");
+			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.BOUNCES)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.BOUNCES)), "bounces rise");
+			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++)
+				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
+		}
+		check(GiBudget.ladderIndex(100) == 0 && GiBudget.ladderIndex(45) == 2 && GiBudget.ladderIndex(10) == GiBudget.LADDER.length - 1, "ladder index");
+	}
+
+	/** The preset row's Custom: a knob the player set to a value the level does not give; a value equal to the level's follows it. */
+	static void custom() {
+		int n = GiBudget.KNOBS.length;
+		String[] none = new String[n];
+		for (int l = 0; l < GiBudget.LEVEL_NAMES.length; l++) check(!GiBudget.custom(none, l), "nothing set: not custom, level " + l);
+		int water = GiBudget.FEATURE0 + GiBudget.WATER, materials = GiBudget.FEATURE0 + GiBudget.MATERIALS;
+		for (int l = GiBudget.PERFORMANCE; l <= GiBudget.ULTRA; l++) {
+			// every knob set to the level's own value (any case or spacing): follows the level
+			String[] same = new String[n];
+			for (int k = 0; k < n; k++) same[k] = " " + GiBudget.levelValue(l, k).toUpperCase() + " ";
+			check(!GiBudget.custom(same, l), "values equal to the level's follow it, level " + l);
+			for (int k = 0; k < n; k++) check(!GiBudget.handSet(k, same[k], l), "equal value not hand-set " + GiBudget.KNOBS[k]);
+			// one knob set otherwise: custom, and that knob alone is hand-set
+			String[] one = none.clone();
+			one[water] = GiBudget.levelValue(l, water).equals("true") ? "false" : "true";
+			check(GiBudget.custom(one, l), "a changed switch makes it custom, level " + l);
+			check(GiBudget.handSet(water, one[water], l) && !GiBudget.handSet(materials, one[materials], l), "only the changed knob is hand-set");
+			String[] scale = none.clone();
+			scale[GiBudget.SCALE] = "100";
+			check(GiBudget.custom(scale, l), "a changed trace scale makes it custom");
+			scale[GiBudget.SCALE] = "auto";
+			check(GiBudget.custom(scale, l), "auto is not a level's scale: custom");
+		}
+		// with the levels off every set value is the player's, and nothing is custom
+		String[] set = none.clone();
+		set[water] = "true";
+		check(GiBudget.handSet(water, "true", GiBudget.OFF) && !GiBudget.custom(set, GiBudget.OFF), "off: values are the player's, never custom");
+		// the same value is custom under one level and follows another (materials: off in balanced, on in quality)
+		set = none.clone();
+		set[materials] = "true";
+		check(GiBudget.custom(set, GiBudget.BALANCED) && !GiBudget.custom(set, GiBudget.QUALITY), "materials on: custom in balanced, not in quality");
+		check(GiBudget.same(null, null) && !GiBudget.same(null, "x") && !GiBudget.same("x", null) && GiBudget.same("True", "true "), "same");
+	}
+
+	static void decisions() {
+		int[] changes = {0};
+		GiBudget.Room room = new GiBudget.Room(3, 0.64f, 1f, ALL, false, false);
+		// no measurement yet: nothing moves
+		GiBudget.State s = run(GiBudget.State.START, new GiBudget.Measure(0, 4, features(1, 3.4f, 0.7f)), room, 1000, changes);
+		check(changes[0] == 0, "no measurement, no change");
+		// under budget with nothing lowered: nothing moves
+		s = run(GiBudget.State.START, new GiBudget.Measure(14f, 4, features(1, 3.4f, 0.7f)), room, 5000, changes);
+		check(changes[0] == 0 && s.stack().length == 0, "under budget, no change");
+		// between the band's edges (86-96.5%): nothing moves
+		s = run(GiBudget.State.START, new GiBudget.Measure(15.5f, 4, features(1, 3.4f, 0.7f)), room, 5000, changes);
+		check(changes[0] == 0, "inside the band, no change");
+
+		// over: the trace scale first, after OVER_FRAMES frames
+		GiBudget.Measure over = new GiBudget.Measure(20f, 4, features(1, 3.4f, 0.7f));
+		s = GiBudget.State.START;
+		for (int i = 0; i < GiBudget.OVER_FRAMES - 1; i++) s = GiBudget.step(s, over, BUDGET, room);
+		check(s.stack().length == 0, "nothing before OVER_FRAMES");
+		s = GiBudget.step(s, over, BUDGET, room);
+		check(s.stack().length == 1 && s.stack()[0] == GiBudget.SCALE_STEP, "scale first");
+		check(Math.abs(s.saved()[0] - 4 * (1 - 0.64f)) < 1e-4, "scale saving from the trace and the pixel share");
+		// still over, scale on its dwell: the costliest feature by measurement (glass), not before SETTLE frames
+		GiBudget.Room room2 = new GiBudget.Room(2, 0.68f, 1f, ALL, false, false);
+		for (int i = 0; i < GAP - 1; i++) s = GiBudget.step(s, over, BUDGET, room2);
+		check(s.stack().length == 1, "settle after a change");
+		s = GiBudget.step(s, over, BUDGET, room2);
+		check(s.stack().length == 2 && s.stack()[1] == GiBudget.GLASS, "costliest measured feature next: glass");
+		check(s.scaleDrops() == 1 && s.dropped() == 1 << GiBudget.GLASS, "state masks");
+		// with the built-in materials on (no stage of their own: their 1.1 ms worst-case estimate) they go before water
+		GiBudget.State m = run(s, over, new GiBudget.Room(2, 0.68f, 1f, ALL & ~(1 << GiBudget.GLASS), false, false), GAP, changes);
+		check(m.stack().length == 3 && m.stack()[2] == GiBudget.MATERIALS, "materials before water");
+		// the next drop: water (1 ms) over shafts (0.7) with glass and the materials gone from the room
+		GiBudget.Room room3 = new GiBudget.Room(2, 0.68f, 1f, ALL & ~(1 << GiBudget.GLASS | 1 << GiBudget.MATERIALS), false, false);
+		changes[0] = 0;
+		s = run(s, over, room3, GAP, changes);
+		check(changes[0] == 1 && s.stack()[2] == GiBudget.WATER, "then water");
+		// a second scale step only after SCALE_DWELL frames since the first
+		GiBudget.State t = GiBudget.State.START;
+		GiBudget.Room scaleOnly = new GiBudget.Room(3, 0.64f, 1f, 0, false, false);
+		int[] at = new int[3];
+		int k = 0;
+		for (int i = 0; i < 3 * GiBudget.SCALE_DWELL && k < 3; i++) {
+			GiBudget.State next = GiBudget.step(t, over, BUDGET, scaleOnly);
+			if (next.stack().length > t.stack().length) at[k++] = i;
+			t = next;
+		}
+		check(k >= 2 && at[1] - at[0] >= GiBudget.SCALE_DWELL, "scale steps at least SCALE_DWELL apart");
+
+		// the world's resolution can still go lower: GI waits
+		changes[0] = 0;
+		run(GiBudget.State.START, over, new GiBudget.Room(3, 0.64f, 1f, ALL, true, false), 5000, changes);
+		check(changes[0] == 0, "world resolution first");
+		// over, but nothing would save MIN_SAVING (GI cheap, cheap features only): hold
+		changes[0] = 0;
+		int cheap = 1 << GiBudget.PLAYER | 1 << GiBudget.ENTITIES | 1 << GiBudget.HIGHLIGHTS;
+		run(GiBudget.State.START, new GiBudget.Measure(25f, 0.3f, new float[GiBudget.FEATURES]), new GiBudget.Room(0, 1f, 1f, cheap, false, false), 5000, changes);
+		check(changes[0] == 0, "nothing worth dropping: hold");
+		// estimates for features inside the trace: many lights about 0.16 of a trace with them, paired a tenth
+		GiBudget.Measure inside = new GiBudget.Measure(20f, 10f, new float[GiBudget.FEATURES]);
+		check(Math.abs(GiBudget.cost(GiBudget.MANY, inside) - 10f * 0.19f / 1.19f) < 1e-3, "many lights estimate");
+		check(Math.abs(GiBudget.cost(GiBudget.PAIRED, inside) - 1f) < 1e-3, "paired estimate");
+		check(GiBudget.cost(GiBudget.GLASS, inside) == 3.4f, "glass estimate without a measurement");
+
+		// restore: newest first, once the frame plus its saving stays under 86% for UNDER_FRAMES
+		// s holds scale, glass (3.4), water (1.0). A frame of 10 ms: 10 + 1.0 <= 14.33 -> water back first.
+		GiBudget.Measure light = new GiBudget.Measure(10f, 3f, features(0, 0, 0.7f));
+		GiBudget.State r = s;
+		int i0 = 0;
+		while (r.stack().length == 3 && i0 < 10000) { r = GiBudget.step(r, light, BUDGET, room3); i0++; }
+		check(r.stack().length == 2 && r.stack()[1] == GiBudget.GLASS, "water restored first (newest)");
+		check(i0 >= GiBudget.UNDER_FRAMES, "not before UNDER_FRAMES");
+		// glass next: 10 + 3.4 = 13.4 <= 14.33
+		int i1 = 0;
+		while (r.stack().length == 2 && i1 < 10000) { r = GiBudget.step(r, light, BUDGET, room3); i1++; }
+		check(r.stack().length == 1 && r.stack()[0] == GiBudget.SCALE_STEP, "glass restored next");
+		// the scale last, and only SCALE_DWELL after the scale change (that run of frames is long past here)
+		int i2 = 0;
+		while (r.stack().length == 1 && i2 < 10000) { r = GiBudget.step(r, light, BUDGET, room3); i2++; }
+		check(r.stack().length == 0 && r.sinceScale() == 0, "scale restored last, and its dwell restarts");
+		// hysteresis: a frame of 13.5 ms with glass (3.4) dropped would be 16.9 > 14.33 if restored: glass stays out
+		GiBudget.State g = new GiBudget.State(new int[] {GiBudget.GLASS}, new float[] {3.4f}, 0, 0, 1 << 20, 1 << 20, 0, false);
+		changes[0] = 0;
+		run(g, new GiBudget.Measure(13.5f, 3, features(0, 0, 0)), room3, 20000, changes);
+		check(changes[0] == 0, "no restore that would cross the band");
+		// nor one that would land inside the band (12.1 + 3.4 = 15.5 ms, between 86% and 96.5%): noise would then drop it again
+		changes[0] = 0;
+		run(g, new GiBudget.Measure(12.1f, 3, features(0, 0, 0)), room3, 20000, changes);
+		check(changes[0] == 0, "no restore into the band");
+		// and a loop on the edge: a frame that is over with glass on and inside the band without it never flips back and forth
+		GiBudget.State e = GiBudget.State.START;
+		int flips = 0;
+		Random noise = new Random(7);
+		for (int i = 0; i < 40000; i++) {
+			float frame = (e.dropped() == 0 ? 16.5f : 13.1f) * (1f + 0.02f * (float) noise.nextGaussian());
+			GiBudget.State n = GiBudget.step(e, new GiBudget.Measure(frame, 3, features(0, 3.4f, 0)), BUDGET, new GiBudget.Room(0, 1f, 1f, 1 << GiBudget.GLASS & ~e.dropped(), false, false));
+			if (n.stack().length != e.stack().length) flips++;
+			e = n;
+		}
+		check(flips == 1, "on the edge: one drop, no flip-flop (" + flips + ")");
+		// a drop takes the cheapest step that alone gets the frame to AIM: 17 ms needs 1.5 ms; the glass mirror (1.6 measured)
+		// does it, the trace-scale step (4 ms) would land far under the target
+		GiBudget.State a = run(GiBudget.State.START, new GiBudget.Measure(17f, 11f, features(0, 1.6f, 0)),
+			new GiBudget.Room(2, 0.64f, 1f, 1 << GiBudget.GLASS | 1 << GiBudget.MATERIALS, false, false), GAP, changes);
+		check(a.stack().length == 1 && a.stack()[0] == GiBudget.GLASS, "cheapest step that gets there: glass, not the scale");
+		// restore order: the stages first, the trace scale last, even when a scale step was taken after a stage
+		GiBudget.State o = new GiBudget.State(new int[] {GiBudget.SCALE_STEP, GiBudget.WATER, GiBudget.SCALE_STEP}, new float[] {5f, 1f, 3f}, 0, 0, 1 << 20, 1 << 20, 0, false);
+		o = run(o, new GiBudget.Measure(12f, 2.5f, features(0, 0, 0)), new GiBudget.Room(1, 0.56f, 0.68f, 0, false, false), GiBudget.UNDER_FRAMES + 10, changes);
+		check(o.stack().length == 2 && o.dropped() == 0, "the water mirror comes back before the scale step taken after it");
+		// a restore costed by the view it is in: the trace measured now grown by the step's pixels (2.5 ms at 33% -> +1.18 ms at
+		// 40%), not the 3 ms it saved where it was taken
+		check(Math.abs(GiBudget.restoreCost(o, 1, new GiBudget.Measure(12f, 2.5f, features(0, 0, 0)), new GiBudget.Room(1, 0.56f, 0.68f, 0, false, false)) - 2.5f * (1 / 0.68f - 1)) < 1e-3,
+			"scale restore cost from the trace now");
+		// loading: nothing moves, and the counts hold
+		GiBudget.State l = run(GiBudget.State.START, over, new GiBudget.Room(3, 0.64f, 1f, ALL, false, true), 5000, changes);
+		check(l.stack().length == 0 && l.over() == 0, "loading: nothing moves");
+		// a backoff: a restore that is dropped again within RECHECK frames doubles the wait before the next restore
+		GiBudget.State w = new GiBudget.State(new int[] {GiBudget.GLASS}, new float[] {3.4f}, 0, 0, 0, 1 << 20, 0, true);
+		w = run(w, new GiBudget.Measure(20f, 3f, features(0, 3.4f, 0)), new GiBudget.Room(0, 1f, 1f, 1 << GiBudget.WATER, false, false), GAP, changes);
+		check(w.stack().length == 2 && w.backoff() == 1, "dropped soon after a restore: backoff 1");
+		// forget: the player set a lowered knob
+		GiBudget.State f = GiBudget.forget(s, GiBudget.GLASS);
+		check(f.stack().length == 2 && f.dropped() == 1 << GiBudget.WATER && f.scaleDrops() == 1, "forget one action");
+		check(GiBudget.forget(f, GiBudget.SHAFTS) == f, "forget an action not taken");
+	}
+
+	/**
+	 * A model of a frame: rest of the frame (non-GI work) plus GI, where GI = base trace scaled by the pixel share of the scale
+	 * step, plus each feature's cost while on, with 3% noise. The rest steps up (a heavy scene) and back down. Checks: the
+	 * governor ends each phase under the band's upper edge where that is reachable, changes rarely (no oscillation), and puts
+	 * everything back once the heavy scene ends.
+	 */
+	static void closedLoop() {
+		Random rnd = new Random(1);
+		float trace50 = 4f; // trace at 50%, 2 bounces
+		float[] featureCost = new float[GiBudget.FEATURES];
+		featureCost[GiBudget.WATER] = 1f;
+		featureCost[GiBudget.GLASS] = 3.4f;
+		featureCost[GiBudget.SHAFTS] = 0.7f;
+		featureCost[GiBudget.ROUGH] = 0.3f;
+		featureCost[GiBudget.ENTITIES] = 0.15f;
+		int on = 1 << GiBudget.WATER | 1 << GiBudget.GLASS | 1 << GiBudget.SHAFTS | 1 << GiBudget.ROUGH | 1 << GiBudget.ENTITIES;
+		// GI with everything on is 10.65 ms: 3 + 10.65 fits under 86% of 16.67; 9.5 + 10.65 does not, and needs the scale step
+		// and the glass mirror to fit (restoring needs 86%, so a frame that starts inside the band is never "restored" into it)
+		float[] restByPhase = {3f, 9.5f, 3f};
+		int phaseFrames = 12000;
+		GiBudget.State s = GiBudget.State.START;
+		int changes = 0;
+		float avg = 0;
+		for (int phase = 0; phase < 3; phase++) {
+			int phaseChanges = 0;
+			float lastFrames = 0;
+			for (int i = 0; i < phaseFrames; i++) {
+				int at = Math.min(1 + s.scaleDrops(), GiBudget.LADDER.length - 1); // starts at 50%
+				float share = (float) GiBudget.LADDER[at] / 50f;
+				float trace = trace50 * share * share;
+				float gi = trace + 1.1f;
+				float[] measured = new float[GiBudget.FEATURES];
+				int dropped = s.dropped();
+				for (int f = 0; f < GiBudget.FEATURES; f++)
+					if ((on & ~dropped & 1 << f) != 0) { gi += featureCost[f]; if (f == GiBudget.WATER || f == GiBudget.GLASS || f == GiBudget.SHAFTS) measured[f] = featureCost[f]; }
+				float frame = (restByPhase[phase] + gi) * (1f + 0.03f * (float) rnd.nextGaussian());
+				avg = i == 0 && phase == 0 ? frame : avg + (frame - avg) / 12f; // the dynamic resolution's 12-frame average
+				int steps = GiBudget.LADDER.length - 1 - at;
+				float next = steps > 0 ? (float) GiBudget.LADDER[at + 1] / GiBudget.LADDER[at] : 1f;
+				float up = at > 1 ? (float) GiBudget.LADDER[at] / GiBudget.LADDER[at - 1] : 1f;
+				GiBudget.State n = GiBudget.step(s, new GiBudget.Measure(avg, trace, measured), BUDGET, new GiBudget.Room(steps, next * next, up * up, on & ~dropped, false, false));
+				if (n.stack().length != s.stack().length) phaseChanges++;
+				s = n;
+				if (i >= phaseFrames - 600) lastFrames += (restByPhase[phase] + gi) / 600f;
+			}
+			changes += phaseChanges;
+			check(phaseChanges <= 6, "phase " + phase + ": few changes (" + phaseChanges + ")");
+			check(lastFrames <= GiBudget.DOWN * BUDGET, "phase " + phase + ": settles under the band's upper edge (" + lastFrames + " ms)");
+			if (phase == 0) check(phaseChanges == 0, "light phase: nothing lowered");
+			if (phase == 1) check(s.stack().length > 0, "heavy phase lowers something");
+		}
+		check(s.stack().length == 0, "light again: everything back (" + s.stack().length + " left)");
+		check(changes <= 12, "few changes in all (" + changes + ")");
+	}
+
+	/**
+	 * A replay of the in-game case that went wrong: the Ultra level held at 60 fps in a lamp-lit hall whose frame is about 29 ms
+	 * with nothing lowered. The frame model follows the stage times measured there: a part that does not follow the trace scale
+	 * (the rest of the frame, MetalFX's output-size work, compose, refits), a part that does (the trace and what runs at its
+	 * size), many lights inside the trace, and each optional stage's own cost. Phases: 12 s of loading (the world, the GI scene
+	 * growing 32, 64, 96 blocks and pipelines built on the render thread: hitches to 110 ms and scene builds on the GPU), 60 s
+	 * of the hall, a teleport (2 s loading) to a cheap outdoor view for 60 s, another teleport back to the hall for 60 s. The
+	 * governor is fed what the game feeds it: the dynamic resolution's 12-frame average with its spike rejection, the trace
+	 * stage, and the stages that have a timer. Checks: nothing moves while loading; each hall phase ends at the target with at
+	 * most OVERSHOOT of the frame budget to spare; nothing is lowered in the cheap view by the end of it; no change in the last
+	 * 20 s of any phase (settled, no oscillation).
+	 */
+	static final double OVERSHOOT = 0.15;
+
+	static void replay() {
+		Random rnd = new Random(26);
+		int on = 0;
+		for (int f = 0; f < GiBudget.FEATURES; f++)
+			if (GiBudget.levelValue(GiBudget.ULTRA, GiBudget.FEATURE0 + f).equals("true")) on |= 1 << f;
+		// the hall (frame 29.2 ms at 50% with everything on) and the cheap view (13.3 ms: everything fits under the band again,
+		// but only if what a restore costs is judged in this view, not by what the step saved in the hall)
+		float[] hall = new float[GiBudget.FEATURES], cheap = new float[GiBudget.FEATURES];
+		hall[GiBudget.MATERIALS] = 1.7f; hall[GiBudget.WATER] = 1.1f; hall[GiBudget.PLAYER_LIGHT] = 0.6f; hall[GiBudget.GLASS] = 0.5f;
+		hall[GiBudget.ROUGH] = 0.2f; hall[GiBudget.HIGHLIGHTS] = 0.1f; hall[GiBudget.FAR] = 0.1f; hall[GiBudget.ENTITIES] = 0.05f; hall[GiBudget.PAIRED] = 0.05f;
+		cheap[GiBudget.MATERIALS] = 0.5f; cheap[GiBudget.WATER] = 0.4f; cheap[GiBudget.PLAYER_LIGHT] = 0.4f; cheap[GiBudget.GLASS] = 0.4f;
+		cheap[GiBudget.ROUGH] = 0.1f; cheap[GiBudget.HIGHLIGHTS] = 0.1f; cheap[GiBudget.FAR] = 0.05f;
+		// phase: seconds, loading, view (0 hall, 1 cheap)
+		double[][] phases = {{12, 1, 0}, {60, 0, 0}, {2, 1, 1}, {60, 0, 1}, {2, 1, 0}, {60, 0, 0}};
+		GiBudget.State s = GiBudget.State.START;
+		double avg = 0;
+		int samples = 0, outliers = 0;
+		for (int p = 0; p < phases.length; p++) {
+			boolean loading = phases[p][1] != 0, isCheap = phases[p][2] != 0;
+			float rest = isCheap ? 5f : 7f, scaled50 = isCheap ? 6f : 17f, trace50 = isCheap ? 5f : 14.5f, many50 = isCheap ? 0.3f : 0.8f;
+			float[] cost = isCheap ? cheap : hall;
+			double t = 0, settledFrom = phases[p][0] - 20, tailFrom = phases[p][0] - 10, tail = 0;
+			int changes = 0, lateChanges = 0, tailFrames = 0;
+			while (t < phases[p][0]) {
+				int at = Math.min(1 + s.scaleDrops(), GiBudget.LADDER.length - 1); // Ultra traces at 50%
+				float share = (float) GiBudget.LADDER[at] / 50f, pixels = share * share;
+				int live = on & ~s.dropped();
+				float frame = rest + scaled50 * pixels + ((live & 1 << GiBudget.MANY) != 0 ? many50 * pixels : 0);
+				float[] measured = new float[GiBudget.FEATURES];
+				for (int f = 0; f < GiBudget.FEATURES; f++) if ((live & 1 << f) != 0) frame += cost[f];
+				if ((live & 1 << GiBudget.GLASS) != 0) measured[GiBudget.GLASS] = cost[GiBudget.GLASS]; // the glass mirror has its own timer
+				float steady = frame;
+				frame *= 1f + 0.03f * (float) rnd.nextGaussian();
+				if (loading) {
+					frame += 4f + 10f * rnd.nextFloat(); // scene builds and uploads on the GPU
+					if (rnd.nextInt(40) == 0) frame += 40f + 70f * rnd.nextFloat(); // pipelines built on the render thread
+				} else if (rnd.nextInt(600) == 0) frame += 35f + 30f * rnd.nextFloat(); // a lone hitch (GC, a screenshot)
+				// the dynamic resolution's average: 12 frames, a lone spike over 2.5 times it (and 35 ms) left out
+				if (samples >= 4 && frame > Math.max(avg * 2.5, 35)) {
+					if (++outliers >= 3) { avg += (frame - avg) / 12; samples++; }
+				} else {
+					outliers = 0;
+					avg = samples == 0 ? frame : avg + (frame - avg) / 12;
+					samples++;
+				}
+				int steps = GiBudget.LADDER.length - 1 - at;
+				float next = steps > 0 ? (float) GiBudget.LADDER[at + 1] / GiBudget.LADDER[at] : 1f;
+				float up = at > 1 ? (float) GiBudget.LADDER[at] / GiBudget.LADDER[at - 1] : 1f;
+				float trace = trace50 * pixels * ((live & 1 << GiBudget.MANY) != 0 ? 1f + many50 / trace50 : 1f);
+				GiBudget.State n = GiBudget.step(s, new GiBudget.Measure((float) avg, trace, measured), BUDGET,
+					new GiBudget.Room(steps, next * next, up * up, live, false, loading));
+				if (n.stack().length != s.stack().length) {
+					changes++;
+					if (t >= settledFrom) lateChanges++;
+				}
+				s = n;
+				if (t >= tailFrom) { tail += steady; tailFrames++; }
+				t += frame / 1000.0;
+			}
+			tail /= Math.max(1, tailFrames);
+			String what = "replay phase " + p + (loading ? " (loading)" : isCheap ? " (cheap view)" : " (hall)");
+			if (loading) {
+				check(changes == 0, what + ": nothing moves while loading (" + changes + " changes)");
+				continue;
+			}
+			check(lateChanges == 0, what + ": settled, no change in its last 20 s (" + lateChanges + ")");
+			if (isCheap) {
+				check(s.stack().length == 0, what + ": everything put back (" + s.stack().length + " still lowered)");
+			} else {
+				check(tail <= GiBudget.DOWN * BUDGET, what + ": holds the target (" + String.format("%.2f", tail) + " ms)");
+				check(tail >= (1 - OVERSHOOT) * BUDGET, what + ": no overshoot past " + (int) (OVERSHOOT * 100) + "% (" + String.format("%.2f", tail) + " ms)");
+			}
+			replayLog.append(String.format(Locale.ROOT, "%n  %s: %d changes, last 10 s %.2f ms (%.0f fps), lowered: %s", what, changes, tail, 1000 / tail, lowered(s)));
+		}
+	}
+
+	static final StringBuilder replayLog = new StringBuilder();
+
+	static String lowered(GiBudget.State s) {
+		StringBuilder b = new StringBuilder();
+		for (int a : s.stack()) b.append(a == GiBudget.SCALE_STEP ? "scale" : GiBudget.FEATURE_NAMES[a]).append(' ');
+		return b.length() == 0 ? "nothing" : b.toString().trim();
+	}
+}

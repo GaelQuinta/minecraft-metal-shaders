@@ -31,6 +31,10 @@ typedef struct {
 	float *previous, *mean;
 	double frameMean; // the whole image's previous mean, for the floor
 	bool ready;
+	// Texel-frames whose jump sits on a counted threshold (25%, 50%, 100%) to within 1e-5 of it. The kernel and the
+	// replica may round those to different sides. A texel whose history halves lands on 50% exactly: common where
+	// the filter leaves a young texel's light unmixed or mixes it by weights that do not depend on the light.
+	double ties[3];
 } FlickerHistory;
 static void flickerReplica(FlickerHistory *h, const float *image, const float *filtered, unsigned texels, float reference,
                            const uint8_t *region, double *t) {
@@ -58,6 +62,7 @@ static void flickerReplica(FlickerHistory *h, const float *image, const float *f
 			t[GI_FLICKER_DOWN100] += !up && jump > 1;
 			if (jump > .25f) t[up ? GI_FLICKER_UP_ENERGY : GI_FLICKER_DOWN_ENERGY] += fabsf(delta);
 			t[GI_FLICKER_MAX_JUMP] = fmax(t[GI_FLICKER_MAX_JUMP], jump);
+			for (int k = 0; k < 3; k++) h->ties[k] += compared && fabsf(jump - .25f * (float)(1 << k)) < 2.5e-6f * (float)(1 << k);
 			if (filtered) {
 				const float *f = filtered + 4 * i;
 				float scale = fmaxf(ok ? .2126f * f[0] + .7152f * f[1] + .0722f * f[2] : 0, floorLevel);
@@ -74,14 +79,16 @@ static void flickerReplica(FlickerHistory *h, const float *image, const float *f
 static bool flickerClose(double a, double b, double relative, double absolute) {
 	return fabs(a - b) <= absolute + relative * fmax(fabs(a), fabs(b));
 }
-static void flickerCompare(const char *what, const double *gpu, const double *cpu, bool outliers) {
+static void flickerCompare(const char *what, const double *gpu, const double *cpu, bool outliers, const double *ties) {
 	static const char *names[] = {"valid", "energy", "compared", "up25", "up50", "up100", "down25", "down50", "down100",
 	                              "upE", "downE", "max", "out8", "out32", "out8E", "out32E"};
 	for (int k = 0; k < (outliers ? GI_FLICKER_IMAGE : GI_FLICKER_OUT8); k++) {
-		// Float sums in a different order, and threshold ties of half-precision inputs.
+		// Float sums in a different order, and threshold ties of half-precision inputs: two by chance, and every
+		// texel-frame the replica found on that counter's threshold.
 		bool counts = k != GI_FLICKER_ENERGY && k != GI_FLICKER_UP_ENERGY && k != GI_FLICKER_DOWN_ENERGY && k != GI_FLICKER_MAX_JUMP &&
 		              k != GI_FLICKER_OUT8_ENERGY && k != GI_FLICKER_OUT32_ENERGY;
-		bool same = counts ? flickerClose(gpu[k], cpu[k], 2e-4, 2) : flickerClose(gpu[k], cpu[k], 2e-4, 1e-6);
+		double tied = k >= GI_FLICKER_UP25 && k <= GI_FLICKER_DOWN100 ? ties[(k - GI_FLICKER_UP25) % 3] : 0;
+		bool same = counts ? flickerClose(gpu[k], cpu[k], 2e-4, 2 + tied) : flickerClose(gpu[k], cpu[k], 2e-4, 1e-6);
 		if (!same) fprintf(stderr, "FLICKER %s %s gpu=%.9g cpu=%.9g\n", what, names[k], gpu[k], cpu[k]);
 		check(same, "flicker meter equals its CPU replica");
 	}
@@ -126,7 +133,7 @@ static void flickerValidation(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 			p.control = (simd_uint4){1, 2, 70000 + 1000 * scenario, 1};
 			FlickerTotals gpu = {};
 			double cpu[2][GI_FLICKER_IMAGE] = {};
-			for (int i = 0; i < 2; i++) hist[i].ready = false, hist[i].frameMean = 0;
+			for (int i = 0; i < 2; i++) hist[i].ready = false, hist[i].frameMean = 0, memset(hist[i].ties, 0, sizeof hist[i].ties);
 			for (unsigned f = 0; f < frames; f++) @autoreleasepool {
 				p.control.z++;
 				flickerFrame(s, g, enc, scene, depth, &p, 3, &gpu);
@@ -157,8 +164,8 @@ static void flickerValidation(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 				       gpu.v[GI_FLICKER_IMAGE + GI_FLICKER_OUT8] / gpu.v[GI_FLICKER_IMAGE + GI_FLICKER_VALID],
 				       gpu.v[GI_FLICKER_IMAGE + GI_FLICKER_OUT8_ENERGY] / gpu.v[GI_FLICKER_IMAGE + GI_FLICKER_ENERGY]);
 			}
-			flickerCompare("filtered", gpu.v, cpu[0], false);
-			flickerCompare("raw", gpu.v + GI_FLICKER_IMAGE, cpu[1], true);
+			flickerCompare("filtered", gpu.v, cpu[0], false, hist[0].ties);
+			flickerCompare("raw", gpu.v + GI_FLICKER_IMAGE, cpu[1], true, hist[1].ties);
 		}
 	}
 	// A static scene: the same seed every frame, so the raw image repeats exactly.

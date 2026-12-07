@@ -10,11 +10,56 @@ static uint32_t giTrials(void) {
 	if (trials < 0) trials = getenv("GI_TRY") ? atoi(getenv("GI_TRY")) & 255 : 0;
 	return (uint32_t)trials << 24;
 }
+// GI_ALSO=<words>: combinations of phase 2's switches. Every resolve also runs with the named switches on, as the game
+// would set them: highlights, entities (control bits 12 and 13), shafts (the traced visibility volume), far (far range),
+// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15). A check that toggles one of them itself compares it against
+// itself, so combine a check only with switches it does not own. Every composed frame must be finite (COMBO lines). The
+// shafts only fill the volume the mod's volumetric light reads later in the frame (no VL here): the GI frame is unchanged.
+static float *pixels(Enc *e, id<MTLTexture> t);
+static long giComboFrames, giComboNonFinite;
+static bool giAlso(const char *word) {
+	const char *list = getenv("GI_ALSO");
+	if (!list) return false;
+	size_t n = strlen(word);
+	for (const char *c = strstr(list, word); c; c = strstr(c + 1, word))
+		if ((c == list || c[-1] == ',' || c[-1] == ' ') && (c[n] == 0 || c[n] == ',' || c[n] == ' ')) return true;
+	return false;
+}
+static void giComboReport(void) {
+	printf("COMBO GI_ALSO=%s frames=%ld non_finite_texels=%ld\n", getenv("GI_ALSO"), giComboFrames, giComboNonFinite);
+	if (giComboNonFinite) printf("FAIL a combination of switches gives non-finite frames\n");
+	fflush(stdout);
+	if (giComboNonFinite) _exit(1);
+}
 static int resolveWithTrials(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                              const GiPixelParams *p) {
 	GiPixelParams copy = *p;
 	copy.control.x |= giTrials() & ~giTrialsWithheld;
-	return mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
+	if (!getenv("GI_ALSO")) return mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
+	if (!giComboFrames) atexit(giComboReport);
+	if (giAlso("highlights")) copy.control.x |= GI_TEST_HIGHLIGHTS;
+	if (giAlso("entities")) copy.control.x |= GI_TEST_ENTITY_LIGHTS;
+	if (giAlso("detail")) copy.control.x |= GI_TEST_DETAIL;
+	if (giAlso("lightedits")) copy.control.x |= GI_TEST_LIGHT_EDITS;
+	if (giAlso("shafts")) mc_gipixel_shafts(s, 1, 1);
+	if (giAlso("far")) mc_gipixel_far_range(s, 1);
+	if (giAlso("rough")) mc_gipixel_rough_reflections(s, 1);
+	if (giAlso("reflections") || giAlso("glass")) mc_gipixel_reflections(s, 1);
+	if (giAlso("glass")) mc_gipixel_glass_reflections(s, 1);
+	if (giAlso("reference")) mc_gipixel_reference(s, 1);
+	// (the materials' native side only: the material cells a game build writes come from Java)
+	if (giAlso("materials")) mc_gipixel_materials(s, 1);
+	if (giAlso("lookemitters")) mc_gipixel_look_emitters(s, 1);
+	if (giAlso("bouncereuse")) copy.control.x |= GI_TEST_BOUNCE_RESERVOIRS;
+	int result = mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
+	if (scene.pixelFormat == MTLPixelFormatRGBA16Float) {
+		float *v = pixels(enc, scene);
+		for (size_t i = 0; i < 4 * scene.width * scene.height; i++) giComboNonFinite += !isfinite(v[i]);
+		free(v);
+		(void)mc_frame_cmd(enc); // (the read committed the frame: the caller's finish commits an empty one)
+	}
+	giComboFrames++;
+	return result;
 }
 #define mc_gipixel_resolve resolveWithTrials
 
@@ -444,6 +489,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "water.h"
 #include "environment.h"
 #include "window.h"
+#include "look.h"
 #include "bounce.h"
 #include "modeldonor.h"
 #include "solar.h"
@@ -461,12 +507,17 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "mirrorpoint.h"
 #include "reuse.h"
 #include "flash.h"
+#include "pairedbounce.h"
 #include "flicker.h"
 #include "porch.h"
 #include "specks.h"
 #include "steady.h"
+#include "weather.h"
+#include "skysteps.h"
 #include "hiddenedits.h"
 #include "dooredits.h"
+#include "lightedits.h"
+#include "energylamp.h"
 #include "fence.h"
 #include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
@@ -486,6 +537,25 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "railplacement.h"
 #include "reusekeys.h"
 #include "stagetimes.h"
+#include "waterreflect.h"
+#include "highlights.h"
+#include "reference.h"
+#include "shafts.h"
+#include "translucent.h"
+#include "entitylights.h"
+#include "farrange.h"
+#include "roughreflect.h"
+#include "materials.h"
+#include "asyncswap.h"
+#include "glassreflect.h"
+#include "refraction.h"
+#ifndef GI_REFRACTION_BASE
+#include "pair.h"
+#endif
+#include "player.h"
+#include "dimensions.h"
+#include "detail.h"
+#include "lookcost.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
 static void checkStoredRadiance(Ctx *ctx, NSString *source) {
@@ -545,13 +615,15 @@ static void checkPreparation(Ctx *ctx, NSString *source) {
 	printf("PREPARATION submit_ms=%.3f ready_ms=%.3f\n",1000*(submitted-start),1000*(NSProcessInfo.processInfo.systemUptime-start));
 	// The one-path budget is the default, with or without prepared receivers (Metal
 	// compute at a 2x-4x grid) and sun apertures. The first traced frame must find
-	// each of those pipelines and the compute filter already built by the worker.
+	// each of those pipelines and the compute filter already built by the worker, also
+	// without the absorption march for a scene with no glass or water (GI_RAY_NO_ABSORBERS).
 	const uint32_t first[] = {GI_RAY_SINGLE_PATH, GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER};
-	for (unsigned i = 0; i < 4; i++) {
-		uint32_t flags = first[i >> 1] | (i & 1 ? GI_RAY_APERTURES : 0);
+	for (unsigned i = 0; i < 8; i++) {
+		uint32_t flags = first[i >> 1 & 1] | (i & 1 ? GI_RAY_APERTURES : 0) | (i & 4 ? GI_RAY_NO_ABSORBERS : 0);
 		bool cached = false;
 		for (GiRayVariant *v = s->variants; v; v = v->next)
-			cached |= v->kernel == GI_DIFFUSE_KERNEL && v->flags == flags && v->ray.pipeline;
+			cached |= v->kernel == GI_DIFFUSE_KERNEL && v->flags == flags && v->ray.pipeline &&
+			          (!(flags & GI_RAY_NO_ABSORBERS) || atomic_load(&v->ready));
 		double before = NSProcessInfo.processInfo.systemUptime;
 		GiRayPipeline *ray = giRayVariant(s,GI_DIFFUSE_KERNEL,flags);
 		printf("FIRST_FRAME_VARIANT flags=0x%x prepared=%d request_ms=%.3f\n",flags,cached,
@@ -564,6 +636,60 @@ static void checkPreparation(Ctx *ctx, NSString *source) {
 	job = mc_gipixel_prepare(ctx,"invalid shader source for failure propagation");
 	check(waitForPreparation(job,err,sizeof(err))==-1 && strstr(err,"shader"),"compiler failure reaches the render thread");
 	mc_gipixel_end_prepare(job);
+}
+
+// The game's deferred ray pipelines (GI_RAY_SYNC off): a preview's kernel, polished mirrors and the paired-bounce and
+// many-light specializations are compiled by a worker; until then the frame draws as with the switch off (no kernel; the
+// diffuse pipeline without the constant, whose control bits no shader reads), and the render thread compiles nothing.
+static void checkDeferredCompiles(GiPixel *s) {
+	giRaySync = 0;
+	double stalls[3];
+	mc_gipixel_stalls(stalls);
+	bool pending = false;
+	check(!giRayDeferred(s, GI_WATER_KERNEL, 0, &pending) && pending, "water mirror kernel deferred: none and pending at first");
+	check(!mc_gipixel_mirrors(s), "polished mirrors off until their pipeline is ready");
+	const uint32_t base = GI_RAY_SINGLE_PATH;
+	const uint32_t extra[] = {GI_RAY_SECOND_PAIR, GI_RAY_MANY_LIGHTS, GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS};
+	for (int i = 0; i < 3; i++) {
+		GiRayPipeline *ray = giRayVariant(s, GI_DIFFUSE_KERNEL, base | extra[i]);
+		check(ray && ray->flags == base, "while compiling, the diffuse trace is the switch-off pipeline");
+	}
+	for (GiRayKernel k = GI_SHAFT_KERNEL; k <= GI_GLASS_LIGHT_KERNEL; k++) giRayDeferred(s, k, k == GI_ROUGH_KERNEL ? GI_RAY_CONDUCTORS : 0, NULL);
+	giRayDeferred(s, GI_HIGHLIGHT_KERNEL, 0, NULL);
+	mc_gipixel_stalls(stalls);
+	check(stalls[0] == 0, "nothing compiled or waited for on the render thread");
+	dispatch_group_wait(s->building, DISPATCH_TIME_FOREVER);
+	check(giRayDeferred(s, GI_WATER_KERNEL, 0, &pending) && !pending, "water mirror kernel ready once built");
+	check(mc_gipixel_mirrors(s), "polished mirrors on once built");
+	for (int i = 0; i < 3; i++) {
+		GiRayPipeline *ray = giRayVariant(s, GI_DIFFUSE_KERNEL, base | extra[i]);
+		check(ray && ray->flags == (base | extra[i]), "once built, the diffuse trace has the switch's constants");
+	}
+	for (GiRayKernel k = GI_SHAFT_KERNEL; k <= GI_GLASS_LIGHT_KERNEL; k++)
+		check(giRayDeferred(s, k, k == GI_ROUGH_KERNEL ? GI_RAY_CONDUCTORS : 0, NULL) != NULL, "every preview kernel builds off the render thread");
+	check(giRayDeferred(s, GI_HIGHLIGHT_KERNEL, 0, NULL) != NULL, "highlight kernel builds off the render thread");
+	mc_gipixel_stalls(stalls);
+	check(stalls[0] == 0, "still nothing compiled on the render thread");
+	// A required variant nobody prepared is no longer compiled on the render thread either (mcgihold.h): none while a worker
+	// builds it, with the frame marked as waiting, and no stall counted.
+	s->framePending = false;
+	double before = NSProcessInfo.processInfo.systemUptime;
+	check(giRayVariant(s, GI_DIFFUSE_KERNEL, GI_RAY_CONDUCTORS | GI_RAY_APERTURES) == NULL && s->framePending,
+	      "a required variant still building: none, and the frame waits");
+	double requestMs = 1000 * (NSProcessInfo.processInfo.systemUptime - before);
+	mc_gipixel_stalls(stalls);
+	check(stalls[0] == 0, "a required variant is not compiled on the render thread");
+	dispatch_group_wait(s->building, DISPATCH_TIME_FOREVER);
+	s->framePending = false;
+	GiRayPipeline *built = giRayVariant(s, GI_DIFFUSE_KERNEL, GI_RAY_CONDUCTORS | GI_RAY_APERTURES);
+	check(built && built->flags == (GI_RAY_CONDUCTORS | GI_RAY_APERTURES) && !s->framePending, "the required variant once built");
+	// The fixtures' synchronous compile is still counted as a stall.
+	giRaySync = 1;
+	check(giRayVariant(s, GI_DIFFUSE_KERNEL, GI_RAY_CONDUCTORS) != NULL, "synchronous variant");
+	mc_gipixel_stalls(stalls);
+	check(stalls[0] == 1 && stalls[2] > 0, "a render-thread compile is counted");
+	printf("DEFERRED ok: preview kernels, polished mirrors, estimator switches and required variants compile off the render thread "
+	       "(request %.2f ms); one synchronous compile %.0f ms\n", requestMs, stalls[2]);
 }
 
 int main(int argc, char **argv) {
@@ -580,6 +706,13 @@ int main(int argc, char **argv) {
 		GiState *g = mc_gi_new(&ctx, err, sizeof err);
 		check(g != NULL, err);
 		NSString *source = fixtureShaders(dir);
+#ifndef GI_REFRACTION_BASE
+		if (getenv("GI_CAUSTICS_ONLY")) {
+			causticsTest(ctx.device, dir);
+			mc_gi_free(g); [ctx.queue release]; [ctx.device release];
+			return 0;
+		}
+#endif
 		if (getenv("GI_PREPARE_ONLY")) {
 			checkPreparation(&ctx,source);
 			checkStoredRadiance(&ctx,source);
@@ -602,6 +735,11 @@ int main(int argc, char **argv) {
 				      "diffuse and mirror pipeline caches reuse the correct variant");
 				printf("VARIANT apertures=%u distant=%u actors=%u conductors=%u mirrorPoints=%u compiled\n",bits&1,(bits>>1)&1,(bits>>2)&1,(bits>>3)&1,(bits>>4)&1);
 			}
+			mc_gipixel_free(s);mc_gi_free(g);[ctx.queue release];[ctx.device release];
+			return 0;
+		}
+		if (getenv("GI_ASYNC_ONLY")) {
+			checkDeferredCompiles(s);
 			mc_gipixel_free(s);mc_gi_free(g);[ctx.queue release];[ctx.device release];
 			return 0;
 		}
@@ -694,8 +832,29 @@ int main(int argc, char **argv) {
 		fill(&enc, s->replaced, base, 8);
 		fill(&enc, scene, base, 8);
 		finish(&enc);
+		if (getenv("GI_ASYNC_SWAP_ONLY")) {
+			asyncSwapTest(&ctx, source, g, &enc, scene, depth, p, a, base, z);
+			return 0;
+		}
 		if (getenv("GI_STAGE_TIMES")) {
 			stageTimes(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, a, base, z);
+			return 0;
+		}
+		if (getenv("GI_REFERENCE_ONLY")) {
+			referenceChecks(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_DETAIL_COST")) {
+			detailCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_DETAIL_ONLY")) {
+			detailCheck(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_ONLY")) {
+			checkPlayerStructure(&ctx, source);
+			checkPlayerFrame(s, g, &enc, scene, depth, p, a, base, z);
 			return 0;
 		}
 		if (getenv("GI_ACTOR_COVERAGE_ONLY")) {
@@ -710,6 +869,10 @@ int main(int argc, char **argv) {
 			bounceTiming(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_PAIRED_BOUNCE_ONLY")) {
+			pairedBounceCheck(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_SPECKS")) {
 			speckComparison(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
@@ -722,8 +885,47 @@ int main(int argc, char **argv) {
 			doorEdits(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_ENERGY_LAMP_ONLY")) {
+			energyLamp(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LIGHT_EDITS")) {
+			lightEdits(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_SHAFTS_ONLY")) {
+			if (getenv("GI_SHAFTS_COST")) shaftsCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else shaftsTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
+		if (getenv("GI_TRANSLUCENT_ONLY")) {
+			if (getenv("GI_TRANSLUCENT_COST")) translucentCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else translucentTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
+		if (getenv("GI_LOOK_CLOUD_SUN_ONLY")) {
+			if (getenv("GI_LOOK_CLOUD_SUN_COST")) lookCloudSunCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else { lookCloudSunMirror(s, g, &enc, scene, depth, p, cells, &gp); lookCloudSunTest(dir, s, g, &enc, scene, depth, p, cells, &gp); lookCloudSunFar(s, g, &enc, scene, depth, p); }
+			return 0;
+		}
+		if (getenv("GI_LOOK_EMITTERS_ONLY")) {
+			lookEmittersTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LOOK_SKY_ONLY")) {
+			lookSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_FENCE_ONLY")) {
 			checkFenceWindow(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_SKYSTEPS_ONLY")) {
+			skySteps(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_WEATHER")) {
+			weatherCheck(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_STEADY_SKY")) {
@@ -744,6 +946,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_ROBUST_ONLY")) {
 			robustnessStatistics(s, g, &enc, scene, depth, p, &gp);
+			return 0;
+		}
+		if (getenv("GI_ENTITY_LIGHTS") || getenv("GI_ENTITY_COST")) {
+			entityLights(s, g, &enc, scene, depth, p, &gp, getenv("GI_ENTITY_COST") != NULL);
 			return 0;
 		}
 		if (getenv("GI_ROBUST_COST")) {
@@ -850,6 +1056,10 @@ int main(int argc, char **argv) {
 			directionalSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
 			return 0;
 		}
+		if (getenv("GI_DIMENSIONS_ONLY") || getenv("GI_DIMENSIONS_HASH")) {
+			dimensionsTest(s,g,&enc,scene,depth,p,cells,&gp);
+			return 0;
+		}
 		if (getenv("GI_END_ONLY")) {
 			endSkyTest(s,g,&enc,scene,depth,p,cells,&gp);
 			return 0;
@@ -906,6 +1116,112 @@ int main(int argc, char **argv) {
 			solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 			return 0;
 		}
+		if (getenv("GI_WATER_REFLECT_COST")) {
+			waterReflectionCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FAR_COST")) {
+			farRangeCost(s, g, &enc, scene, depth, p);
+			return 0;
+		}
+		if (getenv("GI_FAR_RANGE")) {
+			farRangeTest(s, g, &enc, scene, depth, p);
+			return 0;
+		}
+		if (getenv("GI_MATERIALS_ONLY") || getenv("GI_MATERIALS_PNG") || getenv("GI_MATERIALS_COST")) {
+			materialsTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_ROUGH_ONLY") || getenv("GI_ROUGH_COST") || getenv("GI_ROUGH_PNG")) {
+			roughReflectionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_HASH")) {
+			glassHashes(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#ifndef GI_GLASS_BASE
+		if (getenv("GI_GLASS_SCALE_COST")) {
+			glassScaleCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_REFLECT_COST")) {
+			glassReflectionCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_PICTURES")) {
+			glassPictures(s, g, &enc, scene, depth, p, cells, &gp, getenv("GI_GLASS_PICTURES"));
+			return 0;
+		}
+		if (getenv("GI_GLASS_REFLECT_ONLY")) {
+			glassReflectionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#endif
+		if (getenv("GI_PLAYER_POOL_COST")) {
+			checkPlayerPoolCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_FIGURE_ONLY")) {
+			checkPlayerFigure(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_LOOK_ONLY")) {
+			checkPlayerLook(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#ifndef GI_GLASS_BASE
+		if (getenv("GI_PLAYER_GLASS_ONLY")) {
+			checkPlayerGlass(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_MATCH_ONLY")) {
+			checkPlayerMatch(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#endif
+		if (getenv("GI_PLAYER_REUSE_ONLY")) {
+			checkPlayerReuse(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_LIT_ONLY")) {
+			checkPlayerLit(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_LIGHT_COST")) {
+			checkPlayerLightCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_LIGHT_ONLY")) {
+			checkPlayerLight(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_POOL_ONLY")) {
+			checkPlayerPool(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_WATER_REFLECT_ONLY")) {
+			waterReflectionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_REFRACTION_HASH")) {
+			refractionHash(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#ifndef GI_REFRACTION_BASE
+		if (getenv("GI_REFRACTION_ONLY")) {
+			refractionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PAIR_ONLY")) {
+			pairTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_REFRACTION_COST")) {
+			refractionCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#endif
 		if (getenv("GI_MIRROR_HISTORY_ONLY")) {
 			mirrorHistoryTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
@@ -926,6 +1242,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_PORTAL_ONLY")) {
 			checkWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
+			return 0;
+		}
+		if (getenv("GI_HIGHLIGHTS_ONLY")) {
+			highlightTest(s, g, &enc, scene, depth, p, cells, &gp, dir, source);
 			return 0;
 		}
 		BOOL timings = getenv("GI_TIMING_ONLY") != NULL;

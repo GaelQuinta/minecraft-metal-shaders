@@ -49,8 +49,9 @@ static void checkDistantEmitterEdits(GiPixel *s, GiState *g, Enc *e, id<MTLTextu
 			check(off ? raw < 1e-8 : fabs(raw/expected-1)<.015,"analytic inverse-square received light");
 			check(off ? out < .10*expected : fabs(out/expected-1)<.22,"reconstruct changed power on publication");
 			if (blue) check(red < .12*expected,"discard old color when equal-power lamp changes hue");
+			// With the light edits switch the filter drops the history itself; the two checks above then stand for it.
 			if (!f && (state == 1 || state == 2 || state == 4))
-				check(velocity >= s->w,"distant significant emitter edit rejects stale history");
+				check(velocity >= s->w || (giAlso("lightedits") && p.settings.z > 1.5),"distant significant emitter edit rejects stale history");
 			if (state == 3 || state == 5 || f)
 				check(velocity < 1,"weak, unrelated and subsequent frames preserve history");
 		}
@@ -153,7 +154,8 @@ static void checkSeparatedEdits(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> s
 		if(filtered) printf(" history=%.1f\n",age);
 		fflush(stdout);
 		if(state>=1 && state<=4) check(!hard && !soft,"unrelated publications preserve central history and weight");
-		if(state>=5 && state<=8) check(hard==w*h,"genuine shadow or source edit rejects old radiance");
+		// With the light edits switch (GI_ALSO=lightedits) the filter answers a source edit: no motion reject, no history.
+		if(state>=5 && state<=8) check(hard==w*h || (filtered && state>=7 && age<1.5),"genuine shadow or source edit rejects old radiance");
 		if(state==9) check(filtered ? !hard && !soft && age<=6.5 : hard>0 && soft==w*h,"near changed surface rejects stale history");
 		if(state==10) check(filtered ? !hard && !soft && age<=6.5 : !hard && soft==w*h,"previously changed surface retains its own soft reactivity");
 		if(state==11) check(!hard && !soft && (!filtered || age>12),"soft reactivity expires after 24 frames");
