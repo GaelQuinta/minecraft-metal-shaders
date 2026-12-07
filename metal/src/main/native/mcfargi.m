@@ -276,7 +276,7 @@ static void farDrop(GiFarScene *p) {
 	memset(p, 0, sizeof(*p));
 }
 GiFarState *mc_fargi_new(Ctx *ctx) {
-	if (!ctx || !ctx->device.supportsRaytracing)
+	if (!ctx || !mcGiDeviceSupported(ctx->device))
 		return NULL;
 	GiFarState *s = calloc(1, sizeof(*s));
 	if (!s)

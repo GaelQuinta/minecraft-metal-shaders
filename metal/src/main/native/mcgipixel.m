@@ -473,6 +473,10 @@ void mc_gipixel_free(GiPixel *s) {
 }
 static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, int cap) {
 	@autoreleasepool {
+		if (!mcGiDeviceSupported(device)) {
+			snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
+			return NULL;
+		}
 		NSError *e = nil;
 		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
 		o.languageVersion = MTLLanguageVersion3_0;

@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // Experimental bounded diffuse path-traced GI. Jobs run asynchronously on the device queue, at most one in flight.
 #import "mcgi.h"
+#import "mcfargi.h"
 #include "mcgicells.h"
 #import "mcgimeadow.h"
 @implementation GiWindSource
@@ -201,7 +202,7 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 static atomic_uint_fast64_t giPublicationSerial;
 
 GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
-	if (!ctx->device.supportsRaytracing || ![ctx->device supportsFamily:MTLGPUFamilyApple9]) {
+	if (!mcGiDeviceSupported(ctx->device)) {
 		snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
 		return NULL;
 	}

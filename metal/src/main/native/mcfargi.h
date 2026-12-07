@@ -2,6 +2,11 @@
 #pragma once
 #import "mcmetal.h"
 #include <simd/simd.h>
+// Every GI entry point that creates Metal state (mc_gi_new, mc_fargi_new, mc_gipixel_new / mc_gipixel_prepare) asks this first:
+// hardware ray tracing and the Apple9 family (M3 or newer). An M1 or M2 gets NULL however it is reached.
+static inline bool mcGiDeviceSupported(id<MTLDevice> device) {
+	return device && device.supportsRaytracing && [device supportsFamily:MTLGPUFamilyApple9];
+}
 // Four exact block columns share their availability and history-distance metadata.
 // Each column has signed world-Y extents and the measured top/side reflectance and emission.
 // The low and high nibbles of the first two bytes mark observed and valid primary surfaces.
