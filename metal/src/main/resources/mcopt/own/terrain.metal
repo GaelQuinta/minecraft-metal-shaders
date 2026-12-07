@@ -1638,6 +1638,9 @@ struct VOut {
 	// (realistic, natural terrain: OwnSmooth) the ground's smooth normal from a quad record that carries one (ownQrecNormal),
 	// else 0: shade_own_fs then shades with the triangle's own plane
 	half3 shadeNrm [[function_constant(F_VARY)]];
+	// (realistic, parallax occlusion mapping) the quad's atlas rectangle (its corners' uv: min xy, max zw; 0 = unknown), so the
+	// march can wrap inside the sprite (ownQuadRect)
+	float4 shadeRect [[flat]] [[function_constant(F_VARY)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half3 shadeColor [[function_constant(F_VARY)]];
@@ -1756,6 +1759,29 @@ static half3 ownQrecNormal(device const void *arenaRaw, uint r, uint c) {
 	float t = saturate(-n.z);
 	n.xy += select(float2(t), float2(-t), n.xy >= 0.0);
 	return half3(normalize(n));
+}
+
+// (realistic, parallax occlusion mapping) the atlas rectangle of the solid / cutout quad whose corner vi is: min / max of its
+// 4 corners' uv (a record's two u and two v codes; a stub's or a compact quad's 4 vertices), for shade_own_fs' soPom
+static float4 ownQuadRect(device const void *arenaRaw, uint vi, bool rec) {
+	device const CVtx *k;
+	if (rec) {
+		device const uint *w = ((device const uint *) arenaRaw) + (vi >> 2) * 10;
+		if ((w[0] & 0x80000000u) == 0) {
+			float2 a = float2(float(w[4] & 0xffffu), float(w[5] & 0xffffu)), b = float2(float(w[4] >> 16), float(w[5] >> 16));
+			return float4(min(a, b), max(a, b)) / 65536.0;
+		}
+		k = ((device const CVtx *) arenaRaw) + w[1] * 4;
+	} else {
+		k = ((device const CVtx *) arenaRaw) + (vi & ~3u);
+	}
+	float2 lo = float2(float(k[0].u), float(k[0].v)), hi = lo;
+	for (uint c = 1; c < 4; c++) {
+		float2 t = float2(float(k[c].u), float(k[c].v));
+		lo = min(lo, t);
+		hi = max(hi, t);
+	}
+	return float4(lo, hi) / 65536.0;
 }
 
 #ifdef OWN_QREC
@@ -2117,6 +2143,7 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 #ifdef MCOPT_SHADE
 	VOut o = ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 	if (F_VARY && OWN_REC && COMPACT && !TRANSLUCENT) o.shadeNrm = ownQrecNormal(arenaRaw, vi >> 2, vi & 3);
+	if (F_VARY && COMPACT && !TRANSLUCENT) o.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
 	return o;
 #else
 	return ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
@@ -2128,7 +2155,10 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
 #ifdef MCOPT_SHADE
-	if (F_VARY) o.shadeNrm = half3(0.0h);
+	if (F_VARY) {
+		o.shadeNrm = half3(0.0h);
+		o.shadeRect = float4(0.0);
+	}
 #endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {

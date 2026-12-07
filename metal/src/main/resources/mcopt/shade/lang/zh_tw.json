@@ -429,6 +429,8 @@
   "Reflections and highlights from the pack's materials.": "資源包材質的反射和高光。",
   "PBR emission": "PBR 自發光",
   "Self-light from the pack's emissive pixels.": "資源包像素的自發光亮度。",
+  "Depth (POM)": "深度 (POM)",
+  "Textures gain depth from the pack's height map; silhouettes stay. Costs some performance.": "用資源包的高度圖讓紋理產生深度；物體輪廓不變。會消耗一些效能。",
   "Motion blur": "動態模糊",
   "Blur camera motion. 0% is off; the hand and menus stay sharp.": "模糊相機運動。0% 為關閉；手部與選單保持清晰。",
   "Opposite sunset": "太陽背面晚霞顏色",

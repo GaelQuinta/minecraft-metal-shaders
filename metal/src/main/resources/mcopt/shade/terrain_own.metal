@@ -65,6 +65,7 @@ struct ShadeOwnIn {
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
 	half3 shadeNrm [[function_constant(SO_VARY)]];    // (natural terrain) the ground's smooth normal, else 0 (own_vs)
+	float4 shadeRect [[flat]] [[function_constant(SO_VARY)]]; // (POM) the quad's atlas rectangle, min xy max zw (0: unknown)
 #ifdef SHADE_COLOR_LIGHT
 	half3 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
 #endif
@@ -503,6 +504,83 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 }
 #endif
 
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && !defined(SHADE_OWN_TRANSLUCENT)
+// ---- (realistic) Parallax occlusion mapping with the labPBR height: the normal map's alpha, 1 at the surface, 0 the deepest,
+// sl.pom.x blocks down. Our own code; the technique is the usual one (a linear search along the view ray through the height
+// field, then one secant step: Tatarchuk 2006). No depth is written: silhouettes and the shadow map stay the geometry's, and
+// the opaque pass keeps the GPU's hidden-surface removal (docs/research/apple-gpu.md: a depth write turns it off). The world
+// to atlas map comes from the screen derivatives (dp/du, dp/dv: the Jacobian labPBR's TBN uses), so it follows the natural
+// terrain's slopes and any uv rotation. A whole sprite (a square quad rectangle) tiles as block textures do; a part of one (a
+// slab's side) is clamped to its rectangle instead.
+
+struct SoPom {
+	float2 uv;      // where the view ray meets the height field (atlas uv, inside the rectangle)
+	float shadow;   // the height field's own shadow toward the light there (1 = lit)
+};
+
+static float2 soPomPlace(float2 c, float4 rect, bool tile) {
+	float2 size = rect.zw - rect.xy;
+	return tile ? rect.xy + fract((c - rect.xy) / size) * size : clamp(c, rect.xy, rect.zw - 1e-6);
+}
+
+// The atlas shift of a world displacement w along the surface, through T = dp/du and B = dp/dv (least squares: a skewed map,
+// a slope's quad, inverts too).
+static float2 soPomSolve(float3 w, float3 T, float3 B) {
+	float a = dot(T, T), b = dot(T, B), c = dot(B, B);
+	float det = a * c - b * b;
+	if (abs(det) < 1e-30) return float2(0.0);
+	float2 r = float2(dot(w, T), dot(w, B));
+	return float2(c * r.x - b * r.y, a * r.y - b * r.x) / det;
+}
+
+// p: camera-relative position (the eye at 0); gn: the face's unit normal toward the eye; gx, gy: the atlas gradients the colour
+// is sampled with (the march reads the same mip); L: the light's direction (toward it); pom: ShadeLook.pom.
+static SoPom soPom(texture2d<float> hmap, sampler s, float2 uv, float4 rect, float2 gx, float2 gy, float3 p, float3 gn,
+	float3 T, float3 B, float3 L, float4 pom) {
+	SoPom r;
+	r.uv = uv;
+	r.shadow = 1.0;
+	float2 size = rect.zw - rect.xy;
+	bool tile = abs(size.x - size.y) < 1e-6;
+	float depth = pom.x * saturate((pom.z - length(p)) / (0.25 * pom.z)); // (faded out over the last quarter of the distance)
+	float3 d = normalize(p);
+	float dn = -dot(d, gn);
+	if (depth <= 0.0 || dn <= 0.0) return r;
+	float s0 = hmap.sample(s, soPomPlace(uv, rect, tile), gradient2d(gx, gy)).a;
+	if (s0 >= 0.999) return r; // at the surface already (a flat sprite costs this one tap)
+	// the atlas shift from the surface (h = 1) to the deepest point (h = 0) along the view ray (at most 10 blocks along per
+	// block down: a grazing view stays within the march's steps)
+	float2 down = soPomSolve((d + gn * dn) / max(dn, 0.1), T, B) * depth;
+	int steps = int(mix(pom.y, max(pom.y * 0.25, 4.0), dn)); // (fewer looking straight on: the shift is short)
+	float step = 1.0 / float(steps);
+	float lPrev = 1.0, sPrev = s0, l = 1.0, sCur = s0;
+	for (int i = 1; i <= steps; i++) {
+		l = 1.0 - float(i) * step;
+		sCur = hmap.sample(s, soPomPlace(uv + down * (1.0 - l), rect, tile), gradient2d(gx, gy)).a;
+		if (sCur >= l) break;
+		lPrev = l;
+		sPrev = sCur;
+	}
+	// one secant step between the last layer above the field (sPrev < lPrev) and the first at or below it
+	float a = sPrev - lPrev, b = sCur - l;
+	l = mix(lPrev, l, saturate(a / min(a - b, -1e-6)));
+	float2 hit = uv + down * (1.0 - l);
+	r.uv = soPomPlace(hit, rect, tile);
+	// the field's own shadow: from the hit up toward the light, does the ray pass under the field anywhere?
+	float ln = dot(L, gn);
+	if (pom.w > 0.0 && ln > 0.05 && l < 0.999) {
+		float2 up = soPomSolve(L - gn * ln, T, B) * (depth / ln); // per unit of height risen
+		float occ = 0.0;
+		for (int j = 1; j <= 8; j++) {
+			float hj = l + (1.0 - l) * float(j) * 0.125;
+			occ = max(occ, hmap.sample(s, soPomPlace(hit + up * (hj - l), rect, tile), gradient2d(gx, gy)).a - hj);
+		}
+		r.shadow = 1.0 - pom.w * saturate(occ * 10.0); // (fully dark a tenth of the depth under the field)
+	}
+	return r;
+}
+#endif
+
 fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
 	constant SoFog &fog [[buffer(30)]], texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]],
 	texture2d<float> lightmap [[texture(27)]], sampler lightSampler [[sampler(15)]],
@@ -602,6 +680,24 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	float4 texel = float4(1.0);
 	float4 color = vertexColor;
 #else
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && !defined(SHADE_OWN_TRANSLUCENT)
+	// (realistic) parallax occlusion mapping (soPom): every atlas read below (colour, labPBR maps, wetness) takes the shifted uv;
+	// not on crossed plants and other slanted cutouts (a slope of the natural terrain carries its smooth normal: it does)
+	float pomShadow = 1.0;
+	if (sl.pom.x > 0.0 && !skipTex && in.shadeRect.z > in.shadeRect.x) {
+		float3 gn = nf * rsqrt(max(dot(nf, nf), 1e-30));
+		if (dot(gn, p) > 0.0) gn = -gn;
+		float3 ga = abs(gn);
+		bool slanted = max3(ga.x, ga.y, ga.z) < 0.9 && dot(in.shadeNrm, in.shadeNrm) < 0.01h;
+		float det = pbrDu.x * pbrDv.y - pbrDu.y * pbrDv.x;
+		if (!slanted && abs(det) > 1e-20) {
+			float3 T = (dpx * pbrDv.y - dpy * pbrDu.y) / det, B = (dpy * pbrDu.x - dpx * pbrDv.x) / det;
+			SoPom pm = soPom(sr.pbrNormal, atlasSampler, uv, in.shadeRect, du, dv, p, gn, T, B, sf.lightDirWorld.xyz, sl.pom);
+			uv = pm.uv;
+			pomShadow = pm.shadow;
+		}
+	}
+#endif
 	float4 texel = float4(1.0);
 	if (!skipTex) {
 		if (g.UseRgss == 1) {
@@ -749,6 +845,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
 	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+#endif
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && !defined(SHADE_OWN_TRANSLUCENT)
+	shadow *= half(pomShadow); // (the height field's own shadow)
 #endif
 	// labPBR: derivatives are captured before discard; shadows continue to use the geometric normal.
 	half3 materialN = n;

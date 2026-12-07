@@ -127,6 +127,10 @@ struct ShadeLook {
 	// (realistic) x the ambient occlusion's strength (ao.metal, ShadeAo; 0 = none: ShadeResources.aoHist holds no last frame),
 	// y reserved, zw the part of aoHist that frame drew (its live size / its size: TAAU dynamic resolution)
 	float4 ao;             // 1264
+	// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom; ShadePbr.pom): x the height map's
+	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
+	// map's self-shadowing (0 = none)
+	float4 pom;            // 1280
 };
 
 // ShadeLook.tier.y feature bits

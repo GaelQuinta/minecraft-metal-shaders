@@ -10,6 +10,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 3 | GTAO (quality, ultra, Realistic) | done, seen and timed in the game (no bent normals yet) |
 | 3b | natural terrain in the mesher (slopes for steps; render only, collision stays blocky) | done, seen in the game (user's choice 2026-12-07: this rather than full marching cubes) |
 | 3c | smooth shading of the natural terrain (corner normals in the quad records, vanilla's cube AO out on the slopes) | done, seen and timed in the game |
+| 3d | parallax occlusion mapping with the labPBR height, with its own shadows | done, seen and timed in the game |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 
 ## What phase 1 changed
@@ -138,6 +139,38 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 - Offline check: `tools/shade/smooth/run.sh` (flat ground, a straight step, a diagonal terrace, section borders, coverage of
   every moved face, a trunk's foot, the octahedral code).
 
+## Phase 3d: parallax occlusion mapping (`mcopt.shade.pbr.pom`, `.pomDepth`, `.pomSteps`, `.pomDistance`, `.pomShadow`; live)
+
+- **What.** `terrain_own.metal soPom`, before every atlas read of `shade_own_fs` (solid and cutout layers; not translucent,
+  not crossed plants): a linear search along the view ray through the labPBR height field (normal map alpha, 1 = surface,
+  0 = `pomDepth` blocks down, default 0.25), then one secant step; every later read (colour, labPBR maps, wetness) takes the
+  shifted uv. Steps: `pomSteps` (32) at a grazing view, a quarter of them looking straight on; one tap where the field is at
+  its surface (a flat sprite costs one sample). Faded out over the last quarter of `pomDistance` (24 blocks). No depth
+  written: silhouettes and the shadow map stay the geometry's, and the opaque pass keeps the GPU's hidden-surface removal.
+- **Self-shadow** (`pomShadow`, 0..1, default 1): 8 taps from the hit up toward `lightDirWorld`; fully dark a tenth of the
+  depth under the field. It multiplies the sun / moon shadow.
+- **Mapping.** World to atlas from the screen derivatives (dp/du, dp/dv, the Jacobian labPBR's TBN already used; least
+  squares, so a natural-terrain slope's skewed quad inverts too). The sprite's rectangle comes from own_vs: `ownQuadRect`,
+  the quad's 4 corners' uv (a record's two u and two v codes; a stub's or a compact quad's vertices), a new flat varying
+  `shadeRect`. A square rectangle (a whole sprite) wraps as block textures tile; any other (a slab's side) is clamped.
+- **Uniforms.** `ShadeLook.pom` at 1280 (SIZE 1296); the ring slot grew from 2304 to 2560 bytes (`ShadeBindings`).
+- **Default.** On with the ultra preset or the Realistic style (`ShadePbr.pomDefault`), off below; nothing without a labPBR
+  pack or with the normal strength at 0. Menu: "Depth (POM)" under PBR (Spanish / English, zh_cn / zh_tw entries).
+- **The pack.** Optimum Realism R4.2.2 has a height in 537 of its 725 normal maps (alpha < 250 somewhere): cobblestone
+  133-255, bricks 159-255, oak log 114-255, stone bricks 151-255, sand 224-255; the grass side overlay is flat (255) while
+  the grass side under it is not (180-255), so on grass sides the overlay stays at the surface over a shifted base (not
+  looked at yet).
+- **Seen** (run pom1: a test wall and floor of oak log, stone bricks, bricks and cobblestone built in the air over the torch
+  field with `variantSetup`, `replace air`, and taken down with `variantTeardown`; `pomA` 6000 and 10500, `pomB` grazing
+  along the wall): bricks stand out of their mortar, cobbles out of their gaps, stone bricks get chiselled edges; with the
+  shadows the gaps darken. The march's layers show as small steps on the stone bricks' edges up close (32 steps, nearest
+  height texels). The noon pair's floor differs in brightness by a cloud's shadow, not by POM (the 10500 pair matches).
+- **Cost** (run pom1, M4 Pro, ultra, 3024x1964, DRS off, 3 alternated phases each, POM with its shadows on vs off):
+  route 26.51 / 26.38 / 26.38 -> 27.20 / 27.16 / 27.28 ms (+0.82 ms median); the ground pose `wxdry` (2.6 blocks over
+  grass, panning) 14.11 / 14.11 / 14.10 -> 14.71 / 14.73 / 14.73 ms (+0.62 ms). Shadows alone not timed apart.
+- **Not done / not checked.** Pixel depth (silhouettes, contact with other geometry); TAA in motion over POM surfaces; the
+  grass side overlay (above); Fabric API's path (no Fabric API in the dev instance; it feeds the same quads).
+
 ## Optimising Ultra with the pack (after phase 3)
 
 Same-run A/B on the route (ultra, 3024x1964, DRS off; runs opt2, ao1, opt3):
@@ -163,6 +196,10 @@ probably locked) and benched at 3024x1382: not comparable.
 
 `validate.sh` ALL OK; `own/check.sh` (every own fragment variant, PBR and puddle-SSR ones included) OK; `lightingcheck`
 OK; `pbrcheck` 6/6; `tools/lang/check.py` 517 texts, 0 problems.
+
+Phase 3d: `validate.sh` ALL OK; `own/check.sh` OK (`shadeRect` linked with every shade_own_fs variant, the PBR ones
+with soPom); `lightingcheck` OK (ShadeLook at 1296 bytes packed and read back); `tools/lang/check.py` 519 texts, 0
+problems; `pbrcheck` 6/6; `tools/shade/smooth/run.sh` ALL OK.
 
 Phase 3c: `validate.sh` ALL OK; `own/check.sh` OK (own_vs with the new varying linked with every shade_own_fs variant);
 `lightingcheck` OK; `tools/lang/check.py` 517 texts, 0 problems; `tools/shade/smooth/run.sh` ALL OK.

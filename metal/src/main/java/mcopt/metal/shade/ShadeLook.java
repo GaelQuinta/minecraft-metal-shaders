@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (ao at 1264 = 1280 bytes: the ring slot's room, ShadeBindings). */
-	public static final int SIZE = 1280;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (pom at 1280 = 1296 bytes; the ring slot's room, ShadeBindings, is 1536). */
+	public static final int SIZE = 1296;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -65,7 +65,9 @@ public final class ShadeLook {
 		// reserved (shade_look.metal pbr3); OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1232, OCC_ORIGIN = 1248,
 		// (realistic) x the ambient occlusion's strength on the terrain (0 = none: no history from last frame), yzw reserved
-		AO = 1264;
+		AO = 1264,
+		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
+		POM = 1280;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -663,11 +665,16 @@ public final class ShadeLook {
 			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
 		// (realistic) the ambient occlusion (ao.metal, ShadeAo: last frame's, at ShadeResources.aoHist)
 		put4(b, AO, mcopt.metal.shade.ao.AoLook.strength, 0f, mcopt.metal.shade.ao.AoLook.fracX, mcopt.metal.shade.ao.AoLook.fracY);
+		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
+		ShadePbr.pom(this.pom);
+		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
 		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
 	}
+
+	private final float[] pom = new float[4];
 
 	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
 	private float darkLift = 1f;

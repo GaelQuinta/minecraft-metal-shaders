@@ -117,6 +117,27 @@ public final class ShadePbr {
 		return Live.f(k, on ? 1f : 0f, 0f, 2f); // a number wins
 	}
 
+	/** Parallax occlusion mapping's default: the ultra preset, or the Realistic style (its own profile sets ultra). */
+	public static boolean pomDefault() {
+		return Shade.TIER >= 3 || Realistic.style();
+	}
+
+	/**
+	 * (realistic, POM) ShadeLook.pom: x the height map's depth in blocks (0 = off: no loaded normal maps, their strength at 0, or
+	 * mcopt.shade.pbr.pom false; a number there scales mcopt.shade.pbr.pomDepth, 0.25 blocks, labPBR's usual), y the march's
+	 * steps at a grazing view (mcopt.shade.pbr.pomSteps, 32; a quarter of them looking straight on), z the distance it fades out
+	 * by (mcopt.shade.pbr.pomDistance, 24 blocks), w the height map's self-shadowing (mcopt.shade.pbr.pomShadow, 1; 0 = none).
+	 * All live.
+	 */
+	static void pom(float[] out) {
+		boolean on = enabled() && normal != 0 && strength("normal") != 0f && Live.b("mcopt.shade.pbr.pom", pomDefault());
+		float k = on ? Live.f("mcopt.shade.pbr.pom", 1f, 0f, 2f) : 0f;
+		out[0] = k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
+		out[1] = Live.f("mcopt.shade.pbr.pomSteps", 32f, 4f, 64f);
+		out[2] = Live.f("mcopt.shade.pbr.pomDistance", 24f, 4f, 64f);
+		out[3] = Live.f("mcopt.shade.pbr.pomShadow", 1f, 0f, 1f);
+	}
+
 	private static List<Material> load(Atlas a, String suffix) {
 		List<Material> out = new ArrayList<>();
 		var manager = Minecraft.getInstance().getResourceManager();
