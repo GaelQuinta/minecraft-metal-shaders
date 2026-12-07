@@ -35,7 +35,8 @@ makes a quick-to-read copy).
 
 ```
 mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS" --mods <jar> [--mods <jar> ...] [--jvm "<extra jvm args>"]
-            [--label <name>] [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none] [--timeout-min N]
+            [--label <name>] [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none]
+            [--resourcepack <zip|dir>|none] [--timeout-min N]
             [--display builtin|main|keep|<name>] [--fullscreen|--windowed] [--window WxH]
             [--env KEY=VAL] [--no-gpu-times] [--fresh-world] [--wait-user-min N] [--direct]
 ```
@@ -49,6 +50,7 @@ mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS" --mods <jar> [--mods <jar> .
 | `--scenes` | `all` | `perf` (spin + flight), `shots` (5 screenshots), `all` (perf first, then shots). |
 | `--seconds` | 20 | Length of **each** perf segment (spin, then flight). |
 | `--shaderpack` | untouched | Copies the zip into `shaderpacks/` and writes `config/iris.properties` (enabled). `none` disables shaders. |
+| `--resourcepack` | untouched | Copies the pack (a zip or a folder) into `resourcepacks/` and enables it over vanilla in `options.txt` (`resourcePacks`, also listed in `incompatibleResourcePacks` so a pack made for another `pack_format` loads without the confirmation screen). `none` = vanilla only. Use it for labPBR packs (`mcopt.shade.pbr`). The pack stays enabled for later runs of the instance until another `--resourcepack`. |
 | `--timeout-min` | 15 | Kill the game after this; the in-game watchdog fires 30 s earlier and writes `error.txt`. |
 | `--display` | `builtin` | Where the game ends up: the built-in Retina panel, `main` (macOS main display), `keep`, or a display-name substring (e.g. `XZ3020`). |
 | `--fullscreen` / `--windowed` | fullscreen | Fullscreen on the target display (exclusive mode; built-in = 1512x982@120 = **3024x1964** framebuffer). |
