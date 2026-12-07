@@ -231,10 +231,11 @@ static inline float3 shadeCurve3(float3 x) {
 }
 
 // Linear radiance (pre-exposure) -> the sRGB value the RGBA8 target stores.
-static inline float3 shadeOutput(float3 radiance, constant ShadeFrame &f) {
+static inline float3 shadeOutput(float3 radiance, constant ShadeFrame &f, float cave = 0.0) {
 	float3 c = max(radiance, 0.0);
 	float lin = shadeLuma(c);                                                         // absolute (pre-exposure) luminance
 	float rods = (1.0 - smoothstep(0.004, 0.04, lin)) * 0.55;
+	if (cave > 0.0) rods *= 1.0 - saturate(2.0 * cave);
 	c = mix(c, float3(lin) * float3(0.72, 0.88, 1.3), rods) * f.time.z;
 	float m = max(max(c.r, c.g), max(c.b, 1e-6));
 	float tm = shadeCurve(m);
@@ -508,8 +509,9 @@ static inline float3 shadeSkyLookup(float3 dir, texture2d<half> lut, sampler s, 
 
 // Air fog for lit terrain (pre-exposure): fade into the sky behind it (the LUT toward p), with vanilla's distances
 // (vanillaFog) plus a light aerial haze, so far terrain melts into the sky exactly where the sky meets the horizon.
-static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
+static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, texture2d<half> lut, sampler s, constant ShadeFrame &f, float hazeScale = 1.0) {
 	float haze = (1.0 - exp(-length(p) * f.fogSky.z)) * f.fogSky.w;
+	if (hazeScale < 1.0) haze *= hazeScale;
 	float a = max(vanillaFog, haze) * (1.0 - f.fogColor.a);
 	if (shadeDev(f, SHADE_DEV_NO_FOG_LUT)) return mix(radiance, f.horizon[4].rgb, a);
 	return a > 0.002 ? mix(radiance, shadeSkyLookup(normalize(p), lut, s, f), a) : radiance; // near the camera: no lookup
@@ -517,8 +519,8 @@ static inline float3 shadeFogAir(float3 radiance, float3 p, float vanillaFog, te
 
 // Final colour of a shaded surface: exposure, tone curve, sRGB, then the game's own fog colour where it applies (water,
 // lava, blindness...; f.fogColor.a), mixed after the tone curve like vanilla mixes it into its LDR colours.
-static inline float3 shadeFinish(float3 radiance, float vanillaFog, constant ShadeFrame &f) {
-	float3 c = shadeOutput(radiance, f);
+static inline float3 shadeFinish(float3 radiance, float vanillaFog, constant ShadeFrame &f, float cave = 0.0) {
+	float3 c = shadeOutput(radiance, f, cave);
 	float a = vanillaFog * f.fogColor.a;
 	// in water the fog takes red first, then green (the fog colour is the shaded water colour, ShadeFrame.waterFog)
 	float3 t = f.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);

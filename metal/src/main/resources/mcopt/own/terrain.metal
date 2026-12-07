@@ -1637,7 +1637,7 @@ struct VOut {
 	half2 shadeLight [[function_constant(F_VARY)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
-	half3 shadeColor [[function_constant(F_VARY)]];
+	half4 shadeColor [[function_constant(F_VARY)]];
 #endif
 #endif
 };
@@ -2040,7 +2040,12 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	if (F_VARY && ov.shadeLight.x >= 0.02h) {
 		float3 w = ov.shadePos - float3(g.CameraOffset);
 		float3 fw = floor(w);
-		ov.shadeColor = half3(clamp(shadeColorLightAt(clh, clFine, clCoarse, int3(fw) + int3(g.CameraBlockPos), w - fw, float(ov.shadeLight.x)), -8.0, 8.0));
+		ov.shadeColor = half4(clamp(shadeColorLightAt(clh, clFine, clCoarse, int3(fw) + int3(g.CameraBlockPos), w - fw,
+			float(ov.shadeLight.x), float(ov.shadeLight.y)), -8.0, 8.0));
+	} else if (F_VARY && clh.tune.w > 0.0) {
+		// The weak curve already goes to zero with UV2. Keep its share at one so
+		// a triangle ending at level zero cannot pick up a torch tail by interpolation.
+		ov.shadeColor.a = 1.0h;
 	}
 #endif
 	// (mcopt-shade 1.2.7 candidate 7) a waving leaf's amplitude rides above 1 in the colour's alpha: shade_own_fs takes it back out
@@ -2107,7 +2112,7 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	VOut o;
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {
-		o.shadeColor = half3(0.0h);
+		o.shadeColor = half4(0.0h);
 		o.shadeLight = half2(0.0h);
 	}
 #endif

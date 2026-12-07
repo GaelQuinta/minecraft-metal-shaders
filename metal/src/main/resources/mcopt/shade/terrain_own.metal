@@ -35,7 +35,7 @@
 //     the lightmap (own_vs leaves it out under MCOPT_SHADE); outside the overworld without the dims module the lightmap is
 //     sampled here, per pixel, from the interpolated light (Sodium's path multiplied it per vertex);
 //   - the chunk's fade-in: vanilla's chunk visibility (own's chunkVisibility; 1 in F_LEAN units, which are faded in);
-//   - no block id: water by its atlas sprites, foliage = the cutout pass and not slanted, glowing blocks by their texels.
+//   - no block id: water and glow lichen by their atlas sprites, foliage = the cutout pass and not slanted.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -65,7 +65,7 @@ struct ShadeOwnIn {
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
 #ifdef SHADE_COLOR_LIGHT
-	half3 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
+	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
 #endif
 };
 
@@ -160,7 +160,7 @@ static inline float soPbrGgx(float3 n, float3 v, float3 l, float alpha) {
 #endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
 	float4 texel, half3 albedo, half3 tint, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
-	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half3 shadeColor, texture2d<float> atlas, sampler atlasSampler,
+	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half4 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
 	, constant ShadeDynLights &dl, texture3d<half> dlIrr, texture3d<half> dlDir
@@ -185,9 +185,12 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 	float3 radiance = 0.0;
 	if (water) {
 #ifdef SHADE_OWN_TRANSLUCENT
-		float3 lit = shadeLit2(half3(1.0h), n, skyLight, blockLight, shadow, false, false, sf, sl);
+		half weak = shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
+		float3 lit = shadeLit2(half3(1.0h), n, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
 #ifdef SHADE_COLOR_LIGHT
-		lit += sf.ambientBlock.xyz * float3(shadeColor);
+		float3 colored = sf.ambientBlock.xyz * float3(shadeColor.rgb);
+		if (weak > 0.0h) colored *= float(1.0h - weak);
+		lit += colored;
 #endif
 #ifdef SHADE_DYNLIGHT
 		lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
@@ -221,12 +224,17 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		half3 wetAlbedo = albedo;
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
+		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
+		half weak = lichen ? 0.0h : shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-			shadeLook2Near(p, sl), p);
+			shadeLook2Near(p, sl), p, weak, lichen);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
-		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor);
+		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
+		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
+		else if (weak > 0.0h) colored *= float(1.0h - weak);
+		radiance += colored;
 #endif
 #if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT) && !defined(SHADE_LEAN_ABOVE)
 		// (1.2.8, issue #61; 2.0.1, issue #68) underwater caustics belong on solid floors/walls (!thin), not stacked double-sided kelp/seagrass fronds
@@ -247,8 +255,15 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 #ifdef SHADE_DYNLIGHT
-		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
+		radiance += float3(wetAlbedo) * shadeCaveDynamicColor(skyLight, sf, sl)
+			* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
 #endif
+		// On neutral opaque vertices the baked RGB darkening is the AO signal. Strengthen it
+		// before specular and emission, leaving colored biome tints and translucent alpha alone.
+		if (!SO_CUTOUT && !thin && sl.dt.z > 0.0 && tint.r < 1.0h && tint.r == tint.g && tint.r == tint.b) {
+			half ao = tint.r;
+			radiance *= float(mix(1.0h, ao * (0.5h + 0.5h * ao), shadeCaveSurface(skyLight, sl)));
+		}
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		if (pbr) {
 			float3 materialLit = radiance;
@@ -347,7 +362,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, thread half &shadowOut, bool water, float3 p, half3 n, float4 vertexColor,
 	half skyLight, half blockLight, half shadowSky, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
-	float3 dpx, float3 dpy, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 pbrDu, float2 pbrDv, int useRgss, int debug, float ex, float2 fragXY, half3 shadeColor,
+	float3 dpx, float3 dpy, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 pbrDu, float2 pbrDv, int useRgss, int debug, float ex, float2 fragXY, half4 shadeColor,
 	texture2d<float> atlas, sampler atlasSampler, depth2d_array<float> shadowMap, sampler shadowCompare,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -731,9 +746,18 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit or dlSpec: skip shadeLit2 + dynlights when looking up from underwater!
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
-		if (!underBelow) wi.lit += sf.ambientBlock.xyz * float3(in.shadeColor);
+		half weak = shadeCaveWeakBlend(skyLight, in.shadeColor.a, sl);
+#else
+		const half weak = 0.0h;
+#endif
+		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
+#ifdef SHADE_COLOR_LIGHT
+		if (!underBelow) {
+			float3 colored = sf.ambientBlock.xyz * float3(in.shadeColor.rgb);
+			if (weak > 0.0h) colored *= float(1.0h - weak);
+			wi.lit += colored;
+		}
 #endif
 #ifdef SHADE_DYNLIGHT
 		float3 dlSpec = float3(0.0);
@@ -810,7 +834,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else
-		half3(0.0h),
+		half4(0.0h),
 #endif
 		atlas, atlasSampler, shadowMap, shadowCompare, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -829,17 +853,12 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 		false,
 #endif
-		texel, albedo,
-#ifdef SHADE_OWN_TRANSLUCENT
-		tint,
-#else
-		half3(0.0h),
-#endif
+		texel, albedo, half3(vertexColor.rgb),
 		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else
-		half3(0.0h),
+		half4(0.0h),
 #endif
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT

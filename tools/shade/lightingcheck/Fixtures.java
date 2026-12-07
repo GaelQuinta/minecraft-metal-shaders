@@ -42,7 +42,9 @@ public class Fixtures {
     }
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]); Files.createDirectories(out);
-        Files.writeString(out.resolve("post.metal"), ShadeMsl.post());
+        boolean baseline = args.length > 1 && args[1].equals("baseline");
+        Files.writeString(out.resolve("post.metal"), ShadeMsl.post()
+            + (baseline ? "" : "\n" + ShadeMsl.resource("colorlight.metal") + "\n"));
         String[] names = {"outdoor", "interior", "cave", "night", "rain", "storm", "nightvision", "underwater", "nether", "end", "sunset", "oldlight"};
         for (String name : names) for (String mode : new String[]{"current", "natural"}) {
             System.setProperty(KEY, mode); System.setProperty("mcopt.shade.light2", name.equals("oldlight") ? "false" : "true");
@@ -50,7 +52,8 @@ public class Fixtures {
             Files.write(out.resolve(name + "-" + mode + ".bin"), pack(f, l));
         }
         System.setProperty("mcopt.shade.light2", "true");
-        if (args.length > 1 && args[1].equals("baseline")) return;
+        if (baseline) return;
+        caveLook(out);
         // Current is the default, and changing the same live option back restores the packed scene.
         ShadeOption option = ShadeOptions.all().stream().filter(o -> o.key.equals(KEY)).findFirst().orElseThrow();
         option.reset(); check(option.pos() == 0, "Current default"); option.set(1);
@@ -179,6 +182,85 @@ public class Fixtures {
         System.clearProperty("mcopt.shade.user.darkAdapt");
         System.out.println("OK dark nights: the eye adapts under the open sky from dusk to dawn, under clouds and in rain, at every moon phase; days, twilights, clear midnights, caves and the Nether keep their exposure");
     }
+    private static void caveLook(Path out) throws Exception {
+        ShadeOption slider = ShadeOptions.all().stream().filter(o -> o.key.equals(ShadeLook.CAVE_LOOK_KEY)).findFirst().orElseThrow();
+        ShadeOption glow = ShadeOptions.all().stream().filter(o -> o.key.equals(ShadeLook.CAVE_GLOW_KEY)).findFirst().orElseThrow();
+        glow.reset();
+        check(glow.pos() == 100, "weak glow defaults to 100 percent");
+        System.setProperty(KEY, "current");
+        ShadeFrame f = frame("cave");
+        ShadeLook look = settle(f, 1);
+        slider.reset();
+        check(slider.pos() == 0, "cave look defaults to zero");
+        byte[] off = cavePack(f, look);
+        Files.write(out.resolve("cave-look-0.bin"), off);
+        slider.set(100);
+        byte[] on = cavePack(f, look);
+        Files.write(out.resolve("cave-look-100.bin"), on);
+        ByteBuffer b = ByteBuffer.wrap(on).order(ByteOrder.LITTLE_ENDIAN);
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.DT + 8) == 1f, "full cave strength at zero eye skylight");
+        ByteBuffer before = ByteBuffer.wrap(off).order(ByteOrder.LITTLE_ENDIAN);
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.EXPOSURE_CFG + 4) == before.getFloat(ShadeFrame.SIZE + ShadeLook.EXPOSURE_CFG + 4),
+            "cave meter keeps the original upward range");
+        check(Math.abs(b.getFloat(ShadeFrame.SIZE + ShadeLook.GRADE2 + 12) - .0007f) < 1e-7f, "cave display toe keeps 28 percent");
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.EYE) == before.getFloat(ShadeFrame.SIZE + ShadeLook.EYE) * .5f,
+            "cave air retains the round-two local neutral fill");
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.FANTASY + 12) == 1f, "weak glow packs its default");
+        System.setProperty("mcopt.shade.user.torch", "0.3");
+        Files.write(out.resolve("cave-torch-30.bin"), cavePack(f, look));
+        System.clearProperty("mcopt.shade.user.torch");
+        glow.set(0);
+        Files.write(out.resolve("cave-glow-0.bin"), cavePack(f, look));
+        b = ByteBuffer.wrap(cavePack(f, look)).order(ByteOrder.LITTLE_ENDIAN);
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.FANTASY + 12) == 0f, "weak glow follows its own slider");
+        slider.set(50);
+        b = ByteBuffer.wrap(cavePack(f, look)).order(ByteOrder.LITTLE_ENDIAN);
+        check(b.getFloat(ShadeFrame.SIZE + ShadeLook.DT + 8) == .5f, "live cave midpoint");
+        String hazeKey = "mcopt.shade.user.distanceHaze";
+        ShadeFrame opening = frame("cave");
+        opening.eyeSkyLight = 4;
+        ShadeLook openingLook = settle(opening, 1);
+        slider.set(75);
+        System.setProperty(hazeKey, "1");
+        opening.updateAtmosphere(0, true);
+        byte[] hazeOn = cavePack(opening, openingLook);
+        System.setProperty(hazeKey, "0");
+        opening.updateAtmosphere(0, true);
+        byte[] hazeOff = cavePack(opening, openingLook);
+        System.clearProperty(hazeKey);
+        int haze = ShadeFrame.FOG_SKY + 8;
+        check(ByteBuffer.wrap(hazeOn).order(ByteOrder.LITTLE_ENDIAN).getFloat(haze) == .0008f, "live distance haze at 100%");
+        check(ByteBuffer.wrap(hazeOff).order(ByteOrder.LITTLE_ENDIAN).getFloat(haze) == 0f, "live distance haze at zero");
+        check(Arrays.equals(hazeOn, 0, haze, hazeOff, 0, haze)
+            && Arrays.equals(hazeOn, haze + 4, hazeOn.length, hazeOff, haze + 4, hazeOff.length),
+            "distance haze only changes the packed aerial density");
+        Files.write(out.resolve("cave-opening-haze-on.bin"), hazeOn);
+        Files.write(out.resolve("cave-opening-haze-off.bin"), hazeOff);
+        slider.reset();
+        check(Arrays.equals(off, cavePack(f, look)), "live reset restores packed cave frame exactly");
+        glow.set(200);
+        check(Arrays.equals(off, cavePack(f, look)), "glow slider is inert at cave look zero");
+        glow.reset();
+        for (String scene : new String[]{"outdoor", "interior", "nether", "underwater", "nightvision", "oldlight"}) {
+            ShadeFrame guarded = frame(scene);
+            if (!scene.equals("outdoor") && !scene.equals("interior")) guarded.eyeSkyLight = 0;
+            System.setProperty("mcopt.shade.light2", scene.equals("oldlight") ? "false" : "true");
+            ShadeLook guardedLook = settle(guarded, 1);
+            slider.set(0);
+            byte[] guardedOff = cavePack(guarded, guardedLook);
+            slider.set(100);
+            check(Arrays.equals(guardedOff, cavePack(guarded, guardedLook)), "cave look preserves " + scene);
+        }
+        System.setProperty("mcopt.shade.light2", "true");
+        slider.reset();
+        System.out.println("OK live cave look, eye gate, exposure parity, black floor and exact reset");
+    }
+
+    private static byte[] cavePack(ShadeFrame f, ShadeLook look) {
+        look.snapExposure();
+        return pack(f, look);
+    }
+
     /** The look for a frame, once the eye's sky light has settled; adapt: mcopt.shade.user.darkAdapt. */
     static ShadeLook settle(ShadeFrame f, int adapt) {
         System.setProperty("mcopt.shade.user.darkAdapt", String.valueOf(adapt));

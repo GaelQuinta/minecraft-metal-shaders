@@ -35,6 +35,7 @@ import org.joml.Matrix4f;
 public final class ShadeLook {
 	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyMagic at 1200 = 1216 bytes). */
 	public static final int SIZE = 1216;
+	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -429,8 +430,31 @@ public final class ShadeLook {
 		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
 	}
 
+	private float caveLook;
+	private float lichenU0, lichenV0, lichenU1, lichenV1;
+
+	void lichenRect(float u0, float v0, float u1, float v1) {
+		this.lichenU0 = u0;
+		this.lichenV0 = v0;
+		this.lichenU1 = u1;
+		this.lichenV1 = v1;
+	}
+
+	public float caveLook() {
+		return this.caveLook;
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
+		// Restrict the look to low sky access at the eye. Raw skylight clears it on exit while entry follows the smoothed eye.
+		float caveStrength = Live.f(CAVE_LOOK_KEY, 0f, 0f, 1f);
+		float cave = 0f;
+		if (caveStrength > 0f && (this.features & FEATURE_LIGHT_V2) != 0 && f.dimension == ShadeFrame.DIM_OVERWORLD
+			&& f.fogType == ShadeFrame.FOG_AIR && !f.underwater && f.fogColor[3] == 0f && f.nightVision == 0f) {
+			float eye = Math.max(this.eyeSky, f.eyeSkyLight / 15f);
+			cave = caveStrength * (1f - smooth(2f / 15f, 5f / 15f, eye));
+		}
+		this.caveLook = cave;
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
 		// without the TAA jitter (a translation in clip space: ShadeTaa.jitter), for passes that want a stable raster
 		this.scratchMat.translation(-f.jitterX, -f.jitterY, 0f).mul(f.viewProj).get(VIEW_PROJ, b);
@@ -469,7 +493,7 @@ public final class ShadeLook {
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
 		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
 		put4(b, GRADE1, this.wbGain[0], this.wbGain[1], this.wbGain[2], 0.55f * Live.f(U + "purkinje", 1f, 0f, 2f)); // (1.1) user.purkinje: the night's blue shift
-		put4(b, GRADE2, 0f, 0f, 0f, 0.0025f);
+		put4(b, GRADE2, 0f, 0f, 0f, 0.0025f * (1f - 0.72f * cave));
 		put4(b, GRADE3, 1f, 1f, 1f, this.inset);
 		put4(b, TONEMAP, this.contrast, SHOULDER, this.toneB, this.toneBeta);
 		float inverseMax = Math.min(0.80f, 0.95f / (this.toneB * SHOULDER));
@@ -480,7 +504,8 @@ public final class ShadeLook {
 		// the player's mcopt.shade.user.fogGlow (1 = as released): the "the distance glows" look. At 0 the bloom stays a glow
 		// around bright things and no longer thickens the air, which is what a look whose light comes from the fog's own motes
 		// wants (the motes are picked up by the base mix, as any other light of the scene).
-		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain) * Live.f(U + "fogGlow", 1f, 0f, 3f),
+		float caveAirDensity = 1f - 0.7f * cave;
+		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain) * Live.f(U + "fogGlow", 1f, 0f, 3f) * caveAirDensity,
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.falls", 1f), 0f), 2f));
 		float haze = (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
 		// (cloudlike fog, mcopt.metal.shade.fog) While the marcher is the fog, the analytic haze stands down: the scene is already
@@ -504,6 +529,7 @@ public final class ShadeLook {
 		int fogMode = mcopt.metal.shade.ShadeSettings.fog();
 		boolean fogOff = fogMode == ShadeSettings.FOG_OFF;
 		if (fogOff) hazeScale = 0f;
+		hazeScale *= caveAirDensity;
 		put4(b, FOG_R, HAZE_SIGMA[0] * haze * hazeScale, HAZE_SIGMA[1] * haze * hazeScale, HAZE_SIGMA[2] * haze * hazeScale, HAZE_H);
 		// (FT2.7, audit idx 49) the mist's albedo goes to 0.6 with the rain as its other terms do, linearly: a step at rain 0.5 cut its
 		// in-scatter (aM / (1 - aM / 2)) by half in one frame, the fog popped darker as the rain came in
@@ -512,7 +538,7 @@ public final class ShadeLook {
 		// The ground mist is its OWN layer and is NOT scaled by hazeScale: it is the low mist in the valleys, not the haze's
 		// distance, and it stays in the volumetric mode (where the haze stands down) exactly as it did before this module. Only
 		// the fog's OFF mode takes it away, since that means no fog at all.
-		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE * (fogOff ? 0f : 1f), MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
+		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE * (fogOff ? 0f : caveAirDensity), MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
 			SEA + MIST_BASE + this.fantasyMistBase, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * f.rain);
 		// w: the haze's evening glow, its strength times its bell around the sun's elevation (-1 degree, 2.5 wide): the same for
 		// every pixel, so made here once instead of in shadeHazeInscatter per pixel (2026-10-08 optimisation)
@@ -540,7 +566,7 @@ public final class ShadeLook {
 		// doesn't light follow its ripples (mcopt.shade.water.caveRipples, live, 0..1; 0 = FT2.9); y: the share of its surroundings
 		// (the sky's shape in the place's light) in those reflections (mcopt.shade.water.caveSky, live, 0..1; 0 = FT2.9; 0.5: the
 		// ripples show like a lake's and the water keeps its blue, ft210-t8; at 1 the warm reflections turned it brown)
-		put4(b, EYE, Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.caveFog", 0.5f), 0f),
+		put4(b, EYE, Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.caveFog", 0.5f), 0f) * (1f - 0.5f * cave),
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.caveSky", 0.5f), 0f), 1f),
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.caveRipples", 1f), 0f), 1f), this.eyeSky);
 		put4(b, SKY_GOLD_H, this.skyGold[0], this.skyGold[1], this.skyGold[2], ShadeSky.sunsetArt ? 1f : 0f); // w: M3 sunset art
@@ -559,7 +585,7 @@ public final class ShadeLook {
 			tauDown += blend * (0.45f - 0.1f * extra - tauDown);
 		}
 		put4(b, EXPOSURE_CFG, EV_DOWN, nightUp, tauUp / speed, tauDown / speed);
-		put4(b, DT, this.dt, f.gameTimeSeconds, 0f, this.rising);
+		put4(b, DT, this.dt, f.gameTimeSeconds, cave, this.rising);
 		// (FT2.8, audit idx 78) x the aurora's, End sky's and Nether fog's clock; (FT2.9) mcopt.shade.caveAir (true; read every frame,
 		// false = FT2.8.1): y the sky light the air around the camera gets (from the eye's, smoothed: all of it from 10 of 15 up, none
 		// at 2 and below; each leaf layer above takes 1, and under a canopy the forest air already has its own share: the morning
@@ -578,6 +604,13 @@ public final class ShadeLook {
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
+		// The grade matrices use only xyz. Keep the atlas bounds in their spare lanes.
+		if (cave > 0f) {
+			b.putFloat(GRADE_IN + 12, this.lichenU0);
+			b.putFloat(GRADE_IN + 28, this.lichenV0);
+			b.putFloat(GRADE_IN + 44, this.lichenU1);
+			b.putFloat(GRADE_OUT + 12, this.lichenV1);
+		}
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
 		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
@@ -615,7 +648,8 @@ public final class ShadeLook {
 		// (fantasy style, shade_m2.metal) x the soft terminator's softness, y the violet fill the shaded side keeps, z the block
 		// light's extra reach (all 0 with another style: its exact numbers)
 		put4(b, FANTASY, Fantasy.k("softness") * Fantasy.v("terminator", 0.85f, 0f, 1f),
-			Fantasy.k("shadowTint") * Fantasy.v("shadeFill", 0.55f, 0f, 1f), Fantasy.k("blockLight") * Fantasy.v("torchReach", 0.5f, 0f, 1f), 0f);
+			Fantasy.k("shadowTint") * Fantasy.v("shadeFill", 0.55f, 0f, 1f), Fantasy.k("blockLight") * Fantasy.v("torchReach", 0.5f, 0f, 1f),
+			cave > 0f ? Live.f(CAVE_GLOW_KEY, 1f, 0f, 2f) : 0f);
 		// (fantasy style, post; ShadePainterly and the final pass) x the split-tone grade's strength (0 with another style: their
 		// exact numbers), y the shadow toe's lift (the black floor's multiplier: 1 = as released), z the bloom-vignette coupling,
 		// w the pastel sky (sky_lut.metal: the chroma pulled out of the sky toward a pale violet-white at the same luminance)

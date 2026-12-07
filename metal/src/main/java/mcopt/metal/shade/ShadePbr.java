@@ -36,9 +36,13 @@ public final class ShadePbr {
 		if (!Shade.ENABLED || !atlas.location().getPath().endsWith("atlas/blocks.png")) return;
 		AtlasDoubleAtlasAccess a = (AtlasDoubleAtlasAccess) atlas;
 		List<Sprite> sprites = new ArrayList<>();
+		ShadeLook look = ShadeFrameUpdater.look();
+		Identifier glowLichen = Identifier.withDefaultNamespace("block/glow_lichen");
+		look.lichenRect(0f, 0f, 0f, 0f);
 		for (var s : a.mcopt$adSprites()) {
 			sprites.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
 				((AtlasDoubleSpriteAccess) s).mcopt$adPadding(), s.contents().width(), s.contents().height()));
+			if (s.contents().name().equals(glowLichen)) look.lichenRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 		}
 		pending = new Atlas(a.mcopt$adWidth(), a.mcopt$adHeight(), a.mcopt$adMaxMip() + 1, List.copyOf(sprites));
 		attempted = false;

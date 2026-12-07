@@ -44,7 +44,8 @@ import org.lwjgl.system.MemoryUtil;
  *
  * <p>Block ids (a byte a block; the coarse cascade a byte per 4^3 blocks): 0 air and anything light passes as through air, 1-14
  * a block that dims light by that much (vanilla's light dampening), 15 opaque, 16 + class x 16 + level a light of that class
- * (colorlight.metal SHADE_CL_CLASS; class 0 for every light of a torch's colours). A coarse cell: its brightest light, else opaque
+ * (colorlight.metal SHADE_CL_CLASS). IDs from 144 use 8 values per class for weak non-flame emitters, preserving
+ * the same RGB class and emission while seeding alpha. IDs from 208 reserve full light levels for glow berries. A coarse cell: its brightest light, else opaque
  * when 48 of its 64 blocks are, else air.
  *
  * <p>mcopt.shade.coloredLights (live, true) and .strength / .glow (live, 1 / 1); -Dmcopt.shade.coloredLights.module=false leaves
@@ -59,6 +60,10 @@ public final class ColorLights {
 	private static final int HEADER = 80, LIST_CAP = 3 * (FINE + COARSE) + 64, RING = 6;
 	/** Frames a slot keeps spreading after it was last near a coloured light (its light fades out in about 32 steps), then emptied. */
 	private static final int LINGER = 48;
+	// Slot-list flags shared with colorlight.metal. Clears use the same channel mask as the flood.
+	private static final int COARSE_SLOT = 1 << 31, SKIP_RGB = 1 << 30, SKIP_GLOW = 1 << 29;
+	private static final int NO_GLOW_SEED = 1 << 28;
+	private static final int WEAK_ID = 144, BERRY_ID = 208, MAX_WEAK = 7, GLOW_STEPS = 16;
 	/** Frames between the log lines (mcopt.shade.coloredLights.logEvery; 600 while measuring, ~1 min at 120 fps by default). */
 	static final int LOG_EVERY = Math.max(Integer.getInteger("mcopt.shade.coloredLights.logEvery", 7200), 60);
 	private static final long NONE = Long.MIN_VALUE;
@@ -76,7 +81,9 @@ public final class ColorLights {
 	private static final long[] fineKey = new long[FINE];
 	/** 0 unread, 1 read, 2 not loaded when last tried. */
 	private static final byte[] fineState = new byte[FINE];
-	private static final boolean[] fineColored = new boolean[FINE];
+	private static final boolean[] fineColored = new boolean[FINE], fineEmits = new boolean[FINE];
+	private static final boolean[] fineGlowNear = new boolean[FINE], prevFineGlowNear = new boolean[FINE];
+	private static final int[] fineGlowDirty = new int[FINE], fineGlowLinger = new int[FINE];
 	private static final int[] fineLinger = new int[FINE];
 	private static final boolean[] fineNear = new boolean[FINE];
 	/** (2.0.1 opt) Remaining spread steps until each fine slot is guaranteed converged (0 = converged, skip GPU flood). */
@@ -92,8 +99,10 @@ public final class ColorLights {
 	/** (2.0.1 opt) Remaining coarse spread steps until each coarse slot is guaranteed converged (0 = converged, skip GPU flood). */
 	private static final int[] coarseDirty = new int[COARSE];
 	private static final int COARSE_CONVERGE = 16;
+	private static boolean glowOn;
 
-	private static final int[] clears = new int[LIST_CAP];
+	private static final int[] clears = new int[FINE + COARSE];
+	private static final int[] clearIndex = new int[FINE + COARSE];
 	private static int clearCount;
 	/** Window cells (x, y, z packed by 8 bits) in order of distance from the window's centre. */
 	private static final int[] FINE_ORDER = order(FX, FY, FZ), COARSE_ORDER = order(CX, CY, CZ);
@@ -104,7 +113,8 @@ public final class ColorLights {
 	private static final int[] cellOpaque = new int[64], cellLight = new int[64];
 	private static final boolean[] prevFineNear = new boolean[FINE], prevCoarseNear = new boolean[COARSE];
 	private static final Map<BlockState, Byte> IDS = new IdentityHashMap<>();
-	private static Map<Block, Integer> classes;
+	private record Source(int color, boolean flame, boolean berries) {}
+	private static Map<Block, Source> classes;
 
 	private ColorLights() {
 	}
@@ -153,8 +163,8 @@ public final class ColorLights {
 			Arrays.fill(fineKey, NONE);
 			Arrays.fill(coarseKey, NONE);
 			// the textures start undefined: every slot emptied with the first frame's work
-			for (int s = 0; s < FINE; s++) clear(s, false);
-			for (int s = 0; s < COARSE; s++) clear(s, true);
+			for (int s = 0; s < FINE; s++) clear(s);
+			for (int s = 0; s < COARSE; s++) clear(s | COARSE_SLOT);
 			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: coloured lights on (%d x %d x %d blocks fine, %d x %d x %d coarse; %.0f MB)",
 				FX * 16, FY * 16, FZ * 16, CX * 64, CY * 64, CZ * 64, TOTAL * 5 / 1048576.0)); // (4 bytes a cell of texture, 1 of block id)
 		} catch (Throwable e) {
@@ -177,9 +187,9 @@ public final class ColorLights {
 
 	// ---- block ids -------------------------------------------------------------------------------------------------------
 
-	private static int classOf(Block b) {
+	private static Source sourceOf(Block b) {
 		if (classes == null) {
-			Map<Block, Integer> m = new IdentityHashMap<>();
+			Map<Block, Source> m = new IdentityHashMap<>();
 			for (Block blk : BuiltInRegistries.BLOCK) {
 				String p = BuiltInRegistries.BLOCK.getKey(blk).getPath();
 				int c = p.startsWith("soul_") ? 1
@@ -190,11 +200,14 @@ public final class ColorLights {
 					: p.equals("pearlescent_froglight") ? 6
 					: p.equals("sea_lantern") || p.equals("conduit") ? 7
 					: 0;
-				if (c != 0) m.put(blk, c);
+				boolean flame = p.equals("torch") || p.endsWith("_torch") || (p.equals("lantern") || p.endsWith("_lantern")) && !p.equals("sea_lantern")
+					|| p.equals("fire") || p.endsWith("_fire") || p.endsWith("campfire") || p.equals("lava")
+					|| p.equals("candle") || p.endsWith("_candle") || p.endsWith("candle_cake");
+				m.put(blk, new Source(c, flame, p.equals("cave_vines") || p.equals("cave_vines_plant")));
 			}
 			classes = m;
 		}
-		return classes.getOrDefault(b, 0);
+		return classes.get(b);
 	}
 
 	private static int idOf(BlockState s) {
@@ -203,7 +216,11 @@ public final class ColorLights {
 		int id;
 		int e = s.getLightEmission();
 		if (e > 0) {
-			id = 16 + classOf(s.getBlock()) * 16 + Math.min(e, 15);
+			Source source = sourceOf(s.getBlock());
+			int emission = Math.min(e, 15);
+			id = source.berries() ? BERRY_ID + emission
+				: e <= MAX_WEAK && !source.flame() ? WEAK_ID + source.color() * 8 + emission
+				: 16 + source.color() * 16 + emission;
 		} else {
 			int d = s.getLightDampening();
 			id = d >= 15 ? 15 : Math.max(0, d);
@@ -212,11 +229,21 @@ public final class ColorLights {
 		return id;
 	}
 
-	private static final int LOADED = 1, COLORED = 2;
+	private static final int LOADED = 1, COLORED = 2, EMITS = 4;
+
+	private static int emission(int id) {
+		return id >= WEAK_ID && id < BERRY_ID ? (id - WEAK_ID) & 7 : id & 15;
+	}
+
+	private static int sourceFlags(int id) {
+		if (id >= BERRY_ID) return EMITS;
+		if (id >= WEAK_ID) return EMITS | (id >= WEAK_ID + 8 ? COLORED : 0);
+		return (id >= 16 ? EMITS : 0) | (id >= 32 ? COLORED : 0);
+	}
 
 	/**
 	 * Reads world section (sx, sy, sz) into fineBuf (when fine) and coarseBuf (its 4^3 coarse cells, order y, z, x). Returns
-	 * LOADED | COLORED, 0 when its chunk isn't loaded.
+	 * The LOADED, COLORED and EMITS flags, or 0 when its chunk isn't loaded.
 	 */
 	private static int read(ClientLevel level, int sx, int sy, int sz, boolean fine) {
 		if (fine) statFine++;
@@ -249,7 +276,7 @@ public final class ColorLights {
 				int id = palMap[0];
 				if (fine) Arrays.fill(fineBuf, (byte) id);
 				Arrays.fill(coarseBuf, (byte) (id >= 16 ? id : id == 15 ? 15 : 0));
-				return LOADED | (id >= 32 ? COLORED : 0);
+				return LOADED | sourceFlags(id);
 			}
 			if (!fine) {
 				if (!anyOpaque && !anyLight) {
@@ -264,7 +291,7 @@ public final class ColorLights {
 		}
 		Arrays.fill(cellOpaque, 0);
 		Arrays.fill(cellLight, 0);
-		boolean colored = false;
+		int flags = LOADED;
 		for (int i = 0; i < CELLS; i++) {
 			int k = pal[i];
 			int id = local && k < n ? palMap[k] : idOf(p.valueFor(k));
@@ -273,12 +300,12 @@ public final class ColorLights {
 			if (id == 15) {
 				cellOpaque[c]++;
 			} else if (id >= 16) {
-				if (((id - 16) & 15) > ((cellLight[c] - 16) & 15) || cellLight[c] == 0) cellLight[c] = id;
-				if (id >= 32) colored = true;
+				if (cellLight[c] == 0 || emission(id) > emission(cellLight[c])) cellLight[c] = id;
+				flags |= sourceFlags(id);
 			}
 		}
 		for (int c = 0; c < 64; c++) coarseBuf[c] = (byte) (cellLight[c] != 0 ? cellLight[c] : cellOpaque[c] >= 48 ? 15 : 0);
-		return LOADED | (colored ? COLORED : 0);
+		return flags;
 	}
 
 	// ---- windows -----------------------------------------------------------------------------------------------------------
@@ -302,12 +329,29 @@ public final class ColorLights {
 		return (mod(cy, CY) * CZ + mod(cz, CZ)) * CX + mod(cx, CX);
 	}
 
-	private static void clear(int s, boolean coarse) {
-		if (clearCount < clears.length) clears[clearCount++] = coarse ? s | 0x80000000 : s;
+	private static int clearSlot(int entry) {
+		return (entry & ~(COARSE_SLOT | SKIP_RGB | SKIP_GLOW)) + (entry < 0 ? FINE : 0);
+	}
+
+	private static void clear(int entry) {
+		int slot = clearSlot(entry);
+		int index = clearIndex[slot];
+		if (index == 0) {
+			clears[clearCount++] = entry;
+			clearIndex[slot] = clearCount;
+		} else {
+			// A moved slot can already be queued to clear one channel. Merge before dispatch.
+			clears[index - 1] &= entry;
+		}
 	}
 
 	/** (2.0.1 opt) Marks fine slot s and its 26 neighbours as needing up to steps more flood steps to converge. */
 	private static void markFine(int s, int steps) {
+		markFine(s, steps, fineDirty);
+		if (glowOn) markFine(s, GLOW_STEPS, fineGlowDirty);
+	}
+
+	private static void markFine(int s, int steps, int[] dirty) {
 		if (fx0 == Integer.MIN_VALUE) return;
 		int mx = s % FX, mz = (s / FX) % FZ, my = s / (FX * FZ);
 		int wx = mod(mx - fx0, FX), wy = mod(my - fy0, FY), wz = mod(mz - fz0, FZ);
@@ -315,7 +359,7 @@ public final class ColorLights {
 			int x = wx + dx, y = wy + dy, z = wz + dz;
 			if (x < 0 || x >= FX || y < 0 || y >= FY || z < 0 || z >= FZ) continue;
 			int n = fineSlot(fx0 + x, fy0 + y, fz0 + z);
-			if (fineDirty[n] < steps) fineDirty[n] = steps;
+			if (dirty[n] < steps) dirty[n] = steps;
 		}
 	}
 
@@ -349,10 +393,10 @@ public final class ColorLights {
 				if (fineKey[s] != NONE) unreadCoarse(fineKey[s]);
 				fineKey[s] = k;
 				fineState[s] = 0;
-				fineColored[s] = false;
+				fineColored[s] = fineEmits[s] = false;
 				MemoryUtil.memSet(idsAddress + (long) s * CELLS, 0, CELLS);
-				if (fineLinger[s] != 0) clear(s, false);
-				fineLinger[s] = 0;
+				if (fineLinger[s] != 0 || fineGlowLinger[s] != 0) clear(s);
+				fineLinger[s] = fineGlowLinger[s] = 0;
 				markFine(s, LINGER);
 			}
 		}
@@ -369,7 +413,7 @@ public final class ColorLights {
 				coarseKey[s] = k;
 				coarseRead[s] = coarseUnloaded[s] = coarseColored[s] = 0L;
 				MemoryUtil.memSet(idsAddress + (long) (FINE + s) * CELLS, 0, CELLS);
-				if (coarseLinger[s] != 0) clear(s, true);
+				if (coarseLinger[s] != 0) clear(s | COARSE_SLOT);
 				coarseLinger[s] = 0;
 				markCoarse(s, COARSE_CONVERGE);
 			}
@@ -392,6 +436,7 @@ public final class ColorLights {
 		int rx = sx - cx * 4, ry = sy - cy * 4, rz = sz - cz * 4;
 		long bit = 1L << ((ry * 4 + rz) * 4 + rx);
 		coarseRead[s] |= bit;
+		long base = idsAddress + (long) (FINE + s) * CELLS;
 		if ((flags & LOADED) == 0) {
 			coarseUnloaded[s] |= bit;
 			if (coarseColored[s] != 0L && (coarseColored[s] &= ~bit) == 0L) nearDirty = true;
@@ -402,7 +447,6 @@ public final class ColorLights {
 		if ((flags & COLORED) != 0) coarseColored[s] |= bit;
 		else coarseColored[s] &= ~bit;
 		if ((was == 0L) != (coarseColored[s] == 0L)) nearDirty = true;
-		long base = idsAddress + (long) (FINE + s) * CELLS;
 		for (int c = 0; c < 64; c++) {
 			int x = rx * 4 + (c & 3), z = rz * 4 + ((c >> 2) & 3), y = ry * 4 + (c >> 4);
 			MemoryUtil.memPutByte(base + (y * 16 + z) * 16 + x, coarseBuf[c]);
@@ -432,14 +476,19 @@ public final class ColorLights {
 	// ---- the frame ---------------------------------------------------------------------------------------------------------
 
 	/** This frame's reads, slot lists and header, and its spread on enc's frame command buffer (DynLights.frame, before the world). */
-	static void frame(long enc, ClientLevel level, double camX, double camY, double camZ) {
+	static void frame(long enc, ClientLevel level, double camX, double camY, double camZ, boolean cave) {
 		if (state == 0) return;
-		boolean on = level != null && Live.b("mcopt.shade.coloredLights", true);
+		boolean colored = Live.b("mcopt.shade.coloredLights", true);
 		ByteBuffer h = headerBuf;
-		if (!on) {
+		if (level == null || !colored && !cave) {
 			h.putInt(12, 0);
+			h.putFloat(76, 0f);
 			DynLightNative.clHeader(state, header);
 			return;
+		}
+		if (glowOn != cave) {
+			glowOn = cave;
+			nearDirty = true;
 		}
 		if (level != lastLevel) {
 			// another level: every slot unread (the window's next placement finds them all changed); cells emptied
@@ -450,8 +499,6 @@ public final class ColorLights {
 			Arrays.fill(coarseDirty, 0);
 			fx0 = cx0 = Integer.MIN_VALUE;
 			fineSettled = coarseSettled = false;
-			for (int s = 0; s < FINE; s++) if (fineLinger[s] != 0) clear(s, false);
-			for (int s = 0; s < COARSE; s++) if (coarseLinger[s] != 0) clear(s, true);
 			levelFrame = frame;
 		}
 		frame++;
@@ -472,17 +519,19 @@ public final class ColorLights {
 					break;
 				}
 				int f = read(level, sx, sy, sz, true);
-				boolean was = fineColored[s];
+				boolean was = fineColored[s], emitted = fineEmits[s];
 				if ((f & LOADED) != 0) {
 					idsBuf.put(s * CELLS, fineBuf);
 					fineState[s] = 1;
 					fineColored[s] = (f & COLORED) != 0;
+					fineEmits[s] = (f & EMITS) != 0;
 					markFine(s, LINGER);
 				} else {
 					fineState[s] = 2;
-					fineColored[s] = false;
+					fineColored[s] = fineEmits[s] = false;
+					if (emitted && glowOn) markFine(s, GLOW_STEPS, fineGlowDirty);
 				}
-				if (was != fineColored[s]) nearDirty = true;
+				if (was != fineColored[s] || glowOn && emitted != fineEmits[s]) nearDirty = true;
 				putCoarse(sx, sy, sz, f);
 			}
 			if (!budgetHit) fineSettled = true;
@@ -533,24 +582,35 @@ public final class ColorLights {
 			near();
 			statNear++;
 		}
-		emit(enc, h, t0);
+		emit(enc, h, t0, colored);
 	}
 
 	private static void near() {
 		nearDirty = false;
-		System.arraycopy(fineNear, 0, prevFineNear, 0, FINE);
-		Arrays.fill(fineNear, false);
+		nearFine(fineColored, fineNear, prevFineNear, fineDirty, LINGER, 1);
+		nearCoarse();
+		// All sources seed the attribution channels, even a torch in a cave with no weak emitters.
+		// At one cell per block, every positive level fits within one section of its source.
+		nearFine(fineEmits, fineGlowNear, prevFineGlowNear, fineGlowDirty, GLOW_STEPS, glowOn ? 1 : 0);
+	}
+
+	private static void nearFine(boolean[] sources, boolean[] near, boolean[] previous, int[] dirty, int steps, int radius) {
+		System.arraycopy(near, 0, previous, 0, FINE);
+		Arrays.fill(near, false);
 		for (int s = 0; s < FINE; s++) {
-			if (!fineColored[s]) continue;
+			if (radius == 0 || !sources[s]) continue;
 			int mx = s % FX, mz = (s / FX) % FZ, my = s / (FX * FZ);
 			int wx = mod(mx - fx0, FX), wy = mod(my - fy0, FY), wz = mod(mz - fz0, FZ); // window coordinates
-			for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+			for (int dy = -radius; dy <= radius; dy++) for (int dz = -radius; dz <= radius; dz++) for (int dx = -radius; dx <= radius; dx++) {
 				int x = wx + dx, y = wy + dy, z = wz + dz;
 				if (x < 0 || x >= FX || y < 0 || y >= FY || z < 0 || z >= FZ) continue;
-				fineNear[fineSlot(fx0 + x, fy0 + y, fz0 + z)] = true;
+				near[fineSlot(fx0 + x, fy0 + y, fz0 + z)] = true;
 			}
 		}
-		for (int s = 0; s < FINE; s++) if (fineNear[s] != prevFineNear[s]) markFine(s, LINGER);
+		for (int s = 0; s < FINE; s++) if (near[s] != previous[s]) markFine(s, steps, dirty);
+	}
+
+	private static void nearCoarse() {
 		System.arraycopy(coarseNear, 0, prevCoarseNear, 0, COARSE);
 		Arrays.fill(coarseNear, false);
 		for (int s = 0; s < COARSE; s++) {
@@ -577,60 +637,34 @@ public final class ColorLights {
 		for (int s = 0; s < COARSE; s++) if (coarseNear[s] != prevCoarseNear[s]) markCoarse(s, COARSE_CONVERGE);
 	}
 
-	private static void emit(long enc, ByteBuffer h, long t0) {
+	private static void emit(long enc, ByteBuffer h, long t0, boolean colored) {
 		slot = (slot + 1) % RING;
 		long list = DynLightNative.clList(state, slot);
 		int n = 0;
-		for (int i = 0; i < clearCount; i++) MemoryUtil.memPutInt(list + 4L * n++, clears[i]);
+		for (int i = 0; i < clearCount; i++) {
+			int entry = clears[i];
+			MemoryUtil.memPutInt(list + 4L * n++, entry);
+			clearIndex[clearSlot(entry)] = 0;
+		}
 		int nClear = n;
 		clearCount = 0;
 		boolean spread = Live.b("mcopt.shade.coloredLights.spread", true);
 		boolean converge = Live.b("mcopt.shade.coloredLights.converge", true);
 		boolean coarseStep = spread && (frame & 1) == 0;
-		int activeFine = 0, activeCoarse = 0;
-		for (int s = 0; s < FINE; s++) {
-			if (fineNear[s]) fineLinger[s] = frame;
-			else if (fineLinger[s] != 0 && frame - fineLinger[s] >= LINGER) {
-				fineLinger[s] = 0;
-				fineDirty[s] = 0;
-				clear(s, false); // (next frame's list)
-			}
-			if (fineLinger[s] != 0) {
-				activeFine++;
-				if (!converge || fineDirty[s] > 0) {
-					MemoryUtil.memPutInt(list + 4L * n++, s);
-					if (spread && fineDirty[s] > 0) fineDirty[s]--;
-				}
-			}
-		}
-		int nFine = n - nClear;
-		for (int s = 0; s < COARSE; s++) {
-			if (coarseNear[s]) coarseLinger[s] = frame;
-			else if (coarseLinger[s] != 0 && frame - coarseLinger[s] >= LINGER) {
-				coarseLinger[s] = 0;
-				coarseDirty[s] = 0;
-				clear(s, true);
-			}
-			if (coarseLinger[s] != 0) {
-				activeCoarse++;
-				if (!converge || coarseDirty[s] > 0) {
-					MemoryUtil.memPutInt(list + 4L * n++, s | 0x80000000);
-					if (coarseStep && coarseDirty[s] > 0) coarseDirty[s]--;
-				}
-			}
-		}
-		int nCoarse = n - nClear - nFine;
+		long fine = emitCascade(list, n, false, spread, converge);
+		int nFine = (int) fine - nClear;
+		long coarse = emitCascade(list, (int) fine, true, coarseStep, converge);
+		int nCoarse = (int) coarse - (int) fine;
+		int fineFlags = (int) (fine >>> 32), coarseFlags = (int) (coarse >>> 32);
 
-		// (2.0.1 opt) fineMin.w = 0 when zero coloured lights exist anywhere in either window: skips all per-vertex 3D texture reads!
-		// fineDim.w / coarseDim.w signal per-cascade activity so fine-only worlds skip coarse 3D fetches too.
-		h.putInt(0, fx0).putInt(4, fy0).putInt(8, fz0).putInt(12, (activeFine > 0 || activeCoarse > 0) ? 1 : 0);
-		h.putInt(16, FX).putInt(20, FY).putInt(24, FZ).putInt(28, activeFine > 0 ? 1 : 0);
+		h.putInt(0, fx0).putInt(4, fy0).putInt(8, fz0).putInt(12, fineFlags | coarseFlags);
+		h.putInt(16, FX).putInt(20, FY).putInt(24, FZ).putInt(28, fineFlags);
 		h.putInt(32, cx0).putInt(36, cy0).putInt(40, cz0).putInt(44, FINE * CELLS);
-		h.putInt(48, CX).putInt(52, CY).putInt(56, CZ).putInt(60, activeCoarse > 0 ? 1 : 0);
-		h.putFloat(64, Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f)).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
-			.putFloat(72, 16f).putFloat(76, 0f);
+		h.putInt(48, CX).putInt(52, CY).putInt(56, CZ).putInt(60, coarseFlags);
+		h.putFloat(64, colored ? Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f) : 0f).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
+			.putFloat(72, 16f).putFloat(76, glowOn ? 1f : 0f);
 		DynLightNative.clHeader(state, header);
-		DynLightNative.clFrame(enc, state, slot, nClear, spread ? nFine : 0, coarseStep ? nCoarse : 0, 1);
+		DynLightNative.clFrame(enc, state, slot, nClear, nFine, nCoarse, 1);
 		cpuNanos = System.nanoTime() - t0;
 		lastFine = nFine;
 		lastCoarse = nCoarse;
@@ -642,6 +676,37 @@ public final class ColorLights {
 			statCpu = statRead = 0;
 			statFine = statCoarse = statNear = 0;
 		}
+	}
+
+	/** Returns the next list index and the active-channel flags in its upper 32 bits. */
+	private static long emitCascade(long list, int n, boolean coarse, boolean step, boolean converge) {
+		boolean[] rgbNear = coarse ? coarseNear : fineNear;
+		int[] rgbLinger = coarse ? coarseLinger : fineLinger;
+		int[] rgbDirty = coarse ? coarseDirty : fineDirty;
+		int type = coarse ? COARSE_SLOT : 0, flags = 0;
+		for (int s = 0; s < rgbLinger.length; s++) {
+			if (rgbNear[s]) rgbLinger[s] = frame;
+			if (!coarse && fineGlowNear[s]) fineGlowLinger[s] = frame;
+			boolean clearRgb = rgbLinger[s] != 0 && frame - rgbLinger[s] >= LINGER;
+			boolean clearGlow = !coarse && fineGlowLinger[s] != 0 && frame - fineGlowLinger[s] >= LINGER;
+			if (clearRgb || clearGlow) {
+				if (clearRgb) rgbLinger[s] = rgbDirty[s] = 0;
+				if (clearGlow) fineGlowLinger[s] = fineGlowDirty[s] = 0;
+				clear(type | s | (clearRgb ? 0 : SKIP_RGB) | (coarse || clearGlow ? 0 : SKIP_GLOW));
+			}
+			boolean rgb = rgbLinger[s] != 0, glow = !coarse && glowOn && fineGlowLinger[s] != 0;
+			if (rgb) flags |= 1;
+			if (glow) flags |= 2;
+			if (!step) continue;
+			boolean floodRgb = rgb && (!converge || rgbDirty[s] > 0);
+			boolean floodGlow = glow && (!converge || fineGlowDirty[s] > 0);
+			if (!floodRgb && !floodGlow) continue;
+			int noSeed = floodGlow && fineState[s] != 1 ? NO_GLOW_SEED : 0;
+			MemoryUtil.memPutInt(list + 4L * n++, type | s | (floodRgb ? 0 : SKIP_RGB) | (floodGlow ? 0 : SKIP_GLOW) | noSeed);
+			if (floodRgb && rgbDirty[s] > 0) rgbDirty[s]--;
+			if (floodGlow && fineGlowDirty[s] > 0) fineGlowDirty[s]--;
+		}
+		return ((long) flags << 32) | n;
 	}
 
 	private static long cpuNanos, statCpu, statRead;
