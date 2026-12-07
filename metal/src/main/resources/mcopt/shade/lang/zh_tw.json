@@ -531,6 +531,8 @@
   "64 blocks": "64 格",
   "96 blocks": "96 格",
   "25%": "25%",
+  "33%": "33%",
+  "40%": "40%",
   "100%": "100%",
   "Ray-tracing resolution": "光線追蹤解析度",
   "Fraction of the world render size on each axis. Auto chooses between 25% and 50% with a target of 500,000 traced pixels.": "光線在每個軸上的解析度相對於世界算繪尺寸的比例。自動模式以 50 萬個追蹤像素為目標，在 25% 到 50% 之間選擇。",
