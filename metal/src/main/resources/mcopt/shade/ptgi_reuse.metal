@@ -67,22 +67,22 @@ static uint giReuseKey(uint cell, float3 normal, float3 positionInBlock) {
 // air, four patches per face suffice. A model, leaf or absorbing medium in the
 // adjoining cell retains all sixteen independent surface patches.
 static uint giSuffixKey(uint key, uint depth, float3 surface, GiGrid cells, uint side) {
-    int3 adjacent = int3(floor(surface));
-    if (all(adjacent >= 0) && all(adjacent < int(side))) {
-        device const GiCell &cell = cells[giIndex(uint3(adjacent), side)];
-        if (cell.albedo.w == 0 && cell.sky.z == 0) key &= ~((1u << 23) | (1u << 26));
-    }
-    return key | (depth << 28);
+	int3 adjacent = int3(floor(surface));
+	if (all(adjacent >= 0) && all(adjacent < int(side))) {
+		device const GiCell &cell = cells[giIndex(uint3(adjacent), side)];
+		if (cell.albedo.w == 0 && cell.sky.z == 0) key &= ~((1u << 23) | (1u << 26));
+	}
+	return key | (depth << 28);
 }
 
 // Keep refresh rays coherent within each 8x8 trace threadgroup. One of every
 // 4x4 groups trains on each frame, and each group trains once per 16 frames.
 // An independent rotation for each larger region breaks a repeating screen grid.
 static uint giReuseRefresh(uint2 pixel, uint frame) {
-    uint2 group = pixel >> 3u;
-    uint rank = (group.x & 3u) | ((group.y & 3u) << 2u);
-    uint rotation = giHash((group.x >> 2u) ^ ((group.y >> 2u) * 0x27d4eb2du));
-    return rank + rotation + 5u*frame;
+	uint2 group = pixel >> 3u;
+	uint rank = (group.x & 3u) | ((group.y & 3u) << 2u);
+	uint rotation = giHash((group.x >> 2u) ^ ((group.y >> 2u) * 0x27d4eb2du));
+	return rank + rotation + 5u*frame;
 }
 
 static bool giReuseContinuation(device const GiReuseEntry *table, device GiReuseSample *samples, uint key, uint frame,

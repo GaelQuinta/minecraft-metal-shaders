@@ -85,9 +85,9 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 		grid.indices[giIndex(q.x,q.y,q.z,n)] = materials + 1;
 	}
 	uint32_t emitters=0, areaEmitters=0;
-    id<MTLBuffer> lights=giLightBuffer(dev,grid,n,NULL,0,&emitters,&areaEmitters,&bounds,NULL);
-    check(lights && !emitters && !areaEmitters && bounds.maximum.w, "real scene catalogs wet partials as absorbers only");
-    [lights release];
+	id<MTLBuffer> lights=giLightBuffer(dev,grid,n,NULL,0,&emitters,&areaEmitters,&bounds,NULL);
+	check(lights && !emitters && !areaEmitters && bounds.maximum.w, "real scene catalogs wet partials as absorbers only");
+	[lights release];
 	int tile = giIndex(tank.x/brickSize,tank.y/brickSize,tank.z/brickSize,n/brickSize);
 	check((bounds.uniform[tile >> 5] & (1u << (tile & 31))) != 0, "uniform water brick detected");
 	Segment *segments=rays.contents;uint32_t seed=19793;

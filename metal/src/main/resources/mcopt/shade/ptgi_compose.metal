@@ -147,10 +147,10 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		if (guide.entity || guide.plant)
 			guide.coverage = float(replaced.read(xy).a);
 		if (guide.far) {
-            float3 at=position-far.origin.xyz, origin=at;
-            uint metadata=0;
-            guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
-        }
+			float3 at=position-far.origin.xyz, origin=at;
+			uint metadata=0;
+			guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
+		}
 		if (p.settings.y == 0 && !guide.plant && !guide.foliage && !guide.entity && !guide.far) {
 			bool fluid = false;
 			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];

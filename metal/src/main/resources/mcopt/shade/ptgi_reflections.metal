@@ -199,7 +199,7 @@ kernel void gi_pixel_mirror(
 				samples = clamp((p.control.x & 15u) + (((p.control.x >> 8u) & 3u) >= 2u ? 1u : 0u), 1u, 8u);
 			uint sampleBase = progressive ? p.control.z * samples : 0;
 			for (uint i = 0; i < samples; i++) {
-                if (GI_HAS_MIRROR_POINTS)
+				if (GI_HAS_MIRROR_POINTS)
                     diffuse += giRelayedPoint(sampleOrigin, normal, scatter, scene, faces, cells, sampler, p,
                                               geometry, rng, absorbers, alpha) * p.settings.x;
 				if (p.settings.w > .5 || sampler.moving)

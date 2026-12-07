@@ -496,7 +496,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->rayLibrary = [lib retain];
 		s->filter.temporalFunction = [lib newFunctionWithName:@"gi_filter_temporal"];
 		s->filter.spatialFunction = [lib newFunctionWithName:@"gi_filter_spatial"];
-        s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
+		s->farFunction = [lib newFunctionWithName:@"gi_far_trace"];
 		s->composites = [NSMutableDictionary new];
 		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
 		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
@@ -973,7 +973,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	s->bounceFrame = p->control.z;
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
-    c.label = @"GI per-pixel hardware paths";
+	c.label = @"GI per-pixel hardware paths";
 	s->environmentReady = giPrepareEnvironment(s,c,p);
 	traceParams.environment.w = s->environmentReady;
 	[c setTexture:s->environment ?: s->material atIndex:22];
@@ -1258,7 +1258,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c endEncoding];
 	[c release];
 	if (reuse) giReuseMerge(&s->reuse, cb, p->control.z);
-    s->historyRead ^= 1;
+	s->historyRead ^= 1;
 	s->entityHistoryReady = p->movers.w != 0;
 	s->lightMemoryReady = remember;
 	s->bounceMemoryReady = reuseBounces;
@@ -1266,51 +1266,51 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 }
 
 int mc_gipixel_set_far(GiPixel *s, GiFarState *far) {
-    if (!s) return 0;
-    s->far = far;
-    if (!far) { [s->lastFarData release]; s->lastFarData=nil; return 0; }
-    if (!s->farTried && s->farFunction) {
-        s->farTried = true;
-        NSError *error=nil;
-        s->farTrace=[s->device newComputePipelineStateWithFunction:s->farFunction error:&error];
-        if (!s->farTrace) fprintf(stderr, "[mcopt] Distant GI pipeline: %s\n",error.localizedDescription.UTF8String);
-    }
-    return s->farTrace && mc_fargi_scene(far);
+	if (!s) return 0;
+	s->far = far;
+	if (!far) { [s->lastFarData release]; s->lastFarData=nil; return 0; }
+	if (!s->farTried && s->farFunction) {
+		s->farTried = true;
+		NSError *error=nil;
+		s->farTrace=[s->device newComputePipelineStateWithFunction:s->farFunction error:&error];
+		if (!s->farTrace) fprintf(stderr, "[mcopt] Distant GI pipeline: %s\n",error.localizedDescription.UTF8String);
+	}
+	return s->farTrace && mc_fargi_scene(far);
 }
 static GiFarParams giPixelFarParams(GiPixel *s, const GiPixelParams *p, GiScene *near) {
-    const GiFarScene *far=mc_fargi_scene(s->far);
-    if (!far || !s->farTrace) return (GiFarParams){0};
-    return (GiFarParams){
-        .origin={p->grid.x+(far->worldX-near->params.worldOrigin[0]), p->grid.y-near->params.worldOrigin[1],
+	const GiFarScene *far=mc_fargi_scene(s->far);
+	if (!far || !s->farTrace) return (GiFarParams){0};
+	return (GiFarParams){
+		.origin={p->grid.x+(far->worldX-near->params.worldOrigin[0]), p->grid.y-near->params.worldOrigin[1],
                  p->grid.z+(far->worldZ-near->params.worldOrigin[2]), 0},
         .info={far->side,far->side*far->side*(sizeof(GiFarCell)/4),!s->lastFarData ? 2u : (s->lastFarData != far->data),0}
-    };
+	};
 }
 static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *near,
                             id<MTLTexture> depth) {
-    const GiFarScene *far=mc_fargi_scene(s->far);
-    if (!far || !s->farTrace) return;
-    GiFarParams params=giPixelFarParams(s,p,near);
-    MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_DISTANT, MTLDispatchTypeSerial) : nil;
-    id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc,cb,MTLDispatchTypeSerial);
-    c.label=@"GI distant exterior hardware paths";
-    [c setComputePipelineState:s->farTrace];
-    [c setAccelerationStructure:far->scene atBufferIndex:16];
-    [c setBuffer:far->data offset:0 atIndex:17];
-    [c setBytes:&params length:sizeof(params) atIndex:18];
-    GiPixelParams skyParams = *p;
-    skyParams.environment.w = s->environmentReady;
-    [c setBytes:&skyParams length:sizeof(skyParams) atIndex:3];
-    simd_float2 rasterJitter = giFilterJitterMotion(s, p);
-    [c setBytes:&rasterJitter length:sizeof(rasterJitter) atIndex:29];
-    [c setTexture:s->environment ?: s->material atIndex:22];
-    id<MTLTexture> tex[]={s->material,s->rasterDepth,depth,s->raw,s->diffuse,s->normal,nil,nil,s->motion,nil,s->mask,nil,s->reactive};
-    [c setTextures:tex withRange:NSMakeRange(0,13)];
-    [c dispatchThreads:MTLSizeMake(s->w,s->h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
-    [c endEncoding]; [c release];
-    if (s->lastFarData != far->data) {
-        [s->lastFarData release]; s->lastFarData=[far->data retain];
-    }
+	const GiFarScene *far=mc_fargi_scene(s->far);
+	if (!far || !s->farTrace) return;
+	GiFarParams params=giPixelFarParams(s,p,near);
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_DISTANT, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc,cb,MTLDispatchTypeSerial);
+	c.label=@"GI distant exterior hardware paths";
+	[c setComputePipelineState:s->farTrace];
+	[c setAccelerationStructure:far->scene atBufferIndex:16];
+	[c setBuffer:far->data offset:0 atIndex:17];
+	[c setBytes:&params length:sizeof(params) atIndex:18];
+	GiPixelParams skyParams = *p;
+	skyParams.environment.w = s->environmentReady;
+	[c setBytes:&skyParams length:sizeof(skyParams) atIndex:3];
+	simd_float2 rasterJitter = giFilterJitterMotion(s, p);
+	[c setBytes:&rasterJitter length:sizeof(rasterJitter) atIndex:29];
+	[c setTexture:s->environment ?: s->material atIndex:22];
+	id<MTLTexture> tex[]={s->material,s->rasterDepth,depth,s->raw,s->diffuse,s->normal,nil,nil,s->motion,nil,s->mask,nil,s->reactive};
+	[c setTextures:tex withRange:NSMakeRange(0,13)];
+	[c dispatchThreads:MTLSizeMake(s->w,s->h,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+	[c endEncoding]; [c release];
+	if (s->lastFarData != far->data) {
+		[s->lastFarData release]; s->lastFarData=[far->data retain];
+	}
 }
 
 static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, const GiScene *scene) {
@@ -1439,10 +1439,10 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 		simd_uint4 empty = {};
 		[r setFragmentBytes:&empty length:sizeof(empty) atIndex:5];
 	}
-    const GiFarScene *far=mc_fargi_scene(s->far);
-    GiFarParams params=giPixelFarParams(s,p,near);
-    [r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
-    [r setFragmentBytes:&params length:sizeof(params) atIndex:4];
+	const GiFarScene *far=mc_fargi_scene(s->far);
+	GiFarParams params=giPixelFarParams(s,p,near);
+	[r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
+	[r setFragmentBytes:&params length:sizeof(params) atIndex:4];
 	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,
 	                        depth,  s->normal, s->depth,    s->diffuse};
 	[r setFragmentTextures:ins withRange:NSMakeRange(1, 9)];

@@ -337,11 +337,11 @@ kernel void gi_pixel_trace(
 	if (p.control.w != 0 || !usablePrevious || !valid)
 		velocity = 0;
 	float3 filteringAlbedo = giDenoisingAlbedo(float3(mat.rgb), p.settings);
-    const bool separateHand = p.moving.w > 1.5;
-    float3 light = 0, hand = 0;
-    float daylight = 0; // luminance of the part of light that the sky and sun carry
-    // The share of the traced light that is not daylight, stored beside it for the filter.
-    float lampShare = 0;
+	const bool separateHand = p.moving.w > 1.5;
+	float3 light = 0, hand = 0;
+	float daylight = 0; // luminance of the part of light that the sky and sun carry
+	// The share of the traced light that is not daylight, stored beside it for the filter.
+	float lampShare = 0;
 	float movingReactivity = 0;
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};

@@ -131,7 +131,7 @@ static simd_float3 measure(Ctx *ctx, GiFarState *far, id<MTLComputePipelineState
 int main(int argc, const char **argv) {
 	@autoreleasepool {
 		checkMesh();
-        if (argc == 2 && !strcmp(argv[1], "--mesh-only")) { puts("PASS exterior rectangle coverage"); return 0; }
+		if (argc == 2 && !strcmp(argv[1], "--mesh-only")) { puts("PASS exterior rectangle coverage"); return 0; }
 		check(argc > 1, "shader path");
 		Ctx ctx = {0};
 		ctx.device = MTLCreateSystemDefaultDevice();

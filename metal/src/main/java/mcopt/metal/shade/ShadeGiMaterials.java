@@ -45,8 +45,8 @@ final class ShadeGiMaterials {
 	private static final float[] PURE_WATER = {.26f, .07f, .035f};
 	private static final Map<BlockState, Material> models = new IdentityHashMap<>();
 	private static final Map<BlockState, Material> farModels = new IdentityHashMap<>();
-    private static final Map<TextureAtlasSprite, float[]> farEmission = new IdentityHashMap<>();
-    private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
+	private static final Map<TextureAtlasSprite, float[]> farEmission = new IdentityHashMap<>();
+	private static final Map<TextureAtlasSprite, float[]> colors = new IdentityHashMap<>();
 	private static Object modelSet;
 	private static int pbrRevision;
 	private static final float[] LINEAR = new float[256];
@@ -82,19 +82,19 @@ final class ShadeGiMaterials {
 
 	/** Scratch is zeroed at the start of a section, so air and non-emitting cells need no material writes. */
 	static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid, float lightStrength, float pbrStrength) {
-        Material material = solid && state.getBlock() != Blocks.LAVA ? models.computeIfAbsent(state, ShadeGiMaterials::model) : null;
-        write(cells, offset, state, level, pos, solid, lightStrength, pbrStrength, material);
-    }
+		Material material = solid && state.getBlock() != Blocks.LAVA ? models.computeIfAbsent(state, ShadeGiMaterials::model) : null;
+		write(cells, offset, state, level, pos, solid, lightStrength, pbrStrength, material);
+	}
 
-    // A far-only block must not allocate texels or material indices in the local scene.
-    static boolean writeFar(ByteBuffer cells, BlockState state, ClientLevel level, BlockPos pos, float lightStrength, float pbrStrength) {
-        Material material = models.get(state);
-        if (material == null) material = farModels.computeIfAbsent(state, key -> model(key, false));
-        write(cells, 0, state, level, pos, true, lightStrength, pbrStrength, material);
-        return material.untinted != null;
-    }
+	// A far-only block must not allocate texels or material indices in the local scene.
+	static boolean writeFar(ByteBuffer cells, BlockState state, ClientLevel level, BlockPos pos, float lightStrength, float pbrStrength) {
+		Material material = models.get(state);
+		if (material == null) material = farModels.computeIfAbsent(state, key -> model(key, false));
+		write(cells, 0, state, level, pos, true, lightStrength, pbrStrength, material);
+		return material.untinted != null;
+	}
 
-    private static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid,
+	private static void write(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos, boolean solid,
                               float lightStrength, float pbrStrength, Material material) {
 		if (state.getBlock() == Blocks.LAVA) {
 			// A fluid surface emits over its exposed area. Source and flowing states use
@@ -291,7 +291,7 @@ final class ShadeGiMaterials {
 
 	private static Material model(BlockState state) { return model(state, true); }
 
-    private static Material model(BlockState state, boolean detailedFaces) {
+	private static Material model(BlockState state, boolean detailedFaces) {
 		Face[] faces = new Face[6];
 		Arrays.fill(faces, UNKNOWN);
 		try {
@@ -317,7 +317,7 @@ final class ShadeGiMaterials {
 				int detail = detailedFaces && count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
 				float[] emission = detailedFaces ? (detail >= 2 ? ShadeGiTextures.emission(sprite) : null)
                         : farEmission.computeIfAbsent(sprite, ShadeGiTextures::meanEmission);
-                faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, emission);
+				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, emission);
 			}
 		} catch (RuntimeException ignored) {
 			// A procedural model can lack a readable base sprite. Its known faces still participate.

@@ -781,13 +781,13 @@ int main(int argc, char **argv) {
 			checkRailPlacement(s,g,&enc,scene,depth,p,cells,&gp);
 			return 0;
 		}
-        if (getenv("GI_REUSE_EDITS")) {
-            reuseKeyCases(&ctx,source);
-            reuseEdits(s,g,&enc,scene,depth,p,cells,&gp);return 0;
-        }
-        if (getenv("GI_REUSE_COST")) {
-            reuseCost(s,g,&enc,scene,depth,p,cells,&gp);return 0;
-        }
+		if (getenv("GI_REUSE_EDITS")) {
+			reuseKeyCases(&ctx,source);
+			reuseEdits(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+		}
+		if (getenv("GI_REUSE_COST")) {
+			reuseCost(s,g,&enc,scene,depth,p,cells,&gp);return 0;
+		}
 		if (getenv("GI_REUSE_ONLY")) {
 			reuseCorridor(s,g,&enc,scene,depth,p,cells,&gp);return 0;
 		}

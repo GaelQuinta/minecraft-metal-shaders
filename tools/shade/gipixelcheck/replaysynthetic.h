@@ -94,7 +94,7 @@ static void synthCells(GiCell *cells, const SynthScene *sc, int f) {
 	}
 }
 static const GiModelFace synthRails[] = {
-    {.minimum = {8192, 0, 0}, .maximum = {8192, 12288, 32768}, .flags = 8, .material = 2},
+	{.minimum = {8192, 0, 0}, .maximum = {8192, 12288, 32768}, .flags = 8, .material = 2},
     {.minimum = {16384, 20480, 0}, .maximum = {16384, 32768, 32768}, .flags = 0, .material = 2},
     {.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 32, .material = 2},
     {.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 64, .material = 3}};
