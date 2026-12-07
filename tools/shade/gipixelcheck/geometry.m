@@ -432,8 +432,19 @@ static void architecture(Fixture *f, NSString *dir) {
 	free(section);
 }
 
-static simd_float3 plantPush(simd_float3 p, simd_float3 center, float radius) {
-	float height = p.y > 10 ? 1 : 0;
+// The terrain shader's height weight of a rooted plant's corner (own/terrain.metal ownSway, ptgi_plant_sway.metal; issue #76):
+// a full-height cross (|dy| >= 0.95) bends from its foot, a shorter piece of a 3D model by its height over its block's floor.
+// opposite: the y of the quad's diagonally opposite corner; k: the foliage class (2 = a single plant).
+static float plantWeight(float y, float opposite, int k) {
+	float dy = y - opposite, yq = fminf(y, opposite), yhi = fmaxf(y, opposite), base = yq - floorf(yq);
+	if (k == 2 && fabsf(base - .25f) < .04f && fabsf(fabsf(dy) - .75f) < .04f)
+		return 0;
+	float blockFloor = yq - base, floorY = blockFloor + (base >= .78f && yhi > blockFloor + 1.001f ? 1 : 0);
+	float h = fabsf(dy) >= .95f ? (dy > 0 ? 1 : 0) : fminf(1, fmaxf(0, y - floorY));
+	float hw = k == 3 ? .5f * h : k == 4 ? .5f + .5f * h : h;
+	return hw * hw;
+}
+static simd_float3 plantPush(simd_float3 p, simd_float3 center, float radius, float height) {
 	simd_float2 r = p.xz - center.xz;
 	float dist = simd_length(r), t = fminf(1, fmaxf(0, (dist - .1f) / (radius - .1f)));
 	float f = 1 - t * t * (3 - 2 * t);
@@ -455,7 +466,9 @@ static bool cpuPlantRay(simd_float3 ro, simd_float3 rd, simd_float3 v0, simd_flo
 	*bary = (simd_float3){u, v, d};
 	return true;
 }
-static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
+// bottom, height: the card's foot (block y 10 + bottom) and its height. A full-height cross offset down like short grass,
+// and a 3D model's shorter piece standing in its block (issue #76: the earlier rule held it still).
+static void movingMeadow(Fixture *f, NSString *dir, bool mirrored, float bottom, float height) {
 	char err[4096] = {0};
 	GiPixel *pixel = mc_gipixel_new(&f->ctx, fixtureShaders(dir).UTF8String, err, sizeof(err));
 	check(pixel != NULL, err);
@@ -501,13 +514,15 @@ static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
 				  "fold only affine poses, with a transition frame after localized push");
 		}
 		f->g->current = view;
-		simd_float3 rest[4] = {{10.2, 9.85, 10.25}, {11.2, 9.85, 11.25}, {11.2, 10.85, 11.25}, {10.2, 10.85, 10.25}};
+		float y0 = 10 + bottom, y1 = y0 + height;
+		simd_float3 rest[4] = {{10.2, y0, 10.25}, {11.2, y0, 11.25}, {11.2, y1, 11.25}, {10.2, y1, 10.25}};
 		simd_float3 point[4];
 		for (int k = 0; k < 4; k++) {
 			if (!frame)
 				previous[k] = rest[k];
+			float w = plantWeight(rest[k].y, rest[(k + 2) & 3].y, 2);
 			if (frame < 3) {
-				point[k] = plantPush(rest[k], pusher, 1.6);
+				point[k] = plantPush(rest[k], pusher, 1.6, w);
 				continue;
 			}
 			if (frame == 4) {
@@ -521,7 +536,7 @@ static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
 			float wob = sinf(sway[1] + ph) + .4f * sinf(sway[3] + 2 * ph);
 			float dist = simd_length(rest[k] - camera);
 			float t = fminf(1, fmaxf(0, (dist - 24) / 24));
-			float weight = rest[k].y > 10 ? sway[9] * (1 - t * t * (3 - 2 * t)) : 0;
+			float weight = w * sway[9] * (1 - t * t * (3 - 2 * t));
 			point[k] = rest[k] + weight * (simd_float3){.3f + .7f * front * front + .3f * wob, 0,
 														.3f * sinf(sway[0] + 1.7f * ph)};
 		}
@@ -582,9 +597,9 @@ static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
 			maxNormal = fmaxf(maxNormal, fabsf(shadeNormal[i] - hit[i].color.w));
 			maxRgb = fmaxf(maxRgb, fabsf(((i < 225 || mirrored) ? hit[i].color.x : hit[i].color.z) - channel[i]));
 		}
-		printf("POSED_PLANTS frame %d exact hits %u/%d mismatches %u max distance %.7f max color %.5f max velocity "
+		printf("POSED_PLANTS%s frame %d exact hits %u/%d mismatches %u max distance %.7f max color %.5f max velocity "
 			   "%.7f max normal %.5f\n",
-			   frame, hits, N, mismatched, maxDepth, maxRgb, maxMotion, maxNormal);
+			   height < .95f ? " (3D piece)" : "", frame, hits, N, mismatched, maxDepth, maxRgb, maxMotion, maxNormal);
 		check(hits > 35 && !mismatched && maxDepth < .00004 && maxRgb < .00001 && maxMotion < .0004 && maxNormal < .05,
 			  "posed rays match independent camera, movement, alpha and hit UV");
 		free(hit);
@@ -592,9 +607,10 @@ static void movingMeadow(Fixture *f, NSString *dir, bool mirrored) {
 	}
 	mc_gipixel_free(pixel);
 }
-static void meadow(Fixture *f, NSString *dir, bool mirrored) {
+static void meadow(Fixture *f, NSString *dir, bool mirrored, bool piece) {
 	// One front/back sprite pair on a single diagonal, offset to an adjacent
 	// voxel. Opposite winding uses a different material and asymmetric alpha.
+	// piece: the card is a 3D model's piece instead, 0.75 high and standing 0.1 above its block's floor.
 	const int x = 10, y = 10, z = 10, n = 32;
 	GiCell *section = calloc(4096, sizeof(GiCell));
 	memset(f->cells, 0, n * n * n * sizeof(GiCell));
@@ -603,7 +619,7 @@ static void meadow(Fixture *f, NSString *dir, bool mirrored) {
 	cell->sky[2] = -1;
 	cell->sky[3] = 2;
 	cell->faces[0][0] = .2;
-	cell->faces[0][1] = -.15;
+	cell->faces[0][1] = piece ? .1 : -.15;
 	cell->faces[0][2] = .25;
 	cell->faces[0][3] = -1;
 	cell->faces[1][0] = .5;
@@ -611,9 +627,10 @@ static void meadow(Fixture *f, NSString *dir, bool mirrored) {
 	cell->faces[1][2] = 1;
 	cell->faces[1][3] = 2;
 	cell->sky[0] = 1;
+	uint16_t top = piece ? 24576 : 32768;
 	GiModelFace sheet[] = {
-		{.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 32, .material = 2},
-		{.minimum = {0, 0, 0}, .maximum = {32768, 32768, 32768}, .flags = 8 | 6 | 64, .material = 3}};
+		{.minimum = {0, 0, 0}, .maximum = {32768, top, 32768}, .flags = 8 | 6 | 32, .material = 2},
+		{.minimum = {0, 0, 0}, .maximum = {32768, top, 32768}, .flags = 8 | 6 | 64, .material = 3}};
 	GiDetail details[2] = {{.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {0, 2, 1, 0}, .mean = {1, 1, 1, 0}},
 						   {.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {2, 2, 1, 0}, .mean = {1, 1, 1, 0}}};
 	uint32_t colors[] = {0xffff0000, 0x00000000, 0x00000000, 0xff0000ff};
@@ -645,7 +662,7 @@ static void meadow(Fixture *f, NSString *dir, bool mirrored) {
 	for (int k = 0; k < 4; k++) {
 		float u = k & 1 ? .8 : .2;
 		int sign = k < 2 ? 1 : -1;
-		r[k] = (TestRay){.origin = {x + .2f + u - sign * 2, y + .1f, z + .25f + u, 0}, .direction = {sign, 0, 0, 5}};
+		r[k] = (TestRay){.origin = {x + .2f + u - sign * 2, y + (piece ? .5f : .1f), z + .25f + u, 0}, .direction = {sign, 0, 0, 5}};
 	}
 	TestHit *h = query(f, dir, r, 4);
 	for (int k = 0; k < 4; k++)
@@ -656,7 +673,7 @@ static void meadow(Fixture *f, NSString *dir, bool mirrored) {
 		  "alpha and material match the camera-facing sides of the planted card");
 	check(fabs(h[0].hit.x - 2) < .0001 && fabs(h[3].hit.x - 2) < .0001, "seed-offset plant distance");
 	printf("PASS seeded two-sided meadow card: sided alpha, biome RGB, exact distance outside owner voxel\n");
-	movingMeadow(f, dir, mirrored);
+	movingMeadow(f, dir, mirrored, piece ? .1f : -.15f, piece ? .75f : 1);
 	free(h);
 	free(section);
 }
@@ -673,8 +690,9 @@ int main(int argc, char **argv) {
 		check(f.g != NULL, error);
 		intersections(&f, [NSString stringWithUTF8String:argv[1]]);
 		architecture(&f, [NSString stringWithUTF8String:argv[1]]);
-		meadow(&f, [NSString stringWithUTF8String:argv[1]], false);
-		meadow(&f, [NSString stringWithUTF8String:argv[1]], true);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]], false, false);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]], true, false);
+		meadow(&f, [NSString stringWithUTF8String:argv[1]], false, true);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
 		farScene(&f, [NSString stringWithUTF8String:argv[1]]);
