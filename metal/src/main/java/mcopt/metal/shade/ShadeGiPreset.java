@@ -14,7 +14,6 @@ import net.minecraft.network.chat.Component;
  */
 final class ShadeGiPreset {
 	static final int LOW = 0, MEDIUM = 1, HIGH = 2, ULTRA = 3, CUSTOM = 4;
-	private static final String[] ES = {"Baja", "Media", "Alta", "Ultra", "Personalizada"}, EN = {"Low", "Medium", "High", "Ultra", "Custom"};
 	static final ShadeOption[] OPTIONS = {RANGE, DISTANT, SCALE, BOUNCES, DEEP_BOUNCES, PIXEL_SAMPLES, DENOISE, DENOISER, BLOCK_LIGHTS,
 		EMITTER_PATHS, SECONDARY_PATHS, CONDUCTORS, MIRROR_POINTS, REFLECTIONS, PLANTS, ENTITIES, MOVING_LIGHTS};
 	/**
@@ -51,7 +50,7 @@ final class ShadeGiPreset {
 
 	private static Component label() {
 		int p = current();
-		return Component.literal(ShadeLang.t("Calidad del trazado: ", "Path tracing quality: ") + ShadeLang.t(ES[p], EN[p]));
+		return Component.literal(ShadeLang.t("Calidad del trazado: ", "Path tracing quality: ") + name(p));
 	}
 
 	/** The GI page's first row (ShadeSettingsScreen.addOptions). A click moves to the next preset and rebuilds the page. */
@@ -77,5 +76,16 @@ final class ShadeGiPreset {
 		public Component getMessage() {
 			return label();
 		}
+	}
+
+	/** The preset's name (ShadeLang.t pairs, so that tools/lang/check.py sees them). */
+	private static String name(int p) {
+		return switch (p) {
+			case 0 -> ShadeLang.t("Baja", "Low");
+			case 1 -> ShadeLang.t("Media", "Medium");
+			case 2 -> ShadeLang.t("Alta", "High");
+			case 3 -> ShadeLang.t("Ultra", "Ultra");
+			default -> ShadeLang.t("Personalizada", "Custom");
+		};
 	}
 }

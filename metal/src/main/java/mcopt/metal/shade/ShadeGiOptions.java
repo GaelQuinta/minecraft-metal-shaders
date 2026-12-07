@@ -73,7 +73,7 @@ final class ShadeGiOptions {
 		"Muestra arriba a la izquierda el tiempo de GPU del trazado, del filtro de ruido y de la escena, como en F3. Medirlo cuesta muy poco y solo se mide mientras se muestra.",
 		"Show the GPU time of tracing, denoising and scene upkeep in the top left corner, as F3 does. Measuring costs very little and only happens while it is shown.", false);
 
-	static final ShadeOptions.Page PAGE = new ShadeOptions.Page("Iluminación trazada", "Path-traced lighting",
+	static final ShadeOptions.Page PAGE = page("Iluminación trazada", "Path-traced lighting",
 		"Experimental: luz indirecta trazada por hardware. Actívala aquí o con su tecla (K).",
 		"Experimental: hardware path-traced bounced light. Turn it on here or with its key (K).", new ArrayList<>(List.of(
 			PATH_TRACING,
@@ -101,6 +101,11 @@ final class ShadeGiOptions {
 				new String[] {"scene", "indirect", "coverage", "raw"}, new String[] {"Escena", "Indirecta", "Cobertura", "Sin filtro"},
 				new String[] {"Scene", "Indirect only", "Coverage", "Raw rays"}, () -> 0),
 			SHOW_TIMINGS)));
+
+	/** A page, built through a method of the name tools/lang/check.py reads a page's texts by. */
+	private static ShadeOptions.Page page(String es, String en, String tipEs, String tipEn, List<Object> items) {
+		return new ShadeOptions.Page(es, en, tipEs, tipEn, items);
+	}
 
 	private ShadeGiOptions() {
 	}
