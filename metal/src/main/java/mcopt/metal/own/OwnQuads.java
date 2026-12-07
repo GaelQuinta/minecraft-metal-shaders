@@ -752,6 +752,9 @@ public final class OwnQuads {
 	}
 
 	/** A block model quad, as VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
+	/** (realistic, phase 3b) The section's natural terrain while OwnMesher's block loop runs (moves the quads' vertices), else null. */
+	@org.jspecify.annotations.Nullable OwnSmooth smooth;
+
 	public void put(int layer, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
 		int emission = quad.materialInfo().lightEmission();
 		float[] p = this.p, uv = this.uv;
@@ -767,6 +770,7 @@ public final class OwnQuads {
 			abgr[v] = toABGR(instance.getColor(v));
 			light[v] = LightCoordsUtil.lightCoordsWithEmission(instance.getLightCoords(v), emission);
 		}
+		if (this.smooth != null) this.smooth.apply(p);
 		if (OwnMergeStat.ON) this.layers[layer].spriteOk = !quad.materialInfo().sprite().contents().isAnimated();
 		if (OwnQrec.ON) {
 			Layer l = this.layers[layer];

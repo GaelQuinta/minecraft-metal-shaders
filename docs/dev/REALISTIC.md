@@ -8,7 +8,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 1 | the style, the rest of labPBR, SSR on glossy blocks | done, seen and timed in the game |
 | 2 | soft block edges (shading from the block occupancy) | done, seen and timed in the game |
 | 3 | GTAO (quality, ultra, Realistic) | done, seen and timed in the game (no bent normals yet) |
-| 3b | natural terrain: the top corners of exposed natural blocks lowered in the mesher (slopes for steps; render only, collision stays blocky) | open (user's choice 2026-12-07: this rather than full marching cubes) |
+| 3b | natural terrain in the mesher (slopes for steps; render only, collision stays blocky) | done, seen in the game (user's choice 2026-12-07: this rather than full marching cubes) |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 
 ## What phase 1 changed
@@ -70,6 +70,25 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
   and `shadeLit2(..., aoAmb)` darkens sky, bounce, block light and minimum only, with GTAO's multi-bounce fit.
 - Default: strength 1 with Realistic or from the quality preset up. Offline: a compile of the library as ShadeAo builds
   it (prelude + ao.metal) and both pipelines (scratch tool, not in tools/).
+
+## Phase 3b: natural terrain (`mcopt.own.mesh.smooth`, `.amount`, `.passes`; live: a change remeshes everything)
+
+- `OwnSmooth` (own/), called from `OwnMesher`'s block loop and `OwnQuads.put` (section-relative float positions, before
+  encoding; sloped quads land in the any-facing bucket on their own). Per section, the cells -3..18 are classified:
+  natural ground (`isSolidRender` and `#substrate_overworld`, `#sand`, `#base_stone_*`, `#terracotta`, `#snow`, `#ores`,
+  gravel, clay, sandstone...; 26.3's `#dirt` no longer holds grass blocks), open (air, liquids), decoration (no collision,
+  and snow layers) and blocking (everything else). A corner's offset is (n/8 - 1/2) x 2 blocks for n ground cells of its 8,
+  0 if any is blocking or the corner is not on the surface: flat ground stays, a step's edge drops 1/2 and its foot rises
+  1/2 so they meet. Ground quads take the trilinear offset of their cell, decorations the ground's offset under them.
+- Smoothing passes (default 2) move each moved corner halfway to the mean of its moved neighbours of the same sign at the
+  same height. Averaging with flat corners too (first try, run smooth3) brought half steps back; same-sign only (smooth4)
+  keeps the ramps. The field is computed 2 corners past the section from cells 3 past it, so shared corners agree.
+- Seen (runs smooth1-smooth4): grass terraces become rolling slopes, cliff tops rounded, plants and torches follow the
+  ground. Left: steps that run diagonally to the grid keep a zigzag in their shading (the former risers become slopes of
+  another orientation with their own vanilla AO); only a re-triangulation (marching cubes) would remove it.
+- Not measured: the meshing cost (cells and corners per section on the compile threads) and the frame cost (more quads in
+  the any-facing bucket, which the facing cull can't skip). Collision stays blocky (up to 3/4 block).
+- On in `profile=realistic`, off otherwise.
 
 ## Optimising Ultra with the pack (after phase 3)
 
