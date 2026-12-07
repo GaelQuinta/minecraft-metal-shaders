@@ -105,7 +105,8 @@ public final class ShadeMsl {
 				+ resource("shade_dims.metal") + "\n" // M3 sky / dimensions (skydims)
 				+ mcopt.metal.shade.light.DynLightMsl.prelude() // M3 dynamic lights (empty when off)
 				+ resource("shade_dynlight.metal") + "\n"
-				+ resource("shade_ssr.metal") + "\n"; // reflections from last frame's image (puddles, glossy PBR blocks)
+				+ resource("shade_ssr.metal") + "\n" // reflections from last frame's image (puddles, glossy PBR blocks)
+				+ resource("shade_edges.metal") + "\n"; // (realistic) soft block edges, from the dynamic lights' occupancy
 		}
 		return prelude;
 	}

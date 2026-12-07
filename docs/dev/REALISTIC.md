@@ -4,9 +4,9 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 
 | Phase | What | State |
 |---|---|---|
-| 0 | `mcbench-run --resourcepack <zip\|dir>\|none` | done, offline only |
-| 1 | the style, the rest of labPBR, SSR on glossy blocks | done, offline only |
-| 2 | soft block edges (shading from the block occupancy) | open |
+| 0 | `mcbench-run --resourcepack <zip\|dir>\|none`, `mcbench-setup-official` (no Prism) | done, used in the runs below |
+| 1 | the style, the rest of labPBR, SSR on glossy blocks | done, seen and timed in the game |
+| 2 | soft block edges (shading from the block occupancy) | done, seen and timed in the game |
 | 3 | GTAO with bent normals (quality, ultra) | open |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 
@@ -21,11 +21,19 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
   indie, so a `profile=fantasy` game runs without indie's own-renderer settings (unchanged here; worth a look).
 - **labPBR** (`terrain_own.metal`, `ShadeLook.pbr2`, keys `mcopt.shade.pbr.{metals,porosity,sss,ssr}`, live, each `true`,
   `false` or 0..2; all 0 without a pack, see `ShadePbr.extra`):
-  - `metals` (default: Realistic only): green 230-237 as conductors, with labPBR 1.3's n, k and the albedo tinting the
-    reflection. The closed form gives F0 iron 0.53/0.51/0.50, gold 0.94/0.78/0.37, silver 0.96/0.95/0.92 (checked in
+  - `metals` (default **off**, any style): green 230-237 as conductors with labPBR 1.3's n, k. The colour comes from
+    n, k; the texture gives only the detail (the texel's luminance over its sprite's mean). Tried in the game with Optimum
+    Realism R4.2 and left off:
+    - ab2, albedo as a full multiply (the standard's "the albedo tints the reflection"): gold coloured twice (orange),
+      iron at a third of its reflectance. The pack paints each metal's colour into its albedo (gold 231,162,0).
+    - ab3, n, k's colour with the texture's detail only: physically plausible but read wrong: gold pale green under a
+      blue sky, copper near white (linear F0 1.0/0.77/0.34 is a pale yellow in sRGB).
+    - Off = "albedo = F0" for all of 230-255, which the labPBR page says many shaders do; the pack is made for that. The closed form gives F0 iron 0.53/0.51/0.50, gold 0.94/0.78/0.37, silver 0.96/0.95/0.92 (checked in
     Python against the table). 238-255 keep "albedo = F0".
-  - `porosity` (default: Realistic only): blue 0-64 scales the wet darkening (`ShadeWet.por`). A sprite without `_s`
-    now reads B = 64 (`ShadePbr.empty`), so blocks the pack doesn't cover darken exactly as before.
+  - `porosity` (default: Realistic only): blue 1-64 scales the wet darkening (`ShadeWet.por`). Blue 0 counts as "not
+    given" (darkens as before): Optimum Realism R4.2 ships blue 0 on sand, stone and snow, and the standard's reading
+    (0 % porous) would have kept them dry in the rain. Metals (green >= 230) never soak. A sprite without `_s` reads
+    B = 64 (`ShadePbr.empty`).
   - `sss` (default: Realistic only): blue 65-255 wraps the sun's light past the terminator (`soPbrSss`), on blocks that
     are not leaves or plants (those keep shadeLit2's foliage terms).
   - `ssr` (default: Realistic, or the quality preset up with any style): reflections of last frame's image on glossy
@@ -36,17 +44,50 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 - Not done from the plan: the two copies of the labPBR sampling in `terrain_own.metal` were left in place (both got the
   same new condition) rather than merged into one helper.
 
+## Phase 2: soft block edges (`mcopt.shade.edges`, `.width`)
+
+- `shade_edges.metal` (prelude), called in `shade_own_fs` after the labPBR normal, opaque stages only, not on plants,
+  leaves or water: on a face of a full cube, within `width` (default 1/16 block) of an edge whose in-plane neighbour is
+  not a full cube, the shading normal turns toward that neighbour along a circular fillet (45 degrees at the edge, where
+  the neighbouring face's band meets it). Inside edges are left to vanilla's AO. Fades where the band is under ~2 pixels
+  wide and past 32-48 blocks. Silhouettes stay straight (shading only); slabs, stairs and other partial blocks get none.
+- Input: the dynamic lights' block occupancy (`Occupancy`, `isSolidRender`, 128^3 around the camera), now also kept and
+  uploaded when no light needs it but the edges do (`DynLights.uploadOccupancy`), bound at fragment buffer 22 by
+  `mc_dl_bind`. `ShadeLook.occOrigin` (int4 at 1248, SIZE 1264) is the window of the copy on the GPU; w 0 = off. The
+  code compiles under `SHADE_DL_OCC` (set with the module and its occlusion), which unlike `SHADE_DYNLIGHT` stays in the
+  `SHADE_LEAN_NODL` variants. Without the dynamic lights module the edges are off.
+- Default: strength 1 with the Realistic style, 0 with the others.
+
 ## Checks run (M4 Pro, no game)
 
 `validate.sh` ALL OK; `own/check.sh` (every own fragment variant, PBR and puddle-SSR ones included) OK; `lightingcheck`
 OK; `pbrcheck` 6/6; `tools/lang/check.py` 517 texts, 0 problems.
 
+## In the game (M4 Pro 16-core GPU, 3024x1964, ultra, DRS off, AC; Optimum Realism R4.2.2 64x)
+
+Runs in `bench/bench-results/` (git-ignored): pictures by `-Dmcbench.variantShots` inside one run, timings by
+`-Dmcbench.ab` on the perf route, phases alternated, GPU ms per frame, median of 2-3 phases each.
+
+| Run | Compared | GPU ms | Note |
+|---|---|---|---|
+| ab5 | natural / realistic | 30.5 / 28.9 | the style itself: noise |
+| ab5 | realistic with / without glossy-block SSR | 28.2 / 23.4 | 4.8 ms: the first gate let short grass (pack smoothness 0.49) and F0 0.04 at normal incidence through |
+| ab5 | realistic with / without the labPBR maps | 28.7 / 20.7 | the maps' sampling (RGSS on normal and specular) ~3 ms + that SSR |
+| ab6 | realistic with / without glossy-block SSR, gate fixed | 24.6 / 23.8 | 0.75 ms (no plants or leaves; Fresnel x roughness fade > 0.08) |
+| ab6 | realistic with / without soft edges | 24.2 / 24.0 | 0.2 ms |
+
+Looks:
+- ab1/ab2: the frost-like speckle on leaves and wet grass came from the labPBR specular's plain Schlick (also with the
+  Natural style); `mcopt.shade.pbr.roughFresnel` (Lagarde 2011, default with Realistic) removes it.
+- ab2/ab3: hard-coded metals, see `metals` above (left off).
+- ab1: porosity with this pack changes nothing visible (its blue is 0 nearly everywhere: "not given").
+- ab6: the soft edges at 1/16 block read as worn stone (a light catch on the top edges, the vertical edges softened);
+  1/8 reads clearly rounded. 1/16 kept as the default.
+
+The ultra preset at native Retina with this 64x pack runs at ~24 ms (~41 fps) on the route, not the 60 fps the plan
+aimed at; without the labPBR maps 20.7 ms.
+
 ## Not measured yet
 
-Nothing here has been seen or timed in the game: this Mac has no Prism dev instances (`bench/HARNESS.md`), and no labPBR
-pack has been chosen. Before merging, in one run with the pack (`--resourcepack`):
-
-- `-Dmcbench.variantShots` over `mcopt.shade.look` (natural / realistic) and each `mcopt.shade.pbr.*` key;
-- `-Dmcbench.ab` for `mcopt.shade.pbr.ssr` on a glossy-heavy view (target ≤ 0.3 ms at native);
-- a puddle shot in rain (the moved march);
-- balanced, the perf route, ≥ 120 fps.
+- balanced on the perf route (≥ 120 fps expected: nothing new is on there by default except with the Realistic style);
+- a puddle close-up in rain for the moved march (the rain groups of ab1/ab2 show wet ground, not a puddle mirror).

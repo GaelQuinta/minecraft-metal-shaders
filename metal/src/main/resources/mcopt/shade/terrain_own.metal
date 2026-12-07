@@ -172,11 +172,14 @@ static inline float3 soConductorFresnel(float c, float3 n, float3 k) {
 }
 
 // labPBR 1.3's specular blue channel, both parts linear: 0-64 porosity (0..1), 65-255 subsurface scattering (0..1). Returns
-// (porosity, sss); a scattering material counts as fully porous (its darkening as before), and a sprite without a specular
-// map reads 64 (ShadePbr.empty): fully porous, no scattering, so blocks the pack doesn't cover behave as without a pack.
-static inline float2 soPorositySss(float b) {
+// (porosity, sss). Exceptions to the standard, for what packs actually ship: blue 0 counts as "not given" (fully porous: the
+// darkening as without a pack), because many packs leave it at 0 on every block (Optimum Realism R4.2: sand, stone and
+// snow are all 0); the metals (green >= 230) count as impermeable whatever the blue; a scattering material counts as fully
+// porous. A sprite without a specular map reads 64 (ShadePbr.empty): fully porous, no scattering.
+static inline float2 soPorositySss(float b, float g) {
 	float v = b * 255.0;
-	return v < 64.5 ? float2(saturate(v / 64.0), 0.0) : float2(1.0, saturate((v - 65.0) / 190.0));
+	if (g * 255.0 > 229.5) return float2(0.0, v < 64.5 ? 0.0 : saturate((v - 65.0) / 190.0));
+	return v < 0.5 ? float2(1.0, 0.0) : v < 64.5 ? float2(saturate(v / 64.0), 0.0) : float2(1.0, saturate((v - 65.0) / 190.0));
 }
 
 // (realistic, ShadeLook.pbr2.z) Subsurface scattering of the sun or moon on a labPBR material (snow, wax, quartz, skin...): light
@@ -263,7 +266,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		// (realistic) labPBR porosity: impermeable materials (metal, polished stone) don't soak up the rain and darken
-		if (pbr && sl.pbr2.y > 0.0 && wet.omega > 0.0h) wet.por = half(mix(1.0, soPorositySss(materialS.b).x, min(sl.pbr2.y, 1.0)));
+		if (pbr && sl.pbr2.y > 0.0 && wet.omega > 0.0h) wet.por = half(mix(1.0, soPorositySss(materialS.b, materialS.g).x, min(sl.pbr2.y, 1.0)));
 #endif
 		half3 wetAlbedo = debug == 3 ? albedo : shadeWetAlbedo(albedo, wet);
 #else
@@ -275,7 +278,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		if (pbr && sl.pbr2.z > 0.0 && !dims && !thin && !foliage && shadow > 0.0h) {
-			float sss = soPorositySss(materialS.b).y * sl.pbr2.z;
+			float sss = soPorositySss(materialS.b, materialS.g).y * sl.pbr2.z;
 			if (sss > 0.0) radiance += soPbrSss(wetAlbedo, materialN, skyLight, shadow, sss, sf);
 		}
 #endif
@@ -319,8 +322,19 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				float3 N = float3(materialN), V = normalize(p-shadeEye(sf.invViewProj));
 				if (dot(N, -V) < 0.0) N = -N; // double-sided foliage / thin quads
 				float nv = saturate(dot(N,-V));
-				float3 F = F0 + (1.0-F0)*pow(1.0-nv,5.0);
-				if (hard > 0.0) F = mix(F, soConductorFresnel(nv, SO_METAL_N[gid - 230u], SO_METAL_K[gid - 230u]) * float3(albedo), hard);
+				// (realistic, pbr3.x) roughness-aware Schlick (Lagarde 2011): a rough surface never reaches a mirror's 100 % at
+				// grazing angles; plain Schlick turned rough normal-mapped leaves and grass sky-coloured there (a frost-like speckle)
+				float3 F = F0 + (mix(float3(1.0), max(float3(1.0 - rough), F0), saturate(sl.pbr3.x)) - F0)*pow(1.0-nv,5.0);
+				if (hard > 0.0) {
+					// The metal's colour comes from its n, k; the texture gives only its detail (scratches, seams, wear): the
+					// texel's luminance against its sprite's mean (the atlas' coarsest mip, as the wet film's height proxy).
+					// labPBR's wording is "the albedo tints the reflection", but packs paint the metal's own colour into the
+					// albedo (Optimum Realism: gold 231,162,0), so a full multiply coloured gold twice (orange) and darkened
+					// iron to a third (2026-12-07, in-game A/B).
+					float lm = dot(float3(shadeToLinear(half3(atlas.sample(atlasSampler, uv, level(4.0)).rgb))), float3(0.2126, 0.7152, 0.0722));
+					float detail = clamp(dot(float3(albedo), float3(0.2126, 0.7152, 0.0722)) / max(lm, 0.02), 0.0, 2.0);
+					F = mix(F, soConductorFresnel(nv, SO_METAL_N[gid - 230u], SO_METAL_K[gid - 230u]) * detail, hard);
+				}
 				float3 R = reflect(V,N);
 				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
 				    sf.ambientSky.rgb, saturate(rough*1.6));
@@ -341,7 +355,12 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				// (realistic, pbr2.w, mcopt.shade.pbr.ssr) the scene itself in the reflection: last frame's image along R
 				// (shade_ssr.metal), where the Fresnel weight makes it visible; a miss keeps the sky, clouds and fill above.
 				// Not in the translucent stage (glass keeps shadeGlossy; that pipeline is at the compiler's limit).
-				if (sl.pbr2.w > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && rough < 0.35 && max3(F.r, F.g, F.b) * float(materialAo) > 0.03) {
+				// Gate: what the reflection would add (Fresnel x the roughness fade x AO) must be worth a march: dielectrics
+				// (F0 ~0.04) only toward grazing angles, metals almost always. Not on plants and leaves: crossed blades show no
+				// mirror image, and packs make them glossy (Optimum Realism: short grass smoothness 0.49), which cost 4.8 ms at
+				// native on an M4 Pro (route ab5, 2026-12-07) before this gate.
+				if (sl.pbr2.w > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && rough < 0.35 && !thin && !foliage
+				    && max3(F.r, F.g, F.b) * (1.0 - smoothstep(0.15, 0.35, rough)) * float(materialAo) > 0.08) {
 					float4 hit = shadeSsrGlossy(p, N, R, rough, fragXY, 48.0, sg.exposure.z, sf, sl, sr.prevScene, sr.prevDepth);
 					env = mix(env, hit.rgb, hit.a * min(sl.pbr2.w, 1.0));
 				}
@@ -488,6 +507,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_DYNLIGHT
 	, constant ShadeDynLights &dl [[buffer(24)]], texture3d<half> dlVis [[texture(23)]], texture3d<half> dlIrr [[texture(24)]]
 	, texture3d<half> dlDir [[texture(25)]]
+#endif
+#if defined(SHADE_DL_OCC) && !defined(SHADE_OWN_TRANSLUCENT)
+	, device const uint *dlOcc [[buffer(22)]] // (realistic) the block occupancy, for the soft edges (shade_edges.metal)
 #endif
 #ifdef SHADE_WATER
 	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], constant ShadeWaterParams &wp [[buffer(23)]]
@@ -740,6 +762,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			materialS = g.UseRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 	}
+#endif
+#if defined(SHADE_DL_OCC) && !defined(SHADE_OWN_TRANSLUCENT)
+	// (realistic, mcopt.shade.edges) soft block edges: the shading normal turns round the outside edges of full blocks
+	if (sl.occOrigin.w != 0 && !thin && !foliage && !water
+#ifdef SHADE_WATER
+	    && !waterFull
+#endif
+	    ) materialN = shadeEdgeNormal(p, n, materialN, dpx, dpy, dlOcc, sf, sl);
 #endif
 #endif
 	float3 radiance;

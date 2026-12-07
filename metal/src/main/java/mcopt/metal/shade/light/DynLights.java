@@ -99,6 +99,8 @@ public final class DynLights {
 	/** The occupancy's CPU bits and the generation last copied to the GPU. */
 	private static long occAddress;
 	private static int occUploaded = Integer.MIN_VALUE;
+	/** (realistic, soft edges) The window's min block corner of the copy last uploaded (what the GPU's bits belong to); w 1 = set. */
+	private static final int[] occUploadedOrigin = new int[4];
 	private static final ByteBuffer[] ring = new ByteBuffer[RING];
 	private static int slot;
 	private static Occupancy occupancy;
@@ -197,6 +199,15 @@ public final class DynLights {
 		}
 	}
 
+	/** The occupancy's bits into the next GPU slot when they changed since the last copy (and the window it belongs to). */
+	private static void uploadOccupancy() {
+		if (occupancy.generation == occUploaded) return;
+		DynLightNative.occupancy(state, occAddress);
+		occUploaded = occupancy.generation;
+		occupancy.origin(occUploadedOrigin);
+		OccWindow.set(occUploadedOrigin[0], occUploadedOrigin[1], occUploadedOrigin[2], !fallback && occUploadedOrigin[3] != 0);
+	}
+
 	// ---- the CPU side of a frame ----------------------------------------------------------------------------------------
 
 	/**
@@ -263,8 +274,15 @@ public final class DynLights {
 				s.wantVolume = want;
 			}
 			// (2.0.1 opt) only update block occupancy when at least one light actually needs a visibility volume!
+			// (realistic) or when the soft block edges read it (shade_edges.metal): then every change goes up this frame
+			boolean edges = mcopt.metal.shade.Realistic.edges() > 0f;
+			if (edges && volumes == 0) {
+				occupancy.update(level, camX, camY, camZ, DynLightConfig.OCC_BUDGET_US * 1000L);
+				uploadOccupancy();
+			}
 			if (volumes > 0) {
 				occupancy.update(level, camX, camY, camZ, DynLightConfig.OCC_BUDGET_US * 1000L);
+				if (edges) uploadOccupancy();
 				int gen = occupancy.generation;
 				for (int i = 0; i < count; i++) {
 					Src s = ACTIVE.get(i);
@@ -358,10 +376,7 @@ public final class DynLights {
 			b.position(0);
 		}
 		if (dirty > 0) {
-			if (occupancy.generation != occUploaded) {
-				DynLightNative.occupancy(state, occAddress);
-				occUploaded = occupancy.generation;
-			}
+			uploadOccupancy();
 			DynLightNative.vis(enc, state, visParams, VIS_PARAMS, dirty);
 		}
 		if (count > 0 && !fastOmni) {

@@ -57,6 +57,19 @@ public final class Realistic {
 	}
 
 	/**
+	 * The soft block edges' strength (mcopt.shade.edges, live, 0..2; default 1 with this style, 0 with the others):
+	 * shade_edges.metal, through ShadeLook.pbr3.y. Needs the dynamic lights' block occupancy (mcopt.shade.dynLights).
+	 */
+	public static float edges() {
+		return Live.f("mcopt.shade.edges", style() ? 1f : 0f, 0f, 2f);
+	}
+
+	/** The soft edges' band width in blocks (mcopt.shade.edges.width, live; 1/16 = one texel of a 16x pack). */
+	public static float edgeWidth() {
+		return Live.f("mcopt.shade.edges.width", 0.0625f, 0.01f, 0.25f);
+	}
+
+	/**
 	 * Whether an effect of the photographic set is on by default: always with this style, otherwise from the quality preset up
 	 * (Balanced and Performance keep their frame budget). The effect's own key still wins either way.
 	 */

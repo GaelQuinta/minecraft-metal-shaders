@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1232 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1264 B)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -117,6 +117,13 @@ struct ShadeLook {
 	// conductors (labPBR 1.3's n, k; 0 = every G >= 230 takes the albedo as F0), y the porosity's share of the wet darkening (B
 	// 0-64), z the subsurface scattering (B 65-255), w the scene reflections on glossy blocks (shade_ssr.metal). 0 without a pack.
 	float4 pbr2;           // 1216
+	// (realistic) x the labPBR specular's roughness-aware Fresnel (0 = plain Schlick, which turns rough normal-mapped leaves and
+	// grass sky-coloured at grazing angles), y the soft block edges' strength (shade_edges.metal; 0 = off), z their band width in
+	// blocks, w reserved
+	float4 pbr3;           // 1232
+	// (realistic, soft edges) the dynamic lights' block occupancy window that buffer(22) holds: xyz its min block corner
+	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off
+	int4 occOrigin;        // 1248
 };
 
 // ShadeLook.tier.y feature bits

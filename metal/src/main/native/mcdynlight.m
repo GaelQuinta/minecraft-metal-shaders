@@ -207,6 +207,10 @@ void mc_dl_bind(Enc *enc) {
 	[r setFragmentTexture:s->vis atIndex:23];
 	[r setFragmentTexture:s->irr atIndex:24];
 	[r setFragmentTexture:s->dir atIndex:25];
+	// (realistic, soft edges: SHADE_DL_OCC) the block occupancy copy the CPU wrote last, at fragment buffer 22; the fallback
+	// state has none: its zeroed light buffer stands in (ShadeLook.occOrigin.w is 0 then, so the shader never reads it)
+	id<MTLBuffer> occ = s->occupancy[s->occSlot] ? s->occupancy[s->occSlot] : b;
+	[r setFragmentBuffer:occ offset:0 atIndex:22];
 }
 
 // (FT2.11) 1 when the flood fill's pipeline exists (DlVisParams.info.y = 1 is honoured), else 0.

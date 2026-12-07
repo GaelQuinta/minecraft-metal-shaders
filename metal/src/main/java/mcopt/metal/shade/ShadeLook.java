@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (pbr2 at 1216 = 1232 bytes). */
-	public static final int SIZE = 1232;
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (occOrigin at 1248 = 1264 bytes). */
+	public static final int SIZE = 1264;
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -60,7 +60,10 @@ public final class ShadeLook {
 		// that mist), w the bloom chain's chromatic dispersion (the hue shift per octave, and the outer mip's split)
 		FANTASY_MAGIC = 1200,
 		// (realistic) x the hard-coded metals, y porosity, z subsurface scattering, w glossy-block SSR (shade_look.metal pbr2)
-		PBR2 = 1216;
+		PBR2 = 1216,
+		// (realistic) x the roughness-aware Fresnel of the labPBR specular, y the soft edges' strength, z their width (blocks), w
+		// reserved (shade_look.metal pbr3); OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
+		PBR3 = 1232, OCC_ORIGIN = 1248;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -97,6 +100,8 @@ public final class ShadeLook {
 	private static final float[][] SKY_ROSE = {{-6, 0f}, {-3, 0.32f}, {0, 0.64f}, {4, 0.70f}, {9, 0.56f}, {16, 0.28f}, {26, 0.07f}, {34, 0f}};
 	/** This frame's rose weight (0 by day and in rain). */
 	public float skyRose;
+	/** (realistic, soft edges) scratch for OccWindow.get (pack). */
+	private final int[] occWindow = new int[4];
 	/** Rose strength per look (epic, storybook, natural, fantasy, realistic: a storybook evening keeps the rose). */
 	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f, 0.5f};
 	/** (2026-11) The evening rose's default share (mcopt.shade.skyRoseAmount; 1 = M3 to candidate 4). */
@@ -637,9 +642,22 @@ public final class ShadeLook {
 			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
 		// (realistic) the rest of the labPBR material model (terrain_own.metal): x the hard-coded metals' conductor Fresnel, y the
 		// porosity's share of the wet darkening, z the subsurface scattering, w the scene reflections on glossy blocks. All 0
-		// without a labPBR pack; x-z default on with the Realistic style only, w from the quality preset up (ShadePbr.extra).
-		put4(b, PBR2, ShadePbr.extra("metals", Realistic.style()), ShadePbr.extra("porosity", Realistic.style()),
+		// without a labPBR pack; y-z default on with the Realistic style only, w from the quality preset up (ShadePbr.extra); x
+		// off by default: packs paint the metal's colour into the albedo, and n, k's paler colours read wrong next to it (gold
+		// pale green under a blue sky, copper near white: in-game A/B ab3, 2026-12-07; the labPBR page notes that many packs'
+		// shaders treat 230-255 as 255, "albedo = F0", which is what x = 0 keeps)
+		put4(b, PBR2, ShadePbr.extra("metals", false), ShadePbr.extra("porosity", Realistic.style()),
 			ShadePbr.extra("sss", Realistic.style()), ShadePbr.extra("ssr", Realistic.byDefault()));
+		// (realistic) x: the labPBR specular's Fresnel damped by roughness at grazing angles (Lagarde 2011), as the puddles' film
+		// already is. Without it a rough, normal-mapped surface (leaves, grass: roughness ~0.85) turns sky-coloured wherever its
+		// normals graze the view: a frost-like speckle (Optimum Realism, 2026-12-07). Default on with the Realistic style only.
+		put4(b, PBR3, ShadePbr.extra("roughFresnel", Realistic.style()), 0f, 0f, 0f);
+		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
+		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
+		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
+		b.putFloat(PBR3 + 4, edges).putFloat(PBR3 + 8, Realistic.edgeWidth());
+		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
+			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
