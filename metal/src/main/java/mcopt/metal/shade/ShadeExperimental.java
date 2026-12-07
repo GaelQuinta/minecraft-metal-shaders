@@ -13,6 +13,13 @@ public final class ShadeExperimental {
 		&& Boolean.getBoolean(KEY);
 	/** Path-traced global illumination (docs/dev/PTGI.md), the only experimental feature so far. */
 	public static final boolean PTGI = ON;
+	public static final String DEV_KEY = "mcopt.shade.ptgi.dev";
+	/**
+	 * -Dmcopt.shade.ptgi.dev=true, on top of PTGI: path tracing's developer aids, the "(test)" key bindings (GiTestKey,
+	 * GiCapture.Key), the GI scene capture (GiCapture, mcgicapture.m) and the unattended screenshot (TestScreenshot, through
+	 * PathGiScreenshotMixin). Off by default; off, none of them is registered, applied or reachable.
+	 */
+	public static final boolean PTGI_DEV = PTGI && Boolean.getBoolean(DEV_KEY);
 
 	private ShadeExperimental() {
 	}

@@ -41,7 +41,7 @@ public final class ShadePathGi {
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);
 			running = true;
-			GiCapture.frame(level, frame);
+			if (ShadeExperimental.PTGI_DEV) GiCapture.frame(level, frame); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
 		} catch (Throwable e) {
 			fail(e);
 		}
@@ -81,7 +81,7 @@ public final class ShadePathGi {
 		if (world == null) return;
 		world = null;
 		running = false;
-		GiCapture.close();
+		if (ShadeExperimental.PTGI_DEV) GiCapture.close();
 		ShadePixelGi.close();
 		ShadeFarGi.close();
 		ShadeChunkGi.close();

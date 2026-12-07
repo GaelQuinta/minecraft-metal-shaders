@@ -63,7 +63,7 @@ What `run.sh` runs, in order. A row with a selector runs on the compiled `check`
 
 `<shaders>` is `metal/src/main/resources/mcopt/shade`. The sections below describe each check in detail, and the main run's parts that have selectors of their own (`GI_PLACED_COLORS_ONLY`, `GI_CONDUCTOR_ONLY`, `GI_AREA_VERTICES_ONLY` and others).
 
-Some test aids live in the mod itself: the GI scene capture (`GiCapture.java`, `mcgicapture.m`), the flicker meter (`mcgiflicker.h`, `ptgi_flicker.metal`), the unattended screenshot (`TestScreenshot.java`) and the test switches (`GI_TRY_*` bits in `mcgi.h`, `GiTestKey`). All are off by default and exist only with the experimental switch on (`mcopt.shade.experimental`); their key bindings are unbound until assigned. [`docs/dev/PTGI_ISOLATION.md`](../../../docs/dev/PTGI_ISOLATION.md) describes each one under "Test switches" and lists what to delete to ship without them under "Removing the feature".
+Some test aids live in the mod itself: the GI scene capture (`GiCapture.java`, `mcgicapture.m`), the flicker meter (`mcgiflicker.h`, `ptgi_flicker.metal`), the unattended screenshot (`TestScreenshot.java`) and the test switches (`GI_TRY_*` bits in `mcgi.h`, `GiTestKey`). All are off by default and exist only with the experimental switch on (`mcopt.shade.experimental`). The capture, the screenshot and the key bindings also need the developer switch, `-Dmcopt.shade.ptgi.dev=true`; the bindings are unbound until assigned. [`docs/dev/PTGI_ISOLATION.md`](../../../docs/dev/PTGI_ISOLATION.md) describes each one under "Test switches" and lists what to delete to ship without them under "Removing the feature".
 
 ## Details
 
@@ -160,7 +160,7 @@ The synthetic scenes above do not look like a real world. A GI test capture reco
 
 ### Capturing in the game
 
-Turn on Shader settings → Experimental → Experimental features and path-traced lighting. Then either:
+Start the game with `-Dmcopt.shade.ptgi.dev=true` (without it the capture does not exist), and turn on Shader settings → Experimental → Experimental features and path-traced lighting. Then either:
 
 - press **Capture GI scene (test)** (unbound by default: assign it under Controls → Gameplay) where something looks wrong; or
 - start the game with `-Dmcopt.gi.capture.after=<seconds>`: the capture starts that many seconds after GI first traces a newly loaded world, once per world.

@@ -10,7 +10,8 @@ import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 /**
  * Path-traced GI's mixins (its key binding, world-change callbacks, offscreen entity models and sprite pixels) are applied
  * only with the experimental switch on (ShadeExperimental.PTGI, read at startup). Off, the default: none of them touches
- * a class.
+ * a class. The unattended test screenshot (PathGiScreenshotMixin) also needs -Dmcopt.shade.ptgi.dev=true
+ * (ShadeExperimental.PTGI_DEV).
  */
 public final class PtgiMixinPlugin implements IMixinConfigPlugin {
 	static {
@@ -28,6 +29,7 @@ public final class PtgiMixinPlugin implements IMixinConfigPlugin {
 
 	@Override
 	public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
+		if (mixinClassName.endsWith(".PathGiScreenshotMixin")) return mcopt.metal.shade.ShadeExperimental.PTGI_DEV;
 		return mcopt.metal.shade.ShadeExperimental.PTGI;
 	}
 

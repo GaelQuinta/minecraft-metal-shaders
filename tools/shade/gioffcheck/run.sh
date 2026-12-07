@@ -8,6 +8,8 @@
 # 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
 #    compiler is given the same text as before path tracing existed.
 # 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
+# 4. The developer aids (the "(test)" key bindings, the GI scene capture and its natives, the unattended screenshot) are
+#    reached only through ShadeExperimental.PTGI_DEV (-Dmcopt.shade.ptgi.dev=true, itself only with PTGI on).
 # Needs: git, unifdef (Xcode command line tools).
 set -eu
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -72,6 +74,27 @@ squeeze() { sed -n '/rooted plants: weight by height/,/^[[:space:]]*return d;/p'
 own=$(git show "$BASE:metal/src/main/resources/mcopt/own/terrain.metal" | squeeze | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
 gi=$(squeeze < "$SHADE/ptgi_plant_sway.metal")
 if [ -n "$own" ] && [ "$own" = "$gi" ]; then ok "traced plant sway = the terrain shader's"; else fail "ptgi_plant_sway.metal no longer matches own/terrain.metal's sway"; fi
+
+# 4. the developer aids behind -Dmcopt.shade.ptgi.dev=true
+JAVA=metal/src/main/java/mcopt/metal
+if grep -qF 'DEV_KEY = "mcopt.shade.ptgi.dev"' "$JAVA/shade/ShadeExperimental.java" \
+	&& grep -qE 'PTGI_DEV = PTGI && Boolean\.getBoolean\(DEV_KEY\);' "$JAVA/shade/ShadeExperimental.java"; then
+	ok "PTGI_DEV is -Dmcopt.shade.ptgi.dev=true on top of PTGI"
+else fail "ShadeExperimental.PTGI_DEV is not mcopt.shade.ptgi.dev on top of PTGI"; fi
+if grep -qE '"\.PathGiScreenshotMixin"\)\) return mcopt\.metal\.shade\.ShadeExperimental\.PTGI_DEV;' "$JAVA/mixin/ptgi/PtgiMixinPlugin.java"; then
+	ok "PathGiScreenshotMixin (TestScreenshot) is applied only with PTGI_DEV"
+else fail "PtgiMixinPlugin applies PathGiScreenshotMixin without PTGI_DEV"; fi
+# every call into an aid from outside its own files tests PTGI_DEV on the same line (the screenshot's mixin: gated above)
+calls=$(grep -rnE 'GiCapture\.|GiTestKey\.all\(|new GiTestKey\(|TestScreenshot\.' "$JAVA" \
+	| grep -vE '/(GiCapture|GiTestKey|TestScreenshot|PathGiScreenshotMixin)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' \
+	| grep -v 'ShadeExperimental\.PTGI_DEV' || true)
+if [ -z "$calls" ]; then ok "every call into GiCapture, GiTestKey and TestScreenshot tests PTGI_DEV"; else fail "aid reached without PTGI_DEV: $calls"; fi
+# the "(test)" bindings are made only there, and the capture's natives are bound only by GiCapture (nothing native starts one)
+tests=$(grep -rnF '(test)"' "$JAVA" | grep -vE '/(GiTestKey|GiCapture)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' || true)
+natives=$(grep -rlE 'mc_gicap_(begin|poll|stop)' metal/src/main/java | grep -v '/GiCapture\.java$' || true)
+starts=$(grep -rnE 'mc_gicap_(begin|poll|stop)\(' metal/src/main/native | grep -vE '^[^:]*:[0-9]+:(int|void) mc_gicap_' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' || true)
+if [ -z "$tests$natives$starts" ]; then ok "the (test) bindings and the capture's natives live in GiTestKey and GiCapture only"
+else fail "a (test) binding or capture entry elsewhere: $tests $natives $starts"; fi
 
 if [ -n "$REFERENCE" ]; then
 	echo "reference $(git rev-parse --short "$REFERENCE")"
