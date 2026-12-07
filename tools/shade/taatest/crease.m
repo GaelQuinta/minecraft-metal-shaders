@@ -11,7 +11,9 @@ typedef struct {
 	simd_float4 row, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj;
 	simd_float4 leaf[3];
+	simd_float4 still; // TaaParams.still: (0, 1 / blend.x - 1, blend.x, 0) is the still cycle off, as the game packs it then
 } Params;
+_Static_assert(sizeof(Params) == 368, "TaaParams shader ABI");
 typedef struct { simd_float4 size, geometry, lower, upper; uint32_t mode; } Scene;
 
 static void require(id value, NSError *error) {
@@ -71,6 +73,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	p.jitter = simd_make_float4(.32578125f, -.44685185f, 1, 1);
 	p.blend = simd_make_float4(.12, 1.5, 80, -1);
 	p.misc = simd_make_float4(1, 3, 0, 0);
+	p.still = simd_make_float4(0, 1 / p.blend.x - 1, p.blend.x, 0);
 
 	id<MTLCommandBuffer> setup = [queue commandBuffer];
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
