@@ -1,0 +1,183 @@
+// Copyright 2026 mcopt-shade contributors. Apache-2.0.
+package mcopt.metal.shade;
+
+import com.mojang.serialization.Codec;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.OptionInstance;
+import net.minecraft.client.Options;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.OptionsList;
+import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.network.chat.Component;
+
+/**
+ * The Path-traced lighting page and its Advanced sub-page, laid out as the settings screen lays out every page (headers,
+ * options two to a row, an odd one on the left, full-width rows for the main switch and for buttons to a page), with three
+ * rows of its own on top: the preset, Hold frame rate and Back to preset. Each option a preset sets says in its tooltip what
+ * the current preset gives it, and whether it was changed by hand. ShadeSettingsScreen.addOptions calls addTo for every page
+ * while path tracing exists; it takes only these two.
+ */
+final class ShadeGiPage {
+	/** Rows of the main page that are not plain options (ShadeGiOptions.TOP, MAIN_END). */
+	enum Row {
+		PRESET, BACK_TO_PRESET, ADVANCED
+	}
+
+	/** The English section headers of the page laid out last, lower case, by entry index (a test aid scrolls to them). */
+	static final Map<String, Integer> SECTIONS = new LinkedHashMap<>();
+
+	private ShadeGiPage() {
+	}
+
+	private static String t(String es, String en) {
+		return ShadeLang.t(es, en);
+	}
+
+	/** Lays out page if it is one of path tracing's (true), else leaves it to the screen (false). */
+	static boolean addTo(ShadeSettingsScreen screen, ShadeOptions.Page page, OptionsList list) {
+		if (page != ShadeGiOptions.PAGE && page != ShadeGiOptions.ADVANCED) return false;
+		SECTIONS.clear();
+		Options options = Minecraft.getInstance().options;
+		List<Object> row = new ArrayList<>(); // OptionInstance or AbstractWidget, two to a row
+		for (Object item : page == ShadeGiOptions.PAGE ? ShadeGiOptions.main() : page.items()) {
+			if (item instanceof String[] h) {
+				flush(list, row, options);
+				SECTIONS.put(h[1].toLowerCase(java.util.Locale.ROOT), list.children().size());
+				list.addHeader(Component.literal(t(h[0], h[1])).withStyle(ChatFormatting.UNDERLINE, ChatFormatting.BOLD));
+			} else if (item == ShadeGiOptions.PATH_TRACING) {
+				flush(list, row, options);
+				list.addBig(instance(ShadeGiOptions.PATH_TRACING));
+			} else if (item == Row.PRESET) {
+				flush(list, row, options);
+				list.addBig(new PresetRow(screen));
+			} else if (item == Row.ADVANCED) {
+				flush(list, row, options);
+				ShadeOptions.Page advanced = ShadeGiOptions.ADVANCED;
+				list.addBig(Button.builder(Component.literal(advanced.title() + "..."),
+						b -> Minecraft.getInstance().gui.setScreen(new ShadeSettingsScreen(screen, advanced)))
+					.tooltip(Tooltip.create(Component.literal(t(advanced.tipEs(), advanced.tipEn())))).build());
+			} else if (item == Row.BACK_TO_PRESET) {
+				row.add(new BackToPreset(screen));
+			} else if (item instanceof ShadeOption o) {
+				row.add(instance(o));
+			}
+			if (row.size() == 2) flush(list, row, options);
+		}
+		flush(list, row, options);
+		return true;
+	}
+
+	private static void flush(OptionsList list, List<Object> row, Options options) {
+		if (row.isEmpty()) return;
+		if (row.stream().allMatch(o -> o instanceof OptionInstance)) {
+			list.addSmall(row.toArray(OptionInstance[]::new));
+		} else {
+			List<AbstractWidget> widgets = new ArrayList<>();
+			for (Object o : row) widgets.add(o instanceof OptionInstance<?> i ? i.createButton(options) : (AbstractWidget) o);
+			list.addSmall(widgets);
+		}
+		row.clear();
+	}
+
+	/** The knob a quality level sets with this option's property, or -1. */
+	private static int knob(ShadeOption o) {
+		for (int k = 0; k < GiBudget.KNOBS.length; k++) if (GiBudget.KNOBS[k].equals(o.key)) return k;
+		return -1;
+	}
+
+	/** The author's preset name of a level (ShadeOptions.PRESET: Performance .. Ultra). */
+	private static String levelName(int level) {
+		return ShadeOptions.PRESET.valueText(level - GiBudget.PERFORMANCE);
+	}
+
+	/**
+	 * ShadeSettingsScreen.instance's widget, with a last tooltip line read for the value shown: what the current preset gives
+	 * a setting it sets, and whether it was changed by hand or lowered by Hold frame rate; for a switch no preset sets, that.
+	 */
+	static OptionInstance<Integer> instance(ShadeOption o) {
+		if (o == ShadeGiOptions.PATH_TRACING || o == ShadeGiOptions.BUDGET) return ShadeSettingsScreen.instance(o);
+		int knob = knob(o);
+		if (knob < 0 && o.kind == ShadeOption.Kind.SLIDER) return ShadeSettingsScreen.instance(o);
+		String cap = o.caption().replace("%", "");
+		String tip = o.tooltip();
+		OptionInstance.TooltipSupplier<Integer> tooltip = v -> Tooltip.create(Component.literal((tip == null ? "" : tip + "\n") + presetLine(o, knob, v)));
+		if (o.kind == ShadeOption.Kind.SLIDER) {
+			return new OptionInstance<>(cap, tooltip, (c, v) -> Options.genericValueLabel(c, Component.literal(o.valueText(v))),
+				new OptionInstance.IntRange(o.min, o.max), o.pos(), o::set);
+		}
+		List<Integer> values = new ArrayList<>();
+		for (int i = o.min; i <= o.max; i++) values.add(i);
+		return new OptionInstance<>(cap, tooltip, (c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(values, Codec.INT), o.pos(), o::set);
+	}
+
+	private static String presetLine(ShadeOption o, int knob, int v) {
+		if (knob < 0) return t("Los presets no lo cambian.", "The presets leave it alone.");
+		int level = ShadeGiQuality.level();
+		if (level == GiBudget.OFF) return t("Lo elige el preset (ahora Ninguno).", "The preset sets it (now None).");
+		int given = o.defaultPos(); // (the level's value)
+		String line = String.format(java.util.Locale.ROOT, t("Preset %s: ", "%s preset: "), levelName(level)) + o.valueText(given) + ".";
+		if (v != given) line += ShadeGiQuality.written(knob) ? t(" Bajado por Mantener FPS.", " Lowered by Hold frame rate.")
+			: t(" Cambiado a mano.", " Changed by hand.");
+		return line;
+	}
+
+	/** The preset row's text, read when drawn: a setting changed further down shows Custom at once. */
+	static Component presetLabel() {
+		int level = ShadeGiQuality.level();
+		String name;
+		if (level == GiBudget.OFF) name = ShadeGiOptions.LEVEL.valueText(5); // None
+		else if (ShadeGiQuality.custom()) name = t("Personalizado", "Custom") + " (" + levelName(level) + ")";
+		else if (ShadeGiOptions.LEVEL.pos() == 0) name = ShadeGiOptions.LEVEL.valueText(0) + " (" + levelName(level) + ")";
+		else name = levelName(level);
+		// (the game's own "caption: value" pattern, as the other rows: a full-width colon in Chinese)
+		return Options.genericValueLabel(Component.literal(ShadeGiOptions.LEVEL.caption()), Component.literal(name));
+	}
+
+	/** Cycles Same as shaders, Performance .. Ultra, None; settings changed by hand stay (Back to preset undoes them). */
+	private static final class PresetRow extends Button.Plain {
+		PresetRow(ShadeSettingsScreen screen) {
+			super(0, 0, BIG_WIDTH, DEFAULT_HEIGHT, presetLabel(), b -> {
+				if (!ShadeGiQuality.on()) { // (levels switched off by mcopt.shade.ptgi.test.presets=false: a click turns them on)
+					System.clearProperty(ShadeGiQuality.KEY);
+					ShadeSettings.changed(ShadeGiQuality.KEY, null);
+				} else {
+					ShadeOption l = ShadeGiOptions.LEVEL;
+					l.set(l.pos() == l.max ? l.min : l.pos() + 1);
+				}
+				ShadeGiQuality.refresh();
+				screen.reopen(); // the rows below show the values they were built with
+			}, DEFAULT_NARRATION);
+			setTooltip(Tooltip.create(Component.literal(ShadeGiOptions.LEVEL.tooltip())));
+		}
+
+		@Override
+		public Component getMessage() {
+			return presetLabel();
+		}
+	}
+
+	/** Every setting changed by hand back to the preset's value; greyed out while nothing differs. */
+	private static final class BackToPreset extends Button.Plain {
+		BackToPreset(ShadeSettingsScreen screen) {
+			super(0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT, Component.literal(t("Volver al preset", "Back to preset")), b -> {
+				ShadeGiQuality.backToPreset();
+				screen.reopen();
+			}, DEFAULT_NARRATION);
+			setTooltip(Tooltip.create(Component.literal(t("Los ajustes que cambiaste a mano y que elige el preset vuelven al valor del preset.",
+				"Settings the preset sets that you changed by hand go back to the preset's value."))));
+		}
+
+		/** Read when drawn (the sprite and the click follow the field): greyed out at once when nothing differs any more. */
+		@Override
+		public Component getMessage() {
+			this.active = ShadeGiQuality.custom();
+			return super.getMessage();
+		}
+	}
+}

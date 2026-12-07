@@ -104,7 +104,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 			return;
 		}
 		// a page: pairs of options under their headers (an odd one out takes the left half)
-		if (ShadeExperimental.PTGI && this.page == ShadeGiOptions.PAGE) ShadeGiPreset.addTo(this, this.list); // its quality preset first
+		if (ShadeExperimental.PTGI && ShadeGiPage.addTo(this, this.page, this.list)) return; // path tracing's pages: its preset rows first
 		List<OptionInstance<?>> row = new ArrayList<>();
 		for (Object item : this.page.items()) {
 			if (item instanceof String[] h) {

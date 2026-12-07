@@ -59,6 +59,12 @@ public final class EntityCasters {
 	private static boolean paused;
 	private static boolean installed;
 
+	/** The alpha cutoff a caster pipeline draws with (0.5 for translucent ones), or -1 for a pipeline that casts nothing. */
+	public static float castCutoff(String pipeline) {
+		Float cutoff = CASTERS.get(pipeline);
+		return cutoff != null ? cutoff : -1f;
+	}
+
 	/** Only opaque/cutout surfaces have a binary visibility interpretation for GI transport. */
 	public static float tracedCutoff(String pipeline) {
 		Float cutoff=CASTERS.get(pipeline);

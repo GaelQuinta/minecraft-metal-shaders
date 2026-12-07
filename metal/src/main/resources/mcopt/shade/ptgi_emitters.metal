@@ -22,6 +22,11 @@ static uint giVisibleFaces(GiLight l, float3 p) {
 // Reserve a quarter of the ordinary source distribution for a nearby exposed
 // finite emitter. Direct samples and BSDF hits evaluate the same mixture.
 constant float GI_NEAR_AREA_FRACTION = .25;
+// Proposals resampled at the receiver for one visibility ray under the many-light switch (GI_MANY_LIGHTS), the floor
+// added to each lit proposal's weight as a share of their mean weight, and the weight: unshadowed luminance.
+constant uint GI_MANY_CANDIDATES = 8;
+constant float GI_MANY_FLOOR = .25;
+static float giManyWeight(float3 value) { return max(dot(value, float3(.2126, .7152, .0722)), 0.); }
 static uint giNearbyArea(float3 origin, float3 normal, thread const GiLightSampler &sampler) {
 	if (!sampler.nearAreas) return 0;
 	uint side = (sampler.counts.z << (sampler.counts.w & 255u)) / 4u;
@@ -110,6 +115,10 @@ static float3 giAuthoredPower(device const GiCell &cell, float3 local, float3 no
 	uint index = texel.x + size.x*texel.y;
 	uint mask = sampler.texels[m.texture.w-1 + index/4];
 	float intensity = float((mask >> (8*(index%4))) & 255u)/255.0;
+	// A built-in emission mask (mcopt.shade.ptgi.test.materials, code 3): the mask places the block's own light (its
+	// uniform emission, in the mod's colour) on its glowing texels; sky.w is one over the glowing faces' mean mask, so
+	// each glowing face emits on average what the uniform block's face did.
+	if (GI_MATERIALS && cell.emission.w == 3) return intensity * cell.sky.w * cell.emission.rgb;
 	return intensity * cell.sky.w * giTexturedMaterial(cell, normal, local, sampler.details, sampler.texels);
 }
 static float3 giEmitterPower(GiLight light, float3 position, float3 normal, GiGrid cells, thread const GiLightSampler &sampler) {
@@ -392,12 +401,13 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
                                        GiSamplePixel sample, float cameraAreaPdf, bool unpaired = false,
                                        bool alternateStratum = false, uint excludedPoint = ~0u,
                                        GiPointRegion localGroup = {}, float2 sourceChoice = -1, uint excludedSecond = ~0u, uint localArea = 0,
-                                       uint3 held = uint3(0), uint nominated = ~0u) {
+                                       uint3 held = uint3(0), uint nominated = ~0u, float2 rotation = 0) {
 	uint count=sampler.counts.x;
 	if (!count || (localGroup.upperCount >> 24) == count) return {};
 	device const GiLight *lights=sampler.lights;
 	float2 choice = sample.active ? giLightPair(sample, 1u, count > 1 && excludedPoint == ~0u && !localGroup.upperCount) : sourceChoice;
 	if (alternateStratum && choice.x >= 0) choice = fract(choice + .5);
+	if (GI_MANY_LIGHTS && choice.x >= 0) choice = fract(choice + rotation);
 	float u = choice.x >= 0 ? choice.x : giRandom(rng);
 	uint lo=0;
 	GiLight l;
@@ -501,7 +511,8 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 	}
 	float3 emitted = surface ? giEmitterPower(l,pos,normal,cells,sampler) : l.power.rgb;
 	float scale = surface ? GI_SURFACE_POWER*cosine*weight/max(pdf,1e-20) : cosine/(max(d2,.25)*max(selection,1e-12));
-	if (GI_HAS_LIGHT_PATHS && !surface && l.position.w==0 && cameraAreaPdf>0) {
+	// Under surface light paths no light subpath starts at a point light, so its next-event sample keeps the whole weight.
+	if (GI_HAS_LIGHT_PATHS && !GI_SURFACE_PATHS && !surface && l.position.w==0 && cameraAreaPdf>0) {
 		float lightAreaPdf=l.areaDistribution.y*cosine/(4*GI_PI*d2);
 		scale*=giMis(selection*cameraAreaPdf,lightAreaPdf);
 	}
@@ -686,7 +697,10 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			point = giGroupLight(uint3(sampler.lights[0].position.xyz), uint3(sampler.lights[count-1].position.xyz),
 			                     nullptr, sampler.lights, origin, normal, pick);
 			group.upperCount = count << 24;
-		} else if ((sample.active || pairIndirect) && scatter.strength == 0 && cameraAreaPdf == 0) {
+		} else if ((sample.active || pairIndirect) && scatter.strength == 0 && (cameraAreaPdf == 0 || GI_SURFACE_PATHS)) {
+			// A vertex that light subpaths can reach (cameraAreaPdf > 0) keeps the ordinary single proposal, whose weights
+			// those subpaths' densities match. Under surface light paths no subpath starts at a point light, so the point
+			// estimators and the pair, whose area proposals keep their own weights, stay (GI_SURFACE_PATHS).
 			excluded = giAdjacentPoint(origin, normal, uint(p.grid.w), sampler, sample, rng, excludedSecond, point);
 			bool adjacent = excluded != ~0u;
 			if (!adjacent) excluded = giLocalPoint(origin, normal, sampler, sample, rng, group, point);
@@ -698,7 +712,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 		}
 		// At the first diffuse bounce, a local estimate and its ordinary complement
 		// compete for one visibility ray. Otherwise use the two antithetic proposals.
-		bool pairSuffix = pairIndirect && sampler.counts.x > 1 && scatter.strength == 0 && cameraAreaPdf == 0 &&
+		bool pairSuffix = pairIndirect && sampler.counts.x > 1 && scatter.strength == 0 && (cameraAreaPdf == 0 || GI_SURFACE_PATHS) &&
 		                  excluded == ~0u && !group.upperCount;
 		float2 suffixChoice = -1;
 		if (pairSuffix) {
@@ -767,7 +781,64 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 		}
 		chosen = giStaticProposal(origin, normal, sampler, area, guide, rng, cells, scatter, ordinarySample, cameraAreaPdf,
 		                          false, false, excluded, group, suffixChoice, excludedSecond, localArea, held);
-		if (pairSuffix || (sample.active && sampler.counts.x > 1 && excluded == ~0u && !group.upperCount)) {
+		bool paired = pairSuffix || (sample.active && sampler.counts.x > 1 && excluded == ~0u && !group.upperCount);
+		if (GI_MANY_LIGHTS && paired && ordinarySample.active && sampler.counts.x > 2) {
+			// Many lights, at the receiver: the pair below becomes GI_MANY_CANDIDATES proposals on a rank-1 lattice of
+			// rotations of the same two coordinates (the pair's (.5,.5) sibling among them), so every bin holding an
+			// eighth of the receiver's light is proposed on every path. Each proposal alone has the ordinary
+			// distribution, so choosing one in proportion to any positive weight and scaling it by the mean weight over
+			// its own keeps the expected light (resampled importance sampling). The weight is the proposal's unshadowed
+			// luminance plus a floor of GI_MANY_FLOOR times their mean: the weight cannot see a wall, and without the
+			// floor a dim lamp in view of a bright one behind a wall is chosen so rarely, and scaled so far, that it
+			// flickers. (At the first bounce eight proposals cost more trace time than they save noise.)
+			uint candidates = min(sampler.counts.x, GI_MANY_CANDIDATES);
+			float weights[GI_MANY_CANDIDATES];
+			uint sources[GI_MANY_CANDIDATES];
+			weights[0] = giManyWeight(chosen.value);
+			sources[0] = chosen.sourceIndex;
+			float open = weights[0];
+			uint lit = weights[0] > 0;
+			for (uint k = 1; k < GI_MANY_CANDIDATES; k++) {
+				weights[k] = 0;
+				sources[k] = 0;
+				if (k >= candidates) continue;
+				float2 rotation = float2(float(k), float((3u*k) % candidates))/float(candidates);
+				GiDirectSample proposal = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,ordinarySample,cameraAreaPdf,
+				                                          false,false,excluded,{},suffixChoice,~0u,localArea,held,~0u,rotation);
+				weights[k] = giManyWeight(proposal.value);
+				sources[k] = proposal.sourceIndex;
+				open += weights[k];
+				lit += weights[k] > 0;
+			}
+			if (open > 0) {
+				float least = GI_MANY_FLOOR*open/float(lit), total = 0;
+				for (uint k = 0; k < GI_MANY_CANDIDATES; k++)
+					if (weights[k] > 0) { weights[k] += least; total += weights[k]; }
+				// The choice stays stratified with the epoch, as the pair's is, and each emitter keeps its interval of it
+				// in emitter order, whichever rotation brought it: otherwise a lamp's interval moves from path to path and
+				// the stratification turns into flicker.
+				float target = giPrimaryVisibilityChoice(sample, giRandom(rng), 0x55a351bbu)*total, topEnd = -1;
+				uint pick = ~0u, top = 0;
+				for (uint j = 0; j < GI_MANY_CANDIDATES; j++) {
+					if (weights[j] <= 0) continue;
+					float before = 0;
+					for (uint i = 0; i < GI_MANY_CANDIDATES; i++)
+						if (sources[i] < sources[j] || (sources[i] == sources[j] && i < j)) before += weights[i];
+					float end = before+weights[j];
+					if (target >= before && target < end) pick = j;
+					if (end > topEnd) { topEnd = end; top = j; }
+				}
+				// Rounding can leave the target past the last interval, which then takes it.
+				if (pick == ~0u) pick = top;
+				// Proposals at the receiver draw no random numbers, so the one chosen is traced again rather than kept.
+				if (pick) {
+					float2 rotation = float2(float(pick), float((3u*pick) % candidates))/float(candidates);
+					chosen = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,scatter,ordinarySample,cameraAreaPdf,
+					                          false,false,excluded,{},suffixChoice,~0u,localArea,held,~0u,rotation);
+				}
+				chosen.value *= total/(float(candidates)*weights[pick]);
+			}
+		} else if (paired) {
 			// Each candidate estimates the full RGB incident light with its own MIS weight.
 			// Resample their average by luminance so the pair needs one visibility ray.
 			GiDirectSample alternate = giStaticProposal(origin,normal,sampler,area,guide,rng,cells,
@@ -873,15 +944,33 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			float3 value = response * lamp.color.rgb * p.moving.rgb * (moving.params.y * shadeDlCurve(level) * cosine * saturate(cutoff - distance));
 			float weight = dot(value, float3(.2126, .7152, .0722));
 			if (weight <= 0) continue;
-			if (reactivity) *reactivity = max(*reactivity, lamp.shape.w * saturate(weight * 12.0));
-			if (powerChange) *powerChange = max(*powerChange, moving.powerChange[index] * saturate(weight * 12.0));
+			float lampReactivity = lamp.shape.w, lampPower = moving.powerChange[index];
+			// GI_ENTITY_LIGHTS: shape.w below zero tags an entity light whose direct light the compute filter keeps out of
+			// its history, as it does the camera light's (p.moving.w 2: the separate channel exists this frame). -1 - r: a
+			// mobile source, r its reactivity, which its bounced light still needs. Below -3: a brief event (lightning, an
+			// explosion, a firework burst), which reaches only first surfaces and leaves the history alone. Without the
+			// separate channel (MetalFX) both are ordinary lights, an event with full reactivity.
+			bool separate = false;
+			if (GI_ENTITY_LIGHTS && lampReactivity < 0) {
+				bool event = lampReactivity < -3;
+				separate = p.moving.w > 1.5;
+				if (separate && event && !directHand) {
+					if (!reactivity) continue; // a bounce vertex
+					separate = false;          // a plant: no separate channel there
+				}
+				lampReactivity = event ? (separate ? 0. : 1.) : -lampReactivity - 1;
+				lampPower = event ? (separate ? 0. : 1.) : lampPower;
+			}
+			if (reactivity) *reactivity = max(*reactivity, lampReactivity * saturate(weight * 12.0));
+			if (powerChange) *powerChange = max(*powerChange, lampPower * saturate(weight * 12.0));
 			// The compute filter restores the camera light after accumulation, so it
 			// must keep the same owner when another mobile source enters the cell.
 			bool cameraLight = lamp.shape.y > .5;
-			if (exact || (cameraLight && (directHand || (sample.active && movingCount == 1)))) {
+			separate = separate && directHand;
+			if (exact || separate || (cameraLight && (directHand || (sample.active && movingCount == 1)))) {
 				float3 radiance = value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow,edit);
 				result += radiance;
-				if (directHand && cameraLight) *directHand += radiance;
+				if (directHand && (cameraLight || separate)) *directHand += radiance;
 			} else {
 				total += weight;
 				if (selected<=0 || giRandom(rng)*total < weight) {

@@ -55,10 +55,20 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 #ifdef MCOPT_GI_ENTITY
 struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 #endif
+#ifdef MCOPT_GI
+// The particles' GI variant (ShadeEntity, capture formats): the light volume of mcopt.shade.ptgi.test.translucents at
+// fragment texture 38, read only while giControl.y carries a half above its bits (ShadePixelGi, after the resolve that
+// filled it); otherwise the particle is lit exactly as without it.
+#ifdef MCOPT_GI_PARTICLE
+#define SHADE_ENT_GI_PARAMS , texture3d<half> giVolume
+#else
+#define SHADE_ENT_GI_PARAMS
+#endif
+#endif
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
 #ifdef MCOPT_GI
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_GI_PARAMS
 #ifdef MCOPT_GI_ENTITY
                                , thread ShadeEntityGi &gi
 #endif
@@ -142,6 +152,17 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 		if (sky > 0.3h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
 #endif
 #ifdef MCOPT_GI
+#ifdef MCOPT_GI_PARTICLE
+		// The traced light where the particle stands, for its facing (giTranslucentLight, ptgi_guides.metal), in place of the
+		// raster's sky, fill and block light, as composition does for a receiver; the sun and moving lights stay the raster's.
+		float3 particleReplaced = 0;
+		float4 particleTraced = 0;
+		float particleMark = fract(L.giControl.y); // .5 the volume; test aids: .25 the light coordinates, .75 the raster's light
+		if (particleMark > .4 && particleMark < .6 && L.giControl.z > .5 && debug == 0 && !SHADE_CAMERA_UNDERWATER(f) &&
+		    shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
+			particleTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
+		}
+#endif
 #ifdef MCOPT_HAND
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
@@ -153,7 +174,16 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 #ifdef MCOPT_GI_ENTITY
 			, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
 #endif
+#ifdef MCOPT_GI_PARTICLE
+			, particleTraced.w > 0.0 ? &particleReplaced : nullptr, L.giControl.w > .5
+#endif
 		);
+#endif
+#ifdef MCOPT_GI_PARTICLE
+		if (particleTraced.w > 0.0) radiance = max(radiance + particleTraced.w * (float3(albedo) * particleTraced.rgb - particleReplaced), 0.0);
+		// (mcopt.shade.ptgi.test.translucents.particleDebug, a test aid: what the particle's raster light is made of)
+		if (particleMark > .2 && particleMark < .3) return shadeEntityOut(float3(float(block), float(sky), 0.0), vanilla.a, L);
+		if (particleMark > .7) return shadeEntityOut(radiance / max(float3(albedo), 0.02) * ex, vanilla.a, L);
 #endif
 #else
 #ifdef MCOPT_HAND

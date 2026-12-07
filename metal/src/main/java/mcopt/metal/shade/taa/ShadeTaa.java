@@ -189,6 +189,14 @@ public final class ShadeTaa {
 		DRS.frame(start, end);
 	}
 
+	/**
+	 * The whole frame's GPU time (ms) as the dynamic resolution averages it from retired frames, 0 before any; also while a
+	 * fixed resolution keeps the controller from acting. Read-only: path-traced lighting's F3 line and frame budget.
+	 */
+	public static double gpuFrameMs() {
+		return DRS.averageMs();
+	}
+
 	/** Camera.extractRenderState TAIL: this frame's scale, and the projection shifted by its sub-pixel jitter. */
 	public void jitter(Matrix4f projection) {
 		this.jittered = false;

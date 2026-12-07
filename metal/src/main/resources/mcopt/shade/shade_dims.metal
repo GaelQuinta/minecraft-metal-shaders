@@ -113,6 +113,8 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 		float flick = 0.88 + 0.12 * sin(t * 1.3 + (f.cameraBlock.x + p.x) * 0.07) * sin(t * 0.7 + (f.cameraBlock.z + p.z) * 0.05);
 #ifdef MCOPT_GI
 		float3 lava = f.horizon[SHADE_DP_LAVA].rgb * (up * h * flick);
+		// giControl.z 2: the traced Nether ambient of mcopt.shade.ptgi.test.dimensions (GiDimensions) replaces this one.
+		if (replaced != nullptr && L.giControl.z > 1.5) *replaced += float3(albedo) * light * face;
 		light += lava;
 		if (replaced != nullptr) *replaced += float3(albedo) * lava * face;
 #else

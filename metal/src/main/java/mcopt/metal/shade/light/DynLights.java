@@ -138,6 +138,10 @@ public final class DynLights {
 		double giX, giY, giZ;
 		float giRed, giGreen, giBlue, giPowerChange;
 		int giFrame;
+		/** (experimental path-traced GI, mcopt.shade.ptgi.test.entityLights) GI_STEADY, GI_MOBILE or GI_EVENT, and whether its direct light
+		 * bypasses the filter's history this frame and did last frame. */
+		int giTiming = GI_STEADY;
+		boolean giSeparate, giSeparateBefore;
 		int slab = -1, volGen;
 		boolean wantVolume;
 		/** (FT2.11) its slab holds the flood fill's detour (shade_dl_flood) rather than rays' 0/1: ShadeDynLight.shape.z. */
@@ -159,10 +163,11 @@ public final class DynLights {
 		return state != 0 && ring[slot] != null && ring[slot].getInt(0) > 0;
 	}
 
-	/** 0 for an empty frame, 1 for other lights, 2 when the selected lights include the local player. */
+	/** 0 for an empty frame, 1 for other lights, 2 when the selected lights include the local player (or, under
+	 * GiEntityLights, a light whose direct light is kept apart from the filter's history). */
 	public static int giSourceMode() {
 		if (!hasGiSources()) return 0;
-		for (int i = 0; i < lastCount; i++) if (ACTIVE.get(i).omni) return 2;
+		for (int i = 0; i < lastCount; i++) if (ACTIVE.get(i).omni || ACTIVE.get(i).giSeparate) return 2;
 		return 1;
 	}
 
@@ -176,6 +181,54 @@ public final class DynLights {
 		s.giX = s.x; s.giY = s.y; s.giZ = s.z;
 		s.giRed = red; s.giGreen = green; s.giBlue = blue; s.giFrame = frame;
 		return reactive;
+	}
+
+	/** (GiEntityLights) this frame takes its entity lights from GiEntityLights' table and tags them. */
+	private static boolean giEntities;
+	/**
+	 * (GiEntityLights) a light's timing. Steady: as always. Mobile: its direct light bypasses the compute filter's history.
+	 * Event: that too, reaching first surfaces only, and with no fade (it follows its own lifetime).
+	 */
+	static final int GI_STEADY = 0, GI_MOBILE = 1, GI_EVENT = 2;
+	/**
+	 * (GiEntityLights) lights a frame whose direct light bypasses the history: events first, then mobile lights by score.
+	 * Each costs one shadow ray at every traced receiver it reaches; the rest are sampled as before.
+	 */
+	static final int GI_SEPARATE = 4;
+
+	/**
+	 * (GiEntityLights) shape.w of a light: its reactivity, or for a light whose direct light bypasses the filter's history,
+	 * -1 - reactivity (mobile) or -4 (an event); ptgi_emitters.metal decodes it under function constant 47. A light that
+	 * moves between the two has its history restarted where it reaches, once (the history held its direct light or not).
+	 */
+	private static float giTag(Src s, float reactivity) {
+		if (s.giSeparate != s.giSeparateBefore) s.giPowerChange = 1f;
+		s.giSeparateBefore = s.giSeparate;
+		if (!s.giSeparate) return reactivity;
+		return s.giTiming == GI_EVENT ? -4f : -1f - reactivity;
+	}
+
+	/** (GiEntityLights) an entity's light from the table: tint rgb x the source's intensity x scale. */
+	static void giSource(Entity e, int kind, double x, double y, double z, GiEntityLights.Source d, float level, float r, float g, float b, boolean fire,
+		float scale) {
+		Src s = source(key(e, kind));
+		set(s, x, y, z, level, new float[] {r, g, b}, d.intensity() * scale, fire);
+		s.core = d.core();
+		s.giTiming = d.timing();
+	}
+
+	/** (GiEntityLights) an explosion or firework burst, strength its envelope now. */
+	static void giEvent(long key, double x, double y, double z, GiEntityLights.Source d, float level, float[] tint, float strength) {
+		Src s = source(key);
+		set(s, x, y, z, level, tint, d.intensity() * strength, d.fire());
+		s.core = d.core();
+		s.giTiming = GI_EVENT;
+	}
+
+	/** (GiEntityLights) the timing of a light DynLights itself set this frame (the held items of mobs and other players). */
+	static void giTiming(Entity e, int kind, int timing) {
+		Src s = SOURCES.get(key(e, kind));
+		if (s != null && s.seen) s.giTiming = timing;
 	}
 
 	/** Binds this frame's lights and the visibility volumes (ShadeBindings.bind / rebind). */
@@ -247,6 +300,7 @@ public final class DynLights {
 		DynLightNative.slot(state, slot);
 		ByteBuffer b = ring[slot];
 		boolean trackGi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.traceMovingLights();
+		giEntities = trackGi && GiEntityLights.on();
 
 		for (Src s : SOURCES.values()) s.seen = false;
 		if (level != null) gather(level, camera, partial);
@@ -257,6 +311,8 @@ public final class DynLights {
 			Src s = it.next();
 			s.target = s.seen ? 1f : 0f;
 			s.cur += (s.target - s.cur) * (s.target > s.cur ? kin : kout);
+			// (GiEntityLights) an event follows its own lifetime: on at once, gone on the frame it ends
+			if (mcopt.metal.shade.ShadeExperimental.PTGI && s.giTiming == GI_EVENT) s.cur = s.target;
 			if (!s.seen && s.cur < 0.01f) {
 				freeSlab(s);
 				it.remove();
@@ -264,7 +320,7 @@ public final class DynLights {
 			}
 			double dx = s.x - camX, dy = s.y - camY, dz = s.z - camZ;
 			s.score = (s.seen ? 1f : s.cur) * s.reach / (1f + (float) (dx * dx + dy * dy + dz * dz) / 256f) * (s.selected ? 1.15f : 1f)
-				* (s.slab >= 0 ? 1.15f : 1f) + (s.hand ? 1000f : 0f);
+				* (s.slab >= 0 ? 1.15f : 1f) + (s.hand ? 1000f : 0f) + (s.giTiming == GI_EVENT ? 500f : 0f);
 			s.wantVolume = false;
 			ACTIVE.add(s);
 		}
@@ -276,6 +332,13 @@ public final class DynLights {
 			Src s = ACTIVE.get(i);
 			s.selected = i < count;
 			if (!s.selected) s.cur = 0f;
+		}
+		// (GiEntityLights) the strongest events and mobile lights keep their direct light apart from the filter's history
+		int separate = 0;
+		for (int i = 0; i < ACTIVE.size(); i++) {
+			Src s = ACTIVE.get(i);
+			s.giSeparate = giEntities && i < count && !s.omni && s.giTiming != GI_STEADY && separate < GI_SEPARATE;
+			if (s.giSeparate) separate++;
 		}
 
 		boolean playerShadows = Boolean.parseBoolean(System.getProperty("mcopt.shade.dynLights.playerShadows", "false").trim());
@@ -359,7 +422,7 @@ public final class DynLights {
 				int at = LIGHTS_OFFSET + i * LIGHT_BYTES;
 				// Keep the bounded flame oscillation in the emitted radiance. Only a change in
 				// the underlying source or its position should shorten all indirect-light history.
-				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur) : 0f);
+				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giTag(s, giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur)) : 0f);
 				if (mcopt.metal.shade.ShadeExperimental.PTGI) b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
@@ -479,6 +542,7 @@ public final class DynLights {
 		s.spec = 1f;
 		s.core = 0.75f;
 		s.omni = false;
+		s.giTiming = GI_STEADY;
 	}
 
 	private static void set(Src s, double x, double y, double z, DynLightTable.Def d, float scale) {
@@ -493,9 +557,10 @@ public final class DynLights {
 		s.spec = 1f;
 		s.core = 0.75f;
 		s.omni = false;
+		s.giTiming = GI_STEADY;
 	}
 
-	private static final int KIND_MAIN = 0, KIND_OFF = 1, KIND_BODY = 2, KIND_FIRE = 3;
+	static final int KIND_MAIN = 0, KIND_OFF = 1, KIND_BODY = 2, KIND_FIRE = 3;
 
 	private static long key(Entity e, int kind) {
 		return (long) e.getId() << 3 | kind;
@@ -512,12 +577,24 @@ public final class DynLights {
 		if (!DynLightConfig.others()) return;
 		for (Entity e : level.entitiesForRendering()) {
 			if (e == player && (firstPerson || player.isSpectator())) {
-				if (e.displayFireAnimation()) fire(e, partial); // burning: the player's own fire lights the scene too
+				if (e.displayFireAnimation()) { // burning: the player's own fire lights the scene too
+					if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) GiEntityLights.burning(e, partial);
+					else fire(e, partial);
+				}
 				continue;
 			}
 			Vec3 p = e.getPosition(partial);
 			double dx = p.x - camX, dy = p.y - camY, dz = p.z - camZ;
 			if (dx * dx + dz * dz > range2 || Math.abs(dy) > 40) continue;
+			// (experimental path-traced GI, mcopt.shade.ptgi.test.entityLights) the same entities from GiEntityLights' table
+			if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) {
+				if (e instanceof LivingEntity living) {
+					if (e == player) hands(player, partial, null);
+					else if (!living.isInvisible() || living.isOnFire()) heldBy(living, partial);
+				}
+				GiEntityLights.entity(e, p, partial);
+				continue;
+			}
 			if (e instanceof ItemEntity item) {
 				DynLightTable.Def d = DynLightTable.of(item.getItem());
 				if (d.level() > 0) set(source(key(e, KIND_BODY)), p.x, p.y + 0.3, p.z, d, 1f);
@@ -560,6 +637,7 @@ public final class DynLights {
 			// anything burning (mobs, players, arrows on fire, minecarts in lava...): fire light at its centre
 			if (e.displayFireAnimation() && !(e instanceof Blaze)) fire(e, partial);
 		}
+		if (mcopt.metal.shade.ShadeExperimental.PTGI && giEntities) GiEntityLights.events(camX, camY, camZ, range);
 	}
 
 	private static void fire(Entity e, float partial) {

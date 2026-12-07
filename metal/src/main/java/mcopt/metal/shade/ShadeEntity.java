@@ -76,6 +76,8 @@ public final class ShadeEntity {
 	private static final String GI_SOURCE = ShadeMsl.GI_DEFINE + "#define MCOPT_GI_ENTITY\n";
 	/** A blended layer's guides: GI_SOURCE plus this marker (see {@link #blendedReceiver}). */
 	private static final String GI_BLEND_SOURCE = GI_SOURCE + "// mcopt: blended GI guides\n";
+	/** A particle stage in the traced world pass (mcopt.shade.ptgi.test.translucents): no guides, the light volume at texture 38. */
+	private static final String PARTICLE_GI_SOURCE = ShadeMsl.GI_DEFINE + "#define MCOPT_GI_PARTICLE\n";
 
 	/** True only for adapted fragment sources with actual GI outputs. Fallback and glint variants can share a pipeline name. */
 	public static boolean writesGiGuides(String source) { return source.startsWith(GI_SOURCE); }
@@ -182,6 +184,9 @@ public final class ShadeEntity {
 		if (!ON || !lit[0]) return null;
 		lit[0] = false;
 		if (capture && blendedReceiver(pipelineName)) return fragmentPatch(pipelineName, msl, hand, true, true);
+		// Particles in the traced world pass: the variant that can read the translucent preview's light volume (shade_entity.metal
+		// MCOPT_GI_PARTICLE), lit as before unless the frame has one.
+		if (capture && !hand && PIPELINES.get(pipelineName) == 2) return fragmentPatch(pipelineName, msl, false, false, false, true);
 		return fragmentPatch(pipelineName, msl, hand, capture && opaqueReceiver(pipelineName));
 	}
 
@@ -200,6 +205,11 @@ public final class ShadeEntity {
 
 	/** blend: capture through programmable blending, for {@link #blendedReceiver} layers (needs capture). */
 	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend) {
+		return fragmentPatch(pipelineName, msl, hand, capture, blend, false);
+	}
+
+	/** particleGi: a particle stage in the traced world pass, which also takes the light volume at texture 38. */
+	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend, boolean particleGi) {
 		if (!PIPELINES.containsKey(pipelineName)) return null;
 		blend &= capture;
 		String in = struct(msl, "main0_in"), outS = struct(msl, "main0_out");
@@ -234,6 +244,7 @@ public final class ShadeEntity {
 			.append(", texture2d<half> mcoptLut [[texture(17)]], sampler mcoptLutSmplr [[sampler(13)]], float4 mcoptFrag [[position]]");
 		if (front.equals("mcoptFront")) params.append(", bool mcoptFront [[front_facing]]");
 		if (blend) params.append(", half4 mcoptGiMaterialIn [[color(1)]], float mcoptGiDepthIn [[color(2)]], half4 mcoptGiReplacedIn [[color(3)]]");
+		if (particleGi) params.append(", texture3d<half> mcoptGiVolume [[texture(38)]]");
 		// M3 dynamic lights (shade_entity.metal SHADE_ENT_DL_PARAMS): the module's light list and irradiance volume
 		if (mcopt.metal.shade.light.DynLightMsl.ON) params.append("\n#ifdef SHADE_DYNLIGHT\n, constant ShadeDynLights& mcoptDL [[buffer(24)]], "
 			+ "texture3d<half> mcoptDLIrr [[texture(24)]], texture3d<half> mcoptDLDir [[texture(25)]]\n#endif\n");
@@ -244,7 +255,8 @@ public final class ShadeEntity {
 			+ ".FogRenderDistanceStart, " + fog.group(1) + ".FogRenderDistanceEnd)" : "float4(1e6, 1e6, 1e6, 1e6)";
 		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
-			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS" + (capture ? ", gi" : "") + ");\n    ";
+			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
+			+ (capture ? ", gi" : "") + ");\n    ";
 		if (blend) {
 			// the layer's albedo and replaced light over the receiver's below, with its colour's blend (translucent: source alpha);
 			// the receiver's normal, coverage and depth are kept. Only on the receiver this layer lies on (same depth, guided).
@@ -263,6 +275,7 @@ public final class ShadeEntity {
 			int end = patched.indexOf("};", patched.indexOf("struct main0_out\n{"));
 			patched = patched.substring(0, end) + "    half4 mcoptGiMaterial [[color(1)]];\n    float mcoptGiDepth [[color(2)]];\n    half4 mcoptGiReplaced [[color(3)]];\n" + patched.substring(end);
 		}
+		if (particleGi) return PARTICLE_GI_SOURCE + "#define MCOPT_HDR\n" + receiverLibrary() + patched;
 		return (blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
 	}
 

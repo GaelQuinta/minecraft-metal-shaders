@@ -80,7 +80,7 @@ static float3 giRelayedSun(float3 origin, float3 n, GiScatter scatter, GiAcceler
 	float unused;
 	float3 response =
 		scatter.strength > 0 ? giScatterResponse(origin, n, d, GiPortalGuide{}, scatter, unused) : float3(1);
-	return response * p.sun.rgb * giConductorFresnel(f0, abs(sun[axis])) * transmittance *
+	return response * p.sun.rgb * giLookCloudSun(toSky, p, sampler) * giConductorFresnel(f0, abs(sun[axis])) * transmittance *
 		   (sum * visibility * p.conductor.x * float(map >> 8) / 255.0);
 }
 // A point source reflected in a planar mirror has a virtual image at its

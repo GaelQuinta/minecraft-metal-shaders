@@ -206,6 +206,11 @@ public final class ColorLights {
 		return EMITTER_COLORS[classOf(block)];
 	}
 
+	/** The block's coloured-light class (SHADE_CL_CLASS; 0 torch-coloured), for path-traced GI's look switch (GiLampLight). */
+	public static int emitterClass(Block block) {
+		return classOf(block);
+	}
+
 	private static int idOf(BlockState s) {
 		Byte c = IDS.get(s);
 		if (c != null) return c & 255;

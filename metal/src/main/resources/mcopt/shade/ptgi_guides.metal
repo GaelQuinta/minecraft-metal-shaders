@@ -25,6 +25,15 @@ static inline half giPackMirrorGuide(half3 normal, float coverage) {
 	uint face = axis*2 + uint(normal[axis] < 0);
 	return as_type<half>(ushort(0x6800u + (face << 8) + uint(round(saturate(coverage) * 255))));
 }
+// Rough labPBR metals (mcopt.shade.ptgi.test.roughReflections) take the unused range 0x7800-0x7bff: face, a 4-bit
+// roughness code and 3 bits of coverage. Every other decoder reads band 15 there and treats the texel as no receiver;
+// only the rough-reflection passes (ptgi_rough_reflections.metal) read it. Code 0 is as polished as the mirror pass.
+static inline half giPackRoughGuide(half3 normal, float coverage, float rough) {
+	uint axis = normal.x != 0 ? 0u : normal.y != 0 ? 1u : 2u;
+	uint face = axis*2 + uint(normal[axis] < 0);
+	uint code = uint(clamp(round((rough - .075) * (15.0 / .925)), 0.0, 15.0));
+	return as_type<half>(ushort(0x7800u + (face << 7) + (code << 3) + uint(round(saturate(coverage) * 7))));
+}
 static inline half giPackFarGuide(half3 n, float coverage, bool foliage) {
 	uint axis = n.x != 0.0h ? 0u : n.y != 0.0h ? 1u : 2u;
 	uint band = axis * 2u + uint(n[axis] < 0.0h) + (foliage ? 6u : 0u);
@@ -95,4 +104,36 @@ static inline GiGuide giUnpackGuide(half alpha) {
 	g.normal[face >> 1u] = (face & 1u) != 0u ? -1.0 : 1.0;
 	g.coverage = float(payload & 2047u) / 2047.0;
 	return g;
+}
+// mcopt.shade.ptgi.test.translucents: the traced light a surface without a receiver (stained glass, ice, slime, honey, the
+// water's surface, particles) gets at camera-relative p for normal n, from the light volume of gi_translucent_volume
+// (ptgi_translucent.metal): six slabs along z, one texel per block, rgb the light per unit albedo before exposure and a 1
+// in open cells, 0 in solid ones; the first texel of the slice after them holds the volume's corner in grid-local blocks.
+// grid: the near grid's corner relative to the camera (ShadeLook.giScene). The ambient cube is read as n's
+// squared components weigh its faces; each face is sampled trilinearly within its slab and divided by its a, so solid
+// cells take no part. Returns rgb that light and a the share of it to take in place of the raster's (0 outside the
+// volume, falling to 0 over its last two blocks as the receivers' coverage does at the near scene's side, and where the
+// texels around p are mostly solid).
+static float4 giTranslucentLight(texture3d<half> volume, float3 grid, float3 p, float3 n) {
+	constexpr sampler linear(filter::linear, address::clamp_to_edge);
+	float size = float(volume.get_width()), depth = float(volume.get_depth());
+	if (size < 1.0) return 0.0;
+	float3 corner = grid + float3(volume.read(uint3(0, 0, volume.get_depth() - 1)).xyz);
+	float3 q = p - corner, edge = min(q, size - q);
+	float coverage = smoothstep(1.0, 3.0, min(edge.x, min(edge.y, edge.z)));
+	if (coverage <= 0.0) return 0.0;
+	float3 t = clamp(q, 0.5, size - 0.5);
+	float3 light = 0.0;
+	float open = 0.0, total = 0.0;
+	for (uint axis = 0; axis < 3; axis++) {
+		float w = n[axis] * n[axis];
+		if (w < 1e-4) continue;
+		uint face = axis * 2u + (n[axis] > 0.0 ? 1u : 0u);
+		half4 s = volume.sample(linear, float3(t.xy / size, (t.z + float(face) * size) / depth));
+		if (s.a > 0.01h) light += w * float3(s.rgb) / float(s.a);
+		open += w * float(s.a);
+		total += w;
+	}
+	if (total <= 0.0) return 0.0;
+	return float4(light / total, coverage * saturate(2.0 * open / total));
 }

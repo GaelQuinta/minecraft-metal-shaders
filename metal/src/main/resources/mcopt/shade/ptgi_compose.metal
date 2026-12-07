@@ -48,8 +48,30 @@ kernel void gi_prepare_compose(constant GiPixelParams &p [[buffer(0)]],
 // wet-film transmission. Normalizing by the face's mean texture preserves its
 // detail. Visible brightness has its own calibration; ray hits retain physical
 // estimator consistency with the light-directed surface samples.
+// mcopt.shade.ptgi.test.materials: a built-in emission mask's value (0 to 1) at a point of a block face, as giAuthoredPower
+// reads it; 0 where the face has none.
+static float giComposeMask(device const GiCell &cell, float3 local, float3 normal, device const GiDetail *details,
+                           device const uint *texels) {
+	uint axis = abs(normal.x) > .5 ? 0 : abs(normal.y) > .5 ? 1 : 2;
+	float id = cell.faces[axis * 2 + uint(normal[axis] > 0)].w;
+	if (id < 2) return 0;
+	GiDetail m = details[uint(id) - 2];
+	if (!m.texture.w) return 0;
+	float4 q = float4(local, 1);
+	float2 uv = saturate(float2(dot(m.u, q), dot(m.v, q)));
+	uint2 size = m.texture.yz, texel = min(uint2(uv * float2(size)), size - 1);
+	uint index = texel.x + size.x * texel.y;
+	return float((texels[m.texture.w - 1 + index / 4] >> (8 * (index % 4))) & 255u) / 255.0;
+}
+// mcopt.shade.ptgi.test.look.emitters: an emitting full cube's visible face keeps the raster's colour (the author's glow on its
+// bright texels and its own block light), as primary lava does, instead of the raster less its glow plus the traced emission.
+// Not a block vanilla draws full-bright (giFullBrightRaster: magma): its raster face is lit at sky and block light 15
+// whatever its own level, so it composes as with the switch off (with the materials, its cracks glow and its crust is lit).
+constant bool giLookEmittersSwitch [[function_constant(61)]];
+constant bool giLookEmitters = is_function_constant_defined(giLookEmittersSwitch) && giLookEmittersSwitch;
 static float3 giPrimaryEmission(float3 position, float3 normal, float3 material, float unlitRatio,
-                                GiGrid cells, constant GiPixelParams &p, thread bool &fluid) {
+                                GiGrid cells, constant GiPixelParams &p, thread bool &fluid, thread bool &keepRaster,
+                                device const GiDetail *details = nullptr, device const uint *texels = nullptr) {
 	float3 local = position - p.grid.xyz;
 	int side = int(p.grid.w);
 	int3 solid = int3(floor(local - normal * .03)), air = int3(floor(local + normal * .03));
@@ -62,9 +84,19 @@ static float3 giPrimaryEmission(float3 position, float3 normal, float3 material,
 	float neighbor = cells[giIndex(uint3(air), side)].albedo.w;
 	if (neighbor != 0 && neighbor != 2)
 		return 0;
-	return material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
+	float3 glow = material * unlitRatio / max(giMaterial(cell, normal), .01) * (cell.emission.rgb * GI_VISIBLE_POWER);
+	// A block with a built-in emission mask (mcopt.shade.ptgi.test.materials, code 3) shows the switch-off glow, texel for
+	// texel, on its glowing texels only: magma's cracks glow as before and its crust is lit like any surface, a furnace's
+	// fire glows and its stone does not. Nothing is concentrated: the mask only removes glow.
+	// With look.emitters on the whole face keeps the raster's colour (the caller returns it for any glow), masked or not.
+	keepRaster = giLookEmitters && !giFullBrightRaster(cell.sky.y);
+	if (GI_MATERIALS && cell.emission.w == 3 && !keepRaster) glow *= giComposeMask(cell, local - float3(solid), normal, details, texels);
+	return glow;
 }
 constant bool giStoreWaterLight [[function_constant(7)]];
+// mcopt.shade.ptgi.test.highlights: add the specular highlights gi_pixel_highlights wrote (ptgi_highlights.metal).
+constant bool giHighlightsSwitch [[function_constant(46)]];
+constant bool giHighlights = is_function_constant_defined(giHighlightsSwitch) && giHighlightsSwitch;
 struct GiComposed {
 	float4 scene [[color(0)]];
 	float4 waterLight [[color(1), function_constant(giStoreWaterLight)]];
@@ -121,7 +153,10 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
                                  texture2d<half, access::read> guideNormal [[texture(7)]],
                                  texture2d<float, access::read> guideDepth [[texture(8)]],
                                  texture2d<half, access::read> guideAlbedo [[texture(9)]],
-                                 texture2d<uint, access::read> prepared [[texture(10), function_constant(giPackedTaps)]]) {
+                                 texture2d<uint, access::read> prepared [[texture(10), function_constant(giPackedTaps)]],
+                                 texture2d<half, access::read> highlights [[texture(11), function_constant(giHighlights)]],
+                                 device const GiDetail *details [[buffer(6), function_constant(GI_MATERIALS)]],
+                                 device const uint *texels [[buffer(7), function_constant(GI_MATERIALS)]]) {
 	GiGrid cells = giGrid(cellStorage);
 	uint2 xy = uint2(in.position.xy);
 	float3 color = baseColor.rgb;
@@ -152,10 +187,12 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
 		}
 		if (p.settings.y == 0 && !guide.plant && !guide.foliage && !guide.entity && !guide.far) {
-			bool fluid = false;
-			emission = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid) * gpu[44];
+			bool fluid = false, keepRaster = false;
+			float3 own = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid,
+			                               keepRaster, GI_MATERIALS ? details : nullptr, GI_MATERIALS ? texels : nullptr);
+			emission = own * gpu[44];
 			// Keep animated primary lava, including on the edge of a traced wall.
-			if (fluid) return giComposeResult(baseColor, 0);
+			if (fluid || (giLookEmitters && keepRaster && any(own > 0))) return giComposeResult(baseColor, 0);
 		}
 		// A reduced ray can hit a valid surface next to a raster-only block. Check
 		// that this exact receiver also belongs to the published terrain before
@@ -284,5 +321,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	// identifies its emission. Preserve any brighter raster lighting there.
 	if (total <= 1e-6)
 		transported = guide.coverage * max(emission - replacedLight, 0.);
+	if (giHighlights)
+		color += float3(highlights.read(xy).rgb) * gpu[44];
 	return giComposeResult(float4(clamp(color + transported - replacedLight * weight, 0.0, 60000.0), baseColor.a), transported);
 }

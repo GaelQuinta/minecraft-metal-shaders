@@ -65,6 +65,10 @@ typedef struct {
 // Source bounds in local block coordinates. minimum.w holds the summed
 // maximum channel change in source power for the publication.
 typedef struct { simd_float4 minimum, maximum; } GiEmitterEdit;
+// The same publication's changed emitters one by one: each one's cell (xyz, local) and the luminance of its change in
+// source power (w, a face source's times its 4.5). count 5: more than four changed, and GiEmitterEdit's bounds stand
+// for them all.
+typedef struct { simd_float4 at[4]; int count; } GiLightEdits;
 // Half-open local bounds and a bit for each 4³ brick containing an absorbing block.
 typedef struct {
 	simd_int4 minimum, maximum;
@@ -106,6 +110,7 @@ typedef struct GiState {
 	double prepareMs;
 	GiSectionRevisions currentSections, pendingSections;
 	GiEmitterEdit emitterEdit, pendingEmitterEdit;
+	GiLightEdits lightEdits, pendingLightEdits;
 } GiState;
 _Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
 _Static_assert(sizeof(GiCell) == 144, "GI cell ABI");
@@ -117,7 +122,45 @@ _Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
 #define GI_TRY_BOUNCE_REUSE (1u << 27)  // bounced light reuses what earlier paths found
 #define GI_BOUNCE_REUSE_READY (1u << 28) // set here, never by the caller: last frame wrote the state this one reads
 #define GI_TRY_FILTER (1u << 29)        // compute filter changes for revealed areas, thin geometry and moving lights
+// The second diffuse vertex of a path samples lights as the first does, with the adjacent and local point estimators
+// and the antithetic pair (mcopt.shade.ptgi.test.pairedBounceLights). Compiled into the ray pipelines of frames that
+// have it on (function constant 48, GI_RAY_SECOND_PAIR in mcgipixel.m).
+#define GI_TRY_SECOND_PAIR (1u << 31)
+// A test switch read only by the native resolve, never passed to a shader: specular highlights from the sun and placed
+// lights on blocks with a built-in surface class (mcopt.shade.ptgi.test.highlights; ptgi_highlights.metal).
+#define GI_TEST_HIGHLIGHTS (1u << 12)
 // Bit 30 was the fast trace (GI_TRY_FAST_TRACE), now always on: one shared absorption march.
+// Not a trial (it changes the image) but a test switch, mcopt.shade.ptgi.test.entityLights: entity lights tagged in the
+// moving-light ring keep their direct light out of the compute filter's history (ptgi_emitters.metal, GI_RAY_ENTITY_LIGHTS).
+// Bit 13, below the GI_TRY byte (bit 31 is paired bounce lights'): the entity-light check sets it itself; a replay takes
+// GI_CONTROL=8192. Like GI_TEST_HIGHLIGHTS (bit 12) no shader reads it; the ray variant flag does.
+#define GI_TEST_ENTITY_LIGHTS (1u << 13)
+// A test switch read only by the native resolve, cleared before shaders see the word (mcopt.shade.ptgi.test.surfacePaths):
+// in a scene with surface emitters, light subpaths start from them alone and connect at the receiver and at its first
+// bounce (GI_RAY_SURFACE_PATHS, function constant 56). Fixture: the noise mask 16384, GI_SURFACE_PATHS_ONLY=1.
+#define GI_TEST_SURFACE_PATHS (1u << 14)
+// A test switch read only by the native resolve, never passed to a shader: the compute filter keeps more light detail
+// (mcopt.shade.ptgi.test.detail; function constant 57 of the filter kernels in ptgi_denoise.metal).
+// Bit 15: bit 14 on its branch, which the surface light paths already held when the two were merged.
+#define GI_TEST_DETAIL (1u << 15)
+// A test switch read only by the native resolve, cleared before shaders see the word (mcopt.shade.ptgi.test.bounceReuse):
+// each texel chooses among the first-bounce samples that it and nearby texels found this frame, in a pass of its own
+// between the trace and the filter (mcgireservoirs.h, GI_RAY_RESERVOIRS, function constant 62). Fixture: the noise mask 1024,
+// GI_BOUNCE_REUSE_ONLY=1. Not to be confused with GI_TRY_BOUNCE_REUSE above, the older remembered bounces.
+// Bit 10: bit 15 on its branch, which the compute-filter detail switch held when the two were merged.
+#define GI_TEST_BOUNCE_RESERVOIRS (1u << 10)
+// Another one read only by the native resolve: the compute filter answers a light edit (a lamp placed, removed or
+// switched) by each receiver's share of light the edit can account for, with sight of it
+// (mcopt.shade.ptgi.test.lightEdits; giPixelTrace, gi_filter_temporal's giLightEditHistory).
+#define GI_TEST_LIGHT_EDITS (1u << 11)
+// Two more read only by the native resolve and cleared before any shader sees the word. Bit 6: traced light on translucent
+// surfaces and particles (mcopt.shade.ptgi.test.translucents): a light volume over the near scene (mcgitranslucent.h,
+// ptgi_translucent.metal) that the translucent terrain (function constant 66) and particles read. Bit 7: light through
+// leaves (mcopt.shade.ptgi.test.leafLight): the diffuse and volume kernels with function constant 67 (GI_RAY_LEAF_LIGHT).
+#define GI_TEST_TRANSLUCENTS (1u << 6)
+#define GI_TEST_LEAF_LIGHT (1u << 7)
+// Bit 25 (fixture mask 2), once the dropped short rays' bit: a mask that still sets it (GI_TRY=107) now runs many lights.
+#define GI_TRY_MANY_LIGHTS (1u << 25)   // direct light resamples several emitter proposals (mcopt.shade.ptgi.test.manyLights)
 // Below the GI_TRY_* byte, beside the path-configuration bits: every still texel keeps the one global steady history
 // limit instead of one scaled by its own sky and sun share (mcopt.shade.ptgi.perTexelSteadyLimit=false), for comparison.
 #define GI_STEADY_GLOBAL (1u << 22)
@@ -143,14 +186,23 @@ typedef struct {
 _Static_assert(offsetof(GiPixelParams, movers) == 368, "GI entity motion ABI");
 _Static_assert(sizeof(GiPixelParams) == 1968, "GI pixel ABI");
 // GPU timing of the GI stages (mcgitiming.h). Stages tag the encoders; values are what mc_gi_timing_read returns.
-enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_MODELS, GI_TIME_PLANTS, GI_TIME_STAGES };
+enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_MODELS, GI_TIME_PLANTS, GI_TIME_REFLECT, GI_TIME_SHAFTS,
+	GI_TIME_GLASS, GI_TIME_GLASS_BLEND, GI_TIME_REFRACT,
+	GI_TIME_TRANSLUCENT, // 11: the light volume of mcopt.shade.ptgi.test.translucents (mcgitranslucent.h)
+	GI_TIME_STAGES };
+// REFLECT: the traced water mirror and the rough metals; SHAFTS: the light shafts' march; GLASS and GLASS_BLEND: the traced
+// glass mirror and its blend into clear glass; REFRACT: the refracted view through water (test switches).
+// ShadeGiTimings.VALUES follows GI_TIMING_VALUES.
 enum { GI_TIMING_TOTAL, GI_TIMING_TRACE, GI_TIMING_DISTANT, GI_TIMING_DENOISE, GI_TIMING_COMPOSE, GI_TIMING_REFIT,
-	GI_TIMING_BUILDS, GI_TIMING_JOBS, GI_TIMING_VALUES };
+	GI_TIMING_BUILDS, GI_TIMING_JOBS, GI_TIMING_REFLECT, GI_TIMING_SHAFTS, GI_TIMING_GLASS, GI_TIMING_GLASS_BLEND, GI_TIMING_REFRACT,
+	GI_TIMING_TRANSLUCENT, // 13: GI_TIME_TRANSLUCENT
+	GI_TIMING_VALUES };
 extern int mc_gi_timing_on;
 void mc_gi_timing_enable(int on);
 int mc_gi_timing_read(float *out, int count);
 void mc_gi_time_begin(id<MTLDevice> device, Enc *enc);
 void mc_gi_time_end(int method);
+void mc_gi_time_denoiser(void);
 void mc_gi_time_job(id<MTLCommandBuffer> job);
 // nil (or rp left alone) when this frame is not timed: the caller then makes its encoder as it always has.
 MTLComputePassDescriptor *mc_gi_time_compute(id<MTLCommandBuffer> cb, int stage, MTLDispatchType type);

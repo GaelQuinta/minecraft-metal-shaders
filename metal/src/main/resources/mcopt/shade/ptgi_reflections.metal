@@ -6,6 +6,8 @@ static float3 giMirrorEmission(device const GiCell &cell, float3 localHit, float
                                thread const GiLightSampler &sampler) {
 	if (!any(cell.emission.rgb > 0)) return 0;
 	if (cell.emission.w == 2) return giAuthoredPower(cell,localHit,normal,sampler) * (GI_PI*GI_SURFACE_POWER);
+	// A built-in emission mask (mcopt.shade.ptgi.test.materials): its glowing texels, in the uniform glow's visible units.
+	if (GI_MATERIALS && cell.emission.w == 3) return giAuthoredPower(cell,localHit,normal,sampler) * GI_VISIBLE_POWER;
 	if (cell.albedo.w == 4) return cell.emission.rgb * (GI_PI*GI_SURFACE_POWER);
 	return material / max(giMaterial(cell,normal), .01) * cell.emission.rgb * GI_VISIBLE_POWER;
 }
@@ -75,6 +77,8 @@ kernel void gi_pixel_mirror(
     texture2d<uint, access::read> previousKeys [[texture(24), function_constant(GI_REFLECTED_HISTORY)]],
     texture2d<half, access::write> nextIrradiance [[texture(25), function_constant(GI_REFLECTED_HISTORY)]],
     texture2d<uint, access::write> nextKeys [[texture(26), function_constant(GI_REFLECTED_HISTORY)]],
+    constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
+    texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]],
     uint2 index [[thread_position_in_grid]]) {
 	bool fill = GI_REFLECTED_HISTORY && history.fill;
 	uint stride = GI_REFLECTED_HISTORY ? history.stride : 1u;
@@ -124,6 +128,7 @@ kernel void gi_pixel_mirror(
 	uint3 block = uint3(clamp(int3(floor(hitPosition)),int3(0),int3(n-1)));
 	GiLightSampler sampler{lights,bins,references,lightCounts,details,texels,
 		p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, nullptr, &actors, mirrorLights,nullptr,nullptr};
+	if (GI_LOOK_CLOUD_SUN) { sampler.clouds = cloudShadow; sampler.look = &cloudLook; }
 	bool actor = giActorSurface(actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 	                            hit.triangle_barycentric_coord, direction, normal, albedo);
 	if (!actor) {
@@ -155,7 +160,7 @@ kernel void gi_pixel_mirror(
 			intersection_type::none) {
 			float unused;
 			float3 response = giScatterResponse(sampleOrigin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, unused);
-			radiance += base * response * p.sun.rgb * cosine *
+			radiance += base * response * p.sun.rgb * giLookCloudSun(sampleOrigin, p, sampler) * cosine *
 						giExteriorVisibility(sampleOrigin, p.lightDir.xyz, cells, n) *
 						giTransmission(sampleOrigin, p.lightDir.xyz, path.max_distance, cells, n, absorbers);
 		}

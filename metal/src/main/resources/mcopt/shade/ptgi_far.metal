@@ -1,7 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 static float3 giFarIncoming(float3 origin, float3 direction, primitive_acceleration_structure scene,
                             device const uint *data, constant GiFarParams &far, constant GiPixelParams &p, thread uint &rng, bool traceDirectEmission, texture2d<half> environment,
-                            thread float *daylight = nullptr) {
+                            thread float *daylight, constant ShadeLook *cloudLook, texture2d<half> cloudMap) {
 	intersector<triangle_data> trace, shadow;
 	trace.assume_geometry_type(geometry_type::triangle);
 	shadow.assume_geometry_type(geometry_type::triangle);
@@ -36,7 +36,10 @@ static float3 giFarIncoming(float3 origin, float3 direction, primitive_accelerat
 		float cosine = max(dot(n, p.lightDir.xyz), 0.0);
 		if (cosine > 0 && any(p.sun.rgb > 0) && giFarKnownSky(origin, p.lightDir.xyz, side, cells) &&
             shadow.intersect(ray(origin, p.lightDir.xyz, .002, range), scene).type == intersection_type::none) {
-			float3 sun = throughput * p.sun.rgb * cosine * p.settings.x;
+			// mcopt.shade.ptgi.test.look.cloudSun (function constant 55): the author's cloud shadow at the vertex, from the map
+			// bound at texture 27 (gi_far_trace; the band kernel passes none)
+			float clouded = GI_LOOK_CLOUD_SUN && cloudLook != nullptr ? shadeCloudShadow(origin + far.origin.xyz, *cloudLook, cloudMap) : 1.0;
+			float3 sun = throughput * p.sun.rgb * clouded * cosine * p.settings.x;
 			light += sun;
 			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 		}
@@ -50,7 +53,9 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
                          depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> radiance [[texture(3)]],
                          texture2d<half, access::write> diffuse [[texture(4)]], texture2d<half, access::write> normal [[texture(5)]],
                          texture2d<half, access::write> motion [[texture(8)]], texture2d<half, access::write> mask [[texture(10)]],
-                         texture2d<half, access::write> reactive [[texture(12)]], uint2 xy [[thread_position_in_grid]]) {
+                         texture2d<half, access::write> reactive [[texture(12)]],
+                         constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
+                         texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]], uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
 	uint2 raster = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
 	half4 mat = material.read(raster);
@@ -71,7 +76,8 @@ kernel void gi_far_trace(primitive_acceleration_structure scene [[buffer(16)]], 
 	float daylight = 0; // luminance
 	for (uint i = 0; i < samples; i++) {
 		float3 direction = giCosineSample(n, giScreenSample(xy, pixel, budget.first + i));
-		light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment, &daylight);
+		light += giFarIncoming(origin, direction, scene, data, far, p, rng, false, environment, &daylight,
+                               GI_LOOK_CLOUD_SUN ? &cloudLook : nullptr, GI_LOOK_CLOUD_SUN ? cloudShadow : environment);
 	}
 	// As gi_pixel_trace: alpha 1 + the share of the light that is not daylight, for the compute filter.
 	const float3 luminance = float3(.2126, .7152, .0722);

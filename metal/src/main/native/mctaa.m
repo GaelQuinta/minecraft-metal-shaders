@@ -16,6 +16,7 @@
 // Manual retain/release (the dylib builds with -fno-objc-arc), like the other files.
 #import "mcmetal.h"
 #import <simd/simd.h>
+#include <stdatomic.h>
 bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid);
 NSString *mc_gipixel_taa_helpers(void);
 
@@ -30,6 +31,8 @@ typedef struct {
 	bool lossy;                 // history targets use lossy framebuffer compression (Apple8+, guaranteed 2:1)
 	NSString *giSource;         // (experimental path-traced GI) taa.metal, kept for the MCOPT_GI variant; nil once built or not eligible
 	id<MTLRenderPipelineState> giResolve, giResolveNoMovers;
+	dispatch_group_t giBuilding; // the MCOPT_GI variant's build on a worker (giPipelines)
+	atomic_bool giReady;
 	bool hdr;                   // HDR input (M2): the history rescale comes from ShadeGpu.exposure on the GPU
 	uint8_t movers[16 + 32 * 48]; // M3 per-object motion (taa.metal TaaMovers): count + boxes, set by mc_taa_movers; zeroed = none
 } Taa;
@@ -111,42 +114,50 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 	}
 }
 
-// Compile once, on the first eligible PTGI frame with current depth and material guides: taa.metal with MCOPT_GI, a library of
-// its own, so the ordinary resolve above is built from the source as shipped whether or not path tracing ever runs.
+// Compiled once, from the first eligible PTGI frame on: taa.metal with MCOPT_GI, a library of its own, so the ordinary
+// resolve above is built from the source as shipped whether or not path tracing ever runs. A worker builds it; the
+// ordinary resolve runs until it is ready, so that turning path tracing on compiles nothing here on the render thread.
 static bool giPipelines(Taa *t) {
-	NSString *helpers = t->giSource ? mc_gipixel_taa_helpers() : nil;
+	NSString *helpers = t->giSource && !t->giBuilding ? mc_gipixel_taa_helpers() : nil;
 	if (helpers) {
 		id<MTLDevice> device = t->vs.device;
-		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
-		o.languageVersion = MTLLanguageVersion3_0;
-		o.mathMode = mc_math();
-		NSError *error = nil;
-		NSString *source = [@"#define MCOPT_GI\n" stringByAppendingString:
-			[t->giSource stringByReplacingOccurrencesOfString:@"#include \"ptgi_taa.metal\"" withString:helpers]];
-		id<MTLLibrary> library = [[device newLibraryWithSource:source options:o error:&error] autorelease];
+		NSString *source = [[@"#define MCOPT_GI\n" stringByAppendingString:
+			[t->giSource stringByReplacingOccurrencesOfString:@"#include \"ptgi_taa.metal\"" withString:helpers]] retain];
 		[t->giSource release];
 		t->giSource = nil;
-		if (library) {
-			MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
-			bool yes = true, no = false;
-			[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:0];
-			[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:2];
-			MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
-			pd.vertexFunction = t->vs;
-			pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-			pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
-			pd.label = @"mcopt shade: TAAU GI crease resolve";
-			pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
-			if (pd.fragmentFunction) t->giResolve = [device newRenderPipelineStateWithDescriptor:pd error:&error];
-			if (t->giResolve) {
-				[constants setConstantValue:&no type:MTLDataTypeBool atIndex:1];
-				pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
-				if (pd.fragmentFunction) t->giResolveNoMovers = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+		t->giBuilding = dispatch_group_create();
+		dispatch_group_async(t->giBuilding, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			@autoreleasepool {
+				MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
+				o.languageVersion = MTLLanguageVersion3_0;
+				o.mathMode = mc_math();
+				NSError *error = nil;
+				id<MTLLibrary> library = [[device newLibraryWithSource:source options:o error:&error] autorelease];
+				[source release];
+				if (library) {
+					MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+					bool yes = true, no = false;
+					[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:0];
+					[constants setConstantValue:&yes type:MTLDataTypeBool atIndex:2];
+					MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+					pd.vertexFunction = t->vs;
+					pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+					pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+					pd.label = @"mcopt shade: TAAU GI crease resolve";
+					pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+					if (pd.fragmentFunction) t->giResolve = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+					if (t->giResolve) {
+						[constants setConstantValue:&no type:MTLDataTypeBool atIndex:1];
+						pd.fragmentFunction = [[library newFunctionWithName:@"taau_fs" constantValues:constants error:&error] autorelease];
+						if (pd.fragmentFunction) t->giResolveNoMovers = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+					}
+				}
+				if (!t->giResolve) NSLog(@"mcopt shade: TAA GI crease pipeline: %@", error);
+				atomic_store_explicit(&t->giReady, true, memory_order_release);
 			}
-		}
-		if (!t->giResolve) NSLog(@"mcopt shade: TAA GI crease pipeline: %@", error);
+		});
 	}
-	return t->giResolve != nil;
+	return atomic_load_explicit(&t->giReady, memory_order_acquire) && t->giResolve != nil;
 }
 
 // The output pipeline for a destination format (made on first use; the main target is RGBA8Unorm, M2's HDR one RGBA16Float).
@@ -316,6 +327,10 @@ id<MTLTexture> mc_taa_history_depth(Taa *t) { return t->depth[t->cur]; }
 
 void mc_taa_free(Taa *t) {
 	if (!t) return;
+	if (t->giBuilding) {
+		dispatch_group_wait(t->giBuilding, DISPATCH_TIME_FOREVER); // (a worker may still be building the GI variant)
+		dispatch_release(t->giBuilding);
+	}
 	[t->giSource release];
 	[t->giResolve release];
 	[t->giResolveNoMovers release];

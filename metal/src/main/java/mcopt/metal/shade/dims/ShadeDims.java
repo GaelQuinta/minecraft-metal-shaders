@@ -141,7 +141,7 @@ public final class ShadeDims {
 	 * lightmapped terrain, entities and particles (M2.1's, the cheap path) under our Nether fog and palette. Default: vanilla
 	 * at the performance preset, full otherwise. (Pricing: SKYDIMS.md, M3.3 Status.)
 	 */
-	private static boolean netherVanillaLight() {
+	public static boolean netherVanillaLight() {
 		String v = System.getProperty("mcopt.shade.dims.netherLight");
 		return v == null ? mcopt.metal.shade.Shade.TIER == 0 && NETHER_VANILLA_AT_PERFORMANCE : "vanilla".equalsIgnoreCase(v.trim());
 	}

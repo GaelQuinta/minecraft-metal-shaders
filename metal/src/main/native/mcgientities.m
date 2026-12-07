@@ -4,6 +4,83 @@
 #include <time.h>
 
 enum { ACTOR_DRAWS = 512, ACTOR_BYTES = 6u << 20 };
+
+// The per-frame GPU objects of the entity and player structures (vertices, draw arguments, instance descriptors, the
+// structures and their scratch), reused across frames instead of allocated every frame. A ring of slots: a frame takes a
+// free slot and gives it back when the command buffer that used it has completed, so nothing the GPU may still read is
+// written. A slot's objects grow to what a frame needs (by a quarter more, so a slowly growing count does not reallocate
+// every frame) and are kept; with every slot in flight a frame allocates its own, as before. The structures are built
+// from scratch every frame either way, with the same descriptors, so they hold the same triangles.
+enum { GI_POOL_SLOTS = 3, GI_POOL_BUFFERS = 3, GI_POOL_STRUCTURES = 2 };
+typedef struct {
+	id<MTLBuffer> buffers[GI_POOL_BUFFERS], scratch[GI_POOL_STRUCTURES];
+	id<MTLAccelerationStructure> structures[GI_POOL_STRUCTURES];
+	_Atomic int busy;
+} GiPoolSlot;
+typedef struct {
+	GiPoolSlot slot[GI_POOL_SLOTS];
+	int next;
+} GiPool;
+// A free slot, marked busy (giPoolRelease attaches its return to the command buffer), or NULL with all in flight.
+static GiPoolSlot *giPoolTake(GiPool *p) {
+	for (int i = 0; i < GI_POOL_SLOTS; i++) {
+		GiPoolSlot *slot = &p->slot[(p->next + i) % GI_POOL_SLOTS];
+		int idle = 0;
+		if (atomic_compare_exchange_strong(&slot->busy, &idle, 1)) {
+			p->next = (p->next + i + 1) % GI_POOL_SLOTS;
+			return slot;
+		}
+	}
+	return NULL;
+}
+static void giPoolRelease(GiPoolSlot *slot, id<MTLCommandBuffer> cb) {
+	if (!slot) return;
+	if (!cb) {
+		atomic_store(&slot->busy, 0);
+		return;
+	}
+	[cb addCompletedHandler:^(id<MTLCommandBuffer> done) { atomic_store(&slot->busy, 0); }];
+}
+// A buffer of at least length bytes (+1: the caller releases it): the slot's, grown if needed, or a new one without a slot.
+static id<MTLBuffer> giPoolBuffer(id<MTLDevice> device, GiPoolSlot *slot, int index, NSUInteger length, MTLResourceOptions options) {
+	if (!slot) return [device newBufferWithLength:length options:options];
+	id<MTLBuffer> *b = &slot->buffers[index];
+	if (!*b || (*b).length < length) {
+		[*b release];
+		*b = [device newBufferWithLength:length + length / 4 options:options];
+	}
+	return [*b retain];
+}
+static void giPoolFree(GiPool *p) {
+	for (int i = 0; i < GI_POOL_SLOTS; i++) {
+		GiPoolSlot *slot = &p->slot[i];
+		// (a completion handler still to run writes busy: wait for it, which a closing scene does at most once)
+		for (int wait = 0; atomic_load(&slot->busy) && wait < 20000; wait++) usleep(100);
+		for (int k = 0; k < GI_POOL_BUFFERS; k++) [slot->buffers[k] release];
+		for (int k = 0; k < GI_POOL_STRUCTURES; k++) {
+			[slot->structures[k] release];
+			[slot->scratch[k] release];
+		}
+		memset(slot, 0, sizeof(*slot));
+	}
+}
+// A 64-bit hash of whole 8-byte words (the player's vertex and draw records are multiples of 8 bytes), for telling an
+// unchanged model from a changed one: equal inputs always give equal hashes; a changed model gives another with
+// overwhelming likelihood (the actor list's reuse rests on it, at odds of one in 2^64; the player structure's compares
+// the inputs themselves).
+static uint32_t giFloatBits(float v) {
+	uint32_t bits;
+	memcpy(&bits, &v, 4);
+	return bits;
+}
+static uint64_t giWordsHash(const void *data, size_t bytes, uint64_t h) {
+	const uint64_t *w = data;
+	for (size_t i = 0; i < bytes / 8; i++) {
+		h = (h ^ w[i]) * 0x100000001b3ull;
+		h ^= h >> 29;
+	}
+	return h;
+}
 typedef struct {
 	id<MTLBuffer> buffer;
 	id<MTLTexture> skin;
@@ -25,6 +102,19 @@ struct GiActors {
 	GiActorInput input[ACTOR_DRAWS];
 	uint32_t count, bytes, quads, largest;
 	bool measure;
+	GiPool pool;
+	// The player's model alone (giPlayerAddToActors into an empty list): its records' hash this frame, and the last frame
+	// built from such a list, kept with its pool slot so a frame with the same records over the same terrain scene and
+	// camera offset takes the same structures instead of building them again.
+	uint32_t playerOnly;
+	uint64_t playerHash, cacheHash;
+	GiActorFrame cache;
+	GiPoolSlot *cacheSlot;
+	id<MTLAccelerationStructure> cacheTerrain; // (retained, with its leaves: neither can be freed and replaced at the same
+	NSArray *cacheLeaves;                       // address while cached)
+	uint64_t cacheSerial;
+	simd_float3 cacheGrid;
+	float cacheSide;
 };
 GiActors *giActorsNew(id<MTLDevice> device) {
 	GiActors *actors = calloc(1, sizeof(*actors));
@@ -41,10 +131,23 @@ void giActorsClear(GiActors *a) {
 		[a->input[i].skin release];
 	}
 	a->count = a->bytes = a->quads = a->largest = 0;
+	a->playerOnly = 0;
+}
+static void giActorsDropCache(GiActors *a, id<MTLCommandBuffer> cb) {
+	giActorsReleaseFrame(&a->cache);
+	giPoolRelease(a->cacheSlot, cb); // (cb: after the last frame that read it, as frames complete in order)
+	a->cacheSlot = NULL;
+	a->cacheHash = 0;
+	[a->cacheTerrain release];
+	[a->cacheLeaves release];
+	a->cacheTerrain = nil;
+	a->cacheLeaves = nil;
 }
 void giActorsFree(GiActors *a) {
 	if (!a) return;
 	giActorsClear(a);
+	giActorsDropCache(a, nil);
+	giPoolFree(&a->pool);
 	[a->indices release];
 	[a->device release];
 	free(a);
@@ -90,12 +193,29 @@ void giActorsReleaseFrame(GiActorFrame *f) {
 	[f->textures release];
 	memset(f, 0, sizeof(*f));
 }
+// Built from scratch into the slot's structure and scratch (index), grown when this one needs more, or into new ones.
 static id<MTLAccelerationStructure> actorBuildStructure(id<MTLDevice> device, id<MTLCommandBuffer> cb,
-                                                        MTLAccelerationStructureDescriptor *desc, NSString *label, uint32_t *bytes) {
+                                                        MTLAccelerationStructureDescriptor *desc, NSString *label, uint32_t *bytes,
+                                                        GiPoolSlot *slot, int index) {
 	MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
-	id<MTLAccelerationStructure> result = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-	id<MTLBuffer> scratch = [device newBufferWithLength:MAX(256, sizes.buildScratchBufferSize)
-	                                            options:MTLResourceStorageModePrivate];
+	NSUInteger scratchBytes = MAX(256, sizes.buildScratchBufferSize);
+	id<MTLAccelerationStructure> result;
+	id<MTLBuffer> scratch;
+	if (slot) {
+		if (!slot->structures[index] || slot->structures[index].size < sizes.accelerationStructureSize) {
+			[slot->structures[index] release];
+			slot->structures[index] = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize + sizes.accelerationStructureSize / 4];
+		}
+		if (!slot->scratch[index] || slot->scratch[index].length < scratchBytes) {
+			[slot->scratch[index] release];
+			slot->scratch[index] = [device newBufferWithLength:scratchBytes + scratchBytes / 4 options:MTLResourceStorageModePrivate];
+		}
+		result = [slot->structures[index] retain];
+		scratch = [slot->scratch[index] retain];
+	} else {
+		result = [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+		scratch = [device newBufferWithLength:scratchBytes options:MTLResourceStorageModePrivate];
+	}
 	if (result && scratch) {
 		result.label = label;
 		if (bytes) *bytes += (uint32_t)(result.allocatedSize + scratch.allocatedSize);
@@ -110,8 +230,48 @@ static id<MTLAccelerationStructure> actorBuildStructure(id<MTLDevice> device, id
 	[scratch release];
 	return result;
 }
+static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, GiActorFrame *f,
+                              GiPoolSlot *slot);
+static void giActorsRetainFrame(GiActorFrame *to, const GiActorFrame *from) {
+	*to = *from;
+	[to->leaf retain];
+	[to->scene retain];
+	[to->vertices retain];
+	[to->arguments retain];
+	[to->textures retain];
+}
 bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, GiActorFrame *f) {
 	if (!a || !a->count || !terrain || !terrain->scene || !cb) return false;
+	// The player's model alone, the same records as last frame, over the same terrain scene and camera offset: the same
+	// structures, untouched since (nothing builds into a cached slot).
+	// (Not over swaying plants: their posed leaves change every frame.)
+	bool alone = a->playerOnly == a->count && !terrain->windSources.count;
+	float side = terrain->params.info[0];
+	if (alone && a->cache.scene && a->cacheHash == a->playerHash && a->cacheTerrain == terrain->scene &&
+	    a->cacheLeaves == terrain->leaves && a->cacheSerial == terrain->serial && simd_equal(a->cacheGrid, cameraToGrid) &&
+	    a->cacheSide == side) {
+		giActorsRetainFrame(f, &a->cache);
+		f->buildMicros = 0;
+		return true;
+	}
+	if (a->cacheSlot || a->cache.scene) giActorsDropCache(a, cb);
+	GiPoolSlot *slot = giPoolTake(&a->pool);
+	bool built = giActorsBuildInto(a, terrain, cb, cameraToGrid, f, slot);
+	if (built && alone) {
+		giActorsRetainFrame(&a->cache, f);
+		a->cacheSlot = slot; // kept busy while cached
+		a->cacheHash = a->playerHash;
+		a->cacheTerrain = [terrain->scene retain];
+		a->cacheLeaves = [terrain->leaves retain];
+		a->cacheSerial = terrain->serial;
+		a->cacheGrid = cameraToGrid;
+		a->cacheSide = side;
+	} else
+		giPoolRelease(slot, cb);
+	return built;
+}
+static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, GiActorFrame *f,
+                              GiPoolSlot *slot) {
 	@autoreleasepool {
 		uint64_t start = a->measure ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 		uint32_t *allocation = a->measure ? &f->allocatedBytes : NULL;
@@ -125,9 +285,8 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 			[a->indices release];
 			a->indices = indices;
 		}
-		f->vertices = [a->device newBufferWithLength:a->bytes options:MTLResourceStorageModePrivate];
-		f->arguments = [a->device newBufferWithLength:32 + a->count * sizeof(GiActorDraw)
-		                                      options:MTLResourceStorageModeShared];
+		f->vertices = giPoolBuffer(a->device, slot, 0, a->bytes, MTLResourceStorageModePrivate);
+		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw), MTLResourceStorageModeShared);
 		if (!f->vertices || !f->arguments) goto failure;
 		simd_uint4 *header = f->arguments.contents;
 		*header = (simd_uint4){(uint32_t)terrain->leaves.count, a->count, 0, 0};
@@ -172,12 +331,11 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 		    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
 		primitive.geometryDescriptors = geometry;
 		primitive.usage = MTLAccelerationStructureUsagePreferFastBuild;
-		f->leaf = actorBuildStructure(a->device, cb, primitive, @"GI skinned entity triangles", allocation);
+		f->leaf = actorBuildStructure(a->device, cb, primitive, @"GI skinned entity triangles", allocation, slot, 0);
 		if (!f->leaf) goto failure;
 		size_t statics = terrain->leaves.count;
-		id<MTLBuffer> descriptors =
-		    [a->device newBufferWithLength:(statics + 1) * sizeof(MTLAccelerationStructureInstanceDescriptor)
-		                           options:MTLResourceStorageModeShared];
+		id<MTLBuffer> descriptors = giPoolBuffer(a->device, slot, 2, (statics + 1) * sizeof(MTLAccelerationStructureInstanceDescriptor),
+		                                         MTLResourceStorageModeShared);
 		if (!descriptors) goto failure;
 		MTLAccelerationStructureInstanceDescriptor *instances = descriptors.contents;
 		if (statics) memcpy(instances, terrain->instanceDescriptors.contents, statics * sizeof(*instances));
@@ -196,7 +354,7 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 		desc.instanceDescriptorBuffer = descriptors;
 		desc.instanceCount = statics + 1;
 		desc.usage = MTLAccelerationStructureUsagePreferFastBuild;
-		f->scene = actorBuildStructure(a->device, cb, desc, @"GI terrain and entity instances", allocation);
+		f->scene = actorBuildStructure(a->device, cb, desc, @"GI terrain and entity instances", allocation, slot, 1);
 		if (allocation) {
 			// Include both AS scratch buffers, the descriptor staging and reusable index allocation.
 			*allocation += (uint32_t)(f->vertices.allocatedSize + f->arguments.allocatedSize + descriptors.allocatedSize + a->indices.allocatedSize);
@@ -209,6 +367,264 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 		return true;
 	failure:
 		giActorsReleaseFrame(f);
+		return false;
+	}
+}
+
+struct GiPlayer {
+	id<MTLDevice> device;
+	id<MTLBuffer> indices;
+	id<MTLTexture> grey; // stands in for a draw whose texture Java could not find (texture 0)
+	void *vertices;
+	GiPlayerDrawInput draws[GI_PLAYER_DRAWS];
+	uint32_t quads, count;
+	GiPool pool;
+	// The last structure built, kept with its pool slot: a frame whose model (vertices and draws) is the same takes it
+	// instead of building it again, with this frame's camera offset in a fresh argument buffer if that moved.
+	GiPlayerFrame cache;
+	GiPoolSlot *cacheSlot;
+	uint64_t cacheHash;
+	void *cacheVertices; // the inputs it was built from, compared word by word before a reuse
+	GiPlayerDrawInput cacheDraws[GI_PLAYER_DRAWS];
+	uint32_t cacheQuads, cacheCount;
+	simd_float3 cacheGrid;
+	float cacheSide;
+};
+GiPlayer *giPlayerNew(id<MTLDevice> device) {
+	GiPlayer *p = calloc(1, sizeof(*p));
+	if (p) p->device = [device retain];
+	return p;
+}
+void giPlayerClear(GiPlayer *p) {
+	if (!p) return;
+	for (uint32_t i = 0; i < p->count; i++)
+		if (p->draws[i].texture) [(id<MTLTexture>)(uintptr_t)p->draws[i].texture release];
+	free(p->vertices);
+	p->vertices = NULL;
+	p->quads = p->count = 0;
+}
+static void giPlayerDropCache(GiPlayer *p, id<MTLCommandBuffer> cb) {
+	giPlayerReleaseFrame(&p->cache);
+	giPoolRelease(p->cacheSlot, cb);
+	p->cacheSlot = NULL;
+	free(p->cacheVertices);
+	p->cacheVertices = NULL;
+	p->cacheQuads = p->cacheCount = 0;
+}
+void giPlayerFree(GiPlayer *p) {
+	if (!p) return;
+	giPlayerClear(p);
+	giPlayerDropCache(p, nil);
+	giPoolFree(&p->pool);
+	[p->indices release];
+	[p->grey release];
+	[p->device release];
+	free(p);
+}
+uint32_t giPlayerQuads(GiPlayer *p) {
+	return p ? p->quads : 0;
+}
+int giPlayerSet(GiPlayer *p, const void *vertices, uint32_t quads, const GiPlayerDrawInput *draws, uint32_t count) {
+	if (!p) return 0;
+	giPlayerClear(p);
+	if (!vertices || !draws || !quads || quads > GI_PLAYER_QUADS || !count || count > GI_PLAYER_DRAWS) return 0;
+	for (uint32_t i = 0; i < count; i++) {
+		const GiPlayerDrawInput *d = &draws[i];
+		if (!d->quads || d->firstQuad > quads || d->quads > quads - d->firstQuad || !(d->cutoff >= 0 && d->cutoff <= 1))
+			return 0;
+	}
+	size_t bytes = (size_t)quads * 4 * GI_PLAYER_STRIDE;
+	p->vertices = malloc(bytes);
+	if (!p->vertices) return 0;
+	memcpy(p->vertices, vertices, bytes);
+	memcpy(p->draws, draws, count * sizeof(*draws));
+	for (uint32_t i = 0; i < count; i++)
+		if (p->draws[i].texture) [(id<MTLTexture>)(uintptr_t)p->draws[i].texture retain];
+	p->quads = quads;
+	p->count = count;
+	return 1;
+}
+static id<MTLTexture> giPlayerGrey(GiPlayer *p) {
+	if (!p->grey) {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB
+		                                                                              width:1 height:1 mipmapped:NO];
+		td.storageMode = MTLStorageModeShared;
+		td.usage = MTLTextureUsageShaderRead;
+		p->grey = [p->device newTextureWithDescriptor:td];
+		const uint8_t mid[4] = {128, 128, 128, 255};
+		[p->grey replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:mid bytesPerRow:4];
+	}
+	return p->grey;
+}
+static bool giPlayerHeadQuad(const float *quad) {
+	for (int k = 0; k < 4; k++) {
+		const float *v = quad + k * (GI_PLAYER_STRIDE / 4);
+		float y = v[1] + .12f;
+		if (v[1] < -.2f || v[0] * v[0] + y * y + v[2] * v[2] > .49f) return false;
+	}
+	return true;
+}
+uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool skipTapped) {
+	if (!p || !a || !p->count) return 0;
+	@autoreleasepool {
+		id<MTLBuffer> copy = [p->device newBufferWithLength:(NSUInteger)p->quads * 4 * GI_PLAYER_STRIDE
+		                                             options:MTLResourceStorageModeShared];
+		if (!copy) return 0;
+		uint8_t *out = copy.contents;
+		const uint8_t *in = p->vertices;
+		const size_t quadBytes = 4 * GI_PLAYER_STRIDE;
+		uint32_t written = 0, recorded = 0;
+		bool alone = a->count == 0;
+		uint64_t hash = 0xcbf29ce484222325ull ^ (firstPerson ? 1 : 0) ^ (skipTapped ? 2 : 0);
+		for (uint32_t i = 0; i < p->count; i++) {
+			const GiPlayerDrawInput *d = &p->draws[i];
+			if (skipTapped && (d->flags & 1u)) continue;
+			uint32_t first = written;
+			for (uint32_t q = d->firstQuad; q < d->firstQuad + d->quads; q++) {
+				if (firstPerson && giPlayerHeadQuad((const float *)(in + q * quadBytes))) continue;
+				memcpy(out + written++ * quadBytes, in + q * quadBytes, quadBytes);
+			}
+			if (written == first) continue;
+			id<MTLTexture> skin = d->texture ? (id<MTLTexture>)(uintptr_t)d->texture : giPlayerGrey(p);
+			if (skin && giActorsRecord(a, copy, first * quadBytes, written - first, GI_PLAYER_STRIDE, 12, 20, skin, d->cutoff)) {
+				recorded += written - first;
+				uint64_t record[3] = {(uint64_t)(uintptr_t)skin, ((uint64_t)first << 32) | (written - first), (uint64_t)giFloatBits(d->cutoff)};
+				hash = giWordsHash(record, sizeof(record), hash);
+			}
+		}
+		// The list holds the player's model alone: the actor frame may be the last one's if these records are the same.
+		a->playerOnly = alone ? a->count : 0;
+		a->playerHash = giWordsHash(out, written * quadBytes, hash);
+		[copy release];
+		return recorded;
+	}
+}
+void giPlayerReleaseFrame(GiPlayerFrame *f) {
+	[f->structure release];
+	[f->vertices release];
+	[f->arguments release];
+	[f->textures release];
+	memset(f, 0, sizeof(*f));
+}
+static bool giPlayerBuildInto(GiPlayer *p, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, float side, bool measure,
+                              GiPlayerFrame *f, GiPoolSlot *slot);
+bool giPlayerBuild(GiPlayer *p, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, float side, bool measure,
+                   GiPlayerFrame *f) {
+	if (!p || !p->count || !cb) return false;
+	// The same model as the cached structure's (camera-relative vertices and draws, word for word): that structure. Only
+	// the argument buffer carries the camera offset; if the offset moved, a copy with the new one.
+	size_t vertexBytes = (size_t)p->quads * 4 * GI_PLAYER_STRIDE;
+	if (p->cache.structure && p->cacheQuads == p->quads && p->cacheCount == p->count && p->cacheSide == side &&
+	    !memcmp(p->cacheDraws, p->draws, p->count * sizeof(*p->draws)) && !memcmp(p->cacheVertices, p->vertices, vertexBytes)) {
+		if (!simd_equal(p->cacheGrid, cameraToGrid)) {
+			id<MTLBuffer> moved = [p->device newBufferWithBytes:p->cache.arguments.contents length:p->cache.arguments.length
+			                                            options:MTLResourceStorageModeShared];
+			if (moved) {
+				*(simd_float4 *)((simd_uint4 *)moved.contents + 1) = (simd_float4){cameraToGrid.x, cameraToGrid.y, cameraToGrid.z, side};
+				[p->cache.arguments release];
+				p->cache.arguments = moved;
+				p->cacheGrid = cameraToGrid;
+			}
+		}
+		if (simd_equal(p->cacheGrid, cameraToGrid)) {
+			*f = p->cache;
+			[f->structure retain];
+			[f->vertices retain];
+			[f->arguments retain];
+			[f->textures retain];
+			f->buildMicros = 0;
+			return true;
+		}
+	}
+	if (p->cache.structure || p->cacheSlot) giPlayerDropCache(p, cb);
+	GiPoolSlot *slot = giPoolTake(&p->pool);
+	bool built = giPlayerBuildInto(p, cb, cameraToGrid, side, measure, f, slot);
+	void *copy = built ? malloc(vertexBytes) : NULL;
+	if (copy) {
+		memcpy(copy, p->vertices, vertexBytes);
+		p->cache = *f;
+		[p->cache.structure retain];
+		[p->cache.vertices retain];
+		[p->cache.arguments retain];
+		[p->cache.textures retain];
+		p->cacheSlot = slot; // kept busy while cached: nothing builds into it
+		p->cacheVertices = copy;
+		memcpy(p->cacheDraws, p->draws, p->count * sizeof(*p->draws));
+		p->cacheQuads = p->quads;
+		p->cacheCount = p->count;
+		p->cacheGrid = cameraToGrid;
+		p->cacheSide = side;
+	} else
+		giPoolRelease(slot, cb);
+	return built;
+}
+static bool giPlayerBuildInto(GiPlayer *p, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, float side, bool measure,
+                              GiPlayerFrame *f, GiPoolSlot *slot) {
+	@autoreleasepool {
+		uint64_t start = measure ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+		uint32_t largest = 0;
+		for (uint32_t i = 0; i < p->count; i++) largest = MAX(largest, p->draws[i].quads);
+		size_t indexBytes = largest * 6ull * sizeof(uint32_t);
+		if (p->indices.length < indexBytes) {
+			id<MTLBuffer> indices = [p->device newBufferWithLength:indexBytes options:MTLResourceStorageModeShared];
+			if (!indices) return false;
+			uint32_t *out = indices.contents;
+			const uint32_t corners[] = {0, 1, 2, 2, 3, 0};
+			for (uint32_t i = 0; i < largest * 6; i++) out[i] = 4 * (i / 6) + corners[i % 6];
+			[p->indices release];
+			p->indices = indices;
+		}
+		// Shared memory written once by the CPU (a slot the GPU is done with): the command buffer keeps both alive until it is.
+		NSUInteger vertexBytes = (NSUInteger)p->quads * 4 * GI_PLAYER_STRIDE;
+		f->vertices = giPoolBuffer(p->device, slot, 0, vertexBytes, MTLResourceStorageModeShared);
+		f->arguments = giPoolBuffer(p->device, slot, 1, 32 + p->count * sizeof(GiActorDraw), MTLResourceStorageModeShared);
+		if (!f->vertices || !f->arguments) goto failure;
+		memcpy(f->vertices.contents, p->vertices, vertexBytes);
+		simd_uint4 *header = f->arguments.contents;
+		*header = (simd_uint4){0, p->count, 0, 0};
+		*(simd_float4 *)(header + 1) = (simd_float4){cameraToGrid.x, cameraToGrid.y, cameraToGrid.z, side};
+		GiActorDraw *args = (GiActorDraw *)((simd_float4 *)(header + 1) + 1);
+		NSMutableArray *geometry = [NSMutableArray arrayWithCapacity:p->count];
+		NSMutableOrderedSet *textures = [NSMutableOrderedSet orderedSetWithCapacity:p->count];
+		for (uint32_t i = 0; i < p->count; i++) {
+			const GiPlayerDrawInput *d = &p->draws[i];
+			id<MTLTexture> skin = (id<MTLTexture>)(uintptr_t)d->texture;
+			if (!skin) {
+				skin = giPlayerGrey(p);
+				if (!skin) goto failure;
+			}
+			uint64_t offset = (uint64_t)d->firstQuad * 4 * GI_PLAYER_STRIDE;
+			MTLAccelerationStructureTriangleGeometryDescriptor *g = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+			g.vertexBuffer = f->vertices;
+			g.vertexBufferOffset = offset;
+			g.vertexStride = GI_PLAYER_STRIDE;
+			g.vertexFormat = MTLAttributeFormatFloat3;
+			g.indexBuffer = p->indices;
+			g.indexType = MTLIndexTypeUInt32;
+			g.triangleCount = 2 * d->quads;
+			g.opaque = NO;
+			[geometry addObject:g];
+			[textures addObject:skin];
+			bool srgb = skin.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB || skin.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+			args[i] = (GiActorDraw){f->vertices.gpuAddress + offset, skin.gpuResourceID._impl, GI_PLAYER_STRIDE,
+			                        12u | (srgb ? 0x80000000u : 0), 20, d->cutoff};
+		}
+		f->textures = [textures.array copy];
+		MTLPrimitiveAccelerationStructureDescriptor *primitive = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+		primitive.geometryDescriptors = geometry;
+		primitive.usage = MTLAccelerationStructureUsagePreferFastBuild;
+		uint32_t bytes = 0;
+		f->structure = actorBuildStructure(p->device, cb, primitive, @"GI player model for reflections", &bytes, slot, 0);
+		if (!f->structure) goto failure;
+		f->draws = p->count;
+		f->quads = p->quads;
+		if (measure) {
+			f->allocatedBytes = bytes + (uint32_t)(f->vertices.allocatedSize + f->arguments.allocatedSize + p->indices.allocatedSize);
+			f->buildMicros = (uint32_t)((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000);
+		}
+		return true;
+	failure:
+		giPlayerReleaseFrame(f);
 		return false;
 	}
 }

@@ -13,7 +13,13 @@
 		"GiSpriteAccess",
 		"PathGiHudMixin",
 		"PathGiScreenshotMixin",
-		"PathGiDebugMixin"
+		"PathGiDebugMixin",
+		"PathGiExplosionMixin",
+		"PathGiFireworksMixin",
+		"PathGiPlayerGeometryMixin",
+		"GiRenderTypeAccess",
+		"GiRenderSetupAccess",
+		"GiTextureBindingAccess"
 	],
 	"injectors": {
 		"defaultRequire": 1

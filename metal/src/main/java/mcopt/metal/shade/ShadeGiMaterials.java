@@ -18,6 +18,7 @@ import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CrossCollisionBlock;
 import net.minecraft.world.level.block.LeavesBlock;
@@ -57,8 +58,37 @@ final class ShadeGiMaterials {
 		}
 	}
 	static float linear(int component) { return LINEAR[component]; }
+	// mcopt.shade.ptgi.test.look.lamps (GiLampLight): the torch colour placed lights take their colour from, null while off.
+	// Set on the render thread before sections are scanned; a change invalidates them (lampRevision for the distant scene).
+	private static volatile float[] lampTorch;
+	private static volatile boolean lampLavaTorch;
+	// mcopt.shade.ptgi.test.look.falloff.level (0.5 to 3, default 1: physically scaled to the mod's lamp power), the player's
+	// "Traced lamp brightness" slider: one scale on every placed light's power. Inverse-square transport is unchanged.
+	static final String FALLOFF = "mcopt.shade.ptgi.test.look.falloff";
+	private static volatile float lampLevel = 1;
+	private static mcopt.metal.shade.light.GiLampLight lampTable;
+	static volatile int lampRevision;
+	private static mcopt.metal.shade.light.GiLampLight lamps() {
+		if (lampTable == null) lampTable = mcopt.metal.shade.light.GiLampLight.parse(ShadeMsl.resource("colorlight.metal"));
+		return lampTable;
+	}
+	/** Returns whether the placed lights' colours or level changed (sections must be written again). */
+	static boolean updateLamps(ShadeFrame frame) {
+		float[] torch = Live.b(mcopt.metal.shade.light.GiLampLight.KEY, false) ? frame.torchLight().clone() : null;
+		boolean lavaTorch = "torch".equals(Live.s(mcopt.metal.shade.light.GiLampLight.KEY + ".lava", "own"));
+		float level = Live.f(FALLOFF + ".level", 1f, .5f, 3f);
+		if (Arrays.equals(torch, lampTorch) && lavaTorch == lampLavaTorch && level == lampLevel) return false;
+		lampLavaTorch = lavaTorch;
+		lampLevel = level;
+		if (torch != null) lamps();
+		lampTorch = torch;
+		lampRevision++;
+		return true;
+	}
 	private record Face(float[] rgb, int tint, int detail, float[] emission) {}
-	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady, boolean emissive) {}
+	// builtin: the emission masks are ShadeGiEmission's (mcopt.shade.ptgi.test.materials), not a pack's.
+	// glowMask: the mean built-in mask over the faces that have one (ShadeGiMaterials.write's scale).
+	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady, boolean emissive, boolean builtin, float glowMask) {}
 
 	static void clear() {
 		modelSet = null;
@@ -69,6 +99,7 @@ final class ShadeGiMaterials {
 		colors.clear();
 		ShadeGiTextures.clear();
 		ShadeGiArchitecture.clear();
+		ShadeGiSurfaces.clear();
 	}
 
 	static boolean reloadChanged() {
@@ -102,19 +133,49 @@ final class ShadeGiMaterials {
 			float height = state.getFluidState().getHeight(level, pos);
 			cells.putFloat(offset+12, 4).putFloat(offset+28, Math.round(height*9)/9f);
 			float power = 2.4f * lightStrength;
+			float[] torch = lampTorch;
+			if (torch != null) {
+				// mcopt.shade.ptgi.test.look.lamps: the coloured-light table has no lava class, so lava keeps its own colour and takes
+				// only the rule's brightness, a torch's of level 15 (1.40 times its luminance without the switch); .lava=torch
+				// gives it the torch colour the raster's class 0 has, for comparison
+				float[] c = lamps().power(0, 15, torch, lightStrength, new float[3]);
+				if (!lampLavaTorch) {
+					float y = .2126f*c[0] + .7152f*c[1] + .0722f*c[2], own = .2126f + .7152f*.28f + .0722f*.045f;
+					c[0] = y/own; c[1] = .28f*y/own; c[2] = .045f*y/own;
+				}
+				cells.putFloat(offset+128, c[0]).putFloat(offset+132, c[1]).putFloat(offset+136, c[2]).putFloat(offset+140, 1);
+				return;
+			}
 			cells.putFloat(offset+128, power).putFloat(offset+132, .28f*power).putFloat(offset+136, .045f*power).putFloat(offset+140, 1);
 			return;
 		}
 		if (solid) {
 			float kind = cells.getFloat(offset+12);
 			boolean detailed = kind != 2;
-			boolean authored = kind == 1 && material.emissive && pbrStrength > 0;
+			// A built-in mask (ShadeGiEmission) applies to the block's light-emitting states only: an unlit redstone ore
+			// shares its texture with the lit one.
+			boolean builtin = material.builtin && state.getLightEmission() > 0;
+			boolean authored = kind == 1 && material.emissive && (builtin || (!material.builtin && pbrStrength > 0));
 			if (material.untinted != null) {
 				cells.put(offset, material.untinted, 0, 12);
 				cells.put(offset+FACE_OFFSET, material.untinted, FACE_OFFSET, 96);
 				if (authored) cells.put(offset+EMISSION_OFFSET, material.untinted, EMISSION_OFFSET, 12);
 			} else {
 				packFaces(cells, offset, material.faces, state, level, pos, authored);
+			}
+			if (authored && builtin) {
+				// The mask decides which texels of each glowing face carry its light; how much and in what colour stay the
+				// uniform emitter's U (the light level's power in ColorLights' colour, or the block's own as before). The
+				// GPU (giAuthoredPower, code 3) emits mask x sky.w x U, with sky.w one over the glowing faces' mean mask, so
+				// every glowing face emits on average what that face of the uniform block emitted: a block whose six faces
+				// glow casts the same light as before, a furnace lights what is in front of it as before and its back and
+				// sides stay dark. The emission slots keep U, the light-selection weight. The visible face shows U's glow on
+				// the glowing texels only (ptgi_compose.metal).
+				float[] uniform = uniformEmission(cells, offset, state, true, lightStrength);
+				float scale = material.glowMask > 1e-6f ? 1 / material.glowMask : 0;
+				cells.putFloat(offset+28, scale).putFloat(offset+140, 3);
+				for (int k=0; k<3; k++) cells.putFloat(offset+EMISSION_OFFSET+k*4, scale > 0 ? uniform[k] : 0);
+				return;
 			}
 			if (authored) {
 				// GI_SURFACE_POWER × pi converts the emitter's sampled power to emitted radiance.
@@ -131,10 +192,24 @@ final class ShadeGiMaterials {
 				for (int i = 0; i < FACES.length; i++) cells.putFloat(offset+FACE_OFFSET+i*16+12, 1);
 			}
 		}
+		float[] uniform = uniformEmission(cells, offset, state, solid, lightStrength);
+		if (uniform == null) return;
+		cells.putFloat(offset+EMISSION_OFFSET, uniform[0]).putFloat(offset+132, uniform[1]).putFloat(offset+136, uniform[2]).putFloat(offset+140, 1);
+	}
+
+	// A light source's uniform emission: its light level's power in the block's palette colour (or the colour of its
+	// faces, written before this), or null for a block that emits no light.
+	private static float[] uniformEmission(ByteBuffer cells, int offset, BlockState state, boolean solid, float lightStrength) {
 		int emission = state.getLightEmission();
-		if (emission == 0) return;
+		if (emission == 0) return null;
+		float[] torch = lampTorch;
+		if (torch != null) {
+			// mcopt.shade.ptgi.test.look.lamps: the untraced coloured lighting's colour and level for this light (GiLampLight)
+			return lamps().power(mcopt.metal.shade.light.ColorLights.emitterClass(state.getBlock()), emission, torch, lightStrength * lampLevel, new float[3]);
+		}
 
 		float[] palette = mcopt.metal.shade.light.ColorLights.emitterColor(state.getBlock());
+		if (palette == null) palette = GiDimensions.emitterColor(state.getBlock()); // null unless the dimensions switch is on
 		float r, g, b;
 		if (palette != null) {
 			r = palette[0]; g = palette[1]; b = palette[2];
@@ -148,7 +223,8 @@ final class ShadeGiMaterials {
 		}
 		float levelFraction = emission / 15f;
 		float power = 2.4f * levelFraction * levelFraction * lightStrength;
-		cells.putFloat(offset+EMISSION_OFFSET, r*power).putFloat(offset+132, g*power).putFloat(offset+136, b*power).putFloat(offset+140, 1);
+		if (lampLevel != 1) power *= lampLevel; // mcopt.shade.ptgi.test.look.falloff.level
+		return new float[] {r*power, g*power, b*power};
 	}
 
 	static boolean updateWater() {
@@ -234,6 +310,38 @@ final class ShadeGiMaterials {
 		}
 	}
 
+	/**
+	 * The traced glass mirror's glass kinds (GiGlassIds in ptgi_glass_reflections.metal): a byte per block state id, up to the
+	 * highest glass state, with bits 0-1 block 1 or pane 2, bit 2 stained or tinted, bits 4-7 a pane state's arms (west 1,
+	 * east 2, north 4, south 8, as writeGlass packs them). It names every glass of the game, because the cells do not mark
+	 * all of it: clear glass and dry clear panes have no density, and neither have the stained glasses whose texture leaves
+	 * no colour to absorb (white, light grey, grey), so writeGlass leaves their cells empty. Block state ids stay the same
+	 * for the game.
+	 */
+	static byte[] glassIds() {
+		var kinds = new java.util.HashMap<Integer, Integer>();
+		int highest = -1;
+		for (Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+			boolean pane = block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock;
+			boolean stained = block instanceof StainedGlassBlock || block instanceof TintedGlassBlock || block instanceof StainedGlassPaneBlock;
+			if (!pane && !stained && block != Blocks.GLASS) continue;
+			for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+				int kind = (pane ? 2 : 1) | (stained ? 4 : 0);
+				if (pane) {
+					int arms = (state.getValue(CrossCollisionBlock.WEST) ? 1 : 0) | (state.getValue(CrossCollisionBlock.EAST) ? 2 : 0)
+						| (state.getValue(CrossCollisionBlock.NORTH) ? 4 : 0) | (state.getValue(CrossCollisionBlock.SOUTH) ? 8 : 0);
+					kind |= arms << 4;
+				}
+				int id = Block.getId(state);
+				kinds.put(id, kind);
+				highest = Math.max(highest, id);
+			}
+		}
+		byte[] out = new byte[highest + 1];
+		kinds.forEach((id, kind) -> out[id] = (byte) (int) kind);
+		return out;
+	}
+
 	private static float smooth(float a, float b, float value) {
 		float t = Math.clamp((value-a)/(b-a), 0f, 1f);
 		return t*t*(3-2*t);
@@ -294,6 +402,9 @@ final class ShadeGiMaterials {
 	private static Material model(BlockState state, boolean detailedFaces) {
 		Face[] faces = new Face[6];
 		Arrays.fill(faces, UNKNOWN);
+		boolean builtin = false;
+		float glowMask = 0;
+		int glowFaces = 0;
 		try {
 			var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
 			List<BlockStateModelPart> parts = new ArrayList<>();
@@ -317,6 +428,11 @@ final class ShadeGiMaterials {
 				int detail = detailedFaces && count == 1 && (state.isSolidRender() || state.getBlock() instanceof LeavesBlock) ? ShadeGiTextures.register(faceQuad, mean) : 1;
 				float[] emission = detailedFaces ? (detail >= 2 ? ShadeGiTextures.emission(sprite) : null)
                         : farEmission.computeIfAbsent(sprite, ShadeGiTextures::meanEmission);
+				if (detailedFaces && detail >= 2 && ShadeGiTextures.builtinEmission(sprite)) {
+                	builtin = true;
+                	glowMask += ShadeGiTextures.maskMean(sprite);
+                	glowFaces++;
+				}
 				faces[i] = new Face(mean, faceQuad == null ? -1 : faceQuad.materialInfo().tintIndex(), detail, emission);
 			}
 		} catch (RuntimeException ignored) {
@@ -329,7 +445,7 @@ final class ShadeGiMaterials {
 			untinted = new byte[STRIDE];
 			packFaces(ByteBuffer.wrap(untinted).order(ByteOrder.LITTLE_ENDIAN), 0, faces, state, null, null, emissive);
 		}
-		return new Material(faces, untinted, detailed, emissive);
+		return new Material(faces, untinted, detailed, emissive, builtin, glowFaces > 0 ? glowMask / glowFaces : 0);
 	}
 
 	static float[] mean(TextureAtlasSprite sprite) {

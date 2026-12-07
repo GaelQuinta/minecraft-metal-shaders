@@ -165,15 +165,60 @@ extern id<MTLTexture> mc_gipixel_water_light(void);
 id<MTLTexture> mc_water_gi_light(void) {
 	return water && water->params.state[0] > 0.5f ? mc_gipixel_water_light() : nil;
 }
+// The traced water mirror (mcopt.shade.ptgi.test.reflections), only beside the transported light above.
+extern id<MTLTexture> mc_gipixel_water_reflection(void);
+id<MTLTexture> mc_water_gi_reflection(void) {
+	return mc_water_gi_light() ? mc_gipixel_water_reflection() : nil;
+}
+// The refracted view through water (mcopt.shade.ptgi.test.refraction) and the caustics variant (.caustics), likewise.
+extern id<MTLTexture> mc_gipixel_water_refraction(void);
+extern int mc_gipixel_water_caustics(void);
+id<MTLTexture> mc_water_gi_refraction(void) {
+	return mc_water_gi_light() ? mc_gipixel_water_refraction() : nil;
+}
+int mc_water_gi_caustics(void) {
+	return mc_water_gi_light() && mc_gipixel_water_caustics();
+}
+// The still water above each column (mcopt.shade.ptgi.test.refraction) for the sun under water in every shaded terrain
+// pass, with its world corner (xyz, w the side) for fragment buffer 25.
+extern id<MTLTexture> mc_gipixel_water_columns(float *origin);
+id<MTLTexture> mc_water_gi_columns(void) {
+	return water ? mc_gipixel_water_columns(NULL) : nil;
+}
+// The traced glass mirror (mcopt.shade.ptgi.test.reflections.glass) for stained glass, with or without water in the scene.
+extern id<MTLTexture> mc_gipixel_glass_reflection(void), mc_gipixel_glass_info(void);
+extern id<MTLTexture> mc_gipixel_translucent_volume(void);
+id<MTLTexture> mc_water_gi_glass(void) {
+	return water && water->params.state[0] > 0.5f ? mc_gipixel_glass_reflection() : nil;
+}
 
 void mc_water_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	WaterState *s = water;
+	// The light volume for translucent surfaces and particles (mcopt.shade.ptgi.test.translucents, mcgitranslucent.h), with
+	// or without the water module.
+	id<MTLTexture> translucent = r ? mc_gipixel_translucent_volume() : nil;
+	if (translucent) [r setFragmentTexture:translucent atIndex:38];
 	if (!r || !s) return;
 	int valid = s->params.state[0] > 0.5f;
 	[r setFragmentTexture:valid ? s->color : s->dummyColor atIndex:18];
 	id<MTLTexture> traced = mc_water_gi_light();
 	if (traced) [r setFragmentTexture:traced atIndex:32];
+	id<MTLTexture> mirror = mc_water_gi_reflection();
+	if (mirror) [r setFragmentTexture:mirror atIndex:33];
+	id<MTLTexture> bent = mc_water_gi_refraction();
+	if (bent) [r setFragmentTexture:bent atIndex:36];
+	float columnsOrigin[4];
+	id<MTLTexture> columns = mc_gipixel_water_columns(columnsOrigin);
+	if (columns) {
+		[r setFragmentTexture:columns atIndex:37];
+		[r setFragmentBytes:columnsOrigin length:sizeof(columnsOrigin) atIndex:25];
+	}
+	id<MTLTexture> glass = mc_water_gi_glass();
+	if (glass) {
+		[r setFragmentTexture:glass atIndex:34];
+		[r setFragmentTexture:mc_gipixel_glass_info() atIndex:35];
+	}
 	[r setFragmentTexture:valid ? s->depth : s->dummyDepth atIndex:19];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? s->waves : s->dummyColor atIndex:20];
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? (s->detailBaked && s->detail ? s->detail : s->waves) : s->dummyColor atIndex:22];

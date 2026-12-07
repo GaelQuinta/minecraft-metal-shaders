@@ -219,7 +219,9 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 			 destinationOffset:0
 						  size:view->faces.length];
 	[attributes endEncoding];
-	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	// (timed with the refits below: the readout's "refits" is the whole plant pose, the sway kernel and the structures)
+	MTLComputePassDescriptor *posing = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_PLANTS, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = posing ? [cb computeCommandEncoderWithDescriptor:posing] : [cb computeCommandEncoder];
 	[c setComputePipelineState:s->windPipeline];
 	[c setBytes:sway length:240 atIndex:3];
 	[c setBuffer:slot->posedFaces offset:0 atIndex:4];

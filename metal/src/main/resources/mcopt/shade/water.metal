@@ -40,6 +40,18 @@
 // Only a translucent pass with resolved underwater GI has a light texture.
 constant bool WATER_GI_SET [[function_constant(43)]];
 constant bool waterGiEnabled = is_function_constant_defined(WATER_GI_SET) && WATER_GI_SET;
+// Only while the traced water mirror runs (mcopt.shade.ptgi.test.reflections, a preview): its trace-grid texture at
+// texture(33) (ptgi_water_reflections.metal has the encoding). Without it this variant is the one above, code for code.
+constant bool WATER_REFLECT_SET [[function_constant(44)]];
+constant bool waterReflectEnabled = is_function_constant_defined(WATER_REFLECT_SET) && WATER_REFLECT_SET;
+// Only while the traced refraction runs (mcopt.shade.ptgi.test.refraction): its trace-grid texture at texture(36)
+// (ptgi_water_refraction.metal has the encoding). Without it this variant is the one above, code for code.
+constant bool WATER_REFRACT_SET [[function_constant(63)]];
+constant bool waterRefractEnabled = is_function_constant_defined(WATER_REFRACT_SET) && WATER_REFRACT_SET;
+// mcopt.shade.ptgi.test.caustics: the caustics on the bottom seen through the surface follow the sun's refracted direction
+// and keep the light's mean (shadeWaterCausticsGi). Without it the caustics are the author's, code for code.
+constant bool WATER_CAUSTICS_SET [[function_constant(65)]];
+constant bool waterCausticsEnabled = is_function_constant_defined(WATER_CAUSTICS_SET) && WATER_CAUSTICS_SET;
 
 #endif
 // (FT2.6) the live pricing / A/B switches (shade_common.metal SHADE_WDEV_IS): this module's flag defines (SHADE_WDEV_ON among them)
@@ -2527,6 +2539,67 @@ static float shadeWaterCaustics(float3 pf, float dy, constant ShadeFrame &f, con
 	float kk = min(dy, 5.0) * 0.25 * 3.2 * wp.tune.x * (1.0 + 0.8 * wp.state.z) * soft;
 	return shadeCausticFocus(x, shadeWaterTime(f), kk);
 }
+#ifdef MCOPT_GI
+// (mcopt.shade.ptgi.test.caustics) The same caustics with the sun's direction in the water (Snell at the author's index,
+// 1.333, as shadeWaterBelow refracts) for the up-sun walk to where its rays crossed the surface, and divided by their mean
+// at this kk (shadeCausticMean), so that over a patch of bottom they move light without adding or taking any.
+static float shadeWaterCausticsGi(float3 pf, float dy, constant ShadeFrame &f, constant ShadeWaterParams &wp, float3 l, float soft) {
+	float3 lw = l.y > 0.0 && l.y < 0.9999 ? -refract(-l, float3(0.0, 1.0, 0.0), 1.0 / 1.333) : l;
+	float2 x = shadeWaterXZ(pf.xz + lw.xz / max(lw.y, 0.25) * dy, f);
+	float kk = min(dy, 5.0) * 0.25 * 3.2 * wp.tune.x * (1.0 + 0.8 * wp.state.z) * soft;
+	return shadeCausticFocus(x, shadeWaterTime(f), kk) / shadeCausticMean(kk);
+}
+// (mcopt.shade.ptgi.test.refraction) The traced refraction's four trace texels around this fragment whose surface is this
+// fragment's (by height relative to the eye) and whose ray is of the kind asked for: bent through the surface, or reflected
+// whole (tir). on, lit and sky are the bilinear weights of the texels whose hit is on screen, lit off screen, or the sky;
+// offset and light their means; path and fade the means over the on-screen and lit texels.
+struct ShadeWaterRefracted {
+	float on, lit, sky;
+	float2 offset;
+	float3 light;
+	float path, fade;
+};
+static ShadeWaterRefracted shadeWaterRefractRead(texture2d<half> t, float2 pixel, float2 size, float heightToEye, bool tir) {
+	ShadeWaterRefracted r;
+	r.on = r.lit = r.sky = r.path = r.fade = 0.0;
+	r.offset = 0.0;
+	r.light = 0.0;
+	float2 grid = float2(t.get_width(), t.get_height() / 2);
+	float2 tp = pixel * grid / size - 0.5;
+	uint extra = uint(grid.y);
+	float2 b0 = floor(tp), fr = tp - b0;
+	float taken = 0.0;
+	for (int k = 0; k < 4; k++) {
+		int2 o = int2(k & 1, k >> 1);
+		uint2 q = uint2(clamp(int2(b0) + o, int2(0), int2(grid) - 1));
+		float wk = (o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y);
+		half4 a = t.read(q);
+		if (wk <= 0.0 || a.a == 0.0h || abs(float(a.a) - heightToEye) > 0.06) continue;
+		half4 e = t.read(q + uint2(0, extra));
+		if ((e.a < 0.0h) != tir) continue;
+		if (a.r >= 0.0h) {
+			r.light += float3(a.rgb) * wk;
+			r.lit += wk;
+		} else if (a.r < -2.5h) {
+			r.offset += float2(e.rg) * wk;
+			r.on += wk;
+		} else {
+			if (a.r > -1.5h) r.sky += wk;
+			continue;
+		}
+		r.path += float(e.b) * wk;
+		r.fade += abs(float(e.a)) * wk;
+		taken += wk;
+	}
+	if (r.on > 0.0) r.offset /= r.on;
+	if (r.lit > 0.0) r.light /= r.lit;
+	if (taken > 0.0) {
+		r.path /= taken;
+		r.fade /= taken;
+	}
+	return r;
+}
+#endif
 
 // The shore foam's patches (shadeWaterAbove): the edge's foam cut into drifting patches, only over a floor that faces up, fading
 // with distance.
@@ -2585,7 +2658,8 @@ static inline float3 shadeWaterMirrorN(float3 n, float3 nFace, float calm, float
 // water itself (draw with alpha 1). Radiance before exposure, without air fog between the camera and the surface.
 static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
 #ifdef MCOPT_GI
-                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi SHADE_RH_PARAMS) {
+                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi,
+                              texture2d<half> waterReflect, texture2d<half> waterRefract SHADE_RH_PARAMS) {
 #else
                               texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS) {
 #endif
@@ -2641,6 +2715,11 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #endif
 	float fres = min(shadeWaterFresnel(cosV) * wp.tune.z, 1.0); // (1.2.7, audit B12: the Reflections slider above 100 % made the
 	// mix below extrapolate, the water brighter than the sky it mirrors, a white band toward the horizon)
+#ifdef MCOPT_GI
+	// mcopt.shade.ptgi.test.reflections.strength, a look option (0, physical, by default): with the traced mirror the water
+	// reflects at least this share, in percent from bit 5 of giControl.y (ShadePixelGi; bit 4 is rough metals).
+	if (waterReflectEnabled && w.look != nullptr) fres = max(fres, min(float(uint(w.look->giControl.y) >> 5u) * 0.01, 1.0));
+#endif
 #ifdef SHADE_LEAN_ABOVE
 #ifdef SHADE_WATER_SWELL
 	float3 rr = reflect(v, shadeWaterMirrorN(n, w.nFace, SHADE_MIRROR_CALM(wp, w), sw, wp.swell3.x)); // (2026-11-02: the swell at its own share)
@@ -2650,6 +2729,61 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	rr = normalize(float3(rr.x, max(rr.y, 0.01), rr.z));
 	float4 dcRr = f.viewProj * float4(rr, 0.0); // (2.0.1 opt) shared by shadeWaterPanoWanted and shadeWaterSkyRefl
 #endif
+#ifdef MCOPT_GI
+	// The traced mirror (top faces): the four nearest trace texels whose water surface is this fragment's, by height
+	// relative to the eye. Their terrain hits replace the screen-space hit; their sky keeps the sky term below. Near the
+	// traced volume's side the hits fade into the screen-space hit (tracedFade, from the texture's second grid). A quad
+	// whose four lanes all have it at full share skips the screen-space march.
+	float3 traced = 0.0;
+	float tracedHit = 0.0, tracedFade = 1.0;
+	bool tracedValid = false, tracedQuad = false;
+	if (waterReflectEnabled) {
+		if (top) {
+			float2 grid = float2(waterReflect.get_width(), waterReflect.get_height() / 2);
+			float2 size = shadeWaterRenderSize(f, float2(scene.get_width(), scene.get_height()));
+			float2 tp = w.pixel * grid / size - 0.5;
+			uint extra = uint(grid.y);
+#ifdef SHADE_LEAN_ABOVE
+			// Ripples: the traced image is a flat mirror's. The ripple turns the mirrored ray to rr, and the point it meets t
+			// beyond the surface shows in the flat mirror where the eye sees that point's image below the plane: look up
+			// there. t from the nearest texel's share of the way (t / (dist + t)); the shift is at most 3% of the screen.
+			uint2 c0 = uint2(clamp(int2(round(tp)), int2(0), int2(grid) - 1));
+			half4 c = waterReflect.read(c0);
+			float share = float(waterReflect.read(c0 + uint2(0, extra)).g);
+			if (c.a < 0.0h && c.r >= 0.0h && abs(float(c.a) - pe.y) <= 0.06 && share > 0.0) {
+				float t = min(dist * share / max(1.0 - share, 1e-3), 128.0);
+				float3 x = w.p + rr * t;
+				x.y = 2.0 * w.p.y - x.y;
+				float4 a = f.viewProj * float4(x, 1.0), b = f.viewProj * float4(w.p, 1.0);
+				float2 shift = (a.xy / max(a.w, 1e-4) - b.xy / max(b.w, 1e-4)) * 0.5 * size;
+				float len = length(shift);
+				if (len > 0.01) tp += shift * (min(len, 0.03 * size.y) / len) * grid / size;
+			}
+#endif
+			float2 b0 = floor(tp), fr = tp - b0;
+			float hits = 0.0, skies = 0.0, fades = 0.0;
+			for (int k = 0; k < 4; k++) {
+				int2 o = int2(k & 1, k >> 1);
+				uint2 q = uint2(clamp(int2(b0) + o, int2(0), int2(grid) - 1));
+				float wk = (o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y);
+				half4 t = waterReflect.read(q);
+				if (wk <= 0.0 || t.a >= 0.0h || abs(float(t.a) - pe.y) > 0.06) continue;
+				if (t.r >= 0.0h) {
+					traced += float3(t.rgb) * wk;
+					hits += wk;
+					fades += float(waterReflect.read(q + uint2(0, extra)).r) * wk;
+				} else if (t.r > -1.5h) skies += wk;
+			}
+			tracedValid = hits + skies >= 0.5;
+			if (tracedValid) {
+				tracedHit = hits / (hits + skies);
+				tracedFade = (fades + skies) / (hits + skies);
+				traced /= max(hits, 1e-6);
+			}
+		}
+		tracedQuad = shadeQuadMin(tracedValid && tracedFade > 0.999 ? 1.0 : 0.0) > 0.5;
+	}
+#endif
 	float tHit = -1.0; // (candidate 7) the SSR hit's distance along the mirrored ray (-1: the sky, or no march)
 #if defined(SHADE_SSR) && defined(SHADE_LEAN_ABOVE)
 	float4 ssrHit = float4(0.0);
@@ -2658,12 +2792,20 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #ifdef SHADE_WFAR_SSR
 	// (1.2.9 far water) the near draw's scene reflections fade out toward D; quads wholly past it don't march
 	float farSsr = 1.0 - farT, farQ = shadeQuadMax(farSsr);
+#ifdef MCOPT_GI
+	if (!tracedQuad && !SHADE_FAR_NOSSR && farQ > 0.0 && fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) {
+#else
 	if (!SHADE_FAR_NOSSR && farQ > 0.0 && fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) {
+#endif
 		ssrHit = shadeSsrT(w.p + n * 0.02, rr, w.pixel, wp.tune.y, w.exposure, w.prevExposure, f, w.look, scene, depth, prev, hz, tHit, wp.mirror.y, top ? wp.mirror.z : 0.0, w.res, 0, true, dcRr);
 		ssrW = ssrHit.a * smoothstep(0.022, 0.03, fq) * farSsr;
 	}
 #else
+#ifdef MCOPT_GI
+	if (!tracedQuad && fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) { // (1.1) tune.y 0: the player turned screen reflections off
+#else
 	if (fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) { // (1.1) tune.y 0: the player turned screen reflections off
+#endif
 		ssrHit = shadeSsrT(w.p + n * 0.02, rr, w.pixel, wp.tune.y, w.exposure, w.prevExposure, f, w.look, scene, depth, prev, hz, tHit, wp.mirror.y, top ? wp.mirror.z : 0.0, w.res, int(wp.far.z), true, dcRr);
 		ssrW = ssrHit.a * smoothstep(0.022, 0.03, fq);
 	}
@@ -2698,9 +2840,47 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			wR = w0;
 		}
 	}
+#ifdef MCOPT_GI
+	// The traced refraction (constant 63, ptgi_water_refraction.metal): the flat surface's bend, found by a traced ray, on
+	// top of the ripple shift above. Where the eye sees the bent ray's hit on screen the lookup moves by the traced offset
+	// (faded out over the traced volume's last 3 blocks, to the lookup above), and the path in the water is the bent ray's;
+	// an off-screen hit brings its traced light. Without a texel of it (no trace, or deferred) everything here is as above.
+	// The player's refraction (user1.w, his Refraction slider) governs it as it does his shift: 0 none, his strength scales it.
+	ShadeWaterRefracted bent;
+	bent.on = bent.lit = 0.0;
+	float bendScale = w.look != nullptr ? max(w.look->user1.w, 0.0) : 1.0;
+	if (waterRefractEnabled && top && bendScale > 0.0) {
+		bent = shadeWaterRefractRead(waterRefract, w.pixel, size, pe.y, false);
+		bent.fade *= min(bendScale, 1.0);
+		if (bent.on >= 0.5) {
+			float2 uvT = clamp(uvR + bent.offset * (bent.fade * max(bendScale, 1.0)) / size, 0.5 / size, 1.0 - 0.5 / size);
+			float wT = shadeWaterSceneW(depth, uint2(uvT * size), f);
+			if (wT >= wSurf) {
+				uvR = uvT;
+				wR = wT;
+			} else bent.on = 0.0; // (in front of the water there: the lookup above)
+		}
+	}
+	bool bentLit = bent.lit >= 0.5 && bent.on < 0.5 && bent.fade >= 0.5;
+#endif
 	bool hasFloor = wR < SHADE_WATER_SKY_W; // something behind the water (else the sky: deep water to the horizon)
 	float lView = hasFloor ? max(wR - wSurf, 0.0) * dist / max(wSurf, 1e-3) : 1e4;
 	float dy = top ? lView * saturate(-v.y) : lView * 0.5;
+#ifdef MCOPT_GI
+	float3 bedPoint = w.p + v * lView; // where the caustics fall: along the view, or the bent ray
+	if (bent.on >= 0.5 || bentLit) {
+		// The bend moves where the bottom appears, not how much water the author's model puts in front of it: the bent hit's
+		// depth under the surface (the bent ray by the author's index, shadeWaterBelow's) goes through his own geometry,
+		// the view's slant to that depth, so a flat bottom at a given depth keeps his absorption and in-scattering exactly.
+		float3 t = refract(v, float3(0.0, 1.0, 0.0), 1.0 / 1.333);
+		float depthUnder = bent.path * saturate(-t.y);
+		float slant = depthUnder / max(saturate(-v.y), 0.05);
+		lView = bentLit ? slant : mix(lView, slant, bent.fade);
+		dy = bentLit ? depthUnder : mix(dy, depthUnder, bent.fade);
+		hasFloor = true;
+		bedPoint = w.p + t * bent.path;
+	}
+#endif
 	half3 sigmaA = half3(shadeWaterSigmaA(w.tint));
 	if (w.look != nullptr) {
 		float4 uw = w.look->vl;
@@ -2737,6 +2917,10 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			tracedBottom = min(bottom, shadeWaterSceneRadiance(waterGi.sample(shadeWaterLinear, uvR * size / giSize).rgb, w.exposure));
 			bottom -= tracedBottom;
 		}
+		if (bentLit) { // an off-screen hit of the bent ray: all of it traced light, which already crossed the water to it
+			bottom = 0.0;
+			tracedBottom = bent.light;
+		}
 #endif
 #if defined(SHADE_CAUSTICS) && !defined(SHADE_PRICE_NOCAUSTICS)
 		if (!SHADE_FAR_NOCAUS && top && wp.tune.w > 0.0 && dy > 0.05 && dy < 18.0) {
@@ -2748,9 +2932,21 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			float fade = light * exp(-dy * 0.2) * saturate(dy * 3.0) * lod.y;
 			if (fade > 0.02) {
 				float3 cl = sunL >= torchL ? f.lightDirWorld.xyz : float3(0.0, 1.0, 0.0);
+#ifdef MCOPT_GI
+				float g = 0.75 * fade * wp.tune.w;
+				if (waterCausticsEnabled) {
+					// energy-kept: the focus over its mean, one gain both ways (his bright lines' gain, at most 1, so never negative)
+					float c = shadeWaterCausticsGi(bedPoint, dy, f, wp, cl, lod.x);
+					bottom *= 1.0 + (c - 1.0) * min(g * max(wp.mirror.w, 0.0), 1.0);
+				} else {
+					float c = shadeWaterCaustics(bedPoint, dy, f, wp, cl, lod.x), e = c * 0.8 - 1.0;
+					bottom *= 1.0 + e * (e > 0.0 ? min(g * wp.mirror.w, 3.0) : min(g, 1.0));
+				}
+#else
 				float c = shadeWaterCaustics(w.p + v * lView, dy, f, wp, cl, lod.x);
 				float g = 0.75 * fade * wp.tune.w, e = c * 0.8 - 1.0;
 				bottom *= 1.0 + e * (e > 0.0 ? min(g * wp.mirror.w, 3.0) : min(g, 1.0));
+#endif
 			}
 		}
 #endif
@@ -2798,6 +2994,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #else
 	bool needSkyRefl = true;
 #endif
+#ifdef MCOPT_GI
+	if (tracedValid) needSkyRefl = tracedHit < 0.999 || tracedFade < 0.999;
+#endif
 	float3 refl = 0.0;
 	if (needSkyRefl) {
 #ifdef SHADE_WOFF_REFL
@@ -2826,6 +3025,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			refl = mix(refl, env, float(w.cave.z));
 		}
 	}
+#ifdef MCOPT_GI
+	float3 skyRefl = refl;
+#endif
 	float hitWeight = 0.0;
 #ifdef SHADE_SSR
 #ifdef SHADE_LEAN_ABOVE
@@ -2835,12 +3037,23 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	// looking steeply down (within ~45 degrees of straight down) the surface reflects 2% and what it would mirror is mostly
 	// behind the camera: no march there, faded in up to ~50 degrees (quad-uniform: SSR's lanes work together)
 	float fq = shadeQuadMax(shadeWaterFresnel(cosV));
+#ifdef MCOPT_GI
+	if (!tracedQuad && fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) { // (1.1) tune.y 0: the player turned screen reflections off
+#else
 	if (fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) { // (1.1) tune.y 0: the player turned screen reflections off
+#endif
 		float4 hit = shadeSsrT(w.p + n * 0.02, rr, w.pixel, wp.tune.y, w.exposure, w.prevExposure, f, w.look, scene, depth, prev, hz, tHit, wp.mirror.y);
 		hitWeight = hit.a * smoothstep(0.022, 0.03, fq);
 		refl = mix(refl, hit.rgb, hitWeight);
 	}
 #endif
+#endif
+#ifdef MCOPT_GI
+	if (tracedValid) { // traced terrain in place of the screen-space hit; the traced sky share keeps the sky term
+		refl = mix(refl, mix(skyRefl, traced, tracedHit), tracedFade); // (near the volume's side, toward the screen-space hit)
+		hitWeight = mix(hitWeight, tracedHit, tracedFade);
+		if (tracedFade > 0.999) tHit = -1.0; // (the reflection history reprojects it as sky: P1 keeps no hit distance)
+	}
 #endif
 #ifdef SHADE_WATER_RHIST
 	// (2026-11-06; work/notes/2026-11-06/research-taa-flicker.md fix 2, after Frostbite's SSSR "reflection depth" reprojection and NRD's
@@ -3017,8 +3230,14 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 // above, refracted (the scene copy, or the sky where the copy has none); outside it total internal reflection mirrors the
 // water below (SSR into the underwater scene, else the water's own colour). The vanilla underwater fog then applies
 // between the camera and the surface (shadeFinish).
+#ifdef MCOPT_GI
+static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
+                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz,
+                              texture2d<half> waterRefract) {
+#else
 static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
                               texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz) {
+#endif
 	float3 pe = w.p - shadeEye(f.invViewProj); // from the eye: view bobbing moves it (shade_common.metal)
 	float dist = length(pe);
 	float3 v = pe / max(dist, 1e-4);
@@ -3034,15 +3253,39 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	float2 tex = float2(scene.get_width(), scene.get_height());
 	float2 size = shadeWaterRenderSize(f, tex);
 	float2 uv = w.pixel / size;
+#ifdef MCOPT_GI
+	// The traced refraction (constant 63, ptgi_water_refraction.metal): the flat surface's window and total reflection
+	// found by traced rays, on top of the ripples' tilt here. Inside the window the lookup moves by the traced offset of a
+	// hit the eye sees on screen, or takes an off-screen hit's traced light; outside it the reflected water below is the
+	// traced hit seen through the water's own colour over its path. Without a texel of the kind, as the author has it.
+	// (governed by the player's Refraction slider, user1.w, as from above: 0 none)
+	ShadeWaterRefracted window, whole;
+	window.on = window.lit = window.sky = whole.on = whole.lit = 0.0;
+	float bendScale = w.look != nullptr ? max(w.look->user1.w, 0.0) : 1.0;
+	if (waterRefractEnabled && bendScale > 0.0) {
+		window = shadeWaterRefractRead(waterRefract, w.pixel, size, pe.y, false);
+		whole = shadeWaterRefractRead(waterRefract, w.pixel, size, pe.y, true);
+		window.fade *= bendScale;
+		whole.fade *= min(bendScale, 1.0);
+	}
+#endif
 	// the world above through the window: the copy behind the surface, shifted by the waves' tilt
 	float3 above = 0.0;
 	if (!tir) {
 		float3 tilt = (f.view * float4(up - float3(0.0, 1.0, 0.0), 0.0)).xyz;
 		float wSurf = shadeLinearW(w.depth, f);
 		float2 uvR = clamp(uv + float2(f.proj[0][0] * tilt.x, f.proj[1][1] * tilt.y) * (1.2 / max(wSurf, 0.5)), 0.5 / size, 1.0 - 0.5 / size);
+#ifdef MCOPT_GI
+		if (window.on >= 0.5) uvR = clamp(uvR + window.offset * window.fade / size, 0.5 / size, 1.0 - 0.5 / size);
+		float wR = window.sky >= 0.5 ? SHADE_WATER_SKY_W : shadeWaterSceneW(depth, uint2(uvR * size), f);
+		if (window.lit >= 0.5 && window.on < 0.5) {
+			above = window.light; // an off-screen hit above the surface: its traced light
+		} else if (wR < SHADE_WATER_SKY_W) {
+#else
 		float wR = shadeWaterSceneW(depth, uint2(uvR * size), f);
 		// (2.0.1 opt) check scene depth BEFORE sky/cloud/glare evaluation: avoids wasted LUT + dome + screen cloud samples behind blocks
 		if (wR < SHADE_WATER_SKY_W) {
+#endif
 			above = shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, uvR * size / tex).rgb, w.exposure);
 		} else {
 			float3 sky = shadeSkyLookup(t, lut, lutS, f);
@@ -3077,20 +3320,34 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		below = mix(below, hit.rgb, hit.a);
 	}
 #endif
+#ifdef MCOPT_GI
+	if (fres > 0.0 && (whole.on >= 0.5 || whole.lit >= 0.5)) {
+		// the totally reflected hit: on screen through the copy, off screen its traced light; the water's own colour (the
+		// fog colour the mirror term above uses) over its path, at the author's extinction for this water
+		float3 seen = whole.on >= 0.5
+			? shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, clamp(uv + whole.offset * whole.fade / size, 0.5 / size, 1.0 - 0.5 / size) * size / tex).rgb, w.exposure)
+			: whole.light;
+		half3 sigmaT = half3(shadeWaterSigmaA(w.tint)) + half3(SHADE_WATER_SIGMA_S);
+		float3 through = float3(exp(-sigmaT * half(min(whole.path, 512.0))));
+		below = mix(below, mix(below, seen, through), min(whole.on + whole.lit, 1.0) * whole.fade);
+	}
+#endif
 	return mix(above, below, fres);
 }
 
 // Entry point for the translucent terrain fragment: picks the side the camera is on.
 static float3 shadeWaterSurface(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
 #ifdef MCOPT_GI
-                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi SHADE_RH_PARAMS) {
+                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi,
+                                texture2d<half> waterReflect, texture2d<half> waterRefract SHADE_RH_PARAMS) {
 #else
                                 texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS) {
 #endif
-	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz);
 #ifdef MCOPT_GI
-	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterGi SHADE_RH_ARGS);
+	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterRefract);
+	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterGi, waterReflect, waterRefract SHADE_RH_ARGS);
 #else
+	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz);
 	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz SHADE_RH_ARGS);
 #endif
 }

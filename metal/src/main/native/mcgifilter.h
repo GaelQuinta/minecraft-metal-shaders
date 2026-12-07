@@ -24,6 +24,27 @@ static void giFilterCompile(GiPixel *s) {
 	if (!f->temporal || !f->spatial)
 		fprintf(stderr, "[mcopt] GI compute denoiser: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
 }
+// mcopt.shade.ptgi.test.detail (GI_TEST_DETAIL): the filter kernels specialized with function constant 57. Compiled on the
+// first frame that asks for them, on the render thread (a one-off pause); without them the frame keeps the usual kernels.
+static bool giFilterDetail(GiPixel *s) {
+	GiComputeFilter *f = &s->filter;
+	if (!f->detailTried) {
+		f->detailTried = true;
+		uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); // (a render-thread compile: the hitch counter counts it)
+		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+		bool on = true;
+		[constants setConstantValue:&on type:MTLDataTypeBool atIndex:57];
+		NSError *error = nil;
+		id<MTLFunction> temporal = [[s->rayLibrary newFunctionWithName:@"gi_filter_temporal" constantValues:constants error:&error] autorelease];
+		id<MTLFunction> spatial = [[s->rayLibrary newFunctionWithName:@"gi_filter_spatial" constantValues:constants error:&error] autorelease];
+		if (temporal) f->temporalDetail = [s->device newComputePipelineStateWithFunction:temporal error:&error];
+		if (spatial) f->spatialDetail = [s->device newComputePipelineStateWithFunction:spatial error:&error];
+		if (!f->temporalDetail || !f->spatialDetail)
+			fprintf(stderr, "[mcopt] GI compute denoiser, detail kernels: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
+		giStall(start);
+	}
+	return f->temporalDetail && f->spatialDetail;
+}
 static bool giFilterBuild(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
 	giFilterCompile(s);
@@ -160,7 +181,8 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	id<MTLTexture> temporal[] = {s->raw, s->diffuse, s->normal, s->depth, s->motion, s->reactive,
 	                              f->color[i], f->moments[i], f->surface[i], f->color[j], f->moments[j], f->surface[j], f->scratch};
 	MTLSize grid = MTLSizeMake(s->w, s->h, 1), group = MTLSizeMake(8, 8, 1);
-	[c setComputePipelineState:f->temporal];
+	const bool detail = s->detailWanted && giFilterDetail(s);
+	[c setComputePipelineState:detail ? f->temporalDetail : f->temporal];
 	[c setBytes:p length:sizeof(*p) atIndex:0];
 	[c setBytes:&reset length:sizeof(reset) atIndex:1];
 	// Projection jitter is real reprojection motion, but it does not move the camera.
@@ -188,14 +210,14 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	uint32_t alternateMode = giAlternateMode(s, p, scene, reset);
 	[c setBytes:&alternateMode length:sizeof(alternateMode) atIndex:7];
 	// The edit test walks the cells; without model rects planeOrigin.w stays 0, so partial keys still ignore them.
-	GiChanges edits[4];
+	GiChanges edits[8];
 	memcpy(edits, s->filterEdits, sizeof(edits));
 	if (!scene || !scene->cells) memset(edits, 0, sizeof(edits));
-	else if (!scene->modelRects && edits[0].minimum.w > 0) [c setBuffer:scene->cells offset:0 atIndex:5];
+	else if (!scene->modelRects && (edits[0].minimum.w > 0 || edits[4].minimum.w > 0)) [c setBuffer:scene->cells offset:0 atIndex:5];
 	[c setBytes:edits length:sizeof(edits) atIndex:8];
 	[c setTexture:f->alternate ?: f->surface[i] atIndex:13];
 	[c dispatchThreads:grid threadsPerThreadgroup:group];
-	[c setComputePipelineState:f->spatial];
+	[c setComputePipelineState:detail ? f->spatialDetail : f->spatial];
 	// The temporal pass has finished reading the old history bank. Reuse it
 	// for the middle spatial step, leaving current held-light radiance intact.
 	for (uint32_t step = 1; step <= 4; step *= 2) {

@@ -85,6 +85,13 @@ struct GiLightSampler {
 	device GiReuseSample *training;
 	uint refresh;
 	device const ushort *nearPoints, *nearAreas;
+	// mcopt.shade.ptgi.test.look.cloudSun (ptgi_look.metal): the author's cloud shadow map and ShadeLook, set only with its
+	// function constant (55); nothing reads them otherwise.
+	texture2d<half> clouds;
+	constant ShadeLook *look;
+	// mcopt.shade.ptgi.test.leafLight (ptgi.metal GI_LEAF_LIGHT): the leaves' transmitted share at most, from the author's Leaf
+	// light setting; set only with its function constant (67), nothing reads it otherwise.
+	float leafTransmit;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -186,10 +193,61 @@ constant bool GI_LIGHT_MEMORY_SWITCH [[function_constant(2)]];
 constant bool GI_HAS_LIGHT_MEMORY = is_function_constant_defined(GI_LIGHT_MEMORY_SWITCH) && GI_LIGHT_MEMORY_SWITCH;
 constant bool GI_BOUNCE_REUSE_SWITCH [[function_constant(3)]];
 constant bool GI_HAS_BOUNCE_REUSE = is_function_constant_defined(GI_BOUNCE_REUSE_SWITCH) && GI_BOUNCE_REUSE_SWITCH;
+// GI_TRY_SECOND_PAIR: the second diffuse vertex samples lights as the first does, with the adjacent and local point
+// estimators and the antithetic pair. Compiled in only while the switch is on.
+constant bool GI_SECOND_PAIR_SWITCH [[function_constant(48)]];
+constant bool GI_HAS_SECOND_PAIR = is_function_constant_defined(GI_SECOND_PAIR_SWITCH) && GI_SECOND_PAIR_SWITCH;
 // The window sun's donor point is traced per receiver only without the shared donor cache (sun mode 3: the cache is
 // off or its pass failed). Compiled in only then: present in every daylit pipeline it cost about 5% of trace time.
 constant bool GI_LIVE_SOLAR_SWITCH [[function_constant(15)]];
 constant bool GI_LIVE_SOLAR = is_function_constant_defined(GI_LIVE_SOLAR_SWITCH) && GI_LIVE_SOLAR_SWITCH;
+// The entity-light test switch (mcopt.shade.ptgi.test.entityLights, GI_TEST_ENTITY_LIGHTS): moving lights tagged by a
+// negative shape.w keep their direct light out of the temporal history (giDirectLights). Compiled in only while it is on.
+constant bool GI_ENTITY_LIGHTS_SWITCH [[function_constant(47)]];
+constant bool GI_ENTITY_LIGHTS = is_function_constant_defined(GI_ENTITY_LIGHTS_SWITCH) && GI_ENTITY_LIGHTS_SWITCH;
+// Many lights (mcopt.shade.ptgi.test.manyLights, GI_TRY_MANY_LIGHTS): direct light resamples several emitter proposals
+// for its one visibility ray (giDirectLights). Compiled in only while the switch is on.
+constant bool GI_MANY_LIGHTS_SWITCH [[function_constant(53)]];
+constant bool GI_MANY_LIGHTS = is_function_constant_defined(GI_MANY_LIGHTS_SWITCH) && GI_MANY_LIGHTS_SWITCH;
+// Surface light paths (mcopt.shade.ptgi.test.surfacePaths, GI_TEST_SURFACE_PATHS): light subpaths start only from surface
+// emitters (lava, glowstone), so point lights keep next-event estimation alone (gi_light_vertices, giStaticProposal).
+// Compiled in only while the switch is on and the scene has a surface emitter.
+constant bool GI_SURFACE_PATHS_SWITCH [[function_constant(56)]];
+constant bool GI_SURFACE_PATHS = is_function_constant_defined(GI_SURFACE_PATHS_SWITCH) && GI_SURFACE_PATHS_SWITCH;
+// Bounce sample reuse (mcopt.shade.ptgi.test.bounceReuse, ptgi_reservoirs.metal): the trace hands the light its first
+// bounce found at a diffuse terrain hit to a pass of its own, which lets each texel choose among its own sample and
+// those of nearby texels. Compiled in only while the switch is on; off, the path kernel is the same code as without it.
+constant bool GI_RESERVOIRS_SWITCH [[function_constant(62)]];
+constant bool GI_HAS_RESERVOIRS = is_function_constant_defined(GI_RESERVOIRS_SWITCH) && GI_RESERVOIRS_SWITCH;
+// What a path's first bounce found, for reuse: the hit and its normal in grid-local blocks and the radiance leaving it
+// towards the receiver, before the absorption between the two. Only a hit whose radiance does not depend on where it is
+// seen from is taken: diffuse terrain, with no estimator at or after it weighted by the receiver's own densities.
+struct GiBounceSample {
+	float3 position, normal, radiance;
+	float daylight; // luminance of the part of radiance that the sky and sun carry
+	bool taken;
+};
+// A unit vector in two 16-bit octahedral coordinates.
+static uint giPackDirection(float3 n) {
+	float2 oct = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-8);
+	if (n.z < 0) oct = (1 - abs(oct.yx)) * select(float2(-1), float2(1), oct >= 0);
+	uint2 code = uint2(round(saturate(oct * .5 + .5) * 65535.));
+	return code.x | (code.y << 16u);
+}
+static float3 giUnpackDirection(uint packed) {
+	float2 oct = float2(packed & 65535u, packed >> 16u) * (2. / 65535.) - 1.;
+	float3 n = float3(oct, 1 - abs(oct.x) - abs(oct.y));
+	n.xy += select(float2(1), float2(-1), n.xy >= 0) * saturate(-n.z);
+	return normalize(n);
+}
+// A bounce sample's radiance in three half floats, its daylight share in a fourth and its normal: three words.
+static uint3 giPackBounce(float3 radiance, float share, float3 normal) {
+	ushort4 h = as_type<ushort4>(half4(half3(min(radiance, 60000.)), half(saturate(share))));
+	return uint3(uint(h.x) | (uint(h.y) << 16u), uint(h.z) | (uint(h.w) << 16u), giPackDirection(normal));
+}
+static float4 giBounceRadiance(uint3 packed) {
+	return float4(as_type<half4>(ushort4(packed.x & 65535u, packed.x >> 16u, packed.y & 65535u, packed.y >> 16u)));
+}
 constant float GI_PI = 3.14159265358979323846;
 // Moderate the placed-light boost while keeping inverse-square falloff and visibility.
 // Keep the native light-selection distribution in sync.

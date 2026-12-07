@@ -8,8 +8,10 @@
 # 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
 #    compiler is given the same text as before path tracing existed.
 # 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
-# 4. The developer aids (the "(test)" key bindings, the GI scene capture and its natives, the unattended screenshot) are
-#    reached only through ShadeExperimental.PTGI_DEV (-Dmcopt.shade.ptgi.dev=true, itself only with PTGI on).
+# 4. The developer aids (the "(test)" key bindings, the GI scene capture and its natives, the unattended screenshot and its
+#    settings-page tour and flip, the test camera, the reference image, the flicker meter, the particle and player-model
+#    readouts, and the options page's trials and developer views) are reached only through ShadeExperimental.PTGI_DEV
+#    (-Dmcopt.shade.ptgi.dev=true, itself only with PTGI on).
 # Needs: git, unifdef (Xcode command line tools).
 set -eu
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -85,12 +87,36 @@ if grep -qE '"\.PathGiScreenshotMixin"\)\) return mcopt\.metal\.shade\.ShadeExpe
 	ok "PathGiScreenshotMixin (TestScreenshot) is applied only with PTGI_DEV"
 else fail "PtgiMixinPlugin applies PathGiScreenshotMixin without PTGI_DEV"; fi
 # every call into an aid from outside its own files tests PTGI_DEV on the same line (the screenshot's mixin: gated above)
-calls=$(grep -rnE 'GiCapture\.|GiTestKey\.all\(|new GiTestKey\(|TestScreenshot\.' "$JAVA" \
-	| grep -vE '/(GiCapture|GiTestKey|TestScreenshot|PathGiScreenshotMixin)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' \
+calls=$(grep -rnE 'GiCapture\.|GiTestKey\.all\(|new GiTestKey\(|TestScreenshot\.|GiTestCamera\.' "$JAVA" \
+	| grep -vE '/(GiCapture|GiTestKey|TestScreenshot|GiTestCamera|PathGiScreenshotMixin)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' \
 	| grep -v 'ShadeExperimental\.PTGI_DEV' || true)
-if [ -z "$calls" ]; then ok "every call into GiCapture, GiTestKey and TestScreenshot tests PTGI_DEV"; else fail "aid reached without PTGI_DEV: $calls"; fi
-# the "(test)" bindings are made only there, and the capture's natives are bound only by GiCapture (nothing native starts one)
-tests=$(grep -rnF '(test)"' "$JAVA" | grep -vE '/(GiTestKey|GiCapture)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' || true)
+if [ -z "$calls" ]; then ok "every call into GiCapture, GiTestKey, TestScreenshot and GiTestCamera tests PTGI_DEV"; else fail "aid reached without PTGI_DEV: $calls"; fi
+# the aids that are properties read every frame: each read tests PTGI_DEV on the same line (the reference image and its
+# bounces, the flicker meter, the particles' readout, the player model's placement colour, log and stats)
+reads=$(grep -rnE 'Live\.[a-z]\((GiTestKey\.REFERENCE\b|FLICKER_KEY\b|TRANSLUCENTS \+ "\.particleDebug"|DEBUG\b|LOG\b)|playerGeometry\.stats' "$JAVA/shade" \
+	| grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'ShadeExperimental\.PTGI_DEV' \
+	| grep -v 'referenceOn ? Live\.i(GiTestKey\.REFERENCE_BOUNCES' || true)
+if [ -z "$reads" ]; then ok "the reference image, flicker meter, particle and player-model readouts test PTGI_DEV"; else fail "aid property read without PTGI_DEV: $reads"; fi
+# the options page: its developer section (trials, developer views) is laid out only with PTGI_DEV, and none of its options
+# (but Show timings, which a player may want as F3's times) is in a section laid out without it
+OPT="$JAVA/shade/ShadeGiOptions.java"
+dev=$(sed -n '/static final Object\[\] DEVELOPER = {/,/^[[:space:]]*};/p' "$OPT" | sed -n 's/^[[:space:]]*\([A-Z_][A-Z_0-9]*\),$/\1/p' | grep -vx 'SHOW_TIMINGS' || true)
+uses=$(grep -c 'DEVELOPER' "$OPT" || true)
+gate=$(grep -cE 'ShadeExperimental\.PTGI_DEV \? List\.of\(DEVELOPER\)' "$OPT" || true)
+leaks=""
+for o in $dev; do
+	n=$(grep -cE "^[[:space:]]*$o,\$" "$OPT" || true)
+	[ "$n" -eq 1 ] || leaks="$leaks $o"
+done
+if [ -n "$dev" ] && [ "$uses" -eq 2 ] && [ "$gate" -eq 1 ] && [ -z "$leaks" ]; then ok "the options page's trials and developer views show only with PTGI_DEV"
+else fail "options page: developer section laid out without PTGI_DEV, or its options elsewhere:$leaks (DEVELOPER uses $uses, gate $gate)"; fi
+# the "(test)" bindings are made only there (the page's "(test)" trials: in its developer section, checked above), and the
+# capture's natives are bound only by GiCapture (nothing native starts one)
+testopts=$(grep -nF '(test)"' "$OPT" | sed -n 's/^[0-9]*:[[:space:]]*static final ShadeOption \([A-Z_0-9]*\) =.*/\1/p')
+stray=""
+for o in $testopts; do echo "$dev" | grep -qx "$o" || stray="$stray $o"; done
+tests=$(grep -rnF '(test)"' "$JAVA" | grep -vE '/(GiTestKey|GiCapture|ShadeGiOptions)\.java:' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' || true)
+tests="$tests$(grep -nF '(test)"' "$OPT" | grep -v 'static final ShadeOption' | sed "s|^|$OPT:|" || true)$stray"
 natives=$(grep -rlE 'mc_gicap_(begin|poll|stop)' metal/src/main/java | grep -v '/GiCapture\.java$' || true)
 starts=$(grep -rnE 'mc_gicap_(begin|poll|stop)\(' metal/src/main/native | grep -vE '^[^:]*:[0-9]+:(int|void) mc_gicap_' | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' || true)
 if [ -z "$tests$natives$starts" ]; then ok "the (test) bindings and the capture's natives live in GiTestKey and GiCapture only"

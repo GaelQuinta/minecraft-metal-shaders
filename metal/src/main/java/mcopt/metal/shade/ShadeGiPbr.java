@@ -2,7 +2,9 @@
 package mcopt.metal.shade;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import net.minecraft.resources.Identifier;
 
 /**
@@ -14,6 +16,8 @@ final class ShadeGiPbr {
 	private record Spec(Identifier name, int w, int h, int[] pixels) {}
 	private static final Map<Identifier, byte[]> emissionMasks = new HashMap<>();
 	private static final Map<Identifier, short[]> conductorMaps = new HashMap<>();
+	// Sprites the pack gives a specular map: its data overrides the built-in surface defaults (ShadeGiSurfaces).
+	private static final Set<Identifier> specularMaps = new HashSet<>();
 	private static int materialRevision;
 	/** ShadePbr.specularSource() the maps were built from; null: none. */
 	private static Object prepared;
@@ -23,8 +27,12 @@ final class ShadeGiPbr {
 
 	static short[] conductorMap(Identifier sprite) { return conductorMaps.get(sprite); }
 	static boolean hasConductors() { return !conductorMaps.isEmpty(); }
+	static boolean hasSpecularMaps() { return !specularMaps.isEmpty(); }
+	static boolean specularMap(Identifier sprite) { return specularMaps.contains(sprite); }
 	static byte[] emissionMask(Identifier sprite) { return emissionMasks.get(sprite); }
 	static int materialRevision() { return materialRevision; }
+	/** Another input of the materials changed (the built-in emission masks' switch, ShadeGiEmission): rebuild them. */
+	static void changed() { materialRevision++; }
 
 	// Preserve the decoded emission channel for world-space light transport. Most sprites
 	// have no emissive texels, so they cost nothing after uploading their raster atlas.
@@ -89,8 +97,12 @@ final class ShadeGiPbr {
 		if (source == prepared) return;
 		conductorMaps.clear();
 		emissionMasks.clear();
+		specularMaps.clear();
 		prepared = source;
-		ShadePbr.specularSprites((name, w, h, pixels) -> retainEmitterMask(new Spec(name, w, h, pixels)));
+		ShadePbr.specularSprites((name, w, h, pixels) -> {
+			specularMaps.add(name);
+			retainEmitterMask(new Spec(name, w, h, pixels));
+		});
 		materialRevision++;
 	}
 
@@ -99,6 +111,7 @@ final class ShadeGiPbr {
 		prepared = null;
 		conductorMaps.clear();
 		emissionMasks.clear();
+		specularMaps.clear();
 		materialRevision++;
 	}
 }

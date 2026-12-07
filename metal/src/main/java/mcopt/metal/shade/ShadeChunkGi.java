@@ -119,6 +119,7 @@ final class ShadeChunkGi {
 			boxes = MemoryUtil.memAlloc(CELL_COUNT * MAX_BOXES * BOX_STRIDE).order(ByteOrder.LITTLE_ENDIAN);
 		}
 		ShadeGiPbr.prepare();
+		ShadeGiEmission.sync();
 		if (ShadeGiMaterials.reloadChanged()) {
 			// Retire all sections before recycling texture IDs. In-flight GPU work retains its own buffers.
 			close();
@@ -127,11 +128,13 @@ final class ShadeChunkGi {
 		float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 		float emission = ShadePbr.strength("emission");
 		boolean waterChanged = ShadeGiMaterials.updateWater();
+		boolean lampsChanged = ShadeGiMaterials.updateLamps(frame);
 		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
 		boolean foldPlants = Live.b("mcopt.shade.ptgi.meadowPairs", true);
 		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
-		if (capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
-			pbrStrength != emission || waterChanged || captureModels != architecture) {
+		boolean dimensionLights = GiDimensions.updateLights(); // the switch's placed light colours
+		if (dimensionLights || capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
+			pbrStrength != emission || waterChanged || lampsChanged || captureModels != architecture) {
 			architecture = captureModels;
 			meadow = capturePlants;
 			folded = foldPlants;
@@ -232,7 +235,7 @@ final class ShadeChunkGi {
 			cells.putFloat(off+12, solid);
 			cells.putFloat(off+16, scanningColumn != null ? scanningColumn.visibility(lx,oy+ly,lz) :
 				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
-			cells.putFloat(off+20, missing && !above ? -1 : Block.getId(block));
+			cells.putFloat(off+20, missing && !above ? -1 : ShadeGiSurfaces.encode(Block.getId(block), ShadeGiSurfaces.of(block), block.emissiveRendering()));
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (solid == 2 && modeled) {
 				cells.putFloat(off + 24, -(model.first() + 1)).putFloat(off + 28, model.count());
@@ -324,6 +327,13 @@ final class ShadeChunkGi {
 	}
 
 	static boolean ready() { return valid; }
+	/**
+	 * The scene is still being built (GiBudget holds still meanwhile): none published yet, not every section of the full width
+	 * read, the published scene narrower than the full width, or more than a few sections waiting for a rebuild.
+	 */
+	static synchronized boolean loading() {
+		return state == 0 || !valid || !sections.ready() || side != sections.side || sections.backlog() > 8;
+	}
 	static long handle() { return state; }
 	static int originX() { return x; }
 	static int originY() { return y; }

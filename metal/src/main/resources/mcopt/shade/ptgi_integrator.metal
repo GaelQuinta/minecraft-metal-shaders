@@ -8,7 +8,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
                               uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr,
-                              thread float *daylight = nullptr) {
+                              thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr) {
 	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
 	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
 	// mirrors.
@@ -22,13 +22,45 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
 	GiReusePath tail = {};
 	GiLightSampler pathLights = sampler;
+	// look.cloudSun: the author's cloud shadow data in registers for the path (giCloudSunAt, ptgi_look.metal)
+	GiCloudSun clouds = {};
+	if (GI_LOOK_CLOUD_SUN && sampler.look != nullptr) clouds = giCloudSunLoad(*sampler.look);
+	// GI_HAS_RESERVOIRS: once the first hit is taken as a bounce sample, result and throughput start again there, so
+	// that the path's end holds the radiance leaving the hit; what the path found before it is kept aside.
+	bool sampleTaken = false;
+	float3 keptResult = 0;
+	float keptDaylight = 0;
+	bool leftWater = false; // GI_REFRACT_LIGHT: the path rose out of water and carries n^2 until it goes back in
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
+		// GI_REFRACT_LIGHT: a segment that rises out of still water bends where it leaves (giRefract): through the surface
+		// with the share that crosses, else (and always past the critical angle) reflected back down, chosen by that share,
+		// so the path keeps its expected light. Radiance in water is n^2 times the air's it came from (L / n^2 is kept along
+		// a ray), so the path through the surface carries n^2: a level bed under open sky then receives the sky's light times
+		// its mean transmission (about .93), as the light through the surface's area is conserved. A segment that meets
+		// something before the surface is traced as before.
+		if (GI_REFRACT_LIGHT && direction.y > 0 && !tail.training) {
+			float rise = giWaterSurfaceExit(origin, direction, cells, n);
+			if (rise > 0 && shadow.intersect(ray(origin, direction, .001, rise), scene, alpha).type == intersection_type::none) {
+				throughput *= giTransmission(origin, direction, rise, cells, n, absorbers);
+				float3 crossing = origin + direction * rise;
+				float water = giMediumIndex(GI_SURFACE_WATER);
+				GiRefraction out = giRefract(direction, float3(0, -1, 0), water);
+				bool reflected = out.total || giRandom(rng) >= out.transmitted;
+				if (!reflected) {
+					throughput *= water * water;
+					leftWater = true;
+				}
+				direction = reflected ? float3(direction.x, -direction.y, direction.z) : out.direction;
+				origin = crossing + float3(0, reflected ? -.002 : .002, 0);
+			}
+		}
 		ray path(origin, direction, .001, giPathLength(outer, p.grid.w));
 		// A terminal hit returns light only from a surface emitter. With none in the
 		// scene (native code then lowers the light mode), the sky is the only source and
 		// an any-hit query decides it. A zero boundary skylight (closed caves) makes even
 		// that ray unnecessary.
-		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && !giHasOuter(outer) && p.settings.w < 1.5) {
+		// The Nether's haze (GI_DIMENSIONS) needs the segment's length: no shortcut there.
+		if (bounce == bounces && (!GI_HAS_REUSE || tail.training) && !giHasOuter(outer) && p.settings.w < 1.5 && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
 			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0)) {
 				float exterior = giBoundarySky(outer,origin,direction,cells,n);
 				if (exterior > 0 && shadow.intersect(path, scene, alpha).type == intersection_type::none) {
@@ -41,6 +73,12 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		}
 		auto hit = trace.intersect(path, scene, alpha);
 		float limit = hit.type == intersection_type::none ? path.max_distance : hit.distance;
+		if (GI_DIMENSIONS && p.sky.w > 1.5 && !tail.training) {
+			float haze = hit.type == intersection_type::none ? 1. : 1. - exp(-hit.distance / GI_DIMENSION_HAZE);
+			float3 glow = throughput * giDimensionAmbient(p.sky.rgb, direction) * ((1. - GI_DIMENSION_FLOOR) * haze) * (bounce > 0 ? p.settings.x : 1.0);
+			result += glow;
+			if (daylight) *daylight += dot(glow, float3(.2126, .7152, .0722));
+		}
 		GiOuterContact contact = giOuterHit(outer,origin,direction,n,limit);
 		// A terminal, non-emissive hit contributes no radiance. Defer its optical
 		// depth calculation until we know it reached an emitting surface.
@@ -61,7 +99,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (!tail.training && cosine > 0 && any(p.sun.rgb > 0) &&
 			    shadow.intersect(ray(origin,p.lightDir.xyz,.001,path.max_distance),scene,alpha).type == intersection_type::none &&
 			    giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
-				float3 sun = throughput * p.sun.rgb * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
+				float3 sun = throughput * p.sun.rgb * (GI_LOOK_CLOUD_SUN ? giCloudSunAt(clouds, origin + p.grid.xyz, sampler.clouds) : 1.0) * cosine * giBoundarySky(outer,origin,p.lightDir.xyz,cells,n)
 				             * giTransmission(origin,p.lightDir.xyz,path.max_distance,cells,n,absorbers) * p.settings.x;
 				result += sun;
 				if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
@@ -76,7 +114,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0)) {
+			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
 				float3 sky = throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 				result += sky;
 				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
@@ -84,10 +122,24 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			break;
 		}
 		float3 hitPosition = origin + direction * hit.distance;
+		if (GI_REFRACT_LIGHT && leftWater) {
+			// back into the water along a straight segment (one that enters through a surface is not bent): the radiance
+			// there is the air's, so the n^2 the path took on leaving goes again
+			float3 before = hitPosition - direction * .01;
+			int3 at = int3(floor(before));
+			if (all(at >= 0) && all(at < int(n))) {
+				float level = giWaterLevel(cells[giIndex(uint3(at), n)]);
+				if (level > 0 && before.y < float(at.y) + level) {
+					float water = giMediumIndex(GI_SURFACE_WATER);
+					throughput /= water * water;
+					leftWater = false;
+				}
+			}
+		}
 		if (firstHit && bounce == 0) *firstHit = float4(hitPosition, 1);
 		float3 normal, albedo;
 		uint conductor=0;
-		bool solarDonor=false, diffuseLightDonor=false;
+		bool solarDonor=false, diffuseLightDonor=false, sheet=true, leaf=false, leafInside=false;
 		uint reuseKey=0;
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
@@ -120,6 +172,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 										GI_HAS_CONDUCTORS ? &conductor : nullptr, model, plantUV);
 			if (model && cells[cellIndex].faces[0].w < 0 && giRandom(rng) < .5)
 				normal = -normal;
+			sheet = model && cells[cellIndex].faces[0].w < 0;
+			leaf = GI_LEAF_LIGHT && !model && cells[cellIndex].albedo.w == 3;
+			// (a leaf face met from inside its block, after a path passed into it: the block's far side is the face itself)
+			leafInside = leaf && dot(materialNormal, -direction) <= 0;
 			if (GI_HAS_REUSE && !tail.training && bounce == bounces && cells[cellIndex].albedo.w == 1 &&
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
@@ -146,7 +202,32 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		}
 		if (bounce == bounces) break;
 		origin = hitPosition + normal * .002;
+		if (GI_LEAF_LIGHT && leaf) {
+			// Light through leaves (ptgi.metal): the vertex takes either the leaf's near side, reflecting its colour, or the
+			// light at the block's far face passed through it, each weighed by the chance it was taken. Everything below (the
+			// sun, the lights, the next direction) then belongs to the side taken.
+			float3 ratio = giLeafTransmitRatio(albedo, sampler.leafTransmit);
+			float pass = giLeafPassShare(ratio);
+			if (giRandom(rng) < pass) {
+				origin = hitPosition - normal * (leafInside ? .002 : 1.002);
+				normal = -normal;
+				throughput *= ratio / pass;
+			} else
+				throughput /= 1 - pass;
+		}
 		GiScatter scatter=giMaterialScatter(albedo,-direction,conductor,p.conductor.x);
+		// An actor's surface, a two-sided sheet and a metal are left to the path: their light moves or depends on the view.
+		if (GI_HAS_RESERVOIRS && bounceSample && bounce == 0 && !sheet && !(GI_LEAF_LIGHT && leaf) && scatter.strength <= 0 && !startTraining &&
+		    dot(normal, -direction) > 1e-3) {
+			sampleTaken = true;
+			keptResult = result;
+			result = 0;
+			// The absorption up to the hit is the receiver's: the reuse pass marches it again for whoever takes the sample.
+			throughput = 1;
+			if (daylight) { keptDaylight = *daylight; *daylight = 0; }
+			bounceSample->position = hitPosition;
+			bounceSample->normal = normal;
+		}
 		if (!startTraining && (!GI_HAS_CONDUCTORS || scatter.strength<=0)) throughput*=albedo;
 		float energy = max(throughput.x, max(throughput.y, throughput.z));
 		if (energy <= 0)
@@ -157,19 +238,38 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (all(air >= 0) && all(air < int(n)))
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
 		}
-		float cosine = max(dot(normal, p.lightDir.xyz), 0.0);
+		// GI_REFRACT_LIGHT (mcopt.shade.ptgi.test.refraction): under still water the sun arrives along its refracted
+		// direction (giRefractedSun, ptgi_refraction.metal) and is tested in two legs, to the surface and from there
+		// through the air, so shadows under water fall where refraction puts them. Elsewhere, and without the
+		// constant, the straight sun as before.
+		float3 sunDirection = p.lightDir.xyz, sunOrigin = origin;
+		float sunFactor = 1, sunWater = 0;
+		if (GI_REFRACT_LIGHT && !tail.training && p.lightDir.y > 0 && any(p.sun.rgb > 0)) {
+			GiRefractedSun refracted = giRefractedSun(p.lightDir.xyz, giMediumIndex(GI_SURFACE_WATER));
+			sunWater = giWaterSurfaceExit(origin, refracted.direction, cells, n);
+			if (sunWater > 0) {
+				sunDirection = refracted.direction;
+				sunFactor = refracted.factor;
+				sunOrigin = origin + refracted.direction * sunWater;
+			}
+		}
+		float cosine = max(dot(normal, GI_REFRACT_LIGHT ? sunDirection : p.lightDir.xyz), 0.0);
 		float sunlight = !tail.training && cosine > 0 && any(p.sun.rgb > 0)
-			? giExteriorVisibility(origin, p.lightDir.xyz, cells, n) : 0;
-		if (sunlight > 0 && shadow.intersect(ray(origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
-				intersection_type::none && giOuterHit(outer,origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
+			? giExteriorVisibility(GI_REFRACT_LIGHT ? sunOrigin : origin, p.lightDir.xyz, cells, n) : 0;
+		if (GI_REFRACT_LIGHT && sunWater > 0 && sunlight > 0 &&
+		    shadow.intersect(ray(origin, sunDirection, .001, sunWater), scene, alpha).type != intersection_type::none)
+			sunlight = 0;
+		if (sunlight > 0 && shadow.intersect(ray(GI_REFRACT_LIGHT ? sunOrigin : origin, p.lightDir.xyz, .001, path.max_distance), scene, alpha).type ==
+				intersection_type::none && giOuterHit(outer,GI_REFRACT_LIGHT ? sunOrigin : origin,p.lightDir.xyz,n,path.max_distance).distance == 0) {
 			float solarPdf = (GI_HAS_SECONDARY || bounce == 0) && solarDonor && scatter.strength == 0 ?
 			    giSolarPatchPdf(sunWindow,hitPosition,normal,direction,hit.distance,p.lightDir.xyz) : 0;
 			float weight = solarPdf > 0 ? giMis(bsdfPdf,solarPdf) : 1;
 			float sunPdf;
-			float3 response = giScatterResponse(origin, normal, p.lightDir.xyz, GiPortalGuide{}, scatter, sunPdf);
+			float3 response = giScatterResponse(origin, normal, GI_REFRACT_LIGHT ? sunDirection : p.lightDir.xyz, GiPortalGuide{}, scatter, sunPdf);
 			float3 sun = throughput * response *
-					  giTransmission(origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb *
+					  giTransmission(GI_REFRACT_LIGHT ? sunOrigin : origin, p.lightDir.xyz, path.max_distance, cells, n, absorbers) * p.sun.rgb * (GI_LOOK_CLOUD_SUN ? giCloudSunAt(clouds, origin + p.grid.xyz, sampler.clouds) : 1.0) *
 					  weight * cosine * sunlight * p.settings.x;
+			if (GI_REFRACT_LIGHT && sunWater > 0) sun *= sunFactor * giTransmission(origin, sunDirection, sunWater, cells, n, absorbers);
 			result += sun;
 			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 		}
@@ -201,7 +301,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float cameraAreaPdf=diffuseLightDonor && scatter.strength==0 ? bsdfPdf*max(-dot(normal,direction),0.0)/(hit.distance*hit.distance) : 0;
 			previousCameraAreaPdf=cameraAreaPdf;
 			result += throughput * giDirectLights(origin, normal, scene, cells, pathLights, p, aperture, rng, absorbers, alpha,
-			                                     nullptr, nullptr, scatter, {}, cameraAreaPdf, nullptr, nullptr, bounce == 0) * p.settings.x;
+			                                     nullptr, nullptr, scatter, {}, cameraAreaPdf, nullptr, nullptr,
+			                                     bounce == 0 || (GI_HAS_SECOND_PAIR && bounce == 1)) * p.settings.x;
 		}
 		// All strategies now share the camera prefix through this vertex.
 		// Connecting its next diffuse hit to a source and sampling a cached
@@ -223,6 +324,12 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		throughput *= weight;
 		if (!any(weight > 0))
 			break;
+	}
+	if (GI_HAS_RESERVOIRS && sampleTaken) {
+		bounceSample->radiance = result;
+		bounceSample->taken = true;
+		result = keptResult;
+		if (daylight) { bounceSample->daylight = *daylight; *daylight = keptDaylight; }
 	}
 	if (GI_HAS_REUSE && tail.training) {
 		if (tail.writable) giReuseRecord(sampler.training[tail.slot],result);
