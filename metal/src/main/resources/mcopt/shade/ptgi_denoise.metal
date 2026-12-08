@@ -4,6 +4,70 @@
 static float giFilterLogLight(float3 rgb) {
 	return log2(1 + 16 * dot(rgb, float3(.2126, .7152, .0722)));
 }
+// mcopt.shade.ptgi.test.detail (GI_TEST_DETAIL in mcgi.h; giFilterDetail in mcgifilter.h builds the two kernels with this
+// constant set). Off, every branch on giDetail below is compiled out and the kernels are the ones without it.
+//
+// The spatial filter's edge stop works on log2(1 + 16 L) with a tolerance of .035 + 8 log2(1 + 16 e / (1 + 16 L)), e the
+// standard error of the texel's mean. In linear light that is exp(-|dL| / (11.5 e + .035 L + .0022)), the same in all
+// three steps. Two things in it blur light detail. The absolute .0022 is 40% of a moonlit texel's whole level (about
+// .005), so dim light is blurred however long its history. And the 11.5 standard errors stay through the wider steps
+// although their input is already smoothed, so a shadow edge several errors high is still spread over all 15 texels.
+// With the switch on:
+//   - the temporal pass hands the standard error itself to the spatial steps (a young history's error is itself a guess
+//     from few rays, so it is taken 1 + GI_DETAIL_YOUNG / n times larger), and each step hands on the error of its own
+//     output (its weights, squared, over its inputs' squared errors), so the wider steps compare smoothed values against
+//     their own, smaller error;
+//   - the tolerance is in standard errors and in the level, GI_DETAIL_SPREADS e + GI_DETAIL_RELATIVE L, with only
+//     GI_DETAIL_FLOOR absolute, so light a hundred times dimmer with a hundred times less noise is filtered the same;
+//   - from the second step on, a difference well beyond the two texels' errors is a light edge, not noise, and a second
+//     factor exp(-dL^2 / (GI_DETAIL_EDGE^2 (e1^2 + e2^2))) closes the filter across it. The first step keeps the plain
+//     tolerance: single texels' errors are too poorly known (rare bright paths) to call one of them an edge;
+//   - where the error is a large share of the level, the light comes from a few bright paths and the error itself is
+//     poorly known: both terms take it 1 + GI_DETAIL_HEAVY e / L times larger. Without this the second factor leaves
+//     bright specks beside hidden lamps (GI_SPECK_DETAIL: 4 of 17 scenes failed); with it those scenes have fewer than
+//     with the switch off, and a lamp-lit wall whose error is a few percent of its level is barely affected.
+//   - the difference that is tested is not the tap's from the centre but the mean of the tap and the tap opposite
+//     it from the centre. Across a steady slope of light (the falloff around a lamp) that mean equals the centre,
+//     and averaging the two taps with one weight leaves a slope as it is, so there is nothing to stop; across an
+//     edge it is half the step. Testing each tap alone closed the filter along every slope: it kept the slope, which
+//     the pair keeps anyway, and gave up the averaging, which showed as slow crawl (GI_DETAIL_ONLY: 83% more than
+//     with the switch off in the lamp-lit room, for 66% less blur; with the pairs no more crawl than off, for 41%
+//     less blur, and in the moonlit yard 8% more for 35% less). A tap without a usable opposite is tested alone.
+//     With GI_DETAIL_EDGE at 4 the pairs gave 36% and 32% less blur, at 2 46% and 39% with 17% more crawl in the yard.
+// A tap's weight now depends on the tap opposite it, so the two directions between two texels no longer weigh exactly
+// the same and a step can gain or lose a little light: the mean moves by under 0.05% (GI_DETAIL_ONLY fails over 1%).
+constant bool giDetailSwitch [[function_constant(57)]];
+constant bool giDetail = is_function_constant_defined(giDetailSwitch) && giDetailSwitch;
+constant float GI_DETAIL_SPREADS = 11.5;
+constant float GI_DETAIL_RELATIVE = .035;
+constant float GI_DETAIL_FLOOR = 2e-5;
+constant float GI_DETAIL_EDGE = 3.;
+constant float GI_DETAIL_YOUNG = 16.;
+constant float GI_DETAIL_HEAVY = 8.;
+// The edge stop between two texels' light, given the standard errors of their luminance.
+static float giDetailStop(float3 a, float3 b, float errorA, float errorB, bool edges) {
+	const float3 luma = float3(.2126, .7152, .0722);
+	float la = dot(a, luma), lb = dot(b, luma), level = max(la, lb), error = max(errorA, errorB);
+	float difference = abs(la - lb);
+	// An error that is a large share of the level comes from a few bright paths (the share is about one over the root of
+	// their number) and is itself that uncertain: such texels get more room.
+	float heavy = 1. + GI_DETAIL_HEAVY * min(error / (level + GI_DETAIL_FLOOR), 1.);
+	error *= heavy;
+	float stop = difference / (GI_DETAIL_SPREADS * error + GI_DETAIL_RELATIVE * level + GI_DETAIL_FLOOR);
+	// Differently colored lights can have the same luminance; hue counts for less where the light is within its error.
+	float3 hue = abs(a / (max3(a.r, a.g, a.b) + error + GI_DETAIL_FLOOR) - b / (max3(b.r, b.g, b.b) + error + GI_DETAIL_FLOOR));
+	stop = max(stop, 1.39 * max3(hue.r, hue.g, hue.b) / (.035 + GI_DETAIL_SPREADS * error / (level + GI_DETAIL_FLOOR)));
+	if (edges) {
+		float both = (errorA * errorA + errorB * errorB) * heavy * heavy, least = .02 * level + GI_DETAIL_FLOOR;
+		stop += difference * difference / (GI_DETAIL_EDGE * GI_DETAIL_EDGE * both + least * least);
+	}
+	return exp(-stop);
+}
+// A spatial step's input is empty where its alpha says so: the history length from the temporal pass (step 1), then
+// 1 + sigma, or with the detail switch the standard error itself, which is never stored as zero.
+static bool giFilterEmpty(float alpha, uint step) {
+	return giDetail && step > 1 ? alpha <= 0. : alpha < .5;
+}
 static uint giFilterSurface(float4 n, float depth) {
 	float2 oct = n.xy / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-8);
 	if (n.z < 0) oct = (1 - abs(oct.yx)) * select(float2(-1), float2(1), oct >= 0);
@@ -134,6 +198,83 @@ static float giEditStrength(float3 local, float3 normal, constant GiChangedRegio
 			strength = near;
 	}
 	return strength;
+}
+// A light edit (a lamp placed, removed or switched; mcopt.shade.ptgi.test.lightEdits): entries 4 to 7 of the edits, on
+// the frame that publishes it, each the changed cells and the change in source power (maximum.w). Unlike a shape edit
+// it moves the light of receivers far from it, by a share that falls with the square of the distance, so the answer
+// goes by that share and not by distance: the most the edit can add or take at this receiver over the receiver's
+// settled light. The most is the inverse-square bound of the power, facing the lamp (a receiver turned away counts
+// GI_LIGHT_EDIT_BOUNCE of it: its light from the lamp comes off the surfaces around), times GI_LIGHT_EDIT_GAIN for
+// the lamp's light off the room, which in a closed room is about as much again as arrives directly. The receiver then
+// keeps one frame of history plus GI_LIGHT_EDIT_LEFT over its share above GI_LIGHT_EDIT_LEAST: light that could be
+// all the lamp's starts anew, as the untraced lighting does; a share of 5% keeps two frames; under 2% nothing
+// changes. What the history still holds from before is then about GI_LIGHT_EDIT_LEFT of the settled level at most,
+// and falls as the frames since add up. With GI_LIGHT_EDIT_LEFT at .1 a tenth of a removed lamp's light stayed for a
+// second (GI_LIGHT_EDITS, lightedits.h); without the gain a receiver the lamp gave a fifth kept half of it.
+// Only receivers the lamp can reach count. One that sees the changed cells (giEditSight) counts as above. One that
+// does not, but stands in the lamp's room in the shadow of a pillar or a block, still has the lamp's light off the
+// walls: in the detail fixture's closed room that was a twentieth of all the light, kept for seconds while only
+// sight of the lamp counted. So a receiver without sight counts the turned-away share if it sees a point that sees
+// the cells: one of five in front of its own surface (GI_LIGHT_EDIT_AHEAD blocks out along the normal and to four
+// sides, at that point's distance), or one of six beside the lamp (the same distance out along each axis), which a
+// pillar or a block in the way does not cover. A receiver behind a wall finds no such point, and light that reaches
+// it round a corner is not found either (beside a doorway to the lamp's room the fixture has receivers whose light
+// changes by 5% to 25% that way; places where the lamp's light lands, walked from the lamp, did not reach them).
+// So for a lamp switched once the trace's own restart stays in force beside this one (giPixelTrace), and this one
+// only ever shortens a history further.
+// The same lamps switching again within a second are a clock (minimum.w 2, giPixelTrace): the trace's restart is
+// then withheld, the least share and the frames kept are GI_LIGHT_EDIT_REPEAT times larger, and so only receivers
+// the lamp lights for a good part follow it; the rest, and those behind a wall, keep their history through the
+// blinking.
+constant float GI_LIGHT_EDIT_LEFT = .03;
+constant float GI_LIGHT_EDIT_LEAST = .02;
+constant float GI_LIGHT_EDIT_BOUNCE = .3;
+constant float GI_LIGHT_EDIT_GAIN = 2.;
+constant float GI_LIGHT_EDIT_AHEAD = 2.5;
+constant float GI_LIGHT_EDIT_REPEAT = 4.;
+static float giLightEditHistory(float3 local, float3 normal, float mean, constant GiChangedRegion *edits, device const uint *cellStorage,
+                                int side) {
+	GiGrid cells = giGrid(cellStorage);
+	float3 from = local + .02 * normal;
+	float allowance = edits[0].minimum.w > 1.5 ? GI_LIGHT_EDIT_REPEAT : 1., least = allowance * GI_LIGHT_EDIT_LEAST;
+	float share = 0;
+	for (uint i = 0; i < 4; i++) {
+		constant GiChangedRegion &edit = edits[i];
+		if (edit.minimum.w <= 0) continue;
+		float3 low = edit.minimum.xyz, high = edit.maximum.xyz, middle = .5 * (low + high);
+		float3 nearest = clamp(from, low, high), d = nearest - from, m = middle - from;
+		float d2 = dot(d, d);
+		float facing = max(dot(normal, d) / sqrt(max(d2, 1e-6)), dot(normal, m) / max(length(m), 1e-3));
+		float power = GI_LIGHT_EDIT_GAIN * edit.maximum.w / max(mean, 1e-7);
+		float part = power * max(facing, GI_LIGHT_EDIT_BOUNCE) / max(d2, .25);
+		if (part <= least) continue;
+		if (giEditSight(from, nearest, low, high, cells, side) || giEditSight(from, middle, low, high, cells, side)) {
+			share += part;
+			continue;
+		}
+		float3 across = normalize(cross(normal, abs(normal.y) > .5 ? float3(1, 0, 0) : float3(0, 1, 0))), along = cross(normal, across);
+		float best = 0;
+		for (int probe = 0; probe < 5; probe++) {
+			float3 offset = probe == 0 ? normal : .7071 * (normal + (probe < 3 ? across : along) * (probe & 1 ? 1. : -1.));
+			float3 ahead = from + GI_LIGHT_EDIT_AHEAD * offset;
+			nearest = clamp(ahead, low, high);
+			d = nearest - ahead;
+			part = power * GI_LIGHT_EDIT_BOUNCE / max(dot(d, d), .25);
+			if (part > max(best, least) && giEditSight(from, ahead, float3(-2), float3(-1), cells, side) &&
+			    (giEditSight(ahead, nearest, low, high, cells, side) || giEditSight(ahead, middle, low, high, cells, side)))
+				best = part;
+		}
+		// And towards six points beside the lamp that the lamp lights: what a small thing in the way does not cover.
+		part = power * GI_LIGHT_EDIT_BOUNCE / max(d2, .25);
+		for (int probe = 0; probe < 6 && part > max(best, least); probe++) {
+			float3 offset = 0;
+			offset[probe >> 1] = probe & 1 ? 1. : -1.;
+			float3 beside = middle + (.5 * (high - low) + GI_LIGHT_EDIT_AHEAD) * offset;
+			if (giEditSight(beside, middle, low, high, cells, side) && giEditSight(from, beside, float3(-2), float3(-1), cells, side)) best = part;
+		}
+		share += best;
+	}
+	return share > least ? 1. + allowance * GI_LIGHT_EDIT_LEFT / (share - least) : 1e9;
 }
 kernel void gi_filter_temporal(
     constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]], constant uint &alternateMode [[buffer(7)]],
@@ -323,6 +464,8 @@ kernel void gi_filter_temporal(
 				float edited = giEditStrength(position - p.grid.xyz, n.xyz, edits, cellStorage, int(p.grid.w));
 				if (edited > 0) count = min(count, mix(historyLimit, GI_EDIT_HISTORY, edited));
 			}
+			if (edits[4].minimum.w > 0)
+				count = min(count, giLightEditHistory(position - p.grid.xyz, n.xyz, historyMean, edits + 4, cellStorage, int(p.grid.w)));
 			historySecond = previousSecond / total;
 			historyFast = fastWeight > 0 ? previousFast / fastWeight : 0;
 		}
@@ -400,6 +543,8 @@ kernel void gi_filter_temporal(
 	float mean = dot(estimate, float3(.2126, .7152, .0722));
 	float error = sqrt(max(second - mean*mean, 0.) / max(1., count-1));
 	float sigma = count < 4 ? 64. : .035 + 8. * log2(1 + 16*error/(1 + 16*mean));
+	// The detail switch's spatial steps take the standard error itself (the history never reads this channel back).
+	if (giDetail) sigma = count < 4 ? 60000. : clamp(error * (1. + GI_DETAIL_YOUNG / count), 1.2e-7, 60000.);
 	moments.write(half4(half(log2(1 + 256*second)), half(sigma), half(min(fast, 60000.)), half(min(daylight, 60000.))), xy);
 	surface.write(uint4(surfaceKey, coord, 0, 0), xy);
 }
@@ -409,7 +554,10 @@ template <bool Terrain>
 static float3 giFilterGather(
     uint2 xy, uint2 size, uint step, uint2 packed, float4 n, float3 pos, float sigma, float4 center,
     constant GiPixelParams &p, texture2d<half, access::read> input, texture2d<uint, access::read> guides,
-    texture2d<half, access::read> moments, texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
+    texture2d<half, access::read> moments, texture2d<half, access::read> normals, texture2d<float, access::read> depths,
+    thread float &spread) {
+	// giDetail: the squared weights over the taps' squared errors, and the weight the centre gave away.
+	float given = 0, squares = 0;
 	float logCenter = giFilterLogLight(center.rgb);
 	float3 centerChroma = center.rgb / (.0625 + max3(center.r, center.g, center.b));
 	float3 radiance = center.rgb;
@@ -424,6 +572,9 @@ static float3 giFilterGather(
 		tangentWeights = float2(face.y * face.y - face.x * face.x, -2 * face.x * face.y) *
 		                 (grazing / max(dot(face.xy, face.xy), .001));
 	}
+	// giDetail: the taps that pass the geometry tests, kept until each can be tested with the one opposite it.
+	float3 tapColor[9];
+	float tapSigma[9], tapWeight[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
 	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 		if (!(x || y)) continue;
 		int2 tap = int2(xy) + int2(x,y) * int(step);
@@ -445,7 +596,7 @@ static float3 giFilterGather(
 			} else plane = abs(as_type<float>(g.y & ~1u) - as_type<float>(packed.y & ~1u));
 		} else {
 			other = float4(input.read(uv));
-			if (other.a < .5) continue;
+			if (giFilterEmpty(other.a, step)) continue;
 			float4 normal = float4(normals.read(uv));
 			if (giReceiverClass(normal.w) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
 			float3 delta = giFilterPosition(uv, depths.read(uv).x, p, normal.w) - pos;
@@ -456,15 +607,40 @@ static float3 giFilterGather(
 		float w = (x && y ? 1. : 2.) * (1 - smoothstep(.015, .06, plane));
 		// Use the same conductance in both directions. A dark pixel with no
 		// observed bright paths must still receive energy from its bright neighbor.
-		float otherSigma = step == 1 ? float(moments.read(uv).y) : other.a - 1;
+		float otherSigma = step == 1 ? float(moments.read(uv).y) : giDetail ? other.a : other.a - 1;
+		if (giDetail) {
+			if (Terrain) w *= 1 + (x && y ? float(x * y) * tangentWeights.y : x ? tangentWeights.x : -tangentWeights.x);
+			int k = (y + 1) * 3 + x + 1;
+			tapColor[k] = other.rgb;
+			tapSigma[k] = otherSigma;
+			tapWeight[k] = w;
+			continue;
+		} else {
 		// Differently colored lights can have the same luminance. The offset
 		// suppresses hue differences in dark, noisy irradiance estimates.
 		float3 chroma = other.rgb / (.0625 + max3(other.r, other.g, other.b));
 		float3 difference = abs(chroma - centerChroma);
 		float edge = max(abs(giFilterLogLight(other.rgb) - logCenter), 2. * max3(difference.r, difference.g, difference.b));
 		w *= exp2(-edge / max(sigma, otherSigma));
+		}
 		if (Terrain) w *= 1 + (x && y ? float(x * y) * tangentWeights.y : x ? tangentWeights.x : -tangentWeights.x);
 		radiance += (other.rgb - center.rgb) * (w / 16);
+		if (giDetail) {
+			given += w / 16;
+			squares += (w / 16) * (w / 16) * otherSigma * otherSigma;
+		}
+	}
+	if (giDetail) {
+		for (int k = 0; k < 9; k++) {
+			if (tapWeight[k] <= 0.) continue;
+			bool paired = tapWeight[8 - k] > 0.;
+			float3 against = paired ? .5 * (tapColor[k] + tapColor[8 - k]) : tapColor[k];
+			float w = tapWeight[k] * giDetailStop(center.rgb, against, sigma, paired ? max(tapSigma[k], tapSigma[8 - k]) : tapSigma[k], step > 1);
+			radiance += (tapColor[k] - center.rgb) * (w / 16);
+			given += w / 16;
+			squares += (w / 16) * (w / 16) * tapSigma[k] * tapSigma[k];
+		}
+		spread = sqrt((1 - given) * (1 - given) * sigma * sigma + squares);
 	}
 	return radiance;
 }
@@ -477,7 +653,7 @@ kernel void gi_filter_spatial(
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
 	float4 center = float4(input.read(xy));
-	if (center.a < .5) {
+	if (giFilterEmpty(center.a, step)) {
 		result.write(half4(0), xy);
 		return;
 	}
@@ -496,13 +672,14 @@ kernel void gi_filter_spatial(
 		pos = giFilterPosition(xy, depths.read(xy).x, p, n.w);
 		n.w = giReceiverClass(n.w);
 	}
-	float sigma = step == 1 ? float(moments.read(xy).y) : center.a - 1;
+	float sigma = step == 1 ? float(moments.read(xy).y) : giDetail ? center.a : center.a - 1;
+	float spread = sigma; // giDetail: the standard error of this step's output
 	float3 radiance = terrain
-	    ? giFilterGather<true>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths)
-	    : giFilterGather<false>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths);
+	    ? giFilterGather<true>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths, spread)
+	    : giFilterGather<false>(xy, size, step, packed, n, pos, sigma, center, p, input, guides, moments, normals, depths, spread);
 	if (step == 4) {
 		radiance *= float3(albedo.read(xy).rgb);
 		if (separateHand) radiance += float3(handDirect.read(xy).rgb);
 	}
-	result.write(half4(half3(clamp(radiance, 0., 60000.)), step == 4 ? 1 : half(1 + sigma)), xy);
+	result.write(half4(half3(clamp(radiance, 0., 60000.)), step == 4 ? 1 : giDetail ? half(clamp(spread, 1.2e-7, 60000.)) : half(1 + sigma)), xy);
 }

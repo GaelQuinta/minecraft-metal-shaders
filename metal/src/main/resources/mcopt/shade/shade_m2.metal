@@ -327,6 +327,21 @@ static float shadeCausticFocus(float2 x, float t, float kk) {
 	float det = (1.0 + kk * float(hs.x)) * (1.0 + kk * float(hs.y)) - kk * kk * float(hs.z) * float(hs.z);
 	return min(1.0 / max(abs(det), 0.18), 4.0);
 }
+#ifdef MCOPT_GI
+// (mcopt.shade.ptgi.test.caustics) The mean of shadeCausticFocus over the bottom and the water clock at kk, in steps of
+// 0.25 from 0 to 10 (a Monte Carlo of four million points each; the GI_CAUSTICS_ONLY fixture measures it on the GPU):
+// the focus over it keeps the light's mean, as focusing only moves light. The 0.8 the caustics multiply by is its value
+// near kk 1.9; shallower water averaged darker, deeper brighter.
+constant float SHADE_CAUSTIC_MEAN[41] = {
+	1.0000, 1.0027, 1.0116, 1.0278, 1.0536, 1.0924, 1.1453, 1.2101, 1.2817, 1.3544, 1.4237, 1.4868, 1.5427, 1.5909,
+	1.6281, 1.6535, 1.6671, 1.6710, 1.6668, 1.6553, 1.6374, 1.6140, 1.5858, 1.5547, 1.5224, 1.4903, 1.4588, 1.4280,
+	1.3980, 1.3686, 1.3401, 1.3124, 1.2856, 1.2597, 1.2347, 1.2106, 1.1874, 1.1650, 1.1433, 1.1222, 1.1016};
+static inline float shadeCausticMean(float kk) {
+	float x = clamp(kk * 4.0, 0.0, 40.0);
+	int i = min(int(x), 39);
+	return mix(SHADE_CAUSTIC_MEAN[i], SHADE_CAUSTIC_MEAN[i + 1], x - float(i));
+}
+#endif
 
 // (1.2.8, Gael at 1080p: "caustics only show from under water") How the caustics thin out with the pixel's footprint (blocks per
 // pixel): their bright lines (~0.15 block) under ~2 pixels would alias, so first the focus softens (x: the scale of kk, broader and

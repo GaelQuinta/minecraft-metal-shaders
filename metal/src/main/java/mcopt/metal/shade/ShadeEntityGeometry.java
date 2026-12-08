@@ -20,7 +20,7 @@ public final class ShadeEntityGeometry {
 	static final String KEY = "mcopt.shade.ptgi.entityGeometry";
 	private static final boolean STATS = Boolean.getBoolean(KEY + ".stats");
 	private static long recording, nextLog;
-	private static boolean enabled;
+	private static boolean enabled, nativeOn;
 	private static double radius;
 	private static int dropped;
 
@@ -49,16 +49,19 @@ public final class ShadeEntityGeometry {
 	private ShadeEntityGeometry() {}
 
 	static void begin(long pixels) throws Throwable {
-		boolean next = Live.b(KEY, false);
+		// The native actor frame also carries the player's own model under mcopt.shade.ptgi.test.playerInLight
+		// (ShadePlayerGeometry); the draw tap, and the off-screen redirect, stay with "Trace entity models".
+		boolean models = Live.b(KEY, false), next = models || Live.b(ShadePlayerGeometry.IN_LIGHT, false);
 		recording = 0;
 		MetalDrawTap.entityListener = null;
-		if (!next && !enabled) return;
-		enabled = next;
+		if (!next && !nativeOn) return;
+		nativeOn = next;
+		enabled = models;
 		dropped = 0;
 		if ((int)Native.BEGIN.invokeExact(pixels, next ? (STATS ? 3 : 1) : 0) != 0) {
 			recording = pixels;
 			radius = Math.min(32, ShadeChunkGi.size() * .5 - 1);
-			MetalDrawTap.entityListener = TAP;
+			if (models) MetalDrawTap.entityListener = TAP;
 		}
 	}
 
@@ -81,7 +84,7 @@ public final class ShadeEntityGeometry {
 
 	static void close() {
 		recording = 0;
-		enabled = false;
+		enabled = nativeOn = false;
 		radius = 0;
 		MetalDrawTap.entityListener = null;
 	}

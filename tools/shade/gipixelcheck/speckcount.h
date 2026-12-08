@@ -164,14 +164,18 @@ static bool speckFails(int level, int k, double mean, double difference, double 
 	return level < 2 && difference - 3 * error > .25 * (mean - difference) + speckAllowance[level][k];
 }
 
-// "GI_SPECK_TRY" as a list of switch masks after the baseline 0; returns how many configurations there are.
+// "GI_SPECK_TRY" as a list of switch masks after the baseline 0; returns how many configurations there are. A mask's
+// low byte is the GI_TRY byte; bits from 8 up are control bits as they stand (1024: bounce sample reuse), as in fasttrace.
+// The word "energy" is the MetalFX energy switch (replay specks with GI_FILTER=game only), listed as SPECK_ENERGY.
+enum { SPECK_ENERGY = 1u << 24 };
 static int speckTries(uint32_t tries[9]) {
 	memset(tries, 0, 9 * sizeof(uint32_t));
 	int configs = 1;
 	char list[128];
 	snprintf(list, sizeof list, "%s", getenv("GI_SPECK_TRY") ? getenv("GI_SPECK_TRY") : "1 8 32");
 	for (char *word = strtok(list, " ,"); word && configs < 9; word = strtok(NULL, " ,"))
-		if (atoi(word) > 0) tries[configs++] = (uint32_t)atoi(word) & 255u;
+		if (!strcmp(word, "energy")) tries[configs++] = SPECK_ENERGY;
+		else if (atoi(word) > 0) tries[configs++] = (uint32_t)atoi(word) & 0x00ffffffu;
 	return configs;
 }
 

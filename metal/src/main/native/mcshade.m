@@ -67,6 +67,7 @@ static id<MTLTexture> dummyTexture;
 // Borrowed render-thread resources. Metal retains each texture when it is encoded.
 id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
+id<MTLTexture> mc_gi_cloud_shadow(void) { return resourceTextures[12]; }
 
 ShadeState *mc_shade_new(Ctx *ctx) {
 	@autoreleasepool {

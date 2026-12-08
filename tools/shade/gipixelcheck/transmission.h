@@ -138,7 +138,8 @@ static void checkTransmission(Enc *enc, NSString *shared, int n) {
 	id<MTLFunction> fun=nil;
 	for (int fast = 0; fast < 2; fast++) {
 		[fun release];
-		fun=[fast ? lib : inlinedLib newFunctionWithName:@"check_glass"];
+		// giTransmission reads function constant 16 (GI_RAY_NO_ABSORBERS); left undefined, the march stays in.
+		fun=[fast ? lib : inlinedLib newFunctionWithName:@"check_glass" constantValues:[[MTLFunctionConstantValues new] autorelease] error:&err];
 		check(fun!=nil,err.localizedDescription.UTF8String);
 		id<MTLComputePipelineState> pipe=[dev newComputePipelineStateWithFunction:fun error:&err];check(pipe!=nil,"absorption validation pipeline");
 		id<MTLComputeCommandEncoder> cmd = [mc_frame_cmd(enc) computeCommandEncoder];

@@ -12,7 +12,8 @@ import org.lwjgl.system.MemoryUtil;
 final class ShadeGiTextures {
 	static final int LIMIT = 16384, PIXELS = 4194304, STRIDE = 64;
 	static final int FACE_METADATA_WORDS = 2;
-	private record Texture(int offset, int width, int height, int mask, int distribution, int conductor, float[] emission) {}
+	// builtin: the emission mask is ShadeGiEmission's, not a pack's (the cell then takes emission code 3).
+	private record Texture(int offset, int width, int height, int mask, int distribution, int conductor, float[] emission, boolean builtin, float maskMean) {}
 	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
 	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
 	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
@@ -42,6 +43,15 @@ final class ShadeGiTextures {
 	static float[] emission(TextureAtlasSprite sprite) {
 		Texture texture = textures.get(sprite);
 		return texture == null ? null : texture.emission;
+	}
+	static boolean builtinEmission(TextureAtlasSprite sprite) {
+		Texture texture = textures.get(sprite);
+		return texture != null && texture.builtin && texture.emission != null;
+	}
+	/** The mean of a sprite's emission mask (0 to 1), 0 without one. */
+	static float maskMean(TextureAtlasSprite sprite) {
+		Texture texture = textures.get(sprite);
+		return texture == null ? 0 : texture.maskMean;
 	}
 	static long materialsAddress() {
 		return materials == null ? 0 : MemoryUtil.memAddress(materials);
@@ -159,7 +169,7 @@ final class ShadeGiTextures {
 		int srcW = contents.width(), srcH = contents.height(), w = Math.min(64, srcW), h = Math.min(64, srcH);
 		if (used + w * h > PIXELS) {
 			limit();
-			return new Texture(0, 0, 0, 0, 0, 0, null);
+			return new Texture(0, 0, 0, 0, 0, 0, null, false, 0);
 		}
 		if (pixels == null)
 			pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
@@ -168,11 +178,17 @@ final class ShadeGiTextures {
 			for (int x = 0; x < w; x++) pixels.putInt(4 * used++, image.getPixel((2 * x + 1) * srcW / (2 * w), (2 * y + 1) * srcH / (2 * h)));
 		int conductor = appendConductors(ShadeGiPbr.conductorMap(contents.name()),w*h);
 		byte[] mask = ShadeGiPbr.emissionMask(contents.name());
-		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, conductor, null);
+		// Without a pack's emission map, a built-in mask (mcopt.shade.ptgi.test.materials) for vanilla light sources.
+		boolean builtin = false;
+		if (mask == null) {
+			mask = ShadeGiEmission.mask(contents.name(), srcW, srcH, w, h, image::getPixel);
+			builtin = mask != null;
+		}
+		if (mask == null || mask.length != w*h) return new Texture(start, w, h, 0, 0, conductor, null, false, 0);
 		int words = (mask.length + 3)/4;
 		if (used + words > PIXELS) {
 			limit();
-			return new Texture(start, w, h, 0, 0, conductor, null);
+			return new Texture(start, w, h, 0, 0, conductor, null, false, 0);
 		}
 		int firstWord = used;
 		for (int first = 0; first < mask.length; first += 4) {
@@ -180,11 +196,16 @@ final class ShadeGiTextures {
 			for (int b = 0; b < Math.min(4, mask.length-first); b++) word |= (mask[first+b] & 255) << (8*b);
 			pixels.putInt(4*used++, word);
 		}
-		return new Texture(start, w, h, firstWord+1, emissionDistribution(start, w, h, mask), conductor, meanEmission(sprite));
+		float maskSum = 0;
+		for (byte b : mask) maskSum += (b & 255) / 255f;
+		return new Texture(start, w, h, firstWord+1, emissionDistribution(start, w, h, mask), conductor, meanEmission(sprite, mask), builtin,
+			maskSum / mask.length);
 	}
 	static float[] meanEmission(TextureAtlasSprite sprite) {
+		return meanEmission(sprite, ShadeGiPbr.emissionMask(sprite.contents().name()));
+	}
+	private static float[] meanEmission(TextureAtlasSprite sprite, byte[] mask) {
 		var contents = sprite.contents();
-		byte[] mask = ShadeGiPbr.emissionMask(contents.name());
 		if (mask == null) return null;
 		int srcW=contents.width(), srcH=contents.height(), w=Math.min(64,srcW), h=Math.min(64,srcH);
 		if (mask.length != w*h) return null;

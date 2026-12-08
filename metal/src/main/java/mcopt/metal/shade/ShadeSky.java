@@ -52,7 +52,7 @@ public final class ShadeSky {
 	/** How much of a brightness change the eye compensates: 1 = all of it (every scene as bright), 0 = none. */
 	public static final float ADAPTATION = 0.5f;
 	/** Geometry of the fixed 23-direction ambient quadrature, independent of sun, weather and camera. */
-	private static final float[][] AMBIENT_SAMPLES = ambientSamples();
+	static final float[][] AMBIENT_SAMPLES = ambientSamples();
 	private static float[][] ambientSamples() {
 		float[][] bands = {{0f, 0.35f, 8}, {0.35f, 0.8f, 8}, {0.8f, 1.2f, 6}, {1.2f, 1.5707963f, 1}};
 		float[][] samples = new float[23][4];
@@ -191,8 +191,13 @@ public final class ShadeSky {
 
 	/** shadeSkyRadiance: sky radiance (linear, pre-exposure, with SKY_BRIGHTNESS) along unit dir into out. */
 	public static void radiance(Sky s, float dx, float dy, float dz, float[] out) {
+		radiance(s, dx, dy, dz, out, s.sunY > -0.22f);
+	}
+
+	/** radiance with the sun's scattering in or out whatever the sun's height (GI's sky across that cut, ShadeGiSky). */
+	static void radiance(Sky s, float dx, float dy, float dz, float[] out, boolean sun) {
 		out[0] = out[1] = out[2] = 0f;
-		if (s.sunY > -0.22f) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), 1f, WHITE, out);
+		if (sun) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), 1f, WHITE, out);
 		float moon = s.moonIntensity();
 		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), MOON_TINT, out);
 		for (int k = 0; k < 3; k++) out[k] += AIRGLOW[k] * (1f - 0.5f * s.rain);
@@ -392,7 +397,7 @@ public final class ShadeSky {
 		r.saveRaw();
 	}
 
-	private static void desaturate(float[] c, float amount) {
+	static void desaturate(float[] c, float amount) {
 		float l = luma(c[0], c[1], c[2]);
 		for (int k = 0; k < 3; k++) c[k] = mix(c[k], l, amount);
 	}

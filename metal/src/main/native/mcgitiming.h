@@ -18,6 +18,7 @@ typedef struct {
 	id<MTLCommandBuffer> cb; // weak: set while recording, cleared once the handler is attached
 	_Atomic int busy;
 	int pairs, method;
+	int denoiser; // pairs stamped before MetalFX's denoiser was encoded, -1 without it
 	uint8_t stage[GI_TIME_PAIRS];
 } GiTimeFrame;
 
@@ -86,6 +87,7 @@ void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
 	giTime.next = (giTime.next + 1) % GI_TIME_RING;
 	f->pairs = 0;
 	f->method = 0;
+	f->denoiser = -1;
 	f->cb = nil;
 	giTime.recording = f;
 }
@@ -141,6 +143,9 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	const MTLCounterResultTimestamp *ts = [f->samples resolveCounterRange:NSMakeRange(0, 2 * f->pairs)].bytes;
 	if (!ts) return;
 	double stage[GI_TIME_STAGES] = {0};
+	// traceEnd, composeStart: the end of the last stamped encoder before MetalFX's denoiser and the start of the first after
+	// it, by encoding order (mc_gi_time_denoiser): the reflection, glass and refraction stages run after the composition, so
+	// the order, not a stage's kind, says which side of the denoiser it is on.
 	uint64_t first = UINT64_MAX, last = 0, traceEnd = 0, composeStart = UINT64_MAX;
 	for (int i = 0; i < f->pairs; i++) {
 		uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
@@ -148,8 +153,9 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 		stage[f->stage[i]] += (double)(b - a);
 		first = MIN(first, a);
 		last = MAX(last, b);
-		if (f->stage[i] == GI_TIME_TRACE || f->stage[i] == GI_TIME_DISTANT) traceEnd = MAX(traceEnd, b);
-		if (f->stage[i] == GI_TIME_COMPOSE) composeStart = MIN(composeStart, a);
+		if (f->denoiser < 0) continue;
+		if (i < f->denoiser) traceEnd = MAX(traceEnd, b);
+		else composeStart = MIN(composeStart, a);
 	}
 	if (last <= first) return;
 	float v[GI_TIMING_VALUES] = {0};
@@ -157,17 +163,30 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	v[GI_TIMING_TOTAL] = (float)(last - first) * ms;
 	v[GI_TIMING_TRACE] = (float)stage[GI_TIME_TRACE] * ms;
 	v[GI_TIMING_DISTANT] = (float)stage[GI_TIME_DISTANT] * ms;
-	// MetalFX encodes its own passes: its time is the gap between the last trace and the composition.
+	// MetalFX encodes its own passes: its time (with the energy switch's two kernels after it) is the gap between the last
+	// stamped encoder before it and the first after it (the composition).
 	v[GI_TIMING_DENOISE] = f->method == 2 && traceEnd && composeStart != UINT64_MAX && composeStart > traceEnd
 		? (float)(composeStart - traceEnd) * ms : (float)stage[GI_TIME_FILTER] * ms;
 	v[GI_TIMING_COMPOSE] = (float)stage[GI_TIME_COMPOSE] * ms;
 	v[GI_TIMING_REFIT] = (float)(stage[GI_TIME_MODELS] + stage[GI_TIME_PLANTS]) * ms;
+	v[GI_TIMING_REFLECT] = (float)stage[GI_TIME_REFLECT] * ms;
+	v[GI_TIMING_SHAFTS] = (float)stage[GI_TIME_SHAFTS] * ms;
+	v[GI_TIMING_GLASS] = (float)stage[GI_TIME_GLASS] * ms;
+	v[GI_TIMING_GLASS_BLEND] = (float)stage[GI_TIME_GLASS_BLEND] * ms;
+	v[GI_TIMING_REFRACT] = (float)stage[GI_TIME_REFRACT] * ms;
+	v[GI_TIMING_TRANSLUCENT] = (float)stage[GI_TIME_TRANSLUCENT] * ms;
 	os_unfair_lock_lock(&giTime.lock);
 	// About a third of a second at 60 fps: steady enough to read, quick enough to follow a settings change.
 	float k = giTime.frames ? .05f : 1.f;
 	for (int i = 0; i < GI_TIMING_BUILDS; i++) giTime.smooth[i] += k * (v[i] - giTime.smooth[i]);
+	for (int i = GI_TIMING_REFLECT; i < GI_TIMING_VALUES; i++) giTime.smooth[i] += k * (v[i] - giTime.smooth[i]);
 	giTime.frames++;
 	os_unfair_lock_unlock(&giTime.lock);
+}
+
+// MetalFX's denoiser is about to be encoded: the encoders stamped so far run before it, those stamped later after it.
+void mc_gi_time_denoiser(void) {
+	if (giTime.recording) giTime.recording->denoiser = giTime.recording->pairs;
 }
 
 // End of a resolve: read the stamps once the frame's command buffer has completed. method: the resolve's

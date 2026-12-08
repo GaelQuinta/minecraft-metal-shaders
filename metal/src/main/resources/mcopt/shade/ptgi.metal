@@ -195,8 +195,49 @@ __attribute__((noinline)) static float3 giSharedMarch(float3 origin, float3 dir,
                                                       constant GiAbsorbers &a) {
 	return giMarch(origin, dir, distance, cells, side, a);
 }
+// A scene with no glass or water (GiAbsorbers.minimum.w 0) traces, once it is built, a pipeline
+// without the march (GI_RAY_NO_ABSORBERS in mcgipixel.m): present but never run, it cost 6-11% of
+// trace time in such scenes. Either pipeline returns 1 there.
+constant bool GI_NO_ABSORBERS_SWITCH [[function_constant(16)]];
+constant bool GI_NO_ABSORBERS = is_function_constant_defined(GI_NO_ABSORBERS_SWITCH) && GI_NO_ABSORBERS_SWITCH;
+// The Nether under mcopt.shade.ptgi.test.dimensions (sky.w 2, GI_RAY_DIMENSIONS in mcgipixel.m): sky.rgb is ShadeDims'
+// ambient (ambientGround), which the raster then leaves to the trace, and no ray looks for a sky or sun. Every receiver
+// gets GI_DIMENSION_FLOOR of it unoccluded, so nothing is black; the rest comes from a glowing haze: a segment of length t
+// adds (1 - GI_DIMENSION_FLOOR) x (1 - exp(-t / haze)) of it, all of it on a ray that leaves the scene. Open caverns get
+// the whole ambient, tight tunnels about the floor. Undefined (false) elsewhere.
+constant bool GI_DIMENSIONS_SWITCH [[function_constant(59)]];
+constant bool GI_DIMENSIONS = is_function_constant_defined(GI_DIMENSIONS_SWITCH) && GI_DIMENSIONS_SWITCH;
+constant float GI_DIMENSION_FLOOR = .5, GI_DIMENSION_HAZE = 16.;
+// The ambient's radiance arriving along d, shaped so that an open face receives exactly what shadeLitDimsExtra gives it:
+// 0.85 from above (ambientSky), 1 from below (ambientGround) and on z faces, 0.94 on x faces (its face term). With
+// f(d) = a + b d.y + c d.y^2 + e d.x^2 and a cosine lobe about n (E[d] = 2n/3, E[d d^T] = (I + n n^T)/4) those four give
+// a = 1.135, b = -.1125, c = -.3, e = -.24 (positive everywhere).
+static float3 giDimensionAmbient(float3 ambient, float3 d) {
+	return ambient * (1.135 - .1125 * d.y - .3 * d.y * d.y - .24 * d.x * d.x);
+}
+// Its cosine-weighted mean over the hemisphere about n: what an unoccluded face receives.
+static float3 giDimensionOpen(float3 ambient, float3 n) {
+	return ambient * (1.135 - .075 * n.y - .075 * (1 + n.y * n.y) - .06 * (1 + n.x * n.x));
+}
+// Light through leaves, mcopt.shade.ptgi.test.leafLight (GI_RAY_LEAF_LIGHT, ray flag 28 in mcgipixel.m): a leaf block
+// (cell type 3) reflects its own colour as before and also passes light on through itself, tinted by the same colour
+// (diffuse transmission): what arrives at the block's far face leaves its near face. The transmitted share is the
+// author's back light on leaves (shadeLit2's foliage term: half the front's times his Leaf light setting, 0 to 3), per channel
+// at most what the reflected share leaves of the light: transmitted plus reflected never pass one. Undefined (false) elsewhere.
+constant bool GI_LEAF_LIGHT_SWITCH [[function_constant(67)]];
+constant bool GI_LEAF_LIGHT = is_function_constant_defined(GI_LEAF_LIGHT_SWITCH) && GI_LEAF_LIGHT_SWITCH;
+// Transmitted over reflected light for a leaf of colour (reflectance) albedo: share (the author's back light, .5 times his Leaf
+// light setting: mc_gipixel_leaf_transmit), or what 1 - albedo allows.
+static float3 giLeafTransmitRatio(float3 albedo, float share) {
+	return clamp((1 - albedo) / max(albedo, 1e-4), 0.0, max(share, 0.0));
+}
+// How often a leaf vertex takes the transmitted side: in proportion to its share of the light it passes on.
+static float giLeafPassShare(float3 ratio) {
+	float t = (ratio.x + ratio.y + ratio.z) * (1. / 3.);
+	return t / (1 + t);
+}
 static float3 giTransmission(float3 origin, float3 dir, float distance, GiGrid cells, uint side,
                              constant GiAbsorbers &a) {
-	if (!a.minimum.w) return 1;
+	if (GI_NO_ABSORBERS || !a.minimum.w) return 1;
 	return giSharedMarch(origin, dir, distance, cells, side, a);
 }

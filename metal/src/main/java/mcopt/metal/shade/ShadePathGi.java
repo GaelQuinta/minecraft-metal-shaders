@@ -19,9 +19,11 @@ public final class ShadePathGi {
 	}
 
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
+		if (ShadeExperimental.PTGI_DEV) GiTestCamera.frame(); // (mcopt.shade.ptgi.test.camera, developer aid: -Dmcopt.shade.ptgi.dev=true)
 		if (world != null && world != level) close();
 		if (level == null || !enabled()) {
 			if (world != null || failed) close();
+			ShadeGiQuality.idle(); // (the quality level's knobs back as found: one boolean while nothing was written)
 			return;
 		}
 		if (failed) return;
@@ -35,6 +37,7 @@ public final class ShadePathGi {
 			return;
 		}
 		world = level;
+		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			ShadePixelGi.taaSource();
 			ShadeChunkGi.frame(ctx, level, frame);
@@ -45,6 +48,7 @@ public final class ShadePathGi {
 		} catch (Throwable e) {
 			fail(e);
 		}
+		ShadeGiTimings.cpuAdd(cpu);
 	}
 
 	/** Dirty callbacks can arrive before entering a world or between rendered frames. */
@@ -89,8 +93,9 @@ public final class ShadePathGi {
 	}
 
 	/**
-	 * F3's GI lines (PathGiDebugMixin): the status, then the stage times while tracing, then the test switches that are on,
-	 * if any. Kept apart and short, so no line reaches the other column.
+	 * F3's GI lines (PathGiDebugMixin): the status, then the stage times while tracing, the frame's time around them
+	 * (ShadeGiTimings.framePart), the quality level and budget while their test switch is on, then the test switches that
+	 * are on, if any. Kept apart and short, so no line reaches the other column.
 	 */
 	public static java.util.List<String> debugLines() {
 		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return java.util.List.of();
@@ -98,8 +103,19 @@ public final class ShadePathGi {
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
 		String times = running && ready() ? ShadeGiTimings.debugPart() : "";
 		String tries = running && ready() ? ShadeGiTimings.tries() : "";
-		if (tries.isEmpty()) return times.isEmpty() ? java.util.List.of("GI " + status) : java.util.List.of("GI " + status, "GI " + times);
-		return times.isEmpty() ? java.util.List.of("GI " + status, "GI " + tries) : java.util.List.of("GI " + status, "GI " + times, "GI " + tries);
+		String reference = running && ready() ? ShadePixelGi.referenceText() : "";
+		java.util.List<String> lines = new java.util.ArrayList<>(6);
+		lines.add("GI " + status);
+		if (!times.isEmpty()) lines.add("GI " + times);
+		String cost = running && ready() ? ShadeGiTimings.framePart() : "";
+		if (!cost.isEmpty()) lines.add("GI " + cost);
+		String hitches = running && ready() ? ShadeGiTimings.hitchPart() : "";
+		if (!hitches.isEmpty()) lines.add(hitches);
+		String quality = ShadeGiQuality.debugPart();
+		if (!quality.isEmpty()) lines.add("GI " + quality);
+		if (!tries.isEmpty()) lines.add("GI " + tries);
+		if (!reference.isEmpty()) lines.add("GI " + reference);
+		return lines;
 	}
 
 	/** The diag log line's GI GPU times (ShadeDiag), or nothing while no scene is traced. */

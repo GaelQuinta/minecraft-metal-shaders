@@ -87,7 +87,9 @@ kernel void gi_solar_donors(
     primitive_acceleration_structure outerTree [[buffer(16), function_constant(GI_HAS_REMOTE)]],
     device const uint *outerData [[buffer(17), function_constant(GI_HAS_REMOTE)]],
     constant GiFarParams &outerParams [[buffer(18), function_constant(GI_HAS_REMOTE)]],
-    device const GiActorArgs &actors [[buffer(21)]], device GiSolarSample *samples [[buffer(24)]], uint i [[thread_position_in_grid]]) {
+    device const GiActorArgs &actors [[buffer(21)]], device GiSolarSample *samples [[buffer(24)]],
+    constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
+    texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]], uint i [[thread_position_in_grid]]) {
 	uint bits=clamp(uint(p.sun.w)-1u,3u,5u), sideLength=1u<<bits;
 	uint side=uint(p.grid.w), key=portals[2u*(side*side*side/64u)+(i>>(2u*bits))];
 	GiPortalGuide window=giDecodePortal(key);
@@ -102,6 +104,9 @@ kernel void gi_solar_donors(
 	} else {
 		samples[i]=giSolarDonor(window,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,GiLocalScene{});
 	}
+	// mcopt.shade.ptgi.test.look.cloudSun: the donor's sunlight dimmed by the clouds' shadow where it lies
+	if (GI_LOOK_CLOUD_SUN && samples[i].atFace.w != 0)
+		samples[i].incoming.xyz *= giLookCloudSun(samples[i].atFace.xyz, p, &cloudLook, cloudShadow);
 }
 // Launch from the global flux distribution. Points emit into a uniform sphere.
 // An exposed area emitter samples its texture and a cosine hemisphere. Convert
@@ -125,6 +130,9 @@ kernel void gi_light_vertices(
 	GiGrid cells=giGrid(storage);
 	GiLightSampler sampler{lights,bins,references,counts,details,texels,nullptr,skyEnvironment,portals,&actors,nullptr};
 	bool area=light.position.w>0;
+	// Surface light paths: a slot drawn for a point light stays empty. The slots keep the global flux distribution, so the
+	// densities of the surface emitters' subpaths are unchanged, and point lights have none (giStaticProposal).
+	if (GI_SURFACE_PATHS && !area) return;
 	float3 source=light.position.xyz, emitted=light.power.rgb, d;
 	float sourcePdf=light.areaDistribution.y, cosLight=1, pointDensity=1;
 	uint face=0;

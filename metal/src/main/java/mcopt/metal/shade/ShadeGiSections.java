@@ -104,4 +104,6 @@ final class ShadeGiSections {
 		return true;
 	}
 	int initialized() { return initialized; }
+	/** Sections waiting to be read: missing ones and rebuilds. */
+	int backlog() { return missing.size() + refresh.size(); }
 }

@@ -4,107 +4,404 @@ package mcopt.metal.shade;
 import static mcopt.metal.shade.ShadeOption.choice;
 import static mcopt.metal.shade.ShadeOption.num;
 import static mcopt.metal.shade.ShadeOption.pct;
-import static mcopt.metal.shade.ShadeOption.toggle;
+import static mcopt.metal.shade.ShadeOption.pctInt;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntSupplier;
 
 /**
  * Path-traced global illumination's settings: a page of its own, reached from the settings screen's "Experimental" section
- * and only once {@link ShadeExperimental#PTGI} is on (ShadeExperimentalToggle). Not in ShadeOptions.PAGES: with the
- * experimental switch off this class is never loaded.
+ * and only once {@link ShadeExperimental#PTGI} is on (ShadeExperimentalToggle), with a sub-page for what a player does not
+ * need (ADVANCED). Not in ShadeOptions.PAGES: with the experimental switch off this class is never loaded. ShadeGiPage lays
+ * both out with the settings screen's own rows and headers.
+ *
+ * <p>Texts follow the mod's pages: a short name, and a description that says what you see, then the cost. Property keys keep
+ * the names they had as test switches (mcopt.shade.ptgi.test.*), so saved settings, tests and docs keep working; only what
+ * the player reads changed. A setting a quality level sets (GiBudget.KNOBS) defaults to the level's value, so the page shows
+ * what the preset chose and a setting left there follows the preset (ShadeGiQuality).
  */
 final class ShadeGiOptions {
-	static final ShadeOption PATH_TRACING = toggle(ShadePathGi.KEY, "Iluminación trazada", "Path-traced lighting",
+	/**
+	 * On / off as a choice, for a switch whose default is the preset's (ShadeOption.toggle has a fixed default). Named toggle,
+	 * and the pages below built through page, so that tools/lang/check.py reads their texts.
+	 */
+	private static ShadeOption toggle(String key, String es, String en, String tipEs, String tipEn, int knob, boolean def) {
+		return choice(key, es, en, tipEs, tipEn, new String[] {"false", "true"}, new String[] {"No", "Sí"}, new String[] {"Off", "On"},
+			preset(knob, new String[] {"false", "true"}, def ? 1 : 0));
+	}
+
+	private static ShadeOptions.Page page(String es, String en, String tipEs, String tipEn, List<Object> items) {
+		return new ShadeOptions.Page(es, en, tipEs, tipEn, items);
+	}
+
+	/** The position of the level's value for a knob among values, else fallback (no level, or a value not shown). */
+	private static IntSupplier preset(int knob, String[] values, int fallback) {
+		return () -> {
+			String v = knob < 0 ? null : ShadeGiQuality.levelValue(knob);
+			if (v != null) for (int i = 0; i < values.length; i++) if (values[i].equals(v)) return i;
+			return fallback;
+		};
+	}
+
+	private static String[] h(String es, String en) {
+		return new String[] {es, en};
+	}
+
+	static final ShadeOption PATH_TRACING = ShadeOption.toggle(ShadePathGi.KEY, "Iluminación trazada", "Path-traced lighting",
 		"Traza luz indirecta en los bloques cercanos del mundo principal, del Nether y del End. Requiere HDR, iluminación mejorada y un Mac M3 o posterior.",
 		"Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.", false);
 
-	static final ShadeOption RANGE = choice("mcopt.shade.ptgi.range", "Anchura de la escena", "Traced scene width",
+	// ---- preset and frame budget (ShadeGiQuality, GiBudget): the row on top of the page is ShadeGiPage's, these hold the values
+	/** The traced level: As preset follows the shader preset (ShadeOptions.PRESET, by its names); None leaves every setting to you. */
+	static final ShadeOption LEVEL = choice(ShadeGiQuality.LEVEL, "Preset", "Preset",
+		"Igual que los shaders sigue el preset de los shaders. Elige juntos la resolución de los rayos, los rebotes, el tamaño de la escena y los efectos marcados con el preset; lo que cambies tú mismo se queda como lo dejaste (Personalizado).",
+		"Same as shaders follows the shader preset. Sets ray resolution, bounces, scene size and the effects that name the preset together; anything you change yourself stays as you left it (Custom).",
+		new String[] {"auto", "performance", "balanced", "quality", "ultra", "off"},
+		new String[] {"Igual que los shaders", "Rendimiento", "Balanceado", "Calidad", "Ultra", "Ninguno"},
+		new String[] {"Same as shaders", "Performance", "Balanced", "Quality", "Ultra", "None"}, () -> 0);
+	static final ShadeOption BUDGET = ShadeOption.toggle(ShadeGiQuality.BUDGET, "Mantener FPS", "Hold frame rate",
+		"Si no se alcanzan los FPS objetivo (página Rendimiento), baja primero la resolución de los rayos y luego quita el efecto más caro; los devuelve cuando sobra tiempo.",
+		"When the Target FPS (Performance page) is missed, lowers the ray resolution first, then turns off the costliest effect; puts them back when there is time to spare.",
+		false);
+
+	// ---- Quality
+	static final String[] SCALES = new String[] {"auto", "25", "33", "40", "50", "100"};
+	static final ShadeOption SCALE = choice("mcopt.shade.ptgi.scale", "Resolución de rayos", "Ray resolution",
+		"Parte de la pantalla que se traza en cada eje. Más alta = luz más nítida y más lenta. Auto busca unos 500 000 píxeles trazados.",
+		"Share of the screen traced on each axis. Higher = sharper light and slower. Auto aims at about 500,000 traced pixels.",
+		SCALES, new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"}, new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"},
+		preset(GiBudget.SCALE, SCALES, 0));
+	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes", "Bounces",
+		"Cuántas veces rebota la luz. Más = salas más llenas de luz y más lento.", "How many times light bounces. More = fuller rooms and slower.", 1, 8,
+		() -> {
+			String v = ShadeGiQuality.levelValue(GiBudget.BOUNCES);
+			return v != null ? Integer.parseInt(v) : 2;
+		}, 1, "");
+	static final ShadeOption PIXEL_SAMPLES = num("mcopt.shade.ptgi.pixelSamples", "Rayos por píxel", "Rays per pixel",
+		"Más rayos = menos ruido y más lento.", "More rays = less noise and slower.", 4, 32, () -> {
+			String v = ShadeGiQuality.levelValue(GiBudget.PIXEL_SAMPLES);
+			return v != null ? Math.round(Float.parseFloat(v) * 4) : 4;
+		}, 4, "");
+	static final String[] RANGES = new String[] {"32", "64", "96"};
+	static final ShadeOption RANGE = choice("mcopt.shade.ptgi.range", "Escena", "Scene size",
 		"Anchura del volumen alrededor de la cámara. Un volumen mayor incluye más oclusores y emisores.",
 		"Width of the world-space region around the camera. Larger regions include more occluders and light sources.",
-		new String[] {"32", "64", "96"}, new String[] {"32 bloques", "64 bloques", "96 bloques"}, new String[] {"32 blocks", "64 blocks", "96 blocks"}, () -> 1);
-	static final ShadeOption DISTANT = toggle(ShadeFarGi.OPTION, "Luz indirecta en terreno distante", "Distant terrain lighting",
+		RANGES, new String[] {"32 bloques", "64 bloques", "96 bloques"}, new String[] {"32 blocks", "64 blocks", "96 blocks"},
+		preset(GiBudget.RANGE, RANGES, 1));
+	static final ShadeOption DISTANT = toggle(ShadeFarGi.OPTION, "Terreno lejano", "Distant terrain",
 		"Extiende la luz rebotada a las superficies del terreno cargado del mundo principal, hasta unos 192 bloques de la cámara.",
-		"Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.", false);
-	static final ShadeOption SCALE = choice("mcopt.shade.ptgi.scale", "Resolución de los rayos", "Ray-tracing resolution",
-		"Fracción de la resolución 3D por eje. Auto elige entre el 25% y el 50% con un objetivo de 500 000 píxeles trazados.",
-		"Fraction of the world render size on each axis. Auto chooses between 25% and 50% with a target of 500,000 traced pixels.",
-		new String[] {"auto", "25", "33", "40", "50", "100"}, new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"},
-		new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"}, () -> 0);
-	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes difusos", "Diffuse bounces",
-		"Número máximo de rebotes de luz.", "Maximum number of surface bounces along a light path.", 1, 8, () -> 2, 1, "");
-	static final ShadeOption DEEP_BOUNCES = toggle(ShadePathGi.DEEP_BOUNCES, "Rebotes profundos de luces fijas", "Deep bounces for placed lights",
-		"Reutiliza luz difusa de bloques emisores en interiores estáticos con hasta ocho rebotes. Aumenta el tiempo de GPU y tarda varios cuadros en estabilizarse.",
-		"Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.", false);
-	static final ShadeOption PIXEL_SAMPLES = num("mcopt.shade.ptgi.pixelSamples", "Rayos por píxel", "Rays per pixel",
-		"Más rayos reducen el ruido y aumentan el tiempo de GPU.", "More paths per traced pixel reduce noise and increase GPU time.", 4, 32, () -> 4, 4, "");
-	static final ShadeOption DENOISE = toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido", "Denoise traced lighting",
-		"Reconstruye la luz difusa con MetalFX o con el filtro temporal de Metal.", "Reconstruct diffuse lighting with MetalFX or the Metal temporal filter.", true);
-	static final ShadeOption DENOISER = choice("mcopt.shade.ptgi.denoiser", "Filtro de ruido", "Denoising method",
+		"Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.", GiBudget.DISTANT, false);
+	static final ShadeOption FAR_RANGE = toggle("mcopt.shade.ptgi.test.farRange", "Borde lejano suave", "Seamless far edge",
+		"Sin costura donde la escena trazada se une al terreno lejano. Activa también Terreno lejano. Coste aún sin medir.",
+		"No seam where the traced scene meets distant terrain. Turns Distant terrain on with it. Cost not measured yet.",
+		GiBudget.FEATURE0 + GiBudget.FAR, false);
+	static final ShadeOption DENOISER = choice("mcopt.shade.ptgi.denoiser", "Filtro de ruido", "Denoiser",
 		"Automático usa MetalFX cuando está disponible. El filtro temporal de Metal es más rápido y trata el ruido y el detalle de otra manera.",
 		"Automatic uses MetalFX when available. Metal compute uses a faster temporal filter with different noise and detail handling.",
-		new String[] {"auto", "compute"}, new String[] {"Automático", "Cómputo Metal"}, new String[] {"Automatic", "Metal compute"}, () -> 0);
-	static final ShadeOption BLOCK_LIGHTS = toggle("mcopt.shade.ptgi.blockLights", "Luces de bloques trazadas", "Traced block lights",
+		new String[] {"auto", "compute"}, new String[] {"Automático", "Cómputo"}, new String[] {"Automatic", "Compute"}, () -> 0);
+
+	// ---- Reflections
+	static final ShadeOption WATER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections", "Reflejos del agua", "Water reflections",
+		"El agua quieta refleja el terreno y el cielo. Coste medio: unos 1 ms sobre agua abierta.",
+		"Still water mirrors terrain and sky. Medium cost: about 1 ms over open water.", GiBudget.FEATURE0 + GiBudget.WATER, false);
+	static final ShadeOption GLASS_MIRROR = toggle("mcopt.shade.ptgi.test.reflections.glass", "Reflejos del vidrio", "Glass reflections",
+		"El vidrio también refleja. Requiere los reflejos del agua. Coste alto: unos 3,4 ms en una sala de cristal, nada sin vidrio a la vista.",
+		"Glass mirrors the scene too. Needs Water reflections. High cost: about 3.4 ms in a glass room, nothing with no glass in view.",
+		GiBudget.FEATURE0 + GiBudget.GLASS, true);
+	static final String[] GLASS_SCALES = new String[] {"1", "2"};
+	static final ShadeOption GLASS_SCALE = choice("mcopt.shade.ptgi.test.reflections.glassScale", "Detalle del vidrio", "Glass detail",
+		"Medio traza una cuarta parte de los rayos del vidrio, con el reflejo algo más suave: unos 3,4 ms pasan a cerca de 1 ms.",
+		"Half traces a quarter of the glass rays, with a slightly softer reflection: about 3.4 ms becomes about 1 ms.",
+		GLASS_SCALES, new String[] {"Total", "Medio"}, new String[] {"Full", "Half"}, preset(GiBudget.GLASS_SCALE, GLASS_SCALES, 0));
+	static final ShadeOption PLAYER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections.player", "Tu reflejo", "You in reflections",
+		"Tu modelo aparece en los reflejos. Requiere los reflejos del agua. Coste bajo: menos de 0,1 ms de CPU.",
+		"Your own model shows in reflections. Needs Water reflections. Low cost: under 0.1 ms of CPU.", GiBudget.FEATURE0 + GiBudget.PLAYER, true);
+	static final ShadeOption REFLECTIONS = toggle("mcopt.shade.ptgi.reflections", "Metales pulidos", "Polished metals",
+		"Traza reflejos en metales muy lisos de un pack labPBR.", "Trace reflections on very smooth metals in a labPBR resource pack.", GiBudget.POLISHED, false);
+	static final ShadeOption ROUGH = toggle("mcopt.shade.ptgi.test.roughReflections", "Metales rugosos", "Rough metals",
+		"Reflejos borrosos en metales rugosos. Requiere un pack labPBR con mapas especulares. Coste bajo: unos 0,3 ms.",
+		"Blurry reflections on rough metals. Needs a labPBR pack with specular maps. Low cost: about 0.3 ms.", GiBudget.FEATURE0 + GiBudget.ROUGH, false);
+	static final ShadeOption MATERIALS = toggle("mcopt.shade.ptgi.test.materials", "Materiales integrados", "Built-in materials",
+		"Reflejos y superficies luminosas sin pack de recursos: los metales brillan con su color y los hornos encendidos resplandecen. Coste medio: unos 0,35 ms con algunos bloques de metal a la vista, hasta 1,1 ms si llenan la vista.",
+		"Reflections and glowing surfaces without a resource pack: metals shine in their own colour, lit furnaces glow. Medium cost: about 0.35 ms with a few metal blocks in view, up to 1.1 ms when they fill it.",
+		GiBudget.FEATURE0 + GiBudget.MATERIALS, false);
+	static final ShadeOption HIGHLIGHTS = toggle("mcopt.shade.ptgi.test.highlights", "Brillos", "Highlights",
+		"Brillos del sol y de las lámparas en bloques pulidos. Coste bajo, aún sin medir.",
+		"Sun and lamp highlights on polished blocks. Low cost, not measured yet.", GiBudget.FEATURE0 + GiBudget.HIGHLIGHTS, false);
+
+	// ---- Lights
+	static final ShadeOption BLOCK_LIGHTS = ShadeOption.toggle("mcopt.shade.ptgi.blockLights", "Luces de bloques", "Block lights",
 		"Incluye antorchas y bloques emisores en el trazado.", "Trace nearby torches and emissive blocks, including their bounced light.", true);
-	static final ShadeOption EMITTER_PATHS = num("mcopt.shade.ptgi.emitterPaths", "Muestras desde los emisores", "Emitter path samples",
+	static final ShadeOption MOVING_LIGHTS = toggle("mcopt.shade.ptgi.movingLights", "Luces en movimiento", "Held and mob lights",
+		"Traza las sombras y los rebotes de luces en las manos y entidades luminosas.",
+		"Trace shadows and bounced light from held items and glowing entities.", GiBudget.MOVING, true);
+	static final ShadeOption ENTITY_LIGHTS = toggle("mcopt.shade.ptgi.test.entityLights", "Fuego y destellos", "Fire and flashes",
+		"Mobs en llamas, objetos luminosos, rayos y explosiones iluminan al momento, sin estela. Coste bajo: de 0,1 a 0,2 ms.",
+		"Burning mobs, glowing items, lightning and explosions light the scene at once, without trails. Low cost: 0.1 to 0.2 ms.",
+		GiBudget.FEATURE0 + GiBudget.ENTITIES, false);
+	static final ShadeOption MANY_LIGHTS = toggle("mcopt.shade.ptgi.test.manyLights", "Muchas luces", "Many lights",
+		"Mejor elección de luz en escenas con decenas o cientos de luces. Coste alto: de 1,1 a 1,3 veces el trazado.",
+		"Better light choice in scenes with tens to hundreds of lights. High cost: 1.1 to 1.3 times the trace.",
+		GiBudget.FEATURE0 + GiBudget.MANY, false);
+	static final ShadeOption PAIRED = toggle("mcopt.shade.ptgi.test.pairedBounceLights", "Lámparas sin ruido", "Calmer lamp light",
+		"Menos ruido en las paredes iluminadas por lámparas. Coste aún sin medir, dentro del trazado.",
+		"Less noise on lamp-lit walls. Cost not measured yet, inside the trace.", GiBudget.FEATURE0 + GiBudget.PAIRED, false);
+	static final ShadeOption LIGHT_EDITS = ShadeOption.toggle("mcopt.shade.ptgi.test.lightEdits", "Luces rápidas (prueba)", "Lamp changes (test)",
+		"Al poner, quitar o encender una lámpara, la luz trazada lo sigue antes. Solo con el filtro Cómputo. Coste sin medir; solo actúa cuando cambia una lámpara.",
+		"When a lamp is placed, removed or switched, traced light follows sooner. Compute denoiser only. Cost not measured; it only acts when a lamp changes.",
+		false);
+	static final ShadeOption LAMP_LEVEL = pct("mcopt.shade.ptgi.test.look.falloff.level", "Brillo de lámparas", "Lamp brightness",
+		"Al 100% las lámparas tienen la potencia de las del mod; más alto ilumina las salas más lejos de cada lámpara. Sin coste.",
+		"At 100% lamps have the mod's lamp power; higher lights rooms further from each lamp. No cost.", 50, 300, 100);
+
+	// ---- Shadows: what blocks and bounces traced light besides the terrain
+	static final ShadeOption PLANTS = toggle(ShadeGiArchitecture.PLANT_KEY, "Hierba y flores", "Grass and flowers",
+		"La hierba y las flores reciben luz rebotada y proyectan sombras según su textura, incluso al moverse. Aumenta el tiempo de GPU en prados densos.",
+		"Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.", GiBudget.PLANTS, false);
+	static final ShadeOption ENTITIES = toggle(ShadeEntityGeometry.KEY, "Mobs y objetos", "Mobs and items",
+		"Incluye los modelos y las texturas de las entidades cercanas en sombras, rebotes y reflejos. Aumenta el tiempo de GPU.",
+		"Include nearby entity models and their skins in ray-traced shadows, bounced light and reflections. Increases GPU time.", GiBudget.MODELS, false);
+	static final ShadeOption PLAYER_LIGHT = toggle("mcopt.shade.ptgi.test.playerInLight", "Tu cuerpo", "Your body",
+		"Tu cuerpo tapa y rebota la luz trazada. Coste bajo, como un modelo trazado.",
+		"Your body blocks and bounces traced light. Low cost, like one traced model.", GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT, false);
+
+	// ---- Sky and atmosphere
+	static final ShadeOption SHAFTS = toggle("mcopt.shade.ptgi.test.shafts", "Rayos de luz", "Light shafts",
+		"Los rayos de sol del mod con sombras trazadas: iguales al aire libre y algo distintos en interiores. Coste medio: traza un volumen de 128 bloques en cada cuadro.",
+		"The mod's light shafts with traced shadows: the same outdoors, a little different indoors. Medium cost: traces a 128-block volume every frame.",
+		GiBudget.FEATURE0 + GiBudget.SHAFTS, false);
+	static final ShadeOption SHAFTS_INDOOR = pct("mcopt.shade.ptgi.test.shafts.indoor", "Rayos en interiores", "Shafts indoors",
+		"Cuánto de la neblina de los rayos trazados se ve en interiores; al 100% como al aire libre. Sin coste propio.",
+		"How much of the traced shafts' haze shows indoors; at 100% as outdoors. No cost of its own.", 0, 100, 100);
+	static final ShadeOption LOOK_CLOUD_SUN = toggle("mcopt.shade.ptgi.test.look.cloudSun", "Sol tras las nubes", "Sun behind clouds",
+		"El sol trazado se atenúa tras las nubes, como el sol del mod. Coste bajo: del 7 al 8% del trazado mientras las nubes dan sombra, nada si no.",
+		"The traced sun dims behind clouds, as the mod's sun does. Low cost: about 7 to 8% of the trace while clouds cast a shadow, nothing otherwise.",
+		GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN, false);
+	static final ShadeOption DIMENSIONS = toggle("mcopt.shade.ptgi.test.dimensions", "Ambiente del Nether", "Nether ambient",
+		"El trazado recibe la luz ambiente del Nether, como la del mod. Coste muy bajo.",
+		"The trace takes the Nether's ambient light, as the mod's own shading has it. Very low cost.", GiBudget.FEATURE0 + GiBudget.DIMENSIONS, false);
+
+	// ---- Water and translucent (previews in no level)
+	static final ShadeOption REFRACTION = toggle(GiTestKey.REFRACTION, "Refracción trazada", "Traced refraction",
+		"El fondo se ve desplazado a través del agua y del vidrio, y las sombras bajo el agua siguen al sol refractado. Coste medio: unos 0,8 ms con agua en toda la vista.",
+		"The bottom shows bent through water and glass, and shadows under water follow the bent sun. Medium cost: about 0.8 ms with water filling the view.",
+		-1, false);
+	static final ShadeOption CAUSTICS = toggle(GiTestKey.CAUSTICS, "Cáusticas trazadas", "Traced caustics",
+		"Las cáusticas del agua siguen al sol refractado y mueven la luz sin añadirla. Sin coste.",
+		"The water's caustics follow the bent sun and move light without adding any. No cost.", -1, false);
+	static final ShadeOption TRANSLUCENTS = toggle(ShadePixelGi.TRANSLUCENTS, "Translúcidos iluminados", "Lit translucents",
+		"El vidrio de color, el hielo, el agua y las partículas reciben la luz trazada: se oscurecen en la sombra y toman el color de las lámparas. Coste bajo: de 0,2 a 0,4 ms.",
+		"Stained glass, ice, water and particles take the traced light: darker in shade, tinted by lamps. Low cost: 0.2 to 0.4 ms.", -1, false);
+	static final ShadeOption LEAF_LIGHT = toggle(ShadePixelGi.LEAF_LIGHT, "Luz entre hojas", "Light through leaves",
+		"Las hojas dejan pasar parte de la luz, teñida de su color, tanto como indica Luz en hojas: las copas brillan desde abajo. Coste muy bajo: en torno al 1% del trazado donde hay hojas.",
+		"Leaves pass some light on, tinted by their colour, as much as Leaf light says: canopies glow from below. Very low cost: about 1% of the trace where there are leaves.",
+		-1, false);
+
+	// ---- Advanced: matching the mod's look
+	static final ShadeOption LOOK_SKY = toggle("mcopt.shade.ptgi.test.look.sky", "Luz del cielo del mod", "Mod's sky light",
+		"La luz del cielo trazada es la del sombreado del mod. Sin coste.", "The traced sky light is the mod's own shading's. No cost.",
+		GiBudget.FEATURE0 + GiBudget.LOOK_SKY, false);
+	static final ShadeOption LOOK_LAMPS = toggle("mcopt.shade.ptgi.test.look.lamps", "Lámparas del mod", "Mod's lamp colours",
+		"Las luces colocadas toman el color y el brillo de la luz de colores del mod. Sin coste.",
+		"Placed lights take the colour and brightness of the mod's coloured lighting. No cost.", GiBudget.FEATURE0 + GiBudget.LOOK_LAMPS, false);
+	static final ShadeOption LOOK_EMITTERS = ShadeOption.toggle("mcopt.shade.ptgi.test.look.emitters", "Caras luminosas", "Mod's glowing faces",
+		"Las caras visibles de los bloques que emiten luz conservan el color del mod; la luz que proyectan no cambia. Sin coste.",
+		"The visible faces of light-emitting blocks keep the mod's colour; the light they cast is unchanged. No cost.", false);
+	static final ShadeOption SKY_BLEND = ShadeOption.toggle("mcopt.shade.ptgi.test.skyBlend", "Anochecer sin salto", "Smooth dusk light",
+		"Quita el salto de la luz del cielo trazada al anochecer y al amanecer; el cielo no cambia. Sin coste.",
+		"Removes the step in the traced sky light at dusk and dawn; the sky itself is unchanged. No cost.", false);
+	static final ShadeOption STRENGTH = pct("mcopt.shade.ptgi.strength", "Fuerza del rebote", "Bounce strength",
+		"Al 100% se usa la energía del rebote calculada.", "At 100%, use the calculated bounce energy.", 0, 400, 100);
+	static final ShadeOption MIRROR_STRENGTH = pctInt("mcopt.shade.ptgi.test.reflections.strength", "Reflejo mínimo", "Least reflection",
+		"El agua y el vidrio reflejan al menos esta parte de frente; 0% es el reflejo físico. Sin coste.",
+		"Water and glass reflect at least this share head-on; 0% is the physical reflection. No cost.", 0, 100, 0);
+
+	// ---- Advanced: light paths
+	static final ShadeOption DEEP_BOUNCES = ShadeOption.toggle(ShadePathGi.DEEP_BOUNCES, "Rebotes profundos", "Deep lamp bounces",
+		"Reutiliza luz difusa de bloques emisores en interiores estáticos con hasta ocho rebotes. Aumenta el tiempo de GPU y tarda varios cuadros en estabilizarse.",
+		"Reuse diffuse light from placed emitters for up to eight bounces in static interiors. Uses extra GPU time and takes several frames to settle.", false);
+	static final ShadeOption EMITTER_PATHS = num("mcopt.shade.ptgi.emitterPaths", "Caminos desde luces", "Paths from lights",
 		"Conecta trayectorias desde las antorchas y caras emisoras para reducir el ruido de sus rebotes. Cero desactiva esta técnica.",
 		"Connect paths launched by torches and glowing block faces to reduce noise in their bounced light. Zero disables this sampling method.", 0, 8, () -> 0, 1, "");
-	static final ShadeOption SECONDARY_PATHS = toggle("mcopt.shade.ptgi.secondaryEmitterPaths", "Conexiones en el segundo rebote", "Secondary light connections",
+	static final ShadeOption SECONDARY_PATHS = ShadeOption.toggle("mcopt.shade.ptgi.secondaryEmitterPaths", "Luces al 2.º rebote", "Second-bounce lights",
 		"Conecta el primer rebote difuso con las luces de bloques muestreadas y las superficies iluminadas por ventanas. Requiere dos rebotes y puede añadir un rayo de visibilidad por tipo de fuente activo.",
 		"Connect the first diffuse bounce to sampled block lights and sunlit surfaces under windows. Requires two bounces and can add one visibility ray for each active source type.", false);
-	static final ShadeOption CONDUCTORS = toggle("mcopt.shade.ptgi.conductors", "Rebotes en superficies metálicas", "Metallic light bounces",
+	static final ShadeOption CONDUCTORS = toggle("mcopt.shade.ptgi.conductors", "Rebotes en metales", "Metal bounces",
 		"Los metales de un pack labPBR reflejan luz sobre otras superficies según su color y rugosidad.",
-		"Metals in a labPBR pack reflect light onto other surfaces according to their color and roughness.", true);
-	static final ShadeOption MIRROR_POINTS = toggle("mcopt.shade.ptgi.mirrorPointLights", "Luces puntuales reflejadas", "Mirror-reflected point lights",
+		"Metals in a labPBR pack reflect light onto other surfaces according to their color and roughness.", GiBudget.CONDUCTORS, true);
+	static final ShadeOption MIRROR_POINTS = ShadeOption.toggle("mcopt.shade.ptgi.mirrorPointLights", "Luces en espejos", "Mirrored lamps",
 		"Un espejo plano ideal de labPBR puede reflejar antorchas y luces sostenidas sobre otras superficies. Añade hasta dos rayos de sombra por rebote muestreado.",
 		"An ideal flat labPBR mirror can reflect nearby torches and held lights onto other surfaces. Adds up to two shadow rays per sampled bounce.", false);
-	static final ShadeOption REFLECTIONS = toggle("mcopt.shade.ptgi.reflections", "Reflejos de metal pulido", "Polished metal reflections",
-		"Traza reflejos en metales muy lisos de un pack labPBR.", "Trace reflections on very smooth metals in a labPBR resource pack.", false);
-	static final ShadeOption PLANTS = toggle(ShadeGiArchitecture.PLANT_KEY, "Trazar hierba y flores", "Trace grass and flowers",
-		"La hierba y las flores reciben luz rebotada y proyectan sombras según su textura, incluso al moverse. Aumenta el tiempo de GPU en prados densos.",
-		"Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.", false);
-	static final ShadeOption ENTITIES = toggle(ShadeEntityGeometry.KEY, "Modelos en los rayos", "Trace entity models",
-		"Incluye los modelos y las texturas de las entidades cercanas en sombras, rebotes y reflejos. Aumenta el tiempo de GPU.",
-		"Include nearby entity models and their skins in ray-traced shadows, bounced light and reflections. Increases GPU time.", false);
-	static final ShadeOption MOVING_LIGHTS = toggle("mcopt.shade.ptgi.movingLights", "Luces móviles trazadas", "Traced moving lights",
-		"Traza las sombras y los rebotes de luces en las manos y entidades luminosas.",
-		"Trace shadows and bounced light from held items and glowing entities.", true);
-	static final ShadeOption SHOW_TIMINGS = toggle(ShadeGiTimings.HUD, "Mostrar tiempos del trazado", "Show path-tracing timings",
+	static final ShadeOption PLAYER_LIGHTS = ShadeOption.toggle("mcopt.shade.ptgi.test.reflections.playerLights", "Tu reflejo iluminado", "Your lit reflection",
+		"Las luces de bloques iluminan tu modelo reflejado. Requiere Tu reflejo. Coste aún sin medir.",
+		"Block lights light your reflected model. Needs You in reflections. Cost not measured yet.", true);
+	static final ShadeOption DENOISE = ShadeOption.toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido", "Denoise",
+		"Reconstruye la luz difusa con MetalFX o con el filtro temporal de Metal.", "Reconstruct diffuse lighting with MetalFX or the Metal temporal filter.", true);
+	static final ShadeOption METALFX_ENERGY = ShadeOption.toggle(ShadePixelGi.METALFX_ENERGY, "Energía de MetalFX", "MetalFX energy",
+		"Devuelve la luz que pierde el filtro MetalFX, sobre todo en las salas iluminadas por lámparas. Solo con el filtro Automático. Coste muy bajo: unos 0,1 ms.",
+		"Gives back the light the MetalFX denoiser drops, most of all in lamp-lit rooms. Automatic denoiser only. Very low cost: about 0.1 ms.", true);
+
+	// ---- Advanced: trials (same expected image, still being compared; the mark stays)
+	static final ShadeOption SURFACE_PATHS = ShadeOption.toggle("mcopt.shade.ptgi.test.surfacePaths", "Lava (prueba)", "Lava paths (test)",
+		"Menos ruido junto a la lava; las salas con antorchas quedan igual. Coste aún sin medir.",
+		"Less noise beside lava; torch-lit halls are unchanged. Cost not measured yet.", false);
+	static final ShadeOption BOUNCE_REUSE = ShadeOption.toggle("mcopt.shade.ptgi.test.bounceReuse", "Reusar luz (prueba)", "Bounce reuse (test)",
+		"Los píxeles vecinos comparten sus rebotes: menos ruido en salas iluminadas por luz rebotada. Coste medio: el trazado, un 17% más.",
+		"Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: the trace about 17% more.", false);
+	static final ShadeOption DETAIL = ShadeOption.toggle("mcopt.shade.ptgi.test.detail", "Detalle (prueba)", "Light detail (test)",
+		"El filtro de ruido conserva los bordes de la luz y la luz tenue. Solo con el filtro Cómputo. Coste bajo: unos 0,07 ms.",
+		"The denoiser keeps light edges and dim light. Compute denoiser only. Low cost: about 0.07 ms.", false);
+
+	// ---- Advanced: developer views and aids
+	static final ShadeOption VIEW = choice("mcopt.shade.ptgi.view", "Vista de luz", "Lighting view",
+		"Aísla la luz indirecta, la cobertura o los rayos sin filtrar.", "Inspect indirect light, traced coverage, or unfiltered rays.",
+		new String[] {"scene", "indirect", "coverage", "raw"}, new String[] {"Escena", "Indirecta", "Cobertura", "Sin filtro"},
+		new String[] {"Scene", "Indirect", "Coverage", "Raw rays"}, () -> 0);
+	static final ShadeOption SHOW_TIMINGS = ShadeOption.toggle(ShadeGiTimings.HUD, "Ver tiempos", "Show timings",
 		"Muestra arriba a la izquierda el tiempo de GPU del trazado, del filtro de ruido y de la escena, como en F3. Medirlo cuesta muy poco y solo se mide mientras se muestra.",
 		"Show the GPU time of tracing, denoising and scene upkeep in the top left corner, as F3 does. Measuring costs very little and only happens while it is shown.", false);
+	static final ShadeOption LAMP_LAVA = choice("mcopt.shade.ptgi.test.look.lamps.lava", "Color de la lava", "Lava light colour",
+		"Para comparar: la luz trazada de la lava conserva su color o toma el de una antorcha. Con Lámparas del mod. Sin coste.",
+		"For comparison: traced lava light keeps its own colour or takes a torch's. With Mod's lamp colours. No cost.",
+		new String[] {"own", "torch"}, new String[] {"Propio", "Antorcha"}, new String[] {"Own", "Torch"}, () -> 0);
+	static final ShadeOption REFERENCE_BOUNCES = num("mcopt.shade.ptgi.test.reference.bounces", "Rebotes de referencia", "Reference bounces",
+		"Rebotes que traza la imagen de referencia (su tecla); 0 traza los del juego. Sin coste fuera de ella.",
+		"Bounces the reference image (its key) traces; 0 traces the ones in play. No cost outside it.", 0, 8, () -> 0, 1, "");
 
-	static final ShadeOptions.Page PAGE = page("Iluminación trazada", "Path-traced lighting",
-		"Experimental: luz indirecta trazada por hardware. Actívala aquí o con su tecla (K).",
-		"Experimental: hardware path-traced bounced light. Turn it on here or with its key (K).", new ArrayList<>(List.of(
-			PATH_TRACING,
-			RANGE,
-			DISTANT,
-			SCALE,
-			BOUNCES,
+	// ---- the main page, in the order a player looks: one entry a line (array initializers take a trailing comma), so a new
+	// entry is one added line. A String[] is a section header; ShadeGiPage.Row marks the rows that are not plain options.
+	static final Object[] TOP = {
+		PATH_TRACING,
+		ShadeGiPage.Row.PRESET,
+		BUDGET,
+		ShadeGiPage.Row.BACK_TO_PRESET,
+	};
+	static final Object[] QUALITY = {
+		h("Calidad", "Quality"),
+		SCALE,
+		BOUNCES,
+		PIXEL_SAMPLES,
+		RANGE,
+		DISTANT,
+		FAR_RANGE,
+		DENOISER,
+	};
+	static final Object[] REFLECTION = {
+		h("Reflejos", "Reflections"),
+		WATER_MIRROR,
+		GLASS_MIRROR,
+		GLASS_SCALE,
+		PLAYER_MIRROR,
+		REFLECTIONS,
+		ROUGH,
+		MATERIALS,
+		HIGHLIGHTS,
+	};
+	static final Object[] LIGHTS = {
+		h("Luces", "Lights"),
+		BLOCK_LIGHTS,
+		MOVING_LIGHTS,
+		ENTITY_LIGHTS,
+		MANY_LIGHTS,
+		PAIRED,
+		LAMP_LEVEL,
+	};
+	static final Object[] SHADOWS = {
+		h("Sombras", "Shadows"),
+		PLANTS,
+		ENTITIES,
+		PLAYER_LIGHT,
+	};
+	static final Object[] SKY = {
+		h("Cielo y atmósfera", "Sky and atmosphere"),
+		SHAFTS,
+		SHAFTS_INDOOR,
+		LOOK_CLOUD_SUN,
+		DIMENSIONS,
+	};
+	/**
+	 * Water and translucent surfaces: refraction and caustics (mcopt.shade.ptgi.test.refraction, .caustics), traced light on
+	 * translucent surfaces and particles and through leaves (.translucents, .leafLight). Previews in no level: define each
+	 * ShadeOption above with toggle(..., -1, false) or ShadeOption.toggle(...) and add it here, one a line. The header shows once it has one.
+	 */
+	static final Object[] WATER = {
+		h("Agua y translúcidos", "Water and translucent"),
+		REFRACTION,
+		CAUSTICS,
+		TRANSLUCENTS,
+		LEAF_LIGHT,
+	};
+	static final Object[] MAIN_END = {
+		ShadeGiPage.Row.ADVANCED,
+	};
+
+	/**
+	 * Developer aids, on the Advanced page only with -Dmcopt.shade.ptgi.dev=true (ShadeExperimental.PTGI_DEV): the trials still
+	 * being compared (their test mark stays) and the views a player has no use for. Their properties keep working when set.
+	 */
+	static final Object[] DEVELOPER = {
+		h("Pruebas", "Trials"),
+		SURFACE_PATHS,
+		BOUNCE_REUSE,
+		DETAIL,
+		LIGHT_EDITS,
+		h("Desarrollo", "Developer"),
+		VIEW,
+		SHOW_TIMINGS,
+		LAMP_LAVA,
+		REFERENCE_BOUNCES,
+	};
+
+	static final ShadeOptions.Page ADVANCED = page("Trazado avanzado", "Advanced tracing",
+		"Igualar el look del mod, métodos de los caminos de luz, pruebas y vistas de desarrollo. Ningún jugador los necesita.",
+		"Matching the mod's look, light path methods, trials and developer views. No player needs them.", advanced());
+
+	private static List<Object> advanced() {
+		List<Object> items = new ArrayList<>(List.of(
+			h("Aspecto del mod", "The mod's look"),
+			LOOK_SKY,
+			LOOK_LAMPS,
+			LOOK_EMITTERS,
+			SKY_BLEND,
+			STRENGTH,
+			MIRROR_STRENGTH,
+			h("Caminos de luz", "Light paths"),
 			DEEP_BOUNCES,
-			PIXEL_SAMPLES,
-			DENOISE,
-			DENOISER,
-			BLOCK_LIGHTS,
 			EMITTER_PATHS,
 			SECONDARY_PATHS,
 			CONDUCTORS,
 			MIRROR_POINTS,
-			REFLECTIONS,
-			PLANTS,
-			ENTITIES,
-			MOVING_LIGHTS,
-			pct("mcopt.shade.ptgi.strength", "Intensidad del rebote", "Traced bounce strength",
-				"Al 100% se usa la energía del rebote calculada.", "At 100%, use the calculated bounce energy.", 0, 400, 100),
-			choice("mcopt.shade.ptgi.view", "Vista de iluminación", "Traced lighting view",
-				"Aísla la luz indirecta, la cobertura o los rayos sin filtrar.", "Inspect indirect light, traced coverage, or unfiltered rays.",
-				new String[] {"scene", "indirect", "coverage", "raw"}, new String[] {"Escena", "Indirecta", "Cobertura", "Sin filtro"},
-				new String[] {"Scene", "Indirect only", "Coverage", "Raw rays"}, () -> 0),
-			SHOW_TIMINGS)));
+			PLAYER_LIGHTS,
+			DENOISE,
+			METALFX_ENERGY));
+		// Without the developer switch only the timings stay: GPU times are a player's question too, as F3 is.
+		items.addAll(ShadeExperimental.PTGI_DEV ? List.of(DEVELOPER) : List.<Object>of(h("Tiempos", "Timings"), SHOW_TIMINGS));
+		return items;
+	}
 
-	/** A page, built through a method of the name tools/lang/check.py reads a page's texts by. */
-	private static ShadeOptions.Page page(String es, String en, String tipEs, String tipEn, List<Object> items) {
-		return new ShadeOptions.Page(es, en, tipEs, tipEn, items);
+	/** The main page's entries in order (ShadeGiPage lays them out). */
+	static List<Object> main() {
+		List<Object> out = new ArrayList<>();
+		for (Object[] section : new Object[][] {TOP, QUALITY, REFLECTION, LIGHTS, SHADOWS, SKY, WATER, MAIN_END})
+			if (section.length > 1 || !(section[0] instanceof String[])) out.addAll(List.of(section)); // (a header alone is left out)
+		return out;
+	}
+
+	/**
+	 * The page: every option of both pages, so "Reset page" and the main page's "Reset all" reach them all. LEVEL comes first:
+	 * a reset puts it back before the settings whose defaults it decides.
+	 */
+	static final ShadeOptions.Page PAGE;
+
+	static {
+		List<Object> items = new ArrayList<>();
+		items.add(LEVEL);
+		for (Object o : main()) if (o instanceof ShadeOption || o instanceof String[]) items.add(o);
+		items.addAll(ADVANCED.items());
+		PAGE = page("Iluminación trazada", "Path-traced lighting",
+			"Experimental: luz indirecta trazada por hardware. Actívala aquí o con su tecla (K).",
+			"Experimental: hardware path-traced bounced light. Turn it on here or with its key (K).", items);
 	}
 
 	private ShadeGiOptions() {

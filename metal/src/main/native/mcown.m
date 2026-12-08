@@ -4,6 +4,7 @@
 #import "mcmetal.h"
 #include <string.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 
 #define OWN_MAX_LAYOUTS 64
 
@@ -15,6 +16,13 @@ typedef struct {
 	id<MTLRenderPipelineState> pso;
 	int shadeFs;  // mcopt-shade: the shade fragment library's key this state was built with, -1 own's own stages
 	bool waterGi;
+	bool waterReflect; // (the traced water mirror's variant: constant 44, only while mcopt.shade.ptgi.test.reflections runs)
+	bool farRange; // (the capture variant's guide rule at the near scene's face: constant 54, only while mcopt.shade.ptgi.test.farRange runs)
+	bool glassReflect; // (the traced glass mirror's variant: constant 50, only while mcopt.shade.ptgi.test.reflections.glass runs)
+	bool waterRefract; // (the refracted view's variant: constant 63, only while mcopt.shade.ptgi.test.refraction runs)
+	bool waterCaustics; // (the caustics variant: constant 65, only while mcopt.shade.ptgi.test.caustics runs)
+	bool refractSun; // (the sun under water bent: constant 70 in the opaque GI stages, only while the refraction switch has water)
+	bool translucentGi; // (traced light on translucent surfaces: constant 66, only while mcopt.shade.ptgi.test.translucents has a volume)
 } OwnLayout;
 
 typedef struct {
@@ -611,7 +619,10 @@ void mco_cull(Own *w, Enc *enc, const void *frame, int frameLength, id<MTLBuffer
 // 22 F_REVERSE, 23 mesh with a thread per vertex, 25 F_TIGHT, 26 F_POSONLY (fragment kind 7 = own_fs_pos), 27 F_OCCA, 28 F_OCCB),
 // made on first use and kept. vertex: 0 the fragment stage, 1 the vertex stage, 2 the mesh stage. nil (err set) if it can't be made.
 // shadeHdr (mcopt-shade): bit 0 the fragment stage with terrain.metal's SHADE_OWN_HDR (function constant 40) set; bit 1 the
-// fragment stage is shade_own_fs from this frame's shade library; bit 2 enables its GI guide attachments, bit 3 the water-bed GI input.
+// fragment stage is shade_own_fs from this frame's shade library; bit 2 enables its GI guide attachments, bit 3 the water-bed GI input,
+// bit 4 the traced water mirror, bit 5 the traced glass mirror (the reflections preview), bit 7 the refracted view, bit 8
+// traced light on translucent surfaces (the translucents preview), bit 9 the caustics (the refraction and caustics
+// previews), bit 10 the sun under water bent (the refraction preview, opaque layers).
 static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, int kind, int vertex, int shadeHdr, NSError **e);
 
 static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char *err, int errCap) {
@@ -704,6 +715,34 @@ static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, 
 			bool waterGi = true;
 			[cv setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
 		}
+		if (shadeHdr & 16) {
+			bool waterReflect = true;  // (the traced water mirror, water.metal WATER_REFLECT_SET)
+			[cv setConstantValue:&waterReflect type:MTLDataTypeBool atIndex:44];
+		}
+		if (shadeHdr & 32) {
+			bool farRange = true;  // (the near and distant GI guides meet at the near scene's face, terrain_own.metal SO_FAR_RANGE_SET)
+			[cv setConstantValue:&farRange type:MTLDataTypeBool atIndex:54];
+		}
+		if (shadeHdr & 64) {
+			bool glassReflect = true;  // (the traced glass mirror for stained glass, terrain_own.metal GLASS_REFLECT_SET)
+			[cv setConstantValue:&glassReflect type:MTLDataTypeBool atIndex:50];
+		}
+		if (shadeHdr & 128) {
+			bool waterRefract = true;  // (the refracted view through water, water.metal WATER_REFRACT_SET)
+			[cv setConstantValue:&waterRefract type:MTLDataTypeBool atIndex:63];
+		}
+		if (shadeHdr & 1024) {
+			bool refractSun = true;  // (the raster's sun under water bent, terrain_own.metal SO_REFRACT_SUN_SET)
+			[cv setConstantValue:&refractSun type:MTLDataTypeBool atIndex:70];
+		}
+		if (shadeHdr & 512) {
+			bool waterCaustics = true;  // (the energy-kept refracted caustics, water.metal WATER_CAUSTICS_SET)
+			[cv setConstantValue:&waterCaustics type:MTLDataTypeBool atIndex:65];
+		}
+		if (shadeHdr & 256) {
+			bool translucentGi = true;  // (the light volume for translucent surfaces, terrain_own.metal TRANSLUCENT_GI_SET)
+			[cv setConstantValue:&translucentGi type:MTLDataTypeBool atIndex:66];
+		}
 		if ((shadeHdr & 2) && ((unsigned) kind >> 31)) {
 			bool wfar = true;  // (mcopt-shade 1.2.9: kind bit 31, the far water draw: terrain_own.metal SO_WFAR)
 			[cv setConstantValue:&wfar type:MTLDataTypeBool atIndex:41];
@@ -747,7 +786,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 // for the shaded stage's other variants off the render thread, so a variant met later (rain, a light, the Nether) finds its
 // pipelines in Metal's cache instead of compiling them in the frame that needs them
 #define OWN_SEEN_MAX 64
-typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout; int hdr; bool capture, waterGi; } OwnSeen;
+typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout; int hdr; bool capture, waterGi, waterReflect, glassReflect, farRange, waterRefract, waterCaustics, refractSun, translucentGi; } OwnSeen;
 static OwnSeen ownSeen[OWN_SEEN_MAX];
 static int ownSeenCount;
 static os_unfair_lock ownSeenLock = OS_UNFAIR_LOCK_INIT;
@@ -761,6 +800,93 @@ static void ownSeenAdd(const OwnSeen *k) {
 }
 
 extern id<MTLTexture> mc_water_gi_light(void);
+extern id<MTLTexture> mc_water_gi_reflection(void);
+extern int mc_gipixel_far_range_guides(void);
+extern id<MTLTexture> mc_water_gi_glass(void);
+extern id<MTLTexture> mc_water_gi_refraction(void);
+extern int mc_water_gi_caustics(void);
+extern id<MTLTexture> mc_water_gi_columns(void);
+
+static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture);
+// (experimental path-traced GI) Variants that only add a preview (the refracted view, fragment bit 128; the caustics, 512; the
+// sun under water bent, 1024; the translucent light volume, 256) are first built off the render thread: until that build has
+// finished, ownPipeline draws without them, as with their switches off, so turning one on, water coming into view or the
+// translucent light volume first existing never stops a frame for the terrain or water shader's compile. The pipeline built
+// there is the one drawn (ownPipeline files it as a layout): the render thread compiles nothing for it.
+typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout, shadeFs, fragFlags; bool capture; } OwnWarmKey;
+#define OWN_WARM_MAX 64
+static struct { OwnWarmKey key; atomic_int state; id<MTLRenderPipelineState> pso; } ownWarm[OWN_WARM_MAX]; // state: 0 none, 1 building, 2 built (pso nil: failed)
+static int ownWarmCount;
+static os_unfair_lock ownWarmLock = OS_UNFAIR_LOCK_INIT;
+static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlags, bool capture, id<MTLRenderPipelineState> *built) {
+	*built = nil;
+	OwnWarmKey k;
+	memset(&k, 0, sizeof k);
+	k.colorCount = enc->colorCount;
+	for (int c = 0; c < enc->colorCount; c++) k.colors[c] = enc->colors[c] ? enc->colors[c].pixelFormat : MTLPixelFormatInvalid;
+	k.depth = enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid;
+	k.cutout = cutout;
+	k.shadeFs = shadeFs;
+	k.fragFlags = fragFlags;
+	k.capture = capture;
+	os_unfair_lock_lock(&ownWarmLock);
+	int slot = -1;
+	for (int i = 0; i < ownWarmCount && slot < 0; i++)
+		if (memcmp(&ownWarm[i].key, &k, sizeof k) == 0) slot = i;
+	if (slot < 0 && ownWarmCount < OWN_WARM_MAX) {
+		slot = ownWarmCount++;
+		ownWarm[slot].key = k;
+		atomic_store(&ownWarm[slot].state, 0);
+	}
+	int state = slot < 0 ? 1 : atomic_load(&ownWarm[slot].state);
+	if (state == 0) atomic_store(&ownWarm[slot].state, 1);
+	os_unfair_lock_unlock(&ownWarmLock);
+	if (state != 0) {
+		if (state == 2) *built = ownWarm[slot].pso;
+		return state == 2;
+	}
+	id<MTLLibrary> lib = [w->shadeLib[(cutout & 15) == 3] retain];
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		id<MTLRenderPipelineState> pso = nil;
+		@autoreleasepool {
+			NSError *e = nil;
+			bool mesh = (k.cutout & (1 << 21)) != 0;
+			NSString *meshName = (k.cutout >> 29) & 1 ? @"own_mesh_q" : (k.cutout >> 23) & 1 ? @"own_mesh4" : @"own_mesh";
+			id<MTLFunction> vs = mesh ? ownStageMake(w, w->library, meshName, k.cutout, 2, 0, &e)
+			                          : ownStageMake(w, w->library, @"own_vs", k.cutout, 1, 0, &e);
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k.cutout, 0, k.fragFlags, &e) : nil;
+			if (vs && fs) {
+				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+				pd.label = ownLayerName(k.cutout);
+				pd.vertexFunction = mesh ? nil : vs;
+				pd.fragmentFunction = fs;
+				ownAttachments(pd, k.cutout, k.colorCount, k.colors, k.depth, k.capture);
+				if (mesh) {
+					MTLMeshRenderPipelineDescriptor *md = [[MTLMeshRenderPipelineDescriptor new] autorelease];
+					md.label = pd.label;
+					md.meshFunction = vs;
+					md.fragmentFunction = fs;
+					md.maxTotalThreadsPerMeshThreadgroup = (k.cutout & (1 << 23)) ? 128 : 32;
+					for (int c = 0; c < k.colorCount; c++) {
+						md.colorAttachments[c].pixelFormat = pd.colorAttachments[c].pixelFormat;
+						md.colorAttachments[c].writeMask = pd.colorAttachments[c].writeMask;
+					}
+					md.depthAttachmentPixelFormat = pd.depthAttachmentPixelFormat;
+					pso = [w->ctx->device newRenderPipelineStateWithMeshDescriptor:md options:MTLPipelineOptionNone reflection:nil error:&e];
+				} else {
+					pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+				}
+			}
+			[vs release];
+			[fs release];
+		}
+		[lib release];
+		ownWarm[slot].pso = pso; // (kept for the life of the process, as the layouts' own)
+		atomic_store(&ownWarm[slot].state, 2);
+	});
+	return false;
+}
+extern id<MTLTexture> mc_gipixel_translucent_volume(void);
 
 static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char *err, int errCap) {
 	// mcopt-shade: a shade library's pipelines into the HDR world target (RGBA16Float or RG11B10Float colour) are specialized
@@ -774,9 +900,66 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		&& !(cutout & ((1 << 26) | (1 << 30))) ? w->shadeKey : -1;
 	bool giStages = shadeFs >= 0 && (w->shadeKey & (1 << 29));  // (experimental path-traced GI: this frame's stages are its variant, ShadeTerrain)
 	bool waterGi = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_light() != nil;
+	bool waterReflect = waterGi && mc_water_gi_reflection() != nil;
+	bool farRange = giStages && hdrTarget && enc->colorCount == 4 && mc_gipixel_far_range_guides();
+	bool glassReflect = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_glass() != nil;
+	bool waterRefract = waterGi && mc_water_gi_refraction() != nil;
+	bool waterCaustics = waterGi && mc_water_gi_caustics();
+	bool refractSun = (shadeFrag == 0 || shadeFrag == 1) && giStages && hdrTarget && mc_water_gi_columns() != nil;
+	bool translucentGi = shadeFrag == 3 && giStages && hdrTarget && mc_gipixel_translucent_volume() != nil;
+	// (without a preview's variant, as always without path tracing, the search below is the only one)
+	for (int pass = 0; pass < 2 && (waterRefract || waterCaustics || refractSun || translucentGi); pass++) {
+		// (a layout with a preview's variant already made needs no warm build: found in the first pass)
+		for (int i = 0; i < w->layoutCount; i++) {
+			OwnLayout *k = &w->layouts[i];
+			if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi || k->waterReflect != waterReflect
+				|| k->farRange != farRange || k->glassReflect != glassReflect || k->waterRefract != waterRefract || k->waterCaustics != waterCaustics
+				|| k->refractSun != refractSun || k->translucentGi != translucentGi) continue;
+			if ((enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid) != k->depth) continue;
+			int same = 1;
+			for (int c = 0; c < enc->colorCount; c++)
+				if ((enc->colors[c] ? enc->colors[c].pixelFormat : MTLPixelFormatInvalid) != k->colors[c]) same = 0;
+			if (same) return k->pso;
+		}
+		if (pass || !(waterRefract || waterCaustics || refractSun || translucentGi)) break;
+		bool warmCapture = giStages && hdrTarget && enc->colorCount == 4 && enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
+			&& enc->colors[2].pixelFormat == MTLPixelFormatR32Float && enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;
+		int warmFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (warmCapture ? 4 : 0) | (waterGi ? 8 : 0) | (waterReflect ? 16 : 0)
+			| (warmCapture && farRange ? 32 : 0) | (glassReflect ? 64 : 0) | (waterRefract ? 128 : 0) | (translucentGi ? 256 : 0)
+			| (waterCaustics ? 512 : 0) | (refractSun ? 1024 : 0);
+		id<MTLRenderPipelineState> built;
+		if (ownWarmReady(w, enc, cutout, shadeFs, warmFlags, warmCapture, &built)) {
+			if (!built) break; // (the background build failed: the render thread tries, as for any layout)
+			if (w->layoutCount == OWN_MAX_LAYOUTS) {
+				[w->layouts[0].pso release];
+				memmove(&w->layouts[0], &w->layouts[1], sizeof(OwnLayout) * (OWN_MAX_LAYOUTS - 1));
+				w->layoutCount--;
+			}
+			OwnLayout *k = &w->layouts[w->layoutCount++];
+			memset(k, 0, sizeof *k);
+			k->colorCount = enc->colorCount;
+			for (int c = 0; c < enc->colorCount; c++) k->colors[c] = enc->colors[c] ? enc->colors[c].pixelFormat : MTLPixelFormatInvalid;
+			k->depth = enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid;
+			k->cutout = cutout;
+			k->pso = [built retain];
+			k->shadeFs = shadeFs;
+			k->waterGi = waterGi;
+			k->waterReflect = waterReflect;
+			k->farRange = farRange;
+			k->glassReflect = glassReflect;
+			k->waterRefract = waterRefract;
+			k->waterCaustics = waterCaustics;
+			k->refractSun = refractSun;
+			k->translucentGi = translucentGi;
+			return k->pso;
+		}
+		waterRefract = waterCaustics = refractSun = translucentGi = false; // (still building off the render thread: as with the switches off)
+	}
 	for (int i = 0; i < w->layoutCount; i++) {
 		OwnLayout *k = &w->layouts[i];
-		if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi) continue;
+		if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi || k->waterReflect != waterReflect
+			|| k->farRange != farRange || k->glassReflect != glassReflect || k->waterRefract != waterRefract || k->waterCaustics != waterCaustics
+			|| k->refractSun != refractSun || k->translucentGi != translucentGi) continue;
 		if ((enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid) != k->depth) continue;
 		int same = 1;
 		for (int c = 0; c < enc->colorCount; c++)
@@ -789,7 +972,9 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		&& enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
 		&& enc->colors[2].pixelFormat == MTLPixelFormatR32Float
 		&& enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;
-	int fragFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (capture ? 4 : 0) | (waterGi ? 8 : 0);
+	int fragFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (capture ? 4 : 0) | (waterGi ? 8 : 0) | (waterReflect ? 16 : 0)
+		| (capture && farRange ? 32 : 0) | (glassReflect ? 64 : 0) | (waterRefract ? 128 : 0) | (translucentGi ? 256 : 0) | (waterCaustics ? 512 : 0)
+		| (refractSun ? 1024 : 0);
 	double shadeT0 = shadeFs >= 0 ? CFAbsoluteTimeGetCurrent() : 0;  // (mcopt-shade: mco_shade_built)
 	@autoreleasepool {
 		MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
@@ -826,6 +1011,13 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		seen.hdr = hdrTarget;
 		seen.capture = capture;
 		seen.waterGi = waterGi;
+		seen.waterReflect = waterReflect;
+		seen.glassReflect = glassReflect;
+		seen.waterRefract = waterRefract;
+		seen.waterCaustics = waterCaustics;
+		seen.refractSun = refractSun;
+		seen.translucentGi = translucentGi;
+		seen.farRange = capture && farRange;
 		ownAttachments(pd, cutout, enc->colorCount, seen.colors, seen.depth, capture);
 		NSError *e = nil;
 		id<MTLRenderPipelineState> pso;
@@ -857,6 +1049,13 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		k->pso = pso;
 		k->shadeFs = shadeFs;
 		k->waterGi = waterGi;
+		k->waterReflect = waterReflect;
+		k->farRange = farRange;
+		k->glassReflect = glassReflect;
+		k->waterRefract = waterRefract;
+		k->waterCaustics = waterCaustics;
+		k->refractSun = refractSun;
+		k->translucentGi = translucentGi;
 		if (shadeFs >= 0) {
 			w->shadeBuilt[0] += 1;
 			w->shadeBuilt[1] += (CFAbsoluteTimeGetCurrent() - shadeT0) * 1000.0;
@@ -864,6 +1063,15 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		}
 		return pso;
 	}
+}
+
+// (experimental path-traced GI) How many layouts ownPipeline has recorded for the prewarm: ShadeTerrain prewarms again while
+// tracing when the GI variants add some (the capture, mirror and far-range layouts).
+int mco_shade_seen(void) {
+	os_unfair_lock_lock(&ownSeenLock);
+	int n = ownSeenCount;
+	os_unfair_lock_unlock(&ownSeenLock);
+	return n;
 }
 
 // mcopt-shade (ShadeTerrain's compile thread): builds and drops the pipelines of the layouts met so far (ownSeen) with lib (a shaded
@@ -883,7 +1091,7 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 		@autoreleasepool {
 			NSError *e = nil;
 			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, 0, &e);
-			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k->cutout, 0, (k->hdr ? 1 : 0) | 2 | (k->capture ? 4 : 0) | (k->waterGi ? 8 : 0), &e) : nil;
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k->cutout, 0, (k->hdr ? 1 : 0) | 2 | (k->capture ? 4 : 0) | (k->waterGi ? 8 : 0) | (k->waterReflect ? 16 : 0) | (k->farRange ? 32 : 0) | (k->glassReflect ? 64 : 0) | (k->waterRefract ? 128 : 0) | (k->translucentGi ? 256 : 0) | (k->waterCaustics ? 512 : 0) | (k->refractSun ? 1024 : 0), &e) : nil;  // (fragFlags' bits: 32 far range, 64 traced glass, 128 refracted view, 256 translucent light, 512 caustics, 1024 the sun under water)
 			if (vs && fs) {
 				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 				pd.label = ownLayerName(k->cutout);

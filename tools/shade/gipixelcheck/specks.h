@@ -23,15 +23,40 @@
 //   GI_SPECK_SEEDS=4       independent runs of each (2 to 16)
 //   GI_SPECK_FRAMES=384    measured frames of each run
 //   GI_SPECK_FUZZ=6        random scenes, GI_SPECK_FUZZ_FIRST=0 their first seed
-//   GI_SPECK_SCENE=name    only scenes whose name contains this
+//   GI_SPECK_SCENE=name    only scenes whose name contains this, or any of several names
+//                          separated by spaces
+//   GI_SPECK_PART=k/n      only every n-th scene from the k-th (0 to n-1): run.sh runs the
+//                          comparison as n such parts side by side. A scene's seeds and result
+//                          do not depend on which scenes run with it.
+//   GI_SPECK_MANY=1        also the many-light scenes: 64 lanterns among posts, a lava pool, a glowstone wall
+//   GI_SPECK_MOON=r,g,b,R,G,B   instead of the switches, the moon: the night scenes only (the porch and the random night
+//                          scenes), all switches clear, under the night sky R,G,B, without the moon against with the moon
+//                          r,g,b high in the sky (Weather.java's moon mode gives the game's), same seeds and the same rule
+//   GI_SPECK_DETAIL=1      instead of the switches, the filter's detail switch (GI_TEST_DETAIL) against none, same rule
 // A run at 240x160 for 384 frames watches as many texel-frames as 1.7 seconds of play.
 // The count, the meter and the pass rule are in speckcount.h, shared with replay.m's specks mode.
 #include "speckcount.h"
 typedef struct {
 	const char *name;
-	int kind; // 0 porch, 1 flash scene, 2 random scene
+	int kind; // 0 porch, 1 flash scene, 2 random scene, 3 many-light scene
 	unsigned index;
 } SpeckScene;
+
+// Whether a scene name contains any of the space-separated words of a GI_SPECK_SCENE selection.
+static bool speckSelected(const char *name, const char *only) {
+	char word[64];
+	for (const char *p = only; *p;) {
+		while (*p == ' ') p++;
+		size_t n = strcspn(p, " ");
+		if (n && n < sizeof word) {
+			memcpy(word, p, n);
+			word[n] = 0;
+			if (strstr(name, word)) return true;
+		}
+		p += n;
+	}
+	return false;
+}
 
 static uint32_t speckRandom(uint32_t *state) {
 	uint32_t x = *state;
@@ -138,6 +163,44 @@ static int speckFuzzScene(GiCell *cells, uint32_t n, uint32_t seed, char *summar
 	return skyKind;
 }
 
+// Scenes with tens of lights in front of the receiver wall, at night, with posts between them and the wall:
+// 0 a ceiling of 64 hanging lanterns, 1 a lava pool of 128 surface emitters, 2 a wall of 48 glowstone blocks.
+static void speckManyScene(GiCell *cells, uint32_t n, unsigned index) {
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (uint32_t z = 0; z < n; z++)
+		for (uint32_t y = 0; y < n; y++)
+			for (uint32_t x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				if (z == 6) speckSolid(c, .6f, .55f, .5f);
+				else if (y == 4 && z > 6) speckSolid(c, .35f, .3f, .25f);
+				else if (index == 0 && y == 14 && z > 6 && z < 24) speckSolid(c, .4f, .35f, .3f);
+				else if (z > 6) c->sky[0] = 1;
+			}
+	for (uint32_t x = 5; x <= 15; x += 5)
+		for (uint32_t y = 5; y <= 12; y++) speckSolid(cells + giIndex(x, y, 9, n), .3f, .3f, .3f);
+	if (index == 0)
+		for (uint32_t z = 7; z < 23; z += 2)
+			for (uint32_t x = 2; x < 18; x += 2) {
+				GiCell *c = cells + giIndex(x, 13, z, n);
+				c->emission[0] = 1.6f; c->emission[1] = 1.1f; c->emission[2] = .5f;
+			}
+	if (index == 1)
+		for (uint32_t z = 10; z < 18; z++)
+			for (uint32_t x = 2; x < 18; x++) {
+				GiCell *c = cells + giIndex(x, 4, z, n);
+				memset(c, 0, sizeof *c);
+				c->albedo[3] = 4; c->sky[3] = 8.f / 9;
+				c->emission[0] = 2.4f; c->emission[1] = .28f * 2.4f; c->emission[2] = .045f * 2.4f;
+			}
+	if (index == 2)
+		for (uint32_t z = 8; z < 16; z++)
+			for (uint32_t y = 5; y < 11; y++) {
+				GiCell *c = cells + giIndex(18, y, z, n);
+				speckSolid(c, .7f, .6f, .4f);
+				c->emission[0] = .9f; c->emission[1] = .7f; c->emission[2] = .4f;
+			}
+}
+
 static void speckRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, simd_float4x4 base,
                      uint32_t control, uint32_t seed, int frames, SpeckTotals *t) {
 	SpeckMeter m;
@@ -170,14 +233,34 @@ static void speckComparison(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	const int fuzz = getenv("GI_SPECK_FUZZ") ? atoi(getenv("GI_SPECK_FUZZ")) : 6;
 	const int fuzzFirst = getenv("GI_SPECK_FUZZ_FIRST") ? atoi(getenv("GI_SPECK_FUZZ_FIRST")) : 0;
 	const char *only = getenv("GI_SPECK_SCENE");
+	int part = 0, parts = 1;
+	if (getenv("GI_SPECK_PART")) check(sscanf(getenv("GI_SPECK_PART"), "%d/%d", &part, &parts) == 2 && parts >= 1 && part >= 0 && part < parts, "GI_SPECK_PART=k/n with 0 <= k < n");
 	check(seeds >= 2 && seeds <= 16 && frames >= 32 && fuzz >= 0 && fuzz <= 4096, "speck run sizes");
 	// Switch masks, the baseline first. The test sets them itself.
 	uint32_t tries[9];
-	const int configs = speckTries(tries);
+	int configs = speckTries(tries);
+	// GI_SPECK_MOON: the moon at night, against none (config 1 against 0, both with every switch clear).
+	float moon[6] = {0};
+	const bool moonMode = getenv("GI_SPECK_MOON") != NULL;
+	if (moonMode) {
+		check(sscanf(getenv("GI_SPECK_MOON"), "%f,%f,%f,%f,%f,%f", &moon[0], &moon[1], &moon[2], &moon[3], &moon[4], &moon[5]) == 6 && moon[0] > 0,
+		      "GI_SPECK_MOON=r,g,b,R,G,B (java Weather moon <phase>)");
+		memset(tries, 0, sizeof tries);
+		configs = 2;
+		printf("SPECKS moon %.4g %.4g %.4g under a night sky %.4g %.4g %.4g: the second line of each scene is with the moon\n", moon[0], moon[1],
+		       moon[2], moon[3], moon[4], moon[5]);
+	}
+	// GI_SPECK_DETAIL: the compute filter's detail kernels against the usual ones (config 1 against 0, every trial clear).
+	const bool detailMode = getenv("GI_SPECK_DETAIL") != NULL;
+	if (detailMode) {
+		memset(tries, 0, sizeof tries);
+		configs = 2;
+		printf("SPECKS detail switch (GI_TEST_DETAIL): the second line of each scene is with it\n");
+	}
 	giTrialsWithheld = 255u << 24;
 	static const unsigned flashScenes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
-	static char names[4104][40];
-	SpeckScene *scenes = calloc(4104, sizeof *scenes);
+	static char names[4107][40];
+	SpeckScene *scenes = calloc(4107, sizeof *scenes);
 	int count = 0;
 	scenes[count++] = (SpeckScene){"porch-open", 0, 0};
 	scenes[count++] = (SpeckScene){"porch-railing", 0, 1};
@@ -187,6 +270,11 @@ static void speckComparison(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 		scenes[count] = (SpeckScene){names[count], 2, (unsigned)(fuzzFirst + i)};
 		count++;
 	}
+	if (getenv("GI_SPECK_MANY")) {
+		scenes[count++] = (SpeckScene){"many-lanterns", 3, 0};
+		scenes[count++] = (SpeckScene){"many-lava", 3, 1};
+		scenes[count++] = (SpeckScene){"many-glowstone", 3, 2};
+	}
 	const simd_float4x4 base = p.projection;
 	const double seconds = speckSeconds(frames, s->w, s->h);
 	printf("SPECKS grid=%ux%u seeds=%d frames=%d: each run watches %.1f s of play at 480x300, %.0f s for each switch in each scene\n",
@@ -195,14 +283,17 @@ static void speckComparison(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	double worst = 0, unit[2];
 	speckUnits(s->w, s->h, frames, unit);
 	for (int n = 0; n < count; n++) {
-		if (only && !strstr(scenes[n].name, only)) continue;
+		if (only && !speckSelected(scenes[n].name, only)) continue;
+		if (parts > 1 && n % parts != part) continue;
 		GiParams world = *gp;
 		GiPixelParams q = p;
 		char summary[160] = "";
 		int skyKind = 0;
 		if (scenes[n].kind == 0) porchScene(cells, side, scenes[n].index);
 		else if (scenes[n].kind == 1) { flashScene(cells, side, scenes[n].index); skyKind = -1; }
+		else if (scenes[n].kind == 3) speckManyScene(cells, side, scenes[n].index);
 		else skyKind = speckFuzzScene(cells, side, scenes[n].index, summary, sizeof summary);
+		if (moonMode && skyKind != 0) continue;
 		// Night keeps a dim sky, dusk the fixture's sky without its sun, the flash scenes neither.
 		if (skyKind != 2) {
 			for (unsigned k = 0; k < 4; k++) world.sun[k] = 0;
@@ -215,13 +306,19 @@ static void speckComparison(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 			for (unsigned k = 0; k < 4; k++) world.sky[k] = 0;
 			q.sky = (simd_float4){0};
 		}
+		if (moonMode) q.sky = (simd_float4){moon[3], moon[4], moon[5], 0};
 		q.settings = (simd_float4){1, 1, 2, 3};
 		publish(g, cells, &world);
+		if (scenes[n].kind == 3) snprintf(summary, sizeof summary, "night, posts");
 		if (summary[0]) printf("SPECKS %-18s %s; %u lights (%u surface)\n", scenes[n].name, summary, g->current.lightCount, g->current.areaLightCount);
 		SpeckTotals (*t)[16] = calloc((size_t)configs, sizeof *t);
 		for (int seed = 0; seed < seeds; seed++)
-			for (int c = 0; c < configs; c++)
-				speckRun(s, g, enc, scene, depth, q, base, 1u | tries[c] << 24, 300000u + 10007u * (uint32_t)seed + 977u * (uint32_t)n, frames, &t[c][seed]);
+			for (int c = 0; c < configs; c++) {
+				GiPixelParams r = q;
+				// The moon high in the sky, tilted toward +z as the game's path is (the porch night capture's direction).
+				if (moonMode && c) r.sun = (simd_float4){moon[0], moon[1], moon[2], 0}, r.lightDir = (simd_float4){0, .8660254f, .5f, 0};
+				speckRun(s, g, enc, scene, depth, r, base, 1u | (tries[c] & 255u) << 24 | (tries[c] & 0x00ffff00u) | (detailMode && c ? GI_TEST_DETAIL : 0), 300000u + 10007u * (uint32_t)seed + 977u * (uint32_t)n, frames, &t[c][seed]);
+			}
 		for (int c = 0; c < configs; c++) {
 			bool failed = speckLine(scenes[n].name, c, tries[c], t, seeds, unit, &worst);
 			if (c) {
@@ -233,6 +330,7 @@ static void speckComparison(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	}
 	giTrialsWithheld = 0;
 	free(scenes);
-	printf("%s specks: %d of %d comparisons add visible specks, largest added rate %.3g starts/s\n", failures ? "FAIL" : "PASS", failures, compared, worst);
-	check(failures == 0, "a GI_TRY switch adds visible specks");
+	printf("%s specks: %d of %d comparisons add visible specks, largest added rate %.3g starts/s%s\n", failures ? "FAIL" : "PASS", failures, compared, worst,
+	       moonMode ? " (the moon at night against none)" : detailMode ? " (the detail switch against none)" : "");
+	check(failures == 0, moonMode ? "the moon adds visible specks at night" : detailMode ? "the detail switch adds visible specks" : "a GI_TRY switch adds visible specks");
 }

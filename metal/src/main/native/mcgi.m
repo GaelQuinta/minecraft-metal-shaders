@@ -127,7 +127,8 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 			continue;
 		int x = i % n, y = (i / n) % n, z = i / (n * n);
 		float height = giSolidHeight(c), exposedArea = 0;
-		bool authored = c->emission[3] == 2;
+		// A pack's emission map (2) or a built-in emission mask (3, mcopt.shade.ptgi.test.materials): per-texel emitters.
+		bool authored = c->emission[3] == 2 || c->emission[3] == 3;
 		uint32_t mask = 0, sideBases = 0;
 		if (height > 0) {
 			for (int axis = 0; axis < 3; axis++)
@@ -218,8 +219,9 @@ GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 }
 // The source buffers are ordered by local cell index. Selection probabilities
 // can change for every emitter when one is removed, without changing their light.
-static GiEmitterEdit giChangedEmitters(const GiScene *old, const GiScene *next) {
+static GiEmitterEdit giChangedEmitters(const GiScene *old, const GiScene *next, GiLightEdits *each) {
 	GiEmitterEdit edit = {};
+	each->count = 0;
 	const GiLight *before = old->lights.contents, *after = next->lights.contents;
 	GiGrid oldGrid = giGrid(old->cells.contents), newGrid = giGrid(next->cells.contents);
 	int n = next->params.info[0];
@@ -251,6 +253,10 @@ static GiEmitterEdit giChangedEmitters(const GiScene *old, const GiScene *next) 
 		edit.minimum.xyz = simd_min(edit.minimum.xyz,position);
 		edit.maximum.xyz = simd_max(edit.maximum.xyz,position+1);
 		edit.minimum.w += power;
+		if (each->count < 4)
+			each->at[each->count] = (simd_float4){position.x, position.y, position.z,
+			                                      simd_dot(delta, (simd_float3){.2126f, .7152f, .0722f}) * (surface ? 4.5f : 1.0f)};
+		each->count = MIN(each->count + 1, 5);
 	}
 	return edit;
 }
@@ -364,6 +370,7 @@ int mc_gi_poll_publish(GiState *s, int accept) {
 	s->current = s->pending;
 	s->currentSections = s->pendingSections;
 	s->emitterEdit = s->pendingEmitterEdit;
+	s->lightEdits = s->pendingLightEdits;
 	memset(&s->pending, 0, sizeof(s->pending));
 	[s->job release];
 	s->job = nil;
@@ -1351,7 +1358,7 @@ int mc_gi_chunks_submit(GiState *s, const GiParams *params) {
 		  else {
 			  work->pending.changes = giSceneChanges(&previous, &work->pending, &previousSections, &work->pendingSections);
 			  if (work->pending.changes.minimum.w)
-				  work->pendingEmitterEdit = giChangedEmitters(&previous, &work->pending);
+				  work->pendingEmitterEdit = giChangedEmitters(&previous, &work->pending, &work->pendingLightEdits);
 		  }
 		  work->bytes += oldBytes;
 		  if (previous.lightBins && work->pending.lightBins == previous.lightBins)
@@ -1379,6 +1386,7 @@ static void giChunksCollect(GiState *s) {
 	s->pending = work->pending;
 	s->pendingSections = work->pendingSections;
 	s->pendingEmitterEdit = work->pendingEmitterEdit;
+	s->pendingLightEdits = work->pendingLightEdits;
 	s->job = work->job;
 	s->failed |= work->failed;
 	s->gpuMs = work->gpuMs;

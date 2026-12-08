@@ -14,6 +14,8 @@
 // VL-resolution targets are private RenderTarget|ShaderRead RGBA16Float (compressible; lossy with -Dmcopt.shade.vl.lossy).
 // Manual retain/release (the dylib builds with -fno-objc-arc).
 #import "mcmetal.h"
+// Path-traced lighting (mcgishafts.h, GI-only): the march that reads the sun's visibility traced through the near scene, or nil.
+id<MTLTexture> mc_gipixel_vl_traced(int airFar, id<MTLRenderPipelineState> *pipeline, float traced[4]);
 
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r);
 int mc_shade_bind_compute(id<MTLComputeCommandEncoder> c);
@@ -426,8 +428,13 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 		}
 		// (2.0.1 opt) use specialized air+farOnly PSO when air mode is active above water with far-cascade-only shafts
 		int useAirFar = s->marchAirFar && paramBytes >= 89 * 4 && local[88] > 0.5f && local[33] < 0.5f && (((int) local[27]) & 64) != 0;
-		pass(cb, s->raw, s->sky[next], MTLLoadActionDontCare, useAirFar ? s->marchAirFar : s->march, @"mcopt shade: VL march", params, paramBytes, s->state, depth, s->sky[s->cur],
-			times, base, liveW, liveH, s->shadeGrid, s->od, dim, nil, nil);
+		// (path-traced lighting's light-shaft preview, mcopt.shade.ptgi.test.shafts) the same march, reading the sun's visibility
+		// traced through the near scene in place of the shadow map there; its settings in a float4 after VlParams (that march only
+		// reads 544 bytes). nil while the preview is off.
+		id<MTLRenderPipelineState> tracedMarch = nil;
+		id<MTLTexture> traced = s->marchAirFar && paramBytes == 132 * 4 ? mc_gipixel_vl_traced(useAirFar, &tracedMarch, local + 132) : nil;
+		pass(cb, s->raw, s->sky[next], MTLLoadActionDontCare, traced ? tracedMarch : useAirFar ? s->marchAirFar : s->march, @"mcopt shade: VL march", params, traced ? paramBytes + 16 : paramBytes, s->state, depth, s->sky[s->cur],
+			times, base, liveW, liveH, s->shadeGrid, s->od, dim, traced, nil);
 		if (fold) {
 			// M2 fold: no full-resolution pass here; ShadePost's final pass upsamples lightT (mc_vl_outputs)
 			int hp = s->veilBlurV && paramBytes >= 80 * 4 && local[79] > 0.5f;

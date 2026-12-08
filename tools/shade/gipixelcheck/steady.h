@@ -33,7 +33,9 @@
 //              smooth one; in the open scene the sky-lit texels lag within half a point of the smooth sky's lag and
 //              within the 4% bound; with the sun on the wall and its direction turning in steps, sun-lit texels lag
 //              within half a point of a smoothly turning sun and within 4%. The per-frame rule's figures are printed
-// GI_STEADY_SEEDS (default 3) independent runs of each.
+// GI_STEADY_SEEDS (default 3) independent runs of each. GI_STEADY_PARTS picks parts by letter (default "rds"): r the
+// limit's own checks and the two rooms with their stepped specks, d the open scene's lag under the dawn sky and its
+// stepped sky, s the turning sun. run.sh runs the three side by side; a part's runs and results do not depend on the others.
 static float steadyLuma(const float *rgba) { return .2126f * rgba[0] + .7152f * rgba[1] + .0722f * rgba[2]; }
 
 // How the sky and the light direction move over a run. The sky scales by (1 + skyRate)^n and the direction turns by
@@ -353,6 +355,8 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 	const int measured = 256;
 	const float shareFloor = .0625f; // GI_STEADY_SHARE_FLOOR in ptgi_denoise.metal
 	check(seeds >= 2 && seeds <= 16 && ramp > 0 && ramp < .05, "steady-sky run sizes");
+	const char *parts = getenv("GI_STEADY_PARTS") ? getenv("GI_STEADY_PARTS") : "rds";
+	const bool rooms = strchr(parts, 'r') != NULL, dawn = strchr(parts, 'd') != NULL, sun = strchr(parts, 's') != NULL;
 	giTrialsWithheld = 0;
 	const simd_float4x4 base = p.projection;
 	const uint32_t texel = 1, global = 1 | GI_STEADY_GLOBAL, perFrame = 1 | GI_STEADY_PER_FRAME;
@@ -363,7 +367,7 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 	// The sun on the receiver wall (normal +z) at 60 degrees, turning to face it.
 	const simd_float3 sunMiddle = simd_normalize((simd_float3){.35f, .8f, .5f});
 	const simd_float3 sunToward = simd_normalize((simd_float3){0, 0, 1} - sunMiddle * sunMiddle.z);
-	int failures = steadyLimits(sunMiddle, sunToward);
+	int failures = rooms ? steadyLimits(sunMiddle, sunToward) : 0;
 	// Dawn without the sun: the fixture's sky, which the ramp raises.
 	GiParams world = *gp;
 	for (unsigned k = 0; k < 4; k++) world.sun[k] = 0;
@@ -372,7 +376,7 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 	const SteadyMotion still = {0}, rising = {.skyRate = ramp};
 
 	// identical, unchanged, room and the stepped sky's specks
-	for (int opening = 0; opening < 2; opening++) {
+	for (int opening = 0; rooms && opening < 2; opening++) {
 		const char *name = opening ? "room-opening" : "room-closed";
 		steadyRoomScene(cells, side, opening);
 		publish(g, cells, &world);
@@ -457,6 +461,8 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 	// lag and share: the open scene with one torch under a rising dawn sky.
 	steadyDawnScene(cells, side);
 	publish(g, cells, &world);
+	const int middleFrame = SPECK_SETTLE + SPECK_REFERENCE + measured / 2;
+	if (dawn) {
 	GiPixelParams unlit = p;
 	unlit.sky = (simd_float4){0};
 	float *lamp = steadyHeldLight(s, g, enc, scene, depth, unlit, base, 620000u, 512);
@@ -465,7 +471,6 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 	uint8_t *region = calloc(texels, 1);
 	unsigned members[STEADY_REGIONS];
 	// Regions by the daylight share halfway through the measured frames.
-	const int middleFrame = SPECK_SETTLE + SPECK_REFERENCE + measured / 2;
 #define STEADY_REGIONS_AT(k)                                                                                                     \
 	do {                                                                                                                        \
 		memset(members, 0, sizeof members);                                                                                     \
@@ -526,12 +531,16 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 		}
 	}
 #undef STEADY_REGIONS_AT
+	free(lamp);
+	free(daylight);
+	free(region);
+	}
 	// stepped lag, sun: a held sky with the sun on the wall, its direction turning at the day's rate, smooth and in the
 	// shadow maps' 0.1 degree steps. The light each texel should have is linear in the direction's angle about the middle
 	// of the measured frames (held runs there and 0.02 radian on), so the frame rates share their held runs: each run starts
 	// at the angle that brings its direction to the middle one at that frame. 512 frames before the speck settle let the
 	// remembered direction and the history reach their steady lag.
-	{
+	if (sun) {
 		const int preroll = 512, sunMiddleFrame = preroll + middleFrame;
 		const double offset = .02;
 		GiPixelParams lit = p, dark = p;
@@ -592,9 +601,6 @@ static void steadySky(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id
 		}
 		free(at); free(beyond); free(unsunned); free(slope); free(sunRegion);
 	}
-	free(lamp);
-	free(daylight);
-	free(region);
 	printf("%s steady sky: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
 	check(failures == 0, "the steady limit keeps lamplight steady at dawn, daylight current and stepped skies as calm as smooth ones");
 }

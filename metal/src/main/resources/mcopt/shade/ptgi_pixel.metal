@@ -253,6 +253,11 @@ kernel void gi_pixel_trace(
     texture2d<uint, access::write> currentEntity [[texture(14)]],
     texture2d<uint, access::read> lightMemoryBefore [[texture(15)]], texture2d<uint, access::write> lightMemoryAfter [[texture(16)]],
     texture2d<uint, access::read> bounceMemoryBefore [[texture(17)]], texture2d<uint, access::write> bounceMemoryAfter [[texture(18)]],
+    texture2d<float, access::write> bouncePoint [[texture(19), function_constant(GI_HAS_RESERVOIRS)]],
+    texture2d<uint, access::write> bounceLight [[texture(20), function_constant(GI_HAS_RESERVOIRS)]],
+    constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
+    texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]],
+    constant float &leafShare [[buffer(22), function_constant(GI_LEAF_LIGHT)]],
     uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
@@ -346,11 +351,19 @@ kernel void gi_pixel_trace(
 	float sourcePowerChange = 0;
 	GiShadowEdit shadowEdit{&changes,false};
 	uint4 rememberedLights = 0, rememberedBounces = 0, samplingBounces = 0;
+	// GI_HAS_RESERVOIRS: this frame's bounce sample for the reuse pass (gi_bounce_resample): the hit and the solid angle it
+	// stands for, then its light and normal; the fourth word is 1 where the texel takes part.
+	float4 foundPoint = 0;
+	uint4 foundLight = 0;
+	// A two-sided sheet alternates its receiving side, so it keeps the path's own estimate.
+	bool reservoirs = GI_HAS_RESERVOIRS && valid && !guide.plant;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
             GI_HAS_REUSE ? reuse : nullptr, GI_HAS_REUSE ? training : nullptr};
 		sampler.nearPoints = nearPoints;
+		if (GI_LOOK_CLOUD_SUN) { sampler.clouds = cloudShadow; sampler.look = &cloudLook; }
+		if (GI_LEAF_LIGHT) sampler.leafTransmit = leafShare;
 		if (lightCounts.w & 8192u) {
 			uint bricks = side / 4;
 			sampler.nearPoints += bricks*bricks*bricks;
@@ -369,6 +382,14 @@ kernel void gi_pixel_trace(
 		GiPortalGuide sunWindow = {};
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 2.5 && any(p.sun.rgb > 0)) {
 			sunWindow = giSolarWindow(origin,n,air,side,cells,portals,p.lightDir.xyz);
+			// The window sun weighs a bounce that lands in the sunlit patch by this receiver's own window, so a sample taken
+			// there would not serve another receiver: with bounce samples reused, the bounces find the patch alone, and
+			// where there is one they are not aimed at the openings either, which would take half of them off the patch
+			// (the daylit fixture rooms: a third less noise with the aim, half without it).
+			if (GI_HAS_RESERVOIRS && reservoirs) {
+				if (sunWindow.span.x > 0) aperture = {};
+				sunWindow = {};
+			}
 		}
 		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
@@ -411,7 +432,27 @@ kernel void gi_pixel_trace(
 		}
 		GiBounceMixture bounceMixture = reuseBounces ? giBounceMixture(bounces, origin, n) : GiBounceMixture{};
 		if (reuseBounces) samplingBounces = giStoreBounce(bounces, side);
+		// One of this frame's bounce samples is kept, drawn in proportion to the light it carries to this receiver.
+		GiBounceSample kept = {};
+		float keptCosine = 0, foundSum = 0;
+		uint keep = giHash(rng ^ 0x1f83d9abu);
+		// Light through leaves (GI_LEAF_LIGHT, ptgi.metal): a leaf receiver's sample is taken on its near side or, passed
+		// through the block, at its far face facing away, each weighed by the chance it was taken (the leaf's own colour
+		// reflected in front, ratio times it behind). The far side has no window to aim at.
+		GiPortalGuide leafAperture = aperture, leafSunWindow = sunWindow;
+		float3 leafRatio = GI_LEAF_LIGHT && guide.foliage ? giLeafTransmitRatio(giMaterial(cells[giIndex(uint3(solid), side)], rasterNormal), leafShare) : 0;
 		for (uint i = 0; i < samples; i++) {
+			float3 leafWeight = 1, leafLight = light, leafHand = hand;
+			float leafDaylight = daylight;
+			if (GI_LEAF_LIGHT && guide.foliage) {
+				float pass = giLeafPassShare(leafRatio);
+				bool back = giRandom(rng) < pass;
+				n = back ? -rasterNormal : rasterNormal;
+				origin = back ? local - rasterNormal * 1.003 : local + rasterNormal * .003;
+				aperture = back ? GiPortalGuide{} : leafAperture;
+				sunWindow = back ? GiPortalGuide{} : leafSunWindow;
+				leafWeight = back ? leafRatio / pass : float3(1 / (1 - pass));
+			}
 			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
 			if (guide.plant) {
 				// Alternate the two lobes of a diffuse sheet. Each hemisphere gets
@@ -448,6 +489,7 @@ kernel void gi_pixel_trace(
 					} else {
 						donor=giSolarDonor(sunWindow,uv,scene,faces,cells,details,texels,actors,p,geometry,absorbers,alpha,GiLocalScene{});
 					}
+					if (GI_LOOK_CLOUD_SUN && donor.atFace.w != 0) donor.incoming.xyz *= giLookCloudSun(donor.atFace.xyz, p, sampler);
 				}
 				float3 sun = giConnectSolar(donor,origin,n,sunWindow,aperture,scene,cells,p,absorbers,alpha)*p.settings.x;
 				light += sun;
@@ -473,18 +515,31 @@ kernel void gi_pixel_trace(
 			if (weight > 0) {
 				float3 incoming;
 				float incomingDaylight = 0;
+				GiBounceSample found = {};
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
 				} else {
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
 				}
 				light += weight * incoming;
 				daylight += weight * incomingDaylight;
+				if (reservoirs && found.taken) {
+					// The sample stands for cosine over density of solid angle, which is pi times the path's weight.
+					float share = GI_PI * weight * dot(found.radiance, float3(.2126, .7152, .0722));
+					bool finite = (as_type<uint>(share) & 0x7f800000u) != 0x7f800000u;
+					if (finite && share > 0) {
+						foundSum += share;
+						if (giRandom(keep) * foundSum < share) {
+							kept = found;
+							keptCosine = max(dot(n, direction), 0.);
+						}
+					}
+				}
 				if (reuseBounces) {
 					float luma = dot(incoming, float3(.2126, .7152, .0722));
 					giLearnBounce(learned, hit, luma * max(dot(n, direction), 0.), luma * weight, lobe < 4 ? float4(bounces.point[lobe], 1) : float4(0));
@@ -492,10 +547,30 @@ kernel void gi_pixel_trace(
 			} else if (reuseBounces) {
 				giLearnBounce(learned, float4(0), 0, 0, lobe < 4 ? float4(bounces.point[lobe], 1) : float4(0));
 			}
+			if (GI_LEAF_LIGHT && guide.foliage) {
+				light = leafLight + (light - leafLight) * leafWeight;
+				hand = leafHand + (hand - leafHand) * leafWeight;
+				daylight = leafDaylight + (daylight - leafDaylight) * dot(leafWeight, float3(.2126, .7152, .0722));
+			}
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
 		const float3 luminance = float3(.2126, .7152, .0722);
+		if (GI_DIMENSIONS && p.sky.w > 1.5) {
+			// The ambient floor: steady environmental light, so it counts with the daylight share.
+			float3 ambient = giDimensionOpen(p.sky.rgb, rasterNormal) * (GI_DIMENSION_FLOOR * float(samples));
+			light += ambient;
+			daylight += dot(ambient, luminance);
+		}
+		if (reservoirs) {
+			foundLight.w = 1;
+			float keptLight = dot(kept.radiance, luminance), keptTarget = keptLight * keptCosine;
+			if (foundSum > 0 && keptTarget > 0) {
+				// What the kept sample stands for, as solid angle at this receiver: the others' shares over its own target.
+				foundPoint = float4(kept.position, foundSum / (float(samples) * keptTarget));
+				foundLight.xyz = giPackBounce(kept.radiance, kept.daylight / keptLight, kept.normal);
+			}
+		}
 		float total = dot(light, luminance);
 		if (total > 0) lampShare = saturate(1. - daylight / total);
 		light *= filteringAlbedo / float(samples);
@@ -519,6 +594,10 @@ kernel void gi_pixel_trace(
 	if (GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE)) {
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
 		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
+	}
+	if (GI_HAS_RESERVOIRS) {
+		bouncePoint.write(foundPoint, xy);
+		bounceLight.write(foundLight, xy);
 	}
 	if (separateHand) handDirect.write(half4(half3(giStoredRadiance(hand)), 1), xy);
 	// Compute uses the spare albedo alpha to distinguish fading light from a moving light.

@@ -32,6 +32,15 @@
 //                                             modeSteady for the three assertions. Exits 1 on a failure, 2 when not held
 //   replay <shaders> <capture> stages         the in-game stage times (mcgitiming.h) of every frame, read alone; prints
 //                                             median and quartiles per stage after GI_WARMUP (GI_STAGE_PRINT=1 per frame)
+//   replay <shaders> <capture> switchtime     stage times of several switch states in one process, taking turns in
+//                                             short blocks (GI_SWITCH_STATES, modeSwitchTime): for a switch's cost; a
+//                                             state <mask>/energy has the MetalFX energy correction on, the others off
+//   replay <shaders> <capture> energychroma   the MetalFX energy switch changes brightness only (GI_FILTER=game;
+//                                             modeEnergyChroma, GI_CHROMA_MAX)
+//   replay <shaders> <capture> reference      a converged picture of one captured frame (replayreference.h): the frame
+//                                             held at full trace resolution under the reference image, PNGs and PFMs
+//                                             at 16, 64, 256, ... frames. GI_REFERENCE_FRAME (default the last),
+//                                             GI_REFERENCE_SAMPLES (frames, default 1024), GI_REFERENCE_OUT (directory)
 //   replay <shaders> roundtrip [capture...]   synthetic scenes captured through the game's capture path and replayed
 //                                             bit for bit; each capture named is replayed against its scene made anew;
 //                                             and a held capture of two jitter periods looped against one of four
@@ -40,6 +49,7 @@
 // GI_FILTER=compute  the temporal Metal compute filter (default); raw for none; game for the game's own choice, MetalFX
 //                     included, which is also the only setting that compares the filter and variant with the game's
 // GI_TRY=<mask>       run: ORs mask<<24 into control.x as check.m does. compare: side B has the bits, side A has none
+// GI_BOUNCES=<n>      at most n diffuse bounces instead of the captured setting (GI_SPP sets whole paths per texel)
 // GI_SEED=<n>         frame f uses sequence n+f instead of the captured one, for repeated statistics
 // GI_FRAMES=<n>       truncate, or extend by repeating the last frame's camera, guides, draws and lights
 // GI_SKY=hold        keep the first frame's sky, sun and light direction (a looped capture of a changing sky otherwise
@@ -50,18 +60,35 @@
 // GI_SUN=hold        keep the first frame's sun and light direction (after GI_SKY); turn:<a> turns that direction by
 //                     a radian a frame, toward -x in the plane through it and the x axis, as the day capture's sun moves;
 //                     step:<a>:<p> by a p floor(f/p), in steps every p frames as the game's shadow-map direction does;
-//                     jump:<a>:<n> by a from frame n on
+//                     jump:<a>:<n> by a from frame n on; off: no sun or moon at all; scale:<k>: the captured sun (or
+//                     moon) times k, its direction as captured
 // GI_STEADY_RATE=frame  the global steady limit from each frame's change alone (GI_STEADY_PER_FRAME), as before it was
 //                     averaged; average clears the bit whatever was captured
+// GI_HIGHLIGHTS=1     set the specular highlight test switch (GI_TEST_HIGHLIGHTS); 0 clears it
+// GI_ROUGH=1          set the rough reflections test switch (mc_gipixel_rough_reflections)
+// GI_MATERIALS=1      set the built-in materials test switch (mc_gipixel_materials): built-in surfaces reflect
+// GI_HIGHLIGHT_CLASS=<n>  give every opaque block surface class n (ptgi_surface_defaults.metal; 6 is polished stone), as
+//                     captures from before the table carry none
+// GI_REFERENCE=1      every mode runs with the reference image on (mcopt.shade.ptgi.test.reference), e.g. stages for its cost
+// GI_METALFX_ENERGY=0 the MetalFX energy correction off (mcopt.shade.ptgi.test.metalfxEnergy, on by default as in the
+//                     game; with GI_FILTER=game, the only setting that runs MetalFX)
 // GI_HASH=1           print a hash of every frame's raw radiance (colour only), filtered image and composed frame, for
 //                     bit-for-bit comparisons between builds
+// GI_MEANS=1          run: after the statistics, the filtered image's mean against the raw image's over the same frames
+//                     and texels (every texel traced in the frame), for the run after GI_WARMUP and per window of
+//                     GI_MEANS_WINDOW frames (16), each with the view's travel: the median over the traced texels of the
+//                     larger motion component, in trace texels a frame, projection jitter included. Whether the filter
+//                     keeps the mean of the light while the camera moves (fasttrace's GI_PAN_MEANS on a real scene)
 // GI_STEADY_PRINT=1   print every frame's global steady history limit (giSteadyHistoryLimit) with its sky and sun;
 //                     2 also the filter's history length after the frame over texels with a history (mean, median, 10th
 //                     and 90th percentile)
 // GI_STEADY=global   every still texel keeps the one global steady history limit (GI_STEADY_GLOBAL), as before the
 //                     per-texel limit; texel clears the bit whatever was captured
 // GI_WARMUP=<n>     frames left out of the statistics after the reset that starts every replay (default 16)
+// GI_METER=1         the game's flicker meter (mcopt.shade.ptgi.flickerMeter) on every side: one METER line per side at the
+//                     end, its figures over the frames after GI_WARMUP in the game's form (filtered image, then raw)
 // GI_DUMP=<dir>       tone-mapped PNGs of the raw, filtered and composed images; GI_DUMP_FRAMES=0,95 (default: last)
+// GI_SHAFTS=1         the light-shaft preview on: the traced visibility volume (stages: its own stage)
 // GI_PASS=1           compare applies the thresholds and exits 1 on a failure; GI_STRICT=1 fails on any difference
 //                     from what the game reported (variant, filter, grid)
 // Thresholds: GI_MAX_Z (4.5, raw mean), GI_MAX_TILE_Z (5), GI_MAX_SPREAD (1.15, filtered spread B/A), GI_MAX_JUMPS
@@ -81,6 +108,7 @@ typedef struct {
 	NSData *raw, *output, *color;
 	int w, h, colorW, colorH, colorBytes, method;
 	uint32_t diffuse, mirror;
+	float travel; // GI_MEANS: the median over the traced texels of the larger motion component, in trace texels
 } FrameResult;
 static void frameRelease(FrameResult *r) {
 	[r->raw release];
@@ -109,12 +137,29 @@ static NSData *bufferData(id<MTLBuffer> b) {
 	[b release];
 	return d;
 }
+static int floatCompare(const void *a, const void *b) {
+	float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y;
+}
 // The images every frame is judged by, read after the resolve in the same command buffer.
 static FrameResult frameResult(Enc *e, GiPixel *s, id<MTLTexture> color, int method) {
 	id<MTLBuffer> raw = encodeRead(e, s->raw), output = encodeRead(e, method > 1 ? s->output : s->raw), composed = encodeRead(e, color);
+	id<MTLBuffer> motion = getenv("GI_MEANS") ? encodeRead(e, s->motion) : nil;
 	finish(e);
-	return (FrameResult){bufferData(raw), bufferData(output), bufferData(composed), s->w, s->h, (int)color.width, (int)color.height,
-	                     (int)texelBytes(color.pixelFormat), method, giCaptureNotes[GI_NOTE_DIFFUSE], giCaptureNotes[GI_NOTE_MIRROR]};
+	FrameResult r = {bufferData(raw), bufferData(output), bufferData(composed), s->w, s->h, (int)color.width, (int)color.height,
+	                 (int)texelBytes(color.pixelFormat), method, giCaptureNotes[GI_NOTE_DIFFUSE], giCaptureNotes[GI_NOTE_MIRROR]};
+	if (motion) {
+		const _Float16 *v = motion.contents, *light = r.raw.bytes;
+		float *travel = malloc((size_t)s->w * s->h * sizeof(float));
+		int n = 0;
+		for (int i = 0; i < s->w * s->h; i++)
+			if (light[4 * i + 3] > 0) travel[n++] = fmaxf(fabsf((float)v[2 * i]), fabsf((float)v[2 * i + 1]));
+		qsort(travel, n, sizeof(float), floatCompare);
+		r.travel = n ? travel[n / 2] : 0;
+		free(travel);
+		[motion release];
+	}
+	return r;
 }
 // Blits a captured region into t from its origin; the rest of t is left as it is.
 static void uploadRegion(Enc *e, id<MTLTexture> t, NSData *payload, const char *what) {
@@ -274,6 +319,39 @@ static void steadyHistoryPrint(Enc *e, GiPixel *s, int f) {
 	[b release];
 	[mb release];
 }
+// GI_REFLECT_DUMP=<dir> (with GI_REFLECTIONS=1): the traced water mirror of one frame (GI_REFLECT_DUMP_FRAME, default the
+// last) as mirror.png at the trace grid (hits in their radiance, sky codes blue, defer codes magenta, texels without water
+// black) and that frame's composed image as composed.png; prints the count of each code.
+static void dumpImage(NSString *path, const void *pixels, int w, int h, int bytes);
+static void reflectionDump(const char *dir, id<MTLBuffer> b, int w, int h, const FrameResult *frame) {
+	NSString *folder = [NSString stringWithUTF8String:dir];
+	[NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
+	const _Float16 *v = b.contents;
+	float *out = calloc((size_t)w * h * 4, sizeof(float));
+	long kinds[4] = {0};
+	double sum = 0;
+	for (long i = 0; i < (long)w * h; i++) {
+		float r = v[4 * i], a = v[4 * i + 3];
+		int kind = a >= 0 ? 3 : r == -1 ? 1 : r == -2 ? 2 : 0;
+		kinds[kind]++;
+		if (kind == 0) sum += .2126 * r + .7152 * v[4 * i + 1] + .0722 * v[4 * i + 2];
+	}
+	float mean = kinds[0] && sum > 0 ? (float)(sum / kinds[0]) : 1;
+	for (long i = 0; i < (long)w * h; i++) {
+		float r = v[4 * i], a = v[4 * i + 3], *o = out + 4 * i;
+		if (a >= 0) continue;
+		if (r == -1) o[0] = .3f * mean, o[1] = .6f * mean, o[2] = 2 * mean;
+		else if (r == -2) o[0] = 2 * mean, o[2] = 2 * mean;
+		else o[0] = r, o[1] = v[4 * i + 1], o[2] = v[4 * i + 2];
+	}
+	dumpImage([folder stringByAppendingPathComponent:@"mirror.png"], out, w, h, 16);
+	[[NSData dataWithBytesNoCopy:(void *)v length:(NSUInteger)w * h * 8 freeWhenDone:NO]
+	    writeToFile:[folder stringByAppendingPathComponent:@"mirror.rgba16f"] atomically:NO];
+	dumpImage([folder stringByAppendingPathComponent:@"composed.png"], frame->color.bytes, frame->colorW, frame->colorH, frame->colorBytes);
+	printf("REFLECT_DUMP %s grid=%dx%d hit=%ld sky=%ld defer=%ld none=%ld hit_mean=%.4g\n", dir, w, h, kinds[0], kinds[1], kinds[2],
+	       kinds[3], mean);
+	free(out);
+}
 typedef struct Side {
 	GiState *g;
 	GiPixel *s;
@@ -290,6 +368,8 @@ typedef struct Side {
 	// replays see the same acceleration structures: a structure built twice from the same triangles is not the same
 	// bit for bit, and which of two coincident triangles a ray reports can differ between the builds (README, check).
 	struct Side *leader;
+	// GI_METER=1: the game's flicker meter on this side, summed over the frames after GI_WARMUP
+	double meter[GI_FLICKER_VALUES];
 } Side;
 typedef struct {
 	Ctx ctx;
@@ -317,10 +397,26 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	check(d->g != NULL, err);
 	d->s = mc_gipixel_new(&r->ctx, (source ?: r->source).UTF8String, err, sizeof err);
 	check(d->s != NULL, err);
+	if (getenv("GI_REFLECTIONS")) mc_gipixel_reflections(d->s, 1);
+	if (getenv("GI_MATERIALS")) mc_gipixel_materials(d->s, 1); // mcopt.shade.ptgi.test.materials
+	if (getenv("GI_ROUGH")) mc_gipixel_rough_reflections(d->s, 1); // mcopt.shade.ptgi.test.roughReflections
+	// GI_BOUNCE_LENDERS=<n>, GI_BOUNCE_RADIUS=<texels>: bounce sample reuse (GI_CONTROL=1024) with another number of
+	// lending texels or another reach than the shipped 8 and 24, for measuring.
+	if (getenv("GI_BOUNCE_LENDERS") || getenv("GI_BOUNCE_RADIUS"))
+		mc_gipixel_reservoir_limits(d->s, -1, getenv("GI_BOUNCE_RADIUS") ? atoi(getenv("GI_BOUNCE_RADIUS")) : -1,
+		                            getenv("GI_BOUNCE_LENDERS") ? atoi(getenv("GI_BOUNCE_LENDERS")) : -1);
+	// GI_REFLECT_LIGHT=<paths>,<onScreen>: how the mirror lights its hits (mc_gipixel_reflection_light); 0,0 as P1 did.
+	const char *light = getenv("GI_REFLECT_LIGHT");
+	if (light) mc_gipixel_reflection_light(d->s, atoi(light), strchr(light, ',') ? atoi(strchr(light, ',') + 1) : 1);
+	// GI_REFERENCE=1: every mode runs with the reference image on (mcgireference.h), as the game's test switch does.
+	if (envNumber("GI_REFERENCE", 0) > 0) mc_gipixel_reference(d->s, 1);
+	if (getenv("GI_METER")) mc_gipixel_flicker_configure(d->s, 1, 0);
 	d->scene = d->materials = d->far_ = -1;
 	d->heldScene = d->heldFar = -1;
 }
+static void meterPrint(const Side *d);
 static void sideClose(Side *d) {
+	if (getenv("GI_METER")) meterPrint(d);
 	mc_gipixel_free(d->s);
 	if (!d->leader) {
 		mc_gi_free(d->g);
@@ -376,6 +472,12 @@ static void sidePublish(Side *d, Capture *c, uint32_t index) {
 		const GiBox *boxes = (const GiBox *)((const uint8_t *)(materials + sh.count) + (indices ? 4096 * sizeof(uint16_t) : 0));
 		check(sizeof sh + sh.count * sizeof(GiCell) + (indices ? 8192 : 0) + sh.boxes * sizeof(GiBox) == f.payloads[i].length, "section size");
 		for (int k = 0; k < 4096; k++) cells[k] = materials[indices ? indices[k] : k];
+		// Captures from before the built-in surface table carry no classes: give every opaque block one, to see and time
+		// the highlights on a real scene (polished everything, the worst case).
+		if (getenv("GI_HIGHLIGHT_CLASS"))
+			for (int k = 0; k < 4096; k++)
+				if ((cells[k].albedo[3] == 1 || cells[k].albedo[3] == 2) && cells[k].sky[1] >= 0 && cells[k].sky[1] < 131072)
+					cells[k].sky[1] = floorf(cells[k].sky[1]) + atoi(getenv("GI_HIGHLIGHT_CLASS")) / 128.f;
 		uint32_t boxCount = dropped(GI_TAG('B', 'O', 'X', 'S')) ? 0 : sh.boxes;
 		uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		check(mc_gi_chunk_put_models(d->g, sh.x, sh.y, sh.z, cells, boxCount ? boxes : NULL, boxCount, faces, faceCount) > 0,
@@ -438,6 +540,7 @@ typedef struct {
 	const GiPixelParams *across;
 	bool resetFirst; // frame 0 resets the history whatever was captured
 	bool resetNow;   // this frame resets the history (trend mode's "r" segments, as the game's history reset)
+	int hold;        // > 0: every frame replays captured frame hold - 1, the camera held after the first (reference mode)
 } RunSpec;
 typedef struct {
 	int frames, methodsMatched, variantsMatched, gridsMatched, compared, forced; // forced: frames not run with the game's filter
@@ -446,10 +549,12 @@ typedef struct {
 static uint8_t replaySway[240];
 // One frame on one side: the inputs exactly as captured, then the resolve. extended frames repeat the last one;
 // with spec->loop, frames past the loop start it again (wrapped).
+static bool replayEnergySet; // energychroma, switchtime and specks set the MetalFX energy switch per side and state
 static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpec *spec, RunCheck *rc) {
 	bool cyclic = spec->loop > 0, wrapped = cyclic && f >= spec->loop;
-	bool extended = !cyclic && f >= c->frames;
-	int source = cyclic ? f % spec->loop : extended ? c->frames - 1 : f;
+	bool held = spec->hold > 0;
+	bool extended = held ? f > 0 : !cyclic && f >= c->frames;
+	int source = held ? spec->hold - 1 : cyclic ? f % spec->loop : extended ? c->frames - 1 : f;
 	CaptureFile frame = captureFrame(c, &r->ctx, source);
 	GiCaptureFrameInfo info;
 	GiPixelParams p;
@@ -479,7 +584,11 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 		p.lightDir.xyz = d->lightDir.xyz;
 	} else check(!sky, "GI_SKY: hold, ramp:<rate per frame>, tick:<rate per frame>, step:<rate>:<period> or jump:<factor>:<frame>");
 	const char *sun = getenv("GI_SUN");
-	if (sun) {
+	if (sun && (!strcmp(sun, "off") || !strncmp(sun, "scale:", 6))) {
+		// off: no sun or moon (a night capture without its moon); scale:<k> the captured light times k (0.35 a new moon's
+		// share of a full one's), its direction kept.
+		p.sun.xyz *= sun[0] == 'o' ? 0.f : (float)atof(sun + 6);
+	} else if (sun) {
 		if (!d->sunHeld) d->heldSun = p.sun, d->heldDir = p.lightDir, d->sunHeld = true;
 		double angle = 0;
 		if (!strncmp(sun, "turn:", 5)) angle = atof(sun + 5) * f;
@@ -609,7 +718,7 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 		p.control.w = 0;
 		p.prevViewProj = simd_inverse(p.invViewProj);
 		for (int i = 0; i < 32; i++) p.moverBounds[3 * i + 2] = (simd_float4){0};
-		p.control.z = d->sequence + (f - source);
+		p.control.z = d->sequence + (held ? f : f - source);
 	}
 	if (wrapped) {
 		if (source == 0 && spec->across) {
@@ -631,6 +740,14 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 		check(spp >= 1 && spp <= 8, "GI_SPP: 1 to 8");
 		p.control.x = (p.control.x & ~0x30Fu) | (uint32_t)spp;
 	}
+	// GI_CONTROL=<mask>: bits ORed into control.x below the GI_TRY byte (for trials on a free control bit).
+	if (getenv("GI_CONTROL")) p.control.x |= (uint32_t)strtoul(getenv("GI_CONTROL"), NULL, 0) & 0xffffffu;
+	// GI_BOUNCES=<n>: at most n diffuse bounces (1..8) instead of the captured setting.
+	if (getenv("GI_BOUNCES")) {
+		int bounces = atoi(getenv("GI_BOUNCES"));
+		check(bounces >= 1 && bounces <= 8, "GI_BOUNCES: 1 to 8");
+		p.control.y = (uint32_t)bounces;
+	}
 	const char *steady = getenv("GI_STEADY");
 	if (steady) {
 		check(!strcmp(steady, "global") || !strcmp(steady, "texel"), "GI_STEADY: global or texel");
@@ -641,13 +758,54 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 		check(!strcmp(rate, "frame") || !strcmp(rate, "average"), "GI_STEADY_RATE: frame or average");
 		p.control.x = rate[0] == 'f' ? p.control.x | GI_STEADY_PER_FRAME : p.control.x & ~GI_STEADY_PER_FRAME;
 	}
+	// The specular highlight test switch, set or cleared whatever was captured.
+	const char *highlights = getenv("GI_HIGHLIGHTS");
+	if (highlights) p.control.x = atoi(highlights) ? p.control.x | GI_TEST_HIGHLIGHTS : p.control.x & ~GI_TEST_HIGHLIGHTS;
 	giCaptureNotes[GI_NOTE_DIFFUSE] = giCaptureNotes[GI_NOTE_MIRROR] = ~0u;
 	if (getenv("GI_STEADY_PRINT"))
 		printf("STEADY frame=%d global_limit=%.1f sky=%.5g sun=%.5g sun_direction=%.5f,%.5f,%.5f\n", f, giSteadyHistoryLimit(d->s, &p),
 		       simd_reduce_max(p.sky.xyz), simd_reduce_max(p.sun.xyz), p.lightDir.x, p.lightDir.y, p.lightDir.z);
+	// GI_SHAFTS: the light-shaft preview's volume (mcopt.shade.ptgi.test.shafts), so stages times it on a real scene.
+	if (getenv("GI_SHAFTS")) mc_gipixel_shafts(d->s, 1, 1);
+	// The MetalFX energy correction (mcopt.shade.ptgi.test.metalfxEnergy), on as in the game unless GI_METALFX_ENERGY=0; the
+	// modes that compare it set it per side themselves (replayEnergySet).
+	if (!replayEnergySet) mc_gipixel_metalfx_energy(d->s, getenv("GI_METALFX_ENERGY") ? atoi(getenv("GI_METALFX_ENERGY")) : 1);
 	int method = mc_gipixel_resolve(d->s, d->g, e, d->color, d->depth, &p);
 	check(method > 0, "replayed resolve");
+	const char *reflectDump = getenv("GI_REFLECT_DUMP");
+	id<MTLTexture> mirror = reflectDump && f == (int)envNumber("GI_REFLECT_DUMP_FRAME", c->frames - 1) ? mc_gipixel_water_reflection() : nil;
+	id<MTLBuffer> mirrorRead = mirror ? encodeRead(e, mirror) : nil;
 	FrameResult result = frameResult(e, d->s, d->color, method);
+	if (getenv("GI_METER")) {
+		// The frame's counters arrive by its completion handler.
+		double v[GI_FLICKER_VALUES] = {0};
+		for (int tries = 0; tries < 4000; tries++) {
+			check(mc_gipixel_flicker(d->s, v, GI_FLICKER_VALUES) == GI_FLICKER_VALUES, "flicker meter readback");
+			if (v[GI_FLICKER_VALUES - 1] > 0) break;
+			usleep(250);
+		}
+		if (f >= (int)envNumber("GI_WARMUP", 16))
+			for (int i = 0; i < GI_FLICKER_VALUES; i++)
+				d->meter[i] = i % GI_FLICKER_IMAGE == GI_FLICKER_MAX_JUMP && i < 2 * GI_FLICKER_IMAGE ? fmax(d->meter[i], v[i]) : d->meter[i] + v[i];
+	}
+	if (mirrorRead) reflectionDump(reflectDump, mirrorRead, (int)mirror.width, (int)mirror.height / 2, &result); // (the mirror; its second grid below)
+	if (getenv("GI_SHAFTS") && getenv("GI_SHAFTS_PRINT") && d->s->shaftVolume) {
+		// The share of the volume the light reaches, and where the volume sits.
+		id<MTLTexture> t = d->s->shaftVolume;
+		size_t n = t.width;
+		id<MTLBuffer> b = [e->ctx->device newBufferWithLength:n * n * n options:MTLResourceStorageModeShared];
+		id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+		[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(n, n, n)
+		          toBuffer:b destinationOffset:0 destinationBytesPerRow:n destinationBytesPerImage:n * n];
+		[c endEncoding];
+		finish(e);
+		const uint8_t *v = b.contents;
+		double lit = 0;
+		for (size_t i = 0; i < n * n * n; i++) lit += v[i] / 255.0;
+		printf("SHAFTS frame=%d volume %zu^3 lit share %.4f corner %.1f,%.1f,%.1f light=%.3f,%.3f,%.3f\n", f, n, lit / (double)(n * n * n),
+		       d->s->shaftCorner.x, d->s->shaftCorner.y, d->s->shaftCorner.z, p.lightDir.x, p.lightDir.y, p.lightDir.z);
+		[b release];
+	}
 	if (getenv("GI_STEADY_PRINT") && atoi(getenv("GI_STEADY_PRINT")) >= 2 && method == 3) steadyHistoryPrint(e, d->s, f);
 	if (getenv("GI_HASH")) {
 		// Raw radiance without its alpha (validity and the daylight share), the filtered image and the composed frame.
@@ -681,6 +839,20 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 	return result;
 }
 
+// GI_METER: one line in the form of the game's (ShadePixelGi.flickerImage), filtered image then raw.
+static void meterPrint(const Side *d) {
+	printf("METER frames=%.0f", d->meter[GI_FLICKER_VALUES - 1]);
+	for (int k = 0; k < 2; k++) {
+		const double *v = d->meter + k * GI_FLICKER_IMAGE;
+		double valid = fmax(v[GI_FLICKER_VALID], 1), energy = fmax(v[GI_FLICKER_ENERGY], 1e-30), compared = fmax(v[GI_FLICKER_COMPARED], 1);
+		printf(" | %s mean=%.5g up25=%.4g up50=%.4g up100=%.4g down25=%.4g down100=%.4g upE=%.4g downE=%.4g max=%.3g", k ? "raw" : "filtered",
+		       v[GI_FLICKER_ENERGY] / valid, v[GI_FLICKER_UP25] / compared, v[GI_FLICKER_UP50] / compared, v[GI_FLICKER_UP100] / compared,
+		       v[GI_FLICKER_DOWN25] / compared, v[GI_FLICKER_DOWN100] / compared, v[GI_FLICKER_UP_ENERGY] / energy, v[GI_FLICKER_DOWN_ENERGY] / energy,
+		       v[GI_FLICKER_MAX_JUMP]);
+		if (k) printf(" out8=%.4g out32=%.4g", v[GI_FLICKER_OUT8] / valid, v[GI_FLICKER_OUT32] / valid);
+	}
+	printf("\n");
+}
 static int frameCount(Capture *c) {
 	int n = (int)envNumber("GI_FRAMES", c->frames);
 	return n > 0 ? n : c->frames;
@@ -837,6 +1009,99 @@ static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, 
 	for (int k = 0; k < sides; k++) sideClose(&side[k]);
 }
 
+// energychroma (GI_FILTER=game): the MetalFX energy switch must change brightness only. Two sides on one published scene
+// with equal seeds, so their raw light is the same bit for bit: side 0 without the switch, side 1 with it. Per block of
+// 8x8 trace texels with light (a quarter of a correction tile, so a tile's edge cannot hide), the chromaticity (r, b
+// shares of R+G+B) of the corrected image against the uncorrected one: the largest shift over the run, the 99.9th
+// percentile, and the same over the blocks within 64 texels of the grid's sides (where a moving view brings in new
+// surfaces). Also the per-block gain (corrected over uncorrected luminance) range. GI_CHROMA_MAX (0.01)
+// fails the run when any block's shift is above it.
+static int energyChromaCompare(const void *a, const void *b) {
+	float x = *(const float *)a, y = *(const float *)b;
+	return x < y ? -1 : x > y;
+}
+static int modeEnergyChroma(Replay *r, NSString *dir) {
+	check(getenv("GI_FILTER") && !strcmp(getenv("GI_FILTER"), "game"), "energychroma needs GI_FILTER=game (MetalFX)");
+	check(!getenv("GI_METALFX_ENERGY"), "energychroma sets the switch per side itself");
+	Capture c;
+	captureOpen(&c, dir);
+	const int frames = frameCount(&c), warm = (int)envNumber("GI_WARMUP", 16), block = 8;
+	const double limit = envNumber("GI_CHROMA_MAX", .01);
+	uint32_t tries = (getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0) << 24;
+	RunSpec spec[2] = {{0, tries, seedOverride(), false}, {0, tries, seedOverride(), false}};
+	RunCheck rc[2] = {{0}, {0}};
+	Side side[2];
+	sideOpen(r, &side[0], NULL, nil);
+	sideOpen(r, &side[1], &side[0], nil);
+	replayEnergySet = true;
+	mc_gipixel_metalfx_energy(side[0].s, 0);
+	mc_gipixel_metalfx_energy(side[1].s, 1);
+	size_t capacity = 1 << 20, count = 0, edgeCount = 0;
+	float *shifts = malloc(capacity * sizeof(float)), *edgeShifts = malloc(capacity * sizeof(float));
+	double worst = 0, edgeWorst = 0, gainLow = 1e9, gainHigh = 0, sameRaw = 0, frameCount = 0;
+	int worstFrame = -1, worstX = 0, worstY = 0;
+	for (int f = 0; f < frames; f++) @autoreleasepool {
+		FrameResult result[2];
+		for (int k = 0; k < 2; k++) result[k] = sideFrame(r, &side[k], &c, f, &spec[k], &rc[k]);
+		if (f == 0 && result[0].method != 2 && result[1].method != 2) {
+			// A capture taken with the compute filter keeps it under GI_FILTER=game: there is no MetalFX frame to compare.
+			printf("SKIP energychroma %s: captured with the compute filter, not MetalFX\n", dir.lastPathComponent.UTF8String);
+			for (int k = 0; k < 2; k++) frameRelease(&result[k]);
+			sideClose(&side[1]);
+			sideClose(&side[0]);
+			free(shifts);
+			free(edgeShifts);
+			captureClose(&c);
+			return 0;
+		}
+		check(result[0].method == 2 && result[1].method == 2, "both sides run MetalFX");
+		sameRaw += [result[0].raw isEqualToData:result[1].raw];
+		frameCount++;
+		if (f >= warm) {
+			const int w = result[0].w, h = result[0].h, bw = (w + block - 1) / block, bh = (h + block - 1) / block;
+			const _Float16 *a = result[0].output.bytes, *b = result[1].output.bytes, *raw = result[0].raw.bytes;
+			// New surfaces come into view at the grid's sides: the blocks within 64 texels of any side count as the edge.
+			for (int by = 0; by < bh; by++)
+				for (int bx = 0; bx < bw; bx++) {
+					double sa[3] = {0}, sb[3] = {0};
+					int lit = 0;
+					for (int y = by * block; y < MIN(h, (by + 1) * block); y++)
+						for (int x = bx * block; x < MIN(w, (bx + 1) * block); x++) {
+							size_t i = (size_t)y * w + x;
+							if (raw[4 * i + 3] < .5f) continue;
+							for (int ch = 0; ch < 3; ch++) sa[ch] += fmax(0, a[4 * i + ch]), sb[ch] += fmax(0, b[4 * i + ch]);
+							lit++;
+						}
+					double ta = sa[0] + sa[1] + sa[2], tb = sb[0] + sb[1] + sb[2];
+					if (lit < block * block / 2 || ta < 1e-4 * lit || tb <= 0) continue;
+					double shift = fmax(fabs(sa[0] / ta - sb[0] / tb), fabs(sa[2] / ta - sb[2] / tb));
+					double gain = (.2126 * sb[0] + .7152 * sb[1] + .0722 * sb[2]) / fmax(1e-30, .2126 * sa[0] + .7152 * sa[1] + .0722 * sa[2]);
+					gainLow = fmin(gainLow, gain), gainHigh = fmax(gainHigh, gain);
+					bool edge = bx * block < 64 || (bx + 1) * block > w - 64 || by * block < 64 || (by + 1) * block > h - 64;
+					if (count < capacity) shifts[count++] = (float)shift;
+					if (edge && edgeCount < capacity) edgeShifts[edgeCount++] = (float)shift;
+					if (shift > worst) worst = shift, worstFrame = f, worstX = bx * block, worstY = by * block;
+					if (edge) edgeWorst = fmax(edgeWorst, shift);
+				}
+		}
+		for (int k = 0; k < 2; k++) frameRelease(&result[k]);
+	}
+	sideClose(&side[1]);
+	sideClose(&side[0]);
+	qsort(shifts, count, sizeof(float), energyChromaCompare);
+	qsort(edgeShifts, edgeCount, sizeof(float), energyChromaCompare);
+	printf("ENERGY_CHROMA capture=%s frames=%d-%d raw_identical=%.0f/%.0f blocks=%zu shift_max=%.5f (frame %d at %d,%d) p999=%.5f p99=%.5f"
+	       " edge_blocks=%zu edge_max=%.5f edge_p999=%.5f gain=%.3f-%.3f\n", dir.lastPathComponent.UTF8String, warm, frames - 1, sameRaw, frameCount,
+	       count, worst, worstFrame, worstX, worstY, count ? shifts[(size_t)(count * .999)] : 0, count ? shifts[(size_t)(count * .99)] : 0, edgeCount,
+	       edgeWorst, edgeCount ? edgeShifts[(size_t)(edgeCount * .999)] : 0, gainLow, gainHigh);
+	free(shifts);
+	free(edgeShifts);
+	captureClose(&c);
+	check(sameRaw == frameCount, "both sides trace the same raw light");
+	bool ok = worst <= limit;
+	printf("%s the MetalFX energy switch changes chroma by at most %.4f per 8x8 block (bound %.4f)\n", ok ? "PASS" : "FAIL", worst, limit);
+	return ok ? 0 : 1;
+}
 static int modeRun(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
@@ -860,6 +1125,86 @@ static int stageCompare(const void *a, const void *b) {
 	float x = *(const float *)a, y = *(const float *)b;
 	return x < y ? -1 : x > y;
 }
+// switchtime: the stage times of several switch states in ONE process, the states taking turns in short blocks of
+// frames, so that whatever the GPU's speed is at the moment (its clock follows its load, and a replay leaves it idle
+// between frames: a state with more work per frame can be clocked faster in every stage) is shared by all of them.
+// GI_SWITCH_STATES="<mask>[:<lenders>] ..." names the states (default "0 1024": off against bounce sample reuse).
+// A mask is read as the fixture's noise masks are: its low byte is the GI_TRY byte (1 light memory, 2 many lights,
+// 8 bounce memory, 32 filter trial, 128 paired bounce lights), higher bits are control bits as they stand (1024
+// bounce sample reuse, 16384 surface light paths); the bits are added to the captured control word, and GI_TRY and
+// GI_CONTROL still apply to every state. :<lenders> is bounce sample reuse's lender count for that state; /energy sets the
+// MetalFX energy switch and /materials the built-in materials (mc_gipixel_materials) for that state.
+// Blocks of GI_SWITCH_BLOCK frames (4), the first of each left out, in the order
+// s0 s1 .. sn sn .. s1 s0, GI_SWITCH_ROUNDS times (24), after GI_WARMUP frames; frames past the capture's end repeat
+// its last. Prints each state's medians and quartiles per stage and its ratio to the first state's. The compose stage
+// does the same work in every state: its ratio says how far the states were timed alike.
+static int modeSwitchTime(Replay *r, NSString *dir) {
+	Capture c;
+	captureOpen(&c, dir);
+	enum { STATES = 8, TOTAL = 0, TRACE, DENOISE, COMPOSE, COLUMNS };
+	const char *names[COLUMNS] = {"GI", "trace", "denoise", "compose"};
+	long control[STATES];
+	int lenders[STATES], energy[STATES], materials[STATES], states = 0;
+	char *list = strdup(getenv("GI_SWITCH_STATES") ? getenv("GI_SWITCH_STATES") : "0 1024"), *state = NULL;
+	for (char *word = strtok_r(list, " ,", &state); word && states < STATES; word = strtok_r(NULL, " ,", &state)) {
+		control[states] = strtol(word, NULL, 0);
+		energy[states] = strstr(word, "/energy") != NULL; // the MetalFX energy switch, under GI_FILTER=game
+		materials[states] = strstr(word, "/materials") != NULL;
+		lenders[states++] = strchr(word, ':') ? atoi(strchr(word, ':') + 1) : -1;
+	}
+	check(states >= 2, "GI_SWITCH_STATES: two states or more, each <mask>, <mask>:<lenders> or <mask>/energy");
+	const int block = (int)envNumber("GI_SWITCH_BLOCK", 4), rounds = (int)envNumber("GI_SWITCH_ROUNDS", 24), warm = (int)envNumber("GI_WARMUP", 32);
+	const int perState = rounds * 2 * (block - 1);
+	float *v = calloc((size_t)states * COLUMNS * perState, sizeof(float));
+	int counts[STATES] = {0};
+	uint32_t tries = (getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0) << 24;
+	RunSpec spec = {0, tries, seedOverride(), false};
+	RunCheck rc = {0};
+	Side side;
+	sideOpen(r, &side, NULL, nil);
+	int f = 0;
+	for (int k = -1; k < rounds * 2 * states; k++) {
+		// k = -1: the warm-up, in the first state.
+		int place = k < 0 ? 0 : k % (2 * states), s = place < states ? place : 2 * states - 1 - place;
+		spec.trySet = tries | ((uint32_t)control[s] & 255u) << 24 | ((uint32_t)control[s] & 0x00ffff00u);
+		if (lenders[s] >= 0) mc_gipixel_reservoir_limits(side.s, -1, -1, lenders[s]);
+		replayEnergySet = true;
+		mc_gipixel_metalfx_energy(side.s, energy[s]);
+		mc_gipixel_materials(side.s, materials[s]);
+		for (int i = 0; i < (k < 0 ? warm : block); i++, f++) @autoreleasepool {
+			mc_gi_timing_enable(0);
+			mc_gi_timing_enable(1);
+			FrameResult result = sideFrame(r, &side, &c, f, &spec, &rc);
+			frameRelease(&result);
+			float t[GI_TIMING_VALUES] = {0};
+			int got = 0;
+			for (int wait = 0; wait < 2000 && (got = mc_gi_timing_read(t, GI_TIMING_VALUES)) == 0; wait++) usleep(100);
+			if (f == 0) usleep(30000); // the clock calibration needs 20 ms between two samples
+			if (k < 0 || i == 0 || got <= 0 || t[GI_TIMING_TOTAL] <= 0 || counts[s] >= perState) continue;
+			float row[COLUMNS] = {t[GI_TIMING_TOTAL], t[GI_TIMING_TRACE], t[GI_TIMING_DENOISE], t[GI_TIMING_COMPOSE]};
+			for (int col = 0; col < COLUMNS; col++) v[((size_t)s * COLUMNS + col) * perState + counts[s]] = row[col];
+			counts[s]++;
+		}
+	}
+	mc_gi_timing_enable(0);
+	sideClose(&side);
+	double first[COLUMNS] = {0};
+	for (int s = 0; s < states; s++) {
+		printf("SWITCH_TIME capture=%s mask=%ld%s lenders=%d frames=%d (ms, median [p25 p75], ratio to the first state):", dir.lastPathComponent.UTF8String,
+		       control[s], energy[s] ? "/energy" : materials[s] ? "/materials" : "", lenders[s], counts[s]);
+		for (int col = 0; col < COLUMNS && counts[s]; col++) {
+			float *values = v + ((size_t)s * COLUMNS + col) * perState;
+			qsort(values, counts[s], sizeof(float), stageCompare);
+			double median = values[counts[s] / 2];
+			if (!s) first[col] = median;
+			printf(" %s %.3f [%.3f %.3f] x%.3f", names[col], median, values[counts[s] / 4], values[3 * counts[s] / 4], first[col] > 0 ? median / first[col] : 0);
+		}
+		printf("\n");
+	}
+	free(v);
+	free(list);
+	return 0;
+}
 static int modeStages(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
@@ -867,8 +1212,8 @@ static int modeStages(Replay *r, NSString *dir) {
 	RunSpec spec = {0, tries, seedOverride(), false};
 	RunCheck rc = {0};
 	const int frames = frameCount(&c), warm = (int)envNumber("GI_WARMUP", 16);
-	enum { TOTAL, TRACE, DISTANT, DENOISE, COMPOSE, BUILDS, COLUMNS };
-	const char *names[COLUMNS] = {"GI", "trace", "distant", "denoise", "compose", "builds"};
+	enum { TOTAL, TRACE, DISTANT, DENOISE, COMPOSE, BUILDS, REFLECT, SHAFTS, COLUMNS };
+	const char *names[COLUMNS] = {"GI", "trace", "distant", "denoise", "compose", "builds", "reflect", "shafts"};
 	float *v = calloc((size_t)frames * COLUMNS, sizeof(float));
 	int n = 0;
 	Side side;
@@ -885,9 +1230,11 @@ static int modeStages(Replay *r, NSString *dir) {
 		for (int tries = 0; tries < 2000 && (got = mc_gi_timing_read(t, GI_TIMING_VALUES)) == 0; tries++) usleep(100);
 		if (f == 0) usleep(30000); // the clock calibration needs 20 ms between two samples
 		if (got <= 0 || f < warm || t[GI_TIMING_TOTAL] <= 0) continue;
-		float row[COLUMNS] = {t[GI_TIMING_TOTAL], t[GI_TIMING_TRACE], t[GI_TIMING_DISTANT], t[GI_TIMING_DENOISE], t[GI_TIMING_COMPOSE], t[GI_TIMING_BUILDS]};
+		float row[COLUMNS] = {t[GI_TIMING_TOTAL], t[GI_TIMING_TRACE], t[GI_TIMING_DISTANT], t[GI_TIMING_DENOISE], t[GI_TIMING_COMPOSE], t[GI_TIMING_BUILDS],
+		                     t[GI_TIMING_REFLECT], t[GI_TIMING_SHAFTS]};
 		if (getenv("GI_STAGE_PRINT"))
-			printf("STAGES frame=%d GI %.3f trace %.3f distant %.3f denoise %.3f compose %.3f builds %.3f\n", f, row[0], row[1], row[2], row[3], row[4], row[5]);
+			printf("STAGES frame=%d GI %.3f trace %.3f distant %.3f denoise %.3f compose %.3f builds %.3f reflect %.3f\n", f, row[0], row[1], row[2],
+			       row[3], row[4], row[5], row[6]);
 		for (int k = 0; k < COLUMNS; k++) v[(size_t)k * frames + n] = row[k];
 		n++;
 	}
@@ -1067,7 +1414,9 @@ static int modeSpecks(Replay *r, NSString *dir) {
 	for (int seed = 0; seed < seeds; seed++)
 		for (int k = 0; k < configs; k++) {
 			// All switches cleared, whatever the game had on, then this configuration's.
-			RunSpec spec = {255u << 24, tries[k] << 24, first + (long long)seed * runFrames, false, cy.loop, &cy.across, true};
+			RunSpec spec = {255u << 24, (tries[k] & 255u) << 24 | (tries[k] & 0x00ffff00u), first + (long long)seed * runFrames, false, cy.loop, &cy.across, true};
+			replayEnergySet = true;
+			mc_gipixel_metalfx_energy(d.s, tries[k] == SPECK_ENERGY); // GI_SPECK_TRY's word energy
 			RunCheck rc = {0};
 			SpeckMeter phased, single; // per jitter phase (the verdict), and one level for all phases
 			bool open = false;
@@ -1515,10 +1864,11 @@ static int modeSteady(Replay *r, NSString *dir) {
 }
 
 #include "replaynoise.h"
+#include "replayreference.h"
 
 int main(int argc, char **argv) {
 	@autoreleasepool {
-		check(argc > 2, "replay <shaders> <capture> [run|compare|check|cycle|usable|specks|trend|steady|noise] | roundtrip [captures...] | write <scene> <dir>");
+		check(argc > 2, "replay <shaders> <capture> [run|compare|check|cycle|usable|specks|trend|steady|noise|stages|reference|noiseref <file>] | roundtrip [captures...] | write <scene> <dir>");
 		Replay r;
 		replayOpen(&r, argv[1]);
 		const char *mode = argv[2];
@@ -1537,8 +1887,15 @@ int main(int argc, char **argv) {
 		if (!strcmp(what, "trend")) return modeTrend(&r, dir);
 		if (!strcmp(what, "steady")) return modeSteady(&r, dir);
 		if (!strcmp(what, "noise")) return modeNoise(&r, dir);
+		if (!strcmp(what, "noiseref")) {
+			check(argc > 4, "noiseref <file>");
+			return modeNoiseReference(&r, dir, argv[4]);
+		}
 		if (!strcmp(what, "stages")) return modeStages(&r, dir);
-		check(!strcmp(what, "run"), "mode: run, compare, check, cycle, usable, specks, trend, steady, noise or stages");
+		if (!strcmp(what, "switchtime")) return modeSwitchTime(&r, dir);
+		if (!strcmp(what, "energychroma")) return modeEnergyChroma(&r, dir);
+		if (!strcmp(what, "reference")) return modeReference(&r, dir);
+		check(!strcmp(what, "run"), "mode: run, compare, check, cycle, usable, specks, trend, steady, noise, stages, reference or noiseref");
 		return modeRun(&r, dir);
 	}
 }

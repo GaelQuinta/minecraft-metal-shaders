@@ -249,3 +249,15 @@ In full from a canopy factor of 0.2; the three passes run only when the factor r
 canopy mist is ×2.5 (`canopyGain`), the cuts are FT2.1's, a soft knee 0.4 on the light the final pass adds (`knee`).
 Measurements, tools and rounds: `work/notes/godrays-veil-2026-10-09/README.md` (velo FT2.1 → FT2.2 in the forest views
 −18…−34 %, shafts +4…+18 %).
+
+## Traced visibility with path-traced lighting (experimental, off by default)
+
+With experimental path-traced lighting on and its test switch `mcopt.shade.ptgi.test.shafts`, the air-mode march reads the
+sun's (or moon's) visibility from a volume the GI module traces over the near scene (two texels a block over 64 blocks)
+instead of the shadow map there, fading back to the shadow map in its last two blocks; everything else in this module is
+unchanged and its settings drive the result. The code is one `MCOPT_GI` block in `vl.metal` (`vlTracedShadow`, its
+texture at fragment texture 3, the volume's corner in `VlParams.air9.yzw`), a variant of `vl_march` that only the GI
+module compiles, and one guarded call in `mcvl.m` (`mc_gipixel_vl_traced`). Indoors, where this module gates the air's sun by
+the camera's sky light, the haze and mist scatter the sun inside the traced volume where it reaches, up to their open-air
+level (`vlTracedIndoor`; `mcopt.shade.ptgi.test.shafts.indoor`, 0 = the gate as before), and `ShadeVl` keeps the air march
+running for it (one guarded read). See `docs/dev/PTGI_ISOLATION.md`.

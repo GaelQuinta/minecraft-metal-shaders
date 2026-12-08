@@ -117,6 +117,7 @@ public final class ShadeTerrain {
 			shadeFs = linker.downcallHandle(native_("mco_shade_fs"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
 			shadeBuilt = linker.downcallHandle(native_("mco_shade_built"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG));
 			shadePrewarm = linker.downcallHandle(native_("mco_shade_prewarm"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
+			if (mcopt.metal.shade.ShadeExperimental.PTGI) shadeSeen = linker.downcallHandle(native_("mco_shade_seen"), FunctionDescriptor.of(JAVA_INT));
 		} catch (Throwable t) {
 			throw new IllegalStateException("mcopt-shade: own terrain's shade slots", t);
 		}
@@ -170,6 +171,7 @@ public final class ShadeTerrain {
 		logBuilt(key);
 		frames++;
 		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines();
+		else if (PREWARM_PIPELINES && gi) giPrewarmPipelines();
 		if (!said && opaque != 0) {
 			said = true;
 			System.out.println("[mcopt] shade: mcopt's own terrain lit per pixel (" + LIBRARIES.size() + " stage variants building or built)");
@@ -395,9 +397,43 @@ public final class ShadeTerrain {
 		}
 	}
 
+	/**
+	 * (experimental path-traced GI) While tracing, a layout first met after the two prewarm rounds (the GI capture, mirror and
+	 * far-range layouts, or path tracing turned on late) was built only for the stage variant in use; a later lean switch
+	 * (rain, a torch in hand) then built it for its own variant in the frame that switched, about 150-450 ms each. Another
+	 * round in the background after such a layout appears, at most every 600 frames, builds them for every variant ahead of
+	 * that. Pipelines only: built and dropped, so no frame changes.
+	 */
+	private static MethodHandle shadeSeen;
+	private static int giSeenPrewarmed = -1;
+	private static long giPrewarmFrame;
+
+	private static void giPrewarmPipelines() {
+		if (shadeSeen == null || frames < 1200 || frames - giPrewarmFrame < 600) return;
+		int seen;
+		try {
+			seen = (int) shadeSeen.invokeExact();
+		} catch (Throwable t) {
+			return;
+		}
+		if (giSeenPrewarmed < 0) { // (the frame-1200 round covered what was met by then)
+			giSeenPrewarmed = seen;
+			return;
+		}
+		if (seen <= giSeenPrewarmed || PREWARM_LEFT.get() > 0) return;
+		giSeenPrewarmed = seen;
+		giPrewarmFrame = frames;
+		prewarmPipelines();
+	}
+
 	private static final java.util.concurrent.atomic.AtomicInteger PREWARM_LEFT = new java.util.concurrent.atomic.AtomicInteger(),
 		PREWARM_BUILT = new java.util.concurrent.atomic.AtomicInteger();
 	private static volatile long prewarmT0;
+
+	/** A round of the background prewarm below is still going (read-only; the path-traced frame budget waits for it). */
+	public static boolean prewarming() {
+		return PREWARM_LEFT.get() > 0;
+	}
 
 	/**
 	 * Every stage variant's pipelines for the layouts met so far, built in the background as each variant's library is ready

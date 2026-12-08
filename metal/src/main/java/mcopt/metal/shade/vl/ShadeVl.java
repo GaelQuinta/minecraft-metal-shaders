@@ -642,7 +642,9 @@ public final class ShadeVl {
 		if (userWater <= 0f) return false; // (1.1: under water with its shafts at 0 nothing is added: no passes, as above)
 		// (1.2.7, audit P5: not the air mode's term in a cave, where ShadeLook's caveAir zeroes the air's sun and sky: every pass ran
 		// by day to add 0, ~0.5-0.8 ms)
-		return strength > 1e-3f || canopyMist > 1e-6f || f.underwater || air && lightUp > 1e-3f && !mcopt.metal.shade.ShadeLook.caveAirOff;
+		return strength > 1e-3f || canopyMist > 1e-6f || f.underwater || air && lightUp > 1e-3f && (!mcopt.metal.shade.ShadeLook.caveAirOff
+			// (path-traced lighting's light-shaft preview: traced visibility lets the air's sun through indoors, vl.metal vlTracedIndoor)
+			|| mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePixelGi.shaftsIndoor());
 	}
 
 	/**

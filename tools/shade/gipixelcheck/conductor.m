@@ -24,6 +24,7 @@ static double referenceEnergy(double nv, double alpha, double f0) {
 }
 static void require(BOOL value, NSString *msg) {
 	if (!value) {
+		fflush(stdout); // the lines before it come first in a log file too
 		fprintf(stderr, "FAIL %s\n", msg.UTF8String);
 		exit(1);
 	}

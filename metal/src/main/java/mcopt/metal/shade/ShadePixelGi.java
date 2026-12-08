@@ -19,7 +19,9 @@ public final class ShadePixelGi {
 	private static final long[] guides = new long[3];
 	private static final Matrix4f previous = new Matrix4f(), reprojection = new Matrix4f();
 	private static long state, preparation, lastFrame;
-	private static boolean active, resolvedThisFrame, history, mirrors;
+	private static boolean active, resolvedThisFrame, history, mirrors, roughMetals, materials;
+	/** mc_gipixel_resolve's answer for a frame drawn without path tracing while a pipeline builds (GI_RESOLVE_WAITING). */
+	private static final int RESOLVE_WAITING = 4;
 	private static int movingLightMode;
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static long frameTraceSize, lastTraceSize;
@@ -38,11 +40,46 @@ public final class ShadePixelGi {
 			TAKE = function("mc_gipixel_take", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
+			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
+			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			RESOLVE_OPAQUE = function("mc_gipixel_resolve_opaque", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			FLICKER = function("mc_gipixel_flicker", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			REFLECTIONS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_reflections").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			REFERENCE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_reference").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			REFERENCE_STATUS = function("mc_gipixel_reference_status", JAVA_INT, JAVA_LONG, JAVA_LONG),
+			SHAFTS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_shafts").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT)),
+			VL_SOURCE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_vl_source").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG)),
+			FAR_RANGE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_far_range").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			ROUGH_REFLECTIONS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_rough_reflections").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			MATERIALS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_materials").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			GLASS_REFLECTIONS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_reflections").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			REFRACTION = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_refraction").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			CAUSTICS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_caustics").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			GLASS_STRENGTH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_strength").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			GLASS_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_scale").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			LOOK_EMITTERS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_look_emitters").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			METALFX_ENERGY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_metalfx_energy").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			CLOUD_SUN = function("mc_gipixel_cloud_sun", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			GLASS_IDS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_ids").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			FLICKER_CONFIGURE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_flicker_configure").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT)),
 			FREE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_free").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG));
@@ -101,6 +138,7 @@ public final class ShadePixelGi {
 	private static TraceScale frameScale;
 
 	static boolean active() { return active; }
+	static long nativeState() { return state; }
 	static boolean needsResolve() { return active && !resolvedThisFrame; }
 	static int[] formats(int scene) { return new int[] {scene, MATERIAL_FORMAT, RASTER_DEPTH_FORMAT, MATERIAL_FORMAT}; }
 	static long[] targets(long scene) { return new long[] {scene, guides[0], guides[1], guides[2]}; }
@@ -109,7 +147,10 @@ public final class ShadePixelGi {
 
 	static void close() {
 		flickerOn = false; // the meter goes with the native state
+		reference = false; // and so does the reference image
+		referenceFrames = -1;
 		ShadeEntityGeometry.close();
+		ShadePlayerGeometry.close();
 		ShadeGiTimings.close();
 		resetHistory();
 		status = "preparing";
@@ -158,6 +199,23 @@ public final class ShadePixelGi {
 		active = false;
 		resolvedThisFrame = false;
 		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
+		long cpu = ShadeGiTimings.cpuMark();
+		try {
+			beginTraced(enc, allocWidth, allocHeight, width, height, dynamic);
+		} finally {
+			ShadeGiTimings.cpuAdd(cpu);
+		}
+	}
+
+	/** Auto's trace scale for a raster, in percent (ShadeGiQuality: where the frame budget starts when no scale is set). */
+	static int autoPercent(int width, int height) {
+		TraceScale t = TraceScale.automatic(width, height);
+		return 100 * t.numerator / t.denominator;
+	}
+
+	private static void beginTraced(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
+		// Quality levels and the frame budget (a test switch, off by default: one property read): they set the knobs read below.
+		ShadeGiQuality.frame(autoPercent(allocWidth, allocHeight));
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			if (preparation != 0) {
 				long err = stack.ncalloc(1, 1, 4096);
@@ -178,10 +236,20 @@ public final class ShadePixelGi {
 			}
 			mirrors = Live.b("mcopt.shade.ptgi.reflections", false) && ShadePbr.strength("specular") > 0
 				&& (int) Native.MIRRORS.invokeExact(state) != 0;
+			// Rough labPBR metals (GiTestKey.ROUGH_REFLECTIONS, a preview): control bit 16 makes the terrain shader write their
+			// guides, and the native passes run on the same frame's value (mcgirough.h).
+			roughMetals = Live.b(GiTestKey.ROUGH_REFLECTIONS, false) && ShadePbr.strength("specular") > 0;
+			// The built-in materials (GiTestKey.MATERIALS, a preview) cover a pack's rough metals as well: where a pack gives a
+			// block its specular map, its data wins over the built-in surface (ShadeGiSurfaces).
+			materials = Live.b(GiTestKey.MATERIALS, false);
+			roughMetals |= materials && ShadePbr.strength("specular") > 0;
 			frameFilter = !Live.b("mcopt.shade.ptgi.denoise", true) ? 0
 				: "compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1;
 			int allocationFlags = (dynamic ? 1 : 0) | (frameFilter == 1 ? 0 : 2);
-			frameScale = traceScale(allocWidth, allocHeight);
+			// The reference image (GiTestKey.REFERENCE) traces every pixel; the scale is in the options word, so the switch
+			// restarts the history both ways.
+			referenceOn = ShadeExperimental.PTGI_DEV && Live.b(GiTestKey.REFERENCE, false); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
+			frameScale = referenceOn ? TraceScale.FULL : traceScale(allocWidth, allocHeight);
 			frameTraceSize = (long) Native.BEGIN.invokeExact(state, enc, allocWidth, allocHeight, width, height,
 				frameScale.numerator, frameScale.denominator, allocationFlags);
 			if (frameTraceSize == 0) throw new IllegalStateException("Could not allocate GI guides");
@@ -189,8 +257,16 @@ public final class ShadePixelGi {
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 			look.putFloat(ShadeLook.GI_CONTROL, Live.b("mcopt.shade.ptgi.entityReceivers", true) ? 1f : 0f);
 			movingLightMode = ShadePathGi.traceMovingLights() ? mcopt.metal.shade.light.DynLights.giSourceMode() : 0;
-			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (ShadeFarGi.bind(state) != 0 ? 2 : 0) | (movingLightMode != 0 ? 4 : 0) | (Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 8 : 0));
-			look.putFloat(ShadeLook.GI_CONTROL + 8, 1f);
+			boolean distant = ShadeFarGi.bind(state) != 0;
+			// Above bit 4 (bit 4 is rough metals): the traced mirror's least water reflectance in percent, from bit 5
+			// (ShadePlayerGeometry.STRENGTH, a look option; water.metal reads it as giControl.y >> 5).
+			int strength = Live.b(GiTestKey.REFLECTIONS, false) ? Math.round(Live.f(ShadePlayerGeometry.STRENGTH, 0, 0, 100)) : 0;
+			look.putFloat(ShadeLook.GI_CONTROL + 4, (mirrors ? 1 : 0) | (distant ? 2 : 0) | (movingLightMode != 0 ? 4 : 0) | (Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 8 : 0) | (roughMetals ? 16 : 0) | strength << 5);
+			// The far-range preview (GiTestKey.FAR_RANGE): set before the world pass, which picks its terrain guide variant from
+			// it; needs the distant terrain. Outside options and reset, like the traced water mirror.
+			Native.FAR_RANGE.invokeExact(state, Live.b(GiTestKey.FAR_RANGE, false) && distant ? 1 : 0);
+			// 2: the trace also owns the Nether's ambient (GiDimensions, a test switch), which the raster then leaves out.
+			look.putFloat(ShadeLook.GI_CONTROL + 8, GiDimensions.ownsAmbient() ? 2f : 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
 			ShadeEntityGeometry.begin(state);
 			ShadeGiTimings.frame();
@@ -204,7 +280,31 @@ public final class ShadePixelGi {
 	 * is allocated or dispatched.
 	 */
 	static final String FLICKER_KEY = "mcopt.shade.ptgi.flickerMeter";
+	// Specular highlights from the sun and placed lights on smooth blocks (PTGI_ISOLATION.md, test switches). Off by default.
+	static final String HIGHLIGHTS = "mcopt.shade.ptgi.test.highlights";
+	// The traced sky's light at the raster's level and tint (PTGI_ISOLATION.md, test switches). Off by default.
+	static final String LOOK_SKY = "mcopt.shade.ptgi.test.look.sky";
+	private static final float[] tracedFill = new float[3];
+	// The traced sun dimmed by the clouds' shadow as the raster's direct sun is (mcgilook.h). Off by default.
+	static final String LOOK_CLOUD_SUN = "mcopt.shade.ptgi.test.look.cloudSun";
+	// Emitting cubes' visible faces keep the raster's colour (gi_pixel_compose, function constant 61). Off by default.
+	static final String LOOK_EMITTERS = "mcopt.shade.ptgi.test.look.emitters";
+	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
+	// set false for MetalFX's own result (the key keeps its test name so that saved values still apply).
+	static final String METALFX_ENERGY = "mcopt.shade.ptgi.test.metalfxEnergy";
+	// The compute filter keeps more light detail (PTGI_ISOLATION.md, test switches). Off by default.
+	static final String DETAIL = "mcopt.shade.ptgi.test.detail";
+	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light
+	// (PTGI_ISOLATION.md, test switches). Off by default.
+	static final String LIGHT_EDITS = "mcopt.shade.ptgi.test.lightEdits";
+	// Traced light on translucent surfaces and particles, through a light volume over the near scene (mcgitranslucent.h,
+	// GI_TEST_TRANSLUCENTS, read only natively). Off by default; a preview that changes the image.
+	static final String TRANSLUCENTS = "mcopt.shade.ptgi.test.translucents";
+	// Light through leaves: a leaf passes part of the light at its far side on, tinted by its colour (GI_TEST_LEAF_LIGHT,
+	// read only natively; function constant 67). Off by default; a preview that changes the image.
+	static final String LEAF_LIGHT = "mcopt.shade.ptgi.test.leafLight";
 	private static boolean flickerOn, flickerStill;
+	private static boolean glassIdsSent; // (block state ids stay the same for the game: mc_gipixel_glass_ids)
 	private static final Matrix4f meterView = new Matrix4f(), meterProj = new Matrix4f();
 
 	// The world projection carries TAA's sub-pixel jitter in m20 and m21 (ShadeTaa.jitter):
@@ -218,6 +318,40 @@ public final class ShadePixelGi {
 	}
 	private static long flickerStart;
 	private static int flickerFrames, flickerResets, flickerGrids;
+
+	// Light shafts with traced visibility (GiTestKey.SHAFTS, a preview that changes the image): the mod's own volumetric light
+	// (vl.metal, ShadeVl) reads the sun's visibility traced through the near scene in place of its shadow map there, so its
+	// medium, colour, phase, range, strength and sliders are the ones that draw (mcgishafts.h). Outside options and reset:
+	// toggling it keeps the lighting history, which it does not touch. The volumetric light compiles its march once more for
+	// this, from its own source with MCOPT_GI in front of vl.metal, handed over on the first frame the switch is on.
+	// mcopt.shade.ptgi.test.shafts.indoor (0 to 1, default 1, live): indoors the author gates the air's sun by the sky light
+	// around the camera, because a shadow map cannot say which air a window lights; with traced visibility his haze and mist
+	// scatter the sun inside the traced volume where it reaches, up to the level of his open air (vlTracedIndoor). 0 keeps
+	// his gate exactly.
+	private static boolean shaftsSourceSent;
+	private static long shaftsIndoorFrame;
+	private static void shafts(ShadeFrame frame, boolean daylight) throws Throwable {
+		boolean on = Live.b(GiTestKey.SHAFTS, false) && daylight && mcopt.metal.shade.vl.VlConfig.ENABLED;
+		if (on && !shaftsSourceSent) {
+			shaftsSourceSent = true;
+			ByteBuffer source = MemoryUtil.memUTF8(ShadeMsl.prelude() + "\n" + ShadeMsl.GI_DEFINE + ShadeMsl.resource("vl.metal"));
+			try {
+				Native.VL_SOURCE.invokeExact(state, MemoryUtil.memAddress(source));
+			} finally {
+				MemoryUtil.memFree(source);
+			}
+		}
+		float indoor = Live.f("mcopt.shade.ptgi.test.shafts.indoor", 1f, 0f, 1f);
+		Native.SHAFTS.invokeExact(state, on ? 1 : 0, indoor);
+		if (on && indoor > 0) shaftsIndoorFrame = System.nanoTime();
+	}
+	/**
+	 * ShadeVl: the volumetric light keeps running its air march where the camera's sky light would switch it off, while the
+	 * light-shaft preview opens the air's sun indoors (it ran in the last quarter second).
+	 */
+	public static boolean shaftsIndoor() {
+		return shaftsIndoorFrame != 0 && System.nanoTime() - shaftsIndoorFrame < 250_000_000L;
+	}
 
 	private static boolean perTexelSteadyLimit() {
 		float alternate = Live.f("mcopt.shade.ptgi.perTexelSteadyLimit.alternate", 0);
@@ -247,7 +381,10 @@ public final class ShadePixelGi {
 		if (now - flickerStart < 1_000_000_000L) return;
 		long out = stack.nmalloc(8, 33 * 8);
 		if ((int) Native.FLICKER.invokeExact(state, out, 33) != 33) return;
-		String tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 : 0) + (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 8 : 0) + (Live.b(GiTestKey.FILTER, false) ? 32 : 0) + "";
+		String tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 : 0) + (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 8 : 0) + (Live.b(GiTestKey.FILTER, false) ? 32 : 0)
+			+ (Live.b(GiTestKey.SECOND_PAIR, false) ? 128 : 0)
+			+ (Live.b(GiTestKey.MANY_LIGHTS, false) ? 2 : 0) + (Live.b(GiTestKey.SURFACE_PATHS, false) ? 16384 : 0)
+			+ (Live.b(GiTestKey.BOUNCE_SAMPLE_REUSE, false) ? 1024 : 0) + "";
 		System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] PTGI flicker: tries=%s steady=%s%s frames=%d measured=%.0f still=%d resets=%d grids=%d | filtered %s | raw %s",
 			tries, perTexelSteadyLimit() ? "texel" : "global", averagedSteadyLimit() ? "" : ",frame", flickerFrames, MemoryUtil.memGetDouble(out + 32 * 8), flickerStill ? 1 : 0, flickerResets, flickerGrids,
 			flickerImage(out, false), flickerImage(out + 16 * 8, true)));
@@ -270,6 +407,28 @@ public final class ShadePixelGi {
 			d[12] / valid, d[13] / valid, d[14] / energy, d[15] / energy) : line;
 	}
 
+	/**
+	 * Off by default. While the camera, the scene and the settings hold still, the raw traced radiance of every frame is
+	 * summed and its mean shown in place of the filtered image (mcgireference.h, ptgi_reference.metal), at full ray
+	 * resolution: a converged image for screenshots and a ground truth for the other features. Any motion, edit or change
+	 * restarts it; the sun and sky are held meanwhile.
+	 */
+	private static boolean reference, referenceOn;
+	private static int referenceFrames = -1, referenceReason;
+	private static long referencePaths;
+	private static final String[] REFERENCE_REASONS = {"", "started", "history", "camera", "size", "settings", "scene", "sky", "entities"};
+
+	/** Paths per texel in the reference image of the last frame, or -1 while it is off or nothing is traced. */
+	public static long referencePaths() { return active && referenceFrames >= 0 ? referencePaths : -1; }
+
+	/** F3's and the HUD's reference line ("reference 412 paths (412 frames), since camera"), or "" while it is off. */
+	static String referenceText() {
+		if (!active || referenceFrames < 0) return "";
+		String why = referenceReason > 0 && referenceReason < REFERENCE_REASONS.length ? REFERENCE_REASONS[referenceReason] : "?";
+		return ShadeLang.t("referencia ", "reference ") + referencePaths + ShadeLang.t(" rayos (", " paths (") + referenceFrames
+			+ ShadeLang.t(" cuadros), desde ", " frames), since ") + why;
+	}
+
 	private static float previousConductor;
 	private static boolean previousMirrorPoints, previousDiffuseReuse;
 	private static int previousEmitterPaths;
@@ -277,6 +436,15 @@ public final class ShadePixelGi {
 
 	static void resolve(ShadePost.Context c, boolean opaque) {
 		if (!active || c.depth() == 0) { history = false; return; }
+		long cpu = ShadeGiTimings.cpuMark();
+		try {
+			resolveTraced(c, opaque);
+		} finally {
+			ShadeGiTimings.cpuAdd(cpu);
+		}
+	}
+
+	private static void resolveTraced(ShadePost.Context c, boolean opaque) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			ShadeFrame frame = c.frame();
 			long now = System.nanoTime();
@@ -285,6 +453,9 @@ public final class ShadePixelGi {
 			int quarters = Math.round(4 * Live.f("mcopt.shade.ptgi.pixelSamples", 1, 1, 8));
 			int samples = quarters >> 2, extra = quarters & 3;
 			int bounces = Math.clamp(Live.i("mcopt.shade.ptgi.bounces", 2), 1, 8), view = debug();
+			// The reference image may trace deeper paths than play (0, the default: the paths in play, whose mean it shows).
+			int referenceBounces = referenceOn ? Live.i(GiTestKey.REFERENCE_BOUNCES, 0) : 0;
+			if (referenceBounces > 0) bounces = Math.clamp(referenceBounces, 1, 8);
 			boolean daylight = frame.dimension == ShadeFrame.DIM_OVERWORLD;
 			boolean end = frame.dimension == ShadeFrame.DIM_END;
 			boolean directionalSky = daylight && Live.b("mcopt.shade.ptgi.directionalSky", true);
@@ -296,9 +467,12 @@ public final class ShadePixelGi {
 			boolean mirrorPoints=Live.b("mcopt.shade.ptgi.mirrorPointLights", false);
 			boolean sharedSun = windowSun && Live.b("mcopt.shade.ptgi.windowSunCache", true);
 			float conductor = ShadeGiPbr.hasConductors() && Live.b("mcopt.shade.ptgi.conductors", true) ? Math.clamp(ShadePbr.strength("specular"), 0f, 1f) : 0;
+			// The first moving light to appear, and the last to go, reset the history. Entity lights (GiEntityLights, a test switch)
+			// come and go often, as brief events too, and the tracer and filter follow each on its own: with them, no reset.
+			boolean movingReset = movingLightMode != 0 && !Live.b(mcopt.metal.shade.light.GiEntityLights.KEY, false);
 			int options = samples | extra << 25 | bounces << 4 | view << 8 | frameScale.ordinal() << 12 | (lights ? 1 << 16 : 0) | (frameFilter != 0 ? 1 << 17 : 0) | (entityReceivers ? 1 << 18 : 0)
-				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingLightMode != 0 ? 1 << 19 : 0)
-				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0);
+				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingReset ? 1 << 19 : 0)
+				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0) | (Live.b(ShadePlayerGeometry.IN_LIGHT, false) ? 1 << 31 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
 			int side = ShadeChunkGi.size();
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
@@ -315,13 +489,28 @@ public final class ShadePixelGi {
 			frame.invViewProj.get(0, p); reprojection.get(64, p); frame.view.get(128, p); frame.proj.get(192, p);
 			p.putFloat(256, (float)(ShadeChunkGi.originX() - frame.cameraX)).putFloat(260, (float)(ShadeChunkGi.originY() - frame.cameraY))
 				.putFloat(264, (float)(ShadeChunkGi.originZ() - frame.cameraZ)).putFloat(268, side);
+			// Test switch mcopt.shade.ptgi.test.look.sky (off by default): the traced sky's light is the raster's sky light, the
+			// atmosphere's ambientSky times the art layer's ambient tint (ShadeLook.AMBIENT_ART: the hour's keyframe, the player's sky
+			// light, Look2's weaker daytime fill), which the raster's shadeLit2 applies and the trace replaces. Off, ambientSky alone.
+			ByteBuffer art = daylight && Live.b(LOOK_SKY, false) ? ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN) : null;
+			// Test switch mcopt.shade.ptgi.test.skyBlend (GiTestKey.SKY_BLEND, off by default): near sun height -0.22, where the
+			// sky stops adding the sun's scattering, the traced fill fades through the cut instead of stepping (ShadeGiSky); the
+			// visible sky is untouched. It applies first, to the atmosphere's fill; look.sky's tint then multiplies the result.
+			float[] fill = frame.sky.ambientSky;
+			if (daylight && Live.b(GiTestKey.SKY_BLEND, false)) {
+				ShadeGiSky.fill(new ShadeSky.Sky(frame.sunDir.x, frame.sunDir.y, frame.sunDir.z, frame.moonDir.x, frame.moonDir.y, frame.moonDir.z,
+					frame.moonPhase, frame.rain, frame.thunder), frame.sky.ambientSky, tracedFill);
+				fill = tracedFill;
+			}
 			for (int k = 0; k < 3; k++) {
 				p.putFloat(272 + k*4, frame.sky.lightDir[k]);
 				p.putFloat(288 + k*4, daylight || end ? frame.sky.light[k] : 0f);
-				p.putFloat(304 + k*4, daylight || end ? frame.sky.ambientSky[k] : 0f);
+				p.putFloat(304 + k*4, daylight || end ? fill[k] * (art != null ? art.getFloat(ShadeLook.AMBIENT_ART + k*4) : 1f) : 0f);
 			}
 			p.putFloat(284, mirrors ? (Live.b("mcopt.shade.ptgi.reflectionDenoise", true) ? 2f : 1f) : 0f);
 			p.putFloat(316, end ? 1 : 0);
+			// Test switch, off by default: the Nether's ambient floor and no sun in the End (GiDimensions). Overworld frames unchanged.
+			GiDimensions.apply(p, frame);
 			if (directionalSky) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 				boolean clouds = look.getFloat(ShadeLook.CLOUDS0 + 12) > .5f && look.getFloat(ShadeLook.CLOUDS1) > .5f;
@@ -344,7 +533,18 @@ public final class ShadePixelGi {
 				if (on != Live.b(GiTestKey.LIGHT_MEMORY, false)) System.setProperty(GiTestKey.LIGHT_MEMORY, Boolean.toString(on));
 			}
 			int tries = (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 << 24 : 0)
-				| (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 1 << 27 : 0) | (Live.b(GiTestKey.FILTER, false) ? 1 << 29 : 0);
+				| (Live.b(GiTestKey.BOUNCE_REUSE, false) ? 1 << 27 : 0) | (Live.b(GiTestKey.FILTER, false) ? 1 << 29 : 0)
+				| (Live.b(GiTestKey.SECOND_PAIR, false) ? 1 << 31 : 0) | (Live.b(GiTestKey.MANY_LIGHTS, false) ? 1 << 25 : 0);
+			// Not a trial: entity lights (mcopt.shade.ptgi.test.entityLights, GiEntityLights) change the image, but like the trials
+			// they stay outside options and reset. GI_TEST_ENTITY_LIGHTS (bit 13)
+			// compiles the decoder of their tags in (function constant 47).
+			if (Live.b(mcopt.metal.shade.light.GiEntityLights.KEY, false)) tries |= 1 << 13;
+			// Surface light paths (mcopt.shade.ptgi.test.surfacePaths, GI_TEST_SURFACE_PATHS, bit 14): a trial with the same expected
+			// image, read only by the native resolve, which starts light subpaths from surface emitters and connects them.
+			if (Live.b(GiTestKey.SURFACE_PATHS, false)) tries |= 1 << 14;
+			// Bounce sample reuse (mcopt.shade.ptgi.test.bounceReuse, GI_TEST_BOUNCE_RESERVOIRS, bit 15): a trial with the same
+			// expected image, read only by the native resolve, which lets nearby texels share their first-bounce samples.
+			if (Live.b(GiTestKey.BOUNCE_SAMPLE_REUSE, false)) tries |= 1 << 10; // GI_TEST_BOUNCE_RESERVOIRS
 			// The compute filter scales each still texel's steady history limit by its sky and sun share. False keeps the
 			// one global limit (GI_STEADY_GLOBAL), for comparison. Test aid: ...perTexelSteadyLimit.alternate=<seconds>
 			// flips it that often for the flicker meter, whose lines then carry steady=texel or steady=global. Never saved.
@@ -354,10 +554,25 @@ public final class ShadePixelGi {
 			// change alone, as before (GI_STEADY_PER_FRAME, read only natively), for comparison; .alternate=<seconds> as above,
 			// flicker meter lines then add ",frame" to steady=. Never saved.
 			if (!averagedSteadyLimit()) tries |= 1 << 23; // GI_STEADY_PER_FRAME
+			// Test switch, off by default: specular highlights on blocks with built-in surface defaults (GI_TEST_HIGHLIGHTS,
+			// read only natively). It adds a term without history, so a toggle keeps the lighting history too.
+			if (Live.b(HIGHLIGHTS, false)) tries |= 1 << 12;
+			// Test switch, off by default: the compute filter's detail kernels (GI_TEST_DETAIL, read only natively). They keep
+			// the history's layout, so a toggle keeps the lighting history as well.
+			if (Live.b(DETAIL, false)) tries |= 1 << 15; // GI_TEST_DETAIL
+			// Test switch, off by default: light edits answered by the compute filter (GI_TEST_LIGHT_EDITS, read only
+			// natively). It acts only on the frame that publishes a changed lamp, so a toggle keeps the lighting history.
+			if (Live.b(LIGHT_EDITS, false)) tries |= 1 << 11;
+			// Previews, off by default, outside options and reset like the mirrors: traced light on translucent surfaces and
+			// particles (GI_TEST_TRANSLUCENTS), light through leaves (GI_TEST_LEAF_LIGHT); both read only natively.
+			if (Live.b(TRANSLUCENTS, false)) tries |= 1 << 6;
+			if (Live.b(LEAF_LIGHT, false)) tries |= 1 << 7;
+			// Its share follows the author's Leaf light setting as his back light on leaves does (shadeLit2: .5 x user0.z, ShadeLook).
+			Native.LEAF_TRANSMIT.invokeExact(state, .5f * Live.f("mcopt.shade.user.leafLight", 1f, 0f, 3f));
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
-			boolean meter = Live.b(FLICKER_KEY, false);
+			boolean meter = ShadeExperimental.PTGI_DEV && Live.b(FLICKER_KEY, false); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
 			if (meter != flickerOn) {
 				Native.FLICKER_CONFIGURE.invokeExact(state, meter ? 1 : 0, 0f);
 				flickerOn = meter;
@@ -366,6 +581,47 @@ public final class ShadePixelGi {
 			boolean still = !reset && dx == 0 && dy == 0 && dz == 0 && unjitteredEqual(frame, meterView, meterProj);
 			meterView.set(frame.view);
 			meterProj.set(frame.proj);
+			// The traced water mirror (GiTestKey.REFLECTIONS, a preview that changes the image): outside options and reset, so
+			// toggling it keeps the lighting history, which it does not touch. Not under water, nor outside the Overworld.
+			boolean reflections = Live.b(GiTestKey.REFLECTIONS, false) && daylight && frame.fogType != ShadeFrame.FOG_WATER;
+			Native.REFLECTIONS.invokeExact(state, reflections ? 1 : 0);
+			// Refraction and caustics (GiTestKey.REFRACTION, .CAUSTICS; previews that change the image): outside options and reset
+			// as well. Refraction runs under water too (Snell's window from below), in the Overworld only, like the mirror.
+			Native.REFRACTION.invokeExact(state, Live.b(GiTestKey.REFRACTION, false) && daylight ? 1 : 0);
+			Native.CAUSTICS.invokeExact(state, Live.b(GiTestKey.CAUSTICS, false) && daylight ? 1 : 0);
+			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, false) ? 1 : 0);
+			Native.METALFX_ENERGY.invokeExact(state, Live.b(METALFX_ENERGY, true) ? 1 : 0);
+			// Look test switch: the clouds dim the traced sun at each path vertex as shadeCloudShadow dims the raster's (mcgilook.h).
+			boolean cloudSun = daylight && Live.b(LOOK_CLOUD_SUN, false);
+			ByteBuffer cloudLook = cloudSun ? ShadeBindings.currentLook() : null;
+			int cloudSunReady = (int) Native.CLOUD_SUN.invokeExact(state, cloudLook != null ? MemoryUtil.memAddress(cloudLook) : 0L,
+				cloudLook != null ? cloudLook.remaining() : 0);
+			if (referenceOn != reference) {
+				Native.REFERENCE.invokeExact(state, referenceOn ? 1 : 0);
+				reference = referenceOn;
+			}
+			shafts(frame, daylight);
+			Native.ROUGH_REFLECTIONS.invokeExact(state, roughMetals ? 1 : 0);
+			Native.MATERIALS.invokeExact(state, materials ? 1 : 0);
+			// Glass mirrors too (GiTestKey.GLASS_REFLECTIONS, on by default under the switch above; off for comparison). The
+			// glass kind of every block state id (the cells do not mark all glass) goes across once.
+			boolean glass = reflections && Live.b(GiTestKey.GLASS_REFLECTIONS, true);
+			if (glass && !glassIdsSent) {
+				byte[] kinds = ShadeGiMaterials.glassIds();
+				var table = MemoryUtil.memAlloc(Math.max(kinds.length, 1)).put(0, kinds); // (tens of KB: not the stack)
+				try {
+					Native.GLASS_IDS.invokeExact(MemoryUtil.memAddress(table), kinds.length);
+				} finally {
+					MemoryUtil.memFree(table);
+				}
+				glassIdsSent = true;
+			}
+			Native.GLASS_REFLECTIONS.invokeExact(state, glass ? 1 : 0);
+			// The look option's least reflectance (ShadePlayerGeometry.STRENGTH) holds for glass as for water: clear glass's blend
+			// takes it here, stained glass reads it from giControl.y like the water shader.
+			Native.GLASS_STRENGTH.invokeExact(state, glass ? Math.round(Live.f(ShadePlayerGeometry.STRENGTH, 0, 0, 100)) : 0);
+			// 2 traces the glass mirror over half the trace grid and brings it back to it (a quarter of the rays); 1 the full grid.
+			Native.GLASS_SCALE.invokeExact(state, Math.round(Live.f(GiTestKey.GLASS_SCALE, 1, 1, 2)));
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
 			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
 			if (opaque) {
@@ -375,6 +631,26 @@ public final class ShadePixelGi {
 			}
 			ShadeEntityGeometry.end();
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
+			// A pipeline this frame needs is still building off the render thread (mcgihold.h): drawn without path tracing, as
+			// with it off. Nothing here moves on (sequence, previous view, history), so the next traced frame follows the last.
+			if (result == RESOLVE_WAITING) return;
+			// The translucent preview's light volume of this frame exists: the particles' GI variant reads it (shade_entity.metal,
+			// MCOPT_GI_PARTICLE) where giControl.y has a half above its bits, which every other reader truncates away.
+			// A test aid instead (mcopt.shade.ptgi.test.translucents.particleDebug): particles show their light coordinates (block
+			// red, sky green: "light") or their raster light per unit albedo ("lit"), whatever the switch.
+			String particleDebug = ShadeExperimental.PTGI_DEV ? Live.s(TRANSLUCENTS + ".particleDebug", "") : ""; // (developer aid)
+			float mark = "light".equals(particleDebug) ? .25f : "lit".equals(particleDebug) ? .75f
+				: (int) Native.TRANSLUCENT_VOLUME.invokeExact(state) != 0 ? .5f : 0f;
+			if (mark > 0) {
+				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+				look.putFloat(ShadeLook.GI_CONTROL + 4, (float) Math.floor(look.getFloat(ShadeLook.GI_CONTROL + 4)) + mark);
+			}
+			if (reference) {
+				long reason = stack.nmalloc(4, 4);
+				referenceFrames = (int) Native.REFERENCE_STATUS.invokeExact(state, reason);
+				referenceReason = MemoryUtil.memGetInt(reason);
+				referencePaths = (long) referenceFrames * quarters / 4;
+			} else referenceFrames = -1;
 			// The meter only reads: a failure in it ends it, never the lighting.
 			try {
 				if (meter) flicker(stack, now, reset, frameTraceSize != lastTraceSize, still);

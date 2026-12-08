@@ -49,6 +49,7 @@ final class ShadeFarGi {
 	private static int x0, z0, cursor;
 	private static boolean positioned, ready, failed, bound;
 	private static float lastStrength, lastPbr;
+	private static int lastLamps;
 	private static int pbrRevision;
 	private static ByteBuffer staging;
 	private static IntBuffer words;
@@ -175,7 +176,8 @@ final class ShadeFarGi {
 		}
 	}
 	static synchronized void frame(long ctx, ClientLevel level, ShadeFrame frame) {
-		boolean enabled = frame.dimension == ShadeFrame.DIM_OVERWORLD && Live.b(OPTION, false);
+		// The far-range preview (GiTestKey.FAR_RANGE) hands the near scene over to this one, so it brings it along.
+		boolean enabled = frame.dimension == ShadeFrame.DIM_OVERWORLD && (Live.b(OPTION, false) || Live.b(GiTestKey.FAR_RANGE, false));
 		if (!enabled) {
 			if (state != 0 || failed)
 				close();
@@ -187,11 +189,12 @@ final class ShadeFarGi {
 			Object models = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
 			float strength = Live.f("mcopt.shade.ptgi.lightStrength", 1, 0, 4);
 			float pbr = ShadePbr.strength("emission");
-			if (modelSet != models || strength != lastStrength || pbr != lastPbr ||
+			if (modelSet != models || strength != lastStrength || pbr != lastPbr || lastLamps != ShadeGiMaterials.lampRevision ||
 				pbrRevision != ShadeGiPbr.materialRevision()) {
 				close();
 				modelSet = models;
 				lastStrength = strength;
+				lastLamps = ShadeGiMaterials.lampRevision;
 				lastPbr = pbr;
 				pbrRevision = ShadeGiPbr.materialRevision();
 			}
