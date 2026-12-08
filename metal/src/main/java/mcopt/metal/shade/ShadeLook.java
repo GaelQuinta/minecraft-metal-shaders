@@ -34,7 +34,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (fantasyMagic at 1200 = 1216 bytes). */
-	public static final int SIZE = 1216;
+	public static final int SIZE = ShadeExperimental.PTGI ? 1248 : 1216; // (experimental path-traced GI: + giScene, giControl)
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
 		BOUNCE = 304, GRADE0 = 320, GRADE1 = 336, GRADE2 = 352, GRADE3 = 368, TONEMAP = 384, OUTPUT = 400, BLOOM = 416, FOG_R = 432, FOG_M = 448,
@@ -58,7 +58,9 @@ public final class ShadeLook {
 		// (fantasy style, magic) x the iridescent rim's strength (the cyan->violet Fresnel edge on terrain, foliage and
 		// water), y the glowing mist (the low mist layer's own violet light), z the drifting motes (blue points of light in
 		// that mist), w the bloom chain's chromatic dispersion (the hue shift per octave, and the outer mip's split)
-		FANTASY_MAGIC = 1200;
+		FANTASY_MAGIC = 1200,
+		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
+		GI_SCENE = 1216, GI_CONTROL = 1232;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -630,6 +632,10 @@ public final class ShadeLook {
 		// them), and at 0 the final pass skips them with one compare and draws exactly what it drew before they existed.
 		put4(b, FANTASY_MAGIC, Fantasy.magic("iridescence", 0.5f), Fantasy.magic("mistGlow", 0f),
 			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
+		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
+			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
+			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
+		}
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

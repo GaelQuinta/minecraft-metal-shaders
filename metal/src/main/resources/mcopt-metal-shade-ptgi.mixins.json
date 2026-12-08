@@ -1,0 +1,21 @@
+{
+	"required": true,
+	"package": "mcopt.metal.mixin.ptgi",
+	"plugin": "mcopt.metal.mixin.ptgi.PtgiMixinPlugin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"PathGiKeyOptionsMixin",
+		"PathGiLevelMixin",
+		"PathGiLevelExtractorMixin",
+		"PathGiLevelRendererMixin",
+		"PathGiSkyLightMixin",
+		"PathGiEntityFrustumMixin",
+		"GiSpriteAccess",
+		"PathGiHudMixin",
+		"PathGiScreenshotMixin",
+		"PathGiDebugMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

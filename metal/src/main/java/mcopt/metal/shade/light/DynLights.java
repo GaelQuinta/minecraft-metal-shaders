@@ -83,8 +83,11 @@ public final class DynLights {
 	static final double CUT = 2.0;
 	/** The irradiance volume (dynlight.metal SHADE_DL_IRR_*): blocks around the camera, one voxel each. */
 	static final int IRR_X = 96, IRR_Y = 64, IRR_Z = 96;
-	/** ShadeDynLights (dynlight.metal): header 64 + lights 64 x 64 (FT2.9: + shape) + cells 3072 x 8. */
-	static final int LIGHT_BYTES = 64, LIGHTS_OFFSET = 64, CELLS_OFFSET = LIGHTS_OFFSET + MAX * LIGHT_BYTES, BYTES = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8;
+	/** ShadeDynLights in dynlight.metal. The grid and light records retain their original offsets. */
+	static final int LIGHT_BYTES = 64, LIGHTS_OFFSET = 64, CELLS_OFFSET = LIGHTS_OFFSET + MAX * LIGHT_BYTES;
+	static final int POWER_CHANGE_OFFSET = CELLS_OFFSET + GRID_X * GRID_Y * GRID_Z * 8;
+	/** (experimental path-traced GI: + powerChange per light, dynlight.metal under MCOPT_GI) */
+	static final int BYTES = POWER_CHANGE_OFFSET + (mcopt.metal.shade.ShadeExperimental.PTGI ? MAX * Float.BYTES : 0);
 	/**
 	 * Ring slots of the light buffer and of the occupancy copies: more than the frames that can be in flight
 	 * (-Dmcopt.metal.inFlight, 2 by default) plus the one being written; mcdynlight.m holds at most 8.
@@ -132,6 +135,9 @@ public final class DynLights {
 		boolean omni;
 		boolean fire, seen, hand, selected;
 		float cur, target, seed, score;
+		double giX, giY, giZ;
+		float giRed, giGreen, giBlue, giPowerChange;
+		int giFrame;
 		int slab = -1, volGen;
 		boolean wantVolume;
 		/** (FT2.11) its slab holds the flood fill's detour (shade_dl_flood) rather than rays' 0/1: ShadeDynLight.shape.z. */
@@ -146,6 +152,30 @@ public final class DynLights {
 	}
 
 	private DynLights() {
+	}
+
+	/** Whether the render thread's current spatial grid contains a dynamic source. */
+	public static boolean hasGiSources() {
+		return state != 0 && ring[slot] != null && ring[slot].getInt(0) > 0;
+	}
+
+	/** 0 for an empty frame, 1 for other lights, 2 when the selected lights include the local player. */
+	public static int giSourceMode() {
+		if (!hasGiSources()) return 0;
+		for (int i = 0; i < lastCount; i++) if (ACTIVE.get(i).omni) return 2;
+		return 1;
+	}
+
+	/** World-space change since this source last contributed. The spare shape component
+	 * carries temporal reactivity without assigning unstable IDs to sorted GPU lights. */
+	private static float giReactivity(Src s, float red, float green, float blue) {
+		double dx = s.x - s.giX, dy = s.y - s.giY, dz = s.z - s.giZ;
+		float energy = Math.max(Math.abs(red - s.giRed), Math.max(Math.abs(green - s.giGreen), Math.abs(blue - s.giBlue)));
+		s.giPowerChange = s.giFrame != frame - 1 ? 1f : Math.min(1f, energy * 2f);
+		float reactive = Math.min(1f, (float) Math.sqrt(dx*dx + dy*dy + dz*dz) * 3f + s.giPowerChange);
+		s.giX = s.x; s.giY = s.y; s.giZ = s.z;
+		s.giRed = red; s.giGreen = green; s.giBlue = blue; s.giFrame = frame;
+		return reactive;
 	}
 
 	/** Binds this frame's lights and the visibility volumes (ShadeBindings.bind / rebind). */
@@ -216,6 +246,7 @@ public final class DynLights {
 		slot = (slot + 1) % RING;
 		DynLightNative.slot(state, slot);
 		ByteBuffer b = ring[slot];
+		boolean trackGi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.traceMovingLights();
 
 		for (Src s : SOURCES.values()) s.seen = false;
 		if (level != null) gather(level, camera, partial);
@@ -326,7 +357,10 @@ public final class DynLights {
 				float flick = s.fire && flickers ? flicker(s.seed) : 1f;
 				float k = s.cur * flick;
 				int at = LIGHTS_OFFSET + i * LIGHT_BYTES;
-				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, 0f);
+				// Keep the bounded flame oscillation in the emitted radiance. Only a change in
+				// the underlying source or its position should shorten all indirect-light history.
+				b.putFloat(at + 48, s.core).putFloat(at + 52, s.omni ? 1f : 0f).putFloat(at + 56, s.slab >= 0 && s.volSoft ? 1f : 0f).putFloat(at + 60, trackGi ? giReactivity(s, s.r * s.cur, s.g * s.cur, s.b * s.cur) : 0f);
+				if (mcopt.metal.shade.ShadeExperimental.PTGI) b.putFloat(POWER_CHANGE_OFFSET + i * Float.BYTES, trackGi ? s.giPowerChange : 0f);
 				float rx = (float) (s.x - camX), ry = (float) (s.y - camY), rz = (float) (s.z - camZ);
 				b.putFloat(at, rx).putFloat(at + 4, ry).putFloat(at + 8, rz).putFloat(at + 12, s.reach);
 				b.putFloat(at + 16, s.r * k).putFloat(at + 20, s.g * k).putFloat(at + 24, s.b * k).putFloat(at + 28, s.spec);

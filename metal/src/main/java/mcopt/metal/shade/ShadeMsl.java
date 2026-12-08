@@ -130,6 +130,11 @@ public final class ShadeMsl {
 	 */
 	/** Own-terrain-only variant bit: no PBR instructions/registers at all without a loaded material pack. */
 	public static final int PBR_MATERIALS = 1 << 8;
+	/**
+	 * Own-terrain-only variant bit (experimental path-traced GI): MCOPT_GI, the receiver guides (ptgi_guides.metal) and the code
+	 * the shared shaders keep under that define. Without the bit the source is exactly the one without path tracing.
+	 */
+	public static final int GI = 1 << 9;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -156,14 +161,15 @@ public final class ShadeMsl {
 	 * then knows a seam's mark and maps the stand-in's sprite by the block (SHADE_WATER_SEAMS).
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
-		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
+		boolean gi = (leanBits & GI) != 0;
+		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + ShadeWeather.prelude(translucent)
+			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
 			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
 	}
 
@@ -172,6 +178,9 @@ public final class ShadeMsl {
 	 * passes), so Metal's cache has none of their pipelines: the first launch after an install or an OS update, on demand.
 	 */
 	private static final Integer OWN_NONCE = Integer.getInteger("mcopt.shade.terrain.nonce");
+
+	/** In front of every source compiled for path-traced GI: turns on the shared shaders' MCOPT_GI blocks. */
+	public static final String GI_DEFINE = "#define MCOPT_GI\n";
 
 	/** shade_look.metal alone (self-contained): what the game's own fragments need for shadeLdrToHdr. */
 	public static String look() {
@@ -348,7 +357,7 @@ public final class ShadeMsl {
 
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1) return false;
+		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -377,24 +386,27 @@ public final class ShadeMsl {
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
 			if (handTarget(colorFormats)) {
-				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true);
+				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
 			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
-			String lit = ShadeEntity.fragment(pipelineName, msl, false);
+			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
 			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
 		}
 
 		@Override
 		public int[] canonical(String pipelineName, int[] colorFormats) {
 			// M3.1: the lean tags only mean something to the Sodium terrain; any other pipeline keeps one HDR variant
-			if (colorFormats.length != 1 || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
+			if (!hdrTarget(colorFormats) || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
 			// the terrain keeps its three bits, the sky its aurora bit (M3.1 aurora lean), any other pipeline none
 			int keep = leanTerrain(pipelineName) ? LEAN_TERRAIN | (TRANSLUCENT_TERRAIN.equals(pipelineName) ? LEAN_WATER : 0)
 				: SKY.equals(pipelineName) ? LEAN_NOAURORA : 0;
 			int f = colorFormats[0] & ~LEAN_MASK | colorFormats[0] & keep << LEAN_SHIFT;
-			return f == colorFormats[0] ? colorFormats : new int[] {f};
+			if (f == colorFormats[0]) return colorFormats;
+			int[] formats = colorFormats.clone();
+			formats[0] = f;
+			return formats;
 		}
 	};
 
@@ -403,6 +415,19 @@ public final class ShadeMsl {
 	 * world frame that uses one doesn't compile it on the render thread: everything but the GUI and full-screen game passes.
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
+		int[][] sets = prewarmWorld(name);
+		if (sets == null || !ShadeExperimental.PTGI || !ShadePathGi.running()) return sets;
+		// The same pipeline may draw before the scene is ready, during capture, and after a live
+		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
+		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
+		for (int[] formats : sets) {
+			expanded.add(formats);
+			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+		}
+		return expanded.toArray(int[][]::new);
+	}
+
+	private static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarmWorld(String name) {
 		if (!ShadeConfig.HDR) return null;
 		String n = name.toLowerCase(java.util.Locale.ROOT);
 		if (n.contains("gui") || n.contains("panorama") || n.contains("lightmap") || n.contains("blit") || n.contains("blur") || n.contains("oit_")

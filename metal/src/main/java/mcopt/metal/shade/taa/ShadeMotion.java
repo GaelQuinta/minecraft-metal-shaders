@@ -155,6 +155,21 @@ final class ShadeMotion {
 		}
 	}
 
+	/** TaaMovers (taa.metal) into caller memory: the path-traced GI denoiser reads the same interpolated translations. */
+	void write(long p, int capacity) {
+		int n = Math.min(this.count, capacity);
+		MemoryUtil.memPutInt(p, n);
+		for (int i = 0; i < n; i++) {
+			double[] m = this.movers.get(i);
+			long at = p + 16 + i * 48L;
+			for (int k = 0; k < 3; k++) {
+				MemoryUtil.memPutFloat(at + k * 4L, (float) m[1 + k]);
+				MemoryUtil.memPutFloat(at + 16 + k * 4L, (float) m[4 + k]);
+				MemoryUtil.memPutFloat(at + 32 + k * 4L, (float) m[7 + k]);
+			}
+		}
+	}
+
 	void clear(long taa) {
 		this.count = 0;
 		this.last.clear();

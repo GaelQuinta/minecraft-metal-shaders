@@ -64,6 +64,9 @@ static int resourceSlot;
 #define resourceBuffer resourceBuffers[resourceSlot]
 #define resourceTextures resourceSlots[resourceSlot]
 static id<MTLTexture> dummyTexture;
+// Borrowed render-thread resources. Metal retains each texture when it is encoded.
+id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
+id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
 
 ShadeState *mc_shade_new(Ctx *ctx) {
 	@autoreleasepool {
@@ -333,7 +336,9 @@ void mc_shade_resource(int index, id<MTLTexture> texture) {
 
 // The next ShadeResources slot (ring of `ring` slots, 2..SHADE_RES_RING_MAX: more than the frames in flight), starting as a
 // copy of the current one. Called once per frame before its first mc_shade_resource, in step with ShadeFrame's ring.
+extern void mc_gipixel_clear_frame_guides(void);
 void mc_shade_resources_advance(int ring) {
+	mc_gipixel_clear_frame_guides();
 	if (!resourceBuffers[0]) return;
 	if (ring < 2) ring = 2;
 	if (ring > SHADE_RES_RING_MAX) ring = SHADE_RES_RING_MAX;

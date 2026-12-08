@@ -36,6 +36,7 @@ typedef struct {
 	simd_float4x4 reproj; // prevVP x invCur (FT2.8)
 	simd_float4 leafNow, leafPrev, leafCam, still; // 0: no swaying leaves, the whole clip at once
 } Params;
+_Static_assert(sizeof(Params) == 368, "TaaParams shader ABI");
 
 static NSString *sceneSource = @
 	"#include <metal_stdlib>\n"

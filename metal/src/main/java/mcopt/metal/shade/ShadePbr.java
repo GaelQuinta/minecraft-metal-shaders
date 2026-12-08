@@ -87,6 +87,14 @@ public final class ShadePbr {
 		}
 	}
 
+	// ---- path-traced GI (ShadeGiPbr, experimental): the loaded pack's specular sprites as decoded pixels ----
+	interface SpecularSink { void accept(Identifier sprite, int w, int h, int[] pixels); }
+	/** What identifies the specular maps now in use (a new object after a resource reload), or null without any. */
+	static Object specularSource() { return enabled() && specular != 0 ? current : null; }
+	static void specularSprites(SpecularSink sink) {
+		if (current != null) for (Material m : load(current, "_s")) sink.accept(m.sprite.name, m.sprite.w, m.sprite.h, m.pixels);
+	}
+
 	private static void clear() {
 		ShadeRender.resource(7, 0); ShadeRender.resource(8, 0);
 		if (normal != 0) ShadeNative.textureRelease(normal);
