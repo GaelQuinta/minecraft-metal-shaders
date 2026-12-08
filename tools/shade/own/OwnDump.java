@@ -28,6 +28,8 @@ public class OwnDump {
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
+		// (realistic) with parallax occlusion mapping compiled in (SHADE_POM: its own variant, only while POM is on)
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }

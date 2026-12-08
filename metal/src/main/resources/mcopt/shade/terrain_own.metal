@@ -680,9 +680,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	float4 texel = float4(1.0);
 	float4 color = vertexColor;
 #else
-#if defined(MCOPT_HDR) && defined(SHADE_PBR) && !defined(SHADE_OWN_TRANSLUCENT)
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM) && !defined(SHADE_OWN_TRANSLUCENT)
 	// (realistic) parallax occlusion mapping (soPom): every atlas read below (colour, labPBR maps, wetness) takes the shifted uv;
-	// not on crossed plants and other slanted cutouts (a slope of the natural terrain carries its smooth normal: it does)
+	// not on crossed plants and other slanted cutouts (a slope of the natural terrain carries its smooth normal: it does). Only in
+	// the SHADE_POM variant (ShadeMsl.PBR_POM, while POM is on): the code alone cost every opaque pixel registers
 	float pomShadow = 1.0;
 	if (sl.pom.x > 0.0 && !skipTex && in.shadeRect.z > in.shadeRect.x) {
 		float3 gn = nf * rsqrt(max(dot(nf, nf), 1e-30));
@@ -846,7 +847,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
 	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
-#if defined(MCOPT_HDR) && defined(SHADE_PBR) && !defined(SHADE_OWN_TRANSLUCENT)
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM) && !defined(SHADE_OWN_TRANSLUCENT)
 	shadow *= half(pomShadow); // (the height field's own shadow)
 #endif
 	// labPBR: derivatives are captured before discard; shadows continue to use the geometric normal.

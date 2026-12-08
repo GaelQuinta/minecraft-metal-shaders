@@ -132,6 +132,12 @@ public final class ShadeMsl {
 	 */
 	/** Own-terrain-only variant bit: no PBR instructions/registers at all without a loaded material pack. */
 	public static final int PBR_MATERIALS = 1 << 8;
+	/**
+	 * (realistic) Own-terrain opaque-only variant bit, with PBR_MATERIALS: parallax occlusion mapping compiled in (SHADE_POM), only
+	 * while it is on (ShadePbr.pomActive). Its code alone weighed on every opaque pixel even with POM off (registers): 0.9 ms at
+	 * ultra, 3024x1964, M4 Pro, 0.8 of it in the part of the frame that doesn't shrink with the render scale (docs/dev/REALISTIC.md).
+	 */
+	public static final int PBR_POM = 1 << 9;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -160,6 +166,7 @@ public final class ShadeMsl {
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
 		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")

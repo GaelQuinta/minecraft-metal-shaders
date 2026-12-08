@@ -122,6 +122,21 @@ public final class ShadePbr {
 		return Shade.TIER >= 3 || Realistic.style();
 	}
 
+	/** POM's depth in blocks this frame (ShadeLook.pom.x), 0 = off. */
+	private static float pomDepth() {
+		boolean on = enabled() && normal != 0 && strength("normal") != 0f && Live.b("mcopt.shade.pbr.pom", pomDefault());
+		float k = on ? Live.f("mcopt.shade.pbr.pom", 1f, 0f, 2f) : 0f;
+		return k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
+	}
+
+	/**
+	 * POM is on this frame (ShadeLook.pom.x > 0): own terrain's opaque stage then takes the variant with its code
+	 * (ShadeMsl.PBR_POM, ShadeTerrain.frame); without, the code is compiled out.
+	 */
+	public static boolean pomActive() {
+		return pomDepth() > 0f;
+	}
+
 	/**
 	 * (realistic, POM) ShadeLook.pom: x the height map's depth in blocks (0 = off: no loaded normal maps, their strength at 0, or
 	 * mcopt.shade.pbr.pom false; a number there scales mcopt.shade.pbr.pomDepth, 0.25 blocks, labPBR's usual), y the march's
@@ -130,9 +145,7 @@ public final class ShadePbr {
 	 * All live.
 	 */
 	static void pom(float[] out) {
-		boolean on = enabled() && normal != 0 && strength("normal") != 0f && Live.b("mcopt.shade.pbr.pom", pomDefault());
-		float k = on ? Live.f("mcopt.shade.pbr.pom", 1f, 0f, 2f) : 0f;
-		out[0] = k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
+		out[0] = pomDepth();
 		out[1] = Live.f("mcopt.shade.pbr.pomSteps", 32f, 4f, 64f);
 		out[2] = Live.f("mcopt.shade.pbr.pomDistance", 24f, 4f, 64f);
 		out[3] = Live.f("mcopt.shade.pbr.pomShadow", 1f, 0f, 1f);

@@ -166,7 +166,9 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
   along the wall): bricks stand out of their mortar, cobbles out of their gaps, stone bricks get chiselled edges; with the
   shadows the gaps darken. The march's layers show as small steps on the stone bricks' edges up close (32 steps, nearest
   height texels). The noon pair's floor differs in brightness by a cloud's shadow, not by POM (the 10500 pair matches).
-- **Cost** (run pom1, M4 Pro, ultra, 3024x1964, DRS off, 3 alternated phases each, POM with its shadows on vs off):
+- **Cost** (run pom1, M4 Pro, ultra, 3024x1964, DRS off, 3 alternated phases each, POM with its shadows on vs off; the
+  execution only: the code itself cost ~0.9 ms more until it got a variant of its own, see "Where the part that doesn't
+  scale goes"):
   route 26.51 / 26.38 / 26.38 -> 27.20 / 27.16 / 27.28 ms (+0.82 ms median); the ground pose `wxdry` (2.6 blocks over
   grass, panning) 14.11 / 14.11 / 14.10 -> 14.71 / 14.73 / 14.73 ms (+0.62 ms). Shadows alone not timed apart.
 - **Not done / not checked.** Pixel depth (silhouettes, contact with other geometry); TAA in motion over POM surfaces; the
@@ -189,9 +191,43 @@ Same-run A/B on the route (ultra, 3024x1964, DRS off; runs opt2, ao1, opt3):
 
 Dynamic resolution (`mcopt.shade.scaleMin=0.67`, now in `profile=realistic`): ultra 20 ms (~50 fps), quality 19 ms
 (~52 fps) at scale 0.67 (runs drs1, drs2). 27 -> 20 ms for 0.45x the pixels: most of the frame does not scale with the
-render scale here. Not yet found where; candidates: the shadow cascades and the terrain's geometry, the output-size
-passes (TAA, bloom, final, XDR). Runs final-a/final-b could not enter fullscreen (CGDisplaySwitchToMode error: the Mac was
+render scale here. Runs final-a/final-b could not enter fullscreen (CGDisplaySwitchToMode error: the Mac was
 probably locked) and benched at 3024x1382: not comparable.
+
+### Where the part that doesn't scale goes (2026-12-08)
+
+`profile=realistic`, ultra, Optimum Realism 64x, M4 Pro, 3024x1964, AC; the perf spin (overview point over the lake), render
+scale held with `mcopt.shade.drs.pause` 1.0 / 0.6 in alternated phases. Whole frame: 22.9 / 15.3 ms (run scale1, 3 phases
+each) -> t(s) = F + V s^2 with **F ~ 11 ms that no render scale removes**, V ~ 12 ms.
+
+Per pass from Metal System Trace (`xcrun xctrace record --template 'Metal System Trace' --all-processes`, 6 s inside each
+phase, run scale3; encoder intervals summed per label and frame, so passes that overlap others read high; the scratch
+parser is not in tools/): fixed part per pass, ms a frame:
+
+| Pass | 1.0 | 0.6 | fixed |
+|---|---|---|---|
+| main opaque pass (`game Sky + Main`, fragment + vertex) | 7.1 | 5.2 | ~4.1: geometry (HSR / rasterising many small far triangles), not pixels |
+| `mcopt shadow tint cull (own)` (compute) | 2.1 | 1.7 | 1.5 in the trace, but **0.46 ms** of frame by A/B (`tintDev=2`, run fixed1): mostly overlap |
+| clouds (march + resolve + dome) | 1.7 | 1.8 | all of it: sized by the output, not the render scale; **1.65 ms** by A/B (`clouds.pause`) |
+| TAAU + final (XDR) + XDR compose | 2.5 | 2.4 | ~2.3: output size, by design |
+| own cull + frag cull (compute) | 1.3 | 0.8 | ~0.6 |
+| VL, GTAO, water SSR / translucent pass | | | scale with the pixels |
+
+Clouds at `clouds.scale` 0.5 instead of ultra's 0.67 (live, runs vary-*): -0.5 to -1.0 ms (median ~0.75) at scale 1.0.
+Not adopted yet (a look change: the user's call), nor clouds following DRS.
+
+**POM's code** (runs vary-*, v2-*: two scratch jars, alternated with the base jar, 2 runs each): with the fragment's POM
+and smooth-normal code compiled out (`in.shadeRect` / `in.shadeNrm` read as 0) the frame is 21.2 ms instead of 22.6, and
+F drops 11.0 -> 10.1 ms; also dropping the two varyings from own_vs changes nothing more (21.22 / 21.27 vs 21.24 / 21.23):
+**the vertex outputs cost nothing, the code does**. POM switched off live in the base jar saved only 0.45 ms of the 1.35:
+code that a uniform skips still costs every opaque pixel its registers (the far terrain's many small triangles too, hence
+the fixed part). Phase 3d's +0.82 ms (pom1) priced only the execution.
+
+Fix (`ShadeMsl.PBR_POM`, `SHADE_POM`): POM's code is in an opaque variant of its own, taken while POM is on
+(`ShadePbr.pomActive`; ShadeTerrain.frame, stage key bit 29); without it the code is compiled out. Run pomvar1 (same
+setup, 3 / 2 alternated phases): spin POM on 22.58 / off 21.44 ms (**1.14 ms**, was 0.45 by the live switch), ground pose
+`wxdry` 14.47 / 13.62 ms (**0.85 ms**, was 0.62). The first switch builds the other variant on the render thread (~0.6 s
+once, as PBR on / off does). Look: the POM test wall (pomA, pomAeve) unchanged on and off.
 
 ## Checks run (M4 Pro, no game)
 
