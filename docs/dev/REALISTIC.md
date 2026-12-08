@@ -8,8 +8,8 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 1 | the style, the rest of labPBR, SSR on glossy blocks | done, seen and timed in the game |
 | 2 | soft block edges (shading from the block occupancy) | done, seen and timed in the game |
 | 3 | GTAO (quality, ultra, Realistic) | done, seen and timed in the game (no bent normals yet) |
-| 3b | natural terrain in the mesher (slopes for steps; render only, collision stays blocky) | done, seen in the game (user's choice 2026-12-07: this rather than full marching cubes) |
-| 3c | smooth shading of the natural terrain (corner normals in the quad records, vanilla's cube AO out on the slopes) | done, seen and timed in the game |
+| 3b | natural terrain in the mesher (slopes for steps; render only, collision stays blocky) | done, seen in the game (user's choice 2026-12-07: this rather than full marching cubes); off in `profile=realistic` since 2026-12-08 (user's choice: cubes with rounded edges, phase 2) |
+| 3c | smooth shading of the natural terrain (corner normals in the quad records, vanilla's cube AO out on the slopes) | done, seen and timed in the game; only with 3b, so off with it |
 | 3d | parallax occlusion mapping with the labPBR height, with its own shadows | done, seen and timed in the game |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 
@@ -93,7 +93,8 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 - Frame cost: none measurable (run smooth-cost, route, ultra native, DRS off: 28.20 ms on / 28.24 ms off, 2 phases each),
   though the sloped quads land in the any-facing bucket the facing cull can't skip. Not measured: the meshing cost on the
   compile threads (22^3 cells and 21^3 corners per section). Collision stays blocky (up to 3/4 block).
-- On in `profile=realistic`, off otherwise.
+- Default off everywhere. It was on in `profile=realistic` from 2026-12-07 to 2026-12-08; then the user chose cubes with
+  rounded edges (phase 2's soft edges, which skip the smooth quads) over flattened blocks. The key and its code stay, opt-in.
 
 ## Phase 3c: smooth shading of the natural terrain (`mcopt.own.mesh.smooth.normals`, `.vanillaAo`; live, remesh)
 
