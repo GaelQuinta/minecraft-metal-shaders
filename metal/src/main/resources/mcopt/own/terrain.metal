@@ -50,7 +50,8 @@ struct CullFrame {
 	float4 shadePlanes[2]; // (mcopt-shade, the shadow culls: OwnTerrain.shadowCull) a shadow cascade's light-space depth range as two
 	                       // more planes like planes[] (xyz . p + w >= 0 inside); all zero: none (every other cull)
 	int shadeClasses;      // (mcopt-shade P8, the shadow culls with occ 0 and no fat lists) 1: units listed in SHADE_CLASSES size classes
-	int shadePad0, shadePad1, shadePad2;  // per layer (lists layer * SHADE_CLASSES + class, draws at SHADE_CLASS_ARGS): less padding
+	uint shadeFaceMask;    // (issue #105) shadow orthographic bucket mask (bits 0..6); 0 = perspective camera facing test
+	int shadePad1, shadePad2;  // per layer (lists layer * SHADE_CLASSES + class, draws at SHADE_CLASS_ARGS): less padding
 #endif
 };
 
@@ -252,6 +253,11 @@ kernel void own_cull(constant CullFrame &f [[buffer(0)]], device const Section *
 		uint bucket = (rec.meta >> 6) & 7;
 		float plane = float(rec.plane) / 256.0;
 		bool vis;
+#ifdef MCOPT_SHADE
+		if (f.shadeFaceMask != 0u) {
+			vis = (f.shadeFaceMask & (1u << bucket)) != 0u;
+		} else
+#endif
 		switch (bucket) {
 			case 0: vis = cam.x > plane - FACE_MARGIN; break;
 			case 1: vis = cam.x < plane + FACE_MARGIN; break;
@@ -359,6 +365,11 @@ kernel void own_cull_r(constant CullFrame &f [[buffer(0)]], device const Section
 					uint bucket = (rec.meta >> 6) & 7;
 					float plane = float(rec.plane) / 256.0;
 					bool vis;
+#ifdef MCOPT_SHADE
+					if (f.shadeFaceMask != 0u) {
+						vis = (f.shadeFaceMask & (1u << bucket)) != 0u;
+					} else
+#endif
 					switch (bucket) {
 						case 0: vis = cam.x > plane - FACE_MARGIN; break;
 						case 1: vis = cam.x < plane + FACE_MARGIN; break;
@@ -641,6 +652,11 @@ kernel void frag_cull(constant CullFrame &f [[buffer(0)]], device const Section 
 		uint bucket = (rec.meta >> 6) & 7;
 		float plane = float(rec.plane) / 256.0;
 		bool vis;
+#ifdef MCOPT_SHADE
+		if (f.shadeFaceMask != 0u) {
+			vis = (f.shadeFaceMask & (1u << bucket)) != 0u;
+		} else
+#endif
 		switch (bucket) {
 			case 0: vis = cam.x > plane - FACE_MARGIN; break;
 			case 1: vis = cam.x < plane + FACE_MARGIN; break;
@@ -1795,21 +1811,26 @@ static Vtx ownFetch(uint vi, device const void *arenaRaw) {
 
 // The camera-relative displacement of arena vertex vi of the section at origin (cam: the section origin minus the camera,
 // so v.pos + cam is the vertex's camera-relative position).
-// swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else
-static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls, thread float &swA) {
+// swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else.
+// nonFoliage (issue #105): true when the class map marks this cutout sprite as non-foliage (e.g. grass_block_side_overlay, ladders).
+static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls, thread float &swA, thread bool &nonFoliage) {
 	swA = 0.0;
+	nonFoliage = false;
 	if (sw.info.x < 1.0) return float3(0);
 	Vtx v = ownFetch(vi, arenaRaw);
 	float3 p = float3(v.pos);
 	// still past 48 blocks (fading from 24): sub-pixel motion there only shimmers under TAAU, and the far shadow cascade (opaque,
-	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5). Tested before the opposite
-	// corner and the class map are read: most cutout vertices are past it (1.2.7, audit E4; the same zero either way)
+	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5).
 	float fade = 1.0 - smoothstep(24.0, 48.0, length(p + cam));
-	if (fade <= 0.0) return float3(0);
+	if (fade <= 0.0) {
+		uint kFar = uint(cls.read(uint2(clamp(float2(v.uv0) * sw.info.xy, float2(0), sw.info.xy - 1.0))).r * 255.0 + 0.5);
+		nonFoliage = (kFar == 0u || kFar > 6u);
+		return float3(0);
+	}
 	Vtx o = ownFetch(vi ^ 2u, arenaRaw);
 	float2 mid = (float2(v.uv0) + float2(o.uv0)) * 0.5;
 	uint k = uint(cls.read(uint2(clamp(mid * sw.info.xy, float2(0), sw.info.xy - 1.0))).r * 255.0 + 0.5);
-	if (k == 0 || k > 6) return float3(0);
+	if (k == 0 || k > 6) { nonFoliage = true; return float3(0); }
 	float3 a = float3(origin & 1023) + p;  // (wrapped: every wavelength below divides 1024)
 	float sky01 = saturate(float(v.uv2.y) / 240.0);
 	// (2.0.1, issue #72) Leaves sample sky light per face: a high gate (0.55..0.9) froze shaded side/bottom faces of wide cherry
@@ -2021,7 +2042,8 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	float3 rel;
 	// (mcopt-shade 1.2.7) waving foliage: the cutout kinds' displacement, camera-relative
 	float swA = 0.0;
-	float3 disp = F_SWAY ? ownSway(vi, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA) : float3(0);
+	bool nonFoliage = false;
+	float3 disp = F_SWAY ? ownSway(vi, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage) : float3(0);
 #ifdef OWN_WATER_SEAMS
 	// (OwnWaterMerge) a lake's seam: a quad of the units listed apart, meta bit 19 (ownShade draws it a fraction of a pixel wide)
 	bool seam = TRANSLUCENT && !QUADS && (meta & (1u << 19)) != 0;
@@ -2049,11 +2071,18 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	}
 #endif
 	// (mcopt-shade 1.2.7 candidate 7) a waving leaf's amplitude rides above 1 in the colour's alpha: shade_own_fs takes it back out
-	// and hands it to the TAA, which then follows the leaf from last frame (swaying canopies shimmered: the resolve only knew the camera)
-	if (F_SWAY && swA > 0.0) {
-		float4 c = getColor(ov);
-		c.a = 1.0 + 2.0 * swA;
-		putColor(ov, c);
+	// and hands it to the TAA, which then follows the leaf from last frame (swaying canopies shimmered: the resolve only knew the camera).
+	// (issue #105) non-foliage cutout quads (e.g. grass_block_side_overlay) ride below 0 (-0.25) so they are not backlit as leaves.
+	if (F_SWAY) {
+		if (swA > 0.0) {
+			float4 c = getColor(ov);
+			c.a = 1.0 + 2.0 * swA;
+			putColor(ov, c);
+		} else if (nonFoliage) {
+			float4 c = getColor(ov);
+			c.a = -0.25;
+			putColor(ov, c);
+		}
 	}
 	if (F_FV) {
 		// (F_FV: the fog value itself per vertex, in the spherical distance's place; with F_FOGVERT_ALL in rich pipelines also the
@@ -3819,7 +3848,8 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 	float3 p = float3(v.pos) + cam;
 	// (1.2.7) bit 2: the near cascade's alpha-tested cutout, its foliage waving as own_vs waves it
 	float swA;
-	if ((f.flags & 4) != 0) p += ownSway(vi, origin, cam, arenaRaw, sway, swayCls, swA);
+	bool nonFoliage;
+	if ((f.flags & 4) != 0) p += ownSway(vi, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage);
 	o.pos = c.viewProj * float4(p, 1.0);
 	o.pos.z -= c.depthBias * o.pos.w;
 	o.uv = float2(v.uv0);

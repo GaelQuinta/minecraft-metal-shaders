@@ -2366,17 +2366,34 @@ public final class OwnTerrain {
 			this.shCap[slot] = this.listCap;
 		}
 		net.minecraft.world.phys.Vec3 pos = Minecraft.getInstance().gameRenderer.mainCamera().position();
-		final float shift = 4096.0F;
+		// (issue #105) True orthographic face mask in CullFrame.shadeFaceMask (offset SHADE_PLANES + 36) instead of shifting the
+		// cull camera by 4096 blocks (which broke +/-Y/+/-Z facing tests at low sun angles and culled hill/mountain back faces
+		// and cave ceilings). At low sun (ly < 0.30, sunrise/sunset) cast all 6 buckets so mountain slopes facing the player seal
+		// the shadow map; at high sun cast front-facing buckets plus -Y cave ceilings (bit 3) and unassigned quads (bit 6).
+		boolean lowAll = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.shadowLowAll", "true"));
+		int faceMask;
+		if (mcopt.metal.shade.shadow.ShadowConfig.ALL_FACES || (lowAll && ly < 0.30f)) {
+			faceMask = 0x7F;
+		} else {
+			faceMask = (1 << 6) | (1 << 3); // unassigned + -Y cave ceilings
+			if (lx > 1e-4f) faceMask |= 1 << 0;
+			if (lx < -1e-4f) faceMask |= 1 << 1;
+			if (ly > 1e-4f) faceMask |= 1 << 2;
+			if (lz > 1e-4f) faceMask |= 1 << 4;
+			if (lz < -1e-4f) faceMask |= 1 << 5;
+		}
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long f = stack.ncalloc(16, 1, CULL_FRAME_BYTES);
-			if (SHADOW_CLASSES && CULL_FRAME_BYTES > SHADE_PLANES) MemoryUtil.memPutInt(f + SHADE_PLANES + 32, 1);
+			if (CULL_FRAME_BYTES > SHADE_PLANES) {
+				if (SHADOW_CLASSES) MemoryUtil.memPutInt(f + SHADE_PLANES + 32, 1);
+				MemoryUtil.memPutInt(f + SHADE_PLANES + 36, faceMask);
+			}
 			if (depth != null && CULL_FRAME_BYTES > SHADE_PLANES) {
-				for (int i = 0; i < 2; i++) { // (moved with the cull's camera, as the frustum planes below)
-					float nx = depth[i * 4], ny = depth[i * 4 + 1], nz = depth[i * 4 + 2];
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L, nx);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 4, ny);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 8, nz);
-					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 12, depth[i * 4 + 3] + shift * (nx * lx + ny * ly + nz * lz));
+				for (int i = 0; i < 2; i++) {
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L, depth[i * 4]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 4, depth[i * 4 + 1]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 8, depth[i * 4 + 2]);
+					MemoryUtil.memPutFloat(f + SHADE_PLANES + i * 16L + 12, depth[i * 4 + 3]);
 				}
 			}
 			Vector4f pl = new Vector4f();
@@ -2386,15 +2403,15 @@ public final class OwnTerrain {
 				MemoryUtil.memPutFloat(f + i * 16L, pl.x);
 				MemoryUtil.memPutFloat(f + i * 16L + 4, pl.y);
 				MemoryUtil.memPutFloat(f + i * 16L + 8, pl.z);
-				MemoryUtil.memPutFloat(f + i * 16L + 12, pl.w + shift * (pl.x * lx + pl.y * ly + pl.z * lz));
+				MemoryUtil.memPutFloat(f + i * 16L + 12, pl.w);
 			}
 			int bx = (int) Math.floor(pos.x), by = (int) Math.floor(pos.y), bz = (int) Math.floor(pos.z);
 			MemoryUtil.memPutInt(f + 64, bx);
 			MemoryUtil.memPutInt(f + 68, by);
 			MemoryUtil.memPutInt(f + 72, bz);
-			MemoryUtil.memPutFloat(f + 80, (float) (bx - pos.x) - lx * shift);
-			MemoryUtil.memPutFloat(f + 84, (float) (by - pos.y) - ly * shift);
-			MemoryUtil.memPutFloat(f + 88, (float) (bz - pos.z) - lz * shift);
+			MemoryUtil.memPutFloat(f + 80, (float) (bx - pos.x));
+			MemoryUtil.memPutFloat(f + 84, (float) (by - pos.y));
+			MemoryUtil.memPutFloat(f + 88, (float) (bz - pos.z));
 			MemoryUtil.memPutInt(f + 96, bx >> 4);
 			MemoryUtil.memPutInt(f + 100, by >> 4);
 			MemoryUtil.memPutInt(f + 104, bz >> 4);

@@ -345,7 +345,8 @@ public final class ShadeSky {
 		r.sunLight = s.sunY > -0.06f;
 		if (r.sunLight) {
 			transmittance(s.sunY, mie, t);
-			float f = SUN_INTENSITY * smoothstep(-0.06f, 0.02f, s.sunY) * (1f - 0.85f * s.rain) * (1f - 0.5f * s.thunder) / (float) Math.PI;
+			// (issue #105) Extinguish direct sun smoothly as it drops below the 2 deg shadow elevation floor.
+			float f = SUN_INTENSITY * smoothstep(-0.015f, 0.035f, s.sunY) * (1f - 0.85f * s.rain) * (1f - 0.5f * s.thunder) / (float) Math.PI;
 			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f;
 			r.lightDir[0] = s.sunX; r.lightDir[1] = s.sunY; r.lightDir[2] = s.sunZ;
 		} else {

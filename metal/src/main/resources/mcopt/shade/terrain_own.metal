@@ -833,9 +833,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (1.2.7 candidate 7) a waving leaf's or vine's sway amplitude, carried above 1 in the colour's alpha by own_vs: back to 1 here
 	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
 	float swayA = 0.0;
+	bool nonFoliageCutout = false;
 	if (vertexColor.a > 1.0005) {
 		swayA = (vertexColor.a - 1.0) * 0.5;
 		vertexColor.a = 1.0;
+	} else if (SO_CUTOUT_PASS && vertexColor.a < -0.1) {
+		vertexColor.a = 1.0;
+		nonFoliageCutout = true;
 	}
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 	float3 nf = cross(dpx, dpy); // before any discard: the whole 2x2 quad takes part
@@ -961,7 +965,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 	float ex = shadeExposure(sf, sg);
 	int debug = sf.flags.w;
-	bool foliage = SO_CUTOUT_PASS && !thin; // the cutout pass (not translucent): leaves, vines and the like
+	bool foliage = SO_CUTOUT_PASS && !thin && !nonFoliageCutout; // cutout leaves/vines/plants (excludes grass_block_side_overlay, ladders, etc.)
 #ifndef SHADE_WATER
 	bool waterFull = false;
 #endif

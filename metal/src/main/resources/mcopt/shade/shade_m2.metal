@@ -460,8 +460,8 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 	float3 Ld = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), Ld);
 	if (nl <= 0.0) return half(1.0);
-	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
-	float3 dir = thin ? Ld * 1.5 : float3(n) * 0.75 + Ld * (0.5 + 0.75 * tanT);
+	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
+	float3 dir = thin ? Ld * 1.5 : float3(n) * 1.15 + Ld * (0.4 + 0.35 * tanT);
 	float texelUv = f.shadowParams.x;
 	// near cascade
 	float4 c = f.shadowViewProj[0] * float4(p + dir * f.cascadeSplits.z, 1.0);

@@ -303,10 +303,13 @@ public final class ShadowPass {
 		this.camY = y;
 		this.camZ = z;
 		int res = ShadowConfig.RES;
+		// (issue #105) At low sun angles, extend caster reach to cover all loaded chunks so tall ridges don't get clipped.
+		net.minecraft.client.renderer.ViewArea va = net.minecraft.client.Minecraft.getInstance().levelRenderer.viewArea();
+		double casterReach = this.light[1] < 0.25 && va != null ? Math.max(CASTER_REACH, va.getViewDistance() * 16.0) : CASTER_REACH;
 		// near: every frame, pushed ahead of the view so more of it covers what's on screen ((1.1) its half-width read live)
 		Vector3f f = cam.orientation.transform(new Vector3f(0, 0, -1));
 		double near = ShadowConfig.near(), shift = 0.4 * near;
-		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, CASTER_REACH);
+		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, casterReach);
 		this.draw[0] = true;
 		// far: kept between redraws, anchored in the world
 		ShadowCascade far = this.cascades[1];
@@ -332,7 +335,7 @@ public final class ShadowPass {
 		mcopt.metal.own.OwnTerrain ownT = mcopt.metal.own.OwnTerrain.get();
 		int seam = ownT != null ? ownT.seamSerial() : (int) this.frames;
 		if (!far.valid || moved || lightJump || !spread && this.framesSinceFar >= ShadowConfig.FAR_EVERY - 1) {
-			far.fit(this.light, x, y, z, dist, res, FAR_BACK, DEPTH_FRONT, CASTER_REACH);
+			far.fit(this.light, x, y, z, dist, res, FAR_BACK, DEPTH_FRONT, casterReach);
 			this.farMode = 1;
 			this.backPart = -1;
 			this.backSeamSerial = seam;
@@ -344,7 +347,7 @@ public final class ShadowPass {
 					|| seam != this.farSeamSerial
 					|| this.framesSinceFar >= 45;
 				if (farNeed) {
-					this.farBack.fit(this.light, x, y, z, dist, res, FAR_BACK, DEPTH_FRONT, CASTER_REACH);
+					this.farBack.fit(this.light, x, y, z, dist, res, FAR_BACK, DEPTH_FRONT, casterReach);
 					this.backPart = 0;
 					this.backLightKey = this.lightKey;
 					this.backSeamSerial = seam;
@@ -842,7 +845,7 @@ public final class ShadowPass {
 				int timer = !this.timing ? -1 : c == 0 ? 0 : this.farMode == 1 ? 1 : 2;
 				long own = this.ownDraw(stack, c, back ? this.backMatrix : java.util.Arrays.copyOfRange(this.matrices, c * 16, c * 16 + 16));
 				int gpuEncoder = ShadowNative.renderEx(enc, this.shadow, c, cascadeData, CASCADE_BYTES, chunksHandle, chunksOff, regionsHandle,
-					regionsOff, draws, n, atlas, -ShadowConfig.BIAS_SLOPE, -8f * depthPerTexel, back ? 1 : 0, load, timer, own);
+					regionsOff, draws, n, atlas, -ShadowConfig.BIAS_SLOPE, -3f * depthPerTexel, back ? 1 : 0, load, timer, own);
 				if (c == 0 && tint) {
 					// M3 coloured shadows: the near cascade's translucent casters into the tint map (unbiased matrix: receivers compare their own depth)
 					MemoryUtil.memPutFloat(cascadeData + 64, 0f);
