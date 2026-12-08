@@ -200,6 +200,7 @@ public final class ShadeLook {
 	private boolean snapExposure = true;
 	private boolean snapped;
 	private float dt;
+	private double gemSparklePhase;
 	private int features;
 	private int frames;
 
@@ -606,12 +607,24 @@ public final class ShadeLook {
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
-		// The grade matrices use only xyz. Keep the atlas bounds in their spare lanes.
+		// The grade matrices use only xyz. Keep the atlas bounds and sparkle controls in their spare lanes.
 		if (cave > 0f) {
 			b.putFloat(GRADE_IN + 12, this.lichenU0);
 			b.putFloat(GRADE_IN + 28, this.lichenV0);
 			b.putFloat(GRADE_IN + 44, this.lichenU1);
 			b.putFloat(GRADE_OUT + 12, this.lichenV1);
+		}
+		float gemStrength = ShadePbr.oreStrength();
+		if (gemStrength > 0f) {
+			// Integrating speed keeps the phase continuous when the slider changes.
+			this.gemSparklePhase = (this.gemSparklePhase + this.dt * 0.55 * ShadePbr.gemSparkleSpeed()) % 1.0;
+			b.putFloat(GRADE_IN_INV + 12, (float) this.gemSparklePhase);
+			b.putFloat(GRADE_OUT_INV + 12, gemStrength);
+			b.putFloat(GRADE_OUT_INV + 44, ShadePbr.oreRange());
+		} else {
+			b.putFloat(GRADE_IN_INV + 12, 0f);
+			b.putFloat(GRADE_OUT_INV + 12, 0f);
+			b.putFloat(GRADE_OUT_INV + 44, 0f);
 		}
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
 		float lambda = meterShare() * this.l2Lambda;

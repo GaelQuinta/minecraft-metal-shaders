@@ -73,8 +73,8 @@ struct ShadeLook {
 	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
 	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
 	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, first w glow lichen atlas v1
-	float4 gradeInInv[3]; // 912  inverse of gradeIn
-	float4 gradeOutInv[3];// 960  inverse of gradeOut
+	float4 gradeInInv[3]; // 912  inverse of gradeIn (xyz), first w is gem sparkle phase
+	float4 gradeOutInv[3];// 960  inverse of gradeOut (xyz), first and third w are gem strength and range
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
 	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)
 	float4 user0;         // 1024 x soft shadows' sun radius (rad), y vignette strength (0.12), z leaves' / plants' light through them, w glowing blocks
@@ -159,12 +159,13 @@ struct ShadeResources {
 	texture2d<half> cloudDome;   // 13 M3 clouds: RGBA16F (scattered light before exposure, transmittance) by direction, upper hemisphere
 	texture2d<half> cloudScreen; // 14 M3 clouds: RGBA16F the same for this frame's view (no TAA jitter), reconstructed history
 	texture2d<half> waterSwell;  // 15 (2.0.1 opt) RGBA16F 256^2 mipmapped baked sea swell (xy unit slope, z height, w |slope|^2 for Toksvig variance)
+	texture2d<float> oreMask;   // 16 gem ore lookup and grain masks
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
 // the fog's parameters (ShadeFogHead, fragment buffer 25) and the clouds' weather map (ShadeResources slot 16) to place them.
 // It no longer does: the march has the whole FogParams and the texture, so there is no second copy of the fog's numbers to
-// keep in step, and both slots are unused now.
+// keep in step, and the fragment buffer slot is unused now.
 
 // (FT2.9, mcopt.shade.caveAir) the share of the sky's light that reaches the air around the camera: from the sky light at the eye
 // smoothed over ~1.5 s (ShadeLook.clock2.y; Photon's eye_skylight). Inside a cave the air is not lit by the sky: the haze's sky

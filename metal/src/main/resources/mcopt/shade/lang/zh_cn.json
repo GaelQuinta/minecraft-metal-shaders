@@ -47,10 +47,10 @@
   "Torch colour": "方块光色温",
   "Natural: the usual orange. Fewer kelvin: redder. More kelvin: whiter.": "自然：常见的橙色。开尔文值越低越红，越高越白。",
   "Cave light": "洞穴光照",
-	"Cave look": "洞穴观感",
-	"In areas with little skylight, adds contrast, widens torch pools and reduces haze.": "在天光较少的区域增强对比度，扩大火把的照明范围并减轻雾霭。",
-	"Weak glowing blocks": "微光方块",
-	"Light from weak sources such as glow lichen and glow berries. At 0%, keeps a vanilla-like minimum. Requires Cave look.": "调节荧光地衣、发光浆果等微弱光源的亮度。设为 0% 时仍保留接近原版的最低亮度。需要开启洞穴观感。",
+  "Cave look": "洞穴观感",
+  "In areas with little skylight, adds contrast, widens torch pools and reduces haze.": "在天光较少的区域增强对比度，扩大火把的照明范围并减轻雾霭。",
+  "Weak glowing blocks": "微光方块",
+  "Light from weak sources such as glow lichen and glow berries. At 0%, keeps a vanilla-like minimum. Requires Cave look.": "调节荧光地衣、发光浆果等微弱光源的亮度。设为 0% 时仍保留接近原版的最低亮度。需要开启洞穴观感。",
   "The light a place gets with no sky and no torches.": "既无天空也无火把的地方的亮度。",
   "Cave air glow": "洞穴雾气亮度",
   "How much the air inside caves glows.": "洞穴内雾气的发光程度。",
@@ -728,5 +728,11 @@
   " leaves": " 树叶",
   "reference ": "参考图 ",
   " paths (": " 条路径（",
-  " frames), since ": " 帧），起因 "
+  " frames), since ": " 帧），起因 ",
+  "Gem sparkles": "宝石闪光",
+  "Twinkling highlights on lit gems. 0% turns the effect off. Requires HDR.": "受光的宝石会间歇闪光。0% 关闭效果。需要 HDR。",
+  "Gem sparkle speed": "宝石闪光速度",
+  "Adjusts how often the gems sparkle.": "调整宝石闪光的频率。",
+  "Gem sparkle range": "宝石闪光距离",
+  "Maximum distance from the camera at which sparkles can appear.": "相机与宝石之间可见闪光的最大距离。"
 }
