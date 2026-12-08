@@ -277,13 +277,15 @@ void mc_dl_irr(Enc *enc, DlState *s, int x0, int y0, int z0, int w, int h, int d
 // buffers with each frame's slot lists, and the header the CPU fills every frame (bound by value: vertex bytes 15, compute bytes
 // 0). With the module off or failed, 1-texel stand-ins and an "off" header are bound instead (the shaders still declare the slots).
 #define CL_RING_MAX 8
-#define CL_HEADER 80
+#define CL_HEADER 96
+#define CL_ORE_SIZE 64
 typedef struct {
-	id<MTLComputePipelineState> floodPso, clearPso;
-	id<MTLTexture> fine, coarse;
+	id<MTLComputePipelineState> floodPso, clearPso, orePso;
+	id<MTLTexture> fine, coarse, ore[2], oreDummy;
+	id<MTLDevice> device; // borrowed from the rendering context
 	id<MTLBuffer> ids;
 	id<MTLBuffer> lists[CL_RING_MAX];
-	int ring, listCap;
+	int ring, listCap, oreSlot;
 	uint8_t header[CL_HEADER];
 } ClState;
 static ClState *cl, *clFb;
@@ -295,6 +297,7 @@ static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r) {
 	[r setVertexTexture:s->coarse atIndex:34];
 	[r setVertexBytes:s->header length:CL_HEADER atIndex:15];
 	[r setFragmentTexture:s->fine atIndex:33];
+	[r setFragmentTexture:(s->ore[s->oreSlot] ? s->ore[s->oreSlot] : s->oreDummy) atIndex:39];
 	[r setFragmentBytes:s->header length:CL_HEADER atIndex:15];
 }
 
@@ -330,36 +333,45 @@ ClState *mc_cl_new(Ctx *ctx, const char *source, int fw, int fh, int fd, int cw,
 		}
 		id<MTLFunction> ff = [[lib newFunctionWithName:@"shade_cl_flood"] autorelease];
 		id<MTLFunction> fc = [[lib newFunctionWithName:@"shade_cl_clear"] autorelease];
+		id<MTLFunction> fo = [[lib newFunctionWithName:@"shade_cl_ore"] autorelease];
 		id<MTLComputePipelineState> fp = ff ? [ctx->device newComputePipelineStateWithFunction:ff error:&e] : nil;
 		id<MTLComputePipelineState> cp = fp && fc ? [ctx->device newComputePipelineStateWithFunction:fc error:&e] : nil;
-		if (!fp || !cp || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
+		id<MTLComputePipelineState> op = cp && fo ? [ctx->device newComputePipelineStateWithFunction:fo error:&e] : nil;
+		if (!fp || !cp || !op || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
 			snprintf(err, errCap, "colour volume kernels: %s", e ? e.localizedDescription.UTF8String : "missing or under 512 threads");
 			[fp release];
 			[cp release];
+			[op release];
 			return NULL;
 		}
 		ClState *s = calloc(1, sizeof(ClState));
 		s->floodPso = fp;
 		s->clearPso = cp;
+		s->orePso = op;
+		s->device = ctx->device;
 		s->fine = mc_cl_texture(ctx, fw, fh, fd, true);
 		s->coarse = mc_cl_texture(ctx, cw, ch, cd, true);
+		s->oreDummy = mc_cl_texture(ctx, 1, 1, 1, false);
 		s->ids = [ctx->device newBufferWithLength:(NSUInteger) cells options:MTLResourceStorageModeShared];
 		s->ring = ring < 2 ? 2 : ring > CL_RING_MAX ? CL_RING_MAX : ring;
 		s->listCap = listCap;
 		for (int i = 0; i < s->ring; i++) s->lists[i] = [ctx->device newBufferWithLength:(NSUInteger) listCap * 4 options:MTLResourceStorageModeShared];
-		if (!s->fine || !s->coarse || !s->ids || !s->lists[s->ring - 1]) {
+		if (!s->fine || !s->coarse || !s->oreDummy || !s->ids || !s->lists[s->ring - 1]) {
 			snprintf(err, errCap, "colour volume textures / buffers (%ld cells) could not be allocated", cells);
 			[s->fine release];
 			[s->coarse release];
+			[s->oreDummy release];
 			[s->ids release];
 			for (int i = 0; i < s->ring; i++) [s->lists[i] release];
 			[fp release];
 			[cp release];
+			[op release];
 			free(s);
 			return NULL;
 		}
 		s->fine.label = @"mcopt shade: colour volume (fine)";
 		s->coarse.label = @"mcopt shade: colour volume (coarse)";
+		s->oreDummy.label = @"mcopt shade: ore light dummy";
 		s->ids.label = @"mcopt shade: colour volume blocks";
 		memset(s->ids.contents, 0, (size_t) cells);
 		cl = s;
@@ -373,7 +385,11 @@ int mc_cl_fallback(Ctx *ctx) {
 	ClState *s = calloc(1, sizeof(ClState));
 	s->fine = mc_cl_texture(ctx, 1, 1, 1, false);
 	s->coarse = mc_cl_texture(ctx, 1, 1, 1, false);
-	if (!s->fine || !s->coarse) {
+	s->oreDummy = mc_cl_texture(ctx, 1, 1, 1, false);
+	if (!s->fine || !s->coarse || !s->oreDummy) {
+		[s->fine release];
+		[s->coarse release];
+		[s->oreDummy release];
 		free(s);
 		return 0;
 	}
@@ -394,11 +410,50 @@ void mc_cl_header(ClState *s, const void *bytes) {
 	memcpy(s->header, bytes, CL_HEADER);
 }
 
+static id<MTLTexture> mc_cl_ore_texture(id<MTLDevice> device) {
+	MTLTextureDescriptor *td = [[MTLTextureDescriptor new] autorelease];
+	td.textureType = MTLTextureType3D;
+	td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	td.width = CL_ORE_SIZE;
+	td.height = CL_ORE_SIZE;
+	td.depth = CL_ORE_SIZE;
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+	tex.label = @"mcopt shade: ore light volume";
+	return tex;
+}
+
 // The frame's work, on enc's frame command buffer before the world passes: list slot `slot` holds `clears` slots to empty, then
 // `fine` fine slots and `coarse` coarse ones to spread (fine first); the fine ones get `fineSteps` steps, the coarse ones one.
-void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps) {
-	if (!s || (clears <= 0 && fine + coarse <= 0)) return;
+// oreSteps > 0 lazily allocates and updates the 64^3 local ore-bounce volume; oreSteps < 0 releases it when toggled off.
+void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps, int oreSteps) {
+	if (!s) return;
+	if (oreSteps < 0) {
+		[s->ore[0] release];
+		[s->ore[1] release];
+		s->ore[0] = s->ore[1] = nil;
+		s->oreSlot = 0;
+		oreSteps = 0;
+	}
+	if (clears <= 0 && fine + coarse <= 0 && oreSteps <= 0) return;
 	@autoreleasepool {
+		if (oreSteps > 0 && (!s->ore[0] || !s->ore[1])) {
+			id<MTLTexture> a = mc_cl_ore_texture(s->device);
+			id<MTLTexture> b = a ? mc_cl_ore_texture(s->device) : nil;
+			if (a && b) {
+				[s->ore[0] release];
+				[s->ore[1] release];
+				s->ore[0] = a;
+				s->ore[1] = b;
+				s->oreSlot = 0;
+			} else {
+				[a release];
+				[b release];
+				oreSteps = 0;
+			}
+		}
+		if (clears <= 0 && fine + coarse <= 0 && oreSteps <= 0) return;
 		id<MTLBuffer> list = s->lists[slot % s->ring];
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; // (serial: each dispatch sees the last one's writes)
@@ -419,6 +474,17 @@ void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coars
 			[c dispatchThreadgroups:MTLSizeMake((NSUInteger) (fine + coarse) * 8, 1, 1) threadsPerThreadgroup:tg];
 			for (int i = 1; i < fineSteps && fine > 0; i++)
 				[c dispatchThreadgroups:MTLSizeMake((NSUInteger) fine * 8, 1, 1) threadsPerThreadgroup:tg];
+		}
+		if (oreSteps > 0 && s->ore[0] && s->ore[1]) {
+			[c setComputePipelineState:s->orePso];
+			for (uint32_t step = 0; step < (uint32_t) oreSteps; step++) {
+				int next = s->oreSlot ^ 1;
+				[c setBytes:&step length:sizeof(step) atIndex:1];
+				[c setTexture:s->ore[s->oreSlot] atIndex:0];
+				[c setTexture:s->ore[next] atIndex:1];
+				[c dispatchThreads:MTLSizeMake(CL_ORE_SIZE, CL_ORE_SIZE, CL_ORE_SIZE) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+				s->oreSlot = next;
+			}
 		}
 		[c endEncoding];
 	}

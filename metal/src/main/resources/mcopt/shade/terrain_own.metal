@@ -246,32 +246,42 @@ static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float
 	return pulse * mix(spot, 1.0, smoothstep(0.24, 0.75, grainFootprint));
 }
 
-static __attribute__((noinline)) float soGemSparkle(float2 uv, float2 du, float2 dv, float2 atlasSize,
-	float3 p, float distanceSq, float rangeSq, float3 n, constant ShadeFrame &sf, constant ShadeLook &sl, texture2d<float> masks) {
+static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 cell, uint cellSize, uint4 entry,
+	float2 du, float2 dv, float2 atlasSize, float3 p, float distanceSq, bool lit, float3 n,
+	constant ShadeFrame &sf, constant ShadeLook &sl, texture2d<float> masks) {
 	float footprint = max(length(du * atlasSize), length(dv * atlasSize));
-	if (footprint >= 16.0) return 0.0;
-	uint cellSize = uint(atlasSize.x) / max(masks.get_width(), 1u);
-	if (cellSize == 0u) return 0.0;
-	float2 atlasPixel = clamp(uv * atlasSize, 0.0, atlasSize - 1e-3);
-	uint2 cell = uint2(atlasPixel) / cellSize;
-	uint4 entry = uint4(round(masks.read(cell) * 255.0));
-	if (entry.x == 0u) return 0.0;
-	float grainScale = 16.0 / float(entry.w);
-	float grainFootprint = footprint * grainScale;
-	float footprintFade = 1.0 - smoothstep(0.8, 2.0, grainFootprint);
-	if (footprintFade <= 0.0) return 0.0;
+	if (footprint >= 16.0) return float2(0.0);
 
 	float2 maskPixel = atlasPixel - float2(cell * cellSize) + float2(entry.yz);
-	float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w);
-	if (pulse <= 0.0) return 0.0;
-
 	float2 origin = float2(0.0, float(uint(atlasSize.y) / cellSize + (entry.x - 1u) * 16u));
 	float2 maskUV = (origin + clamp(maskPixel, 0.5, float(entry.w) - 0.5)) / float2(masks.get_width(), masks.get_height());
 	constexpr sampler maskSampler(filter::linear, address::clamp_to_edge);
-	float mask = masks.sample(maskSampler, maskUV, level(0.0)).r;
-	if (mask < 0.12) return 0.0;
-	float weight = mask * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
-	return 3.0 * pulse * weight;
+	float2 mg = masks.sample(maskSampler, maskUV, level(0.0)).rg;
+
+	float sparkle = 0.0;
+	if (sl.gradeOutInv[0].w > 0.0 && lit && mg.r >= 0.12) {
+		float range = sl.gradeOutInv[2].w;
+		float rangeSq = range * range;
+		if (distanceSq < rangeSq) {
+			float grainScale = 16.0 / float(entry.w);
+			float grainFootprint = footprint * grainScale;
+			float footprintFade = 1.0 - smoothstep(0.8, 2.0, grainFootprint);
+			if (footprintFade > 0.0) {
+				float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w);
+				if (pulse > 0.0) {
+					float weight = mg.r * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
+					sparkle = 3.0 * pulse * weight;
+				}
+			}
+		}
+	}
+
+	float oreGlow = 0.0;
+	if (sl.gradeOutInv[1].w > 0.0 && mg.g > 0.02) {
+		float glowFade = (1.0 - smoothstep(6.0, 15.0, footprint)) * (1.0 - smoothstep(56.0 * 56.0, 72.0 * 72.0, distanceSq));
+		oreGlow = mg.g * sl.gradeOutInv[1].w * glowFade;
+	}
+	return float2(sparkle, oreGlow);
 }
 #endif
 
@@ -284,7 +294,7 @@ static __attribute__((noinline)) float soGemSparkle(float2 uv, float2 du, float2
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
-	float4 texel, half3 albedo, half3 tint, float sparkle, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float4 texel, half3 albedo, half3 tint, float2 oreFx, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half4 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -555,7 +565,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 #if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
-		if (sparkle > 0.0) {
+		if (oreFx.x > 0.0) {
 			float3 incident = float3(0.0);
 			if (blockLight > 0.0h)
 				incident += sf.ambientBlock.xyz * float(shadeBlockCurve(blockLight, sl.fantasy.z));
@@ -566,7 +576,16 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 			float visibility = smoothstep(0.008, 0.035, max3(incident.r, incident.g, incident.b));
 			float3 hue = sqrt(float3(albedo) / max(0.02, float(max3(albedo.r, albedo.g, albedo.b))));
-			radiance += min(incident, float3(0.55)) * mix(float3(1.0), hue, 0.25) * (sparkle * visibility);
+			radiance += min(incident, float3(0.55)) * mix(float3(1.0), hue, 0.25) * (oreFx.x * visibility);
+		}
+		if (oreFx.y > 0.0) {
+			// Per-grain mineral emission: boost vein chroma while preserving resource-pack colours (e.g. copper orange + teal).
+			float3 a = float3(albedo);
+			float peak = max(max3(a.r, a.g, a.b), 0.02);
+			float3 vivid = pow(saturate(a / peak), 1.35) * peak;
+			float3 mineralCol = mix(a, vivid, 0.65);
+			float daylight = mix(1.0, 0.35, smoothstep(0.22, 0.88, float(skyLight)));
+			radiance += mineralCol * (oreFx.y * 2.6 * daylight);
 		}
 #endif
 		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
@@ -788,7 +807,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 #else
 	const bool pbr = false;
 #endif
-	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), 0.0,
+	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), float2(0.0),
 		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -842,6 +861,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #ifdef MCOPT_HDR
 	, constant ShadeResources &sr [[buffer(19)]]
+#if defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
+	, constant ShadeColorLights &cl [[buffer(15)]], texture3d<float> oreVolume [[texture(39)]]
+#endif
 #endif
 #if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT)
 	, constant ShadeWaterHead &wph [[buffer(23)]]
@@ -1338,17 +1360,27 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	}
 #else
 	{
-	float sparkle = 0.0;
+	float2 oreFx = float2(0.0);
 #if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
-	if (!SO_CUTOUT && !thin && debug == 0 && sl.gradeOutInv[0].w > 0.0) {
-		float range = sl.gradeOutInv[2].w;
-		float distanceSq = dot(p, p), rangeSq = range * range;
-		bool lit = blockLight > 0.0h || (!dims && skyLight > 0.0h && shadow > 0.0h);
+	float oreDistSq = dot(p, p);
+	if (!SO_CUTOUT && !thin && debug == 0 && (sl.gradeOutInv[0].w > 0.0 || sl.gradeOutInv[1].w > 0.0)) {
+		float maxRangeSq = sl.gradeOutInv[1].w > 0.0 ? 72.0 * 72.0 : sl.gradeOutInv[2].w * sl.gradeOutInv[2].w;
+		if (oreDistSq < maxRangeSq) {
+			float2 atlasSize = float2(t.TextureSize);
+			uint cellSize = uint(atlasSize.x) / max(sr.oreMask.get_width(), 1u);
+			if (cellSize > 0u) {
+				float2 atlasPixel = clamp(uv * atlasSize, 0.0, atlasSize - 1e-3);
+				uint2 cell = uint2(atlasPixel) / cellSize;
+				uint4 entry = uint4(round(sr.oreMask.read(cell) * 255.0));
+				if (entry.x != 0u) {
+					bool lit = blockLight > 0.0h || (!dims && skyLight > 0.0h && shadow > 0.0h);
 #ifdef SHADE_DYNLIGHT
-		lit |= dl.info.x > 0u;
+					lit |= dl.info.x > 0u;
 #endif
-		if (lit && distanceSq < rangeSq)
-			sparkle = soGemSparkle(uv, pbrDu, pbrDv, float2(t.TextureSize), p, distanceSq, rangeSq, float3(n), sf, sl, sr.oreMask);
+					oreFx = soOreEffects(atlasPixel, cell, cellSize, entry, pbrDu, pbrDv, atlasSize, p, oreDistSq, lit, float3(n), sf, sl, sr.oreMask);
+				}
+			}
+		}
 	}
 #endif
 	radiance = shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo,
@@ -1358,7 +1390,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		false,
 #endif
 		texel, albedo, half3(vertexColor.rgb),
-		sparkle, skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
+		oreFx, skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else
@@ -1384,6 +1416,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		, traced
 #endif
 		);
+#if defined(MCOPT_HDR) && defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
+	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < 34.0 * 34.0) {
+		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone.
+		float3 orePos = p + float3(n) * 0.45 + sf.cameraFract.xyz;
+		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, int3(sf.cameraBlock.xyz), orePos, skyLight);
+	}
+#endif
 	}
 #endif
 #if defined(MCOPT_GI) && defined(SHADE_WATER) && defined(MCOPT_HDR)

@@ -74,7 +74,7 @@ struct ShadeLook {
 	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
 	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, first w glow lichen atlas v1
 	float4 gradeInInv[3]; // 912  inverse of gradeIn (xyz), first w is gem sparkle phase
-	float4 gradeOutInv[3];// 960  inverse of gradeOut (xyz), first and third w are gem strength and range
+	float4 gradeOutInv[3];// 960  inverse of gradeOut (xyz), w lanes: 0 gem strength, 1 ore glow strength, 2 gem range
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
 	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)
 	float4 user0;         // 1024 x soft shadows' sun radius (rad), y vignette strength (0.12), z leaves' / plants' light through them, w glowing blocks

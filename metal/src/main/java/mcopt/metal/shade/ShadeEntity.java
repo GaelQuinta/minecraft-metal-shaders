@@ -251,7 +251,7 @@ public final class ShadeEntity {
 		if (mcopt.metal.shade.light.DynLightMsl.ON) params.append("\n#ifdef SHADE_DYNLIGHT\n, constant ShadeDynLights& mcoptDL [[buffer(24)]], "
 			+ "texture3d<half> mcoptDLIrr [[texture(24)]], texture3d<half> mcoptDLDir [[texture(25)]]\n#endif\n");
 		if (!hand && mcopt.metal.shade.light.DynLightMsl.COLOR)
-			params.append(", constant ShadeColorLights& mcoptCL [[buffer(15)]], texture3d<float> mcoptCLFine [[texture(33)]]");
+			params.append(", constant ShadeColorLights& mcoptCL [[buffer(15)]], texture3d<float> mcoptCLFine [[texture(33)]], texture3d<float> mcoptCLOre [[texture(39)]]");
 		int kind = hand ? 3 : PIPELINES.get(pipelineName);
 		String overlay = in.contains(" overlayColor [[user(") ? "in.overlayColor" : "float4(0.0, 0.0, 0.0, 1.0)";
 		String modulator = hasDt ? dt.group(1) + ".ColorModulator" : "float4(1.0)";

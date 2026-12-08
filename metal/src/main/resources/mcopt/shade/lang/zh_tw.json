@@ -734,5 +734,7 @@
   "Gem sparkle speed": "寶石閃光速度",
   "Adjusts how often the gems sparkle.": "調整寶石閃光的頻率。",
   "Gem sparkle range": "寶石閃光距離",
-  "Maximum distance from the camera at which sparkles can appear.": "相機與寶石之間可見閃光的最大距離。"
+  "Maximum distance from the camera at which sparkles can appear.": "相機與寶石之間可見閃光的最大距離。",
+  "Glowing ores": "礦石發光",
+  "Ore veins glow in their mineral colours and softly light nearby cave surfaces. 0% turns the effect off. Requires HDR.": "礦石脈絡以其礦物顏色發光並柔和照亮附近洞穴表面。0% 關閉效果。需要 HDR。"
 }

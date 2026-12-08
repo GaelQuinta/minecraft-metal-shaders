@@ -734,5 +734,7 @@
   "Gem sparkle speed": "宝石闪光速度",
   "Adjusts how often the gems sparkle.": "调整宝石闪光的频率。",
   "Gem sparkle range": "宝石闪光距离",
-  "Maximum distance from the camera at which sparkles can appear.": "相机与宝石之间可见闪光的最大距离。"
+  "Maximum distance from the camera at which sparkles can appear.": "相机与宝石之间可见闪光的最大距离。",
+  "Glowing ores": "矿石发光",
+  "Ore veins glow in their mineral colours and softly light nearby cave surfaces. 0% turns the effect off. Requires HDR.": "矿石脉络以其矿物颜色发光并柔和照亮附近洞穴表面。0% 关闭效果。需要 HDR。"
 }

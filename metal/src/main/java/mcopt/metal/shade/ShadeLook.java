@@ -647,6 +647,7 @@ public final class ShadeLook {
 			b.putFloat(GRADE_OUT_INV + 12, 0f);
 			b.putFloat(GRADE_OUT_INV + 44, 0f);
 		}
+		b.putFloat(GRADE_OUT_INV + 28, ShadePbr.oreGlowStrength());
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
 		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);

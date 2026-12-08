@@ -25,7 +25,7 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class ShadePbr {
 	static final String ORE_SPARKLE_KEY = "mcopt.shade.oreShimmer", ORE_RANGE_KEY = "mcopt.shade.oreRange",
-		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed";
+		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", ORE_GLOW_KEY = "mcopt.shade.oreGlow";
 	static final int GEM_SPEED_DEFAULT = 65, GEM_SPEED_MIN = 25, GEM_SPEED_MAX = 150;
 	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 24, ORE_RANGE_DEFAULT = 18;
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
@@ -75,9 +75,16 @@ public final class ShadePbr {
 			pending = null;
 			attempted = false;
 		}
-		if (ShadeConfig.HDR && current != null && !oreAttempted && oreSetting() > 0f) {
-			oreAttempted = true;
-			uploadGemMask(current);
+		boolean wantOre = oreSetting() > 0f || oreGlowSetting() > 0f;
+		if (ShadeConfig.HDR && current != null) {
+			if (wantOre && !oreAttempted) {
+				oreAttempted = true;
+				uploadGemMask(current);
+			} else if (!wantOre && oreMaskReady) {
+				// Release the mask atlas as soon as both ore effects are turned back off.
+				ShadeRender.resource(ORE_MASK_SLOT, 0);
+				oreMaskReady = oreAttempted = false;
+			}
 		}
 		// Keep loaded atlases cached when toggled off; only the packed strengths change.
 		if (!enabled()) return;
@@ -138,6 +145,10 @@ public final class ShadePbr {
 		return oreMaskReady ? oreSetting() : 0f;
 	}
 
+	static float oreGlowStrength() {
+		return oreMaskReady ? oreGlowSetting() : 0f;
+	}
+
 	static float gemSparkleSpeed() {
 		return Live.f(GEM_SPEED_KEY, GEM_SPEED_DEFAULT / 100f, GEM_SPEED_MIN / 100f, GEM_SPEED_MAX / 100f);
 	}
@@ -150,7 +161,11 @@ public final class ShadePbr {
 		return Live.f(ORE_SPARKLE_KEY, 0f, 0f, 2f);
 	}
 
-	/** Per-grain masks from the active textures of Minecraft gem ore sprites. */
+	private static float oreGlowSetting() {
+		return Live.f(ORE_GLOW_KEY, 0f, 0f, 2f);
+	}
+
+	/** Per-grain masks from the active textures of Minecraft ore sprites (R = gem sparkles, G = glowing veins). */
 	private static void uploadGemMask(Atlas a) {
 		var manager = Minecraft.getInstance().getResourceManager();
 		List<GemMask> masks = new ArrayList<>();
@@ -158,12 +173,9 @@ public final class ShadePbr {
 			String path = s.name.getPath();
 			if (!s.name.getNamespace().equals("minecraft") || !path.startsWith("block/")) continue;
 			String ore = path.substring(6);
-			boolean gem = switch (ore) {
-				case "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
-					"lapis_ore", "deepslate_lapis_ore", "redstone_ore", "deepslate_redstone_ore", "nether_quartz_ore" -> true;
-				default -> false;
-			};
-			if (!gem) continue;
+			int kind = oreKind(ore);
+			if (kind == 0) continue;
+			boolean gem = kind == 1;
 			if (s.w != s.h || s.w < ORE_CELL || s.w > MAX_ORE_SIZE || Integer.bitCount(s.w) != 1) continue;
 			String texture = "textures/" + path;
 			var image = manager.getResource(s.name.withPath(texture + ".png"));
@@ -171,21 +183,23 @@ public final class ShadePbr {
 			try (var stream = image.get().open(); NativeImage img = NativeImage.read(stream)) {
 				if (img.getWidth() != s.w || img.getHeight() != s.h) continue;
 				int[] pixels = img.getPixelsABGR();
+				int[] host = borderHostColor(pixels, s.w, s.h);
 				boolean any = false;
 				for (int i = 0; i < pixels.length; i++) {
 					int rgb = pixels[i], r = rgb & 255, g = (rgb >>> 8) & 255, b = (rgb >>> 16) & 255;
-					int weight = oreWeight(ore, r, g, b);
-					pixels[i] = weight;
-					any |= weight > 0;
+					int sparkle = gem ? oreWeight(ore, r, g, b) : 0;
+					int glow = oreGlowWeight(ore, r, g, b, host[0], host[1], host[2]);
+					pixels[i] = (sparkle & 255) | ((glow & 255) << 8) | 0xff000000;
+					any |= sparkle > 0 || glow > 0;
 				}
 				if (!any) continue;
 				masks.add(new GemMask(s, pixels));
 			} catch (Exception e) {
-				System.out.println("[mcopt] shade: gem sparkles: skipping " + path + ": " + e);
+				System.out.println("[mcopt] shade: ore masks: skipping " + path + ": " + e);
 			}
 		}
 		if (masks.isEmpty()) {
-			System.out.println("[mcopt] shade: gem sparkles: no eligible ore textures");
+			System.out.println("[mcopt] shade: ore masks: no eligible ore textures");
 			return;
 		}
 		try {
@@ -197,7 +211,7 @@ public final class ShadePbr {
 				ShadeNative.textureRelease(mask);
 			}
 		} catch (RuntimeException e) {
-			System.out.println("[mcopt] shade: gem sparkles unavailable: " + e);
+			System.out.println("[mcopt] shade: ore masks unavailable: " + e);
 		}
 	}
 
@@ -248,6 +262,51 @@ public final class ShadePbr {
 		}
 	}
 
+	/** 1 = gem ore (sparkle + glow), 2 = metallic/nether ore (glow only), 0 = not an ore. */
+	private static int oreKind(String ore) {
+		return switch (ore) {
+			case "diamond_ore", "deepslate_diamond_ore", "emerald_ore", "deepslate_emerald_ore",
+				"lapis_ore", "deepslate_lapis_ore", "redstone_ore", "deepslate_redstone_ore", "nether_quartz_ore" -> 1;
+			case "gold_ore", "deepslate_gold_ore", "nether_gold_ore", "copper_ore", "deepslate_copper_ore",
+				"iron_ore", "deepslate_iron_ore", "ancient_debris_side", "ancient_debris_top" -> 2;
+			default -> 0;
+		};
+	}
+
+	/** Estimates the host stone/deepslate/netherrack RGB from the sprite's perimeter, trimming the highest-chroma half. */
+	private static int[] borderHostColor(int[] pixels, int w, int h) {
+		int count = 2 * (w + h) - 4;
+		int[] border = new int[count], chroma = new int[count];
+		int n = 0;
+		for (int x = 0; x < w; x++) {
+			border[n++] = pixels[x];
+			if (h > 1) border[n++] = pixels[(h - 1) * w + x];
+		}
+		for (int y = 1; y < h - 1; y++) {
+			border[n++] = pixels[y * w];
+			if (w > 1) border[n++] = pixels[y * w + (w - 1)];
+		}
+		for (int i = 0; i < n; i++) {
+			int p = border[i], r = p & 255, g = (p >>> 8) & 255, b = (p >>> 16) & 255;
+			chroma[i] = Math.max(r, Math.max(g, b)) - Math.min(r, Math.min(g, b));
+		}
+		int[] sorted = chroma.clone();
+		java.util.Arrays.sort(sorted, 0, n);
+		int cut = sorted[n / 2] + 4;
+		long sr = 0, sg = 0, sb = 0;
+		int kept = 0;
+		for (int i = 0; i < n; i++) {
+			if (chroma[i] > cut) continue;
+			int p = border[i];
+			sr += p & 255;
+			sg += (p >>> 8) & 255;
+			sb += (p >>> 16) & 255;
+			kept++;
+		}
+		if (kept == 0) return new int[] {120, 120, 120};
+		return new int[] {(int) (sr / kept), (int) (sg / kept), (int) (sb / kept)};
+	}
+
 	private static int oreWeight(String ore, int r, int g, int b) {
 		int high = Math.max(r, Math.max(g, b)), low = Math.min(r, Math.min(g, b));
 		if (ore.equals("redstone_ore") || ore.equals("deepslate_redstone_ore"))
@@ -255,6 +314,51 @@ public final class ShadePbr {
 		if (ore.equals("nether_quartz_ore")) return 5 * g >= 3 * r ? 100 + (3 * high / 5) : 0;
 		// The host is neutral. Coloured grains get stronger sparkles on the brighter texels within each vein.
 		return high - low > 20 ? 100 + (3 * high / 5) : 0;
+	}
+
+	/** Per-texel glowing vein weight (0 = host rock, 1..255 = mineral crystal/vein), adapting to resource packs. */
+	private static int oreGlowWeight(String ore, int r, int g, int b, int hr, int hg, int hb) {
+		int high = Math.max(r, Math.max(g, b)), low = Math.min(r, Math.min(g, b));
+		int chroma = high - low;
+		int diff = Math.max(Math.abs(r - hr), Math.max(Math.abs(g - hg), Math.abs(b - hb)));
+		int luma = (r * 77 + g * 150 + b * 29) >> 8;
+		int hostLuma = (hr * 77 + hg * 150 + hb * 29) >> 8;
+		float w;
+		switch (ore) {
+			case "redstone_ore", "deepslate_redstone_ore" -> {
+				int red = r - Math.max(g, b);
+				if (red <= 24) return 0;
+				w = Math.min(1f, (red - 20f) / 95f) * (0.55f + 0.45f * r / 255f);
+			}
+			case "nether_quartz_ore" -> {
+				if (5 * g < 3 * r || luma - hostLuma < 18) return 0;
+				w = Math.min(1f, (luma - hostLuma - 14f) / 95f) * 0.62f;
+			}
+			case "nether_gold_ore" -> {
+				int warm = Math.min(r - b, g - b);
+				if (warm <= 24 || luma - hostLuma < 18) return 0;
+				w = Math.min(1f, (warm - 20f) / 100f) * (0.55f + 0.45f * high / 255f) * 0.92f;
+			}
+			case "iron_ore", "deepslate_iron_ore" -> {
+				// Iron veins are warmer and brighter than grey stone/deepslate; keep their glow subtle and metallic.
+				if (r - b < 10 || diff < 18 || luma < hostLuma + 8) return 0;
+				w = Math.min(1f, (diff - 14f) / 80f) * (0.5f + 0.5f * high / 255f) * 0.52f;
+			}
+			case "ancient_debris_side", "ancient_debris_top" -> {
+				if (luma - hostLuma < 14) return 0;
+				w = Math.min(1f, (luma - hostLuma - 12f) / 65f) * 0.45f;
+			}
+			case "copper_ore", "deepslate_copper_ore" -> {
+				if (chroma <= 22 && diff <= 36) return 0;
+				w = Math.min(1f, (Math.max(chroma, diff) - 20f) / 95f) * (0.55f + 0.45f * high / 255f) * 0.88f;
+			}
+			default -> {
+				// Diamond, emerald, lapis, gold: vivid mineral crystals against neutral stone/deepslate.
+				if (chroma <= 22 || diff <= 22) return 0;
+				w = Math.min(1f, (chroma - 18f) / 90f) * (0.55f + 0.45f * high / 255f);
+			}
+		}
+		return Math.clamp(Math.round(w * 255f), 0, 255);
 	}
 
 	private static List<Material> load(Atlas a, String suffix) {

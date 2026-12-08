@@ -31,17 +31,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Byte layout = ColorLights.header (80 bytes).
+// Byte layout = ColorLights.header (96 bytes).
 struct ShadeColorLights {
 	int4 fineMin;    // xyz the fine window's first section (world section coordinates), w active channel bits
 	int4 fineDim;    // xyz sections per axis, w bit 0 RGB, bit 1 weak emission
 	int4 coarseMin;  // xyz the coarse window's first coarse section (64-block units), w the coarse slots' first cell (fine slots x 4096)
 	int4 coarseDim;  // xyz coarse sections per axis, w bit 0 RGB
 	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w Cave look active
+	float4 ore;      // xyz local 64^3 ore-bounce volume origin in blocks, w active bounce strength (0 = off or no ores in box)
 };
 
 #define SHADE_CL_WEAK_ID 144u
 #define SHADE_CL_BERRY_ID 208u
+#define SHADE_CL_ORE_ID 224u
+#define SHADE_CL_ORE_LIT_REDSTONE 233u
+#define SHADE_CL_ORE_SIZE 64
 #define SHADE_CL_SKIP_RGB (1u << 30)
 #define SHADE_CL_SKIP_GLOW (1u << 29)
 #define SHADE_CL_NO_GLOW_SEED (1u << 28)
@@ -107,6 +111,48 @@ static inline float shadeClWeakCoverage(float2 levels, float blockLevel) {
 }
 
 #ifdef SHADE_CL_KERNELS
+static inline uint shadeClOrdinaryId(uint id) {
+	if (id < SHADE_CL_ORE_ID) return id;
+	return id == SHADE_CL_ORE_LIT_REDSTONE ? 57u : 15u;
+}
+
+// Linear RGB bounce colors for glowing ores (coal omitted; iron, quartz and ancient debris kept subtle).
+constant float3 SHADE_CL_ORE_COLOR[10] = {
+	float3(0.20, 0.84, 1.00), // 224 diamond
+	float3(0.14, 1.00, 0.30), // 225 emerald
+	float3(0.16, 0.38, 1.00), // 226 lapis
+	float3(0.95, 0.14, 0.08), // 227 redstone (unlit)
+	float3(1.00, 0.72, 0.14), // 228 gold / nether gold
+	float3(1.00, 0.44, 0.18), // 229 copper
+	float3(0.46, 0.38, 0.30), // 230 iron (subtle warm metallic)
+	float3(0.55, 0.50, 0.42), // 231 nether quartz
+	float3(0.42, 0.24, 0.14), // 232 ancient debris
+	float3(1.00, 0.16, 0.09)  // 233 redstone (lit)
+};
+
+// Local 64^3 pure-GPU flood fill for opt-in glowing ores; runs only when ores exist in the box and the origin/sections changed.
+kernel void shade_cl_ore(uint3 t [[thread_position_in_grid]], constant ShadeColorLights &H [[buffer(0)]],
+                         constant uint &step [[buffer(1)]], device const uchar *ids [[buffer(2)]],
+                         texture3d<float, access::read> previous [[texture(0)]], texture3d<float, access::write> next [[texture(1)]]) {
+	int3 world = int3(H.ore.xyz) + int3(t);
+	int slot = shadeClSlot(world >> 4, H.fineMin, H.fineDim);
+	uint id = slot >= 0 ? ids[uint(slot) * 4096u + shadeClCell(world)] : 15u;
+	float3 light = float3(0.0);
+	if (id >= SHADE_CL_ORE_ID && id <= SHADE_CL_ORE_LIT_REDSTONE) {
+		light = SHADE_CL_ORE_COLOR[id - SHADE_CL_ORE_ID];
+	} else if (step != 0u && id != 15u) {
+		const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
+		for (int i = 0; i < 6; i++) {
+			int3 n = int3(t) + dirs[i];
+			if (all(n >= 0) && all(n < SHADE_CL_ORE_SIZE))
+				light = max(light, previous.read(uint3(n)).rgb);
+		}
+		float damp = id >= 1u && id <= 14u ? float(id) : 1.0;
+		light *= 0.56 / damp;
+	}
+	next.write(float4(light, 0.0), t);
+}
+
 // One step of the spread for the cells of the listed slots (threadgroups of 8^3: eight a slot). list: per entry the slot, bit 31
 // set for a coarse one. A cell reads its six neighbours as they are now (other threads may have written theirs this step: either
 // value is a valid one, and the spread only converges faster), across slots, nothing from outside the window or from an opaque cell.
@@ -123,7 +169,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 	int3 ws = mn.xyz + shadeClMod(sc - mn.xyz, dm.xyz); // the world section this slot holds
 	int3 l = int3(brick & 1u, (brick >> 1) & 1u, brick >> 2) * 8 + int3(tid);
 	int3 v = ws * 16 + l;
-	uint id = ids[base + uint(slot) * 4096u + shadeClCell(v)];
+	uint id = shadeClOrdinaryId(ids[base + uint(slot) * 4096u + shadeClCell(v)]);
 	bool rgb = (entry & SHADE_CL_SKIP_RGB) == 0u;
 	bool glow = (entry & SHADE_CL_SKIP_GLOW) == 0u;
 	uint3 m = uint3(0u);
@@ -145,7 +191,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 			nid = ids[base + uint(ns) * 4096u + shadeClCell(nv)];
 			t = uint3(shadeClMod(nv, size));
 		}
-		if (nid == 15u) continue;
+		if (shadeClOrdinaryId(nid) == 15u) continue;
 		float4 c = coarse ? coarseTex.read(t) : fineTex.read(t);
 		if (rgb) m = max(m, uint3(rint(c.rgb * 255.0)));
 		if (glow) source = max(source, shadeClSourceLevels(uint(rint(c.a * 255.0))));
@@ -197,6 +243,18 @@ kernel void shade_cl_clear(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 	else fineTex.write(value, t);
 }
 #else
+
+static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> oreVol, int3 cameraBlock, float3 local, half sky) {
+	if (H.ore.w <= 0.0) return float3(0.0);
+	float size = float(SHADE_CL_ORE_SIZE);
+	float3 c = float3(cameraBlock - int3(H.ore.xyz)) + local;
+	float3 edge = min(c, size - c);
+	float border = min(edge.x, min(edge.y, edge.z));
+	if (border <= 0.0) return float3(0.0);
+	constexpr sampler oreSampler(filter::linear, address::clamp_to_edge, coord::normalized);
+	float daylight = mix(1.0, 0.28, smoothstep(0.20, 0.85, float(sky)));
+	return oreVol.sample(oreSampler, c / size).rgb * (0.24 * H.ore.w * daylight * smoothstep(0.0, 5.0, border));
+}
 
 // Decode the two source levels before interpolating, so ordinary evidence fades with its footprint.
 static float2 shadeClFineSources(texture3d<float> tex, float3 c, int3 sz) {

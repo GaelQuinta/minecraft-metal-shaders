@@ -38,8 +38,8 @@
 #endif
 
 #if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
-#define SHADE_ENT_CL_PARAMS , constant ShadeColorLights &cl, texture3d<float> clFine
-#define SHADE_ENT_CL_ARGS , mcoptCL, mcoptCLFine
+#define SHADE_ENT_CL_PARAMS , constant ShadeColorLights &cl, texture3d<float> clFine, texture3d<float> clOre
+#define SHADE_ENT_CL_ARGS , mcoptCL, mcoptCLFine, mcoptCLOre
 #else
 #define SHADE_ENT_CL_PARAMS
 #define SHADE_ENT_CL_ARGS
@@ -250,6 +250,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * shadeCaveDynamicColor(sky, f, L)
 		* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
 #endif
+#endif
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+	if (cl.ore.w > 0.0 && debug == 0)
+		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), p + f.cameraFract.xyz, sky);
 #endif
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
