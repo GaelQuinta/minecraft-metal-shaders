@@ -50,7 +50,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 ## Phase 2: soft block edges (`mcopt.shade.edges`, `.width`)
 
 - `shade_edges.metal` (prelude), called in `shade_own_fs` after the labPBR normal, opaque stages only, not on plants,
-  leaves or water: on a face of a full cube, within `width` (default 1/16 block) of an edge whose in-plane neighbour is
+  leaves or water: on a face of a full cube, within `width` (default 1/8 block since 2026-12-08, 1/16 before) of an edge whose in-plane neighbour is
   not a full cube, the shading normal turns toward that neighbour along a circular fillet (45 degrees at the edge, where
   the neighbouring face's band meets it). Inside edges are left to vanilla's AO. Fades where the band is under ~2 pixels
   wide and past 32-48 blocks. Silhouettes stay straight (shading only); slabs, stairs and other partial blocks get none.
@@ -224,7 +224,15 @@ Looks:
 - ab2/ab3: hard-coded metals, see `metals` above (left off).
 - ab1: porosity with this pack changes nothing visible (its blue is 0 nearly everywhere: "not given").
 - ab6: the soft edges at 1/16 block read as worn stone (a light catch on the top edges, the vertical edges softened);
-  1/8 reads clearly rounded. 1/16 kept as the default.
+  1/8 reads clearly rounded. 1/16 kept as the default then.
+- edges2 (2026-12-08, natural terrain off, ticks frozen, variants off / 1/16 / 3/32 / 1/8 / 1/16 again at four poses: the
+  stone-brick steps with a polished andesite pillar at 4500 and 10500, the sand terraces at 6000, the beach at 10000): 1/8
+  became the default, the user having chosen rounded edges over the natural terrain's slopes. At 1/16 the rounding shows
+  only up close: past ~20 blocks the band is under ~2 pixels and fades out (by design), so the sand terraces look nearly
+  as with the edges off. At 3/32 and 1/8 the pillar's edges read as rounded and its vertical edge catches the low sun;
+  the terraces' top edges soften. No artefacts seen. The stone bricks' own dark border hides most of their rounding.
+  Shots of the same variant differ (PSNR 21-30 dB: water, clouds, exposure), so only the edges themselves were compared.
+  Cost not timed (the whole effect was 0.2 ms at 1/16 in ab6; a wider band only sends more pixels down the same path).
 
 The ultra preset at native Retina with this 64x pack runs at ~24 ms (~41 fps) on the route, not the 60 fps the plan
 aimed at; without the labPBR maps 20.7 ms.

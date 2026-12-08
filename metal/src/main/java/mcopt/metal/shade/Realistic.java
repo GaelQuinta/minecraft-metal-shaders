@@ -64,9 +64,12 @@ public final class Realistic {
 		return Live.f("mcopt.shade.edges", style() ? 1f : 0f, 0f, 2f);
 	}
 
-	/** The soft edges' band width in blocks (mcopt.shade.edges.width, live; 1/16 = one texel of a 16x pack). */
+	/**
+	 * The soft edges' band width in blocks (mcopt.shade.edges.width, live; default 1/8). 1/16 read as worn stone and faded out
+	 * past ~20 blocks (the band under ~2 pixels); 1/8 reads as rounded edges (run edges2, docs/dev/REALISTIC.md).
+	 */
 	public static float edgeWidth() {
-		return Live.f("mcopt.shade.edges.width", 0.0625f, 0.01f, 0.25f);
+		return Live.f("mcopt.shade.edges.width", 0.125f, 0.01f, 0.25f);
 	}
 
 	/**
