@@ -323,7 +323,7 @@ public final class ShadeOptions {
 				}, p -> p < 0 ? ShadeLang.t("Del clima", "Weather") : p + "%"),
 			pct(U + "clearDays", "Días despejados", "Clear days",
 				"Cuántos días tienen el cielo despejado, con pocas nubes pequeñas. Su noche también, y las auroras salen más en ella.",
-				"How many days have a clear sky, with a few small clouds. Their night too, where auroras show more often.", 0, 100, 35),
+				"How many days have a clear sky, with a few small clouds. Their night too, where auroras show more often.", 0, 100, 15),
 			toggle("mcopt.shade.clouds.coherent", "Clima coherente", "Coherent weather",
 				"Las nubes se juntan antes de la lluvia (un jugador) y se abren poco a poco después; menos nubes en biomas secos y de noche, más por la tarde.",
 				"Clouds gather before rain (single player) and break up slowly after it; fewer clouds in dry biomes and at night, more in the afternoon.", true),

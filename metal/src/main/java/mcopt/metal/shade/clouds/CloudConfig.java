@@ -45,7 +45,7 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.density} (1), {@code .detail} (1): extinction and fine-detail multipliers.</li>
  * <li>(1.1, live) {@code mcopt.shade.user.cloudCoverage} (0: -0.5..0.5 on the day's coverage), {@code .cloudType} (-1 = the
  * day's), {@code .cloudBrightness} (1), {@code .cloudOpacity} (1), {@code .cirrusAmount} (1): the player's cloud settings.</li>
- * <li>(live) {@code mcopt.shade.user.clearDays} (0.35, 0..1): the share of days (and their nights) that are clear.</li>
+ * <li>(live) {@code mcopt.shade.user.clearDays} (0.15, 0..1): the share of days (and their nights) that are clear.</li>
  * <li>(live) {@code mcopt.shade.clouds.coherent} (true): the daily weather follows the game's (clouds gather before rain and
  * break up after it); {@code .stormRelief} (1, 0..1): the rain's deck with dark masses and lighter seams (0 = evenly lit).</li>
  * <li>{@code mcopt.shade.clouds.gpuTimer} (false) / {@code .log} (false): a log line every 2 s with the passes' GPU ms and
@@ -286,14 +286,12 @@ public final class CloudConfig {
 	}
 
 	/**
-	 * (clear skies) live: mcopt.shade.user.clearDays (0.35, 0..1), the share of days that are clear: none or a few small, flat
-	 * cumulus, no altocumulus, thinner cirrus (CloudWeather), and its night clear too, where the aurora's likelier
-	 * (dims.AuroraNights; 35%: enough clear nights that 70% of the auroras fall on them with 30% of them left starry). Which
-	 * days is hashed from the day number, so a day keeps its sky. 0 = only the daily weather's own spread (no day goes clear)
-	 * and the aurora's nights as before.
+	 * (clear skies) live: mcopt.shade.user.clearDays (0.15, 0..1), the share of days that are clear: a few small, flat
+	 * cumulus, no altocumulus, thinner cirrus (CloudWeather), and its night clear too, where the aurora's likelier. Which
+	 * days is hashed from the day number (day 0 stays cloudy for new worlds unless forced to 100%).
 	 */
 	public static float clearDays() {
-		return Live.f("mcopt.shade.user.clearDays", 0.35f, 0f, 1f);
+		return Live.f("mcopt.shade.user.clearDays", 0.15f, 0f, 1f);
 	}
 
 	/**

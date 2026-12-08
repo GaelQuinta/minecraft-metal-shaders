@@ -85,11 +85,12 @@ public final class CloudWeather {
 	 * (it turns over the next morning, CLEAR_FROM..CLEAR_TO), and the aurora is likelier on it (dims.AuroraNights).
 	 */
 	public static boolean clearDay(long day, long seed, float share) {
+		if (day == 0L && share < 1f) return false; // Keep day 0 (new worlds) showing full clouds unless forced to 100% clear.
 		return day(day, seed)[6] < share;
 	}
 
-	/** (clear skies) A clear day's coverage: spotless at the low end, a few small cumulus at the high one (clearCover). */
-	static final float CLEAR_COVER_MIN = 0.02f, CLEAR_COVER_MAX = 0.12f;
+	/** (clear skies) A clear day's coverage: a light scatter of small fair-weather cumulus (clearCover). */
+	static final float CLEAR_COVER_MIN = 0.10f, CLEAR_COVER_MAX = 0.22f;
 	/**
 	 * (clear skies) The clear sky's turnover around a sunrise (06:00), in days: from 05:00 (the aurora fades from about 05:10 to
 	 * 05:45, still in the night's sky: the clouds are only about a tenth of the way by then) to 09:00, so the new day's clouds
@@ -100,11 +101,11 @@ public final class CloudWeather {
 	static final float MIDNIGHT = smoothstep(0.55f, 1.0f, 0.75f);
 
 	/**
-	 * (clear skies) A clear day's cap on the daily weather's coverage, by its roll: from spotless (CLEAR_COVER_MIN) to a few small
-	 * cumulus (CLEAR_COVER_MAX), so clear days differ too. The roll is uniform over the clear days and the days just inside the
-	 * share are the cloudiest, so raising the share brings new clear days in at that end. NaN on a day that isn't clear.
+	 * (clear skies) A clear day's cap on the daily weather's coverage, by its roll: from CLEAR_COVER_MIN to CLEAR_COVER_MAX,
+	 * so clear days differ too without looking completely empty. NaN on a day that isn't clear.
 	 */
 	static float clearCover(long day, long seed, float share) {
+		if (day == 0L && share < 1f) return Float.NaN;
 		float r = day(day, seed)[6];
 		return r < share ? CLEAR_COVER_MIN + (CLEAR_COVER_MAX - CLEAR_COVER_MIN) * (r / share) : Float.NaN;
 	}
