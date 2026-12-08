@@ -53,7 +53,8 @@ struct ShadeFrame {
 	                            //      scale (mip bias log2 of it; 1 at native; M2: moves to ShadeLook.renderScale)
 	float4 cameraFract;         // 464  xyz camera position - cameraBlock, w camera height above sea level (y - 63) in blocks
 	float4 sunDirWorld;         // 480  xyz unit vector toward the sun, w = its y (sine of the sun's elevation)
-	float4 sunDirView;          // 496  xyz the same in view space, w 0
+	float4 sunDirView;          // 496  xyz the same in view space, w (moon on wet ground, mcopt.shade.wetMoon) where the moon's
+	                            //      highlight on wet ground stops, in times its light; 0 = as before (weather_surface.metal)
 	float4 moonDirWorld;        // 512  xyz unit vector toward the moon, w moon phase brightness (0 new .. 1 full)
 	float4 lightDirWorld;       // 528  xyz the light that shines and casts shadows: the sun by day, the moon by night; w 1 sun, 0 moon
 	float4 sunColor;            // 544  rgb light from lightDirWorld (sun or moon) reaching the ground: linear, pre-exposure, divided by

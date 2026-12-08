@@ -206,7 +206,9 @@ public final class ShadeFrame {
 		put4(b, CAMERA_FRACT, (float) (this.cameraX - bx), (float) (this.cameraY - by), (float) (this.cameraZ - bz), (float) (this.cameraY - 63));
 		put4(b, SUN_DIR_WORLD, this.sunDir.x, this.sunDir.y, this.sunDir.z, this.sunDir.y);
 		Vector3f sv = this.view.transformDirection(this.scratchSunView.set(this.sunDir));
-		put4(b, SUN_DIR_VIEW, sv.x, sv.y, sv.z, 0);
+		// (moon on wet ground) w: live, mcopt.shade.wetMoon: the moon's highlight on wet ground stops at this many times its
+		// light and puddles mirror its disc (weather_surface.metal shadeWetShade); 0 = the highlight of before (the day's 60)
+		put4(b, SUN_DIR_VIEW, sv.x, sv.y, sv.z, Live.f("mcopt.shade.wetMoon", 3f, 0f, 60f));
 		put4(b, MOON_DIR_WORLD, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase);
 		float[] l = this.sky.lightDir;
 		put4(b, LIGHT_DIR_WORLD, l[0], l[1], l[2], this.sky.sunLight ? 1 : 0);
