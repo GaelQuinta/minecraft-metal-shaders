@@ -52,13 +52,18 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class ColorLights {
 	public static final boolean ON = DynLightMsl.COLOR;
+	public static final String ORE_LIGHT_KEY = "mcopt.shade.oreColorGlow";
+	public static final int ORE_LIGHT_MAX = 100;
 	/** Fine window (sections), coarse window (64-block coarse sections). */
 	static final int FX = 16, FY = 8, FZ = 16, CX = 12, CY = 4, CZ = 12;
 	static final int FINE = FX * FY * FZ, COARSE = CX * CY * CZ, CELLS = 4096;
 	static final long TOTAL = (long) (FINE + COARSE) * CELLS;
-	private static final int HEADER = 80, LIST_CAP = 3 * (FINE + COARSE) + 64, RING = 6;
+	private static final int HEADER = 112, LIST_CAP = 3 * (FINE + COARSE) + 64, RING = 6;
 	/** Frames a slot keeps spreading after it was last near a coloured light (its light fades out in about 32 steps), then emptied. */
 	private static final int LINGER = 48;
+	// Shader-only ore sources. The ordinary flood sees the underlying opaque block or lit redstone.
+	private static final int ORE_ID = 224, REDSTONE_LIT_ID = 233, ORE_UNAVAILABLE = 234;
+	private static final int ORE_SECTIONS = 4, ORE_STEPS = 5;
 	/** Frames between the log lines (mcopt.shade.coloredLights.logEvery; 600 while measuring, ~1 min at 120 fps by default). */
 	static final int LOG_EVERY = Math.max(Integer.getInteger("mcopt.shade.coloredLights.logEvery", 7200), 60);
 	private static final long NONE = Long.MIN_VALUE;
@@ -92,6 +97,8 @@ public final class ColorLights {
 	/** (2.0.1 opt) Remaining coarse spread steps until each coarse slot is guaranteed converged (0 = converged, skip GPU flood). */
 	private static final int[] coarseDirty = new int[COARSE];
 	private static final int COARSE_CONVERGE = 16;
+	private static boolean oreOn;
+	private static int oreX, oreY, oreZ;
 
 	private static final int[] clears = new int[LIST_CAP];
 	private static int clearCount;
@@ -100,11 +107,13 @@ public final class ColorLights {
 
 	private static final int[] pal = new int[CELLS];
 	private static final byte[] fineBuf = new byte[CELLS], coarseBuf = new byte[64];
+	private static final ByteBuffer FINE_COMPARE = ByteBuffer.wrap(fineBuf);
 	private static final short[] palMap = new short[CELLS];
 	private static final int[] cellOpaque = new int[64], cellLight = new int[64];
 	private static final boolean[] prevFineNear = new boolean[FINE], prevCoarseNear = new boolean[COARSE];
 	private static final Map<BlockState, Byte> IDS = new IdentityHashMap<>();
-	private static Map<Block, Integer> classes;
+	private record Source(int color, int ore) {}
+	private static Map<Block, Source> classes;
 
 	private ColorLights() {
 	}
@@ -177,11 +186,12 @@ public final class ColorLights {
 
 	// ---- block ids -------------------------------------------------------------------------------------------------------
 
-	private static int classOf(Block b) {
+	private static Source sourceOf(Block b) {
 		if (classes == null) {
-			Map<Block, Integer> m = new IdentityHashMap<>();
+			Map<Block, Source> m = new IdentityHashMap<>();
 			for (Block blk : BuiltInRegistries.BLOCK) {
-				String p = BuiltInRegistries.BLOCK.getKey(blk).getPath();
+				var name = BuiltInRegistries.BLOCK.getKey(blk);
+				String p = name.getPath();
 				int c = p.startsWith("soul_") ? 1
 					: p.equals("redstone_torch") || p.equals("redstone_wall_torch") || p.equals("redstone_ore") || p.equals("deepslate_redstone_ore") ? 2
 					: p.equals("copper_torch") || p.equals("copper_wall_torch") || p.endsWith("copper_lantern") ? 3
@@ -190,20 +200,35 @@ public final class ColorLights {
 					: p.equals("pearlescent_froglight") ? 6
 					: p.equals("sea_lantern") || p.equals("conduit") ? 7
 					: 0;
-				if (c != 0) m.put(blk, c);
+				int ore = !name.getNamespace().equals("minecraft") ? -1 : switch (p) {
+					case "diamond_ore", "deepslate_diamond_ore" -> 0;
+					case "emerald_ore", "deepslate_emerald_ore" -> 1;
+					case "lapis_ore", "deepslate_lapis_ore" -> 2;
+					case "nether_quartz_ore" -> 3;
+					case "coal_ore", "deepslate_coal_ore" -> 4;
+					case "iron_ore", "deepslate_iron_ore" -> 5;
+					case "copper_ore", "deepslate_copper_ore" -> 6;
+					case "gold_ore", "deepslate_gold_ore", "nether_gold_ore" -> 7;
+					case "redstone_ore", "deepslate_redstone_ore" -> 8;
+					default -> -1;
+				};
+				m.put(blk, new Source(c, ore));
 			}
 			classes = m;
 		}
-		return classes.getOrDefault(b, 0);
+		return classes.get(b);
 	}
 
-	private static int idOf(BlockState s) {
+	static int idOf(BlockState s) {
 		Byte c = IDS.get(s);
 		if (c != null) return c & 255;
 		int id;
 		int e = s.getLightEmission();
-		if (e > 0) {
-			id = 16 + classOf(s.getBlock()) * 16 + Math.min(e, 15);
+		Source source = sourceOf(s.getBlock());
+		if (source.ore() >= 0) {
+			id = e > 0 ? REDSTONE_LIT_ID : ORE_ID + source.ore();
+		} else if (e > 0) {
+			id = 16 + source.color() * 16 + Math.min(e, 15);
 		} else {
 			int d = s.getLightDampening();
 			id = d >= 15 ? 15 : Math.max(0, d);
@@ -213,6 +238,17 @@ public final class ColorLights {
 	}
 
 	private static final int LOADED = 1, COLORED = 2;
+
+	private static int ordinaryId(int id) {
+		if (id < ORE_ID) return id;
+		if (id == ORE_UNAVAILABLE) return 0;
+		return id == REDSTONE_LIT_ID ? 16 + 2 * 16 + 9 : 15;
+	}
+
+	private static boolean oreSection(int x, int y, int z) {
+		return x >= oreX && x < oreX + ORE_SECTIONS && y >= oreY && y < oreY + ORE_SECTIONS
+			&& z >= oreZ && z < oreZ + ORE_SECTIONS;
+	}
 
 	/**
 	 * Reads world section (sx, sy, sz) into fineBuf (when fine) and coarseBuf (its 4^3 coarse cells, order y, z, x). Returns
@@ -239,16 +275,18 @@ public final class ColorLights {
 			for (int k = 0; k < n; k++) {
 				int id = idOf(p.valueFor(k));
 				palMap[k] = (short) id;
-				if (id == 15) anyOpaque = true;
+				int ordinary = ordinaryId(id);
+				if (ordinary == 15) anyOpaque = true;
 				else {
 					anyNonOpaque = true;
-					if (id >= 16) anyLight = true;
+					if (ordinary >= 16) anyLight = true;
 				}
 			}
 			if (n == 1) {
 				int id = palMap[0];
 				if (fine) Arrays.fill(fineBuf, (byte) id);
-				Arrays.fill(coarseBuf, (byte) (id >= 16 ? id : id == 15 ? 15 : 0));
+				id = ordinaryId(id);
+				Arrays.fill(coarseBuf, (byte) (id >= 15 ? id : 0));
 				return LOADED | (id >= 32 ? COLORED : 0);
 			}
 			if (!fine) {
@@ -269,6 +307,7 @@ public final class ColorLights {
 			int k = pal[i];
 			int id = local && k < n ? palMap[k] : idOf(p.valueFor(k));
 			if (fine) fineBuf[i] = (byte) id;
+			id = ordinaryId(id);
 			int x = i & 15, z = (i >> 4) & 15, y = i >> 8, c = ((y >> 2) * 4 + (z >> 2)) * 4 + (x >> 2);
 			if (id == 15) {
 				cellOpaque[c]++;
@@ -350,7 +389,7 @@ public final class ColorLights {
 				fineKey[s] = k;
 				fineState[s] = 0;
 				fineColored[s] = false;
-				MemoryUtil.memSet(idsAddress + (long) s * CELLS, 0, CELLS);
+				MemoryUtil.memSet(idsAddress + (long) s * CELLS, ORE_UNAVAILABLE, CELLS);
 				if (fineLinger[s] != 0) clear(s, false);
 				fineLinger[s] = 0;
 				markFine(s, LINGER);
@@ -413,6 +452,7 @@ public final class ColorLights {
 	// ---- changes -----------------------------------------------------------------------------------------------------------
 
 	static void sectionChanged(int sx, int sy, int sz) {
+		OreLightPages.sectionChanged(sx, sy, sz);
 		if (state == 0) return;
 		int s = fineSlot(sx, sy, sz);
 		if (s >= 0 && fineKey[s] == key(sx, sy, sz)) {
@@ -434,13 +474,18 @@ public final class ColorLights {
 	/** This frame's reads, slot lists and header, and its spread on enc's frame command buffer (DynLights.frame, before the world). */
 	static void frame(long enc, ClientLevel level, double camX, double camY, double camZ) {
 		if (state == 0) return;
-		boolean on = level != null && Live.b("mcopt.shade.coloredLights", true);
+		boolean colored = Live.b("mcopt.shade.coloredLights", true);
+		float oreStrength = Live.f(ORE_LIGHT_KEY, 0f, 0f, ORE_LIGHT_MAX / 100f);
 		ByteBuffer h = headerBuf;
-		if (!on) {
+		if (level == null || !colored && oreStrength <= 0f) {
+			oreOn = false;
 			h.putInt(12, 0);
+			h.putFloat(76, 0f).putFloat(92, 0f).putFloat(96, 0f);
 			DynLightNative.clHeader(state, header);
 			return;
 		}
+		boolean oreDirty = !oreOn || level != lastLevel;
+		oreOn = oreStrength > 0f;
 		if (level != lastLevel) {
 			// another level: every slot unread (the window's next placement finds them all changed); cells emptied
 			lastLevel = level;
@@ -456,6 +501,11 @@ public final class ColorLights {
 		}
 		frame++;
 		int bx = (int) Math.floor(camX), by = (int) Math.floor(camY), bz = (int) Math.floor(camZ);
+		int nx = ((bx + 8) >> 4) - 2, ny = ((by + 8) >> 4) - 2, nz = ((bz + 8) >> 4) - 2;
+		oreDirty |= nx != oreX || ny != oreY || nz != oreZ;
+		oreX = nx;
+		oreY = ny;
+		oreZ = nz;
 		place((bx >> 4) - FX / 2, (by >> 4) - FY / 2, (bz >> 4) - FZ / 2, Math.floorDiv(bx, 64) - CX / 2, Math.floorDiv(by, 64) - CY / 2, Math.floorDiv(bz, 64) - CZ / 2);
 
 		// reads: the fine window nearest first, then the coarse window's sections past it (within the render distance)
@@ -473,12 +523,19 @@ public final class ColorLights {
 				}
 				int f = read(level, sx, sy, sz, true);
 				boolean was = fineColored[s];
+				boolean oreNearby = oreOn && oreSection(sx, sy, sz);
+				int offset = s * CELLS;
 				if ((f & LOADED) != 0) {
-					idsBuf.put(s * CELLS, fineBuf);
+					if (oreNearby && !oreDirty) oreDirty = idsBuf.slice(offset, CELLS).mismatch(FINE_COMPARE) != -1;
+					idsBuf.put(offset, fineBuf);
 					fineState[s] = 1;
 					fineColored[s] = (f & COLORED) != 0;
 					markFine(s, LINGER);
 				} else {
+					if ((idsBuf.get(offset) & 255) != ORE_UNAVAILABLE) {
+						MemoryUtil.memSet(idsAddress + offset, ORE_UNAVAILABLE, CELLS);
+						oreDirty |= oreNearby;
+					}
 					fineState[s] = 2;
 					fineColored[s] = false;
 				}
@@ -533,7 +590,9 @@ public final class ColorLights {
 			near();
 			statNear++;
 		}
-		emit(enc, h, t0);
+		h.putFloat(80, oreX * 16f).putFloat(84, oreY * 16f).putFloat(88, oreZ * 16f).putFloat(92, oreStrength);
+		h.putFloat(96, oreOn && OreLightPages.frame(enc, state, level) ? 1f : 0f);
+		emit(enc, h, t0, colored, oreOn && oreDirty ? ORE_STEPS : 0);
 	}
 
 	private static void near() {
@@ -577,7 +636,7 @@ public final class ColorLights {
 		for (int s = 0; s < COARSE; s++) if (coarseNear[s] != prevCoarseNear[s]) markCoarse(s, COARSE_CONVERGE);
 	}
 
-	private static void emit(long enc, ByteBuffer h, long t0) {
+	private static void emit(long enc, ByteBuffer h, long t0, boolean colored, int oreSteps) {
 		slot = (slot + 1) % RING;
 		long list = DynLightNative.clList(state, slot);
 		int n = 0;
@@ -627,10 +686,10 @@ public final class ColorLights {
 		h.putInt(16, FX).putInt(20, FY).putInt(24, FZ).putInt(28, activeFine > 0 ? 1 : 0);
 		h.putInt(32, cx0).putInt(36, cy0).putInt(40, cz0).putInt(44, FINE * CELLS);
 		h.putInt(48, CX).putInt(52, CY).putInt(56, CZ).putInt(60, activeCoarse > 0 ? 1 : 0);
-		h.putFloat(64, Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f)).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
+		h.putFloat(64, colored ? Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f) : 0f).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
 			.putFloat(72, 16f).putFloat(76, 0f);
 		DynLightNative.clHeader(state, header);
-		DynLightNative.clFrame(enc, state, slot, nClear, spread ? nFine : 0, coarseStep ? nCoarse : 0, 1);
+		DynLightNative.clFrame(enc, state, slot, nClear, spread ? nFine : 0, coarseStep ? nCoarse : 0, 1, oreSteps);
 		cpuNanos = System.nanoTime() - t0;
 		lastFine = nFine;
 		lastCoarse = nCoarse;

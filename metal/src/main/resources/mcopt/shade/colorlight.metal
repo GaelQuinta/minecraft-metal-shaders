@@ -30,15 +30,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Byte layout = ColorLights.header (80 bytes).
+// Byte layout = ColorLights.header (112 bytes).
 struct ShadeColorLights {
 	int4 fineMin;    // xyz the fine window's first section (world section coordinates), w 1 = on
 	int4 fineDim;    // xyz sections per axis, w 0
 	int4 coarseMin;  // xyz the coarse window's first coarse section (64-block units), w the coarse slots' first cell (fine slots x 4096)
 	int4 coarseDim;  // xyz coarse sections per axis, w 0
 	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w 0
+	float4 ore;      // xyz nearby ore-light volume origin in blocks, w independent strength
+	float4 orePages; // x the visible-section pages are available
 };
 
+#define SHADE_CL_ORE_ID 224u
+#define SHADE_CL_REDSTONE_LIT_ID 233u
+#define SHADE_CL_UNAVAILABLE_ID 234u
+#define SHADE_CL_ORE_SIZE 64
 #define SHADE_CL_BIAS 16.0
 #define SHADE_CL_DARK_BELOW ((SHADE_CL_BIAS - 3.0) * 8.0) // a cell whose brightest channel is under level -3 holds no light
 
@@ -79,6 +85,50 @@ static inline uint shadeClCell(int3 v) { // within its section: the palette's or
 }
 
 #ifdef SHADE_CL_KERNELS
+
+static inline uint shadeClOrdinaryId(uint id) {
+	if (id < SHADE_CL_ORE_ID) return id;
+	if (id == SHADE_CL_UNAVAILABLE_ID) return 0u;
+	return id == SHADE_CL_REDSTONE_LIT_ID ? 57u : 15u;
+}
+
+// These are linear light colors, independent of the torch tint.
+constant float3 SHADE_CL_ORE_COLOR[9] = {
+	float3(0.23, 0.75, 1.0),   // diamond
+	float3(0.15, 1.0, 0.23),   // emerald
+	float3(0.17, 0.38, 1.0),   // lapis
+	float3(0.88, 0.81, 0.64),  // quartz
+	float3(0.24, 0.25, 0.27),  // coal
+	float3(0.84, 0.60, 0.40),  // iron
+	float3(1.0, 0.40, 0.17),   // copper
+	float3(1.0, 0.72, 0.15),   // gold
+	float3(1.0, 0.15, 0.10)    // redstone
+};
+
+kernel void shade_cl_ore(uint3 t [[thread_position_in_grid]], constant ShadeColorLights &H [[buffer(0)]],
+	constant uint &step [[buffer(1)]], device const uchar *ids [[buffer(2)]],
+	texture3d<float, access::read> previous [[texture(0)]], texture3d<float, access::write> next [[texture(1)]]) {
+	int3 world = int3(H.ore.xyz) + int3(t);
+	int3 dm = H.fineDim.xyz;
+	int3 section = (world >> 4) & (dm - 1);
+	uint slot = uint((section.y * dm.z + section.z) * dm.x + section.x);
+	uint id = ids[slot * 4096u + shadeClCell(world)];
+	float3 light = 0.0;
+	if (id >= SHADE_CL_ORE_ID && id <= SHADE_CL_REDSTONE_LIT_ID) {
+		light = SHADE_CL_ORE_COLOR[min(id - SHADE_CL_ORE_ID, 8u)];
+	} else if (step != 0u && id != 15u && id != SHADE_CL_UNAVAILABLE_ID) {
+		const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
+		for (int i = 0; i < 6; i++) {
+			int3 n = int3(t) + dirs[i];
+			if (all(n >= 0) && all(n < SHADE_CL_ORE_SIZE))
+				light = max(light, previous.read(uint3(n)).rgb);
+		}
+		// Each open voxel attenuates the light. Opaque cells never relay it.
+		float damp = id >= 1u && id <= 14u ? float(id) : 1.0;
+		light *= 0.56 / damp;
+	}
+	next.write(float4(light, 0.0), t);
+}
 // One step of the spread for the cells of the listed slots (threadgroups of 8^3: eight a slot). list: per entry the slot, bit 31
 // set for a coarse one. A cell reads its six neighbours as they are now (other threads may have written theirs this step: either
 // value is a valid one, and the spread only converges faster), across slots, nothing from outside the window or from an opaque cell.
@@ -95,7 +145,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 	int3 ws = mn.xyz + shadeClMod(sc - mn.xyz, dm.xyz); // the world section this slot holds
 	int3 l = int3(brick & 1u, (brick >> 1) & 1u, brick >> 2) * 8 + int3(tid);
 	int3 v = ws * 16 + l;
-	uint id = ids[base + uint(slot) * 4096u + shadeClCell(v)];
+	uint id = shadeClOrdinaryId(ids[base + uint(slot) * 4096u + shadeClCell(v)]);
 	uint3 m = uint3(0u);
 	const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
 	uint own = base + uint(slot) * 4096u;
@@ -114,7 +164,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 			nid = ids[base + uint(ns) * 4096u + shadeClCell(nv)];
 			t = uint3(shadeClMod(nv, size));
 		}
-		if (nid == 15u) continue;
+		if (shadeClOrdinaryId(nid) == 15u) continue;
 		float4 c = coarse ? coarseTex.read(t) : fineTex.read(t);
 		m = max(m, uint3(rint(c.rgb * 255.0)));
 	}
@@ -146,6 +196,40 @@ kernel void shade_cl_clear(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 	else fineTex.write(float4(0.0), t);
 }
 #else
+
+static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> volume,
+	texture2d<float> pages, device const ushort4 *pageMap, int3 cameraBlock, float3 receiver, float3 local,
+	float cameraDistanceSq, half sky) {
+	if (H.ore.w <= 0.0) return float3(0.0);
+	constexpr sampler oreSampler(filter::linear, address::clamp_to_edge, coord::normalized);
+	float daylight = mix(1.0, 0.32, smoothstep(0.18, 0.85, float(sky)));
+	float gain = 0.19 * H.ore.w * daylight;
+	if (H.orePages.x > 0.0) {
+		int3 section = (cameraBlock + int3(floor(receiver))) >> 4;
+		uint at = uint((section.x & 127) | ((section.z & 127) << 7) | ((section.y & 31) << 14));
+		ushort4 entry = pageMap[at];
+		if (entry.w > 0u && all(entry.xyz == ushort3(section))) {
+			uint tile = uint(entry.w) - 1u;
+			float2 origin = float2((tile & 63u) * 18u, (tile >> 6u) * 324u);
+			float3 grid = clamp(float3(cameraBlock - section * 16) + local + 0.5, 0.0, 17.0);
+			float z = floor(grid.z);
+			float2 size = float2(pages.get_width(), pages.get_height());
+			float2 uv0 = (origin + grid.xy + float2(0.5, 0.5 + 18.0 * z)) / size;
+			float2 uv1 = uv0 + float2(0.0, z < 17.0 ? 18.0 / size.y : 0.0);
+			return gain * mix(pages.sample(oreSampler, uv0).rgb, pages.sample(oreSampler, uv1).rgb, grid.z - z);
+		}
+	}
+
+	// The close volume is available while the sections around the camera are still baking.
+	float viewFade = 1.0 - smoothstep(15.0 * 15.0, 19.0 * 19.0, cameraDistanceSq);
+	if (viewFade <= 0.0) return float3(0.0);
+	float size = float(SHADE_CL_ORE_SIZE);
+	float3 c = float3(cameraBlock - int3(H.ore.xyz)) + local;
+	float3 edge = min(c, size - c);
+	float border = min(edge.x, min(edge.y, edge.z));
+	if (border <= 0.0) return float3(0.0);
+	return volume.sample(oreSampler, c / size).rgb * (gain * viewFade * smoothstep(0.0, 4.0, border));
+}
 
 // The cascade's light at a point, one hardware-filtered sample: xyz the light per channel (2^(level - 15): 1 at level 15), 0 where
 // none. qi + qf: the point in blocks (qi integer); the texel is the cell's world coordinates modulo the texture (toroidal: the

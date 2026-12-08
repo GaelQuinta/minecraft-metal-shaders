@@ -37,6 +37,14 @@
 #define SHADE_ENT_DL_ARGS
 #endif
 
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+#define SHADE_ENT_CL_PARAMS , constant ShadeColorLights &cl, texture3d<float> oreVolume, texture2d<float> orePages, device const ushort4 *orePageMap
+#define SHADE_ENT_CL_ARGS , mcoptCL, mcoptOreVolume, mcoptOrePages, mcoptOrePageMap
+#else
+#define SHADE_ENT_CL_PARAMS
+#define SHADE_ENT_CL_ARGS
+#endif
+
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
@@ -54,7 +62,7 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 // distance start/end (the Fog uniform).
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS) {
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS) {
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 #ifdef MCOPT_HAND
@@ -136,6 +144,13 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	// m3-lights' DynLightEntityRendererMixin already raised the local player's packed light (block light here) to the
 	// dynamic level at the player.
 	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * f.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+#endif
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+	if (cl.ore.w > 0.0 && debug == 0) {
+		float3 local = p + f.cameraFract.xyz;
+		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, orePages, orePageMap, int3(f.cameraBlock.xyz),
+			local, local, dot(p, p), sky);
+	}
 #endif
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog

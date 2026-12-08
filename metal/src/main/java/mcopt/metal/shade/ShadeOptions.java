@@ -132,6 +132,9 @@ public final class ShadeOptions {
 			h("Antorchas y cuevas", "Torches and caves"),
 			pct(U + "torch", "Luz de antorchas", "Torch light", "Qué tan fuerte iluminan antorchas, linternas, lava y fuego.",
 				"How strong torches, lanterns, lava and fire light things.", 0, 300, 100),
+			pct(mcopt.metal.shade.light.ColorLights.ORE_LIGHT_KEY, "Luz coloreada de minerales", "Colored ore light",
+				"Los minerales iluminan suavemente las superficies cercanas con su propio color. 0 % desactiva el efecto. Requiere HDR.",
+				"Ores cast their own color onto nearby surfaces. 0% turns the effect off. Requires HDR.", 0, mcopt.metal.shade.light.ColorLights.ORE_LIGHT_MAX, 0),
 			custom(U + "torchKelvin", "Tono antorchas", "Torch colour", "Natural: el naranja de siempre. Menos grados: más rojo. Más grados: más blanco.",
 				"Natural: the usual orange. Fewer kelvin: redder. More kelvin: whiter.", 0, 47, () -> 0, p -> p == 0 ? "0" : Integer.toString(1700 + p * 100),
 				v -> {

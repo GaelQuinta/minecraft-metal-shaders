@@ -514,5 +514,7 @@
   "The mist's air glows with a violet light of its own instead of reading grey. The higher it is the more the whole medium is washed with light. The blue motes don't need it: they are lights inside the fog. 0%: off (the Fantasy profile ships it that way). Only with the Fantasy style.": "薄霧自身散發淡紫微光，而非呈現灰色。調得越高，整片霧氣越通亮。藍色光塵不依賴此項。0%：關閉（奇幻設定預設關閉）。僅在奇幻風格下有效。",
   "Blue motes": "藍色光塵",
   "Small blue points of light inside the fog. Each mote lights the fog around it, the fog in front of it dims it, and the bloom picks the bright ones up. 0%: off. Only with the Fantasy style.": "漂浮在霧氣中的藍色微光粒子。每顆光塵都會照亮周圍霧氣，也會被前方的霧遮擋，明亮的還會觸發泛光。0%：關閉。僅在奇幻風格下有效。",
-  "Fantasy settings...": "奇幻設定..."
+  "Fantasy settings...": "奇幻設定...",
+  "Colored ore light": "礦石彩色照明",
+  "Ores cast their own color onto nearby surfaces. 0% turns the effect off. Requires HDR.": "礦石會以自身的顏色照亮附近表面。0% 關閉效果。需要 HDR。"
 }

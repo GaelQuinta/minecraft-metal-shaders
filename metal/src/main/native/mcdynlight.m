@@ -272,13 +272,23 @@ void mc_dl_irr(Enc *enc, DlState *s, int x0, int y0, int z0, int w, int h, int d
 // buffers with each frame's slot lists, and the header the CPU fills every frame (bound by value: vertex bytes 15, compute bytes
 // 0). With the module off or failed, 1-texel stand-ins and an "off" header are bound instead (the shaders still declare the slots).
 #define CL_RING_MAX 8
-#define CL_HEADER 80
+#define CL_HEADER 112
+#define CL_ORE_SIZE 64
+#define CL_PAGE_SIDE 18
+#define CL_PAGE_HEIGHT (CL_PAGE_SIDE * CL_PAGE_SIDE)
+#define CL_PAGES_PER_ROW 64
+#define CL_PAGE_ROW 256
+#define CL_PAGE_STRIDE (256 + CL_PAGE_HEIGHT * CL_PAGE_ROW)
+#define CL_PAGE_MAP_BYTES (128 * 128 * 32 * 8)
+#define CL_ORE_PAGES 2048
 typedef struct {
-	id<MTLComputePipelineState> floodPso, clearPso;
-	id<MTLTexture> fine, coarse;
+	id<MTLComputePipelineState> floodPso, clearPso, orePso;
+	id<MTLTexture> fine, coarse, ore[2], orePages;
+	id<MTLBuffer> orePageMap, emptyOrePageMap;
+	id<MTLDevice> device; // borrowed from the rendering context
 	id<MTLBuffer> ids;
 	id<MTLBuffer> lists[CL_RING_MAX];
-	int ring, listCap;
+	int ring, listCap, oreSlot;
 	uint8_t header[CL_HEADER];
 } ClState;
 static ClState *cl, *clFb;
@@ -289,6 +299,10 @@ static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r) {
 	[r setVertexTexture:s->fine atIndex:33];
 	[r setVertexTexture:s->coarse atIndex:34];
 	[r setVertexBytes:s->header length:CL_HEADER atIndex:15];
+	[r setFragmentTexture:s->ore[s->oreSlot] atIndex:35];
+	[r setFragmentTexture:s->orePages atIndex:36];
+	[r setFragmentBuffer:(s->orePageMap ? s->orePageMap : s->emptyOrePageMap) offset:0 atIndex:14];
+	[r setFragmentBytes:s->header length:CL_HEADER atIndex:15];
 }
 
 static id<MTLTexture> mc_cl_texture(Ctx *ctx, int w, int h, int d, bool write) {
@@ -301,6 +315,13 @@ static id<MTLTexture> mc_cl_texture(Ctx *ctx, int w, int h, int d, bool write) {
 	td.storageMode = MTLStorageModePrivate;
 	td.usage = MTLTextureUsageShaderRead | (write ? MTLTextureUsageShaderWrite : 0);
 	return [ctx->device newTextureWithDescriptor:td];
+}
+
+static id<MTLTexture> mc_cl_pages_texture(id<MTLDevice> device, NSUInteger w, NSUInteger h) {
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	td.usage = MTLTextureUsageShaderRead;
+	return [device newTextureWithDescriptor:td];
 }
 
 // fw x fh x fd / cw x ch x cd: the two textures (cells); cells: every slot's cells (the ids buffer's bytes); listCap: entries per
@@ -325,29 +346,42 @@ ClState *mc_cl_new(Ctx *ctx, const char *source, int fw, int fh, int fd, int cw,
 		id<MTLFunction> fc = [[lib newFunctionWithName:@"shade_cl_clear"] autorelease];
 		id<MTLComputePipelineState> fp = ff ? [ctx->device newComputePipelineStateWithFunction:ff error:&e] : nil;
 		id<MTLComputePipelineState> cp = fp && fc ? [ctx->device newComputePipelineStateWithFunction:fc error:&e] : nil;
-		if (!fp || !cp || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
+		id<MTLFunction> fo = [[lib newFunctionWithName:@"shade_cl_ore"] autorelease];
+		id<MTLComputePipelineState> op = cp && fo ? [ctx->device newComputePipelineStateWithFunction:fo error:&e] : nil;
+		if (!fp || !cp || !op || fp.maxTotalThreadsPerThreadgroup < 512 || cp.maxTotalThreadsPerThreadgroup < 512) {
 			snprintf(err, errCap, "colour volume kernels: %s", e ? e.localizedDescription.UTF8String : "missing or under 512 threads");
 			[fp release];
 			[cp release];
+			[op release];
 			return NULL;
 		}
 		ClState *s = calloc(1, sizeof(ClState));
 		s->floodPso = fp;
 		s->clearPso = cp;
+		s->orePso = op;
+		s->device = ctx->device;
+		s->emptyOrePageMap = [ctx->device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+		s->orePages = mc_cl_pages_texture(ctx->device, 1, 1);
 		s->fine = mc_cl_texture(ctx, fw, fh, fd, true);
 		s->coarse = mc_cl_texture(ctx, cw, ch, cd, true);
+		for (int i = 0; i < 2; i++) s->ore[i] = mc_cl_texture(ctx, CL_ORE_SIZE, CL_ORE_SIZE, CL_ORE_SIZE, true);
 		s->ids = [ctx->device newBufferWithLength:(NSUInteger) cells options:MTLResourceStorageModeShared];
 		s->ring = ring < 2 ? 2 : ring > CL_RING_MAX ? CL_RING_MAX : ring;
 		s->listCap = listCap;
 		for (int i = 0; i < s->ring; i++) s->lists[i] = [ctx->device newBufferWithLength:(NSUInteger) listCap * 4 options:MTLResourceStorageModeShared];
-		if (!s->fine || !s->coarse || !s->ids || !s->lists[s->ring - 1]) {
+		if (!s->fine || !s->coarse || !s->ore[0] || !s->ore[1] || !s->ids || !s->orePages || !s->emptyOrePageMap || !s->lists[s->ring - 1]) {
 			snprintf(err, errCap, "colour volume textures / buffers (%ld cells) could not be allocated", cells);
 			[s->fine release];
 			[s->coarse release];
+			[s->ore[0] release];
+			[s->ore[1] release];
+			[s->orePages release];
+			[s->emptyOrePageMap release];
 			[s->ids release];
 			for (int i = 0; i < s->ring; i++) [s->lists[i] release];
 			[fp release];
 			[cp release];
+			[op release];
 			free(s);
 			return NULL;
 		}
@@ -366,7 +400,15 @@ int mc_cl_fallback(Ctx *ctx) {
 	ClState *s = calloc(1, sizeof(ClState));
 	s->fine = mc_cl_texture(ctx, 1, 1, 1, false);
 	s->coarse = mc_cl_texture(ctx, 1, 1, 1, false);
-	if (!s->fine || !s->coarse) {
+	s->ore[0] = mc_cl_texture(ctx, 1, 1, 1, false);
+	s->emptyOrePageMap = [ctx->device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+	s->orePages = mc_cl_pages_texture(ctx->device, 1, 1);
+	if (!s->fine || !s->coarse || !s->ore[0] || !s->orePages || !s->emptyOrePageMap) {
+		[s->fine release];
+		[s->coarse release];
+		[s->ore[0] release];
+		[s->orePages release];
+		[s->emptyOrePageMap release];
 		free(s);
 		return 0;
 	}
@@ -387,10 +429,45 @@ void mc_cl_header(ClState *s, const void *bytes) {
 	memcpy(s->header, bytes, CL_HEADER);
 }
 
+// Publish each page and its lookup entry in command-buffer order, before the world samples them.
+int mc_cl_ore_pages(Enc *enc, ClState *s, const void *bytes, int count, int reset) {
+	if (!s) return 0;
+	@autoreleasepool {
+		if (!s->orePageMap) {
+			id<MTLTexture> texture = mc_cl_pages_texture(s->device, CL_PAGE_SIDE * CL_PAGES_PER_ROW,
+				CL_PAGE_HEIGHT * (CL_ORE_PAGES / CL_PAGES_PER_ROW));
+			id<MTLBuffer> map = [s->device newBufferWithLength:CL_PAGE_MAP_BYTES options:MTLResourceStorageModePrivate];
+			if (!texture || !map) { [texture release]; [map release]; return 0; }
+			[s->orePages release];
+			s->orePages = texture;
+			s->orePageMap = map;
+			reset = 1;
+		}
+		id<MTLBuffer> upload = count > 0 ? [[s->device newBufferWithBytes:bytes length:(NSUInteger) count * CL_PAGE_STRIDE
+			options:MTLResourceStorageModeShared] autorelease] : nil;
+		if (count > 0 && !upload) return 0;
+		id<MTLBlitCommandEncoder> b = [mc_frame_cmd(enc) blitCommandEncoder];
+		if (reset) [b fillBuffer:s->orePageMap range:NSMakeRange(0, CL_PAGE_MAP_BYTES) value:0];
+		for (int i = 0; i < count; i++) {
+			NSUInteger at = (NSUInteger) i * CL_PAGE_STRIDE;
+			const int32_t *job = (const int32_t *) ((const char *) bytes + at);
+			if (job[0] >= 0) [b copyFromBuffer:upload sourceOffset:at + 24 toBuffer:s->orePageMap destinationOffset:(NSUInteger) job[0] * 8 size:8];
+			if (job[1] < 0) continue;
+			NSUInteger slot = (NSUInteger) job[2];
+			[b copyFromBuffer:upload sourceOffset:at + 256 sourceBytesPerRow:CL_PAGE_ROW sourceBytesPerImage:CL_PAGE_ROW * CL_PAGE_HEIGHT
+				sourceSize:MTLSizeMake(CL_PAGE_SIDE, CL_PAGE_HEIGHT, 1) toTexture:s->orePages destinationSlice:0 destinationLevel:0
+				destinationOrigin:MTLOriginMake((slot % CL_PAGES_PER_ROW) * CL_PAGE_SIDE, (slot / CL_PAGES_PER_ROW) * CL_PAGE_HEIGHT, 0)];
+			[b copyFromBuffer:upload sourceOffset:at + 16 toBuffer:s->orePageMap destinationOffset:(NSUInteger) job[1] * 8 size:8];
+		}
+		[b endEncoding];
+		return 1;
+	}
+}
+
 // The frame's work, on enc's frame command buffer before the world passes: list slot `slot` holds `clears` slots to empty, then
 // `fine` fine slots and `coarse` coarse ones to spread (fine first); the fine ones get `fineSteps` steps, the coarse ones one.
-void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps) {
-	if (!s || (clears <= 0 && fine + coarse <= 0)) return;
+void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coarse, int fineSteps, int oreSteps) {
+	if (!s || (clears <= 0 && fine + coarse <= 0 && oreSteps <= 0)) return;
 	@autoreleasepool {
 		id<MTLBuffer> list = s->lists[slot % s->ring];
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
@@ -412,6 +489,17 @@ void mc_cl_frame(Enc *enc, ClState *s, int slot, int clears, int fine, int coars
 			[c dispatchThreadgroups:MTLSizeMake((NSUInteger) (fine + coarse) * 8, 1, 1) threadsPerThreadgroup:tg];
 			for (int i = 1; i < fineSteps && fine > 0; i++)
 				[c dispatchThreadgroups:MTLSizeMake((NSUInteger) fine * 8, 1, 1) threadsPerThreadgroup:tg];
+		}
+		if (oreSteps > 0) {
+			[c setComputePipelineState:s->orePso];
+			for (uint32_t step = 0; step < (uint32_t) oreSteps; step++) {
+				int next = s->oreSlot ^ 1;
+				[c setBytes:&step length:sizeof(step) atIndex:1];
+				[c setTexture:s->ore[s->oreSlot] atIndex:0];
+				[c setTexture:s->ore[next] atIndex:1];
+				[c dispatchThreads:MTLSizeMake(CL_ORE_SIZE, CL_ORE_SIZE, CL_ORE_SIZE) threadsPerThreadgroup:MTLSizeMake(8, 8, 4)];
+				s->oreSlot = next;
+			}
 		}
 		[c endEncoding];
 	}

@@ -435,6 +435,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #ifdef MCOPT_HDR
 	, constant ShadeResources &sr [[buffer(19)]]
+#if defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
+	, constant ShadeColorLights &cl [[buffer(15)]], texture3d<float> oreVolume [[texture(35)]],
+		texture2d<float> orePages [[texture(36)]], device const ushort4 *orePageMap [[buffer(14)]]
+#endif
 #endif
 #if defined(SHADE_UW_CAUSTICS) && !defined(SHADE_OWN_TRANSLUCENT)
 	, constant ShadeWaterHead &wph [[buffer(23)]]
@@ -855,6 +859,15 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		, sceneCopy, depthCopy, wp, waterCoarse
 #endif
 		);
+	}
+#endif
+#if defined(MCOPT_HDR) && defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
+	if (!water && !waterFull && debug == 0 && cl.ore.w > 0.0) {
+		// Sample just above the receiving face; the opaque block itself cannot pass the light on.
+		float3 samplePos = p + float3(n) * 0.45;
+		float3 receiver = p - float3(n) * 0.05 + sf.cameraFract.xyz;
+		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, orePages, orePageMap, int3(sf.cameraBlock.xyz),
+			receiver, samplePos + sf.cameraFract.xyz, dot(samplePos, samplePos), skyLight);
 	}
 #endif
 	float fogValue = (SO_LEAN && sf.fogColor.a <= 0.0 && sl.fogMisc.z <= 0.0) ? 0.0 : SHADE_FOG_VALUE;
