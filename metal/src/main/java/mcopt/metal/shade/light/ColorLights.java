@@ -501,6 +501,13 @@ public final class ColorLights {
 
 	// ---- changes -----------------------------------------------------------------------------------------------------------
 
+	private static boolean inOreBox(int sx, int sy, int sz) {
+		return oreX != Integer.MIN_VALUE
+			&& sx >= (oreX >> 4) - 1 && sx <= ((oreX + 63) >> 4) + 1
+			&& sy >= (oreY >> 4) - 1 && sy <= ((oreY + 63) >> 4) + 1
+			&& sz >= (oreZ >> 4) - 1 && sz <= ((oreZ + 63) >> 4) + 1;
+	}
+
 	static void sectionChanged(int sx, int sy, int sz) {
 		if (state == 0) return;
 		int s = fineSlot(sx, sy, sz);
@@ -508,9 +515,7 @@ public final class ColorLights {
 			fineState[s] = 0;
 			fineSettled = false;
 			markFine(s, LINGER);
-			if (oreX != Integer.MIN_VALUE && sx >= (oreX >> 4) - 1 && sx <= ((oreX + 63) >> 4) + 1
-				&& sy >= (oreY >> 4) - 1 && sy <= ((oreY + 63) >> 4) + 1
-				&& sz >= (oreZ >> 4) - 1 && sz <= ((oreZ + 63) >> 4) + 1) oreDirty = true;
+			if (inOreBox(sx, sy, sz)) oreDirty = true;
 		}
 		int cx = Math.floorDiv(sx, 4), cy = Math.floorDiv(sy, 4), cz = Math.floorDiv(sz, 4);
 		int c = coarseSlot(cx, cy, cz);
@@ -584,12 +589,12 @@ public final class ColorLights {
 					fineColored[s] = (f & COLORED) != 0;
 					fineEmits[s] = (f & EMITS) != 0;
 					fineOre[s] = (f & HAS_ORE) != 0;
-					if (hadOre || fineOre[s]) oreDirty = true;
+					if (hadOre || fineOre[s] || inOreBox(sx, sy, sz)) oreDirty = true;
 					markFine(s, LINGER);
 				} else {
 					fineState[s] = 2;
 					fineColored[s] = fineEmits[s] = fineOre[s] = false;
-					if (hadOre) oreDirty = true;
+					if (hadOre || inOreBox(sx, sy, sz)) oreDirty = true;
 					if (emitted && glowOn) markFine(s, GLOW_STEPS, fineGlowDirty);
 				}
 				if (was != fineColored[s] || glowOn && emitted != fineEmits[s]) nearDirty = true;
@@ -722,10 +727,10 @@ public final class ColorLights {
 		clearCount = 0;
 		boolean spread = Live.b("mcopt.shade.coloredLights.spread", true);
 		boolean converge = Live.b("mcopt.shade.coloredLights.converge", true);
-		boolean coarseStep = spread && (frame & 1) == 0;
-		long fine = emitCascade(list, n, false, spread, converge);
+		boolean coarseStep = colored && spread && (frame & 1) == 0;
+		long fine = emitCascade(list, n, false, spread, converge, colored);
 		int nFine = (int) fine - nClear;
-		long coarse = emitCascade(list, (int) fine, true, coarseStep, converge);
+		long coarse = emitCascade(list, (int) fine, true, coarseStep, converge, colored);
 		int nCoarse = (int) coarse - (int) fine;
 		int fineFlags = (int) (fine >>> 32), coarseFlags = (int) (coarse >>> 32);
 
@@ -779,22 +784,22 @@ public final class ColorLights {
 	}
 
 	/** Returns the next list index and the active-channel flags in its upper 32 bits. */
-	private static long emitCascade(long list, int n, boolean coarse, boolean step, boolean converge) {
+	private static long emitCascade(long list, int n, boolean coarse, boolean step, boolean converge, boolean colored) {
 		boolean[] rgbNear = coarse ? coarseNear : fineNear;
 		int[] rgbLinger = coarse ? coarseLinger : fineLinger;
 		int[] rgbDirty = coarse ? coarseDirty : fineDirty;
 		int type = coarse ? COARSE_SLOT : 0, flags = 0;
 		for (int s = 0; s < rgbLinger.length; s++) {
-			if (rgbNear[s]) rgbLinger[s] = frame;
+			if (colored && rgbNear[s]) rgbLinger[s] = frame;
 			if (!coarse && fineGlowNear[s]) fineGlowLinger[s] = frame;
-			boolean clearRgb = rgbLinger[s] != 0 && frame - rgbLinger[s] >= LINGER;
+			boolean clearRgb = rgbLinger[s] != 0 && (!colored || frame - rgbLinger[s] >= LINGER);
 			boolean clearGlow = !coarse && fineGlowLinger[s] != 0 && frame - fineGlowLinger[s] >= LINGER;
 			if (clearRgb || clearGlow) {
 				if (clearRgb) rgbLinger[s] = rgbDirty[s] = 0;
 				if (clearGlow) fineGlowLinger[s] = fineGlowDirty[s] = 0;
 				clear(type | s | (clearRgb ? 0 : SKIP_RGB) | (coarse || clearGlow ? 0 : SKIP_GLOW));
 			}
-			boolean rgb = rgbLinger[s] != 0, glow = !coarse && glowOn && fineGlowLinger[s] != 0;
+			boolean rgb = colored && rgbLinger[s] != 0, glow = !coarse && glowOn && fineGlowLinger[s] != 0;
 			if (rgb) flags |= 1;
 			if (glow) flags |= 2;
 			if (!step) continue;

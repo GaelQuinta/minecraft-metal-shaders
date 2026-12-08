@@ -278,7 +278,7 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 
 	float oreGlow = 0.0;
 	if (sl.gradeOutInv[1].w > 0.0 && mg.g > 0.02) {
-		float glowFade = (1.0 - smoothstep(6.0, 15.0, footprint)) * (1.0 - smoothstep(56.0 * 56.0, 72.0 * 72.0, distanceSq));
+		float glowFade = (1.0 - smoothstep(6.0, 15.0, footprint)) * (1.0 - smoothstep(48.0 * 48.0, 64.0 * 64.0, distanceSq));
 		oreGlow = mg.g * sl.gradeOutInv[1].w * glowFade;
 	}
 	return float2(sparkle, oreGlow);
@@ -1364,15 +1364,18 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
 	float oreDistSq = dot(p, p);
 	if (!SO_CUTOUT && !thin && debug == 0 && (sl.gradeOutInv[0].w > 0.0 || sl.gradeOutInv[1].w > 0.0)) {
-		float maxRangeSq = sl.gradeOutInv[1].w > 0.0 ? 72.0 * 72.0 : sl.gradeOutInv[2].w * sl.gradeOutInv[2].w;
+		float maxRangeSq = sl.gradeOutInv[1].w > 0.0 ? 64.0 * 64.0 : sl.gradeOutInv[2].w * sl.gradeOutInv[2].w;
 		if (oreDistSq < maxRangeSq) {
-			float2 atlasSize = float2(t.TextureSize);
-			uint cellSize = uint(atlasSize.x) / max(sr.oreMask.get_width(), 1u);
-			if (cellSize > 0u) {
-				float2 atlasPixel = clamp(uv * atlasSize, 0.0, atlasSize - 1e-3);
-				uint2 cell = uint2(atlasPixel) / cellSize;
-				uint4 entry = uint4(round(sr.oreMask.read(cell) * 255.0));
-				if (entry.x != 0u) {
+			uint maskW = sr.oreMask.get_width();
+			if (maskW > 1u) {
+				float2 atlasSize = float2(t.TextureSize);
+				float invCell = float(maskW) / atlasSize.x;
+				uint2 cell = uint2(clamp(uv, 0.0, 0.999999) * (atlasSize * invCell));
+				float4 rawEntry = sr.oreMask.read(cell);
+				if (rawEntry.x > 0.0) {
+					uint cellSize = max(uint(round(atlasSize.x / float(maskW))), 1u);
+					float2 atlasPixel = clamp(uv * atlasSize, 0.0, atlasSize - 1e-3);
+					uint4 entry = uint4(round(rawEntry * 255.0));
 					bool lit = blockLight > 0.0h || (!dims && skyLight > 0.0h && shadow > 0.0h);
 #ifdef SHADE_DYNLIGHT
 					lit |= dl.info.x > 0u;
