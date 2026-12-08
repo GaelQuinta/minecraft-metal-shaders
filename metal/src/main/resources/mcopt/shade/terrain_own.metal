@@ -450,7 +450,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// On neutral opaque vertices the baked RGB darkening is the AO signal. Strengthen it
 		// in caves and at night (plus extra under Cave look) before specular and emission,
 		// leaving colored biome tints and translucent alpha alone.
-		if (!SO_CUTOUT && !thin && tint.r < 0.995h && abs(tint.r - tint.g) < 0.01h && abs(tint.g - tint.b) < 0.01h) {
+		if (!SO_CUTOUT && !thin && (skyLight < 0.55h || (!dims && sf.sunDirWorld.y < -0.03))
+			&& tint.r < 0.995h && abs(tint.r - tint.g) < 0.01h && abs(tint.g - tint.b) < 0.01h) {
 			half ao = tint.r;
 			half nightF = dims ? 0.0h : half(1.0 - smoothstep(-0.17, -0.03, sf.sunDirWorld.y));
 			half baseAoW = max(1.0h - smoothstep(0.10h, 0.55h, skyLight), nightF * 0.65h) * 0.70h;
@@ -569,7 +570,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
-		if (sl.user0.w > 0.0) {
+		if (blockLight > 0.42h && sl.user0.w > 0.0) {
 			float3 glow = float3(0.0);
 			if (blockLight > 0.92h && !SO_CUTOUT_PASS && (shadeInRect(uv, sl.lavaStill) || shadeInRect(uv, sl.lavaFlow))) {
 				half heat = saturate((shadeLumaH(half3(texel.rgb)) - 0.22h) * 1.85h);
@@ -873,12 +874,12 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
 	float swayA = 0.0;
 	bool nonFoliageCutout = false;
-	if (vertexColor.a > 1.0005) {
-		swayA = (vertexColor.a - 1.0) * 0.5;
-		vertexColor.a = 1.0;
-	} else if (SO_CUTOUT_PASS && vertexColor.a < -0.1) {
+	if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
 		vertexColor.a = 1.0;
 		nonFoliageCutout = true;
+	} else if (vertexColor.a > 1.0005) {
+		swayA = (vertexColor.a - 1.0) * 0.5;
+		vertexColor.a = 1.0;
 	}
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 	float3 nf = cross(dpx, dpy); // before any discard: the whole 2x2 quad takes part

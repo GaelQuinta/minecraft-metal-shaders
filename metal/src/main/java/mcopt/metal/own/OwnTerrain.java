@@ -2375,10 +2375,11 @@ public final class OwnTerrain {
 		if (mcopt.metal.shade.shadow.ShadowConfig.ALL_FACES || (lowAll && ly < 0.30f)) {
 			faceMask = 0x7F;
 		} else {
-			faceMask = (1 << 6) | (1 << 3); // unassigned + -Y cave ceilings
+			faceMask = 1 << 6; // unassigned + sun-facing buckets (at high sun cave roofs have +Y faces above them)
 			if (lx > 1e-4f) faceMask |= 1 << 0;
 			if (lx < -1e-4f) faceMask |= 1 << 1;
 			if (ly > 1e-4f) faceMask |= 1 << 2;
+			if (ly < -1e-4f) faceMask |= 1 << 3;
 			if (lz > 1e-4f) faceMask |= 1 << 4;
 			if (lz < -1e-4f) faceMask |= 1 << 5;
 		}

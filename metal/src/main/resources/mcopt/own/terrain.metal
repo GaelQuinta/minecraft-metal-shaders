@@ -1822,11 +1822,7 @@ static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arena
 	// still past 48 blocks (fading from 24): sub-pixel motion there only shimmers under TAAU, and the far shadow cascade (opaque,
 	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5).
 	float fade = 1.0 - smoothstep(24.0, 48.0, length(p + cam));
-	if (fade <= 0.0) {
-		uint kFar = uint(cls.read(uint2(clamp(float2(v.uv0) * sw.info.xy, float2(0), sw.info.xy - 1.0))).r * 255.0 + 0.5);
-		nonFoliage = (kFar == 0u || kFar > 6u);
-		return float3(0);
-	}
+	if (fade <= 0.0) return float3(0);
 	Vtx o = ownFetch(vi ^ 2u, arenaRaw);
 	float2 mid = (float2(v.uv0) + float2(o.uv0)) * 0.5;
 	uint k = uint(cls.read(uint2(clamp(mid * sw.info.xy, float2(0), sw.info.xy - 1.0))).r * 255.0 + 0.5);
@@ -2072,7 +2068,8 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 #endif
 	// (mcopt-shade 1.2.7 candidate 7) a waving leaf's amplitude rides above 1 in the colour's alpha: shade_own_fs takes it back out
 	// and hands it to the TAA, which then follows the leaf from last frame (swaying canopies shimmered: the resolve only knew the camera).
-	// (issue #105) non-foliage cutout quads (e.g. grass_block_side_overlay) ride below 0 (-0.25) so they are not backlit as leaves.
+	// (issue #105) non-foliage cutout quads (e.g. grass_block_side_overlay) ride above 3 (4.0) so they are not backlit as leaves,
+	// while always staying >= 1.0 so interpolation can never trigger a cutout discard.
 	if (F_SWAY) {
 		if (swA > 0.0) {
 			float4 c = getColor(ov);
@@ -2080,7 +2077,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 			putColor(ov, c);
 		} else if (nonFoliage) {
 			float4 c = getColor(ov);
-			c.a = -0.25;
+			c.a = 4.0;
 			putColor(ov, c);
 		}
 	}
