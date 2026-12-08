@@ -136,7 +136,7 @@ public final class ShadeLook {
 	/** (dark nights) Stops a dark scene sits under the meter's key, about (the night's metered scenes: 3.3 to 4.6): its share of them is what the meter asks for. */
 	static final float DARK_SCENE_EV = 4f;
 	/** Auto-exposure metering key (the metered mean luminance maps to this, pre-exposed) and bounds around the reference. */
-	static final float METER_KEY = 0.30f, EV_DOWN = 1.75f, EV_UP = 1.75f, EV_UP_NIGHT = 0.6f, EV_UP_CAVE = 0.55f, TAU_UP = 0.6f, TAU_DOWN = 2.2f;
+	static final float METER_KEY = 0.30f, EV_DOWN = 1.75f, EV_UP = 1.75f, EV_UP_NIGHT = 0.6f, EV_UP_CAVE = 0.95f, TAU_UP = 0.6f, TAU_DOWN = 2.2f;
 	/** Haze (Rayleigh-like) extinction at its base, per block, and scale height; base height above sea level. */
 	static final float[] HAZE_SIGMA = {0.22e-3f * 0.40f, 0.48e-3f * 0.40f, 1.0e-3f * 0.40f};
 	/** The keyframes' mist sigma column (x 1e-3 / block) is scaled by this: at full strength a low sun drowns the near field. */

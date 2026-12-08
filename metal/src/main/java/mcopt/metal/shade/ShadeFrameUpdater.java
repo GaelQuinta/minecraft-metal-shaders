@@ -236,7 +236,7 @@ public final class ShadeFrameUpdater {
 		var lightmap = game.lightmapRenderState;
 		f.nightVision = lightmap.nightVisionEffectIntensity;
 		// (1.1) user.caveLight: the least light a place gets (caves; the game's Brightness option raises it too)
-		f.minAmbient = (0.0012f + 0.0065f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
+		f.minAmbient = (0.0085f + 0.0175f * lightmap.brightness) * Live.f(ShadeLook.U + "caveLight", 1f, 0f, 6f) + 0.25f * f.nightVision;
 
 		if (!warnedOit && mc.gameRenderer.useImprovedTransparency()) {
 			warnedOit = true; // Sodium's OIT pipelines aren't shaded (M2): water and glass then keep vanilla's light

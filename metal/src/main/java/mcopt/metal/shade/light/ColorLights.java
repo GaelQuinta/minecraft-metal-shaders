@@ -757,7 +757,7 @@ public final class ColorLights {
 					oreAllocated = true;
 					oreSteps = ORE_STEPS;
 				}
-				oreStrength = oreGlow;
+				oreStrength = mcopt.metal.shade.ShadePbr.oreGlowSoft() ? oreGlow * 1.45f : oreGlow;
 			}
 		}
 

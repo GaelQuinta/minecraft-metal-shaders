@@ -25,7 +25,8 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class ShadePbr {
 	static final String ORE_SPARKLE_KEY = "mcopt.shade.oreShimmer", ORE_RANGE_KEY = "mcopt.shade.oreRange",
-		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", ORE_GLOW_KEY = "mcopt.shade.oreGlow";
+		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", ORE_GLOW_KEY = "mcopt.shade.oreGlow",
+		ORE_GLOW_STYLE_KEY = "mcopt.shade.oreGlow.style";
 	static final int GEM_SPEED_DEFAULT = 65, GEM_SPEED_MIN = 25, GEM_SPEED_MAX = 150;
 	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 24, ORE_RANGE_DEFAULT = 18;
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
@@ -75,7 +76,7 @@ public final class ShadePbr {
 			pending = null;
 			attempted = false;
 		}
-		boolean wantOre = oreSetting() > 0f || oreGlowSetting() > 0f;
+		boolean wantOre = oreSetting() > 0f || (oreGlowSetting() > 0f && !oreGlowSoft());
 		if (ShadeConfig.HDR && current != null) {
 			if (wantOre && !oreAttempted) {
 				oreAttempted = true;
@@ -145,8 +146,12 @@ public final class ShadePbr {
 		return oreMaskReady ? oreSetting() : 0f;
 	}
 
+	public static boolean oreGlowSoft() {
+		return "soft".equalsIgnoreCase(Live.s(ORE_GLOW_STYLE_KEY, "veins").trim());
+	}
+
 	static float oreGlowStrength() {
-		return oreMaskReady ? oreGlowSetting() : 0f;
+		return oreMaskReady && !oreGlowSoft() ? oreGlowSetting() : 0f;
 	}
 
 	static float gemSparkleSpeed() {
