@@ -335,7 +335,8 @@ public final class ShadeVl {
 		float sunY = f.sunDir.y;
 		boolean sunLight = f.sky.sunLight;
 		boolean morning = f.dayTime > 0.5f; // dayTime: 0 noon, 0.25 sunset, 0.5 midnight, 0.75 sunrise
-		float rain = f.rain;
+		float rain = f.skyRain();
+		float fogRain = f.fogRain();
 		float hum = humidity(level, SCRATCH_POS.set(Math.floor(f.cameraX), Math.floor(f.cameraY), Math.floor(f.cameraZ)), dt);
 		// golden hour: the sun below ~30 degrees (sunY 0.5), full below ~6 (with the default 30-degree sun path tilt the sun
 		// never climbs above sunY 0.87)
@@ -360,14 +361,14 @@ public final class ShadeVl {
 			mist *= 0.6f + 0.8f * hum;
 		} else {
 			mist *= 0.6f + 0.8f * hum;
-			mist *= 1f + 3f * rain;
-			haze *= 1f + 2f * rain;
+			mist *= 1f + 3f * fogRain;
+			haze *= 1f + 2f * fogRain;
 		}
 		// canopy mist (vl.metal: around the camera's height, scaled by the canopy factor): what makes the shafts under
 		// trees and overhangs; densest in the golden hours, humid biomes and rain
 		// (none deep in caves: the canopy factor is 1 there, but the mist would only dim the cave toward black)
 		// (1.1: mcopt.shade.vl.mist live)
-		float canopyMist = (sunLight ? mix(0.008f, 0.03f, golden) : 0.01f) * (0.7f + 0.6f * hum) * (1f + rain) * VlConfig.mist() * eyeLight(f)
+		float canopyMist = (sunLight ? mix(0.008f, 0.03f, golden) : 0.01f) * (0.7f + 0.6f * hum) * (1f + fogRain) * VlConfig.mist() * eyeLight(f)
 			* VlConfig.live("mcopt.shade.vl.mistGain", 1f);
 		// its sky-lit colour in the shade (the canopy hides most of the sky): what it dims the scene behind it toward
 		float[] amb = f.sky.ambientSky;
@@ -418,7 +419,7 @@ public final class ShadeVl {
 			// (gs-w13/w14 in Gael's forest: 0.014 = beams through the gaps at mid-morning, the veil below FT2.2's in 7 of 9 shots;
 			// 0.02-0.036 brighter beams but a glow over the sunlit edge of the forest)
 			canopyMist = VlConfig.live("mcopt.shade.vl.airForest", 0.017f) * (1f + VlConfig.live("mcopt.shade.vl.airGolden", 1f) * golden)
-				* (0.7f + 0.6f * hum) * (1f + rain) * eye;
+				* (0.7f + 0.6f * hum) * (1f + fogRain) * eye;
 		}
 		float lr = Math.max(lum + (c[0] - lum) * sat, 0f), lg = Math.max(lum + (c[1] - lum) * sat, 0f), lb = Math.max(lum + (c[2] - lum) * sat, 0f);
 

@@ -139,7 +139,9 @@ struct ShadeGpu {
 	float4 scene;          // 192  x mean log2 scene luminance (metered), y canopy factor (reserved), z sun visibility (reserved), w frames
 	uint histogram[64];    // 208  log-luminance histogram being accumulated this frame (cleared by the reduce)
 	uint xdrHot;           // 464  M3.3 (dims, XDR skip): bloom's first downsample sets it when a pixel nears the XDR knee; the CPU reads and clears it
-};                         // 468 bytes (the buffer is 512)
+	uint _padDof[3];       // 468  padding to 16-byte alignment for dofFocus
+	float4 dofFocus;       // 480  (#80 DoF): x smoothed focus diopter (1/m), y raw target diopter, z focus distance (m), w initialized (1)
+};                         // 496 bytes (the buffer is 512)
 
 // buffer(19): an argument buffer (tier 2: each entry is the texture's MTLResourceID) with the textures shade keeps for the
 // whole session or the frame (mcshade.m, mc_shade_resource). Entries nobody filled hold a 1x1 dummy. Add new entries at the

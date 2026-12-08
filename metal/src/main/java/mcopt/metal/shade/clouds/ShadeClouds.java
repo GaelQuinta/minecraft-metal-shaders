@@ -308,7 +308,7 @@ public final class ShadeClouds {
 			boolean coherent = CloudConfig.coherent();
 			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc, f.rain) : 0f;
 			WEATHER.biomeHumidity = coherent ? CloudGame.biomeHumidity(level, f) : CloudWeather.TEMPERATE;
-			WEATHER.update(days, f.rain, f.thunder, dt, snap, CloudConfig.SEED);
+			WEATHER.update(days, f.skyRain(), f.thunder, dt, snap, CloudConfig.SEED);
 			// (M3.3: mcopt.shade.clouds.freeze, read every frame, default false: the clouds stand still, no wind displacement at
 			// all, for look comparisons of variants shot one after another inside one session; the bench sets it)
 			float move = Boolean.getBoolean("mcopt.shade.clouds.freeze") ? 0f : dt;

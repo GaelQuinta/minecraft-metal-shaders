@@ -209,6 +209,16 @@ public final class ShadeBindings {
 		return gpuView != null ? gpuView.getFloat(192) : 0f;
 	}
 
+	/** (#80 DoF) The smoothed focus diopter (1 / focusDistance) in ShadeGpu.dofFocus.x. 0 before setup or when sky-focused. */
+	public static float gpuDofFocusDiopter() {
+		return gpuView != null ? gpuView.getFloat(480) : 0f;
+	}
+
+	/** (#80 DoF) Marks ShadeGpu.dofFocus uninitialized so re-enabling DoF snaps immediately to the current center depth. */
+	public static void resetDofFocus() {
+		if (gpuView != null) gpuView.putFloat(492, 0f);
+	}
+
 	/** Renders the sky-view LUT from the current slot into the frame's command buffer (ends any open render encoder). */
 	static void renderSkyLut(long enc) {
 		ShadeNative.lutRender(enc, state);

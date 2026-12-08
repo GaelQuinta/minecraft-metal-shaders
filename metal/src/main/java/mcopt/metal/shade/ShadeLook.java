@@ -240,7 +240,7 @@ public final class ShadeLook {
 		this.elevation = (float) Math.toDegrees(Math.asin(sunY));
 		this.rising = f.dayTime > 0.5f ? 1f : -1f; // dayTime: 0 noon, 0.25 sunset, 0.5 midnight, 0.75 sunrise
 		float[] k = keyframe(this.elevation);
-		float rain = f.rain, thunder = f.thunder;
+		float rain = f.skyRain(), fogRain = f.fogRain(), thunder = f.thunder;
 		this.chromaGamma = k[K_GAMMA] * PRESET_GAMMA[look];
 		this.lightMul = k[K_LIGHT];
 		for (int i = 0; i < 3; i++) this.ambientTint[i] = k[K_AMB + i];
@@ -295,7 +295,7 @@ public final class ShadeLook {
 		// 0 = a fog that never burns off, 1 = the full morning.
 		float burnTop = FOG_BURN_TOP;
 		float burnUp = this.rising > 0f ? 1f - smooth(6f, burnTop, this.elevation) : 1f;
-		float burnK = mcopt.metal.shade.fog.FogDefaults.live("burnOff") * (1f - 0.6f * rain);
+		float burnK = mcopt.metal.shade.fog.FogDefaults.live("burnOff") * (1f - 0.6f * fogRain);
 		this.fogBurn = 1f - (1f - burnUp) * burnK;
 		// golden-hour sky gain (mornings a little less warm), none in rain
 		float[] sg = SKY_GOLD[SKY_GOLD.length - 1];
@@ -324,7 +324,7 @@ public final class ShadeLook {
 		this.skyRose = roseOn() ? rose * goldK * ROSE_LOOK[look] * Live.f("mcopt.shade.skyRoseAmount", ROSE_AMOUNT, 0f, 2f) : 0f;
 		ShadeSky.sunsetArt = ShadeConfig.flag("mcopt.shade.sunsetArt", true); // read every frame (bench A/B in one session)
 		// (1.1) user.rainFog: the rain's share of the fog and mist terms below (and ShadeFrame's distance haze), 0 = rain adds none
-		float rainFog = rain * Live.f(U + "rainFog", 1f, 0f, 3f);
+		float rainFog = fogRain * Live.f(U + "rainFog", 1f, 0f, 3f);
 		this.rainFog = rainFog;
 		// night: the keyframes' desaturation would grey the torch-lit pools too; the dim parts get the Purkinje shift (final
 		// pass, luminance-gated) instead, so the grade keeps colour where there is light
@@ -510,7 +510,8 @@ public final class ShadeLook {
 			mcopt.metal.shade.weather.Rainbow.placeY(f.sunDir.x), bowReach);
 		// (rainbow) live controls in the old, unread sunArt slot: colours, land strength, the shower's near edge in blocks
 		put4(b, RAINBOW, Live.i("mcopt.shade.rainbowColours", 1) == 1 ? 1f : 0f, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
-		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * f.rain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
+		float skyRain = f.skyRain(), fogRain = f.fogRain();
+		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * skyRain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
 		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
@@ -529,7 +530,7 @@ public final class ShadeLook {
 		// around bright things and no longer thickens the air, which is what a look whose light comes from the fog's own motes
 		// wants (the motes are picked up by the base mix, as any other light of the scene).
 		float caveAirDensity = 1f - 0.7f * cave;
-		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + f.rain) * Live.f(U + "fogGlow", 1f, 0f, 3f) * caveAirDensity,
+		put4(b, BLOOM, this.bloomMix, PRESET_SPECTRUM[ShadeSettings.look()], 0.06f * (1f + fogRain) * Live.f(U + "fogGlow", 1f, 0f, 3f) * caveAirDensity,
 			Math.min(Math.max(mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.water.falls", 1f), 0f), 2f));
 		float haze = (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
 		// (cloudlike fog, mcopt.metal.shade.fog) While the marcher is the fog, the analytic haze stands down: the scene is already
@@ -563,17 +564,17 @@ public final class ShadeLook {
 		// distance, and it stays in the volumetric mode (where the haze stands down) exactly as it did before this module. Only
 		// the fog's OFF mode takes it away, since that means no fog at all.
 		put4(b, FOG_M, this.mistSigma * 1e-3f * MIST_SCALE * (fogOff ? 0f : caveAirDensity), MIST_H * (1f + 2f * this.rainFog) * this.fantasyMistHeight,
-			SEA + MIST_BASE + this.fantasyMistBase, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * f.rain);
+			SEA + MIST_BASE + this.fantasyMistBase, MIST_ALBEDO + (0.6f - MIST_ALBEDO) * skyRain);
 		// w: the haze's evening glow, its strength times its bell around the sun's elevation (-1 degree, 2.5 wide): the same for
 		// every pixel, so made here once instead of in shadeHazeInscatter per pixel (2026-10-08 optimisation)
 		double glowBell = Math.exp(-Math.pow((this.elevation + 1.0) / 2.5, 2.0));
-		double glow = 0.6 * (1f - f.rain) * glowBell;
+		double glow = 0.6 * (1f - skyRain) * glowBell;
 		// (2026-11 godrays, C4) with the golden-hour mist (goldenMist, see update) Photon's evening glow too: up to 2 x goldenMist
 		// around a sun 1 degree below the horizon (x3 at goldenMist 1, ours x1.6), whichever is more. Adapted from Photon Shaders by
 		// Benjamin Stott ("sixthsurge"), MIT License, commit 26c2906e: include/fog/air_fog_vl.glsl (evening_glow)
 		if (this.goldenMist > 0f) {
 			double sy = Math.sin(Math.toRadians(this.elevation));
-			glow = Math.max(glow, (1f - f.rain) * this.goldenMist * 2.0 * linearStep(0.05f, 1f, (float) Math.exp(-300.0 * (sy + 0.02) * (sy + 0.02))));
+			glow = Math.max(glow, (1f - skyRain) * this.goldenMist * 2.0 * linearStep(0.05f, 1f, (float) Math.exp(-300.0 * (sy + 0.02) * (sy + 0.02))));
 		}
 		// (1.1) user.borderFog: where the render distance's fog starts (share of its radius; 0.78 as released); user.eveningGlow
 		float border = Live.f(U + "borderFog", 0.78f, 0.3f, 0.97f);

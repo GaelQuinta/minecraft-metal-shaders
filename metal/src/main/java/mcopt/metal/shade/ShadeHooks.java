@@ -26,4 +26,9 @@ public final class ShadeHooks {
 	public static void beforeHand(RenderTarget main) {
 		if (ShadeConfig.HDR) ShadePost.beforeHand(main);
 	}
+
+	/** GameRenderer.render3dHud TAIL: optional player-hand blur when DoF has Sharp hand turned off. */
+	public static void afterHand(RenderTarget main) {
+		if (ShadeConfig.HDR) ShadePost.afterHand(main);
+	}
 }

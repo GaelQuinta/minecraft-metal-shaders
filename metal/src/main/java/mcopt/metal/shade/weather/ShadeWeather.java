@@ -161,6 +161,13 @@ public final class ShadeWeather {
 	// ---- state (render thread) -----------------------------------------------------------------------------------------
 	/** Smoothed: wetness, puddles, snow cover, rain intensity. */
 	static float wetness, puddles, snow, rain;
+	/** (#107) Smoothed dry-biome factor (0 = wet biome, 1 = deep inside a desert/savanna/badlands). */
+	static float biomeDry;
+
+	/** (#107) Smoothed dry-biome fraction around the camera, 0..1. */
+	public static float biomeDry() {
+		return biomeDry;
+	}
 	/** Wind direction (radians from +x toward +z), slant, gust; snowfall at the camera 0..1 (smoothed: snow flakes' look). */
 	static float windAngle, slant, gust, snowfall;
 	/** (1.2.7) windAngle's eased value (radians, unwrapped) and the time of its last step (0: not yet). */
@@ -211,22 +218,36 @@ public final class ShadeWeather {
 	 */
 	static void step(float dt, float rainTarget, float snowTarget, boolean snowing, float line, float camY, float thunder, float dayIndex,
 	                 float seconds, boolean snap) {
+		step(dt, rainTarget, snowTarget, snowing, line, camY, thunder, dayIndex, seconds, snap, 0f);
+	}
+
+	/**
+	 * (#107) Same as {@link #step} with {@code dryTarget} (0..1, 9-point dry-biome fraction around the camera).
+	 * Smoothly eases {@link #biomeDry()} over 3.5 s and gently accelerates ground drying inside dry biomes.
+	 */
+	public static void step(float dt, float rainTarget, float snowTarget, boolean snowing, float line, float camY, float thunder, float dayIndex,
+	                        float seconds, boolean snap, float dryTarget) {
 		float s = dt * timeScale(); // (1.1) live
+		float dryClamped = Math.clamp(dryTarget, 0f, 1f);
 		// wetness: soaks in over ~20 s of rain, dries over a couple of minutes; puddles fill once the ground is wet and dry
 		// slower still; snow builds over ~40 s and lingers for minutes
 		float wetTarget = rainTarget;
 		float puddleTarget = rainTarget > 0.05f ? Math.min(Math.max((wetness - 0.35f) / 0.65f, 0f), rainTarget) : 0f;
 		if (snap) {
+			biomeDry = dryClamped;
 			wetness = wetTarget;
 			puddles = wetTarget;
 			snow = snowTarget;
 			rain = rainTarget;
 			snowfall = snowing && snowTarget > 0.05f ? 1f : 0f;
 		} else {
+			biomeDry = approach(biomeDry, dryClamped, dt, 3.5f, 3.5f);
+			// (#107) Inside dry biomes (deserts/savannas), dry lingering wetness/puddles faster so wet borders don't follow the player for 2 minutes.
+			float dryBoost = 1f + 4f * biomeDry;
 			// (FT2.8, audit idx 90) drying toward slightly below 0, clamped: the values reach exactly 0 in finite time (puddles ~3.4
 			// minutes sooner than the exponential's tail under 0.003, snow ~7), so the terrain's lean dry variant comes back that much earlier
-			wetness = dryTo(wetness, wetTarget, s, 14f, 75f);
-			puddles = dryTo(puddles, puddleTarget, s, 10f, 110f);
+			wetness = dryTo(wetness, wetTarget, s, 14f, 75f / dryBoost);
+			puddles = dryTo(puddles, puddleTarget, s, 10f, 110f / dryBoost);
 			snow = dryTo(snow, snowTarget, s, 30f, 240f);
 			rain = approach(rain, rainTarget, dt, 1.5f, 3f);
 			snowfall = approach(snowfall, snowing && snowTarget > 0.05f ? 1f : 0f, dt, 1.5f, 1.5f);

@@ -736,5 +736,15 @@
   "Gem sparkle range": "宝石闪光距离",
   "Maximum distance from the camera at which sparkles can appear.": "相机与宝石之间可见闪光的最大距离。",
   "Glowing ores": "矿石发光",
-  "Ore veins glow in their mineral colours and softly light nearby cave surfaces. 0% turns the effect off. Requires HDR.": "矿石脉络以其矿物颜色发光并柔和照亮附近洞穴表面。0% 关闭效果。需要 HDR。"
+  "Ore veins glow in their mineral colours and softly light nearby cave surfaces. 0% turns the effect off. Requires HDR.": "矿石脉络以其矿物颜色发光并柔和照亮附近洞穴表面。0% 关闭效果。需要 HDR。",
+  "Depth of field": "景深",
+  "Softly blurs out-of-focus areas (bokeh). 0% turns the effect off at zero cost.": "柔和虚化焦外区域（散景）。0% 完全关闭且无性能开销。",
+  "Bokeh sample count: Fast, Balanced, or High.": "散景采样数量：快速、均衡或高。",
+  "High": "高",
+  "Sharp hand": "手部清晰",
+  "Keeps the player hand and held item crisp at all times.": "始终保持玩家手部与手持物品清晰。",
+  "Near blur": "近景虚化",
+  "Blurs foreground objects close to the camera when looking far away. Turn off for background-only blur.": "望向远处时虚化镜头附近的近景物体。关闭后仅虚化背景。",
+  "Focus speed": "对焦速度",
+  "How quickly focus adjusts when looking between near and far targets.": "在近处与远处目标之间切换时对焦调整的速度。"
 }

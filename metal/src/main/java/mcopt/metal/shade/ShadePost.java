@@ -686,10 +686,16 @@ public final class ShadePost {
 			}
 		}
 		if (out == null) return;
+		long taaDepthTex = taa != null && depth != 0 ? taa.historyDepth() : 0;
 		long blurred = motion(scene, depth, f, look);
 		if (blurred != scene) {
 			scene = bloomSource = blurred;
 			if (taa != null) srcU = srcV = 1f;
+		}
+		long dofed = ShadeDof.apply(enc, scene, depth, taaDepthTex, liveWidth, liveHeight, scene != hdr[frame & 1], frame);
+		if (dofed != scene) {
+			scene = bloomSource = dofed;
+			srcU = srcV = 1f;
 		}
 		// (fantasy style) post-resolve filters: the painterly brush paints the finished frame (0 when it is off: nothing encoded)
 		if (!POST_RESOLVE.isEmpty()) {
@@ -789,7 +795,6 @@ public final class ShadePost {
 		boolean dimsPass = f.dimension != ShadeFrame.DIM_OVERWORLD || f.fogType == ShadeFrame.FOG_LAVA || f.fogType == ShadeFrame.FOG_POWDER_SNOW;
 		float edgeFix = vl && vlAirFloor > 0f ? mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.edgeFix", 0f) : 0f;
 		boolean skyHazeActive = Live.b("mcopt.shade.skyHaze", true) && Math.round(Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f)) == 1;
-		long taaDepthTex = taa != null && depth != 0 ? taa.historyDepth() : 0;
 		boolean useTaaDepth = taaDepthTex != 0 && !dimsPass && !skyHazeActive && (int) edgeFix == 0
 			&& mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.taaDepth", 1f) > 0.5f;
 		params.putFloat(liveWidth).putFloat(liveHeight).putFloat(sharpen)
@@ -891,6 +896,11 @@ public final class ShadePost {
 	private static void passPlain(long pso, long target, int load, long @Nullable [] textures, @Nullable ByteBuffer p, boolean bindGpu, String label) {
 		if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass '" + label + "'");
 		ShadeRender.passPlain(enc, pso, target, load, textures, p, bindGpu, label);
+	}
+
+	/** GameRenderer.render3dHud TAIL: optional player-hand blur when DoF is enabled with Sharp hand = Off (1-check no-op otherwise). */
+	static void afterHand(RenderTarget main) {
+		ShadeDof.afterHand(enc, main, frame);
 	}
 
 	/** Whether Distant Horizons' passes went through the bridge this frame. */

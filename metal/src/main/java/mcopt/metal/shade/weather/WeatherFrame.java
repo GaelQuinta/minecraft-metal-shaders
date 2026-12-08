@@ -30,11 +30,17 @@ import net.minecraft.world.level.biome.Biome;
  */
 public final class WeatherFrame {
 	private static long lastPrecipCheck;
+	private static long lastDryCheck;
 	private static Biome.Precipitation precipitation = Biome.Precipitation.NONE;
 	/** The camera biome's snow line (absolute y; NaN: no level), refreshed with the precipitation. */
 	private static float line = Float.NaN;
+	/** (#107) Weighted fraction of dry (non-precipitating) biomes around the camera, 0..1. */
+	private static float targetDry;
 	/** How far above / below the camera the snow line still counts (blocks): surfaces there take the snow / the rain. */
 	private static final float LINE_REACH = 256f;
+	private static final int[] DRY_DX = {0, 12, -12, 0, 0, 24, -24, 24, -24};
+	private static final int[] DRY_DZ = {0, 0, 0, 12, -12, 24, 24, -24, -24};
+	private static final float[] DRY_W = {2f, 1f, 1f, 1f, 1f, 1f, 1f, 1f, 1f};
 	private static float afterglow;
 	private static final float[] glowDir = {0f, 1f, 0f};
 
@@ -52,15 +58,22 @@ public final class WeatherFrame {
 		if (level == null || !overworld) {
 			precipitation = Biome.Precipitation.NONE;
 			line = Float.NaN;
-		} else if (snap || now - lastPrecipCheck > 500_000_000L) {
-			lastPrecipCheck = now;
-			try {
-				BlockPos pos = BlockPos.containing(camX, camY, camZ);
-				precipitation = level.getPrecipitationAt(pos);
-				line = snowLine(level.getBiome(pos).value(), level.getSeaLevel());
-			} catch (RuntimeException e) {
-				precipitation = Biome.Precipitation.NONE;
-				line = Float.NaN;
+			targetDry = 0f;
+		} else {
+			if (snap || now - lastPrecipCheck > 500_000_000L) {
+				lastPrecipCheck = now;
+				try {
+					BlockPos pos = BlockPos.containing(camX, camY, camZ);
+					precipitation = level.getPrecipitationAt(pos);
+					line = snowLine(level.getBiome(pos).value(), level.getSeaLevel());
+				} catch (RuntimeException e) {
+					precipitation = Biome.Precipitation.NONE;
+					line = Float.NaN;
+				}
+			}
+			if (snap || now - lastDryCheck > 250_000_000L) {
+				lastDryCheck = now;
+				targetDry = sampleBiomeDry(level, camX, camY, camZ);
 			}
 		}
 		float r = overworld ? rainLevel : 0f;
@@ -80,8 +93,27 @@ public final class WeatherFrame {
 			snowTarget = precipitation == Biome.Precipitation.SNOW ? r : 0f;
 		}
 		ShadeWeather.step(dt, rainTarget, snowTarget, precipitation == Biome.Precipitation.SNOW, line, (float) camY, overworld ? thunder : 0f,
-			dayIndex, seconds, snap);
+			dayIndex, seconds, snap, targetDry);
 		lightning(level, camX, camY, camZ, overworld, dt, seconds);
+	}
+
+	/** (#107) 9-point chunk-guarded spatial blend of dry (no-precipitation) biomes around the camera, 0..1. */
+	private static float sampleBiomeDry(ClientLevel level, double camX, double camY, double camZ) {
+		try {
+			int cx = (int) Math.floor(camX), cy = (int) Math.floor(camY), cz = (int) Math.floor(camZ);
+			BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+			float drySum = 0f, wSum = 0f;
+			for (int i = 0; i < DRY_DX.length; i++) {
+				int bx = cx + DRY_DX[i], bz = cz + DRY_DZ[i];
+				if (!level.getChunkSource().hasChunk(bx >> 4, bz >> 4)) continue;
+				float w = DRY_W[i];
+				if (!level.getBiome(pos.set(bx, cy, bz)).value().hasPrecipitation()) drySum += w;
+				wSum += w;
+			}
+			return wSum > 0f ? drySum / wSum : 0f;
+		} catch (RuntimeException e) {
+			return 0f;
+		}
 	}
 
 	/**

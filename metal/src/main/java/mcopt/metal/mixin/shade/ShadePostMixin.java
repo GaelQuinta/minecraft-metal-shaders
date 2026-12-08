@@ -41,6 +41,12 @@ abstract class ShadePostMixin {
 		ShadeHooks.beforeHand(this.mainRenderTarget);
 	}
 
+	@Inject(method = "renderLevel", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+		target = "Lnet/minecraft/client/renderer/GameRenderer;render3dHud(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lnet/minecraft/client/renderer/state/OptionsRenderState;Z)V"))
+	private void mcopt$shadeAfterHand(CallbackInfo ci) {
+		ShadeHooks.afterHand(this.mainRenderTarget);
+	}
+
 	@Inject(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/fog/FogRenderer;endFrame()V"))
 	private void mcopt$shadeBeforeGui(CallbackInfo ci) {
 		ShadeHooks.beforeHand(this.mainRenderTarget);

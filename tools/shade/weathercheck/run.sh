@@ -11,6 +11,6 @@ JOML="$(find "$HOME/.gradle/caches/modules-2/files-2.1/org.joml/joml" -name 'jom
 CP="$ROOT/metal/build/classes/java/main:$ROOT/metal/src/main/resources:$JOML"
 JAVABIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
 "${JAVABIN}javac" -cp "$CP" -d "$OUT/classes" "$HERE"/*.java
-for c in CoherentWeatherCheck RainbowCheck; do
+for c in CoherentWeatherCheck RainbowCheck DryBiomeCheck; do
   "${JAVABIN}java" -Dmcopt.shade=true -cp "$CP:$OUT/classes" "$c"
 done

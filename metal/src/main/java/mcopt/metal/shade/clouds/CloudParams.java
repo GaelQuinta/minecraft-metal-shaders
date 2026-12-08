@@ -144,13 +144,14 @@ public final class CloudParams {
 		// the light the layer gets: the sun until it is well below the horizon (the clouds' altitude sees it longer than the
 		// ground), then the moon
 		float sunY = f.sunDir.y;
+		float skyRain = f.skyRain();
 		float mid = this.base + 0.4f * (this.top - this.base);
 		this.sunLit = sunY > -0.1f;
 		if (this.sunLit) {
 			// below the horizon the colour stays that of the setting sun (the column through the planet's shadow turns pure
 			// red): the light fades out instead
 			ShadeSky.transmittanceAbove(Math.max(mid - SEA, 0f) * CloudConfig.altitudeScale() / 1000f, Math.max(sunY, 0.01f), f.mie, t); // (1.1: live)
-			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * f.rain) * (1f - 0.5f * f.thunder);
+			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
 			// (1.2.9 look pass, Look2 clouds) the sun leaves the layer sooner below the horizon (no saturated orange deck in the blue
 			// hour), and its light gets the low sun's pink-gold tint the ground's light gets (ShadeLook, Look2.sunTint)
 			float kc = mcopt.metal.shade.Look2.k("clouds");
@@ -161,13 +162,13 @@ public final class CloudParams {
 				k *= this.sunFade;
 			}
 			float kt = mcopt.metal.shade.Look2.k("sunTint");
-			if (kt > 0f) mcopt.metal.shade.Look2.sunTint(sunY, kt * (1f - f.rain) * mcopt.metal.shade.Look2.v("cloudTint", 0.2f, 0f, 1.5f), this.tint);
+			if (kt > 0f) mcopt.metal.shade.Look2.sunTint(sunY, kt * (1f - skyRain) * mcopt.metal.shade.Look2.v("cloudTint", 0.2f, 0f, 1.5f), this.tint);
 			for (int i = 0; i < 3; i++) this.light[i] = t[i] * k * (kt > 0f ? this.tint[i] : 1f);
 			// (Look2 clouds) the low sun's light on the layer deeper gold (Photon's sunset cumulus: lit side a* +6..10, b* +22..32 against
 			// our +3..5, +9): chroma power up to cloudGold at a sun 0..14 degrees high
 			if (kc > 0f) {
 				float bell = smoothstep(-0.06f, 0.0f, sunY) * (1f - smoothstep(0.08f, 0.25f, sunY));
-				mcopt.metal.shade.Look2.chroma(this.light, 1f + (mcopt.metal.shade.Look2.v("cloudGold", 1.9f, 1f, 3f) - 1f) * bell * Math.min(kc, 1f) * (1f - f.rain));
+				mcopt.metal.shade.Look2.chroma(this.light, 1f + (mcopt.metal.shade.Look2.v("cloudGold", 1.9f, 1f, 3f) - 1f) * bell * Math.min(kc, 1f) * (1f - skyRain));
 			}
 			this.lightDir[0] = f.sunDir.x;
 			this.lightDir[1] = f.sunDir.y;
@@ -208,7 +209,7 @@ public final class CloudParams {
 		// (FT2.10: mcopt.shade.clouds.apSunset read every frame, for look development in one session)
 		// (overcast) rain shortens it, except under a closed deck: there is no clear sky behind to blend toward, and that blend
 		// turned the deck bluish and lit a patch near the sun
-		float ap = 9000f * (1f - 0.65f * f.rain * (1f - closed)) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
+		float ap = 9000f * (1f - 0.65f * skyRain * (1f - closed)) * (1f + CloudConfig.floatProperty("mcopt.shade.clouds.apSunset", AP_SUNSET) * lowSun);
 		put4(b, 288, CloudConfig.steps(), CloudConfig.lightSteps(), 12000f, ap); // (1.1: the steps live, uniforms of the march)
 		// cirrus: wraps in its own rotated frame (streak axis fixed in the world), so the period stays exact
 		double ca = Math.cos(CIRRUS_AXIS), sa = Math.sin(CIRRUS_AXIS);
