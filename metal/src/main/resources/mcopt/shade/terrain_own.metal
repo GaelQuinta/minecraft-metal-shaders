@@ -150,6 +150,60 @@ static inline float soPbrGgx(float3 n, float3 v, float3 l, float alpha) {
 }
 
 
+#if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float3 n,
+	constant ShadeFrame &sf, float phaseOffset) {
+	uint2 grain = uint2(grainCoord);
+	// Stagger the pulses using a stable per-grain offset.
+	int3 blockPos = int3(sf.cameraBlock.xyz) + int3(floor(p + sf.cameraFract.xyz - n * 0.01));
+	uint hash = uint(blockPos.x) * 73856093u ^ uint(blockPos.y) * 19349663u ^ uint(blockPos.z) * 83492791u
+		^ (grain.x + 16u * grain.y) * 2654435761u;
+	hash ^= hash >> 16u;
+	hash *= 2246822519u;
+	hash ^= hash >> 13u;
+	if ((hash & 3u) != 0u) return 0.0;
+	float grainPhase = float((hash >> 8u) & 255u) / 256.0;
+	float viewOffset = dot(normalize(-p + n * 1e-4), float3(0.71, 0.19, 0.52)) * 1.25;
+	float phase = abs(fract(grainPhase + phaseOffset + viewOffset) - 0.5);
+	float pulse = 1.0 - smoothstep(0.025, 0.14, phase);
+	if (pulse <= 0.0) return 0.0;
+	// Three edge planes form an equilateral facet. The grain hash chooses a fixed quarter turn.
+	float2 facet = fract(grainCoord) - 0.5;
+	facet = (hash & 4u) != 0u ? facet.yx : facet;
+	facet.x = (hash & 8u) != 0u ? -facet.x : facet.x;
+	float edge = max(-facet.x, 0.5 * facet.x + 0.8660254 * abs(facet.y));
+	float spot = 1.0 - smoothstep(0.13, 0.19, edge);
+	return pulse * mix(spot, 1.0, smoothstep(0.24, 0.75, grainFootprint));
+}
+
+static __attribute__((noinline)) float soGemSparkle(float2 uv, float2 du, float2 dv, float2 atlasSize,
+	float3 p, float distanceSq, float rangeSq, float3 n, constant ShadeFrame &sf, constant ShadeLook &sl, texture2d<float> masks) {
+	float footprint = max(length(du * atlasSize), length(dv * atlasSize));
+	if (footprint >= 16.0) return 0.0;
+	uint cellSize = uint(atlasSize.x) / masks.get_width();
+	float2 atlasPixel = clamp(uv * atlasSize, 0.0, atlasSize - 1e-3);
+	uint2 cell = uint2(atlasPixel) / cellSize;
+	uint4 entry = uint4(round(masks.read(cell) * 255.0));
+	if (entry.x == 0u) return 0.0;
+	float grainScale = 16.0 / float(entry.w);
+	float grainFootprint = footprint * grainScale;
+	float footprintFade = 1.0 - smoothstep(0.8, 2.0, grainFootprint);
+	if (footprintFade <= 0.0) return 0.0;
+
+	float2 maskPixel = atlasPixel - float2(cell * cellSize) + float2(entry.yz);
+	float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w);
+	if (pulse <= 0.0) return 0.0;
+
+	float2 origin = float2(0.0, float(uint(atlasSize.y) / cellSize + (entry.x - 1u) * 16u));
+	float2 maskUV = (origin + clamp(maskPixel, 0.5, float(entry.w) - 0.5)) / float2(masks.get_width(), masks.get_height());
+	constexpr sampler maskSampler(filter::linear, address::clamp_to_edge);
+	float mask = masks.sample(maskSampler, maskUV, level(0.0)).r;
+	if (mask < 0.12) return 0.0;
+	float weight = mask * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
+	return 3.0 * pulse * weight;
+}
+#endif
+
 // (1.2.9, issue #68) What the translucent stage draws for glass, ice, slime, honey (and M1's water stand-in): not inlined in the
 // translucent stage with the water module (SO_OTHER_ATTR), so its code doesn't weigh on every water pixel (priced 0.6-0.9 ms over the
 // sea on an M4, notes/2026-11-23); the opaque stages keep it inline, as before. dims / netherLit as the caller found them.
@@ -159,7 +213,7 @@ static inline float soPbrGgx(float3 n, float3 v, float3 l, float alpha) {
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
-	float4 texel, half3 albedo, half3 tint, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float4 texel, half3 albedo, half3 tint, float sparkle, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half3 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -247,7 +301,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 #ifdef SHADE_DYNLIGHT
-		radiance += float3(wetAlbedo) * sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
+		float3 dynamicLight = sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
+		radiance += float3(wetAlbedo) * dynamicLight;
 #endif
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		if (pbr) {
@@ -285,6 +340,21 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			}
 			float emission = materialS.a; // CPU decoded labPBR A=255 to zero before filtering
 			radiance += float3(albedo)*sf.ambientBlock.xyz*(emission*4.0*sl.user3.w);
+		}
+#endif
+#if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+		if (sparkle > 0.0) {
+			float3 incident = float3(0.0);
+			if (blockLight > 0.0h)
+				incident += sf.ambientBlock.xyz * float(shadeBlockCurve(blockLight, sl.fantasy.z));
+			if (!dims && skyLight > 0.0h && shadow > 0.0h)
+				incident += 0.35 * float3(shadeLit2Direct(n, skyLight, shadow, false, false, sf, sl));
+#ifdef SHADE_DYNLIGHT
+			incident += dynamicLight;
+#endif
+			float visibility = smoothstep(0.008, 0.035, max3(incident.r, incident.g, incident.b));
+			float3 hue = sqrt(float3(albedo) / max(0.02, float(max3(albedo.r, albedo.g, albedo.b))));
+			radiance += min(incident, float3(0.55)) * mix(float3(1.0), hue, 0.25) * (sparkle * visibility);
 		}
 #endif
 		// Light sources until a material mask: at block light 14-15, bright warm texels (torch and lantern flames, glowstone, lava,
@@ -398,7 +468,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 #else
 	const bool pbr = false;
 #endif
-	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb),
+	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), 0.0,
 		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -823,6 +893,19 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	}
 #else
 	{
+	float sparkle = 0.0;
+#if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+	if (!SO_CUTOUT && !thin && debug == 0 && sl.gradeOutInv[0].w > 0.0) {
+		float range = sl.gradeOutInv[2].w;
+		float distanceSq = dot(p, p), rangeSq = range * range;
+		bool lit = blockLight > 0.0h || (!dims && skyLight > 0.0h && shadow > 0.0h);
+#ifdef SHADE_DYNLIGHT
+		lit |= dl.info.x > 0u;
+#endif
+		if (lit && distanceSq < rangeSq)
+			sparkle = soGemSparkle(uv, pbrDu, pbrDv, float2(t.TextureSize), p, distanceSq, rangeSq, float3(n), sf, sl, sr.oreMask);
+	}
+#endif
 	radiance = shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo,
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		pbr,
@@ -835,7 +918,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 		half3(0.0h),
 #endif
-		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
+		sparkle, skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else

@@ -197,6 +197,7 @@ public final class ShadeLook {
 	private boolean snapExposure = true;
 	private boolean snapped;
 	private float dt;
+	private double gemSparklePhase;
 	private int features;
 	private int frames;
 
@@ -578,6 +579,15 @@ public final class ShadeLook {
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
 		putRows(b, GRADE_OUT_INV, this.gradeOutInv);
+		// The inverse matrices consume xyz. Pack the sparkle controls in their spare lanes.
+		float gemStrength = ShadePbr.oreStrength();
+		if (gemStrength > 0f) {
+			// Integrating speed keeps the phase continuous when the slider changes.
+			this.gemSparklePhase = (this.gemSparklePhase + this.dt * 0.55 * ShadePbr.gemSparkleSpeed()) % 1.0;
+		}
+		b.putFloat(GRADE_IN_INV + 12, (float) this.gemSparklePhase);
+		b.putFloat(GRADE_OUT_INV + 12, gemStrength);
+		b.putFloat(GRADE_OUT_INV + 44, ShadePbr.oreRange());
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
 		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
