@@ -37,6 +37,14 @@
 #define SHADE_ENT_DL_ARGS
 #endif
 
+#if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
+#define SHADE_ENT_CL_PARAMS , constant ShadeColorLights &cl, texture3d<float> clFine
+#define SHADE_ENT_CL_ARGS , mcoptCL, mcoptCLFine
+#else
+#define SHADE_ENT_CL_PARAMS
+#define SHADE_ENT_CL_ARGS
+#endif
+
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
@@ -68,13 +76,13 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
 #ifdef MCOPT_GI
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_GI_PARAMS
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_GI_PARAMS
 #ifdef MCOPT_GI_ENTITY
                                , thread ShadeEntityGi &gi
 #endif
                                ) {
 #else
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS) {
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS) {
 #endif
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
@@ -166,11 +174,20 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 #ifdef MCOPT_HAND
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
-			, 1.0, float3(0.0), weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+			, 1.0, float3(0.0), 0.0h, false, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
 #endif
 		);
 #else
-		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p
+		half weak = 0.0h;
+#ifdef SHADE_COLOR_LIGHT
+		if (L.dt.z > 0.0 && block > 0.0h && sky < half(5.0 / 15.0)) {
+			float3 local = p + f.cameraFract.xyz;
+			float3 base = floor(local);
+			float coverage = shadeClWeakAt(cl, clFine, int3(f.cameraBlock.xyz) + int3(base), local - base, float(block), float(sky));
+			weak = shadeCaveWeakBlend(sky, half(coverage), L);
+		}
+#endif
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p, weak, false
 #ifdef MCOPT_GI_ENTITY
 			, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
 #endif
@@ -189,7 +206,16 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 #ifdef MCOPT_HAND
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L);
 #else
-		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p);
+		half weak = 0.0h;
+#ifdef SHADE_COLOR_LIGHT
+		if (L.dt.z > 0.0 && block > 0.0h && sky < half(5.0 / 15.0)) {
+			float3 local = p + f.cameraFract.xyz;
+			float3 base = floor(local);
+			float coverage = shadeClWeakAt(cl, clFine, int3(f.cameraBlock.xyz) + int3(base), local - base, float(block), float(sky));
+			weak = shadeCaveWeakBlend(sky, half(coverage), L);
+		}
+#endif
+		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p, weak);
 #endif
 #endif
 		// (FT2.7, audit idx 74) a lightning flash lights mobs, players and chests like the terrain (weather_surface.metal shadeWxFlash):
@@ -212,14 +238,15 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	// dynamic level at the player.
 #ifdef MCOPT_GI
 	if (kind != SHADE_ENT_HAND) {
-		float3 moving = float3(albedo) * f.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+		float3 moving = float3(albedo) * shadeCaveDynamicColor(sky, f, L) * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
 		radiance += moving;
 #ifdef MCOPT_GI_ENTITY
 		if (weight > 0.0 && (uint(L.giControl.y) & 4u) != 0) replaced += moving;
 #endif
 	}
 #else
-	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * f.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * shadeCaveDynamicColor(sky, f, L)
+		* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
 #endif
 #endif
 #ifdef MCOPT_HAND

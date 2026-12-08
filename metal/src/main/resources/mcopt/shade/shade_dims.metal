@@ -140,7 +140,7 @@ static float3 shadeLitDimsExtra(half3 albedo, half3 n, half shadow, bool thin, b
 static float3 shadeLitDims(half3 albedo, half3 n, half block, half shadow, bool thin, bool foliage, float3 p, constant ShadeFrame &f,
 #ifdef MCOPT_GI
                            constant ShadeLook &L, thread float3 *replaced = nullptr, bool traceBlock = false) {
-	return shadeLit2(albedo,n,half(0),block,half(0),thin,foliage,f,L,1.0,p,replaced,traceBlock)
+	return shadeLit2(albedo,n,half(0),block,half(0),thin,foliage,f,L,1.0,p,0.0h,false,replaced,traceBlock)
 	     + shadeLitDimsExtra(albedo,n,shadow,thin,foliage,p,f,L,(f.flags.x == SHADE_DIM_END || traceBlock) ? replaced : nullptr);
 #else
                            constant ShadeLook &L) {

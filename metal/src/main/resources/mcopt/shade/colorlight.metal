@@ -22,7 +22,8 @@
 // Two cascades, each a toroidal 3D texture (RGBA8: a channel's level as (level + 16) x 8, 0 = no light; a cell's texel is its world
 // coordinates modulo the texture's size, so the windows follow the camera without moving data): fine, a cell per block over 16 x 8 x
 // 16 sections around the camera (256 x 128 x 256 blocks); coarse, a cell per 4^3 blocks over 12 x 4 x 12 coarse sections of 64 blocks
-// (768 x 256 x 768), for what is past the fine one up to the render distance. The shading reads each with one hardware-filtered
+// (768 x 256 x 768), for what is past the fine one up to the render distance. Fine alpha keeps two unboosted source levels.
+// The shading reads each with one hardware-filtered
 // sample. Only the 16^3-cell slots near a coloured light are spread (ColorLights: the rest hold no colour). An opaque cell holds the
 // light on its faces (its brightest open neighbour's, less one) but passes none on, so the filtering next to a wall keeps the light.
 #ifndef MCOPT_SHADE_COLORLIGHT
@@ -32,13 +33,19 @@ using namespace metal;
 
 // Byte layout = ColorLights.header (80 bytes).
 struct ShadeColorLights {
-	int4 fineMin;    // xyz the fine window's first section (world section coordinates), w 1 = on
-	int4 fineDim;    // xyz sections per axis, w 0
+	int4 fineMin;    // xyz the fine window's first section (world section coordinates), w active channel bits
+	int4 fineDim;    // xyz sections per axis, w bit 0 RGB, bit 1 weak emission
 	int4 coarseMin;  // xyz the coarse window's first coarse section (64-block units), w the coarse slots' first cell (fine slots x 4096)
-	int4 coarseDim;  // xyz coarse sections per axis, w 0
-	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w 0
+	int4 coarseDim;  // xyz coarse sections per axis, w bit 0 RGB
+	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w Cave look active
 };
 
+#define SHADE_CL_WEAK_ID 144u
+#define SHADE_CL_BERRY_ID 208u
+#define SHADE_CL_SKIP_RGB (1u << 30)
+#define SHADE_CL_SKIP_GLOW (1u << 29)
+#define SHADE_CL_NO_GLOW_SEED (1u << 28)
+#define SHADE_CL_SLOT_MASK ((1u << 28) - 1u)
 #define SHADE_CL_BIAS 16.0
 #define SHADE_CL_DARK_BELOW ((SHADE_CL_BIAS - 3.0) * 8.0) // a cell whose brightest channel is under level -3 holds no light
 
@@ -78,6 +85,27 @@ static inline uint shadeClCell(int3 v) { // within its section: the palette's or
 	return uint((l.y * 16 + l.z) * 16 + l.x);
 }
 
+// Keep the maximum of each source family and spread both, even through cells where one is brighter.
+static inline uint2 shadeClSourceLevels(uint alpha) {
+	return uint2(alpha & 15u, alpha >> 4); // ordinary, weak
+}
+
+static inline uint shadeClSpreadSource(uint2 incoming, uint damp, uint emission, bool weak) {
+	uint2 spread = max(incoming, uint2(damp)) - damp;
+	uint2 levels = max(spread, weak ? uint2(0u, emission) : uint2(emission, 0u));
+	return levels.x | (levels.y << 4);
+}
+
+static inline float shadeClWeakCoverage(float2 levels, float blockLevel) {
+	// UV2 carries the full falloff for weak levels, even when the duplicate flood misses a tap.
+	// Above level 7, only a confirmed stronger weak source (glow berries) extends that range.
+	float ceiling = max(7.0f, levels.y) + 0.5f * saturate(levels.y - 7.0f);
+	float weak = 1.0f - smoothstep(ceiling, ceiling + 1.0f, blockLevel);
+	// Fade out weak treatment as ordinary light approaches the baked level. Allow half a
+	// level for differences between vanilla's vertex light and the volume's interpolation.
+	return weak * (1.0f - smoothstep(0.0f, max(0.5f, blockLevel - 0.5f), levels.x));
+}
+
 #ifdef SHADE_CL_KERNELS
 // One step of the spread for the cells of the listed slots (threadgroups of 8^3: eight a slot). list: per entry the slot, bit 31
 // set for a coarse one. A cell reads its six neighbours as they are now (other threads may have written theirs this step: either
@@ -87,7 +115,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
                            texture3d<float, access::read_write> fineTex [[texture(0)]], texture3d<float, access::read_write> coarseTex [[texture(1)]]) {
 	uint tg = tg3.x, entry = list[tg >> 3], brick = tg & 7u;
 	bool coarse = (entry >> 31) != 0u;
-	int slot = int(entry & 0x7FFFFFFFu);
+	int slot = int(entry & SHADE_CL_SLOT_MASK);
 	int4 mn = coarse ? H.coarseMin : H.fineMin, dm = coarse ? H.coarseDim : H.fineDim;
 	uint base = coarse ? uint(H.coarseMin.w) : 0u;
 	int3 size = dm.xyz * 16;
@@ -96,7 +124,10 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 	int3 l = int3(brick & 1u, (brick >> 1) & 1u, brick >> 2) * 8 + int3(tid);
 	int3 v = ws * 16 + l;
 	uint id = ids[base + uint(slot) * 4096u + shadeClCell(v)];
+	bool rgb = (entry & SHADE_CL_SKIP_RGB) == 0u;
+	bool glow = (entry & SHADE_CL_SKIP_GLOW) == 0u;
 	uint3 m = uint3(0u);
+	uint2 source = uint2(0u);
 	const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
 	uint own = base + uint(slot) * 4096u;
 	int3 tex0 = sc * 16;
@@ -116,18 +147,32 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 		}
 		if (nid == 15u) continue;
 		float4 c = coarse ? coarseTex.read(t) : fineTex.read(t);
-		m = max(m, uint3(rint(c.rgb * 255.0)));
+		if (rgb) m = max(m, uint3(rint(c.rgb * 255.0)));
+		if (glow) source = max(source, shadeClSourceLevels(uint(rint(c.a * 255.0))));
 	}
-	uint step = (id >= 1u && id <= 14u ? id : 1u) * (coarse ? 4u : 1u) * 8u;
-	uint3 r = select(m - step, uint3(0u), m < step);
-	if (id >= 16u) {
-		float4 c = SHADE_CL_CLASS[min((id - 16u) >> 4, 7u)];
-		float lv = max(float((id - 16u) & 15u), c.w);
-		r = max(r, uint3(clamp((lv + SHADE_CL_BIAS + c.xyz) * 8.0, 0.0, 255.0)));
-	}
-	if (float(max(r.x, max(r.y, r.z))) < SHADE_CL_DARK_BELOW) r = uint3(0u);
+	uint damp = (id >= 1u && id <= 14u ? id : 1u) * (coarse ? 4u : 1u);
+	bool glowSource = id >= SHADE_CL_WEAK_ID;
+	bool berry = id >= SHADE_CL_BERRY_ID;
+	uint emission = glowSource && !berry ? (id - SHADE_CL_WEAK_ID) & 7u : id & 15u;
 	uint3 t = uint3(sc * 16 + l);
-	float4 o = float4(float3(r) * (1.0 / 255.0), 0.0);
+	float4 o = float4(0.0);
+	if (!rgb || (!coarse && !glow && (H.fineMin.w & 2) != 0)) o = coarse ? coarseTex.read(t) : fineTex.read(t);
+	if (rgb) {
+		uint step = damp * 8u;
+		uint3 r = select(m - step, uint3(0u), m < step);
+		if (id >= 16u) {
+			uint cls = berry ? 0u : glowSource ? (id - SHADE_CL_WEAK_ID) >> 3 : (id - 16u) >> 4;
+			float4 c = SHADE_CL_CLASS[min(cls, 7u)];
+			float lv = max(float(emission), c.w);
+			r = max(r, uint3(clamp((lv + SHADE_CL_BIAS + c.xyz) * 8.0, 0.0, 255.0)));
+		}
+		if (float(max(r.x, max(r.y, r.z))) < SHADE_CL_DARK_BELOW) r = uint3(0u);
+		o.rgb = float3(r) * (1.0 / 255.0);
+	}
+	if (glow) {
+		uint seed = id >= 16u && (entry & SHADE_CL_NO_GLOW_SEED) == 0u ? emission : 0u;
+		o.a = float(shadeClSpreadSource(source, damp, seed, glowSource)) * (1.0 / 255.0);
+	}
 	if (coarse) coarseTex.write(o, t);
 	else fineTex.write(o, t);
 }
@@ -138,26 +183,55 @@ kernel void shade_cl_clear(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
                            texture3d<float, access::read_write> fineTex [[texture(0)]], texture3d<float, access::read_write> coarseTex [[texture(1)]]) {
 	uint tg = tg3.x, entry = list[tg >> 3], brick = tg & 7u;
 	bool coarse = (entry >> 31) != 0u;
-	int slot = int(entry & 0x7FFFFFFFu);
+	int slot = int(entry & SHADE_CL_SLOT_MASK);
 	int4 dm = coarse ? H.coarseDim : H.fineDim;
 	int3 sc = int3(slot % dm.x, slot / (dm.x * dm.z), (slot / dm.x) % dm.z);
 	uint3 t = uint3(sc * 16 + int3(brick & 1u, (brick >> 1) & 1u, brick >> 2) * 8 + int3(tid));
-	if (coarse) coarseTex.write(float4(0.0), t);
-	else fineTex.write(float4(0.0), t);
+	float4 value = float4(0.0);
+	if ((entry & (SHADE_CL_SKIP_RGB | SHADE_CL_SKIP_GLOW)) != 0u) {
+		float4 prev = coarse ? coarseTex.read(t) : fineTex.read(t);
+		if ((entry & SHADE_CL_SKIP_RGB) != 0u) value.rgb = prev.rgb;
+		if ((entry & SHADE_CL_SKIP_GLOW) != 0u) value.a = prev.a;
+	}
+	if (coarse) coarseTex.write(value, t);
+	else fineTex.write(value, t);
 }
 #else
 
-// The cascade's light at a point, one hardware-filtered sample: xyz the light per channel (2^(level - 15): 1 at level 15), 0 where
-// none. qi + qf: the point in blocks (qi integer); the texel is the cell's world coordinates modulo the texture (toroidal: the
-// sampler repeats).
-static float3 shadeClSample(constant ShadeColorLights &H, texture3d<float> tex, int3 qi, float3 qf, bool coarse) {
+// Decode the two source levels before interpolating, so ordinary evidence fades with its footprint.
+static float2 shadeClFineSources(texture3d<float> tex, float3 c, int3 sz) {
+	float3 grid = c - 0.5;
+	int3 low = int3(floor(grid));
+	float3 frac = grid - float3(low);
+	float2 levels = float2(0.0);
+	for (uint i = 0u; i < 8u; i++) {
+		int3 offset = int3(i & 1u, (i >> 1) & 1u, i >> 2);
+		float3 w = select(1.0 - frac, frac, offset != 0);
+		float weight = w.x * w.y * w.z;
+		if (weight <= 0.0) continue;
+		uint3 t = uint3((low + offset) & (sz - 1));
+		uint2 local = shadeClSourceLevels(uint(rint(tex.read(t).a * 255.0)));
+		levels += weight * float2(local);
+	}
+	return levels;
+}
+
+// One hardware-filtered RGB sample; xyz are in 2^(level - 15), or zero for no light.
+static float4 shadeClSample(constant ShadeColorLights &H, texture3d<float> tex, int3 qi, float3 qf, bool coarse, float blockLevel) {
 	int4 dm = coarse ? H.coarseDim : H.fineDim;
 	int3 sz = dm.xyz * 16;
 	// (2.0.1 opt) fine dims (16, 8, 16) * 16 = (256, 128, 256) are powers of two: bitwise mask avoids 3 integer divisions per vertex
 	float3 c = coarse ? float3(shadeClMod(qi >> 2, sz)) + (float3(qi & 3) + qf) * 0.25 : float3(qi & (sz - 1)) + qf;
 	constexpr sampler s(filter::linear, address::repeat, coord::normalized);
-	float3 lv = tex.sample(s, c / float3(sz)).rgb * (255.0 / 8.0) - SHADE_CL_BIAS;
-	return max(lv.x, max(lv.y, lv.z)) < -2.5 ? float3(0.0) : exp2(lv - 15.0);
+	float4 sample = tex.sample(s, c / float3(sz));
+	float3 lv = sample.rgb * (255.0 / 8.0) - SHADE_CL_BIAS;
+	float3 rgb = (dm.w & 1) == 0 || max(lv.x, max(lv.y, lv.z)) < -2.5 ? float3(0.0) : exp2(lv - 15.0);
+	float coverage = 0.0;
+	if (blockLevel > 0.0) {
+		float2 sources = (dm.w & 2) != 0 && sample.a > 0.0 ? shadeClFineSources(tex, c, sz) : float2(0.0);
+		coverage = shadeClWeakCoverage(sources, blockLevel);
+	}
+	return float4(rgb, coverage);
 }
 
 // How far point qi (blocks) is inside a window (blocks per section unit u), in blocks: < 0 outside.
@@ -166,29 +240,49 @@ static inline float shadeClInside(int3 qi, int4 mn, int4 dm, int u) {
 	return float(min(min(min(lo.x, lo.z), min(hi.x, hi.z)), min(lo.y, hi.y)));
 }
 
+// Weak-source attribution for receivers that need the block-light response without the RGB volume.
+static float shadeClWeakAt(constant ShadeColorLights &H, texture3d<float> fineTex, int3 qi, float3 qf,
+                          float block, float sky) {
+	if (H.tune.w <= 0.0 || block < 0.02 || sky >= 5.0 / 15.0) return 0.0;
+	float level = block * 15.0;
+	float fallback = shadeClWeakCoverage(float2(0.0), level);
+	if ((H.fineDim.w & 2) == 0) return fallback;
+	float weight = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / max(H.tune.z, 1.0));
+	if (weight <= 0.0) return fallback;
+	return mix(fallback, shadeClSample(H, fineTex, qi, qf, false, level).a, weight);
+}
+
 // What the coloured light adds to a surface's block-light term, in the units shadeLit2's torch term uses (times albedo x
 // ShadeFrame.ambientBlock), at point qi + qf (blocks, qi integer: own terrain's vertex stage evaluates it at each vertex, as vanilla
 // lights its vertices; shade_own_fs adds it per pixel), block its vanilla block light 0..1. Where the light reaching it is a torch's,
 // nothing; where it is a coloured light's, the torch term turned into that colour at the same brightness, and for the lights that
 // spread brighter than vanilla (SHADE_CL_CLASS w) the extra light in their colour. Away from such lights, or where vanilla's light
-// is clearly brighter than the volume's (a light it doesn't know yet), nothing.
-static float3 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> fineTex, texture3d<float> coarseTex, int3 qi, float3 qf,
-                                float block) {
-	if (H.fineMin.w == 0 || H.tune.x <= 0.0 || block < 0.02) return float3(0.0);
+// is clearly brighter than the volume's (a light it doesn't know yet), nothing. Alpha is the weak share.
+static float4 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> fineTex, texture3d<float> coarseTex, int3 qi, float3 qf,
+                                float block, float sky) {
+	float bl = block * 15.0;
+	float weakLevel = H.tune.w > 0.0 && sky < 5.0 / 15.0 ? bl : 0.0;
+	float fallback = weakLevel > 0.0 ? shadeClWeakCoverage(float2(0.0), weakLevel) : 0.0;
+	if (H.fineMin.w == 0 || (H.tune.x <= 0.0 && (H.fineMin.w & 2) == 0) || block < 0.02)
+		return float4(0.0, 0.0, 0.0, fallback);
 	float band = max(H.tune.z, 1.0);
 	float wFine = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / band);
-	float3 L = 0.0;
-	if (wFine > 0.0 && H.fineDim.w != 0) L = shadeClSample(H, fineTex, qi, qf, false) * wFine;
+	float3 L = float3(0.0);
+	float weak = fallback;
+	if (wFine > 0.0 && H.fineDim.w != 0) {
+		float4 fine = shadeClSample(H, fineTex, qi, qf, false, weakLevel);
+		L = fine.rgb * wFine;
+		weak = mix(fallback, fine.a, wFine);
+	}
 	if (wFine < 1.0 && H.coarseDim.w != 0) {
 		float wCoarse = saturate(shadeClInside(qi, H.coarseMin, H.coarseDim, 64) / (2.0 * band));
-		if (wCoarse > 0.0) L += shadeClSample(H, coarseTex, qi, qf, true) * (wCoarse * (1.0 - wFine));
+		if (wCoarse > 0.0) L += shadeClSample(H, coarseTex, qi, qf, true, 0.0).rgb * (wCoarse * (1.0 - wFine));
 	}
 	float lmax = max(L.x, max(L.y, L.z));
-	if (lmax <= 1e-6) return float3(0.0);
+	if (lmax <= 1e-6 || H.tune.x <= 0.0) return float4(0.0, 0.0, 0.0, weak);
 	float level = 15.0 + log2(lmax);
 	float3 hue = L / lmax;
 	float3 tint = hue / max(dot(hue, SHADE_CL_LUMW), 1e-3);
-	float bl = block * 15.0;
 	// how surely the surface's own block light is these lights': full while their level is within one of it, none once vanilla's is
 	// three brighter (a torch the volume doesn't hold yet: a section not read, past the window)
 	float w = saturate(1.0 - (bl - level - 1.0) * 0.5) * H.tune.x;
@@ -204,7 +298,7 @@ static float3 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> f
 		float sat = saturate((1.0 - min(hue.x, min(hue.y, hue.z))) * 2.0);
 		add += max(Fc - F, 0.0) * sat * H.tune.y * H.tune.x * tint;
 	}
-	return add;
+	return float4(add, weak);
 }
 #endif
 #endif

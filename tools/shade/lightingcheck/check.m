@@ -12,9 +12,11 @@ static void check(BOOL ok,const char *why){if(!ok){fprintf(stderr,"FAIL %s\n",wh
 static void complete(id<MTLCommandBuffer> cb){[cb commit];[cb waitUntilCompleted];check(cb.status==MTLCommandBufferStatusCompleted,cb.error.description.UTF8String);}
 static NSData *readData(NSString *path){NSData *d=[NSData dataWithContentsOfFile:path];check(d!=nil,path.UTF8String);return d;}
 static NSString *source(NSString *path){return [[NSString alloc] initWithData:readData(path) encoding:NSUTF8StringEncoding];}
-static id<MTLLibrary> library(NSString *folder,NSString *probe){
+static id<MTLLibrary> library(NSString *folder,NSString *probe,BOOL current){
  NSError *error=nil;MTLCompileOptions *opts=[MTLCompileOptions new];opts.languageVersion=MTLLanguageVersion3_0;
- id<MTLLibrary> lib=[dev newLibraryWithSource:[source([folder stringByAppendingPathComponent:@"post.metal"]) stringByAppendingString:source(probe)] options:opts error:&error];
+ NSString *probes=source(probe);
+ if(current)probes=[@"\n#define LIGHTINGCHECK_CURRENT_CAVES\n" stringByAppendingString:probes];
+ id<MTLLibrary> lib=[dev newLibraryWithSource:[source([folder stringByAppendingPathComponent:@"post.metal"]) stringByAppendingString:probes] options:opts error:&error];
  check(lib!=nil,error.description.UTF8String);return lib;
 }
 static id<MTLComputePipelineState> pipeline(id<MTLLibrary> lib,NSString *name){NSError *error=nil;
@@ -25,13 +27,17 @@ static void sizes(id<MTLLibrary> lib,NSData *packed){NSError *error=nil;MTLCompu
  check(FRAME>0&&LOOK>0,"ShadeFrame and ShadeLook among the probe's buffers");
  if(packed.length!=FRAME+LOOK+96){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 96 are %d + %d + 96\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
 }
-static double render(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu){
+static double renderWithTexture(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu,id<MTLTexture> tex){
  const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+96,"uniform size");
  id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
  [e setComputePipelineState:p];[e setBuffer:out offset:0 atIndex:0];[e setBytes:u+FRAME+LOOK length:96 atIndex:1];
  [e setBytes:u length:FRAME atIndex:16];[e setBytes:u+FRAME length:LOOK atIndex:17];if(gpu)[e setBuffer:gpu offset:0 atIndex:18];
+ if(tex)[e setTexture:tex atIndex:0];
  [e dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];complete(cb);
  return (cb.GPUEndTime-cb.GPUStartTime)*1000;
+}
+static double render(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu){
+ return renderWithTexture(p,uniforms,out,count,gpu,nil);
 }
 static float lum(const float *p){return .2126f*p[0]+.7152f*p[1]+.0722f*p[2];}
 static void initGpu(id<MTLBuffer> gpu,float ex){memset(gpu.contents,0,512);float *f=gpu.contents;f[44]=f[45]=f[46]=ex;f[47]=log2f(ex);}
@@ -47,11 +53,11 @@ static double median(NSArray<NSNumber *> *a){NSArray *s=[a sortedArrayUsingSelec
 int main(int argc,const char **argv){@autoreleasepool{
  check(argc==4,"fixture folder, probe source, mode");dev=MTLCreateSystemDefaultDevice();check(dev!=nil,"Metal device");queue=[dev newCommandQueue];
  NSString *folder=@(argv[1]),*probe=@(argv[2]);BOOL perf=strcmp(argv[3],"perf")==0;
- id<MTLLibrary> lib=library(folder,probe);sizes(lib,readData([folder stringByAppendingPathComponent:@"outdoor-current.bin"]));
+ id<MTLLibrary> lib=library(folder,probe,YES);sizes(lib,readData([folder stringByAppendingPathComponent:@"outdoor-current.bin"]));
  id<MTLComputePipelineState> p=pipeline(lib,@"probe"),display=pipeline(lib,@"displayProbe"),meter=pipeline(lib,@"shade_exposure");
  NSString *baselineFolder=[folder stringByAppendingPathComponent:@"baseline"];
  BOOL baseline=[[NSFileManager defaultManager] fileExistsAtPath:[baselineFolder stringByAppendingPathComponent:@"post.metal"]];
- id<MTLLibrary> oldlib=baseline?library(baselineFolder,probe):nil;
+ id<MTLLibrary> oldlib=baseline?library(baselineFolder,probe,NO):nil;
  id<MTLComputePipelineState> old=baseline?pipeline(oldlib,@"probe"):nil,oldMeter=baseline?pipeline(oldlib,@"shade_exposure"):nil;
  id<MTLBuffer> result=[dev newBufferWithLength:COUNT*16 options:MTLResourceStorageModeShared],gpu=[dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
  NSMutableArray *measurements=[NSMutableArray array];
@@ -87,6 +93,106 @@ int main(int argc,const char **argv){@autoreleasepool{
    [measurements addObject:@{@"scene":name,@"mode":mode?@"natural":@"current",@"exposure":@(ex),@"raw_indoor":@(lum(raw+7*4)),@"raw_outdoor":@(lum(raw+79*4)),@"hdr_indoor":@(lum(hdr+7*4)),@"hdr_outdoor":@(lum(hdr+79*4)),@"hdr_ratio":@(lum(hdr+79*4)/fmaxf(lum(hdr+7*4),1e-6))}];
   }
  }
+	// Same settled cave and histogram at both endpoints, with skylight varied by the light probe.
+	NSData *caveOff = readData([folder stringByAppendingPathComponent:@"cave-look-0.bin"]);
+	NSData *caveOn = readData([folder stringByAppendingPathComponent:@"cave-look-100.bin"]);
+	float caveBefore[COUNT * 4];
+	render(p, caveOff, result, COUNT, nil);
+	memcpy(caveBefore, result.contents, sizeof caveBefore);
+	render(p, caveOn, result, COUNT, nil);
+	const float *caveAfter = result.contents;
+	check(lum(caveAfter) < lum(caveBefore), "cave floor darkens");
+	check(lum(caveAfter + 16 * 4) > lum(caveBefore + 16 * 4), "level-5 torch pool brightens");
+	check(lum(caveAfter + 144 * 4) > lum(caveBefore + 144 * 4), "level-5 torch pool brightens on a west wall");
+	check(lum(caveAfter + 144 * 4) / lum(caveAfter + 16 * 4) < .75, "lit west cave face still has directional contrast");
+	for (int i = 0; i < COUNT; i++)
+		if (i % 16 >= 5) check(memcmp(caveAfter + i * 4, caveBefore + i * 4, 4 * sizeof(float)) == 0, "sky-lit surface preserved");
+	initGpu(gpu, 1); addBin(gpu, .005, 10000);
+	float caveExposure = expose(meter, caveOff, gpu);
+	initGpu(gpu, 1); addBin(gpu, .005, 10000);
+	check(expose(meter, caveOn, gpu) == caveExposure, "same histogram keeps cave exposure");
+	printf("OK cave diffuse, sky-lit surface parity and unchanged GPU exposure bounds\n");
+	id<MTLComputePipelineState> glow = pipeline(lib, @"caveGlowProbe");
+	float torchAndGlow[20];
+	render(glow, caveOn, result, 5, nil);
+	memcpy(torchAndGlow, result.contents, sizeof torchAndGlow);
+	NSData *torchLow = readData([folder stringByAppendingPathComponent:@"cave-torch-30.bin"]);
+	render(glow, torchLow, result, 5, nil);
+	const float *torchLowered = result.contents;
+	check(lum(torchLowered) < lum(torchAndGlow) * .5f, "torch slider still dims a level-7 torch contribution");
+	check(memcmp(torchLowered + 4, torchAndGlow + 4, 3 * sizeof(float)) == 0, "torch slider leaves weak light unchanged");
+	check(lum(torchAndGlow + 4) < lum(torchAndGlow) * .5f, "weak level-7 emission stays below torch spill at the same light level");
+	check(memcmp(torchLowered + 12, torchAndGlow + 12, 3 * sizeof(float)) == 0, "glow berries are independent at level 14");
+	check(lum(torchAndGlow + 12) < lum(torchAndGlow + 16), "berry light stays below the normal level-14 torch pool");
+	NSData *glowOff = readData([folder stringByAppendingPathComponent:@"cave-glow-0.bin"]);
+	render(glow, glowOff, result, 5, nil);
+	const float *glowLowered = result.contents;
+	check(memcmp(glowLowered, torchAndGlow, 3 * sizeof(float)) == 0, "weak glow slider leaves torch light unchanged");
+	float floorLuma = lum(glowLowered + 8);
+	float weakMin = (lum(glowLowered + 4) - floorLuma) / (lum(torchAndGlow + 4) - floorLuma);
+	check(fabsf(weakMin - .80f) < .01f, "zero weak glow retains 80 percent of the default weak contribution");
+	check(torchAndGlow[3] == .25f && torchAndGlow[7] == 0, "the downward cave ray suppresses aerial blend more strongly");
+	render(glow, caveOff, result, 5, nil);
+	const float *outside = result.contents;
+	check(outside[3] == 1 && outside[7] == 1 && memcmp(outside, outside + 4, 3 * sizeof(float)) == 0, "cave look zero ignores weak attribution and preserves aerial blend");
+	printf("OK weak emission and torch slider independence, and downward cave aerial blend\n");
+	id<MTLComputePipelineState> sourceProbe = pipeline(lib, @"caveSourceProbe");
+	MTLTextureDescriptor *sourceDesc = [MTLTextureDescriptor new];
+	sourceDesc.textureType = MTLTextureType3D;
+	sourceDesc.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	sourceDesc.width = sourceDesc.height = sourceDesc.depth = 4;
+	sourceDesc.storageMode = MTLStorageModeShared;
+	sourceDesc.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> sourceTexture = [dev newTextureWithDescriptor:sourceDesc];
+	check(sourceTexture != nil, "source attribution fixture texture");
+	uint8_t voxels[4][4][4][4] = {0};
+	for (int z = 0; z < 4; z++) for (int y = 0; y < 4; y++) {
+		voxels[z][y][0][3] = 14;
+		voxels[z][y][1][3] = 7 << 4;
+	}
+	[sourceTexture replaceRegion:MTLRegionMake3D(0,0,0,4,4,4) mipmapLevel:0 slice:0 withBytes:voxels bytesPerRow:16 bytesPerImage:64];
+	renderWithTexture(sourceProbe, caveOn, result, 13, nil, sourceTexture);
+	float sources[52];
+	memcpy(sources, result.contents, sizeof sources);
+	for (int i = 0; i < 7; i++) {
+		float coverage = sources[i * 4 + 3];
+		if (i == 1) check(coverage == 1, "isolated weak light uses caveGlow");
+		else if (i == 3 || i == 5) check(coverage > 0 && coverage < 1, "partial ordinary light blends into weak spill");
+		else check(coverage == 0, "confirmed torch and untracked level 8 use ordinary light");
+	}
+	check(sources[47] == 1 && sources[51] == 1 && lum(sources + 48) < lum(sources + 44),
+		"losing volume confirmation between baked levels 5 and 4 keeps weak light falling");
+	check(memcmp(sources, torchAndGlow, 3 * sizeof(float)) == 0
+		&& memcmp(sources + 4, torchAndGlow + 4, 3 * sizeof(float)) == 0, "volume attribution reaches diffuse lighting");
+	renderWithTexture(sourceProbe, glowOff, result, 11, nil, sourceTexture);
+	const float *sourceGlowOff = result.contents;
+	check(memcmp(sources, sourceGlowOff, 3 * sizeof(float)) == 0
+		&& memcmp(sources + 24, sourceGlowOff + 24, 3 * sizeof(float)) == 0, "weak glow cannot dim a competing torch");
+	check(sources[31] == 1 && sources[35] == 0, "adjacent lichen faces exercise different spill attribution");
+	for (int i = 7; i <= 9; i++) {
+		check(fabsf(lum(sources + i * 4) / lum(sources + 28) - 1) < .01f, "lichen self-light ignores ambiguous or smoothed samples");
+		check(fabsf(lum(sourceGlowOff + i * 4) / lum(sourceGlowOff + 28) - 1) < .01f, "lichen matches at zero glow");
+	}
+	check(lum(sourceGlowOff + 28) > floorLuma && lum(sourceGlowOff + 28) < lum(sources + 28), "lichen remains lit at zero glow");
+	check(memcmp(sources + 40, sources + 24, 3 * sizeof(float)) == 0, "strong baked light still lights the lichen");
+	renderWithTexture(sourceProbe, torchLow, result, 11, nil, sourceTexture);
+	const float *sourceTorchLow = result.contents;
+	check(lum(sourceTorchLow) < lum(sources) * .5f && lum(sourceTorchLow + 24) < lum(sources + 24) * .5f,
+		"torch slider dims both the mixed pool and its fringe");
+	check(memcmp(sourceTorchLow + 28, sources + 28, 3 * sizeof(float)) == 0, "lichen's own light is independent of Torch light");
+	printf("OK consistent level-7 lichen surfaces, weak glow minimum and ordinary light above level 7\n");
+	id<MTLComputePipelineState> air = pipeline(lib, @"caveAirProbe");
+	render(air, caveOn, result, 2, nil);
+	const float *airValues = result.contents;
+	check(airValues[0] == 0 && airValues[4] == 0 && airValues[5] == 1 && airValues[6] < 1,
+		"sealed cave has no aerial blend but long descending rays thin analytic haze");
+	NSData *hazeOn = readData([folder stringByAppendingPathComponent:@"cave-opening-haze-on.bin"]);
+	NSData *hazeOff = readData([folder stringByAppendingPathComponent:@"cave-opening-haze-off.bin"]);
+	render(air, hazeOn, result, 2, nil);
+	check(airValues[0] > airValues[4] && airValues[4] > 0, "live aerial haze at a cave opening is weaker down the shaft");
+	render(air, hazeOff, result, 2, nil);
+	check(airValues[0] == 0 && airValues[4] == 0, "distance haze zero disables the opening's aerial blend");
+	printf("OK cave source competition and live distance haze at an opening\n");
  // Compare the complete metering + HDR path across the slider, not just its uniform value.
  NSMutableArray *slider=[NSMutableArray array];float lastRatio=0;
  for(int percent=0;percent<=100;percent+=25){

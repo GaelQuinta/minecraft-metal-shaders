@@ -458,6 +458,11 @@ static __attribute__((noinline)) void shadeHazeEdgeSlow(float2 uv, float2 dsize,
 			float dy = pk.y / max(tLen, 1e-4);
 			float dR = shadeLayerDepth(ycEdge, dy, tLen, L.fogMisc.x, L.fogR.w);
 			float dM = shadeLayerDepth(ycEdge, dy, tLen, L.fogM.z, L.fogM.y);
+			if (L.dt.z > 0.0) {
+				float density = shadeCaveHazeDensity(dy, tLen, L);
+				dR *= density;
+				dM *= density;
+			}
 			float3 tauR = L.fogR.rgb * dR;
 			float tauM = L.fogM.x * dM;
 			float3 tau = tauR + tauM;
@@ -553,7 +558,16 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	} else {
 		c0 = scene.read(sp).rgb;
 	}
-	if (P.r.z > 0.0) c0 = shadeSharpen<LEAN>(scene, sp, c0, half(P.r.z));
+	if (P.r.z > 0.0) {
+		half amount = half(P.r.z);
+		if (d > 0.0 && L.dt.z > 0.0) {
+			// Reuse the clamped filter on lit cave texture. Fade out in near-black and on bright surfaces.
+			half y = shadeLumaH(c0);
+			half lit = saturate((y - 0.015h) * 40.0h) * saturate((0.5h - y) * 4.0h);
+			amount = saturate(amount * (1.0h + 0.5h * half(L.dt.z) * lit));
+		}
+		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount);
+	}
 	float3 c = float3(c0);
 	float3 T = float3(1.0);
 	bool hazeOn = (L.tier.y & SHADE_FEATURE_HAZE) != 0 && f.flags.x == SHADE_DIM_OVERWORLD && f.fogColor.a < 0.5;
@@ -747,6 +761,10 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		float mTerr = L.bloom.z * (1.0 - shadeLuma(T) * tv);
 		float m = L.bloom.x + ((vlEdge && vlFarSky) ? mix(mSky, mTerr, vlNearW) : (d > 0.0 ? mTerr : mSky));
 		bloomLum = shadeLuma(max(b, 0.0));
+		if (d > 0.0 && L.dt.z > 0.0) {
+			// Fade the low-HDR veil over the stone, keeping the halo where the bloom itself is bright.
+			m *= mix(1.0, 0.45 + 0.55 * smoothstep(0.08, 0.35, bloomLum), L.dt.z);
+		}
 		c = mix(c, b, saturate(m));
 	}
 	// (fantasy style, magic) The glowing mist: light that lives in the AIR between the camera and this pixel. It is added
@@ -780,6 +798,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	lum = float(lch) / ex;
 	if (lum < 0.04 && L.grade1.w > 0.0) { // (FT2.8, audit idx 39: elsewhere a mix by 0, the same pixel)
 		half rods = half((1.0 - smoothstep(0.004, 0.04, lum)) * L.grade1.w);
+		if (d > 0.0 && L.dt.z > 0.0) rods *= half(1.0 - saturate(2.0 * L.dt.z));
 		ch = mix(ch, half3(lch) * half3(0.72h, 0.88h, 1.3h), rods);
 		lch = shadeLumaH(ch);
 	}

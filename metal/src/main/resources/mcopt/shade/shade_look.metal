@@ -69,10 +69,10 @@ struct ShadeLook {
 	float4 exposureCfg;// 736  x EV below the reference, y EV above it (bounds), z adapt-up tau (s), w adapt-down tau (s)
 	float4 dimTint;    // 752  reserved
 	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
-	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z day index, w +1 morning / -1 evening
+	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z cave look strength at the eye, w +1 morning / -1 evening
 	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
-	float4 gradeIn[3];    // 816  rows of the scene grade + inset matrix (white balance, saturation, inset): c' = (dot(row_i, c))
-	float4 gradeOut[3];   // 864  rows of the outset matrix (applied after the curve)
+	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
+	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, first w glow lichen atlas v1
 	float4 gradeInInv[3]; // 912  inverse of gradeIn
 	float4 gradeOutInv[3];// 960  inverse of gradeOut
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
@@ -87,7 +87,7 @@ struct ShadeLook {
 	float4 look2b;        // 1120 rgb the sky's gain (sky_lut.metal: the sky, its reflections and the fog into it), w (candidate 8) the soft shadows' smallest penumbra radius in blocks (mcopt.shade.shadowMinBlur; shade_m2.metal shadeShadow2)
 	// (fantasy style, Fantasy.java; 0 = the other styles' exact numbers) x the soft terminator's softness 0..1 (shade_m2.metal
 	// shadeSunShape: 0 = max(N.L, 0)), y the violet fill the shaded side keeps (shadeLit2), z the block light's extra reach (its
-	// F(b) curve mixed toward a broad falloff), w 0
+	// F(b) curve mixed toward a broad falloff). w the weak placed-emitter strength for Cave look.
 	float4 fantasy;        // 1136
 	// (fantasy style, post) the display-space effects. x the scene grade's strength 0..1 (shadeSceneSplit: teal shadows, magenta
 	// midtones, gold highlights, on the exposed radiance before the tone curve), y the shadow toe's multiplier on grade2.w (the

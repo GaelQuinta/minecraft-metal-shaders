@@ -202,7 +202,7 @@ id<MTLBuffer> mc_dl_frame_buffer(void) {
 
 void mc_dl_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
-	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume: fragment buffers 20 and 21
+	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume and source attribution
 	DlState *s = dl ? dl : fb;
 	if (!r || !s) return;
 	id<MTLBuffer> b = s->ring[s->slot];
@@ -294,6 +294,8 @@ static void mc_cl_bind_render(id<MTLRenderCommandEncoder> r) {
 	[r setVertexTexture:s->fine atIndex:33];
 	[r setVertexTexture:s->coarse atIndex:34];
 	[r setVertexBytes:s->header length:CL_HEADER atIndex:15];
+	[r setFragmentTexture:s->fine atIndex:33];
+	[r setFragmentBytes:s->header length:CL_HEADER atIndex:15];
 }
 
 static id<MTLTexture> mc_cl_texture(Ctx *ctx, int w, int h, int d, bool write) {

@@ -286,7 +286,7 @@ public final class DynLights {
 	 * This frame's lights: gather, fade, pick, pack into the next ring slot (bound from now on), refresh the occupancy and
 	 * encode the visibility volumes (enc's frame command buffer, before the world passes).
 	 */
-	public static void frame(long ctx, long enc, CameraRenderState camera, ClientLevel level, float partial) {
+	public static void frame(long ctx, long enc, CameraRenderState camera, ClientLevel level, float partial, boolean cave) {
 		if (!init(ctx)) return;
 		long t0 = System.nanoTime();
 		float dt = lastNanos == 0 ? 0f : Math.min((t0 - lastNanos) / 1e9f, 0.25f);
@@ -482,7 +482,7 @@ public final class DynLights {
 			irrVoxels = 0;
 		}
 		cpuNanos = System.nanoTime() - t0;
-		ColorLights.frame(enc, level, camX, camY, camZ); // (1.2.8) the coloured light volume, same command buffer, before the world
+		ColorLights.frame(enc, level, camX, camY, camZ, cave); // (1.2.8) the coloured light volume, same command buffer, before the world
 		if (DynLightConfig.LOG && t0 - lastLog > 2_000_000_000L) {
 			lastLog = t0;
 			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: dynamic lights %d (of %d sources), %d volumes (%d computed), %d irradiance voxels, cpu %.3f ms (occupancy %.3f ms, %d sections filled, %d waiting)",
