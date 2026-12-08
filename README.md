@@ -255,6 +255,7 @@ by Noah Dunnagan, so a star on his repo is a nice thank-you too.
   sixthsurge, from its MIT-licensed snapshot `26c2906e` (`LICENSES/MIT-Photon.txt`). Other techniques credited in
   `NOTICE` (SE Natural Bloom, MJP's Catmull-Rom, public papers). No code from Complementary, BSL or SEUS: those were only studied.
 - Distant Horizons is LGPL and is not included; install it separately.
+- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (cave lighting, gem sparkles, moonlight reflections, glowing ores concept), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), and [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (DH TAA & PBR foliage improvements, testing and feedback).
 - Shader code and the harness: Apache-2.0. Not affiliated with Mojang or Microsoft.
 
 Made by Gael Quintanilla, with Claude (Anthropic) writing most of the code.
