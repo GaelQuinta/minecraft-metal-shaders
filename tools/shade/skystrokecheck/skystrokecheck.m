@@ -237,7 +237,7 @@ static int runView(id<MTLDevice> dev, id<MTLComputePipelineState> pipe, float *n
 //
 // The frame buffer is the game's ShadeFrame (1024 bytes) and the look buffer is the game's ShadeLook (1184 bytes).
 #define FRAME_SIZE 1024
-#define LOOK_SIZE 1184
+#define LOOK_SIZE 1280
 
 // A texture of w x h, filled with the given floats (the rows are w * comps floats each).
 static id<MTLTexture> makeTexture(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h, const float *fill, int comps) {

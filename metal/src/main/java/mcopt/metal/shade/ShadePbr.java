@@ -44,11 +44,17 @@ public final class ShadePbr {
 		List<Sprite> sprites = new ArrayList<>();
 		ShadeLook look = ShadeFrameUpdater.look();
 		Identifier glowLichen = Identifier.withDefaultNamespace("block/glow_lichen");
+		Identifier lavaStill = Identifier.withDefaultNamespace("block/lava_still");
+		Identifier lavaFlow = Identifier.withDefaultNamespace("block/lava_flow");
 		look.lichenRect(0f, 0f, 0f, 0f);
+		look.lavaStillRect(0f, 0f, 0f, 0f);
+		look.lavaFlowRect(0f, 0f, 0f, 0f);
 		for (var s : a.mcopt$adSprites()) {
 			sprites.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
 				((AtlasDoubleSpriteAccess) s).mcopt$adPadding(), s.contents().width(), s.contents().height()));
 			if (s.contents().name().equals(glowLichen)) look.lichenRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+			else if (s.contents().name().equals(lavaStill)) look.lavaStillRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+			else if (s.contents().name().equals(lavaFlow)) look.lavaFlowRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 		}
 		pending = new Atlas(a.mcopt$adWidth(), a.mcopt$adHeight(), a.mcopt$adMaxMip() + 1, List.copyOf(sprites));
 		attempted = false;

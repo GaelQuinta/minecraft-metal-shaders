@@ -2063,7 +2063,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 		float3 w = ov.shadePos - float3(g.CameraOffset);
 		float3 fw = floor(w);
 		ov.shadeColor = half4(clamp(shadeColorLightAt(clh, clFine, clCoarse, int3(fw) + int3(g.CameraBlockPos), w - fw,
-			float(ov.shadeLight.x), float(ov.shadeLight.y)), -8.0, 8.0));
+			float(ov.shadeLight.x), float(ov.shadeLight.y)), -16.0, 16.0));
 	} else if (F_VARY && clh.tune.w > 0.0) {
 		// The weak curve already goes to zero with UV2. Keep its share at one so
 		// a triangle ending at level zero cannot pick up a torch tail by interpolation.

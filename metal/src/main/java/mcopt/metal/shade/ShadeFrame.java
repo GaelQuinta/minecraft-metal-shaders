@@ -64,7 +64,7 @@ public final class ShadeFrame {
 	public float moonPhase = 1f;
 	public final ShadeSky.Result sky = new ShadeSky.Result();
 	public float sunIntensity, moonIntensity, mie = 1f;
-	public final float[] blockLight = {2.4f, 1.2f, 0.48f}; // torches: warm (~2700 K), strong near, falling off fast (shadeBlockCurve)
+	public final float[] blockLight = {3.8f, 1.62f, 0.38f}; // torches: rich warm amber (~2200 K), hot core, steep falloff (shadeBlockCurve)
 	private final float[] torch = new float[3];
 
 	/**

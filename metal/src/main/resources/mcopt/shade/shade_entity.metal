@@ -118,7 +118,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 	float ex = shadeExposure(f, g);
 	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow
 	if (kind == SHADE_ENT_PARTICLE && light.x > 0.99 && light.y > 0.99) {
-		float3 rad = float3(albedo) * float3(f.ambientBlock.xyz) * 2.6 + float3(albedo) * 0.6;
+		float3 rad = albedo.b > albedo.r * 1.35h
+			? float3(albedo) * 7.5
+			: float3(albedo) * float3(f.ambientBlock.xyz) * 3.8 + float3(albedo) * 0.9;
 		return shadeEntityOut(shadeFinish2(rad, 0.0, f, L, ex), vanilla.a, L);
 	}
 	half3 hn = half3(n);

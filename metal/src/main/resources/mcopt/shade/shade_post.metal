@@ -799,6 +799,9 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	if (lum < 0.04 && L.grade1.w > 0.0) { // (FT2.8, audit idx 39: elsewhere a mix by 0, the same pixel)
 		half rods = half((1.0 - smoothstep(0.004, 0.04, lum)) * L.grade1.w);
 		if (d > 0.0 && L.dt.z > 0.0) rods *= half(1.0 - saturate(2.0 * L.dt.z));
+		// Protect warm torch/lava fringes from scotopic blue-desaturation.
+		half warm = saturate((ch.r - ch.b * 1.35h) / max(ch.r, 1e-4h));
+		rods *= 1.0h - 0.85h * warm;
 		ch = mix(ch, half3(lch) * half3(0.72h, 0.88h, 1.3h), rods);
 		lch = shadeLumaH(ch);
 	}

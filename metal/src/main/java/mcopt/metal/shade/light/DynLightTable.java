@@ -38,34 +38,34 @@ public final class DynLightTable {
 
 	static final Def NONE = new Def(0f, 0f, 0f, 0f, false);
 
-	// tints (target colour / blockLight), see the class comment
+	// tints (target colour / blockLight {3.8, 1.62, 0.38}), see the class comment
 	static final float[] WARM = {1f, 1f, 1f};
-	static final float[] FIRE = {1.12f, 0.96f, 0.73f};
-	static final float[] SOUL = {0.19f, 1.04f, 3.33f};
-	static final float[] LAMP = {0.92f, 1.21f, 1.56f};      // glowstone, redstone lamp: 3000 K
-	static final float[] COOL = {0.42f, 1.12f, 3.33f};      // sea lantern, beacon, conduit
-	static final float[] SHROOM = {1.08f, 0.96f, 0.83f};
-	static final float[] PUMPKIN = {1.04f, 1.08f, 0.94f};
-	static final float[] LAVA = {1.21f, 0.79f, 0.42f};
-	static final float[] REDSTONE = {1.0f, 0.25f, 0.31f};
-	static final float[] END_ROD = {0.63f, 1.13f, 3.33f};
-	static final float[] OCHRE = {0.96f, 1.33f, 1.25f};
-	static final float[] VERDANT = {0.38f, 1.42f, 1.67f};
-	static final float[] PEARL = {0.79f, 0.96f, 3.54f};
-	static final float[] BERRY = {1.0f, 1.25f, 1.04f};
-	static final float[] TEAL = {0.21f, 1.08f, 2.5f};
-	static final float[] COPPER = {0.375f, 1.33f, 1.15f};
-	static final float[] VIOLET = {0.54f, 0.67f, 3.96f};
-	static final float[] WHITE = {0.83f, 1.58f, 3.75f};
-	static final float[] BLAZE = {1.12f, 1.33f, 1.04f};
-	static final float[] MAGMA = {1.17f, 0.75f, 0.52f};
-	static final float[] SQUID = {0.15f, 1.0f, 2.29f};
-	static final float[] SPECTRAL = {0.92f, 1.58f, 2.08f};
-	static final float[] DRAGON = {0.67f, 0.375f, 3.96f};
-	static final float[] FLASH = {0.92f, 1.58f, 3.1f};
-	static final float[] LIGHTNING = {0.67f, 1.42f, 5.0f};
-	static final float[] ROCKET = {1.0f, 1.5f, 2.3f};
-	static final float[] CRYSTAL = {0.75f, 0.92f, 3.96f};
+	static final float[] FIRE = {1.06f, 0.96f, 0.72f};
+	static final float[] SOUL = {0.09f, 1.46f, 8.21f};
+	static final float[] LAMP = {0.83f, 1.27f, 2.80f};      // glowstone, redstone lamp: 3000 K
+	static final float[] COOL = {0.41f, 1.28f, 6.50f};      // sea lantern, beacon, conduit
+	static final float[] SHROOM = {0.97f, 1.01f, 1.49f};
+	static final float[] PUMPKIN = {0.93f, 1.14f, 1.69f};
+	static final float[] LAVA = {1.15f, 0.85f, 0.45f};
+	static final float[] REDSTONE = {1.73f, 0.49f, 1.04f};
+	static final float[] END_ROD = {0.57f, 1.19f, 5.98f};
+	static final float[] OCHRE = {0.86f, 1.40f, 2.24f};
+	static final float[] VERDANT = {0.33f, 1.43f, 2.86f};
+	static final float[] PEARL = {0.74f, 1.05f, 6.60f};
+	static final float[] BERRY = {0.90f, 1.32f, 1.87f};
+	static final float[] TEAL = {0.19f, 1.14f, 4.49f};
+	static final float[] COPPER = {0.34f, 1.43f, 2.08f};
+	static final float[] VIOLET = {0.69f, 1.00f, 10.15f};
+	static final float[] WHITE = {0.74f, 1.66f, 6.73f};
+	static final float[] BLAZE = {1.01f, 1.40f, 1.87f};
+	static final float[] MAGMA = {1.05f, 0.79f, 0.93f};
+	static final float[] SQUID = {0.13f, 1.05f, 4.11f};
+	static final float[] SPECTRAL = {0.83f, 1.66f, 3.73f};
+	static final float[] DRAGON = {0.60f, 0.39f, 7.11f};
+	static final float[] FLASH = {0.83f, 1.66f, 5.56f};
+	static final float[] LIGHTNING = {0.60f, 1.49f, 8.98f};
+	static final float[] ROCKET = {0.90f, 1.58f, 4.13f};
+	static final float[] CRYSTAL = {0.67f, 0.97f, 7.11f};
 
 	private static final Map<String, Def> NAMED = new HashMap<>();
 	private static final Map<Item, Def> CACHE = new IdentityHashMap<>();

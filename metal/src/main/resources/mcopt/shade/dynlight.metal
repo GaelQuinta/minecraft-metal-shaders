@@ -52,7 +52,7 @@ using namespace metal;
 #define SHADE_DL_IRR_Y 64      // contribution fades out over the outer SHADE_DL_IRR_FADE voxels (full within +-40 / +-24
 #define SHADE_DL_IRR_Z 96      // blocks, gone at +-48 / +-32: no hard plane where the volume ends)
 #define SHADE_DL_IRR_FADE 8.0
-#define SHADE_DL_WARM float3(2.4, 1.2, 0.48) // ShadeFrame.blockLight: the colour the lights' tints are relative to
+#define SHADE_DL_WARM float3(3.8, 1.62, 0.38) // ShadeFrame.blockLight: the colour the lights' tints are relative to
 
 struct ShadeDynLight {
 	float4 pos;    // xyz camera-relative position, w reach in blocks (the light level; the light is l - d at distance d)
@@ -79,8 +79,9 @@ struct ShadeDynLights {
 
 // The block-light response the terrain uses for placed lights (shadeLit2's F(b), normalized to 1 at b = 1).
 static inline float shadeDlCurve(float b) {
-	float b7 = b * b * b; b7 = b7 * b7 * b;
-	return (2.2 * b7 + 0.55 * pow(max(b, 1e-3), 2.4)) * (1.0 / 2.75);
+	float b3 = b * b * b;
+	float b9 = b3 * b3 * b3;
+	return 0.76 * b9 + 0.24 * pow(max(b, 1e-3), 3.2);
 }
 
 // The 64-bit mask of lights that may reach camera-relative p (0 outside the grid or without lights).
@@ -169,7 +170,8 @@ static float3 shadeDynamicLightsVol(constant ShadeDynLights &D, texture3d<half> 
 		if (d2 >= cut * cut) return float3(0.0);
 		float d = sqrt(d2);
 		float b = saturate((reach - max(d, L.shape.x)) * (1.0 / 15.0));
-		float f = shadeDlCurve(b) * saturate(cut - d);
+		float nw = thin ? 0.90 : (0.75 + 0.25 * saturate(dot(n, v / max(d, 1e-3))));
+		float f = shadeDlCurve(b) * saturate(cut - d) * nw;
 		float att = block > 0.0h ? (1.0 - 0.5 * shadeDlCurve(float(block))) : 1.0;
 		return L.color.rgb * (f * D.params.y * att);
 	}

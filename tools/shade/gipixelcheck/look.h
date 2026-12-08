@@ -70,9 +70,9 @@ static void lookCloudSunTest(NSString *dir, GiPixel *s, GiState *g, Enc *enc, id
 		if (y == 1 && z != 6) { c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f; c->albedo[3] = 1; }
 	}
 	publish(g, cells, gp);
-	// ShadeLook (1248 bytes with MCOPT_GI, ShadeLook.SIZE): cloudShadowVP (192) maps camera-relative xz onto the map, 64 blocks
+	// ShadeLook (1280 bytes with MCOPT_GI, ShadeLook.SIZE): cloudShadowVP (192) maps camera-relative xz onto the map, 64 blocks
 	// across; clouds0 (528) base 100 blocks up
-	static float look[1248/4];
+	static float look[1280/4];
 	memset(look, 0, sizeof look);
 	float *vp = look + 192/4;
 	vp[0] = 1/64.f; vp[9] = 1/64.f; vp[12] = .5f; vp[13] = .5f; vp[15] = 1;
@@ -88,7 +88,7 @@ static void lookCloudSunTest(NSString *dir, GiPixel *s, GiState *g, Enc *enc, id
 		// the coordinate with height), a patterned map, shadow strength 1 and 0. Bit for bit.
 		for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) map[y*64+x] = (_Float16)(.1f + .8f * (float)((x * 7 + y * 13) % 17) / 16.f);
 		[testCloudShadow replaceRegion:MTLRegionMake2D(0,0,64,64) mipmapLevel:0 withBytes:map bytesPerRow:64*2];
-		static float slant[1248/4];
+		static float slant[1280/4];
 		memcpy(slant, look, sizeof slant);
 		slant[192/4 + 4] = -.35f/64; slant[192/4 + 5] = .2f/64; // column 1 (the y coefficients): the light's slant
 		NSString *probe = @"\nkernel void cloud_equivalence(constant ShadeLook &L [[buffer(0)]], texture2d<half> map [[texture(0)]],"

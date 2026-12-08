@@ -54,17 +54,17 @@ struct ShadeColorLights {
 // light curve that lit almost nothing, so its red would never show; amethyst 5 likewise).
 constant float4 SHADE_CL_CLASS[8] = {
 	float4( 0.000,  0.000,  0.000,  0.0), // 0 torch-coloured (everything else that emits light)
-	float4(-4.131, -1.679,  0.000,  0.0), // 1 soul fire (0.19, 1.04, 3.33)
-	float4( 0.000, -2.000, -1.690, 11.0), // 2 redstone (1.0, 0.25, 0.31)
-	float4(-1.826,  0.000, -0.210,  0.0), // 3 copper (0.375, 1.33, 1.15)
-	float4(-2.874, -2.563,  0.000,  8.0), // 4 purple: nether portal, crying obsidian, amethyst (0.54, 0.67, 3.96)
-	float4(-2.136, -0.234,  0.000,  0.0), // 5 verdant froglight (0.38, 1.42, 1.67)
-	float4(-2.164, -1.883,  0.000,  0.0), // 6 pearlescent froglight (0.79, 0.96, 3.54)
-	float4(-2.987, -1.572,  0.000,  0.0), // 7 sea lantern, conduit (0.42, 1.12, 3.33)
+	float4(-6.506, -2.488,  0.000, 13.0), // 1 soul fire (0.11, 0.76, 1.00; boosted from lv 10 -> 13 for vibrant cyan glow)
+	float4( 0.000, -1.829, -0.737, 11.0), // 2 redstone (1.00, 0.12, 0.06)
+	float4(-2.602, -0.536,  0.000,  0.0), // 3 copper (0.56, 1.00, 0.34)
+	float4(-3.878, -3.343,  0.000,  9.0), // 4 purple: nether portal, crying obsidian, amethyst (0.68, 0.42, 1.00)
+	float4(-3.135, -1.003,  0.000,  0.0), // 5 verdant froglight (0.535, 1.00, 0.470)
+	float4(-3.163, -2.651,  0.000,  0.0), // 6 pearlescent froglight (1.00, 0.608, 0.896)
+	float4(-3.986, -2.342,  0.000,  0.0), // 7 sea lantern, conduit (0.631, 0.841, 1.00)
 };
-// A torch-relative colour's luminance (the torch colour ShadeFrame.blockLight 2.4, 1.2, 0.48 times Rec. 709, normalised): 1 for a
+// A torch-relative colour's luminance (the torch colour ShadeFrame.blockLight 3.8, 1.62, 0.38 times Rec. 709, normalised): 1 for a
 // torch, so a coloured light is as bright as a torch of its level, only its colour differs.
-constant float3 SHADE_CL_LUMW = float3(0.3636, 0.6117, 0.0247);
+constant float3 SHADE_CL_LUMW = float3(0.4052, 0.5811, 0.0137);
 
 
 static inline int3 shadeClMod(int3 a, int3 m) {
@@ -286,15 +286,15 @@ static float4 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> f
 	// how surely the surface's own block light is these lights': full while their level is within one of it, none once vanilla's is
 	// three brighter (a torch the volume doesn't hold yet: a section not read, past the window)
 	float w = saturate(1.0 - (bl - level - 1.0) * 0.5) * H.tune.x;
-	float b7 = block * block * block;
-	b7 = b7 * b7 * block;
-	float F = (2.2 * b7 + 0.55 * pow(max(block, 1e-3), 2.4)) * (1.0 / 2.75);
+	float b3 = block * block * block;
+	float b9 = b3 * b3 * b3;
+	float F = 0.76 * b9 + 0.24 * pow(max(block, 1e-3), 3.2);
 	float3 add = F * w * (tint - 1.0);
 	if (level > bl + 0.25 && H.tune.y > 0.0) {
 		// the boosted lights' own light past vanilla's (only a coloured one: a torch-coloured light has no saturation)
-		float c = saturate(level / 15.0), c7 = c * c * c;
-		c7 = c7 * c7 * c;
-		float Fc = (2.2 * c7 + 0.55 * pow(max(c, 1e-3), 2.4)) * (1.0 / 2.75);
+		float c = saturate(level / 15.0), c3 = c * c * c;
+		float c9 = c3 * c3 * c3;
+		float Fc = 0.76 * c9 + 0.24 * pow(max(c, 1e-3), 3.2);
 		float sat = saturate((1.0 - min(hue.x, min(hue.y, hue.z))) * 2.0);
 		add += max(Fc - F, 0.0) * sat * H.tune.y * H.tune.x * tint;
 	}

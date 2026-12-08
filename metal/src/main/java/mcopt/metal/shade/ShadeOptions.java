@@ -157,7 +157,7 @@ public final class ShadeOptions {
 			pct(U + "caveLight", "Luz en cuevas", "Cave light", "La luz que tiene un lugar sin cielo ni antorchas.",
 				"The light a place gets with no sky and no torches.", 0, 600, 100),
 			pctOf("mcopt.shade.caveFog", "Aire de cuevas", "Cave air glow", "Qué tanto brilla el aire dentro de las cuevas.", "How much the air inside caves glows.",
-				0, 300, () -> 50, 1f),
+				0, 300, () -> 22, 1f),
 			toggle("mcopt.shade.caveAir", "Aire de cueva oscuro", "Dark cave air", "Dentro de las cuevas, la neblina no brilla con la luz del cielo.",
 				"Inside caves the haze doesn't glow with the sky's light.", true),
 			h("PBR (packs de texturas)", "PBR (resource packs)"),

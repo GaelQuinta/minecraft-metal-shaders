@@ -142,7 +142,7 @@ typedef struct {
 	// mcopt.shade.ptgi.test.look.cloudSun (mcgilook.h): the frame's packed ShadeLook for the author's cloud shadow at each vertex
 	bool cloudSunOn;
 	bool lookEmitters; // mcopt.shade.ptgi.test.look.emitters: compose keeps the raster's own colour on emitting cube faces
-	uint8_t cloudSunLook[1280];
+	uint8_t cloudSunLook[1536];
 	uint32_t cloudSunLookSize;
 	struct GiComposeVariant *composites; // giComposeVariant's records
 	id<MTLComputePipelineState> prepareCompose, prepareReceiver;

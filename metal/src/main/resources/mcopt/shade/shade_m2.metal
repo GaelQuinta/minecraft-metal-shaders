@@ -106,6 +106,10 @@ static inline float3 shadeCaveDynamicColor(half sky, constant ShadeFrame &f, con
 
 constant half SHADE_LICHEN_LIGHT = half(7.0 / 15.0);
 
+static inline bool shadeInRect(float2 uv, float4 r) {
+	return all(r.zw > r.xy) && all(uv >= r.xy - 0.000008) && all(uv <= r.zw + 0.000008);
+}
+
 static inline bool shadeCaveLichen(float2 uv, constant ShadeLook &L) {
 	float2 lo = float2(L.gradeIn[0].w, L.gradeIn[1].w);
 	float2 hi = float2(L.gradeIn[2].w, L.gradeOut[0].w);
@@ -167,11 +171,12 @@ static inline half shadeSunShape(half nl, float softness) {
 	return softness > 0.0 ? mix(base, half(smoothstep(-0.25, 0.75, float(nl))), half(saturate(softness))) : base;
 }
 
-// (fantasy style) The block-light curve F(b) = (2.2 b^7 + 0.55 b^2.4) / 2.75 blended toward a broader falloff (reach 0 = F):
+// (fantasy style) The block-light curve F(b) = 0.76 b^9 + 0.24 b^3.2 (hot core, steep falloff) blended toward a broader falloff (reach 0 = F):
 // a torch keeps more of its energy far from the light, so a lantern's pool is larger and softer and coloured lights read further.
 static inline half shadeBlockCurve(half block, float reach) {
-	half b7 = block * block * block; b7 = b7 * b7 * block;
-	half f = (half(2.2) * b7 + half(0.55) * pow(max(block, half(1e-3)), half(2.4))) * half(1.0 / 2.75);
+	half b3 = block * block * block;
+	half b9 = b3 * b3 * b3;
+	half f = half(0.76) * b9 + half(0.24) * pow(max(block, half(1e-3)), half(3.2));
 	return reach > 0.0 ? mix(f, half(pow(max(float(block), 1e-3), 2.6)), half(saturate(reach))) : f;
 }
 
@@ -295,7 +300,7 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 		}
 	}
 	if (cave > 0.0h) torch = shadeCaveBlockResponse(torch, block, cave, weak, lichen, L);
-	half3 minimum = half(f.ambientBlock.w) * mix(half3(0.9h, 1.0h, 1.38h), half3(1.0h), g); // caves: a cool floor
+	half3 minimum = half(f.ambientBlock.w) * mix(half3(0.94h, 0.98h, 1.08h), half3(1.0h), g); // caves: subtle cool-neutral floor
 	if (L.user3.x > 0.0) {
 		// Use the surface's skylight, never the camera's: a bright garden seen through a doorway stays bright.
 		// Open shade retains sky fill; enclosed surfaces lose more of the artistic ambient and bounce.
@@ -321,6 +326,13 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	}
 	half face = half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y));
 	if (L.look2a.y > 0.0 && !thin) face *= half(1.0 - L.look2a.y * look2Near * (1.0 - abs(float(n.y)))); // (1.2.9 look pass) side faces darker
+	if (!thin && !foliage && sky < 0.45h) {
+		// Preserve 3D cardinal face separation in dark caves and unlit overhangs so walls/ceilings never flatten out.
+		half darkFace = 1.0h - smoothstep(0.05h, 0.45h, sky);
+		half3 an = abs(n);
+		half card = (an.x * 0.68h + an.z * 0.82h + an.y * (n.y >= 0.0h ? 1.0h : 0.58h)) / max(an.x + an.y + an.z, 1e-3h);
+		face *= mix(1.0h, card, darkFace * 0.85h);
+	}
 	if (cave > 0.0h && !thin && !foliage) {
 		// Restore some of the cardinal contrast without swallowing the diffuse light on walls.
 		half cardinal = shadeVanillaFace(n, SHADE_DIM_OVERWORLD);

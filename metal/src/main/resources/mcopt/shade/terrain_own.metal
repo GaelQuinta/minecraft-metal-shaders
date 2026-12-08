@@ -448,10 +448,25 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 		// On neutral opaque vertices the baked RGB darkening is the AO signal. Strengthen it
-		// before specular and emission, leaving colored biome tints and translucent alpha alone.
-		if (!SO_CUTOUT && !thin && sl.dt.z > 0.0 && tint.r < 1.0h && tint.r == tint.g && tint.r == tint.b) {
+		// in caves and at night (plus extra under Cave look) before specular and emission,
+		// leaving colored biome tints and translucent alpha alone.
+		if (!SO_CUTOUT && !thin && tint.r < 0.995h && abs(tint.r - tint.g) < 0.01h && abs(tint.g - tint.b) < 0.01h) {
 			half ao = tint.r;
-			radiance *= float(mix(1.0h, ao * (0.5h + 0.5h * ao), shadeCaveSurface(skyLight, sl)));
+			half nightF = dims ? 0.0h : half(1.0 - smoothstep(-0.17, -0.03, sf.sunDirWorld.y));
+			half baseAoW = max(1.0h - smoothstep(0.10h, 0.55h, skyLight), nightF * 0.65h) * 0.70h;
+			half caveAoW = shadeCaveSurface(skyLight, sl);
+			half aoW = max(baseAoW, caveAoW);
+			if (aoW > 0.001h) {
+				half extraAo = mix(ao * (0.5h + 0.5h * ao), ao, smoothstep(0.80h, 1.0h, blockLight) * 0.45h * (1.0h - caveAoW));
+				float aoScale = float(mix(1.0h, extraAo, aoW));
+				radiance *= aoScale;
+#ifdef SO_GI_RECEIVER
+				if (gi != nullptr) {
+					gi->albedo *= aoScale;
+					gi->replaced *= aoScale;
+				}
+#endif
+			}
 		}
 #if defined(MCOPT_HDR) && defined(SHADE_PBR)
 		if (pbr) {
@@ -553,29 +568,53 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			radiance += min(incident, float3(0.55)) * mix(float3(1.0), hue, 0.25) * (sparkle * visibility);
 		}
 #endif
-		// Light sources until a material mask: at block light 14-15, bright warm texels (torch and lantern flames, glowstone, lava,
-		// shroomlights) glow instead of being lit like the rest of the block (stronger in the Nether).
-#ifdef MCOPT_GI
-		// Atlas samples already integrate neighboring texels. A hard threshold
-		// turns small subpixel color changes into a full-strength flash at flame edges.
-		if (blockLight > 0.90h && texel.r > 0.86) {
-			float margin = min((float(blockLight) - .92) * 50., (texel.r - .90) * 25.);
-			margin = min(margin, (texel.r - texel.b - .12) * 16.);
-			margin = min(margin, (float(shadeLumaH(half3(texel.rgb))) - .62) * 16.);
-			float glowCoverage = smoothstep(-1., 1., margin);
-			float3 glow = float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w * glowCoverage);
-			radiance += glow;
-#ifdef SO_GI_RECEIVER
-			// Covered opaque emitters get their actual block emission in the resolve. Put the
-			// heuristic in the replacement term so a missed ray keeps its original color.
-			if (gi != nullptr && !thin && !foliage && !gi->mirror && !gi->far)
-				gi->replaced += glow;
+		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
+		if (sl.user0.w > 0.0) {
+			float3 glow = float3(0.0);
+			if (blockLight > 0.92h && !SO_CUTOUT_PASS && (shadeInRect(uv, sl.lavaStill) || shadeInRect(uv, sl.lavaFlow))) {
+				half heat = saturate((shadeLumaH(half3(texel.rgb)) - 0.22h) * 1.85h);
+				float h2 = float(heat * heat);
+				float3 lavaCol = mix(float3(1.0, 0.24, 0.015), float3(1.0, 0.80, 0.24), h2);
+				glow = lavaCol * ((2.2 + 15.0 * h2) * (netherLit ? 1.15 : 1.0) * sl.user0.w);
+			} else if (blockLight > 0.90h && texel.r > 0.86) {
+				half luma = shadeLumaH(half3(texel.rgb));
+				float warmCov = smoothstep(0.90, 0.94, float(blockLight))
+					* smoothstep(0.86, 0.93, texel.r)
+					* smoothstep(0.10, 0.20, texel.r - texel.b)
+					* smoothstep(0.58, 0.78, float(luma));
+				if (warmCov > 0.0) {
+					half hotTip = smoothstep(0.76h, 0.94h, luma);
+					float3 warmCol = mix(float3(1.0, 0.52, 0.10), float3(1.0, 0.92, 0.65), float(hotTip));
+					glow = warmCol * (warmCov * (netherLit ? 9.5 : 7.5) * sl.user0.w);
+				}
+			}
+#ifdef SHADE_COLOR_LIGHT
+			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0) {
+				if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12) {
+					half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
+					float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+					glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
+				} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+					half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
+					float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+					glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+				} else if (SO_CUTOUT_PASS && blockLight > 0.42h && shadeColor.r > shadeColor.g + 0.15h && texel.r > 0.78 && texel.r > texel.g + 0.28) {
+					half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel.rgb)));
+					float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
+					glow = mix(float3(1.0, 0.12, 0.05), float3(1.0, 0.55, 0.40), float(rHot)) * (cov * 5.5 * sl.user0.w);
+				}
+			}
 #endif
+			if (glow.r > 0.0 || glow.g > 0.0 || glow.b > 0.0) {
+				radiance += glow;
+#if defined(MCOPT_GI) && defined(SO_GI_RECEIVER)
+				// Covered opaque emitters get their actual block emission in the resolve. Put the
+				// heuristic in the replacement term so a missed ray keeps its original color.
+				if (gi != nullptr && !thin && !foliage && !gi->mirror && !gi->far)
+					gi->replaced += glow;
+#endif
+			}
 		}
-#else
-		if (blockLight > 0.92h && texel.r > 0.9 && texel.r > texel.b + 0.12 && shadeLumaH(half3(texel.rgb)) > 0.62h)
-			radiance += float3(albedo) * float3(sf.ambientBlock.xyz) * ((netherLit ? 3.1 : 2.2) * sl.user0.w); // (1.1) user0.w: glowing blocks
-#endif
 #ifdef SHADE_WEATHER
 #if defined(SHADE_COLOR_SHADOW) && defined(MCOPT_HDR)
 		// light that came through stained glass, ice or water takes their colour (the shadow pass's tint map, near cascade)
