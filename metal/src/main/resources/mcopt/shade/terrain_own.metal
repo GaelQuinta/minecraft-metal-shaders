@@ -467,33 +467,45 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			bool metal = materialS.g * 255.0 > 229.5;
 			float3 F0 = metal ? float3(albedo) : float3(materialS.g);
 			if (sl.user3.z > 0.0 && max3(F0.r,F0.g,F0.b) > 0.0) {
-				float rough = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
-				float3 N = float3(materialN), V = normalize(p-shadeEye(sf.invViewProj));
-				if (dot(N, -V) < 0.0) N = -N; // double-sided foliage / thin quads
-				float nv = saturate(dot(N,-V));
-				float3 F = F0 + (1.0-F0)*pow(1.0-nv,5.0);
-				float3 R = reflect(V,N);
-				float3 env = mix(shadeSkyLookup(float3(R.x,max(R.y,0.0),R.z),skyLut,skyLutSmplr,sf),
-				    sf.ambientSky.rgb, saturate(rough*1.6));
+				// (issue #102) labPBR 1.3: perceptual roughness = 1 - smoothness, GGX alpha = perRough^2 (no double-squaring).
+				float perRough = clamp(1.0 - materialS.r, 0.045, 1.0);
+				float rough = max(perRough * perRough, 0.0025);
+				float3 N = float3(materialN), V = normalize(p - shadeEye(sf.invViewProj));
+				float3 gN = float3(n);
+				if ((thin || foliage) && dot(N, -V) < 0.0) N = -N; // double-sided foliage / thin quads only
+				else if (dot(N, -V) < 0.05) N = normalize(mix(N, gN, saturate((0.05 - dot(N, -V)) * 4.0)));
+				float nv = max(dot(N, -V), 0.05);
+				// Roughness-aware Fresnel for IBL (Lagarde 2011) prevents chrome edges on matte wood/stone/foliage.
+				float3 F_env = F0 + (max(float3(1.0 - perRough), F0) - F0) * pow(1.0 - nv, 5.0);
+				float envRoughVis = metal ? 1.0 : (1.0 - smoothstep(0.25, 0.72, perRough));
+				float3 R = reflect(V, N);
+				float rn = dot(R, gN);
+				if (rn < 0.02) R = normalize(R + gN * (0.02 - rn));
+				float3 env = mix(shadeSkyLookup(float3(R.x, max(R.y, 0.0), R.z), skyLut, skyLutSmplr, sf),
+				    sf.ambientSky.rgb * sl.ambientArt.rgb, saturate(perRough * 1.4));
 				float open = float(shadeSkyCurve(skyLight));
 				// Off-screen cloud reflections on glossy PBR surfaces (roughness-attenuated, cave-safe via open).
 				if (!dims && R.y > 0.005 && open > 0.001) {
 					float4 dc = shadeCloudsDome(R, sl, sr.cloudDome);
-					float cloudW = (1.0 - smoothstep(0.15, 0.75, rough)) * saturate(open);
+					float cloudW = (1.0 - smoothstep(0.12, 0.55, perRough)) * saturate(open);
 					env = mix(env, env * dc.a + dc.rgb, cloudW);
 				}
 				// Nether/End have their own ambient environment, even with zero vanilla skylight.
-				if (dims) env = mix(sf.ambientGround.rgb,sf.ambientSky.rgb,saturate(R.y*0.5+0.5));
-				else env = mix(sf.ambientGround.rgb,env,smoothstep(-0.15,0.15,R.y))*open;
+				if (dims) env = mix(sf.ambientGround.rgb, sf.ambientSky.rgb, saturate(R.y * 0.5 + 0.5));
+				else env = mix(sf.ambientGround.rgb * sl.ambientArt.rgb, env, smoothstep(-0.15, 0.15, R.y)) * open;
 				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
 				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
-				env += materialLit / max(float3(wetAlbedo),0.02) * ((1.0-open)*0.5);
-				float3 direct = dims ? float3(0.0) : sf.sunColor.rgb * min(soPbrGgx(N,V,sf.lightDirWorld.xyz,max(rough*rough,0.0025)),60.0)
-				    * float(shadow)*float(smoothstep(0.3h,0.8h,skyLight))*(1.0-sl.wet.w);
-#ifdef MCOPT_GI
-				float3 diffuseShare = 1.0 - min(sl.user3.z, 1.0) * (metal ? float3(1.0) : F0);
-				radiance = radiance*diffuseShare + (env*F*materialAo+direct*F)*sl.user3.z;
-#ifdef SO_GI_RECEIVER
+				env += materialLit / max(float3(wetAlbedo), 0.02) * ((1.0 - open) * 0.5);
+				float3 Ldir = sf.lightDirWorld.xyz;
+				float3 H = normalize(Ldir - V);
+				float lh = saturate(dot(Ldir, H));
+				float3 F_dir = F0 + (1.0 - F0) * pow(1.0 - lh, 5.0);
+				float3 direct = dims ? float3(0.0) : sf.sunColor.rgb * min(soPbrGgx(N, V, Ldir, rough), 60.0)
+				    * float(shadow) * float(smoothstep(0.3h, 0.8h, skyLight)) * (1.0 - sl.wet.w);
+				float pbrK = min(sl.user3.z, 1.0);
+				float3 diffuseShare = metal ? float3(1.0 - pbrK) : (1.0 - pbrK * F_env * envRoughVis);
+				radiance = radiance * diffuseShare + (env * F_env * envRoughVis * materialAo + direct * F_dir) * sl.user3.z;
+#if defined(MCOPT_GI) && defined(SO_GI_RECEIVER)
 				if (gi != nullptr) {
 					if (!thin && !gi->far && (uint(sl.giControl.y) & 1u) != 0 && metal && rough <= .075 &&
 						sl.user3.z >= 1.0) {
@@ -501,7 +513,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 						// the pack's own emissive texels stay in the upstream scene colour.
 						gi->mirror = true;
 						gi->mirrorNormal = dot(float3(n), N) > .99999 ? half(0) : giPackEntityNormal(N);
-						gi->albedo = F * (materialAo * sl.user3.z);
+						gi->albedo = F_env * (materialAo * sl.user3.z);
 						gi->replaced = env * gi->albedo;
 					} else if (!thin && !gi->far && (uint(sl.giControl.y) & 16u) != 0 && metal && sl.user3.z >= 1.0) {
 						// mcopt.shade.ptgi.test.roughReflections: the same replacement for a rough metal, whose
@@ -509,17 +521,13 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 						gi->mirror = true;
 						gi->rough = half(rough);
 						gi->mirrorNormal = dot(float3(n), N) > .99999 ? half(0) : giPackEntityNormal(N);
-						gi->albedo = F * (materialAo * sl.user3.z);
+						gi->albedo = F_env * (materialAo * sl.user3.z);
 						gi->replaced = env * gi->albedo;
 					} else {
 						gi->albedo *= diffuseShare;
 						gi->replaced *= diffuseShare;
 					}
 				}
-#endif
-#else
-				radiance = radiance*(1.0-min(sl.user3.z,1.0)*(metal ? float3(1.0) : F0))
-				    + (env*F*materialAo+direct*F)*sl.user3.z;
 #endif
 			}
 			float emission = materialS.a; // CPU decoded labPBR A=255 to zero before filtering
