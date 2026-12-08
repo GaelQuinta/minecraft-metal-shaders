@@ -2568,8 +2568,9 @@ static bool giGlassRefractReady(GiPixel *s, id<MTLTexture> scene) {
 				atomic_store(&s->glassRefractState, 2);
 			}
 		};
-		if (giRaySync) build();
-		else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), build);
+		if (!giRaySync && !s->building) s->building = dispatch_group_create();
+		if (giRaySync || !s->building) build();
+		else dispatch_group_async(s->building, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), build);
 	}
 	if (atomic_load(&s->glassRefractState) != 2 || !s->glassBlendRefract) return false;
 	if (!s->glassBehind || s->glassBehind.width != scene.width || s->glassBehind.height != scene.height ||

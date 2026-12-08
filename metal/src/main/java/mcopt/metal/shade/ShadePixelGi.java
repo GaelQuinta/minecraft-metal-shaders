@@ -640,7 +640,7 @@ public final class ShadePixelGi {
 			// red, sky green: "light") or their raster light per unit albedo ("lit"), whatever the switch.
 			String particleDebug = ShadeExperimental.PTGI_DEV ? Live.s(TRANSLUCENTS + ".particleDebug", "") : ""; // (developer aid)
 			float mark = "light".equals(particleDebug) ? .25f : "lit".equals(particleDebug) ? .75f
-				: (int) Native.TRANSLUCENT_VOLUME.invokeExact(state) != 0 ? .5f : 0f;
+				: (opaque && (int) Native.TRANSLUCENT_VOLUME.invokeExact(state) != 0) ? .5f : 0f;
 			if (mark > 0) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 				look.putFloat(ShadeLook.GI_CONTROL + 4, (float) Math.floor(look.getFloat(ShadeLook.GI_CONTROL + 4)) + mark);

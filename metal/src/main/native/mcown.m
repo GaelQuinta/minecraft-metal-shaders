@@ -814,7 +814,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 // translucent light volume first existing never stops a frame for the terrain or water shader's compile. The pipeline built
 // there is the one drawn (ownPipeline files it as a layout): the render thread compiles nothing for it.
 typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout, shadeFs, fragFlags; bool capture; } OwnWarmKey;
-#define OWN_WARM_MAX 64
+#define OWN_WARM_MAX 256
 static struct { OwnWarmKey key; atomic_int state; id<MTLRenderPipelineState> pso; } ownWarm[OWN_WARM_MAX]; // state: 0 none, 1 building, 2 built (pso nil: failed)
 static int ownWarmCount;
 static os_unfair_lock ownWarmLock = OS_UNFAIR_LOCK_INIT;
