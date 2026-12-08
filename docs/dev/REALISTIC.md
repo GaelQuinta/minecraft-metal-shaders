@@ -214,7 +214,7 @@ parser is not in tools/): fixed part per pass, ms a frame:
 | VL, GTAO, water SSR / translucent pass | | | scale with the pixels |
 
 Clouds at `clouds.scale` 0.5 instead of ultra's 0.67 (live, runs vary-*): -0.5 to -1.0 ms (median ~0.75) at scale 1.0.
-Not adopted yet (a look change: the user's call), nor clouds following DRS.
+User's choice 2026-12-08: the clouds stay at 0.67 (not lowered); clouds following DRS not tried.
 
 **POM's code** (runs vary-*, v2-*: two scratch jars, alternated with the base jar, 2 runs each): with the fragment's POM
 and smooth-normal code compiled out (`in.shadeRect` / `in.shadeNrm` read as 0) the frame is 21.2 ms instead of 22.6, and
@@ -227,7 +227,8 @@ Fix (`ShadeMsl.PBR_POM`, `SHADE_POM`): POM's code is in an opaque variant of its
 (`ShadePbr.pomActive`; ShadeTerrain.frame, stage key bit 29); without it the code is compiled out. Run pomvar1 (same
 setup, 3 / 2 alternated phases): spin POM on 22.58 / off 21.44 ms (**1.14 ms**, was 0.45 by the live switch), ground pose
 `wxdry` 14.47 / 13.62 ms (**0.85 ms**, was 0.62). The first switch builds the other variant on the render thread (~0.6 s
-once, as PBR on / off does). Look: the POM test wall (pomA, pomAeve) unchanged on and off.
+once, as PBR on / off does). Look: the POM test wall (pomA, pomAeve) unchanged on and off. User's choice 2026-12-08: POM
+stays on by default with Realistic / ultra (its ~0.85-1.14 ms at native kept for the look).
 
 ## Checks run (M4 Pro, no game)
 
