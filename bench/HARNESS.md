@@ -316,6 +316,10 @@ panel = 1920x1080 framebuffer (the user's external XZ3020 1920x1080@144 monitor 
   so e.g. `-Dmcopt.rec=<project>/notes/x.mp4` breaks the launch ("game exited without results.json", `jvm-args.txt` shows
   the path cut at the spaces). Write such files to a path without spaces (the session scratchpad, `/tmp`) and copy them
   into the project afterwards (`notes/bob-2026-10-08/bob2.sh`).
+- **The mouse stays free (2026-12-08):** while mcbench runs, the game never grabs or warps the OS cursor (mixins `MouseFreeMixin`,
+  `MouseHandlerMixin`): the pointer can leave the game's display during a run, and its moves, clicks and scrolls never reach the
+  game (no camera turn, no click on an entity). `--jvm "-Dmcbench.grabMouse=true"` brings vanilla's grab back. The keyboard still
+  goes to the game while it has focus (stray keys, 8e).
 - **Never launch Minecraft any other way** than `mcbench-run`; never touch the user's instances. The script refuses
   other instance names and waits while the user plays.
 - **Prism caches instance.cfg while it runs** and splits `JvmArgs` on spaces. So per-run args go through
