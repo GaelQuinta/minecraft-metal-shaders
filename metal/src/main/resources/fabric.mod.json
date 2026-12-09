@@ -10,6 +10,6 @@
 	"environment": "client",
 	"entrypoints": { "preLaunch": ["mcopt.metal.Preload"] },
 	"mixins": ["mcopt-metal.mixins.json", "mcopt-metal-lod.mixins.json", "mcopt-metal-gen.mixins.json", "mcopt-metal-own.mixins.json", "mcopt-metal-ownmesh.mixins.json", "mcopt-metal-startup.mixins.json", "mcopt-metal-qos.mixins.json", "mcopt-metal-cpu.mixins.json", "mcopt-metal-chunk.mixins.json", "mcopt-metal-alloc.mixins.json", "mcopt-metal-chunkio.mixins.json", "mcopt-metal-edge.mixins.json", "mcopt-metal-compat.mixins.json", "mcopt-metal-shade.mixins.json", "mcopt-metal-shade-shadow.mixins.json", "mcopt-metal-shade-vl.mixins.json", "mcopt-metal-shade-light.mixins.json", "mcopt-metal-shade-dims.mixins.json", "mcopt-metal-shade-ptgi.mixins.json"],
-	"depends": { "fabricloader": ">=0.19.5", "minecraft": "~26.3", "java": ">=25" },
+	"depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25" },
 	"breaks": { "sodium": "*" }
 }

@@ -72,7 +72,7 @@ public final class WaterFrame {
 		float top = (float) y;
 		for (int i = 0; i < 32; i++) {
 			FluidState fluid = level.getFluidState(pos);
-			if (!fluid.getType().isSame(Fluids.WATER)) break;
+			if (fluid.getType() != Fluids.WATER) break;
 			top = pos.getY() + fluid.getHeight(level, pos);
 			pos.move(0, 1, 0);
 		}

@@ -23,9 +23,9 @@ struct DhFrag {        // DH's "fragUniformBlock"
 
 struct DhIn {
 	float3 p [[user(locn0)]];
-	float3 cell [[user(locn1)]];
+	float3 cell [[user(locn1)]];   // the block grid; a model's own tile coordinates (xy, 0..1)
 	half4 color [[user(locn2)]];
-	uint pk [[user(locn3), flat]]; // (FT2.8) light nibbles, face, tile: dh_terrain.vs
+	uint pk [[user(locn3), flat]]; // (FT2.8) light nibbles, face, tile, model bit: dh_terrain.vs
 };
 
 // face 0..5: down, up, north (-z), south (+z), west (-x), east (+x)
@@ -106,7 +106,8 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
                       constant ShadeResources &sr [[buffer(19)]], texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
                       texture2d<float> lightMap [[texture(MCOPT_SLOT_uLightMap)]], sampler lightMapSmplr [[sampler(MCOPT_SLOT_uLightMap)]],
                       float4 fragCoord [[position]]) {
-	uint face = (in.pk >> 8) & 7u, tile = in.pk >> 11, l = in.pk & 0xFFu;
+	uint face = (in.pk >> 8) & 7u, tile = (in.pk >> 11) & 0xFFFFu, l = in.pk & 0xFFu;
+	bool model = (in.pk >> 27) != 0u; // (DH 3.4) a model (plants, flowers...): its own texture coordinates, cut out where clear
 #ifdef SHADE_DH_SKY_HIGH
 	half2 light = half2(half(l & 15u), half(l >> 4)) / 15.0h;
 #else
@@ -116,7 +117,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	float d = length(p);
 	// the tile's mip gradients, before any discard (the whole 2x2 quad takes part), as at native resolution under TAAU
 	// (cameraBlock.w: the render scale, mip bias log2(scale), like Sodium's terrain)
-	float2 fc = dhFaceCoord(in.cell, face);
+	float2 fc = model ? in.cell.xy : dhFaceCoord(in.cell, face);
 	float mipScale = (sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0) * 16.0;
 	float2 tdx = dfdx(fc) * mipScale, tdy = dfdy(fc) * mipScale;
 #ifdef SHADE_DH_TRANSLUCENT
@@ -137,7 +138,10 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	if (tile != 0u) {
 		float2 cellOrigin = float2(float(tile & 255u), float(tile >> 8)) * 16.0;
 		float2 asz = float2(atlas.get_width(), atlas.get_height());
-		float4 t = atlas.sample(atlasSmplr, (cellOrigin + dhTileUv(in.cell, face) * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
+		float2 tuv = model ? fract(min(in.cell.xy, float2(0.999))) : dhTileUv(in.cell, face); // (1.0 would land on the next tile)
+		// a model's clear texels are cut out (DH 3.4 tests the full-size texel)
+		if (model && atlas.read(uint2(cellOrigin + tuv * 16.0), 0).a == 0.0) discard_fragment();
+		float4 t = atlas.sample(atlasSmplr, (cellOrigin + tuv * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
 		srgb = mix(srgb, saturate(srgb * half3(t.rgb) * 2.0h), half(t.a));
 	}
 	// not lit by the shade model (Nether / End without the dims module's light, the setup fallback's vanilla frames): the

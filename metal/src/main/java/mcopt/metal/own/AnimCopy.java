@@ -127,9 +127,9 @@ public final class AnimCopy {
 		int n = states.size();
 		boolean[] drawn = new boolean[n];
 		for (int i = 0; i < n; i++) drawn[i] = states.get(i).needsToDraw();
-		GpuTexture target = atlas.getTexture();
+		GpuTexture target = atlas.getTexture().texture();
 		for (int mip = 0; mip <= l.maxMip; mip++) {
-			try (RenderPass pass = encoder.createRenderPass(() -> "mcopt animation copy", l.views[mip], Optional.of(new Vector4f(0, 0, 0, 0)))) {
+			try (RenderPass pass = encoder.createRenderPass(() -> "mcopt animation copy", net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY, l.views[mip], Optional.of(new Vector4f(0, 0, 0, 0)))) {
 				RenderSystem.bindDefaultUniforms(pass);
 				for (int i = 0; i < n; i++) {
 					if (drawn[i]) states.get(i).drawToAtlas(pass, l.ubos.slice((long) (i * (l.maxMip + 1) + mip) * l.stride, SpriteContents.UBO_SIZE));
@@ -203,7 +203,7 @@ public final class AnimCopy {
 	private static void compare(TextureAtlas atlas, Layout l, boolean[] drawn) {
 		GpuDevice device = RenderSystem.getDevice();
 		CommandEncoder encoder = device.createCommandEncoder();
-		GpuTexture atlasTex = atlas.getTexture();
+		GpuTexture atlasTex = atlas.getTexture().texture();
 		int bpp = atlasTex.getFormat().blockSize();
 		for (int mip = 0; mip <= l.maxMip; mip++) {
 			int m = mip, aw = l.width >> mip, ah = l.height >> mip, sw = l.scratch.getWidth(mip), sh = l.scratch.getHeight(mip);
@@ -233,20 +233,22 @@ public final class AnimCopy {
 				MemoryUtil.memFree(got[1]);
 				got[0] = got[1] = null;
 			};
-			encoder.copyTextureToBuffer(atlasTex, ab, 0, () -> {
+			encoder.copyTextureToBuffer(atlasTex, ab, 0, mip);
+			RenderSystem.queueFencedTask(() -> {
 				try (GpuBufferSlice.MappedView v = ab.map(true, false)) {
 					got[0] = MemoryUtil.memAlloc(v.data().remaining()).put(v.data()).flip();
 				}
 				ab.close();
 				compare.run();
-			}, mip);
-			encoder.copyTextureToBuffer(l.scratch, sb, 0, () -> {
+			});
+			encoder.copyTextureToBuffer(l.scratch, sb, 0, mip);
+			RenderSystem.queueFencedTask(() -> {
 				try (GpuBufferSlice.MappedView v = sb.map(true, false)) {
 					got[1] = MemoryUtil.memAlloc(v.data().remaining()).put(v.data()).flip();
 				}
 				sb.close();
 				compare.run();
-			}, mip);
+			});
 		}
 	}
 
@@ -301,7 +303,7 @@ public final class AnimCopy {
 			return null;
 		}
 		GpuDevice device = RenderSystem.getDevice();
-		GpuTexture t = atlas.getTexture();
+		GpuTexture t = atlas.getTexture().texture();
 		l.scratch = device.createTexture(() -> "mcopt animation scratch " + atlas.location(),
 			GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_COPY_SRC | GpuTexture.USAGE_TEXTURE_BINDING, t.getFormat(), sw, sh, 1, l.maxMip + 1);
 		l.views = new GpuTextureView[l.maxMip + 1];
@@ -356,19 +358,20 @@ public final class AnimCopy {
 		OwnAnimAtlasAccess a = (OwnAnimAtlasAccess) atlas;
 		GpuDevice device = RenderSystem.getDevice();
 		CommandEncoder encoder = device.createCommandEncoder();
-		GpuTexture t = atlas.getTexture();
+		GpuTexture t = atlas.getTexture().texture();
 		int bpp = t.getFormat().blockSize();
 		for (int mip = 0; mip <= a.mcopt$maxMipLevel(); mip++) {
 			int m = mip, w = a.mcopt$width() >> mip, h = a.mcopt$height() >> mip;
 			GpuBuffer b = device.createBuffer(() -> "mcopt animation hash", GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, (long) w * h * bpp);
-			encoder.copyTextureToBuffer(t, b, 0, () -> {
+			encoder.copyTextureToBuffer(t, b, 0, mip);
+			RenderSystem.queueFencedTask(() -> {
 				try (GpuBufferSlice.MappedView v = b.map(true, false)) {
 					CRC32 crc = new CRC32();
 					crc.update(v.data());
 					System.out.println("mcopt-animhash tick=" + tick + " mip=" + m + " crc=" + Long.toHexString(crc.getValue()));
 				}
 				b.close();
-			}, mip);
+			});
 		}
 	}
 }

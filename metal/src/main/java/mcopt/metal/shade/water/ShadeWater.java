@@ -346,11 +346,12 @@ public final class ShadeWater {
 	 * The pipelines whose first use in a main pass triggers the scene copy: vanilla's translucent terrain (mcopt 0.3 port:
 	 * Sodium's until 1.1; with mcopt's own terrain renderer the copy is taken where it starts its translucent draws instead).
 	 */
-	public static final String TRANSLUCENT = "minecraft:pipeline/translucent_terrain", TRANSLUCENT_MULTIDRAW = "minecraft:pipeline/translucent_terrain_multidraw";
+	/** (26.4: "terrain_translucent" and its option postfixes, e.g. _multi_draw, _improved_fog; 26.3: translucent_terrain[_multidraw]) */
+	public static final String TRANSLUCENT = "minecraft:pipeline/terrain_translucent";
 
 	/** Whether pipelineName is one of the {@link #TRANSLUCENT} pipelines. */
 	public static boolean translucentTerrain(String pipelineName) {
-		return TRANSLUCENT.equals(pipelineName) || TRANSLUCENT_MULTIDRAW.equals(pipelineName);
+		return pipelineName.startsWith(TRANSLUCENT);
 	}
 
 	private static long state;

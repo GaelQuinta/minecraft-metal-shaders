@@ -1,6 +1,5 @@
 package mcopt.fps.mixin;
 
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.Hud;
@@ -24,7 +23,7 @@ abstract class HudMixin {
 	@Unique private String mcoptFps$label = "";
 
 	@Inject(method = "extractRenderState", at = @At("TAIL"))
-	private void mcoptFps$draw(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker, CallbackInfo ci) {
+	private void mcoptFps$draw(GuiGraphicsExtractor graphics, CallbackInfo ci) {
 		if (this.isHidden() || this.minecraft.getDebugOverlay().showDebugScreen() || this.minecraft.gui.screen() instanceof LevelLoadingScreen) {
 			return;
 		}

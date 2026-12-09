@@ -32,10 +32,10 @@ public final class InstallHelp {
 
 	/** The text for the build that runs without Sodium (its fabric.mod.json declares breaks: sodium), under the jar's mod name. */
 	private static String withoutSodium(String name, String version) {
-		return name + (version == null ? "" : " " + version) + " is a Fabric mod for Minecraft: Java Edition 26.3, not an app to open.\n"
+		return name + (version == null ? "" : " " + version) + " is a Fabric mod for Minecraft: Java Edition 26.4, not an app to open.\n"
 			+ "\n"
 			+ "To install it (Apple Silicon Mac, macOS 15 or later):\n"
-			+ "1. Install Fabric for Minecraft 26.3: https://fabricmc.net/use/installer/\n"
+			+ "1. Install Fabric for Minecraft 26.4: https://fabricmc.net/use/installer/\n"
 			+ "2. Put this jar in your mods folder (no Sodium: take it out if it's there):\n"
 			+ "   ~/Library/Application Support/minecraft/mods (official launcher)\n"
 			+ "3. Start Minecraft with the Fabric profile.\n"

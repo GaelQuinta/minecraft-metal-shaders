@@ -16,7 +16,7 @@ public class AtlasDoubleMixin {
 		mcopt.metal.shade.ShadePbr.atlasUploaded((TextureAtlas) (Object) this);
 	}
 
-	@Inject(method = "releaseTextures", at = @At("HEAD"))
+	@Inject(method = "clearTextureData", at = @At("HEAD")) // (26.4: was releaseTextures)
 	private void mcopt$adRelease(CallbackInfo ci) {
 		if (AtlasDouble.ON) AtlasDouble.release((TextureAtlas) (Object) this);
 	}

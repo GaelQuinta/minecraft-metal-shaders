@@ -42,7 +42,7 @@ public final class WaterFlowScan {
 	private static final int SIDE = 2 * RANGE + 1;
 	private static final int COLUMNS_PER_FRAME = 24;
 	private static final long HOLD_NANOS = 2_000_000_000L;
-	private static final Predicate<BlockState> MOVING = s -> s.getFluidState().getType() == Fluids.FLOWING_WATER;
+	private static final Predicate<BlockState> MOVING = s -> s.getFluidState().getType() == Fluids.WATER && !s.getFluidState().isSource() /* 26.4: flowing water is water that isn't a source */;
 
 	private static int cursor;
 	private static boolean seenThisPass;

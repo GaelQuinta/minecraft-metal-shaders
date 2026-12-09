@@ -23,6 +23,7 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.joml.Matrix4f;
 import org.jspecify.annotations.Nullable;
+import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Mutable;
@@ -46,8 +47,11 @@ abstract class ShadeTaaGameRendererMixin {
 	/** The real main target while the world target stands in for it; null outside the world part of the frame. */
 	@Unique private @Nullable RenderTarget mcopt$taaFull;
 
-	// The first device call in render() clears the main target: the world target takes its place from there on.
-	@Inject(method = "render", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/RenderSystem;getDevice()Lcom/mojang/renderpearl/api/device/GpuDevice;", ordinal = 0))
+	// Right after the resize, before the global settings (ScreenSize, below) and the level (which imports the main target into its
+	// frame graph and clears it in its main pass): the world target takes the main target's place from there on. (26.3 hooked the
+	// frame's first device call, its clear of the main target; 26.4 clears it there only when no level is drawn.)
+	@Inject(method = "render", at = @At(value = "FIELD", target = "Lnet/minecraft/client/renderer/GameRenderer;globalSettingsUniform:Lnet/minecraft/client/renderer/GlobalSettingsUniform;",
+		opcode = Opcodes.GETFIELD, ordinal = 0))
 	private void mcopt$taaBeginWorld(CallbackInfo ci) {
 		if (!ShadeTaa.ON || !this.gameRenderState.shouldRenderLevel) return;
 		ShadeTaa taa = ShadeTaa.get();

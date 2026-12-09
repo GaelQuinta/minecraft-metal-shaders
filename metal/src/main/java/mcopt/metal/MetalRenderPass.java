@@ -3,7 +3,8 @@ package mcopt.metal;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.GpuQueryPool;
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.IndexType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
@@ -56,7 +57,13 @@ final class MetalRenderPass implements RenderPassBackend {
 	/** Native shading's water module took its scene copy in this pass (at the first translucent terrain pipeline). */
 	private boolean waterCaptured;
 
-	private final boolean hasDepth;
+	/** Whether the current subpass has a depth attachment (26.4: it can change at nextSubpass). */
+	private boolean hasDepth;
+	/** (26.4) A pass of several subpasses (vanilla's OIT): its descriptor and the current subpass; null for a single-subpass pass. */
+	private @Nullable RenderPassDescriptor subpasses;
+	private int subpass;
+	/** (26.4) setViewport's rectangle, w 0 while it is the attachments' full size (what a new encoder has). */
+	private final int[] viewport = new int[4];
 	/** Shaderpack runtime: draws this pass's pipelines with its own (see MetalHooks); null on the backend's own path. */
 	private final @Nullable PassDelegate delegate;
 	/** With a delegate: the current pipeline's uniform slots (index -> slot, -1 unbound); null drops its draws. */
@@ -76,6 +83,27 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.areaWidth = width;
 		this.areaHeight = height;
 		this.enableScissor(x, y, width, height);
+	}
+
+	/** (26.4) The encoder opened a pass of several subpasses with descriptor d: nextSubpass walks through them. */
+	void subpasses(RenderPassDescriptor d) {
+		this.subpasses = d;
+		this.subpass = 0;
+	}
+
+	/**
+	 * (26.4) The next subpass draws into its own attachments, in a render encoder of its own (MetalEncoder.beginSubpass), which has
+	 * none of this one's state: the frontend sets a pipeline and its uniforms again, the rest binds again here.
+	 */
+	@Override
+	public void nextSubpass() {
+		RenderPassDescriptor d = this.subpasses;
+		if (d == null || this.subpass + 1 >= d.layout().subpasses().size()) throw new IllegalStateException("No subpass after " + this.subpass);
+		this.flushTerrain(false);
+		this.hasDepth = this.encoder.beginSubpass(d, ++this.subpass);
+		this.pipeline = null;
+		this.recording = null;
+		this.restoreAfterSplit();
 	}
 
 	@Override
@@ -134,6 +162,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	void end() {
 		this.flushTerrain(false);
 		if (this.delegate != null) this.delegate.end(this.enc);
+		// (26.4) a pass that set a viewport leaves the full one behind: the next pass may continue this render encoder
+		if (this.viewport[2] > 0) Native.viewport(this.enc, 0, 0, 0, 0);
 	}
 
 	/** With a delegate: false when this draw must not be encoded (pipeline not taken over, or the delegate says so). */
@@ -171,6 +201,7 @@ final class MetalRenderPass implements RenderPassBackend {
 			}
 		}
 		Native.scissor(this.enc, this.scissor[0], this.scissor[1], this.scissor[2], this.scissor[3]);
+		if (this.viewport[2] > 0) Native.viewport(this.enc, this.viewport[0], this.viewport[1], this.viewport[2], this.viewport[3]);
 		for (int slot = 0; slot < this.vertexBuffers.length; slot++) {
 			GpuBufferSlice vb = this.vertexBuffers[slot];
 			if (vb != null) Native.vertexBuffer(this.enc, MetalConst.VERTEX_BUFFER_BASE + slot, this.encoder.use(vb.buffer()).handle, vb.offset());
@@ -202,6 +233,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.dirtyUpTo = Objects.requireNonNull(this.pipeline).uniforms.size();
 		this.bindUniforms(0);
 		Native.scissor(this.enc, this.scissor[0], this.scissor[1], this.scissor[2], this.scissor[3]);
+		if (this.viewport[2] > 0) Native.viewport(this.enc, this.viewport[0], this.viewport[1], this.viewport[2], this.viewport[3]);
 		for (int slot = 0; slot < this.vertexBuffers.length; slot++) {
 			GpuBufferSlice vb = this.vertexBuffers[slot];
 			if (vb != null) Native.vertexBuffer(this.enc, MetalConst.VERTEX_BUFFER_BASE + slot, this.encoder.use(vb.buffer()).handle, vb.offset());
@@ -249,6 +281,16 @@ final class MetalRenderPass implements RenderPassBackend {
 		}
 	}
 
+	/** (26.4) Nothing in the game sets one; kept for the next render encoder of a split (restoreAfterSplit, rebind). */
+	@Override
+	public void setViewport(int x, int y, int width, int height) {
+		Native.viewport(this.enc, x, y, width, height);
+		this.viewport[0] = x;
+		this.viewport[1] = y;
+		this.viewport[2] = width;
+		this.viewport[3] = height;
+	}
+
 	@Override
 	public void enableScissor(int x, int y, int width, int height) {
 		Native.scissor(this.enc, x, y, width, height);
@@ -291,7 +333,7 @@ final class MetalRenderPass implements RenderPassBackend {
 				}
 			}
 		}
-		List<BindGroupLayout.UniformDescription> uniforms = Objects.requireNonNull(this.pipeline).uniforms;
+		List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms = Objects.requireNonNull(this.pipeline).uniforms;
 		for (int i = 0; i < this.dirtyUpTo && i < uniforms.size(); i++) {
 			Object value = this.pending[i];
 			if (value == null) throw new IllegalStateException("Missing uniform " + uniforms.get(i).name());
@@ -302,7 +344,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.dirtyUpTo = 0;
 	}
 
-	private void bindUniform(BindGroupLayout.UniformDescription uniform, int index, Object value) {
+	private void bindUniform(CompiledRenderPipeline.CreateInfo.Uniform uniform, int index, Object value) {
 		int i = index;
 		if (this.delegate != null) {
 			if (this.slots == null || index >= this.slots.length || this.slots[index] < 0) return;
@@ -331,6 +373,9 @@ final class MetalRenderPass implements RenderPassBackend {
 				});
 				Native.texture(this.enc, i, view, 0);
 			}
+			// (26.4) an attachment an earlier subpass drew (vanilla's OIT): that subpass's encoder stored it, this one samples it as
+			// a texture (SPIRV-Cross reads a subpassInput at the fragment's position)
+			case INPUT_ATTACHMENT -> Native.texture(this.enc, i, ((MetalTexture.View) value).handle, 0);
 		}
 	}
 
@@ -340,7 +385,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.bindUniforms(1);
 		this.indices += (long) indexCount * instanceCount;
 		String name = Objects.requireNonNull(this.pipeline).name;
-		boolean clouds = name.equals("minecraft:pipeline/clouds") || name.equals("minecraft:pipeline/flat_clouds");
+		boolean clouds = name.equals("minecraft:pipeline/clouds") || name.equals("minecraft:pipeline/clouds_flat"); // (26.3: flat_clouds)
 		// native shading's volumetric clouds (M3) replace vanilla's: their draw is skipped (static final false without shading)
 		if (clouds && mcopt.metal.shade.clouds.ShadeClouds.ON && mcopt.metal.shade.clouds.ShadeClouds.replacesVanilla()) return;
 		if (this.encoder.terrain.split && clouds && instanceCount == 1 && firstIndex == 0 && vertexOffset == 0 && this.drawClouds(indexCount / 6)) return;

@@ -513,7 +513,7 @@ public final class ShadowPass {
 	/** The block atlas the terrain is drawn with (cutout and translucent casters sample it), as a Metal texture view. */
 	private static long blockAtlas() {
 		return MetalBridge.viewHandle(net.minecraft.client.Minecraft.getInstance().getTextureManager()
-			.getTexture(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS).getTextureView());
+			.getTexture(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS).textureView());
 	}
 
 	/** v12: OwnShadowDraw (mcshadow.m) bytes. */

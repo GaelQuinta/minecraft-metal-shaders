@@ -36,7 +36,7 @@ import mcopt.metal.shade.ShadeMsl;
  * own settings back. Live flags, read every frame (the bench's in-session A/B sets them): {@code mcopt.shade.dh.ssao},
  * {@code .aa}, {@code .fog}, {@code .shading} = "off" (default) or "dh" (DH's own setting); {@code mcopt.shade.dh.fade} =
  * "dh" (default: run ft1-1 priced DH's SINGLE_PASS fade at ~0 ms), "NONE", "SINGLE_PASS" or "DOUBLE_PASS". Reflection on DH's internal config entries
- * (Config.Client.Advanced.Graphics; DH 3.3.3-3.3.4, the versions the Metal path is gated to): no compile-time dependency on
+ * (Config.Client.Advanced.Graphics; DH 3.4.1, the version the Metal path is gated to): no compile-time dependency on
  * DH (LGPL, shipped unmodified). Any failure turns the overrides off for the session and leaves DH's settings alone.
  */
 public final class ShadeDh {

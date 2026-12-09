@@ -2,7 +2,12 @@ package mcopt.metal.own;
 
 import com.mojang.blaze3d.vertex.QuadInstance;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import net.minecraft.client.model.geom.builders.UVPair;
+import net.minecraft.client.renderer.block.FluidRenderer;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
+import net.minecraft.util.ARGB;
 import net.minecraft.util.LightCoordsUtil;
 import org.joml.Vector3fc;
 import org.lwjgl.system.MemoryUtil;
@@ -734,6 +739,17 @@ public final class OwnQuads {
 		this.fluidVertex = 0;
 		this.groups = null;
 		this.seams = 0;
+		this.translucentVanilla = false;
+	}
+
+	/**
+	 * (26.4) This compile's translucent layer is in the game's per-face section format, for the game to draw (OwnSectionSink), not
+	 * BLOCK-format vertices for ours: OwnRenderSectionMixin leaves its upload to the game.
+	 */
+	boolean translucentVanilla;
+
+	public boolean translucentVanilla() {
+		return this.translucentVanilla;
 	}
 
 	/** OwnWaterMerge: how many of this compile's translucent quads, its last, are a lake's seams (listed apart: OwnTerrain.storeTranslucent). */
@@ -751,7 +767,56 @@ public final class OwnQuads {
 		return this.groups;
 	}
 
-	/** A block model quad, as VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
+	/**
+	 * (26.4) The colour a corner of a block model quad gets. The game's QuadInstance holds one colour (the tint, -1 without one) and a
+	 * brightness per corner (its AO times the face's directional shade, 0-255), which VertexConsumer.putBakedQuad multiplies
+	 * (ARGB.scaleRGB): 26.3's four corner colours, grey x tint. While native shading's materials compile (OwnMaterials), the
+	 * brightness goes to the alpha and the colour is the tint alone: the AO split 26.3's OwnIntAoMixin made.
+	 */
+	static int vertexColor(QuadInstance instance, int v) {
+		int tint = instance.getColor(), brightness = instance.getBrightness(v) & 255;
+		if (OwnMaterials.ON && OwnMaterials.compiling()) return tint & 0x00FFFFFF | brightness << 24;
+		return ARGB.scaleRGB(tint, brightness);
+	}
+
+	/** (26.4) 26.3's VertexConsumer.putBlockBakedQuad: a block model quad as four BLOCK-format vertices (the translucent builder). */
+	static void putBlockQuad(VertexConsumer out, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
+		Vector3fc normal = quad.direction().getUnitVec3f();
+		int emission = quad.materialInfo().lightEmission();
+		for (int v = 0; v < 4; v++) {
+			Vector3fc pos = quad.position(v);
+			long packedUv = quad.packedUV(v);
+			out.addVertex(pos.x() + x, pos.y() + y, pos.z() + z, vertexColor(instance, v), UVPair.unpackU(packedUv), UVPair.unpackV(packedUv),
+				instance.overlayCoords(), instance.getLightCoordsWithEmission(v, emission), normal.x(), normal.y(), normal.z());
+		}
+	}
+
+	/**
+	 * (26.4) A fluid face as 26.3's FluidRenderer wrote it into a builder: four vertices at the block's origin plus the quad's corners,
+	 * the tint times the face's brightness (as the game's terrain shader multiplies them), normal up.
+	 */
+	public static void putFluidQuad(VertexConsumer out, float x, float y, float z, BakedQuad quad, int tint, int brightness, int lightCoords) {
+		int color = ARGB.scaleRGB(tint, brightness & 255);
+		for (int v = 0; v < 4; v++) {
+			Vector3fc pos = quad.position(v);
+			long packedUv = quad.packedUV(v);
+			out.addVertex(x + pos.x(), y + pos.y(), z + pos.z(), color, UVPair.unpackU(packedUv), UVPair.unpackV(packedUv), OverlayTexture.NO_OVERLAY,
+				lightCoords, 0.0F, 1.0F, 0.0F);
+		}
+	}
+
+	/** (26.4) 26.3's FluidRenderer.Output: a builder per layer, fed four BLOCK-format vertices per face (the own mesher's fluid sinks). */
+	@FunctionalInterface
+	public interface FluidBuilders {
+		VertexConsumer getBuilder(ChunkSectionLayer layer);
+
+		/** The game's FluidRenderer.Output (a quad per face) onto these builders. */
+		default FluidRenderer.Output output() {
+			return (layer, x, y, z, quad, tint, brightness, lightCoords) -> putFluidQuad(this.getBuilder(layer), x, y, z, quad, tint, brightness, lightCoords);
+		}
+	}
+
+	/** A block model quad, as 26.3's VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
 	public void put(int layer, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
 		int emission = quad.materialInfo().lightEmission();
 		float[] p = this.p, uv = this.uv;
@@ -762,9 +827,9 @@ public final class OwnQuads {
 			p[v * 3 + 1] = pos.y() + y;
 			p[v * 3 + 2] = pos.z() + z;
 			long packedUv = quad.packedUV(v);
-			uv[v * 2] = Float.intBitsToFloat((int) (packedUv >> 32));
-			uv[v * 2 + 1] = Float.intBitsToFloat((int) packedUv);
-			abgr[v] = toABGR(instance.getColor(v));
+			uv[v * 2] = UVPair.unpackU(packedUv);  // (26.4 packs u in the low half, 26.3 in the high one)
+			uv[v * 2 + 1] = UVPair.unpackV(packedUv);
+			abgr[v] = toABGR(vertexColor(instance, v));
 			light[v] = LightCoordsUtil.lightCoordsWithEmission(instance.getLightCoords(v), emission);
 		}
 		if (OwnMergeStat.ON) this.layers[layer].spriteOk = !quad.materialInfo().sprite().contents().isAnimated();

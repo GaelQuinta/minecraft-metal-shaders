@@ -556,7 +556,7 @@ public final class Lod {
 	private long atlasHandle() {
 		try {
 			var atlas = Minecraft.getInstance().getTextureManager().getTexture(net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS);
-			var tex = atlas.getTexture();
+			var tex = atlas.textureView().texture(); // (26.4: a TextureHandle, its view's texture is the atlas's)
 			this.atlasMips = Math.max(0, tex.getMipLevels() - 1);
 			long handle = MetalBridge.textureHandle(tex);
 			if (!this.atlasLogged) {

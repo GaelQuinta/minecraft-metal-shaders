@@ -522,6 +522,13 @@ public final class OwnTerrain {
 	/** Render thread, at the top of the level's frame: creates the renderer the first time (null when not on Metal). */
 	public static @Nullable OwnTerrain init() {
 		if (instance != null || failed) return instance;
+		// (26.4) the game's section meshes are its per-face format (SectionBufferBuilder), which store() can't read: our terrain takes
+		// what our own mesher (-Dmcopt.own.mesh=true, the indie profile's) makes, and stays off without it
+		if (!OwnMesher.ON) {
+			failed = true;
+			System.out.println("mcopt-own: needs our mesher on 26.4 (-Dmcopt.own.mesh=true with -Dmcopt.own.compact=true): off");
+			return null;
+		}
 		try {
 			Object encoder = MetalBridge.encoder(((FrontendCommandEncoder) RenderSystem.getDevice().createCommandEncoder()).backend());
 			if (encoder == null) {

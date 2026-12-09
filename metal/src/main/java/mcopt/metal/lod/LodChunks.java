@@ -2,7 +2,6 @@ package mcopt.metal.lod;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
-import net.minecraft.core.QuartPos;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.EmptyBlockGetter;
@@ -182,7 +181,7 @@ final class LodChunks {
 						a = chunk.getBlockState(pos.set(px, y + 2 + k, pz));
 					}
 				}
-				biome[i] = chunk.getNoiseBiome(QuartPos.fromBlock(px), QuartPos.fromBlock(y), QuartPos.fromBlock(pz));
+				biome[i] = chunk.getBiome(px, y, pz); // (26.4: chunks keep a biome per block)
 			}
 		}
 		// the sections the runs can reach, copied (the walk runs on a worker)

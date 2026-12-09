@@ -32,6 +32,8 @@ final class OwnFrapi implements OwnApi.Mesher {
 	private @Nullable OwnQuads quads;
 	private @Nullable Supplier<VertexConsumer> translucent;
 	private @Nullable VertexConsumer translucentSink;
+	/** (26.4, renderer API 18: QuadView.buffer takes a pose) the quads are already where they go: an identity pose, read only. */
+	private final com.mojang.blaze3d.vertex.PoseStack.Pose identity = new com.mojang.blaze3d.vertex.PoseStack().last();
 	private final float[] p = new float[12], uv = new float[8];
 	private final int[] abgr = new int[4], light = new int[4];
 	private static final net.minecraft.core.Direction[] DIRS = net.minecraft.core.Direction.values();
@@ -114,6 +116,6 @@ final class OwnFrapi implements OwnApi.Mesher {
 		}
 		VertexConsumer sink = this.translucentSink;
 		if (sink == null) sink = this.translucentSink = this.translucent.get();
-		quad.buffer(OverlayTexture.NO_OVERLAY, sink);
+		quad.buffer(OverlayTexture.NO_OVERLAY, this.identity, sink);
 	}
 }

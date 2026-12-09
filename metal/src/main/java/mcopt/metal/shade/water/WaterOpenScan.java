@@ -108,10 +108,10 @@ public final class WaterOpenScan {
 				newState = UNKNOWN;
 			} else {
 				int h = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, bx, bz); // the top block that blocks motion or holds a fluid
-				newState = chunk.getFluidState(bx, h, bz).getType().isSame(Fluids.WATER) ? WATER : LAND;
+				newState = chunk.getFluidState(bx, h, bz).getType() == Fluids.WATER ? WATER : LAND;
 				if (((cx | cz) & 1) == 0) { // a biome sample every 4 blocks, at that surface
 					int qx = cx >> 1, qz = cz >> 1, qi = (qx & (Q - 1)) + Q * (qz & (Q - 1));
-					float g = gain(chunk.getNoiseBiome(bx >> 2, h >> 2, bz >> 2));
+					float g = gain(chunk.getBiome(bx, h, bz)); // (26.4: chunks keep a biome per block)
 					if (QUART_X[qi] != qx || QUART_Z[qi] != qz || GAIN[qi] != g) {
 						QUART_X[qi] = qx;
 						QUART_Z[qi] = qz;

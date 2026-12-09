@@ -317,11 +317,11 @@ public final class ShadeVl {
 		BlockPos.MutableBlockPos p = SCRATCH_POS.set(Math.floor(f.cameraX), Math.floor(f.cameraY), Math.floor(f.cameraZ));
 		for (int i = 0; i < 32; i++) {
 			FluidState fs = level.getFluidState(p);
-			boolean water = fs.getType() == Fluids.WATER || fs.getType() == Fluids.FLOWING_WATER;
+			boolean water = fs.getType() == Fluids.WATER /* 26.4: one fluid for still and flowing water */;
 			if (!water) return i == 0 ? Float.NaN : p.getY();
 			SCRATCH_ABOVE.set(p.getX(), p.getY() + 1, p.getZ());
 			FluidState above = level.getFluidState(SCRATCH_ABOVE);
-			boolean waterAbove = above.getType() == Fluids.WATER || above.getType() == Fluids.FLOWING_WATER;
+			boolean waterAbove = above.getType() == Fluids.WATER;
 			if (!waterAbove) return p.getY() + fs.getHeight(level, p);
 			p.move(0, 1, 0);
 		}

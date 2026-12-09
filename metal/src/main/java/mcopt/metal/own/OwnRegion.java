@@ -149,7 +149,6 @@ public final class OwnRegion implements BlockAndTintGetter {
 	private void prefill(RenderSectionRegion region) {
 		SectionCopy copy = ((OwnRegionAccess) region).mcopt$sections()[13];
 		OwnRegionAccess.Copy c = (OwnRegionAccess.Copy) copy;
-		if (c.mcopt$debug()) return;
 		PalettedContainer<BlockState> section = c.mcopt$section();
 		int[] ids = this.ids;
 		BlockState[] states = this.states;

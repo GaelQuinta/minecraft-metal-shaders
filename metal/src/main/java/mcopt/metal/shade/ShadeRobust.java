@@ -67,7 +67,7 @@ public final class ShadeRobust {
 	 * resource reload builds the shaded sky again. {@code mcopt.shade.robustFallback} (default true): false = M3.2 (no clouds then).
 	 */
 	public static void registryBuilt(String name, boolean ok) {
-		if (!name.equals("minecraft:pipeline/sky") || "false".equals(System.getProperty("mcopt.shade.robustFallback"))) return;
+		if (!name.equals(ShadeMsl.SKY) || "false".equals(System.getProperty("mcopt.shade.robustFallback"))) return;
 		if (!ok) {
 			skyFailed = true;
 			System.setProperty("mcopt.shade.clouds.pause", "true");

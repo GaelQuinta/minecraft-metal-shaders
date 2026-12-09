@@ -58,7 +58,8 @@ public final class DynLightMsl {
 	/** Whether a game pipeline's vertex stage gets the lights (by name: not terrain, OIT, weather, debug or GUI pipelines). */
 	static boolean wants(String pipelineName) {
 		String n = pipelineName.toLowerCase(Locale.ROOT);
-		return !(n.contains("terrain") || n.contains("oit_") || n.contains("weather") || n.contains("wireframe") || n.contains("gui") || n.contains("lightning"));
+		return !(n.contains("terrain") || n.contains("oit_") || n.contains("weather") || n.contains("wireframe") || n.contains("gui") || n.contains("lightning")
+			|| n.contains("additive_visual_effect")); // (26.4: lightning's pipeline)
 	}
 
 	/** The vertex stage with dynamic lights in its lightmap colours (see the class comment), or msl unchanged. */

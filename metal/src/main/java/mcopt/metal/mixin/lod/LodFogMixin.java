@@ -32,8 +32,8 @@ abstract class LodFogMixin {
 
 	@Inject(method = "setupFog", at = @At("RETURN"))
 	private void mcopt$lodFog(Camera camera, int renderDistanceInChunks, DeltaTracker deltaTracker, float darkenWorldAmount, ClientLevel level,
-		CallbackInfoReturnable<FogData> cir) {
-		FogType fluid = camera.getFluidInCamera();
+		boolean shouldCreateBossFog, CallbackInfoReturnable<FogData> cir) {
+		FogType fluid = camera.getFogType();
 		FogData fog = cir.getReturnValue();
 		float reach = Lod.activeReach();
 		if (reach > 0 && fluid == FogType.NONE) {

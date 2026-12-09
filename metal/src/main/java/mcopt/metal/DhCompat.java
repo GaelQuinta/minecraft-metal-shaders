@@ -21,7 +21,8 @@ import java.util.regex.Pattern;
 public final class DhCompat {
 	public static final String MOD_ID = "distanthorizons";
 	/** Lowest and highest DH version the Metal path was tested with (inclusive, numeric x.y.z; suffixes ignored). */
-	public static final int[] MIN = {3, 3, 3}, MAX = {3, 3, 4};
+	// (26.4) 3.4.1 only: 26.4 has no other build, and its LOD vertex format (3.4) is the one dh_terrain.vs.metal reads
+	public static final int[] MIN = {3, 4, 1}, MAX = {3, 4, 1};
 
 	private DhCompat() {
 	}
@@ -102,13 +103,14 @@ public final class DhCompat {
 		try {
 			if (!Files.exists(toml)) { // first launch with DH: DH fills in every other setting with its defaults
 				Files.createDirectories(toml.getParent());
-				Files.writeString(toml, "_version = 5\n\n[client.advanced.graphics.quality]\n\tvanillaFadeMode = \"NONE\"\n", StandardCharsets.UTF_8,
+				Files.writeString(toml, "_version = 6\n\n[client.advanced.graphics.quality]\n\tvanillaFadeMode = \"NONE\"\n", StandardCharsets.UTF_8,
 					java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);
 				return "wrote " + toml + " with vanillaFadeMode = \"NONE\" (DH's default DOUBLE_PASS hides the near world under the shaders)";
 			}
 			String text = Files.readString(toml, StandardCharsets.UTF_8);
 			Matcher version = Pattern.compile("(?m)^\\s*_version\\s*=\\s*(\\d+)").matcher(text);
-			if (version.find() && !version.group(1).equals("5")) return null;
+			// (DH 3.3 wrote version 5, 3.4 writes 6: the key and its table are the same in both)
+			if (version.find() && !version.group(1).equals("5") && !version.group(1).equals("6")) return null;
 			Matcher key = Pattern.compile("(?m)^(\\s*vanillaFadeMode\\s*=\\s*)\"?([A-Za-z_]+)\"?").matcher(text);
 			String fixed;
 			boolean present = key.find();

@@ -50,6 +50,8 @@ abstract class OwnRenderSectionMixin {
 		CallbackInfoReturnable<Boolean> cir) {
 		OwnTerrain own = OwnTerrain.get();
 		if (own == null || !OwnTerrain.takes(layer) || key.getSectionDraw(layer) == null) return;
+		// (26.4: a translucent layer the own mesher wrote in the game's section format, for the game to draw: its upload is the game's)
+		if (layer == ChunkSectionLayer.TRANSLUCENT && key instanceof mcopt.metal.own.OwnQuadHolder h && h.mcopt$quads() != null && h.mcopt$quads().translucentVanilla()) return;
 		if (layer == ChunkSectionLayer.TRANSLUCENT) {
 			if (indexBuffer == null) return;  // (vanilla always sorts translucent quads)
 			if (vertexBuffer == null) {
@@ -76,11 +78,11 @@ abstract class OwnRenderSectionMixin {
 		this.this$0.lock();
 		try {
 			// OwnLife (-Dmcopt.own.int.lifeFix): a compile cancelled by a reset or a newer compile doesn't publish; its mesh is released
-			java.util.concurrent.atomic.AtomicBoolean cancelled = null;
+			java.util.function.BooleanSupplier cancelled = null;
 			SectionMesh prev = null;
 			if (mcopt.metal.own.OwnLife.ON) {
 				Object task = mcopt.metal.own.OwnLife.task();
-				cancelled = task instanceof OwnIntSectionTaskAccess t ? t.mcopt$cancelled() : null;
+				cancelled = task instanceof OwnIntSectionTaskAccess t ? t::mcopt$cancelled : null;
 				if (mcopt.metal.own.OwnLife.preStore((SectionRenderDispatcher.RenderSection) (Object) this, key, layer, cancelled)) {
 					this.releaseSectionMesh(key);
 					cir.setReturnValue(true);

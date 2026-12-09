@@ -17,7 +17,6 @@ package mcopt.metal.shade.terrain;
 
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
-import net.minecraft.client.renderer.block.FluidRenderer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.LightCoordsUtil;
 
@@ -37,7 +36,7 @@ public final class ShadeFluidLight implements VertexConsumer {
 
 	private final BlockAndTintGetter level;
 	private final int ox, oy, oz;
-	private final FluidRenderer.Output inner;
+	private final mcopt.metal.own.OwnQuads.FluidBuilders inner;
 	private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 	private VertexConsumer out;
 	/** The fluid being tesselated is water (set by OwnMesher before each FluidRenderer.tesselate). */
@@ -53,7 +52,7 @@ public final class ShadeFluidLight implements VertexConsumer {
 	private int[] samples;
 	private static final int UNREAD = Integer.MIN_VALUE, OPAQUE = -1, SPAN = 18;
 
-	private ShadeFluidLight(BlockAndTintGetter level, BlockPos origin, FluidRenderer.Output inner) {
+	private ShadeFluidLight(BlockAndTintGetter level, BlockPos origin, mcopt.metal.own.OwnQuads.FluidBuilders inner) {
 		this.level = level;
 		this.ox = origin.getX();
 		this.oy = origin.getY();
@@ -63,7 +62,8 @@ public final class ShadeFluidLight implements VertexConsumer {
 	}
 
 	/** An output whose builders get water's vertices with smooth light; origin: the section's (FluidRenderer's vertices are relative to it). */
-	public static FluidRenderer.Output wrap(FluidRenderer.Output inner, BlockAndTintGetter level, BlockPos origin, ShadeFluidLight[] holder) {
+	public static mcopt.metal.own.OwnQuads.FluidBuilders wrap(mcopt.metal.own.OwnQuads.FluidBuilders inner, BlockAndTintGetter level, BlockPos origin,
+		ShadeFluidLight[] holder) {
 		ShadeFluidLight light = new ShadeFluidLight(level, origin, inner);
 		holder[0] = light;
 		return layer -> {

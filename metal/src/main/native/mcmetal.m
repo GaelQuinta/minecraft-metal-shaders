@@ -1625,6 +1625,14 @@ void mc_r_scissor(Enc *enc, int x, int y, int w, int h) {
 	[enc->render setScissorRect:(MTLScissorRect) {(NSUInteger) x, (NSUInteger) y, (NSUInteger) w, (NSUInteger) h}];
 }
 
+// (26.4) RenderPass.setViewport: rows in the same (OpenGL) order as the scissor's; w or h <= 0 puts back the full attachment
+// viewport openRender sets.
+void mc_r_viewport(Enc *enc, int x, int y, int w, int h) {
+	if (!enc->render) return;
+	if (w <= 0 || h <= 0) [enc->render setViewport:(MTLViewport) {0, 0, enc->width, enc->height, 0, 1}];
+	else [enc->render setViewport:(MTLViewport) {x, y, w, h, 0, 1}];
+}
+
 // A buffer the vertex stage reaches through a GPU address stored in another buffer (bindless) must be made resident.
 void mc_r_use(Enc *enc, id<MTLBuffer> buffer) {
 	[enc->render useResource:buffer usage:MTLResourceUsageRead stages:MTLRenderStageVertex];

@@ -29,10 +29,10 @@ for f in variants/*.metal; do
 done
 # (v12, mcopt 0.3: no Sodium terrain variants when its sources are gone; own terrain is tools/shade/own/check.sh)
 [ -f variants/shade_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/shade_translucentnowater.vs.metal variants/shade_translucentnowater.fs.metal || fail=1; }
-# Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word)
+# Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word), on DH 3.4's vertex format
 for v in dh_terrain dh_terrain_jitter; do
 	for fs in dh_terrain dh_terrain_water; do
-		PIPECHECK_HDR= ./pipecheck auto "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+		PIPECHECK_HDR= ./pipecheck dh "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
 	done
 done
 [ -f variants/hdr_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/hdr_translucentnowater.vs.metal variants/hdr_translucentnowater.fs.metal || fail=1; }
@@ -64,6 +64,7 @@ done
 ./pipecheck postex variants/celestial.vs.metal variants/celestial.fs.metal || fail=1 # the mod's own fragment: a kept sun / moon
 ./pipecheck postex variants/celestial.vs.metal variants/hdrcelestial.fs.metal || fail=1
 ./pipecheck poscolor variants/sunrise.vs.metal gen_position_color.fs.metal || fail=1
+./pipecheck none variants/sky_occluder.vs.metal gen_sky_occluder.fs.metal || fail=1 # (26.4) a full-screen triangle, no vertex buffer
 ./pipecheck lut variants/sky_lut.metal variants/sky_lut.metal shade_lut_vs shade_lut_fs || fail=1
 # the shadow pass (mcshadow.m): terrain casters and M3 entity casters
 ./pipecheck compile "$METAL/src/main/resources/mcopt/shade/shadow.metal" || fail=1

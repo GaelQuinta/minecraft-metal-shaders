@@ -169,11 +169,11 @@ public final class AnimOnePass {
 	 * otherwise why not (the atlas then stays with vanilla's upload). Sets the entry's copy kind.
 	 */
 	private static String preflight(TextureAtlas atlas, OwnAnimAtlasAccess a, Entry e) {
-		GpuTexture tex = atlas.getTexture();
+		GpuTexture tex = atlas.getTexture().texture();
 		e.key = atlas.location().toString();
 		if (tex.getMipLevels() < e.maxMip + 1) return "the atlas texture has " + tex.getMipLevels() + " mip levels, its animations draw " + (e.maxMip + 1);
 		for (Map.Entry<TextureAtlas, Entry> o : ENTRIES.entrySet()) {
-			if (o.getKey() != atlas && o.getKey().getTexture().getFormat() != tex.getFormat()) return "its format differs from " + o.getKey().location() + "'s";
+			if (o.getKey() != atlas && o.getKey().getTexture().texture().getFormat() != tex.getFormat()) return "its format differs from " + o.getKey().location() + "'s";
 		}
 		int aw = a.mcopt$width(), ah = a.mcopt$height();
 		for (TextureAtlasSprite s : e.sprites) {
@@ -289,7 +289,7 @@ public final class AnimOnePass {
 		if (scratch == null || h != scratchH) {
 			if (scratchView != null) scratchView.close();
 			if (scratch != null) scratch.close();
-			GpuTexture any = ENTRIES.keySet().iterator().next().getTexture();
+			GpuTexture any = ENTRIES.keySet().iterator().next().getTexture().texture();
 			scratch = device.createTexture(() -> "mcopt one-pass animation scratch", GpuTexture.USAGE_RENDER_ATTACHMENT | GpuTexture.USAGE_COPY_SRC
 				| GpuTexture.USAGE_TEXTURE_BINDING, any.getFormat(), SCRATCH_W, h, 1, 1);
 			scratchView = device.createTextureView(scratch);
@@ -330,7 +330,7 @@ public final class AnimOnePass {
 		if (dirty) rebuild();
 		GpuDevice device = RenderSystem.getDevice();
 		CommandEncoder encoder = device.createCommandEncoder();
-		try (RenderPass pass = encoder.createRenderPass(() -> "mcopt one-pass animation", scratchView, Optional.of(new Vector4f(0, 0, 0, 0)))) {
+		try (RenderPass pass = encoder.createRenderPass(() -> "mcopt one-pass animation", net.minecraft.client.renderer.RenderPassLayouts.COLOR_ONLY, scratchView, Optional.of(new Vector4f(0, 0, 0, 0)))) {
 			RenderSystem.bindDefaultUniforms(pass);
 			for (Map.Entry<TextureAtlas, boolean[]> pe : PENDING.entrySet()) {
 				Entry e = ENTRIES.get(pe.getKey());
@@ -378,7 +378,7 @@ public final class AnimOnePass {
 							count++;
 						}
 					}
-					GpuTexture dstTex = spare != null ? spare : atlas.getTexture();
+					GpuTexture dstTex = spare != null ? spare : atlas.getTexture().texture();
 					long src = mcopt.metal.MetalBridge.textureHandle(scratch), dst = mcopt.metal.MetalBridge.textureHandle(dstTex);
 					boolean ok;
 					String why = "the native copy failed";
@@ -416,22 +416,24 @@ public final class AnimOnePass {
 	private static void compare(TextureAtlas atlas, Entry e, boolean[] drawn, String tag) {
 		GpuDevice device = RenderSystem.getDevice();
 		CommandEncoder encoder = device.createCommandEncoder();
-		GpuTexture at = atlas.getTexture();
+		GpuTexture at = atlas.getTexture().texture();
 		int bpp = at.getFormat().blockSize();
 		ByteBuffer[] sc = new ByteBuffer[1];
 		GpuBuffer sb = device.createBuffer(() -> "mcopt one-pass verify scratch", GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, (long) SCRATCH_W * scratchH * bpp);
 		int sh = scratchH;
-		encoder.copyTextureToBuffer(scratch, sb, 0, () -> {
+		encoder.copyTextureToBuffer(scratch, sb, 0, 0);
+		RenderSystem.queueFencedTask(() -> {
 			try (GpuBufferSlice.MappedView v = sb.map(true, false)) {
 				sc[0] = MemoryUtil.memAlloc(v.data().remaining()).put(v.data()).flip();
 			}
 			sb.close();
-		}, 0);
+		});
 		OwnAnimAtlasAccess a = (OwnAnimAtlasAccess) atlas;
 		for (int mip = 0; mip <= e.maxMip; mip++) {
 			int m = mip, aw = a.mcopt$width() >> mip, ah = a.mcopt$height() >> mip;
 			GpuBuffer ab = device.createBuffer(() -> "mcopt one-pass verify atlas", GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, (long) aw * ah * bpp);
-			encoder.copyTextureToBuffer(at, ab, 0, () -> {
+			encoder.copyTextureToBuffer(at, ab, 0, mip);
+			RenderSystem.queueFencedTask(() -> {
 				try (GpuBufferSlice.MappedView v = ab.map(true, false)) {
 					ByteBuffer d = v.data();
 					if (sc[0] == null) return;
@@ -459,7 +461,7 @@ public final class AnimOnePass {
 					}
 				}
 				ab.close();
-			}, mip);
+			});
 		}
 	}
 }

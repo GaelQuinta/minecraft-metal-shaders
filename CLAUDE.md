@@ -1,6 +1,6 @@
 # Notes for Claude Code sessions
 
-Metal Shaders is a Fabric mod for Minecraft 26.3 on Apple Silicon: a fork of mcopt with a native Metal shading pipeline
+Metal Shaders is a Fabric mod for Minecraft 26.4 on Apple Silicon: a fork of mcopt with a native Metal shading pipeline
 behind the `mcopt.shade` flags. This file is loaded at the start of every session, so it holds only what a session
 needs before it touches anything and can't find out cheaply. What concerns one effect belongs in that effect's
 `docs/dev` note.

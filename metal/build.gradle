@@ -8,8 +8,8 @@ dependencies {
 	minecraft "com.mojang:minecraft:${minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${loader_version}"
 	// Our mesher's FRAPI path (mcopt.metal.own.OwnFrapi, loaded only when Fabric API's renderer API is): compile only, never bundled.
-	compileOnly "net.fabricmc.fabric-api:fabric-renderer-api-v1:17.0.15+79385d0b5d"
-	compileOnly "net.fabricmc.fabric-api:fabric-api-base:2.0.6+fcdff87f5d"
+	compileOnly "net.fabricmc.fabric-api:fabric-renderer-api-v1:18.0.1+8eb81800a2"
+	compileOnly "net.fabricmc.fabric-api:fabric-api-base:2.1.2+59cb0b3ba2"
 }
 
 def nativeOut = layout.buildDirectory.dir('natives/natives')

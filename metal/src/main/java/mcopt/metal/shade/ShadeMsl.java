@@ -37,6 +37,7 @@ import mcopt.metal.shade.weather.ShadeWeather;
  * <li>minecraft:pipeline/sky: the atmosphere (sky.vs.metal, sky.fs.metal).</li>
  * <li>minecraft:pipeline/celestial: vanilla's sun quad dropped, moon kept (celestial.vs.metal); a kept sun in HDR (celestial.fs.metal).</li>
  * <li>minecraft:pipeline/sunrise_sunset: dropped in the overworld (sunrise_sunset.vs.metal).</li>
+ * <li>minecraft:pipeline/sky_occluder (26.4): dropped; the atmosphere draws the sky below the horizon (sky_occluder.vs.metal).</li>
  * <li>minecraft:pipeline/clouds, flat_clouds: lit clouds (clouds.fs.metal).</li>
  * <li>minecraft:pipeline/weather: rain and snow re-lit (weather.metal, patched into the generated fragment).</li>
  * <li>minecraft:pipeline/stars: vanilla's star quads dropped when the sky draws M2's procedural stars (stars.vs.metal).</li>
@@ -49,7 +50,8 @@ import mcopt.metal.shade.weather.ShadeWeather;
 public final class ShadeMsl {
 	/** Must match SHADE_LUT_W / SHADE_LUT_H in shade_common.metal. */
 	public static final int LUT_WIDTH = 128, LUT_HEIGHT = 80;
-	public static final String SKY = "minecraft:pipeline/sky", CELESTIAL = "minecraft:pipeline/celestial", SUNRISE = "minecraft:pipeline/sunrise_sunset";
+	public static final String SKY = "minecraft:pipeline/sky_disc" /* (26.3: sky) */, CELESTIAL = "minecraft:pipeline/celestial", SUNRISE = "minecraft:pipeline/sunrise_sunset",
+		OCCLUDER = "minecraft:pipeline/sky_occluder"; // (26.4)
 	/**
 	 * The terrain pipelines registered with shading: none since the mcopt 0.3 port (v12). Up to 1.1 these were Sodium's
 	 * (sodium:pipeline/{solid,cutout,translucent}_terrain, shaded through sodium_terrain.{vs,fs}.metal); mcopt 0.3 draws terrain
@@ -57,12 +59,13 @@ public final class ShadeMsl {
 	 */
 	public static final List<String> TERRAIN = List.of();
 
-	public static final String WEATHER = "minecraft:pipeline/weather", STARS = "minecraft:pipeline/stars", LIGHTNING = "minecraft:pipeline/lightning";
+	// (26.4: rain and snow draw as a particle variant, lightning (and the dragon's rays) as the additive visual effect, in quads)
+	public static final String WEATHER = "minecraft:pipeline/particles_weather", STARS = "minecraft:pipeline/stars", LIGHTNING = "minecraft:pipeline/additive_visual_effect__quads"; // (the postfix comes with its own "_")
 	/** M3 (mcopt.shade.dims): the End sky box (end_sky.{vs,fs}.metal). */
 	public static final String END_SKY = "minecraft:pipeline/end_sky";
-	public static final List<String> CLOUDS = List.of("minecraft:pipeline/clouds", "minecraft:pipeline/flat_clouds");
+	public static final List<String> CLOUDS = List.of("minecraft:pipeline/clouds", "minecraft:pipeline/clouds_flat"); // (26.3: flat_clouds)
 
-	private static volatile String prelude, look, skyVertex, skyFragment, celestialVertex, celestialFragment, sunriseVertex, starsVertex, cloudFragment, endSkyVertex, endSkyFragment;
+	private static volatile String prelude, look, skyVertex, skyFragment, celestialVertex, celestialFragment, sunriseVertex, occluderVertex, starsVertex, cloudFragment, endSkyVertex, endSkyFragment;
 
 	private ShadeMsl() {
 	}
@@ -468,6 +471,7 @@ public final class ShadeMsl {
 		celestialVertex = skyStage("celestial.vs.metal");
 		celestialFragment = skyStage("celestial.fs.metal"); // (1.2.9, issue #67) Minecraft's kept sun in HDR behind the clouds
 		sunriseVertex = skyStage("sunrise_sunset.vs.metal");
+		occluderVertex = skyStage("sky_occluder.vs.metal");
 		starsVertex = skyStage("stars.vs.metal");
 		cloudFragment = prelude() + resource("clouds.fs.metal");
 		endSkyVertex = skyStage("end_sky.vs.metal");
@@ -479,6 +483,7 @@ public final class ShadeMsl {
 		MetalShaderRegistry.register(CELESTIAL, new MetalShaderRegistry.Variant(generated -> celestialVertex, generated -> celestialFragment,
 			List.of("DynamicTransforms", "Projection", "Sampler0")));
 		MetalShaderRegistry.register(SUNRISE, new MetalShaderRegistry.Variant(generated -> sunriseVertex, null, matrices));
+		MetalShaderRegistry.register(OCCLUDER, new MetalShaderRegistry.Variant(generated -> occluderVertex, null, List.of()));
 		for (String name : CLOUDS) MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(null, generated -> cloudFragment, List.of("CloudInfo")));
 		MetalShaderRegistry.register(WEATHER, new MetalShaderRegistry.Variant(ShadeWeather.MODULE && ShadeWeather.SLANT ? ShadeMsl::weatherVertex : null,
 			ShadeMsl::weather, List.of()));

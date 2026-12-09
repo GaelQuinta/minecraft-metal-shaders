@@ -16,7 +16,5 @@ public interface OwnRegionAccess {
 
 	interface Copy {
 		@Nullable PalettedContainer<BlockState> mcopt$section();
-
-		boolean mcopt$debug();
 	}
 }

@@ -15,9 +15,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 @Mixin(ChunkStatusTasks.class)
 abstract class GenSignalMixin {
-	// every generation step (never run for a chunk loaded from disk at FULL); chunks saved part-generated, as at the edge of an
-	// explored area, resume at a later step without generateStructureStarts
-	@Inject(method = {"generateStructureStarts", "generateStructureReferences", "generateBiomes", "buildTerrain", "generateFeatures"}, at = @At("HEAD"))
+	// every generation step (never run for a chunk loaded from disk at FULL; 26.4 splits the biomes in two: noise, then upscale);
+	// chunks saved part-generated, as at the edge of an explored area, resume at a later step without generateStructureStarts
+	@Inject(method = {"generateStructureStarts", "generateStructureReferences", "generateNoiseBiomes", "upscaleBiomes", "buildTerrain", "generateFeatures"}, at = @At("HEAD"))
 	private static void mcopt$generating(WorldGenContext context, ChunkStep step, StaticCache2D<GenerationChunkHolder> cache, ChunkAccess chunk,
 			CallbackInfoReturnable<CompletableFuture<ChunkAccess>> cir) {
 		if (EdgeCap.ON) EdgeCap.generating(chunk.getPos());

@@ -20,7 +20,7 @@ public class OwnAnimCopyMixin {
 		AnimCopy.afterVanilla((TextureAtlas) (Object) this);
 	}
 
-	@Inject(method = "tick", at = @At("RETURN"))
+	@Inject(method = "cycleAnimationFrames", at = @At("RETURN")) // (26.4: what 26.3's TextureAtlas.tick did)
 	private void mcopt$animHash(CallbackInfo ci) {
 		AnimCopy.ticked((TextureAtlas) (Object) this);
 	}

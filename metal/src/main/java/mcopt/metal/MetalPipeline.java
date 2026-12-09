@@ -1,14 +1,14 @@
 package mcopt.metal;
 
 import com.mojang.renderpearl.api.GpuFormat;
-
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.ColorTargetState;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline.CreateInfo;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
+import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
+import com.mojang.renderpearl.api.pipeline.SpvModule;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
-import com.mojang.renderpearl.backend.api.SpvModule;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -47,7 +47,8 @@ final class MetalPipeline implements BackendRenderPipeline {
 	final long withDepth;
 	final long withoutDepth;
 	final long depthState;
-	final List<BindGroupLayout.UniformDescription> uniforms;
+	/** The pipeline's uniforms; a uniform's index here is its binding, which is also the index the frontend binds it by (26.4). */
+	final List<CreateInfo.Uniform> uniforms;
 	final boolean cull;
 	final boolean wireframe;
 	final float depthBiasConstant;
@@ -194,12 +195,12 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private static @Nullable MetalPipeline compile(MetalEncoder encoder, CreateInfo info, boolean useRegistry) {
 		long ctx = encoder.ctx;
 		long t0 = System.nanoTime(), t1 = t0, t2 = t0;
-		CreateInfo.Shader vertex = shader(info, ShaderType.VERTEX), fragment = shader(info, ShaderType.FRAGMENT);
+		SpvModule vertex = shader(info, ShaderType.VERTEX), fragment = shader(info, ShaderType.FRAGMENT);
 		long vlib = 0, flib = 0, plib = 0;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long err = stack.nmalloc(1, 4096);
-			Translated v = translate(vertex.module(), info.uniforms().size(), info.primitiveTopology() == com.mojang.renderpearl.api.pipeline.PrimitiveTopology.POINTS);
-			Translated f = translate(fragment.module(), info.uniforms().size(), false);
+			Translated v = translate(vertex, info.uniforms().size(), info.primitiveTopology() == com.mojang.renderpearl.api.pipeline.PrimitiveTopology.POINTS);
+			Translated f = translate(fragment, info.uniforms().size(), false);
 			if (DUMP_DIR != null) dump(info.name(), v, f);
 			MetalShaderRegistry.Variant registered = useRegistry ? registered(info) : null;
 			if (registered != null) {
@@ -301,7 +302,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private static Translated apply(java.util.function.@Nullable UnaryOperator<String> stage, String entry, Translated current, CreateInfo info) {
 		if (stage == null) return current;
-		List<String> names = info.uniforms().stream().map(BindGroupLayout.UniformDescription::name).toList();
+		List<String> names = info.uniforms().stream().map(CreateInfo.Uniform::name).toList();
 		return new Translated(MetalShaderRegistry.slotDefines(names) + stage.apply(current.msl), entry);
 	}
 
@@ -370,8 +371,8 @@ final class MetalPipeline implements BackendRenderPipeline {
 		}
 	}
 
-	private static CreateInfo.Shader shader(CreateInfo info, ShaderType type) {
-		return info.shaders().stream().filter(s -> s.module().type() == type).findFirst()
+	private static SpvModule shader(CreateInfo info, ShaderType type) {
+		return info.shaders().stream().filter(s -> s.type() == type).findFirst()
 			.orElseThrow(() -> new IllegalStateException(info.name() + " has no " + type + " shader"));
 	}
 
@@ -402,7 +403,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 			}
 			// MTLColorWriteMask is ABGR-ordered (red = 8), renderpearl's is RGBA-ordered (red = 1).
 			int mask = (c.writeRed() ? 8 : 0) | (c.writeGreen() ? 4 : 0) | (c.writeBlue() ? 2 : 0) | (c.writeAlpha() ? 1 : 0);
-			d.put(colorFormats != null ? colorFormats[index] : MetalConst.pixelFormat(c.format())).put(mask);
+			d.put(colorFormats != null ? colorFormats[index] : colorPixelFormat(info, index)).put(mask);
 			if (c.blendFunction().isPresent()) {
 				var b = c.blendFunction().get();
 				d.put(1).put(MetalConst.blendFactor(b.color().sourceFactor())).put(MetalConst.blendFactor(b.color().destFactor())).put(MetalConst.blendOp(b.color().op()))
@@ -417,9 +418,29 @@ final class MetalPipeline implements BackendRenderPipeline {
 			d.put(colorFormats[target++]).put(writeGuides ? 15 : 0);
 			d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
 		}
-		d.put(hasDepth ? MetalConst.pixelFormat(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT) : 0);
+		d.put(hasDepth ? MetalConst.pixelFormat(depthFormat(info)) : 0);
 		d.put(MetalConst.topologyClass(info.primitiveTopology()));
 		return MemoryUtil.memAddress(d.flip());
+	}
+
+	/**
+	 * (26.4) The format of color target i: a pipeline is built for a subpass of a render pass layout, whose attachments carry the
+	 * formats (ColorTargetState no longer has one). A target the subpass leaves unused (-1) gets the main target's RGBA8.
+	 */
+	static int colorPixelFormat(CreateInfo info, int target) {
+		RenderPassLayout.Subpass subpass = info.subpass();
+		int attachment = target < subpass.colorAttachments().size() ? subpass.colorAttachments().getByte(target) : RenderPassLayout.ATTACHMENT_UNUSED;
+		if (attachment == RenderPassLayout.ATTACHMENT_UNUSED) return MetalConst.pixelFormat(GpuFormat.RGBA8_UNORM);
+		return MetalConst.pixelFormat(subpass.renderPassLayout().attachmentFormats().get(attachment));
+	}
+
+	/** (26.4) The subpass's depth attachment format, Depth32Float when it has none (the pass-without-depth PSO doesn't use it). */
+	static GpuFormat depthFormat(CreateInfo info) {
+		RenderPassLayout.Subpass subpass = info.subpass();
+		int attachment = subpass.depthStencilAttachment();
+		if (attachment == RenderPassLayout.ATTACHMENT_UNUSED) return GpuFormat.D32_FLOAT;
+		GpuFormat format = subpass.renderPassLayout().attachmentFormats().get(attachment);
+		return format.hasDepthAspect() ? format : GpuFormat.D32_FLOAT;
 	}
 
 	private record Translated(String msl, String entry) {
@@ -643,8 +664,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private void prewarm() {
 		int[][] sets = MetalShaderRegistry.prewarmFormats(this.name);
 		if (sets == null || this.info == null) return;
-		for (ColorTargetState c : this.info.colorTargetStates()) {
-			if (c == null || MetalConst.pixelFormat(c.format()) != 70) return; // RGBA8Unorm targets only (what the game's main target is)
+		for (int i = 0; i < this.info.colorTargetStates().size(); i++) {
+			// RGBA8Unorm targets only (what the game's main target is)
+			if (this.info.colorTargetStates().get(i) == null || colorPixelFormat(this.info, i) != 70) return;
 		}
 		MetalShaderRegistry.PrewarmRunner runner = MetalShaderRegistry.prewarmRunner();
 		if (runner != null) {

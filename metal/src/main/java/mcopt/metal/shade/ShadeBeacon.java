@@ -15,8 +15,9 @@ public final class ShadeBeacon {
 	/** Unrecognised resource-pack stages and every other pipeline keep the standard HDR conversion. */
 	public static String fragment(String pipelineName, String msl) {
 		String hdr = ShadeMsl.hdrFragment(msl);
-		if (!(pipelineName.equals("minecraft:pipeline/beacon_beam_opaque")
-			|| pipelineName.equals("minecraft:pipeline/beacon_beam_translucent"))) return hdr;
+		// (26.4: "beacon_beam" + "_" + the postfix "_opaque" / "_translucent")
+		if (!(pipelineName.equals("minecraft:pipeline/beacon_beam__opaque")
+			|| pipelineName.equals("minecraft:pipeline/beacon_beam__translucent"))) return hdr;
 		int entry = msl.indexOf("fragment main0_out main0(");
 		if (entry < 0 || hdr.equals(msl)) return hdr;
 		String body = msl.substring(entry);

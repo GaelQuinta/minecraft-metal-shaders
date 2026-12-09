@@ -8,5 +8,5 @@
 	"authors": ["Noah Dunnagan"],
 	"environment": "client",
 	"mixins": ["mcopt-fps.mixins.json"],
-	"depends": { "fabricloader": ">=0.19.5", "minecraft": "~26.3", "java": ">=25" }
+	"depends": { "fabricloader": ">=0.20.1", "minecraft": "~26.4", "java": ">=25" }
 }

@@ -9,23 +9,15 @@ import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 
-/** -Dmcopt.own.mesh.prefill: a section copy's states and debug flag, for OwnRegion's unpack. */
+/** -Dmcopt.own.mesh.prefill: a section copy's states, for OwnRegion's unpack (26.4: no debug-world special case in SectionCopy any more). */
 @Mixin(SectionCopy.class)
 abstract class OwnMeshSectionCopyMixin implements OwnRegionAccess.Copy {
 	@Shadow
 	@Final
 	private @Nullable PalettedContainer<BlockState> section;
-	@Shadow
-	@Final
-	private boolean debug;
 
 	@Override
 	public @Nullable PalettedContainer<BlockState> mcopt$section() {
 		return this.section;
-	}
-
-	@Override
-	public boolean mcopt$debug() {
-		return this.debug;
 	}
 }

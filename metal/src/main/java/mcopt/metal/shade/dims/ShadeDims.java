@@ -209,7 +209,7 @@ public final class ShadeDims {
 	private static void nether(ShadeFrame f, ClientLevel level, BlockPos camera, float k) {
 		int b = 0;
 		if (level != null) {
-			Holder<Biome> h = level.getBiomeManager().getBiome(camera);
+			Holder<Biome> h = level.getBiome(camera);
 			b = h.is(Biomes.CRIMSON_FOREST) ? 1 : h.is(Biomes.WARPED_FOREST) ? 2 : h.is(Biomes.SOUL_SAND_VALLEY) ? 3 : h.is(Biomes.BASALT_DELTAS) ? 4 : 0;
 		}
 		for (int i = 0; i < 5; i++) netherW[i] += ((i == b ? 1f : 0f) - netherW[i]) * k;
@@ -303,7 +303,7 @@ public final class ShadeDims {
 			return;
 		}
 		if ((sampleTick++ & 7) == 0 || snap) {
-			Holder<Biome> h = level.getBiomeManager().getBiome(camera);
+			Holder<Biome> h = level.getBiome(camera);
 			float t = h.value().getBaseTemperature();
 			float target = t < 0.05f ? 1f : t < 0.3f ? 0.6f : 0f;
 			cold = snap ? target : cold + (target - cold) * (1f - (float) Math.exp(-8f * Math.max(dt, 0f) / 6f));

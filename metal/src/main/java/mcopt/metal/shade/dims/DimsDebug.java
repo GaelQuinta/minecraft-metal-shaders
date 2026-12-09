@@ -55,7 +55,7 @@ public final class DimsDebug {
 	public static void pass(RenderPassDescriptor d, @Nullable GpuTexture main) {
 		if (!logging) return;
 		StringBuilder s = new StringBuilder("[mcopt] passLog   #").append(passes++).append(" '").append(d.label().get()).append("' color:");
-		for (var a : d.colorAttachments()) {
+		for (var a : mcopt.metal.PassAttachments.colors(d)) {
 			if (a == null) {
 				s.append(" -");
 				continue;
@@ -65,7 +65,7 @@ public final class DimsDebug {
 				.append(t.getHeight(0)).append(" mip").append(a.textureView().baseMipLevel()).append(']');
 			if (a.clearValue().isPresent()) s.append(" clear=").append(a.clearValue().get());
 		}
-		var dep = d.depthAttachment();
+		var dep = mcopt.metal.PassAttachments.depth(d);
 		if (dep != null) {
 			s.append(" depth: ").append(dep.textureView().texture().getLabel());
 			if (dep.clearValue().isPresent()) s.append(" clear=").append(dep.clearValue().getAsDouble());

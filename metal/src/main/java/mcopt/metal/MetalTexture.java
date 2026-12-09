@@ -19,6 +19,11 @@ class MetalTexture extends BaseGpuTexture {
 	boolean shaderWrite;
 	private final MetalEncoder encoder;
 	private boolean closed;
+	/**
+	 * (26.4) Open views of this texture: the game may close a texture as soon as it made its view (OverlayTexture does), and
+	 * the view keeps it alive, as the GL backend counts them; the MTLTexture is released when both are gone.
+	 */
+	private int views;
 
 	/**
 	 * A clear that hasn't touched memory yet. Tile GPUs pay a full framebuffer write for a standalone clear and another
@@ -46,12 +51,20 @@ class MetalTexture extends BaseGpuTexture {
 	public void close() {
 		if (!this.closed) {
 			this.closed = true;
-			if (this.resident) {
-				Native.textureResident(this.encoder.ctx, this.handle, 0);
-				MetalDevice.residentReleased(this);
-			}
-			this.encoder.releaseLater(this.handle);
+			if (this.views == 0) this.release();
 		}
+	}
+
+	private void release() {
+		if (this.resident) {
+			Native.textureResident(this.encoder.ctx, this.handle, 0);
+			MetalDevice.residentReleased(this);
+		}
+		this.encoder.releaseLater(this.handle);
+	}
+
+	private void viewClosed() {
+		if (--this.views == 0 && this.closed) this.release();
 	}
 
 	static final class View extends BaseGpuTextureView {
@@ -66,15 +79,17 @@ class MetalTexture extends BaseGpuTexture {
 			// A view of the whole texture is the texture itself; only sub-ranges need a real MTLTexture view.
 			this.ownsHandle = baseMip != 0 || mips != texture.getMipLevels();
 			this.handle = this.ownsHandle ? Native.textureView(texture.handle, baseMip, mips) : texture.handle;
+			texture.views++;
 		}
 
 		MetalTexture metalTexture() {
 			return (MetalTexture) this.texture();
 		}
 
+		/** (26.4) The view's own state: it keeps its texture alive after the texture is closed (MetalTexture.views). */
 		@Override
 		public boolean isClosed() {
-			return this.closed || this.texture().isClosed();
+			return this.closed;
 		}
 
 		@Override
@@ -82,6 +97,7 @@ class MetalTexture extends BaseGpuTexture {
 			if (!this.closed) {
 				this.closed = true;
 				if (this.ownsHandle) this.encoder.releaseLater(this.handle);
+				this.metalTexture().viewClosed();
 			}
 		}
 	}

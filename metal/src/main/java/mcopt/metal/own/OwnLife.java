@@ -3,7 +3,6 @@ package mcopt.metal.own;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.CompiledSectionMesh;
@@ -83,8 +82,8 @@ public final class OwnLife {
 	 * would complete the mesh (every other drawn layer already uploaded: checkSectionMesh would publish), and among those the ones whose
 	 * resident mesh is NEWER (compiled by a task that started later).
 	 */
-	public static boolean preStore(SectionRenderDispatcher.RenderSection section, CompiledSectionMesh key, ChunkSectionLayer layer, AtomicBoolean cancelled) {
-		boolean c = cancelled != null && cancelled.get();
+	public static boolean preStore(SectionRenderDispatcher.RenderSection section, CompiledSectionMesh key, ChunkSectionLayer layer, java.util.function.BooleanSupplier cancelled) {
+		boolean c = cancelled != null && cancelled.getAsBoolean();
 		if (CHECK && c) {
 			ATTEMPTS.incrementAndGet();
 			if (completes(key, layer) && section.getSectionMesh() != key) {
@@ -100,11 +99,11 @@ public final class OwnLife {
 	}
 
 	/** CHECK, after checkSectionMesh (still under the lock): what this store actually published. prev: the resident mesh before it. */
-	public static void postStore(SectionRenderDispatcher.RenderSection section, CompiledSectionMesh key, SectionMesh prev, AtomicBoolean cancelled) {
+	public static void postStore(SectionRenderDispatcher.RenderSection section, CompiledSectionMesh key, SectionMesh prev, java.util.function.BooleanSupplier cancelled) {
 		if (!CHECK) return;
 		if (section.getSectionMesh() == key && prev != key) {
 			NODE.put(key, TASK_NODE.get()[0]);
-			if (cancelled != null && cancelled.get()) {
+			if (cancelled != null && cancelled.getAsBoolean()) {
 				PUBLISHED.incrementAndGet();
 				if (newer(prev, key)) OVER_NEWER.incrementAndGet();
 			}

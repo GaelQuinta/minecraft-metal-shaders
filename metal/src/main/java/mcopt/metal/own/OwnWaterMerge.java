@@ -200,7 +200,7 @@ final class OwnWaterMerge implements VertexConsumer {
 	/** The fluid about to be tesselated (before FluidRenderer.tesselate). */
 	void fluid(FluidState state, FluidStateModelSet models) {
 		this.water = false;
-		if (!state.getType().isSame(Fluids.WATER)) return;
+		if (!state.is(Fluids.WATER)) return;
 		FluidModel m = models.get(state);
 		if (m != this.model) {
 			TextureAtlasSprite s = m.stillMaterial().sprite();
@@ -468,7 +468,7 @@ final class OwnWaterMerge implements VertexConsumer {
 		BlockState state = level.getBlockState(pos);
 		FluidState fluid = state.getFluidState();
 		// FluidRenderer.tesselate: a top face unless the same fluid is above (a face at full height can also be hidden by the block above: OTHER)
-		if (type.isSame(fluid.getType()) && !type.isSame(level.getBlockState(pos.set(x, y + 1, z)).getFluidState().getType())
+		if (fluid.is(type) && !level.getBlockState(pos.set(x, y + 1, z)).getFluidState().is(type)
 			&& (!p.back || fluid.shouldRenderBackwardUpFace(level, pos.set(x, y + 1, z)))) {
 			result = OTHER;
 			FluidModel m = models.get(fluid);
@@ -485,7 +485,8 @@ final class OwnWaterMerge implements VertexConsumer {
 					if (flow.x == 0.0 && flow.z == 0.0) {
 						result = FLAT;
 						int tint = m.tintSource() != null ? m.tintSource().colorInWorld(state, level, pos.set(x, y, z)) : -1;
-						p.acrossColor[k] = ARGB.scaleRGB(tint, level.cardinalLighting().up());
+						// (26.4: the top face's brightness, rounded to 8 bits, times the tint: OwnQuads.putFluidQuad)
+						p.acrossColor[k] = ARGB.scaleRGB(tint, Math.round(level.cardinalLighting().up() * 255.0F) & 0xFF);
 						if (FLAT_LIGHT) {
 							int here = LightCoordsUtil.getLightCoords(level, pos.set(x, y, z));
 							p.acrossLight[k] = LightCoordsUtil.max(here, LightCoordsUtil.getLightCoords(level, pos.set(x, y + 1, z)));
@@ -503,7 +504,7 @@ final class OwnWaterMerge implements VertexConsumer {
 		BlockPos.MutableBlockPos pos = this.cursor.set(x, y, z);
 		BlockState state = level.getBlockState(pos);
 		FluidState fluid = state.getFluidState();
-		if (type.isSame(fluid.getType())) return type.isSame(level.getBlockState(pos.set(x, y + 1, z)).getFluidState().getType()) ? 1.0F : fluid.getOwnHeight();
+		if (fluid.is(type)) return level.getBlockState(pos.set(x, y + 1, z)).getFluidState().is(type) ? 1.0F : fluid.getOwnHeight();
 		return !state.isSolid() ? 0.0F : -1.0F;
 	}
 
@@ -665,7 +666,7 @@ final class OwnWaterMerge implements VertexConsumer {
 			return mesh;
 		}
 		mesh.close();
-		BufferBuilder again = new BufferBuilder(buffer, PrimitiveTopology.QUADS, ChunkSectionLayer.TRANSLUCENT.vertexFormat());
+		BufferBuilder again = new BufferBuilder(buffer, PrimitiveTopology.QUADS, com.mojang.blaze3d.vertex.DefaultVertexFormat.BLOCK);
 		int[] d = m.data;
 		for (int q = 0, nq = m.count >> 2; q < nq; q++) {
 			if (m.replaced[q]) continue;

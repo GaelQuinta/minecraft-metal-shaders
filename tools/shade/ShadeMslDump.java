@@ -75,6 +75,7 @@ public class ShadeMslDump {
 		String s3 = MetalShaderRegistry.slotDefines(List.of("DynamicTransforms", "Projection"));
 		Files.writeString(out.resolve("sunrise.vs.metal"), s3 + ShadeMsl.skyStage("sunrise_sunset.vs.metal"));
 		Files.writeString(out.resolve("stars.vs.metal"), s3 + ShadeMsl.skyStage("stars.vs.metal"));
+		Files.writeString(out.resolve("sky_occluder.vs.metal"), ShadeMsl.skyStage("sky_occluder.vs.metal")); // (26.4; reads no uniforms)
 		// FT1: Distant Horizons' LOD terrain stages (ShadeDh), with DH's uniform order (shared, unique, lightmap, frag, atlas)
 		String sd = MetalShaderRegistry.slotDefines(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
 		Files.writeString(out.resolve("dh_terrain.vs.metal"), sd + ShadeMsl.prelude() + ShadeMsl.resource("dh_terrain.vs.metal"));

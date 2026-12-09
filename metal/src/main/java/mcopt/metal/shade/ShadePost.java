@@ -489,7 +489,7 @@ public final class ShadePost {
 		// Distant Horizons: every one of its passes (also those drawing into its own targets: its far fade samples the main
 		// colour) sees the display-referred image in main and composites there, as without shading
 		String label = d.label().get();
-		var colors = d.colorAttachments();
+		var colors = mcopt.metal.PassAttachments.colors(d);
 		boolean dhComposite = false;
 		if (label != null && label.startsWith("distantHorizons:")) {
 			// FT2 (ShadeDh.direct): DH's own passes draw into its own targets as they are; only its last copy into main (its
@@ -565,7 +565,7 @@ public final class ShadePost {
 	private static MetalHooks.@Nullable Redirect handRedirect(RenderPassDescriptor d) {
 		String label = d.label().get();
 		if (!"Item in hand".equals(label)) return null;
-		var colors = d.colorAttachments();
+		var colors = mcopt.metal.PassAttachments.colors(d);
 		if (colors.size() != 1 || colors.get(0) == null || colors.get(0).clearValue().isPresent()) return null;
 		var texture = colors.get(0).textureView().texture();
 		if (colors.get(0).textureView().baseMipLevel() != 0 || MetalBridge.textureFormat(texture) != ShadeRender.RGBA8) return null;

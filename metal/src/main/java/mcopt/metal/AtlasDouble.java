@@ -20,6 +20,7 @@ import mcopt.metal.mixin.AtlasDoubleTextureAccess;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.renderer.texture.TextureResources;
 import org.lwjgl.system.MemoryUtil;
 
 /**
@@ -46,6 +47,8 @@ public final class AtlasDouble {
 	private static final class State {
 		final GpuTexture[] tex = new GpuTexture[2];
 		final GpuTextureView[] view = new GpuTextureView[2];
+		/** (26.4) Each copy as the atlas holds its texture: the record the atlas and the TextureManager hand out. */
+		final TextureResources[] resources = new TextureResources[2];
 		final GpuTextureView[][] mips = new GpuTextureView[2][];
 		boolean[][] stale;
 		List<TextureAtlasSprite> sprites;
@@ -72,8 +75,9 @@ public final class AtlasDouble {
 		if (ALL ? a.mcopt$adSprites().stream().noneMatch(TextureAtlasSprite::isAnimated) : !blocks(atlas)) return;
 		State s = new State();
 		GpuDevice device = RenderSystem.getDevice();
-		s.tex[0] = atlas.getTexture();
-		s.view[0] = ((AtlasDoubleTextureAccess) atlas).mcopt$adTextureView();
+		s.tex[0] = atlas.getTexture().texture();
+		s.view[0] = atlas.getTexture().textureView();
+		s.resources[0] = atlas.getTexture();
 		s.mips[0] = a.mcopt$adMipViews();
 		s.maxMip = a.mcopt$adMaxMip();
 		s.width = a.mcopt$adWidth();
@@ -84,6 +88,7 @@ public final class AtlasDouble {
 		s.tex[1] = device.createTexture(() -> "mcopt atlas second copy " + atlas.location(), t0.usage() | GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_COPY_SRC,
 			t0.getFormat(), s.width, s.height, 1, s.maxMip + 1);
 		s.view[1] = device.createTextureView(s.tex[1]);
+		s.resources[1] = new TextureResources(s.tex[1], s.view[1], s.resources[0].sampler(), s.resources[0].dumpModifier());
 		s.mips[1] = new GpuTextureView[s.maxMip + 1];
 		for (int m = 0; m <= s.maxMip; m++) s.mips[1][m] = device.createTextureView(s.tex[1], m, 1);
 		CommandEncoder encoder = device.createCommandEncoder();
@@ -100,12 +105,11 @@ public final class AtlasDouble {
 			+ " animated sprites");
 	}
 
-	/** Before the atlas's releaseTextures: vanilla's own copy back in place (it closes that), ours closed here. */
+	/** Before the atlas's clearTextureData (26.3: releaseTextures): vanilla's own copy back in place (it closes that), ours closed here. */
 	public static void release(TextureAtlas atlas) {
 		State s = STATES.remove(atlas);
 		if (s == null) return;
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTexture(s.tex[0]);
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTextureView(s.view[0]);
+		makeCurrent(atlas, s, 0);
 		((AtlasDoubleAtlasAccess) atlas).mcopt$adSetMipViews(s.mips[0]);
 		for (GpuTextureView v : s.mips[1]) v.close();
 		s.view[1].close();
@@ -149,14 +153,23 @@ public final class AtlasDouble {
 		int spare = 1 - s.cur;
 		List<SpriteContents.AnimationState> states = ((AtlasDoubleAtlasAccess) atlas).mcopt$adStates();
 		for (int i = 0; i < s.forced.length; i++) if (s.forced[i]) ((AtlasDoubleStateAccess) (Object) states.get(i)).mcopt$adSetDirty(false);
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTexture(s.tex[spare]);
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTextureView(s.view[spare]);
+		makeCurrent(atlas, s, spare);
 		boolean[] staleOld = s.stale[s.cur];
 		for (int i = 0; i < staleOld.length; i++) staleOld[i] |= s.drawn[i];
 		int old = s.cur;
 		s.cur = spare;
 		if (VERIFY > 0 && ++s.swaps % VERIFY == 0) verify(s, old, s.drawn);
 		s.drawn = null;
+	}
+
+	/**
+	 * (26.4) Copy which becomes what the atlas samples: the atlas's TextureResources, and the TextureManager's entry for its location
+	 * (registered by the atlas itself with the record it then held; an external provider releases nothing when replaced).
+	 */
+	private static void makeCurrent(TextureAtlas atlas, State s, int which) {
+		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTexture(s.resources[which]);
+		net.minecraft.client.Minecraft.getInstance().getTextureManager().registerProvider(atlas.location(),
+			new net.minecraft.client.renderer.texture.ExternalTextureProvider(s.resources[which]));
 	}
 
 	/**
@@ -183,8 +196,7 @@ public final class AtlasDouble {
 		if (s == null) return;
 		int spare = 1 - s.cur;
 		java.util.Arrays.fill(s.stale[spare], false);
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTexture(s.tex[spare]);
-		((AtlasDoubleTextureAccess) atlas).mcopt$adSetTextureView(s.view[spare]);
+		makeCurrent(atlas, s, spare);
 		((AtlasDoubleAtlasAccess) atlas).mcopt$adSetMipViews(s.mips[spare]);
 		boolean[] staleOld = s.stale[s.cur];
 		for (int i = 0; i < staleOld.length && i < drawn.length; i++) staleOld[i] |= drawn[i];
@@ -229,13 +241,14 @@ public final class AtlasDouble {
 			for (int k = 0; k < 2; k++) {
 				int which = k == 0 ? s.cur : old, slot = k;
 				GpuBuffer b = device.createBuffer(() -> "mcopt atlas double verify", GpuBuffer.USAGE_MAP_READ | GpuBuffer.USAGE_COPY_DST, (long) w * h * bpp);
-				encoder.copyTextureToBuffer(s.tex[which], b, 0, () -> {
+				encoder.copyTextureToBuffer(s.tex[which], b, 0, mip);
+				RenderSystem.queueFencedTask(() -> {
 					try (GpuBufferSlice.MappedView v = b.map(true, false)) {
 						got[slot] = MemoryUtil.memAlloc(v.data().remaining()).put(v.data()).flip();
 					}
 					b.close();
 					compare.run();
-				}, mip);
+				});
 			}
 		}
 	}

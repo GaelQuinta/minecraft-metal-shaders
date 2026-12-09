@@ -54,6 +54,13 @@ int main(int argc, const char **argv) {
 			vd.layouts[27].stride = 16;
 			vd.attributes[0].bufferIndex = 27; vd.attributes[0].format = MTLVertexFormatFloat3;
 			vd.attributes[1].bufferIndex = 27; vd.attributes[1].offset = 12; vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+		} else if ([layout isEqualToString:@"dh"]) {
+			// Distant Horizons 3.4's LOD terrain (BlazeDhTerrainRenderer): RGBA16 uint position + meta, RGBA8 unorm colour, then
+			// RGBA8 uint material / face / tile, offset / flags and model uv / normal: 24 bytes
+			MTLVertexFormat f[5] = {MTLVertexFormatUShort4, MTLVertexFormatUChar4Normalized, MTLVertexFormatUChar4, MTLVertexFormatUChar4, MTLVertexFormatUChar4};
+			int off[5] = {0, 8, 12, 16, 20};
+			vd.layouts[27].stride = 24;
+			for (int i = 0; i < 5; i++) { vd.attributes[i].bufferIndex = 27; vd.attributes[i].offset = off[i]; vd.attributes[i].format = f[i]; }
 		} else if ([layout isEqualToString:@"auto"]) {
 			// the game's own vertex formats (entities, items, particles): every stage_in attribute in buffer 27, packed
 			int off = 0;

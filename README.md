@@ -28,7 +28,7 @@ Retina display.
 Every shader pack for Java Edition runs through Iris on OpenGL, and OpenGL on macOS has been frozen since 2011. On a
 MacBook Pro M4 at its native 3024×1964, Iris + Complementary Reimagined runs at about **22 FPS**.
 
-Metal Shaders is a fork of [mcopt](https://github.com/noahdunnagan/mcopt), a mod that gives Minecraft 26.3 a Metal
+Metal Shaders is a fork of [mcopt](https://github.com/noahdunnagan/mcopt), a mod that gives Minecraft 26.4 a Metal
 renderer and, since mcopt 0.3, its own terrain renderer (no Sodium needed). On top of it, every effect is written from
 scratch in Metal Shading Language and runs inside the game's own frame, with Apple-GPU-specific tricks (tile memory,
 compressed render targets, a custom temporal upscaler, and true 120 Hz ProMotion pacing). Same Mac: **140–160 FPS** at
@@ -170,14 +170,14 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 You need:
 
 - An **Apple Silicon Mac** (M1 or newer) on **macOS 15 Sequoia** or later
-- **Minecraft: Java Edition 26.3** with **Fabric Loader 0.19.5** or newer, on **Java 25**
+- **Minecraft: Java Edition 26.4** with **Fabric Loader 0.20.1** or newer, on **Java 25**
 
 That's all: since 1.2 **Sodium is not needed** (mcopt 0.3 draws the terrain itself), and the game won't start with Sodium
 installed next to it.
 
 Steps:
 
-1. Install Fabric for 26.3 ([installer](https://fabricmc.net/use/installer/), or in Prism Launcher / CurseForge App: new instance → 26.3 → Fabric).
+1. Install Fabric for 26.4 ([installer](https://fabricmc.net/use/installer/), or in Prism Launcher / CurseForge App: new instance → 26.4 → Fabric).
 2. Download **Metal Shaders** from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/metal-shaders) or put `metal-shaders-<version>.jar` (from [GitHub Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest)) in your `mods` folder.
 3. Start the game. The shaders are on from the first launch (balanced preset).
 
@@ -208,7 +208,8 @@ also edit it by hand:
 
 For the most FPS: Video Settings → VSync off, Max Framerate unlimited. To see your FPS, press **F3**.
 
-**Distant Horizons** (optional): add Distant Horizons 3.3.4 for 26.3 and Fabric API to the mods folder. It runs on Metal
+**Distant Horizons** (optional): add Distant Horizons 3.4.1 for 26.4 to the mods folder (it brings Fabric API with it).
+It runs on Metal
 too, and its far terrain is lit by the same shaders (DH's own SSAO, anti-aliasing and fog are turned off while they run).
 Since **1.2.2**, **Shaders... → Performance → Distant Horizons** picks DH's distance and detail from presets tested with the
 shaders (DH's own / Performance 32 chunks / Balanced 64, the default / Quality 96 / Ultra 128; on an M4 at 1080p with 8 normal
@@ -270,7 +271,7 @@ Made by Gael Quintanilla, with Claude (Anthropic) writing most of the code.
 En una MacBook Pro M4 (GPU de 10 núcleos) a resolución completa (3024×1964), Iris + Complementary corre a ~22 FPS. Con Metal Shaders `2.0.1-alpha`,
 la misma Mac da **140–160 FPS** a 1440p (preset balanceado + resolución dinámica Auto, o **120 FPS** clavados en pantalla ProMotion de 120 Hz) y **85–115+ FPS** en nativo 3024×1964.
 
-**Instalación:** Mac con Apple Silicon y macOS 15 Sequoia o más nuevo (también 26 y 27), Minecraft 26.3 con Fabric 0.19.5 y
+**Instalación:** Mac con Apple Silicon y macOS 15 Sequoia o más nuevo (también 26 y 27), Minecraft 26.4 con Fabric 0.20.1 y
 Java 25. Desde la 1.2 **ya no hace falta Sodium** (mcopt 0.3 dibuja el terreno por su cuenta; con Sodium instalado el juego no
 arranca). Descárgalo desde [CurseForge](https://www.curseforge.com/minecraft/mc-mods/metal-shaders) o pon el jar de [Releases](https://github.com/GaelQuinta/minecraft-metal-shaders/releases/latest) en la carpeta `mods`
 y abre el juego: los shaders se activan solos (preset balanceado). **Si vienes de la 1.0:** quita Sodium de `mods` y cambia el

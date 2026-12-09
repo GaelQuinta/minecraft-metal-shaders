@@ -55,15 +55,17 @@ public final class ShadeEntity {
 
 	/** Patched pipelines: kind 0 entity (vertex normals), 1 moving block (flat normal), 2 particle. */
 	static final Map<String, Integer> PIPELINES = Map.ofEntries(
-		Map.entry("minecraft:pipeline/entity_solid", 0), Map.entry("minecraft:pipeline/entity_solid_offset_forward", 0),
+		// (26.4 names: "entity_" / "block_" / "item_" / "particles_" + the variant; the offset-forward and z-offset entity pipelines and
+		// armor_translucent are gone, the wolf armour's cracks are a variant of their own)
+		Map.entry("minecraft:pipeline/entity_solid", 0),
 		Map.entry("minecraft:pipeline/entity_cutout", 0), Map.entry("minecraft:pipeline/entity_cutout_cull", 0),
-		Map.entry("minecraft:pipeline/entity_cutout_z_offset", 0), Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0),
+		Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0), Map.entry("minecraft:pipeline/entity_wolf_armor_cracks", 0),
 		Map.entry("minecraft:pipeline/entity_translucent", 0), Map.entry("minecraft:pipeline/entity_translucent_cull", 0),
-		Map.entry("minecraft:pipeline/armor_cutout_no_cull", 0), Map.entry("minecraft:pipeline/armor_decal_cutout_no_cull", 0),
-		Map.entry("minecraft:pipeline/armor_translucent", 0), Map.entry("minecraft:pipeline/banner_pattern", 0),
+		Map.entry("minecraft:pipeline/entity_armor_cutout_no_cull", 0), Map.entry("minecraft:pipeline/entity_armor_decal_cutout_no_cull", 0),
+		Map.entry("minecraft:pipeline/entity_banner_pattern", 0),
 		Map.entry("minecraft:pipeline/item_cutout", 0), Map.entry("minecraft:pipeline/item_translucent", 0),
-		Map.entry("minecraft:pipeline/solid_block", 1), Map.entry("minecraft:pipeline/cutout_block", 1), Map.entry("minecraft:pipeline/translucent_block", 1),
-		Map.entry("minecraft:pipeline/opaque_particle", 2), Map.entry("minecraft:pipeline/translucent_particle", 2));
+		Map.entry("minecraft:pipeline/block_solid", 1), Map.entry("minecraft:pipeline/block_cutout", 1), Map.entry("minecraft:pipeline/block_translucent", 1),
+		Map.entry("minecraft:pipeline/particles_opaque", 2), Map.entry("minecraft:pipeline/particles_translucent", 2));
 
 	/**
 	 * Whether the variant being built on this thread had its vertex stage patched (MetalPipeline.variant adapts the vertex,

@@ -1,6 +1,6 @@
 package mcopt.metal;
 
-import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
+import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import java.util.List;
 import org.jspecify.annotations.Nullable;
 
@@ -15,7 +15,7 @@ public interface PassDelegate {
 	 * pipeline state and resources, and returns, per entry of uniforms (the pipeline's own layout), the argument-table slot
 	 * to bind it at (-1: don't bind); null makes the pass drop this pipeline's draws.
 	 */
-	int @Nullable [] setPipeline(long enc, Object pipeline, List<BindGroupLayout.UniformDescription> uniforms);
+	int @Nullable [] setPipeline(long enc, Object pipeline, List<CompiledRenderPipeline.CreateInfo.Uniform> uniforms);
 
 	/** The pass began on the native encoder enc, with or without a depth attachment. */
 	default void begin(long enc, boolean hasDepth) {

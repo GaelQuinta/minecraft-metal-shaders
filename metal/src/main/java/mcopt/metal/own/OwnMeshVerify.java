@@ -37,7 +37,7 @@ public final class OwnMeshVerify {
 		boolean shade = OwnMaterials.ON, was = shade && OwnMaterials.compiling();
 		if (shade) OwnMaterials.compiling(true);
 		try {
-			OwnMesher.mesh(ambientOcclusion, cutoutLeaves, blockModelSet, fluidModelSet, blockColors, sectionPos, region, builders, ours, quads, null);
+			OwnMesher.mesh(ambientOcclusion, cutoutLeaves, blockModelSet, fluidModelSet, blockColors, sectionPos, region, builders, ours, quads, null, null);
 		} finally {
 			if (shade) OwnMaterials.compiling(was);  // vanilla's compile may already be bracketed (hook order)
 		}
