@@ -25,10 +25,11 @@ import org.lwjgl.system.MemoryUtil;
  */
 public final class ShadePbr {
 	static final String ORE_SPARKLE_KEY = "mcopt.shade.oreShimmer", ORE_RANGE_KEY = "mcopt.shade.oreRange",
-		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", ORE_GLOW_KEY = "mcopt.shade.oreGlow",
+		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", GEM_SENSITIVITY_KEY = "mcopt.shade.gemSparkleSensitivity",
+		ORE_GLOW_KEY = "mcopt.shade.oreGlow",
 		ORE_GLOW_STYLE_KEY = "mcopt.shade.oreGlow.style";
 	static final int GEM_SPEED_DEFAULT = 65, GEM_SPEED_MIN = 25, GEM_SPEED_MAX = 150;
-	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 24, ORE_RANGE_DEFAULT = 18;
+	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 32, ORE_RANGE_DEFAULT = 18;
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
 	/** Sparkle grains across an ore sprite, whatever the pack's resolution (terrain_own.metal soOreEffects: grainScale). */
 	private static final int GEM_GRAINS = 16;
@@ -158,6 +159,11 @@ public final class ShadePbr {
 
 	static float gemSparkleSpeed() {
 		return Live.f(GEM_SPEED_KEY, GEM_SPEED_DEFAULT / 100f, GEM_SPEED_MIN / 100f, GEM_SPEED_MAX / 100f);
+	}
+
+	/** 0..1: how far a sparkling facet lifts the light that reaches it (terrain_own.metal, SO_GEM_LIFT). 0 = not at all. */
+	static float gemSparkleSensitivity() {
+		return Live.f(GEM_SENSITIVITY_KEY, 0f, 0f, 1f);
 	}
 
 	static int oreRange() {

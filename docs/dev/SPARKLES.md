@@ -8,7 +8,8 @@ controls are under **Lighting → Torches and caves** in `ShadeOptions.java`.
 |---|---:|---:|---|
 | `mcopt.shade.oreShimmer` | 0 | 0–2 | **Gem sparkles**. Zero switches the effect off. |
 | `mcopt.shade.gemSparkleSpeed` | 0.65 | 0.25–1.5 | **Gem sparkle speed**. |
-| `mcopt.shade.oreRange` | 18 | 6–24 | **Gem sparkle range**, in blocks. |
+| `mcopt.shade.oreRange` | 18 | 6–32 | **Gem sparkle range**, in blocks from the camera. |
+| `mcopt.shade.gemSparkleSensitivity` | 0 | 0–1 | **Gem sparkle sensitivity**. Zero leaves the sparkles as they were. |
 
 ## How it is drawn
 
@@ -28,7 +29,7 @@ controls are under **Lighting → Torches and caves** in `ShadeOptions.java`.
   light, 35% of the direct sun where the sun's shadow is open, and dynamic lights, capped at 0.55, a quarter of it
   tinted by the gem. No light, no sparkle: a sky-lit face in shadow has none. Under a torch a facet is already near
   white at 100% (a peak of 229 of 255 over the picture without it, 239 at 200%): above 100% the strength mostly lifts
-  the dim ones.
+  the dim ones. The sensitivity (below) lifts that light before the cap.
 
 ## One weight per grain
 
@@ -78,6 +79,70 @@ Other rules for the packs above 16x, same pinned shots (2.5 blocks, then 1.5):
 | The middle half all gem, the facet trimmed by the gem's outline | 171 / 28 / 25 | 105 / 15 / 22 | The cleanest, and a fifth of the whole facets gone: a sprite keeps 28 to 48 sparkling grains. |
 | Three quarters of the middle half, the facet trimmed | 198 / 49 / 27 | 120 / 33 / 22 | One facet in five loses 10 to 40% to the outline and reads as a fragment again. |
 | Three quarters of the middle half, the facet whole (kept) | 211 / 36 / 27 | 134 / 19 / 22 | |
+
+## Sensitivity
+
+A facet's light is in proportion to the light on its texel, so the sparkles go out with the diffuse light, long before
+the sparkle range has a say. A torch in the hand in a dark tunnel, the nine gem ores on its end wall (64x pack, strength
+200%, range 24, M1 Max, 2706 x 1440; sparkles in a shot and the median of their peaks, of 255, over the shot without
+them):
+
+| Blocks from the ores | 2.5 | 4 | 6 | 8 | 10 | 12 and beyond |
+|---|---:|---:|---:|---:|---:|---:|
+| Sparkles in a shot | 51–85 | 81 | 74 | 66 | 11 | 0 |
+| Median peak | 202 | 192 | 168 | 110 | 21 | – |
+
+The hand's light is gone 12 blocks out (a torch's reach of 14 less `SHADE_DL_CUT`), and at 10 the sparkles' own
+faint-light fade has already taken them. By the same rule the sparkles of a gem dim as a placed torch stands farther
+from it (not measured).
+
+`mcopt.shade.gemSparkleSensitivity` (0 by default: nothing below happens) changes two things, both in
+`terrain_own.metal`:
+
+- **A lift per grain** (`soOreEffects`, `SO_GEM_LIFT`). A sparkling grain multiplies the light on it by up to 12 stops x
+  the sensitivity x the grain's luck, a byte of its hash, before the 0.55 cap and the faint-light fade. A facet that
+  faces a light squarely returns it from far away; most need it close. In faint light the lucky grains therefore reach
+  the cap and the others stay dim, where an even gain would give every grain the same half-lit sparkle. Red caps first
+  under a torch, so the glints go from orange to yellow to white as the lift grows.
+- **The hand's light as a glint returns it** (`shadeOwnOther`). For the sparkle alone, the light in the player's hand
+  (`dl.lights[0]` when it is omnidirectional) counts as the greater of its diffuse light and an inverse-square tail from
+  what it gives at its core: `F(core) x (core / d)^2`. The two cross 8.8 blocks out for a torch, and the tail is still
+  1.6% of the core's light at 12 blocks, 0.4% at 24: with the lift that is a full sparkle, and the sparkle range is
+  what ends it. The range's maximum went from 24 to 32 blocks for that. The tail comes in over the first eighth of the
+  slider, so the first step up from 0 changes nothing at once.
+
+Light is still what makes a sparkle: with empty hands in the same tunnel there is none at any sensitivity. The tail
+belongs to the player's own light as the mod draws it by default, one light at the eye
+(`mcopt.shade.dynLights.playerLight`): with that key off the lights in the hands are points like any other light and the
+sparkles end with their diffuse light.
+
+The same tunnel with the sensitivity (strength 200%, range 32; sparkles in a shot / median peak, two or three shots
+each):
+
+| Blocks | 0% | 50% | 75% | 100% |
+|---:|---:|---:|---:|---:|
+| 6 | 78 / 157 | 79 / 194 | 73 / 198 | 83 / 209 |
+| 8 | 70 / 118 | 83 / 189 | 74 / 190 | 78 / 200 |
+| 10 | 14 / 24 | 78 / 165 | 74 / 189 | 75 / 190 |
+| 12 | 0 | 67 / 151 | 71 / 171 | 68 / 185 |
+| 16 | 0 | 54 / 114 | 68 / 146 | 75 / 159 |
+| 20 | 0 | 47 / 102 | 60 / 166 | 73 / 177 |
+| 24 | 0 | 42 / 93 | 57 / 144 | 66 / 181 |
+| 27 | 0 | 34 / 86 | 49 / 123 | 59 / 165 |
+
+At 27 blocks a grain is 1.9 pixels of the render (TAAU at 0.8). In a torch-lit room the sensitivity adds less, as the
+facets there are near the cap already: the summed sparkle light of a shot at 100% strength rises about 1.5 times at 2.5
+blocks and 2 times from 8 to 26 blocks between 0% and 50%, and no further at 100% (two shots each, which differ by a
+fifth between themselves).
+
+It costs nothing that these runs can see (the method of the next section; the build before and the build with the
+sensitivity alternated, two runs each, the sensitivity at 0): gem sparkles on − off +0.141 against +0.160 ms at the ore
+wall, +0.042 against +0.041 at 8 blocks, +0.014 against +0.015 on stone, and the frame with the sparkles off 4.290
+against 4.300 ms at the ore wall, 11.462 against 11.499 in the open. The sensitivity from 0 to 100% with the sparkles
+on (one run): +0.012 ms at the ore wall, +0.003 at 8 blocks and on stone. With a torch in the hand, where the tail runs
+for every lit facet, 0 to 50%: +0.009 ms at the ore wall, −0.002 at 8 blocks, +0.002 on stone (medians of 6 pairs, two
+runs; no pair further than 0.04 ms from zero). The bench's timed phases don't hold an item: these runs used a copy of it
+that applies `mcbench.hand` in them, as its variant shots do.
 
 ## Cost
 

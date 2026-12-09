@@ -155,6 +155,9 @@ public final class ShadeOptions {
 				"Distancia máxima desde la cámara a la que pueden verse los destellos.",
 				"Maximum distance from the camera at which sparkles can appear.", ShadePbr.ORE_RANGE_MIN, ShadePbr.ORE_RANGE_MAX,
 				() -> ShadePbr.ORE_RANGE_DEFAULT, 1, ShadeOption.BLOCKS),
+			pct(ShadePbr.GEM_SENSITIVITY_KEY, "Sensibilidad de los destellos", "Gem sparkle sensitivity",
+				"Cuánta luz necesita una gema para destellar. 0 %: el destello sigue a la luz sobre la gema. Más: también destellan las gemas con poca luz, más lejos de las antorchas y de la luz en tu mano.",
+				"How little light makes a gem sparkle. 0%: a sparkle is as bright as the light on the gem. Higher: gems in faint light sparkle too, farther from torches and from the light in your hand.", 0, 100, 0),
 			custom(U + "torchKelvin", "Tono antorchas", "Torch colour", "Natural: el naranja de siempre. Menos grados: más rojo. Más grados: más blanco.",
 				"Natural: the usual orange. Fewer kelvin: redder. More kelvin: whiter.", 0, 47, () -> 0, p -> p == 0 ? "0" : Integer.toString(1700 + p * 100),
 				v -> {

@@ -735,6 +735,8 @@
   "Adjusts how often the gems sparkle.": "調整寶石閃光的頻率。",
   "Gem sparkle range": "寶石閃光距離",
   "Maximum distance from the camera at which sparkles can appear.": "相機與寶石之間可見閃光的最大距離。",
+  "Gem sparkle sensitivity": "寶石閃光靈敏度",
+  "How little light makes a gem sparkle. 0%: a sparkle is as bright as the light on the gem. Higher: gems in faint light sparkle too, farther from torches and from the light in your hand.": "寶石需要多少光才會閃光。0%：閃光與寶石受到的光一樣亮。調高：光線微弱處的寶石也會閃光，離火把和手持光源更遠。",
   "Glowing ores": "礦石發光",
   "Ores emit light in their mineral colours and softly light nearby cave surfaces. 0% turns the effect off. Requires HDR.": "礦石以其礦物顏色發光並柔和照亮附近洞穴表面。0% 關閉效果。需要 HDR。",
   "Ore glow style": "礦石發光風格",
