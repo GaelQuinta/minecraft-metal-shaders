@@ -13,7 +13,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BiomeTags;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeResolver;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -86,7 +86,7 @@ public final class Spot {
 	public static Spot find(ServerLevel level, int sx, int sz) {
 		ChunkGenerator gen = level.getChunkSource().getGenerator();
 		RandomState rs = level.getChunkSource().randomState();
-		BiomeResolver biomes = gen.getBiomeSource().createUncachedResolver(rs);
+		NoiseBiomeResolver biomes = gen.getBiomeSource().createUncachedResolver(rs);
 		Spot best = null;
 		double bestScore = -1;
 		int tried = 0;
@@ -137,7 +137,7 @@ public final class Spot {
 		return best;
 	}
 
-	private static Holder<Biome> biome(BiomeResolver r, int x, int z) {
+	private static Holder<Biome> biome(NoiseBiomeResolver r, int x, int z) {
 		return r.getNoiseBiome(x >> 2, 64 >> 2, z >> 2);
 	}
 
@@ -145,7 +145,7 @@ public final class Spot {
 		int[][] h = new int[9][9];
 		for (int a = 0; a < 9; a++)
 			for (int b = 0; b < 9; b++)
-				h[a][b] = gen.getBaseHeight(cx + (a - HALF) * STEP, cz + (b - HALF) * STEP, Heightmap.Types.WORLD_SURFACE_WG, level, rs);
+				h[a][b] = gen.getFirstFreeHeight(cx + (a - HALF) * STEP, cz + (b - HALF) * STEP, Heightmap.Types.WORLD_SURFACE_WG, level, rs);
 		return h;
 	}
 

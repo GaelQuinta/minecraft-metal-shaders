@@ -27,7 +27,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.biome.BiomeResolver;
+import net.minecraft.world.level.biome.NoiseBiomeResolver;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.RandomState;
@@ -212,7 +212,7 @@ final class CineShots {
 		int radius = (int) num(a, "radius", 4000);
 		ChunkGenerator gen = l.getChunkSource().getGenerator();
 		RandomState rs = l.getChunkSource().randomState();
-		BiomeResolver br = gen.getBiomeSource().createUncachedResolver(rs);
+		NoiseBiomeResolver br = gen.getBiomeSource().createUncachedResolver(rs);
 		int cell = 32;
 		int hx = Integer.MIN_VALUE, hz = 0;
 		search:
@@ -336,8 +336,8 @@ final class CineShots {
 		return new int[] {x, z};
 	}
 
-	private static boolean is(BiomeResolver br, ChunkGenerator gen, ServerLevel l, RandomState rs, int x, int z, String id) {
-		int y = gen.getBaseHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, l, rs);
+	private static boolean is(NoiseBiomeResolver br, ChunkGenerator gen, ServerLevel l, RandomState rs, int x, int z, String id) {
+		int y = gen.getFirstFreeHeight(x, z, Heightmap.Types.WORLD_SURFACE_WG, l, rs);
 		Holder<Biome> b = br.getNoiseBiome(x >> 2, (y - 2) >> 2, z >> 2);
 		return b.getRegisteredName().equals(id);
 	}

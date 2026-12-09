@@ -19,7 +19,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class GameRendererBobMixin {
 	@Shadow @Final private GameRenderState gameRenderState;
 
-	@Inject(method = "extractOptions", at = @At("TAIL"))
+	// (26.4: the options' render state is filled by Options.extractRenderState, called from GameRenderer.extract; 26.3: extractOptions)
+	@Inject(method = "extract", at = @At(value = "INVOKE",
+		target = "Lnet/minecraft/client/Options;extractRenderState(Lnet/minecraft/client/renderer/state/OptionsRenderState;)V", shift = At.Shift.AFTER))
 	private void mcbench$bobView(CallbackInfo ci) {
 		if (BobSim.active()) this.gameRenderState.optionsRenderState.bobView = true;
 	}

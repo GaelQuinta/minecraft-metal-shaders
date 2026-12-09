@@ -1,7 +1,7 @@
 #!/bin/bash
 # mcbench-run: launch one automated bench/screenshot run of a Prism DEV instance and collect the results.
 #
-#   mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS"|"mcopt DEV-DH" --mods <jar> [--mods <jar> ...] [--jvm "<extra jvm args>"] [--label <name>]
+#   mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS"|"mcopt DEV-DH"|"mcopt DEV-26.4"|"mcopt DEV-DH-26.4" --mods <jar> [--mods <jar> ...] [--jvm "<extra jvm args>"] [--label <name>]
 #               [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none] [--timeout-min N]
 #               [--display builtin|main|keep|<name>] [--fullscreen|--windowed] [--window WxH]
 #               [--env KEY=VAL] [--no-gpu-times] [--fresh-world] [--wait-user-min N] [--direct (default)] [--prism]
@@ -15,7 +15,7 @@ PRISM_APP="/Users/gaelquintanilla/Downloads/Prism Launcher.app"
 INST_ROOT="$HOME/Library/Application Support/PrismLauncher/instances"
 STATE="$WORK/.mcbench"
 LOCK="$WORK/.gamelock"
-DEV_INSTANCES=("mcopt DEV" "mcopt DEV-IRIS" "mcopt DEV-DH")
+DEV_INSTANCES=("mcopt DEV" "mcopt DEV-IRIS" "mcopt DEV-DH" "mcopt DEV-26.4" "mcopt DEV-DH-26.4")  # (the 26.4 ones: instances of their own, see HARNESS.md)
 
 INSTANCE="" ; MODS=() ; JVM="" ; LABEL="run" ; SCENES="all" ; SECONDS_ARG="20" ; SHADERPACK="" ; TIMEOUT_MIN=15
 WINDOW="" ; FULLSCREEN=1 ; DISPLAY_T="builtin" ; ENVS=() ; GPU_TIMES=1 ; FRESH=0 ; WAIT_USER_MIN=30 ; WAIT_LOCK_MIN=90 ; DIRECT="${MCBENCH_DIRECT:-1}"  # default: offline direct launch (no Prism, no Microsoft login)
@@ -58,8 +58,9 @@ for m in ${MODS[@]+"${MODS[@]}"}; do [ -f "$m" ] || die "mod jar not found: $m";
 if [ -n "$SHADERPACK" ] && [ "$SHADERPACK" != none ]; then [ -f "$SHADERPACK" ] || die "shaderpack not found: $SHADERPACK"; fi
 if [ -n "$WINDOW" ]; then [[ "$WINDOW" =~ ^[0-9]+x[0-9]+$ ]] || die "--window must be WxH in points, e.g. 960x540"; fi
 LABEL="$(echo "$LABEL" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//')"
-BENCH_JAR="$(ls -t "$WORK"/mcbench/build/libs/mcbench-*.jar 2>/dev/null | grep -v sources | head -1)"
-[ -f "$BENCH_JAR" ] || die "mcbench jar not built: cd work/mcbench && ./gradlew build"
+# MCBENCH_JAR=<jar>: another build of the bench mod (e.g. one built for the other Minecraft version, for a run on its instance)
+BENCH_JAR="${MCBENCH_JAR:-$(ls -t "$WORK"/mcbench/build/libs/mcbench-*.jar 2>/dev/null | grep -v sources | head -1)}"
+[ -f "$BENCH_JAR" ] || die "mcbench jar not built: cd work/mcbench && ./gradlew build (or MCBENCH_JAR not found: ${MCBENCH_JAR:-})"
 mkdir -p "$STATE" "$WORK/bench-results"
 
 # ---------------------------------------------------------------- global lock (one game at a time)
@@ -104,6 +105,8 @@ cleanup() {
 		log "stopping game pid $GAMEPID"; kill -TERM "$GAMEPID" 2>/dev/null; sleep 5; kill -KILL "$GAMEPID" 2>/dev/null
 	fi
 	[ -n "$TICKET" ] && rm -f "$TICKET"
+	# (2026-12-09) the CPU sampler too: a runner that exited early left it running, holding the caller's pipe open
+	[ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null
 	[ $OWN_LOCK = 1 ] && [ "$(lock_owner)" = "$$" ] && rm -rf "$LOCK"
 }
 trap cleanup EXIT
@@ -221,7 +224,7 @@ ARGS+=("-Dmcopt.shade.user.rainbow=0")
 # per-instance base flags (the wrapper drops Prism's own -Dmcopt.* args, so they must come from here)
 [ "$INSTANCE" = "mcopt DEV-IRIS" ] && ARGS+=("-Dmcopt.metal=false" "-Dmcopt.chunk.mesh=air,bounds,vis,biome")
 # DEV-DH (Distant Horizons + Fabric API): generational ZGC, as recommended for DH (Java 25: ZGC is generational by default)
-[ "$INSTANCE" = "mcopt DEV-DH" ] && ARGS+=("-XX:+UseZGC")
+case "$INSTANCE" in "mcopt DEV-DH"|"mcopt DEV-DH-26.4") ARGS+=("-XX:+UseZGC") ;; esac
 read -ra EXTRA <<< "$JVM"
 ARGS+=(${EXTRA[@]+"${EXTRA[@]}"})
 printf '%s\n' "${ARGS[@]}" > "$STATE/$INSTANCE.args"

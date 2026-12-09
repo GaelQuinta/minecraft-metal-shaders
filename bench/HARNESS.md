@@ -43,7 +43,7 @@ mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS" --mods <jar> [--mods <jar> .
 | Option | Default | Meaning |
 |---|---|---|
 | `--instance` | required | Only `mcopt DEV` / `mcopt DEV-IRIS` / `mcopt DEV-DH` are accepted (the script refuses anything else). |
-| `--mods` | keep current mods | Replaces `mods/` with exactly these jars, plus the newest `mcbench/build/libs/mcbench-*.jar` automatically. |
+| `--mods` | keep current mods | Replaces `mods/` with exactly these jars, plus the newest `mcbench/build/libs/mcbench-*.jar` automatically (`MCBENCH_JAR=<jar>` in the environment picks another build, e.g. one for the other Minecraft version's instance). |
 | `--jvm` | | Extra JVM args, whitespace-split (values cannot contain spaces). E.g. `"-Dmcopt.shade=true -Dmcopt.metal.trace=400"`. |
 | `--label` | `run` | Result dir suffix and `mcbench.label`. |
 | `--scenes` | `all` | `perf` (spin + flight), `shots` (5 screenshots), `all` (perf first, then shots). |
@@ -305,6 +305,15 @@ panel = 1920x1080 framebuffer (the user's external XZ3020 1920x1080@144 monitor 
   so e.g. `-Dmcopt.rec=<project>/notes/x.mp4` breaks the launch ("game exited without results.json", `jvm-args.txt` shows
   the path cut at the spaces). Write such files to a path without spaces (the session scratchpad, `/tmp`) and copy them
   into the project afterwards (`notes/bob-2026-10-08/bob2.sh`).
+- **26.4 instances (2026-12-09):** `mcopt DEV-26.4` and `mcopt DEV-DH-26.4` (Distant Horizons 3.4.1; ZGC like `mcopt DEV-DH`)
+  are instances of their own: a 26.4 run upgrades the bench world, which 26.3 then can't open, and DH's LOD database stays
+  out of the plain 26.4 world. `mcbench-run` accepts them; they were made from the official launcher with the harness of the
+  realistic branches (4d39e21: `mcbench-setup-official`, and `mcbench-direct` reading its meta file), which this branch
+  doesn't carry. The bench mod here builds for 26.4: a 26.3 run needs a 26.3 build of it (`MCBENCH_JAR`).
+- **26.4 leaves fullscreen when it loses focus (2026-12-09):** on `mcopt DEV-26.4` a run whose window lost focus (another app
+  clicked) went on windowed at 3024x1382 for the rest of the run, perf and shots included (`results.json` `display`:
+  `windowFullscreen` false, `windowFocused` false); 26.3 stayed fullscreen in the same case. Check `display` before comparing
+  26.4 timings or pixel positions, and keep the Mac idle during 26.4 perf runs.
 - **Never launch Minecraft any other way** than `mcbench-run`; never touch the user's instances. The script refuses
   other instance names and waits while the user plays.
 - **Prism caches instance.cfg while it runs** and splits `JvmArgs` on spaces. So per-run args go through
