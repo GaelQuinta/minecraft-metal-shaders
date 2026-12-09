@@ -246,7 +246,9 @@ static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float
 	return pulse * mix(spot, 1.0, smoothstep(0.24, 0.75, grainFootprint));
 }
 
-static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 cell, uint cellSize, uint4 entry,
+// Inlined on purpose: as a noinline call, entering and leaving it cost an ore pixel more than everything it does, and the
+// terrain fragment was slower with both ore effects off as well (docs/dev/SPARKLES.md).
+static inline __attribute__((always_inline)) float2 soOreEffects(float2 atlasPixel, uint2 cell, uint cellSize, uint4 entry,
 	float2 du, float2 dv, float2 atlasSize, float3 p, float distanceSq, bool lit, float3 n,
 	constant ShadeFrame &sf, constant ShadeLook &sl, texture2d<float> masks) {
 	float footprint = max(length(du * atlasSize), length(dv * atlasSize));
@@ -254,9 +256,10 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 
 	float2 maskPixel = atlasPixel - float2(cell * cellSize) + float2(entry.yz);
 	float2 origin = float2(0.0, float(uint(atlasSize.y) / cellSize + (entry.x - 1u) * 16u));
-	float2 maskUV = (origin + clamp(maskPixel, 0.5, float(entry.w) - 0.5)) / float2(masks.get_width(), masks.get_height());
+	float2 maskTexel = clamp(maskPixel, 0.5, float(entry.w) - 0.5);
+	float2 maskSize = float2(masks.get_width(), masks.get_height());
 	constexpr sampler maskSampler(filter::linear, address::clamp_to_edge);
-	float2 mg = masks.sample(maskSampler, maskUV, level(0.0)).rg;
+	float2 mg = masks.sample(maskSampler, (origin + maskTexel) / maskSize, level(0.0)).rg;
 
 	float sparkle = 0.0;
 	if (sl.gradeOutInv[0].w > 0.0 && lit && mg.r >= 0.12) {
@@ -269,7 +272,16 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 			if (footprintFade > 0.0) {
 				float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w);
 				if (pulse > 0.0) {
-					float weight = mg.r * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
+					// The bilinear tap above only says that a gem is near: it carries a gem texel's weight half a texel
+					// into the rock beside it, half a grain with 16x textures, and the rock's own grains showed slivers of
+					// their facets. The weight is read as the block's texture is (soSampleNearestG's rule): the nearest
+					// texel, its edge one screen pixel wide, and the bilinear tap again once a texel is under a pixel.
+					float2 at = maskTexel - 0.5;
+					float2 lower = floor(at);
+					float2 texelsPerPixel = clamp(sqrt(du * du + dv * dv) * atlasSize, 1e-4, 1.0);
+					float2 across = saturate((at - lower - 0.5) / texelsPerPixel + 0.5);
+					float gem = masks.sample(maskSampler, (origin + lower + 0.5 + across) / maskSize, level(0.0)).r;
+					float weight = gem * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
 					sparkle = 3.0 * pulse * weight;
 				}
 			}

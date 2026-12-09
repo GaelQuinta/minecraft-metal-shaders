@@ -30,6 +30,8 @@ public final class ShadePbr {
 	static final int GEM_SPEED_DEFAULT = 65, GEM_SPEED_MIN = 25, GEM_SPEED_MAX = 150;
 	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 24, ORE_RANGE_DEFAULT = 18;
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
+	/** Sparkle grains across an ore sprite, whatever the pack's resolution (terrain_own.metal soOreEffects: grainScale). */
+	private static final int GEM_GRAINS = 16;
 	private record Sprite(Identifier name, int x, int y, int pad, int w, int h) {}
 	private record Atlas(int w, int h, int mips, List<Sprite> sprites) {}
 	private record Material(Sprite sprite, int[] pixels) {}
@@ -197,6 +199,7 @@ public final class ShadePbr {
 					pixels[i] = (sparkle & 255) | ((glow & 255) << 8) | 0xff000000;
 					any |= sparkle > 0 || glow > 0;
 				}
+				if (gem) sparkleGrains(pixels, s.w);
 				if (!any) continue;
 				masks.add(new GemMask(s, pixels));
 			} catch (Exception e) {
@@ -264,6 +267,32 @@ public final class ShadePbr {
 			}
 		} finally {
 			MemoryUtil.memFree(pixels);
+		}
+	}
+
+	/** One sparkle weight per grain (the R of each texel; pixels as uploadGemMask packs them). The shader draws one facet in
+	 * the middle of each grain of 1/16 block, and a pack above 16x fills a grain with several texels. There a grain sparkles
+	 * when gem texels fill three quarters or more of its middle half, and every texel of the grain then takes the mean weight
+	 * of its gem texels: the facet is whole and evenly lit. Left to each texel's own weight, every grain a gem merely touched
+	 * showed a sliver of a facet, cut along the gem's outline. At 16x a grain is one texel and nothing changes. */
+	private static void sparkleGrains(int[] pixels, int w) {
+		int k = w / GEM_GRAINS;
+		if (k <= 1) return;
+		int from = k / 4, to = k - k / 4, needed = (3 * (to - from) * (to - from) + 3) / 4;
+		for (int gy = 0; gy < GEM_GRAINS; gy++) for (int gx = 0; gx < GEM_GRAINS; gx++) {
+			int count = 0, sum = 0, middle = 0;
+			for (int y = 0; y < k; y++) for (int x = 0; x < k; x++) {
+				int weight = pixels[(gy * k + y) * w + gx * k + x] & 255;
+				if (weight == 0) continue;
+				count++;
+				sum += weight;
+				if (x >= from && x < to && y >= from && y < to) middle++;
+			}
+			int grain = middle >= needed ? Math.round((float) sum / count) : 0;
+			for (int y = 0; y < k; y++) for (int x = 0; x < k; x++) {
+				int i = (gy * k + y) * w + gx * k + x;
+				pixels[i] = (pixels[i] & ~255) | grain;
+			}
 		}
 	}
 
