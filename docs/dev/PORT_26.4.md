@@ -25,6 +25,31 @@ is still to be checked in game. The numbers and pictures of in-game runs go in t
 - Decompile both versions (Loom's `genSources` gives 26.4; Vineflower on the 26.3 merged jar) and diff the classes the mod
   restates or hooks.
 
+## Rebased on upstream main (45e486a, 2026-12-09)
+
+The port started from 0e44a74 (2.0.2-alpha); upstream had 55 commits more by then (path-traced GI, glowing ores, depth of
+field, cave look, gem sparkles...: 26.3 code). Textual conflicts only in `MetalPipeline.describe` (GI's guide attachments
+next to the subpass's depth format) and `fabric.mod.json`. What the new code needed for 26.4, found by the compiler and
+`tools/mixins/check.sh` (138 mixins):
+
+- `PathGiDebugMixin`: F3 groups are `DebugGroup` objects now (`DebugGroup.Builder.titleless()`), not identifiers.
+- `ShadePlayerGeometry`: `RenderType.pipeline()` is gone (`GiRenderTypeAccess` reads `nonOitPipeline`, what the game
+  draws with outside OIT, which the shaders keep off); `TextureHandle.getTextureView()` → `textureView()`.
+- `PathGiHudMixin`: `Hud.extractRenderState` and `extractDemoOverlay` lost their `DeltaTracker`.
+- Read by hand (`OLD=26.3` lists their targets as changed): `PathGiKeyOptionsMixin` (`Options.<init>`, before `load()`),
+  `PathGiExplosionMixin` (`handleExplosion` TAIL, after the hand-over to the render thread), `PathGiScreenshotMixin`
+  (`GameRenderer.render` RETURN), upstream's new `ShadePostMixin.afterHand` (after `render3dHud`): same shape in 26.4.
+- `tools/shade/own/check.sh` prints 95 `FAIL pso ... shadeNrm,shadeColor,shadeRect` lines (and exits 0): the same 95 on
+  upstream main under 26.3, so the check, not the port (it hasn't kept up with upstream's terrain stages).
+- `tools/shade/gipixelcheck/run.sh` fails one case ("virtual point matches deterministic colored inverse-square path"),
+  the same one on upstream main (M4 Pro). `gibudget` OK (487 checks). `gioffcheck` compares GI's isolation byte for byte
+  with the commit before GI, so it can't pass on a port that changes those files for 26.4.
+- In game (`rebase-a`, `rebase-b`, DEV-26.4, `-Dmcopt.shade.experimental=true`): standard shots, stress (reload, resize,
+  nether) and perf without errors; in-run variants at the night torch field and the forest close-up: GI ran ("PTGI: 64
+  blocks, 2 bounce(s), 1 spp at 40%, MetalFX denoised") and changed 19.6 % of the forest's pixels by more than 16 (2.5 %
+  at night), depth of field 47.9 %; ore glow ran but no ore shows at those poses. Both runs went windowed (focus lost),
+  so their timings are no measurement.
+
 ## The backend (renderpearl API)
 
 | 26.4 | Metal backend |

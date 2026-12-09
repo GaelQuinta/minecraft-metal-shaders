@@ -198,7 +198,8 @@ public final class ShadePlayerGeometry {
 	 * with entity_translucent, which GI's own entity tracing (tracedCutoff) leaves out, so with that rule nothing was kept.
 	 */
 	private static boolean use(RenderType type, String what) {
-		String pipeline = type.pipeline().getLocation().toString();
+		var own = ((GiRenderTypeAccess)(Object)type).mcopt$giPipeline();
+		String pipeline = own == null ? "-" : own.getLocation().toString();
 		if (type.isOutline()) { outlines++; note(what, pipeline, "-", "refused: outline"); return false; }
 		float cutoff = EntityCasters.castCutoff(pipeline);
 		if (cutoff < 0) {
@@ -240,7 +241,7 @@ public final class ShadePlayerGeometry {
 		Identifier location = ((GiTextureBindingAccess)binding).mcopt$giLocation();
 		if (location == null) { textureNote = "none (binding without a location), flat grey"; return 0; }
 		var texture = Minecraft.getInstance().getTextureManager().getTexture(location);
-		var view = texture == null ? null : texture.getTextureView();
+		var view = texture == null ? null : texture.textureView();
 		long handle = 0;
 		try {
 			handle = view == null ? 0 : MetalBridge.viewHandle(view);

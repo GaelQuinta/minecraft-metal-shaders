@@ -2,7 +2,6 @@
 package mcopt.metal.mixin.ptgi;
 
 import mcopt.metal.shade.ShadeGiTimings;
-import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.Hud;
 import org.spongepowered.asm.mixin.Mixin;
@@ -14,8 +13,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(Hud.class)
 abstract class PathGiHudMixin {
 	@Inject(method = "extractRenderState", at = @At(value = "INVOKE",
-		target = "Lnet/minecraft/client/gui/Hud;extractDemoOverlay(Lnet/minecraft/client/gui/GuiGraphicsExtractor;Lnet/minecraft/client/DeltaTracker;)V"))
-	private void mcopt$giTimings(GuiGraphicsExtractor graphics, DeltaTracker delta, CallbackInfo ci) {
+		target = "Lnet/minecraft/client/gui/Hud;extractDemoOverlay(Lnet/minecraft/client/gui/GuiGraphicsExtractor;)V")) // (26.4: no DeltaTracker)
+	private void mcopt$giTimings(GuiGraphicsExtractor graphics, CallbackInfo ci) {
 		ShadeGiTimings.hud(graphics, ((Hud) (Object) this).getDebugOverlay().showDebugScreen());
 	}
 }

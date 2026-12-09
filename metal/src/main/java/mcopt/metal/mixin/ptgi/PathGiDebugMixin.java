@@ -4,8 +4,8 @@ package mcopt.metal.mixin.ptgi;
 import java.util.List;
 import mcopt.metal.shade.ShadePathGi;
 import net.minecraft.client.gui.components.debug.DebugEntryFps;
+import net.minecraft.client.gui.components.debug.DebugGroup;
 import net.minecraft.client.gui.components.debug.DebugScreenDisplayer;
-import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.spongepowered.asm.mixin.Mixin;
@@ -22,7 +22,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(DebugEntryFps.class)
 abstract class PathGiDebugMixin {
 	@Unique
-	private static final Identifier GI_GROUP = Identifier.fromNamespaceAndPath("mcopt", "path_gi");
+	private static final DebugGroup GI_GROUP = DebugGroup.Builder.titleless().build(); // (26.4: groups are objects, not ids)
 
 	@Inject(method = "display", at = @At("TAIL"))
 	private void mcopt$pathGiLines(DebugScreenDisplayer displayer, Level level, LevelChunk clientChunk, LevelChunk serverChunk, CallbackInfo ci) {
