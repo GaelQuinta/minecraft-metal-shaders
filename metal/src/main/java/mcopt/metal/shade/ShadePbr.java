@@ -24,10 +24,13 @@ import org.lwjgl.system.MemoryUtil;
  * Animated materials use their first frame. Height/POM, porosity and SSS are reserved for a later version.
  */
 public final class ShadePbr {
-	static final String ORE_SPARKLE_KEY = "mcopt.shade.oreShimmer", ORE_RANGE_KEY = "mcopt.shade.oreRange",
+	static final String GEM_SPARKLES_KEY = "mcopt.shade.gemSparkles",
+		ORE_SPARKLE_KEY = "mcopt.shade.oreShimmer", ORE_RANGE_KEY = "mcopt.shade.oreRange",
 		GEM_SPEED_KEY = "mcopt.shade.gemSparkleSpeed", GEM_SENSITIVITY_KEY = "mcopt.shade.gemSparkleSensitivity",
 		ORE_GLOW_KEY = "mcopt.shade.oreGlow",
 		ORE_GLOW_STYLE_KEY = "mcopt.shade.oreGlow.style";
+	/** Percent, as the menu shows them: what the sparkles get when GEM_SPARKLES_KEY switches them on. */
+	static final int GEM_STRENGTH_DEFAULT = 100, GEM_SENSITIVITY_DEFAULT = 50;
 	static final int GEM_SPEED_DEFAULT = 65, GEM_SPEED_MIN = 25, GEM_SPEED_MAX = 150;
 	static final int ORE_RANGE_MIN = 6, ORE_RANGE_MAX = 32, ORE_RANGE_DEFAULT = 18;
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
@@ -163,15 +166,16 @@ public final class ShadePbr {
 
 	/** 0..1: how far a sparkling facet lifts the light that reaches it (terrain_own.metal, SO_GEM_LIFT). 0 = not at all. */
 	static float gemSparkleSensitivity() {
-		return Live.f(GEM_SENSITIVITY_KEY, 0f, 0f, 1f);
+		return Live.f(GEM_SENSITIVITY_KEY, GEM_SENSITIVITY_DEFAULT / 100f, 0f, 1f);
 	}
 
 	static int oreRange() {
 		return Math.clamp(Live.i(ORE_RANGE_KEY, ORE_RANGE_DEFAULT), ORE_RANGE_MIN, ORE_RANGE_MAX);
 	}
 
+	/** The sparkles' strength, 0..2: 0 while their switch is off, so the strength keeps its value through it. */
 	private static float oreSetting() {
-		return Live.f(ORE_SPARKLE_KEY, 0f, 0f, 2f);
+		return Live.b(GEM_SPARKLES_KEY, false) ? Live.f(ORE_SPARKLE_KEY, GEM_STRENGTH_DEFAULT / 100f, 0f, 2f) : 0f;
 	}
 
 	private static float oreGlowSetting() {

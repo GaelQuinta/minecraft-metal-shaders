@@ -2,14 +2,41 @@
 
 **Gem sparkles** flash small triangular facets on the gems of the nine gem ores (diamond, emerald, lapis, redstone and
 nether quartz, in stone and in deepslate) when light reaches them. Off by default, HDR only, opaque terrain only. The
-controls are under **Lighting → Torches and caves** in `ShadeOptions.java`.
+controls are a group of their own, **Lighting → Gem sparkles**, in `ShadeOptions.java`.
 
 | Key | Default | Range | Menu control |
 |---|---:|---:|---|
-| `mcopt.shade.oreShimmer` | 0 | 0–2 | **Gem sparkles**. Zero switches the effect off. |
-| `mcopt.shade.gemSparkleSpeed` | 0.65 | 0.25–1.5 | **Gem sparkle speed**. |
-| `mcopt.shade.oreRange` | 18 | 6–32 | **Gem sparkle range**, in blocks from the camera. |
-| `mcopt.shade.gemSparkleSensitivity` | 0 | 0–1 | **Gem sparkle sensitivity**. Zero leaves the sparkles as they were. |
+| `mcopt.shade.gemSparkles` | false | | **Gem sparkles**, the switch. |
+| `mcopt.shade.oreShimmer` | 1 | 0–2 | **Strength**. |
+| `mcopt.shade.oreRange` | 18 | 6–32 | **Range**, in blocks from the camera. |
+| `mcopt.shade.gemSparkleSensitivity` | 0.5 | 0–1 | **Sensitivity**. Zero: a sparkle follows the light on the gem, as merged. |
+| `mcopt.shade.gemSparkleSpeed` | 0.65 | 0.25–1.5 | **Speed**. |
+
+As merged, the strength was the switch (0, the default, was off) and the four sliders sat among the torch and cave
+controls. The switch is a key of its own so that the sliders can hold a look worth switching on as their defaults and
+keep the player's values while the effect is off: after **Reset page** the sparkles are one click away, where the
+strength, the range and the sensitivity had to be found again. A config that only sets `mcopt.shade.oreShimmer` shows
+no sparkles until it also sets `mcopt.shade.gemSparkles=true` (the effect was in no release).
+
+What the switch gives by itself, with a torch in the hand in the dark tunnel of the Sensitivity section (64x pack, M1
+Max, 2706 x 1440; sparkles in a shot / median of their peaks, of 255):
+
+| Blocks from the ores | No key, or the strength alone | The switch alone (two shots) | Switch, sensitivity 0 | Switch, 200%, range 32, sensitivity 100% |
+|---:|---:|---:|---:|---:|
+| 6 | 0 | 76–77 / 184–186 | 70 / 132 | 72 / 200 |
+| 10 | 0 | 69–75 / 133–140 | 0 | 74 / 195 |
+| 14 | 0 | 50–53 / 100–105 | 0 | 71 / 174 |
+
+The same with the vanilla textures (the camera 12 degrees up, the other keys at their defaults):
+
+| Blocks from the ores | Switch, sensitivity 0 | The switch alone (two shots) | Switch, sensitivity 100% | Sensitivity 100%, range 32 |
+|---:|---:|---:|---:|---:|
+| 8 | 94 / 86 | 89–93 / 158–171 | 94 / 198 | 107 / 193 |
+| 11 | 0 | 96–105 / 131–138 | 99 / 182 | 105 / 167 |
+| 14 | 0 | 75–76 / 108–110 | 84 / 146 | 100 / 154 |
+| 20 | 0 | 0 | 0 | 104 / 156 |
+
+At 20 blocks the default range of 18 has ended them.
 
 ## How it is drawn
 
@@ -96,7 +123,7 @@ The hand's light is gone 12 blocks out (a torch's reach of 14 less `SHADE_DL_CUT
 faint-light fade has already taken them. By the same rule the sparkles of a gem dim as a placed torch stands farther
 from it (not measured).
 
-`mcopt.shade.gemSparkleSensitivity` (0 by default: nothing below happens) changes two things, both in
+`mcopt.shade.gemSparkleSensitivity` (at 0 nothing below happens) changes two things, both in
 `terrain_own.metal`:
 
 - **A lift per grain** (`soOreEffects`, `SO_GEM_LIFT`). A sparkling grain multiplies the light on it by up to 12 stops x
@@ -191,6 +218,36 @@ faster with both effects off.
 
 The hash before the tap lost: on an ore face about three pixels in four are rock, which the tap turns away for less than
 the hash and the view term cost them.
+
+### The three steps together, against `main`
+
+`main` (45e486a) and the build with the one weight per grain, the sensitivity and the switch, alternated, three runs
+each (9 on − off pairs a cell), the method above with a 64x pack. "On" is the strength at 100% on `main` and the switch
+with the sensitivity at 0 now, like for like:
+
+| | ore wall | 8 blocks | stone | open |
+|---|---:|---:|---:|---:|
+| The frame with the sparkles off, `main` | 4.348 | 4.413 | 4.311 | 11.714 |
+| The frame with the sparkles off, now | 4.298 | 4.343 | 4.246 | 11.515 |
+| On − off, `main` | +0.466 | +0.130 | +0.049 | +0.011 |
+| On − off, now | +0.159 | +0.051 | +0.005 | +0.008 |
+| Sensitivity 0 to 50%, now (1 run) | −0.003 | +0.011 | −0.024 | −0.001 |
+
+With a torch in the hand (the copy of the bench that holds one in timed phases; one run a row, the last row two):
+
+| | ore wall | 8 blocks | stone | open |
+|---|---:|---:|---:|---:|
+| On − off, `main` | +0.460 | +0.125 | +0.067 | −0.020 |
+| On − off, now, the switch and its defaults | +0.152 | +0.049 | −0.011 | −0.010 |
+| Sensitivity 0 to 50%, now | +0.009 | −0.002 | +0.002 | −0.004 |
+
+Single pairs lie up to 0.1 ms from these medians, so the stone and open rows of the new build are zero within the
+method. With the sparkles off the runs of the two builds overlap in none of the four views (in the open 11.705 to
+11.744 against 11.508 to 11.540, at 8 blocks 4.397 to 4.426 against 4.342 to 4.350). The whole frame at the ore wall,
+CPU included, in frames a second: 230 off and 207 on for `main`, 233 and 224 now.
+
+Per frame the CPU side adds one float in `ShadeLook`'s block and, while the switch is on, three property reads: no
+buffer, no texture, and no work on the render thread but the mask's build when the effect goes on.
 
 Measured on an M1 Max only.
 
