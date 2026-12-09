@@ -149,6 +149,10 @@ build of it.
     `executeClassicTransparency` HEAD), so `ShadePost`'s direct path (FT2: DH's last copy into main redirected into the
     HDR target) never matches and the bridge (~0.7 ms at 0.80 scale, profdh1) runs every frame. Open: a direct path for
     3.4's composite. Models in the LODs (3.4's plants with their own uv) not looked at up close.
+  - **After the rebase** (`dh264-rebase`, same instance, machine, preset and command as `dh264-metal3`, fullscreen): the
+    five standard shots look as before, the log has the same DH lines (Metal backend, bridge) and no errors besides the
+    offline account's. Spin 75.9 fps (1 % low 52.4), flight 81.0 fps (1 % low 65.1), GPU 13.2 / 12.4 ms a frame: one run
+    each, so the gap to `dh264-metal3` is no measurement (upstream's 55 commits came in between).
 - Native shading's patches of vanilla pipelines (`ShadeEntity`, weather, lightning, sky) against 26.4's merged core
   shaders: a patch that doesn't match logs "vertex shape" / "fragment shape" or "registry MSL ... failed", and the pipeline
   keeps the game's look. Checked offline: `MCOPT_GEN_DIR=<the run's -Dmcopt.metal.dumpMsl dir> tools/shade/validate.sh`
