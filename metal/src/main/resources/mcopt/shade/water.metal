@@ -41,7 +41,7 @@
 constant bool WATER_GI_SET [[function_constant(43)]];
 constant bool waterGiEnabled = is_function_constant_defined(WATER_GI_SET) && WATER_GI_SET;
 // Only while the traced water mirror runs (mcopt.shade.ptgi.test.reflections, a preview): its trace-grid texture at
-// texture(33) (ptgi_water_reflections.metal has the encoding). Without it this variant is the one above, code for code.
+// texture(28) (ptgi_water_reflections.metal has the encoding). Without it this variant is the one above, code for code.
 constant bool WATER_REFLECT_SET [[function_constant(44)]];
 constant bool waterReflectEnabled = is_function_constant_defined(WATER_REFLECT_SET) && WATER_REFLECT_SET;
 // Only while the traced refraction runs (mcopt.shade.ptgi.test.refraction): its trace-grid texture at texture(36)

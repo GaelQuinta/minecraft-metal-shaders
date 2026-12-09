@@ -843,7 +843,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #ifdef SHADE_WATER
 #ifdef MCOPT_GI
-	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], texture2d<half> waterGi [[texture(32), function_constant(waterGiEnabled)]], texture2d<half> waterReflect [[texture(33), function_constant(waterReflectEnabled)]], constant ShadeWaterParams &wp [[buffer(23)]]
+	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], texture2d<half> waterGi [[texture(32), function_constant(waterGiEnabled)]], texture2d<half> waterReflect [[texture(28), function_constant(waterReflectEnabled)]], constant ShadeWaterParams &wp [[buffer(23)]]
 	, texture2d<half> glassReflect [[texture(34), function_constant(glassReflectEnabled)]], texture2d<uint> glassInfo [[texture(35), function_constant(glassReflectEnabled)]]
 	, texture2d<half> waterRefract [[texture(36), function_constant(waterRefractEnabled)]]
 #else

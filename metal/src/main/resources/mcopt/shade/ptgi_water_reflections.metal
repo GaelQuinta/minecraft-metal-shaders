@@ -23,7 +23,7 @@
 // only on its key (its paths are seeded by the corner's world position and direction), so the frame does not depend on
 // which thread claimed which slot. A texel whose corners do not fit keeps P1's sky term.
 //
-// Output, RGBA16F, two trace grids stacked (mc_gipixel_water_reflection, bound to the water shader at fragment texture 33).
+// Output, RGBA16F, two trace grids stacked (mc_gipixel_water_reflection, bound to the water shader at fragment texture 28).
 // Rows 0 to h-1, the mirror:
 //   a < 0  the view ray meets an exposed still-water top in front of the opaque scene. a is that surface's height
 //          relative to the eye (camera-relative surface y minus the eye's y), which the water fragment compares with its
