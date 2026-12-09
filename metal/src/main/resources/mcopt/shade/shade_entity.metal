@@ -253,7 +253,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 overlay
 #endif
 #if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)
 	if (cl.ore.w > 0.0 && debug == 0)
-		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), p + f.cameraFract.xyz, sky);
+		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), f.cameraFract.xyz, p, sky);
 #endif
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog

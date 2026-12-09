@@ -160,6 +160,146 @@ In game on an M1 Max (window 1708x960, vsync 60 Hz, noon, camera still), `mcbenc
 in 8 s phases, three of each, GPU ms per frame (median of three): a lichen-lit cave 2.311 off, 2.319 on (+0.008); a cave
 seen from above 2.991 off, 2.997 on (+0.006). Both inside the phase-to-phase spread (0.03-0.05 ms).
 
+## Glowing ores: the bounce volume's reach
+
+The Soft light style (and the walls' bounce in Veins) read a volume of ore light around the camera. It was 64^3 blocks
+(`45e486a`: "the first flood" below), rebuilt whole (the seed and 4 steps) whenever its origin moved 4 blocks or any
+section in it changed: the bounce ended ~27 blocks out, with a 5-block fade at the box's face that jumped as the box
+stepped, so ores ~30 blocks ahead went dark when the player stepped back one block (PR #108 comment, 2026-12-08).
+
+Now 144 x 96 x 144, stored by world position modulo the size (repeat sampler), origin snapped to 4 blocks across and 2 up,
+faded by the distance from the eye: whole to 55.5 blocks across and gone at 63.5 (the Veins style shows an ore's own glow
+to 64), whole to 35.5 blocks up and down and gone at 41.5. Short bands (8 and 6 blocks), so the light keeps its strength
+nearly to the end. The ends are as far as the box allows: the eye's block sits at most 75 cells past the low face (49 up),
+the last 4 cells before a face miss the ores beyond it, and the linear filter reads half a cell further. The fine window,
+whose block ids the flood reads, allows 226 across and 98 up at most.
+
+The volume's numbers (size, steps of the origin, decay, cut, range) are `SHADE_CL_ORE_*` in colorlight.metal and nowhere
+else. `OreVolume` (no game classes) reads them from the shader's text, checks that they agree and that the box fits the
+fine window, and gives the native side the size and the step count with each update.
+
+### What a frame floods
+
+Only what changed (`OreVolume.update`): the slab that came into the box, with the 4 blocks of the old box its ores reach,
+and the blocks around a change the flood can tell. `ColorLights` compares a section's ids before and after each read: an
+ore, a block that stops light or dims it by 2 or more count; a torch, a crop, water (it dims by 1: a division by one) or
+light data alone don't, and flood nothing. One changed block floods the 9^3 blocks around it, a section changed all over
+24^3; at most 8 changes a frame, the rest wait. The whole box is flooded only when Glowing ores turns on, when the first
+ore comes into a box that had none, on another level, on a jump of half the box, or when over 64 sections changed at once.
+
+### The flood's rule
+
+The first flood's light is its 4 steps: every ore lights 4 blocks, each channel at 0.56^k of its colour. A flood in place,
+of a region at a time, can't count steps for the whole box: its result has to be the one fixed point of a rule, with
+nothing depending on anything further than the regions reach. It runs on a 3D checkerboard (a step writes one colour and
+reads the other, so no thread reads a cell another writes), RANGE + 1 steps a region.
+
+A cell holds the larger, per channel, of two lights:
+
+- the nearest ore's, counted in blocks: its colour times 0.56 per block, 4 blocks far whatever its strength. Alpha carries
+  the count and the ore's kind (of two ores as near, the later in `SHADE_CL_ORE_COLOR`);
+- its brightest neighbour's times 0.56, per channel none once under 0.06 (no channel passes 4 blocks: 0.56^5 is under it).
+  This is how the lights of different ores mix.
+
+A first version of this change, never merged, had the cut alone, and the cut is not the 4 steps: it took a block or more
+off every channel under 0.61, which is most of the table. Iron (0.46, 0.38, 0.30) ended 3 blocks out and its blue 2, so
+its light was smaller and yellow; redstone's blue never left the ore; diamond's red ended at 2 blocks. In the check's cave
+26 498 of the 44 351 cells lit by one kind of ore differed from the first flood's rule, by up to 15/255. In game, in a
+cave, looking up at ores a few blocks away (all inside either volume), `mcopt.shade.oreGlow` 0 and 2 shot in one session,
+the pixels of the 2706x1440 frame the ores light and the sum of on - off over it: the first flood 553 900-554 800 pixels
+and 33.9-36.4 M (3 runs); the cut alone 458 100-458 700 and 30.0-31.3 M, its blue a quarter down (4 runs); now
+556 800-557 500 and 34.4-36.7 M (3 runs).
+
+With the counted light every cell lit by one kind of ore holds the first flood's light (to 1/255: 8 bits a step there, one
+rounding here). Where kinds mix, or behind a block that dims by 2 or more, a cell can hold up to the cut less of the
+further ore's weak channels: 1 025 of 4 357 such cells in the check's cave (2% of the rock is ore, of ten kinds at random:
+far more mixed than a real cave). Never more light than the first flood's rule.
+
+Rules that don't work, for the next attempt: a count per channel with the brightest light first lets a bright light on its
+last block hide a dimmer one that had blocks left, so a change reaches 2 x RANGE - 1 blocks (regions of 15^3 a block); the
+nearest ore first, alone, parts the colours between ores where they should mix; a lower cut alone lets the bright channels
+run on (0.02 keeps iron's blue and takes the range to 6: slabs 10 thick and 7 steps, and 2 blocks less reach).
+
+### Traps met on the way
+
+- The kernel reads its update as plain ints: a region takes 6 of them, so every other region sits where an `int4`, which
+  needs a multiple of 16 bytes, can't be read.
+- The terrain's distance test is the sphere around the fade's cylinder (`SHADE_CL_ORE_FAR_SQ`), and only spares far
+  terrain the call. A smaller sphere (56 blocks, at first) ends the light on a hard edge, at up to a quarter of its
+  strength, on surfaces far away and well above or below the eye.
+- The fade is measured from the eye. From the camera's block the far band steps, by up to ~19%, each time the player
+  crosses a block.
+
+### The check
+
+`tools/shade/orevolume/run.sh` (after a build; last line `orevolume: ALL OK`) runs the mod's own `OreVolume` and the real
+kernel outside the game: `Scenario.java` plays `ColorLights`' part on a synthetic cave (a window of sections that follows
+the camera, sections read late) and floods the box itself by the first flood's rule; `orevolume.m` floods each update as
+`mcdynlight.m` binds it. It proves, wherever the shading can read the volume:
+
+- partial updates leave it as a flood of the whole box would, alpha included: a walk, single steps of the box, blocks
+  mined and placed, whole sections, more changes than a frame floods, a jump, a random flight of 240 frames;
+- it holds the first flood's light where one kind of ore lights a cell, at most the cut less elsewhere, none where that
+  rule is dark;
+- the shading returns each lit cell's value at that cell's place, and its light is whole and gone where the sums say.
+
+It fails when the code is broken on purpose: regions reaching 3 blocks, 4 steps, the fade ending a block later, changes
+of dimming blocks ignored, the cut alone, the counted light passing what dims light, the counted light a block further.
+`run.sh SX SY SZ` tries another size.
+
+### Cost
+
+GPU per update on an M1 Max, medians of 31, three rounds (the counted light costs the whole box 3% over the cut alone,
+0.71 ms, and the partial updates nothing that shows):
+
+| Update | Cells | ms |
+|---|---:|---:|
+| the whole box | 1 990 656 | 0.73 |
+| the box steps 4 blocks across | 110 592 | 0.12-0.14 |
+| the box steps 2 blocks up | 124 416 | 0.09-0.15 |
+| one block changed | 729 | 0.03 |
+| a section changed all over | 13 824 | 0.07 |
+| eight changes in a frame (the most) | 5 832 to 110 592 | 0.27-0.32 |
+
+The first flood: 0.24 ms for its 64^3, every 4 blocks walked and every block changed in the box. A dispatch costs ~6 us
+whatever its size (48 of them for eight changes), which is what a small region costs. Other sizes, same machine, with the
+cut alone: 128 x 64 x 128 whole 0.33-0.64 ms; 160 x 96 x 160 whole 0.90, a step across 0.15 (whole to 63.5 blocks);
+192 x 96 x 192 whole 1.28, a step 0.18 (whole to 79.5). VRAM: one 8 MB texture while Glowing ores is on (the first flood:
+2 x 1 MB), allocated with the first whole flood and released at 0%.
+
+In game (2026-12-09, M1 Max, window 1920x1022 pt = 2706x1440; render distance 32, a 64x resource pack, Cave look 0.7,
+cave light 1.2, `oreGlow` 2, style soft; `mcopt.shade.drs=false`): the cave of the screenshots in PR #108's comment (ores
+placed by hand, from a few blocks away to past the first flood's reach), `mcbench.ab` still pose, 10 s phases alternating
+`oreGlow` 0 and 2 three times a run, the jars alternated. GPU ms per frame, on minus off (the camera still: no volume
+update):
+
+| | Runs | Phases | Median | Quartiles |
+|---|---:|---:|---:|---|
+| main `45e486a` (64^3) | 5 | 15 | +0.048 | +0.037 to +0.051 |
+| the first version (128 x 64 x 128, the cut alone) | 3 | 9 | +0.069 | +0.048 to +0.074 |
+| now (144 x 96 x 144) | 6 | 18 | +0.055 | +0.045 to +0.062 |
+
+On a 4.2-4.4 ms frame: +0.007 ms over main, inside the spread of the phases, for a quarter more lit pixels: in that pose
+the ores light 260 000 pixels with main and 327 000 now (274 000 with the cut alone); 20 blocks back, 192 000 and 266 000.
+1% lows unchanged within noise.
+
+With vanilla textures, one run a build (the pull request's pictures): at the second pose of PR #108's comment the ores
+light 290 650 pixels with main and 356 808 now in the Soft style, 249 533 and 299 268 in Veins, whose own glow showed that
+far already, without its bounce; 10 blocks further back 579 068 and 656 501 (Veins 528 580 and 589 717); looking up at
+ores a few blocks away 546 487 and 550 354 (Veins 463 251 and 465 200), the same picture but for one far surface at the
+frame's edge.
+
+At the world's join the box is flooded whole 5 times while its sections stream in (0.73 ms each), then 320 to 360 regions,
+8 a frame at most (0.3 ms): 13 M cells in the first 600 frames. Standing still nothing is flooded and no section is read:
+the coloured lights' log line (`mcopt.shade.coloredLights.logEvery`) now ends with the ore volume's counts.
+
+A block changed in game (a server command sets a diamond ore on the floor 5 blocks ahead, Glowing ores on): the log counts
+1 section read again and 1 region of 729 cells, and the picture is the one a flood of the whole box gives (Glowing ores
+off, then on): no pixel further than 13/255. Taken away the same way, 12 pixels of the frame differ by more than 8/255
+from the whole flood's picture, and the cave is as it was.
+
+Not built: ore light in the Soft style beyond the volume's reach (the Veins style's own glow ends at 64 blocks too).
+
 ## Open points
 
 - Custom models that replace the lichen sprite fall back to the spill path.

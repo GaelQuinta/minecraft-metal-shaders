@@ -1420,10 +1420,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 		);
 #if defined(MCOPT_HDR) && defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
-	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < 34.0 * 34.0) {
-		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone.
-		float3 orePos = p + float3(n) * 0.45 + sf.cameraFract.xyz;
-		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, int3(sf.cameraBlock.xyz), orePos, skyLight);
+	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < SHADE_CL_ORE_FAR_SQ) {
+		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone. (The distance
+		// test only spares the far terrain the call: the light's own fade, a cylinder around the eye, is what ends it.)
+		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, int3(sf.cameraBlock.xyz), sf.cameraFract.xyz, p + float3(n) * 0.45, skyLight);
 	}
 #endif
 	}
