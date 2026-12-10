@@ -91,7 +91,7 @@ static void checkMirrorPoint(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 				simd_double3 fresnel = f0 + (1. - f0) * pow(1. - unfolded.z, 5);
 				nearReference += .8 * (simd_double3){8, 6, 4} * unfolded.z / (l * l) * fresnel;
 				double level = fmax(0, fmin(1, (15 - l) / 15));
-				double strength = (2.2 * pow(level, 7) + .55 * pow(level, 2.4)) / 2.75 * fmax(0, fmin(1, 13 - l));
+				double strength = expectedDlCurve(level) * fmax(0, fmin(1, 13 - l));
 				movingReference += .8 * (simd_double3){.15, .7, 1.2} * unfolded.z * strength * fresnel;
 			}
 			count++;

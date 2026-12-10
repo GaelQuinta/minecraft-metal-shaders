@@ -18,11 +18,17 @@ static void movingMask(MovingTestFrame *frame, uint32_t low, uint32_t high) {
 		frame->cells[i] = (simd_uint2){low, high};
 }
 
+// dynlight.metal's shadeDlCurve, the placed-light response a moving light's level goes through (in the raster and in GI's
+// ptgi_emitters.metal and ptgi_mirror_paths.metal alike): keep it the same as the shader's.
+static double expectedDlCurve(double level) {
+	return .76 * pow(level, 9) + .24 * pow(fmax(level, 1e-3), 3.2);
+}
+
 static double expectedMoving(simd_float3 receiver, MovingTestSource source) {
 	simd_float3 offset = source.position.xyz - receiver;
 	double d = simd_length(offset);
 	double level = fmax(0, fmin(1, (source.position.w - fmax(d, source.shape.x)) / 15.0));
-	double curve = (2.2 * pow(level, 7) + .55 * pow(level, 2.4)) / 2.75;
+	double curve = expectedDlCurve(level);
 	return .8 * curve * fmax(offset.z / d, 0) * fmin(1, fmax(0, source.position.w - 2 - d));
 }
 
