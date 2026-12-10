@@ -374,10 +374,13 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		float3 translucentReplaced = 0;
 		bool translucentTraced = translucentGiEnabled && traced.w > 0.0;
 #endif
+#ifdef SO_GI_RECEIVER
+		half giCaveFace = 1.0h; // shadeLit2's darkening of cave and overhang faces, which the traced light takes too
+#endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SO_GI_RECEIVER
-			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5
+			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5, &giCaveFace
 #endif
 #ifdef SHADE_OWN_TRANSLUCENT
 			, translucentTraced ? &translucentReplaced : nullptr, sl.giControl.w > 0.5
@@ -385,10 +388,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			);
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr) {
-			gi->albedo = float3(wetAlbedo);
+			gi->albedo = float3(wetAlbedo) * float(giCaveFace);
 			// Undo baked face shading for the source block's own glow. Transmission is applied below.
 			gi->emissionRatio = float(shadeLumaH(shadeToLinear(half3(texel.rgb))))
-				/ max(float(shadeLumaH(wetAlbedo)), 1e-4) * sl.user0.w;
+				/ max(float(shadeLumaH(wetAlbedo)) * float(giCaveFace), 1e-4) * sl.user0.w;
 		}
 #endif
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl

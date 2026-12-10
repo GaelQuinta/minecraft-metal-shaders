@@ -264,7 +264,7 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
 #ifdef MCOPT_GI
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false,
-                        thread float3 *replaceDiffuse = nullptr, bool traceBlock = false) {
+                        thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr) {
 #else
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false) {
 #endif
@@ -326,6 +326,9 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	}
 	half face = half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y));
 	if (L.look2a.y > 0.0 && !thin) face *= half(1.0 - L.look2a.y * look2Near * (1.0 - abs(float(n.y)))); // (1.2.9 look pass) side faces darker
+#ifdef MCOPT_GI
+	half giFaceBefore = face;
+#endif
 	if (!thin && !foliage && sky < 0.45h) {
 		// Preserve 3D cardinal face separation in dark caves and unlit overhangs so walls/ceilings never flatten out.
 		half darkFace = 1.0h - smoothstep(0.05h, 0.45h, sky);
@@ -333,6 +336,10 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 		half card = (an.x * 0.68h + an.z * 0.82h + an.y * (n.y >= 0.0h ? 1.0h : 0.58h)) / max(an.x + an.y + an.z, 1e-3h);
 		face *= mix(1.0h, card, darkFace * 0.85h);
 	}
+#ifdef MCOPT_GI
+	// The GI resolve: this cave and overhang face darkening, which the traced light that replaces block light must follow.
+	if (caveFace != nullptr) *caveFace = face / max(giFaceBefore, half(1e-3));
+#endif
 	if (cave > 0.0h && !thin && !foliage) {
 		// Restore some of the cardinal contrast without swallowing the diffuse light on walls.
 		half cardinal = shadeVanillaFace(n, SHADE_DIM_OVERWORLD);
