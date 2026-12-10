@@ -401,13 +401,16 @@ final class MetalEncoder implements CommandEncoderBackend {
 			String target = v0 == null ? "-" : v0.texture().getLabel() + " mip " + v0.baseMipLevel() + " " + v0.getWidth(0) + "x" + v0.getHeight(0);
 			FrameLog.tickPass(descriptor.label().get() + " -> " + target + " area " + descriptor.renderArea(), v0 == null ? 0 : (long) v0.getWidth(0) * v0.getHeight(0));
 		}
+		var area = descriptor.renderArea();
+		boolean partial = redirect == null && !fillsAll(area, colors, depth);
+		if (partial) this.clearPartialArea(area, colors, depth);
 		int width = 0, height = 0;
 		long subPixels = 0;
 		boolean sub = false;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long colorHandles = stack.nmalloc(8, Math.max(1, colors.size()) * 8);
 			long clears = stack.ncalloc(4, Math.max(1, colors.size()) * 5, 4);
-			long size = putColors(colors, colorHandles, clears);
+			long size = putColors(colors, colorHandles, clears, partial);
 			if (size != 0) {
 				width = (int) (size >>> 32);
 				height = (int) size;
@@ -422,7 +425,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 					width = view.getWidth(0);
 					height = view.getHeight(0);
 				}
-				double value = takeDepthClear(depth);
+				double value = takeDepthClear(depth, partial);
 				clearDepth = !Double.isNaN(value);
 				depthValue = clearDepth ? value : 0; // not NaN in a Load pass's descriptor (Metal API validation)
 			}
@@ -502,7 +505,6 @@ final class MetalEncoder implements CommandEncoderBackend {
 			}
 			if (continued == 0) this.encoderIndex++;
 		}
-		var area = descriptor.renderArea();
 		int[] formats = redirect != null && redirect.delegate() == null ? redirect.colorFormats() : null;
 		this.passFormats = formats;
 		if (redirect != null && redirect.depth() != 0) {
@@ -521,12 +523,54 @@ final class MetalEncoder implements CommandEncoderBackend {
 		return this.currentPass;
 	}
 
+	/** Whether area covers every attachment of this subpass in full (so Metal's whole-attachment clear / don't-care is safe). */
+	private static boolean fillsAll(com.mojang.renderpearl.api.commands.RenderPass.RenderArea area,
+		List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> colors, PassAttachments.@Nullable Attachment<OptionalDouble> depth) {
+		for (var c : colors) {
+			if (c != null && !area.fillsTexture(c.textureView())) return false;
+		}
+		return depth == null || area.fillsTexture(depth.textureView());
+	}
+
+	/**
+	 * (26.4) A render pass with a sub-rect renderArea (e.g. GuiItemAtlas redrawing a compass or clock slot) clears only that
+	 * rectangle. Metal's MTLLoadActionClear wipes the whole texture, so execute those explicit clears through clearRegion first
+	 * and let the pass itself load the surrounding pixels untouched.
+	 */
+	private void clearPartialArea(com.mojang.renderpearl.api.commands.RenderPass.RenderArea area,
+		List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> colors, PassAttachments.@Nullable Attachment<OptionalDouble> depth) {
+		MetalTexture depthTex = null;
+		int depthMip = 0;
+		double depthClear = Double.NaN;
+		if (depth != null && depth.clearValue().isPresent()) {
+			MetalTexture.View dv = (MetalTexture.View) depth.textureView();
+			depthTex = dv.metalTexture();
+			depthMip = dv.baseMipLevel();
+			depthClear = depth.clearValue().getAsDouble();
+		}
+		for (var c : colors) {
+			if (c == null || c.clearValue().isEmpty()) continue;
+			MetalTexture.View cv = (MetalTexture.View) c.textureView();
+			int mip = cv.baseMipLevel();
+			if (depthTex != null && mip == depthMip) {
+				this.clearRegion(cv.metalTexture(), c.clearValue().get(), depthTex, depthClear, area.x(), area.y(), area.width(), area.height(), mip);
+				depthTex = null;
+			} else {
+				this.clearRegion(cv.metalTexture(), c.clearValue().get(), null, Double.NaN, area.x(), area.y(), area.width(), area.height(), mip);
+			}
+		}
+		if (depthTex != null) {
+			this.clearRegion(null, null, depthTex, depthClear, area.x(), area.y(), area.width(), area.height(), depthMip);
+		}
+	}
+
 	/**
 	 * Puts each color attachment's texture at handles and its load action at clears (5 floats each: 0 load, 1 clear + rgba, 2
 	 * don't care), taking a deferred clear of a texture drawn at mip 0; returns the size of the last attachment (w << 32 | h), 0
-	 * when there is none.
+	 * when there is none. When partial is true, explicit clears were already run by clearPartialArea and load=false loads instead
+	 * of discarding pixels outside renderArea.
 	 */
-	private static long putColors(List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> colors, long handles, long clears) {
+	private static long putColors(List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> colors, long handles, long clears, boolean partial) {
 		long size = 0;
 		for (int i = 0; i < colors.size(); i++) {
 			var attachment = colors.get(i);
@@ -535,21 +579,22 @@ final class MetalEncoder implements CommandEncoderBackend {
 				MetalTexture.View view = (MetalTexture.View) attachment.textureView();
 				handle = view.handle;
 				size = (long) view.getWidth(0) << 32 | view.getHeight(0) & 0xFFFFFFFFL;
-				Vector4fc clear = attachment.clearValue().orElse(view.baseMipLevel() == 0 ? view.metalTexture().pendingColorClear : null);
-				view.metalTexture().pendingColorClear = null;
+				Vector4fc pending = view.baseMipLevel() == 0 ? view.metalTexture().pendingColorClear : null;
+				Vector4fc clear = partial ? pending : attachment.clearValue().orElse(pending);
+				if (view.baseMipLevel() == 0) view.metalTexture().pendingColorClear = null;
 				if (clear != null) putClear(clears + i * 20L, clear);
-				else if (!attachment.load()) MemoryUtil.memPutFloat(clears + i * 20L, 2); // (26.4) the pass doesn't load it: don't care
+				else if (!partial && !attachment.load()) MemoryUtil.memPutFloat(clears + i * 20L, 2); // (26.4) the pass doesn't load it: don't care
 			}
 			MemoryUtil.memPutAddress(handles + i * 8L, handle);
 		}
 		return size;
 	}
 
-	/** The depth attachment's clear (its own, else its texture's deferred one, which it takes), NaN to load it. */
-	private static double takeDepthClear(PassAttachments.Attachment<OptionalDouble> depth) {
+	/** The depth attachment's clear (its own unless partial already ran it, else its texture's deferred one, which it takes), NaN to load it. */
+	private static double takeDepthClear(PassAttachments.Attachment<OptionalDouble> depth, boolean partial) {
 		MetalTexture texture = ((MetalTexture.View) depth.textureView()).metalTexture();
 		OptionalDouble explicit = depth.clearValue();
-		double value = explicit.isPresent() ? explicit.getAsDouble() : texture.pendingDepthClear;
+		double value = !partial && explicit.isPresent() ? explicit.getAsDouble() : texture.pendingDepthClear;
 		texture.pendingDepthClear = Double.NaN;
 		return value;
 	}
@@ -562,10 +607,13 @@ final class MetalEncoder implements CommandEncoderBackend {
 	boolean beginSubpass(RenderPassDescriptor d, int index) {
 		var colors = PassAttachments.colors(d, index);
 		var depth = PassAttachments.depth(d, index);
+		var area = d.renderArea();
+		boolean partial = !fillsAll(area, colors, depth);
+		if (partial) this.clearPartialArea(area, colors, depth);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long colorHandles = stack.nmalloc(8, Math.max(1, colors.size()) * 8);
 			long clears = stack.ncalloc(4, Math.max(1, colors.size()) * 5, 4);
-			long size = putColors(colors, colorHandles, clears);
+			long size = putColors(colors, colorHandles, clears, partial);
 			int width = (int) (size >>> 32), height = (int) size;
 			long depthHandle = 0;
 			double depthValue = Double.NaN;
@@ -576,7 +624,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 					width = view.getWidth(0);
 					height = view.getHeight(0);
 				}
-				depthValue = takeDepthClear(depth);
+				depthValue = takeDepthClear(depth, partial);
 			}
 			this.forgetSettledClears();
 			boolean clearDepth = !Double.isNaN(depthValue);

@@ -1732,6 +1732,17 @@ void mc_r_label(Enc *enc, const char *label) {
 // depth < 0 leaves the depth texture untouched.
 void mc_clear_rect(Enc *enc, id<MTLTexture> color, id<MTLTexture> depthTex, float r, float g, float b, float a, float depth,
 	int x, int y, int w, int h, int mip) {
+	int maxW = color ? (int) MAX(1u, color.width >> mip) : depthTex ? (int) MAX(1u, depthTex.width >> mip) : 0;
+	int maxH = color ? (int) MAX(1u, color.height >> mip) : depthTex ? (int) MAX(1u, depthTex.height >> mip) : 0;
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x > maxW) { x = maxW; w = 0; }
+	if (y > maxH) { y = maxH; h = 0; }
+	if (w < 0) w = 0;
+	if (h < 0) h = 0;
+	if (w > maxW - x) w = maxW - x;
+	if (h > maxH - y) h = maxH - y;
+	if (w <= 0 || h <= 0) return;
 	endBlit(enc);
 	endRender(enc);
 	Ctx *ctx = enc->ctx;
@@ -1764,10 +1775,10 @@ void mc_clear_rect(Enc *enc, id<MTLTexture> color, id<MTLTexture> depthTex, floa
 		id<MTLRenderCommandEncoder> re = [cmd(enc) renderCommandEncoderWithDescriptor:rp];
 		struct { float color[4]; float depth; float pad[3]; } c = {{r, g, b, a}, depth < 0 ? 0 : depth, {0}};
 		[re setRenderPipelineState:pso];
-		[re setDepthStencilState:depth >= 0 ? ctx->depthWrite : ctx->depthKeep];
-		[re setScissorRect:(MTLScissorRect) {x, y, w, h}];
+		if (depthTex) [re setDepthStencilState:depth >= 0 ? ctx->depthWrite : ctx->depthKeep];
+		[re setScissorRect:(MTLScissorRect) {(NSUInteger) x, (NSUInteger) y, (NSUInteger) w, (NSUInteger) h}];
 		[re setVertexBytes:&c length:sizeof c atIndex:0];
-		[re setFragmentBytes:&c length:sizeof c atIndex:0];
+		if (color) [re setFragmentBytes:&c length:sizeof c atIndex:0];
 		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[re endEncoding];
 	}
