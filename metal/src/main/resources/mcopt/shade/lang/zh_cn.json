@@ -523,7 +523,7 @@
   "Grass and flowers receive bounced light and cast shadows through their moving cutout textures. Dense meadows use extra GPU time.": "草与花接收反弹光，其随风摆动的镂空纹理也会投下阴影。茂密草地会增加 GPU 耗时。",
   "Include nearby entity models and their skins in ray-traced shadows, bounced light and reflections. Increases GPU time.": "在光线追踪阴影、间接光照和反射中使用附近实体的模型和皮肤。会增加 GPU 耗时。",
   "Path-traced lighting": "路径追踪光照",
-  "Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.": "在主世界、下界和末地追踪附近地形的反弹光。需要 HDR、改进照明和搭载 M3 或更新芯片的 Mac。",
+  "Experimental. Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.": "实验性。在主世界、下界和末地追踪附近地形的反弹光。需要 HDR、改进照明和搭载 M3 或更新芯片的 Mac。",
   "Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.": "将反弹光延伸至主世界已加载的地表，距离相机最远约 192 格。",
   "Width of the world-space region around the camera. Larger regions include more occluders and light sources.": "以相机为中心的追踪区域宽度。范围越大，纳入的遮挡物和光源越多。",
   "32 blocks": "32 格",
