@@ -14,7 +14,8 @@
 // scene (1 - F) + F emission with Schlick's F for n = 1.5 from each pixel's own view ray. (f) Switch off: with the glass sub-switch off, and with the master switch off, no glass
 // texture is exported and the composed frame is the same bit for bit (GI_GLASS_HASH=1 prints those frames' hashes alone,
 // with no new API, to compare against a build without the glass mirror). (g) Seams: lamp-lit walls through the corner
-// cache, no larger step across block edges than inside blocks. (h) A scene without glass skips the pass.
+// cache, no larger step across block edges than inside blocks. (h) A scene without glass skips the pass. (i) Jitter: a held
+// camera under two TAA jitters gives the same glass mirror at the full and the half grid.
 #include <float.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -775,6 +776,55 @@ static void glHalfGridCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	mc_gipixel_reflection_light(s, 0, 0);
 	mc_gipixel_glass_scale(s, 1);
 }
+// (i) A held camera under TAA's jitter: two frames whose projections carry different sub-pixel jitter, as ShadeTaa.jitter
+// shifts them (up to half a world pixel each way), with the depth drawn through them, give the same glass mirror texel for
+// texel at the full and the half grid: the mirror is traced on the unjittered texel centres (giGlassSteady). Jittered rays
+// moved its reflections from frame to frame, and nothing averages the mirror over frames.
+static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                         GiCell *cells, GiParams *gp, int scale) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	simd_float4x4 proj = p.projection;
+	mc_gipixel_glass_scale(s, scale);
+	glScene(cells, n, GL_CLEAR_BLOCK, true);
+	publish(g, cells, gp);
+	mc_gipixel_glass_reflections(s, 1);
+	const float jitter[2][2] = {{.45f, .3f}, {-.4f, -.45f}};
+	float *mirror[2];
+	uint8_t *codes[2];
+	for (int f = 0; f < 2; f++) {
+		simd_float4x4 shift = matrix_identity_float4x4;
+		shift.columns[3].x = 2 * jitter[f][0] / w;
+		shift.columns[3].y = 2 * jitter[f][1] / h;
+		simd_float4x4 jittered = simd_mul(shift, proj);
+		p.projection = jittered;
+		glSetCamera(&p, jittered, glYaw(20));
+		float *opaque = wrDepth(cells, n, &p, simd_mul(jittered, p.view), w, h);
+		wrUpload(enc, depth, opaque);
+		wrUpload(enc, s->rasterDepth, opaque);
+		free(opaque);
+		p.control.z += 2;
+		glFrame(s, g, enc, scene, depth, &p, NULL);
+		mirror[f] = pixels(enc, mc_gipixel_glass_reflection());
+		codes[f] = glReadInfo(enc, mc_gipixel_glass_info());
+	}
+	int texels = s->w * s->h, glass = 0, same = 0, codeDiffers = 0;
+	for (int i = 0; i < texels; i++) {
+		if (!codes[0][i] && !codes[1][i]) continue;
+		glass++;
+		bool equal = codes[0][i] == codes[1][i];
+		codeDiffers += !equal;
+		for (int c = 0; c < 4 && equal; c++) equal = fabsf(mirror[0][4 * i + c] - mirror[1][4 * i + c]) <= 1e-3f * fmaxf(1, fabsf(mirror[0][4 * i + c]));
+		same += equal;
+	}
+	printf("GLASS_JITTER %s grid: two jitters, held camera: %d of %d glass texels the same (%d with another face code)\n",
+	       scale == 2 ? "half" : "full", same, glass, codeDiffers);
+	check(glass > texels / 8 && same >= .999 * glass, "a held camera's glass mirror does not move with TAA's jitter");
+	for (int f = 0; f < 2; f++) {
+		free(mirror[f]);
+		free(codes[f]);
+	}
+	mc_gipixel_glass_scale(s, 1);
+}
 static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                                 GiCell *cells, GiParams *gp) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
@@ -807,6 +857,8 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	glFamilyCase(s, g, enc, scene, depth, p, cells, gp, GL_MIXED_BLOCKS, .995);
 	glFamilyCase(s, g, enc, scene, depth, p, cells, gp, GL_MIXED_PANES, .995);
 	glSeamCase(s, g, enc, scene, depth, p, cells, gp);
+	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 1);
+	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 2);
 	glHalfGridCases(s, g, enc, scene, depth, p, cells, gp);
 	glSkipCase(s, g, enc, scene, depth, p, cells, gp);
 	// (f) Off: the sub-switch off and the master switch off keep nothing and compose the same frame.

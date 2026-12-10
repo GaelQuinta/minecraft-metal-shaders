@@ -162,6 +162,14 @@ static bool giGlassSurface(float3 eye, float3 dir, float limit, GiGrid cells, ui
 	}
 	return false;
 }
+// A raster position moved by TAA's sub-pixel jitter (ShadeTaa.jitter shifts the projection's NDC by -projection[2].xy), so
+// that giUnproject with the jittered matrices gives the ray through the unjittered position: a held camera traces the same
+// mirror on the same texel centres every frame, where the jittered rays moved its reflections by a fraction of a texel (up
+// to 4 world pixels at glassScale 2) from frame to frame, with no history to average them. The on-screen lookup of a hit
+// and the blend with the raster pixel keep the jittered matrices.
+static float2 giGlassSteady(float2 pixel, constant GiPixelParams &p) {
+	return pixel - float2(p.projection[2][0], p.projection[2][1]) * .5 * p.screen.xy;
+}
 // The sky the mirrored ray reaches where it leaves the traced volume: the GI environment, the sky the diffuse paths see.
 // A ray out through a side has no terrain beyond the near grid here: it takes the sky just above the horizon.
 static float3 giGlassSky(float3 direction, constant GiPixelParams &p, texture2d<half> skyEnvironment) {
@@ -180,14 +188,14 @@ kernel void gi_glass_reflect(
     device const GiActorArgs &playerArgs [[buffer(24), function_constant(GI_REFLECT_PLAYER)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
-	// The texel's view ray and opaque depth exactly as gi_water_reflect takes them.
-	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw;
+	// The texel's view ray and opaque depth as gi_water_reflect takes them, the ray without the jitter (giGlassSteady).
+	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giGlassSteady(pixel, p);
 	uint2 raster = min(uint2(pixel), uint2(p.screen.xy) - 1);
 	float4 e = p.invViewProj[2];
 	float3 eye = e.xyz / e.w;
-	float3 view = normalize(giUnproject(pixel, .5, p) - eye);
+	float3 view = normalize(giUnproject(steady, .5, p) - eye);
 	float z = depth.read(raster);
-	float limit = z > 0 ? dot(giUnproject(pixel, z, p) - eye, view) : INFINITY;
+	float limit = z > 0 ? dot(giUnproject(steady, z, p) - eye, view) : INFINITY;
 	uint side = uint(p.grid.w);
 	GiGrid cells = giGrid(cellStorage);
 	GiGlassSurface surface;
@@ -298,7 +306,7 @@ static bool giGlassFromNeighbours(float3 eye, float3 dir, float limit, GiGrid ce
 		if (other == 0 || (i && other != code)) return false;
 		code = other;
 		uint axis = ((code & 7u) - 1) >> 1;
-		float3 ray = normalize(giUnproject((float2(q) + .5) * p.screen.xy / float2(grid), .5, p) - camera);
+		float3 ray = normalize(giUnproject(giGlassSteady((float2(q) + .5) * p.screen.xy / float2(grid), p), .5, p) - camera);
 		float at = round((eye[axis] + ray[axis] * float(coarse.read(uint2(q)).a)) * 16) / 16;
 		if (i && at != plane) return false;
 		plane = at;
@@ -357,13 +365,13 @@ kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], cons
                               texture2d<half, access::write> glass [[texture(0)]], texture2d<uint, access::write> info [[texture(3)]],
                               uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
-	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw;
+	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giGlassSteady(pixel, p);
 	uint2 raster = min(uint2(pixel), uint2(p.screen.xy) - 1);
 	float4 e = p.invViewProj[2];
 	float3 eye = e.xyz / e.w;
-	float3 view = normalize(giUnproject(pixel, .5, p) - eye);
+	float3 view = normalize(giUnproject(steady, .5, p) - eye);
 	float z = depth.read(raster);
-	float limit = z > 0 ? dot(giUnproject(pixel, z, p) - eye, view) : INFINITY;
+	float limit = z > 0 ? dot(giUnproject(steady, z, p) - eye, view) : INFINITY;
 	uint side = uint(p.grid.w);
 	GiGlassSurface surface;
 	GiGrid cells = giGrid(cellStorage);
@@ -387,7 +395,7 @@ kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], cons
 		if (weight <= 0 || coarseInfo.read(uint2(q)).r != code) continue;
 		half4 t = coarse.read(uint2(q));
 		// the half texel's face point, on its own view ray, against this texel's plane
-		float2 at = (float2(q) + .5) * p.screen.xy / float2(grid);
+		float2 at = giGlassSteady((float2(q) + .5) * p.screen.xy / float2(grid), p);
 		float3 ray = normalize(giUnproject(at, .5, p) - eye);
 		float distance = float(t.a);
 		if (abs(eye[axis] - p.grid[axis] + ray[axis] * distance - plane) > .02 + .002 * distance) continue;
