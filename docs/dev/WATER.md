@@ -75,6 +75,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.waterFoam` | true | Shoreline foam. |
 | `mcopt.shade.waterReflect` | 1.0 | Artistic scale on Fresnel (0-2). |
 | `mcopt.shade.water.swellGlowSky` | 1 | The sun's glow through the swell's crests (`mcopt.shade.water.swellGlow`) weighted by the water's sky light, as the sun on the terrain is. 0 = as before: the glow on any water that has the swell, a cave's pools under the sea included (see "The sun on water it does not reach"). Read every frame. |
+| `mcopt.shade.water.lowSkyShadow` | 1 | Water with a little sky light (1 to 4) asks the shadow map before it draws the sun's glint, as the water in the open does (it was taken as lit: the sun's road on water 11 to 14 blocks in under a roof, looking down, with the sun behind the roof). 0 = as before. Read every frame. See "The sun on water it does not reach". |
 | `mcopt.shade.glossy` | false | Glossy stained glass / ice / slime / honey (opt-in). |
 | `mcopt.shade.ssrPrev` | true | (m2 HDR) Reflections read last frame's HDR world: SSR hit colours with clouds / translucents / LODs, and the rendered sky (sun disc, clouds, stars, DH LODs) where the reflected direction is on screen. |
 | `mcopt.shade.waterBake` | true | (m2) Waves baked once per frame into a mipmapped texture (false: the 7 analytic waves per pixel). |
@@ -219,12 +220,12 @@ and no glossy translucent pixels.
 - Snell's window: a tight sun glare (exp((ct - 1) 400) x 0.35).
 - Wave bake 512^2 for performance/balanced (`mcopt.shade.waterBakeSize`), skipped after a frame without translucent terrain.
 
-## The sun on water it does not reach: cave pools at sunset (2026-12-09)
+## The sun on water it does not reach: cave pools at sunset, the glint under a roof (2026-12-09)
 
-The water's shadow value is not the sun's reach where the sky light is low. Where the sky light is <= 0.3 (4.5 of 15)
-`terrain_own.metal` skips the shadow map and passes 1. That is exact for the terrain, whose sun term is times
-`shadeLit2`'s sky-light gate (`smoothstep(0.3, 0.8, sky)` with shadows on: 0 there; `sky^4` without). The water's glow
-through the swell's crests read the value without that gate.
+Two defects with one root: the water's shadow value is not the sun's reach where the sky light is low. Where the sky light
+is <= 0.3 (4.5 of 15) `terrain_own.metal` skips the shadow map and passes 1. That is exact for the terrain, whose sun term
+is times `shadeLit2`'s sky-light gate (`smoothstep(0.3, 0.8, sky)` with shadows on: 0 there; `sky^4` without). Two of the
+water's terms read the value without that gate.
 
 ### The glow in cave pools under the sea
 
@@ -270,17 +271,83 @@ within 2 levels and every pair across differs by more than 8, against the nine o
 | | `swellGlow` 0.5 / 0 | 863 | 0 - 21 |
 | The same, 12500 | `swellGlowSky` 1 / 0 | 0 | 0 - 9 |
 | | `swellGlow` 0.5 / 0 | 6,313 | 0 - 3 |
+| The cave at sunrise (0 ticks), from the pools' west | `swellGlowSky` 1 / 0 | 100,521 | 0 - 43 |
+| The same, another pose | `swellGlowSky` 1 / 0 | 25,628 | 0 - 6 |
 
-The `swellGlow` rows show that the glow is in those pictures of the sea, so the 0 above them is not for want of it.
+The `swellGlow` rows show that the glow is in those pictures of the sea, so the 0 above them is not for want of it. At
+sunrise the pools light the same way, seen from their west (the last two rows, taken with both of this section's keys in
+the build): the lit pixels' mean at 0 ticks 12, 19, 34 -> 6, 7, 9 (86,420 px) and 34, 51, 78 -> 7, 9, 12 (26,434 px), at
+23700 ticks 38, 47, 57 -> 8, 10, 12 (23,465 px).
+
+That the open-water map is the cause showed by itself. A 41 x 41 roof of stone laid 3 blocks above the sea over the cave
+(for the glint's test below) reads as land in the map, and while it stood the pools under and next to it had no glow to
+gate: at one pose at 0 ticks the key's six shots differed in 63 pixels (placebos 0 - 1); with the roof gone, at that pose
+and tick, `swellGlow` 0.5 against 0 with the key at 0 differ in 147,058 (more than 8 levels, in both of two pairs). For the
+same reason the key changes nothing on the water under such a roof, seen from its edge toward the setting sun: 0 pixels at
+12000 ticks (placebos 0 - 98), 13 at 12500 (0 - 78).
 
 Cost: none measured. GPU ms per frame, 10 s phases, the key 0 and 1 alternated three times, near sunset: the sea
 11.55 / 11.57 / 11.58 -> 11.57 / 11.59 / 11.61 (+0.02 ms, in a run whose six phases rise by 0.06 ms in order as the sun
 sets), the cave 5.40 / 5.39 / 5.40 -> 5.39 / 5.39 / 5.38.
 
+### The glint under a roof
+
+Not from a report: found by reading the water's other uses of the shadow value, then built in game. The glint is weighted
+by the shadow value and by the sky's curve (`shadeSkyCurve`, sky / (4 - 3 sky)): 0 at sky light 0, but 1.8 % at 1 and 8 %
+at 4, where the shadow value was the constant 1. The sun's disc mirrored is bright enough for that share to read as white,
+so the sun's road was drawn on water the sun does not reach, wherever what hides the sun is not on screen for the
+screen-space march to hit (looking down; or with the screen reflections off).
+
+The test: the roof above, 10000 ticks (the sun 42 degrees up: a ray from the water meets the roof 3.4 blocks on, so the
+water more than 4 blocks in is in its shadow), the camera under it 2 blocks above the water, looking 42 degrees down
+toward the sun, the roof out of the picture. Pixels more than 30 levels brighter than with the glint off
+(`mcopt.shade.user.glint=0`) and their mean sRGB level, on `main`'s shadow value:
+
+| Blocks in from the roof's edge (sky light at the picture's centre) | Pixels | With the glint | Glint off |
+|---|---|---|---|
+| The open sea, 14 blocks outside (15) | 90,041 | 157, 162, 185 | 74, 102, 160 |
+| 6 (9: the shadow map is asked) | 8 | | |
+| 10 (5: the road is cut where the sky light passes 4.5) | 99,773 | 132, 127, 130 | 33, 39, 62 |
+| 11 (4) | 84,469 | 116, 111, 114 | 22, 26, 49 |
+| 12 (3) | 32,930 | 103, 98, 100 | 17, 20, 40 |
+| 13 (2) | 21,038 | 82, 78, 81 | 13, 16, 32 |
+| 15 (0) | 2,349, of brighter water than the near one (not located) | 110, 112, 126 | 69, 82, 109 |
+
+The road lies 1 to 5 blocks to the sun's side of the picture's centre, so on less sky light than the centre's: projected on
+the water's plane, its pixels have a sky light of 1.5 to 3.5 in the "11 (4)" picture and of 1.5 down to under 0.5 in the
+"13 (2)" one.
+
+`mcopt.shade.water.lowSkyShadow` (1, read every frame; `ShadeFrame.ambientGround.w`): the water's threshold becomes 0
+(`shadowSkyMin` in `terrain_own.metal`), so water with any sky light asks the shadow map, and the clouds' shadow with it;
+the terrain's stays 0.3. With no sky light nothing changes: the glint is 0 there, and a cave's water pays no lookup.
+
+With the key, same set-up, six shots a1 b1 b2 a2 a3 b3 as above, the key 1 / 0:
+
+| View | True grouping | The nine placebos |
+|---|---|---|
+| Under the roof, 12 blocks in (sky light 3), 10000 ticks | 82,052 | 0 - 0 |
+| 6 blocks in (9) | 508 | 0 - 0 |
+| The open sea next to the roof, 10000 | 0 | 0 - 41 |
+| The low sun shining in under the roof (12300 ticks, 8 degrees up, in the picture), the camera where the sky light is 1 | 1 | 0 - 790 |
+| The open sea toward the setting sun, 12300, no roof | 10 | 0 - 15 |
+| Issue #109's cave, 12000, no roof | 0 | 0 - 11 |
+
+The road's pixels (more than 30 levels brighter with the key at 0) fall to the levels of the glint switched off: at sky
+light 4 84,006 px from 115, 110, 113 to 22, 26, 49, at 3 32,522 px from 103, 98, 100 to 17, 20, 39, at 2 20,678 px from
+82, 78, 81 to 13, 16, 32; no pixel is brighter with the key. The 508 pixels of "6 blocks in" are a patch at the picture's
+far left, where the sky light falls to 4.5: 13 levels darker with the key. Where the sun does reach, the road stays: in the
+low sun's picture 5,990 px are more than 30 levels above the glint-off shot with the key and 5,984 without, on the open
+sea 19,497 and 19,340.
+
+Cost: GPU ms per frame, 10 s phases, the key 0 and 1 alternated three times, M1 Max, Balanced, 1353x720: under the roof 12
+blocks in, looking down (the picture all water, sky light 0 to 8) 9.57 / 9.58 / 9.58 -> 9.64 / 9.64 / 9.64 (+0.06 ms);
+the cave 5.39 / 5.38 / 5.38 -> 5.39 / 5.38 / 5.38.
+
 ### Left as it is
 
 - The pools still get the sea's swell. With the glow gated it moves their mirrored images and Fresnel a little (735 of
   3.9 M pixels against the swell off, at most 50 levels, at the report's pose).
-- The sun's glint reads the same shadow value, times the sky's curve (`shadeSkyCurve`): 0 at sky light 0, as in these
-  pools, but 1.8 % at sky light 1 and 8 % at 4, where the shadow value is the constant 1 as well. This change does not
-  touch it.
+- The wet ground's sun highlight (`weather_surface.metal`) reads the terrain's shadow value times the same sky curve.
+  Whether wet ground with sky light 1 to 4 shows the sun was not looked at.
+- Far water (`dh_terrain.fs.metal`) has its own glint, and with the shadows off the shadow value says nothing anywhere.
+  Neither was looked at.

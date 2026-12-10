@@ -1050,11 +1050,18 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	bool water = false;
 #endif
+	// (2026-12-09, the sun's road on water under a roof) the sky light at or below which the shadow map is not asked and the sun is taken
+	// to reach. 0.3 for the terrain, whose sun is weighted by a gate that is 0 there (shadeLit2). The water's glint is weighted by the
+	// sky's curve instead (water.metal: 8 % at sky light 4, 2 % at 1), and the sun's disc mirrored is bright enough for 2 % of it to
+	// read as white: 11 to 14 blocks in under a roof, looking down, the road was drawn on the water with the sun behind the roof.
+	// The water asks the map wherever it has any sky light; with none nothing changes (the glint is 0 there, and so is the lookup's
+	// cost in a cave). sf.ambientGround.w: mcopt.shade.water.lowSkyShadow (1; 0 = before)
+	half shadowSkyMin = waterFull && sf.ambientGround.w > 0.5 ? half(0.0) : half(0.3);
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 	half shadow = half(1.0);
 	if (waterFull) {
 #ifndef SHADE_PRICE_NOWSHADOW
-		shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+		shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #ifdef SHADE_WOFF_WSHADOW
 			: shadeShadow(shadowMap, shadowCompare, sf, p, n, false);
 #elif defined(SHADE_WFAR_SHADOW)
@@ -1067,7 +1074,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #endif
 #ifdef MCOPT_HDR
-		if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+		if (!dims && skyLight > shadowSkyMin && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
 	}
 #else
@@ -1076,7 +1083,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_PRICE_NOWSHADOW
 	half shadow = (skyLight <= 0.3h && !endLit) || netherLit || waterFull ? half(1.0)
 #else
-	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+	half shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #endif
 		// M3.4 (mcopt.shade.waterShadowSoft, ShadeLook.waterShadow.x, read every frame): up-facing water gets a soft-edged shadow
 #ifdef SHADE_WOFF_WSHADOW
@@ -1094,7 +1101,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef MCOPT_HDR
 	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
-	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+	if (!dims && skyLight > shadowSkyMin && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
 #ifdef MCOPT_GI
 	// (the refraction preview) under still water, the author's shadow where the refracted sun puts it (SO_REFRACT_SUN above)

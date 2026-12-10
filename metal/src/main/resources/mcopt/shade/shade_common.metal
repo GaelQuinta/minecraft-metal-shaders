@@ -61,7 +61,8 @@ struct ShadeFrame {
 	                            //      pi (a white Lambert surface facing it reflects exactly this), after the atmosphere and weather; w luminance
 	float4 ambientSky;          // 560  rgb sky light on an upward surface (irradiance / pi) at sky light 15, w (mcopt.shade.water.swellGlowSky)
 	                            //      how far the glow through the swell's crests follows the sky light (water.metal; 0 = as before)
-	float4 ambientGround;       // 576  rgb light bounced up from the ground (irradiance / pi) on a downward surface at sky light 15, w 0
+	float4 ambientGround;       // 576  rgb light bounced up from the ground (irradiance / pi) on a downward surface at sky light 15, w (mcopt.shade.
+	                            //      water.lowSkyShadow) > 0.5: water with any sky light asks the shadow map (terrain_own.metal; 0 = from 0.3 up, as before)
 	float4 ambientBlock;        // 592  rgb block light (torches) at block light 15, linear; w minimum ambient (caves; brightness option, night vision)
 	float4 fogColor;            // 608  rgb the game's fog colour (sRGB, as vanilla uses it); a how much of it to use instead of the
 	                            //      atmosphere (1 under water / in lava / powder snow, with blindness or darkness, and outside the overworld)

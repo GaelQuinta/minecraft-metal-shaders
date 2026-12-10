@@ -2972,9 +2972,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		float face = saturate(dot(w.swell.xy, vh) * 20.0);                             // the face toward the eye
 		float g = wp.swell.z * ahead * ahead * ahead * low * crest * crest * face * float(w.shadow);
 		// (2026-12-09, a cave's pools under the sea glowed at sunset) and by the sky light, as the sun on the terrain is (shadeLit2's gate):
-		// w.shadow alone is not the sun's reach. Where the sky light is <= 0.3 terrain_own.metal skips the shadow map and passes 1, because
-		// that gate is 0 there, and the open-water map is the surface's, so a pool 80 blocks under the open sea gets its swell: this glow
-		// lit it in the sun's colour at golden hour, moving with the crests. f.ambientSky.w: mcopt.shade.water.swellGlowSky (1; 0 = before)
+		// w.shadow alone is not the sun's reach. With no sky light terrain_own.metal does not ask the shadow map and passes 1 (the terrain's
+		// gate is 0 there), and the open-water map is the surface's, so a pool 80 blocks under the open sea gets its swell: this glow lit
+		// it in the sun's colour at golden hour, moving with the crests. f.ambientSky.w: mcopt.shade.water.swellGlowSky (1; 0 = before)
 		float sunSky = float(w.sky);
 		g *= mix(1.0, f.flags.z != 0 ? smoothstep(0.3, 0.8, sunSky) : sunSky * sunSky * sunSky * sunSky, f.ambientSky.w);
 		if (g > 0.0) body += f.sunColor.rgb * float3(exp(-sigmaT * 1.5h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT)) * (4.0 * g);
