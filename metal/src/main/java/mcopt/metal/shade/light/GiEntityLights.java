@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import mcopt.metal.shade.Live;
+import mcopt.metal.shade.Shade;
 import mcopt.metal.shade.ShadeExperimental;
 import mcopt.metal.shade.ShadePathGi;
 import net.minecraft.world.entity.Entity;
@@ -61,8 +62,9 @@ public final class GiEntityLights {
 	record Source(String name, float level, float[] tint, float intensity, float core, boolean fire, int timing, float seconds, float fall) {
 	}
 
-	// a tint not in DynLightTable: warm white (about 4000 K), (1.69, 1.35, 1.01) over the block-light colour (2.4, 1.2, .48)
-	static final float[] EXPLOSION_TINT = {0.70f, 1.13f, 2.11f};
+	// a colour not in DynLightTable: warm white (about 4000 K), as linear rgb; its tint is this over the block-light colour
+	private static final float[] WARM_WHITE = {1.69f, 1.35f, 1.01f};
+	static final float[] EXPLOSION_TINT = overBlockLight(WARM_WHITE[0], WARM_WHITE[1], WARM_WHITE[2]);
 
 	static final Source
 		BURNING = new Source("entity on fire", 15, DynLightTable.FIRE, 1.15f, .75f, true, MOBILE, 0, 0), // fire block: 15
@@ -130,10 +132,16 @@ public final class GiEntityLights {
 		float peak = Math.max(r, Math.max(g, b));
 		if (n > 0 && peak > 0) {
 			// as bright in its strongest channel as the warm white above, divided by the block-light colour
-			float k = 1.69f / peak;
-			tint = new float[] {r * k / 2.4f, g * k / 1.2f, b * k / .48f};
+			float k = WARM_WHITE[0] / peak;
+			tint = overBlockLight(r * k, g * k, b * k);
 		}
 		QUEUED.add(new Event(0, FIREWORK, x, y, z, FIREWORK.level, tint, System.nanoTime()));
+	}
+
+	/** An rgb colour as a tint: over the block-light colour (ShadeFrame.blockLight), which the shaders multiply it by again. */
+	private static float[] overBlockLight(float r, float g, float b) {
+		float[] torch = Shade.frame().blockLight;
+		return new float[] {r / torch[0], g / torch[1], b / torch[2]};
 	}
 
 	private static float srgb(int channel) {

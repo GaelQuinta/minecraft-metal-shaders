@@ -7,7 +7,8 @@ import java.util.regex.Pattern;
 /**
  * Placed lights in the path tracer by the mod's own coloured-light rule, a test switch (mcopt.shade.ptgi.test.look.lamps, off by
  * default; docs/dev/PTGI_ISOLATION.md). Without it ShadeGiMaterials gives a light ColorLights.emitterColor's palette normalised to
- * its peak channel, else a solid block's mean albedo normalised the same way, else (1, .5, .2), at power 2.4 (level / 15)^2.
+ * its peak channel, else a solid block's mean albedo normalised the same way, else the torch's colour, at the torch's brightest
+ * channel times (level / 15)^2 ({@link #plain}).
  *
  * <p>The untraced coloured lighting (colorlight.metal) has one rule for every light: the torch's colour (ShadeFrame.torchLight,
  * with the player's torch strength and colour) times its class's tint, SHADE_CL_CLASS, scaled so it is "as bright as a torch of
@@ -15,8 +16,9 @@ import java.util.regex.Pattern;
  * spreads as level 11, amethyst and the portal's purple as 8). Everything outside the seven coloured classes is torch-coloured:
  * glowstone, shroomlight, lanterns, furnaces, end rods, lava. With the switch the trace takes exactly that: power =
  * torchLight x tint / dot(tint, SHADE_CL_LUMW) x (max(level, least) / 15)^2 x the GI light strength. The class table is read from
- * colorlight.metal itself, so it follows the author's numbers when they change. With the default torch, a torch's power is the
- * same as without the switch. Pure maths on the shader's text, no game types: the pixel fixture's LookLamps tool checks it.
+ * colorlight.metal itself, so it follows the author's numbers when they change. A torch-coloured light's power is the same as
+ * without the switch, whatever the torch's colour and strength. Pure maths on the shader's text, no game types: the pixel
+ * fixture's LookLamps tool checks it.
  */
 public final class GiLampLight {
 	public static final String KEY = "mcopt.shade.ptgi.test.look.lamps";
@@ -56,6 +58,18 @@ public final class GiLampLight {
 	/** The least level class c spreads at (SHADE_CL_CLASS w). */
 	public float least(int c) {
 		return this.classes[c][3];
+	}
+
+	/**
+	 * Emitted power of a light without the switch (ShadeGiMaterials' rule): colour normalised to its brightest channel (null: the
+	 * torch's own), at the torch's brightest channel times (level / 15)^2 times the GI light strength, into out. With the torch of
+	 * ShadeFrame.torchLight, a torch-coloured light is the torch's colour times (level / 15)^2.
+	 */
+	public static float[] plain(float[] colour, int level, float[] torch, float strength, float[] out) {
+		float peak = Math.max(torch[0], Math.max(torch[1], torch[2]));
+		float lv = level / 15f, power = peak * lv * lv * strength;
+		for (int k = 0; k < 3; k++) out[k] = (colour != null ? colour[k] : torch[k] / peak) * power;
+		return out;
 	}
 
 	/**
