@@ -1430,10 +1430,18 @@ static BOOL giPixelRadianceChanged(simd_float4 a, simd_float4 b) {
 	float peak = fmaxf(simd_reduce_max(a.xyz), simd_reduce_max(b.xyz));
 	return simd_reduce_max(simd_abs(a.xyz - b.xyz)) > fmaxf(.0001f, peak * .15f);
 }
+// The sun's (or moon's) change counts against the brighter of it and the sky (a radiance: times pi, the light a surface
+// facing it takes in). ShadeSky fades the sun out between 0.035 and -0.015 of sun height: at the end of that fade each
+// step loses more than 15% of the sun's own light while the sun is under 1% of the sky's, and must not restart history.
+static BOOL giPixelSunChanged(simd_float4 a, simd_float4 b, simd_float4 skyA, simd_float4 skyB) {
+	float sky = (float)M_PI * fmaxf(simd_reduce_max(skyA.xyz), simd_reduce_max(skyB.xyz));
+	float peak = fmaxf(sky, fmaxf(simd_reduce_max(a.xyz), simd_reduce_max(b.xyz)));
+	return simd_reduce_max(simd_abs(a.xyz - b.xyz)) > fmaxf(.0001f, peak * .15f);
+}
 static BOOL giPixelLightingChanged(GiPixel *s, const GiPixelParams *p) {
 	if (!s->hasLighting)
 		return YES;
-	if (giPixelRadianceChanged(s->previousSun, p->sun) || giPixelRadianceChanged(s->previousSky, p->sky))
+	if (giPixelSunChanged(s->previousSun, p->sun, s->previousSky, p->sky) || giPixelRadianceChanged(s->previousSky, p->sky))
 		return YES;
 	if (simd_reduce_max(p->sun.xyz) > .001f && simd_reduce_max(s->previousSun.xyz) > .001f) {
 		float lengths = simd_length(s->previousLightDir.xyz) * simd_length(p->lightDir.xyz);
