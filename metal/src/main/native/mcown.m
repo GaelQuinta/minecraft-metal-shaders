@@ -625,6 +625,13 @@ void mco_cull(Own *w, Enc *enc, const void *frame, int frameLength, id<MTLBuffer
 // previews), bit 10 the sun under water bent (the refraction preview, opaque layers).
 static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, int kind, int vertex, int shadeHdr, NSError **e);
 
+// mcopt-shade: kind bit 10 (K_WPRE, issue #109): the water's depth pre-pass, the translucent layer's draws with
+// terrain_own.metal's shade_own_wpre_fs (no colour written; ownAttachments), issued before their colour
+#define OWN_K_WPRE (1 << 10)
+static NSString *ownShadeFsName(int kind) {
+	return (kind & OWN_K_WPRE) ? @"shade_own_wpre_fs" : @"shade_own_fs";
+}
+
 static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char *err, int errCap) {
 	int frag = kind & 15, vsMode = (kind >> 4) & 3, translucent = frag == 3;
 	bool half = (kind >> 18) & 1, lean = (kind >> 19) & 1, nonidx = (kind >> 20) & 1, rev = (kind >> 22) & 1, quads = (kind >> 7) & 1,
@@ -642,13 +649,14 @@ static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char
 	id<MTLLibrary> lib = w->library;
 	if ((shadeHdr & 2) && !vertex) {  // (mcopt-shade)
 		lib = w->shadeLib[translucent];
-		name = @"shade_own_fs";
+		name = ownShadeFsName(kind);
 	}
 	bool sway = vertex == 1 && ownSwayKind(w, kind);  // (mcopt-shade 1.2.7: F_SWAY)
 	NSString *key = [NSString stringWithFormat:@"%@ %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d%@%@", name, vertex ? vsMode | translucent << 2 | quads << 3 : frag, half, lean, nonidx,
 		rev, tight, posonly, occA, occB, (kind >> 29) & 1, oracle, fogvert, fogvertAll, fogvertT, qflat, group ? @" g" : @"", sway ? @" s" : @""];
-	if (shadeHdr && !vertex) key = [key stringByAppendingFormat:@" hdr%d k%d%@", shadeHdr, (shadeHdr & 2) ? w->shadeKey : 0,
-		(shadeHdr & 2) && ((unsigned) kind >> 31) ? @" wf" : @""];  // (mcopt-shade; 1.2.9: wf the far water, kind bit 31)
+	if (shadeHdr && !vertex) key = [key stringByAppendingFormat:@" hdr%d k%d%@%@", shadeHdr, (shadeHdr & 2) ? w->shadeKey : 0,
+		(shadeHdr & 2) && ((unsigned) kind >> 31) ? @" wf" : @"",  // (mcopt-shade; 1.2.9: wf the far water, kind bit 31)
+		(shadeHdr & 2) && (kind & OWN_K_WPRE) ? @" wpre" : @""];
 	id<MTLFunction> fn = w->functions[key];
 	if (fn) return fn;
 	NSError *e = nil;
@@ -766,7 +774,8 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 	for (int c = 0; c < colorCount; c++) {
 		if (colors[c] == MTLPixelFormatInvalid) continue;
 		pd.colorAttachments[c].pixelFormat = colors[c];
-		pd.colorAttachments[c].writeMask = (c == 0 || capture) && (cutout & 15) != 6 && !(cutout & (1 << 30)) ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+		pd.colorAttachments[c].writeMask = (c == 0 || capture) && (cutout & 15) != 6 && !(cutout & ((1 << 30) | (1 << 10))) ? MTLColorWriteMaskAll  // (bit 10: OWN_K_WPRE)
+			: MTLColorWriteMaskNone;
 		if (c == 0 && (cutout & 15) == 3) {
 			// vanilla's BlendFunction.TRANSLUCENT
 			pd.colorAttachments[c].blendingEnabled = YES;
@@ -854,7 +863,7 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 			NSString *meshName = (k.cutout >> 29) & 1 ? @"own_mesh_q" : (k.cutout >> 23) & 1 ? @"own_mesh4" : @"own_mesh";
 			id<MTLFunction> vs = mesh ? ownStageMake(w, w->library, meshName, k.cutout, 2, 0, &e)
 			                          : ownStageMake(w, w->library, @"own_vs", k.cutout, 1, 0, &e);
-			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k.cutout, 0, k.fragFlags, &e) : nil;
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, ownShadeFsName(k.cutout), k.cutout, 0, k.fragFlags, &e) : nil;
 			if (vs && fs) {
 				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 				pd.label = ownLayerName(k.cutout);
@@ -1091,7 +1100,7 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 		@autoreleasepool {
 			NSError *e = nil;
 			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, 0, &e);
-			id<MTLFunction> fs = vs ? ownStageMake(w, lib, @"shade_own_fs", k->cutout, 0, (k->hdr ? 1 : 0) | 2 | (k->capture ? 4 : 0) | (k->waterGi ? 8 : 0) | (k->waterReflect ? 16 : 0) | (k->farRange ? 32 : 0) | (k->glassReflect ? 64 : 0) | (k->waterRefract ? 128 : 0) | (k->translucentGi ? 256 : 0) | (k->waterCaustics ? 512 : 0) | (k->refractSun ? 1024 : 0), &e) : nil;  // (fragFlags' bits: 32 far range, 64 traced glass, 128 refracted view, 256 translucent light, 512 caustics, 1024 the sun under water)
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, ownShadeFsName(k->cutout), k->cutout, 0, (k->hdr ? 1 : 0) | 2 | (k->capture ? 4 : 0) | (k->waterGi ? 8 : 0) | (k->waterReflect ? 16 : 0) | (k->farRange ? 32 : 0) | (k->glassReflect ? 64 : 0) | (k->waterRefract ? 128 : 0) | (k->translucentGi ? 256 : 0) | (k->waterCaustics ? 512 : 0) | (k->refractSun ? 1024 : 0), &e) : nil;  // (fragFlags' bits: 32 far range, 64 traced glass, 128 refracted view, 256 translucent light, 512 caustics, 1024 the sun under water)
 			if (vs && fs) {
 				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 				pd.label = ownLayerName(k->cutout);
@@ -1187,6 +1196,28 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 				vgArgs = w->vg[v].gArgs;
 				cutout |= 1 << 11;
 			}
+		}
+	}
+	if (cutout & OWN_K_WPRE) {
+		// the water's depth pre-pass: only with this frame's shaded translucent stage, built with the water module (a library without
+		// shade_own_wpre_fs, or none for this target: no pre-pass, the colour draws are then as they were). It only spares work, so
+		// a pipeline that can't be made is no error either: said once, and the layer is drawn without it until the library changes.
+		static id wpreLib;
+		static int wpreKey, wpreHas;
+		int hdrT = enc->colorCount > 0 && enc->colors[0]
+			&& (enc->colors[0].pixelFormat == MTLPixelFormatRGBA16Float || enc->colors[0].pixelFormat == MTLPixelFormatRG11B10Float);
+		if ((cutout & 15) != 3 || !w->shade || !w->shadeLib[1] || hdrT != w->shadeHdrLib) return 0;
+		if (wpreLib != w->shadeLib[1] || wpreKey != w->shadeKey) {
+			wpreLib = w->shadeLib[1];
+			wpreKey = w->shadeKey;
+			wpreHas = [w->shadeLib[1].functionNames containsObject:@"shade_own_wpre_fs"];
+		}
+		if (!wpreHas) return 0;
+		if (!ownPipeline(w, enc, cutout, err, errCap)) {
+			fprintf(stderr, "mcopt-own: no pipeline for the water's depth pre-pass (%s): the translucent layer is drawn without it\n", err && errCap > 0 ? err : "");
+			if (err && errCap > 0) err[0] = 0;
+			wpreHas = 0;
+			return 0;
 		}
 	}
 	id<MTLRenderPipelineState> pso = ownPipeline(w, enc, cutout, err, errCap);

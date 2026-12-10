@@ -79,6 +79,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.waterBake` | true | (m2) Waves baked once per frame into a mipmapped texture (false: the 7 analytic waves per pixel). |
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
+| `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
 
@@ -183,6 +184,73 @@ and no glossy translucent pixels.
 `bench-results/*-w4*/screenshots`, `*-w6-on`, `*-w8-on` and `*-w10-on/screenshots` (`water_sunset`, `water_shore_noon`, `water_shore_evening`,
 `water_shallows`, `water_underwater_up`, plus the standard `sunset_water`). The opt-in water scenes are in mcbench
 (`-Dmcbench.water=true`, see HARNESS.md step 8b).
+
+## Hidden water layers: the depth pre-pass (issue #109, 2026-12-09)
+
+Among waterfalls (a lush cave, several falls one behind the other) a frame took 21 ms on the GPU, 17 of them in the
+translucent layer. The module draws its water with alpha 1 (what is behind it comes from the scene copy), but in the
+blended translucent layer: far to near with the depth test passing, so every water layer on a pixel (a fall's near
+face, its far side's inner face, each fall behind it) was shaded in full, the reflection's exact march included, and
+then overwritten by the next. Only the nearest shows.
+
+`mcopt.shade.water.prepass` (true, read every frame): the translucent layer's draws are issued once more before their
+colour, as a depth pre-pass (`OwnFrag.K_WPRE`, mcown.m `OWN_K_WPRE`, kind bit 10). Its stage `shade_own_wpre_fs`
+(terrain_own.metal) writes no colour, keeps the fragments `shade_own_fs` draws as the module's water and drops the rest.
+The colour draws then find the nearest water's depth in place and shade that layer alone; whatever is behind it fails the
+depth test, other translucents included (the water overwrote them as well). Same vertex stage and draw frame as the colour
+draws, so the depths are equal bit for bit and the depth test stays GreaterEqual.
+
+- `shade_own_wpre_fs` has to follow `shade_own_fs`: a fragment it keeps that `shade_own_fs` blends or drops would hide what
+  is behind it. Today: `waterFull`, and not the unlit Nether / End path nor the flat-light switch.
+- Not issued with `mcopt.shade.water.far` (that stage blends) nor with `mcopt.shade.water.reflHist` (its history write is a
+  side effect: the GPU runs the colour stage whatever the depth test says, so nothing would be spared).
+- `tools/shade/own/check.sh` links the stage into its pipelines for every translucent variant. In game a pipeline that
+  can't be made is said once on stderr and the layer drawn without the pre-pass.
+
+M1 Max, 1353x720 (50 % of 1440p), preset Balanced, GPU ms per frame, 10 s phases alternated in one run (`-Dmcbench.ab`)
+at the issue's seed and position, noon:
+
+| | pre-pass off (as before) | on |
+|---|---|---|
+| defaults (three alternations) | 21.48 / 21.04 / 21.32 (47 fps) | 6.94 / 6.98 / 7.00 (144 fps) |
+| Swell off | 20.86 | 6.84 |
+| Scene Reflection off (`mcopt.shade.user.ssr=false`) | 8.60 | 5.27 |
+| Scene Reflection off, Swell off | 8.26 | 5.15 |
+| Reflection 0 % (`mcopt.shade.waterReflect=0`) | 7.44 | 4.96 |
+| Reflection 0 %, Swell off | 7.36 | 4.86 |
+| one layer only: a lake at eye level (three alternations) | 7.93 / 7.89 / 7.91 | 7.92 / 7.90 / 7.90 |
+| the lake from a hill / from under its surface (medians of three) | 9.42 / 7.34 | 9.41 / 7.36 |
+
+Where the time was (a diagnostic build that can skip or repeat the layer's colour draws, same pose): no translucent layer
+4.32 ms; the pre-pass alone +0.03; the nearest water layer +2.7, of it the march 1.8; every layer +17.1, i.e. 14.4 ms on
+water that never shows, 11 of them the march. The colour draws issued twice cost +2.7 with the pre-pass and +5.9 without,
+though the same fragments pass the depth test the second time (the nearest layer's): a layer costs more after a stack of
+blended layers than alone on this GPU, so a redraw underestimates what the pre-pass saves (the first estimate was 9 ms).
+Not looked into further.
+
+The picture is the same:
+- a diagnostic build colouring the water by its march: the same water pixels drawn (25.67 % of the screen) and marching
+  (8.86 %) with the pre-pass off and on, the two masks as far apart as two shots of one variant, the shares of pixels by
+  intervals opened and by hit / miss equal to 0.1 point;
+- the water clock frozen (`mcopt.shade.waterTime`), the clouds frozen, both variants held at 40 fps, three shots each
+  in the order off on on off off on, at the issue's pose, a second one in the cave and the hill: 4, 0 and 0 pixels of
+  3.9 million differ between the variants where each variant's own shots agree (within 2 levels, more than 8 apart).
+  The nine other ways of splitting the six shots in two groups give 0 to 54; summed over the three poses the true split
+  has 4, the others 1 to 64. The mean difference between the variants (0.9 level) is that between two shots of one;
+- the same six shots, the leaves held still as well (`mcopt.shade.foliage.leaves=0`, `.plants=0`), of stained glass in
+  front of and behind water and two built falls, an ice floe and glass standing in the lake, from three sides: 1, 8 and
+  0 pixels (the other splits 0 to 8; summed 9, the others 1 to 15), every one a gap between a tree's leaves, none on the
+  water, the glass, the ice or the falls;
+- what such a comparison must hold still. Without the frame cap the lava's fine grain differs in the blue channel
+  between 46 and 144 fps (its animation under the temporal filter). Shots taken off, on, off, on fall in step with the
+  leaves' sway; and even out of step, with the leaves moving the lake's three views gave 54, 67 and 35 pixels to the true
+  split (the others up to 59), all of them on foliage and its reflection.
+
+Left as it is: on a fall's side faces the march runs near its worst case (seen from above the mirrored ray is clamped to
+the horizon, the falls' ripples scatter the quad's four rays; 17 % of the marching pixels spend the 32 intervals, 80 % of
+those find nothing). With only the nearest layer marching that is 0.9 ms here (diagnostic variants on top of the
+pre-pass: no march on side faces 6.97 -> 6.03, none for the rays the clamp bent 6.2, the side faces' budget back to 8,
+which d3aa5e0 raised against the pale strip beside near things, 6.6), and each of those changes the look.
 
 ## Known issues / next
 
