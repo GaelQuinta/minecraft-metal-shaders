@@ -124,6 +124,7 @@ final class ShadeGiSurfaces {
 		if (path.equals("blue_ice")) return Surface.BLUE_ICE;
 		if (path.endsWith("glass") || path.endsWith("glass_pane")) return Surface.GLASS;
 		if (path.startsWith("polished_") || path.startsWith("smooth_basalt")) {
+			if (path.contains("brick")) return Surface.NONE; // polished blackstone bricks: cracked brick, like deepslate bricks
 			if (path.contains("andesite") || path.contains("diorite") || path.contains("granite")) return Surface.POLISHED_STONE;
 			if (path.contains("deepslate")) return Surface.POLISHED_DEEPSLATE;
 			if (path.contains("blackstone")) return Surface.POLISHED_BLACKSTONE;

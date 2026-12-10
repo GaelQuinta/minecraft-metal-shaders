@@ -484,7 +484,9 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		// saturation however bright its surroundings (colour = albedo x (lit (1 - k) + reflected k)). A dielectric's
 		// few percent are under the cap, and its reflection is untinted, as before.
 		float cap = GI_ROUGH_BUILTIN_CAP + (1 - GI_ROUGH_BUILTIN_CAP) * pow(1 - facing, 5.0);
-		float k = min(giRoughLuminance(F), cap);
+		// A dielectric's share fades with roughness as the raster's environment reflection does (terrain_own.metal's
+		// envRoughVis): polished basalt and tuff keep under a third of it, the glossy classes all; a metal keeps it all.
+		float k = min(giRoughLuminance(F), cap) * (metal ? 1.0 : 1.0 - smoothstep(.25, .72, builtin.w));
 		float3 tint = metal ? albedo : F / max(giRoughLuminance(F), 1e-6);
 		float3 reflected = sum.rgb * tint * k * gpu[44];
 		if (p.settings.y == 2) return float4(mix(float3(.45, .02, .01), float3(.02, .2, .7), weight), 1);
