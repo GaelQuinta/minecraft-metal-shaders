@@ -49,8 +49,8 @@ final class ShadeGiOptions {
 	}
 
 	static final ShadeOption PATH_TRACING = ShadeOption.toggle(ShadePathGi.KEY, "Iluminación trazada", "Path-traced lighting",
-		"Experimental. Traza luz indirecta en los bloques cercanos del mundo principal, del Nether y del End. Requiere HDR, iluminación mejorada y un Mac M3 o posterior.",
-		"Experimental. Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires HDR, Improved lighting and an M3 or later Mac.", false);
+		"Experimental. Traza luz indirecta en los bloques cercanos del mundo principal, del Nether y del End. Requiere iluminación mejorada y un Mac M3 o posterior; no funciona con el terreno lejano (mcopt.lod).",
+		"Experimental. Trace bounced light on nearby terrain in the Overworld, Nether and End. Requires Improved lighting and an M3 or later Mac; does not work with far terrain (mcopt.lod).", false);
 
 	// ---- preset and frame budget (ShadeGiQuality, GiBudget): the row on top of the page is ShadeGiPage's, these hold the values
 	/** The traced level: As preset follows the shader preset (ShadeOptions.PRESET, by its names); None leaves every setting to you. */
