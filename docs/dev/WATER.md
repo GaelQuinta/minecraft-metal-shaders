@@ -53,7 +53,7 @@ marching, Tessendorf 2001 dispersion, caustics as the inverse Jacobian of the re
 | `texture(20)` `waterWaves` `texture2d<half>` | (m2) The baked wave field: RGBA16F 1024^2 + mips over a 64-block tile (slope xz, height, Laplacian). Dummy unless `state.w`. |
 | `texture(21)` `waterCoarse` `texture2d<float>` | (m2) The SSR march's coarse depth: half-size R32F, nearest reversed-Z per 2x2 block, rendered after each copy. |
 | `texture(32)` `waterGi` `texture2d<half>` | (path-traced GI only, function constant 43) The traced light that reached the riverbed: RG11B10F at the world target's size. |
-| `texture(33)` `waterReflect` `texture2d<half>` | (path-traced GI only, function constant 44, preview `mcopt.shade.ptgi.test.reflections`) The traced flat-water mirror, RGBA16F, two GI trace grids stacked. Upper grid: `a < 0` the water surface's height relative to the eye, accepted when within 0.06 of the fragment's; `rgb >= 0` the mirrored terrain's radiance before exposure and Fresnel, `r = -1` sky, `r = -2` defer to SSR; `a = 0` no surface. Lower grid, for terrain hits: `r` the traced share (1, falling to 0 over the last 3 blocks before the traced volume's side) and `g` the hit's share of the way from the eye, t / (distance + t). The lookup is shifted by the ripples (the mirrored ray `rr` met t beyond the surface, whose image below the plane the flat mirror shows; at most 3% of the screen). Accepted terrain replaces the SSR hit in proportion to its traced share, accepted sky keeps the sky term, and a quad accepted on all four lanes at full share skips the SSR march. Encoding in `ptgi_water_reflections.metal`. |
+| `texture(28)` `waterReflect` `texture2d<half>` | (path-traced GI only, function constant 44, preview `mcopt.shade.ptgi.test.reflections`) The traced flat-water mirror, RGBA16F, two GI trace grids stacked. Upper grid: `a < 0` the water surface's height relative to the eye, accepted when within 0.06 of the fragment's; `rgb >= 0` the mirrored terrain's radiance before exposure and Fresnel, `r = -1` sky, `r = -2` defer to SSR; `a = 0` no surface. Lower grid, for terrain hits: `r` the traced share (1, falling to 0 over the last 3 blocks before the traced volume's side) and `g` the hit's share of the way from the eye, t / (distance + t). The lookup is shifted by the ripples (the mirrored ray `rr` met t beyond the surface, whose image below the plane the flat mirror shows; at most 3% of the screen). Accepted terrain replaces the SSR hit in proportion to its traced share, accepted sky keeps the sky term, and a quad accepted on all four lanes at full share skips the SSR march. Encoding in `ptgi_water_reflections.metal`. |
 | `buffer(19)` `ShadeResources` (m2 HDR variant) | `prevScene`: last frame's finished HDR world, the colour source of SSR hits and of the rendered sky in reflections. |
 | `buffer(23)` `ShadeWaterParams` (64 B, setFragmentBytes) | `still`, `flow` water sprite uv rects; `state` x copies valid this frame, y surface height above the eye, z wetness; `tune` x waves, y SSR distance, z reflection strength, w caustics. `state.x == 0` means never read the copies (they are dummies or last frame's). |
 
@@ -74,11 +74,14 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.caustics` | true | Caustics on the bottom. |
 | `mcopt.shade.waterFoam` | true | Shoreline foam. |
 | `mcopt.shade.waterReflect` | 1.0 | Artistic scale on Fresnel (0-2). |
+| `mcopt.shade.water.swellGlowSky` | 1 | The sun's glow through the swell's crests (`mcopt.shade.water.swellGlow`) weighted by the water's sky light, as the sun on the terrain is. 0 = as before: the glow on any water that has the swell, a cave's pools under the sea included (see "The sun on water it does not reach"). Read every frame. |
+| `mcopt.shade.water.lowSkyShadow` | 1 | Water with a little sky light (1 to 4) asks the shadow map before it draws the sun's glint, as the water in the open does (it was taken as lit: the sun's road on water 11 to 14 blocks in under a roof, looking down, with the sun behind the roof). 0 = as before. Read every frame. See "The sun on water it does not reach". |
 | `mcopt.shade.glossy` | false | Glossy stained glass / ice / slime / honey (opt-in). |
 | `mcopt.shade.ssrPrev` | true | (m2 HDR) Reflections read last frame's HDR world: SSR hit colours with clouds / translucents / LODs, and the rendered sky (sun disc, clouds, stars, DH LODs) where the reflected direction is on screen. |
 | `mcopt.shade.waterBake` | true | (m2) Waves baked once per frame into a mipmapped texture (false: the 7 analytic waves per pixel). |
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
+| `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
 
@@ -184,6 +187,73 @@ and no glossy translucent pixels.
 `water_shallows`, `water_underwater_up`, plus the standard `sunset_water`). The opt-in water scenes are in mcbench
 (`-Dmcbench.water=true`, see HARNESS.md step 8b).
 
+## Hidden water layers: the depth pre-pass (issue #109, 2026-12-09)
+
+Among waterfalls (a lush cave, several falls one behind the other) a frame took 21 ms on the GPU, 17 of them in the
+translucent layer. The module draws its water with alpha 1 (what is behind it comes from the scene copy), but in the
+blended translucent layer: far to near with the depth test passing, so every water layer on a pixel (a fall's near
+face, its far side's inner face, each fall behind it) was shaded in full, the reflection's exact march included, and
+then overwritten by the next. Only the nearest shows.
+
+`mcopt.shade.water.prepass` (true, read every frame): the translucent layer's draws are issued once more before their
+colour, as a depth pre-pass (`OwnFrag.K_WPRE`, mcown.m `OWN_K_WPRE`, kind bit 10). Its stage `shade_own_wpre_fs`
+(terrain_own.metal) writes no colour, keeps the fragments `shade_own_fs` draws as the module's water and drops the rest.
+The colour draws then find the nearest water's depth in place and shade that layer alone; whatever is behind it fails the
+depth test, other translucents included (the water overwrote them as well). Same vertex stage and draw frame as the colour
+draws, so the depths are equal bit for bit and the depth test stays GreaterEqual.
+
+- `shade_own_wpre_fs` has to follow `shade_own_fs`: a fragment it keeps that `shade_own_fs` blends or drops would hide what
+  is behind it. Today: `waterFull`, and not the unlit Nether / End path nor the flat-light switch.
+- Not issued with `mcopt.shade.water.far` (that stage blends) nor with `mcopt.shade.water.reflHist` (its history write is a
+  side effect: the GPU runs the colour stage whatever the depth test says, so nothing would be spared).
+- `tools/shade/own/check.sh` links the stage into its pipelines for every translucent variant. In game a pipeline that
+  can't be made is said once on stderr and the layer drawn without the pre-pass.
+
+M1 Max, 1353x720 (50 % of 1440p), preset Balanced, GPU ms per frame, 10 s phases alternated in one run (`-Dmcbench.ab`)
+at the issue's seed and position, noon:
+
+| | pre-pass off (as before) | on |
+|---|---|---|
+| defaults (three alternations) | 21.48 / 21.04 / 21.32 (47 fps) | 6.94 / 6.98 / 7.00 (144 fps) |
+| Swell off | 20.86 | 6.84 |
+| Scene Reflection off (`mcopt.shade.user.ssr=false`) | 8.60 | 5.27 |
+| Scene Reflection off, Swell off | 8.26 | 5.15 |
+| Reflection 0 % (`mcopt.shade.waterReflect=0`) | 7.44 | 4.96 |
+| Reflection 0 %, Swell off | 7.36 | 4.86 |
+| one layer only: a lake at eye level (three alternations) | 7.93 / 7.89 / 7.91 | 7.92 / 7.90 / 7.90 |
+| the lake from a hill / from under its surface (medians of three) | 9.42 / 7.34 | 9.41 / 7.36 |
+
+Where the time was (a diagnostic build that can skip or repeat the layer's colour draws, same pose): no translucent layer
+4.32 ms; the pre-pass alone +0.03; the nearest water layer +2.7, of it the march 1.8; every layer +17.1, i.e. 14.4 ms on
+water that never shows, 11 of them the march. The colour draws issued twice cost +2.7 with the pre-pass and +5.9 without,
+though the same fragments pass the depth test the second time (the nearest layer's): a layer costs more after a stack of
+blended layers than alone on this GPU, so a redraw underestimates what the pre-pass saves (the first estimate was 9 ms).
+Not looked into further.
+
+The picture is the same:
+- a diagnostic build colouring the water by its march: the same water pixels drawn (25.67 % of the screen) and marching
+  (8.86 %) with the pre-pass off and on, the two masks as far apart as two shots of one variant, the shares of pixels by
+  intervals opened and by hit / miss equal to 0.1 point;
+- the water clock frozen (`mcopt.shade.waterTime`), the clouds frozen, both variants held at 40 fps, three shots each
+  in the order off on on off off on, at the issue's pose, a second one in the cave and the hill: 4, 0 and 0 pixels of
+  3.9 million differ between the variants where each variant's own shots agree (within 2 levels, more than 8 apart).
+  The nine other ways of splitting the six shots in two groups give 0 to 54; summed over the three poses the true split
+  has 4, the others 1 to 64. The mean difference between the variants (0.9 level) is that between two shots of one;
+- the same six shots, the leaves held still as well (`mcopt.shade.foliage.leaves=0`, `.plants=0`), of stained glass in
+  front of and behind water and two built falls, an ice floe and glass standing in the lake, from three sides: 1, 8 and
+  0 pixels (the other splits 0 to 8; summed 9, the others 1 to 15), every one a gap between a tree's leaves, none on the
+  water, the glass, the ice or the falls;
+- what such a comparison must hold still. Without the frame cap the lava's fine grain differs in the blue channel
+  between 46 and 144 fps (its animation under the temporal filter). Shots taken off, on, off, on fall in step with the
+  leaves' sway; and even out of step, with the leaves moving the lake's three views gave 54, 67 and 35 pixels to the true
+  split (the others up to 59), all of them on foliage and its reflection.
+
+Left as it is: on a fall's side faces the march runs near its worst case (seen from above the mirrored ray is clamped to
+the horizon, the falls' ripples scatter the quad's four rays; 17 % of the marching pixels spend the 32 intervals, 80 % of
+those find nothing). With only the nearest layer marching that is 0.9 ms here (diagnostic variants on top of the
+pre-pass: no march on side faces 6.97 -> 6.03, none for the rays the clamp bent 6.2, the side faces' budget back to 8,
+which d3aa5e0 raised against the pale strip beside near things, 6.6), and each of those changes the look.
+
 ## Known issues / next
 
 - (fixed on m2) Clouds in sky reflections and water reflecting water/glass: via `prevScene` (`ssrPrev`). The hit search
@@ -217,3 +287,135 @@ and no glossy translucent pixels.
   within ~28 blocks, mix 0.3 of lit x 0.5: no white contour along every shore, no lilac band on submerged walls.
 - Snell's window: a tight sun glare (exp((ct - 1) 400) x 0.35).
 - Wave bake 512^2 for performance/balanced (`mcopt.shade.waterBakeSize`), skipped after a frame without translucent terrain.
+
+## The sun on water it does not reach: cave pools at sunset, the glint under a roof (2026-12-09)
+
+Two defects with one root: the water's shadow value is not the sun's reach where the sky light is low. Where the sky light
+is <= 0.3 (4.5 of 15) `terrain_own.metal` skips the shadow map and passes 1. That is exact for the terrain, whose sun term
+is times `shadeLit2`'s sky-light gate (`smoothstep(0.3, 0.8, sky)` with shadows on: 0 there; `sky^4` without). Two of the
+water's terms read the value without that gate.
+
+### The glow in cave pools under the sea
+
+Reported with issue #109's cave (a lush cave whose pools lie 80 blocks under an open cold ocean, sky light 0): toward the
+setting sun's azimuth the pools lit up, white-blue while the sun was still up, then cream, orange and red as it set, in
+patches that crossed the pools in a few seconds. It read as the sunset, and in its white stage as a cloudy sky, mirrored
+under ground. Two things meet there, and only under open water:
+
+- The swell goes where the open-water map says, and that map is the surface's (`WaterOpenScan`: one column per cell from
+  the heightmap). Still water below an open sea gets the sea's swell, a cave's pools included.
+- The light through the swell's crests (`mcopt.shade.water.swellGlow`, 0.5) was weighted by the shadow value alone, which
+  is 1 in every cave.
+
+`mcopt.shade.water.swellGlowSky` (1, read every frame; `ShadeFrame.ambientSky.w`) multiplies the glow by the terrain's
+gate; 0 is the glow as before.
+
+Which of the water's features lit the pools was found by switching them off one at a time inside one run, at that pose at
+12000 ticks (mean sRGB level of the 67,228 pool pixels the glow lit, of 3.9 M): as it was 73, 99, 136; `water.swell=0`
+8, 10, 13; `water.swellGlow=0` 8, 9, 12; with screen reflections off, the reflections at 0 %, `water.reflPano=0`,
+`water.reflTemporal=0`, the glint, the caustics or the foam at 0, or `water.caveSky=0`, 72-79, 98-106, 135-144.
+
+Numbers, M1 Max, Balanced, 1353x720 (50 %), waves, clouds and leaves frozen, the key switched between shots of one run.
+Mean sRGB level of the pool pixels the glow lit (67,212 of 3.9 M at 12000 ticks):
+
+| Ticks | Before (`swellGlowSky=0`) | With the gate |
+|---|---|---|
+| 12000 | 72, 98, 135 | 8, 9, 12 |
+| 12500 | 72, 68, 53 | 8, 10, 13 |
+| 12600 | 62, 46, 25 | 8, 10, 13 |
+| 12650 | 48, 29, 15 | 8, 10, 13 |
+| 12700 | 34, 17, 13 | 8, 10, 13 |
+| 12750 | 17, 11, 13 | 8, 10, 13 |
+
+The same pixels with the swell off altogether: 8, 10, 13.
+
+That the open sea keeps its glow: six shots in the order a1 b1 b2 a2 a3 b3, pixels where each variant's three shots agree
+within 2 levels and every pair across differs by more than 8, against the nine other ways of splitting the six shots.
+
+| View | Key | True grouping | The nine placebos |
+|---|---|---|---|
+| The cave, 12000 ticks | `swellGlowSky` 1 / 0 | 85,452 | 0 - 117 |
+| The sea above it, toward the sun, 12000 | `swellGlowSky` 1 / 0 | 0 | 0 - 25 |
+| | `swellGlow` 0.5 / 0 | 863 | 0 - 21 |
+| The same, 12500 | `swellGlowSky` 1 / 0 | 0 | 0 - 9 |
+| | `swellGlow` 0.5 / 0 | 6,313 | 0 - 3 |
+| The cave at sunrise (0 ticks), from the pools' west | `swellGlowSky` 1 / 0 | 100,521 | 0 - 43 |
+| The same, another pose | `swellGlowSky` 1 / 0 | 25,628 | 0 - 6 |
+
+The `swellGlow` rows show that the glow is in those pictures of the sea, so the 0 above them is not for want of it. At
+sunrise the pools light the same way, seen from their west (the last two rows, taken with both of this section's keys in
+the build): the lit pixels' mean at 0 ticks 12, 19, 34 -> 6, 7, 9 (86,420 px) and 34, 51, 78 -> 7, 9, 12 (26,434 px), at
+23700 ticks 38, 47, 57 -> 8, 10, 12 (23,465 px).
+
+That the open-water map is the cause showed by itself. A 41 x 41 roof of stone laid 3 blocks above the sea over the cave
+(for the glint's test below) reads as land in the map, and while it stood the pools under and next to it had no glow to
+gate: at one pose at 0 ticks the key's six shots differed in 63 pixels (placebos 0 - 1); with the roof gone, at that pose
+and tick, `swellGlow` 0.5 against 0 with the key at 0 differ in 147,058 (more than 8 levels, in both of two pairs). For the
+same reason the key changes nothing on the water under such a roof, seen from its edge toward the setting sun: 0 pixels at
+12000 ticks (placebos 0 - 98), 13 at 12500 (0 - 78).
+
+Cost: none measured. GPU ms per frame, 10 s phases, the key 0 and 1 alternated three times, near sunset: the sea
+11.55 / 11.57 / 11.58 -> 11.57 / 11.59 / 11.61 (+0.02 ms, in a run whose six phases rise by 0.06 ms in order as the sun
+sets), the cave 5.40 / 5.39 / 5.40 -> 5.39 / 5.39 / 5.38.
+
+### The glint under a roof
+
+Not from a report: found by reading the water's other uses of the shadow value, then built in game. The glint is weighted
+by the shadow value and by the sky's curve (`shadeSkyCurve`, sky / (4 - 3 sky)): 0 at sky light 0, but 1.8 % at 1 and 8 %
+at 4, where the shadow value was the constant 1. The sun's disc mirrored is bright enough for that share to read as white,
+so the sun's road was drawn on water the sun does not reach, wherever what hides the sun is not on screen for the
+screen-space march to hit (looking down; or with the screen reflections off).
+
+The test: the roof above, 10000 ticks (the sun 42 degrees up: a ray from the water meets the roof 3.4 blocks on, so the
+water more than 4 blocks in is in its shadow), the camera under it 2 blocks above the water, looking 42 degrees down
+toward the sun, the roof out of the picture. Pixels more than 30 levels brighter than with the glint off
+(`mcopt.shade.user.glint=0`) and their mean sRGB level, on `main`'s shadow value:
+
+| Blocks in from the roof's edge (sky light at the picture's centre) | Pixels | With the glint | Glint off |
+|---|---|---|---|
+| The open sea, 14 blocks outside (15) | 90,041 | 157, 162, 185 | 74, 102, 160 |
+| 6 (9: the shadow map is asked) | 8 | | |
+| 10 (5: the road is cut where the sky light passes 4.5) | 99,773 | 132, 127, 130 | 33, 39, 62 |
+| 11 (4) | 84,469 | 116, 111, 114 | 22, 26, 49 |
+| 12 (3) | 32,930 | 103, 98, 100 | 17, 20, 40 |
+| 13 (2) | 21,038 | 82, 78, 81 | 13, 16, 32 |
+| 15 (0) | 2,349, of brighter water than the near one (not located) | 110, 112, 126 | 69, 82, 109 |
+
+The road lies 1 to 5 blocks to the sun's side of the picture's centre, so on less sky light than the centre's: projected on
+the water's plane, its pixels have a sky light of 1.5 to 3.5 in the "11 (4)" picture and of 1.5 down to under 0.5 in the
+"13 (2)" one.
+
+`mcopt.shade.water.lowSkyShadow` (1, read every frame; `ShadeFrame.ambientGround.w`): the water's threshold becomes 0
+(`shadowSkyMin` in `terrain_own.metal`), so water with any sky light asks the shadow map, and the clouds' shadow with it;
+the terrain's stays 0.3. With no sky light nothing changes: the glint is 0 there, and a cave's water pays no lookup.
+
+With the key, same set-up, six shots a1 b1 b2 a2 a3 b3 as above, the key 1 / 0:
+
+| View | True grouping | The nine placebos |
+|---|---|---|
+| Under the roof, 12 blocks in (sky light 3), 10000 ticks | 82,052 | 0 - 0 |
+| 6 blocks in (9) | 508 | 0 - 0 |
+| The open sea next to the roof, 10000 | 0 | 0 - 41 |
+| The low sun shining in under the roof (12300 ticks, 8 degrees up, in the picture), the camera where the sky light is 1 | 1 | 0 - 790 |
+| The open sea toward the setting sun, 12300, no roof | 10 | 0 - 15 |
+| Issue #109's cave, 12000, no roof | 0 | 0 - 11 |
+
+The road's pixels (more than 30 levels brighter with the key at 0) fall to the levels of the glint switched off: at sky
+light 4 84,006 px from 115, 110, 113 to 22, 26, 49, at 3 32,522 px from 103, 98, 100 to 17, 20, 39, at 2 20,678 px from
+82, 78, 81 to 13, 16, 32; no pixel is brighter with the key. The 508 pixels of "6 blocks in" are a patch at the picture's
+far left, where the sky light falls to 4.5: 13 levels darker with the key. Where the sun does reach, the road stays: in the
+low sun's picture 5,990 px are more than 30 levels above the glint-off shot with the key and 5,984 without, on the open
+sea 19,497 and 19,340.
+
+Cost: GPU ms per frame, 10 s phases, the key 0 and 1 alternated three times, M1 Max, Balanced, 1353x720: under the roof 12
+blocks in, looking down (the picture all water, sky light 0 to 8) 9.57 / 9.58 / 9.58 -> 9.64 / 9.64 / 9.64 (+0.06 ms);
+the cave 5.39 / 5.38 / 5.38 -> 5.39 / 5.38 / 5.38.
+
+### Left as it is
+
+- The pools still get the sea's swell. With the glow gated it moves their mirrored images and Fresnel a little (735 of
+  3.9 M pixels against the swell off, at most 50 levels, at the report's pose).
+- The wet ground's sun highlight (`weather_surface.metal`) reads the terrain's shadow value times the same sky curve.
+  Whether wet ground with sky light 1 to 4 shows the sun was not looked at.
+- Far water (`dh_terrain.fs.metal`) has its own glint, and with the shadows off the shadow value says nothing anywhere.
+  Neither was looked at.

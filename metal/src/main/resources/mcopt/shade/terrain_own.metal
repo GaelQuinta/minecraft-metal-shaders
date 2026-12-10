@@ -221,8 +221,10 @@ static inline float soPbrGgx(float3 n, float3 v, float3 l, float alpha) {
 
 
 #if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
+#define SO_GEM_LIFT 12.0 // stops of light the luckiest grain gains with the sparkle sensitivity at 100 %
+// luck: 0..1, fixed for a grain. It is the grain's share of the sparkle sensitivity (soOreEffects).
 static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float3 n,
-	constant ShadeFrame &sf, float phaseOffset) {
+	constant ShadeFrame &sf, float phaseOffset, thread float &luck) {
 	uint2 grain = uint2(grainCoord);
 	// Stagger the pulses using a stable per-grain offset.
 	int3 blockPos = int3(sf.cameraBlock.xyz) + int3(floor(p + sf.cameraFract.xyz - n * 0.01));
@@ -237,6 +239,7 @@ static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float
 	float phase = abs(fract(grainPhase + phaseOffset + viewOffset) - 0.5);
 	float pulse = 1.0 - smoothstep(0.025, 0.14, phase);
 	if (pulse <= 0.0) return 0.0;
+	luck = float((hash >> 16u) & 255u) * (1.0 / 255.0);
 	// Three edge planes form an equilateral facet. The grain hash chooses a fixed quarter turn.
 	float2 facet = fract(grainCoord) - 0.5;
 	facet = (hash & 4u) != 0u ? facet.yx : facet;
@@ -246,19 +249,23 @@ static float soGemPulse(float2 grainCoord, float grainFootprint, float3 p, float
 	return pulse * mix(spot, 1.0, smoothstep(0.24, 0.75, grainFootprint));
 }
 
-static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 cell, uint cellSize, uint4 entry,
+// Inlined on purpose: as a noinline call, entering and leaving it cost an ore pixel more than everything it does, and the
+// terrain fragment was slower with both ore effects off as well (docs/dev/SPARKLES.md).
+// Returns the sparkle, the vein glow and the lift of the light a sparkling facet returns (1 with the sensitivity at 0).
+static inline __attribute__((always_inline)) float3 soOreEffects(float2 atlasPixel, uint2 cell, uint cellSize, uint4 entry,
 	float2 du, float2 dv, float2 atlasSize, float3 p, float distanceSq, bool lit, float3 n,
 	constant ShadeFrame &sf, constant ShadeLook &sl, texture2d<float> masks) {
 	float footprint = max(length(du * atlasSize), length(dv * atlasSize));
-	if (footprint >= 16.0) return float2(0.0);
+	if (footprint >= 16.0) return float3(0.0, 0.0, 1.0);
 
 	float2 maskPixel = atlasPixel - float2(cell * cellSize) + float2(entry.yz);
 	float2 origin = float2(0.0, float(uint(atlasSize.y) / cellSize + (entry.x - 1u) * 16u));
-	float2 maskUV = (origin + clamp(maskPixel, 0.5, float(entry.w) - 0.5)) / float2(masks.get_width(), masks.get_height());
+	float2 maskTexel = clamp(maskPixel, 0.5, float(entry.w) - 0.5);
+	float2 maskSize = float2(masks.get_width(), masks.get_height());
 	constexpr sampler maskSampler(filter::linear, address::clamp_to_edge);
-	float2 mg = masks.sample(maskSampler, maskUV, level(0.0)).rg;
+	float2 mg = masks.sample(maskSampler, (origin + maskTexel) / maskSize, level(0.0)).rg;
 
-	float sparkle = 0.0;
+	float sparkle = 0.0, lift = 1.0;
 	if (sl.gradeOutInv[0].w > 0.0 && lit && mg.r >= 0.12) {
 		float range = sl.gradeOutInv[2].w;
 		float rangeSq = range * range;
@@ -267,10 +274,23 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 			float grainFootprint = footprint * grainScale;
 			float footprintFade = 1.0 - smoothstep(0.8, 2.0, grainFootprint);
 			if (footprintFade > 0.0) {
-				float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w);
+				float luck = 0.0;
+				float pulse = soGemPulse(maskPixel * grainScale, grainFootprint, p, n, sf, sl.gradeInInv[0].w, luck);
 				if (pulse > 0.0) {
-					float weight = mg.r * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
+					// The bilinear tap above only says that a gem is near: it carries a gem texel's weight half a texel
+					// into the rock beside it, half a grain with 16x textures, and the rock's own grains showed slivers of
+					// their facets. The weight is read as the block's texture is (soSampleNearestG's rule): the nearest
+					// texel, its edge one screen pixel wide, and the bilinear tap again once a texel is under a pixel.
+					float2 at = maskTexel - 0.5;
+					float2 lower = floor(at);
+					float2 texelsPerPixel = clamp(sqrt(du * du + dv * dv) * atlasSize, 1e-4, 1.0);
+					float2 across = saturate((at - lower - 0.5) / texelsPerPixel + 0.5);
+					float gem = masks.sample(maskSampler, (origin + lower + 0.5 + across) / maskSize, level(0.0)).r;
+					float weight = gem * sl.gradeOutInv[0].w * footprintFade * (1.0 - smoothstep(0.5 * rangeSq, rangeSq, distanceSq));
 					sparkle = 3.0 * pulse * weight;
+					// (sensitivity) A facet that faces a light squarely returns it from far away, most need it close:
+					// each grain lifts its light by up to SO_GEM_LIFT stops, its luck's share of them.
+					lift = exp2(SO_GEM_LIFT * sl.gradeInInv[1].w * luck);
 				}
 			}
 		}
@@ -281,7 +301,7 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 		float glowFade = (1.0 - smoothstep(6.0, 15.0, footprint)) * (1.0 - smoothstep(48.0 * 48.0, 64.0 * 64.0, distanceSq));
 		oreGlow = mg.g * sl.gradeOutInv[1].w * glowFade;
 	}
-	return float2(sparkle, oreGlow);
+	return float3(sparkle, oreGlow, lift);
 }
 #endif
 
@@ -294,7 +314,7 @@ static __attribute__((noinline)) float2 soOreEffects(float2 atlasPixel, uint2 ce
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
-	float4 texel, half3 albedo, half3 tint, float2 oreFx, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float4 texel, half3 albedo, half3 tint, float3 oreFx, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half4 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -374,10 +394,13 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		float3 translucentReplaced = 0;
 		bool translucentTraced = translucentGiEnabled && traced.w > 0.0;
 #endif
+#ifdef SO_GI_RECEIVER
+		half giCaveFace = 1.0h; // shadeLit2's darkening of cave and overhang faces, which the traced light takes too
+#endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SO_GI_RECEIVER
-			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5
+			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5, &giCaveFace
 #endif
 #ifdef SHADE_OWN_TRANSLUCENT
 			, translucentTraced ? &translucentReplaced : nullptr, sl.giControl.w > 0.5
@@ -385,10 +408,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			);
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr) {
-			gi->albedo = float3(wetAlbedo);
+			gi->albedo = float3(wetAlbedo) * float(giCaveFace);
 			// Undo baked face shading for the source block's own glow. Transmission is applied below.
 			gi->emissionRatio = float(shadeLumaH(shadeToLinear(half3(texel.rgb))))
-				/ max(float(shadeLumaH(wetAlbedo)), 1e-4) * sl.user0.w;
+				/ max(float(shadeLumaH(wetAlbedo)) * float(giCaveFace), 1e-4) * sl.user0.w;
 		}
 #endif
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl
@@ -543,9 +566,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 						gi->replaced = env * gi->albedo;
 					} else if (!thin && !gi->far && (uint(sl.giControl.y) & 16u) != 0 && metal && sl.user3.z >= 1.0) {
 						// mcopt.shade.ptgi.test.roughReflections: the same replacement for a rough metal, whose
-						// guide also carries the roughness (ptgi_rough_reflections.metal).
+						// guide also carries the roughness (ptgi_rough_reflections.metal): the perceptual one, which the
+						// guide quantises evenly and the pass squares back into the highlight's alpha (rough here).
 						gi->mirror = true;
-						gi->rough = half(rough);
+						gi->rough = half(perRough);
 						gi->mirrorNormal = dot(float3(n), N) > .99999 ? half(0) : giPackEntityNormal(N);
 						gi->albedo = F_env * (materialAo * sl.user3.z);
 						gi->replaced = env * gi->albedo;
@@ -572,8 +596,21 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			if (!dims && skyLight > 0.0h && shadow > 0.0h)
 				incident += 0.35 * float3(shadeLit2Direct(n, skyLight, shadow, false, false, sf, sl));
 #ifdef SHADE_DYNLIGHT
-			incident += dynamicLight;
+			float3 carried = dynamicLight;
+			if (sl.gradeInInv[1].w > 0.0 && dl.info.x > 0u && dl.lights[0].shape.y > 0.5) {
+				// (sensitivity) The light in the player's hand, as a facet returns it. Its diffuse light follows the game's
+				// light levels and is gone 12 blocks out. A glint is the flame's own image: it thins out with the square of
+				// the distance, from what the light gives at its core, and the sparkle range is what ends it.
+				constant ShadeDynLight &hand = dl.lights[0];
+				float3 toHand = hand.pos.xyz - p;
+				float core = hand.shape.x;
+				float glint = shadeDlCurve(saturate((hand.pos.w - core) * (1.0 / 15.0))) * core * core / max(dot(toHand, toHand), core * core);
+				carried = max(carried, shadeCaveDynamicColor(skyLight, sf, sl) * hand.color.rgb
+					* (glint * dl.params.y * saturate(8.0 * sl.gradeInInv[1].w)));
+			}
+			incident += carried;
 #endif
+			incident *= oreFx.z;
 			float visibility = smoothstep(0.008, 0.035, max3(incident.r, incident.g, incident.b));
 			float3 hue = sqrt(float3(albedo) / max(0.02, float(max3(albedo.r, albedo.g, albedo.b))));
 			radiance += min(incident, float3(0.55)) * mix(float3(1.0), hue, 0.25) * (oreFx.x * visibility);
@@ -807,7 +844,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 #else
 	const bool pbr = false;
 #endif
-	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), float2(0.0),
+	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), float3(0.0, 0.0, 1.0),
 		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -821,6 +858,33 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 #else
 		, sceneCopy, depthCopy, wp, waterCoarse);
 #endif
+}
+#endif
+
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER)
+// (issue #109, mcopt.shade.water.prepass) The water's depth before the translucent layer's colour. shade_own_fs draws its water
+// with alpha 1 (it composites what is behind it from the scene copy), so of the water layers on a pixel (a waterfall's near
+// face, its far side's inner face, every fall behind it) only the nearest shows; but the layer is drawn far to near, and each
+// of them was shaded in full, the reflection's march included, and then overwritten. This stage writes no colour (mcown.m
+// OWN_K_WPRE): it keeps the fragments shade_own_fs draws as that water and drops the rest, so the water's depth is in place
+// before the colour draws, where the hidden layers (and anything else behind the nearest water) then fail the depth test
+// unshaded. The same fragments win as before. Keep its conditions in step with shade_own_fs: a fragment kept here that
+// shade_own_fs blends or drops would hide what is behind it.
+fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame &sf [[buffer(16)]], constant ShadeWaterParams &wp [[buffer(23)]]) {
+	float2 uv = in.texCoord0;
+	// (as shade_own_fs finds it: the sprite from the texture coordinates, the quad's four pixels together)
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, shadeWaterSpriteTol(dfdx(uv), dfdy(uv)), wp))));
+	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
+	// (not where shade_own_fs leaves with vanilla's blended colour: outside the overworld without the dimension's lighting, and
+	// with the flat-light switch)
+#ifdef SHADE_LEAN_OW
+	const bool dims = false;
+#elif defined(SHADE_LEAN_NETHER)
+	const bool dims = true;
+#else
+	bool dims = sf.flags.x != SHADE_DIM_OVERWORLD;
+#endif
+	if (!waterFull || (dims && !shadeDimsLit(sf)) || shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) discard_fragment();
 }
 #endif
 
@@ -843,7 +907,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #ifdef SHADE_WATER
 #ifdef MCOPT_GI
-	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], texture2d<half> waterGi [[texture(32), function_constant(waterGiEnabled)]], texture2d<half> waterReflect [[texture(33), function_constant(waterReflectEnabled)]], constant ShadeWaterParams &wp [[buffer(23)]]
+	, texture2d<half> sceneCopy [[texture(18)]], depth2d<float> depthCopy [[texture(19)]], texture2d<half> waterGi [[texture(32), function_constant(waterGiEnabled)]], texture2d<half> waterReflect [[texture(28), function_constant(waterReflectEnabled)]], constant ShadeWaterParams &wp [[buffer(23)]]
 	, texture2d<half> glassReflect [[texture(34), function_constant(glassReflectEnabled)]], texture2d<uint> glassInfo [[texture(35), function_constant(glassReflectEnabled)]]
 	, texture2d<half> waterRefract [[texture(36), function_constant(waterRefractEnabled)]]
 #else
@@ -1050,11 +1114,18 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	bool water = false;
 #endif
+	// (2026-12-09, the sun's road on water under a roof) the sky light at or below which the shadow map is not asked and the sun is taken
+	// to reach. 0.3 for the terrain, whose sun is weighted by a gate that is 0 there (shadeLit2). The water's glint is weighted by the
+	// sky's curve instead (water.metal: 8 % at sky light 4, 2 % at 1), and the sun's disc mirrored is bright enough for 2 % of it to
+	// read as white: 11 to 14 blocks in under a roof, looking down, the road was drawn on the water with the sun behind the roof.
+	// The water asks the map wherever it has any sky light; with none nothing changes (the glint is 0 there, and so is the lookup's
+	// cost in a cave). sf.ambientGround.w: mcopt.shade.water.lowSkyShadow (1; 0 = before)
+	half shadowSkyMin = waterFull && sf.ambientGround.w > 0.5 ? half(0.0) : half(0.3);
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 	half shadow = half(1.0);
 	if (waterFull) {
 #ifndef SHADE_PRICE_NOWSHADOW
-		shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+		shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #ifdef SHADE_WOFF_WSHADOW
 			: shadeShadow(shadowMap, shadowCompare, sf, p, n, false);
 #elif defined(SHADE_WFAR_SHADOW)
@@ -1067,7 +1138,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #endif
 #ifdef MCOPT_HDR
-		if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+		if (!dims && skyLight > shadowSkyMin && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
 	}
 #else
@@ -1076,7 +1147,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_PRICE_NOWSHADOW
 	half shadow = (skyLight <= 0.3h && !endLit) || netherLit || waterFull ? half(1.0)
 #else
-	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
+	half shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #endif
 		// M3.4 (mcopt.shade.waterShadowSoft, ShadeLook.waterShadow.x, read every frame): up-facing water gets a soft-edged shadow
 #ifdef SHADE_WOFF_WSHADOW
@@ -1094,7 +1165,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef MCOPT_HDR
 	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
-	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+	if (!dims && skyLight > shadowSkyMin && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
 #ifdef MCOPT_GI
 	// (the refraction preview) under still water, the author's shadow where the refracted sun puts it (SO_REFRACT_SUN above)
@@ -1360,7 +1431,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	}
 #else
 	{
-	float2 oreFx = float2(0.0);
+	float3 oreFx = float3(0.0, 0.0, 1.0);
 #if defined(MCOPT_HDR) && !defined(SHADE_OWN_TRANSLUCENT)
 	float oreDistSq = dot(p, p);
 	if (!SO_CUTOUT && !thin && debug == 0 && (sl.gradeOutInv[0].w > 0.0 || sl.gradeOutInv[1].w > 0.0)) {
@@ -1420,10 +1491,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 		);
 #if defined(MCOPT_HDR) && defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
-	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < 34.0 * 34.0) {
-		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone.
-		float3 orePos = p + float3(n) * 0.45 + sf.cameraFract.xyz;
-		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, int3(sf.cameraBlock.xyz), orePos, skyLight);
+	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < SHADE_CL_ORE_FAR_SQ) {
+		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone. (The distance
+		// test only spares the far terrain the call: the light's own fade, a cylinder around the eye, is what ends it.)
+		radiance += float3(albedo) * shadeOreLightAt(cl, oreVolume, int3(sf.cameraBlock.xyz), sf.cameraFract.xyz, p + float3(n) * 0.45, skyLight);
 	}
 #endif
 	}

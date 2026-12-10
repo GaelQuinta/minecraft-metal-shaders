@@ -6,7 +6,8 @@
 // SHADE_OWN_HDR, function constant 40, when "shade" is given and the colour target is HDR), against RGBA16Float, RG11B10Float
 // and BGRA8Unorm colour + Depth32Float. Each FRAG.metal (ShadeMsl.ownFragmentSource; a name with "_t_" = the translucent
 // layer's) is compiled as its own library and its shade_own_fs linked with own_vs as mcown.m does (opaque: solid and cutout
-// kinds; translucent: the translucent ones) against the HDR targets. Prints OK or the errors.
+// kinds; translucent: the translucent ones, and with the water module the same kinds' depth pre-pass, kind bit 10: its
+// shade_own_wpre_fs, no colour written) against the HDR targets. Prints OK or the errors.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -70,6 +71,8 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 
 static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool waterGi) {
 	int frag = kind & 15;
+	bool wpre = (kind >> 10) & 1;  // (mcown.m OWN_K_WPRE: the water's depth pre-pass)
+	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : @"shade_own_fs";
 	gShade = shade;
 	int hdr = shade && (color == MTLPixelFormatRGBA16Float || color == MTLPixelFormatRG11B10Float);
 	NSString *fname = frag == 6 ? @"own_fs_alpha" : frag == 2 ? @"own_fs_flat" : @"own_fs";
@@ -78,7 +81,7 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool wa
 	MTLFunctionConstantValues *fragmentConstants = stageConstants(kind, 0, hdr);
 	if (capture) [fragmentConstants setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
 	if (waterGi) [fragmentConstants setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
-	pd.fragmentFunction = fragLib ? fncIn(fragLib, @"shade_own_fs", fragmentConstants) : fnc(fname, fragmentConstants);
+	pd.fragmentFunction = fragLib ? fncIn(fragLib, shadeName, fragmentConstants) : fnc(fname, fragmentConstants);
 	if (!pd.vertexFunction || !pd.fragmentFunction) return;
 	pd.colorAttachments[0].pixelFormat = color;
 	if (capture) {
@@ -86,7 +89,8 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool wa
 		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
 		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
 	}
-	pd.colorAttachments[0].writeMask = frag == 6 ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	pd.colorAttachments[0].writeMask = frag == 6 || wpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	if (wpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
 	if (frag == 3) {
 		pd.colorAttachments[0].blendingEnabled = YES;
 		pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -109,7 +113,7 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool wa
 			fails++;
 		}
 	}
-	printf("OK   pso kind 0x%08x format %3d hdr %d capture %d %s fragment%s\n", kind, (int) color, hdr, capture, fragLib ? "shade_own_fs" : "own", b.UTF8String);
+	printf("OK   pso kind 0x%08x format %3d hdr %d capture %d %s fragment%s\n", kind, (int) color, hdr, capture, fragLib ? shadeName.UTF8String : "own", b.UTF8String);
 }
 
 int main(int argc, const char **argv) {
@@ -206,16 +210,22 @@ int main(int argc, const char **argv) {
 			if (!fragLib) { printf("FAIL compile %s\n%s\n", argv[a], e.localizedDescription.UTF8String); fails++; continue; }
 			double fms = -[t1 timeIntervalSinceNow] * 1000;
 			bool translucent = strstr(argv[a], "_t_") != NULL;
+			bool wpre = translucent && [fragLib.functionNames containsObject:@"shade_own_wpre_fs"];  // (as mcown.m mco_draw asks)
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
 				for (int f = 0; f < 2; f++) {
 					pso(ks[k], formats[f], 1, false, false);
+					if (wpre) pso(ks[k] | 1 << 10, formats[f], 1, false, false);
 					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
 					pso(ks[k], formats[f], 1, true, false);
 					if (translucent) pso(ks[k], formats[f], 1, true, true);
+					if (wpre) {
+						pso(ks[k] | 1 << 10, formats[f], 1, true, false);
+						pso(ks[k] | 1 << 10, formats[f], 1, true, true);
+					}
 				}
-			printf("%s  %s (%.0f ms compile)\n", fails == failsBefore ? "OK  " : "FAIL", argv[a], fms);
+			printf("%s  %s (%.0f ms compile%s)\n", fails == failsBefore ? "OK  " : "FAIL", argv[a], fms, wpre ? ", with the water pre-pass" : "");
 			fragLib = nil;
 		}
 		return fails ? 1 : 0;

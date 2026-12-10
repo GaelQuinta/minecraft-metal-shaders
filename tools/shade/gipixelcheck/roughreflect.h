@@ -4,9 +4,11 @@
 // plane y = 7) seen by a camera pitched 16 degrees down, every floor pixel a rough-metal guide (white Fresnel colour, a
 // dim raster environment), and a lamp box standing on it ahead, emitting 1 with albedo .5, so a hit on it returns exactly
 // its emission. Depth, raster depth and guides are drawn on the CPU per pixel. Checks:
-//  (a) bias: at three roughness codes (alpha .068, .257, .664) the raw per-frame samples (visible-normal ray and light
-//      sample, joined by MIS) over a sparse set of trace texels, averaged over 256 frames, against a CPU GGX reference that
-//      integrates D G2 / (4 n.v) over the lamp's visible faces; the means must agree within three standard errors;
+//  (a) bias: at three labPBR smoothnesses (raster GGX alpha .104, .252, .664) the guide is packed from the value the
+//      terrain shader hands over (rrTerrainCode), and the raw per-frame samples (visible-normal ray and light sample,
+//      joined by MIS) over a sparse set of trace texels, averaged over 256 frames, are compared with a CPU GGX reference
+//      at the raster highlight's own alpha that integrates D G2 / (4 n.v) over the lamp's visible faces; the means must
+//      agree within three standard errors;
 //  (b) roughness code 0 reproduces the mirror pass: the mirror fixture's wall (reflections.h) composed with the mirror
 //      guide and with a code-0 rough guide agree to 2e-3 on 99.5% of pixels away from the donor's colour seam;
 //  (c) off: with the switch off a frame full of rough guides keeps its raster colour, and nothing stays allocated;
@@ -142,6 +144,17 @@ static double rrAlpha(int code) {
 	float rough = .075f + (float)code * (.925f / 15.0f);
 	return code == 0 ? 0 : (double)rough * rough;
 }
+// The raster highlight's GGX alpha for a labPBR smoothness (terrain_own.metal: perRough = 1 - smoothness, soPbrGgx with
+// rough = perRough^2), and the roughness code of the guide the terrain shader writes for it: its GI block hands
+// giPackRoughGuide the perceptual roughness, which ptgi_guides.metal quantises.
+static double rrRasterAlpha(float smoothness) {
+	float perRough = fminf(fmaxf(1 - smoothness, .045f), 1);
+	return fmax((double)perRough * perRough, .0025);
+}
+static int rrTerrainCode(float smoothness) {
+	float handed = fminf(fmaxf(1 - smoothness, .045f), 1);
+	return (int)fminf(fmaxf(roundf((handed - .075f) * (15.0f / .925f)), 0), 15);
+}
 // The CPU reference of one texel: the integral over the box's faces that face the point of D G2 / (4 n.v) cos / r^2,
 // times the box's emission. n is the floor's +Y; P camera-relative, v toward the eye.
 static double rrReference(simd_double3 P, simd_double3 v, double alpha, const RrBox *box, simd_float4 grid, int steps) {
@@ -237,12 +250,18 @@ static void rrBias(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 	const float white[3] = {1, 1, 1};
 	rrScene(cells, gp->info[0], &rrLamp, 0);
 	publish(g, cells, gp);
-	const int codes[3] = {3, 7, 12}, frames = 256;
+	// Smoothnesses whose perceptual roughness falls on a code's centre (codes 4, 7 and 12), so the guide's quantisation
+	// adds nothing and the raster's alpha is the one the kernel must sample.
+	const float smoothness[3] = {1 - (.075f + 4 * .925f / 15), 1 - (.075f + 7 * .925f / 15), 1 - (.075f + 12 * .925f / 15)};
+	const int frames = 256;
+	int codes[3];
 	for (int c = 0; c < 3; c++) {
+		codes[c] = rrTerrainCode(smoothness[c]);
 		simd_float4x4 viewProj = simd_mul(p.projection, p.view);
 		float *opaque = rrRaster(enc, s, scene, depth, &p, viewProj, &rrLamp, codes[c], white);
 		GiPixelParams packed = rrPacked(s, p);
-		double alpha = rrAlpha(codes[c]);
+		double alpha = rrRasterAlpha(smoothness[c]);
+		check(fabs(rrAlpha(codes[c]) - alpha) < 1e-5 * alpha, "the guide's roughness code decodes to the raster highlight's alpha");
 		// Every third texel each way: the reference integral per texel is the CPU's cost.
 		int texels = 0, cap = s->w * s->h;
 		int *index = malloc(cap * sizeof(int));

@@ -205,7 +205,8 @@ void mc_water_bind(Enc *enc) {
 	id<MTLTexture> traced = mc_water_gi_light();
 	if (traced) [r setFragmentTexture:traced atIndex:32];
 	id<MTLTexture> mirror = mc_water_gi_reflection();
-	if (mirror) [r setFragmentTexture:mirror atIndex:33];
+	// (texture 28: the coloured light volume binds its fine grid at fragment texture 33 after this, mc_cl_bind_render)
+	if (mirror) [r setFragmentTexture:mirror atIndex:28];
 	id<MTLTexture> bent = mc_water_gi_refraction();
 	if (bent) [r setFragmentTexture:bent atIndex:36];
 	float columnsOrigin[4];

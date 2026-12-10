@@ -240,8 +240,13 @@ public final class ShadeFrame {
 		put4(b, LIGHT_DIR_WORLD, l[0], l[1], l[2], this.sky.sunLight ? 1 : 0);
 		float[] c = this.sky.light;
 		put4(b, SUN_COLOR, c[0], c[1], c[2], ShadeSky.luma(c[0], c[1], c[2]));
-		put3(b, AMBIENT_SKY, this.sky.ambientSky, 0);
-		put3(b, AMBIENT_GROUND, this.sky.ambientGround, 0);
+		// w: live, mcopt.shade.water.swellGlowSky (1): the sun's glow through the swell's crests is weighted by the water's sky light, as
+		// the sun on the terrain is; 0 = as before, the glow wherever the shadow value says lit, which it does in every cave
+		// (water.metal shadeWaterAbove, SHADE_WATER_SWELL)
+		put3(b, AMBIENT_SKY, this.sky.ambientSky, Live.f("mcopt.shade.water.swellGlowSky", 1f, 0f, 1f));
+		// w: live, mcopt.shade.water.lowSkyShadow (1): water with a little sky light (1 to 4) asks the shadow map before it draws the sun's
+		// glint, as the water in the open does; 0 = as before, the sun taken to reach it (terrain_own.metal, shadowSkyMin)
+		put3(b, AMBIENT_GROUND, this.sky.ambientGround, Live.f("mcopt.shade.water.lowSkyShadow", 1f, 0f, 1f));
 		put3(b, AMBIENT_BLOCK, torchLight(), this.minAmbient);
 		put4(b, FOG_COLOR, this.fogColor[0], this.fogColor[1], this.fogColor[2], this.fogColor[3]);
 		put4(b, FOG_RANGE, this.fogEnvStart, this.fogEnvEnd, this.fogRenderStart, this.fogRenderEnd);

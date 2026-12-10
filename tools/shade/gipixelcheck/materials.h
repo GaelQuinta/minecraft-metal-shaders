@@ -14,7 +14,8 @@
 //      15% of the reference's;
 //  (c) the composed frame: with the switch on an iron floor shows the lamp's reflection (brighter than the switch off where
 //      the reference reflection is strong), every pixel off the floor composes exactly as with the switch off, a floor of a
-//      class that does not reflect (terracotta) composes bit for bit as with the switch off, and switched off nothing of the
+//      class that does not reflect (terracotta) composes bit for bit as with the switch off, a rough dielectric (polished
+//      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is, and switched off nothing of the
 //      rough passes stays allocated.
 // E, emission masks. A closed room with a floating light block (a full cube emitting 1 in grey), the camera inside. The
 // block is either a uniform emitter (emission code 1) or carries a built-in mask (code 3) on all six faces: an 8x8
@@ -29,8 +30,8 @@
 // GI_MATERIALS_PNG=<prefix> writes composed frames instead: the iron, quartz and cast iron floors off and on, and the
 // masked block's face, <prefix>-<name>.png.
 
-enum { MT_SMOOTH_QUARTZ = 12, MT_TERRACOTTA = 13, MT_IRON = 16, MT_CAST_IRON = 28 };
-static const float mtRoughness[33] = {[MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
+enum { MT_POLISHED_DEEPSLATE = 7, MT_SMOOTH_QUARTZ = 12, MT_TERRACOTTA = 13, MT_IRON = 16, MT_CAST_IRON = 28 };
+static const float mtRoughness[33] = {[MT_POLISHED_DEEPSLATE] = .45f, [MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
 
 // The floor of the rough-metal fixture with a built-in surface class in every floor cell (ShadeGiSurfaces.encode).
 static void mtFloor(GiCell *cells, int n, int surface, float albedo) {
@@ -174,6 +175,10 @@ static void mtBias(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 }
 
 // (c) The composed frame.
+static int mtCompareDouble(const void *a, const void *b) {
+	double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
 static float *mtCompose(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, int on,
                         int frames, uint32_t seed) {
 	mc_gipixel_materials(s, on);
@@ -253,6 +258,46 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	check(offFloorSame == offFloor, "nothing off the floor changes");
 	free(reference);
 	free(opaque);
+	free(off);
+	free(on);
+	// A rough dielectric, polished deepslate (F0 .04, roughness .45): its reflection replaces the class's Fresnel share of
+	// the raster colour faded as the raster fades a rough dielectric's environment reflection (terrain_own.metal's
+	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .611 here). The composed frame is off x (1 - k) + the reflection,
+	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off; its median
+	// over the floor against Lagarde's Fresnel at each pixel's view, capped as gi_rough_compose caps it (the median: where
+	// no texel of the plane covers a pixel, or the volume's edge fades it, the pass leaves the pixel alone).
+	mtFloor(cells, gp->info[0], MT_POLISHED_DEEPSLATE, .3f);
+	publish(g, cells, gp);
+	off = mtCompose(s, g, enc, scene, depth, p, 0, 24, 72000);
+	on = mtCompose(s, g, enc, scene, depth, p, 1, 24, 72000);
+	GiPixelParams layerView = p;
+	layerView.settings.y = 1;
+	float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+	opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, p.view), .3f);
+	float roughness = mtRoughness[MT_POLISHED_DEEPSLATE];
+	double *shares = malloc((size_t)w * h * sizeof(double));
+	int count = 0;
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			int i = y * w + x;
+			if (opaque[i] <= 0 || off[4 * i] < 1e-3f) continue;
+			float pos[3], front[3];
+			wrUnproject(&p, x + .5f, y + .5f, opaque[i], pos);
+			if (fabsf(pos[1] - (7 + p.grid.y)) >= 1e-3f) continue;
+			wrUnproject(&p, x + .5f, y + .5f, 1, front);
+			simd_double3 v = simd_normalize((simd_double3){front[0] - pos[0], front[1] - pos[1], front[2] - pos[2]});
+			double grazing = pow(1 - fmax(v.y, 0), 5), F = .04 + (fmax(1 - roughness, .04) - .04) * grazing;
+			double k = fmin(F, 1 / 3. + 2 / 3. * grazing);
+			shares[count++] = (off[4 * i] + layer[4 * i] - on[4 * i]) / (off[4 * i] * k);
+		}
+	qsort(shares, count, sizeof(double), mtCompareDouble);
+	double t = (roughness - .25) / (.72 - .25), fade = 1 - t * t * (3 - 2 * t), share = count ? shares[count / 2] : 0;
+	printf("MATERIALS_COMPOSE polished deepslate floor: replaced share / Fresnel share, median of %d pixels, %.4f (the raster's fade %.4f)\n",
+	       count, share, fade);
+	check(count > 1000 && fabs(share / fade - 1) < .03, "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
+	free(shares);
+	free(opaque);
+	free(layer);
 	free(off);
 	free(on);
 	mc_gipixel_materials(s, 0);

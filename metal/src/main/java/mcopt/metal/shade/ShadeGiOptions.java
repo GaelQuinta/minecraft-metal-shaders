@@ -207,7 +207,7 @@ final class ShadeGiOptions {
 		"Placed lights take the colour and brightness of the mod's coloured lighting. No cost.", GiBudget.FEATURE0 + GiBudget.LOOK_LAMPS, false);
 	static final ShadeOption LOOK_EMITTERS = ShadeOption.toggle("mcopt.shade.ptgi.test.look.emitters", "Caras luminosas", "Mod's glowing faces",
 		"Las caras visibles de los bloques que emiten luz conservan el color del mod; la luz que proyectan no cambia. Sin coste.",
-		"The visible faces of light-emitting blocks keep the mod's colour; the light they cast is unchanged. No cost.", false);
+		"The visible faces of light-emitting blocks keep the mod's colour; the light they cast is unchanged. No cost.", true);
 	static final ShadeOption SKY_BLEND = ShadeOption.toggle("mcopt.shade.ptgi.test.skyBlend", "Anochecer sin salto", "Smooth dusk light",
 		"Quita el salto de la luz del cielo trazada al anochecer y al amanecer; el cielo no cambia. Sin coste.",
 		"Removes the step in the traced sky light at dusk and dawn; the sky itself is unchanged. No cost.", false);

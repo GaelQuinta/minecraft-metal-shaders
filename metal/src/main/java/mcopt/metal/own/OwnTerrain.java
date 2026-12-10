@@ -3058,27 +3058,40 @@ public final class OwnTerrain {
 			// (tprobe 8: the translucent draw with the frag variants' half colour and lean varyings: K_HALF 1 << 18, K_LEAN 1 << 19; thalf:
 			// half on both parts, lean on the second)
 			int half = TPROBE == 8 ? 1 << 18 | 1 << 19 : this.tHalfNow ? 1 << 18 : 0;
-			if (wFar > 0f) {
-				// (1.2.9 far water: the far run first, in its own stage; drawn with no instances when there is none, so its pipeline is
-				// made before the first frame that has one, as thalf's lean part)
-				OwnNative.draw(this.own, this.enc, 3 | half | mcopt.metal.shade.terrain.ShadeTerrain.K_WFAR | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k],
-					this.recBuffer, this.tLists[k], this.tArgs, k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light),
-					MetalBridge.samplerHandle(lightSampler), 0);
-				MemoryUtil.memPutInt(d, farN);  // (DrawFrame.listBase: the near part's first entry)
-				this.tsLeanUnits += farN;
-			}
-			if (richN > 0 || !leanPart)
-				OwnNative.draw(this.own, this.enc, 3 | half | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
-					MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler),
-					TFLAT ? this.tIndices(at) : 0);
-			if (leanPart || this.tHalfNow && !this.tLeanWarm) {
-				// (the lean pipeline is made on its first draw: the first half frame draws it, with no instances if there is no lean part,
-				// so its compile can't land mid-flight)
-				this.tLeanWarm = true;
-				MemoryUtil.memPutInt(d, richN);  // (DrawFrame.listBase: the lean part's first entry)
-				OwnNative.draw(this.own, this.enc, 3 | half | 1 << 19 | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
-					k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), 0);
-				this.tsLeanUnits += at - richN;
+			// (issue #109, mcopt.shade.water.prepass, read every frame) the water's depth first: the same draws with K_WPRE, which write
+			// no colour and keep only the fragments the shaded stage draws as water (terrain_own.metal shade_own_wpre_fs). That water is
+			// drawn with alpha 1, so of the water layers on a pixel only the nearest shows: with its depth in place the colour draws shade
+			// that one and the rest fail the depth test (drawn far to near, every layer was shaded and then overwritten: 21.4 -> 7.0 ms
+			// a frame among a lush cave's waterfalls, M1 Max, 1353x720; docs/dev/WATER.md). Not with the far water's run, whose stage
+			// blends, nor with the reflection's history (mcopt.shade.water.reflHist): its write makes the GPU run the colour stage
+			// whatever the depth test says, so nothing would be spared.
+			boolean wPre = mcopt.metal.shade.terrain.ShadeTerrain.ON && mcopt.metal.shade.water.ShadeWater.ON && !mcopt.metal.shade.water.ShadeWater.RHIST
+				&& wFar <= 0f && !TFLAT && TPROBE == 0 && mcopt.metal.shade.Live.b("mcopt.shade.water.prepass", true);
+			for (int pass = wPre ? 0 : 1; pass < 2; pass++) {
+				int pre = pass == 0 ? OwnFrag.K_WPRE : 0;
+				if (pass == 1) MemoryUtil.memPutInt(d, 0);  // (DrawFrame.listBase: back to the list's start after the pre-pass)
+				if (wFar > 0f) {
+					// (1.2.9 far water: the far run first, in its own stage; drawn with no instances when there is none, so its pipeline is
+					// made before the first frame that has one, as thalf's lean part)
+					OwnNative.draw(this.own, this.enc, 3 | half | mcopt.metal.shade.terrain.ShadeTerrain.K_WFAR | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k],
+						this.recBuffer, this.tLists[k], this.tArgs, k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light),
+						MetalBridge.samplerHandle(lightSampler), 0);
+					MemoryUtil.memPutInt(d, farN);  // (DrawFrame.listBase: the near part's first entry)
+					this.tsLeanUnits += farN;
+				}
+				if (richN > 0 || !leanPart)
+					OwnNative.draw(this.own, this.enc, 3 | half | pre | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs, k * 64L, u,
+						MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler),
+						TFLAT ? this.tIndices(at) : 0);
+				if (leanPart || this.tHalfNow && !this.tLeanWarm) {
+					// (the lean pipeline is made on its first draw: the first half frame draws it, with no instances if there is no lean part,
+					// so its compile can't land mid-flight)
+					if (pass == 1) this.tLeanWarm = true;
+					MemoryUtil.memPutInt(d, richN);  // (DrawFrame.listBase: the lean part's first entry)
+					OwnNative.draw(this.own, this.enc, 3 | half | pre | 1 << 19 | OwnFrag.tKind(), d, DRAW_FRAME_BYTES, this.arenaBuffer, this.tables[k], this.recBuffer, this.tLists[k], this.tArgs,
+						k * 64L + 32, u, MetalBridge.viewHandle(atlas), MetalBridge.samplerHandle(sampler), MetalBridge.viewHandle(light), MetalBridge.samplerHandle(lightSampler), 0);
+					if (pass == 1) this.tsLeanUnits += at - richN;
+				}
 			}
 			this.tsAllUnits += at;
 		}

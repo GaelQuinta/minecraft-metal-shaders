@@ -641,10 +641,12 @@ public final class ShadeLook {
 			// Integrating speed keeps the phase continuous when the slider changes.
 			this.gemSparklePhase = (this.gemSparklePhase + this.dt * 0.55 * ShadePbr.gemSparkleSpeed()) % 1.0;
 			b.putFloat(GRADE_IN_INV + 12, (float) this.gemSparklePhase);
+			b.putFloat(GRADE_IN_INV + 28, ShadePbr.gemSparkleSensitivity());
 			b.putFloat(GRADE_OUT_INV + 12, gemStrength);
 			b.putFloat(GRADE_OUT_INV + 44, ShadePbr.oreRange());
 		} else {
 			b.putFloat(GRADE_IN_INV + 12, 0f);
+			b.putFloat(GRADE_IN_INV + 28, 0f);
 			b.putFloat(GRADE_OUT_INV + 12, 0f);
 			b.putFloat(GRADE_OUT_INV + 44, 0f);
 		}

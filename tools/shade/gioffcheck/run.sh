@@ -1,13 +1,18 @@
 #!/bin/sh
 # Copyright 2026 mcopt-shade contributors. Apache-2.0.
 # Checks that path-traced GI stays out of the renderer while it is off (docs/dev/PTGI_ISOLATION.md). No game, no GPU:
-#   tools/shade/gioffcheck/run.sh [base]              base: the commit without path tracing (default: merge-base with upstream/main or origin/main)
+#   tools/shade/gioffcheck/run.sh [base]              base: the commit a change is measured against (default: merge-base
+#                                                     with upstream/main or origin/main: what a GI branch adds to main)
 #   tools/shade/gioffcheck/run.sh base reference      also: with MCOPT_GI defined, the shared shaders are the reference commit's code
+#   GIOFF_SINCE=<commit> tools/shade/gioffcheck/run.sh   also lists each later commit that changed GI's side of a shared
+#                                                     shader (fences.py): for review after the author's own commits
+# Path tracing is part of main, so base may have GI fences of its own: the comparisons remove them from both sides. Against a
+# commit from before path tracing (0e44a746, the merge base of PR #81) this is the original check.
 # 1. The presentation, pacing and dynamic-resolution files, the base terrain shader, ShadeOptions.java, every mixin and every
 #    mixin config that exists in base are byte-identical to base (GI's own mixins are new files in their own package and config).
-# 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base: without the define the
-#    compiler is given the same text as before path tracing existed.
-# 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the base terrain shader's, statement for statement.
+# 2. Every shared shader, with its MCOPT_GI blocks removed (unifdef -U), is byte-identical to base's with its own removed:
+#    without the define the compiler is given the same text as base gives it; and no GI name is left outside a fence.
+# 3. The sway that traced grass uses (ptgi_plant_sway.metal) is the terrain shader's in this tree, statement for statement.
 # 4. The developer aids (the "(test)" key bindings, the GI scene capture and its natives, the unattended screenshot and its
 #    settings-page tour and flip, the test camera, the reference image, the flicker meter, the particle and player-model
 #    readouts, and the options page's trials and developer views) are reached only through ShadeExperimental.PTGI_DEV
@@ -44,21 +49,20 @@ done
 shared=$(grep -lE '^[[:space:]]*#[[:space:]]*if(n?def)?[[:space:]].*MCOPT_GI' "$SHADE"/*.metal | grep -v '/ptgi' || true)
 for f in $shared; do
 	if ! git cat-file -e "$BASE:$f" 2>/dev/null; then fail "not in base     $f"; continue; fi
-	if strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" | cmp -s - /dev/fd/3 3<<EOF
-$(git show "$BASE:$f")
-EOF
-	then ok "off = base      $f"; else
-		# (the here-document drops a missing final newline: compare through files to be exact)
-		a=$(mktemp) b=$(mktemp)
-		strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" > "$a"; git show "$BASE:$f" > "$b"
-		if cmp -s "$a" "$b"; then ok "off = base      $f"; else fail "off differs     $f"; fi
-		rm -f "$a" "$b"
+	a=$(mktemp) b=$(mktemp)
+	strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" > "$a"
+	git show "$BASE:$f" | strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY > "$b"
+	if cmp -s "$a" "$b"; then ok "off = base      $f"; else fail "off differs     $f"; fi
+	# GI's names must not survive the removal: a GI line outside its fence (left by a merge, or moved by an edit)
+	if grep -nE '\b(gi[A-Z_][A-Za-z0-9_]*|Gi[A-Z][A-Za-z0-9_]*|ptgi[A-Za-z0-9_]*|MCOPT_GI|SO_GI_RECEIVER)\b' "$a" > "$b"; then
+		fail "GI code outside an MCOPT_GI fence in $f: $(head -3 "$b" | tr '\n' ' ')"
 	fi
+	rm -f "$a" "$b"
 	# the two helper defines must not exist without MCOPT_GI, or removing their blocks above would prove nothing
 	if strip -UMCOPT_GI "$f" | grep -qE '#[[:space:]]*define[[:space:]]+(SO_GI_RECEIVER|MCOPT_GI_ENTITY)'; then fail "helper define outside MCOPT_GI in $f"; fi
 done
 # shaders the change must not have touched at all without a fence
-for f in $(git diff --name-only --diff-filter=M "$BASE" -- "$SHADE" metal/src/main/resources/mcopt/own | grep '\.metal$'); do
+for f in $(git diff --name-only --diff-filter=M "$BASE" -- "$SHADE" metal/src/main/resources/mcopt/own | grep '\.metal$' | grep -v '/ptgi'); do
 	case " $(echo $shared) " in *" $f "*) ;; *) fail "modified without an MCOPT_GI fence: $f" ;; esac
 done
 # MCOPT_GI is defined in front of GI's own sources only (ShadeMsl.GI_DEFINE, mctaa.m's GI variant), never in a shader file
@@ -71,9 +75,9 @@ if [ "$defs" = "metal/src/main/java/mcopt/metal/shade/ShadeMsl.java metal/src/ma
 	ok "MCOPT_GI is put in front of GI sources only (ShadeMsl.GI_DEFINE, mctaa.m)"
 else fail "MCOPT_GI defined or used somewhere new: $defs| $uses"; fi
 
-# 3. the sway copy against the base terrain shader's own lines
+# 3. the sway copy against the terrain shader's own lines as they are in this tree (the author may change his sway after base)
 squeeze() { sed -n '/rooted plants: weight by height/,/^[[:space:]]*return d;/p' | code | tr -d ' \t\n'; }
-own=$(git show "$BASE:metal/src/main/resources/mcopt/own/terrain.metal" | squeeze | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
+own=$(squeeze < metal/src/main/resources/mcopt/own/terrain.metal | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
 gi=$(squeeze < "$SHADE/ptgi_plant_sway.metal")
 if [ -n "$own" ] && [ "$own" = "$gi" ]; then ok "traced plant sway = the terrain shader's"; else fail "ptgi_plant_sway.metal no longer matches own/terrain.metal's sway"; fi
 
@@ -132,5 +136,10 @@ if [ -n "$REFERENCE" ]; then
 		if cmp -s "$a" "$b"; then ok "on = reference  $f"; else fail "on differs      $f"; fi
 		rm -f "$a" "$b"
 	done
+fi
+if [ -n "${GIOFF_SINCE:-}" ]; then
+	# Neither a pass nor a fail: the commits since GIOFF_SINCE that changed what the GI variants compile (a line inside a
+	# fence, or an original that a fence's #else keeps for the off state). Each needs reading: does GI's side still agree?
+	python3 "$ROOT/tools/shade/gioffcheck/fences.py" "$ROOT" "$GIOFF_SINCE" HEAD
 fi
 [ "$fails" -eq 0 ] && echo "OK   path-traced GI is fenced off" || { echo "FAIL $fails check(s)"; exit 1; }

@@ -41,7 +41,7 @@
 constant bool WATER_GI_SET [[function_constant(43)]];
 constant bool waterGiEnabled = is_function_constant_defined(WATER_GI_SET) && WATER_GI_SET;
 // Only while the traced water mirror runs (mcopt.shade.ptgi.test.reflections, a preview): its trace-grid texture at
-// texture(33) (ptgi_water_reflections.metal has the encoding). Without it this variant is the one above, code for code.
+// texture(28) (ptgi_water_reflections.metal has the encoding). Without it this variant is the one above, code for code.
 constant bool WATER_REFLECT_SET [[function_constant(44)]];
 constant bool waterReflectEnabled = is_function_constant_defined(WATER_REFLECT_SET) && WATER_REFLECT_SET;
 // Only while the traced refraction runs (mcopt.shade.ptgi.test.refraction): its trace-grid texture at texture(36)
@@ -2971,6 +2971,12 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		float crest = saturate(w.swell.z * 2.5 + 0.5);                                 // 0 trough .. 1 crest
 		float face = saturate(dot(w.swell.xy, vh) * 20.0);                             // the face toward the eye
 		float g = wp.swell.z * ahead * ahead * ahead * low * crest * crest * face * float(w.shadow);
+		// (2026-12-09, a cave's pools under the sea glowed at sunset) and by the sky light, as the sun on the terrain is (shadeLit2's gate):
+		// w.shadow alone is not the sun's reach. With no sky light terrain_own.metal does not ask the shadow map and passes 1 (the terrain's
+		// gate is 0 there), and the open-water map is the surface's, so a pool 80 blocks under the open sea gets its swell: this glow lit
+		// it in the sun's colour at golden hour, moving with the crests. f.ambientSky.w: mcopt.shade.water.swellGlowSky (1; 0 = before)
+		float sunSky = float(w.sky);
+		g *= mix(1.0, f.flags.z != 0 ? smoothstep(0.3, 0.8, sunSky) : sunSky * sunSky * sunSky * sunSky, f.ambientSky.w);
 		if (g > 0.0) body += f.sunColor.rgb * float3(exp(-sigmaT * 1.5h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT)) * (4.0 * g);
 	}
 #endif

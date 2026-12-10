@@ -58,10 +58,14 @@ final class ShadeGiMaterials {
 		}
 	}
 	static float linear(int component) { return LINEAR[component]; }
-	// mcopt.shade.ptgi.test.look.lamps (GiLampLight): the torch colour placed lights take their colour from, null while off.
-	// Set on the render thread before sections are scanned; a change invalidates them (lampRevision for the distant scene).
+	// The frame's torch colour (ShadeFrame.torchLight): placed lights take their power from it (GiLampLight.plain), and with
+	// mcopt.shade.ptgi.test.look.lamps (GiLampLight) their colour too (lampTorch, null while off). Set on the render thread
+	// before sections are scanned; a change invalidates them (lampRevision for the distant scene).
+	private static volatile float[] plainTorch = {3.8f, 1.62f, .38f};
 	private static volatile float[] lampTorch;
 	private static volatile boolean lampLavaTorch;
+	// lava's light, normalised to its brightest channel
+	private static final float[] LAVA_COLOUR = {1, .28f, .045f};
 	// mcopt.shade.ptgi.test.look.falloff.level (0.5 to 3, default 1: physically scaled to the mod's lamp power), the player's
 	// "Traced lamp brightness" slider: one scale on every placed light's power. Inverse-square transport is unchanged.
 	static final String FALLOFF = "mcopt.shade.ptgi.test.look.falloff";
@@ -74,13 +78,15 @@ final class ShadeGiMaterials {
 	}
 	/** Returns whether the placed lights' colours or level changed (sections must be written again). */
 	static boolean updateLamps(ShadeFrame frame) {
-		float[] torch = Live.b(mcopt.metal.shade.light.GiLampLight.KEY, false) ? frame.torchLight().clone() : null;
+		float[] plain = frame.torchLight().clone();
+		float[] torch = Live.b(mcopt.metal.shade.light.GiLampLight.KEY, false) ? plain : null;
 		boolean lavaTorch = "torch".equals(Live.s(mcopt.metal.shade.light.GiLampLight.KEY + ".lava", "own"));
 		float level = Live.f(FALLOFF + ".level", 1f, .5f, 3f);
-		if (Arrays.equals(torch, lampTorch) && lavaTorch == lampLavaTorch && level == lampLevel) return false;
+		if (Arrays.equals(plain, plainTorch) && Arrays.equals(torch, lampTorch) && lavaTorch == lampLavaTorch && level == lampLevel) return false;
 		lampLavaTorch = lavaTorch;
 		lampLevel = level;
 		if (torch != null) lamps();
+		plainTorch = plain;
 		lampTorch = torch;
 		lampRevision++;
 		return true;
@@ -132,11 +138,10 @@ final class ShadeGiMaterials {
 			// ninths of a block; a continuous column is full below its topmost cell.
 			float height = state.getFluidState().getHeight(level, pos);
 			cells.putFloat(offset+12, 4).putFloat(offset+28, Math.round(height*9)/9f);
-			float power = 2.4f * lightStrength;
 			float[] torch = lampTorch;
 			if (torch != null) {
 				// mcopt.shade.ptgi.test.look.lamps: the coloured-light table has no lava class, so lava keeps its own colour and takes
-				// only the rule's brightness, a torch's of level 15 (1.40 times its luminance without the switch); .lava=torch
+				// only the rule's brightness, a torch's of level 15 (1.26 times its luminance without the switch, default torch); .lava=torch
 				// gives it the torch colour the raster's class 0 has, for comparison
 				float[] c = lamps().power(0, 15, torch, lightStrength, new float[3]);
 				if (!lampLavaTorch) {
@@ -146,7 +151,8 @@ final class ShadeGiMaterials {
 				cells.putFloat(offset+128, c[0]).putFloat(offset+132, c[1]).putFloat(offset+136, c[2]).putFloat(offset+140, 1);
 				return;
 			}
-			cells.putFloat(offset+128, power).putFloat(offset+132, .28f*power).putFloat(offset+136, .045f*power).putFloat(offset+140, 1);
+			float[] c = mcopt.metal.shade.light.GiLampLight.plain(LAVA_COLOUR, 15, plainTorch, lightStrength, new float[3]);
+			cells.putFloat(offset+128, c[0]).putFloat(offset+132, c[1]).putFloat(offset+136, c[2]).putFloat(offset+140, 1);
 			return;
 		}
 		if (solid) {
@@ -210,21 +216,14 @@ final class ShadeGiMaterials {
 
 		float[] palette = mcopt.metal.shade.light.ColorLights.emitterColor(state.getBlock());
 		if (palette == null) palette = GiDimensions.emitterColor(state.getBlock()); // null unless the dimensions switch is on
-		float r, g, b;
-		if (palette != null) {
-			r = palette[0]; g = palette[1]; b = palette[2];
-		} else if (solid) {
+		float[] colour = palette;
+		if (colour == null && solid) {
 			float peak = Math.max(cells.getFloat(offset), Math.max(cells.getFloat(offset+4), cells.getFloat(offset+8)));
-			r = peak > .01f ? cells.getFloat(offset)/peak : 1;
-			g = peak > .01f ? cells.getFloat(offset+4)/peak : .8f;
-			b = peak > .01f ? cells.getFloat(offset+8)/peak : .55f;
-		} else {
-			r = 1; g = .5f; b = .2f;
+			colour = peak > .01f ? new float[] {cells.getFloat(offset)/peak, cells.getFloat(offset+4)/peak, cells.getFloat(offset+8)/peak}
+				: new float[] {1, .8f, .55f};
 		}
-		float levelFraction = emission / 15f;
-		float power = 2.4f * levelFraction * levelFraction * lightStrength;
-		if (lampLevel != 1) power *= lampLevel; // mcopt.shade.ptgi.test.look.falloff.level
-		return new float[] {r*power, g*power, b*power};
+		// null: the torch's own colour; lampLevel: mcopt.shade.ptgi.test.look.falloff.level
+		return mcopt.metal.shade.light.GiLampLight.plain(colour, emission, plainTorch, lightStrength * lampLevel, new float[3]);
 	}
 
 	static boolean updateWater() {

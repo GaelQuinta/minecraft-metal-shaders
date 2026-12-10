@@ -116,9 +116,9 @@ final class DynLightNative {
 		}
 	}
 
-	static void clFrame(long enc, long state, int slot, int clears, int fine, int coarse, int fineSteps, int oreSteps) {
+	static void clFrame(long enc, long state, int slot, int clears, int fine, int coarse, int fineSteps, int oreRegions) {
 		try {
-			CL_FRAME.invokeExact(enc, state, slot, clears, fine, coarse, fineSteps, oreSteps);
+			CL_FRAME.invokeExact(enc, state, slot, clears, fine, coarse, fineSteps, oreRegions);
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}

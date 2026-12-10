@@ -57,13 +57,14 @@ public final class ColorLights {
 	static final int FX = 16, FY = 8, FZ = 16, CX = 12, CY = 4, CZ = 12;
 	static final int FINE = FX * FY * FZ, COARSE = CX * CY * CZ, CELLS = 4096;
 	static final long TOTAL = (long) (FINE + COARSE) * CELLS;
-	private static final int HEADER = 96, LIST_CAP = 3 * (FINE + COARSE) + 64, RING = 6;
+	/** (The list's entries are 4 bytes: after the slots' come the ore volume's update, OreVolume.UPDATE_INTS of them.) */
+	private static final int HEADER = 96, LIST_CAP = 3 * (FINE + COARSE) + 64 + 4 + OreVolume.UPDATE_INTS, RING = 6;
 	/** Frames a slot keeps spreading after it was last near a coloured light (its light fades out in about 32 steps), then emptied. */
 	private static final int LINGER = 48;
 	// Slot-list flags shared with colorlight.metal. Clears use the same channel mask as the flood.
 	private static final int COARSE_SLOT = 1 << 31, SKIP_RGB = 1 << 30, SKIP_GLOW = 1 << 29;
 	private static final int NO_GLOW_SEED = 1 << 28;
-	private static final int WEAK_ID = 144, BERRY_ID = 208, ORE_ID = 224, ORE_LIT_REDSTONE = 233, MAX_WEAK = 7, GLOW_STEPS = 16, ORE_STEPS = 5;
+	private static final int WEAK_ID = 144, BERRY_ID = 208, ORE_ID = 224, ORE_LIT_REDSTONE = 233, MAX_WEAK = 7, GLOW_STEPS = 16;
 	/** Frames between the log lines (mcopt.shade.coloredLights.logEvery; 600 while measuring, ~1 min at 120 fps by default). */
 	static final int LOG_EVERY = Math.max(Integer.getInteger("mcopt.shade.coloredLights.logEvery", 7200), 60);
 	private static final long NONE = Long.MIN_VALUE;
@@ -82,8 +83,13 @@ public final class ColorLights {
 	/** 0 unread, 1 read, 2 not loaded when last tried. */
 	private static final byte[] fineState = new byte[FINE];
 	private static final boolean[] fineColored = new boolean[FINE], fineEmits = new boolean[FINE], fineOre = new boolean[FINE];
-	private static int oreX = Integer.MIN_VALUE, oreY, oreZ;
-	private static boolean oreDirty = true, oreAllocated;
+	/**
+	 * The ore-bounce volume (OreVolume has its box and what a frame floods of it). oreAllocated: the native volume exists (8 MB,
+	 * from the first box with an ore in it until Glowing ores is turned off).
+	 */
+	private static boolean oreAllocated;
+	private static final int[] oreUpdate = new int[OreVolume.UPDATE_INTS];
+	private static final byte[] oreWas = new byte[CELLS];
 	private static final boolean[] fineGlowNear = new boolean[FINE], prevFineGlowNear = new boolean[FINE];
 	private static final int[] fineGlowDirty = new int[FINE], fineGlowLinger = new int[FINE];
 	private static final int[] fineLinger = new int[FINE];
@@ -149,7 +155,9 @@ public final class ColorLights {
 	static void init(long ctx) {
 		if (!ON || state != 0 || failed) return;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			ByteBuffer src = MemoryUtil.memUTF8(kernelSource());
+			String kernels = kernelSource();
+			OreVolume.init(kernels, FX, FY, FZ);
+			ByteBuffer src = MemoryUtil.memUTF8(kernels);
 			try {
 				long err = stack.nmalloc(1, 4096);
 				MemoryUtil.memPutByte(err, (byte) 0);
@@ -501,13 +509,6 @@ public final class ColorLights {
 
 	// ---- changes -----------------------------------------------------------------------------------------------------------
 
-	private static boolean inOreBox(int sx, int sy, int sz) {
-		return oreX != Integer.MIN_VALUE
-			&& sx >= (oreX >> 4) - 1 && sx <= ((oreX + 63) >> 4) + 1
-			&& sy >= (oreY >> 4) - 1 && sy <= ((oreY + 63) >> 4) + 1
-			&& sz >= (oreZ >> 4) - 1 && sz <= ((oreZ + 63) >> 4) + 1;
-	}
-
 	static void sectionChanged(int sx, int sy, int sz) {
 		if (state == 0) return;
 		int s = fineSlot(sx, sy, sz);
@@ -515,7 +516,6 @@ public final class ColorLights {
 			fineState[s] = 0;
 			fineSettled = false;
 			markFine(s, LINGER);
-			if (inOreBox(sx, sy, sz)) oreDirty = true;
 		}
 		int cx = Math.floorDiv(sx, 4), cy = Math.floorDiv(sy, 4), cz = Math.floorDiv(sz, 4);
 		int c = coarseSlot(cx, cy, cz);
@@ -541,8 +541,7 @@ public final class ColorLights {
 			DynLightNative.clHeader(state, header);
 			if (oreAllocated) {
 				oreAllocated = false;
-				oreX = Integer.MIN_VALUE;
-				oreDirty = true;
+				OreVolume.invalidate();
 				DynLightNative.clFrame(enc, state, slot, 0, 0, 0, 0, -1);
 			}
 			return;
@@ -559,8 +558,8 @@ public final class ColorLights {
 			Arrays.fill(fineDirty, 0);
 			Arrays.fill(coarseDirty, 0);
 			Arrays.fill(fineOre, false);
-			fx0 = cx0 = oreX = Integer.MIN_VALUE;
-			oreDirty = true;
+			fx0 = cx0 = Integer.MIN_VALUE;
+			OreVolume.invalidate();
 			fineSettled = coarseSettled = false;
 			levelFrame = frame;
 		}
@@ -582,19 +581,23 @@ public final class ColorLights {
 					break;
 				}
 				int f = read(level, sx, sy, sz, true);
-				boolean was = fineColored[s], emitted = fineEmits[s], hadOre = fineOre[s];
+				boolean was = fineColored[s], emitted = fineEmits[s];
 				if ((f & LOADED) != 0) {
+					// the ore volume floods again only around the blocks that changed for it: most reads (a torch placed, a crop
+					// grown, light data alone) change none
+					if (OreVolume.holds(sx, sy, sz)) {
+						idsBuf.get(s * CELLS, oreWas);
+						OreVolume.changed(oreWas, fineBuf, sx, sy, sz);
+					}
 					idsBuf.put(s * CELLS, fineBuf);
 					fineState[s] = 1;
 					fineColored[s] = (f & COLORED) != 0;
 					fineEmits[s] = (f & EMITS) != 0;
 					fineOre[s] = (f & HAS_ORE) != 0;
-					if (hadOre || fineOre[s] || inOreBox(sx, sy, sz)) oreDirty = true;
 					markFine(s, LINGER);
 				} else {
-					fineState[s] = 2;
+					fineState[s] = 2; // (its block ids stay as they were: nothing for the ore volume to flood)
 					fineColored[s] = fineEmits[s] = fineOre[s] = false;
-					if (hadOre || inOreBox(sx, sy, sz)) oreDirty = true;
 					if (emitted && glowOn) markFine(s, GLOW_STEPS, fineGlowDirty);
 				}
 				if (was != fineColored[s] || glowOn && emitted != fineEmits[s]) nearDirty = true;
@@ -651,10 +654,11 @@ public final class ColorLights {
 		emit(enc, h, t0, colored, oreGlow, bx, by, bz);
 	}
 
+	/** Whether a section the ore volume's box at ox, oy, oz touches has an ore. */
 	private static boolean hasOreInBox(int ox, int oy, int oz) {
-		int sx0 = ox >> 4, sx1 = (ox + 63) >> 4;
-		int sy0 = oy >> 4, sy1 = (oy + 63) >> 4;
-		int sz0 = oz >> 4, sz1 = (oz + 63) >> 4;
+		int sx0 = ox >> 4, sx1 = (ox + OreVolume.sizeX() - 1) >> 4;
+		int sy0 = oy >> 4, sy1 = (oy + OreVolume.sizeY() - 1) >> 4;
+		int sz0 = oz >> 4, sz1 = (oz + OreVolume.sizeZ() - 1) >> 4;
 		for (int sy = sy0; sy <= sy1; sy++) for (int sz = sz0; sz <= sz1; sz++) for (int sx = sx0; sx <= sx1; sx++) {
 			int s = fineSlot(sx, sy, sz);
 			if (s >= 0 && fineOre[s]) return true;
@@ -734,31 +738,24 @@ public final class ColorLights {
 		int nCoarse = (int) coarse - (int) fine;
 		int fineFlags = (int) (fine >>> 32), coarseFlags = (int) (coarse >>> 32);
 
-		int oreSteps = 0;
+		// the ore volume's update, after the slots' entries (OreVolume.update: a header, then the regions to flood)
+		int oreRegions = 0;
 		float oreStrength = 0f;
-		int ox = 0, oy = 0, oz = 0;
+		int ox = OreVolume.originX(bx), oy = OreVolume.originY(by), oz = OreVolume.originZ(bz);
 		if (oreGlow <= 0f) {
 			if (oreAllocated) {
-				oreSteps = -1;
+				oreRegions = -1;
 				oreAllocated = false;
-				oreX = Integer.MIN_VALUE;
-				oreDirty = true;
+				OreVolume.invalidate();
 			}
+		} else if (hasOreInBox(ox, oy, oz)) {
+			oreRegions = OreVolume.update(oreUpdate, bx, by, bz);
+			long at = list + 4L * (int) coarse;
+			for (int i = 0, ints = OreVolume.HEADER_INTS + OreVolume.REGION_INTS * oreRegions; i < ints; i++) MemoryUtil.memPutInt(at + 4L * i, oreUpdate[i]);
+			oreAllocated = true;
+			oreStrength = mcopt.metal.shade.ShadePbr.oreGlowSoft() ? oreGlow * 1.45f : oreGlow;
 		} else {
-			ox = (bx - 32) & ~3;
-			oy = (by - 32) & ~3;
-			oz = (bz - 32) & ~3;
-			if (hasOreInBox(ox, oy, oz)) {
-				if (!oreAllocated || oreDirty || ox != oreX || oy != oreY || oz != oreZ) {
-					oreX = ox;
-					oreY = oy;
-					oreZ = oz;
-					oreDirty = false;
-					oreAllocated = true;
-					oreSteps = ORE_STEPS;
-				}
-				oreStrength = mcopt.metal.shade.ShadePbr.oreGlowSoft() ? oreGlow * 1.45f : oreGlow;
-			}
+			OreVolume.invalidate(); // (nothing to light: no work; the next box with ore is flooded whole)
 		}
 
 		h.putInt(0, fx0).putInt(4, fy0).putInt(8, fz0).putInt(12, fineFlags | coarseFlags);
@@ -767,17 +764,17 @@ public final class ColorLights {
 		h.putInt(48, CX).putInt(52, CY).putInt(56, CZ).putInt(60, coarseFlags);
 		h.putFloat(64, colored ? Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f) : 0f).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
 			.putFloat(72, 16f).putFloat(76, glowOn ? 1f : 0f);
-		h.putFloat(80, oreX == Integer.MIN_VALUE ? 0f : oreX).putFloat(84, oreY).putFloat(88, oreZ).putFloat(92, oreStrength);
+		h.putFloat(80, ox).putFloat(84, oy).putFloat(88, oz).putFloat(92, oreStrength);
 		DynLightNative.clHeader(state, header);
-		DynLightNative.clFrame(enc, state, slot, nClear, nFine, nCoarse, 1, oreSteps);
+		DynLightNative.clFrame(enc, state, slot, nClear, nFine, nCoarse, 1, oreRegions);
 		cpuNanos = System.nanoTime() - t0;
 		lastFine = nFine;
 		lastCoarse = nCoarse;
 		statCpu += cpuNanos;
 		if (frame % LOG_EVERY == 0) {
 			System.out.println(String.format(java.util.Locale.ROOT,
-				"[mcopt] shade: coloured lights: %d fine and %d coarse slots spreading, last %d frames: cpu %.3f ms a frame (reads %.3f), %d fine and %d coarse reads, near sets %d",
-				nFine, nCoarse, LOG_EVERY, statCpu / (LOG_EVERY * 1e6), statRead / (LOG_EVERY * 1e6), statFine, statCoarse, statNear));
+				"[mcopt] shade: coloured lights: %d fine and %d coarse slots spreading, last %d frames: cpu %.3f ms a frame (reads %.3f), %d fine and %d coarse reads, near sets %d; ore volume: %s",
+				nFine, nCoarse, LOG_EVERY, statCpu / (LOG_EVERY * 1e6), statRead / (LOG_EVERY * 1e6), statFine, statCoarse, statNear, OreVolume.stats()));
 			statCpu = statRead = 0;
 			statFine = statCoarse = statNear = 0;
 		}

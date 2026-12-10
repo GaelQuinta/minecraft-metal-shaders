@@ -9,8 +9,9 @@ import mcopt.metal.shade.light.GiLampLight;
  * colorlight.metal's own table. Compile with GiLampLight.java and nothing else:
  *   javac -d <dir> metal/src/main/java/mcopt/metal/shade/light/GiLampLight.java tools/shade/gipixelcheck/LookLamps.java
  *   java -cp <dir> LookLamps metal/src/main/resources/mcopt/shade/colorlight.metal
- * Checks, with the default torch (ShadeFrame.blockLight 2.4, 1.2, .48): a torch-coloured light's power is the trace's power
- * without the switch (2.4 (level / 15)^2 (1, .5, .2)) to float precision at every level; every class's luminance by
+ * Checks, with the default torch (ShadeFrame.blockLight 3.8, 1.62, .38): a torch-coloured light's power is the trace's power
+ * without the switch (GiLampLight.plain, the rule ShadeGiMaterials uses) to float precision at every level, with that torch and
+ * with a player's torch of another colour and strength; every class's luminance by
  * SHADE_CL_LUMW is the torch's at its level (or its least level); its hue is ColorLights' palette, which the trace uses
  * without the switch, within 1%; the player's torch strength scales every class alike. Prints the table of power and
  * luminance against the trace without the switch. Exits 1 on a failure.
@@ -33,13 +34,19 @@ public class LookLamps {
 			"pearlescent froglight (6)", "sea lantern, conduit (7)"};
 		int[] levels = {14, 10, 7, 14, 11, 15, 15, 15};
 		check(t.classes() == 8, "colorlight.metal's SHADE_CL_CLASS has the 8 classes ColorLights knows");
-		float worst = 0;
-		for (int lv = 1; lv <= 15; lv++) {
-			float[] p = t.power(0, lv, torch, 1f, new float[3]);
-			float q = 3.8f * (lv / 15f) * (lv / 15f);
-			for (int k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(p[k] - q * palette[0][k]) / (q * palette[0][k]));
+		// the default torch, and a whiter one (as the player's torch colour gives, ShadeFrame.torchLight) at GI light strength 1.7
+		float[][] torches = {torch, {4.17f, 2.66f, 1.25f}};
+		float[] strengths = {1f, 1.7f};
+		for (int i = 0; i < torches.length; i++) {
+			float worst = 0;
+			for (int lv = 1; lv <= 15; lv++) {
+				float[] p = t.power(0, lv, torches[i], strengths[i], new float[3]);
+				float[] q = GiLampLight.plain(null, lv, torches[i], strengths[i], new float[3]);
+				for (int k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(p[k] - q[k]) / q[k]);
+			}
+			check(worst < 1e-5f, String.format(Locale.ROOT, "a torch-coloured light keeps the trace's power at every level, %s torch (largest difference %.1e)",
+				i == 0 ? "default" : "player's", worst));
 		}
-		check(worst < 1e-5f, String.format(Locale.ROOT, "a torch-coloured light keeps the trace's power at every level (largest difference %.1e)", worst));
 		float[] lumw = {.4052f, .5811f, .0137f};
 		System.out.println("| class | vanilla level | traced level (least) | power without the switch | power with it | luminance ratio (with / without) |");
 		System.out.println("| --- | --- | --- | --- | --- | --- |");
@@ -54,8 +61,7 @@ public class LookLamps {
 			float hue = 0;
 			for (int k = 0; k < 3; k++) hue = Math.max(hue, Math.abs(p[k] / peak - palette[c][k]));
 			check(hue < .01f, names[c] + String.format(Locale.ROOT, " has ColorLights' palette hue (largest channel difference %.4f)", hue));
-			float vanilla = levels[c] / 15f;
-			float[] before = {2.4f * vanilla * vanilla * palette[c][0], 2.4f * vanilla * vanilla * palette[c][1], 2.4f * vanilla * vanilla * palette[c][2]};
+			float[] before = GiLampLight.plain(c == 0 ? null : palette[c], levels[c], torch, 1f, new float[3]);
 			System.out.printf(Locale.ROOT, "| %s | %d | %.0f | %.3f, %.3f, %.3f | %.3f, %.3f, %.3f | %.2f |%n", names[c], levels[c], lv * 15, before[0], before[1], before[2],
 				p[0], p[1], p[2], luma(p) / luma(before));
 		}

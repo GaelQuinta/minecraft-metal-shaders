@@ -220,6 +220,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # the mirrored box, stained glass coded for the translucent pass, the blend into clear glass against its replica and
     # Schlick's Fresnel at three angles, and the switches off leaving the frame unchanged.
     step GI_GLASS_REFLECT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
+    # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
+    step sh "$HERE/slots.sh" "$ROOT"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2

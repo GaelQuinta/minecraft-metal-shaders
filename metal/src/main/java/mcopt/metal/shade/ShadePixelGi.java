@@ -287,7 +287,7 @@ public final class ShadePixelGi {
 	private static final float[] tracedFill = new float[3];
 	// The traced sun dimmed by the clouds' shadow as the raster's direct sun is (mcgilook.h). Off by default.
 	static final String LOOK_CLOUD_SUN = "mcopt.shade.ptgi.test.look.cloudSun";
-	// Emitting cubes' visible faces keep the raster's colour (gi_pixel_compose, function constant 61). Off by default.
+	// Emitting cubes' visible faces keep the raster's colour (gi_pixel_compose, function constant 61). On by default.
 	static final String LOOK_EMITTERS = "mcopt.shade.ptgi.test.look.emitters";
 	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
 	// set false for MetalFX's own result (the key keeps its test name so that saved values still apply).
@@ -589,7 +589,7 @@ public final class ShadePixelGi {
 			// as well. Refraction runs under water too (Snell's window from below), in the Overworld only, like the mirror.
 			Native.REFRACTION.invokeExact(state, Live.b(GiTestKey.REFRACTION, false) && daylight ? 1 : 0);
 			Native.CAUSTICS.invokeExact(state, Live.b(GiTestKey.CAUSTICS, false) && daylight ? 1 : 0);
-			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, false) ? 1 : 0);
+			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, true) ? 1 : 0);
 			Native.METALFX_ENERGY.invokeExact(state, Live.b(METALFX_ENERGY, true) ? 1 : 0);
 			// Look test switch: the clouds dim the traced sun at each path vertex as shadeCloudShadow dims the raster's (mcgilook.h).
 			boolean cloudSun = daylight && Live.b(LOOK_CLOUD_SUN, false);
