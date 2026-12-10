@@ -39,7 +39,9 @@ for f in metal/src/main/native/mcmetal.m metal/src/main/native/mcxdr.m metal/src
 	if git diff --quiet "$BASE" -- "$f"; then ok "untouched       $f"; else fail "modified        $f"; fi
 done
 # every mixin and mixin config of base: one line for all of them, plus one per file that changed
-mixins=$(git ls-tree -r --name-only "$BASE" -- metal/src/main/java/mcopt/metal/mixin; git ls-tree --name-only "$BASE" -- metal/src/main/resources/ | grep '\.mixins\.json$')
+# (GI's own package and config are in base once path tracing is in main: they are GI's files, not shared ones)
+mixins=$( (git ls-tree -r --name-only "$BASE" -- metal/src/main/java/mcopt/metal/mixin; git ls-tree --name-only "$BASE" -- metal/src/main/resources/ | grep '\.mixins\.json$') \
+	| grep -vE '/mixin/ptgi/|/mcopt-metal-shade-ptgi\.mixins\.json$' || true)
 before=$fails
 for f in $mixins; do
 	if git diff --quiet "$BASE" -- "$f"; then :; else fail "modified        $f"; fi
