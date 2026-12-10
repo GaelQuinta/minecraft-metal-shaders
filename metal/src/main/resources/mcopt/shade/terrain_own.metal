@@ -543,9 +543,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 						gi->replaced = env * gi->albedo;
 					} else if (!thin && !gi->far && (uint(sl.giControl.y) & 16u) != 0 && metal && sl.user3.z >= 1.0) {
 						// mcopt.shade.ptgi.test.roughReflections: the same replacement for a rough metal, whose
-						// guide also carries the roughness (ptgi_rough_reflections.metal).
+						// guide also carries the roughness (ptgi_rough_reflections.metal): the perceptual one, which the
+						// guide quantises evenly and the pass squares back into the highlight's alpha (rough here).
 						gi->mirror = true;
-						gi->rough = half(rough);
+						gi->rough = half(perRough);
 						gi->mirrorNormal = dot(float3(n), N) > .99999 ? half(0) : giPackEntityNormal(N);
 						gi->albedo = F_env * (materialAo * sl.user3.z);
 						gi->replaced = env * gi->albedo;

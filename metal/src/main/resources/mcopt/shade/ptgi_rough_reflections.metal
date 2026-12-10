@@ -51,7 +51,8 @@ static GiRoughGuide giUnpackRoughGuide(half encoded) {
 	g.normal[face >> 1] = (face & 1u) != 0u ? -1.0 : 1.0;
 	g.face = face;
 	g.coverage = float(bits & 7u) / 7.0;
-	// The raster highlight's GGX width (terrain_own.metal: soPbrGgx with rough * rough). Code 0 is a mirror.
+	// The code is the perceptual roughness; the raster highlight's GGX width is its square (terrain_own.metal: soPbrGgx
+	// with perRough * perRough). Code 0 is a mirror.
 	float rough = .075 + float(code) * (.925 / 15.0);
 	g.alpha = code == 0u ? 0.0 : rough * rough;
 	g.valid = true;
