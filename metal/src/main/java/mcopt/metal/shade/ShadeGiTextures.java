@@ -4,6 +4,7 @@ package mcopt.metal.shade;
 import java.nio.*;
 import java.util.*;
 import mcopt.metal.mixin.ptgi.GiSpriteAccess;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import org.lwjgl.system.MemoryUtil;
@@ -116,8 +117,8 @@ final class ShadeGiTextures {
 		return out;
 	}
 	private static float uv(BakedQuad q, int k, int dim) {
-		long uv = q.packedUV(k);
-		return Float.intBitsToFloat((int) (dim == 0 ? uv >>> 32 : uv));
+		long uv = q.packedUV(k);  // through the game's own unpacking: the halves' order is the game's to choose
+		return dim == 0 ? UVPair.unpackU(uv) : UVPair.unpackV(uv);
 	}
 	static int register(BakedQuad q, float[] mean) {
 		return register(q, mean, mapping(q));
