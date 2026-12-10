@@ -67,6 +67,10 @@ public final class GiLampLight {
 	 */
 	public static float[] plain(float[] colour, int level, float[] torch, float strength, float[] out) {
 		float peak = Math.max(torch[0], Math.max(torch[1], torch[2]));
+		if (peak <= 0f) {
+			out[0] = out[1] = out[2] = 0f;
+			return out;
+		}
 		float lv = level / 15f, power = peak * lv * lv * strength;
 		for (int k = 0; k < 3; k++) out[k] = (colour != null ? colour[k] : torch[k] / peak) * power;
 		return out;
