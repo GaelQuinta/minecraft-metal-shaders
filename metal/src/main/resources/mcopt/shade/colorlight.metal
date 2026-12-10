@@ -38,14 +38,32 @@ struct ShadeColorLights {
 	int4 coarseMin;  // xyz the coarse window's first coarse section (64-block units), w the coarse slots' first cell (fine slots x 4096)
 	int4 coarseDim;  // xyz coarse sections per axis, w bit 0 RGB
 	float4 tune;     // x strength (mcopt.shade.coloredLights.strength; 0 = off), y glow (.glow), z the edge band (blocks), w Cave look active
-	float4 ore;      // xyz local 64^3 ore-bounce volume origin in blocks, w active bounce strength (0 = off or no ores in box)
+	float4 ore;      // xyz the ore-bounce box's origin in blocks (informative: the volume is found by world position), w bounce strength (0 = off or no ores in box)
 };
 
 #define SHADE_CL_WEAK_ID 144u
 #define SHADE_CL_BERRY_ID 208u
 #define SHADE_CL_ORE_ID 224u
 #define SHADE_CL_ORE_LIT_REDSTONE 233u
-#define SHADE_CL_ORE_SIZE 64
+// The ore-bounce volume (mcopt.shade.oreGlow): a cell a block, a box around the camera whose origin follows it in steps of
+// SNAP blocks, stored by world position modulo its size (a block keeps its texel while the box moves). An ore's light loses
+// DECAY a block and reaches RANGE blocks: the nearest ore's by count, another's while over CUT, which carries a full channel
+// just as far (OreVolume.init checks the three agree; shade_cl_ore has the rule). These numbers live here only: OreVolume
+// reads them from this text for the box and its updates, mcdynlight.m gets them with each update. The box must fit the fine
+// window, whose block ids it floods (OreVolume.init checks: 226 across and 98 up at most).
+// 144 x 96 x 144 (8 MB while Glowing ores is on): the light is whole to 55 blocks from the eye and gone at 63 across, as far
+// as the Veins style shows an ore (64), and to 35 / 41 blocks up and down (shadeOreLightAt has the sums).
+#ifndef SHADE_CL_ORE_SX
+#define SHADE_CL_ORE_SX 144
+#define SHADE_CL_ORE_SY 96
+#define SHADE_CL_ORE_SZ 144
+#endif
+#define SHADE_CL_ORE_SNAP_XZ 4
+#define SHADE_CL_ORE_SNAP_Y 2
+#define SHADE_CL_ORE_DECAY 0.56
+#define SHADE_CL_ORE_CUT 0.06
+#define SHADE_CL_ORE_RANGE 4
+#define SHADE_CL_ORE_DIM int3(SHADE_CL_ORE_SX, SHADE_CL_ORE_SY, SHADE_CL_ORE_SZ)
 #define SHADE_CL_SKIP_RGB (1u << 30)
 #define SHADE_CL_SKIP_GLOW (1u << 29)
 #define SHADE_CL_NO_GLOW_SEED (1u << 28)
@@ -130,27 +148,74 @@ constant float3 SHADE_CL_ORE_COLOR[10] = {
 	float3(1.00, 0.16, 0.09)  // 233 redstone (lit)
 };
 
-// Local 64^3 pure-GPU flood fill for opt-in glowing ores; runs only when ores exist in the box and the origin/sections changed.
+static inline int3 shadeClOreWrap(int3 world) { // the volume's texel of a world block (stored modulo its size)
+	return ((world % SHADE_CL_ORE_DIM) + SHADE_CL_ORE_DIM) % SHADE_CL_ORE_DIM;
+}
+
+// Pure-GPU flood fill for opt-in glowing ores, over one region of the box at a time, in place (OreVolume.update). Step 0 sets
+// the region's cells to their own light (an ore's colour, else none); then steps alternate between the two colours of a 3D
+// checkerboard (world parity): a step writes only cells of one colour and reads only their neighbours, of the other, so no step
+// reads a cell another thread is writing and the result doesn't depend on the threads' order.
+// A cell holds the larger, per channel, of two lights:
+//   - the nearest ore's, counted in blocks: its colour times SHADE_CL_ORE_DECAY per block of the way through blocks that
+//     don't dim light (or by 1 only), SHADE_CL_ORE_RANGE blocks far whatever its strength, so an ore's weak channels and a dim ore reach as far as a bright one
+//     (as the 4 steps of the first flood, of the whole box, had it). Alpha carries it on: the blocks that light has left, plus
+//     one, times 16, plus the ore's place in SHADE_CL_ORE_COLOR (of two ores as near, the later one's);
+//   - its brightest neighbour's (in the box) times DECAY, less through blocks that dim light, none through opaque ones, and
+//     per channel none once under SHADE_CL_ORE_CUT: this is how the lights of different ores mix, and it carries no channel
+//     past RANGE blocks either (1.0 x 0.56^5 is under the cut). A cut alone, without the first light, took a block or more
+//     off every channel under 0.61: iron's light ended 3 blocks out and yellow, redstone's had no blue at all.
+// Neither depends on anything further than RANGE blocks, the count only grows towards an ore and the light only fades away
+// from one, so the volume is the rule's one fixed point, the same whichever regions built it: a region reaches as far as a
+// light carries past what changed, and gets RANGE + 1 steps, enough for a path of RANGE blocks to arrive at either colour.
+// update (ints, OreVolume.update): the box's origin, the volume's size, the steps, 0, then per region its origin and its size.
+// A step's grid is half the region's width.
+struct ShadeClOreStep { uint step, region; };
 kernel void shade_cl_ore(uint3 t [[thread_position_in_grid]], constant ShadeColorLights &H [[buffer(0)]],
-                         constant uint &step [[buffer(1)]], device const uchar *ids [[buffer(2)]],
-                         texture3d<float, access::read> previous [[texture(0)]], texture3d<float, access::write> next [[texture(1)]]) {
-	int3 world = int3(H.ore.xyz) + int3(t);
+                         constant ShadeClOreStep &S [[buffer(1)]], device const uchar *ids [[buffer(2)]],
+                         device const int *update [[buffer(3)]], texture3d<float, access::read_write> vol [[texture(0)]]) {
+	device const int *r = update + 8u + 6u * S.region;
+	int3 box = int3(update[0], update[1], update[2]), origin = int3(r[0], r[1], r[2]), size = int3(r[3], r[4], r[5]);
+	int3 world;
+	if (S.step == 0u) {
+		world = origin + int3(t);
+	} else {
+		world = origin + int3(2 * int(t.x), int(t.y), int(t.z));
+		if (((world.x + world.y + world.z) & 1) != int(S.step & 1u)) world.x++;
+	}
+	if (any(world - origin >= size)) return;
 	int slot = shadeClSlot(world >> 4, H.fineMin, H.fineDim);
 	uint id = slot >= 0 ? ids[uint(slot) * 4096u + shadeClCell(world)] : 15u;
-	float3 light = float3(0.0);
-	if (id >= SHADE_CL_ORE_ID && id <= SHADE_CL_ORE_LIT_REDSTONE) {
-		light = SHADE_CL_ORE_COLOR[id - SHADE_CL_ORE_ID];
-	} else if (step != 0u && id != 15u) {
-		const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
-		for (int i = 0; i < 6; i++) {
-			int3 n = int3(t) + dirs[i];
-			if (all(n >= 0) && all(n < SHADE_CL_ORE_SIZE))
-				light = max(light, previous.read(uint3(n)).rgb);
-		}
-		float damp = id >= 1u && id <= 14u ? float(id) : 1.0;
-		light *= 0.56 / damp;
+	bool ore = id >= SHADE_CL_ORE_ID && id <= SHADE_CL_ORE_LIT_REDSTONE;
+	uint3 at = uint3(shadeClOreWrap(world));
+	if (S.step == 0u) {
+		uint kind = ore ? id - SHADE_CL_ORE_ID : 0u;
+		vol.write(ore ? float4(SHADE_CL_ORE_COLOR[kind], float(((SHADE_CL_ORE_RANGE + 1u) << 4) | kind) / 255.0) : float4(0.0), at);
+		return;
 	}
-	next.write(float4(light, 0.0), t);
+	if (ore || id == 15u) return;
+	const int3 dirs[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
+	float3 light = float3(0.0);
+	uint nearest = 0u; // (the largest code around: the most blocks left first, then the later kind)
+	for (int i = 0; i < 6; i++) {
+		int3 n = world + dirs[i] - box;
+		if (all(n >= 0) && all(n < SHADE_CL_ORE_DIM)) {
+			float4 v = vol.read(uint3(shadeClOreWrap(world + dirs[i])));
+			light = max(light, v.rgb);
+			nearest = max(nearest, uint(v.a * 255.0 + 0.5));
+		}
+	}
+	float damp = id >= 1u && id <= 14u ? float(id) : 1.0;
+	light *= SHADE_CL_ORE_DECAY / damp;
+	light = select(light, float3(0.0), light < SHADE_CL_ORE_CUT); // (per channel: a weak one can't ride on another ore's strong one)
+	float code = 0.0;
+	if (damp == 1.0 && nearest >= (2u << 4)) { // (not through what dims light by more than 1: only the cut's light passes that)
+		nearest -= 1u << 4;
+		uint kind = min(nearest & 15u, SHADE_CL_ORE_LIT_REDSTONE - SHADE_CL_ORE_ID);
+		light = max(light, SHADE_CL_ORE_COLOR[kind] * pow(SHADE_CL_ORE_DECAY, float(SHADE_CL_ORE_RANGE + 1u - (nearest >> 4))));
+		code = float(nearest) / 255.0;
+	}
+	vol.write(float4(light, code), at);
 }
 
 // One step of the spread for the cells of the listed slots (threadgroups of 8^3: eight a slot). list: per entry the slot, bit 31
@@ -244,16 +309,26 @@ kernel void shade_cl_clear(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 }
 #else
 
-static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> oreVol, int3 cameraBlock, float3 local, half sky) {
+// The ore bounce at `at` (relative to the eye; cameraBlock + cameraFract is the eye), for a surface under sky light `sky`.
+// The volume's cells within SHADE_CL_ORE_RANGE of the box's faces can miss the ores beyond them, and the eye's block is up to a
+// step off the box's middle, so the light is whole out to SX / 2 - SNAP - RANGE cells from the eye's block: the fade ends half a
+// cell before that (the linear filter's reach), by the distance from the eye itself, not from its block, so nothing steps as
+// the eye crosses blocks or the box follows it. Short bands (8 blocks across, 6 up): the light keeps its strength nearly to the end.
+#define SHADE_CL_ORE_END_XZ (float(SHADE_CL_ORE_SX / 2 - SHADE_CL_ORE_SNAP_XZ - SHADE_CL_ORE_RANGE) - 0.5)
+#define SHADE_CL_ORE_END_Y (float(SHADE_CL_ORE_SY / 2 - SHADE_CL_ORE_SNAP_Y - SHADE_CL_ORE_RANGE) - 0.5)
+// A cheap first cut for the callers, on the squared distance from the eye they have at hand: the sphere around that cylinder,
+// a block wider (the terrain samples a step off its face).
+#define SHADE_CL_ORE_FAR_SQ ((SHADE_CL_ORE_END_XZ + 1.0) * (SHADE_CL_ORE_END_XZ + 1.0) + (SHADE_CL_ORE_END_Y + 1.0) * (SHADE_CL_ORE_END_Y + 1.0))
+static inline float3 shadeOreLightAt(constant ShadeColorLights &H, texture3d<float> oreVol, int3 cameraBlock, float3 cameraFract, float3 at, half sky) {
 	if (H.ore.w <= 0.0) return float3(0.0);
-	float size = float(SHADE_CL_ORE_SIZE);
-	float3 c = float3(cameraBlock - int3(H.ore.xyz)) + local;
-	float3 edge = min(c, size - c);
-	float border = min(edge.x, min(edge.y, edge.z));
-	if (border <= 0.0) return float3(0.0);
-	constexpr sampler oreSampler(filter::linear, address::clamp_to_edge, coord::normalized);
+	float fade = (1.0 - smoothstep(SHADE_CL_ORE_END_XZ - 8.0, SHADE_CL_ORE_END_XZ, length(at.xz)))
+		* (1.0 - smoothstep(SHADE_CL_ORE_END_Y - 6.0, SHADE_CL_ORE_END_Y, abs(at.y)));
+	if (fade <= 0.0) return float3(0.0);
+	// Stored by world position modulo the size: the repeat sampler wraps it (cell centres at .5).
+	float3 c = float3(((cameraBlock % SHADE_CL_ORE_DIM) + SHADE_CL_ORE_DIM) % SHADE_CL_ORE_DIM) + cameraFract + at;
+	constexpr sampler oreSampler(filter::linear, address::repeat, coord::normalized);
 	float daylight = mix(1.0, 0.28, smoothstep(0.20, 0.85, float(sky)));
-	return oreVol.sample(oreSampler, c / size).rgb * (0.24 * H.ore.w * daylight * smoothstep(0.0, 5.0, border));
+	return oreVol.sample(oreSampler, c / float3(SHADE_CL_ORE_DIM)).rgb * (0.24 * H.ore.w * daylight * fade);
 }
 
 // Decode the two source levels before interpolating, so ordinary evidence fades with its footprint.

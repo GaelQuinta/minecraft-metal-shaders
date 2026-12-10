@@ -38,7 +38,7 @@ takes under 20 s on an M1 Max:
 
 - The effect you touch may have a check of its own: `tools/shade/shadowtest/run.sh` (sun shadows),
   `tools/shade/taatest/run.sh` (TAAU), `tools/shade/pbrcheck.sh` (labPBR mips), `tools/shade/clouds/run.sh` (cloud
-  pictures and GPU timings without the game).
+  pictures and GPU timings without the game), `tools/shade/orevolume/run.sh` (the Glowing ores volume).
 - When a check fails, run it on `main` before debugging your change. Not every script under `tools/` has kept up with
   the shaders: several benches and one-off checks no longer run, and `tools/lang/check.py` also lists the entries that
   were already missing (compare the counts).
