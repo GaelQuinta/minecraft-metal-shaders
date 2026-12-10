@@ -323,7 +323,7 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
             step --sync "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" usable || continue
             found=1
             step --long --full "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" check
-            # The game's default denoise path: MetalFX with the energy correction on against off changes brightness only
+            # The MetalFX denoise path: MetalFX with the energy correction on against off changes brightness only
             # (a SKIP line for a capture taken with the compute filter, which has no MetalFX frame).
             step --full GI_FILTER=game "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" energychroma
             if "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" cycle >/dev/null; then

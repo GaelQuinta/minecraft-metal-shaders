@@ -97,9 +97,9 @@ final class ShadeGiOptions {
 		"No seam where the traced scene meets distant terrain. Turns Distant terrain on with it. Cost not measured yet.",
 		GiBudget.FEATURE0 + GiBudget.FAR, false);
 	static final ShadeOption DENOISER = choice("mcopt.shade.ptgi.denoiser", "Filtro de ruido", "Denoiser",
-		"Automático usa MetalFX cuando está disponible. El filtro temporal de Metal es más rápido y trata el ruido y el detalle de otra manera.",
-		"Automatic uses MetalFX when available. Metal compute uses a faster temporal filter with different noise and detail handling.",
-		new String[] {"auto", "compute"}, new String[] {"Automático", "Cómputo"}, new String[] {"Automatic", "Compute"}, () -> 0);
+		"Automático y Cómputo usan el filtro temporal de Metal del mod, el más rápido y el único con Fuego y destellos sin estela. MetalFX usa el filtro de Apple, que trata el ruido y el detalle de otra manera.",
+		"Automatic and Compute use the mod's Metal temporal filter, the faster one and the only one that keeps Fire and flashes trail-free. MetalFX uses Apple's filter, with different noise and detail handling.",
+		new String[] {"auto", "compute", "metalfx"}, new String[] {"Automático", "Cómputo", "MetalFX"}, new String[] {"Automatic", "Compute", "MetalFX"}, () -> 0);
 
 	// ---- Reflections
 	static final ShadeOption WATER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections", "Reflejos del agua", "Water reflections",
@@ -239,8 +239,8 @@ final class ShadeGiOptions {
 	static final ShadeOption DENOISE = ShadeOption.toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido", "Denoise",
 		"Reconstruye la luz difusa con MetalFX o con el filtro temporal de Metal.", "Reconstruct diffuse lighting with MetalFX or the Metal temporal filter.", true);
 	static final ShadeOption METALFX_ENERGY = ShadeOption.toggle(ShadePixelGi.METALFX_ENERGY, "Energía de MetalFX", "MetalFX energy",
-		"Devuelve la luz que pierde el filtro MetalFX, sobre todo en las salas iluminadas por lámparas. Solo con el filtro Automático. Coste muy bajo: unos 0,1 ms.",
-		"Gives back the light the MetalFX denoiser drops, most of all in lamp-lit rooms. Automatic denoiser only. Very low cost: about 0.1 ms.", true);
+		"Devuelve la luz que pierde el filtro MetalFX, sobre todo en las salas iluminadas por lámparas. Solo con el filtro MetalFX. Coste muy bajo: unos 0,1 ms.",
+		"Gives back the light the MetalFX denoiser drops, most of all in lamp-lit rooms. MetalFX denoiser only. Very low cost: about 0.1 ms.", true);
 
 	// ---- Advanced: trials (same expected image, still being compared; the mark stays)
 	static final ShadeOption SURFACE_PATHS = ShadeOption.toggle("mcopt.shade.ptgi.test.surfacePaths", "Lava (prueba)", "Lava paths (test)",

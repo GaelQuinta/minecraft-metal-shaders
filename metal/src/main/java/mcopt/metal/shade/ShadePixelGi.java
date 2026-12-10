@@ -243,8 +243,10 @@ public final class ShadePixelGi {
 			// block its specular map, its data wins over the built-in surface (ShadeGiSurfaces).
 			materials = Live.b(GiTestKey.MATERIALS, false);
 			roughMetals |= materials && ShadePbr.strength("specular") > 0;
+			// Automatic is the compute filter: the moving-light channel, lamp changes and light detail exist only under it, and
+			// in game it was the faster of the two. MetalFX (1) only when chosen by name; without it the native side falls back.
 			frameFilter = !Live.b("mcopt.shade.ptgi.denoise", true) ? 0
-				: "compute".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 2 : 1;
+				: "metalfx".equals(Live.s("mcopt.shade.ptgi.denoiser", "auto")) ? 1 : 2;
 			int allocationFlags = (dynamic ? 1 : 0) | (frameFilter == 1 ? 0 : 2);
 			// The reference image (GiTestKey.REFERENCE) traces every pixel; the scale is in the options word, so the switch
 			// restarts the history both ways.
