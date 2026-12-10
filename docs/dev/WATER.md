@@ -292,6 +292,9 @@ more than 2 levels apart:
 Under the sealed box's water the frame is now about as dark as the cave seen from above its water. Cost: one column scan
 of at most 32 block lookups a frame, under water only (not timed).
 
+In a natural cave the light shafts under water lit the pool as well (the box's roof is in the shadow map, the rock over a
+cave's pool may not be): `mcopt.shade.vl.waterSky` gates them on the same sky light (VL.md, "Under water in a cave's pool").
+
 ## Known issues / next
 
 - (fixed on m2) Clouds in sky reflections and water reflecting water/glass: via `prevScene` (`ssrPrev`). The hit search

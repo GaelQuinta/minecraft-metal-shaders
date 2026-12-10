@@ -261,3 +261,25 @@ module compiles, and one guarded call in `mcvl.m` (`mc_gipixel_vl_traced`). Indo
 the camera's sky light, the haze and mist scatter the sun inside the traced volume where it reaches, up to their open-air
 level (`vlTracedIndoor`; `mcopt.shade.ptgi.test.shafts.indoor`, 0 = the gate as before), and `ShadeVl` keeps the air march
 running for it (one guarded read). See `docs/dev/PTGI_ISOLATION.md`.
+
+## Under water in a cave's pool: the shafts' gate (2026-12-10)
+
+Reported in game with `mcopt.shade.water.fogSky` on (WATER.md, "Daylight in a cave's water"): with the eye in a pool of a
+natural cave by day, the water still filled with a bright teal haze and shafts of sunlight.
+
+In the air the shafts are gated by the eye's sky light (`eyeLight`: smoothstep from 2.5 to 9.5 of 15), so a cave gets none.
+Under water that gate was skipped, `(f.underwater ? 1f : eye)`: the eye's sky light falls to 0 in the deep sea as in a cave's
+pool, and the sea keeps its shafts. In a sealed pool only the shadow map then stood between the march and the sun. The sealed
+box of the fogSky test, built in the sky, has its roof in the map, and there the shafts changed nothing; in the natural cave
+(rock 17 blocks and more over the water) the map let the sun in. Found with throwaway switches in one run, noon, eye in the
+pool: mean sRGB 38/54/53 as it was, 8/11/12 with `mcopt.shade.vl.strength` 0.
+
+Fix, `mcopt.shade.vl.waterSky` (true, live): under water the gate reads the larger of the eye's sky light and the sky light
+just above the water's column over the eye (`ShadeFrame.waterSkyLight`, the scan fogSky added), on the same curve. In the
+open sea that is 15 and the gate 1, as before; false = no gate under water, as before. The passes still run under water
+(`pack` keeps them for `f.underwater`), so the cost is as before (not timed).
+
+Measured in game with a test build (619ae93 with this branch, and a change to flowing water's waves from another branch,
+shared by both shots), the report's settings (Native, 2706x1440), vanilla textures, the key switched between shots of one
+run (`-Dmcbench.variantShots`), noon, eye in the pool: mean sRGB of the frame 38/54/52 with the key off, 9/13/13 on (the
+same pool at midnight, in an earlier run with another texture pack: 9 to 10 / 13 to 15 / 15 to 18).
