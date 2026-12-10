@@ -186,6 +186,13 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			uint metadata=0;
 			guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
 		}
+		// mcopt.shade.ptgi.test.edgeFade (mc_gipixel_edge_fade): with nothing traced beyond the near cube, fade from the traced
+		// light to the raster's over its last blocks, so its face shows no step. Set only without distant terrain; 0 is off.
+		float edgeFade = as_type<float>(far.info.w);
+		if (edgeFade > 0 && !guide.far) {
+			float3 inner = position - p.grid.xyz, edge = min(inner, p.grid.w - inner);
+			guide.coverage *= smoothstep(0.0, min(edgeFade, .25 * p.grid.w), min3(edge.x, edge.y, edge.z));
+		}
 		if (p.settings.y == 0 && !guide.plant && !guide.foliage && !guide.entity && !guide.far) {
 			bool fluid = false, keepRaster = false;
 			float3 own = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid,

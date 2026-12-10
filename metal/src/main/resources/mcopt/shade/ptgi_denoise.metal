@@ -63,6 +63,34 @@ static float giDetailStop(float3 a, float3 b, float errorA, float errorB, bool e
 	}
 	return exp(-stop);
 }
+// mcopt.shade.ptgi.test.youngClamp (mc_gipixel_young_clamp; giFilterYoung in mcgifilter.h builds the temporal kernel with
+// this constant set, and gi_young_excess below). A young history (a reset, a texel newly revealed, a model or entity, which
+// keeps 80 frames at most and 32 while it moves) takes each new path at a large share, so one rare bright path shows as a
+// speck for seconds, and in its first frames the spatial seed and the wide spatial steps spread it into a disc. Cutting
+// such a path loses light: where a room is lit by the bounce of a small lit patch most of its light comes from such paths,
+// and a plain clamp (the fresh sample limited as below) took 28% of that room's light and 38% of the patches' own, and
+// 3.5% at the night porch (GI_YOUNG_ONLY). So the bright part is shared out instead:
+//   - gi_young_excess: a fresh sample above GI_YOUNG_SPREAD over the strength times the second brightest fresh sample of
+//     its surface in the 3x3 (its own counts) gives up what is above, times its youth y = 1 - (n - 1) / (GI_YOUNG_AGE - 1)
+//     for the history of n frames it is about to take (giYoungAge: estimated from the previous history before the temporal
+//     pass), so a block face's settled history (from GI_YOUNG_AGE frames on) gives up nothing. Anything real at least two
+//     samples wide (light through a one-block window, a lamp's pool, a thin gap seen as a line) has a neighbour as bright
+//     and keeps it;
+//   - gi_filter_temporal: every texel takes its fresh sample less what it gives up plus equal shares of what every texel
+//     of its surface within GI_YOUNG_REACH texels gives up, itself included, each divided by the number of texels that take
+//     from it. The giver's youth travels with its part, so the takers gain exactly what the giver loses whatever their own
+//     ages, and the frame's light is kept, only moved by up to three texels. Its seed taps take their sample less what they
+//     give up plus this texel's shares. Each texel then enters its history at its own weight, so the accumulated image
+//     keeps the light only approximately where ages differ. While the view moves the history is held at 32 to 64 frames,
+//     so the sharing stays partly on (y about .5 to .75); the hue of an excess is kept.
+// In the fixture's scenes it cuts the specks of the first 64 frames by 57% to 74% and moves the mean by under 0.3%; where
+// neighbouring histories have different ages the frame's light changes by under 0.03% (GI_YOUNG_ONLY's conservation cases).
+// Undefined, every branch on giYoung is compiled out and the kernel is the one without it.
+constant bool giYoungSwitch [[function_constant(52)]];
+constant bool giYoung = is_function_constant_defined(giYoungSwitch) && giYoungSwitch;
+constant float GI_YOUNG_AGE = 128.;
+constant float GI_YOUNG_SPREAD = 2.;
+constant int GI_YOUNG_REACH = 3;
 // A spatial step's input is empty where its alpha says so: the history length from the temporal pass (step 1), then
 // 1 + sigma, or with the detail switch the standard error itself, which is never stored as zero.
 static bool giFilterEmpty(float alpha, uint step) {
@@ -276,6 +304,99 @@ static float giLightEditHistory(float3 local, float3 normal, float mean, constan
 	}
 	return share > least ? 1. + allowance * GI_LIGHT_EDIT_LEFT / (share - least) : 1e9;
 }
+// giYoung: the seed's surface tests (class, normal, plane; not the partial blocks' strips), symmetric, so a texel shares
+// out only to those that take from it. The cheap tests first.
+struct GiYoungTexel {
+	float4 n; // the normal, and the receiver class
+	float3 position;
+};
+static GiYoungTexel giYoungTexel(uint2 xy, constant GiPixelParams &p, texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
+	GiYoungTexel t;
+	t.n = float4(normals.read(xy));
+	t.position = giFilterPosition(xy, depths.read(xy).x, p, t.n.w);
+	t.n.w = giReceiverClass(t.n.w);
+	return t;
+}
+static bool giYoungSame(GiYoungTexel a, uint2 uv, constant GiPixelParams &p, texture2d<half, access::read> raw,
+                        texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
+	float4 n = float4(normals.read(uv));
+	if (giReceiverClass(n.w) != a.n.w || dot(a.n.xyz, n.xyz) < .94 || raw.read(uv).a < .5) return false;
+	float3 delta = giFilterPosition(uv, depths.read(uv).x, p, n.w) - a.position;
+	return max(abs(dot(delta, a.n.xyz)), abs(dot(delta, n.xyz))) < .06;
+}
+static float3 giYoungLight(uint2 xy, uint separateHand, texture2d<half, access::read> raw, texture2d<half, access::read> albedo,
+                           texture2d<half, access::read> handDirect) {
+	float3 light = float3(raw.read(xy).rgb);
+	if (separateHand) light = max(0., light - float3(handDirect.read(xy).rgb));
+	return giIncidentLight(light, float3(albedo.read(xy).rgb));
+}
+// The giver's youth y = 1 - (n - 1) / (GI_YOUNG_AGE - 1) for the history of n frames gi_filter_temporal will give it,
+// estimated before that pass: the count of the previous history at the reprojected texel plus one, where that texel held
+// the same surface (else 1: a reset, a reactive or newly revealed texel), capped as a moving view caps it. Only how much
+// is shared out depends on it, never whether the light is kept: givers and takers read the same value.
+static float giYoungAge(uint2 xy, uint2 size, constant GiPixelParams &p, uint reset, float2 jitterMotion, GiYoungTexel self,
+                        texture2d<half, access::read> motion, texture2d<half, access::read> reactive,
+                        texture2d<half, access::read> oldColor, texture2d<uint, access::read> oldSurface) {
+	float reactivity = float(reactive.read(xy).x);
+	if (reset || reactivity >= .999) return 1;
+	float2 velocity = float2(motion.read(xy).xy);
+	float2 displacement = abs(velocity - jitterMotion);
+	float travel = max(displacement.x, displacement.y);
+	int2 at = int2(floor(float2(xy) + velocity - (1 - smoothstep(.025, .25, travel)) * jitterMotion + .5));
+	float3 pos = self.position;
+	if (self.n.w == 1 && p.movers.y) pos -= giEntityTranslation(pos, p);
+	float4 old = p.prevViewProj * float4(pos, 1);
+	if (any(at < 0) || any(at >= int2(size)) || old.w <= 0 || !giFilterAccept(oldSurface.read(uint2(at)).x, self.n, old.z / old.w)) return 1;
+	float count = min(1 + float(oldColor.read(uint2(at)).a), mix(GI_YOUNG_AGE, 2., reactivity));
+	count = min(count, mix(GI_YOUNG_AGE, 32., smoothstep(.03, .5, travel)));
+	return saturate(1 - (count - 1) / (GI_YOUNG_AGE - 1));
+}
+// The part of each fresh sample over its bound that it gives up (its excess times its youth), and one over the number of
+// texels it is shared among.
+kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant float &strength [[buffer(1)]], constant uint &separateHand [[buffer(2)]],
+                            constant uint &reset [[buffer(3)]], constant float2 &jitterMotion [[buffer(4)]],
+                            texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
+                            texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
+                            texture2d<half, access::read> handDirect [[texture(4)]], texture2d<half, access::write> excess [[texture(5)]],
+                            texture2d<half, access::read> motion [[texture(6)]], texture2d<half, access::read> reactive [[texture(7)]],
+                            texture2d<half, access::read> oldColor [[texture(8)]], texture2d<uint, access::read> oldSurface [[texture(9)]],
+                            uint2 xy [[thread_position_in_grid]]) {
+	uint2 size = uint2(p.screen.zw);
+	if (any(xy >= size)) return;
+	if (raw.read(xy).a < .5) {
+		excess.write(half4(0), xy);
+		return;
+	}
+	const float3 luma = float3(.2126, .7152, .0722);
+	GiYoungTexel self = giYoungTexel(xy, p, normals, depths);
+	float3 own = giYoungLight(xy, separateHand, raw, albedo, handDirect);
+	float level = dot(own, luma), brightest = level, next = 0;
+	// The bound needs only a fair neighbourhood: the class and normal decide it, without the plane test or the held light.
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		int2 tap = int2(xy) + int2(x, y);
+		if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;
+		uint2 uv = uint2(tap);
+		float4 sample = float4(raw.read(uv)), normal = float4(normals.read(uv));
+		if (sample.a < .5 || giReceiverClass(normal.w) != self.n.w || dot(self.n.xyz, normal.xyz) < .94) continue;
+		float l = dot(giIncidentLight(sample.rgb, float3(albedo.read(uv).rgb)), luma);
+		next = max(next, min(l, brightest));
+		brightest = max(brightest, l);
+	}
+	float bound = GI_YOUNG_SPREAD / max(strength, 1e-3) * next;
+	float young = level <= bound ? 0. : giYoungAge(xy, size, p, reset, jitterMotion, self, motion, reactive, oldColor, oldSurface);
+	if (young <= 0) {
+		excess.write(half4(0), xy);
+		return;
+	}
+	// Only a texel with an excess counts those it shares it among (a texel without one is read by no one).
+	float sharers = 1;
+	for (int y = -GI_YOUNG_REACH; y <= GI_YOUNG_REACH; y++) for (int x = -GI_YOUNG_REACH; x <= GI_YOUNG_REACH; x++) {
+		int2 tap = int2(xy) + int2(x, y);
+		if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;
+		sharers += float(giYoungSame(self, uint2(tap), p, raw, normals, depths));
+	}
+	excess.write(half4(half3(min(own * (1 - bound / level) * young, 60000.)), half(1 / sharers)), xy);
+}
 kernel void gi_filter_temporal(
     constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]], constant uint &alternateMode [[buffer(7)]],
     constant uint &separateHand [[buffer(4)]], constant float &steadyLimit [[buffer(6)]],
@@ -287,7 +408,7 @@ kernel void gi_filter_temporal(
     texture2d<uint, access::read> oldSurface [[texture(8)]], texture2d<half, access::write> color [[texture(9)]],
     texture2d<half, access::write> moments [[texture(10)]], texture2d<uint, access::write> surface [[texture(11)]],
     texture2d<half, access::read> handDirect [[texture(12)]], texture2d<uint, access::read_write> alternate [[texture(13)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    texture2d<half, access::read> youngExcess [[texture(14), function_constant(giYoung)]], uint2 xy [[thread_position_in_grid]]) {
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
 	float4 sample = float4(raw.read(xy));
@@ -470,6 +591,28 @@ kernel void gi_filter_temporal(
 			historyFast = fastWeight > 0 ? previousFast / fastWeight : 0;
 		}
 	}
+	// giYoung: every texel takes its fresh sample less what it gives up, plus its shares of what the texels of its surface
+	// around it give up. Each giver's part already carries its own youth (gi_young_excess), so what the takers gain is
+	// exactly what the giver loses, whatever the takers' ages: the frame's light is kept.
+	float3 youngShares = 0;
+	if (giYoung) {
+		GiYoungTexel self = {float4(n.xyz, n.w), position};
+		float4 mine = float4(youngExcess.read(xy));
+		youngShares = mine.rgb * mine.a;
+		for (int y = -GI_YOUNG_REACH; y <= GI_YOUNG_REACH; y++) for (int x = -GI_YOUNG_REACH; x <= GI_YOUNG_REACH; x++) {
+			int2 tap = int2(xy) + int2(x, y);
+			if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;
+			float4 share = float4(youngExcess.read(uint2(tap)));
+			if (all(share.rgb == 0) || !giYoungSame(self, uint2(tap), p, raw, normals, depths)) continue;
+			youngShares += share.rgb * share.a;
+		}
+		if (any(mine.rgb > 0) || any(youngShares > 0)) {
+			estimate = max(estimate - mine.rgb, 0.) + youngShares;
+			float level = dot(estimate, float3(.2126, .7152, .0722));
+			second = level * level;
+			daylight = saturate(2. - sample.a) * level;
+		}
+	}
 	// GI_TRY_FILTER keeps a second, four-frame mean of this texel's fresh rays beside its
 	// history. Both estimate the same light, whatever the noise looks like, so they part only
 	// when the light changes: a lamp moved, dimmed or went away. The history then restarts
@@ -516,6 +659,9 @@ kernel void gi_filter_temporal(
 			float3 incoming = neighbor.rgb;
 			if (separateHand) incoming = max(0., incoming - float3(handDirect.read(uv).rgb));
 			float3 irradiance = giIncidentLight(incoming, float3(tapMaterial.rgb));
+			// giYoung: a tap's own shares are not gathered; this texel's stand in for them, so the seed keeps the light.
+			if (giYoung)
+				irradiance = max(irradiance - float3(youngExcess.read(uv).rgb), 0.) + youngShares;
 			float luma = dot(irradiance, float3(.2126, .7152, .0722));
 			sum += w * irradiance;
 			sumSecond += w * luma * luma;

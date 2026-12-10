@@ -69,6 +69,10 @@ struct GiLight {
 };
 struct GiLightBin {float cdf,probability;uint first,count;};
 struct GiLightReference {uint index;float cdf;};
+// mcopt.shade.ptgi.test.look.reach: the strength (0 off), the power of a level-15 light's brightest channel, the author's cave
+// look at its strength (ShadeLook dt.z, 0 off), his cave torch tint and pool curve (shade_m2.metal, GiLampReach), whether bounce
+// vertices take the gain too (look.reach.bounces; 0: the visible surface only), the grid side.
+struct GiReach { float strength, unit, cave, poolLinear; float3 tint; float poolBase; float bounces; uint side; };
 struct GiLightSampler {
 	device const GiLight *lights;
 	device const GiLightBin *bins;
@@ -92,6 +96,9 @@ struct GiLightSampler {
 	// mcopt.shade.ptgi.test.leafLight (ptgi.metal GI_LEAF_LIGHT): the leaves' transmitted share at most, from the author's Leaf
 	// light setting; set only with its function constant (67), nothing reads it otherwise.
 	float leafTransmit;
+	// mcopt.shade.ptgi.test.look.reach (giReachGain, ptgi_emitters.metal): all zero, the switch off, unless the diffuse kernel
+	// sets it from the frame (giReachOf).
+	GiReach reach;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -129,7 +136,7 @@ struct GiPixelParams {
 	uint4 control;
 	float4 screen, settings;
 	uint4 movers;
-	float4 moverBounds[32 * 3];
+	float4 moverBounds[32 * 3]; // xyz; the w of [0..8] carry mcopt.shade.ptgi.test.look.reach (giReachOf, GiLampReach)
 	float4 moving;
 	float4 environment;
 	float4 conductor;

@@ -47,6 +47,76 @@ static float3 giFaceNormal(uint face) {
 	n[face / 2] = (face & 1u) ? 1.0 : -1.0;
 	return n;
 }
+// mcopt.shade.ptgi.test.look.reach (GiLampReach.java, docs/dev/PTGI_ISOLATION.md): placed light reaches as far as the
+// author's block light. His light at a surface is a curve of the light level, which falls by one per block from the lamp:
+// F((level - d) / 15) with shadeDlCurve, the curve his terrain and dynamic lights share and the trace's held lights already
+// use; the trace's is the physical (level / 15)^2 over d^2 times the receiver's cosine. Every estimator that brings a placed
+// light's emission to a receiver (light samples, BSDF hits, the point, group and adjacent estimators, at every bounce)
+// multiplies it by the same gain, a function of the receiver and the light alone, so the MIS weights stay those of one
+// integrand and shadows and colour follow. By default only the visible surface takes it (its light samples and the BSDF
+// hits of its paths' first segment; giPixelIncoming): his curve is all the light his surfaces get, and the trace's bounce
+// comes on top of it, already more than his curve far from a lamp in a closed room; look.reach.bounces gives every vertex the
+// gain, so bounced light grows with it too. The gain is his curve over the trace's unoccluded light on a face turned
+// toward the light, with the receiver's cosine counted down to GI_REACH_GRAZE (floors far from a lamp see it at a grazing
+// angle, his light has no cosine), never below 1 (light the trace sends further than he does stays) and at most GI_REACH_CAP,
+// both limits rounded over GI_REACH_KNEE and GI_REACH_CAP_KNEE (giReachRatio). The gained light is then the larger of the
+// trace's and his, rounded: it falls with the distance wherever both do, for every level and strength, with no kink. Near a
+// lamp the trace's hot core is above his curve, so the gain there is exactly 1. The level comes from the light's power: (level / 15)^2 = its brightest
+// channel over a level-15 light's (reach.unit), exact for the placed-light rule (GiLampLight.plain); emission-map surfaces (codes 2 and 3) are left alone. With the author's cave
+// look on, a receiver in a cave (his shadeCaveSurface: the cave look's strength, faded out by sky light 0 to 5) takes his cave
+// torch tint and pool curve (shadeCaveTorchTint, shadeCaveTorchCurve), read from shade_m2.metal by GiLampReach, from the lamp
+// on. The strength blends the gain from 1; at 0 nothing is evaluated and the frames are those without the switch.
+constant float GI_REACH_CAP = 12, GI_REACH_GRAZE = .15, GI_REACH_KNEE = .25, GI_REACH_CAP_KNEE = 4;
+// The gain from the ratio R of his light to the trace's: min(R, cap), then max(1, that), each corner replaced by a parabola
+// tangent to both sides (C1). Both pieces are increasing and never above R times their slope's complement, so the trace's light
+// times the gain (a rounded max(trace, min(his, cap x trace))) falls wherever the trace's and his do (no ring round a lamp).
+static float giReachRatio(float ratio) {
+	float x = ratio - GI_REACH_CAP + GI_REACH_CAP_KNEE;
+	if (x > 0) ratio = x >= 2 * GI_REACH_CAP_KNEE ? GI_REACH_CAP : ratio - x * x / (4 * GI_REACH_CAP_KNEE);
+	x = ratio - 1 + GI_REACH_KNEE;
+	if (x <= 0) return 1;
+	return x >= 2 * GI_REACH_KNEE ? ratio : 1 + x * x / (4 * GI_REACH_KNEE);
+}
+static GiReach giReachOf(constant GiPixelParams &p) {
+	// GiLampReach.put: the w of the first nine mover bounds, which the movers' writer and readers leave alone (xyz only)
+	float4 a = float4(p.moverBounds[0].w, p.moverBounds[1].w, p.moverBounds[2].w, p.moverBounds[3].w);
+	float4 b = float4(p.moverBounds[4].w, p.moverBounds[5].w, p.moverBounds[6].w, p.moverBounds[7].w);
+	if (!(a.x > 0) || !(a.y > 0)) return {};
+	return {saturate(a.x), a.y, saturate(a.z), a.w, b.xyz, b.w, p.moverBounds[8].w, uint(p.grid.w)};
+}
+// The author's cave factor at a receiver, from the sky light of the air cell in front of it (1 outside the volume).
+static float giReachCave(float3 receiver, float3 normal, thread const GiReach &r, GiGrid cells) {
+	if (r.cave <= 0) return 0;
+	int3 air = int3(floor(receiver + .5 * normal));
+	float sky = any(air < 0) || any(air >= int(r.side)) ? 1. : cells[giIndex(uint3(air), r.side)].sky.x;
+	return r.cave * (1 - smoothstep(0., 5. / 15., sky));
+}
+static float3 giReachTint(float cave, thread const GiReach &r) { return mix(float3(1), r.tint, cave); }
+static float3 giReachGain(float3 receiver, float3 normal, GiLight l, thread const GiReach &r, GiGrid cells) {
+	// An emission-map surface (a pack's map or a built-in mask, codes 2 and 3) has no light level: unchanged.
+	if (uint(l.power.w) & 65536u) return 1;
+	float3 toReceiver = receiver - l.position.xyz;
+	float d2 = dot(toReceiver, toReceiver), d = sqrt(d2);
+	float q = saturate(max(l.power.r, max(l.power.g, l.power.b)) / r.unit);
+	if (q <= 0 || d < 1e-4) return 1;
+	float b = saturate((15 * sqrt(q) - d) / 15);
+	float base = shadeDlCurve(b), cave = giReachCave(receiver, normal, r, cells);
+	float pool = b * b * (r.poolBase + (1 - r.poolBase) * b * b * b) + r.poolLinear * b * (1 - b);
+	float target = mix(base, max(base, pool), cave);
+	float3 u = toReceiver / d;
+	float facing = 1;
+	if (l.position.w > 0 && l.distribution.w > 0) {
+		// a finite emitter: its exposed faces' area projected toward the receiver, at the surface gain
+		uint mask = uint(l.distribution.w);
+		float area = 0;
+		for (uint face = 0; face < 6; face++)
+			if (mask & (1u << face)) area += max(((face & 1u) ? 1. : -1.) * u[face / 2], 0.) * giFaceArea(l, face);
+		facing = GI_SURFACE_POWER * area;
+	}
+	float traced = q * facing * max(-dot(normal, u), GI_REACH_GRAZE) / max(d2, .25);
+	float scalar = giReachRatio(target / max(traced, 1e-20));
+	return mix(float3(1), giReachTint(cave, r) * scalar, r.strength);
+}
 // Packed tables store the cumulative probability of an 8x8 partition in sprite
 // space. Per-face metadata supplies the CDF only for full, isometric sprite mappings.
 static uint giFaceDistribution(GiLight l, uint face, GiGrid cells, thread const GiLightSampler &sampler,
@@ -287,6 +357,7 @@ static float3 giHitEmission(uint cell, float3 origin, float3 receiverNormal, flo
 		pdf*=pointDensity;
 	}
 	float3 power = giEmitterPower(l, hit, normal, cells, sampler);
+	if (sampler.reach.strength > 0) power *= giReachGain(origin, receiverNormal, l, sampler.reach, cells);
 #if defined(GI_AREA_NEE_ONLY)
 	return 0; // Independent test estimator: direct-light samples carry all emission.
 #elif defined(GI_AREA_BSDF_ONLY)
@@ -390,11 +461,11 @@ static GiDirectSample giGroupLight(uint3 lower, uint3 upper, device const ushort
 	while (x + 1 < width && target >= weights[x]) {
 		target -= weights[x++];
 	}
-	uint member = y * width + x;
-	GiLight light = lights[indices ? indices[member] : member];
+	uint member = y * width + x, index = indices ? indices[member] : member;
+	GiLight light = lights[index];
 	float3 d = light.position.xyz - origin;
 	float distance = length(d);
-	return {light.power.rgb * total, d / distance, distance, 0, 0u};
+	return {light.power.rgb * total, d / distance, distance, 0, 0u, index};
 }
 static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightSampler &sampler,
                                        bool area, GiPortalGuide guide, thread uint &rng, GiGrid cells, GiScatter scatter,
@@ -517,6 +588,7 @@ static GiDirectSample giStaticProposal(float3 p, float3 n, thread const GiLightS
 		scale*=giMis(selection*cameraAreaPdf,lightAreaPdf);
 	}
 	float3 value = response*emitted*scale;
+	if (sampler.reach.strength > 0) value *= giReachGain(p, n, l, sampler.reach, cells);
 	return {value,direction,dist,0,count==1 && !surface ? 0x8000u : 0u, sourceIndex, dot(value,float3(.2126,.7152,.0722))*selection, selection};
 }
 // The receiver table nominates a point or a coplanar group. Its contribution
@@ -550,7 +622,7 @@ static uint giLocalPoint(float3 origin, float3 normal, thread const GiLightSampl
 	float cosine = dot(normal, direction);
 	float scale=cosine/max(d2,.25);
 
-	point = {light.power.rgb * scale, direction, distance, 0, 0u};
+	point = {light.power.rgb * scale, direction, distance, 0, 0u, index};
 	return index;
 }
 struct GiShadowEdit {
@@ -697,6 +769,8 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			point = giGroupLight(uint3(sampler.lights[0].position.xyz), uint3(sampler.lights[count-1].position.xyz),
 			                     nullptr, sampler.lights, origin, normal, pick);
 			group.upperCount = count << 24;
+			if (sampler.reach.strength > 0 && any(point.value > 0))
+				point.value *= giReachGain(origin, normal, sampler.lights[point.sourceIndex], sampler.reach, cells);
 		} else if ((sample.active || pairIndirect) && scatter.strength == 0 && (cameraAreaPdf == 0 || GI_SURFACE_PATHS)) {
 			// A vertex that light subpaths can reach (cameraAreaPdf > 0) keeps the ordinary single proposal, whose weights
 			// those subpaths' densities match. Under surface light paths no subpath starts at a point light, so the point
@@ -704,6 +778,10 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			excluded = giAdjacentPoint(origin, normal, uint(p.grid.w), sampler, sample, rng, excludedSecond, point);
 			bool adjacent = excluded != ~0u;
 			if (!adjacent) excluded = giLocalPoint(origin, normal, sampler, sample, rng, group, point);
+			// look.reach: the member, point or adjacent lamp this estimate traces (chosen without the gain, which only
+			// reweights it)
+			if (sampler.reach.strength > 0 && any(point.value > 0))
+				point.value *= giReachGain(origin, normal, sampler.lights[point.sourceIndex], sampler.reach, cells);
 			if (sample.active && (adjacent || group.upperCount) && any(point.value > 0)) {
 				adjacentLight = point.value * giLightVisibility(origin, point.direction, point.distance, 0,
 					scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, point.shadowBit, actorShadow, edit);
@@ -924,6 +1002,10 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 	uint movingCount = popcount(candidates.x) + popcount(candidates.y);
 	bool exact = selected<=0 && movingCount<=2;
 	float3 result = adjacentLight;
+	// look.reach with the author's cave look: his raster tints held and entity lights in caves too (shadeCaveDynamicColor);
+	// their curve is already his
+	bool caveTinted = sampler.reach.strength > 0 && sampler.reach.cave > 0;
+	float3 caveTint = caveTinted ? mix(float3(1), giReachTint(giReachCave(origin, normal, sampler.reach, cells), sampler.reach), sampler.reach.strength) : 1;
 	for (uint word = 0; word < 2; word++) {
 		uint mask = candidates[word];
 		while (mask) {
@@ -942,6 +1024,7 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			float unused;
 			float3 response=giScatterResponse(origin,normal,direction,guide,scatter,unused);
 			float3 value = response * lamp.color.rgb * p.moving.rgb * (moving.params.y * shadeDlCurve(level) * cosine * saturate(cutoff - distance));
+			if (caveTinted) value *= caveTint;
 			float weight = dot(value, float3(.2126, .7152, .0722));
 			if (weight <= 0) continue;
 			float lampReactivity = lamp.shape.w, lampPower = moving.powerChange[index];

@@ -10,9 +10,12 @@ static void giFilterReleaseImages(GiComputeFilter *f) {
 	[f->scratch release];
 	f->scratch = nil;
 	[f->alternate release]; f->alternate = nil;
+	[f->youngExcessImage release];
+	f->youngExcessImage = nil;
 	f->alternateActive = f->alternateTried = false;
 	f->read = 0;
 }
+static void giFilterYoungCompile(GiPixel *s, bool detail);
 // Kernels only, no images: the preparation worker calls this before the tracer is handed over.
 static void giFilterCompile(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
@@ -23,6 +26,7 @@ static void giFilterCompile(GiPixel *s) {
 	if (f->spatialFunction) f->spatial = [s->device newComputePipelineStateWithFunction:f->spatialFunction error:&error];
 	if (!f->temporal || !f->spatial)
 		fprintf(stderr, "[mcopt] GI compute denoiser: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
+	giFilterYoungCompile(s, false); // (mcopt.shade.ptgi.test.youngClamp is on by default: built here, off the render thread)
 }
 // mcopt.shade.ptgi.test.detail (GI_TEST_DETAIL): the filter kernels specialized with function constant 57. Compiled on the
 // first frame that asks for them, on the render thread (a one-off pause); without them the frame keeps the usual kernels.
@@ -44,6 +48,51 @@ static bool giFilterDetail(GiPixel *s) {
 		giStall(start);
 	}
 	return f->temporalDetail && f->spatialDetail;
+}
+// mcopt.shade.ptgi.test.youngClamp: a young history's lone bright paths shared out over their surface (ptgi_denoise.metal
+// giYoung), at the strength given; 0 (the default) leaves the kernels without it. Read live: neither the history nor its
+// layout changes, so a toggle keeps the lighting history.
+void mc_gipixel_young_clamp(GiPixel *s, float strength) {
+	s->youngClamp = isfinite(strength) && strength > 0 ? fminf(strength, 16) : 0;
+}
+// The temporal kernel with function constant 52 set, and 57 as the detail switch has it, and the kernel gi_young_excess.
+// Without the detail switch they are built with the other filter kernels (giFilterCompile, on the preparation worker in
+// the game); with it on the first frame that asks for them, on the render thread (a one-off pause), as the detail kernels.
+static void giFilterYoungCompile(GiPixel *s, bool detail) {
+	GiComputeFilter *f = &s->filter;
+	NSError *error = nil;
+	if (!f->youngKernelsTried) {
+		f->youngKernelsTried = true;
+		id<MTLFunction> excess = [[s->rayLibrary newFunctionWithName:@"gi_young_excess"] autorelease];
+		if (excess) f->youngExcess = [s->device newComputePipelineStateWithFunction:excess error:&error];
+		if (!f->youngExcess)
+			fprintf(stderr, "[mcopt] GI compute denoiser, young clamp kernels: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
+	}
+	if (!f->youngTried[detail]) {
+		f->youngTried[detail] = true;
+		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
+		bool on = true;
+		[constants setConstantValue:&on type:MTLDataTypeBool atIndex:52];
+		if (detail) [constants setConstantValue:&on type:MTLDataTypeBool atIndex:57];
+		id<MTLFunction> temporal = [[s->rayLibrary newFunctionWithName:@"gi_filter_temporal" constantValues:constants error:&error] autorelease];
+		if (temporal) f->temporalYoung[detail] = [s->device newComputePipelineStateWithFunction:temporal error:&error];
+		if (!f->temporalYoung[detail])
+			fprintf(stderr, "[mcopt] GI compute denoiser, young clamp kernel: %s\n", error.localizedDescription.UTF8String ?: "missing kernel");
+	}
+}
+// The kernels and the excess image for this frame, or nil to draw without the switch.
+static id<MTLComputePipelineState> giFilterYoung(GiPixel *s, bool detail) {
+	GiComputeFilter *f = &s->filter;
+	if (!f->youngKernelsTried || !f->youngTried[detail]) {
+		uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); // (a render-thread compile: the hitch counter counts it)
+		giFilterYoungCompile(s, detail);
+		giStall(start);
+	}
+	if (!f->youngExcessImage) {
+		MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		f->youngExcessImage = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, rw, @"GI young samples' excess");
+	}
+	return f->youngExcess && f->youngExcessImage ? f->temporalYoung[detail] : nil;
 }
 static bool giFilterBuild(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
@@ -182,13 +231,29 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	                              f->color[i], f->moments[i], f->surface[i], f->color[j], f->moments[j], f->surface[j], f->scratch};
 	MTLSize grid = MTLSizeMake(s->w, s->h, 1), group = MTLSizeMake(8, 8, 1);
 	const bool detail = s->detailWanted && giFilterDetail(s);
-	[c setComputePipelineState:detail ? f->temporalDetail : f->temporal];
-	[c setBytes:p length:sizeof(*p) atIndex:0];
-	[c setBytes:&reset length:sizeof(reset) atIndex:1];
+	id<MTLComputePipelineState> young = s->youngClamp > 0 ? giFilterYoung(s, detail) : nil;
 	// Projection jitter is real reprojection motion, but it does not move the camera.
 	simd_float2 jitter = giProjectionJitter(p);
 	simd_float2 jitterMotion = reset ? (simd_float2){0, 0} : giFilterJitterMotion(s, p);
 	s->previousComputeJitter = jitter;
+	if (young) {
+		// mcopt.shade.ptgi.test.youngClamp: each fresh sample's excess over its neighbourhood times the youth of the history
+		// it will take (from the old history bank, read before the temporal pass writes the other), then shared out around it.
+		id<MTLTexture> fresh[] = {s->raw, s->diffuse, s->normal, s->depth, f->scratch, f->youngExcessImage, s->motion, s->reactive,
+		                          f->color[i], f->surface[i]};
+		[c setBytes:p length:sizeof(*p) atIndex:0];
+		[c setBytes:&s->youngClamp length:sizeof(s->youngClamp) atIndex:1];
+		[c setBytes:&s->separatedHand length:sizeof(s->separatedHand) atIndex:2];
+		[c setBytes:&reset length:sizeof(reset) atIndex:3];
+		[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:4];
+		[c setTextures:fresh withRange:NSMakeRange(0, 10)];
+		[c setComputePipelineState:f->youngExcess];
+		[c dispatchThreads:grid threadsPerThreadgroup:group];
+	}
+	[c setComputePipelineState:young ?: detail ? f->temporalDetail : f->temporal];
+	if (young) [c setTexture:f->youngExcessImage atIndex:14];
+	[c setBytes:p length:sizeof(*p) atIndex:0];
+	[c setBytes:&reset length:sizeof(reset) atIndex:1];
 	[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:2];
 	// Keep registered block planes independent of both the moving camera and the
 	// current ray volume. Low integer bits retain partial-block precision worldwide.

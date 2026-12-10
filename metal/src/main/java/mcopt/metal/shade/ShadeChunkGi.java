@@ -141,7 +141,8 @@ final class ShadeChunkGi {
 		boolean foldPlants = Live.b("mcopt.shade.ptgi.meadowPairs", true);
 		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
 		boolean dimensionLights = GiDimensions.updateLights(); // the switch's placed light colours
-		if (dimensionLights || capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
+		boolean glassChanged = ShadeGiMaterials.updateGlass(); // look.glassTint
+		if (glassChanged || dimensionLights ||capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
 			pbrStrength != emission || waterChanged || lampsChanged || captureModels != architecture) {
 			architecture = captureModels;
 			meadow = capturePlants;

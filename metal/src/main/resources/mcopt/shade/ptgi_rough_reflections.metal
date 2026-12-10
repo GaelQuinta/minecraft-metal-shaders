@@ -475,7 +475,23 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		bool metal = giSurfaceMetal(builtin);
 		float3 albedo = float3(mat.rgb);
 		if (metal) f0 = min(f0 * clamp(giRoughLuminance(albedo) / max(giRoughLuminance(faceAlbedo), .01), .5, 1.5), 1.0);
+		// A rough dielectric (above .25: the polished stones, quartz, mud) is treated as the raster treats a labPBR one in
+		// its environment term (terrain_own.metal): the view's cosine floored at .05, and the reflected light blurred toward
+		// the ambient sky (p.sky, his ambientSky) by saturate(1.4 roughness), both as far as the pixel is open to the sky
+		// (the sky light of the air cell in front of it: 0 under a roof and in the Nether, where the traced reflection is
+		// left as traced), here only ever dimmed toward it. Glossy classes and metals keep the plain view and the traced
+		// reflection. (blurRate 0 keeps the traced reflection whole.)
+		const float blurRate = 1.4;
+		bool rough = !metal && builtin.w > .25;
 		float facing = saturate(dot(guide.normal, normalize(-position)));
+		if (rough) {
+			facing = max(facing, .05);
+			int side = int(p.grid.w);
+			int3 air = int3(floor(position - p.grid.xyz + guide.normal * .5));
+			float open = any(air < 0) || any(air >= side) ? 0.0 : saturate(giGrid(cellStorage)[giIndex(uint3(air), uint(side))].sky.x);
+			float seen = giRoughLuminance(sum.rgb), ambient = giRoughLuminance(max(p.sky.rgb, 0.0)) * open;
+			sum.rgb *= mix(1.0, min(1.0, ambient / max(seen, 1e-6)), saturate(blurRate * builtin.w) * open);
+		}
 		float3 F = f0 + (max(float3(1 - builtin.w), f0) - f0) * pow(1 - facing, 5.0);
 		// The block stays the mod's block with a reflection on it: the reflection replaces a share k of the raster's
 		// colour, its Fresnel reflectance but at most GI_ROUGH_BUILTIN_CAP at normal incidence (rising to all of it at
@@ -486,6 +502,8 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		float cap = GI_ROUGH_BUILTIN_CAP + (1 - GI_ROUGH_BUILTIN_CAP) * pow(1 - facing, 5.0);
 		// A dielectric's share fades with roughness as the raster's environment reflection does (terrain_own.metal's
 		// envRoughVis): polished basalt and tuff keep under a third of it, the glossy classes all; a metal keeps it all.
+		// (For a dielectric the cap never binds: F stays under 1 - roughness at grazing, so k is the raster's own
+		// F_env x envRoughVis.)
 		float k = min(giRoughLuminance(F), cap) * (metal ? 1.0 : 1.0 - smoothstep(.25, .72, builtin.w));
 		float3 tint = metal ? albedo : F / max(giRoughLuminance(F), 1e-6);
 		float3 reflected = sum.rgb * tint * k * gpu[44];

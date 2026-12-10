@@ -304,6 +304,16 @@ final class ShadeGiMaterials {
 			.putFloat(offset + 4, waterDensity[1][(tint >> 8) & 255]).putFloat(offset + 8, waterDensity[2][tint & 255]);
 	}
 
+	private static boolean paneTint; // mcopt.shade.ptgi.test.look.glassTint (GiGlassTint)
+
+	/** Reads look.glassTint; true when it changed, so the cells must be written again. */
+	static boolean updateGlass() {
+		boolean on = Live.b(GiGlassTint.KEY, false);
+		if (on == paneTint) return false;
+		paneTint = on;
+		return true;
+	}
+
 	// The glass is transparent to hardware intersection queries. Store its optical density
 	// separately so shadow rays and diffuse continuation can integrate the distance inside it.
 	static void writeGlass(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
@@ -328,7 +338,8 @@ final class ShadeGiMaterials {
 		}
 		boolean wet = pane && flag(state, CrossCollisionBlock.WATERLOGGED);
 		if (!wet && density[0] + density[1] + density[2] == 0) return;
-		cells.putFloat(offset, density[0]).putFloat(offset + 4, density[1]).putFloat(offset + 8, density[2]);
+		float k = GiGlassTint.scale(pane, paneTint); // look.glassTint: a pane tints as a block (1 otherwise)
+		cells.putFloat(offset, density[0] * k).putFloat(offset + 4, density[1] * k).putFloat(offset + 8, density[2] * k);
 		cells.putFloat(offset + 24, pane ? 3 : 1);
 		if (pane) {
 			int arms = arms(state);

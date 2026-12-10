@@ -21,9 +21,13 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-enum { FR_GROUND = 32, FR_WALL_TOP = 36, FR_FAR_SIDE = 128, FR_BINS = 20, FR_FIRST_BIN = -10 };
+enum { FR_GROUND = 32, FR_WALL_TOP = 36, FR_FAR_SIDE = 128, FR_BINS = 20, FR_FIRST_BIN = -10, FR_MAX_BINS = 40 };
+// The bins' window, and whether the distant terrain is bound (the guides' far receivers): GI_EDGE_FADE widens the one and
+// clears the other; the far-range runs keep FR_BINS from FR_FIRST_BIN, with distant terrain.
+static int frBins = FR_BINS, frFirstBin = FR_FIRST_BIN;
+static bool frDistant = true;
 static const float FR_RASTER_SKY = .6f, FR_RASTER_BLOCK = .11f;
-static const float FR_EYE[3] = {32.25f, 40.1f, 20.3f}; // world; the 64-block scene's centre is within 12 blocks
+static float FR_EYE[3] = {32.25f, 40.1f, 20.3f}; // world; the 64-block scene's centre is within 12 blocks
 static const int FR_FAR_X = -96, FR_FAR_Z = -108;     // the distant terrain's corner (2-block columns)
 
 static inline float frQuant(int c) { return (c / 255.f) * (c / 255.f); } // a reflectance the distant columns store exactly
@@ -132,7 +136,7 @@ static float frGuide(const float local[3], int n, int ny, bool farRange, bool *f
 	float inside = 1e9f;
 	for (int k = 0; k < 3; k++) inside = fminf(inside, fminf(local[k], n - local[k]));
 	float t = fminf(fmaxf((inside - 1) / 2, 0), 1), weight = t * t * (3 - 2 * t);
-	bool farOk = ny >= 0; // the corridor is open to the sky; the distant terrain is bound
+	bool farOk = ny >= 0 && frDistant; // the corridor is open to the sky; the distant terrain is bound
 	*far = false;
 	if (farOk && inside < 0) {
 		*far = true;
@@ -218,8 +222,8 @@ static FrRaster frRaster(const GiPixelParams *p, int n, const int o[3], bool far
 			}
 			r.px[i].albedo = a;
 			if (kind == 1 && normal[1] == 1 && cell[0] >= 27 && cell[0] < 37) {
-				int b = cell[2] - FR_FIRST_BIN;
-				if (b >= 0 && b < FR_BINS) r.px[i].bin = b;
+				int b = cell[2] - frFirstBin;
+				if (b >= 0 && b < frBins) r.px[i].bin = b;
 			}
 			if (weight <= 0 || kind == 3) continue;
 			uint16_t guide = far ? (uint16_t)(0xc400u + ((unsigned)face << 10) + (unsigned)lroundf(weight * 1023))
@@ -270,7 +274,7 @@ static void frGrid(GiPixelParams *p, int n, const int o[3]) {
 	p->grid = (simd_float4){o[0] - FR_EYE[0], o[1] - FR_EYE[1], o[2] - FR_EYE[2], n};
 }
 // One-block bins of the floor's light (composed less the raster sun, over the albedo), luminance.
-static void frProfile(const FrRaster *r, const float *image, double bins[FR_BINS], double counts[FR_BINS]) {
+static void frProfile(const FrRaster *r, const float *image, double bins[FR_MAX_BINS], double counts[FR_MAX_BINS]) {
 	for (size_t i = 0; i < (size_t)r->w * r->h; i++) {
 		int b = r->px[i].bin;
 		if (b < 0) continue;
@@ -316,7 +320,7 @@ static void frPng(const char *path, const float *image, int w, int h, float expo
 	free(out);
 }
 typedef struct {
-	double bins[FR_BINS];
+	double bins[FR_MAX_BINS];
 	float *image; // mean composed frame
 	// Floor pixels within four blocks of the line: mean temporal spread over their own level, and the share of their
 	// frames more than 50% above it (bright specks).
@@ -326,12 +330,12 @@ typedef struct {
 static FrRun frRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p,
                    const FrRaster *r, int settle, int frames, bool reset) {
 	FrRun run = {{0}};
-	double counts[FR_BINS] = {0};
+	double counts[FR_MAX_BINS] = {0};
 	size_t count = (size_t)r->w * r->h * 4, pixelsTotal = (size_t)r->w * r->h, band = 0;
 	run.image = calloc(count, sizeof(float));
 	int *index = calloc(pixelsTotal, sizeof(int));
 	for (size_t i = 0; i < pixelsTotal; i++) {
-		int z = r->px[i].bin + FR_FIRST_BIN;
+		int z = r->px[i].bin + frFirstBin;
 		index[i] = r->px[i].bin >= 0 && z >= -4 && z < 4 ? (int)band++ : -1;
 	}
 	float *values = calloc(band * (size_t)(frames > 0 ? frames : 1), sizeof(float));
@@ -351,7 +355,7 @@ static FrRun frRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 				    (.2126f * image[4 * i] + .7152f * image[4 * i + 1] + .0722f * image[4 * i + 2]);
 		free(image);
 	}
-	for (int b = 0; b < FR_BINS; b++) run.bins[b] = counts[b] > 0 ? run.bins[b] / counts[b] : NAN;
+	for (int b = 0; b < frBins; b++) run.bins[b] = counts[b] > 0 ? run.bins[b] / counts[b] : NAN;
 	double spread = 0, bright = 0;
 	for (size_t k = 0; k < band; k++) {
 		double mean = 0, var = 0;
@@ -376,12 +380,12 @@ typedef struct {
 static FrSeam frSeam(const double *bins, const double *reference) {
 	FrSeam m = {0};
 	double level = 0, a = 0, b = 0, ra = 0, rb = 0;
-	for (int i = 0; i < FR_BINS; i++) level += reference[i] / FR_BINS;
+	for (int i = 0; i < frBins; i++) level += reference[i] / frBins;
 	m.level = level;
-	for (int i = 0; i < FR_BINS; i++) {
-		int z = i + FR_FIRST_BIN;
+	for (int i = 0; i < frBins; i++) {
+		int z = i + frFirstBin;
 		// Steps beside the line, against the reference's own (the lamps make the light vary along the corridor).
-		if (i + 1 < FR_BINS && z >= -2 && z < 2) {
+		if (i + 1 < frBins && z >= -2 && z < 2) {
 			double jump = fabs((bins[i + 1] - bins[i]) - (reference[i + 1] - reference[i])) / level;
 			if (jump > m.step) m.step = jump;
 		}
@@ -395,7 +399,7 @@ static FrSeam frSeam(const double *bins, const double *reference) {
 }
 static void frPrintBins(const char *label, const double *bins) {
 	printf("FAR_RANGE %s", label);
-	for (int i = 0; i < FR_BINS; i++) printf(" %.4f", bins[i]);
+	for (int i = 0; i < frBins; i++) printf(" %.4f", bins[i]);
 	printf("\n");
 }
 
@@ -447,7 +451,7 @@ static void farRangeTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 		frUpload(enc, s, depth, &rr);
 		FrRun ref = frRun(s, g, enc, scene, depth, &p, &rr, settle, frames, true);
 		frPrintBins(cases[c].name, ref.bins);
-		float exposure = .18f / fmaxf((float)ref.bins[FR_BINS / 2], 1e-4f);
+		float exposure = .18f / fmaxf((float)ref.bins[frBins / 2], 1e-4f);
 		// The rows that show the floor within six blocks of the line, for the enlarged pictures.
 		int cropFirst = rr.h, cropLast = 0;
 		for (int i = 0; i < rr.w * rr.h; i++)
@@ -490,12 +494,12 @@ static void farRangeTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 			double pop = 0;
 			for (int f = 0; f < 8; f++) {
 				FrRun one = frRun(s, g, enc, scene, depth, &p, &after, 0, 1, false);
-				for (int i = 0; i < FR_BINS; i++) pop = fmax(pop, fabs(one.bins[i] - run.bins[i]) / m.level);
+				for (int i = 0; i < frBins; i++) pop = fmax(pop, fabs(one.bins[i] - run.bins[i]) / m.level);
 				free(one.image);
 			}
 			FrRun settled = frRun(s, g, enc, scene, depth, &p, &after, settle, frames, false);
 			double drift = 0;
-			for (int i = 0; i < FR_BINS; i++) drift = fmax(drift, fabs(settled.bins[i] - run.bins[i]) / m.level);
+			for (int i = 0; i < frBins; i++) drift = fmax(drift, fabs(settled.bins[i] - run.bins[i]) / m.level);
 			printf("FAR_RANGE %s %s step=%.4f departure=%.4f near=%.4f far=%.4f level=%.5f pop=%.4f settledChange=%.4f "
 			       "spread=%.4f (reference %.4f) bright=%.5f (reference %.5f)\n",
 			       cases[c].name, on ? "on" : "off", m.step, m.departure, m.nearRatio, m.farRatio, m.level, pop, drift,
@@ -552,10 +556,10 @@ static void farRangeTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 			snprintf(label, sizeof label, "ramp %s", names[k]);
 			frPrintBins(label, run.bins);
 			if (!k)
-				for (int i = 0; i < FR_BINS; i++) level += run.bins[i] / FR_BINS;
+				for (int i = 0; i < frBins; i++) level += run.bins[i] / frBins;
 			steps[k] = 0;
-			for (int i = 0; i + 1 < FR_BINS; i++) {
-				int z = i + FR_FIRST_BIN;
+			for (int i = 0; i + 1 < frBins; i++) {
+				int z = i + frFirstBin;
 				if (z >= -3 && z < 3) steps[k] = fmax(steps[k], fabs(run.bins[i + 1] - run.bins[i]) / level);
 			}
 			if (dir) {
@@ -573,6 +577,119 @@ static void farRangeTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 	mc_gipixel_far_range(s, 0);
 	mc_gipixel_set_far(s, NULL);
 	mc_fargi_free(far);
+}
+
+// GI_EDGE_FADE=1: the near cube's edge with nothing traced beyond it (the levels without distant terrain), under
+// mcopt.shade.ptgi.test.edgeFade (mc_gipixel_edge_fade): composition fades from the traced light to the raster's over the
+// cube's last blocks. The corridor without the distant terrain, the camera at the cube's centre (the line 32 blocks
+// ahead, as a player sees it), the floor binned from 8 blocks past the line to 22 inside, each width in
+// GI_EDGE_FADE_WIDTHS (default "0 4 8 12") against the 96-block reference without the fade. Printed per width and case:
+// the step at the line (within two blocks, as GI_FAR_RANGE), the largest step between neighbouring bins from 4 blocks past
+// the line to 16 inside, each side's energy against the reference (8 blocks), the interior's (13 to 22 blocks inside,
+// past every width) against the same run without the fade, the pop on a 16-block recentre, and the floor's temporal
+// spread and bright share within four blocks of the line. With GI_EDGE_FADE_ASSERT=1: the interior within 0.5% of the
+// run without the fade at every width and in both cases, and by day no width's step at the line larger than without it.
+static void edgeFadeTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p) {
+	int settle = getenv("GI_FAR_SETTLE") ? atoi(getenv("GI_FAR_SETTLE")) : 128,
+	    frames = getenv("GI_FAR_FRAMES") ? atoi(getenv("GI_FAR_FRAMES")) : 96;
+	bool assert = getenv("GI_EDGE_FADE_ASSERT") != NULL;
+	float widths[8] = {0, 4, 8, 12};
+	int nw = 4;
+	if (getenv("GI_EDGE_FADE_WIDTHS")) {
+		nw = 0;
+		char *copy = strdup(getenv("GI_EDGE_FADE_WIDTHS")), *save = NULL;
+		for (char *t = strtok_r(copy, " ,", &save); t && nw < 8; t = strtok_r(NULL, " ,", &save)) widths[nw++] = (float)atof(t);
+		free(copy);
+	}
+	float eye = FR_EYE[2];
+	FR_EYE[2] = 32.3f;
+	frBins = 30;
+	frFirstBin = -8;
+	frDistant = false;
+	float aspect = p.screen.x / p.screen.y;
+	float nearPlane = .1f, farPlane = 1000;
+	simd_float4x4 proj = {.columns = {{2.4f / aspect, 0, 0, 0}, {0, 2.4f, 0, 0}, {0, 0, nearPlane / (farPlane - nearPlane), -1},
+	                                  {0, 0, nearPlane * farPlane / (farPlane - nearPlane), 0}}};
+	simd_float4x4 view = wrPitch(20);
+	p.projection = proj;
+	p.view = view;
+	p.invViewProj = simd_inverse(simd_mul(proj, view));
+	p.prevViewProj = simd_mul(proj, view);
+	p.settings = (simd_float4){1, 0, 2, 2};
+	p.control = (simd_uint4){1, 2, 1000, 1};
+	p.environment = (simd_float4){0};
+	mc_gipixel_set_far(s, NULL);
+	mc_gipixel_far_range(s, 0);
+	const int o64[3] = {0, 0, 0}, o96[3] = {-16, -16, -32}, moved[3] = {0, 0, -16};
+	struct {
+		const char *name;
+		float sun, sky;
+	} cases[] = {{"day", 3, .3f}, {"night", 0, .01f}};
+	for (int c = 0; c < 2; c++) {
+		simd_float3 l = simd_normalize((simd_float3){.45f, .8f, -.2f});
+		p.lightDir = (simd_float4){l.x, l.y, l.z, 0};
+		p.sun = (simd_float4){cases[c].sun, cases[c].sun * .96f, cases[c].sun * .9f, 0};
+		p.sky = (simd_float4){cases[c].sky * .8f, cases[c].sky, cases[c].sky * 1.4f, 0};
+		GiParams gp = {.dir = {l.x, l.y, l.z, 0}, .sun = {p.sun.x, p.sun.y, p.sun.z, 0}, .sky = {p.sky.x, p.sky.y, p.sky.z, 0}};
+		mc_gipixel_edge_fade(s, 0);
+		frPublish(g, &gp, 96, o96, true);
+		frGrid(&p, 96, o96);
+		FrRaster rr = frRaster(&p, 96, o96, false, true);
+		frUpload(enc, s, depth, &rr);
+		FrRun ref = frRun(s, g, enc, scene, depth, &p, &rr, settle, frames, true);
+		frPrintBins(cases[c].name, ref.bins);
+		double level = 0, baseInterior = 0, baseStep = 0;
+		for (int i = 0; i < frBins; i++) level += ref.bins[i] / frBins;
+		for (int k = 0; k < nw; k++) {
+			mc_gipixel_edge_fade(s, widths[k]);
+			frPublish(g, &gp, 64, o64, true);
+			frGrid(&p, 64, o64);
+			FrRaster r = frRaster(&p, 64, o64, false, true);
+			frUpload(enc, s, depth, &r);
+			FrRun run = frRun(s, g, enc, scene, depth, &p, &r, settle, frames, true);
+			char label[64];
+			snprintf(label, sizeof label, "%s fade %g", cases[c].name, widths[k]);
+			frPrintBins(label, run.bins);
+			FrSeam m = frSeam(run.bins, ref.bins);
+			double ramp = 0, interior = 0;
+			int interiorBins = 0;
+			for (int i = 0; i < frBins; i++) {
+				int z = i + frFirstBin;
+				if (i + 1 < frBins && z >= -4 && z < 16)
+					ramp = fmax(ramp, fabs((run.bins[i + 1] - run.bins[i]) - (ref.bins[i + 1] - ref.bins[i])) / level);
+				if (z >= 13 && z < 22) { interior += run.bins[i]; interiorBins++; }
+			}
+			interior /= interiorBins;
+			frPublish(g, &gp, 64, moved, true);
+			frGrid(&p, 64, moved);
+			FrRaster after = frRaster(&p, 64, moved, false, true);
+			frUpload(enc, s, depth, &after);
+			double pop = 0;
+			for (int f = 0; f < 8; f++) {
+				FrRun one = frRun(s, g, enc, scene, depth, &p, &after, 0, 1, false);
+				for (int i = 0; i < frBins; i++) pop = fmax(pop, fabs(one.bins[i] - run.bins[i]) / level);
+				free(one.image);
+			}
+			if (k == 0) { baseInterior = interior; baseStep = m.step; }
+			printf("EDGE_FADE %s width=%g step=%.4f ramp=%.4f near=%.4f far=%.4f interior=%.4f pop=%.4f spread=%.4f (reference %.4f) "
+			       "bright=%.5f (reference %.5f)\n",
+			       cases[c].name, widths[k], m.step, ramp, m.nearRatio, m.farRatio, interior / baseInterior, pop, run.spread, ref.spread,
+			       run.bright, ref.bright);
+			if (assert && widths[k] > 0) {
+				check(fabs(interior / baseInterior - 1) < .005, "edge fade: the interior unchanged");
+				if (c == 0) check(m.step <= baseStep + .005, "edge fade: no larger step at the line by day");
+			}
+			free(run.image);
+			frRasterFree(&r); frRasterFree(&after);
+		}
+		free(ref.image);
+		frRasterFree(&rr);
+	}
+	mc_gipixel_edge_fade(s, 0);
+	FR_EYE[2] = eye;
+	frBins = FR_BINS;
+	frFirstBin = FR_FIRST_BIN;
+	frDistant = true;
 }
 
 // GI_FAR_COST=1: GPU stage times (mcgitiming.h) in the sunlit corridor at the game's trace grid (run at 960x600, divisor 2),

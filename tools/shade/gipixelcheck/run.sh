@@ -76,6 +76,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # scenes and random scenes (long: the complete run's; GI_DETAIL_ONLY is the quick tier's check).
     step --long GI_DETAIL_ONLY=1 GI_DETAIL_ASSERT=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     step --long --same-switches --full GI_SPECKS=1 GI_SPECK_DETAIL=1 GI_SPECK_SEEDS=3 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # The young-history switch (mcopt.shade.ptgi.test.youngClamp, on in the game): in the first 64 frames after a reset, in a
+    # lamp-lit room, the night porch and a dark room lit through one open block and a slit, the compute filter's specks
+    # against a many-path reference halve while the mean stays within 2% and the lit patches within 1%.
+    step --same-switches GI_YOUNG_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Entity lights (mcopt.shade.ptgi.test.entityLights): with nothing tagged the switch changes no frame; a light walking at mob
     # speed is followed within 4 frames, where it goes and where it left; a one-frame and a half-second flash light the wall
     # on their own frames, leave it at its level and shorten no history; 64 moving lights stay finite and lose no light.
@@ -154,6 +158,17 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_LOOK_EMITTERS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     javac -d "$OUT/looklamps" "$ROOT/metal/src/main/java/mcopt/metal/shade/light/GiLampLight.java" "$HERE/LookLamps.java"
     step --same-switches java -cp "$OUT/looklamps" LookLamps "$ROOT/metal/src/main/resources/mcopt/shade/colorlight.metal"
+    # Stained panes tint traced light as a block of their glass does (look.glassTint): the wall beside a sunlit floor patch takes
+    # each pane's transmission channel by channel, neutral panes stay neutral, light only falls; LookGlass checks the Java rule.
+    step GI_LOOK_GLASS_TINT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    javac -d "$OUT/lookglass" "$ROOT/metal/src/main/java/mcopt/metal/shade/GiGlassTint.java" "$HERE/LookGlass.java"
+    step --same-switches java -cp "$OUT/lookglass" LookGlass "$ROOT/metal/src/main/resources/mcopt/shade/ptgi.metal"
+    # Lamp reach (look.reach): its Java side on shade_m2.metal's own text (the author's cave torch), then placed light toward the
+    # author's block-light curve at every distance, the same gain in every estimator, no ring round a lamp on open ground.
+    javac -d "$OUT/lookreach" "$ROOT/metal/src/main/java/mcopt/metal/shade/light/GiLampReach.java" "$ROOT/metal/src/main/java/mcopt/metal/shade/Live.java" "$HERE/LookReach.java"
+    step --same-switches java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal"
+    reach_cave=$(java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal" | sed -n 's/^CAVE //p')
+    step --same-switches GI_LOOK_REACH_ONLY=1 GI_LOOK_REACH_CAVE="$reach_cave" GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do

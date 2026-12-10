@@ -43,6 +43,8 @@ public final class ShadePixelGi {
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
 			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
+			YOUNG_CLAMP = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_clamp").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -59,6 +61,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG)),
 			FAR_RANGE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_far_range").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			EDGE_FADE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_edge_fade").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			ROUGH_REFLECTIONS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_rough_reflections").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			MATERIALS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_materials").orElseThrow(),
@@ -267,6 +271,9 @@ public final class ShadePixelGi {
 			// The far-range preview (GiTestKey.FAR_RANGE): set before the world pass, which picks its terrain guide variant from
 			// it; needs the distant terrain. Outside options and reset, like the traced water mirror.
 			Native.FAR_RANGE.invokeExact(state, Live.b(GiTestKey.FAR_RANGE, false) && distant ? 1 : 0);
+			// The near cube's edge (EDGE_FADE, blocks; 0 off): composition fades to the raster's light over its last blocks,
+			// only while no distant terrain is traced beyond it (native code leaves it out otherwise). Read live.
+			Native.EDGE_FADE.invokeExact(state, Live.f(EDGE_FADE, 0f, 0f, 16f));
 			// 2: the trace also owns the Nether's ambient (GiDimensions, a test switch), which the raster then leaves out.
 			look.putFloat(ShadeLook.GI_CONTROL + 8, GiDimensions.ownsAmbient() ? 2f : 1f);
 			look.putFloat(ShadeLook.GI_CONTROL + 12, Live.b("mcopt.shade.ptgi.blockLights", true) ? 1f : 0f);
@@ -289,6 +296,8 @@ public final class ShadePixelGi {
 	private static final float[] tracedFill = new float[3];
 	// The traced sun dimmed by the clouds' shadow as the raster's direct sun is (mcgilook.h). Off by default.
 	static final String LOOK_CLOUD_SUN = "mcopt.shade.ptgi.test.look.cloudSun";
+	// The near cube's edge: composition fades from traced to raster light over its last blocks (PTGI_ISOLATION.md). Width in blocks.
+	static final String EDGE_FADE = "mcopt.shade.ptgi.test.edgeFade";
 	// Emitting cubes' visible faces keep the raster's colour (gi_pixel_compose, function constant 61). On by default.
 	static final String LOOK_EMITTERS = "mcopt.shade.ptgi.test.look.emitters";
 	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
@@ -296,6 +305,9 @@ public final class ShadePixelGi {
 	static final String METALFX_ENERGY = "mcopt.shade.ptgi.test.metalfxEnergy";
 	// The compute filter keeps more light detail (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String DETAIL = "mcopt.shade.ptgi.test.detail";
+	// The compute filter shares a young history's lone bright paths out over their surface, at this strength (on, 1, by
+	// default; false or 0 off; ptgi_denoise.metal giYoung). Read live; a change keeps the lighting history.
+	static final String YOUNG_CLAMP = "mcopt.shade.ptgi.test.youngClamp";
 	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light
 	// (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String LIGHT_EDITS = "mcopt.shade.ptgi.test.lightEdits";
@@ -523,6 +535,7 @@ public final class ShadePixelGi {
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,movingLightMode);
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f).putFloat(1960, reuse ? 1f : 0f);
+			mcopt.metal.shade.light.GiLampReach.write(p, frame.torchLight(), ShadeBindings.currentLook(), ShadeLook.DT + 8, () -> ShadeMsl.resource("shade_m2.metal")); // look.reach: moverBounds[0..8].w
 			int maxSunSamples = Live.i("mcopt.shade.ptgi.windowSunSamples", 1024);
 			int sharedMode = maxSunSamples >= 1024 ? 6 : maxSunSamples >= 256 ? 5 : 4;
 			p.putFloat(300, portals && daylight ? (sharedSun ? sharedMode : windowSun ? 3 : 2) : 0);
@@ -571,6 +584,8 @@ public final class ShadePixelGi {
 			if (Live.b(LEAF_LIGHT, false)) tries |= 1 << 7;
 			// Its share follows the author's Leaf light setting as his back light on leaves does (shadeLit2: .5 x user0.z, ShadeLook).
 			Native.LEAF_TRANSMIT.invokeExact(state, .5f * Live.f("mcopt.shade.user.leafLight", 1f, 0f, 3f));
+			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
+			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

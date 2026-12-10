@@ -91,6 +91,11 @@ typedef struct {
 	// GI_TEST_DETAIL: the same two kernels with function constant 57 set, compiled on the first frame that asks for them.
 	id<MTLComputePipelineState> temporalDetail, spatialDetail;
 	bool detailTried;
+	// mcopt.shade.ptgi.test.youngClamp: the temporal kernel with function constant 52 set, without and with 57, the two
+	// kernels that share out lone bright paths and their images (giFilterYoung).
+	id<MTLComputePipelineState> temporalYoung[2], youngExcess;
+	id<MTLTexture> youngExcessImage;
+	bool youngTried[2], youngKernelsTried;
 	id<MTLTexture> color[2], moments[2], surface[2], scratch, alternate;
 	simd_float4x4 alternateView;
 	simd_float4 alternateGrid;
@@ -174,6 +179,7 @@ typedef struct {
 	id<MTLComputePipelineState> highlightLights;
 	bool highlightTried, highlightsWanted, highlightsDrawn;
 	bool detailWanted; // GI_TEST_DETAIL in this frame's control word (giFilterEncode)
+	float youngClamp; // mc_gipixel_young_clamp: the strength, 0 off (giFilterEncode)
 	bool lightEditsWanted; // GI_TEST_LIGHT_EDITS in this frame's control word (giPixelTrace)
 	// The last light edit's cells and the frames since, to tell a lamp on a clock from one switched once.
 	simd_float4 lightEditCells[4];
@@ -239,6 +245,9 @@ typedef struct {
 	// (ptgi_far_band.metal). Its pipeline is made the first time the switch is on.
 	bool farRange, farBandTried;
 	float farBandWidth;
+	// mcopt.shade.ptgi.test.edgeFade (mc_gipixel_edge_fade): composition's fade to the raster's light over the near cube's last
+	// blocks, in blocks (0 off), while no distant terrain is traced
+	float edgeFade;
 	id<MTLFunction> farBandFunction;
 	id<MTLComputePipelineState> farBand;
 	// mcopt.shade.ptgi.test.roughReflections (mcgirough.h): rough-metal reflections, which exist only while on.
@@ -970,6 +979,8 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->filter.spatial release];
 	[s->filter.temporalDetail release];
 	[s->filter.spatialDetail release];
+	for (int i = 0; i < 2; i++) [s->filter.temporalYoung[i] release];
+	[s->filter.youngExcess release];
 	[s->material release];
 	[s->rasterDepth release];
 	[s->replaced release];
@@ -2203,6 +2214,13 @@ int mc_gipixel_far_range_guides(void) { return farRangeGuides; }
 void mc_gipixel_far_band_width(GiPixel *s, float blocks) {
 	if (s) s->farBandWidth = blocks;
 }
+// mcopt.shade.ptgi.test.edgeFade, every frame from Java: the width in blocks (0 off) over which composition fades from the
+// traced light to the raster's towards the near cube's faces, where nothing traced lies beyond. Composition reads it from
+// the distant parameters' reserved word (GiFarParams.info.w, as a float), set only while no distant terrain is bound (the
+// far ramp, or far range, owns the edge then); 0 leaves that word as it was and the frame as before.
+void mc_gipixel_edge_fade(GiPixel *s, float blocks) {
+	if (s) s->edgeFade = blocks > 0 ? blocks : 0;
+}
 // mcopt.shade.ptgi.test.reflections, a preview that changes the image. Java passes it each frame, already off under
 // water and outside the Overworld. Off, nothing is compiled, allocated or encoded.
 // mcopt.shade.ptgi.test.look.emitters, every frame from Java: the visible faces of emitting full cubes keep the raster's own
@@ -3017,6 +3035,11 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	}
 	const GiFarScene *far=mc_fargi_scene(s->far);
 	GiFarParams params=giPixelFarParams(s,p,near);
+	if (params.info.x == 0 && s->edgeFade > 0) { // (mc_gipixel_edge_fade)
+		uint32_t bits;
+		memcpy(&bits, &s->edgeFade, sizeof bits);
+		params.info.w = bits;
+	}
 	[r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
 	[r setFragmentBytes:&params length:sizeof(params) atIndex:4];
 	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,

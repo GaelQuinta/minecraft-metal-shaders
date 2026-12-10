@@ -1,5 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
-// Specular highlights from the sun and nearby placed lights on smooth opaque blocks
+// Specular highlights from the sun, nearby placed lights and moving lights (the torch in the hand) on smooth opaque blocks
 // (mcopt.shade.ptgi.test.highlights, GI_TEST_HIGHLIGHTS; docs/dev/PTGI_HIGHLIGHTS.md). Only blocks
 // with a built-in surface class (ptgi_surface_defaults.metal) get one; a block whose sprites have a
 // labPBR specular map has none, so the raster's own GGX sun highlight is never doubled. The value
@@ -89,7 +89,7 @@ kernel void gi_pixel_highlights(
     device const GiLight *lights [[buffer(4)]], constant float *gpu [[buffer(5)]],
     intersection_function_table<triangle_data, instancing> alpha [[buffer(9)]],
     constant GiAbsorbers &absorbers [[buffer(14)]], device const ushort *slots [[buffer(20)]],
-    device const GiActorArgs &actors [[buffer(21)]],
+    device const GiActorArgs &actors [[buffer(21)]], constant uint *movingStorage [[buffer(19)]],
     texture2d<half, access::read> material [[texture(0)]], texture2d<float, access::read> rasterDepth [[texture(1)]],
     depth2d<float, access::read> depth [[texture(2)]], texture2d<half, access::write> highlights [[texture(27)]],
     uint2 xy [[thread_position_in_grid]]) {
@@ -149,6 +149,38 @@ kernel void gi_pixel_highlights(
 				if (!(fade > 0)) continue;
 				total += light * fade * giLightVisibility(origin, direction, giHighlightReach(l, origin, direction, distance), 0, scene,
 				                                   actors, cells, uint(side), absorbers, alpha, 0, nullptr);
+			}
+			// The moving-light ring (the torch in the hand, tagged entity lights; buffer 19, which the trace encoder binds
+			// for gi_pixel_trace and leaves bound, and p.moving.w is 0 without one): each light as the trace lights a
+			// receiver from it (giSampleDirect: the raster's held-light curve shadeDlCurve over its reach, its colour times
+			// p.moving and the ring's strength, faded out over the last block before its cut), with the GGX lobe in place
+			// of the diffuse response, widened by a flame's size, and its own shadow ray as the trace casts it.
+			if (p.moving.w > 0) {
+				constant ShadeDynLights &moving = *reinterpret_cast<constant ShadeDynLights *>(movingStorage);
+				float3 relative = origin + p.grid.xyz;
+				uint2 candidates = shadeDlMask(moving, relative);
+				for (uint word = 0; word < 2; word++)
+					for (uint mask = candidates[word]; mask; mask &= mask - 1) {
+						uint index = 32 * word + ctz(mask);
+						constant ShadeDynLight &lamp = moving.lights[index];
+						float3 localLamp = lamp.pos.xyz - p.grid.xyz;
+						if (any(localLamp < 0) || any(localLamp >= p.grid.w)) continue;
+						float3 offset = lamp.pos.xyz - relative;
+						float d2 = dot(offset, offset), reach = lamp.pos.w, cutoff = max(reach - SHADE_DL_CUT, 0.0);
+						if (d2 >= cutoff * cutoff || d2 < 1e-8) continue;
+						float distance = sqrt(d2);
+						float3 direction = offset / distance;
+						float facing = dot(n, direction);
+						if (facing <= 0) continue;
+						float level = saturate((reach - max(distance, lamp.shape.x)) / 15.0);
+						float3 light = giHighlightResponse(n, v, direction, defaults, GI_HIGHLIGHT_POINT_RADIUS / (2 * distance)) *
+						               lamp.color.rgb * p.moving.rgb *
+						               (moving.params.y * shadeDlCurve(level) * facing * saturate(cutoff - distance));
+						float fade = giHighlightFade(dot(light, luma) * visible);
+						if (!(fade > 0)) continue;
+						total += light * fade * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, actors,
+						                                          cells, uint(side), absorbers, alpha, 0, nullptr);
+					}
 			}
 			total *= guide.coverage;
 		}

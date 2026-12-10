@@ -22,6 +22,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
 	GiReusePath tail = {};
 	GiLightSampler pathLights = sampler;
+	// look.reach (giReachGain): by default the visible surface alone takes the gain, not the vertices its bounce comes from
+	if (sampler.reach.strength > 0 && !(sampler.reach.bounces > 0)) pathLights.reach = {};
 	// look.cloudSun: the author's cloud shadow data in registers for the path (giCloudSunAt, ptgi_look.metal)
 	GiCloudSun clouds = {};
 	if (GI_LOOK_CLOUD_SUN && sampler.look != nullptr) clouds = giCloudSunLoad(*sampler.look);
@@ -159,7 +161,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			}
 			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
 				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
-				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
+				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, bounce == 0 ? sampler : pathLights, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			}
 			if (terminalHit) {

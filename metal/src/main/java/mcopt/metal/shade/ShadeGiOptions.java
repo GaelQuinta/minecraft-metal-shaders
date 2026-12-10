@@ -89,6 +89,10 @@ final class ShadeGiOptions {
 		"Width of the world-space region around the camera. Larger regions include more occluders and light sources.",
 		RANGES, new String[] {"32 bloques", "64 bloques", "96 bloques"}, new String[] {"32 blocks", "64 blocks", "96 blocks"},
 		preset(GiBudget.RANGE, RANGES, 1));
+	static final ShadeOption BOUNCE_REUSE = toggle("mcopt.shade.ptgi.test.bounceReuse", "Rebotes compartidos", "Shared bounces",
+		"Los píxeles vecinos comparten sus rebotes: menos ruido en salas iluminadas por luz rebotada. Coste medio: un 17% más de tiempo de trazado.",
+		"Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: about 17% more tracing time.",
+		GiBudget.FEATURE0 + GiBudget.BOUNCE_REUSE, false);
 	static final ShadeOption DISTANT = toggle(ShadeFarGi.OPTION, "Terreno lejano", "Distant terrain",
 		"Extiende la luz rebotada a las superficies del terreno cargado del mundo principal, hasta unos 192 bloques de la cámara.",
 		"Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.", GiBudget.DISTANT, false);
@@ -96,10 +100,18 @@ final class ShadeGiOptions {
 		"Sin costura donde la escena trazada se une al terreno lejano. Activa también Terreno lejano. Añade un paso al trabajo del terreno lejano.",
 		"No seam where the traced scene meets distant terrain. Turns Distant terrain on with it. Adds one pass to the distant terrain's work.",
 		GiBudget.FEATURE0 + GiBudget.FAR, false);
+	static final ShadeOption EDGE_FADE = choice(ShadePixelGi.EDGE_FADE, "Borde fundido", "Soft traced edge",
+		"Sin Terreno lejano, la luz trazada se funde con la iluminación normal en los últimos bloques de la zona trazada en vez de acabar en una línea. No oculta el cambio cuando la zona se mueve. Coste muy bajo.",
+		"Without Distant terrain, traced light fades into the normal lighting over the last blocks of the traced area instead of ending at a line. Does not hide the change when the area moves. Very low cost.",
+		new String[] {"0", "4", "8", "12"}, new String[] {"No", "4 bloques", "8 bloques", "12 bloques"}, new String[] {"Off", "4 blocks", "8 blocks", "12 blocks"},
+		() -> 0);
 	static final ShadeOption DENOISER = choice("mcopt.shade.ptgi.denoiser", "Filtro de ruido", "Denoiser",
 		"Automático y Cómputo usan el filtro temporal de Metal del mod, el más rápido y el único con Fuego y destellos sin estela. MetalFX usa el filtro de Apple, que trata el ruido y el detalle de otra manera.",
 		"Automatic and Compute use the mod's Metal temporal filter, the faster one and the only one that keeps Fire and flashes trail-free. MetalFX uses Apple's filter, with different noise and detail handling.",
 		new String[] {"auto", "compute", "metalfx"}, new String[] {"Automático", "Cómputo", "MetalFX"}, new String[] {"Automatic", "Compute", "MetalFX"}, () -> 0);
+	static final ShadeOption YOUNG_CLAMP = ShadeOption.toggle(ShadePixelGi.YOUNG_CLAMP, "Calmar luz nueva", "Calm new light",
+		"Menos puntos brillantes en las superficies recién descubiertas o tras reiniciarse la luz; se conserva la luz de cada fotograma. No con MetalFX. Coste bajo: unos 0,3 ms.",
+		"Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.", true);
 
 	// ---- Reflections
 	static final ShadeOption WATER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections", "Reflejos del agua", "Water reflections",
@@ -154,6 +166,12 @@ final class ShadeGiOptions {
 	static final ShadeOption LAMP_LEVEL = pct("mcopt.shade.ptgi.test.look.falloff.level", "Brillo de lámparas", "Lamp brightness",
 		"Al 100% las lámparas tienen la potencia de las del mod; más alto ilumina las salas más lejos de cada lámpara. Sin coste.",
 		"At 100% lamps have the mod's lamp power; higher lights rooms further from each lamp. No cost.", 50, 300, 100);
+	static final ShadeOption LAMP_REACH = pct(mcopt.metal.shade.light.GiLampReach.KEY, "Alcance de lámparas", "Lamp reach",
+		"Las luces colocadas llegan tan lejos como la luz de bloques del mod, con sombras y color trazados. 0% es la caída física. Coste muy bajo.",
+		"Placed lights reach as far as the mod's own block light, keeping traced shadows and colour. 0% is the physical falloff. Very low cost.", 0, 100, 0);
+	static final ShadeOption LAMP_REACH_BOUNCES = ShadeOption.toggle(mcopt.metal.shade.light.GiLampReach.KEY + ".bounces", "Alcance en rebotes", "Reach in bounces",
+		"El alcance de lámparas también aclara la luz rebotada, no solo las superficies que ves: salas más claras. Con Alcance de lámparas por encima de 0%. Coste muy bajo.",
+		"Lamp reach also brightens bounced light, not only the surfaces you see: brighter rooms. With Lamp reach above 0%. Very low cost.", false);
 
 	// ---- Shadows: what blocks and bounces traced light besides the terrain
 	static final ShadeOption PLANTS = toggle(ShadeGiArchitecture.PLANT_KEY, "Hierba y flores", "Grass and flowers",
@@ -197,6 +215,9 @@ final class ShadeGiOptions {
 		"Las hojas dejan pasar parte de la luz, teñida de su color, tanto como indica Luz en hojas: las copas brillan desde abajo. Coste muy bajo: en torno al 1% del trazado donde hay hojas.",
 		"Leaves pass some light on, tinted by their colour, as much as Leaf light says: canopies glow from below. Very low cost: about 1% of the trace where there are leaves.",
 		-1, false);
+	static final ShadeOption GLASS_TINT = toggle(GiGlassTint.KEY, "Tinte total de paneles", "Stained panes tint fully",
+		"La luz que cruza los paneles de vidrio de color toma su color con la misma fuerza que a través de un bloque del mismo vidrio. Sin coste.",
+		"Light through stained glass panes takes their colour as strongly as through a block of the same glass. No cost.", -1, false);
 
 	// ---- Advanced: matching the mod's look
 	static final ShadeOption LOOK_SKY = toggle("mcopt.shade.ptgi.test.look.sky", "Luz del cielo del mod", "Mod's sky light",
@@ -246,9 +267,6 @@ final class ShadeGiOptions {
 	static final ShadeOption SURFACE_PATHS = ShadeOption.toggle("mcopt.shade.ptgi.test.surfacePaths", "Lava (prueba)", "Lava paths (test)",
 		"Menos ruido junto a la lava; las salas con antorchas quedan igual. Solo actúa donde hay bloques luminosos, como la lava.",
 		"Less noise beside lava; torch-lit halls are unchanged. Acts only where there are glowing blocks, such as lava.", false);
-	static final ShadeOption BOUNCE_REUSE = ShadeOption.toggle("mcopt.shade.ptgi.test.bounceReuse", "Reusar luz (prueba)", "Bounce reuse (test)",
-		"Los píxeles vecinos comparten sus rebotes: menos ruido en salas iluminadas por luz rebotada. Coste medio: el trazado, un 17% más.",
-		"Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: the trace about 17% more.", false);
 	static final ShadeOption DETAIL = ShadeOption.toggle("mcopt.shade.ptgi.test.detail", "Detalle (prueba)", "Light detail (test)",
 		"El filtro de ruido conserva los bordes de la luz y la luz tenue. No con MetalFX. Coste bajo: unos 0,07 ms.",
 		"The denoiser keeps light edges and dim light. Not with MetalFX. Low cost: about 0.07 ms.", false);
@@ -282,10 +300,13 @@ final class ShadeGiOptions {
 		SCALE,
 		BOUNCES,
 		PIXEL_SAMPLES,
+		BOUNCE_REUSE,
 		RANGE,
 		DISTANT,
 		FAR_RANGE,
+		EDGE_FADE,
 		DENOISER,
+		YOUNG_CLAMP,
 	};
 	static final Object[] REFLECTION = {
 		h("Reflejos", "Reflections"),
@@ -306,6 +327,8 @@ final class ShadeGiOptions {
 		MANY_LIGHTS,
 		PAIRED,
 		LAMP_LEVEL,
+		LAMP_REACH,
+		LAMP_REACH_BOUNCES,
 	};
 	static final Object[] SHADOWS = {
 		h("Sombras", "Shadows"),
@@ -331,6 +354,7 @@ final class ShadeGiOptions {
 		CAUSTICS,
 		TRANSLUCENTS,
 		LEAF_LIGHT,
+		GLASS_TINT,
 	};
 	static final Object[] MAIN_END = {
 		ShadeGiPage.Row.ADVANCED,
@@ -343,7 +367,6 @@ final class ShadeGiOptions {
 	static final Object[] DEVELOPER = {
 		h("Pruebas", "Trials"),
 		SURFACE_PATHS,
-		BOUNCE_REUSE,
 		DETAIL,
 		LIGHT_EDITS,
 		h("Desarrollo", "Developer"),

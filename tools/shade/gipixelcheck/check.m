@@ -12,7 +12,7 @@ static uint32_t giTrials(void) {
 }
 // GI_ALSO=<words>: combinations of phase 2's switches. Every resolve also runs with the named switches on, as the game
 // would set them: highlights, entities (control bits 12 and 13), shafts (the traced visibility volume), far (far range),
-// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15). A check that toggles one of them itself compares it against
+// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15), young (the young-history clamp at GI_YOUNG_STRENGTH, 1 by default). A check that toggles one of them itself compares it against
 // itself, so combine a check only with switches it does not own. Every composed frame must be finite (COMBO lines). The
 // shafts only fill the volume the mod's volumetric light reads later in the frame (no VL here): the GI frame is unchanged.
 static float *pixels(Enc *e, id<MTLTexture> t);
@@ -51,6 +51,7 @@ static int resolveWithTrials(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> s
 	if (giAlso("materials")) mc_gipixel_materials(s, 1);
 	if (giAlso("lookemitters")) mc_gipixel_look_emitters(s, 1);
 	if (giAlso("bouncereuse")) copy.control.x |= GI_TEST_BOUNCE_RESERVOIRS;
+	if (giAlso("young")) mc_gipixel_young_clamp(s, getenv("GI_YOUNG_STRENGTH") ? (float)atof(getenv("GI_YOUNG_STRENGTH")) : 1);
 	int result = mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
 	if (scene.pixelFormat == MTLPixelFormatRGBA16Float) {
 		float *v = pixels(enc, scene);
@@ -490,6 +491,8 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "environment.h"
 #include "window.h"
 #include "look.h"
+#include "glasstint.h"
+#include "lookreach.h"
 #include "bounce.h"
 #include "modeldonor.h"
 #include "solar.h"
@@ -555,6 +558,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "player.h"
 #include "dimensions.h"
 #include "detail.h"
+#include "young.h"
 #include "lookcost.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
@@ -852,6 +856,14 @@ int main(int argc, char **argv) {
 			detailCheck(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_YOUNG_COST")) {
+			youngCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_YOUNG_ONLY")) {
+			youngCheck(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_PLAYER_ONLY")) {
 			checkPlayerStructure(&ctx, source);
 			checkPlayerFrame(s, g, &enc, scene, depth, p, a, base, z);
@@ -912,8 +924,16 @@ int main(int argc, char **argv) {
 			lookEmittersTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_LOOK_GLASS_TINT_ONLY")) {
+			lookGlassTintTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_LOOK_SKY_ONLY")) {
 			lookSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LOOK_REACH_ONLY")) {
+			lookReachTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_FENCE_ONLY")) {
@@ -1126,6 +1146,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FAR_RANGE")) {
 			farRangeTest(s, g, &enc, scene, depth, p);
+			return 0;
+		}
+		if (getenv("GI_EDGE_FADE")) {
+			edgeFadeTest(s, g, &enc, scene, depth, p);
 			return 0;
 		}
 		if (getenv("GI_MATERIALS_ONLY") || getenv("GI_MATERIALS_PNG") || getenv("GI_MATERIALS_COST")) {

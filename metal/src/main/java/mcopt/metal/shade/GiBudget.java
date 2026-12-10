@@ -26,7 +26,7 @@ final class GiBudget {
 		MODELS = 9, PLANTS = 10, FEATURE0 = 11;
 	/** Features, the phase 2 test switches (on or off): KNOBS[FEATURE0 + f]. */
 	static final int WATER = 0, GLASS = 1, PLAYER = 2, HIGHLIGHTS = 3, ROUGH = 4, SHAFTS = 5, ENTITIES = 6, PAIRED = 7, MANY = 8, FAR = 9,
-		MATERIALS = 10, DIMENSIONS = 11, PLAYER_LIGHT = 12, LOOK_SKY = 13, LOOK_LAMPS = 14, LOOK_CLOUD_SUN = 15, FEATURES = 16;
+		MATERIALS = 10, DIMENSIONS = 11, PLAYER_LIGHT = 12, LOOK_SKY = 13, LOOK_LAMPS = 14, LOOK_CLOUD_SUN = 15, BOUNCE_REUSE = 16, FEATURES = 17;
 	static final String[] KNOBS = {"mcopt.shade.ptgi.scale", "mcopt.shade.ptgi.bounces", "mcopt.shade.ptgi.range", "mcopt.shade.ptgi.distantTerrain",
 		"mcopt.shade.ptgi.test.reflections.glassScale",
 		// what the page's earlier quality row set (rays per pixel, held lights, metal bounces, polished metals, models, plants)
@@ -37,12 +37,12 @@ final class GiBudget {
 		"mcopt.shade.ptgi.test.entityLights", "mcopt.shade.ptgi.test.pairedBounceLights", "mcopt.shade.ptgi.test.manyLights",
 		"mcopt.shade.ptgi.test.farRange", "mcopt.shade.ptgi.test.materials", "mcopt.shade.ptgi.test.dimensions",
 		"mcopt.shade.ptgi.test.playerInLight", "mcopt.shade.ptgi.test.look.sky", "mcopt.shade.ptgi.test.look.lamps",
-		"mcopt.shade.ptgi.test.look.cloudSun"};
+		"mcopt.shade.ptgi.test.look.cloudSun", "mcopt.shade.ptgi.test.bounceReuse"};
 	/** Short names for F3's budget line, by feature. */
 	static final String[] FEATURE_NAMES = {"water", "glass", "player", "highlights", "rough", "shafts", "entities", "paired", "many", "range",
-		"materials", "dims", "body", "sky", "lamps", "clouds"};
+		"materials", "dims", "body", "sky", "lamps", "clouds", "reuse"};
 	/** Each feature's default value when nothing sets it (glass, the player and the player's lights are on under the water mirror). */
-	static final boolean[] FEATURE_DEFAULTS = {false, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false};
+	static final boolean[] FEATURE_DEFAULTS = {false, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false};
 
 	/**
 	 * The levels carry the shader preset's own names (mcopt.shade.preset, Shade.TIER: performance, balanced, quality, ultra), one
@@ -60,9 +60,12 @@ final class GiBudget {
 	 * Traced shafts are in no level: the mod's own volumetric light gives the same beams outdoors and nearly the same indoors,
 	 * for none of their visibility volume's cost (a preview switch on its own). The look switches for sky and lamps and the
 	 * Nether's ambient are in every level: they make traced light agree with the mod's own look, for next to nothing. The
-	 * cloud-dimmed sun is in none: since it reads the cloud shadow at every sun-lit vertex it costs about 7 to 8% of the trace stage
-	 * while clouds cast a shadow (nothing otherwise)
-	 * and its picture is not seen in game.
+	 * cloud-dimmed sun is in quality and ultra: since it reads the cloud shadow at every sun-lit vertex it costs about 7 to 8% of
+	 * the trace stage while clouds cast a shadow (nothing otherwise), and without it bounce light stays sunlit under a cloud's
+	 * shadow while the mod's direct sun dims. Bounce sample reuse is in quality and ultra: neighbouring texels share their first
+	 * bounces, for 0.53 to 0.65 of the raw noise at equal time in the fixtures (0.78 in a torch hall) and fewer specks after a reset,
+	 * at about 17% more trace (a share of the trace with it on, 0.17 / 1.17); it stands aside under light paths, deep bounces
+	 * and the reference image.
 	 * Surface light paths are in none: a trial whose cost is unmeasured and which turns on wherever a glowing block is (it
 	 * calms a lava lake and leaves a torch-lit hall unchanged). The built-in materials (metals keep their colour, lit furnaces
 	 * glow modestly) are in quality and ultra: on top of quality, whose rough reflections already run, they add 0.35 ms of GI
@@ -82,19 +85,19 @@ final class GiBudget {
 		null,
 		// scale bounces range distant glassScale | pixelSamples movingLights conductors reflections entityGeometry meadow
 		//   | water glass player highlights rough shafts entities paired many far
-		//   | materials dimensions playerInLight look.sky look.lamps look.cloudSun
+		//   | materials dimensions playerInLight look.sky look.lamps look.cloudSun bounceReuse
 		{"33", "1", "64", "false", "2", "1", "false", "false", "false", "false", "false",
 			"false", "false", "false", "false", "false", "false", "false", "false", "false", "false",
-			"false", "true", "false", "true", "true", "false"},
+			"false", "true", "false", "true", "true", "false", "false"},
 		{"40", "2", "64", "false", "2", "1", "true", "true", "false", "false", "false",
 			"true", "false", "true", "true", "false", "false", "true", "false", "false", "false",
-			"false", "true", "true", "true", "true", "false"},
+			"false", "true", "true", "true", "true", "false", "false"},
 		{"50", "2", "64", "false", "2", "1", "true", "true", "true", "true", "false",
 			"true", "true", "true", "true", "true", "false", "true", "true", "false", "false",
-			"true", "true", "true", "true", "true", "false"},
+			"true", "true", "true", "true", "true", "true", "true"},
 		{"50", "3", "96", "true", "1", "1", "true", "true", "true", "true", "true",
 			"true", "true", "true", "true", "true", "false", "true", "true", "true", "true",
-			"true", "true", "true", "true", "true", "false"}};
+			"true", "true", "true", "true", "true", "true", "true"}};
 
 	/** The level's text for a knob, or null (OFF, or an unknown level: the knob is left alone). */
 	static String levelValue(int level, int knob) {
@@ -178,12 +181,12 @@ final class GiBudget {
 	/** An action on the stack: a trace-scale step, or a feature index (0..FEATURES-1). */
 	static final int SCALE_STEP = -1;
 	/**
-	 * A feature's cost (ms) while no measurement separates it: the measured costs above (the materials' worst case, 1.09 ms with reflecting blocks filling the view, so they go early), and for the two that work inside the
+	 * A feature's cost (ms) while no measurement separates it: the measured costs above (the materials' worst case, 1.09 ms with reflecting blocks filling the view, so they go early), and for the four that work inside the
 	 * trace a share of the trace (paired bounce lights: assumed a tenth; many lights: the middle of 1.09-1.29; the cloud-dimmed
-	 * sun: the middle of 7-8% more trace, counted whether or not clouds cast a shadow just then).
+	 * sun: the middle of 7-8% more trace, counted whether or not clouds cast a shadow just then; bounce sample reuse: 17% more).
 	 */
-	private static final float[] ESTIMATE_MS = {1.0f, 3.4f, 0.1f, 0.2f, 0.3f, 0.7f, 0.15f, 0f, 0f, 0.5f, 1.1f, 0.05f, 0.1f, 0f, 0f, 0f};
-	private static final float[] ESTIMATE_TRACE_SHARE = {0, 0, 0, 0, 0, 0, 0, 0.1f, 0.19f / 1.19f, 0, 0, 0, 0, 0, 0, 0.075f / 1.075f};
+	private static final float[] ESTIMATE_MS = {1.0f, 3.4f, 0.1f, 0.2f, 0.3f, 0.7f, 0.15f, 0f, 0f, 0.5f, 1.1f, 0.05f, 0.1f, 0f, 0f, 0f, 0f};
+	private static final float[] ESTIMATE_TRACE_SHARE = {0, 0, 0, 0, 0, 0, 0, 0.1f, 0.19f / 1.19f, 0, 0, 0, 0, 0, 0, 0.075f / 1.075f, 0.17f / 1.17f};
 
 	/**
 	 * The governor's state; immutable. stack: what it lowered, oldest first (SCALE_STEP or a feature); saved: the frame time (ms)

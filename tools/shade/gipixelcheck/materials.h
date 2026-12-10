@@ -15,8 +15,10 @@
 //  (c) the composed frame: with the switch on an iron floor shows the lamp's reflection (brighter than the switch off where
 //      the reference reflection is strong), every pixel off the floor composes exactly as with the switch off, a floor of a
 //      class that does not reflect (terracotta) composes bit for bit as with the switch off, a rough dielectric (polished
-//      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is, and switched off nothing of the
-//      rough passes stays allocated.
+//      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is (its F_env x envRoughVis
+//      for a labPBR dielectric), at the usual pitch and at a grazing view, its blur toward the ambient sky goes as far as
+//      the air in front of it is open to the sky (none under a roof), and switched off nothing of the rough passes stays
+//      allocated.
 // E, emission masks. A closed room with a floating light block (a full cube emitting 1 in grey), the camera inside. The
 // block is either a uniform emitter (emission code 1) or carries a built-in mask (code 3) on all six faces: an 8x8
 // texture whose texels glow on one half of each face, scaled as ShadeGiMaterials scales a built-in mask (the six faces'
@@ -263,43 +265,104 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	// A rough dielectric, polished deepslate (F0 .04, roughness .45): its reflection replaces the class's Fresnel share of
 	// the raster colour faded as the raster fades a rough dielectric's environment reflection (terrain_own.metal's
 	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .611 here). The composed frame is off x (1 - k) + the reflection,
-	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off; its median
-	// over the floor against Lagarde's Fresnel at each pixel's view, capped as gi_rough_compose caps it (the median: where
+	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off. The raster's
+	// share for a labPBR dielectric is F_env x envRoughVis, F_env Lagarde's Fresnel at the view's cosine floored at .05 (the
+	// cap of gi_rough_compose never binds for a dielectric); the median over the floor of k against it, at the usual pitch
+	// and at a grazing view (pitch 4: the floor out to 16 blocks from an eye 1.5 above it, the view's cosine down to about
+	// .09, as along a strip of polished stone), only pixels whose view cosine is under .2 counted there (the median: where
 	// no texel of the plane covers a pixel, or the volume's edge fades it, the pass leaves the pixel alone).
 	mtFloor(cells, gp->info[0], MT_POLISHED_DEEPSLATE, .3f);
 	publish(g, cells, gp);
-	off = mtCompose(s, g, enc, scene, depth, p, 0, 24, 72000);
-	on = mtCompose(s, g, enc, scene, depth, p, 1, 24, 72000);
-	GiPixelParams layerView = p;
-	layerView.settings.y = 1;
-	float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
-	opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, p.view), .3f);
 	float roughness = mtRoughness[MT_POLISHED_DEEPSLATE];
-	double *shares = malloc((size_t)w * h * sizeof(double));
-	int count = 0;
-	for (int y = 0; y < h; y++)
-		for (int x = 0; x < w; x++) {
-			int i = y * w + x;
-			if (opaque[i] <= 0 || off[4 * i] < 1e-3f) continue;
-			float pos[3], front[3];
-			wrUnproject(&p, x + .5f, y + .5f, opaque[i], pos);
-			if (fabsf(pos[1] - (7 + p.grid.y)) >= 1e-3f) continue;
-			wrUnproject(&p, x + .5f, y + .5f, 1, front);
-			simd_double3 v = simd_normalize((simd_double3){front[0] - pos[0], front[1] - pos[1], front[2] - pos[2]});
-			double grazing = pow(1 - fmax(v.y, 0), 5), F = .04 + (fmax(1 - roughness, .04) - .04) * grazing;
-			double k = fmin(F, 1 / 3. + 2 / 3. * grazing);
-			shares[count++] = (off[4 * i] + layer[4 * i] - on[4 * i]) / (off[4 * i] * k);
-		}
-	qsort(shares, count, sizeof(double), mtCompareDouble);
-	double t = (roughness - .25) / (.72 - .25), fade = 1 - t * t * (3 - 2 * t), share = count ? shares[count / 2] : 0;
-	printf("MATERIALS_COMPOSE polished deepslate floor: replaced share / Fresnel share, median of %d pixels, %.4f (the raster's fade %.4f)\n",
-	       count, share, fade);
-	check(count > 1000 && fabs(share / fade - 1) < .03, "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
-	free(shares);
-	free(opaque);
-	free(layer);
-	free(off);
-	free(on);
+	double t = (roughness - .25) / (.72 - .25), fade = 1 - t * t * (3 - 2 * t);
+	const float pitches[2] = {16, 4};
+	for (int view = 0; view < 2; view++) {
+		GiPixelParams at = p;
+		rrView(&at, pitches[view]);
+		off = mtCompose(s, g, enc, scene, depth, at, 0, 24, 72000);
+		on = mtCompose(s, g, enc, scene, depth, at, 1, 24, 72000);
+		GiPixelParams layerView = at;
+		layerView.settings.y = 1;
+		float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		opaque = mtRaster(enc, s, scene, depth, &at, simd_mul(at.projection, at.view), .3f);
+		double *shares = malloc((size_t)w * h * sizeof(double)), measured = 0, expected = 0, cosines = 0, reflected = 0;
+		int count = 0, covered = 0;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				int i = y * w + x;
+				if (opaque[i] <= 0 || off[4 * i] < 1e-3f) continue;
+				float pos[3], front[3];
+				wrUnproject(&at, x + .5f, y + .5f, opaque[i], pos);
+				if (fabsf(pos[1] - (7 + at.grid.y)) >= 1e-3f) continue;
+				wrUnproject(&at, x + .5f, y + .5f, 1, front);
+				simd_double3 v = simd_normalize((simd_double3){front[0] - pos[0], front[1] - pos[1], front[2] - pos[2]});
+				if (view == 1 && v.y >= .2) continue;
+				double grazing = pow(1 - fmax(v.y, .05), 5), F = .04 + (fmax(1 - roughness, .04) - .04) * grazing;
+				double k = (off[4 * i] + layer[4 * i] - on[4 * i]) / off[4 * i];
+				shares[count++] = k / (F * fade);
+				cosines += v.y;
+				if (k > .01 * F * fade) {
+					covered++;
+					measured += k;
+					expected += F * fade;
+					reflected += layer[4 * i];
+				}
+			}
+		qsort(shares, count, sizeof(double), mtCompareDouble);
+		double share = count ? shares[count / 2] : 0;
+		// (also the mean reflection where the pass covers the floor, red channel, for comparison between versions)
+		printf("MATERIALS_COMPOSE polished deepslate floor, pitch %.0f: %d pixels, mean view cosine %.3f, median k / (F_env x envRoughVis)"
+		       " %.4f (envRoughVis %.4f); where covered (%d) k mean %.4f against %.4f, reflection mean %.3g\n",
+		       pitches[view], count, count ? cosines / count : 0, share, fade, covered, covered ? measured / covered : 0,
+		       covered ? expected / covered : 0, covered ? reflected / covered : 0);
+		check(count > (view ? 300 : 1000) && fabs(share - 1) < .03,
+		      view ? "at a grazing view a rough dielectric replaces the raster's own share for a labPBR dielectric, no more"
+		           : "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
+		free(shares);
+		free(opaque);
+		free(layer);
+		free(off);
+		free(on);
+	}
+	// The blur toward the ambient sky goes as far as the pixel is open to the sky: above, the air has no sky light (a roof, a
+	// cave, the Nether) and the reflection is left as traced; with the air open to the sky (sky light 15) under the
+	// fixture's black ambient sky it is that reflection times 1 - saturate(1.4 roughness) (.37), the same traced samples.
+	{
+		GiPixelParams layerView = p;
+		rrView(&layerView, pitches[0]);
+		layerView.settings.y = 1;
+		float *roofed = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		const int n = gp->info[0];
+		for (int i = 0; i < n * n * n; i++)
+			if (cells[i].albedo[3] == 0) cells[i].sky[0] = 1;
+		publish(g, cells, gp);
+		float *open = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		opaque = mtRaster(enc, s, scene, depth, &layerView, simd_mul(layerView.projection, layerView.view), .3f);
+		double *ratios = malloc((size_t)w * h * sizeof(double)), roofedMean = 0, openMean = 0;
+		int count = 0;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				int i = y * w + x;
+				float pos[3];
+				if (opaque[i] <= 0 || roofed[4 * i] < 1e-4f) continue;
+				wrUnproject(&layerView, x + .5f, y + .5f, opaque[i], pos);
+				if (fabsf(pos[1] - (7 + layerView.grid.y)) >= 1e-3f) continue;
+				ratios[count++] = open[4 * i] / roofed[4 * i];
+				roofedMean += roofed[4 * i];
+				openMean += open[4 * i];
+			}
+		qsort(ratios, count, sizeof(double), mtCompareDouble);
+		double ratio = count ? ratios[count / 2] : 0, expected = 1 - fmin(1.4 * roughness, 1);
+		printf("MATERIALS_COMPOSE polished deepslate floor, pitch %.0f: reflection mean under a roof %.3g, open to the sky %.3g;"
+		       " median open / roofed %.4f (expected %.4f), %d pixels\n", pitches[0], count ? roofedMean / count : 0,
+		       count ? openMean / count : 0, ratio, expected, count);
+		check(count > 1000 && fabs(ratio / expected - 1) < .02,
+		      "a rough dielectric's reflection is blurred toward the ambient sky as far as it is open to the sky, and left as traced under a roof");
+		free(ratios);
+		free(opaque);
+		free(roofed);
+		free(open);
+	}
 	mc_gipixel_materials(s, 0);
 }
 

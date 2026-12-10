@@ -96,7 +96,10 @@ public class GiBudgetCheck {
 			// traced shafts are in no level (the mod's own volumetric light gives the same beams); the look switches and the
 			// Nether's ambient, which bring traced light in line with the mod's look, are in every level
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.SHAFTS).equals("false"), "no level turns traced shafts on");
-			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN).equals("false"), "no level turns the cloud-dimmed sun on (cost and picture not judged)");
+			// the cloud-dimmed sun (about 7.5% of the trace while clouds cast a shadow) from quality
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN).equals(l >= GiBudget.QUALITY ? "true" : "false"), "cloud-dimmed sun from quality");
+			// bounce sample reuse (about 17% more trace) from quality
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.BOUNCE_REUSE).equals(l >= GiBudget.QUALITY ? "true" : "false"), "bounce reuse from quality");
 			for (int f : new int[] {GiBudget.LOOK_SKY, GiBudget.LOOK_LAMPS, GiBudget.DIMENSIONS})
 				check(GiBudget.levelValue(l, GiBudget.FEATURE0 + f).equals("true"), "every level follows the mod's look: " + GiBudget.FEATURE_NAMES[f]);
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT).equals(l >= GiBudget.BALANCED ? "true" : "false"), "player in the light from balanced");
@@ -214,6 +217,8 @@ public class GiBudgetCheck {
 		check(Math.abs(GiBudget.cost(GiBudget.MANY, inside) - 10f * 0.19f / 1.19f) < 1e-3, "many lights estimate");
 		check(Math.abs(GiBudget.cost(GiBudget.PAIRED, inside) - 1f) < 1e-3, "paired estimate");
 		check(GiBudget.cost(GiBudget.GLASS, inside) == 3.4f, "glass estimate without a measurement");
+		check(Math.abs(GiBudget.cost(GiBudget.LOOK_CLOUD_SUN, inside) - 10f * 0.075f / 1.075f) < 1e-3, "cloud-dimmed sun estimate: 7.5% more trace, within the trace measured");
+		check(Math.abs(GiBudget.cost(GiBudget.BOUNCE_REUSE, inside) - 10f * 0.17f / 1.17f) < 1e-3, "bounce reuse estimate: 17% more trace");
 
 		// restore: newest first, once the frame plus its saving stays under 86% for UNDER_FRAMES
 		// s holds scale, glass (3.4), water (1.0). A frame of 10 ms: 10 + 1.0 <= 14.33 -> water back first.
@@ -373,7 +378,9 @@ public class GiBudgetCheck {
 				int at = Math.min(1 + s.scaleDrops(), GiBudget.LADDER.length - 1); // Ultra traces at 50%
 				float share = (float) GiBudget.LADDER[at] / 50f, pixels = share * share;
 				int live = on & ~s.dropped();
-				float frame = rest + scaled50 * pixels + ((live & 1 << GiBudget.MANY) != 0 ? many50 * pixels : 0);
+				// bounce sample reuse, a level feature since these stage times were measured: about 17% more trace while on
+				float reuse = (live & 1 << GiBudget.BOUNCE_REUSE) != 0 ? 0.17f * trace50 * pixels : 0;
+				float frame = rest + scaled50 * pixels + ((live & 1 << GiBudget.MANY) != 0 ? many50 * pixels : 0) + reuse;
 				float[] measured = new float[GiBudget.FEATURES];
 				for (int f = 0; f < GiBudget.FEATURES; f++) if ((live & 1 << f) != 0) frame += cost[f];
 				if ((live & 1 << GiBudget.GLASS) != 0) measured[GiBudget.GLASS] = cost[GiBudget.GLASS]; // the glass mirror has its own timer
@@ -394,7 +401,7 @@ public class GiBudgetCheck {
 				int steps = GiBudget.LADDER.length - 1 - at;
 				float next = steps > 0 ? (float) GiBudget.LADDER[at + 1] / GiBudget.LADDER[at] : 1f;
 				float up = at > 1 ? (float) GiBudget.LADDER[at] / GiBudget.LADDER[at - 1] : 1f;
-				float trace = trace50 * pixels * ((live & 1 << GiBudget.MANY) != 0 ? 1f + many50 / trace50 : 1f);
+				float trace = trace50 * pixels * ((live & 1 << GiBudget.MANY) != 0 ? 1f + many50 / trace50 : 1f) + reuse;
 				GiBudget.State n = GiBudget.step(s, new GiBudget.Measure((float) avg, trace, measured), BUDGET,
 					new GiBudget.Room(steps, next * next, up * up, live, false, loading));
 				if (n.stack().length != s.stack().length) {

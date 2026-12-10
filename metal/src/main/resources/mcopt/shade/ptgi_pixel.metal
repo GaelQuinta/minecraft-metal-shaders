@@ -364,6 +364,7 @@ kernel void gi_pixel_trace(
 		sampler.nearPoints = nearPoints;
 		if (GI_LOOK_CLOUD_SUN) { sampler.clouds = cloudShadow; sampler.look = &cloudLook; }
 		if (GI_LEAF_LIGHT) sampler.leafTransmit = leafShare;
+		sampler.reach = giReachOf(p); // mcopt.shade.ptgi.test.look.reach (ptgi_emitters.metal), all zero while off
 		if (lightCounts.w & 8192u) {
 			uint bricks = side / 4;
 			sampler.nearPoints += bricks*bricks*bricks;
