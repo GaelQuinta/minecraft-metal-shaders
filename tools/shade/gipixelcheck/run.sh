@@ -223,6 +223,20 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"
+    # Every module's slots on a shaded encoder: no two global binders (shade globals, water, coloured and dynamic lights) share a
+    # slot, own terrain's draw binds over them only where its stages read their own argument, and every slot they declare is bound.
+    step python3 "$HERE/bindings.py" "$ROOT"
+    # Function constants: what the native code sets by number is declared at that number, with the type set, in the library it
+    # specialises; nothing unguarded is left unset; no number has two names.
+    step python3 "$HERE/constants.py" "$ROOT"
+    # The structs Java fills by byte offset (GiPixelParams, the GI cell record, GiParams, ShadeLook's offsets) against offsetof from
+    # the real header and the shaders' structs, built into a small program here.
+    step python3 "$HERE/layouts.py" "$ROOT" "$OUT/layouts"
+    # Control bits packed in Java and unpacked by number: ShadeLook.giControl's components, bits, value field and thresholds,
+    # control.x's switch bits against mcgi.h, and the GI ray flags on distinct bits.
+    step python3 "$HERE/controlbits.py" "$ROOT"
+    # The GI mixins' target classes, methods, descriptors and fields exist in the game jar Loom caches (SKIP without it).
+    step python3 "$HERE/mixins.py" "$ROOT"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
@@ -323,7 +337,7 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
             step --sync "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" usable || continue
             found=1
             step --long --full "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" check
-            # The game's default denoise path: MetalFX with the energy correction on against off changes brightness only
+            # The MetalFX denoise path: MetalFX with the energy correction on against off changes brightness only
             # (a SKIP line for a capture taken with the compute filter, which has no MetalFX frame).
             step --full GI_FILTER=game "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" energychroma
             if "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" cycle >/dev/null; then

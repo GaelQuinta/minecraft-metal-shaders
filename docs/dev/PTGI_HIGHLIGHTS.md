@@ -57,5 +57,5 @@ Composition adds the image under function constant 46. Without the switch, nothi
 - Held and moving lights (the torch in hand, entity lights) give no highlight; only placed lights in the scene's light list do.
 - A pack with specular maps gets no highlights from placed lights on its blocks, only the raster's sun highlight. Carrying the pack's F0 and roughness into the cells would allow it.
 - Face normals only: no normal maps, so a highlight on a block is smooth across its face.
-- No sky or environment reflection on non-metals (that is item 6 for water and glass, item 8 for rough surfaces), and the diffuse term is not reduced by the reflected share (at most a few percent except at grazing views).
+- Without the built-in materials (`mcopt.shade.ptgi.test.materials`, on from the Quality preset), non-metals get no sky or environment reflection; with them, classed non-metals of roughness at most .6 get the rough-reflection passes' traced reflection, faded with roughness as the raster's is (see Reflections above). The diffuse term is not reduced by the reflected share (at most a few percent except at grazing views).
 - Tile lists are rebuilt every frame, and a tile keeps eight lights: in a room with more than eight strong lights within 24 blocks, a dim one's highlight can stop at a tile boundary.

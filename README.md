@@ -135,9 +135,15 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
-- **Path-traced global illumination** (experimental): on Macs with hardware ray tracing. Turn on Shaders → Experimental → Experimental features
+- **Path-traced global illumination** (experimental): needs an M3 or newer Mac, the HDR shader pipeline (on by default; the
+  experimental far terrain, `mcopt.lod`, turns it off) and **Shaders → Lighting → Improved lighting**. Turn on Shaders → Experimental → Experimental features
   and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
-  to toggle it. The feature defaults to off.
+  to toggle it. The feature defaults to off. Expect some stutter the first time you enter a world with it on, and
+  sometimes during the first minute of play: the game is compiling the path tracer's shader pipelines for your Mac and your
+  settings, and traced light appears once they are ready. macOS keeps the compiled pipelines, so later sessions start
+  smoothly; the wait comes back once after a mod or macOS update, and briefly the first time you switch on a path-tracing
+  feature. It is still experimental: if you try it, please report what you see in an
+  [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,
   metal reflections and emissive pixels on near-terrain blocks. Enable a labPBR pack in Minecraft's Resource Packs, then

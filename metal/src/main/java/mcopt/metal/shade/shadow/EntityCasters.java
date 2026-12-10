@@ -68,7 +68,7 @@ public final class EntityCasters {
 	/** Only opaque/cutout surfaces have a binary visibility interpretation for GI transport. */
 	public static float tracedCutoff(String pipeline) {
 		Float cutoff=CASTERS.get(pipeline);
-		return cutoff != null && (cutoff < 0.5f || pipeline.equals("minecraft:pipeline/cutout_block")) ? cutoff : -1f;
+		return cutoff != null && (cutoff < 0.5f || pipeline.equals("minecraft:pipeline/cutout_block") || pipeline.equals("minecraft:pipeline/block_cutout")) ? cutoff : -1f;
 	}
 
 	private EntityCasters() {
