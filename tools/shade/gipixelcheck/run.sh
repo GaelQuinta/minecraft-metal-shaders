@@ -226,6 +226,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Every module's slots on a shaded encoder: no two global binders (shade globals, water, coloured and dynamic lights) share a
     # slot, own terrain's draw binds over them only where its stages read their own argument, and every slot they declare is bound.
     step python3 "$HERE/bindings.py" "$ROOT"
+    # Function constants: what the native code sets by number is declared at that number, with the type set, in the library it
+    # specialises; nothing unguarded is left unset; no number has two names.
+    step python3 "$HERE/constants.py" "$ROOT"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
