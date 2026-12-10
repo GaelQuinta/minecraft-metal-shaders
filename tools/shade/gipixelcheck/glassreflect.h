@@ -15,7 +15,10 @@
 // texture is exported and the composed frame is the same bit for bit (GI_GLASS_HASH=1 prints those frames' hashes alone,
 // with no new API, to compare against a build without the glass mirror). (g) Seams: lamp-lit walls through the corner
 // cache, no larger step across block edges than inside blocks. (h) A scene without glass skips the pass. (i) Jitter: a held
-// camera under two TAA jitters gives the same glass mirror at the full and the half grid.
+// camera under two TAA jitters gives the same glass mirror at the full and the half grid. (k) The author's sky
+// (reflections.glassSky): in front of open sky every texel whose mirrored ray leaves the volume, times its Fresnel, is his
+// glossy glass's reflection there (shadeGlossy: his sky and the sun's glint) within 3%; texels whose ray hits a wall, the
+// floor or a roof are as without the sky pass, bit for bit; the blend equals its replica; and two jitters keep every texel.
 #include <float.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -825,8 +828,360 @@ static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 	}
 	mc_gipixel_glass_scale(s, 1);
 }
+// (k) The author's sky (mcopt.shade.ptgi.test.reflections.glassSky, ptgi_glass_sky.metal): where a mirrored ray leaves the
+// traced volume, the glass shows his sky as his glossy glass shows it, and only there. The sky pass's library is composed as
+// GiGlassSky.java composes it (the water module's pass library, then ptgi_glass_sky.metal), with this check's defines in place
+// of the game's (no screen reflections: the atmosphere LUT, a gradient here; clouds and aurora off), and the shade globals of
+// a sunny frame (fixture.h's mc_shade_bind_render). A probe kernel compiled beside it calls the author's shadeGlossy as
+// terrain_own.metal calls it for stained glass, for a fragment of clear glass on each texel's face along its view ray, open
+// to the sky and in the sun: its reflection term (sky x Fresnel + glint) is what a missed texel times its Fresnel must equal.
+static NSString *glSkySource(NSString *dir) {
+	NSMutableString *src = [NSMutableString stringWithString:@"#define MCOPT_HDR\n#define MCOPT_SHADE\n#define SHADE_HAZE_EDGE 1\n#define SHADE_HAZE_MIE_G 0.5\n"];
+	NSArray *parts = @[@"shade_look.metal", @"shade_common.metal", @"shade_clouds.metal", @"shade_m2.metal", @"shade_dims.metal",
+	                   @"shade_dynlight.metal", @"shade_post.metal", @"#define SHADE_WATER 1\n#define SHADE_GLOSSY 1\n#define SHADE_SSR_PREV 1\n",
+	                   @"water.metal", @"ptgi_glass_sky.metal"];
+	for (NSString *name in parts) {
+		if ([name hasPrefix:@"#"]) {
+			[src appendString:name];
+			continue;
+		}
+		NSError *error = nil;
+		NSString *part = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:&error];
+		check(part != nil, error.localizedDescription.UTF8String);
+		[src appendFormat:@"%@\n", part];
+	}
+	[src appendString:@
+		"struct GlSkyProbe { float4 v; float4 n; }; // v: the unit view ray and the face's distance, n: the face normal\n"
+		"kernel void gl_sky_probe(device const GlSkyProbe *in [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+		"                         constant ShadeWaterParams &wp [[buffer(2)]], constant ShadeFrame &f [[buffer(16)]],\n"
+		"                         constant ShadeLook &L [[buffer(17)]], constant ShadeResources &R [[buffer(19)]],\n"
+		"                         texture2d<half> lut [[texture(17)]], sampler lutS [[sampler(13)]], depth2d<float> depth [[texture(1)]],\n"
+		"                         texture2d<float> hz [[texture(2)]], uint i [[thread_position_in_grid]]) {\n"
+		"	float3 p = shadeEye(f.invViewProj) + in[i].v.xyz * in[i].v.w;\n"
+		"	float4 g = shadeGlossy(0.0, 0.0, p, in[i].n.xyz, float2(0.0), half(1.0), half(1.0), 1.0, 0.0, f, &L, &R, wp, lut, lutS, lut,\n"
+		"	                       depth, lut, hz);\n"
+		"	out[i] = float4(g.rgb * g.a, g.a);\n"
+		"}\n"];
+	return src;
+}
+static id<MTLRenderPipelineState> glSkyPipeline;
+static id<MTLComputePipelineState> glSkyProbe;
+static id<MTLTexture> glSkyHz;
+// The shade globals of a sunny frame with the sun at sun (unit) and the camera of p, as ShadeFrame lays them out
+// (shade_common.metal: viewProj 128, invViewProj 192, sunDirWorld 480, moonDirWorld 512, lightDirWorld 528, sunColor 544,
+// screen 848); the look, ShadeGpu and every other field zero (no screen reflections, haze, clouds or aurora).
+static void glSkyGlobals(id<MTLDevice> device, NSString *dir, const GiPixelParams *p, simd_float4x4 viewProj, const double sun[3],
+                         int w, int h) {
+	if (!glSkyPipeline) {
+		NSError *error = nil;
+		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
+		o.languageVersion = MTLLanguageVersion3_0;
+		o.mathMode = MTLMathModeFast; // (as mc_shade_library)
+		id<MTLLibrary> lib = [device newLibraryWithSource:glSkySource(dir) options:o error:&error];
+		check(lib != nil, error.localizedDescription.UTF8String);
+		MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+		pd.vertexFunction = [[lib newFunctionWithName:@"gi_glass_sky_vs"] autorelease];
+		pd.fragmentFunction = [[lib newFunctionWithName:@"gi_glass_sky_fs"] autorelease];
+		pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float; // (as GiGlassSky through mc_shade_pso)
+		glSkyPipeline = [device newRenderPipelineStateWithDescriptor:pd error:&error];
+		check(glSkyPipeline != nil, "the glass sky pipeline builds");
+		glSkyProbe = [device newComputePipelineStateWithFunction:[[lib newFunctionWithName:@"gl_sky_probe"] autorelease] error:&error];
+		check(glSkyProbe != nil, "the shadeGlossy probe builds");
+		[lib release];
+		// the atmosphere: a LUT whose every texel differs (a gradient over both axes), so a wrong direction shows
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:128 height:64 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		testShadeLut = [device newTextureWithDescriptor:td];
+		_Float16 *lut = calloc(128 * 64 * 4, sizeof(_Float16));
+		for (int y = 0; y < 64; y++)
+			for (int x = 0; x < 128; x++) {
+				_Float16 *t = lut + 4 * (y * 128 + x);
+				t[0] = (_Float16)(.2f + .6f * x / 127);
+				t[1] = (_Float16)(.3f + .5f * y / 63);
+				t[2] = (_Float16)(.9f - .4f * x / 127 + .2f * y / 63);
+				t[3] = 1;
+			}
+		[testShadeLut replaceRegion:MTLRegionMake2D(0, 0, 128, 64) mipmapLevel:0 withBytes:lut bytesPerRow:128 * 4 * sizeof(_Float16)];
+		free(lut);
+		td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		testShadeDummy = [device newTextureWithDescriptor:td];
+		td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:1 height:1 mipmapped:NO];
+		td.usage = MTLTextureUsageShaderRead;
+		glSkyHz = [device newTextureWithDescriptor:td];
+		MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor new] autorelease];
+		sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+		sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+		testShadeLinear = [device newSamplerStateWithDescriptor:sd];
+		testShadeLook = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+		testShadeGpu = [device newBufferWithLength:512 options:MTLResourceStorageModeShared];
+		testShadeResources = [device newBufferWithLength:64 * 8 options:MTLResourceStorageModeShared];
+		uint64_t *ids = testShadeResources.contents;
+		for (int i = 0; i < 64; i++) ids[i] = testShadeDummy.gpuResourceID._impl;
+	}
+	if (!testShadeFrame) testShadeFrame = [device newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+	char *f = testShadeFrame.contents;
+	memset(f, 0, 1024);
+	memcpy(f + 128, &viewProj, 64);
+	memcpy(f + 192, &p->invViewProj, 64);
+	float s4[4] = {(float)sun[0], (float)sun[1], (float)sun[2], (float)sun[1]}, moon[4] = {0, -1, 0, 1};
+	float light[4] = {s4[0], s4[1], s4[2], 1}, color[4] = {3, 2.7f, 2.4f, 2.8f}, screen[4] = {(float)w, (float)h, 1.f / w, 1.f / h};
+	memcpy(f + 480, s4, 16);
+	memcpy(f + 512, moon, 16);
+	memcpy(f + 528, light, 16);
+	memcpy(f + 544, color, 16);
+	memcpy(f + 848, screen, 16);
+}
+static void glSkyGlobalsOff(void) {
+	[testShadeFrame release];
+	testShadeFrame = nil; // (the rest stays for the next case: mc_shade_frame_bytes alone says whether there is a frame)
+}
+// The probe for every trace texel: the texel's view ray (unjittered, as the kernel's) and face from its code, the distance
+// from the texture; out[i] = his glossy glass's reflection term (rgb) and its Fresnel (a).
+static float *glSkyExpected(Enc *enc, const GiPixelParams *p, const float *mirror, const uint8_t *info, int tw, int th) {
+	id<MTLDevice> device = enc->ctx->device;
+	id<MTLBuffer> in = [device newBufferWithLength:(NSUInteger)tw * th * 32 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [device newBufferWithLength:(NSUInteger)tw * th * 16 options:MTLResourceStorageModeShared];
+	float *v = in.contents;
+	float eye[3];
+	wrEye(p, eye);
+	for (int ty = 0; ty < th; ty++)
+		for (int tx = 0; tx < tw; tx++) {
+			int i = ty * tw + tx;
+			float q[3];
+			float px = (tx + .5f) * p->screen.x / tw - p->projection.columns[2].x * .5f * p->screen.x;
+			float py = (ty + .5f) * p->screen.y / th - p->projection.columns[2].y * .5f * p->screen.y;
+			wrUnproject(p, px, py, .5f, q);
+			float d[3] = {q[0] - eye[0], q[1] - eye[1], q[2] - eye[2]}, len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+			int code = info[i], face = (code & 7) - 1;
+			float *e = v + 8 * i;
+			for (int k = 0; k < 3; k++) e[k] = d[k] / len;
+			e[3] = fabsf(mirror[4 * i + 3]);
+			e[4] = e[5] = e[6] = e[7] = 0;
+			if (code) e[4 + (face >> 1)] = (face & 1) ? 1 : -1;
+			else e[6] = 1;
+		}
+	float wp[36] = {0};
+	wp[14] = 1; // tune.z: the reflection strength at its default
+	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+	[c setComputePipelineState:glSkyProbe];
+	[c setBuffer:in offset:0 atIndex:0];
+	[c setBuffer:out offset:0 atIndex:1];
+	[c setBytes:wp length:sizeof wp atIndex:2];
+	[c setBuffer:testShadeFrame offset:0 atIndex:16];
+	[c setBuffer:testShadeLook offset:0 atIndex:17];
+	[c setBuffer:testShadeResources offset:0 atIndex:19];
+	[c useResource:testShadeDummy usage:MTLResourceUsageRead];
+	[c setTexture:testShadeLut atIndex:17];
+	[c setSamplerState:testShadeLinear atIndex:13];
+	[c setTexture:glSkyHz atIndex:1]; // (read only with screen reflections from last frame, off here)
+	[c setTexture:glSkyHz atIndex:2];
+	[c dispatchThreads:MTLSizeMake((NSUInteger)tw * th, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[c endEncoding];
+	finish(enc);
+	float *r = malloc((size_t)tw * th * 16);
+	memcpy(r, out.contents, (size_t)tw * th * 16);
+	[in release];
+	[out release];
+	return r;
+}
+// The scenes: 0 open (the glass wall and the floor in front of it, nothing else on the eye's side), 1 the closed box (every
+// mirrored ray hits a wall), 2 the open scene under a roof one block above the glass (the upper glass mirrors the roof).
+// Emitting floor, walls and roof (the uniform emission), so a hit shows, and the GI's own sun and sky stay off.
+static void glSkyScene(GiCell *cells, int n, int kind) {
+	glScene(cells, n, GL_CLEAR_BLOCK, false);
+	if (kind == 1) return;
+	for (int z = glWall + 1; z < n; z++)
+		for (int y = 6; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				memset(c, 0, sizeof(*c));
+				c->sky[0] = 1;
+				if (kind == 2 && y == 21) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+					c->albedo[3] = 1;
+					c->emission[0] = 1;
+					c->emission[1] = .5f;
+					c->emission[2] = .25f;
+				}
+			}
+}
+// What the texel's mirrored ray does by the CPU walk: 0 no clear glass texel, 1 a hit, 2 it leaves the volume, -1 too close
+// to call (an edge of the glass, or a ray within .02 block of an edge it passes or meets).
+static int glSkyRay(const GiCell *cells, int n, const GiPixelParams *p, const float *depth, int tx, int ty) {
+	GlassRef r = glReference(cells, n, p, depth, tx, ty, GL_CLEAR_BLOCK);
+	if (r.kind == 1) return 1;
+	if (r.kind == 0) return 0;
+	// glReference masks misses too: walk again, and call it a miss only if nearby rays miss as well
+	float px = (tx + .5f) * p->screen.x / p->screen.z, py = (ty + .5f) * p->screen.y / p->screen.w;
+	int misses = 0;
+	for (int k = 0; k < 5; k++) {
+		double o[3], d[3];
+		glRay(p, px + (k == 1) * .05f - (k == 2) * .05f, py + (k == 3) * .05f - (k == 4) * .05f, o, d);
+		if (d[2] >= 0) return -1;
+		double t = (glFacePlane(GL_CLEAR_BLOCK) - o[2]) / d[2];
+		double s[3] = {o[0] + d[0] * t, o[1] + d[1] * t, glFacePlane(GL_CLEAR_BLOCK)};
+		if (fmin(fmin(s[0] - 4, 28 - s[0]), fmin(s[1] - 6, 20 - s[1])) < .02) return -1;
+		double m[3] = {s[0], s[1], s[2] + .003}, md[3] = {d[0], d[1], -d[2]}, normal[3], near;
+		int cell[3];
+		misses += wrWalk(cells, n, m, md, 1e9, cell, normal, &near) == -1;
+	}
+	return misses == 5 ? 2 : -1;
+}
+typedef struct {
+	int glass, hits, misses, hitsChanged, missesOff, glint;
+	double worstMiss, worstBlend, brightest, frameOff;
+	uint64_t on, off;
+} GlSkyResult;
+// One scene, three frames: the glass mirror off, on with the GI sky (no sky pass), on with the author's sky.
+static GlSkyResult glSkyRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p,
+                            GiCell *cells, GiParams *gp, NSString *dir, int kind, float pitch, float yaw) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	GlSkyResult r = {0};
+	glSkyScene(cells, n, kind);
+	publish(g, cells, gp);
+	simd_float4x4 proj = p->projection;
+	glSetCamera(p, proj, simd_mul(wrPitch(pitch), glYaw(yaw)));
+	float *opaque = wrDepth(cells, n, p, simd_mul(proj, p->view), w, h);
+	wrUpload(enc, depth, opaque);
+	wrUpload(enc, s->rasterDepth, opaque);
+	// the sun in the mirrored direction of the centre pixel
+	double o[3], d[3];
+	glRay(p, w / 2 + .5f, h / 2 + .5f, o, d);
+	double sun[3] = {d[0], d[1], -d[2]};
+	check(sun[1] > .05, "the glass sky scene's centre mirrors a ray above the horizon");
+	glSkyGlobals(enc->ctx->device, dir, p, simd_mul(proj, p->view), sun, w, h);
+	float *before, *plain, *after;
+	p->control.z += 3;
+	mc_gipixel_glass_reflections(s, 0);
+	glFrame(s, g, enc, scene, depth, p, &before);
+	mc_gipixel_glass_reflections(s, 1);
+	mc_gipixel_glass_sky(s, nil);
+	glFrame(s, g, enc, scene, depth, p, &plain);
+	float *mirrorOff = pixels(enc, mc_gipixel_glass_reflection());
+	// GI_GLASS_SKY_BASE=1: the frame drawn without the sky pass, as the commit before it drew it, to show the case fails there
+	mc_gipixel_glass_sky(s, getenv("GI_GLASS_SKY_BASE") ? nil : glSkyPipeline);
+	glFrame(s, g, enc, scene, depth, p, &after);
+	float *mirror = pixels(enc, mc_gipixel_glass_reflection());
+	uint8_t *info = glReadInfo(enc, mc_gipixel_glass_info());
+	float *expected = glSkyExpected(enc, p, mirror, info, s->w, s->h);
+	GiPixelParams packed = *p; // (the trace grid's size in screen.zw, as the kernel's parameters carry it)
+	packed.screen.z = s->w;
+	packed.screen.w = s->h;
+	for (int i = 0; i < s->w * s->h; i++) {
+		int ray = glSkyRay(cells, n, &packed, opaque, i % s->w, i / s->w);
+		if (ray == 0 || !info[i]) continue;
+		r.glass++;
+		bool same = !memcmp(mirror + 4 * i, mirrorOff + 4 * i, 16);
+		if (ray == 1) {
+			r.hits++;
+			r.hitsChanged += !same;
+		} else if (ray == 2) {
+			r.misses++;
+			r.missesOff += mirrorOff[4 * i] != 0 || mirrorOff[4 * i + 1] != 0 || mirrorOff[4 * i + 2] != 0;
+			const float *e = expected + 4 * i;
+			for (int k = 0; k < 3; k++) {
+				double got = mirror[4 * i + k] * e[3];
+				r.worstMiss = fmax(r.worstMiss, fabs(got - e[k]) / (e[k] + 1e-3));
+			}
+			double luma = mirror[4 * i] + mirror[4 * i + 1] + mirror[4 * i + 2];
+			r.brightest = fmax(r.brightest, luma);
+			r.glint += luma > 10; // (the gradient sky gives at most about 3: the sun's glint is far brighter)
+		}
+	}
+	int changed;
+	double fresnel[3] = {0, 1, 0}, worstF;
+	r.worstBlend = glBlendReplica(p, opaque, before, after, mirror, info, w, h, s->w, s->h, 1, &changed, fresnel, NULL, &worstF);
+	r.on = wrHash(after, (size_t)w * h * 4);
+	r.off = wrHash(plain, (size_t)w * h * 4);
+	free(before);
+	free(plain);
+	free(after);
+	free(mirrorOff);
+	free(mirror);
+	free(info);
+	free(expected);
+	free(opaque);
+	return r;
+}
+static void glSkyCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                       GiCell *cells, GiParams *gp, NSString *dir) {
+	const char *names[] = {"open sky", "closed box", "under a roof"};
+	const float pitch[] = {-12, -12, -12};
+	for (int kind = 0; kind < 3; kind++) {
+		GlSkyResult r = glSkyRun(s, g, enc, scene, depth, &p, cells, gp, dir, kind, pitch[kind], 10);
+		printf("GLASS_SKY %s: %d clear glass texels, %d mirror a hit (%d changed by the sky), %d leave the volume (worst |texel x F - "
+		       "shadeGlossy's reflection| / it %.2e, %d sunlit by the glint, brightest %.1f, %d lit before by the GI sky); blend against "
+		       "its replica %.2e; frame %s the GI sky's\n",
+		       names[kind], r.glass, r.hits, r.hitsChanged, r.misses, r.worstMiss, r.glint, r.brightest, r.missesOff, r.worstBlend,
+		       r.on == r.off ? "=" : "!=");
+		check(r.hitsChanged == 0, "the author's sky leaves every texel whose mirrored ray hits something as it was");
+		check(r.worstBlend <= 2e-3, "the blend of the glass with the author's sky equals its CPU replica");
+		if (kind == 0) {
+			check(r.misses > r.glass / 4, "the open scene's glass mirrors the sky");
+			check(r.worstMiss <= .03, "a missed texel times its Fresnel is the author's glossy glass reflection (sky and glint) within 3%");
+			check(r.glint > 0, "the sun's glint shows where the mirror looks at the sun");
+		}
+		if (kind == 1) {
+			check(r.misses == 0 && r.on == r.off, "where every mirrored ray hits a wall, the sky pass changes nothing");
+		}
+		if (kind == 2) {
+			check(r.hits > r.glass / 5, "the roof catches the upper glass's mirrored rays");
+			check(r.misses > 0 && r.worstMiss <= .03, "the rays that pass under the roof show the author's sky");
+		}
+	}
+	// a held camera under two jitters keeps every glass texel, the sky's included, at the full and the half grid
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	simd_float4x4 proj = p.projection;
+	glSkyScene(cells, n, 0);
+	publish(g, cells, gp);
+	const float jitter[2][2] = {{.45f, .3f}, {-.4f, -.45f}};
+	for (int scale = 1; scale <= 2; scale++) {
+		mc_gipixel_glass_scale(s, scale);
+		float *mirror[2];
+		uint8_t *codes[2];
+		for (int f = 0; f < 2; f++) {
+			simd_float4x4 shift = matrix_identity_float4x4;
+			shift.columns[3].x = 2 * jitter[f][0] / w;
+			shift.columns[3].y = 2 * jitter[f][1] / h;
+			simd_float4x4 jittered = simd_mul(shift, proj);
+			p.projection = jittered;
+			glSetCamera(&p, jittered, simd_mul(wrPitch(-12), glYaw(10)));
+			float *opaque = wrDepth(cells, n, &p, simd_mul(jittered, p.view), w, h);
+			wrUpload(enc, depth, opaque);
+			wrUpload(enc, s->rasterDepth, opaque);
+			free(opaque);
+			double sun[3] = {0, .5, .866};
+			glSkyGlobals(enc->ctx->device, dir, &p, simd_mul(jittered, p.view), sun, w, h);
+			p.control.z += 2;
+			glFrame(s, g, enc, scene, depth, &p, NULL);
+			mirror[f] = pixels(enc, mc_gipixel_glass_reflection());
+			codes[f] = glReadInfo(enc, mc_gipixel_glass_info());
+		}
+		p.projection = proj;
+		int texels = s->w * s->h, glass = 0, same = 0, sky = 0;
+		for (int i = 0; i < texels; i++) {
+			if (!codes[0][i] && !codes[1][i]) continue;
+			glass++;
+			bool equal = codes[0][i] == codes[1][i];
+			for (int c = 0; c < 4 && equal; c++) equal = fabsf(mirror[0][4 * i + c] - mirror[1][4 * i + c]) <= 1e-3f * fmaxf(1, fabsf(mirror[0][4 * i + c]));
+			same += equal;
+			sky += mirror[0][4 * i + 2] > .3f; // (the gradient's blue: the emitting floor has little)
+		}
+		printf("GLASS_SKY_JITTER %s grid: two jitters, held camera: %d of %d glass texels the same, %d showing the sky\n",
+		       scale == 2 ? "half" : "full", same, glass, sky);
+		check(glass > texels / 8 && sky > glass / 4 && same >= .999 * glass, "a held camera's glass mirror with the author's sky does not move with TAA's jitter");
+		for (int f = 0; f < 2; f++) {
+			free(mirror[f]);
+			free(codes[f]);
+		}
+	}
+	mc_gipixel_glass_scale(s, 1);
+	mc_gipixel_glass_sky(s, nil);
+	glSkyGlobalsOff();
+}
 static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
-                                GiCell *cells, GiParams *gp) {
+                                GiCell *cells, GiParams *gp, NSString *dir) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
 	check(n == 32, "the glass fixture uses the 32-block scene");
 	simd_float4x4 proj = p.projection;
@@ -859,6 +1214,7 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	glSeamCase(s, g, enc, scene, depth, p, cells, gp);
 	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 1);
 	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 2);
+	glSkyCases(s, g, enc, scene, depth, p, cells, gp, dir);
 	glHalfGridCases(s, g, enc, scene, depth, p, cells, gp);
 	glSkipCase(s, g, enc, scene, depth, p, cells, gp);
 	// (f) Off: the sub-switch off and the master switch off keep nothing and compose the same frame.
@@ -885,7 +1241,7 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	mc_gipixel_glass_reflections(s, 0);
 	mc_gipixel_reflection_light(s, -1, 1);
 	printf("PASS traced glass mirror: clear blocks with a frame band, clear panes, stained blocks and panes, Fresnel at three "
-	       "angles, switch off\n");
+	       "angles, the author's sky where the mirror misses, switch off\n");
 }
 // GI_GLASS_PICTURES=<dir>: PNGs to judge by eye, each with the glass switch off and on, through the whole GI pipeline
 // (raster guides drawn by wrRaster, P4's light at the hit). "night": inside a lamp-lit room at night, looking out through
@@ -1024,10 +1380,10 @@ static void glassPictures(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 // GI_GLASS_REFLECT_COST: GPU time of the glass mirror's stage and of its blend, and of the GI resolve, switches off against on
 // (master and glass) in ABBA blocks, each frame read alone from the in-game timing readout. The scene is the clear glass
 // wall under sun and sky, lit as in the game; GI_GLASS_REFLECT_SCENE=none takes the same box without glass (the march
-// alone), =pane the pane wall. Prints medians and quartiles and the count of trace texels that found glass. Take the GPU
-// timing lock first.
+// alone), =pane the pane wall, =open the wall in front of open sky (case (k)); GI_GLASS_SKY=1 adds the author's sky.
+// Prints medians and quartiles and the count of trace texels that found glass. Take the GPU timing lock first.
 static void glassReflectionCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
-                                GiCell *cells, GiParams *gp) {
+                                GiCell *cells, GiParams *gp, NSString *dir) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
 	simd_float4x4 proj = p.projection;
 	p.grid = (simd_float4){-16, -12, -24, n};
@@ -1038,10 +1394,18 @@ static void glassReflectionCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	p.sky = (simd_float4){.2f, .28f, .4f, 0};
 	const char *which = getenv("GI_GLASS_REFLECT_SCENE") ? getenv("GI_GLASS_REFLECT_SCENE") : "block";
 	int glass = !strcmp(which, "none") ? GL_NO_GLASS : !strcmp(which, "pane") ? GL_CLEAR_PANE : GL_CLEAR_BLOCK;
+	bool open = !strcmp(which, "open"); // (the glass wall in front of open sky, case (k)'s view: every mirrored ray misses)
 	glIds();
-	glScene(cells, n, glass, true);
+	if (open) glSkyScene(cells, n, 0);
+	else glScene(cells, n, glass, true);
 	publish(g, cells, gp);
-	glSetCamera(&p, proj, glYaw(20));
+	glSetCamera(&p, proj, open ? simd_mul(wrPitch(-12), glYaw(10)) : glYaw(20));
+	// GI_GLASS_SKY=1: with the author's sky (reflections.glassSky) and a sunny frame's shade globals
+	if (getenv("GI_GLASS_SKY")) {
+		double sun[3] = {0, .5, .866};
+		glSkyGlobals(enc->ctx->device, dir, &p, simd_mul(proj, p.view), sun, w, h);
+		mc_gipixel_glass_sky(s, glSkyPipeline);
+	}
 	float *opaque = wrDepth(cells, n, &p, simd_mul(proj, p.view), w, h);
 	wrUpload(enc, depth, opaque);
 	wrUpload(enc, s->rasterDepth, opaque);
@@ -1099,6 +1463,7 @@ static void glassReflectionCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	mc_gi_timing_enable(0);
 	mc_gipixel_reflections(s, 0);
 	mc_gipixel_glass_reflections(s, 0);
+	mc_gipixel_glass_sky(s, nil);
 	float k[3], bl[3], t0[3], t1[3], g0[3], g1[3];
 	wrQuartiles(kernel, onCount, k);
 	wrQuartiles(blend, onCount, bl);
@@ -1106,6 +1471,7 @@ static void glassReflectionCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	wrQuartiles(trace[1], count[1], t1);
 	wrQuartiles(total[0], count[0], g0);
 	wrQuartiles(total[1], count[1], g1);
+	printf("GLASS_REFLECT_COST author's sky %s\n", getenv("GI_GLASS_SKY") ? "on" : "off");
 	printf("GLASS_REFLECT_COST scene %s, world %dx%d, grid %dx%d (%d texels), %d found glass (%.1f%%), %d frames per state in ABBA blocks\n",
 	       which, w, h, s->w, s->h, s->w * s->h, found, 100.0 * found / (s->w * s->h), count[1]);
 	printf("GLASS_REFLECT_COST glass mirror stage median %.3f ms (quartiles %.3f-%.3f), blend %.3f ms (%.3f-%.3f)\n", k[1], k[0], k[2],

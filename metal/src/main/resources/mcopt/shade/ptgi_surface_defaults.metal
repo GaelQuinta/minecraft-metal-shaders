@@ -33,7 +33,7 @@ constant float4 giSurfaceTable[GI_SURFACE_CLASSES] = {
 	{.30, .28, .28, .35},         // NETHERITE
 	{.04, .04, .04, .20},         // OBSIDIAN
 	{.045, .045, .045, .25},      // AMETHYST
-	{.02, .02, .02, .40},         // MUD
+	{.02, .02, .02, .40},         // MUD (no block maps to it: ShadeGiSurfaces)
 	{.17, .17, .17, .10},         // DIAMOND (new: added with the built-in materials)
 	{.05, .05, .05, .15},         // EMERALD (new: added with the built-in materials)
 	{.56, .57, .58, .55},         // CAST_IRON (new: added with the built-in materials)

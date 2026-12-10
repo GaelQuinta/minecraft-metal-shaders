@@ -18,7 +18,8 @@ Without a labPBR pack no vanilla block has a specular response. [`ShadeGiSurface
 | Concrete | all colours (not powder) | .04 | .65 |
 | Iron, gold, netherite | the blocks (iron doors and trapdoors too) | (.56, .57, .58), (1, .71, .29), (.30, .28, .28) | .35, .30, .35 |
 | Copper, exposed, weathered, oxidized | blocks, cut, chiseled, grates, bulbs, doors, trapdoors, waxed or not | (.95, .64, .54), (.80, .56, .47), (.25, .30, .27), .04 | .35, .45, .65, .75 |
-| Obsidian, amethyst, mud | obsidian and crying obsidian; amethyst block and budding; mud | .04, .045, .02 | .20, .25, .40 |
+| Obsidian, amethyst | obsidian and crying obsidian; amethyst block and budding | .04, .045 | .20, .25 |
+| Mud (row kept, no block) | none: the mod draws mud matte, and this row made it look wet | .02 | .40 |
 | Cast iron | anvils, cauldrons, iron bars and chains, hoppers, the heavy pressure plate (the light one is gold) | (.56, .57, .58) | .55 (new) |
 | Waxed copper, four stages | the copper blocks above, waxed | as unwaxed | .25, .35, .55, .65 (new) |
 | Diamond, emerald | the blocks | .17, .05 (new) | .10, .15 (new) |

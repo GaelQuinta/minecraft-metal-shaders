@@ -52,6 +52,8 @@ public final class ShadePixelGi {
 			FLICKER = function("mc_gipixel_flicker", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			REFLECTIONS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_reflections").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			REFLECTION_ACTORS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_reflection_actors").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			REFERENCE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_reference").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			REFERENCE_STATUS = function("mc_gipixel_reference_status", JAVA_INT, JAVA_LONG, JAVA_LONG),
@@ -73,6 +75,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			CAUSTICS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_caustics").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			GLASS_SKY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_sky").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG)),
 			GLASS_STRENGTH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_strength").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			GLASS_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_scale").orElseThrow(),
@@ -602,6 +606,8 @@ public final class ShadePixelGi {
 			// toggling it keeps the lighting history, which it does not touch. Not under water, nor outside the Overworld.
 			boolean reflections = Live.b(GiTestKey.REFLECTIONS, false) && daylight && frame.fogType != ShadeFrame.FOG_WATER;
 			Native.REFLECTIONS.invokeExact(state, reflections ? 1 : 0);
+			// The traced entities in both mirrors (GiTestKey.MIRROR_MOBS, on by default under the switch above).
+			Native.REFLECTION_ACTORS.invokeExact(state, reflections && Live.b(GiTestKey.MIRROR_MOBS, true) ? 1 : 0);
 			// Refraction and caustics (GiTestKey.REFRACTION, .CAUSTICS; previews that change the image): outside options and reset
 			// as well. Refraction runs under water too (Snell's window from below), in the Overworld only, like the mirror.
 			Native.REFRACTION.invokeExact(state, Live.b(GiTestKey.REFRACTION, false) && daylight ? 1 : 0);
@@ -634,6 +640,9 @@ public final class ShadePixelGi {
 				glassIdsSent = true;
 			}
 			Native.GLASS_REFLECTIONS.invokeExact(state, glass ? 1 : 0);
+			// The author's sky where a glass mirror ray leaves the traced volume (GiTestKey.GLASS_SKY, on by default under the
+			// glass mirror): its pipeline is built off the render thread, the GI sky meanwhile.
+			Native.GLASS_SKY.invokeExact(state, glass && Live.b(GiTestKey.GLASS_SKY, true) ? GiGlassSky.pipeline() : 0L);
 			// The look option's least reflectance (ShadePlayerGeometry.STRENGTH) holds for glass as for water: clear glass's blend
 			// takes it here, stained glass reads it from giControl.y like the water shader.
 			Native.GLASS_STRENGTH.invokeExact(state, glass ? Math.round(Live.f(ShadePlayerGeometry.STRENGTH, 0, 0, 100)) : 0);

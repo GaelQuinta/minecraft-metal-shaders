@@ -43,6 +43,9 @@ enum {
 	// Flags 0-16 are their own function constant index (the list in giRayBuildVariant); 17 and up name theirs above.
 	GI_RAY_NO_ABSORBERS = 1u << 16, // the scene has no glass or water: the absorption march is compiled out
 	GI_RAY_REFLECT_PLAYER = 1u << 19, // the water and glass mirrors bind the player structure: function constant 49
+	// mcopt.shade.ptgi.test.reflections.mobs: the water and glass mirrors bind the frame's entity triangles (giPixelMirrorActors),
+	// function constant 73
+	GI_RAY_REFLECT_ACTORS = 1u << 27,
 	GI_RAY_MATERIALS = 1u << 21, // mcopt.shade.ptgi.test.materials, set by giRayCompileVariant and giRayAsync while on: function constant 58
 	// A dimension without sky light under mcopt.shade.ptgi.test.dimensions (sky.w 2): function constant 59
 	GI_RAY_DIMENSIONS = 1u << 22,
@@ -132,6 +135,11 @@ typedef struct {
 	bool playerMeasure;
 	uint32_t playerLook; // mc_gipixel_player_look; bits 0-1 go to GiReflectFrame.player
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
+	// mcopt.shade.ptgi.test.reflections.mobs (mc_gipixel_reflection_actors), and the frame's entities kept for the mirrors
+	// from the trace to the end of giPixelResolve: set only while the switch is on, the water mirror runs and some entity
+	// besides the player's own model was recorded (giPixelMirrorActors).
+	bool reflectionActors;
+	GiActorFrame mirrorActors;
 	id<MTLFunction> vs, fs, wetFs;
 	id<MTLComputePipelineState> farTrace, farTraceCloud; // farTraceCloud: with function constant 55 (look.cloudSun)
 	bool farCloudTried;
@@ -284,6 +292,11 @@ typedef struct {
 	id<MTLComputePipelineState> glassCornerList, glassCornerSizes;
 	id<MTLBuffer> glassList, glassListed;
 	id<MTLComputePipelineState> glassBricksPipeline;
+	// mcopt.shade.ptgi.test.reflections.glassSky (mc_gipixel_glass_sky): the author's sky where a mirrored ray leaves the
+	// traced volume, a pass of the water module's library built in Java (ptgi_glass_sky.metal), and its indirect draw's
+	// arguments (no vertices unless the mirror kernel found such a ray this frame).
+	id<MTLRenderPipelineState> glassSky;
+	id<MTLBuffer> glassSkyDraw;
 	id<MTLCommandBuffer> glassBrickJob;
 	uint64_t glassBrickSerial;
 	int64_t glassBrickCount;
@@ -595,10 +608,10 @@ static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 	if (kernel == GI_HIGHLIGHT_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_MATERIALS;
 	if (kernel == GI_SHAFT_KERNEL) flags = 0; // terrain shadows only, no trial state
 	if (kernel == GI_ROUGH_KERNEL) flags &= GI_RAY_CONDUCTORS | GI_RAY_MATERIALS; // and the GGX response of its own light samples
-	// The traced water and glass mirrors: terrain, sky and the player's model, no trial state.
-	if (kernel == GI_WATER_KERNEL || kernel == GI_GLASS_KERNEL) flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_MATERIALS;
+	// The traced water and glass mirrors: terrain, sky, the player's model and the entities, no trial state.
+	if (kernel == GI_WATER_KERNEL || kernel == GI_GLASS_KERNEL) flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MATERIALS;
 	else if (kernel >= GI_WATER_KERNEL) flags &= GI_RAY_MATERIALS;
-	else flags &= ~GI_RAY_REFLECT_PLAYER;
+	else flags &= ~(GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS);
 	return flags;
 }
 // Compiles one specialization into its own record. It reads only the tracer's immutable
@@ -630,6 +643,8 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	[options setConstantValue:&manyLights type:MTLDataTypeBool atIndex:53];
 	bool player = (flags & GI_RAY_REFLECT_PLAYER) != 0;
 	[options setConstantValue:&player type:MTLDataTypeBool atIndex:49];
+	bool mobs = (flags & GI_RAY_REFLECT_ACTORS) != 0;
+	[options setConstantValue:&mobs type:MTLDataTypeBool atIndex:73];
 	if (flags & GI_RAY_MATERIALS) {
 		bool on = true; // set only then: unset, every pipeline is the one built before the switch existed
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:58];
@@ -1011,6 +1026,7 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->lightVertices release];
 	giReuseRelease(&s->reuse);
 	giActorsFree(s->actors);
+	giActorsReleaseFrame(&s->mirrorActors);
 	giPlayerReleaseFrame(&s->playerFrame);
 	giPlayerFree(s->player);
 	[s->windSlots release];
@@ -1033,6 +1049,8 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->glassBlend release];
 	[s->glassBlendRefract release];
 	[s->glassBehind release];
+	[s->glassSky release];
+	[s->glassSkyDraw release];
 	giReflectCacheRelease(s);
 	[s->glassBricks release];
 	[s->glassKinds release];
@@ -2231,6 +2249,63 @@ void mc_gipixel_look_emitters(GiPixel *s, int on) {
 void mc_gipixel_reflections(GiPixel *s, int on) {
 	if (s) s->reflections = on != 0;
 }
+// mcopt.shade.ptgi.test.reflections.mobs: the traced mirrors show the entities GI traces ("Mobs and items", recorded by
+// ShadeEntityGeometry). Java passes it each frame; off (the default, and in every fixture that does not set it) the mirrors
+// bind and compile nothing for them.
+void mc_gipixel_reflection_actors(GiPixel *s, int on) {
+	if (s) s->reflectionActors = on != 0;
+}
+// The entities a mirror pass binds (at 27 to 29), or NULL: none kept this frame (giPixelResolve).
+static const GiActorFrame *giPixelMirrorActors(GiPixel *s) {
+	return s->mirrorActors.leaf ? &s->mirrorActors : NULL;
+}
+// A mirror's pipeline with the player's model and the entities it asks for, else without the entities, else without either:
+// compiled off the render thread, the mirror runs without what is still building (as with its switch off). Clears what
+// the returned pipeline does not take.
+static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, const GiPlayerFrame **body, const GiActorFrame **mobs) {
+	uint32_t want = (*body ? GI_RAY_REFLECT_PLAYER : 0) | (*mobs ? GI_RAY_REFLECT_ACTORS : 0);
+	GiRayPipeline *ray = giRayDeferred(s, kernel, want, NULL);
+	if (!ray && *mobs) {
+		*mobs = NULL;
+		want &= ~GI_RAY_REFLECT_ACTORS;
+		ray = giRayDeferred(s, kernel, want, NULL);
+	}
+	if (!ray && *body) {
+		*body = NULL;
+		ray = giRayDeferred(s, kernel, 0, NULL);
+	}
+	return ray;
+}
+// Whether the water mirror can see any of the entities: a flat mirror at height h shows exactly what the eye would see of
+// the scene mirrored through it, so the entities' box mirrored through every height water may have (the liquid's half-open
+// bounds) must reach into the view frustum. Conservative: out only when all eight corners lie outside the same one of the
+// frustum's side planes (widened a little for the jitter) or behind the eye, each a half-space in clip coordinates, so
+// whatever the sign of w; none seen, the mirror binds nothing for them and runs its pipeline as without them.
+static bool giWaterMirrorSees(const GiPixelParams *p, const GiScene *g, const GiActorFrame *mobs) {
+	simd_float3 lo = mobs->boundsLo.xyz, hi = mobs->boundsHi.xyz;
+	float low = g->absorbers.minimum.y, high = g->absorbers.maximum.y;
+	float y0 = 2 * low - hi.y, y1 = 2 * high - lo.y;
+	simd_float4x4 viewProj = simd_inverse(p->invViewProj);
+	uint32_t outside = 31; // bits x < -w, x > w, y < -w, y > w, w < 0: each kept while every corner is beyond it
+	for (int i = 0; i < 8; i++) {
+		simd_float4 corner = {(i & 1 ? hi.x : lo.x) + p->grid.x, (i & 2 ? y1 : y0) + p->grid.y, (i & 4 ? hi.z : lo.z) + p->grid.z, 1};
+		simd_float4 c = simd_mul(viewProj, corner);
+		float w = c.w * 1.05f + .05f;
+		outside &= (c.x < -w ? 1u : 0) | (c.x > w ? 2u : 0) | (c.y < -w ? 4u : 0) | (c.y > w ? 8u : 0) | (c.w < -.05f ? 16u : 0);
+	}
+	return outside == 0;
+}
+// The entity triangles alone (the frame's leaf, not its instance structure: the mirrors trace terrain through their own),
+// their arguments, and the vertices and skins those address.
+static void giMirrorBindActors(id<MTLComputeCommandEncoder> c, const GiActorFrame *mobs) {
+	if (!mobs) return;
+	[c setAccelerationStructure:mobs->leaf atBufferIndex:27];
+	[c setBuffer:mobs->arguments offset:0 atIndex:28];
+	simd_float4 bounds[2] = {mobs->boundsLo, mobs->boundsHi};
+	[c setBytes:bounds length:sizeof(bounds) atIndex:29];
+	[c useResource:mobs->vertices usage:MTLResourceUsageRead];
+	for (id<MTLTexture> t in mobs->textures) [c useResource:t usage:MTLResourceUsageRead];
+}
 // Test aid: paths per off-screen hit (0: P1's sky term) and whether hits the eye sees read the composed frame;
 // paths < 0 restores the defaults. paths 0 with onScreen 0 lights hits exactly as P1 did.
 void mc_gipixel_reflection_light(GiPixel *s, int paths, int onScreen) {
@@ -2243,7 +2318,7 @@ void mc_gipixel_reflection_light(GiPixel *s, int paths, int onScreen) {
 typedef struct {
 	simd_float4x4 viewProj;
 	uint32_t paths, onScreen, corners, pending;
-	uint32_t player, unused[3]; // player: mc_gipixel_player_look
+	uint32_t player, glassSky, unused[2]; // player: mc_gipixel_player_look; glassSky: the glass mirror's sky pass follows
 } GiWaterReflectFrame;
 // The corner cache's size: hash slots (a power of two; a lake view claims about 2,000) and listed texels (a lake view
 // lists about 30,000 off-screen hits at 864x542). Beyond either, texels keep P1's sky term.
@@ -2266,7 +2341,8 @@ static bool giReflectCacheEnsure(GiPixel *s, uint32_t paths) {
 }
 // The traced water mirror over the trace grid (ptgi_water_reflections.metal), in its own encoder and pipeline after
 // composition: a hit the eye also sees reads the composed scene. Terrain, sky and the player's own model (GiPlayer in
-// mcgientities.m, bound at 23 and 24 when captured; 17-20 are the corner cache's); the actor structure is not bound.
+// mcgientities.m, bound at 23 and 24 when captured; 17-20 are the corner cache's) and, under the mobs switch, the entity
+// triangles at 27 to 29 (giPixelMirrorActors).
 // Returns the texture the water shader reads this frame, or nil (switch off, no water in the traced volume, pipeline
 // unavailable).
 static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *g,
@@ -2280,14 +2356,12 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	}
 	if (!g->absorbers.maximum.w) return nil;
 	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, when captured
+	const GiActorFrame *mobs = giPixelMirrorActors(s);
+	if (mobs && !giWaterMirrorSees(p, g, mobs)) mobs = NULL;
 	// Compiled off the render thread: no traced mirror until its pipelines are ready (as with the switch off), and the mirror
-	// without the player's model until that variant is.
+	// without the player's model or the entities until that variant is.
 	bool pending;
-	GiRayPipeline *ray = giRayDeferred(s, GI_WATER_KERNEL, body ? GI_RAY_REFLECT_PLAYER : 0, NULL);
-	if (!ray && body) {
-		ray = giRayDeferred(s, GI_WATER_KERNEL, 0, NULL);
-		body = NULL;
-	}
+	GiRayPipeline *ray = giMirrorPipeline(s, GI_WATER_KERNEL, &body, &mobs);
 	if (!ray) return nil;
 	GiWaterReflectFrame frame = {.viewProj = simd_inverse(p->invViewProj), .paths = 8, .onScreen = 1,
 	                             .corners = GI_REFLECT_CORNERS, .pending = GI_REFLECT_PENDING};
@@ -2359,6 +2433,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		[c useResource:body->vertices usage:MTLResourceUsageRead];
 		for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
 	}
+	giMirrorBindActors(c, mobs);
 	[c setTexture:s->waterReflection atIndex:0];
 	[c setTexture:scene atIndex:1];
 	[c setTexture:depth atIndex:2];
@@ -2555,6 +2630,40 @@ void mc_gipixel_glass_strength(GiPixel *s, int percent) {
 void mc_gipixel_glass_reflections(GiPixel *s, int on) {
 	if (s) s->glass = on != 0;
 }
+// mcopt.shade.ptgi.test.reflections.glassSky: the full-screen pipeline of ptgi_glass_sky.metal (gi_glass_sky_vs and
+// gi_glass_sky_fs into RGBA16Float, GiGlassSky.java builds it from the water module's library), or nil for the GI sky as
+// before. Retained here.
+void mc_gipixel_glass_sky(GiPixel *s, id<MTLRenderPipelineState> pipeline) {
+	if (!s || s->glassSky == pipeline) return;
+	[s->glassSky release];
+	s->glassSky = [pipeline retain];
+}
+const void *mc_shade_frame_bytes(void);                  // mcshade.m: this frame's ShadeFrame, NULL before the first
+int mc_shade_bind_render(id<MTLRenderCommandEncoder> r); // mcshade.m: the shade globals on an encoder of our own
+// The author's sky where the mirrored rays left the traced volume (ptgi_glass_sky.metal), over the glass texture the
+// mirror kernel just wrote (the half grid's before its upsample). p: the kernel's parameters.
+static void giPixelGlassSky(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> glass,
+                            id<MTLTexture> info, id<MTLTexture> depth) {
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = glass;
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	if (mc_gi_timing_on) mc_gi_time_render(cb, rp, GI_TIME_GLASS_BLEND); // (timed with the blend: the sky is its share)
+	id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+	r.label = @"GI traced glass mirror, the author's sky";
+	[r setRenderPipelineState:s->glassSky];
+	mc_shade_bind_render(r);
+	struct {
+		simd_float4x4 invViewProj;
+		simd_float4 screen, steady;
+	} sky = {p->invViewProj, p->screen,
+	         {p->projection.columns[2].x * .5f * p->screen.x, p->projection.columns[2].y * .5f * p->screen.y, 0, 0}};
+	[r setFragmentBytes:&sky length:sizeof(sky) atIndex:0];
+	[r setFragmentTexture:info atIndex:0];
+	[r setFragmentTexture:depth atIndex:1];
+	[r drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:s->glassSkyDraw indirectBufferOffset:0];
+	[r endEncoding];
+}
 static void giPixelGlassDrop(GiPixel *s) {
 	if (s->glassReflection && currentGlassReflection == s->glassReflection) currentGlassReflection = currentGlassInfo = nil;
 	[s->glassReflection release];
@@ -2640,13 +2749,10 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		return false;
 	}
 	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, as the water mirror
+	const GiActorFrame *mobs = giPixelMirrorActors(s); // and the entities
 	// (compiled off the render thread, as the water mirror's)
 	bool pending;
-	GiRayPipeline *ray = giRayDeferred(s, GI_GLASS_KERNEL, body ? GI_RAY_REFLECT_PLAYER : 0, NULL);
-	if (!ray && body) {
-		ray = giRayDeferred(s, GI_GLASS_KERNEL, 0, NULL);
-		body = NULL;
-	}
+	GiRayPipeline *ray = giMirrorPipeline(s, GI_GLASS_KERNEL, &body, &mobs);
 	if (!ray) return false;
 	if (rebuild) {
 		if (!s->glassBricksPipeline) {
@@ -2680,8 +2786,9 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	}
 	if (!s->glassReflection || s->glassReflection.width != (NSUInteger)s->w || s->glassReflection.height != (NSUInteger)s->h) {
 		giPixelGlassDrop(s);
-		s->glassReflection = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
-		                                    @"GI traced glass mirror");
+		s->glassReflection = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h,
+		                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
+		                                    @"GI traced glass mirror"); // (a render target for the author's sky, giPixelGlassSky)
 		s->glassInfo = giPixelTexture(s, MTLPixelFormatR8Uint, s->w, s->h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
 		                              @"GI traced glass faces");
 		if (!s->glassReflection || !s->glassInfo) {
@@ -2699,7 +2806,8 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		if (s->glassUpsample && (!s->glassHalf || s->glassHalf.width != hw || s->glassHalf.height != hh)) {
 			[s->glassHalf release];
 			[s->glassHalfInfo release];
-			s->glassHalf = giPixelTexture(s, MTLPixelFormatRGBA16Float, (int)hw, (int)hh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+			s->glassHalf = giPixelTexture(s, MTLPixelFormatRGBA16Float, (int)hw, (int)hh,
+			                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
 			                              @"GI traced glass mirror, half grid");
 			s->glassHalfInfo = giPixelTexture(s, MTLPixelFormatR8Uint, (int)hw, (int)hh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
 			                                  @"GI traced glass faces, half grid");
@@ -2762,12 +2870,24 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		frame.paths = 0;
 		resolveRay = lightRay = NULL;
 	}
-	if (frame.paths) {
+	// The author's sky (reflections.glassSky) where the shade globals exist this frame: the kernel marks the texels for it
+	// and gives the pass's indirect draw its triangle, which starts each frame with none.
+	bool sky = s->glassSky && mc_shade_frame_bytes();
+	if (sky && !s->glassSkyDraw) {
+		s->glassSkyDraw = [s->device newBufferWithLength:sizeof(MTLDrawPrimitivesIndirectArguments) options:MTLResourceStorageModePrivate];
+		s->glassSkyDraw.label = @"GI traced glass mirror, the sky's draw";
+		sky = s->glassSkyDraw != nil;
+	}
+	frame.glassSky = sky;
+	if (frame.paths || sky) {
 		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
 		clear.label = @"GI traced glass mirror corners cleared";
-		[clear fillBuffer:s->reflectCorners range:NSMakeRange(0, s->reflectCorners.length) value:0];
-		[clear fillBuffer:s->reflectCount range:NSMakeRange(0, s->reflectCount.length) value:0];
-		[clear fillBuffer:s->glassListed range:NSMakeRange(0, s->glassListed.length) value:0];
+		if (frame.paths) {
+			[clear fillBuffer:s->reflectCorners range:NSMakeRange(0, s->reflectCorners.length) value:0];
+			[clear fillBuffer:s->reflectCount range:NSMakeRange(0, s->reflectCount.length) value:0];
+			[clear fillBuffer:s->glassListed range:NSMakeRange(0, s->glassListed.length) value:0];
+		}
+		if (sky) [clear fillBuffer:s->glassSkyDraw range:NSMakeRange(0, s->glassSkyDraw.length) value:0];
 		[clear endEncoding];
 	}
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_GLASS, MTLDispatchTypeSerial) : nil;
@@ -2805,6 +2925,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		[c useResource:body->vertices usage:MTLResourceUsageRead];
 		for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
 	}
+	giMirrorBindActors(c, mobs);
 	// (unbound when the cache is off: the kernel touches them only while frame.paths is set)
 	if (frame.paths) {
 		[c setBuffer:s->reflectCorners offset:0 atIndex:17];
@@ -2814,6 +2935,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	}
 	[c setBuffer:giGlassKindsBuffer(s) offset:0 atIndex:21];
 	[c setBuffer:s->glassBricks offset:0 atIndex:22];
+	if (sky) [c setBuffer:s->glassSkyDraw offset:0 atIndex:30];
 	// Half grid (glassScale 2): the mirror and its corner cache over half the trace grid's width and height, then
 	// gi_glass_upsample to the trace grid (ptgi_glass_reflections.metal).
 	bool half = halfGrid;
@@ -2842,6 +2964,22 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 				[c dispatchThreadgroupsWithIndirectBuffer:s->glassListed indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 		}
 	}
+	if (sky) {
+		// the sky pass between the mirror and the upsample (which mixes half texels: it must see the sky, not the marks)
+		[c endEncoding];
+		[c release];
+		giPixelGlassSky(s, cb, half ? &coarse : p, half ? s->glassHalf : s->glassReflection, half ? s->glassHalfInfo : s->glassInfo, depth);
+		c = nil;
+		if (half) {
+			MTLComputePassDescriptor *again = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_GLASS, MTLDispatchTypeSerial) : nil;
+			c = again ? [[cb computeCommandEncoderWithDescriptor:again] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
+			c.label = @"GI traced glass mirror, upsample";
+			[c setBuffer:g->cells offset:0 atIndex:2];
+			[c setBuffer:giGlassKindsBuffer(s) offset:0 atIndex:21];
+			[c setBuffer:s->glassBricks offset:0 atIndex:22];
+			[c setTexture:depth atIndex:2];
+		}
+	}
 	if (half) {
 		[c setComputePipelineState:s->glassUpsample];
 		[c setBytes:p length:sizeof(*p) atIndex:3];
@@ -2851,8 +2989,10 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		[c setTexture:s->glassHalfInfo atIndex:5];
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	}
-	[c endEncoding];
-	[c release];
+	if (c) {
+		[c endEncoding];
+		[c release];
+	}
 	// The refraction preview: the slab-shifted blend reads the frame behind the glass from a copy of it.
 	bool refract = s->refraction && giGlassRefractReady(s, scene);
 	if (refract) {
@@ -3113,6 +3253,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		GiActorFrame actors = {};
 		s->playerLightQuads = (s->playerLook & 4u) && s->actors && giPlayerQuads(s->player)
 		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0) : 0;
+		giActorsWantBounds(s->actors, s->reflections && s->reflectionActors); // (giPixelMirrorActors)
 		giActorsBuild(s->actors, g, cb, -p->grid.xyz, &actors);
 		s->actorDraws=actors.draws; s->actorQuads=actors.quads;
 		s->actorBytes=actors.allocatedBytes; s->actorMicros=actors.buildMicros;
@@ -3154,6 +3295,15 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 			return 0;
 		}
 		BOOL traced = giPixelTrace(s, g, enc, cb, p, depth, gpu, &tracedActors, gi->emitterEdit, &gi->lightEdits);
+		// The mirrors' entities (mcopt.shade.ptgi.test.reflections.mobs): the frame's own, kept to the end of this frame while
+		// any besides the player's model (which its own structure shows) were recorded and the trace used them; nothing
+		// otherwise, so the mirrors bind and run what they did without the switch.
+		giActorsReleaseFrame(&s->mirrorActors);
+		if (traced && s->reflections && s->reflectionActors && tracedActors.scene && actors.leaf && actors.draws > actors.playerDraws &&
+		    actors.boundsLo.w > 0) {
+			s->mirrorActors = actors;
+			actors = (GiActorFrame){0};
+		}
 		giActorsReleaseFrame(&actors);
 		giActorsClear(s->actors);
 		// Reflection rays only: a structure of its own, never part of the scene the trace above used.
@@ -3193,6 +3343,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		currentGlassReflection = glass ? s->glassReflection : nil;
 		currentGlassInfo = glass ? s->glassInfo : nil;
 		giPlayerReleaseFrame(&s->playerFrame);
+		giActorsReleaseFrame(&s->mirrorActors);
 		if (p->settings.y == 0) giPublishTaaGuides(s, depth, g->cells, g->modelRects, p->grid);
 		else giClearTaaGuides();
 		if (!giRaySync) giHoldDrawn(s);

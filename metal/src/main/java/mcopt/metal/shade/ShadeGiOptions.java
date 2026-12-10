@@ -129,6 +129,9 @@ final class ShadeGiOptions {
 	static final ShadeOption PLAYER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections.player", "Tu reflejo", "You in reflections",
 		"Tu modelo aparece en los reflejos. Requiere los reflejos del agua. Coste bajo: menos de 0,1 ms de CPU.",
 		"Your own model shows in reflections. Needs Water reflections. Low cost: under 0.1 ms of CPU.", GiBudget.FEATURE0 + GiBudget.PLAYER, true);
+	static final ShadeOption MIRROR_MOBS = ShadeOption.toggle(GiTestKey.MIRROR_MOBS, "Mobs en reflejos", "Mobs in reflections",
+		"Los mobs y objetos cercanos aparecen en los reflejos, también los que no ves. Requiere los reflejos del agua y Mobs y objetos. Coste bajo.",
+		"Nearby mobs and items show in reflections, also those out of view. Needs Water reflections and Mobs and items. Low cost.", true);
 	static final ShadeOption REFLECTIONS = toggle("mcopt.shade.ptgi.reflections", "Metales pulidos", "Polished metals",
 		"Traza reflejos en metales muy lisos de un pack labPBR.", "Trace reflections on very smooth metals in a labPBR resource pack.", GiBudget.POLISHED, false);
 	static final ShadeOption ROUGH = toggle("mcopt.shade.ptgi.test.roughReflections", "Metales rugosos", "Rough metals",
@@ -314,6 +317,7 @@ final class ShadeGiOptions {
 		GLASS_MIRROR,
 		GLASS_SCALE,
 		PLAYER_MIRROR,
+		MIRROR_MOBS,
 		REFLECTIONS,
 		ROUGH,
 		MATERIALS,

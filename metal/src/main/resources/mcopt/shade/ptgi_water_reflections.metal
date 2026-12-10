@@ -50,6 +50,9 @@ struct GiReflectFrame {
 	// The player's model (ShadePlayerGeometry): bit 0 draws its hits flat magenta at full strength (a placement check),
 	// bit 1 lights them with block light as well (where the corner cache does not), bits 8-15 the strength look in percent.
 	uint player;
+	// The glass mirror only: 1 while the author's sky pass follows it this frame (ptgi_glass_sky.metal), so a mirrored ray
+	// that leaves the traced volume leaves its transmission and a negative distance for that pass instead of the GI sky.
+	uint glassSky;
 };
 // A listed off-screen hit: its position in the hit block and its face (0..5: -X +X -Y +Y -Z +Z) in hit.w, the factor its
 // corner light is multiplied by (albedo times the transmission along the mirrored ray), the texel, and the block (7 bits
@@ -358,18 +361,15 @@ static float3 giReflectCornerPath(uint key, uint path, device const ushort *face
 // receives the texel's place in the list (~0u when the cache is off or full). With lights > 0 and no place in the list,
 // that many direct-light samples are added instead, seeded by the triangle; a listed hit takes its light from the corners
 // and draws none. distance receives the hit's distance along the mirrored ray.
-static bool giReflectPlayer(float3 origin, float3 direction, float limit, primitive_acceleration_structure player,
-                            device const GiActorArgs &args, GiGrid cells, uint side, constant GiPixelParams &p,
-                            GiAcceleration scene, intersection_function_table<triangle_data, instancing> alpha,
-                            constant GiAbsorbers &absorbers, thread const GiLightSampler &sampler, uint lights, bool queue,
-                            device atomic_uint *corners, device atomic_uint *pendingCount, constant GiReflectFrame &frame,
-                            thread GiReflectHit &out, thread float &distance, thread uint &slot) {
-	GiPlayerHit hit = giPlayerIntersect(origin, direction, .001, limit, player, args);
-	if (!hit.hit) return false;
-	float3 normal, albedo;
-	giPlayerSurface(args, hit, direction, normal, albedo);
-	distance = hit.distance;
-	float3 position = origin + hit.distance * direction, sampleOrigin = position + .003 * normal;
+// giReflectModelLight lights and files a model's hit so (the player's, and an entity's in giReflectActor), at position with
+// its normal facing the ray and its albedo; seed seeds the direct-light samples.
+static void giReflectModelLight(float3 position, float3 normal, float3 albedo, uint seed, GiGrid cells, uint side,
+                                constant GiPixelParams &p, GiAcceleration scene,
+                                intersection_function_table<triangle_data, instancing> alpha, constant GiAbsorbers &absorbers,
+                                thread const GiLightSampler &sampler, uint lights, bool queue, device atomic_uint *corners,
+                                device atomic_uint *pendingCount, constant GiReflectFrame &frame, thread GiReflectHit &out,
+                                thread uint &slot) {
+	float3 sampleOrigin = position + .003 * normal;
 	float3 magnitude = abs(normal);
 	uint axis = magnitude.x >= max(magnitude.y, magnitude.z) ? 0 : magnitude.y >= magnitude.z ? 1 : 2;
 	float3 major = 0;
@@ -406,13 +406,28 @@ static bool giReflectPlayer(float3 origin, float3 direction, float limit, primit
 		out.ambient = albedo * p.sky.rgb * (open * (.5 + .5 * normal.y));
 	}
 	if (lights && p.settings.w > .5 && slot >= frame.pending) {
-		uint rng = giHash(hit.geometry * 0x9e3779b9u ^ giHash(hit.primitive + 0x51ed27u));
+		uint rng = seed;
 		float3 direct = 0;
 		for (uint i = 0; i < lights; i++)
 			direct += giDirectLights(sampleOrigin, normal, scene, cells, sampler, p, GiPortalGuide{}, rng, absorbers, alpha);
 		out.ambient += albedo * max(direct, 0.0) / float(lights); // (only where the corner cache does not light the hit)
 	}
 	out.radiance = radiance;
+}
+static bool giReflectPlayer(float3 origin, float3 direction, float limit, primitive_acceleration_structure player,
+                            device const GiActorArgs &args, GiGrid cells, uint side, constant GiPixelParams &p,
+                            GiAcceleration scene, intersection_function_table<triangle_data, instancing> alpha,
+                            constant GiAbsorbers &absorbers, thread const GiLightSampler &sampler, uint lights, bool queue,
+                            device atomic_uint *corners, device atomic_uint *pendingCount, constant GiReflectFrame &frame,
+                            thread GiReflectHit &out, thread float &distance, thread uint &slot) {
+	GiPlayerHit hit = giPlayerIntersect(origin, direction, .001, limit, player, args);
+	if (!hit.hit) return false;
+	float3 normal, albedo;
+	giPlayerSurface(args, hit, direction, normal, albedo);
+	distance = hit.distance;
+	giReflectModelLight(origin + hit.distance * direction, normal, albedo,
+	                    giHash(hit.geometry * 0x9e3779b9u ^ giHash(hit.primitive + 0x51ed27u)), cells, side, p, scene, alpha,
+	                    absorbers, sampler, lights, queue, corners, pendingCount, frame, out, slot);
 	return true;
 }
 // The player hit's light as a terrain hit gets it: listed in slot (giReflectPlayer claimed its corners), the resolve pass
@@ -472,6 +487,73 @@ static bool giReflectOnScreen(float3 hit, float3 normal, float3 eye, constant Gi
 	radiance = sum / (weights * max(gpu[44], 1e-6));
 	return true;
 }
+// The entities GI traces (mcopt.shade.ptgi.test.reflections.mobs: "Mobs and items", ShadeEntityGeometry), bound while the
+// switch is on and the frame recorded some besides the player's own model (GI_RAY_REFLECT_ACTORS in mcgipixel.m): the leaf
+// of their skinned triangles alone at 27 (camera-relative, as the player's structure), its GiActorArgs at 28 and the box
+// around them at 29. Off, the mirrors compile without any of this.
+constant bool GI_REFLECT_ACTORS [[function_constant(73)]];
+// The nearest entity hit before limit, as giPlayerIntersect finds the player's, leaving out the player's own draws (the
+// arguments' info.z and info.w: the first and the count, recorded there under playerInLight), which the player structure
+// shows, and points outside the traced volume, as the entity cutout function does. bounds (at 29): the box around those
+// entities' vertices in the traced volume (giActorsBounds in mcgientities.m); a ray that misses it starts no query, so
+// mobs away from the water cost the mirror a box test per texel.
+static GiPlayerHit giReflectActorHit(float3 origin, float3 direction, float limit, primitive_acceleration_structure actors,
+                                     device const GiActorArgs &args, constant float4 *bounds) {
+	GiPlayerHit result = {};
+	if (args.info.y == 0) return result;
+	float3 inverse = 1 / select(direction, float3(1e-12), abs(direction) < 1e-12);
+	float3 a = (bounds[0].xyz - .01 - origin) * inverse, b = (bounds[1].xyz + .01 - origin) * inverse;
+	float3 near = min(a, b), far = max(a, b);
+	if (max(max(near.x, near.y), max(near.z, 0.0)) > min(min(far.x, far.y), min(far.z, limit))) return result;
+	intersection_params params;
+	params.assume_geometry_type(geometry_type::triangle);
+	params.force_opacity(forced_opacity::non_opaque);
+	intersection_query<triangle_data> query(ray(origin - args.grid.xyz, direction, .001, limit), actors, params);
+	while (query.next()) {
+		if (query.get_candidate_intersection_type() != intersection_type::triangle) continue;
+		uint geometry = query.get_candidate_geometry_id();
+		if (geometry - args.info.z < args.info.w) continue; // (the player's own draws)
+		float2 bary = query.get_candidate_triangle_barycentric_coord();
+		device const GiActorDraw &d = giActorDraws(args)[geometry];
+		GiActorTriangle t = giActorTriangle(d, query.get_candidate_primitive_id(), bary);
+		float3 local = args.grid.xyz + t.position[0] * (1 - bary.x - bary.y) + t.position[1] * bary.x + t.position[2] * bary.y;
+		if (any(local < 0) || any(local >= args.grid.w)) continue;
+		if (d.skin.sample(giActorSampler, t.uv, level(0)).a * t.tint.a >= d.cutoff) query.commit_triangle_intersection();
+	}
+	if (query.get_committed_intersection_type() != intersection_type::triangle) return result;
+	result.hit = true;
+	result.distance = query.get_committed_distance();
+	result.geometry = query.get_committed_geometry_id();
+	result.primitive = query.get_committed_primitive_id();
+	result.bary = query.get_committed_triangle_barycentric_coord();
+	return result;
+}
+// The player's model wins over an entity hit up to this much nearer: the parts of the player the entity tap records itself
+// in third person (armour, held items) lie in both structures at the same place, and are the player's.
+constant float GI_REFLECT_PLAYER_FIRST = .02;
+// An entity hit's light: the composed frame's where the eye sees the same point (giReflectOnScreen), else as the player's
+// model is lit, sun through a shadow ray and the corner cache's light filed under the face behind the hit (block light
+// and indirect light as terrain there gets them; P1's sky term where the cache is off or full). The skin's texel at the
+// hit, linear and tinted (giPlayerSurface: the GiActorArgs layout is the same). Returns the radiance times transmission.
+static float3 giReflectActor(thread const GiPlayerHit &hit, device const GiActorArgs &args, float3 origin, float3 direction,
+                             float3 eye, uint2 xy, GiGrid cells, uint side, constant GiPixelParams &p, GiAcceleration scene,
+                             intersection_function_table<triangle_data, instancing> alpha, constant GiAbsorbers &absorbers,
+                             thread const GiLightSampler &sampler, device atomic_uint *corners, device atomic_uint *pendingCount,
+                             device GiReflectPending *pending, constant GiReflectFrame &frame, constant float *gpu,
+                             depth2d<float, access::read> depth, texture2d<half, access::read> composed) {
+	float3 normal, albedo;
+	giPlayerSurface(args, hit, direction, normal, albedo);
+	float3 position = origin + hit.distance * direction, transmission = giTransmission(origin, direction, hit.distance, cells,
+	                                                                                    side, absorbers);
+	float3 shaded;
+	if (frame.onScreen && giReflectOnScreen(position + p.grid.xyz, normal, eye, frame, p, gpu, depth, composed, shaded))
+		return shaded * transmission;
+	GiReflectHit at;
+	uint slot;
+	giReflectModelLight(position, normal, albedo, 0, cells, side, p, scene, alpha, absorbers, sampler, 0, true, corners,
+	                    pendingCount, frame, at, slot);
+	return giReflectPlayerQueue(at, transmission, xy, slot, pending, frame);
+}
 #define GI_REFLECT_BINDINGS \
 	GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]], \
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]], \
@@ -489,6 +571,9 @@ kernel void gi_water_reflect(
     texture2d<half, access::read> composed [[texture(1)]],
     primitive_acceleration_structure player [[buffer(23), function_constant(GI_REFLECT_PLAYER)]],
     device const GiActorArgs &playerArgs [[buffer(24), function_constant(GI_REFLECT_PLAYER)]],
+    primitive_acceleration_structure actors [[buffer(27), function_constant(GI_REFLECT_ACTORS)]],
+    device const GiActorArgs &actorArgs [[buffer(28), function_constant(GI_REFLECT_ACTORS)]],
+    constant float4 *actorBounds [[buffer(29), function_constant(GI_REFLECT_ACTORS)]],
     texture2d<half, access::write> reflection [[texture(0)]], uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
 	// The texel's centre in world-raster pixels, unprojected without TAA's jitter (giReflectSteady): the water's ripples
@@ -512,12 +597,16 @@ kernel void gi_water_reflect(
 	float3 direction = reflect(view, surface.normal);
 	float3 origin = surface.position + .003 * surface.normal;
 	GiReflectRay traced = giReflectTrace(origin, direction, scene, alpha, side);
+	float reach = traced.kind == 0 ? traced.hit.distance : float(side) * 1.75;
+	// An entity nearer than the terrain (giReflectActorHit); the player's model then only up to just behind it.
+	GiPlayerHit mob = {};
+	if (GI_REFLECT_ACTORS) mob = giReflectActorHit(origin, direction, reach, actors, actorArgs, actorBounds);
 	GiReflectHit bodyHit;
 	float bodyDistance;
 	GiLightSampler bodyLights{lights, bins, references, lightCounts, details, texels, nullptr, skyEnvironment,
 	                          nullptr, nullptr, nullptr, nullptr, nullptr};
 	uint bodySlot;
-	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, traced.kind == 0 ? traced.hit.distance : float(side) * 1.75,
+	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, mob.hit ? min(reach, mob.distance + GI_REFLECT_PLAYER_FIRST) : reach,
 	                                         player, playerArgs, cells, side, p, scene, alpha, absorbers, bodyLights,
 	                                         (frame.player & 2u) ? 4u : 0u, !(frame.player & 1u), corners, pendingCount, frame,
 	                                         bodyHit, bodyDistance, bodySlot)) {
@@ -531,6 +620,17 @@ kernel void gi_water_reflect(
 		float3 at = origin + bodyDistance * direction;
 		float edge = min(min(at.x, float(side) - at.x), min(at.z, float(side) - at.z));
 		reflection.write(half4(half(saturate(edge / 3)), half(bodyDistance / (surface.distance + bodyDistance)), 0, 0),
+		                 uint2(xy.x, xy.y + uint(p.screen.w)));
+		return;
+	}
+	if (GI_REFLECT_ACTORS && mob.hit) {
+		float3 seen = giReflectActor(mob, actorArgs, origin, direction, eye, xy, cells, side, p, scene, alpha, absorbers, bodyLights,
+		                             corners, pendingCount, pending, frame, gpu, depth, composed);
+		reflection.write(half4(half3(clamp(seen, 0.0, 60000.0)), half(min(height, -1.0 / 1024))), xy);
+		// The second grid as for a terrain hit, as for the player's model.
+		float3 at = origin + mob.distance * direction;
+		float edge = min(min(at.x, float(side) - at.x), min(at.z, float(side) - at.z));
+		reflection.write(half4(half(saturate(edge / 3)), half(mob.distance / (surface.distance + mob.distance)), 0, 0),
 		                 uint2(xy.x, xy.y + uint(p.screen.w)));
 		return;
 	}

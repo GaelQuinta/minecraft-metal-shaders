@@ -557,6 +557,13 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "pair.h"
 #endif
 #include "player.h"
+#ifdef GI_MIRROR_MOBS_BASE
+// (to run GI_MIRROR_MOBS_ONLY against sources from before the mobs switch: it did not exist, so setting it does nothing)
+static void mc_gipixel_reflection_actors(GiPixel *s, int on) { (void)s; (void)on; }
+#endif
+#ifndef GI_GLASS_BASE
+#include "mirrormobs.h"
+#endif
 #include "dimensions.h"
 #include "detail.h"
 #include "young.h"
@@ -1175,7 +1182,7 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_GLASS_REFLECT_COST")) {
-			glassReflectionCost(s, g, &enc, scene, depth, p, cells, &gp);
+			glassReflectionCost(s, g, &enc, scene, depth, p, cells, &gp, dir);
 			return 0;
 		}
 		if (getenv("GI_GLASS_PICTURES")) {
@@ -1183,7 +1190,7 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_GLASS_REFLECT_ONLY")) {
-			glassReflectionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			glassReflectionTest(s, g, &enc, scene, depth, p, cells, &gp, dir);
 			return 0;
 		}
 #endif
@@ -1217,6 +1224,16 @@ int main(int argc, char **argv) {
 			checkPlayerLit(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+#ifndef GI_GLASS_BASE
+		if (getenv("GI_MIRROR_MOBS_ONLY")) {
+			checkMirrorMobs(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_MIRROR_MOBS_COST")) {
+			mirrorMobsCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#endif
 		if (getenv("GI_PLAYER_LIGHT_COST")) {
 			checkPlayerLightCost(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;

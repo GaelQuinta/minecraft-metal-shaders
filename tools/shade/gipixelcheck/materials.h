@@ -1307,6 +1307,129 @@ static void mtCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 		for (int j = 0; j < 3; j++) free(v[k][j]);
 }
 
+// (h) A held view keeps its rough reflection through the scene's publications. The game republishes the traced scene
+// several times a second while the camera is still (a section rebuilt with the same cells, a light update); a
+// publication whose cells match the last one's (no change box) must keep the rough history, and one with an edit keeps
+// it at most three frames long (GiRoughFrame.editCap), where the history used to start again from one sample on every
+// publication. A polished stone floor (roughness .40) under the lamp box, the camera and its TAA jitter sequence held,
+// 96 frames: the history length on the floor texels after a publication with no change, and the mean change of the
+// filtered reflection over the last 32 frames, republishing the same cells every 4th frame against not at all, with and
+// without the jitter.
+static float *mtFloats(Enc *e, id<MTLTexture> t) {
+	int pitch = (int)((t.width * 16 + 255) & ~255);
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+	          toBuffer:b destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * t.height];
+	[c endEncoding];
+	finish(e);
+	float *v = calloc(t.width * t.height * 4, sizeof(float));
+	for (int y = 0; y < (int)t.height; y++) memcpy(v + y * t.width * 4, (char *)b.contents + y * pitch, t.width * 16);
+	[b release];
+	return v;
+}
+typedef struct {
+	double change, phase, count, editCount, mean;
+} MtHeld;
+// Over the last 32 of 96 frames: change, the mean change from the frame before; phase, from the frame 32 before (the same
+// jitter phase, so a reflection that follows the jittered receiver as the raster does is not counted as a change).
+static MtHeld mtHeldRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                        GiParams *gp, int surface, bool republish, bool jitter, bool edit) {
+	const int frames = 96, period = 4, from = frames - 32;
+	int n = gp->info[0];
+	mtFloor(cells, n, surface, 0);
+	publish(g, cells, gp);
+	simd_float4x4 base = p.projection, view = p.view;
+	float *opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(base, view), .3f);
+	GiPixelParams packed = rrPacked(s, p);
+	int cap = s->w * s->h, texels = 0, *index = malloc(cap * sizeof(int));
+	for (int ty = 0; ty < s->h; ty += 2)
+		for (int tx = 0; tx < s->w; tx += 2) {
+			simd_double3 P, v;
+			if (rrTexel(&packed, opaque, (int)scene.width, tx, ty, &P, &v)) index[texels++] = ty * s->w + tx;
+		}
+	free(opaque);
+	double *luma = calloc((size_t)frames * texels, sizeof(double));
+	MtHeld out = {0};
+	int counted = 0;
+	for (int f = 0; f < frames; f++) {
+		if (jitter) {
+			simd_float4x4 now = fixtureJitteredProjection(base, f, 32, (int)scene.width, (int)scene.height),
+			              before = fixtureJitteredProjection(base, f + 31, 32, (int)scene.width, (int)scene.height);
+			p.projection = now;
+			p.invViewProj = simd_inverse(simd_mul(now, view));
+			p.prevViewProj = simd_mul(before, view);
+		}
+		bool editing = edit && f == frames - period, publishing = f > 0 && f % period == 0 && (republish || editing);
+		if (publishing) {
+			// An edit far from the floor's reflections: a block in the volume's far corner, high above the floor.
+			if (editing) cells[giIndex(n - 1, n - 1, n - 1, n)].albedo[3] = 1;
+			publish(g, cells, gp);
+		}
+		free(mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, view), .3f));
+		p.control.z = 41000 + f;
+		p.control.w = f == 0;
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "held built-in reflection resolve");
+		float *now = pixels(enc, s->rough->filtered), *moments = mtFloats(enc, s->rough->moments[s->rough->read]);
+		double count = 0;
+		for (int i = 0; i < texels; i++) {
+			const float *a = now + 4 * index[i];
+			luma[(size_t)f * texels + i] = .2126 * a[0] + .7152 * a[1] + .0722 * a[2];
+			count += moments[4 * index[i]] / texels;
+		}
+		if (republish && publishing && f >= from) {
+			out.count += count;
+			counted++;
+		}
+		if (!republish && f == frames - 1) out.count = count;
+		if (editing) out.editCount = count;
+		free(moments);
+		free(now);
+	}
+	if (counted) out.count /= counted;
+	for (int f = from; f < frames; f++) {
+		double change = 0, phase = 0, mean = 0;
+		for (int i = 0; i < texels; i++) {
+			double l = luma[(size_t)f * texels + i];
+			change += fabs(l - luma[(size_t)(f - 1) * texels + i]);
+			phase += fabs(l - luma[(size_t)(f - 32) * texels + i]);
+			mean += l;
+		}
+		out.change += change / fmax(mean, 1e-12) / (frames - from);
+		out.phase += phase / fmax(mean, 1e-12) / (frames - from);
+		out.mean += mean / texels / (frames - from);
+	}
+	free(luma);
+	free(index);
+	if (edit) cells[giIndex(n - 1, n - 1, n - 1, n)].albedo[3] = 0;
+	return out;
+}
+static void mtHeld(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                   GiParams *gp) {
+	mc_gipixel_materials(s, 1);
+	// Polished stone (class 6). Mud's old row (25, the same roughness) traces the same raw image: the kernel's samples carry
+	// a white F0, so it is not run again.
+	MtHeld still[2], again[2];
+	for (int j = 0; j < 2; j++) {
+		still[j] = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, false, j, false);
+		again[j] = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, true, j, false);
+		printf("MATERIALS_HELD jitter=%d: change from the frame before %.4f held, %.4f republished every 4th frame (x%.2f);"
+		       " from the same jitter phase %.4f held, %.4f republished; history %.1f frames held, %.1f on a publication with no"
+		       " change; mean %.6f\n",
+		       j, still[j].change, again[j].change, again[j].change / fmax(still[j].change, 1e-12), still[j].phase, again[j].phase,
+		       still[j].count, again[j].count, still[j].mean);
+		check(again[j].count >= .9 * still[j].count, "a publication with no change keeps the rough history");
+		check(again[j].change <= 1.25 * still[j].change && again[j].phase <= 1.25 * still[j].phase,
+		      "a held view's rough reflection changes no more between frames when the scene republishes unchanged");
+	}
+	printf("MATERIALS_HELD jitter's share: the held change from the same phase %.4f with jitter, %.4f without\n", still[1].phase,
+	       still[0].phase);
+	MtHeld edited = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, false, false, true);
+	printf("MATERIALS_HELD history %.1f frames on the frame of an edit\n", edited.editCount);
+	check(edited.editCount > 1.5 && edited.editCount <= 4.01, "an edit keeps the rough history, at most four frames long");
+	mc_gipixel_materials(s, 0);
+}
+
 static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                           GiCell *cells, GiParams *gp) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1329,8 +1452,8 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 		return;
 	}
 	// GI_MATERIALS_PARTS picks parts by letter (default all): b bias and blur, c composition, v visible face, e room light,
-	// r the block row's colours, l the light emitters cast, d the visible glow against distance.
-	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverld";
+	// r the block row's colours, l the light emitters cast, d the visible glow against distance, h the held view's history.
+	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverldh";
 	if (strchr(parts, 'b')) {
 		mc_gipixel_materials(s, 1);
 		mtBias(s, g, enc, scene, depth, p, cells, gp);
@@ -1342,4 +1465,5 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 	if (strchr(parts, 'r')) mtRow(s, g, enc, scene, depth, p, cells, gp, NULL);
 	if (strchr(parts, 'l')) mtCast(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'd')) mtDistance(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'h')) mtHeld(s, g, enc, scene, depth, p, cells, gp);
 }

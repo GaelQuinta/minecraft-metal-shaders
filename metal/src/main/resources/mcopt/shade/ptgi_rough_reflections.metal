@@ -31,10 +31,11 @@ constant bool GI_ROUGH = is_function_constant_defined(GI_ROUGH_SET) && GI_ROUGH_
 
 // Shared with mcgirough.h.
 struct GiRoughFrame {
-	uint valid;  // the previous history belongs to this scene, size and lighting
+	uint valid;  // the previous history belongs to this volume, size and lighting
 	uint debug;  // test aid: 1 no pre-blur and clamp, 2 reproject by the surface point, 4 no history or spatial filter,
 	             // 8 no spatial filter
-	uint unused[2];
+	uint editCap; // a publication that edits the scene: the history kept is at most this many frames long (0: no cap)
+	uint unused;
 };
 struct GiRoughGuide {
 	float3 normal;
@@ -381,7 +382,8 @@ kernel void gi_rough_temporal(
 	}
 	// A mirror keeps few frames (its reflection follows the eye and its samples agree); rough metal 8 to 32.
 	float limit = alpha > 0 ? clamp(8 + 80 * alpha, 8.0, 32.0) : 4.0;
-	float count = found ? min(beforeMoments.x + 1, limit) : 1;
+	float prior = frame.editCap > 0 ? min(beforeMoments.x, float(frame.editCap)) : beforeMoments.x;
+	float count = found ? min(prior + 1, limit) : 1;
 	float blend = 1 / count;
 	float4 color = found ? mix(before, current, blend) : current;
 	float2 m = found ? mix(beforeMoments.yz, float2(level, level * level), blend) : float2(level, level * level);
@@ -475,7 +477,7 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		bool metal = giSurfaceMetal(builtin);
 		float3 albedo = float3(mat.rgb);
 		if (metal) f0 = min(f0 * clamp(giRoughLuminance(albedo) / max(giRoughLuminance(faceAlbedo), .01), .5, 1.5), 1.0);
-		// A rough dielectric (above .25: the polished stones, quartz, mud) is treated as the raster treats a labPBR one in
+		// A rough dielectric (above .25: the polished stones, quartz) is treated as the raster treats a labPBR one in
 		// its environment term (terrain_own.metal): the view's cosine floored at .05, and the reflected light blurred toward
 		// the ambient sky (p.sky, his ambientSky) by saturate(1.4 roughness), both as far as the pixel is open to the sky
 		// (the sky light of the air cell in front of it: 0 under a roof and in the Nether, where the traced reflection is

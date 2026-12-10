@@ -8,9 +8,11 @@
 
 // GiRoughFrame in ptgi_rough_reflections.metal.
 typedef struct {
-	uint32_t valid, debug, unused[2];
+	uint32_t valid, debug, editCap, unused;
 } GiRoughFrame;
 _Static_assert(sizeof(GiRoughFrame) == 16, "rough reflection frame ABI");
+// The longest history a rough reflection keeps through a publication that edits the scene (frames, before this one's).
+#define GI_ROUGH_EDIT_FRAMES 3u
 typedef struct GiRough {
 	id<MTLComputePipelineState> temporal, spatial;
 	id<MTLRenderPipelineState> compose;
@@ -21,6 +23,7 @@ typedef struct GiRough {
 	id<MTLTexture> sampled, aux, keys, history[2], moments[2], historyKeys[2], filtered;
 	int w, h, read;
 	uint64_t serial;
+	int32_t origin[4]; // the volume the history was traced in: world origin and side
 	bool historyValid;
 } GiRough;
 
@@ -151,7 +154,16 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	GiRough *r = s->rough;
 	GiRayPipeline *ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0), NULL); // (off the render thread: none until ready)
 	if (!ray || !giRoughPipelines(s, r, scene.pixelFormat) || !giRoughImages(s, r)) return;
-	GiRoughFrame frame = {.valid = r->historyValid && r->serial == g->serial && !s->lastReset, .debug = s->roughDebug};
+	// A new publication of the same volume keeps the history: the game republishes a held view's scene several times a
+	// second (a section rebuilt with the same cells, a light update), and a history that started again on each one never
+	// grew past a few samples, which showed as flicker on every rough reflector. One whose cells match the last (no change
+	// box) keeps it whole; an edit anywhere keeps it at most GI_ROUGH_EDIT_FRAMES long, so a changed reflection catches up
+	// within a few frames. A moved or resized volume starts it again, as before.
+	bool sameVolume = r->origin[0] == g->params.worldOrigin[0] && r->origin[1] == g->params.worldOrigin[1] &&
+	                  r->origin[2] == g->params.worldOrigin[2] && r->origin[3] == (int32_t)g->params.info[0];
+	bool republished = r->serial != g->serial;
+	GiRoughFrame frame = {.valid = r->historyValid && (!republished || sameVolume) && !s->lastReset, .debug = s->roughDebug,
+	                      .editCap = republished && g->changes.minimum.w > 0 ? GI_ROUGH_EDIT_FRAMES : 0};
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_REFLECT, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI rough metal reflections";
@@ -199,6 +211,8 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	[c release];
 	r->read ^= 1;
 	r->serial = g->serial;
+	for (int i = 0; i < 3; i++) r->origin[i] = g->params.worldOrigin[i];
+	r->origin[3] = (int32_t)g->params.info[0];
 	r->historyValid = true;
 
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];

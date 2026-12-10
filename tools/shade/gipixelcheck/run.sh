@@ -236,7 +236,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_ALSO=lookemitters GI_MATERIALS_ONLY=1 GI_MATERIALS_PARTS=ld GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The traced glass mirror (mcopt.shade.ptgi.test.reflections.glass): clear blocks and panes against a CPU reference of
     # the mirrored box, stained glass coded for the translucent pass, the blend into clear glass against its replica and
-    # Schlick's Fresnel at three angles, and the switches off leaving the frame unchanged.
+    # Schlick's Fresnel at three angles, the author's sky where a mirrored ray leaves the volume (against his shadeGlossy),
+    # and the switches off leaving the frame unchanged.
     step GI_GLASS_REFLECT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
@@ -275,6 +276,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_PLAYER_GLASS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # The reflected player as bright as terrain of its albedo in its place: glass (both scales) and water, night and day.
     step GI_PLAYER_MATCH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # Mobs and items in the traced water and glass mirrors (mcopt.shade.ptgi.test.reflections.mobs): where the geometry puts
+    # them, on and off screen, as bright as terrain of their albedo, nothing else changed, the player hit once, steady.
+    step GI_MIRROR_MOBS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     step GI_REUSE_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 144 raw 1
     # The Nether's traced ambient (mcopt.shade.ptgi.test.dimensions): exact on an open plane, a sealed cavern's floor and haze
     # against a CPU reference with nothing below the floor and no sky through a shaft, the lights' light unchanged; the End's

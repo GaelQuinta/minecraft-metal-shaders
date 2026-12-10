@@ -101,12 +101,13 @@ struct GiActors {
 	id<MTLBuffer> indices;
 	GiActorInput input[ACTOR_DRAWS];
 	uint32_t count, bytes, quads, largest;
-	bool measure;
+	bool measure, bounds;
 	GiPool pool;
 	// The player's model alone (giPlayerAddToActors into an empty list): its records' hash this frame, and the last frame
 	// built from such a list, kept with its pool slot so a frame with the same records over the same terrain scene and
 	// camera offset takes the same structures instead of building them again.
 	uint32_t playerOnly;
+	uint32_t playerFirst, playerDraws; // the player's records this frame (GiActorFrame.playerFirst)
 	uint64_t playerHash, cacheHash;
 	GiActorFrame cache;
 	GiPoolSlot *cacheSlot;
@@ -124,6 +125,36 @@ GiActors *giActorsNew(id<MTLDevice> device) {
 void giActorsMeasure(GiActors *a, bool enabled) {
 	if (a) a->measure = enabled;
 }
+void giActorsWantBounds(GiActors *a, bool enabled) {
+	if (a) a->bounds = enabled;
+}
+// The box around the vertices of every draw but the player's, moved by cameraToGrid; unbounded if a draw's vertices live in
+// memory the CPU cannot read. (Read before the frame's copy is encoded: the game wrote them on the CPU for this frame.)
+static void giActorsBounds(const GiActors *a, simd_float3 cameraToGrid, GiActorFrame *f) {
+	simd_float3 lo = INFINITY, hi = -INFINITY;
+	bool any = false;
+	for (uint32_t i = 0; i < a->count; i++) {
+		if (i - a->playerFirst < a->playerDraws) continue;
+		const GiActorInput *d = &a->input[i];
+		if (d->buffer.storageMode != MTLStorageModeShared) {
+			f->boundsLo = (simd_float4){-1e6f, -1e6f, -1e6f, 1}; // (finite: the shaders compile with fast math)
+			f->boundsHi = (simd_float4){1e6f, 1e6f, 1e6f, 0};
+			return;
+		}
+		const uint8_t *v = (const uint8_t *)d->buffer.contents + d->source;
+		for (uint32_t k = 0; k < 4 * d->quads; k++, v += d->stride) {
+			simd_float3 p;
+			memcpy(&p, v, 12);
+			lo = simd_min(lo, p);
+			hi = simd_max(hi, p);
+		}
+		any = true;
+	}
+	lo += cameraToGrid;
+	hi += cameraToGrid;
+	f->boundsLo = (simd_float4){lo.x, lo.y, lo.z, any ? 1 : 0};
+	f->boundsHi = (simd_float4){hi.x, hi.y, hi.z, 0};
+}
 void giActorsClear(GiActors *a) {
 	if (!a) return;
 	for (uint32_t i = 0; i < a->count; i++) {
@@ -131,7 +162,7 @@ void giActorsClear(GiActors *a) {
 		[a->input[i].skin release];
 	}
 	a->count = a->bytes = a->quads = a->largest = 0;
-	a->playerOnly = 0;
+	a->playerOnly = a->playerFirst = a->playerDraws = 0;
 }
 static void giActorsDropCache(GiActors *a, id<MTLCommandBuffer> cb) {
 	giActorsReleaseFrame(&a->cache);
@@ -289,7 +320,7 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw), MTLResourceStorageModeShared);
 		if (!f->vertices || !f->arguments) goto failure;
 		simd_uint4 *header = f->arguments.contents;
-		*header = (simd_uint4){(uint32_t)terrain->leaves.count, a->count, 0, 0};
+		*header = (simd_uint4){(uint32_t)terrain->leaves.count, a->count, a->playerFirst, a->playerDraws};
 		simd_float4 *grid = (simd_float4 *)(header + 1);
 		*grid = (simd_float4){cameraToGrid.x, cameraToGrid.y, cameraToGrid.z, terrain->params.info[0]};
 		GiActorDraw *args = (GiActorDraw *)(grid + 1);
@@ -364,6 +395,9 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 		if (!f->scene) goto failure;
 		f->draws = a->count;
 		f->quads = a->quads;
+		f->playerFirst = a->playerFirst;
+		f->playerDraws = a->playerDraws;
+		if (a->bounds) giActorsBounds(a, cameraToGrid, f);
 		return true;
 	failure:
 		giActorsReleaseFrame(f);
@@ -475,6 +509,7 @@ uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool sk
 		const size_t quadBytes = 4 * GI_PLAYER_STRIDE;
 		uint32_t written = 0, recorded = 0;
 		bool alone = a->count == 0;
+		uint32_t before = a->count;
 		uint64_t hash = 0xcbf29ce484222325ull ^ (firstPerson ? 1 : 0) ^ (skipTapped ? 2 : 0);
 		for (uint32_t i = 0; i < p->count; i++) {
 			const GiPlayerDrawInput *d = &p->draws[i];
@@ -494,6 +529,8 @@ uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool sk
 		}
 		// The list holds the player's model alone: the actor frame may be the last one's if these records are the same.
 		a->playerOnly = alone ? a->count : 0;
+		a->playerFirst = before;
+		a->playerDraws = a->count - before;
 		a->playerHash = giWordsHash(out, written * quadBytes, hash);
 		[copy release];
 		return recorded;

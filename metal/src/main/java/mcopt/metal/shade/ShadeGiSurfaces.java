@@ -33,6 +33,8 @@ final class ShadeGiSurfaces {
 	 * replays name some classes by number). Where each family's numbers come from:
 	 *  - Water, ice, glass, glaze: F0 from the refractive index (1.33, 1.31, 1.5, 1.5). Glass is nearly flat; ice gets
 	 *    rougher as it is packed (frost and bubbles), blue ice in between.
+	 *  - Mud keeps its row (later rows are named by number) but no block: the mod draws mud matte, and a water-like F0 at
+	 *    roughness .40 made it look wet.
 	 *  - Polished stone, quartz, amethyst, obsidian: quartz and feldspar about n 1.54-1.56 (F0 .045), obsidian and the
 	 *    darker volcanic stones about n 1.49 (.04). Roughness by polish as the textures show it: smooth quartz and obsidian
 	 *    are glossy, polished basalt and tuff keep visible grain.
@@ -71,7 +73,7 @@ final class ShadeGiSurfaces {
 		NETHERITE(.30f, .28f, .28f, .35f),
 		OBSIDIAN(.04f, .04f, .04f, .20f),
 		AMETHYST(.045f, .045f, .045f, .25f),
-		MUD(.02f, .02f, .02f, .40f),
+		MUD(.02f, .02f, .02f, .40f), // no block maps to it: mud is matte in the mod, and wet-looking with this row
 		// Rows added with the built-in materials (review these): the mod defines no gloss for opaque blocks (its Glossy glass
 		// covers translucent ones, labPBR comes from a pack), so they are physically based like the rows above.
 		DIAMOND(.17f, .17f, .17f, .10f), // new
@@ -145,7 +147,6 @@ final class ShadeGiSurfaces {
 		if (path.equals("emerald_block")) return Surface.EMERALD;
 		if (path.equals("obsidian") || path.equals("crying_obsidian")) return Surface.OBSIDIAN;
 		if (path.equals("amethyst_block") || path.equals("budding_amethyst")) return Surface.AMETHYST;
-		if (path.equals("mud")) return Surface.MUD;
 		boolean waxed = path.startsWith("waxed_");
 		String copper = waxed ? path.substring(6) : path;
 		int stage = 0;

@@ -20,7 +20,8 @@
 //
 // Output, at the trace grid:
 //   glass (RGBA16F)  rgb the radiance the face mirrors, linear and before exposure and Fresnel (sky included: the GI
-//                    environment where the mirrored ray leaves the traced volume); a the distance from the eye to the face
+//                    environment where the mirrored ray leaves the traced volume, or with reflections.glassSky the
+//                    author's sky, written over it by ptgi_glass_sky.metal before anything reads it); a the distance from the eye to the face
 //                    along the texel's view ray; all 0 where info is 0
 //   info (R8Uint)    0 no glass face on the view ray in front of the opaque scene (or a mirrored hit this pass cannot
 //                    light); else bits 0-2 the face + 1 (1..6 for -X,+X,-Y,+Y,-Z,+Z, the face toward the eye) and bit 3 set
@@ -178,7 +179,10 @@ kernel void gi_glass_reflect(
     texture2d<half, access::write> glass [[texture(0)]], texture2d<uint, access::write> info [[texture(3)]],
     primitive_acceleration_structure player [[buffer(23), function_constant(GI_REFLECT_PLAYER)]],
     device const GiActorArgs &playerArgs [[buffer(24), function_constant(GI_REFLECT_PLAYER)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    primitive_acceleration_structure actors [[buffer(27), function_constant(GI_REFLECT_ACTORS)]],
+    device const GiActorArgs &actorArgs [[buffer(28), function_constant(GI_REFLECT_ACTORS)]],
+    constant float4 *actorBounds [[buffer(29), function_constant(GI_REFLECT_ACTORS)]],
+    device atomic_uint *skyDraw [[buffer(30)]], uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
 	// The texel's view ray and opaque depth as gi_water_reflect takes them, the ray without the jitter (giReflectSteady).
 	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giReflectSteady(pixel, p);
@@ -200,13 +204,17 @@ kernel void gi_glass_reflect(
 	float3 direction = reflect(view, normal);
 	float3 origin = surface.position + .003 * normal;
 	GiReflectRay traced = giReflectTrace(origin, direction, scene, alpha, side);
+	float reach = traced.kind == 0 ? traced.hit.distance : float(side) * 1.75;
+	// An entity nearer than the terrain, as in the water mirror (giReflectActorHit).
+	GiPlayerHit mob = {};
+	if (GI_REFLECT_ACTORS) mob = giReflectActorHit(origin, direction, reach, actors, actorArgs, actorBounds);
 	// The player's own model, as in the water mirror (giReflectPlayer): nearer than the terrain hit, it is the reflection.
 	GiReflectHit bodyHit;
 	float bodyDistance;
 	GiLightSampler bodyLights{lights, bins, references, lightCounts, details, texels, nullptr, skyEnvironment,
 	                          nullptr, nullptr, nullptr, nullptr, nullptr};
 	uint bodySlot;
-	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, traced.kind == 0 ? traced.hit.distance : float(side) * 1.75,
+	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, mob.hit ? min(reach, mob.distance + GI_REFLECT_PLAYER_FIRST) : reach,
 	                                         player, playerArgs, cells, side, p, scene, alpha, absorbers, bodyLights,
 	                                         (frame.player & 2u) ? 4u : 0u, !(frame.player & 1u), corners, pendingCount, frame,
 	                                         bodyHit, bodyDistance, bodySlot)) {
@@ -214,6 +222,13 @@ kernel void gi_glass_reflect(
 		                                   bodySlot, pending, frame);
 		if (frame.player & 1u) body = float3(1, 0, 1) * (2 / (max(.0204, float((frame.player >> 8) & 255u) * .01) * max(gpu[44], 1e-6))); // the placement check
 		glass.write(half4(half3(clamp(body, 0.0, 60000.0)), half(min(surface.distance, 60000.0))), xy);
+		info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+		return;
+	}
+	if (GI_REFLECT_ACTORS && mob.hit) {
+		float3 seen = giReflectActor(mob, actorArgs, origin, direction, eye, xy, cells, side, p, scene, alpha, absorbers, bodyLights,
+		                             corners, pendingCount, pending, frame, gpu, depth, composed);
+		glass.write(half4(half3(clamp(seen, 0.0, 60000.0)), half(min(surface.distance, 60000.0))), xy);
 		info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
 		return;
 	}
@@ -256,7 +271,17 @@ kernel void gi_glass_reflect(
 		float3 toBoundary = select(origin, float(side) - origin, direction >= 0.0);
 		float3 exits = max(toBoundary, 0.0) / max(abs(direction), 1e-7);
 		float exit = min(exits.x, min(exits.y, exits.z));
-		radiance = giGlassSky(direction, p, skyEnvironment) * giTransmission(origin, direction, exit, cells, side, absorbers);
+		float3 through = giTransmission(origin, direction, exit, cells, side, absorbers);
+		if (frame.glassSky) {
+			// the author's sky follows (ptgi_glass_sky.metal): the transmission, the distance negative to mark the texel,
+			// and the sky pass's indirect draw given its triangle
+			glass.write(half4(half3(through), -half(min(surface.distance, 60000.0))), xy);
+			info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+			atomic_store_explicit(&skyDraw[0], 3u, memory_order_relaxed);
+			atomic_store_explicit(&skyDraw[1], 1u, memory_order_relaxed);
+			return;
+		}
+		radiance = giGlassSky(direction, p, skyEnvironment) * through;
 	}
 	if (!lit) {
 		glass.write(half4(0), xy);
