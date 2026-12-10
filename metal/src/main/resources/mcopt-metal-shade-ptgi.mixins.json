@@ -1,5 +1,5 @@
 {
-	"required": true,
+	"required": false,
 	"package": "mcopt.metal.mixin.ptgi",
 	"plugin": "mcopt.metal.mixin.ptgi.PtgiMixinPlugin",
 	"compatibilityLevel": "JAVA_25",
@@ -22,6 +22,6 @@
 		"GiTextureBindingAccess"
 	],
 	"injectors": {
-		"defaultRequire": 1
+		"defaultRequire": 0
 	}
 }

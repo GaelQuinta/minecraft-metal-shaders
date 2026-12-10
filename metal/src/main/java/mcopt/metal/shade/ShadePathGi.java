@@ -15,7 +15,7 @@ public final class ShadePathGi {
 
 	private static boolean enabled() {
 		return ShadeExperimental.PTGI && Live.b(KEY, false) && ShadeConfig.HDR && !ShadeBindings.fallback()
-			&& Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2);
+			&& Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2) && ShadeGiHooks.missing().isEmpty(); // (an essential mixin did not take)
 	}
 
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
