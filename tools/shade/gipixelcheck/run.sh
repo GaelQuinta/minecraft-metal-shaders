@@ -232,6 +232,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The structs Java fills by byte offset (GiPixelParams, the GI cell record, GiParams, ShadeLook's offsets) against offsetof from
     # the real header and the shaders' structs, built into a small program here.
     step python3 "$HERE/layouts.py" "$ROOT" "$OUT/layouts"
+    # Control bits packed in Java and unpacked by number: ShadeLook.giControl's components, bits, value field and thresholds,
+    # control.x's switch bits against mcgi.h, and the GI ray flags on distinct bits.
+    step python3 "$HERE/controlbits.py" "$ROOT"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
