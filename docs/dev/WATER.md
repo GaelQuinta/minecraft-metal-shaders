@@ -419,3 +419,70 @@ the cave 5.39 / 5.38 / 5.38 -> 5.39 / 5.38 / 5.38.
   Whether wet ground with sky light 1 to 4 shows the sun was not looked at.
 - Far water (`dh_terrain.fs.metal`) has its own glint, and with the shadows off the shadow value says nothing anywhere.
   Neither was looked at.
+
+## A current's ripples turned to noise over a session: the drift bounded (2026-12-10)
+
+Reported in game: in a cave pool fed by a fall from the ceiling (the water flowing down a block into the pool, the pool's
+surface sloped), a glow squid seen through the flowing water broke into a spray of dots, more with the camera moving.
+A fresh game looked fine.
+
+Flowing water carries its waves downstream: `x = xz - flowDir * (t * SHADE_WATER_FLOW_SPEED)`, with t the water clock
+(`f.sunPath.w`: real time, wrapped at 4096 s) and 1.40625 blocks/s, so up to 5760 blocks of drift. `flowDir` comes from screen
+derivatives of the position and the atlas uv (`shadeWaterFlowDir`); their rounding differs from one 2x2 quad to the next, and
+between the two triangles of a face (16-bit uvs make no exact rotation), by about 1e-3 rad. Times kilometres of drift that
+puts neighbouring quads blocks apart in the wave field: the normals become per-quad noise, and so does everything they bend
+(the refraction, the reflection). The TAA blurs it while the camera stands still. It starts over when the clock wraps
+(68 min) or the game restarts, and short test sessions never showed it.
+
+Reproduced with the clock pinned (`-Dmcopt.shade.waterTime`), the report's pool and settings (Native, 2706x1440,
+refraction 1): a few dots on the brightest edges at 30 s, speckled edges at 120 s, bands of noise at 480 s, noise
+everywhere at 3900 s; refraction 0 removes it.
+
+Fix, `mcopt.shade.water.flowWrap` (live, seconds, 8; rounded to a power of two; 0 = the drift over the whole clock, as
+before) and `mcopt.shade.water.flowFade` (live, 0.25): the drift starts over every period, and the next period's start
+(drift 0) fades in over the period's last quarter, so the waves never jump. `ShadeWater.drift` works it out once a frame on
+the CPU from the water clock and hands the shader `ShadeWaterParams.drift` (16 bytes, 160 -> 176; `mcwater.m` copies the
+struct as Java packs it): x the shown layer's distance downstream (blocks), y how much further on the next period's start
+sits, z / w their weights. Per pixel the shader then does what the old drift did (`xz - flowDir * drift.x`, in
+`shadeWaterNormal` for the long waves and `shadeWaterDetailIn` for the fine ripples), and only while w > 0 reads each wave
+texture a second time, at `drift.y` blocks further along flowDir. The weights keep one field's spread: two unrelated
+zero-mean fields (slope, height, Laplacian) add in quadrature, so they are (1 - n, n) / sqrt((1 - n)^2 + n^2). Still water
+(flowDir 0) never takes the second read. The shown layer drifts at most 8 x 0.75 x 1.40625 = 8.4 blocks. A power of two
+divides 4096, so the clock's wrap ends a period. With `flowWrap` 0 the shader gets the clock times the speed, the product it
+used to take itself.
+
+A first version took the period and the fade's share and worked the drift out per pixel in the shader (an fmod and a
+smoothstep, the reads held at float precision): with the same pictures it cost every water pixel, still water too
+(below). The CPU version gives the same reads and weights (to 1e-14 for every 0.1 s of the clock, periods 0 to 32,
+fades 0.05 to 1).
+
+The period, chosen on pictures: a test build that reads `mcopt.shade.waterTime` every frame, the glow squid under the
+flowing water seen from above at midnight, each period at its worst case (the fade's start). With no drift at all (the wave
+field alone) the squid is crisp; 4.9 blocks crisp; 9.8 a few dots on the brightest edges; 19.7 more; 39.4 like the old
+drift 30 s into a session; the old drift at 3900 s (5484 blocks) a blur of dots.
+
+Cost, GPU ms per frame, M1 Max, preset Balanced, Native 2706x1440, 10 s phases (`-Dmcbench.ab`):
+
+- In one run of the test build, the flowing pool seen from above at midnight, the clock pinned, the phases alternated three
+  times: the old drift (`flowWrap` 0) at 3902 s 10.56 / 10.71 / 10.75; bounded, outside the fade (3890 s) 8.34 / 8.50 /
+  8.48; bounded, mid-fade (3903 s, two reads) 8.38 / 8.46 / 8.46. After an hour the noise cost 2.2 ms in that view:
+  neighbouring pixels' refraction and reflection reads land far apart. (The first version, in an earlier run of the same
+  view: 17.00 against 13.18.)
+- At the start of a session, against the build without this change (and without the shafts' gate of PR #119, which costs
+  nothing on the GPU): six launches alternated, the clock pinned at 6 s, where the old drift and the new one are both 8.4
+  blocks and the pictures match. Medians of the three launches of each:
+
+| | before | first version (drift per pixel) | this version |
+|---|---|---|---|
+| the flowing pool from above | 8.343 | 8.383 | 8.387 (before: 8.340 in that series) |
+| the same, mid-fade (two reads) | 8.343 | 8.419 | 8.369 (8.345) |
+| eye in a cave pool, noon | 5.831 | 5.910 | 5.904 (5.856) |
+| an open lake, still water | 13.646 | 13.815 | 13.838 (13.688) |
+| the bench's overview spin | 12.747 | 12.831 | 12.972 (12.761) |
+
+  Both versions cost 0.05 to 0.2 ms (about 1 %), still water too, so the price is not the arithmetic the CPU now does;
+  most likely the second read's code in the water shader, which is register-bound. Not pursued further.
+
+Left as it is: the per-quad error of `flowDir` itself (at 8.4 blocks of drift about 0.01 block from quad to quad); the
+pattern's jump where still water meets a current, as before. The falls (`shadeWaterFallNormal`, `shadeWaterFallFoam`) scroll
+along exact vertical directions and were not affected.
