@@ -210,7 +210,7 @@ final class ShadeGiOptions {
 		"The visible faces of light-emitting blocks keep the mod's colour; the light they cast is unchanged. No cost.", true);
 	static final ShadeOption SKY_BLEND = ShadeOption.toggle("mcopt.shade.ptgi.test.skyBlend", "Anochecer sin salto", "Smooth dusk light",
 		"Quita el salto de la luz del cielo trazada al anochecer y al amanecer; el cielo no cambia. Sin coste.",
-		"Removes the step in the traced sky light at dusk and dawn; the sky itself is unchanged. No cost.", false);
+		"Removes the step in the traced sky light at dusk and dawn; the sky itself is unchanged. No cost.", true);
 	static final ShadeOption STRENGTH = pct("mcopt.shade.ptgi.strength", "Fuerza del rebote", "Bounce strength",
 		"Al 100% se usa la energía del rebote calculada.", "At 100%, use the calculated bounce energy.", 0, 400, 100);
 	static final ShadeOption MIRROR_STRENGTH = pctInt("mcopt.shade.ptgi.test.reflections.strength", "Reflejo mínimo", "Least reflection",

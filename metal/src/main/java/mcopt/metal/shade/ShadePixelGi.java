@@ -495,11 +495,11 @@ public final class ShadePixelGi {
 			// atmosphere's ambientSky times the art layer's ambient tint (ShadeLook.AMBIENT_ART: the hour's keyframe, the player's sky
 			// light, Look2's weaker daytime fill), which the raster's shadeLit2 applies and the trace replaces. Off, ambientSky alone.
 			ByteBuffer art = daylight && Live.b(LOOK_SKY, false) ? ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN) : null;
-			// Test switch mcopt.shade.ptgi.test.skyBlend (GiTestKey.SKY_BLEND, off by default): near sun height -0.22, where the
+			// Test switch mcopt.shade.ptgi.test.skyBlend (GiTestKey.SKY_BLEND, on by default): near sun height -0.22, where the
 			// sky stops adding the sun's scattering, the traced fill fades through the cut instead of stepping (ShadeGiSky); the
 			// visible sky is untouched. It applies first, to the atmosphere's fill; look.sky's tint then multiplies the result.
 			float[] fill = frame.sky.ambientSky;
-			if (daylight && Live.b(GiTestKey.SKY_BLEND, false)) {
+			if (daylight && Live.b(GiTestKey.SKY_BLEND, true)) {
 				ShadeGiSky.fill(new ShadeSky.Sky(frame.sunDir.x, frame.sunDir.y, frame.sunDir.z, frame.moonDir.x, frame.moonDir.y, frame.moonDir.z,
 					frame.moonPhase, frame.rain, frame.thunder), frame.sky.ambientSky, tracedFill);
 				fill = tracedFill;
