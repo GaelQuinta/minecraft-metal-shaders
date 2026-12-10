@@ -24,6 +24,9 @@ public final class ShadePathGi {
 	private static int told; // the blocker the action bar last said (tell): each is said once a session
 	private static boolean hdrLogged; // NO_HDR's property named in the log, once
 	private static volatile boolean stopped; // fail() ran: tell says so once, on the render thread
+	/** An error escaped frame's body: it is skipped, unlogged, until the level or the PTGI switch changes (one log line, not one a frame). */
+	private static boolean quiet, quietSwitch;
+	private static ClientLevel quietLevel;
 
 	private ShadePathGi() {}
 
@@ -101,7 +104,24 @@ public final class ShadePathGi {
 			FunctionDescriptor.of(ValueLayout.JAVA_INT));
 	}
 
+	/** ShadeFrameUpdater, every frame: nothing from path tracing reaches the frame loop (an error turns it off, fail). */
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
+		boolean on = false;
+		try {
+			on = Live.b(KEY, false);
+			if (quiet && level == quietLevel && on == quietSwitch) { tell(); return; } // (tell says each thing once: it cannot repeat)
+			quiet = false;
+			quietLevel = null;
+			frameInner(ctx, level, frame);
+		} catch (Throwable e) {
+			if (!quiet) fail(e);
+			quiet = true;
+			quietLevel = level;
+			quietSwitch = on;
+		}
+	}
+
+	private static void frameInner(long ctx, ClientLevel level, ShadeFrame frame) {
 		if (ShadeExperimental.PTGI_DEV) GiTestCamera.frame(); // (mcopt.shade.ptgi.test.camera, developer aid: -Dmcopt.shade.ptgi.dev=true)
 		tell();
 		if (world != null && world != level) close();
@@ -165,16 +185,25 @@ public final class ShadePathGi {
 		stopped = true;
 	}
 
+	/** Never throws (it runs inside fail and from the device's and the level's teardown): a release that fails is logged and the rest still run. */
 	public static void close() {
 		failed = false;
 		if (world == null) return;
 		world = null;
 		running = false;
-		if (ShadeExperimental.PTGI_DEV) GiCapture.close();
-		ShadePixelGi.close();
-		ShadeFarGi.close();
-		ShadeChunkGi.close();
-		ShadeGiPbr.clear();
+		if (ShadeExperimental.PTGI_DEV) quietly(GiCapture::close);
+		quietly(ShadePixelGi::close);
+		quietly(ShadeFarGi::close);
+		quietly(ShadeChunkGi::close);
+		quietly(ShadeGiPbr::clear);
+	}
+
+	private static void quietly(Runnable release) {
+		try {
+			release.run();
+		} catch (Throwable e) {
+			System.err.println("[mcopt] Path-traced GI: " + e);
+		}
 	}
 
 	/**
