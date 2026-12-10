@@ -79,6 +79,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.glossy` | false | Glossy stained glass / ice / slime / honey (opt-in). |
 | `mcopt.shade.ssrPrev` | true | (m2 HDR) Reflections read last frame's HDR world: SSR hit colours with clouds / translucents / LODs, and the rendered sky (sun disc, clouds, stars, DH LODs) where the reflected direction is on screen. |
 | `mcopt.shade.waterBake` | true | (m2) Waves baked once per frame into a mipmapped texture (false: the 7 analytic waves per pixel). |
+| `mcopt.shade.water.fogSky` | true | The underwater fog colour's floor of daylight (the deep sea's teal) only where the water over the eye has sky above it: none in a cave's pools. false = the floor everywhere, as before. Read every frame. See "Daylight in a cave's water". |
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
@@ -253,6 +254,43 @@ the horizon, the falls' ripples scatter the quad's four rays; 17 % of the marchi
 those find nothing). With only the nearest layer marching that is 0.9 ms here (diagnostic variants on top of the
 pre-pass: no march on side faces 6.97 -> 6.03, none for the rays the clamp bent 6.2, the side faces' budget back to 8,
 which d3aa5e0 raised against the pale strip beside near things, 6.6), and each of those changes the look.
+
+## Daylight in a cave's water (2026-12-10)
+
+Reported in game: in a dark cave by day, with the eye under a pool's water, the whole view turned a bright teal, as if
+the sun lit the water; with the eye above the same water the cave stayed dark.
+
+The colour is the underwater fog's (`ShadeFrameUpdater.waterFog`, through `ShadeFogMixin`: the fog and clear colour under
+water, and `ShadeWaterIn.fog`, which the surface seen from below mirrors). It is the sun's and the sky's light scattered
+in the water, darker with depth, and the depth is read from the sky light at the eye, with a floor of 15 % of daylight at
+sky light 0: the deep sea's teal, 15 blocks down and more. A cave's pool has sky light 0 too, so it got the same floor,
+and through a cave's exposure that read as daylight in every pixel (the walls, the surface from below, the mobs).
+
+Found with throwaway switches in one run (noon, a sealed stone box with a pool, built in the sky; eye 2.8 under the
+surface): the light shafts under water off, or the fog's reach (`user.underwaterView`) at 0.25 or 4, change nothing; the
+fog colour forced to black makes the frame as dark as with the eye above the water; the sky seen through Snell's window
+off changes nothing (the window shows the cave's ceiling from the copy).
+
+Fix, `mcopt.shade.water.fogSky` (true, live): the floor is times the openness of the water to the sky,
+max(sky light at the eye, the sky light just above the water's column over the eye) / 15, on the same curve as the eye's
+term (x / (4 - 3x)). `ShadeFrameUpdater.skyAboveWater` scans up the column (32 blocks of water or more: 15, the open sea)
+once a frame under water; `ShadeFrame.waterSkyLight` (CPU only) keeps it. The open sea keeps its floor at any depth; with
+the sky open (15) the factor is exactly 1 and the colour is computed as before.
+
+Measured in game on 619ae93 with this change, M1 Max, the mod's default settings (preset Balanced), vanilla textures,
+window 1920x1022 (frame 3840x2044), the key switched between shots of one run (`-Dmcbench.variantShots`, three shots per
+setting, the places built by `variantSetup` and removed after). Mean sRGB of the frame; a pixel differs when a channel is
+more than 2 levels apart:
+
+| Place (noon) | false | true | pixels that differ, false vs true (of 7,848,960) | same setting, shot to shot |
+|---|---|---|---|---|
+| Sealed box, eye 2.8 under the surface | 26.1 35.3 37.1 | 6.0 6.9 7.8 | all, in each of the three pairs | up to 437,250 |
+| The same box, eye above its water | 7.8 8.1 9.2 | 7.8 8.1 9.2 | 0, 0, 0 | up to 1 |
+| Pool open to the sky, 31 deep, eye 27.8 down (sky light 0 there) | 26.4 35.2 36.9 | 26.4 35.2 36.9 | 11, 8, 19 | up to 21 |
+| The same pool, eye 1.8 under the surface | red 57.5-71.9 by shot | red 63.6-70.6 | (the surface's animation moves 5.0-7.8 M pixels shot to shot) | |
+
+Under the sealed box's water the frame is now about as dark as the cave seen from above its water. Cost: one column scan
+of at most 32 block lookups a frame, under water only (not timed).
 
 ## Known issues / next
 
