@@ -229,6 +229,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Function constants: what the native code sets by number is declared at that number, with the type set, in the library it
     # specialises; nothing unguarded is left unset; no number has two names.
     step python3 "$HERE/constants.py" "$ROOT"
+    # The structs Java fills by byte offset (GiPixelParams, the GI cell record, GiParams, ShadeLook's offsets) against offsetof from
+    # the real header and the shaders' structs, built into a small program here.
+    step python3 "$HERE/layouts.py" "$ROOT" "$OUT/layouts"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
