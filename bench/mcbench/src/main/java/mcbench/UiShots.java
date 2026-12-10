@@ -113,6 +113,52 @@ final class UiShots {
 		steps.add(timed("uiset-close", 1.0, mc -> mc.gui.setScreen(null)));
 	}
 
+	/**
+	 * Opt-in {@code -Dmcbench.check264=true}: verifies the two 26.4 edge-case fixes from issue #112 in game:
+	 * (1) a boat floating on water in view (WATER_MASK depthless subpass), and (2) hotbar + inventory items staying
+	 * visible while animated icons (compass, clock) repeatedly redraw their GuiItemAtlas slots (partial renderArea clear).
+	 */
+	static void planCheck264(Deque<BenchDriver.Step> steps) {
+		if (!Boolean.getBoolean("mcbench.check264")) return;
+		steps.add(new BenchDriver.Scene("check264", 6000, false, () -> BenchDriver.spot.sunset));
+		steps.add(new BenchDriver.Settle("check264", false, 2, 120));
+		steps.add(timed("check264-setup", 1.0, mc -> {
+			var s = BenchDriver.server(mc);
+			var p = BenchDriver.spot.sunset;
+			double rad = Math.toRadians(p.yaw());
+			double bx = p.x() - Math.sin(rad) * 14.0;
+			double bz = p.z() + Math.cos(rad) * 14.0;
+			BenchDriver.cmd(s, "gamemode creative @p");
+			BenchDriver.cmd(s, String.format(java.util.Locale.ROOT,
+				"summon minecraft:oak_boat %.2f 63.0 %.2f {Tags:[\"mcbench_c264\"]}", bx, bz));
+			String[] items = {"stone", "oak_planks", "diamond_pickaxe", "compass", "clock", "iron_sword", "torch", "oak_boat", "grass_block"};
+			for (int i = 0; i < items.length; i++) {
+				BenchDriver.cmd(s, "item replace entity @p hotbar." + i + " with minecraft:" + items[i]);
+			}
+			if (mc.gui.hud.isHidden()) mc.gui.hud.toggle();
+		}));
+		// Advance time a few times so the clock & compass redraw their GuiItemAtlas slots (needsClear = true)
+		for (int t = 0; t < 4; t++) {
+			steps.add(timed("check264-tick-" + t, 0.5, mc -> {
+				if (mc.gui.hud.isHidden()) mc.gui.hud.toggle();
+				BenchDriver.cmd(BenchDriver.server(mc), "time add 1200");
+			}));
+		}
+		steps.add(new BenchDriver.Shot("check264_boat_hotbar"));
+		steps.add(timed("check264-inv", 1.5, mc -> {
+			if (mc.player != null) mc.gui.setScreen(new net.minecraft.client.gui.screens.inventory.InventoryScreen(mc.player));
+		}));
+		steps.add(new BenchDriver.Shot("check264_inventory"));
+		steps.add(timed("check264-clean", 0.5, mc -> {
+			mc.gui.setScreen(null);
+			BenchDriver.hideHud(mc);
+			var s = BenchDriver.server(mc);
+			BenchDriver.cmd(s, "kill @e[tag=mcbench_c264]");
+			BenchDriver.cmd(s, "clear @p");
+			BenchDriver.cmd(s, "gamemode spectator @p");
+		}));
+	}
+
 	/** On the settings' main page: presses the k-th button whose label ends with "..." (a page); nothing when there is none. */
 	private static void pressNth(Minecraft mc, int k) {
 		if (mc.gui.screen() == null) return;
