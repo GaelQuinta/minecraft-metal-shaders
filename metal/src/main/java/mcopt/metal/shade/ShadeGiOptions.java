@@ -250,8 +250,8 @@ final class ShadeGiOptions {
 		"Los píxeles vecinos comparten sus rebotes: menos ruido en salas iluminadas por luz rebotada. Coste medio: el trazado, un 17% más.",
 		"Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: the trace about 17% more.", false);
 	static final ShadeOption DETAIL = ShadeOption.toggle("mcopt.shade.ptgi.test.detail", "Detalle (prueba)", "Light detail (test)",
-		"El filtro de ruido conserva los bordes de la luz y la luz tenue. Solo con el filtro Cómputo. Coste bajo: unos 0,07 ms.",
-		"The denoiser keeps light edges and dim light. Compute denoiser only. Low cost: about 0.07 ms.", false);
+		"El filtro de ruido conserva los bordes de la luz y la luz tenue. No con MetalFX. Coste bajo: unos 0,07 ms.",
+		"The denoiser keeps light edges and dim light. Not with MetalFX. Low cost: about 0.07 ms.", false);
 
 	// ---- Advanced: developer views and aids
 	static final ShadeOption VIEW = choice("mcopt.shade.ptgi.view", "Vista de luz", "Lighting view",

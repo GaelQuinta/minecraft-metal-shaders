@@ -697,7 +697,7 @@
   "Gives back the light the MetalFX denoiser drops, most of all in lamp-lit rooms. MetalFX denoiser only. Very low cost: about 0.1 ms.": "补回 MetalFX 降噪器丢失的光，尤其是在灯光照亮的房间。仅限“MetalFX”降噪器。极低开销：约 0.1 毫秒。",
   "Less noise beside lava; torch-lit halls are unchanged. Acts only where there are glowing blocks, such as lava.": "熔岩旁噪点更少；火把照亮的大厅不变。只在有发光方块的地方起作用，例如熔岩。",
   "Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: the trace about 17% more.": "相邻像素共享反弹：由反弹光照亮的房间噪点更少。中等开销：追踪约增加 17%。",
-  "The denoiser keeps light edges and dim light. Compute denoiser only. Low cost: about 0.07 ms.": "降噪器保留光的边缘和微弱的光。仅限“计算”降噪器。低开销：约 0.07 毫秒。",
+  "The denoiser keeps light edges and dim light. Not with MetalFX. Low cost: about 0.07 ms.": "降噪器保留光的边缘和微弱的光。不适用于 MetalFX。低开销：约 0.07 毫秒。",
   "For comparison: traced lava light keeps its own colour or takes a torch's. With Mod's lamp colours. No cost.": "用于对比：追踪的熔岩光保留自身颜色或采用火把的颜色。配合“模组的灯光颜色”。无开销。",
   "Bounces the reference image (its key) traces; 0 traces the ones in play. No cost outside it.": "参考图（其按键）追踪的反弹次数；0 使用当前的次数。参考图之外无开销。",
   "level ": "等级 ",
