@@ -135,7 +135,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		}
 		this.pipeline = p;
 		this.recording = record ? p : null;
-		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
+		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), this.hasDepth ? p.depthState : 0, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
 		Arrays.fill(this.pending, 0, p.uniforms.size(), null);
 		this.dirtyUpTo = p.uniforms.size();
 	}
@@ -155,7 +155,7 @@ final class MetalRenderPass implements RenderPassBackend {
 			this.slots = this.delegate.setPipeline(this.enc, p, p.uniforms);
 			return;
 		}
-		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
+		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), this.hasDepth ? p.depthState : 0, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
 	}
 
 	/** Called by the encoder when the frontend ends the pass. */

@@ -225,11 +225,14 @@ final class MetalPipeline implements BackendRenderPipeline {
 			t2 = System.nanoTime();
 			long vname = MemoryUtil.memAddress(stack.UTF8(v.entry)), fname = MemoryUtil.memAddress(stack.UTF8(f.entry));
 			DepthStencilState depth = info.depthStencilState();
+			boolean subpassHasDepth = info.subpass().depthStencilAttachment() != RenderPassLayout.ATTACHMENT_UNUSED;
 			if (GPU_COUNT) Native.gpuCountLabel(info.name());  // -Dmcopt.metal.gpuCount: names the per-pipeline counts
 			long withDepth = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, info, true, true), err, 4096);
 			if (withDepth == 0) throw new IllegalStateException(info.name() + ": " + MemoryUtil.memUTF8(err));
 			long withoutDepth = 0;
-			if (depth == null) {
+			// (26.4) A pipeline can carry a DepthStencilState (e.g. WATER_MASK: DepthStencilState.DEFAULT) even when its
+			// subpass has no depth attachment (RenderPassLayouts.WATER_MASK); build withoutDepth for depthless subpasses too.
+			if (depth == null || !subpassHasDepth) {
 				if (GPU_COUNT) Native.gpuCountLabel(info.name() + " (no depth)");
 				withoutDepth = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, info, false, true), err, 4096);
 				if (withoutDepth == 0) throw new IllegalStateException(info.name() + ": " + MemoryUtil.memUTF8(err));
