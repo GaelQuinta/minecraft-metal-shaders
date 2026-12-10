@@ -380,7 +380,8 @@ public final class ShadeVl {
 		float eye = eyeLight(f);
 		float lightUp = smoothstep(0.0f, 0.08f, sunLight ? sunY : f.moonDir.y);
 		// (1.1: mcopt.shade.vl.strength and .moon live)
-		float strength = VlConfig.strength() * (1f - 0.6f * rain) * (f.underwater ? 1f : eye) * lightUp * (sunLight ? 1f : 2.0f * VlConfig.moon());
+		// (2026-12-10) under water: the sky light at the water's top (waterLight; the eye's own is 0 in deep sea and in a cave's pool alike)
+		float strength = VlConfig.strength() * (1f - 0.6f * rain) * (f.underwater ? waterLight(f) : eye) * lightUp * (sunLight ? 1f : 2.0f * VlConfig.moon());
 		// M2: the art layer's VL keyframe (bible §3.2: strongest at golden hour) and look preset, softened (shafts under a canopy
 		// stay visible at noon)
 		if (hdr) strength *= look.vlFactor() * (f.underwater ? HDR_WATER : HDR_AIR);
@@ -662,6 +663,18 @@ public final class ShadeVl {
 	/** How much sky the camera sees, 0 (cave) .. 1 (outdoors), from the sky light at the eye. */
 	private static float eyeLight(ShadeFrame f) {
 		return smoothstep(2.5f / 15f, 9.5f / 15f, f.eyeSkyLight / 15f);
+	}
+
+	/**
+	 * (2026-12-10) The shafts' gate under water, as eyeLight is in the air, from the sky light at the top of the water above the eye
+	 * (ShadeFrame.waterSkyLight; the eye's own if more). The eye's own sky light can't tell deep sea from a cave's pool (0 in both),
+	 * so under water the shafts had no gate at all: in a sealed pool by day only the shadow map stood between them and the sun, and
+	 * in a natural cave it let the sun in (a bright teal haze and shafts at noon, gone with the shafts off; docs/dev/VL.md).
+	 * mcopt.shade.vl.waterSky (live, true; false = no gate under water, as before).
+	 */
+	private static float waterLight(ShadeFrame f) {
+		if (!mcopt.metal.shade.Live.b("mcopt.shade.vl.waterSky", true)) return 1f;
+		return smoothstep(2.5f / 15f, 9.5f / 15f, Math.max(f.eyeSkyLight, f.waterSkyLight) / 15f);
 	}
 
 	private static void put(ByteBuffer b, float x, float y, float z, float w) {
