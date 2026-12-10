@@ -26,6 +26,8 @@ The programs `run.sh` builds:
 | `fasttrace` | The shipped kernels against a reference copy with the absorption march inlined | The shared march returns identical frames in every scene and ray-pipeline variant, and so do the pipelines without the march in scenes without glass or water (its timing modes are for profiling and are not run by `run.sh`) |
 | `replay` | Replays GI test captures through the real resolve | A capture written through the game's capture path replays bit for bit, two replays of one scene are identical, and real captures can be used as regression checks |
 
+`blocks.sh` (`SceneBlocks.java`) is not part of `run.sh`: after `./gradlew :metal:build` it boots the game's registries without a window, from Gradle's Fabric Loom cache, and prints how the near scene's section scan (`ShadeChunkGi`) classifies every block state of the game: cube, leaf, modelled, plant, shape boxes, fallback body or out, with the reason each block stays out. It fails if a light source or glass gets a body, or if one of a list of furniture blocks (chests, beds, anvils, hoppers, cauldrons, lecterns, path blocks) does not occlude, or if a vanilla block's glass kind or water differs from the vanilla rules; it also counts the light sources by where their traced colour comes from.
+
 What `run.sh` runs, in order. A row with a selector runs on the compiled `check` binary; the size, filter and divisor each one uses are on its line in `run.sh`:
 
 | Behaviour guarded | Selector or command |

@@ -17,15 +17,23 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.tags.TagKey;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CrossCollisionBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BooleanProperty;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.util.RandomSource;
 
 /** Secondary-hit materials. The six face records and radiance match GiCell in mcgi.h. */
@@ -38,6 +46,12 @@ final class ShadeGiMaterials {
 	private static final float[] CLEAR_DENSITY = {0, 0, 0};
 	private static final float[] TINTED_DENSITY = {16, 16, 16};
 	private static final Map<BlockState, float[]> glassDensity = new IdentityHashMap<>();
+	// Another mod's glass (moddedGlass): the Fabric convention's tags, and its kind per state.
+	static final TagKey<Block> GLASS_BLOCKS = TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_blocks")),
+		GLASS_PANES = TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_panes"));
+	private static final Map<BlockState, Integer> moddedGlass = new IdentityHashMap<>();
+	// Another mod's non-cube light source without a ColorLights colour: the colour of its brightest texture (emitterTexture).
+	private static final Map<BlockState, float[]> emitterTextures = new IdentityHashMap<>();
 	// Base-2 optical depth per block. Water vertices use a 2.2 transfer curve for biome tint
 	// and a linear color for the user override, matching shadeWaterSigmaA / shadeWaterSigmaALin.
 	private static final float[][] waterDensity = new float[3][256];
@@ -102,6 +116,8 @@ final class ShadeGiMaterials {
 		farModels.clear();
 		farEmission.clear();
 		glassDensity.clear();
+		moddedGlass.clear();
+		emitterTextures.clear();
 		colors.clear();
 		ShadeGiTextures.clear();
 		ShadeGiArchitecture.clear();
@@ -222,6 +238,7 @@ final class ShadeGiMaterials {
 			colour = peak > .01f ? new float[] {cells.getFloat(offset)/peak, cells.getFloat(offset+4)/peak, cells.getFloat(offset+8)/peak}
 				: new float[] {1, .8f, .55f};
 		}
+		if (colour == null && !solid) colour = emitterTexture(state);
 		// null: the torch's own colour; lampLevel: mcopt.shade.ptgi.test.look.falloff.level
 		return mcopt.metal.shade.light.GiLampLight.plain(colour, emission, plainTorch, lightStrength * lampLevel, new float[3]);
 	}
@@ -271,6 +288,11 @@ final class ShadeGiMaterials {
 		cells.putFloat(offset + 60, ShadeFoliage.tracedPlantClass(state));
 	}
 
+	/** Water, and another mod's liquid block whose fluid has the water tag (vanilla: Blocks.WATER alone). */
+	static boolean water(BlockState state) {
+		return state.is(Blocks.WATER) || (state.getBlock() instanceof LiquidBlock && state.getFluidState().is(FluidTags.WATER));
+	}
+
 	static void writeWater(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
 		putWaterDensity(cells, offset, level, pos);
 		cells.putFloat(offset + 24, 2).putFloat(offset + 28, state.getFluidState().getHeight(level, pos));
@@ -286,19 +308,30 @@ final class ShadeGiMaterials {
 	// separately so shadow rays and diffuse continuation can integrate the distance inside it.
 	static void writeGlass(ByteBuffer cells, int offset, BlockState state, ClientLevel level, BlockPos pos) {
 		boolean pane = state.getBlock() instanceof StainedGlassPaneBlock || state.is(Blocks.GLASS_PANE);
-		boolean wet = pane && state.getValue(CrossCollisionBlock.WATERLOGGED);
 		float[] density;
 		if (state.is(Blocks.GLASS_PANE)) density = CLEAR_DENSITY;
 		else if (state.getBlock() instanceof TintedGlassBlock) density = TINTED_DENSITY;
 		else if (state.getBlock() instanceof StainedGlassBlock || pane)
 			density = glassDensity.computeIfAbsent(state, ShadeGiMaterials::glassDensity);
-		else return;
+		else {
+			// Another mod's glass absorbs what its texture's colour leaves, as stained glass does.
+			int kind = moddedGlass(state);
+			if (kind == 0) return;
+			pane = (kind & 3) == 2;
+			density = glassDensity.computeIfAbsent(state, s -> {
+				try {
+					return glassDensity(s);
+				} catch (RuntimeException unavailable) {
+					return CLEAR_DENSITY;
+				}
+			});
+		}
+		boolean wet = pane && flag(state, CrossCollisionBlock.WATERLOGGED);
 		if (!wet && density[0] + density[1] + density[2] == 0) return;
 		cells.putFloat(offset, density[0]).putFloat(offset + 4, density[1]).putFloat(offset + 8, density[2]);
 		cells.putFloat(offset + 24, pane ? 3 : 1);
 		if (pane) {
-			int arms = (state.getValue(CrossCollisionBlock.WEST) ? 1 : 0) | (state.getValue(CrossCollisionBlock.EAST) ? 2 : 0)
-				| (state.getValue(CrossCollisionBlock.NORTH) ? 4 : 0) | (state.getValue(CrossCollisionBlock.SOUTH) ? 8 : 0);
+			int arms = arms(state);
 			cells.putFloat(offset + 28, arms);
 			if (wet) {
 				// Transparent cells have no opaque face material. Its first slot holds the
@@ -323,14 +356,13 @@ final class ShadeGiMaterials {
 		for (Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
 			boolean pane = block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock;
 			boolean stained = block instanceof StainedGlassBlock || block instanceof TintedGlassBlock || block instanceof StainedGlassPaneBlock;
-			if (!pane && !stained && block != Blocks.GLASS) continue;
+			boolean vanilla = pane || stained || block == Blocks.GLASS;
+			if (!vanilla && Identifier.DEFAULT_NAMESPACE.equals(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).getNamespace())) continue;
 			for (BlockState state : block.getStateDefinition().getPossibleStates()) {
-				int kind = (pane ? 2 : 1) | (stained ? 4 : 0);
-				if (pane) {
-					int arms = (state.getValue(CrossCollisionBlock.WEST) ? 1 : 0) | (state.getValue(CrossCollisionBlock.EAST) ? 2 : 0)
-						| (state.getValue(CrossCollisionBlock.NORTH) ? 4 : 0) | (state.getValue(CrossCollisionBlock.SOUTH) ? 8 : 0);
-					kind |= arms << 4;
-				}
+				// Another mod's glass (moddedGlass): its translucent kind is drawn and reflected by the translucent pass, as stained glass is.
+				int kind = vanilla ? (pane ? 2 : 1) | (stained ? 4 : 0) : moddedGlass(state);
+				if (kind == 0) continue;
+				if ((kind & 3) == 2) kind |= arms(state) << 4;
 				int id = Block.getId(state);
 				kinds.put(id, kind);
 				highest = Math.max(highest, id);
@@ -340,6 +372,96 @@ final class ShadeGiMaterials {
 		kinds.forEach((id, kind) -> out[id] = (byte) (int) kind);
 		return out;
 	}
+
+	// A pane's arms, as writeGlass packs them: west 1, east 2, north 4, south 8.
+	private static int arms(BlockState state) {
+		return (flag(state, CrossCollisionBlock.WEST) ? 1 : 0) | (flag(state, CrossCollisionBlock.EAST) ? 2 : 0)
+			| (flag(state, CrossCollisionBlock.NORTH) ? 4 : 0) | (flag(state, CrossCollisionBlock.SOUTH) ? 8 : 0);
+	}
+	private static boolean flag(BlockState state, BooleanProperty property) {
+		return state.hasProperty(property) && state.getValue(property);
+	}
+
+	/**
+	 * Another mod's glass: 1 a full block, 2 a pane (a cross-connecting block), plus 4 when its model draws translucent quads;
+	 * 0 for anything else and for every vanilla block (the glass table above decides those, unchanged). Glass is a block
+	 * the Fabric convention tags c:glass_blocks or c:glass_panes, or one that does not occlude, sounds like glass, emits no
+	 * light and whose model draws no solid quad (modded glass without the tags; also another mod's ice, which absorbs
+	 * as its texture says). Render thread (the baked model); once per state.
+	 */
+	static int moddedGlass(BlockState state) {
+		Block block = state.getBlock();
+		if (Identifier.DEFAULT_NAMESPACE.equals(net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).getNamespace())) return 0;
+		return moddedGlass.computeIfAbsent(state, s -> {
+			try {
+				return moddedGlassKind(s);
+			} catch (RuntimeException needsWorld) {
+				// A shape or sound that reads the world: not glass, tried once (an exception here would stop path tracing).
+				return 0;
+			}
+		});
+	}
+	private static int moddedGlassKind(BlockState s) {
+		Block block = s.getBlock();
+		boolean pane = block instanceof CrossCollisionBlock && !(block instanceof net.minecraft.world.level.block.FenceBlock);
+		boolean cube = Block.isShapeFullBlock(s.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+		if (!pane && !cube) return 0;
+		boolean tagged = pane ? s.is(GLASS_PANES) : s.is(GLASS_BLOCKS);
+		boolean solid = false, translucent = false, any = false;
+		try {
+			var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(s);
+			List<BlockStateModelPart> parts = new ArrayList<>();
+			model.collectParts(RandomSource.create(42), parts);
+			for (var part : parts)
+				for (int i = 0; i <= FACES.length; i++)
+					for (var q : part.getQuads(i == FACES.length ? null : FACES[i])) {
+						var layer = q.materialInfo().layer();
+						any = true;
+						solid |= layer == ChunkSectionLayer.SOLID;
+						translucent |= layer == ChunkSectionLayer.TRANSLUCENT;
+					}
+		} catch (RuntimeException unavailable) {
+			any = false;
+		}
+		boolean looks = !s.canOcclude() && s.getSoundType() == SoundType.GLASS && s.getLightEmission() == 0 && any && !solid;
+		return tagged || looks ? (pane ? 2 : 1) | (translucent ? 4 : 0) : 0;
+	}
+
+	/**
+	 * The light colour of another mod's light source that is not a full cube and has no ColorLights colour: its brightest
+	 * texture's mean, normalised to its peak, as a full-cube emitter's faces give it (a blue lamp casts blue light, not the
+	 * torch's). Null keeps the torch's colour: every vanilla block (as before), flames (torches, fire, campfires, candles:
+	 * their texture's mean is the stick's or the wax's, their light the torch's), and a texture too dark to say.
+	 */
+	private static float[] emitterTexture(BlockState state) {
+		var key = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(state.getBlock());
+		String path = key.getPath();
+		if (Identifier.DEFAULT_NAMESPACE.equals(key.getNamespace()) || path.endsWith("torch") || path.endsWith("fire") ||
+			path.endsWith("candle")) return null;
+		float[] colour = emitterTextures.computeIfAbsent(state, s -> {
+			float[] best = null;
+			try {
+				var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(s);
+				List<BlockStateModelPart> parts = new ArrayList<>();
+				model.collectParts(RandomSource.create(42), parts);
+				List<TextureAtlasSprite> sprites = new ArrayList<>();
+				sprites.add(model.particleMaterial().sprite());
+				for (var part : parts)
+					for (int i = 0; i <= FACES.length; i++)
+						for (var q : part.getQuads(i == FACES.length ? null : FACES[i])) sprites.add(q.materialInfo().sprite());
+				for (var sprite : sprites) {
+					float[] mean = mean(sprite);
+					if (best == null || Math.max(mean[0], Math.max(mean[1], mean[2])) > Math.max(best[0], Math.max(best[1], best[2]))) best = mean;
+				}
+			} catch (RuntimeException unavailable) {
+				return NO_COLOUR;
+			}
+			float peak = best == null ? 0 : Math.max(best[0], Math.max(best[1], best[2]));
+			return peak > .01f ? new float[] {best[0]/peak, best[1]/peak, best[2]/peak} : NO_COLOUR;
+		});
+		return colour.length == 3 ? colour : null;
+	}
+	private static final float[] NO_COLOUR = {};
 
 	private static float smooth(float a, float b, float value) {
 		float t = Math.clamp((value-a)/(b-a), 0f, 1f);

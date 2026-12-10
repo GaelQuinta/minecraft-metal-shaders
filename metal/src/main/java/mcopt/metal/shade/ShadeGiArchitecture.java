@@ -42,7 +42,7 @@ final class ShadeGiArchitecture {
 	private static ByteBuffer surfaces;
 	private static int count;
 
-	private static boolean supports(BlockState state) {
+	static boolean supports(BlockState state) {
 		var block = state.getBlock();
 		return block instanceof SlabBlock || block instanceof StairBlock || block instanceof WallBlock ||
 			block instanceof FenceBlock || block instanceof FenceGateBlock || block instanceof DoorBlock ||

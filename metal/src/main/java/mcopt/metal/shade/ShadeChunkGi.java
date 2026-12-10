@@ -15,12 +15,16 @@ import mcopt.metal.own.OwnPalette;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.Palette;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.phys.shapes.BooleanOp;
+import net.minecraft.world.phys.shapes.Shapes;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import static java.lang.foreign.ValueLayout.*;
@@ -32,11 +36,14 @@ final class ShadeChunkGi {
 	private static boolean architecture = true, meadow, folded;
 	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
 	private static int plantFaces;
+	// Boxes of the fallback bodies (ShadeChunkGi.body) in one section: past this, further bodies in it stay out of the scene.
+	private static final int MAX_BODY_BOXES_PER_SECTION = 4096;
+	private static int bodyBoxes;
 	private static final ShadeGiSections sections = new ShadeGiSections();
 	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
 	private static ShadeEndColumns.Column scanningColumn;
 	private static boolean end;
-	private static final Map<BlockState, float[]> shapes = new IdentityHashMap<>();
+	private static final Map<BlockState, float[]> shapes = new IdentityHashMap<>(), bodies = new IdentityHashMap<>();
 	private static final float[] NO_SHAPE = {};
 	private static final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 	private static final int[] indices = new int[CELL_COUNT];
@@ -90,6 +97,7 @@ final class ShadeChunkGi {
 		scanningColumn = null;
 		end = false;
 		shapes.clear();
+		bodies.clear();
 		scanning = null;
 		palette = null;
 		nextPublish = nextLog = nextChunkCheck = 0;
@@ -203,7 +211,7 @@ final class ShadeChunkGi {
 		if (scanning == null) return false;
 		scanRevision = scanning.version;
 		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
-		cursor = boxCount = plantFaces = 0;
+		cursor = boxCount = plantFaces = bodyBoxes = 0;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
 		LevelChunkSection section = scanning.chunk == null || index < 0 || index >= level.getSectionsCount() ? null : scanning.chunk.getSection(index);
@@ -229,6 +237,18 @@ final class ShadeChunkGi {
 					plantFaces += model.count();
 			}
 			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
+			float sx = 0, sy = 0, sz = 0;
+			if (!modeled && shape.length == 0) {
+				float[] body = body(block);
+				if (body.length > 0 && bodyBoxes + body.length/6 <= MAX_BODY_BOXES_PER_SECTION) {
+					shape = body;
+					bodyBoxes += body.length/6;
+					if (block.hasOffsetFunction()) {
+						var o = block.getOffset(pos);
+						sx = (float)o.x; sy = (float)o.y; sz = (float)o.z;
+					}
+				}
+			}
 			int solid = above ? 0 : missing ? -1 : block.isSolidRender() ? 1 : ShadeGiMaterials.leaf(block) ? 3 :
 				modeled || shape.length > 0 ? 2 : 0;
 			int off = cursor * ShadeGiMaterials.STRIDE;
@@ -245,12 +265,12 @@ final class ShadeChunkGi {
 				}
 			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
-			else if (block.is(Blocks.WATER)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
+			else if (ShadeGiMaterials.water(block)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
 				int b = boxCount++ * BOX_STRIDE;
-				boxes.putFloat(b, lx+shape[i]).putFloat(b+4, ly+shape[i+1]).putFloat(b+8, lz+shape[i+2]).putFloat(b+12, cursor);
-				boxes.putFloat(b+16, lx+shape[i+3]).putFloat(b+20, ly+shape[i+4]).putFloat(b+24, lz+shape[i+5]).putFloat(b+28, 0);
+				boxes.putFloat(b, lx+inside(shape[i]+sx)).putFloat(b+4, ly+inside(shape[i+1]+sy)).putFloat(b+8, lz+inside(shape[i+2]+sz)).putFloat(b+12, cursor);
+				boxes.putFloat(b+16, lx+inside(shape[i+3]+sx)).putFloat(b+20, ly+inside(shape[i+4]+sy)).putFloat(b+24, lz+inside(shape[i+5]+sz)).putFloat(b+28, 0);
 			}
 			cursor++;
 		} while (cursor < CELL_COUNT && ((cursor & 31) != 0 || System.nanoTime()-scanStart < SCAN_BUDGET_NS));
@@ -297,19 +317,75 @@ final class ShadeChunkGi {
 		Block b = state.getBlock();
 		if (!(b instanceof SlabBlock || b instanceof StairBlock || b instanceof WallBlock || b instanceof FenceBlock ||
 			b instanceof FenceGateBlock || b instanceof DoorBlock || b instanceof TrapDoorBlock)) return NO_SHAPE;
-		return shapes.computeIfAbsent(state, s -> {
-			var boxes = s.getShape(level, pos).toAabbs();
-			if (boxes.size() > MAX_BOXES) return NO_SHAPE;
-			float[] out = new float[boxes.size()*6];
-			int i = 0;
-			for (var box : boxes) {
-				if (box.minX < 0 || box.minY < 0 || box.minZ < 0 || box.maxX > 1 || box.maxY > 1 || box.maxZ > 1) return NO_SHAPE;
-				out[i++] = (float)box.minX; out[i++] = (float)box.minY; out[i++] = (float)box.minZ;
-				out[i++] = (float)box.maxX; out[i++] = (float)box.maxY; out[i++] = (float)box.maxZ;
-			}
-			return out;
-		});
+		return shapes.computeIfAbsent(state, s -> boxes(s.getShape(level, pos)));
 	}
+
+	/**
+	 * The fallback for every other block with a body: the boxes of its outline shape, so a wall of chests or beds, an anvil,
+	 * a hopper, a cauldron, a path block or another mod's furniture occludes and bounces light like the slabs above. Read
+	 * once per state, in the empty world at the origin with the random offset taken out (a pointed dripstone's or bamboo's
+	 * offset is added back per cell), so the cache holds for every position. The material is the model's, as for the
+	 * shapes above (ShadeGiMaterials.write). Out, as before: blocks a player walks through (flowers, signs, banners, rails,
+	 * redstone dust, levers: no collision shape, and their outlines are selection boxes, not their bodies), light sources
+	 * (a non-cube emitter's light is a point at its cell's centre, which its own box would hide), liquids, a non-cube
+	 * block with no model in the terrain (barriers, moving pistons), see-through full cubes (glass, ice, leaves, grates,
+	 * spawners, slime and honey: a full outline on a block that does not occlude; closed shulker boxes are kept), bars and
+	 * panes (any cross-connecting block but the fences above, which covers another mod's panes; also anything tagged c:glass_panes, and a glass-sounding block that does not occlude, such as another mod's glass slab), rooted plants (the meadow models), the blocks ShadeGiArchitecture models (they keep its switch), and shapes
+	 * of more than MAX_BOXES boxes in both outline and collision. Always on with path tracing, as the shapes above are:
+	 * it is occlusion, not detail.
+	 */
+	static float[] body(BlockState state) {
+		if (state.isSolidRender() || state.isAir()) return NO_SHAPE;
+		return bodies.computeIfAbsent(state, ShadeChunkGi::outline);
+	}
+	// Another mod's block whose shape reads the world (a block entity, a neighbour) can throw in the empty world: no body for
+	// that state, tried once, rather than an exception that would stop path tracing whenever the block is in range.
+	private static float[] outline(BlockState s) {
+		try {
+			return outlineBoxes(s);
+		} catch (RuntimeException needsWorld) {
+			return NO_SHAPE;
+		}
+	}
+	private static float[] outlineBoxes(BlockState s) {
+		Block b = s.getBlock();
+		BlockGetter empty = EmptyBlockGetter.INSTANCE;
+		if (b instanceof LiquidBlock || b instanceof CrossCollisionBlock || b instanceof LeavesBlock || s.getLightEmission() > 0 ||
+			s.getRenderShape() != RenderShape.MODEL || ShadeGiArchitecture.supports(s) || ShadeFoliage.rootedPlant(s) ||
+			glassLike(s)) return NO_SHAPE;
+		VoxelShape collision = s.getCollisionShape(empty, BlockPos.ZERO), outline = s.getShape(empty, BlockPos.ZERO);
+		if (collision.isEmpty() || outline.isEmpty() ||
+			(Block.isShapeFullBlock(outline) && !s.canOcclude() && !(b instanceof ShulkerBoxBlock))) return NO_SHAPE;
+		float[] boxes = boxes(inCell(s, outline));
+		// A finely stepped outline (a lectern's slanted desk) keeps its coarser collision boxes instead.
+		return boxes.length > 0 ? boxes : boxes(inCell(s, collision));
+	}
+	// Another mod's glass that is not a full cube (a glass slab, a pane that is no cross-connecting block): see-through, no body.
+	static boolean glassLike(BlockState s) {
+		return (!s.canOcclude() && s.getSoundType() == SoundType.GLASS) || s.is(ShadeGiMaterials.GLASS_PANES);
+	}
+	// Without the random offset and cut to the block's own cell (a piston head's arm reaches into its base).
+	private static VoxelShape inCell(BlockState s, VoxelShape shape) {
+		if (s.hasOffsetFunction()) {
+			var o = s.getOffset(BlockPos.ZERO);
+			shape = shape.move(-o.x, -o.y, -o.z);
+		}
+		return Shapes.join(shape, Shapes.block(), BooleanOp.AND);
+	}
+	private static float[] boxes(VoxelShape shape) {
+		var boxes = shape.toAabbs();
+		if (boxes.size() > MAX_BOXES) return NO_SHAPE;
+		float[] out = new float[boxes.size()*6];
+		int i = 0;
+		for (var box : boxes) {
+			if (box.minX < 0 || box.minY < 0 || box.minZ < 0 || box.maxX > 1 || box.maxY > 1 || box.maxZ > 1) return NO_SHAPE;
+			out[i++] = (float)box.minX; out[i++] = (float)box.minY; out[i++] = (float)box.minZ;
+			out[i++] = (float)box.maxX; out[i++] = (float)box.maxY; out[i++] = (float)box.maxZ;
+		}
+		return out;
+	}
+	// A body's random offset keeps its boxes inside the cell. For the shapes above the offset is zero and this changes nothing.
+	private static float inside(float v) { return Math.clamp(v, 0f, 1f); }
 
 	private static void logTimings(long start) throws Throwable {
 		double ms = (System.nanoTime()-start)/1e6;
