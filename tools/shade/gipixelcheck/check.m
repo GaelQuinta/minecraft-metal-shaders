@@ -522,6 +522,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "lightedits.h"
 #include "energylamp.h"
 #include "fence.h"
+#include "furniture.h"
 #include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
@@ -938,6 +939,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_FENCE_ONLY")) {
 			checkFenceWindow(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FURNITURE_ONLY")) {
+			checkFurniture(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_SKYSTEPS_ONLY")) {

@@ -98,7 +98,8 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 		return true;
 	}
 	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
-	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3);
+	// A fallback body's boxes are not its model's faces: those keep the raster's light, as before the bodies were traced.
+	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && !giFallbackBody(back);
 }
 
 // Immutable registry of baked rectangle bounds in units of 1/32768 block.
@@ -221,6 +222,31 @@ kernel void gi_prepare_receiver(device const uint *cellStorage [[buffer(2)]], co
 	uint2 center = min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
 	int2 delta = int2(giReceiverRaster(center, xy, material, rasterDepth, depth, p, giGrid(cellStorage))) - int2(center);
 	selection.write(float4(any(delta != 0) ? -(1 + (delta.x + 2) + 5 * (delta.y + 2)) : 0), xy);
+}
+
+// A receiver inside a fallback body's boxes (giFallbackBody: a bell inside its frame's box, the floor under it) would have
+// every ray stopped by them from within. Its rays start where a probe along the normal leaves the boxes of the cell the
+// origin is in, as they did before the bodies were traced; a receiver on a box's outside (a chest's lid) is not moved.
+// One cell read per receiver, and one short probe for the receivers in such a cell.
+static float3 giLeaveBody(float3 origin, float3 n, int side, GiGrid cells, GiAcceleration scene,
+                          intersection_function_table<triangle_data, instancing> alpha, device const GiGeometry *geometry,
+                          device const ushort *faces, device const GiActorArgs &actors) {
+	int3 home = int3(floor(origin));
+	if (any(home < 0) || any(home >= side)) return origin;
+	uint cell = giIndex(uint3(home), side);
+	if (!giFallbackBody(cells[cell])) return origin;
+	// Twice: the exit of one box can be the entry of the next box of the same outline.
+	for (int i = 0; i < 2; i++) {
+		GiIntersector probe;
+		probe.assume_geometry_type(geometry_type::triangle);
+		auto hit = probe.intersect(ray(origin, n, .001, 1.75), scene, alpha);
+		if (hit.type != intersection_type::triangle || (GI_HAS_ACTORS && actors.info.y && hit.instance_id == actors.info.x)) break;
+		float3 faceNormal;
+		if (giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, uint(side), faceNormal) != cell ||
+		    dot(faceNormal, n) <= 0) break;
+		origin += n * (hit.distance + .003);
+	}
+	return origin;
 }
 
 kernel void gi_pixel_trace(
@@ -376,7 +402,9 @@ kernel void gi_pixel_trace(
 		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, p.control.z} : giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;
 		float3 rasterNormal = n;
-		float3 origin = local + n * .003;
+		float3 origin = giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
+		// The reuse pass would test its neighbours' samples from the surface, inside the boxes: such a receiver keeps its own.
+		if (any(origin != local + n * .003)) reservoirs = false;
 		GiPortalGuide aperture = {};
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 0 && (any(p.sky.rgb > 0) || p.sun.w > 2.5))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);

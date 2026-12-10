@@ -778,7 +778,7 @@ static void glHalfGridCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 }
 // (i) A held camera under TAA's jitter: two frames whose projections carry different sub-pixel jitter, as ShadeTaa.jitter
 // shifts them (up to half a world pixel each way), with the depth drawn through them, give the same glass mirror texel for
-// texel at the full and the half grid: the mirror is traced on the unjittered texel centres (giGlassSteady). Jittered rays
+// texel at the full and the half grid: the mirror is traced on the unjittered texel centres (giReflectSteady). Jittered rays
 // moved its reflections from frame to frame, and nothing averages the mirror over frames.
 static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                          GiCell *cells, GiParams *gp, int scale) {

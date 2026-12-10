@@ -239,10 +239,12 @@ final class ShadeChunkGi {
 			}
 			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
 			float sx = 0, sy = 0, sz = 0;
+			boolean bodied = false;
 			if (!modeled && shape.length == 0) {
 				float[] body = body(block);
 				if (body.length > 0 && bodyBoxes + body.length/6 <= MAX_BODY_BOXES_PER_SECTION) {
 					shape = body;
+					bodied = true;
 					bodyBoxes += body.length/6;
 					if (block.hasOffsetFunction()) {
 						var o = block.getOffset(pos);
@@ -266,6 +268,10 @@ final class ShadeChunkGi {
 				}
 			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
+			// A fallback body is marked sky.w -1 (giFallbackBody, ptgi.metal) where nothing else uses sky.w (an emission mask's
+			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light and a surface inside
+			// its boxes traces from outside them.
+			if (bodied && cells.getFloat(off + 28) == 0 && cells.getFloat(off + 140) <= 0) cells.putFloat(off + 28, -1);
 			else if (ShadeGiMaterials.water(block)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {

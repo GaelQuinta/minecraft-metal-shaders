@@ -354,13 +354,16 @@ static float3 giReflectCornerPath(uint key, uint path, device const ushort *face
 // the cell the hit stands in); block, face and local place the hit in the corner cache as a terrain face would be placed
 // (giReflectPlayerQueue), so block light, sky light and bounce come from the same corner paths as for terrain. The face
 // is the normal's main axis and the block the one behind the hit, so a face on a block boundary uses the very corners of
-// a terrain face there. With lights > 0 and no corner cache, that many direct-light samples are added instead, seeded by
-// the triangle. distance receives the hit's distance along the mirrored ray.
+// a terrain face there. With the corner cache (frame.paths) and queue, the face's four corners are claimed here and slot
+// receives the texel's place in the list (~0u when the cache is off or full). With lights > 0 and no place in the list,
+// that many direct-light samples are added instead, seeded by the triangle; a listed hit takes its light from the corners
+// and draws none. distance receives the hit's distance along the mirrored ray.
 static bool giReflectPlayer(float3 origin, float3 direction, float limit, primitive_acceleration_structure player,
                             device const GiActorArgs &args, GiGrid cells, uint side, constant GiPixelParams &p,
                             GiAcceleration scene, intersection_function_table<triangle_data, instancing> alpha,
-                            constant GiAbsorbers &absorbers, thread const GiLightSampler &sampler, uint lights,
-                            thread GiReflectHit &out, thread float &distance) {
+                            constant GiAbsorbers &absorbers, thread const GiLightSampler &sampler, uint lights, bool queue,
+                            device atomic_uint *corners, device atomic_uint *pendingCount, constant GiReflectFrame &frame,
+                            thread GiReflectHit &out, thread float &distance, thread uint &slot) {
 	GiPlayerHit hit = giPlayerIntersect(origin, direction, .001, limit, player, args);
 	if (!hit.hit) return false;
 	float3 normal, albedo;
@@ -376,6 +379,15 @@ static bool giReflectPlayer(float3 origin, float3 direction, float limit, primit
 	out.local = position - float3(out.block);
 	out.albedo = albedo;
 	out.ambient = 0;
+	slot = ~0u;
+	if (queue && frame.paths) {
+		bool claimed = true;
+		for (uint k = 0; k < 4 && claimed; k++) {
+			float unused;
+			claimed = giReflectClaim(corners, giReflectCorner(out.block, out.face, out.local, k, unused), frame.corners - 1);
+		}
+		if (claimed) slot = atomic_fetch_add_explicit(pendingCount, 1, memory_order_relaxed);
+	}
 	float3 radiance = 0;
 	float cosine = max(0.0, dot(normal, p.lightDir.xyz));
 	if (cosine > 0 && any(p.sun.rgb > 0)) {
@@ -393,7 +405,7 @@ static bool giReflectPlayer(float3 origin, float3 direction, float limit, primit
 		open = open < 0 ? float((uint(-open) - 1u) & 1u) : saturate(open);
 		out.ambient = albedo * p.sky.rgb * (open * (.5 + .5 * normal.y));
 	}
-	if (lights && p.settings.w > .5) {
+	if (lights && p.settings.w > .5 && slot >= frame.pending) {
 		uint rng = giHash(hit.geometry * 0x9e3779b9u ^ giHash(hit.primitive + 0x51ed27u));
 		float3 direct = 0;
 		for (uint i = 0; i < lights; i++)
@@ -403,28 +415,26 @@ static bool giReflectPlayer(float3 origin, float3 direction, float limit, primit
 	out.radiance = radiance;
 	return true;
 }
-// The player hit's light as a terrain hit gets it: with the corner cache (frame.paths) its four corners are claimed and
-// the texel is listed, so the resolve pass adds their block light, sky light and bounce, times the skin; without the
-// cache, or when it is full, P1's sky term. queue false (the placement check) lists nothing. Returns the radiance to write
-// now, times transmission.
-static float3 giReflectPlayerQueue(thread const GiReflectHit &at, float3 transmission, uint2 xy, bool queue,
-                                   device atomic_uint *corners, device GiReflectPending *pending, device atomic_uint *pendingCount,
-                                   constant GiReflectFrame &frame) {
-	uint slot = ~0u;
-	if (queue && frame.paths) {
-		bool claimed = true;
-		for (uint k = 0; k < 4 && claimed; k++) {
-			float unused;
-			claimed = giReflectClaim(corners, giReflectCorner(at.block, at.face, at.local, k, unused), frame.corners - 1);
-		}
-		if (claimed) slot = atomic_fetch_add_explicit(pendingCount, 1, memory_order_relaxed);
-	}
+// The player hit's light as a terrain hit gets it: listed in slot (giReflectPlayer claimed its corners), the resolve pass
+// adds the corners' block light, sky light and bounce, times the skin; without the cache, or when it is full, P1's sky
+// term (and the direct-light samples). Returns the radiance to write now, times transmission.
+static float3 giReflectPlayerQueue(thread const GiReflectHit &at, float3 transmission, uint2 xy, uint slot,
+                                   device GiReflectPending *pending, constant GiReflectFrame &frame) {
 	if (slot < frame.pending) {
 		pending[slot] = GiReflectPending{float4(at.local, as_type<float>(at.face)), float4(at.albedo * transmission, 0), xy,
 		                                 uint2(at.block.x | (at.block.y << 7) | (at.block.z << 14), 0)};
 		return at.radiance * transmission;
 	}
 	return (at.radiance + at.ambient) * transmission;
+}
+// A raster position moved by TAA's sub-pixel jitter (ShadeTaa.jitter shifts the projection's NDC by -projection[2].xy), so
+// that giUnproject with the jittered matrices gives the ray through the unjittered position: a held camera traces the same
+// mirror on the same texel centres every frame, where the jittered rays moved its reflections by a fraction of a texel (up
+// to 4 world pixels at glassScale 2) from frame to frame, with no history to average them. Both mirrors (water and glass)
+// take their view rays through it; the on-screen lookup of a hit (frame.viewProj) and the blend with the raster pixel keep
+// the jittered matrices.
+static float2 giReflectSteady(float2 pixel, constant GiPixelParams &p) {
+	return pixel - float2(p.projection[2][0], p.projection[2][1]) * .5 * p.screen.xy;
 }
 // A hit the eye sees as well: the composed frame's radiance there (before exposure), read from the four raster pixels
 // around its projection that show the same plane near the same point. Needs half the bilinear weight; false sends the
@@ -481,14 +491,15 @@ kernel void gi_water_reflect(
     device const GiActorArgs &playerArgs [[buffer(24), function_constant(GI_REFLECT_PLAYER)]],
     texture2d<half, access::write> reflection [[texture(0)]], uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
-	// The texel's centre in world-raster pixels, unprojected with the GI pass's jittered matrices.
-	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw;
+	// The texel's centre in world-raster pixels, unprojected without TAA's jitter (giReflectSteady): the water's ripples
+	// are the water shader's, which shifts its lookup of this texture by them, so a held camera traces the same mirror.
+	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giReflectSteady(pixel, p);
 	uint2 raster = min(uint2(pixel), uint2(p.screen.xy) - 1);
 	float4 e = p.invViewProj[2];
 	float3 eye = e.xyz / e.w; // camera-relative, as the water shader's shadeEye
-	float3 view = normalize(giUnproject(pixel, .5, p) - eye);
+	float3 view = normalize(giUnproject(steady, .5, p) - eye);
 	float z = depth.read(raster);
-	float limit = z > 0 ? dot(giUnproject(pixel, z, p) - eye, view) : INFINITY;
+	float limit = z > 0 ? dot(giUnproject(steady, z, p) - eye, view) : INFINITY;
 	uint side = uint(p.grid.w);
 	GiGrid cells = giGrid(cellStorage);
 	GiReflectSurface surface;
@@ -505,11 +516,13 @@ kernel void gi_water_reflect(
 	float bodyDistance;
 	GiLightSampler bodyLights{lights, bins, references, lightCounts, details, texels, nullptr, skyEnvironment,
 	                          nullptr, nullptr, nullptr, nullptr, nullptr};
+	uint bodySlot;
 	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, traced.kind == 0 ? traced.hit.distance : float(side) * 1.75,
 	                                         player, playerArgs, cells, side, p, scene, alpha, absorbers, bodyLights,
-	                                         (frame.player & 2u) ? 4u : 0u, bodyHit, bodyDistance)) {
+	                                         (frame.player & 2u) ? 4u : 0u, !(frame.player & 1u), corners, pendingCount, frame,
+	                                         bodyHit, bodyDistance, bodySlot)) {
 		float3 body = giReflectPlayerQueue(bodyHit, giTransmission(origin, direction, bodyDistance, cells, side, absorbers), xy,
-		                                   !(frame.player & 1u), corners, pending, pendingCount, frame);
+		                                   bodySlot, pending, frame);
 		// Placement check: bright enough to show at the water's least reflectance (2%, or the strength look's) at any
 		// exposure, and no brighter, so the exposure does not swing with it.
 		if (frame.player & 1u) body = float3(1, 0, 1) * (2 / (max(.0204, float((frame.player >> 8) & 255u) * .01) * max(gpu[44], 1e-6)));

@@ -107,7 +107,7 @@ kernel void gi_pixel_highlights(
 		uint surface = 0;
 		if (all(solid >= 0) && all(solid < side)) {
 			device const GiCell &cell = cells[giIndex(uint3(solid), uint(side))];
-			if (cell.albedo.w == 1 || cell.albedo.w == 2) surface = giSurfaceClass(cell.sky.y);
+			if ((cell.albedo.w == 1 || cell.albedo.w == 2) && !giFallbackBody(cell)) surface = giSurfaceClass(cell.sky.y);
 			// With the built-in materials on, the rough reflections give these classes their sun and lamps, in their lobe.
 			if (GI_MATERIALS && giSurfaceReflects(surface)) surface = 0;
 		}

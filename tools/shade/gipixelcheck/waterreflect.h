@@ -13,7 +13,8 @@
 // Cases (a)-(c) light hits as P1 did (mc_gipixel_reflection_light(s, 0, 0)), so their references stay exact.
 // P4, light at the hit: (f) on-screen hits read the composed frame where they project (a known image there); (g) a
 // lamp-lit wall at night and (h) a sunlit wall with a shaded overhang, each against the same wall drawn directly by the GI
-// pipeline from the eye mirrored below the water, on screen and off screen, with the step where the screen ends.
+// pipeline from the eye mirrored below the water, on screen and off screen, with the step where the screen ends. (i) A held
+// camera under two TAA jitters gives the same mirror (the rays are traced on the unjittered texel centres).
 #include <float.h>
 
 typedef struct {
@@ -794,6 +795,62 @@ static void wrLightCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, 
 	free(eyeIds);
 	free(mirrorIds);
 }
+// (i) A held camera under TAA's jitter, the water twin of glassreflect.h's case (i): two frames whose projections carry
+// different sub-pixel jitter, as ShadeTaa.jitter shifts them (up to half a world pixel each way), with the depth drawn
+// through them, give the same mirror texel for texel (both grids): it is traced on the unjittered texel centres
+// (giReflectSteady). What may still change from frame to frame is held fixed here: the ripples are the water shader's
+// (they shift its lookup of this texture, which they do not enter), and a hit the eye sees reads the composed frame, which
+// carries the jitter and the traced light's noise, so on-screen reads are off; hits are lit as P1 did and through the
+// corner cache, whose paths are seeded by world corners.
+static void wrJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                         GiCell *cells, int n, GiParams *gp, simd_float4x4 proj, int paths) {
+	int w = (int)scene.width, h = (int)scene.height;
+	_Float16 base[4] = {.5, .5, .5, 1};
+	wrScene(cells, n, 1);
+	publish(g, cells, gp);
+	simd_float4x4 view = wrPitch(16);
+	p.view = view;
+	p.sun = (simd_float4){3, 2.7f, 2.4f, 0};
+	p.sky = (simd_float4){.2f, .28f, .4f, 0};
+	mc_gipixel_reflections(s, 1);
+	mc_gipixel_reflection_light(s, paths, 0);
+	const float jitter[2][2] = {{.45f, .3f}, {-.4f, -.45f}};
+	float *mirror[2];
+	for (int f = 0; f < 2; f++) {
+		simd_float4x4 shift = matrix_identity_float4x4;
+		shift.columns[3].x = 2 * jitter[f][0] / w;
+		shift.columns[3].y = 2 * jitter[f][1] / h;
+		simd_float4x4 jittered = simd_mul(shift, proj), viewProj = simd_mul(jittered, view);
+		p.projection = jittered;
+		p.invViewProj = simd_inverse(viewProj);
+		p.prevViewProj = viewProj;
+		float *opaque = wrDepth(cells, n, &p, viewProj, w, h);
+		wrUpload(enc, depth, opaque);
+		wrUpload(enc, s->rasterDepth, opaque);
+		free(opaque);
+		fill(enc, scene, base, 8);
+		p.control.z = 5000 + f;
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "jittered resolve of the held pool");
+		finish(enc);
+		mirror[f] = pixels(enc, mc_gipixel_water_reflection());
+	}
+	int texels = s->w * s->h, water = 0, same = 0, hits = 0;
+	for (int i = 0; i < texels; i++) {
+		const float *a = mirror[0] + 4 * i, *b = mirror[1] + 4 * i, *a2 = a + 4 * texels, *b2 = b + 4 * texels;
+		if (a[3] >= 0 && b[3] >= 0) continue;
+		water++;
+		hits += a[0] >= 0;
+		bool equal = true;
+		for (int c = 0; c < 4 && equal; c++)
+			equal = fabsf(a[c] - b[c]) <= 1e-3f * fmaxf(1, fabsf(a[c])) && fabsf(a2[c] - b2[c]) <= 1e-3f * fmaxf(1, fabsf(a2[c]));
+		same += equal;
+	}
+	printf("WATER_JITTER %s: two jitters, held camera: %d of %d water texels the same (%d hit the wall)\n",
+	       paths ? "corner cache" : "P1 light", same, water, hits);
+	check(water > texels / 8 && hits > water / 4 && same >= .999 * water, "a held camera's water mirror does not move with TAA's jitter");
+	for (int f = 0; f < 2; f++) free(mirror[f]);
+	mc_gipixel_reflection_light(s, -1, 1);
+}
 static void waterReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                                 GiCell *cells, GiParams *gp) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
@@ -946,6 +1003,8 @@ static void waterReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	}
 	printf("WATER_REFLECT held jittered view: %d of %u phases identical in the second loop\n", same, phases);
 	check(same == (int)phases, "a held view's traced mirror is identical frame to frame per jitter phase");
+	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 0);
+	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 8);
 	// (f-h) P4: light at the hit.
 	wrLookupExact(s, g, enc, scene, depth, p, cells, n, gp, proj);
 	wrLightCase(s, g, enc, scene, depth, p, cells, n, gp, proj, (WrLightCase){"lamp-lit wall", 1, .03, .1});

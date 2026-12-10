@@ -76,7 +76,7 @@ static GiRoughGuide giRoughBuiltin(half encoded, float3 position, constant GiPix
 	int3 solid = int3(floor(position - p.grid.xyz - diffuse.normal * .03));
 	if (any(solid < 0) || any(solid >= side)) return g;
 	device const GiCell &cell = cells[giIndex(uint3(solid), uint(side))];
-	if (cell.albedo.w != 1 && cell.albedo.w != 2) return g;
+	if ((cell.albedo.w != 1 && cell.albedo.w != 2) || giFallbackBody(cell)) return g;
 	uint surfaceClass = giSurfaceClass(cell.sky.y);
 	if (!giSurfaceReflects(surfaceClass)) return g;
 	surface = giSurfaceDefaults(surfaceClass);
