@@ -74,6 +74,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.caustics` | true | Caustics on the bottom. |
 | `mcopt.shade.waterFoam` | true | Shoreline foam. |
 | `mcopt.shade.waterReflect` | 1.0 | Artistic scale on Fresnel (0-2). |
+| `mcopt.shade.water.swellGlowSky` | 1 | The sun's glow through the swell's crests (`mcopt.shade.water.swellGlow`) weighted by the water's sky light, as the sun on the terrain is. 0 = as before: the glow on any water that has the swell, a cave's pools under the sea included (see "The sun on water it does not reach"). Read every frame. |
 | `mcopt.shade.glossy` | false | Glossy stained glass / ice / slime / honey (opt-in). |
 | `mcopt.shade.ssrPrev` | true | (m2 HDR) Reflections read last frame's HDR world: SSR hit colours with clouds / translucents / LODs, and the rendered sky (sun disc, clouds, stars, DH LODs) where the reflected direction is on screen. |
 | `mcopt.shade.waterBake` | true | (m2) Waves baked once per frame into a mipmapped texture (false: the 7 analytic waves per pixel). |
@@ -217,3 +218,69 @@ and no glossy translucent pixels.
   within ~28 blocks, mix 0.3 of lit x 0.5: no white contour along every shore, no lilac band on submerged walls.
 - Snell's window: a tight sun glare (exp((ct - 1) 400) x 0.35).
 - Wave bake 512^2 for performance/balanced (`mcopt.shade.waterBakeSize`), skipped after a frame without translucent terrain.
+
+## The sun on water it does not reach: cave pools at sunset (2026-12-09)
+
+The water's shadow value is not the sun's reach where the sky light is low. Where the sky light is <= 0.3 (4.5 of 15)
+`terrain_own.metal` skips the shadow map and passes 1. That is exact for the terrain, whose sun term is times
+`shadeLit2`'s sky-light gate (`smoothstep(0.3, 0.8, sky)` with shadows on: 0 there; `sky^4` without). The water's glow
+through the swell's crests read the value without that gate.
+
+### The glow in cave pools under the sea
+
+Reported with issue #109's cave (a lush cave whose pools lie 80 blocks under an open cold ocean, sky light 0): toward the
+setting sun's azimuth the pools lit up, white-blue while the sun was still up, then cream, orange and red as it set, in
+patches that crossed the pools in a few seconds. It read as the sunset, and in its white stage as a cloudy sky, mirrored
+under ground. Two things meet there, and only under open water:
+
+- The swell goes where the open-water map says, and that map is the surface's (`WaterOpenScan`: one column per cell from
+  the heightmap). Still water below an open sea gets the sea's swell, a cave's pools included.
+- The light through the swell's crests (`mcopt.shade.water.swellGlow`, 0.5) was weighted by the shadow value alone, which
+  is 1 in every cave.
+
+`mcopt.shade.water.swellGlowSky` (1, read every frame; `ShadeFrame.ambientSky.w`) multiplies the glow by the terrain's
+gate; 0 is the glow as before.
+
+Which of the water's features lit the pools was found by switching them off one at a time inside one run, at that pose at
+12000 ticks (mean sRGB level of the 67,228 pool pixels the glow lit, of 3.9 M): as it was 73, 99, 136; `water.swell=0`
+8, 10, 13; `water.swellGlow=0` 8, 9, 12; with screen reflections off, the reflections at 0 %, `water.reflPano=0`,
+`water.reflTemporal=0`, the glint, the caustics or the foam at 0, or `water.caveSky=0`, 72-79, 98-106, 135-144.
+
+Numbers, M1 Max, Balanced, 1353x720 (50 %), waves, clouds and leaves frozen, the key switched between shots of one run.
+Mean sRGB level of the pool pixels the glow lit (67,212 of 3.9 M at 12000 ticks):
+
+| Ticks | Before (`swellGlowSky=0`) | With the gate |
+|---|---|---|
+| 12000 | 72, 98, 135 | 8, 9, 12 |
+| 12500 | 72, 68, 53 | 8, 10, 13 |
+| 12600 | 62, 46, 25 | 8, 10, 13 |
+| 12650 | 48, 29, 15 | 8, 10, 13 |
+| 12700 | 34, 17, 13 | 8, 10, 13 |
+| 12750 | 17, 11, 13 | 8, 10, 13 |
+
+The same pixels with the swell off altogether: 8, 10, 13.
+
+That the open sea keeps its glow: six shots in the order a1 b1 b2 a2 a3 b3, pixels where each variant's three shots agree
+within 2 levels and every pair across differs by more than 8, against the nine other ways of splitting the six shots.
+
+| View | Key | True grouping | The nine placebos |
+|---|---|---|---|
+| The cave, 12000 ticks | `swellGlowSky` 1 / 0 | 85,452 | 0 - 117 |
+| The sea above it, toward the sun, 12000 | `swellGlowSky` 1 / 0 | 0 | 0 - 25 |
+| | `swellGlow` 0.5 / 0 | 863 | 0 - 21 |
+| The same, 12500 | `swellGlowSky` 1 / 0 | 0 | 0 - 9 |
+| | `swellGlow` 0.5 / 0 | 6,313 | 0 - 3 |
+
+The `swellGlow` rows show that the glow is in those pictures of the sea, so the 0 above them is not for want of it.
+
+Cost: none measured. GPU ms per frame, 10 s phases, the key 0 and 1 alternated three times, near sunset: the sea
+11.55 / 11.57 / 11.58 -> 11.57 / 11.59 / 11.61 (+0.02 ms, in a run whose six phases rise by 0.06 ms in order as the sun
+sets), the cave 5.40 / 5.39 / 5.40 -> 5.39 / 5.39 / 5.38.
+
+### Left as it is
+
+- The pools still get the sea's swell. With the glow gated it moves their mirrored images and Fresnel a little (735 of
+  3.9 M pixels against the swell off, at most 50 levels, at the report's pose).
+- The sun's glint reads the same shadow value, times the sky's curve (`shadeSkyCurve`): 0 at sky light 0, as in these
+  pools, but 1.8 % at sky light 1 and 8 % at 4, where the shadow value is the constant 1 as well. This change does not
+  touch it.
