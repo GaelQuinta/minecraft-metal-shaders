@@ -93,8 +93,8 @@ final class ShadeGiOptions {
 		"Extiende la luz rebotada a las superficies del terreno cargado del mundo principal, hasta unos 192 bloques de la cámara.",
 		"Extend bounced light to the surface of loaded Overworld terrain up to about 192 blocks from the camera.", GiBudget.DISTANT, false);
 	static final ShadeOption FAR_RANGE = toggle("mcopt.shade.ptgi.test.farRange", "Borde lejano suave", "Seamless far edge",
-		"Sin costura donde la escena trazada se une al terreno lejano. Activa también Terreno lejano. Coste aún sin medir.",
-		"No seam where the traced scene meets distant terrain. Turns Distant terrain on with it. Cost not measured yet.",
+		"Sin costura donde la escena trazada se une al terreno lejano. Activa también Terreno lejano. Añade un paso al trabajo del terreno lejano.",
+		"No seam where the traced scene meets distant terrain. Turns Distant terrain on with it. Adds one pass to the distant terrain's work.",
 		GiBudget.FEATURE0 + GiBudget.FAR, false);
 	static final ShadeOption DENOISER = choice("mcopt.shade.ptgi.denoiser", "Filtro de ruido", "Denoiser",
 		"Automático y Cómputo usan el filtro temporal de Metal del mod, el más rápido y el único con Fuego y destellos sin estela. MetalFX usa el filtro de Apple, que trata el ruido y el detalle de otra manera.",
@@ -127,8 +127,8 @@ final class ShadeGiOptions {
 		"Reflections and glowing surfaces without a resource pack: metals shine in their own colour, lit furnaces glow. Medium cost: about 0.35 ms with a few metal blocks in view, up to 1.1 ms when they fill it.",
 		GiBudget.FEATURE0 + GiBudget.MATERIALS, false);
 	static final ShadeOption HIGHLIGHTS = toggle("mcopt.shade.ptgi.test.highlights", "Brillos", "Highlights",
-		"Brillos del sol y de las lámparas en bloques pulidos. Coste bajo, aún sin medir.",
-		"Sun and lamp highlights on polished blocks. Low cost, not measured yet.", GiBudget.FEATURE0 + GiBudget.HIGHLIGHTS, false);
+		"Brillos del sol y de las lámparas en bloques pulidos. Coste bajo: un rayo de sombra por cada luz cuyo brillo se ve.",
+		"Sun and lamp highlights on polished blocks. Low cost: one shadow ray for each light whose highlight shows.", GiBudget.FEATURE0 + GiBudget.HIGHLIGHTS, false);
 
 	// ---- Lights
 	static final ShadeOption BLOCK_LIGHTS = ShadeOption.toggle("mcopt.shade.ptgi.blockLights", "Luces de bloques", "Block lights",
@@ -145,11 +145,11 @@ final class ShadeGiOptions {
 		"Better light choice in scenes with tens to hundreds of lights. High cost: 1.1 to 1.3 times the trace.",
 		GiBudget.FEATURE0 + GiBudget.MANY, false);
 	static final ShadeOption PAIRED = toggle("mcopt.shade.ptgi.test.pairedBounceLights", "Lámparas sin ruido", "Calmer lamp light",
-		"Menos ruido en las paredes iluminadas por lámparas. Coste aún sin medir, dentro del trazado.",
-		"Less noise on lamp-lit walls. Cost not measured yet, inside the trace.", GiBudget.FEATURE0 + GiBudget.PAIRED, false);
+		"Menos ruido en las paredes iluminadas por lámparas: el segundo rebote muestrea las lámparas como el primero, dentro del trazado.",
+		"Less noise on lamp-lit walls: the second bounce samples lamps as the first does, inside the trace.", GiBudget.FEATURE0 + GiBudget.PAIRED, false);
 	static final ShadeOption LIGHT_EDITS = ShadeOption.toggle("mcopt.shade.ptgi.test.lightEdits", "Luces rápidas (prueba)", "Lamp changes (test)",
-		"Al poner, quitar o encender una lámpara, la luz trazada lo sigue antes. Solo con el filtro Cómputo. Coste sin medir; solo actúa cuando cambia una lámpara.",
-		"When a lamp is placed, removed or switched, traced light follows sooner. Compute denoiser only. Cost not measured; it only acts when a lamp changes.",
+		"Al poner, quitar o encender una lámpara, la luz trazada lo sigue antes. No con MetalFX. Solo actúa en los cuadros que siguen a un cambio de lámpara.",
+		"When a lamp is placed, removed or switched, traced light follows sooner. Not with MetalFX. Acts only on the frames after a lamp changes.",
 		false);
 	static final ShadeOption LAMP_LEVEL = pct("mcopt.shade.ptgi.test.look.falloff.level", "Brillo de lámparas", "Lamp brightness",
 		"Al 100% las lámparas tienen la potencia de las del mod; más alto ilumina las salas más lejos de cada lámpara. Sin coste.",
@@ -234,18 +234,18 @@ final class ShadeGiOptions {
 		"Un espejo plano ideal de labPBR puede reflejar antorchas y luces sostenidas sobre otras superficies. Añade hasta dos rayos de sombra por rebote muestreado.",
 		"An ideal flat labPBR mirror can reflect nearby torches and held lights onto other surfaces. Adds up to two shadow rays per sampled bounce.", false);
 	static final ShadeOption PLAYER_LIGHTS = ShadeOption.toggle("mcopt.shade.ptgi.test.reflections.playerLights", "Tu reflejo iluminado", "Your lit reflection",
-		"Las luces de bloques iluminan tu modelo reflejado. Requiere Tu reflejo. Coste aún sin medir.",
-		"Block lights light your reflected model. Needs You in reflections. Cost not measured yet.", true);
+		"Las luces de bloques iluminan tu modelo reflejado. Requiere Tu reflejo. Solo actúa donde se ve tu reflejo.",
+		"Block lights light your reflected model. Needs You in reflections. Acts only where your reflection shows.", true);
 	static final ShadeOption DENOISE = ShadeOption.toggle("mcopt.shade.ptgi.denoise", "Reducción de ruido", "Denoise",
 		"Reconstruye la luz difusa con MetalFX o con el filtro temporal de Metal.", "Reconstruct diffuse lighting with MetalFX or the Metal temporal filter.", true);
-	static final ShadeOption METALFX_ENERGY = ShadeOption.toggle(ShadePixelGi.METALFX_ENERGY, "Energía de MetalFX", "MetalFX energy",
+	static final ShadeOption METALFX_ENERGY = ShadeOption.toggle(ShadePixelGi.METALFX_ENERGY, "Brillo de MetalFX", "MetalFX brightness",
 		"Devuelve la luz que pierde el filtro MetalFX, sobre todo en las salas iluminadas por lámparas. Solo con el filtro MetalFX. Coste muy bajo: unos 0,1 ms.",
 		"Gives back the light the MetalFX denoiser drops, most of all in lamp-lit rooms. MetalFX denoiser only. Very low cost: about 0.1 ms.", true);
 
 	// ---- Advanced: trials (same expected image, still being compared; the mark stays)
 	static final ShadeOption SURFACE_PATHS = ShadeOption.toggle("mcopt.shade.ptgi.test.surfacePaths", "Lava (prueba)", "Lava paths (test)",
-		"Menos ruido junto a la lava; las salas con antorchas quedan igual. Coste aún sin medir.",
-		"Less noise beside lava; torch-lit halls are unchanged. Cost not measured yet.", false);
+		"Menos ruido junto a la lava; las salas con antorchas quedan igual. Solo actúa donde hay bloques luminosos, como la lava.",
+		"Less noise beside lava; torch-lit halls are unchanged. Acts only where there are glowing blocks, such as lava.", false);
 	static final ShadeOption BOUNCE_REUSE = ShadeOption.toggle("mcopt.shade.ptgi.test.bounceReuse", "Reusar luz (prueba)", "Bounce reuse (test)",
 		"Los píxeles vecinos comparten sus rebotes: menos ruido en salas iluminadas por luz rebotada. Coste medio: el trazado, un 17% más.",
 		"Neighbouring pixels share their bounces: less noise in rooms lit by bounced light. Medium cost: the trace about 17% more.", false);
@@ -354,8 +354,8 @@ final class ShadeGiOptions {
 	};
 
 	static final ShadeOptions.Page ADVANCED = page("Trazado avanzado", "Advanced tracing",
-		"Igualar el look del mod, métodos de los caminos de luz, pruebas y vistas de desarrollo. Ningún jugador los necesita.",
-		"Matching the mod's look, light path methods, trials and developer views. No player needs them.", advanced());
+		"Ajustes finos: igualar el aspecto del mod, los métodos de los caminos de luz y los tiempos de GPU. Los valores por defecto sirven para la mayoría.",
+		"Fine-tuning: matching the mod's look, light path methods and GPU timings. The defaults suit most players.", advanced());
 
 	private static List<Object> advanced() {
 		List<Object> items = new ArrayList<>(List.of(
