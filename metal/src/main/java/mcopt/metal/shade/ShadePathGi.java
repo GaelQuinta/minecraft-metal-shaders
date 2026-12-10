@@ -1,7 +1,15 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 package mcopt.metal.shade;
 
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import mcopt.metal.MetalBridge;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Options;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.network.chat.Component;
 
 /** Owns the local tracing scene and the screen-space receiver guides together. */
 public final class ShadePathGi {
@@ -10,16 +18,92 @@ public final class ShadePathGi {
 	private static volatile ClientLevel world;
 	private static volatile boolean running;
 	private static boolean failed;
+	/** What keeps path tracing off (blocker): nothing, this GPU, a missing hook or the shaders' fallback, HDR off, Improved lighting off. */
+	private static final int NONE = 0, DEVICE = 1, HOOKS = 2, NO_HDR = 3, LIGHTING = 4;
+	private static int device; // hardware ray tracing of the Apple9 family: 1 yes, -1 no, 0 not asked yet
+	private static int told; // the blocker the action bar last said (tell): each is said once a session
+	private static boolean hdrLogged; // NO_HDR's property named in the log, once
+	private static volatile boolean stopped; // fail() ran: tell says so once, on the render thread
 
 	private ShadePathGi() {}
 
 	private static boolean enabled() {
-		return ShadeExperimental.PTGI && Live.b(KEY, false) && ShadeConfig.HDR && !ShadeBindings.fallback()
-			&& Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2) && ShadeGiHooks.missing().isEmpty(); // (an essential mixin did not take)
+		return ShadeExperimental.PTGI && Live.b(KEY, false) && blocker() == NONE;
+	}
+
+	private static int blocker() {
+		if (!deviceSupported()) return DEVICE;
+		if (!ShadeGiHooks.missing().isEmpty() || ShadeBindings.fallback()) return HOOKS; // (an essential mixin did not take; the shaders could not start)
+		if (!ShadeConfig.HDR) { // (on by default: mcopt's own far terrain turns it off, or mcopt.shade.hdr=false by hand)
+			if (!hdrLogged) System.err.println("[mcopt] Path-traced GI unavailable: it needs the HDR pipeline, off with "
+				+ (ShadeConfig.LOD ? "mcopt.lod=true (far terrain)" : "mcopt.shade.hdr=false"));
+			hdrLogged = true;
+			return NO_HDR;
+		}
+		if (!Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return LIGHTING;
+		return NONE;
+	}
+
+	/**
+	 * Why path tracing cannot run on this Mac, in this game or with these settings, or null: the options page shows it on the
+	 * greyed-out switch (ShadeGiPage) and the action bar says it once when the switch is on (tell).
+	 */
+	static String unavailable() {
+		return reason(blocker());
+	}
+
+	private static String reason(int blocker) {
+		return switch (blocker) {
+			case DEVICE -> ShadeLang.t("Requiere un Mac M3 o posterior", "Needs an M3 or later Mac");
+			case HOOKS -> ShadeLang.t("No disponible, ver el registro", "Unavailable, see the log");
+			case NO_HDR -> ShadeConfig.LOD ? ShadeLang.t("No con el terreno lejano (mcopt.lod)", "Not with far terrain (mcopt.lod)")
+				: ShadeLang.t("Requiere el pipeline HDR, ver el registro", "Needs the HDR pipeline, see the log");
+			case LIGHTING -> ShadeLang.t("Requiere iluminación mejorada", "Needs Improved lighting");
+			default -> null;
+		};
+	}
+
+	/** Asked once, before any scene exists: an M1 or M2 is told on the options page instead of getting a switch that does nothing. */
+	private static boolean deviceSupported() {
+		if (device == 0) {
+			try {
+				device = (int) Native.DEVICE_SUPPORTED.invokeExact() != 0 ? 1 : -1;
+			} catch (Throwable e) { // (every scene maker asks again natively: an M1 or M2 still gets no scene)
+				device = 1;
+				System.err.println("[mcopt] Path-traced GI: could not ask the GPU about ray tracing: " + e);
+			}
+			if (device < 0) System.err.println("[mcopt] Path-traced GI unavailable: it needs hardware ray tracing (Apple M3 or newer)");
+		}
+		return device > 0;
+	}
+
+	/**
+	 * The action bar, as the K key's own line (PathGiKey): why a switch that is on does nothing here, once for each reason, and
+	 * that tracing stopped after an error, once for each failure.
+	 */
+	private static void tell() {
+		Minecraft mc = Minecraft.getInstance();
+		if (mc.player == null) return;
+		int b = Live.b(KEY, false) ? blocker() : NONE;
+		if (b != told) {
+			told = b;
+			if (b != NONE) mc.player.sendOverlayMessage(Options.genericValueLabel(Component.literal(ShadeGiOptions.PATH_TRACING.caption()), Component.literal(reason(b))));
+		}
+		if (stopped) {
+			stopped = false;
+			mc.player.sendOverlayMessage(Component.literal(ShadeLang.t("La iluminación trazada se detuvo por un error (ver el registro)",
+				"Path-traced lighting stopped after an error (see the log)")));
+		}
+	}
+
+	private static final class Native {
+		static final MethodHandle DEVICE_SUPPORTED = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gi_device_supported").orElseThrow(),
+			FunctionDescriptor.of(ValueLayout.JAVA_INT));
 	}
 
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
 		if (ShadeExperimental.PTGI_DEV) GiTestCamera.frame(); // (mcopt.shade.ptgi.test.camera, developer aid: -Dmcopt.shade.ptgi.dev=true)
+		tell();
 		if (world != null && world != level) close();
 		if (level == null || !enabled()) {
 			if (world != null || failed) close();
@@ -78,6 +162,7 @@ public final class ShadePathGi {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
 		close();
 		failed = true;
+		stopped = true;
 	}
 
 	public static void close() {
@@ -99,7 +184,10 @@ public final class ShadePathGi {
 	 */
 	public static java.util.List<String> debugLines() {
 		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return java.util.List.of();
-		if (!Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return java.util.List.of("GI inactive (Improved lighting off)");
+		int blocker = blocker();
+		if (blocker == LIGHTING) return java.util.List.of("GI inactive (Improved lighting off)");
+		if (blocker != NONE) return java.util.List.of(blocker == DEVICE ? "GI unavailable (needs M3 or later)" : blocker == NO_HDR ? (ShadeConfig.LOD ? "GI unavailable (mcopt.lod on)" : "GI unavailable (mcopt.shade.hdr off)")
+			: "GI unavailable (see the log)");
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
 		String times = running && ready() ? ShadeGiTimings.debugPart() : "";
 		String tries = running && ready() ? ShadeGiTimings.tries() : "";

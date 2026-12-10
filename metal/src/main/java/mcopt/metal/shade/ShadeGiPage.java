@@ -52,7 +52,9 @@ final class ShadeGiPage {
 				list.addHeader(Component.literal(t(h[0], h[1])).withStyle(ChatFormatting.UNDERLINE, ChatFormatting.BOLD));
 			} else if (item == ShadeGiOptions.PATH_TRACING) {
 				flush(list, row, options);
-				list.addBig(instance(ShadeGiOptions.PATH_TRACING));
+				String why = ShadePathGi.unavailable();
+				if (why == null) list.addBig(instance(ShadeGiOptions.PATH_TRACING));
+				else list.addBig(unavailable(ShadeGiOptions.PATH_TRACING, why));
 			} else if (item == Row.PRESET) {
 				flush(list, row, options);
 				list.addBig(new PresetRow(screen));
@@ -71,6 +73,17 @@ final class ShadeGiPage {
 		}
 		flush(list, row, options);
 		return true;
+	}
+
+	/**
+	 * The main switch greyed out (as Back to preset is when there is nothing to undo), its value replaced by why path tracing
+	 * cannot run here (ShadePathGi.unavailable); the tooltip stays the option's, which lists what it needs.
+	 */
+	private static AbstractWidget unavailable(ShadeOption o, String why) {
+		Button b = Button.builder(Options.genericValueLabel(Component.literal(o.caption().replace("%", "")), Component.literal(why)), x -> {
+		}).tooltip(Tooltip.create(Component.literal(o.tooltip()))).build();
+		b.active = false;
+		return b;
 	}
 
 	private static void flush(OptionsList list, List<Object> row, Options options) {
