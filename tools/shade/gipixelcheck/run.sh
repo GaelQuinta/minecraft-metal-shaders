@@ -80,6 +80,11 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # lamp-lit room, the night porch and a dark room lit through one open block and a slit, the compute filter's specks
     # against a many-path reference halve while the mean stays within 2% and the lit patches within 1%.
     step --same-switches GI_YOUNG_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    # The young-history prototypes (mcopt.shade.ptgi.test.youngPrior and youngPaths, off by default): in the lamp-lit room,
+    # with the prior on the frames from the 16th after a restart are the switch-off frames up to rounding and the light of
+    # a torch removed unseen is gone by then; neither moves the settled mean by 1%; the young paths add none in the 4 frames
+    # after a dynamic-resolution resize and double after a reset. (youngcompare.h; its figures: README)
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Entity lights (mcopt.shade.ptgi.test.entityLights): with nothing tagged the switch changes no frame; a light walking at mob
     # speed is followed within 4 frames, where it goes and where it left; a one-frame and a half-second flash light the wall
     # on their own frames, leave it at its level and shorten no history; 64 moving lights stay finite and lose no light.
@@ -172,6 +177,13 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step --same-switches java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal"
     reach_cave=$(java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal" | sed -n 's/^CAVE //p')
     step --same-switches GI_LOOK_REACH_ONLY=1 GI_LOOK_REACH_CAVE="$reach_cave" GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # Lamp light at night held near the author's (look.lampTotal): a lamp-lit hall over four albedos, closed and open to a moonlit
+    # night, composed with the switch off, at 0 and on: walls from 2 to 8 blocks within 0.8 to 1.3 of his light with it.
+    step GI_LOOK_TOTAL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # The physical formulation (look.lampPower, look.bounceAlbedo, look.nightSky): the lamp power from a total-energy match in a
+    # reference room against GiLampLight.MATCH and CAVE, the rule acting as plain reflectance, and over the hall grid the pool's
+    # contrast, no runaway with the reflectance, the room within 0.6 to 2 of his, the night yard and caves no darker than today.
+    step GI_LOOK_TOTAL_ONLY=1 GI_LOOK_TOTAL_PHYSICAL=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do

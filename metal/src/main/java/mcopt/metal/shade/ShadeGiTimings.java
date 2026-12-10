@@ -310,7 +310,8 @@ public final class ShadeGiTimings {
 			| (Live.b(GiTestKey.REFRACTION, false) ? 1048576 : 0)
 			| (Live.b(GiTestKey.CAUSTICS, false) ? 2097152 : 0)
 			| (Live.b(ShadePixelGi.METALFX_ENERGY, true) ? 0 : 4194304) // on by default: named only when turned off
-			| (Live.b(ShadePixelGi.TRANSLUCENTS, false) ? 8388608 : 0) | (Live.b(ShadePixelGi.LEAF_LIGHT, false) ? 16777216 : 0);
+			| (Live.b(ShadePixelGi.TRANSLUCENTS, false) ? 8388608 : 0) | (Live.b(ShadePixelGi.LEAF_LIGHT, false) ? 16777216 : 0)
+			| (ShadePixelGi.youngPrior() > 0 ? 33554432 : 0) | (ShadePixelGi.youngPaths() != 0 ? 67108864 : 0);
 		if (on != triesSeen) {
 			triesSeen = on;
 			StringBuilder s = new StringBuilder(ShadeLang.t("prueba", "try"));
@@ -338,6 +339,8 @@ public final class ShadeGiTimings {
 			if ((on & 4194304) != 0) s.append(ShadeLang.t(" sin-energia", " no-energy"));
 			if ((on & 8388608) != 0) s.append(ShadeLang.t(" translucidos", " translucent"));
 			if ((on & 16777216) != 0) s.append(ShadeLang.t(" hojas", " leaves"));
+			if ((on & 33554432) != 0) s.append(ShadeLang.t(" previa", " prior"));
+			if ((on & 67108864) != 0) s.append(ShadeLang.t(" caminos", " paths"));
 			triesText = on == 0 ? "" : s.toString();
 		}
 		return triesText;

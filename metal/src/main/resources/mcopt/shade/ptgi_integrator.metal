@@ -94,7 +94,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (p.settings.w > .5)
 				result += throughput * giFarRgb(contact.emission)*(4.0*GI_PI*GI_SURFACE_POWER) * (bounce ? p.settings.x : 1.0);
 			if (bounce == bounces) break;
-			throughput *= giFarRgb(contact.albedo);
+			throughput *= giBounceAlbedo(giFarRgb(contact.albedo), p);
 			if (!any(throughput > 0)) break;
 			origin += direction*contact.distance + normal*.003;
 			float cosine = max(dot(normal,p.lightDir.xyz),0.0);
@@ -172,6 +172,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
 										GI_HAS_CONDUCTORS ? &conductor : nullptr, model, plantUV);
+			if (!conductor) albedo = giBounceAlbedo(albedo, p); // look.bounceAlbedo: the vertices after the visible surface
 			if (model && cells[cellIndex].faces[0].w < 0 && giRandom(rng) < .5)
 				normal = -normal;
 			sheet = model && cells[cellIndex].faces[0].w < 0;

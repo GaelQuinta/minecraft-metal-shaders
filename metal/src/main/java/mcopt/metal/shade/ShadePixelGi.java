@@ -45,6 +45,10 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			YOUNG_CLAMP = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_clamp").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
+			YOUNG_PRIOR = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_prior").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
+			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -297,6 +301,20 @@ public final class ShadePixelGi {
 	static final String HIGHLIGHTS = "mcopt.shade.ptgi.test.highlights";
 	// The traced sky's light at the raster's level and tint (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String LOOK_SKY = "mcopt.shade.ptgi.test.look.sky";
+	// At night the traced light is held under this many times the raster's light it replaces (true: 1.3; PTGI_ISOLATION.md,
+	// test switches; giLampTotal in ptgi_compose.metal). Off by default. The floor where his light is nil, per unit albedo,
+	// is a level-2 lamp's light times the torch's luminance.
+	static final String LAMP_TOTAL = "mcopt.shade.ptgi.test.look.lampTotal";
+	private static final float LAMP_TOTAL_DEFAULT = 1.3f, LAMP_TOTAL_FLOOR = .0005f;
+	// The bounce reflectance rule (PTGI_ISOLATION.md, test switches; giBounceAlbedo in ptgi_transport_types.metal). Off by default;
+	// true is a ceiling of 0.7, a number from 0.3 to 1 the ceiling itself; .width (default 0.2) the knee's width below it.
+	static final String BOUNCE_ALBEDO = "mcopt.shade.ptgi.test.look.bounceAlbedo";
+	private static final float BOUNCE_ALBEDO_DEFAULT = .7f, BOUNCE_ALBEDO_WIDTH = .2f;
+	// The traced sky at night from the raster's source: his night tint on the atmosphere's fill, faded in as the sun sets
+	// (PTGI_ISOLATION.md, test switches). Off by default; by day nothing changes.
+	static final String NIGHT_SKY = "mcopt.shade.ptgi.test.look.nightSky";
+	private static mcopt.metal.shade.light.GiLampReach.Cave lampCave;
+	private static boolean lampCaveRead;
 	private static final float[] tracedFill = new float[3];
 	// The traced sun dimmed by the clouds' shadow as the raster's direct sun is (mcgilook.h). Off by default.
 	static final String LOOK_CLOUD_SUN = "mcopt.shade.ptgi.test.look.cloudSun";
@@ -312,6 +330,19 @@ public final class ShadePixelGi {
 	// The compute filter shares a young history's lone bright paths out over their surface, at this strength (on, 1, by
 	// default; false or 0 off; ptgi_denoise.metal giYoung). Read live; a change keeps the lighting history.
 	static final String YOUNG_CLAMP = "mcopt.shade.ptgi.test.youngClamp";
+	// Prototypes for a young history (mcgiyoung.h, PTGI_ISOLATION.md, test switches), off by default, read live, no option on
+	// the page yet; neither changes the history's layout, so a toggle keeps the lighting history. The world-space prior: true
+	// for a weight of 4 frames, or the weight itself (0 to 16); .warm the light volume's warm-up frames (0 to 15, 7).
+	static final String YOUNG_PRIOR = "mcopt.shade.ptgi.test.youngPrior";
+	// More paths where the history is young: true for both parts, or 1 (more paths on young texels), 2 (settled texels skip
+	// every other frame in a held view), 3 (both).
+	static final String YOUNG_PATHS = "mcopt.shade.ptgi.test.youngPaths";
+	static float youngPrior() {
+		return Live.b(YOUNG_PRIOR, false) ? 4f : Live.f(YOUNG_PRIOR, 0f, 0f, 16f);
+	}
+	static int youngPaths() {
+		return Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
+	}
 	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light
 	// (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String LIGHT_EDITS = "mcopt.shade.ptgi.test.lightEdits";
@@ -520,10 +551,16 @@ public final class ShadePixelGi {
 					frame.moonPhase, frame.rain, frame.thunder), frame.sky.ambientSky, tracedFill);
 				fill = tracedFill;
 			}
+			// Test switch mcopt.shade.ptgi.test.look.nightSky (off by default; look.sky, when on, already applies the whole tint): the
+			// art layer's ambient tint, the raster's night tint, mixed in by the night's share (none while the sun is up, all from 0.1
+			// below the horizon, as look.lampTotal), so the traced night sky is the raster's source and the day keeps the atmosphere's.
+			ByteBuffer nightArt = daylight && art == null && Live.b(NIGHT_SKY, false) ? ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN) : null;
+			float nightShare = nightArt != null ? 1f - ShadeSky.smoothstep(-.1f, 0f, frame.sunDir.y) : 0f;
 			for (int k = 0; k < 3; k++) {
 				p.putFloat(272 + k*4, frame.sky.lightDir[k]);
 				p.putFloat(288 + k*4, daylight || end ? frame.sky.light[k] : 0f);
-				p.putFloat(304 + k*4, daylight || end ? fill[k] * (art != null ? art.getFloat(ShadeLook.AMBIENT_ART + k*4) : 1f) : 0f);
+				float tint = art != null ? art.getFloat(ShadeLook.AMBIENT_ART + k*4) : nightShare > 0f ? 1f + (nightArt.getFloat(ShadeLook.AMBIENT_ART + k*4) - 1f) * nightShare : 1f;
+				p.putFloat(304 + k*4, daylight || end ? fill[k] * tint : 0f);
 			}
 			p.putFloat(284, mirrors ? (Live.b("mcopt.shade.ptgi.reflectionDenoise", true) ? 2f : 1f) : 0f);
 			p.putFloat(316, end ? 1 : 0);
@@ -540,6 +577,35 @@ public final class ShadePixelGi {
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f).putFloat(1960, reuse ? 1f : 0f);
 			mcopt.metal.shade.light.GiLampReach.write(p, frame.torchLight(), ShadeBindings.currentLook(), ShadeLook.DT + 8, () -> ShadeMsl.resource("shade_m2.metal")); // look.reach: moverBounds[0..8].w
+			// Test switch mcopt.shade.ptgi.test.look.lampTotal (off by default): composition holds the traced light under k times
+			// the raster's light it replaces (his block light taken as all that lamps give, bounces included), fully at night and
+			// not at all by day: it fades in as the sun sinks from the horizon to 0.1 below it. moverBounds[93..95].w: k, that
+			// share and the floor per unit albedo (giLampTotal). Read live; the history is untouched.
+			float lampTotal = !daylight ? 0f : Live.b(LAMP_TOTAL, false) ? LAMP_TOTAL_DEFAULT : Live.f(LAMP_TOTAL, 0f, 0f, 4f);
+			float[] torch = frame.torchLight();
+			p.putFloat(396 + 16 * 93, lampTotal).putFloat(396 + 16 * 94, lampTotal > 0 ? 1f - ShadeSky.smoothstep(-.1f, 0f, frame.sunDir.y) : 0f)
+				.putFloat(396 + 16 * 95, lampTotal > 0 ? LAMP_TOTAL_FLOOR * (.2126f * torch[0] + .7152f * torch[1] + .0722f * torch[2]) : 0f);
+			// Test switch mcopt.shade.ptgi.test.look.bounceAlbedo (off by default): the reflectance paths take after the visible
+			// surface rolls into a ceiling (giBounceAlbedo). moverBounds[91..92].w: the ceiling (0: off) and the knee's width.
+			float bounceCeiling = Live.b(BOUNCE_ALBEDO, false) ? BOUNCE_ALBEDO_DEFAULT : Live.f(BOUNCE_ALBEDO, 0f, 0f, 1f);
+			if (bounceCeiling > 0f) bounceCeiling = Math.max(bounceCeiling, .3f);
+			p.putFloat(396 + 16 * 91, bounceCeiling).putFloat(396 + 16 * 92, bounceCeiling > 0f ? Math.min(Live.f(BOUNCE_ALBEDO + ".width", BOUNCE_ALBEDO_WIDTH, .05f, .5f), bounceCeiling) : 0f);
+			// Test switch mcopt.shade.ptgi.test.look.lampPower (off by default; GiLampLight): its cave part, with the author's cave look
+			// on, multiplies traced light at the receivers that look reaches by GiLampLight.CAVE in his cave tint (giLampCave).
+			// moverBounds[87].w: his cave strength at the eye (ShadeLook dt.z), [88..90].w: CAVE x the tint over its luminance.
+			String powerKey = mcopt.metal.shade.light.GiLampLight.POWER_KEY;
+			boolean lampPower = Live.b(powerKey, false) || Live.f(powerKey, 0f, 0f, 4f) > 0f;
+			float caveEye = lampPower && Live.b(powerKey + ".cave", true) ? ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN).getFloat(ShadeLook.DT + 8) : 0f;
+			if (caveEye > 0f && !lampCaveRead) {
+				lampCaveRead = true;
+				lampCave = mcopt.metal.shade.light.GiLampReach.parseCave(ShadeMsl.resource("shade_m2.metal"));
+			}
+			if (caveEye > 0f && lampCave != null) {
+				float[] tint = lampCave.tint();
+				float luma = .2126f * tint[0] + .7152f * tint[1] + .0722f * tint[2];
+				p.putFloat(396 + 16 * 87, Math.min(caveEye, 1f));
+				for (int k = 0; k < 3; k++) p.putFloat(396 + 16 * (88 + k), mcopt.metal.shade.light.GiLampLight.CAVE * tint[k] / luma);
+			}
 			int maxSunSamples = Live.i("mcopt.shade.ptgi.windowSunSamples", 1024);
 			int sharedMode = maxSunSamples >= 1024 ? 6 : maxSunSamples >= 256 ? 5 : 4;
 			p.putFloat(300, portals && daylight ? (sharedSun ? sharedMode : windowSun ? 3 : 2) : 0);
@@ -590,6 +656,8 @@ public final class ShadePixelGi {
 			Native.LEAF_TRANSMIT.invokeExact(state, .5f * Live.f("mcopt.shade.user.leafLight", 1f, 0f, 3f));
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
+			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
+			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

@@ -56,7 +56,11 @@ enum {
 	GI_RAY_REFRACT_LIGHT = 1u << 25,
 	// mcopt.shade.ptgi.test.leafLight (GI_TEST_LEAF_LIGHT): light through leaves in the diffuse and translucent-volume paths,
 	// function constant 67 (ptgi.metal GI_LEAF_LIGHT), set only then
-	GI_RAY_LEAF_LIGHT = 1u << 28
+	GI_RAY_LEAF_LIGHT = 1u << 28,
+	// mcopt.shade.ptgi.test.youngPaths (mcgiyoung.h): more paths on young texels, function constant 71, and settled texels
+	// skipping every other frame, function constant 72 (the compute filter's temporal kernel takes 72 as well); set only then
+	GI_RAY_YOUNG_PATHS = 1u << 29,
+	GI_RAY_YOUNG_SKIP = 1u << 12
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL } GiRayKernel;
@@ -99,6 +103,13 @@ typedef struct {
 	id<MTLComputePipelineState> temporalYoung[2], youngExcess;
 	id<MTLTexture> youngExcessImage;
 	bool youngTried[2], youngKernelsTried;
+	// mcopt.shade.ptgi.test.youngPrior and youngPaths (mcgiyoung.h): the temporal kernel by the four switches that specialise
+	// it (giYoungTemporal: 1 detail, 2 young clamp, 4 the prior, constant 78, 8 the skip, constant 72, 16 the prior read from
+	// an image, constant 74, the fixtures' only), gi_young_excess with
+	// 72, and the image the prior's blend is written to for the first spatial step.
+	id<MTLComputePipelineState> temporalVariant[32], youngExcessSkip;
+	bool temporalVariantTried[32], youngExcessSkipTried;
+	id<MTLTexture> priorShown;
 	id<MTLTexture> color[2], moments[2], surface[2], scratch, alternate;
 	simd_float4x4 alternateView;
 	simd_float4 alternateGrid;
@@ -188,6 +199,19 @@ typedef struct {
 	bool highlightTried, highlightsWanted, highlightsDrawn;
 	bool detailWanted; // GI_TEST_DETAIL in this frame's control word (giFilterEncode)
 	float youngClamp; // mc_gipixel_young_clamp: the strength, 0 off (giFilterEncode)
+	// mcgiyoung.h. youngPrior: mc_gipixel_young_prior, the prior's weight in frames, 0 off; priorVolume this frame's light
+	// volume for it (not retained), priorWarm the volume's warm-up frames left (of priorWarmFrames). youngPaths: mc_gipixel_young_paths, bit 0
+	// more paths on young texels, bit 1 settled ones skip every other frame; youngSchedule the ray flags the trace used for
+	// it, youngTally what it did at each texel (the paths in bits 0-5, valid 64, young 128), for the fixtures.
+	float youngPrior;
+	id<MTLTexture> priorVolume, priorImage; // (priorImage: mc_gipixel_young_prior_image, the fixtures' only, not retained)
+	int priorWarm, priorWarmFrames;
+	uint32_t youngPaths, youngSchedule;
+	id<MTLTexture> youngTally;
+	// youngResized: giPixelBegin's dynamic-resolution resize, seen by the next schedule; youngQuiet the frames left after
+	// it without the added paths, youngQuieted this frame is one of them (giYoungSchedule).
+	bool youngResized, youngQuieted;
+	int youngQuiet;
 	bool lightEditsWanted; // GI_TEST_LIGHT_EDITS in this frame's control word (giPixelTrace)
 	// The last light edit's cells and the frames since, to tell a lamp on a clock from one switched once.
 	simd_float4 lightEditCells[4];
@@ -246,7 +270,7 @@ typedef struct {
 	id<MTLTexture> translucentLight, translucentCount, translucentSpare[2]; // (the spare pair takes a moved volume)
 	simd_int4 translucentWorld; // the volume's world corner (w its side); it follows the camera, the grid's corner apart
 	uint32_t translucentFrame;
-	bool translucents, leafLight, translucentLeaves;
+	bool translucents, leafLight, translucentLeaves, translucentSurfaces; // (translucentSurfaces: mcgiyoung.h's prior alone)
 	float leafTransmit, translucentLeafShare; // (the share as set, and as the volume's estimates last used it)
 	uint64_t translucentSerial; // the scene publication the volume last saw (its changed lamps restart texels once)
 	// mcopt.shade.ptgi.test.farRange (mc_gipixel_far_range): the band where the near scene hands over to the distant terrain
@@ -432,6 +456,7 @@ static id<MTLTexture> giPixelTexture(GiPixel *s, MTLPixelFormat format, int w, i
 	return t;
 }
 #include "mcgifilter.h"
+#include "mcgiyoung.h"
 typedef struct GiFlicker GiFlicker;
 #include "mcgiflicker.h"
 static int giRaySync; // (defined with GI_RAY_SYNC below)
@@ -596,7 +621,7 @@ static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
 	// through leaves when that switch is on.
 	if (kernel == GI_TRANSLUCENT_KERNEL) return flags & (GI_RAY_LEAF_LIGHT | GI_RAY_MATERIALS);
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~GI_RAY_RESERVOIRS;
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_RESERVOIRS | GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP);
 	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_SECONDARY | GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER | GI_RAY_LIGHT_MEMORY | GI_RAY_BOUNCE_REUSE | GI_RAY_LIVE_SOLAR | GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LEAF_LIGHT);
 	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_LIGHT_KERNEL) flags &= ~GI_RAY_SURFACE_PATHS;
 	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_MIRROR_KERNEL && kernel != GI_SOLAR_KERNEL) flags &= ~GI_RAY_LOOK_CLOUD_SUN;
@@ -664,6 +689,14 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	if (flags & GI_RAY_LEAF_LIGHT) {
 		bool on = true; // ptgi.metal GI_LEAF_LIGHT: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:67];
+	}
+	if (flags & GI_RAY_YOUNG_PATHS) {
+		bool on = true; // ptgi_transport_types.metal GI_YOUNG_PATHS: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:71];
+	}
+	if (flags & GI_RAY_YOUNG_SKIP) {
+		bool on = true; // ptgi_transport_types.metal GI_YOUNG_SKIP: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:72];
 	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
@@ -996,6 +1029,9 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->filter.spatialDetail release];
 	for (int i = 0; i < 2; i++) [s->filter.temporalYoung[i] release];
 	[s->filter.youngExcess release];
+	for (int i = 0; i < 32; i++) [s->filter.temporalVariant[i] release];
+	[s->filter.youngExcessSkip release];
+	[s->youngTally release];
 	[s->material release];
 	[s->rasterDepth release];
 	[s->replaced release];
@@ -1362,6 +1398,7 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 		// its material textures. Rendering attachments retain their current lifetime.
 		bool skipMetalFX = (allocationFlags & 2) != 0;
 		bool resized = s->w != w || s->h != h || !s->raw || skipMetalFX != s->skipMetalFX;
+		if (resized) s->youngResized = dynamicGrid && (s->w != w || s->h != h); // (mcgiyoung.h, youngPaths)
 		if (resized) {
 			giPixelReleaseImages(s);
 			s->skipMetalFX = skipMetalFX;
@@ -1756,6 +1793,9 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		                                                 (int32_t)(p->control.z - s->bounceFrame) > 0 ? GI_BOUNCE_REUSE_READY : 0);
 	s->bounceOrigin = bounceOrigin;
 	s->bounceFrame = p->control.z;
+	// mcopt.shade.ptgi.test.youngPaths (mcgiyoung.h): the path budget by history length.
+	s->youngSchedule = giYoungSchedule(s, p, filterEdits, giPixelLightingChanged(s, p), reuse);
+	if (s->youngSchedule && s->youngQuieted) traceParams.moverBounds[86].w = 1; // (the frames after a resize: no added paths)
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI per-pixel hardware paths";
@@ -1769,7 +1809,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	uint32_t flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
 	// A fixed one-path budget removes the sample loop without changing its sequence.
 	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
-	if ((p->control.x & 0x30fu) == 1u) flags |= GI_RAY_SINGLE_PATH;
+	if ((p->control.x & 0x30fu) == 1u && !s->youngSchedule) flags |= GI_RAY_SINGLE_PATH;
+	flags |= s->youngSchedule; // (the schedule's added paths need the sample loop)
 	if (s->prepareReceiver && !(s->sceneHeld & GI_RAY_PREPARED_RECEIVER) && p->settings.z > 1.5f && simd_all(p->screen.xy > 1.9f * p->screen.zw) &&
 	    simd_all(p->screen.xy <= 4.f * p->screen.zw)) flags |= GI_RAY_PREPARED_RECEIVER;
 	bool lightPaths=((traceParams.control.x>>16u)&15u) && p->settings.w>.5f && g->lightCount && (!g->areaLightCount || p->settings.w>1.5f);
@@ -2028,6 +2069,12 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	// Light through leaves: the transmitted share at most, from the author's Leaf light (mc_gipixel_leaf_transmit).
 	if (diffuse->flags & GI_RAY_LEAF_LIGHT) [c setBytes:&s->leafTransmit length:sizeof(float) atIndex:22];
+	// The young paths' schedule reads the filter's last history (its count) and counts what it traced.
+	if (diffuse->flags & (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP)) {
+		[c setTexture:s->filter.color[s->filter.read] atIndex:23];
+		[c setTexture:s->youngTally atIndex:24];
+	}
+	s->youngSchedule = diffuse->flags & (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP);
 	if (diffuse->flags & GI_RAY_PREPARED_RECEIVER) {
 		[c setComputePipelineState:s->prepareReceiver];
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3324,7 +3371,9 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		id<MTLTexture> shafts = giPixelShafts(s, enc, cb, p, g);
 		// The light for translucent surfaces and particles drawn later this frame (mcgitranslucent.h); the frame is unchanged.
 		id<MTLTexture> translucent = giPixelTranslucent(s, enc, cb, p, g, gi->emitterEdit, &gi->lightEdits);
+		s->priorVolume = s->youngPrior > 0 ? translucent : nil; // (mcopt.shade.ptgi.test.youngPrior, mcgiyoung.h)
 		id<MTLTexture> result = giPixelDenoise(s, cb, p, g);
+		s->priorVolume = nil;
 		if (s->reference) result = giReferenceAccumulate(s, cb);
 		giFlickerMeasure(s, cb, result, s->lastReset);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
@@ -3338,7 +3387,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		currentWaterRefraction = wet ? refraction : nil;
 		currentWaterCaustics = wet && s->caustics;
 		currentShaftVolume = shafts;
-		currentTranslucentVolume = translucent;
+		currentTranslucentVolume = s->translucents ? translucent : nil; // (the young prior's alone is the filter's)
 		currentShaftCorner = s->shaftCorner;
 		currentGlassReflection = glass ? s->glassReflection : nil;
 		currentGlassInfo = glass ? s->glassInfo : nil;

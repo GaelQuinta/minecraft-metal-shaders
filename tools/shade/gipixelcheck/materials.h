@@ -14,7 +14,7 @@
 //      15% of the reference's;
 //  (c) the composed frame: with the switch on an iron floor shows the lamp's reflection (brighter than the switch off where
 //      the reference reflection is strong), every pixel off the floor composes exactly as with the switch off, a floor of a
-//      class that does not reflect (terracotta) composes bit for bit as with the switch off, a rough dielectric (polished
+//      class that does not reflect (quartz bricks) composes bit for bit as with the switch off, a rough dielectric (polished
 //      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is (its F_env x envRoughVis
 //      for a labPBR dielectric), at the usual pitch and at a grazing view, its blur toward the ambient sky goes as far as
 //      the air in front of it is open to the sky (none under a roof), and switched off nothing of the rough passes stays
@@ -32,8 +32,8 @@
 // GI_MATERIALS_PNG=<prefix> writes composed frames instead: the iron, quartz and cast iron floors off and on, and the
 // masked block's face, <prefix>-<name>.png.
 
-enum { MT_POLISHED_DEEPSLATE = 7, MT_SMOOTH_QUARTZ = 12, MT_TERRACOTTA = 13, MT_IRON = 16, MT_CAST_IRON = 28 };
-static const float mtRoughness[33] = {[MT_POLISHED_DEEPSLATE] = .45f, [MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
+enum { MT_POLISHED_DEEPSLATE = 7, MT_SMOOTH_QUARTZ = 12, MT_IRON = 16, MT_CAST_IRON = 28, MT_QUARTZ_BRICKS = 33 };
+static const float mtRoughness[34] = {[MT_POLISHED_DEEPSLATE] = .55f, [MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
 
 // The floor of the rough-metal fixture with a built-in surface class in every floor cell (ShadeGiSurfaces.encode).
 static void mtFloor(GiCell *cells, int n, int surface, float albedo) {
@@ -197,8 +197,9 @@ static float *mtCompose(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, 
 static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                        GiParams *gp) {
 	int w = (int)scene.width, h = (int)scene.height;
-	// A floor that does not reflect composes as with the switch off, bit for bit.
-	mtFloor(cells, gp->info[0], MT_TERRACOTTA, .3f);
+	// A floor that does not reflect (quartz bricks, roughness .70: a soft highlight only) composes as with the switch off,
+	// bit for bit.
+	mtFloor(cells, gp->info[0], MT_QUARTZ_BRICKS, .3f);
 	publish(g, cells, gp);
 	float *off = mtCompose(s, g, enc, scene, depth, p, 0, 8, 70000), *on = mtCompose(s, g, enc, scene, depth, p, 1, 8, 70000);
 	check(!memcmp(off, on, (size_t)w * h * 4 * sizeof(float)), "a floor of a class that does not reflect composes as with the switch off");
@@ -262,9 +263,9 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	free(opaque);
 	free(off);
 	free(on);
-	// A rough dielectric, polished deepslate (F0 .04, roughness .45): its reflection replaces the class's Fresnel share of
+	// A rough dielectric, polished deepslate (F0 .04, roughness .55): its reflection replaces the class's Fresnel share of
 	// the raster colour faded as the raster fades a rough dielectric's environment reflection (terrain_own.metal's
-	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .611 here). The composed frame is off x (1 - k) + the reflection,
+	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .298 here). The composed frame is off x (1 - k) + the reflection,
 	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off. The raster's
 	// share for a labPBR dielectric is F_env x envRoughVis, F_env Lagarde's Fresnel at the view's cosine floored at .05 (the
 	// cap of gi_rough_compose never binds for a dielectric); the median over the floor of k against it, at the usual pitch
@@ -285,7 +286,8 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 		layerView.settings.y = 1;
 		float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
 		opaque = mtRaster(enc, s, scene, depth, &at, simd_mul(at.projection, at.view), .3f);
-		double *shares = malloc((size_t)w * h * sizeof(double)), measured = 0, expected = 0, cosines = 0, reflected = 0;
+		double *shares = malloc((size_t)w * h * sizeof(double)), measured = 0, expected = 0, cosines = 0, reflected = 0,
+		       offMean = 0, onMean = 0;
 		int count = 0, covered = 0;
 		for (int y = 0; y < h; y++)
 			for (int x = 0; x < w; x++) {
@@ -306,15 +308,19 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 					measured += k;
 					expected += F * fade;
 					reflected += layer[4 * i];
+					offMean += off[4 * i];
+					onMean += on[4 * i];
 				}
 			}
 		qsort(shares, count, sizeof(double), mtCompareDouble);
 		double share = count ? shares[count / 2] : 0;
-		// (also the mean reflection where the pass covers the floor, red channel, for comparison between versions)
+		// (also the mean reflection and the composed floor off and on where the pass covers it, red channel, for comparison
+		// between versions)
 		printf("MATERIALS_COMPOSE polished deepslate floor, pitch %.0f: %d pixels, mean view cosine %.3f, median k / (F_env x envRoughVis)"
-		       " %.4f (envRoughVis %.4f); where covered (%d) k mean %.4f against %.4f, reflection mean %.3g\n",
+		       " %.4f (envRoughVis %.4f); where covered (%d) k mean %.4f against %.4f, reflection mean %.3g, composed off %.3g on %.3g\n",
 		       pitches[view], count, count ? cosines / count : 0, share, fade, covered, covered ? measured / covered : 0,
-		       covered ? expected / covered : 0, covered ? reflected / covered : 0);
+		       covered ? expected / covered : 0, covered ? reflected / covered : 0, covered ? offMean / covered : 0,
+		       covered ? onMean / covered : 0);
 		check(count > (view ? 300 : 1000) && fabs(share - 1) < .03,
 		      view ? "at a grazing view a rough dielectric replaces the raster's own share for a labPBR dielectric, no more"
 		           : "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
@@ -326,7 +332,7 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	}
 	// The blur toward the ambient sky goes as far as the pixel is open to the sky: above, the air has no sky light (a roof, a
 	// cave, the Nether) and the reflection is left as traced; with the air open to the sky (sky light 15) under the
-	// fixture's black ambient sky it is that reflection times 1 - saturate(1.4 roughness) (.37), the same traced samples.
+	// fixture's black ambient sky it is that reflection times 1 - saturate(1.4 roughness) (.23), the same traced samples.
 	{
 		GiPixelParams layerView = p;
 		rrView(&layerView, pitches[0]);
@@ -1311,7 +1317,7 @@ static void mtCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 // several times a second while the camera is still (a section rebuilt with the same cells, a light update); a
 // publication whose cells match the last one's (no change box) must keep the rough history, and one with an edit keeps
 // it at most three frames long (GiRoughFrame.editCap), where the history used to start again from one sample on every
-// publication. A polished stone floor (roughness .40) under the lamp box, the camera and its TAA jitter sequence held,
+// publication. A polished stone floor (roughness .50) under the lamp box, the camera and its TAA jitter sequence held,
 // 96 frames: the history length on the floor texels after a publication with no change, and the mean change of the
 // filtered reflection over the last 32 frames, republishing the same cells every 4th frame against not at all, with and
 // without the jitter.
@@ -1407,8 +1413,7 @@ static MtHeld mtHeldRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, 
 static void mtHeld(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                    GiParams *gp) {
 	mc_gipixel_materials(s, 1);
-	// Polished stone (class 6). Mud's old row (25, the same roughness) traces the same raw image: the kernel's samples carry
-	// a white F0, so it is not run again.
+	// Polished stone (class 6, roughness .50: a class that still traces a reflection).
 	MtHeld still[2], again[2];
 	for (int j = 0; j < 2; j++) {
 		still[j] = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, false, j, false);

@@ -284,6 +284,8 @@ kernel void gi_pixel_trace(
     constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
     texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]],
     constant float &leafShare [[buffer(22), function_constant(GI_LEAF_LIGHT)]],
+    texture2d<half, access::read> youngHistory [[texture(23), function_constant(GI_YOUNG_SCHEDULE)]],
+    texture2d<uint, access::write> youngTally [[texture(24), function_constant(GI_YOUNG_SCHEDULE)]],
     uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
@@ -383,6 +385,14 @@ kernel void gi_pixel_trace(
 	uint4 foundLight = 0;
 	// A two-sided sheet alternates its receiving side, so it keeps the path's own estimate.
 	bool reservoirs = GI_HAS_RESERVOIRS && valid && !guide.plant;
+	// GI_YOUNG_SCHEDULE: the length of the history this texel is about to extend, the compute filter's count at the
+	// reprojected texel (0: none, a reset or a texel the last frame did not see), and what the texel traced. A raster
+	// jitter of 1e6 is the native side's word that the filter starts its history anew this frame.
+	float youngBefore = 0;
+	if (GI_YOUNG_SCHEDULE && valid && p.control.w == 0 && rasterJitter.x < 1e5 && usablePrevious && !entityReject)
+		youngBefore = float(youngHistory.read(min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1)).a);
+	bool youngSkipped = false;
+	uint youngTraced = 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -401,6 +411,19 @@ kernel void gi_pixel_trace(
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
 		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, p.control.z} : giPathBudget(xy,p.control.z,p.control.x);
 		uint samples = budget.count;
+		// GI_YOUNG_PATHS: more paths on a young history, on indices of their own (pathIndex); GI_YOUNG_SKIP: none on
+		// every other frame of a settled one in a held view, unless the frame publishes an edit or the held light is traced
+		// apart (its direct light, which composition adds each frame, would be missing on the frames skipped).
+		// (moverBounds[86].w 1: the frames after a dynamic-resolution resize, already over budget, add none; mcgiyoung.h)
+		if (GI_YOUNG_PATHS && youngBefore < GI_YOUNG_FRAMES && p.moverBounds[86].w == 0) samples += GI_YOUNG_EXTRA * budget.count;
+		if (GI_YOUNG_SKIP && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
+		    changes.minimum.w <= 0 && changes.emitterMinimum.w <= 0 && all(abs(velocity - rasterJitter) < 1. / 64.) &&
+		    (((xy.x >> 3) + (xy.y >> 3) + p.control.z) & 1u) != 0) { // (whole 8x8 tiles, as SIMD groups trace together)
+			youngSkipped = true;
+			samples = 0;
+			reservoirs = false;
+		}
+		youngTraced = samples;
 		float3 rasterNormal = n;
 		float3 origin = giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
 		// The reuse pass would test its neighbours' samples from the surface, inside the boxes: such a receiver keeps its own.
@@ -482,7 +505,9 @@ kernel void gi_pixel_trace(
 				sunWindow = back ? GiPortalGuide{} : leafSunWindow;
 				leafWeight = back ? leafRatio / pass : float3(1 / (1 - pass));
 			}
-			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
+			// (GI_YOUNG_PATHS: a young texel's added paths take indices far from the frames' own, which the next frames use)
+			uint pathIndex = GI_YOUNG_PATHS && i >= budget.count ? 0x40000000u + p.control.z * 8u + (i - budget.count) : budget.first + i;
+			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = pathIndex;
 			if (guide.plant) {
 				// Alternate the two lobes of a diffuse sheet. Each hemisphere gets
 				// a complete low-discrepancy angular sequence across successive frames.
@@ -532,7 +557,7 @@ kernel void gi_pixel_trace(
 			if (connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
 			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
+				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,pathIndex,true},0,
 				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
 				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
 			float pdf, weight;
@@ -602,8 +627,9 @@ kernel void gi_pixel_trace(
 		}
 		float total = dot(light, luminance);
 		if (total > 0) lampShare = saturate(1. - daylight / total);
-		light *= filteringAlbedo / float(samples);
-		if (separateHand) hand *= filteringAlbedo / float(samples);
+		float paths = float(GI_YOUNG_SKIP ? max(samples, 1u) : samples); // (a skipped texel traced none: its light is 0)
+		light *= filteringAlbedo / paths;
+		if (separateHand) hand *= filteringAlbedo / paths;
 		n = rasterNormal;
 	}
 	if ((p.movers.w & 1u) != 0) {
@@ -618,7 +644,9 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	// Alpha: zero marks an invalid texel; otherwise 1 + the share of the light that is not daylight. The compute
 	// filter (settings.z 2) scales its steady history limit by the daylight share. MetalFX keeps the plain 1.
-	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 + (p.settings.z > 1.5 ? lampShare : 0) : 0), xy);
+	// GI_YOUNG_SKIP: a texel that skipped this frame is valid without a sample (GI_YOUNG_SKIPPED).
+	float stored = GI_YOUNG_SKIP && youngSkipped ? GI_YOUNG_SKIPPED : 1 + (p.settings.z > 1.5 ? lampShare : 0);
+	radiance.write(half4(half3(giStoredRadiance(light)), valid ? stored : 0), xy);
 	if (GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY)) lightMemoryAfter.write(rememberedLights, xy);
 	if (GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE)) {
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
@@ -688,4 +716,7 @@ kernel void gi_pixel_trace(
 	reactive.write(half4(valid ? edited : 1.0), xy);
 	if (all(xy == 0))
 		exposure.write(half4(half(clamp(gpu[44], .0001, 60000.0))), uint2(0));
+	// What the schedule did here, for the fixtures: the paths traced, 64 a valid texel, 128 a young one (bits 0-5, 6, 7).
+	if (GI_YOUNG_SCHEDULE)
+		youngTally.write(uint4(min(youngTraced, 63u) | (valid ? 64u : 0u) | (valid && youngBefore < GI_YOUNG_FRAMES ? 128u : 0u)), xy);
 }

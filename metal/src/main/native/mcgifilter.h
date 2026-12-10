@@ -12,10 +12,16 @@ static void giFilterReleaseImages(GiComputeFilter *f) {
 	[f->alternate release]; f->alternate = nil;
 	[f->youngExcessImage release];
 	f->youngExcessImage = nil;
+	[f->priorShown release];
+	f->priorShown = nil;
 	f->alternateActive = f->alternateTried = false;
 	f->read = 0;
 }
 static void giFilterYoungCompile(GiPixel *s, bool detail);
+// mcgiyoung.h (mcopt.shade.ptgi.test.youngPrior and youngPaths)
+static id<MTLComputePipelineState> giYoungTemporal(GiPixel *s, int key);
+static id<MTLComputePipelineState> giYoungExcessSkip(GiPixel *s);
+static id<MTLTexture> giYoungShownImage(GiPixel *s);
 // Kernels only, no images: the preparation worker calls this before the tracer is handed over.
 static void giFilterCompile(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
@@ -63,7 +69,9 @@ static void giFilterYoungCompile(GiPixel *s, bool detail) {
 	NSError *error = nil;
 	if (!f->youngKernelsTried) {
 		f->youngKernelsTried = true;
-		id<MTLFunction> excess = [[s->rayLibrary newFunctionWithName:@"gi_young_excess"] autorelease];
+		// (with no constant set: it declares 72, mcopt.shade.ptgi.test.youngPaths's, which mcgiyoung.h sets in a build of its own)
+		MTLFunctionConstantValues *none = [[MTLFunctionConstantValues new] autorelease];
+		id<MTLFunction> excess = [[s->rayLibrary newFunctionWithName:@"gi_young_excess" constantValues:none error:&error] autorelease];
 		if (excess) f->youngExcess = [s->device newComputePipelineStateWithFunction:excess error:&error];
 		if (!f->youngExcess)
 			fprintf(stderr, "[mcopt] GI compute denoiser, young clamp kernels: %s\n", error.localizedDescription.UTF8String ?: "missing kernels");
@@ -232,6 +240,15 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	MTLSize grid = MTLSizeMake(s->w, s->h, 1), group = MTLSizeMake(8, 8, 1);
 	const bool detail = s->detailWanted && giFilterDetail(s);
 	id<MTLComputePipelineState> young = s->youngClamp > 0 ? giFilterYoung(s, detail) : nil;
+	// mcgiyoung.h: the prior (this frame's light volume, and the image its blend goes to) and texels that skipped this frame
+	// (the trace's schedule), each a temporal kernel of its own; without either the frame's kernels are the ones above.
+	const bool priorFromImage = s->youngPrior > 0 && s->priorImage && (int)s->priorImage.width == s->w && (int)s->priorImage.height == s->h;
+	id<MTLTexture> shown = s->youngPrior > 0 && (s->priorVolume || priorFromImage) ? giYoungShownImage(s) : nil;
+	const bool skip = (s->youngSchedule & GI_RAY_YOUNG_SKIP) != 0;
+	id<MTLComputePipelineState> youngTemporal = shown || skip
+	    ? giYoungTemporal(s, (detail ? 1 : 0) | (young ? 2 : 0) | (shown ? 4 : 0) | (skip ? 8 : 0) | (shown && priorFromImage ? 16 : 0)) : nil;
+	if (!youngTemporal) shown = nil;
+	id<MTLComputePipelineState> excess = young && skip ? giYoungExcessSkip(s) : f->youngExcess;
 	// Projection jitter is real reprojection motion, but it does not move the camera.
 	simd_float2 jitter = giProjectionJitter(p);
 	simd_float2 jitterMotion = reset ? (simd_float2){0, 0} : giFilterJitterMotion(s, p);
@@ -247,11 +264,17 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 		[c setBytes:&reset length:sizeof(reset) atIndex:3];
 		[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:4];
 		[c setTextures:fresh withRange:NSMakeRange(0, 10)];
-		[c setComputePipelineState:f->youngExcess];
+		[c setComputePipelineState:excess ?: f->youngExcess];
 		[c dispatchThreads:grid threadsPerThreadgroup:group];
 	}
-	[c setComputePipelineState:young ?: detail ? f->temporalDetail : f->temporal];
+	[c setComputePipelineState:youngTemporal ?: young ?: detail ? f->temporalDetail : f->temporal];
 	if (young) [c setTexture:f->youngExcessImage atIndex:14];
+	if (shown) {
+		if (priorFromImage) [c setTexture:s->priorImage atIndex:17];
+		else [c setTexture:s->priorVolume atIndex:15];
+		[c setTexture:shown atIndex:16];
+		[c setBytes:&s->youngPrior length:sizeof(s->youngPrior) atIndex:9];
+	}
 	[c setBytes:p length:sizeof(*p) atIndex:0];
 	[c setBytes:&reset length:sizeof(reset) atIndex:1];
 	[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:2];
@@ -286,7 +309,7 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	// The temporal pass has finished reading the old history bank. Reuse it
 	// for the middle spatial step, leaving current held-light radiance intact.
 	for (uint32_t step = 1; step <= 4; step *= 2) {
-		id<MTLTexture> spatial[] = {step == 1 ? f->color[j] : step == 2 ? s->output : f->color[i], f->surface[j], f->moments[j],
+		id<MTLTexture> spatial[] = {step == 1 ? shown ?: f->color[j] : step == 2 ? s->output : f->color[i], f->surface[j], f->moments[j],
 		                            s->normal, s->depth, s->diffuse, step == 2 ? f->color[i] : s->output, f->scratch};
 		[c setBytes:&step length:sizeof(step) atIndex:1];
 		[c setTextures:spatial withRange:NSMakeRange(0, 8)];

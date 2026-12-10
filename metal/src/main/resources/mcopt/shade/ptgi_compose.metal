@@ -140,6 +140,36 @@ static bool giConnectedBakedDonor(float3 donor, int3 targetVoxel, float3 n, uint
 	}
 	return giBakedFace(donor, donor, voxel, n, face, 1, registry) == face;
 }
+// mcopt.shade.ptgi.test.look.lampTotal (ShadePixelGi; off when moverBounds[93].w, the ceiling k, is 0): the author's light at a
+// pixel, the raster's replaced term (block light, sky fill and warm fill), taken as the whole of what lamps give it, with
+// bounces. The traced light that replaces it is held under k times it (and under a floor, a level-2 lamp's light, where his
+// is nil), by luminance, so its colour is kept: unchanged up to three quarters of the ceiling, then rounded into it by a
+// tanh tangent there. moverBounds[94].w mixes it in (Java: the night), moverBounds[95].w is the floor per unit albedo.
+static float giLampTotal(float3 light, float3 replaced, float3 albedo, float exposure, constant GiPixelParams &p) {
+	float k = p.moverBounds[93].w, strength = saturate(p.moverBounds[94].w);
+	if (!(k > 0) || !(strength > 0)) return 1;
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float traced = dot(max(light, 0.0), luminance);
+	float ceiling = max(k * dot(max(replaced, 0.0), luminance), p.moverBounds[95].w * dot(albedo, luminance) * exposure);
+	float knee = .75 * ceiling;
+	if (!(traced > knee)) return 1;
+	float kept = knee + (ceiling - knee) * tanh((traced - knee) / max(ceiling - knee, 1e-20));
+	return mix(1.0, kept / traced, strength);
+}
+// mcopt.shade.ptgi.test.look.lampPower's cave part (ShadePixelGi; off while moverBounds[87].w, the author's cave look at the
+// eye, is 0): his cave look (mcopt.shade.caveLook) lights caves by a wider, cooler lamp curve; as one quantity, the room average
+// of that curve over his plain one in the reference room (GiLampLight.CAVE), in his cave tint (moverBounds[88..90].w: that
+// ratio times the tint over its luminance). A receiver takes it as far as his look reaches it: his strength at the eye, faded
+// out by the sky light of the air cell in front of it from 0 to 5 (his shadeCaveSurface), as look.reach's cave part does.
+static float3 giLampCave(float3 local, float3 normal, GiGrid cells, constant GiPixelParams &p) {
+	float strength = p.moverBounds[87].w;
+	if (!(strength > 0)) return 1;
+	int side = int(p.grid.w);
+	int3 air = int3(floor(local + .5 * normal));
+	float sky = any(air < 0) || any(air >= side) ? 1. : cells[giIndex(uint3(air), uint(side))].sky.x;
+	float cave = saturate(strength) * (1 - smoothstep(0., 5. / 15., sky));
+	return mix(float3(1), float3(p.moverBounds[88].w, p.moverBounds[89].w, p.moverBounds[90].w), cave);
+}
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
@@ -163,7 +193,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	half4 mat = material.read(xy);
 	GiGuide guide = giUnpackGuide(mat.a);
 	float z = depth.read(xy);
-	float3 irradiance = 0, emission = 0;
+	float3 irradiance = 0, emission = 0, lampCave = 1;
 	float total = 0;
 	float3 reflectanceWeight = 0;
 	// MetalFX filters reflected color. A dark tap can contain neighboring
@@ -205,6 +235,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		// that this exact receiver also belongs to the published terrain before
 		// substituting traced radiance, as a full-resolution primary ray would.
 		float3 local = position - p.grid.xyz;
+		if (!guide.entity && !guide.plant && !guide.far) lampCave = giLampCave(local, guide.normal, cells, p);
 		bool reconstruct = true;
 		if (any(p.screen.xy != p.screen.zw) && !guide.entity && !guide.plant && !guide.far) {
 			int3 solid = int3(floor(local - guide.normal * .03)), air = int3(floor(local + guide.normal * .03));
@@ -323,6 +354,8 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	if (p.settings.y == 2)
 		return giComposeResult(float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1), 0);
 	float3 replacedLight = float3(replaced.read(xy).rgb);
+	light *= lampCave;
+	light *= giLampTotal(light, replacedLight, float3(mat.rgb), gpu[44], p);
 	float3 transported = (emission + light) * weight;
 	// A distant lamp face can fit between all diffuse rays. The raster still
 	// identifies its emission. Preserve any brighter raster lighting there.

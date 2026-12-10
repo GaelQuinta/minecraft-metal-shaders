@@ -124,7 +124,7 @@ static void highlightTables(id<MTLDevice> device, NSString *dir, NSString *sourc
 	const int energyCases = 5 * 3 * 2;
 	id<MTLBuffer> cases = [device newBufferWithLength:energyCases * 16 options:MTLResourceStorageModeShared];
 	id<MTLBuffer> sums = [device newBufferWithLength:energyCases * 1024 * 4 options:MTLResourceStorageModeShared];
-	const char *energyNames[5] = {"GLAZED_TERRACOTTA", "POLISHED_STONE", "TERRACOTTA", "IRON", "GOLD"};
+	const char *energyNames[5] = {"GLAZED_TERRACOTTA", "POLISHED_STONE", "QUARTZ_BRICKS", "IRON", "GOLD"};
 	const float cosines[3] = {1, .5, .1}, spreads[2] = {0, .03};
 	for (int k = 0; k < energyCases; k++)
 		((simd_float4 *)cases.contents)[k] = (simd_float4){highlightClass(energyNames[k / 6]), cosines[k / 2 % 3], spreads[k % 2], 0};

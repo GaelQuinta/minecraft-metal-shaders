@@ -19,10 +19,12 @@
 // estimates its six faces anew too, so glass, water and smoke follow a lamp as fast as the walls do. The translucent terrain variant (function constant 66) and the particles' GI variant
 // read it through giTranslucentLight (ptgi_guides.metal).
 struct GiTranslucentVolume {
-	int4 origin; // xyz the volume's corner in grid-local blocks, w 1: estimate every face anew this frame
+	int4 origin; // xyz the volume's corner in grid-local blocks, w 1: estimate every face anew this frame, 2: add an
+	             // estimate to every face's running mean (the young prior's warm-up after a new volume, mcgiyoung.h)
 	uint4 size;  // x texels per axis, y the frame's number, z the running mean's cap, w changed lamps this frame (5: more)
 	float4 edits[4]; // up to four changed lamps: grid-local cell, w the luminance of the change; with more, 0 and 1 a box
-	int4 shift;      // xyz the volume's move since the last frame in texels, w 1: carry the texels over from the last volume
+	int4 shift;      // xyz the volume's move since the last frame in texels, w bit 0: carry the texels over from the last
+	                 // volume, bit 1: estimate each face at the cell's side it faces away from (the young prior's surfaces)
 };
 constant float GI_TRANSLUCENT_EDIT_SHARE = .05;
 // Whether a lamp change can account for at least GI_TRANSLUCENT_EDIT_SHARE of the light at the texel whose faces hold `held`
@@ -81,9 +83,9 @@ kernel void gi_translucent_volume(
 	if (GI_LEAF_LIGHT) sampler.leafTransmit = leafShare;
 	float3 origin = float3(cell) + .5;
 	if (all(id == 0)) light.write(half4(half3(float3(v.origin.xyz)), 1), uint3(0, 0, 6 * n));
-	bool anew = v.origin.w != 0;
+	bool anew = v.origin.w == 1;
 	// The volume moved with the camera: this texel's estimates come over from where it lay in the last volume, if it did.
-	if (!anew && v.shift.w) {
+	if (!anew && (v.shift.w & 1)) {
 		int3 from = int3(id) + v.shift.xyz;
 		anew = any(from < 0) || any(from >= int(n));
 		for (uint face = 0; face < 6 && !anew; face++) {
@@ -99,7 +101,8 @@ kernel void gi_translucent_volume(
 		for (uint face = 0; face < 6; face++) held += dot(float3(light.read(uint3(id.x, id.y, id.z + face * n)).rgb), float3(.2126, .7152, .0722));
 		anew = giTranslucentEdited(v, origin, held / 6);
 	}
-	uint first = anew ? 0u : (v.size.y + place) % 6u, last = anew ? 6u : first + 1u;
+	bool every = anew || v.origin.w == 2;
+	uint first = every ? 0u : (v.size.y + place) % 6u, last = every ? 6u : first + 1u;
 	for (uint face = first; face < last; face++) {
 		uint3 at = uint3(id.x, id.y, id.z + face * n);
 		if (!open) {
@@ -111,8 +114,10 @@ kernel void gi_translucent_volume(
 		normal[face >> 1] = (face & 1u) ? 1 : -1;
 		uint seed = place ^ giHash(face + 0x9e3779b9u);
 		// The estimate's number: how often this face was refreshed, which the frame's number gives without reading back.
-		uint index = v.size.y / 6u;
-		float3 estimate = giTranslucentEstimate(origin, normal, seed, index, faces, cells, p, geometry, details, texels, sampler,
+		uint index = v.origin.w == 2 ? (v.size.y | 0x80000000u) : v.size.y / 6u; // (warm-up frames: one number each)
+		// (bit 1: the face's light where a surface facing that way would lie, a hair inside the open cell, for the young prior)
+		float3 from = (v.shift.w & 2) ? origin - .49 * normal : origin;
+		float3 estimate = giTranslucentEstimate(from, normal, seed, index, faces, cells, p, geometry, details, texels, sampler,
 		                                        scene, alpha, absorbers);
 		float held = anew ? 0 : float(count.read(at).r);
 		float next = min(held + 1, float(max(v.size.z, 1u)));

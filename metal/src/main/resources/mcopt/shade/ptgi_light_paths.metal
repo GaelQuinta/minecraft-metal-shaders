@@ -49,6 +49,7 @@ static GiSolarSample giSolarDonor(GiPortalGuide window, float2 uv, GiAcceleratio
 	float3 block=float3(index%side,(index/side)%side,index/(side*side));
 	uint conductor=0;
 	float3 albedo=giTexturedMaterial(cells[index],materialNormal,at-block,details,texels,GI_HAS_CONDUCTORS ? &conductor : nullptr,model);
+	if (!conductor) albedo=giBounceAlbedo(albedo,p);
 	if ((GI_HAS_CONDUCTORS && p.conductor.x>0 && (conductor>>8)!=0) || !any(albedo>0)) return {};
 	trace.accept_any_intersection(true);
 	if (trace.intersect(ray(target,sun,.001,limit),scene,alpha).type!=intersection_type::none ||
@@ -166,6 +167,7 @@ kernel void gi_light_vertices(
 	float3 at=source+d*hit.distance, block=float3(cell%side,cell/side%side,cell/(side*side));
 	uint conductor=0;
 	float3 albedo=giTexturedMaterial(cells[cell],materialNormal,at-block,details,texels,GI_HAS_CONDUCTORS?&conductor:nullptr,model);
+	if (!conductor) albedo=giBounceAlbedo(albedo,p);
 	if (!any(albedo>0) || (p.conductor.x>0 && (conductor>>8)!=0)) return;
 	float d2=hit.distance*hit.distance;
 	float pdf=sourcePdf*(area ? cosLight/GI_PI : 1./(4*GI_PI))*cosine/d2;
@@ -302,7 +304,7 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
 		}
 		float3 point = surface + direction * hit.distance;
 		float3 block = float3(cell % side, cell / side % side, cell / (side * side));
-		float3 albedo = giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, nullptr, model, plantUV);
+		float3 albedo = giBounceAlbedo(giTexturedMaterial(cells[cell], materialNormal, point - block, sampler.details, sampler.texels, nullptr, model, plantUV), p);
 		if (model && cells[cell].faces[0].w < 0 && giRandom(rng) < .5)
             normal = -normal;
 		steps[i].weight = giTransmission(surface, direction, hit.distance, cells, side, absorbers) * albedo;

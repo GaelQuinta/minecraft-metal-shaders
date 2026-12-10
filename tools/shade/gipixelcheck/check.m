@@ -567,6 +567,8 @@ static void mc_gipixel_reflection_actors(GiPixel *s, int on) { (void)s; (void)on
 #include "dimensions.h"
 #include "detail.h"
 #include "young.h"
+#include "looktotal.h"
+#include "youngcompare.h"
 #include "lookcost.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
@@ -869,7 +871,9 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_YOUNG_ONLY")) {
-			youngCheck(s, g, &enc, scene, depth, p, cells, &gp);
+			if (getenv("GI_YOUNG_COMPARE") && getenv("GI_YC_COST")) youngCompareCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else if (getenv("GI_YOUNG_COMPARE")) youngCompare(s, g, &enc, scene, depth, p, cells, &gp);
+			else youngCheck(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_PLAYER_ONLY")) {
@@ -938,6 +942,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_LOOK_SKY_ONLY")) {
 			lookSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LOOK_TOTAL_ONLY")) {
+			lookTotalTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
 			return 0;
 		}
 		if (getenv("GI_LOOK_REACH_ONLY")) {

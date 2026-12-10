@@ -91,6 +91,21 @@ constant bool giYoung = is_function_constant_defined(giYoungSwitch) && giYoungSw
 constant float GI_YOUNG_AGE = 128.;
 constant float GI_YOUNG_SPREAD = 2.;
 constant int GI_YOUNG_REACH = 3;
+// mcopt.shade.ptgi.test.youngPrior (mcgiyoung.h): a young history is shown blended with the world-space light of the
+// translucent light volume (ptgi_translucent.metal) at its surface, as if that light were priorFrames frames of history
+// of its own, a weight that falls to nothing as the history reaches GI_PRIOR_FADE frames. Only what the spatial steps
+// see changes (gi_filter_temporal writes it to a texture of its own, which the first step reads): the history itself
+// keeps the texel's own samples alone, so a wrong prior is gone from the image within GI_PRIOR_FADE - 1 frames of a
+// history, whatever it held. Undefined, nothing of it is compiled.
+constant bool giYoungPriorSwitch [[function_constant(78)]];
+constant bool giYoungPrior = is_function_constant_defined(giYoungPriorSwitch) && giYoungPriorSwitch;
+// With 74 as well the prior is read per texel from an image instead (incident light per unit albedo, alpha its weight):
+// the interface a finer world-space cache's lookup pass would write, which the fixtures fill from a reference to measure
+// what such a cache could give (youngcompare.h). The game never sets it.
+constant bool giYoungPriorImageSwitch [[function_constant(74)]];
+constant bool giYoungPriorImage = giYoungPrior && is_function_constant_defined(giYoungPriorImageSwitch) && giYoungPriorImageSwitch;
+constant bool giYoungPriorVolume = giYoungPrior && !giYoungPriorImage;
+constant float GI_PRIOR_FADE = 16.;
 // A spatial step's input is empty where its alpha says so: the history length from the temporal pass (step 1), then
 // 1 + sigma, or with the detail switch the standard error itself, which is never stored as zero.
 static bool giFilterEmpty(float alpha, uint step) {
@@ -320,7 +335,7 @@ static GiYoungTexel giYoungTexel(uint2 xy, constant GiPixelParams &p, texture2d<
 static bool giYoungSame(GiYoungTexel a, uint2 uv, constant GiPixelParams &p, texture2d<half, access::read> raw,
                         texture2d<half, access::read> normals, texture2d<float, access::read> depths) {
 	float4 n = float4(normals.read(uv));
-	if (giReceiverClass(n.w) != a.n.w || dot(a.n.xyz, n.xyz) < .94 || raw.read(uv).a < .5) return false;
+	if (giReceiverClass(n.w) != a.n.w || dot(a.n.xyz, n.xyz) < .94 || raw.read(uv).a < GI_SAMPLE_FLOOR) return false;
 	float3 delta = giFilterPosition(uv, depths.read(uv).x, p, n.w) - a.position;
 	return max(abs(dot(delta, a.n.xyz)), abs(dot(delta, n.xyz))) < .06;
 }
@@ -363,7 +378,7 @@ kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant fl
                             uint2 xy [[thread_position_in_grid]]) {
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
-	if (raw.read(xy).a < .5) {
+	if (raw.read(xy).a < GI_SAMPLE_FLOOR) {
 		excess.write(half4(0), xy);
 		return;
 	}
@@ -377,7 +392,7 @@ kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant fl
 		if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;
 		uint2 uv = uint2(tap);
 		float4 sample = float4(raw.read(uv)), normal = float4(normals.read(uv));
-		if (sample.a < .5 || giReceiverClass(normal.w) != self.n.w || dot(self.n.xyz, normal.xyz) < .94) continue;
+		if (sample.a < GI_SAMPLE_FLOOR || giReceiverClass(normal.w) != self.n.w || dot(self.n.xyz, normal.xyz) < .94) continue;
 		float l = dot(giIncidentLight(sample.rgb, float3(albedo.read(uv).rgb)), luma);
 		next = max(next, min(l, brightest));
 		brightest = max(brightest, l);
@@ -408,12 +423,17 @@ kernel void gi_filter_temporal(
     texture2d<uint, access::read> oldSurface [[texture(8)]], texture2d<half, access::write> color [[texture(9)]],
     texture2d<half, access::write> moments [[texture(10)]], texture2d<uint, access::write> surface [[texture(11)]],
     texture2d<half, access::read> handDirect [[texture(12)]], texture2d<uint, access::read_write> alternate [[texture(13)]],
-    texture2d<half, access::read> youngExcess [[texture(14), function_constant(giYoung)]], uint2 xy [[thread_position_in_grid]]) {
+    texture2d<half, access::read> youngExcess [[texture(14), function_constant(giYoung)]],
+    texture3d<half> priorVolume [[texture(15), function_constant(giYoungPriorVolume)]],
+    texture2d<half, access::read> priorImage [[texture(17), function_constant(giYoungPriorImage)]],
+    texture2d<half, access::write> priorShown [[texture(16), function_constant(giYoungPrior)]],
+    constant float &priorFrames [[buffer(9), function_constant(giYoungPrior)]], uint2 xy [[thread_position_in_grid]]) {
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
 	float4 sample = float4(raw.read(xy));
 	if (sample.a < .5) {
 		if (alternateMode) alternate.write(uint4(0), xy);
+		if (giYoungPrior) priorShown.write(half4(0), xy);
 		color.write(half4(0), xy);
 		moments.write(half4(0), xy);
 		surface.write(uint4(0), xy);
@@ -426,6 +446,8 @@ kernel void gi_filter_temporal(
 	float3 incident = sample.rgb;
 	if (separateHand) incident = max(0., incident - float3(handDirect.read(xy).rgb));
 	float3 estimate = giIncidentLight(incident, material.rgb);
+	// GI_YOUNG_SKIP: the path kernel traced nothing here this frame (GI_YOUNG_SKIPPED).
+	bool skipped = GI_YOUNG_SKIP && sample.a < GI_SAMPLE_FLOOR, hadHistory = false;
 	float3 historyColor = 0;
 	float historySecond = 0, historyFast = 0; // zero: no fast mean stored
 	float luminance = dot(estimate, float3(.2126, .7152, .0722));
@@ -555,6 +577,7 @@ kernel void gi_filter_temporal(
 			}
 		}
 		if (total > .01) {
+			hadHistory = true;
 			// A moving grazing face can be thinner than the ray footprint.
 			// Retain more observations there once the physical plane is confirmed.
 			float incidence = abs(dot(n.xyz, position)) / max(cameraDistance, .001);
@@ -595,7 +618,7 @@ kernel void gi_filter_temporal(
 	// around it give up. Each giver's part already carries its own youth (gi_young_excess), so what the takers gain is
 	// exactly what the giver loses, whatever the takers' ages: the frame's light is kept.
 	float3 youngShares = 0;
-	if (giYoung) {
+	if (giYoung && !skipped) { // (a texel that skipped neither gives nor takes: gi_young_excess counts it out)
 		GiYoungTexel self = {float4(n.xyz, n.w), position};
 		float4 mine = float4(youngExcess.read(xy));
 		youngShares = mine.rgb * mine.a;
@@ -617,7 +640,7 @@ kernel void gi_filter_temporal(
 	// history. Both estimate the same light, whatever the noise looks like, so they part only
 	// when the light changes: a lamp moved, dimmed or went away. The history then restarts
 	// short enough to follow, and the spatial seed below fills its first frames.
-	bool tryFilter = (p.control.x & GI_TRY_FILTER) != 0;
+	bool tryFilter = (p.control.x & GI_TRY_FILTER) != 0 && !skipped;
 	float historyMean = dot(historyColor, float3(.2126, .7152, .0722)), fast = 0, change = 0, drift = 0;
 	// Both tests below also pass by chance: one bright path lifts the fast mean of a settled texel well past
 	// three spreads, and on about one such texel in a hundred the 3x3 vote agrees by luck, which in a held
@@ -639,9 +662,10 @@ kernel void gi_filter_temporal(
 	// During the first eight samples, seed the estimate and its variance with
 	// fresh rays from the same physical surface. Albedo stays at raster resolution.
 	if (count <= 8. || abs(drift) > 3.) {
-		float3 sum = 4 * estimate;
-		float sumSecond = 4 * second, sumDaylight = 4 * daylight;
-		float weight = 4, votes = 1, above = 0, below = 0;
+		float own = skipped ? 0. : 4.; // (GI_YOUNG_SKIP: a texel without a sample seeds from its neighbours alone)
+		float3 sum = own * estimate;
+		float sumSecond = own * second, sumDaylight = own * daylight;
+		float weight = own, votes = 1, above = 0, below = 0;
 		for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
 			if (!(x || y)) continue;
 			int2 tap = int2(xy) + int2(x, y);
@@ -649,7 +673,7 @@ kernel void gi_filter_temporal(
 			uint2 uv = uint2(tap);
 			float4 neighbor = float4(raw.read(uv));
 			float4 normal = float4(normals.read(uv));
-			if (neighbor.a < .5 || giReceiverClass(normal.w) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
+			if (neighbor.a < GI_SAMPLE_FLOOR || giReceiverClass(normal.w) != n.w || dot(n.xyz, normal.xyz) < .94) continue;
 			float3 delta = giFilterPosition(uv, depths.read(uv).x, p, normal.w) - position;
 			half4 tapMaterial = albedo.read(uv);
 			if (giPartialPower(tapMaterial.a) != partial) continue;
@@ -673,17 +697,37 @@ kernel void gi_filter_temporal(
 		// most of the fresh rays around the texel to the same side of its history.
 		parted = abs(drift) > 3. && 3. * (drift > 0. ? above : below) > 2. * votes;
 		if (parted && partedBefore) count = max(min(count, .25 / change), 2.);
-		if (count <= 8.) {
+		if (count <= 8. && weight > 0) {
 			estimate = sum / weight;
 			second = sumSecond / weight;
 			daylight = sumDaylight / weight;
 		}
 	}
 	if (tryFilter) fast = float(as_type<half>(ushort((as_type<ushort>(half(min(fast, 60000.))) & ~1u) | uint(parted))));
-	estimate = mix(historyColor, estimate, 1 / count);
-	second = mix(historySecond, second, 1 / count);
-	daylight = mix(historyDaylight, daylight, max(1 / count, GI_DAYLIGHT_RATE));
+	if (skipped && hadHistory) {
+		// GI_YOUNG_SKIP: no sample this frame, so the history stays as it was and its length does not advance.
+		estimate = historyColor;
+		second = historySecond;
+		daylight = historyDaylight;
+		count = max(count - 1., 1.);
+	} else {
+		estimate = mix(historyColor, estimate, 1 / count);
+		second = mix(historySecond, second, 1 / count);
+		daylight = mix(historyDaylight, daylight, max(1 / count, GI_DAYLIGHT_RATE));
+	}
 	color.write(half4(half3(min(estimate, 60000.)), half(count)), xy);
+	if (giYoungPrior) {
+		// The prior counts as priorFrames frames of history while the history is young, nothing from GI_PRIOR_FADE frames
+		// on; times the volume's coverage there (none outside it or where it has no open cell beside the surface).
+		float3 shown = estimate;
+		float k = priorFrames * saturate((GI_PRIOR_FADE - count) / (GI_PRIOR_FADE - 1.));
+		if (k > 0) {
+			float4 prior = giYoungPriorImage ? float4(priorImage.read(xy)) : giTranslucentLight(priorVolume, p.grid.xyz, position, n.xyz);
+			float w = k * prior.a;
+			if (w > 0) shown = (w * prior.rgb + count * estimate) / (w + count);
+		}
+		priorShown.write(half4(half3(min(shown, 60000.)), half(count)), xy);
+	}
 	// The linear second moment measures intermittent bright paths. Its logarithmic
 	// storage fits the full half-float radiance range without squaring into infinity.
 	float mean = dot(estimate, float3(.2126, .7152, .0722));

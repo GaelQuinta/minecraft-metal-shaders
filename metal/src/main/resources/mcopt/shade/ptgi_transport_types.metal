@@ -136,11 +136,25 @@ struct GiPixelParams {
 	uint4 control;
 	float4 screen, settings;
 	uint4 movers;
-	float4 moverBounds[32 * 3]; // xyz; the w of [0..8] carry mcopt.shade.ptgi.test.look.reach (giReachOf, GiLampReach)
+	float4 moverBounds[32 * 3]; // xyz; the w of [0..8] carry mcopt.shade.ptgi.test.look.reach (giReachOf, GiLampReach), of [93..95] look.lampTotal (giLampTotal), of
+	                            // [91..92] look.bounceAlbedo (giBounceAlbedo), of [87..90] look.lampPower's cave part (giLampCave),
+	                            // of [86] youngPaths' frames after a resize (set natively for the path kernel, mcgiyoung.h)
 	float4 moving;
 	float4 environment;
 	float4 conductor;
 };
+// mcopt.shade.ptgi.test.look.bounceAlbedo (ShadePixelGi; off while moverBounds[91].w, the ceiling, is 0): the reflectance a
+// path takes at a vertex after the visible surface, never the visible surface's own colour (composition takes that from the
+// raster). A diffuse reflectance at or below ceiling - width is kept; above, its brightest channel rolls into the ceiling along
+// ceiling - width e^((ceiling - width - peak) / width) (C1 at the knee) and all three channels scale with it, so the hue stays.
+static float3 giBounceAlbedo(float3 albedo, constant GiPixelParams &p) {
+	float ceiling = p.moverBounds[91].w;
+	if (!(ceiling > 0)) return albedo;
+	float width = clamp(p.moverBounds[92].w, 1e-3, ceiling), knee = ceiling - width;
+	float peak = max(albedo.x, max(albedo.y, albedo.z));
+	if (!(peak > knee)) return albedo;
+	return albedo * ((ceiling - width * exp((knee - peak) / width)) / peak);
+}
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
 	float3 t = normalize(cross(abs(n.y) < .9 ? float3(0, 1, 0) : float3(1, 0, 0), n));
@@ -226,6 +240,25 @@ constant bool GI_SURFACE_PATHS = is_function_constant_defined(GI_SURFACE_PATHS_S
 // those of nearby texels. Compiled in only while the switch is on; off, the path kernel is the same code as without it.
 constant bool GI_RESERVOIRS_SWITCH [[function_constant(62)]];
 constant bool GI_HAS_RESERVOIRS = is_function_constant_defined(GI_RESERVOIRS_SWITCH) && GI_RESERVOIRS_SWITCH;
+// More paths where history is young (mcopt.shade.ptgi.test.youngPaths, mcgiyoung.h): the path kernel reads the length
+// of the history each texel is about to extend (the compute filter's last output at the reprojected texel) and traces
+// GI_YOUNG_EXTRA more paths where it is under GI_YOUNG_FRAMES (71). With GI_YOUNG_SKIP (72) a texel whose history is
+// GI_YOUNG_SETTLED frames or more, in a held view, traces on every other frame only (a checkerboard of 8x8 tiles turning
+// each frame: a SIMD group whose lanes skip apart takes as long as one that traces);
+// on the other its raw alpha is GI_YOUNG_SKIPPED (a valid texel without a sample this frame), and the compute filter,
+// built with the same constant, keeps that texel's history as it was. Both left undefined, nothing of this is compiled.
+constant bool GI_YOUNG_PATHS_SWITCH [[function_constant(71)]];
+constant bool GI_YOUNG_PATHS = is_function_constant_defined(GI_YOUNG_PATHS_SWITCH) && GI_YOUNG_PATHS_SWITCH;
+constant bool GI_YOUNG_SKIP_SWITCH [[function_constant(72)]];
+constant bool GI_YOUNG_SKIP = is_function_constant_defined(GI_YOUNG_SKIP_SWITCH) && GI_YOUNG_SKIP_SWITCH;
+constant bool GI_YOUNG_SCHEDULE = GI_YOUNG_PATHS || GI_YOUNG_SKIP;
+constant uint GI_YOUNG_EXTRA = 1;      // paths added per base path on a young texel
+constant float GI_YOUNG_FRAMES = 4.;   // a history shorter than this (frames, before this one) is young
+constant float GI_YOUNG_SETTLED = 128.; // a history at least this long may skip every other frame
+constant float GI_YOUNG_SKIPPED = .75; // raw alpha of a texel that skipped: valid (>= .5), but below every sample's 1
+// What counts as a fresh sample in raw alpha: .5 (valid) without the skip, which no sample's alpha (0, or 1 and up) lies
+// between, so the threshold changes nothing then.
+constant float GI_SAMPLE_FLOOR = GI_YOUNG_SKIP ? .875 : .5;
 // What a path's first bounce found, for reuse: the hit and its normal in grid-local blocks and the radiance leaving it
 // towards the receiver, before the absorption between the two. Only a hit whose radiance does not depend on where it is
 // seen from is taken: diffuse terrain, with no estimator at or after it weighted by the receiver's own densities.
