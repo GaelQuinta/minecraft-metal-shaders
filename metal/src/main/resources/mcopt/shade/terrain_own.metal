@@ -828,6 +828,33 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 }
 #endif
 
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER)
+// (issue #109, mcopt.shade.water.prepass) The water's depth before the translucent layer's colour. shade_own_fs draws its water
+// with alpha 1 (it composites what is behind it from the scene copy), so of the water layers on a pixel (a waterfall's near
+// face, its far side's inner face, every fall behind it) only the nearest shows; but the layer is drawn far to near, and each
+// of them was shaded in full, the reflection's march included, and then overwritten. This stage writes no colour (mcown.m
+// OWN_K_WPRE): it keeps the fragments shade_own_fs draws as that water and drops the rest, so the water's depth is in place
+// before the colour draws, where the hidden layers (and anything else behind the nearest water) then fail the depth test
+// unshaded. The same fragments win as before. Keep its conditions in step with shade_own_fs: a fragment kept here that
+// shade_own_fs blends or drops would hide what is behind it.
+fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame &sf [[buffer(16)]], constant ShadeWaterParams &wp [[buffer(23)]]) {
+	float2 uv = in.texCoord0;
+	// (as shade_own_fs finds it: the sprite from the texture coordinates, the quad's four pixels together)
+	int waterSprite = int(shadeQuadMax(float(shadeWaterSprite(uv, shadeWaterSpriteTol(dfdx(uv), dfdy(uv)), wp))));
+	bool waterFull = waterSprite > 0 && wp.state.x > 0.5 && !shadeDev(sf, SHADE_DEV_NO_WATER);
+	// (not where shade_own_fs leaves with vanilla's blended colour: outside the overworld without the dimension's lighting, and
+	// with the flat-light switch)
+#ifdef SHADE_LEAN_OW
+	const bool dims = false;
+#elif defined(SHADE_LEAN_NETHER)
+	const bool dims = true;
+#else
+	bool dims = sf.flags.x != SHADE_DIM_OVERWORLD;
+#endif
+	if (!waterFull || (dims && !shadeDimsLit(sf)) || shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) discard_fragment();
+}
+#endif
+
 #ifdef MCOPT_GI
 fragment ShadeOwnOut shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
 #else

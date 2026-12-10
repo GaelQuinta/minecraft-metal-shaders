@@ -48,6 +48,8 @@ final class OwnFrag {
 	 * mesh, F_REVERSE.
 	 */
 	static final int K_GREATER = 1 << 16, K_HALF = 1 << 18;
+	/** (issue #109) The water's depth pre-pass of the translucent draws (mcown.m OWN_K_WPRE): no colour, terrain_own.metal shade_own_wpre_fs. */
+	static final int K_WPRE = 1 << 10;
 	private static final int K_EQUAL = 64, K_BIAS = 1 << 17, K_LEAN = 1 << 19, K_NONIDX = 1 << 20,
 		K_MESH = 1 << 21, K_REVERSE = 1 << 22, K_MESH4 = 1 << 23, K_BOUND = 1 << 24, K_TIGHT = 1 << 25, K_POSONLY = 1 << 26, K_OCCA = 1 << 27,
 		K_OCCB = 1 << 28, K_QMESH = 1 << 29, K_FOGVERT = 1 << 14, K_FOGVERT_ALL = 1 << 15, K_FOGVERT_T = 1 << 13;
