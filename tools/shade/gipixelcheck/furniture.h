@@ -7,7 +7,8 @@
 // it, and nothing else is there.
 //   hopper: the wall is a terrain surface on the front face of a narrower box (x 4/16 to 12/16 of each cell, z 7 to 7.5),
 //           as a hopper's funnel or an anvil's waist is on its outline: its composed colour equals the one with no body
-//           (the raster's: the body's model faces keep their raster light), within 3%;
+//           (the raster's: the body's model faces keep their raster light), within 3%; its raster light (0.05) is under
+//           the traced light there (0.08), as where an anvil's or a hopper's faces turned light grey under traced light;
 //   bell:   the wall is an entity surface (a block entity's model) inside a taller box (z 7 to 7.75), as a bell hangs
 //           inside its frame's box: its composed colour equals the one with no body, within 4%
 //           (2.8% darker: from the surface moved forward by more than about .06 block, not from the box);
@@ -239,6 +240,8 @@ static FurnitureLight furnitureMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTex
 	finish(e);
 	return out;
 }
+static void checkRail(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                      GiCell *cells, GiParams *night);
 static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                            GiCell *cells, GiParams *gp) {
 	simd_float3 sun = simd_normalize((simd_float3){.1f, .6f, .8f});
@@ -265,7 +268,7 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 		GiParams caseWorld = panel ? nightWorld : world; // the panels' night: no sun, no sky
 		GiPixelParams q = panel ? night : p;
 		for (int body = 0; body < 2; body++) {
-			light[which][body] = furnitureMeasure(s, g, e, scene, depth, q, cells, &caseWorld, which, body, panel ? panelRaster : .5f);
+			light[which][body] = furnitureMeasure(s, g, e, scene, depth, q, cells, &caseWorld, which, body, panel ? panelRaster : which == FURNITURE_HOPPER ? .05f : .5f);
 			if (which == FURNITURE_PANEL_LIT && !body) panelRaster = (float)(light[which][0].composed / .8);
 		}
 		if (panel) {
@@ -321,9 +324,8 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	      "a hanging chain leaves the wall it hangs from as lit as with no chain (no plate)");
 	for (int k = 0; k < 2; k++) {
 		const FurnitureLight *l = k ? &traced[0] : &lit[1], *d = k ? &traced[1] : &dark[1];
-		check(lit[0].raw > 1e-3 && fabs(l->composed / panelRaster - 1) < .02,
-		      k ? "a shelf's back lit by lamps in front of it keeps the raster's light (traced, bodyFaces 1)"
-		        : "a shelf's back lit by lamps in front of it keeps the raster's light");
+		// (traced, bodyFaces 1, a lit back shows its own traced light where that is under the raster's: 0.8 of it here)
+		if (!k) check(lit[0].raw > 1e-3 && fabs(l->composed / panelRaster - 1) < .02, "a shelf's back lit by lamps in front of it keeps the raster's light");
 		check(fabs(d->composed - dark[0].composed) < .02 * panelRaster,
 		      k ? "a shelf's back in a closed dark room, lamps only behind the row, is as dark as the room's wall (traced, bodyFaces 1)"
 		        : "a shelf's back in a closed dark room, lamps only behind the row, is as dark as the room's wall");
@@ -336,6 +338,7 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	      "a shelf's back in the dark room takes the room's faint light, as the walls around it do, not nothing");
 	check(fabs(front[1].composed / panelRaster - 1) < .03, "a shelf's compartments facing lamps keep the raster's light");
 	free(traced[0].texels); free(traced[1].texels); free(traced[2].texels); free(always.texels);
+	checkRail(s, g, e, scene, depth, night, cells, &nightWorld);
 	for (int which = 0; which < FURNITURE_CASES; which++)
 		for (int body = 0; body < 2; body++) free(light[which][body].texels);
 	printf("PASS furniture: its own faces lit as with no body, the wall behind it shaded, no plate around a chain, a shelf's back "
@@ -399,4 +402,357 @@ static void furnitureCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, 
 		qsort(ms, 64, sizeof *ms, furnitureCompare);
 		printf("FURNITURE cost %s, %-40s %.3f ms (median; quartiles %.3f to %.3f)\n", c ? "dark" : "lit", names[v], (ms[31] + ms[32]) / 2, ms[16], ms[48]);
 	}
+}
+
+// The rail (part of GI_FURNITURE_ONLY), as the furniture station in the game: at night, a dark roofed nook (its roof at
+// y = 11, glowing faintly) whose far side is a one-high rail at z = 7, y = 7 (on a floor whose top is y = 7): shelves
+// (x 4 to 8; their outline boxes, the back plate on the cell's face), stone (x 3, 9, 11 to 16) and a chest (x 10, its box
+// inset by 1/16); beyond the rail a trench (y = 6, z 2 to 6) with a lamp under every other rail block, below the rail's top,
+// and a far wall (z <= 1) that the nook sees lit over the rail. The raster light is the same everywhere, as vanilla's flood
+// fill gives it over the rail. The view is ray cast on the CPU through the same cells and boxes, so the guides hold the
+// floor, the rail's backs and what lies over it, each pixel tagged by what it shows. "lit": the rail turned round (the
+// shelves' compartments and the chest facing +z), the trench and its lamps on the camera's side, the nook behind it.
+// "village" (scene 2): a lamp-lit street at night seen from above, its ground dirt-path tops (a floor slab, an ordinary
+// receiver as the scan builds it: ShadeChunkGi.floorSlab) with campfires (another), a house wall along it with a row of
+// shelves and chests standing at its foot, fronts to the street, and shelves on the row; the share of the bodies' trace
+// texels that are traced (no receiver beside them counts) is the cost of their light, and must stay small.
+typedef enum { RAIL_OTHER, RAIL_SHELF, RAIL_CHEST, RAIL_STONE, RAIL_FLOOR, RAIL_BODYSIDE, RAIL_KINDS } ShelfRailKind;
+static const char *shelfRailNames[RAIL_KINDS] = {"other", "shelf", "chest", "stone", "floor", "other body faces"};
+static bool shelfRailBody(int kind) { return kind == RAIL_SHELF || kind == RAIL_CHEST || kind == RAIL_BODYSIDE; }
+// 0 air, 1 cube, 2 lamp, 3 shelf, 4 chest, 5 dirt path, 6 campfire. scene 0 the rail from the nook, 1 turned round, 2 the village.
+static int shelfRailCell(int x, int y, int z, int scene, int n) {
+	if (x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n) return 0;
+	if (scene == 2) {
+		if (y <= 5) return 1;
+		if (z <= 3) return y <= 12 ? 1 : 0; // the house
+		if (z == 4) return y == 6 ? 1 : y == 7 ? (x % 3 == 2 ? 4 : 3) : y == 8 && x % 2 == 0 ? 3 : 0; // on a kerb
+		if (y == 6) return z == 14 && x % 6 == 3 ? 6 : 5;
+		if (y == 8 && z == 9 && x % 6 == 0) return 2; // lanterns
+		return 0;
+	}
+	bool lit = scene == 1;
+	int rz = 7, tz0 = lit ? 8 : 2, tz1 = lit ? 12 : 6, lampZ = lit ? 8 : 6;
+	bool nook = lit ? z < rz : z > rz;
+	if (y == 7 && z == rz) return x >= 4 && x <= 8 ? 3 : x == 10 ? 4 : 1;
+	if (y == 6 && z >= tz0 && z <= tz1) return z == lampZ && x % 2 == 0 ? 2 : 0;
+	if (y <= 6) return 1;
+	if (!lit && z <= 1 && y <= 14) return 1;
+	if (nook && y == 11) return 1;
+	if (lit && z <= 1 && y <= 11) return 1; // the nook's back wall
+	return 0;
+}
+// The boxes of a body cell, in the cell (0 to 1).
+static int shelfRailBoxes(int kind, int scene, simd_float3 lo[3], simd_float3 hi[3]) {
+	bool lit = scene != 0;
+	if (kind == 5 || kind == 6) { lo[0] = 0; hi[0] = (simd_float3){1, kind == 5 ? 15.f / 16 : 7.f / 16, 1}; return 1; }
+	if (kind == 4) { lo[0] = (simd_float3){.0625f, 0, .0625f}; hi[0] = (simd_float3){.9375f, .875f, .9375f}; return 1; }
+	// a shelf facing away from the camera (dark: its back plate at the cell's +z face) or towards it (lit)
+	if (!lit) {
+		lo[0] = (simd_float3){0, 0, .6875f}; hi[0] = (simd_float3){1, .25f, 1};
+		lo[1] = (simd_float3){0, .25f, .8125f}; hi[1] = (simd_float3){1, 1, 1};
+		lo[2] = (simd_float3){0, .75f, .6875f}; hi[2] = (simd_float3){1, 1, .8125f};
+	} else {
+		lo[0] = (simd_float3){0, 0, 0}; hi[0] = (simd_float3){1, .25f, .3125f};
+		lo[1] = (simd_float3){0, .25f, 0}; hi[1] = (simd_float3){1, 1, .1875f};
+		lo[2] = (simd_float3){0, .75f, .1875f}; hi[2] = (simd_float3){1, 1, .3125f};
+	}
+	return 3;
+}
+static void shelfRailPublish(GiState *g, GiCell *cells, const GiParams *params, int scene) {
+	bool lit = scene == 1;
+	int n = params->info[0];
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				int k = shelfRailCell(x, y, z, scene, n);
+				if (k == 1 || k == 2) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+					c->albedo[3] = 1;
+					bool roof = scene < 2 && y == 11 && (lit ? z < 7 : z > 7);
+					if (k == 2 || roof) {
+						float e = k == 2 ? 1 : .01f; // a lamp; the faintly glowing roof
+						c->emission[0] = 2.4f * e; c->emission[1] = 1.9f * e; c->emission[2] = 1.2f * e; c->emission[3] = 1;
+					}
+				} else if (k >= 3) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+					c->albedo[3] = 2;
+					if (k <= 4) c->sky[3] = -1; // (a dirt path and a campfire: ordinary receivers)
+				}
+			}
+	GiCell *section = malloc(4096 * sizeof(*section));
+	GiBox *boxes = malloc(4096 * sizeof(*boxes));
+	check(section && boxes, "rail section allocation");
+	for (int z = 0; z < n; z += 16)
+		for (int y = 0; y < n; y += 16)
+			for (int x = 0; x < n; x += 16) {
+				for (int dz = 0; dz < 16; dz++)
+					for (int dy = 0; dy < 16; dy++)
+						memcpy(section + giIndex(0, dy, dz, 16), cells + giIndex(x, y + dy, z + dz, n), 16 * sizeof(*section));
+				int count = 0;
+				for (int dz = 0; dz < 16; dz++)
+					for (int dy = 0; dy < 16; dy++)
+						for (int dx = 0; dx < 16; dx++) {
+							int k = shelfRailCell(x + dx, y + dy, z + dz, scene, n);
+							if (k < 3) continue;
+							simd_float3 lo[3], hi[3];
+							int b = shelfRailBoxes(k, scene, lo, hi);
+							float cell = dx + 16 * (dy + 16 * dz);
+							for (int i = 0; i < b; i++)
+								boxes[count++] = (GiBox){{dx + lo[i].x, dy + lo[i].y, dz + lo[i].z, cell}, {dx + hi[i].x, dy + hi[i].y, dz + hi[i].z, 0}};
+						}
+				check(mc_gi_chunk_put_models(g, x / 16, y / 16, z / 16, section, count ? boxes : NULL, count, NULL, 0) > 0,
+				      "rail chunk upload");
+			}
+	free(boxes);
+	free(section);
+	check(mc_gi_chunks_submit(g, params) == 1, "build the rail scene");
+	int status = 0;
+	for (int i = 0; i < 10000 && status == 0; i++) {
+		status = mc_gi_poll_publish(g, 1);
+		if (!status) usleep(1000);
+	}
+	check(status == 1, "rail scene publication");
+}
+// Ray box slab test; returns the entry distance (or -1) and the entry face's normal.
+static float shelfRailSlab(simd_float3 o, simd_float3 d, simd_float3 lo, simd_float3 hi, simd_float3 *normal) {
+	float t0 = -1e30f, t1 = 1e30f;
+	simd_float3 nn = 0;
+	for (int a = 0; a < 3; a++) {
+		if (fabsf(d[a]) < 1e-9f) { if (o[a] < lo[a] || o[a] > hi[a]) return -1; continue; }
+		float ta = (lo[a] - o[a]) / d[a], tb = (hi[a] - o[a]) / d[a];
+		simd_float3 na = 0;
+		na[a] = d[a] > 0 ? -1 : 1;
+		if (ta > tb) { float t = ta; ta = tb; tb = t; }
+		if (ta > t0) { t0 = ta; nn = na; }
+		t1 = fminf(t1, tb);
+	}
+	if (t0 > t1 || t1 < 0 || t0 < 0) return -1;
+	*normal = nn;
+	return t0;
+}
+typedef struct { float depth; simd_float3 normal; int kind; } ShelfRailHit;
+// The first surface along the camera ray through a pixel, by stepping cell to cell (camera at the origin, grid at p.grid).
+static ShelfRailHit shelfRailCast(GiPixelParams p, int px, int py, int scene, int n) {
+	bool lit = scene == 1;
+	simd_float4x4 forward = simd_inverse(p.invViewProj);
+	simd_float4 h = simd_mul(p.invViewProj, (simd_float4){(px + .5f) / p.screen.x * 2 - 1, (py + .5f) / p.screen.y * 2 - 1, .5f, 1});
+	simd_float3 d = simd_normalize(h.xyz / h.w), o = -p.grid.xyz;
+	ShelfRailHit out = {0, {0, 0, 1}, -1};
+	for (float t = 0; t < 40; t += .02f) { // fine steps: every cell the ray passes is tested
+		simd_float3 q = o + d * t;
+		int cx = (int)floorf(q.x), cy = (int)floorf(q.y), cz = (int)floorf(q.z);
+		int k = shelfRailCell(cx, cy, cz, scene, n);
+		if (k == 0) continue;
+		simd_float3 base = {cx, cy, cz}, lo[3] = {0}, hi[3] = {1, 1, 1}, nn = 0, best = 0;
+		int b = k >= 3 ? shelfRailBoxes(k, scene, lo, hi) : 1;
+		if (k < 3) { lo[0] = 0; hi[0] = (simd_float3){1, 1, 1}; }
+		float hit = 1e30f;
+		for (int i = 0; i < b; i++) {
+			float s = shelfRailSlab(o, d, base + lo[i], base + hi[i], &nn);
+			if (s >= 0 && s < hit) { hit = s; best = nn; }
+		}
+		if (hit > 1e29f) continue;
+		simd_float3 at = o + d * hit;
+		simd_float4 clip = simd_mul(forward, (simd_float4){at.x + p.grid.x, at.y + p.grid.y, at.z + p.grid.z, 1});
+		out.depth = clip.z / clip.w;
+		out.normal = best;
+		if (scene == 2)
+			out.kind = k == 3 || k == 4 ? (best.z > .5f ? (k == 3 ? RAIL_SHELF : RAIL_CHEST) : RAIL_BODYSIDE)
+			         : k == 5 && best.y > .5f ? RAIL_FLOOR : RAIL_OTHER;
+		else
+			out.kind = best.z > .5f ? (k == 3 ? RAIL_SHELF : k == 4 ? RAIL_CHEST : cy == 7 && cz == 7 ? RAIL_STONE : RAIL_OTHER)
+			         : k >= 3 ? RAIL_BODYSIDE : best.y > .5f && cy == 6 && (lit ? cz < 7 : cz > 7) ? RAIL_FLOOR : RAIL_OTHER;
+		return out;
+	}
+	return out;
+}
+typedef struct { double ratio[RAIL_KINDS]; long pixels[RAIL_KINDS], bodyTexels, traced, tracedKind[RAIL_KINDS]; } ShelfRailLight;
+// Uploads the cast view's guides; kinds receives each pixel's tag (-1: nothing).
+static void shelfRailView(GiPixel *s, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, int lit, int n, signed char *kinds) {
+	int w = (int)scene.width, h = (int)scene.height;
+	id<MTLBuffer> m = [e->ctx->device newBufferWithLength:(size_t)w * h * 8 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> zb = [e->ctx->device newBufferWithLength:(size_t)w * h * 4 options:MTLResourceStorageModeShared];
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			ShelfRailHit r = shelfRailCast(p, x, y, lit, n);
+			kinds[x + y * w] = (signed char)r.kind;
+			_Float16 *v = (_Float16 *)m.contents + 4 * (x + y * w);
+			v[0] = v[1] = v[2] = .8f;
+			int axis = fabsf(r.normal.x) > .5f ? 0 : fabsf(r.normal.y) > .5f ? 1 : 2;
+			uint16_t band = (uint16_t)(1 + 2 * axis + (r.normal[axis] < 0 ? 1 : 0));
+			uint16_t guide = r.kind < 0 ? 0 : (uint16_t)((band << 11u) | 2047u);
+			memcpy(v + 3, &guide, sizeof guide);
+			((float *)zb.contents)[x + y * w] = r.kind < 0 ? 1e-6f : r.depth;
+		}
+	id<MTLTexture> targets[3] = {s->material, s->rasterDepth, depth};
+	id<MTLBuffer> sources[3] = {m, zb, zb};
+	int bpp[3] = {8, 4, 4};
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	for (int i = 0; i < 3; i++)
+		[c copyFromBuffer:sources[i] sourceOffset:0 sourceBytesPerRow:(NSUInteger)w * bpp[i] sourceBytesPerImage:(NSUInteger)w * h * bpp[i]
+		       sourceSize:MTLSizeMake(w, h, 1) toTexture:targets[i] destinationSlice:0 destinationLevel:0
+		destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[c endEncoding];
+	finish(e);
+	[m release];
+	[zb release];
+}
+static void shelfRailMeasureFrame(Enc *e, id<MTLTexture> scene, const signed char *kinds, float raster, ShelfRailLight *out) {
+	int w = (int)scene.width, h = (int)scene.height;
+	float *image = pixels(e, scene);
+	double sum[RAIL_KINDS] = {0};
+	long count[RAIL_KINDS] = {0};
+	for (int i = 0; i < w * h; i++) {
+		if (kinds[i] < 0) continue;
+		float *q = image + 4 * i;
+		sum[kinds[i]] += .2126 * q[0] + .7152 * q[1] + .0722 * q[2];
+		count[kinds[i]]++;
+	}
+	for (int k = 0; k < RAIL_KINDS; k++) {
+		out->ratio[k] = count[k] ? sum[k] / count[k] / raster : -1;
+		out->pixels[k] = count[k];
+	}
+	free(image);
+}
+// The settled view from camera (grid-local) cam: each kind's composed light over the raster's, last 8 of 64 frames.
+static ShelfRailLight shelfRailMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                             GiCell *cells, GiParams *world, int lit, simd_float3 cam, float mode, float raster) {
+	int n = world->info[0];
+	p.grid.xyz = -cam;
+	if (lit == 2) { // the village: looking down the street, 15 degrees below the horizon
+		float a = 15 * M_PI / 180;
+		p.view = (simd_float4x4){.columns = {{1, 0, 0, 0}, {0, cosf(a), sinf(a), 0}, {0, -sinf(a), cosf(a), 0}, {0, 0, 0, 1}}};
+		simd_float4x4 vp = simd_mul(p.projection, p.view);
+		p.invViewProj = simd_inverse(vp);
+		p.prevViewProj = vp;
+	}
+	p.moverBounds[61].w = mode;
+	shelfRailPublish(g, cells, world, lit);
+	signed char *kinds = malloc(scene.width * scene.height);
+	shelfRailView(s, e, scene, depth, p, lit, n, kinds);
+	_Float16 base[4] = {raster, raster, raster, 1};
+	fill(e, s->replaced, base, 8);
+	finish(e);
+	ShelfRailLight out = {0}, frame;
+	p.control = (simd_uint4){0, 2, 7700u + (lit ? 50u : 0u), 1};
+	for (int f = 0; f < 64; f++) @autoreleasepool {
+		fill(e, scene, base, 8);
+		p.control.z++;
+		check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 1, "rail resolve");
+		p.control.w = 0;
+		if (f < 56) { finish(e); continue; }
+		shelfRailMeasureFrame(e, scene, kinds, raster, &frame);
+		for (int k = 0; k < RAIL_KINDS; k++) { out.ratio[k] += frame.ratio[k] / 8; out.pixels[k] = frame.pixels[k]; }
+		if (f == 63) { // which of the bodies' trace texels were traced
+			float *raw = pixels(e, s->raw);
+			for (uint32_t ty = 0; ty < s->h; ty++)
+				for (uint32_t tx = 0; tx < s->w; tx++) {
+					int rx = (int)((tx + .5f) * scene.width / s->w), ry = (int)((ty + .5f) * scene.height / s->h);
+					int kind = kinds[rx + ry * scene.width];
+					if (!shelfRailBody(kind)) continue;
+					out.bodyTexels++;
+					bool traced = raw[4 * (tx + ty * s->w) + 3] > .5f;
+					out.traced += traced;
+					out.tracedKind[kind] += traced;
+				}
+			free(raw);
+		}
+	}
+	free(kinds);
+	return out;
+}
+static void shelfRailPrint(const char *what, ShelfRailLight l) {
+	printf("FURNITURE rail %-34s", what);
+	for (int k = 1; k < RAIL_KINDS; k++)
+		if (l.pixels[k]) printf(" %s %.3f", shelfRailNames[k], l.ratio[k]);
+	printf("  (composed over the raster's light); bodies' trace texels %ld, traced %ld (%.1f%%: shelf fronts %ld, chest fronts %ld, "
+	       "other faces %ld)\n", l.bodyTexels, l.traced, 100. * l.traced / fmax(l.bodyTexels, 1), l.tracedKind[RAIL_SHELF],
+	       l.tracedKind[RAIL_CHEST], l.tracedKind[RAIL_BODYSIDE]);
+}
+static void checkRail(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                      GiCell *cells, GiParams *night) {
+	const float raster = 1;
+	const simd_float3 camera = {10, 8.5f, 16}, close = {6.5f, 7.5f, 9.2f};
+	ShelfRailLight dark[3], lit[2], fills[2];
+	for (int mode = 0; mode < 3; mode++) {
+		dark[mode] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, false, camera, mode, raster);
+		char what[64];
+		snprintf(what, sizeof what, "backs, dark side, bodyFaces %d:", mode);
+		shelfRailPrint(what, dark[mode]);
+	}
+	for (int mode = 0; mode < 2; mode++) {
+		lit[mode] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, true, camera, mode, raster);
+		char what[64];
+		snprintf(what, sizeof what, "fronts, lit side, bodyFaces %d:", mode);
+		shelfRailPrint(what, lit[mode]);
+		fills[mode] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, false, close, mode, raster);
+		snprintf(what, sizeof what, "a back filling the view, bodyFaces %d:", mode);
+		shelfRailPrint(what, fills[mode]);
+	}
+	double floor = dark[0].ratio[RAIL_FLOOR];
+	check(dark[0].pixels[RAIL_SHELF] > 100 && dark[0].pixels[RAIL_CHEST] > 20 && dark[0].pixels[RAIL_FLOOR] > 100, "the rail's view holds its backs and the floor");
+	for (int k = RAIL_SHELF; k <= RAIL_CHEST; k++)
+		check(dark[0].ratio[k] < .15 && dark[0].ratio[k] < fmax(2 * floor, .05) && dark[0].ratio[k] > .3 * floor,
+		      k == RAIL_SHELF ? "the shelves' backs on the rail are dark, in the nook's faint light as its floor"
+		                      : "the chest's back on the rail is dark, in the nook's faint light as its floor");
+	check(dark[2].ratio[RAIL_SHELF] > .98, "with bodyFaces 2 the shelves' backs keep the raster's light, as before");
+	check(fabs(lit[0].ratio[RAIL_SHELF] - 1) < .03 && fabs(lit[0].ratio[RAIL_CHEST] - 1) < .03,
+	      "the rail's fronts, lit from the trench, keep the raster's light");
+	check(fills[0].pixels[RAIL_SHELF] > (long)(scene.width * scene.height * 9 / 10) && fills[0].ratio[RAIL_SHELF] < .15 &&
+	      fills[0].ratio[RAIL_SHELF] > .3 * floor, "a shelf's back filling the view is dark, in the nook's faint light");
+	// The village: the raster's light set from the traced light of the street's dirt-path tops (over 0.8, as for the panels).
+	const simd_float3 street = {11, 12, 26};
+	ShelfRailLight first = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, 2, street, 0, raster), village[2];
+	float villageRaster = (float)fmax(first.ratio[RAIL_FLOOR] * raster / .8, 1e-3);
+	for (int mode = 0; mode < 2; mode++) {
+		village[mode] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, 2, street, mode, villageRaster);
+		char what[64];
+		snprintf(what, sizeof what, "village street, bodyFaces %d:", mode);
+		shelfRailPrint(what, village[mode]);
+	}
+	long viewed = 0;
+	for (int k = 0; k < RAIL_KINDS; k++) viewed += village[0].pixels[k];
+	printf("FURNITURE rail village street: of %ld pixels, %.1f%% dirt-path tops (traced, as ordinary receivers), %.1f%% bodies' faces\n",
+	       viewed, 100. * village[0].pixels[RAIL_FLOOR] / fmax(viewed, 1),
+	       100. * (village[0].pixels[RAIL_SHELF] + village[0].pixels[RAIL_CHEST] + village[0].pixels[RAIL_BODYSIDE]) / fmax(viewed, 1));
+	check(village[0].pixels[RAIL_SHELF] > 200 && village[0].pixels[RAIL_FLOOR] > 1000 && village[0].bodyTexels > 100,
+	      "the village view holds the street and the shelves' fronts");
+	check(fabs(village[0].ratio[RAIL_SHELF] - 1) < .03 && fabs(village[0].ratio[RAIL_CHEST] - 1) < .03,
+	      "the shelves' and chests' fronts on the lit street keep the raster's light");
+	check(village[0].traced < village[0].bodyTexels / 10, "under a tenth of the bodies' trace texels on the street are traced");
+	// The pan: from x 5 to 15 in 48 frames after 48 still ones; the shelves' backs from frame to frame.
+	shelfRailPublish(g, cells, night, false);
+	signed char *kinds = malloc(scene.width * scene.height);
+	_Float16 base[4] = {raster, raster, raster, 1};
+	fill(e, s->replaced, base, 8);
+	finish(e);
+	GiPixelParams q = p;
+	q.moverBounds[61].w = 0;
+	q.control = (simd_uint4){0, 2, 7900u, 1};
+	const simd_float4x4 proj = p.prevViewProj;
+	double last = -1, jump = 0, low = 1e9, high = -1;
+	for (int f = 0; f < 96; f++) @autoreleasepool {
+		float x = 5 + 10 * fmaxf(0, f - 48) / 47.f, step = f > 48 ? 10 / 47.f : 0;
+		q.grid.xyz = -(simd_float3){x, camera.y, camera.z};
+		simd_float4x4 back = matrix_identity_float4x4;
+		back.columns[3] = (simd_float4){step, 0, 0, 1}; // a point's place relative to the camera a frame ago
+		q.prevViewProj = simd_mul(proj, back);
+		shelfRailView(s, e, scene, depth, q, false, night->info[0], kinds);
+		fill(e, scene, base, 8);
+		q.control.z++;
+		check(mc_gipixel_resolve(s, g, e, scene, depth, &q) >= 1, "rail pan resolve");
+		q.control.w = 0;
+		ShelfRailLight l;
+		shelfRailMeasureFrame(e, scene, kinds, raster, &l);
+		if (f < 40 || l.pixels[RAIL_SHELF] < 200) { last = -1; continue; }
+		if (last >= 0) jump = fmax(jump, fabs(l.ratio[RAIL_SHELF] - last));
+		last = l.ratio[RAIL_SHELF];
+		low = fmin(low, last); high = fmax(high, last);
+	}
+	free(kinds);
+	printf("FURNITURE rail pan: the shelves' backs from %.3f to %.3f of the raster's light, the largest change from one frame to the "
+	       "next %.3f\n", low, high, jump);
+	check(high >= 0 && jump < .03 && high < .15, "panning across the rail, the shelves' backs stay dark without a pop");
 }

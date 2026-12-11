@@ -324,7 +324,9 @@ final class ShadeChunkGi {
 			// A fallback body is marked sky.w -1 (giFallbackBody, ptgi.metal) where nothing else uses sky.w (an emission mask's
 			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light as far as the traced
 			// light beside them supports it (giBodyFaces) and a surface inside its boxes traces from outside them.
-			if (bodied && cells.getFloat(off + 28) == 0 && cells.getFloat(off + 140) <= 0) cells.putFloat(off + 28, -1);
+			// A body that is one box over its whole cell from the floor up (a dirt path, farmland, a campfire, a bed, a
+			// stonecutter) is its model's own shape: an ordinary receiver, traced like a slab, and no mark.
+			if (bodied && !floorSlab(shape) && cells.getFloat(off + 28) == 0 && cells.getFloat(off + 140) <= 0) cells.putFloat(off + 28, -1);
 			else if (ShadeGiMaterials.water(block)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) {
 				ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
@@ -453,6 +455,10 @@ final class ShadeChunkGi {
 			out[i++] = (float)box.maxX; out[i++] = (float)box.maxY; out[i++] = (float)box.maxZ;
 		}
 		return out;
+	}
+	// One box over the whole cell from its floor up: x and z 0 to 1, y from 0.
+	static boolean floorSlab(float[] boxes) {
+		return boxes.length == 6 && boxes[0] == 0 && boxes[1] == 0 && boxes[2] == 0 && boxes[3] == 1 && boxes[5] == 1;
 	}
 	// A body's random offset keeps its boxes inside the cell. For the shapes above the offset is zero and this changes nothing.
 	private static float inside(float v) { return Math.clamp(v, 0f, 1f); }

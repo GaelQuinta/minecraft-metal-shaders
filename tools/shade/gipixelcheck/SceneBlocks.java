@@ -74,7 +74,7 @@ public final class SceneBlocks {
 				else if (ShadeFoliage.rootedPlant(s)) c = "plant (meadow switch)";
 				else if (ShadeChunkGi.shape(s, empty, BlockPos.ZERO).length > 0) c = "shape";
 				else if (body.length > 0) {
-					c = "body";
+					c = ShadeChunkGi.floorSlab(body) ? "body, a floor slab traced as its own shape" : "body";
 					maxBoxes = Math.max(maxBoxes, body.length / 6);
 					for (float v : body) inside &= v >= 0 && v <= 1;
 					emitterBody |= s.getLightEmission() > 0;
@@ -97,7 +97,8 @@ public final class SceneBlocks {
 		check(maxBoxes <= 16 && inside, "every body has at most 16 boxes (" + maxBoxes + "), all inside its cell");
 		check(!emitterBody, "no light source has a body (its point light would sit inside it)");
 		check(!glassBody, "no glass has a body");
-		var body = blocks.getOrDefault("body", new TreeSet<>());
+		var body = new TreeSet<String>(blocks.getOrDefault("body", new TreeSet<>()));
+		body.addAll(blocks.getOrDefault("body, a floor slab traced as its own shape", new TreeSet<>()));
 		for (String n : new String[] {"chest", "red_bed", "anvil", "hopper", "cauldron", "lectern", "composter", "dirt_path",
 			"farmland", "bell", "grindstone", "stonecutter", "decorated_pot", "pointed_dripstone", "skeleton_skull", "flower_pot", "cake", "shulker_box", "barrel"})
 			if (BuiltInRegistries.BLOCK.containsKey(net.minecraft.resources.Identifier.withDefaultNamespace(n)))

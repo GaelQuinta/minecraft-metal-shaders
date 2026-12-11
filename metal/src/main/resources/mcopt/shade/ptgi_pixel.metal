@@ -86,9 +86,9 @@ static uint2 giChooseGrazingRaster(uint2 center, uint2 xy, texture2d<half> mater
 
 // A baked model can own art on the other side of a voxel boundary. Both the
 // adaptive selection and the actual path origin use the same pair of cells.
-// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces are not traced and
-// compose from the traced light around them (gi_pixel_compose), 1 they are traced like any receiver (the earlier, dearer
-// way), 2 they keep the raster's light whatever the trace finds (before either).
+// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces compose from the
+// traced light of the receivers beside them, traced themselves only where there are none (giBodyNeighbour), 1 they are
+// traced like any receiver (the dearer way), 2 they keep the raster's light whatever the trace finds (before either).
 static int giBodyFaces(constant GiPixelParams &p) {
 	float m = p.moverBounds[61].w;
 	return m > 1.5 ? 2 : m > .5 ? 1 : 0;
@@ -105,9 +105,63 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 		return true;
 	}
 	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
-	// A fallback body's boxes are not its model's faces: those are not traced (bodies: they are, mcopt.shade.ptgi.test.bodyFaces
-	// 1) and compose from the traced light around them (giBodyFaces, gi_pixel_compose).
+	// A fallback body's boxes are not its model's faces: those are receivers only with bodies (giBodyFaces, gi_pixel_trace:
+	// not every one is traced) and compose from the traced light beside them (gi_pixel_compose).
 	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && (bodies || !giFallbackBody(back));
+}
+
+// A fallback body's face is lit from the traced light of the ordinary receivers beside it on screen (bodyFaces 0): the trace
+// grid's texels at GI_BODY_TAPS places around it, eight directions at 0.5, then 1, then 1.75 blocks (composition stops at the third that counts) (giBodyFootprint: blocks per
+// trace texel at the face). A texel counts (giBodyNeighbour) where the raster there is an ordinary terrain receiver (not a
+// fallback body's face, a glowing block's, an entity, a plant or foliage) whose open cell is the cell the face looks into across its body's
+// cell face (for a face recessed inside the cell, a shelf's compartment, the cell in front of the body, not the recess) or
+// one next to that one, in front of that cell face, or beside the body facing the same way with a full block behind it (the
+// wall a shelf stands against): light that reaches it reaches the face's side of the body, and nothing seen past the body
+// (beyond a rail, over its top) counts. gi_pixel_trace traces the face itself where none counts, from
+// its body's cell face (giBodyFront); composition reads them.
+constant int GI_BODY_TAPS = 24;
+constant float2 giBodyRing[8] = {float2(1, 0), float2(.7071, .7071), float2(0, 1), float2(-.7071, .7071), float2(-1, 0),
+                                 float2(-.7071, -.7071), float2(0, -1), float2(.7071, -.7071)};
+static float giBodyFootprint(float2 pixel, float z, float3 position, constant GiPixelParams &p) {
+	return length(giUnproject(pixel + float2(1, 0), z, p) - position) * p.screen.x / p.screen.z;
+}
+static int2 giBodyTap(int i, float2 q, float footprint) {
+	float reach = i < 8 ? .5 : i < 16 ? 1. : 1.75;
+	return int2(floor(q + giBodyRing[i & 7] * clamp(reach / max(footprint, 1e-4), 1.0, 96.0)));
+}
+template <typename Material>
+static bool giBodyNeighbour(int2 c, float3 position, float3 n, Material material, texture2d<float, access::read> rasterDepth,
+                            constant GiPixelParams &p, GiGrid cells, thread uint2 &at) {
+	if (any(c < 0) || any(c >= int2(p.screen.zw))) return false;
+	at = min(uint2((float2(c) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	GiGuide g = giUnpackGuide(material.read(at).a);
+	if (g.coverage <= 0 || g.entity || g.plant || g.far || g.mirror || g.foliage) return false;
+	float depth = rasterDepth.read(at).x;
+	if (!(depth > 0)) return false;
+	float3 there = giUnproject(float2(at) + .5, depth, p);
+	int side = int(p.grid.w);
+	float3 local = position - p.grid.xyz, near = there - p.grid.xyz;
+	int3 solid = int3(floor(near - g.normal * .03)), air = int3(floor(near + g.normal * .03));
+	if (any(min(solid, air) < 0) || any(max(solid, air) >= side) || !giTerrainReceiver(cells, side, false, solid, air)) return false;
+	// (not a glowing block's face: its own glow is no measure of the light arriving)
+	if (any(cells[giIndex(uint3(solid), side)].emission.rgb > 0)) return false;
+	int3 body = int3(floor(local - n * .03)), open = body + int3(n);
+	if (any(abs(air - open) > 1)) return false;
+	float ahead = dot(float3(air - body), n);
+	if (ahead >= 1) return true;
+	// Beside the body in its own layer: a surface facing the same way whose open cell is closed behind (a wall the shelf
+	// stands against), so its light comes from the face's side alone; not the top of a rail, open to both sides.
+	if (ahead < 0 || dot(g.normal, n) < .99) return false;
+	int3 behind = air - int3(n);
+	return all(behind >= 0) && all(behind < side) && cells[giIndex(uint3(behind), side)].albedo.w == 1;
+}
+// Where a fallback body's face is traced itself: its rays start on its body's cell face, in front of the recess it may lie in
+// (a shelf's compartment, shaded by its own ledges, would otherwise judge the light on the body's side by less than reaches
+// it), as the receivers beside it that composition reads would.
+static float3 giBodyFront(float3 local, float3 n) {
+	int3 body = int3(floor(local - n * .03));
+	float3 face = float3(body) + max(n, 0.0);
+	return local + n * (max(dot(face - local, n), 0.0) + .003);
 }
 
 // Immutable registry of baked rectangle bounds in units of 1/32768 block.
@@ -210,7 +264,7 @@ static uint2 giReceiverRaster(uint2 centerRaster, uint2 xy, texture2d<half> mate
 		float3 local = giUnproject(float2(raster) + .5, rasterDepth.read(raster).x, p) - p.grid.xyz;
 		int3 back = int3(floor(local - face * .03)), front = int3(floor(local + face * .03));
 		int side = int(p.grid.w);
-		if (any(min(back, front) < 0) || any(max(back, front) >= side) || !giTerrainReceiver(cells, side, false, back, front, giBodyFaces(p) == 1)) {
+		if (any(min(back, front) < 0) || any(max(back, front) >= side) || !giTerrainReceiver(cells, side, false, back, front)) {
 			raster = centerRaster;
 		} else if (!giAdaptiveFootprint(p)) {
 			device const GiCell &cell = cells[giIndex(uint3(back), side)];
@@ -339,7 +393,18 @@ kernel void gi_pixel_trace(
 		}
 	}
 	if (valid && !guide.entity && !guide.plant)
-		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) == 1);
+		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) != 2);
+	// A fallback body's face is traced with bodyFaces 1, and with 0 only where no receiver beside it gives composition its
+	// light (giBodyNeighbour).
+	bool bodyFace = valid && !guide.entity && !guide.plant && giFallbackBody(cells[giIndex(uint3(solid), side)]);
+	if (bodyFace && giBodyFaces(p) == 0) {
+		float2 q = float2(xy) + .5;
+		float footprint = giBodyFootprint(float2(raster) + .5, z, position, p);
+		for (int i = 0; i < GI_BODY_TAPS && valid; i++) {
+			uint2 at;
+			valid = !giBodyNeighbour(giBodyTap(i, q, footprint), position, n, material, rasterDepth, p, cells, at);
+		}
+	}
 	float3 translation = guide.plant								? bladeMotion
 						 : valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p)
 																	: float3(0);
@@ -435,7 +500,7 @@ kernel void gi_pixel_trace(
 		}
 		youngTraced = samples;
 		float3 rasterNormal = n;
-		float3 origin = giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
+		float3 origin = bodyFace ? giBodyFront(local, n) : giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
 		// The reuse pass would test its neighbours' samples from the surface, inside the boxes: such a receiver keeps its own.
 		if (any(origin != local + n * .003)) reservoirs = false;
 		GiPortalGuide aperture = {};
