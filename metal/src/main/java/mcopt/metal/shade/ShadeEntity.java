@@ -108,7 +108,8 @@ public final class ShadeEntity {
 
 	private static String receiverLibrary() {
 		String l = receiverLibrary;
-		if (l == null) receiverLibrary = l = ShadeMsl.prelude() + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
+		if (l == null) receiverLibrary = l = ShadeMsl.prelude() + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("shade_selflit.metal") + "\n"
+			+ ShadeMsl.resource("shade_entity.metal") + "\n";
 		return l;
 	}
 
@@ -120,7 +121,7 @@ public final class ShadeEntity {
 		String l = library;
 		if (l == null) library = l = ShadeMsl.prelude()
 			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
-			+ ShadeMsl.resource("shade_entity.metal") + "\n";
+			+ ShadeMsl.resource("shade_selflit.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
 		return l;
 	}
 
@@ -258,6 +259,7 @@ public final class ShadeEntity {
 		String fogV = hasFog ? "float4(" + fog.group(1) + ".FogEnvironmentalStart, " + fog.group(1) + ".FogEnvironmentalEnd, " + fog.group(1)
 			+ ".FogRenderDistanceStart, " + fog.group(1) + ".FogRenderDistanceEnd)" : "float4(1e6, 1e6, 1e6, 1e6)";
 		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
+			+ "float4(in.texCoord0, float(Sampler0.get_width()), float(Sampler0.get_height())), " // (shade_selflit.metal: the glow squid's look is per texel)
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
 			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
 			+ (capture ? ", gi" : "") + ");\n    ";

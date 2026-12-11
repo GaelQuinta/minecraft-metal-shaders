@@ -80,8 +80,11 @@ struct ShadeFrame {
 	float4 weather;             // 880  x rain 0..1, y thunder 0..1, z night vision 0..1, w star brightness
 	float4 jitter;              // 896  xy NDC jitter in proj this frame, zw last frame's (0 without TAA)
 	float4 atmosphere;          // 912  x sun intensity, y moon intensity, z Mie amount (haze, rain), w sky brightness multiplier
-	float4 ambientToward;       // 928  rgb sky (+ half the ground's) light on a vertical face turned toward the sun's azimuth (shadeSkyAxis), w 0
-	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w 0
+	float4 ambientToward;       // 928  rgb sky (+ half the ground's) light on a vertical face turned toward the sun's azimuth (shadeSkyAxis),
+	                            //      w (mcopt.shade.glowSquid) three bytes, shadeLane3: the green patches' amount, the body's opacity
+	                            //      under the world's light, the blur behind its clear body (shade_selflit.metal)
+	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w (mcopt.shade.glowSquid.openSky)
+	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky
 	int4 flags;                 // 960  x dimension (0 overworld, 1 nether / no sky, 2 end), y fog type (0 air, 1 water, 2 lava, 3 powder snow),
 	                            //      z shadows enabled (0/1), w debug mode (0 off, 1 shadow map, 2 normals, 3 lighting only)
 	int4 flags2;                // 976  x frame index (wraps), y underwater (0/1), z cascade count, w sky light at the camera (0..15)

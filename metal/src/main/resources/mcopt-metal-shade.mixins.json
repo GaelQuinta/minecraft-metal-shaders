@@ -18,7 +18,10 @@
 		"ShadeWindowMixin",
 		"ShadeWindowAccessor",
 		"ShadePbrSpritesMixin",
-		"ShadeWeatherRendererMixin"
+		"ShadeWeatherRendererMixin",
+		"ShadeSelfLitMixin",
+		"ShadeGlowSquidMixin",
+		"ShadeGlowParticleMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1
