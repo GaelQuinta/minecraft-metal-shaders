@@ -10,7 +10,7 @@
 // (after the last reader) traces the nodes they listed. The cache's two encoders are timed as GI_TIME_CACHE.
 // Until a pipeline with the cache is built, its pass runs as with the switch off.
 enum {
-	GI_CACHE_LIST = 1 << 16,    // nodes the readers list for the feed in a frame
+	GI_CACHE_LIST = 1 << 18,    // nodes the readers and the sweep list for the feed in a frame
 	GI_CACHE_YOUNG_PATHS = 4,   // paths a young node takes a frame from the feed (until GI_CACHE_FILLED samples)
 	GI_CACHE_SETTLED_SHARE = 8, // a settled node takes one in this many frames
 	GI_CACHE_MAX_AGE = 600,     // frames a node is kept unseen
@@ -32,17 +32,28 @@ enum {
 #define GI_CACHE_RELAX 32.f      // and within which they average over the edit window for GI_CACHE_EDIT_FRAMES frames
 #define GI_CACHE_UNSEEN 120      // frames unseen after which a node keeps at most GI_CACHE_FADED samples
 #define GI_CACHE_FADED 2.f
+// mcopt.shade.ptgi.test.lightCache.bounce (function constant 77, ray flag 33): a first-bounce vertex takes its node's bounce
+// part once it holds GI_CACHE_BOUNCE_CONFIDENT samples; one in GI_CACHE_BOUNCE_REFRESH traces on all the same and adds what
+// it finds. The bounce part keeps at least GI_CACHE_BOUNCE_LEAST samples (a mean over GI_CACHE_WINDOW frames above that).
+#define GI_CACHE_BOUNCE_CONFIDENT 32.f
+#define GI_CACHE_BOUNCE_REFRESH 16
+#define GI_CACHE_BOUNCE_LEAST 256.f
+#define GI_CACHE_BOUNCE_SPACING 2 // its lattice in quarter blocks: half a block (one node in four of the quarter lattice)
+// The refresh sweep: slots a frame listed for one path of the feed, so a node nobody reads follows what nobody announces.
+#define GI_CACHE_SWEEP 2048
 // GiCacheArgs and GiCacheResolve in ptgi_cache.metal.
 typedef struct {
-	uint64_t keys, nodes, list, reference;
+	uint64_t keys, nodes, list, reference, stats;
 	simd_int4 origin;
 	uint32_t buckets, frame, capacity, flags;
 	float level, confident;
 	uint32_t youngPaths, settledShare;
-	float thin, filled;
-	uint32_t unused[2];
+	float thin, filled, bounceConfident;
+	uint32_t bounceRefresh;
+	int32_t bounceSpacing;
+	uint32_t unused[3];
 } GiCacheArgs;
-_Static_assert(sizeof(GiCacheArgs) == 96, "GI light cache arguments ABI");
+_Static_assert(sizeof(GiCacheArgs) == 128, "GI light cache arguments ABI");
 typedef struct {
 	simd_float4 restartLow, restartHigh, relaxLow[4], relaxHigh[4], lamps[4];
 	uint32_t lampCount;
@@ -50,10 +61,11 @@ typedef struct {
 	uint32_t maxAge, clear;
 	float restartReach;
 	uint32_t unseen;
-	float faded, relaxReach;
+	float faded, relaxReach, bounceLeast;
+	uint32_t sweepFirst, sweepCount, unused;
 } GiCacheResolve;
-_Static_assert(sizeof(GiCacheResolve) == 272, "GI light cache resolve ABI");
-enum { GI_CACHE_NODE_BYTES = 48 }; // GiCacheNode
+_Static_assert(sizeof(GiCacheResolve) == 288, "GI light cache resolve ABI");
+enum { GI_CACHE_NODE_BYTES = 64 }; // GiCacheNode
 enum { GI_CACHE_NO_DEPOSITS = 1u, GI_CACHE_REFERENCE = 2u };
 typedef struct GiLightCache {
 	id<MTLBuffer> keys, nodes, list, sizes;
@@ -67,15 +79,18 @@ typedef struct GiLightCache {
 	GiChanges relax[4];    // the last geometry edits; minimum.w the frames they still shorten the window
 	GiCacheArgs args;      // this frame's
 	bool live;             // this frame has the table: the trace may deposit and the readers read
+	bool readers;          // this frame has readers that list nodes for the feed (mirrors, rough reflections)
 	bool cleared;          // test aid: the table was emptied this frame (why: clearReason)
 	const char *clearReason;
 	uint64_t bytes;
 } GiLightCache;
 
 // The switch and the level it is in (Java, every frame): a new level, or the switch going off, empties the table.
+// on: bit 0 the cache (mcopt.shade.ptgi.test.lightCache), bit 1 its bounce part read by the trace (.lightCache.bounce).
 void mc_gipixel_light_cache(GiPixel *s, int on, int world) {
 	if (!s) return;
-	s->lightCache = on != 0;
+	s->lightCache = (on & 1) != 0;
+	s->lightCacheBounce = (on & 3) == 3;
 	s->cacheWorld = world;
 }
 static void giCacheRelease(GiPixel *s) {
@@ -90,13 +105,31 @@ static void giCacheRelease(GiPixel *s) {
 	free(k);
 	s->cache = NULL;
 }
+// A test aid (the fixtures and replays only; 0 keeps the defaults): the bounce part's lattice in quarter blocks, the
+// samples it needs, one first-bounce vertex in how many refreshes it.
+static float giCacheTune[5]; // (3: the sweep's slots a frame, -1 none; 4: 1 leaves the feed out)
+// More of the test aid: the refresh sweep's slots a frame (-1 none) and whether the feed runs at all (for timing its parts).
+void mc_gipixel_light_cache_tune_passes(int sweep, int noFeed) {
+	giCacheTune[3] = (float)sweep;
+	giCacheTune[4] = (float)noFeed;
+}
+static id<MTLBuffer> giCacheStats; // a test aid: first-bounce vertices that read the bounce part, traced on, refreshed (mc_gipixel_light_cache_stats)
+void mc_gipixel_light_cache_stats(id<MTLBuffer> stats) {
+	[giCacheStats release];
+	giCacheStats = [stats retain];
+}
+void mc_gipixel_light_cache_tune(int spacing, float confident, int refresh) {
+	giCacheTune[0] = (float)spacing;
+	giCacheTune[1] = confident;
+	giCacheTune[2] = (float)refresh;
+}
 // The table's slots (in buckets of 8) for a grid side: 2^19 up to the 64-block scene, so a scene growing from 32 to 64
 // blocks keeps it; 2^20 for the 96-block scene.
 static uint32_t giCacheBuckets(int side) { return (side > 64 ? 1u << 20 : 1u << 19) / 8; }
 // What every cached value depends on beyond the scene: the bounce strength, the bounces, the light mode, and the switches
 // that change what a path finds (built-in materials, light through leaves and its share, the dimension's sky mode).
 static simd_float4 giCacheSignature(GiPixel *s, const GiPixelParams *p) {
-	return (simd_float4){p->settings.x, (float)p->control.y + 16.f * p->settings.w,
+	return (simd_float4){p->settings.x, (float)p->control.y + 16.f * p->settings.w + (s->lightCacheBounce ? 256.f : 0.f),
 	                     (s->materials ? 1.f : 0.f) + (s->leafLight ? 2.f : 0.f) + 4.f * p->sky.w, s->leafLight ? s->leafTransmit : 0.f};
 }
 static id<MTLComputePipelineState> giCachePipeline(GiPixel *s, NSString *name) {
@@ -167,7 +200,14 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 	GiCacheResolve r = {.window = GI_CACHE_WINDOW, .least = GI_CACHE_LEAST, .most = GI_CACHE_MOST, .editWindow = GI_CACHE_EDIT_WINDOW,
 	                    .editLeast = GI_CACHE_EDIT_LEAST, .maxAge = GI_CACHE_MAX_AGE, .clear = why != NULL,
 	                    .restartReach = GI_CACHE_REACH, .unseen = GI_CACHE_UNSEEN, .faded = GI_CACHE_FADED,
-	                    .relaxReach = GI_CACHE_RELAX};
+	                    .relaxReach = GI_CACHE_RELAX, .bounceLeast = GI_CACHE_BOUNCE_LEAST, .sweepCount = GI_CACHE_SWEEP};
+	r.sweepFirst = (uint32_t)((uint64_t)k->frame * GI_CACHE_SWEEP % ((uint64_t)k->buckets * 8));
+	// Only the mirrors and the rough reflections read what the feed keeps (the bounce part is the trace's own): without them
+	// in the frame neither the sweep nor the feed runs. (The feed's small dispatch costs its paths' latency, a few tenths of
+	// a millisecond, whatever their number.)
+	k->readers = s->reflections || s->roughReflections || s->materials || p->lightDir.w > .5f;
+	if (!k->readers) r.sweepCount = 0;
+	if (giCacheTune[3] != 0) r.sweepCount = giCacheTune[3] < 0 ? 0 : (uint32_t)giCacheTune[3];
 	if (why) {
 		k->cleared = true;
 		k->clearReason = why;
@@ -211,11 +251,23 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 	k->args = (GiCacheArgs){.keys = k->keys.gpuAddress, .nodes = k->nodes.gpuAddress, .list = k->list.gpuAddress,
 	                        .reference = k->nodes.gpuAddress, .origin = origin, .buckets = k->buckets, .frame = k->frame,
 	                        .capacity = GI_CACHE_LIST, .confident = GI_CACHE_CONFIDENT, .youngPaths = GI_CACHE_YOUNG_PATHS,
-	                        .settledShare = GI_CACHE_SETTLED_SHARE, .thin = GI_CACHE_THIN, .filled = GI_CACHE_FILLED};
+	                        .settledShare = GI_CACHE_SETTLED_SHARE, .thin = GI_CACHE_THIN, .filled = GI_CACHE_FILLED,
+	                        .bounceConfident = GI_CACHE_BOUNCE_CONFIDENT, .bounceRefresh = GI_CACHE_BOUNCE_REFRESH,
+	                        .bounceSpacing = GI_CACHE_BOUNCE_SPACING};
 	// The frame's light includes moving lights (the held torch, entity lights): what the trace finds then moves with them,
 	// so it adds nothing (the feed's paths leave them out).
 	if (p->moving.w > 0) k->args.flags |= GI_CACHE_NO_DEPOSITS;
+	if (giCacheStats) k->args.stats = giCacheStats.gpuAddress;
+	if (giCacheTune[0] > 0) k->args.bounceSpacing = (int32_t)giCacheTune[0];
+	if (giCacheTune[1] > 0) k->args.bounceConfident = giCacheTune[1];
+	if (giCacheTune[2] > 0) k->args.bounceRefresh = (uint32_t)giCacheTune[2];
 	k->args.level = simd_dot(p->sky.xyz, luminance) + simd_dot(p->sun.xyz, luminance);
+	{
+		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder]; // (this frame's list starts empty: the resolve's sweep fills it first)
+		blit.label = @"GI light cache list emptied";
+		[blit fillBuffer:k->list range:NSMakeRange(0, 4) value:0];
+		[blit endEncoding];
+	}
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_CACHE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
 	c.label = @"GI light cache resolve";
@@ -236,6 +288,7 @@ static GiRayFlags giCacheFlag(GiPixel *s) { return s->cache && s->cache->live ? 
 static void giCacheBind(GiPixel *s, id<MTLComputeCommandEncoder> c, NSUInteger index) {
 	GiLightCache *k = s->cache;
 	[c setBytes:&k->args length:sizeof(k->args) atIndex:index];
+	if (giCacheStats) [c useResource:giCacheStats usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 	[c useResource:k->keys usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 	[c useResource:k->nodes usage:MTLResourceUsageRead | MTLResourceUsageWrite];
 	[c useResource:k->list usage:MTLResourceUsageRead | MTLResourceUsageWrite];
@@ -287,7 +340,7 @@ static void giCacheFeedWith(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
 	[c release];
 }
 static void giCacheFeed(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, const GiScene *g) {
-	if (s->cache && s->cache->live) giCacheFeedWith(s, enc, cb, p, g, &s->cache->args, nil);
+	if (s->cache && s->cache->live && s->cache->readers && giCacheTune[4] == 0) giCacheFeedWith(s, enc, cb, p, g, &s->cache->args, nil);
 }
 // The table's memory in bytes, 0 while it does not exist (the fixtures' and the readout's).
 uint64_t mc_gipixel_light_cache_bytes(GiPixel *s) { return s && s->cache ? s->cache->bytes : 0; }

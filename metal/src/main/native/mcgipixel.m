@@ -69,7 +69,10 @@ enum : GiRayFlags {
 	GI_RAY_MIRROR_HITS = 1u << 7,
 	// mcopt.shade.ptgi.test.lightCache (mcgicache.h): the diffuse trace deposits into the light cache (function constant 75)
 	// and the polished, water and glass mirrors and the rough reflections read it (constant 76), set only then
-	GI_RAY_LIGHT_CACHE = 1ull << 32
+	GI_RAY_LIGHT_CACHE = 1ull << 32,
+	// mcopt.shade.ptgi.test.lightCache.bounce (mcgicache.h): the diffuse trace's first-bounce vertices read the cache's bounce
+	// part (function constant 77), set only then and only with GI_RAY_LIGHT_CACHE
+	GI_RAY_LIGHT_CACHE_BOUNCE = 1ull << 33
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
@@ -368,7 +371,7 @@ typedef struct {
 	bool materialsWanted, lookEmittersWanted;
 	struct GiHold *hold;
 	// mcopt.shade.ptgi.test.lightCache (mcgicache.h): the switch, the level from Java, and the table while on.
-	bool lightCache;
+	bool lightCache, lightCacheBounce;
 	int32_t cacheWorld;
 	struct GiLightCache *cache;
 } GiPixel;
@@ -676,6 +679,7 @@ static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_MIRROR_KERNEL && kernel != GI_ROUGH_KERNEL && kernel != GI_WATER_KERNEL &&
 	    kernel != GI_GLASS_KERNEL)
 		flags &= ~GI_RAY_LIGHT_CACHE;
+	if (kernel != GI_DIFFUSE_KERNEL || !(flags & GI_RAY_LIGHT_CACHE)) flags &= ~GI_RAY_LIGHT_CACHE_BOUNCE;
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT | GI_RAY_NO_ABSORBERS | GI_RAY_LOOK_CLOUD_SUN;
 	// The built-in materials (58) reach every kernel that evaluates an emitter's power (giAuthoredPower) and the highlights;
@@ -757,6 +761,10 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		bool on = true; // ptgi_cache.metal GI_CACHE_DEPOSIT and GI_CACHE_READ: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:75];
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:76];
+	}
+	if (flags & GI_RAY_LIGHT_CACHE_BOUNCE) {
+		bool on = true; // ptgi_cache.metal GI_CACHE_BOUNCE: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:77];
 	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
@@ -957,7 +965,8 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags fl
 	// as with the switch off.
 	// And the light cache (GI_RAY_LIGHT_CACHE): until its pipeline is ready nothing deposits or reads, as with the switch off.
 	GiRayFlags deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
-	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE);
+	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
+	                                                        GI_RAY_LIGHT_CACHE_BOUNCE);
 	if (deferred) {
 		GiRayPipeline *full = giRayDeferred(s, kernel, flags, NULL);
 		if (full) return full;
@@ -1942,7 +1951,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// The refraction preview bends the sun and the rays leaving water; without water in the volume there is nothing to bend.
 	if (s->refraction && g->absorbers.maximum.w) flags |= GI_RAY_REFRACT_LIGHT;
 	if (s->leafLight) flags |= GI_RAY_LEAF_LIGHT; // (GI_TEST_LEAF_LIGHT, cleared from the word before the trace)
-	if (cache) flags |= GI_RAY_LIGHT_CACHE;
+	if (cache) flags |= GI_RAY_LIGHT_CACHE | (s->lightCacheBounce && p->control.y >= 2 ? GI_RAY_LIGHT_CACHE_BOUNCE : 0);
 	// Sun mode 3 traces each receiver's window-sun donor in the path kernel; higher modes read the shared cache
 	// below, which falls back to mode 3 (and this variant) if its pass cannot run.
 	if (guide && p->sun.w > 2.5f && p->sun.w <= 3.5f && simd_any(p->sun.xyz > 0)) flags |= GI_RAY_LIVE_SOLAR;
@@ -2047,7 +2056,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	// (the polished mirrors below, in this encoder, read it at the same slot)
 	if (diffuse->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 26);
-	else flags &= ~GI_RAY_LIGHT_CACHE;
+	else flags &= ~(GI_RAY_LIGHT_CACHE | GI_RAY_LIGHT_CACHE_BOUNCE);
 	[c setBuffer:g->details offset:0 atIndex:10];
 	[c setBuffer:g->texels offset:0 atIndex:11];
 	[c setBuffer:(flags & GI_RAY_MIRROR_POINTS) ? g->mirrorLights : s->emptyActors offset:0 atIndex:23];

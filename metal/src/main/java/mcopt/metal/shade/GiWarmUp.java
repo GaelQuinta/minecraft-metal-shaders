@@ -201,6 +201,7 @@ public final class GiWarmUp {
 			| (ShadePixelGi.youngPaths() & 3) << 19 | (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 1 << 21 : 0) | (ShadePixelGi.youngPrior() > 0 ? 1 << 22 : 0)
 			| (feature(GiBudget.BOUNCE_REUSE) ? 1 << 23 : 0) | (water && Live.b(GiTestKey.MIRROR_MOBS, true) ? 1 << 24 : 0)
 			| (water && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 1 << 25 : 0) | (Live.b(ShadePixelGi.PANE_LIGHT, true) ? 1 << 26 : 0)
-			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 1 << 27 : 0);
+			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 1 << 27 : 0)
+			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && Live.b(ShadePixelGi.LIGHT_CACHE_BOUNCE, false) ? 1 << 28 : 0);
 	}
 }

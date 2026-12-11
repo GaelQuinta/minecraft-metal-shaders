@@ -373,6 +373,9 @@ public final class ShadePixelGi {
 	// read live, no option on the page yet. Its table holds the light at block faces across frames; the mirrors' off-screen
 	// hits and the rough reflections take their light from it where it is settled. A toggle keeps the lighting history.
 	static final String LIGHT_CACHE = "mcopt.shade.ptgi.test.lightCache";
+	// Its stage 2 (under the switch above, off by default, read live): the trace's first-bounce vertices take the cache's light
+	// for the rest of their path where it is settled, instead of tracing on (mcgicache.h). A toggle keeps the lighting history.
+	static final String LIGHT_CACHE_BOUNCE = LIGHT_CACHE + ".bounce";
 	// The level the cache holds light of (ShadePathGi, its identity): a new level (another world or dimension) empties it.
 	static int cacheWorld;
 	static float youngPrior() {
@@ -717,7 +720,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
-			Native.LIGHT_CACHE.invokeExact(state, Live.b(LIGHT_CACHE, false) ? 1 : 0, cacheWorld);
+			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (Live.b(LIGHT_CACHE_BOUNCE, false) ? 2 : 0), cacheWorld);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

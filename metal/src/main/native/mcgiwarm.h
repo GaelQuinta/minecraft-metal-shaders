@@ -38,6 +38,7 @@ enum {
 	GI_WARM_MIRROR_HITS = 1 << 25,  // the mirrors' history (120) and the glass half grid's upsample with it
 	GI_WARM_PANE = 1 << 26,         // light on glass panes: the light volume (default on)
 	GI_WARM_LIGHT_CACHE = 1 << 27,  // the light cache (mcgicache.h, a test switch): its readers' and feed's variants (75, 76)
+	GI_WARM_LIGHT_CACHE_BOUNCE = 1 << 28, // and its bounce part read by the trace (77)
 };
 enum { GI_WARM_MAX = 256, GI_WARM_COMPOSE = 0xffu };
 
@@ -61,6 +62,7 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	// The light cache's variants (GI_RAY_LIGHT_CACHE): each frame's trace and readers ask for them first, without them until
 	// they are ready; its feed kernel. (Its resolve and sizing pipelines are the render thread's, giWarmRenderThreadPipelines.)
 	GiRayFlags cache = features & GI_WARM_LIGHT_CACHE ? GI_RAY_LIGHT_CACHE : 0;
+	if (cache && (features & GI_WARM_LIGHT_CACHE_BOUNCE)) cache |= GI_RAY_LIGHT_CACHE_BOUNCE;
 	uint32_t base = (features & GI_WARM_SINGLE ? GI_RAY_SINGLE_PATH : 0) | (features & GI_WARM_PREPARED ? GI_RAY_PREPARED_RECEIVER : 0) |
 	                (features & GI_WARM_MATERIALS ? GI_RAY_MATERIALS : 0) | (features & GI_WARM_LIGHT_MEMORY ? GI_RAY_LIGHT_MEMORY : 0);
 	// Optional constants (giRayVariant): the frame uses the pipeline with them once ready, else the one without.

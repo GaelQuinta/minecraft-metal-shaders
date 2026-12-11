@@ -468,6 +468,10 @@ kernel void gi_pixel_trace(
 	bool youngSkipped = false;
 	uint youngTraced = 0;
 	float3 cacheLamp = 0; // GI_CACHE_DEPOSIT: the next-event share of light, for the light cache's lamp part
+	// GI_CACHE_BOUNCE: this 8x8 tile's first-bounce vertices trace on this frame and refresh their nodes (one tile in
+	// bounceRefresh a frame, turning with the frame)
+	bool cacheRefresh = GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE &&
+	                    (giHash((xy.x >> 3) | ((xy.y >> 3) << 16)) + p.control.z) % max(cache.bounceRefresh, 1u) == 0;
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -652,11 +656,13 @@ kernel void gi_pixel_trace(
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh);
 				} else {
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh);
 				}
 				light += weight * incoming;
 				daylight += weight * incomingDaylight;

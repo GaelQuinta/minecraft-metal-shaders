@@ -277,6 +277,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # them. Then the water mirror in motion with its off-screen hits from the cache: held with the history no more flicker
     # than the corner cache, in motion no more, and no further from the reference.
     step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=gabcf GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # Its bounce part (.lightCache.bounce): in four scenes the traced image no further from a converged reference, no noisier,
+    # the filtered frame changing no more held or strafing; the furnace room's closed form with two bounces at two bounce
+    # strengths; a torch removed and a wall placed followed as fast as today's path.
+    step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=hij GI_LIGHT_CACHE_REFERENCE_FRAMES=512 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     step --long --full GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=d GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.

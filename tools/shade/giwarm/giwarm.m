@@ -208,7 +208,7 @@ static void buildCompose(GiPixel *s, uint32_t key, const char *name) {
 // GiWarmUp.features for each quality level's knobs (GiBudget.LEVELS) and the defaults of everything else.
 static const char *levelNames[] = {"off", "performance", "balanced", "quality", "ultra"};
 // The play settings (a level number followed by p, e.g. warmed=3p) add youngPaths=true (more paths and skipping), c the light
-// cache (mcopt.shade.ptgi.test.lightCache, e.g. warmed=4c); the
+// cache (mcopt.shade.ptgi.test.lightCache, e.g. warmed=4c), b with its bounce part (.lightCache.bounce); the
 // physical lamp switches (look.lampPower, look.bounceAlbedo, look.nightSky) set no function constant.
 static uint32_t levelFeatures(int level) {
 	uint32_t f = GI_WARM_SINGLE | GI_WARM_PREPARED | GI_WARM_LOOK | GI_WARM_SOLAR | GI_WARM_YOUNG_CLAMP | GI_WARM_PANE;
@@ -319,7 +319,8 @@ int main(int argc, char **argv) {
 				// then a first world's preparation, every census record and the render-thread pipelines must come from the cache
 				int level = step[6] == '=' ? atoi(step + 7) : 4;
 				uint32_t features = levelFeatures(level) | (step[6] == '=' && strchr(step + 7, 'p') ? GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP : 0) |
-				                    (step[6] == '=' && strchr(step + 7, 'c') ? GI_WARM_LIGHT_CACHE : 0);
+				                    (step[6] == '=' && strchr(step + 7, 'c') ? GI_WARM_LIGHT_CACHE : 0) |
+				                    (step[6] == '=' && strchr(step + 7, 'b') ? GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE : 0);
 				double limit = getenv("WARM_MS") ? atof(getenv("WARM_MS")) : 30;
 				check(mc_gipixel_warm(NULL, source.UTF8String, features, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
 				check(mc_gipixel_warm(NULL, source.UTF8String, features, MTLPixelFormatRGBA16Float) == 0, "a second warm-up is refused while one runs");

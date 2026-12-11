@@ -8,7 +8,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
                               uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr,
-                              thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr) {
+                              thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr,
+                              constant GiCacheArgs *bounceCache = nullptr, bool bounceRefresh = false) {
 	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
 	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
 	// mirrors.
@@ -33,6 +34,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	float3 keptResult = 0;
 	float keptDaylight = 0;
 	bool leftWater = false; // GI_REFRACT_LIGHT: the path rose out of water and carries n^2 until it goes back in
+	// GI_CACHE_BOUNCE (the light cache's bounce part, ptgi_cache.metal): the first-bounce vertex that traced on, what the path
+	// had found and carried there, to add what its continuation finds to the vertex's node; whether an entity met it since.
+	bool bounceDeposit = false, bounceActor = false;
+	float3 bounceAt = 0, bounceNormal = 0, bounceResult = 0, bounceThroughput = 0;
+	float bounceDaylight = 0;
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		// GI_REFRACT_LIGHT: a segment that rises out of still water bends where it leaves (giRefract): through the surface
 		// with the share that crosses, else (and always past the critical angle) reflected back down, chosen by that share,
@@ -143,8 +149,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		uint conductor=0;
 		bool solarDonor=false, diffuseLightDonor=false, sheet=true, leaf=false, leafInside=false;
 		uint reuseKey=0;
+		bool cacheTerrain = false; // (GI_CACHE_BOUNCE: a block's surface, not an entity's)
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
+			cacheTerrain = true;
 			float3 materialNormal;
 			uint model = 0;
 			float2 plantUV = 1e10;
@@ -183,6 +191,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
 		}
+		if (GI_CACHE_BOUNCE && bounce > 0 && !cacheTerrain) bounceActor = true;
 		bool startTraining = false;
 		if (GI_HAS_REUSE && reuseKey) {
 			float3 surface = hitPosition + normal * .002;
@@ -315,6 +324,33 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (lightConnection)
 			result += throughput * p.settings.x * giConnectLightVertices(origin,normal,aperture,*secondaryEmitters,
 			          (p.control.x & (1u<<20)) != 0,sampler,(p.control.x>>16u)&15u,scene,cells,n,absorbers,rng,alpha);
+		// The light cache's bounce part (function constant 77): at the first-bounce vertex, after its own sun and light samples,
+		// a settled node's light stands in for the rest of the path, all of which the bounce strength scales; one vertex in
+		// bounceRefresh (whole 8x8 tiles of texels at a time, chosen by the kernel, as SIMD groups trace together), and any whose
+		// node is young, traces on and adds what it finds. Not on an entity, a sheet, leaves passing
+		// light, a metal, with light subpaths connected here, or after a segment of half a block or less (a corner's contact
+		// shadow stays traced). With the bounce part on, the vertices past the first bounce leave moving lights out, as the cache
+		// does (they light the visible surface and the first bounce only), so that what a vertex finds is the node's light.
+		if (GI_CACHE_BOUNCE && bounceCache && bounce == 0 && bounces >= 2 && cacheTerrain && !sheet && !(GI_LEAF_LIGHT && leaf) &&
+		    scatter.strength <= 0 && !lightConnection && !tail.training && !startTraining && hit.distance > .5) {
+			float3 cached;
+			float share;
+			bool read = !bounceRefresh && giCacheBounceRead(*bounceCache, hitPosition, normal, cached, share);
+			if (bounceCache->stats) atomic_fetch_add_explicit(&bounceCache->stats[read ? 0 : bounceRefresh ? 2 : 1], 1, memory_order_relaxed);
+			if (read) {
+				float3 add = throughput * cached * p.settings.x;
+				result += add;
+				if (daylight) *daylight += dot(add, float3(.2126, .7152, .0722)) * share;
+				break;
+			}
+			bounceDeposit = p.settings.x > 0;
+			bounceAt = hitPosition;
+			bounceNormal = normal;
+			bounceResult = result;
+			bounceThroughput = throughput;
+			bounceDaylight = daylight ? *daylight : 0;
+		}
+		if (GI_CACHE_BOUNCE && bounceCache && bounce == 0) pathLights.moving = nullptr;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
@@ -327,6 +363,14 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		throughput *= weight;
 		if (!any(weight > 0))
 			break;
+	}
+	if (GI_CACHE_BOUNCE && bounceDeposit && !bounceActor && all(bounceThroughput > 1e-12)) {
+		// (what the continuation found, per unit albedo at the vertex and without the bounce strength; not from a vertex that
+		// passes nothing in some channel, whose light there it cannot tell)
+		float3 found = (result - bounceResult) / (bounceThroughput * p.settings.x);
+		float lit = dot(bounceThroughput, float3(.2126, .7152, .0722));
+		float foundDaylight = daylight && lit > 1e-12 ? (*daylight - bounceDaylight) / (lit * p.settings.x) : 0;
+		giCacheBounceDeposit(*bounceCache, bounceAt, bounceNormal, found, foundDaylight);
 	}
 	if (GI_HAS_RESERVOIRS && sampleTaken) {
 		bounceSample->radiance = result;

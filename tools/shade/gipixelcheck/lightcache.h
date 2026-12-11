@@ -27,10 +27,11 @@
 // images with the switch off, using no API the cache added: build check.m with -DGI_LIGHT_CACHE_BASE against a tree
 // without it (adding this file and its dispatch lines) and compare.
 #ifndef GI_LIGHT_CACHE_BASE
-// GiCacheNode's floats (touched, lamp rgb, onward rgb, daylight, daylight / level, count, sun, sun count)
-enum { LC_FLOATS = 12 };
+// GiCacheNode's floats (touched, lamp rgb, onward rgb, daylight, daylight / level, count, bounce rgb, its count, its daylight
+// as found and / level)
+enum { LC_FLOATS = 16 };
 #endif
-enum { LC_ROOM, LC_WINDOW, LC_NIGHT, LC_WHITE };
+enum { LC_ROOM, LC_WINDOW, LC_NIGHT, LC_WHITE, LC_LAMPS, LC_FURNACE };
 static const double lcTorch[3] = {10.5, 12.5, 16.5}, lcTorch2[3] = {22.5, 8.5, 10.5};
 // kind LC_ROOM and LC_WHITE: a closed room (interior 4..27 x 4..19 x 4..27) of albedo a with a pillar; torch (bit 0),
 // second torch (bit 1), wall at x 14 from floor to y 15 (bit 2). LC_WINDOW: the room with an opening through its +X wall,
@@ -56,12 +57,32 @@ static void lcScene(GiCell *cells, int n, int kind, float a, int extras) {
 				if (!solid) continue;
 				float albedo = kind == LC_NIGHT && y <= 4 ? .35f : a;
 				c->albedo[0] = albedo;
-				c->albedo[1] = albedo * (kind == LC_WHITE ? 1 : .92f);
-				c->albedo[2] = albedo * (kind == LC_WHITE ? 1 : .8f);
+				bool grey = kind == LC_WHITE || kind == LC_FURNACE;
+				c->albedo[1] = albedo * (grey ? 1 : .92f);
+				c->albedo[2] = albedo * (grey ? 1 : .8f);
 				c->albedo[3] = 1;
 				for (int f = 0; f < 6; f++)
 					for (int k = 0; k < 3; k++) c->faces[f][k] = c->albedo[k];
 			}
+	// LC_LAMPS: the room lit by 54 torches standing on the floor three blocks apart (a lamp-dense interior); LC_FURNACE: the
+	// closed room of albedo a with every block of it glowing alike (its inner faces all emitters).
+	if (kind == LC_LAMPS)
+		for (int z = 6; z < 27; z += 3)
+			for (int x = 6; x < 27; x += 3) {
+				if (x >= 17 && x < 21 && z >= 13 && z < 17) continue; // (the pillar)
+				GiCell *c = cells + giIndex(x, 4, z, n);
+				c->emission[0] = 1.2f;
+				c->emission[1] = .95f;
+				c->emission[2] = .65f;
+				c->emission[3] = 1;
+			}
+	if (kind == LC_FURNACE)
+		for (int i = 0; i < n * n * n; i++)
+			if (cells[i].albedo[3] == 1) {
+				cells[i].emission[0] = cells[i].emission[1] = cells[i].emission[2] = .05f;
+				cells[i].emission[3] = 1;
+			}
+	if (kind == LC_LAMPS || kind == LC_FURNACE) return;
 	const double *torches[2] = {lcTorch, lcTorch2};
 	for (int i = 0; i < 2; i++) {
 		if (kind == LC_WINDOW || !(extras & (1 << i))) continue;
@@ -671,6 +692,289 @@ static void lcMoves(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<M
 	free(big);
 }
 #endif
+#ifndef GI_LIGHT_CACHE_BASE
+// ---- Stage 2: the trace's first-bounce vertices read the bounce part (mcopt.shade.ptgi.test.lightCache.bounce) ----
+static void lcOnBounce(GiPixel *s, bool on) { mc_gipixel_light_cache(s, on ? 3 : 0, 1); }
+// The traced image's luminance (the raw trace before the filter), -1 where the texel is not valid.
+static float *lcRawLuminance(GiPixel *s, Enc *enc) {
+	float *v = pixels(enc, s->raw);
+	int texels = (int)(s->raw.width * s->raw.height);
+	float *l = malloc(sizeof(float) * texels);
+	for (int i = 0; i < texels; i++) l[i] = v[4 * i + 3] > 0 && isfinite(v[4 * i] + v[4 * i + 1] + v[4 * i + 2]) ? (float)lcLum(v + 4 * i) : -1;
+	free(v);
+	return l;
+}
+static float *lcComposedLuminance(Enc *enc, id<MTLTexture> scene) {
+	float *v = pixels(enc, scene);
+	int texels = (int)(scene.width * scene.height);
+	float *l = malloc(sizeof(float) * texels);
+	for (int i = 0; i < texels; i++) l[i] = (float)lcLum(v + 4 * i);
+	free(v);
+	return l;
+}
+// A converged two-bounce reference of the traced image with the cache off: the mean of `frames` frames.
+static double *lcReferenceImage(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p, const GiCell *cells,
+                                int n, int frames, uint32_t *frame) {
+	lcOn(s, false);
+	int texels = s->w * s->h;
+	double *sum = calloc(texels, sizeof(double));
+	int *seen = calloc(texels, sizeof(int));
+	for (int f = 0; f < frames; f++) {
+		lcFrame(s, g, enc, scene, depth, p, cells, n, (*frame)++, f == 0);
+		float *l = lcRawLuminance(s, enc);
+		for (int i = 0; i < texels; i++)
+			if (l[i] >= 0) sum[i] += l[i], seen[i]++;
+		free(l);
+	}
+	for (int i = 0; i < texels; i++) sum[i] = seen[i] == frames ? sum[i] / frames : -1;
+	free(seen);
+	return sum;
+}
+// One sequence against the reference: frames from a history reset (held, or strafing at walking pace when moving), the
+// traced image's error (the 64-frame mean against the reference, rms over its mean, and the aggregate), its noise (a single
+// frame against the reference, rms over the mean) and the composed frame's change from frame to frame (frames 16 on,
+// rms over the composed mean).
+typedef struct { double bias, aggregate, noise, flicker; } LcImageStats;
+static LcImageStats lcSequence(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                               const GiCell *cells, int n, const double *reference, bool moving, uint32_t *frame) {
+	enum { FRAMES = 64 };
+	int texels = s->w * s->h, w = (int)scene.width, h = (int)scene.height;
+	double *mean = calloc(texels, sizeof(double)), noise2 = 0, ref2 = 0, refSum = 0, change2 = 0, composedSum = 0;
+	int judged = 0, changes = 0;
+	float *before = NULL;
+	simd_float3 eye = {-p.grid.x, -p.grid.y, -p.grid.z};
+	for (int f = 0; f < FRAMES; f++) {
+		if (moving) p.grid.x = -(eye.x + .07f * f); // (4.3 blocks a second at 60 frames a second, along x)
+		lcFrame(s, g, enc, scene, depth, &p, cells, n, (*frame)++, f == 0);
+		float *l = lcRawLuminance(s, enc);
+		for (int i = 0; i < texels; i++) {
+			if (reference[i] < 0 || l[i] < 0) continue;
+			mean[i] += l[i];
+			if (!moving) noise2 += (l[i] - reference[i]) * (l[i] - reference[i]), judged++;
+		}
+		free(l);
+		float *c = lcComposedLuminance(enc, scene);
+		if (before && f >= 16)
+			for (int i = 0; i < w * h; i++) change2 += (c[i] - before[i]) * (c[i] - before[i]), composedSum += c[i], changes++;
+		free(before);
+		before = c;
+	}
+	free(before);
+	double bias2 = 0, sum = 0;
+	int counted = 0;
+	for (int i = 0; i < texels; i++) {
+		if (reference[i] < 0) continue;
+		double m = mean[i] / FRAMES;
+		bias2 += (m - reference[i]) * (m - reference[i]);
+		sum += m;
+		refSum += reference[i];
+		ref2 += reference[i];
+		counted++;
+	}
+	free(mean);
+	double refMean = refSum / fmax(counted, 1);
+	LcImageStats st = {moving ? 0 : sqrt(bias2 / fmax(counted, 1)) / refMean, moving ? 0 : sum / fmax(refSum, 1e-30) - 1,
+	                   judged ? sqrt(noise2 / judged) / refMean : 0, changes ? sqrt(change2 / changes) / (composedSum / changes) : 0};
+	(void)ref2;
+	return st;
+}
+// (h) The bounce part against today's path: per scene, a 1024-frame two-bounce reference with the cache off, then today's
+// path and the cache's (warmed for 300 frames first), each held and strafing.
+static void lcBounceImages(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                           GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const int kinds[] = {LC_ROOM, LC_WINDOW, LC_NIGHT, LC_LAMPS};
+	const char *names[] = {"lamp-lit room", "window room by day", "yard at night", "room of 54 torches"};
+	uint32_t frame = 100000;
+	int frames = getenv("GI_LIGHT_CACHE_REFERENCE_FRAMES") ? atoi(getenv("GI_LIGHT_CACHE_REFERENCE_FRAMES")) : 1024;
+	for (int k = 0; k < 4; k++) {
+		int kind = kinds[k];
+		lcScene(cells, n, kind, .6f, 1);
+		GiParams params = *gp;
+		lcLight(&p, kind);
+		for (int c = 0; c < 3; c++) params.sun[c] = p.sun[c], params.sky[c] = p.sky[c], params.dir[c] = p.lightDir[c];
+		publish(g, cells, &params);
+		lcView(&p, proj, kind, n);
+		double *reference = lcReferenceImage(s, g, enc, scene, depth, &p, cells, n, frames, &frame);
+		LcImageStats st[2][2];
+		id<MTLBuffer> counts = [enc->ctx->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		uint32_t *count = counts.contents;
+		for (int on = 0; on < 2; on++) {
+			lcOnBounce(s, on);
+			if (on)
+				for (int f = 0; f < 300; f++) lcFrame(s, g, enc, scene, depth, &p, cells, n, frame++, f == 0);
+			memset(count, 0, 16);
+			if (on) mc_gipixel_light_cache_stats(counts);
+			for (int moving = 0; moving < 2; moving++) st[on][moving] = lcSequence(s, g, enc, scene, depth, p, cells, n, reference, moving, &frame);
+			mc_gipixel_light_cache_stats(nil);
+		}
+		double eligible = fmax((double)count[0] + count[1] + count[2], 1);
+		lcOnBounce(s, false);
+		printf("LIGHT_CACHE bounce, %s: against the %d-frame reference, today's path and the cache's: error of the 64-frame mean rms "
+		       "%.4f and %.4f (aggregate %+.2f%% and %+.2f%%); noise of a frame rms %.4f and %.4f; the filtered frame's change held "
+		       "%.4f and %.4f, strafing %.4f and %.4f\n", names[k], frames, st[0][0].bias, st[1][0].bias, 100 * st[0][0].aggregate,
+		       100 * st[1][0].aggregate, st[0][0].noise, st[1][0].noise, st[0][0].flicker, st[1][0].flicker, st[0][1].flicker, st[1][1].flicker);
+		printf("LIGHT_CACHE bounce, %s: first-bounce vertices that could read the cache: %.1f%% read, %.1f%% traced on, %.1f%% refreshed\n",
+		       names[k], 100.0 * count[0] / eligible, 100.0 * count[1] / eligible, 100.0 * count[2] / eligible);
+		[counts release];
+		check(st[1][0].bias <= st[0][0].bias * 1.02 + .002, "the bounce part's image is no further from the reference than today's path");
+		check(fabs(st[1][0].aggregate) <= fabs(st[0][0].aggregate) + .01, "and keeps its level (within 1%)");
+		check(st[1][0].noise <= st[0][0].noise * 1.02, "its frames are no noisier");
+		check(st[1][0].flicker <= st[0][0].flicker * 1.05 + 1e-4 && st[1][1].flicker <= st[0][1].flicker * 1.05 + 1e-4,
+		      "and the filtered frame changes no more, held or strafing");
+		free(reference);
+		fflush(stdout);
+	}
+}
+// The traced image's mean over its valid texels, over `frames` frames.
+static double lcImageMean(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p, const GiCell *cells,
+                          int n, int frames, uint32_t *frame, bool reset) {
+	double sum = 0;
+	long count = 0;
+	for (int f = 0; f < frames; f++) {
+		lcFrame(s, g, enc, scene, depth, p, cells, n, (*frame)++, reset && f == 0);
+		float *l = lcRawLuminance(s, enc);
+		for (int i = 0; i < s->w * s->h; i++)
+			if (l[i] >= 0) sum += l[i], count++;
+		free(l);
+	}
+	return count ? sum / count : 0;
+}
+// (i) The furnace room: a closed room whose every block glows alike, of albedo .5 and .8. With b traced bounces the light
+// arriving anywhere is the glow's direct light D times 1 + a + ... + a^b, whatever the room's shape (a glowing block's power
+// here follows its albedo, so D is taken out as the ratio of two bounces to one: (1 + a + a^2) / (1 + a)). The cache's bounce
+// part must give today's two-bounce light (no light counted twice, the bounce strength once), at strength 1 and 1.5.
+static void lcFurnace(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                      GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const float albedos[] = {.5f, .8f};
+	uint32_t frame = 200000;
+	for (int a = 0; a < 2; a++)
+		for (int strong = 0; strong < 2; strong++) {
+			lcScene(cells, n, LC_FURNACE, albedos[a], 0);
+			lcLight(&p, LC_FURNACE);
+			p.settings.x = strong ? 1.5f : 1;
+			publish(g, cells, gp);
+			lcView(&p, proj, LC_ROOM, n);
+			lcOnBounce(s, false);
+			GiPixelParams one = p;
+			one.control.y = 1;
+			double e1 = lcImageMean(s, g, enc, scene, depth, &one, cells, n, 256, &frame, true);
+			double off = lcImageMean(s, g, enc, scene, depth, &p, cells, n, 256, &frame, true);
+			lcOnBounce(s, true);
+			lcImageMean(s, g, enc, scene, depth, &p, cells, n, 200, &frame, true);
+			double on = lcImageMean(s, g, enc, scene, depth, &p, cells, n, 256, &frame, false);
+			lcOnBounce(s, false);
+			// (the bounce strength s scales everything past the first bounce: one bounce D(1 + s a), two D(1 + s a + s a^2))
+			double r = albedos[a], k = p.settings.x, expected = (1 + k * r + k * r * r) / (1 + k * r);
+			printf("LIGHT_CACHE furnace room, albedo %.1f, bounce strength %.1f: two bounces over one, today's path %.4f, the cache's "
+			       "%.4f (closed form %.4f; %+.2f%% and %+.2f%%)\n", r, k, off / e1, on / e1, expected, 100 * (off / e1 / expected - 1),
+			       100 * (on / e1 / expected - 1));
+			check(fabs(on / off - 1) < .02, "the furnace room's light with the bounce part is today's within 2%");
+			check(fabs(on / e1 / expected - 1) < .03, "and the closed form's within 3%");
+		}
+}
+// (j) Edits with the bounce part: a torch removed, a wall placed; the traced image's mean against the new scene's reference
+// frame by frame, today's path and the cache's.
+static void lcBounceEdits(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                          GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const int before[2] = {3, 1}, after[2] = {2, 1 | 4};
+	const char *names[2] = {"a torch removed", "a wall placed between the torch and half the room"};
+	uint32_t frame = 300000;
+	for (int e = 0; e < 2; e++) {
+		enum { FRAMES = 48 };
+		double seen[2][FRAMES];
+		for (int on = 0; on < 2; on++) {
+			lcScene(cells, n, LC_ROOM, .6f, before[e]);
+			lcLight(&p, LC_ROOM);
+			publish(g, cells, gp);
+			lcView(&p, proj, LC_ROOM, n);
+			lcOnBounce(s, on);
+			lcImageMean(s, g, enc, scene, depth, &p, cells, n, 200, &frame, true);
+			lcScene(cells, n, LC_ROOM, .6f, after[e]);
+			publish(g, cells, gp);
+			for (int f = 0; f < FRAMES; f++) seen[on][f] = lcImageMean(s, g, enc, scene, depth, &p, cells, n, 1, &frame, false);
+			lcOnBounce(s, false);
+		}
+		double reference = lcImageMean(s, g, enc, scene, depth, &p, cells, n, 256, &frame, true);
+		int within[2] = {-1, -1};
+		for (int on = 0; on < 2; on++)
+			for (int f = 0; f < FRAMES; f++) {
+				// (a single frame's mean: within 5%, or within 5% plus its own noise, judged on 4-frame means)
+				double m = 0;
+				int c = 0;
+				for (int k = f; k < FRAMES && k < f + 4; k++) m += seen[on][k], c++;
+				m /= c;
+				if (fabs(m / reference - 1) < .05) {
+					if (within[on] < 0) within[on] = f + 1;
+				} else
+					within[on] = -1;
+			}
+		printf("LIGHT_CACHE bounce, %s: the traced image's mean within 5%% of the new scene's from frame %d with today's path, %d "
+		       "with the cache's (frame 1: %+.1f%% and %+.1f%%; frame 8: %+.1f%% and %+.1f%%)\n", names[e], within[0], within[1],
+		       100 * (seen[0][0] / reference - 1), 100 * (seen[1][0] / reference - 1), 100 * (seen[0][7] / reference - 1),
+		       100 * (seen[1][7] / reference - 1));
+		check(within[1] > 0 && within[1] <= within[0] + 2, "the cache's image follows the edit as fast as today's path");
+	}
+}
+// (k) Cost with the bounce part (with GI_LIGHT_CACHE_PARTS=k alone): the room of 54 torches and the pool at night, held, at
+// the run's trace grid, in ABCD blocks: off, the cache with its bounce part, bounce sample reuse alone, both.
+static void lcBounceCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                         GiParams *gp) {
+	if (!mc_gi_timing_on) mc_gi_timing_enable(1);
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const char *names[4] = {"off", "cache with its bounce part", "bounce sample reuse alone", "both"};
+	// GI_LIGHT_CACHE_PASSES=sweep,nofeed: the cache's own passes changed for timing their parts (mc_gipixel_light_cache_tune_passes)
+	if (getenv("GI_LIGHT_CACHE_PASSES")) {
+		int sweep = 0, noFeed = 0;
+		sscanf(getenv("GI_LIGHT_CACHE_PASSES"), "%d,%d", &sweep, &noFeed);
+		mc_gipixel_light_cache_tune_passes(sweep, noFeed);
+	}
+	int rounds = getenv("GI_LIGHT_CACHE_PAIRS") ? atoi(getenv("GI_LIGHT_CACHE_PAIRS")) : 3, frames = 64;
+	for (int sc = 0; sc < 2; sc++) {
+		lcScene(cells, n, sc ? LC_ROOM : LC_LAMPS, .6f, 3);
+		lcLight(&p, LC_LAMPS);
+		p.settings.z = 2;
+		publish(g, cells, gp);
+		lcView(&p, proj, LC_ROOM, n);
+		double trace[4] = {0}, cache[4] = {0}, total[4] = {0};
+		int counted[4] = {0};
+		uint32_t frame = 400000 + (uint32_t)sc * 100000;
+		for (int r = 0; r < rounds; r++)
+			for (int k = 0; k < 4; k++) {
+				int state = (r & 1) ? 3 - k : k; // (the order turns each round)
+				bool on = state == 1 || state == 3;
+				lcOnBounce(s, on);
+				GiPixelParams q = p;
+				if (state >= 2) q.control.x |= GI_TEST_BOUNCE_RESERVOIRS;
+				// (the table is made anew when the switch comes on: 160 frames to fill it first, untimed)
+				for (int f = 0; on && f < 160; f++) lcFrame(s, g, enc, scene, depth, &q, cells, n, frame++, f == 0);
+				for (int f = 0; f < frames; f++) {
+					lcFrame(s, g, enc, scene, depth, &q, cells, n, frame++, f == 0 && !on);
+					float v[GI_TIMING_VALUES];
+					if (f >= frames / 2 && mc_gi_timing_read(v, GI_TIMING_VALUES)) {
+						trace[state] += v[GI_TIMING_TRACE];
+						cache[state] += v[GI_TIMING_CACHE];
+						total[state] += v[GI_TIMING_TOTAL];
+						counted[state]++;
+					}
+				}
+			}
+		lcOnBounce(s, false);
+		for (int k = 0; k < 4; k++) {
+			double c = fmax(counted[k], 1);
+			printf("LIGHT_CACHE bounce cost, %s, trace grid %dx%d, %s: trace (with the reuse pass) %.3f ms, cache stage %.3f ms, GI total "
+			       "%.3f ms\n", sc ? "lamp-lit room (2 torches)" : "room of 54 torches", s->w, s->h, names[k], trace[k] / c, cache[k] / c, total[k] / c);
+		}
+		fflush(stdout);
+	}
+}
+#endif
 // (g) and GI_LIGHT_CACHE_HASH
 static void lcOffHashes(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                         GiParams *gp, uint64_t out[8]) {
@@ -758,6 +1062,10 @@ static void lightCacheTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 	if (strchr(parts, 'd')) lcMirror(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'e')) lcCost(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'f')) lcMoves(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'h')) lcBounceImages(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'i')) lcFurnace(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'j')) lcBounceEdits(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'k')) lcBounceCost(s, g, enc, scene, depth, p, cells, gp);
 	printf("PASS light cache\n");
 #endif
 }
