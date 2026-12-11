@@ -141,7 +141,8 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
   to toggle it. The feature defaults to off. With it on, the game compiles the path tracer's shader pipelines for your Mac
   and your settings in the background from the title screen on, and macOS keeps them. The first time, and once after a
   mod or macOS update, that takes up to half a minute: enter a world sooner and traced light appears a little after the
-  world does. Later sessions start at once. Switching path tracing on in play for the very first time can still cost a
+  world does. Later sessions start at once. It keeps a small list of the terrain's shader variants in `mcopt-cache/ptgi`
+  in the game folder (safe to delete). Switching path tracing on in play for the very first time can still cost a
   few short pauses. It is still experimental: if you try it, please report what you see in an
   [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)

@@ -1,0 +1,24 @@
+# Path tracing's terrain twins, the seed for a first session (ShadeTerrain.giImportLayouts): the plain terrain stage's layouts
+# into the HDR target that a normal world draws, one per line, in mco_shade_seen_export's numbers (colour count, four colour
+# formats, depth format, draw kind, 1). Their traced twins are built before tracing starts, so a layout first met while
+# tracing seldom compiles on the render thread. From a development run in a village with water and glass
+# (mcopt-cache/ptgi/terrain-layouts-v1.txt): solid and cutout (draw kinds 0x40000 and 0x40001, with the lean bit 0x80000, each
+# with 0x800) and translucent (0x40003, with the pre-pass bit 0x400 and the lean bit) into an RGBA16Float target with
+# Depth32Float, the default configuration's whole set; then the same into RG11B10Float, the performance preset's HDR format
+# (mcopt.shade.hdrFormat). A line for a layout a world never draws only costs a pipeline nobody draws with.
+1 115 0 0 0 252 264192 1
+1 115 0 0 0 252 788480 1
+1 115 0 0 0 252 264193 1
+1 115 0 0 0 252 788481 1
+1 115 0 0 0 252 263171 1
+1 115 0 0 0 252 787459 1
+1 115 0 0 0 252 262147 1
+1 115 0 0 0 252 786435 1
+1 92 0 0 0 252 264192 1
+1 92 0 0 0 252 788480 1
+1 92 0 0 0 252 264193 1
+1 92 0 0 0 252 788481 1
+1 92 0 0 0 252 263171 1
+1 92 0 0 0 252 787459 1
+1 92 0 0 0 252 262147 1
+1 92 0 0 0 252 786435 1

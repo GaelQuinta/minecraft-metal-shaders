@@ -896,6 +896,11 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 	return false;
 }
 extern id<MTLTexture> mc_gipixel_translucent_volume(void);
+// (experimental path-traced GI) Set by ShadeTerrain from path tracing's warm-up switch (GiWarmUp): 0, as before, unless on.
+static int ownGiDefer;
+void mco_shade_gi_defer(int on) {
+	ownGiDefer = on != 0;
+}
 
 static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char *err, int errCap) {
 	// mcopt-shade: a shade library's pipelines into the HDR world target (RGBA16Float or RG11B10Float colour) are specialized
@@ -916,8 +921,12 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	bool waterCaustics = waterGi && mc_water_gi_caustics();
 	bool refractSun = (shadeFrag == 0 || shadeFrag == 1) && giStages && hdrTarget && mc_water_gi_columns() != nil;
 	bool translucentGi = shadeFrag == 3 && giStages && hdrTarget && mc_gipixel_translucent_volume() != nil;
+	// (experimental path-traced GI, with the warm-up on: mco_shade_gi_defer) the traced water light, the water and glass mirrors
+	// and the far-range guides are deferred the same way: a capture layout met with them for the first time draws without them,
+	// as with their switches off, until their build off the render thread has finished.
+	bool giDefer = ownGiDefer && giStages && hdrTarget && enc->colorCount == 4 && (waterGi || waterReflect || glassReflect || farRange);
 	// (without a preview's variant, as always without path tracing, the search below is the only one)
-	for (int pass = 0; pass < 2 && (waterRefract || waterCaustics || refractSun || translucentGi); pass++) {
+	for (int pass = 0; pass < 2 && (waterRefract || waterCaustics || refractSun || translucentGi || giDefer); pass++) {
 		// (a layout with a preview's variant already made needs no warm build: found in the first pass)
 		for (int i = 0; i < w->layoutCount; i++) {
 			OwnLayout *k = &w->layouts[i];
@@ -930,7 +939,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 				if ((enc->colors[c] ? enc->colors[c].pixelFormat : MTLPixelFormatInvalid) != k->colors[c]) same = 0;
 			if (same) return k->pso;
 		}
-		if (pass || !(waterRefract || waterCaustics || refractSun || translucentGi)) break;
+		if (pass || !(waterRefract || waterCaustics || refractSun || translucentGi || giDefer)) break;
 		bool warmCapture = giStages && hdrTarget && enc->colorCount == 4 && enc->colors[1].pixelFormat == MTLPixelFormatRGBA16Float
 			&& enc->colors[2].pixelFormat == MTLPixelFormatR32Float && enc->colors[3].pixelFormat == MTLPixelFormatRGBA16Float;
 		int warmFlags = shadeHdr | (shadeFs >= 0 ? 2 : 0) | (warmCapture ? 4 : 0) | (waterGi ? 8 : 0) | (waterReflect ? 16 : 0)
@@ -963,6 +972,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 			return k->pso;
 		}
 		waterRefract = waterCaustics = refractSun = translucentGi = false; // (still building off the render thread: as with the switches off)
+		if (giDefer) waterGi = waterReflect = glassReflect = farRange = giDefer = false;
 	}
 	for (int i = 0; i < w->layoutCount; i++) {
 		OwnLayout *k = &w->layouts[i];
@@ -1116,6 +1126,87 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 		}
 	}
 	return built;
+}
+
+// (experimental path-traced GI, ShadeTerrain before tracing starts) The traced stage's twins of the layouts the plain stage has
+// met into the HDR target: the same draw kind into path tracing's capture targets (the scene's format, then RGBA16Float,
+// R32Float and RGBA16Float, as ShadePixelGi.formats), built with lib (the traced stage's library) and dropped, so that ownPipeline
+// finds them in Metal's cache; for the translucent layer also with the traced water light, the water and glass mirrors and the
+// translucent light volume in each combination ownPipeline can ask for. Returns how many were built.
+int mco_shade_prewarm_gi(Own *w, id<MTLLibrary> lib, int translucent) {
+	if (!w || !lib || !w->shade) return 0;
+	OwnSeen *seen = malloc(sizeof(OwnSeen) * OWN_SEEN_MAX);
+	if (!seen) return 0;
+	os_unfair_lock_lock(&ownSeenLock);
+	int n = ownSeenCount;
+	memcpy(seen, ownSeen, sizeof(OwnSeen) * (size_t) n);
+	os_unfair_lock_unlock(&ownSeenLock);
+	// translucent: bits 8 water light, 16 water mirror (needs 8), 64 glass mirror, 256 light volume
+	static const int extras[] = {0, 8, 8 | 16, 64, 8 | 64, 8 | 16 | 64, 256, 8 | 256, 8 | 16 | 256, 64 | 256, 8 | 64 | 256, 8 | 16 | 64 | 256};
+	int combos = translucent ? (int) (sizeof extras / sizeof *extras) : 1;
+	__block atomic_int built = 0;
+	// (each layout and combination a compile of its own, side by side at QoS utility, as the variant workers)
+	dispatch_apply((size_t) n * (size_t) combos, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t job) {
+		OwnSeen *k = &seen[job / (size_t) combos];
+		int x = (int) (job % (size_t) combos);
+		if (((k->cutout & 15) == 3) != (translucent != 0) || !k->hdr || k->capture || k->colorCount != 1) return;
+		MTLPixelFormat colors[MAX_COLORS] = {k->colors[0], MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, MTLPixelFormatRGBA16Float};
+		@autoreleasepool {
+			NSError *e = nil;
+			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, 0, &e);
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, ownShadeFsName(k->cutout), k->cutout, 0, 1 | 2 | 4 | extras[x], &e) : nil;
+			if (vs && fs) {
+				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
+				pd.label = ownLayerName(k->cutout);
+				pd.vertexFunction = vs;
+				pd.fragmentFunction = fs;
+				ownAttachments(pd, k->cutout, 4, colors, k->depth, true);
+				id<MTLRenderPipelineState> pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+				if (pso) atomic_fetch_add(&built, 1);
+				[pso release];
+			}
+			[vs release];
+			[fs release];
+		}
+	});
+	free(seen);
+	return atomic_load(&built);
+}
+
+// (experimental path-traced GI) The plain stage's layouts into the HDR target as numbers, to remember them across sessions
+// (ShadeTerrain writes them to the game directory; mco_shade_seen_import reads them back): per layout 8 ints, the colour
+// count, four colour formats, the depth format, the draw kind and 1. Returns the layouts written (at most cap).
+int mco_shade_seen_export(int *out, int cap) {
+	os_unfair_lock_lock(&ownSeenLock);
+	int n = 0;
+	for (int i = 0; i < ownSeenCount && n < cap; i++) {
+		OwnSeen *k = &ownSeen[i];
+		if (!k->hdr || k->capture || k->colorCount != 1) continue;
+		int *o = out + 8 * n++;
+		o[0] = k->colorCount;
+		for (int c = 0; c < 4; c++) o[1 + c] = (int) k->colors[c];
+		o[5] = (int) k->depth;
+		o[6] = k->cutout;
+		o[7] = 1;
+	}
+	os_unfair_lock_unlock(&ownSeenLock);
+	return n;
+}
+// Layouts remembered from earlier sessions or shipped as a seed (the layout above), added to those met so far so that the
+// prewarm builds their twins before they are met. Unknown or stale ones only cost a pipeline nobody draws with.
+void mco_shade_seen_import(const int *in, int n) {
+	for (int i = 0; i < n; i++) {
+		const int *o = in + 8 * i;
+		if (o[0] != 1 || o[7] != 1) continue;
+		OwnSeen k;
+		memset(&k, 0, sizeof k);
+		k.colorCount = 1;
+		for (int c = 0; c < 4; c++) k.colors[c] = (MTLPixelFormat) o[1 + c];
+		k.depth = (MTLPixelFormat) o[5];
+		k.cutout = o[6];
+		k.hdr = 1;
+		ownSeenAdd(&k);
+	}
 }
 
 // The frag occlusion's mesh-stage resources for a draw of kind (bit 27 phase A, 28 phase B; bit 0 the layer): terrain.metal FragOcc.

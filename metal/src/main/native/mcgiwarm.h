@@ -252,9 +252,10 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 					dispatch_apply((size_t)count + 1, dispatch_get_global_queue(qos, 0), ^(size_t i) {
 						@autoreleasepool {
 							bool ok;
-							if (i == (size_t)count) {
+							// (first the pipelines the render thread would otherwise build itself on a first traced frame)
+							if (i == 0) {
 								ok = giWarmRenderThreadPipelines(s, features, (MTLPixelFormat)format);
-							} else if (records[2 * i] == GI_WARM_COMPOSE) {
+							} else if (records[2 * --i] == GI_WARM_COMPOSE) {
 								GiComposeVariant v = {0};
 								v.key = (uint32_t)records[2 * i + 1];
 								giComposeBuild(s, &v);
