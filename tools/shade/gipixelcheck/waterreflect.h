@@ -803,7 +803,7 @@ static void wrLightCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, 
 // carries the jitter and the traced light's noise, so on-screen reads are off; hits are lit as P1 did and through the
 // corner cache, whose paths are seeded by world corners.
 static void wrJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
-                         GiCell *cells, int n, GiParams *gp, simd_float4x4 proj, int paths) {
+                         GiCell *cells, int n, GiParams *gp, simd_float4x4 proj, int paths, int history) {
 	int w = (int)scene.width, h = (int)scene.height;
 	_Float16 base[4] = {.5, .5, .5, 1};
 	wrScene(cells, n, 1);
@@ -814,6 +814,9 @@ static void wrJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 	p.sky = (simd_float4){.2f, .28f, .4f, 0};
 	mc_gipixel_reflections(s, 1);
 	mc_gipixel_reflection_light(s, paths, 0);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, history); // (with it, the second frame keeps the first's history: a held view must not change)
+#endif
 	const float jitter[2][2] = {{.45f, .3f}, {-.4f, -.45f}};
 	float *mirror[2];
 	for (int f = 0; f < 2; f++) {
@@ -830,6 +833,7 @@ static void wrJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 		free(opaque);
 		fill(enc, scene, base, 8);
 		p.control.z = 5000 + f;
+		if (history) p.control.w = f == 0;
 		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "jittered resolve of the held pool");
 		finish(enc);
 		mirror[f] = pixels(enc, mc_gipixel_water_reflection());
@@ -845,11 +849,14 @@ static void wrJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 			equal = fabsf(a[c] - b[c]) <= 1e-3f * fmaxf(1, fabsf(a[c])) && fabsf(a2[c] - b2[c]) <= 1e-3f * fmaxf(1, fabsf(a2[c]));
 		same += equal;
 	}
-	printf("WATER_JITTER %s: two jitters, held camera: %d of %d water texels the same (%d hit the wall)\n",
-	       paths ? "corner cache" : "P1 light", same, water, hits);
+	printf("WATER_JITTER %s%s: two jitters, held camera: %d of %d water texels the same (%d hit the wall)\n",
+	       paths ? "corner cache" : "P1 light", history ? ", history" : "", same, water, hits);
 	check(water > texels / 8 && hits > water / 4 && same >= .999 * water, "a held camera's water mirror does not move with TAA's jitter");
 	for (int f = 0; f < 2; f++) free(mirror[f]);
 	mc_gipixel_reflection_light(s, -1, 1);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, 0);
+#endif
 }
 static void waterReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                                 GiCell *cells, GiParams *gp) {
@@ -1003,8 +1010,9 @@ static void waterReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	}
 	printf("WATER_REFLECT held jittered view: %d of %u phases identical in the second loop\n", same, phases);
 	check(same == (int)phases, "a held view's traced mirror is identical frame to frame per jitter phase");
-	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 0);
-	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 8);
+	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 0, 0);
+	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 8, 0);
+	wrJitterCase(s, g, enc, scene, depth, p, cells, n, gp, proj, 8, 8);
 	// (f-h) P4: light at the hit.
 	wrLookupExact(s, g, enc, scene, depth, p, cells, n, gp, proj);
 	wrLightCase(s, g, enc, scene, depth, p, cells, n, gp, proj, (WrLightCase){"lamp-lit wall", 1, .03, .1});
@@ -1116,4 +1124,222 @@ static void waterReflectionCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 		free(total[k]);
 		free(trace[k]);
 	}
+}
+// The planar mirrors in motion (glassreflect.h's GI_GLASS_MOTION_ONLY and its water twin below). A smooth mirror's ray
+// is deterministic, so what a mirror texel shows from one frame to the next should change only as the reflected point
+// itself moves across the texel grid. The meter follows each texel's reflected point along its true path: the CPU walks
+// the texel's unjittered view ray to the mirror and the mirrored ray to its hit, and the hit seen through the mirror (its
+// virtual point: the eye plus the view ray times the whole path) is projected with the previous frame's unjittered camera.
+// Last frame's mirror is read there, bilinearly over the texels whose own CPU hit lay on the same face and near the same
+// point, and the residual is the change against it, relative to the converged reference of the texel (or a floor of a
+// twentieth of the frame's mean, so dark texels do not dominate). The same is reported for the reference sequence itself
+// (what sampling a moving image on a fixed grid changes by itself) and, per frame, the error against the reference.
+typedef struct {
+	int kind;      // 1 a hit the meter judges, 0 none, -1 too close to an edge to call
+	int face;      // the face hit: axis * 2 + (positive normal)
+	double hit[3]; // grid-local hit point
+	double seen[3]; // its virtual point, grid-local: where the mirror shows it
+	double path;   // eye to mirror to hit
+	int near;      // the hit block emits light (2) or touches one that does (1): where an antialiased edge is brightest
+} MmHit;
+typedef struct {
+	simd_float4x4 steady; // the unjittered camera-relative view-projection
+	simd_float4 grid;     // the grid's corner relative to the camera
+} MmCamera;
+typedef struct {
+	double change2, changed, error2, error1, judged, compared;
+	double absolute2, referenceSum; // squared error and reference, unscaled: the error rms over the reference's mean
+	double nearError2[3], nearCount[3]; // the squared relative error by MmHit.near
+	double reference2, referenceJudged;
+	double excess2, excessOver, excessJudged; // the change beyond the reference's own change at the same texel pair
+	int dropped, expected;
+} MmStats;
+// Luminance, -1 where the mirror shows nothing.
+static double mmLuminance(const float *v) { return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]; }
+// The previous frame's value at texel i's reflected point, or -1 where none of the texels around it saw that surface.
+static double mmPrevious(const MmHit *now, const MmHit *before, const float *lumBefore, MmCamera camera, int i, int tw, int th,
+                         int w, int h, double texelAngle) {
+	const MmHit *a = now + i;
+	simd_float4 at = {(float)a->seen[0] + camera.grid.x, (float)a->seen[1] + camera.grid.y, (float)a->seen[2] + camera.grid.z, 1};
+	simd_float4 clip = simd_mul(camera.steady, at);
+	if (clip.w <= 1e-6) return -1;
+	double px = (clip.x / clip.w * .5 + .5) * w, py = (clip.y / clip.w * .5 + .5) * h;
+	double tx = px * tw / w - .5, ty = py * th / h - .5;
+	int fx = (int)floor(tx), fy = (int)floor(ty), axis = a->face >> 1;
+	double ax = tx - fx, ay = ty - fy, sum = 0, weights = 0, reach = .02 + 2 * a->path * texelAngle;
+	for (int k = 0; k < 4; k++) {
+		int x = fx + (k & 1), y = fy + (k >> 1);
+		double weight = ((k & 1) ? ax : 1 - ax) * ((k >> 1) ? ay : 1 - ay);
+		if (weight <= 0 || x < 0 || y < 0 || x >= tw || y >= th) continue;
+		const MmHit *b = before + y * tw + x;
+		if (b->kind != 1 || b->face != a->face || fabs(b->hit[axis] - a->hit[axis]) > 1e-3 || lumBefore[y * tw + x] < 0) continue;
+		double d = 0;
+		for (int c = 0; c < 3; c++) d += (b->hit[c] - a->hit[c]) * (b->hit[c] - a->hit[c]);
+		if (sqrt(d) > reach) continue;
+		sum += lumBefore[y * tw + x] * weight;
+		weights += weight;
+	}
+	return weights >= .5 ? sum / weights : -1;
+}
+// One frame of a sequence into st: lum and lumBefore the mirror's luminance (-1 none), reference the converged reference's
+// (NULL while measuring the reference itself), referenceBefore its previous frame (for its own change).
+static void mmFrame(MmStats *st, const MmHit *now, const MmHit *before, const float *lum, const float *lumBefore,
+                    const float *reference, const float *referenceBefore, MmCamera camera, int tw, int th, int w, int h,
+                    double texelAngle) {
+	double mean = 0;
+	int count = 0;
+	for (int i = 0; i < tw * th; i++)
+		if (now[i].kind == 1 && reference[i] >= 0) {
+			mean += reference[i];
+			count++;
+		}
+	double floor = count ? .05 * mean / count : 1e-3;
+	for (int i = 0; i < tw * th; i++) {
+		if (now[i].kind != 1) continue;
+		st->expected++;
+		if (lum[i] <= 0) {
+			st->dropped++;
+			continue;
+		}
+		double scale = fmax(reference[i], floor);
+		if (reference[i] >= 0) {
+			st->error2 += (lum[i] - reference[i]) * (lum[i] - reference[i]) / (scale * scale);
+			st->error1 += fabs(lum[i] - reference[i]) / scale;
+			st->absolute2 += (lum[i] - reference[i]) * (lum[i] - reference[i]);
+			st->nearError2[now[i].near] += (lum[i] - reference[i]) * (lum[i] - reference[i]) / (scale * scale);
+			st->nearCount[now[i].near]++;
+			st->referenceSum += reference[i];
+			st->compared++;
+		}
+		if (!before) continue;
+		double previous = mmPrevious(now, before, lumBefore, camera, i, tw, th, w, h, texelAngle);
+		if (previous >= 0) {
+			double e = fabs(lum[i] - previous) / scale;
+			st->change2 += e * e;
+			st->changed += e > .1;
+			st->judged++;
+		}
+		if (referenceBefore) {
+			double r = mmPrevious(now, before, referenceBefore, camera, i, tw, th, w, h, texelAngle);
+			if (r >= 0 && reference[i] >= 0) {
+				double e = (reference[i] - r) / scale;
+				st->reference2 += e * e;
+				st->referenceJudged++;
+				if (previous >= 0) {
+					double x = fabs((lum[i] - previous) - (reference[i] - r)) / scale;
+					st->excess2 += x * x;
+					st->excessOver += x > .1;
+					st->excessJudged++;
+				}
+			}
+		}
+	}
+}
+static void mmPrint(const char *label, const char *variant, const MmStats *st) {
+	printf("%s %s: flicker (change beyond the reference's) rms %.4f, %.2f%% over 10%%; change along the reflected path rms %.4f, "
+	       "%.2f%% over 10%% (%.0f texel pairs); against the reference rms %.4f (mean %.4f, over its mean %.4f); the reference's own change rms %.4f; "
+	       "%d of %d mirror texels dropped\n",
+	       label, variant, st->excessJudged ? sqrt(st->excess2 / st->excessJudged) : 0,
+	       st->excessJudged ? 100 * st->excessOver / st->excessJudged : 0, st->judged ? sqrt(st->change2 / st->judged) : 0,
+	       st->judged ? 100 * st->changed / st->judged : 0, st->judged, st->compared ? sqrt(st->error2 / st->compared) : 0,
+	       st->compared ? st->error1 / st->compared : 0,
+	       st->referenceSum > 0 ? sqrt(st->absolute2 * st->compared) / st->referenceSum : 0, st->referenceJudged ? sqrt(st->reference2 / st->referenceJudged) : 0,
+	       st->dropped, st->expected);
+}
+static void mmPrintNear(const char *label, const char *variant, const MmStats *st) {
+	printf("%s %s: error rms by place: away from emitters %.4f (%.0f), beside one %.4f (%.0f), on one %.4f (%.0f)\n", label, variant,
+	       sqrt(st->nearError2[0] / fmax(st->nearCount[0], 1)), st->nearCount[0], sqrt(st->nearError2[1] / fmax(st->nearCount[1], 1)),
+	       st->nearCount[1], sqrt(st->nearError2[2] / fmax(st->nearCount[2], 1)), st->nearCount[2]);
+}
+static double mmChange(const MmStats *st) { return st->judged ? sqrt(st->change2 / st->judged) : 0; }
+static double mmFlicker(const MmStats *st) { return st->excessJudged ? sqrt(st->excess2 / st->excessJudged) : 0; }
+static double mmMeanError(const MmStats *st) { return st->compared ? st->error1 / st->compared : 0; }
+static double mmNormalError(const MmStats *st) { return st->referenceSum > 0 ? sqrt(st->absolute2 * st->compared) / st->referenceSum : 0; }
+static double mmError(const MmStats *st) { return st->compared ? sqrt(st->error2 / st->compared) : 0; }
+// The motion cases: 0 held (TAA's jitter only); 1 walking and 2 running at 60 frames a second, 3 and 4 at 120. Frames 1-32
+// strafe sideways (4.3 or 5.6 blocks a second), 33-63 turn (45 or 90 degrees a second).
+static const char *const mmCaseNames[] = {"held", "walking 60 fps", "running 60 fps", "walking 120 fps", "running 120 fps"};
+static void mmMotion(int which, int frame, float *offset, float *yaw) {
+	float speed = which == 0 ? 0 : (which & 1) ? 4.3f : 5.6f, turn = which == 0 ? 0 : (which & 1) ? 45 : 90;
+	float fps = which >= 3 ? 120 : 60;
+	int strafe = frame < 32 ? frame : 32, turning = frame < 32 ? 0 : frame - 32;
+	*offset = speed / fps * strafe;
+	*yaw = -turn / fps * turning;
+}
+// The camera of a meter frame: base view rotation times yaw, camera moved by offset blocks along x (the grid's corner moves
+// the other way), the projection jittered as ShadeTaa does, the previous frame's jittered view-projection as the
+// reprojection (shifted by the camera's move, as ShadeFrameUpdater does).
+static MmCamera mmSetCamera(GiPixelParams *p, simd_float4x4 proj, simd_float4x4 view, simd_float4 grid, float offset,
+                            unsigned frame, int w, int h, bool first, simd_float4x4 *previousJittered, float *previousOffset) {
+	simd_float4x4 jittered = fixtureJitteredProjection(proj, frame, 32, w, h), viewProj = simd_mul(jittered, view);
+	p->grid = grid;
+	p->grid.x -= offset;
+	p->view = view;
+	p->projection = jittered;
+	p->invViewProj = simd_inverse(viewProj);
+	simd_float4x4 move = matrix_identity_float4x4;
+	move.columns[3].x = offset - *previousOffset;
+	p->prevViewProj = first ? viewProj : simd_mul(*previousJittered, move);
+	*previousJittered = viewProj;
+	*previousOffset = offset;
+	return (MmCamera){simd_mul(proj, view), p->grid};
+}
+// The water twin of glassreflect.h's GI_GLASS_MOTION_ONLY (GI_WATER_MOTION_ONLY, run by glassMotion with water set): the
+// pool with the wall of case (g, h) lit at night by the lamp of case (g), the riverbed and wall in a block checker of albedo
+// .65 and .18 with the 16-texel texture of glMotionScene, under the eye pitched down 16 degrees. The wall is in view as well
+// as in the water, so many hits read the composed frame (giReflectOnScreen).
+static void wrMotionScene(GiCell *cells, int n) {
+	wrScene(cells, n, 2);
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->albedo[3] != 1) continue;
+				float a = ((x + y + z) & 1) ? .65f : .18f;
+				c->albedo[0] = a;
+				c->albedo[1] = a * .9f;
+				c->albedo[2] = a * .8f;
+				for (int f = 0; f < 6; f++) {
+					c->faces[f][0] = c->albedo[0];
+					c->faces[f][1] = c->albedo[1];
+					c->faces[f][2] = c->albedo[2];
+					c->faces[f][3] = 2 + f / 2;
+				}
+			}
+	for (int k = 0; k < 3; k++) cells[giIndex(14, 12, 7, n)].emission[k] = 40;
+}
+// The meter's CPU hit of trace texel (tx, ty) on p's unjittered rays (wrReference's walk).
+static MmHit wrMotionHit(const GiCell *cells, int n, const GiPixelParams *p, const float *depth, int tx, int ty) {
+	MmHit r = {0};
+	WaterRef w = wrReference(cells, n, p, depth, tx, ty);
+	if (w.kind != 1) {
+		r.kind = w.kind == -1 ? -1 : 0;
+		return r;
+	}
+	float px = (tx + .5f) * p->screen.x / p->screen.z, py = (ty + .5f) * p->screen.y / p->screen.w, eye[3], q[3];
+	wrEye(p, eye);
+	wrUnproject(p, px, py, .5f, q);
+	double view[3], len = 0;
+	for (int k = 0; k < 3; k++) {
+		view[k] = q[k] - eye[k];
+		len += view[k] * view[k];
+	}
+	len = sqrt(len);
+	r.kind = 1;
+	int axis = w.normal[0] != 0 ? 0 : w.normal[1] != 0 ? 1 : 2;
+	r.face = 2 * axis + (w.normal[axis] > 0);
+	r.path = w.ts + w.t;
+	for (int dz = -1; dz <= 1; dz++)
+		for (int dy = -1; dy <= 1; dy++)
+			for (int dx = -1; dx <= 1; dx++) {
+				int x = w.cell[0] + dx, y = w.cell[1] + dy, z = w.cell[2] + dz;
+				if (x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n) continue;
+				const GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->emission[0] + c->emission[1] + c->emission[2] > 0) r.near = MAX(r.near, dx || dy || dz ? 1 : 2);
+			}
+	for (int k = 0; k < 3; k++) {
+		r.hit[k] = w.hit[k];
+		r.seen[k] = eye[k] - p->grid[k] + view[k] / len * r.path;
+	}
+	return r;
 }

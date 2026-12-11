@@ -735,6 +735,11 @@ int main(int argc, char **argv) {
 		}
 		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
+#ifndef GI_MIRROR_MOTION_BASE
+		// GI_MIRROR_HISTORY=<frames>: the mirrors' history as the game sets it (mcopt.shade.ptgi.test.reflections.history: 8), for
+		// the cost harnesses and the cases that do not set it themselves; unset, none (the mirrors as before).
+		if (getenv("GI_MIRROR_HISTORY")) mc_gipixel_mirror_history(s, atoi(getenv("GI_MIRROR_HISTORY")));
+#endif
 		if (getenv("GI_VARIANTS_ONLY")) {
 			for (unsigned bits=0;bits<32;bits++) {
 				uint32_t flags=(bits&1 ? GI_RAY_APERTURES : 0) | (bits&2 ? GI_RAY_DISTANT : 0)
@@ -1188,6 +1193,14 @@ int main(int argc, char **argv) {
 #ifndef GI_GLASS_BASE
 		if (getenv("GI_GLASS_SCALE_COST")) {
 			glassScaleCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_LIST_ONLY")) {
+			glassListCase(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_MOTION_ONLY") || getenv("GI_WATER_MOTION_ONLY")) {
+			glassMotion(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_GLASS_REFLECT_COST")) {

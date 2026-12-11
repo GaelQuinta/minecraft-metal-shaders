@@ -781,18 +781,107 @@ static void glHalfGridCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	mc_gipixel_reflection_light(s, 0, 0);
 	mc_gipixel_glass_scale(s, 1);
 }
+// (m) Through stained glass: the box of case (a) with one uniform emission and a blue stained pane wall (z = 27, a bar
+// along x, the density writeGlass gives vanilla blue stained glass) behind the eye, before the far wall. A mirrored ray that
+// crosses the pane must see the wall as the author draws the pane over it, (1 - a) + a x colour of its texture (the
+// table mc_gipixel_glass_blend takes; here a = .64 and vanilla blue's sRGB 51, 76, 178), within 3% per colour ratio: not
+// the absorption the diffuse paths use for light through glass, which leaves the wall almost pure blue.
+static void glTintCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                       GiParams *gp) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	simd_float4x4 proj = p.projection;
+	glScene(cells, n, GL_CLEAR_BLOCK, false);
+	const int paneId = 450, paneZ = 27;
+	for (int y = 6; y < 20; y++)
+		for (int x = 1; x < n - 1; x++) {
+			GiCell *c = cells + giIndex(x, y, paneZ, n);
+			memset(c, 0, sizeof(*c));
+			c->sky[0] = 1;
+			c->sky[1] = paneId;
+			c->sky[2] = 3;
+			c->sky[3] = 3; // arms west and east: one bar along x
+			c->albedo[0] = 5.41f; // vanilla blue's density (writeGlass)
+			c->albedo[1] = 3.68f;
+			c->albedo[2] = 0;
+		}
+	publish(g, cells, gp);
+	const float alpha = .64f, srgb[3] = {51 / 255.f, 76 / 255.f, 178 / 255.f};
+	float factor[3];
+	uint32_t word = 1u << 24;
+	for (int k = 0; k < 3; k++) {
+		float linear = srgb[k] <= .04045f ? srgb[k] / 12.92f : powf((srgb[k] + .055f) / 1.055f, 2.4f);
+		factor[k] = 1 - alpha + alpha * linear;
+		word |= (uint32_t)lroundf(factor[k] * 255) << (8 * k);
+		factor[k] = lroundf(factor[k] * 255) / 255.f; // (as the table holds it)
+	}
+	uint32_t *table = calloc(paneId + 1, sizeof(uint32_t));
+	table[paneId] = word;
+#ifndef GI_GLASS_TINT_BASE
+	mc_gipixel_glass_blend(table, paneId + 1);
+#endif
+	free(table);
+	glSetCamera(&p, proj, glYaw(10));
+	float *opaque = wrDepth(cells, n, &p, simd_mul(proj, p.view), w, h);
+	wrUpload(enc, depth, opaque);
+	wrUpload(enc, s->rasterDepth, opaque);
+	mc_gipixel_glass_reflections(s, 1);
+	p.control.z += 2;
+	glFrame(s, g, enc, scene, depth, &p, NULL);
+	float *gpu = pixels(enc, mc_gipixel_glass_reflection());
+	int tw = s->w, th = s->h, through = 0, right = 0;
+	double sum[3] = {0};
+	GiPixelParams packed = p;
+	packed.screen.z = tw;
+	packed.screen.w = th;
+	for (int y = 0; y < th; y++)
+		for (int x = 0; x < tw; x++) {
+			GlassRef r = glReference(cells, n, &packed, opaque, x, y, GL_CLEAR_BLOCK);
+			if (r.kind != 1 || r.cell[2] != n - 1) continue;
+			// where the mirrored ray crosses the pane's plane: inside the pane wall, away from its edges
+			double o[3], d[3];
+			glRay(&packed, (x + .5f) * w / tw, (y + .5f) * h / th, o, d);
+			double t = (glFacePlane(GL_CLEAR_BLOCK) - o[2]) / d[2], sx = o[0] + d[0] * t, sy = o[1] + d[1] * t;
+			double u = (paneZ + .5 - glFacePlane(GL_CLEAR_BLOCK)) / -d[2], px = sx + d[0] * u, py = sy + d[1] * u;
+			if (px < 1.1 || px > n - 1.1 || py < 6.1 || py > 19.9) continue;
+			const float *v = gpu + 4 * (y * tw + x);
+			through++;
+			bool ok = true;
+			for (int k = 0; k < 3; k++) {
+				double expected = r.rgb[k] * factor[k];
+				sum[k] += v[k] / fmax(r.rgb[k], 1e-6);
+				ok &= fabs(v[k] - expected) <= .03 * expected + 1e-3;
+			}
+			right += ok;
+		}
+	double mean[3] = {sum[0] / fmax(through, 1), sum[1] / fmax(through, 1), sum[2] / fmax(through, 1)};
+	printf("GLASS_TINT the wall in the mirror through a blue pane: kept r %.3f g %.3f b %.3f (as drawn %.3f %.3f %.3f; blue over red "
+	       "%.2f against %.2f); %d of %d texels within 3%%\n", mean[0], mean[1], mean[2], factor[0], factor[1], factor[2],
+	       mean[2] / fmax(mean[0], 1e-6), factor[2] / factor[0], right, through);
+	check(through > tw * th / 20, "enough mirrored rays cross the pane");
+	check(right >= .99 * through, "a mirror sees through stained glass as the author draws it");
+	free(gpu);
+	free(opaque);
+#ifndef GI_GLASS_TINT_BASE
+	mc_gipixel_glass_blend(NULL, 0);
+#endif
+}
 // (i) A held camera under TAA's jitter: two frames whose projections carry different sub-pixel jitter, as ShadeTaa.jitter
 // shifts them (up to half a world pixel each way), with the depth drawn through them, give the same glass mirror texel for
 // texel at the full and the half grid: the mirror is traced on the unjittered texel centres (giReflectSteady). Jittered rays
-// moved its reflections from frame to frame, and nothing averages the mirror over frames.
+// moved its reflections from frame to frame, and nothing averages the mirror over frames. With history (the mirrors'
+// history, mcopt.shade.ptgi.test.reflections.history) the second frame keeps the first's history: a held camera reprojects
+// every texel onto itself, and the mirror must still be the same.
 static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
-                         GiCell *cells, GiParams *gp, int scale) {
+                         GiCell *cells, GiParams *gp, int scale, int history) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
 	simd_float4x4 proj = p.projection;
 	mc_gipixel_glass_scale(s, scale);
 	glScene(cells, n, GL_CLEAR_BLOCK, true);
 	publish(g, cells, gp);
 	mc_gipixel_glass_reflections(s, 1);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, history);
+#endif
 	const float jitter[2][2] = {{.45f, .3f}, {-.4f, -.45f}};
 	float *mirror[2];
 	uint8_t *codes[2];
@@ -808,6 +897,7 @@ static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 		wrUpload(enc, s->rasterDepth, opaque);
 		free(opaque);
 		p.control.z += 2;
+		p.control.w = f == 0 || !history;
 		glFrame(s, g, enc, scene, depth, &p, NULL);
 		mirror[f] = pixels(enc, mc_gipixel_glass_reflection());
 		codes[f] = glReadInfo(enc, mc_gipixel_glass_info());
@@ -821,14 +911,17 @@ static void glJitterCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene,
 		for (int c = 0; c < 4 && equal; c++) equal = fabsf(mirror[0][4 * i + c] - mirror[1][4 * i + c]) <= 1e-3f * fmaxf(1, fabsf(mirror[0][4 * i + c]));
 		same += equal;
 	}
-	printf("GLASS_JITTER %s grid: two jitters, held camera: %d of %d glass texels the same (%d with another face code)\n",
-	       scale == 2 ? "half" : "full", same, glass, codeDiffers);
+	printf("GLASS_JITTER %s grid%s: two jitters, held camera: %d of %d glass texels the same (%d with another face code)\n",
+	       scale == 2 ? "half" : "full", history ? ", history" : "", same, glass, codeDiffers);
 	check(glass > texels / 8 && same >= .999 * glass, "a held camera's glass mirror does not move with TAA's jitter");
 	for (int f = 0; f < 2; f++) {
 		free(mirror[f]);
 		free(codes[f]);
 	}
 	mc_gipixel_glass_scale(s, 1);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, 0);
+#endif
 }
 // (k) The author's sky (mcopt.shade.ptgi.test.reflections.glassSky, ptgi_glass_sky.metal): where a mirrored ray leaves the
 // traced volume, the glass shows his sky as his glossy glass shows it, and only there. The sky pass's library is composed as
@@ -1221,6 +1314,53 @@ static void glSkyCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 			free(codes[f]);
 		}
 	}
+	// At the half grid, the edge between the roof the upper glass mirrors and the sky below it (scene 2) follows the trace
+	// grid: a trace texel beside that edge shows what its own mirrored ray reaches (the sky and its glint, or the roof's light),
+	// where it showed the half texel's, in steps two trace texels wide (the morning sun's glint in glass, with its stepped edge).
+	{
+		glSkyScene(cells, n, 2);
+		publish(g, cells, gp);
+		mc_gipixel_glass_scale(s, 2);
+		p.projection = proj;
+		glSetCamera(&p, proj, simd_mul(wrPitch(-12), glYaw(10)));
+		float *opaque = wrDepth(cells, n, &p, simd_mul(proj, p.view), w, h);
+		wrUpload(enc, depth, opaque);
+		wrUpload(enc, s->rasterDepth, opaque);
+		double sun[3] = {0, .5, .866};
+		glSkyGlobals(enc->ctx->device, dir, &p, simd_mul(proj, p.view), sun, w, h);
+		p.control.z += 2;
+		glFrame(s, g, enc, scene, depth, &p, NULL);
+		float *mirror = pixels(enc, mc_gipixel_glass_reflection());
+		int tw = s->w, th = s->h, edge = 0, right = 0;
+		GiPixelParams packed = p;
+		packed.screen.z = tw;
+		packed.screen.w = th;
+		int *kind = malloc(sizeof(int) * tw * th);
+		for (int y = 0; y < th; y++)
+			for (int x = 0; x < tw; x++) kind[y * tw + x] = glSkyRay(cells, n, &packed, opaque, x, y);
+		for (int y = 1; y < th - 1; y++)
+			for (int x = 1; x < tw - 1; x++) {
+				int i = y * tw + x, k = kind[i];
+				if (k != 1 && k != 2) continue;
+				bool beside = false;
+				for (int d = 0; d < 4; d++) {
+					int j = i + (d == 0 ? 1 : d == 1 ? -1 : d == 2 ? tw : -tw);
+					beside |= (kind[j] == 1 || kind[j] == 2) && kind[j] != k;
+				}
+				if (!beside) continue;
+				edge++;
+				// the roof's light keeps its emission's ratios (1, .5, .25); the sky, its glint and anything mixed do not
+				const float *v = mirror + 4 * i;
+				bool roofLike = v[0] > 0 && fabsf(v[1] / v[0] - .5f) < .03f && fabsf(v[2] / v[0] - .25f) < .03f;
+				right += roofLike == (k == 1);
+			}
+		printf("GLASS_SKY_EDGE half grid, the roof's edge in the glass: %d of %d trace texels beside it show what their own mirrored "
+		       "ray reaches\n", right, edge);
+		check(edge > 40 && right >= .9 * edge, "the edge between a mirrored hit and the sky follows the trace grid at the half grid");
+		free(kind);
+		free(mirror);
+		free(opaque);
+	}
 	mc_gipixel_glass_scale(s, 1);
 	mc_gipixel_glass_sky(s, nil);
 	glSkyGlobalsOff();
@@ -1550,9 +1690,12 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	glFamilyCase(s, g, enc, scene, depth, p, cells, gp, GL_MIXED_BLOCKS, .995);
 	glFamilyCase(s, g, enc, scene, depth, p, cells, gp, GL_MIXED_PANES, .995);
 	glSeamCase(s, g, enc, scene, depth, p, cells, gp);
-	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 1);
-	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 2);
+	for (int history = 0; history <= 8; history += 8) {
+		glJitterCase(s, g, enc, scene, depth, p, cells, gp, 1, history);
+		glJitterCase(s, g, enc, scene, depth, p, cells, gp, 2, history);
+	}
 	glSkyCases(s, g, enc, scene, depth, p, cells, gp, dir);
+	glTintCase(s, g, enc, scene, depth, p, cells, gp);
 	glHaloCases(s, g, enc, scene, depth, p, cells, gp, dir);
 	glHalfGridCases(s, g, enc, scene, depth, p, cells, gp);
 	glSkipCase(s, g, enc, scene, depth, p, cells, gp);
@@ -1918,5 +2061,355 @@ static void glassScaleCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 		free(blend[k]);
 		free(total[k]);
 	}
+}
+// GI_GLASS_LIST_ONLY: the corner cache's list of texels waiting for their light holds every texel of a glass wall that
+// fills a trace grid larger than its old fixed length (131,072). The lamp-lit box of case (g) at the full grid, its walls
+// lit only through the corner cache (no emission, sun or sky), so a texel left off the list shows black: every clear glass
+// texel whose mirrored ray hits a wall must have light. Run at a trace grid of more than 131,072 texels (480x300).
+static void glassListCase(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                          GiParams *gp) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	check(n == 32, "the glass list fixture uses the 32-block scene");
+	simd_float4x4 proj = p.projection;
+	p.grid = (simd_float4){-16, -12, -24, n};
+	p.settings = (simd_float4){1, 0, 0, 2}; // raw; the lamps light the walls
+	p.control = (simd_uint4){1, 1, 0, 1};
+	p.lightDir = (simd_float4){0, .6f, .8f, 0};
+	p.sun = p.sky = (simd_float4){0};
+	GiParams params = *gp;
+	for (int k = 0; k < 4; k++) params.sun[k] = params.sky[k] = 0;
+	glIds();
+	glScene(cells, n, GL_CLEAR_BLOCK, 2);
+	publish(g, cells, &params);
+	glSetCamera(&p, proj, glYaw(20));
+	float *opaque = wrDepth(cells, n, &p, simd_mul(proj, p.view), w, h);
+	wrUpload(enc, depth, opaque);
+	wrUpload(enc, s->rasterDepth, opaque);
+	mc_gipixel_reflections(s, 1);
+	mc_gipixel_glass_reflections(s, 1);
+	mc_gipixel_glass_scale(s, 1);
+	mc_gipixel_reflection_light(s, 8, 0);
+	int tw = s->w, th = s->h, glass = 0, dark = 0;
+	for (int frame = 0; frame < 2; frame++) {
+		p.control.z = 9000 + frame;
+		glFrame(s, g, enc, scene, depth, &p, NULL);
+		float *mirror = pixels(enc, mc_gipixel_glass_reflection());
+		uint8_t *info = glReadInfo(enc, mc_gipixel_glass_info());
+		GiPixelParams packed = p;
+		packed.screen.z = tw;
+		packed.screen.w = th;
+		for (int y = 0; y < th; y++)
+			for (int x = 0; x < tw; x++) {
+				int i = y * tw + x;
+				if (!info[i] || glReference(cells, n, &packed, opaque, x, y, GL_CLEAR_BLOCK).kind != 1) continue;
+				glass++;
+				dark += .2126 * mirror[4 * i] + .7152 * mirror[4 * i + 1] + .0722 * mirror[4 * i + 2] <= 0;
+			}
+		free(mirror);
+		free(info);
+	}
+	printf("GLASS_LIST trace grid %dx%d (%d texels): %d clear glass texels over two frames hit a lamp-lit wall, %d of them without light\n",
+	       tw, th, tw * th, glass, dark);
+	check(glass > 2 * 131072, "the glass wall fills more texels than the corner cache's old list length");
+	check(dark == 0, "no glass mirror texel loses its corner light when the grid outgrows the old list");
+	free(opaque);
+	mc_gipixel_reflection_light(s, -1, 1);
+	mc_gipixel_glass_reflections(s, 0);
+	mc_gipixel_reflections(s, 0);
+	printf("PASS glass mirror texels all listed for their corner light\n");
+}
+// GI_GLASS_MOTION_ONLY: the glass mirror while the camera moves (waterreflect.h's meter, MmHit and mmFrame). The box of
+// case (g), lit only by three lamps under its ceiling, with a block checker of albedo .65 and .18 on its walls and a glowing
+// patch on the wall behind the eye; the glass wall six blocks ahead, the eye turned 15 degrees, the raster drawn for every
+// frame (guides and depth through TAA's jittered projection) and the compute filter, as at the game's Quality level (its
+// trace grid at the run's divisor, the glass at glassScale 2 and then 1). Each case runs 16 frames still, then 64 measured
+// ones: held, then strafing and turning at walking and running speed at 60 and 120 frames a second (mmMotion). Sequences:
+// the converged reference (256 paths a corner and no on-screen reads, so every hit is lit the same deterministic way), the
+// mirror as the game lights it without the history and with it (mc_gipixel_mirror_history), and without the history with
+// on-screen reads off (what the corner cache alone changes). GI_GLASS_MOTION_ASSERT=1 asserts the history's numbers.
+// The walls carry a 16x16 texture as block textures do (mc_gi_details: one record per face axis), its texels from a fixed
+// hash between sRGB 60 and 230, so a mirror sampling it point by point at a distance aliases as it would in the game.
+static void glMotionScene(GiState *g, GiCell *cells, int n) {
+	glScene(cells, n, GL_CLEAR_BLOCK, 2);
+	uint32_t texels[256];
+	double mean = 0;
+	for (int i = 0; i < 256; i++) {
+		uint32_t hash = (uint32_t)i * 2654435761u;
+		hash ^= hash >> 15;
+		hash *= 2246822519u;
+		hash ^= hash >> 13;
+		int v = 60 + (int)(hash % 171);
+		texels[i] = 0xff000000u | (uint32_t)v << 16 | (uint32_t)v << 8 | (uint32_t)v;
+		double srgb = v / 255.0;
+		mean += srgb > .04045 ? pow((srgb + .055) / 1.055, 2.4) : srgb / 12.92;
+	}
+	mean /= 256;
+	GiDetail details[3] = {{.u = {0, 0, 1, 0}, .v = {0, 1, 0, 0}, .mean = {mean, mean, mean, 0}, .texture = {0, 16, 16, 0}},
+	                       {.u = {1, 0, 0, 0}, .v = {0, 0, 1, 0}, .mean = {mean, mean, mean, 0}, .texture = {0, 16, 16, 0}},
+	                       {.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .mean = {mean, mean, mean, 0}, .texture = {0, 16, 16, 0}}};
+	check(mc_gi_details(g, details, 3, texels, 256), "install the walls' texture");
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->albedo[3] != 1 || c->emission[3] != 0) continue;
+				float a = ((x + y + z) & 1) ? .65f : .18f;
+				c->albedo[0] = a;
+				c->albedo[1] = a * .9f;
+				c->albedo[2] = a * .8f;
+				for (int f = 0; f < 6; f++) {
+					c->faces[f][0] = c->albedo[0];
+					c->faces[f][1] = c->albedo[1];
+					c->faces[f][2] = c->albedo[2];
+					c->faces[f][3] = 2 + f / 2;
+				}
+			}
+	for (int y = 10; y < 13; y++)
+		for (int x = 13; x < 16; x++) {
+			GiCell *c = cells + giIndex(x, y, n - 1, n);
+			c->albedo[0] = c->albedo[1] = c->albedo[2] = .8f;
+			c->emission[0] = 2.4f;
+			c->emission[1] = 1.2f;
+			c->emission[2] = .6f;
+			c->emission[3] = 1;
+		}
+}
+// The meter's CPU hit of trace texel (tx, ty) through clear glass blocks (face z = 15), on p's unjittered rays.
+static MmHit glMotionHit(const GiCell *cells, int n, const GiPixelParams *p, const float *depth, int tx, int ty) {
+	MmHit r = {0};
+	float px = (tx + .5f) * p->screen.x / p->screen.z, py = (ty + .5f) * p->screen.y / p->screen.w;
+	double o[3], d[3];
+	glRay(p, px, py, o, d);
+	if (d[2] >= 0) return r;
+	double plane = glFacePlane(GL_CLEAR_BLOCK), t = (plane - o[2]) / d[2];
+	double at[3] = {o[0] + d[0] * t, o[1] + d[1] * t, plane};
+	double edge = fmin(fmin(at[0] - 4, 28 - at[0]), fmin(at[1] - 6, 20 - at[1]));
+	if (fabs(edge) < .02) {
+		r.kind = -1;
+		return r;
+	}
+	if (edge < 0) return r;
+	double limit = glOpaqueDistance(p, depth, px, py, d), margin = .02 + .001 * t;
+	if (fabs(t - (limit - margin)) < .01) {
+		r.kind = -1;
+		return r;
+	}
+	if (t >= limit - margin) return r;
+	double m[3] = {at[0], at[1], at[2] + .003}, md[3] = {d[0], d[1], -d[2]};
+	int cell[3];
+	double normal[3], near;
+	double hit = wrWalk(cells, n, m, md, 1e9, cell, normal, &near);
+	if (hit < 0) return r;
+	if (near < .02) {
+		r.kind = -1;
+		return r;
+	}
+	r.kind = 1;
+	int axis = normal[0] != 0 ? 0 : normal[1] != 0 ? 1 : 2;
+	r.face = 2 * axis + (normal[axis] > 0);
+	r.path = t + hit;
+	for (int dz = -1; dz <= 1; dz++)
+		for (int dy = -1; dy <= 1; dy++)
+			for (int dx = -1; dx <= 1; dx++) {
+				int x = cell[0] + dx, y = cell[1] + dy, z = cell[2] + dz;
+				if (x < 0 || y < 0 || z < 0 || x >= n || y >= n || z >= n) continue;
+				const GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->emission[0] + c->emission[1] + c->emission[2] > 0) r.near = MAX(r.near, dx || dy || dz ? 1 : 2);
+			}
+	for (int k = 0; k < 3; k++) {
+		r.hit[k] = m[k] + md[k] * hit;
+		r.seen[k] = o[k] + d[k] * r.path;
+	}
+	return r;
+}
+enum { GL_MOTION_REFERENCE, GL_MOTION_BASE, GL_MOTION_HISTORY, GL_MOTION_OFFSCREEN, GL_MOTION_OFFSCREEN_HISTORY, GL_MOTION_VARIANTS };
+static const char *const glMotionVariants[] = {"reference", "no history", "history", "no history, corner cache only",
+                                               "history, corner cache only"};
+// The reference's rays per texel, a 4x4 stratified pattern (mc_gipixel_glass_sample).
+enum { GL_MOTION_SAMPLES = 16 };
+// One sequence of a case: 16 still frames, then 64 measured. The reference sequence (no still frames: nothing in it keeps
+// state) traces the full grid GL_MOTION_SAMPLES times a frame with the rays moved within their texels and keeps the mean
+// luminance where at least half of them found clear glass; the others read it.
+static bool glMotionWater; // the water twin (GI_WATER_MOTION_ONLY): waterreflect.h's pool, the water mirror's texture
+static void glMotionSequence(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                             const GiCell *cells, int n, simd_float4x4 proj, int which, int variant, int scale, int frames,
+                             float **reference, unsigned *counter, MmStats *st) {
+	bool isReference = variant == GL_MOTION_REFERENCE;
+	mc_gipixel_glass_scale(s, isReference ? 1 : scale);
+	int w = (int)scene.width, h = (int)scene.height, tw = s->w, th = s->h, texels = tw * th;
+	const simd_float4 grid = glMotionWater ? (simd_float4){-16, -12, -24, n} : (simd_float4){-16, -12, -21, n};
+	bool offscreen = variant == GL_MOTION_OFFSCREEN || variant == GL_MOTION_OFFSCREEN_HISTORY;
+	mc_gipixel_reflection_light(s, isReference ? 256 : offscreen ? 8 : -1, !isReference && !offscreen);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, variant == GL_MOTION_HISTORY || variant == GL_MOTION_OFFSCREEN_HISTORY ? frames : 0);
+#endif
+	simd_float4x4 previousJittered = matrix_identity_float4x4;
+	float previousOffset = 0;
+	MmCamera before = {0};
+	MmHit *hits = calloc((size_t)texels, sizeof(MmHit)), *hitsBefore = calloc((size_t)texels, sizeof(MmHit));
+	float *lumBefore = calloc((size_t)texels, sizeof(float)), *lum = malloc(sizeof(float) * texels);
+	double *sum = malloc(sizeof(double) * texels);
+	int *seen = malloc(sizeof(int) * texels);
+	WrPixel *ids = calloc((size_t)w * h, sizeof(WrPixel));
+	*st = (MmStats){0};
+	int first = isReference ? 0 : -16;
+	for (int f = first; f < 64; f++) {
+		float offset = 0, yaw = 0;
+		if (f > 0) mmMotion(which, f, &offset, &yaw);
+		simd_float4x4 view = glMotionWater ? simd_mul(wrPitch(16), glYaw(yaw)) : glYaw(15 + yaw);
+		MmCamera camera = mmSetCamera(&p, proj, view, grid, offset, *counter, w, h, f == first, &previousJittered, &previousOffset);
+		float *opaque = wrRaster(enc, s, scene, depth, cells, n, &p, simd_mul(p.projection, view), false, 1, false, ids);
+		memset(sum, 0, sizeof(double) * texels);
+		memset(seen, 0, sizeof(int) * texels);
+		int samples = isReference ? GL_MOTION_SAMPLES : 1;
+		for (int k = 0; k < samples; k++) {
+#ifndef GI_MIRROR_MOTION_BASE
+			if (isReference) mc_gipixel_glass_sample(s, ((k & 3) + .5f) / 4 - .5f, ((k >> 2) + .5f) / 4 - .5f);
+#endif
+			p.control.z = 7000 + 2 * (*counter)++;
+			p.control.w = f == first;
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "resolve the moving glass view");
+			finish(enc);
+			if (f < 0) break;
+			if (glMotionWater) {
+				float *mirror = pixels(enc, mc_gipixel_water_reflection()); // (rows 0 to th - 1: the mirror)
+				for (int i = 0; i < texels; i++)
+					if (mirror[4 * i + 3] < 0 && mirror[4 * i] >= 0) {
+						sum[i] += mmLuminance(mirror + 4 * i);
+						seen[i]++;
+					}
+				free(mirror);
+			} else {
+				float *mirror = pixels(enc, mc_gipixel_glass_reflection());
+				uint8_t *info = glReadInfo(enc, mc_gipixel_glass_info());
+				for (int i = 0; i < texels; i++)
+					if (info[i] && !(info[i] & 8)) {
+						sum[i] += mmLuminance(mirror + 4 * i);
+						seen[i]++;
+					}
+				free(mirror);
+				free(info);
+			}
+		}
+#ifndef GI_MIRROR_MOTION_BASE
+		mc_gipixel_glass_sample(s, 0, 0);
+#endif
+		if (f < 0) {
+			free(opaque);
+			before = camera;
+			continue;
+		}
+		GiPixelParams steady = p;
+		steady.invViewProj = simd_inverse(simd_mul(proj, view));
+		steady.screen.z = tw;
+		steady.screen.w = th;
+		for (int y = 0; y < th; y++)
+			for (int x = 0; x < tw; x++)
+				hits[y * tw + x] = glMotionWater ? wrMotionHit(cells, n, &steady, opaque, x, y) : glMotionHit(cells, n, &steady, opaque, x, y);
+		free(opaque);
+		for (int i = 0; i < texels; i++) lum[i] = 2 * seen[i] >= samples ? (float)(sum[i] / seen[i]) : -1;
+		if (isReference) memcpy(reference[f], lum, sizeof(float) * texels);
+		double was = st->error2, wasCount = st->compared;
+		mmFrame(st, hits, f ? hitsBefore : NULL, lum, lumBefore, reference[f], f && !isReference ? reference[f - 1] : NULL, before,
+		        tw, th, w, h, 2 / (proj.columns[1][1] * th));
+		if (getenv("GI_GLASS_MOTION_TRACE") && !isReference && f % 4 == 0)
+			printf("GLASS_MOTION_TRACE %s frame %d error rms %.4f\n", glMotionVariants[variant], f,
+			       sqrt((st->error2 - was) / fmax(st->compared - wasCount, 1)));
+		memcpy(lumBefore, lum, sizeof(float) * texels);
+		MmHit *swap = hits;
+		hits = hitsBefore;
+		hitsBefore = swap;
+		before = camera;
+	}
+	free(hits);
+	free(hitsBefore);
+	free(lumBefore);
+	free(lum);
+	free(sum);
+	free(seen);
+	free(ids);
+}
+static void glassMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                        GiParams *gp) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	check(n == 32, "the mirror motion fixture uses the 32-block scene");
+	glMotionWater = getenv("GI_WATER_MOTION_ONLY") != NULL;
+	const char *tag = glMotionWater ? "WATER_MOTION" : "GLASS_MOTION";
+	// A game-like lens: 70 degrees vertically.
+	float near = .1f, far = 100, f = 1 / tanf(35 * (float)M_PI / 180);
+	simd_float4x4 proj = {.columns = {{f * h / w, 0, 0, 0}, {0, f, 0, 0}, {0, 0, near / (far - near), -1}, {0, 0, near * far / (far - near), 0}}};
+	p.settings.x = 1;
+	p.settings.y = 0;
+	p.settings.w = glMotionWater ? 3 : 2; // the lamps light the walls
+	p.control = (simd_uint4){1, 2, 0, 1};
+	p.lightDir = (simd_float4){0, .6f, .8f, 0};
+	p.sun = p.sky = (simd_float4){0};
+	GiParams params = *gp;
+	for (int k = 0; k < 4; k++) params.sun[k] = params.sky[k] = 0;
+	glIds();
+	glMotionScene(g, cells, n); // (and the walls' texture)
+	if (glMotionWater) wrMotionScene(cells, n);
+	publish(g, cells, &params);
+	mc_gipixel_reflections(s, 1);
+	mc_gipixel_glass_reflections(s, !glMotionWater);
+	bool assert = getenv("GI_GLASS_MOTION_ASSERT") != NULL;
+	const char *only = getenv("GI_GLASS_MOTION_CASES"); // e.g. "14": walking and running at 60 (held always runs)
+	int frames = getenv("GI_GLASS_MOTION_FRAMES") ? atoi(getenv("GI_GLASS_MOTION_FRAMES")) : 8; // the history's length (the game's)
+	unsigned counter = 0;
+	mc_gipixel_glass_scale(s, 1);
+	int texels = s->w * s->h;
+	float **reference = malloc(sizeof(float *) * 64);
+	for (int i = 0; i < 64; i++) reference[i] = malloc(sizeof(float) * texels);
+	MmStats held[3][GL_MOTION_VARIANTS] = {{{0}}};
+	for (int which = 0; which < 5; which++) {
+		if (only && which && !strchr(only, '0' + which)) continue;
+		MmStats truth;
+		glMotionSequence(s, g, enc, scene, depth, p, cells, n, proj, which, GL_MOTION_REFERENCE, 1, frames, reference, &counter, &truth);
+		for (int scale = 2; scale >= 1; scale--) {
+			if (getenv("GI_GLASS_MOTION_SCALE") && atoi(getenv("GI_GLASS_MOTION_SCALE")) != scale) continue;
+			if (glMotionWater && scale == 2) continue; // (the water mirror has the trace grid only)
+			MmStats st[GL_MOTION_VARIANTS] = {{0}};
+			st[GL_MOTION_REFERENCE] = truth;
+			int variants = getenv("GI_GLASS_MOTION_VARIANTS") ? atoi(getenv("GI_GLASS_MOTION_VARIANTS")) : ~0; // a bit per variant
+			for (int v = GL_MOTION_BASE; v < GL_MOTION_VARIANTS; v++)
+				if (variants & (1 << v)) glMotionSequence(s, g, enc, scene, depth, p, cells, n, proj, which, v, scale, frames, reference, &counter, st + v);
+			char label[96];
+			snprintf(label, sizeof label, "%s scale %d, %s,", tag, scale, mmCaseNames[which]);
+			for (int v = 0; v < GL_MOTION_VARIANTS; v++)
+				if (!v || (variants & (1 << v))) {
+					mmPrint(label, glMotionVariants[v], st + v);
+					if (v) mmPrintNear(label, glMotionVariants[v], st + v);
+				}
+			if (!which) {
+				memcpy(held[scale], st, sizeof held[scale]);
+				if (assert)
+					check(mmFlicker(st + GL_MOTION_HISTORY) <= mmFlicker(st + GL_MOTION_BASE) + 1e-3,
+					      "held, the history changes the mirror no more than before");
+				continue;
+			}
+			const MmStats *still = held[scale], *before = st + GL_MOTION_BASE, *after = st + GL_MOTION_HISTORY;
+			printf("%s scale %d, %s: flicker %.4f without the history, %.4f with it (%.2fx; held %.4f and %.4f); error against the "
+			       "reference, rms over its mean %.4f and %.4f, mean relative %.4f and %.4f, rms relative %.4f and %.4f\n", tag, scale,
+			       mmCaseNames[which], mmFlicker(before), mmFlicker(after), mmFlicker(after) / fmax(mmFlicker(before), 1e-6),
+			       mmFlicker(still + GL_MOTION_BASE), mmFlicker(still + GL_MOTION_HISTORY), mmNormalError(before), mmNormalError(after),
+			       mmMeanError(before), mmMeanError(after), mmError(before), mmError(after));
+			if (assert) {
+				check(mmFlicker(after) <= .8 * mmFlicker(before), "the history takes a fifth or more of the mirror's flicker in motion");
+				check(mmNormalError(after) <= mmNormalError(before) + .005 && mmMeanError(after) <= 1.05 * mmMeanError(before),
+				      "the history leaves the mirror no further from the antialiased reference");
+			}
+			fflush(stdout);
+		}
+	}
+	for (int i = 0; i < 64; i++) free(reference[i]);
+	free(reference);
+	mc_gipixel_glass_scale(s, 1);
+	mc_gipixel_reflection_light(s, -1, 1);
+#ifndef GI_MIRROR_MOTION_BASE
+	mc_gipixel_mirror_history(s, 0);
+#endif
+	mc_gipixel_glass_reflections(s, 0);
+	mc_gipixel_reflections(s, 0);
+	printf("PASS glass mirror in motion measured\n");
 }
 #endif

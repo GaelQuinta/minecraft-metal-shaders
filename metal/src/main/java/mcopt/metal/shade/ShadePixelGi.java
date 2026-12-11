@@ -86,12 +86,16 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			GLASS_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_scale").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			MIRROR_HISTORY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_mirror_history").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			LOOK_EMITTERS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_look_emitters").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			METALFX_ENERGY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_metalfx_energy").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			CLOUD_SUN = function("mc_gipixel_cloud_sun", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			GLASS_IDS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_ids").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			GLASS_BLEND = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_blend").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			FLICKER_CONFIGURE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_flicker_configure").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_FLOAT)),
@@ -359,6 +363,7 @@ public final class ShadePixelGi {
 	static final String LEAF_LIGHT = "mcopt.shade.ptgi.test.leafLight";
 	private static boolean flickerOn, flickerStill;
 	private static boolean glassIdsSent; // (block state ids stay the same for the game: mc_gipixel_glass_ids)
+	private static int glassBlendSent = -1; // the materials generation whose glass blend table went across (mc_gipixel_glass_blend)
 	private static final Matrix4f meterView = new Matrix4f(), meterProj = new Matrix4f();
 
 	// The world projection carries TAA's sub-pixel jitter in m20 and m21 (ShadeTaa.jitter):
@@ -721,6 +726,17 @@ public final class ShadePixelGi {
 				}
 				glassIdsSent = true;
 			}
+			// What a mirror ray keeps through each stained glass as the author draws it, again after the materials reload.
+			if (reflections && glassBlendSent != ShadeGiMaterials.blendGeneration) {
+				int[] words = ShadeGiMaterials.glassBlend();
+				var table = MemoryUtil.memAllocInt(Math.max(words.length, 1)).put(0, words);
+				try {
+					Native.GLASS_BLEND.invokeExact(MemoryUtil.memAddress(table), words.length);
+				} finally {
+					MemoryUtil.memFree(table);
+				}
+				glassBlendSent = ShadeGiMaterials.blendGeneration;
+			}
 			Native.GLASS_REFLECTIONS.invokeExact(state, glass ? 1 : 0);
 			// The author's sky where a glass mirror ray leaves the traced volume (GiTestKey.GLASS_SKY, on by default under the
 			// glass mirror): its pipeline is built off the render thread, the GI sky meanwhile.
@@ -730,6 +746,9 @@ public final class ShadePixelGi {
 			Native.GLASS_STRENGTH.invokeExact(state, glass ? Math.round(Live.f(ShadePlayerGeometry.STRENGTH, 0, 0, 100)) : 0);
 			// 2 traces the glass mirror over half the trace grid and brings it back to it (a quarter of the rays); 1 the full grid.
 			Native.GLASS_SCALE.invokeExact(state, Math.round(Live.f(GiTestKey.GLASS_SCALE, 1, 1, 2)));
+			// Both mirrors average each texel's last 8 frames along its reflected point (GiTestKey.MIRROR_HISTORY, on by default
+			// under the water mirror); 0 keeps nothing.
+			Native.MIRROR_HISTORY.invokeExact(state, reflections && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 8 : 0);
 			MethodHandle resolve = opaque ? Native.RESOLVE_OPAQUE : Native.RESOLVE;
 			int result = (int) resolve.invokeExact(state, ShadeChunkGi.handle(), c.enc(), c.scene(), c.depth(), MemoryUtil.memAddress(p));
 			if (opaque) {

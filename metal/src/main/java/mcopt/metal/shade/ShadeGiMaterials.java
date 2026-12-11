@@ -117,7 +117,10 @@ final class ShadeGiMaterials {
 	// glowMask: the mean built-in mask over the faces that have one (ShadeGiMaterials.write's scale).
 	private record Material(Face[] faces, byte[] untinted, boolean cutoutReady, boolean emissive, boolean builtin, float glowMask) {}
 
+	static int blendGeneration; // a new glassBlend table is due (ShadePixelGi sends it again)
+
 	static void clear() {
+		blendGeneration++;
 		modelSet = null;
 		models.clear();
 		farModels.clear();
@@ -388,6 +391,44 @@ final class ShadeGiMaterials {
 		}
 		byte[] out = new byte[highest + 1];
 		kinds.forEach((id, kind) -> out[id] = (byte) (int) kind);
+		return out;
+	}
+
+	/**
+	 * What a traced mirror ray keeps through each stained or tinted glass as the author draws it (GiGlassBlend in
+	 * ptgi_water_reflections.metal): a word per block state id up to the highest glass state, the texture's mean of
+	 * (1 - alpha) + alpha x colour (linear) x 255 in bits 0-23 and bit 24 set; 0 for anything else. His translucent pass blends
+	 * the glass's face over the scene behind it by the texel's alpha, so that is the share of the scene a mirror ray sees
+	 * through one entered pane or run of blocks (writeGlass's density, a saturated reading of the same texture, stays the light
+	 * through glass onto surfaces). Render thread, after the models load.
+	 */
+	static int[] glassBlend() {
+		byte[] kinds = glassIds();
+		int[] out = new int[kinds.length];
+		for (Block block : net.minecraft.core.registries.BuiltInRegistries.BLOCK)
+			for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+				int id = Block.getId(state);
+				if (id >= kinds.length || (kinds[id] & 4) == 0) continue;
+				try {
+					var model = Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(state);
+					var sprite = model.particleMaterial().sprite().contents();
+					var image = ((GiSpriteAccess) sprite).mcopt$giSourceImage();
+					double[] kept = new double[3];
+					int samples = 0, step = Math.max(1, Math.max(sprite.width(), sprite.height()) / 32);
+					for (int y = 0; y < sprite.height(); y += step)
+						for (int x = 0; x < sprite.width(); x += step) {
+							int pixel = image.getPixel(x, y);
+							float alpha = (pixel >>> 24) / 255f;
+							for (int c = 0; c < 3; c++) kept[c] += 1 - alpha + alpha * LINEAR[(pixel >> (16 - 8 * c)) & 255];
+							samples++;
+						}
+					int word = 1 << 24;
+					for (int c = 0; c < 3; c++) word |= Math.clamp(Math.round(kept[c] / Math.max(samples, 1) * 255), 0, 255) << (8 * c);
+					out[id] = word;
+				} catch (RuntimeException unavailable) {
+					// (no sprite: the mirror absorbs through it as before)
+				}
+			}
 		return out;
 	}
 

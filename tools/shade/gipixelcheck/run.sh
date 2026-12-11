@@ -255,6 +255,13 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Schlick's Fresnel at three angles, the author's sky where a mirrored ray leaves the volume (against his shadeGlossy),
     # and the switches off leaving the frame unchanged.
     step GI_GLASS_REFLECT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # A glass wall filling a trace grid larger than the corner cache's old list length (480x300): no texel loses its light.
+    step GI_GLASS_LIST_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 raw 2
+    # The water and glass mirrors in motion at the 480x300 trace grid with the compute filter (mcopt.shade.ptgi.test.reflections
+    # .history): strafing and turning at walking and running speed, the flicker beyond an antialiased converged reference's own
+    # change falls by a fifth or more with the history, the error against that reference does not grow, a held view is no worse.
+    step --long --full GI_GLASS_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    step --long --full GI_WATER_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"

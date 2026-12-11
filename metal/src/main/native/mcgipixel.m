@@ -60,7 +60,11 @@ enum {
 	// mcopt.shade.ptgi.test.youngPaths (mcgiyoung.h): more paths on young texels, function constant 71, and settled texels
 	// skipping every other frame, function constant 72 (the compute filter's temporal kernel takes 72 as well); set only then
 	GI_RAY_YOUNG_PATHS = 1u << 29,
-	GI_RAY_YOUNG_SKIP = 1u << 12
+	GI_RAY_YOUNG_SKIP = 1u << 12,
+	// mcopt.shade.ptgi.test.reflections.history: the water and glass mirrors' kernels also write each texel's hit for their
+	// history (giMirrorHistory), function constant 120, set only then (not 7, which the list in giRayBuildVariant leaves
+	// out: constant 7 is composition's water-light store)
+	GI_RAY_MIRROR_HITS = 1u << 7
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL } GiRayKernel;
@@ -120,6 +124,18 @@ typedef struct {
 	bool attempted;
 	int read;
 } GiComputeFilter;
+// A planar mirror's history (giMirrorHistoryEncode): each texel's hit and its averaged light, two of each, and the frame
+// they belong to.
+typedef struct {
+	id<MTLTexture> hits[2], kept[2];
+	int read;
+	bool valid;
+	simd_float4x4 steady; // that frame's unjittered view-projection
+	simd_float4 grid;     // its grid corner relative to the camera
+	int32_t origin[4];    // its world origin and side
+	uint64_t serial;
+	uint32_t light[4];    // how its hits were lit (paths, on-screen reads, the glass sky pass, the player's look)
+} GiMirrorHistory;
 typedef struct {
 	GiComputeFilter filter;
 	id<MTLDevice> device;
@@ -217,6 +233,7 @@ typedef struct {
 	simd_float4 lightEditCells[4];
 	int lightEditCount, lightEditAge;
 	uint64_t mirrorSerial;
+	int32_t mirrorOrigin[4]; // the volume the polished mirrors' history was traced in: world origin and side
 	uint32_t mirrorW, mirrorH, mirrorRead, mirrorEpoch, mirrorDivisor;
 	bool mirrorHistoryValid;
 	id denoiser; // macOS 26 object, created only after the availability check
@@ -242,6 +259,7 @@ typedef struct {
 	id<MTLTexture> waterReflection;
 	// Its corner cache (ptgi_water_reflections.metal): hash table, listed texels and their count, paths per corner.
 	id<MTLBuffer> reflectCorners, reflectPending, reflectCount, reflectPaths;
+	uint32_t reflectPendingCapacity; // the listed texels reflectPending holds (giReflectCacheEnsure)
 	bool reflections;
 	// mcopt.shade.ptgi.test.refraction (mc_gipixel_refraction): the refracted view through water (ptgi_water_refraction.metal,
 	// its texture exists only while on) and the refracted sun in the diffuse trace (GI_RAY_REFRACT_LIGHT).
@@ -305,12 +323,14 @@ typedef struct {
 	id<MTLBuffer> glassBricks;
 	id<MTLBuffer> glassKinds; // the glass kinds by block state id (mc_gipixel_glass_ids), as of glassKindsGeneration
 	uint32_t glassKindsGeneration;
+	id<MTLBuffer> glassThrough; // what a mirror ray keeps through each stained glass (mc_gipixel_glass_blend), as of glassThroughGeneration
+	uint32_t glassThroughGeneration;
 	uint32_t glassLeast; // the least glass reflectance in percent (mc_gipixel_glass_strength; 0 physical)
 	// mcopt.shade.ptgi.test.reflections.glassScale (mc_gipixel_glass_scale): 2 traces the glass mirror over half the trace
 	// grid into glassHalf and its face codes, which gi_glass_upsample brings to the trace grid; 1 (and anything else) as before.
 	uint32_t glassScale;
-	id<MTLTexture> glassHalf, glassHalfInfo;
-	id<MTLComputePipelineState> glassUpsample;
+	id<MTLTexture> glassHalf, glassHalfInfo, glassHalfHits;
+	id<MTLComputePipelineState> glassUpsample, glassUpsampleHits; // (the second with the history: it writes each texel's hit)
 	// The glass mirror's corner light sized by the claimed slots (gi_glass_corner_list, gi_glass_corner_sizes): the list of
 	// claimed slots and the count with the light and resolve passes' indirect sizes.
 	id<MTLComputePipelineState> glassCornerList, glassCornerSizes;
@@ -322,6 +342,12 @@ typedef struct {
 	id<MTLRenderPipelineState> glassSky;
 	id<MTLBuffer> glassSkyDraw;
 	id<MTLCommandBuffer> glassBrickJob;
+	// mcopt.shade.ptgi.test.reflections.history (mc_gipixel_mirror_history): the water and glass mirrors' histories
+	// (giMirrorHistoryEncode), each over the grid its mirror is traced at, and their passes.
+	uint32_t mirrorHistoryFrames; // the most frames a texel averages; 0 off
+	GiMirrorHistory glassHistory, waterHistory;
+	id<MTLComputePipelineState> glassHistoryPipeline, waterHistoryPipeline, mirrorApplyPipeline;
+	float glassSample[2]; // test aid (mc_gipixel_glass_sample): the mirrors' rays moved within their texel
 	uint64_t glassBrickSerial;
 	int64_t glassBrickCount;
 	int glassBrickSide;
@@ -465,13 +491,15 @@ static void giRoughReleaseImages(struct GiRough *r); // mcgirough.h
 static void giReservoirsReleaseImages(struct GiReservoirs *r); // mcgireservoirs.h
 static void giReservoirsFree(GiPixel *s);
 static void giRoughRelease(GiPixel *s);
+static void giMirrorHistoryDrop(GiMirrorHistory *h);
 // Layout shared with the mirror shader. The first pass writes the sparse bank
 // and the second reconstructs incident diffuse irradiance for the other pixels.
 typedef struct {
 	simd_uint2 extent;
 	uint32_t epoch, stride, valid, fill;
+	uint32_t editCap, unused; // editCap: after an edit publication, the most frames of history kept (0: no cap)
 } GiMirrorDispatch;
-_Static_assert(sizeof(GiMirrorDispatch) == 24, "mirror dispatch ABI");
+_Static_assert(sizeof(GiMirrorDispatch) == 32, "mirror dispatch ABI");
 static void giMirrorBindings(id<MTLComputeCommandEncoder> encoder, GiPixel *s, uint32_t read,
                              const GiMirrorDispatch *frame) {
 	id<MTLTexture> textures[] = {s->mirrorIrradiance[read], s->mirrorKeys[read], s->mirrorIrradiance[read ^ 1u],
@@ -565,6 +593,7 @@ static void giReflectCacheRelease(GiPixel *s) {
 	[s->reflectCount release];
 	[s->reflectPaths release];
 	s->reflectCorners = s->reflectPending = s->reflectCount = s->reflectPaths = nil;
+	s->reflectPendingCapacity = 0;
 }
 static void giRayRelease(GiRayPipeline *ray) {
 	[ray->pipeline release];
@@ -634,9 +663,10 @@ static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 	if (kernel == GI_SHAFT_KERNEL) flags = 0; // terrain shadows only, no trial state
 	if (kernel == GI_ROUGH_KERNEL) flags &= GI_RAY_CONDUCTORS | GI_RAY_MATERIALS; // and the GGX response of its own light samples
 	// The traced water and glass mirrors: terrain, sky, the player's model and the entities, no trial state.
-	if (kernel == GI_WATER_KERNEL || kernel == GI_GLASS_KERNEL) flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MATERIALS;
+	if (kernel == GI_WATER_KERNEL || kernel == GI_GLASS_KERNEL)
+		flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MATERIALS | GI_RAY_MIRROR_HITS;
 	else if (kernel >= GI_WATER_KERNEL) flags &= GI_RAY_MATERIALS;
-	else flags &= ~(GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS);
+	else flags &= ~(GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MIRROR_HITS);
 	return flags;
 }
 // Compiles one specialization into its own record. It reads only the tracer's immutable
@@ -697,6 +727,10 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	if (flags & GI_RAY_YOUNG_SKIP) {
 		bool on = true; // ptgi_transport_types.metal GI_YOUNG_SKIP: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:72];
+	}
+	if (flags & GI_RAY_MIRROR_HITS) {
+		bool on = true; // ptgi_water_reflections.metal GI_MIRROR_HITS: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:120];
 	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
@@ -1090,14 +1124,23 @@ void mc_gipixel_free(GiPixel *s) {
 	giReflectCacheRelease(s);
 	[s->glassBricks release];
 	[s->glassKinds release];
+	[s->glassThrough release];
 	[s->glassHalf release];
 	[s->glassHalfInfo release];
+	[s->glassHalfHits release];
+	s->glassHalfHits = nil;
 	[s->glassUpsample release];
+	[s->glassUpsampleHits release];
 	[s->glassCornerList release];
 	[s->glassCornerSizes release];
 	[s->glassList release];
 	[s->glassListed release];
 	[s->glassBricksPipeline release];
+	giMirrorHistoryDrop(&s->glassHistory);
+	giMirrorHistoryDrop(&s->waterHistory);
+	[s->glassHistoryPipeline release];
+	[s->waterHistoryPipeline release];
+	[s->mirrorApplyPipeline release];
 	[s->waterColumnsPipeline release];
 	if (s->waterColumns && currentWaterColumns == s->waterColumns) currentWaterColumns = nil;
 	[s->waterColumns release];
@@ -1196,14 +1239,19 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		// (and the light subpaths' sort, which the first frame with light subpaths builds otherwise)
 		// (and the MetalFX energy switch's two kernels, mcgimetalfxenergy.h)
 		// (and the refraction switch's water columns, gi_water_columns)
+		// (and the mirrors' histories, gi_glass_history and gi_water_history)
 		static NSString *const extras[] = {@"gi_glass_bricks", @"gi_highlight_lights", @"gi_glass_upsample",
 		                                   @"gi_glass_corner_list", @"gi_glass_corner_sizes", @"gi_sort_light_vertices",
-		                                   @"gi_metalfx_energy_tiles", @"gi_metalfx_energy_apply", @"gi_water_columns"};
+		                                   @"gi_metalfx_energy_tiles", @"gi_metalfx_energy_apply", @"gi_water_columns",
+		                                   @"gi_glass_history", @"gi_water_history", @"gi_mirror_history_apply"};
 		id<MTLComputePipelineState> *slots[] = {&s->glassBricksPipeline, &s->highlightLights, &s->glassUpsample,
 		                                         &s->glassCornerList, &s->glassCornerSizes, &s->sortVertices,
-		                                         &s->energyTilesPipeline, &s->energyApplyPipeline, &s->waterColumnsPipeline};
-		for (int i = 0; i < 9; i++) {
-			id<MTLFunction> fn = [[lib newFunctionWithName:extras[i]] autorelease];
+		                                         &s->energyTilesPipeline, &s->energyApplyPipeline, &s->waterColumnsPipeline,
+		                                         &s->glassHistoryPipeline, &s->waterHistoryPipeline, &s->mirrorApplyPipeline};
+		for (int i = 0; i < 12; i++) {
+			// (specialized with no constant set: gi_glass_upsample declares the history's, 120, unset here)
+			id<MTLFunction> fn = [[lib newFunctionWithName:extras[i] constantValues:[[MTLFunctionConstantValues new] autorelease]
+			                                         error:NULL] autorelease];
 			if (fn) *slots[i] = [device newComputePipelineStateWithFunction:fn error:NULL];
 		}
 		s->reset = 1;
@@ -2114,7 +2162,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 		if (reconstruction) {
 			uint32_t previous = s->mirrorRead;
-			bool valid = s->mirrorHistoryValid && s->mirrorSerial == g->serial && !p->control.w && !s->reset &&
+			// A new publication of the same volume keeps the history, as the rough reflections' does (mcgirough.h): the game
+			// republishes a held view's scene several times a second, and a history that started again on each one never
+			// grew. One that edits the scene keeps at most GI_ROUGH_EDIT_FRAMES of it; a moved or resized volume starts again.
+			bool sameVolume = s->mirrorOrigin[0] == g->params.worldOrigin[0] && s->mirrorOrigin[1] == g->params.worldOrigin[1] &&
+			                  s->mirrorOrigin[2] == g->params.worldOrigin[2] && s->mirrorOrigin[3] == (int32_t)g->params.info[0];
+			bool republished = s->mirrorSerial != g->serial;
+			bool valid = s->mirrorHistoryValid && (!republished || sameVolume) && !p->control.w && !s->reset &&
 			             !giPixelLightingChanged(s, p) && s->mirrorW == s->renderW && s->mirrorH == s->renderH &&
 			             s->mirrorDivisor == divisor;
 			// Stamp only the pixels that wrote a new irradiance sample. A skipped or
@@ -2124,7 +2178,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			    .extent = {(s->renderW + divisor - 1) / divisor, (s->renderH + divisor - 1) / divisor},
 			    .epoch = s->mirrorEpoch,
 			    .stride = divisor,
-			    .valid = valid};
+			    .valid = valid,
+			    .editCap = republished && g->changes.minimum.w > 0 ? GI_ROUGH_EDIT_FRAMES : 0};
 			giMirrorBindings(c, s, previous, &history);
 			[c dispatchThreads:MTLSizeMake(history.extent.x, history.extent.y, 1)
 			    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -2134,6 +2189,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			giMirrorBindings(c, s, previous ^ 1u, &history);
 			s->mirrorRead ^= 1;
 			s->mirrorSerial = g->serial;
+			for (int i = 0; i < 3; i++) s->mirrorOrigin[i] = g->params.worldOrigin[i];
+			s->mirrorOrigin[3] = (int32_t)g->params.info[0];
 			s->mirrorW = s->renderW;
 			s->mirrorH = s->renderH;
 			s->mirrorDivisor = divisor;
@@ -2309,8 +2366,9 @@ static const GiActorFrame *giPixelMirrorActors(GiPixel *s) {
 // A mirror's pipeline with the player's model and the entities it asks for, else without the entities, else without either:
 // compiled off the render thread, the mirror runs without what is still building (as with its switch off). Clears what
 // the returned pipeline does not take.
-static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, const GiPlayerFrame **body, const GiActorFrame **mobs) {
-	uint32_t want = (*body ? GI_RAY_REFLECT_PLAYER : 0) | (*mobs ? GI_RAY_REFLECT_ACTORS : 0);
+static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, uint32_t extra, const GiPlayerFrame **body,
+                                       const GiActorFrame **mobs) {
+	uint32_t want = (*body ? GI_RAY_REFLECT_PLAYER : 0) | (*mobs ? GI_RAY_REFLECT_ACTORS : 0) | extra;
 	GiRayPipeline *ray = giRayDeferred(s, kernel, want, NULL);
 	if (!ray && *mobs) {
 		*mobs = NULL;
@@ -2319,7 +2377,7 @@ static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, const GiP
 	}
 	if (!ray && *body) {
 		*body = NULL;
-		ray = giRayDeferred(s, kernel, 0, NULL);
+		ray = giRayDeferred(s, kernel, extra, NULL);
 	}
 	return ray;
 }
@@ -2361,22 +2419,62 @@ void mc_gipixel_reflection_light(GiPixel *s, int paths, int onScreen) {
 	s->reflectionPaths = paths < 0 ? 0 : (uint32_t)paths;
 	s->reflectionOnScreen = onScreen != 0;
 }
+// What a mirror ray keeps through each stained glass as the author draws it (GiGlassBlend in ptgi_water_reflections.metal, buffer 26 of both mirror kernels):
+// a count word, then a word per block state id (linear RGB x 255 in bits 0-23, bit 24 for glass), from Java
+// (ShadeGiMaterials.glassBlend) when its materials load. Unset, the mirrors see through glass by its absorption as before.
+static NSData *giGlassBlendTable;
+static uint32_t giGlassBlendGeneration;
+void mc_gipixel_glass_blend(const uint32_t *words, int count) {
+	count = MAX(count, 0);
+	NSMutableData *table = [NSMutableData dataWithLength:4 * (1 + (NSUInteger)count)];
+	uint32_t n = (uint32_t)count;
+	memcpy(table.mutableBytes, &n, 4);
+	if (count) memcpy((uint8_t *)table.mutableBytes + 4, words, 4 * (size_t)count);
+	[giGlassBlendTable release];
+	giGlassBlendTable = [table retain];
+	giGlassBlendGeneration++;
+}
+static id<MTLBuffer> giGlassBlendBuffer(GiPixel *s) {
+	if (!s->glassThrough || s->glassThroughGeneration != giGlassBlendGeneration) {
+		[s->glassThrough release];
+		uint32_t none = 0;
+		s->glassThrough = giGlassBlendTable ? [s->device newBufferWithBytes:giGlassBlendTable.bytes length:giGlassBlendTable.length
+		                                                          options:MTLResourceStorageModeShared]
+		                                  : [s->device newBufferWithBytes:&none length:4 options:MTLResourceStorageModeShared];
+		s->glassThrough.label = @"GI glass as drawn, by block state";
+		s->glassThroughGeneration = giGlassBlendGeneration;
+	}
+	return s->glassThrough;
+}
 // GiReflectFrame in ptgi_water_reflections.metal.
 typedef struct {
 	simd_float4x4 viewProj;
 	uint32_t paths, onScreen, corners, pending;
-	uint32_t player, glassSky, unused[2]; // player: mc_gipixel_player_look; glassSky: the glass mirror's sky pass follows
+	uint32_t player, glassSky; // player: mc_gipixel_player_look; glassSky: the glass mirror's sky pass follows
+	float sample[2];           // the mirrors' rays moved within their texel (a test aid, mc_gipixel_glass_sample; 0 in the game)
 } GiWaterReflectFrame;
+_Static_assert(sizeof(GiWaterReflectFrame) == 96, "mirror frame ABI");
 // The corner cache's size: hash slots (a power of two; a lake view claims about 2,000) and listed texels (a lake view
-// lists about 30,000 off-screen hits at 864x542). Beyond either, texels keep P1's sky term.
+// lists about 30,000 off-screen hits at 864x542). Beyond the slots, texels keep P1's sky term. The list holds at least
+// GI_REFLECT_PENDING texels and never fewer than the trace grid has (a texel lists one hit at most): a list shorter than
+// the texels that claimed corners left the last of them, in the order the GPU happened to run them, without block and
+// indirect light, a pattern that changed from frame to frame (a glass wall filling the full trace grid at 480x300 lost 9%).
 enum { GI_REFLECT_CORNERS = 32768, GI_REFLECT_PENDING = 131072 };
 static bool giReflectCacheEnsure(GiPixel *s, uint32_t paths) {
+	uint32_t listed = MAX((uint32_t)GI_REFLECT_PENDING, (uint32_t)(s->w * s->h));
+	if (s->reflectPending && s->reflectPendingCapacity < listed) {
+		[s->reflectPending release];
+		s->reflectPending = nil;
+	}
+	if (!s->reflectPending) {
+		s->reflectPending = [s->device newBufferWithLength:(NSUInteger)listed * 48 options:MTLResourceStorageModePrivate];
+		s->reflectPending.label = @"GI traced water mirror listed texels";
+		s->reflectPendingCapacity = s->reflectPending ? listed : 0;
+	}
 	if (!s->reflectCorners) {
 		s->reflectCorners = [s->device newBufferWithLength:GI_REFLECT_CORNERS * 4 options:MTLResourceStorageModePrivate];
-		s->reflectPending = [s->device newBufferWithLength:GI_REFLECT_PENDING * 48 options:MTLResourceStorageModePrivate];
 		s->reflectCount = [s->device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
 		s->reflectCorners.label = @"GI traced water mirror corners";
-		s->reflectPending.label = @"GI traced water mirror listed texels";
 	}
 	NSUInteger bytes = (NSUInteger)GI_REFLECT_CORNERS * MAX(paths, 1u) * 16;
 	if (!s->reflectPaths || s->reflectPaths.length < bytes) {
@@ -2385,6 +2483,100 @@ static bool giReflectCacheEnsure(GiPixel *s, uint32_t paths) {
 		s->reflectPaths.label = @"GI traced water mirror corner paths";
 	}
 	return s->reflectCorners && s->reflectPending && s->reflectCount && s->reflectPaths;
+}
+// GiMirrorHistoryFrame in ptgi_water_reflections.metal.
+typedef struct {
+	simd_float4x4 previous;
+	simd_float4 shift, editLow, editHigh;
+	uint32_t limit, editCap, unused[2];
+} GiMirrorHistoryFrame;
+_Static_assert(sizeof(GiMirrorHistoryFrame) == 128, "mirror history frame ABI");
+// The longest history a mirror texel keeps through a publication that edits the scene (frames, before this one's).
+#define GI_MIRROR_EDIT_FRAMES 3u
+static void giMirrorHistoryDrop(GiMirrorHistory *h) {
+	for (int i = 0; i < 2; i++) {
+		[h->hits[i] release];
+		[h->kept[i] release];
+		h->hits[i] = h->kept[i] = nil;
+	}
+	h->valid = false;
+}
+// The history's textures at the grid its mirror is traced at (a new size starts it again); false: none this frame.
+static bool giMirrorHistoryEnsure(GiPixel *s, GiMirrorHistory *h, NSUInteger width, NSUInteger height) {
+	if (h->hits[0] && h->hits[0].width == width && h->hits[0].height == height) return true;
+	giMirrorHistoryDrop(h);
+	for (int i = 0; i < 2; i++) {
+		h->hits[i] = giPixelTexture(s, MTLPixelFormatRGBA32Float, (int)width, (int)height,
+		                            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI traced mirror hits");
+		h->kept[i] = giPixelTexture(s, MTLPixelFormatRGBA16Float, (int)width, (int)height,
+		                            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI traced mirror history");
+	}
+	if (h->hits[0] && h->hits[1] && h->kept[0] && h->kept[1]) return true;
+	giMirrorHistoryDrop(h);
+	return false;
+}
+// The texture the mirror kernel writes its hits to this frame (bound at 6).
+static id<MTLTexture> giMirrorHistoryHits(const GiMirrorHistory *h) { return h->hits[h->read ^ 1]; }
+// The camera's unjittered view-projection this frame, and its move in the world since the history's frame.
+static simd_float4x4 giMirrorSteady(const GiPixelParams *p) {
+	simd_float4x4 projection = p->projection;
+	projection.columns[2].x = projection.columns[2].y = 0; // TAA's jitter (giReflectSteady)
+	return simd_mul(projection, p->view);
+}
+static simd_float3 giMirrorMoved(const GiMirrorHistory *h, const GiPixelParams *p, const GiScene *g) {
+	simd_float3 origin = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2]};
+	simd_float3 before = {h->origin[0], h->origin[1], h->origin[2]};
+	return (origin - before) - (p->grid.xyz - h->grid.xyz);
+}
+// A mirror's history pass (gi_glass_history, gi_water_history), in the mirror's encoder after its corner light: each texel
+// averages its frames along its reflected point's path. Last frame's camera is this frame's moved by the camera's move in
+// the world (the scene's world origin less the grid's corner, both frames), its hits moved by the change of origin when the
+// volume moved. It starts again after a reset or a change of the light (GI's own, or how the mirror lights its hits), and
+// keeps at most GI_MIRROR_EDIT_FRAMES of itself through an edit (texels whose hit lies in the edited box, widened by a
+// block, start again). grid: the params of the grid the mirror is traced at; target its texture, info the glass faces (or
+// nil); light how the hits were lit, sampled the test aid's moved rays (no history then).
+static void giMirrorHistoryEncode(GiPixel *s, GiMirrorHistory *h, id<MTLComputeCommandEncoder> c, id<MTLComputePipelineState> pass,
+                                  const GiPixelParams *p, const GiScene *g, const uint32_t light[4], bool sampled,
+                                  const GiPixelParams *grid, id<MTLTexture> target, id<MTLTexture> info) {
+	simd_float4x4 steady = giMirrorSteady(p);
+	simd_float3 origin = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2]};
+	simd_float3 before = {h->origin[0], h->origin[1], h->origin[2]};
+	simd_float3 moved = giMirrorMoved(h, p, g); // the camera's move in the world
+	bool valid = h->valid && !s->lastReset && h->origin[3] == (int32_t)g->params.info[0] && !memcmp(light, h->light, sizeof h->light) &&
+	             simd_length(moved) < 16 && !sampled;
+	simd_float4x4 shiftCamera = matrix_identity_float4x4;
+	shiftCamera.columns[3].xyz = moved;
+	GiMirrorHistoryFrame frame = {.previous = simd_mul(h->steady, shiftCamera), .limit = s->mirrorHistoryFrames};
+	frame.shift.xyz = before - origin;
+	frame.shift.w = valid ? 1 : 0;
+	if (valid && h->serial != g->serial && g->changes.minimum.w > 0) {
+		frame.editCap = GI_MIRROR_EDIT_FRAMES;
+		frame.editLow = g->changes.minimum - 1;
+		frame.editHigh = g->changes.maximum + 1;
+		frame.editLow.w = 1;
+	}
+	[c setComputePipelineState:pass];
+	[c setBytes:grid length:sizeof(*grid) atIndex:3];
+	[c setBytes:&frame length:sizeof(frame) atIndex:16];
+	[c setTexture:target atIndex:0];
+	if (info) [c setTexture:info atIndex:3];
+	int now = h->read ^ 1;
+	[c setTexture:h->hits[now] atIndex:6];
+	[c setTexture:h->hits[now ^ 1] atIndex:7];
+	[c setTexture:h->kept[now ^ 1] atIndex:8];
+	[c setTexture:h->kept[now] atIndex:9];
+	[c dispatchThreads:MTLSizeMake((NSUInteger)grid->screen.z, (NSUInteger)grid->screen.w, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	// (the first pass reads the 3x3 around each texel of the mirror's texture, so the averaged light goes in after it)
+	[c setComputePipelineState:s->mirrorApplyPipeline];
+	[c dispatchThreads:MTLSizeMake((NSUInteger)grid->screen.z, (NSUInteger)grid->screen.w, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	h->read = now;
+	h->valid = true;
+	h->steady = steady;
+	h->grid = p->grid;
+	for (int i = 0; i < 3; i++) h->origin[i] = g->params.worldOrigin[i];
+	h->origin[3] = (int32_t)g->params.info[0];
+	h->serial = g->serial;
+	memcpy(h->light, light, sizeof h->light);
 }
 // The traced water mirror over the trace grid (ptgi_water_reflections.metal), in its own encoder and pipeline after
 // composition: a hit the eye also sees reads the composed scene. Terrain, sky and the player's own model (GiPlayer in
@@ -2399,17 +2591,39 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		[s->waterReflection release];
 		s->waterReflection = nil;
 		if (!s->refraction) giReflectCacheRelease(s); // (the refracted view uses the same corner cache)
+		giMirrorHistoryDrop(&s->waterHistory);
 		return nil;
 	}
-	if (!g->absorbers.maximum.w) return nil;
+	if (!g->absorbers.maximum.w) {
+		giMirrorHistoryDrop(&s->waterHistory);
+		return nil;
+	}
 	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, when captured
 	const GiActorFrame *mobs = giPixelMirrorActors(s);
 	if (mobs && !giWaterMirrorSees(p, g, mobs)) mobs = NULL;
+	const GiActorFrame *seen = mobs;
 	// Compiled off the render thread: no traced mirror until its pipelines are ready (as with the switch off), and the mirror
-	// without the player's model or the entities until that variant is.
+	// without the player's model or the entities until that variant is; with the history (mcopt.shade.ptgi.test.reflections
+	// .history), the kernel that also writes its hits, and until that one is ready the mirror without its history.
 	bool pending;
-	GiRayPipeline *ray = giMirrorPipeline(s, GI_WATER_KERNEL, &body, &mobs);
+	bool history = s->mirrorHistoryFrames && s->waterHistoryPipeline && s->mirrorApplyPipeline;
+	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_WATER_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
+	if (!ray) {
+		history = false;
+		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		mobs = seen;
+		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
+	}
 	if (!ray) return nil;
+	if (!history) giMirrorHistoryDrop(&s->waterHistory);
+	else if (!giMirrorHistoryEnsure(s, &s->waterHistory, (NSUInteger)s->w, (NSUInteger)s->h)) {
+		// (no textures for it: the pipeline without the hits)
+		history = false;
+		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		mobs = seen;
+		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
+		if (!ray) return nil;
+	}
 	GiWaterReflectFrame frame = {.viewProj = simd_inverse(p->invViewProj), .paths = 8, .onScreen = 1,
 	                             .corners = GI_REFLECT_CORNERS, .pending = GI_REFLECT_PENDING};
 	if (s->reflectionLightSet) {
@@ -2424,7 +2638,8 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	if (!resolveRay || !giReflectCacheEnsure(s, frame.paths)) {
 		frame.paths = 0;
 		resolveRay = lightRay = NULL;
-	}
+	} else
+		frame.pending = s->reflectPendingCapacity;
 	if (!s->waterReflection || s->waterReflection.width != (NSUInteger)s->w || s->waterReflection.height != 2 * (NSUInteger)s->h) {
 		if (s->waterReflection && currentWaterReflection == s->waterReflection) currentWaterReflection = nil;
 		[s->waterReflection release];
@@ -2467,7 +2682,11 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	[c setBuffer:gpu offset:0 atIndex:5];
 	[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 	frame.player = s->playerLook & 0xff03u;
+	frame.sample[0] = s->glassSample[0]; // (the test aid's fixed point, mc_gipixel_glass_sample: no history then)
+	frame.sample[1] = s->glassSample[1];
+	bool sampled = frame.sample[0] != 0 || frame.sample[1] != 0;
 	[c setBytes:&frame length:sizeof(frame) atIndex:16];
+	[c setBuffer:giGlassBlendBuffer(s) offset:0 atIndex:26]; // (what a mirror ray keeps through stained glass)
 	if (frame.paths) {
 		[c setBuffer:s->reflectCorners offset:0 atIndex:17];
 		[c setBuffer:s->reflectPending offset:0 atIndex:18];
@@ -2485,12 +2704,17 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	[c setTexture:scene atIndex:1];
 	[c setTexture:depth atIndex:2];
 	[c setTexture:s->environment ?: s->material atIndex:22];
+	if (history) [c setTexture:giMirrorHistoryHits(&s->waterHistory) atIndex:6];
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	// The encoder is serial: each dispatch sees the one before it complete.
 	if (frame.paths && giRayBind(c, cb, lightRay, g->texels, nil)) {
 		[c dispatchThreads:MTLSizeMake((NSUInteger)GI_REFLECT_CORNERS * frame.paths, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 		if (giRayBind(c, cb, resolveRay, g->texels, nil))
-			[c dispatchThreads:MTLSizeMake(GI_REFLECT_PENDING, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[c dispatchThreads:MTLSizeMake(frame.pending, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	}
+	if (history) {
+		uint32_t light[4] = {frame.paths, frame.onScreen, 0, frame.player};
+		giMirrorHistoryEncode(s, &s->waterHistory, c, s->waterHistoryPipeline, p, g, light, sampled, p, s->waterReflection, nil);
 	}
 	[c endEncoding];
 	[c release];
@@ -2573,7 +2797,8 @@ static id<MTLTexture> giPixelWaterRefract(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	if (!resolveRay || !giReflectCacheEnsure(s, frame.paths)) {
 		frame.paths = 0;
 		resolveRay = lightRay = NULL;
-	}
+	} else
+		frame.pending = s->reflectPendingCapacity;
 	if (!s->waterRefraction || s->waterRefraction.width != (NSUInteger)s->w || s->waterRefraction.height != 2 * (NSUInteger)s->h) {
 		if (s->waterRefraction && currentWaterRefraction == s->waterRefraction) currentWaterRefraction = nil;
 		[s->waterRefraction release];
@@ -2631,7 +2856,7 @@ static id<MTLTexture> giPixelWaterRefract(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	if (frame.paths && giRayBind(c, cb, lightRay, g->texels, nil)) {
 		[c dispatchThreads:MTLSizeMake((NSUInteger)GI_REFLECT_CORNERS * frame.paths, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 		if (giRayBind(c, cb, resolveRay, g->texels, nil))
-			[c dispatchThreads:MTLSizeMake(GI_REFLECT_PENDING, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+			[c dispatchThreads:MTLSizeMake(frame.pending, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 	}
 	[c endEncoding];
 	[c release];
@@ -2711,12 +2936,32 @@ static void giPixelGlassSky(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPa
 	[r drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:s->glassSkyDraw indirectBufferOffset:0];
 	[r endEncoding];
 }
+// mcopt.shade.ptgi.test.reflections.history: the most frames a water or glass mirror texel averages, 0 none (the mirrors as
+// before, nothing kept).
+void mc_gipixel_mirror_history(GiPixel *s, int frames) {
+	if (!s) return;
+	s->mirrorHistoryFrames = (uint32_t)MAX(MIN(frames, 64), 0);
+	if (!s->mirrorHistoryFrames) {
+		giMirrorHistoryDrop(&s->glassHistory);
+		giMirrorHistoryDrop(&s->waterHistory);
+	}
+}
+// Test aid: the glass and water mirrors' rays leave from (x, y) within their texel instead of its centre (0, 0); each in -.5
+// to .5.
+void mc_gipixel_glass_sample(GiPixel *s, float x, float y) {
+	if (!s) return;
+	s->glassSample[0] = x;
+	s->glassSample[1] = y;
+}
 static void giPixelGlassDrop(GiPixel *s) {
+	giMirrorHistoryDrop(&s->glassHistory);
 	if (s->glassReflection && currentGlassReflection == s->glassReflection) currentGlassReflection = currentGlassInfo = nil;
 	[s->glassReflection release];
 	[s->glassInfo release];
 	[s->glassHalf release];
 	[s->glassHalfInfo release];
+	[s->glassHalfHits release];
+	s->glassHalfHits = nil;
 	s->glassReflection = s->glassInfo = s->glassHalf = s->glassHalfInfo = nil;
 }
 // mcopt.shade.ptgi.test.refraction with the glass mirror: whether the slab-shifted blend (function constant 69) and the
@@ -2797,9 +3042,17 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	}
 	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, as the water mirror
 	const GiActorFrame *mobs = giPixelMirrorActors(s); // and the entities
-	// (compiled off the render thread, as the water mirror's)
+	// (compiled off the render thread, as the water mirror's; with the history, the kernel that also writes the hits, and
+	// until that one is ready the mirror without its history)
 	bool pending;
-	GiRayPipeline *ray = giMirrorPipeline(s, GI_GLASS_KERNEL, &body, &mobs);
+	bool history = s->mirrorHistoryFrames && s->glassHistoryPipeline && s->mirrorApplyPipeline;
+	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_GLASS_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
+	if (!ray) {
+		history = false;
+		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		mobs = giPixelMirrorActors(s);
+		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
+	}
 	if (!ray) return false;
 	if (rebuild) {
 		if (!s->glassBricksPipeline) {
@@ -2846,7 +3099,8 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	bool halfGrid = s->glassScale == 2;
 	if (halfGrid) {
 		if (!s->glassUpsample) {
-			id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:@"gi_glass_upsample"] autorelease];
+			id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:@"gi_glass_upsample"
+			                                          constantValues:[[MTLFunctionConstantValues new] autorelease] error:NULL] autorelease];
 			if (fn) s->glassUpsample = [s->device newComputePipelineStateWithFunction:fn error:NULL];
 		}
 		NSUInteger hw = ((NSUInteger)s->w + 1) / 2, hh = ((NSUInteger)s->h + 1) / 2;
@@ -2865,6 +3119,30 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		[s->glassHalf release];
 		[s->glassHalfInfo release];
 		s->glassHalf = s->glassHalfInfo = nil;
+	}
+	// The history's textures, at the grid the mirror is traced at (test flag 64: at the trace grid after the half grid's
+	// upsample, with the half grid's hits in a texture of their own).
+	if (history && halfGrid && !s->glassUpsampleHits) {
+		MTLFunctionConstantValues *values = [[MTLFunctionConstantValues new] autorelease];
+		bool on = true;
+		[values setConstantValue:&on type:MTLDataTypeBool atIndex:120];
+		id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:@"gi_glass_upsample" constantValues:values error:NULL] autorelease];
+		if (fn) s->glassUpsampleHits = [s->device newComputePipelineStateWithFunction:fn error:NULL];
+	}
+	if (history && halfGrid && (!s->glassHalfHits || s->glassHalfHits.width != s->glassHalf.width || s->glassHalfHits.height != s->glassHalf.height)) {
+		[s->glassHalfHits release];
+		s->glassHalfHits = giPixelTexture(s, MTLPixelFormatRGBA32Float, (int)s->glassHalf.width, (int)s->glassHalf.height,
+		                                  MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI traced glass mirror hits, half grid");
+	}
+	if (halfGrid && (!s->glassUpsampleHits || !s->glassHalfHits)) history = false;
+	if (!history) giMirrorHistoryDrop(&s->glassHistory);
+	else history = giMirrorHistoryEnsure(s, &s->glassHistory, (NSUInteger)s->w, (NSUInteger)s->h);
+	// A pipeline without the hits after all (its history variant not ready): bind the one without them.
+	if (!history && (ray->flags & GI_RAY_MIRROR_HITS)) {
+		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		mobs = giPixelMirrorActors(s);
+		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
+		if (!ray) return false;
 	}
 	if (!s->glassBlend || s->glassBlendFormat != scene.pixelFormat) {
 		[s->glassBlend release];
@@ -2916,7 +3194,8 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	    !giReflectCacheEnsure(s, frame.paths)) {
 		frame.paths = 0;
 		resolveRay = lightRay = NULL;
-	}
+	} else
+		frame.pending = s->reflectPendingCapacity;
 	// The author's sky (reflections.glassSky) where the shade globals exist this frame: the kernel marks the texels for it
 	// and gives the pass's indirect draw its triangle, which starts each frame with none.
 	bool sky = s->glassSky && mc_shade_frame_bytes();
@@ -2926,6 +3205,9 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		sky = s->glassSkyDraw != nil;
 	}
 	frame.glassSky = sky;
+	frame.sample[0] = s->glassSample[0];
+	frame.sample[1] = s->glassSample[1];
+	bool sampled = frame.sample[0] != 0 || frame.sample[1] != 0; // (the test aid's fixed point: no history then)
 	if (frame.paths || sky) {
 		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
 		clear.label = @"GI traced glass mirror corners cleared";
@@ -2966,6 +3248,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 	frame.player = s->playerLook & 0xff03u;
 	[c setBytes:&frame length:sizeof(frame) atIndex:16];
+	[c setBuffer:giGlassBlendBuffer(s) offset:0 atIndex:26]; // (what a mirror ray keeps through stained glass)
 	if (body) {
 		[c setAccelerationStructure:body->structure atBufferIndex:23];
 		[c setBuffer:body->arguments offset:0 atIndex:24];
@@ -2997,6 +3280,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	[c setTexture:depth atIndex:2];
 	[c setTexture:half ? s->glassHalfInfo : s->glassInfo atIndex:3];
 	[c setTexture:s->environment ?: s->material atIndex:22];
+	if (history) [c setTexture:half ? s->glassHalfHits : giMirrorHistoryHits(&s->glassHistory) atIndex:6];
 	[c dispatchThreads:MTLSizeMake((NSUInteger)coarse.screen.z, (NSUInteger)coarse.screen.w, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (frame.paths) {
 		[c setBuffer:s->glassListed offset:0 atIndex:25];
@@ -3011,6 +3295,9 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 				[c dispatchThreadgroupsWithIndirectBuffer:s->glassListed indirectBufferOffset:16 threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 		}
 	}
+	// The history, at the trace grid: here at the full grid, after the upsample at the half grid.
+	uint32_t light[4] = {frame.paths, frame.onScreen, frame.glassSky, frame.player};
+	if (history && !half) giMirrorHistoryEncode(s, &s->glassHistory, c, s->glassHistoryPipeline, p, g, light, sampled, p, s->glassReflection, s->glassInfo);
 	if (sky) {
 		// the sky pass between the mirror and the upsample (which mixes half texels: it must see the sky, not the marks)
 		[c endEncoding];
@@ -3028,13 +3315,19 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		}
 	}
 	if (half) {
-		[c setComputePipelineState:s->glassUpsample];
+		[c setComputePipelineState:history ? s->glassUpsampleHits : s->glassUpsample];
 		[c setBytes:p length:sizeof(*p) atIndex:3];
 		[c setTexture:s->glassReflection atIndex:0];
 		[c setTexture:s->glassInfo atIndex:3];
 		[c setTexture:s->glassHalf atIndex:4];
 		[c setTexture:s->glassHalfInfo atIndex:5];
+		if (history) {
+			// (the half grid's hits in, an estimate of each trace texel's hit out for the history)
+			[c setTexture:s->glassHalfHits atIndex:6];
+			[c setTexture:giMirrorHistoryHits(&s->glassHistory) atIndex:7];
+		}
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		if (history) giMirrorHistoryEncode(s, &s->glassHistory, c, s->glassHistoryPipeline, p, g, light, sampled, p, s->glassReflection, s->glassInfo);
 	}
 	if (c) {
 		[c endEncoding];

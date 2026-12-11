@@ -477,6 +477,56 @@ static void checkMirrorMobs(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 		check(ok || getenv("GI_KEEP_GOING"), "a held camera's mirror with mobs does not move with TAA's jitter");
 		for (int f = 0; f < 2; f++) free(mirror[f]);
 	}
+#ifndef GI_MIRROR_MOTION_BASE
+	// ---- (e) a moving mob under the mirrors' history (mcopt.shade.ptgi.test.reflections.history) ----
+	// The pillar mob walks a quarter block a frame over the pool for 8 frames under a held camera, the history on; the last
+	// frame must be the frame a fresh mirror without history gives for the mob where it stands: no texel keeps the mob where
+	// it was (a smear) or terrain where it now is.
+	{
+		simd_float4x4 jv = simd_mul(proj, view);
+		GiPixelParams q = p;
+		q.projection = proj;
+		q.invViewProj = simd_inverse(jv);
+		q.prevViewProj = jv;
+		float *o = wrDepth(cells, n, &q, jv, w, h);
+		wrUpload(enc, depth, o);
+		wrUpload(enc, s->rasterDepth, o);
+		free(o);
+		float *mirror[2] = {NULL, NULL};
+		for (int run = 0; run < 2; run++) {
+			mc_gipixel_mirror_history(s, run ? 0 : 8);
+			for (int f = run ? 8 : 0; f <= 8; f++) {
+				MmBox box = {{10 + .25 * f, 8, 11}, {11 + .25 * f, 11, 12}};
+				MmMobs walker = mmMobs(enc->ctx->device, &box, 1, toGrid, skin);
+				mmRecord(s, &walker);
+				mc_gipixel_reflection_actors(s, 1);
+				fill(enc, scene, base, 8);
+				q.control.z = 600 + 20 * run + f;
+				q.control.w = f == (run ? 8 : 0);
+				check(mc_gipixel_resolve(s, g, enc, scene, depth, &q) >= 1, "resolve the pool with a walking mob");
+				finish(enc);
+				mmFree(&walker);
+			}
+			mirror[run] = pixels(enc, mc_gipixel_water_reflection());
+		}
+		int texels = s->w * s->h, waterTexels = 0, differ = 0;
+		for (int i = 0; i < texels; i++) {
+			const float *a = mirror[0] + 4 * i, *b = mirror[1] + 4 * i;
+			if (a[3] >= 0 && b[3] >= 0) continue;
+			waterTexels++;
+			bool equal = true;
+			for (int c = 0; c < 4 && equal; c++) equal = fabsf(a[c] - b[c]) <= 2e-3f * fmaxf(1, fabsf(b[c]));
+			differ += !equal;
+		}
+		printf("MIRROR_MOBS a mob walking under the history: %d of %d water texels differ from a fresh mirror of its last place\n",
+		       differ, waterTexels);
+		bool ok = waterTexels > texels / 8 && differ == 0;
+		failures += !ok;
+		check(ok || getenv("GI_KEEP_GOING"), "a walking mob leaves no trail in the mirror's history");
+		for (int run = 0; run < 2; run++) free(mirror[run]);
+		mc_gipixel_mirror_history(s, 0);
+	}
+#endif
 	mc_gipixel_actor_begin(s, 0);
 	mc_gipixel_reflection_actors(s, 0);
 	mc_gipixel_reflection_light(s, -1, 1);
@@ -486,7 +536,7 @@ static void checkMirrorMobs(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	check(!failures, "the mobs in the mirrors pass every case");
 	if (!failures) printf("PASS mobs in the traced mirrors: shown where the geometry puts them, on and off screen, as bright as terrain of their "
 	       "albedo (water noon and night, glass at both scales), nothing else changed, nothing with the switch off, the player hit "
-	       "once, steady under jitter\n");
+	       "once, steady under jitter, no trail under the history\n");
 }
 
 // GI_MIRROR_MOBS_COST: see the top of this file. ABCDDCBA blocks of 24 frames (the first 4 of each left out).

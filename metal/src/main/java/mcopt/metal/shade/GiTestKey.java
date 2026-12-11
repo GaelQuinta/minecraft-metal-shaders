@@ -44,6 +44,10 @@ public final class GiTestKey extends KeyMapping {
 	static final String MIRROR_MOBS = "mcopt.shade.ptgi.test.reflections.mobs";
 	// The glass mirror's grid: 1 the trace grid, 2 half its width and height brought back to it (a quarter of the rays).
 	static final String GLASS_SCALE = "mcopt.shade.ptgi.test.reflections.glassScale";
+	// Under it, each water and glass mirror texel averages its last 8 frames along the reflected point's path (the hit seen
+	// through the mirror, reprojected; a different surface starts it again), so the reflection holds still as the view moves
+	// (giMirrorHistory, ptgi_water_reflections.metal): on unless set false (each frame's mirror alone, as before).
+	static final String MIRROR_HISTORY = "mcopt.shade.ptgi.test.reflections.history";
 	// A test aid: while the view holds still, the raw traced light of every frame is averaged into a converged image
 	// (ShadePixelGi.referenceText, mcgireference.h). .bounces=<n> traces deeper paths meanwhile (0: the paths in play).
 	static final String REFERENCE = "mcopt.shade.ptgi.test.reference", REFERENCE_BOUNCES = "mcopt.shade.ptgi.test.reference.bounces";

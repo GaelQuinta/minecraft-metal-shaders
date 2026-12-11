@@ -57,6 +57,8 @@ static float4 giReadMirrorIrradiance(uint key, float2 texel, uint2 dimensions, u
 struct GiMirrorDispatch {
 	uint2 extent;
 	uint epoch, stride, valid, fill;
+	uint editCap; // after a publication that edits the scene, the most frames of history kept (0: no cap)
+	uint unused;
 };
 kernel void gi_pixel_mirror(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
@@ -249,7 +251,8 @@ kernel void gi_pixel_mirror(
 				float limit = actor ? 6 : 32;
 				if (dot(guide.normal, shadingNormal) < .995)
 					limit = min(limit, 4.0);
-				float count = clamp(local.a + 1, 1.0, mix(limit, 1.0, saturate(reactivity)));
+				float prior = !fill && history.editCap > 0 ? min(local.a, float(history.editCap)) : local.a;
+				float count = clamp(prior + 1, 1.0, mix(limit, 1.0, saturate(reactivity)));
 				diffuse = mix(local.rgb, diffuse, 1.0 / count);
 				if (!fill) {
 					nextIrradiance.write(half4(half3(min(diffuse, 60000.0)), half(count)), xy / stride);
