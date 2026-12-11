@@ -1435,6 +1435,67 @@ static void mtHeld(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 	mc_gipixel_materials(s, 0);
 }
 
+// (i) The moon on an iron floor open to the night sky, low in front of the camera so that the floor mirrors it in the middle
+// of the view. The rough reflections give a built-in surface the sun's (or moon's) lobe; by night it stops at the raster's
+// cap for the moon (moverBounds[50].w is 1 + that cap in times the moonlight, as ShadePixelGi sends it), as the highlights'
+// does. The reflection layer (settings.y 1) on the same seeds with the cap against without: no floor pixel brighter, the
+// brightest floor pixel at most half as bright (the uncapped lobe is many times the moonlight there), nothing off the
+// floor changed.
+static void mtMoon(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                   GiParams *gp) {
+	int w = (int)scene.width, h = (int)scene.height, n = gp->info[0];
+	mtFloor(cells, n, MT_IRON, .3f);
+	for (int z = 0; z < n; z++)
+		for (int y = 7; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->albedo[3] == 0) c->sky[0] = 1;
+			}
+	publish(g, cells, gp);
+	const float pitch = 16;
+	rrView(&p, pitch);
+	float e = pitch * (float)M_PI / 180;
+	p.lightDir = (simd_float4){0, sinf(e), -cosf(e), 0};
+	p.sun = (simd_float4){.06f, .065f, .08f, 0};
+	p.settings.y = 1;
+	float *layers[2];
+	for (int capped = 0; capped < 2; capped++) {
+		p.moverBounds[50].w = capped ? 4 : 0;
+		layers[capped] = mtCompose(s, g, enc, scene, depth, p, 1, 8, 73000);
+	}
+	float *opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, p.view), .3f);
+	int floorPixels = 0, brighter = 0, offFloor = 0, offFloorSame = 0;
+	double before = 0, after = 0;
+	for (int i = 0; i < w * h; i++) {
+		const float *u = layers[0] + 4 * i, *c = layers[1] + 4 * i;
+		float pos[3];
+		bool floorPixel = false;
+		if (opaque[i] > 0) {
+			wrUnproject(&p, i % w + .5f, i / w + .5f, opaque[i], pos);
+			floorPixel = fabsf(pos[1] - (7 + p.grid.y)) < 1e-3f;
+		}
+		if (!floorPixel) {
+			offFloor++;
+			offFloorSame += !memcmp(u, c, 4 * sizeof(float));
+			continue;
+		}
+		floorPixels++;
+		double lu = .2126 * u[0] + .7152 * u[1] + .0722 * u[2], lc = .2126 * c[0] + .7152 * c[1] + .0722 * c[2];
+		brighter += lc > lu * 1.001 + 1e-7;
+		before = fmax(before, lu);
+		after = fmax(after, lc);
+	}
+	printf("MATERIALS_MOON iron floor, moon %.0f degrees up in front: %d floor pixels, brightest reflection %.4f uncapped, %.4f capped "
+	       "(moonlight %.4f); %d brighter with the cap; off the floor %d of %d unchanged\n", pitch, floorPixels, before, after,
+	       .2126 * p.sun.x + .7152 * p.sun.y + .0722 * p.sun.z, brighter, offFloorSame, offFloor);
+	check(floorPixels > 1000 && brighter == 0 && after < .5 * before, "by night the built-in reflections stop the moon's lobe at the raster's cap");
+	check(offFloorSame == offFloor, "the moon's cap changes nothing off the floor");
+	free(layers[0]);
+	free(layers[1]);
+	free(opaque);
+	mc_gipixel_materials(s, 0);
+}
+
 static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                           GiCell *cells, GiParams *gp) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1457,8 +1518,9 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 		return;
 	}
 	// GI_MATERIALS_PARTS picks parts by letter (default all): b bias and blur, c composition, v visible face, e room light,
-	// r the block row's colours, l the light emitters cast, d the visible glow against distance, h the held view's history.
-	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverldh";
+	// r the block row's colours, l the light emitters cast, d the visible glow against distance, h the held view's history,
+	// m the moon's cap.
+	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverldhm";
 	if (strchr(parts, 'b')) {
 		mc_gipixel_materials(s, 1);
 		mtBias(s, g, enc, scene, depth, p, cells, gp);
@@ -1471,4 +1533,5 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 	if (strchr(parts, 'l')) mtCast(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'd')) mtDistance(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'h')) mtHeld(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'm')) mtMoon(s, g, enc, scene, depth, p, cells, gp);
 }

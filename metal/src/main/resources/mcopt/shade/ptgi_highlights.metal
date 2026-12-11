@@ -120,6 +120,14 @@ kernel void gi_pixel_highlights(
 			float nl = dot(n, p.lightDir.xyz);
 			if (nl > 0 && any(p.sun.rgb > 0)) {
 				float3 sun = giHighlightResponse(n, v, p.lightDir.xyz, defaults, .5 * GI_HIGHLIGHT_SUN_RADIUS) * p.sun.rgb * nl;
+				// By night (moverBounds[50].w: 1 + the cap, 0 by day) the moon's highlight stops at the raster's cap for the
+				// moon, in times the moonlight (ShadePixelGi: mcopt.shade.wetMoon times the disc's share at this phase): the
+				// moon's disc is dim next to its light, so the sun's disc size would give a mirror image many times too bright.
+				float moonCap = p.moverBounds[50].w - 1;
+				if (moonCap >= 0) {
+					float3 lobe = select(sun / p.sun.rgb, 0.0, p.sun.rgb <= 0);
+					sun *= min(1.0, moonCap / max(max(lobe.r, max(lobe.g, lobe.b)), 1e-20));
+				}
 				float fade = giHighlightFade(dot(sun, luma) * visible);
 				if (fade > 0)
 					total += sun * fade * giExteriorVisibility(origin, p.lightDir.xyz, cells, uint(side)) *
@@ -178,7 +186,7 @@ kernel void gi_pixel_highlights(
 						               (moving.params.y * shadeDlCurve(level) * facing * saturate(cutoff - distance));
 						float fade = giHighlightFade(dot(light, luma) * visible);
 						if (!(fade > 0)) continue;
-						total += light * fade * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, actors,
+						total += light * fade * giLightVisibility(origin, direction, distance, giMovingCore(lamp.shape), scene, actors,
 						                                          cells, uint(side), absorbers, alpha, 0, nullptr);
 					}
 			}

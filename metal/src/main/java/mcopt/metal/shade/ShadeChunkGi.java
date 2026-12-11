@@ -337,7 +337,9 @@ final class ShadeChunkGi {
 	 * (a non-cube emitter's light is a point at its cell's centre, which its own box would hide), liquids, a non-cube
 	 * block with no model in the terrain (barriers, moving pistons), see-through full cubes (glass, ice, leaves, grates,
 	 * spawners, slime and honey: a full outline on a block that does not occlude; closed shulker boxes are kept), bars and
-	 * panes (any cross-connecting block but the fences above, which covers another mod's panes; also anything tagged c:glass_panes, and a glass-sounding block that does not occlude, such as another mod's glass slab), rooted plants (the meadow models), the blocks ShadeGiArchitecture models (they keep its switch), and shapes
+	 * panes (any cross-connecting block but the fences above, which covers another mod's panes; also anything tagged c:glass_panes, and a glass-sounding block that does not occlude, such as another mod's glass slab), chains (two
+	 * crossed see-through planes: the solid 3/16 column of their outline, lit by the lantern hanging under it, put a dark
+	 * plate with a bright centre on the ceiling, where the chain itself casts next to nothing), rooted plants (the meadow models), the blocks ShadeGiArchitecture models (they keep its switch), and shapes
 	 * of more than MAX_BOXES boxes in both outline and collision. Always on with path tracing, as the shapes above are:
 	 * it is occlusion, not detail.
 	 */
@@ -357,7 +359,7 @@ final class ShadeChunkGi {
 	private static float[] outlineBoxes(BlockState s) {
 		Block b = s.getBlock();
 		BlockGetter empty = EmptyBlockGetter.INSTANCE;
-		if (b instanceof LiquidBlock || b instanceof CrossCollisionBlock || b instanceof LeavesBlock || s.getLightEmission() > 0 ||
+		if (b instanceof LiquidBlock || b instanceof CrossCollisionBlock || b instanceof ChainBlock || b instanceof LeavesBlock || s.getLightEmission() > 0 ||
 			s.getRenderShape() != RenderShape.MODEL || ShadeGiArchitecture.supports(s) || ShadeFoliage.rootedPlant(s) ||
 			glassLike(s)) return NO_SHAPE;
 		VoxelShape collision = s.getCollisionShape(empty, BlockPos.ZERO), outline = s.getShape(empty, BlockPos.ZERO);

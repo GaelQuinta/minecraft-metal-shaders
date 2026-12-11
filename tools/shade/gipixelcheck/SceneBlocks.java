@@ -39,6 +39,7 @@ public final class SceneBlocks {
 		var empty = EmptyBlockGetter.INSTANCE;
 		if (b instanceof LiquidBlock) return "liquid";
 		if (b instanceof CrossCollisionBlock) return "bars or pane";
+		if (b instanceof ChainBlock) return "chain";
 		if (b instanceof LeavesBlock) return "leaves";
 		if (s.getLightEmission() > 0) return "light source";
 		if (s.getRenderShape() != RenderShape.MODEL) return "no terrain model";
@@ -98,12 +99,12 @@ public final class SceneBlocks {
 		check(!glassBody, "no glass has a body");
 		var body = blocks.getOrDefault("body", new TreeSet<>());
 		for (String n : new String[] {"chest", "red_bed", "anvil", "hopper", "cauldron", "lectern", "composter", "dirt_path",
-			"farmland", "bell", "grindstone", "stonecutter", "decorated_pot", "pointed_dripstone", "chain", "skeleton_skull",
-			"iron_chain", "flower_pot", "cake", "shulker_box", "barrel"})
+			"farmland", "bell", "grindstone", "stonecutter", "decorated_pot", "pointed_dripstone", "skeleton_skull", "flower_pot", "cake", "shulker_box", "barrel"})
 			if (BuiltInRegistries.BLOCK.containsKey(net.minecraft.resources.Identifier.withDefaultNamespace(n)))
 				check(body.contains(n) || blocks.get("cube").contains(n), n + " occludes (body or cube)");
 		for (String n : new String[] {"glass", "glass_pane", "oak_leaves", "ice", "slime_block", "honey_block", "spawner",
-			"copper_grate", "barrier", "oak_sign", "white_banner", "rail", "redstone_wire", "poppy", "torch", "lantern", "white_carpet"})
+			"copper_grate", "barrier", "oak_sign", "white_banner", "rail", "redstone_wire", "poppy", "torch", "lantern", "white_carpet",
+			"chain", "iron_chain", "copper_chain"})
 			if (BuiltInRegistries.BLOCK.containsKey(net.minecraft.resources.Identifier.withDefaultNamespace(n)))
 				check(!body.contains(n), n + " has no body");
 

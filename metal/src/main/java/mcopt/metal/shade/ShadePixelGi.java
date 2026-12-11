@@ -576,6 +576,12 @@ public final class ShadePixelGi {
 				p.putFloat(1920,color[0]).putFloat(1924,color[1]).putFloat(1928,color[2]).putFloat(1932,movingLightMode);
 			}
 			p.putFloat(1952, conductor).putFloat(1956, mirrorPoints ? 1f : 0f).putFloat(1960, reuse ? 1f : 0f);
+			// The traced highlights' moon (ptgi_highlights.metal): by night its highlight stops where the author's moon highlight
+			// stops, mcopt.shade.wetMoon times the moonlight (3: about the full disc's own radiance; 0 leaves it uncapped) times
+			// the disc's share of the light at this phase (shade_common.metal shadeGlintDisc). moverBounds[50].w: 1 + that cap by
+			// night, 0 by day (the sun's highlight is not capped).
+			float wetMoon = Live.f("mcopt.shade.wetMoon", 3f, 0f, 60f);
+			p.putFloat(396 + 16 * 50, daylight && !frame.sky.sunLight && wetMoon > 0f ? 1f + wetMoon * frame.moonPhase / (.35f + .65f * frame.moonPhase) : 0f);
 			mcopt.metal.shade.light.GiLampReach.write(p, frame.torchLight(), ShadeBindings.currentLook(), ShadeLook.DT + 8, () -> ShadeMsl.resource("shade_m2.metal")); // look.reach: moverBounds[0..8].w
 			// Test switch mcopt.shade.ptgi.test.look.lampTotal (off by default): composition holds the traced light under k times
 			// the raster's light it replaces (his block light taken as all that lamps give, bounces included), fully at night and

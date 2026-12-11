@@ -280,7 +280,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_PLAYER_LIT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # An unchanged player model reuses its structures, with the frames a fresh build gives.
     step GI_PLAYER_REUSE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
-    # The player in GI's entity trace (playerInLight): the body's shadow and bounce, a held light unblocked, the head left out
+    # The player in GI's entity trace (playerInLight): the body's shadow and bounce, the player's own held light unblocked by
+    # the model (another holder's light shadowed by it), the head left out
     # in first person, and nothing changed with the switch off.
     step GI_PLAYER_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's model in the traced glass mirror: where the mirrored ray returns to the eye, and nowhere else; lit by the
@@ -299,7 +300,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_DIMENSIONS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Specular highlights (mcopt.shade.ptgi.test.highlights): the Java and Metal surface tables agree, the lobe reflects no
     # more light than it receives, a polished floor matches a CPU GGX reference under a torch and under the sun with nothing
-    # in shadow, compose adds exactly the highlight image, and a held view repeats per jitter phase and gains no specks.
+    # in shadow, compose adds exactly the highlight image, a held view repeats per jitter phase and gains no specks, and the
+    # moon's highlight stops at the raster's cap for the moon.
     step GI_HIGHLIGHTS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 raw 2
     # Their GPU cost at the game's 480x300 trace grid, switch on against off (a line to read, not a check; time it alone).
     step --alone --full GI_HIGHLIGHTS_ONLY=1 GI_HIGHLIGHT_TIMING=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2

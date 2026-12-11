@@ -14,6 +14,8 @@
 //   - The light in the hand (the moving-light ring): over a polished stone and a gold floor every pixel's highlight matches
 //     a CPU reference with the raster's held-light curve; an empty hand gives none; a frame without a held light keeps its
 //     highlight image bit for bit.
+//   - The moon: by night its highlight on polished gold stops at the raster's cap for the moon (3 times the moonlight),
+//     reaches it, and leaves every pixel below the cap bit for bit.
 //   - A timing line: the GPU time of a resolve with the switch on and off (ABBA pairs; GI_HIGHLIGHT_PAIRS).
 // GI_HIGHLIGHT_PNG=<prefix> writes the composed frame without and with highlights (a converged view) as PNG;
 // GI_HIGHLIGHT_PNG_ONLY=1 skips the checks.
@@ -806,9 +808,70 @@ static void highlightTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, 
 			p.moving = (simd_float4){0};
 		}
 
+		// 5. The moon: by night its highlight stops where the raster's moon highlight stops (moverBounds[50].w is 1 + that cap,
+		// in times the moonlight; mcopt.shade.wetMoon, 3 at a full moon). A polished gold floor at night under a moon 60
+		// degrees up in front of a camera looking 46 degrees down: the moon's mirror point lies just below the middle of the
+		// view, as on the gold floor under the moon south of the zenith in the game, and the uncapped highlight is many
+		// times the moonlight there. With the cap no channel exceeds 3 times the moonlight, the cap is reached, and every
+		// pixel the cap does not touch keeps its value bit for bit. By day (0) nothing changes: parts 1 to 4 run with 0.
+		@autoreleasepool {
+			const simd_float3 moonDir = simd_normalize((simd_float3){0, .866f, -.5f}), moonColor = {.06f, .065f, .08f};
+			const double cap = 3;
+			int surface = highlightClass("GOLD");
+			bool smooth = !highlightMaterialsTake(surface);
+			if (!smooth) surface = highlightClass("CONCRETE");
+			HighlightView v = {camera, .8, false, true, surface, surface, moonDir, moonColor};
+			highlightPublish(g, cells, gp, &v);
+			highlightCamera(&p, &v, projection, projection);
+			highlightRaster(w, h, cells, n, &v, simd_mul(projection, highlightViewMatrix(v.pitch)), px, material, z);
+			float *images[2];
+			for (int capped = 0; capped < 2; capped++) {
+				p.moverBounds[50].w = capped ? (float)(1 + cap) : 0;
+				p.control = (simd_uint4){1 | GI_TEST_HIGHLIGHTS, 1, 4200, 1};
+				highlightUpload(s, e, depth, scene, material, z);
+				check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 1, "moonlit highlight resolve");
+				images[capped] = pixels(e, s->highlights);
+			}
+			p.moverBounds[50].w = 0;
+			unsigned over = 0, bright = 0, kept = 0, changed = 0, centre = 0;
+			double before = 0, after = 0;
+			for (int i = 0; i < w * h; i++) {
+				if (!px[i].valid || px[i].surface != surface) continue;
+				const float *u = images[0] + 4 * i, *c = images[1] + 4 * i;
+				double peak = 0;
+				for (int k = 0; k < 3; k++) {
+					peak = fmax(peak, u[k] / moonColor[k]);
+					over += u[k] > cap * moonColor[k] * 1.002;
+					bright += c[k] > cap * moonColor[k] * 1.002 + 1e-7;
+					before = fmax(before, u[k] / moonColor[k]);
+					after = fmax(after, c[k] / moonColor[k]);
+				}
+				if (peak < cap * .99) {
+					bool same = u[0] == c[0] && u[1] == c[1] && u[2] == c[2];
+					kept += same;
+					changed += !same;
+				}
+				// the brightest pixel's place: the mirror point in the middle third of the view, just below its centre
+				if (peak == before && peak > 0) centre = (unsigned)i;
+			}
+			int cx = (int)(centre % (unsigned)w), cy = (int)(centre / (unsigned)w);
+			printf("HIGHLIGHT_MOON %-18s pitch 0.80: peak %.2f times the moonlight uncapped, %.2f capped at %.0f; %u channels over the cap "
+			       "before, %u after; %u pixels under the cap kept, %u changed; brightest pixel at (%d, %d) of %dx%d\n",
+			       highlightTable[surface].name, before, after, cap, over, bright, kept, changed, cx, cy, w, h);
+			free(images[0]);
+			free(images[1]);
+			check(bright == 0, "the moon's highlight stops at the raster's cap");
+			check(changed == 0 && kept > (unsigned)(w * h / 8), "pixels under the cap keep the moon's highlight bit for bit");
+			if (smooth) {
+				check(over > 100, "uncapped, the moon's highlight on polished gold is several times the moonlight");
+				check(after > cap * .9, "capped, the moon's highlight still reaches the cap");
+				check(cx > w / 3 && cx < 2 * w / 3, "the moon's mirror point lies in the middle of the view, across");
+			}
+		}
+
 	}
 
-	// 5. Pictures: a converged view without and with highlights, at noon and by torchlight.
+	// 6. Pictures: a converged view without and with highlights, at noon and by torchlight.
 	const char *prefix = getenv("GI_HIGHLIGHT_PNG");
 	for (int night = 0; prefix && night < 2; night++) @autoreleasepool {
 		HighlightView v = {camera, .45, night == 1, night == 0, highlightClass("POLISHED_STONE"), highlightClass("CONCRETE"), sunDir, sunColor};

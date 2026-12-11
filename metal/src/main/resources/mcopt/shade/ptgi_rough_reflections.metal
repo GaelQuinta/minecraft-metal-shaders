@@ -192,11 +192,16 @@ kernel void gi_rough_trace(
 		shadow.assume_geometry_type(geometry_type::triangle);
 		shadow.accept_any_intersection(true);
 		float reach = max(100.0, p.grid.w * 1.75);
-		if (shadow.intersect(ray(origin, p.lightDir.xyz, .001, reach), scene, alpha).type == intersection_type::none)
-			result.rgb += giHighlightResponse(normal, -incident, p.lightDir.xyz, float4(1, 1, 1, builtin.w),
-			                                  .5 * GI_HIGHLIGHT_SUN_RADIUS) *
+		if (shadow.intersect(ray(origin, p.lightDir.xyz, .001, reach), scene, alpha).type == intersection_type::none) {
+			float3 lobe = giHighlightResponse(normal, -incident, p.lightDir.xyz, float4(1, 1, 1, builtin.w),
+			                                  .5 * GI_HIGHLIGHT_SUN_RADIUS);
+			// By night the moon's lobe stops at the raster's cap for the moon, as the highlights' does (ptgi_highlights.metal)
+			float moonCap = p.moverBounds[50].w - 1;
+			if (moonCap >= 0) lobe *= min(1.0, moonCap / max(max(lobe.r, max(lobe.g, lobe.b)) * dot(normal, p.lightDir.xyz), 1e-20));
+			result.rgb += lobe *
 			              p.sun.rgb * dot(normal, p.lightDir.xyz) * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) *
 			              giTransmission(origin, p.lightDir.xyz, reach, cells, n, absorbers);
+		}
 	}
 	if (weight > 0) {
 		GiIntersector trace;

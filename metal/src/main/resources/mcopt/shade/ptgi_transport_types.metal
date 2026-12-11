@@ -138,7 +138,8 @@ struct GiPixelParams {
 	uint4 movers;
 	float4 moverBounds[32 * 3]; // xyz; the w of [0..8] carry mcopt.shade.ptgi.test.look.reach (giReachOf, GiLampReach), of [93..95] look.lampTotal (giLampTotal), of
 	                            // [91..92] look.bounceAlbedo (giBounceAlbedo), of [87..90] look.lampPower's cave part (giLampCave),
-	                            // of [86] youngPaths' frames after a resize (set natively for the path kernel, mcgiyoung.h)
+	                            // of [86] youngPaths' frames after a resize (set natively for the path kernel, mcgiyoung.h),
+	                            // of [50] the highlights' cap for the moon (ptgi_highlights.metal)
 	float4 moving;
 	float4 environment;
 	float4 conductor;

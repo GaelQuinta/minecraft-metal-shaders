@@ -19,6 +19,8 @@
 // (reflections.glassSky): in front of open sky every texel whose mirrored ray leaves the volume, times its Fresnel, is his
 // glossy glass's reflection there (shadeGlossy: his sky and the sun's glint) within 3%; texels whose ray hits a wall, the
 // floor or a roof are as without the sky pass, bit for bit; the blend equals its replica; and two jitters keep every texel.
+// (l) Glass seen in glass: stained glass composed as the translucent pass composes it shows no step along a traced region's
+// edge, and mirrored rays through the other wall take its transmission whether they hit or leave to the sky.
 #include <float.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -862,10 +864,51 @@ static NSString *glSkySource(NSString *dir) {
 		"	                       depth, lut, hz);\n"
 		"	out[i] = float4(g.rgb * g.a, g.a);\n"
 		"}\n"];
+	// (l) stained glass as the translucent pass composes it: terrain_own.metal's own soGlassTraced, soGlassShare and
+	// soGlassMix (its fenced block, read from the file), and a probe that follows shade_own_fs's call: the traced mirror,
+	// the Glossy glass path where the share is below one, mixed by the share
+	NSError *error = nil;
+	NSString *terrain = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"terrain_own.metal"]
+	                                              encoding:NSUTF8StringEncoding error:&error];
+	check(terrain != nil, error.localizedDescription.UTF8String);
+	NSRange from = [terrain rangeOfString:@"#if defined(MCOPT_GI) && defined(SHADE_WATER)\n// The traced glass mirror over a stained glass fragment"];
+	check(from.location != NSNotFound, "terrain_own.metal still has the stained glass mirror's block");
+	NSRange to = [terrain rangeOfString:@"\n#endif\n" options:0 range:NSMakeRange(from.location, terrain.length - from.location)];
+	check(to.location != NSNotFound, "the stained glass mirror's block ends");
+	[src appendFormat:@"#define MCOPT_GI 1\n%@\n#endif\n", [terrain substringWithRange:NSMakeRange(from.location, to.location - from.location)]];
+	[src appendString:@
+		"struct GlComposeIn { float4 v; float4 n; float4 lit; }; // the unit view ray and the face's distance, the face normal, the lit glass (a 0: none)\n"
+		"kernel void gl_compose_probe(device const GlComposeIn *in [[buffer(0)]], device float4 *out [[buffer(1)]],\n"
+		"                             constant ShadeWaterParams &wp [[buffer(2)]], constant uint2 &size [[buffer(3)]],\n"
+		"                             constant uint &mode [[buffer(4)]], constant ShadeFrame &f [[buffer(16)]],\n"
+		"                             constant ShadeLook &L [[buffer(17)]], constant ShadeResources &R [[buffer(19)]],\n"
+		"                             texture2d<half> lut [[texture(17)]], sampler lutS [[sampler(13)]], depth2d<float> depth [[texture(1)]],\n"
+		"                             texture2d<float> hz [[texture(2)]], texture2d<half> scene [[texture(3)]],\n"
+		"                             texture2d<half> glass [[texture(4)]], texture2d<uint> info [[texture(5)]], uint2 xy [[thread_position_in_grid]]) {\n"
+		"	if (any(xy >= size)) return;\n"
+		"	uint i = xy.y * size.x + xy.x;\n"
+		"	float3 radiance = in[i].lit.rgb;\n"
+		"	float alpha = in[i].lit.a;\n"
+		"	if (alpha <= 0.0) { out[i] = 0.0; return; }\n"
+		"	float3 p = shadeEye(f.invViewProj) + in[i].v.xyz * in[i].v.w;\n"
+		"	float3 traced = radiance;\n"
+		"	float tracedAlpha = alpha;\n"
+		"	float weights = soGlassTraced(traced, tracedAlpha, p, half3(in[i].n.xyz), float2(xy) + 0.5, f, scene, glass, info, 0.0);\n"
+		"	// mode 1: the switch at one half that came before soGlassShare (GI_GLASS_HALO_SWITCH)\n"
+		"	float share = mode == 1 ? (weights >= 0.5 ? 1.0 : 0.0) : soGlassShare(weights);\n"
+		"	if (share < 1.0) {\n"
+		"		float4 g = shadeGlossy(radiance, alpha, p, in[i].n.xyz, float2(xy) + 0.5, half(1.0), half(1.0), 1.0, 0.0, f, &L, &R, wp, lut,\n"
+		"		                       lutS, lut, depth, lut, hz);\n"
+		"		radiance = g.rgb;\n"
+		"		alpha = g.a;\n"
+		"	}\n"
+		"	if (share > 0.0) soGlassMix(radiance, alpha, traced, tracedAlpha, share);\n"
+		"	out[i] = float4(radiance * alpha, weights);\n"
+		"}\n"];
 	return src;
 }
 static id<MTLRenderPipelineState> glSkyPipeline;
-static id<MTLComputePipelineState> glSkyProbe;
+static id<MTLComputePipelineState> glSkyProbe, glComposeProbe;
 static id<MTLTexture> glSkyHz;
 // The shade globals of a sunny frame with the sun at sun (unit) and the camera of p, as ShadeFrame lays them out
 // (shade_common.metal: viewProj 128, invViewProj 192, sunDirWorld 480, moonDirWorld 512, lightDirWorld 528, sunColor 544,
@@ -887,6 +930,8 @@ static void glSkyGlobals(id<MTLDevice> device, NSString *dir, const GiPixelParam
 		check(glSkyPipeline != nil, "the glass sky pipeline builds");
 		glSkyProbe = [device newComputePipelineStateWithFunction:[[lib newFunctionWithName:@"gl_sky_probe"] autorelease] error:&error];
 		check(glSkyProbe != nil, "the shadeGlossy probe builds");
+		glComposeProbe = [device newComputePipelineStateWithFunction:[[lib newFunctionWithName:@"gl_compose_probe"] autorelease] error:&error];
+		check(glComposeProbe != nil, "the stained glass composition probe builds");
 		[lib release];
 		// the atmosphere: a LUT whose every texel differs (a gradient over both axes), so a wrong direction shows
 		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:128 height:64 mipmapped:NO];
@@ -1180,6 +1225,292 @@ static void glSkyCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	mc_gipixel_glass_sky(s, nil);
 	glSkyGlobalsOff();
 }
+// (l) Glass seen in glass: two walls of blue stained glass meeting at a right angle (wall A along x, facing +z; wall B along
+// z, facing +x), five blocks high on an emitting floor, under a clear glass roof, the open sky above and beyond, a low
+// emitting bank behind each wall. The eye stands inside, looking into the corner a little upwards, so each wall mirrors the
+// other (the mirrored rays cross the other wall's glass) and, above the bank, the sky through it. Each stained fragment is
+// composed as the translucent pass composes it (gl_compose_probe: terrain_own.metal's own functions, the Glossy glass path
+// its fallback), from the frame's glass textures with the author's sky. Along the edge of a traced region (the roof above
+// each wall, the corner, the floor below) a fragment must stay within the range of the fully traced fragments of its own
+// face around it (radius 3 pixels), per channel, to a bound of 4% of their mean plus .0005 (half-float and bilinear slack).
+// Before soGlassShare a fragment there switched to the Glossy glass path below half the bilinear weight, and that strip
+// showed the author's untinted sky (GI_GLASS_HALO_SWITCH=1 draws it so, to show the case failing).
+static void glWritePng(const char *path, const float *rgba, int w, int h, float gain);
+#define GL_HALO_TOP 15 // the walls' cells y 10-14, the roof's at y 15
+static void glHaloScene(GiCell *cells, int n, bool panes) {
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (int i = 0; i < n * n * n; i++) cells[i].sky[0] = 1;
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				bool floor = y <= 9, bank = y <= 12 && ((x == 3 && z >= 9) || (z == 9 && x >= 3)); // the bank: two blocks high
+				if (floor || bank) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+					c->albedo[3] = 1;
+					c->emission[0] = floor ? .9f : .35f;
+					c->emission[1] = floor ? .6f : .3f;
+					c->emission[2] = floor ? .4f : .25f;
+					continue;
+				}
+				bool wallA = z == 14 && x >= 8 && x < 28 && y < GL_HALO_TOP, wallB = x == 8 && z >= 14 && z < 28 && y < GL_HALO_TOP;
+				if (wallA || wallB) {
+					c->albedo[0] = 5.41f; // blue stained glass's optical density as writeGlass derives it from the texture
+					c->albedo[1] = 3.68f;
+					c->albedo[2] = 0;
+					c->sky[2] = panes ? 3 : 1;
+					if (panes) c->sky[3] = wallA && wallB ? 2 | 8 : wallA ? 1 | 2 : 4 | 8; // the corner joins east and south
+					continue;
+				}
+				if (y == GL_HALO_TOP && x >= 8 && x < 28 && z >= 14 && z < 28) c->sky[1] = GL_BLOCK_ID; // the clear roof
+			}
+}
+typedef struct {
+	int fragments, traced, edge, partial, glossy, hits, misses;
+	double worst, mean, worstBlue, worstHit, worstMiss, through[3];
+} GlHaloResult;
+// The length of o + t d (t in 0..limit) inside the box lo..hi; -1 when the ray passes within .02 of one of its edges.
+static double glHaloInside(const double o[3], const double d[3], double limit, const double lo[3], const double hi[3]) {
+	double t0 = 0, t1 = limit;
+	for (int k = 0; k < 3; k++) {
+		if (fabs(d[k]) < 1e-12) {
+			if (o[k] <= lo[k] || o[k] >= hi[k]) return 0;
+			continue;
+		}
+		double a = (lo[k] - o[k]) / d[k], b = (hi[k] - o[k]) / d[k];
+		t0 = fmax(t0, fmin(a, b));
+		t1 = fmin(t1, fmax(a, b));
+	}
+	if (t1 <= t0) return 0;
+	for (int e = 0; e < 2; e++) { // the entry and the exit (unless a hit ends the ray inside): on one face, off its edges
+		double at = e ? t1 : t0;
+		int faces = 0;
+		for (int k = 0; k < 3; k++) faces += fabs(o[k] + d[k] * at - lo[k]) < .02 || fabs(o[k] + d[k] * at - hi[k]) < .02;
+		if (faces > 1 && !(e && t1 >= limit)) return -1;
+	}
+	return t1 - t0;
+}
+static GlHaloResult glHaloRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p,
+                              GiCell *cells, GiParams *gp, NSString *dir, bool panes, int scale, uint32_t mode, const char *png) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	GlHaloResult r = {0};
+	glHaloScene(cells, n, panes);
+	publish(g, cells, gp);
+	simd_float4x4 proj = p->projection;
+	glSetCamera(p, proj, simd_mul(wrPitch(-8), glYaw(-38)));
+	float *opaque = wrDepth(cells, n, p, simd_mul(proj, p->view), w, h);
+	wrUpload(enc, depth, opaque);
+	wrUpload(enc, s->rasterDepth, opaque);
+	double sun[3] = {.3, .9, -.3};
+	glSkyGlobals(enc->ctx->device, dir, p, simd_mul(proj, p->view), sun, w, h);
+	mc_gipixel_glass_scale(s, scale);
+	mc_gipixel_glass_reflections(s, 1);
+	mc_gipixel_glass_sky(s, glSkyPipeline);
+	p->control.z += 3;
+	glFrame(s, g, enc, scene, depth, p, NULL);
+	// Blocks: each trace texel's mirrored ray, walked on the CPU, against the texel. Where it crosses the other wall, what
+	// it reaches (the bank or the floor it hits, or the author's sky it leaves to) must arrive times that wall's
+	// transmission, exp2(-density x length), the same on both sides of the edge between hits and sky.
+	if (!panes) {
+		int tw = s->w, th = s->h;
+		float *mirror = pixels(enc, mc_gipixel_glass_reflection());
+		uint8_t *info = glReadInfo(enc, mc_gipixel_glass_info());
+		float *expected = glSkyExpected(enc, p, mirror, info, tw, th);
+		const double density[3] = {5.41, 3.68, 0};
+		for (int ty = 0; ty < th; ty++)
+			for (int tx = 0; tx < tw; tx++) {
+				int i = ty * tw + tx, code = info[i];
+				if (code != (6 | 8) && code != (2 | 8)) continue;
+				bool onA = code == (6 | 8);
+				int axis = onA ? 2 : 0;
+				double o[3], d[3];
+				glRay(p, (tx + .5f) * p->screen.x / tw, (ty + .5f) * p->screen.y / th, o, d);
+				double t = ((onA ? 14 : 8) + 1 - o[axis]) / d[axis], sp[3], md[3];
+				for (int k = 0; k < 3; k++) {
+					sp[k] = o[k] + d[k] * t;
+					md[k] = k == axis ? -d[k] : d[k];
+				}
+				sp[axis] += .003;
+				if (sp[1] < 10.05 || sp[1] > GL_HALO_TOP - .05 || sp[onA ? 0 : 2] < 9.05) continue;
+				int cell[3];
+				double normal[3], near;
+				double hit = wrWalk(cells, n, sp, md, 1e9, cell, normal, &near);
+				if (hit >= 0 && near < .02) continue;
+				const double loB[3] = {8, 10, 14}, hiB[3] = {9, GL_HALO_TOP, 28}, loA[3] = {8, 10, 14}, hiA[3] = {28, GL_HALO_TOP, 15};
+				double inside = glHaloInside(sp, md, hit >= 0 ? hit : 1e9, onA ? loB : loA, onA ? hiB : hiA);
+				if (inside < .1) continue; // (not through the other wall, or too close to one of its edges)
+				const float *got = mirror + 4 * i, *e = expected + 4 * i;
+				const GiCell *c = hit >= 0 ? cells + giIndex(cell[0], cell[1], cell[2], n) : NULL;
+				double worst = 0;
+				for (int k = 0; k < 3; k++) {
+					double transmission = exp2(-density[k] * inside), measured, slack;
+					if (c) {
+						measured = got[k] / c->emission[k];
+						slack = 2e-3 / c->emission[k];
+					} else {
+						if (e[k] < 1e-2) continue;
+						measured = got[k] * e[3] / e[k];
+						slack = 2e-3 / e[k];
+						r.through[k] += measured;
+					}
+					worst = fmax(worst, fabs(measured - transmission) / (.03 * transmission + slack));
+				}
+				if (c) {
+					r.hits++;
+					r.worstHit = fmax(r.worstHit, worst);
+				} else {
+					r.misses++;
+					r.worstMiss = fmax(r.worstMiss, worst);
+				}
+			}
+		for (int k = 0; k < 3; k++) r.through[k] /= r.misses ? r.misses : 1;
+		free(mirror);
+		free(info);
+		free(expected);
+	}
+	// each raster pixel's stained face (the pane bar's face, 9/16 into its cell, or the block's): wall A's +z or wall B's +x
+	double inset = panes ? 9.0 / 16 : 1;
+	id<MTLDevice> device = enc->ctx->device;
+	id<MTLBuffer> in = [device newBufferWithLength:(NSUInteger)w * h * 48 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> out = [device newBufferWithLength:(NSUInteger)w * h * 16 options:MTLResourceStorageModeShared];
+	float *v = in.contents;
+	int *face = calloc((size_t)w * h, sizeof(int));
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			int i = y * w + x;
+			double o[3], d[3];
+			glRay(p, x + .5f, y + .5f, o, d);
+			float *e = v + 12 * i;
+			memset(e, 0, 48);
+			double best = INFINITY, opaqueAt = glOpaqueDistance(p, opaque, x + .5f, y + .5f, d);
+			for (int k = 0; k < 2; k++) { // k 0: wall A (plane z), 1: wall B (plane x)
+				int axis = k ? 0 : 2, along = k ? 2 : 0;
+				double plane = (k ? 8 : 14) + inset;
+				if (d[axis] >= 0) continue;
+				double t = (plane - o[axis]) / d[axis], q = o[along] + d[along] * t, qy = o[1] + d[1] * t;
+				if (t <= 0 || t >= best || t >= opaqueAt || q < 8 + inset || q >= 28 || qy < 10 || qy >= GL_HALO_TOP) continue;
+				best = t;
+				face[i] = k + 1;
+			}
+			if (!face[i]) continue;
+			for (int k = 0; k < 3; k++) e[k] = (float)d[k];
+			e[3] = (float)best;
+			e[face[i] == 1 ? 6 : 4] = 1;
+			e[8] = .02f; // the lit glass: dark blue, as blue stained glass by day
+			e[9] = .03f;
+			e[10] = .12f;
+			e[11] = .6f;
+			r.fragments++;
+		}
+	float wp[36] = {0};
+	wp[14] = 1; // tune.z: the reflection strength at its default
+	uint32_t size[2] = {(uint32_t)w, (uint32_t)h};
+	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+	[c setComputePipelineState:glComposeProbe];
+	[c setBuffer:in offset:0 atIndex:0];
+	[c setBuffer:out offset:0 atIndex:1];
+	[c setBytes:wp length:sizeof wp atIndex:2];
+	[c setBytes:size length:sizeof size atIndex:3];
+	[c setBytes:&mode length:sizeof mode atIndex:4];
+	[c setBuffer:testShadeFrame offset:0 atIndex:16];
+	[c setBuffer:testShadeLook offset:0 atIndex:17];
+	[c setBuffer:testShadeResources offset:0 atIndex:19];
+	[c useResource:testShadeDummy usage:MTLResourceUsageRead];
+	[c setTexture:testShadeLut atIndex:17];
+	[c setSamplerState:testShadeLinear atIndex:13];
+	[c setTexture:glSkyHz atIndex:1];
+	[c setTexture:glSkyHz atIndex:2];
+	[c setTexture:scene atIndex:3];
+	[c setTexture:mc_gipixel_glass_reflection() atIndex:4];
+	[c setTexture:mc_gipixel_glass_info() atIndex:5];
+	[c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+	finish(enc);
+	const float *front = out.contents;
+	// the fully traced fragments (weight 1) and the edge (above 0 and below 1, or 0 with a fully traced one beside it)
+	for (int i = 0; i < w * h; i++) {
+		if (!face[i]) continue;
+		float weight = front[4 * i + 3];
+		if (weight >= .9999f) r.traced++;
+		else if (weight > 0) r.partial++;
+		if (weight < .25f) r.glossy++;
+	}
+	double sum = 0;
+	int counted = 0;
+	for (int y = 3; y < h - 3; y++)
+		for (int x = 3; x < w - 3; x++) {
+			int i = y * w + x;
+			if (!face[i] || front[4 * i + 3] >= .9999f) continue;
+			double lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY}, mean[3] = {0};
+			int m = 0;
+			for (int dy = -3; dy <= 3; dy++)
+				for (int dx = -3; dx <= 3; dx++) {
+					int j = i + dy * w + dx;
+					if (face[j] != face[i] || front[4 * j + 3] < .9999f) continue;
+					for (int k = 0; k < 3; k++) {
+						lo[k] = fmin(lo[k], front[4 * j + k]);
+						hi[k] = fmax(hi[k], front[4 * j + k]);
+						mean[k] += front[4 * j + k];
+					}
+					m++;
+				}
+			if (m < 4) continue;
+			r.edge++;
+			for (int k = 0; k < 3; k++) {
+				mean[k] /= m;
+				double got = front[4 * i + k], outside = fmax(0, fmax(got - hi[k], lo[k] - got));
+				double step = outside / (.04 * mean[k] + .0005);
+				r.worst = fmax(r.worst, step);
+				if (k == 2) r.worstBlue = fmax(r.worstBlue, outside / (mean[k] + 1e-4));
+				sum += step;
+				counted++;
+			}
+		}
+	r.mean = counted ? sum / counted : 0;
+	if (png) {
+		float *rgba = calloc((size_t)w * h * 4, sizeof(float));
+		for (int i = 0; i < w * h; i++)
+			for (int k = 0; k < 3; k++) rgba[4 * i + k] = face[i] ? front[4 * i + k] : 0;
+		glWritePng(png, rgba, w, h, 8);
+		free(rgba);
+	}
+	[in release];
+	[out release];
+	free(face);
+	free(opaque);
+	mc_gipixel_glass_sky(s, nil);
+	mc_gipixel_glass_scale(s, 1);
+	return r;
+}
+static void glHaloCases(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                        GiCell *cells, GiParams *gp, NSString *dir) {
+	uint32_t mode = getenv("GI_GLASS_HALO_SWITCH") ? 1 : 0;
+	const char *pictures = getenv("GI_GLASS_HALO_PICTURES");
+	for (int panes = 0; panes < 2; panes++)
+		for (int scale = 1; scale <= 2; scale++) {
+			char png[1024];
+			if (pictures) snprintf(png, sizeof png, "%s/halo-%s-%d-%s.png", pictures, panes ? "panes" : "blocks", scale, mode ? "switch" : "share");
+			GlHaloResult r = glHaloRun(s, g, enc, scene, depth, &p, cells, gp, dir, panes, scale, mode, pictures ? png : NULL);
+			printf("GLASS_HALO %s, %s grid%s: %d stained fragments, %d fully traced, %d partly, %d below a quarter; %d on a region's "
+			       "edge beside traced ones: worst step outside their range %.2f of the bound (4%% of their mean + .0005), mean %.3f, "
+			       "worst in blue %.1f%% of their mean\n",
+			       panes ? "stained panes" : "stained blocks", scale == 2 ? "half" : "full", mode ? " (switch at one half)" : "",
+			       r.fragments, r.traced, r.partial, r.glossy, r.edge, r.worst, r.mean, 100 * r.worstBlue);
+			check(r.fragments > (int)(scene.width * scene.height / 4) && r.traced > r.fragments / 2 && r.edge > 100,
+			      "both walls fill the view and are traced, with edges to compare");
+			check(r.worst <= 1, "along a traced region's edge, stained glass shows no step against the traced glass beside it");
+			if (!panes) {
+				printf("GLASS_HALO_THROUGH %s grid: mirrored rays through the other wall: %d hit the bank or floor (worst |light / emission - "
+				       "transmission| %.2f of the bound, 3%% + half-float slack), %d leave to the sky (worst |texel x F / his sky - "
+				       "transmission| %.2f of it); the sky arrives times r %.4f g %.4f b %.4f\n",
+				       scale == 2 ? "half" : "full", r.hits, r.worstHit, r.misses, r.worstMiss, r.through[0], r.through[1], r.through[2]);
+				check(scale == 2 || (r.hits > 100 && r.misses > 100), "the mirrored rays through the other wall reach both the bank and the sky");
+				check(scale == 2 || (r.worstHit <= 1 && r.worstMiss <= 1),
+				      "the hits and the sky behind the other wall take the same transmission through it");
+			}
+		}
+	glSkyGlobalsOff();
+}
 static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                                 GiCell *cells, GiParams *gp, NSString *dir) {
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
@@ -1197,6 +1528,13 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	glIds();
 	mc_gipixel_reflections(s, 1);
 	mc_gipixel_reflection_light(s, 0, 0);
+	if (getenv("GI_GLASS_HALO_ONLY")) { // (l) alone
+		glHaloCases(s, g, enc, scene, depth, p, cells, gp, dir);
+		mc_gipixel_glass_reflections(s, 0);
+		mc_gipixel_reflection_light(s, -1, 1);
+		printf("PASS glass seen in glass\n");
+		return;
+	}
 	glCase(s, g, enc, scene, depth, p, cells, gp, "clear blocks", GL_CLEAR_BLOCK, true);
 	glCase(s, g, enc, scene, depth, p, cells, gp, "clear panes", GL_CLEAR_PANE, false);
 	glCase(s, g, enc, scene, depth, p, cells, gp, "stained blocks", GL_STAINED_BLOCK, false);
@@ -1215,6 +1553,7 @@ static void glassReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 1);
 	glJitterCase(s, g, enc, scene, depth, p, cells, gp, 2);
 	glSkyCases(s, g, enc, scene, depth, p, cells, gp, dir);
+	glHaloCases(s, g, enc, scene, depth, p, cells, gp, dir);
 	glHalfGridCases(s, g, enc, scene, depth, p, cells, gp);
 	glSkipCase(s, g, enc, scene, depth, p, cells, gp);
 	// (f) Off: the sub-switch off and the master switch off keep nothing and compose the same frame.

@@ -749,15 +749,16 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #if defined(MCOPT_GI) && defined(SHADE_WATER)
 // The traced glass mirror over a stained glass fragment (glassReflectEnabled): the four nearest trace texels whose face is
 // this fragment's (the same face, stained, on the same plane) give the mirrored radiance, which goes over the lit glass
-// with Schlick's Fresnel for n = 1.5 as shadeGlossy mixes its own (no sun glint: the traced sky has no sun disc). False
-// where less than half the bilinear weight agrees, and for a face turned away from the eye. least: the look option's least
-// reflectance (mcopt.shade.ptgi.test.reflections.strength, giControl.y >> 5 in percent, as water reads it; 0 physical).
-static bool soGlassTraced(thread float3 &radiance, thread float &alpha, float3 p, half3 n, float2 pixel, constant ShadeFrame &f,
+// with Schlick's Fresnel for n = 1.5 as shadeGlossy mixes its own (no sun glint: the traced sky has no sun disc). Returns
+// the bilinear weight of the texels that agree, 0 for a face turned away from the eye; radiance and alpha change only where
+// it is above 0. least: the look option's least reflectance (mcopt.shade.ptgi.test.reflections.strength, giControl.y >> 5
+// in percent, as water reads it; 0 physical).
+static float soGlassTraced(thread float3 &radiance, thread float &alpha, float3 p, half3 n, float2 pixel, constant ShadeFrame &f,
                           texture2d<half> scene, texture2d<half> glass, texture2d<uint> info, float least) {
 	float3 pe = p - shadeEye(f.invViewProj);
 	float dist = length(pe);
 	float3 v = pe / max(dist, 1e-4), nf = float3(n);
-	if (dot(nf, v) >= 0.0) return false;
+	if (dot(nf, v) >= 0.0) return 0.0;
 	uint axis = abs(nf.x) > 0.5 ? 0u : abs(nf.y) > 0.5 ? 1u : 2u;
 	uint code = (axis * 2u + (nf[axis] > 0.0 ? 1u : 0u) + 1u) | 8u;
 	float2 grid = float2(glass.get_width(), glass.get_height());
@@ -776,14 +777,29 @@ static bool soGlassTraced(thread float3 &radiance, thread float &alpha, float3 p
 		sum += float3(t.rgb) * wk;
 		weights += wk;
 	}
-	if (weights < 0.5) return false;
+	if (weights <= 0.0) return 0.0;
 	float m = 1.0 - saturate(dot(-v, nf)), m2 = m * m;
 	float fres = max(0.04 + 0.96 * m2 * m2 * m, least);
 	float3 front = radiance * alpha * (1.0 - fres) + sum / weights * fres;
 	float outA = alpha + (1.0 - alpha) * fres;
 	radiance = front / max(outA, 1e-3);
 	alpha = outA;
-	return true;
+	return weights;
+}
+// How much of the traced mirror a fragment shows for the weight soGlassTraced agreed on: all of it from a quarter up (the
+// agreeing texels' mean is the mirror a fraction of a texel away, on the same face), fading to the Glossy glass path
+// below. A fragment used to switch to that path below one half, so along every edge of a traced region (a face's or the
+// glass's edge, the corner of two walls, a hit the mirror could not light) a strip half a trace texel wide showed the
+// author's screen-space and sky reflection, brighter and without the tint of glass the mirrored ray crosses: a halo.
+static float soGlassShare(float weights) {
+	return saturate(weights * 4.0);
+}
+// The fragment's colour and alpha (the Glossy glass path's, or the lit glass's) and the traced mirror's, mixed by share
+// as the translucent blend would mix them (premultiplied).
+static void soGlassMix(thread float3 &radiance, thread float &alpha, float3 traced, float tracedAlpha, float share) {
+	float outA = mix(alpha, tracedAlpha, share);
+	radiance = mix(radiance * alpha, traced * tracedAlpha, share) / max(outA, 1e-3);
+	alpha = outA;
 }
 #endif
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
@@ -1502,12 +1518,15 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(MCOPT_GI) && defined(SHADE_WATER) && defined(MCOPT_HDR)
 	// The traced glass mirror over stained glass (the reflections preview), whether or not Glossy glass is on. Where it
 	// covers the fragment it takes the place of the Glossy glass path, which shadeOwnOther skips in this variant; elsewhere
-	// (ice, slime, honey, or glass the trace missed) that path runs here as it would have there.
-	if (glassReflectEnabled && !waterFull && !water && !thin &&
-	    !soGlassTraced(radiance, alpha, p, n, in.fragCoord.xy, sf, sceneCopy, glassReflect, glassInfo,
-	                   min(float(uint(sl.giControl.y) >> 5u) * 0.01, 1.0))) {
+	// (ice, slime, honey, or glass the trace missed) that path runs here as it would have there, and along a traced region's
+	// edge the two are mixed by soGlassShare.
+	if (glassReflectEnabled && !waterFull && !water && !thin) {
+		float3 traced = radiance;
+		float tracedAlpha = alpha;
+		float share = soGlassShare(soGlassTraced(traced, tracedAlpha, p, n, in.fragCoord.xy, sf, sceneCopy, glassReflect, glassInfo,
+		                                         min(float(uint(sl.giControl.y) >> 5u) * 0.01, 1.0)));
 #ifdef SHADE_GLOSSY
-		if (!shadeDev(sf, SHADE_DEV_NO_WATER)) {
+		if (share < 1.0 && !shadeDev(sf, SHADE_DEV_NO_WATER)) {
 #ifdef SHADE_SSR_PREV
 			float prevEx = sl.ssr.x > 0.5 ? sg.exposure.z : 0.0;
 #else
@@ -1519,6 +1538,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			alpha = gl.a;
 		}
 #endif
+		if (share > 0.0) soGlassMix(radiance, alpha, traced, tracedAlpha, share);
 	}
 #endif
 #ifdef SO_GI_RECEIVER

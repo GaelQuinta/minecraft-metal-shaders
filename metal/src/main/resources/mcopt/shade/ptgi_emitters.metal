@@ -672,6 +672,11 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                                  intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,
                                  thread GiShadowEdit *edit = nullptr) {
+	// A negative core marks the player's own held light (giOwnLightCore): the player's own model, the actor draws
+	// info.z .. info.z + info.w - 1 that playerInLight records, is the body carrying the light and never shadows it, at any
+	// distance; terrain and every other entity still do.
+	bool own = core < 0;
+	core = abs(core);
 	GiIntersector shadow;
 	shadow.assume_geometry_type(geometry_type::triangle);
 	// On a publication frame the nearest blocker says how much of the segment the edit could change.
@@ -684,16 +689,27 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 		edit->crosses = giCrossesEdit(origin,direction,hit.type != intersection_type::none ? hit.distance + .01 : distance,*edit->bounds);
 	if (hit.type != intersection_type::none) {
 		if (!GI_HAS_ACTORS || !actors.info.y || hit.instance_id != actors.info.x) return 0;
-		if (hit.distance < distance - core) {
+		bool holder = own && hit.geometry_id - actors.info.z < actors.info.w;
+		if (!holder && hit.distance < distance - core) {
 			if (actorShadow) *actorShadow |= marker;
 			return 0;
 		}
 		// The frame's delta-light centre may lie inside its own torch, held object
-		// or luminous body. Treat geometry inside the source core as part of this
-		// finite emitter. Terrain still shadows right up to the source's centre.
+		// or luminous body. Treat geometry inside the source core, and the holder's
+		// own model, as part of this finite emitter. Terrain still shadows right up
+		// to the source's centre.
 		if (shadow.intersect(ray(origin, direction, max(.001, hit.distance - .001), end), scene, 1u, alpha).type != intersection_type::none) return 0;
 	}
 	return giTransmission(origin, direction, distance, cells, side, absorbers);
+}
+// A moving light's source core for giLightVisibility: geometry within 0.75 block of it is part of the source. The player's
+// own light (shape.y 1: DynLights puts what the player holds at the eye, as the raster lights it) passes the core negated,
+// so the player's model never shadows it: in first person the traced model hangs its arms at its sides (the game draws the
+// first-person arm and item elsewhere), and in third person the light sits in the head, so the arms below it, the held
+// item and the body would cast shadows a carried torch never casts (forward across the floor, or out to either side).
+static float giMovingCore(float4 shape) {
+	float core = min(.75, shape.x);
+	return shape.y > .5 ? -max(core, 1e-3) : core;
 }
 // Each point proposal carries its actual RGB and shadow segment. When two nearby
 // lamps compete within one receiver voxel, their sum shares one visibility ray.
@@ -1051,14 +1067,14 @@ static float3 giDirectLights(float3 origin, float3 normal, GiAcceleration scene,
 			bool cameraLight = lamp.shape.y > .5;
 			separate = separate && directHand;
 			if (exact || separate || (cameraLight && (directHand || (sample.active && movingCount == 1)))) {
-				float3 radiance = value * giLightVisibility(origin, direction, distance, min(.75, lamp.shape.x), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow,edit);
+				float3 radiance = value * giLightVisibility(origin, direction, distance, giMovingCore(lamp.shape), scene, *sampler.actors, cells, uint(p.grid.w), absorbers, alpha, 1u << (index % 15u), actorShadow,edit);
 				result += radiance;
 				if (directHand && (cameraLight || separate)) *directHand += radiance;
 			} else {
 				total += weight;
 				if (selected<=0 || giRandom(rng)*total < weight) {
 					selected = weight;
-					chosen = {value,direction,distance,min(.75,lamp.shape.x),1u << (index % 15u)};
+					chosen = {value,direction,distance,giMovingCore(lamp.shape),1u << (index % 15u)};
 					picked = 0;
 				}
 			}
