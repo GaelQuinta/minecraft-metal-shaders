@@ -546,6 +546,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "reference.h"
 #include "shafts.h"
 #include "translucent.h"
+#include "panelight.h"
 #include "entitylights.h"
 #include "farrange.h"
 #include "roughreflect.h"
@@ -931,6 +932,11 @@ int main(int argc, char **argv) {
 		if (getenv("GI_TRANSLUCENT_ONLY")) {
 			if (getenv("GI_TRANSLUCENT_COST")) translucentCost(s, g, &enc, scene, depth, p, cells, &gp);
 			else translucentTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
+		if (getenv("GI_PANE_LIGHT_ONLY")) {
+			if (getenv("GI_PANE_LIGHT_COST")) paneLightCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else paneLightTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
 			return 0;
 		}
 		if (getenv("GI_LOOK_CLOUD_SUN_ONLY")) {

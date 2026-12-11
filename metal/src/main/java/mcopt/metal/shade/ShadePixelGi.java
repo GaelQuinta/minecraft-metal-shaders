@@ -44,6 +44,8 @@ public final class ShadePixelGi {
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
 			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
+			PANE_LIGHT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_pane_light").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			YOUNG_CLAMP = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_clamp").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			YOUNG_PRIOR = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_prior").orElseThrow(),
@@ -361,6 +363,9 @@ public final class ShadePixelGi {
 	// Light through leaves: a leaf passes part of the light at its far side on, tinted by its colour (GI_TEST_LEAF_LIGHT,
 	// read only natively; function constant 67). Off by default; a preview that changes the image.
 	static final String LEAF_LIGHT = "mcopt.shade.ptgi.test.leafLight";
+	// Traced light on glass panes' faces, each side its own, from the translucent light volume (mcgitranslucent.h,
+	// mc_gipixel_pane_light; PTGI_ISOLATION.md, test switches). On by default, read live; false keeps the raster's light.
+	static final String PANE_LIGHT = "mcopt.shade.ptgi.test.paneLight";
 	private static boolean flickerOn, flickerStill;
 	private static boolean glassIdsSent; // (block state ids stay the same for the game: mc_gipixel_glass_ids)
 	private static int glassBlendSent = -1; // the materials generation whose glass blend table went across (mc_gipixel_glass_blend)
@@ -673,6 +678,10 @@ public final class ShadePixelGi {
 			if (Live.b(LEAF_LIGHT, false)) tries |= 1 << 7;
 			// Its share follows the author's Leaf light setting as his back light on leaves does (shadeLit2: .5 x user0.z, ShadeLook).
 			Native.LEAF_TRANSMIT.invokeExact(state, .5f * Live.f("mcopt.shade.user.leafLight", 1f, 0f, 3f));
+			// Glass panes take the light volume's light on each face (on by default): vanilla's flood fill lights both sides alike.
+			// Only while a section within 16 blocks of the camera holds a pane: with none the volume costs nothing.
+			boolean paneLight = Live.b(PANE_LIGHT, true) && ShadeChunkGi.panesNear(frame.cameraX, frame.cameraY, frame.cameraZ, 16);
+			Native.PANE_LIGHT.invokeExact(state, paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
@@ -716,7 +725,8 @@ public final class ShadePixelGi {
 			// Glass mirrors too (GiTestKey.GLASS_REFLECTIONS, on by default under the switch above; off for comparison). The
 			// glass kind of every block state id (the cells do not mark all glass) goes across once.
 			boolean glass = reflections && Live.b(GiTestKey.GLASS_REFLECTIONS, true);
-			if (glass && !glassIdsSent) {
+			// (the light volume for glass, mcopt.shade.ptgi.test.paneLight, reads it too: which cells are glass blocks and panes)
+			if ((glass || Live.b(PANE_LIGHT, true)) && !glassIdsSent) {
 				byte[] kinds = ShadeGiMaterials.glassIds();
 				var table = MemoryUtil.memAlloc(Math.max(kinds.length, 1)).put(0, kinds); // (tens of KB: not the stack)
 				try {

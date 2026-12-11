@@ -455,7 +455,7 @@ static void translucentTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	uint64_t onHash = trHash(frame, (size_t)w * h * 16);
 	free(frame);
 	check(s->translucentLight != nil && currentTranslucentVolume == s->translucentLight &&
-	      (int)s->translucentLight.width == n && (int)s->translucentLight.depth == 6 * n + 1, "the resolve offers this frame's volume, six slabs and its corner");
+	      (int)s->translucentLight.width == n && (int)s->translucentLight.depth == 7 * n + 1, "the resolve offers this frame's volume, six slabs, its corner and the glass blocks' marks");
 	check(mc_gipixel_translucent_ready(s) == 1, "Java hears that the frame has the volume");
 	printf("TRANSLUCENT switch: composed frame off %016llx, on %016llx\n", offHash, onHash);
 	check(offHash == onHash, "the GI frame does not depend on the translucent switch");

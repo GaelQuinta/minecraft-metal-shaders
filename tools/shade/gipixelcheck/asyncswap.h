@@ -155,9 +155,167 @@ static void asRun(AsyncRun *r, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLT
 	if (async) check(stalls[0] == 0, "async check: nothing compiled or waited for on the render thread");
 	giRaySync = 1;
 }
+// GI_ASYNC_SWAP_ONLY=held: a held light appearing in the game, at night, in front of the scene's wall as a stone (no
+// surface class) and as an iron floor (built-in class 16), with the switches of the balanced and the quality level (quality:
+// built-in materials, rough reflections, bounce sample reuse, paired bounce lights). A fresh tracer as the game makes one
+// (its own #line, so that Metal's cache hides no build) draws until every pipeline it started in the background is built;
+// then a light tagged as the hand's (a mobile entity light) enters the moving-light ring, the first moving light in the
+// scene. The brightness of the wall's middle is followed in wall-clock time: its rise over the level before, as a share of
+// the rise once settled (the mean of the last 16 of at least 2 s of frames). At both levels and on both floors, the share
+// 0.3 s after the light appeared must be at least .9: the pipelines with the moving light must already be built, so that
+// GI does not draw the frame without it while they compile (mcgihold.h, giHoldNeighbors).
+static double asHeldLuma(Enc *e, id<MTLTexture> scene) {
+	float *v = pixels(e, scene);
+	int w = (int)scene.width, h = (int)scene.height;
+	double sum = 0;
+	int n = 0;
+	for (int y = 3 * h / 8; y < 5 * h / 8; y++)
+		for (int x = 3 * w / 8; x < 5 * w / 8; x++, n++) sum += .2126 * v[4 * (y * w + x)] + .7152 * v[4 * (y * w + x) + 1] + .0722 * v[4 * (y * w + x) + 2];
+	free(v);
+	return sum / n;
+}
+static void asHeldLight(Ctx *ctx, NSString *source, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                        const _Float16 *a, const _Float16 *base, float z) {
+	const int w = (int)scene.width, h = (int)scene.height, side = 32;
+	GiCell *cells = calloc(side * side * side, sizeof(*cells));
+	testMoving = [ctx->device newBufferWithLength:sizeof(MovingTestFrame) options:MTLResourceStorageModeShared];
+	MovingTestFrame *ring = testMoving.contents;
+	bool failed = false;
+	// Metal keeps a specialized pipeline whatever the source's #line, and the two floors need the same pipelines: the first
+	// two runs (iron at quality, stone at balanced) are the cold ones, the last two find their pipelines built.
+	const int order[4][2] = {{1, 1}, {0, 0}, {1, 0}, {0, 1}};
+	for (int run = 0; run < 4; run++) {
+		const int floorKind = order[run][0], level = order[run][1];
+		{
+			// check.m's scene; the iron floor carries class 16 in every solid cell (ShadeGiSurfaces.encode)
+			for (int cz = 0; cz < side; cz++)
+				for (int cy = 0; cy < side; cy++)
+					for (int cx = 0; cx < side; cx++) {
+						GiCell *c = &cells[giIndex(cx, cy, cz, side)];
+						memset(c, 0, sizeof(*c));
+						c->sky[0] = 1;
+						if (cy <= 6 || cx == 5 || cx == 15 || cz == 6) {
+							c->albedo[0] = c->albedo[1] = c->albedo[2] = floorKind ? .45f : .5f;
+							c->albedo[3] = 1;
+							if (floorKind) c->sky[1] = 100 + 16 / 128.f;
+						}
+					}
+			GiParams gp = {.dir = {0, 1, 0, 0}, .sun = {0, 0, 0, 0}, .sky = {.01f, .012f, .02f, 0}, .info = {32, 0, 0, 0}};
+			publish(g, cells, &gp);
+			GiPixelParams q = p;
+			q.sun = (simd_float4){0, 0, 0, 0};
+			q.sky = (simd_float4){.01f, .012f, .02f, 0};
+			q.settings = (simd_float4){1, 0, 2, 1}; // compute filter, lights sampled
+			q.control = (simd_uint4){1 | GI_TEST_ENTITY_LIGHTS | GI_TEST_HIGHLIGHTS |
+			                             (level ? GI_TEST_BOUNCE_RESERVOIRS | GI_TRY_SECOND_PAIR : 0), 2, 0, 1};
+			NSString *cold = [NSString stringWithFormat:@"#line 1 \"heldcheck%u.metal\"\n%@", arc4random(), source];
+			giRememberedRayCount = giRememberedComposeCount = 0; // (the last tracer's records, the light's among them, are not prewarmed)
+			GiPixel *s = asTracer(ctx, cold, e, w, h, a, base, z);
+			mc_gipixel_materials(s, level);
+			mc_gipixel_rough_reflections(s, level);
+			giRaySync = 0;
+			memset(ring, 0, sizeof(*ring));
+			ring->grid = (simd_float4){-64, -48, -64, .125};
+			ring->params.y = 1;
+			// the hand's light, 2.5 blocks in front of the wall's middle: a level-14 torch, tagged mobile (shape.w -1)
+			ring->lights[0] = (MovingTestSource){.position = {10 + q.grid.x, 8.5f + q.grid.y, 9.5f + q.grid.z, 14},
+			                                     .color = {1, .8f, .6f, 1}, .shape = {.75f, 0, 0, -1}, .volume = {0, 0, 0, -1}};
+			movingMask(ring, 1, 0);
+			double started = NSProcessInfo.processInfo.systemUptime, baseline = 0;
+			int frame = 0, drawn = 0, waited = 0;
+			// draw until the tracer's background builds are done (at least 48 drawn frames)
+			for (;;) {
+				check(NSProcessInfo.processInfo.systemUptime - started < 240, "held light: the tracer's builds finish within four minutes");
+				q.control.z = (uint32_t)frame++;
+				q.moving = (simd_float4){1, 1, 1, 0};
+				fill(e, scene, base, 8);
+				int method = mc_gipixel_resolve(s, g, e, scene, depth, &q);
+				check(method != 0, "held light: no failed resolve");
+				q.control.w = method == GI_RESOLVE_WAITING;
+				if (method == GI_RESOLVE_WAITING) {
+					usleep(4000);
+					continue;
+				}
+				double luma = asHeldLuma(e, scene);
+				drawn++;
+				baseline = drawn <= 40 ? luma : baseline + (luma - baseline) / 8;
+				bool built = true;
+				for (GiRayVariant *v = s->variants; v && built; v = v->next) built = atomic_load_explicit(&v->ready, memory_order_acquire);
+				if (built && drawn >= 48) break;
+				usleep(4000);
+			}
+			// the light appears
+			enum { HELD_MAX = 4096 };
+			double *t = calloc(HELD_MAX, sizeof(double)), *y = calloc(HELD_MAX, sizeof(double));
+			int count = 0;
+			double appeared = NSProcessInfo.processInfo.systemUptime, entered = -1;
+			// until the light has been drawn for 1.5 s (and at least 2 s and 160 frames in all)
+			while (count < HELD_MAX && (count < 160 || NSProcessInfo.processInfo.systemUptime - appeared < 2.0 || entered < 0 ||
+			                            NSProcessInfo.processInfo.systemUptime - appeared - entered < 1.5)) {
+				check(NSProcessInfo.processInfo.systemUptime - appeared < 120, "held light: drawn within two minutes");
+				q.control.z = (uint32_t)frame++;
+				q.moving = (simd_float4){1, 1, 1, 2};
+				fill(e, scene, base, 8);
+				int method = mc_gipixel_resolve(s, g, e, scene, depth, &q);
+				check(method != 0, "held light: no failed resolve");
+				q.control.w = 0;
+				if (method == GI_RESOLVE_WAITING) {
+					waited++;
+					usleep(4000);
+					continue;
+				}
+				t[count] = NSProcessInfo.processInfo.systemUptime - appeared;
+				if (entered < 0 && (s->tracedFlags & GI_RAY_ENTITY_LIGHTS)) entered = t[count];
+				y[count++] = asHeldLuma(e, scene);
+				usleep(4000);
+			}
+			double settled = 0;
+			for (int i = count - 16; i < count; i++) settled += y[i] / 16;
+			double rise = settled - baseline, at[] = {0, .05, .1, .2, .3, .5, 1, 2}, share[8];
+			int frames90 = -1;
+			double t63 = -1, t90 = -1;
+			for (int i = 0; i < count; i++) {
+				double f = (y[i] - baseline) / rise;
+				if (t63 < 0 && f >= .632) t63 = t[i];
+				if (t90 < 0 && f >= .9) { t90 = t[i]; frames90 = i; }
+			}
+			for (int k = 0; k < 8; k++) {
+				int j = 0;
+				for (int i = 0; i < count; i++) if (t[i] <= at[k] + 1e-9) j = i;
+				share[k] = (y[j] - baseline) / rise;
+			}
+			const char *floorName = floorKind ? "iron" : "stone", *levelName = level ? "quality" : "balanced";
+			printf("HELD_LIGHT %s floor, %s: before %.5f settled %.5f (x%.2f); share of the rise at 0 / .05 / .1 / .2 / .3 / .5 / 1 / 2 s:"
+			       " %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f; 63%% at %.3f s, 90%% at %.3f s (drawn frame %d); %d frames not drawn;"
+			       " first drawn with it at %.3f s; %d drawn over %.2f s\n", floorName, levelName, baseline, settled, settled / fmax(baseline, 1e-9), share[0], share[1], share[2],
+			       share[3], share[4], share[5], share[6], share[7], t63, t90, frames90, waited, entered, count, t[count - 1]);
+			if (rise <= .2 * baseline) {
+				printf("HELD_LIGHT FAIL %s %s: the held light does not brighten the wall\n", floorName, levelName);
+				failed = true;
+			}
+			if (share[4] < .9) {
+				printf("HELD_LIGHT FAIL %s %s: %.3f of the rise 0.3 s after the light appeared\n", floorName, levelName, share[4]);
+				failed = true;
+			}
+			free(t);
+			free(y);
+			giRaySync = 1;
+			mc_gipixel_free(s);
+		}
+	}
+	check(!failed, "held light: a held light is at .9 of its settled rise or more 0.3 s after it appears, at both levels on both floors");
+	printf("HELD_LIGHT ok\n");
+	[testMoving release];
+	testMoving = nil;
+	free(cells);
+}
 static void asyncSwapTest(Ctx *ctx, NSString *source, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                           const _Float16 *a, const _Float16 *base, float z) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (!strcmp(getenv("GI_ASYNC_SWAP_ONLY"), "held")) {
+		asHeldLight(ctx, source, g, e, scene, depth, p, a, base, z);
+		return;
+	}
 	const double bound = getenv("GI_ASYNC_BOUND_MS") ? atof(getenv("GI_ASYNC_BOUND_MS")) : 50;
 	const int w = (int)scene.width, h = (int)scene.height;
 	p.control = (simd_uint4){1, 2, 0, 1};

@@ -49,6 +49,9 @@ final class ShadeChunkGi {
 	// Boxes of the fallback bodies (ShadeChunkGi.body) in one section: past this, further bodies in it stay out of the scene.
 	private static final int MAX_BODY_BOXES_PER_SECTION = 4096;
 	private static int bodyBoxes;
+	// Glass panes in the section being read, and the sections that held any when last read (panesNear).
+	private static int panes;
+	private static final Map<Long, Integer> paneSections = new java.util.concurrent.ConcurrentHashMap<>();
 	private static final ShadeGiSections sections = new ShadeGiSections();
 	private static final ShadeEndColumns endColumns = new ShadeEndColumns();
 	private static ShadeEndColumns.Column scanningColumn;
@@ -102,6 +105,7 @@ final class ShadeChunkGi {
 
 	static synchronized void close() {
 		valid = changed = catchUp = cameraKnown = false;
+		paneSections.clear();
 		sections.clear();
 		endColumns.clear();
 		scanningColumn = null;
@@ -256,7 +260,7 @@ final class ShadeChunkGi {
 		if (scanning == null) return false;
 		scanRevision = scanning.version;
 		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
-		cursor = boxCount = plantFaces = bodyBoxes = 0;
+		cursor = boxCount = plantFaces = bodyBoxes = panes = 0;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
 		LevelChunkSection section = scanning.chunk == null || index < 0 || index >= level.getSectionsCount() ? null : scanning.chunk.getSection(index);
@@ -313,11 +317,14 @@ final class ShadeChunkGi {
 			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
 			// A fallback body is marked sky.w -1 (giFallbackBody, ptgi.metal) where nothing else uses sky.w (an emission mask's
-			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light and a surface inside
-			// its boxes traces from outside them.
+			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light as far as the light
+			// traced at them supports it (giFallbackSupport) and a surface inside its boxes traces from outside them.
 			if (bodied && cells.getFloat(off + 28) == 0 && cells.getFloat(off + 140) <= 0) cells.putFloat(off + 28, -1);
 			else if (ShadeGiMaterials.water(block)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
-			else if (solid == 0 && !block.isAir()) ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
+			else if (solid == 0 && !block.isAir()) {
+				ShadeGiMaterials.writeGlass(cells, off, block, level, pos);
+				if (ShadeGiMaterials.glassKind(block) != 0) panes++;
+			}
 			if (solid == 2) for (int i=0; i<shape.length; i+=6) {
 				int b = boxCount++ * BOX_STRIDE;
 				boxes.putFloat(b, lx+inside(shape[i]+sx)).putFloat(b+4, ly+inside(shape[i+1]+sy)).putFloat(b+8, lz+inside(shape[i+2]+sz)).putFloat(b+12, cursor);
@@ -338,6 +345,9 @@ final class ShadeChunkGi {
 		int put = (int) Native.PUT.invokeExact(state, key.x(), key.y(), key.z(), MemoryUtil.memAddress(cells), MemoryUtil.memAddress(boxes), boxCount, ShadeGiArchitecture.address(), ShadeGiArchitecture.count());
 		if (put == 0) throw new IllegalStateException("Could not build GI section " + key);
 		changed |= put == 1;
+		long paneKey = BlockPos.asLong(key.x(), key.y(), key.z());
+		if (panes > 0) paneSections.put(paneKey, panes);
+		else paneSections.remove(paneKey);
 		sections.completed(scanning);
 		scanning = null;
 		palette = null;
@@ -455,6 +465,22 @@ final class ShadeChunkGi {
 		scanMs = frameTotalMs = framePeakMs = 0; frameCount = 0;
 	}
 
+	/**
+	 * Whether a section within `reach` blocks of the camera (on every axis) held a glass pane when it was last read: the
+	 * light volume for panes (mcopt.shade.ptgi.test.paneLight, ShadePixelGi) runs only then. A pane reads it out to 8 blocks
+	 * (giTranslucentFaceLight); a wider reach lets the volume warm up before one comes that close.
+	 */
+	static boolean panesNear(double cameraX, double cameraY, double cameraZ, int reach) {
+		if (paneSections.isEmpty()) return false;
+		int x0 = (int) Math.floor(cameraX - reach) >> 4, x1 = (int) Math.floor(cameraX + reach) >> 4;
+		int y0 = (int) Math.floor(cameraY - reach) >> 4, y1 = (int) Math.floor(cameraY + reach) >> 4;
+		int z0 = (int) Math.floor(cameraZ - reach) >> 4, z1 = (int) Math.floor(cameraZ + reach) >> 4;
+		for (int sx = x0; sx <= x1; sx++)
+			for (int sy = y0; sy <= y1; sy++)
+				for (int sz = z0; sz <= z1; sz++)
+					if (paneSections.containsKey(BlockPos.asLong(sx, sy, sz))) return true;
+		return false;
+	}
 	static boolean ready() { return valid; }
 	/**
 	 * The scene is still being built (GiBudget holds still meanwhile): none published yet, not every section of the full width

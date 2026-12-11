@@ -441,6 +441,14 @@ final class ShadeGiMaterials {
 		return state.hasProperty(property) && state.getValue(property);
 	}
 
+	/** 1 a glass block, 2 a glass pane (vanilla's or another mod's, as glassIds names them), 0 anything else. */
+	static int glassKind(BlockState state) {
+		Block block = state.getBlock();
+		if (block == Blocks.GLASS_PANE || block instanceof StainedGlassPaneBlock) return 2;
+		if (block == Blocks.GLASS || block instanceof StainedGlassBlock || block instanceof TintedGlassBlock) return 1;
+		return moddedGlass(state) & 3;
+	}
+
 	/**
 	 * Another mod's glass: 1 a full block, 2 a pane (a cross-connecting block), plus 4 when its model draws translucent quads;
 	 * 0 for anything else and for every vanilla block (the glass table above decides those, unchanged). Glass is a block

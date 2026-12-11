@@ -170,6 +170,17 @@ static float3 giLampCave(float3 local, float3 normal, GiGrid cells, constant GiP
 	float cave = saturate(strength) * (1 - smoothstep(0., 5. / 15., sky));
 	return mix(float3(1), float3(p.moverBounds[88].w, p.moverBounds[89].w, p.moverBounds[90].w), cave);
 }
+// A fallback body's faces (giFallbackBody: a shelf, chest, anvil or hopper traced as its outline boxes) are its model's,
+// which those boxes only approximate, so they keep the raster's light, but only as far as the light traced at the face
+// supports it: all of it where the trace brings at least a tenth of it (a face in light, however the two are calibrated:
+// the traced sun on the furniture fixture's hopper is a sixth of its raster light), the traced light alone where it brings
+// a twentieth or less, as a wall beside it gets (a shelf's back in a dark room, which vanilla's flood fill lights through
+// the shelf from the lamps on its other side), and a blend of the two between. By luminance; colour follows the blend.
+static float3 giFallbackSupport(float3 light, float3 raster) {
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float support = dot(max(light, 0.0), luminance) / max(dot(max(raster, 0.0), luminance), 1e-8);
+	return mix(light, raster, smoothstep(.05, .1, support));
+}
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
@@ -194,6 +205,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	GiGuide guide = giUnpackGuide(mat.a);
 	float z = depth.read(xy);
 	float3 irradiance = 0, emission = 0, lampCave = 1;
+	bool fallbackFace = false;
 	float total = 0;
 	float3 reflectanceWeight = 0;
 	// MetalFX filters reflected color. A dark tap can contain neighboring
@@ -237,10 +249,13 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		float3 local = position - p.grid.xyz;
 		if (!guide.entity && !guide.plant && !guide.far) lampCave = giLampCave(local, guide.normal, cells, p);
 		bool reconstruct = true;
-		if (any(p.screen.xy != p.screen.zw) && !guide.entity && !guide.plant && !guide.far) {
+		if (!guide.entity && !guide.plant && !guide.far) {
 			int3 solid = int3(floor(local - guide.normal * .03)), air = int3(floor(local + guide.normal * .03));
 			int side = int(p.grid.w);
-			reconstruct = all(min(solid, air) >= 0) && all(max(solid, air) < side) && giTerrainReceiver(cells, side, guide.foliage, solid, air);
+			bool inside = all(min(solid, air) >= 0) && all(max(solid, air) < side);
+			bool receiver = inside && giTerrainReceiver(cells, side, guide.foliage, solid, air);
+			if (any(p.screen.xy != p.screen.zw)) reconstruct = receiver;
+			fallbackFace = receiver && giFallbackBody(cells[giIndex(uint3(solid), uint(side))]);
 		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
@@ -356,6 +371,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	float3 replacedLight = float3(replaced.read(xy).rgb);
 	light *= lampCave;
 	light *= giLampTotal(light, replacedLight, float3(mat.rgb), gpu[44], p);
+	if (fallbackFace) light = giFallbackSupport(light, replacedLight);
 	float3 transported = (emission + light) * weight;
 	// A distant lamp face can fit between all diffuse rays. The raster still
 	// identifies its emission. Preserve any brighter raster lighting there.

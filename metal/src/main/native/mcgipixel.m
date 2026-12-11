@@ -75,6 +75,7 @@ typedef struct GiRayVariant {
 	uint32_t flags;
 	atomic_bool ready; // set once compiled: at once on the render thread, or by the worker that built it (giRayAsync)
 	bool neighbors; // the game: its scene neighbours were started (giHoldNeighbors, mcgihold.h)
+	uint32_t movingNeighbors; // the game: the moving-light scene bits its neighbour was started with (giHoldNeighbors)
 } GiRayVariant;
 // Render-thread stalls on ray pipelines (mc_gipixel_stalls): compiles done in the frame that needed them, and waits for a
 // worker's compile of the same record, with their total and longest time. Render thread only.
@@ -289,6 +290,8 @@ typedef struct {
 	simd_int4 translucentWorld; // the volume's world corner (w its side); it follows the camera, the grid's corner apart
 	uint32_t translucentFrame;
 	bool translucents, leafLight, translucentLeaves, translucentSurfaces; // (translucentSurfaces: mcgiyoung.h's prior alone)
+	bool paneLight; // mcopt.shade.ptgi.test.paneLight (mc_gipixel_pane_light): the volume for glass faces alone
+	bool translucentNear; // the volume last kept only the texels near glass and the camera (mcgitranslucent.h, bit 3)
 	float leafTransmit, translucentLeafShare; // (the share as set, and as the volume's estimates last used it)
 	uint64_t translucentSerial; // the scene publication the volume last saw (its changed lamps restart texels once)
 	// mcopt.shade.ptgi.test.farRange (mc_gipixel_far_range): the band where the near scene hands over to the distant terrain
@@ -782,6 +785,8 @@ typedef struct GiHold {
 	int sceneWaitCount;
 	bool sceneHolding, sceneProbing, sceneHeldAny;
 	uint64_t sceneStart;
+	// The scene bits a first moving light would add to this frame's (giHoldScene), for giHoldNeighbors.
+	uint32_t movingBits;
 	uint64_t holdStart, waitStart;
 } GiHold;
 static void giHoldRemember(GiPixel *s);
@@ -3680,7 +3685,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		currentWaterRefraction = wet ? refraction : nil;
 		currentWaterCaustics = wet && s->caustics;
 		currentShaftVolume = shafts;
-		currentTranslucentVolume = s->translucents ? translucent : nil; // (the young prior's alone is the filter's)
+		currentTranslucentVolume = s->translucents || s->paneLight ? translucent : nil; // (the young prior's alone is the filter's)
 		currentShaftCorner = s->shaftCorner;
 		currentGlassReflection = glass ? s->glassReflection : nil;
 		currentGlassInfo = glass ? s->glassInfo : nil;

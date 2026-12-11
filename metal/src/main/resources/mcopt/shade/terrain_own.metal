@@ -1231,11 +1231,12 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(MCOPT_GI) && defined(SHADE_OWN_TRANSLUCENT)
 	// mcopt.shade.ptgi.test.translucents: the traced light a translucent surface receives here, from the light volume half a
 	// block in front of it (the centre of the open cell it faces), for the face's own direction. The volume holds its own
-	// corner in the near scene (sl.giScene: the scene's corner relative to the camera).
+	// corner in the near scene (sl.giScene: the scene's corner relative to the camera). With mcopt.shade.ptgi.test.paneLight
+	// alone, a glass pane's faces only (giTranslucentFaceLight).
 	float4 traced = 0.0;
 	if (translucentGiEnabled && !dims && !SHADE_CAMERA_UNDERWATER(sf) && debug == 0 && !thin && sl.giControl.z > 0.5 &&
 	    shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
-		traced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(n) * 0.5, float3(n));
+		traced = giTranslucentFaceLight(translucentGi, sl.giScene.xyz, p, float3(n));
 	}
 #endif
 #ifdef SO_GI_RECEIVER
@@ -1330,7 +1331,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		// the raster's sky, fill and block light, as a white receiver facing up would.
 		float3 waterReplaced = 0.0;
 		float4 waterTraced = 0.0;
-		if (translucentGiEnabled && !underBelow && traced.w > 0.0) {
+		if (translucentGiEnabled && !underBelow && traced.w > 0.0 && giTranslucentAll(translucentGi)) {
 			waterTraced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0));
 		}
 		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false,

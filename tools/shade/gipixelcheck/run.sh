@@ -39,6 +39,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # No game frame waits for a pipeline: a change of switches is held until its pipelines are built, and every drawn frame
     # equals the synchronous one.
     step --same-switches GI_ASYNC_SWAP_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
+    # A first moving light (a torch taken in hand) is drawn on the frame it appears: its pipelines were built beforehand.
+    step --same-switches GI_ASYNC_SWAP_ONLY=held GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
     # The timing readout's stage stamps leave the image unchanged and fit inside the frame's GPU time.
     for filter in compute denoise; do
         step --alone GI_STAGE_TIMES=1 GI_TIMING_ONLY=1 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 "$filter" 2
@@ -119,7 +121,7 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # A window filled with joined fences passes the sky and sun its gaps allow, lone posts more, a solid wall none.
     step GI_FENCE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Furniture traced as its outline boxes: a face on its box (a hopper's) and a model inside it (a bell's) are lit as with no
-    # body, and the wall behind a body is still shaded.
+    # body, the wall behind a body is still shaded, and a shelf's back is as dark as the room it faces where no light reaches it.
     step GI_FURNITURE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Time of day and weather, with the inputs the mod's own ShadeSky gives (Weather.java, beside a copy of it): the moon
     # through a roof opening against the analytic answer at a full and a new moon; a new-moon dusk, a dawn and storms by
@@ -232,6 +234,11 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # passes on min(.5 x Leaf light x a, 1 - a) of the sun under it and visible leaves the same share of the sky at their far
     # face (nothing without the leaf switch), and the volume follows a torch placed or removed on the publishing frame.
     step GI_TRANSLUCENT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # Traced light on glass panes (mcopt.shade.ptgi.test.paneLight): a pane between a torch-lit half and a dark half takes the
+    # CPU's light on the torch's side and none on the dark side, as the walls beside it; a stained pane the same, with the
+    # light through it tinted by its bar; under the sky its outside takes the sky and its inside, facing a black room, none;
+    # only a pane's faces read a volume made for panes, and the GI frame does not depend on the switch.
+    step GI_PANE_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # Refraction, caustics, translucents and light through leaves on together over the pool with a glass column, leaves and a
     # torch: every frame exports all three, nothing non-finite, no specks in the refracted view, a held view repeats.
     step GI_PAIR_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2

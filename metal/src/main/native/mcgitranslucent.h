@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // mcopt.shade.ptgi.test.translucents (GI_TEST_TRANSLUCENTS): traced light for stained glass, ice, slime, honey, the water's
-// surface and particles, which are drawn after composition and so have no receiver. Included by mcgipixel.m after the ray
+// surface and particles, which are drawn after composition and so have no receiver; mcopt.shade.ptgi.test.paneLight
+// (mc_gipixel_pane_light) runs it for glass panes' faces alone. Included by mcgipixel.m after the ray
 // pipelines; GI-only.
 //
 // gi_translucent_volume (ptgi_translucent.metal) keeps a light volume of GI_TRANSLUCENT_BLOCKS around the camera inside
@@ -16,7 +17,9 @@ typedef struct {
 	simd_uint4 size;  // x texels per axis, y the frame's number, z the running mean's cap, w changed lamps (5: more)
 	simd_float4 edits[4]; // the changed lamps (grid-local cell, w the change's luminance); with more, 0 and 1 their box
 	simd_int4 shift;      // xyz the volume's move since the last frame (texels), w bit 0: carry the texels over by it, bit 1:
-	                      // each face estimated where a surface facing that way lies (the young prior alone, mcgiyoung.h)
+	                      // each face estimated where a surface facing that way lies (the young prior alone, mcgiyoung.h),
+	                      // bit 2: glass alone reads it (paneLight without the preview: the corner texel's w is 2), bit 3:
+	                      // and no young prior, so only texels within a cell of glass are estimated
 } GiTranslucentVolume;
 _Static_assert(sizeof(GiTranslucentVolume) == 112, "GI translucent volume ABI");
 
@@ -33,7 +36,8 @@ static id<MTLTexture> giTranslucentTexture(GiPixel *s, MTLPixelFormat format, in
 	d.textureType = MTLTextureType3D;
 	d.pixelFormat = format;
 	d.width = d.height = (NSUInteger)n;
-	d.depth = 6 * (NSUInteger)n + 1; // (the last slice's first texel holds the volume's corner in grid-local blocks)
+	// (slice 6n's first texel holds the volume's corner in grid-local blocks; the n slices after it mark the glass blocks)
+	d.depth = 7 * (NSUInteger)n + 1;
 	d.storageMode = MTLStorageModePrivate;
 	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 	id<MTLTexture> t = [s->device newTextureWithDescriptor:d];
@@ -42,12 +46,13 @@ static id<MTLTexture> giTranslucentTexture(GiPixel *s, MTLPixelFormat format, in
 	return t;
 }
 
+static id<MTLBuffer> giGlassKindsBuffer(GiPixel *s);
 // The volume after the diffuse trace, in its own encoder and timing stage. Returns this frame's volume, or nil.
 static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *g,
                                          GiEmitterEdit emitter, const GiLightEdits *lamps) {
 	// (also for mcopt.shade.ptgi.test.youngPrior, mcgiyoung.h, which only the compute filter reads)
 	bool computeFilter = p->settings.z > .5f && p->settings.y != 3 && !(s->denoiser && p->settings.z < 1.5f);
-	if (!s->translucents && !(s->youngPrior > 0 && !s->priorImage && computeFilter)) {
+	if (!s->translucents && !s->paneLight && !(s->youngPrior > 0 && !s->priorImage && computeFilter)) {
 		giTranslucentRelease(s);
 		return nil;
 	}
@@ -84,13 +89,17 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 	// A reset, a new volume, a move beyond its own width or a change of light through leaves: every face anew this frame.
 	// With the young prior on, a lighting reset keeps the volume: its light is the world's, which the camera jump, hitch or
 	// change of options behind a reset leaves as it was.
-	bool leaves = (ray->flags & GI_RAY_LEAF_LIGHT) != 0, surfaces = s->youngPrior > 0 && !s->translucents;
-	bool anew = fresh || !placed || surfaces != s->translucentSurfaces || (p->control.w != 0 && !(s->youngPrior > 0)) || leaves != s->translucentLeaves ||
+	bool leaves = (ray->flags & GI_RAY_LEAF_LIGHT) != 0, surfaces = s->youngPrior > 0 && !s->translucents && !s->paneLight;
+	// Glass alone reads it, without the young prior: only the texels near glass and the camera are kept (bit 3), so the
+	// volume starts anew when that ends.
+	bool nearGlass = s->paneLight && !s->translucents && !(s->youngPrior > 0);
+	bool anew = fresh || !placed || surfaces != s->translucentSurfaces || (s->translucentNear && !nearGlass) || (p->control.w != 0 && !(s->youngPrior > 0)) || leaves != s->translucentLeaves ||
 	            (leaves && s->leafTransmit != s->translucentLeafShare) ||
 	            (moved && (abs(move.x) >= n || abs(move.y) >= n || abs(move.z) >= n));
 	s->translucentWorld = (simd_int4){grid.x + local.x, grid.y + local.y, grid.z + local.z, side};
 	s->translucentLeaves = leaves;
 	s->translucentSurfaces = surfaces;
+	s->translucentNear = nearGlass;
 	s->translucentLeafShare = s->leafTransmit;
 	bool carry = moved && !anew;
 	// The young prior's warm-up: for priorWarmFrames frames after a new volume, an estimate more on all six faces each frame.
@@ -102,7 +111,8 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 	GiTranslucentVolume v = {{local.x, local.y, local.z, anew ? 1 : warm ? 2 : 0}, {(uint32_t)n, s->translucentFrame++, GI_TRANSLUCENT_CAP, 0}};
 	// (the young prior alone: each face's light at the side of its cell where a surface facing that way lies; with the
 	// translucent preview on, the cell's centre, as its draws read it)
-	v.shift = (simd_int4){move.x, move.y, move.z, (carry ? 1 : 0) | (surfaces ? 2 : 0)};
+	v.shift = (simd_int4){move.x, move.y, move.z, (carry ? 1 : 0) | (surfaces ? 2 : 0) | (s->paneLight && !s->translucents ? 4 : 0) |
+	                      (nearGlass ? 8 : 0)};
 	// A moved volume is written into the spare pair from the current one, and the two pairs trade places.
 	id<MTLTexture> fromLight = s->translucentLight, fromCount = s->translucentCount;
 	if (carry) {
@@ -153,18 +163,35 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 	[c setBytes:&v length:sizeof(v) atIndex:16];
+	[c setBuffer:giGlassKindsBuffer(s) offset:0 atIndex:18]; // (the glass kinds by block state: which cells are glass blocks)
 	if (leaves) [c setBytes:&s->leafTransmit length:sizeof(float) atIndex:17];
 	[c setTexture:s->translucentLight atIndex:0];
 	[c setTexture:s->translucentCount atIndex:1];
 	[c setTexture:carry ? fromLight : s->translucentSpare[0] atIndex:2];
 	[c setTexture:carry ? fromCount : s->translucentSpare[1] atIndex:3];
 	[c setTexture:s->environment ?: s->material atIndex:22];
-	[c dispatchThreads:MTLSizeMake((NSUInteger)n, (NSUInteger)n, (NSUInteger)n) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+	// Glass alone reads it (bit 3): only the texels within 11 blocks of the camera, where a glass face reads them (the faces
+	// fade out by 8 blocks, giTranslucentFaceLight, and read a cell beyond theirs); the rest are neither estimated nor carried.
+	simd_int4 box = {0, 0, 0, 0};
+	int span = n;
+	if (v.shift.w & 8) {
+		span = MIN(n, 23);
+		for (int k = 0; k < 3; k++) box[k] = MIN(MAX((int)floorf(-p->grid[k]) - local[k] - 11, 0), n - span);
+	}
+	[c setBytes:&box length:sizeof(box) atIndex:19];
+	[c dispatchThreads:MTLSizeMake((NSUInteger)span, (NSUInteger)span, (NSUInteger)span) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
 	[c endEncoding];
 	[c release];
 	return s->translucentLight;
 }
 
+// mcopt.shade.ptgi.test.paneLight, every frame from Java: the volume runs for glass panes too, whose faces read it
+// (giTranslucentFaceLight in ptgi_guides.metal) in place of the raster's sky, fill and block light, which vanilla's flood
+// fill gives both of a pane's sides alike. Without the translucents preview nothing else reads it: the corner texel says
+// so to the translucent terrain, and the particles are not told the frame has it (mc_gipixel_translucent_ready).
+void mc_gipixel_pane_light(GiPixel *s, int on) {
+	if (s) s->paneLight = on != 0;
+}
 // mcopt.shade.ptgi.test.leafLight: the leaves' transmitted share at most, every frame from Java: the author's back light on
 // leaves, .5 times his Leaf light setting (shadeLit2's foliage term; 0 to 1.5). Read by the kernels with function constant 67.
 void mc_gipixel_leaf_transmit(GiPixel *s, float share) {
@@ -174,4 +201,6 @@ void mc_gipixel_leaf_transmit(GiPixel *s, float share) {
 // fragment texture 38) and the particles; nil while there is none.
 id<MTLTexture> mc_gipixel_translucent_volume(void) { return currentTranslucentVolume; }
 // Java, after the resolve: 1 when this frame has the volume (the particles' GI variant then reads it).
-int mc_gipixel_translucent_ready(GiPixel *s) { return s && currentTranslucentVolume && currentTranslucentVolume == s->translucentLight ? 1 : 0; }
+int mc_gipixel_translucent_ready(GiPixel *s) {
+	return s && s->translucents && currentTranslucentVolume && currentTranslucentVolume == s->translucentLight ? 1 : 0;
+}

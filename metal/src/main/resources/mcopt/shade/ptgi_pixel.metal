@@ -98,8 +98,9 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 		return true;
 	}
 	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
-	// A fallback body's boxes are not its model's faces: those keep the raster's light, as before the bodies were traced.
-	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && !giFallbackBody(back);
+	// A fallback body's boxes are not its model's faces: those are traced too, but compose with the raster's light as far
+	// as the traced light supports it (giFallbackSupport, ptgi_compose.metal).
+	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3);
 }
 
 // Immutable registry of baked rectangle bounds in units of 1/32768 block.
