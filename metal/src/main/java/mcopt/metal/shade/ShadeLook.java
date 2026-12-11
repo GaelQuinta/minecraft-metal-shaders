@@ -203,6 +203,7 @@ public final class ShadeLook {
 	private boolean snapped;
 	private float dt;
 	private double gemSparklePhase;
+	private double selfLitClock; // (the glow squid's look) its animation's clock, s: ShadeSelfLit.advance
 	private int features;
 	private int frames;
 
@@ -235,6 +236,7 @@ public final class ShadeLook {
 		this.frames++;
 		ShadeSettings.sync(); // (1.1) the player's settings, live
 		this.dt = Math.max(0f, Math.min(dtSeconds, 0.25f));
+		this.selfLitClock = ShadeSelfLit.advance(this.selfLitClock, this.dt);
 		int look = ShadeSettings.look(); // (1.1) the settings screen's style, live
 		float sunY = Math.max(-1f, Math.min(1f, f.sunDir.y));
 		this.elevation = (float) Math.toDegrees(Math.asin(sunY));
@@ -651,6 +653,7 @@ public final class ShadeLook {
 			b.putFloat(GRADE_OUT_INV + 44, 0f);
 		}
 		b.putFloat(GRADE_OUT_INV + 28, ShadePbr.oreGlowStrength());
+		ShadeSelfLit.pack(b, this.selfLitClock); // (self-lit mobs, the glow squid) RAINBOW + 12, GRADE_OUT + 28 / + 44, GRADE_IN_INV + 44
 		// (1.1) live: mcopt.shade.exposure (auto | fixed) and user.autoExposure (how much of the metered scene the exposure follows)
 		float lambda = meterShare() * this.l2Lambda;
 		put4(b, EXPOSURE_REF, this.exposureRef, lambda, METER_KEY, this.snapExposure ? 1f : 0f);
