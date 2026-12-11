@@ -373,9 +373,14 @@ public final class ShadePixelGi {
 	// read live, no option on the page yet. Its table holds the light at block faces across frames; the mirrors' off-screen
 	// hits and the rough reflections take their light from it where it is settled. A toggle keeps the lighting history.
 	static final String LIGHT_CACHE = "mcopt.shade.ptgi.test.lightCache";
-	// Its stage 2 (under the switch above, off by default, read live): the trace's first-bounce vertices take the cache's light
+	// Its stage 2 (under the switch above, read live; unset, it follows the switch above: lightCacheBounce): the trace's first-bounce vertices take the cache's light
 	// for the rest of their path where it is settled, instead of tracing on (mcgicache.h). A toggle keeps the lighting history.
 	static final String LIGHT_CACHE_BOUNCE = LIGHT_CACHE + ".bounce";
+
+	/** The bounce part: as set, else with the cache (the GI page's one row and the A/B key turn both on and off together). */
+	static boolean lightCacheBounce() {
+		return Live.b(LIGHT_CACHE_BOUNCE, Live.b(LIGHT_CACHE, false));
+	}
 	// The level the cache holds light of (ShadePathGi, its identity): a new level (another world or dimension) empties it.
 	static int cacheWorld;
 	static float youngPrior() {
@@ -639,9 +644,10 @@ public final class ShadePixelGi {
 			float[] torch = frame.torchLight();
 			p.putFloat(396 + 16 * 93, lampTotal).putFloat(396 + 16 * 94, lampTotal > 0 ? 1f - ShadeSky.smoothstep(-.1f, 0f, frame.sunDir.y) : 0f)
 				.putFloat(396 + 16 * 95, lampTotal > 0 ? LAMP_TOTAL_FLOOR * (.2126f * torch[0] + .7152f * torch[1] + .0722f * torch[2]) : 0f);
-			// Test switch mcopt.shade.ptgi.test.bodyFaces (0 by default): how a fallback body's faces (shelves, chests, dirt paths)
-			// are lit (giBodyFaces, ptgi_pixel.metal): 0 the raster's light as far as the traced light beside them supports it,
-			// 1 traced like any receiver, the same rule on their own traced light (dearer), 2 the raster's light. moverBounds[61].w.
+			// Test switch mcopt.shade.ptgi.test.bodyFaces (0 by default): how a fallback body's faces (shelves, chests, beds)
+			// are lit (giBodyFaces, ptgi_pixel.metal): 0 traced like any receiver, the raster's light as far as their own traced
+			// light supports it; 1 the same rule on the traced light of the receivers beside them on screen (view-dependent);
+			// 2 the raster's light. moverBounds[61].w.
 			p.putFloat(396 + 16 * 61, Math.clamp(Live.i("mcopt.shade.ptgi.test.bodyFaces", 0), 0, 2));
 			// Test switch mcopt.shade.ptgi.test.look.bounceAlbedo (off by default): the reflectance paths take after the visible
 			// surface rolls into a ceiling (giBounceAlbedo). moverBounds[91..92].w: the ceiling (0: off) and the knee's width.
@@ -720,7 +726,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
-			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (Live.b(LIGHT_CACHE_BOUNCE, false) ? 2 : 0), cacheWorld);
+			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
@@ -806,6 +812,7 @@ public final class ShadePixelGi {
 			// A pipeline this frame needs is still building off the render thread (mcgihold.h): drawn without path tracing, as
 			// with it off. Nothing here moves on (sequence, previous view, history), so the next traced frame follows the last.
 			if (result == RESOLVE_WAITING) return;
+			GiWarmUp.traced();
 			// The translucent preview's light volume of this frame exists: the particles' GI variant reads it (shade_entity.metal,
 			// MCOPT_GI_PARTICLE) where giControl.y has a half above its bits, which every other reader truncates away.
 			// A test aid instead (mcopt.shade.ptgi.test.translucents.particleDebug): particles show their light coordinates (block

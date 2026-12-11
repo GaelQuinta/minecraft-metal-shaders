@@ -50,6 +50,10 @@ int mc_gipixel_archive_open(const char *dir, const char *sourceHash) {
 		if (!device || !dir || !sourceHash) return 0;
 		NSString *path = giArchivePath(device, dir, sourceHash);
 		[[NSFileManager defaultManager] createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:NULL];
+		// Archives for another shader source, GPU or OS build are never read again: deleted, so they do not pile up.
+		for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:path.stringByDeletingLastPathComponent error:NULL])
+			if ([name hasPrefix:@"ptgi-"] && ([name hasSuffix:@".binarchive"] || [name hasSuffix:@".binarchive.tmp"]) && ![name isEqualToString:path.lastPathComponent])
+				[[NSFileManager defaultManager] removeItemAtPath:[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name] error:NULL];
 		MTLBinaryArchiveDescriptor *d = [[MTLBinaryArchiveDescriptor new] autorelease];
 		int result = 2;
 		id<MTLBinaryArchive> archive = nil;

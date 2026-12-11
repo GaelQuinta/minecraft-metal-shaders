@@ -86,9 +86,11 @@ static uint2 giChooseGrazingRaster(uint2 center, uint2 xy, texture2d<half> mater
 
 // A baked model can own art on the other side of a voxel boundary. Both the
 // adaptive selection and the actual path origin use the same pair of cells.
-// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces compose from the
-// traced light of the receivers beside them, traced themselves only where there are none (giBodyNeighbour), 1 they are
-// traced like any receiver (the dearer way), 2 they keep the raster's light whatever the trace finds (before either).
+// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces are traced like
+// any receiver, from their body's cell face (giBodyFront), and compose by their own traced light (giFallbackSupport): a
+// property of the place, the same from every view; 1 they compose from the traced light of the receivers beside them on
+// screen, traced themselves only where there are none (giBodyNeighbour: cheaper, but the share steps where a tap crosses a
+// silhouette on screen, and the steps move with the camera); 2 they keep the raster's light whatever the trace finds.
 static int giBodyFaces(constant GiPixelParams &p) {
 	float m = p.moverBounds[61].w;
 	return m > 1.5 ? 2 : m > .5 ? 1 : 0;
@@ -110,7 +112,7 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && (bodies || !giFallbackBody(back));
 }
 
-// A fallback body's face is lit from the traced light of the ordinary receivers beside it on screen (bodyFaces 0): the trace
+// With bodyFaces 1 a fallback body's face is lit from the traced light of the ordinary receivers beside it on screen: the trace
 // grid's texels at GI_BODY_TAPS places around it, eight directions at 0.5, then 1, then 1.75 blocks (composition stops at the third that counts) (giBodyFootprint: blocks per
 // trace texel at the face). A texel counts (giBodyNeighbour) where the raster there is an ordinary terrain receiver (not a
 // fallback body's face, a glowing block's, an entity, a plant or foliage) whose open cell is the cell the face looks into across its body's
@@ -394,10 +396,10 @@ kernel void gi_pixel_trace(
 	}
 	if (valid && !guide.entity && !guide.plant)
 		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) != 2);
-	// A fallback body's face is traced with bodyFaces 1, and with 0 only where no receiver beside it gives composition its
+	// A fallback body's face is traced with bodyFaces 0, and with 1 only where no receiver beside it gives composition its
 	// light (giBodyNeighbour).
 	bool bodyFace = valid && !guide.entity && !guide.plant && giFallbackBody(cells[giIndex(uint3(solid), side)]);
-	if (bodyFace && giBodyFaces(p) == 0) {
+	if (bodyFace && giBodyFaces(p) == 1) {
 		float2 q = float2(xy) + .5;
 		float footprint = giBodyFootprint(float2(raster) + .5, z, position, p);
 		for (int i = 0; i < GI_BODY_TAPS && valid; i++) {

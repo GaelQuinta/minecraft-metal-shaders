@@ -17,6 +17,9 @@
 //   warmed[=L]   the warm-up as the game starts it at the title screen (mc_gipixel_warm, quality level L, default 4 =
 //                ultra), then asserts that a first world's preparation, every pipeline of the census and the pipelines
 //                the render thread builds itself all come from Metal's cache (each under WARM_MS, default 30)
+//   launch=L     the title screen's warm-up: level L, then every other level and the A/B keys' other states, at the high QoS
+//                (GIWARM_LOW=1: utility); prints the time
+//   switch=A,B   the warm-up at level A with the other levels behind, then a switch to B: B's pipelines must all be cached
 //   archive=DIR  open (or start) a binary archive in DIR (mcgiarchive.h): every later ray and composition pipeline names it
 //   build=L      a first world at level L without warm-up: the preparation, then every census pipeline one after another
 //   save         write the archive (pipelines added, file size)
@@ -314,6 +317,63 @@ int main(int argc, char **argv) {
 						printf("CENSUS %s%s: %d later pipelines (%d ray, %d composition)\n", levelNames[l], play ? " (play: youngPaths)" : "", n, rays, n - rays);
 					}
 				}
+			} else if (!strncmp(step, "launch=", 7)) {
+				// "launch=L": the title screen's warm-up as the game starts it: every level and the A/B keys' other states (the light
+				// cache, shared bounces, the young clamp) behind level L's, at the high QoS (GIWARM_LOW=1: the low one)
+				int at = atoi(step + 7);
+				uint32_t f = levelFeatures(at), sets[8];
+				int k = 0;
+				for (int l = 4; l >= 1; l--) if (l != at) sets[k++] = levelFeatures(l);
+				sets[k++] = f ^ (GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE);
+				sets[k++] = f ^ GI_WARM_RESERVOIRS;
+				sets[k++] = f ^ GI_WARM_YOUNG_CLAMP;
+				mc_gipixel_warm_also(sets, k);
+				mc_gipixel_warm_qos(getenv("GIWARM_LOW") ? 0 : 1);
+				check(mc_gipixel_warm(NULL, source.UTF8String, f, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
+				double st[6];
+				do {
+					usleep(20000);
+					mc_gipixel_warm_status(st);
+				} while (st[0] == 1);
+				mc_gipixel_warm_also(NULL, 0);
+				printf("STEP launch warm-up (%s first, everything, %s QoS): %.0f ms, preparation %.0f ms, %d of %d pipelines, %d failed\n", levelNames[at],
+				       getenv("GIWARM_LOW") ? "utility" : "user-initiated", ms() - t0, st[1], (int)st[4], (int)st[3], (int)st[5]);
+				check(st[5] == 0, "every pipeline built");
+			} else if (!strncmp(step, "switch=", 7)) {
+				// "switch=A,B": the warm-up at level A as the game starts it (with the other levels behind, mc_gipixel_warm_also),
+				// then a switch to level B: every pipeline B's census lists must come from the cache (each under WARM_MS)
+				int from = atoi(step + 7), to = strchr(step, ',') ? atoi(strchr(step, ',') + 1) : 4;
+				uint32_t others[4];
+				int k = 0;
+				for (int l = 4; l >= 1; l--) if (l != from) others[k++] = levelFeatures(l);
+				mc_gipixel_warm_also(others, k);
+				check(mc_gipixel_warm(NULL, source.UTF8String, levelFeatures(from), MTLPixelFormatRGBA16Float) == 1, "warm-up started");
+				double st[6];
+				do {
+					usleep(20000);
+					mc_gipixel_warm_status(st);
+				} while (st[0] == 1);
+				mc_gipixel_warm_also(NULL, 0);
+				printf("STEP warm-up at %s with the other levels behind: %.0f ms, %d pipelines, %d failed\n", levelNames[from], ms() - t0, (int)st[4], (int)st[5]);
+				double limit = getenv("WARM_MS") ? atof(getenv("WARM_MS")) : 30, t = ms(), worst = 0;
+				GiPixel *fresh = prepared(source);
+				uint64_t out[2 * GI_WARM_MAX];
+				int n = mc_gipixel_warm_census(levelFeatures(to), MTLPixelFormatRGBA16Float, out);
+				for (int i = 0; i < n; i++) {
+					double one = ms();
+					if (out[2 * i] == GI_WARM_COMPOSE) buildCompose(fresh, (uint32_t)out[2 * i + 1], "census composition");
+					else buildRay(fresh, &(RayItem){"census ray variant", (GiRayKernel)out[2 * i], (GiRayFlags)out[2 * i + 1]});
+					one = ms() - one;
+					if (one > worst) worst = one;
+					check(one < limit, "a pipeline of the level switched to comes from the cache");
+				}
+				double rt = renderThreadPipelines(fresh, false, levelFeatures(to));
+				check(rt < limit, "the render-thread pipelines of the level switched to come from the cache");
+				mc_gipixel_free(fresh);
+				// (a held change probes the new switches once their predicted pipelines are built: with all of them cached, the probe
+				// finds none missing, so no frame is drawn without path tracing; asserted per pipeline above)
+				printf("SWITCH ok %s -> %s: the new level's %d pipelines ready in %.0f ms (worst %.1f ms), none compiled: 0 frames without path tracing\n",
+				       levelNames[from], levelNames[to], n, ms() - t, worst);
 			} else if (!strncmp(step, "warmed", 6)) {
 				// "warmed" or "warmed=LEVEL": the warm-up as the game runs it (mc_gipixel_warm, from the title screen: no context),
 				// then a first world's preparation, every census record and the render-thread pipelines must come from the cache

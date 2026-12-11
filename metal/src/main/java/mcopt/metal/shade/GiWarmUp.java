@@ -26,8 +26,10 @@ import static java.lang.foreign.ValueLayout.*;
 public final class GiWarmUp {
 	static final String KEY = "mcopt.shade.ptgi.test.warmup";
 	/**
-	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), off by
-	 * default: read before the first compile of a session, written back after a warm-up and when path tracing stops.
+	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), on by
+	 * default: read before the first compile of a session, written back after a warm-up and when path tracing stops. Its name
+	 * carries the shader source's hash, the GPU and the OS build, so a mod, GPU or macOS change starts a new one (the old
+	 * ones are deleted) and a file that cannot be read is replaced.
 	 */
 	static final String ARCHIVE = "mcopt.shade.ptgi.test.archive";
 	private static boolean configured, lowered, titleTried, archiveTried, archiveOpen;
@@ -42,8 +44,92 @@ public final class GiWarmUp {
 			STATUS = handle("mc_gipixel_warm_status", FunctionDescriptor.ofVoid(JAVA_LONG)),
 			RESET = handle("mc_gipixel_warm_reset", FunctionDescriptor.ofVoid()),
 			QOS = handle("mc_gipixel_pipeline_qos", FunctionDescriptor.ofVoid(JAVA_INT)),
+			ALSO = handle("mc_gipixel_warm_also", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			ARCHIVE_OPEN = handle("mc_gipixel_archive_open", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)),
-			ARCHIVE_SAVE = handle("mc_gipixel_archive_save", FunctionDescriptor.of(JAVA_INT));
+			ARCHIVE_SAVE = handle("mc_gipixel_archive_save", FunctionDescriptor.of(JAVA_INT)),
+			WARM_QOS = handle("mc_gipixel_warm_qos", FunctionDescriptor.ofVoid(JAVA_INT));
+	}
+
+	// ---- progress, said on screen (never silent) -----------------------------------------------------------------------
+	/** The warm-up's state as the report thread last read it: running, built, of total, failed; and when it ended. */
+	private static volatile boolean running, high;
+	private static volatile int built, total, failedCount;
+	private static volatile long endedNs, lastTracedNs, noticeNs;
+	private static boolean noticeShown, failureShown;
+
+	/** Whether the warm-up runs at the high QoS (title and loading screens) or the low one (a world on screen and traced). */
+	private static void priority(boolean on) {
+		if (high == on) return;
+		high = on;
+		try {
+			Native.WARM_QOS.invokeExact(on ? 1 : 0);
+		} catch (Throwable t) {
+			// (its QoS as it was)
+		}
+	}
+
+	/** "preparing shaders 120 of 195", or "" when nothing is being prepared. */
+	static String progressText() {
+		if (!running) return "";
+		return total > 0 ? String.format(Locale.ROOT, ShadeLang.t("preparando sombreadores %d de %d", "preparing shaders %d of %d"), built, total)
+			: ShadeLang.t("preparando sombreadores", "preparing shaders");
+	}
+
+	/** The F3 GI line (ShadePathGi.debugLines): progress, or the failure. */
+	static String debugPart() {
+		String p = progressText();
+		if (!p.isEmpty()) return p;
+		return failedCount > 0 ? String.format(Locale.ROOT, ShadeLang.t("%d sombreadores fallaron (ver el registro)", "%d shaders failed to build (see the log)"), failedCount) : "";
+	}
+
+	/** ShadePixelGi.resolve: a frame was drawn with path tracing. */
+	static void traced() {
+		lastTracedNs = System.nanoTime();
+	}
+
+	/**
+	 * ShadePathGi, every world frame with path tracing switched on and able to run: once frames are traced, the warm-up's rest
+	 * goes on at the low QoS; while they are not, the action bar says that shaders are being prepared, with the progress
+	 * (as the K key's line), once a second; a failure is said once.
+	 */
+	static void worldFrame() {
+		long now = System.nanoTime();
+		boolean tracing = now - lastTracedNs < 500_000_000L;
+		if (tracing) priority(false);
+		var mc = net.minecraft.client.Minecraft.getInstance();
+		if (mc.player == null) return;
+		if (failedCount > 0 && !failureShown) {
+			failureShown = true;
+			mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+				net.minecraft.network.chat.Component.literal(debugPart())));
+			return;
+		}
+		if (tracing) {
+			if (noticeShown) {
+				noticeShown = false;
+				mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+					net.minecraft.network.chat.Component.literal(ShadeLang.t("listo", "ready"))));
+			}
+			return;
+		}
+		if (now - noticeNs < 1_000_000_000L) return;
+		noticeNs = now;
+		noticeShown = true;
+		String p = progressText();
+		mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+			net.minecraft.network.chat.Component.literal(p.isEmpty() ? ShadeLang.t("preparando sombreadores", "preparing shaders") : p)));
+	}
+
+	/** PathGiTitleScreenMixin, every title-screen frame: one small line top left while the warm-up runs, and after it a while. */
+	public static void titleLine(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
+		if (running) priority(true); // (back at the title screen: the rest at the high QoS again)
+		String text;
+		if (running) text = progressText();
+		else if (failedCount > 0) text = debugPart();
+		else if (endedNs != 0 && System.nanoTime() - endedNs < 5_000_000_000L) text = ShadeLang.t("sombreadores listos", "shaders ready");
+		else return;
+		var font = net.minecraft.client.Minecraft.getInstance().font;
+		graphics.text(font, ShadeGiOptions.PATH_TRACING.caption() + ": " + text, 2, 2, failedCount > 0 && !running ? 0xFFFF5555 : 0xFFA0A0A0, true);
 	}
 
 	private static boolean on() {
@@ -52,7 +138,7 @@ public final class GiWarmUp {
 
 	/** Before a preparation or a warm-up: the preparation queue's QoS, utility with the warm-up on (once it changes). */
 	static void configure() throws Throwable {
-		if (!archiveTried && Live.b(ARCHIVE, false)) openArchive();
+		if (!archiveTried && Live.b(ARCHIVE, true)) openArchive();
 		boolean on = on();
 		if (configured && on == lowered) return;
 		Native.QOS.invokeExact(on ? 1 : 0);
@@ -84,6 +170,7 @@ public final class GiWarmUp {
 		titleTried = true;
 		try {
 			if (!ShadeExperimental.PTGI || !Shade.ENABLED || !ShadeCompile.PARALLEL || !on() || !ShadePathGi.enabled()) return;
+			priority(true); // (nothing on the title screen needs the frame time)
 			start(0, "at the title screen");
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
@@ -95,6 +182,7 @@ public final class GiWarmUp {
 		try {
 			if (!on()) return;
 			Native.RESET.invokeExact(); // (a finished warm-up was for the settings then; this one is for the settings now)
+			if (System.nanoTime() - lastTracedNs > 500_000_000L) priority(true); // (high until the world's frames are traced)
 			start(ctx, "as path tracing starts");
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
@@ -104,6 +192,10 @@ public final class GiWarmUp {
 	private static void start(long ctx, String when) throws Throwable {
 		configure();
 		int features = features();
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			int[] also = alsoSets(features);
+			Native.ALSO.invokeExact(MemoryUtil.memAddress(stack.ints(also)), also.length);
+		}
 		ByteBuffer source = MemoryUtil.memUTF8(ShadePixelGi.shaderSource());
 		int started;
 		try {
@@ -113,6 +205,8 @@ public final class GiWarmUp {
 		}
 		if (started == 0) return; // (one is running, or this GPU cannot trace)
 		long t0 = System.nanoTime();
+		built = failedCount = total = 0;
+		running = true;
 		Thread t = new Thread(() -> report(when, t0), "mcopt-ptgi-warmup");
 		t.setDaemon(true);
 		t.setPriority(Thread.MIN_PRIORITY);
@@ -128,13 +222,21 @@ public final class GiWarmUp {
 				Thread.sleep(250);
 				Native.STATUS.invokeExact(out);
 				for (int i = 0; i < 6; i++) s[i] = MemoryUtil.memGetDouble(out + 8L * i);
+				total = (int) s[3];
+				built = (int) s[4] + (int) s[5];
 			} while (s[0] == 1 && System.nanoTime() - t0 < 600_000_000_000L);
+			failedCount = (int) s[5];
+			running = false;
+			endedNs = System.nanoTime();
+			if (s[5] > 0) System.err.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: ERROR: %d of %d pipelines failed to build (each named above): path tracing runs without the features that need them",
+				(int) s[5], (int) s[3]));
 			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: warm-up %s %s in %.1f s (tracer preparation %.1f s, %d of %d later pipelines%s)",
 				when, s[0] == 1 ? "still running" : "done", s[2] / 1e3, s[1] / 1e3, (int) s[4], (int) s[3],
-				s[5] > 0 ? ", " + (int) s[5] + " failed: the game builds those as before" : ""));
+				s[5] > 0 ? ", " + (int) s[5] + " failed" : ""));
 		} catch (Throwable e) {
 			// (only the log line is lost)
 		}
+		running = false;
 		saveArchive();
 	}
 
@@ -169,14 +271,51 @@ public final class GiWarmUp {
 	}
 
 	/** A knob as the session will use it: the player's value, else the quality level's, else the reader's default. */
+	/** features(level): the quality level whose values the knobs take where the player set none (-1: the one in effect). */
+	private static int warmLevel = -1;
+
 	private static String knob(int k, String def) {
-		String v = System.getProperty(GiBudget.KNOBS[k]);
-		if (v == null) v = ShadeGiQuality.levelValue(k);
+		String v;
+		if (warmLevel >= 0) {
+			v = ShadeGiQuality.handSet(k);
+			if (v == null) v = GiBudget.levelValue(warmLevel, k);
+		} else {
+			v = System.getProperty(GiBudget.KNOBS[k]);
+			if (v == null) v = ShadeGiQuality.levelValue(k);
+		}
 		return v == null ? def : v.trim();
 	}
 
 	private static boolean feature(int f) {
 		return Boolean.parseBoolean(knob(GiBudget.FEATURE0 + f, Boolean.toString(GiBudget.FEATURE_DEFAULTS[f])));
+	}
+
+	/** features() as another quality level would have them (the player's own values kept). */
+	static int features(int level) {
+		warmLevel = level;
+		try {
+			return features();
+		} finally {
+			warmLevel = -1;
+		}
+	}
+
+	/**
+	 * The settings a warm-up also lists the pipelines of, after the current ones (mc_gipixel_warm_also): the other quality
+	 * levels, so that switching level finds its pipelines built, and while an A/B binding has a key (GiTestKey.abBound), the
+	 * light cache, shared bounces and the young clamp each the other way.
+	 */
+	private static int[] alsoSets(int features) {
+		java.util.List<Integer> sets = new java.util.ArrayList<>();
+		if (ShadeExperimental.PTGI_DEV || GiAbKey.bound()) { // (the play build's A/B keys: both states built)
+			int cache = 1 << 27 | 1 << 28;
+			sets.add((features & 1 << 27) != 0 ? features & ~cache : features | cache);
+			sets.add(features ^ 1 << 23);
+			sets.add(features ^ 1 << 21);
+		}
+		int current = ShadeGiQuality.level();
+		for (int l = GiBudget.ULTRA; l >= GiBudget.PERFORMANCE; l--) if (l != current) sets.add(features(l));
+		return sets.stream().mapToInt(Integer::intValue).toArray();
 	}
 
 	/** mcgiwarm.h's GI_WARM_* bits for the settings in effect (what mc_gipixel_warm_census lists the pipelines of). */
@@ -202,6 +341,6 @@ public final class GiWarmUp {
 			| (feature(GiBudget.BOUNCE_REUSE) ? 1 << 23 : 0) | (water && Live.b(GiTestKey.MIRROR_MOBS, true) ? 1 << 24 : 0)
 			| (water && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 1 << 25 : 0) | (Live.b(ShadePixelGi.PANE_LIGHT, true) ? 1 << 26 : 0)
 			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 1 << 27 : 0)
-			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && Live.b(ShadePixelGi.LIGHT_CACHE_BOUNCE, false) ? 1 << 28 : 0);
+			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && ShadePixelGi.lightCacheBounce() ? 1 << 28 : 0);
 	}
 }

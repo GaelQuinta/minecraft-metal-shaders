@@ -836,7 +836,17 @@ static void giHoldPending(GiPixel *s, atomic_bool *ready) {
 	if (h && h->pendingCount < GI_HOLD_RECORDS) h->pending[h->pendingCount++] = ready;
 }
 // The record for a specialization, made and handed to a worker if new (s->building). NULL only without memory.
+// The QoS of a build a frame or a held change of the player's waits for (giRayStartUrgent): user-initiated with the warm-up
+// on (mc_gipixel_pipeline_qos), so that it goes ahead of the warm-up's background builds at utility; utility otherwise, as before.
+static qos_class_t giUrgentQos = QOS_CLASS_USER_INITIATED;
+static GiRayVariant *giRayStartQos(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, qos_class_t qos);
 static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
+	return giRayStartQos(s, kernel, flags, QOS_CLASS_UTILITY);
+}
+static GiRayVariant *giRayStartUrgent(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
+	return giRayStartQos(s, kernel, flags, giUrgentQos);
+}
+static GiRayVariant *giRayStartQos(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, qos_class_t qos) {
 	for (GiRayVariant *v = s->variants; v; v = v->next)
 		if (v->kernel == kernel && v->flags == flags) return v;
 	if (!s->building) s->building = dispatch_group_create();
@@ -846,7 +856,7 @@ static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, GiRayFlags flags
 	v->kernel = kernel;
 	v->flags = flags;
 	s->variants = v;
-	dispatch_group_async(s->building, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+	dispatch_group_async(s->building, dispatch_get_global_queue(qos, 0), ^{
 		@autoreleasepool { giRayBuildVariant(s, v); }
 		atomic_store_explicit(&v->ready, true, memory_order_release);
 	});
@@ -860,7 +870,7 @@ static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, GiRayF
 	if (s->materials) flags |= GI_RAY_MATERIALS; // mcopt.shade.ptgi.test.materials: constant 58 wherever a kernel uses it
 	flags = giRayVariantFlags(kernel, flags);
 	if (!giRaySync && !giPreparing) {
-		GiRayVariant *v = giRayStart(s, kernel, flags);
+		GiRayVariant *v = giRayStartUrgent(s, kernel, flags); // (a frame is not drawn until it is built)
 		if (!v) return NULL;
 		if (!atomic_load_explicit(&v->ready, memory_order_acquire)) {
 			giHoldPending(s, &v->ready);
@@ -1329,17 +1339,21 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 static qos_class_t giPipelineQos = QOS_CLASS_UTILITY;
 void mc_gipixel_pipeline_qos(int lowered) {
 	giPipelineQos = lowered ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED;
+	giUrgentQos = lowered ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
 #include <Block.h>
-static void giPipelineAsync(dispatch_block_t work) {
+static void giPipelineAsyncAt(qos_class_t qos, dispatch_block_t work) {
 	static dispatch_queue_t queue;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
 		queue = dispatch_queue_create("mcopt.gi.pipeline", DISPATCH_QUEUE_SERIAL);
 	});
-	dispatch_block_t block = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, giPipelineQos, 0, work);
+	dispatch_block_t block = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, qos, 0, work);
 	dispatch_async(queue, block);
 	Block_release(block);
+}
+static void giPipelineAsync(dispatch_block_t work) {
+	giPipelineAsyncAt(giPipelineQos, work);
 }
 
 McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {

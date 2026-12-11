@@ -144,7 +144,7 @@ static void giHoldWait(GiHold *h, atomic_bool *ready) {
 // A ray record the new switches need: the ordinary one waited for, its lean pair (GI_RAY_NO_ABSORBERS, which giRayVariant
 // uses only once ready) started beside it.
 static void giHoldWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
-	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
+	GiRayVariant *v = giRayStartUrgent(s, kernel, flags & ~GI_RAY_NO_ABSORBERS); // (the player's change waits for it)
 	if (v) giHoldWait(h, &v->ready);
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
 }

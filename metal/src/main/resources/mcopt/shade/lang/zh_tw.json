@@ -777,5 +777,13 @@
   "Stained panes tint fully": "染色玻璃片完全染色",
   "Light through stained glass panes takes their colour as strongly as through a block of the same glass. No cost.": "穿過染色玻璃片的光會像穿過同種玻璃方塊一樣被充分染色。無開銷。",
   "Calm new light": "平復新光照",
-  "Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.": "新露出的表面或光照重置後亮點更少；每幀的光照保持不變。不適用於 MetalFX。低開銷：約 0.3 毫秒。"
+  "Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.": "新露出的表面或光照重置後亮點更少；每幀的光照保持不變。不適用於 MetalFX。低開銷：約 0.3 毫秒。",
+  " no-clamp": " 不平復",
+  "preparing shaders %d of %d": "正在準備著色器 %d / %d",
+  "preparing shaders": "正在準備著色器",
+  "%d shaders failed to build (see the log)": "%d 個著色器建置失敗（見記錄）",
+  "ready": "就緒",
+  "shaders ready": "著色器就緒",
+  "Light cache": "光照快取",
+  "Keeps the light at block faces across frames: reflections and the bounce take it where it has settled. With its bounce part. Low cost.": "在影格之間保存方塊面上的光照：反射與反彈在其穩定處直接使用。包含其反彈部分。開銷低。"
 }

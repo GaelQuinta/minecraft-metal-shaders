@@ -40,7 +40,7 @@ enum {
 	GI_WARM_LIGHT_CACHE = 1 << 27,  // the light cache (mcgicache.h, a test switch): its readers' and feed's variants (75, 76)
 	GI_WARM_LIGHT_CACHE_BOUNCE = 1 << 28, // and its bounce part read by the trace (77)
 };
-enum { GI_WARM_MAX = 256, GI_WARM_COMPOSE = 0xffu };
+enum { GI_WARM_MAX = 1024, GI_WARM_COMPOSE = 0xffu };
 
 static int giWarmAdd(uint64_t *out, int n, uint32_t kernel, GiRayFlags flags) {
 	if (kernel != GI_WARM_COMPOSE) flags = giRayVariantFlags((GiRayKernel)kernel, flags);
@@ -213,6 +213,22 @@ static bool giWarmRenderThreadPipelines(GiPixel *s, uint32_t features, MTLPixelF
 // returns at once. On that queue: the preparation's whole build (giPixelBuild, a cache hit when a preparation has run),
 // then on utility workers every census record and the render-thread pipelines, then everything is released. ctx may be
 // NULL before a world (the title screen): the system's device, the one the game's context uses. 0 if none was started.
+// The QoS the warm-up's builds start at (GiWarmUp): user-initiated while the title or a loading screen is up, utility once a
+// world is on screen. Any thread.
+static _Atomic int giWarmQos = QOS_CLASS_UTILITY;
+void mc_gipixel_warm_qos(int high) {
+	atomic_store(&giWarmQos, high ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY);
+}
+
+// Further settings the next warm-up also lists the pipelines of, after the current ones (GiWarmUp: the other quality levels,
+// the A/B keys' other states), up to eight.
+static uint32_t giWarmAlso[8];
+static int giWarmAlsoCount;
+void mc_gipixel_warm_also(const uint32_t *sets, int n) {
+	giWarmAlsoCount = n < 0 ? 0 : n > 8 ? 8 : n;
+	for (int i = 0; i < giWarmAlsoCount; i++) giWarmAlso[i] = sets[i];
+}
+
 int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t format) {
 	@autoreleasepool {
 		id<MTLDevice> device = ctx && ctx->device ? [ctx->device retain] : MTLCreateSystemDefaultDevice();
@@ -226,12 +242,18 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 		}
 		uint64_t *records = calloc(2 * GI_WARM_MAX, sizeof(uint64_t));
 		int count = records ? mc_gipixel_warm_census(features, format, records) : 0;
+		uint32_t allFeatures = features;
+		for (int a = 0; a < giWarmAlsoCount && records; a++) {
+			uint64_t more[2 * GI_WARM_MAX];
+			int m = mc_gipixel_warm_census(giWarmAlso[a], format, more);
+			for (int i = 0; i < m; i++) count = giWarmAdd(records, count, (uint32_t) more[2 * i], (GiRayFlags) more[2 * i + 1]);
+			allFeatures |= giWarmAlso[a];
+		}
 		atomic_store(&giWarmRecords, count + 1); // (and the render thread's pipelines, one task)
 		atomic_store(&giWarmBuilt, 0);
 		atomic_store(&giWarmFailed, 0);
-		qos_class_t qos = QOS_CLASS_UTILITY; // (the variant workers' QoS in the game too, giRayStart)
 		uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-		giPipelineAsync(^{
+		giPipelineAsyncAt((qos_class_t) atomic_load(&giWarmQos), ^{
 			@autoreleasepool {
 				char err[4096] = {0};
 				giPreparing = true; // (as the preparation: nothing counted as a render-thread stall)
@@ -249,37 +271,60 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 					mc_gipixel_free(s);
 					return;
 				}
-				// The records off this queue, so that a world's preparation queued behind it does not wait for them.
-				dispatch_async(dispatch_get_global_queue(qos, 0), ^{
-					dispatch_apply((size_t)count + 1, dispatch_get_global_queue(qos, 0), ^(size_t i) {
-						@autoreleasepool {
-							bool ok;
-							// (first the pipelines the render thread would otherwise build itself on a first traced frame)
-							if (i == 0) {
-								ok = giWarmRenderThreadPipelines(s, features, (MTLPixelFormat)format);
-							} else if (records[2 * --i] == GI_WARM_COMPOSE) {
-								GiComposeVariant v = {0};
-								v.key = (uint32_t)records[2 * i + 1];
-								giComposeBuild(s, &v);
-								ok = v.pipeline != nil;
-								[v.pipeline release];
-							} else {
-								GiRayVariant v = {0};
-								v.kernel = (GiRayKernel)records[2 * i];
-								v.flags = records[2 * i + 1];
-								giRayBuildVariant(s, &v);
-								ok = v.ray.pipeline != nil;
-								giRayRelease(&v.ray);
-							}
-							atomic_fetch_add(ok ? &giWarmBuilt : &giWarmFailed, 1);
+				// The records off this queue, so that a world's preparation queued behind it does not wait for them: as many at
+				// once as Metal compiles at once, each dispatched at the QoS in effect when it starts (mc_gipixel_warm_qos: high
+				// while the title or a loading screen is up, lowered once a world is on screen), so the remainder follows a change.
+				int total = count + 1, lanes = (int) device.maximumConcurrentCompilationTaskCount;
+				if (lanes < 2) lanes = 2;
+				if (lanes > total) lanes = total;
+				__block atomic_int next = 0, finished = 0;
+				__block void (^lane)(void);
+				void (^item)(int) = ^(int i) {
+					@autoreleasepool {
+						bool ok;
+						// (first the pipelines the render thread would otherwise build itself on a first traced frame)
+						if (i == 0) {
+							ok = giWarmRenderThreadPipelines(s, allFeatures, (MTLPixelFormat)format);
+						} else if (records[2 * (i - 1)] == GI_WARM_COMPOSE) {
+							GiComposeVariant v = {0};
+							v.key = (uint32_t)records[2 * (i - 1) + 1];
+							giComposeBuild(s, &v);
+							ok = v.pipeline != nil;
+							[v.pipeline release];
+						} else {
+							GiRayVariant v = {0};
+							v.kernel = (GiRayKernel)records[2 * (i - 1)];
+							v.flags = records[2 * (i - 1) + 1];
+							giRayBuildVariant(s, &v);
+							ok = v.ray.pipeline != nil;
+							giRayRelease(&v.ray);
 						}
-					});
+						atomic_fetch_add(ok ? &giWarmBuilt : &giWarmFailed, 1);
+					}
+				};
+				void (^done)(void) = ^{
 					free(records);
 					mc_gipixel_free(s);
 					[device release];
 					giWarmTotalMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
 					atomic_store(&giWarmState, atomic_load(&giWarmFailed) ? 3 : 2);
-				});
+				};
+				lane = [^{
+					int i;
+					while ((i = atomic_fetch_add(&next, 1)) < total) {
+						item(i);
+						// (the next item at the QoS in effect now: on a fresh dispatch, so a lowered QoS takes hold)
+						if ((qos_class_t) atomic_load(&giWarmQos) != qos_class_self()) {
+							dispatch_async(dispatch_get_global_queue((qos_class_t) atomic_load(&giWarmQos), 0), lane);
+							return;
+						}
+					}
+					if (atomic_fetch_add(&finished, 1) == lanes - 1) {
+						done();
+						[lane release]; // (the dispatch running this holds its own reference until it returns)
+					}
+				} copy];
+				for (int l = 0; l < lanes; l++) dispatch_async(dispatch_get_global_queue((qos_class_t) atomic_load(&giWarmQos), 0), lane);
 			}
 		});
 		return 1;

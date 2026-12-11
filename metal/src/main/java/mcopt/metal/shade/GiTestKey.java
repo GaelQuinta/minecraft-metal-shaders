@@ -73,6 +73,7 @@ public final class GiTestKey extends KeyMapping {
 	private static final int LIGHTS = 0, MOVING = 1, BOUNCES = 2, MIRROR = 3, STILL = 4, SHAFT = 5;
 	private final int which;
 
+
 	private GiTestKey(String name, int key, int which) {
 		super(name, key, KeyMapping.Category.GAMEPLAY);
 		this.which = which;

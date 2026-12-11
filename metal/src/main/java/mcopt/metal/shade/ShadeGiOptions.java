@@ -109,6 +109,9 @@ final class ShadeGiOptions {
 		"Automático y Cómputo usan el filtro temporal de Metal del mod, el más rápido y el único con Fuego y destellos sin estela. MetalFX usa el filtro de Apple, que trata el ruido y el detalle de otra manera.",
 		"Automatic and Compute use the mod's Metal temporal filter, the faster one and the only one that keeps Fire and flashes trail-free. MetalFX uses Apple's filter, with different noise and detail handling.",
 		new String[] {"auto", "compute", "metalfx"}, new String[] {"Automático", "Cómputo", "MetalFX"}, new String[] {"Automatic", "Compute", "MetalFX"}, () -> 0);
+	static final ShadeOption LIGHT_CACHE = ShadeOption.toggle(ShadePixelGi.LIGHT_CACHE, "Caché de luz", "Light cache",
+		"Guarda la luz de las caras de los bloques entre fotogramas: los reflejos y el rebote la toman donde está asentada. Con su parte de rebote. Coste bajo.",
+		"Keeps the light at block faces across frames: reflections and the bounce take it where it has settled. With its bounce part. Low cost.", false);
 	static final ShadeOption YOUNG_CLAMP = ShadeOption.toggle(ShadePixelGi.YOUNG_CLAMP, "Calmar luz nueva", "Calm new light",
 		"Menos puntos brillantes en las superficies recién descubiertas o tras reiniciarse la luz; se conserva la luz de cada fotograma. No con MetalFX. Coste bajo: unos 0,3 ms.",
 		"Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.", true);
@@ -310,6 +313,7 @@ final class ShadeGiOptions {
 		EDGE_FADE,
 		DENOISER,
 		YOUNG_CLAMP,
+		LIGHT_CACHE,
 	};
 	static final Object[] REFLECTION = {
 		h("Reflejos", "Reflections"),

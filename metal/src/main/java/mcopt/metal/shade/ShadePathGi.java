@@ -149,6 +149,7 @@ public final class ShadePathGi {
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);
 			running = true;
+			GiWarmUp.worldFrame(); // (the action bar says while shaders are being prepared, and the warm-up's priority)
 			if (ShadeExperimental.PTGI_DEV) GiCapture.frame(level, frame); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
 		} catch (Throwable e) {
 			fail(e);
@@ -224,6 +225,8 @@ public final class ShadePathGi {
 		String reference = running && ready() ? ShadePixelGi.referenceText() : "";
 		java.util.List<String> lines = new java.util.ArrayList<>(6);
 		lines.add("GI " + status);
+		String preparing = GiWarmUp.debugPart();
+		if (!preparing.isEmpty()) lines.add("GI " + preparing);
 		if (!times.isEmpty()) lines.add("GI " + times);
 		String cost = running && ready() ? ShadeGiTimings.framePart() : "";
 		if (!cost.isEmpty()) lines.add("GI " + cost);

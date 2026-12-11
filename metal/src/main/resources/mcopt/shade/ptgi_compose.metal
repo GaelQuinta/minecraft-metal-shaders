@@ -170,18 +170,23 @@ static float3 giLampCave(float3 local, float3 normal, GiGrid cells, constant GiP
 	float cave = saturate(strength) * (1 - smoothstep(0., 5. / 15., sky));
 	return mix(float3(1), float3(p.moverBounds[88].w, p.moverBounds[89].w, p.moverBounds[90].w), cave);
 }
-// A fallback body's faces (giFallbackBody: a shelf, chest, anvil or hopper traced as its outline boxes) are its model's,
-// which those boxes only approximate, so they show the raster's light as far as the trace finds it on their side (support:
-// traced over raster light, by luminance, of the receivers beside the face, or of the face itself where none counts). Where
-// that side gets half the raster's light or more it is lit, and the face keeps the author's light exactly (a lit shelf
-// front on a street; a traced light brighter than his, which turned an anvil's faces light grey, is not shown); where it
-// gets a quarter or less the face takes that share of it, as the receivers there do (a shelf's back in a dark nook, which
-// vanilla's flood fill lights through the shelf, is lit as the nook's floor); between, a blend. Returns the share kept.
+// A fallback body's faces (giFallbackBody: a shelf, chest, bed, anvil or hopper traced as its outline boxes) are its
+// model's, which those boxes only approximate, so they show the raster's light as far as the trace finds it at the face
+// (support: its own traced over its raster light, by luminance). Where the support is three quarters or more the face is
+// lit and keeps the author's light exactly (a lit shelf front; a traced light brighter than his, which turned an anvil's
+// faces light grey, is not shown); a quarter or less, it takes that share of his light, the traced light (a shelf's back in
+// a dark nook, which vanilla's flood fill lights through the shelf, is lit as the nook's floor); between, a cubic joins the
+// two with matching slopes, no steeper than twice the support's, so the face's own noise and gradients are not sharpened
+// into edges. Returns the share kept.
 static float giFallbackKeep(float support) {
 	support = max(support, 0.0);
-	return mix(min(support, 1.0), 1.0, smoothstep(.25, .5, support));
+	const float a = .25, b = .75;
+	if (support <= a) return support;
+	if (support >= b) return 1;
+	float t = (support - a) / (b - a), t2 = t * t, t3 = t2 * t;
+	return (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * (b - a) + (-2 * t3 + 3 * t2);
 }
-// Where the face itself is traced (bodyFaces 1, or 0 with no receiver beside it, gi_pixel_trace): the same on its own
+// Where the face itself is traced (bodyFaces 0, or 1 with no receiver beside it, gi_pixel_trace): the same on its own
 // traced light, in the raster's colour.
 static float3 giFallbackSupport(float3 light, float3 raster) {
 	const float3 luminance = float3(.2126, .7152, .0722);
@@ -376,12 +381,12 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		return giComposeResult(float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1), 0);
 	float3 replacedLight = float3(replaced.read(xy).rgb);
 	int bodyFaces = giBodyFaces(p);
-	if (fallbackFace && bodyFaces != 1) {
+	if (fallbackFace && bodyFaces != 0) {
 		float keep = 1;
-		// Its untraced faces (bodyFaces 0): the support of the receivers beside it on its side (giBodyNeighbour). With none,
+		// Its untraced faces (bodyFaces 1): the support of the receivers beside it on its side (giBodyNeighbour). With none,
 		// the face was traced (gi_pixel_trace) and its own taps above take the rule below; with neither, the raster's light.
 		bool decided = bodyFaces == 2;
-		if (bodyFaces == 0) {
+		if (bodyFaces == 1) {
 			const float3 luminance = float3(.2126, .7152, .0722);
 			float3 position = giUnproject(float2(xy) + .5, z, p);
 			float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy;
