@@ -43,6 +43,7 @@ static GiSolarSample giSolarDonor(GiPortalGuide window, float2 uv, GiAcceleratio
 	float3 materialNormal;
 	uint model = 0;
 	uint index=giHitCell(donor.primitive_id,donor.geometry_id,geometry[donor.instance_id],faces,side,materialNormal,&model);
+	materialNormal = giModelNormal(materialNormal, model, cells[index], details);
 	float3 normal = model && dot(materialNormal,sun) < 0 ? -materialNormal : materialNormal;
 	if (!giSupportsLightVertex(cells[index]) || dot(normal,sun)<=0) return {};
 	float3 at=target-sun*donor.distance;
@@ -161,6 +162,7 @@ kernel void gi_light_vertices(
 	float3 materialNormal;
 	uint side=uint(p.grid.w), model=0;
 	uint cell=giHitCell(hit.primitive_id,hit.geometry_id,geometry[hit.instance_id],faces,side,materialNormal,&model);
+	materialNormal = giModelNormal(materialNormal, model, cells[cell], details);
 	float3 normal = model && dot(d,materialNormal) > 0 ? -materialNormal : materialNormal;
 	float cosine=-dot(d,normal);
 	if (!giSupportsLightVertex(cells[cell]) || cosine<=0) return;
@@ -297,7 +299,7 @@ static float3 giDiffuseSuffix(float3 surface, float3 normal, uint surfaceKey, ui
 		float2 plantUV = 1e10;
 		uint cell = giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, side, materialNormal,
                               &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
-		normal = materialNormal;
+		normal = materialNormal = giModelNormal(materialNormal, model, cells[cell], sampler.details);
 		if (dot(normal, -direction) <= 0) {
 			if (cells[cell].albedo.w != 3 && !model) break;
 			normal = -normal;

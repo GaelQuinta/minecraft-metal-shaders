@@ -159,7 +159,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			uint cellIndex =
 				giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal,
 						  &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
-			normal = materialNormal;
+			normal = materialNormal = giModelNormal(materialNormal, model, cells[cellIndex], details);
 			solarDonor = GI_HAS_APERTURES && giSupportsLightVertex(cells[cellIndex]);
 			diffuseLightDonor = lightConnection && giSupportsLightVertex(cells[cellIndex]);
 			if (dot(normal, -direction) <= 0) {

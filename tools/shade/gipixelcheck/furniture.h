@@ -242,6 +242,10 @@ static FurnitureLight furnitureMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTex
 }
 static void checkRail(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                       GiCell *cells, GiParams *night);
+static void checkRailReal(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                          GiCell *cells, GiParams *night);
+static void checkTilted(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                        GiCell *cells, GiParams *gp);
 static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                            GiCell *cells, GiParams *gp) {
 	simd_float3 sun = simd_normalize((simd_float3){.1f, .6f, .8f});
@@ -252,6 +256,10 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	p.sun = (simd_float4){4, 4, 4, 0};
 	p.sky = (simd_float4){.2f, .25f, .4f, 0};
 	p.settings = (simd_float4){1, 0, p.settings.z, 3}; // composed as the game shows it
+	if (getenv("GI_FURNITURE_TILTED")) { // (the tilted faces alone)
+		checkTilted(s, g, e, scene, depth, p, cells, gp);
+		return;
+	}
 	FurnitureLight light[FURNITURE_CASES][2];
 	// The panels' raster light: the author's light at the lit face, set from the traced light of a wall there (the lit
 	// case's solid cube, composed as traced light) as the trace's lower end against his light in a lamp-lit hall (0.8,
@@ -340,6 +348,8 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	check(fabs(front[1].composed / panelRaster - 1) < .03, "a shelf's compartments facing lamps keep the raster's light");
 	free(gathered[0].texels); free(gathered[1].texels); free(gathered[2].texels); free(always.texels);
 	checkRail(s, g, e, scene, depth, night, cells, &nightWorld);
+	checkRailReal(s, g, e, scene, depth, night, cells, &nightWorld);
+	checkTilted(s, g, e, scene, depth, p, cells, gp);
 	for (int which = 0; which < FURNITURE_CASES; which++)
 		for (int body = 0; body < 2; body++) free(light[which][body].texels);
 	printf("PASS furniture: its own faces lit as with no body, the wall behind it shaded, no plate around a chain, a shelf's back "
@@ -451,8 +461,14 @@ static int shelfRailCell(int x, int y, int z, int scene, int n) {
 	return 0;
 }
 // The boxes of a body cell, in the cell (0 to 1).
+// Real models (mcopt.shade.ptgi.test.realModels, ShadeGiArchitecture): the shelves and the bed traced as their block
+// models' own faces (a baked template, as a slab or a stair is), with no body mark. railBedPlain: the bed's cells a plain
+// floor slab of its height (0 to 9/16) in its place, the reference its top must match.
+// railShelfPlain: the shelves' plate alone, no ledges, the plain wall their compartments are compared with.
+static bool railReal, railBedPlain, railShelfPlain;
 static int shelfRailBoxes(int kind, int scene, simd_float3 lo[6], simd_float3 hi[6]) {
 	bool lit = scene != 0;
+	if (kind == 7 && railBedPlain) { lo[0] = 0; hi[0] = (simd_float3){1, .5625f, 1}; return 1; }
 	if (kind == 7) { // a bed's half: the mattress from 3/16 to 9/16 and four legs
 		lo[0] = (simd_float3){0, .1875f, 0}; hi[0] = (simd_float3){1, .5625f, 1};
 		for (int i = 0; i < 4; i++) {
@@ -463,6 +479,10 @@ static int shelfRailBoxes(int kind, int scene, simd_float3 lo[6], simd_float3 hi
 	}
 	if (kind == 5 || kind == 6) { lo[0] = 0; hi[0] = (simd_float3){1, kind == 5 ? 15.f / 16 : 7.f / 16, 1}; return 1; }
 	if (kind == 4) { lo[0] = (simd_float3){.0625f, 0, .0625f}; hi[0] = (simd_float3){.9375f, .875f, .9375f}; return 1; }
+	if (railShelfPlain) {
+		lo[0] = (simd_float3){0, 0, lit ? 0 : .8125f}; hi[0] = (simd_float3){1, 1, lit ? .1875f : 1};
+		return 1;
+	}
 	// a shelf facing away from the camera (dark: its back plate at the cell's +z face) or towards it (lit)
 	if (!lit) {
 		lo[0] = (simd_float3){0, 0, .6875f}; hi[0] = (simd_float3){1, .25f, 1};
@@ -475,6 +495,77 @@ static int shelfRailBoxes(int kind, int scene, simd_float3 lo[6], simd_float3 hi
 	}
 	return 3;
 }
+// A block model's quads from its boxes (in sixteenths): the exposed faces of their union, merged into rectangles, as a
+// model's elements give them (the faces two elements share are not drawn). A face on the cell's boundary carries the
+// cullface mark. Returns the face count (at most 96, the registry's limit per template).
+static int railTemplate(const simd_float3 *lo, const simd_float3 *hi, int b, GiModelFace *out) {
+	static bool full[16][16][16];
+	memset(full, 0, sizeof full);
+	for (int i = 0; i < b; i++)
+		for (int x = (int)lroundf(lo[i].x * 16); x < (int)lroundf(hi[i].x * 16); x++)
+			for (int y = (int)lroundf(lo[i].y * 16); y < (int)lroundf(hi[i].y * 16); y++)
+				for (int z = (int)lroundf(lo[i].z * 16); z < (int)lroundf(hi[i].z * 16); z++) full[x][y][z] = true;
+	int n = 0;
+	for (int axis = 0; axis < 3; axis++)
+		for (int sign = 0; sign < 2; sign++)
+			for (int s = 0; s < 16; s++) {
+				bool mask[16][16] = {{0}}; // [u][v], u = (axis + 1) % 3, v = (axis + 2) % 3
+				int u = (axis + 1) % 3, v = (axis + 2) % 3;
+				for (int a = 0; a < 16; a++)
+					for (int c = 0; c < 16; c++) {
+						int p[3];
+						p[axis] = s; p[u] = a; p[v] = c;
+						if (!full[p[0]][p[1]][p[2]]) continue;
+						int q[3] = {p[0], p[1], p[2]};
+						q[axis] += sign ? 1 : -1;
+						mask[a][c] = q[axis] < 0 || q[axis] > 15 || !full[q[0]][q[1]][q[2]];
+					}
+				for (int a = 0; a < 16; a++)
+					for (int c = 0; c < 16; c++) {
+						if (!mask[a][c]) continue;
+						int c1 = c;
+						while (c1 + 1 < 16 && mask[a][c1 + 1]) c1++;
+						int a1 = a;
+						for (bool grow = true; grow && a1 + 1 < 16;) {
+							for (int k = c; k <= c1; k++) grow &= mask[a1 + 1][k];
+							if (grow) a1++;
+						}
+						for (int i = a; i <= a1; i++)
+							for (int k = c; k <= c1; k++) mask[i][k] = false;
+						check(n < 96, "a real model's template fits the registry's 96 faces");
+						int plane = sign ? s + 1 : s;
+						GiModelFace f = {.flags = (uint16_t)(axis * 2 + sign), .material = 2};
+						f.minimum[axis] = f.maximum[axis] = (uint16_t)(plane * 2048);
+						f.minimum[u] = (uint16_t)(a * 2048); f.maximum[u] = (uint16_t)((a1 + 1) * 2048);
+						f.minimum[v] = (uint16_t)(c * 2048); f.maximum[v] = (uint16_t)((c1 + 1) * 2048);
+						if (plane == 0 || plane == 16) f.flags |= 16;
+						out[n++] = f;
+					}
+			}
+	return n;
+}
+// The templates of the rail's scenes: the shelf turned away (0) and towards the camera (1), the bed (2), the plain slab (3),
+// the shelf's plate alone turned away (4) and towards the camera (5).
+static GiModelFace railFaces[6 * 96];
+static int railFirst[6], railCount[6], railTotal;
+static void railTemplates(GiState *g) {
+	railTotal = 0;
+	for (int t = 0; t < 6; t++) {
+		simd_float3 lo[6], hi[6];
+		railBedPlain = t == 3;
+		railShelfPlain = t >= 4;
+		int b = shelfRailBoxes(t < 2 || t >= 4 ? 3 : 7, t == 1 || t == 5, lo, hi);
+		railFirst[t] = railTotal;
+		railCount[t] = railTemplate(lo, hi, b, railFaces + railTotal);
+		railTotal += railCount[t];
+	}
+	railBedPlain = railShelfPlain = false;
+	uint32_t texel = 0xffbcbcbcu; // about .5 linear, the cells' albedo
+	GiDetail detail = {.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {0, 1, 1, 0}, .mean = {.5f, .5f, .5f, 0}};
+	check(mc_gi_details(g, &detail, 1, &texel, 1), "real models' material");
+	check(mc_gi_model_registry(g, railFaces, railTotal), "real models' registry");
+}
+static double railPutMs; // the CPU time of the last publication's section builds (mc_gi_chunk_put_models)
 static void shelfRailPublish(GiState *g, GiCell *cells, const GiParams *params, int scene) {
 	bool lit = scene == 1;
 	int n = params->info[0];
@@ -495,12 +586,17 @@ static void shelfRailPublish(GiState *g, GiCell *cells, const GiParams *params, 
 				} else if (k >= 3) {
 					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
 					c->albedo[3] = 2;
-					if (k != 5 && k != 6) c->sky[3] = -1; // (a dirt path and a campfire: ordinary receivers)
+					int t = railReal && (k == 3 || k == 7) ? (k == 3 ? (scene != 0) + (railShelfPlain ? 4 : 0) : railBedPlain ? 3 : 2) : -1;
+					if (t >= 0) { // a real model's template
+						c->sky[2] = -(float)(railFirst[t] + 1);
+						c->sky[3] = railCount[t];
+					} else if (k != 5 && k != 6) c->sky[3] = -1; // (a dirt path and a campfire: ordinary receivers)
 				}
 			}
 	GiCell *section = malloc(4096 * sizeof(*section));
 	GiBox *boxes = malloc(4096 * sizeof(*boxes));
 	check(section && boxes, "rail section allocation");
+	railPutMs = 0;
 	for (int z = 0; z < n; z += 16)
 		for (int y = 0; y < n; y += 16)
 			for (int x = 0; x < n; x += 16) {
@@ -512,15 +608,17 @@ static void shelfRailPublish(GiState *g, GiCell *cells, const GiParams *params, 
 					for (int dy = 0; dy < 16; dy++)
 						for (int dx = 0; dx < 16; dx++) {
 							int k = shelfRailCell(x + dx, y + dy, z + dz, scene, n);
-							if (k < 3) continue;
+							if (k < 3 || (railReal && (k == 3 || k == 7))) continue;
 							simd_float3 lo[6], hi[6];
 							int b = shelfRailBoxes(k, scene, lo, hi);
 							float cell = dx + 16 * (dy + 16 * dz);
 							for (int i = 0; i < b; i++)
 								boxes[count++] = (GiBox){{dx + lo[i].x, dy + lo[i].y, dz + lo[i].z, cell}, {dx + hi[i].x, dy + hi[i].y, dz + hi[i].z, 0}};
 						}
-				check(mc_gi_chunk_put_models(g, x / 16, y / 16, z / 16, section, count ? boxes : NULL, count, NULL, 0) > 0,
-				      "rail chunk upload");
+				double t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+				check(mc_gi_chunk_put_models(g, x / 16, y / 16, z / 16, section, count ? boxes : NULL, count,
+				                             railReal ? railFaces : NULL, railReal ? railTotal : 0) > 0, "rail chunk upload");
+				railPutMs += (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9 - t0) * 1e3;
 			}
 	free(boxes);
 	free(section);
@@ -866,4 +964,307 @@ static void checkRail(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<M
 	printf("FURNITURE rail pan: the shelves' backs from %.3f to %.3f of the raster's light, the largest change from one frame to the "
 	       "next %.3f\n", low, high, jump);
 	check(high >= 0 && jump < .03 && high < .15, "panning across the rail, the shelves' backs stay dark without a pop");
+}
+
+// The real models (mcopt.shade.ptgi.test.realModels): the same scenes with the shelves and the bed traced as their block
+// models' faces (railTemplate), no body mark, so none of the body rules applies to them; the chest stays a body. Their faces
+// are ordinary receivers and must be lit as a plain wall or floor in their place: the bed's top as a floor slab of its
+// height in its place (railBedPlain), within the floor's own noise, from both views, with no step beyond the floor's; a
+// shelf's back on the dark rail as the stone beside it; its compartments facing the lamps as the stone beside them less
+// what its own ledges hide (the lamps sit below the rail's top, so the lower ledge shades the compartment); and the same
+// from a second view. Then each scene's sections, build and trace time with the switch off (bodies) and on.
+static void railStats(GiState *g, double *faces, int *sections, double *largest) {
+	double sum = 0;
+	int count = 0;
+	*largest = 0;
+	for (GiChunk *c = g->chunks; c; c = c->next)
+		if (c->faceCount) { sum += c->faceCount; count++; *largest = fmax(*largest, c->faceCount); }
+	*faces = count ? sum / count : 0;
+	*sections = count;
+}
+static int railCompare(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+// Section builds (CPU, median of three publications), the scene's acceleration-structure build (GPU), the resolve's GPU time
+// (median over 32 frames after 16, the median of three runs), and the bytes the scene holds.
+static void railCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                     GiParams *world, int which, simd_float3 cam, bool real, const char *name) {
+	railReal = real;
+	p.grid.xyz = -cam;
+	float a = (which == 2 ? 15 : 50) * M_PI / 180;
+	p.view = (simd_float4x4){.columns = {{1, 0, 0, 0}, {0, cosf(a), sinf(a), 0}, {0, -sinf(a), cosf(a), 0}, {0, 0, 0, 1}}};
+	simd_float4x4 vp = simd_mul(p.projection, p.view);
+	p.invViewProj = simd_inverse(vp);
+	p.prevViewProj = vp;
+	p.moverBounds[61].w = 0;
+	double put[3], build[3], trace[3];
+	for (int r = 0; r < 3; r++) {
+		mc_gi_chunks_trim(g, 0, 0, 0, 0); // (every section built anew)
+		shelfRailPublish(g, cells, world, which);
+		put[r] = railPutMs;
+		build[r] = g->gpuMs;
+		signed char *kinds = malloc(scene.width * scene.height);
+		shelfRailView(s, e, scene, depth, p, which, world->info[0], kinds);
+		free(kinds);
+		_Float16 base[4] = {1, 1, 1, 1};
+		fill(e, s->replaced, base, 8);
+		finish(e);
+		p.control = (simd_uint4){0, 2, 9300u + 64u * r, 1};
+		double ms[32];
+		for (int f = 0; f < 48; f++) @autoreleasepool {
+			fill(e, scene, base, 8);
+			finish(e);
+			p.control.z++;
+			check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 1, "real models cost resolve");
+			p.control.w = 0;
+			id<MTLCommandBuffer> cb = e->cmd;
+			[cb commit];
+			[cb waitUntilCompleted];
+			check(cb.status == MTLCommandBufferStatusCompleted, "real models cost frame");
+			if (f >= 16) ms[f - 16] = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+			[cb release];
+			e->cmd = nil;
+		}
+		qsort(ms, 32, sizeof *ms, railCompare);
+		trace[r] = (ms[15] + ms[16]) / 2;
+	}
+	qsort(put, 3, sizeof *put, railCompare);
+	qsort(build, 3, sizeof *build, railCompare);
+	qsort(trace, 3, sizeof *trace, railCompare);
+	double faces, largest;
+	int sections;
+	railStats(g, &faces, &sections, &largest);
+	printf("FURNITURE real models cost, %s, realModels %s: %d sections with faces, %.0f faces per section (largest %.0f); section "
+	       "builds %.3f ms CPU, scene build %.3f ms GPU, resolve %.3f ms GPU (runs %.3f to %.3f), %.2f MiB\n", name, real ? "on " : "off",
+	       sections, faces, largest, put[1], build[1], trace[1], trace[0], trace[2], g->bytes / 1048576.);
+	railReal = false;
+}
+static void checkRailReal(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                          GiCell *cells, GiParams *night) {
+	railTemplates(g);
+	printf("FURNITURE real models: templates of %d (shelf turned away), %d (shelf facing), %d (bed), %d (floor slab) faces\n",
+	       railCount[0], railCount[1], railCount[2], railCount[3]);
+	const float raster = 1;
+	// The dark rail from the nook, from two places, and a back filling the view: the backs against the stone beside them.
+	const simd_float3 camera = {10, 8.5f, 16}, second = {8, 8.2f, 13}, close = {6.5f, 7.5f, 9.2f};
+	railReal = true;
+	ShelfRailLight dark = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, false, camera, 0, raster);
+	shelfRailPrint("real models, backs, dark side:", dark);
+	ShelfRailLight dark2 = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, false, second, 0, raster);
+	shelfRailPrint("real models, backs, second view:", dark2);
+	ShelfRailLight filling = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, false, close, 0, raster);
+	shelfRailPrint("real models, a back filling the view:", filling);
+	ShelfRailLight lit = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, true, camera, 0, raster);
+	shelfRailPrint("real models, fronts, lit side:", lit);
+	ShelfRailLight lit2 = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, true, second, 0, raster);
+	shelfRailPrint("real models, fronts, second view:", lit2);
+	railShelfPlain = true;
+	ShelfRailLight plate = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, true, camera, 0, raster);
+	shelfRailPrint("the plates alone, no ledges, lit side:", plate);
+	ShelfRailLight plate2 = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, true, second, 0, raster);
+	shelfRailPrint("the plates alone, second view:", plate2);
+	railShelfPlain = false;
+	double stone = dark.ratio[RAIL_STONE];
+	check(dark.pixels[RAIL_SHELF] > 100 && dark.pixels[RAIL_STONE] > 100 && dark2.pixels[RAIL_SHELF] > 100, "the real-model rail's views hold the backs and the stone");
+	check(fabs(dark.ratio[RAIL_SHELF] / stone - 1) < .1 && fabs(dark2.ratio[RAIL_SHELF] / dark2.ratio[RAIL_STONE] - 1) < .1,
+	      "a real shelf's back in the dark nook is lit as the nook's stone wall beside it, from both views");
+	check(fabs(filling.ratio[RAIL_SHELF] / stone - 1) < .1, "a real shelf's back filling the view is lit as the stone beside it");
+	check(fabs(dark2.ratio[RAIL_SHELF] / dark.ratio[RAIL_SHELF] - 1) < .1, "a real shelf's back is lit the same from two views");
+	double front = lit.ratio[RAIL_SHELF] / plate.ratio[RAIL_SHELF], front2 = lit2.ratio[RAIL_SHELF] / plate2.ratio[RAIL_SHELF];
+	printf("FURNITURE real models: shelf fronts %.3f and %.3f of the raster's light from the two views; the plates alone in their place "
+	       "%.3f and %.3f (%.3f and %.3f of the stone beside them): the ledges keep %.3f and %.3f of the plate's light\n",
+	       lit.ratio[RAIL_SHELF], lit2.ratio[RAIL_SHELF], plate.ratio[RAIL_SHELF], plate2.ratio[RAIL_SHELF],
+	       plate.ratio[RAIL_SHELF] / plate.ratio[RAIL_STONE], plate2.ratio[RAIL_SHELF] / fmax(plate2.ratio[RAIL_STONE], 1e-9), front, front2);
+	// (the plate lies 13/16 deep in its cell, an alcove behind the rail's face that sees the lamps below the rail's top at a
+	// grazing angle: a third of the stone's light, which is the physics of the place, not of the shelf; the ledges' own
+	// fronts, less deep, add a little)
+	check(fabs(front - 1) < .15 && fabs(front2 - 1) < .15 && fabs(lit2.ratio[RAIL_SHELF] / lit.ratio[RAIL_SHELF] - 1) < .1,
+	      "a real shelf's compartments facing the lamps are lit as a plain plate in their place, the same from two views");
+	// The bedroom: the real bed and a floor slab in its place, from the two views of the body check.
+	const simd_float3 poseA = {6.9f, 9.6f, 7.6f}, poseB = {7.3f, 9.9f, 7.9f};
+	railReal = false;
+	shelfRailPitch = 50;
+	ShelfRailLight room = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, 3, poseA, 0, raster);
+	float roomRaster = (float)fmax(room.ratio[RAIL_FLOOR] * raster / .35, 1e-3);
+	railReal = true;
+	ShelfRailLight bed[2][2]; // [plain][view]
+	double steps[2][2], mean[2][2], floorSteps = 0, floorMean;
+	for (int plain = 0; plain < 2; plain++) {
+		railBedPlain = plain;
+		shelfRailPitch = 50;
+		bed[plain][0] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, 3, poseA, 0, roomRaster);
+		shelfRailPitch = 42;
+		bed[plain][1] = shelfRailMeasure(s, g, e, scene, depth, p, cells, night, 3, poseB, 0, roomRaster);
+		for (int v = 0; v < 2; v++) {
+			steps[plain][v] = shelfBedSteps(&bed[plain][v], 0, &mean[plain][v]);
+			if (!plain) floorSteps = fmax(floorSteps, shelfBedSteps(&bed[plain][v], 1, &floorMean));
+		}
+		shelfRailPrint(plain ? "real models, bedroom, slab in its place:" : "real models, bedroom:", bed[plain][0]);
+	}
+	railBedPlain = false;
+	int bins, floorBins, againstBins[2];
+	double views = shelfBedViews(&bed[0][0], &bed[0][1], 0, &bins), floorViews = shelfBedViews(&bed[0][0], &bed[0][1], 1, &floorBins);
+	double against[2] = {shelfBedViews(&bed[0][0], &bed[1][0], 0, &againstBins[0]), shelfBedViews(&bed[0][1], &bed[1][1], 0, &againstBins[1])};
+	printf("FURNITURE real models, bedroom: the bed top %.3f and %.3f of the raster's light from the two views, a slab in its place "
+	       "%.3f and %.3f; largest step between neighbouring places %.3f and %.3f (the floor's %.3f); between the views over %d places "
+	       "%.3f (the floor's %.3f); against the slab, place by place, %.3f and %.3f\n", mean[0][0], mean[0][1], mean[1][0], mean[1][1],
+	       steps[0][0], steps[0][1], floorSteps, bins, views, floorViews, against[0], against[1]);
+	check(bed[0][0].pixels[RAIL_BED] > 2000 && bins >= 40 && againstBins[0] >= 40 && againstBins[1] >= 40, "both views hold the real bed's top");
+	// The steps and the views' difference against the plain slab's in the same place: the chest beside the bed's head, taller
+	// than the bed, shades the last eighth of a block by it from the lantern (a step of 0.3 seen from the second view, the
+	// slab's as well), a shadow of the place that the floor beside the bed does not have.
+	int slabBins;
+	double slabViews = shelfBedViews(&bed[1][0], &bed[1][1], 0, &slabBins);
+	printf("FURNITURE real models, bedroom: the slab in the bed's place, steps %.3f and %.3f, between the views %.3f\n", steps[1][0],
+	       steps[1][1], slabViews);
+	check(steps[0][0] < steps[1][0] + .01 && steps[0][1] < steps[1][1] + .01 && steps[0][0] < 1.5 * floorSteps + .02,
+	      "a real bed's top shows no step beyond a plain slab's in its place (and, away from the chest, the floor's)");
+	check(views < slabViews + .01 && views < 1.5 * floorViews + .05, "a real bed's top is lit the same from two views, as a plain slab in its place");
+	check(against[0] < 1.5 * floorViews + .02 && against[1] < 1.5 * floorViews + .02 && fabs(mean[0][0] / mean[1][0] - 1) < .03 &&
+	      fabs(mean[0][1] / mean[1][1] - 1) < .03, "a real bed's top is lit as a floor slab of its height in its place");
+	railReal = false;
+	// Cost: the village street and the bedroom, switch off (bodies) and on.
+	const simd_float3 street = {11, 12, 26};
+	for (int real = 0; real < 2; real++) {
+		railCost(s, g, e, scene, depth, p, cells, night, 2, street, real, "village street");
+		railCost(s, g, e, scene, depth, p, cells, night, 3, poseA, real, "bedroom");
+	}
+	printf("PASS furniture real models: shelves' backs and fronts and a bed's top lit as plain walls and floors in their place, "
+	       "the same from two views\n");
+}
+
+// Tilted faces (realModels, ShadeGiArchitecture.TILTED): a row of plates at y = 4, z = 7, each a model face tilted about x
+// from (y 4, z 7.7) to (y 5, z 7.3), normal (0, 0.4, 1) (21.8 degrees up), as a record pair; the raster sees them with the
+// +z guide it snaps such a face to (under 25.8 degrees). The sky is open above the row's top (skylight 1 from y 5 up, 0
+// below), its radiance the tracer's (giSkyRadiance: above the horizon, .35 + .65 times the height of the direction). A plate
+// takes the integral of it times the cosine over the half of its hemisphere above the horizon (tiltedSky, by quadrature), so
+// the tilted plates' traced light must be that integral's ratio for the two normals (1.53) times the flat ones', within 5%:
+// the receiver traces about the face's own normal (giTiltedReceiver). About the guide's +z, as before, it would be 1.
+typedef struct { double raw; long texels; } TiltedLight;
+static TiltedLight tiltedMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                                 GiCell *cells, GiParams *gp, bool tilt) {
+	int n = gp->info[0];
+	GiParams world = *gp;
+	world.sun[0] = world.sun[1] = world.sun[2] = 0;
+	p.sun = (simd_float4){0, 0, 0, 0};
+	p.sky = (simd_float4){.2f, .25f, .4f, 0};
+	// the templates: 0 the flat plate (one record), 1 the tilted one (two)
+	GiModelFace faces[3] = {
+		{.minimum = {0, 0, 16384}, .maximum = {32768, 32768, 16384}, .flags = 5, .material = 2},
+		{.minimum = {0, 0, 22938}, .maximum = {32768, 0, 22938}, .flags = 5 | 512, .material = 3},
+		{.minimum = {32768, 32768, 9830}, .maximum = {0, 32768, 9830}, .flags = 5 | 1024, .material = 3}};
+	uint32_t texel = 0xffbcbcbcu;
+	float slope = .4f / 1.16f;
+	GiDetail details[2] = {{.u = {1, 0, 0, 0}, .v = {0, 1, 0, 0}, .texture = {0, 1, 1, 0}, .mean = {.5f, .5f, .5f, 0}},
+	                       {.u = {1, 0, 0, 0}, .v = {0, 1 / 1.16f, -slope, 0}, .texture = {0, 1, 1, 0}, .mean = {.5f, .5f, .5f, 0}}};
+	check(mc_gi_details(g, details, 2, &texel, 1), "tilted plates' materials");
+	check(mc_gi_model_registry(g, faces, 3), "tilted plates' registry");
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				c->sky[0] = y >= 5 ? 1 : 0;
+				if (z == 7 && y == 4) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+					c->albedo[3] = 2;
+					c->sky[0] = 0;
+					c->sky[2] = -(float)((tilt ? 1 : 0) + 1);
+					c->sky[3] = tilt ? 2 : 1;
+				}
+			}
+	publishModels(g, cells, &world, faces, 3);
+	double faceCount, largest;
+	int sections;
+	railStats(g, &faceCount, &sections, &largest);
+	check(sections > 0 && faceCount > 0, "the plates' sections hold their faces");
+	// The raster: each pixel's nearest plate (the camera at the origin, the grid at p.grid), its depth, +z guide.
+	int w = (int)scene.width, h = (int)scene.height;
+	simd_float4x4 forward = simd_inverse(p.invViewProj);
+	id<MTLBuffer> m = [e->ctx->device newBufferWithLength:(size_t)w * h * 8 options:MTLResourceStorageModeShared];
+	id<MTLBuffer> zb = [e->ctx->device newBufferWithLength:(size_t)w * h * 4 options:MTLResourceStorageModeShared];
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			simd_float4 a = simd_mul(p.invViewProj, (simd_float4){(x + .5f) / w * 2 - 1, (y + .5f) / h * 2 - 1, .5f, 1});
+			simd_float3 d = simd_normalize(a.xyz / a.w), o = -p.grid.xyz;
+			float best = 1e30f;
+			for (int row = 4; row == 4; row++) {
+				// the plane z = 7 + c0 - k (y - row): tilted c0 .7, k .4; flat c0 .5, k 0
+				float c0 = tilt ? .7f : .5f, k = tilt ? .4f : 0;
+				float denom = d.z + k * d.y;
+				if (fabsf(denom) < 1e-7f) continue;
+				float t = (7 + c0 + k * row - o.z - k * o.y) / denom;
+				float yy = o.y + d.y * t, xx = o.x + d.x * t;
+				if (t > 0 && t < best && yy >= row && yy < row + 1 && xx >= 0 && xx < n) best = t;
+			}
+			_Float16 *v = (_Float16 *)m.contents + 4 * (x + y * w);
+			v[0] = v[1] = v[2] = .8f;
+			uint16_t guide = best < 1e29f ? (uint16_t)((5u << 11u) | 2047u) : 0;
+			memcpy(v + 3, &guide, sizeof guide);
+			float z = 1e-6f;
+			if (best < 1e29f) {
+				simd_float3 at = o + d * best;
+				simd_float4 clip = simd_mul(forward, (simd_float4){at.x + p.grid.x, at.y + p.grid.y, at.z + p.grid.z, 1});
+				z = clip.z / clip.w;
+			}
+			((float *)zb.contents)[x + y * w] = z;
+		}
+	id<MTLTexture> targets[3] = {s->material, s->rasterDepth, depth};
+	id<MTLBuffer> sources[3] = {m, zb, zb};
+	int bpp[3] = {8, 4, 4};
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	for (int i = 0; i < 3; i++)
+		[c copyFromBuffer:sources[i] sourceOffset:0 sourceBytesPerRow:(NSUInteger)w * bpp[i] sourceBytesPerImage:(NSUInteger)w * h * bpp[i]
+		       sourceSize:MTLSizeMake(w, h, 1) toTexture:targets[i] destinationSlice:0 destinationLevel:0
+		destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[c endEncoding];
+	_Float16 base[4] = {1, 1, 1, 1};
+	fill(e, s->replaced, base, 8);
+	finish(e);
+	[m release];
+	[zb release];
+	TiltedLight out = {0};
+	p.control = (simd_uint4){0, 2, 9700u + (tilt ? 31u : 0u), 1};
+	for (int f = 0; f < 64; f++) @autoreleasepool {
+		fill(e, scene, base, 8);
+		p.control.z++;
+		check(mc_gipixel_resolve(s, g, e, scene, depth, &p) >= 1, "tilted plates resolve");
+		p.control.w = 0;
+		if (f < 56) { finish(e); continue; }
+		float *raw = pixels(e, s->raw);
+		double sum = 0;
+		long count = 0;
+		for (uint32_t i = 0; i < s->w * s->h; i++)
+			if (raw[4 * i + 3] > .5f) { sum += .2126 * raw[4 * i] + .7152 * raw[4 * i + 1] + .0722 * raw[4 * i + 2]; count++; }
+		free(raw);
+		out.raw += (count ? sum / count : 0) / 8;
+		out.texels = count;
+	}
+	return out;
+}
+// The sky's irradiance on normal n: the integral of giSkyRadiance's shape over the upper hemisphere, times the cosine.
+static double tiltedSky(simd_double3 n) {
+	double sum = 0;
+	const int steps = 720;
+	for (int i = 0; i < steps / 4; i++) {
+		double lat = (i + .5) * (M_PI / 2) / (steps / 4); // elevation above the horizon
+		for (int j = 0; j < steps; j++) {
+			double lon = (j + .5) * 2 * M_PI / steps;
+			simd_double3 d = {cos(lat) * cos(lon), sin(lat), cos(lat) * sin(lon)};
+			double c = simd_dot(d, n);
+			if (c > 0) sum += (.35 + .65 * d.y) * c * cos(lat);
+		}
+	}
+	return sum;
+}
+static void checkTilted(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                        GiCell *cells, GiParams *gp) {
+	p.grid.xyz = -(simd_float3){8, 4.5f, 16};
+	TiltedLight flat = tiltedMeasure(s, g, e, scene, depth, p, cells, gp, false);
+	TiltedLight tilted = tiltedMeasure(s, g, e, scene, depth, p, cells, gp, true);
+	double expected = tiltedSky(simd_normalize((simd_double3){0, .4, 1})) / tiltedSky((simd_double3){0, 0, 1}), ratio = tilted.raw / fmax(flat.raw, 1e-9);
+	printf("FURNITURE tilted faces under a sky open above them: flat plates %.4f (%ld texels), tilted plates %.4f (%ld texels): %.3f "
+	       "times, against %.3f for their own normal and 1 for the guide's\n", flat.raw, flat.texels, tilted.raw, tilted.texels, ratio,
+	       expected);
+	check(flat.texels > 500 && tilted.texels > 500 && flat.raw > 1e-3, "the view holds the plates and the sky lights them");
+	check(fabs(ratio / expected - 1) < .05, "a receiver on a face not aligned to an axis is lit about its own normal");
+	printf("PASS furniture tilted faces: a receiver on a face not aligned to an axis is lit about its own normal\n");
 }

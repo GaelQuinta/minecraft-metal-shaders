@@ -556,6 +556,10 @@ static BOOL giFace(GiVertices *v, simd_float3 min, simd_float3 max, int axis, in
 typedef struct {
 	uint16_t minimum[3], maximum[3], flags, material;
 } GiModelFace;
+// A quad not aligned to an axis (ShadeGiArchitecture.TILTED, realModels): two records, the first flagged GI_TILTED with
+// its corners 0 and 1 in minimum and maximum, the next flagged GI_TILTED_NEXT with corners 2 and 3; direction bits the axis
+// nearest its normal. Its true normal is its material's plane (giModelNormal, ptgi_world_trace.metal).
+enum { GI_TILTED = 512, GI_TILTED_NEXT = 1024 };
 _Static_assert(sizeof(GiModelFace) == 16, "GI baked face ABI");
 // Only callers with one scene-wide model index space opt into face continuity.
 // The async build and previously published scenes retain their immutable copy.
@@ -643,8 +647,29 @@ static bool giModelQuads(GiVertices *v, const GiCell *cells, const uint16_t *ids
 		int p[3] = {cell & 15, (cell >> 4) & 15, cell >> 8};
 		for (int j = 0; j < count; j++) {
 			const GiModelFace *face = models + first + j;
-			if (((face->flags & 8) != 0) != cutout)
+			if (((face->flags & 8) != 0) != cutout || (face->flags & GI_TILTED_NEXT))
 				continue;
+			if (face->flags & GI_TILTED) {
+				if (pass != GiModelBlock)
+					continue;
+				if (j + 1 >= count || !(face[1].flags & GI_TILTED_NEXT) || face->material < 2 ||
+				    face->material - 2 >= detailCount)
+					return false;
+				if (!giFace(v, (simd_float3){0, 0, 0}, (simd_float3){1, 1, 1}, 0, 1, cell))
+					return false;
+				const uint16_t *corner[4] = {face->minimum, face->maximum, face[1].minimum, face[1].maximum};
+				simd_float4 q[4];
+				for (int k = 0; k < 4; k++)
+					q[k] = (simd_float4){p[0] + corner[k][0] * (1.f / 32768), p[1] + corner[k][1] * (1.f / 32768),
+					                     p[2] + corner[k][2] * (1.f / 32768), 0};
+				const int order[6] = {0, 1, 2, 0, 2, 3};
+				for (int k = 0; k < 6; k++)
+					v->data[v->count - 6 + k] = q[order[k]];
+				v->faces[v->count / 6 - 1] = (uint16_t)(cell | ((face->flags & 7) << 12) | 0x8000);
+				for (int k = 1; k <= 6; k++)
+					v->data[v->count - k].w = face->material;
+				continue;
+			}
 			unsigned direction = face->flags & 7;
 			bool plant = direction >= 6;
 			int pair = plant && cells[cell].faces[2][3] == 1 ? (face->flags >> 7) & 3 : GiUnpairedFace;

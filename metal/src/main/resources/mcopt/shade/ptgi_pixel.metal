@@ -180,7 +180,8 @@ static uint giBakedFace(float3 receiver, float3 donor, int3 voxel, float3 normal
 	device const ushort *records = reinterpret_cast<device const ushort *>(registry + 4) + 8 * first;
 	for (uint i = 0; i < count; i++) {
 		device const ushort *quad = records + 8 * i;
-		if ((quad[6] & 15u) != face || quad[axis] != quad[axis+3]) continue; // Exclude cutouts and diagonal plant geometry.
+		// Exclude cutouts, diagonal plant geometry and the two records of a tilted quad (giTiltedReceiver).
+		if ((quad[6] & 15u) != face || (quad[6] & 0x600u) || quad[axis] != quad[axis+3]) continue;
 		float plane = float(quad[axis]) / 32768.;
 		if (max(abs(lo[axis] - plane), abs(hi[axis] - plane)) > .002) continue;
 		constexpr float epsilon = 1. / 32768.;
@@ -188,6 +189,32 @@ static uint giBakedFace(float3 receiver, float3 donor, int3 voxel, float3 normal
 		    lo[v] >= float(quad[v]) / 32768. - epsilon && hi[v] <= float(quad[v+3]) / 32768. + epsilon) return first+i;
 	}
 	return ~0u;
+}
+
+// realModels: a receiver on a model face tilted less than the raster snaps (a lectern's desk, 22.5 degrees): its guide
+// carries the axis nearest the face's normal (the author's terrain shader snaps it, and stays as it is). The face's own
+// corners in the registry (a TILTED record pair, ShadeGiArchitecture) give its true normal, so the receiver traces about
+// that, from its own plane; its cells stay the ones found along the axis. Anything else keeps the guide's normal.
+static float3 giTiltedReceiver(float3 local, int3 voxel, float3 normal, device const GiCell &cell, device const uint *registry) {
+	if (cell.albedo.w != 2 || cell.sky.z >= 0 || cell.faces[0].w < 0) return normal;
+	uint first = uint(-cell.sky.z - 1), count = uint(cell.sky.w);
+	if (count < 2 || count > 96 || first >= registry[0] || count > registry[0] - first) return normal;
+	float3 a = local - float3(voxel);
+	device const ushort *records = reinterpret_cast<device const ushort *>(registry + 4) + 8 * first;
+	for (uint i = 0; i + 1 < count; i++) {
+		device const ushort *q = records + 8 * i;
+		if (!(q[6] & 0x200u)) continue;
+		float3 c0 = float3(q[0], q[1], q[2]) / 32768., c1 = float3(q[3], q[4], q[5]) / 32768., c3 = float3(q[11], q[12], q[13]) / 32768.;
+		float3 e1 = c1 - c0, e3 = c3 - c0, n = cross(e1, e3);
+		if (!(length(n) > 1e-8)) continue;
+		n = normalize(n);
+		float facing = dot(n, normal);
+		if (abs(facing) < .5 || abs(dot(a - c0, n)) > .004) continue;
+		float s = dot(a - c0, e1) / dot(e1, e1), t = dot(a - c0, e3) / dot(e3, e3);
+		if (s < -.01 || s > 1.01 || t < -.01 || t > 1.01) continue;
+		return facing < 0 ? -n : n;
+	}
+	return normal;
 }
 
 // A projection-only subpixel shift can move the last raster sample just
@@ -383,8 +410,12 @@ kernel void gi_pixel_trace(
 		if (valid) {
 			GiGeometry owner = geometry[chosen.instance_id];
 			uint index = owner.info[chosen.geometry_id] + (chosen.primitive_id >> 1);
-			valid = ((faces[index] >> 12) & 7u) >= 6u;
-			if (valid) {
+			uint code = (faces[index] >> 12) & 7u;
+			// realModels: a model face slanted beyond the raster's snapping (a potted plant's leaves, a hanging sign's chains,
+			// giTiltedReceiver) has a plant's guide too: its own geometric normal, and no sway.
+			bool tiltedModel = code < 6u && (faces[index] & 0x8000u) != 0;
+			valid = code >= 6u || tiltedModel;
+			if (valid && !tiltedModel) {
 				device const half *delta = (device const half *)(faces + uint(owner.info.w + 32 * index) + 14 +
 																 9 * (chosen.primitive_id & 1u));
 				float2 bary = chosen.triangle_barycentric_coord;
@@ -396,6 +427,8 @@ kernel void gi_pixel_trace(
 	}
 	if (valid && !guide.entity && !guide.plant)
 		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) != 2);
+	if (valid && !guide.entity && !guide.plant)
+		n = giTiltedReceiver(local, solid, n, cells[giIndex(uint3(solid), side)], modelRects);
 	// A fallback body's face is traced with bodyFaces 0, and with 1 only where no receiver beside it gives composition its
 	// light (giBodyNeighbour).
 	bool bodyFace = valid && !guide.entity && !guide.plant && giFallbackBody(cells[giIndex(uint3(solid), side)]);

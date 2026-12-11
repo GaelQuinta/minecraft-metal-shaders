@@ -83,4 +83,13 @@ Where item 14 stands (6 December 2026): in behind two test switches, off by defa
 | 19 | Reference / photo mode | Accumulate many paths on a still camera for screenshots. It doubles as ground truth for checking everything above. | 1 week |
 | 20 | Mod and pack compatibility | Modded block models and emission, resource reloads, and a documented way for packs to tune materials. | Ongoing |
 
+A known limit under item 20, not yet a problem: the baked-model registry that the real-models switch fills
+(`ShadeGiArchitecture`, `LIMIT`) addresses 65536 faces, 16 bits' worth. Every vanilla model in view at once takes
+roughly two thirds of that, so vanilla fits; a large mod pack, a resource pack with heavy models, or tinted models met
+in many biomes (baked once per tint colour) may not. When it fills, the game logs one line and further models keep
+their outline boxes, so nothing breaks, but those blocks lose their real geometry. The remedy, when it is needed, is
+20-bit addressing (about a million faces): a wider start index per traced cell, a table that grows on demand instead of
+being allocated whole, and an upload of what changed instead of the whole table. Lookups are by index, so the wider
+table costs nothing per ray. Nothing is implemented; measure a real mod pack first.
+
 Two judgement calls in the order: the readout is first because it is nearly free and unblocks tuning, and built-in materials (10) come after reflections, since they only matter once there is something for them to show.

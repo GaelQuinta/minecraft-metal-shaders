@@ -64,6 +64,22 @@ static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float
 		return linear * cell.faces[1].rgb;
 	return modelMaterial ? linear : clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
 }
+// A model face not aligned to an axis (realModels: a lectern's desk, a candle's wick, a potted plant's leaves) carries the
+// axis nearest its normal in its face code. Its true normal is the plane of its material's mapping (the u and v gradients
+// lie in the face), turned to that axis's side; for an axis-aligned face the plane is the axis and nothing changes. A plant
+// (faces[0].w < 0) has its own normal and is left alone. One detail record read per model hit, which shading reads anyway.
+static float3 giModelNormal(float3 axisNormal, uint model, device const GiCell &cell, device const GiDetail *details) {
+	if (model < 2 || cell.faces[0].w < 0) return axisNormal;
+	GiDetail m = details[model - 2];
+	float3 c = cross(m.u.xyz, m.v.xyz);
+	float l = length(c);
+	if (!(l > 1e-8)) return axisNormal;
+	c /= l;
+	// (the face code is the axis nearest the normal, so a tilted face's normal lies at least 1/sqrt(3) along it; a plane
+	// further off is no tilted face's: a mapping shared across faces, as the fixtures' one-texel materials are)
+	float facing = dot(c, axisNormal);
+	return abs(facing) > .9999 || abs(facing) < .577 ? axisNormal : facing < 0 ? -c : c;
+}
 struct GiLight {
 	float4 position, power, distribution, areaDistribution;
 };

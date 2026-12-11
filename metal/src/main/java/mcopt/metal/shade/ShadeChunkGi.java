@@ -45,9 +45,14 @@ final class ShadeChunkGi {
 	private static final long JUMP_SCAN_NS = 36_000_000, JUMP_WAIT_NS = 24_000_000, CATCH_UP_SCAN_NS = 6_000_000;
 	private static boolean catchUp, cameraKnown, scanningLit, jobAddsLight, addedLight;
 	private static double cameraX, cameraY, cameraZ;
-	private static boolean architecture = true, meadow, folded;
+	private static boolean architecture = true, meadow, folded, realModels;
 	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
 	private static int plantFaces;
+	// realModels (ShadeGiArchitecture.REAL_MODELS): the baked-model faces one section takes; past this, further models in it
+	// keep their shape or outline boxes (logged once).
+	private static final int MAX_MODEL_FACES_PER_SECTION = 32768;
+	private static int modelFaces;
+	private static boolean modelFacesLogged;
 	// Boxes of the fallback bodies (ShadeChunkGi.body) in one section: past this, further bodies in it stay out of the scene.
 	private static final int MAX_BODY_BOXES_PER_SECTION = 4096;
 	private static int bodyBoxes;
@@ -154,13 +159,21 @@ final class ShadeChunkGi {
 		boolean waterChanged = ShadeGiMaterials.updateWater();
 		boolean lampsChanged = ShadeGiMaterials.updateLamps(frame);
 		boolean captureModels = Live.b("mcopt.shade.ptgi.architecturalModels", true);
+		boolean real = Live.b(ShadeGiArchitecture.REAL_MODELS, false);
+		if (real != realModels) {
+			// Its templates hold tilted quads only with it on: the scene and every baked template start anew.
+			realModels = real;
+			close();
+			return;
+		}
 		boolean foldPlants = Live.b("mcopt.shade.ptgi.meadowPairs", true);
 		boolean capturePlants = Live.b(ShadeGiArchitecture.PLANT_KEY, false);
 		boolean dimensionLights = GiDimensions.updateLights(); // the switch's placed light colours
 		boolean glassChanged = ShadeGiMaterials.updateGlass(); // look.glassTint
 		if (glassChanged || dimensionLights ||capturePlants != meadow || (capturePlants && foldPlants != folded) || lightStrength != strength ||
-			pbrStrength != emission || waterChanged || lampsChanged || captureModels != architecture) {
+			pbrStrength != emission || waterChanged || lampsChanged || captureModels != architecture || real != realModels) {
 			architecture = captureModels;
+			realModels = real;
 			meadow = capturePlants;
 			folded = foldPlants;
 			lightStrength = strength;
@@ -263,7 +276,7 @@ final class ShadeChunkGi {
 		if (scanning == null) return false;
 		scanRevision = scanning.version;
 		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
-		cursor = boxCount = plantFaces = bodyBoxes = panes = 0;
+		cursor = boxCount = plantFaces = modelFaces = bodyBoxes = panes = 0;
 		scanningLit = false;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
@@ -282,18 +295,27 @@ final class ShadeChunkGi {
 			pos.set(ox+lx, oy+ly, oz+lz);
 			var model = (!architecture && !meadow) || block.isSolidRender() || block.isAir()
 							? null
-							: ShadeGiArchitecture.get(block, pos, architecture, meadow);
+							: ShadeGiArchitecture.get(block, pos, level, architecture, meadow, realModels);
 			boolean modeled = model != null && model.count() > 0;
 			if (modeled && model.plant()) {
 				modeled = plantFaces + model.count() <= MAX_PLANT_QUADS_PER_SECTION;
 				if (modeled)
 					plantFaces += model.count();
+			} else if (modeled && realModels) {
+				modeled = modelFaces + model.count() <= MAX_MODEL_FACES_PER_SECTION;
+				if (modeled)
+					modelFaces += model.count();
+				else if (!modelFacesLogged) {
+					modelFacesLogged = true;
+					System.out.println("[mcopt] PTGI real models: a section holds more than " + MAX_MODEL_FACES_PER_SECTION +
+						" model faces; the rest of its models keep their outline boxes");
+				}
 			}
 			float[] shape = modeled ? NO_SHAPE : shape(block, level, pos);
 			float sx = 0, sy = 0, sz = 0;
 			boolean bodied = false;
 			if (!modeled && shape.length == 0) {
-				float[] body = body(block);
+				float[] body = body(block, realModels && architecture);
 				if (body.length > 0 && bodyBoxes + body.length/6 <= MAX_BODY_BOXES_PER_SECTION) {
 					shape = body;
 					bodied = true;
@@ -402,12 +424,16 @@ final class ShadeChunkGi {
 	 * spawners, slime and honey: a full outline on a block that does not occlude; closed shulker boxes are kept), bars and
 	 * panes (any cross-connecting block but the fences above, which covers another mod's panes; also anything tagged c:glass_panes, and a glass-sounding block that does not occlude, such as another mod's glass slab), chains (two
 	 * crossed see-through planes: the solid 3/16 column of their outline, lit by the lantern hanging under it, put a dark
-	 * plate with a bright centre on the ceiling, where the chain itself casts next to nothing), rooted plants (the meadow models), the blocks ShadeGiArchitecture models (they keep its switch), and shapes
+	 * plate with a bright centre on the ceiling, where the chain itself casts next to nothing), rooted plants (the meadow models), the blocks ShadeGiArchitecture models (they keep its switch; with realModels one whose model was not baked takes its body, body(state, true)), and shapes
 	 * of more than MAX_BOXES boxes in both outline and collision. Always on with path tracing, as the shapes above are:
 	 * it is occlusion, not detail.
 	 */
 	static float[] body(BlockState state) {
-		if (state.isSolidRender() || state.isAir()) return NO_SHAPE;
+		return body(state, false);
+	}
+	/** realModels: a block of ShadeGiArchitecture.supports() whose model was not baked takes its body as any other. */
+	static float[] body(BlockState state, boolean realModels) {
+		if (state.isSolidRender() || state.isAir() || (!realModels && ShadeGiArchitecture.supports(state))) return NO_SHAPE;
 		return bodies.computeIfAbsent(state, ShadeChunkGi::outline);
 	}
 	// Another mod's block whose shape reads the world (a block entity, a neighbour) can throw in the empty world: no body for
@@ -423,7 +449,7 @@ final class ShadeChunkGi {
 		Block b = s.getBlock();
 		BlockGetter empty = EmptyBlockGetter.INSTANCE;
 		if (b instanceof LiquidBlock || b instanceof CrossCollisionBlock || b instanceof ChainBlock || b instanceof LeavesBlock || s.getLightEmission() > 0 ||
-			s.getRenderShape() != RenderShape.MODEL || ShadeGiArchitecture.supports(s) || ShadeFoliage.rootedPlant(s) ||
+			s.getRenderShape() != RenderShape.MODEL || ShadeFoliage.rootedPlant(s) ||
 			glassLike(s)) return NO_SHAPE;
 		VoxelShape collision = s.getCollisionShape(empty, BlockPos.ZERO), outline = s.getShape(empty, BlockPos.ZERO);
 		if (collision.isEmpty() || outline.isEmpty() ||
