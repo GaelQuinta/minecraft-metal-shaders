@@ -32,7 +32,7 @@ public final class ShadeGiTimings {
 	private static int frames;
 	private static String compact = "";
 	/** The GI_TRY switches tries() last saw (bits in its order) and their text. */
-	private static int triesSeen;
+	private static int triesSeen, budgetSeen = -1;
 	private static String triesText = "";
 
 	private ShadeGiTimings() {}
@@ -315,8 +315,11 @@ public final class ShadeGiTimings {
 			| (ShadePixelGi.youngPrior() > 0 ? 33554432 : 0) | (ShadePixelGi.youngPaths() != 0 ? 67108864 : 0)
 			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 134217728 : 0)
 			| (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 0 : 268435456); // on by default: named only when turned off
-		if (on != triesSeen) {
+		// the young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget), shown beside "paths": 0 no limit
+		int budget = (on & 67108864) != 0 ? Math.round(Live.f(ShadePixelGi.YOUNG_PATHS + ".budget", 0f, 0f, 100f)) : 0;
+		if (on != triesSeen || budget != budgetSeen) {
 			triesSeen = on;
+			budgetSeen = budget;
 			StringBuilder s = new StringBuilder(ShadeLang.t("prueba", "try"));
 			if ((on & 1) != 0) s.append(ShadeLang.t(" luces", " lights"));
 			if ((on & 4) != 0) s.append(ShadeLang.t(" filtro", " filter"));
@@ -343,7 +346,7 @@ public final class ShadeGiTimings {
 			if ((on & 8388608) != 0) s.append(ShadeLang.t(" translucidos", " translucent"));
 			if ((on & 16777216) != 0) s.append(ShadeLang.t(" hojas", " leaves"));
 			if ((on & 33554432) != 0) s.append(ShadeLang.t(" previa", " prior"));
-			if ((on & 67108864) != 0) s.append(ShadeLang.t(" caminos", " paths"));
+			if ((on & 67108864) != 0) s.append(ShadeLang.t(" caminos", " paths")).append(budget > 0 ? " " + budget + "%" : "");
 			if ((on & 134217728) != 0) s.append(ShadeLang.t(" caché", " cache"));
 			if ((on & 268435456) != 0) s.append(ShadeLang.t(" sin-calma", " no-clamp"));
 			triesText = on == 0 ? "" : s.toString();

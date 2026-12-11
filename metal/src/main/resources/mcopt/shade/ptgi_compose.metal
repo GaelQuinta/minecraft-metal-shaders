@@ -97,6 +97,12 @@ constant bool giStoreWaterLight [[function_constant(7)]];
 // mcopt.shade.ptgi.test.highlights: add the specular highlights gi_pixel_highlights wrote (ptgi_highlights.metal).
 constant bool giHighlightsSwitch [[function_constant(46)]];
 constant bool giHighlights = is_function_constant_defined(giHighlightsSwitch) && giHighlightsSwitch;
+// The MetalFX upscale trial (mc_gipixel_metalfx_upscale, mcgimetalfxupscale.h; replay only): 1, the scaler's output is the
+// light without its albedo at the render size; 2, it is the light with the trace grid's albedo, divided here by that of the
+// accepted taps. The taps still decide which pixels take traced light.
+constant int giUpscaledSwitch [[function_constant(90)]];
+constant int giUpscaled = is_function_constant_defined(giUpscaledSwitch) ? giUpscaledSwitch : 0;
+constant bool giUpscaledOn = giUpscaled != 0;
 struct GiComposed {
 	float4 scene [[color(0)]];
 	float4 waterLight [[color(1), function_constant(giStoreWaterLight)]];
@@ -207,6 +213,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
                                  texture2d<half, access::read> guideAlbedo [[texture(9)]],
                                  texture2d<uint, access::read> prepared [[texture(10), function_constant(giPackedTaps)]],
                                  texture2d<half, access::read> highlights [[texture(11), function_constant(giHighlights)]],
+                                 texture2d<half, access::read> upscaledLight [[texture(12), function_constant(giUpscaledOn)]],
                                  device const GiDetail *details [[buffer(6), function_constant(GI_MATERIALS)]],
                                  device const uint *texels [[buffer(7), function_constant(GI_MATERIALS)]]) {
 	GiGrid cells = giGrid(cellStorage);
@@ -375,6 +382,11 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	}
 	float weight = total > 1e-6 ? guide.coverage : 0;
 	float3 light = irradiance / max(reflectanceWeight, max(total, 1e-6) * (1./16384.)) * float3(mat.rgb) * gpu[44];
+	if (giUpscaledOn) {
+		float3 upscaled = max(float3(upscaledLight.read(xy).rgb), 0.0);
+		if (giUpscaled == 2) upscaled *= total / max(reflectanceWeight, max(total, 1e-6) * (1./16384.));
+		light = upscaled * float3(mat.rgb) * gpu[44];
+	}
 	if (p.settings.y == 1 || p.settings.y == 3)
 		return giComposeResult(float4(clamp(light * weight, 0.0, 60000.0), 1), light * weight);
 	if (p.settings.y == 2)

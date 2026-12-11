@@ -67,7 +67,8 @@ final class ShadeGiPage {
 			} else if (item == Row.BACK_TO_PRESET) {
 				row.add(new BackToPreset(screen));
 			} else if (item instanceof ShadeOption o) {
-				row.add(instance(o));
+				// the young paths' budget only while the young paths are on (mcopt.shade.ptgi.test.youngPaths)
+				if (o != ShadeGiOptions.YOUNG_BUDGET || ShadePixelGi.youngPaths() != 0) row.add(instance(o));
 			}
 			if (row.size() == 2) flush(list, row, options);
 		}

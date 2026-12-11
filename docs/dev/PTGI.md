@@ -13,7 +13,7 @@ GI requires the native shader pipeline and a Metal device reporting both hardwar
 | Preset | Same as shaders | Follows the shader preset (Performance, Balanced, Quality, Ultra), or picks one, or None; sets ray resolution, bounces, scene size, distant terrain and the effects it names together. A setting changed by hand stays and shows Custom; Back to preset undoes it ([levels](PTGI_ISOLATION.md#quality-levels-and-the-frame-budget)). |
 | Hold frame rate | Off | Lowers the ray resolution, then the costliest effect, while the Target FPS is missed. |
 | Scene size | the preset's (64 blocks) | Width of the near-world cube. Choose 32, 64 or 96 blocks to trade scene coverage for build and tracing cost. |
-| Ray resolution | the preset's (Auto without one) | Manual tiers are 25%, 33%, 40%, 50% and 100% of the world raster on each axis. Half resolution traces about a quarter of the locations. |
+| Ray resolution | the preset's (Auto without one) | Manual tiers are 25%, 33%, 37.5% (3/8, stored as 38), 40%, 42% (5/12), 50% and 100% of the world raster on each axis; "Hold frame rate" steps 42% and 37.5% down to the next of its own tiers (40% and 33%). Half resolution traces about a quarter of the locations. |
 | Rays per pixel | 1 (every preset) | Camera paths at each traced location, adjustable up to 8. Fractional settings distribute the extra paths across pixels and frames. |
 | Bounces | the preset's (2 without one) | Maximum number of surface bounces on a path, adjustable from 1 to 8. |
 | Denoiser | Automatic | Automatic (Metal compute), explicit Metal compute, or MetalFX. Denoise (Advanced) also exposes the unfiltered result when disabled. |

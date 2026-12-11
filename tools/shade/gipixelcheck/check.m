@@ -805,16 +805,20 @@ int main(int argc, char **argv) {
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc >= 4 && !strcmp(argv[3], "raw") ? 0 : argc >= 4 && !strcmp(argv[3], "compute") ? 2 : 1;
 		const char *divisor = argc > 4 ? argv[4] : "2";
-		bool twoFifths = !strcmp(divisor, "2.5");
+		bool twoFifths = !strcmp(divisor, "2.5"), fraction = strchr(divisor, '/') != NULL;
 		int numerator = twoFifths ? 2 : 1, denominator = twoFifths ? 5 : atoi(divisor);
-		check(twoFifths || (*divisor && !divisor[1] && denominator >= 1 && denominator <= 4),
-		      "trace divisor must be 1, 2, 2.5, 3 or 4");
+		// n/d: the trace grid as that share of each axis (5/12 and 3/8 are the 42% and 37.5% steps)
+		if (fraction) check(sscanf(divisor, "%d/%d", &numerator, &denominator) == 2 && numerator >= 1 && denominator >= numerator,
+		                    "trace share n/d with n <= d");
+		check(fraction || twoFifths || (*divisor && !divisor[1] && denominator >= 1 && denominator <= 4),
+		      "trace divisor must be 1, 2, 2.5, 3, 4 or a share n/d");
 		uint64_t extent = mc_gipixel_begin_scaled(s, &enc, w, h, w, h, numerator, denominator, 0);
 		check(extent != 0, "GI guides created");
 		int begin = s->denoiser ? 2 : 1;
 		printf("begin=%d %dx%d, trace grid %dx%d\n", begin, w, h, s->w, s->h);
 		fflush(stdout);
-		check(s->w == (int)ceil(w / atof(divisor)) && s->h == (int)ceil(h / atof(divisor)) &&
+		check(s->w == (int)(((int64_t)w * numerator + denominator - 1) / denominator) &&
+		      s->h == (int)(((int64_t)h * numerator + denominator - 1) / denominator) &&
 		      (extent >> 32) == (uint32_t)s->w && (uint32_t)extent == (uint32_t)s->h,
 		      "reported trace grid covers the full viewport");
 		int filteredMethod = (begin == 2 && neural != 2) ? 2 : 3;
@@ -1643,6 +1647,19 @@ int main(int argc, char **argv) {
 		uint64_t third = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 1, 3, 3);
 		finish(&enc);
 		check((third >> 32) == 66 && (uint32_t)third == 46 && s->reset, "33% after 40% clears history");
+		// The 42% (5/12) and 37.5% (3/8) steps: exact grids rounded up, and a live switch between steps restarts the history.
+		s->reset = 0;
+		uint64_t fiveTwelfths = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 5, 12, 3);
+		finish(&enc);
+		check((fiveTwelfths >> 32) == 83 && (uint32_t)fiveTwelfths == 58 && s->reset, "42% after 33% rounds up and clears history");
+		s->reset = 0;
+		uint64_t threeEighths = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 3, 8, 3);
+		finish(&enc);
+		check((threeEighths >> 32) == 74 && (uint32_t)threeEighths == 52 && s->reset, "37.5% after 42% rounds up and clears history");
+		s->reset = 0;
+		check(mc_gipixel_begin_scaled(s, &enc, 197, 137, 190, 133, 3, 8, 3) == threeEighths && !s->reset,
+		      "37.5% retains its grid and history during small DRS changes");
+		finish(&enc);
 		uint64_t lowGrid = mc_gipixel_begin_scaled(s,&enc,257,161,145,91,1,2,3);
 		finish(&enc);
 		for (int i=0; i<119; i++) {

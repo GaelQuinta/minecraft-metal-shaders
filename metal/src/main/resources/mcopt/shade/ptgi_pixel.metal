@@ -340,6 +340,17 @@ static float3 giLeaveBody(float3 origin, float3 n, int side, GiGrid cells, GiAcc
 	return origin;
 }
 
+// mcopt.shade.ptgi.test.youngPaths.budget: this frame's young texels (youngTally bit 128) and valid ones (bit 64), summed
+// into counts[0] and counts[1] for the next frames' share of added paths (mcgiyoung.h).
+kernel void gi_young_count(texture2d<uint, access::read> tally [[texture(0)]], device atomic_uint *counts [[buffer(0)]],
+                           uint2 xy [[thread_position_in_grid]]) {
+	uint v = all(xy < uint2(tally.get_width(), tally.get_height())) ? tally.read(xy).x : 0u;
+	uint young = simd_sum(uint((v & 128u) != 0)), valid = simd_sum(uint((v & 64u) != 0));
+	if (simd_is_first()) {
+		atomic_fetch_add_explicit(counts, young, memory_order_relaxed);
+		atomic_fetch_add_explicit(counts + 1, valid, memory_order_relaxed);
+	}
+}
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
@@ -529,7 +540,13 @@ kernel void gi_pixel_trace(
 		// every other frame of a settled one in a held view, unless the frame publishes an edit or the held light is traced
 		// apart (its direct light, which composition adds each frame, would be missing on the frames skipped).
 		// (moverBounds[86].w 1: the frames after a dynamic-resolution resize, already over budget, add none; mcgiyoung.h)
-		if (GI_YOUNG_PATHS && youngBefore < GI_YOUNG_FRAMES && p.moverBounds[86].w == 0) samples += GI_YOUNG_EXTRA * budget.count;
+		// (moverBounds[86].w below 0: mcopt.shade.ptgi.test.youngPaths.budget, each young texel takes its added paths with that
+		// chance, a hashed ticket per 8x8 tile (texels a SIMD group traces together, so a group either takes the added paths or
+		// does not) that changes every frame; the added paths are plain samples, so fewer of them bias nothing)
+		if (GI_YOUNG_PATHS && youngBefore < GI_YOUNG_FRAMES && p.moverBounds[86].w <= 0 &&
+		    (p.moverBounds[86].w == 0 || float(giHash((xy.x >> 3) * 73856093u ^ (xy.y >> 3) * 19349663u ^ p.control.z * 83492791u) >> 8) * (1. / 16777216.) <
+		                                     -p.moverBounds[86].w))
+			samples += GI_YOUNG_EXTRA * budget.count;
 		if (GI_YOUNG_SKIP && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
 		    changes.minimum.w <= 0 && changes.emitterMinimum.w <= 0 && all(abs(velocity - rasterJitter) < 1. / 64.) &&
 		    (((xy.x >> 3) + (xy.y >> 3) + p.control.z) & 1u) != 0) { // (whole 8x8 tiles, as SIMD groups trace together)

@@ -66,11 +66,13 @@ final class ShadeGiOptions {
 		false);
 
 	// ---- Quality
-	static final String[] SCALES = new String[] {"auto", "25", "33", "40", "50", "100"};
+	// (38 is 3/8 and 42 is 5/12 of each axis: ShadePixelGi.TraceScale)
+	static final String[] SCALES = new String[] {"auto", "25", "33", "38", "40", "42", "50", "100"};
 	static final ShadeOption SCALE = choice("mcopt.shade.ptgi.scale", "Resolución de rayos", "Ray resolution",
 		"Parte de la pantalla que se traza en cada eje. Más alta = luz más nítida y más lenta. Auto busca unos 500 000 píxeles trazados.",
 		"Share of the screen traced on each axis. Higher = sharper light and slower. Auto aims at about 500,000 traced pixels.",
-		SCALES, new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"}, new String[] {"Auto", "25%", "33%", "40%", "50%", "100%"},
+		SCALES, new String[] {"Auto", "25%", "33%", "37,5%", "40%", "42%", "50%", "100%"},
+		new String[] {"Auto", "25%", "33%", "37.5%", "40%", "42%", "50%", "100%"},
 		preset(GiBudget.SCALE, SCALES, 0));
 	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes", "Bounces",
 		"Cuántas veces rebota la luz. Más = salas más llenas de luz y más lento.", "How many times light bounces. More = fuller rooms and slower.", 1, 8,
@@ -115,6 +117,15 @@ final class ShadeGiOptions {
 	static final ShadeOption YOUNG_CLAMP = ShadeOption.toggle(ShadePixelGi.YOUNG_CLAMP, "Calmar luz nueva", "Calm new light",
 		"Menos puntos brillantes en las superficies recién descubiertas o tras reiniciarse la luz; se conserva la luz de cada fotograma. No con MetalFX. Coste bajo: unos 0,3 ms.",
 		"Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.", true);
+
+	// The young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget): shown only while the young paths are on (ShadeGiPage),
+	// read live; no pipeline is rebuilt and the lighting history is kept when it changes.
+	static final String[] YOUNG_BUDGETS = new String[] {"0", "20", "10", "5", "2"};
+	static final ShadeOption YOUNG_BUDGET = choice(ShadePixelGi.YOUNG_PATHS + ".budget", "Rayos extra", "Extra rays",
+		"Qué parte de la IMAGEN (no del número de rayos) puede llevar rayos extra cada fotograma donde algo acaba de aparecer; se reparten por turnos en pequeñas teselas. Menos = más rápido al girar; lo recién descubierto queda con algo de ruido un poco más.",
+		"How much of the PICTURE (not of the ray count) may take extra rays each frame where something was just revealed, granted in small tiles that take turns. Lower = faster while turning; newly revealed areas then stay noisy a little longer.",
+		YOUNG_BUDGETS, new String[] {"Sin límite", "20% imagen", "10% imagen", "5% imagen", "2% imagen"},
+		new String[] {"No limit", "20% of view", "10% of view", "5% of view", "2% of view"}, () -> 0);
 
 	// ---- Reflections
 	static final ShadeOption WATER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections", "Reflejos del agua", "Water reflections",
@@ -313,6 +324,7 @@ final class ShadeGiOptions {
 		EDGE_FADE,
 		DENOISER,
 		YOUNG_CLAMP,
+		YOUNG_BUDGET,
 		LIGHT_CACHE,
 	};
 	static final Object[] REFLECTION = {

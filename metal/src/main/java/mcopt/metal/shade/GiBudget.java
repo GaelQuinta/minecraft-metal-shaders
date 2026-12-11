@@ -152,6 +152,24 @@ final class GiBudget {
 		return LADDER.length - 1;
 	}
 
+	/**
+	 * The scale in percent after drops trace-scale steps down from percent (percent itself at 0). A scale between two rungs
+	 * (38 and 42, which the budget does not step to) goes to the rung below it first.
+	 */
+	static int ladderScale(int percent, int drops) {
+		if (drops <= 0) return percent;
+		int from = ladderIndex(percent);
+		if (LADDER[from] < percent) from--;
+		return LADDER[Math.min(from + drops, LADDER.length - 1)];
+	}
+
+	/** The rungs below a scale in percent: the trace-scale steps the budget has left. */
+	static int stepsBelow(int percent) {
+		int n = 0;
+		for (int rung : LADDER) if (rung < percent) n++;
+		return n;
+	}
+
 	// ---- the budget -------------------------------------------------------------------------------------------------------
 	/**
 	 * The band: lower while the frame runs over DOWN of the budget, restore a step only when the frame with it back is predicted

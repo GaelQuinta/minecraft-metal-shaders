@@ -92,6 +92,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # whole scene published for the landing frame keeps the floor it lights at 0.9 of settled or more. (youngcompare.h)
     step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_GROW=1 GI_YC_DOOR=1 GI_YC_GROW_ASSERT=1 GI_YOUNG_RUNS=2 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    # The young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget) at 5%: from the third frame after a reset the added paths
+    # stay within it, and the remedies keep the settled mean as without it.
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YC_BUDGET=5 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Entity lights (mcopt.shade.ptgi.test.entityLights): with nothing tagged the switch changes no frame; a light walking at mob
     # speed is followed within 4 frames, where it goes and where it left; a one-frame and a half-second flash light the wall
     # on their own frames, leave it at its level and shorten no history; 64 moving lights stay finite and lose no light.

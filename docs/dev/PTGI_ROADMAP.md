@@ -74,6 +74,8 @@ Where item 13 stands (6 December 2026): in behind two test switches, off by defa
 
 Where item 14 stands (6 December 2026): in behind two test switches, off by default and in no preset, governed by the author's Refraction and Caustics sliders. `mcopt.shade.ptgi.test.refraction` ("Traced refraction") bends the view through still water from above and from below (Snell's window and total internal reflection), shifts what is seen through clear glass blocks as a slab does, bends the sun at traced vertices and in the raster's shadows under water, and bends rays that leave water; about 0.8 ms with water filling the view. `mcopt.shade.ptgi.test.caustics` ("Traced caustics") makes the author's caustics follow the refracted sun and keep their mean light, at no cost. The fixtures check the bent view against Snell's law and the caustics' mean at every depth. Not yet: panes and flowing water (unchanged), and judging both in play.
 
+- Tried and rejected (11 December 2026): Apple's MetalFX denoised scaler as an upscaler from a smaller trace grid; measurements and what would change the verdict are in `PTGI_ISOLATION.md`, "MetalFX upscale (replay only)".
+
 ## Phase 4: long horizon
 
 | # | Feature | Why here | Effort |

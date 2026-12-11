@@ -53,6 +53,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
 			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			YOUNG_BUDGET = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_budget").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
@@ -121,7 +123,7 @@ public final class ShadePixelGi {
 	}
 
 	private enum TraceScale {
-		QUARTER(1, 4), THIRD(1, 3), TWO_FIFTHS(2, 5), HALF(1, 2), FULL(1, 1);
+		QUARTER(1, 4), THIRD(1, 3), THREE_EIGHTHS(3, 8), TWO_FIFTHS(2, 5), FIVE_TWELFTHS(5, 12), HALF(1, 2), FULL(1, 1);
 
 		private static final TraceScale[] AUTO_TIERS = {HALF, TWO_FIFTHS, THIRD};
 		private static final long AUTO_PIXEL_BUDGET = 500_000;
@@ -148,7 +150,9 @@ public final class ShadePixelGi {
 		return switch (Live.s("mcopt.shade.ptgi.scale", "auto")) {
 			case "25" -> TraceScale.QUARTER;
 			case "33" -> TraceScale.THIRD;
+			case "38" -> TraceScale.THREE_EIGHTHS; // 37.5%
 			case "40" -> TraceScale.TWO_FIFTHS;
+			case "42" -> TraceScale.FIVE_TWELFTHS; // 41.7%
 			case "100" -> TraceScale.FULL;
 			case "auto" -> TraceScale.automatic(width, height);
 			default -> TraceScale.HALF;
@@ -364,6 +368,8 @@ public final class ShadePixelGi {
 	// More paths where the history is young: true for both parts, or 1 (more paths on young texels), 2 (settled texels skip
 	// every other frame in a held view), 3 (both).
 	static final String YOUNG_PATHS = "mcopt.shade.ptgi.test.youngPaths";
+	// .budget: the largest percentage of trace texels that take the added young paths in a frame (0, the default: no limit);
+	// past it each young 8x8 tile takes them by a ticket that changes every frame (mcgiyoung.h). Read live.
 	// A published scene that grows around the one before it (the whole scene after the centre that a jump, a respawn or
 	// entering a world publishes first, a larger range) keeps the lighting history instead of restarting it: on by default,
 	// read live; false restarts it as before (PTGI_ISOLATION.md, test switches). Not when the larger scene adds a block that
@@ -726,6 +732,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
+			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_PATHS + ".budget", 0f, 0f, 100f) / 100f);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());

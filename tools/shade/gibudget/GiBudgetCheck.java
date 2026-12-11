@@ -119,6 +119,10 @@ public class GiBudgetCheck {
 				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
 		}
 		check(GiBudget.ladderIndex(100) == 0 && GiBudget.ladderIndex(45) == 2 && GiBudget.ladderIndex(10) == GiBudget.LADDER.length - 1, "ladder index");
+		// The player's 42% and 37.5% (38) sit between rungs: the first budget step lands on the rung below, the rungs keep theirs.
+		check(GiBudget.ladderScale(42, 0) == 42 && GiBudget.ladderScale(42, 1) == 40 && GiBudget.ladderScale(42, 2) == 33
+			&& GiBudget.ladderScale(38, 1) == 33 && GiBudget.ladderScale(38, 9) == 25 && GiBudget.ladderScale(50, 1) == 40
+			&& GiBudget.stepsBelow(42) == 3 && GiBudget.stepsBelow(50) == 3 && GiBudget.stepsBelow(25) == 0, "scales between the rungs");
 	}
 
 	/** The preset row's Custom: a knob the player set to a value the level does not give; a value equal to the level's follows it. */

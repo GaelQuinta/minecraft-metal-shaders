@@ -43,13 +43,21 @@
 //                                             held at full trace resolution under the reference image, PNGs and PFMs
 //                                             at 16, 64, 256, ... frames. GI_REFERENCE_FRAME (default the last),
 //                                             GI_REFERENCE_SAMPLES (frames, default 1024), GI_REFERENCE_OUT (directory)
+//   replay <shaders> <capture> grid           the composed frame of one held captured frame at the render size against
+//                                             converged references of it (replaygrid.h, GI_GRID_REFERENCE): error, error
+//                                             at edges, brightness, flicker, specks and sharpness, for comparing trace
+//                                             grids (GI_GRID) and denoisers (GI_FILTER, GI_METALFX_UPSCALE)
 //   replay <shaders> roundtrip [capture...]   synthetic scenes captured through the game's capture path and replayed
 //                                             bit for bit; each capture named is replayed against its scene made anew;
 //                                             and a held capture of two jitter periods looped against one of four
 //   replay <shaders> write <scene> <dir>      writes a synthetic capture (models, actors, held): the committed round trip
 //
 // GI_FILTER=compute  the temporal Metal compute filter (default); raw for none; game for the game's own choice, MetalFX
-//                     included, which is also the only setting that compares the filter and variant with the game's
+//                     included, which is also the only setting that compares the filter and variant with the game's;
+//                     metalfx for Apple's denoiser on any capture (macOS 26 or later; the compute filter where it has none)
+// GI_METALFX_UPSCALE=<1|2>  with GI_FILTER=metalfx, the scaler runs from the trace grid to the render size and composition
+//                     reads its output (mc_gipixel_metalfx_upscale: 1 feeds the light without its albedo, 2 with it);
+//                     GI_METALFX_JITTER=<x>,<y> gives it that jitter in trace texels instead of the grid's mean offset
 // GI_TRY=<mask>       run: ORs mask<<24 into control.x as check.m does. compare: side B has the bits, side A has none
 // GI_BOUNCES=<n>      at most n diffuse bounces instead of the captured setting (GI_SPP sets whole paths per texel)
 // GI_SEED=<n>         frame f uses sequence n+f instead of the captured one, for repeated statistics
@@ -73,7 +81,7 @@
 //                     captures from before the table carry none
 // GI_REFERENCE=1      every mode runs with the reference image on (mcopt.shade.ptgi.test.reference), e.g. stages for its cost
 // GI_METALFX_ENERGY=0 the MetalFX energy correction off (mcopt.shade.ptgi.test.metalfxEnergy, on by default as in the
-//                     game; with GI_FILTER=game, the only setting that runs MetalFX)
+//                     game; with GI_FILTER=game or metalfx, the settings that run MetalFX)
 // GI_HASH=1           print a hash of every frame's raw radiance (colour only), filtered image and composed frame, for
 //                     bit-for-bit comparisons between builds
 // GI_MEANS=1          run: after the statistics, the filtered image's mean against the raw image's over the same frames
@@ -406,6 +414,7 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	// GI_YOUNG_CLAMP=<strength> (youngClamp, on at 1 in the game), GI_GLASS=<scale> (the glass mirror at that scale),
 	// GI_REFLECT_ACTORS=1 (mobs in the mirrors).
 	if (getenv("GI_YOUNG_PATHS")) mc_gipixel_young_paths(d->s, atoi(getenv("GI_YOUNG_PATHS")));
+	if (getenv("GI_YOUNG_BUDGET")) mc_gipixel_young_budget(d->s, (float)atof(getenv("GI_YOUNG_BUDGET")) / 100); // youngPaths.budget, percent
 	if (getenv("GI_YOUNG_CLAMP")) mc_gipixel_young_clamp(d->s, (float)atof(getenv("GI_YOUNG_CLAMP")));
 	if (getenv("GI_GLASS")) {
 		mc_gipixel_glass_reflections(d->s, 1);
@@ -432,6 +441,12 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	// GI_REFERENCE=1: every mode runs with the reference image on (mcgireference.h), as the game's test switch does.
 	if (envNumber("GI_REFERENCE", 0) > 0) mc_gipixel_reference(d->s, 1);
 	if (getenv("GI_METER")) mc_gipixel_flicker_configure(d->s, 1, 0);
+	if (getenv("GI_METALFX_UPSCALE")) mc_gipixel_metalfx_upscale(d->s, atoi(getenv("GI_METALFX_UPSCALE")));
+	if (getenv("GI_METALFX_JITTER")) {
+		float x = 0, y = 0;
+		check(sscanf(getenv("GI_METALFX_JITTER"), "%f,%f", &x, &y) == 2, "GI_METALFX_JITTER: <x>,<y>");
+		mc_gipixel_metalfx_jitter(d->s, 1, x, y);
+	}
 	d->scene = d->materials = d->far_ = -1;
 	d->heldScene = d->heldFar = -1;
 }
@@ -682,7 +697,10 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 	if (!strcmp(filter, "compute") || !strcmp(filter, "raw")) {
 		allocation |= 2;
 		denoise = !strcmp(filter, "raw") ? 0 : 2;
-	} else check(!strcmp(filter, "game"), "GI_FILTER: compute, raw or game");
+	} else if (!strcmp(filter, "metalfx")) {
+		allocation &= ~2;
+		denoise = 1;
+	} else check(!strcmp(filter, "game"), "GI_FILTER: compute, raw, metalfx or game");
 	// GI_GRID=<numerator>/<denominator>: trace at another fraction of the captured render size (the game's 480x300 at a
 	// 960x600 render is 1/2); the guides stay at render size, as in the game.
 	const char *grid = getenv("GI_GRID");
@@ -1316,6 +1334,7 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 	sideOpen(r, &sides[0], NULL, nil);
 	sideOpen(r, &sides[1], NULL, r->sourceB);
 	if (getenv("GI_YOUNG_PATHS_B")) mc_gipixel_young_paths(sides[1].s, atoi(getenv("GI_YOUNG_PATHS_B")));
+	if (getenv("GI_YOUNG_BUDGET_B")) mc_gipixel_young_budget(sides[1].s, (float)atof(getenv("GI_YOUNG_BUDGET_B")) / 100);
 	if (getenv("GI_BOUNCE_LENDERS_B")) mc_gipixel_reservoir_limits(sides[1].s, -1, -1, atoi(getenv("GI_BOUNCE_LENDERS_B")));
 	if (getenv("GI_YOUNG_CLAMP_B")) mc_gipixel_young_clamp(sides[1].s, (float)atof(getenv("GI_YOUNG_CLAMP_B")));
 	if (getenv("GI_REFLECT_ACTORS_B")) mc_gipixel_reflection_actors(sides[1].s, atoi(getenv("GI_REFLECT_ACTORS_B")));
@@ -2169,6 +2188,7 @@ static int modeSteady(Replay *r, NSString *dir) {
 
 #include "replaynoise.h"
 #include "replayreference.h"
+#include "replaygrid.h"
 
 int main(int argc, char **argv) {
 	@autoreleasepool {
@@ -2201,7 +2221,8 @@ int main(int argc, char **argv) {
 		if (!strcmp(what, "cacheerror")) return modeCacheError(&r, dir);
 		if (!strcmp(what, "energychroma")) return modeEnergyChroma(&r, dir);
 		if (!strcmp(what, "reference")) return modeReference(&r, dir);
-		check(!strcmp(what, "run"), "mode: run, compare, check, cycle, usable, specks, trend, steady, noise, stages, reference or noiseref");
+		if (!strcmp(what, "grid")) return modeGrid(&r, dir);
+		check(!strcmp(what, "run"), "mode: run, compare, check, cycle, usable, specks, trend, steady, noise, stages, reference, grid or noiseref");
 		return modeRun(&r, dir);
 	}
 }

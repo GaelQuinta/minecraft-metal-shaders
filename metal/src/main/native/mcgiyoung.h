@@ -37,6 +37,38 @@ void mc_gipixel_young_prior_image(GiPixel *s, id<MTLTexture> image) {
 void mc_gipixel_young_paths(GiPixel *s, int mode) {
 	if (s) s->youngPaths = (uint32_t)mode & 3u;
 }
+// mcopt.shade.ptgi.test.youngPaths.budget: at most this share (0 to 1) of the valid trace texels take the added young paths in
+// a frame; 0 (the default) none is set and every young texel takes them, as before. From the young and valid counts of two
+// frames back (gi_young_count, shared buffers in a ring of three, so the read never waits), each young texel takes them with
+// the chance budget x valid / young (a hashed ticket per 8x8 tile that changes every frame, in the trace: a SIMD group
+// takes the added paths together or not at all), so every young texel gets its turn; the added paths are plain samples, so
+// taking fewer biases nothing. The counts are two frames old: on the first two frames of a sudden reveal (a fast turn, a cut)
+// the chance is still the one from before it, usually no limit, and the budget binds from the third frame; during a steady
+// turn it binds every frame.
+void mc_gipixel_young_budget(GiPixel *s, float share) {
+	if (s) s->youngBudget = isfinite(share) && share > 0 ? fminf(share, 1) : 0;
+}
+// The chance for this frame (0: no limit), before the trace.
+static float giYoungBudgetChance(GiPixel *s) {
+	if (!(s->youngBudget > 0) || !s->youngCounts[(s->youngCountFrame + 1) % 3]) return 0;
+	const uint32_t *c = s->youngCounts[(s->youngCountFrame + 1) % 3].contents; // written two frames ago
+	if (!c[0] || !c[1]) return 0;
+	float chance = s->youngBudget * (float)c[1] / (float)c[0];
+	return chance >= 1 ? 0 : fmaxf(chance, 1e-4f);
+}
+// After the trace, in its encoder: count this frame's young and valid texels into the ring's next buffer.
+static void giYoungBudgetCount(GiPixel *s, id<MTLComputeCommandEncoder> c) {
+	if (!(s->youngBudget > 0) || !s->youngTally || !s->youngCount) return; // (the kernel is built with the tracer)
+	s->youngCountFrame = (s->youngCountFrame + 1) % 3;
+	id<MTLBuffer> b = s->youngCounts[s->youngCountFrame];
+	if (!b) b = s->youngCounts[s->youngCountFrame] = [s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	memset(b.contents, 0, 8);
+	[c memoryBarrierWithScope:MTLBarrierScopeTextures];
+	[c setComputePipelineState:s->youngCount];
+	[c setTexture:s->youngTally atIndex:0];
+	[c setBuffer:b offset:0 atIndex:0];
+	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+}
 static void giYoungRelease(GiPixel *s) {
 	[s->youngTally release];
 	s->youngTally = nil;

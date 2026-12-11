@@ -537,7 +537,9 @@
   "96 blocks": "96 格",
   "25%": "25%",
   "33%": "33%",
+  "37.5%": "37.5%",
   "40%": "40%",
+  "42%": "42%",
   "100%": "100%",
   "Rays per pixel": "每像素光线数",
   "Automatic and Compute use the mod's Metal temporal filter, the faster one and the only one that keeps Fire and flashes trail-free. MetalFX uses Apple's filter, with different noise and detail handling.": "自动和计算模式使用模组的 Metal 时域滤波器，它更快，也是唯一能让“火焰与闪光”不留拖影的滤波器。MetalFX 模式使用 Apple 的滤波器，对噪点和细节的处理有所不同。",
@@ -785,5 +787,12 @@
   "ready": "就绪",
   "shaders ready": "着色器就绪",
   "Light cache": "光照缓存",
-  "Keeps the light at block faces across frames: reflections and the bounce take it where it has settled. With its bounce part. Low cost.": "在帧之间保存方块面上的光照：反射和反弹在其稳定处直接使用。包含其反弹部分。开销低。"
+  "Keeps the light at block faces across frames: reflections and the bounce take it where it has settled. With its bounce part. Low cost.": "在帧之间保存方块面上的光照：反射和反弹在其稳定处直接使用。包含其反弹部分。开销低。",
+  "No limit": "不限",
+  "Extra rays": "额外光线",
+  "20% of view": "画面20%",
+  "10% of view": "画面10%",
+  "5% of view": "画面5%",
+  "2% of view": "画面2%",
+  "How much of the PICTURE (not of the ray count) may take extra rays each frame where something was just revealed, granted in small tiles that take turns. Lower = faster while turning; newly revealed areas then stay noisy a little longer.": "每帧画面（而非光线数量）中有多少可以在刚显露的地方获得额外光线，以小块轮流分配。越低转身时越快；刚显露的区域会稍久一些保持噪点。"
 }

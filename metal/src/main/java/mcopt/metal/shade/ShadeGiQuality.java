@@ -136,8 +136,7 @@ final class ShadeGiQuality {
 		for (int i = 0; i < N; i++) {
 			String want = base[i];
 			if (i == GiBudget.SCALE && scaleDrops > 0) {
-				int from = GiBudget.ladderIndex(scalePercent(base[i], autoPercent));
-				want = Integer.toString(GiBudget.LADDER[Math.min(from + scaleDrops, GiBudget.LADDER.length - 1)]);
+				want = Integer.toString(GiBudget.ladderScale(scalePercent(base[i], autoPercent), scaleDrops));
 			} else if (i >= GiBudget.FEATURE0 && (dropped & 1 << (i - GiBudget.FEATURE0)) != 0) want = "false";
 			write(i, want);
 		}
@@ -221,11 +220,11 @@ final class ShadeGiQuality {
 		for (int f = 0; f < GiBudget.FEATURES; f++)
 			if (on(base[GiBudget.FEATURE0 + f], f) && (f != GiBudget.GLASS && f != GiBudget.PLAYER || water)) droppable |= 1 << f;
 		droppable &= ~state.dropped();
-		int from = GiBudget.ladderIndex(scalePercent(base[GiBudget.SCALE], autoPercent));
-		int at = Math.min(from + state.scaleDrops(), GiBudget.LADDER.length - 1);
-		int steps = GiBudget.LADDER.length - 1 - at;
-		float next = steps > 0 ? (float) GiBudget.LADDER[at + 1] / GiBudget.LADDER[at] : 1f;
-		float up = at > from ? (float) GiBudget.LADDER[at] / GiBudget.LADDER[at - 1] : 1f;
+		int percent = scalePercent(base[GiBudget.SCALE], autoPercent), drops = state.scaleDrops();
+		int at = GiBudget.ladderScale(percent, drops);
+		int steps = GiBudget.stepsBelow(at);
+		float next = steps > 0 ? (float) GiBudget.ladderScale(percent, drops + 1) / at : 1f;
+		float up = drops > 0 ? (float) at / GiBudget.ladderScale(percent, drops - 1) : 1f;
 		var room = new GiBudget.Room(steps, next * next, up * up, droppable, worldCanLower(), loading());
 		state = GiBudget.step(state, new GiBudget.Measure(frame, stages[ShadeGiTimings.TRACE], features), budget, room);
 	}
@@ -261,8 +260,8 @@ final class ShadeGiQuality {
 		if (fps <= 0) fps = mcopt.metal.shade.taa.TaaConfig.drsFps();
 		s.append(String.format(Locale.ROOT, ShadeLang.t(" · objetivo %d fps", " · budget %d fps"), fps));
 		if (state.scaleDrops() > 0) {
-			int from = GiBudget.ladderIndex(scalePercent(base[GiBudget.SCALE], autoPercent));
-			s.append(ShadeLang.t(" · rayos ", " · rays ")).append(GiBudget.LADDER[Math.min(from + state.scaleDrops(), GiBudget.LADDER.length - 1)]).append('%');
+			s.append(ShadeLang.t(" · rayos ", " · rays ")).append(GiBudget.ladderScale(scalePercent(base[GiBudget.SCALE], autoPercent), state.scaleDrops()))
+				.append('%');
 		}
 		int dropped = state.dropped();
 		if (dropped != 0) {

@@ -209,6 +209,12 @@ typedef struct {
 	bool energyOn;
 	id<MTLComputePipelineState> energyTilesPipeline, energyApplyPipeline;
 	id<MTLBuffer> energyTiles;
+	// The MetalFX upscale trial (mcgimetalfxupscale.h, replay only): the feed asked for and the one allocated (0 off)
+	int upscaleWanted, upscaleAllocated, upscaleW, upscaleH;
+	bool upscaleComposed, upscaleJitterSet; // this frame composes from the upscaled image; the jitter is overridden
+	float upscaleJitter[2], upscaleOffset[2];
+	id<MTLTexture> upscaled, unlit, white;
+	id<MTLComputePipelineState> unlitPipeline;
 	int lightMemoryReady;
 	// GI_TRY_BOUNCE_REUSE: per-texel remembered secondary hit points in grid-local coordinates, the
 	// sampling and the learning memory side by side (64 bytes per traced texel over both textures).
@@ -236,6 +242,11 @@ typedef struct {
 	// youngResized: giPixelBegin's dynamic-resolution resize, seen by the next schedule; youngQuiet the frames left after
 	// it without the added paths, youngQuieted this frame is one of them (giYoungSchedule).
 	bool youngResized, youngQuieted;
+	// mcopt.shade.ptgi.test.youngPaths.budget (mcgiyoung.h): the share, the counts' ring and its kernel (built with the tracer).
+	float youngBudget;
+	id<MTLBuffer> youngCounts[3];
+	int youngCountFrame;
+	id<MTLComputePipelineState> youngCount;
 	int youngQuiet;
 	bool lightEditsWanted; // GI_TEST_LIGHT_EDITS in this frame's control word (giPixelTrace)
 	// The last light edit's cells and the frames since, to tell a lamp on a clock from one switched once.
@@ -502,6 +513,7 @@ typedef struct GiFlicker GiFlicker;
 #include "mcgiflicker.h"
 static int giRaySync; // (defined with GI_RAY_SYNC below)
 #include "mcgimetalfxenergy.h"
+#include "mcgimetalfxupscale.h"
 static void giRoughReleaseImages(struct GiRough *r); // mcgirough.h
 static void giReservoirsReleaseImages(struct GiReservoirs *r); // mcgireservoirs.h
 static void giReservoirsFree(GiPixel *s);
@@ -596,6 +608,7 @@ static void giPixelReleaseImages(GiPixel *s) {
 	s->output = nil;
 	[s->denoiser release];
 	s->denoiser = nil;
+	giUpscaleRelease(s);
 	s->w = s->h = 0;
 	s->reset = 1;
 	s->hasLighting = 0;
@@ -1000,11 +1013,12 @@ typedef struct GiComposeVariant {
 } GiComposeVariant;
 // Its key: bit 0 wet, 1 packed, 2 highlights, 3 materials, 4 look emitters, 5 to 28 the pixel format; or one of the rough
 // reflections' pipelines (constant 51): their composition (with bit 3 and the format), filter kernels.
-enum { GI_ROUGH_SPATIAL_KEY = 1u << 29, GI_ROUGH_TEMPORAL_KEY = 1u << 30, GI_ROUGH_COMPOSE_KEY = 1u << 31 };
+enum { GI_ROUGH_SPATIAL_KEY = 1u << 29, GI_ROUGH_TEMPORAL_KEY = 1u << 30, GI_ROUGH_COMPOSE_KEY = 1u << 31, GI_UPSCALE_KEY = 3u << 27 };
 static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 	uint32_t key = v->key;
 	bool wet = key & 1, packed = (key >> 1) & 1, highlights = (key >> 2) & 1, materials = (key >> 3) & 1, look = (key >> 4) & 1;
-	MTLPixelFormat format = (MTLPixelFormat)((key & ~(GI_ROUGH_SPATIAL_KEY | GI_ROUGH_TEMPORAL_KEY | GI_ROUGH_COMPOSE_KEY)) >> 5);
+	int upscale = (int)((key & GI_UPSCALE_KEY) >> 27);
+	MTLPixelFormat format = (MTLPixelFormat)((key & ~(GI_ROUGH_SPATIAL_KEY | GI_ROUGH_TEMPORAL_KEY | GI_ROUGH_COMPOSE_KEY | GI_UPSCALE_KEY)) >> 5);
 	NSError *error = nil;
 	if (key & (GI_ROUGH_SPATIAL_KEY | GI_ROUGH_TEMPORAL_KEY | GI_ROUGH_COMPOSE_KEY)) {
 		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
@@ -1026,13 +1040,14 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 		return;
 	}
 	id<MTLFunction> fragment = wet ? s->wetFs : s->fs;
-	if (packed || highlights || materials || look) {
+	if (packed || highlights || materials || look || upscale) {
 		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
 		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		[constants setConstantValue:&packed type:MTLDataTypeBool atIndex:12];
 		if (highlights) [constants setConstantValue:&highlights type:MTLDataTypeBool atIndex:46];
 		if (materials) [constants setConstantValue:&materials type:MTLDataTypeBool atIndex:58];
 		if (look) [constants setConstantValue:&look type:MTLDataTypeBool atIndex:61];
+		if (upscale) [constants setConstantValue:&upscale type:MTLDataTypeInt atIndex:90];
 		fragment = [[s->rayLibrary newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&error] autorelease];
 	}
 	id<MTLRenderPipelineState> pipeline = nil;
@@ -1116,6 +1131,8 @@ void mc_gipixel_free(GiPixel *s) {
 	for (int i = 0; i < 32; i++) [s->filter.temporalVariant[i] release];
 	[s->filter.youngExcessSkip release];
 	[s->youngTally release];
+	for (int i = 0; i < 3; i++) [s->youngCounts[i] release];
+	[s->youngCount release];
 	[s->material release];
 	[s->rasterDepth release];
 	[s->replaced release];
@@ -1139,6 +1156,7 @@ void mc_gipixel_free(GiPixel *s) {
 	giEnergyFree(s);
 	[s->energyTilesPipeline release];
 	[s->energyApplyPipeline release];
+	[s->unlitPipeline release];
 	giReferenceFree(s);
 	giReservoirsFree(s);
 	giRoughRelease(s);
@@ -1251,6 +1269,9 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->farBandFunction = [lib newFunctionWithName:@"gi_far_band" constantValues:plain error:&e];
 		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
 		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
+		// mcopt.shade.ptgi.test.youngPaths.budget's count (mcgiyoung.h): built here with the tracer, off the render thread.
+		id<MTLFunction> youngCount = [[lib newFunctionWithName:@"gi_young_count"] autorelease];
+		if (youngCount) s->youngCount = [device newComputePipelineStateWithFunction:youngCount error:NULL];
 		id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
 		if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:&e];
 		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -1426,8 +1447,9 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 			MTLFXTemporalDenoisedScalerDescriptor *d = [[MTLFXTemporalDenoisedScalerDescriptor new] autorelease];
 			d.inputWidth = w;
 			d.inputHeight = h;
-			d.outputWidth = w;
-			d.outputHeight = h;
+			// (the upscale trial: the render size, mcgimetalfxupscale.h)
+			d.outputWidth = s->upscaleWanted ? s->renderW : w;
+			d.outputHeight = s->upscaleWanted ? s->renderH : h;
 			d.colorTextureFormat = MTLPixelFormatRGBA16Float;
 			d.depthTextureFormat = MTLPixelFormatR32Float;
 			d.motionTextureFormat = MTLPixelFormatRG16Float;
@@ -1452,6 +1474,12 @@ static GiGuideUsage giCreateDenoiser(GiPixel *s, int w, int h) {
 			usage.depth = denoiser.depthTextureUsage;
 			usage.mask = denoiser.denoiseStrengthMaskTextureUsage;
 			usage.output = denoiser.outputTextureUsage;
+			if (denoiser && s->upscaleWanted && !giUpscaleAllocate(s, w, h, usage.raw, usage.diffuse, usage.output)) {
+				[s->denoiser release];
+				s->denoiser = nil;
+				giUpscaleRelease(s);
+				return (GiGuideUsage){0};
+			}
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
 			if (@available(macOS 27.0, *))
 				usage.reactive = denoiser.reactiveMaskTextureUsage;
@@ -1524,11 +1552,15 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 		// its material textures. Rendering attachments retain their current lifetime.
 		bool skipMetalFX = (allocationFlags & 2) != 0;
 		bool resized = s->w != w || s->h != h || !s->raw || skipMetalFX != s->skipMetalFX;
+		// (the upscale trial: its feed, or the render size its output has, changed; mcgimetalfxupscale.h)
+		if (!skipMetalFX && (s->upscaleWanted != s->upscaleAllocated || (s->upscaled && (s->upscaleW != rw || s->upscaleH != rh))))
+			resized = true;
 		if (resized) s->youngResized = dynamicGrid && (s->w != w || s->h != h); // (mcgiyoung.h, youngPaths)
 		if (resized) {
 			giPixelReleaseImages(s);
 			s->skipMetalFX = skipMetalFX;
 			GiGuideUsage usage = skipMetalFX ? (GiGuideUsage){0} : giCreateDenoiser(s, w, h);
+			s->upscaleAllocated = skipMetalFX ? 0 : s->upscaleWanted;
 			MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 			// MetalFX reports its exact required usage. Constant material guides are cleared at allocation. The trace kernel writes the remaining guides.
 			s->raw = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h, rw | usage.raw, @"GI noisy linear radiance");
@@ -1570,6 +1602,12 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 			fixed.colorAttachments[1].loadAction=MTLLoadActionClear;
 			fixed.colorAttachments[1].storeAction=MTLStoreActionStore;
 			fixed.colorAttachments[1].clearColor=MTLClearColorMake(1,1,1,1);
+			if (s->white) { // (the upscale trial's white albedo)
+				fixed.colorAttachments[2].texture=s->white;
+				fixed.colorAttachments[2].loadAction=MTLLoadActionClear;
+				fixed.colorAttachments[2].storeAction=MTLStoreActionStore;
+				fixed.colorAttachments[2].clearColor=MTLClearColorMake(1,1,1,1);
+			}
 			id<MTLRenderCommandEncoder> clear=[cb renderCommandEncoderWithDescriptor:fixed];
 			clear.label=@"GI initialize constant denoiser guides";
 			[clear endEncoding];
@@ -1925,6 +1963,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// mcopt.shade.ptgi.test.youngPaths (mcgiyoung.h): the path budget by history length.
 	s->youngSchedule = giYoungSchedule(s, p, filterEdits, giPixelLightingChanged(s, p), reuse);
 	if (s->youngSchedule && s->youngQuieted) traceParams.moverBounds[86].w = 1; // (the frames after a resize: no added paths)
+	else if (s->youngSchedule & GI_RAY_YOUNG_PATHS) traceParams.moverBounds[86].w = -giYoungBudgetChance(s); // (0: no budget)
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI per-pixel hardware paths";
@@ -2216,6 +2255,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
 	}
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	if (s->youngSchedule & GI_RAY_YOUNG_PATHS) giYoungBudgetCount(s, c);
 	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
 		bool requested = p->lightDir.w > 1.5f && p->settings.z > .5f && p->settings.y != 3;
 		if (!requested && s->mirrorIrradiance[0])
@@ -3478,16 +3518,18 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 	if (@available(macOS 26.0, *)) {
 		if (method == 2) {
 			id<MTLFXTemporalDenoisedScaler> d = s->denoiser;
-			d.colorTexture = s->raw;
+			// (the upscale trial: to the render size, feed 1 without the albedo; mcgimetalfxupscale.h)
+			bool up = s->upscaled != nil, unlit = up && s->upscaleAllocated == 1 && giUpscaleUnlit(s, cb);
+			d.colorTexture = unlit ? s->unlit : s->raw;
 			d.depthTexture = s->depth;
 			d.motionTexture = s->motion;
-			d.diffuseAlbedoTexture = s->diffuse;
+			d.diffuseAlbedoTexture = unlit ? s->white : s->diffuse;
 			d.specularAlbedoTexture = s->specular;
 			d.normalTexture = s->normal;
 			d.roughnessTexture = s->roughness;
 			d.denoiseStrengthMaskTexture = s->mask;
 			d.reactiveMaskTexture = s->reactive;
-			d.outputTexture = s->output;
+			d.outputTexture = up ? s->upscaled : s->output;
 			d.exposureTexture = s->exposure;
 			d.preExposure = 1;
 			d.depthReversed = YES;
@@ -3495,8 +3537,8 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 			d.motionVectorScaleY = 1;
 			// Denoise the current raster grid 1:1. Its full jitter is included in motion. The existing TAA
 			// remains responsible for antialiasing/upscaling the composed scene, so no second unjitter occurs.
-			d.jitterOffsetX = 0;
-			d.jitterOffsetY = 0;
+			d.jitterOffsetX = !up ? 0 : s->upscaleJitterSet ? s->upscaleJitter[0] : -s->upscaleOffset[0];
+			d.jitterOffsetY = !up ? 0 : s->upscaleJitterSet ? s->upscaleJitter[1] : -s->upscaleOffset[1];
 			d.shouldResetHistory = s->lastReset;
 			d.worldToViewMatrix = p->view;
 			simd_float4x4 projection = p->projection;
@@ -3506,8 +3548,8 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 			d.viewToClipMatrix = projection;
 			if (mc_gi_timing_on) mc_gi_time_denoiser(); // (the readout's denoise: the gap around these passes)
 			[d encodeToCommandBuffer:cb];
-			giEnergyEncode(s, cb, s->lastReset);
-			result = s->output;
+			giEnergyEncode(s, cb, s->lastReset, unlit ? s->unlit : s->raw, up ? s->upscaled : s->output);
+			result = up ? s->upscaled : s->output;
 		}
 	}
 #endif
@@ -3532,8 +3574,9 @@ static void giComposePending(GiPixel *s, uint32_t key) {
 }
 static uint32_t giComposeKey(GiPixel *s, MTLPixelFormat format, bool wet, bool packed, bool highlights) {
 	// mcopt.shade.ptgi.test.look.emitters (mc_gipixel_look_emitters): function constant 61, else undefined
-	return ((uint32_t)format << 5) | ((uint32_t)s->lookEmitters << 4) | ((uint32_t)s->materials << 3) | ((uint32_t)highlights << 2) |
-	       ((uint32_t)packed << 1) | (uint32_t)wet;
+	// the upscale trial's feed (mcgimetalfxupscale.h), bits 27 and 28: constant 90, else undefined
+	return ((uint32_t)(s->upscaleComposed ? s->upscaleAllocated : 0) << 27) | ((uint32_t)format << 5) | ((uint32_t)s->lookEmitters << 4) |
+	       ((uint32_t)s->materials << 3) | ((uint32_t)highlights << 2) | ((uint32_t)packed << 1) | (uint32_t)wet;
 }
 static id<MTLRenderPipelineState> giComposeVariant(GiPixel *s, MTLPixelFormat format, bool wet, bool packed, bool highlights) {
 	bool pending;
@@ -3558,7 +3601,7 @@ static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuff
                                                    id<MTLTexture> result, MTLPixelFormat format, bool wet) {
 	// A 1:1 ray grid has no spatial reuse. Keep the direct gather there and
 	// whenever the optional pipeline or scratch texture is unavailable.
-	if (!s->prepareCompose || (s->w == s->renderW && s->h == s->renderH)) return nil;
+	if (!s->prepareCompose || (s->w == s->renderW && s->h == s->renderH) || s->upscaleComposed) return nil;
 	id<MTLRenderPipelineState> compose = giComposeVariant(s, format, wet, true, s->highlightsDrawn);
 	if (!compose) return nil;
 	if (!s->composeTapsTried) {
@@ -3582,6 +3625,13 @@ static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuff
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
                            id<MTLTexture> result, GiScene *near, bool wet) {
+	// The upscale trial (mcgimetalfxupscale.h): the render size's light from the scaler, its own composition variant.
+	s->upscaleComposed = result != nil && result == s->upscaled;
+	if (s->upscaleComposed) {
+		id<MTLRenderPipelineState> upscaled = giComposeVariant(s, scene.pixelFormat, wet, false, false);
+		if (upscaled) compose = upscaled;
+		else s->upscaleComposed = false;
+	}
 	// A highlight variant that fails to build composes the frame without them.
 	if (s->highlightsDrawn) {
 		id<MTLRenderPipelineState> lit = giComposeVariant(s, scene.pixelFormat, wet, false, true);
@@ -3621,9 +3671,10 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	}
 	[r setFragmentBuffer:(far ? far->data : near->cells) offset:0 atIndex:3];
 	[r setFragmentBytes:&params length:sizeof(params) atIndex:4];
-	id<MTLTexture> ins[] = {result, s->raw,    s->material, s->replaced, s->rasterDepth,
+	id<MTLTexture> ins[] = {s->upscaleComposed ? s->raw : result, s->raw,    s->material, s->replaced, s->rasterDepth,
 	                        depth,  s->normal, s->depth,    s->diffuse};
 	[r setFragmentTextures:ins withRange:NSMakeRange(1, 9)];
+	if (s->upscaleComposed) [r setFragmentTexture:result atIndex:12];
 	if (packed) [r setFragmentTexture:s->composeTaps atIndex:10];
 	if (s->highlightsDrawn) [r setFragmentTexture:s->highlights atIndex:11];
 	if (s->materials) {

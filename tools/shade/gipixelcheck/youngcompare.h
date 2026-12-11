@@ -29,7 +29,8 @@
 //   GI_YC_PNG=<dir>   the first run's frames 1, 4 and 16 and the reference as pictures
 //   GI_YOUNG_BOTH=<mask>   bits ORed into every config's control word (1024: bounce sample reuse)
 enum { YC_FRAMES = 32, YC_HELD = 256, YC_WARM = 160, YC_MAX_RUNS = 16 };
-static const double YC_TURN = .1;
+// GI_YC_TURN=<radians>: a wider band (a larger share of the view revealed at once), .1 by default.
+#define YC_TURN (getenv("GI_YC_TURN") ? atof(getenv("GI_YC_TURN")) : .1)
 typedef struct {
 	const char *name;
 	float clamp;
@@ -141,8 +142,16 @@ static bool ycResizeCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, 
 				printf("\nFAIL frame %d after a resize traces %.3f paths a texel, not the plain 1", m, perTexel);
 				ok = false;
 			}
-			if (phase && m <= 3 && (!scheduled || valid <= 0 || perTexel < 1.95)) {
+			// GI_YC_BUDGET (mcopt.shade.ptgi.test.youngPaths.budget): its counts are two frames old, so the reset's frame and
+			// the next still double every texel; on the third, the history still young everywhere, the added paths stay within the budget (three times it: whole
+			// 8x8 tiles are granted, so a tile's settled texels count too) and above none.
+			const float budget = s->youngBudget;
+			if (phase && m <= (budget > 0 ? 1 : 3) && (!scheduled || valid <= 0 || perTexel < 1.95)) {
 				printf("\nFAIL frame %d after a reset traces %.3f paths a texel, not about 2", m, perTexel);
+				ok = false;
+			}
+			if (phase && budget > 0 && m == 3 && (perTexel > 1 + 3 * budget || perTexel <= 1)) {
+				printf("\nFAIL frame %d after a reset traces %.3f paths a texel with a budget of %.0f%%", m, perTexel, 100 * budget);
 				ok = false;
 			}
 		}
@@ -153,7 +162,8 @@ static bool ycResizeCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, 
 	finish(e);
 	mc_gipixel_young_paths(s, 0);
 	detailGuidesFree(&gd);
-	printf("%s young paths: none added in the 4 frames after a resize, doubled after a reset\n", ok ? "PASS" : "FAIL");
+	printf("%s young paths: none added in the 4 frames after a resize, doubled after a reset%s\n", ok ? "PASS" : "FAIL",
+	       s->youngBudget > 0 ? ", then within the budget" : "");
 	fflush(stdout);
 	return ok;
 }
@@ -460,6 +470,7 @@ static void youngCompare(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, i
 					mc_gipixel_young_clamp(s, cfg->clamp);
 					mc_gipixel_young_prior(s, cfg->prior ? priorFrames : 0, warmFrames);
 					mc_gipixel_young_paths(s, cfg->paths);
+					mc_gipixel_young_budget(s, getenv("GI_YC_BUDGET") ? (float)atof(getenv("GI_YC_BUDGET")) / 100 : 0); // youngPaths.budget, percent
 					mc_gipixel_young_prior_image(s, cfg->image ? images[cfg->image] : nil);
 					giTranslucentRelease(s); // (every run starts with no light volume)
 					if (stale) youngPublish(g, cells, gp, sc);
@@ -662,6 +673,7 @@ static void youngCompareCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scen
 				mc_gipixel_young_clamp(s, cfg->clamp);
 				mc_gipixel_young_prior(s, cfg->prior ? priorFrames : 0, warmFrames);
 				mc_gipixel_young_paths(s, cfg->paths);
+					mc_gipixel_young_budget(s, getenv("GI_YC_BUDGET") ? (float)atof(getenv("GI_YC_BUDGET")) / 100 : 0); // youngPaths.budget, percent
 				q.control.x = cfg->control;
 				q.control.w = 1;
 				// (a few untimed frames first, so that a config's first frame after another's is not its pipelines' first)
