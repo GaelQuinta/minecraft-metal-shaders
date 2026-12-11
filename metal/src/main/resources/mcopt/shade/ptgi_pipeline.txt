@@ -21,6 +21,7 @@ ptgi_world_trace.metal
 ptgi_mirror_paths.metal
 ptgi_light_paths.metal
 ptgi_integrator.metal
+ptgi_cache.metal
 ptgi_bounce_memory.metal
 ptgi_pixel.metal
 ptgi_compose.metal

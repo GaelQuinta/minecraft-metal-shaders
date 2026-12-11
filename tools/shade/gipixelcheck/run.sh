@@ -270,6 +270,14 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # change falls by a fifth or more with the history, the error against that reference does not grow, a held view is no worse.
     step --long --full GI_GLASS_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     step --long --full GI_WATER_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # The world-space light cache (mcopt.shade.ptgi.test.lightCache, stage 1; lightcache.h): off, no table and the same frames;
+    # converged nodes within 3% of a path-traced reference in a lamp-lit room, a window room by day and a yard at night; a
+    # closed white room holds its level over 2000 frames; after a torch is removed and a wall placed the changed nodes are
+    # within 5% of the new reference by frames 16 and 24; a recentre and a growing scene keep the nodes, a new level empties
+    # them. Then the water mirror in motion with its off-screen hits from the cache: held with the history no more flicker
+    # than the corner cache, in motion no more, and no further from the reference.
+    step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=gabcf GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    step --long --full GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=d GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"

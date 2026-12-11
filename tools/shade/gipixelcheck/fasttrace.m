@@ -884,7 +884,7 @@ static int noiseScene(Bench *b, const Scene *scene, NoiseConfig c, NoiseResult *
 			       "boxes8=%d boxes16=%d sun_mode=%g portals=%u traced=0x%x\n",
 			       scene->name, b->g->current.lightCount, mask, r.relNoise, r.relRmse, r.mean, r.mean / refMean - 1, z, r.traceMs,
 			       r.efficiency, sqrt(r.efficiency / baseEfficiency), litCount, var * litCount, sqrt(blockVar) / litLevel, x.block,
-			       blotch[0], blotch[1], x.boxCount[0], x.boxCount[1], p.sun.w, b->g->current.portalCount, t->s->tracedFlags);
+			       blotch[0], blotch[1], x.boxCount[0], x.boxCount[1], p.sun.w, b->g->current.portalCount, (uint32_t)t->s->tracedFlags);
 		if (out) out[measured] = r;
 		measured++;
 		free(sum); free(square); free(err2); free(batch);

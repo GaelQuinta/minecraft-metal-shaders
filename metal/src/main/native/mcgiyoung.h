@@ -58,7 +58,7 @@ static uint32_t giYoungSchedule(GiPixel *s, const GiPixelParams *p, bool compute
 		giYoungRelease(s);
 		return 0;
 	}
-	uint32_t flags = (s->youngPaths & 1u) ? GI_RAY_YOUNG_PATHS : 0;
+	GiRayFlags flags = (s->youngPaths & 1u) ? GI_RAY_YOUNG_PATHS : 0;
 	if ((s->youngPaths & 2u) && !lightingChanged && giSteadyHistoryLimit(s, p) >= 320) flags |= GI_RAY_YOUNG_SKIP;
 	if (flags && (!s->youngTally || (int)s->youngTally.width != s->w || (int)s->youngTally.height != s->h)) {
 		giYoungRelease(s);

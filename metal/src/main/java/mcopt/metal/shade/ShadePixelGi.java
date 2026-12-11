@@ -53,6 +53,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
 			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -367,6 +369,12 @@ public final class ShadePixelGi {
 	// read live; false restarts it as before (PTGI_ISOLATION.md, test switches). Not when the larger scene adds a block that
 	// gives light (the kept history would hold the light without it for a second); any other change of size restarts it.
 	static final String KEEP_ON_GROWTH = "mcopt.shade.ptgi.test.keepOnGrowth";
+	// The world-space light cache, stage 1 (mcgicache.h, ptgi_cache.metal, PTGI_ISOLATION.md, test switches): off by default,
+	// read live, no option on the page yet. Its table holds the light at block faces across frames; the mirrors' off-screen
+	// hits and the rough reflections take their light from it where it is settled. A toggle keeps the lighting history.
+	static final String LIGHT_CACHE = "mcopt.shade.ptgi.test.lightCache";
+	// The level the cache holds light of (ShadePathGi, its identity): a new level (another world or dimension) empties it.
+	static int cacheWorld;
 	static float youngPrior() {
 		return Live.b(YOUNG_PRIOR, false) ? 4f : Live.f(YOUNG_PRIOR, 0f, 0f, 16f);
 	}
@@ -709,6 +717,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
+			Native.LIGHT_CACHE.invokeExact(state, Live.b(LIGHT_CACHE, false) ? 1 : 0, cacheWorld);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

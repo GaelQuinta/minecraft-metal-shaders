@@ -13,14 +13,16 @@
 
 #import "mcgireuse.h"
 
+// The ray-variant flags (GI_RAY_* below): 64 bits, as the 32-bit word filled up.
+typedef uint64_t GiRayFlags;
 typedef struct {
 	id<MTLComputePipelineState> pipeline;
-	uint32_t flags;
+	GiRayFlags flags;
 	id<MTLFunctionHandle> alpha, actorAlpha;
 	id<MTLIntersectionFunctionTable> table;
 	id<MTLBuffer> texels, actors;
 } GiRayPipeline;
-enum {
+enum : GiRayFlags {
 	GI_RAY_APERTURES = 1u << 0,
 	GI_RAY_DISTANT = 1u << 1,
 	GI_RAY_LIGHT_MEMORY = 1u << 2,  // GI_TRY_LIGHT_MEMORY is on: its per-texel state is compiled in
@@ -64,15 +66,18 @@ enum {
 	// mcopt.shade.ptgi.test.reflections.history: the water and glass mirrors' kernels also write each texel's hit for their
 	// history (giMirrorHistory), function constant 120, set only then (not 7, which the list in giRayBuildVariant leaves
 	// out: constant 7 is composition's water-light store)
-	GI_RAY_MIRROR_HITS = 1u << 7
+	GI_RAY_MIRROR_HITS = 1u << 7,
+	// mcopt.shade.ptgi.test.lightCache (mcgicache.h): the diffuse trace deposits into the light cache (function constant 75)
+	// and the polished, water and glass mirrors and the rough reflections read it (constant 76), set only then
+	GI_RAY_LIGHT_CACHE = 1ull << 32
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
-	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL } GiRayKernel;
+	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
 typedef struct GiRayVariant {
 	struct GiRayVariant *next;
 	GiRayPipeline ray;
 	GiRayKernel kernel;
-	uint32_t flags;
+	GiRayFlags flags;
 	atomic_bool ready; // set once compiled: at once on the render thread, or by the worker that built it (giRayAsync)
 	bool neighbors; // the game: its scene neighbours were started (giHoldNeighbors, mcgihold.h)
 	uint32_t movingNeighbors; // the game: the moving-light scene bits its neighbour was started with (giHoldNeighbors)
@@ -142,7 +147,7 @@ typedef struct {
 	id<MTLDevice> device;
 	GiRayVariant *variants;
 	dispatch_group_t building; // GI_RAY_NO_ABSORBERS records still compiling
-	uint32_t tracedFlags;      // the diffuse variant of the last trace
+	GiRayFlags tracedFlags;    // the diffuse variant of the last trace
 	id<MTLLibrary> rayLibrary;
 	id<MTLFunction> cutout, actorCutout;
 	GiActors *actors;
@@ -362,6 +367,10 @@ typedef struct {
 	uint32_t sceneHeld; // scene bits this frame draws without (giHoldScene): GI_RAY_DISTANT and GI_RAY_PREPARED_RECEIVER read here
 	bool materialsWanted, lookEmittersWanted;
 	struct GiHold *hold;
+	// mcopt.shade.ptgi.test.lightCache (mcgicache.h): the switch, the level from Java, and the table while on.
+	bool lightCache;
+	int32_t cacheWorld;
+	struct GiLightCache *cache;
 } GiPixel;
 typedef struct GiReference GiReference;
 static void giReferenceFree(GiPixel *s);
@@ -653,7 +662,7 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 	return true;
 }
 // Optional flags specialize only kernels which actually use them.
-static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
+static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	// The bounce reuse pass traces shadow rays through terrain and entities and marches absorbers, nothing else.
 	if (kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
@@ -664,16 +673,19 @@ static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_LIGHT_KERNEL) flags &= ~GI_RAY_SURFACE_PATHS;
 	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_MIRROR_KERNEL && kernel != GI_SOLAR_KERNEL) flags &= ~GI_RAY_LOOK_CLOUD_SUN;
 	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~GI_RAY_REFRACT_LIGHT;
+	if (kernel != GI_DIFFUSE_KERNEL && kernel != GI_MIRROR_KERNEL && kernel != GI_ROUGH_KERNEL && kernel != GI_WATER_KERNEL &&
+	    kernel != GI_GLASS_KERNEL)
+		flags &= ~GI_RAY_LIGHT_CACHE;
 	if (kernel == GI_MIRROR_KERNEL) flags &= ~(GI_RAY_APERTURES | GI_RAY_DISTANT | GI_RAY_LIGHT_PATHS | GI_RAY_REUSE);
 	if (kernel == GI_SOLAR_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_DISTANT | GI_RAY_NO_ABSORBERS | GI_RAY_LOOK_CLOUD_SUN;
 	// The built-in materials (58) reach every kernel that evaluates an emitter's power (giAuthoredPower) and the highlights;
 	// only the shafts trace terrain shadows alone.
 	if (kernel == GI_HIGHLIGHT_KERNEL) flags &= GI_RAY_ACTORS | GI_RAY_MATERIALS;
 	if (kernel == GI_SHAFT_KERNEL) flags = 0; // terrain shadows only, no trial state
-	if (kernel == GI_ROUGH_KERNEL) flags &= GI_RAY_CONDUCTORS | GI_RAY_MATERIALS; // and the GGX response of its own light samples
+	if (kernel == GI_ROUGH_KERNEL) flags &= GI_RAY_CONDUCTORS | GI_RAY_MATERIALS | GI_RAY_LIGHT_CACHE; // and the GGX response of its own light samples
 	// The traced water and glass mirrors: terrain, sky, the player's model and the entities, no trial state.
 	if (kernel == GI_WATER_KERNEL || kernel == GI_GLASS_KERNEL)
-		flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MATERIALS | GI_RAY_MIRROR_HITS;
+		flags &= GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MATERIALS | GI_RAY_MIRROR_HITS | GI_RAY_LIGHT_CACHE;
 	else if (kernel >= GI_WATER_KERNEL) flags &= GI_RAY_MATERIALS;
 	else flags &= ~(GI_RAY_REFLECT_PLAYER | GI_RAY_REFLECT_ACTORS | GI_RAY_MIRROR_HITS);
 	return flags;
@@ -681,12 +693,12 @@ static uint32_t giRayVariantFlags(GiRayKernel kernel, uint32_t flags) {
 // Compiles one specialization into its own record. It reads only the tracer's immutable
 // library and functions, so the preparation worker can build several records at once.
 static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
-	uint32_t flags = v->flags;
+	GiRayFlags flags = v->flags;
 	v->ray.flags = flags;
 	MTLFunctionConstantValues *options = [[MTLFunctionConstantValues new] autorelease];
 	const unsigned indices[] = {0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 13, 14, 15, 16};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(*indices); i++) {
-		bool value = (flags & (1u << indices[i])) != 0;
+		bool value = (flags & ((GiRayFlags)1 << indices[i])) != 0;
 		[options setConstantValue:&value type:MTLDataTypeBool atIndex:indices[i]];
 	}
 	bool secondPair = (flags & GI_RAY_SECOND_PAIR) != 0;
@@ -741,6 +753,11 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		bool on = true; // ptgi_water_reflections.metal GI_MIRROR_HITS: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:120];
 	}
+	if (flags & GI_RAY_LIGHT_CACHE) {
+		bool on = true; // ptgi_cache.metal GI_CACHE_DEPOSIT and GI_CACHE_READ: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:75];
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:76];
+	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
 		bool rough = true; // ptgi_rough_reflections.metal: compiled in only for its own pipelines
@@ -752,12 +769,12 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		: kernel == GI_GLASS_KERNEL ? @"gi_glass_reflect" : kernel == GI_GLASS_LIGHT_KERNEL ? @"gi_glass_reflect_light"
 		: kernel == GI_RESERVOIR_KERNEL ? @"gi_bounce_resample" : kernel == GI_RESERVOIR_HISTORY_KERNEL ? @"gi_bounce_reservoirs"
 		: kernel == GI_REFRACT_KERNEL ? @"gi_water_refract"
-		: kernel == GI_TRANSLUCENT_KERNEL ? @"gi_translucent_volume" : @"gi_pixel_trace";
+		: kernel == GI_TRANSLUCENT_KERNEL ? @"gi_translucent_volume" : kernel == GI_CACHE_KERNEL ? @"gi_cache_feed" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
 	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
 	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
-		fprintf(stderr,"[mcopt] GI %s variant 0x%x unavailable: %s\n",name.UTF8String,flags,error.localizedDescription.UTF8String ?: "missing function");
+		fprintf(stderr,"[mcopt] GI %s variant 0x%llx unavailable: %s\n",name.UTF8String,(unsigned long long)flags,error.localizedDescription.UTF8String ?: "missing function");
 		giRayRelease(&v->ray);
 		v->ray = (GiRayPipeline){0};
 	}
@@ -811,7 +828,7 @@ static void giHoldPending(GiPixel *s, atomic_bool *ready) {
 	if (h && h->pendingCount < GI_HOLD_RECORDS) h->pending[h->pendingCount++] = ready;
 }
 // The record for a specialization, made and handed to a worker if new (s->building). NULL only without memory.
-static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	for (GiRayVariant *v = s->variants; v; v = v->next)
 		if (v->kernel == kernel && v->flags == flags) return v;
 	if (!s->building) s->building = dispatch_group_create();
@@ -831,7 +848,7 @@ static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, uint32_t flags) 
 // worker) a variant nobody built yet is compiled here at once (on the render thread a stall, counted), and one a worker is
 // still compiling is waited for rather than compiled twice. In the game neither: the variant is handed to a worker and,
 // until it is ready, NULL with s->framePending set, which the trace takes as "not this frame" rather than as a failure.
-static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	if (s->materials) flags |= GI_RAY_MATERIALS; // mcopt.shade.ptgi.test.materials: constant 58 wherever a kernel uses it
 	flags = giRayVariantFlags(kernel, flags);
 	if (!giRaySync && !giPreparing) {
@@ -872,12 +889,12 @@ static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, uint32
 // each also without the absorption march (GI_RAY_NO_ABSORBERS) for scenes with no glass or water.
 static void giRayPrewarm(GiPixel *s) {
 	enum { shapes = 6, count = 2 * shapes };
-	const uint32_t single = GI_RAY_SINGLE_PATH, prepared = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
-	const uint32_t flags[shapes] = {0, GI_RAY_APERTURES, single, single | GI_RAY_APERTURES, prepared, prepared | GI_RAY_APERTURES};
+	const GiRayFlags single = GI_RAY_SINGLE_PATH, prepared = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
+	const GiRayFlags flags[shapes] = {0, GI_RAY_APERTURES, single, single | GI_RAY_APERTURES, prepared, prepared | GI_RAY_APERTURES};
 	GiRayVariant **records = calloc(count, sizeof(*records));
 	if (!records) return;
 	for (int i = 0; i < count; i++) {
-		uint32_t f = flags[i % shapes] | (i < shapes ? 0 : GI_RAY_NO_ABSORBERS);
+		GiRayFlags f = flags[i % shapes] | (i < shapes ? 0 : GI_RAY_NO_ABSORBERS);
 		if (!f) continue; // the baseline, built and checked by giPixelBuild
 		if ((f & GI_RAY_PREPARED_RECEIVER) && !s->prepareReceiver) continue;
 		if (!(records[i] = calloc(1, sizeof(GiRayVariant)))) continue;
@@ -903,7 +920,7 @@ static void giRayPrewarm(GiPixel *s) {
 // render thread and the ordinary variant traces until it is ready. Every lean record pairs with an
 // ordinary one that is built already, so neither the last glass or water leaving the traced volume
 // nor the first returning compiles anything on the render thread, and the records at most double.
-static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, uint32_t flags, bool *pending) {
+static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
 	bool ignored;
 	if (!pending) pending = &ignored;
 	*pending = false;
@@ -919,11 +936,11 @@ static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, uint32_t flags,
 	return v->ray.pipeline ? &v->ray : NULL;
 }
 // A variant whose absence only means its feature is off this frame: giRayAsync in the game, compiled at once in fixtures.
-static GiRayPipeline *giRayDeferred(GiPixel *s, GiRayKernel kernel, uint32_t flags, bool *pending) {
+static GiRayPipeline *giRayDeferred(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
 	if (pending) *pending = false;
 	return giRaySync ? giRayCompileVariant(s, kernel, flags) : giRayAsync(s, kernel, flags, pending);
 }
-static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	if (giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) {
 		GiRayPipeline *lean = giRayAsync(s, kernel, flags, NULL);
 		if (lean) return lean;
@@ -938,15 +955,16 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 	// The clouds' shadow on the traced sun (55) too: until its pipeline is ready the sun is as with the switch off.
 	// And the refracted sun under water (64), and light through leaves (67): until its pipeline is ready leaves reflect only,
 	// as with the switch off.
-	uint32_t deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
-	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT);
+	// And the light cache (GI_RAY_LIGHT_CACHE): until its pipeline is ready nothing deposits or reads, as with the switch off.
+	GiRayFlags deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
+	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE);
 	if (deferred) {
 		GiRayPipeline *full = giRayDeferred(s, kernel, flags, NULL);
 		if (full) return full;
 		flags &= ~deferred;
 	}
 	GiRayPipeline *ray = giRayCompileVariant(s, kernel, flags);
-	uint32_t fast = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
+	GiRayFlags fast = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
 	// (a variant still compiling is no failure: no fallback for it, and none started)
 	if (!ray && !s->framePending && kernel == GI_DIFFUSE_KERNEL && (flags & fast))
 		ray = giRayCompileVariant(s, kernel, flags & ~fast);
@@ -1042,10 +1060,11 @@ static GiComposeVariant *giComposeRecord(GiPixel *s, uint32_t key, bool *pending
 	return NULL;
 }
 // The game: a variant a frame waiting for others will ask for once they are ready, started now (not waited for).
-static void giRayDiscover(GiPixel *s, GiRayKernel kernel, uint32_t flags) {
+static void giRayDiscover(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	giRayAsync(s, kernel, flags & ~GI_RAY_NO_ABSORBERS, NULL);
 	if (flags & GI_RAY_NO_ABSORBERS) giRayAsync(s, kernel, flags, NULL);
 }
+#include "mcgicache.h"
 #include "mcgirough.h"
 #include "mcgishafts.h"
 #include "mcgitranslucent.h"
@@ -1104,6 +1123,7 @@ void mc_gipixel_free(GiPixel *s) {
 	giReferenceFree(s);
 	giReservoirsFree(s);
 	giRoughRelease(s);
+	giCacheRelease(s);
 	[s->solarSamples release];
 	[s->lightVertices release];
 	giReuseRelease(&s->reuse);
@@ -1671,7 +1691,7 @@ int mc_gipixel_actor_begin(GiPixel *s, int on) {
 	} else {
 		// The game: the entities are recorded at once; until the pipelines with them are built GI holds the frame without
 		// them (giHoldScene, mcgihold.h). Start the last trace's variants with them now. Only a failed baseline turns them off.
-		uint32_t traced = (s->tracedFlags & ~(GI_RAY_NO_ABSORBERS | GI_RAY_MATERIALS)) | GI_RAY_ACTORS;
+		GiRayFlags traced = (s->tracedFlags & ~(GI_RAY_NO_ABSORBERS | GI_RAY_MATERIALS)) | GI_RAY_ACTORS;
 		giRayAsync(s, GI_MIRROR_KERNEL, traced, NULL);
 		giRayAsync(s, GI_DIFFUSE_KERNEL, traced, NULL);
 		bool building;
@@ -1747,7 +1767,7 @@ static bool giPixelHighlights(GiPixel *s, GiScene *g, id<MTLComputeCommandEncode
 		                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI specular highlights (test)");
 	// (compiled off the render thread: no highlights until ready, as with the switch off). With the built-in materials on,
 	// the classes their rough reflections cover are left out (function constant 58).
-	uint32_t materials = s->materials ? GI_RAY_MATERIALS : 0;
+	GiRayFlags materials = s->materials ? GI_RAY_MATERIALS : 0;
 	GiRayPipeline *ray = giRayDeferred(s, GI_HIGHLIGHT_KERNEL, (actors->scene ? GI_RAY_ACTORS : 0) | materials, NULL);
 	bool withActors = ray && actors->scene;
 	if (!ray && actors->scene) ray = giRayDeferred(s, GI_HIGHLIGHT_KERNEL, materials, NULL);
@@ -1849,10 +1869,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (remember) traceParams.control.x |= GI_TRY_LIGHT_MEMORY | (s->lightMemoryReady && !s->reset && !p->control.w ? GI_LIGHT_MEMORY_READY : 0);
 	if (!g->areaLightCount && traceParams.settings.w > 1.5)
 		traceParams.settings.w = 1;
-	bool previouslyReused = s->reuse.ready, newEpoch;
+	bool previouslyReused = s->reuse.ready, newEpoch = false;
+	// The light cache's table for this frame (mcgicache.h): its resolve runs before the trace. It binds the deep-bounce
+	// cache's buffer slot in the trace, so that cache stands aside while it is on.
+	bool cache = giCacheBegin(s, cb, p, g, emitter, lights);
 	// The deep diffuse cache assumes fixed visibility throughout its epoch.
 	bool staticVisibility = !actors->scene && !connected && s->windQuads == 0;
-	bool reuse = giReusePrepare(&s->reuse, s->device, s->rayLibrary, cb, g, p, staticVisibility, &newEpoch);
+	bool reuse = !cache && giReusePrepare(&s->reuse, s->device, s->rayLibrary, cb, g, p, staticVisibility, &newEpoch);
 	// A distant donor edit can change the entire visible room. Local voxel
 	// reactivity alone cannot reject the reconstructed radiance at its receiver.
 	if (previouslyReused != reuse || newEpoch) s->reset = 1;
@@ -1889,7 +1912,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	bool guide = p->sun.w > 0 && g->portalCount && (simd_any(p->sky.xyz > 0) || (p->sun.w > 2.5 && simd_any(p->sun.xyz > 0)));
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
-	uint32_t flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
+	GiRayFlags flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
 	// A fixed one-path budget removes the sample loop without changing its sequence.
 	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
 	if ((p->control.x & 0x30fu) == 1u && !s->youngSchedule) flags |= GI_RAY_SINGLE_PATH;
@@ -1919,15 +1942,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// The refraction preview bends the sun and the rays leaving water; without water in the volume there is nothing to bend.
 	if (s->refraction && g->absorbers.maximum.w) flags |= GI_RAY_REFRACT_LIGHT;
 	if (s->leafLight) flags |= GI_RAY_LEAF_LIGHT; // (GI_TEST_LEAF_LIGHT, cleared from the word before the trace)
+	if (cache) flags |= GI_RAY_LIGHT_CACHE;
 	// Sun mode 3 traces each receiver's window-sun donor in the path kernel; higher modes read the shared cache
 	// below, which falls back to mode 3 (and this variant) if its pass cannot run.
 	if (guide && p->sun.w > 2.5f && p->sun.w <= 3.5f && simd_any(p->sun.xyz > 0)) flags |= GI_RAY_LIVE_SOLAR;
-	uint32_t rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
+	GiRayFlags rayFlags = flags | (guide ? GI_RAY_APERTURES : 0);
 	// Compile the extra source connections only when they can sample a path.
 	// A failed optional specialization keeps the existing diffuse integrator.
 	if (p->control.y > 1 && (traceParams.control.x & (1u<<21)) &&
 	    (lightPaths || (guide && p->sun.w > 3.5f && simd_any(p->sun.xyz > 0)))) {
-		uint32_t requested = rayFlags | GI_RAY_SECONDARY | (connected ? GI_RAY_DISTANT : 0);
+		GiRayFlags requested = rayFlags | GI_RAY_SECONDARY | (connected ? GI_RAY_DISTANT : 0);
 		if (giRayVariant(s, GI_DIFFUSE_KERNEL, requested)) {
 			flags |= GI_RAY_SECONDARY;
 			rayFlags |= GI_RAY_SECONDARY;
@@ -2000,7 +2024,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (s->framePending) {
 		// The game, a pipeline still building: not this frame. Start what it would ask for after the trace too, so that
 		// those compiles run beside the trace's rather than after it.
-		uint32_t traced = rayFlags | (outer && s->farTrace ? GI_RAY_DISTANT : 0);
+		GiRayFlags traced = rayFlags | (outer && s->farTrace ? GI_RAY_DISTANT : 0);
 		if (flags & GI_RAY_LIGHT_PATHS)
 			giRayDiscover(s, GI_LIGHT_KERNEL, traced & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES | GI_RAY_NO_ABSORBERS | GI_RAY_SURFACE_PATHS));
 		if (guide && traceParams.sun.w > 3.5f && simd_any(p->sun.xyz > 0))
@@ -2016,11 +2040,14 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	reservoirs = reservoirs && (diffuse->flags & GI_RAY_RESERVOIRS);
 	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail.
-	giCaptureNotes[GI_NOTE_DIFFUSE] = diffuse->flags & ~GI_RAY_NO_ABSORBERS;
+	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
 	if (reuse) {
 		[c setBuffer:s->reuse.table offset:0 atIndex:26];
 		[c setBuffer:s->reuse.samples offset:0 atIndex:27];
 	}
+	// (the polished mirrors below, in this encoder, read it at the same slot)
+	if (diffuse->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 26);
+	else flags &= ~GI_RAY_LIGHT_CACHE;
 	[c setBuffer:g->details offset:0 atIndex:10];
 	[c setBuffer:g->texels offset:0 atIndex:11];
 	[c setBuffer:(flags & GI_RAY_MIRROR_POINTS) ? g->mirrorLights : s->emptyActors offset:0 atIndex:23];
@@ -2094,7 +2121,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			if (live && giRayBind(c, cb, live, g->texels, actors->arguments)) {
 				diffuse = live;
 				s->tracedFlags = diffuse->flags;
-				giCaptureNotes[GI_NOTE_DIFFUSE] = diffuse->flags & ~GI_RAY_NO_ABSORBERS;
+				giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
 				traceParams.sun.w = 3;
 			} else {
 				traceParams.sun.w = 2;
@@ -2192,7 +2219,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			[c endEncoding]; [c release];
 			return NO;
 		}
-		giCaptureNotes[GI_NOTE_MIRROR] = mirror->flags & ~GI_RAY_NO_ABSORBERS;
+		giCaptureNotes[GI_NOTE_MIRROR] = (uint32_t)(mirror->flags & ~GI_RAY_NO_ABSORBERS);
 		[c setTexture:s->replaced atIndex:3];
 		[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 		if (reconstruction) {
@@ -2401,9 +2428,21 @@ static const GiActorFrame *giPixelMirrorActors(GiPixel *s) {
 // A mirror's pipeline with the player's model and the entities it asks for, else without the entities, else without either:
 // compiled off the render thread, the mirror runs without what is still building (as with its switch off). Clears what
 // the returned pipeline does not take.
-static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, uint32_t extra, const GiPlayerFrame **body,
+// The light cache's reader (mcgicache.h) is asked for while its table is live; until that pipeline is built, the mirror
+// lights its hits as with the switch off.
+static GiRayPipeline *giMirrorPipeline(GiPixel *s, GiRayKernel kernel, GiRayFlags extra, const GiPlayerFrame **body,
                                        const GiActorFrame **mobs) {
-	uint32_t want = (*body ? GI_RAY_REFLECT_PLAYER : 0) | (*mobs ? GI_RAY_REFLECT_ACTORS : 0) | extra;
+	if (giCacheFlag(s) && !(extra & GI_RAY_LIGHT_CACHE)) {
+		const GiPlayerFrame *cachedBody = *body;
+		const GiActorFrame *cachedMobs = *mobs;
+		GiRayPipeline *cached = giMirrorPipeline(s, kernel, extra | GI_RAY_LIGHT_CACHE, &cachedBody, &cachedMobs);
+		if (cached && (cached->flags & GI_RAY_LIGHT_CACHE)) {
+			*body = cachedBody;
+			*mobs = cachedMobs;
+			return cached;
+		}
+	}
+	GiRayFlags want = (*body ? GI_RAY_REFLECT_PLAYER : 0) | (*mobs ? GI_RAY_REFLECT_ACTORS : 0) | extra;
 	GiRayPipeline *ray = giRayDeferred(s, kernel, want, NULL);
 	if (!ray && *mobs) {
 		*mobs = NULL;
@@ -2735,6 +2774,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
 	}
 	giMirrorBindActors(c, mobs);
+	if (ray->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 25);
 	[c setTexture:s->waterReflection atIndex:0];
 	[c setTexture:scene atIndex:1];
 	[c setTexture:depth atIndex:2];
@@ -3291,6 +3331,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
 	}
 	giMirrorBindActors(c, mobs);
+	if (ray->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 25); // (the light cache's reader, mcgicache.h)
 	// (unbound when the cache is off: the kernel touches them only while frame.paths is set)
 	if (frame.paths) {
 		[c setBuffer:s->reflectCorners offset:0 atIndex:17];
@@ -3709,6 +3750,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		id<MTLTexture> reflection = giPixelWaterReflect(s, enc, cb, p, g, depth, scene, gpu);
 		bool glass = giPixelGlassReflect(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> refraction = giPixelWaterRefract(s, enc, cb, p, g, depth, scene, gpu);
+		giCacheFeed(s, enc, cb, p, g); // (after every reader of the light cache)
 		giPixelWaterColumns(s, cb, p, g);
 		currentWaterLight = wet ? s->waterLight : nil;
 		currentWaterReflection = reflection;

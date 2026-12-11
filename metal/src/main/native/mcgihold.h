@@ -54,7 +54,7 @@ static double giHoldMs(uint64_t since) {
 
 // The last game tracer's records, for the next one's preparation worker.
 static os_unfair_lock giRememberedLock = OS_UNFAIR_LOCK_INIT;
-static struct { GiRayKernel kernel; uint32_t flags; } giRememberedRays[GI_HOLD_RECORDS];
+static struct { GiRayKernel kernel; GiRayFlags flags; } giRememberedRays[GI_HOLD_RECORDS];
 static uint32_t giRememberedComposes[GI_HOLD_COMPOSES];
 static int giRememberedRayCount, giRememberedComposeCount;
 static void giHoldRemember(GiPixel *s) {
@@ -75,7 +75,7 @@ static void giHoldPrewarm(GiPixel *s) {
 	if (giRaySync) return;
 	os_unfair_lock_lock(&giRememberedLock);
 	int rays = giRememberedRayCount, composes = giRememberedComposeCount;
-	struct { GiRayKernel kernel; uint32_t flags; } wanted[GI_HOLD_RECORDS];
+	struct { GiRayKernel kernel; GiRayFlags flags; } wanted[GI_HOLD_RECORDS];
 	uint32_t keys[GI_HOLD_COMPOSES];
 	memcpy(wanted, giRememberedRays, sizeof(wanted[0]) * rays);
 	memcpy(keys, giRememberedComposes, sizeof(uint32_t) * composes);
@@ -143,7 +143,7 @@ static void giHoldWait(GiHold *h, atomic_bool *ready) {
 }
 // A ray record the new switches need: the ordinary one waited for, its lean pair (GI_RAY_NO_ABSORBERS, which giRayVariant
 // uses only once ready) started beside it.
-static void giHoldWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, uint32_t flags) {
+static void giHoldWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
 	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
 	if (v) giHoldWait(h, &v->ready);
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
@@ -162,7 +162,7 @@ static void giHoldPredict(GiPixel *s, GiHold *h, const GiSwitches *from, const G
 	uint32_t changed = from->control ^ to->control;
 	for (int i = 0; i < h->drawnCount; i++) {
 		GiRayKernel kernel = h->drawn[i]->kernel;
-		uint32_t f = h->drawn[i]->flags;
+		GiRayFlags f = h->drawn[i]->flags;
 		if (kernel == GI_ROUGH_KERNEL && !to->materials && !s->roughReflections) continue; // (the rough passes stop)
 		if (from->materials != to->materials) f = to->materials ? f | GI_RAY_MATERIALS : f & ~GI_RAY_MATERIALS;
 #define GI_HOLD_FLAG(bit, flag, when) \
@@ -258,18 +258,18 @@ static void giHoldNeighbors(GiPixel *s, GiHold *h) {
 		GiRayVariant *v = h->drawn[i];
 		if ((h->movingBits & ~v->movingNeighbors) && v->kernel != GI_LIGHT_KERNEL) {
 			v->movingNeighbors |= h->movingBits;
-			uint32_t with = giRayVariantFlags(v->kernel, v->flags | h->movingBits) & ~GI_RAY_NO_ABSORBERS;
+			GiRayFlags with = giRayVariantFlags(v->kernel, v->flags | h->movingBits) & ~GI_RAY_NO_ABSORBERS;
 			if (with != (v->flags & ~GI_RAY_NO_ABSORBERS)) giRayStart(s, v->kernel, with);
 		}
 		if (v->neighbors || (v->kernel != GI_DIFFUSE_KERNEL && v->kernel != GI_MIRROR_KERNEL)) continue;
 		v->neighbors = true;
-		uint32_t f = v->flags & ~GI_RAY_NO_ABSORBERS;
+		GiRayFlags f = v->flags & ~GI_RAY_NO_ABSORBERS;
 		giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f ^ GI_RAY_ACTORS));
 		if (v->kernel == GI_DIFFUSE_KERNEL) giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f ^ GI_RAY_APERTURES));
 		// and each other scene bit it has leaving (a lamp, a metal, the distant terrain, a moving light going away), which
 		// cannot be held: there is nothing left to draw it with
-		uint32_t leaving = f & GI_SCENE_RAY_BITS & ~(GI_RAY_ACTORS | GI_RAY_APERTURES);
-		for (uint32_t bit = 1; leaving; bit <<= 1)
+		GiRayFlags leaving = f & GI_SCENE_RAY_BITS & ~(GI_RAY_ACTORS | GI_RAY_APERTURES);
+		for (GiRayFlags bit = 1; leaving; bit <<= 1)
 			if (leaving & bit) {
 				leaving &= ~bit;
 				giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f & ~bit));
@@ -369,7 +369,7 @@ static uint32_t giSceneBits(GiPixel *s, const GiScene *g, const GiActorFrame *ac
 	if (wet) bits |= GI_SCENE_WET;
 	return bits;
 }
-static void giHoldSceneWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, uint32_t flags) {
+static void giHoldSceneWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
 	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
 	if (v && h->sceneWaitCount < 2 * GI_HOLD_RECORDS) h->sceneWait[h->sceneWaitCount++] = &v->ready;
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
@@ -382,10 +382,10 @@ static void giHoldPredictScene(GiPixel *s, GiHold *h, uint32_t added, const GiPi
 	bool bit21 = p->control.y > 1 && (p->control.x & (1u << 21));
 	for (int i = 0; i < h->drawnCount; i++) {
 		GiRayKernel kernel = h->drawn[i]->kernel;
-		uint32_t f = h->drawn[i]->flags;
+		GiRayFlags f = h->drawn[i]->flags;
 		// (the light subpaths' kernel is asked for with the diffuse flags it uses only)
-		uint32_t mine = kernel == GI_LIGHT_KERNEL ? rays & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES | GI_RAY_SURFACE_PATHS) : rays;
-		uint32_t g2 = giRayVariantFlags(kernel, f | mine);
+		GiRayFlags mine = kernel == GI_LIGHT_KERNEL ? rays & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES | GI_RAY_SURFACE_PATHS) : rays;
+		GiRayFlags g2 = giRayVariantFlags(kernel, f | mine);
 		if (g2 != f) giHoldSceneWaitRay(s, h, kernel, g2);
 		if (kernel != GI_DIFFUSE_KERNEL) continue;
 		if (added & GI_RAY_APERTURES) {

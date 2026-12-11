@@ -37,10 +37,11 @@ enum {
 	GI_WARM_MIRROR_MOBS = 1 << 24,  // the entities in the water and glass mirrors (73)
 	GI_WARM_MIRROR_HITS = 1 << 25,  // the mirrors' history (120) and the glass half grid's upsample with it
 	GI_WARM_PANE = 1 << 26,         // light on glass panes: the light volume (default on)
+	GI_WARM_LIGHT_CACHE = 1 << 27,  // the light cache (mcgicache.h, a test switch): its readers' and feed's variants (75, 76)
 };
 enum { GI_WARM_MAX = 256, GI_WARM_COMPOSE = 0xffu };
 
-static int giWarmAdd(uint32_t *out, int n, uint32_t kernel, uint32_t flags) {
+static int giWarmAdd(uint64_t *out, int n, uint32_t kernel, GiRayFlags flags) {
 	if (kernel != GI_WARM_COMPOSE) flags = giRayVariantFlags((GiRayKernel)kernel, flags);
 	for (int i = 0; i < n; i++)
 		if (out[2 * i] == kernel && out[2 * i + 1] == flags) return n;
@@ -54,9 +55,12 @@ static int giWarmAdd(uint32_t *out, int n, uint32_t kernel, uint32_t flags) {
 // view, a window, glass or water near, a held light): every combination of those is listed, so a session needs a subset.
 // Not listed, because no setting makes them likely: light subpaths (emitter paths, off), the deep-bounce cache, polished
 // metal's sun relay and mirrored lamps (need a pack's metals), the window sun's per-receiver mode, the Nether's ambient.
-// out holds 2 * GI_WARM_MAX words; returns the number of records.
-int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint32_t *out) {
+// out holds 2 * GI_WARM_MAX words (kernel, then the 64-bit flags or the key); returns the number of records.
+int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	int n = 0;
+	// The light cache's variants (GI_RAY_LIGHT_CACHE): each frame's trace and readers ask for them first, without them until
+	// they are ready; its feed kernel. (Its resolve and sizing pipelines are the render thread's, giWarmRenderThreadPipelines.)
+	GiRayFlags cache = features & GI_WARM_LIGHT_CACHE ? GI_RAY_LIGHT_CACHE : 0;
 	uint32_t base = (features & GI_WARM_SINGLE ? GI_RAY_SINGLE_PATH : 0) | (features & GI_WARM_PREPARED ? GI_RAY_PREPARED_RECEIVER : 0) |
 	                (features & GI_WARM_MATERIALS ? GI_RAY_MATERIALS : 0) | (features & GI_WARM_LIGHT_MEMORY ? GI_RAY_LIGHT_MEMORY : 0);
 	// Optional constants (giRayVariant): the frame uses the pipeline with them once ready, else the one without.
@@ -84,6 +88,7 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint32_t *out) {
 		for (int y = 0; y < youngs; y++) {
 			n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y]);
 			if (optional) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional);
+			if (cache) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache);
 		}
 		if (reservoirs) {
 			n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i]);
@@ -99,6 +104,7 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint32_t *out) {
 		for (int i = 0; i < d; i++) {
 			n = giWarmAdd(out, n, GI_MIRROR_KERNEL, diffuse[i]);
 			n = giWarmAdd(out, n, GI_MIRROR_KERNEL, diffuse[i] | GI_RAY_MIRROR_HISTORY);
+			if (cache) n = giWarmAdd(out, n, GI_MIRROR_KERNEL, diffuse[i] | GI_RAY_MIRROR_HISTORY | cache);
 		}
 	}
 	if (features & GI_WARM_HIGHLIGHTS) {
@@ -115,7 +121,10 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint32_t *out) {
 			for (int h = 0; h < 2; h++) {
 				uint32_t kernel = k ? GI_GLASS_KERNEL : GI_WATER_KERNEL;
 				if (k && !(features & GI_WARM_GLASS)) continue;
-				for (int j = 0; j < 4; j++) n = giWarmAdd(out, n, kernel, shapes[j] | hits[h] | materials);
+				for (int j = 0; j < 4; j++) {
+					n = giWarmAdd(out, n, kernel, shapes[j] | hits[h] | materials);
+					if (cache) n = giWarmAdd(out, n, kernel, shapes[j] | hits[h] | materials | cache);
+				}
 			}
 		n = giWarmAdd(out, n, GI_WATER_LIGHT_KERNEL, materials);
 		n = giWarmAdd(out, n, GI_WATER_RESOLVE_KERNEL, materials);
@@ -128,10 +137,12 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint32_t *out) {
 	}
 	if (features & (GI_WARM_ROUGH | GI_WARM_MATERIALS)) {
 		n = giWarmAdd(out, n, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | materials);
+		if (cache) n = giWarmAdd(out, n, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | materials | cache);
 		n = giWarmAdd(out, n, GI_WARM_COMPOSE, GI_ROUGH_TEMPORAL_KEY);
 		n = giWarmAdd(out, n, GI_WARM_COMPOSE, GI_ROUGH_SPATIAL_KEY);
 		n = giWarmAdd(out, n, GI_WARM_COMPOSE, GI_ROUGH_COMPOSE_KEY | format << 5 | (materials ? 8u : 0));
 	}
+	if (cache) n = giWarmAdd(out, n, GI_CACHE_KERNEL, materials);
 	// The compositions (giComposeKey): packed on a coarser grid, highlights, the water bed's light (wet).
 	for (int packed = features & GI_WARM_PREPARED ? 1 : 0; packed >= 0; packed--)
 		for (int highlights = features & GI_WARM_HIGHLIGHTS ? 1 : 0; highlights >= 0; highlights--)
@@ -173,6 +184,13 @@ static bool giWarmRenderThreadPipelines(GiPixel *s, uint32_t features, MTLPixelF
 		ok &= s->glassUpsampleHits != nil;
 	}
 	giPreparing = preparing;
+	// The light cache's resolve and sizing pipelines (giCacheBegin builds them on the first frame with the switch on).
+	if (features & GI_WARM_LIGHT_CACHE) @autoreleasepool {
+		id<MTLComputePipelineState> resolve = giCachePipeline(s, @"gi_cache_resolve"), sizer = giCachePipeline(s, @"gi_cache_sizes");
+		ok &= resolve != nil && sizer != nil;
+		[resolve release];
+		[sizer release];
+	}
 	if ((features & GI_WARM_WATER) && (features & GI_WARM_GLASS)) @autoreleasepool {
 		NSError *error = nil;
 		id<MTLFunction> fragment = [[s->rayLibrary newFunctionWithName:@"gi_glass_blend"
@@ -204,7 +222,7 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 			[text release];
 			return 0;
 		}
-		uint32_t *records = calloc(2 * GI_WARM_MAX, sizeof(uint32_t));
+		uint64_t *records = calloc(2 * GI_WARM_MAX, sizeof(uint64_t));
 		int count = records ? mc_gipixel_warm_census(features, format, records) : 0;
 		atomic_store(&giWarmRecords, count + 1); // (and the render thread's pipelines, one task)
 		atomic_store(&giWarmBuilt, 0);
@@ -238,7 +256,7 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 								ok = giWarmRenderThreadPipelines(s, features, (MTLPixelFormat)format);
 							} else if (records[2 * i] == GI_WARM_COMPOSE) {
 								GiComposeVariant v = {0};
-								v.key = records[2 * i + 1];
+								v.key = (uint32_t)records[2 * i + 1];
 								giComposeBuild(s, &v);
 								ok = v.pipeline != nil;
 								[v.pipeline release];

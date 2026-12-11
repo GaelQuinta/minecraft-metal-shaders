@@ -184,6 +184,7 @@ kernel void gi_glass_reflect(
     constant float4 *actorBounds [[buffer(29), function_constant(GI_REFLECT_ACTORS)]],
     device atomic_uint *skyDraw [[buffer(30)]],
     texture2d<float, access::write> hits [[texture(6), function_constant(GI_MIRROR_HITS)]], GiGlassBlend glassBlend [[buffer(26)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
 	if (GI_MIRROR_HITS) hits.write(float4(0), xy); // (a hit below writes over it)
@@ -240,6 +241,7 @@ kernel void gi_glass_reflect(
 	float3 radiance = 0;
 	bool lit = true;
 	uint slot = ~0u;
+	bool fromCache = false; // (the light cache lit the hit)
 	GiReflectHit at;
 	float3 transmission = 1;
 	float4 identity = 0;
@@ -261,7 +263,12 @@ kernel void gi_glass_reflect(
 			                     sampler, scene, alpha, absorbers, at);
 			if (lit) {
 				shaded = at.radiance;
-				if (frame.paths) {
+				// The light cache, as in the water mirror (gi_water_reflect).
+				float3 cached;
+				fromCache = GI_CACHE_READ && giCacheGather(cache, float3(at.block) + at.local, at.normal, cached);
+				if (fromCache)
+					shaded += at.albedo * cached;
+				else if (frame.paths) {
 					bool claimed = true;
 					for (uint k = 0; k < 4 && claimed; k++) {
 						float unused;
@@ -269,7 +276,7 @@ kernel void gi_glass_reflect(
 					}
 					if (claimed) slot = atomic_fetch_add_explicit(pendingCount, 1, memory_order_relaxed);
 				}
-				if (slot >= frame.pending) shaded += at.ambient; // P1's sky term where the corner cache is off or full
+				if (slot >= frame.pending && !fromCache) shaded += at.ambient; // P1's sky term where the corner cache is off or full
 			}
 		}
 		if (lit) radiance = shaded * transmission;

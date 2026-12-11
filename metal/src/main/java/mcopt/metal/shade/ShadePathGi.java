@@ -141,6 +141,7 @@ public final class ShadePathGi {
 			return;
 		}
 		world = level;
+		ShadePixelGi.cacheWorld = System.identityHashCode(level);
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			ShadePixelGi.taaSource();

@@ -129,6 +129,7 @@ kernel void gi_rough_trace(
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::read> replaced [[texture(3)]], texture2d<half, access::write> sampled [[texture(4)]],
     texture2d<half, access::write> aux [[texture(5)]], texture2d<uint, access::write> keys [[texture(6)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (!GI_ROUGH || any(xy >= uint2(p.screen.zw))) return;
 	uint2 raster = giRoughRaster(xy, p);
@@ -240,19 +241,27 @@ kernel void gi_rough_trace(
 						            giExteriorVisibility(sampleOrigin, p.lightDir.xyz, cells, n) *
 						            giTransmission(sampleOrigin, p.lightDir.xyz, path.max_distance, cells, n, absorbers);
 				}
-				if (any(albedo > 0)) {
-					float3 diffuse = 0;
-					if (p.settings.w > .5)
-						diffuse += giDirectLights(sampleOrigin, surface, scene, cells, sampler, p, GiPortalGuide{}, rng,
-						                          absorbers, alpha);
+				// The light cache (ptgi_cache.metal, function constant 76): where the four nodes around the hit are settled, their
+				// light in place of the hit's own sample and path; else those, offered to the node nearest the hit.
+				float3 cached;
+				if (any(albedo > 0) && GI_CACHE_READ && giCacheGather(cache, hitPosition, surface, cached))
+					radiance += albedo * cached;
+				else if (any(albedo > 0)) {
+					float3 diffuse = 0, lamp = 0;
+					if (p.settings.w > .5) {
+						lamp = giDirectLights(sampleOrigin, surface, scene, cells, sampler, p, GiPortalGuide{}, rng, absorbers, alpha);
+						diffuse += lamp;
+					}
 					float3 d;
-					float pdf;
+					float pdf, daylight = 0;
 					float3 w = giSampleScatter(sampleOrigin, surface, GiPortalGuide{}, GiScatter{},
 					                           float2(giRandom(rng), giRandom(rng)), rng, d, pdf);
 					if (any(w > 0))
 						diffuse += w * giPixelIncoming(sampleOrigin, surface, d, scene, faces, cells, sampler, p, geometry,
-						                               pdf, rng, absorbers, alpha, details, texels, GiLocalScene{});
+						                               pdf, rng, absorbers, alpha, details, texels, GiLocalScene{}, GiPortalGuide{}, false,
+						                               nullptr, nullptr, 0, uint3(0), nullptr, GI_CACHE_READ ? &daylight : nullptr);
 					radiance += albedo * max(diffuse, 0.0);
+					if (GI_CACHE_READ) giCacheOffer(cache, hitPosition, surface, lamp, diffuse - lamp, daylight * dot(w, GI_CACHE_LUMINANCE));
 				}
 				radiance *= giTransmission(origin, direction, hit.distance, cells, n, absorbers);
 				distance = hit.distance;

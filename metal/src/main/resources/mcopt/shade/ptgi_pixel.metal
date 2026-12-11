@@ -294,6 +294,7 @@ kernel void gi_pixel_trace(
     constant float &leafShare [[buffer(22), function_constant(GI_LEAF_LIGHT)]],
     texture2d<half, access::read> youngHistory [[texture(23), function_constant(GI_YOUNG_SCHEDULE)]],
     texture2d<uint, access::write> youngTally [[texture(24), function_constant(GI_YOUNG_SCHEDULE)]],
+    constant GiCacheArgs &cache [[buffer(26), function_constant(GI_CACHE_DEPOSIT)]],
     uint2 xy [[thread_position_in_grid]]) {
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
@@ -401,6 +402,7 @@ kernel void gi_pixel_trace(
 		youngBefore = float(youngHistory.read(min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1)).a);
 	bool youngSkipped = false;
 	uint youngTraced = 0;
+	float3 cacheLamp = 0; // GI_CACHE_DEPOSIT: the next-event share of light, for the light cache's lamp part
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -564,10 +566,13 @@ kernel void gi_pixel_trace(
 			device const GiLightVertexPool *secondaryEmitters = GI_HAS_SECONDARY && connections ? &lightVertices : nullptr;
 			if (connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
-			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,pathIndex,true},0,
-				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
-				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
+			if (p.settings.w > .5 || sampler.moving) {
+				float3 direct = giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,pathIndex,true},0,
+				                               changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
+				                               false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
+				light += direct;
+				if (GI_CACHE_DEPOSIT) cacheLamp += direct;
+			}
 			float pdf, weight;
 			uint lobe = 4;
 			float4 hit = 0;
@@ -617,6 +622,22 @@ kernel void gi_pixel_trace(
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
+		if (GI_CACHE_DEPOSIT) {
+			// The light cache (ptgi_cache.metal): this receiver's paths, before its albedo, go to the lattice node nearest it, the
+			// next-event share as lamp light and the rest as onward light. Not from a sheet, an entity or leaves passing light
+			// (their receiving side changes), a texel that traced nothing, one whose sampled light an entity shadowed, under
+			// look.reach (the visible surface's own gain) or in a frame with moving lights. A full block's face lies on its
+			// solid cell's side, which the depth's rounding cannot move.
+			uint key = 0;
+			bool deposit = !guide.plant && !guide.entity && !(GI_LEAF_LIGHT && guide.foliage) && samples > 0 && actorShadow == 0 &&
+			               sampler.reach.strength <= 0 && !(cache.flags & GI_CACHE_NO_DEPOSITS) && all(isfinite(light)) && all(light >= 0);
+			float3 at = local;
+			uint axis = abs(rasterNormal.x) > .5 ? 0 : abs(rasterNormal.y) > .5 ? 1 : 2;
+			if (deposit && cells[giIndex(uint3(solid), side)].albedo.w == 1) at[axis] = float(solid[axis] + (rasterNormal[axis] > 0 ? 1 : 0));
+			GiCachePlace place;
+			if (deposit && giCachePlace(at, rasterNormal, place)) key = giCacheKey(cache, place, int(round(place.u)), int(round(place.v)));
+			giCacheDeposit(cache, key, max(cacheLamp, 0.0), max(light - cacheLamp, 0.0), daylight, float(samples));
+		}
 		const float3 luminance = float3(.2126, .7152, .0722);
 		if (GI_DIMENSIONS && p.sky.w > 1.5) {
 			// The ambient floor: steady environmental light, so it counts with the daylight share.

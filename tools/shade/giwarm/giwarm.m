@@ -81,7 +81,7 @@ static void probeStop(const char *what) {
 }
 
 // ---- what is built ---------------------------------------------------------------------------------------------------
-typedef struct { const char *name; GiRayKernel kernel; uint32_t flags; } RayItem;
+typedef struct { const char *name; GiRayKernel kernel; GiRayFlags flags; } RayItem;
 // Later variants a session meets (not built by the preparation): the scene's actors, windows, a quality level's features.
 static const RayItem rays[] = {
 	{"diffuse actors", GI_DIFFUSE_KERNEL, GI_RAY_ACTORS},
@@ -178,6 +178,14 @@ static double renderThreadPipelines(GiPixel *s, bool print, uint32_t features) {
 		[fragment release];
 	}
 	if (print) printf("ITEM render thread: glass blend %.1f ms\n", ms() - t);
+	t = ms();
+	if (features & GI_WARM_LIGHT_CACHE) {
+		id<MTLComputePipelineState> resolve = giCachePipeline(s, @"gi_cache_resolve"), sizer = giCachePipeline(s, @"gi_cache_sizes");
+		check(resolve && sizer, "light cache resolve and sizing pipelines");
+		[resolve release];
+		[sizer release];
+		if (print) printf("ITEM render thread: light cache resolve and sizing %.1f ms\n", ms() - t);
+	}
 	return ms() - t0;
 }
 
@@ -199,7 +207,8 @@ static void buildCompose(GiPixel *s, uint32_t key, const char *name) {
 
 // GiWarmUp.features for each quality level's knobs (GiBudget.LEVELS) and the defaults of everything else.
 static const char *levelNames[] = {"off", "performance", "balanced", "quality", "ultra"};
-// The play settings (a level number followed by p, e.g. warmed=3p) add youngPaths=true (more paths and skipping); the
+// The play settings (a level number followed by p, e.g. warmed=3p) add youngPaths=true (more paths and skipping), c the light
+// cache (mcopt.shade.ptgi.test.lightCache, e.g. warmed=4c); the
 // physical lamp switches (look.lampPower, look.bounceAlbedo, look.nightSky) set no function constant.
 static uint32_t levelFeatures(int level) {
 	uint32_t f = GI_WARM_SINGLE | GI_WARM_PREPARED | GI_WARM_LOOK | GI_WARM_SOLAR | GI_WARM_YOUNG_CLAMP | GI_WARM_PANE;
@@ -283,21 +292,21 @@ int main(int argc, char **argv) {
 				check(added >= 0, "binary archive written");
 			} else if (!strncmp(step, "build=", 6)) {
 				// a first world at level L without a warm-up: the preparation, then every census pipeline, one after another
-				uint32_t out[2 * GI_WARM_MAX];
+				uint64_t out[2 * GI_WARM_MAX];
 				int n = mc_gipixel_warm_census(levelFeatures(atoi(step + 6)), MTLPixelFormatRGBA16Float, out);
 				if (s) mc_gipixel_free(s);
 				s = prepared(source);
 				double prepMs = ms() - t0, worst = 0;
 				for (int i = 0; i < n; i++) {
 					double t = ms();
-					if (out[2 * i] == GI_WARM_COMPOSE) buildCompose(s, out[2 * i + 1], "census composition");
+					if (out[2 * i] == GI_WARM_COMPOSE) buildCompose(s, (uint32_t)out[2 * i + 1], "census composition");
 					else buildRay(s, &(RayItem){"census ray variant", (GiRayKernel)out[2 * i], out[2 * i + 1]});
 					if (ms() - t > worst) worst = ms() - t;
 				}
 				printf("STEP build (%s): preparation %.0f ms, then %d pipelines %.0f ms (worst %.0f ms)\n", levelNames[atoi(step + 6)], prepMs, n, ms() - t0 - prepMs, worst);
 			} else if (!strcmp(step, "census")) {
 				// how many pipelines each quality level's settings can ask for beyond the preparation (GiWarmUp.features)
-				uint32_t out[2 * GI_WARM_MAX];
+				uint64_t out[2 * GI_WARM_MAX];
 				for (int l = 1; l <= 4; l++) {
 					for (int play = 0; play <= 1; play++) {
 						int n = mc_gipixel_warm_census(levelFeatures(l) | (play ? GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP : 0), MTLPixelFormatRGBA16Float, out), rays = 0;
@@ -309,7 +318,8 @@ int main(int argc, char **argv) {
 				// "warmed" or "warmed=LEVEL": the warm-up as the game runs it (mc_gipixel_warm, from the title screen: no context),
 				// then a first world's preparation, every census record and the render-thread pipelines must come from the cache
 				int level = step[6] == '=' ? atoi(step + 7) : 4;
-				uint32_t features = levelFeatures(level) | (step[6] == '=' && strchr(step + 7, 'p') ? GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP : 0);
+				uint32_t features = levelFeatures(level) | (step[6] == '=' && strchr(step + 7, 'p') ? GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP : 0) |
+				                    (step[6] == '=' && strchr(step + 7, 'c') ? GI_WARM_LIGHT_CACHE : 0);
 				double limit = getenv("WARM_MS") ? atof(getenv("WARM_MS")) : 30;
 				check(mc_gipixel_warm(NULL, source.UTF8String, features, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
 				check(mc_gipixel_warm(NULL, source.UTF8String, features, MTLPixelFormatRGBA16Float) == 0, "a second warm-up is refused while one runs");
@@ -326,12 +336,12 @@ int main(int argc, char **argv) {
 				double prepMs = ms() - t;
 				printf("ITEM after warm-up: preparation %.1f ms\n", prepMs);
 				check(prepMs < 4 * limit, "the preparation comes from the cache after the warm-up");
-				uint32_t out[2 * GI_WARM_MAX];
+				uint64_t out[2 * GI_WARM_MAX];
 				int n = mc_gipixel_warm_census(features, MTLPixelFormatRGBA16Float, out);
 				double worst = 0, sum = 0;
 				for (int i = 0; i < n; i++) {
 					t = ms();
-					if (out[2 * i] == GI_WARM_COMPOSE) buildCompose(fresh, out[2 * i + 1], "census composition");
+					if (out[2 * i] == GI_WARM_COMPOSE) buildCompose(fresh, (uint32_t)out[2 * i + 1], "census composition");
 					else buildRay(fresh, &(RayItem){"census ray variant", (GiRayKernel)out[2 * i], out[2 * i + 1]});
 					double one = ms() - t;
 					sum += one;

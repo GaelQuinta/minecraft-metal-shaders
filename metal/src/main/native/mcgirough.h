@@ -152,7 +152,9 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	}
 	if (!s->rough && !(s->rough = calloc(1, sizeof(GiRough)))) return;
 	GiRough *r = s->rough;
-	GiRayPipeline *ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0), NULL); // (off the render thread: none until ready)
+	GiRayPipeline *ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0) | giCacheFlag(s), NULL); // (off the render thread: none until ready)
+	// (the light cache's reader, mcgicache.h, until its pipeline is built: the reflections as with the switch off)
+	if (!ray && giCacheFlag(s)) ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0), NULL);
 	if (!ray || !giRoughPipelines(s, r, scene.pixelFormat) || !giRoughImages(s, r)) return;
 	// A new publication of the same volume keeps the history: the game republishes a held view's scene several times a
 	// second (a section rebuilt with the same cells, a light update), and a history that started again on each one never
@@ -193,6 +195,7 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 	[c setBytes:&frame length:sizeof(frame) atIndex:16];
+	if (ray->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 25);
 	id<MTLTexture> traced[] = {s->material, s->rasterDepth, depth, s->replaced, r->sampled, r->aux, r->keys};
 	[c setTextures:traced withRange:NSMakeRange(0, 7)];
 	[c setTexture:s->environment ?: s->material atIndex:22];

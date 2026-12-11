@@ -21,7 +21,7 @@ public final class ShadeGiTimings {
 	static final String HUD = "mcopt.shade.ptgi.showTimings";
 	// GI_TIMING_* in mcgi.h
 	static final int TOTAL = 0, TRACE = 1, DISTANT = 2, DENOISE = 3, COMPOSE = 4, REFIT = 5, BUILDS = 6, JOBS = 7, REFLECT = 8, SHAFTS = 9, GLASS = 10,
-		GLASS_BLEND = 11, REFRACT = 12, TRANSLUCENT = 13, VALUES = 14;
+		GLASS_BLEND = 11, REFRACT = 12, TRANSLUCENT = 13, CACHE = 14, VALUES = 15;
 	private static final boolean DIAG = !"false".equals(System.getProperty("mcopt.shade.diag"));
 	private static final long SECOND = 1_000_000_000L, DIAG_PERIOD = 30 * SECOND, DIAG_WINDOW = 3 * SECOND;
 	private static final float[] values = new float[VALUES];
@@ -242,6 +242,7 @@ public final class ShadeGiTimings {
 		if (values[GLASS] > 0) s.append(ShadeLang.t(" · vidrio ", " · glass ")).append(ms(values[GLASS] + values[GLASS_BLEND]));
 		if (values[REFRACT] > 0) s.append(ShadeLang.t(" · refracción ", " · refraction ")).append(ms(values[REFRACT]));
 		if (values[TRANSLUCENT] > 0) s.append(ShadeLang.t(" · translúcidos ", " · translucent ")).append(ms(values[TRANSLUCENT]));
+		if (values[CACHE] > 0) s.append(ShadeLang.t(" · caché ", " · cache ")).append(ms(values[CACHE]));
 		if (values[DENOISE] > 0) s.append(ShadeLang.t(" · filtro ", " · denoise ")).append(ms(values[DENOISE]));
 		if (values[COMPOSE] >= .05f) s.append(ShadeLang.t(" · mezcla ", " · compose ")).append(ms(values[COMPOSE]));
 		return s.append(ShadeLang.t(" · escena ", " · scene ")).append(ms(values[REFIT] + values[BUILDS])).toString();
@@ -255,7 +256,7 @@ public final class ShadeGiTimings {
 	/** The GI stages' GPU time not in any stage: the span from the first to the last GI encoder minus the stages' sum. */
 	private static float untimed() {
 		float sum = values[TRACE] + values[DISTANT] + values[DENOISE] + values[COMPOSE] + values[REFIT] + values[REFLECT] + values[SHAFTS]
-			+ values[GLASS] + values[GLASS_BLEND] + values[REFRACT] + values[TRANSLUCENT];
+			+ values[GLASS] + values[GLASS_BLEND] + values[REFRACT] + values[TRANSLUCENT] + values[CACHE];
 		return Math.max(0, values[TOTAL] - sum);
 	}
 
@@ -311,7 +312,8 @@ public final class ShadeGiTimings {
 			| (Live.b(GiTestKey.CAUSTICS, false) ? 2097152 : 0)
 			| (Live.b(ShadePixelGi.METALFX_ENERGY, true) ? 0 : 4194304) // on by default: named only when turned off
 			| (Live.b(ShadePixelGi.TRANSLUCENTS, false) ? 8388608 : 0) | (Live.b(ShadePixelGi.LEAF_LIGHT, false) ? 16777216 : 0)
-			| (ShadePixelGi.youngPrior() > 0 ? 33554432 : 0) | (ShadePixelGi.youngPaths() != 0 ? 67108864 : 0);
+			| (ShadePixelGi.youngPrior() > 0 ? 33554432 : 0) | (ShadePixelGi.youngPaths() != 0 ? 67108864 : 0)
+			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 134217728 : 0);
 		if (on != triesSeen) {
 			triesSeen = on;
 			StringBuilder s = new StringBuilder(ShadeLang.t("prueba", "try"));
@@ -341,6 +343,7 @@ public final class ShadeGiTimings {
 			if ((on & 16777216) != 0) s.append(ShadeLang.t(" hojas", " leaves"));
 			if ((on & 33554432) != 0) s.append(ShadeLang.t(" previa", " prior"));
 			if ((on & 67108864) != 0) s.append(ShadeLang.t(" caminos", " paths"));
+			if ((on & 134217728) != 0) s.append(ShadeLang.t(" caché", " cache"));
 			triesText = on == 0 ? "" : s.toString();
 		}
 		return triesText;
@@ -350,13 +353,14 @@ public final class ShadeGiTimings {
 	static String diagPart() {
 		if (!everEnabled || measured == 0 || System.nanoTime() - measured > 2 * DIAG_PERIOD) return "";
 		double gpu = mcopt.metal.shade.taa.ShadeTaa.ON ? mcopt.metal.shade.taa.ShadeTaa.gpuFrameMs() : 0;
-		return String.format(Locale.ROOT, ", GI GPU %.2f ms (trace %.2f, distant %.2f, denoise %.2f, compose %.2f, refits %.2f, scene builds %.2f per frame, %d builds so far%s%s%s%s%s; untimed %.2f), frame %.2f ms, frame GPU %.2f ms, GI CPU %.2f ms",
+		return String.format(Locale.ROOT, ", GI GPU %.2f ms (trace %.2f, distant %.2f, denoise %.2f, compose %.2f, refits %.2f, scene builds %.2f per frame, %d builds so far%s%s%s%s%s%s; untimed %.2f), frame %.2f ms, frame GPU %.2f ms, GI CPU %.2f ms",
 			values[TOTAL], values[TRACE], values[DISTANT], values[DENOISE], values[COMPOSE], values[REFIT], values[BUILDS], (long) values[JOBS],
 			values[REFLECT] > 0 ? String.format(Locale.ROOT, ", traced reflections %.2f", values[REFLECT]) : "",
 			values[SHAFTS] > 0 ? String.format(Locale.ROOT, ", light shafts %.2f", values[SHAFTS]) : "",
 			values[GLASS] > 0 ? String.format(Locale.ROOT, ", traced glass mirror %.2f and blend %.2f", values[GLASS], values[GLASS_BLEND]) : "",
 			values[REFRACT] > 0 ? String.format(Locale.ROOT, ", refracted view %.2f", values[REFRACT]) : "",
 			values[TRANSLUCENT] > 0 ? String.format(Locale.ROOT, ", translucent light %.2f", values[TRANSLUCENT]) : "",
+			values[CACHE] > 0 ? String.format(Locale.ROOT, ", light cache %.2f", values[CACHE]) : "",
 			untimed(), wallMs, gpu, cpuMs) + (hitchText(true).isEmpty() ? ", no GI hitches" : ", " + hitchText(true));
 	}
 

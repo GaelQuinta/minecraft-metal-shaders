@@ -344,6 +344,7 @@ static GiReflectRay giReflectTrace(float3 origin, float3 direction, GiAccelerati
 // about one texel (the scene has no mip levels). Also returns what the corner cache needs: albedo, block and face.
 struct GiReflectHit {
 	float3 radiance, ambient, albedo, local;
+	float3 normal; // facing the mirrored ray (the light cache's place for the hit, ptgi_cache.metal)
 	uint3 block;
 	uint face;
 };
@@ -409,6 +410,7 @@ static bool giReflectShade(thread const GiReflectRay &traced, float3 origin, flo
 	out.ambient = ambient;
 	out.albedo = albedo;
 	out.local = local;
+	out.normal = normal;
 	out.block = block;
 	out.face = 2 * axis + (normal[axis] > 0);
 	return true;
@@ -486,6 +488,7 @@ static void giReflectModelLight(float3 position, float3 normal, float3 albedo, u
 	out.block = uint3(clamp(int3(floor(position - .01 * major)), int3(0), int3(side - 1)));
 	out.local = position - float3(out.block);
 	out.albedo = albedo;
+	out.normal = normal;
 	out.ambient = 0;
 	slot = ~0u;
 	if (queue && frame.paths) {
@@ -811,6 +814,7 @@ kernel void gi_water_reflect(
     constant float4 *actorBounds [[buffer(29), function_constant(GI_REFLECT_ACTORS)]],
     texture2d<half, access::write> reflection [[texture(0)]],
     texture2d<float, access::write> hits [[texture(6), function_constant(GI_MIRROR_HITS)]], GiGlassBlend glassBlend [[buffer(26)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
 	if (GI_MIRROR_HITS) hits.write(float4(0), xy); // (a hit below writes over it)
@@ -898,7 +902,13 @@ kernel void gi_water_reflect(
 			if (lit) {
 				shaded = at.radiance;
 				uint slot = ~0u;
-				if (frame.paths) {
+				// The light cache (ptgi_cache.metal, function constant 76): where the four nodes around the hit are settled, their
+				// light in place of the corner cache's paths (and of P1's sky term); else as before, the nodes listed for the feed.
+				float3 cached;
+				bool fromCache = GI_CACHE_READ && giCacheGather(cache, float3(at.block) + at.local, at.normal, cached);
+				if (fromCache)
+					shaded += at.albedo * cached;
+				else if (frame.paths) {
 					// Claim the four corners, then list the texel: the resolve adds their light.
 					bool claimed = true;
 					for (uint k = 0; k < 4 && claimed; k++) {
@@ -911,7 +921,7 @@ kernel void gi_water_reflect(
 				if (slot < frame.pending)
 					pending[slot] = GiReflectPending{float4(at.local, as_type<float>(at.face)), float4(at.albedo * transmission, 0), xy,
 					                                 uint2(at.block.x | (at.block.y << 7) | (at.block.z << 14), 0)};
-				else
+				else if (!fromCache)
 					shaded += at.ambient; // P1's sky term where the corner cache is off or full
 				shaded *= transmission;
 			}

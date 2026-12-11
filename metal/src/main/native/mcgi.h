@@ -189,6 +189,7 @@ _Static_assert(sizeof(GiPixelParams) == 1968, "GI pixel ABI");
 enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_MODELS, GI_TIME_PLANTS, GI_TIME_REFLECT, GI_TIME_SHAFTS,
 	GI_TIME_GLASS, GI_TIME_GLASS_BLEND, GI_TIME_REFRACT,
 	GI_TIME_TRANSLUCENT, // 11: the light volume of mcopt.shade.ptgi.test.translucents (mcgitranslucent.h)
+	GI_TIME_CACHE,       // 12: the light cache's resolve and feed (mcopt.shade.ptgi.test.lightCache, mcgicache.h)
 	GI_TIME_STAGES };
 // REFLECT: the traced water mirror and the rough metals; SHAFTS: the light shafts' march; GLASS and GLASS_BLEND: the traced
 // glass mirror and its blend into clear glass; REFRACT: the refracted view through water (test switches).
@@ -196,6 +197,7 @@ enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_
 enum { GI_TIMING_TOTAL, GI_TIMING_TRACE, GI_TIMING_DISTANT, GI_TIMING_DENOISE, GI_TIMING_COMPOSE, GI_TIMING_REFIT,
 	GI_TIMING_BUILDS, GI_TIMING_JOBS, GI_TIMING_REFLECT, GI_TIMING_SHAFTS, GI_TIMING_GLASS, GI_TIMING_GLASS_BLEND, GI_TIMING_REFRACT,
 	GI_TIMING_TRANSLUCENT, // 13: GI_TIME_TRANSLUCENT
+	GI_TIMING_CACHE,       // 14: GI_TIME_CACHE
 	GI_TIMING_VALUES };
 extern int mc_gi_timing_on;
 void mc_gi_timing_enable(int on);

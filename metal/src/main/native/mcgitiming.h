@@ -175,6 +175,7 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	v[GI_TIMING_GLASS_BLEND] = (float)stage[GI_TIME_GLASS_BLEND] * ms;
 	v[GI_TIMING_REFRACT] = (float)stage[GI_TIME_REFRACT] * ms;
 	v[GI_TIMING_TRANSLUCENT] = (float)stage[GI_TIME_TRANSLUCENT] * ms;
+	v[GI_TIMING_CACHE] = (float)stage[GI_TIME_CACHE] * ms;
 	os_unfair_lock_lock(&giTime.lock);
 	// About a third of a second at 60 fps: steady enough to read, quick enough to follow a settings change.
 	float k = giTime.frames ? .05f : 1.f;
