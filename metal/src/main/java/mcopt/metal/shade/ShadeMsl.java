@@ -416,9 +416,11 @@ public final class ShadeMsl {
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
 		int[][] sets = prewarmWorld(name);
-		if (sets == null || !ShadeExperimental.PTGI || !ShadePathGi.running()) return sets;
+		if (sets == null || !ShadeExperimental.PTGI || !(ShadePathGi.running() || GiWarmUp.prewarmCapture())) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
+		// (GiWarmUp.prewarmCapture: also at the start-up reload when path tracing is switched on, so that the first traced
+		// frames do not build these on the render thread: with Metal's cache cold 0.2 to 0.8 s each, 6 to 19 of them.)
 		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
 		for (int[] formats : sets) {
 			expanded.add(formats);

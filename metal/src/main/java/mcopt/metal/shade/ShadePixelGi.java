@@ -171,6 +171,7 @@ public final class ShadePixelGi {
 		ShadeEntityGeometry.close();
 		ShadePlayerGeometry.close();
 		ShadeGiTimings.close();
+		GiWarmUp.saveArchive(); // (only with its test switch on)
 		resetHistory();
 		status = "preparing";
 		try {
@@ -197,7 +198,7 @@ public final class ShadePixelGi {
 	}
 
 	// The standalone Metal fixtures read this same list in the same compilation order.
-	private static String shaderSource() {
+	static String shaderSource() {
 		StringBuilder source = new StringBuilder(ShadeMsl.GI_DEFINE);
 		ShadeMsl.resource("ptgi_pipeline.txt").lines().filter(name -> !name.isBlank()).forEach(name ->
 			source.append("#line 1 \"").append(name).append("\"\n").append(ShadeMsl.resource(name)).append('\n'));
@@ -206,12 +207,14 @@ public final class ShadePixelGi {
 
 	static void prepare(long ctx) throws Throwable {
 		if (state != 0 || preparation != 0 || !ShadeCompile.PARALLEL) return;
+		try { GiWarmUp.configure(); } catch (Throwable e) { /* (the preparation's QoS as before) */ }
 		ByteBuffer source = MemoryUtil.memUTF8(shaderSource());
 		try {
 			preparation = (long) Native.PREPARE.invokeExact(ctx, MemoryUtil.memAddress(source));
 			if (preparation == 0) throw new IllegalStateException("Could not start the GI shader compiler");
 			status = "compiling ray pipelines";
 		} finally { MemoryUtil.memFree(source); }
+		GiWarmUp.started(ctx); // (behind the preparation: the pipelines the settings can ask for next, at QoS utility)
 	}
 
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {

@@ -138,11 +138,11 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Path-traced global illumination** (experimental): needs an M3 or newer Mac, the HDR shader pipeline (on by default; the
   experimental far terrain, `mcopt.lod`, turns it off) and **Shaders → Lighting → Improved lighting**. Turn on Shaders → Experimental → Experimental features
   and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
-  to toggle it. The feature defaults to off. Expect some stutter the first time you enter a world with it on, and
-  sometimes during the first minute of play: the game is compiling the path tracer's shader pipelines for your Mac and your
-  settings, and traced light appears once they are ready. macOS keeps the compiled pipelines, so later sessions start
-  smoothly; the wait comes back once after a mod or macOS update, and briefly the first time you switch on a path-tracing
-  feature. It is still experimental: if you try it, please report what you see in an
+  to toggle it. The feature defaults to off. With it on, the game compiles the path tracer's shader pipelines for your Mac
+  and your settings in the background from the title screen on, and macOS keeps them. The first time, and once after a
+  mod or macOS update, that takes up to half a minute: enter a world sooner and traced light appears a little after the
+  world does. Later sessions start at once. Switching path tracing on in play for the very first time can still cost a
+  few short pauses. It is still experimental: if you try it, please report what you see in an
   [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,

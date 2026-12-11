@@ -606,6 +606,9 @@ static void giRayRelease(GiRayPipeline *ray) {
 	[ray->table release];
 	[ray->texels release];
 }
+// The per-machine binary archive (mcgiarchive.h; a test switch, off by default: nil, and nothing here changes).
+static id<MTLBinaryArchive> giArchive;
+static void giArchiveAddCompute(MTLComputePipelineDescriptor *desc);
 static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction> kernel, id<MTLFunction> cutout, id<MTLFunction> actorCutout, NSError **error) {
 	if (!kernel || !cutout) return false;
 	MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor new] autorelease];
@@ -613,7 +616,10 @@ static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction
 	MTLLinkedFunctions *linked = [[MTLLinkedFunctions new] autorelease];
 	linked.functions = actorCutout ? @[cutout,actorCutout] : @[cutout];
 	desc.linkedFunctions = linked;
+	id<MTLBinaryArchive> archive = giArchive;
+	if (archive) desc.binaryArchives = @[archive];
 	ray->pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:error];
+	if (archive && ray->pipeline) giArchiveAddCompute(desc);
 	ray->alpha = [[ray->pipeline functionHandleWithFunction:cutout] retain];
 	if (actorCutout) ray->actorAlpha = [[ray->pipeline functionHandleWithFunction:actorCutout] retain];
 	return ray->pipeline != nil && ray->alpha != nil && (!actorCutout || ray->actorAlpha != nil);
@@ -946,6 +952,7 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, uint32_t flag
 		ray = giRayCompileVariant(s, kernel, flags & ~fast);
 	return ray;
 }
+#include "mcgiarchive.h"
 // The composition pipelines (giComposeVariant) and the rough reflections' (mcgirough.h), each in a record like a ray
 // variant's, kept for the tracer's life.
 typedef struct GiComposeVariant {
@@ -974,7 +981,7 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 			pd.vertexFunction = s->vs;
 			pd.fragmentFunction = fn;
 			pd.colorAttachments[0].pixelFormat = format;
-			v->pipeline = [s->device newRenderPipelineStateWithDescriptor:pd error:&error];
+			v->pipeline = giArchiveRender(s->device, pd, &error);
 		} else if (fn) {
 			v->pipeline = [s->device newComputePipelineStateWithFunction:fn error:&error];
 		}
@@ -998,7 +1005,7 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 		pd.fragmentFunction = fragment;
 		pd.colorAttachments[0].pixelFormat = format;
 		if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
-		pipeline = [s->device newRenderPipelineStateWithDescriptor:pd error:&error];
+		pipeline = giArchiveRender(s->device, pd, &error);
 	}
 	if (!pipeline) fprintf(stderr, "[mcopt] GI compose: %s\n", error.localizedDescription.UTF8String);
 	v->pipeline = pipeline;
@@ -1285,19 +1292,34 @@ GiPixel *mc_gipixel_new(Ctx *ctx, const char *source, char *err, int cap) {
 }
 @end
 
+// The preparation worker's queue, shared with the warm-up (mc_gipixel_warm). Each block runs at giPipelineQos: utility
+// unless the warm-up's test switch is off (mc_gipixel_pipeline_qos), where it is user-initiated as before. Metal's compiler
+// service compiles a request at its sender's QoS: with four busy game-like threads, a cold preparation at user-initiated
+// delayed their work by up to 175 ms and a user-interactive thread's by 189 ms; at utility by 8 ms, as with nothing compiling,
+// for a preparation of 7.9 s instead of 5.3 s (tools/shade/giwarm, M4 Pro).
+static qos_class_t giPipelineQos = QOS_CLASS_UTILITY;
+void mc_gipixel_pipeline_qos(int lowered) {
+	giPipelineQos = lowered ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED;
+}
+#include <Block.h>
+static void giPipelineAsync(dispatch_block_t work) {
+	static dispatch_queue_t queue;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		queue = dispatch_queue_create("mcopt.gi.pipeline", DISPATCH_QUEUE_SERIAL);
+	});
+	dispatch_block_t block = dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, giPipelineQos, 0, work);
+	dispatch_async(queue, block);
+	Block_release(block);
+}
+
 McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
 	@autoreleasepool {
 		id<MTLDevice> device = ctx->device;
 		NSString *text = [NSString stringWithUTF8String:source];
 		if (!device || !text) return nil;
 		McGiPreparation *job = [McGiPreparation new];
-		static dispatch_queue_t queue;
-		static dispatch_once_t once;
-		dispatch_once(&once, ^{
-			queue = dispatch_queue_create("mcopt.gi.pipeline", dispatch_queue_attr_make_with_qos_class(
-				DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
-		});
-		dispatch_async(queue, ^{
+		giPipelineAsync(^{
 			@autoreleasepool {
 				@synchronized(job) {
 					if (job->abandoned) return;
@@ -1314,6 +1336,8 @@ McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
 		return job;
 	}
 }
+
+#include "mcgiwarm.h"
 
 // 0 while pending, -1 with a diagnostic on failure, owned GiPixel on success.
 // Exactly one render-thread caller takes the result and releases the ticket.

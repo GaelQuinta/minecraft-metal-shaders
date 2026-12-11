@@ -19,7 +19,8 @@
 		"PathGiPlayerGeometryMixin",
 		"GiRenderTypeAccess",
 		"GiRenderSetupAccess",
-		"GiTextureBindingAccess"
+		"GiTextureBindingAccess",
+		"PathGiTitleScreenMixin"
 	],
 	"injectors": {
 		"defaultRequire": 0

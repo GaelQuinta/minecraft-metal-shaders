@@ -30,7 +30,7 @@ public final class ShadePathGi {
 
 	private ShadePathGi() {}
 
-	private static boolean enabled() {
+	static boolean enabled() {
 		return ShadeExperimental.PTGI && Live.b(KEY, false) && blocker() == NONE;
 	}
 
