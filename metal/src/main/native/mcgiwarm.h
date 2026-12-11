@@ -39,6 +39,7 @@ enum {
 	GI_WARM_PANE = 1 << 26,         // light on glass panes: the light volume (default on)
 	GI_WARM_LIGHT_CACHE = 1 << 27,  // the light cache (mcgicache.h, a test switch): its readers' and feed's variants (75, 76)
 	GI_WARM_LIGHT_CACHE_BOUNCE = 1 << 28, // and its bounce part read by the trace (77)
+	GI_WARM_BOUNCE_SPLIT = 1 << 29, // bounced light on a lattice (mcgibounce.h, a test switch): shared bounces and the passes (79, 80)
 };
 enum { GI_WARM_MAX = 1024, GI_WARM_COMPOSE = 0xffu };
 
@@ -73,7 +74,10 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	int youngs = (features & GI_WARM_YOUNG) && (features & GI_WARM_YOUNG_SKIP) ? 2 : 1;
 	if (!(features & GI_WARM_YOUNG) && (features & GI_WARM_YOUNG_SKIP)) young[0] = GI_RAY_YOUNG_SKIP;
 	// Shared bounces: the path kernel with them (62) where the frame has no light subpaths, which the census leaves out.
-	uint32_t reservoirs = features & GI_WARM_RESERVOIRS ? GI_RAY_RESERVOIRS : 0;
+	// (the bounce lattice turns them on: mcgibounce.h)
+	uint32_t reservoirs = features & (GI_WARM_RESERVOIRS | GI_WARM_BOUNCE_SPLIT) ? GI_RAY_RESERVOIRS : 0;
+	// The bounce lattice's direct and bounce passes beside each shared-bounces pipeline, and the reuse pass's variant.
+	GiRayFlags split = features & GI_WARM_BOUNCE_SPLIT ? GI_RAY_BOUNCE_SPLIT : 0;
 	uint32_t diffuse[32];
 	int d = 0;
 	// (a moving light, ENTITY_LIGHTS, comes with or without traced models: the player's torch, a mob's lantern)
@@ -90,11 +94,16 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 		for (int y = 0; y < youngs; y++) {
 			n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y]);
 			if (optional) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional);
+			for (int o = 0; split && o <= (optional ? 1 : 0); o++) {
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | (o ? optional : 0) | GI_RAY_BOUNCE_SPLIT);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | (o ? optional : 0) | GI_RAY_BOUNCE_PASS);
+			}
 			if (cache) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache);
 		}
 		if (reservoirs) {
 			n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i]);
 			n = giWarmAdd(out, n, GI_RESERVOIR_HISTORY_KERNEL, diffuse[i]);
+			if (split) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | split);
 		}
 		// the window sun's donors (sun mode 6, the default), traced from the same scene
 		if ((features & GI_WARM_SOLAR) && (diffuse[i] & GI_RAY_APERTURES))

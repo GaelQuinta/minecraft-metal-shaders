@@ -276,6 +276,54 @@ constant float GI_YOUNG_SKIPPED = .75; // raw alpha of a texel that skipped: val
 // What counts as a fresh sample in raw alpha: .5 (valid) without the skip, which no sample's alpha (0, or 1 and up) lies
 // between, so the threshold changes nothing then.
 constant float GI_SAMPLE_FLOOR = GI_YOUNG_SKIP ? .875 : .5;
+// Bounced light at a lower rate than direct light (mcopt.shade.ptgi.test.bounceScale, mcgibounce.h; needs bounce sample
+// reuse, GI_HAS_RESERVOIRS). The path kernel runs twice. With GI_BOUNCE_SPLIT (79) it is the direct pass over every
+// texel: light at the receiver and what its first segment reaches (open sky, an emitter's face), and no bounce. With
+// GI_BOUNCE_PASS (80) it is the bounce pass over one texel in GI_BOUNCE_CYCLE (2, 4, 9 or 16, moverBounds[80].w) on a
+// lattice that turns each frame (giBounceTexel): the light leaving the first hit and everything after it, as a bounce
+// sample for gi_bounce_resample, which then gives every texel the bounce of the lattice texels around it on its surface
+// (the same reuse, with GI_BOUNCE_SPLIT). Both left undefined, nothing of this is compiled.
+constant bool GI_BOUNCE_SPLIT_SWITCH [[function_constant(79)]];
+constant bool GI_BOUNCE_SPLIT = is_function_constant_defined(GI_BOUNCE_SPLIT_SWITCH) && GI_BOUNCE_SPLIT_SWITCH;
+constant bool GI_BOUNCE_PASS_SWITCH [[function_constant(80)]];
+constant bool GI_BOUNCE_PASS = is_function_constant_defined(GI_BOUNCE_PASS_SWITCH) && GI_BOUNCE_PASS_SWITCH;
+static uint giBounceCycle(constant GiPixelParams &p) { return max(uint(p.moverBounds[80].w), 1u); }
+static uint giBounceSide(uint cycle) { return cycle >= 16u ? 4u : cycle >= 9u ? 3u : 2u; }
+// The lattice point of an s x s block that traces bounce this frame: every block position once per cycle, the next one
+// far from the last (2x2: the diagonals first; 3x3: steps of 4 along the rows; 4x4: Bayer order).
+constant uchar giBounceOrder4[4] = {0, 3, 1, 2};
+constant uchar giBounceOrder16[16] = {0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12};
+static int2 giBounceOrigin(uint cycle, uint frame) {
+	if (cycle >= 16u) {
+		uint j = giBounceOrder16[frame & 15u];
+		return int2(j & 3u, j >> 2u);
+	}
+	if (cycle >= 9u) {
+		uint j = (frame % 9u) * 4u % 9u;
+		return int2(j % 3u, j / 3u);
+	}
+	uint j = giBounceOrder4[frame & 3u];
+	return int2(j & 1u, j >> 1u);
+}
+// Whether a texel traces bounce this frame. A cycle of 2 is a checkerboard that alternates.
+static bool giBounceOn(int2 at, uint cycle, uint frame) {
+	if (cycle < 4u) return ((uint(at.x) + uint(at.y) + frame) & 1u) == 0u;
+	int s = int(giBounceSide(cycle));
+	int2 o = giBounceOrigin(cycle, frame);
+	return all(((at - o) % s + s) % s == 0);
+}
+// The bounce pass's thread to its texel.
+static uint2 giBounceTexel(uint2 lane, uint cycle, uint frame) {
+	if (cycle < 4u) return uint2(2u * lane.x + ((lane.y + frame) & 1u), lane.y);
+	return lane * giBounceSide(cycle) + uint2(giBounceOrigin(cycle, frame));
+}
+// The nearest texel that traces bounce this frame.
+static int2 giBounceSnap(int2 at, uint cycle, uint frame) {
+	if (cycle < 4u) return giBounceOn(at, cycle, frame) ? at : int2(at.x ^ 1, at.y);
+	float s = float(giBounceSide(cycle));
+	int2 o = giBounceOrigin(cycle, frame);
+	return o + int2(floor(float2(at - o) / s + .5)) * int(s);
+}
 // What a path's first bounce found, for reuse: the hit and its normal in grid-local blocks and the radiance leaving it
 // towards the receiver, before the absorption between the two. Only a hit whose radiance does not depend on where it is
 // seen from is taken: diffuse terrain, with no estimator at or after it weighted by the receiver's own densities.

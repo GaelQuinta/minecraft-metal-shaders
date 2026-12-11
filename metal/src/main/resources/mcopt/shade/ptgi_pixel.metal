@@ -389,7 +389,11 @@ kernel void gi_pixel_trace(
     texture2d<half, access::read> youngHistory [[texture(23), function_constant(GI_YOUNG_SCHEDULE)]],
     texture2d<uint, access::write> youngTally [[texture(24), function_constant(GI_YOUNG_SCHEDULE)]],
     constant GiCacheArgs &cache [[buffer(26), function_constant(GI_CACHE_DEPOSIT)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    uint2 lane [[thread_position_in_grid]]) {
+	// GI_BOUNCE_PASS (mcopt.shade.ptgi.test.bounceScale): a thread per texel of this frame's bounce lattice; it writes that
+	// texel's bounce sample and the bounce light that could not be one (into radiance, times the cycle), nothing else.
+	const uint bounceCycle = GI_BOUNCE_SPLIT || GI_BOUNCE_PASS ? giBounceCycle(p) : 1u;
+	const uint2 xy = GI_BOUNCE_PASS ? giBounceTexel(lane, bounceCycle, p.control.z) : lane;
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
@@ -534,7 +538,11 @@ kernel void gi_pixel_trace(
 				sampler.nearAreas = nearPoints;
 		}
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
-		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, p.control.z} : giPathBudget(xy,p.control.z,p.control.x);
+		// (the bounce pass: random numbers apart from the direct pass's, and its own sequence, a step each time the texel
+		// traces bounce, so that a texel's bounce directions keep the sequence's spread)
+		if (GI_BOUNCE_PASS) rng = giHash(rng ^ 0x6a09e667u);
+		const uint sequenceFrame = GI_BOUNCE_PASS ? p.control.z / bounceCycle : p.control.z;
+		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, sequenceFrame} : giPathBudget(xy,sequenceFrame,p.control.x);
 		uint samples = budget.count;
 		// GI_YOUNG_PATHS: more paths on a young history, on indices of their own (pathIndex); GI_YOUNG_SKIP: none on
 		// every other frame of a settled one in a held view, unless the frame publishes an edit or the held light is traced
@@ -574,10 +582,13 @@ kernel void gi_pixel_trace(
 				sunWindow = {};
 			}
 		}
-		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
+		// (GI_BOUNCE_PASS: a receiver that keeps its whole path, below, is the direct pass's; segments: giPixelIncoming)
+		if (GI_BOUNCE_PASS && !reservoirs) samples = 0;
+		const uint segments = GI_BOUNCE_PASS ? 2u : GI_BOUNCE_SPLIT && reservoirs ? 1u : 0u;
+		uint primaryArea = guide.plant || GI_BOUNCE_PASS ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
 		// A two-sided sheet alternates its receiving side, and light paths share emitter densities.
-		bool remember = GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
+		bool remember = !GI_BOUNCE_PASS && GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
 		                !(GI_HAS_LIGHT_PATHS && ((p.control.x >> 16u) & 15u));
 		GiLightMemory memory = giNoLightMemory(remember);
 		// On the frame that publishes a geometry edit, receivers near it start both memories anew: a door that opened
@@ -650,7 +661,7 @@ kernel void gi_pixel_trace(
 				sequence >>= 1;
 			}
 			if (GI_HAS_REUSE) sampler.refresh = refresh + 7u*i;
-			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
+			if (!GI_BOUNCE_PASS && GI_HAS_CONDUCTORS && p.conductor.w > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					float3 sun = giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
@@ -662,7 +673,7 @@ kernel void gi_pixel_trace(
 					daylight += dot(sun, float3(.2126, .7152, .0722));
 				}
 			}
-			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
+			if (!GI_BOUNCE_PASS && GI_HAS_APERTURES && sunWindow.span.x > 0) {
 				GiSolarSample donor;
 				if (!GI_LIVE_SOLAR || p.sun.w > 3.5) {
 					donor = giCachedSolar(sunWindow,solarSamples,p.sun.w,rng);
@@ -680,14 +691,14 @@ kernel void gi_pixel_trace(
 				light += sun;
 				daylight += dot(sun, float3(.2126, .7152, .0722));
 			}
-			if (GI_HAS_MIRROR_POINTS)
+			if (!GI_BOUNCE_PASS && GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			uint connections = GI_HAS_LIGHT_PATHS ? (p.control.x >> 16u) & 15u : 0u;
 			device const GiSolarSample *secondarySun = GI_HAS_SECONDARY && GI_HAS_APERTURES && p.sun.w > 3.5 && any(p.sun.rgb > 0) ? solarSamples : nullptr;
 			device const GiLightVertexPool *secondaryEmitters = GI_HAS_SECONDARY && connections ? &lightVertices : nullptr;
-			if (connections)
+			if (!GI_BOUNCE_PASS && connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
-			if (p.settings.w > .5 || sampler.moving) {
+			if (!GI_BOUNCE_PASS && (p.settings.w > .5 || sampler.moving)) {
 				float3 direct = giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,pathIndex,true},0,
 				                               changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
 				                               false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
@@ -708,13 +719,13 @@ kernel void gi_pixel_trace(
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr,
-					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs && segments != 1 ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh, segments);
 				} else {
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr,
-					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs && segments != 1 ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh, segments);
 				}
 				light += weight * incoming;
 				daylight += weight * incomingDaylight;
@@ -762,14 +773,15 @@ kernel void gi_pixel_trace(
 			giCacheDeposit(cache, key, max(cacheLamp, 0.0), max(light - cacheLamp, 0.0), daylight, float(samples));
 		}
 		const float3 luminance = float3(.2126, .7152, .0722);
-		if (GI_DIMENSIONS && p.sky.w > 1.5) {
+		if (!GI_BOUNCE_PASS && GI_DIMENSIONS && p.sky.w > 1.5) {
 			// The ambient floor: steady environmental light, so it counts with the daylight share.
 			float3 ambient = giDimensionOpen(p.sky.rgb, rasterNormal) * (GI_DIMENSION_FLOOR * float(samples));
 			light += ambient;
 			daylight += dot(ambient, luminance);
 		}
 		if (reservoirs) {
-			foundLight.w = 1;
+			// (GI_BOUNCE_SPLIT: 2, a receiver whose bounce the lattice's samples give it)
+			foundLight.w = GI_BOUNCE_SPLIT ? 2 : 1;
 			float keptLight = dot(kept.radiance, luminance), keptTarget = keptLight * keptCosine;
 			if (foundSum > 0 && keptTarget > 0) {
 				// What the kept sample stands for, as solid angle at this receiver: the others' shares over its own target.
@@ -783,6 +795,16 @@ kernel void gi_pixel_trace(
 		light *= filteringAlbedo / paths;
 		if (separateHand) hand *= filteringAlbedo / paths;
 		n = rasterNormal;
+	}
+	if (GI_BOUNCE_PASS) {
+		// The bounce light that could not be a sample (a first hit on an entity, a sheet, leaves passing light or a metal)
+		// counts on this texel alone, so it stands for the cycle's other frames as well; alpha its daylight share.
+		if (reservoirs) {
+			radiance.write(half4(half3(giStoredRadiance(light * float(bounceCycle))), half(1. - lampShare)), xy);
+			bouncePoint.write(foundPoint, xy);
+			bounceLight.write(foundLight, xy);
+		}
+		return;
 	}
 	if ((p.movers.w & 1u) != 0) {
 		// Terrain uses the otherwise-unused low history bits. Reject an appearing
@@ -804,7 +826,8 @@ kernel void gi_pixel_trace(
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
 		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
 	}
-	if (GI_HAS_RESERVOIRS) {
+	// (GI_BOUNCE_SPLIT: a lattice texel's sample is the bounce pass's)
+	if (GI_HAS_RESERVOIRS && !(GI_BOUNCE_SPLIT && reservoirs && giBounceOn(int2(xy), bounceCycle, p.control.z))) {
 		bouncePoint.write(foundPoint, xy);
 		bounceLight.write(foundLight, xy);
 	}

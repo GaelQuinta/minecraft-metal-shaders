@@ -74,6 +74,13 @@ final class ShadeGiOptions {
 		SCALES, new String[] {"Auto", "25%", "33%", "37,5%", "40%", "42%", "50%", "100%"},
 		new String[] {"Auto", "25%", "33%", "37.5%", "40%", "42%", "50%", "100%"},
 		preset(GiBudget.SCALE, SCALES, 0));
+	// Bounced light on a coarser lattice than direct light (mcopt.shade.ptgi.test.bounceScale, mcgibounce.h): a trial, shown
+	// beside the ray resolution only with the developer switch or while its property is set (ShadeGiPage); read live.
+	static final String[] BOUNCE_SCALES = new String[] {"100", "50", "25", "11", "6"};
+	static final ShadeOption BOUNCE_SCALE = choice(ShadePixelGi.BOUNCE_SCALE, "Resolución del rebote", "Bounce light resolution",
+		"Prueba. Parte de los puntos trazados que trazan también la luz rebotada en cada fotograma; los demás la toman de sus vecinos de la misma superficie. La luz directa sigue la Resolución de rayos. Menos = más rápido y un rebote algo más suave.",
+		"Trial. Share of the traced points that also trace bounced light each frame; the others take it from their neighbours on the same surface. Direct light keeps the Ray resolution. Lower = faster and slightly softer bounced light.",
+		BOUNCE_SCALES, new String[] {"Total", "50%", "25%", "11%", "6%"}, new String[] {"Full", "50%", "25%", "11%", "6%"}, () -> 0);
 	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes", "Bounces",
 		"Cuántas veces rebota la luz. Más = salas más llenas de luz y más lento.", "How many times light bounces. More = fuller rooms and slower.", 1, 8,
 		() -> {
@@ -315,6 +322,7 @@ final class ShadeGiOptions {
 	static final Object[] QUALITY = {
 		h("Calidad", "Quality"),
 		SCALE,
+		BOUNCE_SCALE,
 		BOUNCES,
 		PIXEL_SAMPLES,
 		BOUNCE_REUSE,

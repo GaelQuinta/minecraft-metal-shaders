@@ -794,5 +794,10 @@
   "10% of view": "畫面10%",
   "5% of view": "畫面5%",
   "2% of view": "畫面2%",
-  "How much of the PICTURE (not of the ray count) may take extra rays each frame where something was just revealed, granted in small tiles that take turns. Lower = faster while turning; newly revealed areas then stay noisy a little longer.": "每幀畫面（而非光線數量）中有多少可以在剛顯露的地方獲得額外光線，以小塊輪流分配。越低轉身時越快；剛顯露的區域會稍久一些保持雜訊。"
+  "How much of the PICTURE (not of the ray count) may take extra rays each frame where something was just revealed, granted in small tiles that take turns. Lower = faster while turning; newly revealed areas then stay noisy a little longer.": "每幀畫面（而非光線數量）中有多少可以在剛顯露的地方獲得額外光線，以小塊輪流分配。越低轉身時越快；剛顯露的區域會稍久一些保持雜訊。",
+  "Bounce light resolution": "反彈光解析度",
+  "Trial. Share of the traced points that also trace bounced light each frame; the others take it from their neighbours on the same surface. Direct light keeps the Ray resolution. Lower = faster and slightly softer bounced light.": "試驗。每幀同時追蹤反彈光的追蹤點所佔比例；其餘的點從同一表面上的鄰點取得。直接光仍按光線解析度追蹤。越低越快，反彈光也略柔和。",
+  "11%": "11%",
+  "6%": "6%",
+  " bounce ": " 反彈 "
 }

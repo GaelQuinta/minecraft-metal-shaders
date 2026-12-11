@@ -32,7 +32,7 @@ public final class ShadeGiTimings {
 	private static int frames;
 	private static String compact = "";
 	/** The GI_TRY switches tries() last saw (bits in its order) and their text. */
-	private static int triesSeen, budgetSeen = -1;
+	private static int triesSeen, budgetSeen = -1, bounceSeen = -1;
 	private static String triesText = "";
 
 	private ShadeGiTimings() {}
@@ -317,12 +317,15 @@ public final class ShadeGiTimings {
 			| (Live.b(ShadePixelGi.TRANSLUCENTS, false) ? 8388608 : 0) | (Live.b(ShadePixelGi.LEAF_LIGHT, false) ? 16777216 : 0)
 			| (ShadePixelGi.youngPrior() > 0 ? 33554432 : 0) | (ShadePixelGi.youngPaths() != 0 ? 67108864 : 0)
 			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 134217728 : 0)
-			| (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 0 : 268435456); // on by default: named only when turned off
+			| (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 0 : 268435456) // on by default: named only when turned off
+			| (ShadePixelGi.bounceScale() < 100 ? 536870912 : 0);
 		// the young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget), shown beside "paths": 0 no limit
 		int budget = (on & 67108864) != 0 ? Math.round(Live.f(ShadePixelGi.YOUNG_PATHS + ".budget", 0f, 0f, 100f)) : 0;
-		if (on != triesSeen || budget != budgetSeen) {
+		int bounce = ShadePixelGi.bounceScale(); // (mcopt.shade.ptgi.test.bounceScale, shown with its share)
+		if (on != triesSeen || budget != budgetSeen || bounce != bounceSeen) {
 			triesSeen = on;
 			budgetSeen = budget;
+			bounceSeen = bounce;
 			StringBuilder s = new StringBuilder(ShadeLang.t("prueba", "try"));
 			if ((on & 1) != 0) s.append(ShadeLang.t(" luces", " lights"));
 			if ((on & 4) != 0) s.append(ShadeLang.t(" filtro", " filter"));
@@ -352,6 +355,7 @@ public final class ShadeGiTimings {
 			if ((on & 67108864) != 0) s.append(ShadeLang.t(" caminos", " paths")).append(budget > 0 ? " " + budget + "%" : "");
 			if ((on & 134217728) != 0) s.append(ShadeLang.t(" caché", " cache"));
 			if ((on & 268435456) != 0) s.append(ShadeLang.t(" sin-calma", " no-clamp"));
+			if ((on & 536870912) != 0) s.append(ShadeLang.t(" rebote ", " bounce ")).append(bounce).append('%');
 			triesText = on == 0 ? "" : s.toString();
 		}
 		return triesText;

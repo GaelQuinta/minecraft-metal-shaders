@@ -61,6 +61,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)),
+			BOUNCE_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_bounce_scale").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -393,6 +395,16 @@ public final class ShadePixelGi {
 	// Its stage 2 (under the switch above, read live; unset, it follows the switch above: lightCacheBounce): the trace's first-bounce vertices take the cache's light
 	// for the rest of their path where it is settled, instead of tracing on (mcgicache.h). A toggle keeps the lighting history.
 	static final String LIGHT_CACHE_BOUNCE = LIGHT_CACHE + ".bounce";
+	// Bounced light on a coarser lattice than direct light (mcgibounce.h, PTGI_ISOLATION.md, test switches): the share of the
+	// trace grid's texels that trace bounce each frame, 100 (off, the default), 50, 25, 11 or 6; read live. A change keeps the
+	// lighting history.
+	static final String BOUNCE_SCALE = "mcopt.shade.ptgi.test.bounceScale";
+
+	/** The bounce lattice's share in percent (100: off). */
+	static int bounceScale() {
+		int v = Live.i(BOUNCE_SCALE, 100);
+		return v >= 100 || v <= 0 ? 100 : v >= 50 ? 50 : v >= 25 ? 25 : v >= 11 ? 11 : 6;
+	}
 
 	/** The bounce part: as set, else with the cache (the GI page's one row and the A/B key turn both on and off together). */
 	static boolean lightCacheBounce() {
@@ -747,6 +759,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_PATHS + ".budget", 0f, 0f, 100f) / 100f);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
+			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

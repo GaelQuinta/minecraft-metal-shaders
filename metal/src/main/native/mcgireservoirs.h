@@ -14,6 +14,7 @@ typedef struct {
 } GiReservoirFrame;
 struct GiReservoirs {
 	id<MTLTexture> traced, foundPoint, foundLight; // the path kernel's light and bounce sample
+	id<MTLTexture> residual; // mcgibounce.h: the bounce pass's light that was no sample, made on its first frame
 	id<MTLTexture> point[2], light[2], receiver[2]; // only with a count to keep
 	int w, h, read;
 	bool ready; // last frame wrote the set this one reads
@@ -29,8 +30,8 @@ enum { GI_RESERVOIR_DEFAULT_CAP = 0, GI_RESERVOIR_DEFAULT_RADIUS = 24, GI_RESERV
 
 static void giReservoirsReleaseImages(struct GiReservoirs *r) {
 	if (!r) return;
-	[r->traced release]; [r->foundPoint release]; [r->foundLight release];
-	r->traced = r->foundPoint = r->foundLight = nil;
+	[r->traced release]; [r->foundPoint release]; [r->foundLight release]; [r->residual release];
+	r->traced = r->foundPoint = r->foundLight = r->residual = nil;
 	for (int i = 0; i < 2; i++) {
 		[r->point[i] release]; [r->light[i] release]; [r->receiver[i] release];
 		r->point[i] = r->light[i] = r->receiver[i] = nil;
@@ -81,7 +82,7 @@ static bool giReservoirsEnsure(GiPixel *s) {
 // read (no reset, no emitter or lighting change); geometry: this frame's edit, marked on its publication frame. Both
 // matter only with reservoirs kept.
 static bool giReservoirsResample(GiPixel *s, GiScene *g, id<MTLCommandBuffer> cb, const GiPixelParams *p, const GiActorFrame *actors,
-                                 GiRayPipeline *pass, bool history, GiChanges geometry) {
+                                 GiRayPipeline *pass, bool history, GiChanges geometry, id<MTLTexture> residual) {
 	struct GiReservoirs *r = s->reservoirs;
 	uint32_t cap = giReservoirCap(r);
 	simd_int4 origin = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2], (int32_t)g->params.info[0]};
@@ -122,6 +123,7 @@ static bool giReservoirsResample(GiPixel *s, GiScene *g, id<MTLCommandBuffer> cb
 			r->read ^= 1;
 		}
 		[c setTexture:s->raw atIndex:13];
+		if (residual) [c setTexture:residual atIndex:14]; // (mcgibounce.h: the lattice-aware variant)
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 		r->passes++;
 	}

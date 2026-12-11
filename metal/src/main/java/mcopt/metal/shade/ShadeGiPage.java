@@ -68,7 +68,10 @@ final class ShadeGiPage {
 				row.add(new BackToPreset(screen));
 			} else if (item instanceof ShadeOption o) {
 				// the young paths' budget only while the young paths are on (mcopt.shade.ptgi.test.youngPaths)
-				if (o != ShadeGiOptions.YOUNG_BUDGET || ShadePixelGi.youngPaths() != 0) row.add(instance(o));
+				// and the bounce light's resolution, a trial, with the developer switch or its property set
+				if (o == ShadeGiOptions.BOUNCE_SCALE) {
+					if (ShadeExperimental.PTGI_DEV || System.getProperty(ShadePixelGi.BOUNCE_SCALE) != null) row.add(instance(o));
+				} else if (o != ShadeGiOptions.YOUNG_BUDGET || ShadePixelGi.youngPaths() != 0) row.add(instance(o));
 			}
 			if (row.size() == 2) flush(list, row, options);
 		}

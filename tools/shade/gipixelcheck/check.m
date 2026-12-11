@@ -12,7 +12,7 @@ static uint32_t giTrials(void) {
 }
 // GI_ALSO=<words>: combinations of phase 2's switches. Every resolve also runs with the named switches on, as the game
 // would set them: highlights, entities (control bits 12 and 13), shafts (the traced visibility volume), far (far range),
-// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15), young (the young-history clamp at GI_YOUNG_STRENGTH, 1 by default), lightcache (the world-space light cache). A check that toggles one of them itself compares it against
+// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15), young (the young-history clamp at GI_YOUNG_STRENGTH, 1 by default), lightcache (the world-space light cache), bouncescale (bounced light on GI_BOUNCE_SCALE percent of the texels, 25 by default). A check that toggles one of them itself compares it against
 // itself, so combine a check only with switches it does not own. Every composed frame must be finite (COMBO lines). The
 // shafts only fill the volume the mod's volumetric light reads later in the frame (no VL here): the GI frame is unchanged.
 static float *pixels(Enc *e, id<MTLTexture> t);
@@ -52,6 +52,7 @@ static int resolveWithTrials(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> s
 	if (giAlso("lookemitters")) mc_gipixel_look_emitters(s, 1);
 	if (giAlso("bouncereuse")) copy.control.x |= GI_TEST_BOUNCE_RESERVOIRS;
 	if (giAlso("lightcache")) mc_gipixel_light_cache(s, 1, 1);
+	if (giAlso("bouncescale")) mc_gipixel_bounce_scale(s, getenv("GI_BOUNCE_SCALE") ? atoi(getenv("GI_BOUNCE_SCALE")) : 25);
 	if (giAlso("young")) mc_gipixel_young_clamp(s, getenv("GI_YOUNG_STRENGTH") ? (float)atof(getenv("GI_YOUNG_STRENGTH")) : 1);
 	int result = mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
 	if (scene.pixelFormat == MTLPixelFormatRGBA16Float) {

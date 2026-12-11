@@ -72,7 +72,11 @@ enum : GiRayFlags {
 	GI_RAY_LIGHT_CACHE = 1ull << 32,
 	// mcopt.shade.ptgi.test.lightCache.bounce (mcgicache.h): the diffuse trace's first-bounce vertices read the cache's bounce
 	// part (function constant 77), set only then and only with GI_RAY_LIGHT_CACHE
-	GI_RAY_LIGHT_CACHE_BOUNCE = 1ull << 33
+	GI_RAY_LIGHT_CACHE_BOUNCE = 1ull << 33,
+	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): the path kernel's direct pass (function constant 79, also the bounce
+	// sample reuse pass's lattice-aware variant) and its bounce pass (80)
+	GI_RAY_BOUNCE_SPLIT = 1ull << 34,
+	GI_RAY_BOUNCE_PASS = 1ull << 35
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
@@ -390,6 +394,8 @@ typedef struct {
 	// shader write (always, unless GI_FIXED_GUIDE_WRITE); mirrorsAsked: the last resolve asked for the polished mirrors.
 	uint32_t fixedBits;
 	bool guideWrite, mirrorsAsked;
+	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): one texel in this many traces bounce each frame; 0 or 1 off.
+	uint32_t bounceCycle;
 } GiPixel;
 // GI_FIXED_GUIDE_WRITE: the full-size raster guides (material, replaced) are allocated without shader write while the
 // polished mirrors (the one kernel that writes them) are not asked for, so that Metal may keep them losslessly compressed:
@@ -693,7 +699,9 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 // Optional flags specialize only kernels which actually use them.
 static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	// The bounce reuse pass traces shadow rays through terrain and entities and marches absorbers, nothing else.
-	if (kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
+	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT);
+	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS);
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
 	// through leaves when that switch is on.
 	if (kernel == GI_TRANSLUCENT_KERNEL) return flags & (GI_RAY_LEAF_LIGHT | GI_RAY_MATERIALS);
@@ -791,6 +799,14 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	if (flags & GI_RAY_LIGHT_CACHE_BOUNCE) {
 		bool on = true; // ptgi_cache.metal GI_CACHE_BOUNCE: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:77];
+	}
+	if (flags & GI_RAY_BOUNCE_SPLIT) {
+		bool on = true; // ptgi_transport_types.metal GI_BOUNCE_SPLIT: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:79];
+	}
+	if (flags & GI_RAY_BOUNCE_PASS) {
+		bool on = true; // ptgi_transport_types.metal GI_BOUNCE_PASS: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:80];
 	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
@@ -1116,6 +1132,7 @@ static void giRayDiscover(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 #include "mcgishafts.h"
 #include "mcgitranslucent.h"
 #include "mcgireservoirs.h"
+#include "mcgibounce.h"
 // Polished metal mirrors: off (as with the option off) until their baseline pipeline has compiled off the render thread.
 int mc_gipixel_mirrors(GiPixel *s) {
 	return s && giRayDeferred(s, GI_MIRROR_KERNEL, 0, NULL) != NULL;
@@ -2042,7 +2059,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// with the deep-bounce cache or light subpaths, whose estimators at and after the first hit are weighted by the
 	// receiver's own densities, nor under the reference image, which is the plain estimator's mean. Both pipelines must
 	// exist before the trace leaves the sample out of its light.
-	bool reservoirs = (p->control.x & GI_TEST_BOUNCE_RESERVOIRS) && !reuse && !lightPaths && !s->reference;
+	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h) traces bounce on a lattice and needs this reuse to give it to every
+	// texel: it turns the reuse on. Not with the light cache or the remembered bounces, whose estimators at the receiver
+	// take the whole path, nor with reservoirs kept between frames (a test), nor with the young paths' skip (a settled
+	// tile's traced frames can be the other ones than a texel's turn on the lattice, which would never trace its bounce).
+	bool split = s->bounceCycle > 1 && !reuse && !lightPaths && !s->reference && !cache && !reuseBounces &&
+	             giReservoirCap(s->reservoirs) == 0 && !(s->youngSchedule & GI_RAY_YOUNG_SKIP);
+	bool reservoirs = ((p->control.x & GI_TEST_BOUNCE_RESERVOIRS) || split) && !reuse && !lightPaths && !s->reference;
 	GiRayPipeline *resample = NULL;
 	if (reservoirs) {
 		reservoirs = giReservoirsEnsure(s) && (resample = giRayVariant(s, giReservoirCap(s->reservoirs) ? GI_RESERVOIR_HISTORY_KERNEL : GI_RESERVOIR_KERNEL, flags)) != NULL &&
@@ -2120,6 +2143,17 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		return NO;
 	}
 	reservoirs = reservoirs && (diffuse->flags & GI_RAY_RESERVOIRS);
+	// The split's three pipelines; until each is ready (in the game) the frame traces as without it.
+	GiRayPipeline *directPass = NULL, *bouncePass = NULL;
+	if (split && reservoirs && !(diffuse->flags & GI_RAY_LIGHT_CACHE) && giBounceResidual(s)) {
+		directPass = giRayDeferred(s, GI_DIFFUSE_KERNEL, diffuse->flags | GI_RAY_BOUNCE_SPLIT, NULL);
+		bouncePass = directPass ? giRayDeferred(s, GI_DIFFUSE_KERNEL, diffuse->flags | GI_RAY_BOUNCE_PASS, NULL) : NULL;
+		GiRayPipeline *lattice = bouncePass ? giRayDeferred(s, GI_RESERVOIR_KERNEL, resample->flags | GI_RAY_BOUNCE_SPLIT, NULL) : NULL;
+		if (lattice) resample = lattice;
+		else bouncePass = NULL;
+	}
+	split = bouncePass != NULL;
+	traceParams.moverBounds[80].w = split ? (float)s->bounceCycle : 0;
 	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail.
 	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
 	if (reuse) {
@@ -2273,6 +2307,23 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setComputePipelineState:diffuse->pipeline];
 		[c setIntersectionFunctionTable:diffuse->table atBufferIndex:9];
 	}
+	if (split) {
+		// The bounce pass first: it reads the prepared receivers, which the direct pass's depth guide then overwrites. Its
+		// residual image stands at the raw light's slot.
+		if (!giRayBind(c, cb, bouncePass, g->texels, actors->arguments)) {
+			[c endEncoding]; [c release];
+			return NO;
+		}
+		[c setTexture:s->reservoirs->residual atIndex:3];
+		[c dispatchThreads:giBounceGrid(s->w, s->h, s->bounceCycle) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+		[c memoryBarrierWithScope:MTLBarrierScopeTextures];
+		if (!giRayBind(c, cb, directPass, g->texels, actors->arguments)) {
+			[c endEncoding]; [c release];
+			return NO;
+		}
+		[c setTexture:s->reservoirs->traced atIndex:3];
+		s->tracedFlags = directPass->flags;
+	}
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (s->youngSchedule & GI_RAY_YOUNG_PATHS) giYoungBudgetCount(s, c);
 	s->mirrorsAsked = p->lightDir.w > .5f;
@@ -2357,7 +2408,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	if (reservoirs) {
 		// A removed lamp or a changed sun or sky may be in any kept sample's light: every reservoir starts anew.
 		bool history = !s->reset && !p->control.w && !(changes.emitter.minimum.w > 0) && !giPixelLightingChanged(s, p);
-		if (!giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry)) {
+		if (!giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry, split ? s->reservoirs->residual : nil)) {
 			id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 			[copy copyFromTexture:s->reservoirs->traced toTexture:s->raw];
 			[copy endEncoding];

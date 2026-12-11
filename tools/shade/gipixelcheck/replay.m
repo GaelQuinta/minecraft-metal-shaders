@@ -431,6 +431,8 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	if (getenv("GI_REFLECT_ACTORS")) mc_gipixel_reflection_actors(d->s, 1);
 	// GI_LIGHT_CACHE=1 (mcopt.shade.ptgi.test.lightCache) or 3 (with .lightCache.bounce): the world-space light cache.
 	if (getenv("GI_LIGHT_CACHE")) mc_gipixel_light_cache(d->s, atoi(getenv("GI_LIGHT_CACHE")), 1);
+	// GI_BOUNCE_SCALE=<percent> (mcopt.shade.ptgi.test.bounceScale): bounced light on that share of the texels (50, 25, 11, 6).
+	if (getenv("GI_BOUNCE_SCALE")) mc_gipixel_bounce_scale(d->s, atoi(getenv("GI_BOUNCE_SCALE")));
 	// GI_FAST_INTERSECTION=1 (mcopt.shade.ptgi.test.fastIntersection): section structures prefer intersection speed.
 	if (getenv("GI_FAST_INTERSECTION") && !leader) mc_gi_fast_intersection(d->g, atoi(getenv("GI_FAST_INTERSECTION")));
 	// Measuring aids of the scene store (GI_TEST_STRUCTURES): GI_INSET=<n> adds every cube face again cut into n x n, set
@@ -1100,6 +1102,8 @@ static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, 
 	for (int k = 0; k < sides; k++) sideOpen(r, &side[k], k && shared ? &side[0] : NULL, k ? r->sourceB : nil);
 	// GI_YOUNG_TILES_B=<0|1>: side B's mcopt.shade.ptgi.test.youngTiles (compare: the frames must be identical either way)
 	if (sides > 1 && getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(side[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
+	// GI_BOUNCE_SCALE_B=<percent>: side B's mcopt.shade.ptgi.test.bounceScale
+	if (sides > 1 && getenv("GI_BOUNCE_SCALE_B")) mc_gipixel_bounce_scale(side[1].s, atoi(getenv("GI_BOUNCE_SCALE_B")));
 	for (int f = 0; f < frames; f++) {
 		@autoreleasepool {
 			FrameResult result[2] = {};
@@ -1482,6 +1486,7 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 	if (getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(sides[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	if (getenv("GI_REFLECT_ACTORS_B")) mc_gipixel_reflection_actors(sides[1].s, atoi(getenv("GI_REFLECT_ACTORS_B")));
 	if (getenv("GI_LIGHT_CACHE_B")) mc_gipixel_light_cache(sides[1].s, atoi(getenv("GI_LIGHT_CACHE_B")), 1);
+	if (getenv("GI_BOUNCE_SCALE_B")) mc_gipixel_bounce_scale(sides[1].s, atoi(getenv("GI_BOUNCE_SCALE_B")));
 	if (getenv("GI_FAST_INTERSECTION_B")) mc_gi_fast_intersection(sides[1].g, atoi(getenv("GI_FAST_INTERSECTION_B")));
 	if (getenv("GI_INSET_B")) sides[1].g->testInset = atoi(getenv("GI_INSET_B"));
 	if (getenv("GI_COMPACT_B")) sides[1].g->testCompact = atoi(getenv("GI_COMPACT_B")) > 0;
@@ -1745,7 +1750,8 @@ static int modeCompare(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
 	uint32_t mask = getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0;
-	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B"), "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders> or GI_YOUNG_TILES_B");
+	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B") || getenv("GI_BOUNCE_SCALE_B"),
+	      "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders>, GI_YOUNG_TILES_B or GI_BOUNCE_SCALE_B");
 	if (r->sourceB) printf("COMPARE side B runs the shaders in %s\n", getenv("GI_SHADERS_B"));
 	bool ok = compareMask(r, &c, dir.lastPathComponent, mask, getenv("GI_PASS") != NULL, envNumber("GI_REQUIRE_IDENTICAL", 0) != 0,
 	                      !getenv("GI_REBUILT"));

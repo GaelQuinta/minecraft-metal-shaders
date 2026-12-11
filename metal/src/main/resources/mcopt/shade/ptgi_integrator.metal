@@ -9,7 +9,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
                               uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr,
                               thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr,
-                              constant GiCacheArgs *bounceCache = nullptr, bool bounceRefresh = false) {
+                              constant GiCacheArgs *bounceCache = nullptr, bool bounceRefresh = false, uint segments = 0) {
+	// segments (mcopt.shade.ptgi.test.bounceScale, GI_BOUNCE_SPLIT): 0 the whole path; 1 its first segment alone, what the
+	// receiver sees directly along it (open sky, an emitter's face, the Nether's haze); 2 everything after that, from the
+	// light leaving the first hit on. 1 and 2 add up to 0 in expectation.
 	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
 	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
 	// mirrors.
@@ -81,7 +84,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		}
 		auto hit = trace.intersect(path, scene, alpha);
 		float limit = hit.type == intersection_type::none ? path.max_distance : hit.distance;
-		if (GI_DIMENSIONS && p.sky.w > 1.5 && !tail.training) {
+		if (GI_DIMENSIONS && p.sky.w > 1.5 && !tail.training && (bounce > 0 || segments != 2)) {
 			float haze = hit.type == intersection_type::none ? 1. : 1. - exp(-hit.distance / GI_DIMENSION_HAZE);
 			float3 glow = throughput * giDimensionAmbient(p.sky.rgb, direction) * ((1. - GI_DIMENSION_FLOOR) * haze) * (bounce > 0 ? p.settings.x : 1.0);
 			result += glow;
@@ -97,9 +100,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (tail.training) break;
 			float3 normal = contact.normal;
 			if (dot(normal,-direction) <= 0) break;
-			if (p.settings.w > .5)
+			if (p.settings.w > .5 && (bounce > 0 || segments != 2))
 				result += throughput * giFarRgb(contact.emission)*(4.0*GI_PI*GI_SURFACE_POWER) * (bounce ? p.settings.x : 1.0);
-			if (bounce == bounces) break;
+			if (bounce == bounces || segments == 1) break;
 			throughput *= giBounceAlbedo(giFarRgb(contact.albedo), p);
 			if (!any(throughput > 0)) break;
 			origin += direction*contact.distance + normal*.003;
@@ -122,7 +125,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
+			if (!tail.training && (bounce > 0 || segments != 2) && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
 				float3 sky = throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 				result += sky;
 				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
@@ -167,7 +170,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 					normal = -normal;
 				else break;
 			}
-			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
+			if (!(tail.training && bounce==p.control.y+1) && (bounce > 0 || segments != 2) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
 				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
 				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, bounce == 0 ? sampler : pathLights, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
 				          (bounce > 0 ? p.settings.x : 1.0);
@@ -191,6 +194,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
 		}
+		if (segments == 1) break; // (the first hit's emission was the last of the first segment)
 		if (GI_CACHE_BOUNCE && bounce > 0 && !cacheTerrain) bounceActor = true;
 		bool startTraining = false;
 		if (GI_HAS_REUSE && reuseKey) {

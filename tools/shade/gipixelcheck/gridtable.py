@@ -16,7 +16,8 @@ for path in sys.argv[1:]:
         if line.startswith('GRID '):
             f = dict(re.findall(r'(\w+)=(\S+)', line))
             name = f['grid'] + (' ' + f['filter'] if f['filter'] != 'compute' else '') + \
-                (' up' + f['upscale'] if f['upscale'] != '0' else '') + (' energy' + f['energy'] if f.get('energy', '1') != '1' and f['filter'] == 'metalfx' else '')
+                (' up' + f['upscale'] if f['upscale'] != '0' else '') + (' energy' + f['energy'] if f.get('energy', '1') != '1' and f['filter'] == 'metalfx' else '') + \
+                (' bounce' + f['bounce'] if f.get('bounce', '100') != '100' else '')
             if f.get('loop', '0') != '0':
                 name += ' loop'
             mode = 'pan' if f['pan'] != '0' else 'held'
@@ -29,7 +30,8 @@ for path in sys.argv[1:]:
             cap = re.search(r'capture=(\S+)', line).group(1)
             cfg = dict(re.findall(r'(GI_\w+)=(\S+)', re.search(r'cfg=\[([^\]]*)\]', line).group(1)))
             name = cfg.get('GI_GRID', '') + (' ' + cfg['GI_FILTER'] if 'GI_FILTER' in cfg else '') + \
-                (' up' + cfg['GI_METALFX_UPSCALE'] if 'GI_METALFX_UPSCALE' in cfg else '')
+                (' up' + cfg['GI_METALFX_UPSCALE'] if 'GI_METALFX_UPSCALE' in cfg else '') + \
+                (' bounce' + cfg['GI_BOUNCE_SCALE'] if cfg.get('GI_BOUNCE_SCALE', '100') != '100' else '')
             stages = dict((k, float(v)) for k, v in re.findall(r' (\w+) ([\d.]+) \[', line))
             others = re.search(r'others=\[([^\]]*)\]', line).group(1).strip()
             if stages:

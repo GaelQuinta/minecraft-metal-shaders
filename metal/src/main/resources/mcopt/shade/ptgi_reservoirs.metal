@@ -162,6 +162,7 @@ kernel void gi_bounce_resample(
     texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
     texture2d<float, access::read> foundPoints [[texture(5)]], texture2d<uint, access::read> foundLights [[texture(6)]],
     texture2d<half, access::write> radiance [[texture(13)]],
+    texture2d<half, access::read> residual [[texture(14), function_constant(GI_BOUNCE_SPLIT)]],
     uint2 xy [[thread_position_in_grid]]) {
 	int2 size = int2(p.screen.zw);
 	if (any(int2(xy) >= size)) return;
@@ -173,6 +174,22 @@ kernel void gi_bounce_resample(
 		return;
 	}
 	const float3 luminance = float3(.2126, .7152, .0722);
+	// GI_BOUNCE_SPLIT (mcopt.shade.ptgi.test.bounceScale): only the texels of this frame's bounce lattice traced a bounce
+	// (ownBounce; the others' foundLights.w is 2) and only they lend. Every texel keeps the pairwise weights as before, its
+	// own domain one of each pair, whether or not it traced this frame: a texel's own technique is sampled on one frame of
+	// the cycle, so its own sample, when it has one, is taken times the cycle (Russian roulette over the cycle), and the
+	// lenders' samples keep their bounded share (a sample near this receiver and far from the lender's, whose geometry
+	// term here is huge, gets little of it). A lattice texel also adds the bounce light its path could not hand over as a
+	// sample (the bounce pass's residual, already times the cycle).
+	uint cycle = GI_BOUNCE_SPLIT ? giBounceCycle(p) : 1u;
+	bool ownBounce = !GI_BOUNCE_SPLIT || foundLights.read(xy).w == 1u;
+	if (GI_BOUNCE_SPLIT && ownBounce) {
+		float4 more = float4(residual.read(xy));
+		float before = dot(float3(base.rgb), luminance), add = dot(more.rgb, luminance);
+		float daylight = before * saturate(2. - float(base.a)) + add * more.a;
+		float lampShare = before + add > 0 ? saturate(1. - daylight / (before + add)) : 0.;
+		base = half4(half3(min(float3(base.rgb) + more.rgb, 60000.)), p.settings.z > 1.5 ? half(1. + lampShare) : base.a);
+	}
 	float3 origin = mine.receiver, normal = mine.facing;
 	uint rng = giHash(xy.x + xy.y * uint(size.x) ^ giHash(q.limits.z + 0x2545f491u) * 0x9e3779b9u);
 	// Each lender is paired with this texel: of the pair's two samples, each is weighted by its own domain's geometry
@@ -189,11 +206,24 @@ kernel void gi_bounce_resample(
 	float3 pairReceiver = 0;        // one lender's receiver, drawn in proportion to that gain
 	float borrowed = 0, borrowedShare = 0; // the lenders' weights (before the division by their number); the chosen one
 	float3 borrowedPoint = 0, borrowedNormal = 0, borrowedLeaving = 0;
+	// (GI_BOUNCE_SPLIT: the first four are the nearest lattice texels around this one, so that a texel by an edge or on a
+	// narrow strip finds those of its surface; the rest are drawn as before and moved to the nearest lattice texel)
+	int side = GI_BOUNCE_SPLIT ? int(giBounceSide(cycle)) : 0, ring = cycle < 4u ? 1 : ownBounce ? side : (side + 1) / 2;
 	for (uint i = 0; i < wanted; i++) {
 		float angle = 6.2831853 * giRandom(rng), away = radius * sqrt(giRandom(rng));
 		int2 offset = int2(round(away * float2(cos(angle), sin(angle))));
+		if (GI_BOUNCE_SPLIT && i < 4u) {
+			// along the axes from a lattice texel of an s x s lattice and from any other of a checkerboard; diagonally else
+			int sign = i & 1u ? ring : -ring;
+			offset = (cycle < 4u) != ownBounce ? (i < 2u ? int2(sign, 0) : int2(0, sign)) : int2(sign, i < 2u ? -ring : ring);
+		}
 		if (all(offset == 0)) continue;
-		GiReservoir near = giFoundReservoir(int2(xy) + offset, size, p, normals, depths, foundPoints, foundLights);
+		int2 at = int2(xy) + offset;
+		if (GI_BOUNCE_SPLIT) {
+			at = giBounceSnap(at, cycle, q.limits.z);
+			if (all(at == int2(xy))) continue;
+		}
+		GiReservoir near = giFoundReservoir(at, size, p, normals, depths, foundPoints, foundLights);
 		if (!giReservoirSurface(near, origin, normal, reach)) continue;
 		lenders++;
 		float pick = giRandom(rng), pickPair = giRandom(rng);
@@ -220,7 +250,7 @@ kernel void gi_bounce_resample(
 	}
 	float kept = 0;
 	if (here > 0) {
-		kept = (lenders ? pairs / float(lenders) : 1.) * dot(mine.radiance, luminance) * here * mine.area;
+		kept = (lenders ? pairs / float(lenders) : 1.) * float(cycle) * dot(mine.radiance, luminance) * here * mine.area;
 		if (!(kept > 0) || !giReservoirFinite(kept)) kept = 0;
 	}
 	if (lenders) borrowed /= float(lenders);

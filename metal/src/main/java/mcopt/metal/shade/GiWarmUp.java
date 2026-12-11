@@ -341,6 +341,7 @@ public final class GiWarmUp {
 			| (feature(GiBudget.BOUNCE_REUSE) ? 1 << 23 : 0) | (water && Live.b(GiTestKey.MIRROR_MOBS, true) ? 1 << 24 : 0)
 			| (water && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 1 << 25 : 0) | (Live.b(ShadePixelGi.PANE_LIGHT, true) ? 1 << 26 : 0)
 			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 1 << 27 : 0)
-			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && ShadePixelGi.lightCacheBounce() ? 1 << 28 : 0);
+			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && ShadePixelGi.lightCacheBounce() ? 1 << 28 : 0)
+			| (ShadePixelGi.bounceScale() < 100 ? 1 << 29 : 0);
 	}
 }

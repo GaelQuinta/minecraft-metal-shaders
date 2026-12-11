@@ -327,11 +327,11 @@ static int modeGrid(Replay *r, NSString *dir) {
 		free(meanLight);
 		GridSums *g = &sums[k];
 		double fr = fmax(g->frames, 1);
-		printf("GRID capture=%s frame=%d reference=%s grid=%s filter=%s upscale=%s energy=%s loop=%d pan=%s trace=%dx%d render=%dx%d method=%d frames=%d "
+		printf("GRID capture=%s frame=%d reference=%s grid=%s filter=%s upscale=%s energy=%s bounce=%s loop=%d pan=%s trace=%dx%d render=%dx%d method=%d frames=%d "
 		       "error=%.3f edge=%.3f geo=%.3f light=%.3f mean_error=%.3f bias=%.4f dark=%.4f flicker=%.4f specks=%.0f sharp=%.3f "
 		       "pixels=%zu edge_pixels=%zu\n",
 		       dir.lastPathComponent.UTF8String, hold, refPaths[k].lastPathComponent.UTF8String, grid ?: "captured", filter ?: "compute",
-		       upscale ?: "0", getenv("GI_METALFX_ENERGY") ?: "1", phase > 0, pan ?: "0", traceW, traceH, rw, rh, method, g->frames, 100 * g->error / fr, 100 * g->edge / fr, 100 * g->geo / fr,
+		       upscale ?: "0", getenv("GI_METALFX_ENERGY") ?: "1", getenv("GI_BOUNCE_SCALE") ?: "100", phase > 0, pan ?: "0", traceW, traceH, rw, rh, method, g->frames, 100 * g->error / fr, 100 * g->edge / fr, 100 * g->geo / fr,
 		       100 * g->light / fr, 100 * sqrt(e2 / count[k]), g->bias / fr, g->dark / fr, g->flicker / fmax(fr - 1, 1), g->specks / fr,
 		       refSharp[k] > 0 ? sharp / refSharp[k] : 0, count[k], edgeCount[k]);
 		free(judged[k]), free(dark[k]), free(geo[k]), free(lightEdge[k]), free(refL[k]), free(refLight[k]), free(refSmoothL[k]), free(ref[k]);
