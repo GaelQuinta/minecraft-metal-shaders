@@ -18,18 +18,28 @@
 //           hanging from the wall (z 7 to 9) as the scan builds it now: no body, so the wall's traced light, texel for
 //           texel, is the light without a chain (GI_FURNITURE_CHAIN_BODY=1 builds the chain's 3/16 outline column as a body
 //           as the scan did before: a dark plate with a bright centre around each chain, the bracket seen in the game).
-//   panel:  at night, with no sky, a row of shelves (a fallback body whose back is a plate 3/16 thick at its cell's face,
-//           z 7 13/16 to 8) seen from behind at z = 8; the raster lights that face as vanilla's flood-filled block light
-//           does, the same on both sides of a block that lets light through. "lit": lamps a block in front of it, every
-//           other cell: the face composes as the raster's light, within 2%. "dark": the lamps behind the row (z 4) and a
-//           closed room in front of it (a solid layer at z 12): the face composes within 2% of the raster's light of the
-//           room's own wall there (the panel cell a solid cube), where it kept the raster's light, lit as its other side.
+//   panel:  at night, with no sky, shelves (a fallback body whose back is a plate 3/16 thick at its cell's face, z 7 13/16
+//           to 8) seen from behind at z = 8, in every other column of cells, set in a wall whose columns between them stand
+//           a block forward (solid cells at z 7 and 8, faces at z = 9, ordinary receivers beside the shelves on their side);
+//           the raster lights both as vanilla's flood-filled block light does, the same on both sides of a block that lets
+//           light through. "lit": lamps a block in front of the shelves, every other cell: the shelves' backs compose as
+//           the raster's light, within 2%. "dark": the lamps behind the row (z 4) and a closed room in front of it (a solid
+//           layer at z 12): the backs compose within 2% of the raster's light of the room's own wall there (the panel cell
+//           a solid cube), where they kept the raster's light, lit as their other side. Both with the backs untraced, lit
+//           from the traced light of the wall beside them (mcopt.shade.ptgi.test.bodyFaces 0, the default), and traced
+//           (bodyFaces 1); and with bodyFaces 2 (the raster's light always) the dark backs keep the raster's light. The
+//           dark room's ceiling glows faintly (0.01): the backs take its light as the walls around them do, not nothing.
+//           "front": the shelves turned round, their compartments (the plate z 7 to 7 3/16 and its two ledges, to 7 5/16)
+//           facing lamps a block away, seen at z = 7 3/16: they compose as the raster's light, within 3%.
+//           GI_FURNITURE_COST=1 times the dark scene's frames for each bodyFaces value and with the shelves as cubes.
 // Before the bodies were told apart, the hopper's surface took traced light in place of the raster's (about twice as
 // bright here) and the bell's every ray ended on its own box (near black).
 typedef enum { FURNITURE_HOPPER, FURNITURE_BELL, FURNITURE_SHADOW, FURNITURE_CHAIN, FURNITURE_PANEL_LIT, FURNITURE_PANEL_DARK,
-               FURNITURE_CASES } FurnitureCase;
-static const char *furnitureNames[FURNITURE_CASES] = {"hopper", "bell", "shadow", "chain", "panel lit", "panel dark"};
-static bool furniturePanel(FurnitureCase which) { return which == FURNITURE_PANEL_LIT || which == FURNITURE_PANEL_DARK; }
+               FURNITURE_PANEL_FRONT, FURNITURE_CASES } FurnitureCase;
+static const char *furnitureNames[FURNITURE_CASES] = {"hopper", "bell", "shadow", "chain", "panel lit", "panel dark", "panel front"};
+static bool furniturePanel(FurnitureCase which) { return which >= FURNITURE_PANEL_LIT && which <= FURNITURE_PANEL_FRONT; }
+// The plane the panel case's view shows the shelves at: their backs at z = 8, or the front's compartments at z = 7 3/16.
+static float furniturePanelPlane(FurnitureCase which) { return which == FURNITURE_PANEL_FRONT ? 7 + 3.f / 16 : 8; }
 // The chain case's cells: a lamp at z 10 and a chain at z 7-8 in every other cell of x and y.
 static bool furnitureChainCell(int x, int y) { return x % 2 == 0 && y % 2 == 0; }
 static void furniturePublish(GiState *g, GiCell *cells, const GiParams *params, FurnitureCase which, bool body) {
@@ -38,18 +48,25 @@ static void furniturePublish(GiState *g, GiCell *cells, const GiParams *params, 
 	int layer = which == FURNITURE_SHADOW ? 8 : 7;
 	bool chain = which == FURNITURE_CHAIN, panel = furniturePanel(which);
 	// A panel case without its body has the room's own wall there: the panel cell a solid cube.
-	bool cube = panel && !body;
-	int lampLayer = which == FURNITURE_PANEL_DARK ? 4 : 10;
+	bool cube = panel && !body && which != FURNITURE_PANEL_FRONT;
+	// (the panels' wall columns, a block forward, are the odd columns of x)
+	int lampLayer = which == FURNITURE_PANEL_DARK ? 4 : 10; // (the front case: lamps in front, as lit)
 	if (chain) body = body && getenv("GI_FURNITURE_CHAIN_BODY"); // (as the scan builds a chain now: no body, the cell left empty)
 	for (int z = 0; z < n; z++)
 		for (int y = 0; y < n; y++)
 			for (int x = 0; x < n; x++) {
 				GiCell *c = cells + giIndex(x, y, z, n);
 				c->sky[0] = panel ? 0 : 1; // the panels' night: no sky anywhere
-				if (panel ? (z == layer && cube) || (which == FURNITURE_PANEL_DARK && z == 12) : z == 6) {
+				bool wallColumn = panel && (x & 1);
+				if (panel ? (z == layer && (cube || wallColumn)) || (wallColumn && z == layer + 1) || (which == FURNITURE_PANEL_DARK && z == 12)
+				          : z == 6) {
 					c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
 					c->albedo[3] = 1;
 					c->sky[0] = 0;
+					if (which == FURNITURE_PANEL_DARK && z == 12) { // a faintly glowing ceiling: the dark room's faint light
+						c->emission[0] = c->emission[1] = c->emission[2] = .01f;
+						c->emission[3] = 1;
+					}
 				}
 				if ((chain || panel) && z == lampLayer && furnitureChainCell(x, y)) { // the lamp
 					c->albedo[0] = c->albedo[1] = c->albedo[2] = .8f;
@@ -60,15 +77,14 @@ static void furniturePublish(GiState *g, GiCell *cells, const GiParams *params, 
 					c->emission[3] = 1;
 					c->sky[0] = 0;
 				}
-				if (body && (z == layer || (chain && z == 8)) && (!chain || furnitureChainCell(x, y))) {
-					if (panel) c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
-					c->albedo[0] = c->albedo[1] = c->albedo[2] = .3f;
+				if (body && (z == layer || (chain && z == 8)) && (!chain || furnitureChainCell(x, y)) && !wallColumn) {
+					c->albedo[0] = c->albedo[1] = c->albedo[2] = panel ? .5f : .3f;
 					c->albedo[3] = 2;
 					c->sky[3] = -1; // ShadeChunkGi's mark of a fallback body
 				}
 			}
 	GiCell *section = malloc(4096 * sizeof(*section));
-	GiBox *boxes = malloc(256 * sizeof(*boxes));
+	GiBox *boxes = malloc(1024 * sizeof(*boxes));
 	check(section && boxes, "furniture section allocation");
 	for (int z = 0; z < n; z += 16)
 		for (int y = 0; y < n; y += 16)
@@ -88,12 +104,20 @@ static void furniturePublish(GiState *g, GiCell *cells, const GiParams *params, 
 				if (body && z == 0 && !chain)
 					for (int dy = 0; dy < 16; dy++)
 						for (int dx = 0; dx < 16; dx++) {
+							if (panel && (dx & 1)) continue; // a wall column
 							float cell = dx + 16 * (dy + 16 * layer);
 							simd_float4 lo = {dx, dy, layer, cell}, hi = {dx + 1, dy + 1, layer + 1, 0};
 							if (which == FURNITURE_HOPPER) { lo.x += .25f; hi.x -= .25f; hi.z = layer + .5f; }
 							if (which == FURNITURE_BELL) hi.z = layer + .75f;
 							if (which == FURNITURE_SHADOW) { lo.z = layer + .25f; hi.z = layer + .75f; }
-							if (panel) lo.z = layer + 13.f / 16; // a shelf's back plate
+							if (panel && which != FURNITURE_PANEL_FRONT) lo.z = layer + 13.f / 16; // a shelf's back plate
+							if (which == FURNITURE_PANEL_FRONT) { // its front: the plate and the two ledges of its compartment
+								hi.z = layer + 3.f / 16;
+								boxes[count++] = (GiBox){lo, hi};
+								lo.z = hi.z; hi.z = layer + 5.f / 16; hi.y = dy + 4.f / 16;
+								boxes[count++] = (GiBox){lo, hi};
+								lo.y = dy + 12.f / 16; hi.y = dy + 1;
+							}
 							boxes[count++] = (GiBox){lo, hi};
 						}
 				check(mc_gi_chunk_put_models(g, x / 16, y / 16, z / 16, section, count ? boxes : NULL, count, NULL, 0) > 0,
@@ -109,23 +133,70 @@ static void furniturePublish(GiState *g, GiCell *cells, const GiParams *params, 
 	}
 	check(status == 1, "furniture scene publication");
 }
-typedef struct { double composed, raw; float *texels; } FurnitureLight; // texels: the raw luminance per texel, last 8 frames
+typedef struct { double composed, raw, wall; float *texels; } FurnitureLight; // texels: the raw luminance per texel, last 8 frames
+// A panel case's view, pixel by pixel: 0 a shelf's back (or the solid cube in its place) at z = 8, 1 a wall column's face at
+// z = 9, -1 a wall column's side (left out: no coverage).
+static int furniturePanelPixel(GiPixelParams p, int x, int y, float z8, float z9) {
+	simd_float4 h = simd_mul(p.invViewProj, (simd_float4){(x + .5f) / p.screen.x * 2 - 1, (y + .5f) / p.screen.y * 2 - 1, z9, 1});
+	float column = h.x / h.w - p.grid.x;
+	if ((int)floorf(column) & 1) return 1;
+	h = simd_mul(p.invViewProj, (simd_float4){(x + .5f) / p.screen.x * 2 - 1, (y + .5f) / p.screen.y * 2 - 1, z8, 1});
+	column = h.x / h.w - p.grid.x;
+	return (int)floorf(column) & 1 ? -1 : 0;
+}
+// A texture written texel by texel (the panels' raster guides and depth).
+static void furnitureUpload(Enc *e, id<MTLTexture> t, int bpp, GiPixelParams p, float z8, float z9,
+                            void (*texel)(void *out, int kind, float z8, float z9)) {
+	size_t pitch = t.width * bpp;
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	for (NSUInteger y = 0; y < t.height; y++)
+		for (NSUInteger x = 0; x < t.width; x++)
+			texel((uint8_t *)b.contents + y * pitch + x * bpp, furniturePanelPixel(p, (int)x, (int)y, z8, z9), z8, z9);
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:pitch * t.height
+	       sourceSize:MTLSizeMake(t.width, t.height, 1) toTexture:t destinationSlice:0 destinationLevel:0
+	destinationOrigin:MTLOriginMake(0, 0, 0)];
+	[c endEncoding];
+	[b release];
+}
+static void furniturePanelDepth(void *out, int kind, float z8, float z9) { *(float *)out = kind == 1 ? z9 : z8; }
+static void furniturePanelMaterial(void *out, int kind, float z8, float z9) {
+	_Float16 *v = out;
+	v[0] = v[1] = v[2] = .8f;
+	v[3] = 1;
+	uint16_t guide = (5u << 11u) | (kind < 0 ? 0u : 2047u); // +Z terrain; a side, no coverage
+	memcpy(v + 3, &guide, sizeof guide);
+}
 // The settled composed luminance over the middle of the view and the mean raw traced luminance of the valid texels, over
 // the last 8 of 64 frames.
 static FurnitureLight furnitureMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                                        GiCell *cells, GiParams *world, FurnitureCase which, bool body, float raster) {
 	const float near = .1f, far = 100,
-	            distance = which == FURNITURE_SHADOW || which == FURNITURE_CHAIN ? 9 : furniturePanel(which) ? 8 : 8.5f;
+	            distance = which == FURNITURE_SHADOW || which == FURNITURE_CHAIN ? 9 : furniturePanel(which) ? 16 - furniturePanelPlane(which) : 8.5f;
 	float z = (near * far / (far - near)) / distance - near / (far - near);
 	_Float16 a[4] = {.8, .8, .8, 1}, base[4] = {raster, raster, raster, 1};
 	uint16_t guide = which == FURNITURE_BELL ? 0x8400u + 64u + (64u << 7u) : (5u << 11u) | 2047u; // +Z entity / terrain
 	memcpy(a + 3, &guide, sizeof guide);
 	furniturePublish(g, cells, world, which, body);
-	fill(e, s->material, a, 8);
-	fill(e, s->rasterDepth, &z, 4);
+	bool panel = furniturePanel(which);
+	const float z9 = (near * far / (far - near)) / 7 - near / (far - near);
+	if (panel) {
+		furnitureUpload(e, s->material, 8, p, z, z9, furniturePanelMaterial);
+		furnitureUpload(e, s->rasterDepth, 4, p, z, z9, furniturePanelDepth);
+		furnitureUpload(e, depth, 4, p, z, z9, furniturePanelDepth);
+	} else {
+		fill(e, s->material, a, 8);
+		fill(e, s->rasterDepth, &z, 4);
+		clearDepth(e, depth, z);
+	}
 	fill(e, s->replaced, base, 8);
-	clearDepth(e, depth, z);
 	finish(e);
+	signed char *kinds = NULL;
+	if (panel) {
+		kinds = malloc(scene.width * scene.height);
+		for (int y = 0; y < (int)scene.height; y++)
+			for (int x = 0; x < (int)scene.width; x++) kinds[x + y * scene.width] = (signed char)furniturePanelPixel(p, x, y, z, z9);
+	}
 	FurnitureLight out = {0};
 	out.texels = calloc(s->w * s->h, sizeof(float));
 	const int frames = 64, w = (int)scene.width, h = (int)scene.height;
@@ -147,15 +218,20 @@ static FurnitureLight furnitureMeasure(GiPixel *s, GiState *g, Enc *e, id<MTLTex
 		out.raw += (count ? sum / count : 0) / 8;
 		free(raw);
 		float *image = pixels(e, scene);
-		double c = 0, total = 0;
+		double c = 0, total = 0, wall = 0, walls = 0;
 		for (int y = h / 3; y < 2 * h / 3; y++)
-			for (int x = w / 4; x < 3 * w / 4; x++, total++) {
+			for (int x = w / 4; x < 3 * w / 4; x++) {
 				float *q = image + 4 * (x + y * w);
-				c += .2126 * q[0] + .7152 * q[1] + .0722 * q[2];
+				double v = .2126 * q[0] + .7152 * q[1] + .0722 * q[2];
+				int kind = kinds ? kinds[x + y * w] : 0;
+				if (kind == 0) c += v, total++;
+				else if (kind == 1) wall += v, walls++;
 			}
-		out.composed += c / total / 8;
+		out.composed += c / fmax(total, 1) / 8;
+		out.wall += wall / fmax(walls, 1) / 8;
 		free(image);
 	}
+	free(kinds);
 	// The other checks use the fixture's wall at z = 7 again.
 	const float back = (near * far / (far - near)) / 9 - near / (far - near);
 	fill(e, s->rasterDepth, &back, 4);
@@ -178,29 +254,46 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	// case's solid cube, composed as traced light) as the trace's lower end against his light in a lamp-lit hall (0.8,
 	// GI_LOOK_TOTAL_ONLY), the same on both sides of the row as vanilla's flood fill.
 	float panelRaster = .5f;
+	FurnitureLight traced[3], always; // the panels with bodyFaces 1 (lit, dark, front), the dark one with bodyFaces 2
+	GiParams nightWorld = world;
+	nightWorld.sun[0] = nightWorld.sun[1] = nightWorld.sun[2] = 0;
+	GiPixelParams night = p;
+	night.sun = (simd_float4){0, 0, 0, 0};
+	night.sky = (simd_float4){0, 0, 0, 0};
 	for (int which = 0; which < FURNITURE_CASES; which++) {
 		bool panel = furniturePanel(which);
-		GiParams caseWorld = world;
-		GiPixelParams q = p;
-		if (panel) { // night: no sun, no sky
-			caseWorld.sun[0] = caseWorld.sun[1] = caseWorld.sun[2] = 0;
-			q.sun = (simd_float4){0, 0, 0, 0};
-			q.sky = (simd_float4){0, 0, 0, 0};
-		}
+		GiParams caseWorld = panel ? nightWorld : world; // the panels' night: no sun, no sky
+		GiPixelParams q = panel ? night : p;
 		for (int body = 0; body < 2; body++) {
 			light[which][body] = furnitureMeasure(s, g, e, scene, depth, q, cells, &caseWorld, which, body, panel ? panelRaster : .5f);
 			if (which == FURNITURE_PANEL_LIT && !body) panelRaster = (float)(light[which][0].composed / .8);
+		}
+		if (panel) {
+			GiPixelParams t = night;
+			t.moverBounds[61].w = 1;
+			traced[which - FURNITURE_PANEL_LIT] = furnitureMeasure(s, g, e, scene, depth, t, cells, &nightWorld, which, true, panelRaster);
+			if (which == FURNITURE_PANEL_DARK) {
+				t.moverBounds[61].w = 2;
+				always = furnitureMeasure(s, g, e, scene, depth, t, cells, &nightWorld, which, true, panelRaster);
+			}
 		}
 		printf("FURNITURE %s: composed %.4f with the body, %.4f without (ratio %.3f); raw traced %.4f with, %.4f without%s\n",
 		       furnitureNames[which], light[which][1].composed, light[which][0].composed,
 		       light[which][1].composed / fmax(light[which][0].composed, 1e-9), light[which][1].raw, light[which][0].raw,
 		       panel ? " (without: the panel cell a solid cube)" : "");
 	}
-	printf("FURNITURE panel: raster light %.4f on both sides; the lit side composes %.4f (%.3f of it), the dark side %.4f against "
-	       "the dark room's wall %.4f (%.3f of the raster light apart)\n", panelRaster, light[FURNITURE_PANEL_LIT][1].composed,
-	       light[FURNITURE_PANEL_LIT][1].composed / panelRaster, light[FURNITURE_PANEL_DARK][1].composed,
-	       light[FURNITURE_PANEL_DARK][0].composed,
-	       (light[FURNITURE_PANEL_DARK][1].composed - light[FURNITURE_PANEL_DARK][0].composed) / panelRaster);
+	FurnitureLight *lit = light[FURNITURE_PANEL_LIT], *dark = light[FURNITURE_PANEL_DARK];
+	printf("FURNITURE panel: raster light %.4f on both sides; the walls beside the shelves compose %.4f lit, %.4f dark\n",
+	       panelRaster, lit[1].wall, dark[1].wall);
+	printf("FURNITURE panel, backs untraced (bodyFaces 0): lit %.4f (%.3f of the raster light), dark %.4f against the room's wall "
+	       "%.4f (%.3f of the raster light apart)\n", lit[1].composed, lit[1].composed / panelRaster, dark[1].composed,
+	       dark[0].composed, (dark[1].composed - dark[0].composed) / panelRaster);
+	FurnitureLight *front = light[FURNITURE_PANEL_FRONT];
+	printf("FURNITURE panel front, compartments facing lamps: %.4f untraced (%.3f of the raster light), %.4f traced, bodyFaces 1 "
+	       "(%.3f)\n", front[1].composed, front[1].composed / panelRaster, traced[2].composed, traced[2].composed / panelRaster);
+	printf("FURNITURE panel, backs traced (bodyFaces 1): lit %.4f (%.3f), dark %.4f (%.3f apart); raster always (bodyFaces 2): "
+	       "dark %.4f (%.3f of the raster light)\n", traced[0].composed, traced[0].composed / panelRaster, traced[1].composed,
+	       (traced[1].composed - dark[0].composed) / panelRaster, always.composed, always.composed / panelRaster);
 	for (int which = FURNITURE_HOPPER; which <= FURNITURE_BELL; which++)
 		check(light[which][0].composed > 0 && fabs(light[which][1].composed / light[which][0].composed - 1) < (which == FURNITURE_BELL ? .04 : .03),
 		      which == FURNITURE_HOPPER ? "a model face on its outline box keeps the light it has with no body (hopper)"
@@ -226,12 +319,84 @@ static void checkFurniture(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene,
 	check(texels > (int)(s->w * s->h) / 2 && light[FURNITURE_CHAIN][0].raw > 1e-3, "the lamps light the wall");
 	check(fabs(light[FURNITURE_CHAIN][1].raw / light[FURNITURE_CHAIN][0].raw - 1) < .03 && apart <= texels / 100,
 	      "a hanging chain leaves the wall it hangs from as lit as with no chain (no plate)");
-	check(light[FURNITURE_PANEL_LIT][0].raw > 1e-3 && fabs(light[FURNITURE_PANEL_LIT][1].composed / panelRaster - 1) < .02,
-	      "a shelf's back lit by lamps in front of it keeps the raster's light");
-	check(fabs(light[FURNITURE_PANEL_DARK][1].composed - light[FURNITURE_PANEL_DARK][0].composed) < .02 * panelRaster,
-	      "a shelf's back in a closed dark room, lamps only behind the row, is as dark as the room's wall");
+	for (int k = 0; k < 2; k++) {
+		const FurnitureLight *l = k ? &traced[0] : &lit[1], *d = k ? &traced[1] : &dark[1];
+		check(lit[0].raw > 1e-3 && fabs(l->composed / panelRaster - 1) < .02,
+		      k ? "a shelf's back lit by lamps in front of it keeps the raster's light (traced, bodyFaces 1)"
+		        : "a shelf's back lit by lamps in front of it keeps the raster's light");
+		check(fabs(d->composed - dark[0].composed) < .02 * panelRaster,
+		      k ? "a shelf's back in a closed dark room, lamps only behind the row, is as dark as the room's wall (traced, bodyFaces 1)"
+		        : "a shelf's back in a closed dark room, lamps only behind the row, is as dark as the room's wall");
+	}
+	check(fabs(always.composed / panelRaster - 1) < .02, "with bodyFaces 2 a shelf's back keeps the raster's light, as before");
+	// (the gather takes the light of the wall columns beside it, a block nearer the glowing ceiling than the room's wall in
+	// its place: between the two, in the room's faint light rather than nothing)
+	check(dark[0].composed > 1e-4 && dark[1].composed > .7 * fmin(dark[0].composed, dark[1].wall) &&
+	      dark[1].composed < 1.3 * fmax(dark[0].composed, dark[1].wall),
+	      "a shelf's back in the dark room takes the room's faint light, as the walls around it do, not nothing");
+	check(fabs(front[1].composed / panelRaster - 1) < .03, "a shelf's compartments facing lamps keep the raster's light");
+	free(traced[0].texels); free(traced[1].texels); free(traced[2].texels); free(always.texels);
 	for (int which = 0; which < FURNITURE_CASES; which++)
 		for (int body = 0; body < 2; body++) free(light[which][body].texels);
 	printf("PASS furniture: its own faces lit as with no body, the wall behind it shaded, no plate around a chain, a shelf's back "
 	       "dark where no light reaches it\n");
+}
+
+// GI_FURNITURE_COST=1: the panel scenes' frame (resolve: trace, filter and composition) on the GPU, median of 64
+// frames after 32, lit and dark, for the shelves as solid cubes (every receiver traced, as ordinary walls) and as fallback bodies with
+// mcopt.shade.ptgi.test.bodyFaces 2 (the raster's light: nothing traced on them), 0 (the default: untraced, the gather in
+// composition) and 1 (traced). Run it at the game's trace grid: check <shaders> 1728 compute 2 with GI_HEIGHT=1084.
+static int furnitureCompare(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+static void furnitureCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                          GiCell *cells, GiParams *gp) {
+	GiParams world = *gp;
+	world.sun[0] = world.sun[1] = world.sun[2] = 0; world.sun[3] = 0;
+	p.sun = (simd_float4){0, 0, 0, 0};
+	p.sky = (simd_float4){0, 0, 0, 0};
+	p.settings = (simd_float4){1, 0, p.settings.z, 3};
+	const float near = .1f, far = 100;
+	const float z8 = (near * far / (far - near)) / 8 - near / (far - near), z9 = (near * far / (far - near)) / 7 - near / (far - near);
+	_Float16 base[4] = {1, 1, 1, 1};
+	const char *names[4] = {"shelves as solid cubes", "bodies, bodyFaces 2 (raster)", "bodies, bodyFaces 0 (gather, default)",
+	                        "bodies, bodyFaces 1 (traced)"};
+	const float modes[4] = {0, 2, 0, 1};
+	long shelf = 0, covered = 0;
+	for (int y = 0; y < (int)scene.height; y++)
+		for (int x = 0; x < (int)scene.width; x++) {
+			int kind = furniturePanelPixel(p, x, y, z8, z9);
+			shelf += kind == 0;
+			covered += kind >= 0;
+		}
+	printf("FURNITURE cost: %lux%lu, trace grid %ux%u; shelf backs %.1f%% of the view\n", (unsigned long)scene.width,
+	       (unsigned long)scene.height, s->w, s->h, 100. * shelf / (double)(scene.width * scene.height));
+	for (int c = 0; c < 2; c++)
+	for (int v = 0; v < 4; v++) {
+		FurnitureCase which = c ? FURNITURE_PANEL_DARK : FURNITURE_PANEL_LIT;
+		furniturePublish(g, cells, &world, which, v > 0);
+		furnitureUpload(e, s->material, 8, p, z8, z9, furniturePanelMaterial);
+		furnitureUpload(e, s->rasterDepth, 4, p, z8, z9, furniturePanelDepth);
+		furnitureUpload(e, depth, 4, p, z8, z9, furniturePanelDepth);
+		fill(e, s->replaced, base, 8);
+		finish(e);
+		GiPixelParams q = p;
+		q.moverBounds[61].w = modes[v];
+		q.control = (simd_uint4){0, 2, 9100u, 1};
+		double ms[64];
+		for (int f = 0; f < 96; f++) @autoreleasepool {
+			fill(e, scene, base, 8);
+			finish(e);
+			q.control.z++;
+			check(mc_gipixel_resolve(s, g, e, scene, depth, &q) >= 1, "furniture cost resolve");
+			q.control.w = 0;
+			id<MTLCommandBuffer> cb = e->cmd;
+			[cb commit];
+			[cb waitUntilCompleted];
+			check(cb.status == MTLCommandBufferStatusCompleted, "furniture cost frame");
+			if (f >= 32) ms[f - 32] = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+			[cb release];
+			e->cmd = nil;
+		}
+		qsort(ms, 64, sizeof *ms, furnitureCompare);
+		printf("FURNITURE cost %s, %-40s %.3f ms (median; quartiles %.3f to %.3f)\n", c ? "dark" : "lit", names[v], (ms[31] + ms[32]) / 2, ms[16], ms[48]);
+	}
 }

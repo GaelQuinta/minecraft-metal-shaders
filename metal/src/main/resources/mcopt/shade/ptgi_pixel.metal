@@ -86,7 +86,14 @@ static uint2 giChooseGrazingRaster(uint2 center, uint2 xy, texture2d<half> mater
 
 // A baked model can own art on the other side of a voxel boundary. Both the
 // adaptive selection and the actual path origin use the same pair of cells.
-static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air) {
+// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces are not traced and
+// compose from the traced light around them (gi_pixel_compose), 1 they are traced like any receiver (the earlier, dearer
+// way), 2 they keep the raster's light whatever the trace finds (before either).
+static int giBodyFaces(constant GiPixelParams &p) {
+	float m = p.moverBounds[61].w;
+	return m > 1.5 ? 2 : m > .5 ? 1 : 0;
+}
+static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air, bool bodies = false) {
 	device const GiCell &back = cells[giIndex(uint3(solid), side)];
 	device const GiCell &front = cells[giIndex(uint3(air), side)];
 	float backType = back.albedo.w, frontType = front.albedo.w;
@@ -98,9 +105,9 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 		return true;
 	}
 	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
-	// A fallback body's boxes are not its model's faces: those are traced too, but compose with the raster's light as far
-	// as the traced light supports it (giFallbackSupport, ptgi_compose.metal).
-	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3);
+	// A fallback body's boxes are not its model's faces: those are not traced (bodies: they are, mcopt.shade.ptgi.test.bodyFaces
+	// 1) and compose from the traced light around them (giBodyFaces, gi_pixel_compose).
+	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && (bodies || !giFallbackBody(back));
 }
 
 // Immutable registry of baked rectangle bounds in units of 1/32768 block.
@@ -203,7 +210,7 @@ static uint2 giReceiverRaster(uint2 centerRaster, uint2 xy, texture2d<half> mate
 		float3 local = giUnproject(float2(raster) + .5, rasterDepth.read(raster).x, p) - p.grid.xyz;
 		int3 back = int3(floor(local - face * .03)), front = int3(floor(local + face * .03));
 		int side = int(p.grid.w);
-		if (any(min(back, front) < 0) || any(max(back, front) >= side) || !giTerrainReceiver(cells, side, false, back, front)) {
+		if (any(min(back, front) < 0) || any(max(back, front) >= side) || !giTerrainReceiver(cells, side, false, back, front, giBodyFaces(p) == 1)) {
 			raster = centerRaster;
 		} else if (!giAdaptiveFootprint(p)) {
 			device const GiCell &cell = cells[giIndex(uint3(back), side)];
@@ -331,7 +338,7 @@ kernel void gi_pixel_trace(
 		}
 	}
 	if (valid && !guide.entity && !guide.plant)
-		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air);
+		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) == 1);
 	float3 translation = guide.plant								? bladeMotion
 						 : valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p)
 																	: float3(0);

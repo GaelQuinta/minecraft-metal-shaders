@@ -69,7 +69,7 @@ static uint giIndex(uint3 p, uint n) {
 }
 // A fallback body (ShadeChunkGi.body: a chest's, bell's, anvil's or hopper's outline boxes) is marked by sky.w -1 on a
 // shape cell (type 2 without baked faces, sky.z 0). Its boxes stop traced light but are not the block's visible model,
-// which the raster draws: its faces keep their raster light where the traced light supports it (giFallbackSupport), and a
+// which the raster draws: its faces keep their raster light where the traced light beside them supports it (giBodyFaces), and a
 // receiver whose surface lies inside the boxes (a bell inside its frame's box, the floor under it) starts its rays outside
 // them (giLeaveBody).
 static bool giFallbackBody(device const GiCell &c) {

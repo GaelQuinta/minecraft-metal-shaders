@@ -968,6 +968,10 @@ int main(int argc, char **argv) {
 			checkFenceWindow(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_FURNITURE_COST")) {
+			furnitureCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_FURNITURE_ONLY")) {
 			checkFurniture(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;

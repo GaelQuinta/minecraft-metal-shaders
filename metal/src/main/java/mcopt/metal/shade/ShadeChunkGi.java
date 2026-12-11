@@ -322,8 +322,8 @@ final class ShadeChunkGi {
 			}
 			if (solid == 2) ShadeGiMaterials.writeWaterloggedModel(cells, off, block, level, pos);
 			// A fallback body is marked sky.w -1 (giFallbackBody, ptgi.metal) where nothing else uses sky.w (an emission mask's
-			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light as far as the light
-			// traced at them supports it (giFallbackSupport) and a surface inside its boxes traces from outside them.
+			// scale): its outline boxes stop traced light, but its visible faces keep the raster's light as far as the traced
+			// light beside them supports it (giBodyFaces) and a surface inside its boxes traces from outside them.
 			if (bodied && cells.getFloat(off + 28) == 0 && cells.getFloat(off + 140) <= 0) cells.putFloat(off + 28, -1);
 			else if (ShadeGiMaterials.water(block)) ShadeGiMaterials.writeWater(cells, off, block, level, pos);
 			else if (solid == 0 && !block.isAir()) {

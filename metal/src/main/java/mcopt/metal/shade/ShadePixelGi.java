@@ -628,6 +628,10 @@ public final class ShadePixelGi {
 			float[] torch = frame.torchLight();
 			p.putFloat(396 + 16 * 93, lampTotal).putFloat(396 + 16 * 94, lampTotal > 0 ? 1f - ShadeSky.smoothstep(-.1f, 0f, frame.sunDir.y) : 0f)
 				.putFloat(396 + 16 * 95, lampTotal > 0 ? LAMP_TOTAL_FLOOR * (.2126f * torch[0] + .7152f * torch[1] + .0722f * torch[2]) : 0f);
+			// Test switch mcopt.shade.ptgi.test.bodyFaces (0 by default): how a fallback body's faces (shelves, chests, dirt paths)
+			// are lit (giBodyFaces, ptgi_pixel.metal): 0 the raster's light as far as the traced light beside them supports it,
+			// 1 traced like any receiver, the same rule on their own traced light (dearer), 2 the raster's light. moverBounds[61].w.
+			p.putFloat(396 + 16 * 61, Math.clamp(Live.i("mcopt.shade.ptgi.test.bodyFaces", 0), 0, 2));
 			// Test switch mcopt.shade.ptgi.test.look.bounceAlbedo (off by default): the reflectance paths take after the visible
 			// surface rolls into a ceiling (giBounceAlbedo). moverBounds[91..92].w: the ceiling (0: off) and the knee's width.
 			float bounceCeiling = Live.b(BOUNCE_ALBEDO, false) ? BOUNCE_ALBEDO_DEFAULT : Live.f(BOUNCE_ALBEDO, 0f, 0f, 1f);
