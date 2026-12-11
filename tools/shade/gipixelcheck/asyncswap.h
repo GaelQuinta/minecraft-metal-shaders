@@ -28,7 +28,10 @@ typedef struct {
 } AsyncRun;
 // Logical frames: materials asked for at AS_FIRST, each later change AS_GAP frames after the one before was drawn, and the
 // script ends AS_GAP frames after the last; held frames are drawn frames, so the script is as long as the builds take.
-enum { AS_FRAMES = 2000, AS_FIRST = 6, AS_GAP = 4 };
+// There is no frame limit: each change (and the fresh tracer's first frame) may wait up to GI_ASYNC_WAIT_S (default 60)
+// seconds of wall-clock time for the background compiler, so that a busy machine only slows the script; past that the
+// check fails as "timed out waiting for the compiler". AS_FRAMES only sizes the arrays (above 60 s of 4 ms frames).
+enum { AS_FRAMES = 1 << 15, AS_FIRST = 6, AS_GAP = 4 };
 static uint64_t asHash(const float *v, size_t count) {
 	uint64_t h = 1469598103934665603ull;
 	for (size_t i = 0; i < count; i++) {
@@ -95,9 +98,27 @@ static void asRun(AsyncRun *r, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLT
 	int frame = 0, calls = 0, end = async ? AS_FRAMES : swaps[4] + AS_GAP;
 	bool missed = false;
 	double started = NSProcessInfo.processInfo.systemUptime;
+	// async: the wall-clock time since the change now waited for (-1: the first frame, 0..4: asked[k]) was asked for
+	const double waitLimit = getenv("GI_ASYNC_WAIT_S") ? atof(getenv("GI_ASYNC_WAIT_S")) : 60;
+	int pending = -1;
+	double pendingSince = started;
 	while (frame < end) {
 		int on[2] = {async ? asked[0] : swaps[0], async ? asked[1] : swaps[1]}, off = async ? asked[2] : swaps[2];
-		check(NSProcessInfo.processInfo.systemUptime - started < 120, "async check: the script finishes within two minutes");
+		double now = NSProcessInfo.processInfo.systemUptime;
+		if (async) {
+			int k = r->drawn == 0 ? -1 : 0;
+			while (k >= 0 && k < 5 && swaps[k] != AS_FRAMES) k++;
+			if (k >= 0 && (k == 5 || frame < asked[k])) k = 5; // (nothing asked for and not yet drawn)
+			if (k != pending) pending = k, pendingSince = now;
+			if (k < 5 && now - pendingSince >= waitLimit) {
+				static const char *names[] = {"materials on", "light memory on", "both off", "two paths", "entity appears"};
+				printf("ASYNC_TIMEOUT %s: not drawn %.1f s after it was asked for (logical frame %d)\n", k < 0 ? "the fresh tracer's first frame" : names[k],
+				       now - pendingSince, frame);
+				check(false, "async check: timed out waiting for the compiler (GI_ASYNC_WAIT_S)");
+			}
+			check(frame < AS_FRAMES - AS_GAP - 1, "async check: timed out waiting for the compiler (the frame arrays are full)");
+		} else
+			check(now - started < 600, "async check: the synchronous script finishes within ten minutes");
 		GiPixelParams q = p;
 		q.control.z = (uint32_t)frame;
 		q.control.w = frame == 0 || (!async && asResets[frame]);

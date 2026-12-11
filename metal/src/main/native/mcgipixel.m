@@ -114,7 +114,7 @@ typedef struct {
 	// mcopt.shade.ptgi.test.youngClamp: the temporal kernel with function constant 52 set, without and with 57, the two
 	// kernels that share out lone bright paths and their images (giFilterYoung).
 	id<MTLComputePipelineState> temporalYoung[2], youngExcess;
-	id<MTLTexture> youngExcessImage;
+	id<MTLTexture> youngExcessImage, youngTiles; // (youngTiles: mc_gipixel_young_tiles)
 	bool youngTried[2], youngKernelsTried;
 	// mcopt.shade.ptgi.test.youngPrior and youngPaths (mcgiyoung.h): the temporal kernel by the four switches that specialise
 	// it (giYoungTemporal: 1 detail, 2 young clamp, 4 the prior, constant 78, 8 the skip, constant 72, 16 the prior read from
@@ -230,6 +230,7 @@ typedef struct {
 	bool highlightTried, highlightsWanted, highlightsDrawn;
 	bool detailWanted; // GI_TEST_DETAIL in this frame's control word (giFilterEncode)
 	float youngClamp; // mc_gipixel_young_clamp: the strength, 0 off (giFilterEncode)
+	bool youngTilesOff; // mc_gipixel_young_tiles: the temporal pass gathers the young shares everywhere (mcgifilter.h)
 	// mcgiyoung.h. youngPrior: mc_gipixel_young_prior, the prior's weight in frames, 0 off; priorVolume this frame's light
 	// volume for it (not retained), priorWarm the volume's warm-up frames left (of priorWarmFrames). youngPaths: mc_gipixel_young_paths, bit 0
 	// more paths on young texels, bit 1 settled ones skip every other frame; youngSchedule the ray flags the trace used for
@@ -385,7 +386,19 @@ typedef struct {
 	bool lightCache, lightCacheBounce;
 	int32_t cacheWorld;
 	struct GiLightCache *cache;
+	// mcopt.shade.ptgi.test.fixed.* (mc_gipixel_fixed): GI_FIXED_* bits. guideWrite: the raster guides' allocation has
+	// shader write (always, unless GI_FIXED_GUIDE_WRITE); mirrorsAsked: the last resolve asked for the polished mirrors.
+	uint32_t fixedBits;
+	bool guideWrite, mirrorsAsked;
 } GiPixel;
+// GI_FIXED_GUIDE_WRITE: the full-size raster guides (material, replaced) are allocated without shader write while the
+// polished mirrors (the one kernel that writes them) are not asked for, so that Metal may keep them losslessly compressed:
+// the world pass's writes, the guide clear and every later read move less memory. A frame that asks for the mirrors while
+// the guides lack it draws without them; the next frame's guides are made again with it (a lighting restart).
+#define GI_FIXED_GUIDE_WRITE 1u
+void mc_gipixel_fixed(GiPixel *s, int bits) {
+	if (s) s->fixedBits = (uint32_t)bits;
+}
 typedef struct GiReference GiReference;
 static void giReferenceFree(GiPixel *s);
 #import "mcgipixelmeadow.h"
@@ -1533,17 +1546,20 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 
 		s->renderW = rw;
 		s->renderH = rh;
-		if (s->allocW != aw || s->allocH != ah || !s->material || !s->rasterDepth || !s->replaced) {
+		bool guideWrite = !(s->fixedBits & GI_FIXED_GUIDE_WRITE) || s->mirrorsAsked;
+		if (s->allocW != aw || s->allocH != ah || !s->material || !s->rasterDepth || !s->replaced || guideWrite != s->guideWrite) {
 			giDropTaaOwner(s);
 			[s->material release];
 			[s->rasterDepth release];
 			[s->replaced release];
 			MTLTextureUsage use = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-			s->material = giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use | MTLTextureUsageShaderWrite, @"GI raster material");
+			MTLTextureUsage write = guideWrite ? MTLTextureUsageShaderWrite : 0;
+			s->material = giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use | write, @"GI raster material");
 			s->rasterDepth =
 			    giPixelTexture(s, MTLPixelFormatR32Float, aw, ah, use, @"GI exact raster depth");
 			s->replaced =
-			    giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use | MTLTextureUsageShaderWrite, @"GI previous lighting contribution");
+			    giPixelTexture(s, MTLPixelFormatRGBA16Float, aw, ah, use | write, @"GI previous lighting contribution");
+			s->guideWrite = guideWrite;
 			s->allocW = aw;
 			s->allocH = ah;
 			s->reset = 1;
@@ -1590,6 +1606,7 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 			return 0;
 		}
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
+		if (mc_gi_timing_on) mc_gi_time_open(s->device, enc); // (the clears below are this frame's first stamps)
 		// The neural scaler accepts constant diffuse-material guides for the entire
 		// allocated lifetime. A pair of tile clears avoids two stores per traced pixel.
 		if (resized && s->denoiser) {
@@ -1608,6 +1625,7 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 				fixed.colorAttachments[2].storeAction=MTLStoreActionStore;
 				fixed.colorAttachments[2].clearColor=MTLClearColorMake(1,1,1,1);
 			}
+			if (mc_gi_timing_on) mc_gi_time_render(cb, fixed, GI_TIME_GUIDES);
 			id<MTLRenderCommandEncoder> clear=[cb renderCommandEncoderWithDescriptor:fixed];
 			clear.label=@"GI initialize constant denoiser guides";
 			[clear endEncoding];
@@ -1620,6 +1638,7 @@ static int giPixelBegin(GiPixel *s, Enc *enc, int aw, int ah, int rw, int rh, in
 			rp.colorAttachments[i].storeAction = MTLStoreActionStore;
 			rp.colorAttachments[i].clearColor = MTLClearColorMake(0, 0, 0, 0);
 		}
+		if (mc_gi_timing_on) mc_gi_time_render(cb, rp, GI_TIME_GUIDES);
 		id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
 		r.label = @"GI clear material guides";
 		[r endEncoding];
@@ -2256,7 +2275,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	if (s->youngSchedule & GI_RAY_YOUNG_PATHS) giYoungBudgetCount(s, c);
-	if (p->lightDir.w > .5f && mc_gipixel_mirrors(s)) {
+	s->mirrorsAsked = p->lightDir.w > .5f;
+	if (p->lightDir.w > .5f && s->guideWrite && mc_gipixel_mirrors(s)) {
 		bool requested = p->lightDir.w > 1.5f && p->settings.z > .5f && p->settings.y != 3;
 		if (!requested && s->mirrorIrradiance[0])
 			giMirrorReleaseHistory(s);
@@ -2338,7 +2358,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		// A removed lamp or a changed sun or sky may be in any kept sample's light: every reservoir starts anew.
 		bool history = !s->reset && !p->control.w && !(changes.emitter.minimum.w > 0) && !giPixelLightingChanged(s, p);
 		if (!giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry)) {
-			id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+			id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 			[copy copyFromTexture:s->reservoirs->traced toTexture:s->raw];
 			[copy endEncoding];
 		}
@@ -2785,7 +2805,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		if (!s->waterReflection) return nil;
 	}
 	if (frame.paths) {
-		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> clear = giOtherBlit(cb);
 		clear.label = @"GI traced water mirror corners cleared";
 		[clear fillBuffer:s->reflectCorners range:NSMakeRange(0, s->reflectCorners.length) value:0];
 		[clear fillBuffer:s->reflectCount range:NSMakeRange(0, s->reflectCount.length) value:0];
@@ -2881,7 +2901,7 @@ static void giPixelWaterColumns(GiPixel *s, id<MTLCommandBuffer> cb, const GiPix
 		if (!s->waterColumns) return;
 	}
 	if (s->waterColumnsSerial != g->serial) {
-		id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+		id<MTLComputeCommandEncoder> c = giOtherCompute(cb);
 		c.label = @"GI still water above each column";
 		[c setComputePipelineState:s->waterColumnsPipeline];
 		[c setBuffer:g->cells offset:0 atIndex:2];
@@ -2945,7 +2965,7 @@ static id<MTLTexture> giPixelWaterRefract(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		if (!s->waterRefraction) return nil;
 	}
 	if (frame.paths) {
-		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> clear = giOtherBlit(cb);
 		clear.label = @"GI refracted view corners cleared";
 		[clear fillBuffer:s->reflectCorners range:NSMakeRange(0, s->reflectCorners.length) value:0];
 		[clear fillBuffer:s->reflectCount range:NSMakeRange(0, s->reflectCount.length) value:0];
@@ -3203,10 +3223,10 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 			s->glassBricks.label = @"GI traced glass bricks";
 			if (!s->glassBricks) return false;
 		}
-		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> clear = giOtherBlit(cb);
 		[clear fillBuffer:s->glassBricks range:NSMakeRange(0, s->glassBricks.length) value:0];
 		[clear endEncoding];
-		id<MTLComputeCommandEncoder> b = [cb computeCommandEncoder];
+		id<MTLComputeCommandEncoder> b = giOtherCompute(cb);
 		b.label = @"GI traced glass bricks";
 		[b setComputePipelineState:s->glassBricksPipeline];
 		[b setBuffer:g->cells offset:0 atIndex:2];
@@ -3347,7 +3367,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	frame.sample[1] = s->glassSample[1];
 	bool sampled = frame.sample[0] != 0 || frame.sample[1] != 0; // (the test aid's fixed point: no history then)
 	if (frame.paths || sky) {
-		id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> clear = giOtherBlit(cb);
 		clear.label = @"GI traced glass mirror corners cleared";
 		if (frame.paths) {
 			[clear fillBuffer:s->reflectCorners range:NSMakeRange(0, s->reflectCorners.length) value:0];
@@ -3475,7 +3495,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	// The refraction preview: the slab-shifted blend reads the frame behind the glass from a copy of it.
 	bool refract = s->refraction && giGlassRefractReady(s, scene);
 	if (refract) {
-		id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 		copy.label = @"GI frame behind the glass";
 		[copy copyFromTexture:scene toTexture:s->glassBehind];
 		[copy endEncoding];

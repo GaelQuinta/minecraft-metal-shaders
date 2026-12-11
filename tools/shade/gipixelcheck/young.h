@@ -282,6 +282,66 @@ static bool youngConservation(GiPixel *s, Enc *e, GiPixelParams params, float z,
 	free(rgba); free(albedo); free(normals); free(motion); free(reactive); free(depth); free(fresh);
 	return ok;
 }
+// mcopt.shade.ptgi.test.youngTiles (mc_gipixel_young_tiles): the cheaper young clamp, its youth tested first and its gather
+// skipped under tiles without a giver, gives the same filtered frames bit for bit. Injected frames as above (a few bright
+// paths over a dim floor, reactive texels, a held then a moving view), the young clamp on, tiles on against off.
+static bool youngTilesIdentity(GiPixel *s, Enc *e, GiPixelParams params, float z, float strength) {
+	const int w = s->w, h = s->h, count = w * h;
+	_Float16 *rgba = calloc((size_t)count * 4, sizeof(*rgba)), *albedo = calloc((size_t)count * 4, sizeof(*albedo));
+	_Float16 *normals = calloc((size_t)count * 4, sizeof(*normals)), *motion = calloc((size_t)count * 2, sizeof(*motion));
+	uint8_t *reactive = calloc(count, 1);
+	float *depth = calloc(count, sizeof(float));
+	params.screen.z = w; params.screen.w = h;
+	params.prevViewProj = simd_inverse(params.invViewProj);
+	params.movers = (simd_uint4){0};
+	params.control.x = 1;
+	for (int i = 0; i < count; i++) {
+		for (int c = 0; c < 4; c++) albedo[4 * i + c] = 1;
+		normals[4 * i + 2] = 1;
+		depth[i] = z;
+	}
+	filterUpload(e, s->diffuse, albedo, 8);
+	filterUpload(e, s->normal, normals, 8);
+	filterUpload(e, s->depth, depth, 4);
+	uint64_t hashes[2] = {1469598103934665603ull, 1469598103934665603ull};
+	int differing = 0;
+	mc_gipixel_young_clamp(s, strength);
+	for (int side = 0; side < 2; side++) {
+		mc_gipixel_young_tiles(s, side == 0);
+		const int frames = 224;
+		for (int frame = 0; frame < frames; frame++) @autoreleasepool {
+			const bool moving = frame >= 160;
+			for (int i = 0; i < count; i++) {
+				const int x = i % w;
+				float v = .1f * (.75f + .5f * youngNoise(i, frame, 1));
+				if (youngNoise(i, frame, 2) < 1.f / 400) v = 24 * (.6f + .8f * youngNoise(i, frame, 3));
+				rgba[4 * i] = rgba[4 * i + 1] = rgba[4 * i + 2] = v;
+				rgba[4 * i + 3] = 1;
+				motion[2 * i] = moving ? 1 : 0;
+				reactive[i] = frame == 100 && (x / 3) % 2 ? 255 : 0;
+			}
+			filterUpload(e, s->raw, rgba, 8);
+			filterUpload(e, s->motion, motion, 4);
+			filterUpload(e, s->reactive, reactive, 1);
+			check(denoiseFixtureFrame(s, mc_frame_cmd(e), &params, frame == 0, NULL), "young tiles dispatch");
+			float *out = pixels(e, s->output);
+			uint64_t hash = 1469598103934665603ull;
+			const uint8_t *bytes = (const uint8_t *)out;
+			for (size_t b = 0; b < (size_t)count * 4 * sizeof(float); b++) hash = (hash ^ bytes[b]) * 1099511628211ull;
+			hashes[side] = (hashes[side] ^ hash) * 1099511628211ull;
+			static uint64_t first[224];
+			if (side == 0) first[frame] = hash;
+			else differing += first[frame] != hash;
+			free(out);
+		}
+	}
+	mc_gipixel_young_tiles(s, 1);
+	mc_gipixel_young_clamp(s, 0);
+	printf("YOUNG_TILES frames=224 differing=%d hash_on=%016llx hash_off=%016llx\n", differing, (unsigned long long)hashes[0],
+	       (unsigned long long)hashes[1]);
+	free(rgba); free(albedo); free(normals); free(motion); free(reactive); free(depth);
+	return differing == 0;
+}
 static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp) {
 	const int w = (int)depth.width, h = (int)depth.height, n = (int)gp->info[0];
 	const size_t texels = (size_t)s->w * s->h;
@@ -307,6 +367,12 @@ static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<
 		const bool kept = youngConservation(s, e, p, (near * far / (far - near)) / 9 - near / (far - near), strengths[1]);
 		printf("%s young clamp keeps the frame's light where history ages differ\n", kept ? "PASS" : "FAIL");
 		check(kept, "the young clamp keeps the frame's light where history ages differ, and the moving view's mean");
+	}
+	{
+		const float near = .1f, far = 100;
+		const bool same = youngTilesIdentity(s, e, p, (near * far / (far - near)) / 9 - near / (far - near), strengths[1]);
+		printf("%s the cheaper young clamp (mcopt.shade.ptgi.test.youngTiles) gives the same frames bit for bit\n", same ? "PASS" : "FAIL");
+		check(same, "the cheaper young clamp gives the same frames");
 	}
 	giTrialsWithheld = 255u << 24;
 	p.grid.w = n;

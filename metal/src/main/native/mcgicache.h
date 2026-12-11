@@ -190,7 +190,7 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 	k->world = s->cacheWorld;
 	k->signature = signature;
 	if (fresh) {
-		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> blit = giOtherBlit(cb);
 		blit.label = @"GI light cache emptied";
 		[blit fillBuffer:k->keys range:NSMakeRange(0, k->keys.length) value:0];
 		[blit fillBuffer:k->nodes range:NSMakeRange(0, k->nodes.length) value:0];
@@ -263,7 +263,7 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 	if (giCacheTune[2] > 0) k->args.bounceRefresh = (uint32_t)giCacheTune[2];
 	k->args.level = simd_dot(p->sky.xyz, luminance) + simd_dot(p->sun.xyz, luminance);
 	{
-		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder]; // (this frame's list starts empty: the resolve's sweep fills it first)
+		id<MTLBlitCommandEncoder> blit = giOtherBlit(cb); // (this frame's list starts empty: the resolve's sweep fills it first)
 		blit.label = @"GI light cache list emptied";
 		[blit fillBuffer:k->list range:NSMakeRange(0, 4) value:0];
 		[blit endEncoding];

@@ -407,6 +407,13 @@ void mc_gi_free(GiState *s) {
 	[s->conductorMaterials release];
 	free(s);
 }
+int mc_gi_fast_intersection(GiState *s, int on) {
+	if (@available(macOS 26.0, *)) {
+		if (s) s->fastIntersection = on != 0;
+		return 1;
+	}
+	return 0;
+}
 
 // Java uses append-only IDs, including across resource reloads. Never overwrite buffers
 // referenced by submitted scenes or alpha tests. Old snapshots retain their own buffers.
@@ -776,6 +783,76 @@ static void giBoxDiff(const GiBox *a, int na, const GiBox *b, int nb, int8_t out
 	for (int i = 0; i < 3; i++) out[i] = (int8_t)low[i], out[3 + i] = (int8_t)high[i];
 }
 static const uint64_t GI_BOX_BASE_UNKNOWN = ~0ull;
+#ifdef GI_TEST_STRUCTURES
+// Replay-only (GiState.testInset): every unit or box face's two triangles (model quads left out), cut into n x n and set
+// 0.002 inside the block along the face's outward axis, as a buffer of float4 vertices; *count gets the triangles.
+static id<MTLBuffer> giTestInset(id<MTLDevice> d, const GiVertices *v, const GiChunk *c, int n, NSUInteger *count) {
+	NSMutableData *out = [NSMutableData data];
+	for (uint32_t f = 0; f < c->opaqueFaces; f++) {
+		uint16_t packed = c->faces[f];
+		int dir = (packed >> 12) & 7;
+		if ((packed & 0x8000) || dir > 5) continue;
+		simd_float3 shift = 0;
+		shift[dir / 2] = (dir & 1) ? -.002f : .002f;
+		for (int t = 0; t < 2; t++) {
+			simd_float3 a = v->data[6 * f + 3 * t].xyz + shift, b = v->data[6 * f + 3 * t + 1].xyz + shift, e = v->data[6 * f + 3 * t + 2].xyz + shift;
+			for (int i = 0; i < n; i++)
+				for (int j = 0; i + j < n; j++) {
+					simd_float3 p = a + (b - a) * ((float)i / n) + (e - a) * ((float)j / n), u = (b - a) / n, w = (e - a) / n;
+					simd_float4 tri[6] = {{p.x, p.y, p.z, 0}, {(p + u).x, (p + u).y, (p + u).z, 0}, {(p + w).x, (p + w).y, (p + w).z, 0},
+					                      {(p + u).x, (p + u).y, (p + u).z, 0}, {(p + u + w).x, (p + u + w).y, (p + u + w).z, 0},
+					                      {(p + w).x, (p + w).y, (p + w).z, 0}};
+					[out appendBytes:tri length:(i + j < n - 1 ? 6 : 3) * sizeof(simd_float4)];
+				}
+		}
+	}
+	*count = out.length / (3 * sizeof(simd_float4));
+	return *count ? [d newBufferWithBytes:out.bytes length:out.length options:MTLResourceStorageModeShared] : nil;
+}
+// Replay-only (GiState.testMerge): unit cube faces on integer planes, grouped by direction and plane, merged greedily into
+// rectangles on the section's 16 x 16 grid, once by shape alone and once keeping each face's material apart.
+static void giTestMerge(GiState *s, const GiVertices *v, const GiChunk *c, const GiCell *cells) {
+	static int grid[6][17][16][16];
+	memset(grid, 0, sizeof grid);
+	for (uint32_t f = 0; f < c->opaqueFaces; f++) {
+		uint16_t packed = c->faces[f];
+		int dir = (packed >> 12) & 7, axis = dir / 2;
+		s->testFaces++;
+		if ((packed & 0x8000) || dir > 5) continue;
+		simd_float3 lo = v->data[6 * f].xyz, hi = lo;
+		for (int k = 1; k < 6; k++) lo = simd_min(lo, v->data[6 * f + k].xyz), hi = simd_max(hi, v->data[6 * f + k].xyz);
+		int u = (axis + 1) % 3, w = (axis + 2) % 3;
+		if (lo[axis] != hi[axis] || lo[axis] != floorf(lo[axis]) || hi[u] - lo[u] != 1 || hi[w] - lo[w] != 1 || lo[u] != floorf(lo[u]) ||
+		    lo[w] != floorf(lo[w]) || lo[axis] < 0 || lo[axis] > 16 || lo[u] < 0 || lo[u] > 15 || lo[w] < 0 || lo[w] > 15)
+			continue;
+		s->testMergeable++;
+		grid[dir][(int)lo[axis]][(int)lo[u]][(int)lo[w]] = 1 + (int)cells[packed & 4095].faces[dir][3];
+	}
+	for (int pass = 0; pass < 2; pass++)
+		for (int dir = 0; dir < 6; dir++)
+			for (int plane = 0; plane <= 16; plane++) {
+				int g[16][16], rects = 0;
+				for (int a = 0; a < 16; a++)
+					for (int b = 0; b < 16; b++) g[a][b] = grid[dir][plane][a][b] ? (pass ? grid[dir][plane][a][b] : 1) : 0;
+				for (int a = 0; a < 16; a++)
+					for (int b = 0; b < 16; b++) {
+						int value = g[a][b];
+						if (!value) continue;
+						int width = 1, height = 1;
+						while (b + width < 16 && g[a][b + width] == value) width++;
+						for (bool grow = true; grow && a + height < 16; ) {
+							for (int x = 0; x < width; x++) grow &= g[a + height][b + x] == value;
+							if (grow) height++;
+						}
+						for (int y = 0; y < height; y++)
+							for (int x = 0; x < width; x++) g[a + y][b + x] = 0;
+						rects++;
+					}
+				if (pass) s->testRectsMaterial += rects;
+				else s->testRectsShape += rects;
+			}
+}
+#endif
 int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells, const GiBox *boxes, int boxCount,
                            const GiModelFace *models, int modelCount) {
 	if (s->failed || boxCount < 0 || boxCount > 4096 * 16 || modelCount < 0 || modelCount > 65536)
@@ -1006,9 +1083,32 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 				a.primitiveDataStride = sizeof(GiCutout);
 				[geometries addObject:a];
 			}
+#ifdef GI_TEST_STRUCTURES
+			id<MTLBuffer> testInset = nil;
+			if (s->testInset > 0 && c->firstPlant >= c->faceCount) {
+				NSUInteger extra = 0;
+				testInset = giTestInset(d, &v, c, s->testInset, &extra);
+				if (testInset) {
+					MTLAccelerationStructureTriangleGeometryDescriptor *hidden = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+					hidden.vertexBuffer = testInset;
+					hidden.vertexStride = 16;
+					hidden.vertexFormat = MTLAttributeFormatFloat3;
+					hidden.triangleCount = extra;
+					s->testInsetTriangles += extra;
+					hidden.opaque = YES;
+					[geometries addObject:hidden];
+					[testInset autorelease];
+				}
+			}
+			if (s->testMerge) giTestMerge(s, &v, c, cells);
+#endif
 			MTLPrimitiveAccelerationStructureDescriptor *desc =
 			    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
 			desc.geometryDescriptors = geometries;
+			// A test switch (mc_gi_fast_intersection): a section without swaying plants, never refitted, prefers intersection
+			// speed. Unset, the usage is the default it always was.
+			if (s->fastIntersection && c->firstPlant >= c->faceCount)
+				if (@available(macOS 26.0, *)) desc.usage = MTLAccelerationStructureUsagePreferFastIntersection;
 			if (c->firstPlant < c->faceCount) {
 				desc.usage = MTLAccelerationStructureUsageRefit;
 				uint32_t quads = c->faceCount - c->firstPlant;
@@ -1112,6 +1212,30 @@ int mc_gi_chunk_put_models(GiState *s, int x, int y, int z, const GiCell *cells,
 			[b endEncoding];
 			mc_gi_time_job(c->job);
 			[c->job commit];
+#ifdef GI_TEST_STRUCTURES
+			if (s->testCompact) {
+				[c->job waitUntilCompleted];
+				id<MTLBuffer> size = [d newBufferWithLength:4 options:MTLResourceStorageModeShared];
+				id<MTLCommandBuffer> ask = [s->ctx->queue commandBuffer];
+				id<MTLAccelerationStructureCommandEncoder> e = [ask accelerationStructureCommandEncoder];
+				[e writeCompactedAccelerationStructureSize:c->scene toBuffer:size offset:0];
+				[e endEncoding];
+				[ask commit];
+				[ask waitUntilCompleted];
+				id<MTLAccelerationStructure> small = [d newAccelerationStructureWithSize:*(const uint32_t *)size.contents];
+				id<MTLCommandBuffer> copy = [s->ctx->queue commandBuffer];
+				e = [copy accelerationStructureCommandEncoder];
+				[e copyAndCompactAccelerationStructure:c->scene toAccelerationStructure:small];
+				[e endEncoding];
+				[copy commit];
+				[copy waitUntilCompleted];
+				[size release];
+				[c->scene release];
+				c->scene = small;
+				[c->job release];
+				c->job = [copy retain];
+			}
+#endif
 			[cutout release];
 			[scratch release];
 		}

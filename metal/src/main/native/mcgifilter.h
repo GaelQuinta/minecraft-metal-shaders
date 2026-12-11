@@ -12,6 +12,8 @@ static void giFilterReleaseImages(GiComputeFilter *f) {
 	[f->alternate release]; f->alternate = nil;
 	[f->youngExcessImage release];
 	f->youngExcessImage = nil;
+	[f->youngTiles release];
+	f->youngTiles = nil;
 	[f->priorShown release];
 	f->priorShown = nil;
 	f->alternateActive = f->alternateTried = false;
@@ -61,6 +63,13 @@ static bool giFilterDetail(GiPixel *s) {
 void mc_gipixel_young_clamp(GiPixel *s, float strength) {
 	s->youngClamp = isfinite(strength) && strength > 0 ? fminf(strength, 16) : 0;
 }
+// mcopt.shade.ptgi.test.youngTiles (on by default): gi_young_excess tests a texel's youth before its 3x3 bound (most texels
+// of a settled view are not young), and the temporal pass reads one flag per 8x8 tile of the excess image (set by
+// gi_young_excess where a texel of the tile gives up light) and skips its 7x7 gather where no tile under the window has a
+// giver. The same frames bit for bit, for less of the filter's time; off, both work everywhere as before.
+void mc_gipixel_young_tiles(GiPixel *s, int on) {
+	if (s) s->youngTilesOff = !on;
+}
 // The temporal kernel with function constant 52 set, and 57 as the detail switch has it, and the kernel gi_young_excess.
 // Without the detail switch they are built with the other filter kernels (giFilterCompile, on the preparation worker in
 // the game); with it on the first frame that asks for them, on the render thread (a one-off pause), as the detail kernels.
@@ -100,7 +109,10 @@ static id<MTLComputePipelineState> giFilterYoung(GiPixel *s, bool detail) {
 		MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 		f->youngExcessImage = giPixelTexture(s, MTLPixelFormatRGBA16Float, s->w, s->h, rw, @"GI young samples' excess");
 	}
-	return f->youngExcess && f->youngExcessImage ? f->temporalYoung[detail] : nil;
+	if (!f->youngTiles)
+		f->youngTiles = giPixelTexture(s, MTLPixelFormatR8Uint, (s->w + 7) / 8, (s->h + 7) / 8,
+		                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI young excess tiles");
+	return f->youngExcess && f->youngExcessImage && f->youngTiles ? f->temporalYoung[detail] : nil;
 }
 static bool giFilterBuild(GiPixel *s) {
 	GiComputeFilter *f = &s->filter;
@@ -264,11 +276,19 @@ static bool giFilterEncode(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 		[c setBytes:&reset length:sizeof(reset) atIndex:3];
 		[c setBytes:&jitterMotion length:sizeof(jitterMotion) atIndex:4];
 		[c setTextures:fresh withRange:NSMakeRange(0, 10)];
+		[c setTexture:f->youngTiles atIndex:10];
+		uint32_t fast = !s->youngTilesOff;
+		[c setBytes:&fast length:sizeof(fast) atIndex:5];
 		[c setComputePipelineState:excess ?: f->youngExcess];
 		[c dispatchThreads:grid threadsPerThreadgroup:group];
 	}
 	[c setComputePipelineState:youngTemporal ?: young ?: detail ? f->temporalDetail : f->temporal];
-	if (young) [c setTexture:f->youngExcessImage atIndex:14];
+	if (young) {
+		[c setTexture:f->youngExcessImage atIndex:14];
+		[c setTexture:f->youngTiles atIndex:18];
+		uint32_t tilesOn = !s->youngTilesOff;
+		[c setBytes:&tilesOn length:sizeof(tilesOn) atIndex:10];
+	}
 	if (shown) {
 		if (priorFromImage) [c setTexture:s->priorImage atIndex:17];
 		else [c setTexture:s->priorVolume atIndex:15];

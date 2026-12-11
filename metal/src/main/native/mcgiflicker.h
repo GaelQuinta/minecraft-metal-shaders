@@ -95,7 +95,7 @@ static void giFlickerMeasure(GiPixel *s, id<MTLCommandBuffer> cb, id<MTLTexture>
 	id<MTLBuffer> counters = [s->device newBufferWithLength:2 * GI_FLICKER_IMAGE * sizeof(uint32_t) options:MTLResourceStorageModeShared];
 	if (!counters) return;
 	memset(counters.contents, 0, counters.length);
-	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+	id<MTLComputeCommandEncoder> c = giOtherCompute(cb);
 	c.label = @"GI flicker meter";
 	[c setComputePipelineState:f->pipeline];
 	[c setBuffer:counters offset:0 atIndex:1];

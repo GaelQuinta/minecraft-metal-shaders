@@ -37,6 +37,9 @@
 //   replay <shaders> <capture> switchtime     stage times of several switch states in one process, taking turns in
 //                                             short blocks (GI_SWITCH_STATES, modeSwitchTime): for a switch's cost; a
 //                                             state <mask>/energy has the MetalFX energy correction on, the others off
+//   replay <shaders> <capture> asbuild        the first scene's section structures built with fastIntersection off and
+//                                             on in turn: build GPU time, one section's rebuild, size, compacted size,
+//                                             instances and triangles (modeAsBuild; GI_ASBUILD_ROUNDS)
 //   replay <shaders> <capture> energychroma   the MetalFX energy switch changes brightness only (GI_FILTER=game;
 //                                             modeEnergyChroma, GI_CHROMA_MAX)
 //   replay <shaders> <capture> reference      a converged picture of one captured frame (replayreference.h): the frame
@@ -79,6 +82,7 @@
 // GI_MATERIALS=1      set the built-in materials test switch (mc_gipixel_materials): built-in surfaces reflect
 // GI_HIGHLIGHT_CLASS=<n>  give every opaque block surface class n (ptgi_surface_defaults.metal; 6 is polished stone), as
 //                     captures from before the table carry none
+// GI_FIXED=<bits>    the mcopt.shade.ptgi.test.fixed.* trials (mc_gipixel_fixed; 1 guideWrite), read each frame
 // GI_REFERENCE=1      every mode runs with the reference image on (mcopt.shade.ptgi.test.reference), e.g. stages for its cost
 // GI_METALFX_ENERGY=0 the MetalFX energy correction off (mcopt.shade.ptgi.test.metalfxEnergy, on by default as in the
 //                     game; with GI_FILTER=game or metalfx, the settings that run MetalFX)
@@ -94,6 +98,7 @@
 //                     and 90th percentile)
 // GI_STEADY=global   every still texel keeps the one global steady history limit (GI_STEADY_GLOBAL), as before the
 //                     per-texel limit; texel clears the bit whatever was captured
+// GI_HELD_WITHIN=<b> a camera that moves by at most b blocks counts as held (cycle, specks, trend, noise, noiseref)
 // GI_WARMUP=<n>     frames left out of the statistics after the reset that starts every replay (default 16)
 // GI_METER=1         the game's flicker meter (mcopt.shade.ptgi.flickerMeter) on every side: one METER line per side at the
 //                     end, its figures over the frames after GI_WARMUP in the game's form (filtered image, then raw)
@@ -103,6 +108,8 @@
 //                     from what the game reported (variant, filter, grid)
 // Thresholds: GI_MAX_Z (4.5, raw mean), GI_MAX_TILE_Z (5), GI_MAX_SPREAD (1.15, filtered spread B/A), GI_MAX_JUMPS
 // (1.5, big-jump rate B/A), GI_MAX_OUTLIERS (1.5, raw outlier energy B/A), GI_REQUIRE_IDENTICAL (0).
+// The scene store's replay-only measuring aids (mcgi.h GiState.testInset, testCompact, testMerge): never in the game.
+#define GI_TEST_STRUCTURES 1
 #include "fixture.h"
 #include "capturefile.h"
 #include "speckcount.h"
@@ -416,6 +423,7 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	if (getenv("GI_YOUNG_PATHS")) mc_gipixel_young_paths(d->s, atoi(getenv("GI_YOUNG_PATHS")));
 	if (getenv("GI_YOUNG_BUDGET")) mc_gipixel_young_budget(d->s, (float)atof(getenv("GI_YOUNG_BUDGET")) / 100); // youngPaths.budget, percent
 	if (getenv("GI_YOUNG_CLAMP")) mc_gipixel_young_clamp(d->s, (float)atof(getenv("GI_YOUNG_CLAMP")));
+	if (getenv("GI_YOUNG_TILES")) mc_gipixel_young_tiles(d->s, atoi(getenv("GI_YOUNG_TILES")));
 	if (getenv("GI_GLASS")) {
 		mc_gipixel_glass_reflections(d->s, 1);
 		mc_gipixel_glass_scale(d->s, atoi(getenv("GI_GLASS")));
@@ -423,6 +431,16 @@ static void sideOpen(Replay *r, Side *d, Side *leader, NSString *source) {
 	if (getenv("GI_REFLECT_ACTORS")) mc_gipixel_reflection_actors(d->s, 1);
 	// GI_LIGHT_CACHE=1 (mcopt.shade.ptgi.test.lightCache) or 3 (with .lightCache.bounce): the world-space light cache.
 	if (getenv("GI_LIGHT_CACHE")) mc_gipixel_light_cache(d->s, atoi(getenv("GI_LIGHT_CACHE")), 1);
+	// GI_FAST_INTERSECTION=1 (mcopt.shade.ptgi.test.fastIntersection): section structures prefer intersection speed.
+	if (getenv("GI_FAST_INTERSECTION") && !leader) mc_gi_fast_intersection(d->g, atoi(getenv("GI_FAST_INTERSECTION")));
+	// Measuring aids of the scene store (GI_TEST_STRUCTURES): GI_INSET=<n> adds every cube face again cut into n x n, set
+	// just inside its block (more triangles, the same hits); GI_COMPACT=1 compacts every section structure; GI_MERGE=1
+	// counts what a greedy merge of unit cube faces would leave (asbuild prints it).
+	if (!leader) {
+		d->g->testInset = (int)envNumber("GI_INSET", 0);
+		d->g->testCompact = envNumber("GI_COMPACT", 0) > 0;
+		d->g->testMerge = envNumber("GI_MERGE", 0) > 0;
+	}
 	// GI_LIGHT_CACHE_TUNE=spacing,confident,refresh: the bounce part's lattice (quarter blocks), samples and refresh (both sides)
 	if (getenv("GI_LIGHT_CACHE_TUNE")) {
 		int spacing = 0, refresh = 0;
@@ -725,6 +743,7 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 			mc_gipixel_begin_scaled(d->s, e, info.allocW, info.allocH, rw, rh, info.numerator, info.denominator, info.allocationFlags & ~1);
 		}
 	}
+	mc_gipixel_fixed(d->s, (int)envNumber("GI_FIXED", 0)); // (mcopt.shade.ptgi.test.fixed.*, read each frame: GI_B_ENV can set it for side B)
 	check(mc_gipixel_begin_scaled(d->s, e, info.allocW, info.allocH, info.renderW, info.renderH, info.numerator, info.denominator,
 	                              info.allocationFlags) != 0, "replayed guide allocation");
 	if (d->s->w != info.traceW || d->s->h != info.traceH) {
@@ -999,10 +1018,15 @@ static Cycle captureCycle(Capture *c) {
 		}
 		[hashes addObject:h];
 	}
+	// GI_HELD_WITHIN=<blocks>: a camera that moves by at most that much (a standing player's eye settles by a few
+	// millimetres now and then) counts as held; the frames still replay as captured, the small steps included.
+	const float within = (float)envNumber("GI_HELD_WITHIN", 0);
 	for (int f = 1; f < n && !cy.why[0]; f++) {
+		bool moved = within > 0 ? p[f].grid.w != p[0].grid.w || simd_reduce_max(simd_abs(p[f].grid.xyz - p[0].grid.xyz)) > within
+		                        : memcmp(&p[f].grid, &p[0].grid, sizeof p[0].grid) != 0;
 		if (!sameMatrix(p[f].view, p[0].view)) snprintf(cy.why, sizeof cy.why, "the view turned at frame %d", f);
 		else if (!sameUnjittered(p[f].projection, p[0].projection)) snprintf(cy.why, sizeof cy.why, "the projection changed at frame %d", f);
-		else if (memcmp(&p[f].grid, &p[0].grid, sizeof p[0].grid)) snprintf(cy.why, sizeof cy.why, "the camera moved at frame %d", f);
+		else if (moved) snprintf(cy.why, sizeof cy.why, "the camera moved at frame %d", f);
 		// GI_SCENE=hold or follow: random ticks (grass spreading, crops) republish a real scene every few frames; hold
 		// keeps the first publication through the replay, follow replays them and jumps back at each wrap.
 		else if ((info[f].scene != info[0].scene || info[f].far != info[0].far) && !getenv("GI_SCENE"))
@@ -1074,6 +1098,8 @@ static void cyclePrint(const char *name, const Cycle *cy) {
 static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, int frames, Metrics *m, RunCheck *checks, bool shared) {
 	Side side[2];
 	for (int k = 0; k < sides; k++) sideOpen(r, &side[k], k && shared ? &side[0] : NULL, k ? r->sourceB : nil);
+	// GI_YOUNG_TILES_B=<0|1>: side B's mcopt.shade.ptgi.test.youngTiles (compare: the frames must be identical either way)
+	if (sides > 1 && getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(side[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	for (int f = 0; f < frames; f++) {
 		@autoreleasepool {
 			FrameResult result[2] = {};
@@ -1201,6 +1227,121 @@ static int stageCompare(const void *a, const void *b) {
 	float x = *(const float *)a, y = *(const float *)b;
 	return x < y ? -1 : x > y;
 }
+static int doubleCompare(const void *a, const void *b) {
+	double x = *(const double *)a, y = *(const double *)b;
+	return (x > y) - (x < y);
+}
+// Puts the sections of a capture's scene again into a side's store, each with one cell's colour nudged (so the store takes
+// it as changed) and the geometry reuse off (so it builds anew), and returns the median GPU time of one section's build,
+// taken from the sections holding the most triangles (asbuild's single-section rebuild).
+static double asRebuildOne(Side *d, Capture *c, int largest) {
+	CaptureFile f = captureRead(capturePath(c, @"scene-000.bin"), GI_CAPTURE_SCENE);
+	GiCell *cells = malloc(4096 * sizeof(GiCell));
+	enum { MAX = 512 };
+	double ms[MAX];
+	int n = 0;
+	giSectionGeometryReuse = false;
+	for (NSUInteger i = 0; i < f.tags.count && n < MAX; i++) {
+		if (f.tags[i].unsignedIntValue != GI_TAG('S', 'E', 'C', 'T')) continue;
+		const uint8_t *p = f.payloads[i].bytes;
+		GiCaptureSection sh;
+		memcpy(&sh, p, sizeof sh);
+		GiChunk *old = giChunkFind(d->g, sh.x, sh.y, sh.z);
+		if (!old || !old->scene || old->modelMaterials || old->builtOpaque + old->builtCutout < (uint32_t)largest) continue; // (models: left out)
+		const GiCell *materials = (const GiCell *)(p + sizeof sh);
+		const uint16_t *indices = sh.indexed ? (const uint16_t *)(materials + sh.count) : NULL;
+		const GiBox *boxes = (const GiBox *)((const uint8_t *)(materials + sh.count) + (indices ? 4096 * sizeof(uint16_t) : 0));
+		for (int k = 0; k < 4096; k++) cells[k] = materials[indices ? indices[k] : k];
+		cells[0].albedo[0] += 1e-3f;
+		check(mc_gi_chunk_put_models(d->g, sh.x, sh.y, sh.z, cells, sh.boxes ? boxes : NULL, sh.boxes, NULL, 0) == 1, "section rebuilt");
+		GiChunk *now = giChunkFind(d->g, sh.x, sh.y, sh.z);
+		if (!now || !now->job) continue;
+		[now->job waitUntilCompleted];
+		ms[n++] = (now->job.GPUEndTime - now->job.GPUStartTime) * 1e3;
+	}
+	giSectionGeometryReuse = true;
+	free(cells);
+	if (!n) return 0;
+	qsort(ms, n, sizeof(double), doubleCompare);
+	return ms[n / 2];
+}
+// asbuild: the section acceleration structures of the capture's first scene, built on a fresh scene store with
+// mcopt.shade.ptgi.test.fastIntersection off and on in turn (GI_ASBUILD_ROUNDS rounds, 5, in the order 0 1 1 0 ...). Per
+// state, medians over the rounds: the sections' summed GPU build time (the readout's job time less the publication's),
+// their summed size, the size compaction would leave (as Metal reports it; nothing is compacted), and one section's
+// rebuild as an edit makes it (the sections of at least GI_ASBUILD_LARGEST triangles, 2000). Also the scene as the tracer
+// sees it: instances, opaque and cut-out triangles, and the instance structure's size.
+static int modeAsBuild(Replay *r, NSString *dir) {
+	Capture c;
+	captureOpen(&c, dir);
+	const int rounds = (int)envNumber("GI_ASBUILD_ROUNDS", 5), largest = (int)envNumber("GI_ASBUILD_LARGEST", 2000);
+	enum { MAX_ROUNDS = 64 };
+	double ms[2][MAX_ROUNDS], bytes[2][MAX_ROUNDS], compact[2][MAX_ROUNDS], one[2][MAX_ROUNDS], top[2] = {0};
+	long sections[2] = {0}, plants[2] = {0}, opaque[2] = {0}, cutout[2] = {0}, hidden[2] = {0};
+	check(rounds > 0 && rounds <= MAX_ROUNDS, "GI_ASBUILD_ROUNDS: 1 to 64");
+	for (int k = 0; k < 2 * rounds; k++) @autoreleasepool {
+		int state = (k & 1) ^ ((k >> 1) & 1);
+		Side side;
+		sideOpen(r, &side, NULL, nil);
+		check(mc_gi_fast_intersection(side.g, state) || !state, "PreferFastIntersection needs macOS 26");
+		mc_gi_timing_enable(1);
+		uint64_t jobsBefore = atomic_load(&giTime.jobNanos);
+		sidePublish(&side, &c, 0);
+		usleep(50000); // (the jobs' completed handlers)
+		double total = (atomic_load(&giTime.jobNanos) - jobsBefore) * 1e-6 - side.g->gpuMs, size = 0;
+		mc_gi_timing_enable(0);
+		long count = 0, refit = 0, opaqueTriangles = 0, cutoutTriangles = 0;
+		NSMutableArray *structures = [NSMutableArray array];
+		for (GiChunk *chunk = side.g->chunks; chunk; chunk = chunk->next) {
+			if (!chunk->scene) continue;
+			size += chunk->scene.size;
+			refit += chunk->wind != NULL;
+			opaqueTriangles += chunk->builtOpaque;
+			cutoutTriangles += chunk->builtCutout;
+			count++;
+			[structures addObject:chunk->scene];
+		}
+		id<MTLBuffer> sizes = [r->ctx.device newBufferWithLength:MAX(4, 4 * structures.count) options:MTLResourceStorageModeShared];
+		id<MTLCommandBuffer> cb = [r->ctx.queue commandBuffer];
+		id<MTLAccelerationStructureCommandEncoder> e = [cb accelerationStructureCommandEncoder];
+		for (NSUInteger i = 0; i < structures.count; i++)
+			[e writeCompactedAccelerationStructureSize:structures[i] toBuffer:sizes offset:4 * i];
+		[e endEncoding];
+		[cb commit];
+		[cb waitUntilCompleted];
+		double small = 0;
+		for (NSUInteger i = 0; i < structures.count; i++) small += ((const uint32_t *)sizes.contents)[i];
+		[sizes release];
+		int n = k / 2;
+		ms[state][n] = total, bytes[state][n] = size, compact[state][n] = small;
+		sections[state] = count, plants[state] = refit, opaque[state] = opaqueTriangles, cutout[state] = cutoutTriangles;
+		top[state] = side.g->current.scene.size;
+		hidden[state] = (long)side.g->testInsetTriangles;
+		if (side.g->testMerge && k == 0)
+			printf("AS_MERGE capture=%s opaque faces %llu, unit cube faces %llu; greedy rectangles by shape %llu, by shape and material %llu:"
+			       " opaque triangles %llu -> %llu (shape) or %llu (material)\n", dir.lastPathComponent.UTF8String,
+			       (unsigned long long)side.g->testFaces, (unsigned long long)side.g->testMergeable, (unsigned long long)side.g->testRectsShape,
+			       (unsigned long long)side.g->testRectsMaterial, 2ull * side.g->testFaces,
+			       2ull * (side.g->testFaces - side.g->testMergeable + side.g->testRectsShape),
+			       2ull * (side.g->testFaces - side.g->testMergeable + side.g->testRectsMaterial));
+		one[state][n] = asRebuildOne(&side, &c, largest);
+		sideClose(&side);
+	}
+	for (int state = 0; state < 2; state++) {
+		qsort(ms[state], rounds, sizeof(double), doubleCompare);
+		qsort(bytes[state], rounds, sizeof(double), doubleCompare);
+		qsort(compact[state], rounds, sizeof(double), doubleCompare);
+		qsort(one[state], rounds, sizeof(double), doubleCompare);
+		printf("AS_BUILD capture=%s fastIntersection=%d inset=%d compact=%d rounds=%d: instances %ld (refitted %ld) triangles opaque %ld cut-out %ld hidden %ld;"
+		       " sections' build GPU ms %.3f [%.3f %.3f], %.4f a section; one section of %d+ triangles rebuilt %.4f ms [%.4f %.4f];"
+		       " sections MB %.2f, compacted %.2f (%.0f%%); instance structure MB %.3f\n", dir.lastPathComponent.UTF8String, state, (int)envNumber("GI_INSET", 0),
+		       (int)envNumber("GI_COMPACT", 0), rounds, sections[state], plants[state], opaque[state], cutout[state], hidden[state], ms[state][rounds / 2], ms[state][0], ms[state][rounds - 1],
+		       ms[state][rounds / 2] / MAX(1, sections[state]), largest, one[state][rounds / 2], one[state][0], one[state][rounds - 1],
+		       bytes[state][rounds / 2] / 1048576.0, compact[state][rounds / 2] / 1048576.0,
+		       100.0 * compact[state][rounds / 2] / MAX(1.0, bytes[state][rounds / 2]), top[state] / 1048576.0);
+	}
+	return 0;
+}
 // switchtime: the stage times of several switch states in ONE process, the states taking turns in short blocks of
 // frames, so that whatever the GPU's speed is at the moment (its clock follows its load, and a replay leaves it idle
 // between frames: a state with more work per frame can be clocked faster in every stage) is shared by all of them.
@@ -1320,8 +1461,9 @@ static void shaderTimeEnv(int side) {
 static int modeShaderTime(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
-	enum { TOTAL, TRACE, DENOISE, COMPOSE, REFLECT, GLASS, REFIT, CACHE, UNTIMED, COLUMNS };
-	const char *names[COLUMNS] = {"GI", "trace", "denoise", "compose", "reflect", "glass", "refit", "cache", "untimed"};
+	enum { TOTAL, TRACE, DENOISE, COMPOSE, REFLECT, GLASS, REFIT, CACHE, UNTIMED, OTHER, TRANSLUCENT, WAIT, GAPS, OVERLAP, GUIDES, COLUMNS };
+	const char *names[COLUMNS] = {"GI", "trace", "denoise", "compose", "reflect", "glass", "refit", "cache", "untimed", "other", "translucent",
+	                              "wait", "gaps", "overlap", "guides"};
 	const int frames = frameCount(&c), warm = (int)envNumber("GI_WARMUP", 32);
 	float *v = calloc((size_t)2 * COLUMNS * frames, sizeof(float));
 	int counts[2] = {0};
@@ -1337,8 +1479,12 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 	if (getenv("GI_YOUNG_BUDGET_B")) mc_gipixel_young_budget(sides[1].s, (float)atof(getenv("GI_YOUNG_BUDGET_B")) / 100);
 	if (getenv("GI_BOUNCE_LENDERS_B")) mc_gipixel_reservoir_limits(sides[1].s, -1, -1, atoi(getenv("GI_BOUNCE_LENDERS_B")));
 	if (getenv("GI_YOUNG_CLAMP_B")) mc_gipixel_young_clamp(sides[1].s, (float)atof(getenv("GI_YOUNG_CLAMP_B")));
+	if (getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(sides[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	if (getenv("GI_REFLECT_ACTORS_B")) mc_gipixel_reflection_actors(sides[1].s, atoi(getenv("GI_REFLECT_ACTORS_B")));
 	if (getenv("GI_LIGHT_CACHE_B")) mc_gipixel_light_cache(sides[1].s, atoi(getenv("GI_LIGHT_CACHE_B")), 1);
+	if (getenv("GI_FAST_INTERSECTION_B")) mc_gi_fast_intersection(sides[1].g, atoi(getenv("GI_FAST_INTERSECTION_B")));
+	if (getenv("GI_INSET_B")) sides[1].g->testInset = atoi(getenv("GI_INSET_B"));
+	if (getenv("GI_COMPACT_B")) sides[1].g->testCompact = atoi(getenv("GI_COMPACT_B")) > 0;
 	id<MTLBuffer> cacheStats = getenv("GI_LIGHT_CACHE_STATS") ? [sides[0].s->device newBufferWithLength:16 options:MTLResourceStorageModeShared] : nil;
 	if (cacheStats) {
 		memset(cacheStats.contents, 0, 16);
@@ -1360,9 +1506,11 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 			if (got <= 0 || f < warm || t[GI_TIMING_TOTAL] <= 0) continue;
 			float named = t[GI_TIMING_TRACE] + t[GI_TIMING_DISTANT] + t[GI_TIMING_DENOISE] + t[GI_TIMING_COMPOSE] + t[GI_TIMING_REFIT] +
 			              t[GI_TIMING_REFLECT] + t[GI_TIMING_SHAFTS] + t[GI_TIMING_GLASS] + t[GI_TIMING_GLASS_BLEND] + t[GI_TIMING_REFRACT] +
-			              t[GI_TIMING_TRANSLUCENT] + t[GI_TIMING_CACHE];
+			              t[GI_TIMING_TRANSLUCENT] + t[GI_TIMING_CACHE] + t[GI_TIMING_OTHER];
 			float row[COLUMNS] = {t[GI_TIMING_TOTAL], t[GI_TIMING_TRACE], t[GI_TIMING_DENOISE], t[GI_TIMING_COMPOSE], t[GI_TIMING_REFLECT],
-			                      t[GI_TIMING_GLASS] + t[GI_TIMING_GLASS_BLEND], t[GI_TIMING_REFIT], t[GI_TIMING_CACHE], t[GI_TIMING_TOTAL] - named};
+			                      t[GI_TIMING_GLASS] + t[GI_TIMING_GLASS_BLEND], t[GI_TIMING_REFIT], t[GI_TIMING_CACHE], t[GI_TIMING_TOTAL] - named,
+			                      t[GI_TIMING_OTHER], t[GI_TIMING_TRANSLUCENT], t[GI_TIMING_WAIT], t[GI_TIMING_GAPS], t[GI_TIMING_OVERLAP],
+			                      t[GI_TIMING_GUIDES]};
 			for (int col = 0; col < COLUMNS; col++) v[((size_t)s * COLUMNS + col) * frames + counts[s]] = row[col];
 			counts[s]++;
 		}
@@ -1597,7 +1745,7 @@ static int modeCompare(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
 	uint32_t mask = getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0;
-	check(mask != 0 || r->sourceB, "compare needs GI_TRY=<mask> or GI_SHADERS_B=<shaders>");
+	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B"), "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders> or GI_YOUNG_TILES_B");
 	if (r->sourceB) printf("COMPARE side B runs the shaders in %s\n", getenv("GI_SHADERS_B"));
 	bool ok = compareMask(r, &c, dir.lastPathComponent, mask, getenv("GI_PASS") != NULL, envNumber("GI_REQUIRE_IDENTICAL", 0) != 0,
 	                      !getenv("GI_REBUILT"));
@@ -2218,6 +2366,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(what, "stages")) return modeStages(&r, dir);
 		if (!strcmp(what, "switchtime")) return modeSwitchTime(&r, dir);
 		if (!strcmp(what, "shadertime")) return modeShaderTime(&r, dir);
+		if (!strcmp(what, "asbuild")) return modeAsBuild(&r, dir);
 		if (!strcmp(what, "cacheerror")) return modeCacheError(&r, dir);
 		if (!strcmp(what, "energychroma")) return modeEnergyChroma(&r, dir);
 		if (!strcmp(what, "reference")) return modeReference(&r, dir);

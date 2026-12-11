@@ -49,6 +49,10 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			YOUNG_CLAMP = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_clamp").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
+			YOUNG_TILES = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_tiles").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			FIXED = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_fixed").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			YOUNG_PRIOR = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_prior").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
 			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
@@ -361,6 +365,13 @@ public final class ShadePixelGi {
 	// The compute filter shares a young history's lone bright paths out over their surface, at this strength (on, 1, by
 	// default; false or 0 off; ptgi_denoise.metal giYoung). Read live; a change keeps the lighting history.
 	static final String YOUNG_CLAMP = "mcopt.shade.ptgi.test.youngClamp";
+	// The young clamp's gather skipped where no 8x8 tile under its window has a bright path to share (mcgifilter.h): the same
+	// frames for less of the filter's time. On by default, read live; false gathers everywhere as before.
+	static final String YOUNG_TILES = "mcopt.shade.ptgi.test.youngTiles";
+	// Trials on the frame's work that does not shrink with the trace grid (PTGI.md, "The part of the frame the grid does not
+	// shrink"), each off by default and read live: .guideWrite, the full-size raster guides without shader write while the
+	// polished mirrors are off (GI_FIXED_GUIDE_WRITE, mcgipixel.m).
+	static final String FIXED = "mcopt.shade.ptgi.test.fixed.";
 	// Prototypes for a young history (mcgiyoung.h, PTGI_ISOLATION.md, test switches), off by default, read live, no option on
 	// the page yet; neither changes the history's layout, so a toggle keeps the lighting history. The world-space prior: true
 	// for a weight of 4 frames, or the weight itself (0 to 16); .warm the light volume's warm-up frames (0 to 15, 7).
@@ -730,6 +741,8 @@ public final class ShadePixelGi {
 			Native.PANE_LIGHT.invokeExact(state, paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
+			Native.YOUNG_TILES.invokeExact(state, Live.b(YOUNG_TILES, true) ? 1 : 0);
+			Native.FIXED.invokeExact(state, Live.b(FIXED + "guideWrite", false) ? 1 : 0);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_PATHS + ".budget", 0f, 0f, 100f) / 100f);

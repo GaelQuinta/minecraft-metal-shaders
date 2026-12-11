@@ -42,6 +42,11 @@ final class ShadeChunkGi {
 	// then drop out and come back. Until a scene covers the camera again the reading keeps the larger budget: nothing is
 	// traced meanwhile, so the time is the trace's.
 	static final String JUMP_CATCH_UP = "mcopt.shade.ptgi.test.jumpCatchUp";
+	// A test switch, off by default: sections without swaying plants built from now on prefer intersection speed over build
+	// time (MTLAccelerationStructureUsagePreferFastIntersection, macOS 26 and later; mc_gi_fast_intersection). Sections
+	// already built keep their structure until they are rebuilt. Property only.
+	static final String FAST_INTERSECTION = "mcopt.shade.ptgi.test.fastIntersection";
+	private static int fastIntersection = -1;
 	private static final long JUMP_SCAN_NS = 36_000_000, JUMP_WAIT_NS = 24_000_000, CATCH_UP_SCAN_NS = 6_000_000;
 	private static boolean catchUp, cameraKnown, scanningLit, jobAddsLight, addedLight;
 	private static double cameraX, cameraY, cameraZ;
@@ -95,7 +100,8 @@ final class ShadeChunkGi {
 			SUBMIT = fn("mc_gi_chunks_submit", JAVA_INT, JAVA_LONG, JAVA_LONG),
 			FREE = action("mc_gi_free", JAVA_LONG),
 			TRIM = action("mc_gi_chunks_trim", JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
-			STATS = action("mc_gi_chunks_stats", JAVA_LONG, JAVA_LONG);
+			STATS = action("mc_gi_chunks_stats", JAVA_LONG, JAVA_LONG),
+			FAST_INTERSECTION = fn("mc_gi_fast_intersection", JAVA_INT, JAVA_LONG, JAVA_INT);
 	}
 
 	private static int uploadedDetails = -1, uploadedPixels = -1, uploadedModels = -1;
@@ -122,7 +128,7 @@ final class ShadeChunkGi {
 		scanning = null;
 		palette = null;
 		nextPublish = nextLog = nextChunkCheck = 0;
-		uploadedDetails = uploadedPixels = uploadedModels = -1;
+		uploadedDetails = uploadedPixels = uploadedModels = fastIntersection = -1;
 		side = 0;
 		scanMs = frameTotalMs = framePeakMs = 0;
 		frameCount = 0;
@@ -369,6 +375,11 @@ final class ShadeChunkGi {
 			int ok = (int) Native.DETAIL.invokeExact(state, ShadeGiTextures.materialsAddress(), ShadeGiTextures.count(), ShadeGiTextures.pixelsAddress(), ShadeGiTextures.pixels());
 			if (ok == 0) throw new IllegalStateException("Could not upload GI material textures");
 			uploadedDetails = ShadeGiTextures.count(); uploadedPixels = ShadeGiTextures.pixels();
+		}
+		int fast = Live.b(FAST_INTERSECTION, false) ? 1 : 0;
+		if (fast != fastIntersection) {
+			int available = (int) Native.FAST_INTERSECTION.invokeExact(state, fast);
+			fastIntersection = fast;
 		}
 		var key = scanning.key;
 		int put = (int) Native.PUT.invokeExact(state, key.x(), key.y(), key.z(), MemoryUtil.memAddress(cells), MemoryUtil.memAddress(boxes), boxCount, ShadeGiArchitecture.address(), ShadeGiArchitecture.count());

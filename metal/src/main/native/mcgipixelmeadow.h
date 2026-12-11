@@ -78,7 +78,7 @@ static GiWindLeaf *giWindAllocate(id<MTLDevice> dev, GiWindSource *source, id<MT
 		[dev newAccelerationStructureWithSize:MAX(sz.accelerationStructureSize, compact.accelerationStructureSize)];
 	if (!w->scratch || !w->tree)
 		return nil;
-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+	id<MTLBlitCommandEncoder> blit = giOtherBlit(cb);
 	[blit copyFromBuffer:source->rest sourceOffset:0 toBuffer:w->vertices destinationOffset:0 size:source->rest.length];
 	[blit endEncoding];
 	return w;
@@ -212,7 +212,7 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 	}
 	if (!slot->posedFaces)
 		return false;
-	id<MTLBlitCommandEncoder> attributes = [cb blitCommandEncoder];
+	id<MTLBlitCommandEncoder> attributes = giOtherBlit(cb);
 	[attributes copyFromBuffer:view->faces
 				  sourceOffset:0
 					  toBuffer:slot->posedFaces

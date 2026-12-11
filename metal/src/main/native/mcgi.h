@@ -111,7 +111,21 @@ typedef struct GiState {
 	GiSectionRevisions currentSections, pendingSections;
 	GiEmitterEdit emitterEdit, pendingEmitterEdit;
 	GiLightEdits lightEdits, pendingLightEdits;
+	// mcopt.shade.ptgi.test.fastIntersection (mc_gi_fast_intersection): section structures without swaying plants built
+	// after it is set prefer intersection speed over build time (macOS 26 and later). Off by default.
+	bool fastIntersection;
+#ifdef GI_TEST_STRUCTURES
+	// Replay-only measuring aids (tools/shade/gipixelcheck replay, which defines GI_TEST_STRUCTURES; never in the game):
+	// testInset n > 0 adds to each section without plants every cube face's triangles again, each cut into n x n, set
+	// 0.002 inside its block (more triangles and bytes, the same hits); testCompact compacts each section's structure after
+	// its build; testMerge counts what a greedy merge of the unit cube faces into rectangles would leave.
+	int testInset;
+	bool testCompact, testMerge;
+	uint64_t testInsetTriangles, testFaces, testMergeable, testRectsShape, testRectsMaterial;
+#endif
 } GiState;
+// Returns whether the usage exists on this system; sets the switch only then.
+int mc_gi_fast_intersection(GiState *s, int on);
 _Static_assert(sizeof(GiLight) == 64, "GI emitter ABI");
 _Static_assert(sizeof(GiCell) == 144, "GI cell ABI");
 _Static_assert(sizeof(GiParams) == 80, "GI parameter ABI");
@@ -190,6 +204,8 @@ enum { GI_TIME_TRACE, GI_TIME_DISTANT, GI_TIME_FILTER, GI_TIME_COMPOSE, GI_TIME_
 	GI_TIME_GLASS, GI_TIME_GLASS_BLEND, GI_TIME_REFRACT,
 	GI_TIME_TRANSLUCENT, // 11: the light volume of mcopt.shade.ptgi.test.translucents (mcgitranslucent.h)
 	GI_TIME_CACHE,       // 12: the light cache's resolve and feed (mcopt.shade.ptgi.test.lightCache, mcgicache.h)
+	GI_TIME_OTHER,       // 13: the resolve's encoders of no stage above: copies, clears, the glass bricks, the still-water columns
+	GI_TIME_GUIDES,      // 14: giPixelBegin's clear of the raster guides, before the world pass (outside the GI span)
 	GI_TIME_STAGES };
 // REFLECT: the traced water mirror and the rough metals; SHAFTS: the light shafts' march; GLASS and GLASS_BLEND: the traced
 // glass mirror and its blend into clear glass; REFRACT: the refracted view through water (test switches).
@@ -198,6 +214,11 @@ enum { GI_TIMING_TOTAL, GI_TIMING_TRACE, GI_TIMING_DISTANT, GI_TIMING_DENOISE, G
 	GI_TIMING_BUILDS, GI_TIMING_JOBS, GI_TIMING_REFLECT, GI_TIMING_SHAFTS, GI_TIMING_GLASS, GI_TIMING_GLASS_BLEND, GI_TIMING_REFRACT,
 	GI_TIMING_TRANSLUCENT, // 13: GI_TIME_TRANSLUCENT
 	GI_TIMING_CACHE,       // 14: GI_TIME_CACHE
+	GI_TIMING_OTHER,       // 15: GI_TIME_OTHER
+	GI_TIMING_GUIDES,      // 16: GI_TIME_GUIDES (not in TOTAL: it runs before the world pass)
+	GI_TIMING_WAIT,        // 17: time in the span before the trace's first encoder that no stamped GI encoder covers
+	GI_TIMING_GAPS,        // 18: the same from the trace's start to the span's end
+	GI_TIMING_OVERLAP,     // 19: the stages' sum less the time covered by their union (stages that ran at once)
 	GI_TIMING_VALUES };
 extern int mc_gi_timing_on;
 void mc_gi_timing_enable(int on);
@@ -210,3 +231,15 @@ void mc_gi_time_job(id<MTLCommandBuffer> job);
 MTLComputePassDescriptor *mc_gi_time_compute(id<MTLCommandBuffer> cb, int stage, MTLDispatchType type);
 MTLAccelerationStructurePassDescriptor *mc_gi_time_structure(id<MTLCommandBuffer> cb, int stage);
 void mc_gi_time_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, int stage);
+MTLBlitPassDescriptor *mc_gi_time_blit(id<MTLCommandBuffer> cb, int stage);
+// giPixelBegin: the frame's stamps start with the guide clear (mc_gi_time_begin then continues the same slot).
+void mc_gi_time_open(id<MTLDevice> device, Enc *enc);
+// An encoder of GI_TIME_OTHER, stamped while timing (the same encoder otherwise).
+static inline id<MTLBlitCommandEncoder> giOtherBlit(id<MTLCommandBuffer> cb) {
+	MTLBlitPassDescriptor *d = mc_gi_timing_on ? mc_gi_time_blit(cb, GI_TIME_OTHER) : nil;
+	return d ? [cb blitCommandEncoderWithDescriptor:d] : [cb blitCommandEncoder];
+}
+static inline id<MTLComputeCommandEncoder> giOtherCompute(id<MTLCommandBuffer> cb) {
+	MTLComputePassDescriptor *d = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_OTHER, MTLDispatchTypeSerial) : nil;
+	return d ? [cb computeCommandEncoderWithDescriptor:d] : [cb computeCommandEncoder];
+}

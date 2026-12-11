@@ -64,6 +64,68 @@ A 20-GPU-core M4 Pro rendered a torch-lit bookshelf at 3456 × 2168 on its 120 H
 
 One-third resolution with Metal compute is a practical starting point on that M4 Pro. The GI-off trials were close to the 120 FPS cap and varied between runs. A longer paired route is needed to estimate small overheads or predict sustained performance. The standalone client also accepted K during play, selected MetalFX automatically on that system and stayed on raster lighting when the master shader switch was disabled with GI still requested.
 
+### Where trace time goes on Apple GPUs
+
+Measured 11 December 2026 on a 20-GPU-core M4 Pro, macOS 27.2, Xcode 27.2, with the replay tool (`tools/shade/gipixelcheck`, `replay ... shadertime` and `asbuild`) on two real captures at an 864 × 542 trace grid: a lamp-lit night interior and a daylit outdoor village street. Trace times are medians of three interleaved A/B runs in one process; other GPU work was running during some interior runs, so the outdoor numbers are the clean ones.
+
+| | Night interior | Outdoor street |
+| --- | ---: | ---: |
+| Section instances | 36 | 167 |
+| Opaque / cut-out triangles | 144,298 / 4,920 | 576,668 / 13,242 |
+| Section structures (compacted) | 16.5 MB (7.9 MB) | 59.2 MB (28.1 MB) |
+| Instance structure | 8 KB | 35 KB |
+| Trace stage | 10.0 ms | 13.1 ms |
+| Traversal share (every ray query run twice) | about 40% | 37 to 40% |
+| Greedy merge of unit cube faces, triangles left (by shape / by material) | 63k / 74k (2.0 to 2.3× fewer) | 137k / 167k (3.4 to 4.2× fewer) |
+
+Sensitivity, trace time of the variant over the base (outdoor clean; interior within noise of these):
+
+| Variant (replay only, `GI_TEST_STRUCTURES`) | Triangles | Bytes | Trace | Traversal share |
+| --- | ---: | ---: | ---: | ---: |
+| Base | 1× | 1× | 1 | 37 to 40% |
+| Each cube face again as 2 × 2 cuts, set 0.002 inside its block (`GI_INSET=2`) | 4.4× | 4.2× | +1.0% | 40% |
+| Same as 4 × 4 cuts (`GI_INSET=4`) | 14.6× | 14× | +1.1% | 40% |
+| Compacted section structures (`GI_COMPACT=1`) | 1× | 0.48× | 0.0% (±0.3%) | 40% |
+| `PreferFastIntersection` on static sections | 1× | 1× | 0.0% | |
+
+`PreferFastIntersection` gives the default structure here: the same size and build time (about 1.5 ms of GPU time for one large section rebuilt), so this driver already builds for intersection; `PreferFastBuild` builds a section in about 1.1 ms. Instance-count variants were not built: the shaders index per-instance tables by `instance_id`, so splitting or merging sections is not a replay-only change. The added cuts lie behind the visible faces, so they measure tree depth and memory footprint, not neighbouring coplanar triangles (inference: a ray's box tests prune them once the face is hit). The images agree with the base within run-to-run noise (8-bit frame after 48 frames: mean difference under 0.001 levels, largest 8 levels filtered against 3 between two base runs).
+
+GPU counters (Instruments, counter set "Performance Limiters"; mean over samples with compute work, p90 in brackets; counters are device-wide and other GPU work was present in most recordings): Last Level Cache Limiter 70% (100), MMU Limiter 36% (99), RT Unit Active 78% (100), Kernel Occupancy 25% (37), Instruction Throughput Limiter 22%, Integer and Conditional Limiter 18%, F32 Limiter 6%, L1 Cache Limiter 6%, Buffer L1 Miss Rate 33%, Texture Read Limiter 1%. The same in both scenes; the triangle and compaction variants moved them only as much as the other GPU work did.
+
+Conclusion. The trace is bound by memory latency through the last level cache and address translation, with low occupancy, not by arithmetic or bandwidth (inference from the limiters). The size of the ray structures barely matters: 4 to 15 times the triangles and bytes cost about 1% of trace time, and halving the bytes gained nothing, so greedy merging of faces (2 to 4 times fewer triangles) is expected to gain under 1% (inference: about 0.3% of trace per doubling of triangles). Not worth trying: merging, compaction for speed, `PreferFastIntersection`. Worth trying (inference): more threads in flight (fewer registers in the trace kernel), more coherent rays, fewer rays per texel.
+
+Recording the counters. `xcrun xctrace record --template 'Metal System Trace'` from the shell records one GPU counter only ("RT Unit Active"); the counter set cannot be chosen on the command line. Once, in the Instruments window: the Metal System Trace template, Counter Set "Performance Limiters" under Recording Options > Metal Application, saved as a template (File > Save as Template); then `xcrun xctrace record --no-prompt --template <saved file> --time-limit 10s --output <dir>/r.trace --launch -- <replay> <shaders> <capture> stages`. Read the counter names with `xcrun xctrace export --input r.trace --toc` and the `gpu-counter-info` table, and the values from the `gpu-counter-value` table (`--xpath '/trace-toc/run[@number="1"]/data/table[@schema="gpu-counter-value"]'`; about 3 GB of XML for 10 seconds; rows join by sample and ring-buffer index). Delete each trace and export after reading it; Instruments also leaves `instruments*.ktrace` files of up to 2.5 GB in `$TMPDIR`, held open by its service until it exits.
+
+### The part of the frame the grid does not shrink
+
+In the game (11 December 2026, M4 Pro, macOS 27.2, Quality level, a village at night, 3456 × 2168 shown from a 1728 × 1084 render) the diag line's "GI GPU" fell from 23.7 ms at a 50% trace grid to 12.1 ms at 25%, while the trace fell from 14.6 to 4.6 ms: at 25% about 7.5 ms of "GI GPU" was not the trace. "GI GPU" is not a sum: it is the span from the start of the first stamped GI encoder of a frame to the end of the last (`mcgitiming.h`), and Apple GPUs start an encoder as soon as nothing it reads is still being written. An encoder that needs nothing from the world pass (the entity and plant refits, a buffer clear) starts while the author's opaque pass is still drawing, and the trace, which reads the world pass's guides, waits for it; the span then holds part of the author's frame. The game's figures agree with this: the whole frame's GPU time less the named stages is 6.0, 6.2, 6.4, 6.7 and 6.8 ms at the 50, 42, 37.5, 33 and 25% grids, about constant, which is the author's own frame plus the GI passes outside the span; "untimed" (2.3 to 4.2 ms, not following the grid) is the part of that inside the span.
+
+Every GI pass of a frame, the size it runs at, and its time (game: the diag line at 50 / 33 / 25%; replay: `replay ... shadertime` on the lamp-lit night interior capture, 1728 × 1084 render, Quality's switches `GI_REFLECTIONS=1 GI_GLASS=1 GI_ROUGH=1 GI_MATERIALS=1 GI_HIGHLIGHTS=1`, medians of 64 frames, one run each, no other GPU work at start):
+
+| Pass (diag field) | Runs at | Game 50 / 33 / 25% | Replay 50 / 33 / 25% | Shrinks with the grid |
+| --- | --- | ---: | ---: | --- |
+| Guide clear, three render-size targets (`guide clear`; before the world pass, outside "GI GPU") | render size | not timed before this change | 0.52 / 0.51 / 0.51 | no |
+| World pass writing the three guides (the author's pass; inside his time) | render size | game only, not separable | none (the replay uploads them) | no |
+| Refits: entity structures, posed plants (`refits`) | scene | 1.13 / 0.75 / 0.99 | 0 (the captures hold none) | no |
+| Trace with its reuse passes (`trace`) | trace grid | 14.58 / 7.23 / 4.55 | 10.27 / 4.96 / 3.52 | yes |
+| Distant terrain (`distant`) | trace grid | 0 | 0 | yes |
+| Light for translucent surfaces (`translucent light`) | 3D volume | 0.36 / 0.32 / 0.30 | 0 (off in the capture) | no |
+| Compute filter (`denoise`) | trace grid | 1.75 / 0.89 / 0.53 | 1.05 / 0.48 / 0.34 | yes |
+| Composition: packing at the trace grid, the full-screen pass (`compose`) | render size | 1.10 / 1.11 / 1.10 | 1.18 / 1.15 / 1.26 | no |
+| Rough metals' trace and filter, their full-screen composite, the water mirror (`traced reflections`) | trace grid, composite at render size | 1.41 / 0.97 / 0.76 | 1.05 / 0.88 / 1.08 | partly |
+| Glass mirror and its full-screen blend (`traced glass mirror ... and blend`) | trace grid, blend at render size | 0.35 / 0.25 / 0.21 | 0.43 / 0.40 / 0.43 | partly |
+| Copies, buffer clears, glass bricks, still-water columns (`other passes`) | small | not timed before this change | 0.01 to 0.02 | no |
+| Time in the span when no GI encoder ran, before the trace (`waiting before the trace`) and after (`gaps`); stages at once (`overlap`) | | inside "untimed" 3.04 / 2.33 / 3.66 | wait 0.36 to 0.63 (the replay's own guide upload), gaps 0.00, overlap 0.6 to 0.9 | |
+
+At 25% the named GI stages add up to 8.4 ms, of which 3.9 ms (composition 1.1, refits 1.0, reflections 0.8, translucent light 0.3, glass 0.2, and the guide clear's 0.5 outside the span) do not shrink with the grid; "untimed" is not GI work. In the replay the stages overlap (the rough metals' trace runs beside the composition), so each stage's own figure there is an upper bound and the span is the measure of the whole. Only the game can time the refits (entities and plants move only there), the translucent light volume (its switch and panes nearby), the world pass's guide writes, and how much of the author's frame a span holds: the new `waiting before the trace` field shows that.
+
+Since this change the diag line also gives `other passes` (the encoders that had no stage, now stamped as `GI_TIME_OTHER`), `waiting before the trace`, `gaps` and `overlap` (from the union of the stamped encoders: GI GPU = the stages' sum - overlap + waiting + gaps), and `guide clear` (`GI_TIME_GUIDES`, stamped at `giPixelBegin` into the same frame's slot and kept out of the span). Off (`showTimings` and F3 closed, no diag window) every encoder is made as before. Rerun: `replay <shaders> <capture> shadertime` with `GI_GRID=1/2`, `1/3`, `1/4` and the switches above prints the same columns (`other`, `wait`, `gaps`, `overlap`, `guides`).
+
+Trials on that part, each behind its own switch `mcopt.shade.ptgi.test.fixed.<name>` (off by default, read live; replay `GI_FIXED=<bits>`):
+
+- `fixed.guideWrite` (bit 1): the render-size `material` and `replaced` guides are made without shader write while the polished mirrors, the one kernel that writes them, are off; Metal may then keep them losslessly compressed. Frames are the same bit for bit, off and on (raw, filtered and composed hashes of 48 frames of the interior capture at 25% equal the base build's). Replay, three runs per grid, other GPU work present at times: the guide clear 0.50 to 0.001 ms on the interior (1728 × 1084) and 0.19 to 0.001 ms on the village capture (960 × 600) at every grid; the replay's upload of the guides, its stand-in for the world pass's writes, 0.1 to 0.2 ms quicker; the trace's and composition's reads unchanged within noise. Verdict: take it, once the game confirms. Only the game shows what it saves in the author's world pass, which writes the guides. Turning the mirrors on makes the guides again with write (that frame draws without them, and the lighting history restarts once).
+- Not built, from the accounting: the rough metals' trace and filter run every frame while built-in materials or rough reflections are on, whether or not a metal or polished surface is in view (about 0.5 to 0.9 ms at 25% in the replay, overlapped); skipping them needs a count of such texels from the frame before, one frame late when one comes into view. The rough metals' composite and the glass blend are full-screen passes at the render size that each load and store the frame again after the composition (0.1 to 0.2 ms each); folding them into the composition would need the rough trace to run before it. The guide clear could go entirely if the world pass's first render pass cleared the three guide attachments instead of loading them (`ShadePost`'s redirect passes no clear for them); that is the author's pass and is left alone. The refits already rebuild only moving plants' sections and the frame's entities, and scene publications cost nothing per frame in the logs; the translucent light volume (0.3 ms, every frame while panes are near) could run every other frame at the cost of a frame's lag.
+
 ### Earlier low-light stability survey
 
 The following image-quality measurements come from the earlier `.10` preview. They have a different purpose and configuration from the standalone timing above. A fixed bookshelf scene at 1920 × 1200 used a 59% world raster, Metal compute, one path and two bounces. Each tier settled for 320 frames and was recorded for 92 frames, covering four complete 23-phase jitter cycles. The analysis sampled one display texel per 2 × 2 area. It selected 256,319 dark sites that varied by less than one 8-bit luminance code in GI-off imagery and two independently seeded 512-path full-grid references.

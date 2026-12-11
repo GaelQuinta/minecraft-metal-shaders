@@ -368,22 +368,19 @@ static float giYoungAge(uint2 xy, uint2 size, constant GiPixelParams &p, uint re
 }
 // The part of each fresh sample over its bound that it gives up (its excess times its youth), and one over the number of
 // texels it is shared among.
-kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant float &strength [[buffer(1)]], constant uint &separateHand [[buffer(2)]],
-                            constant uint &reset [[buffer(3)]], constant float2 &jitterMotion [[buffer(4)]],
-                            texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
-                            texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
-                            texture2d<half, access::read> handDirect [[texture(4)]], texture2d<half, access::write> excess [[texture(5)]],
-                            texture2d<half, access::read> motion [[texture(6)]], texture2d<half, access::read> reactive [[texture(7)]],
-                            texture2d<half, access::read> oldColor [[texture(8)]], texture2d<uint, access::read> oldSurface [[texture(9)]],
-                            uint2 xy [[thread_position_in_grid]]) {
-	uint2 size = uint2(p.screen.zw);
-	if (any(xy >= size)) return;
-	if (raw.read(xy).a < GI_SAMPLE_FLOOR) {
-		excess.write(half4(0), xy);
-		return;
-	}
+static half4 giYoungExcessAt(uint2 xy, uint2 size, constant GiPixelParams &p, float strength, uint separateHand, uint reset, float2 jitterMotion,
+                             texture2d<half, access::read> raw, texture2d<half, access::read> albedo,
+                             texture2d<half, access::read> normals, texture2d<float, access::read> depths,
+                             texture2d<half, access::read> handDirect, texture2d<half, access::read> motion, texture2d<half, access::read> reactive,
+                             texture2d<half, access::read> oldColor, texture2d<uint, access::read> oldSurface, bool fast) {
+	if (raw.read(xy).a < GI_SAMPLE_FLOOR) return half4(0);
 	const float3 luma = float3(.2126, .7152, .0722);
 	GiYoungTexel self = giYoungTexel(xy, p, normals, depths);
+	// fast (mcopt.shade.ptgi.test.youngTiles): the youth first (a few reads): a settled history gives nothing up whatever
+	// its neighbours hold, so most texels of a held view skip the bound's 3x3 taps below. The same value as testing the
+	// bound first, as without it: either test alone gives 0.
+	float young = fast ? giYoungAge(xy, size, p, reset, jitterMotion, self, motion, reactive, oldColor, oldSurface) : 1.;
+	if (young <= 0) return half4(0);
 	float3 own = giYoungLight(xy, separateHand, raw, albedo, handDirect);
 	float level = dot(own, luma), brightest = level, next = 0;
 	// The bound needs only a fair neighbourhood: the class and normal decide it, without the plane test or the held light.
@@ -398,11 +395,9 @@ kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant fl
 		brightest = max(brightest, l);
 	}
 	float bound = GI_YOUNG_SPREAD / max(strength, 1e-3) * next;
-	float young = level <= bound ? 0. : giYoungAge(xy, size, p, reset, jitterMotion, self, motion, reactive, oldColor, oldSurface);
-	if (young <= 0) {
-		excess.write(half4(0), xy);
-		return;
-	}
+	if (level <= bound) return half4(0);
+	if (!fast) young = giYoungAge(xy, size, p, reset, jitterMotion, self, motion, reactive, oldColor, oldSurface);
+	if (young <= 0) return half4(0);
 	// Only a texel with an excess counts those it shares it among (a texel without one is read by no one).
 	float sharers = 1;
 	for (int y = -GI_YOUNG_REACH; y <= GI_YOUNG_REACH; y++) for (int x = -GI_YOUNG_REACH; x <= GI_YOUNG_REACH; x++) {
@@ -410,7 +405,37 @@ kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant fl
 		if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;
 		sharers += float(giYoungSame(self, uint2(tap), p, raw, normals, depths));
 	}
-	excess.write(half4(half3(min(own * (1 - bound / level) * young, 60000.)), half(1 / sharers)), xy);
+	return half4(half3(min(own * (1 - bound / level) * young, 60000.)), half(1 / sharers));
+}
+// GI_YOUNG_TILE texels square: one flag per tile of the excess image, set where any texel of the tile gives up light, so
+// the temporal pass skips its gather where no tile under its window has a giver (the same sum: every share it would skip
+// is zero). The kernel is dispatched in GI_YOUNG_TILE x GI_YOUNG_TILE threadgroups, one per tile.
+constant uint GI_YOUNG_TILE = 8;
+kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant float &strength [[buffer(1)]], constant uint &separateHand [[buffer(2)]],
+                            constant uint &reset [[buffer(3)]], constant float2 &jitterMotion [[buffer(4)]],
+                            texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
+                            texture2d<half, access::read> normals [[texture(2)]], texture2d<float, access::read> depths [[texture(3)]],
+                            texture2d<half, access::read> handDirect [[texture(4)]], texture2d<half, access::write> excess [[texture(5)]],
+                            texture2d<half, access::read> motion [[texture(6)]], texture2d<half, access::read> reactive [[texture(7)]],
+                            texture2d<half, access::read> oldColor [[texture(8)]], texture2d<uint, access::read> oldSurface [[texture(9)]],
+                            texture2d<uint, access::write> tiles [[texture(10)]], constant uint &fast [[buffer(5)]],
+                            uint2 xy [[thread_position_in_grid]], uint2 group [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+	uint2 size = uint2(p.screen.zw);
+	bool inside = all(xy < size), gives = false;
+	if (inside) {
+		half4 value = giYoungExcessAt(xy, size, p, strength, separateHand, reset, jitterMotion, raw, albedo, normals, depths, handDirect,
+		                              motion, reactive, oldColor, oldSurface, fast != 0);
+		excess.write(value, xy);
+		gives = any(value.rgb != 0);
+	}
+	threadgroup atomic_uint tileGives;
+	if (lane == 0) atomic_store_explicit(&tileGives, 0u, memory_order_relaxed);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (gives) atomic_store_explicit(&tileGives, 1u, memory_order_relaxed);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	if (lane == 0 && all(group < uint2(tiles.get_width(), tiles.get_height())))
+		tiles.write(uint4(atomic_load_explicit(&tileGives, memory_order_relaxed)), group);
 }
 kernel void gi_filter_temporal(
     constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]], constant uint &alternateMode [[buffer(7)]],
@@ -427,7 +452,9 @@ kernel void gi_filter_temporal(
     texture3d<half> priorVolume [[texture(15), function_constant(giYoungPriorVolume)]],
     texture2d<half, access::read> priorImage [[texture(17), function_constant(giYoungPriorImage)]],
     texture2d<half, access::write> priorShown [[texture(16), function_constant(giYoungPrior)]],
-    constant float &priorFrames [[buffer(9), function_constant(giYoungPrior)]], uint2 xy [[thread_position_in_grid]]) {
+    constant float &priorFrames [[buffer(9), function_constant(giYoungPrior)]],
+    texture2d<uint, access::read> youngTiles [[texture(18), function_constant(giYoung)]],
+    constant uint &youngTilesOn [[buffer(10), function_constant(giYoung)]], uint2 xy [[thread_position_in_grid]]) {
 	uint2 size = uint2(p.screen.zw);
 	if (any(xy >= size)) return;
 	float4 sample = float4(raw.read(xy));
@@ -622,6 +649,14 @@ kernel void gi_filter_temporal(
 		GiYoungTexel self = {float4(n.xyz, n.w), position};
 		float4 mine = float4(youngExcess.read(xy));
 		youngShares = mine.rgb * mine.a;
+		// (mcopt.shade.ptgi.test.youngTiles: no tile under the window has a giver, so every share below would be zero)
+		bool givers = true;
+		if (youngTilesOn) {
+			uint2 low = uint2(max(int2(xy) - GI_YOUNG_REACH, 0)) / GI_YOUNG_TILE, high = min(xy + uint(GI_YOUNG_REACH), size - 1) / GI_YOUNG_TILE;
+			givers = youngTiles.read(low).x || youngTiles.read(uint2(high.x, low.y)).x || youngTiles.read(uint2(low.x, high.y)).x ||
+			         youngTiles.read(high).x;
+		}
+		if (givers)
 		for (int y = -GI_YOUNG_REACH; y <= GI_YOUNG_REACH; y++) for (int x = -GI_YOUNG_REACH; x <= GI_YOUNG_REACH; x++) {
 			int2 tap = int2(xy) + int2(x, y);
 			if (!(x || y) || any(tap < 0) || any(tap >= int2(size))) continue;

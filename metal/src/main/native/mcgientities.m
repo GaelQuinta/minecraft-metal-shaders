@@ -326,7 +326,7 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 		GiActorDraw *args = (GiActorDraw *)(grid + 1);
 		NSMutableArray *geometry = [NSMutableArray arrayWithCapacity:a->count];
 		NSMutableOrderedSet *textures = [NSMutableOrderedSet orderedSetWithCapacity:a->count];
-		id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+		id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 		copy.label = @"GI snapshot of posed entity quads";
 		for (uint32_t i = 0; i < a->count; i++) {
 			GiActorInput *d = &a->input[i];

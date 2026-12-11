@@ -21,7 +21,7 @@ public final class ShadeGiTimings {
 	static final String HUD = "mcopt.shade.ptgi.showTimings";
 	// GI_TIMING_* in mcgi.h
 	static final int TOTAL = 0, TRACE = 1, DISTANT = 2, DENOISE = 3, COMPOSE = 4, REFIT = 5, BUILDS = 6, JOBS = 7, REFLECT = 8, SHAFTS = 9, GLASS = 10,
-		GLASS_BLEND = 11, REFRACT = 12, TRANSLUCENT = 13, CACHE = 14, VALUES = 15;
+		GLASS_BLEND = 11, REFRACT = 12, TRANSLUCENT = 13, CACHE = 14, OTHER = 15, GUIDES = 16, WAIT = 17, GAPS = 18, OVERLAP = 19, VALUES = 20;
 	private static final boolean DIAG = !"false".equals(System.getProperty("mcopt.shade.diag"));
 	private static final long SECOND = 1_000_000_000L, DIAG_PERIOD = 30 * SECOND, DIAG_WINDOW = 3 * SECOND;
 	private static final float[] values = new float[VALUES];
@@ -253,10 +253,13 @@ public final class ShadeGiTimings {
 		return values.clone();
 	}
 
-	/** The GI stages' GPU time not in any stage: the span from the first to the last GI encoder minus the stages' sum. */
+	/**
+	 * The GI stages' GPU time not in any stage: the span from the first to the last GI encoder minus the stages' sum, that is the
+	 * span's time no GI encoder ran (WAIT before the trace, GAPS after its start) less the stages' time that ran at once (OVERLAP).
+	 */
 	private static float untimed() {
 		float sum = values[TRACE] + values[DISTANT] + values[DENOISE] + values[COMPOSE] + values[REFIT] + values[REFLECT] + values[SHAFTS]
-			+ values[GLASS] + values[GLASS_BLEND] + values[REFRACT] + values[TRANSLUCENT] + values[CACHE];
+			+ values[GLASS] + values[GLASS_BLEND] + values[REFRACT] + values[TRANSLUCENT] + values[CACHE] + values[OTHER];
 		return Math.max(0, values[TOTAL] - sum);
 	}
 
@@ -358,7 +361,7 @@ public final class ShadeGiTimings {
 	static String diagPart() {
 		if (!everEnabled || measured == 0 || System.nanoTime() - measured > 2 * DIAG_PERIOD) return "";
 		double gpu = mcopt.metal.shade.taa.ShadeTaa.ON ? mcopt.metal.shade.taa.ShadeTaa.gpuFrameMs() : 0;
-		return String.format(Locale.ROOT, ", GI GPU %.2f ms (trace %.2f, distant %.2f, denoise %.2f, compose %.2f, refits %.2f, scene builds %.2f per frame, %d builds so far%s%s%s%s%s%s; untimed %.2f), frame %.2f ms, frame GPU %.2f ms, GI CPU %.2f ms",
+		return String.format(Locale.ROOT, ", GI GPU %.2f ms (trace %.2f, distant %.2f, denoise %.2f, compose %.2f, refits %.2f, scene builds %.2f per frame, %d builds so far%s%s%s%s%s%s, other passes %.2f; waiting before the trace %.2f, gaps %.2f, overlap %.2f; untimed %.2f; guide clear %.2f), frame %.2f ms, frame GPU %.2f ms, GI CPU %.2f ms",
 			values[TOTAL], values[TRACE], values[DISTANT], values[DENOISE], values[COMPOSE], values[REFIT], values[BUILDS], (long) values[JOBS],
 			values[REFLECT] > 0 ? String.format(Locale.ROOT, ", traced reflections %.2f", values[REFLECT]) : "",
 			values[SHAFTS] > 0 ? String.format(Locale.ROOT, ", light shafts %.2f", values[SHAFTS]) : "",
@@ -366,7 +369,7 @@ public final class ShadeGiTimings {
 			values[REFRACT] > 0 ? String.format(Locale.ROOT, ", refracted view %.2f", values[REFRACT]) : "",
 			values[TRANSLUCENT] > 0 ? String.format(Locale.ROOT, ", translucent light %.2f", values[TRANSLUCENT]) : "",
 			values[CACHE] > 0 ? String.format(Locale.ROOT, ", light cache %.2f", values[CACHE]) : "",
-			untimed(), wallMs, gpu, cpuMs) + (hitchText(true).isEmpty() ? ", no GI hitches" : ", " + hitchText(true));
+			values[OTHER], values[WAIT], values[GAPS], values[OVERLAP], untimed(), values[GUIDES], wallMs, gpu, cpuMs) + (hitchText(true).isEmpty() ? ", no GI hitches" : ", " + hitchText(true));
 	}
 
 	/**
