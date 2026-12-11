@@ -26,6 +26,7 @@ public final class ShadePixelGi {
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static long frameTraceSize, lastTraceSize;
 	private static double prevX, prevY, prevZ;
+	private static int previousOriginX, previousOriginY, previousOriginZ;
 	private static String status = "preparing";
 
 	private ShadePixelGi() {}
@@ -337,6 +338,10 @@ public final class ShadePixelGi {
 	// More paths where the history is young: true for both parts, or 1 (more paths on young texels), 2 (settled texels skip
 	// every other frame in a held view), 3 (both).
 	static final String YOUNG_PATHS = "mcopt.shade.ptgi.test.youngPaths";
+	// A published scene that grows around the one before it (the whole scene after the centre that a jump, a respawn or
+	// entering a world publishes first, a larger range) keeps the lighting history instead of restarting it: on by default,
+	// read live; false restarts it as before (PTGI_ISOLATION.md, test switches). Any other change of the scene's size restarts it.
+	static final String KEEP_ON_GROWTH = "mcopt.shade.ptgi.test.keepOnGrowth";
 	static float youngPrior() {
 		return Live.b(YOUNG_PRIOR, false) ? 4f : Live.f(YOUNG_PRIOR, 0f, 0f, 16f);
 	}
@@ -523,9 +528,12 @@ public final class ShadePixelGi {
 				| (sharedSun ? 1 << 30 : 0) | (windowSun ? 1 << 29 : 0) | (portals ? 1 << 23 : 0) | (movingReset ? 1 << 19 : 0)
 				| (frame.fogType == ShadeFrame.FOG_WATER ? 1 << 22 : 0) | (directionalSky ? 1 << 24 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) ? 1 << 28 : 0) | (Live.b(ShadePlayerGeometry.IN_LIGHT, false) ? 1 << 31 : 0);
 			double dx = frame.cameraX - prevX, dy = frame.cameraY - prevY, dz = frame.cameraZ - prevZ;
-			int side = ShadeChunkGi.size();
+			int side = ShadeChunkGi.size(), originX = ShadeChunkGi.originX(), originY = ShadeChunkGi.originY(), originZ = ShadeChunkGi.originZ();
+			boolean grew = side > previousSide && previousSide > 0 && originX <= previousOriginX && originY <= previousOriginY && originZ <= previousOriginZ
+				&& originX + side >= previousOriginX + previousSide && originY + side >= previousOriginY + previousSide
+				&& originZ + side >= previousOriginZ + previousSide && Live.b(KEEP_ON_GROWTH, true);
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
-				|| side != previousSide || conductor != previousConductor || mirrorPoints != previousMirrorPoints || emitterPaths != previousEmitterPaths
+				|| (side != previousSide && !grew) || conductor != previousConductor || mirrorPoints != previousMirrorPoints || emitterPaths != previousEmitterPaths
 				|| secondaryEmitters != previousSecondaryEmitters || reuse != previousDiffuseReuse;
 			if (reset) reprojection.set(frame.viewProj);
 			else previous.translate((float) dx, (float) dy, (float) dz, reprojection);
@@ -770,6 +778,7 @@ public final class ShadePixelGi {
 			previous.set(frame.viewProj);
 			prevX = frame.cameraX; prevY = frame.cameraY; prevZ = frame.cameraZ;
 			previousSide = side;
+			previousOriginX = originX; previousOriginY = originY; previousOriginZ = originZ;
 			previousConductor = conductor;
 			previousMirrorPoints=mirrorPoints;
 			previousDiffuseReuse = reuse;

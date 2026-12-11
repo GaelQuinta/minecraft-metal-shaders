@@ -3,7 +3,7 @@
 // the young clamp (mcopt.shade.ptgi.test.youngClamp), the world-space prior (youngPrior, "A"), the path budget by history
 // length (youngPaths, "B"), their combinations, and a uniform 1.25 paths a texel as the equal-cost control. Run at
 // `check <shaders> 640 compute 2` with GI_HEIGHT=400, as GI_YOUNG_ONLY. Uses detail.h's scenes, guides and reference and
-// young.h's window scene.
+// young.h's window and glow scenes (the glow room has no stale case).
 //
 // Each run holds the view for YC_WARM frames (the history settled, the prior's light volume warm, B's skip in play), then:
 //   restart  a full history restart (a hitch, a change of options), the light volume kept; then frames 1..32 measured and
@@ -23,7 +23,7 @@
 // on by more than 2e-4 (the rounding of its own kernel build), if A,
 // B or A+B moves the settled mean (frames 193..256) more than 1% from nothing, or if the stale light the prior shows
 // is not gone (within 1% of nothing) by frame 16.
-//   GI_YOUNG_SCENES=room,porch,window   GI_YC_CASES=restart,cold,band,stale   GI_YOUNG_RUNS=4
+//   GI_YOUNG_SCENES=room,porch,window,glow   GI_YC_CASES=restart,cold,band,stale   GI_YOUNG_RUNS=4
 //   GI_YC_CONFIGS=none,filter,A,B,A+B,A+B+filter,u125 (also B1: young paths without the skip, filter+A, filter+B)
 //   GI_YC_PRIOR=4 (the prior's weight in frames)   GI_YC_WARM=7 (the volume's warm-up frames)   GI_YOUNG_REFERENCE=128
 //   GI_YC_PNG=<dir>   the first run's frames 1, 4 and 16 and the reference as pictures
@@ -51,6 +51,9 @@ typedef struct {
 	double specks[YC_FRAMES], rms[YC_FRAMES], sum[YC_FRAMES], seen[YC_FRAMES], flicker[YC_FRAMES];
 	double paths[YC_HELD], valid[YC_HELD];
 	double heldSum, heldSeen; // frames 193..256 (restart)
+	double settledDev[YC_FRAMES], settledFloor; // (restart) mean |frame - the run's own settled image (the mean of frames 193
+	                              // to 256)| over its mean, as the game's shots measure a restart against settled shots of the
+	                              // same view; the floor: the same for the frames 193 to 256 themselves
 	float times[4][YC_FRAMES][YC_MAX_RUNS]; // trace, filter, light volume, all
 	int runs;
 } YcFigures;
@@ -243,6 +246,11 @@ static void ycPrint(const char *scene, const char *event, const YoungConfig *c, 
 	printf(" | all ms");
 	for (int k = 0; k < 10; k++) printf(" %.2f", ycMedian(t->times[3][shown[k] - 1], n));
 	printf("\n");
+	if (held) {
+		printf("YC %-6s %-7s %-10s from settled:", scene, event, c->name);
+		for (int k = 0; k < 10; k++) printf(" %d:%.4f", shown[k], t->settledDev[shown[k] - 1] / n);
+		printf(" | settled frames %.4f\n", t->settledFloor / n);
+	}
 	fflush(stdout);
 }
 // The converged light a texel receives, per unit albedo (raw eight-path frames over the jitter, divided by the albedo the
@@ -356,9 +364,9 @@ static void youngCompare(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, i
 	       s->w, s->h, runs, priorFrames, 16, warmFrames, YC_TURN, referenceFrames, both);
 	// One timed frame starts the timing's clock calibration.
 	mc_gi_timing_enable(1);
-	const DetailScene *list[3] = {detailScenes + 0, detailScenes + 2, &youngWindow};
+	const DetailScene *list[4] = {detailScenes + 0, detailScenes + 2, &youngWindow, &youngGlow};
 	static const char *events[4] = {"restart", "cold", "band", "stale"};
-	for (int k = 0; k < 3; k++) {
+	for (int k = 0; k < 4; k++) {
 		const DetailScene *sc = list[k];
 		if (only && !strstr(only, sc->name)) continue;
 		youngPublish(g, cells, gp, sc);
@@ -411,7 +419,7 @@ static void youngCompare(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, i
 		for (int ev = 0; ev < 4; ev++) {
 			if (!strstr(cases, events[ev])) continue;
 			const bool stale = ev == 3, isBand = ev == 2, held = ev == 0;
-			if (stale && sc->kind == 2) continue; // (the porch has no stale case)
+			if (stale && (sc->kind == 2 || sc->kind == 4)) continue; // (the porch and the glow room have no stale case)
 			// The stale case: the new state's guides and reference.
 			DetailGuides gn = gd;
 			float *referenceNew = reference;
@@ -480,6 +488,7 @@ static void youngCompare(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, i
 					if (ev == 1) giTranslucentRelease(s);
 					float *previous = NULL;
 					const int frames = held ? YC_HELD : YC_FRAMES;
+					float *kept = held ? malloc((size_t)(YC_FRAMES + YC_HELD - 192) * texels * sizeof(float)) : NULL;
 					for (int m = 0; m < frames; m++, f++) @autoreleasepool {
 						q.control.z++;
 						ycHeld(s, e, scene, depth, &q, measured, m == 0 ? before : measured, f);
@@ -513,11 +522,33 @@ static void youngCompare(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, i
 								if (mask[i]) { t->heldSum += L[i]; t->heldSeen += reference[i]; }
 							free(L);
 						}
+						if (kept && frame && (m < YC_FRAMES || m >= 192)) {
+							float *L = detailLuma(frame, texels);
+							memcpy(kept + (size_t)(m < YC_FRAMES ? m : YC_FRAMES + m - 192) * texels, L, texels * sizeof(float));
+							free(L);
+						}
 						free(previous);
 						previous = m < YC_FRAMES - 1 ? frame : NULL;
 						if (!previous) free(frame);
 					}
 					free(previous);
+					if (kept) {
+						const int late = YC_HELD - 192;
+						double *settled = calloc(texels, sizeof(double)), level = 0;
+						for (int k = 0; k < late; k++)
+							for (size_t i = 0; i < texels; i++) settled[i] += kept[(size_t)(YC_FRAMES + k) * texels + i] / late;
+						for (size_t i = 0; i < texels; i++)
+							if (mask[i]) level += settled[i];
+						for (int k = 0; k < YC_FRAMES + late; k++) {
+							double off = 0;
+							for (size_t i = 0; i < texels; i++)
+								if (mask[i]) off += fabs(kept[(size_t)k * texels + i] - settled[i]);
+							if (k < YC_FRAMES) t->settledDev[k] += off / fmax(level, 1e-30);
+							else t->settledFloor += off / fmax(level, 1e-30) / late;
+						}
+						free(settled);
+						free(kept);
+					}
 				}
 				}
 			for (int ci = 0; ci < configs; ci++) ycPrint(sc->name, events[ev], ycConfigs + chosen[ci], fig + ci, held);
@@ -688,4 +719,150 @@ static void youngCompareCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scen
 	mc_gipixel_young_prior(s, 0, 0);
 	mc_gipixel_young_paths(s, 0);
 	giTrialsWithheld = 0;
+}
+// GI_YOUNG_COMPARE=1 GI_YC_GROW=1: a camera jump as the game answers it. The jump restarts the history on the scene's
+// 32-block centre (ShadeChunkGi publishes it first, then the whole scene); the 64-block scene around the same place
+// replaces it GI_YC_GROW_AT frames later (30, about a quarter of a second at the game's 118 frames a second), its outer
+// sections a copy of the centre's border. Today the larger scene restarts the history a second time (ShadePixelGi: a
+// change of the scene's size); kept, the history built on the centre goes on. Per run, the frames' mean |frame - the
+// run's own settled image (frames 193 to 256)| over its mean, at frames since the jump, and the settled image of both
+// against each other. Run at `check <shaders> 640 compute 2` with GI_HEIGHT=400, as GI_YOUNG_ONLY.
+//   GI_YOUNG_SCENES (room,porch,window,glow)   GI_YOUNG_RUNS=4   GI_YC_GROW_AT=30   GI_YOUNG_BOTH=<mask>
+//   GI_YC_GROW_ASSERT=1: fails unless keeping the history lowers the mean deviation over frames GROW_AT+1 to 120 by a
+//   quarter in every scene, moves the settled mean (frames 193 to 256) by under 0.5%, and if, kept, the frame after the
+//   growth moves the mean by 2% or more from the frame before it.
+static void ycGrowPublish(GiState *g, const GiCell *small, int n, const GiParams *gp, const DetailScene *sc) {
+	const int big = 2 * n, half = n / 2;
+	GiCell *cells = malloc((size_t)big * big * big * sizeof(GiCell));
+	check(cells != NULL, "grow scene allocation");
+	for (int z = 0; z < big; z++)
+		for (int y = 0; y < big; y++)
+			for (int x = 0; x < big; x++) {
+				const int sx = MIN(MAX(x - half, 0), n - 1), sy = MIN(MAX(y - half, 0), n - 1), sz = MIN(MAX(z - half, 0), n - 1);
+				cells[giIndex(x, y, z, big)] = small[giIndex(sx, sy, sz, n)];
+				if (x - half != sx || y - half != sy || z - half != sz) // (no copied emitters in the margin)
+					memset(cells[giIndex(x, y, z, big)].emission, 0, sizeof(cells->emission));
+			}
+	GiParams params = *gp;
+	params.info[0] = (uint32_t)big;
+	for (int k = 0; k < 3; k++) params.worldOrigin[k] = -half;
+	for (int k = 0; k < 4; k++) { params.dir[k] = sc->lightDir[k]; params.sun[k] = sc->sun[k]; params.sky[k] = sc->sky[k]; }
+	GiCell *section = malloc(4096 * sizeof(*section));
+	for (int z = 0; z < big; z += 16)
+		for (int y = 0; y < big; y += 16)
+			for (int x = 0; x < big; x += 16) {
+				for (int dz = 0; dz < 16; dz++)
+					for (int dy = 0; dy < 16; dy++)
+						memcpy(section + giIndex(0, dy, dz, 16), cells + giIndex(x, y + dy, z + dz, big), 16 * sizeof(*section));
+				check(mc_gi_chunk_put_models(g, (x - half) / 16, (y - half) / 16, (z - half) / 16, section, NULL, 0, NULL, 0) > 0, "grow chunk upload");
+			}
+	free(section);
+	free(cells);
+	check(mc_gi_chunks_submit(g, &params) == 1, "build the grown scene");
+	int status = 0;
+	for (int i = 0; i < 10000 && status == 0; i++) {
+		status = mc_gi_poll_publish(g, 1);
+		if (!status) usleep(1000);
+	}
+	check(status == 1, "grown scene publication");
+}
+static void youngGrow(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp) {
+	enum { GROW_FRAMES = 256, GROW_SHOWN = 16 };
+	static const int shown[GROW_SHOWN] = {1, 4, 12, 24, 30, 31, 32, 34, 38, 46, 60, 90, 120, 150, 180, 192};
+	const int w = (int)depth.width, h = (int)depth.height, n = (int)gp->info[0];
+	const size_t texels = (size_t)s->w * s->h;
+	const int runs = getenv("GI_YOUNG_RUNS") ? atoi(getenv("GI_YOUNG_RUNS")) : 4;
+	const int growAt = getenv("GI_YC_GROW_AT") ? atoi(getenv("GI_YC_GROW_AT")) : 30;
+	const uint32_t both = getenv("GI_YOUNG_BOTH") ? (uint32_t)strtoul(getenv("GI_YOUNG_BOTH"), NULL, 0) : 0;
+	const char *only = getenv("GI_YOUNG_SCENES");
+	check(runs >= 1 && runs <= YC_MAX_RUNS && w == 2 * s->w && h == 2 * s->h && n == 32 && growAt >= 1 && growAt < 120, "GI_YC_GROW sizes");
+	giTrialsWithheld = 255u << 24;
+	p.settings = (simd_float4){1, 1, 2, 3};
+	bool failed = false;
+	printf("YC_GROW grid=%dx%d runs=%d, the 64-block scene replaces the 32-block one at frame %d after the jump's restart, control |= 0x%x\n",
+	       s->w, s->h, runs, growAt, both);
+	const DetailScene *list[4] = {detailScenes + 0, detailScenes + 2, &youngWindow, &youngGlow};
+	for (int k = 0; k < 4; k++) {
+		const DetailScene *sc = list[k];
+		if (only && !strstr(only, sc->name)) continue;
+		double dev[2][GROW_FRAMES] = {{0}}, mean[2][GROW_FRAMES] = {{0}}, settled[2] = {0, 0}, late[2] = {0, 0};
+		youngPublish(g, cells, gp, sc);
+		DetailGuides gd = detailGuides(s, w, h, cells, n, sc);
+		GiCell *small = malloc((size_t)n * n * n * sizeof(GiCell));
+		memcpy(small, cells, (size_t)n * n * n * sizeof(GiCell));
+		float *settledImage[2] = {calloc(texels, sizeof(float)), calloc(texels, sizeof(float))};
+		for (int run = 0; run < runs; run++)
+			for (int keep = 0; keep < 2; keep++) {
+				youngPublish(g, cells, gp, sc);
+				GiPixelParams q = p;
+				q.grid.w = n;
+				q.control = (simd_uint4){1 | both, 2, 560000u + 1009u * (uint32_t)run + 131u * (uint32_t)k, 1};
+				float *kept = malloc((size_t)GROW_FRAMES * texels * sizeof(float));
+				int f = 0, side = n;
+				for (int warm = 0; warm < 64; warm++, f++) @autoreleasepool {
+					q.control.z++;
+					ycHeld(s, e, scene, depth, &q, &gd, &gd, f);
+					q.grid.w = side;
+					check(mc_gipixel_resolve(s, g, e, scene, depth, &q) == 3, "grow warm-up");
+					q.control.w = 0;
+					finish(e);
+				}
+				q.control.w = 1; // the jump
+				for (int m = 0; m < GROW_FRAMES; m++, f++) @autoreleasepool {
+					if (m == growAt) {
+						ycGrowPublish(g, small, n, gp, sc);
+						side = 2 * n;
+						if (!keep) q.control.w = 1; // the second restart the game makes today
+					}
+					q.control.z++;
+					ycHeld(s, e, scene, depth, &q, &gd, &gd, f);
+					if (side != n) q.grid = (simd_float4){q.grid.x - n / 2, q.grid.y - n / 2, q.grid.z - n / 2, (float)side};
+					else q.grid.w = side;
+					check(mc_gipixel_resolve(s, g, e, scene, depth, &q) == 3, "grow resolve");
+					q.control.w = 0;
+					float *frame = pixels(e, s->output), *L = detailLuma(frame, texels);
+					memcpy(kept + (size_t)m * texels, L, texels * sizeof(float));
+					free(L); free(frame);
+				}
+				double *image = calloc(texels, sizeof(double)), level = 0;
+				for (int m = 192; m < GROW_FRAMES; m++)
+					for (size_t i = 0; i < texels; i++) image[i] += kept[(size_t)m * texels + i] / (GROW_FRAMES - 192);
+				for (size_t i = 0; i < texels; i++)
+					if (gd.interior[i]) { level += image[i]; settledImage[keep][i] += (float)(image[i] / runs); }
+				for (int m = 0; m < GROW_FRAMES; m++) {
+					double off = 0, sum = 0;
+					for (size_t i = 0; i < texels; i++)
+						if (gd.interior[i]) { off += fabs(kept[(size_t)m * texels + i] - image[i]); sum += kept[(size_t)m * texels + i]; }
+					dev[keep][m] += off / fmax(level, 1e-30) / runs;
+					mean[keep][m] += sum / fmax(level, 1e-30) / runs;
+					if (m > growAt && m < 120) late[keep] += off / fmax(level, 1e-30) / runs / (119 - growAt);
+				}
+				settled[keep] += level / runs;
+				free(image); free(kept);
+				youngPublish(g, cells, gp, sc); // (back to the 32-block scene for the next run)
+			}
+		for (int keep = 0; keep < 2; keep++) {
+			printf("YC_GROW %-6s %-7s from settled:", sc->name, keep ? "kept" : "restart");
+			for (int j = 0; j < GROW_SHOWN; j++) printf(" %d:%.4f", shown[j], dev[keep][shown[j] - 1]);
+			printf(" | mean over settled at %d: %.4f, %d: %.4f | frames %d-120 %.4f\n", growAt, mean[keep][growAt - 1], growAt + 1, mean[keep][growAt],
+			       growAt + 1, late[keep]);
+		}
+		double diff = 0, sum = 0;
+		for (size_t i = 0; i < texels; i++)
+			if (gd.interior[i]) { diff += fabs(settledImage[1][i] - settledImage[0][i]); sum += settledImage[0][i]; }
+		const double settledShift = settled[1] / fmax(settled[0], 1e-30) - 1, step = mean[1][growAt] / fmax(mean[1][growAt - 1], 1e-30) - 1;
+		printf("YC_GROW %-6s kept over restart: deviation frames %d-120 %+.0f%%, settled mean %+.3f%% (images differ by %.4f of the mean), "
+		       "kept: frame %d's mean over frame %d's %+.2f%%\n", sc->name, growAt + 1, 100 * (late[1] / fmax(late[0], 1e-30) - 1), 100 * settledShift,
+		       diff / fmax(sum, 1e-30), growAt + 1, growAt, 100 * step);
+		if (getenv("GI_YC_GROW_ASSERT") && (late[1] > .75 * late[0] || fabs(settledShift) > .005 || fabs(step) > .02)) {
+			printf("FAIL keeping the history through the scene's growth in %s\n", sc->name);
+			failed = true;
+		}
+		fflush(stdout);
+		free(small); free(settledImage[0]); free(settledImage[1]);
+		detailGuidesFree(&gd);
+	}
+	giTrialsWithheld = 0;
+	printf("%s scene growth after a jump%s\n", failed ? "FAIL" : "PASS", getenv("GI_YC_GROW_ASSERT") ? "" : " (figures only: GI_YC_GROW_ASSERT=1 checks them)");
+	check(!failed, "keeping the history through the scene's growth lowers the deviation and keeps the settled image");
 }

@@ -10,6 +10,7 @@
 //   window  a closed dark room under a lamp room, whose four torches shine down through one open block and a slit one
 //           block wide: small bright patches of direct light on the floor, and the dark room lit by their bounce (the
 //           sun's direct light is the raster's, so lamps stand in for a sunlit window)
+//   glow    the room without its torches, lit by four glowing blocks in its walls and two light points on its floor
 // Over the interior texels (detail.h), per frame age, the mean of the runs:
 //   specks    texels that are the brightest in the 7x7 around them and above twice (four times) their reference level
 //             (floored at the speck meter's floor of the image mean, speckcount.h), per frame at the game's 480x300 trace
@@ -17,11 +18,13 @@
 //   outliers  every texel above twice (four times) its reference level, blotches and blur included, and their light
 //   mean      the filtered mean over the reference's; and on over off (the same seeds, so the shift is the switch's)
 //   patches   window: the light of the lit patches (reference above four times the image mean) over the reference's
-// The check fails if, at the first strength, the switch moves the image mean from the switch off by more than
+// The check fails if the filtered mean of frame 1 after the restart is more than GI_YOUNG_FIRST (.05) from the
+// reference's in any scene, off or at the first strength (the first frame shows the converged light's level, not a
+// multiple of it); if, at the first strength, the switch moves the image mean from the switch off by more than
 // GI_YOUNG_BIAS (.02) at any age in any scene, takes more than 1% of the patches' light at any age, or does not remove at
 // least half of the specks over twice the reference, summed over the ages, at the porch and the window (the room has
 // too few to count).
-//   GI_YOUNG_SCENES=room,porch,window   GI_YOUNG_RUNS=8   GI_YOUNG_REFERENCE=128 (frames per half, a multiple of 32)
+//   GI_YOUNG_SCENES=room,porch,window,glow   GI_YOUNG_RUNS=8   GI_YOUNG_REFERENCE=128 (frames per half, a multiple of 32)
 //   GI_YOUNG_STRENGTHS="1"     the strengths compared with off (the first is asserted)
 //   GI_YOUNG_BOTH=<mask>       bits ORed into the control word of both sides (1024: bounce sample reuse)
 //   GI_YOUNG_PNG=<dir>         the first run's frames and the reference as pictures
@@ -39,12 +42,31 @@ static void youngWindowCells(GiCell *cells, int n) {
 	detailFill(cells, n, 15, 15, 5, 7, 12, 12, .5f, .5f, .5f); // a post
 }
 static const DetailScene youngWindow = {"window", 3, {12.3, 9.4, 19.6}, .02, .42, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 1, 0, 0}};
+// glow: detail.h's closed room without its torches, lit by four glowing blocks set into the walls (shroomlights) and two
+// light points on the floor (end rods): the light comes from broad surface emitters and from emitters in view.
+static void youngGlowCells(GiCell *cells, int n) {
+	detailFill(cells, n, 0, n - 1, 0, n - 1, 0, n - 1, .6f, .45f, .3f);
+	detailFill(cells, n, 0, n - 1, 0, 4, 0, n - 1, .5f, .5f, .5f);
+	detailAir(cells, n, 4, 20, 5, 10, 4, 20, 0);
+	static const int glowing[4][3] = {{8, 8, 3}, {16, 7, 3}, {3, 7, 12}, {21, 8, 10}};
+	for (int k = 0; k < 4; k++) {
+		GiCell *c = cells + giIndex(glowing[k][0], glowing[k][1], glowing[k][2], n);
+		c->albedo[0] = .8f; c->albedo[1] = .55f; c->albedo[2] = .35f;
+		c->emission[0] = 1.6f; c->emission[1] = 1.0f; c->emission[2] = .55f;
+	}
+	for (int k = 0; k < 2; k++) {
+		GiCell *c = cells + giIndex(k ? 17 : 7, 5, 9, n);
+		c->emission[0] = 1.4f; c->emission[1] = 1.35f; c->emission[2] = 1.3f;
+	}
+}
+static const DetailScene youngGlow = {"glow", 4, {12.3, 7.7, 19.2}, .06, .12, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 1, 0, 0}};
 static void youngPublish(GiState *g, GiCell *cells, GiParams *gp, const DetailScene *sc) {
-	if (sc->kind != 3) {
+	if (sc->kind != 3 && sc->kind != 4) {
 		detailPublish(g, cells, gp, sc, true);
 		return;
 	}
-	youngWindowCells(cells, (int)gp->info[0]);
+	if (sc->kind == 4) youngGlowCells(cells, (int)gp->info[0]);
+	else youngWindowCells(cells, (int)gp->info[0]);
 	GiParams params = *gp;
 	for (int k = 0; k < 4; k++) {
 		params.dir[k] = sc->lightDir[k];
@@ -267,6 +289,7 @@ static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<
 	const int referenceFrames = getenv("GI_YOUNG_REFERENCE") ? atoi(getenv("GI_YOUNG_REFERENCE")) : 128;
 	const uint32_t both = getenv("GI_YOUNG_BOTH") ? (uint32_t)strtoul(getenv("GI_YOUNG_BOTH"), NULL, 0) : 0;
 	const double biasLimit = getenv("GI_YOUNG_BIAS") ? atof(getenv("GI_YOUNG_BIAS")) : .02;
+	const double firstLimit = getenv("GI_YOUNG_FIRST") ? atof(getenv("GI_YOUNG_FIRST")) : .05;
 	const char *only = getenv("GI_YOUNG_SCENES");
 	float strengths[8] = {0};
 	int configs = 1;
@@ -292,8 +315,8 @@ static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<
 	printf("YOUNG grid=%dx%d runs=%d reference=2x%dx8 paths, both sides control |= 0x%x, strengths", s->w, s->h, runs, referenceFrames, both);
 	for (int c = 1; c < configs; c++) printf(" %g", strengths[c]);
 	printf("\n");
-	const DetailScene *list[3] = {detailScenes + 0, detailScenes + 2, &youngWindow};
-	for (int k = 0; k < 3; k++) {
+	const DetailScene *list[4] = {detailScenes + 0, detailScenes + 2, &youngWindow, &youngGlow};
+	for (int k = 0; k < 4; k++) {
 		const DetailScene *sc = list[k];
 		if (only && !strstr(only, sc->name)) continue;
 		const bool window = sc->kind == 3;
@@ -346,6 +369,18 @@ static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<
 			snprintf(side, sizeof side, c ? "on %g" : "off", strengths[c]);
 			youngPrint(sc->name, side, fig + c, window);
 		}
+		// The first frame after the restart shows the light of the converged image, not a multiple of it: the filtered mean
+		// of frame 1 within GI_YOUNG_FIRST (5%) of the reference's, off and at the first strength.
+		for (int c = 0; c < configs && c < 2; c++) {
+			const double first = fig[c].sum[0] / fmax(fig[c].seen[0], 1e-30);
+			printf("YOUNG_FIRST %-6s %-6s frame 1 mean %.4f of the converged (frame 2 %.4f, 4 %.4f, 64 %.4f)\n", sc->name, c ? "on" : "off", first,
+			       fig[c].sum[1] / fmax(fig[c].seen[1], 1e-30), fig[c].sum[2] / fmax(fig[c].seen[2], 1e-30),
+			       fig[c].sum[YOUNG_AGES - 1] / fmax(fig[c].seen[YOUNG_AGES - 1], 1e-30));
+			if (fabs(first - 1) > firstLimit) {
+				printf("FAIL the first frame after a restart in %s (%s) shows %.3f times the converged light\n", sc->name, c ? "on" : "off", first);
+				failed = true;
+			}
+		}
 		for (int c = 1; c < configs; c++) {
 			double worstShift = 0, worstPatch = 0, before = 0, after = 0;
 			printf("YOUNG %-6s on %g over off: mean", sc->name, strengths[c]);
@@ -369,7 +404,7 @@ static void youngCheck(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<
 				printf("FAIL the young clamp takes %.2f%% of the lit patches' light\n", -100 * worstPatch);
 				failed = true;
 			}
-			if (k > 0 && after > .5 * before) {
+			if ((k == 1 || k == 2) && after > .5 * before) {
 				printf("FAIL the young clamp removes less than half of the specks in %s\n", sc->name);
 				failed = true;
 			}

@@ -872,6 +872,7 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_YOUNG_ONLY")) {
 			if (getenv("GI_YOUNG_COMPARE") && getenv("GI_YC_COST")) youngCompareCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else if (getenv("GI_YOUNG_COMPARE") && getenv("GI_YC_GROW")) youngGrow(s, g, &enc, scene, depth, p, cells, &gp);
 			else if (getenv("GI_YOUNG_COMPARE")) youngCompare(s, g, &enc, scene, depth, p, cells, &gp);
 			else youngCheck(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;

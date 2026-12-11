@@ -78,12 +78,16 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step --long --same-switches --full GI_SPECKS=1 GI_SPECK_DETAIL=1 GI_SPECK_SEEDS=3 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The young-history switch (mcopt.shade.ptgi.test.youngClamp, on in the game): in the first 64 frames after a reset, in a
     # lamp-lit room, the night porch and a dark room lit through one open block and a slit, the compute filter's specks
-    # against a many-path reference halve while the mean stays within 2% and the lit patches within 1%.
+    # against a many-path reference halve while the mean stays within 2% and the lit patches within 1%; in those and a room
+    # lit by glowing blocks the first frame after the reset shows the reference's mean within 5%.
     step --same-switches GI_YOUNG_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # The young-history prototypes (mcopt.shade.ptgi.test.youngPrior and youngPaths, off by default): in the lamp-lit room,
     # with the prior on the frames from the 16th after a restart are the switch-off frames up to rounding and the light of
     # a torch removed unseen is gone by then; neither moves the settled mean by 1%; the young paths add none in the 4 frames
     # after a dynamic-resolution resize and double after a reset. (youngcompare.h; its figures: README)
+    # A jump's two scenes (the 32-block centre, then the whole 64-block scene): keeping the history through the growth
+    # lowers the deviation from the settled image by a quarter and keeps the settled mean. (youngcompare.h youngGrow)
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_GROW=1 GI_YC_GROW_ASSERT=1 GI_YOUNG_RUNS=2 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Entity lights (mcopt.shade.ptgi.test.entityLights): with nothing tagged the switch changes no frame; a light walking at mob
     # speed is followed within 4 frames, where it goes and where it left; a one-frame and a half-second flash light the wall

@@ -33,6 +33,16 @@ import static java.lang.foreign.ValueLayout.*;
 final class ShadeChunkGi {
 	private static final int CELL_COUNT = 4096, BOX_STRIDE = 32, MAX_BOXES = 16;
 	private static final long SCAN_BUDGET_NS = 950_000;
+	// A jump that lands outside the published scene (a teleport, a respawn, an ender pearl past the scene's edge): until a
+	// scene around the camera is published nothing is traced, and those frames show the raster's light, a flash a few frames
+	// long before the traced light returns. Test switch mcopt.shade.ptgi.test.jumpCatchUp (on by default; false: the frames
+	// before, read live): on the jump's own frame the scene's centre is read at once and published unthrottled, and the frame
+	// waits for its build, so it lands traced; past these caps it falls back to the frames before. Until a scene covers the
+	// camera again the reading keeps the larger budget: nothing is traced meanwhile, so the time is the trace's.
+	static final String JUMP_CATCH_UP = "mcopt.shade.ptgi.test.jumpCatchUp";
+	private static final long JUMP_SCAN_NS = 16_000_000, JUMP_WAIT_NS = 24_000_000, CATCH_UP_SCAN_NS = 6_000_000;
+	private static boolean catchUp, cameraKnown;
+	private static double cameraX, cameraY, cameraZ;
 	private static boolean architecture = true, meadow, folded;
 	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
 	private static int plantFaces;
@@ -91,7 +101,7 @@ final class ShadeChunkGi {
 	}
 
 	static synchronized void close() {
-		valid = changed = false;
+		valid = changed = catchUp = cameraKnown = false;
 		sections.clear();
 		endColumns.clear();
 		scanningColumn = null;
@@ -172,32 +182,46 @@ final class ShadeChunkGi {
 			nextChunkCheck = start + 100_000_000L;
 			for (var s : sections.entries()) sections.loaded(s, level.getChunkSource().getChunk(s.key.x(), s.key.z(), ChunkStatus.FULL, false));
 		}
+		// A jump: more than 4 blocks since the last frame, as ShadePixelGi's history reset counts one.
+		double jx = frame.cameraX - cameraX, jy = frame.cameraY - cameraY, jz = frame.cameraZ - cameraZ;
+		boolean jumped = cameraKnown && jx*jx + jy*jy + jz*jz > 16;
+		cameraX = frame.cameraX; cameraY = frame.cameraY; cameraZ = frame.cameraZ; cameraKnown = true;
 		int result = (int) Native.POLL.invokeExact(state, 1);
 		if (result < 0) throw new IllegalStateException("Metal acceleration-structure build failed");
-		if (result == 1) {
-			x = jobX; y = jobY; z = jobZ; side = jobSide;
-			valid = true;
+		if (result == 1) accept(frame);
+		else if (valid) valid = covers(frame);
+		boolean catchUpOn = Live.b(JUMP_CATCH_UP, true);
+		boolean landing = catchUpOn && jumped && !valid && side > 0;
+		catchUp = catchUpOn && !valid && (catchUp || landing);
+		long budget = landing ? JUMP_SCAN_NS : catchUp ? CATCH_UP_SCAN_NS : SCAN_BUDGET_NS;
+		if (landing && result == 0) {
+			// A build of the scene left behind is still running: the new one can start only after it.
+			result = await(System.nanoTime() + JUMP_WAIT_NS);
+			if (result == 1) accept(frame);
 		}
-		if (valid) valid = frame.cameraX >= x+2 && frame.cameraX <= x+side-2 && frame.cameraY >= y+2 && frame.cameraY <= y+side-2
-			&& frame.cameraZ >= z+2 && frame.cameraZ <= z+side-2;
 
 		// Preserve the last coherent scene while building edits. Successive edits cannot starve publication.
 		if (scanning != null && scanning.version != scanRevision) { sections.enqueue(scanning); scanning = null; }
 		long scanStart = System.nanoTime();
-		while (System.nanoTime() - scanStart < SCAN_BUDGET_NS) {
+		while (System.nanoTime() - scanStart < budget) {
+			if (landing && scanning == null && sections.centerReady(32)) break; // (the frame waits: the rest as usual)
 			if (scanning == null && !startSection(level)) break;
-			if (!scanSection(level, scanStart)) break;
+			if (!scanSection(level, scanStart, budget)) break;
 			uploadSection();
 		}
 		scanMs += (System.nanoTime()-scanStart)/1e6;
 
 		long now = System.nanoTime();
-		if (changed && result != 0 && now >= nextPublish) {
+		if (changed && result != 0 && (now >= nextPublish || catchUp)) {
 			int desired = 0;
 			if (sections.ready()) desired = sections.side;
 			else if (sections.side > 64 && (!valid || side < 64) && sections.centerReady(64)) desired = 64;
 			else if (!valid && sections.centerReady(32)) desired = 32;
-			if (desired != 0) publish(desired, now);
+			if (desired != 0) {
+				publish(desired, now);
+				if (landing && await(now + JUMP_WAIT_NS) == 1) accept(frame);
+				if (valid) catchUp = false;
+			}
 		}
 		if (valid) {
 			ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
@@ -205,6 +229,26 @@ final class ShadeChunkGi {
 				.putFloat(ShadeLook.GI_SCENE+8, (float)(z-frame.cameraZ)).putFloat(ShadeLook.GI_SCENE+12, side);
 		}
 		if (Live.b("mcopt.shade.ptgi.timings", false)) logTimings(start);
+	}
+
+	/** The build polled last is the published scene now. */
+	private static void accept(ShadeFrame frame) {
+		x = jobX; y = jobY; z = jobZ; side = jobSide;
+		valid = covers(frame);
+	}
+
+	private static boolean covers(ShadeFrame frame) {
+		return frame.cameraX >= x+2 && frame.cameraX <= x+side-2 && frame.cameraY >= y+2 && frame.cameraY <= y+side-2
+			&& frame.cameraZ >= z+2 && frame.cameraZ <= z+side-2;
+	}
+
+	/** Polls the scene's build until it is published (1), nothing is building (2) or the deadline passes (0). */
+	private static int await(long deadline) throws Throwable {
+		int result;
+		while ((result = (int) Native.POLL.invokeExact(state, 1)) == 0 && System.nanoTime() < deadline)
+			java.util.concurrent.locks.LockSupport.parkNanos(100_000L);
+		if (result < 0) throw new IllegalStateException("Metal acceleration-structure build failed");
+		return result;
 	}
 
 	private static boolean startSection(ClientLevel level) {
@@ -220,7 +264,7 @@ final class ShadeChunkGi {
 		return true;
 	}
 
-	private static boolean scanSection(ClientLevel level, long scanStart) {
+	private static boolean scanSection(ClientLevel level, long scanStart, long budget) {
 		int ox = scanning.key.x()*16, oy = scanning.key.y()*16, oz = scanning.key.z()*16;
 		boolean missing = scanning.chunk == null || (!end && oy < level.getMinY()), above = oy > level.getMaxY();
 		do {
@@ -280,7 +324,7 @@ final class ShadeChunkGi {
 				boxes.putFloat(b+16, lx+inside(shape[i+3]+sx)).putFloat(b+20, ly+inside(shape[i+4]+sy)).putFloat(b+24, lz+inside(shape[i+5]+sz)).putFloat(b+28, 0);
 			}
 			cursor++;
-		} while (cursor < CELL_COUNT && ((cursor & 31) != 0 || System.nanoTime()-scanStart < SCAN_BUDGET_NS));
+		} while (cursor < CELL_COUNT && ((cursor & 31) != 0 || System.nanoTime()-scanStart < budget));
 		return cursor == CELL_COUNT;
 	}
 
