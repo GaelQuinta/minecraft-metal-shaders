@@ -73,6 +73,11 @@ public final class GiWarmUp {
 		}
 	}
 
+	/** ShadeTerrain.giReady: whether own terrain's path-tracing pipelines are built before the first traced frame. */
+	public static boolean terrainGate() {
+		return on();
+	}
+
 	/** PathGiTitleScreenMixin: the title screen opened. The first time, with path tracing on and able to run, a warm-up. */
 	public static void titleScreen() {
 		if (titleTried) return;

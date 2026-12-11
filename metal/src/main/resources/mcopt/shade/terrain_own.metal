@@ -393,6 +393,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// is traced) block light, coloured light included. The sun, the cave floor and moving lights stay the raster's.
 		float3 translucentReplaced = 0;
 		bool translucentTraced = translucentGiEnabled && traced.w > 0.0;
+		// (glass: traced.w carries 2 above its weight, and only the raster's block light share is replaced, giGlassLight)
+		bool translucentGlass = traced.w > 1.5;
+		float translucentWeight = translucentGlass ? traced.w - 2.0 : traced.w;
+		float3 translucentSky = 0;
 #endif
 #ifdef SO_GI_RECEIVER
 		half giCaveFace = 1.0h; // shadeLit2's darkening of cave and overhang faces, which the traced light takes too
@@ -406,6 +410,11 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			, translucentTraced ? &translucentReplaced : nullptr, sl.giControl.w > 0.5
 #endif
 			);
+#ifdef SHADE_OWN_TRANSLUCENT
+		if (translucentTraced && translucentGlass)
+			shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
+				shadeLook2Near(p, sl), p, weak, lichen, &translucentSky, false);
+#endif
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr) {
 			gi->albedo = float3(wetAlbedo) * float(giCaveFace);
@@ -477,7 +486,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			float translucentMark = fract(sl.giControl.y);
 			if (translucentMark > .2 && translucentMark < .3) return float3(float(blockLight), float(skyLight), 0.0) / max(ex, 1e-6);
 			if (translucentMark > .7) return radiance / max(float3(wetAlbedo), 0.02);
-			radiance = max(radiance + traced.w * (float3(wetAlbedo) * traced.rgb - translucentReplaced), 0.0);
+			float3 tracedLit = float3(wetAlbedo) * traced.rgb;
+			if (translucentGlass) tracedLit = giGlassLight(tracedLit, translucentSky, translucentReplaced - translucentSky);
+			radiance = max(radiance + translucentWeight * (tracedLit - translucentReplaced), 0.0);
 		}
 #endif
 		// On neutral opaque vertices the baked RGB darkening is the AO signal. Strengthen it
@@ -1237,6 +1248,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (translucentGiEnabled && !dims && !SHADE_CAMERA_UNDERWATER(sf) && debug == 0 && !thin && sl.giControl.z > 0.5 &&
 	    shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		traced = giTranslucentFaceLight(translucentGi, sl.giScene.xyz, p, float3(n));
+		if (traced.w > 0.0 && giGlassFace(translucentGi, sl.giScene.xyz, p, float3(n))) traced.w += 2.0;
 	}
 #endif
 #ifdef SO_GI_RECEIVER

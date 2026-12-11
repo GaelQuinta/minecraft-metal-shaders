@@ -37,11 +37,13 @@ final class ShadeChunkGi {
 	// scene around the camera is published nothing is traced, and those frames show the raster's light, a flash a few frames
 	// long before the traced light returns. Test switch mcopt.shade.ptgi.test.jumpCatchUp (on by default; false: the frames
 	// before, read live): on the jump's own frame the scene's centre is read at once and published unthrottled, and the frame
-	// waits for its build, so it lands traced; past these caps it falls back to the frames before. Until a scene covers the
-	// camera again the reading keeps the larger budget: nothing is traced meanwhile, so the time is the trace's.
+	// waits for its build, so it lands traced; past these caps it falls back to the frames before. The landing frame reads on
+	// to the whole scene when it can: a centre alone lacks the lights beyond it (a lamp outside a doorway), whose light would
+	// then drop out and come back. Until a scene covers the camera again the reading keeps the larger budget: nothing is
+	// traced meanwhile, so the time is the trace's.
 	static final String JUMP_CATCH_UP = "mcopt.shade.ptgi.test.jumpCatchUp";
-	private static final long JUMP_SCAN_NS = 16_000_000, JUMP_WAIT_NS = 24_000_000, CATCH_UP_SCAN_NS = 6_000_000;
-	private static boolean catchUp, cameraKnown;
+	private static final long JUMP_SCAN_NS = 36_000_000, JUMP_WAIT_NS = 24_000_000, CATCH_UP_SCAN_NS = 6_000_000;
+	private static boolean catchUp, cameraKnown, scanningLit, jobAddsLight, addedLight;
 	private static double cameraX, cameraY, cameraZ;
 	private static boolean architecture = true, meadow, folded;
 	private static final int MAX_PLANT_QUADS_PER_SECTION = 2048;
@@ -208,7 +210,7 @@ final class ShadeChunkGi {
 		if (scanning != null && scanning.version != scanRevision) { sections.enqueue(scanning); scanning = null; }
 		long scanStart = System.nanoTime();
 		while (System.nanoTime() - scanStart < budget) {
-			if (landing && scanning == null && sections.centerReady(32)) break; // (the frame waits: the rest as usual)
+			if (landing && scanning == null && sections.ready()) break; // (the frame waits: no more than the scene needs)
 			if (scanning == null && !startSection(level)) break;
 			if (!scanSection(level, scanStart, budget)) break;
 			uploadSection();
@@ -238,6 +240,7 @@ final class ShadeChunkGi {
 	/** The build polled last is the published scene now. */
 	private static void accept(ShadeFrame frame) {
 		x = jobX; y = jobY; z = jobZ; side = jobSide;
+		addedLight = jobAddsLight;
 		valid = covers(frame);
 	}
 
@@ -261,6 +264,7 @@ final class ShadeChunkGi {
 		scanRevision = scanning.version;
 		scanningColumn = end && scanning.chunk != null ? endColumns.get(scanning.chunk,scanning.key.x(),scanning.key.z()) : null;
 		cursor = boxCount = plantFaces = bodyBoxes = panes = 0;
+		scanningLit = false;
 		MemoryUtil.memSet(cells, 0);
 		int index = scanning.key.y() - level.getMinSectionY();
 		LevelChunkSection section = scanning.chunk == null || index < 0 || index >= level.getSectionsCount() ? null : scanning.chunk.getSection(index);
@@ -307,6 +311,7 @@ final class ShadeChunkGi {
 			cells.putFloat(off+16, scanningColumn != null ? scanningColumn.visibility(lx,oy+ly,lz) :
 				above && !end ? 1f : missing ? 0f : level.getBrightness(LightLayer.SKY, pos)/15f);
 			cells.putFloat(off+20, missing && !above ? -1 : ShadeGiSurfaces.encode(Block.getId(block), ShadeGiSurfaces.of(block), block.emissiveRendering()));
+			if (block.getLightEmission() != 0) scanningLit = true;
 			if (solid > 0 || block.getLightEmission() != 0) ShadeGiMaterials.write(cells, off, block, level, pos, solid > 0, lightStrength, pbrStrength);
 			if (solid == 2 && modeled) {
 				cells.putFloat(off + 24, -(model.first() + 1)).putFloat(off + 28, model.count());
@@ -348,6 +353,7 @@ final class ShadeChunkGi {
 		long paneKey = BlockPos.asLong(key.x(), key.y(), key.z());
 		if (panes > 0) paneSections.put(paneKey, panes);
 		else paneSections.remove(paneKey);
+		scanning.lit = scanningLit;
 		sections.completed(scanning);
 		scanning = null;
 		palette = null;
@@ -357,6 +363,7 @@ final class ShadeChunkGi {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			int inset = (sections.side - desiredSide)/2;
 			jobX = sections.x+inset; jobY = sections.y+inset; jobZ = sections.z+inset; jobSide = desiredSide;
+			jobAddsLight = sections.litBeyond(jobX, jobY, jobZ, jobSide, x, y, z, valid || side > 0 ? side : 0);
 			ByteBuffer params = stack.calloc(80).order(ByteOrder.LITTLE_ENDIAN);
 			params.putInt(48, desiredSide).putInt(64, jobX).putInt(68, jobY).putInt(72, jobZ);
 			long t = System.nanoTime();
@@ -494,6 +501,8 @@ final class ShadeChunkGi {
 	static int originY() { return y; }
 	static int originZ() { return z; }
 	static int size() { return side; }
+	/** The published scene holds a block that gives light outside the scene published before it (ShadePixelGi keepOnGrowth). */
+	static boolean addedLight() { return addedLight; }
 	static String status() { return valid ? side+"-block scene" : "loading "+sections.initialized()+"/"+sections.entries().size()+" sections"; }
 	private ShadeChunkGi() {}
 }

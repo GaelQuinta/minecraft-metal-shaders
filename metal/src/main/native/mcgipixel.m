@@ -1339,6 +1339,12 @@ McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
 
 #include "mcgiwarm.h"
 
+// Whether the preparation has finished (built or failed), without taking it: ShadeTerrain keeps the terrain's stage plain
+// until then (GiWarmUp). Render thread.
+int mc_gipixel_prepared(McGiPreparation *job) {
+	@synchronized(job) { return job->finished ? 1 : 0; }
+}
+
 // 0 while pending, -1 with a diagnostic on failure, owned GiPixel on success.
 // Exactly one render-thread caller takes the result and releases the ticket.
 intptr_t mc_gipixel_take(McGiPreparation *job, char *err, int cap) {

@@ -731,6 +731,7 @@ static void youngCompareCost(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scen
 //   GI_YC_GROW_ASSERT=1: fails unless keeping the history lowers the mean deviation over frames GROW_AT+1 to 120 by a
 //   quarter in every scene, moves the settled mean (frames 193 to 256) by under 0.5%, and if, kept, the frame after the
 //   growth moves the mean by 2% or more from the frame before it.
+static void ycPublishBig(GiState *g, const GiCell *cells, int big, const GiParams *gp, const DetailScene *sc);
 static void ycGrowPublish(GiState *g, const GiCell *small, int n, const GiParams *gp, const DetailScene *sc) {
 	const int big = 2 * n, half = n / 2;
 	GiCell *cells = malloc((size_t)big * big * big * sizeof(GiCell));
@@ -743,6 +744,12 @@ static void ycGrowPublish(GiState *g, const GiCell *small, int n, const GiParams
 				if (x - half != sx || y - half != sy || z - half != sz) // (no copied emitters in the margin)
 					memset(cells[giIndex(x, y, z, big)].emission, 0, sizeof(cells->emission));
 			}
+	ycPublishBig(g, cells, big, gp, sc);
+	free(cells);
+}
+// A scene twice the fixture's width around it (origin -n/2 on each axis), published from its cells as sections.
+static void ycPublishBig(GiState *g, const GiCell *cells, int big, const GiParams *gp, const DetailScene *sc) {
+	const int half = big / 4;
 	GiParams params = *gp;
 	params.info[0] = (uint32_t)big;
 	for (int k = 0; k < 3; k++) params.worldOrigin[k] = -half;
@@ -757,7 +764,6 @@ static void ycGrowPublish(GiState *g, const GiCell *small, int n, const GiParams
 				check(mc_gi_chunk_put_models(g, (x - half) / 16, (y - half) / 16, (z - half) / 16, section, NULL, 0, NULL, 0) > 0, "grow chunk upload");
 			}
 	free(section);
-	free(cells);
 	check(mc_gi_chunks_submit(g, &params) == 1, "build the grown scene");
 	int status = 0;
 	for (int i = 0; i < 10000 && status == 0; i++) {
@@ -766,6 +772,7 @@ static void ycGrowPublish(GiState *g, const GiCell *small, int n, const GiParams
 	}
 	check(status == 1, "grown scene publication");
 }
+static bool youngGrowDoor(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp);
 static void youngGrow(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp) {
 	enum { GROW_FRAMES = 256, GROW_SHOWN = 16 };
 	static const int shown[GROW_SHOWN] = {1, 4, 12, 24, 30, 31, 32, 34, 38, 46, 60, 90, 120, 150, 180, 192};
@@ -862,7 +869,123 @@ static void youngGrow(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<M
 		free(small); free(settledImage[0]); free(settledImage[1]);
 		detailGuidesFree(&gd);
 	}
+	if (getenv("GI_YC_DOOR") || (only && strstr(only, "door"))) {
+		const bool door = youngGrowDoor(s, g, e, scene, depth, p, cells, gp);
+		if (getenv("GI_YC_GROW_ASSERT") && !door) failed = true;
+	}
 	giTrialsWithheld = 0;
 	printf("%s scene growth after a jump%s\n", failed ? "FAIL" : "PASS", getenv("GI_YC_GROW_ASSERT") ? "" : " (figures only: GI_YC_GROW_ASSERT=1 checks them)");
 	check(!failed, "keeping the history through the scene's growth lowers the deviation and keeps the settled image");
+}
+// GI_YC_GROW=1 GI_YC_DOOR=1 (or GI_YOUNG_SCENES naming door): the game's porch. detail.h's closed room with a doorway in
+// its +x wall; a corridor leads out of the 32-block centre to a lamp 20 blocks from the camera, beyond the centre, whose
+// light falls through the doorway onto the floor. Three ways the scene can follow a jump (frame 1 is the landing frame):
+//   centre-restart  the centre alone (no lamp) from the jump, the whole scene GI_YC_GROW_AT frames later, history restarted
+//   centre-kept     the same, the history kept through the growth (keepOnGrowth before it looked for added light)
+//   whole           the whole scene from the jump (ShadeChunkGi reads it all on the landing frame)
+// Per variant, the floor patch's light (interior texels above 2.5 times the mean of the run's settled image) over its
+// settled light, frame by frame. GI_YC_GROW_ASSERT=1 fails unless, with the whole scene, the patch stays at or above 0.9
+// of its settled light on every frame after the landing frame.
+static void ycDoorCells(GiCell *cells, int big) {
+	const int o = big / 4; // the centre's offset in the whole scene
+	detailFill(cells, big, 0, big - 1, 0, big - 1, 0, big - 1, .6f, .45f, .3f);
+	detailFill(cells, big, 0, big - 1, 0, o + 4, 0, big - 1, .5f, .5f, .5f);
+	detailAir(cells, big, o + 4, o + 20, o + 5, o + 10, o + 4, o + 20, 0);   // the room
+	detailAir(cells, big, o + 21, o + 21, o + 5, o + 7, o + 11, o + 12, 0);  // the doorway, 3 high and 2 wide
+	detailAir(cells, big, o + 22, o + 36, o + 5, o + 9, o + 9, o + 14, 0);   // the corridor out of the centre (x >= o + 32)
+	GiCell *lamp = cells + giIndex(o + 33, o + 8, o + 12, big);
+	lamp->emission[0] = 12.f; lamp->emission[1] = 7.5f; lamp->emission[2] = 3.f;
+}
+static const DetailScene ycDoor = {"door", 5, {12.3, 7.7, 19.2}, .3, .25, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 1, 0, 0}};
+static bool youngGrowDoor(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells, GiParams *gp) {
+	enum { DOOR_FRAMES = 256, VARIANTS = 3, DOOR_SHOWN = 12 };
+	static const int shown[DOOR_SHOWN] = {1, 2, 4, 8, 16, 30, 31, 32, 36, 48, 60, 120};
+	static const char *names[VARIANTS] = {"centre-restart", "centre-kept", "whole"};
+	const int w = (int)depth.width, h = (int)depth.height, n = (int)gp->info[0], big = 2 * n, o = n / 2;
+	const size_t texels = (size_t)s->w * s->h;
+	const int runs = getenv("GI_YOUNG_RUNS") ? atoi(getenv("GI_YOUNG_RUNS")) : 4;
+	const int growAt = getenv("GI_YC_GROW_AT") ? atoi(getenv("GI_YC_GROW_AT")) : 30;
+	const uint32_t both = getenv("GI_YOUNG_BOTH") ? (uint32_t)strtoul(getenv("GI_YOUNG_BOTH"), NULL, 0) : 0;
+	const DetailScene *sc = &ycDoor;
+	GiCell *whole = malloc((size_t)big * big * big * sizeof(GiCell));
+	check(whole != NULL, "door scene allocation");
+	ycDoorCells(whole, big);
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) cells[giIndex(x, y, z, n)] = whole[giIndex(x + o, y + o, z + o, big)];
+	DetailGuides gd = detailGuides(s, w, h, cells, n, sc);
+	GiParams params = *gp;
+	for (int k = 0; k < 4; k++) { params.dir[k] = sc->lightDir[k]; params.sun[k] = sc->sun[k]; params.sky[k] = sc->sky[k]; }
+	double patch[VARIANTS][DOOR_FRAMES] = {{0}};
+	unsigned patchTexels = 0;
+	for (int run = 0; run < runs; run++)
+		for (int v = 0; v < VARIANTS; v++) {
+			// Before the jump: the view held on the whole scene (the copy the player left), settled.
+			ycPublishBig(g, whole, big, gp, sc);
+			int side = big;
+			GiPixelParams q = p;
+			q.control = (simd_uint4){1 | both, 2, 580000u + 1009u * (uint32_t)run, 1};
+			float *kept = malloc((size_t)DOOR_FRAMES * texels * sizeof(float));
+			int f = 0;
+			for (int m = -64; m < DOOR_FRAMES; m++, f++) @autoreleasepool {
+				if (m == 0) { // the jump: the scene the game publishes for its landing frame, and a restart
+					if (v < 2) {
+						for (int c = 0; c < 4; c++) params.info[c] = gp->info[c];
+						publish(g, cells, &params);
+						side = n;
+					}
+					q.control.w = 1;
+				}
+				if (m == growAt && v < 2) {
+					ycPublishBig(g, whole, big, gp, sc);
+					side = big;
+					if (v == 0) q.control.w = 1;
+				}
+				q.control.z++;
+				ycHeld(s, e, scene, depth, &q, &gd, &gd, f);
+				if (side != n) q.grid = (simd_float4){q.grid.x - o, q.grid.y - o, q.grid.z - o, (float)side};
+				else q.grid.w = side;
+				check(mc_gipixel_resolve(s, g, e, scene, depth, &q) == 3, "door resolve");
+				q.control.w = 0;
+				if (m < 0) { finish(e); continue; }
+				float *frame = pixels(e, s->output), *L = detailLuma(frame, texels);
+				memcpy(kept + (size_t)m * texels, L, texels * sizeof(float));
+				free(L); free(frame);
+			}
+			double *image = calloc(texels, sizeof(double)), level = 0;
+			for (int m = 192; m < DOOR_FRAMES; m++)
+				for (size_t i = 0; i < texels; i++) image[i] += kept[(size_t)m * texels + i] / (DOOR_FRAMES - 192);
+			for (size_t i = 0; i < texels; i++)
+				if (gd.interior[i]) level += image[i] / gd.count;
+			double settledPatch = 0;
+			unsigned count = 0;
+			for (size_t i = 0; i < texels; i++)
+				if (gd.interior[i] && image[i] > 2.5 * level) { settledPatch += image[i]; count++; }
+			patchTexels = count;
+			for (int m = 0; m < DOOR_FRAMES; m++) {
+				double sum = 0;
+				for (size_t i = 0; i < texels; i++)
+					if (gd.interior[i] && image[i] > 2.5 * level) sum += kept[(size_t)m * texels + i];
+				patch[v][m] += sum / fmax(settledPatch, 1e-30) / runs;
+			}
+			free(image); free(kept);
+		}
+	bool ok = patchTexels > 50;
+	printf("YC_DOOR floor patch %u texels, the whole scene replacing the centre at frame %d\n", patchTexels, growAt + 1);
+	for (int v = 0; v < VARIANTS; v++) {
+		double low = 1e30;
+		int at = 0;
+		for (int m = 1; m < DOOR_FRAMES; m++)
+			if (patch[v][m] < low) { low = patch[v][m]; at = m + 1; }
+		printf("YC_DOOR %-14s patch over settled:", names[v]);
+		for (int j = 0; j < DOOR_SHOWN; j++) printf(" %d:%.3f", shown[j], patch[v][shown[j] - 1]);
+		printf(" | lowest after the landing frame %.3f at frame %d\n", low, at);
+		if (v == 2 && low < .9) ok = false;
+	}
+	printf("%s the floor patch after a jump with the whole scene published for the landing frame stays at 0.9 of settled or more\n", ok ? "PASS" : "FAIL");
+	fflush(stdout);
+	free(whole);
+	detailGuidesFree(&gd);
+	youngPublish(g, cells, gp, detailScenes + 0);
+	return ok;
 }

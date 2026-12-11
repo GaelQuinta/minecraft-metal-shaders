@@ -176,6 +176,23 @@ static bool giGlassBlockFace(texture3d<half> volume, float3 grid, float3 p, floa
 	if (any(cell < 0) || any(cell >= int(size))) return false;
 	return volume.read(uint3(uint(cell.x), uint(cell.y), 6 * size + 1 + uint(cell.z))).x > 0.5h;
 }
+// A glass face the volume can light: a pane's or a glass block's.
+static bool giGlassFace(texture3d<half> volume, float3 grid, float3 p, float3 n) {
+	return volume.get_width() > 0 && (giPaneFace(p - grid, n) || giGlassBlockFace(volume, grid, p, n));
+}
+// The light a glass face takes (giGlassFace): the raster's sky and fill share (sky: the author's shadeLit2 share without
+// block light) as he gives it, and in place of his block light (block: that share, coloured light included) the traced
+// light (traced, times the glass's albedo) in the part of the raster's light his block light makes up. Glass is lit through:
+// vanilla's sky light reaches both of its sides alike, and by day that is what its frame shows (pale under an open sky);
+// the volume sees only a face's own side and holds no direct sun, so the underside of a clear glass roof took only the room
+// below's bounce, tinted by the floor and stained walls and near black in the morning. Block light is what passes through
+// glass wrongly, a lamp's room lighting a pane's far side, so it alone is replaced: at night, by a lamp, the share is nearly
+// all block light and a pane's dark side takes its own side's traced light; by day under the sky it is the author's light.
+static float3 giGlassLight(float3 traced, float3 sky, float3 block) {
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float b = dot(max(block, 0.0), luminance), total = b + dot(max(sky, 0.0), luminance);
+	return max(sky, 0.0) + max(traced, 0.0) * (total > 0.0 ? b / total : 1.0);
+}
 static float4 giTranslucentFaceLight(texture3d<half> volume, float3 grid, float3 p, float3 n) {
 	if (volume.get_width() < 1) return 0.0;
 	bool pane = giPaneFace(p - grid, n), all = giTranslucentAll(volume);

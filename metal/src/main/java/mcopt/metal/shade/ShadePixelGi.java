@@ -39,6 +39,7 @@ public final class ShadePixelGi {
 			PREPARE = function("mc_gipixel_prepare", JAVA_LONG, JAVA_LONG, JAVA_LONG),
 			TAA_SOURCE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_taa_source").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			TAKE = function("mc_gipixel_take", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT),
+			PREPARED = function("mc_gipixel_prepared", JAVA_INT, JAVA_LONG),
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
@@ -205,6 +206,20 @@ public final class ShadePixelGi {
 		return source.toString();
 	}
 
+	/**
+	 * Whether the tracer can trace as soon as the terrain's stage is the GI variant: built, or its preparation finished (built
+	 * or failed, which the first traced frame then reports), or built in that frame without the parallel compile.
+	 */
+	public static boolean tracerReady() {
+		if (state != 0 || !ShadeCompile.PARALLEL) return true;
+		if (preparation == 0) return false;
+		try {
+			return (int) Native.PREPARED.invokeExact(preparation) != 0;
+		} catch (Throwable t) {
+			return true; // (as before: the first traced frame takes what there is)
+		}
+	}
+
 	static void prepare(long ctx) throws Throwable {
 		if (state != 0 || preparation != 0 || !ShadeCompile.PARALLEL) return;
 		try { GiWarmUp.configure(); } catch (Throwable e) { /* (the preparation's QoS as before) */ }
@@ -349,7 +364,8 @@ public final class ShadePixelGi {
 	static final String YOUNG_PATHS = "mcopt.shade.ptgi.test.youngPaths";
 	// A published scene that grows around the one before it (the whole scene after the centre that a jump, a respawn or
 	// entering a world publishes first, a larger range) keeps the lighting history instead of restarting it: on by default,
-	// read live; false restarts it as before (PTGI_ISOLATION.md, test switches). Any other change of the scene's size restarts it.
+	// read live; false restarts it as before (PTGI_ISOLATION.md, test switches). Not when the larger scene adds a block that
+	// gives light (the kept history would hold the light without it for a second); any other change of size restarts it.
 	static final String KEEP_ON_GROWTH = "mcopt.shade.ptgi.test.keepOnGrowth";
 	static float youngPrior() {
 		return Live.b(YOUNG_PRIOR, false) ? 4f : Live.f(YOUNG_PRIOR, 0f, 0f, 16f);
@@ -544,7 +560,7 @@ public final class ShadePixelGi {
 			int side = ShadeChunkGi.size(), originX = ShadeChunkGi.originX(), originY = ShadeChunkGi.originY(), originZ = ShadeChunkGi.originZ();
 			boolean grew = side > previousSide && previousSide > 0 && originX <= previousOriginX && originY <= previousOriginY && originZ <= previousOriginZ
 				&& originX + side >= previousOriginX + previousSide && originY + side >= previousOriginY + previousSide
-				&& originZ + side >= previousOriginZ + previousSide && Live.b(KEEP_ON_GROWTH, true);
+				&& originZ + side >= previousOriginZ + previousSide && !ShadeChunkGi.addedLight() && Live.b(KEEP_ON_GROWTH, true);
 			boolean reset = !history || now - lastFrame > 500_000_000L || dx*dx + dy*dy + dz*dz > 16 || options != lastOptions
 				|| (side != previousSide && !grew) || conductor != previousConductor || mirrorPoints != previousMirrorPoints || emitterPaths != previousEmitterPaths
 				|| secondaryEmitters != previousSecondaryEmitters || reuse != previousDiffuseReuse;

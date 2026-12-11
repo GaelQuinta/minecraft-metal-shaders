@@ -76,7 +76,12 @@ static const char *plProbeSource =
 	"                     device float4 *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
 	"	out[i] = corner.w > 0 ? giTranslucentLight(volume, corner.xyz, points[i].xyz + .5 * normals[i].xyz, normals[i].xyz)\n"
 	"	                      : giTranslucentFaceLight(volume, corner.xyz, points[i].xyz, normals[i].xyz);\n"
+	"}\n"
+	"kernel void pl_sky(device const float4 *traced [[buffer(0)]], device const float4 *sky [[buffer(1)]],\n"
+	"                   device const float4 *block [[buffer(2)]], device float4 *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+	"	out[i] = float4(giGlassLight(traced[i].rgb, sky[i].rgb, block[i].rgb), 0);\n"
 	"}\n";
+static id<MTLLibrary> plLibrary;
 static void plProbe(Enc *enc, const char *dir, id<MTLTexture> volume, simd_float4 corner, const simd_float4 *points,
                     const simd_float4 *normals, int count, simd_float4 *out) {
 	static id<MTLComputePipelineState> k;
@@ -86,8 +91,9 @@ static void plProbe(Enc *enc, const char *dir, id<MTLTexture> volume, simd_float
 		check(guides != nil, "read ptgi_guides.metal");
 		NSString *source = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%@\n%s", guides, plProbeSource];
 		NSError *e = nil;
-		id<MTLLibrary> lib = [[enc->ctx->device newLibraryWithSource:source options:nil error:&e] autorelease];
+		id<MTLLibrary> lib = [enc->ctx->device newLibraryWithSource:source options:nil error:&e];
 		check(lib != nil, e.localizedDescription.UTF8String ?: "pane probe library");
+		plLibrary = lib;
 		k = [enc->ctx->device newComputePipelineStateWithFunction:[[lib newFunctionWithName:@"pl_probe"] autorelease] error:&e];
 		check(k != nil, "pane probe pipeline");
 	}
@@ -108,6 +114,156 @@ static void plProbe(Enc *enc, const char *dir, id<MTLTexture> volume, simd_float
 	[pb release];
 	[nb release];
 	[ob release];
+}
+// giGlassLight (ptgi_guides.metal) on the traced light and the raster's sky and block shares; plProbe must have run once.
+static void plSky(Enc *enc, const simd_float4 *traced, const simd_float4 *sky, const simd_float4 *block, int count, simd_float4 *out) {
+	static id<MTLComputePipelineState> k;
+	NSError *e = nil;
+	if (!k) k = [enc->ctx->device newComputePipelineStateWithFunction:[[plLibrary newFunctionWithName:@"pl_sky"] autorelease] error:&e];
+	check(k != nil, "glass sky pipeline");
+	id<MTLBuffer> tb = [enc->ctx->device newBufferWithBytes:traced length:16 * count options:MTLResourceStorageModeShared];
+	id<MTLBuffer> sb = [enc->ctx->device newBufferWithBytes:sky length:16 * count options:MTLResourceStorageModeShared];
+	id<MTLBuffer> bb = [enc->ctx->device newBufferWithBytes:block length:16 * count options:MTLResourceStorageModeShared];
+	id<MTLBuffer> ob = [enc->ctx->device newBufferWithLength:16 * count options:MTLResourceStorageModeShared];
+	id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+	[c setComputePipelineState:k];
+	[c setBuffer:tb offset:0 atIndex:0];
+	[c setBuffer:sb offset:0 atIndex:1];
+	[c setBuffer:bb offset:0 atIndex:2];
+	[c setBuffer:ob offset:0 atIndex:3];
+	[c dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+	[c endEncoding];
+	finish(enc);
+	memcpy(out, ob.contents, 16 * count);
+	[tb release];
+	[sb release];
+	[bb release];
+	[ob release];
+}
+static double plLuma(simd_float4 c) { return .2126 * c.x + .7152 * c.y + .0722 * c.z; }
+// How coloured a light is: its largest channel over its smallest, less one (0 for grey).
+static double plChroma(simd_float4 c) {
+	double hi = fmax(c.x, fmax(c.y, c.z)), lo = fmin(c.x, fmin(c.y, c.z));
+	return hi > 1e-9 ? hi / fmax(lo, hi * 1e-3) - 1 : 0;
+}
+// (f) A clear glass roof by day over a room with blue stained glass walls and a brick floor, under the sun and the sky: the
+// roof's underside looks into the room, so the volume holds only the floor's and the walls' bounce for it, tinted and dim,
+// where the author lights it with the sky's light (vanilla's sky light reaches both of a glass's sides). With the raster's
+// sky and fill share as he gives it there (a stand-in: the sky's colour at the glass's albedo), the light a roof face takes
+// (giGlassSky) must be at least .8 of it and no more coloured than the more coloured of the two lights; the traced light
+// alone, as the first commit took it, was not.
+// (g) A long wall of clear glass blocks lit by a torch six blocks before it, in a 64-block scene, after the camera walked
+// along it far enough for the volume to move: along the wall from 2 to 14 blocks off the camera, every 1/16 block, the
+// weight a face takes the volume's light with changes by at most .05 and the light by at most 3% between neighbours.
+static void plResolve(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p, uint32_t frame,
+                      bool reset);
+static void plDaylight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                       GiParams *gp, const char *dir) {
+	int n = gp->info[0];
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	const float brick[3] = {.55f, .3f, .25f};
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				bool room = x >= 8 && x <= 22 && z >= 8 && z <= 22 && y >= 4 && y <= 10;
+				bool wall = room && (x == 8 || z == 22) && y < 10, roof = room && y == 10;
+				c->sky[0] = room && !roof && !wall ? .9f : 1;
+				if (y <= 3) {
+					c->albedo[3] = 1;
+					for (int k = 0; k < 3; k++) c->albedo[k] = brick[k];
+				} else if (wall) {
+					c->albedo[0] = 2.f; c->albedo[1] = 1.2f; c->albedo[2] = .2f; // blue stained glass blocks
+					c->sky[2] = 1;
+				} else if (roof) c->sky[1] = PL_BLOCK_ID;
+			}
+	publish(g, cells, gp);
+	const char *names[2] = {"noon", "morning"};
+	const simd_float4 suns[2] = {simd_normalize((simd_float4){.3f, .9f, -.2f, 0}), simd_normalize((simd_float4){.95f, .2f, .1f, 0})};
+	for (int when = 0; when < 2; when++) {
+		GiPixelParams day = p;
+		day.grid = (simd_float4){-15.5f, -6.5f, -15.5f, n}; // in the room
+		day.sky = when ? (simd_float4){.12f, .14f, .2f, 0} : (simd_float4){.2f, .25f, .4f, 0};
+		day.sun = (simd_float4){3, 2.8f, 2.5f, 0};
+		day.lightDir = suns[when];
+		int updates = getenv("GI_TRANSLUCENT_UPDATES") ? atoi(getenv("GI_TRANSLUCENT_UPDATES")) : 48;
+		plResolve(s, g, enc, scene, depth, &day, 600, true);
+		for (int f = 1; f < 6 * updates; f++) plResolve(s, g, enc, scene, depth, &day, 600 + f, false);
+		enum { ROOF = 6 };
+		simd_float4 pts[ROOF], nrm[ROOF], light[ROOF], traced[ROOF], sky[ROOF], block[ROOF], after[ROOF];
+		const float spots[ROOF][2] = {{11.3f, 12.6f}, {14.5f, 18.2f}, {17.8f, 14.1f}, {12.2f, 20.4f}, {19.6f, 19.7f}, {15.1f, 10.9f}};
+		// the author's sky and fill share there, as a stand-in: the sky's diffuse light at a glass albedo of .9; no block light
+		simd_float4 rasterSky = {.9f * day.sky.x * 1.2f, .9f * day.sky.y * 1.2f, .9f * day.sky.z * 1.2f, 0};
+		for (int i = 0; i < ROOF; i++) {
+			pts[i] = (simd_float4){spots[i][0] + day.grid.x, 10 + day.grid.y, spots[i][1] + day.grid.z, 0};
+			nrm[i] = (simd_float4){0, -1, 0, 0};
+		}
+		plProbe(enc, dir, currentTranslucentVolume, (simd_float4){day.grid.x, day.grid.y, day.grid.z, 0}, pts, nrm, ROOF, light);
+		for (int i = 0; i < ROOF; i++) {
+			traced[i] = light[i] * .9f;
+			traced[i].w = 0;
+			sky[i] = rasterSky;
+			block[i] = (simd_float4){0};
+		}
+		plSky(enc, traced, sky, block, ROOF, after);
+		double lowAfter = 1e9, highAfter = 0, lowBefore = 1e9, highBefore = 0, chromaBefore = 0, chromaAfter = 0, least = 1;
+		for (int i = 0; i < ROOF; i++) {
+			least = fmin(least, light[i].w);
+			lowBefore = fmin(lowBefore, plLuma(traced[i]) / plLuma(rasterSky));
+			highBefore = fmax(highBefore, plLuma(traced[i]) / plLuma(rasterSky));
+			lowAfter = fmin(lowAfter, plLuma(after[i]) / plLuma(rasterSky));
+			highAfter = fmax(highAfter, plLuma(after[i]) / plLuma(rasterSky));
+			chromaBefore = fmax(chromaBefore, plChroma(traced[i]));
+			chromaAfter = fmax(chromaAfter, plChroma(after[i]));
+		}
+		printf("PANE glass roof by day (%s): underside faces take %.2f to %.2f of the raster's light, colour %.2f (the sky's %.2f); "
+		       "the traced light alone, as the first commits took it, %.2f to %.2f, colour %.2f; weight at least %.2f\n", names[when],
+		       lowAfter, highAfter, chromaAfter, plChroma(rasterSky), lowBefore, highBefore, chromaBefore, least);
+		check(least > .999, "the roof's underside is a glass face the volume lights");
+		check(lowAfter >= .8, "a glass face under open sky by day is no darker than .8 of the raster's light on it");
+		check(chromaAfter <= plChroma(rasterSky) + .01, "a glass face takes no more colour than the light that reaches it");
+	}
+	// (g) the long wall
+	const int big = 64;
+	GiCell *wide = calloc((size_t)big * big * big, sizeof(*wide));
+	for (int x = 10; x < 60; x++)
+		for (int y = 30; y < 35; y++) wide[giIndex(x, y, 37, big)].sky[1] = PL_BLOCK_ID;
+	for (int x = 0; x < big; x++)
+		for (int z = 0; z < big; z++) wide[giIndex(x, 29, z, big)].albedo[3] = 1; // a black floor
+	GiParams wideParams = *gp;
+	wideParams.info[0] = big;
+	const double torch[3] = {38.5, 32.5, 30.5};
+	GiCell *t = wide + giIndex((int)torch[0], (int)torch[1], (int)torch[2], big);
+	t->emission[0] = t->emission[1] = t->emission[2] = 2;
+	t->emission[3] = 1;
+	publish(g, wide, &wideParams);
+	GiPixelParams walk = p;
+	double cx = 0;
+	for (int step = 0; step <= 28; step++) {
+		cx = 22 + .25 * step;
+		walk.grid = (simd_float4){(float)-cx, -32.5f, -31.0f, big};
+		plResolve(s, g, enc, scene, depth, &walk, (uint32_t)(5000 + step), step == 0);
+	}
+	enum { ALONG = 12 * 16 + 1 };
+	simd_float4 wp[ALONG], wn[ALONG], wl[ALONG];
+	for (int i = 0; i < ALONG; i++) {
+		wp[i] = (simd_float4){(float)(cx + 2 + i / 16.0) + walk.grid.x, 32.3f + walk.grid.y, 37 + walk.grid.z, 0};
+		wn[i] = (simd_float4){0, 0, -1, 0};
+	}
+	plProbe(enc, dir, currentTranslucentVolume, (simd_float4){walk.grid.x, walk.grid.y, walk.grid.z, 0}, wp, wn, ALONG, wl);
+	double stepW = 0, stepL = 0;
+	int lit = 0;
+	for (int i = 1; i < ALONG; i++) {
+		stepW = fmax(stepW, fabs(wl[i].w - wl[i - 1].w));
+		if (wl[i].w > .01 && wl[i - 1].w > .01 && wl[i].x > 0) {
+			stepL = fmax(stepL, fabs(wl[i].x - wl[i - 1].x) / wl[i].x);
+			lit++;
+		}
+	}
+	printf("PANE long glass wall from 2 to 14 blocks off the camera: largest step every 1/16 block, weight %.3f, light %.2f%% (%d steps "
+	       "lit); weight at 2 blocks %.2f, at 14 %.2f\n", stepW, 100 * stepL, lit, wl[0].w, wl[ALONG - 1].w);
+	check(lit > 40 && stepW <= .05 && stepL <= .03, "no step along a uniform glass wall");
+	free(wide);
 }
 // The CPU's light for face `face` at grid-local q read as the volume is read there: the trilinear blend of the texel centres
 // around q, open cells only, renormalised (giTranslucentLight divides by the blended validity). False if a corner is left out.
@@ -275,6 +431,28 @@ static void paneLightTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 	check(darkWeight > .999, "the pane's dark side takes the traced light, not the raster's (which vanilla's flood fill makes its lit side's)");
 	check(darkest <= 1e-6 + wallDark[0] && darkest <= .01 * litMean, "the pane's dark side is as dark as the wall beside it");
 	for (int i = 0; i < PL_POINTS; i++) check(lit[i].w > .999, "the pane's lamp side takes the traced light");
+	if (!plBase()) {
+		// at night the raster's sky share is the moon's and its block share the lamp's flood fill, alike on both sides: the dark
+		// side takes the moon's share alone, the lamp side that and its traced light in the block share's part
+		simd_float4 moon[PL_POINTS], lamp[PL_POINTS], dl[PL_POINTS], ll[PL_POINTS], darkLit[PL_POINTS], litLit[PL_POINTS];
+		for (int i = 0; i < PL_POINTS; i++) {
+			moon[i] = (simd_float4){.002f, .0025f, .004f, 0};
+			lamp[i] = (simd_float4){.06f, .045f, .03f, 0};
+			dl[i] = dark[i] * .9f;
+			ll[i] = lit[i] * .9f;
+		}
+		plSky(enc, dl, moon, lamp, PL_POINTS, darkLit);
+		plSky(enc, ll, moon, lamp, PL_POINTS, litLit);
+		double darkWorst = 0, litLeast = 1e9;
+		for (int i = 0; i < PL_POINTS; i++) {
+			darkWorst = fmax(darkWorst, plLuma(darkLit[i]) / plLuma(moon[i]));
+			litLeast = fmin(litLeast, (plLuma(litLit[i]) - plLuma(moon[i])) / plLuma(ll[i]));
+		}
+		printf("PANE at night, with the raster's moon and lamp shares: dark side %.3f of the moon's share, lamp side's traced light kept "
+		       "%.3f\n", darkWorst, litLeast);
+		check(darkWorst <= 1.001, "at night a pane's dark side takes no lamp light, only the moon's share");
+		check(litLeast >= .9, "at night a pane's lamp side takes its traced light");
+	}
 	check(worst < .03, "the pane's lamp side is the CPU's light, read as the volume is read");
 	check(worstFace < .05, "the pane's lamp side gets the light an opaque face in its place gets");
 	// faces that are not a pane's: on a block face (a glass block, ice) and at 6/16 (a nether portal)
@@ -434,6 +612,7 @@ static void paneLightTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 	printf("PANE sun alone on the window's outside: the volume brings %.2e (the author's sun stays, with his shadow map)\n", sun);
 	check(sun <= 1e-6, "the volume brings panes no direct sun, which stays the author's");
 	plWalk(s, g, enc, scene, depth, p, gp, dir);
+	plDaylight(s, g, enc, scene, depth, p, cells, gp, dir);
 	mc_gipixel_pane_light(s, 0);
 }
 static void plCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, const char *label) {

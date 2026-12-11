@@ -279,10 +279,59 @@ public final class ShadeTerrain {
 			giNow(true, translucentBits);
 		}
 		if (!o.isDone() || !t.isDone()) return false;
-		if (o.join() != 0 && t.join() != 0) return true;
+		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join());
 		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
 		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
 		return false;
+	}
+
+	private static volatile boolean giPairing, giPaired;
+	private static int giPairedSeen = -1, giTracerFrames;
+
+	/**
+	 * (experimental path-traced GI) Before tracing starts: the GI stage's pipeline for every layout the plain stage has met so
+	 * far, and again each time it meets more, built in the background (mco_shade_prewarm, as the prewarm rounds build them),
+	 * while the frames stay on the plain stage; tracing starts once the tracer's own preparation has finished and this has
+	 * caught up with the layouts met. Without it the first traced frames built each on the render thread as the world filled
+	 * in (in game with Metal's cache cold 20 to 52 of them, 1 to 8 s of hitches). Once tracing has started, a layout met later
+	 * is built in the frame, as before. With the warm-up's test switch off (GiWarmUp), true at once, as before.
+	 */
+	private static boolean giPipelinesReady(long opaque, long translucent) {
+		if (giPaired || !mcopt.metal.shade.GiWarmUp.terrainGate()) return true;
+		int seen;
+		try {
+			seen = shadeSeen != null ? (int) shadeSeen.invokeExact() : 0;
+		} catch (Throwable t) {
+			return true;
+		}
+		if (giPairing) return false;
+		boolean tracer = mcopt.metal.shade.ShadePixelGi.tracerReady();
+		giTracerFrames = tracer ? giTracerFrames + 1 : 0;
+		// (a world still streaming in can keep meeting layouts: two seconds after the tracer is ready, tracing starts anyway)
+		if (seen != giPairedSeen && !(giPairedSeen >= 0 && giTracerFrames > 120)) {
+			giPairing = true;
+			int round = seen;
+			long t0 = System.nanoTime();
+			Runnable task = () -> {
+				int built = 0;
+				try {
+					built += (int) shadePrewarm.invokeExact(own, opaque, 0, ShadeConfig.HDR ? 1 : 0);
+					built += (int) shadePrewarm.invokeExact(own, translucent, 1, ShadeConfig.HDR ? 1 : 0);
+				} catch (Throwable t) {
+					System.out.println("[mcopt] shade: own terrain's path-tracing pipelines not prebuilt: " + t);
+				}
+				System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines built in the background for %d layouts met: %d in %.1f s",
+					round, built, (System.nanoTime() - t0) / 1e9));
+				giPairedSeen = round;
+				giPairing = false;
+			};
+			if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+			return false;
+		}
+		if (!tracer) return false;
+		giPaired = true;
+		System.out.println("[mcopt] shade: tracing starts with own terrain's path-tracing pipelines built for " + seen + " layouts");
+		return true;
 	}
 
 	private static CompletableFuture<Long> giStart(boolean translucent, int bits) {

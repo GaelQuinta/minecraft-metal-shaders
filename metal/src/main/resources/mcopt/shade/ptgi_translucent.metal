@@ -84,9 +84,7 @@ kernel void gi_translucent_volume(
     constant float &leafShare [[buffer(17), function_constant(GI_LEAF_LIGHT)]],
     texture3d<half, access::read_write> light [[texture(0)]], texture3d<half, access::read_write> count [[texture(1)]],
     texture3d<half, access::read> lastLight [[texture(2)]], texture3d<half, access::read> lastCount [[texture(3)]],
-    constant int4 &box [[buffer(19)]], uint3 tid [[thread_position_in_grid]]) {
-	// box: the corner of the texels dispatched (all n³ but with bit 3, where only those within 11 blocks of the camera are)
-	uint3 id = tid + uint3(box.xyz);
+    uint3 id [[thread_position_in_grid]]) {
 	uint n = v.size.x;
 	if (any(id >= uint3(n))) return;
 	uint side = uint(p.grid.w);
@@ -99,21 +97,27 @@ kernel void gi_translucent_volume(
 	                       nullptr, nullptr, nullptr, nullptr, nullptr};
 	if (GI_LEAF_LIGHT) sampler.leafTransmit = leafShare;
 	float3 origin = float3(cell) + .5;
-	if (all(tid == 0)) light.write(half4(half3(float3(v.origin.xyz)), (v.shift.w & 4) ? 2 : 1), uint3(0, 0, 6 * n));
+	if (all(id == 0)) light.write(half4(half3(float3(v.origin.xyz)), (v.shift.w & 4) ? 2 : 1), uint3(0, 0, 6 * n));
 	// The slices after the corner's: 1 where the cell is a glass block (giGlassBlockFace, ptgi_guides.metal), every frame.
 	light.write(half4(giTranslucentGlass(cells, side, cell, glassIds) == 1u ? 1 : 0, 0, 0, 0), uint3(id.x, id.y, 6 * n + 1 + id.z));
 	// Bit 3 (glass alone reads the volume, and no young prior): a texel with no glass block or pane within one cell is read
 	// by no glass face (a pane's face reads its own cell and the cells beside it, a block's face the cells around the one in
-	// front of it), so it is not estimated: 0 with a validity of 0, as a solid cell. The stage then costs in proportion to the
-	// glass in range.
-	// Glass faces read the volume only within GI_PANE_FAR (8) blocks of the camera (giTranslucentFaceLight): a texel more than
-	// ten blocks off it on an axis is not looked at either.
-	bool far = false;
+	// front of it), nor one more than ten blocks off the camera on an axis (glass faces read the volume only within
+	// GI_PANE_FAR, 8 blocks, giTranslucentFaceLight). It is not estimated: all six faces 0 with a validity and a count of 0,
+	// every frame, so it holds nothing stale when it is needed again (then all six faces are estimated at once). The stage
+	// then costs in proportion to the glass near the camera.
 	if (v.shift.w & 8) {
 		float3 off = abs(origin + p.grid.xyz);
-		far = true;
+		bool far = true;
 		for (int k = 0; k < 27 && far && max3(off.x, off.y, off.z) <= 10.5; k++)
 			far = giTranslucentGlass(cells, side, cell + int3(k % 3, (k / 3) % 3, k / 9) - 1, glassIds) == 0u;
+		if (far || !open) {
+			for (uint face = 0; face < 6; face++) {
+				light.write(half4(0), uint3(id.x, id.y, id.z + face * n));
+				count.write(half4(0), uint3(id.x, id.y, id.z + face * n));
+			}
+			return;
+		}
 	}
 	bool anew = v.origin.w == 1;
 	// The volume moved with the camera: this texel's estimates come over from where it lay in the last volume, if it did.
@@ -133,11 +137,12 @@ kernel void gi_translucent_volume(
 		for (uint face = 0; face < 6; face++) held += dot(float3(light.read(uint3(id.x, id.y, id.z + face * n)).rgb), float3(.2126, .7152, .0722));
 		anew = giTranslucentEdited(v, origin, held / 6);
 	}
-	bool every = anew || v.origin.w == 2;
+	// (bit 3: a texel just come near glass or the camera holds counts of 0, see above; it estimates all six faces at once)
+	bool every = anew || v.origin.w == 2 || ((v.shift.w & 8) && count.read(id).r == 0.0h);
 	uint first = every ? 0u : (v.size.y + place) % 6u, last = every ? 6u : first + 1u;
 	for (uint face = first; face < last; face++) {
 		uint3 at = uint3(id.x, id.y, id.z + face * n);
-		if (!open || far) {
+		if (!open) {
 			light.write(half4(0), at);
 			count.write(half4(0), at);
 			continue;

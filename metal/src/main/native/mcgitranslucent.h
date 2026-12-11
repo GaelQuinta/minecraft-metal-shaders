@@ -170,16 +170,7 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 	[c setTexture:carry ? fromLight : s->translucentSpare[0] atIndex:2];
 	[c setTexture:carry ? fromCount : s->translucentSpare[1] atIndex:3];
 	[c setTexture:s->environment ?: s->material atIndex:22];
-	// Glass alone reads it (bit 3): only the texels within 11 blocks of the camera, where a glass face reads them (the faces
-	// fade out by 8 blocks, giTranslucentFaceLight, and read a cell beyond theirs); the rest are neither estimated nor carried.
-	simd_int4 box = {0, 0, 0, 0};
-	int span = n;
-	if (v.shift.w & 8) {
-		span = MIN(n, 23);
-		for (int k = 0; k < 3; k++) box[k] = MIN(MAX((int)floorf(-p->grid[k]) - local[k] - 11, 0), n - span);
-	}
-	[c setBytes:&box length:sizeof(box) atIndex:19];
-	[c dispatchThreads:MTLSizeMake((NSUInteger)span, (NSUInteger)span, (NSUInteger)span) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
+	[c dispatchThreads:MTLSizeMake((NSUInteger)n, (NSUInteger)n, (NSUInteger)n) threadsPerThreadgroup:MTLSizeMake(4, 4, 4)];
 	[c endEncoding];
 	[c release];
 	return s->translucentLight;
