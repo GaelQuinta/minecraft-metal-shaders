@@ -389,11 +389,13 @@ kernel void gi_pixel_trace(
     texture2d<half, access::read> youngHistory [[texture(23), function_constant(GI_YOUNG_SCHEDULE)]],
     texture2d<uint, access::write> youngTally [[texture(24), function_constant(GI_YOUNG_SCHEDULE)]],
     constant GiCacheArgs &cache [[buffer(26), function_constant(GI_CACHE_DEPOSIT)]],
+    texture2d<uint, access::write> cacheRecord [[texture(25), function_constant(GI_CACHE_RECORDS)]],
     uint2 lane [[thread_position_in_grid]]) {
 	// GI_BOUNCE_PASS (mcopt.shade.ptgi.test.bounceScale): a thread per texel of this frame's bounce lattice; it writes that
 	// texel's bounce sample and the bounce light that could not be one (into radiance, times the cycle), nothing else.
 	const uint bounceCycle = GI_BOUNCE_SPLIT || GI_BOUNCE_PASS ? giBounceCycle(p) : 1u;
-	const uint2 xy = GI_BOUNCE_PASS ? giBounceTexel(lane, bounceCycle, p.control.z) : lane;
+	const uint bounceFrame = GI_BOUNCE_SPLIT || GI_BOUNCE_PASS ? giBounceFrame(p, p.control.z) : 0u;
+	const uint2 xy = GI_BOUNCE_PASS ? giBounceTexel(lane, bounceCycle, bounceFrame) : lane;
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
@@ -520,8 +522,11 @@ kernel void gi_pixel_trace(
 	float3 cacheLamp = 0; // GI_CACHE_DEPOSIT: the next-event share of light, for the light cache's lamp part
 	// GI_CACHE_BOUNCE: this 8x8 tile's first-bounce vertices trace on this frame and refresh their nodes (one tile in
 	// bounceRefresh a frame, turning with the frame)
+	// (GI_BOUNCE_PASS: by the tile of its packed threads, whose SIMD groups trace together, not the lattice texels' own)
+	const uint2 refreshTile = (GI_BOUNCE_PASS ? lane : xy) >> 3;
 	bool cacheRefresh = GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE &&
-	                    (giHash((xy.x >> 3) | ((xy.y >> 3) << 16)) + p.control.z) % max(cache.bounceRefresh, 1u) == 0;
+	                    (giHash(refreshTile.x | (refreshTile.y << 16)) + p.control.z) % max(cache.bounceRefresh, 1u) == 0;
+	uint2 cacheKept = 0; // GI_CACHE_RECORDS: the key this receiver's deposit went to and its paths, for the reuse pass
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -541,7 +546,8 @@ kernel void gi_pixel_trace(
 		// (the bounce pass: random numbers apart from the direct pass's, and its own sequence, a step each time the texel
 		// traces bounce, so that a texel's bounce directions keep the sequence's spread)
 		if (GI_BOUNCE_PASS) rng = giHash(rng ^ 0x6a09e667u);
-		const uint sequenceFrame = GI_BOUNCE_PASS ? p.control.z / bounceCycle : p.control.z;
+		const uint sequenceFrame = GI_BOUNCE_PASS ? (bounceFrame / bounceCycle) * (bounceFrame != p.control.z ? 2u : 1u) +
+		                                            (bounceFrame != p.control.z ? p.control.z & 1u : 0u) : p.control.z;
 		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, sequenceFrame} : giPathBudget(xy,sequenceFrame,p.control.x);
 		uint samples = budget.count;
 		// GI_YOUNG_PATHS: more paths on a young history, on indices of their own (pathIndex); GI_YOUNG_SKIP: none on
@@ -555,7 +561,9 @@ kernel void gi_pixel_trace(
 		    (p.moverBounds[86].w == 0 || float(giHash((xy.x >> 3) * 73856093u ^ (xy.y >> 3) * 19349663u ^ p.control.z * 83492791u) >> 8) * (1. / 16777216.) <
 		                                     -p.moverBounds[86].w))
 			samples += GI_YOUNG_EXTRA * budget.count;
-		if (GI_YOUNG_SKIP && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
+		// (GI_BOUNCE_PASS: never; a settled texel's bounce sample lends to its neighbours on the frames it skips, and its own
+		// turn on the lattice, which turns every second frame then, falls on one of its traced frames)
+		if (GI_YOUNG_SKIP && !GI_BOUNCE_PASS && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
 		    changes.minimum.w <= 0 && changes.emitterMinimum.w <= 0 && all(abs(velocity - rasterJitter) < 1. / 64.) &&
 		    (((xy.x >> 3) + (xy.y >> 3) + p.control.z) & 1u) != 0) { // (whole 8x8 tiles, as SIMD groups trace together)
 			youngSkipped = true;
@@ -577,7 +585,9 @@ kernel void gi_pixel_trace(
 			// there would not serve another receiver: with bounce samples reused, the bounces find the patch alone, and
 			// where there is one they are not aimed at the openings either, which would take half of them off the patch
 			// (the daylit fixture rooms: a third less noise with the aim, half without it).
-			if (GI_HAS_RESERVOIRS && reservoirs) {
+			// GI_BOUNCE_SPLIT (the direct pass): the sun at the path's first hit is the direct pass's (giPixelIncoming's
+			// segments), so no bounce sample holds it and this receiver keeps its window.
+			if (GI_HAS_RESERVOIRS && reservoirs && !GI_BOUNCE_SPLIT) {
 				if (sunWindow.span.x > 0) aperture = {};
 				sunWindow = {};
 			}
@@ -756,7 +766,8 @@ kernel void gi_pixel_trace(
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
-		if (GI_CACHE_DEPOSIT) {
+		// (GI_BOUNCE_PASS: its light reaches the receiver through the reuse pass, which adds it to the direct pass's deposit)
+		if (GI_CACHE_DEPOSIT && !GI_BOUNCE_PASS) {
 			// The light cache (ptgi_cache.metal): this receiver's paths, before its albedo, go to the lattice node nearest it, the
 			// next-event share as lamp light and the rest as onward light. Not from a sheet, an entity or leaves passing light
 			// (their receiving side changes), a texel that traced nothing, one whose sampled light an entity shadowed, under
@@ -770,7 +781,8 @@ kernel void gi_pixel_trace(
 			if (deposit && cells[giIndex(uint3(solid), side)].albedo.w == 1) at[axis] = float(solid[axis] + (rasterNormal[axis] > 0 ? 1 : 0));
 			GiCachePlace place;
 			if (deposit && giCachePlace(at, rasterNormal, place)) key = giCacheKey(cache, place, int(round(place.u)), int(round(place.v)));
-			giCacheDeposit(cache, key, max(cacheLamp, 0.0), max(light - cacheLamp, 0.0), daylight, float(samples));
+			if (giCacheDeposit(cache, key, max(cacheLamp, 0.0), max(light - cacheLamp, 0.0), daylight, float(samples)) && reservoirs)
+				cacheKept = uint2(key, samples);
 		}
 		const float3 luminance = float3(.2126, .7152, .0722);
 		if (!GI_BOUNCE_PASS && GI_DIMENSIONS && p.sky.w > 1.5) {
@@ -799,11 +811,11 @@ kernel void gi_pixel_trace(
 	if (GI_BOUNCE_PASS) {
 		// The bounce light that could not be a sample (a first hit on an entity, a sheet, leaves passing light or a metal)
 		// counts on this texel alone, so it stands for the cycle's other frames as well; alpha its daylight share.
-		if (reservoirs) {
-			radiance.write(half4(half3(giStoredRadiance(light * float(bounceCycle))), half(1. - lampShare)), xy);
-			bouncePoint.write(foundPoint, xy);
-			bounceLight.write(foundLight, xy);
-		}
+		// The sample is written on every lattice texel, empty where the receiver keeps its whole path: the direct pass
+		// leaves the lattice's texels to this pass.
+		if (reservoirs) radiance.write(half4(half3(giStoredRadiance(light * float(bounceCycle))), half(1. - lampShare)), xy);
+		bouncePoint.write(foundPoint, xy);
+		bounceLight.write(foundLight, xy);
 		return;
 	}
 	if ((p.movers.w & 1u) != 0) {
@@ -826,8 +838,9 @@ kernel void gi_pixel_trace(
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
 		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
 	}
-	// (GI_BOUNCE_SPLIT: a lattice texel's sample is the bounce pass's)
-	if (GI_HAS_RESERVOIRS && !(GI_BOUNCE_SPLIT && reservoirs && giBounceOn(int2(xy), bounceCycle, p.control.z))) {
+	if (GI_CACHE_RECORDS) cacheRecord.write(uint4(cacheKept, 0, 0), xy);
+	// (GI_BOUNCE_SPLIT: a lattice texel's sample is the bounce pass's, also where this pass skipped the texel)
+	if (GI_HAS_RESERVOIRS && !(GI_BOUNCE_SPLIT && giBounceOn(int2(xy), bounceCycle, bounceFrame))) {
 		bouncePoint.write(foundPoint, xy);
 		bounceLight.write(foundLight, xy);
 	}

@@ -15,6 +15,7 @@ typedef struct {
 struct GiReservoirs {
 	id<MTLTexture> traced, foundPoint, foundLight; // the path kernel's light and bounce sample
 	id<MTLTexture> residual; // mcgibounce.h: the bounce pass's light that was no sample, made on its first frame
+	id<MTLTexture> cacheRecord; // mcgicache.h: per texel the light cache key the path kernel deposited to and its paths
 	id<MTLTexture> point[2], light[2], receiver[2]; // only with a count to keep
 	int w, h, read;
 	bool ready; // last frame wrote the set this one reads
@@ -30,8 +31,8 @@ enum { GI_RESERVOIR_DEFAULT_CAP = 0, GI_RESERVOIR_DEFAULT_RADIUS = 24, GI_RESERV
 
 static void giReservoirsReleaseImages(struct GiReservoirs *r) {
 	if (!r) return;
-	[r->traced release]; [r->foundPoint release]; [r->foundLight release]; [r->residual release];
-	r->traced = r->foundPoint = r->foundLight = r->residual = nil;
+	[r->traced release]; [r->foundPoint release]; [r->foundLight release]; [r->residual release]; [r->cacheRecord release];
+	r->traced = r->foundPoint = r->foundLight = r->residual = r->cacheRecord = nil;
 	for (int i = 0; i < 2; i++) {
 		[r->point[i] release]; [r->light[i] release]; [r->receiver[i] release];
 		r->point[i] = r->light[i] = r->receiver[i] = nil;
@@ -77,6 +78,15 @@ static bool giReservoirsEnsure(GiPixel *s) {
 	r->w = s->w, r->h = s->h;
 	if (!ok) giReservoirsReleaseImages(r);
 	return ok;
+}
+// The light cache's records (giCacheRecords in ptgi_cache.metal), made on the first frame that has both.
+static id<MTLTexture> giReservoirsCacheRecord(GiPixel *s) {
+	struct GiReservoirs *r = s->reservoirs;
+	if (!r || !r->traced) return nil;
+	if (!r->cacheRecord)
+		r->cacheRecord = giPixelTexture(s, MTLPixelFormatRG32Uint, s->w, s->h, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+		                                @"GI light cache deposit of each receiver");
+	return r->cacheRecord;
 }
 // After the trace: the reuse pass in its own encoder, timed with the trace. history: last frame's reservoirs may be
 // read (no reset, no emitter or lighting change); geometry: this frame's edit, marked on its publication frame. Both
@@ -124,6 +134,11 @@ static bool giReservoirsResample(GiPixel *s, GiScene *g, id<MTLCommandBuffer> cb
 		}
 		[c setTexture:s->raw atIndex:13];
 		if (residual) [c setTexture:residual atIndex:14]; // (mcgibounce.h: the lattice-aware variant)
+		// The light cache (mcgicache.h): the reuse adds each receiver's bounce to the deposit the path kernel recorded.
+		if (pass->flags & GI_RAY_LIGHT_CACHE) {
+			giCacheBind(s, c, 25);
+			[c setTexture:r->cacheRecord atIndex:15];
+		}
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 		r->passes++;
 	}

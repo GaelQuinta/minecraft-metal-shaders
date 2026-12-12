@@ -417,6 +417,8 @@ public final class GiWarmUp {
 		}
 		int young = 3 << 19; // (GI_WARM_YOUNG and GI_WARM_YOUNG_SKIP: both parts, as the row turns them on)
 		sets.add((features & young) != 0 ? features & ~young : features | young);
+		// (the bounce light's resolution, a trial: its pipelines the other way while its row is shown)
+		if (ShadeExperimental.PTGI_DEV || System.getProperty(ShadePixelGi.BOUNCE_SCALE) != null) sets.add(features ^ 1 << 29);
 		int current = ShadeGiQuality.level();
 		for (int l = GiBudget.ULTRA; l >= GiBudget.PERFORMANCE; l--) if (l != current) sets.add(features(l));
 		return sets.stream().mapToInt(Integer::intValue).toArray();

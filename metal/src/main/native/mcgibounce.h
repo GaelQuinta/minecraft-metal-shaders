@@ -9,9 +9,12 @@
 // function constant 80) over the lattice only, with its threads packed so that a SIMD group's lanes all trace, and then
 // the direct pass (GI_RAY_BOUNCE_SPLIT, 79) over every texel. The bounce pass hands its first bounce to bounce sample
 // reuse (mcgireservoirs.h, which the switch turns on), and the reuse pass's lattice-aware variant (79 as well) gives each
-// texel off the lattice the bounce of the lattice texels around it on its surface. Not with the light cache, the
-// remembered bounces, light subpaths, path reuse, the reference image, reservoirs kept between frames or the young paths'
-// skip: the switch then does nothing. Off, nothing is compiled, allocated or encoded. Shaders: ptgi_transport_types.metal (the lattice),
+// texel off the lattice the bounce of the lattice texels around it on its surface. With the light cache (mcgicache.h) the
+// bounce pass reads and feeds the cache's bounce part at its first bounce vertices (refreshing by the tiles of its packed
+// threads) and the reuse pass adds each receiver's bounce to the deposit the direct pass recorded. Not with the
+// remembered bounces, light subpaths, path reuse, the reference image or reservoirs kept between frames: the switch then
+// does nothing. With the young paths' skip (its switch's bit 2) the lattice turns every second frame (moverBounds[80].w is
+// then the cycle negated, giBounceFrame) and the bounce pass does not skip. Off, nothing is compiled, allocated or encoded. Shaders: ptgi_transport_types.metal (the lattice),
 // ptgi_pixel.metal, ptgi_integrator.metal (segments), ptgi_reservoirs.metal.
 // Timing (mcgitiming.h): both passes are dispatched in the trace's own encoder, and the reuse pass in its own, both stamped
 // as GI_TIME_TRACE, so the readout's trace covers the bounce pass, the direct pass and the reuse, each counted once.

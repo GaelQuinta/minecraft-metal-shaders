@@ -62,6 +62,8 @@
 //                     reads its output (mc_gipixel_metalfx_upscale: 1 feeds the light without its albedo, 2 with it);
 //                     GI_METALFX_JITTER=<x>,<y> gives it that jitter in trace texels instead of the grid's mean offset
 // GI_TRY=<mask>       run: ORs mask<<24 into control.x as check.m does. compare: side B has the bits, side A has none
+// GI_CLASS_MEANS=1   compare: also the paired raw difference over 32 texel classes (place in a 4x4 block, 8x8 tile parity),
+//                     the worst class's z and relative change: a lattice's per-texel bias that keeps the image's mean
 // GI_BOUNCES=<n>      at most n diffuse bounces instead of the captured setting (GI_SPP sets whole paths per texel)
 // GI_SEED=<n>         frame f uses sequence n+f instead of the captured one, for repeated statistics
 // GI_FRAMES=<n>       truncate, or extend by repeating the last frame's camera, guides, draws and lights
@@ -1104,6 +1106,8 @@ static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, 
 	if (sides > 1 && getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(side[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	// GI_BOUNCE_SCALE_B=<percent>: side B's mcopt.shade.ptgi.test.bounceScale
 	if (sides > 1 && getenv("GI_BOUNCE_SCALE_B")) mc_gipixel_bounce_scale(side[1].s, atoi(getenv("GI_BOUNCE_SCALE_B")));
+	// GI_LIGHT_CACHE_B=<0, 1 or 3>: side B's light cache (GI_LIGHT_CACHE sets both)
+	if (sides > 1 && getenv("GI_LIGHT_CACHE_B")) mc_gipixel_light_cache(side[1].s, atoi(getenv("GI_LIGHT_CACHE_B")), 1);
 	for (int f = 0; f < frames; f++) {
 		@autoreleasepool {
 			FrameResult result[2] = {};
@@ -1681,6 +1685,202 @@ static int modeCacheError(Replay *r, NSString *dir) {
 	captureClose(&c);
 	return 0;
 }
+// cachesettle: is the light cache's bounce part (GI_LIGHT_CACHE_STATE, default 3) as bright as the path it stands in
+// for, once settled and while it fills? The captured last frame held: a converged reference with the cache off
+// (GI_CACHE_REFERENCE frames, 1024) and one at a single bounce (GI_SETTLE_ONE, 256) that splits the texels by the share
+// of their light that comes past the first bounce, the part the cache can change (deep: GI_SETTLE_DEEP, 0.3, or more).
+// Then GI_SETTLE_RUNS (4) pairs of runs of GI_SETTLE_FRAMES (600) frames from a history reset, the cache off and then on
+// from an empty table (as after path tracing is switched back on in the game: the tracer and its table are made anew),
+// on equal sequences. Prints the settled ratio on/off and each side against the reference (frames GI_SETTLE_FROM, 300,
+// on), raw and filtered, with standard errors from 30-frame batches, then the ratio's course from the reset in windows of
+// 8 frames and the first frame from which every window stays within 1% of the settled ratio (time to settle).
+enum { SETTLE_ALL, SETTLE_DEEP, SETTLE_SHALLOW, SETTLE_CLASSES };
+static int modeCacheSettle(Replay *r, NSString *dir) {
+	Capture c;
+	captureOpen(&c, dir);
+	uint32_t tries = (getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0) << 24;
+	RunSpec spec = {0, tries, 1000000, false};
+	spec.hold = c.frames;
+	RunCheck rc = {0};
+	Side side;
+	sideOpen(r, &side, NULL, nil);
+	int state = (int)envNumber("GI_LIGHT_CACHE_STATE", 3);
+	mc_gipixel_light_cache(side.s, 0, 1);
+	int refFrames = (int)envNumber("GI_CACHE_REFERENCE", 1024), oneFrames = (int)envNumber("GI_SETTLE_ONE", 256), f = 0, texels = 0;
+	double *ref = NULL, *one = NULL, *half = NULL; // (half: the reference's first half, which alone sorts the texels)
+	char *bounces = getenv("GI_BOUNCES") ? strdup(getenv("GI_BOUNCES")) : NULL;
+	for (int pass = 0; pass < 2; pass++) {
+		int frames = pass ? oneFrames : refFrames;
+		if (pass) setenv("GI_BOUNCES", "1", 1);
+		for (int i = 0; i < frames; i++) @autoreleasepool {
+			spec.resetNow = i == 0;
+			FrameResult result = sideFrame(r, &side, &c, f++, &spec, &rc);
+			texels = result.w * result.h;
+			if (!ref) ref = calloc(texels, sizeof(double)), one = calloc(texels, sizeof(double)), half = calloc(texels, sizeof(double));
+			const _Float16 *v = result.raw.bytes;
+			double *to = pass ? one : i < frames / 2 ? half : ref;
+			for (int k = 0; k < texels; k++) to[k] += v[4 * k + 3] > 0 ? cacheLuminance(v + 4 * k) / (pass ? frames : frames - frames / 2) : 0;
+			frameRelease(&result);
+		}
+	}
+	if (bounces) setenv("GI_BOUNCES", bounces, 1);
+	else unsetenv("GI_BOUNCES");
+	free(bounces);
+	double deepShare = envNumber("GI_SETTLE_DEEP", .3);
+	uint8_t *cls = calloc(texels, 1);
+	double refSum[SETTLE_CLASSES] = {0}, count[SETTLE_CLASSES] = {0};
+	for (int k = 0; k < texels; k++) {
+		if (ref[k] <= 0) {
+			cls[k] = 255;
+			continue;
+		}
+		cls[k] = half[k] > 0 && 1 - one[k] / half[k] >= deepShare ? SETTLE_DEEP : SETTLE_SHALLOW;
+		refSum[SETTLE_ALL] += ref[k], count[SETTLE_ALL]++;
+		refSum[cls[k]] += ref[k], count[cls[k]]++;
+	}
+	const char *names[SETTLE_CLASSES] = {"all", "deep", "shallow"}, *quantities[3] = {"raw", "filtered", "composed"};
+	printf("CACHE_SETTLE capture=%s texels=%d: deep (>= %.0f%% of the reference past the first bounce) %.1f%% of texels, %.1f%% of the light\n",
+	       dir.lastPathComponent.UTF8String, texels, 100 * deepShare, 100 * count[SETTLE_DEEP] / fmax(count[SETTLE_ALL], 1),
+	       100 * refSum[SETTLE_DEEP] / fmax(refSum[SETTLE_ALL], 1e-30));
+	int runs = (int)envNumber("GI_SETTLE_RUNS", 4), frames = (int)envNumber("GI_SETTLE_FRAMES", 600);
+	int from = (int)envNumber("GI_SETTLE_FROM", frames / 2);
+	// sums[((run * 2 + on) * frames + i) * SETTLE_CLASSES * 3 + class * 2 + filtered]
+	double *sums = calloc((size_t)runs * 2 * frames * SETTLE_CLASSES * 3, sizeof(double));
+#define SETTLE_AT(run, on, i, k, filtered) sums[((size_t)((run) * 2 + (on)) * frames + (i)) * SETTLE_CLASSES * 3 + (k) * 3 + (filtered)]
+	// The game's look: the composed frame GI_SETTLE_SHOT frames after the reset (185: 5 s at 37 frames a second), run 0 off
+	// and on and run 1 off (another sequence: the noise floor), as rms per pixel over the mean.
+	int shot = (int)envNumber("GI_SETTLE_SHOT", 185);
+	NSData *shots[3] = {nil, nil, nil};
+	id<MTLBuffer> stats = [side.s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+	memset(stats.contents, 0, 16);
+	mc_gipixel_light_cache_stats(stats);
+	for (int run = 0; run < runs; run++)
+		for (int on = 0; on < 2; on++) {
+			// (a frame with the cache off frees its table, so each run with it starts from an empty one)
+			mc_gipixel_light_cache(side.s, 0, 1);
+			spec.seed = 9000000;
+			@autoreleasepool {
+				FrameResult result = sideFrame(r, &side, &c, run * 2 + on, &spec, &rc);
+				frameRelease(&result);
+			}
+			mc_gipixel_light_cache(side.s, on ? state : 0, 1);
+			spec.seed = 2000000 + (long long)run * 100000;
+			for (int i = 0; i < frames; i++) @autoreleasepool {
+				spec.resetNow = i == 0;
+				FrameResult result = sideFrame(r, &side, &c, i, &spec, &rc);
+				const _Float16 *v = result.raw.bytes, *o = result.output.bytes;
+				for (int k = 0; k < texels; k++) {
+					if (cls[k] == 255) continue;
+					double raw = v[4 * k + 3] > 0 ? cacheLuminance(v + 4 * k) : 0, filtered = cacheLuminance(o + 4 * k);
+					SETTLE_AT(run, on, i, SETTLE_ALL, 0) += raw;
+					SETTLE_AT(run, on, i, SETTLE_ALL, 1) += filtered;
+					SETTLE_AT(run, on, i, cls[k], 0) += raw;
+					SETTLE_AT(run, on, i, cls[k], 1) += filtered;
+				}
+				if (i == shot && run < 2 && !(run == 1 && on) && result.colorBytes == 8) shots[run == 1 ? 2 : on] = [result.color retain];
+				// (the composed frame, whole: the mirrors and rough reflections that read the cache's first stage are in it)
+				if (result.colorBytes == 8) {
+					const _Float16 *col = result.color.bytes;
+					for (int k = 0; k < result.colorW * result.colorH; k++) SETTLE_AT(run, on, i, SETTLE_ALL, 2) += cacheLuminance(col + 4 * k);
+				}
+				frameRelease(&result);
+			}
+		}
+	mc_gipixel_light_cache(side.s, 0, 1);
+	const uint32_t *n = stats.contents;
+	double eligible = fmax((double)n[0] + n[1] + n[2], 1);
+	printf("CACHE_SETTLE first-bounce vertices that could read: %.1f%% read, %.1f%% traced on, %.1f%% refreshed\n", 100.0 * n[0] / eligible,
+	       100.0 * n[1] / eligible, 100.0 * n[2] / eligible);
+	mc_gipixel_light_cache_stats(nil);
+	[stats release];
+	if (shots[0] && shots[1] && shots[2]) {
+		const _Float16 *a = shots[0].bytes, *b = shots[1].bytes, *o = shots[2].bytes;
+		size_t pixels = shots[0].length / 8;
+		double mean = 0, on2 = 0, other2 = 0;
+		for (size_t k = 0; k < pixels; k++) {
+			double x = cacheLuminance(a + 4 * k), y = cacheLuminance(b + 4 * k), z = cacheLuminance(o + 4 * k);
+			mean += x / pixels;
+			on2 += (y - x) * (y - x) / pixels;
+			other2 += (z - x) * (z - x) / pixels;
+		}
+		printf("CACHE_SETTLE shot frame %d composed, rms per pixel over the mean against run 0 off: run 0 on %.4f, run 1 off (another sequence) %.4f\n",
+		       shot, sqrt(on2) / fmax(mean, 1e-30), sqrt(other2) / fmax(mean, 1e-30));
+	}
+	for (int k = 0; k < 3; k++) [shots[k] release];
+	// The settled ratios with standard errors from batches of 30 frames (the delta method on the batch sums).
+	for (int k = 0; k < SETTLE_CLASSES; k++)
+		for (int filtered = 0; filtered < 3; filtered++) {
+			if (filtered == 2 && k != SETTLE_ALL) continue;
+			enum { BATCH = 30 };
+			double on = 0, off = 0, b[2][1024];
+			int batches = 0;
+			for (int run = 0; run < runs; run++)
+				for (int i0 = from; i0 + BATCH <= frames && batches < 1024; i0 += BATCH, batches++) {
+					b[0][batches] = b[1][batches] = 0;
+					for (int i = i0; i < i0 + BATCH; i++) b[0][batches] += SETTLE_AT(run, 0, i, k, filtered), b[1][batches] += SETTLE_AT(run, 1, i, k, filtered);
+					off += b[0][batches], on += b[1][batches];
+				}
+			double ratio = on / fmax(off, 1e-30), meanOff = off / fmax(batches, 1), d2 = 0, e2[2] = {0}, refBatch = refSum[k] * BATCH;
+			for (int j = 0; j < batches; j++) {
+				double d = b[1][j] - ratio * b[0][j];
+				d2 += d * d;
+				for (int s = 0; s < 2; s++) e2[s] += (b[s][j] - off / batches * (s ? ratio : 1)) * (b[s][j] - off / batches * (s ? ratio : 1));
+			}
+			double se = batches > 1 ? sqrt(d2 / (batches - 1) / batches) / fmax(meanOff, 1e-30) : 0;
+			double seRef[2];
+			for (int s = 0; s < 2; s++) seRef[s] = batches > 1 ? sqrt(e2[s] / (batches - 1) / batches) / fmax(refBatch, 1e-30) : 0;
+			printf("CACHE_SETTLE settled %-7s %-8s frames %d-%d x%d runs: on/off %.4f +- %.4f (z %+.2f); off/reference %.4f +- %.4f; on/reference %.4f +- %.4f\n",
+			       names[k], quantities[filtered], from, frames - 1, runs, ratio, se, se > 0 ? (ratio - 1) / se : 0, off / batches / refBatch,
+			       seRef[0], on / batches / refBatch, seRef[1]);
+			// Each run alone: the cache's error lasts its window (128 frames), so batches within a run are not independent and
+			// the spread of the runs' own ratios is the honest measure (standard error over runs, a t with runs - 1 degrees).
+			double runRatio[64], sum = 0, sum2 = 0;
+			int used = 0;
+			printf("CACHE_SETTLE runs    %-7s %-8s on/off by run:", names[k], quantities[filtered]);
+			for (int run = 0; run < runs && run < 64; run++) {
+				double a = 0, c0 = 0;
+				for (int i = from; i < frames; i++) a += SETTLE_AT(run, 1, i, k, filtered), c0 += SETTLE_AT(run, 0, i, k, filtered);
+				runRatio[used] = a / fmax(c0, 1e-30);
+				sum += runRatio[used], sum2 += runRatio[used] * runRatio[used];
+				printf(" %.4f", runRatio[used++]);
+			}
+			double mean = used ? sum / used : 0, sd = used > 1 ? sqrt(fmax(sum2 - used * mean * mean, 0) / (used - 1)) : 0;
+			printf("; mean %.4f, standard error over runs %.4f\n", mean, used > 1 ? sd / sqrt(used) : 0);
+		}
+	// The course from the reset: windows of 8 frames, all runs together.
+	for (int k = 0; k < SETTLE_CLASSES; k++)
+		for (int filtered = 0; filtered < 3; filtered++) {
+			if (filtered == 2 && k != SETTLE_ALL) continue;
+			enum { WINDOW = 8 };
+			double settledOn = 0, settledOff = 0;
+			for (int run = 0; run < runs; run++)
+				for (int i = from; i < frames; i++) settledOn += SETTLE_AT(run, 1, i, k, filtered), settledOff += SETTLE_AT(run, 0, i, k, filtered);
+			double settled = settledOn / fmax(settledOff, 1e-30);
+			int windows = frames / WINDOW, settleAt = 0;
+			double lowest = INFINITY, highest = 0;
+			printf("CACHE_SETTLE course %-7s %-8s on/off by 8 frames:", names[k], quantities[filtered]);
+			for (int w = 0; w < windows; w++) {
+				double a = 0, b = 0;
+				for (int run = 0; run < runs; run++)
+					for (int i = w * WINDOW; i < (w + 1) * WINDOW; i++) a += SETTLE_AT(run, 1, i, k, filtered), b += SETTLE_AT(run, 0, i, k, filtered);
+				double ratio = a / fmax(b, 1e-30);
+				if (fabs(ratio - settled) > .01) settleAt = (w + 1) * WINDOW;
+				if (w * WINDOW < from) lowest = fmin(lowest, ratio), highest = fmax(highest, ratio);
+				if (w < 16 || w % 4 == 0) printf(" %d:%.3f", w * WINDOW, ratio);
+			}
+			printf("\nCACHE_SETTLE time %-7s %-8s settled %.4f, every window within 1%% of it from frame %d; before frame %d the window ratio ran %.3f to %.3f\n",
+			       names[k], quantities[filtered], settled, settleAt, from, lowest, highest);
+		}
+#undef SETTLE_AT
+	free(sums);
+	free(cls);
+	free(ref);
+	free(one);
+	free(half);
+	sideClose(&side);
+	captureClose(&c);
+	return 0;
+}
 static int modeStages(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
@@ -1750,8 +1950,8 @@ static int modeCompare(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
 	uint32_t mask = getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0;
-	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B") || getenv("GI_BOUNCE_SCALE_B"),
-	      "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders>, GI_YOUNG_TILES_B or GI_BOUNCE_SCALE_B");
+	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B") || getenv("GI_BOUNCE_SCALE_B") || getenv("GI_LIGHT_CACHE_B"),
+	      "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders>, GI_YOUNG_TILES_B, GI_BOUNCE_SCALE_B or GI_LIGHT_CACHE_B");
 	if (r->sourceB) printf("COMPARE side B runs the shaders in %s\n", getenv("GI_SHADERS_B"));
 	bool ok = compareMask(r, &c, dir.lastPathComponent, mask, getenv("GI_PASS") != NULL, envNumber("GI_REQUIRE_IDENTICAL", 0) != 0,
 	                      !getenv("GI_REBUILT"));
@@ -2374,6 +2574,7 @@ int main(int argc, char **argv) {
 		if (!strcmp(what, "shadertime")) return modeShaderTime(&r, dir);
 		if (!strcmp(what, "asbuild")) return modeAsBuild(&r, dir);
 		if (!strcmp(what, "cacheerror")) return modeCacheError(&r, dir);
+		if (!strcmp(what, "cachesettle")) return modeCacheSettle(&r, dir);
 		if (!strcmp(what, "energychroma")) return modeEnergyChroma(&r, dir);
 		if (!strcmp(what, "reference")) return modeReference(&r, dir);
 		if (!strcmp(what, "grid")) return modeGrid(&r, dir);

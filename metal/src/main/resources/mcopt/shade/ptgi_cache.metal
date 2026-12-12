@@ -29,7 +29,9 @@
 //
 // How it is fed (no extra rays in the trace): the diffuse trace adds each visible surface's estimate, its paths' light
 // before the albedo, to the node nearest its receiver (function constant 75, giCacheDeposit), lanes of a SIMD group that
-// fall on the same node adding theirs first. Readers list the nodes they read; gi_cache_feed, at the end of the frame,
+// fall on the same node adding theirs first. With bounce sample reuse the path kernel's light lacks the first bounce: the
+// reuse pass adds what it gives each receiver to that same deposit (GI_CACHE_RECORDS, giCacheDepositMore; until 11
+// December 2026 it was missing, and the mirrors' and rough reflections' reads lacked the bounced light). Readers list the nodes they read; gi_cache_feed, at the end of the frame,
 // gives each listed node a few paths of its own while it is young and one now and then once it is settled, from points
 // jittered within the node's square. The resolve (gi_cache_resolve, at the start of the frame) keeps each node a running
 // mean over a window of frames, never fewer than a least number of samples (mcgicache.h), starts nodes anew beside a
@@ -83,6 +85,10 @@ struct GiCacheArgs {
 };
 constant bool GI_CACHE_BOUNCE_SET [[function_constant(77)]];
 constant bool GI_CACHE_BOUNCE = is_function_constant_defined(GI_CACHE_BOUNCE_SET) && GI_CACHE_BOUNCE_SET;
+// With bounce sample reuse the path kernel's light lacks the first bounce, which the reuse pass gives each receiver: the
+// path kernel records per texel the key its deposit went to (0: none) and its paths, and the reuse pass adds the rest
+// there (giCacheDepositMore).
+constant bool GI_CACHE_RECORDS = GI_CACHE_DEPOSIT && GI_HAS_RESERVOIRS;
 constant uint GI_CACHE_NO_DEPOSITS = 1u; // the frame's light includes moving lights (a held torch): the trace adds nothing
 constant uint GI_CACHE_REFERENCE = 2u;   // the feed adds every listed node's paths to the reference sums (fixtures)
 constant float3 GI_CACHE_LUMINANCE = float3(.2126, .7152, .0722);
@@ -171,13 +177,16 @@ static void giCacheAdd(device GiCacheNode &n, float3 lamp, float3 onward, float 
 // this lane adds nothing). Lanes of the SIMD group with the same key add theirs together and one of them writes; a node
 // with `thin` samples or more takes the deposits of one frame in four (which does not depend on the light, so the mean
 // keeps its expectation).
-static void giCacheDeposit(constant GiCacheArgs &c, uint key, float3 lamp, float3 onward, float daylight, float count) {
-	bool pending = key != 0;
+// Returns whether this lane's sums went in (not thinned out, the table not full), so that what the bounce sample reuse
+// gives the receiver later in the frame can follow them (giCacheDepositMore).
+static bool giCacheDeposit(constant GiCacheArgs &c, uint key, float3 lamp, float3 onward, float daylight, float count) {
+	bool pending = key != 0, added = false;
 	while (pending) {
 		uint leader = simd_broadcast_first(key);
 		if (key == leader) {
 			float3 l = simd_sum(lamp), o = simd_sum(onward);
 			float d = simd_sum(daylight), n = simd_sum(count);
+			bool went = false;
 			if (simd_is_first()) {
 				uint slot = giCacheClaim(c, key);
 				if (slot != ~0u) {
@@ -186,7 +195,29 @@ static void giCacheDeposit(constant GiCacheArgs &c, uint key, float3 lamp, float
 					bool thinned = atomic_load_explicit(&node.count, memory_order_relaxed) >= c.thin &&
 					               (giHash(key ^ giHash(c.frame + 0x2545f491u)) & 3u) != 0;
 					if (!thinned) giCacheAdd(node, l, o, d, c.level, n);
+					went = !thinned;
 				}
+			}
+			added = simd_broadcast_first(went ? 1u : 0u) != 0;
+			pending = false;
+		}
+	}
+	return added;
+}
+// The rest of a receiver's light that its deposit above could not hold, added later in the frame to the same node without
+// samples of its own: with bounce sample reuse (GI_HAS_RESERVOIRS) the path kernel's light lacks the first bounce, which
+// the reuse pass gives the receiver (and with bounceScale also the bounce pass's residual). Only for a key whose deposit
+// went in this frame (the path kernel's record), so the node's mean is the whole light's.
+static void giCacheDepositMore(constant GiCacheArgs &c, uint key, float3 onward, float daylight) {
+	bool pending = key != 0;
+	while (pending) {
+		uint leader = simd_broadcast_first(key);
+		if (key == leader) {
+			float3 o = simd_sum(onward);
+			float d = simd_sum(daylight);
+			if (simd_is_first()) {
+				uint slot = giCacheFind(c, key);
+				if (slot != ~0u) giCacheAdd(c.nodes[slot], 0, o, d, c.level, 0);
 			}
 			pending = false;
 		}

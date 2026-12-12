@@ -69,8 +69,7 @@ enum { GI_CACHE_NODE_BYTES = 64 }; // GiCacheNode
 enum { GI_CACHE_NO_DEPOSITS = 1u, GI_CACHE_REFERENCE = 2u };
 typedef struct GiLightCache {
 	id<MTLBuffer> keys, nodes, list, sizes;
-	id<MTLComputePipelineState> resolve, sizer;
-	bool tried;
+	id<MTLComputePipelineState> resolve, sizer; // (the tracer's GiCacheBuild's, not retained here)
 	uint32_t buckets, frame;
 	simd_int4 origin;      // the grid's world corner and side it last resolved for (w 0: none yet)
 	uint64_t serial;       // the scene publication whose edits it answered
@@ -100,8 +99,6 @@ static void giCacheRelease(GiPixel *s) {
 	[k->nodes release];
 	[k->list release];
 	[k->sizes release];
-	[k->resolve release];
-	[k->sizer release];
 	free(k);
 	s->cache = NULL;
 }
@@ -139,6 +136,44 @@ static id<MTLComputePipelineState> giCachePipeline(GiPixel *s, NSString *name) {
 	if (!pipeline) fprintf(stderr, "[mcopt] GI light cache %s unavailable: %s\n", name.UTF8String, error.localizedDescription.UTF8String ?: "missing function");
 	return pipeline;
 }
+// The resolve and sizing pipelines, kept for the tracer's life (switching the cache off and on again builds nothing) and
+// built off the render thread at the urgent QoS (giUrgentQos, as a variant a frame is drawn without until it is ready); in
+// the fixtures (giRaySync) at once. Until both are ready the frame runs as with the switch off. Until 11 December 2026 they
+// were built on the render thread on the first frame with the switch on, and again after each switch off and on.
+typedef struct GiCacheBuild {
+	id<MTLComputePipelineState> resolve, sizer;
+	atomic_bool ready;
+} GiCacheBuild;
+static void giCacheBuildFree(GiPixel *s) {
+	GiCacheBuild *b = s->cacheBuild;
+	if (!b) return;
+	[b->resolve release];
+	[b->sizer release];
+	free(b);
+	s->cacheBuild = NULL;
+}
+static GiCacheBuild *giCacheBuildStart(GiPixel *s) {
+	if (s->cacheBuild) return s->cacheBuild;
+	GiCacheBuild *b = s->cacheBuild = calloc(1, sizeof(*b));
+	if (!b) return NULL;
+	if (giRaySync) {
+		b->resolve = giCachePipeline(s, @"gi_cache_resolve");
+		b->sizer = giCachePipeline(s, @"gi_cache_sizes");
+		atomic_store_explicit(&b->ready, true, memory_order_release);
+		return b;
+	}
+	if (!s->building) s->building = dispatch_group_create();
+	if (!s->building) return NULL;
+	// (mc_gipixel_free waits for s->building before giCacheBuildFree)
+	dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), ^{
+		@autoreleasepool {
+			b->resolve = giCachePipeline(s, @"gi_cache_resolve");
+			b->sizer = giCachePipeline(s, @"gi_cache_sizes");
+		}
+		atomic_store_explicit(&b->ready, true, memory_order_release);
+	});
+	return b;
+}
 // The frame's table, before the trace: allocated on first use, emptied when what it holds no longer applies, its
 // publication's edits answered and gi_cache_resolve encoded. False: no cache this frame (switch off, no memory, no pipeline).
 static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, const GiScene *g, GiEmitterEdit emitter,
@@ -147,16 +182,15 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 		giCacheRelease(s);
 		return false;
 	}
+	GiCacheBuild *build = giCacheBuildStart(s);
+	if (s->cache) s->cache->live = false;
+	if (!build || !atomic_load_explicit(&build->ready, memory_order_acquire) || !build->resolve || !build->sizer) return false;
 	GiLightCache *k = s->cache;
 	if (!k && !(k = s->cache = calloc(1, sizeof(*k)))) return false;
 	k->live = false;
 	k->cleared = false;
-	if (!k->tried) {
-		k->tried = true;
-		k->resolve = giCachePipeline(s, @"gi_cache_resolve");
-		k->sizer = giCachePipeline(s, @"gi_cache_sizes");
-	}
-	if (!k->resolve || !k->sizer) return false;
+	k->resolve = build->resolve;
+	k->sizer = build->sizer;
 	int side = (int)g->params.info[0];
 	uint32_t buckets = giCacheBuckets(side);
 	bool fresh = false;

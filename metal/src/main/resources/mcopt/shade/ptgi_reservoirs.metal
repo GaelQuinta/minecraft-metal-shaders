@@ -133,8 +133,10 @@ static float giReservoirTexel(float3 origin, constant GiPixelParams &p) {
 	return length(origin + p.grid.xyz) * 2. / (abs(p.projection[1][1]) * p.screen.w);
 }
 // The traced light plus the chosen sample's: carried is the sum of the weights it stands for, at its exact share.
+// bounce, when given: the added light per unit albedo (rgb) and its daylight luminance (w), for the light cache.
 static half4 giResampledLight(half4 base, float3 point, float3 leaving, float share, float carried, float3 origin, float3 reflectance,
-                              constant GiPixelParams &p, device const uint *cellStorage, constant GiAbsorbers &absorbers) {
+                              constant GiPixelParams &p, device const uint *cellStorage, constant GiAbsorbers &absorbers,
+                              thread float4 *bounce = nullptr) {
 	const float3 luminance = float3(.2126, .7152, .0722);
 	float3 added = 0;
 	if (carried > 0) {
@@ -149,6 +151,10 @@ static half4 giResampledLight(half4 base, float3 point, float3 leaving, float sh
 	float3 light = float3(base.rgb), extra = added * reflectance;
 	bool3 finite = (as_type<uint3>(extra) & 0x7f800000u) != 0x7f800000u;
 	extra = select(float3(0), extra, finite);
+	if (bounce) {
+		float3 kept = select(float3(0), added, finite && (as_type<uint3>(added) & 0x7f800000u) != 0x7f800000u);
+		*bounce = float4(kept, dot(kept, luminance) * share);
+	}
 	float before = dot(light, luminance), more = dot(extra, luminance);
 	float daylight = before * saturate(2. - float(base.a)) + more * share;
 	float lampShare = before + more > 0 ? saturate(1. - daylight / (before + more)) : 0.;
@@ -163,12 +169,16 @@ kernel void gi_bounce_resample(
     texture2d<float, access::read> foundPoints [[texture(5)]], texture2d<uint, access::read> foundLights [[texture(6)]],
     texture2d<half, access::write> radiance [[texture(13)]],
     texture2d<half, access::read> residual [[texture(14), function_constant(GI_BOUNCE_SPLIT)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_DEPOSIT)]],
+    texture2d<uint, access::read> cacheRecord [[texture(15), function_constant(GI_CACHE_DEPOSIT)]],
     uint2 xy [[thread_position_in_grid]]) {
 	int2 size = int2(p.screen.zw);
 	if (any(int2(xy) >= size)) return;
 	half4 base = traced.read(xy);
 	GiReservoir mine = giFoundReservoir(int2(xy), size, p, normals, depths, foundPoints, foundLights);
-	if (mine.count <= 0) {
+	// (GI_BOUNCE_SPLIT: also a texel the young paths' skip left out this frame, GI_YOUNG_SKIPPED, which takes no sample;
+	// its lattice texel's bounce sample still lends)
+	if (mine.count <= 0 || (GI_BOUNCE_SPLIT && abs(float(base.a) - GI_YOUNG_SKIPPED) < .0625)) {
 		// No receiver here, or one the path kernel kept to itself: its light is complete.
 		radiance.write(base, xy);
 		return;
@@ -183,8 +193,13 @@ kernel void gi_bounce_resample(
 	// sample (the bounce pass's residual, already times the cycle).
 	uint cycle = GI_BOUNCE_SPLIT ? giBounceCycle(p) : 1u;
 	bool ownBounce = !GI_BOUNCE_SPLIT || foundLights.read(xy).w == 1u;
+	float4 residualLight = 0; // (GI_CACHE_DEPOSIT: what the residual adds, per unit albedo, and its daylight luminance)
 	if (GI_BOUNCE_SPLIT && ownBounce) {
 		float4 more = float4(residual.read(xy));
+		if (GI_CACHE_DEPOSIT) {
+			float3 per = more.rgb / max(float3(albedo.read(xy).rgb), 1e-4);
+			residualLight = float4(per, dot(per, luminance) * more.a);
+		}
 		float before = dot(float3(base.rgb), luminance), add = dot(more.rgb, luminance);
 		float daylight = before * saturate(2. - float(base.a)) + add * more.a;
 		float lampShare = before + add > 0 ? saturate(1. - daylight / (before + add)) : 0.;
@@ -220,7 +235,7 @@ kernel void gi_bounce_resample(
 		if (all(offset == 0)) continue;
 		int2 at = int2(xy) + offset;
 		if (GI_BOUNCE_SPLIT) {
-			at = giBounceSnap(at, cycle, q.limits.z);
+			at = giBounceSnap(at, cycle, giBounceFrame(p, q.limits.z));
 			if (all(at == int2(xy))) continue;
 		}
 		GiReservoir near = giFoundReservoir(at, size, p, normals, depths, foundPoints, foundLights);
@@ -284,7 +299,16 @@ kernel void gi_bounce_resample(
 		}
 	}
 	if (cast && !giReservoirSees(from, point, pointNormal, scene, alpha)) carried *= blocked;
-	radiance.write(giResampledLight(base, point, leaving, share, carried, origin, float3(albedo.read(xy).rgb), p, cellStorage, absorbers), xy);
+	float4 bounce = 0;
+	radiance.write(giResampledLight(base, point, leaving, share, carried, origin, float3(albedo.read(xy).rgb), p, cellStorage, absorbers,
+	                                GI_CACHE_DEPOSIT ? &bounce : nullptr), xy);
+	if (GI_CACHE_DEPOSIT) {
+		// The light cache (ptgi_cache.metal): the bounce this receiver took, and the bounce pass's residual, join the deposit
+		// the path kernel made for it this frame, per path as that deposit's sums are.
+		uint2 record = cacheRecord.read(xy).xy;
+		float4 more = (bounce + residualLight) * float(record.y);
+		if (all(isfinite(more))) giCacheDepositMore(cache, record.x, max(more.rgb, 0.0), max(more.w, 0.0));
+	}
 }
 // The same with reservoirs kept between frames: for measurement.
 kernel void gi_bounce_reservoirs(

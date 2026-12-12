@@ -61,7 +61,7 @@ static int giWarmAdd(uint64_t *out, int n, uint32_t kernel, GiRayFlags flags) {
 int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	int n = 0;
 	// The light cache's variants (GI_RAY_LIGHT_CACHE): each frame's trace and readers ask for them first, without them until
-	// they are ready; its feed kernel. (Its resolve and sizing pipelines are the render thread's, giWarmRenderThreadPipelines.)
+	// they are ready; its feed kernel. (Its resolve and sizing pipelines: giWarmRenderThreadPipelines.)
 	GiRayFlags cache = features & GI_WARM_LIGHT_CACHE ? GI_RAY_LIGHT_CACHE : 0;
 	if (cache && (features & GI_WARM_LIGHT_CACHE_BOUNCE)) cache |= GI_RAY_LIGHT_CACHE_BOUNCE;
 	uint32_t base = (features & GI_WARM_SINGLE ? GI_RAY_SINGLE_PATH : 0) | (features & GI_WARM_PREPARED ? GI_RAY_PREPARED_RECEIVER : 0) |
@@ -99,11 +99,19 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | (o ? optional : 0) | GI_RAY_BOUNCE_PASS);
 			}
 			if (cache) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache);
+			// (the light cache with the bounce lattice: both passes read and feed it)
+			if (cache && split) {
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache | GI_RAY_BOUNCE_SPLIT);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache | GI_RAY_BOUNCE_PASS);
+			}
 		}
 		if (reservoirs) {
 			n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i]);
 			n = giWarmAdd(out, n, GI_RESERVOIR_HISTORY_KERNEL, diffuse[i]);
 			if (split) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | split);
+			// (the light cache: the reuse adds each receiver's bounce to its deposit)
+			if (cache) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | split | GI_RAY_LIGHT_CACHE);
+			if (cache && split) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | GI_RAY_LIGHT_CACHE);
 		}
 		// the window sun's donors (sun mode 6, the default), traced from the same scene
 		if ((features & GI_WARM_SOLAR) && (diffuse[i] & GI_RAY_APERTURES))
@@ -195,7 +203,7 @@ static bool giWarmRenderThreadPipelines(GiPixel *s, uint32_t features, MTLPixelF
 		ok &= s->glassUpsampleHits != nil;
 	}
 	giPreparing = preparing;
-	// The light cache's resolve and sizing pipelines (giCacheBegin builds them on the first frame with the switch on).
+	// The light cache's resolve and sizing pipelines (giCacheBuildStart builds them on a worker the first time the switch is on).
 	if (features & GI_WARM_LIGHT_CACHE) @autoreleasepool {
 		id<MTLComputePipelineState> resolve = giCachePipeline(s, @"gi_cache_resolve"), sizer = giCachePipeline(s, @"gi_cache_sizes");
 		ok &= resolve != nil && sizer != nil;

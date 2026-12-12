@@ -11,8 +11,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr,
                               constant GiCacheArgs *bounceCache = nullptr, bool bounceRefresh = false, uint segments = 0) {
 	// segments (mcopt.shade.ptgi.test.bounceScale, GI_BOUNCE_SPLIT): 0 the whole path; 1 its first segment alone, what the
-	// receiver sees directly along it (open sky, an emitter's face, the Nether's haze); 2 everything after that, from the
-	// light leaving the first hit on. 1 and 2 add up to 0 in expectation.
+	// receiver sees directly along it (open sky, an emitter's face, the Nether's haze), and the sun at its first hit; 2
+	// everything after that, the rest of the light leaving the first hit on. 1 and 2 add up to 0 in expectation. The sun at
+	// the first hit is weighed against the receiver's window sun (giSolarPatchPdf), so a bounce sample that other receivers
+	// take cannot hold it: it stays with the receiver's own path, which keeps its window.
 	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
 	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
 	// mirrors.
@@ -194,7 +196,6 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
 		}
-		if (segments == 1) break; // (the first hit's emission was the last of the first segment)
 		if (GI_CACHE_BOUNCE && bounce > 0 && !cacheTerrain) bounceActor = true;
 		bool startTraining = false;
 		if (GI_HAS_REUSE && reuseKey) {
@@ -249,7 +250,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (energy <= 0)
 			break;
 		GiPortalGuide aperture = {};
-		if (!tail.training && GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
+		if (!tail.training && segments != 1 && GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
 			int3 air = int3(floor(origin));
 			if (all(air >= 0) && all(air < int(n)))
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
@@ -270,7 +271,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			}
 		}
 		float cosine = max(dot(normal, GI_REFRACT_LIGHT ? sunDirection : p.lightDir.xyz), 0.0);
-		float sunlight = !tail.training && cosine > 0 && any(p.sun.rgb > 0)
+		float sunlight = !tail.training && (bounce > 0 || segments != 2) && cosine > 0 && any(p.sun.rgb > 0)
 			? giExteriorVisibility(GI_REFRACT_LIGHT ? sunOrigin : origin, p.lightDir.xyz, cells, n) : 0;
 		if (GI_REFRACT_LIGHT && sunWater > 0 && sunlight > 0 &&
 		    shadow.intersect(ray(origin, sunDirection, .001, sunWater), scene, alpha).type != intersection_type::none)
@@ -289,6 +290,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			result += sun;
 			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 		}
+		if (segments == 1) break; // (the first hit's sun was the last of the first segment's light)
 		// Store the window of the competing light path for the next camera hit.
 		// The two techniques share the camera prefix and its diffuse throughput.
 		if (GI_HAS_SECONDARY) sunWindow = {};

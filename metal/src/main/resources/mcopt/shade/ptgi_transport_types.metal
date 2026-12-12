@@ -278,7 +278,8 @@ constant float GI_YOUNG_SKIPPED = .75; // raw alpha of a texel that skipped: val
 constant float GI_SAMPLE_FLOOR = GI_YOUNG_SKIP ? .875 : .5;
 // Bounced light at a lower rate than direct light (mcopt.shade.ptgi.test.bounceScale, mcgibounce.h; needs bounce sample
 // reuse, GI_HAS_RESERVOIRS). The path kernel runs twice. With GI_BOUNCE_SPLIT (79) it is the direct pass over every
-// texel: light at the receiver and what its first segment reaches (open sky, an emitter's face), and no bounce. With
+// texel: light at the receiver and what its first segment reaches (open sky, an emitter's face, the sun at its first
+// hit), and no bounce. With
 // GI_BOUNCE_PASS (80) it is the bounce pass over one texel in GI_BOUNCE_CYCLE (2, 4, 9 or 16, moverBounds[80].w) on a
 // lattice that turns each frame (giBounceTexel): the light leaving the first hit and everything after it, as a bounce
 // sample for gi_bounce_resample, which then gives every texel the bounce of the lattice texels around it on its surface
@@ -287,7 +288,11 @@ constant bool GI_BOUNCE_SPLIT_SWITCH [[function_constant(79)]];
 constant bool GI_BOUNCE_SPLIT = is_function_constant_defined(GI_BOUNCE_SPLIT_SWITCH) && GI_BOUNCE_SPLIT_SWITCH;
 constant bool GI_BOUNCE_PASS_SWITCH [[function_constant(80)]];
 constant bool GI_BOUNCE_PASS = is_function_constant_defined(GI_BOUNCE_PASS_SWITCH) && GI_BOUNCE_PASS_SWITCH;
-static uint giBounceCycle(constant GiPixelParams &p) { return max(uint(p.moverBounds[80].w), 1u); }
+static uint giBounceCycle(constant GiPixelParams &p) { return max(uint(abs(p.moverBounds[80].w)), 1u); }
+// The frame the lattice turns by. With the young paths' skip (moverBounds[80].w below 0) it turns every second frame: a
+// settled tile traces one frame of each pair, so each of its texels meets its own turn on one traced frame per cycle of
+// traced frames (turning each frame, a texel whose turns all fall on the skipped parity would never trace its bounce).
+static uint giBounceFrame(constant GiPixelParams &p, uint frame) { return p.moverBounds[80].w < 0 ? frame >> 1u : frame; }
 static uint giBounceSide(uint cycle) { return cycle >= 16u ? 4u : cycle >= 9u ? 3u : 2u; }
 // The lattice point of an s x s block that traces bounce this frame: every block position once per cycle, the next one
 // far from the last (2x2: the diagonals first; 3x3: steps of 4 along the rows; 4x4: Bayer order).
