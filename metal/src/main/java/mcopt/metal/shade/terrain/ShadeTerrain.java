@@ -187,6 +187,15 @@ public final class ShadeTerrain {
 	private static final long BUILT = org.lwjgl.system.MemoryUtil.nmemAlloc(16);
 	private static long builtLogAt;
 
+	/** (experimental path-traced GI) The pipelines own built on the render thread so far and their milliseconds, as last read. */
+	public static double builtCount() {
+		return own == 0 || frames == 0 ? 0 : org.lwjgl.system.MemoryUtil.memGetDouble(BUILT);
+	}
+
+	public static double builtMs() {
+		return own == 0 || frames == 0 ? 0 : org.lwjgl.system.MemoryUtil.memGetDouble(BUILT + 8);
+	}
+
 	/**
 	 * The shaded pipelines own built on the render thread since the last line (a lean variant met for the first time: the
 	 * frame that needs it waits for them), logged at most every 2 s.
@@ -260,7 +269,7 @@ public final class ShadeTerrain {
 	}
 
 	private static volatile boolean giVariant;
-	private static boolean giPrewarmed;
+	private static boolean giPrewarmed, giTwinsStarted;
 
 	/** (experimental path-traced GI) Whether this frame's terrain stages are the GI variant: only then can a frame capture its guides. */
 	public static boolean giVariant() {
@@ -275,8 +284,13 @@ public final class ShadeTerrain {
 	private static boolean giReady(int opaqueBits, int translucentBits) {
 		if (!giPrewarmed) {
 			giPrewarmed = true;
-			giStart(false, opaqueBits);
-			giStart(true, translucentBits);
+			giStart(false, opaqueBits, true);
+			giStart(true, translucentBits, true);
+		}
+		// the other stage variants' GI twins once tracing runs: before, their library compiles (and the frame-30 prewarm's
+		// pipelines for them) took the compiler from what the first traced frame needs (12 December 2026)
+		if (giVariant && !giTwinsStarted) {
+			giTwinsStarted = true;
 			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & ShadeMsl.GI) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
 		}
 		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
@@ -284,7 +298,10 @@ public final class ShadeTerrain {
 			giNow(false, opaqueBits);
 			giNow(true, translucentBits);
 		}
-		if (!o.isDone() || !t.isDone()) return false;
+		if (!o.isDone() || !t.isDone()) {
+			giGateWhy = "its stage libraries";
+			return false;
+		}
 		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join());
 		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
 		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
@@ -295,7 +312,19 @@ public final class ShadeTerrain {
 	private static int giPairedSeen = -1, giTracerFrames;
 	private static boolean giDeferSet, giImported;
 	private static int giSeenLast = -1;
-	private static long giSeenChangedNs, giTracerNs;
+	private static long giSeenChangedNs, giTracerNs, giGateNs;
+
+	private static volatile String giGateWhy = "its stage libraries";
+
+	/** (experimental path-traced GI) What the traced stage waits for while tracing may not start yet (GiWarmUp's wait lines). */
+	public static String giGateWhy() {
+		return giGateWhy;
+	}
+
+	/** (experimental path-traced GI) When tracing was let start (System.nanoTime), 0 before; GiWarmUp's start-up line. */
+	public static long giGateNs() {
+		return giGateNs;
+	}
 	/** The plain stage's layouts met in earlier sessions on this machine (mco_shade_seen_export), and the seed in the jar. */
 	private static final String GI_LAYOUTS_FILE = "terrain-layouts-v1.txt", GI_LAYOUTS_SEED = "ptgi_terrain_layouts.txt";
 
@@ -318,6 +347,7 @@ public final class ShadeTerrain {
 			// (no seed shipped)
 		}
 		java.util.List<int[]> rows = new ArrayList<>();
+		int skipped = 0;
 		for (String line : text.toString().split("\n")) {
 			String l = line.trim();
 			if (l.isEmpty() || l.startsWith("#")) continue;
@@ -326,7 +356,10 @@ public final class ShadeTerrain {
 			try {
 				int[] r = new int[8];
 				for (int i = 0; i < 8; i++) r[i] = Integer.parseInt(f[i]);
-				rows.add(r);
+				// only the colour format this session draws into: another's twins (and the prewarm rounds' pipelines for
+				// them, in every stage variant) only took compile time from the first traced frame (12 December 2026)
+				if (r[1] != mcopt.metal.shade.ShadeConfig.HDR_FORMAT) skipped++;
+				else rows.add(r);
 			} catch (NumberFormatException e) {
 				// (skipped)
 			}
@@ -336,7 +369,7 @@ public final class ShadeTerrain {
 			java.nio.IntBuffer b = stack.mallocInt(8 * rows.size());
 			for (int[] r : rows) b.put(r);
 			shadeSeenImport.invokeExact(org.lwjgl.system.MemoryUtil.memAddress(b.flip()), rows.size());
-			System.out.println("[mcopt] shade: own terrain's path-tracing pipelines: " + rows.size() + " layouts remembered or seeded");
+			System.out.println("[mcopt] shade: own terrain's path-tracing pipelines: " + rows.size() + " layouts remembered or seeded (" + skipped + " for another colour format left out)");
 		} catch (Throwable t) {
 			// (as without them)
 		}
@@ -400,7 +433,10 @@ public final class ShadeTerrain {
 			giSeenLast = seen;
 			giSeenChangedNs = now;
 		}
-		if (giPairing) return false;
+		if (giPairing) {
+			giGateWhy = "its twins being built";
+			return false;
+		}
 		boolean tracer = mcopt.metal.shade.ShadePixelGi.tracerReady();
 		if (!tracer) giTracerNs = 0;
 		else if (giTracerNs == 0) giTracerNs = now;
@@ -414,9 +450,11 @@ public final class ShadeTerrain {
 			Runnable task = () -> {
 				int built = 0;
 				try {
-					// the twins as the traced frames draw them: into the capture targets (mco_shade_prewarm_gi)
-					built += (int) shadePrewarmGi.invokeExact(own, opaque, 0);
-					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1);
+					// the twins as the traced frames draw them: into the capture targets (mco_shade_prewarm_gi); first each layout's
+					// plain twin, which tracing waits for, then (2) the mirror, water-light and light-volume combinations, which a
+					// frame draws without until they are built (mco_shade_gi_defer), in the background (12 December 2026)
+					built += (int) shadePrewarmGi.invokeExact(own, opaque, 2);
+					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 2);
 				} catch (Throwable t) {
 					System.out.println("[mcopt] shade: own terrain's path-tracing pipelines not prebuilt: " + t);
 				}
@@ -425,17 +463,41 @@ public final class ShadeTerrain {
 				giPairedSeen = round;
 				giPairing = false;
 				giExportLayouts();
+				Runnable rest = () -> {
+					try {
+						long t1 = System.nanoTime();
+						int more = (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 4);
+						System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines, their combinations for %d layouts met: %d in %.1f s",
+							round, more, (System.nanoTime() - t1) / 1e9));
+					} catch (Throwable t) {
+						// (built in the background as met, as before)
+					}
+				};
+				if (!mcopt.metal.shade.ShadeCompile.background(rest)) COMPILER.execute(rest);
 			};
-			if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+			mcopt.metal.shade.GiWarmUp.soon(task); // (the first traced frame waits for these: not behind the pool's backlog)
+			giGateWhy = "its twins being built";
 			return false;
 		}
-		if (!tracer || (!late && now - giSeenChangedNs < 3_000_000_000L)) return false;
+		// (while the loading screen is held, no settle: the twins of every layout met so far are built, and one met later is
+		// built in its frame as any; the settle cost 0.4 to 0.9 s of frames and the stall after it, 12 December 2026)
+		boolean settle = !late && !mcopt.metal.shade.GiLoadHold.active() && now - giSeenChangedNs < 3_000_000_000L;
+		if (!tracer || settle) {
+			giGateWhy = !tracer ? "the tracer's preparation" : "3 s with no new layout";
+			return false;
+		}
 		giPaired = true;
+		giGateNs = now;
 		System.out.println("[mcopt] shade: tracing starts with own terrain's path-tracing pipelines built for " + seen + " layouts");
 		return true;
 	}
 
 	private static CompletableFuture<Long> giStart(boolean translucent, int bits) {
+		return giStart(translucent, bits, false);
+	}
+
+	/** now: the stages the first traced frame draws with, built at once beside the pool's backlog (GiWarmUp.soon). */
+	private static CompletableFuture<Long> giStart(boolean translucent, int bits, boolean now) {
 		int key = (translucent ? TRANSLUCENT : 0) | bits;
 		CompletableFuture<Long> f = LIBRARIES.get(key);
 		if (f != null) return f;
@@ -447,7 +509,8 @@ public final class ShadeTerrain {
 		Runnable task = () -> {
 			if (claim.compareAndSet(false, true)) mine.complete(compile(translucent, bits));
 		};
-		if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+		if (now && mcopt.metal.shade.GiWarmUp.terrainGate()) mcopt.metal.shade.GiWarmUp.soon(task);
+		else if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 		return mine;
 	}
 

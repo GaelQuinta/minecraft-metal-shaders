@@ -138,6 +138,7 @@ public final class ShadeGiTimings {
 		}
 		if (hitchStart == 0) hitchStart = now;
 		if (now - hitchStart >= MINUTE) {
+			GiWarmUp.minuteWaits(worstWait); // (what the frames waited for, when a wait was long)
 			lastHitches = hitches;
 			lastWorstHitch = worstHitch;
 			lastStalls = stalls;

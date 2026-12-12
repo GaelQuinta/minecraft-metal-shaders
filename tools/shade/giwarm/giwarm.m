@@ -23,6 +23,15 @@
 //   archive=DIR  open (or start) a binary archive in DIR (mcgiarchive.h): every later ray and composition pipeline names it
 //   build=L      a first world at level L without warm-up: the preparation, then every census pipeline one after another
 //   save         write the archive (pipelines added, file size)
+//   twice[=D]    whether a pipeline asked for while the same one compiles in another tracer (the warm-up's) compiles twice
+//   join=L[,N]   a cold first world (the needed-now gate's measure): the title screen's warm-up (N < 0: none, the warm-up
+//                starts behind the world's preparation, as an automatic join), N ms later the tracer's
+//                preparation and then a first frame's set through the game's urgent path; GIWARM_GATE=0 without the gate,
+//                GIWARM_RESERVE=R slots kept free, GIWARM_RIVAL=K rival compiles at user-initiated, GIWARM_PREP_SERIAL=1 the
+//                preparation's rest one after another, GIWARM_PREP_UI=1 the preparation at user-initiated, GIWARM_FRAMESET=1
+//                the first frame's set started by the preparation, GIWARM_STAGES=K the frame's set asked in K parts,
+//                GIWARM_FLIGHT=0 without the in-flight list, GIWARM_ASK_AFTER=MS the frame asks that long after the
+//                preparation (the terrain gate's wait in game) (see the step)
 //   urgent=L     a frame's builds behind a running warm-up: after the preparation, the title screen's warm-up (level L first,
 //                everything behind, as launch=) starts at GIWARM_WARM_QOS (user-initiated, the default, or utility), and 1 s
 //                later six ray pipelines no warm-up lists (the Nether's ambient, GI_RAY_DIMENSIONS) are asked for at once at
@@ -386,6 +395,163 @@ int main(int argc, char **argv) {
 				printf("STEP urgent: warm-up %s, frame builds at %s: 6 pipelines ready after %.0f to %.0f ms (warm-up built %d meanwhile)\n",
 				       warm ? (warmUtility ? "at utility" : "at user-initiated") : "none", frameUtility ? "utility" : "user-initiated", first, last,
 				       warm ? (int)(st[4] - st0[4]) : 0);
+			} else if (!strncmp(step, "twice", 5)) {
+				// "twice[=D]": whether a pipeline asked for while the same one is compiling elsewhere (the warm-up's throwaway tracer,
+				// then a frame's urgent build) is compiled a second time: A starts a cold ray pipeline, B the same one D ms later (default
+				// 300) in a second tracer; then C alone, a pipeline of the same weight never built, for the time of one compile.
+				int delay = step[5] == '=' ? atoi(step + 6) : 300;
+				if (!s) s = prepared(source);
+				GiPixel *other = prepared(source); // (from the cache: the first one compiled it)
+				__block double aEnd = 0, bEnd = 0;
+				double t = ms();
+				dispatch_group_t g = dispatch_group_create();
+				dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+					buildRay(s, &(RayItem){"twice A", GI_DIFFUSE_KERNEL, GI_RAY_DIMENSIONS | GI_RAY_ACTORS | GI_RAY_LEAF_LIGHT});
+					aEnd = ms();
+				});
+				usleep((useconds_t) delay * 1000);
+				double bStart = ms();
+				dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+					buildRay(other, &(RayItem){"twice B", GI_DIFFUSE_KERNEL, GI_RAY_DIMENSIONS | GI_RAY_ACTORS | GI_RAY_LEAF_LIGHT});
+					bEnd = ms();
+				});
+				dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+				dispatch_release(g);
+				double c = ms();
+				buildRay(other, &(RayItem){"twice C", GI_DIFFUSE_KERNEL, GI_RAY_DIMENSIONS | GI_RAY_ACTORS | GI_RAY_LIGHT_MEMORY});
+				c = ms() - c;
+				double d = ms();
+				buildRay(other, &(RayItem){"twice D", GI_DIFFUSE_KERNEL, GI_RAY_DIMENSIONS | GI_RAY_ACTORS | GI_RAY_LEAF_LIGHT});
+				d = ms() - d;
+				printf("STEP twice: A (utility) took %.0f ms; B (user-initiated, the same pipeline asked %d ms later in another tracer) took %.0f ms and ended %+.0f ms after A; "
+				       "a cold one alone %.0f ms, the same again warm %.1f ms\n", aEnd - t, delay, bEnd - bStart, bEnd - aEnd, c, d);
+				mc_gipixel_free(other);
+			} else if (!strncmp(step, "join=", 5)) {
+				// "join=L[,N]": a cold first world as the game starts it (12 December 2026). The title screen's warm-up (level L first,
+				// then the young paths the other way and the other levels, nearest first, as GiWarmUp lists them) at user-initiated;
+				// N ms later (default 3000) a world: the warm-up drops to utility, the tracer's preparation is asked for on the shared
+				// queue (mc_gipixel_prepare, behind the warm-up's own), and once it is ready a first frame's set (level L's census
+				// for one scene: models, a window, glass or water, no held light) is asked for through the game's urgent path at once.
+				// Prints when the preparation and the set were ready. GIWARM_GATE=0: the warm-up as before the needed-now gate (every
+				// compile slot, no pause); GIWARM_RESERVE=R: slots left free (default 4); GIWARM_RIVAL=K: K threads at user-initiated
+				// compile other ray pipelines from the join on, as the author's terrain prewarm does in game (none by default).
+				int at = atoi(step + 5), wait = strchr(step, ',') ? atoi(strchr(step, ',') + 1) : 3000;
+				mc_gipixel_warm_gate(!getenv("GIWARM_GATE") || atoi(getenv("GIWARM_GATE")) != 0);
+				giPrepSerial = getenv("GIWARM_PREP_SERIAL") ? atoi(getenv("GIWARM_PREP_SERIAL")) : 0;
+				giFlightOff = getenv("GIWARM_FLIGHT") && atoi(getenv("GIWARM_FLIGHT")) == 0;
+				mc_gipixel_prepare_urgent(getenv("GIWARM_PREP_UI") && atoi(getenv("GIWARM_PREP_UI")) != 0);
+				int stages = getenv("GIWARM_STAGES") ? atoi(getenv("GIWARM_STAGES")) : 1;
+				if (stages < 1) stages = 1;
+				int frameSet = getenv("GIWARM_FRAMESET") ? atoi(getenv("GIWARM_FRAMESET")) : 0; // (2: the take set below as last session's)
+				if (frameSet) mc_gipixel_frame_features(levelFeatures(at), MTLPixelFormatRGBA16Float);
+				if (getenv("GIWARM_RESERVE")) atomic_store(&giWarmReserve, atoi(getenv("GIWARM_RESERVE")));
+				uint32_t f = levelFeatures(at), sets[8];
+				int k = 0;
+				sets[k++] = f ^ (GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP);
+				for (int d = 1; d <= 4; d++)
+					for (int side = 0; side < 2; side++) {
+						int l = side ? at - d : at + d;
+						if (l >= 1 && l <= 4) sets[k++] = levelFeatures(l);
+					}
+				mc_gipixel_warm_also(sets, k);
+				// (N < 0: no title screen, as the game's automatic join: the warm-up starts behind the world's preparation)
+				if (wait >= 0) {
+					mc_gipixel_warm_qos(1);
+					check(mc_gipixel_warm(NULL, source.UTF8String, f, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
+				}
+				if (wait > 0) usleep((useconds_t) wait * 1000);
+				double join = ms(), st[6];
+				mc_gipixel_warm_qos(0);
+				mc_gipixel_warm_status(st);
+				int builtAtJoin = (int)st[4];
+				__block volatile bool rivalOn = true;
+				__block atomic_int rivalNext = 0, rivalBuilt = 0;
+				int rivals = getenv("GIWARM_RIVAL") ? atoi(getenv("GIWARM_RIVAL")) : 0;
+				GiPixel *rival = rivals ? prepared(source) : NULL; // (after the warm-up's preparation: from the cache)
+				dispatch_group_t rg = dispatch_group_create();
+				for (int r = 0; r < rivals; r++)
+					dispatch_group_async(rg, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+						static const GiRayFlags bits[6] = {GI_RAY_LIGHT_MEMORY, GI_RAY_BOUNCE_REUSE, GI_RAY_LEAF_LIGHT, GI_RAY_REFRACT_LIGHT, GI_RAY_LIVE_SOLAR, GI_RAY_SECOND_PAIR};
+						int i;
+						while (rivalOn && (i = atomic_fetch_add(&rivalNext, 1)) < 64) {
+							GiRayFlags fl = GI_RAY_DIMENSIONS | GI_RAY_ACTORS;
+							for (int b = 0; b < 6; b++) if (i >> b & 1) fl |= bits[b];
+							buildRay(rival, &(RayItem){"rival pipeline", GI_DIFFUSE_KERNEL, fl});
+							atomic_fetch_add(&rivalBuilt, 1);
+						}
+					});
+				// the first frame's set: one scene of level L's census
+				uint64_t out[2 * GI_WARM_MAX];
+				int n = mc_gipixel_warm_census(f, MTLPixelFormatRGBA16Float, out), want = 0, sawWater = 0, sawGlass = 0, sawLight = 0;
+				const GiRayFlags scene = GI_RAY_ACTORS | GI_RAY_ENTITY_LIGHTS | GI_RAY_DISTANT | GI_RAY_APERTURES | GI_RAY_NO_ABSORBERS;
+				uint64_t take[2 * GI_WARM_MAX];
+				for (int i = 0; i < n; i++) {
+					uint32_t kernel = (uint32_t) out[2 * i];
+					uint64_t fl = out[2 * i + 1];
+					bool keep;
+					if (kernel == GI_WARM_COMPOSE) keep = (fl & (GI_ROUGH_SPATIAL_KEY | GI_ROUGH_TEMPORAL_KEY | GI_ROUGH_COMPOSE_KEY)) ||
+						(((fl >> 1) & 1) == ((f & GI_WARM_PREPARED) != 0) && ((fl >> 2) & 1) == ((f & GI_WARM_HIGHLIGHTS) != 0));
+					else if (kernel == GI_DIFFUSE_KERNEL || kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL || kernel == GI_SOLAR_KERNEL || kernel == GI_MIRROR_KERNEL)
+						keep = (fl & scene) == (GI_RAY_ACTORS | GI_RAY_APERTURES) && !(fl & (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP));
+					else if (kernel == GI_WATER_KERNEL) keep = !sawWater++;
+					else if (kernel == GI_GLASS_KERNEL) keep = !sawGlass++;
+					else if (kernel == GI_TRANSLUCENT_KERNEL) keep = !sawLight++;
+					else keep = true;
+					if (keep) {
+						take[2 * want] = kernel;
+						take[2 * want + 1] = fl;
+						want++;
+					}
+				}
+				if (frameSet == 2) mc_gipixel_remembered_import(take, want);
+				giRaySync = 0; // (the game's path from here: the preparation starts the first frame's set, each later build goes to an
+				               // urgent worker and the frame polls)
+				Ctx ctx = {0};
+				ctx.device = device;
+				McGiPreparation *job = mc_gipixel_prepare(&ctx, source.UTF8String);
+				check(job != nil, "preparation started");
+				if (wait < 0) check(mc_gipixel_warm(&ctx, source.UTF8String, f, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
+				while (!mc_gipixel_prepared(job)) usleep(2000);
+				char err[4096];
+				GiPixel *game = (GiPixel *) mc_gipixel_take(job, err, sizeof err);
+				mc_gipixel_end_prepare(job);
+				check((intptr_t) game > 0, err);
+				double prepReady = ms() - join, u[12];
+				mc_gipixel_urgent_status(u);
+				double prepQueued = u[7] - u[8]; // (asked minus started, both "ms ago")
+				// (GIWARM_ASK_AFTER=MS: the frame asks that long after the preparation, as the terrain gate holds it in game)
+				if (getenv("GIWARM_ASK_AFTER")) usleep((useconds_t) atoi(getenv("GIWARM_ASK_AFTER")) * 1000);
+				// (GIWARM_STAGES=K: asked in K parts, each once the part before is ready, as frames find what they need)
+				double asked = ms();
+				for (int stage = 1; stage <= stages; stage++) {
+					int upto = want * stage / stages, ready;
+					do {
+						ready = 0;
+						for (int i = 0; i < upto; i++) {
+							bool pending = false;
+							if (take[2 * i] == GI_WARM_COMPOSE) ready += giComposeRecord(game, (uint32_t) take[2 * i + 1], &pending) != NULL || !pending;
+							else ready += giRayAsyncUrgent(game, (GiRayKernel) take[2 * i], take[2 * i + 1], &pending) != NULL || !pending;
+						}
+						if (ready < upto) usleep(16000); // (a frame)
+					} while (ready < upto);
+				}
+				double setReady = ms() - asked, steps[8];
+				mc_gipixel_prepare_steps(steps);
+				printf("PREP library %.0f, functions %.0f, small %.0f, set started %.0f, prewarm %.0f, waited for the rest %.0f, the rest's own %.0f, whole %.0f ms (%s)\n",
+				       steps[0], steps[1], steps[2], steps[3], steps[4], steps[5], steps[6], steps[7], giPrepSerial ? "one after another" : "side by side");
+				rivalOn = false;
+				dispatch_group_wait(rg, DISPATCH_TIME_FOREVER);
+				dispatch_release(rg);
+				mc_gipixel_warm_status(st);
+				mc_gipixel_urgent_status(u);
+				printf("STEP join (%s, gate %s, reserve %d, rivals %d, stages %d, frame set %s, flight %s, prep %s%s, title %d ms): joined %d; preparation ready %.0f ms after the join (queued %.0f ms), the frame's %d pipelines %.0f ms after asked, "
+				       "traced at %.0f ms; warm-up built %d at the join, %d of %d now; rivals built %d\n",
+				       levelNames[at], atomic_load(&giWarmGate) ? "on" : "off", atomic_load(&giWarmReserve), rivals, stages, atomic_load(&giFrameKnown) ? "on" : "off",
+				       giFlightOff ? "off" : "on", atomic_load(&giPrepareUrgent) ? "user-initiated" : "utility", giPrepSerial ? " serial" : "", wait, (int) u[11], prepReady, prepQueued, want, setReady,
+				       prepReady + setReady, builtAtJoin, (int)st[4], (int)st[3], atomic_load(&rivalBuilt));
+				giRaySync = GI_RAY_SYNC;
+				mc_gipixel_free(game);
+				if (rival) mc_gipixel_free(rival);
 			} else if (!strncmp(step, "switch=", 7)) {
 				// "switch=A,B": the warm-up at level A as the game starts it (with the other levels behind, mc_gipixel_warm_also),
 				// then a switch to level B: every pipeline B's census lists must come from the cache (each under WARM_MS)

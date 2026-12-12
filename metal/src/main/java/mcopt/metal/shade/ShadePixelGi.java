@@ -218,6 +218,11 @@ public final class ShadePixelGi {
 		return source.toString();
 	}
 
+	/** The native tracer (0 before it is built): GiWarmUp's record of what it drew with. */
+	static long tracer() {
+		return state;
+	}
+
 	/**
 	 * Whether the tracer can trace as soon as the terrain's stage is the GI variant: built, or its preparation finished (built
 	 * or failed, which the first traced frame then reports), or built in that frame without the parallel compile.
@@ -247,7 +252,12 @@ public final class ShadePixelGi {
 	static void begin(long enc, int allocWidth, int allocHeight, int width, int height, boolean dynamic) {
 		active = false;
 		resolvedThisFrame = false;
-		if (!ShadePathGi.ready()) { ShadeEntityGeometry.close(); history = false; return; }
+		if (!ShadePathGi.ready()) {
+			if (ShadePathGi.running()) GiWarmUp.notTraced(ShadePathGi.notReadyWhy());
+			ShadeEntityGeometry.close();
+			history = false;
+			return;
+		}
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			beginTraced(enc, allocWidth, allocHeight, width, height, dynamic);
@@ -269,7 +279,10 @@ public final class ShadePixelGi {
 			if (preparation != 0) {
 				long err = stack.ncalloc(1, 1, 4096);
 				long compiled = (long) Native.TAKE.invokeExact(preparation, err, 4096);
-				if (compiled == 0) return;
+				if (compiled == 0) {
+					GiWarmUp.notTraced("the tracer's preparation");
+					return;
+				}
 				Native.END_PREPARE.invokeExact(preparation);
 				preparation = 0;
 				if (compiled == -1) throw new IllegalStateException(MemoryUtil.memUTF8(err));
@@ -856,7 +869,10 @@ public final class ShadePixelGi {
 			if (result == 0) throw new IllegalStateException("GI resolve failed");
 			// A pipeline this frame needs is still building off the render thread (mcgihold.h): drawn without path tracing, as
 			// with it off. Nothing here moves on (sequence, previous view, history), so the next traced frame follows the last.
-			if (result == RESOLVE_WAITING) return;
+			if (result == RESOLVE_WAITING) {
+				GiWarmUp.notTraced("pipelines being built (below)");
+				return;
+			}
 			GiWarmUp.traced();
 			// The translucent preview's light volume of this frame exists: the particles' GI variant reads it (shade_entity.metal,
 			// MCOPT_GI_PARTICLE) where giControl.y has a half above its bits, which every other reader truncates away.

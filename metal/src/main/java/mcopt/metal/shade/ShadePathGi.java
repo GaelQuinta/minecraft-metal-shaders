@@ -181,6 +181,13 @@ public final class ShadePathGi {
 	// The terrain stages must be the GI variant (ShadeTerrain builds it in the background after a toggle): only they write guides.
 	static boolean ready() { return running && !failed && mcopt.metal.shade.terrain.ShadeTerrain.giVariant() && ShadeChunkGi.ready(); }
 
+	/** Why ready() is false, in a few words (GiWarmUp's start-up wait lines). */
+	static String notReadyWhy() {
+		if (!running || failed) return "path tracing not running";
+		if (!mcopt.metal.shade.terrain.ShadeTerrain.giVariant()) return "the terrain gate: " + mcopt.metal.shade.terrain.ShadeTerrain.giGateWhy();
+		return "the scene's first build";
+	}
+
 	/** Whether tracing stopped after an error (fail), until the level or the switch changes. */
 	static boolean failed() { return failed; }
 

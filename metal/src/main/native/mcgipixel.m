@@ -88,6 +88,7 @@ typedef struct GiRayVariant {
 	atomic_bool ready; // set once compiled: at once on the render thread, or by the worker that built it (giRayAsync)
 	bool neighbors; // the game: its scene neighbours were started (giHoldNeighbors, mcgihold.h)
 	uint32_t movingNeighbors; // the game: the moving-light scene bits its neighbour was started with (giHoldNeighbors)
+	uint64_t askedNs; // the game: when a worker was given it (giRayStartQos), for the wait ledger (mc_gipixel_waited)
 } GiRayVariant;
 // Render-thread stalls on ray pipelines (mc_gipixel_stalls): compiles done in the frame that needed them, and waits for a
 // worker's compile of the same record, with their total and longest time. Render thread only.
@@ -243,6 +244,7 @@ typedef struct {
 	id<MTLTexture> priorVolume, priorImage; // (priorImage: mc_gipixel_young_prior_image, the fixtures' only, not retained)
 	int priorWarm, priorWarmFrames;
 	uint32_t youngPaths, youngSchedule;
+	GiRayFlags youngLastFlags; // the game: the last traced frame's diffuse flags, for the young schedule's stand-in (giPixelTrace)
 	id<MTLTexture> youngTally;
 	// youngResized: giPixelBegin's dynamic-resolution resize, seen by the next schedule; youngQuiet the frames left after
 	// it without the added paths, youngQuieted this frame is one of them (giYoungSchedule).
@@ -887,8 +889,53 @@ static void giHoldUsed(GiPixel *s, GiRayVariant *v) {
 		if (h->used[i] == v) return;
 	if (h->usedCount < GI_HOLD_RECORDS) h->used[h->usedCount++] = v;
 }
+// What frames were not drawn for (12 December 2026): each pipeline a frame waited for, with when it was asked for, the
+// first and last frame that waited and how many did, since the last read (mc_gipixel_waited). Render thread.
+enum { GI_WAITED_MAX = 24 };
+static struct { uint32_t kernel; uint64_t flags, asked, first, last; uint32_t frames; } giWaited[GI_WAITED_MAX];
+static int giWaitedCount;
+static void giWaitedNote(uint32_t kernel, uint64_t flags, uint64_t asked) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (int i = 0; i < giWaitedCount; i++)
+		if (giWaited[i].kernel == kernel && giWaited[i].flags == flags) {
+			giWaited[i].last = now;
+			giWaited[i].frames++;
+			return;
+		}
+	if (giWaitedCount == GI_WAITED_MAX) return;
+	giWaited[giWaitedCount].kernel = kernel;
+	giWaited[giWaitedCount].flags = flags;
+	giWaited[giWaitedCount].asked = asked ? asked : now;
+	giWaited[giWaitedCount].first = giWaited[giWaitedCount].last = now;
+	giWaited[giWaitedCount].frames = 1;
+	giWaitedCount++;
+}
+// Per pipeline waited for, longest wait first, at most cap: {kernel (255: a composition), flags or key, then ms ago: asked,
+// first waited, last waited, then frames}; returns how many; reset clears the ledger. Render thread.
+int mc_gipixel_waited(double *out, int cap, int reset) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	int n = 0;
+	bool used[GI_WAITED_MAX] = {false};
+	while (n < cap) {
+		int best = -1;
+		for (int i = 0; i < giWaitedCount; i++)
+			if (!used[i] && (best < 0 || giWaited[i].last - giWaited[i].asked > giWaited[best].last - giWaited[best].asked)) best = i;
+		if (best < 0) break;
+		used[best] = true;
+		double *o = out + 6 * n++;
+		o[0] = giWaited[best].kernel;
+		o[1] = (double) giWaited[best].flags;
+		o[2] = (now - giWaited[best].asked) * 1e-6;
+		o[3] = (now - giWaited[best].first) * 1e-6;
+		o[4] = (now - giWaited[best].last) * 1e-6;
+		o[5] = giWaited[best].frames;
+	}
+	if (reset) giWaitedCount = 0;
+	return n;
+}
 // A pipeline the frame needs that a worker is still building: the frame is not drawn.
-static void giHoldPending(GiPixel *s, atomic_bool *ready) {
+static void giHoldPending(GiPixel *s, atomic_bool *ready, uint32_t kernel, uint64_t flags, uint64_t asked) {
+	giWaitedNote(kernel, flags, asked);
 	s->framePending = true;
 	GiHold *h = s->hold;
 	if (h && h->pendingCount < GI_HOLD_RECORDS) h->pending[h->pendingCount++] = ready;
@@ -902,6 +949,92 @@ static void giHoldPending(GiPixel *s, atomic_bool *ready) {
 // needed (the neighbours of drawn variants, mcgihold.h; the lean GI_RAY_NO_ABSORBERS pairs, which only trace faster) and
 // the warm-up. A record keeps the QoS of the build that first asked for it.
 static qos_class_t giUrgentQos = QOS_CLASS_USER_INITIATED;
+// "Needed now": the urgent builds and the tracer's preparation in flight. While any is, the warm-up's lanes start no new
+// record (mcgiwarm.h, giWarmGate), so that Metal's compiler works on what a frame waits for first. Also what the first
+// traced frame's log line says (mc_gipixel_urgent_status): urgent builds asked for by kind (ray, composition, other), when
+// the first and the last were asked and when the last was ready, and the preparation's times. Any thread.
+static _Atomic int giUrgentPending;
+static _Atomic uint32_t giUrgentAsked[3], giUrgentDone;
+static _Atomic uint64_t giUrgentFirstNs, giUrgentLastNs, giUrgentReadyNs, giPrepAskedNs, giPrepStartNs, giPrepDoneNs;
+static void giUrgentBegin(int kind) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), zero = 0;
+	atomic_fetch_add(&giUrgentPending, 1);
+	if (kind < 0) return;
+	atomic_fetch_add(&giUrgentAsked[kind], 1);
+	atomic_compare_exchange_strong(&giUrgentFirstNs, &zero, now);
+	atomic_store(&giUrgentLastNs, now);
+}
+static void giUrgentEnd(int kind) {
+	if (kind >= 0) {
+		atomic_store(&giUrgentReadyNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+		atomic_fetch_add(&giUrgentDone, 1);
+	}
+	atomic_fetch_sub(&giUrgentPending, 1);
+}
+// Pipelines being compiled now by the warm-up or for a frame, by (kernel, flags) or (GI_FLIGHT_COMPOSE, key): Metal's
+// compiler does not join two requests for the same pipeline (tools/shade/giwarm, step twice: the second was a whole
+// compile again), so a warm-up record a frame's build has in flight is skipped, and a frame's build of one the warm-up
+// is compiling waits for it and then takes it from the cache. Any thread.
+enum { GI_FLIGHT_MAX = 64 };
+#define GI_FLIGHT_COMPOSE 0xffu
+static os_unfair_lock giFlightLock = OS_UNFAIR_LOCK_INIT;
+static struct { uint32_t kernel; uint64_t flags; } giFlight[GI_FLIGHT_MAX];
+static int giFlightCount;
+static _Atomic int giFlightJoined; // (frames' builds that waited for the warm-up's, and warm-up records skipped)
+// true: registered (or the table is full): the caller compiles and calls giFlightEnd; false: someone compiles it now.
+static int giFlightOff; // (giwarm, GIWARM_FLIGHT=0: as before, every request compiles)
+static bool giFlightBegin(uint32_t kernel, uint64_t flags) {
+	if (giFlightOff) return true;
+	os_unfair_lock_lock(&giFlightLock);
+	for (int i = 0; i < giFlightCount; i++)
+		if (giFlight[i].kernel == kernel && giFlight[i].flags == flags) {
+			os_unfair_lock_unlock(&giFlightLock);
+			return false;
+		}
+	if (giFlightCount < GI_FLIGHT_MAX) {
+		giFlight[giFlightCount].kernel = kernel;
+		giFlight[giFlightCount].flags = flags;
+		giFlightCount++;
+	}
+	os_unfair_lock_unlock(&giFlightLock);
+	return true;
+}
+static void giFlightEnd(uint32_t kernel, uint64_t flags) {
+	os_unfair_lock_lock(&giFlightLock);
+	for (int i = 0; i < giFlightCount; i++)
+		if (giFlight[i].kernel == kernel && giFlight[i].flags == flags) {
+			giFlight[i] = giFlight[--giFlightCount];
+			break;
+		}
+	os_unfair_lock_unlock(&giFlightLock);
+}
+// A frame's build: the warm-up's compile of the same pipeline is waited for (then this build is a cache hit).
+static void giFlightJoin(uint32_t kernel, uint64_t flags) {
+	if (giFlightBegin(kernel, flags)) return;
+	atomic_fetch_add(&giFlightJoined, 1);
+	while (!giFlightBegin(kernel, flags)) usleep(2000);
+}
+// Other work a first traced frame waits for, counted as in flight while it runs (ShadeTerrain's twins of own terrain's
+// layouts, GiWarmUp.neededNow): 1 begins, 0 ends. Any thread.
+void mc_gipixel_urgent_hold(int on) {
+	if (on) giUrgentBegin(-1);
+	else giUrgentEnd(-1);
+}
+// {in flight now, ray, composition and other builds asked, then milliseconds ago (-1: never): first asked, last asked, last
+// ready, preparation asked, started, finished; then the builds finished, then the builds joined to the warm-up's}. Counts and times since the last preparation was
+// asked for. Any thread.
+void mc_gipixel_urgent_status(double *out) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	_Atomic uint64_t *at[6] = {&giUrgentFirstNs, &giUrgentLastNs, &giUrgentReadyNs, &giPrepAskedNs, &giPrepStartNs, &giPrepDoneNs};
+	out[0] = atomic_load(&giUrgentPending);
+	for (int i = 0; i < 3; i++) out[1 + i] = atomic_load(&giUrgentAsked[i]);
+	for (int i = 0; i < 6; i++) {
+		uint64_t t = atomic_load(at[i]);
+		out[4 + i] = t ? (now - t) * 1e-6 : -1;
+	}
+	out[10] = atomic_load(&giUrgentDone);
+	out[11] = atomic_load(&giFlightJoined);
+}
 // mctaa.m: the QoS its GI variant's build starts at (giUrgentQos).
 unsigned mc_gipixel_urgent_qos(void) {
 	return (unsigned)giUrgentQos;
@@ -922,10 +1055,16 @@ static GiRayVariant *giRayStartQos(GiPixel *s, GiRayKernel kernel, GiRayFlags fl
 	v->next = s->variants;
 	v->kernel = kernel;
 	v->flags = flags;
+	v->askedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	s->variants = v;
+	int kind = qos == giUrgentQos ? 0 : -2; // (needed now: counted, and the warm-up waits; -2 neither)
+	if (kind == 0) giUrgentBegin(0);
 	dispatch_group_async(s->building, dispatch_get_global_queue(qos, 0), ^{
+		if (kind == 0) giFlightJoin((uint32_t) kernel, flags); // (not compiled twice beside the warm-up)
 		@autoreleasepool { giRayBuildVariant(s, v); }
+		if (kind == 0) giFlightEnd((uint32_t) kernel, flags);
 		atomic_store_explicit(&v->ready, true, memory_order_release);
+		if (kind == 0) giUrgentEnd(0);
 	});
 	return v;
 }
@@ -940,7 +1079,7 @@ static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, GiRayF
 		GiRayVariant *v = giRayStartUrgent(s, kernel, flags); // (a frame is not drawn until it is built)
 		if (!v) return NULL;
 		if (!atomic_load_explicit(&v->ready, memory_order_acquire)) {
-			giHoldPending(s, &v->ready);
+			giHoldPending(s, &v->ready, (uint32_t) v->kernel, v->flags, v->askedNs);
 			return NULL;
 		}
 		if (v->ray.pipeline) giHoldUsed(s, v);
@@ -982,7 +1121,9 @@ static void giRayPrewarm(GiPixel *s) {
 		GiRayFlags f = flags[i % shapes] | (i < shapes ? 0 : GI_RAY_NO_ABSORBERS);
 		if (!f) continue; // the baseline, built and checked by giPixelBuild
 		if ((f & GI_RAY_PREPARED_RECEIVER) && !s->prepareReceiver) continue;
-		if (!(records[i] = calloc(1, sizeof(GiRayVariant)))) continue;
+		bool started = false; // (the first frame's set, giHoldStartRemembered, may have it building already)
+		for (GiRayVariant *v = s->variants; v && !started; v = v->next) started = v->kernel == GI_DIFFUSE_KERNEL && v->flags == f;
+		if (started || !(records[i] = calloc(1, sizeof(GiRayVariant)))) continue;
 		records[i]->kernel = GI_DIFFUSE_KERNEL;
 		records[i]->flags = f;
 	}
@@ -1005,6 +1146,14 @@ static void giRayPrewarm(GiPixel *s) {
 // render thread and the ordinary variant traces until it is ready. Every lean record pairs with an
 // ordinary one that is built already, so neither the last glass or water leaving the traced volume
 // nor the first returning compiles anything on the render thread, and the records at most double.
+// Whether the pipeline for these flags is built (as giRayCompileVariant would key it), without starting it. Render thread.
+static bool giRayBuilt(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
+	if (s->materials) flags |= GI_RAY_MATERIALS;
+	flags = giRayVariantFlags(kernel, flags);
+	for (GiRayVariant *v = s->variants; v; v = v->next)
+		if (v->kernel == kernel && v->flags == flags) return atomic_load_explicit(&v->ready, memory_order_acquire) && v->ray.pipeline;
+	return false;
+}
 static GiRayPipeline *giRayAsyncQos(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending, qos_class_t qos) {
 	bool ignored;
 	if (!pending) pending = &ignored;
@@ -1072,6 +1221,7 @@ typedef struct GiComposeVariant {
 	uint32_t key;
 	id pipeline; // owned; nil once a build failed
 	atomic_bool ready;
+	uint64_t askedNs; // when it was asked for (the wait ledger)
 } GiComposeVariant;
 // Its key: bit 0 wet, 1 packed, 2 highlights, 3 materials, 4 look emitters, 5 to 28 the pixel format; or one of the rough
 // reflections' pipelines (constant 51): their composition (with bit 3 and the format, and bit 0 for the variant drawn in a
@@ -1144,6 +1294,7 @@ static GiComposeVariant *giComposeRecord(GiPixel *s, uint32_t key, bool *pending
 	GiComposeVariant *v = calloc(1, sizeof(*v));
 	if (!v) return NULL;
 	v->key = key;
+	v->askedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 	v->next = s->composites;
 	s->composites = v;
 	if (now || !s->building) {
@@ -1153,9 +1304,13 @@ static GiComposeVariant *giComposeRecord(GiPixel *s, uint32_t key, bool *pending
 		atomic_store_explicit(&v->ready, true, memory_order_release);
 		return v;
 	}
+	giUrgentBegin(1);
 	dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), ^{ // (a frame waits for it: urgent)
+		giFlightJoin(GI_FLIGHT_COMPOSE, key);
 		@autoreleasepool { giComposeBuild(s, v); }
+		giFlightEnd(GI_FLIGHT_COMPOSE, key);
 		atomic_store_explicit(&v->ready, true, memory_order_release);
+		giUrgentEnd(1);
 	});
 	*pending = true;
 	return NULL;
@@ -1327,12 +1482,28 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->device release];
 	free(s);
 }
+// The preparation's steps and their milliseconds, as the last giPixelBuild took them (mc_gipixel_prepare_steps): the
+// library from source, the functions specialized from it, the small pipelines, the first frame's set started, the
+// prewarmed ray pipelines, the wait for the side-by-side rest (the baseline ray pipeline, distant trace, filter, previews'
+// kernels), and that rest's own wall time; then the whole. giPrepSerial (giwarm, GIWARM_PREP_SERIAL=1): the rest one after another, as before.
+enum { GI_PREP_STEPS = 8 };
+static double giPrepSteps[GI_PREP_STEPS];
+static int giPrepSerial;
+void mc_gipixel_prepare_steps(double *out) {
+	for (int i = 0; i < GI_PREP_STEPS; i++) out[i] = giPrepSteps[i];
+}
+static __thread bool giWarmPrep; // (the warm-up's throwaway preparation: it starts no remembered records)
+static void giHoldStartRemembered(GiPixel *s);
+static bool giFrameSettingsKnown(void);
 static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, int cap) {
 	@autoreleasepool {
 		if (!mcGiDeviceSupported(device)) {
 			snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
 			return NULL;
 		}
+		uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), t = t0;
+		double steps[GI_PREP_STEPS] = {0};
+#define GI_PREP_STEP(i) do { uint64_t n_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); steps[i] = (n_ - t) * 1e-6; t = n_; } while (0)
 		NSError *e = nil;
 		MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
 		o.languageVersion = MTLLanguageVersion3_0;
@@ -1343,6 +1514,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 			snprintf(err, cap, "Per-pixel GI shader: %s", e.localizedDescription.UTF8String);
 			return NULL;
 		}
+		GI_PREP_STEP(0);
 		GiPixel *s = calloc(1, sizeof(*s));
 		if (!s) {
 			snprintf(err, cap, "Cannot allocate GI tracer");
@@ -1360,17 +1532,6 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		// undefined: the kernels without it. giFarCloudPipeline builds the trace with it.
 		s->farFunction = [lib newFunctionWithName:@"gi_far_trace" constantValues:plain error:&e];
 		s->farBandFunction = [lib newFunctionWithName:@"gi_far_band" constantValues:plain error:&e];
-		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
-		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
-		// mcopt.shade.ptgi.test.youngPaths.budget's count (mcgiyoung.h): built here with the tracer, off the render thread.
-		id<MTLFunction> youngCount = [[lib newFunctionWithName:@"gi_young_count"] autorelease];
-		if (youngCount) s->youngCount = [device newComputePipelineStateWithFunction:youngCount error:NULL];
-		id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
-		if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:&e];
-		id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
-		if (environment) s->environmentPipeline = [device newComputePipelineStateWithFunction:environment error:&e];
-		if (s->environmentPipeline)
-			s->environment = giPixelTexture(s, MTLPixelFormatRGBA16Float, 32, 32, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI atmospheric environment");
 		s->vs = [lib newFunctionWithName:@"gi_pixel_vs"];
 		MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
 		bool wet = false;
@@ -1382,21 +1543,49 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
 		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
 		s->emptyActors = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
-		if (!s->emptyActors || !s->vs || !s->fs || !giRayVariant(s,GI_DIFFUSE_KERNEL,0)) {
-			snprintf(err,cap,"Cannot create baseline hardware ray or composition pipeline");
-			mc_gipixel_free(s);
-			return NULL;
-		}
-		// Actor, conductor, distant and mirror combinations remain lazy.
-		giRayPrewarm(s);
-		// The game: what the last tracer drew with, so that turning path tracing on again starts with them (mcgihold.h).
-		if (giPreparing) giHoldPrewarm(s);
+		GI_PREP_STEP(1);
+		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
+		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
+		GI_PREP_STEP(2);
+		// The rest that no ray record depends on, side by side on this thread's QoS while the ray pipelines build here (12
+		// December 2026; one after another before): each writes only its own fields.
+		dispatch_group_t rest = dispatch_group_create();
+		dispatch_queue_t workers = dispatch_get_global_queue(qos_class_self(), 0);
+		void (^aside)(dispatch_block_t) = ^(dispatch_block_t b) {
+			if (giPrepSerial) b();
+			else dispatch_group_async(rest, workers, b);
+		};
+		uint64_t restStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		__block uint64_t restEnd = restStart;
+		dispatch_block_t (^timed)(dispatch_block_t) = ^dispatch_block_t(dispatch_block_t b) {
+			return [[^{
+				@autoreleasepool { b(); }
+				uint64_t n = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+				@synchronized(rest) { if (n > restEnd) restEnd = n; }
+			} copy] autorelease];
+		};
+		// mcopt.shade.ptgi.test.youngPaths.budget's count (mcgiyoung.h): built here with the tracer, off the render thread.
+		aside(timed(^{
+			id<MTLFunction> youngCount = [[lib newFunctionWithName:@"gi_young_count"] autorelease];
+			if (youngCount) s->youngCount = [device newComputePipelineStateWithFunction:youngCount error:NULL];
+		}));
+		aside(timed(^{
+			id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
+			if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:NULL];
+		}));
+		aside(timed(^{
+			id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
+			if (environment) s->environmentPipeline = [device newComputePipelineStateWithFunction:environment error:NULL];
+			if (s->environmentPipeline)
+				s->environment = giPixelTexture(s, MTLPixelFormatRGBA16Float, 32, 32, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI atmospheric environment");
+		}));
 		// (and the distant trace, which mc_gipixel_set_far would otherwise build on the render thread)
-		if (giPreparing && s->farFunction) {
+		bool preparing = giPreparing;
+		if (preparing && s->farFunction) aside(timed(^{
 			s->farTrace = [device newComputePipelineStateWithFunction:s->farFunction error:NULL];
 			s->farTried = s->farTrace != nil;
-		}
-		giFilterCompile(s);
+		}));
+		aside(timed(^{ giFilterCompile(s); }));
 		// The small pipelines the previews build on their first frame (glass bricks, highlight lights), here
 		// on the preparation worker instead of in that frame: plain functions, no specialization, so a few milliseconds each.
 		// Each site still builds its own if this one failed.
@@ -1414,10 +1603,51 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		                                         &s->energyTilesPipeline, &s->energyApplyPipeline, &s->waterColumnsPipeline,
 		                                         &s->glassHistoryPipeline, &s->waterHistoryPipeline, &s->mirrorApplyPipeline};
 		for (int i = 0; i < 12; i++) {
-			// (specialized with no constant set: gi_glass_upsample declares the history's, 120, unset here)
-			id<MTLFunction> fn = [[lib newFunctionWithName:extras[i] constantValues:[[MTLFunctionConstantValues new] autorelease]
-			                                         error:NULL] autorelease];
-			if (fn) *slots[i] = [device newComputePipelineStateWithFunction:fn error:NULL];
+			id<MTLComputePipelineState> *slot = slots[i];
+			NSString *name = extras[i];
+			aside(timed(^{
+				// (specialized with no constant set: gi_glass_upsample declares the history's, 120, unset here)
+				id<MTLFunction> fn = [[lib newFunctionWithName:name constantValues:[[MTLFunctionConstantValues new] autorelease]
+				                                         error:NULL] autorelease];
+				if (fn) *slot = [device newComputePipelineStateWithFunction:fn error:NULL];
+			}));
+		}
+		// The game: what the last tracer (or the last session, mcopt-cache/ptgi) drew with, so that turning path tracing on
+		// again starts with them (mcgihold.h): started now at the urgent QoS beside the rest, not waited for here.
+		if (giPreparing && !giWarmPrep) giHoldStartRemembered(s);
+		GI_PREP_STEP(3);
+		// The baseline ray pipeline beside the prewarmed ones (one after the other before), into a record of its own that
+		// joins the tracer's list here once built.
+		GiRayVariant *base = s->emptyActors && s->vs && s->fs ? calloc(1, sizeof(GiRayVariant)) : NULL;
+		if (base) {
+			base->kernel = GI_DIFFUSE_KERNEL;
+			base->flags = giRayVariantFlags(GI_DIFFUSE_KERNEL, 0);
+			if (giPrepSerial) giRayBuildVariant(s, base);
+			else dispatch_group_async(rest, workers, ^{ @autoreleasepool { giRayBuildVariant(s, base); } });
+		}
+		// Actor, conductor, distant and mirror combinations remain lazy. The fixed one-path shapes below are a guess without
+		// the settings' constants (materials, models, shared bounces...); with the settings known (the game, GiWarmUp) the
+		// first frame's set started above is the real one, and this guess only took the compiler from it (12 December 2026).
+		if (base && !giFrameSettingsKnown()) giRayPrewarm(s);
+		if (giPreparing && giWarmPrep) giHoldPrewarm(s);
+		GI_PREP_STEP(4);
+		dispatch_group_wait(rest, DISPATCH_TIME_FOREVER);
+		dispatch_release(rest);
+		bool baseline = base && base->ray.pipeline;
+		if (base) {
+			atomic_store_explicit(&base->ready, true, memory_order_relaxed); // published with the tracer
+			base->next = s->variants;
+			s->variants = base;
+		}
+		GI_PREP_STEP(5);
+		steps[6] = (restEnd - restStart) * 1e-6;
+		steps[7] = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) * 1e-6;
+#undef GI_PREP_STEP
+		if (!giWarmPrep) memcpy(giPrepSteps, steps, sizeof steps);
+		if (!baseline) {
+			snprintf(err,cap,"Cannot create baseline hardware ray or composition pipeline");
+			mc_gipixel_free(s);
+			return NULL;
 		}
 		s->reset = 1;
 		return s;
@@ -1466,21 +1696,38 @@ static void giPipelineAsyncAt(qos_class_t qos, dispatch_block_t work) {
 	dispatch_async(queue, block);
 	Block_release(block);
 }
-static void giPipelineAsync(dispatch_block_t work) {
-	giPipelineAsyncAt(giPipelineQos, work);
-}
 
+// The next preparation at user-initiated instead of giPipelineQos (GiWarmUp: while the world-loading screen is up, nothing
+// else needs the frame time and the frames wait for it; 12 December 2026). Any thread; read when the preparation is asked.
+static _Atomic int giPrepareUrgent;
+void mc_gipixel_prepare_urgent(int on) {
+	atomic_store(&giPrepareUrgent, on != 0);
+}
 McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
 	@autoreleasepool {
 		id<MTLDevice> device = ctx->device;
 		NSString *text = [NSString stringWithUTF8String:source];
 		if (!device || !text) return nil;
 		McGiPreparation *job = [McGiPreparation new];
-		giPipelineAsync(^{
+		// (needed now: the warm-up starts no new record until it has finished; the log line's counts start again here)
+		for (int i = 0; i < 3; i++) atomic_store(&giUrgentAsked[i], 0);
+		atomic_store(&giUrgentDone, 0);
+		atomic_store(&giUrgentFirstNs, 0);
+		atomic_store(&giUrgentLastNs, 0);
+		atomic_store(&giUrgentReadyNs, 0);
+		atomic_store(&giPrepStartNs, 0);
+		atomic_store(&giPrepDoneNs, 0);
+		atomic_store(&giPrepAskedNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+		giUrgentBegin(-1);
+		giPipelineAsyncAt(atomic_load(&giPrepareUrgent) ? QOS_CLASS_USER_INITIATED : giPipelineQos, ^{
 			@autoreleasepool {
 				@synchronized(job) {
-					if (job->abandoned) return;
+					if (job->abandoned) {
+						giUrgentEnd(-1);
+						return;
+					}
 				}
+				atomic_store(&giPrepStartNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 				giPreparing = true;
 				GiPixel *built = giPixelBuild(device, text, job->error, sizeof(job->error));
 				giPreparing = false;
@@ -1488,6 +1735,8 @@ McGiPreparation *mc_gipixel_prepare(Ctx *ctx, const char *source) {
 					job->result = built;
 					job->finished = YES;
 				}
+				atomic_store(&giPrepDoneNs, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+				giUrgentEnd(-1);
 			}
 		});
 		return job;
@@ -2061,6 +2310,14 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	s->bounceFrame = p->control.z;
 	// mcopt.shade.ptgi.test.youngPaths (mcgiyoung.h): the path budget by history length.
 	s->youngSchedule = giYoungSchedule(s, p, filterEdits, giPixelLightingChanged(s, p), reuse);
+	// The schedule refines a frame that is drawn as well without it: while its pipeline (the last frame's with the schedule)
+	// builds, this frame traces without it, as the frames before it did, and never waits (12 December 2026; before, the
+	// schedule's first frame waited about 3 s for it in a cold start).
+	if (s->youngSchedule && !giRaySync && s->youngLastFlags) {
+		bool pending = false;
+		GiRayFlags want = (s->youngLastFlags & ~(GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP | GI_RAY_SINGLE_PATH)) | s->youngSchedule;
+		if (!giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, want, &pending) && pending) s->youngSchedule = 0;
+	}
 	if (s->youngSchedule && s->youngQuieted) traceParams.moverBounds[86].w = 1; // (the frames after a resize: no added paths)
 	else if (s->youngSchedule & GI_RAY_YOUNG_PATHS) traceParams.moverBounds[86].w = -giYoungBudgetChance(s); // (0: no budget)
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
@@ -2132,6 +2389,17 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	             giReservoirCap(s->reservoirs) == 0;
 	bool reservoirs = ((p->control.x & GI_TEST_BOUNCE_RESERVOIRS) || split) && !reuse && !lightPaths && !s->reference;
 	GiRayPipeline *resample = NULL;
+	// Shared bounces refine a frame that is drawn as well without them (not the bounce lattice, which needs them): while
+	// either pipeline builds, this frame traces without them and does not wait (12 December 2026).
+	if (reservoirs && !split && !giRaySync) {
+		bool a = false, b = false;
+		GiRayKernel kernel = giReservoirCap(s->reservoirs) ? GI_RESERVOIR_HISTORY_KERNEL : GI_RESERVOIR_KERNEL;
+		bool readyA = giRayAsyncUrgent(s, kernel, flags, &a) != NULL || !a;
+		bool readyB = giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_RESERVOIRS | (connected ? GI_RAY_DISTANT : 0), &b) != NULL || !b;
+		// Without them only if the plain kernel is ready already: one not even started would be a whole cold compile
+		// beside the pair in flight, so the frame waits for the pair instead (a cold start waited 2.1 s for the plain one).
+		if ((!readyA || !readyB) && giRayBuilt(s, GI_DIFFUSE_KERNEL, rayFlags | (connected ? GI_RAY_DISTANT : 0))) reservoirs = false;
+	}
 	if (reservoirs) {
 		reservoirs = giReservoirsEnsure(s) && (resample = giRayVariant(s, giReservoirCap(s->reservoirs) ? GI_RESERVOIR_HISTORY_KERNEL : GI_RESERVOIR_KERNEL, flags)) != NULL &&
 		             giRayVariant(s, GI_DIFFUSE_KERNEL, rayFlags | GI_RAY_RESERVOIRS | (connected ? GI_RAY_DISTANT : 0)) != NULL;
@@ -2373,6 +2641,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c setTexture:s->youngTally atIndex:24];
 	}
 	s->youngSchedule = diffuse->flags & (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP);
+	s->youngLastFlags = diffuse->flags;
 	if (diffuse->flags & GI_RAY_PREPARED_RECEIVER) {
 		[c setComputePipelineState:s->prepareReceiver];
 		[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -2550,7 +2819,13 @@ static bool giFarCloudPipeline(GiPixel *s) {
 		};
 		if (!giRaySync && !s->building) s->building = dispatch_group_create();
 		if (giRaySync || !s->building) build();
-		else dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), build); // (drawn without it until ready: urgent)
+		else {
+			giUrgentBegin(2);
+			dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), ^{ // (drawn without it until ready: urgent)
+				build();
+				giUrgentEnd(2);
+			});
+		}
 	}
 	return atomic_load_explicit(&s->farCloudReady, memory_order_acquire) && s->farTraceCloud != nil;
 }
@@ -3279,7 +3554,13 @@ static bool giGlassRefractReady(GiPixel *s, id<MTLTexture> scene) {
 		};
 		if (!giRaySync && !s->building) s->building = dispatch_group_create();
 		if (giRaySync || !s->building) build();
-		else dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), build); // (drawn without it until ready: urgent)
+		else {
+			giUrgentBegin(2);
+			dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), ^{ // (drawn without it until ready: urgent)
+				build();
+				giUrgentEnd(2);
+			});
+		}
 	}
 	if (atomic_load(&s->glassRefractState) != 2 || !s->glassBlendRefract) return false;
 	if (!s->glassBehind || s->glassBehind.width != scene.width || s->glassBehind.height != scene.height ||
@@ -3714,7 +3995,7 @@ static id<MTLTexture> giPixelDenoise(GiPixel *s, id<MTLCommandBuffer> cb, const 
 // A composition record this frame needs that a worker is still building (giHoldPending).
 static void giComposePending(GiPixel *s, uint32_t key) {
 	for (GiComposeVariant *v = s->composites; v; v = v->next)
-		if (v->key == key) giHoldPending(s, &v->ready);
+		if (v->key == key) giHoldPending(s, &v->ready, 255, key, v->askedNs);
 }
 static uint32_t giComposeKey(GiPixel *s, MTLPixelFormat format, bool wet, bool packed, bool highlights) {
 	// mcopt.shade.ptgi.test.look.emitters (mc_gipixel_look_emitters): function constant 61, else undefined

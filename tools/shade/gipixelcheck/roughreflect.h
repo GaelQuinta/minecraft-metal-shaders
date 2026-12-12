@@ -330,6 +330,7 @@ static void rrBias(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 static void rrMirror(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                      GiParams *gp) {
 	check(mc_gipixel_mirrors(s), "compile native specular pipeline");
+	mirrorGuideRestart(s, g, enc, scene, depth, p); // (GI_ALSO=fixed: the guides made again with write first)
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
 	memset(cells, 0, n * n * n * sizeof(*cells));
 	for (int y = 0; y < n; y++)

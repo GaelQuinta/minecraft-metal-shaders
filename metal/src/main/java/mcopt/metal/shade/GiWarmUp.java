@@ -34,6 +34,12 @@ public final class GiWarmUp {
 	 * replaced.
 	 */
 	static final String ARCHIVE = "mcopt.shade.ptgi.test.archive";
+	/**
+	 * Needed now first (mcgiwarm.h, default true, read as a warm-up starts): the warm-up starts no new pipeline while one a
+	 * frame waits for, or the tracer's preparation, is being built, and leaves four of Metal's concurrent compiles to them.
+	 * false: every slot, no gate, as before.
+	 */
+	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
 	private static boolean configured, lowered, titleTried, archiveTried, archiveOpen;
 
 	private GiWarmUp() {}
@@ -50,7 +56,17 @@ public final class GiWarmUp {
 			ARCHIVE_OPEN = handle("mc_gipixel_archive_open", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)),
 			ARCHIVE_SAVE = handle("mc_gipixel_archive_save", FunctionDescriptor.of(JAVA_INT)),
 			FREES_WAIT = handle("mc_gipixel_frees_wait", FunctionDescriptor.of(JAVA_INT, JAVA_INT)),
-			WARM_QOS = handle("mc_gipixel_warm_qos", FunctionDescriptor.ofVoid(JAVA_INT));
+			WARM_QOS = handle("mc_gipixel_warm_qos", FunctionDescriptor.ofVoid(JAVA_INT)),
+			WARM_GATE = handle("mc_gipixel_warm_gate", FunctionDescriptor.ofVoid(JAVA_INT)),
+			URGENT = handle("mc_gipixel_urgent_status", FunctionDescriptor.ofVoid(JAVA_LONG)),
+			URGENT_HOLD = handle("mc_gipixel_urgent_hold", FunctionDescriptor.ofVoid(JAVA_INT)),
+			FRAME_FEATURES = handle("mc_gipixel_frame_features", FunctionDescriptor.ofVoid(JAVA_INT, JAVA_INT)),
+			PREPARE_URGENT = handle("mc_gipixel_prepare_urgent", FunctionDescriptor.ofVoid(JAVA_INT)),
+			PREPARE_STEPS = handle("mc_gipixel_prepare_steps", FunctionDescriptor.ofVoid(JAVA_LONG)),
+			REMEMBER = handle("mc_gipixel_remember", FunctionDescriptor.ofVoid(JAVA_LONG)),
+			REMEMBERED_EXPORT = handle("mc_gipixel_remembered_export", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT)),
+			REMEMBERED_IMPORT = handle("mc_gipixel_remembered_import", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			WAITED = handle("mc_gipixel_waited", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT));
 	}
 
 	// ---- progress, said on screen (never silent) -----------------------------------------------------------------------
@@ -93,6 +109,33 @@ public final class GiWarmUp {
 	/** ShadePixelGi.resolve: a frame was drawn with path tracing. */
 	static void traced() {
 		lastTracedNs = System.nanoTime();
+		if (firstTracedNs == 0) firstTracedNs = lastTracedNs;
+		else if (!frameSetWritten) {
+			// the union of what the frames drew with over the session's first minute, settled variants included, then written
+			if (lastTracedNs - rememberedNs > 2_000_000_000L) {
+				rememberedNs = lastTracedNs;
+				try {
+					Native.REMEMBER.invokeExact(ShadePixelGi.tracer());
+				} catch (Throwable t) {
+					// (the file then holds less)
+				}
+			}
+			if (lastTracedNs - firstTracedNs > 60_000_000_000L) writeFrameSet();
+		}
+		if (!timelineSaid) {
+			timeline("at the first traced frame", GiLoadHold.startedNs());
+			// what the frames before it were not traced for, then the pipelines they waited for (at most 12 lines in all)
+			long base = firstWorldNs != 0 ? firstWorldNs : lastTracedNs;
+			int lines = 0;
+			for (var e : NOT_TRACED.entrySet()) {
+				if (lines++ == 5) break;
+				long[] r = e.getValue();
+				System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up not traced for %s: frames %+.1f to %+.1f s (%d)", e.getKey(),
+					(r[0] - base) / 1e9, (r[1] - base) / 1e9, r[2]));
+			}
+			logWaited("before the first traced frame (s from the world's first frame)", base, 12 - lines);
+			timelineSaid = true;
+		}
 	}
 
 	/** Whether traced light is on screen: a frame was drawn with path tracing in the last half second. */
@@ -118,8 +161,182 @@ public final class GiWarmUp {
 		if (!ShadePixelGi.tracerReady()) return ShadeLang.t("preparando el trazador", "preparing the tracer");
 		if (!ShadePathGi.running()) return ShadeLang.t("sin trazar aquí", "not traced here");
 		if (!ShadePathGi.ready()) return ShadeLang.t("preparando la escena", "preparing the scene");
-		String p = progressText();
-		return p.isEmpty() ? ShadeLang.t("preparando sombreadores", "preparing shaders") : p;
+		return neededText();
+	}
+
+	/**
+	 * "preparing shaders 12 of 31": the builds the frames have asked for since the tracer's preparation (needed now, tens),
+	 * not the warm-up's background list (hundreds, F3 and the title screen keep that count); "preparing shaders" while none
+	 * is in flight (own terrain's pipelines, or between two frames' requests).
+	 */
+	static String neededText() {
+		double[] u = urgent();
+		int asked = (int) (u[1] + u[2] + u[3]), done = Math.min((int) u[10], asked);
+		return asked > done ? String.format(Locale.ROOT, ShadeLang.t("preparando sombreadores %d de %d", "preparing shaders %d of %d"), done, asked)
+			: ShadeLang.t("preparando sombreadores", "preparing shaders");
+	}
+
+	/**
+	 * ShadeTerrain: work the first traced frame waits for (own terrain's path-tracing twins) begins (true) or ends (false);
+	 * meanwhile the warm-up starts no new pipeline (mcgiwarm.h). Calls pair up; never throws.
+	 */
+	public static void neededNow(boolean on) {
+		try {
+			Native.URGENT_HOLD.invokeExact(on ? 1 : 0);
+		} catch (Throwable t) {
+			// (the warm-up as without the gate)
+		}
+	}
+
+	/**
+	 * Own terrain's work the first traced frame waits for (its traced stages' libraries, the twins' round): run on two threads
+	 * of its own at user-initiated, as the shader pool's, rather than queued behind the pool's backlog (the author's
+	 * prewarm of every stage variant, about 48 library compiles and then their pipelines, which put the twins' round 4 s
+	 * behind the tracer's preparation on 12 December 2026); counted as needed now meanwhile. Never throws.
+	 */
+	public static void soon(Runnable task) {
+		neededNow(true);
+		try {
+			SOON.execute(() -> {
+				try {
+					task.run();
+				} finally {
+					neededNow(false);
+				}
+			});
+		} catch (Throwable t) {
+			neededNow(false);
+			task.run();
+		}
+	}
+
+	private static final java.util.concurrent.ExecutorService SOON = java.util.concurrent.Executors.newFixedThreadPool(2, r -> {
+		Thread t = new Thread(() -> {
+			try {
+				ShadeNative.compileThreadQos(0x19); // (user-initiated, as the shader pool's threads)
+			} catch (Throwable e) {
+				// (the default QoS)
+			}
+			r.run();
+		}, "mcopt-ptgi-terrain");
+		t.setDaemon(true);
+		return t;
+	});
+
+	/** mc_gipixel_urgent_status (mcgipixel.m): zeros if it cannot be read. */
+	private static double[] urgent() {
+		double[] u = new double[12];
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long out = stack.nmalloc(8, 12 * 8);
+			Native.URGENT.invokeExact(out);
+			for (int i = 0; i < 12; i++) u[i] = MemoryUtil.memGetDouble(out + 8L * i);
+		} catch (Throwable t) {
+			java.util.Arrays.fill(u, 0);
+		}
+		return u;
+	}
+
+	// ---- the start-up's timeline, for a cold start's log (12 December 2026) ---------------------------------------------
+	/** The world session's first world frame (0: none yet), and whether its first traced frame was logged. */
+	private static long firstWorldNs;
+	private static boolean timelineSaid;
+
+	/** GiLoadHold.arm: the world was left; the next world's first frame starts a new timeline. */
+	static void worldLeft() {
+		firstWorldNs = 0;
+		timelineSaid = false;
+		NOT_TRACED.clear();
+	}
+
+	/** Why world frames were not traced before the session's first traced frame: first and last frame (nanoTime), frames. */
+	private static final java.util.Map<String, long[]> NOT_TRACED = new java.util.LinkedHashMap<>();
+
+	/** ShadePixelGi: a world frame with path tracing on was not traced, for this reason (render thread). */
+	static void notTraced(String why) {
+		if (timelineSaid) return;
+		long now = System.nanoTime();
+		long[] r = NOT_TRACED.computeIfAbsent(why, k -> new long[] {now, now, 0});
+		r[1] = now;
+		r[2]++;
+	}
+
+	private static final String[] KERNELS = {"diffuse", "mirror", "window sun", "light paths", "highlights", "shafts", "rough", "water mirror",
+		"water light", "water resolve", "glass mirror", "glass light", "shared bounces", "shared bounces' history", "refraction", "light volume", "light cache"};
+
+	/**
+	 * The pipelines frames were not drawn for (mcgipixel.m's wait ledger, longest first), at most max lines, then cleared:
+	 * each with when it was asked for, the first and last frame that waited and how many did, in s from base. Render thread.
+	 */
+	static void logWaited(String when, long base, int max) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long out = stack.nmalloc(8, max * 6 * 8);
+			int n = (int) Native.WAITED.invokeExact(out, max, 1);
+			long now = System.nanoTime();
+			for (int i = 0; i < n; i++) {
+				double[] o = new double[6];
+				for (int j = 0; j < 6; j++) o[j] = MemoryUtil.memGetDouble(out + 8L * (6 * i + j));
+				int kernel = (int) o[0];
+				String what = kernel == 255 ? String.format(Locale.ROOT, "composition 0x%x", (long) o[1])
+					: String.format(Locale.ROOT, "%s ray pipeline 0x%x", kernel < KERNELS.length ? KERNELS[kernel] : "kernel " + kernel, (long) o[1]);
+				java.util.function.DoubleFunction<String> at = ago -> String.format(Locale.ROOT, "%+.1f", (now - (long) (ago * 1e6) - base) / 1e9);
+				System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI waited %s for %s: asked %s, frames waited %s to %s (%d)", when, what,
+					at.apply(o[2]), at.apply(o[3]), at.apply(o[4]), (int) o[5]));
+			}
+		} catch (Throwable t) {
+			// (only the lines are lost)
+		}
+	}
+
+	/** ShadeGiTimings, each minute: the pipelines waited for, when the longest wait passed 250 ms; else the ledger cleared. */
+	static void minuteWaits(double worstWaitMs) {
+		long base = firstWorldNs != 0 ? firstWorldNs : System.nanoTime();
+		if (worstWaitMs > 250) logWaited("in the last minute (s from the world's first frame)", base, 6);
+		else try (MemoryStack stack = MemoryStack.stackPush()) {
+			int unused = (int) Native.WAITED.invokeExact(stack.nmalloc(8, 8), 0, 1);
+		} catch (Throwable t) {
+			// (nothing to clear)
+		}
+	}
+
+	/**
+	 * One log line of where the start-up's time went, in seconds from the world session's first world frame: when the load
+	 * hold began (holdNs, 0 if none), the tracer's preparation (asked, started behind the warm-up's on their shared queue,
+	 * finished), own terrain's path-tracing gate, the builds the frames asked for by kind with the first and last asked and
+	 * the last ready, the warm-up's count, and the render thread's time building own terrain's pipelines. At the first traced
+	 * frame (traced) and at the hold's release (GiLoadHold). Never throws.
+	 */
+	static void timeline(String when, long holdNs) {
+		try {
+			long now = System.nanoTime(), base = firstWorldNs != 0 ? firstWorldNs : now;
+			double[] u = urgent();
+			java.util.function.DoubleFunction<String> at = ago -> ago < 0 ? "-" : String.format(Locale.ROOT, "%+.1f", (now - (long) (ago * 1e6) - base) / 1e9);
+			double[] st = new double[6];
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long out = stack.nmalloc(8, 6 * 8);
+				Native.STATUS.invokeExact(out);
+				for (int i = 0; i < 6; i++) st[i] = MemoryUtil.memGetDouble(out + 8L * i);
+			}
+			long gate = mcopt.metal.shade.terrain.ShadeTerrain.giGateNs();
+			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up %s, s from the world's first frame: now %+.1f, hold %s; tracer preparation asked %s, started %s, done %s;"
+					+ " terrain gate %s; frame builds %d ray, %d composition, %d other (%d still building), first asked %s, last asked %s, last ready %s;"
+					+ " warm-up %s %d of %d; own terrain built on the render thread %.0f in %.0f ms",
+				when, (now - base) / 1e9, holdNs != 0 ? String.format(Locale.ROOT, "%+.1f", (holdNs - base) / 1e9) : "-", at.apply(u[7]), at.apply(u[8]), at.apply(u[9]),
+				gate != 0 ? String.format(Locale.ROOT, "%+.1f", (gate - base) / 1e9) : "-", (int) u[1], (int) u[2], (int) u[3],
+				Math.max(0, (int) (u[1] + u[2] + u[3] - u[10])), at.apply(u[4]), at.apply(u[5]), at.apply(u[6]),
+				st[0] == 1 ? "running" : st[0] == 0 ? "none" : "done", (int) (st[4] + st[5]), (int) st[3],
+				mcopt.metal.shade.terrain.ShadeTerrain.builtCount(), mcopt.metal.shade.terrain.ShadeTerrain.builtMs()));
+			double[] p = new double[8];
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long out = stack.nmalloc(8, 8 * 8);
+				Native.PREPARE_STEPS.invokeExact(out);
+				for (int i = 0; i < 8; i++) p[i] = MemoryUtil.memGetDouble(out + 8L * i);
+			}
+			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up: the tracer's preparation took %.0f ms: library %.0f, functions %.0f, small pipelines %.0f, first frame's set started %.0f,"
+				+ " prewarmed ray pipelines %.0f, then waited %.0f for the rest side by side (baseline, filter, previews' kernels; its own %.0f); frames' builds that waited for the warm-up's or were skipped by it %d",
+				p[7], p[0], p[1], p[2], p[3], p[4], p[5], p[6], (int) u[11]));
+		} catch (Throwable t) {
+			// (only the log line is lost)
+		}
 	}
 
 	/**
@@ -152,9 +369,8 @@ public final class GiWarmUp {
 		if (now - noticeNs < 1_000_000_000L) return;
 		noticeNs = now;
 		noticeShown = true;
-		String p = progressText();
 		mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
-			net.minecraft.network.chat.Component.literal(p.isEmpty() ? ShadeLang.t("preparando sombreadores", "preparing shaders") : p)));
+			net.minecraft.network.chat.Component.literal(neededText())));
 	}
 
 	/**
@@ -163,6 +379,7 @@ public final class GiWarmUp {
 	 */
 	static void inWorld() {
 		lastWorldNs = System.nanoTime();
+		if (firstWorldNs == 0) firstWorldNs = lastWorldNs;
 		if (high) priority(false);
 	}
 
@@ -186,6 +403,14 @@ public final class GiWarmUp {
 	/** Before a preparation or a warm-up: the preparation queue's QoS, utility with the warm-up on (once it changes). */
 	static void configure() throws Throwable {
 		if (!archiveTried && Live.b(ARCHIVE, true)) openArchive();
+		// the first frame's set (mcgihold.h, giFrameSet): these settings, the last session's at them read once
+		int features = features();
+		Native.FRAME_FEATURES.invokeExact(features, ShadeConfig.HDR_FORMAT);
+		if (!frameSetRead) readFrameSet(features);
+		// a preparation asked for while the world-loading screen is up runs at user-initiated: nothing else needs the frame
+		// time, and the frames wait for it (12 December 2026)
+		var screen = net.minecraft.client.Minecraft.getInstance().gui.screen();
+		Native.PREPARE_URGENT.invokeExact(screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen ? 1 : 0);
 		boolean on = on();
 		if (configured && on == lowered) return;
 		Native.QOS.invokeExact(on ? 1 : 0);
@@ -276,6 +501,7 @@ public final class GiWarmUp {
 
 	private static void start(long ctx, String when, int features, int[] also) throws Throwable {
 		configure();
+		Native.WARM_GATE.invokeExact(Live.b(GATE, true) ? 1 : 0);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			Native.ALSO.invokeExact(MemoryUtil.memAddress(stack.ints(also)), also.length);
 		}
@@ -323,6 +549,89 @@ public final class GiWarmUp {
 		}
 		running = false;
 		saveArchive();
+	}
+
+	// ---- the first frame's set across sessions (12 December 2026) --------------------------------------------------------
+	private static final String FRAME_SET_FILE = "frame-set-v1.txt";
+	private static boolean frameSetRead, frameSetWritten;
+	private static long firstTracedNs, rememberedNs;
+	private static String shaderHash;
+
+	private static String shaderHash() throws Exception {
+		if (shaderHash == null) {
+			byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(ShadePixelGi.shaderSource().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+			shaderHash = java.util.HexFormat.of().formatHex(digest, 0, 8);
+		}
+		return shaderHash;
+	}
+
+	private static java.nio.file.Path frameSetPath() {
+		return net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("mcopt-cache").resolve("ptgi").resolve(FRAME_SET_FILE);
+	}
+
+	private static String frameSetKey(int features) throws Exception {
+		return "hash " + shaderHash() + " features " + features + " format " + ShadeConfig.HDR_FORMAT;
+	}
+
+	/**
+	 * Once a session, before the first preparation: what the frames of the last session drew with at the same shaders and
+	 * settings (written by writeFrameSet), handed to the native side, which starts them as soon as the tracer's library is
+	 * built and lists them first in the warm-up. Another hash or settings line: ignored. Never throws.
+	 */
+	private static void readFrameSet(int features) {
+		frameSetRead = true;
+		try {
+			java.nio.file.Path p = frameSetPath();
+			if (!java.nio.file.Files.exists(p)) return;
+			java.util.List<String> lines = java.nio.file.Files.readAllLines(p);
+			if (lines.size() < 2 || !lines.get(1).trim().equals(frameSetKey(features))) return;
+			java.util.List<long[]> rows = new java.util.ArrayList<>();
+			for (String line : lines.subList(2, lines.size())) {
+				String[] f = line.trim().split("\\s+");
+				if (f.length == 2) rows.add(new long[] {Long.parseUnsignedLong(f[0]), Long.parseUnsignedLong(f[1])});
+			}
+			if (rows.isEmpty() || rows.size() > 64) return;
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long in = stack.nmalloc(8, rows.size() * 16);
+				for (int i = 0; i < rows.size(); i++) {
+					MemoryUtil.memPutLong(in + 16L * i, rows.get(i)[0]);
+					MemoryUtil.memPutLong(in + 16L * i + 8, rows.get(i)[1]);
+				}
+				Native.REMEMBERED_IMPORT.invokeExact(in, rows.size());
+			}
+			System.out.println("[mcopt] PTGI shaders: the first frame's " + rows.size() + " pipelines from the last session are built first");
+		} catch (Throwable t) {
+			// (a cache: the census's likeliest instead)
+		}
+	}
+
+	/**
+	 * A minute after a session's first traced frame, once: what the frames drew with meanwhile (the union, sampled every 2 s),
+	 * for the next session at these settings. Never throws.
+	 */
+	private static void writeFrameSet() {
+		frameSetWritten = true;
+		try {
+			Native.REMEMBER.invokeExact(ShadePixelGi.tracer());
+			String text;
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long out = stack.nmalloc(8, 64 * 16);
+				int n = (int) Native.REMEMBERED_EXPORT.invokeExact(out, 64);
+				if (n == 0) return;
+				StringBuilder b = new StringBuilder("# path tracing's first-frame pipelines (GiWarmUp): kernel and flags, for the next session at these settings\n");
+				b.append(frameSetKey(features())).append('\n');
+				for (int i = 0; i < n; i++)
+					b.append(Long.toUnsignedString(MemoryUtil.memGetLong(out + 16L * i))).append(' ').append(Long.toUnsignedString(MemoryUtil.memGetLong(out + 16L * i + 8))).append('\n');
+				text = b.toString();
+			}
+			java.nio.file.Path p = frameSetPath();
+			java.nio.file.Files.createDirectories(p.getParent());
+			java.nio.file.Path tmp = p.resolveSibling(FRAME_SET_FILE + ".tmp");
+			java.nio.file.Files.writeString(tmp, text);
+			java.nio.file.Files.move(tmp, p, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+		} catch (Throwable t) {
+			// (a cache: the next session derives the set)
+		}
 	}
 
 	/** The archive for this shader source, GPU and OS build (mcgiarchive.h), once a session. Logs what it found. */
@@ -401,26 +710,30 @@ public final class GiWarmUp {
 	}
 
 	/**
-	 * The settings a warm-up also lists the pipelines of, after the current ones (mc_gipixel_warm_also): the other quality
-	 * levels, so that switching level finds its pipelines built, and while an A/B binding has a key (GiTestKey.abBound), the
-	 * light cache, shared bounces and the young clamp each the other way; and the young paths the other way (the page's
-	 * Catch-up rays, off by default), so that turning that row on or off builds nothing in front of the player, the compute
-	 * filter's skipping kernels included (those the render thread would otherwise build).
+	 * The settings a warm-up also lists the pipelines of, after the current ones (mc_gipixel_warm_also), most likely first
+	 * (12 December 2026; the native list keeps this order): the young paths the other way (the page's Catch-up rays, off by
+	 * default), so that turning that row on or off builds nothing in front of the player, the compute filter's skipping
+	 * kernels included (those the render thread would otherwise build); the other quality levels, the nearest first (the
+	 * higher of two as near), so that switching level finds its pipelines built; and last, only in a development build or
+	 * while an A/B binding has a key (GiTestKey.abBound), the light cache, shared bounces and the young clamp each the other
+	 * way, and the bounce light's resolution trial while its row is shown.
 	 */
 	private static int[] alsoSets(int features) {
 		java.util.List<Integer> sets = new java.util.ArrayList<>();
+		int young = 3 << 19; // (GI_WARM_YOUNG and GI_WARM_YOUNG_SKIP: both parts, as the row turns them on)
+		sets.add((features & young) != 0 ? features & ~young : features | young);
+		int current = ShadeGiQuality.level();
+		for (int d = 1; d <= GiBudget.ULTRA; d++)
+			for (int l : new int[] {current + d, current - d})
+				if (l >= GiBudget.PERFORMANCE && l <= GiBudget.ULTRA) sets.add(features(l));
 		if (ShadeExperimental.PTGI_DEV || GiAbKey.bound()) { // (the play build's A/B keys: both states built)
 			int cache = 1 << 27 | 1 << 28;
 			sets.add((features & 1 << 27) != 0 ? features & ~cache : features | cache);
 			sets.add(features ^ 1 << 23);
 			sets.add(features ^ 1 << 21);
 		}
-		int young = 3 << 19; // (GI_WARM_YOUNG and GI_WARM_YOUNG_SKIP: both parts, as the row turns them on)
-		sets.add((features & young) != 0 ? features & ~young : features | young);
 		// (the bounce light's resolution, a trial: its pipelines the other way while its row is shown)
 		if (ShadeExperimental.PTGI_DEV || System.getProperty(ShadePixelGi.BOUNCE_SCALE) != null) sets.add(features ^ 1 << 29);
-		int current = ShadeGiQuality.level();
-		for (int l = GiBudget.ULTRA; l >= GiBudget.PERFORMANCE; l--) if (l != current) sets.add(features(l));
 		return sets.stream().mapToInt(Integer::intValue).toArray();
 	}
 

@@ -17,7 +17,7 @@ import net.minecraft.network.chat.Component;
  * entering a world (not a portal, a respawn or a dimension change), single-player not opened to LAN, path tracing switched on
  * and able to run, the warm-up and the background shader builds on (without them the first frame builds what it needs
  * itself), no warm-up failure, and traced light not on screen already (a warm cache: the screen closes as it would have).
- * Released on the first traced frame, the player's "Continue without waiting", 15 s, or when nothing will be traced (the
+ * Released on the first traced frame, the player's "Continue without waiting", 30 s (mcopt.shade.ptgi.loadHold.cap), or when nothing will be traced (the
  * switch turned off, a failure, or no world frame tracing for 1 s). While held the screen pauses a single-player game (as a
  * pause screen), shows one grey line with what is being prepared and the button. One log line says how it ended.
  *
@@ -30,7 +30,9 @@ import net.minecraft.network.chat.Component;
  */
 public final class GiLoadHold {
 	static final String KEY = "mcopt.shade.ptgi.loadHold";
-	private static final long CAP_NS = 15_000_000_000L, IDLE_NS = 1_000_000_000L;
+	private static final long IDLE_NS = 1_000_000_000L;
+	/** The longest hold in seconds (default 30, read live; 1 to 120): mcopt.shade.ptgi.loadHold.cap. */
+	static final String CAP = KEY + ".cap";
 	/** Whether the next screen that would close is decided on (once a world session). */
 	private static boolean armed = true;
 	private static volatile boolean skipped;
@@ -44,6 +46,13 @@ public final class GiLoadHold {
 	public static void arm() {
 		armed = true;
 		held = null;
+		startNs = 0;
+		GiWarmUp.worldLeft();
+	}
+
+	/** When the hold of this world session began (System.nanoTime), 0 if the screen was not held. */
+	static long startedNs() {
+		return startNs;
 	}
 
 	/**
@@ -70,11 +79,17 @@ public final class GiLoadHold {
 			String end = release();
 			if (end == null) return true;
 			log((System.nanoTime() - startNs) / 1e9, end);
+			GiWarmUp.timeline("at the load hold's release (" + end + ")", startNs);
 		} catch (Throwable t) { // (never keeps the screen open by an error)
 			System.out.println("[mcopt] PTGI load hold: released: " + t);
 		}
 		held = null;
 		return false;
+	}
+
+	/** Whether the loading screen is being held now (ShadeTerrain: no settle for layouts still arriving meanwhile). */
+	public static boolean active() {
+		return held != null;
 	}
 
 	/** Whether this screen is being held (it then pauses a single-player game and shows the line and the button). */
@@ -91,7 +106,7 @@ public final class GiLoadHold {
 		return ShadeLang.t("Continuar sin esperar", "Continue without waiting");
 	}
 
-	/** The grey line: "Path-traced lighting: preparing shaders 120 of 195" (GiWarmUp.phase). */
+	/** The grey line: "Path-traced lighting: preparing shaders 12 of 31" (GiWarmUp.phase: what the frames wait for). */
 	public static Component line() {
 		return Options.genericValueLabel(Component.literal(ShadeGiOptions.PATH_TRACING.caption()), Component.literal(GiWarmUp.phase()));
 	}
@@ -125,7 +140,7 @@ public final class GiLoadHold {
 		if (ShadePathGi.running()) idleNs = 0;
 		else if (idleNs == 0) idleNs = now;
 		else if (now - idleNs > IDLE_NS) return "not needed: no frame traced behind the screen";
-		if (now - startNs > CAP_NS) return "timeout";
+		if (now - startNs > (long) (Live.f(CAP, 30f, 1f, 120f) * 1e9)) return "timeout";
 		return null;
 	}
 

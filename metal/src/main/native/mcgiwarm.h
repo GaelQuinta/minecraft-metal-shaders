@@ -69,10 +69,18 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	// Optional constants (giRayVariant): the frame uses the pipeline with them once ready, else the one without.
 	uint32_t optional = (features & GI_WARM_PAIRED ? GI_RAY_SECOND_PAIR : 0) | (features & GI_WARM_MANY ? GI_RAY_MANY_LIGHTS : 0) |
 	                    (features & GI_WARM_CLOUD_SUN ? GI_RAY_LOOK_CLOUD_SUN : 0) | (features & GI_WARM_LEAF ? GI_RAY_LEAF_LIGHT : 0);
-	// The young schedules a frame can trace with (mcgiyoung.h): more paths alone, and with settled texels skipping.
-	uint32_t young[2] = {features & GI_WARM_YOUNG ? GI_RAY_YOUNG_PATHS : 0, GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP};
-	int youngs = (features & GI_WARM_YOUNG) && (features & GI_WARM_YOUNG_SKIP) ? 2 : 1;
-	if (!(features & GI_WARM_YOUNG) && (features & GI_WARM_YOUNG_SKIP)) young[0] = GI_RAY_YOUNG_SKIP;
+	// The young schedules a frame can trace with (mcgiyoung.h): none (the first frames, before the filter has a history),
+	// more paths alone, and with settled texels skipping. A schedule drops the one-path loop (its added paths need it).
+	// Most likely first: the settled schedule, none, then more paths alone (a lighting change turns the skip off).
+	uint32_t young[3] = {0};
+	int youngs = 1;
+	uint32_t settled = (features & GI_WARM_YOUNG ? GI_RAY_YOUNG_PATHS : 0) | (features & GI_WARM_YOUNG_SKIP ? GI_RAY_YOUNG_SKIP : 0);
+	if (settled) {
+		young[0] = settled;
+		young[1] = 0;
+		youngs = 2;
+		if (settled == (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP)) young[youngs++] = GI_RAY_YOUNG_PATHS;
+	}
 	// Shared bounces: the path kernel with them (62) where the frame has no light subpaths, which the census leaves out.
 	// (the bounce lattice turns them on: mcgibounce.h)
 	uint32_t reservoirs = features & (GI_WARM_RESERVOIRS | GI_WARM_BOUNCE_SPLIT) ? GI_RAY_RESERVOIRS : 0;
@@ -92,17 +100,19 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 					}
 	for (int i = 0; i < d; i++) {
 		for (int y = 0; y < youngs; y++) {
-			n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y]);
-			if (optional) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional);
+			uint32_t f = young[y] ? (diffuse[i] & ~GI_RAY_SINGLE_PATH) | young[y] : diffuse[i];
+			n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs);
+			if (reservoirs && !split) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f); // (drawn while shared bounces' pipelines build)
+			if (optional) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional);
 			for (int o = 0; split && o <= (optional ? 1 : 0); o++) {
-				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | (o ? optional : 0) | GI_RAY_BOUNCE_SPLIT);
-				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | (o ? optional : 0) | GI_RAY_BOUNCE_PASS);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | (o ? optional : 0) | GI_RAY_BOUNCE_SPLIT);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | (o ? optional : 0) | GI_RAY_BOUNCE_PASS);
 			}
-			if (cache) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache);
+			if (cache) n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional | cache);
 			// (the light cache with the bounce lattice: both passes read and feed it)
 			if (cache && split) {
-				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache | GI_RAY_BOUNCE_SPLIT);
-				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, diffuse[i] | reservoirs | young[y] | optional | cache | GI_RAY_BOUNCE_PASS);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional | cache | GI_RAY_BOUNCE_SPLIT);
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional | cache | GI_RAY_BOUNCE_PASS);
 			}
 		}
 		if (reservoirs) {
@@ -246,6 +256,20 @@ void mc_gipixel_warm_also(const uint32_t *sets, int n) {
 	for (int i = 0; i < giWarmAlsoCount; i++) giWarmAlso[i] = sets[i];
 }
 
+// The first frame's set (mcgihold.h, giFrameSet): listed first.
+enum { GI_FRAME_SET_MAX = 96 };
+static int giFrameSet(uint32_t features, uint32_t format, uint64_t *out, bool urgent);
+
+// Needed now first (12 December 2026): a lane takes no new record while a build a frame waits for, or the tracer's own
+// preparation, is in flight (giUrgentPending, mcgipixel.m), and looks again GI_WARM_GATE_MS later; and the lanes leave
+// giWarmReserve of Metal's concurrent compiles free for such builds. mc_gipixel_warm_gate(0)
+// (mcopt.shade.ptgi.test.warmGate=false): every compile slot and no gate, as before. Any thread; read as each lane starts.
+enum { GI_WARM_GATE_MS = 20 };
+static _Atomic int giWarmGate = 1, giWarmReserve = 4;
+void mc_gipixel_warm_gate(int on) {
+	atomic_store(&giWarmGate, on != 0);
+}
+
 int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t format) {
 	@autoreleasepool {
 		id<MTLDevice> device = ctx && ctx->device ? [ctx->device retain] : MTLCreateSystemDefaultDevice();
@@ -258,7 +282,16 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 			return 0;
 		}
 		uint64_t *records = calloc(2 * GI_WARM_MAX, sizeof(uint64_t));
-		int count = records ? mc_gipixel_warm_census(features, format, records) : 0;
+		int count = 0;
+		// first what a first frame at these settings asked for last time (or the census's likeliest), then the rest
+		if (records) {
+			uint64_t first[2 * GI_FRAME_SET_MAX];
+			int f = giFrameSet(features, format, first, false);
+			for (int i = 0; i < f; i++) count = giWarmAdd(records, count, (uint32_t) first[2 * i], (GiRayFlags) first[2 * i + 1]);
+			uint64_t more[2 * GI_WARM_MAX];
+			int m = mc_gipixel_warm_census(features, format, more);
+			for (int i = 0; i < m; i++) count = giWarmAdd(records, count, (uint32_t) more[2 * i], (GiRayFlags) more[2 * i + 1]);
+		}
 		uint32_t allFeatures = features;
 		for (int a = 0; a < giWarmAlsoCount && records; a++) {
 			uint64_t more[2 * GI_WARM_MAX];
@@ -274,7 +307,9 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 			@autoreleasepool {
 				char err[4096] = {0};
 				giPreparing = true; // (as the preparation: nothing counted as a render-thread stall)
+				giWarmPrep = true;
 				GiPixel *s = giPixelBuild(device, text, err, sizeof err);
+				giWarmPrep = false;
 				giPreparing = false;
 				giWarmPrepareMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
 				[text release];
@@ -292,6 +327,7 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 				// once as Metal compiles at once, each dispatched at the QoS in effect when it starts (mc_gipixel_warm_qos: high
 				// while the title or a loading screen is up, lowered once a world is on screen), so the remainder follows a change.
 				int total = count + 1, lanes = (int) device.maximumConcurrentCompilationTaskCount;
+				if (atomic_load(&giWarmGate)) lanes -= atomic_load(&giWarmReserve); // (slots kept for what a frame needs now)
 				if (lanes < 2) lanes = 2;
 				if (lanes > total) lanes = total;
 				__block atomic_int next = 0, finished = 0;
@@ -302,12 +338,16 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 						// (first the pipelines the render thread would otherwise build itself on a first traced frame)
 						if (i == 0) {
 							ok = giWarmRenderThreadPipelines(s, allFeatures, (MTLPixelFormat)format);
+						} else if (!giFlightBegin((uint32_t) records[2 * (i - 1)], records[2 * (i - 1) + 1])) {
+							ok = true; // (a frame's build has it in flight: not compiled twice)
+							atomic_fetch_add(&giFlightJoined, 1);
 						} else if (records[2 * (i - 1)] == GI_WARM_COMPOSE) {
 							GiComposeVariant v = {0};
 							v.key = (uint32_t)records[2 * (i - 1) + 1];
 							giComposeBuild(s, &v);
 							ok = v.pipeline != nil;
 							[v.pipeline release];
+							giFlightEnd(GI_WARM_COMPOSE, v.key);
 						} else {
 							GiRayVariant v = {0};
 							v.kernel = (GiRayKernel)records[2 * (i - 1)];
@@ -315,6 +355,7 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 							giRayBuildVariant(s, &v);
 							ok = v.ray.pipeline != nil;
 							giRayRelease(&v.ray);
+							giFlightEnd((uint32_t) records[2 * (i - 1)], records[2 * (i - 1) + 1]);
 						}
 						atomic_fetch_add(ok ? &giWarmBuilt : &giWarmFailed, 1);
 					}
@@ -328,7 +369,14 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 				};
 				lane = [^{
 					int i;
-					while ((i = atomic_fetch_add(&next, 1)) < total) {
+					for (;;) {
+						// (needed now first: while a frame's build or the preparation is in flight, no new record; again shortly)
+						if (atomic_load(&giWarmGate) && atomic_load(&giUrgentPending) > 0) {
+							dispatch_after(dispatch_time(DISPATCH_TIME_NOW, GI_WARM_GATE_MS * NSEC_PER_MSEC),
+							               dispatch_get_global_queue((qos_class_t) atomic_load(&giWarmQos), 0), lane);
+							return;
+						}
+						if ((i = atomic_fetch_add(&next, 1)) >= total) break;
 						item(i);
 						// (the next item at the QoS in effect now: on a fresh dispatch, so a lowered QoS takes hold)
 						if ((qos_class_t) atomic_load(&giWarmQos) != qos_class_self()) {

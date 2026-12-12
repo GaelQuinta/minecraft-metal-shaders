@@ -1135,6 +1135,8 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 // translucent light volume in each combination ownPipeline can ask for. Returns how many were built.
 int mco_shade_prewarm_gi(Own *w, id<MTLLibrary> lib, int translucent) {
 	if (!w || !lib || !w->shade) return 0;
+	int part = translucent & 6; // (2: only what a first traced frame draws with, each layout's plain twin; 4: only the rest)
+	translucent &= 1;
 	OwnSeen *seen = malloc(sizeof(OwnSeen) * OWN_SEEN_MAX);
 	if (!seen) return 0;
 	os_unfair_lock_lock(&ownSeenLock);
@@ -1146,21 +1148,26 @@ int mco_shade_prewarm_gi(Own *w, id<MTLLibrary> lib, int translucent) {
 	int combos = translucent ? (int) (sizeof extras / sizeof *extras) : 1;
 	__block atomic_int built = 0;
 	// (each layout and combination a compile of its own, side by side at QoS utility, as the variant workers)
-	dispatch_apply((size_t) n * (size_t) combos, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t job) {
-		OwnSeen *k = &seen[job / (size_t) combos];
-		int x = (int) (job % (size_t) combos);
+	// (and, as job combos of each layout, the traced stage into the HDR target alone, as mco_shade_prewarm builds it: drawn
+	// once tracing runs, and built on the render thread when the frame-30 prewarm has not got to it)
+	dispatch_apply((size_t) n * (size_t) (combos + 1), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t job) {
+		OwnSeen *k = &seen[job / (size_t) (combos + 1)];
+		int x = (int) (job % (size_t) (combos + 1));
 		if (((k->cutout & 15) == 3) != (translucent != 0) || !k->hdr || k->capture || k->colorCount != 1) return;
+		bool alone = x == combos;
+		if ((part == 2 && x != 0 && !alone) || (part == 4 && (x == 0 || alone))) return;
 		MTLPixelFormat colors[MAX_COLORS] = {k->colors[0], MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, MTLPixelFormatRGBA16Float};
 		@autoreleasepool {
 			NSError *e = nil;
 			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, 0, &e);
-			id<MTLFunction> fs = vs ? ownStageMake(w, lib, ownShadeFsName(k->cutout), k->cutout, 0, 1 | 2 | 4 | extras[x], &e) : nil;
+			id<MTLFunction> fs = vs ? ownStageMake(w, lib, ownShadeFsName(k->cutout), k->cutout, 0, alone ? 1 | 2 : 1 | 2 | 4 | extras[x], &e) : nil;
 			if (vs && fs) {
 				MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
 				pd.label = ownLayerName(k->cutout);
 				pd.vertexFunction = vs;
 				pd.fragmentFunction = fs;
-				ownAttachments(pd, k->cutout, 4, colors, k->depth, true);
+				if (alone) ownAttachments(pd, k->cutout, k->colorCount, k->colors, k->depth, false);
+				else ownAttachments(pd, k->cutout, 4, colors, k->depth, true);
 				id<MTLRenderPipelineState> pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
 				if (pso) atomic_fetch_add(&built, 1);
 				[pso release];

@@ -253,6 +253,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Rough metal reflections (mcopt.shade.ptgi.test.roughReflections): unbiased against a CPU GGX reference at three
     # roughnesses, the mirror pass at roughness 0, nothing when off, no specks in a held view, no smear while sliding.
     step --long GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The mirror and census parts again with the game's default fixed bits (guideWrite: the guides made without shader
+    # write until the mirrors are asked for, then made again), about 2 seconds.
+    step GI_ALSO=fixed GI_FIXED=1 GI_ROUGH_PARTS=rc GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # Built-in materials (mcopt.shade.ptgi.test.materials): with no pack, a dielectric and two metals reflect a lamp as the
     # CPU GGX reference does, sharper for the smoother class; nothing changes off the reflecting floor or for a matte class;
     # metal blocks keep their colour by day; a masked emitter glows only on its glowing texels and casts the uniform block's light.
