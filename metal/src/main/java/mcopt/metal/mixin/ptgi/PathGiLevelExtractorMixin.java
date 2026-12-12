@@ -14,7 +14,7 @@ abstract class PathGiLevelExtractorMixin {
 	private void mcopt$closeGiOnDisconnect(ClientLevel level, CallbackInfo ci) {
 		if (level == null) {
 			ShadePathGi.close();
-			mcopt.metal.shade.GiLoadHold.arm(); // (the next world entered may hold its loading screen again)
+			mcopt.metal.shade.GiWarmUp.worldLeft(); // (the next world entered starts its own start-up window and timeline)
 		}
 	}
 }

@@ -146,11 +146,12 @@ public final class ShadePathGi {
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			ShadePixelGi.taaSource();
+			GiWarmUp.startUp(); // (the session's start-up window: the tracer's preparation at user-initiated until traced light)
 			ShadeChunkGi.frame(ctx, level, frame);
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);
 			running = true;
-			GiWarmUp.worldFrame(); // (the action bar says while shaders are being prepared, and the warm-up's priority)
+			GiWarmUp.worldFrame(); // (the warm-up's priority, and a failure said on the action bar)
 			if (ShadeExperimental.PTGI_DEV) GiCapture.frame(level, frame); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
 		} catch (Throwable e) {
 			fail(e);

@@ -479,9 +479,10 @@ public final class ShadeTerrain {
 			giGateWhy = "its twins being built";
 			return false;
 		}
-		// (while the loading screen is held, no settle: the twins of every layout met so far are built, and one met later is
-		// built in its frame as any; the settle cost 0.4 to 0.9 s of frames and the stall after it, 12 December 2026)
-		boolean settle = !late && !mcopt.metal.shade.GiLoadHold.active() && now - giSeenChangedNs < 3_000_000_000L;
+		// (while the world-loading screen is up, no settle: the twins of every layout met so far are built, and one met later
+		// is built in its frame as any; the settle cost 0.4 to 0.9 s of frames and the stall after it, 12 December 2026;
+		// GiWarmUp.settleSkipped)
+		boolean settle = !late && !mcopt.metal.shade.GiWarmUp.settleSkipped() && now - giSeenChangedNs < 3_000_000_000L;
 		if (!tracer || settle) {
 			giGateWhy = !tracer ? "the tracer's preparation" : "3 s with no new layout";
 			return false;

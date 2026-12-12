@@ -142,8 +142,8 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
   for every quality level, from the title screen on (a line at the top left shows the progress), and keeps them: in macOS's
   shader cache and in a file in `mcopt-cache/ptgi` in the game folder (safe to delete; about 140 MB, rebuilt after a mod,
   GPU or macOS update). The first time, and once after such an update, that takes about 40 seconds on an M4 Pro; later
-  launches take a few seconds. Enter a world sooner and the action bar says that shaders are being prepared; the world
-  shows the normal lighting until traced light is ready. A shader that fails to build is reported in the log and on screen. It is still experimental: if you try it, please report what you see in an
+  launches take a few seconds. Enter a world sooner and a bar at the bottom of the screen shows the shaders being prepared;
+  the world shows the normal lighting until traced light is ready. A shader that fails to build is reported in the log and on screen. It is still experimental: if you try it, please report what you see in an
   [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,

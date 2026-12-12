@@ -73,8 +73,8 @@ public final class GiWarmUp {
 	/** The warm-up's state as the report thread last read it: running, built, of total, failed; and when it ended. */
 	private static volatile boolean running, high;
 	private static volatile int built, total, failedCount;
-	private static volatile long endedNs, lastTracedNs, noticeNs, lastWorldNs;
-	private static boolean noticeShown, failureShown;
+	private static volatile long endedNs, lastTracedNs, lastWorldNs;
+	private static boolean failureShown;
 
 	/**
 	 * Whether the warm-up runs at the high QoS (title and loading screens: no world frame drawn) or the low one (a world on
@@ -123,7 +123,7 @@ public final class GiWarmUp {
 			if (lastTracedNs - firstTracedNs > 60_000_000_000L) writeFrameSet();
 		}
 		if (!timelineSaid) {
-			timeline("at the first traced frame", GiLoadHold.startedNs());
+			timeline("at the first traced frame");
 			// what the frames before it were not traced for, then the pipelines they waited for (at most 12 lines in all)
 			long base = firstWorldNs != 0 ? firstWorldNs : lastTracedNs;
 			int lines = 0;
@@ -150,9 +150,9 @@ public final class GiWarmUp {
 	}
 
 	/**
-	 * What path tracing is preparing, in the words of the action bar's line, for the settings page's status row and the held
-	 * loading screen (GiLoadHold): the tracer, the scene, the shaders (with the warm-up's count while it runs), or "ready" once
-	 * traced light is on screen; why nothing is traced where the camera is, or the failure.
+	 * What path tracing is preparing, for the settings page's status row and the progress bar's line (progressBar): the
+	 * tracer, the scene, the shaders (with the count of those the frames have asked for), or "ready" once traced light is on
+	 * screen; why nothing is traced where the camera is, or the failure.
 	 */
 	static String phase() {
 		if (tracedRecently()) return ShadeLang.t("listo", "ready");
@@ -170,8 +170,8 @@ public final class GiWarmUp {
 	 * is in flight (own terrain's pipelines, or between two frames' requests).
 	 */
 	static String neededText() {
-		double[] u = urgent();
-		int asked = (int) (u[1] + u[2] + u[3]), done = Math.min((int) u[10], asked);
+		int[] n = needed();
+		int done = n[0], asked = n[1];
 		return asked > done ? String.format(Locale.ROOT, ShadeLang.t("preparando sombreadores %d de %d", "preparing shaders %d of %d"), done, asked)
 			: ShadeLang.t("preparando sombreadores", "preparing shaders");
 	}
@@ -223,6 +223,13 @@ public final class GiWarmUp {
 		return t;
 	});
 
+	/** The builds the frames have asked for since the tracer's preparation: done, asked (mc_gipixel_urgent_status). */
+	private static int[] needed() {
+		double[] u = urgent();
+		int asked = (int) (u[1] + u[2] + u[3]);
+		return new int[] {Math.min((int) u[10], asked), asked};
+	}
+
 	/** mc_gipixel_urgent_status (mcgipixel.m): zeros if it cannot be read. */
 	private static double[] urgent() {
 		double[] u = new double[12];
@@ -237,15 +244,67 @@ public final class GiWarmUp {
 	}
 
 	// ---- the start-up's timeline, for a cold start's log (12 December 2026) ---------------------------------------------
-	/** The world session's first world frame (0: none yet), and whether its first traced frame was logged. */
-	private static long firstWorldNs;
-	private static boolean timelineSaid;
+	/**
+	 * The world session's first world frame, its first world frame with path tracing on and able to run (startUp), the first
+	 * of those with the world-loading screen closed (0: none yet), and whether its first traced frame was logged.
+	 */
+	private static long firstWorldNs, startUpNs, screenClosedNs;
+	private static volatile boolean timelineSaid;
+	/** The start-up window's longest length (startingUp). */
+	private static final long START_UP_NS = 30_000_000_000L;
+	/**
+	 * true: own terrain's 3 s settle (ShadeTerrain's gate) is skipped through the whole start-up window, the world on screen
+	 * included, as it was while the loading screen was held; default false: skipped only while the world-loading screen is
+	 * up (settleSkipped). Read live.
+	 */
+	static final String SKIP_SETTLE = "mcopt.shade.ptgi.test.skipSettle";
 
-	/** GiLoadHold.arm: the world was left; the next world's first frame starts a new timeline. */
-	static void worldLeft() {
-		firstWorldNs = 0;
+	/** PathGiLevelExtractorMixin: the world was left; the next world's first frame starts a new timeline and start-up. */
+	public static void worldLeft() {
+		firstWorldNs = startUpNs = screenClosedNs = 0;
 		timelineSaid = false;
 		NOT_TRACED.clear();
+	}
+
+	/**
+	 * ShadePathGi, every world frame with path tracing switched on and able to run, before the tracer's preparation is
+	 * asked for: the start-up window opens at the session's first such frame (startingUp). Render thread.
+	 */
+	static void startUp() {
+		if (timelineSaid) return;
+		long now = System.nanoTime();
+		if (startUpNs == 0) startUpNs = now;
+		if (screenClosedNs == 0 && !loadingScreen()) screenClosedNs = now;
+	}
+
+	/**
+	 * Whether the world session is in its start-up window: from its first world frame with path tracing on and able to run
+	 * until its first traced frame, at most 30 s. Meanwhile the tracer's preparation runs at user-initiated (configure), as it
+	 * did behind the held loading screen until 12 December 2026; the builds the first traced frame waits for start at
+	 * user-initiated ahead of the warm-up in any case (mcgipixel.m, mcgiwarm.h). Nothing here waits on the render thread.
+	 */
+	static boolean startingUp() {
+		long s = startUpNs;
+		return s != 0 && !timelineSaid && System.nanoTime() - s < START_UP_NS;
+	}
+
+	/** Whether the game's world-loading screen is up (the world is drawn behind it, unseen). */
+	static boolean loadingScreen() {
+		return net.minecraft.client.Minecraft.getInstance().gui.screen() instanceof net.minecraft.client.gui.screens.LevelLoadingScreen;
+	}
+
+	/**
+	 * ShadeTerrain's gate: whether its 3 s settle for layouts still arriving is skipped. While the world-loading screen is up
+	 * nobody sees the frames, so tracing starts as soon as the twins of the layouts met so far are built (a layout met later
+	 * is built in its frame, as any); once the world is on screen the settle keeps those builds off the frames the player
+	 * sees, unless mcopt.shade.ptgi.test.skipSettle=true, which skips it for the whole start-up window.
+	 */
+	public static boolean settleSkipped() {
+		try {
+			return loadingScreen() || (Live.b(SKIP_SETTLE, false) && startingUp());
+		} catch (Throwable t) {
+			return false;
+		}
 	}
 
 	/** Why world frames were not traced before the session's first traced frame: first and last frame (nanoTime), frames. */
@@ -299,13 +358,13 @@ public final class GiWarmUp {
 	}
 
 	/**
-	 * One log line of where the start-up's time went, in seconds from the world session's first world frame: when the load
-	 * hold began (holdNs, 0 if none), the tracer's preparation (asked, started behind the warm-up's on their shared queue,
+	 * One log line of where the start-up's time went, in seconds from the world session's first world frame: when the
+	 * world-loading screen was first seen closed with path tracing on, the tracer's preparation (asked, started behind the warm-up's on their shared queue,
 	 * finished), own terrain's path-tracing gate, the builds the frames asked for by kind with the first and last asked and
 	 * the last ready, the warm-up's count, and the render thread's time building own terrain's pipelines. At the first traced
-	 * frame (traced) and at the hold's release (GiLoadHold). Never throws.
+	 * frame (traced). Never throws.
 	 */
-	static void timeline(String when, long holdNs) {
+	static void timeline(String when) {
 		try {
 			long now = System.nanoTime(), base = firstWorldNs != 0 ? firstWorldNs : now;
 			double[] u = urgent();
@@ -317,10 +376,10 @@ public final class GiWarmUp {
 				for (int i = 0; i < 6; i++) st[i] = MemoryUtil.memGetDouble(out + 8L * i);
 			}
 			long gate = mcopt.metal.shade.terrain.ShadeTerrain.giGateNs();
-			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up %s, s from the world's first frame: now %+.1f, hold %s; tracer preparation asked %s, started %s, done %s;"
+			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up %s, s from the world's first frame: now %+.1f, loading screen closed %s; tracer preparation asked %s, started %s, done %s;"
 					+ " terrain gate %s; frame builds %d ray, %d composition, %d other (%d still building), first asked %s, last asked %s, last ready %s;"
 					+ " warm-up %s %d of %d; own terrain built on the render thread %.0f in %.0f ms",
-				when, (now - base) / 1e9, holdNs != 0 ? String.format(Locale.ROOT, "%+.1f", (holdNs - base) / 1e9) : "-", at.apply(u[7]), at.apply(u[8]), at.apply(u[9]),
+				when, (now - base) / 1e9, screenClosedNs != 0 ? String.format(Locale.ROOT, "%+.1f", (screenClosedNs - base) / 1e9) : "-", at.apply(u[7]), at.apply(u[8]), at.apply(u[9]),
 				gate != 0 ? String.format(Locale.ROOT, "%+.1f", (gate - base) / 1e9) : "-", (int) u[1], (int) u[2], (int) u[3],
 				Math.max(0, (int) (u[1] + u[2] + u[3] - u[10])), at.apply(u[4]), at.apply(u[5]), at.apply(u[6]),
 				st[0] == 1 ? "running" : st[0] == 0 ? "none" : "done", (int) (st[4] + st[5]), (int) st[3],
@@ -341,13 +400,10 @@ public final class GiWarmUp {
 
 	/**
 	 * ShadePathGi, every world frame with path tracing switched on and able to run: the warm-up's rest goes on at the low
-	 * QoS (inWorld), and one for settings changed meanwhile starts once the last has ended; while frames are not traced, the
-	 * action bar says that shaders are being prepared, with the progress (as the K key's line), once a second; a failure is
-	 * said once.
+	 * QoS (inWorld), and one for settings changed meanwhile starts once the last has ended; a failure is said once on the
+	 * action bar. What is being prepared meanwhile is the progress bar's (progressBar).
 	 */
 	static void worldFrame() {
-		long now = System.nanoTime();
-		boolean tracing = now - lastTracedNs < 500_000_000L;
 		inWorld();
 		if (pending != null && !running) startPending(); // (the settings changed while the last warm-up ran)
 		var mc = net.minecraft.client.Minecraft.getInstance();
@@ -356,22 +412,80 @@ public final class GiWarmUp {
 			failureShown = true;
 			mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
 				net.minecraft.network.chat.Component.literal(debugPart())));
-			return;
 		}
-		if (tracing) {
-			if (noticeShown) {
-				noticeShown = false;
-				mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
-					net.minecraft.network.chat.Component.literal(ShadeLang.t("listo", "ready"))));
-			}
-			return;
-		}
-		if (now - noticeNs < 1_000_000_000L) return;
-		noticeNs = now;
-		noticeShown = true;
-		mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
-			net.minecraft.network.chat.Component.literal(neededText())));
 	}
+
+	// ---- the progress bar at the bottom of the screen (12 December 2026) ---------------------------------------------------
+	/** Whether the bar is shown, its fill (GiProgress: never backwards within one preparation), its line, the fade's start. */
+	private static boolean barShown;
+	private static float barFill;
+	private static String barLine = "";
+	private static long barFadeNs, barPrepNs;
+
+	/**
+	 * PathGiHudMixin, in the HUD's own pass (skipped with the HUD hidden, F1, and while the world-loading screen is up): while
+	 * path tracing is switched on, able to run and running where the camera is, without a failure, and no frame has been
+	 * traced for a second, a thin bar the hotbar's width just above the action bar's line with one line above it ("Path-traced
+	 * lighting: preparing shaders 12 of 31", phase); full, it fades out over half a second once traced light is on screen.
+	 * Hidden at once when path tracing is switched off, nothing is traced here ("not traced here") or something failed (the
+	 * action bar says the failure). Render thread; never throws.
+	 */
+	public static void progressBar(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
+		try {
+			long now = System.nanoTime();
+			if (!ShadePathGi.running() || failed() || ShadePathGi.failed() || net.minecraft.client.Minecraft.getInstance().player == null) {
+				barShown = false;
+				barFadeNs = 0;
+				return;
+			}
+			float alpha = 1;
+			if (tracedRecently()) {
+				if (!barShown) return;
+				if (barFadeNs == 0) {
+					barFadeNs = now;
+					barFill = 1;
+				}
+				alpha = GiProgress.fade(now - barFadeNs);
+				if (alpha <= 0) {
+					barShown = false;
+					barFadeNs = 0;
+					return;
+				}
+			} else {
+				if (barFadeNs != 0) { // (traced light went away while fading: a new preparation, shown as below)
+					barShown = false;
+					barFadeNs = 0;
+				}
+				// a gap shorter than a second between traced frames shows nothing; a world entered shows it at once
+				if (!barShown && lastTracedNs != 0 && now - lastTracedNs < 1_000_000_000L) return;
+				double[] u = urgent();
+				long prep = u[7] < 0 ? 0 : now - (long) (u[7] * 1e6); // (when the tracer's preparation was asked for)
+				if (!barShown || Math.abs(prep - barPrepNs) > 100_000_000L) barFill = 0; // (a new preparation starts again)
+				barShown = true;
+				barPrepNs = prep;
+				int asked = (int) (u[1] + u[2] + u[3]);
+				boolean tracer = ShadePixelGi.tracerReady();
+				barFill = GiProgress.advance(barFill, GiProgress.fraction(tracer, tracer && ShadePathGi.ready(), Math.min((int) u[10], asked), asked));
+				barLine = net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+					net.minecraft.network.chat.Component.literal(phase())).getString();
+			}
+			int a = Math.round(255 * alpha);
+			if (a < 8) return;
+			var font = net.minecraft.client.Minecraft.getInstance().font;
+			// the hotbar's width, centred; its bottom 4 px above the action bar's backdrop (its line is drawn at height - 72)
+			int x = graphics.guiWidth() / 2 - BAR_WIDTH / 2, y = graphics.guiHeight() - 82;
+			graphics.fill(x + 1, y + 1, x + BAR_WIDTH - 1, y + BAR_HEIGHT - 1, (a / 2) << 24); // (dark behind the fill: readable on a bright sky)
+			graphics.outline(x, y, BAR_WIDTH, BAR_HEIGHT, a << 24 | 0xFFFFFF);
+			int fill = Math.round((BAR_WIDTH - 4) * barFill);
+			if (fill > 0) graphics.fill(x + 2, y + 2, x + 2 + fill, y + BAR_HEIGHT - 2, a << 24 | 0xFFFFFF);
+			graphics.centeredText(font, barLine, graphics.guiWidth() / 2, y - font.lineHeight - 1, a << 24 | 0xFFFFFF);
+		} catch (Throwable t) {
+			// (no bar this frame)
+		}
+	}
+
+	/** The bar's size in GUI pixels: the hotbar's width; a 1 px outline, a 1 px gap and a 2 px fill. */
+	private static final int BAR_WIDTH = 182, BAR_HEIGHT = 6;
 
 	/**
 	 * ShadePathGi.frame, every world frame (path tracing on or off): the warm-up's rest at the low QoS. The report thread
@@ -407,10 +521,10 @@ public final class GiWarmUp {
 		int features = features();
 		Native.FRAME_FEATURES.invokeExact(features, ShadeConfig.HDR_FORMAT);
 		if (!frameSetRead) readFrameSet(features);
-		// a preparation asked for while the world-loading screen is up runs at user-initiated: nothing else needs the frame
-		// time, and the frames wait for it (12 December 2026)
-		var screen = net.minecraft.client.Minecraft.getInstance().gui.screen();
-		Native.PREPARE_URGENT.invokeExact(screen instanceof net.minecraft.client.gui.screens.LevelLoadingScreen ? 1 : 0);
+		// a preparation asked for while the world-loading screen is up or in a world session's start-up window (startingUp)
+		// runs at user-initiated: the first traced frame waits for it (12 December 2026); on a background queue, so the render
+		// thread never waits for it
+		Native.PREPARE_URGENT.invokeExact(loadingScreen() || startingUp() ? 1 : 0);
 		boolean on = on();
 		if (configured && on == lowered) return;
 		Native.QOS.invokeExact(on ? 1 : 0);

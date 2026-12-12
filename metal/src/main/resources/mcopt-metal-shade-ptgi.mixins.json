@@ -20,8 +20,7 @@
 		"GiRenderTypeAccess",
 		"GiRenderSetupAccess",
 		"GiTextureBindingAccess",
-		"PathGiTitleScreenMixin",
-		"PathGiLoadingScreenMixin"
+		"PathGiTitleScreenMixin"
 	],
 	"injectors": {
 		"defaultRequire": 0
