@@ -67,11 +67,12 @@ final class ShadeGiPage {
 			} else if (item == Row.BACK_TO_PRESET) {
 				row.add(new BackToPreset(screen));
 			} else if (item instanceof ShadeOption o) {
-				// the young paths' budget only while the young paths are on (mcopt.shade.ptgi.test.youngPaths)
-				// and the bounce light's resolution, a trial, with the developer switch or its property set
+				// the bounce light's resolution, a trial, only with the developer switch or its property set
 				if (o == ShadeGiOptions.BOUNCE_SCALE) {
 					if (ShadeExperimental.PTGI_DEV || System.getProperty(ShadePixelGi.BOUNCE_SCALE) != null) row.add(instance(o));
-				} else if (o != ShadeGiOptions.YOUNG_BUDGET || ShadePixelGi.youngPaths() != 0) row.add(instance(o));
+				} else row.add(instance(o));
+			} else if (item instanceof ShadeGiOptions.Merged m) {
+				row.add(instance(m.option(), m.knob(), m.get().getAsInt(), m.set()));
 			}
 			if (row.size() == 2) flush(list, row, options);
 		}
@@ -118,19 +119,24 @@ final class ShadeGiPage {
 	 * a setting it sets, and whether it was changed by hand or lowered by Hold frame rate; for a switch no preset sets, that.
 	 */
 	static OptionInstance<Integer> instance(ShadeOption o) {
-		if (o == ShadeGiOptions.PATH_TRACING || o == ShadeGiOptions.BUDGET) return ShadeSettingsScreen.instance(o);
+		if (o == ShadeGiOptions.PATH_TRACING || o == ShadeGiOptions.BUDGET || o == ShadeGiOptions.BUDGET_FPS) return ShadeSettingsScreen.instance(o);
 		int knob = knob(o);
 		if (knob < 0 && o.kind == ShadeOption.Kind.SLIDER) return ShadeSettingsScreen.instance(o);
+		return instance(o, knob, o.pos(), o::set);
+	}
+
+	/** The widget of option o's texts showing position value and calling set on a change (a merged row: ShadeGiOptions.Merged). */
+	private static OptionInstance<Integer> instance(ShadeOption o, int knob, int value, java.util.function.IntConsumer set) {
 		String cap = o.caption().replace("%", "");
 		String tip = o.tooltip();
 		OptionInstance.TooltipSupplier<Integer> tooltip = v -> Tooltip.create(Component.literal((tip == null ? "" : tip + "\n") + presetLine(o, knob, v)));
 		if (o.kind == ShadeOption.Kind.SLIDER) {
 			return new OptionInstance<>(cap, tooltip, (c, v) -> Options.genericValueLabel(c, Component.literal(o.valueText(v))),
-				new OptionInstance.IntRange(o.min, o.max), o.pos(), o::set);
+				new OptionInstance.IntRange(o.min, o.max), value, set::accept);
 		}
 		List<Integer> values = new ArrayList<>();
 		for (int i = o.min; i <= o.max; i++) values.add(i);
-		return new OptionInstance<>(cap, tooltip, (c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(values, Codec.INT), o.pos(), o::set);
+		return new OptionInstance<>(cap, tooltip, (c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(values, Codec.INT), value, set::accept);
 	}
 
 	private static String presetLine(ShadeOption o, int knob, int v) {

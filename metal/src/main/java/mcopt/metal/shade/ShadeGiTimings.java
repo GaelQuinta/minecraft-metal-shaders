@@ -320,7 +320,7 @@ public final class ShadeGiTimings {
 			| (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 0 : 268435456) // on by default: named only when turned off
 			| (ShadePixelGi.bounceScale() < 100 ? 536870912 : 0);
 		// the young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget), shown beside "paths": 0 no limit
-		int budget = (on & 67108864) != 0 ? Math.round(Live.f(ShadePixelGi.YOUNG_PATHS + ".budget", 0f, 0f, 100f)) : 0;
+		int budget = (on & 67108864) != 0 ? Math.round(Live.f(ShadePixelGi.YOUNG_BUDGET, 0f, 0f, 100f)) : 0;
 		int bounce = ShadePixelGi.bounceScale(); // (mcopt.shade.ptgi.test.bounceScale, shown with its share)
 		if (on != triesSeen || budget != budgetSeen || bounce != bounceSeen) {
 			triesSeen = on;

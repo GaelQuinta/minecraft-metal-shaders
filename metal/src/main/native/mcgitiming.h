@@ -15,7 +15,7 @@ int mc_gi_timing_on;
 
 typedef struct {
 	id<MTLCounterSampleBuffer> samples;
-	id<MTLCommandBuffer> cb; // weak: set while recording, cleared once the handler is attached
+	id<MTLCommandBuffer> cb; // retained while recording; released once the handler is attached or the slot is dropped
 	_Atomic int busy;
 	int pairs, method;
 	int denoiser; // pairs stamped before MetalFX's denoiser was encoded, -1 without it
@@ -93,6 +93,7 @@ void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
 	f->pairs = 0;
 	f->method = 0;
 	f->denoiser = -1;
+	[f->cb release];
 	f->cb = nil;
 	giTime.recording = f;
 }
@@ -110,7 +111,7 @@ void mc_gi_time_open(id<MTLDevice> device, Enc *enc) {
 static bool giTimePair(id<MTLCommandBuffer> cb, int stage, NSUInteger *start, NSUInteger *end) {
 	GiTimeFrame *f = giTime.recording;
 	if (!f || f->pairs >= GI_TIME_PAIRS || (f->cb && f->cb != cb)) return false;
-	f->cb = cb;
+	if (!f->cb) f->cb = [cb retain]; // (kept until mc_gi_time_end: a slot can outlive its frame, see there)
 	f->stage[f->pairs] = (uint8_t)stage;
 	*start = 2 * f->pairs;
 	*end = 2 * f->pairs + 1;
@@ -256,7 +257,16 @@ void mc_gi_time_denoiser(void) {
 void mc_gi_time_end(int method) {
 	GiTimeFrame *f = giTime.recording;
 	giTime.recording = NULL;
-	if (!f || !f->pairs || !f->cb) return;
+	if (!f) return;
+	// A slot whose resolve never came in its own frame (the guide clear was stamped, then path tracing was turned off, or
+	// the frame was not traced) reaches here a frame late, from mc_gi_time_open: its buffer is committed by then and
+	// takes no more handlers, so the slot is only dropped.
+	if (!f->pairs || !f->cb || f->cb.status >= MTLCommandBufferStatusCommitted) {
+		[f->cb release];
+		f->cb = nil;
+		f->pairs = 0;
+		return;
+	}
 	// (a failed resolve may already have encoded stamps: keep the slot until the GPU is done with it)
 	f->method = method;
 	atomic_store(&f->busy, 1);
@@ -265,6 +275,7 @@ void mc_gi_time_end(int method) {
 	  if (method && done.status == MTLCommandBufferStatusCompleted) giTimeResolve(f, nsPerTick);
 	  atomic_store(&f->busy, 0);
 	}];
+	[f->cb release];
 	f->cb = nil;
 }
 

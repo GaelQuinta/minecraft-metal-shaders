@@ -662,8 +662,14 @@ static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction
 	desc.linkedFunctions = linked;
 	id<MTLBinaryArchive> archive = giArchive;
 	if (archive) desc.binaryArchives = @[archive];
-	ray->pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:error];
-	if (archive && ray->pipeline) giArchiveAddCompute(desc);
+	// (with an archive: looked up in it first, and added only when it was not there, so that its count of what was added,
+	// which decides whether the file is written again, counts new pipelines only)
+	ray->pipeline = archive ? [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionFailOnBinaryArchiveMiss
+	                                                              reflection:nil error:NULL] : nil;
+	if (!ray->pipeline) {
+		ray->pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:error];
+		if (archive && ray->pipeline) giArchiveAddCompute(desc);
+	}
 	ray->alpha = [[ray->pipeline functionHandleWithFunction:cutout] retain];
 	if (actorCutout) ray->actorAlpha = [[ray->pipeline functionHandleWithFunction:actorCutout] retain];
 	return ray->pipeline != nil && ray->alpha != nil && (!actorCutout || ray->actorAlpha != nil);
@@ -880,7 +886,16 @@ static void giHoldPending(GiPixel *s, atomic_bool *ready) {
 // The record for a specialization, made and handed to a worker if new (s->building). NULL only without memory.
 // The QoS of a build a frame or a held change of the player's waits for (giRayStartUrgent): user-initiated with the warm-up
 // on (mc_gipixel_pipeline_qos), so that it goes ahead of the warm-up's background builds at utility; utility otherwise, as before.
+// Urgent: every build a frame is held for (giRayCompileVariant, the held switch and scene changes, the entities' variants,
+// giRayDiscover) or drawn without its feature until it is ready (giRayDeferred, the composition variants, the distant
+// trace's cloud shadow, the refracted glass blend, TAA's GI variant in mctaa.m). Utility: what is built only in case it is
+// needed (the neighbours of drawn variants, mcgihold.h; the lean GI_RAY_NO_ABSORBERS pairs, which only trace faster) and
+// the warm-up. A record keeps the QoS of the build that first asked for it.
 static qos_class_t giUrgentQos = QOS_CLASS_USER_INITIATED;
+// mctaa.m: the QoS its GI variant's build starts at (giUrgentQos).
+unsigned mc_gipixel_urgent_qos(void) {
+	return (unsigned)giUrgentQos;
+}
 static GiRayVariant *giRayStartQos(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, qos_class_t qos);
 static GiRayVariant *giRayStart(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	return giRayStartQos(s, kernel, flags, QOS_CLASS_UTILITY);
@@ -980,13 +995,13 @@ static void giRayPrewarm(GiPixel *s) {
 // render thread and the ordinary variant traces until it is ready. Every lean record pairs with an
 // ordinary one that is built already, so neither the last glass or water leaving the traced volume
 // nor the first returning compiles anything on the render thread, and the records at most double.
-static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
+static GiRayPipeline *giRayAsyncQos(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending, qos_class_t qos) {
 	bool ignored;
 	if (!pending) pending = &ignored;
 	*pending = false;
 	if (s->materials) flags |= GI_RAY_MATERIALS;
 	flags = giRayVariantFlags(kernel, flags);
-	GiRayVariant *v = giRayStart(s, kernel, flags);
+	GiRayVariant *v = giRayStartQos(s, kernel, flags, qos);
 	if (!v) return NULL;
 	if (!atomic_load_explicit(&v->ready, memory_order_acquire)) {
 		*pending = true;
@@ -995,10 +1010,18 @@ static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, GiRayFlags flag
 	if (v->ray.pipeline) giHoldUsed(s, v);
 	return v->ray.pipeline ? &v->ray : NULL;
 }
+// At utility: the lean pairs (giRayVariant), which only trace faster than the ordinary variant the frame draws meanwhile.
+static GiRayPipeline *giRayAsync(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
+	return giRayAsyncQos(s, kernel, flags, pending, QOS_CLASS_UTILITY);
+}
+// Urgent: a frame is drawn without its feature, or held, until it is ready.
+static GiRayPipeline *giRayAsyncUrgent(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
+	return giRayAsyncQos(s, kernel, flags, pending, giUrgentQos);
+}
 // A variant whose absence only means its feature is off this frame: giRayAsync in the game, compiled at once in fixtures.
 static GiRayPipeline *giRayDeferred(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
 	if (pending) *pending = false;
-	return giRaySync ? giRayCompileVariant(s, kernel, flags) : giRayAsync(s, kernel, flags, pending);
+	return giRaySync ? giRayCompileVariant(s, kernel, flags) : giRayAsyncUrgent(s, kernel, flags, pending);
 }
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 	if (giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) {
@@ -1115,7 +1138,7 @@ static GiComposeVariant *giComposeRecord(GiPixel *s, uint32_t key, bool *pending
 		atomic_store_explicit(&v->ready, true, memory_order_release);
 		return v;
 	}
-	dispatch_group_async(s->building, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+	dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), ^{ // (a frame waits for it: urgent)
 		@autoreleasepool { giComposeBuild(s, v); }
 		atomic_store_explicit(&v->ready, true, memory_order_release);
 	});
@@ -1124,7 +1147,7 @@ static GiComposeVariant *giComposeRecord(GiPixel *s, uint32_t key, bool *pending
 }
 // The game: a variant a frame waiting for others will ask for once they are ready, started now (not waited for).
 static void giRayDiscover(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
-	giRayAsync(s, kernel, flags & ~GI_RAY_NO_ABSORBERS, NULL);
+	giRayAsyncUrgent(s, kernel, flags & ~GI_RAY_NO_ABSORBERS, NULL);
 	if (flags & GI_RAY_NO_ABSORBERS) giRayAsync(s, kernel, flags, NULL);
 }
 #include "mcgicache.h"
@@ -1138,18 +1161,49 @@ int mc_gipixel_mirrors(GiPixel *s) {
 	return s && giRayDeferred(s, GI_MIRROR_KERNEL, 0, NULL) != NULL;
 }
 static int farRangeGuides;
+static void giPixelFreeRest(GiPixel *s);
+// Tracers whose release waits in the background for builds still in flight (mc_gipixel_free).
+static dispatch_group_t giFreeing;
+static dispatch_once_t giFreeingOnce;
+// Waits up to ms for the tracers being freed in the background: GiWarmUp before it writes the binary archive, which their
+// last builds add to. 1 if none is left. Any thread.
+int mc_gipixel_frees_wait(int ms) {
+	dispatch_once(&giFreeingOnce, ^{ giFreeing = dispatch_group_create(); });
+	return dispatch_group_wait(giFreeing, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC)) == 0;
+}
+// Render thread (or a worker for a tracer it built). What other state points at (the TAA guides, the volumes and mirror
+// images later passes read, the distant range's guides) and what the next tracer's preparation reads (the records this one
+// drew with) are let go here at once, with the images. A worker may still be compiling into a variant record or a pipeline
+// slot (path tracing switched off, or the world left, while builds were in flight: once about 20 s): in the game the
+// rest then waits for those builds and is released on a background queue, so the render thread never waits for a compile.
+// Fixtures (GI_RAY_SYNC) and a tracer with nothing in flight release everything here, as before.
 void mc_gipixel_free(GiPixel *s) {
 	if (!s)
 		return;
 	farRangeGuides = 0;
+	giHoldRemember(s); // (the game: what this tracer drew with, for the next one's preparation; workers write no record's key)
+	giPixelReleaseImages(s); // (and the TAA guides, taaGuideOwner: render-thread state)
+	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
+	if (s->waterReflection && currentWaterReflection == s->waterReflection) currentWaterReflection = nil;
+	if (s->waterRefraction && currentWaterRefraction == s->waterRefraction) currentWaterRefraction = nil;
+	if (s->glassReflection && currentGlassReflection == s->glassReflection) currentGlassReflection = currentGlassInfo = nil;
+	if (s->waterColumns && currentWaterColumns == s->waterColumns) currentWaterColumns = nil;
+	if (s->shaftVolume && currentShaftVolume == s->shaftVolume) currentShaftVolume = nil;
+	if (s->translucentLight && currentTranslucentVolume == s->translucentLight) currentTranslucentVolume = nil;
+	if (s->building && !giRaySync && dispatch_group_wait(s->building, DISPATCH_TIME_NOW) != 0) {
+		dispatch_once(&giFreeingOnce, ^{ giFreeing = dispatch_group_create(); });
+		dispatch_group_async(giFreeing, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ giPixelFreeRest(s); });
+		return;
+	}
+	giPixelFreeRest(s);
+}
+static void giPixelFreeRest(GiPixel *s) {
 	// A worker may still be compiling into a variant record.
 	if (s->building) {
 		dispatch_group_wait(s->building, DISPATCH_TIME_FOREVER);
 		dispatch_release(s->building);
 	}
-	giHoldRemember(s); // (the game: what this tracer drew with, for the next one's preparation)
 	free(s->hold);
-	giPixelReleaseImages(s);
 	[s->filter.temporalFunction release];
 	[s->filter.spatialFunction release];
 	[s->filter.temporal release];
@@ -1206,13 +1260,9 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->environmentPipeline release];
 	[s->sortVertices release];
 	[s->environment release];
-	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
 	[s->waterLight release];
-	if (s->waterReflection && currentWaterReflection == s->waterReflection) currentWaterReflection = nil;
 	[s->waterReflection release];
-	if (s->waterRefraction && currentWaterRefraction == s->waterRefraction) currentWaterRefraction = nil;
 	[s->waterRefraction release];
-	if (s->glassReflection && currentGlassReflection == s->glassReflection) currentGlassReflection = currentGlassInfo = nil;
 	[s->glassReflection release];
 	[s->glassInfo release];
 	[s->glassBlend release];
@@ -1241,7 +1291,6 @@ void mc_gipixel_free(GiPixel *s) {
 	[s->waterHistoryPipeline release];
 	[s->mirrorApplyPipeline release];
 	[s->waterColumnsPipeline release];
-	if (s->waterColumns && currentWaterColumns == s->waterColumns) currentWaterColumns = nil;
 	[s->waterColumns release];
 	[s->glassBrickJob release];
 	while (s->composites) {
@@ -1250,9 +1299,7 @@ void mc_gipixel_free(GiPixel *s) {
 		[current->pipeline release];
 		free(current);
 	}
-	if (s->shaftVolume && currentShaftVolume == s->shaftVolume) currentShaftVolume = nil;
 	[s->shaftVolume release];
-	if (s->translucentLight && currentTranslucentVolume == s->translucentLight) currentTranslucentVolume = nil;
 	[s->translucentLight release];
 	[s->translucentCount release];
 	[s->translucentSpare[0] release];
@@ -1789,10 +1836,10 @@ int mc_gipixel_actor_begin(GiPixel *s, int on) {
 		// The game: the entities are recorded at once; until the pipelines with them are built GI holds the frame without
 		// them (giHoldScene, mcgihold.h). Start the last trace's variants with them now. Only a failed baseline turns them off.
 		GiRayFlags traced = (s->tracedFlags & ~(GI_RAY_NO_ABSORBERS | GI_RAY_MATERIALS)) | GI_RAY_ACTORS;
-		giRayAsync(s, GI_MIRROR_KERNEL, traced, NULL);
-		giRayAsync(s, GI_DIFFUSE_KERNEL, traced, NULL);
+		giRayAsyncUrgent(s, GI_MIRROR_KERNEL, traced, NULL);
+		giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, traced, NULL);
 		bool building;
-		if (!giRayAsync(s, GI_DIFFUSE_KERNEL, GI_RAY_ACTORS, &building) && !building) return 0;
+		if (!giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, GI_RAY_ACTORS, &building) && !building) return 0;
 	}
 	if (!s->actors) s->actors=giActorsNew(s->device);
 	giActorsClear(s->actors);
@@ -2477,7 +2524,7 @@ static bool giFarCloudPipeline(GiPixel *s) {
 		};
 		if (!giRaySync && !s->building) s->building = dispatch_group_create();
 		if (giRaySync || !s->building) build();
-		else dispatch_group_async(s->building, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), build);
+		else dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), build); // (drawn without it until ready: urgent)
 	}
 	return atomic_load_explicit(&s->farCloudReady, memory_order_acquire) && s->farTraceCloud != nil;
 }
@@ -3206,7 +3253,7 @@ static bool giGlassRefractReady(GiPixel *s, id<MTLTexture> scene) {
 		};
 		if (!giRaySync && !s->building) s->building = dispatch_group_create();
 		if (giRaySync || !s->building) build();
-		else dispatch_group_async(s->building, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), build);
+		else dispatch_group_async(s->building, dispatch_get_global_queue(giUrgentQos, 0), build); // (drawn without it until ready: urgent)
 	}
 	if (atomic_load(&s->glassRefractState) != 2 || !s->glassBlendRefract) return false;
 	if (!s->glassBehind || s->glassBehind.width != scene.width || s->glassBehind.height != scene.height ||

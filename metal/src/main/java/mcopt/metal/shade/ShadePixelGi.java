@@ -184,7 +184,7 @@ public final class ShadePixelGi {
 		ShadeEntityGeometry.close();
 		ShadePlayerGeometry.close();
 		ShadeGiTimings.close();
-		GiWarmUp.saveArchive(); // (only with its test switch on)
+		GiWarmUp.saveArchive(); // (only with its test switch on, and only if something was added: a few seconds later)
 		resetHistory();
 		status = "preparing";
 		try {
@@ -415,8 +415,17 @@ public final class ShadePixelGi {
 	static float youngPrior() {
 		return Live.b(YOUNG_PRIOR, false) ? 4f : Live.f(YOUNG_PRIOR, 0f, 0f, 16f);
 	}
+	// The page's "Catch-up rays" (ShadeGiOptions.CATCH_UP) stores its choice here: off, or the budget in percent (0: no limit).
+	static final String YOUNG_BUDGET = YOUNG_PATHS + ".budget";
+
+	/**
+	 * The young paths' mode: off when the page's row says off; else as YOUNG_PATHS says when it is set (true: 3); else both
+	 * parts (3, as true) when the row holds a budget, and off when nothing is set (the default).
+	 */
 	static int youngPaths() {
-		return Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
+		if ("off".equals(Live.s(YOUNG_BUDGET, null))) return 0;
+		if (System.getProperty(YOUNG_PATHS) != null) return Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
+		return Float.isNaN(Live.f(YOUNG_BUDGET, Float.NaN)) ? 0 : 3;
 	}
 	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light
 	// (PTGI_ISOLATION.md, test switches). Off by default.
@@ -757,7 +766,7 @@ public final class ShadePixelGi {
 			Native.FIXED.invokeExact(state, Live.b(FIXED + "guideWrite", false) ? 1 : 0);
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
-			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_PATHS + ".budget", 0f, 0f, 100f) / 100f);
+			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_BUDGET, 0f, 0f, 100f) / 100f);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);

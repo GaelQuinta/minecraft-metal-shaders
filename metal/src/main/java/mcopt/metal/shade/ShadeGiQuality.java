@@ -12,7 +12,8 @@ import java.util.Locale;
  * <p>It works through the same properties a player sets, so every reader (ShadePixelGi, ShadeFarGi, DynLights, F3) stays as
  * it is. For each knob it remembers the player's own value (the property as found, or as the player or a test binding set it
  * later: a String this class did not put there) and writes the level's value only where the player has none, or has the
- * value the level gives (a setting left at what the preset chose follows the preset, as the mod's own options do); the budget
+ * value the level gives (a setting left at what the preset chose, or set back to it in the game, follows the preset, also
+ * through later preset changes, as the mod's own options do: GiBudget.adopt); the budget
  * lowers a knob from whatever is in effect, the player's value included, and puts that value back. Its own values are never
  * saved to config/mcopt.properties (they bypass ShadeSettings), and switching the test off puts every knob back as found.
  */
@@ -23,12 +24,25 @@ final class ShadeGiQuality {
 	static final String LEVEL = "mcopt.shade.ptgi.test.preset";
 	/** The frame budget: lowers the trace scale, then the costliest previews, to hold the target frame rate. */
 	static final String BUDGET = "mcopt.shade.ptgi.test.budget";
-	/** Its target frame rate; unset or 0: the dynamic resolution's (mcopt.shade.drsFps, the preset's). */
+	/** Its target frame rate (the page's "Hold at": 30, 45, 60); unset: 60; 0: the dynamic resolution's (mcopt.shade.drsFps). */
 	static final String BUDGET_FPS = "mcopt.shade.ptgi.test.budgetFps";
 
 	private static final int N = GiBudget.KNOBS.length;
 	/** The player's value of each knob (null: none), and the String instance this class last wrote (null: none). */
 	private static final String[] player = new String[N], ours = new String[N];
+	/**
+	 * Each knob's property as the game started with it (config/mcopt.properties, a JVM flag; null: none), by instance. Taken
+	 * when this class loads, which ShadeGiOptions makes happen before any row or key can set a knob (loaded).
+	 */
+	private static final String[] FOUND = new String[N];
+
+	static {
+		for (int i = 0; i < N; i++) FOUND[i] = System.getProperty(GiBudget.KNOBS[i]);
+	}
+
+	/** Loads this class, so that FOUND holds the values from before the game set any (ShadeGiOptions). */
+	static void loaded() {
+	}
 	private static boolean engaged;
 	private static GiBudget.State state = GiBudget.State.START;
 	private static String text = "";
@@ -143,14 +157,19 @@ final class ShadeGiQuality {
 		text = status(level, base, autoPercent);
 	}
 
-	/** A knob whose property is not the String this class wrote was set by the player (or a test binding): theirs from now on. */
+	/**
+	 * A knob whose property is not the String this class wrote was set by the player (or a test binding): theirs from now on,
+	 * unless it was set in the game to the level's own value, which follows the level (GiBudget.adopt; FOUND tells the values
+	 * the game started with, which stay the player's).
+	 */
 	private static void adopt() {
+		int level = level();
 		for (int i = 0; i < N; i++) {
 			String now = System.getProperty(GiBudget.KNOBS[i]);
 			if (ours[i] == null) {
-				player[i] = now;
+				if (now != player[i]) player[i] = GiBudget.adopt(i, now, level, now == FOUND[i]);
 			} else if (now != ours[i]) {
-				player[i] = now;
+				player[i] = GiBudget.adopt(i, now, level, now == FOUND[i]);
 				ours[i] = null;
 				// a knob the budget had lowered and the player has now set: their setting stays
 				state = GiBudget.forget(state, i == GiBudget.SCALE ? GiBudget.SCALE_STEP : i - GiBudget.FEATURE0);
@@ -201,11 +220,14 @@ final class ShadeGiQuality {
 		return value == null ? GiBudget.FEATURE_DEFAULTS[feature] : value.trim().equalsIgnoreCase("true");
 	}
 
+	/** Hold frame rate's target in effect (GiBudget.targetFps). */
+	static int targetFps() {
+		return GiBudget.targetFps(Live.i(BUDGET_FPS, GiBudget.TARGET_DEFAULT), mcopt.metal.shade.taa.TaaConfig.drsFps());
+	}
+
 	/** The budget's frame: measurements in, one GiBudget step, the result kept in state. */
 	private static void govern(String[] base, int autoPercent) {
-		int fps = Live.i(BUDGET_FPS, 0);
-		if (fps <= 0) fps = mcopt.metal.shade.taa.TaaConfig.drsFps();
-		float budget = 1000f / Math.max(20, fps);
+		float budget = GiBudget.budgetMs(targetFps());
 		float frame = (float) (mcopt.metal.shade.taa.ShadeTaa.ON ? mcopt.metal.shade.taa.ShadeTaa.gpuFrameMs() : 0);
 		float[] stages = ShadeGiTimings.stages();
 		float[] features = new float[GiBudget.FEATURES];
@@ -256,9 +278,7 @@ final class ShadeGiQuality {
 	private static String status(int level, String[] base, int autoPercent) {
 		StringBuilder s = new StringBuilder(ShadeLang.t("nivel ", "level ")).append(GiBudget.LEVEL_NAMES[level]);
 		if (!Live.b(BUDGET, false)) return s.toString();
-		int fps = Live.i(BUDGET_FPS, 0);
-		if (fps <= 0) fps = mcopt.metal.shade.taa.TaaConfig.drsFps();
-		s.append(String.format(Locale.ROOT, ShadeLang.t(" · objetivo %d fps", " · budget %d fps"), fps));
+		s.append(String.format(Locale.ROOT, ShadeLang.t(" · objetivo %d fps", " · budget %d fps"), targetFps()));
 		if (state.scaleDrops() > 0) {
 			s.append(ShadeLang.t(" · rayos ", " · rays ")).append(GiBudget.ladderScale(scalePercent(base[GiBudget.SCALE], autoPercent), state.scaleDrops()))
 				.append('%');

@@ -8,6 +8,7 @@ import static mcopt.metal.shade.ShadeOption.pctInt;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 
 /**
@@ -22,6 +23,10 @@ import java.util.function.IntSupplier;
  * what the preset chose and a setting left there follows the preset (ShadeGiQuality).
  */
 final class ShadeGiOptions {
+	static {
+		ShadeGiQuality.loaded(); // (before any row can set a knob: the levels tell the values the game started with from those set since)
+	}
+
 	/**
 	 * On / off as a choice, for a switch whose default is the preset's (ShadeOption.toggle has a fixed default). Named toggle,
 	 * and the pages below built through page, so that tools/lang/check.py reads their texts.
@@ -61,9 +66,14 @@ final class ShadeGiOptions {
 		new String[] {"Igual que los shaders", "Rendimiento", "Balanceado", "Calidad", "Ultra", "Ninguno"},
 		new String[] {"Same as shaders", "Performance", "Balanced", "Quality", "Ultra", "None"}, () -> 0);
 	static final ShadeOption BUDGET = ShadeOption.toggle(ShadeGiQuality.BUDGET, "Mantener FPS", "Hold frame rate",
-		"Si no se alcanzan los FPS objetivo (página Rendimiento), baja primero la resolución de los rayos y luego quita el efecto más caro; los devuelve cuando sobra tiempo.",
-		"When the Target FPS (Performance page) is missed, lowers the ray resolution first, then turns off the costliest effect; puts them back when there is time to spare.",
+		"Si los FPS bajan de Mantener en, baja primero la resolución de los rayos y luego quita el efecto más caro; los devuelve cuando sobra tiempo.",
+		"When the frame rate falls under Hold at, lowers the ray resolution first, then turns off the costliest effect; puts them back when there is time to spare.",
 		false);
+	/** Its own target (GiBudget.TARGETS; not the shaders' Target FPS, 120 at two presets): read live, as the budget reads it. */
+	static final ShadeOption BUDGET_FPS = choice(ShadeGiQuality.BUDGET_FPS, "Mantener en", "Hold at",
+		"Los FPS que trata de mantener Mantener FPS. Más bajo = luz más nítida más a menudo.",
+		"The FPS Hold frame rate tries to hold. Lower = sharper light more of the time.",
+		new String[] {"30", "45", "60"}, new String[] {"30 FPS", "45 FPS", "60 FPS"}, new String[] {"30 FPS", "45 FPS", "60 FPS"}, () -> 2);
 
 	// ---- Quality
 	// (38 is 3/8 and 42 is 5/12 of each axis: ShadePixelGi.TraceScale)
@@ -125,14 +135,62 @@ final class ShadeGiOptions {
 		"Menos puntos brillantes en las superficies recién descubiertas o tras reiniciarse la luz; se conserva la luz de cada fotograma. No con MetalFX. Coste bajo: unos 0,3 ms.",
 		"Fewer bright specks on surfaces just revealed or after the light resets; the frame's light is kept. Not with MetalFX. Low cost: about 0.3 ms.", true);
 
-	// The young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget): shown only while the young paths are on (ShadeGiPage),
-	// read live; no pipeline is rebuilt and the lighting history is kept when it changes.
-	static final String[] YOUNG_BUDGETS = new String[] {"0", "20", "10", "5", "2"};
-	static final ShadeOption YOUNG_BUDGET = choice(ShadePixelGi.YOUNG_PATHS + ".budget", "Rayos extra", "Extra rays",
-		"Qué parte de la IMAGEN (no del número de rayos) puede llevar rayos extra cada fotograma donde algo acaba de aparecer; se reparten por turnos en pequeñas teselas. Menos = más rápido al girar; lo recién descubierto queda con algo de ruido un poco más.",
-		"How much of the PICTURE (not of the ray count) may take extra rays each frame where something was just revealed, granted in small tiles that take turns. Lower = faster while turning; newly revealed areas then stay noisy a little longer.",
-		YOUNG_BUDGETS, new String[] {"Sin límite", "20% imagen", "10% imagen", "5% imagen", "2% imagen"},
-		new String[] {"No limit", "20% of view", "10% of view", "5% of view", "2% of view"}, () -> 0);
+	/**
+	 * Catch-up rays: the young paths (ShadePixelGi.youngPaths: more rays where the history is young, and settled texels skipping
+	 * frames) and their budget as one row that is always shown. It stores the choice in the budget's key
+	 * (mcopt.shade.ptgi.test.youngPaths.budget: off, or the percentage, 0 for no limit), so the saved budget and a set
+	 * mcopt.shade.ptgi.test.youngPaths keep working; Off, the default, is the young paths off as before. Read live: no pipeline
+	 * is rebuilt (GiWarmUp builds both states), the lighting history is kept. Laid out through CATCH_UP_ROW.
+	 */
+	static final String[] YOUNG_BUDGETS = new String[] {"off", "2", "5", "10", "20", "0"};
+	static final ShadeOption CATCH_UP = choice(ShadePixelGi.YOUNG_BUDGET, "Rayos de refuerzo", "Catch-up rays",
+		"Más rayos donde la vista acaba de cambiar, en hasta este porcentaje de la pantalla (de su área) en cada cuadro. Más = más limpio y más lento al girar.",
+		"More rays where the view just changed, on up to this percentage of the screen (of its area) each frame. Higher = cleaner and slower while turning.",
+		YOUNG_BUDGETS, new String[] {"No", "2%", "5%", "10%", "20%", "Sin límite"}, new String[] {"Off", "2%", "5%", "10%", "20%", "No limit"}, () -> 0);
+
+	/**
+	 * A row that shows and sets more than one property as one choice (ShadeGiPage): option gives its texts and is what a reset
+	 * puts back; get reads the position in effect from the properties; set writes them; knob is the quality level's knob
+	 * behind it (-1: none) for the tooltip's preset line.
+	 */
+	record Merged(ShadeOption option, int knob, IntSupplier get, IntConsumer set) {
+	}
+
+	static final Merged CATCH_UP_ROW = new Merged(CATCH_UP, -1, ShadeGiOptions::catchUpPos, ShadeGiOptions::setCatchUp);
+
+	/** Catch-up rays as in effect: Off while the young paths are off, else their budget (No limit at 0, else the nearest listed). */
+	private static int catchUpPos() {
+		if (ShadePixelGi.youngPaths() == 0) return 0;
+		float budget = Live.f(ShadePixelGi.YOUNG_BUDGET, 0f);
+		int at = YOUNG_BUDGETS.length - 1;
+		for (int p = 1, best = Integer.MAX_VALUE; p < YOUNG_BUDGETS.length - 1 && budget > 0; p++) {
+			int off = Math.abs(Integer.parseInt(YOUNG_BUDGETS[p]) - Math.round(budget));
+			if (off < best) {
+				best = off;
+				at = p;
+			}
+		}
+		return at;
+	}
+
+	/**
+	 * The row's choice into the budget's key; a set mcopt.shade.ptgi.test.youngPaths goes when the row says Off (so that Off
+	 * stays after a restart) or when it holds the young paths off (so that the row's budget takes effect).
+	 */
+	private static void setCatchUp(int p) {
+		CATCH_UP.set(p);
+		if (System.getProperty(ShadePixelGi.YOUNG_PATHS) != null && (p == 0 || ShadePixelGi.youngPaths() == 0)) {
+			System.clearProperty(ShadePixelGi.YOUNG_PATHS);
+			ShadeSettings.changed(ShadePixelGi.YOUNG_PATHS, null);
+		}
+	}
+
+	/**
+	 * The properties behind merged rows that the row's own option does not reset (ShadeGiOptions.PAGE: "Reset page"), with
+	 * their row's texts: the young paths' own switch (off by default).
+	 */
+	static final List<ShadeOption> PARTS = List.of(
+		ShadeOption.toggle(ShadePixelGi.YOUNG_PATHS, CATCH_UP.es, CATCH_UP.en, CATCH_UP.tipEs, CATCH_UP.tipEn, false));
 
 	// ---- Reflections
 	static final ShadeOption WATER_MIRROR = toggle("mcopt.shade.ptgi.test.reflections", "Reflejos del agua", "Water reflections",
@@ -317,6 +375,7 @@ final class ShadeGiOptions {
 		PATH_TRACING,
 		ShadeGiPage.Row.PRESET,
 		BUDGET,
+		BUDGET_FPS,
 		ShadeGiPage.Row.BACK_TO_PRESET,
 	};
 	static final Object[] QUALITY = {
@@ -332,7 +391,7 @@ final class ShadeGiOptions {
 		EDGE_FADE,
 		DENOISER,
 		YOUNG_CLAMP,
-		YOUNG_BUDGET,
+		CATCH_UP_ROW,
 		LIGHT_CACHE,
 	};
 	static final Object[] REFLECTION = {
@@ -440,15 +499,19 @@ final class ShadeGiOptions {
 	}
 
 	/**
-	 * The page: every option of both pages, so "Reset page" and the main page's "Reset all" reach them all. LEVEL comes first:
-	 * a reset puts it back before the settings whose defaults it decides.
+	 * The page: every option of both pages, so "Reset page" and the main page's "Reset all" reach them all, but for the main
+	 * switch and the preset: a reset leaves path tracing on or off and the preset as chosen, as the author's "Reset all" keeps
+	 * his preset (ShadeSettingsScreen.addFooter), and the settings go back to what that preset gives them.
 	 */
 	static final ShadeOptions.Page PAGE;
 
 	static {
 		List<Object> items = new ArrayList<>();
-		items.add(LEVEL);
-		for (Object o : main()) if (o instanceof ShadeOption || o instanceof String[]) items.add(o);
+		for (Object o : main()) {
+			if (o != PATH_TRACING && (o instanceof ShadeOption || o instanceof String[])) items.add(o);
+			if (o instanceof Merged m) items.add(m.option());
+		}
+		items.addAll(PARTS);
 		items.addAll(ADVANCED.items());
 		PAGE = page("Iluminación trazada", "Path-traced lighting",
 			"Experimental: luz indirecta trazada por hardware. Actívala aquí o con su tecla (K).",

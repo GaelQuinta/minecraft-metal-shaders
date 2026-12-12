@@ -23,6 +23,11 @@
 //   archive=DIR  open (or start) a binary archive in DIR (mcgiarchive.h): every later ray and composition pipeline names it
 //   build=L      a first world at level L without warm-up: the preparation, then every census pipeline one after another
 //   save         write the archive (pipelines added, file size)
+//   urgent=L     a frame's builds behind a running warm-up: after the preparation, the title screen's warm-up (level L first,
+//                everything behind, as launch=) starts at GIWARM_WARM_QOS (user-initiated, the default, or utility), and 1 s
+//                later six ray pipelines no warm-up lists (the Nether's ambient, GI_RAY_DIMENSIONS) are asked for at once at
+//                GIWARM_FRAME_QOS (user-initiated, the default: giUrgentQos; or utility); prints when each was ready. With
+//                GIWARM_NOWARM=1 no warm-up runs (the builds alone)
 // GIWARM_UTILITY=1: the prepare step at QoS utility (the game with the warm-up on) instead of user-initiated.
 // Prints one line per item: "ITEM name ms" and a summary per step.
 #include "../gipixelcheck/fixture.h"
@@ -339,6 +344,48 @@ int main(int argc, char **argv) {
 				printf("STEP launch warm-up (%s first, everything, %s QoS): %.0f ms, preparation %.0f ms, %d of %d pipelines, %d failed\n", levelNames[at],
 				       getenv("GIWARM_LOW") ? "utility" : "user-initiated", ms() - t0, st[1], (int)st[4], (int)st[3], (int)st[5]);
 				check(st[5] == 0, "every pipeline built");
+			} else if (!strncmp(step, "urgent=", 7)) {
+				// the priority inversion of 11 December 2026: a frame's urgent builds queued behind a raised warm-up in Metal's compiler
+				int at = atoi(step + 7);
+				bool warmUtility = getenv("GIWARM_WARM_QOS") && !strcmp(getenv("GIWARM_WARM_QOS"), "utility");
+				bool frameUtility = getenv("GIWARM_FRAME_QOS") && !strcmp(getenv("GIWARM_FRAME_QOS"), "utility");
+				bool warm = !getenv("GIWARM_NOWARM");
+				if (!s) s = prepared(source);
+				if (warm) {
+					uint32_t f = levelFeatures(at), sets[8];
+					int k = 0;
+					for (int l = 4; l >= 1; l--) if (l != at) sets[k++] = levelFeatures(l);
+					sets[k++] = f ^ (GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE);
+					sets[k++] = f ^ GI_WARM_RESERVOIRS;
+					sets[k++] = f ^ GI_WARM_YOUNG_CLAMP;
+					mc_gipixel_warm_also(sets, k);
+					mc_gipixel_warm_qos(warmUtility ? 0 : 1);
+					check(mc_gipixel_warm(NULL, source.UTF8String, f, MTLPixelFormatRGBA16Float) == 1, "warm-up started");
+					usleep(1000000);
+				}
+				static const GiRayFlags extra[6] = {0, GI_RAY_ACTORS, GI_RAY_APERTURES, GI_RAY_ACTORS | GI_RAY_APERTURES, GI_RAY_SINGLE_PATH,
+				                                    GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER};
+				static double readyAt[6];
+				double st0[6];
+				mc_gipixel_warm_status(st0);
+				double asked = ms();
+				dispatch_group_t g = dispatch_group_create();
+				for (int i = 0; i < 6; i++)
+					dispatch_group_async(g, dispatch_get_global_queue(frameUtility ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0), ^{
+						buildRay(s, &(RayItem){"frame pipeline", GI_DIFFUSE_KERNEL, GI_RAY_DIMENSIONS | extra[i]});
+						readyAt[i] = ms() - asked;
+					});
+				dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+				dispatch_release(g);
+				double st[6], first = 1e9, last = 0;
+				mc_gipixel_warm_status(st);
+				for (int i = 0; i < 6; i++) {
+					if (readyAt[i] < first) first = readyAt[i];
+					if (readyAt[i] > last) last = readyAt[i];
+				}
+				printf("STEP urgent: warm-up %s, frame builds at %s: 6 pipelines ready after %.0f to %.0f ms (warm-up built %d meanwhile)\n",
+				       warm ? (warmUtility ? "at utility" : "at user-initiated") : "none", frameUtility ? "utility" : "user-initiated", first, last,
+				       warm ? (int)(st[4] - st0[4]) : 0);
 			} else if (!strncmp(step, "switch=", 7)) {
 				// "switch=A,B": the warm-up at level A as the game starts it (with the other levels behind, mc_gipixel_warm_also),
 				// then a switch to level B: every pipeline B's census lists must come from the cache (each under WARM_MS)

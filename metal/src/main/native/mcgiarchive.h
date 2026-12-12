@@ -17,10 +17,17 @@ static void giArchiveAddCompute(MTLComputePipelineDescriptor *desc) {
 	if ([giArchive addComputePipelineFunctionsWithDescriptor:desc error:NULL]) atomic_fetch_add(&giArchiveAdded, 1);
 	os_unfair_lock_unlock(&giArchiveLock);
 }
+// (Metal's add returns success for a pipeline the archive already holds: a second launch with a complete archive counted
+// every pipeline it built as added, 104 at quality in tools/shade/giwarm, and wrote the file again. So each is looked up in
+// the archive first, MTLPipelineOptionFailOnBinaryArchiveMiss, and compiled and added only when that misses; giRayCreate
+// likewise.)
 static id<MTLRenderPipelineState> giArchiveRender(id<MTLDevice> device, MTLRenderPipelineDescriptor *pd, NSError **error) {
 	id<MTLBinaryArchive> archive = giArchive;
 	if (archive) pd.binaryArchives = @[archive];
-	id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:pd error:error];
+	id<MTLRenderPipelineState> pipeline = archive ? [device newRenderPipelineStateWithDescriptor:pd options:MTLPipelineOptionFailOnBinaryArchiveMiss
+	                                                                                 reflection:nil error:NULL] : nil;
+	if (pipeline) return pipeline;
+	pipeline = [device newRenderPipelineStateWithDescriptor:pd error:error];
 	if (archive && pipeline) {
 		os_unfair_lock_lock(&giArchiveLock);
 		if ([archive addRenderPipelineFunctionsWithDescriptor:pd error:NULL]) atomic_fetch_add(&giArchiveAdded, 1);

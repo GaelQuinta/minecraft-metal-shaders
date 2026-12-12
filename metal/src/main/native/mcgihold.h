@@ -195,7 +195,7 @@ static void giHoldPredict(GiPixel *s, GiHold *h, const GiSwitches *from, const G
 	if (from->materials != to->materials && (to->materials || s->roughReflections)) {
 		uint32_t format = 0;
 		for (int i = 0; i < h->composeDrawnCount && !format; i++) format = h->composeDrawn[i] >> 5;
-		giRayStart(s, GI_ROUGH_KERNEL, giRayVariantFlags(GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (to->materials ? GI_RAY_MATERIALS : 0)));
+		giRayStartUrgent(s, GI_ROUGH_KERNEL, giRayVariantFlags(GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (to->materials ? GI_RAY_MATERIALS : 0)));
 		giHoldWaitCompose(s, h, GI_ROUGH_TEMPORAL_KEY);
 		giHoldWaitCompose(s, h, GI_ROUGH_SPATIAL_KEY);
 		if (format) giHoldWaitCompose(s, h, GI_ROUGH_COMPOSE_KEY | (format << 5) | ((uint32_t)to->materials << 3));
@@ -370,7 +370,7 @@ static uint32_t giSceneBits(GiPixel *s, const GiScene *g, const GiActorFrame *ac
 	return bits;
 }
 static void giHoldSceneWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
-	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
+	GiRayVariant *v = giRayStartUrgent(s, kernel, flags & ~GI_RAY_NO_ABSORBERS); // (the scene change is held for it)
 	if (v && h->sceneWaitCount < 2 * GI_HOLD_RECORDS) h->sceneWait[h->sceneWaitCount++] = &v->ready;
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
 }

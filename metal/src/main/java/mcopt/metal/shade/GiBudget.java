@@ -118,6 +118,17 @@ final class GiBudget {
 		return value != null && !same(value, levelValue(level, knob));
 	}
 
+	/**
+	 * Whose a knob's value is once someone other than the levels set it (ShadeGiQuality.adopt): the player's value, or null
+	 * when it follows the level. A value set in the game (a page row, "Reset page", a key) that equals the level's follows the
+	 * level from then on, also when the level changes later, as a mod option set back to its preset default does (ShadeOption
+	 * removes its saved line). found: the very value that was there when the game started (config/mcopt.properties, a JVM flag);
+	 * it stays the player's even when it equals the level's, as the author's saved lines stay through a preset change.
+	 */
+	static String adopt(int knob, String value, int level, boolean found) {
+		return !found && value != null && same(value, levelValue(level, knob)) ? null : value;
+	}
+
 	/** Some knob is set by hand (values: the player's, by knob; null where none): the preset row shows Custom. */
 	static boolean custom(String[] values, int level) {
 		if (level == OFF) return false;
@@ -140,6 +151,29 @@ final class GiBudget {
 			for (int i = 0; i < LEVEL_NAMES.length; i++) if (LEVEL_NAMES[i].equals(override)) return i;
 		}
 		return PERFORMANCE + Math.clamp(tier, 0, 3);
+	}
+
+	// ---- Hold frame rate's target ------------------------------------------------------------------------------------------
+	/**
+	 * The frame rates the page's "Hold at" offers (mcopt.shade.ptgi.test.budgetFps), and the one used while it is unset. The
+	 * budget used to aim at the shaders' Target FPS, which is 120 at Performance and Balanced (TaaConfig.Preset), out of reach
+	 * with path tracing on (the 25% grid takes about 15 ms in a lit village on an M4 Pro): turned on, it drove the trace grid to
+	 * its smallest rung and dropped every optional stage.
+	 */
+	static final int[] TARGETS = {30, 45, 60};
+	static final int TARGET_DEFAULT = 60;
+
+	/**
+	 * The frame rate the budget aims at: set is the property as an int (TARGET_DEFAULT when unset); 0 or less still means the
+	 * shaders' Target FPS (shadersFps), as the property did before the page had a row for it; never under 20.
+	 */
+	static int targetFps(int set, int shadersFps) {
+		return Math.max(20, set > 0 ? set : shadersFps);
+	}
+
+	/** The frame budget in ms for a target frame rate. */
+	static float budgetMs(int fps) {
+		return 1000f / Math.max(20, fps);
 	}
 
 	// ---- trace scale ladder ---------------------------------------------------------------------------------------------

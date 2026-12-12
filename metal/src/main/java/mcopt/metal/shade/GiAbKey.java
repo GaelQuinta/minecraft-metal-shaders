@@ -73,12 +73,16 @@ public final class GiAbKey extends KeyMapping {
 		mc.player.sendOverlayMessage(Component.literal(text));
 	}
 
-	/** The light cache and its bounce part, together (the key and the page's row). */
+	/**
+	 * The light cache and its bounce part, together, as the page's row: the cache's switch, and the bounce part's own property
+	 * cleared so that it follows the cache (ShadePixelGi.lightCacheBounce). Writing it false here left the row turning the
+	 * cache back on without its bounce part for the rest of the session.
+	 */
 	static void setCache(boolean on) {
-		for (String key : new String[] {ShadePixelGi.LIGHT_CACHE, ShadePixelGi.LIGHT_CACHE_BOUNCE}) {
-			System.setProperty(key, Boolean.toString(on));
-			ShadeSettings.changed(key, on ? "true" : null);
-		}
+		System.setProperty(ShadePixelGi.LIGHT_CACHE, Boolean.toString(on));
+		ShadeSettings.changed(ShadePixelGi.LIGHT_CACHE, on ? "true" : null);
+		System.clearProperty(ShadePixelGi.LIGHT_CACHE_BOUNCE);
+		ShadeSettings.changed(ShadePixelGi.LIGHT_CACHE_BOUNCE, null);
 	}
 
 	private static void setBoth(String key, boolean on) {

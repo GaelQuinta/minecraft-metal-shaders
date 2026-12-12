@@ -107,6 +107,7 @@ public final class ShadePathGi {
 	/** ShadeFrameUpdater, every frame: nothing from path tracing reaches the frame loop (an error turns it off, fail). */
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
 		boolean on = false;
+		if (level != null) GiWarmUp.inWorld(); // (a world frame: the warm-up's rest at the low QoS, path tracing on or off)
 		try {
 			on = Live.b(KEY, false);
 			if (quiet && level == quietLevel && on == quietSwitch) { tell(); return; } // (tell says each thing once: it cannot repeat)

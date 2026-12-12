@@ -16,9 +16,10 @@ import static java.lang.foreign.ValueLayout.*;
  * first after a mod or macOS update) the tracer's preparation takes about 4 to 5 s and each later pipeline 0.4 to 1.9 s, and
  * compiling them while playing slows the game's own threads; with the cache warm all of it takes milliseconds
  * (tools/shade/giwarm). So at the title screen, when path tracing is on, and when it is switched on in play, a background
- * warm-up at QoS utility builds the preparation, the pipelines the player's settings can ask for (the quality level's and
- * the features switched on) and the two the render thread builds itself, and drops them: the game's own code then finds
- * them in the cache. Its compiles in play, the preparation's included, run at utility too.
+ * warm-up (user-initiated while no world frame is drawn, utility in a world) builds the preparation, the pipelines the
+ * player's settings can ask for (the quality level's and the features switched on) and the two the render thread builds
+ * itself, and drops them: the game's own code then finds them in the cache. Its compiles in play, the preparation's
+ * included, run at utility too.
  *
  * <p>mcopt.shade.ptgi.test.warmup (default true) false: no warm-up, and the preparation at user-initiated as before. With
  * path tracing off nothing here runs: no compile, no thread, no file. Any failure only means the game compiles as before.
@@ -27,9 +28,10 @@ public final class GiWarmUp {
 	static final String KEY = "mcopt.shade.ptgi.test.warmup";
 	/**
 	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), on by
-	 * default: read before the first compile of a session, written back after a warm-up and when path tracing stops. Its name
-	 * carries the shader source's hash, the GPU and the OS build, so a mod, GPU or macOS change starts a new one (the old
-	 * ones are deleted) and a file that cannot be read is replaced.
+	 * default: read before the first compile of a session, written back only when pipelines were added to it, a few seconds
+	 * after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's hash, the GPU and the OS
+	 * build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that cannot be read is
+	 * replaced.
 	 */
 	static final String ARCHIVE = "mcopt.shade.ptgi.test.archive";
 	private static boolean configured, lowered, titleTried, archiveTried, archiveOpen;
@@ -47,6 +49,7 @@ public final class GiWarmUp {
 			ALSO = handle("mc_gipixel_warm_also", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			ARCHIVE_OPEN = handle("mc_gipixel_archive_open", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)),
 			ARCHIVE_SAVE = handle("mc_gipixel_archive_save", FunctionDescriptor.of(JAVA_INT)),
+			FREES_WAIT = handle("mc_gipixel_frees_wait", FunctionDescriptor.of(JAVA_INT, JAVA_INT)),
 			WARM_QOS = handle("mc_gipixel_warm_qos", FunctionDescriptor.ofVoid(JAVA_INT));
 	}
 
@@ -54,11 +57,16 @@ public final class GiWarmUp {
 	/** The warm-up's state as the report thread last read it: running, built, of total, failed; and when it ended. */
 	private static volatile boolean running, high;
 	private static volatile int built, total, failedCount;
-	private static volatile long endedNs, lastTracedNs, noticeNs;
+	private static volatile long endedNs, lastTracedNs, noticeNs, lastWorldNs;
 	private static boolean noticeShown, failureShown;
 
-	/** Whether the warm-up runs at the high QoS (title and loading screens) or the low one (a world on screen and traced). */
-	private static void priority(boolean on) {
+	/**
+	 * Whether the warm-up runs at the high QoS (title and loading screens: no world frame drawn) or the low one (a world on
+	 * screen). In a world it always stays low, traced frames or not: the builds a frame waits for start at user-initiated
+	 * (giUrgentQos, mcgipixel.m), and a raised warm-up of hundreds of pipelines queued ahead of them in Metal's compiler, so
+	 * that nothing was traced because the warm-up was ahead, and the warm-up stayed ahead because nothing was traced.
+	 */
+	private static synchronized void priority(boolean on) {
 		if (high == on) return;
 		high = on;
 		try {
@@ -88,14 +96,16 @@ public final class GiWarmUp {
 	}
 
 	/**
-	 * ShadePathGi, every world frame with path tracing switched on and able to run: once frames are traced, the warm-up's rest
-	 * goes on at the low QoS; while they are not, the action bar says that shaders are being prepared, with the progress
-	 * (as the K key's line), once a second; a failure is said once.
+	 * ShadePathGi, every world frame with path tracing switched on and able to run: the warm-up's rest goes on at the low
+	 * QoS (inWorld), and one for settings changed meanwhile starts once the last has ended; while frames are not traced, the
+	 * action bar says that shaders are being prepared, with the progress (as the K key's line), once a second; a failure is
+	 * said once.
 	 */
 	static void worldFrame() {
 		long now = System.nanoTime();
 		boolean tracing = now - lastTracedNs < 500_000_000L;
-		if (tracing) priority(false);
+		inWorld();
+		if (pending != null && !running) startPending(); // (the settings changed while the last warm-up ran)
 		var mc = net.minecraft.client.Minecraft.getInstance();
 		if (mc.player == null) return;
 		if (failedCount > 0 && !failureShown) {
@@ -120,9 +130,19 @@ public final class GiWarmUp {
 			net.minecraft.network.chat.Component.literal(p.isEmpty() ? ShadeLang.t("preparando sombreadores", "preparing shaders") : p)));
 	}
 
+	/**
+	 * ShadePathGi.frame, every world frame (path tracing on or off): the warm-up's rest at the low QoS. The report thread
+	 * raises it again once no world frame has been drawn for a second (a loading screen, the title screen).
+	 */
+	static void inWorld() {
+		lastWorldNs = System.nanoTime();
+		if (high) priority(false);
+	}
+
 	/** PathGiTitleScreenMixin, every title-screen frame: one small line top left while the warm-up runs, and after it a while. */
 	public static void titleLine(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
 		if (running) priority(true); // (back at the title screen: the rest at the high QoS again)
+		if (pending != null && !running) startPending();
 		String text;
 		if (running) text = progressText();
 		else if (failedCount > 0) text = debugPart();
@@ -171,29 +191,65 @@ public final class GiWarmUp {
 		try {
 			if (!ShadeExperimental.PTGI || !Shade.ENABLED || !ShadeCompile.PARALLEL || !on() || !ShadePathGi.enabled()) return;
 			priority(true); // (nothing on the title screen needs the frame time)
-			start(0, "at the title screen");
+			int features = features();
+			start(0, "at the title screen", features, alsoSets(features));
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
 		}
 	}
 
-	/** ShadePixelGi.prepare: path tracing starts in a world (entered with it on, or switched on). Never throws. */
+	/** The settings the last warm-up was started for: its features, then its "also" sets (null: none started yet). */
+	private static int[] startedFor;
+	/** Settings met while a warm-up ran that it was not for: started once it has ended (render thread), the latest only. */
+	private static volatile int[] pending;
+
+	/**
+	 * ShadePixelGi.prepare: path tracing starts in a world (entered with it on, or switched on). A warm-up for the same
+	 * settings is left alone, running or finished (switching path tracing off and on restarts nothing); one for other
+	 * settings is started, after the running one if one runs (the new list is then mostly cache hits, a few milliseconds
+	 * each: simpler and as safe as cancelling the rest of the old one). Never throws.
+	 */
 	static void started(long ctx) {
 		try {
 			if (!on()) return;
+			int features = features();
+			int[] also = alsoSets(features);
+			int[] key = key(features, also);
+			if (running) {
+				pending = java.util.Arrays.equals(key, startedFor) ? null : key;
+				return;
+			}
+			if (java.util.Arrays.equals(key, startedFor)) return; // (finished for these settings: nothing to do)
 			Native.RESET.invokeExact(); // (a finished warm-up was for the settings then; this one is for the settings now)
-			if (System.nanoTime() - lastTracedNs > 500_000_000L) priority(true); // (high until the world's frames are traced)
-			start(ctx, "as path tracing starts");
+			start(ctx, "as path tracing starts", features, also);
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
 		}
 	}
 
-	private static void start(long ctx, String when) throws Throwable {
+	private static int[] key(int features, int[] also) {
+		int[] key = new int[also.length + 1];
+		key[0] = features;
+		System.arraycopy(also, 0, key, 1, also.length);
+		return key;
+	}
+
+	/** Render thread, once the warm-up has ended: the one for the settings met meanwhile (the device the system's). */
+	private static void startPending() {
+		int[] key = pending;
+		pending = null;
+		if (key == null || java.util.Arrays.equals(key, startedFor)) return;
+		try {
+			Native.RESET.invokeExact();
+			start(0, "for the settings changed meanwhile", key[0], java.util.Arrays.copyOfRange(key, 1, key.length));
+		} catch (Throwable t) {
+			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
+		}
+	}
+
+	private static void start(long ctx, String when, int features, int[] also) throws Throwable {
 		configure();
-		int features = features();
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			int[] also = alsoSets(features);
 			Native.ALSO.invokeExact(MemoryUtil.memAddress(stack.ints(also)), also.length);
 		}
 		ByteBuffer source = MemoryUtil.memUTF8(ShadePixelGi.shaderSource());
@@ -204,6 +260,7 @@ public final class GiWarmUp {
 			MemoryUtil.memFree(source);
 		}
 		if (started == 0) return; // (one is running, or this GPU cannot trace)
+		startedFor = key(features, also);
 		long t0 = System.nanoTime();
 		built = failedCount = total = 0;
 		running = true;
@@ -220,6 +277,7 @@ public final class GiWarmUp {
 			double[] s = new double[6];
 			do {
 				Thread.sleep(250);
+				if (System.nanoTime() - lastWorldNs > 1_000_000_000L) priority(true); // (no world frame: a loading or the title screen)
 				Native.STATUS.invokeExact(out);
 				for (int i = 0; i < 6; i++) s[i] = MemoryUtil.memGetDouble(out + 8L * i);
 				total = (int) s[3];
@@ -255,11 +313,25 @@ public final class GiWarmUp {
 		}
 	}
 
-	/** Writes the archive back if it grew (after a warm-up; ShadePixelGi.close), off the calling thread. Never throws. */
-	static void saveArchive() {
-		if (!archiveOpen) return;
+	private static boolean saveScheduled;
+
+	/**
+	 * Writes the archive back if pipelines were added to it since it was read or last written (after a warm-up;
+	 * ShadePixelGi.close), once, a few seconds later and off the calling thread: requests meanwhile join that one write, and
+	 * one made while a warm-up runs is left to the warm-up's end. Before writing it waits (a while at most) for tracers
+	 * still being freed in the background (mc_gipixel_free), whose last builds add to it. Never throws.
+	 */
+	static synchronized void saveArchive() {
+		if (!archiveOpen || saveScheduled) return;
+		saveScheduled = true;
 		Thread t = new Thread(() -> {
 			try {
+				Thread.sleep(3000);
+				synchronized (GiWarmUp.class) {
+					saveScheduled = false;
+				}
+				if (running) return; // (its end asks again)
+				int unused = (int) Native.FREES_WAIT.invokeExact(30_000);
 				int added = (int) Native.ARCHIVE_SAVE.invokeExact();
 				if (added > 0) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
 			} catch (Throwable e) {
@@ -267,6 +339,7 @@ public final class GiWarmUp {
 			}
 		}, "mcopt-ptgi-archive");
 		t.setDaemon(true);
+		t.setPriority(Thread.MIN_PRIORITY);
 		t.start();
 	}
 
@@ -303,7 +376,9 @@ public final class GiWarmUp {
 	/**
 	 * The settings a warm-up also lists the pipelines of, after the current ones (mc_gipixel_warm_also): the other quality
 	 * levels, so that switching level finds its pipelines built, and while an A/B binding has a key (GiTestKey.abBound), the
-	 * light cache, shared bounces and the young clamp each the other way.
+	 * light cache, shared bounces and the young clamp each the other way; and the young paths the other way (the page's
+	 * Catch-up rays, off by default), so that turning that row on or off builds nothing in front of the player, the compute
+	 * filter's skipping kernels included (those the render thread would otherwise build).
 	 */
 	private static int[] alsoSets(int features) {
 		java.util.List<Integer> sets = new java.util.ArrayList<>();
@@ -313,6 +388,8 @@ public final class GiWarmUp {
 			sets.add(features ^ 1 << 23);
 			sets.add(features ^ 1 << 21);
 		}
+		int young = 3 << 19; // (GI_WARM_YOUNG and GI_WARM_YOUNG_SKIP: both parts, as the row turns them on)
+		sets.add((features & young) != 0 ? features & ~young : features | young);
 		int current = ShadeGiQuality.level();
 		for (int l = GiBudget.ULTRA; l >= GiBudget.PERFORMANCE; l--) if (l != current) sets.add(features(l));
 		return sets.stream().mapToInt(Integer::intValue).toArray();
