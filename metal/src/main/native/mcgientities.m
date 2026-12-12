@@ -109,6 +109,7 @@ struct GiActors {
 	uint32_t playerOnly;
 	uint32_t playerFirst, playerDraws; // the player's records this frame (GiActorFrame.playerFirst)
 	uint64_t playerHash, cacheHash;
+	simd_float4 feet[2]; // giPlayerAddToActors' footprint box (camera-relative; feet[0].w 1 when set), after the draw arguments
 	GiActorFrame cache;
 	GiPoolSlot *cacheSlot;
 	id<MTLAccelerationStructure> cacheTerrain; // (retained, with its leaves: neither can be freed and replaced at the same
@@ -163,6 +164,7 @@ void giActorsClear(GiActors *a) {
 	}
 	a->count = a->bytes = a->quads = a->largest = 0;
 	a->playerOnly = a->playerFirst = a->playerDraws = 0;
+	a->feet[0] = a->feet[1] = (simd_float4){0};
 }
 static void giActorsDropCache(GiActors *a, id<MTLCommandBuffer> cb) {
 	giActorsReleaseFrame(&a->cache);
@@ -317,13 +319,15 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 			a->indices = indices;
 		}
 		f->vertices = giPoolBuffer(a->device, slot, 0, a->bytes, MTLResourceStorageModePrivate);
-		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw), MTLResourceStorageModeShared);
+		// (and after the draws, the player's footprint box: giPlayerAddToActors)
+		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw) + sizeof(a->feet), MTLResourceStorageModeShared);
 		if (!f->vertices || !f->arguments) goto failure;
 		simd_uint4 *header = f->arguments.contents;
 		*header = (simd_uint4){(uint32_t)terrain->leaves.count, a->count, a->playerFirst, a->playerDraws};
 		simd_float4 *grid = (simd_float4 *)(header + 1);
 		*grid = (simd_float4){cameraToGrid.x, cameraToGrid.y, cameraToGrid.z, terrain->params.info[0]};
 		GiActorDraw *args = (GiActorDraw *)(grid + 1);
+		memcpy(args + a->count, a->feet, sizeof(a->feet));
 		NSMutableArray *geometry = [NSMutableArray arrayWithCapacity:a->count];
 		NSMutableOrderedSet *textures = [NSMutableOrderedSet orderedSetWithCapacity:a->count];
 		id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
@@ -512,7 +516,32 @@ static bool giPlayerHeadQuad(const float *quad) {
 	}
 	return true;
 }
-uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool skipTapped) {
+// mcopt.shade.ptgi.test.playerFeet: in first person the game draws no feet, so the ground under them, which the model covers,
+// is seen; rays leaving from under the feet pass through the model (gi_entity_cutout). The box: the model's quads within
+// GI_FEET_HEIGHT of its lowest point, in x and z widened by GI_FEET_MARGIN, from GI_FEET_BELOW under that point to
+// GI_FEET_ABOVE over it (camera-relative).
+static const float GI_FEET_HEIGHT = .4f, GI_FEET_MARGIN = .1f, GI_FEET_BELOW = .6f, GI_FEET_ABOVE = .3f;
+static bool giPlayerFeet(const uint8_t *quads, uint32_t count, simd_float4 box[2]) {
+	const size_t quadBytes = 4 * GI_PLAYER_STRIDE;
+	float low = INFINITY;
+	for (uint32_t i = 0; i < count * 4; i++) low = fminf(low, ((const float *)(quads + (size_t)i * GI_PLAYER_STRIDE))[1]);
+	simd_float2 a = {INFINITY, INFINITY}, b = {-INFINITY, -INFINITY};
+	for (uint32_t q = 0; q < count; q++) {
+		const float *v = (const float *)(quads + q * quadBytes);
+		bool foot = true;
+		for (int k = 0; k < 4; k++) foot &= v[k * (GI_PLAYER_STRIDE / 4) + 1] < low + GI_FEET_HEIGHT;
+		for (int k = 0; k < 4 && foot; k++) {
+			const float *c = v + k * (GI_PLAYER_STRIDE / 4);
+			a = simd_min(a, (simd_float2){c[0], c[2]});
+			b = simd_max(b, (simd_float2){c[0], c[2]});
+		}
+	}
+	if (!(a.x <= b.x)) return false;
+	box[0] = (simd_float4){a.x - GI_FEET_MARGIN, low - GI_FEET_BELOW, a.y - GI_FEET_MARGIN, 1};
+	box[1] = (simd_float4){b.x + GI_FEET_MARGIN, low + GI_FEET_ABOVE, b.y + GI_FEET_MARGIN, 0};
+	return true;
+}
+uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool skipTapped, bool feet) {
 	if (!p || !a || !p->count) return 0;
 	@autoreleasepool {
 		id<MTLBuffer> copy = [p->device newBufferWithLength:(NSUInteger)p->quads * 4 * GI_PLAYER_STRIDE
@@ -546,6 +575,7 @@ uint32_t giPlayerAddToActors(GiPlayer *p, GiActors *a, bool firstPerson, bool sk
 		a->playerFirst = before;
 		a->playerDraws = a->count - before;
 		a->playerHash = giWordsHash(out, written * quadBytes, hash);
+		if (feet && firstPerson && written && giPlayerFeet(out, written, a->feet)) a->playerHash = giWordsHash(a->feet, sizeof(a->feet), a->playerHash);
 		[copy release];
 		return recorded;
 	}

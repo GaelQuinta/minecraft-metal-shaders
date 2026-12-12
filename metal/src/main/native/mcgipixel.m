@@ -80,7 +80,11 @@ enum : GiRayFlags {
 	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, on by default): the path kernel follows an entity's shadow
 	// from placed lights by the receiver's marks (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140), set only with
 	// traced entities and their history
-	GI_RAY_ACTOR_SHADE = 1ull << 36
+	GI_RAY_ACTOR_SHADE = 1ull << 36,
+	// mcopt.shade.ptgi.test.playerFeet (mc_gipixel_player_feet, on by default): in first person, rays leaving from under the
+	// player's feet pass through its model (the entity cutout built with function constant 141, gi_entity_cutout), set only
+	// with the model in the trace
+	GI_RAY_PLAYER_FEET = 1ull << 37
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
@@ -163,7 +167,7 @@ typedef struct {
 	dispatch_group_t building; // GI_RAY_NO_ABSORBERS records still compiling
 	GiRayFlags tracedFlags;    // the diffuse variant of the last trace
 	id<MTLLibrary> rayLibrary;
-	id<MTLFunction> cutout, actorCutout;
+	id<MTLFunction> cutout, actorCutout, actorCutoutFeet;
 	GiActors *actors;
 	id<MTLBuffer> emptyActors, solarSamples, lightVertices;
 	GiDiffuseReuse reuse;
@@ -190,6 +194,7 @@ typedef struct {
 	uint32_t playerSunFrame;
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
 	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
+	bool playerFeet; // mc_gipixel_player_feet: GI_RAY_PLAYER_FEET
 	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giPixelTrace)
 	simd_float3 actorShadeGrid, actorShadeLo, actorShadeHi; // and its box then, kept while it moved last frame
 	bool actorShadeMoved;
@@ -736,9 +741,10 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	// The bounce reuse pass traces shadow rays through terrain and entities and marches absorbers, nothing else.
 	// (and with the light cache, adds each receiver's bounce to the cache's deposit the path kernel recorded)
-	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT | GI_RAY_LIGHT_CACHE);
-	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS | GI_RAY_ACTOR_SHADE);
+	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT | GI_RAY_LIGHT_CACHE | GI_RAY_PLAYER_FEET);
+	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_PLAYER_FEET);
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS | GI_RAY_ACTOR_SHADE | GI_RAY_PLAYER_FEET);
+	if (!(flags & GI_RAY_ACTORS)) flags &= ~GI_RAY_PLAYER_FEET;
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
 	// through leaves when that switch is on.
 	if (kernel == GI_TRANSLUCENT_KERNEL) return flags & (GI_RAY_LEAF_LIGHT | GI_RAY_MATERIALS);
@@ -863,7 +869,8 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		: kernel == GI_TRANSLUCENT_KERNEL ? @"gi_translucent_volume" : kernel == GI_CACHE_KERNEL ? @"gi_cache_feed" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
-	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
+	// (GI_RAY_PLAYER_FEET: the cutout that lets rays from under the player's feet through its model)
+	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? (flags & GI_RAY_PLAYER_FEET ? s->actorCutoutFeet : s->actorCutout) : nil;
 	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
 		fprintf(stderr,"[mcopt] GI %s variant 0x%llx unavailable: %s\n",name.UTF8String,(unsigned long long)flags,error.localizedDescription.UTF8String ?: "missing function");
 		giRayRelease(&v->ray);
@@ -1224,9 +1231,10 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags fl
 	// as with the switch off.
 	// And the light cache (GI_RAY_LIGHT_CACHE): until its pipeline is ready nothing deposits or reads, as with the switch off.
 	// And the entities' shadows from placed lights (GI_RAY_ACTOR_SHADE): until its pipeline is ready they follow as before.
+	// And the ground under the player's feet (GI_RAY_PLAYER_FEET): until its pipeline is ready it is as before.
 	GiRayFlags deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
 	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
-	                                                        GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_ACTOR_SHADE);
+	                                                        GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_ACTOR_SHADE | GI_RAY_PLAYER_FEET);
 	if (deferred) {
 		GiRayPipeline *full = giRayDeferred(s, kernel, flags, NULL);
 		if (full) return full;
@@ -1434,6 +1442,7 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->farTrace release];
 	[s->farTraceCloud release];
 	[s->actorCutout release];
+	[s->actorCutoutFeet release];
 	[s->emptyActors release];
 	giFlickerFree(s);
 	giEnergyFree(s);
@@ -1575,7 +1584,14 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
-		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
+		{
+			// (both specialised: the plain one with 141 undefined; constants left unresolved fail the pipelines that link it)
+			s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:[[MTLFunctionConstantValues new] autorelease] error:NULL];
+			MTLFunctionConstantValues *feet = [[MTLFunctionConstantValues new] autorelease];
+			bool on = true; // ptgi_entities.metal GI_PLAYER_FEET (mcopt.shade.ptgi.test.playerFeet): undefined in the plain cutout
+			[feet setConstantValue:&on type:MTLDataTypeBool atIndex:141];
+			s->actorCutoutFeet = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:feet error:NULL];
+		}
 		s->emptyActors = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
 		GI_PREP_STEP(1);
 		if (giWarmStop(probe)) {
@@ -2415,6 +2431,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	GiRayFlags flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
 	if (s->actorShade && actors->scene && (p->movers.w & 1u)) flags |= GI_RAY_ACTOR_SHADE; // (the marks live in the entity history)
+	if (s->playerFeet && actors->scene && s->playerLightQuads && (s->playerLook & 8u)) flags |= GI_RAY_PLAYER_FEET; // (first person)
 	// A fixed one-path budget removes the sample loop without changing its sequence.
 	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
 	if ((p->control.x & 0x30fu) == 1u && !s->youngSchedule) flags |= GI_RAY_SINGLE_PATH;
@@ -2991,6 +3008,11 @@ void mc_gipixel_reflections(GiPixel *s, int on) {
 // (GI_RAY_ACTOR_SHADE). Off, the path kernel is built as before.
 void mc_gipixel_entity_shade(GiPixel *s, int on) {
 	if (s) s->actorShade = on != 0;
+}
+// mcopt.shade.ptgi.test.playerFeet, every frame from Java (on by default): in first person the ground under the player's
+// feet is lit as if the model were not over it (GI_RAY_PLAYER_FEET). Off, the trace is built as before.
+void mc_gipixel_player_feet(GiPixel *s, int on) {
+	if (s) s->playerFeet = on != 0;
 }
 // mcopt.shade.ptgi.test.reflections.mobs: the traced mirrors show the entities GI traces ("Mobs and items", recorded by
 // ShadeEntityGeometry). Java passes it each frame; off (the default, and in every fixture that does not set it) the mirrors
@@ -4323,7 +4345,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 			return 0;
 		GiActorFrame actors = {};
 		s->playerLightQuads = (s->playerLook & 4u) && s->actors && giPlayerQuads(s->player)
-		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0) : 0;
+		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0, s->playerFeet) : 0;
 		giActorsWantBounds(s->actors, s->reflections && s->reflectionActors); // (giPixelMirrorActors)
 		giActorsBuild(s->actors, g, cb, -p->grid.xyz, &actors);
 		s->actorDraws=actors.draws; s->actorQuads=actors.quads;

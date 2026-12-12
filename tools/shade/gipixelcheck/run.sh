@@ -328,6 +328,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun): on the ground where two sun directions put
     # it, on the frame the model is set; none with the switch off or in third person.
     step GI_PLAYER_SUN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The ground under the player's feet in first person (mcopt.shade.ptgi.test.playerFeet): lit as the open ground in the
+    # shade, unchanged in third person, the sun shadow's root no darker than the shadow beside it, a lamp's shadow of the body
+    # starting at the footprint's edge.
+    step GI_PLAYER_SUN_FEET=1 GI_PLAYER_SUN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's model in the traced glass mirror: where the mirrored ray returns to the eye, and nowhere else; lit by the
     # corner cache at both glass scales.
     step GI_PLAYER_GLASS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2

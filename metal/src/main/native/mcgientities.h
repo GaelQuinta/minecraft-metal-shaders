@@ -70,4 +70,6 @@ void giPlayerReleaseFrame(GiPlayerFrame *frame);
 // light like a traced entity. firstPerson leaves out the head (quads within 0.7 of the neck, 0.12 below the eye, and
 // above 0.2 below it), which holds the camera; skipTapped leaves out draws the entity tap records itself (third person
 // with "Trace entity models" on). Returns the quads recorded.
-uint32_t giPlayerAddToActors(GiPlayer *player, GiActors *actors, bool firstPerson, bool skipTapped);
+// feet (mcopt.shade.ptgi.test.playerFeet, first person only): the box under the model's feet (giPlayerFeet) goes after the
+// draw arguments, so that rays leaving from inside it pass through the player's model (gi_entity_cutout, constant 141).
+uint32_t giPlayerAddToActors(GiPlayer *player, GiActors *actors, bool firstPerson, bool skipTapped, bool feet);

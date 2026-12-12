@@ -1728,6 +1728,71 @@ static void checkPlayerMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 	free(ids);
 }
 
+// GI_PLAYER_SUN_FEET's runs: the ground's mean luminance by 0.1-block ring around the body's axis (ring), by x along the line
+// toward +x through it (line) and in the sun's umbra beyond the footprint (umbra), after 96 frames with the given look bits
+// and mcopt.shade.ptgi.test.playerFeet.
+typedef struct { double ring[24], line[24], umbra; } PlayerFeet;
+typedef struct {
+	GiPixel *s;
+	GiState *g;
+	Enc *enc;
+	id<MTLTexture> scene, depth;
+	GiCell *cells;
+	int n;
+	GiPixelParams *p;
+	simd_float4x4 viewProj;
+	WrPixel *ids;
+	const PlayerVertex *model;
+	const GiPlayerDrawInput *draw;
+	int *frame;
+	simd_float3 lo, hi;
+} PlayerFeetRun;
+static PlayerFeet playerFeetRun(const PlayerFeetRun *k, int look, int feetOn) {
+	PlayerFeet r = {{0}};
+	int w = (int)k->scene.width, h = (int)k->scene.height, rings[24] = {0}, lines[24] = {0}, umbras = 0;
+	GiPixelParams *p = k->p;
+	float *opaque = wrRaster(k->enc, k->s, k->scene, k->depth, k->cells, k->n, p, k->viewProj, false, 1, false, k->ids), *out = NULL;
+	mc_gipixel_player_feet(k->s, feetOn);
+	for (int f = 0; f < 96; f++) @autoreleasepool {
+		free(wrRaster(k->enc, k->s, k->scene, k->depth, k->cells, k->n, p, k->viewProj, false, 1, false, k->ids));
+		mc_gipixel_actor_begin(k->s, 1);
+		check(mc_gipixel_player_set(k->s, k->model, 6, k->draw, 1, 0) == 1, "model kept for the feet check");
+		mc_gipixel_player_look(k->s, look);
+		p->control = (simd_uint4){1, 2, 60000 + (*k->frame)++, f == 0};
+		check(mc_gipixel_resolve(k->s, k->g, k->enc, k->scene, k->depth, p) >= 1, "resolve for the feet check");
+		if (f == 95) out = pixels(k->enc, k->scene);
+	}
+	mc_gipixel_player_feet(k->s, 0);
+	double l[3] = {p->lightDir.x, p->lightDir.y, p->lightDir.z};
+	for (int i = 0; i < w * h; i++) {
+		if (opaque[i] <= 0 || k->ids[i].cell < 0) continue;
+		float q[3];
+		wrUnproject(p, i % w + .5f, i / w + .5f, opaque[i], q);
+		double at[3] = {q[0] - p->grid.x, q[1] - p->grid.y, q[2] - p->grid.z};
+		if (fabs(at[1] - 8) > .01) continue;
+		double dx = at[0] - 16.5, dz = at[2] - 24, y = .2126 * out[4 * i] + .7152 * out[4 * i + 1] + .0722 * out[4 * i + 2];
+		int ring = (int)(sqrt(dx * dx + dz * dz) * 10), along = (int)(dx * 10);
+		if (ring < 24) { r.ring[ring] += y; rings[ring]++; }
+		if (fabs(dz) < .1 && dx >= 0 && along < 24) { r.line[along] += y; lines[along]++; }
+		double from[3] = {at[0], 8.003, at[2]}, to[3];
+		for (int c = 0; c < 3; c++) to[c] = from[c] + 40 * l[c];
+		if ((fabs(dx) > .45 || fabs(dz) > .3) && playerSegmentHitsBox(from, to, k->lo + .08f, k->hi - .08f)) { r.umbra += y; umbras++; }
+	}
+	for (int b = 0; b < 24; b++) {
+		r.ring[b] = rings[b] ? r.ring[b] / rings[b] : 0;
+		r.line[b] = lines[b] ? r.line[b] / lines[b] : 0;
+	}
+	r.umbra = umbras ? r.umbra / umbras : 0;
+	free(opaque);
+	free(out);
+	return r;
+}
+static void playerFeetPrint(bool raw, const char *name, const double *with, const double *without) {
+	printf("PLAYER_FEET %s %s:", raw ? "raw" : "filtered", name);
+	for (int b = 0; b < 24; b++) if (without[b] > 0) printf(" %.1f:%.3f", b / 10., with[b] / without[b]);
+	printf("\n");
+}
+
 // GI_PLAYER_SUN_ONLY: the player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun, gi_player_sun): by day, a
 // player-sized box standing on open ground with the eye inside its top (as the camera is in the player's head), looking down
 // at the ground ahead; the raster draws the ground with the sun (wrRaster) and no part of the player. For two sun directions
@@ -1905,12 +1970,15 @@ static void checkPlayerSun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 		free(pose);
 	}
 	if (getenv("GI_PLAYER_SUN_FEET")) {
-		// A readout: the contact shadow of "Your body" (playerInLight, look bit 2) at the feet in the shade (no sun, the sky
-		// alone), first person (head left out): the composed ground's luminance with the body over without it, by distance
-		// from the body's axis in tenths of a block, after 96 frames of the compute filter (2) or raw (0, GI_PLAYER_SUN_FEET=raw).
+		// The ground under the feet with "Your body" (playerInLight, look bit 2) in first person (head left out), looking
+		// straight down, after 96 frames of the compute filter (raw with GI_PLAYER_SUN_FEET=raw): the composed ground's luminance
+		// over the same without a body, by distance from the body's axis in tenths of a block. (a) In the shade (sky alone):
+		// mcopt.shade.ptgi.test.playerFeet off (the body's contact occlusion, about 0.04 at the axis) and on (at the axis 0.85 or
+		// more); in third person the switch changes nothing. (b) In sun with the sun shadow: the shadow's root (within .1 of the
+		// axis) with the switch on is under half the open ground and within 30% of the umbra beyond the footprint. (c) At night
+		// beside a lamp three blocks off: the body's shadow from it starts at the footprint's edge (from .45 to .8 beyond the
+		// axis, under .6 of the ground without a body), and the ground under the feet stays lit (within .2, over .7).
 		bool raw = !strcmp(getenv("GI_PLAYER_SUN_FEET"), "raw");
-		p.sun = (simd_float4){0};
-		p.sky = (simd_float4){.6f, .7f, .9f, 0};
 		p.settings.z = raw ? 0 : 2;
 		viewProj = simd_mul(proj, p.view = wrPitch(85)); // (looking at the feet)
 		p.invViewProj = simd_inverse(viewProj);
@@ -1918,43 +1986,67 @@ static void checkPlayerSun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 		for (int zc = 0; zc < n; zc++)
 			for (int y = 0; y < n; y++)
 				for (int x = 0; x < n; x++) cells[giIndex(x, y, zc, n)].sky[0] = y >= 8;
+		// One run: the ground's mean luminance by 0.1-block ring around the axis (rings) or by x along the lamp's line (line),
+		// and in the sun's umbra beyond the footprint (umbra), with the given look bits and feet switch.
+		PlayerFeetRun k = {s, g, enc, scene, depth, cells, n, &p, viewProj, ids, v, &draw, &frame, lo, hi};
+#define run(look, feetOn) playerFeetRun(&k, look, feetOn)
+#define print(name, with, without) playerFeetPrint(raw, name, with, without)
+		// (a) the shade
+		p.sun = (simd_float4){0};
+		p.sky = (simd_float4){.6f, .7f, .9f, 0};
 		publish(g, cells, gp);
-		float *opaque = wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids);
-		double sum[2][24] = {{0}};
-		int bins[24] = {0};
-		for (int body = 0; body < 2; body++) {
-			float *out = NULL;
-			for (int f = 0; f < 96; f++) @autoreleasepool {
-				free(wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids));
-				mc_gipixel_actor_begin(s, 1);
-				check(mc_gipixel_player_set(s, v, 6, &draw, 1, 0) == 1, "model kept for the feet readout");
-				mc_gipixel_player_look(s, body ? 4 | 8 | 32 : 8 | 32);
-				p.control = (simd_uint4){1, 2, 60000 + frame++, f == 0};
-				check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "resolve for the feet readout");
-				if (f == 95) out = pixels(enc, scene);
-			}
-			if (getenv("GI_PLAYER_SUN_IMAGE")) {
-				char path[1024];
-				snprintf(path, sizeof path, "%s/player-feet-%s-%d.png", getenv("GI_PLAYER_SUN_IMAGE"), raw ? "raw" : "filtered", body);
-				glWritePng(path, out, w, h, 2);
-			}
-			for (int i = 0; i < w * h; i++) {
-				if (opaque[i] <= 0 || ids[i].cell < 0) continue;
-				float q[3];
-				wrUnproject(&p, i % w + .5f, i / w + .5f, opaque[i], q);
-				if (fabs(q[1] - p.grid.y - 8) > .01) continue;
-				double dx = q[0] - p.grid.x - 16.5, dz = q[2] - p.grid.z - 24;
-				int bin = (int)(sqrt(dx * dx + dz * dz) * 10);
-				if (bin >= 24) continue;
-				sum[body][bin] += .2126 * out[4 * i] + .7152 * out[4 * i + 1] + .0722 * out[4 * i + 2];
-				if (!body) bins[bin]++;
-			}
-			free(out);
+		PlayerFeet open = run(8 | 32, 1), off = run(4 | 8 | 32, 0), on = run(4 | 8 | 32, 1);
+		int third = frame; // (the same frames for both: in third person the switch must leave the frame as it was, bit for bit)
+		PlayerFeet thirdOn = run(4 | 32, 1);
+		frame = third;
+		PlayerFeet thirdOff = run(4 | 32, 0);
+		print("shade, first person, switch off", off.ring, open.ring);
+		print("shade, first person, switch on", on.ring, open.ring);
+		print("shade, third person, switch on", thirdOn.ring, open.ring);
+		double axis = (on.ring[0] + on.ring[1]) / (open.ring[0] + open.ring[1]);
+		if (!(axis >= .85)) { printf("FAIL the ground under the feet in first person: %.3f of the open ground at the axis\n", axis); failures++; }
+		bool same = true;
+		for (int b = 0; b < 24; b++) same &= thirdOn.ring[b] == thirdOff.ring[b];
+		if (!same) { printf("FAIL the feet switch changes the ground in third person\n"); failures++; }
+		// (b) in sun, with the sun shadow
+		p.sun = (simd_float4){3, 3, 3, 1};
+		p.lightDir = (simd_float4){suns[0].x, suns[0].y, suns[0].z, 0};
+		PlayerFeet lit = run(8 | 32, 1), shadowOn = run(4 | 8 | 32 | 64, 1), shadowOff = run(4 | 8 | 32 | 64, 0);
+		print("sun, first person, sun shadow, switch off", shadowOff.ring, lit.ring);
+		print("sun, first person, sun shadow, switch on", shadowOn.ring, lit.ring);
+		double root = (shadowOn.ring[0] + shadowOn.ring[1]) / 2, rootOff = (shadowOff.ring[0] + shadowOff.ring[1]) / 2, ground = (lit.ring[0] + lit.ring[1]) / 2;
+		printf("PLAYER_FEET %s sun: root %.3f of the open ground (%.3f with the switch off), umbra beyond the footprint %.3f\n", raw ? "raw" : "filtered",
+		       root / ground, rootOff / ground, shadowOn.umbra / ground);
+		if (!(root < .5 * ground && fabs(root / shadowOn.umbra - 1) < .3)) {
+			printf("FAIL the sun shadow's root under the feet: %.3f of the open ground, %.3f of the umbra beside it\n", root / ground, root / shadowOn.umbra);
+			failures++;
 		}
-		free(opaque);
-		printf("PLAYER_FEET %s, ground with the body over without it, by distance from the body's axis (0.1 block bins):", raw ? "raw" : "filtered");
-		for (int b = 0; b < 24; b++) if (bins[b]) printf(" %.1f:%.3f", b / 10., sum[1][b] / fmax(sum[0][b], 1e-9));
-		printf("\n");
+		// (c) at night beside a lamp
+		p.sun = p.sky = (simd_float4){0};
+		GiCell *lamp = cells + giIndex(13, 8, 24, n);
+		lamp->albedo[0] = lamp->albedo[1] = lamp->albedo[2] = .5f;
+		lamp->albedo[3] = 1;
+		lamp->emission[0] = lamp->emission[1] = lamp->emission[2] = 8;
+		publish(g, cells, gp);
+		PlayerFeet dark = run(8 | 32, 1), lamped = run(4 | 8 | 32, 1);
+		print("lamp, first person, switch on, along the lamp's line from the axis", lamped.line, dark.line);
+		double under = 0, beyond = 0;
+		int nu = 0, nb = 0;
+		for (int b = 0; b < 24; b++) {
+			if (dark.line[b] <= 0) continue;
+			if (b < 2) { under += lamped.line[b] / dark.line[b]; nu++; }
+			if (b >= 5 && b < 8) { beyond += lamped.line[b] / dark.line[b]; nb++; }
+		}
+		under = nu ? under / nu : 0;
+		beyond = nb ? beyond / nb : 1;
+		if (!(under > .7 && beyond < .6)) {
+			printf("FAIL the body's lamp shadow at the feet: under the feet %.3f, from .5 to .8 beyond the axis %.3f\n", under, beyond);
+			failures++;
+		}
+		lamp->emission[0] = lamp->emission[1] = lamp->emission[2] = 0;
+		lamp->albedo[3] = 0;
+#undef run
+#undef print
 	}
 	mc_gipixel_player_look(s, 0);
 	mc_gipixel_actor_begin(s, 0);
@@ -2029,6 +2121,9 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	bool actorsA = !getenv("GI_PLAYER_LIGHT_COST_ACTORS") || atoi(getenv("GI_PLAYER_LIGHT_COST_ACTORS")) != 0;
 	// GI_PLAYER_LIGHT_COST_SHADE=1: the figure on both sides, standing still, side B with mcopt.shade.ptgi.test.entityShade
 	bool shadeCost = getenv("GI_PLAYER_LIGHT_COST_SHADE") != NULL;
+	// GI_PLAYER_LIGHT_COST_FEET=1: likewise in first person, side B with mcopt.shade.ptgi.test.playerFeet
+	bool feetCost = getenv("GI_PLAYER_LIGHT_COST_FEET") != NULL;
+	shadeCost |= feetCost;
 	PlayerVertex stand[24];
 	playerLightBox(stand, (simd_float3){2, 8, 20} - camera, (simd_float3){2.2f, 8.2f, 20.2f} - camera, (simd_float3){0, 0, 0});
 	GiPlayerDrawInput standDraw = {(uint64_t)(uintptr_t)t, 0, 6, .5f, 0};
@@ -2044,10 +2139,11 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 			for (int i = 0; i < frames; i++) {
 				int side = b < 0 ? warm : with;
 				if (shadeCost) { // (both sides: the figure standing still; B with the entity shade switch)
-					mc_gipixel_entity_shade(s, side);
+					if (feetCost) mc_gipixel_player_feet(s, side);
+					else mc_gipixel_entity_shade(s, side);
 					mc_gipixel_actor_begin(s, 1);
 					check(mc_gipixel_player_set(s, v, QUADS, &draw, 1, 0) == 1, "figure kept");
-					mc_gipixel_player_look(s, 4);
+					mc_gipixel_player_look(s, feetCost ? 4 | 8 : 4);
 				} else {
 				mc_gipixel_actor_begin(s, side || actorsA);
 				if (side) check(mc_gipixel_player_set(s, playerCostPose(v, pose, QUADS, p.control.z + 1), QUADS, &draw, 1, 0) == 1, "figure kept");
@@ -2077,12 +2173,13 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	}
 	mc_gi_timing_enable(0);
 	mc_gipixel_entity_shade(s, 0);
+	mc_gipixel_player_feet(s, 0);
 	mc_gipixel_player_look(s, 0);
 	mc_gipixel_actor_begin(s, 0);
 	mc_gipixel_player_set(s, NULL, 0, NULL, 0, 0);
 	const char *names[3] = {"trace stage", "model builds", "GI total"};
 	printf("PLAYER_LIGHT_COST grid %dx%d, figure of %d quads in the entity trace against %s, %d frames per side in ABBA blocks\n",
-	       s->w, s->h, QUADS, shadeCost ? "itself without entityShade (standing still)" : actorsA ? "a 6-quad stand-in" : "no actors", count[1]);
+	       s->w, s->h, QUADS, feetCost ? "itself without playerFeet (first person, standing still)" : shadeCost ? "itself without entityShade (standing still)" : actorsA ? "a 6-quad stand-in" : "no actors", count[1]);
 	for (int m = 0; m < 3; m++) {
 		float without[3], with[3];
 		wrQuartiles(stage[0][m], count[0], without);

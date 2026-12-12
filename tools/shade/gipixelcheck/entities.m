@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
 		[testOptions setConstantValue:&withActors type:MTLDataTypeBool atIndex:5];
 		id<MTLFunction> kernel = [lib newFunctionWithName:@"actor_test" constantValues:testOptions error:&err],
 		                cutout = [lib newFunctionWithName:@"gi_cutout"],
-		                actor = [lib newFunctionWithName:@"gi_entity_cutout"];
+		                actor = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:[[MTLFunctionConstantValues new] autorelease] error:&err]; // (141 undefined, as mcgipixel.m)
 		char e[1024] = {};
 		GiState *g = mc_gi_new(&ctx, e, sizeof(e));
 		check(g != NULL, e);
