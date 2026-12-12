@@ -14,9 +14,11 @@
 //      15% of the reference's;
 //  (c) the composed frame: with the switch on an iron floor shows the lamp's reflection (brighter than the switch off where
 //      the reference reflection is strong), every pixel off the floor composes exactly as with the switch off, a floor of a
-//      class that does not reflect (terracotta) composes bit for bit as with the switch off, a rough dielectric (polished
-//      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is, and switched off nothing of the
-//      rough passes stays allocated.
+//      class that does not reflect (quartz bricks) composes bit for bit as with the switch off, a rough dielectric (polished
+//      deepslate) replaces its Fresnel share faded by roughness as the raster's environment term is (its F_env x envRoughVis
+//      for a labPBR dielectric), at the usual pitch and at a grazing view, its blur toward the ambient sky goes as far as
+//      the air in front of it is open to the sky (none under a roof), and switched off nothing of the rough passes stays
+//      allocated.
 // E, emission masks. A closed room with a floating light block (a full cube emitting 1 in grey), the camera inside. The
 // block is either a uniform emitter (emission code 1) or carries a built-in mask (code 3) on all six faces: an 8x8
 // texture whose texels glow on one half of each face, scaled as ShadeGiMaterials scales a built-in mask (the six faces'
@@ -30,8 +32,8 @@
 // GI_MATERIALS_PNG=<prefix> writes composed frames instead: the iron, quartz and cast iron floors off and on, and the
 // masked block's face, <prefix>-<name>.png.
 
-enum { MT_POLISHED_DEEPSLATE = 7, MT_SMOOTH_QUARTZ = 12, MT_TERRACOTTA = 13, MT_IRON = 16, MT_CAST_IRON = 28 };
-static const float mtRoughness[33] = {[MT_POLISHED_DEEPSLATE] = .45f, [MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
+enum { MT_POLISHED_DEEPSLATE = 7, MT_SMOOTH_QUARTZ = 12, MT_IRON = 16, MT_CAST_IRON = 28, MT_QUARTZ_BRICKS = 33 };
+static const float mtRoughness[34] = {[MT_POLISHED_DEEPSLATE] = .55f, [MT_SMOOTH_QUARTZ] = .25f, [MT_IRON] = .35f, [MT_CAST_IRON] = .55f};
 
 // The floor of the rough-metal fixture with a built-in surface class in every floor cell (ShadeGiSurfaces.encode).
 static void mtFloor(GiCell *cells, int n, int surface, float albedo) {
@@ -195,8 +197,9 @@ static float *mtCompose(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, 
 static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                        GiParams *gp) {
 	int w = (int)scene.width, h = (int)scene.height;
-	// A floor that does not reflect composes as with the switch off, bit for bit.
-	mtFloor(cells, gp->info[0], MT_TERRACOTTA, .3f);
+	// A floor that does not reflect (quartz bricks, roughness .70: a soft highlight only) composes as with the switch off,
+	// bit for bit.
+	mtFloor(cells, gp->info[0], MT_QUARTZ_BRICKS, .3f);
 	publish(g, cells, gp);
 	float *off = mtCompose(s, g, enc, scene, depth, p, 0, 8, 70000), *on = mtCompose(s, g, enc, scene, depth, p, 1, 8, 70000);
 	check(!memcmp(off, on, (size_t)w * h * 4 * sizeof(float)), "a floor of a class that does not reflect composes as with the switch off");
@@ -260,46 +263,112 @@ static void mtComposed(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	free(opaque);
 	free(off);
 	free(on);
-	// A rough dielectric, polished deepslate (F0 .04, roughness .45): its reflection replaces the class's Fresnel share of
+	// A rough dielectric, polished deepslate (F0 .04, roughness .55): its reflection replaces the class's Fresnel share of
 	// the raster colour faded as the raster fades a rough dielectric's environment reflection (terrain_own.metal's
-	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .611 here). The composed frame is off x (1 - k) + the reflection,
-	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off; its median
-	// over the floor against Lagarde's Fresnel at each pixel's view, capped as gi_rough_compose caps it (the median: where
+	// envRoughVis, 1 - smoothstep(.25, .72, roughness), .298 here). The composed frame is off x (1 - k) + the reflection,
+	// and the lighting view (settings.y 1) shows the reflection alone, so k is (off + reflection - on) / off. The raster's
+	// share for a labPBR dielectric is F_env x envRoughVis, F_env Lagarde's Fresnel at the view's cosine floored at .05 (the
+	// cap of gi_rough_compose never binds for a dielectric); the median over the floor of k against it, at the usual pitch
+	// and at a grazing view (pitch 4: the floor out to 16 blocks from an eye 1.5 above it, the view's cosine down to about
+	// .09, as along a strip of polished stone), only pixels whose view cosine is under .2 counted there (the median: where
 	// no texel of the plane covers a pixel, or the volume's edge fades it, the pass leaves the pixel alone).
 	mtFloor(cells, gp->info[0], MT_POLISHED_DEEPSLATE, .3f);
 	publish(g, cells, gp);
-	off = mtCompose(s, g, enc, scene, depth, p, 0, 24, 72000);
-	on = mtCompose(s, g, enc, scene, depth, p, 1, 24, 72000);
-	GiPixelParams layerView = p;
-	layerView.settings.y = 1;
-	float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
-	opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, p.view), .3f);
 	float roughness = mtRoughness[MT_POLISHED_DEEPSLATE];
-	double *shares = malloc((size_t)w * h * sizeof(double));
-	int count = 0;
-	for (int y = 0; y < h; y++)
-		for (int x = 0; x < w; x++) {
-			int i = y * w + x;
-			if (opaque[i] <= 0 || off[4 * i] < 1e-3f) continue;
-			float pos[3], front[3];
-			wrUnproject(&p, x + .5f, y + .5f, opaque[i], pos);
-			if (fabsf(pos[1] - (7 + p.grid.y)) >= 1e-3f) continue;
-			wrUnproject(&p, x + .5f, y + .5f, 1, front);
-			simd_double3 v = simd_normalize((simd_double3){front[0] - pos[0], front[1] - pos[1], front[2] - pos[2]});
-			double grazing = pow(1 - fmax(v.y, 0), 5), F = .04 + (fmax(1 - roughness, .04) - .04) * grazing;
-			double k = fmin(F, 1 / 3. + 2 / 3. * grazing);
-			shares[count++] = (off[4 * i] + layer[4 * i] - on[4 * i]) / (off[4 * i] * k);
-		}
-	qsort(shares, count, sizeof(double), mtCompareDouble);
-	double t = (roughness - .25) / (.72 - .25), fade = 1 - t * t * (3 - 2 * t), share = count ? shares[count / 2] : 0;
-	printf("MATERIALS_COMPOSE polished deepslate floor: replaced share / Fresnel share, median of %d pixels, %.4f (the raster's fade %.4f)\n",
-	       count, share, fade);
-	check(count > 1000 && fabs(share / fade - 1) < .03, "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
-	free(shares);
-	free(opaque);
-	free(layer);
-	free(off);
-	free(on);
+	double t = (roughness - .25) / (.72 - .25), fade = 1 - t * t * (3 - 2 * t);
+	const float pitches[2] = {16, 4};
+	for (int view = 0; view < 2; view++) {
+		GiPixelParams at = p;
+		rrView(&at, pitches[view]);
+		off = mtCompose(s, g, enc, scene, depth, at, 0, 24, 72000);
+		on = mtCompose(s, g, enc, scene, depth, at, 1, 24, 72000);
+		GiPixelParams layerView = at;
+		layerView.settings.y = 1;
+		float *layer = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		opaque = mtRaster(enc, s, scene, depth, &at, simd_mul(at.projection, at.view), .3f);
+		double *shares = malloc((size_t)w * h * sizeof(double)), measured = 0, expected = 0, cosines = 0, reflected = 0,
+		       offMean = 0, onMean = 0;
+		int count = 0, covered = 0;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				int i = y * w + x;
+				if (opaque[i] <= 0 || off[4 * i] < 1e-3f) continue;
+				float pos[3], front[3];
+				wrUnproject(&at, x + .5f, y + .5f, opaque[i], pos);
+				if (fabsf(pos[1] - (7 + at.grid.y)) >= 1e-3f) continue;
+				wrUnproject(&at, x + .5f, y + .5f, 1, front);
+				simd_double3 v = simd_normalize((simd_double3){front[0] - pos[0], front[1] - pos[1], front[2] - pos[2]});
+				if (view == 1 && v.y >= .2) continue;
+				double grazing = pow(1 - fmax(v.y, .05), 5), F = .04 + (fmax(1 - roughness, .04) - .04) * grazing;
+				double k = (off[4 * i] + layer[4 * i] - on[4 * i]) / off[4 * i];
+				shares[count++] = k / (F * fade);
+				cosines += v.y;
+				if (k > .01 * F * fade) {
+					covered++;
+					measured += k;
+					expected += F * fade;
+					reflected += layer[4 * i];
+					offMean += off[4 * i];
+					onMean += on[4 * i];
+				}
+			}
+		qsort(shares, count, sizeof(double), mtCompareDouble);
+		double share = count ? shares[count / 2] : 0;
+		// (also the mean reflection and the composed floor off and on where the pass covers it, red channel, for comparison
+		// between versions)
+		printf("MATERIALS_COMPOSE polished deepslate floor, pitch %.0f: %d pixels, mean view cosine %.3f, median k / (F_env x envRoughVis)"
+		       " %.4f (envRoughVis %.4f); where covered (%d) k mean %.4f against %.4f, reflection mean %.3g, composed off %.3g on %.3g\n",
+		       pitches[view], count, count ? cosines / count : 0, share, fade, covered, covered ? measured / covered : 0,
+		       covered ? expected / covered : 0, covered ? reflected / covered : 0, covered ? offMean / covered : 0,
+		       covered ? onMean / covered : 0);
+		check(count > (view ? 300 : 1000) && fabs(share - 1) < .03,
+		      view ? "at a grazing view a rough dielectric replaces the raster's own share for a labPBR dielectric, no more"
+		           : "a rough dielectric's reflection is faded by roughness as the raster's environment reflection is");
+		free(shares);
+		free(opaque);
+		free(layer);
+		free(off);
+		free(on);
+	}
+	// The blur toward the ambient sky goes as far as the pixel is open to the sky: above, the air has no sky light (a roof, a
+	// cave, the Nether) and the reflection is left as traced; with the air open to the sky (sky light 15) under the
+	// fixture's black ambient sky it is that reflection times 1 - saturate(1.4 roughness) (.23), the same traced samples.
+	{
+		GiPixelParams layerView = p;
+		rrView(&layerView, pitches[0]);
+		layerView.settings.y = 1;
+		float *roofed = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		const int n = gp->info[0];
+		for (int i = 0; i < n * n * n; i++)
+			if (cells[i].albedo[3] == 0) cells[i].sky[0] = 1;
+		publish(g, cells, gp);
+		float *open = mtCompose(s, g, enc, scene, depth, layerView, 1, 24, 72000);
+		opaque = mtRaster(enc, s, scene, depth, &layerView, simd_mul(layerView.projection, layerView.view), .3f);
+		double *ratios = malloc((size_t)w * h * sizeof(double)), roofedMean = 0, openMean = 0;
+		int count = 0;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				int i = y * w + x;
+				float pos[3];
+				if (opaque[i] <= 0 || roofed[4 * i] < 1e-4f) continue;
+				wrUnproject(&layerView, x + .5f, y + .5f, opaque[i], pos);
+				if (fabsf(pos[1] - (7 + layerView.grid.y)) >= 1e-3f) continue;
+				ratios[count++] = open[4 * i] / roofed[4 * i];
+				roofedMean += roofed[4 * i];
+				openMean += open[4 * i];
+			}
+		qsort(ratios, count, sizeof(double), mtCompareDouble);
+		double ratio = count ? ratios[count / 2] : 0, expected = 1 - fmin(1.4 * roughness, 1);
+		printf("MATERIALS_COMPOSE polished deepslate floor, pitch %.0f: reflection mean under a roof %.3g, open to the sky %.3g;"
+		       " median open / roofed %.4f (expected %.4f), %d pixels\n", pitches[0], count ? roofedMean / count : 0,
+		       count ? openMean / count : 0, ratio, expected, count);
+		check(count > 1000 && fabs(ratio / expected - 1) < .02,
+		      "a rough dielectric's reflection is blurred toward the ambient sky as far as it is open to the sky, and left as traced under a roof");
+		free(ratios);
+		free(opaque);
+		free(roofed);
+		free(open);
+	}
 	mc_gipixel_materials(s, 0);
 }
 
@@ -1244,6 +1313,189 @@ static void mtCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 		for (int j = 0; j < 3; j++) free(v[k][j]);
 }
 
+// (h) A held view keeps its rough reflection through the scene's publications. The game republishes the traced scene
+// several times a second while the camera is still (a section rebuilt with the same cells, a light update); a
+// publication whose cells match the last one's (no change box) must keep the rough history, and one with an edit keeps
+// it at most three frames long (GiRoughFrame.editCap), where the history used to start again from one sample on every
+// publication. A polished stone floor (roughness .50) under the lamp box, the camera and its TAA jitter sequence held,
+// 96 frames: the history length on the floor texels after a publication with no change, and the mean change of the
+// filtered reflection over the last 32 frames, republishing the same cells every 4th frame against not at all, with and
+// without the jitter.
+static float *mtFloats(Enc *e, id<MTLTexture> t) {
+	int pitch = (int)((t.width * 16 + 255) & ~255);
+	id<MTLBuffer> b = [e->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
+	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(e) blitCommandEncoder];
+	[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
+	          toBuffer:b destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:pitch * t.height];
+	[c endEncoding];
+	finish(e);
+	float *v = calloc(t.width * t.height * 4, sizeof(float));
+	for (int y = 0; y < (int)t.height; y++) memcpy(v + y * t.width * 4, (char *)b.contents + y * pitch, t.width * 16);
+	[b release];
+	return v;
+}
+typedef struct {
+	double change, phase, count, editCount, mean;
+} MtHeld;
+// Over the last 32 of 96 frames: change, the mean change from the frame before; phase, from the frame 32 before (the same
+// jitter phase, so a reflection that follows the jittered receiver as the raster does is not counted as a change).
+static MtHeld mtHeldRun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                        GiParams *gp, int surface, bool republish, bool jitter, bool edit) {
+	const int frames = 96, period = 4, from = frames - 32;
+	int n = gp->info[0];
+	mtFloor(cells, n, surface, 0);
+	publish(g, cells, gp);
+	simd_float4x4 base = p.projection, view = p.view;
+	float *opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(base, view), .3f);
+	GiPixelParams packed = rrPacked(s, p);
+	int cap = s->w * s->h, texels = 0, *index = malloc(cap * sizeof(int));
+	for (int ty = 0; ty < s->h; ty += 2)
+		for (int tx = 0; tx < s->w; tx += 2) {
+			simd_double3 P, v;
+			if (rrTexel(&packed, opaque, (int)scene.width, tx, ty, &P, &v)) index[texels++] = ty * s->w + tx;
+		}
+	free(opaque);
+	double *luma = calloc((size_t)frames * texels, sizeof(double));
+	MtHeld out = {0};
+	int counted = 0;
+	for (int f = 0; f < frames; f++) {
+		if (jitter) {
+			simd_float4x4 now = fixtureJitteredProjection(base, f, 32, (int)scene.width, (int)scene.height),
+			              before = fixtureJitteredProjection(base, f + 31, 32, (int)scene.width, (int)scene.height);
+			p.projection = now;
+			p.invViewProj = simd_inverse(simd_mul(now, view));
+			p.prevViewProj = simd_mul(before, view);
+		}
+		bool editing = edit && f == frames - period, publishing = f > 0 && f % period == 0 && (republish || editing);
+		if (publishing) {
+			// An edit far from the floor's reflections: a block in the volume's far corner, high above the floor.
+			if (editing) cells[giIndex(n - 1, n - 1, n - 1, n)].albedo[3] = 1;
+			publish(g, cells, gp);
+		}
+		free(mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, view), .3f));
+		p.control.z = 41000 + f;
+		p.control.w = f == 0;
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "held built-in reflection resolve");
+		float *now = pixels(enc, s->rough->filtered), *moments = mtFloats(enc, s->rough->moments[s->rough->read]);
+		double count = 0;
+		for (int i = 0; i < texels; i++) {
+			const float *a = now + 4 * index[i];
+			luma[(size_t)f * texels + i] = .2126 * a[0] + .7152 * a[1] + .0722 * a[2];
+			count += moments[4 * index[i]] / texels;
+		}
+		if (republish && publishing && f >= from) {
+			out.count += count;
+			counted++;
+		}
+		if (!republish && f == frames - 1) out.count = count;
+		if (editing) out.editCount = count;
+		free(moments);
+		free(now);
+	}
+	if (counted) out.count /= counted;
+	for (int f = from; f < frames; f++) {
+		double change = 0, phase = 0, mean = 0;
+		for (int i = 0; i < texels; i++) {
+			double l = luma[(size_t)f * texels + i];
+			change += fabs(l - luma[(size_t)(f - 1) * texels + i]);
+			phase += fabs(l - luma[(size_t)(f - 32) * texels + i]);
+			mean += l;
+		}
+		out.change += change / fmax(mean, 1e-12) / (frames - from);
+		out.phase += phase / fmax(mean, 1e-12) / (frames - from);
+		out.mean += mean / texels / (frames - from);
+	}
+	free(luma);
+	free(index);
+	if (edit) cells[giIndex(n - 1, n - 1, n - 1, n)].albedo[3] = 0;
+	return out;
+}
+static void mtHeld(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                   GiParams *gp) {
+	mc_gipixel_materials(s, 1);
+	// Polished stone (class 6, roughness .50: a class that still traces a reflection).
+	MtHeld still[2], again[2];
+	for (int j = 0; j < 2; j++) {
+		still[j] = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, false, j, false);
+		again[j] = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, true, j, false);
+		printf("MATERIALS_HELD jitter=%d: change from the frame before %.4f held, %.4f republished every 4th frame (x%.2f);"
+		       " from the same jitter phase %.4f held, %.4f republished; history %.1f frames held, %.1f on a publication with no"
+		       " change; mean %.6f\n",
+		       j, still[j].change, again[j].change, again[j].change / fmax(still[j].change, 1e-12), still[j].phase, again[j].phase,
+		       still[j].count, again[j].count, still[j].mean);
+		check(again[j].count >= .9 * still[j].count, "a publication with no change keeps the rough history");
+		check(again[j].change <= 1.25 * still[j].change && again[j].phase <= 1.25 * still[j].phase,
+		      "a held view's rough reflection changes no more between frames when the scene republishes unchanged");
+	}
+	printf("MATERIALS_HELD jitter's share: the held change from the same phase %.4f with jitter, %.4f without\n", still[1].phase,
+	       still[0].phase);
+	MtHeld edited = mtHeldRun(s, g, enc, scene, depth, p, cells, gp, 6, false, false, true);
+	printf("MATERIALS_HELD history %.1f frames on the frame of an edit\n", edited.editCount);
+	check(edited.editCount > 1.5 && edited.editCount <= 4.01, "an edit keeps the rough history, at most four frames long");
+	mc_gipixel_materials(s, 0);
+}
+
+// (i) The moon on an iron floor open to the night sky, low in front of the camera so that the floor mirrors it in the middle
+// of the view. The rough reflections give a built-in surface the sun's (or moon's) lobe; by night it stops at the raster's
+// cap for the moon (moverBounds[50].w is 1 + that cap in times the moonlight, as ShadePixelGi sends it), as the highlights'
+// does. The reflection layer (settings.y 1) on the same seeds with the cap against without: no floor pixel brighter, the
+// brightest floor pixel at most half as bright (the uncapped lobe is many times the moonlight there), nothing off the
+// floor changed.
+static void mtMoon(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                   GiParams *gp) {
+	int w = (int)scene.width, h = (int)scene.height, n = gp->info[0];
+	mtFloor(cells, n, MT_IRON, .3f);
+	for (int z = 0; z < n; z++)
+		for (int y = 7; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				if (c->albedo[3] == 0) c->sky[0] = 1;
+			}
+	publish(g, cells, gp);
+	const float pitch = 16;
+	rrView(&p, pitch);
+	float e = pitch * (float)M_PI / 180;
+	p.lightDir = (simd_float4){0, sinf(e), -cosf(e), 0};
+	p.sun = (simd_float4){.06f, .065f, .08f, 0};
+	p.settings.y = 1;
+	float *layers[2];
+	for (int capped = 0; capped < 2; capped++) {
+		p.moverBounds[50].w = capped ? 4 : 0;
+		layers[capped] = mtCompose(s, g, enc, scene, depth, p, 1, 8, 73000);
+	}
+	float *opaque = mtRaster(enc, s, scene, depth, &p, simd_mul(p.projection, p.view), .3f);
+	int floorPixels = 0, brighter = 0, offFloor = 0, offFloorSame = 0;
+	double before = 0, after = 0;
+	for (int i = 0; i < w * h; i++) {
+		const float *u = layers[0] + 4 * i, *c = layers[1] + 4 * i;
+		float pos[3];
+		bool floorPixel = false;
+		if (opaque[i] > 0) {
+			wrUnproject(&p, i % w + .5f, i / w + .5f, opaque[i], pos);
+			floorPixel = fabsf(pos[1] - (7 + p.grid.y)) < 1e-3f;
+		}
+		if (!floorPixel) {
+			offFloor++;
+			offFloorSame += !memcmp(u, c, 4 * sizeof(float));
+			continue;
+		}
+		floorPixels++;
+		double lu = .2126 * u[0] + .7152 * u[1] + .0722 * u[2], lc = .2126 * c[0] + .7152 * c[1] + .0722 * c[2];
+		brighter += lc > lu * 1.001 + 1e-7;
+		before = fmax(before, lu);
+		after = fmax(after, lc);
+	}
+	printf("MATERIALS_MOON iron floor, moon %.0f degrees up in front: %d floor pixels, brightest reflection %.4f uncapped, %.4f capped "
+	       "(moonlight %.4f); %d brighter with the cap; off the floor %d of %d unchanged\n", pitch, floorPixels, before, after,
+	       .2126 * p.sun.x + .7152 * p.sun.y + .0722 * p.sun.z, brighter, offFloorSame, offFloor);
+	check(floorPixels > 1000 && brighter == 0 && after < .5 * before, "by night the built-in reflections stop the moon's lobe at the raster's cap");
+	check(offFloorSame == offFloor, "the moon's cap changes nothing off the floor");
+	free(layers[0]);
+	free(layers[1]);
+	free(opaque);
+	mc_gipixel_materials(s, 0);
+}
+
 static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                           GiCell *cells, GiParams *gp) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1266,8 +1518,9 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 		return;
 	}
 	// GI_MATERIALS_PARTS picks parts by letter (default all): b bias and blur, c composition, v visible face, e room light,
-	// r the block row's colours, l the light emitters cast, d the visible glow against distance.
-	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverld";
+	// r the block row's colours, l the light emitters cast, d the visible glow against distance, h the held view's history,
+	// m the moon's cap.
+	const char *parts = getenv("GI_MATERIALS_PARTS") ? getenv("GI_MATERIALS_PARTS") : "bcverldhm";
 	if (strchr(parts, 'b')) {
 		mc_gipixel_materials(s, 1);
 		mtBias(s, g, enc, scene, depth, p, cells, gp);
@@ -1279,4 +1532,6 @@ static void materialsTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 	if (strchr(parts, 'r')) mtRow(s, g, enc, scene, depth, p, cells, gp, NULL);
 	if (strchr(parts, 'l')) mtCast(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'd')) mtDistance(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'h')) mtHeld(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'm')) mtMoon(s, g, enc, scene, depth, p, cells, gp);
 }

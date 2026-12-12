@@ -10,10 +10,19 @@ typedef struct {
 	id<MTLBuffer> vertices, arguments;
 	NSArray<id<MTLTexture>> *textures;
 	uint32_t draws, quads, allocatedBytes, buildMicros;
+	// The player's own model among the draws (giPlayerAddToActors): the first and the count, also in the argument header
+	// (info.z, info.w), so the traced mirrors, which show the player through its own structure, can leave it out.
+	uint32_t playerFirst, playerDraws;
+	// With giActorsWantBounds: the box around every vertex of the draws other than the player's, in the traced volume's
+	// coordinates (lo.w 1 when found; unbounded when a draw's vertices are not readable on the CPU, lo.w 0 when none).
+	simd_float4 boundsLo, boundsHi;
 } GiActorFrame;
 GiActors *giActorsNew(id<MTLDevice> device);
 void giActorsClear(GiActors *actors);
 void giActorsMeasure(GiActors *actors, bool enabled);
+// The next builds find GiActorFrame.boundsLo and boundsHi (the traced mirrors' entities, mcgipixel.m), reading the recorded
+// vertices on the CPU; off, they are left zero and nothing is read.
+void giActorsWantBounds(GiActors *actors, bool enabled);
 void giActorsFree(GiActors *actors);
 int giActorsRecord(GiActors *actors, id<MTLBuffer> vertices, uint64_t offset, uint32_t quads, uint32_t stride,
                    uint32_t uv, int color, id<MTLTexture> skin, float alpha);

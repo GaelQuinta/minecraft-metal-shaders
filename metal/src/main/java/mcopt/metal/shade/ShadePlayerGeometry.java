@@ -64,7 +64,7 @@ public final class ShadePlayerGeometry {
 	static final String DEBUG = KEY + ".playerDebug", LOG = KEY + ".playerLog", LIGHTS = KEY + ".playerLights",
 		STRENGTH = KEY + ".strength";
 	// The player's model in GI's entity trace as well (blocks and bounces traced light), off by default. In first person the
-	// head, which holds the camera, is left out; a held light keeps its source core (giLightVisibility) as for any entity.
+	// head, which holds the camera, is left out; the player's own held light is never shadowed by it (giMovingCore).
 	static final String IN_LIGHT = "mcopt.shade.ptgi.test.playerInLight";
 	// On by default under the switch: false leaves the player's model out of the mirrors (a quality level's knob, GiBudget).
 	static final String PLAYER = KEY + ".player";

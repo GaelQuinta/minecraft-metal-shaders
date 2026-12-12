@@ -30,13 +30,18 @@ import net.minecraft.world.level.block.state.BlockState;
 final class ShadeGiSurfaces {
 	/**
 	 * Index = class. Keep in step with giSurfaceTable in ptgi_surface_defaults.metal; new rows go at the end (fixtures and
-	 * replays name some classes by number). Where each family's numbers come from:
+	 * replays name some classes by number). The mod itself gives opaque vanilla blocks no gloss, so only blocks a player
+	 * expects to shine (metals, gems, glass-like and polished stone) have a class; a row no block maps to stays, unused, so
+	 * the later rows keep their numbers. Where each family's numbers come from:
 	 *  - Water, ice, glass, glaze: F0 from the refractive index (1.33, 1.31, 1.5, 1.5). Glass is nearly flat; ice gets
 	 *    rougher as it is packed (frost and bubbles), blue ice in between.
+	 *  - Mud keeps its row (later rows are named by number) but no block: the mod draws mud matte, and a water-like F0 at
+	 *    roughness .40 made it look wet.
 	 *  - Polished stone, quartz, amethyst, obsidian: quartz and feldspar about n 1.54-1.56 (F0 .045), obsidian and the
 	 *    darker volcanic stones about n 1.49 (.04). Roughness by polish as the textures show it: smooth quartz and obsidian
-	 *    are glossy, polished basalt and tuff keep visible grain.
-	 *  - Terracotta and concrete: fired clay and cement, n about 1.5, matte (they keep the highlights only).
+	 *    are glossy, the polished stones and deepslate (.50, .55) and polished basalt and tuff keep visible grain; quartz
+	 *    bricks, chiseled quartz and the quartz pillar (grooved) only a soft highlight. Smooth basalt has no class.
+	 *  - Terracotta and concrete keep their rows but no block: fired clay and cement read matte in the mod.
 	 *  - Gems: diamond n 2.42 (F0 .17), emerald (beryl) n 1.58 (.05); cut and polished, so smooth.
 	 *  - Metals: measured linear reflectance at normal incidence (iron .56/.57/.58, gold 1/.71/.29, copper .95/.64/.54).
 	 *    Netherite has no real counterpart: a dark, slightly warm steel. Roughness by finish: worked blocks .30-.35, cast
@@ -52,16 +57,16 @@ final class ShadeGiSurfaces {
 		PACKED_ICE(.018f, .018f, .018f, .30f),
 		BLUE_ICE(.018f, .018f, .018f, .15f),
 		GLASS(.04f, .04f, .04f, .03f),
-		POLISHED_STONE(.045f, .045f, .045f, .40f),
-		POLISHED_DEEPSLATE(.04f, .04f, .04f, .45f),
-		POLISHED_BLACKSTONE(.04f, .04f, .04f, .40f),
+		POLISHED_STONE(.045f, .045f, .045f, .50f),
+		POLISHED_DEEPSLATE(.04f, .04f, .04f, .55f),
+		POLISHED_BLACKSTONE(.04f, .04f, .04f, .50f),
 		POLISHED_BASALT(.04f, .04f, .04f, .55f),
 		POLISHED_TUFF(.04f, .04f, .04f, .55f),
-		QUARTZ(.045f, .045f, .045f, .35f),
+		QUARTZ(.045f, .045f, .045f, .35f), // the quartz block, its stairs and slab
 		SMOOTH_QUARTZ(.045f, .045f, .045f, .25f),
-		TERRACOTTA(.04f, .04f, .04f, .80f),
+		TERRACOTTA(.04f, .04f, .04f, .80f), // no block maps to it: matte in the mod
 		GLAZED_TERRACOTTA(.04f, .04f, .04f, .15f),
-		CONCRETE(.04f, .04f, .04f, .65f),
+		CONCRETE(.04f, .04f, .04f, .65f), // no block maps to it: matte in the mod
 		IRON(.56f, .57f, .58f, .35f),
 		GOLD(1f, .71f, .29f, .30f),
 		COPPER(.95f, .64f, .54f, .35f),
@@ -71,7 +76,7 @@ final class ShadeGiSurfaces {
 		NETHERITE(.30f, .28f, .28f, .35f),
 		OBSIDIAN(.04f, .04f, .04f, .20f),
 		AMETHYST(.045f, .045f, .045f, .25f),
-		MUD(.02f, .02f, .02f, .40f),
+		MUD(.02f, .02f, .02f, .40f), // no block maps to it: mud is matte in the mod, and wet-looking with this row
 		// Rows added with the built-in materials (review these): the mod defines no gloss for opaque blocks (its Glossy glass
 		// covers translucent ones, labPBR comes from a pack), so they are physically based like the rows above.
 		DIAMOND(.17f, .17f, .17f, .10f), // new
@@ -80,7 +85,8 @@ final class ShadeGiSurfaces {
 		WAXED_COPPER(.95f, .64f, .54f, .25f), // new
 		WAXED_EXPOSED_COPPER(.80f, .56f, .47f, .35f), // new
 		WAXED_WEATHERED_COPPER(.25f, .30f, .27f, .55f), // new
-		WAXED_OXIDIZED_COPPER(.04f, .04f, .04f, .65f); // new
+		WAXED_OXIDIZED_COPPER(.04f, .04f, .04f, .65f), // new
+		QUARTZ_BRICKS(.045f, .045f, .045f, .70f); // quartz bricks, chiseled quartz, quartz pillar: a soft highlight, no reflection
 
 		final float red, green, blue, roughness;
 
@@ -123,7 +129,7 @@ final class ShadeGiSurfaces {
 		if (path.equals("packed_ice")) return Surface.PACKED_ICE;
 		if (path.equals("blue_ice")) return Surface.BLUE_ICE;
 		if (path.endsWith("glass") || path.endsWith("glass_pane")) return Surface.GLASS;
-		if (path.startsWith("polished_") || path.startsWith("smooth_basalt")) {
+		if (path.startsWith("polished_")) {
 			if (path.contains("brick")) return Surface.NONE; // polished blackstone bricks: cracked brick, like deepslate bricks
 			if (path.contains("andesite") || path.contains("diorite") || path.contains("granite")) return Surface.POLISHED_STONE;
 			if (path.contains("deepslate")) return Surface.POLISHED_DEEPSLATE;
@@ -132,10 +138,13 @@ final class ShadeGiSurfaces {
 			if (path.contains("tuff")) return Surface.POLISHED_TUFF;
 			return Surface.NONE;
 		}
-		if (path.contains("quartz") && !path.contains("ore")) return path.startsWith("smooth_") ? Surface.SMOOTH_QUARTZ : Surface.QUARTZ;
+		if (path.contains("quartz") && !path.contains("ore")) {
+			if (path.startsWith("smooth_")) return Surface.SMOOTH_QUARTZ;
+			if (path.equals("quartz_bricks") || path.equals("chiseled_quartz_block") || path.equals("quartz_pillar"))
+				return Surface.QUARTZ_BRICKS;
+			return Surface.QUARTZ;
+		}
 		if (path.endsWith("glazed_terracotta")) return Surface.GLAZED_TERRACOTTA;
-		if (path.endsWith("terracotta")) return Surface.TERRACOTTA;
-		if (path.endsWith("_concrete")) return Surface.CONCRETE;
 		if (path.equals("iron_block") || path.equals("iron_door") || path.equals("iron_trapdoor")) return Surface.IRON;
 		if (path.endsWith("anvil") || path.endsWith("cauldron") || path.equals("iron_bars") || path.equals("iron_chain")
 			|| path.equals("chain") || path.equals("hopper") || path.equals("heavy_weighted_pressure_plate")) return Surface.CAST_IRON;
@@ -145,7 +154,6 @@ final class ShadeGiSurfaces {
 		if (path.equals("emerald_block")) return Surface.EMERALD;
 		if (path.equals("obsidian") || path.equals("crying_obsidian")) return Surface.OBSIDIAN;
 		if (path.equals("amethyst_block") || path.equals("budding_amethyst")) return Surface.AMETHYST;
-		if (path.equals("mud")) return Surface.MUD;
 		boolean waxed = path.startsWith("waxed_");
 		String copper = waxed ? path.substring(6) : path;
 		int stage = 0;

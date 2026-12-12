@@ -3,5 +3,11 @@
   "Capture GI scene (test)": "捕获 GI 场景（测试）",
   "Toggle visibility-aware lights (test)": "切换按可见性选择光源（测试）",
   "Toggle faster light changes (test)": "切换更快的光照变化（测试）",
-  "Toggle remembered bounces (test)": "切换记忆反弹光（测试）"
+  "Toggle remembered bounces (test)": "切换记忆反弹光（测试）",
+  "Toggle light cache (A/B)": "切换光照缓存（测试）",
+  "Toggle shared bounces (A/B)": "切换共享反弹（测试）",
+  "Toggle calm new light (A/B)": "切换平复新光照（测试）",
+  "Toggle traced reflections (test)": "切换追踪反射（测试）",
+  "Toggle reference image (test)": "切换参考图（测试）",
+  "Toggle traced light shafts (test)": "切换追踪光束（测试）"
 }

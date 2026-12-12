@@ -1,5 +1,5 @@
 {
-	"required": true,
+	"required": false,
 	"package": "mcopt.metal.mixin.ptgi",
 	"plugin": "mcopt.metal.mixin.ptgi.PtgiMixinPlugin",
 	"compatibilityLevel": "JAVA_25",
@@ -19,9 +19,10 @@
 		"PathGiPlayerGeometryMixin",
 		"GiRenderTypeAccess",
 		"GiRenderSetupAccess",
-		"GiTextureBindingAccess"
+		"GiTextureBindingAccess",
+		"PathGiTitleScreenMixin"
 	],
 	"injectors": {
-		"defaultRequire": 1
+		"defaultRequire": 0
 	}
 }

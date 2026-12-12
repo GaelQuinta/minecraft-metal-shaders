@@ -342,6 +342,42 @@ static void sectionBoundary(Fixture *f, NSString *dir) {
 	printf("PASS packed face metadata: six section-edge normals, both triangles, exact materials, partial-block "
 	       "front/back normals\n");
 }
+// Fallback bodies (ShadeChunkGi.body): a chain's thin post inside its cell is hit on its own faces and missed beside them,
+// and a section carrying the most boxes the scan can emit (16 in every cell) builds while one box more is refused.
+static void bodies(Fixture *f, NSString *dir) {
+	GiCell *section = calloc(4096, sizeof(GiCell));
+	int chain = giIndex(4, 4, 4, 16);
+	section[chain].albedo[3] = 2;
+	GiBox post = {.minimum = {4 + 6.5f / 16, 4, 4 + 6.5f / 16, chain}, .maximum = {4 + 9.5f / 16, 5, 4 + 9.5f / 16, 0}};
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, &post, 1) == 1, "thin body section build");
+	publishSections(f);
+	TestRay rays[3] = {
+		{.origin = {20.5f, 4.5f, 2, 0}, .direction = {0, 0, 1, 4}},
+		{.origin = {20.5f, 6, 4.5f, 0}, .direction = {0, -1, 0, 4}},
+		{.origin = {20.5f + 3.5f / 16, 4.5f, 2, 0}, .direction = {0, 0, 1, 4}},
+	};
+	TestHit *hits = query(f, dir, rays, 3);
+	check(fabsf(hits[0].hit.x - (2 + 6.5f / 16)) < 1e-5 && hits[0].hit.y == 2 && hits[0].color.w == -3, "thin body's side face");
+	check(fabsf(hits[1].hit.x - 1) < 1e-5 && hits[1].hit.y == 2 && hits[1].color.w == 2, "thin body's top face");
+	check(hits[2].hit.x < 0, "a ray beside the thin body passes");
+	free(hits);
+	int most = 4096 * 16;
+	GiBox *boxes = calloc(most + 1, sizeof(GiBox));
+	for (int cell = 0; cell < 4096; cell++) {
+		section[cell].albedo[3] = 2;
+		simd_float3 p = {cell % 16, (cell / 16) % 16, cell / 256};
+		for (int k = 0; k < 16; k++)
+			boxes[cell * 16 + k] = (GiBox){.minimum = {p.x + k / 16.f, p.y, p.z, cell}, .maximum = {p.x + (k + .5f) / 16, p.y + 1, p.z + 1, 0}};
+	}
+	boxes[most] = boxes[0];
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, boxes, most) == 1, "a section of 16 boxes in every cell builds");
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, boxes, most + 1) == 0, "one box more is refused");
+	memset(section, 0, 4096 * sizeof(GiCell));
+	check(mc_gi_chunk_put(f->g, 1, 0, 0, section, NULL, 0) == 1, "empty the section again");
+	free(boxes);
+	free(section);
+	printf("PASS fallback bodies: a thin post's faces, the most boxes a section takes\n");
+}
 static void farScene(Fixture *f, NSString *dir) {
 	const int n = 96;
 	free(f->cells);
@@ -695,6 +731,7 @@ int main(int argc, char **argv) {
 		meadow(&f, [NSString stringWithUTF8String:argv[1]], false, true);
 		paletteLayouts(&f, [NSString stringWithUTF8String:argv[1]]);
 		sectionBoundary(&f, [NSString stringWithUTF8String:argv[1]]);
+		bodies(&f, [NSString stringWithUTF8String:argv[1]]);
 		farScene(&f, [NSString stringWithUTF8String:argv[1]]);
 		mc_gi_free(f.g);
 		free(f.cells);

@@ -31,11 +31,29 @@ constant bool GI_ROUGH = is_function_constant_defined(GI_ROUGH_SET) && GI_ROUGH_
 
 // Shared with mcgirough.h.
 struct GiRoughFrame {
-	uint valid;  // the previous history belongs to this scene, size and lighting
+	uint valid;  // the previous history belongs to this volume, size and lighting
 	uint debug;  // test aid: 1 no pre-blur and clamp, 2 reproject by the surface point, 4 no history or spatial filter,
 	             // 8 no spatial filter
-	uint unused[2];
+	uint editCap; // a publication that edits the scene: the history kept is at most this many frames long (0: no cap)
+	uint census;  // mcopt.shade.ptgi.test.fixed.roughCensus (mcgirough.h): bit 0 on, bits 1-2 this frame's set of the
+	              // census buffer, bit 3 the last frame's set is valid (its pass was a census one too)
 };
+// The census buffer (mcgirough.h, GI_ROUGH_CENSUS_SET): three sets of twelve words, one per frame in turn: the filter's
+// threadgroups (x, y, z, -), the composite's draw (vertices, instances, 0, 0), whether the passes ran (word 8). The trace
+// fills its frame's set when any texel is a reflector and clears the next frame's; all zero, nothing after it runs.
+constant uint GI_ROUGH_CENSUS_WORDS = 12;
+static void giRoughCensusMark(device atomic_uint *census, uint bits, constant GiPixelParams &p) {
+	device atomic_uint *set = census + GI_ROUGH_CENSUS_WORDS * ((bits >> 1) & 3u);
+	// (most groups find the set filled already: a read, not six stores to the one line from every group)
+	if (atomic_load_explicit(&set[8], memory_order_relaxed) != 0) return;
+	uint2 groups = (uint2(p.screen.zw) + 7u) / 8u;
+	atomic_store_explicit(&set[0], groups.x, memory_order_relaxed);
+	atomic_store_explicit(&set[1], groups.y, memory_order_relaxed);
+	atomic_store_explicit(&set[2], 1u, memory_order_relaxed);
+	atomic_store_explicit(&set[4], 3u, memory_order_relaxed);
+	atomic_store_explicit(&set[5], 1u, memory_order_relaxed);
+	atomic_store_explicit(&set[8], 1u, memory_order_relaxed);
+}
 struct GiRoughGuide {
 	float3 normal;
 	float coverage, alpha;
@@ -76,7 +94,7 @@ static GiRoughGuide giRoughBuiltin(half encoded, float3 position, constant GiPix
 	int3 solid = int3(floor(position - p.grid.xyz - diffuse.normal * .03));
 	if (any(solid < 0) || any(solid >= side)) return g;
 	device const GiCell &cell = cells[giIndex(uint3(solid), uint(side))];
-	if (cell.albedo.w != 1 && cell.albedo.w != 2) return g;
+	if ((cell.albedo.w != 1 && cell.albedo.w != 2) || giFallbackBody(cell)) return g;
 	uint surfaceClass = giSurfaceClass(cell.sky.y);
 	if (!giSurfaceReflects(surfaceClass)) return g;
 	surface = giSurfaceDefaults(surfaceClass);
@@ -128,8 +146,14 @@ kernel void gi_rough_trace(
     texture2d<float, access::read> rasterDepth [[texture(1)]], depth2d<float, access::read> depth [[texture(2)]],
     texture2d<half, access::read> replaced [[texture(3)]], texture2d<half, access::write> sampled [[texture(4)]],
     texture2d<half, access::write> aux [[texture(5)]], texture2d<uint, access::write> keys [[texture(6)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
+    constant GiRoughFrame &frame [[buffer(16)]], device atomic_uint *census [[buffer(17)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (!GI_ROUGH || any(xy >= uint2(p.screen.zw))) return;
+	// (the census: the next frame's set starts empty; nothing reads it before then)
+	if ((frame.census & 1u) != 0 && all(xy == 0))
+		for (uint i = 0; i < GI_ROUGH_CENSUS_WORDS; i++)
+			atomic_store_explicit(&census[GI_ROUGH_CENSUS_WORDS * ((((frame.census >> 1) & 3u) + 1u) % 3u) + i], 0u, memory_order_relaxed);
 	uint2 raster = giRoughRaster(xy, p);
 	half encoded = material.read(raster).a;
 	GiRoughGuide guide = giUnpackRoughGuide(encoded);
@@ -144,8 +168,11 @@ kernel void gi_rough_trace(
 	bool own = GI_MATERIALS && builtin.w > 0;
 	float3 origin = position - p.grid.xyz + .003 * guide.normal;
 	uint n = uint(p.grid.w);
-	if (!guide.valid || z <= 0 || abs(rasterDepth.read(raster).x - z) >= 1e-7 || any(origin < 0) ||
-	    any(origin >= float(n))) {
+	bool empty = !guide.valid || z <= 0 || abs(rasterDepth.read(raster).x - z) >= 1e-7 || any(origin < 0) ||
+	            any(origin >= float(n));
+	// The census: one reflector texel anywhere lets the filter and the composite run this frame.
+	if ((frame.census & 1u) != 0 && simd_any(!empty) && simd_is_first()) giRoughCensusMark(census, frame.census, p);
+	if (empty) {
 		sampled.write(half4(0), xy);
 		aux.write(half4(0), xy);
 		keys.write(uint4(0), xy);
@@ -191,11 +218,16 @@ kernel void gi_rough_trace(
 		shadow.assume_geometry_type(geometry_type::triangle);
 		shadow.accept_any_intersection(true);
 		float reach = max(100.0, p.grid.w * 1.75);
-		if (shadow.intersect(ray(origin, p.lightDir.xyz, .001, reach), scene, alpha).type == intersection_type::none)
-			result.rgb += giHighlightResponse(normal, -incident, p.lightDir.xyz, float4(1, 1, 1, builtin.w),
-			                                  .5 * GI_HIGHLIGHT_SUN_RADIUS) *
+		if (shadow.intersect(ray(origin, p.lightDir.xyz, .001, reach), scene, alpha).type == intersection_type::none) {
+			float3 lobe = giHighlightResponse(normal, -incident, p.lightDir.xyz, float4(1, 1, 1, builtin.w),
+			                                  .5 * GI_HIGHLIGHT_SUN_RADIUS);
+			// By night the moon's lobe stops at the raster's cap for the moon, as the highlights' does (ptgi_highlights.metal)
+			float moonCap = p.moverBounds[50].w - 1;
+			if (moonCap >= 0) lobe *= min(1.0, moonCap / max(max(lobe.r, max(lobe.g, lobe.b)) * dot(normal, p.lightDir.xyz), 1e-20));
+			result.rgb += lobe *
 			              p.sun.rgb * dot(normal, p.lightDir.xyz) * giExteriorVisibility(origin, p.lightDir.xyz, cells, n) *
 			              giTransmission(origin, p.lightDir.xyz, reach, cells, n, absorbers);
+		}
 	}
 	if (weight > 0) {
 		GiIntersector trace;
@@ -234,19 +266,27 @@ kernel void gi_rough_trace(
 						            giExteriorVisibility(sampleOrigin, p.lightDir.xyz, cells, n) *
 						            giTransmission(sampleOrigin, p.lightDir.xyz, path.max_distance, cells, n, absorbers);
 				}
-				if (any(albedo > 0)) {
-					float3 diffuse = 0;
-					if (p.settings.w > .5)
-						diffuse += giDirectLights(sampleOrigin, surface, scene, cells, sampler, p, GiPortalGuide{}, rng,
-						                          absorbers, alpha);
+				// The light cache (ptgi_cache.metal, function constant 76): where the four nodes around the hit are settled, their
+				// light in place of the hit's own sample and path; else those, offered to the node nearest the hit.
+				float3 cached;
+				if (any(albedo > 0) && GI_CACHE_READ && giCacheGather(cache, hitPosition, surface, cached))
+					radiance += albedo * cached;
+				else if (any(albedo > 0)) {
+					float3 diffuse = 0, lamp = 0;
+					if (p.settings.w > .5) {
+						lamp = giDirectLights(sampleOrigin, surface, scene, cells, sampler, p, GiPortalGuide{}, rng, absorbers, alpha);
+						diffuse += lamp;
+					}
 					float3 d;
-					float pdf;
+					float pdf, daylight = 0;
 					float3 w = giSampleScatter(sampleOrigin, surface, GiPortalGuide{}, GiScatter{},
 					                           float2(giRandom(rng), giRandom(rng)), rng, d, pdf);
 					if (any(w > 0))
 						diffuse += w * giPixelIncoming(sampleOrigin, surface, d, scene, faces, cells, sampler, p, geometry,
-						                               pdf, rng, absorbers, alpha, details, texels, GiLocalScene{});
+						                               pdf, rng, absorbers, alpha, details, texels, GiLocalScene{}, GiPortalGuide{}, false,
+						                               nullptr, nullptr, 0, uint3(0), nullptr, GI_CACHE_READ ? &daylight : nullptr);
 					radiance += albedo * max(diffuse, 0.0);
+					if (GI_CACHE_READ) giCacheOffer(cache, hitPosition, surface, lamp, diffuse - lamp, daylight * dot(w, GI_CACHE_LUMINANCE));
 				}
 				radiance *= giTransmission(origin, direction, hit.distance, cells, n, absorbers);
 				distance = hit.distance;
@@ -306,7 +346,7 @@ kernel void gi_rough_temporal(
     texture2d<half, access::read> previous [[texture(7)]], texture2d<float, access::read> previousMoments [[texture(8)]],
     texture2d<uint, access::read> previousKeys [[texture(9)]], texture2d<half, access::write> history [[texture(10)]],
     texture2d<float, access::write> moments [[texture(11)]], texture2d<uint, access::write> historyKeys [[texture(12)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    device const uint *census [[buffer(17)]], uint2 xy [[thread_position_in_grid]]) {
 	int2 extent = int2(p.screen.zw);
 	if (!GI_ROUGH || any(int2(xy) >= extent)) return;
 	uint key = keys.read(xy).r;
@@ -353,7 +393,9 @@ kernel void gi_rough_temporal(
 	// Where no ray of the 3x3 found a surface (light sampling may still have lit it), the 5x5's, else the distance the
 	// history kept at this surface point.
 	float4 before = 0, beforeMoments = 0;
-	bool kept = frame.valid && (frame.debug & 4u) == 0;
+	// (the census: a last frame whose passes did not run left no history; today's would hold no reflector, kept by none)
+	bool kept = frame.valid && (frame.debug & 4u) == 0 &&
+	            ((frame.census & 8u) == 0 || census[GI_ROUGH_CENSUS_WORDS * ((((frame.census >> 1) & 3u) + 2u) % 3u) + 8u] != 0);
 	bool atSurface = kept && giRoughPrevious(position, key, p, previous, previousMoments, previousKeys, before, beforeMoments);
 	float reach = hits > 0      ? distance / hits
 	              : farHits > 0 ? farDistance / farHits
@@ -381,7 +423,8 @@ kernel void gi_rough_temporal(
 	}
 	// A mirror keeps few frames (its reflection follows the eye and its samples agree); rough metal 8 to 32.
 	float limit = alpha > 0 ? clamp(8 + 80 * alpha, 8.0, 32.0) : 4.0;
-	float count = found ? min(beforeMoments.x + 1, limit) : 1;
+	float prior = frame.editCap > 0 ? min(beforeMoments.x, float(frame.editCap)) : beforeMoments.x;
+	float count = found ? min(prior + 1, limit) : 1;
 	float blend = 1 / count;
 	float4 color = found ? mix(before, current, blend) : current;
 	float2 m = found ? mix(beforeMoments.yz, float2(level, level * level), blend) : float2(level, level * level);
@@ -475,7 +518,23 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		bool metal = giSurfaceMetal(builtin);
 		float3 albedo = float3(mat.rgb);
 		if (metal) f0 = min(f0 * clamp(giRoughLuminance(albedo) / max(giRoughLuminance(faceAlbedo), .01), .5, 1.5), 1.0);
+		// A rough dielectric (above .25: the polished stones, quartz) is treated as the raster treats a labPBR one in
+		// its environment term (terrain_own.metal): the view's cosine floored at .05, and the reflected light blurred toward
+		// the ambient sky (p.sky, his ambientSky) by saturate(1.4 roughness), both as far as the pixel is open to the sky
+		// (the sky light of the air cell in front of it: 0 under a roof and in the Nether, where the traced reflection is
+		// left as traced), here only ever dimmed toward it. Glossy classes and metals keep the plain view and the traced
+		// reflection. (blurRate 0 keeps the traced reflection whole.)
+		const float blurRate = 1.4;
+		bool rough = !metal && builtin.w > .25;
 		float facing = saturate(dot(guide.normal, normalize(-position)));
+		if (rough) {
+			facing = max(facing, .05);
+			int side = int(p.grid.w);
+			int3 air = int3(floor(position - p.grid.xyz + guide.normal * .5));
+			float open = any(air < 0) || any(air >= side) ? 0.0 : saturate(giGrid(cellStorage)[giIndex(uint3(air), uint(side))].sky.x);
+			float seen = giRoughLuminance(sum.rgb), ambient = giRoughLuminance(max(p.sky.rgb, 0.0)) * open;
+			sum.rgb *= mix(1.0, min(1.0, ambient / max(seen, 1e-6)), saturate(blurRate * builtin.w) * open);
+		}
 		float3 F = f0 + (max(float3(1 - builtin.w), f0) - f0) * pow(1 - facing, 5.0);
 		// The block stays the mod's block with a reflection on it: the reflection replaces a share k of the raster's
 		// colour, its Fresnel reflectance but at most GI_ROUGH_BUILTIN_CAP at normal incidence (rising to all of it at
@@ -486,6 +545,8 @@ fragment float4 gi_rough_compose(GiFullscreen in [[stage_in]], constant GiPixelP
 		float cap = GI_ROUGH_BUILTIN_CAP + (1 - GI_ROUGH_BUILTIN_CAP) * pow(1 - facing, 5.0);
 		// A dielectric's share fades with roughness as the raster's environment reflection does (terrain_own.metal's
 		// envRoughVis): polished basalt and tuff keep under a third of it, the glossy classes all; a metal keeps it all.
+		// (For a dielectric the cap never binds: F stays under 1 - roughness at grazing, so k is the raster's own
+		// F_env x envRoughVis.)
 		float k = min(giRoughLuminance(F), cap) * (metal ? 1.0 : 1.0 - smoothstep(.25, .72, builtin.w));
 		float3 tint = metal ? albedo : F / max(giRoughLuminance(F), 1e-6);
 		float3 reflected = sum.rgb * tint * k * gpu[44];

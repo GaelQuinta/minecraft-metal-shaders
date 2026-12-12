@@ -4,6 +4,7 @@ package mcopt.metal.shade;
 import java.nio.*;
 import java.util.*;
 import mcopt.metal.mixin.ptgi.GiSpriteAccess;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import org.lwjgl.system.MemoryUtil;
@@ -15,6 +16,11 @@ final class ShadeGiTextures {
 	// builtin: the emission mask is ShadeGiEmission's, not a pack's (the cell then takes emission code 3).
 	private record Texture(int offset, int width, int height, int mask, int distribution, int conductor, float[] emission, boolean builtin, float maskMean) {}
 	private static final Map<TextureAtlasSprite, Texture> textures = new IdentityHashMap<>();
+	// A tinted model quad's texture (ShadeGiArchitecture, realModels): the sprite's texels times its tint colour, once per colour.
+	private record TintKey(TextureAtlasSprite sprite, int tint) {}
+	private static final Map<TintKey, Texture> tintedTextures = new HashMap<>();
+	// A face of one colour (ShadeGiEntityModels: a block-entity model's face, its entity texture's mean): one texel each.
+	private static final Map<Integer, Texture> flatTextures = new HashMap<>();
 	private record MaterialKey(Texture texture, List<Float> mapping, List<Float> mean) {}
 	private static final Map<MaterialKey, Integer> mappings = new HashMap<>();
 	private static ByteBuffer materials, pixels;
@@ -22,6 +28,8 @@ final class ShadeGiTextures {
 	private static boolean warned;
 	static void clear() {
 		textures.clear();
+		tintedTextures.clear();
+		flatTextures.clear();
 		mappings.clear();
 		count = used = 0;
 		warned = false;
@@ -116,18 +124,33 @@ final class ShadeGiTextures {
 		return out;
 	}
 	private static float uv(BakedQuad q, int k, int dim) {
-		long uv = q.packedUV(k);
-		return Float.intBitsToFloat((int) (dim == 0 ? uv >>> 32 : uv));
+		long uv = q.packedUV(k);  // through the game's own unpacking: the halves' order is the game's to choose
+		return dim == 0 ? UVPair.unpackU(uv) : UVPair.unpackV(uv);
 	}
 	static int register(BakedQuad q, float[] mean) {
 		return register(q, mean, mapping(q));
 	}
 	static int register(BakedQuad q, float[] mean, float[][] mapping) {
+		return register(q, mean, mapping, -1);
+	}
+	/**
+	 * tint: the quad's tint colour (0xRRGGBB, as the raster multiplies its texels by it), or -1 for none. A tinted quad's
+	 * texels are stored multiplied by it and its mean with it, so its traced albedo is the tinted colour the raster draws.
+	 */
+	static int register(BakedQuad q, float[] mean, float[][] mapping, int tint) {
 		if (mapping == null)
 			return 1;
-		Texture t = textures.computeIfAbsent(q.materialInfo().sprite(), ShadeGiTextures::load);
+		var sprite = q.materialInfo().sprite();
+		Texture t = textures.computeIfAbsent(sprite, ShadeGiTextures::load);
 		if (t.width == 0)
 			return 1;
+		if (tint >= 0) {
+			Texture base = t;
+			t = tintedTextures.computeIfAbsent(new TintKey(sprite, tint), k -> tinted(base, tint));
+			if (t.width == 0)
+				return 1;
+			mean = new float[] {mean[0] * linear(tint >> 16 & 255), mean[1] * linear(tint >> 8 & 255), mean[2] * linear(tint & 255)};
+		}
 		List<Float> uv = new ArrayList<>(8);
 		for (float[] axis : mapping)
 			for (float v : axis) uv.add(v);
@@ -156,6 +179,70 @@ final class ShadeGiTextures {
 		int id = (count++) + 2;
 		mappings.put(key, id);
 		return id; // 0/1 retain the legacy face-average ABI.
+	}
+	/**
+	 * A material of one linear colour, mapped across a face's plane (mapping: its u and v gradients and offsets, which lie in
+	 * the face, as giModelNormal reads them). Returns its id (2 and up), or 1 when a registry is full.
+	 */
+	static int registerFlat(float[] colour, float[][] mapping) {
+		int srgb = 0xff000000;
+		for (int k = 0; k < 3; k++) {
+			float c = Math.clamp(colour[k], 0f, 1f);
+			float e = c <= .0031308f ? c * 12.92f : 1.055f * (float) Math.pow(c, 1 / 2.4) - .055f;
+			srgb |= Math.round(e * 255) << (16 - 8 * k);
+		}
+		final int packed = srgb;
+		Texture t = flatTextures.computeIfAbsent(packed, k -> {
+			if (used + 1 > PIXELS) {
+				limit();
+				return new Texture(0, 0, 0, 0, 0, 0, null, false, 0);
+			}
+			if (pixels == null)
+				pixels = MemoryUtil.memAlloc(PIXELS * 4).order(ByteOrder.LITTLE_ENDIAN);
+			pixels.putInt(4 * used, packed);
+			return new Texture(used++, 1, 1, 0, 0, 0, null, false, 0);
+		});
+		if (t.width == 0)
+			return 1;
+		List<Float> uv = new ArrayList<>(8);
+		for (float[] axis : mapping)
+			for (float v : axis) uv.add(v);
+		MaterialKey key = new MaterialKey(t, List.copyOf(uv), List.of(colour[0], colour[1], colour[2]));
+		Integer previous = mappings.get(key);
+		if (previous != null)
+			return previous;
+		if (count >= LIMIT) {
+			limit();
+			return 1;
+		}
+		if (materials == null)
+			materials = MemoryUtil.memAlloc(LIMIT * STRIDE).order(ByteOrder.LITTLE_ENDIAN);
+		int off = count * STRIDE;
+		for (int dim = 0; dim < 2; dim++)
+			for (int k = 0; k < 4; k++) materials.putFloat(off + dim * 16 + k * 4, mapping[dim][k]);
+		for (int k = 0; k < 4; k++) materials.putFloat(off + 32 + k * 4, k < 3 ? colour[k] : 0);
+		materials.putInt(off + 48, t.offset).putInt(off + 52, 1).putInt(off + 56, 1).putInt(off + 60, 0);
+		int id = (count++) + 2;
+		mappings.put(key, id);
+		return id;
+	}
+	private static float linear(int c) {
+		float s = c / 255f;
+		return s <= .04045f ? s / 12.92f : (float) Math.pow((s + .055f) / 1.055f, 2.4);
+	}
+	private static Texture tinted(Texture base, int tint) {
+		int n = base.width * base.height;
+		if (used + n > PIXELS) {
+			limit();
+			return new Texture(0, 0, 0, 0, 0, 0, null, false, 0);
+		}
+		int start = used;
+		for (int i = 0; i < n; i++) {
+			int p = pixels.getInt(4 * (base.offset + i));
+			int red = (p >> 16 & 255) * (tint >> 16 & 255) / 255, green = (p >> 8 & 255) * (tint >> 8 & 255) / 255, blue = (p & 255) * (tint & 255) / 255;
+			pixels.putInt(4 * used++, (p & 0xff000000) | red << 16 | green << 8 | blue);
+		}
+		return new Texture(start, base.width, base.height, base.mask, base.distribution, base.conductor, base.emission, base.builtin, base.maskMean);
 	}
 	private static void limit() {
 		if (!warned) {

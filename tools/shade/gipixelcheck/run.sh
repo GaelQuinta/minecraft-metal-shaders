@@ -39,6 +39,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # No game frame waits for a pipeline: a change of switches is held until its pipelines are built, and every drawn frame
     # equals the synchronous one.
     step --same-switches GI_ASYNC_SWAP_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
+    # A first moving light (a torch taken in hand) is drawn on the frame it appears: its pipelines were built beforehand.
+    step --same-switches GI_ASYNC_SWAP_ONLY=held GI_TIMING_ONLY=1 GI_HEIGHT=160 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 240 compute 2
     # The timing readout's stage stamps leave the image unchanged and fit inside the frame's GPU time.
     for filter in compute denoise; do
         step --alone GI_STAGE_TIMES=1 GI_TIMING_ONLY=1 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 "$filter" 2
@@ -76,6 +78,23 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # scenes and random scenes (long: the complete run's; GI_DETAIL_ONLY is the quick tier's check).
     step --long GI_DETAIL_ONLY=1 GI_DETAIL_ASSERT=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     step --long --same-switches --full GI_SPECKS=1 GI_SPECK_DETAIL=1 GI_SPECK_SEEDS=3 GI_SPECK_FRAMES=256 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # The young-history switch (mcopt.shade.ptgi.test.youngClamp, on in the game): in the first 64 frames after a reset, in a
+    # lamp-lit room, the night porch and a dark room lit through one open block and a slit, the compute filter's specks
+    # against a many-path reference halve while the mean stays within 2% and the lit patches within 1%; in those and a room
+    # lit by glowing blocks the first frame after the reset shows the reference's mean within 5%.
+    step --same-switches GI_YOUNG_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    # The young-history prototypes (mcopt.shade.ptgi.test.youngPrior and youngPaths, off by default): in the lamp-lit room,
+    # with the prior on the frames from the 16th after a restart are the switch-off frames up to rounding and the light of
+    # a torch removed unseen is gone by then; neither moves the settled mean by 1%; the young paths add none in the 4 frames
+    # after a dynamic-resolution resize and double after a reset. (youngcompare.h; its figures: README)
+    # A jump's two scenes (the 32-block centre, then the whole 64-block scene): keeping the history through the growth
+    # lowers the deviation from the settled image by a quarter and keeps the settled mean; with a lamp beyond the centre, the
+    # whole scene published for the landing frame keeps the floor it lights at 0.9 of settled or more. (youngcompare.h)
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_GROW=1 GI_YC_DOOR=1 GI_YC_GROW_ASSERT=1 GI_YOUNG_RUNS=2 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
+    # The young paths' budget (mcopt.shade.ptgi.test.youngPaths.budget) at 5%: from the third frame after a reset the added paths
+    # stay within it, and the remedies keep the settled mean as without it.
+    step --full GI_YOUNG_ONLY=1 GI_YOUNG_COMPARE=1 GI_YC_ASSERT=1 GI_YC_BUDGET=5 GI_YOUNG_RUNS=1 GI_YOUNG_SCENES=room GI_YC_CASES=restart,stale GI_YC_CONFIGS=none,A,B,A+B GI_YOUNG_REFERENCE=64 GI_TIMING_ONLY=1 GI_HEIGHT=400 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 640 compute 2
     # Entity lights (mcopt.shade.ptgi.test.entityLights): with nothing tagged the switch changes no frame; a light walking at mob
     # speed is followed within 4 frames, where it goes and where it left; a one-frame and a half-second flash light the wall
     # on their own frames, leave it at its level and shorten no history; 64 moving lights stay finite and lose no light.
@@ -105,6 +124,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_LIGHT_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # A window filled with joined fences passes the sky and sun its gaps allow, lone posts more, a solid wall none.
     step GI_FENCE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # Furniture traced as its outline boxes: a face on its box (a hopper's) and a model inside it (a bell's) are lit as with no
+    # body, the wall behind a body is still shaded, and a shelf's back is as dark as the room it faces where no light reaches it.
+    step GI_FURNITURE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Time of day and weather, with the inputs the mod's own ShadeSky gives (Weather.java, beside a copy of it): the moon
     # through a roof opening against the analytic answer at a full and a new moon; a new-moon dusk, a dawn and storms by
     # day and night through the filter without a history restart, lamp-lit texels keeping their history and the light
@@ -154,6 +176,24 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_LOOK_EMITTERS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     javac -d "$OUT/looklamps" "$ROOT/metal/src/main/java/mcopt/metal/shade/light/GiLampLight.java" "$HERE/LookLamps.java"
     step --same-switches java -cp "$OUT/looklamps" LookLamps "$ROOT/metal/src/main/resources/mcopt/shade/colorlight.metal"
+    # Stained panes tint traced light as a block of their glass does (look.glassTint): the wall beside a sunlit floor patch takes
+    # each pane's transmission channel by channel, neutral panes stay neutral, light only falls; LookGlass checks the Java rule.
+    step GI_LOOK_GLASS_TINT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    javac -d "$OUT/lookglass" "$ROOT/metal/src/main/java/mcopt/metal/shade/GiGlassTint.java" "$HERE/LookGlass.java"
+    step --same-switches java -cp "$OUT/lookglass" LookGlass "$ROOT/metal/src/main/resources/mcopt/shade/ptgi.metal"
+    # Lamp reach (look.reach): its Java side on shade_m2.metal's own text (the author's cave torch), then placed light toward the
+    # author's block-light curve at every distance, the same gain in every estimator, no ring round a lamp on open ground.
+    javac -d "$OUT/lookreach" "$ROOT/metal/src/main/java/mcopt/metal/shade/light/GiLampReach.java" "$ROOT/metal/src/main/java/mcopt/metal/shade/Live.java" "$HERE/LookReach.java"
+    step --same-switches java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal"
+    reach_cave=$(java -cp "$OUT/lookreach" LookReach "$ROOT/metal/src/main/resources/mcopt/shade/shade_m2.metal" | sed -n 's/^CAVE //p')
+    step --same-switches GI_LOOK_REACH_ONLY=1 GI_LOOK_REACH_CAVE="$reach_cave" GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # Lamp light at night held near the author's (look.lampTotal): a lamp-lit hall over four albedos, closed and open to a moonlit
+    # night, composed with the switch off, at 0 and on: walls from 2 to 8 blocks within 0.8 to 1.3 of his light with it.
+    step GI_LOOK_TOTAL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # The physical formulation (look.lampPower, look.bounceAlbedo, look.nightSky): the lamp power from a total-energy match in a
+    # reference room against GiLampLight.MATCH and CAVE, the rule acting as plain reflectance, and over the hall grid the pool's
+    # contrast, no runaway with the reflectance, the room within 0.6 to 2 of his, the night yard and caves no darker than today.
+    step GI_LOOK_TOTAL_ONLY=1 GI_LOOK_TOTAL_PHYSICAL=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Remembered bounces (GI_TRY_BOUNCE_REUSE) return the same light, alone and beside the light
     # memory, in every scene and in the same three regimes.
     for mask in 8 9; do
@@ -198,6 +238,11 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # passes on min(.5 x Leaf light x a, 1 - a) of the sun under it and visible leaves the same share of the sky at their far
     # face (nothing without the leaf switch), and the volume follows a torch placed or removed on the publishing frame.
     step GI_TRANSLUCENT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # Traced light on glass panes (mcopt.shade.ptgi.test.paneLight): a pane between a torch-lit half and a dark half takes the
+    # CPU's light on the torch's side and none on the dark side, as the walls beside it; a stained pane the same, with the
+    # light through it tinted by its bar; under the sky its outside takes the sky and its inside, facing a black room, none;
+    # only a pane's faces read a volume made for panes, and the GI frame does not depend on the switch.
+    step GI_PANE_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # Refraction, caustics, translucents and light through leaves on together over the pool with a glass column, leaves and a
     # torch: every frame exports all three, nothing non-finite, no specks in the refracted view, a held view repeats.
     step GI_PAIR_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
@@ -208,6 +253,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # Rough metal reflections (mcopt.shade.ptgi.test.roughReflections): unbiased against a CPU GGX reference at three
     # roughnesses, the mirror pass at roughness 0, nothing when off, no specks in a held view, no smear while sliding.
     step --long GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The mirror and census parts again with the game's default fixed bits (guideWrite: the guides made without shader
+    # write until the mirrors are asked for, then made again), about 2 seconds.
+    step GI_ALSO=fixed GI_FIXED=1 GI_ROUGH_PARTS=rc GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # Built-in materials (mcopt.shade.ptgi.test.materials): with no pack, a dielectric and two metals reflect a lamp as the
     # CPU GGX reference does, sharper for the smoother class; nothing changes off the reflecting floor or for a matte class;
     # metal blocks keep their colour by day; a masked emitter glows only on its glowing texels and casts the uniform block's light.
@@ -218,11 +266,45 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_ALSO=lookemitters GI_MATERIALS_ONLY=1 GI_MATERIALS_PARTS=ld GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The traced glass mirror (mcopt.shade.ptgi.test.reflections.glass): clear blocks and panes against a CPU reference of
     # the mirrored box, stained glass coded for the translucent pass, the blend into clear glass against its replica and
-    # Schlick's Fresnel at three angles, and the switches off leaving the frame unchanged.
+    # Schlick's Fresnel at three angles, the author's sky where a mirrored ray leaves the volume (against his shadeGlossy),
+    # and the switches off leaving the frame unchanged.
     step GI_GLASS_REFLECT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # A glass wall filling a trace grid larger than the corner cache's old list length (480x300): no texel loses its light.
+    step GI_GLASS_LIST_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 raw 2
+    # The water and glass mirrors in motion at the 480x300 trace grid with the compute filter (mcopt.shade.ptgi.test.reflections
+    # .history): strafing and turning at walking and running speed, the flicker beyond an antialiased converged reference's own
+    # change falls by a fifth or more with the history, the error against that reference does not grow, a held view is no worse.
+    step --long --full GI_GLASS_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    step --long --full GI_WATER_MOTION_ONLY=1 GI_GLASS_MOTION_ASSERT=1 GI_GLASS_MOTION_CASES=12 GI_GLASS_MOTION_VARIANTS=6 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # The world-space light cache (mcopt.shade.ptgi.test.lightCache, stage 1; lightcache.h): off, no table and the same frames;
+    # converged nodes within 3% of a path-traced reference in a lamp-lit room, a window room by day and a yard at night; a
+    # closed white room holds its level over 2000 frames; after a torch is removed and a wall placed the changed nodes are
+    # within 5% of the new reference by frames 16 and 24; a recentre and a growing scene keep the nodes, a new level empties
+    # them. Then the water mirror in motion with its off-screen hits from the cache: held with the history no more flicker
+    # than the corner cache, in motion no more, and no further from the reference.
+    step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=gabcf GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # Its bounce part (.lightCache.bounce): in four scenes the traced image no further from a converged reference, no noisier,
+    # the filtered frame changing no more held or strafing; the furnace room's closed form with two bounces at two bounce
+    # strengths; a torch removed and a wall placed followed as fast as today's path.
+    step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=hij GI_LIGHT_CACHE_REFERENCE_FRAMES=512 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    step --long --full GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=d GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"
+    # Every module's slots on a shaded encoder: no two global binders (shade globals, water, coloured and dynamic lights) share a
+    # slot, own terrain's draw binds over them only where its stages read their own argument, and every slot they declare is bound.
+    step python3 "$HERE/bindings.py" "$ROOT"
+    # Function constants: what the native code sets by number is declared at that number, with the type set, in the library it
+    # specialises; nothing unguarded is left unset; no number has two names.
+    step python3 "$HERE/constants.py" "$ROOT"
+    # The structs Java fills by byte offset (GiPixelParams, the GI cell record, GiParams, ShadeLook's offsets) against offsetof from
+    # the real header and the shaders' structs, built into a small program here.
+    step python3 "$HERE/layouts.py" "$ROOT" "$OUT/layouts"
+    # Control bits packed in Java and unpacked by number: ShadeLook.giControl's components, bits, value field and thresholds,
+    # control.x's switch bits against mcgi.h, and the GI ray flags on distinct bits.
+    step python3 "$HERE/controlbits.py" "$ROOT"
+    # The GI mixins' target classes, methods, descriptors and fields exist in the game jar Loom caches (SKIP without it).
+    step python3 "$HERE/mixins.py" "$ROOT"
     # The player's model in the traced water mirror: two textured quads standing in the pool show at their place, colour
     # and light, the nearest of them and the terrain wins, holes pass, and every other texel and the frame are unchanged.
     step GI_PLAYER_POOL_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
@@ -235,7 +317,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_PLAYER_LIT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # An unchanged player model reuses its structures, with the frames a fresh build gives.
     step GI_PLAYER_REUSE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
-    # The player in GI's entity trace (playerInLight): the body's shadow and bounce, a held light unblocked, the head left out
+    # The player in GI's entity trace (playerInLight): the body's shadow and bounce, the player's own held light unblocked by
+    # the model (another holder's light shadowed by it), the head left out
     # in first person, and nothing changed with the switch off.
     step GI_PLAYER_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's model in the traced glass mirror: where the mirrored ray returns to the eye, and nowhere else; lit by the
@@ -243,6 +326,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_PLAYER_GLASS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # The reflected player as bright as terrain of its albedo in its place: glass (both scales) and water, night and day.
     step GI_PLAYER_MATCH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # Mobs and items in the traced water and glass mirrors (mcopt.shade.ptgi.test.reflections.mobs): where the geometry puts
+    # them, on and off screen, as bright as terrain of their albedo, nothing else changed, the player hit once, steady.
+    step GI_MIRROR_MOBS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     step GI_REUSE_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=96 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 144 raw 1
     # The Nether's traced ambient (mcopt.shade.ptgi.test.dimensions): exact on an open plane, a sealed cavern's floor and haze
     # against a CPU reference with nothing below the floor and no sky through a shaft, the lights' light unchanged; the End's
@@ -251,7 +337,8 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     step GI_DIMENSIONS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Specular highlights (mcopt.shade.ptgi.test.highlights): the Java and Metal surface tables agree, the lobe reflects no
     # more light than it receives, a polished floor matches a CPU GGX reference under a torch and under the sun with nothing
-    # in shadow, compose adds exactly the highlight image, and a held view repeats per jitter phase and gains no specks.
+    # in shadow, compose adds exactly the highlight image, a held view repeats per jitter phase and gains no specks, and the
+    # moon's highlight stops at the raster's cap for the moon.
     step GI_HIGHLIGHTS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 raw 2
     # Their GPU cost at the game's 480x300 trace grid, switch on against off (a line to read, not a check; time it alone).
     step --alone --full GI_HIGHLIGHTS_ONLY=1 GI_HIGHLIGHT_TIMING=1 GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
@@ -323,7 +410,7 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
             step --sync "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" usable || continue
             found=1
             step --long --full "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" check
-            # The game's default denoise path: MetalFX with the energy correction on against off changes brightness only
+            # The MetalFX denoise path: MetalFX with the energy correction on against off changes brightness only
             # (a SKIP line for a capture taken with the compute filter, which has no MetalFX frame).
             step --full GI_FILTER=game "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" energychroma
             if "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "${capture%/}" cycle >/dev/null; then

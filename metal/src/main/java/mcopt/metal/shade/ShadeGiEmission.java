@@ -72,7 +72,8 @@ final class ShadeGiEmission {
 	 */
 	static byte[] mask(Identifier sprite, int srcW, int srcH, int w, int h, java.util.function.IntBinaryOperator pixel) {
 		if (!enabled() || ShadeGiPbr.specularMap(sprite)) return null;
-		Family family = SPRITES.get(sprite.getPath());
+		// The vanilla textures' masks: another mod's block/glowstone is not vanilla glowstone.
+		Family family = Identifier.DEFAULT_NAMESPACE.equals(sprite.getNamespace()) ? SPRITES.get(sprite.getPath()) : null;
 		if (family == null) return null;
 		byte[] mask = new byte[w * h];
 		boolean any = false;

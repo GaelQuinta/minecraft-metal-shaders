@@ -36,6 +36,25 @@ id<MTLBuffer> mc_dl_frame_buffer(void) { return testMoving; }
 id<MTLBuffer> mc_shade_gpu_buffer(void) {
 	return testGpu;
 }
+// The shade globals (mcshade.m in the game) for the glass mirror's sky pass (ptgi_glass_sky.metal): a check that wants the
+// pass sets them (glassreflect.h glSkyGlobals); unset, mc_shade_frame_bytes says there is no frame yet and the pass is skipped.
+static id<MTLBuffer> testShadeFrame, testShadeLook, testShadeGpu, testShadeResources;
+static id<MTLTexture> testShadeLut, testShadeDummy;
+static id<MTLSamplerState> testShadeLinear;
+const void *mc_shade_frame_bytes(void) {
+	return testShadeFrame ? testShadeFrame.contents : NULL;
+}
+int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
+	if (!r || !testShadeFrame) return 0;
+	[r setFragmentBuffer:testShadeFrame offset:0 atIndex:16];
+	[r setFragmentBuffer:testShadeLook offset:0 atIndex:17];
+	[r setFragmentBuffer:testShadeGpu offset:0 atIndex:18];
+	[r setFragmentBuffer:testShadeResources offset:0 atIndex:19];
+	[r useResource:testShadeDummy usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+	[r setFragmentTexture:testShadeLut atIndex:17];
+	[r setFragmentSamplerState:testShadeLinear atIndex:13];
+	return 1;
+}
 id<MTLCommandBuffer> mc_frame_cmd(Enc *e) {
 	if (e->render) {
 		[e->render endEncoding];

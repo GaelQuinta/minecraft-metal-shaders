@@ -18,7 +18,10 @@
 //  (e) a moving camera does not smear the reflection: the camera slides sideways .08 block a frame at code 3; the
 //      filtered reflection's luminance centroid may trail or lead the CPU reference's by at most one frame of its
 //      motion (after the offset it settled at while still), and a history reprojected by the surface point (debug 2)
-//      must be displaced by more, so the check sees a smear.
+//      must be displaced by more, so the check sees a smear;
+//  (f) the census (mcopt.shade.ptgi.test.fixed.roughCensus, GI_FIXED_ROUGH_CENSUS): a run of frames at code 3 in which the
+//      metal leaves the view (every guide cleared) for one frame, then five, then two, composes the same frames bit for bit
+//      with the census off and on, and with it on the frames without metal run no filter (their census set is empty).
 // GI_ROUGH_PNG=<prefix> writes the composed frames (off; codes 0, 3, 7, 12) as PNGs. GI_ROUGH_COST: stage cost (below).
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
@@ -327,6 +330,7 @@ static void rrBias(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MT
 static void rrMirror(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                      GiParams *gp) {
 	check(mc_gipixel_mirrors(s), "compile native specular pipeline");
+	mirrorGuideRestart(s, g, enc, scene, depth, p); // (GI_ALSO=fixed: the guides made again with write first)
 	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
 	memset(cells, 0, n * n * n * sizeof(*cells));
 	for (int y = 0; y < n; y++)
@@ -510,6 +514,64 @@ static double rrMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	return lag;
 }
 
+// (f): the census against no census over frames with and without metal in view.
+static void rrCensus(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                     GiParams *gp) {
+	const float white[3] = {1, 1, 1};
+	static const char pattern[] = "MMMMMMMMMMMMNMMMMNNNNNMMMMMMNNMMMMMM"; // M metal in view, N none
+	enum { frames = sizeof(pattern) - 1 };
+	rrScene(cells, gp->info[0], &rrLamp, 0);
+	publish(g, cells, gp);
+	simd_float4x4 viewProj = simd_mul(p.projection, p.view);
+	p.prevViewProj = viewProj;
+	uint64_t hashes[2][frames];
+	int skipped = 0, ran = 0, differ = 0, empty = 0;
+	const _Float16 none[4] = {0, 0, 0, 0};
+	// (GI_ALSO=fixed: GI_FIXED's other trials on both sides)
+	int others = giAlso("fixed") && getenv("GI_FIXED") ? atoi(getenv("GI_FIXED")) & ~2 : 0;
+	for (int census = 0; census < 2; census++) {
+		mc_gipixel_fixed(s, others | (census ? 2 : 0));
+		for (int f = 0; f < frames; f++) {
+			float *opaque = rrRaster(enc, s, scene, depth, &p, viewProj, &rrLamp, 3, white);
+			free(opaque);
+			if (pattern[f] == 'N') fill(enc, s->material, none, 8);
+			p.control.z = 41000 + f;
+			p.control.w = f == 0;
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "census run");
+			float *composed = pixels(enc, scene);
+			uint64_t h = 1469598103934665603ull;
+			const unsigned char *bytes = (const unsigned char *)composed;
+			for (size_t i = 0; i < 4 * sizeof(float) * scene.width * scene.height; i++) h = (h ^ bytes[i]) * 1099511628211ull;
+			hashes[census][f] = h;
+			if (pattern[f] == 'M') {
+				float *filtered = pixels(enc, s->rough->filtered);
+				int lit = 0;
+				for (int i = 0; i < s->w * s->h; i++) lit += filtered[4 * i] > 0;
+				empty += lit == 0;
+				free(filtered);
+			}
+			free(composed);
+			if (census) {
+				const uint32_t *words = (const uint32_t *)s->rough->census.contents;
+				uint32_t set = (s->rough->censusSet + 2) % 3; // (this frame's)
+				bool filterRan = words[set * GI_ROUGH_CENSUS_WORDS + 8] != 0;
+				skipped += pattern[f] == 'N' && !filterRan;
+				ran += pattern[f] == 'M' && filterRan;
+			}
+		}
+	}
+	mc_gipixel_fixed(s, others);
+	int nones = 0;
+	for (int f = 0; f < frames; f++) {
+		differ += hashes[0][f] != hashes[1][f];
+		nones += pattern[f] == 'N';
+	}
+	printf("ROUGH_CENSUS frames=%d without metal=%d skipped=%d with metal ran=%d of %d, frames differing=%d, metal frames with no "
+	       "reflection=%d\n", frames, nones, skipped, ran, frames - nones, differ, empty);
+	check(empty == 0, "the census fixture's metal frames show a reflection");
+	check(differ == 0, "the rough census composes every frame bit for bit as without it, metal leaving and returning");
+	check(skipped == nones && ran == frames - nones, "the rough census runs the filter on exactly the frames with metal in view");
+}
 // GI_ROUGH_PNG=<prefix>: the composed frames of the lamp over a copper-tinted floor, switch off (the raster's own
 // environment term) and on at codes 0, 3, 7 and 12, each after 48 held frames: <prefix>-off.png, <prefix>-code3.png, ...
 static void rrPictures(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
@@ -631,8 +693,8 @@ static void roughReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 		rrPictures(s, g, enc, scene, depth, p, cells, gp, getenv("GI_ROUGH_PNG"));
 		return;
 	}
-	// GI_ROUGH_PARTS picks parts by letter (default all): b bias, s specks, m motion, r mirror and off.
-	const char *parts = getenv("GI_ROUGH_PARTS") ? getenv("GI_ROUGH_PARTS") : "bsmr";
+	// GI_ROUGH_PARTS picks parts by letter (default all): b bias, s specks, m motion, r mirror and off, c census.
+	const char *parts = getenv("GI_ROUGH_PARTS") ? getenv("GI_ROUGH_PARTS") : "bsmrc";
 	mc_gipixel_rough_reflections(s, 1);
 	if (strchr(parts, 'b')) rrBias(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 's')) {
@@ -651,6 +713,7 @@ static void roughReflectionTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture>
 		check(fabs(lag) <= 1, "a sliding camera smears the rough reflection by at most one frame of its motion");
 		check(fabs(surfaceLag) > fabs(lag) + 1, "a history reprojected by the surface point smears it more, so the check sees a smear");
 	}
+	if (strchr(parts, 'c')) rrCensus(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'r')) rrMirror(s, g, enc, scene, depth, p, cells, gp);
 	mc_gipixel_rough_reflections(s, 0);
 }

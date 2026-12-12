@@ -67,7 +67,7 @@ static bool giReusePrepare(GiDiffuseReuse *cache, id<MTLDevice> device, id<MTLLi
 	simd_uint4 options = {params->control.y, settings[0], settings[1],
 						  (params->conductor.y > 0 ? 1u : 0u) | ((uint32_t)params->settings.w << 1u)};
 	if (!cache->ready || cache->serial != scene->serial || !simd_equal(cache->options, options)) {
-		id<MTLBlitCommandEncoder> clear = [command blitCommandEncoder];
+		id<MTLBlitCommandEncoder> clear = giOtherBlit(command);
 		[clear fillBuffer:cache->table range:NSMakeRange(0, cache->table.length) value:0];
 		[clear fillBuffer:cache->samples range:NSMakeRange(0, cache->samples.length) value:0];
 		[clear endEncoding];

@@ -57,6 +57,8 @@ static float4 giReadMirrorIrradiance(uint key, float2 texel, uint2 dimensions, u
 struct GiMirrorDispatch {
 	uint2 extent;
 	uint epoch, stride, valid, fill;
+	uint editCap; // after a publication that edits the scene, the most frames of history kept (0: no cap)
+	uint unused;
 };
 kernel void gi_pixel_mirror(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
@@ -79,6 +81,7 @@ kernel void gi_pixel_mirror(
     texture2d<uint, access::write> nextKeys [[texture(26), function_constant(GI_REFLECTED_HISTORY)]],
     constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
     texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]],
+    constant GiCacheArgs &cache [[buffer(26), function_constant(GI_CACHE_READ)]],
     uint2 index [[thread_position_in_grid]]) {
 	bool fill = GI_REFLECTED_HISTORY && history.fill;
 	uint stride = GI_REFLECTED_HISTORY ? history.stride : 1u;
@@ -197,13 +200,19 @@ kernel void gi_pixel_mirror(
 				                               previousIrradiance, previousKeys);
 			}
 		}
+		// The light cache (ptgi_cache.metal, function constant 76): a diffuse terrain hit takes its settled light per unit albedo
+		// in place of its own paths, unless moving lights are in the frame (the cache leaves them out); the history keeps it.
+		float3 cached;
+		bool fromCache = GI_CACHE_READ && local.a < 1 && !actor && scatter.strength == 0 && !sampler.moving &&
+		                 giCacheGather(cache, hitPosition, normal, cached);
 		if (local.a >= 1)
 			diffuse = local.rgb;
 		else {
 			if (reconstructHit)
 				samples = clamp((p.control.x & 15u) + (((p.control.x >> 8u) & 3u) >= 2u ? 1u : 0u), 1u, 8u);
 			uint sampleBase = progressive ? p.control.z * samples : 0;
-			for (uint i = 0; i < samples; i++) {
+			// (the cache's light takes the samples' place; the history below keeps it as it would keep them)
+			for (uint i = 0; i < (fromCache ? 0u : samples); i++) {
 				if (GI_HAS_MIRROR_POINTS)
                     diffuse += giRelayedPoint(sampleOrigin, normal, scatter, scene, faces, cells, sampler, p,
                                               geometry, rng, absorbers, alpha) * p.settings.x;
@@ -223,7 +232,7 @@ kernel void gi_pixel_mirror(
 					diffuse += weight * giPixelIncoming(sampleOrigin, normal, d, scene, faces, cells, sampler, p, geometry,
 					                                    pdf, rng, absorbers, alpha, details, texels, GiLocalScene{});
 			}
-			diffuse /= float(samples);
+			diffuse = fromCache ? cached : diffuse / float(samples);
 
 			if (reconstructHit) {
 				if (actorShadow)
@@ -249,7 +258,8 @@ kernel void gi_pixel_mirror(
 				float limit = actor ? 6 : 32;
 				if (dot(guide.normal, shadingNormal) < .995)
 					limit = min(limit, 4.0);
-				float count = clamp(local.a + 1, 1.0, mix(limit, 1.0, saturate(reactivity)));
+				float prior = !fill && history.editCap > 0 ? min(local.a, float(history.editCap)) : local.a;
+				float count = clamp(prior + 1, 1.0, mix(limit, 1.0, saturate(reactivity)));
 				diffuse = mix(local.rgb, diffuse, 1.0 / count);
 				if (!fill) {
 					nextIrradiance.write(half4(half3(min(diffuse, 60000.0)), half(count)), xy / stride);

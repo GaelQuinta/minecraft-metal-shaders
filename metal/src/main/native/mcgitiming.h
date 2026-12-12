@@ -11,11 +11,11 @@
 int mc_gi_timing_on;
 
 #define GI_TIME_RING 4
-#define GI_TIME_PAIRS 16
+#define GI_TIME_PAIRS 32
 
 typedef struct {
 	id<MTLCounterSampleBuffer> samples;
-	id<MTLCommandBuffer> cb; // weak: set while recording, cleared once the handler is attached
+	id<MTLCommandBuffer> cb; // retained while recording; released once the handler is attached or the slot is dropped
 	_Atomic int busy;
 	int pairs, method;
 	int denoiser; // pairs stamped before MetalFX's denoiser was encoded, -1 without it
@@ -28,6 +28,7 @@ static struct {
 	GiTimeFrame ring[GI_TIME_RING];
 	int next;
 	GiTimeFrame *recording; // the frame being encoded, or NULL (not timed)
+	bool opened;            // recording was claimed by the guide clear (mc_gi_time_open): the resolve continues it
 	MTLTimestamp cpu0, gpu0;
 	double nsPerTick; // 0 until two calibration samples are far enough apart
 	os_unfair_lock lock;
@@ -76,6 +77,10 @@ static bool giTimeSupported(id<MTLDevice> device) {
 // Start of a resolve: claim a free ring slot. A slot still in flight (or the encoder profiler, which owns the
 // sample attachments of mc_profiled_compute) leaves this frame untimed.
 void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
+	if (giTime.recording && giTime.opened) { // (this frame's guide clear claimed the slot)
+		giTime.opened = false;
+		return;
+	}
 	giTime.recording = NULL;
 	if (!mc_gi_timing_on || (enc && enc->samples) || !giTimeSupported(device)) return;
 	MTLTimestamp cpu, gpu;
@@ -88,15 +93,25 @@ void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
 	f->pairs = 0;
 	f->method = 0;
 	f->denoiser = -1;
+	[f->cb release];
 	f->cb = nil;
 	giTime.recording = f;
+}
+
+// giPixelBegin: claim the slot before the guide clear, so that the clear is stamped with this frame's resolve. A slot claimed
+// so whose resolve never came (a frame not traced) is handed back as a failed frame's.
+void mc_gi_time_open(id<MTLDevice> device, Enc *enc) {
+	if (giTime.recording) mc_gi_time_end(0);
+	giTime.opened = false;
+	mc_gi_time_begin(device, enc);
+	giTime.opened = giTime.recording != NULL;
 }
 
 // The sample indices for one more encoder of a stage, or false (untimed frame, full slot, other command buffer).
 static bool giTimePair(id<MTLCommandBuffer> cb, int stage, NSUInteger *start, NSUInteger *end) {
 	GiTimeFrame *f = giTime.recording;
 	if (!f || f->pairs >= GI_TIME_PAIRS || (f->cb && f->cb != cb)) return false;
-	f->cb = cb;
+	if (!f->cb) f->cb = [cb retain]; // (kept until mc_gi_time_end: a slot can outlive its frame, see there)
 	f->stage[f->pairs] = (uint8_t)stage;
 	*start = 2 * f->pairs;
 	*end = 2 * f->pairs + 1;
@@ -125,6 +140,16 @@ MTLAccelerationStructurePassDescriptor *mc_gi_time_structure(id<MTLCommandBuffer
 	return d;
 }
 
+MTLBlitPassDescriptor *mc_gi_time_blit(id<MTLCommandBuffer> cb, int stage) {
+	NSUInteger a, b;
+	if (!giTimePair(cb, stage, &a, &b)) return nil;
+	MTLBlitPassDescriptor *d = [MTLBlitPassDescriptor blitPassDescriptor];
+	d.sampleBufferAttachments[0].sampleBuffer = giTime.recording->samples;
+	d.sampleBufferAttachments[0].startOfEncoderSampleIndex = a;
+	d.sampleBufferAttachments[0].endOfEncoderSampleIndex = b;
+	return d;
+}
+
 // A render pass is timed by its fragment stage: the vertex stage of a full-screen triangle may start while
 // the compute work it waits on is still running, which would count that work twice.
 void mc_gi_time_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, int stage) {
@@ -146,11 +171,24 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	// traceEnd, composeStart: the end of the last stamped encoder before MetalFX's denoiser and the start of the first after
 	// it, by encoding order (mc_gi_time_denoiser): the reflection, glass and refraction stages run after the composition, so
 	// the order, not a stage's kind, says which side of the denoiser it is on.
-	uint64_t first = UINT64_MAX, last = 0, traceEnd = 0, composeStart = UINT64_MAX;
+	uint64_t first = UINT64_MAX, last = 0, traceEnd = 0, composeStart = UINT64_MAX, traceStart = UINT64_MAX;
+	uint64_t spans[GI_TIME_PAIRS][2];
+	int n = 0;
 	for (int i = 0; i < f->pairs; i++) {
 		uint64_t a = ts[2 * i].timestamp, b = ts[2 * i + 1].timestamp;
 		if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || a == 0 || b < a) continue;
 		stage[f->stage[i]] += (double)(b - a);
+		if (f->stage[i] == GI_TIME_GUIDES) continue; // (before the world pass: outside the span)
+		if (f->stage[i] == GI_TIME_TRACE) traceStart = MIN(traceStart, a);
+		// (insertion by start, for the union below)
+		int at = n++;
+		while (at > 0 && spans[at - 1][0] > a) {
+			spans[at][0] = spans[at - 1][0];
+			spans[at][1] = spans[at - 1][1];
+			at--;
+		}
+		spans[at][0] = a;
+		spans[at][1] = b;
 		first = MIN(first, a);
 		last = MAX(last, b);
 		if (f->denoiser < 0) continue;
@@ -158,8 +196,32 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 		else composeStart = MIN(composeStart, a);
 	}
 	if (last <= first) return;
+	// The span's time no stamped encoder covers, before the trace's first encoder and after its start, and the stages' time
+	// that ran at once (TOTAL = the stages' sum - overlap + wait + gaps).
+	double covered = 0, idleBefore = 0, idleAfter = 0, sum = 0;
+	uint64_t reach = first;
+	if (traceStart == UINT64_MAX) traceStart = first;
+	for (int i = 0; i < n; i++) {
+		sum += (double)(spans[i][1] - spans[i][0]);
+		if (spans[i][0] > reach) {
+			uint64_t gapEnd = spans[i][0];
+			if (gapEnd <= traceStart) idleBefore += (double)(gapEnd - reach);
+			else if (reach >= traceStart) idleAfter += (double)(gapEnd - reach);
+			else idleBefore += (double)(traceStart - reach), idleAfter += (double)(gapEnd - traceStart);
+			reach = gapEnd;
+		}
+		if (spans[i][1] > reach) {
+			covered += (double)(spans[i][1] - reach);
+			reach = spans[i][1];
+		}
+	}
 	float v[GI_TIMING_VALUES] = {0};
 	float ms = (float)(nsPerTick * 1e-6);
+	v[GI_TIMING_OTHER] = (float)stage[GI_TIME_OTHER] * ms;
+	v[GI_TIMING_GUIDES] = (float)stage[GI_TIME_GUIDES] * ms;
+	v[GI_TIMING_WAIT] = (float)idleBefore * ms;
+	v[GI_TIMING_GAPS] = (float)idleAfter * ms;
+	v[GI_TIMING_OVERLAP] = (float)(sum - covered) * ms;
 	v[GI_TIMING_TOTAL] = (float)(last - first) * ms;
 	v[GI_TIMING_TRACE] = (float)stage[GI_TIME_TRACE] * ms;
 	v[GI_TIMING_DISTANT] = (float)stage[GI_TIME_DISTANT] * ms;
@@ -175,6 +237,7 @@ static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	v[GI_TIMING_GLASS_BLEND] = (float)stage[GI_TIME_GLASS_BLEND] * ms;
 	v[GI_TIMING_REFRACT] = (float)stage[GI_TIME_REFRACT] * ms;
 	v[GI_TIMING_TRANSLUCENT] = (float)stage[GI_TIME_TRANSLUCENT] * ms;
+	v[GI_TIMING_CACHE] = (float)stage[GI_TIME_CACHE] * ms;
 	os_unfair_lock_lock(&giTime.lock);
 	// About a third of a second at 60 fps: steady enough to read, quick enough to follow a settings change.
 	float k = giTime.frames ? .05f : 1.f;
@@ -194,7 +257,16 @@ void mc_gi_time_denoiser(void) {
 void mc_gi_time_end(int method) {
 	GiTimeFrame *f = giTime.recording;
 	giTime.recording = NULL;
-	if (!f || !f->pairs || !f->cb) return;
+	if (!f) return;
+	// A slot whose resolve never came in its own frame (the guide clear was stamped, then path tracing was turned off, or
+	// the frame was not traced) reaches here a frame late, from mc_gi_time_open: its buffer is committed by then and
+	// takes no more handlers, so the slot is only dropped.
+	if (!f->pairs || !f->cb || f->cb.status >= MTLCommandBufferStatusCommitted) {
+		[f->cb release];
+		f->cb = nil;
+		f->pairs = 0;
+		return;
+	}
 	// (a failed resolve may already have encoded stamps: keep the slot until the GPU is done with it)
 	f->method = method;
 	atomic_store(&f->busy, 1);
@@ -203,6 +275,7 @@ void mc_gi_time_end(int method) {
 	  if (method && done.status == MTLCommandBufferStatusCompleted) giTimeResolve(f, nsPerTick);
 	  atomic_store(&f->busy, 0);
 	}];
+	[f->cb release];
 	f->cb = nil;
 }
 

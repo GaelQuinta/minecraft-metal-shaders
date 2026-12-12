@@ -16,6 +16,7 @@ final class ShadeGiSections {
 	static final class Section {
 		final Key key;
 		boolean queued, initialized;
+		boolean lit; // its last read found a block that gives light
 		long version;
 		LevelChunk chunk;
 		Section(Key key) { this.key = key; }
@@ -97,6 +98,17 @@ final class ShadeGiSections {
 		}
 	}
 	boolean ready() { return initialized != 0 && initialized == sections.size(); }
+	/** A read section inside the box (x, y, z, side) and outside the box (ox, oy, oz, oside) holds a block that gives light. */
+	boolean litBeyond(int x, int y, int z, int side, int ox, int oy, int oz, int oside) {
+		for (Section s : sections.values()) {
+			if (!s.lit) continue;
+			int sx = s.key.x*16, sy = s.key.y*16, sz = s.key.z*16;
+			boolean inNew = sx >= x && sx < x+side && sy >= y && sy < y+side && sz >= z && sz < z+side;
+			boolean inOld = sx >= ox && sx < ox+oside && sy >= oy && sy < oy+oside && sz >= oz && sz < oz+oside;
+			if (inNew && !inOld) return true;
+		}
+		return false;
+	}
 	boolean centerReady(int width) {
 		int sectionsAcross = width/16;
 		if (initialized < sectionsAcross*sectionsAcross*sectionsAcross) return false;
