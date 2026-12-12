@@ -12,6 +12,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class PathGiLevelExtractorMixin {
 	@Inject(method = "setLevel", at = @At("RETURN"))
 	private void mcopt$closeGiOnDisconnect(ClientLevel level, CallbackInfo ci) {
-		if (level == null) ShadePathGi.close();
+		if (level == null) {
+			ShadePathGi.close();
+			mcopt.metal.shade.GiLoadHold.arm(); // (the next world entered may hold its loading screen again)
+		}
 	}
 }

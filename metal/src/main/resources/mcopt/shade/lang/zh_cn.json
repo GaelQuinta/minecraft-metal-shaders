@@ -737,6 +737,7 @@
   "not traced here": "此处不追踪",
   "stopped after an error": "因错误而停止",
   "Status": "状态",
+  "Continue without waiting": "不等待，直接继续",
   "Light cache": "光照缓存",
   "Keeps the light at block faces across frames: reflections and the bounce take it where it has settled. With its bounce part. Low cost.": "在帧之间保存方块面上的光照：反射和反弹在其稳定处直接使用。包含其反弹部分。开销低。",
   "No limit": "不限",

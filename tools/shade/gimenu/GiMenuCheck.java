@@ -207,7 +207,7 @@ public final class GiMenuCheck {
 			lines.add(String.join("\t", lang, Integer.toString(BIG), "0", "preset row", cap + text(lang, l.namesEs[5], l.namesEn[5], zh)));
 			lines.add(String.join("\t", lang, Integer.toString(SMALL), "0", "back to preset", text(lang, "Volver al preset", "Back to preset", zh)));
 			lines.add(String.join("\t", lang, Integer.toString(BIG), "0", "advanced button", text(lang, ShadeGiOptions.ADVANCED.es(), ShadeGiOptions.ADVANCED.en(), zh) + "..."));
-			// the status row under the main switch (GiWarmUp.phase, counts at their widest)
+			// the status row under the main switch (GiWarmUp.phase, counts at their widest) and the held loading screen's button (200 wide)
 			String status = text(lang, "Estado", "Status", zh) + colon(lang);
 			for (String[] p : new String[][] {{"listo", "ready"}, {"detenido por un error", "stopped after an error"}, {"preparando el trazador", "preparing the tracer"},
 					{"sin trazar aquí", "not traced here"}, {"preparando la escena", "preparing the scene"}, {"preparando sombreadores", "preparing shaders"}}) {
@@ -217,6 +217,7 @@ public final class GiMenuCheck {
 				+ text(lang, "preparando sombreadores %d de %d", "preparing shaders %d of %d", zh).replace("%d", "9999")));
 			lines.add(String.join("\t", lang, Integer.toString(BIG), "0", "status row", status
 				+ text(lang, "%d sombreadores fallaron (ver el registro)", "%d shaders failed to build (see the log)", zh).replace("%d", "9999")));
+			lines.add(String.join("\t", lang, "196", "0", "loading screen button", text(lang, "Continuar sin esperar", "Continue without waiting", zh)));
 		}
 		try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(out, StandardCharsets.UTF_8))) {
 			for (String s : lines) w.println(s);

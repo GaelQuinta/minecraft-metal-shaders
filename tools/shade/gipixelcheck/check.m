@@ -865,6 +865,7 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_STAGE_TIMES")) {
 			stageTimes(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, a, base, z);
+			skippedResolveTiming(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, w, h, numerator, denominator, a, base, z);
 			return 0;
 		}
 		if (getenv("GI_REFERENCE_ONLY")) {
