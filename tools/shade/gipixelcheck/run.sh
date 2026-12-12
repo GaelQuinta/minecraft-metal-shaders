@@ -325,6 +325,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # in front of a lamp, and the wall in its old and its new umbra comes 80% of the way within 8 frames (about 110 without
     # the switch); prints the noise with it standing beside it.
     step GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun): on the ground where two sun directions put
+    # it, on the frame the model is set; none with the switch off or in third person.
+    step GI_PLAYER_SUN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's model in the traced glass mirror: where the mirrored ray returns to the eye, and nowhere else; lit by the
     # corner cache at both glass scales.
     step GI_PLAYER_GLASS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2

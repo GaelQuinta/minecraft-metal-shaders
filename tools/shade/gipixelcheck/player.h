@@ -1728,6 +1728,243 @@ static void checkPlayerMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 	free(ids);
 }
 
+// GI_PLAYER_SUN_ONLY: the player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun, gi_player_sun): by day, a
+// player-sized box standing on open ground with the eye inside its top (as the camera is in the player's head), looking down
+// at the ground ahead; the raster draws the ground with the sun (wrRaster) and no part of the player. For two sun directions
+// that put the shadow ahead to the left and ahead to the right, the composed frame's ground texels whose way to the sun
+// passes through the box (shrunk by .08: the umbra) must fall under GI_PLAYER_SUN_UMBRA (.35) of the lit ground's mean (texels
+// whose way misses the box widened by .15, within four blocks of it), on the first frame the model is set (no history);
+// the other direction's umbra must stay lit (over .9 of it). With the switch off (no look bit 6) and in third person (no
+// bit 3, where the author's casters draw the shadow) the umbra stays lit as well (over .9). GI_PLAYER_SUN_COST=1 adds a timing
+// readout; GI_PLAYER_SUN_IMAGE=<folder> writes the first-person frames as PNG.
+static void checkPlayerSun(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                           GiCell *cells, GiParams *gp) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	check(n == 32, "the sun shadow fixture uses the 32-block scene");
+	const float limit = getenv("GI_PLAYER_SUN_UMBRA") ? (float)atof(getenv("GI_PLAYER_SUN_UMBRA")) : .35f;
+	const uint8_t whiteSkin[4] = {255, 255, 255, 255};
+	id<MTLTexture> white = playerTexture(enc->ctx->device, MTLPixelFormatRGBA8Unorm_sRGB, 1, 1, whiteSkin);
+	WrPixel *ids = calloc((size_t)w * h, sizeof(WrPixel));
+	simd_float4x4 proj = p.projection;
+	simd_float3 camera = {16.5f, 9.62f, 24};
+	p.grid = (simd_float4){-camera.x, -camera.y, -camera.z, n};
+	p.settings = (simd_float4){1, 0, 2, 3};
+	p.sky = (simd_float4){0};
+	p.sun = (simd_float4){3, 3, 3, 1};
+	p.movers = (simd_uint4){0};
+	simd_float4x4 view = wrPitch(50), viewProj = simd_mul(proj, view);
+	p.view = view;
+	p.invViewProj = simd_inverse(viewProj);
+	p.prevViewProj = viewProj;
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (int zc = 0; zc < n; zc++)
+		for (int y = 0; y <= 7; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, zc, n);
+				c->albedo[0] = c->albedo[1] = c->albedo[2] = .5f;
+				c->albedo[3] = 1;
+			}
+	publish(g, cells, gp);
+	simd_float3 lo = {16.2f, 8, 23.85f}, hi = {16.8f, 9.8f, 24.15f};
+	PlayerVertex v[24];
+	playerLightBox(v, lo, hi, camera);
+	GiPlayerDrawInput draw = {(uint64_t)(uintptr_t)white, 0, 6, .1f, 0};
+	mc_gipixel_player_sun(s, tanf(1.6f * (float)M_PI / 180), .1f, 1.f / 32);
+	const simd_float3 suns[2] = {simd_normalize((simd_float3){.3f, .8f, .6f}), simd_normalize((simd_float3){-.4f, .8f, .5f})};
+	int8_t *cls[2];
+	int counts[2][2] = {{0}};
+	int failures = 0, frame = 0;
+	for (int d = 0; d < 2; d++) {
+		p.lightDir = (simd_float4){suns[d].x, suns[d].y, suns[d].z, 0};
+		float *opaque = wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids);
+		cls[d] = malloc((size_t)w * h);
+		for (int i = 0; i < w * h; i++) {
+			cls[d][i] = -1;
+			if (opaque[i] <= 0 || ids[i].cell < 0) continue;
+			float q[3];
+			wrUnproject(&p, i % w + .5f, i / w + .5f, opaque[i], q);
+			double from[3] = {q[0] - p.grid.x, q[1] - p.grid.y + .003, q[2] - p.grid.z}, to[3];
+			if (fabs(from[1] - 8.003) > .01) continue; // (the ground's top only)
+			for (int k = 0; k < 3; k++) to[k] = from[k] + 40 * suns[d][k];
+			double dx = from[0] - 16.5, dz = from[2] - 24;
+			bool umbra = playerSegmentHitsBox(from, to, lo + .08f, hi - .08f), lit = !playerSegmentHitsBox(from, to, lo - .15f, hi + .15f);
+			cls[d][i] = umbra ? 0 : lit && dx * dx + dz * dz < 16 ? 1 : -1;
+			if (cls[d][i] >= 0) counts[d][cls[d][i]]++;
+		}
+		free(opaque);
+		printf("PLAYER_SUN sun %d (%.2f %.2f %.2f): umbra %d texels, lit %d\n", d, suns[d].x, suns[d].y, suns[d].z, counts[d][0], counts[d][1]);
+		check(counts[d][0] > 20 && counts[d][1] > 100, "the sun shadow fixture sees the shadow and the ground around it");
+	}
+	// 0 first person with the switch, 1 the switch off, 2 third person
+	const int looks[3] = {8 | 32 | 64, 8 | 32, 32 | 64};
+	const char *names[3] = {"first person", "switch off", "third person"};
+	for (int d = 0; d < 2; d++)
+		for (int c = 0; c < 3; c++) @autoreleasepool {
+			p.lightDir = (simd_float4){suns[d].x, suns[d].y, suns[d].z, 0};
+			free(wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids));
+			mc_gipixel_actor_begin(s, 1);
+			check(mc_gipixel_player_set(s, v, 6, &draw, 1, 0) == 1, "model kept for the sun shadow fixture");
+			mc_gipixel_player_look(s, looks[c]);
+			p.control = (simd_uint4){1, 2, 40000 + frame++, 1};
+			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 3, "compute-filtered resolve with the player's sun shadow");
+			float *out = pixels(enc, scene);
+			if (getenv("GI_PLAYER_SUN_IMAGE") && c == 0) { // (a look at it: GI_PLAYER_SUN_IMAGE=<folder>)
+				char path[1024];
+				snprintf(path, sizeof path, "%s/player-sun-%d.png", getenv("GI_PLAYER_SUN_IMAGE"), d);
+				glWritePng(path, out, w, h, .5f);
+			}
+			double sum[2][2] = {{0}};
+			for (int i = 0; i < w * h; i++)
+				for (int e = 0; e < 2; e++)
+					if (cls[e][i] >= 0) sum[e][cls[e][i]] += .2126 * out[4 * i] + .7152 * out[4 * i + 1] + .0722 * out[4 * i + 2];
+			free(out);
+			double lit = sum[d][1] / counts[d][1], own = sum[d][0] / counts[d][0] / lit, other = sum[1 - d][0] / counts[1 - d][0] / lit;
+			printf("PLAYER_SUN sun %d, %s: lit ground %.4f; umbra %.3f of it, the other sun's umbra %.3f\n", d, names[c], lit, own, other);
+			bool want = c == 0;
+			if (want ? !(own < limit) : !(own > .9)) {
+				printf("FAIL the player's sun shadow, sun %d, %s: umbra at %.3f of the lit ground\n", d, names[c], own);
+				failures++;
+			}
+			if (!(other > .9)) {
+				printf("FAIL the player's sun shadow, sun %d, %s: the other sun's umbra at %.3f of the lit ground\n", d, names[c], other);
+				failures++;
+			}
+		}
+	for (int d = 0; d < 2; d++) free(cls[d]);
+	if (getenv("GI_PLAYER_SUN_COST")) {
+		// A readout (time it alone): the composition stage (which holds the sun pass) and the GI total, first person with the
+		// switch against without it, the first sun's shadow in view, a figure of 384 quads posed anew each frame (its structure
+		// is built every frame, as while walking), in ABBA blocks of 24 frames.
+		enum { SPLIT = 8, QUADS = 6 * SPLIT * SPLIT };
+		PlayerVertex *fig = calloc(QUADS * 4, sizeof(*fig)), *pose = calloc(QUADS * 4, sizeof(*pose));
+		simd_float3 low = lo - camera, high = hi - camera;
+		int q = 0;
+		for (int axis = 0; axis < 3; axis++)
+			for (int sideOf = 0; sideOf < 2; sideOf++) {
+				int a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
+				for (int i = 0; i < SPLIT; i++)
+					for (int j = 0; j < SPLIT; j++) {
+						simd_float3 c[4];
+						for (int k = 0; k < 4; k++) {
+							float u = (i + (k == 1 || k == 2)) / (float)SPLIT, t = (j + (k >= 2)) / (float)SPLIT;
+							c[k][axis] = sideOf ? high[axis] : low[axis];
+							c[k][a1] = low[a1] + u * (high[a1] - low[a1]);
+							c[k][a2] = low[a2] + t * (high[a2] - low[a2]);
+						}
+						playerQuad(fig + 4 * q++, c[0], c[1], c[2], c[3], whiteSkin);
+					}
+			}
+		GiPlayerDrawInput figure = {(uint64_t)(uintptr_t)white, 0, QUADS, .1f, 0};
+		p.lightDir = (simd_float4){suns[0].x, suns[0].y, suns[0].z, 0};
+		free(wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids));
+		const int blocks = 8, frames = 24;
+		float *stage[2][2];
+		int count[2] = {0};
+		for (int k = 0; k < 2; k++)
+			for (int m = 0; m < 2; m++) stage[k][m] = calloc(blocks * frames, sizeof(float));
+		mc_gi_timing_enable(1);
+		for (int b = -1; b < blocks; b++) {
+			int with = b < 0 ? 0 : (b % 4 == 1 || b % 4 == 2);
+			for (int warm = 0; warm < (b < 0 ? 2 : 1); warm++)
+				for (int i = 0; i < frames; i++) {
+					int side = b < 0 ? warm : with;
+					mc_gipixel_actor_begin(s, 1);
+					check(mc_gipixel_player_set(s, playerCostPose(fig, pose, QUADS, frame + 1), QUADS, &figure, 1, 0) == 1, "figure kept");
+					mc_gipixel_player_look(s, side ? 8 | 32 | 64 : 8 | 32);
+					p.control = (simd_uint4){1, 2, 50000 + frame++, 0};
+					if (b >= 0) {
+						mc_gi_timing_enable(0);
+						mc_gi_timing_enable(1);
+					}
+					check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "timed resolve");
+					finish(enc);
+					if (b < 0) {
+						if (warm == 1 && i == frames - 1) usleep(30000);
+						continue;
+					}
+					float values[GI_TIMING_VALUES];
+					check(readTimes(values) > 0, "a timed frame reports its stage times");
+					if (i < 4) continue;
+					stage[side][0][count[side]] = values[GI_TIMING_COMPOSE];
+					stage[side][1][count[side]++] = values[GI_TIMING_TOTAL];
+				}
+		}
+		mc_gi_timing_enable(0);
+		const char *stageNames[2] = {"composition stage", "GI total"};
+		printf("PLAYER_SUN_COST output %dx%d, grid %dx%d, figure of %d quads, %d frames per side in ABBA blocks\n", w, h, s->w, s->h, QUADS, count[1]);
+		for (int m = 0; m < 2; m++) {
+			float without[3], withSun[3];
+			wrQuartiles(stage[0][m], count[0], without);
+			wrQuartiles(stage[1][m], count[1], withSun);
+			printf("PLAYER_SUN_COST %s without %.3f (%.3f-%.3f), with %.3f (%.3f-%.3f) ms\n", stageNames[m], without[1], without[0],
+			       without[2], withSun[1], withSun[0], withSun[2]);
+		}
+		for (int k = 0; k < 2; k++)
+			for (int m = 0; m < 2; m++) free(stage[k][m]);
+		free(fig);
+		free(pose);
+	}
+	if (getenv("GI_PLAYER_SUN_FEET")) {
+		// A readout: the contact shadow of "Your body" (playerInLight, look bit 2) at the feet in the shade (no sun, the sky
+		// alone), first person (head left out): the composed ground's luminance with the body over without it, by distance
+		// from the body's axis in tenths of a block, after 96 frames of the compute filter (2) or raw (0, GI_PLAYER_SUN_FEET=raw).
+		bool raw = !strcmp(getenv("GI_PLAYER_SUN_FEET"), "raw");
+		p.sun = (simd_float4){0};
+		p.sky = (simd_float4){.6f, .7f, .9f, 0};
+		p.settings.z = raw ? 0 : 2;
+		viewProj = simd_mul(proj, p.view = wrPitch(85)); // (looking at the feet)
+		p.invViewProj = simd_inverse(viewProj);
+		p.prevViewProj = viewProj;
+		for (int zc = 0; zc < n; zc++)
+			for (int y = 0; y < n; y++)
+				for (int x = 0; x < n; x++) cells[giIndex(x, y, zc, n)].sky[0] = y >= 8;
+		publish(g, cells, gp);
+		float *opaque = wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids);
+		double sum[2][24] = {{0}};
+		int bins[24] = {0};
+		for (int body = 0; body < 2; body++) {
+			float *out = NULL;
+			for (int f = 0; f < 96; f++) @autoreleasepool {
+				free(wrRaster(enc, s, scene, depth, cells, n, &p, viewProj, false, 1, false, ids));
+				mc_gipixel_actor_begin(s, 1);
+				check(mc_gipixel_player_set(s, v, 6, &draw, 1, 0) == 1, "model kept for the feet readout");
+				mc_gipixel_player_look(s, body ? 4 | 8 | 32 : 8 | 32);
+				p.control = (simd_uint4){1, 2, 60000 + frame++, f == 0};
+				check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) >= 1, "resolve for the feet readout");
+				if (f == 95) out = pixels(enc, scene);
+			}
+			if (getenv("GI_PLAYER_SUN_IMAGE")) {
+				char path[1024];
+				snprintf(path, sizeof path, "%s/player-feet-%s-%d.png", getenv("GI_PLAYER_SUN_IMAGE"), raw ? "raw" : "filtered", body);
+				glWritePng(path, out, w, h, 2);
+			}
+			for (int i = 0; i < w * h; i++) {
+				if (opaque[i] <= 0 || ids[i].cell < 0) continue;
+				float q[3];
+				wrUnproject(&p, i % w + .5f, i / w + .5f, opaque[i], q);
+				if (fabs(q[1] - p.grid.y - 8) > .01) continue;
+				double dx = q[0] - p.grid.x - 16.5, dz = q[2] - p.grid.z - 24;
+				int bin = (int)(sqrt(dx * dx + dz * dz) * 10);
+				if (bin >= 24) continue;
+				sum[body][bin] += .2126 * out[4 * i] + .7152 * out[4 * i + 1] + .0722 * out[4 * i + 2];
+				if (!body) bins[bin]++;
+			}
+			free(out);
+		}
+		free(opaque);
+		printf("PLAYER_FEET %s, ground with the body over without it, by distance from the body's axis (0.1 block bins):", raw ? "raw" : "filtered");
+		for (int b = 0; b < 24; b++) if (bins[b]) printf(" %.1f:%.3f", b / 10., sum[1][b] / fmax(sum[0][b], 1e-9));
+		printf("\n");
+	}
+	mc_gipixel_player_look(s, 0);
+	mc_gipixel_actor_begin(s, 0);
+	mc_gipixel_player_set(s, NULL, 0, NULL, 0, 0);
+	[white release];
+	free(ids);
+	if (failures) exit(1);
+	printf("PASS the player's sun shadow in first person: where the sun puts it, none with the switch off or in third person\n");
+}
+
 // GI_PLAYER_LIGHT_COST: what the player's model in GI's entity trace adds, in ABBA blocks over the lamp-lit wall of
 // GI_PLAYER_LIGHT_ONLY (a): the trace stage, the model-structure builds ("refit" in the readout) and the GI total, with a
 // 384-quad figure recorded into the actors (look bit 2) against none. Both sides run with the actor path on, so the

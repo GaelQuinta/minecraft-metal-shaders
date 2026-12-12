@@ -1306,6 +1306,10 @@ int main(int argc, char **argv) {
 			checkPlayerLightCost(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_PLAYER_SUN_ONLY")) {
+			checkPlayerSun(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_PLAYER_MOTION_ONLY")) {
 			checkPlayerMotion(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;

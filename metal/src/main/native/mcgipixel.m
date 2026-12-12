@@ -181,6 +181,13 @@ typedef struct {
 	uint32_t playerDraws, playerQuads, playerBytes, playerMicros;
 	bool playerMeasure;
 	uint32_t playerLook; // mc_gipixel_player_look; bits 0-1 go to GiReflectFrame.player
+	// mcopt.shade.ptgi.test.playerSun (look bit 6): the player's sun shadow traced in first person (giPixelPlayerSun)
+	id<MTLComputePipelineState> playerSunPipeline;
+	id<MTLTexture> playerSun;
+	float playerSunShape[3]; // mc_gipixel_player_sun: the author's sun radius (tan), least blur (blocks), blocks per texel
+	simd_float3 playerSunLo, playerSunHi; // the model's box this frame
+	bool playerSunBox, playerSunDrawn;
+	uint32_t playerSunFrame;
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
 	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
 	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giPixelTrace)
@@ -611,6 +618,8 @@ static void giPixelReleaseImages(GiPixel *s) {
 	[s->composeTaps release];
 	s->composeTaps = nil;
 	s->composeTapsTried = false;
+	[s->playerSun release];
+	s->playerSun = nil;
 	[s->highlights release];
 	s->highlights = nil;
 	[s->raw release];
@@ -1496,6 +1505,7 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->translucentSpare[0] release];
 	[s->translucentSpare[1] release];
 	[s->prepareCompose release];
+	[s->playerSunPipeline release];
 	[s->prepareReceiver release];
 	[s->highlightSlots release];
 	[s->highlightLights release];
@@ -1602,6 +1612,10 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		aside(timed(^{
 			id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
 			if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:NULL];
+		}));
+		aside(timed(^{
+			id<MTLFunction> sun = [[lib newFunctionWithName:@"gi_player_sun"] autorelease];
+			if (sun) s->playerSunPipeline = [device newComputePipelineStateWithFunction:sun error:NULL];
 		}));
 		aside(timed(^{
 			id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -2172,8 +2186,16 @@ int mc_gipixel_player_set(GiPixel *s, const void *vertices, int quads, const GiP
 // bit 3 the view is first person (the head is left out); bit 4 the entity tap runs ("Trace entity models"), so draws it
 // records itself are left out. Bit 5: the model is for the light trace only ("You in reflections" off while "Your body" is
 // on): no mirror structure is built, so the mirrors run as with no model captured.
+// mcopt.shade.ptgi.test.playerSun: the author's soft shadow's spread, each frame the shadow is wanted (look bit 6): the tangent
+// of his sun radius for the penumbra, his least blur in blocks and his near cascade's blocks per shadow texel.
+void mc_gipixel_player_sun(GiPixel *s, float tanSun, float least, float blocksPerTexel) {
+	if (!s) return;
+	s->playerSunShape[0] = tanSun > 0 ? tanSun : 0;
+	s->playerSunShape[1] = least > 0 ? least : 0;
+	s->playerSunShape[2] = blocksPerTexel > 0 ? blocksPerTexel : 1.f / 32;
+}
 void mc_gipixel_player_look(GiPixel *s, int flags) {
-	if (s) s->playerLook = (uint32_t)flags & 0xff3fu; // bits 8-15: the strength look in percent, for the placement check
+	if (s) s->playerLook = (uint32_t)flags & 0xff7fu; // bits 8-15: the strength look in percent, for the placement check
 }
 uint32_t mc_gipixel_player_light_quads(GiPixel *s) {
 	return s ? s->playerLightQuads : 0;
@@ -4135,6 +4157,42 @@ static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuff
 	[c endEncoding];
 	return compose;
 }
+// mcopt.shade.ptgi.test.playerSun: the player's sun shadow in first person (ptgi_compose.metal gi_player_sun), into an
+// R8 visibility at half the render size that composition reads (moverBounds[77].w 1). Only with the player's model built this
+// frame (look bit 6, which Java sets in first person only) and a sun or moon that lights; false otherwise, and composition
+// is as without it.
+static bool giPixelPlayerSun(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> depth) {
+	if (!s->playerSunBox || !s->playerFrame.structure || !s->playerSunPipeline || !simd_any(p->sun.xyz > 0)) return false;
+	int w = (s->renderW + 1) / 2, h = (s->renderH + 1) / 2;
+	if (!s->playerSun || s->playerSun.width != (NSUInteger)w || s->playerSun.height != (NSUInteger)h) {
+		[s->playerSun release];
+		s->playerSun = giPixelTexture(s, MTLPixelFormatR8Unorm, w, h,
+		                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI player sun visibility");
+		if (!s->playerSun) return false;
+	}
+	struct { simd_float4 lo, hi, shape; } args = {
+		{s->playerSunLo.x, s->playerSunLo.y, s->playerSunLo.z, s->playerSunShape[0]},
+		{s->playerSunHi.x, s->playerSunHi.y, s->playerSunHi.z, s->playerSunShape[1]},
+		{s->playerSunShape[2], (float)(s->playerSunFrame++ & 63u), 0, 0}};
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_COMPOSE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
+	if (!c) return false;
+	c.label = @"GI player sun shadow";
+	[c setComputePipelineState:s->playerSunPipeline];
+	[c setBytes:p length:sizeof(*p) atIndex:0];
+	[c setBytes:&args length:sizeof(args) atIndex:1];
+	const GiPlayerFrame *body = &s->playerFrame;
+	[c setAccelerationStructure:body->structure atBufferIndex:2];
+	[c setBuffer:body->arguments offset:0 atIndex:3];
+	[c useResource:body->vertices usage:MTLResourceUsageRead];
+	for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
+	[c setTexture:s->material atIndex:0];
+	[c setTexture:depth atIndex:1];
+	[c setTexture:s->playerSun atIndex:2];
+	[c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+	return true;
+}
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
                            id<MTLTexture> result, GiScene *near, bool wet) {
@@ -4166,6 +4224,13 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	r.label = @"GI composite or diagnostic";
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
 	[r setRenderPipelineState:packed ?: compose];
+	GiPixelParams sunlit;
+	if (s->playerSunDrawn) { // (the player's sun shadow: giPixelPlayerSun)
+		sunlit = *p;
+		sunlit.moverBounds[77].w = 1;
+		p = &sunlit;
+	}
+	[r setFragmentTexture:s->playerSunDrawn ? s->playerSun : s->material atIndex:13];
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
@@ -4316,7 +4381,10 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		giPlayerReleaseFrame(&s->playerFrame);
 		// (for the water mirror, which needs water in the volume, and for the glass mirror, whose clear glass leaves no absorber)
 		// (not for a model captured for the light trace alone, look bit 5)
-		if (traced && giPlayerQuads(s->player) && s->reflections && !(s->playerLook & 32u) && (g->absorbers.maximum.w || s->glass))
+		// (and for the player's sun shadow, look bit 6, in first person, bit 3: giPixelPlayerSun)
+		uint64_t unused;
+		s->playerSunBox = traced && (s->playerLook & 72u) == 72u && giPlayerBox(s->player, &s->playerSunLo, &s->playerSunHi, &unused);
+		if (traced && giPlayerQuads(s->player) && ((s->reflections && !(s->playerLook & 32u) && (g->absorbers.maximum.w || s->glass)) || s->playerSunBox))
 			giPlayerBuild(s->player, cb, -p->grid.xyz, g->params.info[0], s->playerMeasure, &s->playerFrame);
 		s->playerDraws = s->playerFrame.draws; s->playerQuads = s->playerFrame.quads;
 		s->playerBytes = s->playerFrame.allocatedBytes; s->playerMicros = s->playerFrame.buildMicros;
@@ -4337,6 +4405,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		giFlickerMeasure(s, cb, result, s->lastReset);
 		bool fold = (s->fixedBits & GI_FIXED_ROUGH_FOLD) != 0; // (mcopt.shade.ptgi.test.fixed.roughFold)
 		if (fold) giPixelRoughTrace(s, enc, cb, p, g, depth, scene.pixelFormat, wet);
+		s->playerSunDrawn = giPixelPlayerSun(s, cb, p, depth);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		if (!fold) giPixelRough(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> reflection = giPixelWaterReflect(s, enc, cb, p, g, depth, scene, gpu);
