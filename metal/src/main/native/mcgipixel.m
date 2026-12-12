@@ -76,7 +76,11 @@ enum : GiRayFlags {
 	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): the path kernel's direct pass (function constant 79, also the bounce
 	// sample reuse pass's lattice-aware variant) and its bounce pass (80)
 	GI_RAY_BOUNCE_SPLIT = 1ull << 34,
-	GI_RAY_BOUNCE_PASS = 1ull << 35
+	GI_RAY_BOUNCE_PASS = 1ull << 35,
+	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, on by default): the path kernel follows an entity's shadow
+	// from placed lights by the receiver's marks (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140), set only with
+	// traced entities and their history
+	GI_RAY_ACTOR_SHADE = 1ull << 36
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
@@ -178,6 +182,10 @@ typedef struct {
 	bool playerMeasure;
 	uint32_t playerLook; // mc_gipixel_player_look; bits 0-1 go to GiReflectFrame.player
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
+	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
+	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giPixelTrace)
+	simd_float3 actorShadeGrid, actorShadeLo, actorShadeHi; // and its box then, kept while it moved last frame
+	bool actorShadeMoved;
 	// mcopt.shade.ptgi.test.reflections.mobs (mc_gipixel_reflection_actors), and the frame's entities kept for the mirrors
 	// from the trace to the end of giPixelResolve: set only while the switch is on, the water mirror runs and some entity
 	// besides the player's own model was recorded (giPixelMirrorActors).
@@ -721,7 +729,7 @@ static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	// (and with the light cache, adds each receiver's bounce to the cache's deposit the path kernel recorded)
 	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT | GI_RAY_LIGHT_CACHE);
 	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS);
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS | GI_RAY_ACTOR_SHADE);
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
 	// through leaves when that switch is on.
 	if (kernel == GI_TRANSLUCENT_KERNEL) return flags & (GI_RAY_LEAF_LIGHT | GI_RAY_MATERIALS);
@@ -827,6 +835,10 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 	if (flags & GI_RAY_BOUNCE_PASS) {
 		bool on = true; // ptgi_transport_types.metal GI_BOUNCE_PASS: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:80];
+	}
+	if (flags & GI_RAY_ACTOR_SHADE) {
+		bool on = true; // ptgi_emitters.metal GI_ACTOR_SHADE: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:140];
 	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
@@ -1202,9 +1214,10 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags fl
 	// And the refracted sun under water (64), and light through leaves (67): until its pipeline is ready leaves reflect only,
 	// as with the switch off.
 	// And the light cache (GI_RAY_LIGHT_CACHE): until its pipeline is ready nothing deposits or reads, as with the switch off.
+	// And the entities' shadows from placed lights (GI_RAY_ACTOR_SHADE): until its pipeline is ready they follow as before.
 	GiRayFlags deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
 	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
-	                                                        GI_RAY_LIGHT_CACHE_BOUNCE);
+	                                                        GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_ACTOR_SHADE);
 	if (deferred) {
 		GiRayPipeline *full = giRayDeferred(s, kernel, flags, NULL);
 		if (full) return full;
@@ -2270,6 +2283,34 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	// GI_RAY_ACTOR_SHADE: the player's model in the trace (playerInLight) as one more mover when it moved since last frame
+	// or the frame before (a texel the young paths skipped answers a frame late), the box around both frames' models at
+	// moverBounds[70..75].w and 1 at [76].w (the game's movers, the entities that changed place, are listed already; the
+	// camera's own body is not among them in first person).
+	if (s->actorShade && s->playerLightQuads) {
+		simd_float3 lo, hi;
+		uint64_t hash;
+		if (giPlayerBox(s->player, &lo, &hi, &hash)) {
+			bool moved = hash != s->actorShadeHash || !simd_equal(s->actorShadeGrid, p->grid.xyz);
+			simd_float3 a = lo, b = hi;
+			if (s->actorShadeMoved) {
+				// (last frame's box where it lies now: boxes are camera-relative, and the grid offset moves against the camera)
+				simd_float3 step = p->grid.xyz - s->actorShadeGrid;
+				a = simd_min(a, s->actorShadeLo + step);
+				b = simd_max(b, s->actorShadeHi + step);
+			}
+			for (int k = 0; k < 3 && (moved || s->actorShadeMoved); k++) {
+				traceParams.moverBounds[70 + k].w = a[k];
+				traceParams.moverBounds[73 + k].w = b[k];
+			}
+			traceParams.moverBounds[76].w = moved || s->actorShadeMoved;
+			s->actorShadeHash = hash;
+			s->actorShadeGrid = p->grid.xyz;
+			s->actorShadeLo = lo;
+			s->actorShadeHi = hi;
+			s->actorShadeMoved = moved;
+		}
+	}
 	traceParams.control.x &= ~(1u<<20);
 	// GI_TEST_SURFACE_PATHS: where surface emitters light the scene (lava), most of a receiver's noise is which way its
 	// first bounce goes: the bright patches their light falls on cover a small part of its hemisphere. Light subpaths
@@ -2351,6 +2392,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	GiRayFlags flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
+	if (s->actorShade && actors->scene && (p->movers.w & 1u)) flags |= GI_RAY_ACTOR_SHADE; // (the marks live in the entity history)
 	// A fixed one-path budget removes the sample loop without changing its sequence.
 	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
 	if ((p->control.x & 0x30fu) == 1u && !s->youngSchedule) flags |= GI_RAY_SINGLE_PATH;
@@ -2922,6 +2964,11 @@ void mc_gipixel_look_emitters(GiPixel *s, int on) {
 }
 void mc_gipixel_reflections(GiPixel *s, int on) {
 	if (s) s->reflections = on != 0;
+}
+// mcopt.shade.ptgi.test.entityShade, every frame from Java (on by default): an entity's shadow from placed lights follows it
+// (GI_RAY_ACTOR_SHADE). Off, the path kernel is built as before.
+void mc_gipixel_entity_shade(GiPixel *s, int on) {
+	if (s) s->actorShade = on != 0;
 }
 // mcopt.shade.ptgi.test.reflections.mobs: the traced mirrors show the entities GI traces ("Mobs and items", recorded by
 // ShadeEntityGeometry). Java passes it each frame; off (the default, and in every fixture that does not set it) the mirrors

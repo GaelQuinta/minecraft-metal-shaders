@@ -321,6 +321,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # the model (another holder's light shadowed by it), the head left out
     # in first person, and nothing changed with the switch off.
     step GI_PLAYER_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # A moving entity's shadow from a placed lamp (mcopt.shade.ptgi.test.entityShade): the player's model steps one block over
+    # in front of a lamp, and the wall in its old and its new umbra comes 80% of the way within 8 frames (about 110 without
+    # the switch); prints the noise with it standing beside it.
+    step GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's model in the traced glass mirror: where the mirrored ray returns to the eye, and nowhere else; lit by the
     # corner cache at both glass scales.
     step GI_PLAYER_GLASS_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2

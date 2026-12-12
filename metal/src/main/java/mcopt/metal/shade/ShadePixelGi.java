@@ -105,6 +105,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			METALFX_ENERGY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_metalfx_energy").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			ENTITY_SHADE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_entity_shade").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			CLOUD_SUN = function("mc_gipixel_cloud_sun", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			GLASS_IDS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_ids").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
@@ -375,6 +377,9 @@ public final class ShadePixelGi {
 	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
 	// set false for MetalFX's own result (the key keeps its test name so that saved values still apply).
 	static final String METALFX_ENERGY = "mcopt.shade.ptgi.test.metalfxEnergy";
+	// An entity's shadow from placed lights follows it within a few frames (GI_RAY_ACTOR_SHADE, PTGI_ISOLATION.md). On by
+	// default; false for the history as before (the shadow comes in at the filter's rate).
+	static final String ENTITY_SHADE = "mcopt.shade.ptgi.test.entityShade";
 	// The compute filter keeps more light detail (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String DETAIL = "mcopt.shade.ptgi.test.detail";
 	// The compute filter shares a young history's lone bright paths out over their surface, at this strength (on, 1, by
@@ -826,6 +831,7 @@ public final class ShadePixelGi {
 			Native.CAUSTICS.invokeExact(state, Live.b(GiTestKey.CAUSTICS, false) && daylight ? 1 : 0);
 			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, true) ? 1 : 0);
 			Native.METALFX_ENERGY.invokeExact(state, Live.b(METALFX_ENERGY, true) ? 1 : 0);
+			Native.ENTITY_SHADE.invokeExact(state, Live.b(ENTITY_SHADE, true) ? 1 : 0);
 			// Look test switch: the clouds dim the traced sun at each path vertex as shadeCloudShadow dims the raster's (mcgilook.h).
 			boolean cloudSun = daylight && Live.b(LOOK_CLOUD_SUN, false);
 			ByteBuffer cloudLook = cloudSun ? ShadeBindings.currentLook() : null;

@@ -8,6 +8,24 @@ static float3 giEntityTranslation(float3 position, constant GiPixelParams &p) {
 }
 // The previous visible surface must agree before camera/object reprojection can reuse its radiance.
 // Keep a coarse normal and material identity, plus half-precision reversed depth. Zero marks terrain.
+// GI_ACTOR_SHADE: the reactivity where an entity's shadow from a placed light arrives or leaves: 1, the compute filter starts
+// the texel's history anew (seeded from its surface's fresh rays). Measured 12 December 2026 (GI_PLAYER_MOTION_ONLY): .97
+// and .995 keep 4 and 3 frames of history and need 28 and 18 frames to 80%; 1 needs 2.
+constant float GI_ACTOR_REACTIVITY = 1;
+// GI_ACTOR_SHADE: whether something among the traced entities moved near camera-relative point at: one of the game's
+// movers (the entities whose place changed since last frame) or the player's model (moverBounds[70..76].w, set natively
+// while it moved), within GI_ACTOR_REACH blocks of its box. A still scene has none: its shadows keep their history.
+constant float GI_ACTOR_REACH = 10;
+static bool giNearMover(float3 at, constant GiPixelParams &p) {
+	if (p.moverBounds[76].w > 0) {
+		float3 lo = float3(p.moverBounds[70].w, p.moverBounds[71].w, p.moverBounds[72].w);
+		float3 hi = float3(p.moverBounds[73].w, p.moverBounds[74].w, p.moverBounds[75].w);
+		if (all(at >= lo - GI_ACTOR_REACH) && all(at <= hi + GI_ACTOR_REACH)) return true;
+	}
+	for (uint i = 0; i < min(p.movers.x, 32u); i++)
+		if (all(at >= p.moverBounds[3*i].xyz - GI_ACTOR_REACH) && all(at <= p.moverBounds[3*i + 1].xyz + GI_ACTOR_REACH)) return true;
+	return false;
+}
 static uint giEntitySignature(half4 material, float depth) {
 	uint oct = uint(as_type<ushort>(material.a)) - 0x8400u;
 	uint2 uv = uint2(oct & 127u, oct >> 7u) >> 4u;
@@ -470,7 +488,7 @@ kernel void gi_pixel_trace(
 	bool jitterEdge = !previousVisible && valid && old.w > 0 && !guide.entity && !guide.plant && !guide.foliage &&
 	                  giStationaryViewportEdge(prev, velocity, rasterJitter, p);
 	bool usablePrevious = previousVisible || jitterEdge;
-	bool entityReject = false, hasPrevious = false;
+	bool entityReject = false, hasPrevious = false, actorEdge = false;
 	uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
 	uint last = 0, actorShadow = 0;
 	if ((p.movers.w & 1u) != 0) {
@@ -486,7 +504,8 @@ kernel void gi_pixel_trace(
 			    abs(dot(position,n)) < .25 * length(position) && all(translation == 0.) &&
 			    all(abs(float2(half2(velocity))-rasterJitter) < 1./4096.)) historyRay = xy;
 			last = previousEntity.read(historyRay).r;
-			entityReject |= (last >> 16u) != (signature >> 16u);
+			// (GI_ACTOR_SHADE: a terrain texel's bits 16-21 hold its entity marks, below; bit 31 tells an entity's history)
+			entityReject |= (GI_ACTOR_SHADE && !guide.entity ? last >> 31u : last >> 16u) != (signature >> 16u);
 			if (guide.entity) {
 				float expected = old.z / old.w, sampled = float(as_type<half>(ushort(last & 65535u)));
 				entityReject |= abs(sampled - expected) > max(1e-5, abs(expected) * .015);
@@ -821,7 +840,21 @@ kernel void gi_pixel_trace(
 	if ((p.movers.w & 1u) != 0) {
 		// Terrain uses the otherwise-unused low history bits. Reject an appearing
 		// or departing cast shadow at its reprojected receiver, including offscreen motion.
-		if (!guide.entity) {
+		if (!guide.entity && GI_ACTOR_SHADE) {
+			// An entity's shadow from a placed light carries no signature bit (its samples land on a different point of the
+			// light each frame), so it is followed by the texel's marks: bit k of the six, whether an entity blocked one of
+			// its shadow rays k + 1 frames ago (GI_ACTOR_TOUCHED). Where the shadow arrives (no mark in the six frames
+			// before, one now) or leaves (a mark last frame and in three or more of the six, none now: with several lamps
+			// in reach a texel in one lamp's umbra is marked only when that lamp is sampled) the history is cut short
+			// (GI_ACTOR_REACTIVITY);
+			// only near an entity that moved this frame (giNearMover), so a still entity's penumbra, marked on some frames
+			// and not others, keeps its history. A texel that traced nothing this frame keeps its marks.
+			uint marks = hasPrevious && !(last >> 31u) ? (last >> 16u) & 63u : 0u, now = (actorShadow & GI_ACTOR_TOUCHED) != 0;
+			if (valid && hasPrevious && youngTraced > 0 && (now ? marks == 0 : (marks & 1u) && popcount(marks) >= 3))
+				actorEdge = giNearMover(position, p);
+			signature = (actorShadow & 65535u) | ((youngTraced > 0 ? ((marks << 1) | now) & 63u : marks) << 16u);
+			if (valid && hasPrevious && !(last >> 31u) && (last & 65535u) != (actorShadow & 65535u)) entityReject = true;
+		} else if (!guide.entity) {
 			signature = actorShadow;
 			if (valid && hasPrevious && !(last >> 16u) && (last & 65535u) != actorShadow) entityReject = true;
 		}
@@ -884,6 +917,7 @@ kernel void gi_pixel_trace(
 	if (guide.plant)
 		edited = max(edited, saturate(length(bladeMotion) * 5));
 	if (guide.entity) edited = max(edited, any(abs(translation) > 1e-5) ? .6 : .25);
+	if (actorEdge) edited = max(edited, GI_ACTOR_REACTIVITY);
 	// A change to a bright distant lamp can dominate a dark receiver without a
 	// nearby geometry edit. Its inverse-square bound scales with the source
 	// change and is tested only on the frame that publishes the edited scene.

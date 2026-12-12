@@ -458,6 +458,20 @@ void giPlayerFree(GiPlayer *p) {
 uint32_t giPlayerQuads(GiPlayer *p) {
 	return p ? p->quads : 0;
 }
+bool giPlayerBox(GiPlayer *p, simd_float3 *lo, simd_float3 *hi, uint64_t *hash) {
+	if (!p || !p->count) return false;
+	simd_float3 a = simd_make_float3(INFINITY), b = simd_make_float3(-INFINITY);
+	for (uint32_t i = 0; i < p->quads * 4; i++) {
+		const float *v = (const float *)((const uint8_t *)p->vertices + (size_t)i * GI_PLAYER_STRIDE);
+		simd_float3 at = {v[0], v[1], v[2]};
+		a = simd_min(a, at);
+		b = simd_max(b, at);
+	}
+	*lo = a;
+	*hi = b;
+	*hash = giWordsHash(p->draws, p->count * sizeof(*p->draws), giWordsHash(p->vertices, (size_t)p->quads * 4 * GI_PLAYER_STRIDE, 0xcbf29ce484222325ull));
+	return true;
+}
 int giPlayerSet(GiPlayer *p, const void *vertices, uint32_t quads, const GiPlayerDrawInput *draws, uint32_t count) {
 	if (!p) return 0;
 	giPlayerClear(p);

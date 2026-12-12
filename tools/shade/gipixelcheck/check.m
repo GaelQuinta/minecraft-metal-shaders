@@ -765,6 +765,8 @@ int main(int argc, char **argv) {
 		// GI_ALSO=fixed: mcopt.shade.ptgi.test.fixed.* as the game sets it (GI_FIXED=<bits>, default 1: guideWrite), from the
 		// first allocation on (set once: the census case, roughreflect.h, turns its own bit on and off).
 		if (giAlso("fixed")) mc_gipixel_fixed(s, getenv("GI_FIXED") ? atoi(getenv("GI_FIXED")) : 1);
+		// GI_ALSO=entityshade: mcopt.shade.ptgi.test.entityShade as the game sets it (on by default there; GI_PLAYER_MOTION_ONLY sets its own)
+		if (giAlso("entityshade")) mc_gipixel_entity_shade(s, 1);
 #ifndef GI_MIRROR_MOTION_BASE
 		// GI_MIRROR_HISTORY=<frames>: the mirrors' history as the game sets it (mcopt.shade.ptgi.test.reflections.history: 8), for
 		// the cost harnesses and the cases that do not set it themselves; unset, none (the mirrors as before).
@@ -1302,6 +1304,10 @@ int main(int argc, char **argv) {
 #endif
 		if (getenv("GI_PLAYER_LIGHT_COST")) {
 			checkPlayerLightCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_MOTION_ONLY")) {
+			checkPlayerMotion(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_PLAYER_LIGHT_ONLY")) {

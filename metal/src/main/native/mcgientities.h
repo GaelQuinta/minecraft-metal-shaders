@@ -61,6 +61,8 @@ void giPlayerClear(GiPlayer *player);
 // Replaces what an earlier call this frame gave. Returns 0 and keeps nothing for an invalid set.
 int giPlayerSet(GiPlayer *player, const void *vertices, uint32_t quads, const GiPlayerDrawInput *draws, uint32_t count);
 uint32_t giPlayerQuads(GiPlayer *player);
+// The box around the kept model's vertices (camera-relative) and a hash of its vertices and draws; false with none kept.
+bool giPlayerBox(GiPlayer *player, simd_float3 *lo, simd_float3 *hi, uint64_t *hash);
 bool giPlayerBuild(GiPlayer *player, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, float side, bool measure,
                    GiPlayerFrame *frame);
 void giPlayerReleaseFrame(GiPlayerFrame *frame);
