@@ -87,13 +87,19 @@ public class GiBudgetCheck {
 			check(GiBudget.levelValue(l, GiBudget.MODELS).equals(l >= GiBudget.QUALITY ? "true" : "false"), "models from quality");
 			check(GiBudget.levelValue(l, GiBudget.PLANTS).equals(l == GiBudget.ULTRA ? "true" : "false"), "plants in ultra");
 			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++) {
-				if (k == GiBudget.GLASS_SCALE || k == GiBudget.PIXEL_SAMPLES) continue;
+				if (k == GiBudget.GLASS_SCALE || k == GiBudget.PIXEL_SAMPLES || k == GiBudget.CATCH_UP) continue;
 				String v = GiBudget.levelValue(l, k);
 				check(v.equals("true") || v.equals("false"), "switch text " + GiBudget.KNOBS[k]);
 			}
 			String glassScale = GiBudget.levelValue(l, GiBudget.GLASS_SCALE);
 			check(glassScale.equals("1") || glassScale.equals("2"), "glass scale 1 or 2");
-			check(glassScale.equals(l == GiBudget.ULTRA ? "1" : "2"), "glass mirror at half resolution below ultra");
+			check(glassScale.equals(l >= GiBudget.QUALITY ? "1" : "2"), "glass mirror at half resolution below quality");
+			// the playtest of 12 December 2026: catch-up rays in every level, on a larger share of the screen level by level;
+			// real block models and the glass mirror from balanced; every light method of the page from quality
+			check(GiBudget.levelValue(l, GiBudget.CATCH_UP).equals(new String[] {"2", "5", "10", "20"}[l - 1]), "catch-up rays 2, 5, 10, 20%");
+			check(GiBudget.levelValue(l, GiBudget.BLOCK_MODELS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "block models from balanced");
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.GLASS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "glass mirror from balanced");
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.MANY).equals(l >= GiBudget.QUALITY ? "true" : "false"), "many lights from quality");
 			// traced shafts are in no level (the mod's own volumetric light gives the same beams); the look switches and the
 			// Nether's ambient, which bring traced light in line with the mod's look, are in every level
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.SHAFTS).equals("false"), "no level turns traced shafts on");
@@ -117,7 +123,8 @@ public class GiBudgetCheck {
 			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.SCALE)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.SCALE)), "scale rises");
 			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.BOUNCES)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.BOUNCES)), "bounces rise");
 			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++)
-				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
+				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES && k != GiBudget.CATCH_UP) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
+			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.CATCH_UP)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.CATCH_UP)), "catch-up rays rise");
 		}
 		check(GiBudget.ladderIndex(100) == 0 && GiBudget.ladderIndex(45) == 2 && GiBudget.ladderIndex(10) == GiBudget.LADDER.length - 1, "ladder index");
 		// The player's 42% and 37.5% (38) sit between rungs: the first budget step lands on the rung below, the rungs keep theirs.

@@ -33,6 +33,7 @@ import java.util.Set;
  * argument; run.sh measures them with tools/shade/labelfit's font widths (fit.py).</li>
  * <li>reset: at each level every row changed, then Reset page as the footer does it: path tracing stays on, the preset stays,
  * nothing shows Custom, every row and every level knob reads the level's value.</li>
+ * <li>choose: the preset row's click gives the next preset in full, also over settings changed by hand.</li>
  * <li>follow: a row set away from the level's value and back follows the next levels and shows no Custom.</li>
  * <li>keys: each key binding's property is a row on the page (or a test property with no row, listed here), and its name is
  * translated in assets/mcopt-metal/lang.</li>
@@ -68,6 +69,7 @@ public final class GiMenuCheck {
 		texts(shown, mainItems, advancedItems, zh, dev);
 		labels(Path.of(args[0]), mainItems, advancedItems, zh);
 		reset(dev);
+		choose(dev);
 		follow(dev);
 		keys(dev);
 		System.out.println(fails == 0 ? "gimenu: all checks pass" + dev : "gimenu: " + fails + " FAIL" + dev);
@@ -306,6 +308,38 @@ public final class GiMenuCheck {
 				+ (ShadeGiQuality.custom() ? "; Custom: " + handSet() : ""));
 			resetPage();
 		}
+	}
+
+	/**
+	 * Choosing a preset gives that preset (ShadeGiPage.nextPreset, the preset row's click): at each level every row is changed
+	 * by hand, the row is clicked, and the next preset shows no Custom with every level knob at its value. None sets nothing:
+	 * there the settings stay as they were, and nothing is Custom.
+	 */
+	private static void choose(String dev) {
+		ShadeGiOptions.PATH_TRACING.set(1);
+		List<String> bad = new ArrayList<>();
+		for (int l = 0; l < LEVELS; l++) {
+			ShadeGiOptions.LEVEL.set(l);
+			frame();
+			resetPage();
+			for (ShadeOption o : ShadeGiOptions.PAGE.options()) if (o != ShadeGiOptions.BUDGET) o.set(o.defaultPos() == o.min ? o.max : o.min);
+			frame();
+			boolean custom = ShadeGiQuality.custom();
+			ShadeGiPage.nextPreset();
+			frame();
+			int level = ShadeGiQuality.level();
+			if (ShadeGiOptions.LEVEL.pos() != (l + 1) % LEVELS) bad.add("the click after " + l + " chose " + levelName());
+			if (!custom && l != LEVELS - 1) bad.add("changing every row at " + l + " did not show Custom");
+			if (ShadeGiQuality.custom()) bad.add(levelName() + " shows Custom: " + handSet());
+			for (int k = 0; k < GiBudget.KNOBS.length; k++) {
+				String want = GiBudget.levelValue(level, k), now = System.getProperty(GiBudget.KNOBS[k]);
+				if (want != null && !want.equals(now)) bad.add(levelName() + ": " + GiBudget.KNOBS[k] + "=" + now + " (level: " + want + ")");
+			}
+			if (ShadeGiOptions.PATH_TRACING.pos() != 1) bad.add("the main switch moved at " + levelName());
+		}
+		resetPage();
+		check(bad.isEmpty(), "choose: with every row changed by hand, the preset row's click gives the next preset: no Custom, every setting it sets at its value"
+			+ dev + (bad.isEmpty() ? "" : ": " + bad));
 	}
 
 	/** The knobs set by hand now, "key=value". */

@@ -172,7 +172,9 @@ final class ShadeGiQuality {
 				player[i] = GiBudget.adopt(i, now, level, now == FOUND[i]);
 				ours[i] = null;
 				// a knob the budget had lowered and the player has now set: their setting stays
-				state = GiBudget.forget(state, i == GiBudget.SCALE ? GiBudget.SCALE_STEP : i - GiBudget.FEATURE0);
+				// (only the knobs the budget lowers: the scale and the features)
+				if (i == GiBudget.SCALE) state = GiBudget.forget(state, GiBudget.SCALE_STEP);
+				else if (i >= GiBudget.FEATURE0) state = GiBudget.forget(state, i - GiBudget.FEATURE0);
 			}
 		}
 	}

@@ -19,8 +19,8 @@ import net.minecraft.network.chat.Component;
 /**
  * The Path-traced lighting page and its Advanced sub-page, laid out as the settings screen lays out every page (headers,
  * options two to a row, an odd one on the left, full-width rows for the main switch and for buttons to a page), with three
- * rows of its own on top: the preset, Hold frame rate and Back to preset. Each option a preset sets says in its tooltip what
- * the current preset gives it, and whether it was changed by hand. ShadeSettingsScreen.addOptions calls addTo for every page
+ * rows of its own on top: the preset (its tooltip says what each preset gives), Hold frame rate and Back to preset. Each
+ * option a preset sets says in its tooltip what the current preset gives it, and whether it was changed by hand. ShadeSettingsScreen.addOptions calls addTo for every page
  * while path tracing exists; it takes only these two.
  */
 final class ShadeGiPage {
@@ -184,7 +184,10 @@ final class ShadeGiPage {
 	private static OptionInstance<Integer> instance(ShadeOption o, int knob, int value, java.util.function.IntConsumer set) {
 		String cap = o.caption().replace("%", "");
 		String tip = o.tooltip();
-		OptionInstance.TooltipSupplier<Integer> tooltip = v -> Tooltip.create(Component.literal((tip == null ? "" : tip + "\n") + presetLine(o, knob, v)));
+		OptionInstance.TooltipSupplier<Integer> tooltip = v -> {
+			String line = presetLine(o, knob, v);
+			return Tooltip.create(Component.literal(tip == null ? line : line.isEmpty() ? tip : tip + "\n" + line));
+		};
 		if (o.kind == ShadeOption.Kind.SLIDER) {
 			return new OptionInstance<>(cap, tooltip, (c, v) -> Options.genericValueLabel(c, Component.literal(o.valueText(v))),
 				new OptionInstance.IntRange(o.min, o.max), value, set::accept);
@@ -195,7 +198,7 @@ final class ShadeGiPage {
 	}
 
 	private static String presetLine(ShadeOption o, int knob, int v) {
-		if (knob < 0) return t("Los presets no lo cambian.", "The presets leave it alone.");
+		if (knob < 0) return ""; // (no preset sets it: nothing to add)
 		int level = ShadeGiQuality.level();
 		if (level == GiBudget.OFF) return t("Lo elige el preset (ahora Ninguno).", "The preset sets it (now None).");
 		int given = o.defaultPos(); // (the level's value)
@@ -217,21 +220,52 @@ final class ShadeGiPage {
 		return Options.genericValueLabel(Component.literal(ShadeGiOptions.LEVEL.caption()), Component.literal(name));
 	}
 
-	/** Cycles Same as shaders, Performance .. Ultra, None; settings changed by hand stay (Back to preset undoes them). */
+	/**
+	 * What each preset gives, for the preset row's tooltip: each adds to the one before (GiBudget.LEVELS), in a player's
+	 * words. The one in effect is white, the others grey.
+	 */
+	private static Component presetTooltip() {
+		String[] lines = {
+			t("Rendimiento: rayos a un tercio de la resolución, un rebote, sin reflejos.",
+				"Performance: rays at a third of the screen's resolution, one bounce, no reflections."),
+			t("Balanceado: añade un segundo rebote, reflejos del agua y del vidrio con tu reflejo, brillos y la forma real de los bloques.",
+				"Balanced: adds a second bounce, water and glass reflections with you in them, highlights and real block shapes."),
+			t("Calidad: añade todos los reflejos con todo su detalle, mobs y objetos, luz más suave y rayos a media resolución.",
+				"Quality: adds every reflection at full detail, mobs and items, smoother light and rays at half resolution."),
+			t("Ultra: añade un tercer rebote, una escena de 96 bloques y luz rebotada en el terreno lejano.",
+				"Ultra: adds a third bounce, a 96-block scene and bounced light on distant terrain.")};
+		int level = ShadeGiQuality.level();
+		var tip = Component.literal(ShadeGiOptions.LEVEL.tooltip());
+		for (int l = GiBudget.PERFORMANCE; l <= GiBudget.ULTRA; l++)
+			tip.append(Component.literal("\n" + lines[l - GiBudget.PERFORMANCE]).withStyle(l == level ? ChatFormatting.WHITE : ChatFormatting.GRAY));
+		return tip;
+	}
+
+	/**
+	 * The preset row's click: the next of Same as shaders, Performance .. Ultra, None, and every setting the new preset sets
+	 * goes to its value, also those changed by hand before (a preset chosen is that preset; Custom shows only after a later
+	 * change). None sets nothing, so there the settings stay as they are.
+	 */
+	static void nextPreset() {
+		if (!ShadeGiQuality.on()) { // (levels switched off by mcopt.shade.ptgi.test.presets=false: a click turns them on)
+			System.clearProperty(ShadeGiQuality.KEY);
+			ShadeSettings.changed(ShadeGiQuality.KEY, null);
+		} else {
+			ShadeOption l = ShadeGiOptions.LEVEL;
+			l.set(l.pos() == l.max ? l.min : l.pos() + 1);
+		}
+		if (ShadeGiQuality.level() != GiBudget.OFF) ShadeGiQuality.backToPreset();
+		else ShadeGiQuality.refresh();
+	}
+
+	/** Cycles the presets (nextPreset). */
 	private static final class PresetRow extends Button.Plain {
 		PresetRow(ShadeSettingsScreen screen) {
 			super(0, 0, BIG_WIDTH, DEFAULT_HEIGHT, presetLabel(), b -> {
-				if (!ShadeGiQuality.on()) { // (levels switched off by mcopt.shade.ptgi.test.presets=false: a click turns them on)
-					System.clearProperty(ShadeGiQuality.KEY);
-					ShadeSettings.changed(ShadeGiQuality.KEY, null);
-				} else {
-					ShadeOption l = ShadeGiOptions.LEVEL;
-					l.set(l.pos() == l.max ? l.min : l.pos() + 1);
-				}
-				ShadeGiQuality.refresh();
+				nextPreset();
 				screen.reopen(); // the rows below show the values they were built with
 			}, DEFAULT_NARRATION);
-			setTooltip(Tooltip.create(Component.literal(ShadeGiOptions.LEVEL.tooltip())));
+			setTooltip(Tooltip.create(presetTooltip()));
 		}
 
 		@Override

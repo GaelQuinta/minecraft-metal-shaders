@@ -434,12 +434,15 @@ public final class ShadePixelGi {
 	static final String YOUNG_BUDGET = YOUNG_PATHS + ".budget";
 
 	/**
-	 * The young paths' mode: off when the page's row says off; else as YOUNG_PATHS says when it is set (true: 3); else both
-	 * parts (3, as true) when the row holds a budget, and off when nothing is set (the default).
+	 * The young paths' mode. The budget decides (the page's row, and every preset gives one: GiBudget.CATCH_UP): off when it
+	 * says off, both parts (3) when it holds a percentage. YOUNG_PATHS only picks a mode when it turns them on (true: 3; 1 or
+	 * 2: one part alone), with or without a budget; false or 0 there decides nothing (so a page reset, which writes false,
+	 * leaves the preset's budget in charge; to switch them off set the budget to off). Nothing set: off.
 	 */
 	static int youngPaths() {
 		if ("off".equals(Live.s(YOUNG_BUDGET, null))) return 0;
-		if (System.getProperty(YOUNG_PATHS) != null) return Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
+		int mode = Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
+		if (mode != 0) return mode;
 		return Float.isNaN(Live.f(YOUNG_BUDGET, Float.NaN)) ? 0 : 3;
 	}
 	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light

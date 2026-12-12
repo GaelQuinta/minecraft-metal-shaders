@@ -60,14 +60,14 @@ final class ShadeGiOptions {
 	// ---- preset and frame budget (ShadeGiQuality, GiBudget): the row on top of the page is ShadeGiPage's, these hold the values
 	/** The traced level: As preset follows the shader preset (ShadeOptions.PRESET, by its names); None leaves every setting to you. */
 	static final ShadeOption LEVEL = choice(ShadeGiQuality.LEVEL, "Preset", "Preset",
-		"Igual que los shaders sigue el preset de los shaders. Elige juntos la resolución, los rebotes, el tamaño de la escena y los efectos; lo que cambies tú mismo se queda como lo dejaste (Personalizado).",
-		"Same as shaders follows the shader preset. Sets resolution, bounces, scene size and effects together; anything you change yourself stays as you left it (Custom).",
+		"Elige juntos la resolución de rayos, los rebotes, el tamaño de la escena y los efectos. Igual que los shaders sigue el preset de los shaders. Elegir un preset aplica todos sus valores; si después cambias alguno, aquí dice Personalizado.",
+		"Sets ray resolution, bounces, scene size and effects together. Same as shaders follows the shader preset. Choosing a preset applies all of its values; change one afterwards and this reads Custom.",
 		new String[] {"auto", "performance", "balanced", "quality", "ultra", "off"},
 		new String[] {"Igual que los shaders", "Rendimiento", "Balanceado", "Calidad", "Ultra", "Ninguno"},
 		new String[] {"Same as shaders", "Performance", "Balanced", "Quality", "Ultra", "None"}, () -> 0);
 	static final ShadeOption BUDGET = ShadeOption.toggle(ShadeGiQuality.BUDGET, "Mantener FPS", "Hold frame rate",
-		"Si los FPS bajan de Mantener en, baja primero la resolución y luego quita el efecto más caro; los devuelve cuando sobra tiempo.",
-		"When the frame rate falls under Hold at, lowers the resolution first, then turns off the costliest effect; puts them back when there is time to spare.",
+		"Si los FPS bajan de Mantener en, baja primero la resolución de rayos y luego quita el efecto más caro; los devuelve cuando sobra tiempo.",
+		"When the frame rate falls under Hold at, lowers the ray resolution first, then turns off the costliest effect; puts them back when there is time to spare.",
 		false);
 	/** Its own target (GiBudget.TARGETS; not the shaders' Target FPS, 120 at two presets): read live, as the budget reads it. */
 	static final ShadeOption BUDGET_FPS = choice(ShadeGiQuality.BUDGET_FPS, "Mantener en", "Hold at",
@@ -78,7 +78,7 @@ final class ShadeGiOptions {
 	// ---- Quality
 	// (38 is 3/8 and 42 is 5/12 of each axis: ShadePixelGi.TraceScale)
 	static final String[] SCALES = new String[] {"auto", "25", "33", "38", "40", "42", "50", "100"};
-	static final ShadeOption SCALE = choice("mcopt.shade.ptgi.scale", "Resolución", "Resolution",
+	static final ShadeOption SCALE = choice("mcopt.shade.ptgi.scale", "Resolución de rayos", "Ray resolution",
 		"La rejilla de trazado: la parte de la pantalla que se traza en cada eje. Más alta = luz más nítida y más lenta. Auto busca unos 500 000 píxeles trazados.",
 		"The trace grid: the share of the screen traced on each axis. Higher = sharper light and slower. Auto aims at about 500,000 traced pixels.",
 		SCALES, new String[] {"Auto", "25%", "33%", "37,5%", "40%", "42%", "50%", "100%"},
@@ -88,8 +88,8 @@ final class ShadeGiOptions {
 	// beside the ray resolution only with the developer switch or while its property is set (ShadeGiPage); read live.
 	static final String[] BOUNCE_SCALES = new String[] {"100", "50", "25", "11", "6"};
 	static final ShadeOption BOUNCE_SCALE = choice(ShadePixelGi.BOUNCE_SCALE, "Resolución del rebote", "Bounce light resolution",
-		"Prueba. Parte de los puntos trazados que trazan también la luz rebotada en cada fotograma; los demás la toman de sus vecinos de la misma superficie. La luz directa sigue la Resolución. Menos = más rápido y un rebote algo más suave.",
-		"Trial. Share of the traced points that also trace bounced light each frame; the others take it from their neighbours on the same surface. Direct light keeps the Resolution. Lower = faster and slightly softer bounced light.",
+		"Prueba. Parte de los puntos trazados que trazan también la luz rebotada en cada fotograma; los demás la toman de sus vecinos de la misma superficie. La luz directa sigue la Resolución de rayos. Menos = más rápido y un rebote algo más suave.",
+		"Trial. Share of the traced points that also trace bounced light each frame; the others take it from their neighbours on the same surface. Direct light keeps the Ray resolution. Lower = faster and slightly softer bounced light.",
 		BOUNCE_SCALES, new String[] {"Total", "50%", "25%", "11%", "6%"}, new String[] {"Full", "50%", "25%", "11%", "6%"}, () -> 0);
 	static final ShadeOption BOUNCES = num("mcopt.shade.ptgi.bounces", "Rebotes", "Bounces",
 		"Cuántas veces rebota la luz. Más = salas más llenas de luz y más lento.", "How many times light bounces. More = fuller rooms and slower.", 1, 8,
@@ -167,14 +167,16 @@ final class ShadeGiOptions {
 	 * Catch-up rays: the young paths (ShadePixelGi.youngPaths: more rays where the history is young, and settled texels skipping
 	 * frames) and their budget as one row that is always shown. It stores the choice in the budget's key
 	 * (mcopt.shade.ptgi.test.youngPaths.budget: off, or the percentage, 0 for no limit), so the saved budget and a set
-	 * mcopt.shade.ptgi.test.youngPaths keep working; Off, the default, is the young paths off as before. Read live: no pipeline
+	 * mcopt.shade.ptgi.test.youngPaths keep working; Off is the young paths off as before. The budget is a level knob
+	 * (GiBudget.CATCH_UP: 2, 5, 10 and 20% from Performance to Ultra), so the row follows the preset. Read live: no pipeline
 	 * is rebuilt (GiWarmUp builds both states), the lighting history is kept. Laid out through CATCH_UP_ROW.
 	 */
 	static final String[] YOUNG_BUDGETS = new String[] {"off", "2", "5", "10", "20", "0"};
 	static final ShadeOption CATCH_UP = choice(ShadePixelGi.YOUNG_BUDGET, "Rayos de refuerzo", "Catch-up rays",
 		"Más rayos donde la vista acaba de cambiar, en hasta este porcentaje de la pantalla (de su área) en cada cuadro. Más = más limpio y más lento al girar.",
 		"More rays where the view just changed, on up to this percentage of the screen (of its area) each frame. Higher = cleaner and slower while turning.",
-		YOUNG_BUDGETS, new String[] {"No", "2%", "5%", "10%", "20%", "Sin límite"}, new String[] {"Off", "2%", "5%", "10%", "20%", "No limit"}, () -> 0);
+		YOUNG_BUDGETS, new String[] {"No", "2%", "5%", "10%", "20%", "Sin límite"}, new String[] {"Off", "2%", "5%", "10%", "20%", "No limit"},
+		preset(GiBudget.CATCH_UP, YOUNG_BUDGETS, 0));
 
 	/**
 	 * A row that shows and sets more than one property as one choice (ShadeGiPage): option gives its texts and is what a reset
@@ -184,10 +186,12 @@ final class ShadeGiOptions {
 	record Merged(ShadeOption option, int knob, IntSupplier get, IntConsumer set) {
 	}
 
-	static final Merged CATCH_UP_ROW = new Merged(CATCH_UP, -1, ShadeGiOptions::catchUpPos, ShadeGiOptions::setCatchUp);
+	static final Merged CATCH_UP_ROW = new Merged(CATCH_UP, GiBudget.CATCH_UP, ShadeGiOptions::catchUpPos, ShadeGiOptions::setCatchUp);
 
 	/** Catch-up rays as in effect: Off while the young paths are off, else their budget (No limit at 0, else the nearest listed). */
 	private static int catchUpPos() {
+		// nothing set (path tracing off, so the level has not written its budget): what the preset gives
+		if (System.getProperty(ShadePixelGi.YOUNG_BUDGET) == null && ShadePixelGi.youngPaths() == 0) return CATCH_UP.defaultPos();
 		if (ShadePixelGi.youngPaths() == 0) return 0;
 		float budget = Live.f(ShadePixelGi.YOUNG_BUDGET, 0f);
 		int at = YOUNG_BUDGETS.length - 1;
@@ -202,18 +206,21 @@ final class ShadeGiOptions {
 	}
 
 	/**
-	 * The row's choice into the budget's key; a set mcopt.shade.ptgi.test.youngPaths goes when the row says Off (so that Off
-	 * stays after a restart) or when it holds the young paths off (so that the row's budget takes effect).
+	 * The row's choice into the budget's key; a set mcopt.shade.ptgi.test.youngPaths goes with it (the budget decides alone
+	 * from then on, and no saved line of an older build stays behind).
 	 */
 	private static void setCatchUp(int p) {
 		CATCH_UP.set(p);
-		if (System.getProperty(ShadePixelGi.YOUNG_PATHS) != null && (p == 0 || ShadePixelGi.youngPaths() == 0)) {
+		if (System.getProperty(ShadePixelGi.YOUNG_PATHS) != null) {
 			System.clearProperty(ShadePixelGi.YOUNG_PATHS);
 			ShadeSettings.changed(ShadePixelGi.YOUNG_PATHS, null);
 		}
 	}
 
-	/** The young paths' own switch (off by default), part of Catch-up rays. */
+	/**
+	 * The young paths' own switch (off by default: it only picks a mode when on, ShadePixelGi.youngPaths), part of Catch-up
+	 * rays, so that "Reset page" takes a saved one away.
+	 */
 	static final ShadeOption YOUNG_PATHS_PART = ShadeOption.toggle(ShadePixelGi.YOUNG_PATHS, CATCH_UP.es, CATCH_UP.en, CATCH_UP.tipEs, CATCH_UP.tipEn, false);
 
 	/**
@@ -298,12 +305,12 @@ final class ShadeGiOptions {
 		"Tu cuerpo tapa y rebota la luz trazada. Coste bajo, como un modelo trazado.",
 		"Your body blocks and bounces traced light. Low cost, like one traced model.", GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT, false);
 	/**
-	 * Real block models (ShadeGiArchitecture.REAL_MODELS, off by default and in no level): read live, the near scene's sections
+	 * Real block models (ShadeGiArchitecture.REAL_MODELS, a level knob: on from Balanced): read live, the near scene's sections
 	 * are built again with it, no pipeline changes.
 	 */
-	static final ShadeOption REAL_MODELS = ShadeOption.toggle(ShadeGiArchitecture.REAL_MODELS, "Modelos de bloques", "Block models",
+	static final ShadeOption REAL_MODELS = toggle(ShadeGiArchitecture.REAL_MODELS, "Modelos de bloques", "Block models",
 		"Camas, cofres, estanterías, atriles y otros bloques con forma se trazan con su forma real en vez de una caja. Puede costar algo de FPS.",
-		"Beds, chests, shelves, lecterns and other shaped blocks are traced by their real shape instead of a box. May cost some FPS.", false);
+		"Beds, chests, shelves, lecterns and other shaped blocks are traced by their real shape instead of a box. May cost some FPS.", GiBudget.BLOCK_MODELS, false);
 
 	// ---- Sky and atmosphere
 	static final ShadeOption SHAFTS = toggle("mcopt.shade.ptgi.test.shafts", "Rayos de luz", "Light shafts",
