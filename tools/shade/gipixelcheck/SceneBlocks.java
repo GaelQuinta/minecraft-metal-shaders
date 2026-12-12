@@ -80,8 +80,12 @@ public final class SceneBlocks {
 			}
 		});
 	}
-	/** A model's quads and why bake() would reject them (null: it would bake them). */
-	record Model(int quads, String why) {}
+	/**
+	 * A model's quads and why bake() would reject them (null: it would bake them); axisFaced: a quad the raster lights as a
+	 * block face (its normal within 25.8 degrees of an axis: unturned, along its element's rotation axis, or turned by 25.8
+	 * degrees or less), as ShadeGiArchitecture.axisFaced finds on the baked model.
+	 */
+	record Model(int quads, String why, boolean axisFaced) {}
 	private static final Map<String, Model> modelInfo = new HashMap<>();
 	private static Model model(String id) {
 		return modelInfo.computeIfAbsent(path(id), m -> {
@@ -96,23 +100,29 @@ public final class SceneBlocks {
 						textures.putIfAbsent(t.getKey(), t.getValue().isJsonPrimitive() ? t.getValue().getAsString() : "");
 				at = o.has("parent") ? path(o.get("parent").getAsString()) : null;
 			}
-			if (elements == null || elements.isEmpty()) return new Model(0, null);
+			if (elements == null || elements.isEmpty()) return new Model(0, null, false);
 			int quads = 0;
 			String why = null;
+			boolean axisFaced = false;
 			for (JsonElement e : elements) {
 				JsonObject element = e.getAsJsonObject();
 				// (a rotated element's quads off its rotation axis bake as tilted record pairs, ShadeGiArchitecture.TILTED: two records)
 				String turned = null;
+				boolean steep = false;
 				if (element.has("rotation")) {
 					JsonObject rotation = element.getAsJsonObject("rotation");
-					if (rotation.has("angle") && rotation.get("angle").getAsDouble() % 90 != 0 && rotation.has("axis"))
+					if (rotation.has("angle") && rotation.get("angle").getAsDouble() % 90 != 0 && rotation.has("axis")) {
 						turned = rotation.get("axis").getAsString();
+						double angle = Math.abs(rotation.get("angle").getAsDouble()) % 90;
+						steep = Math.cos(Math.toRadians(Math.min(angle, 90 - angle))) < .9;
+					}
 				}
 				if (!element.has("faces")) continue;
 				for (var f : element.getAsJsonObject("faces").entrySet()) {
 					String side = f.getKey();
 					String along = side.equals("up") || side.equals("down") ? "y" : side.equals("north") || side.equals("south") ? "z" : "x";
 					quads += turned != null && !turned.equals(along) ? 2 : 1;
+					axisFaced |= turned == null || turned.equals(along) || !steep;
 					JsonObject face = f.getValue().getAsJsonObject();
 					// (tinted quads bake once per tint colour, their texels times it)
 					String texture = face.has("texture") ? face.get("texture").getAsString() : "";
@@ -120,7 +130,7 @@ public final class SceneBlocks {
 					if (!texture.isEmpty() && alpha(texture) == 2 && why == null) why = "translucent quads";
 				}
 			}
-			return new Model(quads, why);
+			return new Model(quads, why, axisFaced);
 		});
 	}
 	private static boolean matches(BlockState s, String key) {
@@ -226,7 +236,8 @@ public final class SceneBlocks {
 					for (float v : body) inside &= v >= 0 && v <= 1;
 					emitterBody |= s.getLightEmission() > 0;
 					glassBody |= block instanceof StainedGlassPaneBlock || block == Blocks.GLASS || block instanceof TransparentBlock;
-				} else c = "out: " + reason(s);
+				} else if (ShadeGiArchitecture.walkThrough(s)) c = "walked through: its own model where it has a block face";
+				else c = "out: " + reason(s);
 				states.computeIfAbsent(c, k -> new int[1])[0]++;
 				blocks.computeIfAbsent(c, k -> new TreeSet<>()).add(name.replace("minecraft:", ""));
 			}
@@ -340,11 +351,14 @@ public final class SceneBlocks {
 		long registry = 0;
 		int largest = 0;
 		boolean emitterBaked = false, glassBaked = false;
-		TreeSet<String> lost = new TreeSet<>();
+		TreeSet<String> lost = new TreeSet<>(), walkedBaked = new TreeSet<>(), walkedOut = new TreeSet<>(),
+			walkedSteep = new TreeSet<>();
+		boolean walkedWrong = false;
 		for (Block block : BuiltInRegistries.BLOCK) {
 			String name = BuiltInRegistries.BLOCK.getKey(block).getPath();
 			for (BlockState s : block.getStateDefinition().getPossibleStates()) {
 				String c;
+				boolean walkFaced = false;
 				if (s.isAir()) c = "air";
 				else if (s.isSolidRender()) c = "cube";
 				else if (block instanceof LeavesBlock) c = "kept: leaf";
@@ -355,16 +369,21 @@ public final class SceneBlocks {
 					List<String> models = models(s, name);
 					int quads = 0;
 					String why = null;
+					boolean axisFaced = false;
 					for (String m : models) {
 						Model info = model(m);
 						quads += info.quads();
+						axisFaced |= info.axisFaced();
 						if (why == null) why = info.why();
 					}
+					walkFaced = axisFaced;
+					boolean walk = ShadeGiArchitecture.walkThrough(s) && axisFaced;
 					if (why == null && quads > 96) why = "more than 96 quads";
 					boolean body = ShadeChunkGi.body(s, true).length > 0, shape = ShadeChunkGi.shape(s, empty, BlockPos.ZERO).length > 0;
 					String fallback = shape ? "shape boxes" : body ? "body" : "nothing";
 					// Traced with the switch off: shape boxes, a body, or (a block of supports()) its baked model.
-					boolean off = shape || ShadeChunkGi.body(s).length > 0 || (ShadeGiArchitecture.supports(s) && quads > 0 && why == null);
+					boolean off = shape || ShadeChunkGi.body(s).length > 0 ||
+						((ShadeGiArchitecture.supports(s) || walk) && quads > 0 && why == null);
 					boolean on = (quads > 0 && why == null) || shape || body;
 					// A block its renderer draws, wholly or in part (a bell's bell): its entity model (ShadeGiEntityModels).
 					String entity = null;
@@ -398,6 +417,14 @@ public final class SceneBlocks {
 				}
 				outcome.computeIfAbsent(c, k -> new int[1])[0]++;
 				names.computeIfAbsent(c, k -> new TreeSet<>()).add(name);
+				// Walked-through blocks with a block face (ShadeGiArchitecture.walkThrough, axisFaced) bake as here with the switch
+				// off too; those of steeper quads alone (plant guides, already traced) stay out.
+				if (ShadeGiArchitecture.walkThrough(s) && !walkFaced) walkedSteep.add(name);
+				else if (ShadeGiArchitecture.walkThrough(s)) {
+					(c.equals("baked") ? walkedBaked : walkedOut).add(name + (c.equals("baked") ? "" : " (" + c + ")"));
+					walkedWrong |= s.getLightEmission() > 0 || ShadeGiMaterials.glassKind(s) != 0 || !s.getFluidState().isEmpty() ||
+						s.canBeReplaced() || !s.getCollisionShape(empty, BlockPos.ZERO).isEmpty();
+				}
 			}
 		}
 		System.out.println("\nrealModels (mcopt.shade.ptgi.test.realModels on), by outcome:");
@@ -432,6 +459,17 @@ public final class SceneBlocks {
 			"redstone_wire", "leaf_litter", "stonecutter", "bamboo",
 			"lectern", "candle", "oak_wall_hanging_sign", "potted_poppy", "azalea", "big_dripleaf", "pointed_dripstone", "oak_sign"})
 			check(names.getOrDefault("baked", new TreeSet<>()).contains(n), n + " is traced as its own model with realModels");
+		// Walked-through blocks: traced as their own models with realModels off too (their faces receivers, not raster-lit).
+		System.out.println("\nwalked through, traced as their own models with realModels off too: " + String.join(" ", walkedBaked));
+		System.out.println("\nwalked through, but their model does not bake (they stay out): " + String.join(" ", walkedOut));
+		System.out.println("\nwalked through, steeper quads alone (plant guides; they stay out): " + String.join(" ", walkedSteep));
+		check(!walkedWrong, "no walked-through block is a light source, glass, wet, replaceable or has a collision shape");
+		for (String n : new String[] {"oak_sign", "oak_wall_sign", "acacia_sign", "acacia_wall_sign", "oak_hanging_sign",
+			"rail", "powered_rail", "redstone_wire", "lever", "tripwire_hook"})
+			check(walkedBaked.contains(n), n + " is traced as its own model with realModels off");
+		for (String n : new String[] {"vine", "glow_lichen", "leaf_litter", "white_banner", "poppy", "torch", "short_grass", "seagrass",
+			"cobweb", "sugar_cane", "brain_coral", "red_mushroom"})
+			check(!walkedBaked.contains(n), n + " is not taken as a walked-through model");
 	}
 
 	// The vanilla renderer-drawn blocks the entity model table leaves out on purpose: banners reach about two blocks, past the

@@ -23,7 +23,7 @@ final class GiBudget {
 	// ---- knobs and levels ----------------------------------------------------------------------------------------------
 	/** The knobs a level sets, by index into KNOBS. Literal keys: GiTestKey and ShadeFarGi hold the same strings. */
 	static final int SCALE = 0, BOUNCES = 1, RANGE = 2, DISTANT = 3, GLASS_SCALE = 4, PIXEL_SAMPLES = 5, MOVING = 6, CONDUCTORS = 7, POLISHED = 8,
-		MODELS = 9, PLANTS = 10, CATCH_UP = 11, BLOCK_MODELS = 12, FEATURE0 = 13;
+		MODELS = 9, PLANTS = 10, CATCH_UP = 11, BLOCK_MODELS = 12, LIGHT_CACHE = 13, FEATURE0 = 14;
 	/** Features, the phase 2 test switches (on or off): KNOBS[FEATURE0 + f]. */
 	static final int WATER = 0, GLASS = 1, PLAYER = 2, HIGHLIGHTS = 3, ROUGH = 4, SHAFTS = 5, ENTITIES = 6, PAIRED = 7, MANY = 8, FAR = 9,
 		MATERIALS = 10, DIMENSIONS = 11, PLAYER_LIGHT = 12, LOOK_SKY = 13, LOOK_LAMPS = 14, LOOK_CLOUD_SUN = 15, BOUNCE_REUSE = 16, FEATURES = 17;
@@ -32,8 +32,9 @@ final class GiBudget {
 		// what the page's earlier quality row set (rays per pixel, held lights, metal bounces, polished metals, models, plants)
 		"mcopt.shade.ptgi.pixelSamples", "mcopt.shade.ptgi.movingLights", "mcopt.shade.ptgi.conductors", "mcopt.shade.ptgi.reflections",
 		"mcopt.shade.ptgi.entityGeometry", "mcopt.shade.ptgi.meadow",
-		// catch-up rays' budget in percent of the screen (ShadePixelGi.YOUNG_BUDGET) and real block models (ShadeGiArchitecture.REAL_MODELS)
-		"mcopt.shade.ptgi.test.youngPaths.budget", "mcopt.shade.ptgi.test.realModels",
+		// catch-up rays' budget in percent of the screen (ShadePixelGi.YOUNG_BUDGET), real block models
+		// (ShadeGiArchitecture.REAL_MODELS) and the light cache with its bounce part (ShadePixelGi.LIGHT_CACHE)
+		"mcopt.shade.ptgi.test.youngPaths.budget", "mcopt.shade.ptgi.test.realModels", "mcopt.shade.ptgi.test.lightCache",
 		"mcopt.shade.ptgi.test.reflections", "mcopt.shade.ptgi.test.reflections.glass", "mcopt.shade.ptgi.test.reflections.player",
 		"mcopt.shade.ptgi.test.highlights", "mcopt.shade.ptgi.test.roughReflections", "mcopt.shade.ptgi.test.shafts",
 		"mcopt.shade.ptgi.test.entityLights", "mcopt.shade.ptgi.test.pairedBounceLights", "mcopt.shade.ptgi.test.manyLights",
@@ -86,7 +87,8 @@ final class GiBudget {
 	 * <p>Set after the playtest of 12 December 2026 (M4 Pro; the frame rates are that playtest's impressions at a 1728x1084
 	 * world raster, not measurements): each level adds to the one before. Performance: a third of the raster per axis, one
 	 * bounce, no reflections, catch-up rays on 2% of the screen (about 70 fps). Balanced: 40%, water and glass mirrors with the
-	 * player in them, highlights, real block models, catch-up rays 5% (about 45 fps, "quite playable"). Quality: 50%, every
+	 * player in them, highlights, real block models, the light cache (no fault seen with it in that playtest; with its
+	 * bounce part it cost less than the trace without it in the game), catch-up rays 5% (about 45 fps, "quite playable"). Quality: 50%, every
 	 * reflection with the glass mirror at full detail, every light method of the page (many lights included, 1.09-1.29 times the
 	 * trace), catch-up rays 10% (about 30 fps). Ultra: three bounces, the 96 block scene, distant bounce light with the seamless
 	 * edge, catch-up rays 20% (about 20 fps).
@@ -94,23 +96,23 @@ final class GiBudget {
 	private static final String[][] LEVELS = {
 		null,
 		// scale bounces range distant glassScale | pixelSamples movingLights conductors reflections entityGeometry meadow
-		//   | catch-up rays' budget, block models
+		//   | catch-up rays' budget, block models, light cache
 		//   | water glass player highlights rough shafts entities paired many far
 		//   | materials dimensions playerInLight look.sky look.lamps look.cloudSun bounceReuse
 		{"33", "1", "64", "false", "2", "1", "false", "false", "false", "false", "false",
-			"2", "false",
+			"2", "false", "false",
 			"false", "false", "false", "false", "false", "false", "false", "false", "false", "false",
 			"false", "true", "false", "true", "true", "false", "false"},
 		{"40", "2", "64", "false", "2", "1", "true", "true", "false", "false", "false",
-			"5", "true",
+			"5", "true", "true",
 			"true", "true", "true", "true", "false", "false", "true", "false", "false", "false",
 			"false", "true", "true", "true", "true", "false", "false"},
 		{"50", "2", "64", "false", "1", "1", "true", "true", "true", "true", "false",
-			"10", "true",
+			"10", "true", "true",
 			"true", "true", "true", "true", "true", "false", "true", "true", "true", "false",
 			"true", "true", "true", "true", "true", "true", "true"},
 		{"50", "3", "96", "true", "1", "1", "true", "true", "true", "true", "true",
-			"20", "true",
+			"20", "true", "true",
 			"true", "true", "true", "true", "true", "false", "true", "true", "true", "true",
 			"true", "true", "true", "true", "true", "true", "true"}};
 

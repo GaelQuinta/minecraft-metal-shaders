@@ -98,6 +98,7 @@ public class GiBudgetCheck {
 			// real block models and the glass mirror from balanced; every light method of the page from quality
 			check(GiBudget.levelValue(l, GiBudget.CATCH_UP).equals(new String[] {"2", "5", "10", "20"}[l - 1]), "catch-up rays 2, 5, 10, 20%");
 			check(GiBudget.levelValue(l, GiBudget.BLOCK_MODELS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "block models from balanced");
+			check(GiBudget.levelValue(l, GiBudget.LIGHT_CACHE).equals(l >= GiBudget.BALANCED ? "true" : "false"), "light cache from balanced");
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.GLASS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "glass mirror from balanced");
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.MANY).equals(l >= GiBudget.QUALITY ? "true" : "false"), "many lights from quality");
 			// traced shafts are in no level (the mod's own volumetric light gives the same beams); the look switches and the

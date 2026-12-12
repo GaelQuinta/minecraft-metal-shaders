@@ -307,7 +307,7 @@ final class ShadeChunkGi {
 				modeled = plantFaces + model.count() <= MAX_PLANT_QUADS_PER_SECTION;
 				if (modeled)
 					plantFaces += model.count();
-			} else if (modeled && realModels) {
+			} else if (modeled && (realModels || ShadeGiArchitecture.walkThrough(block))) {
 				modeled = modelFaces + model.count() <= MAX_MODEL_FACES_PER_SECTION;
 				if (modeled)
 					modelFaces += model.count();
@@ -429,7 +429,8 @@ final class ShadeChunkGi {
 	 * once per state, in the empty world at the origin with the random offset taken out (a pointed dripstone's or bamboo's
 	 * offset is added back per cell), so the cache holds for every position. The material is the model's, as for the
 	 * shapes above (ShadeGiMaterials.write). Out, as before: blocks a player walks through (flowers, signs, banners, rails,
-	 * redstone dust, levers: no collision shape, and their outlines are selection boxes, not their bodies), light sources
+	 * redstone dust, levers: no collision shape, and their outlines are selection boxes, not their bodies; those with a model of
+	 * their own, ShadeGiArchitecture.walkThrough, are traced as that model instead), light sources
 	 * (a non-cube emitter's light is a point at its cell's centre, which its own box would hide), liquids, a non-cube
 	 * block with no model in the terrain (barriers, moving pistons), see-through full cubes (glass, ice, leaves, grates,
 	 * spawners, slime and honey: a full outline on a block that does not occlude; closed shulker boxes are kept), bars and

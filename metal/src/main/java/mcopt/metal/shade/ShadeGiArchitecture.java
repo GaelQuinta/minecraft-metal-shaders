@@ -85,22 +85,71 @@ final class ShadeGiArchitecture {
 		return !ShadeFoliage.rootedPlant(state) && !ShadeChunkGi.glassLike(state) && ShadeGiMaterials.glassKind(state) == 0 &&
 			!ShadeGiMaterials.water(state);
 	}
+	private static final Map<BlockState, Boolean> walked = new java.util.concurrent.ConcurrentHashMap<>();
+	/**
+	 * A block the terrain draws with a model that the trace would otherwise leave out entirely: one a player walks through (no
+	 * collision shape, so no shape boxes and no body: a sign's board, a hanging sign, a rail, redstone dust, a lever), of
+	 * candidate()'s kinds (no light source, liquid, leaves, rooted plant or glass), dry, and not a growth the game lets a
+	 * placed block replace (vines, roots, lichen, leaf litter, which stay as they are). One whose model has a quad the raster
+	 * lights as a block face (axisFaced) is traced as its own model whatever realModels says, tilted quads included, exactly
+	 * as realModels traces it. Left out, its faces were no receivers
+	 * (giTerrainReceiver: the cell behind them is open), so they kept the raster's untraced light: a sign's board, which the
+	 * game draws as a terrain model since its renderer draws only the text, glowed at the lamp's full block light in a dark room
+	 * whose walls and floor took the traced light. A model that cannot be baked stays out as before.
+	 */
+	static boolean walkThrough(BlockState state) {
+		return walked.computeIfAbsent(state, s -> {
+			try {
+				return candidate(s) && !supports(s) && s.getFluidState().isEmpty() && !s.canBeReplaced() &&
+					ShadeGiEntityModels.pieces(s) == null &&
+					s.getCollisionShape(net.minecraft.world.level.EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty();
+			} catch (RuntimeException needsWorld) {
+				return false;
+			}
+		});
+	}
+	private static final Map<BlockState, Boolean> axisFaced = new java.util.concurrent.ConcurrentHashMap<>();
+	/**
+	 * Whether a state's terrain model has a quad the raster lights as a block face (terrain_own.metal: its normal within 25.8
+	 * degrees of an axis, snapped to it). Only those fail giTerrainReceiver in an open cell; a model of steeper quads alone (a
+	 * crossed plant, sugar cane, a cobweb) has a plant's guide, already traced, and stays out of the trace as before.
+	 */
+	private static boolean axisFaced(BlockState state) {
+		return axisFaced.computeIfAbsent(state, s -> {
+			List<BlockStateModelPart> list = new ArrayList<>();
+			Minecraft.getInstance().getModelManager().getBlockStateModelSet().get(s).collectParts(RandomSource.create(0), list);
+			for (BlockStateModelPart part : list)
+				for (int i = 0; i <= DIRECTIONS.length; i++)
+					for (BakedQuad q : part.getQuads(i == DIRECTIONS.length ? null : DIRECTIONS[i])) {
+						var a = new org.joml.Vector3f(q.position(1)).sub(q.position(0));
+						var n = new org.joml.Vector3f(q.position(2)).sub(q.position(0)).cross(a);
+						float length = n.length();
+						if (length > 1e-12f && Math.max(Math.abs(n.x), Math.max(Math.abs(n.y), Math.abs(n.z))) >= .9f * length) return true;
+					}
+			return false;
+		});
+	}
 	static Template get(BlockState state, BlockPos pos, boolean architecture, boolean meadow, boolean realModels) {
 		return get(state, pos, null, architecture, meadow, realModels);
 	}
 	static Template get(BlockState state, BlockPos pos, net.minecraft.client.multiplayer.ClientLevel level, boolean architecture,
 						boolean meadow, boolean realModels) {
-		tilted = realModels;
 		boolean plant = meadow && ShadeFoliage.rootedPlant(state) && state.getFluidState().isEmpty() &&
 						state.getLightEmission() == 0;
-		if (!plant && (!architecture || !(supports(state) || (realModels && candidate(state)))))
+		// (a walked-through block bakes as realModels bakes it, tilted quads and tint included, with the switch on or off, so
+		// its templates are the same under both)
+		boolean walk = !plant && architecture && !realModels && walkThrough(state) && axisFaced(state);
+		tilted = realModels || walk;
+		if (!plant && (!architecture || !(supports(state) || ((realModels || walk) && candidate(state)))))
 			return EMPTY;
 		Template previous = fixed.get(state);
 		if (previous != null) return previous;
 		try {
-			Template t = selected(state, pos, plant, realModels ? level : null);
+			Template t = selected(state, pos, plant, realModels || walk ? level : null);
 			if (realModels && t.why() != null && logged.add(state.getBlock()))
 				System.out.println("[mcopt] PTGI real models: " + state.getBlock() + " keeps its outline boxes: " + t.why());
+			if (walk && t.why() != null && logged.add(state.getBlock()))
+				System.out.println("[mcopt] PTGI: " + state.getBlock() + " stays out of the traced scene: " + t.why());
 			return t;
 		} catch (RuntimeException unavailable) {
 			// A procedural or incomplete resource-pack model can still use the known voxel shape.
@@ -428,6 +477,7 @@ final class ShadeGiArchitecture {
 	static int count() { return count; }
 	static void clear() {
 		fixed.clear(); templates.clear(); tintIndices.clear(); entityTextures.clear(); parts.clear(); count = 0; logged.clear(); fullLogged = false;
+		axisFaced.clear();
 		if (surfaces != null) { MemoryUtil.memFree(surfaces); surfaces = null; }
 	}
 	private ShadeGiArchitecture() {}
