@@ -369,7 +369,7 @@ public final class ShadeTerrain {
 			java.nio.IntBuffer b = stack.mallocInt(8 * rows.size());
 			for (int[] r : rows) b.put(r);
 			shadeSeenImport.invokeExact(org.lwjgl.system.MemoryUtil.memAddress(b.flip()), rows.size());
-			System.out.println("[mcopt] shade: own terrain's path-tracing pipelines: " + rows.size() + " layouts remembered or seeded (" + skipped + " for another colour format left out)");
+			if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println("[mcopt] shade: own terrain's path-tracing pipelines: " + rows.size() + " layouts remembered or seeded (" + skipped + " for another colour format left out)");
 		} catch (Throwable t) {
 			// (as without them)
 		}
@@ -458,7 +458,7 @@ public final class ShadeTerrain {
 				} catch (Throwable t) {
 					System.out.println("[mcopt] shade: own terrain's path-tracing pipelines not prebuilt: " + t);
 				}
-				System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines built in the background for %d layouts met: %d in %.1f s",
+				if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines built in the background for %d layouts met: %d in %.1f s",
 					round, built, (System.nanoTime() - t0) / 1e9));
 				giPairedSeen = round;
 				giPairing = false;
@@ -467,7 +467,7 @@ public final class ShadeTerrain {
 					try {
 						long t1 = System.nanoTime();
 						int more = (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 4);
-						System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines, their combinations for %d layouts met: %d in %.1f s",
+						if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines, their combinations for %d layouts met: %d in %.1f s",
 							round, more, (System.nanoTime() - t1) / 1e9));
 					} catch (Throwable t) {
 						// (built in the background as met, as before)
@@ -489,7 +489,7 @@ public final class ShadeTerrain {
 		}
 		giPaired = true;
 		giGateNs = now;
-		System.out.println("[mcopt] shade: tracing starts with own terrain's path-tracing pipelines built for " + seen + " layouts");
+		if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println("[mcopt] shade: tracing starts with own terrain's path-tracing pipelines built for " + seen + " layouts");
 		return true;
 	}
 

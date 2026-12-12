@@ -123,18 +123,68 @@ public final class GiWarmUp {
 			if (lastTracedNs - firstTracedNs > 60_000_000_000L) writeFrameSet();
 		}
 		if (!timelineSaid) {
-			timeline("at the first traced frame");
-			// what the frames before it were not traced for, then the pipelines they waited for (at most 12 lines in all)
 			long base = firstWorldNs != 0 ? firstWorldNs : lastTracedNs;
-			int lines = 0;
-			for (var e : NOT_TRACED.entrySet()) {
-				if (lines++ == 5) break;
-				long[] r = e.getValue();
-				System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up not traced for %s: frames %+.1f to %+.1f s (%d)", e.getKey(),
-					(r[0] - base) / 1e9, (r[1] - base) / 1e9, r[2]));
+			if (detailLog()) {
+				timeline("at the first traced frame");
+				// what the frames before it were not traced for, then the pipelines they waited for (at most 12 lines in all)
+				int lines = 0;
+				for (var e : NOT_TRACED.entrySet()) {
+					if (lines++ == 5) break;
+					long[] r = e.getValue();
+					System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI start-up not traced for %s: frames %+.1f to %+.1f s (%d)", e.getKey(),
+						(r[0] - base) / 1e9, (r[1] - base) / 1e9, r[2]));
+				}
+				logWaited("before the first traced frame (s from the world's first frame)", base, 12 - lines);
+			} else {
+				firstTracedLine(base);
+				logWaited("", base, 0); // (the wait ledger cleared, as the lines above leave it)
 			}
-			logWaited("before the first traced frame (s from the world's first frame)", base, 12 - lines);
 			timelineSaid = true;
+		}
+	}
+
+	/**
+	 * The start-up's detailed lines (the timeline, the not-traced reasons, the wait ledger, own terrain's twins, the first
+	 * frame's set and the binary archive): with the developer switch, or this test switch (read live; default false). Without
+	 * either, one line says when traced light came (firstTracedLine); failures and errors are logged either way.
+	 */
+	static final String STARTUP_LOG = "mcopt.shade.ptgi.test.startupLog";
+
+	/** Whether the start-up's detailed lines are logged (STARTUP_LOG). Never throws. */
+	public static boolean detailLog() {
+		try {
+			return ShadeExperimental.PTGI_DEV || Live.b(STARTUP_LOG, false);
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/**
+	 * The one start-up line without the detailed ones: how long traced light took, from the world's first frame (or from path
+	 * tracing switched on, when that was over a second later), and when it took 5 s or more the reason frames waited longest
+	 * for. Render thread; never throws.
+	 */
+	private static void firstTracedLine(long base) {
+		try {
+			long now = lastTracedNs;
+			boolean switched = startUpNs != 0 && startUpNs - base > 1_000_000_000L;
+			double s = (now - (switched ? startUpNs : base)) / 1e9;
+			String why = "";
+			if (s >= 5) {
+				long longest = 0;
+				for (var e : NOT_TRACED.entrySet()) {
+					long[] r = e.getValue();
+					if (r[1] - r[0] > longest) {
+						longest = r[1] - r[0];
+						why = String.format(Locale.ROOT, "; the longest wait, %.1f s, was for %s", longest / 1e9,
+							e.getKey().replace(" (below)", "").replaceFirst("^the terrain gate: (.*)$", "the terrain gate ($1)"));
+					}
+				}
+			}
+			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI: traced light %.1f s after %s%s", s,
+				switched ? "path tracing was switched on" : "the world's first frame", why));
+		} catch (Throwable t) {
+			// (only the log line is lost)
 		}
 	}
 
@@ -310,11 +360,20 @@ public final class GiWarmUp {
 	/** Why world frames were not traced before the session's first traced frame: first and last frame (nanoTime), frames. */
 	private static final java.util.Map<String, long[]> NOT_TRACED = new java.util.LinkedHashMap<>();
 
+	/**
+	 * Whether notTraced still records: until the session's first traced frame; without the detailed lines (detailLog) for at
+	 * most 2 minutes from the start-up, so that a session never traced does no bookkeeping for a line nobody reads. Render thread.
+	 */
+	static boolean recording() {
+		return !timelineSaid && (startUpNs == 0 || System.nanoTime() - startUpNs < 120_000_000_000L || detailLog());
+	}
+
 	/** ShadePixelGi: a world frame with path tracing on was not traced, for this reason (render thread). */
 	static void notTraced(String why) {
-		if (timelineSaid) return;
+		if (!recording()) return;
 		long now = System.nanoTime();
-		long[] r = NOT_TRACED.computeIfAbsent(why, k -> new long[] {now, now, 0});
+		long[] r = NOT_TRACED.get(why);
+		if (r == null) NOT_TRACED.put(why, r = new long[] {now, now, 0});
 		r[1] = now;
 		r[2]++;
 	}
@@ -328,7 +387,7 @@ public final class GiWarmUp {
 	 */
 	static void logWaited(String when, long base, int max) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long out = stack.nmalloc(8, max * 6 * 8);
+			long out = stack.nmalloc(8, Math.max(1, max) * 6 * 8);
 			int n = (int) Native.WAITED.invokeExact(out, max, 1);
 			long now = System.nanoTime();
 			for (int i = 0; i < n; i++) {
@@ -346,10 +405,13 @@ public final class GiWarmUp {
 		}
 	}
 
-	/** ShadeGiTimings, each minute: the pipelines waited for, when the longest wait passed 250 ms; else the ledger cleared. */
+	/**
+	 * ShadeGiTimings, each minute: the pipelines waited for, when the longest wait passed 250 ms and the detailed lines are on
+	 * (detailLog); else the ledger cleared.
+	 */
 	static void minuteWaits(double worstWaitMs) {
 		long base = firstWorldNs != 0 ? firstWorldNs : System.nanoTime();
-		if (worstWaitMs > 250) logWaited("in the last minute (s from the world's first frame)", base, 6);
+		if (worstWaitMs > 250 && detailLog()) logWaited("in the last minute (s from the world's first frame)", base, 6);
 		else try (MemoryStack stack = MemoryStack.stackPush()) {
 			int unused = (int) Native.WAITED.invokeExact(stack.nmalloc(8, 8), 0, 1);
 		} catch (Throwable t) {
@@ -713,7 +775,7 @@ public final class GiWarmUp {
 				}
 				Native.REMEMBERED_IMPORT.invokeExact(in, rows.size());
 			}
-			System.out.println("[mcopt] PTGI shaders: the first frame's " + rows.size() + " pipelines from the last session are built first");
+			if (detailLog()) System.out.println("[mcopt] PTGI shaders: the first frame's " + rows.size() + " pipelines from the last session are built first");
 		} catch (Throwable t) {
 			// (a cache: the census's likeliest instead)
 		}
@@ -757,7 +819,7 @@ public final class GiWarmUp {
 			String dir = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("mcopt-cache").resolve("ptgi").toString();
 			int r = (int) Native.ARCHIVE_OPEN.invokeExact(MemoryUtil.memAddress(stack.UTF8(dir)), MemoryUtil.memAddress(stack.UTF8(hash)));
 			archiveOpen = r != 0;
-			System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
+			if (r == 0 || detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no binary archive: " + t);
 		}
@@ -783,7 +845,7 @@ public final class GiWarmUp {
 				if (running) return; // (its end asks again)
 				int unused = (int) Native.FREES_WAIT.invokeExact(30_000);
 				int added = (int) Native.ARCHIVE_SAVE.invokeExact();
-				if (added > 0) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
+				if (added > 0 && detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
 			} catch (Throwable e) {
 				// (the archive is only a cache)
 			}

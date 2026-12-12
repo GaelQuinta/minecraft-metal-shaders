@@ -253,7 +253,7 @@ public final class ShadePixelGi {
 		active = false;
 		resolvedThisFrame = false;
 		if (!ShadePathGi.ready()) {
-			if (ShadePathGi.running()) GiWarmUp.notTraced(ShadePathGi.notReadyWhy());
+			if (ShadePathGi.running() && GiWarmUp.recording()) GiWarmUp.notTraced(ShadePathGi.notReadyWhy());
 			ShadeEntityGeometry.close();
 			history = false;
 			return;
