@@ -24,8 +24,8 @@ public abstract class PathGiKeyOptionsMixin {
 	// Include the binding before vanilla reads any saved keyboard or mouse assignment.
 	@Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;load()V"))
 	private void mcopt$registerPathGiKey(CallbackInfo ci) {
-		// The "(test)" bindings exist only with -Dmcopt.shade.ptgi.dev=true; K and the A/B bindings (GiAbKey) always do.
-		KeyMapping[] ab = GiAbKey.all();
+		// The "(test)" and A/B bindings (GiAbKey) exist only with -Dmcopt.shade.ptgi.dev=true; K always does.
+		KeyMapping[] ab = ShadeExperimental.PTGI_DEV ? GiAbKey.all() : new KeyMapping[0];
 		KeyMapping[] dev = ShadeExperimental.PTGI_DEV ? GiTestKey.all() : new KeyMapping[0];
 		// A new KeyMapping[]: Arrays.copyOf(ab, ...) would keep ab's own element type and refuse the dev keys.
 		KeyMapping[] tests = new KeyMapping[ab.length + dev.length];

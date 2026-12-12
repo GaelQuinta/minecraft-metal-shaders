@@ -6,5 +6,8 @@
   "Toggle remembered bounces (test)": "切換記憶反彈光（測試）",
   "Toggle light cache (A/B)": "切換光照快取（測試）",
   "Toggle shared bounces (A/B)": "切換共享反彈（測試）",
-  "Toggle calm new light (A/B)": "切換平復新光照（測試）"
+  "Toggle calm new light (A/B)": "切換平復新光照（測試）",
+  "Toggle traced reflections (test)": "切換追蹤反射（測試）",
+  "Toggle reference image (test)": "切換參考圖（測試）",
+  "Toggle traced light shafts (test)": "切換追蹤光束（測試）"
 }

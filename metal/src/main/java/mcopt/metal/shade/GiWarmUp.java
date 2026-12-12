@@ -95,6 +95,33 @@ public final class GiWarmUp {
 		lastTracedNs = System.nanoTime();
 	}
 
+	/** Whether traced light is on screen: a frame was drawn with path tracing in the last half second. */
+	static boolean tracedRecently() {
+		long t = lastTracedNs;
+		return t != 0 && System.nanoTime() - t < 500_000_000L;
+	}
+
+	/** Whether the last warm-up ended with pipelines that failed to build. */
+	static boolean failed() {
+		return failedCount > 0 && !running;
+	}
+
+	/**
+	 * What path tracing is preparing, in the words of the action bar's line, for the settings page's status row and the held
+	 * loading screen (GiLoadHold): the tracer, the scene, the shaders (with the warm-up's count while it runs), or "ready" once
+	 * traced light is on screen; why nothing is traced where the camera is, or the failure.
+	 */
+	static String phase() {
+		if (tracedRecently()) return ShadeLang.t("listo", "ready");
+		if (failed()) return debugPart();
+		if (ShadePathGi.failed()) return ShadeLang.t("detenido por un error", "stopped after an error");
+		if (!ShadePixelGi.tracerReady()) return ShadeLang.t("preparando el trazador", "preparing the tracer");
+		if (!ShadePathGi.running()) return ShadeLang.t("sin trazar aquí", "not traced here");
+		if (!ShadePathGi.ready()) return ShadeLang.t("preparando la escena", "preparing the scene");
+		String p = progressText();
+		return p.isEmpty() ? ShadeLang.t("preparando sombreadores", "preparing shaders") : p;
+	}
+
 	/**
 	 * ShadePathGi, every world frame with path tracing switched on and able to run: the warm-up's rest goes on at the low
 	 * QoS (inWorld), and one for settings changed meanwhile starts once the last has ended; while frames are not traced, the

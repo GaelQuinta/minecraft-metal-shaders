@@ -7,9 +7,10 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
 /**
- * A/B bindings for the light cache, shared bounces and the young-history clamp, so a player can compare each in a world.
- * Unlike GiTestKey's developer aids (registered only with -Dmcopt.shade.ptgi.dev=true) these exist whenever path tracing
- * does (ShadeExperimental.PTGI), unbound until assigned under Controls. Each writes the same properties as the GI page's row,
+ * A/B bindings for the light cache, smoother bounces and the speck filter, so a tester can compare each in a world.
+ * Registered, like GiTestKey's developer aids, only with -Dmcopt.shade.ptgi.dev=true (PathGiKeyOptionsMixin; "A/B" is a
+ * tester's word), unbound until assigned under Controls. Their names are the bindings' saved identifiers and keep the
+ * features' earlier names. Each writes the same properties as the GI page's row,
  * says the state in effect on the action bar, and keeps the lighting history; GiWarmUp builds both states' pipelines while
  * one has a key, so a press compiles nothing in front of the player.
  */
@@ -62,12 +63,12 @@ public final class GiAbKey extends KeyMapping {
 			// the quality level gives its default (GiBudget): written either way, so the player's value wins (ShadeGiQuality)
 			boolean on = !Live.b(GiTestKey.BOUNCE_SAMPLE_REUSE, false);
 			setBoth(GiTestKey.BOUNCE_SAMPLE_REUSE, on);
-			text = state(ShadeLang.t("Rebotes compartidos", "Shared bounces"), Live.b(GiTestKey.BOUNCE_SAMPLE_REUSE, false));
+			text = state(ShadeLang.t("Rebotes suaves", "Smoother bounces"), Live.b(GiTestKey.BOUNCE_SAMPLE_REUSE, false));
 		} else {
 			// on by default: written either way
 			boolean on = !Live.b(ShadePixelGi.YOUNG_CLAMP, true);
 			setBoth(ShadePixelGi.YOUNG_CLAMP, on);
-			text = state(ShadeLang.t("Calmar luz nueva", "Calm new light"), on);
+			text = state(ShadeLang.t("Filtro de destellos", "Speck filter"), on);
 		}
 		ShadeSettings.save(mc.gameDirectory.toPath());
 		mc.player.sendOverlayMessage(Component.literal(text));

@@ -59,7 +59,7 @@ public final class ShadePathGi {
 		return switch (blocker) {
 			case DEVICE -> ShadeLang.t("Requiere un Mac M3 o posterior", "Needs an M3 or later Mac");
 			case HOOKS -> ShadeLang.t("No disponible, ver el registro", "Unavailable, see the log");
-			case NO_HDR -> ShadeConfig.LOD ? ShadeLang.t("No con el terreno lejano (mcopt.lod)", "Not with far terrain (mcopt.lod)")
+			case NO_HDR -> ShadeConfig.LOD ? ShadeLang.t("No con el terreno lejano", "Not with far terrain")
 				: ShadeLang.t("Requiere el pipeline HDR, ver el registro", "Needs the HDR pipeline, see the log");
 			case LIGHTING -> ShadeLang.t("Requiere iluminación mejorada", "Needs Improved lighting");
 			default -> null;
@@ -181,6 +181,9 @@ public final class ShadePathGi {
 	// The terrain stages must be the GI variant (ShadeTerrain builds it in the background after a toggle): only they write guides.
 	static boolean ready() { return running && !failed && mcopt.metal.shade.terrain.ShadeTerrain.giVariant() && ShadeChunkGi.ready(); }
 
+	/** Whether tracing stopped after an error (fail), until the level or the switch changes. */
+	static boolean failed() { return failed; }
+
 	public static void fail(Throwable cause) {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
 		close();
@@ -218,7 +221,7 @@ public final class ShadePathGi {
 		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return java.util.List.of();
 		int blocker = blocker();
 		if (blocker == LIGHTING) return java.util.List.of("GI inactive (Improved lighting off)");
-		if (blocker != NONE) return java.util.List.of(blocker == DEVICE ? "GI unavailable (needs M3 or later)" : blocker == NO_HDR ? (ShadeConfig.LOD ? "GI unavailable (mcopt.lod on)" : "GI unavailable (mcopt.shade.hdr off)")
+		if (blocker != NONE) return java.util.List.of(blocker == DEVICE ? "GI unavailable (needs M3 or later)" : blocker == NO_HDR ? (ShadeConfig.LOD ? "GI unavailable (far terrain on)" : "GI unavailable (HDR pipeline off)")
 			: "GI unavailable (see the log)");
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
 		String times = running && ready() ? ShadeGiTimings.debugPart() : "";

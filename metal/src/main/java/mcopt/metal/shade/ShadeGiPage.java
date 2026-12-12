@@ -53,8 +53,10 @@ final class ShadeGiPage {
 			} else if (item == ShadeGiOptions.PATH_TRACING) {
 				flush(list, row, options);
 				String why = ShadePathGi.unavailable();
-				if (why == null) list.addBig(instance(ShadeGiOptions.PATH_TRACING));
-				else list.addBig(unavailable(ShadeGiOptions.PATH_TRACING, why));
+				if (why == null) {
+					list.addBig(mainSwitch(screen, ShadeGiOptions.PATH_TRACING));
+					if (ShadeGiOptions.PATH_TRACING.pos() != 0 && !GiWarmUp.tracedRecently()) list.addBig(new StatusRow(screen, list));
+				} else list.addBig(unavailable(ShadeGiOptions.PATH_TRACING, why));
 			} else if (item == Row.PRESET) {
 				flush(list, row, options);
 				list.addBig(new PresetRow(screen));
@@ -67,10 +69,7 @@ final class ShadeGiPage {
 			} else if (item == Row.BACK_TO_PRESET) {
 				row.add(new BackToPreset(screen));
 			} else if (item instanceof ShadeOption o) {
-				// the bounce light's resolution, a trial, only with the developer switch or its property set
-				if (o == ShadeGiOptions.BOUNCE_SCALE) {
-					if (ShadeExperimental.PTGI_DEV || System.getProperty(ShadePixelGi.BOUNCE_SCALE) != null) row.add(instance(o));
-				} else row.add(instance(o));
+				if (ShadeGiOptions.shown(o)) row.add(instance(o)); // (the bounce light's resolution only with the developer switch or set)
 			} else if (item instanceof ShadeGiOptions.Merged m) {
 				row.add(instance(m.option(), m.knob(), m.get().getAsInt(), m.set()));
 			}
@@ -90,6 +89,62 @@ final class ShadeGiPage {
 		b.active = false;
 		return b;
 	}
+
+	/**
+	 * The main switch as ShadeSettingsScreen.instance builds it, but the page is built again when it is turned on or off, so the
+	 * status row below it comes and goes with it.
+	 */
+	private static OptionInstance<Integer> mainSwitch(ShadeSettingsScreen screen, ShadeOption o) {
+		String tip = o.tooltip();
+		return new OptionInstance<>(o.caption().replace("%", ""), tip == null ? OptionInstance.noTooltip() : OptionInstance.cachedConstantTooltip(Component.literal(tip)),
+			(c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(List.of(0, 1), Codec.INT), o.pos(), v -> {
+				o.set(v);
+				screen.reopen();
+			});
+	}
+
+	/** The status row's text, read when drawn: "Status: preparing the scene" (GiWarmUp.phase). */
+	static Component statusLabel() {
+		return Options.genericValueLabel(Component.literal(t("Estado", "Status")), Component.literal(GiWarmUp.phase()));
+	}
+
+	/**
+	 * Greyed out under the main switch while it is on and traced light is not on screen yet: what path tracing is preparing,
+	 * live. Once a frame is traced the page is built again without it, at the same scroll position.
+	 */
+	private static final class StatusRow extends Button.Plain {
+		private final ShadeSettingsScreen screen;
+		private final OptionsList list;
+		private boolean gone;
+
+		StatusRow(ShadeSettingsScreen screen, OptionsList list) {
+			super(0, 0, BIG_WIDTH, DEFAULT_HEIGHT, statusLabel(), b -> {
+			}, DEFAULT_NARRATION);
+			this.screen = screen;
+			this.list = list;
+			this.active = false;
+		}
+
+		@Override
+		public Component getMessage() {
+			if (!gone && GiWarmUp.tracedRecently()) {
+				gone = true;
+				Minecraft mc = Minecraft.getInstance();
+				mc.schedule(() -> { // (not while the page is being drawn)
+					if (mc.gui.screen() != screen) return;
+					double scroll = list.scrollAmount();
+					screen.reopen();
+					if (mc.gui.screen() instanceof ShadeSettingsScreen next) {
+						for (var child : next.children()) if (child instanceof OptionsList l) l.setScrollAmount(Math.max(0, scroll - ROW));
+					}
+				});
+			}
+			return statusLabel();
+		}
+	}
+
+	/** The options list's row height (OptionsList: 25), the scroll the status row took. */
+	private static final int ROW = 25;
 
 	private static void flush(OptionsList list, List<Object> row, Options options) {
 		if (row.isEmpty()) return;

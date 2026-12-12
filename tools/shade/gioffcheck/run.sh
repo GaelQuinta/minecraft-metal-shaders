@@ -106,18 +106,23 @@ reads=$(grep -rnE 'Live\.[a-z]\((GiTestKey\.REFERENCE\b|FLICKER_KEY\b|TRANSLUCEN
 	| grep -vE '^[^:]*:[0-9]+:[[:space:]]*(\*|//|/\*)' | grep -v 'ShadeExperimental\.PTGI_DEV' \
 	| grep -v 'referenceOn ? Live\.i(GiTestKey\.REFERENCE_BOUNCES' || true)
 if [ -z "$reads" ]; then ok "the reference image, flicker meter, particle and player-model readouts test PTGI_DEV"; else fail "aid property read without PTGI_DEV: $reads"; fi
-# the options page: its developer section (trials, developer views) is laid out only with PTGI_DEV, and none of its options
-# (but Show timings, which a player may want as F3's times) is in a section laid out without it
+# the options page: its developer section (trials, developer views) is laid out only with PTGI_DEV; without it a row of it
+# shows only while its own property is set (a setting made by hand stays in reach), and none of its options (but Show
+# timings, which a player may want as F3's times) is in a section laid out without it. DEVELOPER is named four times: its
+# definition, the gate, the rows shown while set, and the page's reset list.
 OPT="$JAVA/shade/ShadeGiOptions.java"
 dev=$(sed -n '/static final Object\[\] DEVELOPER = {/,/^[[:space:]]*};/p' "$OPT" | sed -n 's/^[[:space:]]*\([A-Z_][A-Z_0-9]*\),$/\1/p' | grep -vx 'SHOW_TIMINGS' || true)
 uses=$(grep -c 'DEVELOPER' "$OPT" || true)
-gate=$(grep -cE 'ShadeExperimental\.PTGI_DEV \? List\.of\(DEVELOPER\)' "$OPT" || true)
+gate=$(grep -A1 -E '^[[:space:]]*if \(ShadeExperimental\.PTGI_DEV\) \{$' "$OPT" | grep -cE '^[[:space:]]*items\.addAll\(List\.of\(DEVELOPER\)\);$' || true)
+set=$(grep -cE 'for \(Object o : DEVELOPER\) \{$' "$OPT" || true)
+setonly=$(grep -cE 'instanceof ShadeOption opt && opt != SHOW_TIMINGS && System\.getProperty\(opt\.key\) != null\) \{$' "$OPT" || true)
+[ "$set" -eq 1 ] && [ "$setonly" -eq 1 ] || gate=0
 leaks=""
 for o in $dev; do
 	n=$(grep -cE "^[[:space:]]*$o,\$" "$OPT" || true)
 	[ "$n" -eq 1 ] || leaks="$leaks $o"
 done
-if [ -n "$dev" ] && [ "$uses" -eq 2 ] && [ "$gate" -eq 1 ] && [ -z "$leaks" ]; then ok "the options page's trials and developer views show only with PTGI_DEV"
+if [ -n "$dev" ] && [ "$uses" -eq 4 ] && [ "$gate" -eq 1 ] && [ -z "$leaks" ]; then ok "the options page's trials and developer views show only with PTGI_DEV, or while their property is set"
 else fail "options page: developer section laid out without PTGI_DEV, or its options elsewhere:$leaks (DEVELOPER uses $uses, gate $gate)"; fi
 # the "(test)" bindings are made only there (the page's "(test)" trials: in its developer section, checked above), and the
 # capture's natives are bound only by GiCapture (nothing native starts one)
