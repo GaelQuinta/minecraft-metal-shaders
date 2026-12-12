@@ -321,10 +321,12 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # the model (another holder's light shadowed by it), the head left out
     # in first person, and nothing changed with the switch off.
     step GI_PLAYER_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
-    # A moving entity's shadow from a placed lamp (mcopt.shade.ptgi.test.entityShade): the player's model steps one block over
+    # A moving entity's shadow from placed lamps (mcopt.shade.ptgi.test.entityShade): the player's model steps one block over
     # in front of a lamp, and the wall in its old and its new umbra comes 80% of the way within 8 frames (about 110 without
-    # the switch); prints the noise with it standing beside it.
-    step GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # the switch), with 1, 2, 9 and 32 lamps in the room; prints the noise with it standing beside it.
+    for lamps in 1 2 9 32; do
+        step GI_PM_LAMPS=$lamps GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    done
     # The player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun): on the ground where two sun directions put
     # it, on the frame the model is set; none with the switch off or in third person.
     step GI_PLAYER_SUN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2

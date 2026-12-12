@@ -110,6 +110,8 @@ struct GiActors {
 	uint32_t playerFirst, playerDraws; // the player's records this frame (GiActorFrame.playerFirst)
 	uint64_t playerHash, cacheHash;
 	simd_float4 feet[2]; // giPlayerAddToActors' footprint box (camera-relative; feet[0].w 1 when set), after the draw arguments
+	simd_float4 lamps[GI_ACTOR_LAMP_SLOTS * GI_ACTOR_LAMPS]; // giActorsSetLamps, after the footprint box
+	uint64_t lampHash, cacheLampHash;
 	GiActorFrame cache;
 	GiPoolSlot *cacheSlot;
 	id<MTLAccelerationStructure> cacheTerrain; // (retained, with its leaves: neither can be freed and replaced at the same
@@ -165,6 +167,13 @@ void giActorsClear(GiActors *a) {
 	a->count = a->bytes = a->quads = a->largest = 0;
 	a->playerOnly = a->playerFirst = a->playerDraws = 0;
 	a->feet[0] = a->feet[1] = (simd_float4){0};
+	memset(a->lamps, 0, sizeof(a->lamps));
+	a->lampHash = 0;
+}
+void giActorsSetLamps(GiActors *a, const simd_float4 *lamps) {
+	if (!a) return;
+	memcpy(a->lamps, lamps, sizeof(a->lamps));
+	a->lampHash = giWordsHash(a->lamps, sizeof(a->lamps), 0xcbf29ce484222325ull);
 }
 static void giActorsDropCache(GiActors *a, id<MTLCommandBuffer> cb) {
 	giActorsReleaseFrame(&a->cache);
@@ -280,7 +289,7 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 	// (Not over swaying plants: their posed leaves change every frame.)
 	bool alone = a->playerOnly == a->count && !terrain->windSources.count;
 	float side = terrain->params.info[0];
-	if (alone && a->cache.scene && a->cacheHash == a->playerHash && a->cacheTerrain == terrain->scene &&
+	if (alone && a->cache.scene && a->cacheHash == a->playerHash && a->cacheLampHash == a->lampHash && a->cacheTerrain == terrain->scene &&
 	    a->cacheLeaves == terrain->leaves && a->cacheSerial == terrain->serial && simd_equal(a->cacheGrid, cameraToGrid) &&
 	    a->cacheSide == side) {
 		giActorsRetainFrame(f, &a->cache);
@@ -294,6 +303,7 @@ bool giActorsBuild(GiActors *a, GiScene *terrain, id<MTLCommandBuffer> cb, simd_
 		giActorsRetainFrame(&a->cache, f);
 		a->cacheSlot = slot; // kept busy while cached
 		a->cacheHash = a->playerHash;
+		a->cacheLampHash = a->lampHash;
 		a->cacheTerrain = [terrain->scene retain];
 		a->cacheLeaves = [terrain->leaves retain];
 		a->cacheSerial = terrain->serial;
@@ -320,7 +330,8 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 		}
 		f->vertices = giPoolBuffer(a->device, slot, 0, a->bytes, MTLResourceStorageModePrivate);
 		// (and after the draws, the player's footprint box: giPlayerAddToActors)
-		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw) + sizeof(a->feet), MTLResourceStorageModeShared);
+		f->arguments = giPoolBuffer(a->device, slot, 1, 32 + a->count * sizeof(GiActorDraw) + sizeof(a->feet) + sizeof(a->lamps),
+		                            MTLResourceStorageModeShared);
 		if (!f->vertices || !f->arguments) goto failure;
 		simd_uint4 *header = f->arguments.contents;
 		*header = (simd_uint4){(uint32_t)terrain->leaves.count, a->count, a->playerFirst, a->playerDraws};
@@ -328,6 +339,7 @@ static bool giActorsBuildInto(GiActors *a, GiScene *terrain, id<MTLCommandBuffer
 		*grid = (simd_float4){cameraToGrid.x, cameraToGrid.y, cameraToGrid.z, terrain->params.info[0]};
 		GiActorDraw *args = (GiActorDraw *)(grid + 1);
 		memcpy(args + a->count, a->feet, sizeof(a->feet));
+		memcpy((uint8_t *)(args + a->count) + sizeof(a->feet), a->lamps, sizeof(a->lamps));
 		NSMutableArray *geometry = [NSMutableArray arrayWithCapacity:a->count];
 		NSMutableOrderedSet *textures = [NSMutableOrderedSet orderedSetWithCapacity:a->count];
 		id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);

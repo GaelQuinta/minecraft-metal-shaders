@@ -668,13 +668,6 @@ static void giLearnLight(thread GiLightMemory &m, bool engaged, uint picked, GiD
 	if (gain <= 0 || any(uint3(m.light[0],m.light[1],m.light[2]) == traced.sourceIndex)) return;
 	giAdmitLight(m,traced.sourceIndex,visible > 0 ? .5+.5*visible : .125,gain,visible > 0 ? 7u : 0u);
 }
-// mcopt.shade.ptgi.test.entityShade (GI_RAY_ACTOR_SHADE in mcgipixel.m, on by default): a shadow ray without a signature
-// bit of its own (marker 0: an area or surface light's, the lamps one places) that an entity blocks marks the receiver with
-// GI_ACTOR_TOUCHED, which gi_pixel_trace keeps over a few frames to shorten the history where such a shadow arrives or leaves.
-// Only the diffuse trace is built with it.
-constant bool GI_ACTOR_SHADE_SET [[function_constant(140)]];
-constant bool GI_ACTOR_SHADE = is_function_constant_defined(GI_ACTOR_SHADE_SET) && GI_ACTOR_SHADE_SET;
-constant uint GI_ACTOR_TOUCHED = 1u << 16;
 static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,
                                  device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,
                                  intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,
@@ -698,7 +691,7 @@ static float3 giLightVisibility(float3 origin, float3 direction, float distance,
 		if (!GI_HAS_ACTORS || !actors.info.y || hit.instance_id != actors.info.x) return 0;
 		bool holder = own && hit.geometry_id - actors.info.z < actors.info.w;
 		if (!holder && hit.distance < distance - core) {
-			if (actorShadow) *actorShadow |= GI_ACTOR_SHADE && marker == 0 ? GI_ACTOR_TOUCHED : marker;
+			if (actorShadow) *actorShadow |= marker;
 			return 0;
 		}
 		// The frame's delta-light centre may lie inside its own torch, held object

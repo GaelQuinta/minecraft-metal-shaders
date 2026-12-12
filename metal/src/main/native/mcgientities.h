@@ -73,3 +73,7 @@ void giPlayerReleaseFrame(GiPlayerFrame *frame);
 // feet (mcopt.shade.ptgi.test.playerFeet, first person only): the box under the model's feet (giPlayerFeet) goes after the
 // draw arguments, so that rays leaving from inside it pass through the player's model (gi_entity_cutout, constant 141).
 uint32_t giPlayerAddToActors(GiPlayer *player, GiActors *actors, bool firstPerson, bool skipTapped, bool feet);
+// mcopt.shade.ptgi.test.entityShade: the lamps near each body that moved this frame (GI_ACTOR_LAMPS float4 per mover slot,
+// camera-relative, w 1 where set: the game's movers in slots 0-31, the player's model in 32), after the footprint box.
+enum { GI_ACTOR_LAMPS = 4, GI_ACTOR_LAMP_SLOTS = 33 };
+void giActorsSetLamps(GiActors *actors, const simd_float4 *lamps);

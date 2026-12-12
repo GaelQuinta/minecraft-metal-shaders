@@ -77,9 +77,9 @@ enum : GiRayFlags {
 	// sample reuse pass's lattice-aware variant) and its bounce pass (80)
 	GI_RAY_BOUNCE_SPLIT = 1ull << 34,
 	GI_RAY_BOUNCE_PASS = 1ull << 35,
-	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, on by default): the path kernel follows an entity's shadow
-	// from placed lights by the receiver's marks (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140), set only with
-	// traced entities and their history
+	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, on by default): the path kernel restarts the history where a
+	// moving body's shadow from a nearby placed light arrived or left (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140,
+	// giActorShadeMovers), set only with traced entities and their history
 	GI_RAY_ACTOR_SHADE = 1ull << 36,
 	// mcopt.shade.ptgi.test.playerFeet (mc_gipixel_player_feet, on by default): in first person, rays leaving from under the
 	// player's feet pass through its model (the entity cutout built with function constant 141, gi_entity_cutout), set only
@@ -195,8 +195,8 @@ typedef struct {
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
 	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
 	bool playerFeet; // mc_gipixel_player_feet: GI_RAY_PLAYER_FEET
-	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giPixelTrace)
-	simd_float3 actorShadeGrid, actorShadeLo, actorShadeHi; // and its box then, kept while it moved last frame
+	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giActorShadeMovers)
+	simd_float3 actorShadeGrid, actorShadeLo, actorShadeHi, actorShadePrevLo, actorShadePrevHi; // its box this frame and last
 	bool actorShadeMoved;
 	// mcopt.shade.ptgi.test.reflections.mobs (mc_gipixel_reflection_actors), and the frame's entities kept for the mirrors
 	// from the trace to the end of giPixelResolve: set only while the switch is on, the water mirror runs and some entity
@@ -2262,6 +2262,67 @@ static bool giPixelHighlights(GiPixel *s, GiScene *g, id<MTLComputeCommandEncode
 	[c dispatchThreads:MTLSizeMake(s->renderW, s->renderH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	return true;
 }
+// GI_RAY_ACTOR_SHADE, before the actors are built: whether the player's model in the trace moved since last frame (its
+// vertices or the camera's place), with its box this frame and last (in this frame's camera-relative space), and for each
+// body that moved (the game's movers, then the player's model) the GI_ACTOR_LAMPS placed lights near it that light the most:
+// within 16 blocks of the box around both its places, by brightest channel over the square of that distance (at least a
+// quarter). gi_pixel_trace restarts a receiver's history where the segment to one of those lamps meets the body's box now
+// and did not last frame, or the reverse: where its shadow from that lamp arrived or left, whichever lamp it sampled.
+static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
+	bool was = s->actorShadeMoved;
+	s->actorShadeMoved = false;
+	simd_float4 lamps[GI_ACTOR_LAMP_SLOTS * GI_ACTOR_LAMPS] = {};
+	simd_float3 lo, hi;
+	uint64_t hash;
+	if (s->actorShade && s->playerLightQuads && giPlayerBox(s->player, &lo, &hi, &hash)) {
+		// (last frame's box where it lies now: boxes are camera-relative, and the grid offset moves against the camera)
+		simd_float3 step = p->grid.xyz - s->actorShadeGrid;
+		s->actorShadeMoved = hash != s->actorShadeHash || !simd_equal(s->actorShadeGrid, p->grid.xyz);
+		s->actorShadePrevLo = s->actorShadeLo + step;
+		s->actorShadePrevHi = s->actorShadeHi + step;
+		if (!was && s->actorShadeMoved && s->actorShadeHash == 0) s->actorShadePrevLo = lo, s->actorShadePrevHi = hi;
+		s->actorShadeHash = hash;
+		s->actorShadeGrid = p->grid.xyz;
+		s->actorShadeLo = lo;
+		s->actorShadeHi = hi;
+	} else
+		s->actorShadeHash = 0;
+	uint32_t movers = MIN(p->movers.x, 32u);
+	if (!s->actorShade || !g->lights || !g->lightCount || (!movers && !s->actorShadeMoved)) {
+		giActorsSetLamps(s->actors, lamps);
+		return;
+	}
+	const GiLight *lights = g->lights.contents;
+	for (uint32_t m = 0; m < GI_ACTOR_LAMP_SLOTS; m++) {
+		simd_float3 a, b;
+		if (m < movers) {
+			simd_float3 t = p->moverBounds[3 * m + 2].xyz;
+			a = simd_min(p->moverBounds[3 * m].xyz, p->moverBounds[3 * m].xyz - t);
+			b = simd_max(p->moverBounds[3 * m + 1].xyz, p->moverBounds[3 * m + 1].xyz - t);
+		} else if (m == GI_ACTOR_LAMP_SLOTS - 1 && s->actorShadeMoved) {
+			a = simd_min(s->actorShadeLo, s->actorShadePrevLo);
+			b = simd_max(s->actorShadeHi, s->actorShadePrevHi);
+		} else continue;
+		float best[GI_ACTOR_LAMPS] = {0};
+		for (uint32_t j = 0; j < g->lightCount; j++) {
+			simd_float3 at = lights[j].position.xyz + p->grid.xyz;
+			simd_float3 out = simd_max(simd_max(a - at, at - b), 0);
+			float d2 = simd_dot(out, out);
+			if (d2 > 16 * 16) continue;
+			simd_float3 power = lights[j].power.xyz;
+			float score = MAX(power.x, MAX(power.y, power.z)) / MAX(d2, .25f);
+			if (!(score > best[GI_ACTOR_LAMPS - 1])) continue;
+			int k = GI_ACTOR_LAMPS - 1;
+			for (; k > 0 && score > best[k - 1]; k--) {
+				best[k] = best[k - 1];
+				lamps[m * GI_ACTOR_LAMPS + k] = lamps[m * GI_ACTOR_LAMPS + k - 1];
+			}
+			best[k] = score;
+			lamps[m * GI_ACTOR_LAMPS + k] = (simd_float4){at.x, at.y, at.z, 1};
+		}
+	}
+	giActorsSetLamps(s->actors, lamps);
+}
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
                          id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors, GiEmitterEdit emitter,
                          const GiLightEdits *lights) {
@@ -2321,34 +2382,16 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
-	// GI_RAY_ACTOR_SHADE: the player's model in the trace (playerInLight) as one more mover when it moved since last frame
-	// or the frame before (a texel the young paths skipped answers a frame late), the box around both frames' models at
-	// moverBounds[70..75].w and 1 at [76].w (the game's movers, the entities that changed place, are listed already; the
-	// camera's own body is not among them in first person).
-	if (s->actorShade && s->playerLightQuads) {
-		simd_float3 lo, hi;
-		uint64_t hash;
-		if (giPlayerBox(s->player, &lo, &hi, &hash)) {
-			bool moved = hash != s->actorShadeHash || !simd_equal(s->actorShadeGrid, p->grid.xyz);
-			simd_float3 a = lo, b = hi;
-			if (s->actorShadeMoved) {
-				// (last frame's box where it lies now: boxes are camera-relative, and the grid offset moves against the camera)
-				simd_float3 step = p->grid.xyz - s->actorShadeGrid;
-				a = simd_min(a, s->actorShadeLo + step);
-				b = simd_max(b, s->actorShadeHi + step);
-			}
-			for (int k = 0; k < 3 && (moved || s->actorShadeMoved); k++) {
-				traceParams.moverBounds[70 + k].w = a[k];
-				traceParams.moverBounds[73 + k].w = b[k];
-			}
-			traceParams.moverBounds[76].w = moved || s->actorShadeMoved;
-			s->actorShadeHash = hash;
-			s->actorShadeGrid = p->grid.xyz;
-			s->actorShadeLo = lo;
-			s->actorShadeHi = hi;
-			s->actorShadeMoved = moved;
+	// GI_RAY_ACTOR_SHADE: the player's model as one more mover (giActorShadeMovers): its box now at moverBounds[70..75].w,
+	// last frame's at [64..69].w, 1 at [76].w.
+	if (s->actorShadeMoved)
+		for (int k = 0; k < 3; k++) {
+			traceParams.moverBounds[64 + k].w = s->actorShadePrevLo[k];
+			traceParams.moverBounds[67 + k].w = s->actorShadePrevHi[k];
+			traceParams.moverBounds[70 + k].w = s->actorShadeLo[k];
+			traceParams.moverBounds[73 + k].w = s->actorShadeHi[k];
 		}
-	}
+	traceParams.moverBounds[76].w = s->actorShadeMoved;
 	traceParams.control.x &= ~(1u<<20);
 	// GI_TEST_SURFACE_PATHS: where surface emitters light the scene (lava), most of a receiver's noise is which way its
 	// first bounce goes: the bright patches their light falls on cover a small part of its hemisphere. Light subpaths
@@ -4347,6 +4390,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		s->playerLightQuads = (s->playerLook & 4u) && s->actors && giPlayerQuads(s->player)
 		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0, s->playerFeet) : 0;
 		giActorsWantBounds(s->actors, s->reflections && s->reflectionActors); // (giPixelMirrorActors)
+		giActorShadeMovers(s, g, p);
 		giActorsBuild(s->actors, g, cb, -p->grid.xyz, &actors);
 		s->actorDraws=actors.draws; s->actorQuads=actors.quads;
 		s->actorBytes=actors.allocatedBytes; s->actorMicros=actors.buildMicros;

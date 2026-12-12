@@ -1608,8 +1608,13 @@ static void checkPlayerMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 				c->albedo[3] = 1;
 			}
 	simd_float3 lampCell = {16, 9, 14};
+	// (two lamps: the second nine blocks to the side, as before; more: the others as bright, spread over the room behind the
+	// camera, 11 to 17 blocks behind the first, so that the first one's share of the wall's light falls (to about two fifths
+	// with nine lamps and a seventh with 32) while it stays the nearest to the box)
 	for (int l = 0; l < lamps; l++) {
-		GiCell *lamp = cells + giIndex((int)lampCell.x - 9 * l, (int)lampCell.y, (int)lampCell.z, n);
+		simd_int3 at = l < 2 ? (simd_int3){(int)lampCell.x - 9 * l, (int)lampCell.y, (int)lampCell.z}
+		                : (simd_int3){4 + (l * 11) % 25, 9 + (l * 5) % 3, 25 + (l * 3) % 7};
+		GiCell *lamp = cells + giIndex(at.x, at.y, at.z, n);
 		lamp->albedo[0] = lamp->albedo[1] = lamp->albedo[2] = .5f;
 		lamp->albedo[3] = 1;
 		lamp->emission[0] = lamp->emission[1] = lamp->emission[2] = 8;
@@ -2120,7 +2125,9 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	// Side A's actors: none (GI_PLAYER_LIGHT_COST_ACTORS=0), else one small static box away from everything.
 	bool actorsA = !getenv("GI_PLAYER_LIGHT_COST_ACTORS") || atoi(getenv("GI_PLAYER_LIGHT_COST_ACTORS")) != 0;
 	// GI_PLAYER_LIGHT_COST_SHADE=1: the figure on both sides, standing still, side B with mcopt.shade.ptgi.test.entityShade
+	// (=walk: posed anew each frame, so that it moves)
 	bool shadeCost = getenv("GI_PLAYER_LIGHT_COST_SHADE") != NULL;
+	bool walking = shadeCost && !strcmp(getenv("GI_PLAYER_LIGHT_COST_SHADE"), "walk");
 	// GI_PLAYER_LIGHT_COST_FEET=1: likewise in first person, side B with mcopt.shade.ptgi.test.playerFeet
 	bool feetCost = getenv("GI_PLAYER_LIGHT_COST_FEET") != NULL;
 	shadeCost |= feetCost;
@@ -2142,7 +2149,7 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 					if (feetCost) mc_gipixel_player_feet(s, side);
 					else mc_gipixel_entity_shade(s, side);
 					mc_gipixel_actor_begin(s, 1);
-					check(mc_gipixel_player_set(s, v, QUADS, &draw, 1, 0) == 1, "figure kept");
+					check(mc_gipixel_player_set(s, walking ? playerCostPose(v, pose, QUADS, p.control.z + 1) : v, QUADS, &draw, 1, 0) == 1, "figure kept");
 					mc_gipixel_player_look(s, feetCost ? 4 | 8 : 4);
 				} else {
 				mc_gipixel_actor_begin(s, side || actorsA);
@@ -2167,7 +2174,7 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 				check(readTimes(values) > 0, "a timed frame reports its stage times");
 				if (i < 4) continue;
 				stage[side][0][count[side]] = values[GI_TIMING_TRACE];
-				stage[side][1][count[side]] = values[GI_TIMING_REFIT];
+				stage[side][1][count[side]] = shadeCost ? values[GI_TIMING_DENOISE] : values[GI_TIMING_REFIT];
 				stage[side][2][count[side]++] = values[GI_TIMING_TOTAL];
 			}
 	}
@@ -2177,9 +2184,9 @@ static void checkPlayerLightCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture
 	mc_gipixel_player_look(s, 0);
 	mc_gipixel_actor_begin(s, 0);
 	mc_gipixel_player_set(s, NULL, 0, NULL, 0, 0);
-	const char *names[3] = {"trace stage", "model builds", "GI total"};
+	const char *names[3] = {"trace stage", shadeCost ? "filter" : "model builds", "GI total"};
 	printf("PLAYER_LIGHT_COST grid %dx%d, figure of %d quads in the entity trace against %s, %d frames per side in ABBA blocks\n",
-	       s->w, s->h, QUADS, feetCost ? "itself without playerFeet (first person, standing still)" : shadeCost ? "itself without entityShade (standing still)" : actorsA ? "a 6-quad stand-in" : "no actors", count[1]);
+	       s->w, s->h, QUADS, feetCost ? "itself without playerFeet (first person, standing still)" : walking ? "itself without entityShade (walking)" : shadeCost ? "itself without entityShade (standing still)" : actorsA ? "a 6-quad stand-in" : "no actors", count[1]);
 	for (int m = 0; m < 3; m++) {
 		float without[3], with[3];
 		wrQuartiles(stage[0][m], count[0], without);
