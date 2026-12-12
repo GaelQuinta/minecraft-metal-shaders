@@ -401,8 +401,16 @@ typedef struct {
 // GI_FIXED_GUIDE_WRITE: the full-size raster guides (material, replaced) are allocated without shader write while the
 // polished mirrors (the one kernel that writes them) are not asked for, so that Metal may keep them losslessly compressed:
 // the world pass's writes, the guide clear and every later read move less memory. A frame that asks for the mirrors while
-// the guides lack it draws without them; the next frame's guides are made again with it (a lighting restart).
+// the guides lack it draws without them; the next frame's guides are made again with it (a lighting restart). The game
+// sets it by default (mcopt.shade.ptgi.test.fixed.guideWrite, false clears it); a tracer starts without it until Java
+// passes the bits, so the fixtures keep the guides with write unless they ask for it (GI_ALSO=fixed).
 #define GI_FIXED_GUIDE_WRITE 1u
+// GI_FIXED_ROUGH_CENSUS (mcopt.shade.ptgi.test.fixed.roughCensus): the rough reflections' filter and composite run only on
+// frames whose trace found a reflector texel (mcgirough.h).
+#define GI_FIXED_ROUGH_CENSUS 2u
+// GI_FIXED_ROUGH_FOLD (mcopt.shade.ptgi.test.fixed.roughFold): the rough reflections' trace and filter run before the
+// composition, and their composite is drawn inside the composition's pass instead of a full-size pass of its own.
+#define GI_FIXED_ROUGH_FOLD 4u
 void mc_gipixel_fixed(GiPixel *s, int bits) {
 	if (s) s->fixedBits = (uint32_t)bits;
 }
@@ -1066,7 +1074,8 @@ typedef struct GiComposeVariant {
 	atomic_bool ready;
 } GiComposeVariant;
 // Its key: bit 0 wet, 1 packed, 2 highlights, 3 materials, 4 look emitters, 5 to 28 the pixel format; or one of the rough
-// reflections' pipelines (constant 51): their composition (with bit 3 and the format), filter kernels.
+// reflections' pipelines (constant 51): their composition (with bit 3 and the format, and bit 0 for the variant drawn in a
+// wet composition's pass, mcopt.shade.ptgi.test.fixed.roughFold), filter kernels.
 enum { GI_ROUGH_SPATIAL_KEY = 1u << 29, GI_ROUGH_TEMPORAL_KEY = 1u << 30, GI_ROUGH_COMPOSE_KEY = 1u << 31, GI_UPSCALE_KEY = 3u << 27 };
 static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 	uint32_t key = v->key;
@@ -1086,6 +1095,10 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 			pd.vertexFunction = s->vs;
 			pd.fragmentFunction = fn;
 			pd.colorAttachments[0].pixelFormat = format;
+			if (wet) {
+				pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float; // (the water bed's light, left alone)
+				pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+			}
 			v->pipeline = giArchiveRender(s->device, pd, &error);
 		} else if (fn) {
 			v->pipeline = [s->device newComputePipelineStateWithFunction:fn error:&error];
@@ -3813,6 +3826,9 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 		[r setFragmentBuffer:near->texels offset:0 atIndex:7];
 	}
 	[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	// mcopt.shade.ptgi.test.fixed.roughFold: the rough reflections' composite over it in the same pass (it reads the
+	// composed colour from the tile as its own pass read it from memory), when giPixelRoughTrace ran before this pass.
+	if (s->fixedBits & GI_FIXED_ROUGH_FOLD) giRoughDraw(s, r, p, near, depth, gpu);
 	[r endEncoding];
 }
 #include "mcgihold.h"
@@ -3950,8 +3966,10 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		s->priorVolume = nil;
 		if (s->reference) result = giReferenceAccumulate(s, cb);
 		giFlickerMeasure(s, cb, result, s->lastReset);
+		bool fold = (s->fixedBits & GI_FIXED_ROUGH_FOLD) != 0; // (mcopt.shade.ptgi.test.fixed.roughFold)
+		if (fold) giPixelRoughTrace(s, enc, cb, p, g, depth, scene.pixelFormat, wet);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
-		giPixelRough(s, enc, cb, p, g, depth, scene, gpu);
+		if (!fold) giPixelRough(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> reflection = giPixelWaterReflect(s, enc, cb, p, g, depth, scene, gpu);
 		bool glass = giPixelGlassReflect(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> refraction = giPixelWaterRefract(s, enc, cb, p, g, depth, scene, gpu);

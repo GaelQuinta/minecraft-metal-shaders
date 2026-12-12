@@ -743,6 +743,9 @@ int main(int argc, char **argv) {
 		}
 		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
+		// GI_ALSO=fixed: mcopt.shade.ptgi.test.fixed.* as the game sets it (GI_FIXED=<bits>, default 1: guideWrite), from the
+		// first allocation on (set once: the census case, roughreflect.h, turns its own bit on and off).
+		if (giAlso("fixed")) mc_gipixel_fixed(s, getenv("GI_FIXED") ? atoi(getenv("GI_FIXED")) : 1);
 #ifndef GI_MIRROR_MOTION_BASE
 		// GI_MIRROR_HISTORY=<frames>: the mirrors' history as the game sets it (mcopt.shade.ptgi.test.reflections.history: 8), for
 		// the cost harnesses and the cases that do not set it themselves; unset, none (the mirrors as before).
@@ -1599,6 +1602,25 @@ int main(int argc, char **argv) {
 		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
+		// GI_ALSO=fixed (guideWrite): as in the game, a frame that asks for the polished mirrors while the guides lack shader
+		// write draws without them, and the next begin makes the guides again with it. The mirror cases resolve frames with
+		// no begin in between, so that frame and begin come first here. (The cases draw no raster depth of their own: the
+		// one the earlier cases left is copied into the new guide, as the world pass would draw it again.)
+		if (giAlso("fixed") && !s->guideWrite) {
+			GiPixelParams q = p;
+			q.lightDir.w = 1;
+			check(mc_gipixel_resolve(s, g, &enc, scene, depth, &q) > 0, "a frame asking for the polished mirrors");
+			finish(&enc);
+			id<MTLTexture> rasterDepth = [s->rasterDepth retain];
+			check(mc_gipixel_begin_scaled(s, &enc, s->allocW, s->allocH, s->renderW, s->renderH, s->scaleNumerator,
+			                              s->scaleDenominator, s->skipMetalFX ? 2 : 0) != 0 && s->guideWrite,
+			      "the next begin makes the guides again with shader write for the mirrors");
+			id<MTLBlitCommandEncoder> copy = [mc_frame_cmd(&enc) blitCommandEncoder];
+			[copy copyFromTexture:rasterDepth toTexture:s->rasterDepth];
+			[copy endEncoding];
+			finish(&enc);
+			[rasterDepth release];
+		}
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		mirrorHistoryTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);

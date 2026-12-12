@@ -84,7 +84,9 @@
 // GI_MATERIALS=1      set the built-in materials test switch (mc_gipixel_materials): built-in surfaces reflect
 // GI_HIGHLIGHT_CLASS=<n>  give every opaque block surface class n (ptgi_surface_defaults.metal; 6 is polished stone), as
 //                     captures from before the table carry none
-// GI_FIXED=<bits>    the mcopt.shade.ptgi.test.fixed.* trials (mc_gipixel_fixed; 1 guideWrite), read each frame
+// GI_FIXED_B=<bits>  compare: side B's GI_FIXED (on the shared scene: bit for bit with GI_REQUIRE_IDENTICAL=1)
+// GI_FIXED=<bits>    the mcopt.shade.ptgi.test.fixed.* trials (mc_gipixel_fixed; 1 guideWrite, 2 roughCensus, 4 roughFold), read each frame; 1 by
+//                     default, as in the game (guideWrite on); 0 the guides with shader write as before
 // GI_REFERENCE=1      every mode runs with the reference image on (mcopt.shade.ptgi.test.reference), e.g. stages for its cost
 // GI_METALFX_ENERGY=0 the MetalFX energy correction off (mcopt.shade.ptgi.test.metalfxEnergy, on by default as in the
 //                     game; with GI_FILTER=game or metalfx, the settings that run MetalFX)
@@ -389,6 +391,7 @@ typedef struct Side {
 	struct Side *leader;
 	// GI_METER=1: the game's flicker meter on this side, summed over the frames after GI_WARMUP
 	double meter[GI_FLICKER_VALUES];
+	bool sideB; // replaySides' second side (GI_FIXED_B)
 } Side;
 typedef struct {
 	Ctx ctx;
@@ -747,7 +750,8 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 			mc_gipixel_begin_scaled(d->s, e, info.allocW, info.allocH, rw, rh, info.numerator, info.denominator, info.allocationFlags & ~1);
 		}
 	}
-	mc_gipixel_fixed(d->s, (int)envNumber("GI_FIXED", 0)); // (mcopt.shade.ptgi.test.fixed.*, read each frame: GI_B_ENV can set it for side B)
+	// (mcopt.shade.ptgi.test.fixed.*, read each frame: GI_B_ENV can set it for shadertime's side B, GI_FIXED_B for compare's)
+	mc_gipixel_fixed(d->s, (int)envNumber(d->sideB && getenv("GI_FIXED_B") ? "GI_FIXED_B" : "GI_FIXED", 1));
 	check(mc_gipixel_begin_scaled(d->s, e, info.allocW, info.allocH, info.renderW, info.renderH, info.numerator, info.denominator,
 	                              info.allocationFlags) != 0, "replayed guide allocation");
 	if (d->s->w != info.traceW || d->s->h != info.traceH) {
@@ -1102,6 +1106,7 @@ static void cyclePrint(const char *name, const Cycle *cy) {
 static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, int frames, Metrics *m, RunCheck *checks, bool shared) {
 	Side side[2];
 	for (int k = 0; k < sides; k++) sideOpen(r, &side[k], k && shared ? &side[0] : NULL, k ? r->sourceB : nil);
+	if (sides > 1) side[1].sideB = true;
 	// GI_YOUNG_TILES_B=<0|1>: side B's mcopt.shade.ptgi.test.youngTiles (compare: the frames must be identical either way)
 	if (sides > 1 && getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(side[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	// GI_BOUNCE_SCALE_B=<percent>: side B's mcopt.shade.ptgi.test.bounceScale
@@ -1950,8 +1955,8 @@ static int modeCompare(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
 	uint32_t mask = getenv("GI_TRY") ? (uint32_t)atoi(getenv("GI_TRY")) & 255 : 0;
-	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B") || getenv("GI_BOUNCE_SCALE_B") || getenv("GI_LIGHT_CACHE_B"),
-	      "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders>, GI_YOUNG_TILES_B, GI_BOUNCE_SCALE_B or GI_LIGHT_CACHE_B");
+	check(mask != 0 || r->sourceB || getenv("GI_YOUNG_TILES_B") || getenv("GI_BOUNCE_SCALE_B") || getenv("GI_LIGHT_CACHE_B") || getenv("GI_FIXED_B"),
+	      "compare needs GI_TRY=<mask>, GI_SHADERS_B=<shaders>, GI_YOUNG_TILES_B, GI_BOUNCE_SCALE_B, GI_LIGHT_CACHE_B or GI_FIXED_B");
 	if (r->sourceB) printf("COMPARE side B runs the shaders in %s\n", getenv("GI_SHADERS_B"));
 	bool ok = compareMask(r, &c, dir.lastPathComponent, mask, getenv("GI_PASS") != NULL, envNumber("GI_REQUIRE_IDENTICAL", 0) != 0,
 	                      !getenv("GI_REBUILT"));

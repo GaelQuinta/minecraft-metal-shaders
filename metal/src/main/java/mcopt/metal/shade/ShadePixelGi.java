@@ -371,8 +371,10 @@ public final class ShadePixelGi {
 	// frames for less of the filter's time. On by default, read live; false gathers everywhere as before.
 	static final String YOUNG_TILES = "mcopt.shade.ptgi.test.youngTiles";
 	// Trials on the frame's work that does not shrink with the trace grid (PTGI.md, "The part of the frame the grid does not
-	// shrink"), each off by default and read live: .guideWrite, the full-size raster guides without shader write while the
-	// polished mirrors are off (GI_FIXED_GUIDE_WRITE, mcgipixel.m).
+	// shrink"), read live: .guideWrite (on by default; false turns it off for comparison), the full-size raster guides
+	// without shader write while the polished mirrors are off (GI_FIXED_GUIDE_WRITE, mcgipixel.m); .roughCensus (off by
+	// default), the rough reflections' filter and composite only on frames with a rough reflector in view (mcgirough.h);
+	// .roughFold (off by default), their composite drawn inside the composition's pass (GI_FIXED_ROUGH_FOLD, mcgipixel.m).
 	static final String FIXED = "mcopt.shade.ptgi.test.fixed.";
 	// Prototypes for a young history (mcgiyoung.h, PTGI_ISOLATION.md, test switches), off by default, read live, no option on
 	// the page yet; neither changes the history's layout, so a toggle keeps the lighting history. The world-space prior: true
@@ -763,7 +765,8 @@ public final class ShadePixelGi {
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_TILES.invokeExact(state, Live.b(YOUNG_TILES, true) ? 1 : 0);
-			Native.FIXED.invokeExact(state, Live.b(FIXED + "guideWrite", false) ? 1 : 0);
+			Native.FIXED.invokeExact(state, (Live.b(FIXED + "guideWrite", true) ? 1 : 0) | (Live.b(FIXED + "roughCensus", false) ? 2 : 0)
+				| (Live.b(FIXED + "roughFold", false) ? 4 : 0));
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_BUDGET, 0f, 0f, 100f) / 100f);

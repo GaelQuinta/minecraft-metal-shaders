@@ -35,8 +35,25 @@ struct GiRoughFrame {
 	uint debug;  // test aid: 1 no pre-blur and clamp, 2 reproject by the surface point, 4 no history or spatial filter,
 	             // 8 no spatial filter
 	uint editCap; // a publication that edits the scene: the history kept is at most this many frames long (0: no cap)
-	uint unused;
+	uint census;  // mcopt.shade.ptgi.test.fixed.roughCensus (mcgirough.h): bit 0 on, bits 1-2 this frame's set of the
+	              // census buffer, bit 3 the last frame's set is valid (its pass was a census one too)
 };
+// The census buffer (mcgirough.h, GI_ROUGH_CENSUS_SET): three sets of twelve words, one per frame in turn: the filter's
+// threadgroups (x, y, z, -), the composite's draw (vertices, instances, 0, 0), whether the passes ran (word 8). The trace
+// fills its frame's set when any texel is a reflector and clears the next frame's; all zero, nothing after it runs.
+constant uint GI_ROUGH_CENSUS_WORDS = 12;
+static void giRoughCensusMark(device atomic_uint *census, uint bits, constant GiPixelParams &p) {
+	device atomic_uint *set = census + GI_ROUGH_CENSUS_WORDS * ((bits >> 1) & 3u);
+	// (most groups find the set filled already: a read, not six stores to the one line from every group)
+	if (atomic_load_explicit(&set[8], memory_order_relaxed) != 0) return;
+	uint2 groups = (uint2(p.screen.zw) + 7u) / 8u;
+	atomic_store_explicit(&set[0], groups.x, memory_order_relaxed);
+	atomic_store_explicit(&set[1], groups.y, memory_order_relaxed);
+	atomic_store_explicit(&set[2], 1u, memory_order_relaxed);
+	atomic_store_explicit(&set[4], 3u, memory_order_relaxed);
+	atomic_store_explicit(&set[5], 1u, memory_order_relaxed);
+	atomic_store_explicit(&set[8], 1u, memory_order_relaxed);
+}
 struct GiRoughGuide {
 	float3 normal;
 	float coverage, alpha;
@@ -130,8 +147,13 @@ kernel void gi_rough_trace(
     texture2d<half, access::read> replaced [[texture(3)]], texture2d<half, access::write> sampled [[texture(4)]],
     texture2d<half, access::write> aux [[texture(5)]], texture2d<uint, access::write> keys [[texture(6)]],
     constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
+    constant GiRoughFrame &frame [[buffer(16)]], device atomic_uint *census [[buffer(17)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (!GI_ROUGH || any(xy >= uint2(p.screen.zw))) return;
+	// (the census: the next frame's set starts empty; nothing reads it before then)
+	if ((frame.census & 1u) != 0 && all(xy == 0))
+		for (uint i = 0; i < GI_ROUGH_CENSUS_WORDS; i++)
+			atomic_store_explicit(&census[GI_ROUGH_CENSUS_WORDS * ((((frame.census >> 1) & 3u) + 1u) % 3u) + i], 0u, memory_order_relaxed);
 	uint2 raster = giRoughRaster(xy, p);
 	half encoded = material.read(raster).a;
 	GiRoughGuide guide = giUnpackRoughGuide(encoded);
@@ -146,8 +168,11 @@ kernel void gi_rough_trace(
 	bool own = GI_MATERIALS && builtin.w > 0;
 	float3 origin = position - p.grid.xyz + .003 * guide.normal;
 	uint n = uint(p.grid.w);
-	if (!guide.valid || z <= 0 || abs(rasterDepth.read(raster).x - z) >= 1e-7 || any(origin < 0) ||
-	    any(origin >= float(n))) {
+	bool empty = !guide.valid || z <= 0 || abs(rasterDepth.read(raster).x - z) >= 1e-7 || any(origin < 0) ||
+	            any(origin >= float(n));
+	// The census: one reflector texel anywhere lets the filter and the composite run this frame.
+	if ((frame.census & 1u) != 0 && simd_any(!empty) && simd_is_first()) giRoughCensusMark(census, frame.census, p);
+	if (empty) {
 		sampled.write(half4(0), xy);
 		aux.write(half4(0), xy);
 		keys.write(uint4(0), xy);
@@ -321,7 +346,7 @@ kernel void gi_rough_temporal(
     texture2d<half, access::read> previous [[texture(7)]], texture2d<float, access::read> previousMoments [[texture(8)]],
     texture2d<uint, access::read> previousKeys [[texture(9)]], texture2d<half, access::write> history [[texture(10)]],
     texture2d<float, access::write> moments [[texture(11)]], texture2d<uint, access::write> historyKeys [[texture(12)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    device const uint *census [[buffer(17)]], uint2 xy [[thread_position_in_grid]]) {
 	int2 extent = int2(p.screen.zw);
 	if (!GI_ROUGH || any(int2(xy) >= extent)) return;
 	uint key = keys.read(xy).r;
@@ -368,7 +393,9 @@ kernel void gi_rough_temporal(
 	// Where no ray of the 3x3 found a surface (light sampling may still have lit it), the 5x5's, else the distance the
 	// history kept at this surface point.
 	float4 before = 0, beforeMoments = 0;
-	bool kept = frame.valid && (frame.debug & 4u) == 0;
+	// (the census: a last frame whose passes did not run left no history; today's would hold no reflector, kept by none)
+	bool kept = frame.valid && (frame.debug & 4u) == 0 &&
+	            ((frame.census & 8u) == 0 || census[GI_ROUGH_CENSUS_WORDS * ((((frame.census >> 1) & 3u) + 2u) % 3u) + 8u] != 0);
 	bool atSurface = kept && giRoughPrevious(position, key, p, previous, previousMoments, previousKeys, before, beforeMoments);
 	float reach = hits > 0      ? distance / hits
 	              : farHits > 0 ? farDistance / farHits

@@ -8,7 +8,7 @@
 
 // GiRoughFrame in ptgi_rough_reflections.metal.
 typedef struct {
-	uint32_t valid, debug, editCap, unused;
+	uint32_t valid, debug, editCap, census;
 } GiRoughFrame;
 _Static_assert(sizeof(GiRoughFrame) == 16, "rough reflection frame ABI");
 // The longest history a rough reflection keeps through a publication that edits the scene (frames, before this one's).
@@ -17,7 +17,7 @@ typedef struct GiRough {
 	id<MTLComputePipelineState> temporal, spatial;
 	id<MTLRenderPipelineState> compose;
 	MTLPixelFormat composeFormat;
-	bool tried, composeMaterials;
+	bool tried, composeMaterials, composeWet;
 	// Trace grid: this frame's samples (rgb hit light x weight, a miss weight), hit distance / hit / alpha, plane keys;
 	// the history (colour, count and luminance moments, keys) in two banks; the filtered result.
 	id<MTLTexture> sampled, aux, keys, history[2], moments[2], historyKeys[2], filtered;
@@ -25,7 +25,18 @@ typedef struct GiRough {
 	uint64_t serial;
 	int32_t origin[4]; // the volume the history was traced in: world origin and side
 	bool historyValid;
+	// mcopt.shade.ptgi.test.fixed.roughCensus (GI_FIXED_ROUGH_CENSUS): the census buffer (three sets of
+	// GI_ROUGH_CENSUS_WORDS words, GiRoughFrame.census in ptgi_rough_reflections.metal), this frame's set, and whether the
+	// last pass encoded was a census one (its set then says whether its filter ran).
+	id<MTLBuffer> census;
+	uint32_t censusSet;
+	bool censusLast;
+	// This frame's composite, once its trace and filter are encoded: drawn by giPixelRough's own pass, or with
+	// mcopt.shade.ptgi.test.fixed.roughFold inside the composition's (giRoughDraw); the census set it reads, if any.
+	bool drawPending, drawCensus;
+	NSUInteger drawAt;
 } GiRough;
+enum { GI_ROUGH_CENSUS_WORDS = 12 };
 
 static void giRoughReleaseImages(GiRough *r) {
 	id<MTLTexture> *all[] = {&r->sampled, &r->aux, &r->keys, &r->history[0], &r->history[1], &r->moments[0],
@@ -44,6 +55,7 @@ static void giRoughRelease(GiPixel *s) {
 	[r->temporal release];
 	[r->spatial release];
 	[r->compose release];
+	[r->census release];
 	free(r);
 	s->rough = NULL;
 }
@@ -76,14 +88,17 @@ static void giRoughAdopt(id *slot, id pipeline) {
 	[*slot release];
 	*slot = [pipeline retain];
 }
-static bool giRoughPipelines(GiPixel *s, GiRough *r, MTLPixelFormat format) {
+// wet: the composite drawn inside the composition's pass while it also writes the water bed's light (attachment 1, which
+// this pipeline leaves alone; mcopt.shade.ptgi.test.fixed.roughFold).
+static bool giRoughPipelines(GiPixel *s, GiRough *r, MTLPixelFormat format, bool wet) {
 	// The game: the same three pipelines built by a worker (giComposeRecord), none of the passes until all are ready, as
 	// with the trace's (giRayDeferred); kept for the tracer's life, so the switches flip without compiling again.
 	if (!giRaySync) {
 		bool pending[3];
 		GiComposeVariant *temporal = giComposeRecord(s, GI_ROUGH_TEMPORAL_KEY, &pending[0]);
 		GiComposeVariant *spatial = giComposeRecord(s, GI_ROUGH_SPATIAL_KEY, &pending[1]);
-		GiComposeVariant *compose = giComposeRecord(s, GI_ROUGH_COMPOSE_KEY | ((uint32_t)format << 5) | ((uint32_t)s->materials << 3), &pending[2]);
+		GiComposeVariant *compose =
+		    giComposeRecord(s, GI_ROUGH_COMPOSE_KEY | ((uint32_t)format << 5) | ((uint32_t)s->materials << 3) | (wet ? 1u : 0u), &pending[2]);
 		if (!temporal || !spatial || !compose) return false;
 		giRoughAdopt(&r->temporal, temporal->pipeline);
 		giRoughAdopt(&r->spatial, spatial->pipeline);
@@ -91,6 +106,7 @@ static bool giRoughPipelines(GiPixel *s, GiRough *r, MTLPixelFormat format) {
 		r->tried = true;
 		r->composeFormat = format;
 		r->composeMaterials = s->materials;
+		r->composeWet = wet;
 		return r->temporal && r->spatial && r->compose;
 	}
 	MTLFunctionConstantValues *constants = [[MTLFunctionConstantValues new] autorelease];
@@ -108,7 +124,7 @@ static bool giRoughPipelines(GiPixel *s, GiRough *r, MTLPixelFormat format) {
 	}
 	// The built-in materials' composition (function constant 58) lays their reflection over the raster colour.
 	bool materials = s->materials;
-	if (r->compose && (r->composeFormat != format || r->composeMaterials != materials)) {
+	if (r->compose && (r->composeFormat != format || r->composeMaterials != materials || r->composeWet != wet)) {
 		[r->compose release];
 		r->compose = nil;
 	}
@@ -120,11 +136,16 @@ static bool giRoughPipelines(GiPixel *s, GiRough *r, MTLPixelFormat format) {
 			pd.vertexFunction = s->vs;
 			pd.fragmentFunction = fragment;
 			pd.colorAttachments[0].pixelFormat = format;
+			if (wet) {
+				pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float; // (s->waterLight)
+				pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+			}
 			r->compose = [s->device newRenderPipelineStateWithDescriptor:pd error:&error];
 		}
 		if (!r->compose) fprintf(stderr, "[mcopt] GI rough reflection composition: %s\n", error.localizedDescription.UTF8String ?: "missing function");
 		r->composeFormat = format;
 		r->composeMaterials = materials;
+		r->composeWet = wet;
 	}
 	return r->temporal && r->spatial && r->compose;
 }
@@ -142,20 +163,28 @@ void mc_gipixel_materials(GiPixel *s, int on) {
 void mc_gipixel_rough_debug(GiPixel *s, int bits) {
 	if (s) s->roughDebug = (uint32_t)bits;
 }
+// mcopt.shade.ptgi.test.fixed.roughCensus (GI_FIXED_ROUGH_CENSUS, off by default): the trace counts its reflector texels
+// as it goes (one flag per frame, no read back), and the filter's two kernels and the composite take their size from it:
+// a frame with no rough reflector texel in view runs the trace's early-out alone. Such a frame's passes would write only
+// empty keys and zeros, and the composite would discard every pixel, so the frame is the same; the history they skip
+// would hold no texel a later frame could match, so the next frame's filter starts its texels anew (GiRoughFrame.census
+// bit 3, the last pass's set) exactly as it would have.
 // After the diffuse composition, before the water mirror (which may read the composed metal). The trace reads the
 // receiver guides of the whole frame, so it runs once the diffuse passes are done with them.
-static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *g,
-                         id<MTLTexture> depth, id<MTLTexture> scene, id<MTLBuffer> gpu) {
+// The trace and filter; true when the composite is to be drawn (giRoughDraw). wet: see giRoughPipelines.
+static bool giPixelRoughTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *g,
+                              id<MTLTexture> depth, MTLPixelFormat format, bool wet) {
+	if (s->rough) s->rough->drawPending = false;
 	if (!s->roughReflections && !s->materials) {
 		giRoughRelease(s);
-		return;
+		return false;
 	}
-	if (!s->rough && !(s->rough = calloc(1, sizeof(GiRough)))) return;
+	if (!s->rough && !(s->rough = calloc(1, sizeof(GiRough)))) return false;
 	GiRough *r = s->rough;
 	GiRayPipeline *ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0) | giCacheFlag(s), NULL); // (off the render thread: none until ready)
 	// (the light cache's reader, mcgicache.h, until its pipeline is built: the reflections as with the switch off)
 	if (!ray && giCacheFlag(s)) ray = giRayDeferred(s, GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (s->materials ? GI_RAY_MATERIALS : 0), NULL);
-	if (!ray || !giRoughPipelines(s, r, scene.pixelFormat) || !giRoughImages(s, r)) return;
+	if (!ray || !giRoughPipelines(s, r, format, wet) || !giRoughImages(s, r)) return false;
 	// A new publication of the same volume keeps the history: the game republishes a held view's scene several times a
 	// second (a section rebuilt with the same cells, a light update), and a history that started again on each one never
 	// grew past a few samples, which showed as flicker on every rough reflector. One whose cells match the last (no change
@@ -164,8 +193,17 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	bool sameVolume = r->origin[0] == g->params.worldOrigin[0] && r->origin[1] == g->params.worldOrigin[1] &&
 	                  r->origin[2] == g->params.worldOrigin[2] && r->origin[3] == (int32_t)g->params.info[0];
 	bool republished = r->serial != g->serial;
+	bool census = (s->fixedBits & GI_FIXED_ROUGH_CENSUS) != 0;
+	if (!r->census) {
+		r->census = [s->device newBufferWithLength:3 * GI_ROUGH_CENSUS_WORDS * 4 options:MTLResourceStorageModeShared];
+		if (!r->census) return false;
+		memset(r->census.contents, 0, r->census.length);
+		r->census.label = @"GI rough reflection census";
+	}
 	GiRoughFrame frame = {.valid = r->historyValid && (!republished || sameVolume) && !s->lastReset, .debug = s->roughDebug,
-	                      .editCap = republished && g->changes.minimum.w > 0 ? GI_ROUGH_EDIT_FRAMES : 0};
+	                      .editCap = republished && g->changes.minimum.w > 0 ? GI_ROUGH_EDIT_FRAMES : 0,
+	                      .census = census ? 1u | r->censusSet << 1 | (r->censusLast ? 8u : 0u) : 0u};
+	NSUInteger censusAt = (NSUInteger)r->censusSet * GI_ROUGH_CENSUS_WORDS * 4;
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_REFLECT, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
 	c.label = @"GI rough metal reflections";
@@ -173,7 +211,7 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 		[c endEncoding];
 		[c release];
 		r->historyValid = false;
-		return;
+		return false;
 	}
 	[c setAccelerationStructure:g->scene atBufferIndex:0];
 	for (id<MTLAccelerationStructure> leaf in g->leaves)
@@ -195,36 +233,56 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	[c setBytes:&g->absorbers length:sizeof(g->absorbers) atIndex:14];
 	[c setBytes:g->params.worldOrigin length:16 atIndex:15];
 	[c setBytes:&frame length:sizeof(frame) atIndex:16];
+	[c setBuffer:r->census offset:0 atIndex:17];
 	if (ray->flags & GI_RAY_LIGHT_CACHE) giCacheBind(s, c, 25);
 	id<MTLTexture> traced[] = {s->material, s->rasterDepth, depth, s->replaced, r->sampled, r->aux, r->keys};
 	[c setTextures:traced withRange:NSMakeRange(0, 7)];
 	[c setTexture:s->environment ?: s->material atIndex:22];
 	MTLSize grid = MTLSizeMake(s->w, s->h, 1), group = MTLSizeMake(8, 8, 1);
 	[c dispatchThreads:grid threadsPerThreadgroup:group];
-	[c memoryBarrierWithScope:MTLBarrierScopeTextures];
+	if (census) {
+		// (the filter in an encoder of its own, so that its sizes are read once the trace has written them)
+		[c endEncoding];
+		[c release];
+		timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_REFLECT, MTLDispatchTypeSerial) : nil;
+		c = timed ? [[cb computeCommandEncoderWithDescriptor:timed] retain] : mc_profiled_compute(enc, cb, MTLDispatchTypeSerial);
+		c.label = @"GI rough metal reflections filter";
+		[c setBytes:p length:sizeof(*p) atIndex:3];
+		[c setBytes:&frame length:sizeof(frame) atIndex:16];
+		[c setBuffer:r->census offset:0 atIndex:17];
+		[c setTextures:traced withRange:NSMakeRange(0, 7)];
+	} else
+		[c memoryBarrierWithScope:MTLBarrierScopeTextures];
 	id<MTLTexture> banks[] = {r->history[r->read], r->moments[r->read], r->historyKeys[r->read],
 	                          r->history[r->read ^ 1], r->moments[r->read ^ 1], r->historyKeys[r->read ^ 1], r->filtered};
 	[c setTextures:banks withRange:NSMakeRange(7, 7)];
 	[c setComputePipelineState:r->temporal];
-	[c dispatchThreads:grid threadsPerThreadgroup:group];
+	if (census) [c dispatchThreadgroupsWithIndirectBuffer:r->census indirectBufferOffset:censusAt threadsPerThreadgroup:group];
+	else [c dispatchThreads:grid threadsPerThreadgroup:group];
 	[c memoryBarrierWithScope:MTLBarrierScopeTextures];
 	[c setComputePipelineState:r->spatial];
-	[c dispatchThreads:grid threadsPerThreadgroup:group];
+	if (census) [c dispatchThreadgroupsWithIndirectBuffer:r->census indirectBufferOffset:censusAt threadsPerThreadgroup:group];
+	else [c dispatchThreads:grid threadsPerThreadgroup:group];
 	[c endEncoding];
 	[c release];
+	r->censusLast = census;
+	r->censusSet = census ? (r->censusSet + 1) % 3 : 0;
 	r->read ^= 1;
 	r->serial = g->serial;
 	for (int i = 0; i < 3; i++) r->origin[i] = g->params.worldOrigin[i];
 	r->origin[3] = (int32_t)g->params.info[0];
 	r->historyValid = true;
-
-	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-	rp.colorAttachments[0].texture = scene;
-	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
-	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-	if (mc_gi_timing_on) mc_gi_time_render(cb, rp, GI_TIME_REFLECT);
-	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
-	e.label = @"GI rough metal reflections composite";
+	r->drawPending = true;
+	r->drawCensus = census;
+	r->drawAt = censusAt;
+	return true;
+}
+// The composite over the frame, on a render encoder whose attachment 0 is the frame (its own pass, or the composition's).
+static void giRoughDraw(GiPixel *s, id<MTLRenderCommandEncoder> e, const GiPixelParams *p, GiScene *g, id<MTLTexture> depth,
+                        id<MTLBuffer> gpu) {
+	GiRough *r = s->rough;
+	if (!r || !r->drawPending) return;
+	r->drawPending = false;
 	[e setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
 	[e setRenderPipelineState:r->compose];
 	[e setFragmentBytes:p length:sizeof(*p) atIndex:0];
@@ -233,6 +291,19 @@ static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const Gi
 	[e setFragmentBuffer:g->cells offset:0 atIndex:3]; // the built-in surface classes (read only with constant 58)
 	id<MTLTexture> ins[] = {r->filtered, r->keys, s->material, s->replaced, s->rasterDepth, depth};
 	[e setFragmentTextures:ins withRange:NSMakeRange(1, 6)];
-	[e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	if (r->drawCensus) [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:r->census indirectBufferOffset:r->drawAt + 16];
+	else [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+}
+static void giPixelRough(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p, GiScene *g,
+                         id<MTLTexture> depth, id<MTLTexture> scene, id<MTLBuffer> gpu) {
+	if (!giPixelRoughTrace(s, enc, cb, p, g, depth, scene.pixelFormat, false)) return;
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = scene;
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	if (mc_gi_timing_on) mc_gi_time_render(cb, rp, GI_TIME_REFLECT);
+	id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+	e.label = @"GI rough metal reflections composite";
+	giRoughDraw(s, e, p, g, depth, gpu);
 	[e endEncoding];
 }
