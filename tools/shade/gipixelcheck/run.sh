@@ -242,6 +242,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # passes on min(.5 x Leaf light x a, 1 - a) of the sun under it and visible leaves the same share of the sky at their far
     # face (nothing without the leaf switch), and the volume follows a torch placed or removed on the publishing frame.
     step GI_TRANSLUCENT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
+    # Waving leaves: a sunlit leaf wall drawn off its rest plane by as much as the author's waving moves it, inward and
+    # outward, keeps the share of receivers, the raw light and the composed frame of the wall at rest.
+    step GI_FOLIAGE_SWAY_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 raw 2
     # Traced light on glass panes (mcopt.shade.ptgi.test.paneLight): a pane between a torch-lit half and a dark half takes the
     # CPU's light on the torch's side and none on the dark side, as the walls beside it; a stained pane the same, with the
     # light through it tinted by its bar; under the sky its outside takes the sky and its inside, facing a black room, none;

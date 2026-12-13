@@ -180,6 +180,21 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 	// not every one is traced) and compose from the traced light beside them (gi_pixel_compose).
 	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && (bodies || !giFallbackBody(back));
 }
+// The author's terrain shader waves leaves (own/terrain.metal ownSway: up to .075 of a block across at the default
+// strength, more in storms), and the traced leaf is the still cube. A face drawn inside the cube traced from inside it, its
+// own face stopping the sun and the sky (the leaf went dark as it swayed), and one drawn over .03 in front of it was no
+// receiver. A foliage receiver takes the face at rest: along its normal, the nearest block face of a leaf cell. The other
+// coordinates stay (the face slides over itself), and so does a face within 1/512 of the plane (one that does not wave).
+static float3 giFoliageRest(float3 local, float3 n, GiGrid cells, int side) {
+	uint axis = n.x != 0 ? 0u : n.y != 0 ? 1u : 2u;
+	float plane = round(local[axis]);
+	if (abs(local[axis] - plane) < 1. / 512.) return local;
+	float3 rest = local;
+	rest[axis] = plane;
+	int3 solid = int3(floor(rest - n * .03));
+	if (any(solid < 0) || any(solid >= side) || cells[giIndex(uint3(solid), side)].albedo.w != 3) return local;
+	return rest;
+}
 
 // With bodyFaces 1 a fallback body's face is lit from the traced light of the ordinary receivers beside it on screen: the trace
 // grid's texels at GI_BODY_TAPS places around it, eight directions at 0.5, then 1, then 1.75 blocks (composition stops at the third that counts) (giBodyFootprint: blocks per
@@ -478,8 +493,16 @@ kernel void gi_pixel_trace(
 	float4 h = p.invViewProj * float4(uv * 2 - 1, z, 1);
 	float3 position = h.xyz / max(abs(h.w), 1e-8) * sign(h.w);
 	float3 local = position - p.grid.xyz, n = guide.normal;
-	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
 	int side = int(p.grid.w);
+	// (a waving leaf: its light from the face at rest, local; position stays the drawn point, which the motion vector, the
+	// entity history and the filter's guides follow, as the raster's depth does)
+	bool swayed = false;
+	if (guide.foliage && !guide.far && !guide.mirror) {
+		float3 rest = giFoliageRest(local, n, cells, side);
+		swayed = any(rest != local);
+		local = rest;
+	}
+	int3 solid = int3(floor(local - n * .03)), air = int3(floor(local + n * .03));
 	bool valid = !guide.mirror && !guide.far && guide.coverage > 0 && z > 0 && abs(z - rasterDepth.read(raster).x) < 1e-7 && all(solid >= 0) &&
 	             all(solid < side) && all(air >= 0) && all(air < side);
 	float3 bladeMotion = 0;
@@ -643,7 +666,8 @@ kernel void gi_pixel_trace(
 		float3 rasterNormal = n;
 		float3 origin = bodyFace ? giBodyFront(local, n) : giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
 		// The reuse pass would test its neighbours' samples from the surface, inside the boxes: such a receiver keeps its own.
-		if (any(origin != local + n * .003)) reservoirs = false;
+		// (so does a waving leaf off its rest plane: the reuse pass takes the receiver from the drawn depth)
+		if (any(origin != local + n * .003) || swayed) reservoirs = false;
 		GiPortalGuide aperture = {};
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 0 && (any(p.sky.rgb > 0) || p.sun.w > 2.5))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
@@ -893,7 +917,7 @@ kernel void gi_pixel_trace(
 		if (!guide.entity) {
 			signature = actorShadow;
 			if (valid && hasPrevious && !(last >> 16u) && (last & 65535u) != actorShadow) entityReject = true;
-			if (GI_ACTOR_SHADE && valid && hasPrevious) actorEdge = giActorShadowsMoved(position, p, actors);
+			if (GI_ACTOR_SHADE && valid && hasPrevious) actorEdge = giActorShadowsMoved(local + p.grid.xyz, p, actors);
 		}
 		currentEntity.write(uint4(signature), xy);
 	}

@@ -343,6 +343,8 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		// that this exact receiver also belongs to the published terrain before
 		// substituting traced radiance, as a full-resolution primary ray would.
 		float3 local = position - p.grid.xyz;
+		// (a waving leaf: the face at rest, as gi_pixel_trace takes it; the taps below compare the drawn planes)
+		if (guide.foliage && !guide.far) local = giFoliageRest(local, guide.normal, cells, int(p.grid.w));
 		if (!guide.entity && !guide.plant && !guide.far) lampCave = giLampCave(local, guide.normal, cells, p);
 		bool reconstruct = true;
 		if (!guide.entity && !guide.plant && !guide.far) {

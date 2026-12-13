@@ -572,6 +572,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "reference.h"
 #include "shafts.h"
 #include "translucent.h"
+#include "foliagesway.h"
 #include "panelight.h"
 #include "entitylights.h"
 #include "farrange.h"
@@ -975,6 +976,10 @@ int main(int argc, char **argv) {
 		if (getenv("GI_TRANSLUCENT_ONLY")) {
 			if (getenv("GI_TRANSLUCENT_COST")) translucentCost(s, g, &enc, scene, depth, p, cells, &gp);
 			else translucentTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
+		if (getenv("GI_FOLIAGE_SWAY_ONLY")) {
+			foliageSwayTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_PANE_LIGHT_ONLY")) {
