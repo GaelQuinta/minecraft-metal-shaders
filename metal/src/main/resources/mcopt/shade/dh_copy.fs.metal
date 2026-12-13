@@ -18,7 +18,18 @@ fragment float4 main0(DhCopyIn in [[stage_in]], float4 dst [[color(0)]], texture
                       sampler srcSmplr [[sampler(MCOPT_SLOT_uCopyTexture)]], constant ShadeLook &sl [[buffer(17)]]) {
 	float4 c = src.sample(srcSmplr, in.texCoord);
 	if (c.a <= 0.0) discard_fragment();
-	return float4(mix(dst.rgb, shadeLdrToHdr(c.rgb, sl), saturate(c.a)), dst.a);
+	float alpha = dst.a;
+	if (sl.waterShadow.y > 1.5) {
+		// Undo dh_far_fade's packing. Only a fully covered LOD owns the ray.
+		// Negative reciprocal distance is distinct from ordinary alpha and leaf sway (>1.5).
+		float code = c.a * 255.0;
+		if (code > 127.5) {
+			float k = (code - 128.0) / 127.0;
+			alpha = -max(k * k / 16.0, 1.0 / 16384.0);
+		}
+		c.a = code / 127.0;
+	}
+	return float4(mix(dst.rgb, shadeLdrToHdr(c.rgb, sl), saturate(c.a)), alpha);
 }
 #else
 fragment float4 main0(DhCopyIn in [[stage_in]], texture2d<float> src [[texture(MCOPT_SLOT_uCopyTexture)]],
