@@ -77,10 +77,14 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("stars.vs.metal"), s3 + ShadeMsl.skyStage("stars.vs.metal"));
 		// FT1: Distant Horizons' LOD terrain stages (ShadeDh), with DH's uniform order (shared, unique, lightmap, frag, atlas)
 		String sd = MetalShaderRegistry.slotDefines(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
-		Files.writeString(out.resolve("dh_terrain.vs.metal"), sd + ShadeMsl.prelude() + ShadeMsl.resource("dh_terrain.vs.metal"));
-		Files.writeString(out.resolve("dh_terrain.fs.metal"), sd + ShadeMsl.prelude() + ShadeMsl.resource("dh_terrain.fs.metal"));
-		Files.writeString(out.resolve("dh_terrain_water.fs.metal"), sd + ShadeMsl.prelude() + "#define SHADE_DH_TRANSLUCENT\n" + ShadeMsl.resource("dh_terrain.fs.metal"));
-		Files.writeString(out.resolve("dh_terrain_jitter.vs.metal"), sd + ShadeMsl.prelude() + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
+		for (boolean model : new boolean[] {false, true}) {
+			String name = model ? "dh_terrain_34" : "dh_terrain";
+			String prefix = sd + ShadeMsl.prelude() + (model ? "#define SHADE_DH_34\n" : "");
+			Files.writeString(out.resolve(name + ".vs.metal"), prefix + ShadeMsl.resource("dh_terrain.vs.metal"));
+			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
+		}
 		// FT2: DH's far fade and copy (ShadeDh.DIRECT), DH's uniform orders; the copy also as the HDR target's variant
 		String sf = MetalShaderRegistry.slotDefines(List.of("fragUniformBlock", "uMcColorTexture", "uDhColorTexture", "uDhDepthTexture"));
 		Files.writeString(out.resolve("dh_far_fade.fs.metal"), sf + ShadeMsl.prelude() + ShadeMsl.resource("dh_far_fade.fs.metal"));

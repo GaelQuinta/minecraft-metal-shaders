@@ -285,7 +285,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	}
 	bool stillPx = camStill && !leafMoved && all(moved == float3(0.0));
 	float4 prev;
-	float2 uvPrev;
+	float2 uvPrev, prevNdc = ndc;
 	if (stillPx) {
 		prev = float4(ndc * iw, 0.0, iw);
 		uvPrev = q * p.output.zw;
@@ -302,9 +302,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			float3 leafDelta = taaLeafSway(a, p.leafNow, A) - taaLeafSway(a, p.leafPrev, A);
 			prev -= p.prevVP * float4(leafDelta, 0.0);
 		}
-		uvPrev = prev.xy / prev.w * 0.5 + 0.5;
+		prevNdc = prev.xy / prev.w;
+		uvPrev = prevNdc * 0.5 + 0.5;
 	}
 
+	float motionPx = stillPx ? 0.0 : length(uvPrev * p.output.xy - q);
 	TaaOut o;
 	bool skyNow = zmax <= 0.0;
 	float vdNear = skyNow ? 65000.0 : clamp(viewDepth, 0.01, 60000.0);
@@ -326,28 +328,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		// (2.0.1c anti-flicker) on stillPx (still camera, outside mover boxes, non-swaying surface), depth jumps across
 		// static silhouettes come from Halton(2,3) jitter flipping zmax (especially on RG11B10F balanced/performance where
 		// leafCount is unavailable); color variance clipping handles real block edits cleanly, so keep disocclusion = 0.
+		float stored = float(pd.r);
+		bool skyThen = stored > 60000.0;
 		if (!stillPx) {
-			float stored = float(pd.r);
-			bool skyThen = stored > 60000.0;
 			float tolerance = 0.03 * prev.w + 0.1;
 			disocclusion = skyNow || skyThen ? half(skyNow != skyThen) : half(saturate((abs(stored - prev.w) - tolerance) / tolerance));
-			// Jitter can pick a different leaf through a cutout even when both depths
-			// are terrain. For subpixel sway on a fixed camera keep the reprojected
-			// history and let the colour box reject changes. Keep normal rejection for
-			// moving entities, larger motion and newly exposed non-leaf surfaces.
-			if (camStill && leafMoved && disocclusion > 0.0h && all(moved == float3(0.0))) {
-				float2 swayPx = uvPrev * p.output.xy - q;
-				if (dot(swayPx, swayPx) < 1.0) disocclusion = 0.0h;
-			}
-			// At distance, jitter can switch between terraces even when all four taps
-			// land on the same one. Compare the two depths' parallax along this ray:
-			// rotation cancels, leaving the previous projection's translation times
-			// the difference of reciprocal depths. Above 0.4 px keep normal rejection.
-			if (!camStill && disocclusion > 0.0h && !skyNow && !skyThen && min(stored, prev.w) > 96.0 && all(moved == float3(0.0))) {
-				float4 t = p.prevVP[3];
-				float2 parallax = (t.xy - prev.xy / prev.w * t.w) * (1.0 / stored - 1.0 / prev.w) * (0.5 * p.output.xy);
-				disocclusion *= half(smoothstep(0.12, 0.4, length(parallax)));
-			}
 			// In motion (panning, walking), when z4 straddles a silhouette with low relative parallax (<1.5 output px, e.g.
 			// rotation or distant hills/horizon/leaves) and stored matches the far layer zmin, Halton jitter flipped zmax
 			// across the edge rather than exposing a true disocclusion — keep history (still variance-clamped!).
@@ -375,11 +360,30 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 				}
 			}
 		}
+		// Only the original rejection and silhouette exceptions may reuse geometry. Similar
+		// projected colours on different terraces or leaves do not imply a second depth layer.
+		bool reuseDepth = disocclusion < 0.5h;
+		if (disocclusion > 0.0h && all(moved == float3(0.0))) {
+			// Jitter can pick a different leaf through a cutout even when both depths
+			// are terrain. For subpixel sway on a fixed camera keep the reprojected
+			// history and let the colour box reject changes. Keep normal rejection for
+			// moving entities, larger motion and newly exposed non-leaf surfaces.
+			if (camStill && leafMoved && !skyThen && motionPx < 1.0) disocclusion = 0.0h;
+			// At distance, jitter can switch between terraces even when all four taps
+			// land on the same one. Compare the two depths' parallax along this ray:
+			// rotation cancels, leaving the previous projection's translation times
+			// the difference of reciprocal depths. Above 0.4 px keep normal rejection.
+			if (!camStill && !skyNow && !skyThen && min(stored, prev.w) > 96.0) {
+				float4 t = p.prevVP[3];
+				float2 parallax = (t.xy - prevNdc * t.w) * (1.0 / stored - 1.0 / prev.w) * (0.5 * p.output.xy);
+				disocclusion *= half(smoothstep(0.12, 0.4, length(parallax)));
+			}
+		}
 		// (2.0.1c) Temporally resolved 2-layer depth computed here so all depth temporaries die BEFORE Catmull-Rom (no register spill!)
 		bool isEdgeNow = !skyNow && (zmin <= 0.0 || zmax > zmin * 1.25);
 		float pN = float(pd.b), pF = float(pd.a);
 		bool pTwo = pF > pN * 1.22 + 0.5;
-		if (isEdgeNow || pTwo || (disocclusion < 0.5h && !taaSameLayer(vdNear, pN))) {
+		if (isEdgeNow || pTwo || (reuseDepth && !taaSameLayer(vdNear, pN))) {
 			float cN = vdNear, cF = vdNear, cCen = vdNear;
 			half curW = 1.0h;
 			if (isEdgeNow) {
@@ -393,7 +397,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			}
 			float outN = cN, outF = cF;
 			half outW = curW;
-			if (disocclusion < 0.5h) {
+			if (reuseDepth) {
 				half pW = pd.g;
 				// (2.0.1h) When a falling leaf particle or fast-moving occluder leaves a still pixel so all 4 depth corners
 				// agree on one layer (!isEdgeNow), decay the stale 2-layer depth coverage 3.5x faster (~10 frames vs 48)
@@ -474,12 +478,12 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// the box. Allow a small residual in compressed colour on established
 	// DH interiors. Keep the ordinary response at sky and native edges,
 	// after a cut and in fast turns (2 to 6 output pixels per frame).
+	half lodAge = saturate((age - 3.0h) * 0.2h);
 	half lodHold = 0.0h;
 	// Jitter continues at rest. Closing the box at the first still frame
 	// would erase thin highlights each time the input raster misses them.
 	if (lod && maxAlpha < 0.0h) {
-		float speed = stillPx ? 0.0 : length(uvPrev * p.output.xy - q);
-		lodHold = half(p.still.w * saturate((6.0 - speed) * 0.25)) * saturate((age - 3.0h) * 0.2h);
+		lodHold = half(p.still.w * saturate((6.0 - motionPx) * 0.25)) * lodAge;
 		// A missed highlight shows up in history even when sigma is zero.
 		// Leave low-contrast shade and large colour changes alone.
 		half delta = max3(abs(v.x), abs(v.y), abs(v.z));
@@ -524,7 +528,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 #ifdef TAA_DH_SKY
 	// Only ease small corrections on established LOD history. A large
 	// colour change (new silhouette, tile or lighting) still clips at once.
-	if (lod) soft = max(soft, 0.6h * saturate((age - 3.0h) * 0.2h) * saturate(3.0h - outside));
+	if (lod) soft = max(soft, 0.6h * lodAge * saturate(3.0h - outside));
 #endif
 #ifdef MCOPT_GI
 	// A crease found above is a change of the surface under the pixel, not one jitter phase's miss: its clip is taken at once.
@@ -579,7 +583,6 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// stability in motion, where shimmer is far less visible than smear.
 	half floorW = 0.0h;
 	if (!stillPx) {
-		float motionPx = length(uvPrev * p.output.xy - q);
 		floorW = half(saturate(motionPx * 2.0));
 		if (p.sharpen.w > 0.0) {
 			float2 px = 1.0 - abs(2.0 * fract(uvPrev * p.output.xy) - 1.0);

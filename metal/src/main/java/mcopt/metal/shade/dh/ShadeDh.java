@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import mcopt.metal.DhCompat;
 import mcopt.metal.MetalShaderRegistry;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeConfig;
@@ -42,13 +43,15 @@ import mcopt.metal.shade.taa.TaaConfig;
  * own settings back. Live flags, read every frame (the bench's in-session A/B sets them): {@code mcopt.shade.dh.ssao},
  * {@code .aa}, {@code .fog}, {@code .shading} = "off" (default) or "dh" (DH's own setting); {@code mcopt.shade.dh.fade} =
  * "dh" (default: run ft1-1 priced DH's SINGLE_PASS fade at ~0 ms), "NONE", "SINGLE_PASS" or "DOUBLE_PASS". Reflection on DH's internal config entries
- * (Config.Client.Advanced.Graphics; DH 3.3.3-3.3.4, the versions the Metal path is gated to): no compile-time dependency on
+ * (Config.Client.Advanced.Graphics; DH 3.3.3-3.3.4 and 3.4.0-3.4.1): no compile-time dependency on
  * DH (LGPL, shipped unmodified). Any failure turns the overrides off for the session and leaves DH's settings alone.
  */
 public final class ShadeDh {
-	public static final boolean LOADED = mcopt.metal.DhCompat.loaded();
+	public static final boolean LOADED = DhCompat.loaded();
+	/** The same immutable choice drives shader registration and MetalPipeline's vertex-layout check. */
+	public static final DhCompat.Format FORMAT = LOADED ? DhCompat.format(DhCompat.version()) : DhCompat.Format.UNKNOWN;
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
-	public static final boolean LIGHT = LOADED && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
+	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
 	public static final List<String> PIPELINES = List.of("distanthorizons:opaque_terrain", "distanthorizons:transparent_terrain");
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
@@ -91,7 +94,7 @@ public final class ShadeDh {
 	private static final Map<String, Object[]> PRESET_VALUES = new HashMap<>();
 	private static Map<String, Object> horizontal, vertical, resolution;
 	private static Object transparencyComplete;
-	private static Method setApi, getTrue;
+	private static Method setApi, getTrue, getEffective;
 	private static boolean warnedFade;
 	private static Class<?> fadeEnum, shadingEnum;
 	private static boolean failed, resolved, logged;
@@ -118,7 +121,17 @@ public final class ShadeDh {
 		// (2) only while DH's own TAA is held off: it runs on DH's RGBA8 image after the far fade and would blend the
 		// packed distance codes in its alpha into wrong distances (mcopt.shade.dh.aa=dh gives DH its TAA back)
 		return TaaConfig.ENABLED && TaaConfig.DH_FIX && ShadeConfig.HDR_FORMAT == 115
-			&& Live.b("mcopt.shade.dh.taaDepth", true) && !"dh".equalsIgnoreCase(Live.s("mcopt.shade.dh.aa", "off")) ? 2f : 1f;
+			&& Live.b("mcopt.shade.dh.taaDepth", true) && taaHeldOff() ? 2f : 1f;
+	}
+
+	/** Another mod can win the API override. Only the value DH actually sees makes distance packing safe. */
+	private static boolean taaHeldOff() {
+		if (!resolved || failed || AA.applied != Boolean.FALSE || "dh".equals(Live.s("mcopt.shade.dh.aa", "off"))) return false;
+		try {
+			return Boolean.FALSE.equals(getEffective.invoke(AA.entry));
+		} catch (ReflectiveOperationException | RuntimeException e) {
+			return false;
+		}
 	}
 
 	private ShadeDh() {
@@ -127,14 +140,15 @@ public final class ShadeDh {
 	/** ShadeMsl.register (HDR shading on): our stages for DH's two terrain pipelines. */
 	public static void register() {
 		if (!LIGHT) return;
-		String defines = (Boolean.getBoolean("mcopt.shade.dh.jitter") ? "#define SHADE_DH_JITTER\n" : "") // (audit idx 109: doubles the jitter, DH already copies the jittered projection; dev only, off)
+		String defines = (FORMAT == DhCompat.Format.MODEL_34 ? "#define SHADE_DH_34\n" : "")
+			+ (Boolean.getBoolean("mcopt.shade.dh.jitter") ? "#define SHADE_DH_JITTER\n" : "") // (audit idx 109: doubles the jitter, DH already copies the jittered projection; dev only, off)
 			+ (Boolean.getBoolean("mcopt.shade.dh.skyHigh") ? "#define SHADE_DH_SKY_HIGH\n" : "")
 			+ (Boolean.getBoolean("mcopt.shade.dh.noclip") ? "#define SHADE_DH_NOCLIP\n" : ""); // (dev, FT2: the cost of the discard)
 		String vertex = ShadeMsl.prelude() + defines + ShadeMsl.resource("dh_terrain.vs.metal");
 		for (String name : PIPELINES) {
 			// FT2.5: the translucent pipeline's water mirrors the sky (mcopt.shade.dh.water=false: lit as terrain, FT2's look)
 			boolean water = name.endsWith("transparent_terrain") && !"false".equals(System.getProperty("mcopt.shade.dh.water"));
-			String fragment = ShadeMsl.prelude() + defines + (water ? "#define SHADE_DH_TRANSLUCENT\n" : "") + ShadeMsl.resource("dh_terrain.fs.metal");
+			String fragment = ShadeMsl.prelude() + defines + (water ? ShadeMsl.dhWaterDefines() : "") + ShadeMsl.resource("dh_terrain.fs.metal");
 			MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(generated -> vertex, generated -> fragment,
 				List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
 		}
@@ -145,12 +159,12 @@ public final class ShadeDh {
 				List.of("fragUniformBlock", "uMcColorTexture", "uDhColorTexture", "uDhDepthTexture")));
 			MetalShaderRegistry.register("distanthorizons:copy", new MetalShaderRegistry.Variant(null, generated -> copy, List.of("uCopyTexture")));
 		}
-		System.out.println("[mcopt] shade dh: Distant Horizons' LOD terrain lit by the shade model (mcopt.shade.dh.light=false: DH's own look)");
+		System.out.println("[mcopt] shade dh: Distant Horizons' LOD terrain lit by the shade model (" + FORMAT + ", mcopt.shade.dh.light=false: DH's own look)");
 	}
 
 	/** Once per level frame. shading: the HDR shade frame draws this frame (not fallback). */
 	public static void frame(boolean shading) {
-		if (!LOADED || failed) return;
+		if (FORMAT == DhCompat.Format.UNKNOWN || failed) return;
 		if (!resolved && !resolve()) return;
 		try {
 			apply(SSAO, shading ? off("mcopt.shade.dh.ssao") : null);
@@ -210,7 +224,9 @@ public final class ShadeDh {
 	}
 
 	private static void apply(Entry e, Object want) throws ReflectiveOperationException {
-		if (want != e.applied) setApi.invoke(e.entry, e.applied = want, USER);
+		if (want == e.applied) return;
+		setApi.invoke(e.entry, want, USER);
+		e.applied = want;
 	}
 
 	/** Boolean.FALSE (override off) unless the flag says "dh". */
@@ -249,6 +265,7 @@ public final class ShadeDh {
 				if (e.entry == null) return false; // DH's config not built yet: next frame
 			}
 			setApi = SSAO.entry.getClass().getMethod("setApiValue", Object.class, String.class);
+			getEffective = AA.entry.getClass().getMethod("get");
 			getTrue = SSAO.entry.getClass().getMethod("getTrueValue"); // the player's own value, under any API override
 			fadeEnum = Class.forName("com.seibel.distanthorizons.api.enums.config.EDhApiMcRenderingFadeMode", true, cl);
 			shadingEnum = Class.forName("com.seibel.distanthorizons.api.enums.config.EDhApiLodShading", true, cl);

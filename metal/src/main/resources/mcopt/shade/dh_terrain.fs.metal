@@ -23,9 +23,9 @@ struct DhFrag {        // DH's "fragUniformBlock"
 
 struct DhIn {
 	float3 p [[user(locn0)]];
-	float3 cell [[user(locn1)]];
+	float2 cell [[user(locn1)]];
 	half4 color [[user(locn2)]];
-	uint pk [[user(locn3), flat]]; // (FT2.8) light nibbles, face, tile: dh_terrain.vs
+	uint pk [[user(locn3), flat]]; // light, face, tile, model, material (dh_terrain.vs)
 };
 
 // face 0..5: down, up, north (-z), south (+z), west (-x), east (+x)
@@ -41,19 +41,11 @@ static inline half3 dhNormal(uint face) {
 }
 
 // where in its 16x16 texture tile a face point falls (upright on the sides, as the block's own texture is drawn)
-static inline float2 dhTileUv(float3 cell, uint face) {
-	float3 q = fract(cell);
-	float2 uv = face <= 1u ? q.xz : face <= 3u ? float2(q.x, 1.0 - q.y) : float2(q.z, 1.0 - q.y);
-	if (face == 0u) uv.y = 1.0 - uv.y;
+static inline float2 dhTileUv(float2 cell, uint face) {
+	float2 uv = fract(cell);
+	if (face != 1u) uv.y = 1.0 - uv.y;
 	if (face == 2u || face == 5u) uv.x = 1.0 - uv.x;
 	return uv;
-}
-
-// (FT2.8, audit idx 107) dhTileUv's axes without the wrap: the tile sample's mip gradients (implicit ones jump by a whole
-// tile across every block edge, so the 2x2 quads there took mip ~4, the tile's flat mean: a 1-px grid along the block edges
-// of the nearer LODs that crawled with the TAAU jitter)
-static inline float2 dhFaceCoord(float3 cell, uint face) {
-	return face <= 1u ? cell.xz : face <= 3u ? cell.xy : cell.zy;
 }
 
 // 4x4 ordered threshold (0..15 / 16), for the dithered hand-over to the game's own chunks
@@ -98,6 +90,107 @@ static inline float2 dhWaterSwellMask(float2 s, float3 v, float k) {
 	float al = dot(s, vh);
 	return s + vh * (max(al, -k * (-v.y) * rsqrt(max(1.0 - v.y * v.y, 1e-6))) - al);
 }
+
+// RGB is the reflected radiance times Fresnel plus glint. Alpha is Fresnel, used to attenuate the body.
+static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half sky, half shadow, constant ShadeFrame &sf,
+	constant ShadeLook &sl, constant ShadeGpu &sg, constant ShadeResources &sr, texture2d<half> skyLut, sampler skyLutSmplr) {
+	if (sl.user1.x <= 0.0) return float4(0.0);
+	float open = float(shadeSkyCurve(sky));
+	if (open <= 0.001) return float4(0.0);
+	// Retain only the variance of unresolved swell. A constant slope here darkens grazing reflections.
+	float3 ns = float3(0.0, 1.0, 0.0), nr = ns;
+	float lost = 0.0;
+	if (sl.user2.z > 0.0) {
+		float2 x = p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
+		float amp = sl.user2.z * (1.0 + 0.6 * sf.weather.y);
+		float4 sw;
+		if (sr.waterSwell.get_width() > 1) {
+			constexpr sampler swellSmplr(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
+			half4 sb = sr.waterSwell.sample(swellSmplr, x * (1.0 / 512.0), gradient2d(pdxz.xy * (1.0 / 512.0), pdxz.zw * (1.0 / 512.0)));
+			float2 sg2 = float2(sb.xy);
+			sw = float4(sg2 * amp, float(sb.z), max(float(sb.w) - dot(sg2, sg2), 0.0) * (amp * amp));
+		} else {
+			sw = dhWaterSwell(x, sf.sunPath.w, pdxz, amp);
+		}
+		float2 s = dhWaterSwellMask(sw.xy, v, SHADE_DH_SWELL_MASK);
+		ns = normalize(float3(-s.x, 1.0, -s.y));
+		nr = normalize(float3(-s.x * sl.user2.w, 1.0, -s.y * sl.user2.w));
+		lost = sw.w;
+	}
+	float c = mix(max(-v.y, 0.02), max(dot(-v, ns), 0.02), SHADE_DH_SWELL_FRESNEL);
+	float cosV = sqrt(c * c + lost * SHADE_DH_SWELL_FRESNEL);
+	float m = 1.0 - saturate(cosV);
+	float fr = min((0.0204 + 0.9796 * m * m * m * m * m) * sl.user1.x, 1.0);
+	float3 rf = reflect(v, nr);
+	rf = normalize(float3(rf.x, max(rf.y, 0.01), rf.z));
+	// (FT2.8, audit idx 115) the screen-space part first; the sky LUT and the clouds' dome only where it doesn't cover it all
+	float3 scr = float3(0.0);
+	float wS = 0.0;
+	// w3 (Gael: the far sea's reflections looked low quality, a flat colour): where the flat mirror direction is on
+	// screen, the rendered sky there (last frame's HDR image, as the near water's shadeWaterSkyRefl does): the clouds at
+	// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
+	// depth holds nearer than ~500 blocks (the game's own chunks) is not what the far sea mirrors: the dome / LUT there.
+	// Faded out over the last 1/8 of the screen. Needs TAAU's depth of that image (ShadeLook.ssr.y).
+	if (sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sl.user1.y > 0.5) { // (1.1) user1.y 0: the player chose sky-only reflections
+		float4 pc = sl.prevViewProjNoJitter * float4(rf, 0.0); // (FT2.8, as audit idx 35: the TAA history is unjittered)
+		if (pc.w > 1e-4) {
+			// (FT2.8, audit idx 117) the edge fade from where the texel is actually read (last frame's, unclamped), not this
+			// frame's position: border pixels smeared in while turning
+			float2 uvp0 = pc.xy / pc.w * 0.5 + 0.5;
+			float wgt = saturate(min(uvp0.x, 1.0 - uvp0.x) * 8.0) * saturate(min(uvp0.y, 1.0 - uvp0.y) * 8.0);
+			float2 uvp = saturate(uvp0);
+			constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
+			// (FT2.8, audit idx 105) the nearest surface of the footprint, not a bilinear mean: at a near hill's silhouette the
+			// mean of sky and hill passed as sky and pulled the hill into the far sea's reflection
+			constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
+			if (wgt > 0.0) {
+				half4 dz = sr.prevDepth.gather(nearestClamp, uvp);
+				wgt *= smoothstep(400.0, 600.0, float(min(min(dz.x, dz.y), min(dz.z, dz.w))));
+			}
+			// (FT2.8, audit idx 104) not the sun's / moon's disc: the glint below already stands for the sun on this wavy sea, and
+			// the disc mirrored sharp from last frame's image counted it twice (and popped at the screen-edge fade)
+			wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.y), cos(1.5 * sl.sunGeom.y), dot(rf, sf.sunDirWorld.xyz));
+			wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.z), cos(1.5 * sl.sunGeom.z), dot(rf, sf.moonDirWorld.xyz));
+			if (wgt > 0.0) {
+				scr = float3(sr.prevScene.sample(lin, uvp).rgb) / max(sg.exposure.z, 1e-6);
+				wS = wgt;
+			}
+		}
+	}
+	float3 refl = scr;
+	if (wS < 1.0) {
+		float3 rs = reflect(v, ns);
+		rs.y = abs(rs.y);
+		float3 r = normalize(mix(rs, rf, 0.6));
+		float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf);
+#ifdef SHADE_WATER_EDGE_REFL
+		float4 cd = shadeCloudsDome(rf, sl, sr.cloudDome);
+#else
+		float4 cd = shadeCloudsDome(r, sl, sr.cloudDome);
+#endif
+		refl = mix(skyR * cd.a + cd.rgb, scr, wS);
+	}
+	refl *= open;
+	float3 glint = 0.0;
+	float mask = smoothstep(0.15, 0.85, float(shadow)) * open * shadeGlintDisc(sf) * sl.user1.x * sl.user2.x;
+	if (mask > 0.0) {
+		// shadeWaterAbove passes GGX alpha (roughness squared) to shadeGgxSpec. Square it only once.
+		float far = saturate(d / 110.0);
+#ifdef SHADE_WATER_GLINT_GRAZE
+		far *= 1.0 - smoothstep(0.1, 0.4, -v.y);
+#endif
+		float alpha = 0.035 * SHADE_DH_GLINT_SHARP + 0.10 * far + 0.06 * sl.wet.w;
+		float a2 = alpha * alpha + lost;
+		float3 l = sf.lightDirWorld.xyz, h = normalize(l - v);
+		float nh = saturate(dot(ns, h)), nl = saturate(dot(ns, l)), nv = max(dot(ns, -v), 1e-3);
+		float dd = nh * nh * (a2 - 1.0) + 1.0;
+		float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
+		float mh = 1.0 - saturate(dot(h, -v));
+		float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
+		glint = sf.sunColor.rgb * min(spec, 60.0) * (mask * shadeGlintClouds(l, sl, sr.cloudDome));
+	}
+	return float4(refl * fr + glint, fr);
+}
 #endif
 
 fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
@@ -106,7 +199,10 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
                       constant ShadeResources &sr [[buffer(19)]], texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
                       texture2d<float> lightMap [[texture(MCOPT_SLOT_uLightMap)]], sampler lightMapSmplr [[sampler(MCOPT_SLOT_uLightMap)]],
                       float4 fragCoord [[position]]) {
-	uint face = (in.pk >> 8) & 7u, tile = in.pk >> 11, l = in.pk & 0xFFu;
+	uint face = (in.pk >> 8) & 7u, tile = (in.pk >> 11) & 0xFFFFu, l = in.pk & 0xFFu;
+#ifdef SHADE_DH_34
+	bool model = (in.pk & (1u << 27)) != 0u;
+#endif
 #ifdef SHADE_DH_SKY_HIGH
 	half2 light = half2(half(l & 15u), half(l >> 4)) / 15.0h;
 #else
@@ -116,9 +212,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	float d = length(p);
 	// the tile's mip gradients, before any discard (the whole 2x2 quad takes part), as at native resolution under TAAU
 	// (cameraBlock.w: the render scale, mip bias log2(scale), like Sodium's terrain)
-	float2 fc = dhFaceCoord(in.cell, face);
+	// Use the unwrapped varying for gradients so crossing a block never forces a coarser mip.
 	float mipScale = (sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0) * 16.0;
-	float2 tdx = dfdx(fc) * mipScale, tdy = dfdy(fc) * mipScale;
+	float2 tdx = dfdx(in.cell) * mipScale, tdy = dfdy(in.cell) * mipScale;
 #ifdef SHADE_DH_TRANSLUCENT
 	float4 pdxz = float4(dfdx(p).xz, dfdy(p).xz); // (candidate 6) the swell's footprint, here where the whole quad runs
 #endif
@@ -137,7 +233,14 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	if (tile != 0u) {
 		float2 cellOrigin = float2(float(tile & 255u), float(tile >> 8)) * 16.0;
 		float2 asz = float2(atlas.get_width(), atlas.get_height());
-		float4 t = atlas.sample(atlasSmplr, (cellOrigin + dhTileUv(in.cell, face) * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
+#ifdef SHADE_DH_34
+		float2 tuv = model ? clamp(in.cell, 0.0, 0.999) : dhTileUv(in.cell, face);
+		// Cut out clear model texels at full resolution, even when the filtered colour comes from a coarser mip.
+		if (model && atlas.read(uint2(cellOrigin + tuv * 16.0), 0).a == 0.0) discard_fragment();
+#else
+		float2 tuv = dhTileUv(in.cell, face);
+#endif
+		float4 t = atlas.sample(atlasSmplr, (cellOrigin + tuv * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
 		srgb = mix(srgb, saturate(srgb * half3(t.rgb) * 2.0h), half(t.a));
 	}
 	// not lit by the shade model (Nether / End without the dims module's light, the setup fallback's vanilla frames): the
@@ -157,12 +260,22 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half outAlpha = in.color.a;
 	if (!overworld) {
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
-		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, 1.0, p);
+		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, shadeLook2Near(p, sl), p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
 	} else {
-		// no terrain shadow map out here: direct light where the sky is open (shadeLit2 gates it by sky light), dimmed by
-		// the volumetric clouds' shadow
-		half shadow = sky > 0.3h ? half(shadeCloudShadow(p, sl, sr.cloudShadow)) : half(1.0);
+#ifdef SHADE_DH_TRANSLUCENT
+		bool water = face == 1u && (in.pk >> 28) == 12u; // DH material, not alpha: glass and ice also have translucent tops
+#else
+		const bool water = false;
+#endif
+		// Match shadeShadow2 beyond the outer cascade, including its disabled and back-facing cases.
+		// Near water uses its own shadow path; the sky-light approximation is for terrain.
+		half shadow = 1.0h;
+		if (sky > 0.3h) {
+			if (!water && sf.flags.z != 0 && !shadeDev(sf, SHADE_DEV_NO_SHADOW) && shadeFeature(sl, SHADE_FEATURE_PCSS)
+				&& dot(float3(n), sf.lightDirWorld.xyz) > 0.0) shadow = smoothstep(0.75h, 0.95h, sky);
+			if (shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
+		}
 #ifndef SHADE_DH_TRANSLUCENT
 		// (FT2.8, audit idx 103) the weather layer's cheap uniform part (weather_surface.metal shadeWetSurface / shadeWetAlbedo, which
 		// the LODs don't include): wet ground darkens and up faces take the snow cover's mean, so no dry, bright ring of LODs stands
@@ -182,118 +295,42 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #ifdef SHADE_DH_TRANSLUCENT
 		// (1.1) the player's water colour (ShadeSettings; ShadeLook.vl: linear, weight in w): the LODs' water takes its hue and keeps
 		// DH's brightness, so the far sea matches the near water's chosen colour
-		if (face == 1u && in.color.a < 0.99h && sl.vl.w > 0.0) {
+		if (water && sl.vl.w > 0.0) {
 			float3 u = sl.vl.rgb;
 			float k = shadeLuma(float3(albedo)) / max(shadeLuma(u), 1e-3);
 			albedo = half3(mix(float3(albedo), min(u * k, float3(1.0)), sl.vl.w));
 		}
 #endif
-		radiance = shadeLit2(albedo, n, sky, block, shadow, false, false, sf, sl, 1.0, p);
+		// Water uses the same white receiver as terrain_own.metal; absorption supplies its colour below.
+		half3 receiver = water ? half3(1.0h) : albedo;
+		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), water ? float3(0.0) : p);
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
 			half gk = shadeSkyCurve(sky);
-			radiance += float3(albedo) * float3(0.78, 0.86, 1.0) * (sl.flash.w * (saturate(dot(float3(n), sl.flash.xyz)) * 0.65 + 0.35) * float(gk * gk));
+			radiance += float3(receiver) * float3(0.78, 0.86, 1.0) * (sl.flash.w * (saturate(dot(float3(n), sl.flash.xyz)) * 0.65 + 0.35) * float(gk * gk));
 		}
 #ifdef SHADE_DH_TRANSLUCENT
-		// FT2.5: the LODs' water (DH's translucent top faces) mirrors the sky like the near water (water.metal): Schlick's
-		// Fresnel for water, the atmosphere and the volumetric clouds (their reflection dome) in the mirrored direction, the
-		// sun's glint with the near water's far roughness (its glitter road goes on past the chunks). A flat surface out
-		// here: waves average out over a LOD pixel. The reflection draws opaque in proportion to its Fresnel weight, as the
-		// near water's does; DH's water colour (lit) shows through the rest. No terrain in it (no depth for SSR out here).
-		if (face == 1u && in.color.a < 0.99h && !shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) {
+		if (water && !shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) {
 			float3 v = p / max(d, 1e-4);
-			// the waves a LOD pixel averages over (slope ~0.2): at grazing views the facets that face the eye reflect at a
-			// steeper angle (less: Fresnel ~0.34, not 1) and higher into the sky (bluer than the horizon). As a flat mirror the far
-			// sea took the whole white horizon haze and read as milk (w1, Gael 2026-10-09: "se ve rara")
-			const float slope2 = 0.2 * 0.2;
-			// (candidate 6, S6) the swell as the near water draws it past 120 blocks (sl.user2.z: its strength x the open sea's share x
-			// the wet, ShadeWater.dhSwell; 0 = candidate 5's flat statistical sea): the Fresnel with all of its slope, the mirrored
-			// direction with its share (sl.user2.w, mcopt.shade.water.swellRefl) as the near water's, the faded trains as roughness
-			float3 ns = float3(0.0, 1.0, 0.0), nr = ns;
-			float lost = 0.0;
-			if (sl.user2.z > 0.0) {
-				float2 x = p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
-				float amp = sl.user2.z * (1.0 + 0.6 * sf.weather.y);
-				float4 sw;
-				if (sr.waterSwell.get_width() > 1) {
-					constexpr sampler swellSmplr(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
-					half4 sb = sr.waterSwell.sample(swellSmplr, x * (1.0 / 512.0), gradient2d(pdxz.xy * (1.0 / 512.0), pdxz.zw * (1.0 / 512.0)));
-					float2 sg2 = float2(sb.xy);
-					sw = float4(sg2 * amp, float(sb.z), max(float(sb.w) - dot(sg2, sg2), 0.0) * (amp * amp));
-				} else {
-					sw = dhWaterSwell(x, sf.sunPath.w, pdxz, amp);
-				}
-				float2 s = dhWaterSwellMask(sw.xy, v, 0.45);
-				ns = normalize(float3(-s.x, 1.0, -s.y));
-				nr = normalize(float3(-s.x * sl.user2.w, 1.0, -s.y * sl.user2.w));
-				lost = sw.w;
+			float3 litWhite = radiance;
+			// Same deep-water limit as shadeWaterAbove. DH provides no bottom depth in this pass.
+			// Retain shallow transmission when looking down nearby, then close it smoothly toward the horizon and far LODs.
+			float deep = max(1.0 - smoothstep(0.10, 0.40, -v.y), smoothstep(128.0, 384.0, d));
+			float3 sigmaA = float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(in.color.rgb, half3(0.08138h))));
+			if (sl.vl.w > 0.0) {
+				float3 custom = float3(0.26, 0.07, 0.035) - 0.09 * log(max(sl.vl.rgb, float3(0.004)));
+				sigmaA = mix(sigmaA, custom, sl.vl.w);
 			}
-			float c0 = max(dot(-v, ns), 0.0), cr = max(dot(-v, nr), 0.0);
-			float cosV = sqrt(c0 * c0 + slope2 + lost);
-			float cosR = sqrt(cr * cr + slope2 + lost);
-			float3 rf = reflect(v, nr);
-			float3 r = float3(rf.xz * (sqrt(max(1.0 - cosR * cosR, 0.0)) / max(length(rf.xz), 1e-4)), cosR).xzy;
-			float open = float(shadeSkyCurve(sky));
-			float m = 1.0 - saturate(cosV);
-			// (1.1) user1.x: the player's reflection strength (the near water's tune.z), at most a full mirror
-			float fr = min((0.0204 + 0.9796 * m * m * m * m * m) * (0.35 + 0.65 * open) * sl.user1.x, 1.0);
-			// (FT2.8, audit idx 115) the screen-space part first; the sky LUT and the clouds' dome only where it doesn't cover it all
-			float3 scr = float3(0.0);
-			float wS = 0.0;
-			// w3 (Gael: the far sea's reflections looked low quality, a flat colour): where the flat mirror direction is on
-			// screen, the rendered sky there (last frame's HDR image, as the near water's shadeWaterSkyRefl does): the clouds at
-			// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
-			// depth holds nearer than ~500 blocks (the game's own chunks) is not what the far sea mirrors: the dome / LUT there.
-			// Faded out over the last 1/8 of the screen. Needs TAAU's depth of that image (ShadeLook.ssr.y).
-			if (sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sl.user1.y > 0.5) { // (1.1) user1.y 0: the player chose sky-only reflections
-				float3 rm = reflect(v, nr); // (candidate 6: along the swell's share; the flat mirror without it)
-				float4 pc = sl.prevViewProjNoJitter * float4(rm, 0.0); // (FT2.8, as audit idx 35: the TAA history is unjittered)
-				if (pc.w > 1e-4) {
-					// (FT2.8, audit idx 117) the edge fade from where the texel is actually read (last frame's, unclamped), not this
-					// frame's position: border pixels smeared in while turning
-					float2 uvp0 = pc.xy / pc.w * 0.5 + 0.5;
-					float wgt = saturate(min(uvp0.x, 1.0 - uvp0.x) * 8.0) * saturate(min(uvp0.y, 1.0 - uvp0.y) * 8.0);
-					float2 uvp = saturate(uvp0);
-					constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
-					// (FT2.8, audit idx 105) the nearest surface of the footprint, not a bilinear mean: at a near hill's silhouette the
-					// mean of sky and hill passed as sky and pulled the hill into the far sea's reflection
-					constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
-					if (wgt > 0.0) {
-						half4 dz = sr.prevDepth.gather(nearestClamp, uvp);
-						wgt *= smoothstep(400.0, 600.0, float(min(min(dz.x, dz.y), min(dz.z, dz.w))));
-					}
-					// (FT2.8, audit idx 104) not the sun's / moon's disc: the glint below already stands for the sun on this wavy sea, and
-					// the disc mirrored sharp from last frame's image counted it twice (and popped at the screen-edge fade)
-					wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.y), cos(1.5 * sl.sunGeom.y), dot(rm, sf.sunDirWorld.xyz));
-					wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.z), cos(1.5 * sl.sunGeom.z), dot(rm, sf.moonDirWorld.xyz));
-					if (wgt > 0.0) {
-						scr = float3(sr.prevScene.sample(lin, uvp).rgb) / max(sg.exposure.z, 1e-6);
-						wS = wgt;
-					}
-				}
-			}
-			float3 refl = scr;
-			if (wS < 1.0) {
-				float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf);
-				float4 cd = shadeCloudsDome(r, sl, sr.cloudDome);
-				refl = mix(skyR * cd.a + cd.rgb, scr, wS);
-			}
-			refl *= open;
-			// GGX glint (normal up), alpha 0.135: the near water's at 110+ blocks
-			float3 l = sf.lightDirWorld.xyz, h = normalize(l - v);
-			float nh = saturate(dot(ns, h)), nl = saturate(dot(ns, l)), nv = max(dot(ns, -v), 1e-3); // (candidate 6: the swell's normal; up without it)
-			const float a2 = 0.135 * 0.135 * 0.135 * 0.135 + lost; // (candidate 6) + the swell the pixel averages over, as the near water's
-			float dd = nh * nh * (a2 - 1.0) + 1.0;
-			float vis = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-5);
-			float mh = 1.0 - saturate(dot(h, -v));
-			float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
-			// (moon glint) as the near water's: no moon road at the new moon, nor under a low moon behind the clouds
-			float3 glint = sf.sunColor.rgb * min(spec, 60.0) * float(smoothstep(0.15h, 0.85h, shadow)) * open * (sl.user1.x * sl.user2.x) // (1.1) as the near water's
-				* (shadeGlintDisc(sf) * shadeGlintClouds(sf.lightDirWorld.xyz, sl, sr.cloudDome));
+			float clarity = sl.grade0.w > 0.0 ? sl.grade0.w : 1.0;
+			float3 sigmaT = sigmaA / clarity + 0.022;
+			float3 body = litWhite * exp(-2.0 * sigmaT) * (0.0176 / sigmaT);
+			float4 mirror = dhWaterReflection(p, v, d, pdxz, sky, shadow, sf, sl, sg, sr, skyLut, skyLutSmplr);
+			// Blend in premultiplied space. At the deep limit alpha is 1 and only the body, reflection and glint remain.
 			float ba = float(in.color.a);
-			float aw = fr + (1.0 - fr) * ba;
-			radiance = (refl * fr + radiance * ba * (1.0 - fr) + glint) / max(aw, 1e-3);
-			outAlpha = half(aw);
+			float3 through = mix(litWhite * float3(albedo) * ba, body, deep);
+			float coverage = mix(mix(ba, 1.0, deep), 1.0, mirror.a);
+			radiance = (through * (1.0 - mirror.a) + mirror.rgb) / max(coverage, 1e-3);
+			outAlpha = half(coverage);
 		}
 #endif
 		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);

@@ -63,7 +63,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	id<MTLTexture> historyDepth = target(device, MTLPixelFormatRGBA16Float, side, side);
 	id<MTLTexture> zero = target(device, MTLPixelFormatRGBA16Float, side, side);
 	id<MTLTexture> opaque = target(device, MTLPixelFormatR32Float, side, side);
-	id<MTLTexture> nextDepth = target(device, MTLPixelFormatRGBA16Float, side, side);
+	id<MTLTexture> nextDepth = [device newTextureWithDescriptor:desc];
 
 	Params p = {0};
 	p.invCur = p.prevVP = p.reproj = matrix_identity_float4x4;
@@ -99,6 +99,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	enum { redA, redB, distant, leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky,
 	       dhMiss, dhHold, dhOutline, dhChange, dhStop, dhStopBaseChange, dhStopChange, cases };
 	simd_float4 result[cases];
+	simd_half4 terraceDepth = {0};
 	for (int test = 0; test < (gi ? distant : cases); test++) {
 		float red = test == redA ? .6611328125f : .66162109375f;
 		float alpha = 1;
@@ -199,6 +200,9 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		simd_half4 sample;
 		[resolved getBytes:&sample bytesPerRow:sizeof sample fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
 		result[test] = simd_make_float4(sample.x, sample.y, sample.z, sample.w);
+		if (test == smallParallax) {
+			[nextDepth getBytes:&terraceDepth bytesPerRow:sizeof terraceDepth fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
+		}
 	}
 
 	// In double precision, compression, 3x3 Gaussian reconstruction and history clipping
@@ -220,6 +224,10 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		bool parallax = result[smallParallax].w == 17 && result[largeParallax].w == 1;
 		printf("%s terrace history age: small parallax %.1f, large %.1f\n", parallax ? "OK" : "FAIL",
 		       result[smallParallax].w, result[largeParallax].w);
+		// Keep the colour history, but never carry the old 160-block terrace into the depth used for haze.
+		bool singleLayer = terraceDepth.x == 100 && terraceDepth.y == 1 && terraceDepth.z == 100 && terraceDepth.w == 100;
+		printf("%s small parallax depth: nearest %.1f, weight %.3f, layers %.1f/%.1f\n", singleLayer ? "OK" : "FAIL",
+		       (float)terraceDepth.x, (float)terraceDepth.y, (float)terraceDepth.z, (float)terraceDepth.w);
 		bool reprojection = fabsf(result[dhNear].w - 9) < .1f && fabsf(result[dhFar].w - 13) < .1f && result[sky].w > 16.5f;
 		printf("%s DH history age: 240 blocks %.2f, 480 blocks %.2f, sky %.2f\n", reprojection ? "OK" : "FAIL",
 		       result[dhNear].w, result[dhFar].w, result[sky].w);
@@ -231,7 +239,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 			&& fabsf(result[dhStopChange].y - result[dhStopBaseChange].y) < .001f;
 		printf("%s DH stop: moving %.4f, still %.4f, changed %.4f\n", stop ? "OK" : "FAIL",
 		       result[dhHold].y, result[dhStop].y, result[dhStopChange].y);
-		ok &= steady && leaf && parallax && reprojection && coverage && stop;
+		ok &= steady && leaf && parallax && singleLayer && reprojection && coverage && stop;
 	}
 	return ok;
 }
