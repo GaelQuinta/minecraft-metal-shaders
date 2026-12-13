@@ -135,9 +135,15 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
-- **Path-traced global illumination** (experimental): on Macs with hardware ray tracing. Turn on Shaders → Experimental → Experimental features
+- **Path-traced global illumination** (experimental): needs an M3 or newer Mac, the HDR shader pipeline (on by default; the
+  experimental far terrain, `mcopt.lod`, turns it off) and **Shaders → Lighting → Improved lighting**. Turn on Shaders → Experimental → Experimental features
   and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
-  to toggle it. The feature defaults to off.
+  to toggle it. The feature defaults to off. Expect some stutter the first time you enter a world with it on, and
+  sometimes during the first minute of play: the game is compiling the path tracer's shader pipelines for your Mac and your
+  settings, and traced light appears once they are ready. macOS keeps the compiled pipelines, so later sessions start
+  smoothly; the wait comes back once after a mod or macOS update, and briefly the first time you switch on a path-tracing
+  feature. It is still experimental: if you try it, please report what you see in an
+  [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,
   metal reflections and emissive pixels on near-terrain blocks. Enable a labPBR pack in Minecraft's Resource Packs, then
@@ -208,10 +214,10 @@ also edit it by hand:
 
 For the most FPS: Video Settings → VSync off, Max Framerate unlimited. To see your FPS, press **F3**.
 
-**Distant Horizons** (optional): add Distant Horizons 3.3.4 for 26.3 and Fabric API to the mods folder. It runs on Metal
+**Distant Horizons** (optional): add Distant Horizons 3.3.4 or 3.4.x (3.4.0–3.4.1) for 26.3 and Fabric API to the mods folder. It runs on Metal
 too, and its far terrain is lit by the same shaders (DH's own SSAO, anti-aliasing and fog are turned off while they run).
 Since **1.2.2**, **Shaders... → Performance → Distant Horizons** picks DH's distance and detail from presets tested with the
-shaders (DH's own / Performance 32 chunks / Balanced 64, the default / Quality 96 / Ultra 128; on an M4 at 1080p with 8 normal
+shaders (DH's own / Performance 32 chunks / Balanced 64, the default / Quality 96 / Ultra 128 / Custom; on an M4 at 1080p with 8 normal
 chunks: about 168 / 134 / 114 / 109 FPS), and DH's far water always gets the shaders' water, even with DH's transparency off.
 With DH, 8 to 12 normal chunks look and run well. One known limit: from inside or above the cloud layer, clouds behind a far
 DH mountain below the horizon can still show over it (DH's far terrain has no depth information at that point of the frame).
@@ -232,7 +238,7 @@ DH mountain below the horizon can still show over it (DH's far terrain has no de
 - `bench/` — the test harness: `mcbench` (an in-game benchmark mod: a fixed world, camera routes, screenshots, frame
   times, and the "cine" mode that recorded the videos above) and the scripts that launch the game and measure it.
 
-Build: `./gradlew :metal:build` with JDK 25 → `metal/build/libs/`.
+Build: `./gradlew :metal:build` with JDK 25 → `metal/build/libs/`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branches, claiming work, and offline checks.
 
 <!-- support:start -->
 ## Support
@@ -255,7 +261,7 @@ by Noah Dunnagan, so a star on his repo is a nice thank-you too.
   sixthsurge, from its MIT-licensed snapshot `26c2906e` (`LICENSES/MIT-Photon.txt`). Other techniques credited in
   `NOTICE` (SE Natural Bloom, MJP's Catmull-Rom, public papers). No code from Complementary, BSL or SEUS: those were only studied.
 - Distant Horizons is LGPL and is not included; install it separately.
-- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (cave lighting, gem sparkles, moonlight reflections, glowing ores concept), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), and [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (DH TAA & PBR foliage improvements, testing and feedback).
+- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (cave lighting, gem sparkles, moonlight reflections, glowing ores, DH TAA stability & Custom preset, water fixes), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@bmachek](https://github.com/bmachek) (Minecraft 26.4 port & mixin checker), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), and [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (LabPBR screen-space reflections, DH TAA & PBR foliage improvements, testing and feedback).
 - Shader code and the harness: Apache-2.0. Not affiliated with Mojang or Microsoft.
 
 Made by Gael Quintanilla, with Claude (Anthropic) writing most of the code.
@@ -282,7 +288,7 @@ junto con los mods que lo necesitan (Iris, Sodium Extra, Reese's Sodium Options.
 atmósfera, rayos de sol, nubes, cielo de noche, agua, clima, Nether y End, rendimiento), en español e inglés según el idioma del
 juego. Casi todos se ven al momento; los marcados con `*` se aplican al reiniciar. Nubes: volumétricas, **cuadradas** (las de
 Minecraft con volumen, luz y sombras), las normales del juego, o ninguna. **General → Shaders: Sí/No** (desde la 1.2.1) los apaga al reiniciar para usar mcopt 0.3 tal cual (más FPS); el botón **Shaders...** sigue en el menú de pausa para volver a prenderlos. Desde la 1.2.5 (aportes de LiamHuth): HDR de **escena completa** opcional (Shaders... → Color y cámara → Pantalla HDR → Modo HDR), iluminación **Natural** opcional (Iluminación → Modo de iluminación), brillo del haz del faro y salida 2160p para monitores 4K. La resolución de salida se cambia con el botón
-**"Salida"** del menú de pausa, y la interna con **"Resolución"** (desde la 1.2.4, en % de la salida: 85, 75, 67, 59 o 50 %, o Auto; también en **Shaders... → Rendimiento**). Compatible con Distant Horizons 3.3.4 + Fabric API (opcional); desde la 1.2.2, en **Shaders... → Rendimiento → Distant Horizons** eliges presets de DH probados con los shaders (Rendimiento, Balanceado, Calidad, Ultra), y el agua lejana de DH siempre tiene los reflejos de los shaders. El preset gráfico **Fabulous** ya funciona (antes el agua se volvía invisible). Desde la 1.2.3, cuando estás alto (a la altura de las nubes o arriba de ellas), los bordes de las nubes ya no se ven a través de las lomas y los árboles que tienes enfrente; con DH, una nube detrás de una montaña lejana de DH, por debajo del horizonte, todavía puede verse encima de ella. Si con DH la mitad de
+**"Salida"** del menú de pausa, y la interna con **"Resolución"** (desde la 1.2.4, en % de la salida: 85, 75, 67, 59 o 50 %, o Auto; también en **Shaders... → Rendimiento**). Compatible con Distant Horizons 3.3.4 o 3.4.x + Fabric API (opcional); desde la 1.2.2, en **Shaders... → Rendimiento → Distant Horizons** eliges presets de DH probados con los shaders (Rendimiento, Balanceado, Calidad, Ultra, Personalizado), y el agua lejana de DH siempre tiene los reflejos de los shaders. El preset gráfico **Fabulous** ya funciona (antes el agua se volvía invisible). Desde la 1.2.3, cuando estás alto (a la altura de las nubes o arriba de ellas), los bordes de las nubes ya no se ven a través de las lomas y los árboles que tienes enfrente; con DH, una nube detrás de una montaña lejana de DH, por debajo del horizonte, todavía puede verse encima de ella. Si con DH la mitad de
 abajo de la pantalla se ve oscura (versión 1.0-alpha): en `config/DistantHorizons.toml` pon `vanillaFadeMode = "NONE"` y
 reinicia el juego; desde la 1.0-alpha.2 el mod lo hace solo.
 

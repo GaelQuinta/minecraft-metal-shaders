@@ -166,8 +166,14 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	}
 #endif
 	float3 radiance;
+#ifndef MCOPT_HAND
+	// Entity casters are a frame old. Move the receiver 0.1 block toward the sun or the End's key light to avoid self-shadow.
+	float3 ps = p + f.lightDirWorld.xyz * 0.1;
+#else
+	float3 ps = p;
+#endif
 	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
-		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, p, hn, thin) : half(1.0);
+		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, ps, hn, thin) : half(1.0);
 #ifdef MCOPT_GI
 		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L
 #ifdef MCOPT_GI_ENTITY
@@ -178,14 +184,6 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L);
 #endif
 	} else {
-#ifndef MCOPT_HAND
-		// (FT2.8, audit idx 99) the receiver 0.1 block toward the light: the entity casters are last frame's positions, so a mob,
-		// player, horse or boat moving away from the light was shadowed by its own one-frame-old copy (its sun-facing side dark
-		// or banded at sunset; the depth tolerance was ~0.07 block, a sprint is ~0.09 block per frame at 60 fps)
-		float3 ps = p + f.lightDirWorld.xyz * 0.1;
-#else
-		float3 ps = p;
-#endif
 		shadow = sky <= 0.3h ? half(1.0) : shadeShadow(shadowMap, cmp, f, ps, hn, thin);
 #ifndef MCOPT_HAND
 		// M3 clouds: the volumetric clouds' shadow on mobs like on the terrain (1 when the clouds are off; not the hand: hand-space p)

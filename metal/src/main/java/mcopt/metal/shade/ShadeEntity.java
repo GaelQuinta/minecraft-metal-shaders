@@ -90,7 +90,9 @@ public final class ShadeEntity {
 			case "minecraft:pipeline/entity_solid", "minecraft:pipeline/entity_solid_offset_forward",
 				"minecraft:pipeline/entity_cutout", "minecraft:pipeline/entity_cutout_cull", "minecraft:pipeline/entity_cutout_z_offset",
 				"minecraft:pipeline/entity_cutout_dissolve", "minecraft:pipeline/armor_cutout_no_cull",
-				"minecraft:pipeline/item_cutout", "minecraft:pipeline/solid_block", "minecraft:pipeline/cutout_block" -> true;
+				"minecraft:pipeline/item_cutout", "minecraft:pipeline/solid_block", "minecraft:pipeline/cutout_block",
+				// (the same pipelines under the game's later names; none of these exists in 26.3)
+				"minecraft:pipeline/entity_armor_cutout_no_cull", "minecraft:pipeline/block_solid", "minecraft:pipeline/block_cutout" -> true;
 			default -> false;
 		};
 	}
@@ -103,7 +105,7 @@ public final class ShadeEntity {
 	 * (programmable blending), as their colour blends.
 	 */
 	private static boolean blendedReceiver(String name) {
-		return name.equals("minecraft:pipeline/banner_pattern");
+		return name.equals("minecraft:pipeline/banner_pattern") || name.equals("minecraft:pipeline/entity_banner_pattern");
 	}
 
 	private static String receiverLibrary() {

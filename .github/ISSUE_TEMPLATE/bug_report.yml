@@ -1,0 +1,237 @@
+name: Bug report
+description: Something looks wrong, runs slowly or crashes with Metal Shaders.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this! Visual bugs often depend on the exact place, time and settings, so the
+        more of this form you fill in, the faster we can see what you see. Only the fields marked with a red star are
+        required; skip anything you don't know.
+
+        **Tips**
+        - Screenshots and videos help most **with F3 open** (on a MacBook: `fn` + `F3`). See
+          [Reading F3](https://github.com/GaelQuinta/minecraft-metal-shaders/blob/main/CONTRIBUTING.md#reading-f3) for what its lines mean.
+        - If you can, add one shot of the same spot **with the shaders off** (pause menu → **Shaders...** → **Shaders: Off**,
+          then restart the game). It shows right away whether the problem is ours.
+        - Drag and drop files (logs, `config/mcopt.properties`, screenshots) straight into the boxes below.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you start
+      options:
+        - label: I searched the [existing issues](https://github.com/GaelQuinta/minecraft-metal-shaders/issues?q=is%3Aissue) and didn't find this one.
+          required: true
+        - label: It still happens with only Metal Shaders + Fabric API in the mods folder (+ Distant Horizons, if the bug involves it).
+        - label: It still happens after resetting the shader settings (rename `config/mcopt.properties` and restart the game).
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem is it?
+      options:
+        - Visual glitch (something looks wrong)
+        - Performance (low FPS, stutter, hitches, heat)
+        - Crash or the game won't start
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Describe what you see and what it should look like or do instead.
+      placeholder: |
+        Actual: the water near the shore flickers dark when I walk along the beach.
+        Expected: steady reflections, as when standing still.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest way to see it happen again.
+      placeholder: |
+        1. Create a world with seed 387860750239887656
+        2. /tp 120 70 -340, face north
+        3. /time set 12000 (sunset), clear weather
+        4. Walk forward along the shore
+    validations:
+      required: true
+
+  - type: textarea
+    id: where
+    attributes:
+      label: Where and when
+      description: |
+        From F3: world seed (`/seed`), coordinates and facing, dimension. Also the time of day and the weather.
+        Server worlds: the server's name or "I don't know the seed" is fine.
+      placeholder: |
+        Seed: 387860750239887656 · XYZ: 120.5 / 70 / -340.2 · Facing: north (-178.4 / 12.0)
+        Dimension: overworld · Time: sunset (/time query daytime = 12000) · Weather: clear
+    validations:
+      required: false
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Screenshots or video
+      description: |
+        Drag and drop images or a short clip. Best: with F3 open, plus one of the same spot with the shaders off.
+        Videos show flicker and shimmer that screenshots miss.
+    validations:
+      required: false
+
+  - type: input
+    id: mod-version
+    attributes:
+      label: Metal Shaders version
+      description: The jar's file name (or the commit, if you built it yourself).
+      placeholder: metal-shaders-2.0.2-alpha.jar
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mc-version
+    attributes:
+      label: Minecraft version
+      options:
+        - "26.3"
+        - "26.4"
+        - Other (tell us below)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: dh
+    attributes:
+      label: Distant Horizons
+      description: |
+        Supported: 3.3.3–3.3.4 and 3.4.0–3.4.1 on Minecraft 26.3, and 3.4.1 on Minecraft 26.4. Please give the exact version
+        in "Other mods" below.
+      options:
+        - Not installed
+        - 3.3.x (3.3.3 or 3.3.4)
+        - 3.4.x (3.4.0 or 3.4.1)
+        - Another version (tell us below)
+    validations:
+      required: true
+
+  - type: input
+    id: loader
+    attributes:
+      label: Fabric Loader and Fabric API versions
+      placeholder: Fabric Loader 0.19.5 · Fabric API 0.161.0+26.3 (or "no Fabric API")
+    validations:
+      required: false
+
+  - type: textarea
+    id: mods
+    attributes:
+      label: Other mods and resource packs
+      description: The full mod list (a screenshot of the mods folder is fine) and any resource packs, in their order.
+      placeholder: |
+        Mods: Distant Horizons 3.4.1, Fabric API 0.161.0+26.3, Mod Menu ...
+        Resource packs: Patrix 32x (labPBR), Fresh Animations ...
+    validations:
+      required: false
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac model and chip
+      description: Apple menu → About This Mac. Include the GPU core count if you know it (System Information → Graphics/Displays).
+      placeholder: MacBook Pro 14" (2024), M4, 10-core GPU
+    validations:
+      required: true
+
+  - type: input
+    id: ram
+    attributes:
+      label: Memory (RAM)
+      placeholder: 16 GB
+    validations:
+      required: false
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: macOS 27.0.1
+    validations:
+      required: true
+
+  - type: textarea
+    id: display
+    attributes:
+      label: Display
+      description: Resolution and scaling, refresh rate, any external monitor, and whether HDR is on.
+      placeholder: |
+        Built-in Retina 3024x1964, default scaling, 120 Hz ProMotion, HDR off
+        External: 27" 1440p at 144 Hz (the bug shows only on this one)
+    validations:
+      required: false
+
+  - type: dropdown
+    id: preset
+    attributes:
+      label: Shader preset
+      description: Pause menu → Shaders... (or `mcopt.shade.preset` in `config/mcopt.properties`).
+      options:
+        - Performance
+        - Balanced
+        - Quality
+        - Ultra
+        - Changed settings by hand / not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Settings (config/mcopt.properties)
+      description: Paste the file's contents, or drag and drop the file. It is in the instance's `config` folder.
+      render: properties
+    validations:
+      required: false
+
+  - type: textarea
+    id: performance
+    attributes:
+      label: Performance numbers (performance reports only)
+      description: |
+        Stand in one spot, look the same way, and read F3 for about 10 seconds:
+        - the fps line (top left, e.g. `138 fps T: inf (immediate) @120Hz`) and the `Shaders: mundo ...` line (top right);
+        - the same spot with the shaders off (Shaders: Off, then restart), if you can;
+        - the `[mcopt] shade: diag` lines from `logs/latest.log` (one a minute: fps, hitches, thermal state, render scale);
+        - your VSync and Max Framerate settings.
+        F3's vanilla `GPU: N%` line is not measured on the Metal renderer: please don't use it.
+        [Reading F3](https://github.com/GaelQuinta/minecraft-metal-shaders/blob/main/CONTRIBUTING.md#reading-f3) explains every line.
+      placeholder: |
+        Shaders on:  138 fps T: inf (immediate) @120Hz · Shaders: mundo 2218x1440 (73 %) · Auto · balanced
+        Shaders off: 290 fps
+        diag: [mcopt] shade: diag 60 s: 131.4 fps, 2 hitches > 50 ms (longest 74 ms), GC 18 ms in 4, thermal fair, render scale 0.73, ...
+        VSync off, Max Framerate unlimited, 12 render distance
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Drag and drop `logs/latest.log` (for a crash, also the file in `crash-reports/`). They are in the instance's folder;
+        in Prism Launcher: right-click the instance → Folder. The log already records your macOS build and screens.
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Since when it happens (a version where it didn't?), how often, workarounds you found.
+    validations:
+      required: false

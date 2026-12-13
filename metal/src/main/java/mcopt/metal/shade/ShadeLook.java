@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (lavaFlow at 1232 = 1248 bytes). */
-	public static final int SIZE = ShadeExperimental.PTGI ? 1280 : 1248; // (experimental path-traced GI: + giScene, giControl)
+	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
+	public static final int SIZE = ShadePbr.SSR ? 1296 : ShadeExperimental.PTGI ? 1280 : 1248;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -63,7 +63,9 @@ public final class ShadeLook {
 		// (lava blackbody emissives) block/lava_still and block/lava_flow atlas UV rectangles (u0, v0, u1, v1)
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1248, GI_CONTROL = 1264;
+		GI_SCENE = 1248, GI_CONTROL = 1264,
+		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
+		PBR_SSR = 1280;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -602,7 +604,9 @@ public final class ShadeLook {
 		put4(b, RENDER_SCALE, f.renderScale, (float) (Math.log(f.mipScale) / Math.log(2)), f.width, f.height);
 		// at night the meter may brighten less (night stays night: the reference is already lifted for it)
 		// (1.2.9, issue #66) only under the sky (outdoor): in a cave the night's tighter bound kept torch-lit tunnels ~1.4x darker than at noon
-		float nightUp = meterUp(f, this.elevation);
+		// The End's dark sky dominates the meter. Limit the lift so the islands retain their colour.
+		float evUp = meterUp(f, this.elevation);
+		if (f.dimension == ShadeFrame.DIM_END) evUp = Math.min(evUp, 0.35f);
 		// (1.1) user.exposureSpeed: how fast the eye adapts (2 = twice as fast)
 		float speed = Live.f(U + "exposureSpeed", 1f, 0.2f, 5f);
 		float tauUp = TAU_UP, tauDown = TAU_DOWN;
@@ -611,7 +615,7 @@ public final class ShadeLook {
 			tauUp += blend * (2.5f + extra - tauUp);
 			tauDown += blend * (0.45f - 0.1f * extra - tauDown);
 		}
-		put4(b, EXPOSURE_CFG, EV_DOWN, nightUp, tauUp / speed, tauDown / speed);
+		put4(b, EXPOSURE_CFG, EV_DOWN, evUp, tauUp / speed, tauDown / speed);
 		put4(b, DT, this.dt, f.gameTimeSeconds, cave, this.rising);
 		// (FT2.8, audit idx 78) x the aurora's, End sky's and Nether fog's clock; (FT2.9) mcopt.shade.caveAir (true; read every frame,
 		// false = FT2.8.1): y the sky light the air around the camera gets (from the eye's, smoothed: all of it from 10 of 15 up, none
@@ -713,6 +717,8 @@ public final class ShadeLook {
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
 		}
+		// x strength, y gate, z roughness cut-off, w blur scale (live when compiled in)
+		if (ShadePbr.SSR) ShadePbr.packSsr(b, PBR_SSR);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

@@ -10,6 +10,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.model.geom.builders.UVPair;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
 import net.minecraft.client.renderer.block.dispatch.BlockStateModelPart;
 import net.minecraft.client.renderer.block.dispatch.SingleVariant;
@@ -184,11 +185,11 @@ final class ShadeGiArchitecture {
 			if (j == 4)
 				return false;
 			long uv = a.packedUV(i), opposite = b.packedUV(j);
-			float u = Float.intBitsToFloat((int)(uv >>> 32)), backU = Float.intBitsToFloat((int)(opposite >>> 32));
-			float v = Float.intBitsToFloat((int)uv);
+			float u = UVPair.unpackU(uv), backU = UVPair.unpackU(opposite);
+			float v = UVPair.unpackV(uv), backV = UVPair.unpackV(opposite);
 			boolean mirrored =
 				(u == sprite.getU0() && backU == sprite.getU1()) || (u == sprite.getU1() && backU == sprite.getU0());
-			if (!mirrored || (int)uv != (int)opposite || (v != sprite.getV0() && v != sprite.getV1()))
+			if (!mirrored || Float.floatToRawIntBits(v) != Float.floatToRawIntBits(backV) || (v != sprite.getV0() && v != sprite.getV1()))
 				return false;
 		}
 		return true;

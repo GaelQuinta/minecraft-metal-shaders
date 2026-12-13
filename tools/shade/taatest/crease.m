@@ -11,7 +11,7 @@ typedef struct {
 	simd_float4 row, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj;
 	simd_float4 leaf[3];
-	simd_float4 still; // TaaParams.still: (0, 1 / blend.x - 1, blend.x, 0) is the still cycle off, as the game packs it then
+	simd_float4 still; // TaaParams.still: xyz still cycle, w DH stability
 } Params;
 _Static_assert(sizeof(Params) == 368, "TaaParams shader ABI");
 typedef struct { simd_float4 size, geometry, lower, upper; uint32_t mode; } Scene;
@@ -19,13 +19,13 @@ typedef struct { simd_float4 size, geometry, lower, upper; uint32_t mode; } Scen
 static void require(id value, NSError *error) {
 	if (!value) { fprintf(stderr, "Metal: %s\n", error.localizedDescription.UTF8String); exit(1); }
 }
-static NSString *source(const char *path) {
+static NSString *source(const char *path, bool gi) {
 	NSError *error = nil;
 	NSString *text = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path] encoding:NSUTF8StringEncoding error:&error];
 	require(text, error);
 	// taa.metal as path-traced GI compiles it: MCOPT_GI, with ptgi_taa.metal where it is included
 	NSString *include = @"#include \"ptgi_taa.metal\"";
-	if ([text containsString:include]) {
+	if (gi && [text containsString:include]) {
 		NSString *helpers = [NSString stringWithContentsOfFile:[[[NSString stringWithUTF8String:path] stringByDeletingLastPathComponent]
 			stringByAppendingPathComponent:@"ptgi_taa.metal"] encoding:NSUTF8StringEncoding error:&error];
 		require(helpers, error);
@@ -42,7 +42,7 @@ static id<MTLTexture> target(id<MTLDevice> device, MTLPixelFormat format, int wi
 // Resolve an actual stationary texture edge through taau_fs. Compressing the two colours
 // makes their reds nearly identical. Loss of the red variance can then clip *all* channels.
 static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
-                                  MTLFunctionConstantValues *fc) {
+                                  MTLFunctionConstantValues *fc, bool gi) {
 	NSError *error = nil;
 	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 	pd.vertexFunction = [lib newFunctionWithName:@"taa_vs"];
@@ -59,15 +59,17 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 	id<MTLTexture> current = [device newTextureWithDescriptor:desc], resolved = [device newTextureWithDescriptor:desc];
 	id<MTLTexture> depth = target(device, MTLPixelFormatDepth32Float, side, side);
-	id<MTLTexture> history = target(device, MTLPixelFormatRGBA16Float, side, side);
+	id<MTLTexture> history = [device newTextureWithDescriptor:desc];
 	id<MTLTexture> historyDepth = target(device, MTLPixelFormatRGBA16Float, side, side);
 	id<MTLTexture> zero = target(device, MTLPixelFormatRGBA16Float, side, side);
 	id<MTLTexture> opaque = target(device, MTLPixelFormatR32Float, side, side);
-	id<MTLTexture> nextDepth = target(device, MTLPixelFormatRGBA16Float, side, side);
+	id<MTLTexture> nextDepth = [device newTextureWithDescriptor:desc];
 
 	Params p = {0};
 	p.invCur = p.prevVP = p.reproj = matrix_identity_float4x4;
-	p.row.w = 1;
+	float distance = gi ? 1.f : 160.f;
+	p.invCur.columns[3].w = 1.f / distance;
+	p.prevVP.columns[3].w = p.row.w = distance;
 	p.input = simd_make_float4(side, side, 0, 5);
 	p.output = simd_make_float4(side, side, 1.f/side, 1.f/side);
 	p.jitter = simd_make_float4(.32578125f, -.44685185f, 1, 1);
@@ -78,7 +80,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	id<MTLCommandBuffer> setup = [queue commandBuffer];
 	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 	id<MTLTexture> fixed[] = {history, historyDepth, zero, opaque};
-	MTLClearColor values[] = {MTLClearColorMake(.624,.338,.0826,16), MTLClearColorMake(1,1,1,1),
+	MTLClearColor values[] = {MTLClearColorMake(.624,.338,.0826,16), MTLClearColorMake(distance,1,distance,distance),
 	                          MTLClearColorMake(0,0,0,0), MTLClearColorMake(.5,0,0,0)};
 	for (unsigned i = 0; i < 4; i++) {
 		rp.colorAttachments[i].texture = fixed[i];
@@ -94,12 +96,82 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	[setup commit];
 
 	// Two adjacent representable red values, with both greens held constant.
-	const float upperRed[] = {.6611328125f, .66162109375f};
-	simd_float4 result[2];
-	for (int test = 0; test < 2; test++) {
+	enum { redA, redB, distant, leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky,
+	       dhMiss, dhHold, dhOutline, dhChange, dhStop, dhStopBaseChange, dhStopChange, cases };
+	simd_float4 result[cases];
+	simd_half4 terraceDepth = {0};
+	for (int test = 0; test < (gi ? distant : cases); test++) {
+		float red = test == redA ? .6611328125f : .66162109375f;
+		float alpha = 1;
+		// Repeat the second patch with the reduced-scale still cycle enabled.
+		p.still.x = test == distant ? .18f : 0.f;
+		if (test == leafStill || test == leafMoving) {
+			// A leaf at 8 blocks replaces a far sample through a cutout. Only
+			// the stationary camera may keep history across that depth jump.
+			alpha = 2.02f;
+			p.leaf[2].w = 1;
+			p.invCur.columns[3].w = 1.f / 8;
+			p.prevVP.columns[3].w = p.row.w = 8;
+			p.blend.w = test == leafStill ? -1 : 0;
+		}
+		if (test == smallParallax || test == largeParallax) {
+			// A step from 160 to 100 blocks. In the 3-pixel target the translations
+			// below separate the layers by 0.09 and 0.45 pixels respectively.
+			float tx = test == smallParallax ? 16.f : 80.f;
+			p.leaf[2].w = 0;
+			p.invCur.columns[2] = simd_make_float4(0, 0, 0, .02f);
+			p.invCur.columns[3] = simd_make_float4(0, 0, 1, 0);
+			p.row = simd_make_float4(0, 0, 1, 0);
+			p.prevVP.columns[2] = simd_make_float4(0, 0, 0, 1);
+			p.prevVP.columns[3] = simd_make_float4(tx, 0, 50, 0);
+			p.reproj = simd_mul(p.prevVP, p.invCur);
+			p.blend.w = 0;
+		}
+		if (test == dhNear) {
+			// DH leaves vanilla depth clear. Give the history a horizontal age
+			// gradient so the resolved age reveals where the shader sampled it.
+			rp.colorAttachments[0].texture = historyDepth;
+			rp.colorAttachments[0].clearColor = MTLClearColorMake(65000,1,65000,65000);
+			for (int i = 1; i < 4; i++) rp.colorAttachments[i].texture = nil;
+			rp.depthAttachment.clearDepth = 0;
+			id<MTLCommandBuffer> clear = [queue commandBuffer];
+			[[clear renderCommandEncoderWithDescriptor:rp] endEncoding];
+			[clear commit];
+			[clear waitUntilCompleted];
+			simd_half4 gradient[side * side];
+			for (int k = 0; k < side * side; k++) gradient[k] = (simd_half4){.624, .338, .0826, 24 - 8 * (k % side)};
+			[history replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0 withBytes:gradient bytesPerRow:side*sizeof(gradient[0])];
+			// Off-axis ray (0,.75,1) has length 1.25. With both eye offsets
+			// the net translation is 128, shifting 1 px at a distance of
+			// 240 (view depth 192), 0.5 px at 480 and almost zero for sky.
+			p.invCur.columns[3].w = 1.f / 8192;
+			p.invCur.columns[3].y = .75f;
+			p.invCur.columns[2].x = -32 * p.invCur.columns[2].w;
+			p.invCur.columns[3].x = -32 * p.invCur.columns[3].w;
+			p.prevVP.columns[2].y = -.75f;
+			p.prevVP.columns[3].x = 160;
+			p.reproj = simd_mul(p.prevVP, p.invCur);
+		}
+		if (test == dhNear || test == dhFar) alpha = -1.f / (test == dhNear ? 240 : 480);
+		if (test >= dhMiss) {
+			alpha = -1.f / 480;
+			p.sharpen.y = .18f;
+			p.still.w = test == dhMiss || test == dhStopBaseChange ? 0 : 1;
+			// The same missed highlight just after walking stops. Keep the
+			// history, but let a real lighting change through at rest too.
+			if (test >= dhStop) {
+				p.blend.w = -1;
+				p.still.x = .18f;
+			}
+		}
 		simd_half4 patch[side * side];
 		for (int k = 0; k < side*side; k++) {
-			patch[k] = k < side ? (simd_half4){upperRed[test], .4325, .0801, 1} : (simd_half4){.534, .1511, .0867, 1};
+			patch[k] = k < side ? (simd_half4){red, .4325, .0801, alpha} : (simd_half4){.534, .1511, .0867, alpha};
+			// A narrow lit step slipped between samples. A sky tap at the
+			// silhouette or a large colour change should still reject history.
+			if (test >= dhMiss) patch[k] = (simd_half4){.602, .305, .081, alpha};
+			if (test == dhOutline && k == 0) patch[k].w = 1;
+			if (test == dhChange || test >= dhStopBaseChange) patch[k] = (simd_half4){.05, .04, .03, alpha};
 		}
 		[current replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0 withBytes:patch bytesPerRow:side*sizeof(patch[0])];
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -128,16 +200,47 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		simd_half4 sample;
 		[resolved getBytes:&sample bytesPerRow:sizeof sample fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
 		result[test] = simd_make_float4(sample.x, sample.y, sample.z, sample.w);
+		if (test == smallParallax) {
+			[nextDepth getBytes:&terraceDepth bytesPerRow:sizeof terraceDepth fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
+		}
 	}
 
 	// In double precision, compression, 3x3 Gaussian reconstruction and history clipping
 	// give green .33152378 and .33152354. Allow the ordinary FP16 rounding of the resolve.
 	const float expectedGreen = .331524f;
-	bool plausible = fabsf(result[0].y - expectedGreen) < .004f && fabsf(result[1].y - expectedGreen) < .004f;
-	float delta = simd_reduce_max(simd_abs(result[1].xyz - result[0].xyz));
-	bool ok = plausible && result[0].w == 17 && result[1].w == 17 && delta < .004f;
-	printf("%s stationary colour edge: resolved green %.6f, %.6f, max RGB step %.6f\n",
-	       ok ? "OK" : "FAIL", result[0].y, result[1].y, delta);
+	bool plausible = fabsf(result[redA].y - expectedGreen) < .004f && fabsf(result[redB].y - expectedGreen) < .004f;
+	float delta = simd_reduce_max(simd_abs(result[redB].xyz - result[redA].xyz));
+	bool ok = plausible && result[redA].w == 17 && result[redB].w == 17 && delta < .004f;
+	printf("%s %s stationary colour edge: resolved green %.6f, %.6f, max RGB step %.6f\n",
+	       ok ? "OK" : "FAIL", gi ? "GI" : "standard", result[redA].y, result[redB].y, delta);
+	if (!gi) {
+		// At 160 blocks the new sample should move the settled green about half
+		// as far from history (.338) as the same sample with the cycle disabled.
+		float ratio = (.338f - result[distant].y) / (.338f - result[redB].y);
+		bool steady = ratio > .4f && ratio < .6f && result[distant].w == 17;
+		printf("%s distant edge response %.3f\n", steady ? "OK" : "FAIL", ratio);
+		bool leaf = result[leafStill].w == 17 && result[leafMoving].w == 1;
+		printf("%s leaf history age: still %.1f, moving %.1f\n", leaf ? "OK" : "FAIL", result[leafStill].w, result[leafMoving].w);
+		bool parallax = result[smallParallax].w == 17 && result[largeParallax].w == 1;
+		printf("%s terrace history age: small parallax %.1f, large %.1f\n", parallax ? "OK" : "FAIL",
+		       result[smallParallax].w, result[largeParallax].w);
+		// Keep the colour history, but never carry the old 160-block terrace into the depth used for haze.
+		bool singleLayer = terraceDepth.x == 100 && terraceDepth.y == 1 && terraceDepth.z == 100 && terraceDepth.w == 100;
+		printf("%s small parallax depth: nearest %.1f, weight %.3f, layers %.1f/%.1f\n", singleLayer ? "OK" : "FAIL",
+		       (float)terraceDepth.x, (float)terraceDepth.y, (float)terraceDepth.z, (float)terraceDepth.w);
+		bool reprojection = fabsf(result[dhNear].w - 9) < .1f && fabsf(result[dhFar].w - 13) < .1f && result[sky].w > 16.5f;
+		printf("%s DH history age: 240 blocks %.2f, 480 blocks %.2f, sky %.2f\n", reprojection ? "OK" : "FAIL",
+		       result[dhNear].w, result[dhFar].w, result[sky].w);
+		bool coverage = result[dhHold].y > result[dhMiss].y + .01f
+			&& fabsf(result[dhOutline].y - result[dhMiss].y) < .002f && result[dhChange].y < .042f;
+		printf("%s DH missed step: baseline %.4f, held %.4f, outline %.4f, change %.4f\n", coverage ? "OK" : "FAIL",
+		       result[dhMiss].y, result[dhHold].y, result[dhOutline].y, result[dhChange].y);
+		bool stop = fabsf(result[dhStop].y - result[dhHold].y) < .003f && result[dhStopChange].y < .045f
+			&& fabsf(result[dhStopChange].y - result[dhStopBaseChange].y) < .001f;
+		printf("%s DH stop: moving %.4f, still %.4f, changed %.4f\n", stop ? "OK" : "FAIL",
+		       result[dhHold].y, result[dhStop].y, result[dhStopChange].y);
+		ok &= steady && leaf && parallax && singleLayer && reprojection && coverage && stop;
+	}
 	return ok;
 }
 
@@ -157,15 +260,23 @@ int main(int argc, char **argv) {
 		options.languageVersion = MTLLanguageVersion3_0;
 		options.mathMode = MTLMathModeFast;
 		bool momentsOnly = !strcmp(argv[2], "moments");
-		NSString *shader = momentsOnly ? source(argv[1]) : [NSString stringWithFormat:@"%@\n%@", source(argv[1]), source(argv[2])];
 		options.preprocessorMacros = @{@"TAA_LINEAR_HISTORY": @1}; // Default ShadeTaa history format.
-		id<MTLLibrary> lib = [device newLibraryWithSource:shader options:options error:&error];
-		require(lib, error);
 		MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
 		bool enabled = true;
 		[fc setConstantValue:&enabled type:MTLDataTypeBool atIndex:0];
+		if (momentsOnly) {
+			options.preprocessorMacros = @{@"TAA_LINEAR_HISTORY": @1, @"TAA_DH_SKY": @250};
+			// The ordinary HDR resolve has no GI helper functions or crease constant.
+			id<MTLLibrary> standard = [device newLibraryWithSource:source(argv[1], false) options:options error:&error];
+			require(standard, error);
+			if (!checkMomentContinuity(device, queue, standard, fc, false)) return 1;
+		}
+		NSString *shader = source(argv[1], true);
+		if (!momentsOnly) shader = [NSString stringWithFormat:@"%@\n%@", shader, source(argv[2], true)];
+		id<MTLLibrary> lib = [device newLibraryWithSource:shader options:options error:&error];
+		require(lib, error);
 		[fc setConstantValue:&enabled type:MTLDataTypeBool atIndex:2];
-		if (!checkMomentContinuity(device, queue, lib, fc)) return 1;
+		if (!checkMomentContinuity(device, queue, lib, fc, true)) return 1;
 		if (momentsOnly) return 0;
 		id<MTLFunction> check = [lib newFunctionWithName:@"crease_read" constantValues:fc error:&error];
 		require(check, error);

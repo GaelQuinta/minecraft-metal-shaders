@@ -101,10 +101,8 @@ final class MetalRenderPass implements RenderPassBackend {
 		if (terrain) this.encoder.terrain.terrainPixels = (long) this.areaWidth * this.areaHeight;
 		this.flushTerrain(record);
 		if (this.encoder.tracing()) this.encoder.trace("  pipeline", p.name, "after draws:", this.draws, "triangles:", this.indices / 3);
-		if (mcopt.metal.shade.water.ShadeWater.ON && this.hasDepth && !this.waterCaptured && mcopt.metal.shade.water.ShadeWater.translucentTerrain(p.name)) {
-			this.waterCaptured = true; // native shading's scene copy for water (bible hook H6), once per pass
-			if (mcopt.metal.shade.water.ShadeWater.capture(this.encoder.ctx, this.enc)) this.restoreAfterSplit();
-		}
+		if (mcopt.metal.shade.water.ShadeWater.ON && this.hasDepth && !this.waterCaptured && mcopt.metal.shade.water.ShadeWater.translucentTerrain(p.name))
+			this.captureWater();
 		this.pipeline = p;
 		this.recording = record ? p : null;
 		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
@@ -163,6 +161,11 @@ final class MetalRenderPass implements RenderPassBackend {
 	 * (uniforms at the next draw, the rest now).
 	 */
 	void restoreAfterSplit() {
+		this.restoreBindingsAfterSplit();
+		this.reapplyPipeline();
+	}
+
+	private void restoreBindingsAfterSplit() {
 		Arrays.fill(this.bound, null);
 		for (int i = this.pending.length - 1; i >= 0; i--) {
 			if (this.pending[i] != null) {
@@ -182,18 +185,16 @@ final class MetalRenderPass implements RenderPassBackend {
 				Native.bytes(this.enc, MetalConst.PUSH_CONSTANTS_INDEX, MemoryUtil.memAddress(bytes), this.pushConstantsLength);
 			}
 		}
-		this.reapplyPipeline();
 	}
 
 	/**
-	 * mcopt 0.3 port: our own near terrain is about to draw its translucent layer into this pass (OwnTerrain.drawTranslucent),
-	 * which sets no pipeline here, so native shading's water module takes its scene copy now, once per pass as at the switch
-	 * to the translucent terrain pipeline in setPipeline, and the reopened encoder gets the pass's state back.
+	 * Both setPipeline and OwnTerrain.drawTranslucent install their own pipeline immediately after capture.
+	 * The native reopen hook already bound shade, water and lights. Only the frontend bindings need restoring.
 	 */
 	void captureWater() {
 		if (!mcopt.metal.shade.water.ShadeWater.ON || !this.hasDepth || this.waterCaptured || this.delegate != null) return;
 		this.waterCaptured = true;
-		if (mcopt.metal.shade.water.ShadeWater.capture(this.encoder.ctx, this.enc)) this.restoreAfterSplit();
+		if (mcopt.metal.shade.water.ShadeWater.capture(this.encoder.ctx, this.enc)) this.restoreBindingsAfterSplit();
 	}
 
 	/** After MetalTerrain split the pass: the reopened encoder has none of the frontend's state, so bind it all again. */

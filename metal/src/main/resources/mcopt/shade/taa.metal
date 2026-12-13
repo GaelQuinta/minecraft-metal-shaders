@@ -48,7 +48,8 @@ struct TaaParams {
 	float4 leafPrev;  // 320
 	float4 leafCam;   // 336
 	float4 still;     // 352  the still cycle (TaaConfig.stillCycle), for still pixels: x the share of a clip held back each frame (0: off),
-	                  //      y the age one with two depth layers is kept at, z their minimum weight of the current frame (blend.x: off)
+	                  //      y the age one with two depth layers is kept at, z their minimum weight of the current frame (blend.x: off),
+	                  //      w DH stability (0..1)
 };
 
 // (1.2.7 candidate 7) The leaves' and vines' wobble at absolute (mod 1024) position a for phases ph, times amplitude A: own/terrain.metal
@@ -208,10 +209,12 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 ox = half3(off.x - 1.0h, off.x, off.x + 1.0h), oy = half3(off.y - 1.0h, off.y, off.y + 1.0h);
 	half3 wx = exp2(-3.30377h * ox * ox), wy = exp2(-3.30377h * oy * oy);
 	half3 sum = 0.0h, m1 = 0.0h, m2 = 0.0h;
-#ifdef MCOPT_GI
 	half3 anchor = 0.h;
-#endif
 	uint leafCount = 0u;
+#ifdef TAA_DH_SKY
+	half lodInvDist = 0.0h;
+	half maxAlpha = -1.0h;
+#endif
 	constexpr sampler texel(coord::pixel, filter::nearest, address::clamp_to_edge);
 	float2 centre = float2(base) + 0.5;
 	for (int dy = 0; dy < 3; dy++) {
@@ -219,20 +222,19 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		for (int dx = 0; dx < 3; dx++) { // immediate texel offsets: no address maths per tap
 			// (1.2.4, issue #8) an Inf from a shader's own maths would compress to NaN: at most 60000 (NaN: 0, outweighed by its neighbours)
 			half4 s = cur.sample(texel, centre, int2(dx - 1, dy - 1));
+#ifdef TAA_DH_SKY
+			maxAlpha = max(maxAlpha, s.a);
+			if (dx == 1 && dy == 1) lodInvDist = -s.a;
+#endif
 			leafCount += uint(s.a > 1.5h);
 			half3 c = taaCompress(clamp(s.rgb, 0.0h, 60000.0h));
 			row += c * wx[dx];
-#ifdef MCOPT_GI
-			// Center the moments before accumulating them. A nearly uniform color
-			// channel can otherwise lose its entire variance to FP16 cancellation.
-			if (taaGiCreases && dx == 0 && dy == 0) anchor = c;
+			// Center both moments on the first tap. Otherwise FP16 cancellation in one
+			// nearly flat channel can collapse the clip box for all three as jitter changes.
+			if (dx == 0 && dy == 0) anchor = c;
 			half3 offset = c - anchor;
 			m1 += offset;
 			m2 += offset * offset;
-#else
-			m1 += c;
-			m2 += c * c;
-#endif
 		}
 		sum += row * wy[dy];
 	}
@@ -242,14 +244,26 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 current = sum / wsum;
 	half3 mean = m1 * (1.0h / 9.0h);
 	half3 sigma = sqrt(max(m2 * (1.0h / 9.0h) - mean * mean, 0.0h));
-#ifdef MCOPT_GI
 	mean += anchor;
-#endif
 
 	// Camera motion from depth: this pixel's (nearest) surface in last frame's clip space
 	float2 ndc = q * p.output.zw * 2.0 - 1.0;
 	float4 v4 = float4(ndc, zmax, 1.0);
 	float4 invWRow = float4(p.invCur[0].w, p.invCur[1].w, p.invCur[2].w, p.invCur[3].w);
+#ifdef TAA_DH_SKY
+	// dh_copy carries reciprocal distance in negative alpha. The ray length
+	// converts it to reciprocal view depth. Solve for the projection's clip z
+	// so reproj includes both frames' view bob, even at the edge of the screen.
+	// Native geometry wins the gather. Leave zmax and the two-layer depth
+	// alone: post effects still expect the sky sentinel behind the near world.
+	bool lod = zmax <= 0.0 && lodInvDist > 0.0h;
+	if (lod) {
+		float invDepth = length((p.invCur * v4).xyz) * float(lodInvDist);
+		v4.z += (invDepth - dot(invWRow, v4)) / invWRow.z;
+	}
+#else
+	constexpr bool lod = false;
+#endif
 	float iw = 1.0 / dot(invWRow, v4);
 	float viewDepth = iw;
 	float3 moved = float3(0.0);
@@ -271,7 +285,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	}
 	bool stillPx = camStill && !leafMoved && all(moved == float3(0.0));
 	float4 prev;
-	float2 uvPrev;
+	float2 uvPrev, prevNdc = ndc;
 	if (stillPx) {
 		prev = float4(ndc * iw, 0.0, iw);
 		uvPrev = q * p.output.zw;
@@ -288,9 +302,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			float3 leafDelta = taaLeafSway(a, p.leafNow, A) - taaLeafSway(a, p.leafPrev, A);
 			prev -= p.prevVP * float4(leafDelta, 0.0);
 		}
-		uvPrev = prev.xy / prev.w * 0.5 + 0.5;
+		prevNdc = prev.xy / prev.w;
+		uvPrev = prevNdc * 0.5 + 0.5;
 	}
 
+	float motionPx = stillPx ? 0.0 : length(uvPrev * p.output.xy - q);
 	TaaOut o;
 	bool skyNow = zmax <= 0.0;
 	float vdNear = skyNow ? 65000.0 : clamp(viewDepth, 0.01, 60000.0);
@@ -312,9 +328,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		// (2.0.1c anti-flicker) on stillPx (still camera, outside mover boxes, non-swaying surface), depth jumps across
 		// static silhouettes come from Halton(2,3) jitter flipping zmax (especially on RG11B10F balanced/performance where
 		// leafCount is unavailable); color variance clipping handles real block edits cleanly, so keep disocclusion = 0.
+		float stored = float(pd.r);
+		bool skyThen = stored > 60000.0;
 		if (!stillPx) {
-			float stored = float(pd.r);
-			bool skyThen = stored > 60000.0;
 			float tolerance = 0.03 * prev.w + 0.1;
 			disocclusion = skyNow || skyThen ? half(skyNow != skyThen) : half(saturate((abs(stored - prev.w) - tolerance) / tolerance));
 			// In motion (panning, walking), when z4 straddles a silhouette with low relative parallax (<1.5 output px, e.g.
@@ -344,11 +360,30 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 				}
 			}
 		}
+		// Only the original rejection and silhouette exceptions may reuse geometry. Similar
+		// projected colours on different terraces or leaves do not imply a second depth layer.
+		bool reuseDepth = disocclusion < 0.5h;
+		if (disocclusion > 0.0h && all(moved == float3(0.0))) {
+			// Jitter can pick a different leaf through a cutout even when both depths
+			// are terrain. For subpixel sway on a fixed camera keep the reprojected
+			// history and let the colour box reject changes. Keep normal rejection for
+			// moving entities, larger motion and newly exposed non-leaf surfaces.
+			if (camStill && leafMoved && !skyThen && motionPx < 1.0) disocclusion = 0.0h;
+			// At distance, jitter can switch between terraces even when all four taps
+			// land on the same one. Compare the two depths' parallax along this ray:
+			// rotation cancels, leaving the previous projection's translation times
+			// the difference of reciprocal depths. Above 0.4 px keep normal rejection.
+			if (!camStill && !skyNow && !skyThen && min(stored, prev.w) > 96.0) {
+				float4 t = p.prevVP[3];
+				float2 parallax = (t.xy - prevNdc * t.w) * (1.0 / stored - 1.0 / prev.w) * (0.5 * p.output.xy);
+				disocclusion *= half(smoothstep(0.12, 0.4, length(parallax)));
+			}
+		}
 		// (2.0.1c) Temporally resolved 2-layer depth computed here so all depth temporaries die BEFORE Catmull-Rom (no register spill!)
 		bool isEdgeNow = !skyNow && (zmin <= 0.0 || zmax > zmin * 1.25);
 		float pN = float(pd.b), pF = float(pd.a);
 		bool pTwo = pF > pN * 1.22 + 0.5;
-		if (isEdgeNow || pTwo || (disocclusion < 0.5h && !taaSameLayer(vdNear, pN))) {
+		if (isEdgeNow || pTwo || (reuseDepth && !taaSameLayer(vdNear, pN))) {
 			float cN = vdNear, cF = vdNear, cCen = vdNear;
 			half curW = 1.0h;
 			if (isEdgeNow) {
@@ -362,7 +397,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			}
 			float outN = cN, outF = cF;
 			half outW = curW;
-			if (disocclusion < 0.5h) {
+			if (reuseDepth) {
 				half pW = pd.g;
 				// (2.0.1h) When a falling leaf particle or fast-moving occluder leaves a still pixel so all 4 depth corners
 				// agree on one layer (!isEdgeNow), decay the stale 2-layer depth coverage 3.5x faster (~10 frames vs 48)
@@ -433,8 +468,30 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// toward the mean along the line between them, which (unlike a per-channel clamp) keeps the history's hue; outside = how
 	// far outside the box it was, in box units. A still camera allows a wider box (p.blend.y is set wider by the CPU), which
 	// keeps thin detail stable.
-	half3 extent = half(p.blend.y) * sigma + 0.002h;
+	// Small lit tops of LOD steps can disappear for a jitter phase. Give
+	// their reprojected history room to survive the alternating samples.
+	half3 extent = (lod ? 2.0h : half(p.blend.y)) * sigma + 0.002h;
 	half3 v = history - mean;
+#ifdef TAA_DH_SKY
+	// Viewed edge-on, a sunlit block top can slip between samples for a
+	// frame. The neighbourhood then contains only dark sides, collapsing
+	// the box. Allow a small residual in compressed colour on established
+	// DH interiors. Keep the ordinary response at sky and native edges,
+	// after a cut and in fast turns (2 to 6 output pixels per frame).
+	half lodAge = saturate((age - 3.0h) * 0.2h);
+	half lodHold = 0.0h;
+	// Jitter continues at rest. Closing the box at the first still frame
+	// would erase thin highlights each time the input raster misses them.
+	if (lod && maxAlpha < 0.0h) {
+		lodHold = half(p.still.w * saturate((6.0 - motionPx) * 0.25)) * lodAge;
+		// A missed highlight shows up in history even when sigma is zero.
+		// Leave low-contrast shade and large colour changes alone.
+		half delta = max3(abs(v.x), abs(v.y), abs(v.z));
+		half contrast = max(delta, max3(sigma.x, sigma.y, sigma.z));
+		lodHold *= smoothstep(0.002h, 0.012h, contrast) * saturate(2.0h - 8.0h * delta);
+		extent += 0.018h * lodHold;
+	}
+#endif
 	half3 a = abs(v) / extent;
 	half outside = max3(a.x, a.y, a.z);
 #ifdef MCOPT_GI
@@ -468,6 +525,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// clip boost below is held back alike: it pulls toward the same nine samples. Only for a pixel with a long history of one
 	// surface: the share grows with the age, from still.y (where two depth layers keep it, above) to the age cap.
 	half soft = stillPx ? half(p.still.x) * saturate((age - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h)) : 0.0h;
+#ifdef TAA_DH_SKY
+	// Only ease small corrections on established LOD history. A large
+	// colour change (new silhouette, tile or lighting) still clips at once.
+	if (lod) soft = max(soft, 0.6h * lodAge * saturate(3.0h - outside));
+#endif
 #ifdef MCOPT_GI
 	// A crease found above is a change of the surface under the pixel, not one jitter phase's miss: its clip is taken at once.
 	if (creaseFound) soft = 0.0h;
@@ -481,7 +543,16 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// the confidence that an input sample actually landed near this output pixel (upscaling: output pixels between input
 	// samples rely on the history), raised where the history had to be clipped hard (something changed: anti-ghosting)
 	// and where the reactive mask says the input is not reprojectable (particles, animated translucents).
-	half alpha = age < 0.5h ? 1.0h : max(1.0h / (age + 1.0h), half(stillPx ? p.still.z : p.blend.x)) * mix(0.35h, 1.0h, wnear);
+	half weight = max(1.0h / (age + 1.0h), half(stillPx ? p.still.z : p.blend.x));
+	// Distant terraces alternate lit tops and dark sides over a jitter cycle even when
+	// the history fits the box. A settled LOD can keep averaging through a
+	// strafe now that its translation is known. Keep the normal motion floor,
+	// clip boost and reactive mask. Native terrain still needs a still camera.
+	if ((stillPx && !skyNow && p.still.x > 0.0) || lod) {
+		half farWeight = half(saturate((viewDepth - 64.0) / 64.0)) * saturate((age - 4.0h) * 0.25h);
+		weight = mix(weight, min(weight, max(0.04h, 0.5h * weight)), farWeight);
+	}
+	half alpha = age < 0.5h ? 1.0h : weight * mix(0.35h, 1.0h, wnear);
 	// (1.2.7 candidate 7) anti-flicker (Karis 2014, slide 43, as Blender EEVEE does it): a history near the edge of the box (or past
 	// it) is where a pixel flips between being clipped and not, frame after frame: lean on the (clipped) history there instead of
 	// the current frame. 1 at the box's centre, 0 at its edge, below 0 outside. Applied to the running average and the motion floor;
@@ -512,20 +583,22 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// stability in motion, where shimmer is far less visible than smear.
 	half floorW = 0.0h;
 	if (!stillPx) {
-		float motionPx = length(uvPrev * p.output.xy - q);
 		floorW = half(saturate(motionPx * 2.0));
 		if (p.sharpen.w > 0.0) {
 			float2 px = 1.0 - abs(2.0 * fract(uvPrev * p.output.xy) - 1.0);
 			floorW *= half(mix(1.0, 1.0 - sqrt(px.x * px.y), p.sharpen.w));
 		}
 	}
+#ifdef TAA_DH_SKY
+	// A step crossing the pixel on the next bob would otherwise bring
+	// the entire bright stripe back at the normal motion floor.
+	floorW *= 1.0h - 0.76h * lodHold;
+#endif
 	alpha = max(alpha, half(p.sharpen.y) * floorW * kf);
 #ifdef TAA_DH_SKY
-	// (ported from #82) Distant Horizons' LODs are not in the world depth, so they pass as sky here (zmax <= 0) and are
-	// reprojected for camera rotation only. Walking or flying shifts them against the view by |camera move| / distance, and
-	// resampling history every frame smears far LODs. Reduce history trust proportionally to the expected shift at TAA_DH_SKY
-	// blocks while leaving a still camera (stillPx) untouched. Placed after o.depth collapse so 2-layer taaDepth is unaffected.
-	if (skyNow && !stillPx && valid) {
+	// #82 fallback for rays without DH depth (bridge, RG11B10F, far fade).
+	// The estimated shift would throw away correctly aligned LOD history.
+	if (skyNow && !lod && !stillPx && valid) {
 		float3 dirNow = normalize((p.invCur * v4).xyz);
 		float4 pr = p.prevVP * float4(dirNow * TAA_DH_SKY, 1.0);
 		if (pr.w > 1e-4) {

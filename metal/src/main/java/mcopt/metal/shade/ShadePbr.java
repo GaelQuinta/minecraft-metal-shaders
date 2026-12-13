@@ -12,6 +12,7 @@ import com.mojang.blaze3d.platform.NativeImage;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import mcopt.metal.mixin.AtlasDoubleAtlasAccess;
 import mcopt.metal.mixin.AtlasDoubleSpriteAccess;
 import net.minecraft.client.Minecraft;
@@ -45,9 +46,45 @@ public final class ShadePbr {
 	private static boolean attempted, oreAttempted, oreMaskReady;
 	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
 
+	// Opaque labPBR reflections are opt-in at startup. Cutout pixels may already have discarded neighbours,
+	// so every eligible pixel marches its own ray through the previous frame's depth.
+	static final boolean SSR = ShadeConfig.HDR && ShadeConfig.flag("mcopt.shade.pbr.ssr", false);
+	private static final boolean SSR_BILATERAL = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.pbr.ssrBilateral", "true").trim());
+	/** March steps per ray plus 3 bisection steps per crossing. */
+	private static final int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
+		new int[] {8, 12, 16, 24}[Shade.TIER]), 4, 64);
+	/** Taps of the roughness-sized filter at the hit (0 = mirror-sharp reflections whatever the roughness). */
+	private static final int SSR_TAPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrTaps", new int[] {4, 6, 8, 10}[Shade.TIER]), 0, 16);
+	private static final float SSR_DIST = Math.clamp(Live.f("mcopt.shade.pbr.ssrDist", 96f), 8f, 256f);
+
+	/** The defines of pbr_ssr.metal for the opaque PBR variants (ShadeMsl.ownFragmentSource); empty with the module off. */
+	static String ssrDefines() {
+		if (!SSR) return "";
+		return "#define SHADE_PBR_SSR\n#define SHADE_PBR_SSR_STEPS " + SSR_STEPS + "\n#define SHADE_PBR_SSR_DIST " + String.format(Locale.ROOT, "%.1f", SSR_DIST)
+			+ "\n#define SHADE_PBR_SSR_TAPS " + SSR_TAPS + "\n" + (SSR_BILATERAL ? "#define SHADE_PBR_SSR_BILATERAL\n" : "");
+	}
+
+	/**
+	 * ShadeLook.pbrSsr (16 bytes at `at`): x strength (mcopt.shade.pbr.ssrStrength, 0..2; 0 = off), y the visibility threshold
+	 * (ssrGate, 0.05), z the roughness cut-off (ssrRough, 0.55: labPBR roughness is (1 - smoothness)^2), w the blur scale (ssrBlur, 1).
+	 * All zeros unless the module is compiled in and labPBR is active.
+	 */
+	static void packSsr(ByteBuffer b, int at) {
+		float x = 0f, y = 0f, z = 0f, w = 0f;
+		if (SSR && enabled()) {
+			x = Live.f("mcopt.shade.pbr.ssrStrength", 1f, 0f, 2f);
+			y = Live.f("mcopt.shade.pbr.ssrGate", 0.05f, 0.005f, 0.5f);
+			z = Live.f("mcopt.shade.pbr.ssrRough", 0.55f, 0.1f, 1f);
+			w = Live.f("mcopt.shade.pbr.ssrBlur", 1f, 0.25f, 4f);
+		}
+		b.putFloat(at, x).putFloat(at + 4, y).putFloat(at + 8, z).putFloat(at + 12, w);
+	}
+
 	public static void atlasUploaded(TextureAtlas atlas) {
 		if (!Shade.ENABLED || !atlas.location().getPath().endsWith("atlas/blocks.png")) return;
 		AtlasDoubleAtlasAccess a = (AtlasDoubleAtlasAccess) atlas;
+		if (mcopt.metal.shade.water.ShadeWater.ON && !mcopt.metal.shade.water.ShadeWater.GLOSSY && TextureAtlas.LOCATION_BLOCKS.equals(atlas.location()))
+			mcopt.metal.own.OwnTerrain.translucentAtlas(a.mcopt$adSprites());
 		List<Sprite> sprites = new ArrayList<>();
 		ShadeLook look = ShadeFrameUpdater.look();
 		Identifier glowLichen = Identifier.withDefaultNamespace("block/glow_lichen");

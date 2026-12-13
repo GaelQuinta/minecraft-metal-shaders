@@ -18,6 +18,7 @@ package mcopt.metal.shade;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.renderpearl.api.commands.RenderPassDescriptor;
 import com.mojang.renderpearl.api.textures.GpuTexture;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -25,6 +26,8 @@ import java.util.List;
 import java.util.Optional;
 import mcopt.metal.MetalBridge;
 import mcopt.metal.MetalHooks;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import org.joml.Matrix4f;
 import org.joml.Vector4f;
 import org.joml.Vector4fc;
@@ -124,8 +127,8 @@ public final class ShadePost {
 	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean;
 	private static boolean fullHdrFailed;
 	private static int xdrFormat;
-	// M3: the final pass with the Nether/End fog, End sky, shimmer and camera media compiled in (the plain ones carry none of it)
-	private static long psoFinalDims, psoFinalXdrDims;
+	// M3: the final pass with dimension fog, shimmer and camera media, plus the End's separate HDR sky pass.
+	private static long psoFinalDims, psoFinalXdrDims, psoEndSky;
 	private static long psoMotion, motionTarget;
 	private static int motionW, motionH, motionFormat;
 	private static boolean motionFailed;
@@ -150,7 +153,9 @@ public final class ShadePost {
 	private static int width, height, frame, bloomWidth, bloomHeight;
 	/** World passes are being redirected (between LevelRenderer.render HEAD and the tone map). */
 	private static boolean world;
-	private static boolean bridgeOpen, bridgeUsed;
+	private static boolean bridgeOpen, bridgeUsed, dhDrew, endSkyPending;
+	private static WeakReference<ClientLevel> historyLevel = new WeakReference<>(null);
+	private static int historyDimension = -1;
 	/** This HDR target pair has had a frame finished into it since its allocation (prevScene is readable next frame). */
 	private static boolean prevWritten;
 	private static @Nullable GpuTexture mainColor;
@@ -159,7 +164,7 @@ public final class ShadePost {
 	/** Textures waiting for the frames that may still use them to finish: {handle, frame to release at}. */
 	private static final List<long[]> retired = new ArrayList<>();
 	private static final ByteBuffer params = ByteBuffer.allocateDirect(96).order(ByteOrder.LITTLE_ENDIAN);
-	private static boolean loggedDh;
+	private static boolean loggedDh, loggedBridge;
 	/** This frame's live render size (the TAAU sub-rect of the HDR targets; = width x height without TAAU) and world depth. */
 	private static int liveWidth, liveHeight;
 	private static @Nullable GpuTexture worldDepth;
@@ -251,6 +256,7 @@ public final class ShadePost {
 			psoFinalLean = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean", ShadeRender.RGBA8, 0);
 			boolean dimsVariant = mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.MEDIA;
 			if (dimsVariant) psoFinalDims = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_dims", ShadeRender.RGBA8, 0);
+			if (mcopt.metal.shade.dims.DimsConfig.DIMS) psoEndSky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", ShadeConfig.HDR_FORMAT, 0);
 			if (mcopt.metal.shade.dims.ShadeXdr.active()) {
 				psoFinalXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr", ShadeRender.RGBA8,
 					ShadeRender.RG11B10F);
@@ -290,10 +296,11 @@ public final class ShadePost {
 	}
 
 	/**
-	 * LevelRenderer.render HEAD (after the frame's uniforms are packed): sizes the targets to the main render target and starts
-	 * redirecting world passes. main: the game's main render target (MetalFX's smaller world target when that is on).
+	 * After nextSlot, before LOOK.pack chooses the DH mode. PTGI initializes HDR there and starts capture here after its scene
+	 * update. Only redirect() may draw the background, once this frame's uniforms and the game's clear are available.
 	 */
 	static void beginWorld(Object metalEncoder, long nativeEnc, RenderTarget main) {
+		world = bridgeOpen = bridgeUsed = dhDrew = endSkyPending = false;
 		if (!init()) return;
 		encoder = metalEncoder;
 		enc = nativeEnc;
@@ -307,16 +314,25 @@ public final class ShadePost {
 		mainColor = color;
 		worldDepth = main.getDepthTexture();
 		world = true;
-		bridgeOpen = false;
-		bridgeUsed = false;
+		ShadeFrame f = ShadeFrameUpdater.FRAME;
+		endSkyPending = psoEndSky != 0 && f.dimension == ShadeFrame.DIM_END && f.fogType == ShadeFrame.FOG_AIR && f.fogColor[3] < 0.5f;
 		mcopt.metal.shade.dims.DimsDebug.beginFrame(); // M3.3 dev: mcopt.shade.passLog (off unless set)
 		vlLight = vlDist = 0;
 		liveWidth = w;
 		liveHeight = h;
-		long prevScene = hdr[(frame + 1) & 1];
-		// last frame's HDR target holds a finished frame unless both were just (re)allocated
-		boolean prevValid = !resized && prevWritten;
 		mcopt.metal.shade.taa.ShadeTaa taa = taa();
+		// A portal can keep the same resolution and camera position. Cut before SSR, the reflection panorama and the
+		// near shadow cascade see the old world, even when TAA is disabled or both levels use the same skybox.
+		ClientLevel level = Minecraft.getInstance().level;
+		if (historyLevel.get() != level || historyDimension != f.dimension) {
+			historyLevel = new WeakReference<>(level);
+			historyDimension = f.dimension;
+			prevWritten = false;
+			if (taa != null) taa.invalidateHistory();
+			if (mcopt.metal.shade.shadow.EntityCasters.ON) mcopt.metal.shade.shadow.ShadowPass.invalidateEntityHistory();
+		}
+		long prevScene = hdr[(frame + 1) & 1];
+		boolean prevValid = !resized && prevWritten;
 		if (taa != null) {
 			// TAAU: the world draws into the live sub-rect; last frame's finished image is the TAA history (output size, whole
 			// texture = the whole view, pre-exposed with last frame's exposure like the HDR target it replaces): SSR's colour
@@ -332,7 +348,7 @@ public final class ShadePost {
 			prevValid = false;
 		}
 		ShadeBindings.setPrevSceneValid(prevValid);
-		ShadeRender.resource(1, prevScene);
+		ShadeRender.resource(1, prevValid ? prevScene : 0);
 		// (2.0.1 opt) Do not publish the active HDR render target into ShadeResources during the world phase (avoids read-residency on write target)
 		ShadeRender.resource(2, 0);
 		// ShadeResources.prevDepth (5): the TAA history's linear view depth, for passes that march last frame's image
@@ -500,9 +516,11 @@ public final class ShadePost {
 			// (the frame's pending clear of main, when no world pass took it before DH's first pass: the HDR target gets it, as
 			// openBridge does; the backend would otherwise apply it to main itself at this pass, leaving last frame's image in the
 			// HDR target where nothing else draws: the End's void showed the island of a scene before, ft2 shotsdh)
-			if (direct && !bridgeOpen) applyPendingClear();
+			// A direct composite into main consumes its own explicit or pending clear below, before the sky is drawn.
+			if (direct && !bridgeOpen && !intoMain) applyPendingClear();
 			if (!(intoMain && direct && !bridgeOpen)) {
 				if (ShadeConfig.DH_BRIDGE && !bridgeOpen && !direct && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
+				if (intoMain && bridgeOpen) dhDrew = true;
 				// (FT2.8, audit idx 112) DH's far fade and its copy into its own target draw one full-screen triangle that writes
 				// every pixel (no blend; dh_far_fade.fs / dh_copy.fs without MCOPT_HDR): their colour isn't loaded first
 				if (direct && DH_NO_LOAD && !intoMain && colors.size() == 1 && colors.get(0) != null && colors.get(0).clearValue().isEmpty()
@@ -516,11 +534,7 @@ public final class ShadePost {
 				}
 				return null;
 			}
-			bridgeUsed = true; // (the final pass's "DH drew this frame" bit)
-			if (!loggedDh) {
-				loggedDh = true;
-				System.out.println("[mcopt] shade: Distant Horizons passes seen: its composite goes straight into the HDR frame (FT2; mcopt.shade.dh.direct=false: through the bridge)");
-			}
+			dhDrew = true;
 			mcopt.metal.shade.dims.DimsDebug.note("DH composite straight into the HDR target");
 			dhComposite = true;
 		}
@@ -536,6 +550,15 @@ public final class ShadePost {
 			MetalBridge.takePendingColorClear(encoder, mainColor);
 		} else {
 			clear = MetalBridge.takePendingColorClear(encoder, mainColor);
+		}
+		if (endSkyPending) {
+			// A normal Sky pass already draws end_sky.fs. Otherwise fold the clear into the background and LOAD it
+			// for the first world draw. The world's depth clear is still owned by the game.
+			if ("Sky".equals(label)) endSkyPending = false;
+			else {
+				drawEndSky();
+				clear = null;
+			}
 		}
 		float[][] clears = null;
 		if (clear != null) {
@@ -574,13 +597,16 @@ public final class ShadePost {
 			texture.getHeight(0), new int[] {ShadeEntity.HAND_FORMAT});
 	}
 
+	/** The first HDR colour write replaces the consumed clear across the whole target, before any geometry or DH sampling. */
+	private static void drawEndSky() {
+		endSkyPending = false;
+		pass(psoEndSky, hdr[frame & 1], ShadeRender.DONT_CARE, null, null, "mcopt shade: End sky");
+		mcopt.metal.shade.dims.DimsDebug.note("End sky into HDR");
+	}
+
 	private static void openBridge() {
 		bridgeOpen = true;
 		bridgeUsed = true;
-		if (!loggedDh) {
-			loggedDh = true;
-			System.out.println("[mcopt] shade: Distant Horizons passes seen: bridging them through the HDR frame");
-		}
 		long main = MetalBridge.textureHandle(mainColor);
 		mcopt.metal.shade.dims.DimsDebug.note("bridge encode (HDR -> main)");
 		applyPendingClear();
@@ -593,6 +619,10 @@ public final class ShadePost {
 	 */
 	private static void applyPendingClear() {
 		float[] clear = MetalBridge.takePendingColorClear(encoder, mainColor);
+		if (endSkyPending) {
+			drawEndSky();
+			return;
+		}
 		// M3.3 (mcopt.shade.dhClear, live, default true; false = M3.2): when no world pass drew into main before Distant
 		// Horizons' first one (no sky pass: the Nether, the End's dragon fight, under water / lava / powder snow, blindness),
 		// the frame's clear of main is still pending and the HDR target still holds the last frame: apply the clear there
@@ -629,12 +659,17 @@ public final class ShadePost {
 		if (!world) return;
 		world = false;
 		if (bridgeOpen) closeBridge();
+		if (dhDrew && (!loggedDh || loggedBridge != bridgeUsed)) {
+			loggedDh = true;
+			loggedBridge = bridgeUsed;
+			System.out.println("[mcopt] shade: Distant Horizons composite " + (bridgeUsed ? "through the HDR bridge" : "directly into HDR"));
+		}
 		mcopt.metal.shade.dims.DimsDebug.endFrame(); // M3.3 dev
 		// M3: this frame's entity draws -> the next frame's near shadow cascade
 		if (mcopt.metal.shade.shadow.EntityCasters.ON) mcopt.metal.shade.shadow.EntityCasters.commit(enc);
 		if (mainColor == null) return;
+		long scene = hdr[frame & 1], prev = prevWritten && hdr[0] != hdr[1] ? hdr[(frame + 1) & 1] : 0;
 		prevWritten = true;
-		long scene = hdr[frame & 1], prev = hdr[0] != hdr[1] ? hdr[(frame + 1) & 1] : 0;
 		ShadeRender.resource(2, scene);
 		GpuTexture depthTexture = worldDepth != null ? worldDepth : main.getDepthTexture();
 		long depth = 0;
@@ -795,10 +830,11 @@ public final class ShadePost {
 		boolean dimsPass = f.dimension != ShadeFrame.DIM_OVERWORLD || f.fogType == ShadeFrame.FOG_LAVA || f.fogType == ShadeFrame.FOG_POWDER_SNOW;
 		float edgeFix = vl && vlAirFloor > 0f ? mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.edgeFix", 0f) : 0f;
 		boolean skyHazeActive = Live.b("mcopt.shade.skyHaze", true) && Math.round(Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f)) == 1;
-		boolean useTaaDepth = taaDepthTex != 0 && !dimsPass && !skyHazeActive && (int) edgeFix == 0
+		boolean endAir = f.dimension == ShadeFrame.DIM_END && f.fogType == ShadeFrame.FOG_AIR && f.fogColor[3] < 0.5f;
+		boolean useTaaDepth = taaDepthTex != 0 && (endAir || (!dimsPass && !skyHazeActive && (int) edgeFix == 0))
 			&& mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.taaDepth", 1f) > 0.5f;
 		params.putFloat(liveWidth).putFloat(liveHeight).putFloat(sharpen)
-			.putFloat((bridgeUsed ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f));
+			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f));
 		// x: highlights = (1, peak, knee, range); full scene = (2, peak, curve b, curve beta)
 		boolean xdr = psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.highlights()
 			&& (!mcopt.metal.shade.dims.ShadeXdr.fullScene() || f.debug == 0f);
@@ -903,8 +939,8 @@ public final class ShadePost {
 		ShadeDof.afterHand(enc, main, frame);
 	}
 
-	/** Whether Distant Horizons' passes went through the bridge this frame. */
+	/** Legacy name used by ShadeClouds: LODs may occupy empty world depth in either direct or bridge mode. */
 	public static boolean bridgedThisFrame() {
-		return bridgeUsed;
+		return dhDrew;
 	}
 }

@@ -109,6 +109,16 @@ public final class ShadeMsl {
 		return prelude;
 	}
 
+	/** DH has no ShadeWaterParams block. Match near water's tuning at shader registration without another binding. */
+	public static String dhWaterDefines() {
+		return "#define SHADE_DH_TRANSLUCENT\n"
+			+ "#define SHADE_DH_SWELL_MASK " + Live.f("mcopt.shade.water.swellMask", 0.45f, 0f, 1f) + "\n"
+			+ "#define SHADE_DH_SWELL_FRESNEL " + Live.f("mcopt.shade.water.swellFresnel", 1f, 0f, 1f) + "\n"
+			+ "#define SHADE_DH_GLINT_SHARP " + Live.f("mcopt.shade.water.glintSharp", 0.3f, 0.1f, 2f) + "\n"
+			+ (ShadeWater.GLINT_GRAZE ? "#define SHADE_WATER_GLINT_GRAZE\n" : "")
+			+ (ShadeWater.EDGE_REFL ? "#define SHADE_WATER_EDGE_REFL\n" : "");
+	}
+
 	/**
 	 * mcopt 0.3 port: what goes in front of mcopt's own terrain library (own/terrain.metal, through ShadeTerrain.prefix):
 	 * MCOPT_SHADE (its fragment stages' slots kept clear of the shade globals, the shading varyings, the lightmap per pixel) and
@@ -162,15 +172,19 @@ public final class ShadeMsl {
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
 		boolean gi = (leanBits & GI) != 0;
+		// (2.1) labPBR screen-space reflections (pbr_ssr.metal): the opaque layers' PBR variants only (the translucent stage is
+		// register-bound by the water; its materials keep the sky and the cave fill). Never with path-traced GI: the traced
+		// scene's variant has the traced mirror instead, so the SSR switches itself off while a traced scene runs.
+		boolean pbrSsr = (leanBits & PBR_MATERIALS) != 0 && !translucent && !gi && ShadeConfig.HDR && ShadePbr.SSR;
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
-			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
 			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**
@@ -430,6 +444,8 @@ public final class ShadeMsl {
 	private static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarmWorld(String name) {
 		if (!ShadeConfig.HDR) return null;
 		String n = name.toLowerCase(java.util.Locale.ROOT);
+		// Only the final DH copy/composite can target the HDR world. Terrain and intermediate passes stay RGBA8.
+		if (n.equals("distanthorizons:copy") || n.equals("distanthorizons:composite")) return new int[][] {{ShadeConfig.HDR_FORMAT}};
 		if (n.contains("gui") || n.contains("panorama") || n.contains("lightmap") || n.contains("blit") || n.contains("blur") || n.contains("oit_")
 			|| n.contains("animate_sprite") || n.contains("crosshair") || n.contains("distanthorizons") || n.contains("post/")) return null;
 		// M3: the lit hand's tagged variants too (the "Item in hand" pass: arm, held items and their glint), so its first frame

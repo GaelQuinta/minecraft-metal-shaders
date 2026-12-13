@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import mcopt.metal.shade.dh.ShadeDh;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
 import org.lwjgl.system.MemoryStack;
@@ -284,12 +285,17 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private record Retained(Translated vertex, Translated fragment, @Nullable String pulled, boolean registryVertex, boolean registryFragment) {
 	}
 
-	/** Pipelines whose registry variant was skipped (missing uniforms), logged once each. */
+	/** Pipelines whose registry variant was skipped (incompatible inputs), logged once each. */
 	private static final java.util.Set<String> SKIPPED = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
 	private static MetalShaderRegistry.@Nullable Variant registered(CreateInfo info) {
 		MetalShaderRegistry.Variant variant = MetalShaderRegistry.get(info.name());
 		if (variant == null) return null;
+		if (info.name().startsWith("distanthorizons:") && ShadeDh.PIPELINES.contains(info.name()) && !dhTerrainLayout(info, ShadeDh.FORMAT)) {
+			if (SKIPPED.add(info.name())) System.out.println("mcopt-metal: registry MSL for " + info.name()
+				+ " skipped, unexpected vertex layout for " + ShadeDh.FORMAT + ": " + info.vertexBuffers() + " " + info.attribBindings());
+			return null;
+		}
 		for (String required : variant.required()) {
 			if (info.uniforms().stream().noneMatch(u -> u.name().equals(required))) {
 				if (SKIPPED.add(info.name())) System.out.println("mcopt-metal: registry MSL for " + info.name() + " skipped, the pipeline has no uniform " + required);
@@ -297,6 +303,29 @@ final class MetalPipeline implements BackendRenderPipeline {
 			}
 		}
 		return variant;
+	}
+
+	/** DH reuses its pipeline names across incompatible layouts. Check the complete descriptor before creating a Metal PSO. */
+	private static boolean dhTerrainLayout(CreateInfo info, DhCompat.Format format) {
+		if (info.vertexBuffers().size() != 1) return false;
+		CreateInfo.VertexBuffer vb = info.vertexBuffers().getFirst();
+		if (vb.bufferSlot() != 0 || vb.stepRate() != 0) return false;
+		return switch (format) {
+			case LEGACY_33 -> vb.stride() == 16 && List.of(
+				new CreateInfo.AttribBinding(0, 0, 0, GpuFormat.RGB16_UINT),
+				new CreateInfo.AttribBinding(0, 1, 6, GpuFormat.R16_UINT),
+				new CreateInfo.AttribBinding(0, 2, 8, GpuFormat.RGBA8_UNORM),
+				new CreateInfo.AttribBinding(0, 3, 12, GpuFormat.R8_UINT),
+				new CreateInfo.AttribBinding(0, 4, 13, GpuFormat.R8_UINT),
+				new CreateInfo.AttribBinding(0, 5, 14, GpuFormat.R16_UINT)).equals(info.attribBindings());
+			case MODEL_34 -> vb.stride() == 24 && List.of(
+				new CreateInfo.AttribBinding(0, 0, 0, GpuFormat.RGBA16_UINT),
+				new CreateInfo.AttribBinding(0, 1, 8, GpuFormat.RGBA8_UNORM),
+				new CreateInfo.AttribBinding(0, 2, 12, GpuFormat.RGBA8_UINT),
+				new CreateInfo.AttribBinding(0, 3, 16, GpuFormat.RGBA8_UINT),
+				new CreateInfo.AttribBinding(0, 4, 20, GpuFormat.RGBA8_UINT)).equals(info.attribBindings());
+			case UNKNOWN -> false;
+		};
 	}
 
 	private static Translated apply(java.util.function.@Nullable UnaryOperator<String> stage, String entry, Translated current, CreateInfo info) {

@@ -26,6 +26,7 @@ import static mcopt.metal.shade.ShadeOption.toggle;
 
 import java.util.ArrayList;
 import java.util.List;
+import mcopt.metal.shade.dh.ShadeDh;
 import mcopt.metal.shade.fog.FogDefaults;
 
 /**
@@ -67,6 +68,36 @@ public final class ShadeOptions {
 		"Nueva: luz dorada de tarde, sombras más profundas, atardeceres más oscuros y nubes más altas. Clásica: el look de la 1.2.8.",
 		"New: golden afternoon light, deeper shade, darker evenings and higher clouds. Classic: the 1.2.8 look.",
 		new String[] {"true", "false"}, new String[] {"Nueva", "Clásica (1.2.8)"}, new String[] {"New", "Classic (1.2.8)"}, () -> 0);
+
+	static final ShadeOption DH_PRESET = choice(ShadeDh.PRESET, "Preset de DH", "DH preset",
+		"Elige Personalizado para ajustar por separado la distancia y el detalle. Los de DH usa los valores de Distant Horizons.",
+		"Choose Custom to adjust distance and detail separately. DH's own uses your Distant Horizons settings.",
+		new String[] {"dh", "performance", "balanced", "quality", "ultra", "custom"},
+		new String[] {"Los de DH", "Rendimiento", "Balanceado", "Calidad", "Ultra", "Personalizado"},
+		new String[] {"DH's own", "Performance", "Balanced", "Quality", "Ultra", "Custom"}, () -> 2);
+	static final List<ShadeOption> DH_CUSTOM = List.of(
+		num(ShadeDh.DISTANCE, "Distancia de DH", "DH distance",
+			"Radio del terreno lejano en chunks. La distancia normal de Minecraft se mantiene.",
+			"Radius of distant terrain in chunks. Minecraft's normal render distance stays the same.",
+			ShadeDh.MIN_DISTANCE, ShadeDh.MAX_DISTANCE, () -> ShadeDh.DEFAULT_DISTANCE, 1, " chunks"),
+		choice(ShadeDh.HORIZONTAL, "Calidad horizontal", "Horizontal quality",
+			"Cuánto se conserva el detalle al alejarse. Los valores altos usan más memoria y GPU.",
+			"How far detail extends before it drops. Higher settings use more memory and GPU time.",
+			new String[] {"lowest", "low", "medium", "high", "extreme"},
+			new String[] {"Mínima", "Baja", "Media", "Alta", "Extrema"},
+			new String[] {"Lowest", "Low", "Medium", "High", "Extreme"}, () -> 2),
+		choice(ShadeDh.VERTICAL, "Calidad vertical", "Vertical quality",
+			"Detalle de cuevas, salientes e islas flotantes. Los valores altos usan más memoria y GPU.",
+			"Detail in caves, overhangs and floating islands. Higher settings use more memory and GPU time.",
+			new String[] {"height_map", "low", "medium", "high", "very_high", "extreme", "pixel_art"},
+			new String[] {"Mapa de alturas", "Baja", "Media", "Alta", "Muy alta", "Extrema", "Pixel art"},
+			new String[] {"Height map", "Low", "Medium", "High", "Very high", "Extreme", "Pixel art"}, () -> 2),
+		choice(ShadeDh.RESOLUTION, "Resolución máxima de DH", "Max DH resolution",
+			"Tamaño mínimo de una celda del terreno lejano. Las celdas pequeñas muestran más detalle.",
+			"Smallest width of a distant terrain cell. Smaller cells show more detail.",
+			new String[] {"chunk", "half_chunk", "four_blocks", "two_blocks", "block"},
+			new String[] {"16 bloques", "8 bloques", "4 bloques", "2 bloques", "1 bloque"},
+			new String[] {"16 blocks", "8 blocks", "4 blocks", "2 blocks", "1 block"}, () -> 4));
 
 	public static final List<Page> PAGES = new ArrayList<>();
 
@@ -183,6 +214,13 @@ public final class ShadeOptions {
 				"Reflections and highlights from the pack's materials.", 0, 200, 100),
 			pct("mcopt.shade.pbr.emission", "Emisión PBR", "PBR emission", "Brillo propio de los píxeles emisivos del pack.",
 				"Self-light from the pack's emissive pixels.", 0, 200, 100),
+			toggle("mcopt.shade.pbr.ssr", "SSR PBR", "PBR SSR",
+				"Los materiales brillantes (metales, pulidos) reflejan lo que se ve en pantalla, difuminado según su rugosidad.",
+				"Shiny materials (metals, polished blocks) mirror what is on screen, blurred by their roughness.", false).restart(),
+			pct("mcopt.shade.pbr.ssrStrength", "Intensidad SSR", "SSR strength", "Cuánto reemplaza lo reflejado en pantalla al reflejo del cielo.",
+				"How much what is reflected on screen replaces the sky's reflection.", 0, 200, 100),
+			pct("mcopt.shade.pbr.ssrBlur", "Desenfoque SSR", "SSR blur", "Qué tanto se difuminan los reflejos de materiales rugosos.",
+				"How much reflections of rough materials blur.", 25, 400, 100),
 			h("Materiales", "Materials"),
 			pct(U + "leafLight", "Luz en hojas", "Leaf light", "Cuánta luz pasa por las hojas y plantas a contraluz.",
 				"How much light shines through leaves and plants against the sun.", 0, 300, 100),
@@ -731,13 +769,13 @@ public final class ShadeOptions {
 				"Preciso: prueba esto si ves cuadros negros o blancos que crecen (por ejemplo en macOS 27). Puede costar algo de FPS.",
 				"Precise: try this if you see black or white blocks that grow (for example on macOS 27). May cost some FPS.",
 				new String[] {"fast", "relaxed"}, new String[] {"Rápido", "Preciso"}, new String[] {"Fast", "Precise"}, () -> 0).restart());
-		// (1.2.2) with Distant Horizons: its quality as presets tested with the shaders (ShadeDh.PRESETS), on the same page
-		if (mcopt.metal.shade.dh.ShadeDh.LOADED) PAGES.get(PAGES.size() - 1).items().addAll(List.of(h("Distant Horizons", "Distant Horizons"),
-			choice("mcopt.shade.dh.preset", "Distant Horizons", "Distant Horizons",
-				"Distancia y detalle del terreno lejano, probados con los shaders. \"Los de DH\": usa tu configuración de Distant Horizons. Con DH, 8 a 12 chunks normales se ven y corren bien.",
-				"Distance and detail of the far terrain, tested with the shaders. \"DH's own\": uses your Distant Horizons settings. With DH, 8 to 12 normal chunks look and run well.",
-				new String[] {"dh", "performance", "balanced", "quality", "ultra"}, new String[] {"Los de DH", "Rendimiento", "Balanceado", "Calidad", "Ultra"},
-				new String[] {"DH's own", "Performance", "Balanced", "Quality", "Ultra"}, () -> 2)));
+		if (ShadeDh.LOADED) {
+			List<Object> items = PAGES.getLast().items();
+			items.add(h("Distant Horizons", "Distant Horizons"));
+			items.add(DH_PRESET);
+			items.add(h("Ajustes personalizados de DH", "Custom DH settings"));
+			items.addAll(DH_CUSTOM);
+		}
 	}
 
 	private ShadeOptions() {

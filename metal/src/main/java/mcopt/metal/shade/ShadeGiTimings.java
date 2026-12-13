@@ -300,7 +300,7 @@ public final class ShadeGiTimings {
 			| (Live.b(GiTestKey.SHAFTS, false) ? 256 : 0)
 			| (Live.b(mcopt.metal.shade.light.GiEntityLights.KEY, false) ? 512 : 0) | (Live.b(GiTestKey.FAR_RANGE, false) ? 1024 : 0)
 			| (Live.b(GiTestKey.ROUGH_REFLECTIONS, false) ? 2048 : 0) | (Live.b(GiTestKey.MANY_LIGHTS, false) ? 4096 : 0)
-			| (Live.b(GiTestKey.SKY_BLEND, false) ? 8192 : 0)
+			| (Live.b(GiTestKey.SKY_BLEND, true) ? 8192 : 0) // on by default
 			| (Live.b(GiTestKey.SURFACE_PATHS, false) ? 16384 : 0)
 			| (Live.b(GiTestKey.MATERIALS, false) ? 32768 : 0)
 			| (Live.b(GiDimensions.KEY, false) ? 65536 : 0)

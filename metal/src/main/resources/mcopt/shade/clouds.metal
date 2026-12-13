@@ -1378,7 +1378,7 @@ fragment CloudResolveOut cloud_resolve(CloudVsOut in [[stage_in]], constant Clou
 	bool mine = all(px % n == slot);
 	float2 uv = (float2(px) + 0.5) / c.size.xy;
 	float3 dir = cloudDirection(uv, c);
-	half4 now = cur.read(mp);
+	half4 now = half4(0.0h);
 	bool oldTaps = cloudDev(c, CLOUD_DEV_OLD_RESOLVE);
 	constexpr sampler gatherS(filter::nearest, address::clamp_to_edge);
 	float2 msz = c.size.zw;
@@ -1407,13 +1407,15 @@ fragment CloudResolveOut cloud_resolve(CloudVsOut in [[stage_in]], constant Clou
 			d4 = g0.z;
 		}
 		float dMin = min(min(min(d1, d2), min(d3, d4)), dNow), dMax = max(max(max(d1, d2), max(d3, d4)), dNow);
-		if (dMax > dMin * 1.3 + 4.0) {
+		bool jump = dMax > dMin * 1.3 + 4.0;
+		if (mine || jump) now = cur.read(mp);
+		if (jump) {
 			half4 c1 = cur.read(uint2(ax)), c2 = cur.read(uint2(bx)), c3 = cur.read(uint2(ay)), c4 = cur.read(uint2(by));
 			half4 lo = min(min(min(c1, c2), min(c3, c4)), now), hi = max(max(max(c1, c2), max(c3, c4)), now);
 			half4 pad = (hi - lo) * 0.15h;
 			h = clamp(h, lo - pad, hi + pad);
 		}
-	}
+	} else if (mine) now = cur.read(mp);
 	float maxAge = abs(c.frame.w);
 	CloudResolveOut o;
 	if (mine) {
@@ -1459,7 +1461,7 @@ fragment CloudResolveStOut cloud_resolve_st(CloudVsOut in [[stage_in]], constant
 	uint2 slot = uint2(c.frame.xy);
 	uint2 mp = min(px / n, uint2(c.size.zw) - 1u);
 	bool mine = all(px % n == slot);
-	half4 now = cur.read(mp);
+	half4 now = half4(0.0h);
 	constexpr sampler gatherS(filter::nearest, address::clamp_to_edge);
 	float2 msz = c.size.zw;
 	float4 g0 = float4(0.0);
@@ -1525,6 +1527,7 @@ fragment CloudResolveStOut cloud_resolve_st(CloudVsOut in [[stage_in]], constant
 			float2 sep = (pa.xy / max(pa.w, 1e-6) - pb.xy / max(pb.w, 1e-6)) * 0.5 * c.size.xy;
 			jump = dot(sep, sep) > 0.25;
 		}
+		if (mine || jump || drift > 0.0) now = cur.read(mp);
 		if (jump || drift > 0.0) {
 			half4 c1 = cur.read(uint2(ax)), c2 = cur.read(uint2(bx)), c3 = cur.read(uint2(ay)), c4 = cur.read(uint2(by));
 			half4 lo = min(min(min(c1, c2), min(c3, c4)), now), hi = max(max(max(c1, c2), max(c3, c4)), now);
@@ -1532,7 +1535,7 @@ fragment CloudResolveStOut cloud_resolve_st(CloudVsOut in [[stage_in]], constant
 			h = jump ? clamp(h, lo - pad, hi + pad) : mix(h, clamp(h, lo - pad, hi + pad), half(drift));
 		}
 		age = min(age, mix(min(maxAge, 15.0), 1.0, drift));
-	}
+	} else if (mine) now = cur.read(mp);
 	const half clear = 0.995h;
 	bool histCloud = valid && age > 0.5 && ownCloud && h.a < clear;
 	CloudResolveStOut o;
