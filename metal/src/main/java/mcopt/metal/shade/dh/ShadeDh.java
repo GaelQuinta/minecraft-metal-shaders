@@ -107,8 +107,10 @@ public final class ShadeDh {
 	public static float directFlag(boolean hdrFrame) {
 		directFrame = DIRECT && hdrFrame && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
 		if (!directFrame) return 0f;
+		// (2) only while DH's own TAA is held off: it runs on DH's RGBA8 image after the far fade and would blend the
+		// packed distance codes in its alpha into wrong distances (mcopt.shade.dh.aa=dh gives DH its TAA back)
 		return TaaConfig.ENABLED && TaaConfig.DH_FIX && ShadeConfig.HDR_FORMAT == 115
-			&& Live.b("mcopt.shade.dh.taaDepth", true) ? 2f : 1f;
+			&& Live.b("mcopt.shade.dh.taaDepth", true) && !"dh".equalsIgnoreCase(Live.s("mcopt.shade.dh.aa", "off")) ? 2f : 1f;
 	}
 
 	private ShadeDh() {
