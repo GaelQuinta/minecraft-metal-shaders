@@ -215,6 +215,7 @@ struct ShadeWet {
 	half grain; // (2026-10-11, SHADE_SNOW_GRAIN) the texel against its sprite's mean - 1, -0.5..0.5: the block's texture under the snow
 	half vegK;  // (2026-10-12, shadeWxVegLight) 1: vegetation's albedo darkens a third as much (shadeWetAlbedo)
 	half veg;   // (2.0.1 opt) cached shadeWxVegHue(albedo) reused by shadeWetAlbedo & shadeWetShade
+	half por;   // (realistic) the surface's share of the wet darkening, 0..1: labPBR porosity (terrain_own.metal); 1 = every block as before
 };
 
 // (M3.3 wet ground) the texel's height proxy: its luminance against its sprite's mean (the atlas' coarsest mip), scaled by
@@ -242,6 +243,7 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 	w.grain = 0.0h;
 	w.vegK = shadeWxVegLight(f) ? 1.0h : 0.0h;
 	w.veg = veg;
+	w.por = 1.0h;
 	half open = smoothstep(0.90h, 0.995h, sky);
 	if (open <= 0.0h || shadeDev(f, SHADE_DEV_WX_DRY)) return w;
 	half face = n.y > 0.5h ? 1.0h : n.y < -0.5h ? 0.0h : 0.55h; // walls get wet streaks, undersides stay dry
@@ -318,7 +320,7 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 // is under it a little more; snow covers it.
 static inline half3 shadeWetAlbedo(half3 albedo, ShadeWet w) {
 	half3 a = albedo;
-	half om = w.omega * (1.0h - 0.67h * w.vegK * w.veg);
+	half om = w.omega * (1.0h - 0.67h * w.vegK * w.veg) * w.por; // (realistic) impermeable materials take a film, not the soak
 	// (2.0.1 opt) combine wetness and film-darkening pows into a single pow()
 	if (om > 0.0h) {
 		half ex = 1.0h + 0.65h * om;
@@ -357,80 +359,7 @@ static inline float shadeWxGgx(float3 n, float3 v, float3 l, float alpha) {
 // (ShadeLook.prevViewProjNoJitter, re-based on this frame's camera); 1/w is affine along the projected segment, so the ray's
 // depth at each step is exact. Hits get the base's haze added (prevScene is taken before the final pass adds it). Returns
 // (radiance before exposure, weight); weight 0 = no hit (callers keep their sky reflection).
-// One chunk (of `chunks` equal parts) of the march: n steps with a nonlinear spacing (dense near the start), the first crossing
-// refined by 3 bisection steps and checked for thickness. Returns (uv, fade, 1) or w < 0; hitPoint = the camera-relative hit.
-// (M3.3: N = the steps per lane as a template parameter, so SHADE_WX_B_STEPS' shorter march is a second unrolled copy)
-template <int N>
-static float4 shadeWxHistMarch(float3 p, float3 r, float maxDist, int chunk, int chunks, float jitter, constant ShadeLook &L,
-                               texture2d<half> histDepth, thread float3 &hitPoint) {
-	float4 c0 = L.prevViewProjNoJitter * float4(p, 1.0);
-	float4 dc = L.prevViewProjNoJitter * float4(r, 0.0);
-	float len = maxDist;
-	if (dc.w < 0.0) len = min(len, (c0.w - 0.2) / -dc.w * 0.9);
-	if (len <= 0.2 || c0.w <= 0.1) return float4(0.0, 0.0, 0.0, -1.0);
-	float4 c1 = c0 + dc * len;
-	float2 s0 = c0.xy / c0.w, s1 = c1.xy / c1.w;
-	float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w;
-	float2 d = s1 - s0;
-	float tx = d.x > 1e-6 ? (1.0 - s0.x) / d.x : d.x < -1e-6 ? (-1.0 - s0.x) / d.x : 1e6;
-	float ty = d.y > 1e-6 ? (1.0 - s0.y) / d.y : d.y < -1e-6 ? (-1.0 - s0.y) / d.y : 1e6;
-	float tEnd = min(1.0, min(tx, ty));
-	if (tEnd <= 0.0) return float4(0.0, 0.0, 0.0, -1.0);
-	bool screenEnd = tEnd < 1.0;
-	const int n = N;
-	float inv = 1.0 / float(n * chunks);
-	float u0 = max(float(chunk * n) - jitter, 0.0) * inv;
-	float tPrev = u0 * (0.3 + 0.7 * u0) * tEnd;
-	// (FT2.7, audit idx 75/88, as the water's FT2.6/2.6.1 fix) the first crossing behind real geometry beyond the start point (a
-	// trunk, leaves), kept as a fallback (w 11) with the hit's fades: a ray that passed behind them fell back to the bright sky
-	float4 back = float4(0.0, 0.0, 0.0, -1.0);
-	float3 backPoint = float3(0.0);
-	for (int i = 1; i <= n; i++) {
-		float u = (float(chunk * n + i) - jitter) * inv;
-		float t = u * (0.3 + 0.7 * u) * tEnd;
-		float2 s = s0 + d * t;
-		float wr = 1.0 / mix(iw0, iw1, t);
-		float ws = float(histDepth.sample(shadeWxNearest, s * 0.5 + 0.5, level(0.0)).r);
-		if (wr <= ws + 0.05 + 0.004 * ws) {
-			tPrev = t;
-			continue;
-		}
-		// behind something: refine between the last step in front and this one
-		float lo = tPrev, hi = t, wHi = ws;
-		for (int j = 0; j < 3; j++) {
-			float m = 0.5 * (lo + hi);
-			float2 sm = s0 + d * m;
-			float wm = 1.0 / mix(iw0, iw1, m);
-			float dm = float(histDepth.sample(shadeWxNearest, sm * 0.5 + 0.5, level(0.0)).r);
-			if (wm > dm) { hi = m; wHi = dm; } else lo = m;
-		}
-		float2 sh = s0 + d * hi;
-		float2 uv = sh * 0.5 + 0.5;
-		float wh = wHi;
-		float wrh = 1.0 / mix(iw0, iw1, hi);
-		float wp = 1.0 / mix(iw0, iw1, tPrev);
-		float thick = 0.35 + 0.025 * wh + abs(wrh - wp) * 3.0; // (FT2.7: x3 step extents, as the water since FT2.6, Photon MIT)
-		if (wh > 30000.0 || wrh - wh > thick) { // passed behind a thin thing, or the sky: keep marching
-			if (back.w < 0.0 && wh < 30000.0 && wh > c0.w) {
-				float2 eb = smoothstep(0.0, 0.06, min(uv, 1.0 - uv));
-				float bf = eb.x * eb.y;
-				if (!screenEnd) bf *= 1.0 - smoothstep(0.75, 1.0, hi / tEnd);
-				back = float4(uv, bf, 11.0);
-				backPoint = p + r * (len * hi * iw1 / mix(iw0, iw1, hi));
-			}
-			tPrev = t;
-			continue;
-		}
-		float2 edge = smoothstep(0.0, 0.06, min(uv, 1.0 - uv));
-		float fade = edge.x * edge.y * (1.0 - smoothstep(0.6, 1.0, (wrh - wh) / thick));
-		if (!screenEnd) fade *= 1.0 - smoothstep(0.75, 1.0, hi / tEnd);
-		// screen parameter -> ray parameter: lambda = t / w1 / lerp(1 / w0, 1 / w1, t)
-		hitPoint = p + r * (len * hi * iw1 / mix(iw0, iw1, hi));
-		return float4(uv, fade, 1.0);
-	}
-	if (back.w > 0.0) hitPoint = backPoint;
-	return back;
-}
+// The march itself is shadeSsrMarch (shade_ssr.metal, in the prelude): shared with the glossy labPBR blocks.
 
 // Quad reductions by xor shuffles (the lanes of one 2x2 pixel quad of one triangle).
 static inline float shadeWxQuadMax(float v) { v = max(v, quad_shuffle_xor(v, 1)); return max(v, quad_shuffle_xor(v, 2)); }
@@ -451,8 +380,8 @@ static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, fl
 	int chunk = int(q.x & 1u) + 2 * int(q.y & 1u);
 	float jq = shadeNoise(floor(pixel * 0.5), f.flags2.x);
 	// (M3.3 SHADE_WX_B_STEPS: 8 steps, 2 per lane; quad-uniform: a per-frame setting)
-	float4 h = SHADE_WX_B_STEPS_ON(f) ? shadeWxHistMarch<2>(pq, rq, maxDist, chunk, 4, jq, L, histDepth, hp)
-	                                  : shadeWxHistMarch<SHADE_PUDDLE_N>(pq, rq, maxDist, chunk, 4, jq, L, histDepth, hp);
+	float4 h = SHADE_WX_B_STEPS_ON(f) ? shadeSsrMarch<2>(pq, rq, maxDist, chunk, 4, jq, L, histDepth, hp)
+	                                  : shadeSsrMarch<SHADE_PUDDLE_N>(pq, rq, maxDist, chunk, 4, jq, L, histDepth, hp);
 	// (FT2.7: a fallback behind something, w 11, counts only where no lane of the quad found a real hit)
 	float key = h.w > 10.0 ? float(chunk) + 4.0 : h.w > 0.0 ? float(chunk) : 8.0;
 	float best = shadeWxQuadMin(key);
@@ -463,8 +392,8 @@ static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, fl
 	h = float4(a, 1.0);
 #else
 	float jp = shadeNoise(pixel, f.flags2.x);
-	float4 h = SHADE_WX_B_STEPS_ON(f) ? shadeWxHistMarch<8>(p, r, maxDist, 0, 1, jp, L, histDepth, hp)
-	                                  : shadeWxHistMarch<SHADE_PUDDLE_N>(p, r, maxDist, 0, 1, jp, L, histDepth, hp);
+	float4 h = SHADE_WX_B_STEPS_ON(f) ? shadeSsrMarch<8>(p, r, maxDist, 0, 1, jp, L, histDepth, hp)
+	                                  : shadeSsrMarch<SHADE_PUDDLE_N>(p, r, maxDist, 0, 1, jp, L, histDepth, hp);
 	if (h.w < 0.0) return float4(0.0);
 #endif
 	float3 c = float3(hist.sample(shadeWxLinear, h.xy, level(0.0)).rgb) / prevExposure;

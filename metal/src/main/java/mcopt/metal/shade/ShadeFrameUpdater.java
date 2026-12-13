@@ -56,6 +56,10 @@ public final class ShadeFrameUpdater {
 	private static long lastNanos;
 	private static int lastDimension = -1;
 	private static boolean warnedOit;
+	/** (realistic, phase 3b) The natural terrain switch as last seen (a change remeshes). */
+	private static boolean smoothSeen, lastSmooth;
+	private static float lastSmoothAmount = 1f;
+	private static int lastSmoothShape;
 	private static final double[] DIR = new double[3];
 	private static final float[] MOON_BRIGHTNESS = {1f, 0.75f, 0.5f, 0.25f, 0f, 0.25f, 0.5f, 0.75f};
 
@@ -334,6 +338,18 @@ public final class ShadeFrameUpdater {
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
+		mcopt.metal.shade.ao.ShadeAo.frame(); // (realistic) last frame's ambient occlusion for this frame's terrain (before LOOK.pack)
+		// (realistic, phase 3b) natural terrain switched (mcopt.own.mesh.smooth, live): every section meshed again; also when its
+		// amount, passes, smooth shading (.normals) or vanilla's AO on it (.vanillaAo) change
+		boolean smooth = Live.b("mcopt.own.mesh.smooth", false);
+		float smoothAmount = Live.f("mcopt.own.mesh.smooth.amount", 1f);
+		int smoothShape = Live.i("mcopt.own.mesh.smooth.passes", 2) | (Live.b("mcopt.own.mesh.smooth.normals", true) ? 16 : 0)
+			| (Live.b("mcopt.own.mesh.smooth.vanillaAo", false) ? 32 : 0);
+		if (smoothSeen && (smooth != lastSmooth || (smooth && (smoothAmount != lastSmoothAmount || smoothShape != lastSmoothShape)))) rebuildChunks();
+		smoothSeen = true;
+		lastSmooth = smooth;
+		lastSmoothAmount = smoothAmount;
+		lastSmoothShape = smoothShape;
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
 		// The DH composite mode in LOOK needs this frame's HDR availability and DH's own AA setting.
 		// PTGI begins capture inside beginWorld, after ShadePathGi.frame publishes the scene and LOOK clears the GI fields.

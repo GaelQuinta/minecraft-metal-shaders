@@ -169,17 +169,7 @@ public final class Profile {
 		}
 		Map<String, String> flags = new TreeMap<>();
 		if (!name.isEmpty() && !name.equals("none")) {
-			Properties p = new Properties();
-			try (InputStream in = Profile.class.getResourceAsStream("/mcopt/profiles/" + name + ".properties")) {
-				if (in == null) {
-					System.out.println("[mcopt] profile: no profile named '" + name + "' (ignored)");
-				} else {
-					p.load(in);
-				}
-			} catch (IOException e) {
-				System.out.println("[mcopt] profile " + name + ": " + e);
-			}
-			p.stringPropertyNames().forEach(k -> flags.put(k, p.getProperty(k).trim()));
+			load(name, flags, 0);
 			if (name.equals("alpha")) tier(flags);
 		}
 		file.stringPropertyNames().stream().filter(k -> k.startsWith("mcopt.")).forEach(k -> flags.put(k, file.getProperty(k).trim()));
@@ -195,6 +185,31 @@ public final class Profile {
 		});
 		System.out.println("[mcopt] profile " + (name.isEmpty() ? "(config only)" : name) + ": set" + set
 			+ (kept.isEmpty() ? "" : "; kept from the command line:" + kept));
+	}
+
+	/**
+	 * The jar's profile NAME into flags. A profile may start from another one with {@code include=OTHER}: OTHER's keys are put
+	 * first and NAME's own keys win over them (e.g. a look profile on top of {@code indie}'s renderer settings). The include line
+	 * itself is not a flag; includes nest up to 4 deep.
+	 */
+	private static void load(String name, Map<String, String> flags, int depth) {
+		Properties p = new Properties();
+		try (InputStream in = Profile.class.getResourceAsStream("/mcopt/profiles/" + name + ".properties")) {
+			if (in == null) {
+				System.out.println("[mcopt] profile: no profile named '" + name + "' (ignored)");
+				return;
+			}
+			p.load(in);
+		} catch (IOException e) {
+			System.out.println("[mcopt] profile " + name + ": " + e);
+			return;
+		}
+		String include = p.getProperty("include", "").trim();
+		if (!include.isEmpty() && !include.equals(name)) {
+			if (depth < 4) load(include, flags, depth + 1);
+			else System.out.println("[mcopt] profile " + name + ": include " + include + " nested too deep (ignored)");
+		}
+		p.stringPropertyNames().stream().filter(k -> !k.equals("include")).forEach(k -> flags.put(k, p.getProperty(k).trim()));
 	}
 
 	/** Small tier: GPU cores < 10 or RAM <= 8 GB, or either unreadable. Logs the tier and drops {@link #SMALL_OUT}. */
@@ -277,7 +292,7 @@ public final class Profile {
 			mcopt.shade=true
 			# Quality preset: performance, balanced, quality or ultra.
 			mcopt.shade.preset=balanced
-			# Art style: epic, storybook or natural.
+			# Art style: epic, storybook, natural, fantasy or realistic.
 			mcopt.shade.look=epic
 			#
 			# Far terrain (EXPERIMENTAL, off by default; for Macs with 10 or more GPU cores): remove the # below.
