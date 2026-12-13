@@ -355,7 +355,7 @@ public final class ShadeWater {
 
 	private static long state;
 	private static boolean failed;
-	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(160).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
+	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(176).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
 	private static int captures;
 
 	private ShadeWater() {
@@ -607,7 +607,43 @@ public final class ShadeWater {
 		return b;
 	}
 
-	public static void frame(long ctx, float[] still, float[] flow, float surfaceY, float wetness) {
+	/** How fast a current carries its waves downstream (blocks/s): 1.40625 x 4096 s = 5760 blocks = 90 wave tiles. */
+	static final float FLOW_SPEED = 1.40625f;
+
+	/**
+	 * (2026-12-10) mcopt.shade.water.flowWrap (live, seconds, 8): how long a current's waves drift downstream before they start
+	 * over, rounded to a power of two so the water clock's 4096 s wrap ends a period. 0 = the drift over the whole clock, as
+	 * before: water.metal reads the waves at xz - flowDir x drift, and flowDir's rounding (~1e-3 rad from one 2x2 quad to the
+	 * next) grew with the drift, so after half an hour of play a current's ripples, and what they refract and mirror, were noise.
+	 */
+	static float flowWrap() {
+		float s = mcopt.metal.shade.Live.f("mcopt.shade.water.flowWrap", 8f, 0f, 4096f);
+		return s < 1f ? 0f : (float) Math.scalb(1.0, Math.round((float) (Math.log(s) / Math.log(2))));
+	}
+
+	/**
+	 * (2026-12-10) ShadeWaterParams.drift (bytes 160-175), worked out once a frame so the shader pays per pixel what the old drift
+	 * did: x how far the waves shown have drifted (blocks, water.metal multiplies by flowDir), y how much further on the next
+	 * period's start sits (blocks), z / w the weights of the two (w > 0 only while the next period fades in, over the last
+	 * mcopt.shade.water.flowFade of a period: live, 0.25). The weights keep one wave field's spread: two unrelated zero-mean
+	 * fields add in quadrature. The waves shown drift at most flowWrap x (1 - flowFade) x 1.40625 blocks (8.4 by default).
+	 * A glow squid seen through a pool fed by a fall, at each period's worst moment: 4.9 blocks crisp, 9.8 a few dots on the
+	 * brightest edges, 19.7 and 39.4 more.
+	 */
+	static void drift(ByteBuffer p, float waterTime) {
+		float period = flowWrap();
+		if (period <= 0f) { // as before: the water clock times the speed, the product water.metal used to take per pixel
+			p.putFloat(160, waterTime * FLOW_SPEED).putFloat(164, 0f).putFloat(168, 1f).putFloat(172, 0f);
+			return;
+		}
+		double fade = mcopt.metal.shade.Live.f("mcopt.shade.water.flowFade", 0.25f, 0.05f, 1f);
+		double tau = waterTime - period * Math.floor(waterTime / period);
+		double e = Math.clamp((tau - period * (1.0 - fade)) / (period * fade), 0.0, 1.0);
+		double next = e * e * (3.0 - 2.0 * e), shown = 1.0 - next, k = 1.0 / Math.sqrt(shown * shown + next * next);
+		p.putFloat(160, (float) (tau * FLOW_SPEED)).putFloat(164, period * FLOW_SPEED).putFloat(168, (float) (shown * k)).putFloat(172, (float) (next * k));
+	}
+
+	public static void frame(long ctx, float[] still, float[] flow, float surfaceY, float wetness, float waterTime) {
 		if (!ready(ctx)) return;
 		dhSwell = swellCompiled() && mcopt.metal.shade.Live.f("mcopt.shade.dh.waterSwell", 1f, 0f, 1f) > 0.5f
 			? mcopt.metal.shade.Live.f("mcopt.shade.water.swell", 1.3f, 0f, 3f) * (openFar < 0f ? 1f : openFar) * (1f + 0.8f * wetness) : 0f;
@@ -664,6 +700,7 @@ public final class ShadeWater {
 		float far = FAR_CODE ? mcopt.metal.shade.terrain.ShadeTerrain.waterFar() : 0f;
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
 			.putFloat(152, Integer.getInteger("mcopt.shade.water.devSsr", 0)).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev)
+		drift(p, waterTime); // (2026-12-10) a current's drift
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}
 }

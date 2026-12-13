@@ -182,6 +182,7 @@ struct ShadeWaterParams {
 	               // tap per pixel), z (candidate 8, SHADE_WATER_PANO) the panorama's share off screen (mcopt.shade.water.reflPano, 1; 0 = none),
 	               // w (1.2.8) the gain of the caustics' bright lines seen from above (mcopt.shade.water.causticGain; 1 = 1.2.7's)
 	float4 far;    // (1.2.9, water phase 2) x the far water's distance D (blocks, mcopt.shade.water.far; 0 = off), y its fade band (blocks)
+	float4 drift;  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance downstream (blocks), y the next layer's further on, z / w their weights (w > 0 only in the fade)
 };
 
 // (1.2.9, water phase 2: the far water) Own's far draw (OwnTerrain: the translucent list's farthest run of sections, all wholly
@@ -382,8 +383,20 @@ static inline float shadeWaterTime(constant ShadeFrame &f) { return f.sunPath.w;
 static inline float shadeWaterOmega(float w) {
 	return rint(w * (SHADE_WATER_CLOCK_WRAP / 6.2831853)) * (6.2831853 / SHADE_WATER_CLOCK_WRAP);
 }
-// The flowing-water drift speed (blocks/s): 1.40625 x 4096 s = 5760 blocks = 90 wave tiles (seamless wrap along an axis).
-#define SHADE_WATER_FLOW_SPEED 1.40625
+// (2026-12-10) A current carries its waves downstream: the wave field is read at xz - flowDir x ShadeWaterParams.drift.x
+// blocks. ShadeWater.drift works the distance out once a frame on the CPU: the water clock times 1.40625 blocks/s, started
+// over every mcopt.shade.water.flowWrap seconds (8; 0 = never, as before: up to 5760 blocks at the clock's 4096 s wrap), the
+// next period's start fading in over the last mcopt.shade.water.flowFade of it (0.25), drift.y blocks further along flowDir,
+// with the weights drift.z (the layer shown) and drift.w (> 0 only in the fade). flowDir comes from screen derivatives
+// (shadeWaterFlowDir), whose rounding differs from one 2x2 quad to the next, and between the two triangles of a face (16-bit
+// uvs), by ~1e-3 rad: over kilometres of drift neighbouring quads read the field blocks apart, and after half an hour of play
+// a current's ripples, and what they refract and mirror, were noise. Per pixel this costs what the old drift did, plus a second
+// read of each wave texture during the fade.
+// The fade's two reads (slope, height, Laplacian: zero-mean fields, which add in quadrature) mixed by ShadeWater.drift's
+// weights, which keep one field's spread.
+static inline half4 shadeWaterDriftMix(half4 a, half4 b, constant ShadeWaterParams &wp) {
+	return half4(float4(a) * wp.drift.z + float4(b) * wp.drift.w);
+}
 
 // Absolute world xz for camera-relative xz, wrapped every 2048 blocks (float precision; the pattern jumps once per 2048
 // blocks travelled, at a wrap of the camera's block position).
@@ -2378,14 +2391,13 @@ struct ShadeWaterIn {
 // view (WATER_M21.md, wp3 vs wp4).
 // (no anisotropy: the long-wave sample carries it; the detail matters near the camera, where the footprint is round)
 constexpr sampler shadeWaveDetailSampler(filter::linear, mip_filter::linear, address::repeat);
-static inline float4 shadeWaterDetailIn(ShadeWaterIn w, constant ShadeFrame &f, texture2d<half> waves) {
+static inline float4 shadeWaterDetailIn(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> waves) {
 	const float s = SHADE_WATER_DETAIL_SCALE;
 	float far = 1.0 - smoothstep(0.6 * SHADE_WATER_DETAIL_FAR, SHADE_WATER_DETAIL_FAR, length(w.p));
 	if (far <= 0.0) return float4(0.0);
-	float t = shadeWaterTime(f);
 	float2 xa = shadeWaterXZ(w.p.xz, f);
-	float2 x = xa - w.flowDir * (t * SHADE_WATER_FLOW_SPEED); // as shadeWaterNormal: flowing water carries its waves downstream
-	float2 cell = (floor(xa * 16.0) + 0.5) * (1.0 / 16.0) - w.flowDir * (t * SHADE_WATER_FLOW_SPEED);
+	float2 x = xa - w.flowDir * wp.drift.x; // as shadeWaterNormal: flowing water carries its waves downstream
+	float2 cell = (floor(xa * 16.0) + 0.5) * (1.0 / 16.0) - w.flowDir * wp.drift.x;
 #ifdef SHADE_WATER_SMOOTH
 	// FT1.3 (style photon): no 1/16-block cells and no crest pattern: each cell tilted the reflection on its own, and mirrored
 	// clouds and shores broke into small rectangles (Gael: "reflejos pixeleados")
@@ -2396,8 +2408,12 @@ static inline float4 shadeWaterDetailIn(ShadeWaterIn w, constant ShadeFrame &f, 
 	float nearP = 1.0 - smoothstep(0.6 * SHADE_WATER_PATTERN_FAR, SHADE_WATER_PATTERN_FAR, w.footprint);
 #endif
 	float g = (1.0 - q) * (s / SHADE_WAVE_TILE); // a snapped coordinate changes slower across the pixel
-	half4 d = waves.sample(shadeWaveDetailSampler, shadeWaterDetailXZ(mix(x, cell, q)) * (1.0 / SHADE_WAVE_TILE),
-	                       gradient2d(shadeWaterRot(w.dxz.xy) * g, shadeWaterRot(w.dxz.zw) * g));
+	float2 m = mix(x, cell, q);
+	float2 gx = shadeWaterRot(w.dxz.xy) * g, gy = shadeWaterRot(w.dxz.zw) * g;
+	half4 d = waves.sample(shadeWaveDetailSampler, shadeWaterDetailXZ(m) * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy));
+	if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) // a current's next drift period fading in (ShadeWater.drift)
+		d = shadeWaterDriftMix(d, waves.sample(shadeWaveDetailSampler, shadeWaterDetailXZ(m + w.flowDir * wp.drift.y) * (1.0 / SHADE_WAVE_TILE),
+		                                       gradient2d(gx, gy)), wp);
 	return float4(shadeWaterRotT(float2(d.xy)) * (s * far), float(d.z) * far, -float(d.w) * (nearP / 0.19));
 }
 #endif
@@ -2429,7 +2445,7 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
                                thread float &pattern, float detail = 1.0) {
 	pattern = 0.0;
 	float t = shadeWaterTime(f);
-	float2 x = shadeWaterXZ(w.p.xz, f) - w.flowDir * (t * SHADE_WATER_FLOW_SPEED); // flowing water carries its waves downstream
+	float2 x = shadeWaterXZ(w.p.xz, f) - w.flowDir * wp.drift.x; // flowing water carries its waves downstream (ShadeWater.drift)
 #ifdef SHADE_LEAN_NOFALLS
 	const float mv = 0.0;
 #else
@@ -2443,7 +2459,10 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
 	float strength = wp.tune.x * (1.0 + 1.6 * wp.state.z) * (1.0 + (0.6 + SHADE_WATER_FLOW_ROUGH * mv) * length(w.flowDir)) * exp(-length(w.p) * fade);
 #ifdef SHADE_WAVE_BAKE
 	if (wp.state.w > 0.5) { // this frame's bake exists
-		half4 b = waves.sample(shadeWaveSampler, x * (1.0 / SHADE_WAVE_TILE), gradient2d(w.dxz.xy * (1.0 / SHADE_WAVE_TILE), w.dxz.zw * (1.0 / SHADE_WAVE_TILE)));
+		float2 gx = w.dxz.xy * (1.0 / SHADE_WAVE_TILE), gy = w.dxz.zw * (1.0 / SHADE_WAVE_TILE);
+		half4 b = waves.sample(shadeWaveSampler, x * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy));
+		if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) // a current's next drift period fading in (ShadeWater.drift)
+			b = shadeWaterDriftMix(b, waves.sample(shadeWaveSampler, (x + w.flowDir * wp.drift.y) * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy)), wp);
 		height = float(b.z) * strength;
 		float2 gb = float2(b.xy) * strength;
 #ifdef SHADE_WATER_DETAIL
@@ -2474,6 +2493,12 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
 #else
 	float lap;
 	float2 g = shadeWaves(x, t, strength, w.footprint, lap, height);
+	if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) { // a current's next drift period fading in (ShadeWater.drift)
+		float lap2, height2;
+		float2 g2 = shadeWaves(x + w.flowDir * wp.drift.y, t, strength, w.footprint, lap2, height2);
+		g = g * wp.drift.z + g2 * wp.drift.w;
+		height = height * wp.drift.z + height2 * wp.drift.w;
+	}
 	return normalize(float3(-g.x, 1.0, -g.y));
 #endif
 }
