@@ -2687,7 +2687,13 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		s->tracedFlags = directPass->flags;
 	}
 	[c dispatchThreads:MTLSizeMake(s->w, s->h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-	if (s->youngSchedule & GI_RAY_YOUNG_PATHS) giYoungBudgetCount(s, c);
+	if (s->youngSchedule & GI_RAY_YOUNG_PATHS) {
+		giYoungBudgetCount(s, c);
+		// giYoungBudgetCount binds youngTally at texture(0) and its counter buffer at buffer(0);
+		// restore the trace encoder's material texture and acceleration structure for mirrors and highlights below.
+		[c setTexture:s->material atIndex:0];
+		[c setAccelerationStructure:actors->scene ?: g->scene atBufferIndex:0];
+	}
 	s->mirrorsAsked = p->lightDir.w > .5f;
 	if (p->lightDir.w > .5f && s->guideWrite && mc_gipixel_mirrors(s)) {
 		bool requested = p->lightDir.w > 1.5f && p->settings.z > .5f && p->settings.y != 3;
