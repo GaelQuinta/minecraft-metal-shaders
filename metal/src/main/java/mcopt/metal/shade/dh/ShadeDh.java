@@ -16,7 +16,10 @@
 package mcopt.metal.shade.dh;
 
 import java.lang.reflect.Method;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import mcopt.metal.MetalShaderRegistry;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeConfig;
@@ -69,6 +72,10 @@ public final class ShadeDh {
 		HQUALITY = new Entry(CFG + "$Quality", "horizontalQuality"), VQUALITY = new Entry(CFG + "$Quality", "verticalQuality"),
 		MAXRES = new Entry(CFG + "$Quality", "maxHorizontalResolution");
 	private static final Entry[] ALL = {SSAO, AA, FADE, FOG, SHADING, OVERDRAW, TRANSPARENCY, RADIUS, HQUALITY, VQUALITY, MAXRES};
+	public static final String PRESET = "mcopt.shade.dh.preset", DISTANCE = "mcopt.shade.dh.distance",
+		HORIZONTAL = "mcopt.shade.dh.horizontalQuality", VERTICAL = "mcopt.shade.dh.verticalQuality",
+		RESOLUTION = "mcopt.shade.dh.maxHorizontalResolution";
+	public static final int MIN_DISTANCE = 32, MAX_DISTANCE = 512, DEFAULT_DISTANCE = 64;
 	/**
 	 * (1.2.2, Gael 2026-10-15: "presets de DH para que la gente no tenga que estar 30 minutos experimentando") Shaders... >
 	 * Performance > Distant Horizons (mcopt.shade.dh.preset, live): "dh" = DH's own quality settings, else LOD distance (chunks),
@@ -76,12 +83,13 @@ public final class ShadeDh {
 	 * (DH's own file and screen keep the player's values). Values chosen on the M4 with the shaders (notes/v122-2026-10-15).
 	 */
 	private static final String[][] PRESETS = {
-		{"performance", "32", "LOW", "LOW", "TWO_BLOCKS"},
-		{"balanced", "64", "MEDIUM", "MEDIUM", "BLOCK"},
-		{"quality", "96", "HIGH", "MEDIUM", "BLOCK"},
-		{"ultra", "128", "HIGH", "HIGH", "BLOCK"}};
+		{"performance", "32", "low", "low", "two_blocks"},
+		{"balanced", "64", "medium", "medium", "block"},
+		{"quality", "96", "high", "medium", "block"},
+		{"ultra", "128", "high", "high", "block"}};
 	/** PRESETS resolved to DH's value objects (the same instances every frame: apply() compares by identity). */
-	private static final java.util.Map<String, Object[]> PRESET_VALUES = new java.util.HashMap<>();
+	private static final Map<String, Object[]> PRESET_VALUES = new HashMap<>();
+	private static Map<String, Object> horizontal, vertical, resolution;
 	private static Object transparencyComplete;
 	private static Method setApi, getTrue;
 	private static boolean warnedFade;
@@ -170,11 +178,7 @@ public final class ShadeDh {
 			// blue far away, a hard edge where the vanilla water ends (v122-ring-gael). COMPLETE while the shade frame runs
 			// (mcopt.shade.dh.transparency=dh: DH's own); the LODs rebuild with the water in the translucent pipeline
 			apply(TRANSPARENCY, shading && !"dh".equalsIgnoreCase(System.getProperty("mcopt.shade.dh.transparency", "complete")) ? transparencyComplete : null);
-			Object[] preset = shading ? PRESET_VALUES.get(System.getProperty("mcopt.shade.dh.preset", "balanced")) : null;
-			apply(RADIUS, preset == null ? null : preset[0]);
-			apply(HQUALITY, preset == null ? null : preset[1]);
-			apply(VQUALITY, preset == null ? null : preset[2]);
-			apply(MAXRES, preset == null ? null : preset[3]);
+			applyQuality(shading ? Live.s(PRESET, "balanced") : "dh");
 		} catch (Throwable t) {
 			fail(t);
 			return;
@@ -185,6 +189,24 @@ public final class ShadeDh {
 			for (Entry e : ALL) b.append(' ').append(e.field).append('=').append(e.applied == null ? "(DH's)" : e.applied);
 			System.out.println(b);
 		}
+	}
+
+	/** Only Custom reads the four saved controls. Switching away leaves them available for next time. */
+	private static void applyQuality(String mode) throws ReflectiveOperationException {
+		if ("custom".equals(mode)) {
+			int chunks = Math.clamp(Live.i(DISTANCE, DEFAULT_DISTANCE), MIN_DISTANCE, MAX_DISTANCE);
+			// Avoid re-boxing values above 127. A redundant setApiValue can rebuild DH's terrain.
+			if (!(RADIUS.applied instanceof Integer old) || old != chunks) apply(RADIUS, chunks);
+			apply(HQUALITY, horizontal.getOrDefault(Live.s(HORIZONTAL, "medium"), horizontal.get("medium")));
+			apply(VQUALITY, vertical.getOrDefault(Live.s(VERTICAL, "medium"), vertical.get("medium")));
+			apply(MAXRES, resolution.getOrDefault(Live.s(RESOLUTION, "block"), resolution.get("block")));
+			return;
+		}
+		Object[] preset = PRESET_VALUES.get(mode);
+		apply(RADIUS, preset == null ? null : preset[0]);
+		apply(HQUALITY, preset == null ? null : preset[1]);
+		apply(VQUALITY, preset == null ? null : preset[2]);
+		apply(MAXRES, preset == null ? null : preset[3]);
 	}
 
 	private static void apply(Entry e, Object want) throws ReflectiveOperationException {
@@ -231,11 +253,11 @@ public final class ShadeDh {
 			fadeEnum = Class.forName("com.seibel.distanthorizons.api.enums.config.EDhApiMcRenderingFadeMode", true, cl);
 			shadingEnum = Class.forName("com.seibel.distanthorizons.api.enums.config.EDhApiLodShading", true, cl);
 			transparencyComplete = constant(cl, "com.seibel.distanthorizons.api.enums.rendering.EDhApiTransparency", "COMPLETE");
+			horizontal = qualityValues(cl, "HorizontalQuality");
+			vertical = qualityValues(cl, "VerticalQuality");
+			resolution = qualityValues(cl, "MaxHorizontalResolution");
 			for (String[] p : PRESETS) {
-				PRESET_VALUES.put(p[0], new Object[] {Integer.valueOf(p[1]),
-					constant(cl, "com.seibel.distanthorizons.api.enums.config.EDhApiHorizontalQuality", p[2]),
-					constant(cl, "com.seibel.distanthorizons.api.enums.config.EDhApiVerticalQuality", p[3]),
-					constant(cl, "com.seibel.distanthorizons.api.enums.config.EDhApiMaxHorizontalResolution", p[4])});
+				PRESET_VALUES.put(p[0], new Object[] {Integer.valueOf(p[1]), horizontal.get(p[2]), vertical.get(p[3]), resolution.get(p[4])});
 			}
 			resolved = true;
 			return true;
@@ -243,6 +265,13 @@ public final class ShadeDh {
 			fail(t);
 			return false;
 		}
+	}
+
+	private static Map<String, Object> qualityValues(ClassLoader cl, String name) throws ClassNotFoundException {
+		Class<?> type = Class.forName("com.seibel.distanthorizons.api.enums.config.EDhApi" + name, true, cl);
+		Map<String, Object> values = new HashMap<>();
+		for (Object value : type.getEnumConstants()) values.put(((Enum<?>) value).name().toLowerCase(Locale.ROOT), value);
+		return values;
 	}
 
 	@SuppressWarnings({"unchecked", "rawtypes"})

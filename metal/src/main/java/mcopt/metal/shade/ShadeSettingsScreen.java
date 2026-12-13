@@ -18,6 +18,7 @@ package mcopt.metal.shade;
 import com.mojang.serialization.Codec;
 import java.util.ArrayList;
 import java.util.List;
+import mcopt.metal.shade.dh.ShadeDh;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
@@ -63,17 +64,22 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 
 	/** The option's widget: a slider (applied while dragging) or a cycling button. Captions are translation keys: no '%' in them. */
 	static OptionInstance<Integer> instance(ShadeOption o) {
+		return instance(o, o::set);
+	}
+
+	private static OptionInstance<Integer> instance(ShadeOption o, OptionInstance.ValueUpdateListener<Integer> change) {
 		String cap = o.caption().replace("%", "");
 		String tip = o.tooltip();
 		OptionInstance.TooltipSupplier<Integer> tooltip = tip == null ? OptionInstance.noTooltip() : OptionInstance.cachedConstantTooltip(Component.literal(tip));
 		if (o.kind == ShadeOption.Kind.SLIDER) {
+			// Changing the DH radius can rebuild terrain. Let the game debounce a drag and flush it on close.
 			return new OptionInstance<>(cap, tooltip, (c, v) -> Options.genericValueLabel(c, Component.literal(o.valueText(v))),
-				new OptionInstance.IntRange(o.min, o.max), o.pos(), o::set);
+				new OptionInstance.IntRange(o.min, o.max, !ShadeDh.DISTANCE.equals(o.key)), o.pos(), change);
 		}
 		List<Integer> values = new ArrayList<>();
 		for (int i = o.min; i <= o.max; i++) values.add(i);
 		// (the cycling button puts "caption: " in front of this)
-		return new OptionInstance<>(cap, tooltip, (c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(values, Codec.INT), o.pos(), o::set);
+		return new OptionInstance<>(cap, tooltip, (c, v) -> Component.literal(o.valueText(v)), new OptionInstance.Enum<>(values, Codec.INT), o.pos(), change);
 	}
 
 	@Override
@@ -106,11 +112,24 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		// a page: pairs of options under their headers (an odd one out takes the left half)
 		if (ShadeExperimental.PTGI && ShadeGiPage.addTo(this, this.page, this.list)) return; // path tracing's pages: its preset rows first
 		List<OptionInstance<?>> row = new ArrayList<>();
+		List<AbstractWidget> dhControls = new ArrayList<>();
 		for (Object item : this.page.items()) {
 			if (item instanceof String[] h) {
 				if (!row.isEmpty()) this.list.addSmall(row.toArray(OptionInstance[]::new));
 				row.clear();
 				this.list.addHeader(header(h[0], h[1]));
+			} else if (item == ShadeOptions.DH_PRESET) {
+				this.list.addBig(instance(ShadeOptions.DH_PRESET, value -> {
+					ShadeOptions.DH_PRESET.set(value);
+					boolean active = "custom".equals(ShadeOptions.DH_PRESET.toPropAt(value));
+					for (AbstractWidget widget : dhControls) widget.active = active;
+				}));
+			} else if (item instanceof ShadeOption o && ShadeOptions.DH_CUSTOM.contains(o)) {
+				OptionInstance<Integer> option = instance(o);
+				this.list.addBig(option);
+				AbstractWidget widget = this.list.findOption(option);
+				widget.active = "custom".equals(Live.s(ShadeDh.PRESET, "balanced"));
+				dhControls.add(widget);
 			} else if (item instanceof ShadeOption o) {
 				row.add(instance(o));
 			}
