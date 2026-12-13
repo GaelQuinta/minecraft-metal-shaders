@@ -186,6 +186,11 @@ main, and the cloud shadows act only in the sky, where the bow is drawn once per
 and with the recommended values a bow costs what it costs on main, within 0.05 ms. With no bow every frame
 matched main (10.4–10.6 ms in all launches).
 
+Repeated on main 58f447ac with #132 (its DH grass fix; without it every frame at this pose was about 6 ms slower,
+which hid this measurement), three launches each, alternated: a bow costs 0.77 / 0.78 / 0.78 ms on main, 0.86 / 0.85 /
+0.84 ms with this change at the defaults and 0.82 / 0.84 / 0.81 ms at the suggested values (medians 0.78, 0.85,
+0.82). With no bow the frame matched main (10.8–11.0 ms).
+
 The shots of the three poses at the recommended values, the first version against the final one in separate
 launches, gave the same added light along the bow (mean within 0.05 levels; the per-pixel difference was the
 size of the difference between two shots of one launch).
