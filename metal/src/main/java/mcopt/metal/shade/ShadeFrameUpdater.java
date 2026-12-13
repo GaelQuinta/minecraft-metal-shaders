@@ -303,8 +303,13 @@ public final class ShadeFrameUpdater {
 		}
 		lastDimension = f.dimension;
 		if (mcopt.metal.shade.weather.ShadeWeather.ON) { // M3 weather: wetness, snow, wind, lightning, dry-biome factor (#107)
+			// the weather's seconds (the wind's slow wander and gusts: the foliage's lean, the rain's slant) at the level's tick
+			// rate (ShadeTicks), so they hold still under /tick freeze with the clouds and the swaying plants; started from the
+			// wall clock and wrapped every hour as that was
+			if (Double.isNaN(weatherClock)) weatherClock = (now / 1_000_000L) % 3_600_000L / 1000.0;
+			weatherClock = (weatherClock + Math.min(dt, 0.25f) * (level != null ? ShadeTicks.rate(level.tickRateManager()) : 1f)) % 3600.0;
 			mcopt.metal.shade.weather.WeatherFrame.update(level, x, y, z, f.rain, f.thunder, f.dimension == ShadeFrame.DIM_OVERWORLD, Math.min(dt, 0.25f),
-				(float) (state.gameTime / 24000L), (float) ((now / 1_000_000L) % 3_600_000L) / 1000f, snap);
+				(float) (state.gameTime / 24000L), (float) weatherClock, snap);
 		}
 		f.biomeDry = (f.dimension == ShadeFrame.DIM_OVERWORLD && mcopt.metal.shade.weather.ShadeWeather.ON)
 			? mcopt.metal.shade.weather.ShadeWeather.biomeDry() : 0f;
@@ -376,6 +381,8 @@ public final class ShadeFrameUpdater {
 
 	/** The water's real-time clock (seconds, wrapped every 4096 s: water.metal SHADE_WATER_CLOCK_WRAP, seamless). */
 	private static double waterClock, skyClock;
+	/** The weather's seconds (WeatherFrame.update), at the level's tick rate; NaN until the first frame. */
+	private static double weatherClock = Double.NaN;
 	/** -Dmcopt.shade.waterTime=SECONDS (dev, 2026-10-08): the waves stand still at that clock (image diffs of two jars). */
 	private static final float WATER_TIME = Float.parseFloat(System.getProperty("mcopt.shade.waterTime", "-1"));
 
