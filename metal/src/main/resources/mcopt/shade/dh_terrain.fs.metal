@@ -192,6 +192,51 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 }
 #endif
 
+// The light of a crossed grass blade standing on an up face, from that face's own light (shadeLit2 with n up, not thin).
+// The two differ only in the terms that depend on the normal: the sun's N.L (thin: 0.3 + 0.5 |N.L|), the ambient (the side
+// colours in place of the sky's), the warm fill and the face factor, plus the thin blades' sheen against the sun. Torch light,
+// the minimum and the albedo are the same, so the blade's light is the face's plus the differences: the same result as a
+// second shadeLit2 call for the blade (exact but for the fantasy look's twilight fill), at the cost of a few terms. The second
+// call itself, compiled into this fragment, made every DH pixel slower even with the key off (16.8 -> 10.9 ms a frame at a
+// shore over DH land, M1 Max, 2560x1440 at 0.8; docs/dev/DH.md).
+static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, constant ShadeFrame &f, constant ShadeLook &L,
+		float look2Near) {
+	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return ground;
+	float3 Ld = f.lightDirWorld.xyz;
+	half nlUp = half(Ld.y), nlBlade = half(0.707 * (Ld.x + Ld.z));
+	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+	half3 sun = half3(f.sunColor.xyz);
+	half3 direct = sun * (((half(0.3) + half(0.5) * abs(nlBlade)) - shadeSunShape(nlUp, L.fantasy.x)) * shadow * gate);
+	float2 axis = shadeSkyAxis(f);
+	half towardSun = half(0.707 * (axis.x + axis.y)) * half(0.5) + half(0.5);
+	half3 side = mix(half3(f.ambientAway.xyz), half3(f.ambientToward.xyz), towardSun);
+	half g = shadeSkyCurve(sky);
+	half3 ambient = (side - half3(f.ambientSky.xyz)) * g * half3(L.ambientArt.rgb);
+	half3 fill = sun * (half(L.ambientArt.w) * shadow * (saturate(nlUp) - saturate(nlBlade)) * g * g * gate) * half3(L.bounce.rgb);
+	if (L.user3.x > 0.0) {
+		half natural = half(min(L.user3.x, 1.0));
+		ambient *= mix(half(1.0), mix(half(0.45), half(0.85), g), natural);
+		fill *= mix(half(1.0), mix(half(0.35), half(0.65), g), natural);
+		if (L.user3.x > 1.0) {
+			half extra = half(L.user3.x - 1.0);
+			ambient *= mix(half(1.0), mix(half(0.65), half(0.90), g), extra);
+			fill *= mix(half(1.0), mix(half(0.60), half(0.85), g), extra);
+		}
+	}
+	bool under = SHADE_CAMERA_UNDERWATER(f);
+	if (under) {
+		direct *= half3(0.22h, 0.5h, 0.62h);
+		ambient *= half3(0.35h, 0.62h, 0.8h);
+		fill *= half3(0.3h, 0.55h, 0.7h);
+	}
+	// the up face's factor is 1; a blade's is 1 - 0.06 |n.x| (1 - |n.y|), and thin faces skip the look's side darkening
+	float3 lit = 0.95758 * (ground + float3(albedo) * float3(direct + ambient + fill));
+	if (L.look2a.x > 0.0 && !under)
+		lit += float3(sun) * mix(float3(1.0), saturate(float3(albedo) / max(dot(float3(albedo), float3(0.2126, 0.7152, 0.0722)), 0.02)), L.look2a.z)
+			* (L.look2a.x * look2Near * float(shadow * gate));
+	return lit;
+}
+
 fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
                       texture2d<float> atlas [[texture(MCOPT_SLOT_uBlockAtlas)]], sampler atlasSmplr [[sampler(MCOPT_SLOT_uBlockAtlas)]],
                       constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
@@ -335,8 +380,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			if (green > 0.0h) {
 				float2 q = fract(in.cell) - 0.5;
 				float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
-				half3 blade = half3(0.707h, 0.0h, 0.707h);
-				float3 grass = shadeLit2(albedo, blade, sky, block, shadow, true, false, sf, sl, shadeLook2Near(p, sl), p);
+				float3 grass = dhGrassLight(radiance, albedo, sky, shadow, sf, sl, shadeLook2Near(p, sl));
 				radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
 			}
 		}
