@@ -163,6 +163,42 @@ static inline float shadeLook2Near(float3 p, constant ShadeLook &L) {
 	return L.look2a.w > 0.0 ? 1.0 - smoothstep(0.5 * L.look2a.w, L.look2a.w, length(p)) : 1.0;
 }
 
+// The water surface and DH's translucent terrain compile separately. Keep the optics common to both here.
+// Schlick's Fresnel for water (n = 1.333, f0 = 0.0204), cosine on the air side.
+static inline float shadeWaterFresnel(float cosT) {
+	float m = 1.0 - saturate(cosT);
+	float m2 = m * m;
+	return 0.0204 + 0.9796 * m2 * m2 * m;
+}
+
+// Absorption (1/block) from the biome's water colour (the vertex tint, linear): pure water's red-first absorption plus the
+// tint's own darkness per channel (vanilla's default blue gives clear teal shallows and deep blue; swamp water turns green
+// and murky; warm oceans stay clear cyan).
+static inline float3 shadeWaterSigmaALin(float3 tintLinear) {
+	float3 t = max(tintLinear, float3(0.004));
+	return float3(0.26, 0.07, 0.035) + 0.09 * -log(t);
+}
+static inline float3 shadeWaterSigmaA(half3 tint) {
+	// (2.0.1 opt) exact algebraic simplification: -log(max(pow(tint, 2.2), 0.004)) == -2.2*ln(2)*log2(max(tint, 0.004^(1/2.2)))
+	return float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(tint, half3(0.08138h))));
+}
+#define SHADE_WATER_SIGMA_S 0.022 // scattering (1/block), grey: the blue of deep water comes from absorbing red and green
+
+static inline half3 shadeWaterExtinction(half3 tint, constant ShadeLook *look) {
+	half3 sigmaA = half3(shadeWaterSigmaA(tint));
+	if (look != nullptr) {
+		float4 uw = look->vl;
+		if (uw.w > 0.0) sigmaA = mix(sigmaA, half3(shadeWaterSigmaALin(uw.rgb)), half(uw.w));
+		float clarity = look->grade0.w;
+		if (clarity > 0.0) sigmaA /= half(clarity);
+	}
+	return sigmaA + half3(SHADE_WATER_SIGMA_S);
+}
+
+static inline float3 shadeWaterScatter(float3 lit, half3 sigmaT) {
+	return lit * float3(exp(-sigmaT * 2.0h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT) * 0.8h);
+}
+
 // (fantasy style, Fantasy.java) The diffuse term of a solid surface: max(N.L, 0) with the terminator smoothed by softness 0
 // (the other styles' exact numbers) .. 1 (a smoothstep from -0.25 to 0.75 of N.L, so the day/night line of a hill is a
 // gradient and the shaded side keeps ~15 % of the light instead of none: never crushed to black).

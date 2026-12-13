@@ -7,9 +7,8 @@
 // compile also applies the height haze the final pass gives the world: the final pass skips DH's pixels, not in its
 // depth), the game's fog under water / in lava. No terrain shadow lookup (the cascades end long before the LODs start).
 //
-// Output: DH composites its LODs into the frame's display-referred main colour, which ShadePost's bridge decodes back
-// into the HDR world target (shade_bridge_decode: shadeLdrToHdr). So the LOD writes its pre-exposed radiance through the
-// same display transform the bridge's encode uses: it comes back as that radiance (8-bit display steps).
+// Output: DH's own RGBA8 target. The HDR copy (or the bridge) decodes the display transform back
+// to pre-exposed radiance. Direct mode can reuse opaque alpha until the far fade writes coverage.
 // Prepended: "#define MCOPT_SHADE", the shade prelude and the MCOPT_SLOT_* defines of the pipeline's uniforms.
 
 struct DhFrag {        // DH's "fragUniformBlock"
@@ -131,7 +130,7 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 	// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
 	// depth holds nearer than ~500 blocks (the game's own chunks) is not what the far sea mirrors: the dome / LUT there.
 	// Faded out over the last 1/8 of the screen. Needs TAAU's depth of that image (ShadeLook.ssr.y).
-	if (sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sl.user1.y > 0.5) { // (1.1) user1.y 0: the player chose sky-only reflections
+	if (sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && (int(sl.user1.y) & 1) != 0) { // (1.1) user1.y bit 0 clear: the player chose sky-only reflections
 		float4 pc = sl.prevViewProjNoJitter * float4(rf, 0.0); // (FT2.8, as audit idx 35: the TAA history is unjittered)
 		if (pc.w > 1e-4) {
 			// (FT2.8, audit idx 117) the edge fade from where the texel is actually read (last frame's, unclamped), not this
@@ -198,6 +197,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
                       constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
                       constant ShadeResources &sr [[buffer(19)]], texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
                       texture2d<float> lightMap [[texture(MCOPT_SLOT_uLightMap)]], sampler lightMapSmplr [[sampler(MCOPT_SLOT_uLightMap)]],
+#ifdef SHADE_DH_TRANSLUCENT
+                      float4 bed [[color(0)]],
+#endif
                       float4 fragCoord [[position]]) {
 	uint face = (in.pk >> 8) & 7u, tile = (in.pk >> 11) & 0xFFFFu, l = in.pk & 0xFFu;
 #ifdef SHADE_DH_34
@@ -254,10 +256,28 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half3 n = dhNormal(face);
 	half block = light.x, sky = light.y;
 	half3 albedo = shadeToLinear(srgb);
+	uint mat = in.pk >> 28; // DH material (dh_terrain.vs)
+	if (shadeDh(sl, SHADE_DH_FACES)) return float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0);
+	if (shadeDh(sl, SHADE_DH_COVERAGE)) {
+#ifdef SHADE_DH_TRANSLUCENT
+		return float4(0.0, 0.9, 0.9, 1.0);
+#else
+		return float4(0.9, 0.0, 0.9, 1.0);
+#endif
+	}
 	bool overworld = sf.flags.x == SHADE_DIM_OVERWORLD;
 	float ex = max(sg.exposure.x, 1e-6);
 	float3 radiance;
 	half outAlpha = in.color.a;
+	// In direct mode the far fade only asks whether alpha is positive. Between DH's opaque and
+	// translucent draws use codes 1..254 for bed heights -64..189, keeping 0 for empty pixels.
+	bool useBed = shadeDh(sl, SHADE_DH_ABSORPTION) && sl.waterShadow.y > 0.5 && overworld && sf.flags.y == 0;
+	float yWorld = sf.cameraBlock.y + sf.cameraFract.y + p.y;
+#ifdef SHADE_DH_TRANSLUCENT
+	float3 bedWeight = 0.0;
+#else
+	if (useBed && in.color.a >= 0.99h) outAlpha = half(clamp(yWorld + 65.0, 1.0, 254.0) / 255.0);
+#endif
 	if (!overworld) {
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
 		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, shadeLook2Near(p, sl), p);
@@ -295,6 +315,8 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #ifdef SHADE_DH_TRANSLUCENT
 		// (1.1) the player's water colour (ShadeSettings; ShadeLook.vl: linear, weight in w): the LODs' water takes its hue and keeps
 		// DH's brightness, so the far sea matches the near water's chosen colour
+		// (review) the bed codes saturate at y 189: a higher lake keeps the estimate instead of reading as deep water
+		bool bedBody = useBed && water && yWorld < 188.0 && !shadeDev(sf, SHADE_DEV_FLAT_LIGHT);
 		if (water && sl.vl.w > 0.0) {
 			float3 u = sl.vl.rgb;
 			float k = shadeLuma(float3(albedo)) / max(shadeLuma(u), 1e-3);
@@ -304,6 +326,19 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// Water uses the same white receiver as terrain_own.metal; absorption supplies its colour below.
 		half3 receiver = water ? half3(1.0h) : albedo;
 		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), water ? float3(0.0) : p);
+#ifndef SHADE_DH_TRANSLUCENT
+		// DH folds short grass into the colour of the block under it. Those tops arrive as UNKNOWN (0)
+		// alongside bare GRASS (13). Use the crossed plant's light in the middle of each such green cell.
+		// The footprint softens the square edges and fades back to the tile mean in the distance.
+		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == 0u && d < 360.0) {
+			half green = smoothstep(0.0h, 0.065h, in.color.g - max(in.color.r, in.color.b));
+			float2 q = fract(in.cell) - 0.5;
+			float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
+			half3 blade = half3(0.707h, 0.0h, 0.707h);
+			float3 grass = shadeLit2(albedo, blade, sky, block, shadow, true, false, sf, sl, shadeLook2Near(p, sl), p);
+			radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
+		}
+#endif
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
 			half gk = shadeSkyCurve(sky);
@@ -325,12 +360,30 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			float3 sigmaT = sigmaA / clarity + 0.022;
 			float3 body = litWhite * exp(-2.0 * sigmaT) * (0.0176 / sigmaT);
 			float4 mirror = dhWaterReflection(p, v, d, pdxz, sky, shadow, sf, sl, sg, sr, skyLut, skyLutSmplr);
-			// Blend in premultiplied space. At the deep limit alpha is 1 and only the body, reflection and glint remain.
-			float ba = float(in.color.a);
-			float3 through = mix(litWhite * float3(albedo) * ba, body, deep);
-			float coverage = mix(mix(ba, 1.0, deep), 1.0, mirror.a);
-			radiance = (through * (1.0 - mirror.a) + mirror.rgb) / max(coverage, 1e-3);
-			outAlpha = half(coverage);
+			if (bedBody) {
+				// The bed's height is known (useBed): absorb along the real path down to it instead of the angle and distance
+				// estimate below. DH water (12) includes the grey sprite mean: approximate the biome tint before the same
+				// absorption, clarity and in-scatter as shadeWaterAbove. No bed under the pixel means deep water.
+				float fr = mirror.a;
+				half3 sigma = shadeWaterExtinction(saturate(in.color.rgb * 1.45h), &sl);
+				// One block of vertical quantization. Give even a step's top half a block of margin
+				// to stop single bright bed texels showing through the shallows at the transition.
+				float dy = bed.a > 0.0 && bed.a < 1.0 ? max(yWorld - (bed.a * 255.0 - 65.0), 1.5) : 128.0;
+				float path = min(dy / max(-v.y, 0.01), 512.0);
+				half3 thru = exp(-sigma * half(path));
+				bedWeight = (1.0 - fr) * float3(thru * exp(-sigma * half(dy)));
+				// The bed already has air fog. Fog only the surface's share, then mix the bed in, in linear light, at the end.
+				float3 scatter = shadeWaterScatter(litWhite, sigma);
+				radiance = (mirror.rgb + scatter * ((1.0 - fr) * (1.0 - float3(thru)))) / max(1.0 - bedWeight, 1e-3);
+				outAlpha = 1.0h;
+			} else {
+				// Blend in premultiplied space. At the deep limit alpha is 1 and only the body, reflection and glint remain.
+				float ba = float(in.color.a);
+				float3 through = mix(litWhite * float3(albedo) * ba, body, deep);
+				float coverage = mix(mix(ba, 1.0, deep), 1.0, mirror.a);
+				radiance = (through * (1.0 - mirror.a) + mirror.rgb) / max(coverage, 1e-3);
+				outAlpha = half(coverage);
+			}
 		}
 #endif
 		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
@@ -350,5 +403,8 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		float3 t = sf.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
 		c = c * t + shadeLdrToHdr(sf.fogColor.rgb, sl) * (1.0 - t);
 	}
+#ifdef SHADE_DH_TRANSLUCENT
+	if (any(bedWeight > 0.0002)) c = mix(c, shadeLdrToHdr(bed.rgb, sl), bedWeight);
+#endif
 	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha);
 }

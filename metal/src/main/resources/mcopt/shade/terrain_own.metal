@@ -1561,7 +1561,28 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		radiance = shadeRainbowFog(radiance, p, sf, sl);
 #endif
 	}
+	// At the last chunk the ray through shallow water can leave the mesh before it reaches
+	// the bed. Use DH's complete surface there. Remove its height haze since this fragment
+	// writes world depth and the final pass will apply it again.
+#if defined(SHADE_WATER) && defined(SHADE_OWN_TRANSLUCENT) && defined(MCOPT_HDR)
+	if (shadeDh(sl, SHADE_DH_SHORE) && waterFull && !dims && n.y > 0.5h && sf.flags.y == 0 && sl.waterShadow.y > 0.5 && debug == 0) {
+		uint2 px = uint2(in.fragCoord.xy);
+		if (depthCopy.read(px) == 0.0) {
+			half4 lod = sceneCopy.read(px);
+			if (lod.a < 0.0h) {
+				radiance = float3(lod.rgb) / max(ex, 1e-6);
+				if (shadeFeature(sl, SHADE_FEATURE_HAZE) && sf.fogColor.a < 0.5) {
+					float3 T;
+					float3 S = shadeHazeInscatter(p, sf, sl, 1.0, T);
+					radiance = max(radiance - S, 0.0) / max(T, 0.01);
+				}
+			}
+		}
+	}
+#endif
 	float3 rgb = shadeFinish2(radiance, fogValue, sf, sl, ex);
+	if (shadeDh(sl, SHADE_DH_COVERAGE) && waterFull) rgb = shadeVanillaOut(float3(0.0, 0.95, 0.0), sl);
+	if (shadeDh(sl, SHADE_DH_FACES)) rgb = shadeVanillaOut(float3(thin ? 0.95 : 0.2, n.y > 0.5h || thin ? 0.8 : 0.05, 0.05), sl);
 	if (debug == 2) rgb = shadeVanillaOut(float3(n) * 0.5 + 0.5, sl);
 	if (debug == 1) {
 		float d = length(p);
