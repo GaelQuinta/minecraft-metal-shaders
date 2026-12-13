@@ -40,7 +40,7 @@ static void actorFrame(Ctx *ctx, GiScene *terrain, GiActors *actors, id<MTLFunct
                        id<MTLFunction> actorCutout, int phase) {
 	GiRayPipeline pipe = {};
 	NSError *error = nil;
-	check(giRayCreate(ctx->device, &pipe, kernel, cutout, actorCutout, &error), error.description.UTF8String);
+	check(giRayCreate(ctx->device, &pipe, kernel, cutout, actorCutout, nil, &error), error.description.UTF8String);
 	// The left half of a slanted trapezoid is red and opaque. The right half is fully transparent.
 	// World shape is fixed in phases 0/1 although the source vertices change to the new camera.
 	float cameraX = phase ? 13 : 10, poseY = phase == 3 ? 32 : phase == 2 ? 3 : 0;
