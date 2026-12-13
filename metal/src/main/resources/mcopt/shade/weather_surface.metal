@@ -148,7 +148,9 @@ static inline float2 shadeWxFields(float2 xa, texture2d<half> noise, bool baked,
 #ifndef SHADE_RIPPLE_LAYERS
 #define SHADE_RIPPLE_LAYERS 2
 #endif
-static float2 shadeWxRipples(float2 xa, float t, float rate, float footprint) {
+// Water scales its rings at the call site. Puddles pass their strength here to skip the entire grid at zero.
+static float2 shadeWxRipples(float2 xa, float t, float rate, float footprint, float wxRipples = 1.0) {
+	if (wxRipples <= 0.005) return float2(0.0);
 	float2 g = float2(0.0);
 	// farther away the rings widen with the pixel footprint (a band-limited ring instead of an aliasing one), weaker by the
 	// same factor so the slope energy stays comparable
@@ -172,6 +174,7 @@ static float2 shadeWxRipples(float2 xa, float t, float rate, float footprint) {
 		if (shadeHash01(hk) > rate) continue;
 		float2 c0 = (0.3 + 0.4 * float2(shadeHash01(hk ^ 0x3c6ef372u), shadeHash01(hk ^ 0xa54ff53au))) * C;
 		float2 d = lp - c0;
+		if (dot(d, d) >= (0.29 * C) * (0.29 * C)) continue;
 		float r = length(d);
 		float e = r - age * 0.42;
 		// (2.0.1 opt) Gaussian envelope is < 0.002 beyond 2.5*wid: skip exp + sincos completely!
@@ -183,7 +186,7 @@ static float2 shadeWxRipples(float2 xa, float t, float rate, float footprint) {
 		float dh = env * (k * c - 2.0 * e * invW2 * s);
 		g += dh * d / max(r, 1e-4);
 	}
-	return g * (0.0055 / widen);
+	return g * (0.0055 * wxRipples / widen);
 }
 
 // M3.3 wet ground (mcopt.shade.wetAll; ShadeWeather defines SHADE_WET_ALL when it is on at startup, else this file is
@@ -215,6 +218,7 @@ struct ShadeWet {
 	half grain; // (2026-10-11, SHADE_SNOW_GRAIN) the texel against its sprite's mean - 1, -0.5..0.5: the block's texture under the snow
 	half vegK;  // (2026-10-12, shadeWxVegLight) 1: vegetation's albedo darkens a third as much (shadeWetAlbedo)
 	half veg;   // (2.0.1 opt) cached shadeWxVegHue(albedo) reused by shadeWetAlbedo & shadeWetShade
+	half porous; // 0 on smooth surfaces, 0.8 for earth, 1 on grass
 };
 
 // (M3.3 wet ground) the texel's height proxy: its luminance against its sprite's mean (the atlas' coarsest mip), scaled by
@@ -242,10 +246,12 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 	w.grain = 0.0h;
 	w.vegK = shadeWxVegLight(f) ? 1.0h : 0.0h;
 	w.veg = veg;
+	w.porous = 0.0h;
 	half open = smoothstep(0.90h, 0.995h, sky);
 	if (open <= 0.0h || shadeDev(f, SHADE_DEV_WX_DRY)) return w;
 	half face = n.y > 0.5h ? 1.0h : n.y < -0.5h ? 0.0h : 0.55h; // walls get wet streaks, undersides stay dry
-	half2 reach = shadeWxReach(p.y + f.cameraFract.y + f.cameraBlock.y, f); // (2026-10-11) x snow, y rain
+	float yAbs = p.y + f.cameraFract.y + f.cameraBlock.y;
+	half2 reach = shadeWxReach(yAbs, f); // (2026-10-11) x snow, y rain
 	half rainHere = reach.y;
 	w.omega = half(L.wet.x) * open * face * (thin ? 0.45h : foliage ? 0.7h : 1.0h) * rainHere;
 	// (M3.3 wet ground: solid blocks take the soaked film; crossed plants and leaves keep M3.2's light film)
@@ -264,10 +270,10 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 #ifdef SHADE_PUDDLES
 	puddly = L.wet.y > 0.001 && n.y > 0.5h && !thin && !foliage && sky > 0.95h && rainHere > 0.0h;
 #endif
-	float2 fields = snowy || puddly ? shadeWxFields(xa, noise, baked && !shadeDev(f, SHADE_DEV_WX_ANALYTIC), puddly, snowy) : float2(0.0);
+	bool useTile = baked && !shadeDev(f, SHADE_DEV_WX_ANALYTIC);
 #ifdef SHADE_SNOW_COVER
 	if (snowy) {
-		float drift = fields.y;
+		float drift = shadeWxFields(xa, noise, useTile, false, true).y;
 		// (FT2.8, audit idx 90: the last 2.5 % fades out instead of the deepest drifts' cores vanishing in one frame)
 		w.snow = half(smoothstep(1.0 - float(L.wet.z) * 1.15, 1.15 - float(L.wet.z) * 1.15, drift + 0.15) * saturate(float(L.wet.z) * 40.0)) * open * reach.x;
 		w.omega *= 1.0h - w.snow;
@@ -275,7 +281,11 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 #endif
 #ifdef SHADE_PUDDLES
 	if (puddly) {
-		float field = fields.x;
+		// A separate phase per absolute block height breaks up stacked puddles in pits. Bias whole faces against
+		// interpolation round-off. Snow retains its original coordinates as puddles form or evaporate.
+		uint h = shadeHash(uint(int(floor(yAbs + 0.001))));
+		float2 shift = (float2(h & 255u, (h >> 8u) & 255u) - 127.5) * (5.0 / 255.0);
+		float field = shadeWxFields(xa + shift, noise, useTile, true, false).x;
 		float t = mix(0.80, 0.575, float(L.wet.y)); // ~30 % of open ground at full puddles (25 % at 0.60)
 		// (2026-10-12, Gael: rain looked odd; at grazing views the puddles on lawns read as glass slabs) water soaks into a lawn
 		// and the blades stand out of what pools: grass tops hold about a third of the puddles (threshold +0.12), x0.7 deep
@@ -307,7 +317,11 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 			float Ff = 0.02 + 0.95 * m * m * m * m * m;
 			fade *= smoothstep(0.02, 0.035, Ff * float(P));
 		}
-		if (P > 0.0h && L.wet.w > 0.01 && fade > 0.0 && !shadeDev(f, SHADE_DEV_WX_NO_RIPPLES)) w.slope = shadeWxRipples(xa, f.sunPath.w, min(L.wet.w * 1.1, 1.0), footprint) * (fade * 1.6);
+		if (P > 0.0h && L.wet.w > 0.01 && fade > 0.0 && !shadeDev(f, SHADE_DEV_WX_NO_RIPPLES)) {
+			uint wxBits = uint(f.wxLine.w);
+			float wxRipples = (wxBits & 8192u) != 0u ? float((wxBits >> 6u) & 127u) * 0.01 : 1.0;
+			w.slope = shadeWxRipples(xa, f.sunPath.w, min(L.wet.w * 1.1, 1.0), footprint, wxRipples) * (fade * 1.6);
+		}
 #endif
 	}
 #endif
@@ -316,7 +330,15 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 
 // Wet albedo: porous surfaces darken (light scatters longer under the water film and is absorbed), standing water dims what
 // is under it a little more; snow covers it.
-static inline half3 shadeWetAlbedo(half3 albedo, ShadeWet w) {
+static inline half3 shadeWetAlbedo(half3 albedo, thread ShadeWet &w) {
+	// Classify before the wet darkening changes the hue. Earth has both a red-over-green and a green-over-blue
+	// bias. Neutral stone keeps its full film. Cache this for the final reflection, including the standing water.
+	if (w.film > 0.0h || w.puddle > 0.0h) {
+		half2 brown = (albedo.rg - albedo.gb) / max(albedo.rg, half2(0.001h));
+		half soil = smoothstep(0.16h, 0.38h, brown.x) * smoothstep(0.14h, 0.40h, brown.y);
+		w.porous = max(smoothstep(0.0h, 0.55h, w.veg), 0.8h * soil);
+		w.low *= 1.0h - 0.75h * w.porous;
+	}
 	half3 a = albedo;
 	half om = w.omega * (1.0h - 0.67h * w.vegK * w.veg);
 	// (2.0.1 opt) combine wetness and film-darkening pows into a single pow()
@@ -433,7 +455,6 @@ static float4 shadeWxHistMarch(float3 p, float3 r, float maxDist, int chunk, int
 }
 
 // Quad reductions by xor shuffles (the lanes of one 2x2 pixel quad of one triangle).
-static inline float shadeWxQuadMax(float v) { v = max(v, quad_shuffle_xor(v, 1)); return max(v, quad_shuffle_xor(v, 2)); }
 static inline float shadeWxQuadMin(float v) { v = min(v, quad_shuffle_xor(v, 1)); return min(v, quad_shuffle_xor(v, 2)); }
 static inline float3 shadeWxQuadSum(float3 v) { v += quad_shuffle_xor(v, 1); return v + quad_shuffle_xor(v, 2); }
 
@@ -442,7 +463,7 @@ static inline float3 shadeWxQuadSum(float3 v) { v += quad_shuffle_xor(v, 1); ret
 // wobble and TAAU hide the 2x2 blocks). Must be reached in quad-uniform control flow when SHADE_PUDDLE_QUAD is defined.
 // Returns (radiance before exposure, weight); weight 0 = no hit (callers keep their sky reflection).
 static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, float prevExposure, constant ShadeFrame &f, constant ShadeLook &L,
-                             texture2d<half> hist, texture2d<half> histDepth, float streak = 0.0) {
+                             texture2d<half> hist, texture2d<half> histDepth) {
 	float3 hp = float3(0.0);
 #ifdef SHADE_PUDDLE_QUAD
 	float3 pq = shadeWxQuadSum(p) * 0.25;
@@ -467,11 +488,8 @@ static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, fl
 	                                  : shadeWxHistMarch<SHADE_PUDDLE_N>(p, r, maxDist, 0, 1, jp, L, histDepth, hp);
 	if (h.w < 0.0) return float4(0.0);
 #endif
+	// Only the centre tap passed the depth test. Vertical neighbours can belong to a different block.
 	float3 c = float3(hist.sample(shadeWxLinear, h.xy, level(0.0)).rgb) / prevExposure;
-	if (streak > 0.0) { // (M3.3 film reflections: streak = uv half-length along the screen's vertical)
-		c = c * 0.5 + (float3(hist.sample(shadeWxLinear, h.xy + float2(0.0, streak), level(0.0)).rgb)
-			+ float3(hist.sample(shadeWxLinear, h.xy - float2(0.0, streak), level(0.0)).rgb)) * (0.25 / prevExposure);
-	}
 	// prevScene is taken before the final pass adds the haze: add it for the hit's distance, as the eye sees it on screen
 	// (FT2.7, audit idx 33 for puddles: only from the wet surface to the hit; the final pass hazes the surface itself)
 	if (shadeFeature(L, SHADE_FEATURE_HAZE) && f.fogColor.a < 0.5) {
@@ -544,11 +562,8 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 #endif
 	half wet = max(w.omega, w.puddle);
 #if defined(SHADE_PUDDLE_SSR) && defined(SHADE_PUDDLE_QUAD)
-	// the quad-shared march needs all four lanes: only a quad without any puddle may leave early
-	bool quadPuddle = L.wet.y > 0.001 && shadeWxQuadMax(float(w.puddle)) > 0.02;
-	// (M3.3 wet ground) film reflections share the march: a quad with a soaked up-facing film stays as well (per frame first)
-	bool quadFilm = SHADE_WET_ALL_ON(L) && L.water.w > 0.0 && shadeWxQuadMax(in.n.y > 0.5h ? float(w.film * w.omega) : 0.0) > 0.3;
-	if (wet <= 0.004h && !quadPuddle && !quadFilm) return radiance;
+	// Keep all four lanes through the material gate, including the dry side of a puddle edge.
+	if (!quad_any(wet > 0.004h)) return radiance;
 #else
 	if (wet <= 0.004h) return radiance;
 #endif
@@ -571,6 +586,7 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	// Grass tops are not a flat sheet of water: blades stand out of it, so vegetation keeps a share of the film (waterAbs.y)
 	// and a rougher one; by hue (green over red and blue, relative to green), so the darkened wet albedo still counts
 	float film = 0.0;
+	float filmCap = 1.0 - 0.75 * float(w.porous);
 	if (w.film > 0.0h) {
 		float vegR = float(w.veg);
 		float soak = saturate(float(w.omega) * 1.15);
@@ -578,8 +594,12 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 		float rS = clamp(L.water.y + L.water.z * vegR - 0.25 * float(w.var) + 0.18 * tx, 0.06, 0.6);
 		float low2 = float(w.low) * float(w.low); // (the rim turns into standing water only close to the puddle's edge)
 		rough = mix(mix(mix(0.8, rS, soak), 0.06, low2), 0.03, P);
-		film = max(soak * mix(1.0, L.waterAbs.y, vegR) * (1.0 - 0.35 * saturate(tx)), low2);
+		film = max(soak * mix(1.0, L.waterAbs.y, vegR) * (1.0 - 0.35 * saturate(tx)) * filmCap, low2);
 	}
+	// Standing water cannot erase the material underneath: grass tops out at 25% coverage and dirt at 40%.
+	rough = max(rough, 0.03 + 0.42 * float(w.porous));
+	float baseK = w.film > 0.0h ? film : float(w.omega) * 0.65 * (1.0 - 0.5 * veg);
+	float k = min(mix(baseK, 1.0, P), filmCap);
 	float cosV = max(dot(-v, n), 0.02);
 	float F = shadeWxFresnel(cosV, rough);
 	float3 r = reflect(v, n);
@@ -590,7 +610,8 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	float blur = saturate(rough * 1.6);
 	// (SHADE_DEV_WX_FILM_SKY: in heavy rain the overcast sky is about uniform, so films off the puddles see its mean light)
 	// (fades in over rain 0.6-0.8, so the switch doesn't pop; per frame, so the skip above 0.8 is uniform)
-	if (P <= 0.0 && SHADE_WX_BUDGET(f, SHADE_DEV_WX_FILM_SKY)) blur = max(blur, smoothstep(0.6, 0.8, L.wet.w));
+	if (SHADE_WX_BUDGET(f, SHADE_DEV_WX_FILM_SKY))
+		blur = max(blur, smoothstep(0.6, 0.8, L.wet.w) * (1.0 - smoothstep(0.02, 0.35, P)));
 	// (FT2.8, audit idx 92) the sky reflection after the march, and only where the march's hit doesn't cover it all (wHit < 1):
 	// the same result, no LUT / history taps under a fully reflected scene
 	float3 hitC = float3(0.0);
@@ -604,21 +625,21 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	float2 gate = SHADE_WX_BUDGET(f, SHADE_DEV_WX_SSR_GATE2) ? float2(0.05, 0.09) : float2(0.035, 0.07);
 	// (M3.3 SHADE_WX_B_GATE: from F * P 0.06, ramp to 0.10: puddles within ~3 blocks of the feet lose a ~5 % reflection)
 	if (SHADE_WX_B_GATE_ON(f)) gate = float2(0.06, 0.10);
-	float ssrW = shadeDev(f, SHADE_DEV_WX_NO_SSR_GATE) ? (P > 0.02 ? 1.0 : 0.0) : smoothstep(gate.x, gate.y, F * P);
+	float ssrW = smoothstep(gate.x, gate.y, F * min(P, k));
 	// (M3.3 wet ground) film reflections on up-facing soaked ground, only where the sheen shows them: F x k x gloss from
 	// ShadeLook.water.w (ramp to 1.8x), gloss fading them out on rough films (0.2: 0.88, grass ~0.3: 0.5, >= 0.42: none)
 	float filmW = 0.0;
-	if (film > 0.0 && L.water.w > 0.0 && nf.y > 0.5) filmW = smoothstep(L.water.w, L.water.w * 1.8, F * film * saturate((0.42 - rough) * 4.0)) * (1.0 - P);
-	ssrW = max(ssrW, filmW);
+	if (film > 0.0 && L.water.w > 0.0 && nf.y > 0.5) filmW = smoothstep(L.water.w, L.water.w * 1.8, F * min(film, k) * saturate((0.42 - rough) * 4.0)) * (1.0 - P);
+	// Rough, low-coverage soil and grass see the diffuse sky instead of paying for a sharp reflection.
+	ssrW = max(ssrW, filmW) * smoothstep(0.41, 0.60, k); // allow for half-precision rounding of the 40% soil cap
+	if (shadeDev(f, SHADE_DEV_WX_NO_SSR_GATE) && P > 0.02) ssrW = 1.0;
 #ifdef SHADE_PUDDLE_QUAD
-	// quadPuddle first: lanes of a quad without puddles may have returned above, and shuffles must not read them
-	if ((quadPuddle || quadFilm) && shadeWxQuadMax(ssrW) > 0.0 && in.histOk && in.prevExposure > 0.0 && !shadeDev(f, SHADE_DEV_WX_NO_SSR)) { // quad-uniform (quadPuddle, histOk, prevExposure, dev: per frame)
+	bool trace = quad_any(ssrW > 0.0);
 #else
-	if (ssrW > 0.0 && in.histOk && in.prevExposure > 0.0 && !shadeDev(f, SHADE_DEV_WX_NO_SSR)) {
+	bool trace = ssrW > 0.0;
 #endif
-		// (M3.3: a film's rougher reflection is smeared along the screen's vertical, the plane of incidence of a floor)
-		float streak = filmW > 0.0 ? 0.014 * saturate(rough * 3.3) * (1.0 - P) : 0.0;
-		float4 hit = shadeWxHistSsr(in.p, r, in.pixel, SHADE_PUDDLE_DIST, in.prevExposure, f, L, hist, histDepth, streak);
+	if (trace && in.histOk && in.prevExposure > 0.0 && !shadeDev(f, SHADE_DEV_WX_NO_SSR)) {
+		float4 hit = shadeWxHistSsr(in.p, r, in.pixel, SHADE_PUDDLE_DIST, in.prevExposure, f, L, hist, histDepth);
 		hitC = hit.rgb;
 		wHit = hit.w * ssrW;
 	}
@@ -635,6 +656,11 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	float moonSeen = moonCap > 0.0 ? shadeGlintClouds(f.lightDirWorld.xyz, L, dome) : 1.0;
 	float3 refl = float3(0.0);
 	if (wHit < 1.0) {
+		// A missed ray in a dark pit should not see the full overcast sky. Use the surface skylight and the
+		// already shaded ground as a proxy for enclosure. Actual geometry hits retain their own brightness.
+		float ambient = max(shadeLuma(f.ambientSky.rgb), 1e-5);
+		float ground = smoothstep(0.001, 0.015, shadeLuma(radiance) / ambient);
+		open *= mix(0.25, 1.0, smoothstep(0.93, 1.0, float(in.sky)) * ground);
 		float moonDisc = moonCap > 0.0 && P > 0.0 ? moonSeen * float(in.shadow) * P * (1.0 - smoothstep(-0.22, -0.10, f.sunDirWorld.w)) : 0.0;
 		refl = blur < 1.0 ? shadeWxSkyRefl(r, in.prevExposure, in.histOk && P > 0.0, f, L, lut, lutS, hist, histDepth, moonDisc) : float3(0.0);
 		refl = mix(refl, float3(f.ambientSky.rgb) * 1.1, blur) * open;
@@ -654,7 +680,6 @@ static float3 shadeWetShade(float3 radiance, half3 albedo, ShadeWet w, ShadeWetL
 	if (moonCap > 0.0) sunW *= shadeGlintDisc(f) * moonSeen;
 	if (sunW > 0.0) sun = float3(f.sunColor.rgb) * (min(shadeWxGgx(n, v, f.lightDirWorld.xyz, a), moonCap > 0.0 ? moonCap : 60.0) * float(in.shadow)
 		* float(smoothstep(0.3h, 0.8h, in.sky)) * sunW);
-	float k = mix(w.film > 0.0h ? film : float(w.omega) * 0.65 * (1.0 - 0.5 * veg), 1.0, P); // (M3.3: the film's k)
 #ifdef MCOPT_GI
 	if (transmission != nullptr) *transmission = 1.0 - F * k;
 #endif

@@ -1352,7 +1352,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
 		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) wi.nFace = shadeWaterFallNormal(wi, sf, waterWaves);
 #endif
-		// (2.0.1 opt) shadeWaterBelow never reads wi.lit or dlSpec: skip shadeLit2 + dynlights when looking up from underwater!
+		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
 #ifdef SHADE_COLOR_LIGHT
@@ -1389,24 +1389,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(MCOPT_GI) && defined(SHADE_OWN_TRANSLUCENT)
 		if (waterTraced.w > 0.0) wi.lit = max(wi.lit + waterTraced.w * (waterTraced.rgb - waterReplaced), 0.0);
 #endif
-#ifdef SHADE_DYNLIGHT
-		float3 dlSpec = float3(0.0);
-		if (!underBelow && dl.info.x > 0u) {
-			if (n.y > 0.5h) { // the surface seen from above: torchlight on the water body and its glint on the ripples
-				uint2 dlm = shadeDlMask(dl, p);
-				if ((dlm.x | dlm.y) != 0u) {
-					float3 V = -normalize(p - shadeEye(sf.invViewProj)); // toward the eye (view bobbing moves it)
-					float3 dlN = normalize(float3(0.0, 1.0, 0.0) + float3(wi.detail.x, 0.0, wi.detail.y) * 0.35);
-					wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsSpec(dl, dlVis, p, dlN, blockLight, V, 160.0, dlSpec);
-					float fm = 1.0 - saturate(dot(dlN, V));
-					float fm2 = fm * fm;
-					float fres = 0.02 + 0.98 * fm2 * fm2 * fm;
-					dlSpec *= sf.ambientBlock.xyz * (0.25 + 3.0 * fres);
-				}
-			} else {
-				wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
-			}
-		}
+#ifdef SHADE_WATER_DYNLIGHT
+		// Top faces share shadeWaterAbove's finished wave normal, including rain and swell.
+		wi.lights = &dl;
+		wi.lightVis = dlVis;
+		wi.blockLight = blockLight;
+		wi.lightMask = n.y > 0.5h ? shadeDlMask(dl, p) : uint2(0u);
+		if (!underBelow && n.y <= 0.5h && dl.info.x > 0u)
+			wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
 #endif
 		wi.exposure = ex;
 #ifdef MCOPT_HDR
@@ -1436,9 +1426,6 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
 		// (FT2.11) and its white water over the result, lit like the shore's foam (wi.lit is live to the water's end anyway)
 		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) radiance = mix(radiance, wi.lit * 0.55, shadeWaterFallFoam(p, float3(n), waterFootprint, sl.bloom.w, sf));
-#endif
-#ifdef SHADE_DYNLIGHT
-		radiance += dlSpec;
 #endif
 		alpha = 1.0; // the water composited what is behind it from the scene copy
 		if (debug == 7) radiance = float3(saturate(wi.footprint * 4.0), float(waterSprite == 2), saturate(length(p) / 128.0)) / max(ex, 1e-3);

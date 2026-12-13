@@ -38,10 +38,16 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(WeatherEffectRenderer.class)
 abstract class ShadeWeatherRendererMixin {
+	// Let the border calculation see every wet column, then remove only rain before the buffer is sized and filled.
+	@Inject(method = "prepare", at = @At("HEAD"))
+	private void mcopt$hideFallingRain(Vec3 cameraPos, WeatherRenderState renderState, CallbackInfo ci) {
+		if (!renderState.rainColumns.isEmpty() && ShadeWeather.hideRainColumns()) renderState.rainColumns.clear();
+	}
+
 	@Inject(method = "extractRenderState", at = @At("TAIL"))
 	private void mcopt$buildWeatherBorder(ClientLevel level, float partialTicks, Vec3 cameraPos, WeatherRenderState renderState, CallbackInfo ci) {
 		if (!ShadeWeather.ON || renderState.intensity <= 0f
-			|| (renderState.rainColumns.isEmpty() && renderState.snowColumns.isEmpty())) {
+			|| (renderState.snowColumns.isEmpty() && (renderState.rainColumns.isEmpty() || ShadeWeather.hideRainColumns()))) {
 			WeatherBorder.clear();
 			return;
 		}

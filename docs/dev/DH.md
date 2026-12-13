@@ -99,6 +99,25 @@ session, then the median across sessions. Both settings run the same build.
 | water | 13.631 | 13.841 | +0.210, +0.189, +0.255 |
 | sea | 15.762 | 15.954 | +0.210, +0.180, +0.168 |
 
+That table measured the work behind the keys, inside one build, and missed what the code costs by being compiled
+in. The grass's second `shadeLit2` call in the opaque DH fragment raised its registers so much that every DH pixel got
+slower, key on or off: at the shore pose of `WEATHER.md` (1795, 74, −1365, yaw 107, pitch −8, time 1500, clouds frozen
+at 0.6, exposure fixed, uncapped frame rate) upstream main 58f447ac drew a frame in 16.84 ms (median of three
+launches; 17.80, 16.84, 16.77), against 10.59 ms just before #129 was merged, and switching the three keys off left it
+at 18.9 ms in one launch. The grass now derives the blade's light from the up face's own light: `dhGrassLight` adds
+the terms that differ (sun N·L, side ambient, warm fill, the face factor and the blades' sheen) to the face's result,
+which is the second call's result except for the fantasy look's twilight fill.
+
+| Build, same pose | GPU ms per frame, no bow (launches) | Median |
+| --- | --- | ---: |
+| main 58f447ac | 17.80, 16.84, 16.77 | 16.84 |
+| main without the grass block | 10.78, 10.88, 10.88 | 10.88 |
+| this fix | 11.61, 10.80, 10.94, 10.92 | 10.93 |
+
+The grass's look is unchanged: the mean change it makes to the DH grass pixels (on minus off, in one launch for each
+build, four poses) agreed between main and the fix within 0.5 of a display level per channel. The bed read in the
+translucent pass and the shore's lookup cost about 0.3 ms together (main with all three removed: 10.50 ms).
+
 ## Open
 
 - A DH water fragment over another translucent DH surface (ice, the side of a fall) reads that surface's alpha as a

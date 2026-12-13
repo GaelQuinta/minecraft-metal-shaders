@@ -828,28 +828,18 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 			}
 			if (shadeCloudDev(L, SHADE_CLOUD_DEV_NO_FOG)) wc = 0.0;
 			if (wc > 0.0) {
-				float4 cl = shadeCloudsScreen(v, L, R->cloudScreen);
-				if (L.user4.z > 2.5) {
-					float sharp = smoothstep(0.75, 1.0, edge);
+				// Offset screen samples project copies of sharp clouds onto foreground terrain.
+				// Where the dome is unavailable, blend from clear sky at the fog border.
+				float sharp = L.user4.z > 2.5 ? smoothstep(0.75, 1.0, edge) : 1.0;
+				bool useDome = L.clouds1.x > 0.5 && v.y > 0.03;
+				if (sharp > 0.0 || useDome) {
+					float4 cl = shadeCloudsScreen(v, L, R->cloudScreen);
 					if (sharp < 1.0) {
-						float4 soft;
-						if (L.clouds1.x > 0.5 && v.y > 0.03) {
-							soft = shadeCloudsDome(v, L, R->cloudDome);
-						} else {
-							// (2.0.1 opt) 4 cheap bilinear UV-offset taps on cloudScreen instead of 4 full bicubic + mat4 calls (16 -> 4 reads!)
-							float4 cc = L.viewProjNoJitter * float4(v, 0.0);
-							float2 cuv = cc.w > 1e-4 ? saturate(cc.xy / cc.w * 0.5 + 0.5) : float2(0.5);
-							constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
-							const float2 off = float2(0.045, 0.045);
-							soft = 0.25 * (float4(R->cloudScreen.sample(lin, cuv + off, level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv + float2(off.x, -off.y), level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv + float2(-off.x, off.y), level(0.0)))
-								+ float4(R->cloudScreen.sample(lin, cuv - off, level(0.0))));
-						}
-						cl = mix(soft, cl, sharp);
+						if (useDome) cl = mix(shadeCloudsDome(v, L, R->cloudDome), cl, sharp);
+						else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
 					}
+					skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
 				}
-				skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
 			}
 		}
 	}
