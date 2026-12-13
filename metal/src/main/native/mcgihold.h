@@ -72,7 +72,8 @@ static void giHoldRemember(GiPixel *s) {
 }
 // On the preparation worker (giPixelBuild), after giRayPrewarm: those records, built side by side.
 static void giHoldPrewarm(GiPixel *s) {
-	if (giRaySync) return;
+	bool probe = giWarmPrep;
+	if (giRaySync || giWarmStop(probe)) return;
 	os_unfair_lock_lock(&giRememberedLock);
 	int rays = giRememberedRayCount, composes = giRememberedComposeCount;
 	struct { GiRayKernel kernel; GiRayFlags flags; } wanted[GI_HOLD_RECORDS];
@@ -90,6 +91,7 @@ static void giHoldPrewarm(GiPixel *s) {
 		records[i]->flags = wanted[i].flags;
 	}
 	dispatch_apply(rays, DISPATCH_APPLY_AUTO, ^(size_t i) {
+		if (giWarmStop(probe)) return;
 		if (records[i]) @autoreleasepool { giRayBuildVariant(s, records[i]); }
 	});
 	for (int i = 0; i < rays; i++) {
@@ -100,6 +102,7 @@ static void giHoldPrewarm(GiPixel *s) {
 	}
 	free(records);
 	for (int i = 0; i < composes; i++) {
+		if (giWarmStop(probe)) break;
 		bool pending;
 		giComposeRecord(s, keys[i], &pending); // (built at once here: giPreparing)
 	}
@@ -133,16 +136,39 @@ int mc_gipixel_remembered_export(uint64_t *out, int cap) {
 	os_unfair_lock_unlock(&giRememberedLock);
 	return n;
 }
+// Keys become Metal descriptors. Accept only giComposeKey's HDR targets and the rough passes' exact encodings.
+static bool giImportedComposeValid(uint64_t raw) {
+	if (raw > UINT32_MAX) return false;
+	uint32_t key = (uint32_t) raw;
+	if (key == GI_ROUGH_TEMPORAL_KEY || key == GI_ROUGH_SPATIAL_KEY) return true;
+	if (key & GI_ROUGH_COMPOSE_KEY) {
+		if ((key & 31u) & ~9u) return false; // only wet and materials
+		key &= ~GI_ROUGH_COMPOSE_KEY;
+	} else {
+		if ((key & GI_UPSCALE_KEY) == GI_UPSCALE_KEY) return false; // modes 0, 1 and 2
+		key &= ~GI_UPSCALE_KEY;
+	}
+	uint32_t format = key >> 5;
+	return (format == MTLPixelFormatRGBA16Float || format == MTLPixelFormatRG11B10Float) &&
+	       (!atomic_load(&giFrameKnown) || format == atomic_load(&giFrameFormat));
+}
 // The last session's, read back before the first preparation; ignored when this session already remembers some.
 void mc_gipixel_remembered_import(const uint64_t *in, int n) {
+	if (!in || n > 64) return;
 	os_unfair_lock_lock(&giRememberedLock);
 	if (!giRememberedRayCount && !giRememberedComposeCount)
 		for (int i = 0; i < n; i++) {
-			if (in[2 * i] == GI_WARM_COMPOSE) {
-				if (giRememberedComposeCount < GI_HOLD_COMPOSES) giRememberedComposes[giRememberedComposeCount++] = (uint32_t) in[2 * i + 1];
-			} else if (in[2 * i] <= GI_CACHE_KERNEL && giRememberedRayCount < GI_HOLD_RECORDS) {
-				giRememberedRays[giRememberedRayCount].kernel = (GiRayKernel) in[2 * i];
-				giRememberedRays[giRememberedRayCount].flags = in[2 * i + 1];
+			uint64_t kernel = in[2 * i], flags = in[2 * i + 1];
+			bool duplicate = false;
+			for (int j = 0; j < i && !duplicate; j++) duplicate = in[2 * j] == kernel && in[2 * j + 1] == flags;
+			if (duplicate) continue;
+			if (kernel == GI_WARM_COMPOSE) {
+				if (giRememberedComposeCount < GI_HOLD_COMPOSES && giImportedComposeValid(flags))
+					giRememberedComposes[giRememberedComposeCount++] = (uint32_t) flags;
+			} else if (kernel <= GI_CACHE_KERNEL && giRememberedRayCount < GI_HOLD_RECORDS) {
+				if (flags >= (1ull << 36) || giRayVariantFlags((GiRayKernel) kernel, flags) != flags) continue;
+				giRememberedRays[giRememberedRayCount].kernel = (GiRayKernel) kernel;
+				giRememberedRays[giRememberedRayCount].flags = flags;
 				giRememberedRayCount++;
 			}
 		}

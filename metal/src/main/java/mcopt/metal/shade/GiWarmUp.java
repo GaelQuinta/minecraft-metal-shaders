@@ -28,7 +28,7 @@ public final class GiWarmUp {
 	static final String KEY = "mcopt.shade.ptgi.test.warmup";
 	/**
 	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), on by
-	 * default: read before the first compile of a session, written back only when pipelines were added to it, a few seconds
+	 * default: opened in the background at the first compile, written back only when pipelines were added to it, a few seconds
 	 * after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's hash, the GPU and the OS
 	 * build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that cannot be read is
 	 * replaced.
@@ -40,7 +40,8 @@ public final class GiWarmUp {
 	 * false: every slot, no gate, as before.
 	 */
 	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
-	private static boolean configured, lowered, titleTried, archiveTried, archiveOpen;
+	private static boolean configured, lowered, titleTried, archiveTried;
+	private static volatile boolean archiveOpen;
 
 	private GiWarmUp() {}
 
@@ -51,6 +52,7 @@ public final class GiWarmUp {
 		static final MethodHandle WARM = handle("mc_gipixel_warm", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT)),
 			STATUS = handle("mc_gipixel_warm_status", FunctionDescriptor.ofVoid(JAVA_LONG)),
 			RESET = handle("mc_gipixel_warm_reset", FunctionDescriptor.ofVoid()),
+			CANCEL = handle("mc_gipixel_warm_cancel", FunctionDescriptor.ofVoid()),
 			QOS = handle("mc_gipixel_pipeline_qos", FunctionDescriptor.ofVoid(JAVA_INT)),
 			ALSO = handle("mc_gipixel_warm_also", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			ARCHIVE_OPEN = handle("mc_gipixel_archive_open", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)),
@@ -71,7 +73,9 @@ public final class GiWarmUp {
 
 	// ---- progress, said on screen (never silent) -----------------------------------------------------------------------
 	/** The warm-up's state as the report thread last read it: running, built, of total, failed; and when it ended. */
-	private static volatile boolean running, high;
+	private static volatile boolean running, stopping, high;
+	private static boolean cancelled = true;
+	private static long runId;
 	private static volatile int built, total, failedCount;
 	private static volatile long endedNs, lastTracedNs, lastWorldNs;
 	private static boolean failureShown;
@@ -94,7 +98,7 @@ public final class GiWarmUp {
 
 	/** "preparing shaders 120 of 195", or "" when nothing is being prepared. */
 	static String progressText() {
-		if (!running) return "";
+		if (!running || stopping) return "";
 		return total > 0 ? String.format(Locale.ROOT, ShadeLang.t("preparando sombreadores %d de %d", "preparing shaders %d of %d"), built, total)
 			: ShadeLang.t("preparando sombreadores", "preparing shaders");
 	}
@@ -246,17 +250,17 @@ public final class GiWarmUp {
 	 */
 	public static void soon(Runnable task) {
 		neededNow(true);
+		Runnable counted = () -> {
+			try {
+				task.run();
+			} finally {
+				neededNow(false);
+			}
+		};
 		try {
-			SOON.execute(() -> {
-				try {
-					task.run();
-				} finally {
-					neededNow(false);
-				}
-			});
+			SOON.execute(counted);
 		} catch (Throwable t) {
-			neededNow(false);
-			task.run();
+			counted.run();
 		}
 	}
 
@@ -444,7 +448,7 @@ public final class GiWarmUp {
 				when, (now - base) / 1e9, screenClosedNs != 0 ? String.format(Locale.ROOT, "%+.1f", (screenClosedNs - base) / 1e9) : "-", at.apply(u[7]), at.apply(u[8]), at.apply(u[9]),
 				gate != 0 ? String.format(Locale.ROOT, "%+.1f", (gate - base) / 1e9) : "-", (int) u[1], (int) u[2], (int) u[3],
 				Math.max(0, (int) (u[1] + u[2] + u[3] - u[10])), at.apply(u[4]), at.apply(u[5]), at.apply(u[6]),
-				st[0] == 1 ? "running" : st[0] == 0 ? "none" : "done", (int) (st[4] + st[5]), (int) st[3],
+				st[0] == 1 ? "running" : st[0] == 0 ? "none" : st[0] == 4 ? "cancelled" : "done", (int) (st[4] + st[5]), (int) st[3],
 				mcopt.metal.shade.terrain.ShadeTerrain.builtCount(), mcopt.metal.shade.terrain.ShadeTerrain.builtMs()));
 			double[] p = new double[8];
 			try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -465,8 +469,8 @@ public final class GiWarmUp {
 	 * QoS (inWorld), and one for settings changed meanwhile starts once the last has ended; a failure is said once on the
 	 * action bar. What is being prepared meanwhile is the progress bar's (progressBar).
 	 */
-	static void worldFrame() {
-		inWorld();
+	static synchronized void worldFrame() {
+		if (stopping) return;
 		if (pending != null && !running) startPending(); // (the settings changed while the last warm-up ran)
 		var mc = net.minecraft.client.Minecraft.getInstance();
 		if (mc.player == null) return;
@@ -495,7 +499,7 @@ public final class GiWarmUp {
 	public static void progressBar(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
 		try {
 			long now = System.nanoTime();
-			if (!ShadePathGi.running() || failed() || ShadePathGi.failed() || net.minecraft.client.Minecraft.getInstance().player == null) {
+			if (stopping || !ShadePathGi.running() || failed() || ShadePathGi.failed() || net.minecraft.client.Minecraft.getInstance().player == null) {
 				barShown = false;
 				barFadeNs = 0;
 				return;
@@ -550,17 +554,23 @@ public final class GiWarmUp {
 	private static final int BAR_WIDTH = 182, BAR_HEIGHT = 6;
 
 	/**
-	 * ShadePathGi.frame, every world frame (path tracing on or off): the warm-up's rest at the low QoS. The report thread
+	 * ShadePathGi.frame, every enabled world frame: the warm-up's rest at the low QoS. The report thread
 	 * raises it again once no world frame has been drawn for a second (a loading screen, the title screen).
 	 */
-	static void inWorld() {
+	static synchronized void inWorld() {
+		cancelled = false;
 		lastWorldNs = System.nanoTime();
 		if (firstWorldNs == 0) firstWorldNs = lastWorldNs;
 		if (high) priority(false);
 	}
 
 	/** PathGiTitleScreenMixin, every title-screen frame: one small line top left while the warm-up runs, and after it a while. */
-	public static void titleLine(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
+	public static synchronized void titleLine(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
+		if (!ShadePathGi.enabled() || !on()) {
+			cancel();
+			return;
+		}
+		if (stopping) return;
 		if (running) priority(true); // (back at the title screen: the rest at the high QoS again)
 		if (pending != null && !running) startPending();
 		String text;
@@ -577,7 +587,7 @@ public final class GiWarmUp {
 	}
 
 	/** Before a preparation or a warm-up: the preparation queue's QoS, utility with the warm-up on (once it changes). */
-	static void configure() throws Throwable {
+	static synchronized void configure() throws Throwable {
 		if (!archiveTried && Live.b(ARCHIVE, true)) openArchive();
 		// the first frame's set (mcgihold.h, giFrameSet): these settings, the last session's at them read once
 		int features = features();
@@ -613,11 +623,12 @@ public final class GiWarmUp {
 	}
 
 	/** PathGiTitleScreenMixin: the title screen opened. The first time, with path tracing on and able to run, a warm-up. */
-	public static void titleScreen() {
+	public static synchronized void titleScreen() {
 		if (titleTried) return;
 		titleTried = true;
 		try {
-			if (!ShadeExperimental.PTGI || !Shade.ENABLED || !ShadeCompile.PARALLEL || !on() || !ShadePathGi.enabled()) return;
+			if (!ShadeExperimental.PTGI || !Shade.ENABLED || !ShadeCompile.PARALLEL || !on() || !ShadePathGi.enabled() || running) return;
+			cancelled = false;
 			priority(true); // (nothing on the title screen needs the frame time)
 			int features = features();
 			start(0, "at the title screen", features, alsoSets(features));
@@ -631,24 +642,46 @@ public final class GiWarmUp {
 	/** Settings met while a warm-up ran that it was not for: started once it has ended (render thread), the latest only. */
 	private static volatile int[] pending;
 
+	/** Hide the old run immediately. Its reporter owns running until native teardown has finished. */
+	static synchronized void cancel() {
+		if (cancelled) return;
+		cancelled = true;
+		pending = startedFor = null;
+		built = total = failedCount = 0;
+		endedNs = lastTracedNs = 0;
+		failureShown = barShown = false;
+		barFill = 0;
+		barLine = "";
+		barPrepNs = barFadeNs = 0;
+		priority(false);
+		if (running && !stopping) {
+			stopping = true;
+			try {
+				Native.CANCEL.invokeExact();
+			} catch (Throwable t) {
+				// The reporter still waits for the native run to drain.
+			}
+		}
+		mcopt.metal.shade.terrain.ShadeTerrain.cancelGiPrewarm();
+	}
+
 	/**
-	 * ShadePixelGi.prepare: path tracing starts in a world (entered with it on, or switched on). A warm-up for the same
-	 * settings is left alone, running or finished (switching path tracing off and on restarts nothing); one for other
-	 * settings is started, after the running one if one runs (the new list is then mostly cache hits, a few milliseconds
-	 * each: simpler and as safe as cancelling the rest of the old one). Never throws.
+	 * ShadePixelGi.prepare: reuse a warm-up for the same settings unless it was cancelled. A request received while
+	 * the old workers drain starts on the next frame after they finish, even if its settings are identical.
 	 */
-	static void started(long ctx) {
+	static synchronized void started(long ctx) {
 		try {
-			if (!on()) return;
+			if (!ShadePathGi.enabled() || !on()) return;
+			cancelled = false;
 			int features = features();
 			int[] also = alsoSets(features);
 			int[] key = key(features, also);
 			if (running) {
-				pending = java.util.Arrays.equals(key, startedFor) ? null : key;
+				pending = stopping || !java.util.Arrays.equals(key, startedFor) ? key : null;
 				return;
 			}
+			pending = null;
 			if (java.util.Arrays.equals(key, startedFor)) return; // (finished for these settings: nothing to do)
-			Native.RESET.invokeExact(); // (a finished warm-up was for the settings then; this one is for the settings now)
 			start(ctx, "as path tracing starts", features, also);
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
@@ -663,19 +696,21 @@ public final class GiWarmUp {
 	}
 
 	/** Render thread, once the warm-up has ended: the one for the settings met meanwhile (the device the system's). */
-	private static void startPending() {
+	private static synchronized void startPending() {
+		if (running || !ShadePathGi.enabled() || !on()) return;
 		int[] key = pending;
 		pending = null;
 		if (key == null || java.util.Arrays.equals(key, startedFor)) return;
 		try {
-			Native.RESET.invokeExact();
 			start(0, "for the settings changed meanwhile", key[0], java.util.Arrays.copyOfRange(key, 1, key.length));
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no warm-up: " + t);
 		}
 	}
 
-	private static void start(long ctx, String when, int features, int[] also) throws Throwable {
+	private static synchronized void start(long ctx, String when, int features, int[] also) throws Throwable {
+		if (running || !ShadePathGi.enabled() || !on()) return;
+		Native.RESET.invokeExact();
 		configure();
 		Native.WARM_GATE.invokeExact(Live.b(GATE, true) ? 1 : 0);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
@@ -690,40 +725,69 @@ public final class GiWarmUp {
 		}
 		if (started == 0) return; // (one is running, or this GPU cannot trace)
 		startedFor = key(features, also);
-		long t0 = System.nanoTime();
+		long id = ++runId, t0 = System.nanoTime();
 		built = failedCount = total = 0;
+		endedNs = 0;
+		failureShown = stopping = cancelled = false;
 		running = true;
-		Thread t = new Thread(() -> report(when, t0), "mcopt-ptgi-warmup");
+		Thread t = new Thread(() -> report(id, when, t0), "mcopt-ptgi-warmup");
 		t.setDaemon(true);
 		t.setPriority(Thread.MIN_PRIORITY);
 		t.start();
 	}
 
-	/** Waits for the warm-up and logs one line (the thread ends with it). */
-	private static void report(String when, long t0) {
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long out = stack.nmalloc(8, 6 * 8);
-			double[] s = new double[6];
-			do {
+	/** Only a terminal native state lets another run start. An interrupt or a slow compiler is not completion. */
+	private static void report(long id, String when, long t0) {
+		double[] s = new double[6];
+		boolean warned = false;
+		for (;;) {
+			try {
 				Thread.sleep(250);
-				if (System.nanoTime() - lastWorldNs > 1_000_000_000L) priority(true); // (no world frame: a loading or the title screen)
+			} catch (InterruptedException ignored) {
+				// Still responsible for this run.
+			}
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				long out = stack.nmalloc(8, 6 * 8);
 				Native.STATUS.invokeExact(out);
 				for (int i = 0; i < 6; i++) s[i] = MemoryUtil.memGetDouble(out + 8L * i);
-				total = (int) s[3];
-				built = (int) s[4] + (int) s[5];
-			} while (s[0] == 1 && System.nanoTime() - t0 < 600_000_000_000L);
-			failedCount = (int) s[5];
-			running = false;
-			endedNs = System.nanoTime();
-			if (s[5] > 0) System.err.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: ERROR: %d of %d pipelines failed to build (each named above): path tracing runs without the features that need them",
-				(int) s[5], (int) s[3]));
-			System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: warm-up %s %s in %.1f s (tracer preparation %.1f s, %d of %d later pipelines%s)",
-				when, s[0] == 1 ? "still running" : "done", s[2] / 1e3, s[1] / 1e3, (int) s[4], (int) s[3],
-				s[5] > 0 ? ", " + (int) s[5] + " failed" : ""));
-		} catch (Throwable e) {
-			// (only the log line is lost)
+			} catch (Throwable t) {
+				continue; // retry the status read without releasing the run
+			}
+			synchronized (GiWarmUp.class) {
+				if (id != runId || !running) return;
+				long now = System.nanoTime();
+				boolean stopped = stopping || s[0] == 4;
+				if (!stopped) {
+					total = (int) s[3];
+					built = (int) s[4] + (int) s[5];
+				}
+				if (s[0] != 2 && s[0] != 3 && s[0] != 4) {
+					if (!stopped && now - lastWorldNs > 1_000_000_000L && on() && Live.b(ShadePathGi.KEY, false)) priority(true);
+					if (!warned && now - t0 >= 600_000_000_000L) {
+						warned = true;
+						System.err.println("[mcopt] PTGI shaders: warm-up still running after 600 s, waiting for native cleanup");
+					}
+					continue;
+				}
+				if (stopped) {
+					startedFor = null; // preserve any new pending request
+					total = built = failedCount = 0;
+					endedNs = 0;
+				} else {
+					failedCount = (int) s[5];
+					endedNs = now;
+				}
+				running = false;
+				stopping = false;
+				if (!stopped) {
+					if (failedCount > 0) System.err.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: ERROR: %d of %d pipelines failed to build (each named above): path tracing runs without the features that need them",
+						failedCount, total));
+					System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: warm-up %s done in %.1f s (tracer preparation %.1f s, %d of %d later pipelines%s)",
+						when, s[2] / 1e3, s[1] / 1e3, (int) s[4], total, failedCount > 0 ? ", " + failedCount + " failed" : ""));
+				}
+				break;
+			}
 		}
-		running = false;
 		saveArchive();
 	}
 
@@ -731,14 +795,17 @@ public final class GiWarmUp {
 	private static final String FRAME_SET_FILE = "frame-set-v1.txt";
 	private static boolean frameSetRead, frameSetWritten;
 	private static long firstTracedNs, rememberedNs;
+	private static final Object HASH_LOCK = new Object(); // hashing on the archive worker must not block progress or cancellation
 	private static String shaderHash;
 
 	private static String shaderHash() throws Exception {
-		if (shaderHash == null) {
-			byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(ShadePixelGi.shaderSource().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-			shaderHash = java.util.HexFormat.of().formatHex(digest, 0, 8);
+		synchronized (HASH_LOCK) {
+			if (shaderHash == null) {
+				byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(ShadePixelGi.shaderSource().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+				shaderHash = java.util.HexFormat.of().formatHex(digest, 0, 8);
+			}
+			return shaderHash;
 		}
-		return shaderHash;
 	}
 
 	private static java.nio.file.Path frameSetPath() {
@@ -749,6 +816,24 @@ public final class GiWarmUp {
 		return "hash " + shaderHash() + " features " + features + " format " + ShadeConfig.HDR_FORMAT;
 	}
 
+	private static final int MAX_CACHE_TEXT = 64 * 1024;
+
+	/** Bound both the on-disk size and the actual read in case a cache file grows after the size check. */
+	public static String readCacheText(java.nio.file.Path path) throws java.io.IOException {
+		if (!java.nio.file.Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+			|| java.nio.file.Files.size(path) > MAX_CACHE_TEXT) return "";
+		try (var in = java.nio.file.Files.newInputStream(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+			return readCacheText(in);
+		}
+	}
+
+	/** The packaged layout seed has the same limit as a saved file. */
+	public static String readCacheText(java.io.InputStream in) throws java.io.IOException {
+		if (in == null) return "";
+		byte[] data = in.readNBytes(MAX_CACHE_TEXT + 1);
+		return data.length > MAX_CACHE_TEXT ? "" : new String(data, java.nio.charset.StandardCharsets.UTF_8);
+	}
+
 	/**
 	 * Once a session, before the first preparation: what the frames of the last session drew with at the same shaders and
 	 * settings (written by writeFrameSet), handed to the native side, which starts them as soon as the tracer's library is
@@ -757,21 +842,27 @@ public final class GiWarmUp {
 	private static void readFrameSet(int features) {
 		frameSetRead = true;
 		try {
-			java.nio.file.Path p = frameSetPath();
-			if (!java.nio.file.Files.exists(p)) return;
-			java.util.List<String> lines = java.nio.file.Files.readAllLines(p);
-			if (lines.size() < 2 || !lines.get(1).trim().equals(frameSetKey(features))) return;
-			java.util.List<long[]> rows = new java.util.ArrayList<>();
-			for (String line : lines.subList(2, lines.size())) {
-				String[] f = line.trim().split("\\s+");
-				if (f.length == 2) rows.add(new long[] {Long.parseUnsignedLong(f[0]), Long.parseUnsignedLong(f[1])});
+			var lines = readCacheText(frameSetPath()).lines().iterator();
+			if (!lines.hasNext()) return;
+			lines.next(); // comment
+			if (!lines.hasNext() || !lines.next().trim().equals(frameSetKey(features))) return;
+			record Pipeline(long kernel, long flags) {}
+			var rows = new java.util.LinkedHashSet<Pipeline>();
+			while (lines.hasNext() && rows.size() < 64) {
+				String[] f = lines.next().trim().split("\\s+", 3);
+				if (f.length != 2) continue;
+				long kernel = Long.parseUnsignedLong(f[0]);
+				if (kernel != 255 && Long.compareUnsigned(kernel, KERNELS.length) >= 0) continue;
+				rows.add(new Pipeline(kernel, Long.parseUnsignedLong(f[1])));
 			}
-			if (rows.isEmpty() || rows.size() > 64) return;
+			if (rows.isEmpty()) return;
 			try (MemoryStack stack = MemoryStack.stackPush()) {
 				long in = stack.nmalloc(8, rows.size() * 16);
-				for (int i = 0; i < rows.size(); i++) {
-					MemoryUtil.memPutLong(in + 16L * i, rows.get(i)[0]);
-					MemoryUtil.memPutLong(in + 16L * i + 8, rows.get(i)[1]);
+				long address = in;
+				for (Pipeline row : rows) {
+					MemoryUtil.memPutLong(address, row.kernel());
+					MemoryUtil.memPutLong(address + 8, row.flags());
+					address += 16;
 				}
 				Native.REMEMBERED_IMPORT.invokeExact(in, rows.size());
 			}
@@ -810,13 +901,23 @@ public final class GiWarmUp {
 		}
 	}
 
-	/** The archive for this shader source, GPU and OS build (mcgiarchive.h), once a session. Logs what it found. */
+	private static final java.util.concurrent.ScheduledExecutorService ARCHIVE_WORKER = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+		Thread t = new Thread(r, "mcopt-ptgi-archive");
+		t.setDaemon(true);
+		t.setPriority(Thread.MIN_PRIORITY);
+		return t;
+	});
+
+	/** Open once on the same worker that flushes the archive. Compiles can proceed while the file is being read. */
 	private static void openArchive() {
 		archiveTried = true;
+		ARCHIVE_WORKER.execute(GiWarmUp::openArchiveOnWorker);
+	}
+
+	private static void openArchiveOnWorker() {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
-			byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(ShadePixelGi.shaderSource().getBytes(java.nio.charset.StandardCharsets.UTF_8));
-			String hash = java.util.HexFormat.of().formatHex(digest, 0, 8);
-			String dir = net.fabricmc.loader.api.FabricLoader.getInstance().getGameDir().resolve("mcopt-cache").resolve("ptgi").toString();
+			String hash = shaderHash();
+			String dir = frameSetPath().getParent().toString();
 			int r = (int) Native.ARCHIVE_OPEN.invokeExact(MemoryUtil.memAddress(stack.UTF8(dir)), MemoryUtil.memAddress(stack.UTF8(hash)));
 			archiveOpen = r != 0;
 			if (r == 0 || detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
@@ -834,25 +935,21 @@ public final class GiWarmUp {
 	 * still being freed in the background (mc_gipixel_free), whose last builds add to it. Never throws.
 	 */
 	static synchronized void saveArchive() {
-		if (!archiveOpen || saveScheduled) return;
+		if (!archiveTried || saveScheduled) return;
 		saveScheduled = true;
-		Thread t = new Thread(() -> {
+		ARCHIVE_WORKER.schedule(() -> {
 			try {
-				Thread.sleep(3000);
 				synchronized (GiWarmUp.class) {
 					saveScheduled = false;
+					if (!archiveOpen || running) return; // (its end asks again)
 				}
-				if (running) return; // (its end asks again)
 				int unused = (int) Native.FREES_WAIT.invokeExact(30_000);
 				int added = (int) Native.ARCHIVE_SAVE.invokeExact();
 				if (added > 0 && detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
 			} catch (Throwable e) {
 				// (the archive is only a cache)
 			}
-		}, "mcopt-ptgi-archive");
-		t.setDaemon(true);
-		t.setPriority(Thread.MIN_PRIORITY);
-		t.start();
+		}, 3, java.util.concurrent.TimeUnit.SECONDS);
 	}
 
 	/** A knob as the session will use it: the player's value, else the quality level's, else the reader's default. */
@@ -887,8 +984,8 @@ public final class GiWarmUp {
 
 	/**
 	 * The settings a warm-up also lists the pipelines of, after the current ones (mc_gipixel_warm_also), most likely first
-	 * (12 December 2026; the native list keeps this order): the young paths the other way (the page's Catch-up rays, off by
-	 * default), so that turning that row on or off builds nothing in front of the player, the compute filter's skipping
+	 * (12 December 2026; the native list keeps this order): the young paths the other way (the page's Catch-up rays),
+	 * so that turning that row on or off builds nothing in front of the player, the compute filter's skipping
 	 * kernels included (those the render thread would otherwise build); the other quality levels, the nearest first (the
 	 * higher of two as near), so that switching level finds its pipelines built; and last, only in a development build or
 	 * while an A/B binding has a key (GiTestKey.abBound), the light cache, shared bounces and the young clamp each the other
@@ -925,6 +1022,8 @@ public final class GiWarmUp {
 		} catch (NumberFormatException ignored) {
 		}
 		boolean portals = Live.b("mcopt.shade.ptgi.portals", true) && Live.b("mcopt.shade.ptgi.windowSun", true);
+		boolean cache = Boolean.parseBoolean(knob(GiBudget.LIGHT_CACHE, "false"));
+		int young = ShadePixelGi.youngPaths(knob(GiBudget.CATCH_UP, ""));
 		return (actors ? 1 : 0) | (actors && moving && feature(GiBudget.ENTITIES) ? 1 << 1 : 0) | (materials ? 1 << 2 : 0)
 			| (feature(GiBudget.HIGHLIGHTS) ? 1 << 3 : 0) | (water ? 1 << 4 : 0) | (water && feature(GiBudget.GLASS) ? 1 << 5 : 0) | (player ? 1 << 6 : 0)
 			| (feature(GiBudget.ROUGH) ? 1 << 7 : 0) | (Boolean.parseBoolean(knob(GiBudget.POLISHED, "false")) ? 1 << 8 : 0)
@@ -932,11 +1031,11 @@ public final class GiWarmUp {
 			| (feature(GiBudget.LOOK_CLOUD_SUN) ? 1 << 12 : 0) | (Live.b(GiTestKey.LIGHT_MEMORY, false) ? 1 << 13 : 0) | (Math.round(4 * samples) == 4 ? 1 << 14 : 0)
 			| (!scale.equals("100") ? 1 << 15 : 0) | (Live.b(ShadePixelGi.LEAF_LIGHT, false) ? 1 << 16 : 0)
 			| (Live.b(ShadePixelGi.LOOK_EMITTERS, true) ? 1 << 17 : 0) | (portals && Live.b("mcopt.shade.ptgi.windowSunCache", true) ? 1 << 18 : 0)
-			| (ShadePixelGi.youngPaths() & 3) << 19 | (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 1 << 21 : 0) | (ShadePixelGi.youngPrior() > 0 ? 1 << 22 : 0)
+			| (young & 3) << 19 | (Live.b(ShadePixelGi.YOUNG_CLAMP, true) ? 1 << 21 : 0) | (ShadePixelGi.youngPrior() > 0 ? 1 << 22 : 0)
 			| (feature(GiBudget.BOUNCE_REUSE) ? 1 << 23 : 0) | (water && Live.b(GiTestKey.MIRROR_MOBS, true) ? 1 << 24 : 0)
 			| (water && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 1 << 25 : 0) | (Live.b(ShadePixelGi.PANE_LIGHT, true) ? 1 << 26 : 0)
-			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) ? 1 << 27 : 0)
-			| (Live.b(ShadePixelGi.LIGHT_CACHE, false) && ShadePixelGi.lightCacheBounce() ? 1 << 28 : 0)
+			| (cache ? 1 << 27 : 0)
+			| (cache && Live.b(ShadePixelGi.LIGHT_CACHE_BOUNCE, cache) ? 1 << 28 : 0)
 			| (ShadePixelGi.bounceScale() < 100 ? 1 << 29 : 0);
 	}
 }

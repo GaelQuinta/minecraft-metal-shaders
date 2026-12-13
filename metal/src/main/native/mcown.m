@@ -847,7 +847,11 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 		ownWarm[slot].key = k;
 		atomic_store(&ownWarm[slot].state, 0);
 	}
-	int state = slot < 0 ? 1 : atomic_load(&ownWarm[slot].state);
+	if (slot < 0) {
+		os_unfair_lock_unlock(&ownWarmLock);
+		return true; // No worker owns this key. Leave *built nil for the normal compile.
+	}
+	int state = atomic_load(&ownWarm[slot].state);
 	if (state == 0) atomic_store(&ownWarm[slot].state, 1);
 	os_unfair_lock_unlock(&ownWarmLock);
 	if (state != 0) {
@@ -1200,11 +1204,14 @@ int mco_shade_seen_export(int *out, int cap) {
 	return n;
 }
 // Layouts remembered from earlier sessions or shipped as a seed (the layout above), added to those met so far so that the
-// prewarm builds their twins before they are met. Unknown or stale ones only cost a pipeline nobody draws with.
+// prewarm builds their twins before they are met. Accept only the plain HDR layouts in the seed.
 void mco_shade_seen_import(const int *in, int n) {
+	if (!in || n > 64) return;
 	for (int i = 0; i < n; i++) {
 		const int *o = in + 8 * i;
-		if (o[0] != 1 || o[7] != 1) continue;
+		if (o[0] != 1 || o[7] != 1 || (o[1] != 115 && o[1] != 92) || o[2] || o[3] || o[4] || o[5] != 252) continue;
+		int kind = o[6] & ~0x80000;
+		if (kind != 0x40800 && kind != 0x40801 && kind != 0x40403 && kind != 0x40003) continue;
 		OwnSeen k;
 		memset(&k, 0, sizeof k);
 		k.colorCount = 1;

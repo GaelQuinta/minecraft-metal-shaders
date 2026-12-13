@@ -468,6 +468,9 @@ final class ShadeGiMaterials {
 			}
 		});
 	}
+	static boolean glassSound(BlockState s) {
+		return s.getSoundType() == SoundType.GLASS;
+	}
 	private static int moddedGlassKind(BlockState s) {
 		Block block = s.getBlock();
 		boolean pane = block instanceof CrossCollisionBlock && !(block instanceof net.minecraft.world.level.block.FenceBlock);
@@ -490,7 +493,7 @@ final class ShadeGiMaterials {
 		} catch (RuntimeException unavailable) {
 			any = false;
 		}
-		boolean looks = !s.canOcclude() && s.getSoundType() == SoundType.GLASS && s.getLightEmission() == 0 && any && !solid;
+		boolean looks = !s.canOcclude() && glassSound(s) && s.getLightEmission() == 0 && any && !solid;
 		return tagged || looks ? (pane ? 2 : 1) | (translucent ? 4 : 0) : 0;
 	}
 

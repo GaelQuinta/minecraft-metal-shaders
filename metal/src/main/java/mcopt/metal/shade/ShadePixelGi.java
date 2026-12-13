@@ -440,10 +440,24 @@ public final class ShadePixelGi {
 	 * leaves the preset's budget in charge; to switch them off set the budget to off). Nothing set: off.
 	 */
 	static int youngPaths() {
-		if ("off".equals(Live.s(YOUNG_BUDGET, null))) return 0;
+		return youngPaths(Live.s(YOUNG_BUDGET, null), Live.f(YOUNG_BUDGET, Float.NaN));
+	}
+
+	// The warm-up also predicts levels whose budget has not been applied to the live properties yet.
+	static int youngPaths(String budget) {
+		float value = Float.NaN;
+		try {
+			if (budget != null && !budget.isEmpty() && !"off".equalsIgnoreCase(budget)) value = Float.parseFloat(budget);
+		} catch (NumberFormatException ignored) {
+		}
+		return youngPaths(budget, value);
+	}
+
+	private static int youngPaths(String budget, float value) {
+		if ("off".equalsIgnoreCase(budget)) return 0;
 		int mode = Live.b(YOUNG_PATHS, false) ? 3 : Math.max(0, Math.min(3, Live.i(YOUNG_PATHS, 0)));
 		if (mode != 0) return mode;
-		return Float.isNaN(Live.f(YOUNG_BUDGET, Float.NaN)) ? 0 : 3;
+		return Float.isNaN(value) ? 0 : 3;
 	}
 	// The compute filter answers a lamp placed, removed or switched by its share of each receiver's light
 	// (PTGI_ISOLATION.md, test switches). Off by default.

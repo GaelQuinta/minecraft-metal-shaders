@@ -472,7 +472,7 @@ final class ShadeChunkGi {
 	}
 	// Another mod's glass that is not a full cube (a glass slab, a pane that is no cross-connecting block): see-through, no body.
 	static boolean glassLike(BlockState s) {
-		return (!s.canOcclude() && s.getSoundType() == SoundType.GLASS) || s.is(ShadeGiMaterials.GLASS_PANES);
+		return (!s.canOcclude() && ShadeGiMaterials.glassSound(s)) || s.is(ShadeGiMaterials.GLASS_PANES);
 	}
 	// Without the random offset and cut to the block's own cell (a piston head's arm reaches into its base).
 	private static VoxelShape inCell(BlockState s, VoxelShape shape) {

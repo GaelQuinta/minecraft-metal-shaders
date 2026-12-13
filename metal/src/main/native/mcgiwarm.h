@@ -181,10 +181,30 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	return n;
 }
 
-// The last warm-up's outcome (mc_gipixel_warm_status): 0 none, 1 running, 2 done, 3 done with failures.
+// The last warm-up's outcome: 0 none, 1 running (including teardown), 2 done, 3 done with failures, 4 cancelled.
+// Serialize acquisition, cancellation and terminal publication. No compilation or teardown under this lock.
+static os_unfair_lock giWarmLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic int giWarmState;
-static double giWarmPrepareMs, giWarmTotalMs;
+static _Atomic bool giWarmCancelled;
+static _Atomic double giWarmPrepareMs, giWarmTotalMs;
 static _Atomic int giWarmBuilt, giWarmFailed, giWarmRecords;
+
+static inline bool giWarmStop(bool probe) {
+	return probe && atomic_load(&giWarmCancelled);
+}
+void mc_gipixel_warm_cancel(void) {
+	os_unfair_lock_lock(&giWarmLock);
+	if (atomic_load(&giWarmState) == 1) atomic_store(&giWarmCancelled, true);
+	os_unfair_lock_unlock(&giWarmLock);
+}
+static void giWarmFinish(uint64_t start, bool failed) {
+	os_unfair_lock_lock(&giWarmLock);
+	bool cancelled = atomic_load(&giWarmCancelled);
+	if (failed && !cancelled) atomic_store(&giWarmFailed, 1);
+	atomic_store(&giWarmTotalMs, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6);
+	atomic_store(&giWarmState, cancelled ? 4 : atomic_load(&giWarmFailed) ? 3 : 2);
+	os_unfair_lock_unlock(&giWarmLock);
+}
 
 // The pipelines the game builds on the render thread the first time it meets them (the distant band, giFarBandPipeline;
 // the glass mirror's blend), asked for here with the same descriptors so that the render thread finds them in the cache.
@@ -192,19 +212,19 @@ static bool giWarmRenderThreadPipelines(GiPixel *s, uint32_t features, MTLPixelF
 	bool ok = true;
 	bool preparing = giPreparing;
 	giPreparing = true; // (the filter's builds below count render-thread stalls otherwise: this is a worker)
-	if (features & GI_WARM_DISTANT) ok &= giFarBandPipeline(s);
+	if (!atomic_load(&giWarmCancelled) && (features & GI_WARM_DISTANT)) ok &= giFarBandPipeline(s);
 	// The compute filter's young kernels (mcgiyoung.h), built on the first frame that asks for them: the temporal kernel for
 	// each schedule (key bits 2 clamp, 4 prior, 8 skip; detail, a test switch, left out) and the skipping excess kernel.
-	if (features & (GI_WARM_YOUNG_SKIP | GI_WARM_YOUNG_PRIOR)) {
+	if (!atomic_load(&giWarmCancelled) && (features & (GI_WARM_YOUNG_SKIP | GI_WARM_YOUNG_PRIOR))) {
 		int base = (features & GI_WARM_YOUNG_CLAMP ? 2 : 0) | (features & GI_WARM_YOUNG_PRIOR ? 4 : 0);
 		if (base & 4) ok &= giYoungTemporal(s, base) != nil;
-		if (features & GI_WARM_YOUNG_SKIP) {
+		if (!atomic_load(&giWarmCancelled) && (features & GI_WARM_YOUNG_SKIP)) {
 			ok &= giYoungTemporal(s, base | 8) != nil;
-			ok &= giYoungExcessSkip(s) != nil;
+			if (!atomic_load(&giWarmCancelled)) ok &= giYoungExcessSkip(s) != nil;
 		}
 	}
 	// The glass mirror's half-grid upsample with the history's hits (120), below ultra (glassScale 2).
-	if ((features & GI_WARM_GLASS) && (features & GI_WARM_MIRROR_HITS) && !s->glassUpsampleHits) @autoreleasepool {
+	if (!atomic_load(&giWarmCancelled) && (features & GI_WARM_GLASS) && (features & GI_WARM_MIRROR_HITS) && !s->glassUpsampleHits) @autoreleasepool {
 		MTLFunctionConstantValues *values = [[MTLFunctionConstantValues new] autorelease];
 		bool on = true;
 		[values setConstantValue:&on type:MTLDataTypeBool atIndex:120];
@@ -213,13 +233,18 @@ static bool giWarmRenderThreadPipelines(GiPixel *s, uint32_t features, MTLPixelF
 		ok &= s->glassUpsampleHits != nil;
 	}
 	giPreparing = preparing;
+	if (atomic_load(&giWarmCancelled)) return ok;
 	// The light cache's resolve and sizing pipelines (giCacheBuildStart builds them on a worker the first time the switch is on).
 	if (features & GI_WARM_LIGHT_CACHE) @autoreleasepool {
-		id<MTLComputePipelineState> resolve = giCachePipeline(s, @"gi_cache_resolve"), sizer = giCachePipeline(s, @"gi_cache_sizes");
-		ok &= resolve != nil && sizer != nil;
+		id<MTLComputePipelineState> resolve = giCachePipeline(s, @"gi_cache_resolve");
+		ok &= resolve != nil;
 		[resolve release];
+		if (atomic_load(&giWarmCancelled)) return ok;
+		id<MTLComputePipelineState> sizer = giCachePipeline(s, @"gi_cache_sizes");
+		ok &= sizer != nil;
 		[sizer release];
 	}
+	if (atomic_load(&giWarmCancelled)) return ok;
 	if ((features & GI_WARM_WATER) && (features & GI_WARM_GLASS)) @autoreleasepool {
 		NSError *error = nil;
 		id<MTLFunction> fragment = [[s->rayLibrary newFunctionWithName:@"gi_glass_blend"
@@ -252,8 +277,10 @@ void mc_gipixel_warm_qos(int high) {
 static uint32_t giWarmAlso[8];
 static int giWarmAlsoCount;
 void mc_gipixel_warm_also(const uint32_t *sets, int n) {
-	giWarmAlsoCount = n < 0 ? 0 : n > 8 ? 8 : n;
+	os_unfair_lock_lock(&giWarmLock);
+	giWarmAlsoCount = !sets || n < 0 ? 0 : n > 8 ? 8 : n;
 	for (int i = 0; i < giWarmAlsoCount; i++) giWarmAlso[i] = sets[i];
+	os_unfair_lock_unlock(&giWarmLock);
 }
 
 // The first frame's set (mcgihold.h, giFrameSet): listed first.
@@ -274,13 +301,25 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 	@autoreleasepool {
 		id<MTLDevice> device = ctx && ctx->device ? [ctx->device retain] : MTLCreateSystemDefaultDevice();
 		NSString *text = source ? [[NSString alloc] initWithUTF8String:source] : nil;
-		int expected = 0;
-		if (!device || !text || !mcGiDeviceSupported(device) || !atomic_compare_exchange_strong(&giWarmState, &expected, 1)) {
-			if (!expected) atomic_store(&giWarmState, 0);
+		bool valid = device && text && mcGiDeviceSupported(device);
+		os_unfair_lock_lock(&giWarmLock);
+		if (!valid || atomic_load(&giWarmState) != 0) {
+			os_unfair_lock_unlock(&giWarmLock);
 			[device release];
 			[text release];
 			return 0;
 		}
+		uint32_t also[8];
+		int alsoCount = giWarmAlsoCount;
+		memcpy(also, giWarmAlso, sizeof also);
+		atomic_store(&giWarmCancelled, false);
+		atomic_store(&giWarmPrepareMs, 0);
+		atomic_store(&giWarmTotalMs, 0);
+		atomic_store(&giWarmBuilt, 0);
+		atomic_store(&giWarmFailed, 0);
+		atomic_store(&giWarmRecords, 0);
+		atomic_store(&giWarmState, 1);
+		os_unfair_lock_unlock(&giWarmLock);
 		uint64_t *records = calloc(2 * GI_WARM_MAX, sizeof(uint64_t));
 		int count = 0;
 		// first what a first frame at these settings asked for last time (or the census's likeliest), then the rest
@@ -293,34 +332,30 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 			for (int i = 0; i < m; i++) count = giWarmAdd(records, count, (uint32_t) more[2 * i], (GiRayFlags) more[2 * i + 1]);
 		}
 		uint32_t allFeatures = features;
-		for (int a = 0; a < giWarmAlsoCount && records; a++) {
+		for (int a = 0; a < alsoCount && records && !atomic_load(&giWarmCancelled); a++) {
 			uint64_t more[2 * GI_WARM_MAX];
-			int m = mc_gipixel_warm_census(giWarmAlso[a], format, more);
+			int m = mc_gipixel_warm_census(also[a], format, more);
 			for (int i = 0; i < m; i++) count = giWarmAdd(records, count, (uint32_t) more[2 * i], (GiRayFlags) more[2 * i + 1]);
-			allFeatures |= giWarmAlso[a];
+			allFeatures |= also[a];
 		}
 		atomic_store(&giWarmRecords, count + 1); // (and the render thread's pipelines, one task)
-		atomic_store(&giWarmBuilt, 0);
-		atomic_store(&giWarmFailed, 0);
 		uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		giPipelineAsyncAt((qos_class_t) atomic_load(&giWarmQos), ^{
 			@autoreleasepool {
 				char err[4096] = {0};
 				giPreparing = true; // (as the preparation: nothing counted as a render-thread stall)
 				giWarmPrep = true;
-				GiPixel *s = giPixelBuild(device, text, err, sizeof err);
+				GiPixel *s = records && !atomic_load(&giWarmCancelled) ? giPixelBuild(device, text, err, sizeof err) : NULL;
 				giWarmPrep = false;
 				giPreparing = false;
-				giWarmPrepareMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
+				atomic_store(&giWarmPrepareMs, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6);
 				[text release];
-				if (!s || !records) {
-					if (!s) fprintf(stderr, "[mcopt] GI warm-up: %s\n", err);
+				if (!s || atomic_load(&giWarmCancelled)) {
+					if (!atomic_load(&giWarmCancelled)) fprintf(stderr, "[mcopt] GI warm-up: %s\n", records ? err : "cannot allocate records");
 					free(records);
-					[device release];
-					giWarmTotalMs = giWarmPrepareMs;
-					atomic_store(&giWarmFailed, 1);
-					atomic_store(&giWarmState, 3);
 					mc_gipixel_free(s);
+					[device release];
+					giWarmFinish(start, true);
 					return;
 				}
 				// The records off this queue, so that a world's preparation queued behind it does not wait for them: as many at
@@ -334,10 +369,12 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 				__block void (^lane)(void);
 				void (^item)(int) = ^(int i) {
 					@autoreleasepool {
+						if (atomic_load(&giWarmCancelled)) return; // Once registered, always finish and leave the flight.
 						bool ok;
 						// (first the pipelines the render thread would otherwise build itself on a first traced frame)
 						if (i == 0) {
 							ok = giWarmRenderThreadPipelines(s, allFeatures, (MTLPixelFormat)format);
+							if (atomic_load(&giWarmCancelled)) return;
 						} else if (!giFlightBegin((uint32_t) records[2 * (i - 1)], records[2 * (i - 1) + 1])) {
 							ok = true; // (a frame's build has it in flight: not compiled twice)
 							atomic_fetch_add(&giFlightJoined, 1);
@@ -364,12 +401,12 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 					free(records);
 					mc_gipixel_free(s);
 					[device release];
-					giWarmTotalMs = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
-					atomic_store(&giWarmState, atomic_load(&giWarmFailed) ? 3 : 2);
+					giWarmFinish(start, false);
 				};
 				lane = [^{
 					int i;
 					for (;;) {
+						if (atomic_load(&giWarmCancelled)) break; // Even gated lanes must reach finished.
 						// (needed now first: while a frame's build or the preparation is in flight, no new record; again shortly)
 						if (atomic_load(&giWarmGate) && atomic_load(&giUrgentPending) > 0) {
 							dispatch_after(dispatch_time(DISPATCH_TIME_NOW, GI_WARM_GATE_MS * NSEC_PER_MSEC),
@@ -378,6 +415,7 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 						}
 						if ((i = atomic_fetch_add(&next, 1)) >= total) break;
 						item(i);
+						if (atomic_load(&giWarmCancelled)) break;
 						// (the next item at the QoS in effect now: on a fresh dispatch, so a lowered QoS takes hold)
 						if ((qos_class_t) atomic_load(&giWarmQos) != qos_class_self()) {
 							dispatch_async(dispatch_get_global_queue((qos_class_t) atomic_load(&giWarmQos), 0), lane);
@@ -396,17 +434,20 @@ int mc_gipixel_warm(Ctx *ctx, const char *source, uint32_t features, uint32_t fo
 	}
 }
 
-// {state (0 none, 1 running, 2 done, 3 done with failures), preparation ms, total ms, records, built, failed}. Any thread.
+// {state (0 none, 1 running, 2 done, 3 done with failures, 4 cancelled), preparation ms, total ms, records, built, failed}.
 void mc_gipixel_warm_status(double *out) {
+	os_unfair_lock_lock(&giWarmLock);
 	out[0] = atomic_load(&giWarmState);
-	out[1] = giWarmPrepareMs;
-	out[2] = giWarmTotalMs;
+	out[1] = atomic_load(&giWarmPrepareMs);
+	out[2] = atomic_load(&giWarmTotalMs);
 	out[3] = atomic_load(&giWarmRecords);
 	out[4] = atomic_load(&giWarmBuilt);
 	out[5] = atomic_load(&giWarmFailed);
+	os_unfair_lock_unlock(&giWarmLock);
 }
 // A later warm-up may start (path tracing switched on again after the settings changed). Any thread; no-op while running.
 void mc_gipixel_warm_reset(void) {
-	int done = 2, failed = 3;
-	if (!atomic_compare_exchange_strong(&giWarmState, &done, 0)) atomic_compare_exchange_strong(&giWarmState, &failed, 0);
+	os_unfair_lock_lock(&giWarmLock);
+	if (atomic_load(&giWarmState) >= 2) atomic_store(&giWarmState, 0);
+	os_unfair_lock_unlock(&giWarmLock);
 }

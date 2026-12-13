@@ -107,7 +107,6 @@ public final class ShadePathGi {
 	/** ShadeFrameUpdater, every frame: nothing from path tracing reaches the frame loop (an error turns it off, fail). */
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
 		boolean on = false;
-		if (level != null) GiWarmUp.inWorld(); // (a world frame: the warm-up's rest at the low QoS, path tracing on or off)
 		try {
 			on = Live.b(KEY, false);
 			if (quiet && level == quietLevel && on == quietSwitch) { tell(); return; } // (tell says each thing once: it cannot repeat)
@@ -126,12 +125,15 @@ public final class ShadePathGi {
 		if (ShadeExperimental.PTGI_DEV) GiTestCamera.frame(); // (mcopt.shade.ptgi.test.camera, developer aid: -Dmcopt.shade.ptgi.dev=true)
 		tell();
 		if (world != null && world != level) close();
-		if (level == null || !enabled()) {
+		boolean enabled = enabled();
+		if (level == null || !enabled) {
+			if (!enabled) GiWarmUp.cancel(); // Returning to the title with PTGI enabled keeps the warm-up.
 			if (world != null || failed) close();
 			ShadeGiQuality.idle(); // (the quality level's knobs back as found: one boolean while nothing was written)
 			return;
 		}
 		if (failed) return;
+		GiWarmUp.inWorld();
 		// Keep the last scene while an unsupported medium is visible. Dimension changes use a new ClientLevel.
 		boolean supportedDimension = frame.dimension == ShadeFrame.DIM_OVERWORLD || frame.dimension == ShadeFrame.DIM_NETHER
 			|| (frame.dimension == ShadeFrame.DIM_END && mcopt.metal.shade.dims.ShadeDims.on());
@@ -194,6 +196,7 @@ public final class ShadePathGi {
 
 	public static void fail(Throwable cause) {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
+		quietly(GiWarmUp::cancel);
 		close();
 		failed = true;
 		stopped = true;

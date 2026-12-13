@@ -25,7 +25,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import mcopt.metal.MetalBridge;
+import mcopt.metal.shade.GiWarmUp;
 import mcopt.metal.shade.Shade;
 import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeLean;
@@ -176,7 +178,7 @@ public final class ShadeTerrain {
 		}
 		logBuilt(key);
 		frames++;
-		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines();
+		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines(false);
 		else if (PREWARM_PIPELINES && gi) giPrewarmPipelines();
 		if (!said && opaque != 0) {
 			said = true;
@@ -268,8 +270,19 @@ public final class ShadeTerrain {
 		return false;
 	}
 
-	private static volatile boolean giVariant;
-	private static boolean giPrewarmed, giTwinsStarted;
+	private static volatile boolean giVariant, giPrewarmed;
+	private static boolean giTwinsStarted;
+	private static volatile long giGeneration;
+
+	/** Invalidate queued work, leaving already compiled libraries reusable. A running pairing releases its own gate. */
+	public static synchronized void cancelGiPrewarm() {
+		giGeneration++;
+		giVariant = giPrewarmed = giTwinsStarted = giPaired = false;
+		giPairedSeen = giSeenLast = -1;
+		giTracerNs = giGateNs = 0;
+		for (var future : LIBRARIES.values())
+			if (future instanceof GiLibrary library && library.generation != giGeneration) library.cancelQueued();
+	}
 
 	/** (experimental path-traced GI) Whether this frame's terrain stages are the GI variant: only then can a frame capture its guides. */
 	public static boolean giVariant() {
@@ -282,6 +295,7 @@ public final class ShadeTerrain {
 	 * met later while tracing is built in the frame that needs it, as any lean variant is, so the traced history is kept.
 	 */
 	private static boolean giReady(int opaqueBits, int translucentBits) {
+		long generation = giGeneration;
 		if (!giPrewarmed) {
 			giPrewarmed = true;
 			giStart(false, opaqueBits, true);
@@ -302,6 +316,7 @@ public final class ShadeTerrain {
 			giGateWhy = "its stage libraries";
 			return false;
 		}
+		if (generation != giGeneration) return false;
 		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join());
 		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
 		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
@@ -336,30 +351,34 @@ public final class ShadeTerrain {
 	private static void giImportLayouts() {
 		StringBuilder text = new StringBuilder();
 		try {
-			java.nio.file.Path p = giLayoutsPath();
-			if (java.nio.file.Files.exists(p)) text.append(java.nio.file.Files.readString(p)).append('\n');
+			text.append(GiWarmUp.readCacheText(giLayoutsPath())).append('\n');
 		} catch (Throwable t) {
 			// (a cache: nothing remembered)
 		}
-		try {
-			text.append(mcopt.metal.shade.ShadeMsl.resource(GI_LAYOUTS_SEED));
+		try (var in = ShadeMsl.class.getResourceAsStream("/mcopt/shade/" + GI_LAYOUTS_SEED)) {
+			text.append(GiWarmUp.readCacheText(in));
 		} catch (Throwable t) {
 			// (no seed shipped)
 		}
-		java.util.List<int[]> rows = new ArrayList<>();
+		List<int[]> rows = new ArrayList<>();
+		var kinds = new java.util.HashSet<Integer>();
 		int skipped = 0;
-		for (String line : text.toString().split("\n")) {
-			String l = line.trim();
+		var lines = text.toString().lines().iterator();
+		while (lines.hasNext() && rows.size() < 64) {
+			String l = lines.next().trim();
 			if (l.isEmpty() || l.startsWith("#")) continue;
-			String[] f = l.split("\\s+");
+			String[] f = l.split("\\s+", 9);
 			if (f.length != 8) continue;
 			try {
 				int[] r = new int[8];
 				for (int i = 0; i < 8; i++) r[i] = Integer.parseInt(f[i]);
 				// only the colour format this session draws into: another's twins (and the prewarm rounds' pipelines for
 				// them, in every stage variant) only took compile time from the first traced frame (12 December 2026)
-				if (r[1] != mcopt.metal.shade.ShadeConfig.HDR_FORMAT) skipped++;
-				else rows.add(r);
+				int kind = r[6] & ~0x80000;
+				if (r[0] != 1 || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[2] != 0 || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
+				if (kind != 0x40800 && kind != 0x40801 && kind != 0x40403 && kind != 0x40003) continue;
+				if (r[1] != ShadeConfig.HDR_FORMAT) skipped++;
+				else if (kinds.add(r[6])) rows.add(r); // only the draw kind can vary for this format
 			} catch (NumberFormatException e) {
 				// (skipped)
 			}
@@ -444,6 +463,7 @@ public final class ShadeTerrain {
 		// no new layout has come for 3 s, or 20 s after the tracer is ready if the world keeps streaming.
 		boolean late = giTracerNs != 0 && now - giTracerNs > 20_000_000_000L;
 		if (seen != giPairedSeen && !(giPairedSeen >= 0 && late)) {
+			long generation = giGeneration;
 			giPairing = true;
 			int round = seen;
 			long t0 = System.nanoTime();
@@ -453,17 +473,24 @@ public final class ShadeTerrain {
 					// the twins as the traced frames draw them: into the capture targets (mco_shade_prewarm_gi); first each layout's
 					// plain twin, which tracing waits for, then (2) the mirror, water-light and light-volume combinations, which a
 					// frame draws without until they are built (mco_shade_gi_defer), in the background (12 December 2026)
+					if (generation != giGeneration) return;
 					built += (int) shadePrewarmGi.invokeExact(own, opaque, 2);
+					if (generation != giGeneration) return;
 					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 2);
 				} catch (Throwable t) {
 					System.out.println("[mcopt] shade: own terrain's path-tracing pipelines not prebuilt: " + t);
+				} finally {
+					synchronized (ShadeTerrain.class) {
+						if (generation == giGeneration) giPairedSeen = round;
+						giPairing = false;
+					}
 				}
+				if (generation != giGeneration) return;
 				if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines built in the background for %d layouts met: %d in %.1f s",
 					round, built, (System.nanoTime() - t0) / 1e9));
-				giPairedSeen = round;
-				giPairing = false;
 				giExportLayouts();
 				Runnable rest = () -> {
+					if (generation != giGeneration) return;
 					try {
 						long t1 = System.nanoTime();
 						int more = (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 4);
@@ -473,7 +500,7 @@ public final class ShadeTerrain {
 						// (built in the background as met, as before)
 					}
 				};
-				if (!mcopt.metal.shade.ShadeCompile.background(rest)) COMPILER.execute(rest);
+				if (generation == giGeneration && !mcopt.metal.shade.ShadeCompile.background(rest)) COMPILER.execute(rest);
 			};
 			mcopt.metal.shade.GiWarmUp.soon(task); // (the first traced frame waits for these: not behind the pool's backlog)
 			giGateWhy = "its twins being built";
@@ -502,20 +529,39 @@ public final class ShadeTerrain {
 		int key = (translucent ? TRANSLUCENT : 0) | bits;
 		CompletableFuture<Long> f = LIBRARIES.get(key);
 		if (f != null) return f;
-		// whoever takes the claim compiles it, once: the background task, or giNow in a frame that needs it first
-		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicBoolean());
-		CompletableFuture<Long> mine = new CompletableFuture<>();
+		GiLibrary mine = new GiLibrary(key);
 		f = LIBRARIES.putIfAbsent(key, mine);
 		if (f != null) return f;
-		Runnable task = () -> {
-			if (claim.compareAndSet(false, true)) mine.complete(compile(translucent, bits));
-		};
-		if (now && mcopt.metal.shade.GiWarmUp.terrainGate()) mcopt.metal.shade.GiWarmUp.soon(task);
-		else if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+		if (now && GiWarmUp.terrainGate()) GiWarmUp.soon(mine);
+		else if (!mcopt.metal.shade.ShadeCompile.background(mine)) COMPILER.execute(mine);
 		return mine;
 	}
 
-	private static final Map<Integer, java.util.concurrent.atomic.AtomicBoolean> GI_CLAIMS = new ConcurrentHashMap<>();
+	// The claim belongs to one future. A cancelled task cannot take the claim of a retry with the same key.
+	private static final class GiLibrary extends CompletableFuture<Long> implements Runnable {
+		private final int key;
+		private final long generation = giGeneration;
+		private final AtomicBoolean claimed = new AtomicBoolean();
+
+		GiLibrary(int key) {
+			this.key = key;
+		}
+
+		@Override public void run() {
+			if (!claimed.compareAndSet(false, true)) return;
+			if (generation != giGeneration) discard();
+			else complete(compile((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT));
+		}
+
+		void cancelQueued() {
+			if (!isDone() && claimed.compareAndSet(false, true)) discard();
+		}
+
+		private void discard() {
+			LIBRARIES.remove(key, this);
+			complete(0L); // also drain any prewarm round waiting on this future
+		}
+	}
 
 	/**
 	 * A GI variant needed in this frame: built here if the background hasn't started on it (not behind its queue), else its
@@ -523,8 +569,7 @@ public final class ShadeTerrain {
 	 */
 	private static long giNow(boolean translucent, int bits) {
 		CompletableFuture<Long> f = giStart(translucent, bits);
-		java.util.concurrent.atomic.AtomicBoolean claim = GI_CLAIMS.get((translucent ? TRANSLUCENT : 0) | bits);
-		if (!f.isDone() && claim != null && claim.compareAndSet(false, true)) f.complete(compile(translucent, bits));
+		if (!f.isDone() && f instanceof GiLibrary library) library.run();
 		return f.join();
 	}
 
@@ -637,7 +682,7 @@ public final class ShadeTerrain {
 		if (seen <= giSeenPrewarmed || PREWARM_LEFT.get() > 0) return;
 		giSeenPrewarmed = seen;
 		giPrewarmFrame = frames;
-		prewarmPipelines();
+		prewarmPipelines(true);
 	}
 
 	private static final java.util.concurrent.atomic.AtomicInteger PREWARM_LEFT = new java.util.concurrent.atomic.AtomicInteger(),
@@ -653,8 +698,9 @@ public final class ShadeTerrain {
 	 * Every stage variant's pipelines for the layouts met so far, built in the background as each variant's library is ready
 	 * (on the shader pool, else the compile thread), then logged once.
 	 */
-	private static void prewarmPipelines() {
+	private static void prewarmPipelines(boolean giRound) {
 		if (PREWARM_LEFT.get() > 0) return; // (the last round is still going)
+		long generation = giGeneration;
 		prewarmT0 = System.nanoTime();
 		PREWARM_BUILT.set(0);
 		List<Map.Entry<Integer, CompletableFuture<Long>>> all = new ArrayList<>(LIBRARIES.entrySet());
@@ -662,10 +708,12 @@ public final class ShadeTerrain {
 		long round = frames;
 		for (Map.Entry<Integer, CompletableFuture<Long>> e : all) {
 			boolean translucent = (e.getKey() & TRANSLUCENT) != 0;
+			boolean gi = giRound || (e.getKey() & ShadeMsl.GI) != 0;
 			e.getValue().whenComplete((lib, ex) -> {
 				Runnable task = () -> {
 					try {
-						if (lib != null && lib != 0) PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 : 0, ShadeConfig.HDR ? 1 : 0));
+						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration)))
+							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 : 0, ShadeConfig.HDR ? 1 : 0));
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}

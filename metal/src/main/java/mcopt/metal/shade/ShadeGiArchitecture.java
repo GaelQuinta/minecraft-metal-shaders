@@ -477,7 +477,7 @@ final class ShadeGiArchitecture {
 	static int count() { return count; }
 	static void clear() {
 		fixed.clear(); templates.clear(); tintIndices.clear(); entityTextures.clear(); parts.clear(); count = 0; logged.clear(); fullLogged = false;
-		axisFaced.clear();
+		walked.clear(); axisFaced.clear();
 		if (surfaces != null) { MemoryUtil.memFree(surfaces); surfaces = null; }
 	}
 	private ShadeGiArchitecture() {}

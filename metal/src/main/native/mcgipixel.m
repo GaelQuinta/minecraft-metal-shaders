@@ -95,6 +95,8 @@ typedef struct GiRayVariant {
 static uint32_t giStallCount;
 static double giStallMs, giStallWorst;
 static __thread bool giPreparing; // the preparation worker's compiles are no stall
+static __thread bool giWarmPrep; // throwaway preparation, captured before dispatching work to other threads
+static inline bool giWarmStop(bool probe); // mcgiwarm.h
 static void giStall(uint64_t start) {
 	if (giPreparing) return;
 	double ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) * 1e-6;
@@ -661,8 +663,8 @@ static void giRayRelease(GiRayPipeline *ray) {
 	[ray->table release];
 	[ray->texels release];
 }
-// The per-machine binary archive (mcgiarchive.h; a test switch, off by default: nil, and nothing here changes).
-static id<MTLBinaryArchive> giArchive;
+// The per-machine binary archive (mcgiarchive.h), published once by the archive worker.
+static _Atomic(id<MTLBinaryArchive>) giArchive;
 static void giArchiveAddCompute(MTLComputePipelineDescriptor *desc);
 static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction> kernel, id<MTLFunction> cutout, id<MTLFunction> actorCutout, NSError **error) {
 	if (!kernel || !cutout) return false;
@@ -671,7 +673,7 @@ static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction
 	MTLLinkedFunctions *linked = [[MTLLinkedFunctions new] autorelease];
 	linked.functions = actorCutout ? @[cutout,actorCutout] : @[cutout];
 	desc.linkedFunctions = linked;
-	id<MTLBinaryArchive> archive = giArchive;
+	id<MTLBinaryArchive> archive = atomic_load_explicit(&giArchive, memory_order_acquire);
 	if (archive) desc.binaryArchives = @[archive];
 	// (with an archive: looked up in it first, and added only when it was not there, so that its count of what was added,
 	// which decides whether the file is written again, counts new pipelines only)
@@ -1112,6 +1114,7 @@ static GiRayPipeline *giRayCompileVariant(GiPixel *s, GiRayKernel kernel, GiRayF
 // preparation worker so that starting GI does not compile a ray pipeline on the render thread,
 // each also without the absorption march (GI_RAY_NO_ABSORBERS) for scenes with no glass or water.
 static void giRayPrewarm(GiPixel *s) {
+	bool probe = giWarmPrep;
 	enum { shapes = 6, count = 2 * shapes };
 	const GiRayFlags single = GI_RAY_SINGLE_PATH, prepared = GI_RAY_SINGLE_PATH | GI_RAY_PREPARED_RECEIVER;
 	const GiRayFlags flags[shapes] = {0, GI_RAY_APERTURES, single, single | GI_RAY_APERTURES, prepared, prepared | GI_RAY_APERTURES};
@@ -1128,6 +1131,7 @@ static void giRayPrewarm(GiPixel *s) {
 		records[i]->flags = f;
 	}
 	dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+		if (giWarmStop(probe)) return;
 		if (records[i]) @autoreleasepool { giRayBuildVariant(s, records[i]); }
 	});
 	for (int i = 0; i < count; i++) {
@@ -1330,7 +1334,7 @@ static void giRayDiscover(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
 int mc_gipixel_mirrors(GiPixel *s) {
 	return s && giRayDeferred(s, GI_MIRROR_KERNEL, 0, NULL) != NULL;
 }
-static int farRangeGuides;
+static _Atomic(GiPixel *) farRangeOwner;
 static void giPixelFreeRest(GiPixel *s);
 // Tracers whose release waits in the background for builds still in flight (mc_gipixel_free).
 static dispatch_group_t giFreeing;
@@ -1350,7 +1354,10 @@ int mc_gipixel_frees_wait(int ms) {
 void mc_gipixel_free(GiPixel *s) {
 	if (!s)
 		return;
-	farRangeGuides = 0;
+	if (s->farRange) {
+		GiPixel *owner = s;
+		atomic_compare_exchange_strong(&farRangeOwner, &owner, NULL);
+	}
 	giHoldRemember(s); // (the game: what this tracer drew with, for the next one's preparation; workers write no record's key)
 	giPixelReleaseImages(s); // (and the TAA guides, taaGuideOwner: render-thread state)
 	if (s->waterLight && currentWaterLight == s->waterLight) currentWaterLight = nil;
@@ -1488,15 +1495,18 @@ static void giPixelFreeRest(GiPixel *s) {
 // kernels), and that rest's own wall time; then the whole. giPrepSerial (giwarm, GIWARM_PREP_SERIAL=1): the rest one after another, as before.
 enum { GI_PREP_STEPS = 8 };
 static double giPrepSteps[GI_PREP_STEPS];
+static os_unfair_lock giPrepStepsLock = OS_UNFAIR_LOCK_INIT;
 static int giPrepSerial;
 void mc_gipixel_prepare_steps(double *out) {
-	for (int i = 0; i < GI_PREP_STEPS; i++) out[i] = giPrepSteps[i];
+	os_unfair_lock_lock(&giPrepStepsLock);
+	memcpy(out, giPrepSteps, sizeof giPrepSteps);
+	os_unfair_lock_unlock(&giPrepStepsLock);
 }
-static __thread bool giWarmPrep; // (the warm-up's throwaway preparation: it starts no remembered records)
 static void giHoldStartRemembered(GiPixel *s);
 static bool giFrameSettingsKnown(void);
 static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, int cap) {
 	@autoreleasepool {
+		bool probe = giWarmPrep;
 		if (!mcGiDeviceSupported(device)) {
 			snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");
 			return NULL;
@@ -1515,6 +1525,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 			return NULL;
 		}
 		GI_PREP_STEP(0);
+		if (giWarmStop(probe)) return NULL;
 		GiPixel *s = calloc(1, sizeof(*s));
 		if (!s) {
 			snprintf(err, cap, "Cannot allocate GI tracer");
@@ -1544,6 +1555,10 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
 		s->emptyActors = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
 		GI_PREP_STEP(1);
+		if (giWarmStop(probe)) {
+			mc_gipixel_free(s);
+			return NULL;
+		}
 		id<MTLFunction> receiver = [[lib newFunctionWithName:@"gi_prepare_receiver"] autorelease];
 		if (receiver) s->prepareReceiver = [device newComputePipelineStateWithFunction:receiver error:NULL];
 		GI_PREP_STEP(2);
@@ -1552,6 +1567,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		dispatch_group_t rest = dispatch_group_create();
 		dispatch_queue_t workers = dispatch_get_global_queue(qos_class_self(), 0);
 		void (^aside)(dispatch_block_t) = ^(dispatch_block_t b) {
+			if (giWarmStop(probe)) return;
 			if (giPrepSerial) b();
 			else dispatch_group_async(rest, workers, b);
 		};
@@ -1559,6 +1575,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		__block uint64_t restEnd = restStart;
 		dispatch_block_t (^timed)(dispatch_block_t) = ^dispatch_block_t(dispatch_block_t b) {
 			return [[^{
+				if (giWarmStop(probe)) return;
 				@autoreleasepool { b(); }
 				uint64_t n = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 				@synchronized(rest) { if (n > restEnd) restEnd = n; }
@@ -1614,7 +1631,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		}
 		// The game: what the last tracer (or the last session, mcopt-cache/ptgi) drew with, so that turning path tracing on
 		// again starts with them (mcgihold.h): started now at the urgent QoS beside the rest, not waited for here.
-		if (giPreparing && !giWarmPrep) giHoldStartRemembered(s);
+		if (giPreparing && !probe) giHoldStartRemembered(s);
 		GI_PREP_STEP(3);
 		// The baseline ray pipeline beside the prewarmed ones (one after the other before), into a record of its own that
 		// joins the tracer's list here once built.
@@ -1622,14 +1639,13 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		if (base) {
 			base->kernel = GI_DIFFUSE_KERNEL;
 			base->flags = giRayVariantFlags(GI_DIFFUSE_KERNEL, 0);
-			if (giPrepSerial) giRayBuildVariant(s, base);
-			else dispatch_group_async(rest, workers, ^{ @autoreleasepool { giRayBuildVariant(s, base); } });
+			aside(^{ if (!giWarmStop(probe)) @autoreleasepool { giRayBuildVariant(s, base); } });
 		}
 		// Actor, conductor, distant and mirror combinations remain lazy. The fixed one-path shapes below are a guess without
 		// the settings' constants (materials, models, shared bounces...); with the settings known (the game, GiWarmUp) the
 		// first frame's set started above is the real one, and this guess only took the compiler from it (12 December 2026).
-		if (base && !giFrameSettingsKnown()) giRayPrewarm(s);
-		if (giPreparing && giWarmPrep) giHoldPrewarm(s);
+		if (base && !giWarmStop(probe) && !giFrameSettingsKnown()) giRayPrewarm(s);
+		if (giPreparing && probe && !giWarmStop(probe)) giHoldPrewarm(s);
 		GI_PREP_STEP(4);
 		dispatch_group_wait(rest, DISPATCH_TIME_FOREVER);
 		dispatch_release(rest);
@@ -1643,7 +1659,11 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		steps[6] = (restEnd - restStart) * 1e-6;
 		steps[7] = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) * 1e-6;
 #undef GI_PREP_STEP
-		if (!giWarmPrep) memcpy(giPrepSteps, steps, sizeof steps);
+		if (!probe) {
+			os_unfair_lock_lock(&giPrepStepsLock);
+			memcpy(giPrepSteps, steps, sizeof steps);
+			os_unfair_lock_unlock(&giPrepStepsLock);
+		}
 		if (!baseline) {
 			snprintf(err,cap,"Cannot create baseline hardware ray or composition pipeline");
 			mc_gipixel_free(s);
@@ -2873,10 +2893,10 @@ static void giPixelFarTrace(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, const
 // off without the distant terrain. Off, the band kernel is neither built nor encoded, and the terrain guides keep their rule.
 void mc_gipixel_far_range(GiPixel *s, int on) {
 	if (s) s->farRange = on != 0;
-	farRangeGuides = s && on;
+	atomic_store(&farRangeOwner, s && on ? s : NULL);
 }
 // Read by mcown.m when it picks a terrain pipeline: the capture variants with function constant 54 while the switch is on.
-int mc_gipixel_far_range_guides(void) { return farRangeGuides; }
+int mc_gipixel_far_range_guides(void) { return atomic_load(&farRangeOwner) != NULL; }
 void mc_gipixel_far_band_width(GiPixel *s, float blocks) {
 	if (s) s->farBandWidth = blocks;
 }

@@ -14,6 +14,7 @@
 //                probe=idle measures them with nothing compiling first; GIWARM_PROBE_THREADS=N sets the default-QoS
 //                threads (default: one per performance core, a fully loaded machine)
 //   census       how many later pipelines each quality level's settings can ask for (mc_gipixel_warm_census)
+//   cancel       cancel with the lanes gated, verify teardown and reset for another run
 //   warmed[=L]   the warm-up as the game starts it at the title screen (mc_gipixel_warm, quality level L, default 4 =
 //                ultra), then asserts that a first world's preparation, every pipeline of the census and the pipelines
 //                the render thread builds itself all come from Metal's cache (each under WARM_MS, default 30)
@@ -224,14 +225,15 @@ static void buildCompose(GiPixel *s, uint32_t key, const char *name) {
 
 // GiWarmUp.features for each quality level's knobs (GiBudget.LEVELS) and the defaults of everything else.
 static const char *levelNames[] = {"off", "performance", "balanced", "quality", "ultra"};
-// The play settings (a level number followed by p, e.g. warmed=3p) add youngPaths=true (more paths and skipping), c the light
-// cache (mcopt.shade.ptgi.test.lightCache, e.g. warmed=4c), b with its bounce part (.lightCache.bounce); the
-// physical lamp switches (look.lampPower, look.bounceAlbedo, look.nightSky) set no function constant.
+// Catch-up rays at 2/5/10/20% all use both schedule constants. From Balanced the cache includes bounce light.
+// The warmed suffixes still force the schedule (p), the cache (c) or the cache with its bounce part (b).
 static uint32_t levelFeatures(int level) {
 	uint32_t f = GI_WARM_SINGLE | GI_WARM_PREPARED | GI_WARM_LOOK | GI_WARM_SOLAR | GI_WARM_YOUNG_CLAMP | GI_WARM_PANE;
-	if (level >= 2) f |= GI_WARM_ACTORS | GI_WARM_ENTITY_LIGHTS | GI_WARM_WATER | GI_WARM_PLAYER | GI_WARM_HIGHLIGHTS | GI_WARM_MIRROR_MOBS | GI_WARM_MIRROR_HITS;
-	if (level >= 3) f |= GI_WARM_GLASS | GI_WARM_ROUGH | GI_WARM_PAIRED | GI_WARM_MATERIALS | GI_WARM_MIRRORS | GI_WARM_CLOUD_SUN | GI_WARM_RESERVOIRS;
-	if (level >= 4) f |= GI_WARM_DISTANT | GI_WARM_MANY;
+	if (level >= 1) f |= GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP;
+	if (level >= 2) f |= GI_WARM_ACTORS | GI_WARM_ENTITY_LIGHTS | GI_WARM_WATER | GI_WARM_GLASS | GI_WARM_PLAYER | GI_WARM_HIGHLIGHTS |
+	                     GI_WARM_MIRROR_MOBS | GI_WARM_MIRROR_HITS | GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE;
+	if (level >= 3) f |= GI_WARM_ROUGH | GI_WARM_PAIRED | GI_WARM_MATERIALS | GI_WARM_MIRRORS | GI_WARM_CLOUD_SUN | GI_WARM_RESERVOIRS | GI_WARM_MANY;
+	if (level >= 4) f |= GI_WARM_DISTANT;
 	return f;
 }
 
@@ -321,14 +323,41 @@ int main(int argc, char **argv) {
 					if (ms() - t > worst) worst = ms() - t;
 				}
 				printf("STEP build (%s): preparation %.0f ms, then %d pipelines %.0f ms (worst %.0f ms)\n", levelNames[atoi(step + 6)], prepMs, n, ms() - t0 - prepMs, worst);
+			} else if (!strcmp(step, "cancel")) {
+				// A gated lane must finish without waiting for the urgent work to end.
+				uint32_t f = levelFeatures(2);
+				mc_gipixel_urgent_hold(1);
+				check(mc_gipixel_warm(NULL, source.UTF8String, f, sceneFormat) == 1, "warm-up started");
+				check(mc_gipixel_warm(NULL, NULL, f, sceneFormat) == 0, "invalid request rejected");
+				double st[6];
+				do {
+					usleep(20000);
+					mc_gipixel_warm_status(st);
+				} while (st[0] == 1 && !st[1] && ms() - t0 < 60000);
+				check(st[0] == 1 && st[1] > 0 && st[2] == 0, "warm-up prepared and gated");
+				mc_gipixel_warm_cancel();
+				mc_gipixel_warm_cancel();
+				double stop = ms();
+				do {
+					usleep(20000);
+					mc_gipixel_warm_status(st);
+				} while (st[0] == 1 && ms() - stop < 5000);
+				mc_gipixel_urgent_hold(0);
+				check(st[0] == 4 && st[2] >= st[1] && !st[4] && !st[5], "cancelled after cleanup without starting a record");
+				mc_gipixel_warm_reset();
+				mc_gipixel_warm_status(st);
+				check(st[0] == 0, "cancelled warm-up can be reset");
+				printf("STEP cancel ok: gated lanes drained in %.0f ms\n", ms() - stop);
 			} else if (!strcmp(step, "census")) {
 				// how many pipelines each quality level's settings can ask for beyond the preparation (GiWarmUp.features)
 				uint64_t out[2 * GI_WARM_MAX];
 				for (int l = 1; l <= 4; l++) {
-					for (int play = 0; play <= 1; play++) {
-						int n = mc_gipixel_warm_census(levelFeatures(l) | (play ? GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP : 0), MTLPixelFormatRGBA16Float, out), rays = 0;
+					for (int off = 0; off <= 1; off++) {
+						uint32_t features = levelFeatures(l);
+						if (off) features &= ~(GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP);
+						int n = mc_gipixel_warm_census(features, MTLPixelFormatRGBA16Float, out), rays = 0;
 						for (int i = 0; i < n; i++) rays += out[2 * i] != GI_WARM_COMPOSE;
-						printf("CENSUS %s%s: %d later pipelines (%d ray, %d composition)\n", levelNames[l], play ? " (play: youngPaths)" : "", n, rays, n - rays);
+						printf("CENSUS %s%s: %d later pipelines (%d ray, %d composition)\n", levelNames[l], off ? " (catch-up off)" : "", n, rays, n - rays);
 					}
 				}
 			} else if (!strncmp(step, "launch=", 7)) {
@@ -337,6 +366,7 @@ int main(int argc, char **argv) {
 				int at = atoi(step + 7);
 				uint32_t f = levelFeatures(at), sets[8];
 				int k = 0;
+				sets[k++] = f ^ (GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP);
 				for (int l = 4; l >= 1; l--) if (l != at) sets[k++] = levelFeatures(l);
 				sets[k++] = f ^ (GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE);
 				sets[k++] = f ^ GI_WARM_RESERVOIRS;
@@ -363,6 +393,7 @@ int main(int argc, char **argv) {
 				if (warm) {
 					uint32_t f = levelFeatures(at), sets[8];
 					int k = 0;
+					sets[k++] = f ^ (GI_WARM_YOUNG | GI_WARM_YOUNG_SKIP);
 					for (int l = 4; l >= 1; l--) if (l != at) sets[k++] = levelFeatures(l);
 					sets[k++] = f ^ (GI_WARM_LIGHT_CACHE | GI_WARM_LIGHT_CACHE_BOUNCE);
 					sets[k++] = f ^ GI_WARM_RESERVOIRS;
