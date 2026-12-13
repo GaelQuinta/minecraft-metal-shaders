@@ -8,7 +8,13 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
                               device const GiDetail *details, device const uint *texels, Exterior outer, GiPortalGuide sunWindow = {}, bool lightConnection = false,
                               device const GiLightVertexPool *secondaryEmitters = nullptr, device const GiSolarSample *secondarySun = nullptr, uint primaryArea = 0,
                               uint3 primaryHeld = uint3(0), thread float4 *firstHit = nullptr,
-                              thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr) {
+                              thread float *daylight = nullptr, thread GiBounceSample *bounceSample = nullptr,
+                              constant GiCacheArgs *bounceCache = nullptr, bool bounceRefresh = false, uint segments = 0) {
+	// segments (mcopt.shade.ptgi.test.bounceScale, GI_BOUNCE_SPLIT): 0 the whole path; 1 its first segment alone, what the
+	// receiver sees directly along it (open sky, an emitter's face, the Nether's haze), and the sun at its first hit; 2
+	// everything after that, the rest of the light leaving the first hit on. 1 and 2 add up to 0 in expectation. The sun at
+	// the first hit is weighed against the receiver's window sun (giSolarPatchPdf), so a bounce sample that other receivers
+	// take cannot hold it: it stays with the receiver's own path, which keeps its window.
 	// daylight receives the luminance of the part of the result that the sky and sun carry: open sky reached directly,
 	// past the distant terrain or through an opening, the sun at every vertex, and the sun relayed by window patches and
 	// mirrors.
@@ -22,6 +28,8 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	uint n = uint(p.grid.w), bounces = clamp(p.control.y, 1u, 8u);
 	GiReusePath tail = {};
 	GiLightSampler pathLights = sampler;
+	// look.reach (giReachGain): by default the visible surface alone takes the gain, not the vertices its bounce comes from
+	if (sampler.reach.strength > 0 && !(sampler.reach.bounces > 0)) pathLights.reach = {};
 	// look.cloudSun: the author's cloud shadow data in registers for the path (giCloudSunAt, ptgi_look.metal)
 	GiCloudSun clouds = {};
 	if (GI_LOOK_CLOUD_SUN && sampler.look != nullptr) clouds = giCloudSunLoad(*sampler.look);
@@ -31,6 +39,11 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 	float3 keptResult = 0;
 	float keptDaylight = 0;
 	bool leftWater = false; // GI_REFRACT_LIGHT: the path rose out of water and carries n^2 until it goes back in
+	// GI_CACHE_BOUNCE (the light cache's bounce part, ptgi_cache.metal): the first-bounce vertex that traced on, what the path
+	// had found and carried there, to add what its continuation finds to the vertex's node; whether an entity met it since.
+	bool bounceDeposit = false, bounceActor = false;
+	float3 bounceAt = 0, bounceNormal = 0, bounceResult = 0, bounceThroughput = 0;
+	float bounceDaylight = 0;
 	for (uint bounce = 0; bounce <= bounces; bounce++) {
 		// GI_REFRACT_LIGHT: a segment that rises out of still water bends where it leaves (giRefract): through the surface
 		// with the share that crosses, else (and always past the critical angle) reflected back down, chosen by that share,
@@ -73,7 +86,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		}
 		auto hit = trace.intersect(path, scene, alpha);
 		float limit = hit.type == intersection_type::none ? path.max_distance : hit.distance;
-		if (GI_DIMENSIONS && p.sky.w > 1.5 && !tail.training) {
+		if (GI_DIMENSIONS && p.sky.w > 1.5 && !tail.training && (bounce > 0 || segments != 2)) {
 			float haze = hit.type == intersection_type::none ? 1. : 1. - exp(-hit.distance / GI_DIMENSION_HAZE);
 			float3 glow = throughput * giDimensionAmbient(p.sky.rgb, direction) * ((1. - GI_DIMENSION_FLOOR) * haze) * (bounce > 0 ? p.settings.x : 1.0);
 			result += glow;
@@ -89,10 +102,10 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			if (tail.training) break;
 			float3 normal = contact.normal;
 			if (dot(normal,-direction) <= 0) break;
-			if (p.settings.w > .5)
+			if (p.settings.w > .5 && (bounce > 0 || segments != 2))
 				result += throughput * giFarRgb(contact.emission)*(4.0*GI_PI*GI_SURFACE_POWER) * (bounce ? p.settings.x : 1.0);
-			if (bounce == bounces) break;
-			throughput *= giFarRgb(contact.albedo);
+			if (bounce == bounces || segments == 1) break;
+			throughput *= giBounceAlbedo(giFarRgb(contact.albedo), p);
 			if (!any(throughput > 0)) break;
 			origin += direction*contact.distance + normal*.003;
 			float cosine = max(dot(normal,p.lightDir.xyz),0.0);
@@ -114,7 +127,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			continue;
 		}
 		if (hit.type == intersection_type::none) {
-			if (!tail.training && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
+			if (!tail.training && (bounce > 0 || segments != 2) && (direction.y > 0 || p.sky.w > .5) && any(p.sky.rgb>0) && !(GI_DIMENSIONS && p.sky.w > 1.5)) {
 				float3 sky = throughput * giEnvironmentLight(p.sky.rgb, direction, p.environment.w > 0, sampler.environment, p.sky.w > .5) * giBoundarySky(outer,origin,direction,cells,n) * (bounce > 0 ? p.settings.x : 1.0);
 				result += sky;
 				if (daylight) *daylight += dot(sky, float3(.2126, .7152, .0722));
@@ -141,15 +154,17 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		uint conductor=0;
 		bool solarDonor=false, diffuseLightDonor=false, sheet=true, leaf=false, leafInside=false;
 		uint reuseKey=0;
+		bool cacheTerrain = false; // (GI_CACHE_BOUNCE: a block's surface, not an entity's)
 		if (!giActorSurface(*sampler.actors, hit.instance_id, hit.geometry_id, hit.primitive_id,
 		                    hit.triangle_barycentric_coord, direction, normal, albedo)) {
+			cacheTerrain = true;
 			float3 materialNormal;
 			uint model = 0;
 			float2 plantUV = 1e10;
 			uint cellIndex =
 				giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, n, materialNormal,
 						  &model, hit.triangle_barycentric_coord, &plantUV, hit.triangle_front_facing);
-			normal = materialNormal;
+			normal = materialNormal = giModelNormal(materialNormal, model, cells[cellIndex], details);
 			solarDonor = GI_HAS_APERTURES && giSupportsLightVertex(cells[cellIndex]);
 			diffuseLightDonor = lightConnection && giSupportsLightVertex(cells[cellIndex]);
 			if (dot(normal, -direction) <= 0) {
@@ -157,9 +172,9 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 					normal = -normal;
 				else break;
 			}
-			if (!(tail.training && bounce==p.control.y+1) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
+			if (!(tail.training && bounce==p.control.y+1) && (bounce > 0 || segments != 2) && p.settings.w > 1.5 && (cells[cellIndex].albedo.w == 1 || cells[cellIndex].albedo.w == 4) && any(cells[cellIndex].emission.rgb > 0)) {
 				if (terminalHit) throughput *= giTransmission(origin,direction,limit,cells,n,absorbers);
-				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, sampler, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
+				result += throughput * giHitEmission(cellIndex, origin, receiverNormal, direction, hit.distance, normal, bsdfPdf, bounce == 0 ? sampler : pathLights, cells,previousCameraAreaPdf,bounce==0 ? primaryArea : 0u,bounce==0 ? primaryHeld : uint3(0)) *
 				          (bounce > 0 ? p.settings.x : 1.0);
 			}
 			if (terminalHit) {
@@ -170,6 +185,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			float3 block = float3(cellIndex % n, (cellIndex / n) % n, cellIndex / (n * n));
 			albedo = giTexturedMaterial(cells[cellIndex], materialNormal, hitPosition - block, details, texels,
 										GI_HAS_CONDUCTORS ? &conductor : nullptr, model, plantUV);
+			if (!conductor) albedo = giBounceAlbedo(albedo, p); // look.bounceAlbedo: the vertices after the visible surface
 			if (model && cells[cellIndex].faces[0].w < 0 && giRandom(rng) < .5)
 				normal = -normal;
 			sheet = model && cells[cellIndex].faces[0].w < 0;
@@ -180,6 +196,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 				!any(cells[cellIndex].emission.rgb > 0) && !conductor && !model)
 				reuseKey = giReuseKey(cellIndex,normal,hitPosition-block);
 		}
+		if (GI_CACHE_BOUNCE && bounce > 0 && !cacheTerrain) bounceActor = true;
 		bool startTraining = false;
 		if (GI_HAS_REUSE && reuseKey) {
 			float3 surface = hitPosition + normal * .002;
@@ -233,7 +250,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (energy <= 0)
 			break;
 		GiPortalGuide aperture = {};
-		if (!tail.training && GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
+		if (!tail.training && segments != 1 && GI_HAS_APERTURES && p.sun.w > 1.5 && any(p.sky.rgb > 0)) {
 			int3 air = int3(floor(origin));
 			if (all(air >= 0) && all(air < int(n)))
 				aperture = giPortalGuide(origin, normal, air, n, cells, sampler.portals);
@@ -254,7 +271,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			}
 		}
 		float cosine = max(dot(normal, GI_REFRACT_LIGHT ? sunDirection : p.lightDir.xyz), 0.0);
-		float sunlight = !tail.training && cosine > 0 && any(p.sun.rgb > 0)
+		float sunlight = !tail.training && (bounce > 0 || segments != 2) && cosine > 0 && any(p.sun.rgb > 0)
 			? giExteriorVisibility(GI_REFRACT_LIGHT ? sunOrigin : origin, p.lightDir.xyz, cells, n) : 0;
 		if (GI_REFRACT_LIGHT && sunWater > 0 && sunlight > 0 &&
 		    shadow.intersect(ray(origin, sunDirection, .001, sunWater), scene, alpha).type != intersection_type::none)
@@ -273,6 +290,7 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 			result += sun;
 			if (daylight) *daylight += dot(sun, float3(.2126, .7152, .0722));
 		}
+		if (segments == 1) break; // (the first hit's sun was the last of the first segment's light)
 		// Store the window of the competing light path for the next camera hit.
 		// The two techniques share the camera prefix and its diffuse throughput.
 		if (GI_HAS_SECONDARY) sunWindow = {};
@@ -312,6 +330,33 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		if (lightConnection)
 			result += throughput * p.settings.x * giConnectLightVertices(origin,normal,aperture,*secondaryEmitters,
 			          (p.control.x & (1u<<20)) != 0,sampler,(p.control.x>>16u)&15u,scene,cells,n,absorbers,rng,alpha);
+		// The light cache's bounce part (function constant 77): at the first-bounce vertex, after its own sun and light samples,
+		// a settled node's light stands in for the rest of the path, all of which the bounce strength scales; one vertex in
+		// bounceRefresh (whole 8x8 tiles of texels at a time, chosen by the kernel, as SIMD groups trace together), and any whose
+		// node is young, traces on and adds what it finds. Not on an entity, a sheet, leaves passing
+		// light, a metal, with light subpaths connected here, or after a segment of half a block or less (a corner's contact
+		// shadow stays traced). With the bounce part on, the vertices past the first bounce leave moving lights out, as the cache
+		// does (they light the visible surface and the first bounce only), so that what a vertex finds is the node's light.
+		if (GI_CACHE_BOUNCE && bounceCache && bounce == 0 && bounces >= 2 && cacheTerrain && !sheet && !(GI_LEAF_LIGHT && leaf) &&
+		    scatter.strength <= 0 && !lightConnection && !tail.training && !startTraining && hit.distance > .5) {
+			float3 cached;
+			float share;
+			bool read = !bounceRefresh && giCacheBounceRead(*bounceCache, hitPosition, normal, cached, share);
+			if (bounceCache->stats) atomic_fetch_add_explicit(&bounceCache->stats[read ? 0 : bounceRefresh ? 2 : 1], 1, memory_order_relaxed);
+			if (read) {
+				float3 add = throughput * cached * p.settings.x;
+				result += add;
+				if (daylight) *daylight += dot(add, float3(.2126, .7152, .0722)) * share;
+				break;
+			}
+			bounceDeposit = p.settings.x > 0;
+			bounceAt = hitPosition;
+			bounceNormal = normal;
+			bounceResult = result;
+			bounceThroughput = throughput;
+			bounceDaylight = daylight ? *daylight : 0;
+		}
+		if (GI_CACHE_BOUNCE && bounceCache && bounce == 0) pathLights.moving = nullptr;
 		if (bounce >= 2 && bounce + 1 < bounces) {
 			float survive = clamp(energy, .05, .95);
 			if (giRandom(rng) >= survive)
@@ -324,6 +369,14 @@ static float3 giPixelIncoming(float3 origin, float3 receiverNormal, float3 direc
 		throughput *= weight;
 		if (!any(weight > 0))
 			break;
+	}
+	if (GI_CACHE_BOUNCE && bounceDeposit && !bounceActor && all(bounceThroughput > 1e-12)) {
+		// (what the continuation found, per unit albedo at the vertex and without the bounce strength; not from a vertex that
+		// passes nothing in some channel, whose light there it cannot tell)
+		float3 found = (result - bounceResult) / (bounceThroughput * p.settings.x);
+		float lit = dot(bounceThroughput, float3(.2126, .7152, .0722));
+		float foundDaylight = daylight && lit > 1e-12 ? (*daylight - bounceDaylight) / (lit * p.settings.x) : 0;
+		giCacheBounceDeposit(*bounceCache, bounceAt, bounceNormal, found, foundDaylight);
 	}
 	if (GI_HAS_RESERVOIRS && sampleTaken) {
 		bounceSample->radiance = result;

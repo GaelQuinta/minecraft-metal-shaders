@@ -18,7 +18,12 @@
 // the same rectangle scaled to the render size), for one surface such as a lamp-lit wall seen close up. The filtered
 // image is also judged by each texel's history length at the last frame (NOISE history lines), and GI_NOISE_REF=<file>
 // (written by the noiseref mode below) adds each texel's many-sample mean: the bias of the filtered mean against it,
-// over the judged texels and per history bin.
+// over the judged texels and per history bin, and the error of each frame against it (rms over the judged texels and
+// frames of both runs' difference from the reference, over its mean level: noise and bias together).
+// GI_NOISE_TRACE_ONLY=1 leaves the composed frame out (much faster at the game's grids).
+// GI_NOISE_RAW=1 judges the raw traced image (before the filter) on the trace grid instead of the filtered one: one
+// frame's sampling noise. The texels lit by lamps (a settled history whose daylight share is below GI_NOISE_LAMP,
+// default 0.1, as steady's lamp texels) are judged again on their own (NOISE lamplit line).
 //
 // replay <shaders> <capture> noiseref <file>: the many-sample reference of a held view. The loop runs GI_REF_FRAMES
 // frames (default 1024, whole jitter periods) after GI_NOISE_SETTLE, every test switch cleared and GI_TRY set, and
@@ -125,13 +130,14 @@ static void noiseOpen(NoiseImage *n, uint32_t w, uint32_t h, uint8_t *keep) {
 static void noiseClose(NoiseImage *n) {
 	free(n->sum), free(n->err2), free(n->rgb), free(n->keep);
 }
-// One frame of both runs. lastLow: when not NULL, this frame's low-passed e.
-static void noiseMeasure(NoiseImage *n, const float *a, const float *b, float sigma, float *lastLow) {
+// One frame of both runs. lastLow: when not NULL, this frame's low-passed e. ga, gb: when not NULL, a texel is judged where
+// these are positive instead of a and b (the raw image is often zero where the filtered one is lit).
+static void noiseMeasure(NoiseImage *n, const float *a, const float *b, float sigma, float *lastLow, const float *ga, const float *gb) {
 	const size_t texels = (size_t)n->w * n->h;
 	float *e = malloc(texels * sizeof(float)), *low = malloc(texels * sizeof(float));
 	uint8_t *mask = malloc(texels);
 	for (size_t i = 0; i < texels; i++) {
-		mask[i] = a[i] > 0 && b[i] > 0 && (!n->keep || n->keep[i]);
+		mask[i] = (ga ? ga[i] > 0 && gb[i] > 0 : a[i] > 0 && b[i] > 0) && (!n->keep || n->keep[i]);
 		e[i] = mask[i] ? (a[i] - b[i]) * (float)M_SQRT1_2 : 0;
 		n->sum[i] += a[i] + b[i];
 	}
@@ -350,6 +356,10 @@ static int modeNoise(Replay *r, NSString *dir) {
 	RunCheck rc[2];
 	memset(rc, 0, sizeof rc);
 	float *lastLow[2] = {NULL, NULL}, *lastRGB[2] = {NULL, NULL};
+	const bool raw = envNumber("GI_NOISE_RAW", 0) > 0, traceOnly = envNumber("GI_NOISE_TRACE_ONLY", 0) > 0;
+	NoiseReference ref = {0};
+	bool hasRef = false;
+	double *refErr2 = NULL; // per trace texel: both runs' squared difference from the reference, summed over frames
 	for (int f = 0; f < length; f++) @autoreleasepool {
 		FrameResult result[2];
 		for (int k = 0; k < 2; k++) {
@@ -365,25 +375,38 @@ static int modeNoise(Replay *r, NSString *dir) {
 				for (size_t i = 0; i < (size_t)cw * ch; i++) keep[i] &= rect[i];
 			free(rect);
 			noiseOpen(&img[1], cw, ch, keep);
+			hasRef = noiseReferenceLoad(&ref, img[0].w, img[0].h);
+			if (hasRef) refErr2 = calloc((size_t)img[0].w * img[0].h, sizeof(double));
 			open = true;
 		}
 		if (f >= settle) {
 			const int phase = (f - settle) % P;
 			const bool keepFrame = png && phase == 0 && f + P >= length;
-			for (int k = 0; k < 2; k++) {
+			for (int k = 0; k < (traceOnly ? 1 : 2); k++) {
 				float *rgb[2] = {NULL, NULL}, *L[2];
 				for (int side = 0; side < 2; side++) {
 					const FrameResult *q = &result[side];
 					L[side] = k ? noiseTight(q->color.bytes, q->colorBytes, (uint32_t)q->colorW, cw, ch, phase ? NULL : &rgb[side])
-					            : noiseTight(q->output.bytes, 8, (uint32_t)q->w, img[0].w, img[0].h, phase ? NULL : &rgb[side]);
+					            : noiseTight((raw ? q->raw : q->output).bytes, 8, (uint32_t)q->w, img[0].w, img[0].h, phase ? NULL : &rgb[side]);
 				}
+				if (!k && refErr2)
+					for (size_t i = 0; i < (size_t)img[0].w * img[0].h; i++)
+						for (int side = 0; side < 2; side++) {
+							double e = L[side][i] - ref.mean[i];
+							refErr2[i] += e * e;
+						}
 				const size_t texels = (size_t)img[k].w * img[k].h;
 				if (!phase) {
 					for (size_t i = 0; i < texels * 4; i++) img[k].rgb[i] += rgb[0][i] + rgb[1][i];
 					img[k].rgbFrames += 2;
 				}
 				if (keepFrame && !lastLow[k]) lastLow[k] = malloc(texels * sizeof(float));
-				noiseMeasure(&img[k], L[0], L[1], sigma, keepFrame ? lastLow[k] : NULL);
+				float *gate[2] = {NULL, NULL};
+				if (!k && raw)
+					for (int side = 0; side < 2; side++)
+						gate[side] = noiseTight(result[side].output.bytes, 8, (uint32_t)result[side].w, img[0].w, img[0].h, NULL);
+				noiseMeasure(&img[k], L[0], L[1], sigma, keepFrame ? lastLow[k] : NULL, gate[0], gate[1]);
+				free(gate[0]), free(gate[1]);
 				if (keepFrame) {
 					free(lastRGB[k]);
 					lastRGB[k] = rgb[0];
@@ -397,9 +420,27 @@ static int modeNoise(Replay *r, NSString *dir) {
 	}
 	float *history = malloc((size_t)img[0].w * img[0].h * sizeof(float));
 	historyShares(r, d[0].s, img[0].w, img[0].h, history);
-	NoiseReference ref;
-	const bool hasRef = noiseReferenceLoad(&ref, img[0].w, img[0].h);
 	noiseHistory(name, &img[0], frames, history, hasRef ? &ref : NULL);
+	// The lamp-lit texels alone, and every judged texel's error against the reference.
+	float *shares = historyShares(r, d[0].s, img[0].w, img[0].h, NULL);
+	const double lampShare = envNumber("GI_NOISE_LAMP", .1);
+	for (int part = 0; part < 2; part++) {
+		double e2 = 0, level = 0, refLevel = 0, err = 0, count = 0;
+		for (size_t i = 0; i < (size_t)img[0].w * img[0].h; i++) {
+			const double m = img[0].sum[i] / (2. * frames);
+			if (m <= 0 || img[0].err2[i] <= 0 || (img[0].keep && !img[0].keep[i])) continue;
+			if (part && !(shares[i] >= 0 && shares[i] < lampShare)) continue;
+			e2 += img[0].err2[i] / frames, level += m, count++;
+			if (refErr2) err += refErr2[i] / (2. * frames), refLevel += ref.mean[i];
+		}
+		if (count < 1) continue;
+		printf("NOISE %s %s %s texels %.0f share %.3f temporal %.4f level %.5g", name, part ? "lamplit" : "alltexels", raw ? "raw" : "filtered",
+		       count, count / fmax(img[0].count / frames, 1), sqrt(e2 / count) / (level / count), level / count);
+		if (refErr2) printf(" error %.4f (against the reference's level %.5g)", sqrt(err / count) / fmax(refLevel / count, 1e-12), refLevel / count);
+		printf("\n");
+	}
+	free(shares);
+	free(refErr2);
 	if (hasRef) {
 		double m = 0, rm = 0, d2 = 0, r2 = 0, n = 0;
 		for (size_t i = 0; i < (size_t)img[0].w * img[0].h; i++) {
@@ -415,8 +456,8 @@ static int modeNoise(Replay *r, NSString *dir) {
 		free(ref.mean), free(ref.variance);
 	}
 	free(history);
-	const char *what[2] = {"filtered", "composed"};
-	for (int k = 0; k < 2; k++) {
+	const char *what[2] = {raw ? "raw" : "filtered", "composed"};
+	for (int k = 0; k < (traceOnly ? 1 : 2); k++) {
 		NoiseResult s = noiseSummary(&img[k], frames);
 		printf("NOISE %s %-8s try=%u spp=%s sky=%s scene=%s steady=%s grid=%ux%u frames=%d sigma=%.1f: temporal %.4f blotch %.4f grain %.4f "
 		       "texel p50 %.4f p90 %.4f level %.5g judged %.3f\n",

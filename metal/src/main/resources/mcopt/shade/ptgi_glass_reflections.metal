@@ -20,7 +20,8 @@
 //
 // Output, at the trace grid:
 //   glass (RGBA16F)  rgb the radiance the face mirrors, linear and before exposure and Fresnel (sky included: the GI
-//                    environment where the mirrored ray leaves the traced volume); a the distance from the eye to the face
+//                    environment where the mirrored ray leaves the traced volume, or with reflections.glassSky the
+//                    author's sky, written over it by ptgi_glass_sky.metal before anything reads it); a the distance from the eye to the face
 //                    along the texel's view ray; all 0 where info is 0
 //   info (R8Uint)    0 no glass face on the view ray in front of the opaque scene (or a mirrored hit this pass cannot
 //                    light); else bits 0-2 the face + 1 (1..6 for -X,+X,-Y,+Y,-Z,+Z, the face toward the eye) and bit 3 set
@@ -162,14 +163,6 @@ static bool giGlassSurface(float3 eye, float3 dir, float limit, GiGrid cells, ui
 	}
 	return false;
 }
-// A raster position moved by TAA's sub-pixel jitter (ShadeTaa.jitter shifts the projection's NDC by -projection[2].xy), so
-// that giUnproject with the jittered matrices gives the ray through the unjittered position: a held camera traces the same
-// mirror on the same texel centres every frame, where the jittered rays moved its reflections by a fraction of a texel (up
-// to 4 world pixels at glassScale 2) from frame to frame, with no history to average them. The on-screen lookup of a hit
-// and the blend with the raster pixel keep the jittered matrices.
-static float2 giGlassSteady(float2 pixel, constant GiPixelParams &p) {
-	return pixel - float2(p.projection[2][0], p.projection[2][1]) * .5 * p.screen.xy;
-}
 // The sky the mirrored ray reaches where it leaves the traced volume: the GI environment, the sky the diffuse paths see.
 // A ray out through a side has no terrain beyond the near grid here: it takes the sky just above the horizon.
 static float3 giGlassSky(float3 direction, constant GiPixelParams &p, texture2d<half> skyEnvironment) {
@@ -186,10 +179,17 @@ kernel void gi_glass_reflect(
     texture2d<half, access::write> glass [[texture(0)]], texture2d<uint, access::write> info [[texture(3)]],
     primitive_acceleration_structure player [[buffer(23), function_constant(GI_REFLECT_PLAYER)]],
     device const GiActorArgs &playerArgs [[buffer(24), function_constant(GI_REFLECT_PLAYER)]],
+    primitive_acceleration_structure actors [[buffer(27), function_constant(GI_REFLECT_ACTORS)]],
+    device const GiActorArgs &actorArgs [[buffer(28), function_constant(GI_REFLECT_ACTORS)]],
+    constant float4 *actorBounds [[buffer(29), function_constant(GI_REFLECT_ACTORS)]],
+    device atomic_uint *skyDraw [[buffer(30)]],
+    texture2d<float, access::write> hits [[texture(6), function_constant(GI_MIRROR_HITS)]], GiGlassBlend glassBlend [[buffer(26)]],
+    constant GiCacheArgs &cache [[buffer(25), function_constant(GI_CACHE_READ)]],
     uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
-	// The texel's view ray and opaque depth as gi_water_reflect takes them, the ray without the jitter (giGlassSteady).
-	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giGlassSteady(pixel, p);
+	if (GI_MIRROR_HITS) hits.write(float4(0), xy); // (a hit below writes over it)
+	// The texel's view ray and opaque depth as gi_water_reflect takes them, the ray without the jitter (giReflectSteady).
+	float2 pixel = (float2(xy) + .5 + frame.sample) * p.screen.xy / p.screen.zw, steady = giReflectSteady(pixel, p);
 	uint2 raster = min(uint2(pixel), uint2(p.screen.xy) - 1);
 	float4 e = p.invViewProj[2];
 	float3 eye = e.xyz / e.w;
@@ -208,36 +208,53 @@ kernel void gi_glass_reflect(
 	float3 direction = reflect(view, normal);
 	float3 origin = surface.position + .003 * normal;
 	GiReflectRay traced = giReflectTrace(origin, direction, scene, alpha, side);
+	float reach = traced.kind == 0 ? traced.hit.distance : float(side) * 1.75;
+	// An entity nearer than the terrain, as in the water mirror (giReflectActorHit).
+	GiPlayerHit mob = {};
+	if (GI_REFLECT_ACTORS) mob = giReflectActorHit(origin, direction, reach, actors, actorArgs, actorBounds);
 	// The player's own model, as in the water mirror (giReflectPlayer): nearer than the terrain hit, it is the reflection.
 	GiReflectHit bodyHit;
 	float bodyDistance;
 	GiLightSampler bodyLights{lights, bins, references, lightCounts, details, texels, nullptr, skyEnvironment,
 	                          nullptr, nullptr, nullptr, nullptr, nullptr};
-	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, traced.kind == 0 ? traced.hit.distance : float(side) * 1.75,
+	uint bodySlot;
+	if (GI_REFLECT_PLAYER && giReflectPlayer(origin, direction, mob.hit ? min(reach, mob.distance + GI_REFLECT_PLAYER_FIRST) : reach,
 	                                         player, playerArgs, cells, side, p, scene, alpha, absorbers, bodyLights,
-	                                         (frame.player & 2u) ? 4u : 0u, bodyHit, bodyDistance)) {
-		float3 body = giReflectPlayerQueue(bodyHit, giTransmission(origin, direction, bodyDistance, cells, side, absorbers), xy,
-		                                   !(frame.player & 1u), corners, pending, pendingCount, frame);
+	                                         (frame.player & 2u) ? 4u : 0u, !(frame.player & 1u), corners, pendingCount, frame,
+	                                         bodyHit, bodyDistance, bodySlot)) {
+		float3 body = giReflectPlayerQueue(bodyHit, giMirrorThrough(origin, direction, bodyDistance, cells, side, absorbers, glassBlend), xy,
+		                                   bodySlot, pending, frame);
 		if (frame.player & 1u) body = float3(1, 0, 1) * (2 / (max(.0204, float((frame.player >> 8) & 255u) * .01) * max(gpu[44], 1e-6))); // the placement check
 		glass.write(half4(half3(clamp(body, 0.0, 60000.0)), half(min(surface.distance, 60000.0))), xy);
 		info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+		if (GI_MIRROR_HITS) hits.write(float4(origin + bodyDistance * direction, GI_MIRROR_MODEL), xy);
+		return;
+	}
+	if (GI_REFLECT_ACTORS && mob.hit) {
+		float3 seen = giReflectActor(mob, actorArgs, origin, direction, eye, xy, cells, side, p, scene, alpha, absorbers, bodyLights,
+		                             corners, pendingCount, pending, frame, gpu, depth, composed, glassBlend);
+		glass.write(half4(half3(clamp(seen, 0.0, 60000.0)), half(min(surface.distance, 60000.0))), xy);
+		info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+		if (GI_MIRROR_HITS) hits.write(float4(origin + mob.distance * direction, GI_MIRROR_MODEL), xy);
 		return;
 	}
 	float3 radiance = 0;
 	bool lit = true;
 	uint slot = ~0u;
+	bool fromCache = false; // (the light cache lit the hit)
 	GiReflectHit at;
 	float3 transmission = 1;
+	float4 identity = 0;
 	if (traced.kind == 0) {
 		float3 hit = origin + traced.hit.distance * direction, faceNormal;
 		uint model = 0;
 		float2 plantUV = 1e10;
-		giHitCell(traced.hit.primitive_id, traced.hit.geometry_id, geometry[traced.hit.instance_id], faces, side, faceNormal,
-		          &model, traced.hit.triangle_barycentric_coord, &plantUV, traced.hit.triangle_front_facing);
+		uint hitCell = giHitCell(traced.hit.primitive_id, traced.hit.geometry_id, geometry[traced.hit.instance_id], faces, side,
+		                         faceNormal, &model, traced.hit.triangle_barycentric_coord, &plantUV, traced.hit.triangle_front_facing);
 		float3 shaded;
 		lit = frame.onScreen && giReflectOnScreen(hit + p.grid.xyz, dot(faceNormal, direction) < 0 ? faceNormal : -faceNormal,
 		                                          eye, frame, p, gpu, depth, composed, shaded);
-		transmission = giTransmission(origin, direction, traced.hit.distance, cells, side, absorbers);
+		transmission = giMirrorThrough(origin, direction, traced.hit.distance, cells, side, absorbers, glassBlend);
 		if (!lit) {
 			GiLightSampler sampler{lights, bins, references, lightCounts, details, texels, nullptr, skyEnvironment,
 			                       nullptr, nullptr, nullptr, nullptr, nullptr};
@@ -246,7 +263,12 @@ kernel void gi_glass_reflect(
 			                     sampler, scene, alpha, absorbers, at);
 			if (lit) {
 				shaded = at.radiance;
-				if (frame.paths) {
+				// The light cache, as in the water mirror (gi_water_reflect).
+				float3 cached;
+				fromCache = GI_CACHE_READ && giCacheGather(cache, float3(at.block) + at.local, at.normal, cached);
+				if (fromCache)
+					shaded += at.albedo * cached;
+				else if (frame.paths) {
 					bool claimed = true;
 					for (uint k = 0; k < 4 && claimed; k++) {
 						float unused;
@@ -254,15 +276,26 @@ kernel void gi_glass_reflect(
 					}
 					if (claimed) slot = atomic_fetch_add_explicit(pendingCount, 1, memory_order_relaxed);
 				}
-				if (slot >= frame.pending) shaded += at.ambient; // P1's sky term where the corner cache is off or full
+				if (slot >= frame.pending && !fromCache) shaded += at.ambient; // P1's sky term where the corner cache is off or full
 			}
 		}
 		if (lit) radiance = shaded * transmission;
+		identity = float4(hit, giMirrorHitFace(dot(faceNormal, direction) < 0 ? faceNormal : -faceNormal, cells[hitCell]));
 	} else {
 		float3 toBoundary = select(origin, float(side) - origin, direction >= 0.0);
 		float3 exits = max(toBoundary, 0.0) / max(abs(direction), 1e-7);
 		float exit = min(exits.x, min(exits.y, exits.z));
-		radiance = giGlassSky(direction, p, skyEnvironment) * giTransmission(origin, direction, exit, cells, side, absorbers);
+		float3 through = giMirrorThrough(origin, direction, exit, cells, side, absorbers, glassBlend);
+		if (frame.glassSky) {
+			// the author's sky follows (ptgi_glass_sky.metal): the transmission, the distance negative to mark the texel,
+			// and the sky pass's indirect draw given its triangle
+			glass.write(half4(half3(through), -half(min(surface.distance, 60000.0))), xy);
+			info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+			atomic_store_explicit(&skyDraw[0], 3u, memory_order_relaxed);
+			atomic_store_explicit(&skyDraw[1], 1u, memory_order_relaxed);
+			return;
+		}
+		radiance = giGlassSky(direction, p, skyEnvironment) * through;
 	}
 	if (!lit) {
 		glass.write(half4(0), xy);
@@ -274,6 +307,7 @@ kernel void gi_glass_reflect(
 		                                 uint2(at.block.x | (at.block.y << 7) | (at.block.z << 14), 0)};
 	glass.write(half4(half3(clamp(radiance, 0.0, 60000.0)), half(min(surface.distance, 60000.0))), xy);
 	info.write(uint4((surface.face + 1) | (surface.stained ? 8u : 0u)), xy);
+	if (GI_MIRROR_HITS && traced.kind == 0) hits.write(identity, xy);
 }
 // Half grid (mcopt.shade.ptgi.test.reflections.glassScale=2): gi_glass_reflect runs over a grid of half the trace grid's
 // width and height (its own GiPixelParams with screen.zw halved, its own textures and corner-cache entries), and this pass
@@ -283,7 +317,10 @@ kernel void gi_glass_reflect(
 // a wall or what lies before the glass. Only the mirrored radiance comes from the half grid, bilinear over the four nearest
 // half texels whose face is this texel's and lies on its plane (so it does not cross from a block face to a pane bar, or
 // between parallel faces); with none of those, the nearest half texel of the same face code in the 3x3 around, else no
-// reflection. The reflected image is a half-grid image, softened rather than stepped where it changes.
+// reflection. The reflected image is a half-grid image, softened rather than stepped where it changes. With the mirrors'
+// history (function constant 120, the pass's second pipeline) it also writes an estimate of each texel's hit for the history
+// at the trace grid: this texel's face point along its own mirrored ray, as far as the heaviest half texel's hit was from its
+// face point, and that hit's face (without the emitting mark: the light here mixes the half texels around it).
 // The trace texel's glass face from the four half texels around it, without the cell march: when all four found a face
 // with the same code on the same plane (block faces lie on whole blocks, pane bar faces on sixteenths), this texel's ray
 // meets that plane where the march would put it, and the cells there confirm it: for a block face, glass of that kind in
@@ -306,7 +343,7 @@ static bool giGlassFromNeighbours(float3 eye, float3 dir, float limit, GiGrid ce
 		if (other == 0 || (i && other != code)) return false;
 		code = other;
 		uint axis = ((code & 7u) - 1) >> 1;
-		float3 ray = normalize(giUnproject(giGlassSteady((float2(q) + .5) * p.screen.xy / float2(grid), p), .5, p) - camera);
+		float3 ray = normalize(giUnproject(giReflectSteady((float2(q) + .5) * p.screen.xy / float2(grid), p), .5, p) - camera);
 		float at = round((eye[axis] + ray[axis] * float(coarse.read(uint2(q)).a)) * 16) / 16;
 		if (i && at != plane) return false;
 		plane = at;
@@ -358,14 +395,31 @@ static bool giGlassFromNeighbours(float3 eye, float3 dir, float limit, GiGrid ce
 	found.stained = stained;
 	return true;
 }
+// Whether a mirrored ray from origin (grid-local) leaves the traced volume without meeting a solid block (a cell walk, no
+// models or entities): the upsample's test of where a texel's mirror ends, at an edge between the sky and what it hits.
+static bool giGlassMirrorOpen(float3 origin, float3 dir, GiGrid cells, uint side) {
+	int3 cell = int3(floor(origin)), step = int3(sign(dir));
+	float3 inverse = 1 / select(dir, float3(1e-12), abs(dir) < 1e-12);
+	float3 next = (float3(cell) + select(float3(0), float3(1), dir > 0) - origin) * inverse, delta = abs(inverse);
+	for (uint i = 0; i < 3 * side + 3; i++) {
+		if (any(cell < 0) || any(cell >= int(side))) return true;
+		if (cells[giIndex(uint3(cell), side)].albedo.w == 1) return false;
+		uint axis = next.x < next.y ? (next.x < next.z ? 0 : 2) : (next.y < next.z ? 1 : 2);
+		next[axis] += delta[axis];
+		cell[axis] += step[axis];
+	}
+	return true;
+}
 kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
                               GiGlassIds ids [[buffer(21)]], device const uint *bricks [[buffer(22)]],
                               depth2d<float, access::read> depth [[texture(2)]],
                               texture2d<half, access::read> coarse [[texture(4)]], texture2d<uint, access::read> coarseInfo [[texture(5)]],
                               texture2d<half, access::write> glass [[texture(0)]], texture2d<uint, access::write> info [[texture(3)]],
+                              texture2d<float, access::read> hits [[texture(6), function_constant(GI_MIRROR_HITS)]],
+                              texture2d<float, access::write> hitsOut [[texture(7), function_constant(GI_MIRROR_HITS)]],
                               uint2 xy [[thread_position_in_grid]]) {
 	if (any(xy >= uint2(p.screen.zw))) return;
-	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giGlassSteady(pixel, p);
+	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw, steady = giReflectSteady(pixel, p);
 	uint2 raster = min(uint2(pixel), uint2(p.screen.xy) - 1);
 	float4 e = p.invViewProj[2];
 	float3 eye = e.xyz / e.w;
@@ -377,6 +431,7 @@ kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], cons
 	GiGrid cells = giGrid(cellStorage);
 	if (!bricks[0] || (!giGlassFromNeighbours(eye - p.grid.xyz, view, limit, cells, side, ids, p, coarse, coarseInfo, xy, surface) &&
 	                   !giGlassSurface(eye - p.grid.xyz, view, limit, cells, side, ids, bricks, surface))) {
+		if (GI_MIRROR_HITS) hitsOut.write(float4(0), xy);
 		glass.write(half4(0), xy);
 		info.write(uint4(0), xy);
 		return;
@@ -389,19 +444,96 @@ kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], cons
 	float2 f = tp - float2(first);
 	float3 sum = 0;
 	float weights = 0;
+	float heaviest = 0;
+	float4 estimate = 0; // (with the history) this texel's hit, from the heaviest half texel's mirrored length
+	// The half texels that see this texel's face on its plane, then, where their light differs by half or more (an edge
+	// of what the mirror shows: a wall against the sky and its glint), only those whose mirrored ray ends as this texel's
+	// own does, the open sky or a block (giGlassMirrorOpen): the edge then follows the trace grid, not the half grid's steps.
+	float4 taps[4];
+	float3 rays[4];
+	int2 cells4[4];
+	float tapWeight[4];
+	int count = 0;
+	float3 low = INFINITY, high = 0;
 	for (int i = 0; i < 4; i++) {
 		int2 offset = int2(i & 1, i >> 1), q = clamp(first + offset, int2(0), grid - 1);
 		float weight = (offset.x ? f.x : 1 - f.x) * (offset.y ? f.y : 1 - f.y);
 		if (weight <= 0 || coarseInfo.read(uint2(q)).r != code) continue;
 		half4 t = coarse.read(uint2(q));
 		// the half texel's face point, on its own view ray, against this texel's plane
-		float2 at = giGlassSteady((float2(q) + .5) * p.screen.xy / float2(grid), p);
+		float2 at = giReflectSteady((float2(q) + .5) * p.screen.xy / float2(grid), p);
 		float3 ray = normalize(giUnproject(at, .5, p) - eye);
 		float distance = float(t.a);
 		if (abs(eye[axis] - p.grid[axis] + ray[axis] * distance - plane) > .02 + .002 * distance) continue;
-		sum += float3(t.rgb) * weight;
-		weights += weight;
+		taps[count] = float4(t);
+		rays[count] = ray;
+		cells4[count] = q;
+		tapWeight[count] = weight;
+		low = min(low, float3(t.rgb));
+		high = max(high, float3(t.rgb));
+		count++;
 	}
+	uint keep = 15u;
+	// (with the history's half-grid hits, a half texel's ray ended in the open where it has no hit: only an edge between
+	// those and hits needs the walk, and only this texel's own)
+	uint opens = 0;
+	if (GI_MIRROR_HITS)
+		for (int i = 0; i < count; i++) opens |= hits.read(uint2(cells4[i])).w < 1 ? 1u << i : 0u;
+	bool edge = GI_MIRROR_HITS ? count > 1 && opens != 0 && opens != (1u << count) - 1 : count > 1 && any(high > 1.5 * low + 1e-3);
+	if (edge) {
+		float3 normal = giGlassNormal(surface.face);
+		bool open = giGlassMirrorOpen(surface.position + .003 * normal, reflect(view, normal), cells, side);
+		uint same = 0;
+		for (int i = 0; i < count; i++) {
+			float3 point = eye - p.grid.xyz + rays[i] * taps[i].a + .003 * normal;
+			bool tapOpen = GI_MIRROR_HITS ? (opens >> i) & 1u : giGlassMirrorOpen(point, reflect(rays[i], normal), cells, side);
+			if (tapOpen == open) same |= 1u << i;
+		}
+		if (same) keep = same;
+		else {
+			// none of the four ends as this texel's ray does: the nearest half texel in the 3x3 around that does
+			int2 centre = clamp(int2(round(tp)), int2(0), grid - 1);
+			float best = INFINITY;
+			for (int dy = -1; dy <= 1; dy++)
+				for (int dx = -1; dx <= 1; dx++) {
+					int2 q = clamp(centre + int2(dx, dy), int2(0), grid - 1);
+					float d = length(float2(q) - tp);
+					if (d >= best || coarseInfo.read(uint2(q)).r != code) continue;
+					half4 t = coarse.read(uint2(q));
+					float3 ray = normalize(giUnproject(giReflectSteady((float2(q) + .5) * p.screen.xy / float2(grid), p), .5, p) - eye);
+					if (abs(eye[axis] - p.grid[axis] + ray[axis] * float(t.a) - plane) > .02 + .002 * float(t.a)) continue;
+					float3 point = eye - p.grid.xyz + ray * float(t.a) + .003 * normal;
+					bool tapOpen = GI_MIRROR_HITS ? hits.read(uint2(q)).w < 1 : giGlassMirrorOpen(point, reflect(ray, normal), cells, side);
+					if (tapOpen != open) continue;
+					best = d;
+					taps[0] = float4(t);
+					rays[0] = ray;
+					cells4[0] = q;
+					tapWeight[0] = 1;
+				}
+			if (best < INFINITY) {
+				count = 1;
+				keep = 1u;
+			}
+		}
+	}
+	for (int i = 0; i < count; i++) {
+		if (!(keep & (1u << i))) continue;
+		float weight = tapWeight[i];
+		sum += taps[i].rgb * weight;
+		weights += weight;
+		if (GI_MIRROR_HITS && weight > heaviest) {
+			heaviest = weight;
+			float4 other = hits.read(uint2(cells4[i]));
+			if (other.w >= 1) {
+				float reflected = length(other.xyz - (eye - p.grid.xyz + rays[i] * taps[i].a));
+				estimate = float4(surface.position + reflect(view, giGlassNormal(surface.face)) * reflected,
+				                  other.w < GI_MIRROR_MODEL ? fmod(other.w - 1, 6.0) + 1 : other.w);
+			} else
+				estimate = 0;
+		}
+	}
+	if (GI_MIRROR_HITS) hitsOut.write(estimate, xy);
 	if (weights <= 0) {
 		int2 centre = clamp(int2(round(tp)), int2(0), grid - 1);
 		float best = INFINITY;
@@ -422,6 +554,33 @@ kernel void gi_glass_upsample(device const uint *cellStorage [[buffer(2)]], cons
 	}
 	glass.write(half4(half3(sum / weights), half(min(surface.distance, 60000.0))), xy);
 	info.write(uint4(code), xy);
+}
+// The glass mirror's history (giMirrorHistory in ptgi_water_reflections.metal), over the trace grid: at the full grid
+// after the corner cache's resolve and before the author's sky is drawn over the texels marked for it (ptgi_glass_sky.metal),
+// at the half grid after gi_glass_upsample, whose estimate of each texel's hit it reads. The player's model and entities
+// keep none, nor do texels showing the sky (a function of the direction alone, the GI's or the author's).
+kernel void gi_glass_history(constant GiPixelParams &p [[buffer(3)]], constant GiMirrorHistoryFrame &h [[buffer(16)]],
+                             texture2d<half, access::read> glass [[texture(0)]], texture2d<uint, access::read> info [[texture(3)]],
+                             texture2d<float, access::read> hits [[texture(6)]], texture2d<float, access::read> hitsBefore [[texture(7)]],
+                             texture2d<half, access::read> before [[texture(8)]], texture2d<half, access::write> after [[texture(9)]],
+                             uint2 xy [[thread_position_in_grid]]) {
+	if (any(xy >= uint2(p.screen.zw))) return;
+	uint code = info.read(xy).r;
+	float4 hit = hits.read(xy);
+	half4 current = glass.read(xy);
+	if (code == 0 || current.a <= 0 || hit.w < 1 || hit.w >= GI_MIRROR_MODEL) {
+		after.write(half4(0), xy);
+		return;
+	}
+	float2 pixel = (float2(xy) + .5) * p.screen.xy / p.screen.zw;
+	float4 e = p.invViewProj[2];
+	float3 eye = e.xyz / e.w;
+	float3 view = normalize(giUnproject(giReflectSteady(pixel, p), .5, p) - eye);
+	float3 low, high;
+	giMirrorRange(glass, hits, xy, hit.w, low, high);
+	float4 kept = giMirrorHistory(p, h, xy, float3(current.rgb), eye, view, float(current.a), giGlassNormal((code & 7u) - 1), hit,
+	                              low, high, hitsBefore, before);
+	after.write(half4(kept), xy);
 }
 // The glass mirror's corner light, sized by what was claimed. The water mirror's light pass launches a thread for every
 // path of every slot of the table (262,144 at 8 paths) and most return at once; here gi_glass_corner_list lists the claimed

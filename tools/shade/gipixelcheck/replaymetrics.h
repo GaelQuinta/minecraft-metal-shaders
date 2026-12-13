@@ -332,6 +332,43 @@ static bool metricsCompare(Metrics *m, bool pass, bool identical) {
 	}
 	printf("REPLAY_RAW_MEAN capture=%s try=0x%x frames=%d warmup=%d texels=%d off=%.6g on=%.6g relative=%+.5f se=%.3g z=%+.2f tiles=%d worst_tile_z=%+.2f\n",
 	       name, m->mask, m->frames, m->warmup, count, sum[0] / n, sum[1] / n, meanD / fmax(sum[0] / n, 1e-30), se / fmax(sum[0] / n, 1e-30), z, tiles, worst);
+	if (getenv("GI_CLASS_MEANS")) {
+		// GI_CLASS_MEANS=1: the same paired difference over 32 classes of texels, by the texel's place in a 4x4 block and
+		// the parity of its 8x8 tile, which a per-texel bias of a rotating lattice or the young paths' skip falls on (a
+		// class whose texels gain what another's lose keeps the whole image's mean).
+		enum { C = 32 };
+		double cD1[C] = {}, cD2[C] = {}, cA[C] = {};
+		int cCount[C] = {};
+		for (size_t i = 0; i < texels; i++) {
+			int x = (int)(i % m->w), y = (int)(i / m->w);
+			if (mask[i]) cCount[(x & 3) + 4 * (y & 3) + 16 * (((x >> 3) + (y >> 3)) & 1)]++;
+		}
+		for (int f = m->warmup; f < m->frames; f++) {
+			double c[2][C] = {};
+			for (size_t i = 0; i < texels; i++) {
+				if (!mask[i]) continue;
+				int x = (int)(i % m->w), y = (int)(i / m->w), k = (x & 3) + 4 * (y & 3) + 16 * (((x >> 3) + (y >> 3)) & 1);
+				c[0][k] += m->rawLuma[0][f * texels + i];
+				c[1][k] += m->rawLuma[1][f * texels + i];
+			}
+			for (int k = 0; k < C; k++) {
+				if (!cCount[k]) continue;
+				double d = (c[1][k] - c[0][k]) / cCount[k];
+				cA[k] += c[0][k] / cCount[k];
+				cD1[k] += d;
+				cD2[k] += d * d;
+			}
+		}
+		double worstZ = 0, worstRelative = 0;
+		for (int k = 0; k < C; k++) {
+			if (cCount[k] < 16) continue;
+			double cm = cD1[k] / n, cs = sqrt(fmax(cD2[k] / n - cm * cm, 0) / (n - 1)), cz = cs > 0 ? cm / cs : 0;
+			if (fabs(cz) > fabs(worstZ)) worstZ = cz;
+			double relative = cm / fmax(fabs(cA[k] / n), 1e-30);
+			if (fabs(relative) > fabs(worstRelative)) worstRelative = relative;
+		}
+		printf("REPLAY_CLASS_MEANS capture=%s try=0x%x classes=%d worst_z=%+.2f worst_relative=%+.5f\n", name, m->mask, C, worstZ, worstRelative);
+	}
 	double *ref = localReference(m, m->outLuma[0], mask), *rawRef = localReference(m, m->rawLuma[0], mask);
 	SideStats s[2] = {sideStats(m, 0, mask, ref, rawRef), sideStats(m, 1, mask, ref, rawRef)};
 	for (int k = 0; k < 2; k++)

@@ -127,6 +127,8 @@ def options(path):
         name, builder = m.group(1), m.group(2)
         a = [x.strip() for x in langcheck.args(src, masked, m.end() - 1)]
         es, en = langcheck.literal(a[1]), langcheck.literal(a[2])
+        if es is None or en is None:
+            continue  # (a part of a merged row, ShadeGiOptions.Merged: it carries its row's texts, which are checked with the row)
 
         def strings(expr):
             items = re.fullmatch(r'new\s+String\s*\[\s*\]\s*\{(.*)\}', expr, re.S)

@@ -11,6 +11,11 @@
 //     without a surface class composes bit for bit as with the switch off.
 //   - A held view under jitter repeats its highlights per jitter phase and adds no specks (speckcount.h) to the composed
 //     frame against the switch off on the same seeds.
+//   - The light in the hand (the moving-light ring): over a polished stone and a gold floor every pixel's highlight matches
+//     a CPU reference with the raster's held-light curve; an empty hand gives none; a frame without a held light keeps its
+//     highlight image bit for bit.
+//   - The moon: by night its highlight on polished gold stops at the raster's cap for the moon (3 times the moonlight),
+//     reaches it, and leaves every pixel below the cap bit for bit.
 //   - A timing line: the GPU time of a resolve with the switch on and off (ABBA pairs; GI_HIGHLIGHT_PAIRS).
 // GI_HIGHLIGHT_PNG=<prefix> writes the composed frame without and with highlights (a converged view) as PNG;
 // GI_HIGHLIGHT_PNG_ONLY=1 skips the checks.
@@ -121,7 +126,7 @@ static void highlightTables(id<MTLDevice> device, NSString *dir, NSString *sourc
 	const int energyCases = 5 * 3 * 2;
 	id<MTLBuffer> cases = [device newBufferWithLength:energyCases * 16 options:MTLResourceStorageModeShared];
 	id<MTLBuffer> sums = [device newBufferWithLength:energyCases * 1024 * 4 options:MTLResourceStorageModeShared];
-	const char *energyNames[5] = {"GLAZED_TERRACOTTA", "POLISHED_STONE", "TERRACOTTA", "IRON", "GOLD"};
+	const char *energyNames[5] = {"GLAZED_TERRACOTTA", "POLISHED_STONE", "QUARTZ_BRICKS", "IRON", "GOLD"};
 	const float cosines[3] = {1, .5, .1}, spreads[2] = {0, .03};
 	for (int k = 0; k < energyCases; k++)
 		((simd_float4 *)cases.contents)[k] = (simd_float4){highlightClass(energyNames[k / 6]), cosines[k / 2 % 3], spreads[k % 2], 0};
@@ -371,6 +376,46 @@ static bool highlightExpect(const GiCell *cells, int n, const HighlightView *v, 
 		}
 		for (int c = 0; c < 3; c++) out[c] += radiance[c];
 	}
+	return true;
+}
+
+// The CPU expectation for the light in the hand, a moving light of the ring at `hand` (local), as ptgi_highlights.metal
+// lights a receiver from it: the GGX lobe widened by a flame's size, times the light's colour, p.moving and the ring's
+// strength, the raster's held-light curve over its reach (dynlight.metal's shadeDlCurve, moving.h's expectedDlCurve),
+// the cosine and the fade over the last block before its cut; then the shader's fade below its floor and the voxel march
+// to the light. False where a shadow ray changes its verdict within .01 of the receiver.
+static bool highlightExpectHand(const GiCell *cells, int n, const HighlightView *v, const HighlightPixel *px, simd_double3 hand,
+                                const MovingTestSource *lamp, simd_float4 moving, double strength, double out[3]) {
+	out[0] = out[1] = out[2] = 0;
+	const HighlightRow *row = &highlightTable[px->surface];
+	simd_double3 origin = px->at + px->normal * .003, view = simd_normalize(v->camera - px->at);
+	simd_double3 delta = hand - origin;
+	double distance = simd_length(delta), reach = lamp->position.w, cutoff = fmax(reach - 2, 0);
+	if (distance >= cutoff) return true;
+	simd_double3 l = delta / distance;
+	double nl = simd_dot(px->normal, l);
+	if (nl <= 0) return true;
+	double alpha = fmin(row->v[3] * row->v[3] + highlightPointRadius / (2 * distance), 1);
+	double level = fmin(fmax((reach - fmax(distance, lamp->shape.x)) / 15, 0), 1);
+	double scale = strength * expectedDlCurve(level) * nl * fmin(fmax(cutoff - distance, 0), 1);
+	for (int c = 0; c < 3; c++) out[c] = highlightGgx(px->normal, view, l, row->v[c], alpha) * lamp->color[c] * moving[c] * scale;
+	double fade = fmin(fmax(highlightLuma(out) / highlightFloor - 1, 0), 1);
+	for (int c = 0; c < 3; c++) out[c] *= fade;
+	if (fade <= 0) return true;
+	int axis = fabs(px->normal.x) > .5 ? 0 : fabs(px->normal.y) > .5 ? 1 : 2;
+	simd_double3 a = 0, b = 0;
+	a[(axis + 1) % 3] = .01;
+	b[(axis + 2) % 3] = .01;
+	const simd_double3 offsets[5] = {0, a, -a, b, -b};
+	bool lit[5];
+	for (int k = 0; k < 5; k++) {
+		simd_double3 from = origin + offsets[k];
+		double t;
+		int face;
+		lit[k] = !highlightMarch(cells, n, from, simd_normalize(hand - from), simd_length(hand - from) - .003, &t, &face);
+		if (lit[k] != lit[0]) return false;
+	}
+	if (!lit[0]) out[0] = out[1] = out[2] = 0;
 	return true;
 }
 
@@ -672,9 +717,161 @@ static void highlightTest(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> scene, 
 			free(phaseZ);
 		}
 
+		// 4. The light in the hand: a moving light of the ring at the eye (DynLights' camera light: reach 14, core 1.5),
+		// over a polished stone and a gold floor at the steep pitch. Every pixel's highlight matches the CPU reference, the
+		// floor shows one, and an empty hand (no ring, p.moving.w 0, as the game sends it) gives none. A frame without a held
+		// light is the one before this light existed: a sun-and-torch view with a ring that holds no light near the scene
+		// gives the same highlight image bit for bit as with no ring (its hash printed, to compare between versions).
+		{
+			if (!testMoving) testMoving = [e->ctx->device newBufferWithLength:sizeof(MovingTestFrame) options:MTLResourceStorageModeShared];
+			check(testMoving != nil, "allocate the moving-light ring");
+			MovingTestFrame *ring = testMoving.contents;
+			memset(ring, 0, sizeof(*ring));
+			ring->grid = (simd_float4){-64, -48, -64, .125};
+			ring->params.y = 1;
+			MovingTestSource *lamp = &ring->lights[0];
+			*lamp = (MovingTestSource){.position = {0, 0, 0, 14}, .color = {1, .9f, .75f, 1}, .shape = {1.5f, 1, 0, 0}, .volume = {0, 0, 0, -1}};
+			const simd_float4 movingColour = {2.4f, 1.2f, .48f, 1};
+			p.settings.z = 0; // (the jitter case above left the compute filter on)
+			const char *handNames[2] = {"POLISHED_STONE", "GOLD"};
+			for (int r = 0; r < 2; r++) @autoreleasepool {
+				int surface = highlightClass(handNames[r]);
+				if (highlightMaterialsTake(surface)) surface = highlightClass("CONCRETE");
+				HighlightView v = {camera, .8, false, false, surface, surface, sunDir, sunColor};
+				highlightPublish(g, cells, gp, &v);
+				highlightCamera(&p, &v, projection, projection);
+				highlightRaster(w, h, cells, n, &v, simd_mul(projection, highlightViewMatrix(v.pitch)), px, material, z);
+				float *images[2];
+				for (int held = 1; held >= 0; held--) {
+					movingMask(ring, held, 0);
+					p.moving = held ? movingColour : (simd_float4){0};
+					p.control = (simd_uint4){1 | GI_TEST_HIGHLIGHTS, 1, 4000u + (unsigned)r, 1};
+					highlightUpload(s, e, depth, scene, material, z);
+					check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 1, "held-light highlight resolve");
+					check(s->highlightsDrawn, "highlights drawn with the switch on");
+					images[held] = pixels(e, s->highlights);
+				}
+				unsigned compared = 0, wrong = 0, shown = 0, stray = 0, empty = 0;
+				double worst = 0, peak = 0, wantPeak = 0;
+				for (int i = 0; i < w * h; i++) {
+					const float *lit = images[1] + 4 * i;
+					for (int c = 0; c < 3; c++) empty += images[0][4 * i + c] != 0;
+					bool none = lit[0] == 0 && lit[1] == 0 && lit[2] == 0;
+					if (!px[i].valid || px[i].surface != surface) {
+						if (!none && px[i].surface == 0) stray++;
+						continue;
+					}
+					double want[3];
+					if (!highlightExpectHand(cells, n, &v, &px[i], v.camera, lamp, movingColour, ring->params.y, want)) continue;
+					compared++;
+					shown += !none;
+					for (int c = 0; c < 3; c++) {
+						double got = lit[c], error = fabs(got - want[c]);
+						if (error > 2e-3 * fmax(want[c], 1) + .01 * want[c]) wrong++;
+						worst = fmax(worst, error / fmax(want[c], 1e-3));
+						peak = fmax(peak, got);
+						wantPeak = fmax(wantPeak, want[c]);
+					}
+				}
+				free(images[0]);
+				free(images[1]);
+				printf("HIGHLIGHT_HAND %-18s pitch 0.80: %u pixels compared, %u with a highlight, peak %.4f (reference %.4f), worst relative "
+				       "error %.2e, %u wrong, %u lit where none belongs; empty hand: %u channels lit\n",
+				       highlightTable[surface].name, compared, shown, peak, wantPeak, worst, wrong, stray, empty);
+				check(compared > (unsigned)(w * h / 4), "most of the floor is compared under the held light");
+				check(wrong == 0, "the held light's highlight matches the CPU reference");
+				check(stray == 0, "no held-light highlight on a block without a surface class or in the sky");
+				check(empty == 0, "an empty hand gives no highlight");
+				if (!highlightMaterialsTake(highlightClass(handNames[r]))) check(peak > 0 && shown > 100, "the held light shows a highlight on the floor");
+			}
+			// Without a held light: the ring present but empty near the scene against no ring, under the sun and a torch.
+			HighlightView v = {camera, .45, true, true, highlightClass("POLISHED_STONE"), highlightClass("GLAZED_TERRACOTTA"), sunDir, sunColor};
+			if (highlightMaterialsTake(v.floorClass)) v.floorClass = highlightClass("CONCRETE");
+			if (highlightMaterialsTake(v.edgeClass)) v.edgeClass = highlightClass("TERRACOTTA");
+			highlightPublish(g, cells, gp, &v);
+			highlightCamera(&p, &v, projection, projection);
+			highlightRaster(w, h, cells, n, &v, simd_mul(projection, highlightViewMatrix(v.pitch)), NULL, material, z);
+			uint64_t hashes[2];
+			for (int ringOn = 0; ringOn < 2; ringOn++) {
+				movingMask(ring, 0, 0);
+				p.moving = ringOn ? movingColour : (simd_float4){0};
+				p.control = (simd_uint4){1 | GI_TEST_HIGHLIGHTS, 1, 4100, 1};
+				highlightUpload(s, e, depth, scene, material, z);
+				check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 1, "highlight resolve without a held light");
+				float *lit = pixels(e, s->highlights);
+				hashes[ringOn] = highlightHash(lit, (size_t)4 * w * h);
+				free(lit);
+			}
+			printf("HIGHLIGHT_NO_HAND sun and torch: highlight image hash %016llx without a ring, %016llx with an empty one\n",
+			       (unsigned long long)hashes[0], (unsigned long long)hashes[1]);
+			check(hashes[0] == hashes[1], "a frame without a held light keeps its highlights bit for bit");
+			p.moving = (simd_float4){0};
+		}
+
+		// 5. The moon: by night its highlight stops where the raster's moon highlight stops (moverBounds[50].w is 1 + that cap,
+		// in times the moonlight; mcopt.shade.wetMoon, 3 at a full moon). A polished gold floor at night under a moon 60
+		// degrees up in front of a camera looking 46 degrees down: the moon's mirror point lies just below the middle of the
+		// view, as on the gold floor under the moon south of the zenith in the game, and the uncapped highlight is many
+		// times the moonlight there. With the cap no channel exceeds 3 times the moonlight, the cap is reached, and every
+		// pixel the cap does not touch keeps its value bit for bit. By day (0) nothing changes: parts 1 to 4 run with 0.
+		@autoreleasepool {
+			const simd_float3 moonDir = simd_normalize((simd_float3){0, .866f, -.5f}), moonColor = {.06f, .065f, .08f};
+			const double cap = 3;
+			int surface = highlightClass("GOLD");
+			bool smooth = !highlightMaterialsTake(surface);
+			if (!smooth) surface = highlightClass("CONCRETE");
+			HighlightView v = {camera, .8, false, true, surface, surface, moonDir, moonColor};
+			highlightPublish(g, cells, gp, &v);
+			highlightCamera(&p, &v, projection, projection);
+			highlightRaster(w, h, cells, n, &v, simd_mul(projection, highlightViewMatrix(v.pitch)), px, material, z);
+			float *images[2];
+			for (int capped = 0; capped < 2; capped++) {
+				p.moverBounds[50].w = capped ? (float)(1 + cap) : 0;
+				p.control = (simd_uint4){1 | GI_TEST_HIGHLIGHTS, 1, 4200, 1};
+				highlightUpload(s, e, depth, scene, material, z);
+				check(mc_gipixel_resolve(s, g, e, scene, depth, &p) == 1, "moonlit highlight resolve");
+				images[capped] = pixels(e, s->highlights);
+			}
+			p.moverBounds[50].w = 0;
+			unsigned over = 0, bright = 0, kept = 0, changed = 0, centre = 0;
+			double before = 0, after = 0;
+			for (int i = 0; i < w * h; i++) {
+				if (!px[i].valid || px[i].surface != surface) continue;
+				const float *u = images[0] + 4 * i, *c = images[1] + 4 * i;
+				double peak = 0;
+				for (int k = 0; k < 3; k++) {
+					peak = fmax(peak, u[k] / moonColor[k]);
+					over += u[k] > cap * moonColor[k] * 1.002;
+					bright += c[k] > cap * moonColor[k] * 1.002 + 1e-7;
+					before = fmax(before, u[k] / moonColor[k]);
+					after = fmax(after, c[k] / moonColor[k]);
+				}
+				if (peak < cap * .99) {
+					bool same = u[0] == c[0] && u[1] == c[1] && u[2] == c[2];
+					kept += same;
+					changed += !same;
+				}
+				// the brightest pixel's place: the mirror point in the middle third of the view, just below its centre
+				if (peak == before && peak > 0) centre = (unsigned)i;
+			}
+			int cx = (int)(centre % (unsigned)w), cy = (int)(centre / (unsigned)w);
+			printf("HIGHLIGHT_MOON %-18s pitch 0.80: peak %.2f times the moonlight uncapped, %.2f capped at %.0f; %u channels over the cap "
+			       "before, %u after; %u pixels under the cap kept, %u changed; brightest pixel at (%d, %d) of %dx%d\n",
+			       highlightTable[surface].name, before, after, cap, over, bright, kept, changed, cx, cy, w, h);
+			free(images[0]);
+			free(images[1]);
+			check(bright == 0, "the moon's highlight stops at the raster's cap");
+			check(changed == 0 && kept > (unsigned)(w * h / 8), "pixels under the cap keep the moon's highlight bit for bit");
+			if (smooth) {
+				check(over > 100, "uncapped, the moon's highlight on polished gold is several times the moonlight");
+				check(after > cap * .9, "capped, the moon's highlight still reaches the cap");
+				check(cx > w / 3 && cx < 2 * w / 3, "the moon's mirror point lies in the middle of the view, across");
+			}
+		}
+
 	}
 
-	// 4. Pictures: a converged view without and with highlights, at noon and by torchlight.
+	// 6. Pictures: a converged view without and with highlights, at noon and by torchlight.
 	const char *prefix = getenv("GI_HIGHLIGHT_PNG");
 	for (int night = 0; prefix && night < 2; night++) @autoreleasepool {
 		HighlightView v = {camera, .45, night == 1, night == 0, highlightClass("POLISHED_STONE"), highlightClass("CONCRETE"), sunDir, sunColor};

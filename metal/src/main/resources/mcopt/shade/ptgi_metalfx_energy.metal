@@ -35,7 +35,10 @@ kernel void gi_metalfx_energy_tiles(constant GiEnergyParams &e [[buffer(0)]], de
 		half4 r = raw.read(xy);
 		if (r.a < .5h) continue;
 		const float3 luminance = float3(.2126, .7152, .0722);
-		sums += float3(dot(float3(max(r.rgb, 0.h)), luminance), dot(float3(max(denoised.read(xy).rgb, 0.h)), luminance), 1);
+		// (the MetalFX upscale trial, mcgimetalfxupscale.h: a denoised image at the render size is read where the texel sits)
+		uint2 at = denoised.get_width() == e.size.x && denoised.get_height() == e.size.y ? xy
+		         : uint2((float2(xy) + .5) * float2(denoised.get_width(), denoised.get_height()) / float2(e.size));
+		sums += float3(dot(float3(max(r.rgb, 0.h)), luminance), dot(float3(max(denoised.read(at).rgb, 0.h)), luminance), 1);
 	}
 	sums = simd_sum(sums);
 	if (simdLane == 0) partial[simd] = sums;
@@ -72,8 +75,10 @@ kernel void gi_metalfx_energy_tiles(constant GiEnergyParams &e [[buffer(0)]], de
 // The denoised image times the ratio of raw to denoised light around the texel, in place.
 kernel void gi_metalfx_energy_apply(constant GiEnergyParams &e [[buffer(0)]], device const float4 *tiles [[buffer(1)]],
                                     texture2d<half, access::read_write> denoised [[texture(0)]], uint2 xy [[thread_position_in_grid]]) {
-	if (any(xy >= e.size)) return;
-	float2 at = (float2(xy) + .5) / float(GI_ENERGY_TILE) - .5;
+	uint2 size = uint2(denoised.get_width(), denoised.get_height());
+	if (any(xy >= size)) return;
+	// (the upscale trial: the render size's pixel at its place on the trace grid)
+	float2 at = (all(size == e.size) ? float2(xy) + .5 : (float2(xy) + .5) * float2(e.size) / float2(size)) / float(GI_ENERGY_TILE) - .5;
 	int2 first = int2(floor(at)) - 1;
 	float2 sums = 0;
 	for (int y = 0; y < 4; y++)
@@ -92,4 +97,14 @@ kernel void gi_metalfx_energy_apply(constant GiEnergyParams &e [[buffer(0)]], de
 	half4 v = denoised.read(xy);
 	if (!all(isfinite(v.rgb))) return;
 	denoised.write(half4(half3(min(float3(v.rgb) * scale, 60000.)), v.a), xy);
+}
+
+// The MetalFX upscale trial (mc_gipixel_metalfx_upscale, mcgimetalfxupscale.h; replay only), feed 1: the traced light without
+// its albedo, so the scaler sees the irradiance, which composition multiplies by the render size's material.
+kernel void gi_metalfx_unlit(texture2d<half, access::read> raw [[texture(0)]], texture2d<half, access::read> albedo [[texture(1)]],
+                             texture2d<half, access::write> unlit [[texture(2)]], uint2 xy [[thread_position_in_grid]]) {
+	if (xy.x >= unlit.get_width() || xy.y >= unlit.get_height()) return;
+	half4 r = raw.read(xy);
+	float3 light = float3(max(r.rgb, 0.h)) / max(float3(albedo.read(xy).rgb), .01);
+	unlit.write(half4(half3(min(light, 60000.)), r.a), xy);
 }

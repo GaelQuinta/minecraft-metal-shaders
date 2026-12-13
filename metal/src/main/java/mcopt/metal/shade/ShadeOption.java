@@ -162,7 +162,9 @@ public final class ShadeOption {
 	public void set(int pos) {
 		int p = clamp(pos);
 		String text = this.toProp.apply(p);
-		System.setProperty(this.key, text);
+		// a fresh instance each time, also for the same text: path tracing's levels tell a value set again (a reset, a row set
+		// back) from one left in place by comparing instances (ShadeGiQuality.adopt); every other reader compares the text
+		System.setProperty(this.key, new String(text));
 		ShadeSettings.changed(this.key, p == defaultPos() ? null : text);
 	}
 

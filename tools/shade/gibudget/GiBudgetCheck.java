@@ -49,9 +49,10 @@ public class GiBudgetCheck {
 		levels();
 		custom();
 		decisions();
+		target();
 		closedLoop();
 		replay();
-		System.out.println("OK " + checks + " checks: levels, custom, governor decisions, closed loop settles without oscillating, in-game replay" + replayLog);
+		System.out.println("OK " + checks + " checks: levels, custom, preset follow, governor decisions, Hold at targets, closed loop settles without oscillating, in-game replay" + replayLog);
 	}
 
 	static void levels() {
@@ -86,17 +87,27 @@ public class GiBudgetCheck {
 			check(GiBudget.levelValue(l, GiBudget.MODELS).equals(l >= GiBudget.QUALITY ? "true" : "false"), "models from quality");
 			check(GiBudget.levelValue(l, GiBudget.PLANTS).equals(l == GiBudget.ULTRA ? "true" : "false"), "plants in ultra");
 			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++) {
-				if (k == GiBudget.GLASS_SCALE || k == GiBudget.PIXEL_SAMPLES) continue;
+				if (k == GiBudget.GLASS_SCALE || k == GiBudget.PIXEL_SAMPLES || k == GiBudget.CATCH_UP) continue;
 				String v = GiBudget.levelValue(l, k);
 				check(v.equals("true") || v.equals("false"), "switch text " + GiBudget.KNOBS[k]);
 			}
 			String glassScale = GiBudget.levelValue(l, GiBudget.GLASS_SCALE);
 			check(glassScale.equals("1") || glassScale.equals("2"), "glass scale 1 or 2");
-			check(glassScale.equals(l == GiBudget.ULTRA ? "1" : "2"), "glass mirror at half resolution below ultra");
+			check(glassScale.equals(l >= GiBudget.QUALITY ? "1" : "2"), "glass mirror at half resolution below quality");
+			// the playtest of 12 December 2026: catch-up rays in every level, on a larger share of the screen level by level;
+			// real block models and the glass mirror from balanced; every light method of the page from quality
+			check(GiBudget.levelValue(l, GiBudget.CATCH_UP).equals(new String[] {"2", "5", "10", "20"}[l - 1]), "catch-up rays 2, 5, 10, 20%");
+			check(GiBudget.levelValue(l, GiBudget.BLOCK_MODELS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "block models from balanced");
+			check(GiBudget.levelValue(l, GiBudget.LIGHT_CACHE).equals(l >= GiBudget.BALANCED ? "true" : "false"), "light cache from balanced");
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.GLASS).equals(l >= GiBudget.BALANCED ? "true" : "false"), "glass mirror from balanced");
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.MANY).equals(l >= GiBudget.QUALITY ? "true" : "false"), "many lights from quality");
 			// traced shafts are in no level (the mod's own volumetric light gives the same beams); the look switches and the
 			// Nether's ambient, which bring traced light in line with the mod's look, are in every level
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.SHAFTS).equals("false"), "no level turns traced shafts on");
-			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN).equals("false"), "no level turns the cloud-dimmed sun on (cost and picture not judged)");
+			// the cloud-dimmed sun (about 7.5% of the trace while clouds cast a shadow) from quality
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.LOOK_CLOUD_SUN).equals(l >= GiBudget.QUALITY ? "true" : "false"), "cloud-dimmed sun from quality");
+			// bounce sample reuse (about 17% more trace) from quality
+			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.BOUNCE_REUSE).equals(l >= GiBudget.QUALITY ? "true" : "false"), "bounce reuse from quality");
 			for (int f : new int[] {GiBudget.LOOK_SKY, GiBudget.LOOK_LAMPS, GiBudget.DIMENSIONS})
 				check(GiBudget.levelValue(l, GiBudget.FEATURE0 + f).equals("true"), "every level follows the mod's look: " + GiBudget.FEATURE_NAMES[f]);
 			check(GiBudget.levelValue(l, GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT).equals(l >= GiBudget.BALANCED ? "true" : "false"), "player in the light from balanced");
@@ -113,9 +124,14 @@ public class GiBudgetCheck {
 			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.SCALE)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.SCALE)), "scale rises");
 			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.BOUNCES)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.BOUNCES)), "bounces rise");
 			for (int k = GiBudget.DISTANT; k < GiBudget.KNOBS.length; k++)
-				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
+				if (k != GiBudget.GLASS_SCALE && k != GiBudget.PIXEL_SAMPLES && k != GiBudget.CATCH_UP) check(!GiBudget.levelValue(l - 1, k).equals("true") || GiBudget.levelValue(l, k).equals("true"), "features only add: " + GiBudget.KNOBS[k]);
+			check(Integer.parseInt(GiBudget.levelValue(l, GiBudget.CATCH_UP)) >= Integer.parseInt(GiBudget.levelValue(l - 1, GiBudget.CATCH_UP)), "catch-up rays rise");
 		}
 		check(GiBudget.ladderIndex(100) == 0 && GiBudget.ladderIndex(45) == 2 && GiBudget.ladderIndex(10) == GiBudget.LADDER.length - 1, "ladder index");
+		// The player's 42% and 37.5% (38) sit between rungs: the first budget step lands on the rung below, the rungs keep theirs.
+		check(GiBudget.ladderScale(42, 0) == 42 && GiBudget.ladderScale(42, 1) == 40 && GiBudget.ladderScale(42, 2) == 33
+			&& GiBudget.ladderScale(38, 1) == 33 && GiBudget.ladderScale(38, 9) == 25 && GiBudget.ladderScale(50, 1) == 40
+			&& GiBudget.stepsBelow(42) == 3 && GiBudget.stepsBelow(50) == 3 && GiBudget.stepsBelow(25) == 0, "scales between the rungs");
 	}
 
 	/** The preset row's Custom: a knob the player set to a value the level does not give; a value equal to the level's follows it. */
@@ -150,6 +166,43 @@ public class GiBudgetCheck {
 		set[materials] = "true";
 		check(GiBudget.custom(set, GiBudget.BALANCED) && !GiBudget.custom(set, GiBudget.QUALITY), "materials on: custom in balanced, not in quality");
 		check(GiBudget.same(null, null) && !GiBudget.same(null, "x") && !GiBudget.same("x", null) && GiBudget.same("True", "true "), "same");
+		follow();
+	}
+
+	/**
+	 * A setting put back to the preset's value in the game, or every setting after "Reset page", follows later preset changes
+	 * (GiBudget.adopt, as ShadeGiQuality.adopt applies it, then its base and custom): before, such a value was kept as the
+	 * player's, so the next preset kept it and the row showed Custom.
+	 */
+	static void follow() {
+		int n = GiBudget.KNOBS.length, reuse = GiBudget.FEATURE0 + GiBudget.BOUNCE_REUSE;
+		// shared bounces set back to On at quality (its level's value), then balanced is chosen: off, as balanced gives, and not custom
+		String[] player = new String[n];
+		player[reuse] = GiBudget.adopt(reuse, new String("true"), GiBudget.QUALITY, false);
+		check(player[reuse] == null, "a value set back to the level's follows it");
+		check(base(reuse, player[reuse], GiBudget.BALANCED).equals("false") && !GiBudget.custom(player, GiBudget.BALANCED),
+			"set back to the preset's value, then another preset: that preset's value, not Custom");
+		// "Reset page" writes every knob's level value: each follows, and every other level then gives its own values
+		for (int l = GiBudget.PERFORMANCE; l <= GiBudget.ULTRA; l++) {
+			String[] reset = new String[n];
+			for (int k = 0; k < n; k++) reset[k] = GiBudget.adopt(k, new String(GiBudget.levelValue(l, k)), l, false);
+			for (int m = GiBudget.PERFORMANCE; m <= GiBudget.ULTRA; m++) {
+				check(!GiBudget.custom(reset, m), "after Reset page at level " + l + ", level " + m + " is not Custom");
+				for (int k = 0; k < n; k++) check(base(k, reset[k], m).equals(GiBudget.levelValue(m, k)), "after Reset page every knob follows: " + GiBudget.KNOBS[k]);
+			}
+		}
+		// a value the level does not give stays the player's; one the game started with stays theirs even when equal
+		check("false".equals(GiBudget.adopt(reuse, "false", GiBudget.QUALITY, false)), "a value the level does not give is the player's");
+		String saved = new String("true");
+		check(GiBudget.adopt(reuse, saved, GiBudget.QUALITY, true) == saved && base(reuse, saved, GiBudget.BALANCED).equals("true"),
+			"a saved value equal to the level's stays the player's through a preset change, as the author's saved lines do");
+		check(GiBudget.adopt(reuse, null, GiBudget.QUALITY, false) == null && "true".equals(GiBudget.adopt(reuse, "true", GiBudget.OFF, false)),
+			"unset follows; with the levels off every value is the player's");
+	}
+
+	/** ShadeGiQuality.base for one knob: the player's value where it differs from the level's, else the level's. */
+	static String base(int knob, String player, int level) {
+		return GiBudget.handSet(knob, player, level) ? player : GiBudget.levelValue(level, knob);
 	}
 
 	static void decisions() {
@@ -214,6 +267,8 @@ public class GiBudgetCheck {
 		check(Math.abs(GiBudget.cost(GiBudget.MANY, inside) - 10f * 0.19f / 1.19f) < 1e-3, "many lights estimate");
 		check(Math.abs(GiBudget.cost(GiBudget.PAIRED, inside) - 1f) < 1e-3, "paired estimate");
 		check(GiBudget.cost(GiBudget.GLASS, inside) == 3.4f, "glass estimate without a measurement");
+		check(Math.abs(GiBudget.cost(GiBudget.LOOK_CLOUD_SUN, inside) - 10f * 0.075f / 1.075f) < 1e-3, "cloud-dimmed sun estimate: 7.5% more trace, within the trace measured");
+		check(Math.abs(GiBudget.cost(GiBudget.BOUNCE_REUSE, inside) - 10f * 0.17f / 1.17f) < 1e-3, "bounce reuse estimate: 17% more trace");
 
 		// restore: newest first, once the frame plus its saving stays under 86% for UNDER_FRAMES
 		// s holds scale, glass (3.4), water (1.0). A frame of 10 ms: 10 + 1.0 <= 14.33 -> water back first.
@@ -283,6 +338,48 @@ public class GiBudgetCheck {
 	 * governor ends each phase under the band's upper edge where that is reachable, changes rarely (no oscillation), and puts
 	 * everything back once the heavy scene ends.
 	 */
+	/**
+	 * Hold frame rate's own target (the page's "Hold at", mcopt.shade.ptgi.test.budgetFps): 60 while unset, whatever the shaders'
+	 * Target FPS (120 at Performance and Balanced); 0 still means the shaders' target. On a frame model of the trace grid alone
+	 * (a fixed part and a trace that follows the pixels, as ShadeGiQuality.govern measures it), each target settles on the
+	 * highest rung that fits, and a start at 42% or 37.5% (38) steps through 40% and 33%.
+	 */
+	static void target() {
+		check(GiBudget.targetFps(GiBudget.TARGET_DEFAULT, 120) == 60 && GiBudget.targetFps(GiBudget.TARGET_DEFAULT, 60) == 60, "unset: 60, not the shaders' 120");
+		for (int t : GiBudget.TARGETS) check(GiBudget.targetFps(t, 120) == t && GiBudget.targetFps(t, 80) == t, "Hold at " + t + " wins over the shaders' target");
+		check(GiBudget.targetFps(0, 120) == 120 && GiBudget.targetFps(-1, 80) == 80, "0 (or less) is the shaders' Target FPS, as before");
+		check(GiBudget.targetFps(10, 120) == 20 && Math.abs(GiBudget.budgetMs(60) - 1000f / 60f) < 1e-4f && Math.abs(GiBudget.budgetMs(5) - 50f) < 1e-4f, "never under 20 fps");
+		boolean listed = false;
+		for (int i = 0; i < GiBudget.TARGETS.length; i++) {
+			listed |= GiBudget.TARGETS[i] == GiBudget.TARGET_DEFAULT;
+			check(i == 0 || GiBudget.TARGETS[i] > GiBudget.TARGETS[i - 1], "targets rise");
+		}
+		check(listed, "the default is one of the page's targets");
+		// a lit village at night, fullscreen on an M4 Pro (in-game: 26.7 ms at 50%, 15.3 ms at 25%): fixed 11.42 ms, trace 15.31 at 50%
+		check(settle(50, 11.42f, 15.31f, 30) == 50 && settle(50, 11.42f, 15.31f, 45) == 40 && settle(42, 11.42f, 15.31f, 45) == 40
+			&& settle(50, 11.42f, 15.31f, 60) == 25, "village: 30 fps keeps 50%, 45 settles at 40%, 60 at 25%");
+		// a lighter scene: 60 fps settles at 40%, where the shaders' 120 (the old target at Balanced) dropped to the bottom rung
+		check(settle(50, 8f, 10f, GiBudget.targetFps(GiBudget.TARGET_DEFAULT, 120)) == 40 && settle(50, 8f, 10f, 120) == 25, "default 60 keeps 40%; 120 collapsed to 25%");
+		// between the rungs: 42% and 37.5% go to 40% and 33% first
+		check(settle(42, 9.5f, 10f, 60) == 40 && settle(38, 10.5f, 10f, 60) == 33 && settle(38, 10.5f, 10f, 30) == 38 && settle(42, 8f, 10f, 60) == 42, "42% and 37.5% step to 40% and 33% (and stay where they fit)");
+	}
+
+	/** The trace scale the budget settles on from start percent, for a frame of fixed + trace (at 50%) by pixels, at fps. */
+	static int settle(int start, float fixed, float trace50, int fps) {
+		float budget = GiBudget.budgetMs(fps);
+		GiBudget.State s = GiBudget.State.START;
+		float avg = 0;
+		for (int i = 0; i < 20000; i++) {
+			int drops = s.scaleDrops(), at = GiBudget.ladderScale(start, drops), steps = GiBudget.stepsBelow(at);
+			float share = at / 50f, trace = trace50 * share * share;
+			avg = i == 0 ? fixed + trace : avg + (fixed + trace - avg) / 12f;
+			float next = steps > 0 ? (float) GiBudget.ladderScale(start, drops + 1) / at : 1f;
+			float up = drops > 0 ? (float) at / GiBudget.ladderScale(start, drops - 1) : 1f;
+			s = GiBudget.step(s, new GiBudget.Measure(avg, trace, new float[GiBudget.FEATURES]), budget, new GiBudget.Room(steps, next * next, up * up, 0, false, false));
+		}
+		return GiBudget.ladderScale(start, s.scaleDrops());
+	}
+
 	static void closedLoop() {
 		Random rnd = new Random(1);
 		float trace50 = 4f; // trace at 50%, 2 bounces
@@ -373,7 +470,9 @@ public class GiBudgetCheck {
 				int at = Math.min(1 + s.scaleDrops(), GiBudget.LADDER.length - 1); // Ultra traces at 50%
 				float share = (float) GiBudget.LADDER[at] / 50f, pixels = share * share;
 				int live = on & ~s.dropped();
-				float frame = rest + scaled50 * pixels + ((live & 1 << GiBudget.MANY) != 0 ? many50 * pixels : 0);
+				// bounce sample reuse, a level feature since these stage times were measured: about 17% more trace while on
+				float reuse = (live & 1 << GiBudget.BOUNCE_REUSE) != 0 ? 0.17f * trace50 * pixels : 0;
+				float frame = rest + scaled50 * pixels + ((live & 1 << GiBudget.MANY) != 0 ? many50 * pixels : 0) + reuse;
 				float[] measured = new float[GiBudget.FEATURES];
 				for (int f = 0; f < GiBudget.FEATURES; f++) if ((live & 1 << f) != 0) frame += cost[f];
 				if ((live & 1 << GiBudget.GLASS) != 0) measured[GiBudget.GLASS] = cost[GiBudget.GLASS]; // the glass mirror has its own timer
@@ -394,7 +493,7 @@ public class GiBudgetCheck {
 				int steps = GiBudget.LADDER.length - 1 - at;
 				float next = steps > 0 ? (float) GiBudget.LADDER[at + 1] / GiBudget.LADDER[at] : 1f;
 				float up = at > 1 ? (float) GiBudget.LADDER[at] / GiBudget.LADDER[at - 1] : 1f;
-				float trace = trace50 * pixels * ((live & 1 << GiBudget.MANY) != 0 ? 1f + many50 / trace50 : 1f);
+				float trace = trace50 * pixels * ((live & 1 << GiBudget.MANY) != 0 ? 1f + many50 / trace50 : 1f) + reuse;
 				GiBudget.State n = GiBudget.step(s, new GiBudget.Measure((float) avg, trace, measured), BUDGET,
 					new GiBudget.Room(steps, next * next, up * up, live, false, loading));
 				if (n.stack().length != s.stack().length) {

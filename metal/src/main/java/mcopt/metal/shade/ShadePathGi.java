@@ -30,7 +30,7 @@ public final class ShadePathGi {
 
 	private ShadePathGi() {}
 
-	private static boolean enabled() {
+	static boolean enabled() {
 		return ShadeExperimental.PTGI && Live.b(KEY, false) && blocker() == NONE;
 	}
 
@@ -59,7 +59,7 @@ public final class ShadePathGi {
 		return switch (blocker) {
 			case DEVICE -> ShadeLang.t("Requiere un Mac M3 o posterior", "Needs an M3 or later Mac");
 			case HOOKS -> ShadeLang.t("No disponible, ver el registro", "Unavailable, see the log");
-			case NO_HDR -> ShadeConfig.LOD ? ShadeLang.t("No con el terreno lejano (mcopt.lod)", "Not with far terrain (mcopt.lod)")
+			case NO_HDR -> ShadeConfig.LOD ? ShadeLang.t("No con el terreno lejano", "Not with far terrain")
 				: ShadeLang.t("Requiere el pipeline HDR, ver el registro", "Needs the HDR pipeline, see the log");
 			case LIGHTING -> ShadeLang.t("Requiere iluminación mejorada", "Needs Improved lighting");
 			default -> null;
@@ -107,6 +107,7 @@ public final class ShadePathGi {
 	/** ShadeFrameUpdater, every frame: nothing from path tracing reaches the frame loop (an error turns it off, fail). */
 	static void frame(long ctx, ClientLevel level, ShadeFrame frame) {
 		boolean on = false;
+		if (level != null) GiWarmUp.inWorld(); // (a world frame: the warm-up's rest at the low QoS, path tracing on or off)
 		try {
 			on = Live.b(KEY, false);
 			if (quiet && level == quietLevel && on == quietSwitch) { tell(); return; } // (tell says each thing once: it cannot repeat)
@@ -141,13 +142,16 @@ public final class ShadePathGi {
 			return;
 		}
 		world = level;
+		ShadePixelGi.cacheWorld = System.identityHashCode(level);
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			ShadePixelGi.taaSource();
+			GiWarmUp.startUp(); // (the session's start-up window: the tracer's preparation at user-initiated until traced light)
 			ShadeChunkGi.frame(ctx, level, frame);
 			ShadePixelGi.prepare(ctx);
 			ShadeFarGi.frame(ctx, level, frame);
 			running = true;
+			GiWarmUp.worldFrame(); // (the warm-up's priority, and a failure said on the action bar)
 			if (ShadeExperimental.PTGI_DEV) GiCapture.frame(level, frame); // (developer aid: -Dmcopt.shade.ptgi.dev=true)
 		} catch (Throwable e) {
 			fail(e);
@@ -177,6 +181,16 @@ public final class ShadePathGi {
 
 	// The terrain stages must be the GI variant (ShadeTerrain builds it in the background after a toggle): only they write guides.
 	static boolean ready() { return running && !failed && mcopt.metal.shade.terrain.ShadeTerrain.giVariant() && ShadeChunkGi.ready(); }
+
+	/** Why ready() is false, in a few words (GiWarmUp's start-up wait lines). */
+	static String notReadyWhy() {
+		if (!running || failed) return "path tracing not running";
+		if (!mcopt.metal.shade.terrain.ShadeTerrain.giVariant()) return "the terrain gate: " + mcopt.metal.shade.terrain.ShadeTerrain.giGateWhy();
+		return "the scene's first build";
+	}
+
+	/** Whether tracing stopped after an error (fail), until the level or the switch changes. */
+	static boolean failed() { return failed; }
 
 	public static void fail(Throwable cause) {
 		System.err.println("[mcopt] Path-traced GI unavailable: " + cause);
@@ -217,7 +231,7 @@ public final class ShadePathGi {
 		if (!ShadeExperimental.PTGI || !Live.b(KEY, false)) return java.util.List.of();
 		int blocker = blocker();
 		if (blocker == LIGHTING) return java.util.List.of("GI inactive (Improved lighting off)");
-		if (blocker != NONE) return java.util.List.of(blocker == DEVICE ? "GI unavailable (needs M3 or later)" : blocker == NO_HDR ? (ShadeConfig.LOD ? "GI unavailable (mcopt.lod on)" : "GI unavailable (mcopt.shade.hdr off)")
+		if (blocker != NONE) return java.util.List.of(blocker == DEVICE ? "GI unavailable (needs M3 or later)" : blocker == NO_HDR ? (ShadeConfig.LOD ? "GI unavailable (far terrain on)" : "GI unavailable (HDR pipeline off)")
 			: "GI unavailable (see the log)");
 		String status = failed ? "unavailable" : !running ? "inactive" : !ready() ? ShadeChunkGi.status() : ShadePixelGi.status();
 		String times = running && ready() ? ShadeGiTimings.debugPart() : "";
@@ -225,6 +239,8 @@ public final class ShadePathGi {
 		String reference = running && ready() ? ShadePixelGi.referenceText() : "";
 		java.util.List<String> lines = new java.util.ArrayList<>(6);
 		lines.add("GI " + status);
+		String preparing = GiWarmUp.debugPart();
+		if (!preparing.isEmpty()) lines.add("GI " + preparing);
 		if (!times.isEmpty()) lines.add("GI " + times);
 		String cost = running && ready() ? ShadeGiTimings.framePart() : "";
 		if (!cost.isEmpty()) lines.add("GI " + cost);

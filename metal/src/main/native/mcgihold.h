@@ -26,7 +26,8 @@
 //    the prediction missed, still costs a frame not drawn.
 //  - Prewarming without render-thread work: the pipelines the last tracer drew with are built by the preparation worker
 //    of the next (path tracing turned off and on, a world reloaded), and each drawn diffuse and mirror variant has its
-//    neighbours for an entity appearing or leaving and a window entering the scene started in the background.
+//    neighbours for an entity appearing or leaving and a window entering the scene started in the background, and each
+//    drawn variant its neighbour for a first moving light (a torch taken in hand, a mob carrying a light, lightning).
 // Counted for the diag line (mc_gipixel_waits): frames not drawn while waiting and their longest run, held changes and
 // the longest hold.
 enum { GI_RESOLVE_WAITING = 4 };
@@ -53,7 +54,7 @@ static double giHoldMs(uint64_t since) {
 
 // The last game tracer's records, for the next one's preparation worker.
 static os_unfair_lock giRememberedLock = OS_UNFAIR_LOCK_INIT;
-static struct { GiRayKernel kernel; uint32_t flags; } giRememberedRays[GI_HOLD_RECORDS];
+static struct { GiRayKernel kernel; GiRayFlags flags; } giRememberedRays[GI_HOLD_RECORDS];
 static uint32_t giRememberedComposes[GI_HOLD_COMPOSES];
 static int giRememberedRayCount, giRememberedComposeCount;
 static void giHoldRemember(GiPixel *s) {
@@ -74,7 +75,7 @@ static void giHoldPrewarm(GiPixel *s) {
 	if (giRaySync) return;
 	os_unfair_lock_lock(&giRememberedLock);
 	int rays = giRememberedRayCount, composes = giRememberedComposeCount;
-	struct { GiRayKernel kernel; uint32_t flags; } wanted[GI_HOLD_RECORDS];
+	struct { GiRayKernel kernel; GiRayFlags flags; } wanted[GI_HOLD_RECORDS];
 	uint32_t keys[GI_HOLD_COMPOSES];
 	memcpy(wanted, giRememberedRays, sizeof(wanted[0]) * rays);
 	memcpy(keys, giRememberedComposes, sizeof(uint32_t) * composes);
@@ -102,6 +103,139 @@ static void giHoldPrewarm(GiPixel *s) {
 		bool pending;
 		giComposeRecord(s, keys[i], &pending); // (built at once here: giPreparing)
 	}
+}
+
+// The first frame's set (12 December 2026): what the frames of the last session at the same settings drew with
+// (mcgihold.h's remembered records, kept across sessions by GiWarmUp in mcopt-cache/ptgi, mc_gipixel_remembered_*), or, with
+// none, the census's records for these settings that a plain frame (no held light, no distant terrain, glass or water
+// near, models in view or not, a window or not) asks for. The game's preparation starts them at the urgent QoS the moment
+// it has its library (giHoldStartRemembered), all at once rather than as the frames find them, and the warm-up lists them
+// first. The settings and format are GiWarmUp's (mc_gipixel_frame_features).
+static _Atomic uint32_t giFrameFeatures, giFrameFormat;
+static _Atomic bool giFrameKnown;
+void mc_gipixel_frame_features(uint32_t features, uint32_t format) {
+	atomic_store(&giFrameFeatures, features);
+	atomic_store(&giFrameFormat, format);
+	atomic_store(&giFrameKnown, true);
+}
+// The remembered records as (kernel, flags) pairs, compositions as (GI_WARM_COMPOSE, key); returns how many.
+int mc_gipixel_remembered_export(uint64_t *out, int cap) {
+	os_unfair_lock_lock(&giRememberedLock);
+	int n = 0;
+	for (int i = 0; i < giRememberedRayCount && n < cap; i++, n++) {
+		out[2 * n] = (uint32_t) giRememberedRays[i].kernel;
+		out[2 * n + 1] = giRememberedRays[i].flags;
+	}
+	for (int i = 0; i < giRememberedComposeCount && n < cap; i++, n++) {
+		out[2 * n] = GI_WARM_COMPOSE;
+		out[2 * n + 1] = giRememberedComposes[i];
+	}
+	os_unfair_lock_unlock(&giRememberedLock);
+	return n;
+}
+// The last session's, read back before the first preparation; ignored when this session already remembers some.
+void mc_gipixel_remembered_import(const uint64_t *in, int n) {
+	os_unfair_lock_lock(&giRememberedLock);
+	if (!giRememberedRayCount && !giRememberedComposeCount)
+		for (int i = 0; i < n; i++) {
+			if (in[2 * i] == GI_WARM_COMPOSE) {
+				if (giRememberedComposeCount < GI_HOLD_COMPOSES) giRememberedComposes[giRememberedComposeCount++] = (uint32_t) in[2 * i + 1];
+			} else if (in[2 * i] <= GI_CACHE_KERNEL && giRememberedRayCount < GI_HOLD_RECORDS) {
+				giRememberedRays[giRememberedRayCount].kernel = (GiRayKernel) in[2 * i];
+				giRememberedRays[giRememberedRayCount].flags = in[2 * i + 1];
+				giRememberedRayCount++;
+			}
+		}
+	os_unfair_lock_unlock(&giRememberedLock);
+}
+// The live tracer's drawn records added to the remembered ones (for the file). Render thread.
+void mc_gipixel_remember(GiPixel *s) {
+	GiHold *h = s ? s->hold : NULL;
+	if (!h) return;
+	// (added to what is remembered, not in its place: the union over the session's first minute, settled variants and all)
+	os_unfair_lock_lock(&giRememberedLock);
+	for (int i = 0; i < h->drawnCount; i++) {
+		bool known = false;
+		for (int j = 0; j < giRememberedRayCount && !known; j++)
+			known = giRememberedRays[j].kernel == h->drawn[i]->kernel && giRememberedRays[j].flags == h->drawn[i]->flags;
+		if (!known && giRememberedRayCount < GI_HOLD_RECORDS) {
+			giRememberedRays[giRememberedRayCount].kernel = h->drawn[i]->kernel;
+			giRememberedRays[giRememberedRayCount].flags = h->drawn[i]->flags;
+			giRememberedRayCount++;
+		}
+	}
+	for (int i = 0; i < h->composeDrawnCount; i++) {
+		bool known = false;
+		for (int j = 0; j < giRememberedComposeCount && !known; j++) known = giRememberedComposes[j] == h->composeDrawn[i];
+		if (!known && giRememberedComposeCount < GI_HOLD_COMPOSES) giRememberedComposes[giRememberedComposeCount++] = h->composeDrawn[i];
+	}
+	os_unfair_lock_unlock(&giRememberedLock);
+}
+// The set for these settings: the remembered records, else the census's for a plain frame. out: 2 * (GI_HOLD_RECORDS +
+// GI_HOLD_COMPOSES) words.
+static bool giFrameSettingsKnown(void) {
+	return atomic_load(&giFrameKnown) && !giRaySync;
+}
+// urgent: only what a first traced frame can need at these settings (the game's preparation starts these): the frames
+// before the young schedule (which no longer holds a frame), the held-light state the settings make likely, a window or
+// not, models or not, with shared bounces and without, their reuse and window-sun passes, and the compositions at the
+// settings' grid (wet or dry, highlights or not). Otherwise everything above too (the warm-up's front).
+static int giFrameSet(uint32_t features, uint32_t format, uint64_t *out, bool urgent) {
+	uint64_t census[2 * GI_WARM_MAX];
+	int c = mc_gipixel_warm_census(features, format, census), n = 0;
+	// every composition these settings can take first: the wet, packed and highlights states flip as the scene fills in, and
+	// one cannot stand in for another (the wet one writes a second target, the packed one reads the coarser grid's taps)
+	for (int i = 0; i < c && n < GI_FRAME_SET_MAX; i++)
+		if (census[2 * i] == GI_WARM_COMPOSE && (!urgent || (census[2 * i + 1] & (GI_ROUGH_SPATIAL_KEY | GI_ROUGH_TEMPORAL_KEY | GI_ROUGH_COMPOSE_KEY)) ||
+		                                         ((census[2 * i + 1] >> 1) & 1) == ((features & GI_WARM_PREPARED) != 0))) {
+			out[2 * n] = census[2 * i];
+			out[2 * n + 1] = census[2 * i + 1];
+			n++;
+		}
+	// then what the frames drew with last time at these settings (the remembered union), else the census's path kernels for
+	// any scene at these settings: models in view or not, a held light or not, a window or not, each young schedule, with
+	// and without shared bounces, and their reuse and window-sun passes (not the lean no-absorber pairs, which never hold a
+	// frame, nor the optional constants, drawn without until ready)
+	uint64_t remembered[2 * (GI_HOLD_RECORDS + GI_HOLD_COMPOSES)];
+	int r = mc_gipixel_remembered_export(remembered, GI_HOLD_RECORDS + GI_HOLD_COMPOSES);
+	const GiRayFlags optional = GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_LOOK_CLOUD_SUN | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
+	                            GI_RAY_LIGHT_CACHE_BOUNCE;
+	for (int i = 0; i < (r ? r : c) && n < GI_FRAME_SET_MAX; i++) {
+		uint32_t kernel = (uint32_t) (r ? remembered : census)[2 * i];
+		uint64_t f = (r ? remembered : census)[2 * i + 1];
+		bool keep = r ? true : (kernel == GI_DIFFUSE_KERNEL || kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL ||
+		                        kernel == GI_SOLAR_KERNEL) && !(f & (GI_RAY_NO_ABSORBERS | optional));
+		if (keep && !r && urgent)
+			keep = !(f & (GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP)) && ((f & GI_RAY_ENTITY_LIGHTS) != 0) == ((features & GI_WARM_ENTITY_LIGHTS) != 0);
+		for (int j = 0; keep && j < n; j++) keep = !(out[2 * j] == kernel && out[2 * j + 1] == f);
+		if (keep) {
+			out[2 * n] = kernel;
+			out[2 * n + 1] = f;
+			n++;
+		}
+	}
+	return n;
+}
+// The game's preparation (giPixelBuild): the first frame's set started on urgent workers, not waited for; the frames find
+// them in flight (counted as needed now: the warm-up gives way).
+static void giHoldStartRemembered(GiPixel *s) {
+	if (giRaySync || !atomic_load(&giFrameKnown)) {
+		giHoldPrewarm(s); // (no settings known: the remembered records as before)
+		return;
+	}
+	uint64_t set[2 * GI_FRAME_SET_MAX];
+	int n = giFrameSet(atomic_load(&giFrameFeatures), atomic_load(&giFrameFormat), set, true);
+	bool preparing = giPreparing;
+	giPreparing = false; // (so a composition is handed to an urgent worker too)
+	for (int i = 0; i < n; i++) {
+		if (set[2 * i] == GI_WARM_COMPOSE) {
+			bool pending;
+			giComposeRecord(s, (uint32_t) set[2 * i + 1], &pending);
+		} else {
+			giRayStartUrgent(s, (GiRayKernel) set[2 * i], (GiRayFlags) set[2 * i + 1]);
+		}
+	}
+	giPreparing = preparing;
 }
 
 static GiSwitches giSwitchesOf(GiPixel *s, const GiPixelParams *p) {
@@ -142,8 +276,8 @@ static void giHoldWait(GiHold *h, atomic_bool *ready) {
 }
 // A ray record the new switches need: the ordinary one waited for, its lean pair (GI_RAY_NO_ABSORBERS, which giRayVariant
 // uses only once ready) started beside it.
-static void giHoldWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, uint32_t flags) {
-	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
+static void giHoldWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
+	GiRayVariant *v = giRayStartUrgent(s, kernel, flags & ~GI_RAY_NO_ABSORBERS); // (the player's change waits for it)
 	if (v) giHoldWait(h, &v->ready);
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
 }
@@ -161,7 +295,7 @@ static void giHoldPredict(GiPixel *s, GiHold *h, const GiSwitches *from, const G
 	uint32_t changed = from->control ^ to->control;
 	for (int i = 0; i < h->drawnCount; i++) {
 		GiRayKernel kernel = h->drawn[i]->kernel;
-		uint32_t f = h->drawn[i]->flags;
+		GiRayFlags f = h->drawn[i]->flags;
 		if (kernel == GI_ROUGH_KERNEL && !to->materials && !s->roughReflections) continue; // (the rough passes stop)
 		if (from->materials != to->materials) f = to->materials ? f | GI_RAY_MATERIALS : f & ~GI_RAY_MATERIALS;
 #define GI_HOLD_FLAG(bit, flag, when) \
@@ -194,7 +328,7 @@ static void giHoldPredict(GiPixel *s, GiHold *h, const GiSwitches *from, const G
 	if (from->materials != to->materials && (to->materials || s->roughReflections)) {
 		uint32_t format = 0;
 		for (int i = 0; i < h->composeDrawnCount && !format; i++) format = h->composeDrawn[i] >> 5;
-		giRayStart(s, GI_ROUGH_KERNEL, giRayVariantFlags(GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (to->materials ? GI_RAY_MATERIALS : 0)));
+		giRayStartUrgent(s, GI_ROUGH_KERNEL, giRayVariantFlags(GI_ROUGH_KERNEL, GI_RAY_CONDUCTORS | (to->materials ? GI_RAY_MATERIALS : 0)));
 		giHoldWaitCompose(s, h, GI_ROUGH_TEMPORAL_KEY);
 		giHoldWaitCompose(s, h, GI_ROUGH_SPATIAL_KEY);
 		if (format) giHoldWaitCompose(s, h, GI_ROUGH_COMPOSE_KEY | (format << 5) | ((uint32_t)to->materials << 3));
@@ -248,19 +382,27 @@ static void giHoldBegin(GiPixel *s, GiPixelParams *p) {
 }
 // Neighbours of a drawn diffuse or mirror variant that only the scene changes: the entity structure (GI_RAY_ACTORS)
 // appearing or leaving, and for the diffuse kernel a window (GI_RAY_APERTURES). Started once a record, not waited for.
+// And of every drawn variant but the light subpaths' (which a moving light leaves alone), the one a first moving light
+// needs, with the bits giHoldScene found it would add (h->movingBits), as giHoldPredictScene will ask for it: without it a
+// torch taken in hand was drawn only once that pipeline had compiled, seconds later at the quality level.
 static int giHoldNeighborsOff; // test aid (GI_ASYNC_SWAP_ONLY): no neighbours, so that a scene change has to be held
 static void giHoldNeighbors(GiPixel *s, GiHold *h) {
 	for (int i = 0; i < h->drawnCount && !giHoldNeighborsOff; i++) {
 		GiRayVariant *v = h->drawn[i];
+		if ((h->movingBits & ~v->movingNeighbors) && v->kernel != GI_LIGHT_KERNEL) {
+			v->movingNeighbors |= h->movingBits;
+			GiRayFlags with = giRayVariantFlags(v->kernel, v->flags | h->movingBits) & ~GI_RAY_NO_ABSORBERS;
+			if (with != (v->flags & ~GI_RAY_NO_ABSORBERS)) giRayStart(s, v->kernel, with);
+		}
 		if (v->neighbors || (v->kernel != GI_DIFFUSE_KERNEL && v->kernel != GI_MIRROR_KERNEL)) continue;
 		v->neighbors = true;
-		uint32_t f = v->flags & ~GI_RAY_NO_ABSORBERS;
+		GiRayFlags f = v->flags & ~GI_RAY_NO_ABSORBERS;
 		giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f ^ GI_RAY_ACTORS));
 		if (v->kernel == GI_DIFFUSE_KERNEL) giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f ^ GI_RAY_APERTURES));
 		// and each other scene bit it has leaving (a lamp, a metal, the distant terrain, a moving light going away), which
 		// cannot be held: there is nothing left to draw it with
-		uint32_t leaving = f & GI_SCENE_RAY_BITS & ~(GI_RAY_ACTORS | GI_RAY_APERTURES);
-		for (uint32_t bit = 1; leaving; bit <<= 1)
+		GiRayFlags leaving = f & GI_SCENE_RAY_BITS & ~(GI_RAY_ACTORS | GI_RAY_APERTURES);
+		for (GiRayFlags bit = 1; leaving; bit <<= 1)
 			if (leaving & bit) {
 				leaving &= ~bit;
 				giRayStart(s, v->kernel, giRayVariantFlags(v->kernel, f & ~bit));
@@ -340,9 +482,9 @@ static bool giPixelComposeReady(GiPixel *s, MTLPixelFormat format, bool wet) {
 }
 
 // The scene bits this frame's inputs ask for, by giPixelTrace's own conditions (and the composition's water-bed light).
-static uint32_t giSceneBits(GiPixel *s, const GiScene *g, const GiActorFrame *actors, const GiPixelParams *p, bool wet) {
+// moving: a moving light is in the frame (p->moving.w > 0 with the ring's buffer), or, for giHoldNeighbors, would be.
+static uint32_t giSceneBits(GiPixel *s, const GiScene *g, const GiActorFrame *actors, const GiPixelParams *p, bool wet, bool moving) {
 	uint32_t bits = 0;
-	bool moving = p->moving.w > 0 && mc_dl_frame_buffer();
 	if (actors->scene) bits |= GI_RAY_ACTORS;
 	if (p->sun.w > 0 && g->portalCount && (simd_any(p->sky.xyz > 0) || (p->sun.w > 2.5 && simd_any(p->sun.xyz > 0)))) bits |= GI_RAY_APERTURES;
 	if (mc_fargi_scene(s->far) && s->farTrace) bits |= GI_RAY_DISTANT;
@@ -360,8 +502,8 @@ static uint32_t giSceneBits(GiPixel *s, const GiScene *g, const GiActorFrame *ac
 	if (wet) bits |= GI_SCENE_WET;
 	return bits;
 }
-static void giHoldSceneWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, uint32_t flags) {
-	GiRayVariant *v = giRayStart(s, kernel, flags & ~GI_RAY_NO_ABSORBERS);
+static void giHoldSceneWaitRay(GiPixel *s, GiHold *h, GiRayKernel kernel, GiRayFlags flags) {
+	GiRayVariant *v = giRayStartUrgent(s, kernel, flags & ~GI_RAY_NO_ABSORBERS); // (the scene change is held for it)
 	if (v && h->sceneWaitCount < 2 * GI_HOLD_RECORDS) h->sceneWait[h->sceneWaitCount++] = &v->ready;
 	if (flags & GI_RAY_NO_ABSORBERS) giRayStart(s, kernel, flags);
 }
@@ -373,10 +515,10 @@ static void giHoldPredictScene(GiPixel *s, GiHold *h, uint32_t added, const GiPi
 	bool bit21 = p->control.y > 1 && (p->control.x & (1u << 21));
 	for (int i = 0; i < h->drawnCount; i++) {
 		GiRayKernel kernel = h->drawn[i]->kernel;
-		uint32_t f = h->drawn[i]->flags;
+		GiRayFlags f = h->drawn[i]->flags;
 		// (the light subpaths' kernel is asked for with the diffuse flags it uses only)
-		uint32_t mine = kernel == GI_LIGHT_KERNEL ? rays & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES | GI_RAY_SURFACE_PATHS) : rays;
-		uint32_t g2 = giRayVariantFlags(kernel, f | mine);
+		GiRayFlags mine = kernel == GI_LIGHT_KERNEL ? rays & (GI_RAY_ACTORS | GI_RAY_CONDUCTORS | GI_RAY_APERTURES | GI_RAY_SURFACE_PATHS) : rays;
+		GiRayFlags g2 = giRayVariantFlags(kernel, f | mine);
 		if (g2 != f) giHoldSceneWaitRay(s, h, kernel, g2);
 		if (kernel != GI_DIFFUSE_KERNEL) continue;
 		if (added & GI_RAY_APERTURES) {
@@ -402,8 +544,10 @@ static void giHoldPredictScene(GiPixel *s, GiHold *h, uint32_t added, const GiPi
 // The game, once the frame's inputs are known: the scene bits to leave out of this frame (none before GI first drew).
 static uint32_t giHoldScene(GiPixel *s, const GiScene *g, const GiActorFrame *actors, const GiPixelParams *p, bool wet) {
 	GiHold *h = s->hold;
-	uint32_t want = giSceneBits(s, g, actors, p, wet);
+	bool moving = p->moving.w > 0 && mc_dl_frame_buffer();
+	uint32_t want = giSceneBits(s, g, actors, p, wet, moving);
 	if (!h) return 0;
+	h->movingBits = moving ? 0 : giSceneBits(s, g, actors, p, wet, true) & GI_SCENE_RAY_BITS & ~want;
 	h->sceneProbing = false;
 	h->sceneApplied = want;
 	uint32_t added = h->heldValid ? want & ~h->sceneDrawn : 0;

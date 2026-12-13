@@ -12,7 +12,7 @@ static uint32_t giTrials(void) {
 }
 // GI_ALSO=<words>: combinations of phase 2's switches. Every resolve also runs with the named switches on, as the game
 // would set them: highlights, entities (control bits 12 and 13), shafts (the traced visibility volume), far (far range),
-// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15). A check that toggles one of them itself compares it against
+// rough, reflections, glass (with reflections), reference, detail (the compute filter's detail kernels, control bit 15), young (the young-history clamp at GI_YOUNG_STRENGTH, 1 by default), lightcache (the world-space light cache; GI_LIGHT_CACHE=3 with its bounce part), bouncescale (bounced light on GI_BOUNCE_SCALE percent of the texels, 25 by default). A check that toggles one of them itself compares it against
 // itself, so combine a check only with switches it does not own. Every composed frame must be finite (COMBO lines). The
 // shafts only fill the volume the mod's volumetric light reads later in the frame (no VL here): the GI frame is unchanged.
 static float *pixels(Enc *e, id<MTLTexture> t);
@@ -51,6 +51,13 @@ static int resolveWithTrials(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> s
 	if (giAlso("materials")) mc_gipixel_materials(s, 1);
 	if (giAlso("lookemitters")) mc_gipixel_look_emitters(s, 1);
 	if (giAlso("bouncereuse")) copy.control.x |= GI_TEST_BOUNCE_RESERVOIRS;
+	// (3: with its bounce part. Each history reset counts as another level, which empties the table: the checks publish
+	// unrelated scenes one after the other with no edit announced, which the game never does, and a node of an earlier
+	// scene on the same plane would otherwise keep its light, the longer the fewer paths feed it.)
+	static int comboWorld = 1;
+	if (giAlso("lightcache")) mc_gipixel_light_cache(s, getenv("GI_LIGHT_CACHE") ? atoi(getenv("GI_LIGHT_CACHE")) : 1, comboWorld += copy.control.w != 0);
+	if (giAlso("bouncescale")) mc_gipixel_bounce_scale(s, getenv("GI_BOUNCE_SCALE") ? atoi(getenv("GI_BOUNCE_SCALE")) : 25);
+	if (giAlso("young")) mc_gipixel_young_clamp(s, getenv("GI_YOUNG_STRENGTH") ? (float)atof(getenv("GI_YOUNG_STRENGTH")) : 1);
 	int result = mc_gipixel_resolve(s, gi, enc, scene, depth, &copy);
 	if (scene.pixelFormat == MTLPixelFormatRGBA16Float) {
 		float *v = pixels(enc, scene);
@@ -480,6 +487,25 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 	float low = 1 + 3*2.f/9.f, high = 1 + 3*8.f/9.f + 6.f/9.f;
 	check(fabs(light[0].areaDistribution.y - low/(low + high)) < 1e-6, "liquid selection tracks exposed area");
 }
+// GI_ALSO=fixed (guideWrite): as in the game, a frame that asks for the polished mirrors while the guides lack shader write
+// draws without them, and the next begin makes the guides again with it (the documented one-frame restart). Cases that
+// resolve mirror frames with no begin in between run that frame and begin first. (The raster depth the earlier cases left
+// is copied into the new guide, as the world pass would draw it again.)
+static void mirrorGuideRestart(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p) {
+	if (!giAlso("fixed") || s->guideWrite) return;
+	p.lightDir.w = 1;
+	check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) > 0, "a frame asking for the polished mirrors");
+	finish(enc);
+	id<MTLTexture> rasterDepth = [s->rasterDepth retain];
+	check(mc_gipixel_begin_scaled(s, enc, s->allocW, s->allocH, s->renderW, s->renderH, s->scaleNumerator,
+	                              s->scaleDenominator, s->skipMetalFX ? 2 : 0) != 0 && s->guideWrite,
+	      "the next begin makes the guides again with shader write for the mirrors");
+	id<MTLBlitCommandEncoder> copy = [mc_frame_cmd(enc) blitCommandEncoder];
+	[copy copyFromTexture:rasterDepth toTexture:s->rasterDepth];
+	[copy endEncoding];
+	finish(enc);
+	[rasterDepth release];
+}
 #include "filter.h"
 #include "transmission.h"
 #include "nearby_area.h"
@@ -490,6 +516,8 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "environment.h"
 #include "window.h"
 #include "look.h"
+#include "glasstint.h"
+#include "lookreach.h"
 #include "bounce.h"
 #include "modeldonor.h"
 #include "solar.h"
@@ -519,6 +547,7 @@ static void fluidFaces(GiState *g, GiCell *cells, GiParams *gp) {
 #include "lightedits.h"
 #include "energylamp.h"
 #include "fence.h"
+#include "furniture.h"
 #include "robustness.h"
 // Drop the caller's source and context while the compiler is working. Repeated
 // clipped world lifetimes must leave the published renderer as the sole owner.
@@ -542,6 +571,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "reference.h"
 #include "shafts.h"
 #include "translucent.h"
+#include "panelight.h"
 #include "entitylights.h"
 #include "farrange.h"
 #include "roughreflect.h"
@@ -553,9 +583,20 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "pair.h"
 #endif
 #include "player.h"
+#ifdef GI_MIRROR_MOBS_BASE
+// (to run GI_MIRROR_MOBS_ONLY against sources from before the mobs switch: it did not exist, so setting it does nothing)
+static void mc_gipixel_reflection_actors(GiPixel *s, int on) { (void)s; (void)on; }
+#endif
+#ifndef GI_GLASS_BASE
+#include "mirrormobs.h"
+#endif
 #include "dimensions.h"
 #include "detail.h"
+#include "young.h"
+#include "looktotal.h"
+#include "youngcompare.h"
 #include "lookcost.h"
+#include "lightcache.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
 static void checkStoredRadiance(Ctx *ctx, NSString *source) {
@@ -721,6 +762,14 @@ int main(int argc, char **argv) {
 		}
 		GiPixel *s = mc_gipixel_new(&ctx, source.UTF8String, err, sizeof err);
 		check(s != NULL, err);
+		// GI_ALSO=fixed: mcopt.shade.ptgi.test.fixed.* as the game sets it (GI_FIXED=<bits>, default 1: guideWrite), from the
+		// first allocation on (set once: the census case, roughreflect.h, turns its own bit on and off).
+		if (giAlso("fixed")) mc_gipixel_fixed(s, getenv("GI_FIXED") ? atoi(getenv("GI_FIXED")) : 1);
+#ifndef GI_MIRROR_MOTION_BASE
+		// GI_MIRROR_HISTORY=<frames>: the mirrors' history as the game sets it (mcopt.shade.ptgi.test.reflections.history: 8), for
+		// the cost harnesses and the cases that do not set it themselves; unset, none (the mirrors as before).
+		if (getenv("GI_MIRROR_HISTORY")) mc_gipixel_mirror_history(s, atoi(getenv("GI_MIRROR_HISTORY")));
+#endif
 		if (getenv("GI_VARIANTS_ONLY")) {
 			for (unsigned bits=0;bits<32;bits++) {
 				uint32_t flags=(bits&1 ? GI_RAY_APERTURES : 0) | (bits&2 ? GI_RAY_DISTANT : 0)
@@ -783,16 +832,20 @@ int main(int argc, char **argv) {
 		int w = argc > 2 ? atoi(argv[2]) : 320, h = getenv("GI_HEIGHT") ? atoi(getenv("GI_HEIGHT")) : w * 2 / 3;
 		int neural = argc >= 4 && !strcmp(argv[3], "raw") ? 0 : argc >= 4 && !strcmp(argv[3], "compute") ? 2 : 1;
 		const char *divisor = argc > 4 ? argv[4] : "2";
-		bool twoFifths = !strcmp(divisor, "2.5");
+		bool twoFifths = !strcmp(divisor, "2.5"), fraction = strchr(divisor, '/') != NULL;
 		int numerator = twoFifths ? 2 : 1, denominator = twoFifths ? 5 : atoi(divisor);
-		check(twoFifths || (*divisor && !divisor[1] && denominator >= 1 && denominator <= 4),
-		      "trace divisor must be 1, 2, 2.5, 3 or 4");
+		// n/d: the trace grid as that share of each axis (5/12 and 3/8 are the 42% and 37.5% steps)
+		if (fraction) check(sscanf(divisor, "%d/%d", &numerator, &denominator) == 2 && numerator >= 1 && denominator >= numerator,
+		                    "trace share n/d with n <= d");
+		check(fraction || twoFifths || (*divisor && !divisor[1] && denominator >= 1 && denominator <= 4),
+		      "trace divisor must be 1, 2, 2.5, 3, 4 or a share n/d");
 		uint64_t extent = mc_gipixel_begin_scaled(s, &enc, w, h, w, h, numerator, denominator, 0);
 		check(extent != 0, "GI guides created");
 		int begin = s->denoiser ? 2 : 1;
 		printf("begin=%d %dx%d, trace grid %dx%d\n", begin, w, h, s->w, s->h);
 		fflush(stdout);
-		check(s->w == (int)ceil(w / atof(divisor)) && s->h == (int)ceil(h / atof(divisor)) &&
+		check(s->w == (int)(((int64_t)w * numerator + denominator - 1) / denominator) &&
+		      s->h == (int)(((int64_t)h * numerator + denominator - 1) / denominator) &&
 		      (extent >> 32) == (uint32_t)s->w && (uint32_t)extent == (uint32_t)s->h,
 		      "reported trace grid covers the full viewport");
 		int filteredMethod = (begin == 2 && neural != 2) ? 2 : 3;
@@ -838,6 +891,7 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_STAGE_TIMES")) {
 			stageTimes(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, a, base, z);
+			skippedResolveTiming(s, g, &enc, scene, depth, p, neural ? filteredMethod : 1, w, h, numerator, denominator, a, base, z);
 			return 0;
 		}
 		if (getenv("GI_REFERENCE_ONLY")) {
@@ -850,6 +904,17 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_DETAIL_ONLY")) {
 			detailCheck(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_YOUNG_COST")) {
+			youngCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_YOUNG_ONLY")) {
+			if (getenv("GI_YOUNG_COMPARE") && getenv("GI_YC_COST")) youngCompareCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else if (getenv("GI_YOUNG_COMPARE") && getenv("GI_YC_GROW")) youngGrow(s, g, &enc, scene, depth, p, cells, &gp);
+			else if (getenv("GI_YOUNG_COMPARE")) youngCompare(s, g, &enc, scene, depth, p, cells, &gp);
+			else youngCheck(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_PLAYER_ONLY")) {
@@ -903,6 +968,11 @@ int main(int argc, char **argv) {
 			else translucentTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
 			return 0;
 		}
+		if (getenv("GI_PANE_LIGHT_ONLY")) {
+			if (getenv("GI_PANE_LIGHT_COST")) paneLightCost(s, g, &enc, scene, depth, p, cells, &gp);
+			else paneLightTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
 		if (getenv("GI_LOOK_CLOUD_SUN_ONLY")) {
 			if (getenv("GI_LOOK_CLOUD_SUN_COST")) lookCloudSunCost(s, g, &enc, scene, depth, p, cells, &gp);
 			else { lookCloudSunMirror(s, g, &enc, scene, depth, p, cells, &gp); lookCloudSunTest(dir, s, g, &enc, scene, depth, p, cells, &gp); lookCloudSunFar(s, g, &enc, scene, depth, p); }
@@ -912,12 +982,32 @@ int main(int argc, char **argv) {
 			lookEmittersTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_LOOK_GLASS_TINT_ONLY")) {
+			lookGlassTintTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_LOOK_SKY_ONLY")) {
 			lookSkyTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_LOOK_TOTAL_ONLY")) {
+			lookTotalTest(s, g, &enc, scene, depth, p, cells, &gp, argv[1]);
+			return 0;
+		}
+		if (getenv("GI_LOOK_REACH_ONLY")) {
+			lookReachTest(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_FENCE_ONLY")) {
 			checkFenceWindow(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FURNITURE_COST")) {
+			furnitureCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_FURNITURE_ONLY")) {
+			checkFurniture(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_SKYSTEPS_ONLY")) {
@@ -1128,6 +1218,10 @@ int main(int argc, char **argv) {
 			farRangeTest(s, g, &enc, scene, depth, p);
 			return 0;
 		}
+		if (getenv("GI_EDGE_FADE")) {
+			edgeFadeTest(s, g, &enc, scene, depth, p);
+			return 0;
+		}
 		if (getenv("GI_MATERIALS_ONLY") || getenv("GI_MATERIALS_PNG") || getenv("GI_MATERIALS_COST")) {
 			materialsTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
@@ -1145,8 +1239,16 @@ int main(int argc, char **argv) {
 			glassScaleCost(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+		if (getenv("GI_GLASS_LIST_ONLY")) {
+			glassListCase(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_GLASS_MOTION_ONLY") || getenv("GI_WATER_MOTION_ONLY")) {
+			glassMotion(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
 		if (getenv("GI_GLASS_REFLECT_COST")) {
-			glassReflectionCost(s, g, &enc, scene, depth, p, cells, &gp);
+			glassReflectionCost(s, g, &enc, scene, depth, p, cells, &gp, dir);
 			return 0;
 		}
 		if (getenv("GI_GLASS_PICTURES")) {
@@ -1154,7 +1256,7 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_GLASS_REFLECT_ONLY")) {
-			glassReflectionTest(s, g, &enc, scene, depth, p, cells, &gp);
+			glassReflectionTest(s, g, &enc, scene, depth, p, cells, &gp, dir);
 			return 0;
 		}
 #endif
@@ -1188,6 +1290,16 @@ int main(int argc, char **argv) {
 			checkPlayerLit(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
+#ifndef GI_GLASS_BASE
+		if (getenv("GI_MIRROR_MOBS_ONLY")) {
+			checkMirrorMobs(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_MIRROR_MOBS_COST")) {
+			mirrorMobsCost(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+#endif
 		if (getenv("GI_PLAYER_LIGHT_COST")) {
 			checkPlayerLightCost(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
@@ -1198,6 +1310,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_PLAYER_POOL_ONLY")) {
 			checkPlayerPool(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LIGHT_CACHE_ONLY") || getenv("GI_LIGHT_CACHE_HASH")) {
+			lightCacheTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_WATER_REFLECT_ONLY")) {
@@ -1505,6 +1621,8 @@ int main(int argc, char **argv) {
 		checkBouncedWindow(s, g, &enc, scene, depth, p, cells, &gp, z);
 		solarPatchTest(s,g,&enc,scene,depth,p,cells,&gp,z);
 		movingLightsTest(s, g, &enc, scene, depth, p, cells, &gp, z);
+		// The mirror cases resolve frames with no begin in between (GI_ALSO=fixed: see mirrorGuideRestart).
+		mirrorGuideRestart(s, g, &enc, scene, depth, p);
 		mirrorTest(s, g, &enc, scene, depth, p, cells, &gp);
 		mirrorHistoryTest(s, g, &enc, scene, depth, p, cells, &gp);
 		checkMirrorChain(s, g, &enc, scene, depth, p, cells, &gp);
@@ -1559,6 +1677,19 @@ int main(int argc, char **argv) {
 		uint64_t third = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 1, 3, 3);
 		finish(&enc);
 		check((third >> 32) == 66 && (uint32_t)third == 46 && s->reset, "33% after 40% clears history");
+		// The 42% (5/12) and 37.5% (3/8) steps: exact grids rounded up, and a live switch between steps restarts the history.
+		s->reset = 0;
+		uint64_t fiveTwelfths = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 5, 12, 3);
+		finish(&enc);
+		check((fiveTwelfths >> 32) == 83 && (uint32_t)fiveTwelfths == 58 && s->reset, "42% after 33% rounds up and clears history");
+		s->reset = 0;
+		uint64_t threeEighths = mc_gipixel_begin_scaled(s, &enc, 197, 137, 197, 137, 3, 8, 3);
+		finish(&enc);
+		check((threeEighths >> 32) == 74 && (uint32_t)threeEighths == 52 && s->reset, "37.5% after 42% rounds up and clears history");
+		s->reset = 0;
+		check(mc_gipixel_begin_scaled(s, &enc, 197, 137, 190, 133, 3, 8, 3) == threeEighths && !s->reset,
+		      "37.5% retains its grid and history during small DRS changes");
+		finish(&enc);
 		uint64_t lowGrid = mc_gipixel_begin_scaled(s,&enc,257,161,145,91,1,2,3);
 		finish(&enc);
 		for (int i=0; i<119; i++) {

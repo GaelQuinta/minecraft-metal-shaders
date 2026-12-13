@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 bool mc_gipixel_taa_model(id<MTLBuffer> *cells, id<MTLBuffer> *rectangles, simd_float4 *grid);
 NSString *mc_gipixel_taa_helpers(void);
+unsigned mc_gipixel_urgent_qos(void);
 
 typedef struct {
 	id<MTLRenderPipelineState> resolve, resolveNoMovers; // (FT2.8, audit idx 63) resolveNoMovers: TAA_MOVERS_ON false, for frames with no mover
@@ -126,7 +127,8 @@ static bool giPipelines(Taa *t) {
 		[t->giSource release];
 		t->giSource = nil;
 		t->giBuilding = dispatch_group_create();
-		dispatch_group_async(t->giBuilding, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		// (at the QoS of the builds a traced frame waits for, mcgipixel.m: the ordinary resolve is drawn until it is ready)
+		dispatch_group_async(t->giBuilding, dispatch_get_global_queue((qos_class_t) mc_gipixel_urgent_qos(), 0), ^{
 			@autoreleasepool {
 				MTLCompileOptions *o = [[MTLCompileOptions new] autorelease];
 				o.languageVersion = MTLLanguageVersion3_0;
@@ -325,8 +327,7 @@ id<MTLTexture> mc_taa_history(Taa *t) { return t->hist[t->cur]; }
 // Its linear view depth (R16Float, blocks).
 id<MTLTexture> mc_taa_history_depth(Taa *t) { return t->depth[t->cur]; }
 
-void mc_taa_free(Taa *t) {
-	if (!t) return;
+static void taaRelease(Taa *t) {
 	if (t->giBuilding) {
 		dispatch_group_wait(t->giBuilding, DISPATCH_TIME_FOREVER); // (a worker may still be building the GI variant)
 		dispatch_release(t->giBuilding);
@@ -347,4 +348,14 @@ void mc_taa_free(Taa *t) {
 	}
 	[t->noReactive release];
 	free(t);
+}
+void mc_taa_free(Taa *t) {
+	if (!t) return;
+	// (path tracing: a worker still building the GI variant is waited for on a background queue, then everything is released
+	// there, so that the render thread does not wait for a compile; nothing here is shared with a later state)
+	if (t->giBuilding && dispatch_group_wait(t->giBuilding, DISPATCH_TIME_NOW) != 0) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ taaRelease(t); });
+		return;
+	}
+	taaRelease(t);
 }

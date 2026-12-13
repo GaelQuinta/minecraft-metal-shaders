@@ -67,6 +67,14 @@ static float giRandom(thread uint &v) {
 static uint giIndex(uint3 p, uint n) {
 	return p.x + n * (p.y + n * p.z);
 }
+// A fallback body (ShadeChunkGi.body: a chest's, bell's, anvil's or hopper's outline boxes) is marked by sky.w -1 on a
+// shape cell (type 2 without baked faces, sky.z 0). Its boxes stop traced light but are not the block's visible model,
+// which the raster draws: its faces keep their raster light where the traced light beside them supports it (giBodyFaces), and a
+// receiver whose surface lies inside the boxes (a bell inside its frame's box, the floor under it) starts its rays outside
+// them (giLeaveBody).
+static bool giFallbackBody(device const GiCell &c) {
+	return c.albedo.w == 2 && c.sky.z == 0 && c.sky.w < 0;
+}
 // A ray that escapes our finite volume still has world terrain beyond its endpoint.
 // Use the game's skylight at that boundary as an exterior visibility estimate. A
 // dark interior receiver can see a real opening along the ray, and dark terrain

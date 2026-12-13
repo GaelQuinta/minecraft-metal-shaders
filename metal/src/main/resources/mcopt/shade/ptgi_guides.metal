@@ -118,7 +118,7 @@ static float4 giTranslucentLight(texture3d<half> volume, float3 grid, float3 p, 
 	constexpr sampler linear(filter::linear, address::clamp_to_edge);
 	float size = float(volume.get_width()), depth = float(volume.get_depth());
 	if (size < 1.0) return 0.0;
-	float3 corner = grid + float3(volume.read(uint3(0, 0, volume.get_depth() - 1)).xyz);
+	float3 corner = grid + float3(volume.read(uint3(0, 0, 6 * volume.get_width())).xyz);
 	float3 q = p - corner, edge = min(q, size - q);
 	float coverage = smoothstep(1.0, 3.0, min(edge.x, min(edge.y, edge.z)));
 	if (coverage <= 0.0) return 0.0;
@@ -136,4 +136,69 @@ static float4 giTranslucentLight(texture3d<half> volume, float3 grid, float3 p, 
 	}
 	if (total <= 0.0) return 0.0;
 	return float4(light / total, coverage * saturate(2.0 * open / total));
+}
+// Whether every translucent surface takes the volume's light (the translucents preview) rather than glass panes alone
+// (mcopt.shade.ptgi.test.paneLight without it: the corner texel's w is 2, gi_translucent_volume).
+static bool giTranslucentAll(texture3d<half> volume) {
+	return volume.get_width() > 0 && volume.read(uint3(0, 0, 6 * volume.get_width())).w < 1.5h;
+}
+// A glass pane's glass face, frame included: a face on one of the pane's two planes, 7/16 and 9/16 across its block along
+// its normal (template_glass_pane_*: the bar from 7 to 9). A glass block, ice, slime, honey, a nether portal (6/16 and
+// 10/16) and the pane's thin top, bottom and end faces (on block faces) are not. p - grid is grid-local, so whole blocks.
+static bool giPaneFace(float3 local, float3 n) {
+	uint axis = abs(n.x) > .9 ? 0u : abs(n.y) > .9 ? 1u : abs(n.z) > .9 ? 2u : 3u;
+	if (axis > 2u) return false;
+	float f = local[axis] - floor(local[axis]);
+	return abs(f - 7.0 / 16.0) < 1.0 / 256.0 || abs(f - 9.0 / 16.0) < 1.0 / 256.0;
+}
+// The light a translucent face at camera-relative p with normal n takes from the volume: every face under the translucents
+// preview, a glass pane's alone under mcopt.shade.ptgi.test.paneLight. A face reads giTranslucentLight half a block in front
+// of it, at the centre of the open cell it faces. A pane's face reads it where it lies instead: its own cell is open, and
+// that cell's texel, at the bar's middle 1/16 behind the face, holds for each face the light from the side it faces (the
+// glass stops no ray), which is the light at the face; half a block out it would be the light of the room in front, a
+// quarter brighter than the face's beside a lamp. So each of a pane's sides takes the light of its own side: a pane between
+// a lamp-lit room and a dark one is dark on the dark room's side, as the wall beside it is (vanilla's flood fill lights both).
+// A pane fades back to the raster's light from GI_PANE_NEAR to GI_PANE_FAR blocks from the camera (on its farthest axis),
+// where the volume always covers it fully: it moves only once the camera is more than 4 blocks off its centre (up to 4.99,
+// GI_TRANSLUCENT_SLACK), so its own fade over its last three blocks can lie 8 blocks from the camera, and a move of up to
+// five blocks would then switch a pane between the raster's light and the traced in one frame.
+constant float GI_PANE_NEAR = 5.5, GI_PANE_FAR = 8.0;
+// A glass block's face (clear, stained, tinted, another mod's): a face on a block face whose cell behind it the volume marks
+// as a glass block (gi_translucent_volume writes the mark into the n slices after its corner's every frame).
+static bool giGlassBlockFace(texture3d<half> volume, float3 grid, float3 p, float3 n) {
+	uint size = volume.get_width();
+	uint axis = abs(n.x) > .9 ? 0u : abs(n.y) > .9 ? 1u : abs(n.z) > .9 ? 2u : 3u;
+	if (axis > 2u) return false;
+	float3 local = p - grid;
+	float f = local[axis] - floor(local[axis]);
+	if (f > 1.0 / 256.0 && f < 1.0 - 1.0 / 256.0) return false;
+	int3 cell = int3(floor(local - n * 0.25)) - int3(volume.read(uint3(0, 0, 6 * size)).xyz);
+	if (any(cell < 0) || any(cell >= int(size))) return false;
+	return volume.read(uint3(uint(cell.x), uint(cell.y), 6 * size + 1 + uint(cell.z))).x > 0.5h;
+}
+// A glass face the volume can light: a pane's or a glass block's.
+static bool giGlassFace(texture3d<half> volume, float3 grid, float3 p, float3 n) {
+	return volume.get_width() > 0 && (giPaneFace(p - grid, n) || giGlassBlockFace(volume, grid, p, n));
+}
+// The light a glass face takes (giGlassFace): the raster's sky and fill share (sky: the author's shadeLit2 share without
+// block light) as he gives it, and in place of his block light (block: that share, coloured light included) the traced
+// light (traced, times the glass's albedo) in the part of the raster's light his block light makes up. Glass is lit through:
+// vanilla's sky light reaches both of its sides alike, and by day that is what its frame shows (pale under an open sky);
+// the volume sees only a face's own side and holds no direct sun, so the underside of a clear glass roof took only the room
+// below's bounce, tinted by the floor and stained walls and near black in the morning. Block light is what passes through
+// glass wrongly, a lamp's room lighting a pane's far side, so it alone is replaced: at night, by a lamp, the share is nearly
+// all block light and a pane's dark side takes its own side's traced light; by day under the sky it is the author's light.
+static float3 giGlassLight(float3 traced, float3 sky, float3 block) {
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float b = dot(max(block, 0.0), luminance), total = b + dot(max(sky, 0.0), luminance);
+	return max(sky, 0.0) + max(traced, 0.0) * (total > 0.0 ? b / total : 1.0);
+}
+static float4 giTranslucentFaceLight(texture3d<half> volume, float3 grid, float3 p, float3 n) {
+	if (volume.get_width() < 1) return 0.0;
+	bool pane = giPaneFace(p - grid, n), all = giTranslucentAll(volume);
+	bool glass = !pane && !all && giGlassBlockFace(volume, grid, p, n);
+	if (!pane && !glass && !all) return 0.0;
+	float4 light = giTranslucentLight(volume, grid, pane ? p : p + n * 0.5, n);
+	if (pane || glass) light.w *= 1.0 - smoothstep(GI_PANE_NEAR, GI_PANE_FAR, max(abs(p.x), max(abs(p.y), abs(p.z))));
+	return light;
 }

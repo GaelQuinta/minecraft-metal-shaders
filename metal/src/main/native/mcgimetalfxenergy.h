@@ -29,8 +29,9 @@ void mc_gipixel_metalfx_energy(GiPixel *s, int on) {
 	if (!s->energyOn) giEnergyFree(s);
 }
 
-// After MetalFX has written s->output, in the same command buffer.
-static void giEnergyEncode(GiPixel *s, id<MTLCommandBuffer> cb, bool reset) {
+// After MetalFX has written s->output, in the same command buffer. (The upscale trial, mcgimetalfxupscale.h: fed is the light it
+// was given, denoised its render-size image.)
+static void giEnergyEncode(GiPixel *s, id<MTLCommandBuffer> cb, bool reset, id<MTLTexture> fed, id<MTLTexture> denoised) {
 	if (!s->energyOn) return;
 	// Built with the tracer on the preparation worker (giPixelBuild); the game never compiles them on the render thread, so
 	// if that failed the correction is simply not applied (it only scales brightness). Fixtures build them here as before.
@@ -50,7 +51,7 @@ static void giEnergyEncode(GiPixel *s, id<MTLCommandBuffer> cb, bool reset) {
 			return;
 		}
 	}
-	GiEnergyParams e = {.size = {(uint32_t)s->output.width, (uint32_t)s->output.height}, .rate = GI_ENERGY_RATE,
+	GiEnergyParams e = {.size = {(uint32_t)fed.width, (uint32_t)fed.height}, .rate = GI_ENERGY_RATE,
 	                    .lowest = 1e-8f, .least = .5f, .most = 2};
 	e.tiles = (simd_uint2){(e.size.x + GI_ENERGY_TILE - 1) / GI_ENERGY_TILE, (e.size.y + GI_ENERGY_TILE - 1) / GI_ENERGY_TILE};
 	NSUInteger length = (NSUInteger)e.tiles.x * e.tiles.y * sizeof(simd_float4);
@@ -66,12 +67,12 @@ static void giEnergyEncode(GiPixel *s, id<MTLCommandBuffer> cb, bool reset) {
 	[c setBytes:&e length:sizeof e atIndex:0];
 	[c setBuffer:s->energyTiles offset:0 atIndex:1];
 	[c setComputePipelineState:s->energyTilesPipeline];
-	[c setTexture:s->raw atIndex:0];
-	[c setTexture:s->output atIndex:1];
+	[c setTexture:fed atIndex:0];
+	[c setTexture:denoised atIndex:1];
 	[c dispatchThreadgroups:MTLSizeMake(e.tiles.x, e.tiles.y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 	[c memoryBarrierWithScope:MTLBarrierScopeBuffers];
 	[c setComputePipelineState:s->energyApplyPipeline];
-	[c setTexture:s->output atIndex:0];
-	[c dispatchThreads:MTLSizeMake(e.size.x, e.size.y, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+	[c setTexture:denoised atIndex:0];
+	[c dispatchThreads:MTLSizeMake(denoised.width, denoised.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
 	[c endEncoding];
 }

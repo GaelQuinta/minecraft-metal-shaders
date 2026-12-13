@@ -86,7 +86,16 @@ static uint2 giChooseGrazingRaster(uint2 center, uint2 xy, texture2d<half> mater
 
 // A baked model can own art on the other side of a voxel boundary. Both the
 // adaptive selection and the actual path origin use the same pair of cells.
-static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air) {
+// mcopt.shade.ptgi.test.bodyFaces (moverBounds[61].w, ShadePixelGi): 0 (default) a fallback body's faces are traced like
+// any receiver, from their body's cell face (giBodyFront), and compose by their own traced light (giFallbackSupport): a
+// property of the place, the same from every view; 1 they compose from the traced light of the receivers beside them on
+// screen, traced themselves only where there are none (giBodyNeighbour: cheaper, but the share steps where a tap crosses a
+// silhouette on screen, and the steps move with the camera); 2 they keep the raster's light whatever the trace finds.
+static int giBodyFaces(constant GiPixelParams &p) {
+	float m = p.moverBounds[61].w;
+	return m > 1.5 ? 2 : m > .5 ? 1 : 0;
+}
+static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air, bool bodies = false) {
 	device const GiCell &back = cells[giIndex(uint3(solid), side)];
 	device const GiCell &front = cells[giIndex(uint3(air), side)];
 	float backType = back.albedo.w, frontType = front.albedo.w;
@@ -98,7 +107,63 @@ static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 
 		return true;
 	}
 	if (foliage && !(backType == 3 || (backType == 2 && back.sky.z < 0))) return false;
-	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3);
+	// A fallback body's boxes are not its model's faces: those are receivers only with bodies (giBodyFaces, gi_pixel_trace:
+	// not every one is traced) and compose from the traced light beside them (gi_pixel_compose).
+	return backType > 0 && backType < 4 && (frontType == 0 || frontType == 2 || frontType == 3) && (bodies || !giFallbackBody(back));
+}
+
+// With bodyFaces 1 a fallback body's face is lit from the traced light of the ordinary receivers beside it on screen: the trace
+// grid's texels at GI_BODY_TAPS places around it, eight directions at 0.5, then 1, then 1.75 blocks (composition stops at the third that counts) (giBodyFootprint: blocks per
+// trace texel at the face). A texel counts (giBodyNeighbour) where the raster there is an ordinary terrain receiver (not a
+// fallback body's face, a glowing block's, an entity, a plant or foliage) whose open cell is the cell the face looks into across its body's
+// cell face (for a face recessed inside the cell, a shelf's compartment, the cell in front of the body, not the recess) or
+// one next to that one, in front of that cell face, or beside the body facing the same way with a full block behind it (the
+// wall a shelf stands against): light that reaches it reaches the face's side of the body, and nothing seen past the body
+// (beyond a rail, over its top) counts. gi_pixel_trace traces the face itself where none counts, from
+// its body's cell face (giBodyFront); composition reads them.
+constant int GI_BODY_TAPS = 24;
+constant float2 giBodyRing[8] = {float2(1, 0), float2(.7071, .7071), float2(0, 1), float2(-.7071, .7071), float2(-1, 0),
+                                 float2(-.7071, -.7071), float2(0, -1), float2(.7071, -.7071)};
+static float giBodyFootprint(float2 pixel, float z, float3 position, constant GiPixelParams &p) {
+	return length(giUnproject(pixel + float2(1, 0), z, p) - position) * p.screen.x / p.screen.z;
+}
+static int2 giBodyTap(int i, float2 q, float footprint) {
+	float reach = i < 8 ? .5 : i < 16 ? 1. : 1.75;
+	return int2(floor(q + giBodyRing[i & 7] * clamp(reach / max(footprint, 1e-4), 1.0, 96.0)));
+}
+template <typename Material>
+static bool giBodyNeighbour(int2 c, float3 position, float3 n, Material material, texture2d<float, access::read> rasterDepth,
+                            constant GiPixelParams &p, GiGrid cells, thread uint2 &at) {
+	if (any(c < 0) || any(c >= int2(p.screen.zw))) return false;
+	at = min(uint2((float2(c) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
+	GiGuide g = giUnpackGuide(material.read(at).a);
+	if (g.coverage <= 0 || g.entity || g.plant || g.far || g.mirror || g.foliage) return false;
+	float depth = rasterDepth.read(at).x;
+	if (!(depth > 0)) return false;
+	float3 there = giUnproject(float2(at) + .5, depth, p);
+	int side = int(p.grid.w);
+	float3 local = position - p.grid.xyz, near = there - p.grid.xyz;
+	int3 solid = int3(floor(near - g.normal * .03)), air = int3(floor(near + g.normal * .03));
+	if (any(min(solid, air) < 0) || any(max(solid, air) >= side) || !giTerrainReceiver(cells, side, false, solid, air)) return false;
+	// (not a glowing block's face: its own glow is no measure of the light arriving)
+	if (any(cells[giIndex(uint3(solid), side)].emission.rgb > 0)) return false;
+	int3 body = int3(floor(local - n * .03)), open = body + int3(n);
+	if (any(abs(air - open) > 1)) return false;
+	float ahead = dot(float3(air - body), n);
+	if (ahead >= 1) return true;
+	// Beside the body in its own layer: a surface facing the same way whose open cell is closed behind (a wall the shelf
+	// stands against), so its light comes from the face's side alone; not the top of a rail, open to both sides.
+	if (ahead < 0 || dot(g.normal, n) < .99) return false;
+	int3 behind = air - int3(n);
+	return all(behind >= 0) && all(behind < side) && cells[giIndex(uint3(behind), side)].albedo.w == 1;
+}
+// Where a fallback body's face is traced itself: its rays start on its body's cell face, in front of the recess it may lie in
+// (a shelf's compartment, shaded by its own ledges, would otherwise judge the light on the body's side by less than reaches
+// it), as the receivers beside it that composition reads would.
+static float3 giBodyFront(float3 local, float3 n) {
+	int3 body = int3(floor(local - n * .03));
+	float3 face = float3(body) + max(n, 0.0);
+	return local + n * (max(dot(face - local, n), 0.0) + .003);
 }
 
 // Immutable registry of baked rectangle bounds in units of 1/32768 block.
@@ -115,7 +180,8 @@ static uint giBakedFace(float3 receiver, float3 donor, int3 voxel, float3 normal
 	device const ushort *records = reinterpret_cast<device const ushort *>(registry + 4) + 8 * first;
 	for (uint i = 0; i < count; i++) {
 		device const ushort *quad = records + 8 * i;
-		if ((quad[6] & 15u) != face || quad[axis] != quad[axis+3]) continue; // Exclude cutouts and diagonal plant geometry.
+		// Exclude cutouts, diagonal plant geometry and the two records of a tilted quad (giTiltedReceiver).
+		if ((quad[6] & 15u) != face || (quad[6] & 0x600u) || quad[axis] != quad[axis+3]) continue;
 		float plane = float(quad[axis]) / 32768.;
 		if (max(abs(lo[axis] - plane), abs(hi[axis] - plane)) > .002) continue;
 		constexpr float epsilon = 1. / 32768.;
@@ -123,6 +189,32 @@ static uint giBakedFace(float3 receiver, float3 donor, int3 voxel, float3 normal
 		    lo[v] >= float(quad[v]) / 32768. - epsilon && hi[v] <= float(quad[v+3]) / 32768. + epsilon) return first+i;
 	}
 	return ~0u;
+}
+
+// realModels: a receiver on a model face tilted less than the raster snaps (a lectern's desk, 22.5 degrees): its guide
+// carries the axis nearest the face's normal (the author's terrain shader snaps it, and stays as it is). The face's own
+// corners in the registry (a TILTED record pair, ShadeGiArchitecture) give its true normal, so the receiver traces about
+// that, from its own plane; its cells stay the ones found along the axis. Anything else keeps the guide's normal.
+static float3 giTiltedReceiver(float3 local, int3 voxel, float3 normal, device const GiCell &cell, device const uint *registry) {
+	if (cell.albedo.w != 2 || cell.sky.z >= 0 || cell.faces[0].w < 0) return normal;
+	uint first = uint(-cell.sky.z - 1), count = uint(cell.sky.w);
+	if (count < 2 || count > 96 || first >= registry[0] || count > registry[0] - first) return normal;
+	float3 a = local - float3(voxel);
+	device const ushort *records = reinterpret_cast<device const ushort *>(registry + 4) + 8 * first;
+	for (uint i = 0; i + 1 < count; i++) {
+		device const ushort *q = records + 8 * i;
+		if (!(q[6] & 0x200u)) continue;
+		float3 c0 = float3(q[0], q[1], q[2]) / 32768., c1 = float3(q[3], q[4], q[5]) / 32768., c3 = float3(q[11], q[12], q[13]) / 32768.;
+		float3 e1 = c1 - c0, e3 = c3 - c0, n = cross(e1, e3);
+		if (!(length(n) > 1e-8)) continue;
+		n = normalize(n);
+		float facing = dot(n, normal);
+		if (abs(facing) < .5 || abs(dot(a - c0, n)) > .004) continue;
+		float s = dot(a - c0, e1) / dot(e1, e1), t = dot(a - c0, e3) / dot(e3, e3);
+		if (s < -.01 || s > 1.01 || t < -.01 || t > 1.01) continue;
+		return facing < 0 ? -n : n;
+	}
+	return normal;
 }
 
 // A projection-only subpixel shift can move the last raster sample just
@@ -223,6 +315,42 @@ kernel void gi_prepare_receiver(device const uint *cellStorage [[buffer(2)]], co
 	selection.write(float4(any(delta != 0) ? -(1 + (delta.x + 2) + 5 * (delta.y + 2)) : 0), xy);
 }
 
+// A receiver inside a fallback body's boxes (giFallbackBody: a bell inside its frame's box, the floor under it) would have
+// every ray stopped by them from within. Its rays start where a probe along the normal leaves the boxes of the cell the
+// origin is in, as they did before the bodies were traced; a receiver on a box's outside (a chest's lid) is not moved.
+// One cell read per receiver, and one short probe for the receivers in such a cell.
+static float3 giLeaveBody(float3 origin, float3 n, int side, GiGrid cells, GiAcceleration scene,
+                          intersection_function_table<triangle_data, instancing> alpha, device const GiGeometry *geometry,
+                          device const ushort *faces, device const GiActorArgs &actors) {
+	int3 home = int3(floor(origin));
+	if (any(home < 0) || any(home >= side)) return origin;
+	uint cell = giIndex(uint3(home), side);
+	if (!giFallbackBody(cells[cell])) return origin;
+	// Twice: the exit of one box can be the entry of the next box of the same outline.
+	for (int i = 0; i < 2; i++) {
+		GiIntersector probe;
+		probe.assume_geometry_type(geometry_type::triangle);
+		auto hit = probe.intersect(ray(origin, n, .001, 1.75), scene, alpha);
+		if (hit.type != intersection_type::triangle || (GI_HAS_ACTORS && actors.info.y && hit.instance_id == actors.info.x)) break;
+		float3 faceNormal;
+		if (giHitCell(hit.primitive_id, hit.geometry_id, geometry[hit.instance_id], faces, uint(side), faceNormal) != cell ||
+		    dot(faceNormal, n) <= 0) break;
+		origin += n * (hit.distance + .003);
+	}
+	return origin;
+}
+
+// mcopt.shade.ptgi.test.youngPaths.budget: this frame's young texels (youngTally bit 128) and valid ones (bit 64), summed
+// into counts[0] and counts[1] for the next frames' share of added paths (mcgiyoung.h).
+kernel void gi_young_count(texture2d<uint, access::read> tally [[texture(0)]], device atomic_uint *counts [[buffer(0)]],
+                           uint2 xy [[thread_position_in_grid]]) {
+	uint v = all(xy < uint2(tally.get_width(), tally.get_height())) ? tally.read(xy).x : 0u;
+	uint young = simd_sum(uint((v & 128u) != 0)), valid = simd_sum(uint((v & 64u) != 0));
+	if (simd_is_first()) {
+		atomic_fetch_add_explicit(counts, young, memory_order_relaxed);
+		atomic_fetch_add_explicit(counts + 1, valid, memory_order_relaxed);
+	}
+}
 kernel void gi_pixel_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
     device const uint *cellStorage [[buffer(2)]], constant GiPixelParams &p [[buffer(3)]],
@@ -258,7 +386,16 @@ kernel void gi_pixel_trace(
     constant ShadeLook &cloudLook [[buffer(20), function_constant(GI_LOOK_CLOUD_SUN)]],
     texture2d<half> cloudShadow [[texture(27), function_constant(GI_LOOK_CLOUD_SUN)]],
     constant float &leafShare [[buffer(22), function_constant(GI_LEAF_LIGHT)]],
-    uint2 xy [[thread_position_in_grid]]) {
+    texture2d<half, access::read> youngHistory [[texture(23), function_constant(GI_YOUNG_SCHEDULE)]],
+    texture2d<uint, access::write> youngTally [[texture(24), function_constant(GI_YOUNG_SCHEDULE)]],
+    constant GiCacheArgs &cache [[buffer(26), function_constant(GI_CACHE_DEPOSIT)]],
+    texture2d<uint, access::write> cacheRecord [[texture(25), function_constant(GI_CACHE_RECORDS)]],
+    uint2 lane [[thread_position_in_grid]]) {
+	// GI_BOUNCE_PASS (mcopt.shade.ptgi.test.bounceScale): a thread per texel of this frame's bounce lattice; it writes that
+	// texel's bounce sample and the bounce light that could not be one (into radiance, times the cycle), nothing else.
+	const uint bounceCycle = GI_BOUNCE_SPLIT || GI_BOUNCE_PASS ? giBounceCycle(p) : 1u;
+	const uint bounceFrame = GI_BOUNCE_SPLIT || GI_BOUNCE_PASS ? giBounceFrame(p, p.control.z) : 0u;
+	const uint2 xy = GI_BOUNCE_PASS ? giBounceTexel(lane, bounceCycle, bounceFrame) : lane;
 	GiGrid cells = giGrid(cellStorage);
 	if (any(xy >= uint2(p.screen.zw)))
 		return;
@@ -290,8 +427,12 @@ kernel void gi_pixel_trace(
 		if (valid) {
 			GiGeometry owner = geometry[chosen.instance_id];
 			uint index = owner.info[chosen.geometry_id] + (chosen.primitive_id >> 1);
-			valid = ((faces[index] >> 12) & 7u) >= 6u;
-			if (valid) {
+			uint code = (faces[index] >> 12) & 7u;
+			// realModels: a model face slanted beyond the raster's snapping (a potted plant's leaves, a hanging sign's chains,
+			// giTiltedReceiver) has a plant's guide too: its own geometric normal, and no sway.
+			bool tiltedModel = code < 6u && (faces[index] & 0x8000u) != 0;
+			valid = code >= 6u || tiltedModel;
+			if (valid && !tiltedModel) {
 				device const half *delta = (device const half *)(faces + uint(owner.info.w + 32 * index) + 14 +
 																 9 * (chosen.primitive_id & 1u));
 				float2 bary = chosen.triangle_barycentric_coord;
@@ -302,7 +443,20 @@ kernel void gi_pixel_trace(
 		}
 	}
 	if (valid && !guide.entity && !guide.plant)
-		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air);
+		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) != 2);
+	if (valid && !guide.entity && !guide.plant)
+		n = giTiltedReceiver(local, solid, n, cells[giIndex(uint3(solid), side)], modelRects);
+	// A fallback body's face is traced with bodyFaces 0, and with 1 only where no receiver beside it gives composition its
+	// light (giBodyNeighbour).
+	bool bodyFace = valid && !guide.entity && !guide.plant && giFallbackBody(cells[giIndex(uint3(solid), side)]);
+	if (bodyFace && giBodyFaces(p) == 1) {
+		float2 q = float2(xy) + .5;
+		float footprint = giBodyFootprint(float2(raster) + .5, z, position, p);
+		for (int i = 0; i < GI_BODY_TAPS && valid; i++) {
+			uint2 at;
+			valid = !giBodyNeighbour(giBodyTap(i, q, footprint), position, n, material, rasterDepth, p, cells, at);
+		}
+	}
 	float3 translation = guide.plant								? bladeMotion
 						 : valid && guide.entity && p.movers.y != 0 ? giEntityTranslation(position, p)
 																	: float3(0);
@@ -357,6 +511,22 @@ kernel void gi_pixel_trace(
 	uint4 foundLight = 0;
 	// A two-sided sheet alternates its receiving side, so it keeps the path's own estimate.
 	bool reservoirs = GI_HAS_RESERVOIRS && valid && !guide.plant;
+	// GI_YOUNG_SCHEDULE: the length of the history this texel is about to extend, the compute filter's count at the
+	// reprojected texel (0: none, a reset or a texel the last frame did not see), and what the texel traced. A raster
+	// jitter of 1e6 is the native side's word that the filter starts its history anew this frame.
+	float youngBefore = 0;
+	if (GI_YOUNG_SCHEDULE && valid && p.control.w == 0 && rasterJitter.x < 1e5 && usablePrevious && !entityReject)
+		youngBefore = float(youngHistory.read(min(uint2(saturate(prev) * p.screen.zw), uint2(p.screen.zw) - 1)).a);
+	bool youngSkipped = false;
+	uint youngTraced = 0;
+	float3 cacheLamp = 0; // GI_CACHE_DEPOSIT: the next-event share of light, for the light cache's lamp part
+	// GI_CACHE_BOUNCE: this 8x8 tile's first-bounce vertices trace on this frame and refresh their nodes (one tile in
+	// bounceRefresh a frame, turning with the frame)
+	// (GI_BOUNCE_PASS: by the tile of its packed threads, whose SIMD groups trace together, not the lattice texels' own)
+	const uint2 refreshTile = (GI_BOUNCE_PASS ? lane : xy) >> 3;
+	bool cacheRefresh = GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE &&
+	                    (giHash(refreshTile.x | (refreshTile.y << 16)) + p.control.z) % max(cache.bounceRefresh, 1u) == 0;
+	uint2 cacheKept = 0; // GI_CACHE_RECORDS: the key this receiver's deposit went to and its paths, for the reuse pass
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
 			p.moving.w > 0 ? reinterpret_cast<constant ShadeDynLights *>(movingStorage) : nullptr, skyEnvironment, portals, &actors, mirrorLights,
@@ -364,6 +534,7 @@ kernel void gi_pixel_trace(
 		sampler.nearPoints = nearPoints;
 		if (GI_LOOK_CLOUD_SUN) { sampler.clouds = cloudShadow; sampler.look = &cloudLook; }
 		if (GI_LEAF_LIGHT) sampler.leafTransmit = leafShare;
+		sampler.reach = giReachOf(p); // mcopt.shade.ptgi.test.look.reach (ptgi_emitters.metal), all zero while off
 		if (lightCounts.w & 8192u) {
 			uint bricks = side / 4;
 			sampler.nearPoints += bricks*bricks*bricks;
@@ -372,10 +543,38 @@ kernel void gi_pixel_trace(
 				sampler.nearAreas = nearPoints;
 		}
 		uint rng = giHash(xy.x + xy.y * uint(p.screen.x) ^ giHash(p.control.z + 1) * 0x9e3779b9u);
-		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, p.control.z} : giPathBudget(xy,p.control.z,p.control.x);
+		// (the bounce pass: random numbers apart from the direct pass's, and its own sequence, a step each time the texel
+		// traces bounce, so that a texel's bounce directions keep the sequence's spread)
+		if (GI_BOUNCE_PASS) rng = giHash(rng ^ 0x6a09e667u);
+		const uint sequenceFrame = GI_BOUNCE_PASS ? (bounceFrame / bounceCycle) * (bounceFrame != p.control.z ? 2u : 1u) +
+		                                            (bounceFrame != p.control.z ? p.control.z & 1u : 0u) : p.control.z;
+		GiPathBudget budget = GI_SINGLE_PATH ? GiPathBudget{1u, sequenceFrame} : giPathBudget(xy,sequenceFrame,p.control.x);
 		uint samples = budget.count;
+		// GI_YOUNG_PATHS: more paths on a young history, on indices of their own (pathIndex); GI_YOUNG_SKIP: none on
+		// every other frame of a settled one in a held view, unless the frame publishes an edit or the held light is traced
+		// apart (its direct light, which composition adds each frame, would be missing on the frames skipped).
+		// (moverBounds[86].w 1: the frames after a dynamic-resolution resize, already over budget, add none; mcgiyoung.h)
+		// (moverBounds[86].w below 0: mcopt.shade.ptgi.test.youngPaths.budget, each young texel takes its added paths with that
+		// chance, a hashed ticket per 8x8 tile (texels a SIMD group traces together, so a group either takes the added paths or
+		// does not) that changes every frame; the added paths are plain samples, so fewer of them bias nothing)
+		if (GI_YOUNG_PATHS && youngBefore < GI_YOUNG_FRAMES && p.moverBounds[86].w <= 0 &&
+		    (p.moverBounds[86].w == 0 || float(giHash((xy.x >> 3) * 73856093u ^ (xy.y >> 3) * 19349663u ^ p.control.z * 83492791u) >> 8) * (1. / 16777216.) <
+		                                     -p.moverBounds[86].w))
+			samples += GI_YOUNG_EXTRA * budget.count;
+		// (GI_BOUNCE_PASS: never; a settled texel's bounce sample lends to its neighbours on the frames it skips, and its own
+		// turn on the lattice, which turns every second frame then, falls on one of its traced frames)
+		if (GI_YOUNG_SKIP && !GI_BOUNCE_PASS && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
+		    changes.minimum.w <= 0 && changes.emitterMinimum.w <= 0 && all(abs(velocity - rasterJitter) < 1. / 64.) &&
+		    (((xy.x >> 3) + (xy.y >> 3) + p.control.z) & 1u) != 0) { // (whole 8x8 tiles, as SIMD groups trace together)
+			youngSkipped = true;
+			samples = 0;
+			reservoirs = false;
+		}
+		youngTraced = samples;
 		float3 rasterNormal = n;
-		float3 origin = local + n * .003;
+		float3 origin = bodyFace ? giBodyFront(local, n) : giLeaveBody(local + n * .003, n, side, cells, scene, alpha, geometry, faces, actors);
+		// The reuse pass would test its neighbours' samples from the surface, inside the boxes: such a receiver keeps its own.
+		if (any(origin != local + n * .003)) reservoirs = false;
 		GiPortalGuide aperture = {};
 		if (GI_HAS_APERTURES && !guide.plant && p.sun.w > 0 && (any(p.sky.rgb > 0) || p.sun.w > 2.5))
 			aperture = giPortalGuide(origin, n, air, side, cells, portals);
@@ -386,15 +585,20 @@ kernel void gi_pixel_trace(
 			// there would not serve another receiver: with bounce samples reused, the bounces find the patch alone, and
 			// where there is one they are not aimed at the openings either, which would take half of them off the patch
 			// (the daylit fixture rooms: a third less noise with the aim, half without it).
-			if (GI_HAS_RESERVOIRS && reservoirs) {
+			// GI_BOUNCE_SPLIT (the direct pass): the sun at the path's first hit is the direct pass's (giPixelIncoming's
+			// segments), so no bounce sample holds it and this receiver keeps its window.
+			if (GI_HAS_RESERVOIRS && reservoirs && !GI_BOUNCE_SPLIT) {
 				if (sunWindow.span.x > 0) aperture = {};
 				sunWindow = {};
 			}
 		}
-		uint primaryArea = guide.plant ? 0u : giNearbyArea(origin,n,sampler);
+		// (GI_BOUNCE_PASS: a receiver that keeps its whole path, below, is the direct pass's; segments: giPixelIncoming)
+		if (GI_BOUNCE_PASS && !reservoirs) samples = 0;
+		const uint segments = GI_BOUNCE_PASS ? 2u : GI_BOUNCE_SPLIT && reservoirs ? 1u : 0u;
+		uint primaryArea = guide.plant || GI_BOUNCE_PASS ? 0u : giNearbyArea(origin,n,sampler);
 		uint refresh = GI_HAS_REUSE ? giReuseRefresh(xy, p.control.z) : 0;
 		// A two-sided sheet alternates its receiving side, and light paths share emitter densities.
-		bool remember = GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
+		bool remember = !GI_BOUNCE_PASS && GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY) && p.settings.w > .5 && !guide.plant && side < 256 &&
 		                !(GI_HAS_LIGHT_PATHS && ((p.control.x >> 16u) & 15u));
 		GiLightMemory memory = giNoLightMemory(remember);
 		// On the frame that publishes a geometry edit, receivers near it start both memories anew: a door that opened
@@ -453,7 +657,9 @@ kernel void gi_pixel_trace(
 				sunWindow = back ? GiPortalGuide{} : leafSunWindow;
 				leafWeight = back ? leafRatio / pass : float3(1 / (1 - pass));
 			}
-			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = budget.first + i;
+			// (GI_YOUNG_PATHS: a young texel's added paths take indices far from the frames' own, which the next frames use)
+			uint pathIndex = GI_YOUNG_PATHS && i >= budget.count ? 0x40000000u + p.control.z * 8u + (i - budget.count) : budget.first + i;
+			uint sampleKey = xy.x + xy.y * uint(p.screen.z), sequence = pathIndex;
 			if (guide.plant) {
 				// Alternate the two lobes of a diffuse sheet. Each hemisphere gets
 				// a complete low-discrepancy angular sequence across successive frames.
@@ -465,7 +671,7 @@ kernel void gi_pixel_trace(
 				sequence >>= 1;
 			}
 			if (GI_HAS_REUSE) sampler.refresh = refresh + 7u*i;
-			if (GI_HAS_CONDUCTORS && p.conductor.w > 0) {
+			if (!GI_BOUNCE_PASS && GI_HAS_CONDUCTORS && p.conductor.w > 0) {
 				if (GI_HAS_REMOTE) {
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					float3 sun = giRelayedSun(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,outer)*p.settings.x;
@@ -477,7 +683,7 @@ kernel void gi_pixel_trace(
 					daylight += dot(sun, float3(.2126, .7152, .0722));
 				}
 			}
-			if (GI_HAS_APERTURES && sunWindow.span.x > 0) {
+			if (!GI_BOUNCE_PASS && GI_HAS_APERTURES && sunWindow.span.x > 0) {
 				GiSolarSample donor;
 				if (!GI_LIVE_SOLAR || p.sun.w > 3.5) {
 					donor = giCachedSolar(sunWindow,solarSamples,p.sun.w,rng);
@@ -495,17 +701,20 @@ kernel void gi_pixel_trace(
 				light += sun;
 				daylight += dot(sun, float3(.2126, .7152, .0722));
 			}
-			if (GI_HAS_MIRROR_POINTS)
+			if (!GI_BOUNCE_PASS && GI_HAS_MIRROR_POINTS)
 				light+=giRelayedPoint(origin,n,GiScatter{},scene,faces,cells,sampler,p,geometry,rng,absorbers,alpha,&movingReactivity)*p.settings.x;
 			uint connections = GI_HAS_LIGHT_PATHS ? (p.control.x >> 16u) & 15u : 0u;
 			device const GiSolarSample *secondarySun = GI_HAS_SECONDARY && GI_HAS_APERTURES && p.sun.w > 3.5 && any(p.sun.rgb > 0) ? solarSamples : nullptr;
 			device const GiLightVertexPool *secondaryEmitters = GI_HAS_SECONDARY && connections ? &lightVertices : nullptr;
-			if (connections)
+			if (!GI_BOUNCE_PASS && connections)
 				light += p.settings.x*giConnectLightVertices(origin,n,aperture,lightVertices,(p.control.x&(1u<<20))!=0,sampler,connections,scene,cells,side,absorbers,rng,alpha);
-			if (p.settings.w > .5 || sampler.moving)
-				light += giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,budget.first+i,true},0,
-				                        changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
-				                        false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
+			if (!GI_BOUNCE_PASS && (p.settings.w > .5 || sampler.moving)) {
+				float3 direct = giDirectLights(origin,n,scene,cells,sampler,p,aperture,rng,absorbers,alpha,&movingReactivity,&actorShadow,GiScatter{},GiSamplePixel{xy,pathIndex,true},0,
+				                               changes.maximum.w > 0 ? &shadowEdit : nullptr, p.settings.z > 1.5 ? &sourcePowerChange : nullptr,
+				                               false, separateHand && !guide.plant ? &hand : nullptr, primaryArea, remember ? &memory : nullptr);
+				light += direct;
+				if (GI_CACHE_DEPOSIT) cacheLamp += direct;
+			}
 			float pdf, weight;
 			uint lobe = 4;
 			float4 hit = 0;
@@ -520,11 +729,13 @@ kernel void gi_pixel_trace(
 					GiOuterScene outer{outerTree,outerData,outerParams.info.x,outerParams.info.y,p.grid.xyz-outerParams.origin.xyz};
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,outer,sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs && segments != 1 ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh, segments);
 				} else {
 					incoming = giPixelIncoming(origin,n,direction,scene,faces,cells,sampler,p,geometry,pdf,
 					                           rng,absorbers,alpha,details,texels,GiLocalScene{},sunWindow,connections > 0,secondaryEmitters,secondarySun,primaryArea,memory.held,
-					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs ? &found : nullptr);
+					                           reuseBounces ? &hit : nullptr, &incomingDaylight, reservoirs && segments != 1 ? &found : nullptr,
+					                           GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE ? &cache : nullptr, cacheRefresh, segments);
 				}
 				light += weight * incoming;
 				daylight += weight * incomingDaylight;
@@ -555,15 +766,34 @@ kernel void gi_pixel_trace(
 		}
 		if (remember) rememberedLights = giStoreLights(memory, sampler);
 		if (reuseBounces) rememberedBounces = giStoreBounce(learned, side);
+		// (GI_BOUNCE_PASS: its light reaches the receiver through the reuse pass, which adds it to the direct pass's deposit)
+		if (GI_CACHE_DEPOSIT && !GI_BOUNCE_PASS) {
+			// The light cache (ptgi_cache.metal): this receiver's paths, before its albedo, go to the lattice node nearest it, the
+			// next-event share as lamp light and the rest as onward light. Not from a sheet, an entity or leaves passing light
+			// (their receiving side changes), a texel that traced nothing, one whose sampled light an entity shadowed, under
+			// look.reach (the visible surface's own gain) or in a frame with moving lights. A full block's face lies on its
+			// solid cell's side, which the depth's rounding cannot move.
+			uint key = 0;
+			bool deposit = !guide.plant && !guide.entity && !(GI_LEAF_LIGHT && guide.foliage) && samples > 0 && actorShadow == 0 &&
+			               sampler.reach.strength <= 0 && !(cache.flags & GI_CACHE_NO_DEPOSITS) && all(isfinite(light)) && all(light >= 0);
+			float3 at = local;
+			uint axis = abs(rasterNormal.x) > .5 ? 0 : abs(rasterNormal.y) > .5 ? 1 : 2;
+			if (deposit && cells[giIndex(uint3(solid), side)].albedo.w == 1) at[axis] = float(solid[axis] + (rasterNormal[axis] > 0 ? 1 : 0));
+			GiCachePlace place;
+			if (deposit && giCachePlace(at, rasterNormal, place)) key = giCacheKey(cache, place, int(round(place.u)), int(round(place.v)));
+			if (giCacheDeposit(cache, key, max(cacheLamp, 0.0), max(light - cacheLamp, 0.0), daylight, float(samples)) && reservoirs)
+				cacheKept = uint2(key, samples);
+		}
 		const float3 luminance = float3(.2126, .7152, .0722);
-		if (GI_DIMENSIONS && p.sky.w > 1.5) {
+		if (!GI_BOUNCE_PASS && GI_DIMENSIONS && p.sky.w > 1.5) {
 			// The ambient floor: steady environmental light, so it counts with the daylight share.
 			float3 ambient = giDimensionOpen(p.sky.rgb, rasterNormal) * (GI_DIMENSION_FLOOR * float(samples));
 			light += ambient;
 			daylight += dot(ambient, luminance);
 		}
 		if (reservoirs) {
-			foundLight.w = 1;
+			// (GI_BOUNCE_SPLIT: 2, a receiver whose bounce the lattice's samples give it)
+			foundLight.w = GI_BOUNCE_SPLIT ? 2 : 1;
 			float keptLight = dot(kept.radiance, luminance), keptTarget = keptLight * keptCosine;
 			if (foundSum > 0 && keptTarget > 0) {
 				// What the kept sample stands for, as solid angle at this receiver: the others' shares over its own target.
@@ -573,9 +803,20 @@ kernel void gi_pixel_trace(
 		}
 		float total = dot(light, luminance);
 		if (total > 0) lampShare = saturate(1. - daylight / total);
-		light *= filteringAlbedo / float(samples);
-		if (separateHand) hand *= filteringAlbedo / float(samples);
+		float paths = float(GI_YOUNG_SKIP ? max(samples, 1u) : samples); // (a skipped texel traced none: its light is 0)
+		light *= filteringAlbedo / paths;
+		if (separateHand) hand *= filteringAlbedo / paths;
 		n = rasterNormal;
+	}
+	if (GI_BOUNCE_PASS) {
+		// The bounce light that could not be a sample (a first hit on an entity, a sheet, leaves passing light or a metal)
+		// counts on this texel alone, so it stands for the cycle's other frames as well; alpha its daylight share.
+		// The sample is written on every lattice texel, empty where the receiver keeps its whole path: the direct pass
+		// leaves the lattice's texels to this pass.
+		if (reservoirs) radiance.write(half4(half3(giStoredRadiance(light * float(bounceCycle))), half(1. - lampShare)), xy);
+		bouncePoint.write(foundPoint, xy);
+		bounceLight.write(foundLight, xy);
+		return;
 	}
 	if ((p.movers.w & 1u) != 0) {
 		// Terrain uses the otherwise-unused low history bits. Reject an appearing
@@ -589,13 +830,17 @@ kernel void gi_pixel_trace(
 	// Keep linear HDR through reconstruction. Tone mapping, eye adaptation and the HUD happen later.
 	// Alpha: zero marks an invalid texel; otherwise 1 + the share of the light that is not daylight. The compute
 	// filter (settings.z 2) scales its steady history limit by the daylight share. MetalFX keeps the plain 1.
-	radiance.write(half4(half3(giStoredRadiance(light)), valid ? 1 + (p.settings.z > 1.5 ? lampShare : 0) : 0), xy);
+	// GI_YOUNG_SKIP: a texel that skipped this frame is valid without a sample (GI_YOUNG_SKIPPED).
+	float stored = GI_YOUNG_SKIP && youngSkipped ? GI_YOUNG_SKIPPED : 1 + (p.settings.z > 1.5 ? lampShare : 0);
+	radiance.write(half4(half3(giStoredRadiance(light)), valid ? stored : 0), xy);
 	if (GI_HAS_LIGHT_MEMORY && (p.control.x & GI_TRY_LIGHT_MEMORY)) lightMemoryAfter.write(rememberedLights, xy);
 	if (GI_HAS_BOUNCE_REUSE && (p.control.x & GI_TRY_BOUNCE_REUSE)) {
 		bounceMemoryAfter.write(samplingBounces, uint2(2 * xy.x, xy.y));
 		bounceMemoryAfter.write(rememberedBounces, uint2(2 * xy.x + 1, xy.y));
 	}
-	if (GI_HAS_RESERVOIRS) {
+	if (GI_CACHE_RECORDS) cacheRecord.write(uint4(cacheKept, 0, 0), xy);
+	// (GI_BOUNCE_SPLIT: a lattice texel's sample is the bounce pass's, also where this pass skipped the texel)
+	if (GI_HAS_RESERVOIRS && !(GI_BOUNCE_SPLIT && giBounceOn(int2(xy), bounceCycle, bounceFrame))) {
 		bouncePoint.write(foundPoint, xy);
 		bounceLight.write(foundLight, xy);
 	}
@@ -659,4 +904,7 @@ kernel void gi_pixel_trace(
 	reactive.write(half4(valid ? edited : 1.0), xy);
 	if (all(xy == 0))
 		exposure.write(half4(half(clamp(gpu[44], .0001, 60000.0))), uint2(0));
+	// What the schedule did here, for the fixtures: the paths traced, 64 a valid texel, 128 a young one (bits 0-5, 6, 7).
+	if (GI_YOUNG_SCHEDULE)
+		youngTally.write(uint4(min(youngTraced, 63u) | (valid ? 64u : 0u) | (valid && youngBefore < GI_YOUNG_FRAMES ? 128u : 0u)), xy);
 }

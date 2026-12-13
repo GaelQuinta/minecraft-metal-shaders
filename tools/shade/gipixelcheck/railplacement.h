@@ -185,9 +185,18 @@ static void checkRailPlacement(GiPixel *s, GiState *g, Enc *e, id<MTLTexture> sc
 				check(enabled && !((u+v)&1),"only the active checkerboard half may move");
 				x+=(offset-1)%5-2;y+=(offset-1)/5-2;moved++;
 			}
-			check((int)floorf((x+.5f)*rw/w)==u && (int)floorf((y+.5f)*rh/h)==v,"a relocated ray stays in its footprint");
-			int raster=x+w*y,id=surface[raster];
 			float observed=((float *)((char *)sampledDepth.contents+v*pitch))[u];
+			// A texel centre that falls exactly on a raster pixel's edge (5/12 of this width puts every fifth one there; 40% of
+			// 1728 has them too) may round to either pixel on the GPU: every kernel takes it by the same expression, so take
+			// the side the trace took.
+			float fx=(u+.5f)*w/rw, fy=(v+.5f)*h/rh;
+			if (fabsf(observed-zbuf[x+w*y])>=1e-7) {
+				if (fx==floorf(fx) && x>0 && fabsf(observed-zbuf[x-1+w*y])<1e-7) x--;
+				else if (fy==floorf(fy) && y>0 && fabsf(observed-zbuf[x+w*(y-1)])<1e-7) y--;
+			}
+			check(((int)floorf((x+.5f)*rw/w)==u || (fx==floorf(fx) && (int)floorf((x+1.5f)*rw/w)==u)) &&
+			      ((int)floorf((y+.5f)*rh/h)==v || (fy==floorf(fy) && (int)floorf((y+1.5f)*rh/h)==v)),"a relocated ray stays in its footprint");
+			int raster=x+w*y,id=surface[raster];
 			check(fabsf(observed-zbuf[raster])<1e-7,"actual trace depth agrees with the encoded location");
 			bool rail=id==1 || id==2;
 			check((signbit(albedo[4*i+3]) || albedo[4*i+3]>1)==(compute && rail),"only compute partial receivers carry signed power");

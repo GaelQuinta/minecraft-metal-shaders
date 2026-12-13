@@ -3,5 +3,11 @@
   "Capture GI scene (test)": "Capturar escena de GI (prueba)",
   "Toggle visibility-aware lights (test)": "Alternar luces según visibilidad (prueba)",
   "Toggle faster light changes (test)": "Alternar cambios de luz más rápidos (prueba)",
-  "Toggle remembered bounces (test)": "Alternar rebotes recordados (prueba)"
+  "Toggle remembered bounces (test)": "Alternar rebotes recordados (prueba)",
+  "Toggle light cache (A/B)": "Alternar caché de luz (A/B)",
+  "Toggle shared bounces (A/B)": "Alternar rebotes compartidos (A/B)",
+  "Toggle calm new light (A/B)": "Alternar calmar luz nueva (A/B)",
+  "Toggle traced reflections (test)": "Alternar reflejos trazados (prueba)",
+  "Toggle reference image (test)": "Alternar imagen de referencia (prueba)",
+  "Toggle traced light shafts (test)": "Alternar rayos de luz trazados (prueba)"
 }

@@ -45,8 +45,9 @@ static void mirrorTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 }
 
 // Reprojection is across the mirror's plane, onto the previous virtual hit. Verify that
-// stable diffuse samples survive a camera translation, while changed geometry and a
-// screen-space gap discard the old estimate. Sharp emission always comes from this frame.
+// stable diffuse samples survive a camera translation and a new publication of the same cells (frame 5, as the game
+// republishes a held view), that an edit elsewhere keeps at most 3 frames of them (frame 9, on the side the edit does not
+// reach), while changed geometry and a screen-space gap discard the old estimate. Sharp emission always comes from this frame.
 static void mirrorHistoryTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                               GiPixelParams p, GiCell *cells, GiParams *gp) {
 	int side = gp->info[0], width = (int)scene.width, height = (int)scene.height;
@@ -78,6 +79,7 @@ static void mirrorHistoryTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 			p.prevViewProj.columns[3] += p.projection.columns[0] * .025f;
 		} else
 			p.prevViewProj = p.projection;
+		if (frame == 5) publish(g, cells, gp); // the same cells again
 		if (frame == 9) {
 			for (int y = 0; y < side; y++)
 				for (int x = 0; x < 10; x++) {
@@ -120,10 +122,10 @@ static void mirrorHistoryTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> s
 			float count = prior[4 * ((h / 2) * w + 2 * w / 3) + 3];
 			free(prior);
 			printf("REFLECTED_DIFFUSE frame=%d age=%.3f\n", frame, count);
-			check(frame == 8    ? count >= 7
-			      : frame == 18 ? (count >= 3 && count <= 4)
-			                    : count == 1,
-			      "preserve translated physical hits, invalidate replaced scene and missing guides");
+			check(frame == 8                  ? count >= 7
+			      : frame == 18 || frame == 9 ? (count >= 3 && count <= 4)
+			                                  : count == 1,
+			      "preserve translated physical hits and republished cells, cap an edit's, invalidate missing guides");
 		}
 	}
 }
