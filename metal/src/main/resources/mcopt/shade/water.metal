@@ -2701,6 +2701,35 @@ static inline float3 shadeWaterMirrorN(float3 n, float3 nFace, float calm, float
 }
 #endif
 
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
+// The End sky is already in this frame's opaque HDR copy, including during the dragon fight. Sample only
+// unobstructed sky in the live render rectangle. Terrain reflections belong to the SSR march.
+static inline float3 shadeWaterEndSky(float3 dir, float4 clip, constant ShadeFrame &f, texture2d<half> scene,
+                                     depth2d<float> depth, float2 size, float2 tex, float exposure) {
+	float weight = 0.0;
+	float3 seen = 0.0;
+	if (clip.w > 1e-4) {
+		float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+		float2 edge = min(uv, 1.0 - uv);
+		weight = smoothstep(0.0, 0.06, min(edge.x, edge.y));
+		if (weight > 0.0) {
+			float2 px = clamp(uv * size, 0.5, size - 0.5);
+			float2 st = px / tex;
+			// All four taps must be sky to avoid dragging a bright island edge into the reflection.
+			constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
+			if (any(depth.gather(nearest, st) > 0.0)) weight = 0.0;
+			else {
+				seen = shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, st, level(0.0)).rgb, exposure);
+				if (weight >= 0.999) return seen;
+			}
+		}
+	}
+	// Off screen, soften the rim over the ripples. No stars, curtains or noise lookups per water pixel.
+	float3 sky = shadeEndEclipse(shadeEndGradient(dir.y, f), dir, f, 0.009, false);
+	return mix(sky, seen, weight);
+}
+#endif
+
 // Water seen from above (or a side face): reflection (SSR over the sky, sun glint), refraction of the bottom, absorption and
 // in-scattering along the path through the water, caustics on the bottom, shoreline foam. Composites what is behind the
 // water itself (draw with alpha 1). Radiance before exposure, without air fog between the camera and the surface.
@@ -3045,6 +3074,11 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	if (tracedValid) needSkyRefl = tracedHit < 0.999 || tracedFade < 0.999;
 #endif
 	float3 refl = 0.0;
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER) && !defined(SHADE_WOFF_REFL)
+	if (needSkyRefl && f.flags.x == SHADE_DIM_END) {
+		refl = shadeWaterEndSky(rr, dcRr, f, scene, depth, size, tex, w.exposure);
+	} else
+#endif
 	if (needSkyRefl) {
 #ifdef SHADE_WOFF_REFL
 		refl = 0.0;
@@ -3154,6 +3188,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	// moon) over the moonlight's (0.35 + 0.65 phase: the light keeps a floor so new-moon nights aren't black). Before, the new
 	// moon's 35 % lit a full moon road on the water under a sky with no moon
 	float glintMask = soft * open * (1.0 - hitWeight) * shadeGlintDisc(f);
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
+	if (f.flags.x == SHADE_DIM_END) glintMask = 0.0; // the eclipsed disc has a luminous rim, no sun at its centre
+#endif
 	float3 glint = float3(0.0);
 #if !defined(SHADE_PRICE_NOGLINT) && !defined(SHADE_WOFF_GLINT) && !defined(SHADE_WOFF_REFL)
 	// (2.0.1 opt) skip GGX roughness/spec and sparkle ALU when shadowed, occluded by SSR hit, or in a cave (glintMask == 0: exact)
@@ -3334,6 +3371,10 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		if (wR < SHADE_WATER_SKY_W) {
 #endif
 			above = shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, uvR * size / tex).rgb, w.exposure);
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
+		} else if (f.flags.x == SHADE_DIM_END) {
+			above = shadeWaterEndSky(t, f.viewProj * float4(t, 0.0), f, scene, depth, size, tex, w.exposure);
+#endif
 		} else {
 			float3 sky = shadeSkyLookup(t, lut, lutS, f);
 			float ct = dot(t, f.lightDirWorld.xyz);

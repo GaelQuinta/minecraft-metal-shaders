@@ -1308,6 +1308,15 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			float b = float(blockLight), s = saturate(float(skyLight) * 2.0), c = 1.0 - s * s;
 			wi.cave = half4(half(smoothstep(0.3, 0.8, b) * sl.waterShadow.w), half(c * sl.eye.z), half(saturate(c * sl.eye.y)), half(sl.bloom.w));
 		}
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
+		if (endLit) {
+			// The End has no vanilla skylight. Its sky is visible to the water, while shadeLit2 only supplies
+			// the block light and minimum here. The shadowed key and ambient are added separately below.
+			wi.sky = 1.0h;
+			wi.cave.yz = half2(0.0h);
+			skyLight = 0.0h;
+		}
+#endif
 		wi.dxz = float4(dpx.xz, dpy.xz);
 		wi.detail = float4(0.0);
 #ifdef SHADE_WATER_DETAIL
@@ -1363,6 +1372,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		                                              waterTraced.w > 0.0 ? &waterReplaced : nullptr, sl.giControl.w > 0.5);
 #else
 		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
+#endif
+#if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
+		if (endLit && !underBelow) wi.lit += shadeLitDimsExtra(half3(1.0h), up, shadow, false, false, p, sf, sl);
 #endif
 #ifdef SHADE_COLOR_LIGHT
 		if (!underBelow) {

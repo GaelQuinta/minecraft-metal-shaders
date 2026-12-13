@@ -46,6 +46,7 @@ import net.minecraft.world.entity.projectile.hurtingprojectile.LargeFireball;
 import net.minecraft.world.entity.projectile.hurtingprojectile.SmallFireball;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -96,6 +97,8 @@ public final class DynLights {
 	private static final int VIS_PARAMS = 16 + 64 * 32;
 	/** Fade time constants (s): quick to light up, a little slower to go out. */
 	private static final float TAU_IN = 0.06f, TAU_OUT = 0.18f;
+	/** Pink-magenta against the End's lavender fill, relative to the warm block light like DynLightTable.CRYSTAL. */
+	private static final float[] END_CRYSTAL = {0.83f, 0.85f, 7.35f};
 
 	private static long state;
 	private static boolean failed, fallback;
@@ -631,7 +634,8 @@ public final class DynLights {
 			} else if (e instanceof LightningBolt) {
 				set(source(key(e, KIND_BODY)), p.x, p.y + 4, p.z, 15, DynLightTable.LIGHTNING, 3f, false);
 			} else if (e instanceof EndCrystal) {
-				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, DynLightTable.CRYSTAL, 0.9f, false);
+				boolean end = level.dimension() == Level.END;
+				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, end ? END_CRYSTAL : DynLightTable.CRYSTAL, end ? 1.05f : 0.9f, false);
 			} else if (e instanceof AbstractMinecart cart) {
 				int emission = cart.getDisplayBlockState().getLightEmission();
 				if (emission > 0) set(source(key(e, KIND_BODY)), p.x, p.y + 0.5, p.z, emission, DynLightTable.FIRE, 1f, true);
