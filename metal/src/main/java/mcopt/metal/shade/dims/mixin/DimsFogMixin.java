@@ -21,6 +21,8 @@ import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.fog.FogData;
 import net.minecraft.client.renderer.fog.FogRenderer;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.material.FogType;
 import org.spongepowered.asm.mixin.Mixin;
@@ -51,7 +53,8 @@ abstract class DimsFogMixin {
 		if (dim != Level.NETHER && dim != Level.END) return;
 		if (this.getFogType(camera) != FogType.ATMOSPHERIC) return;
 		FogData fog = cir.getReturnValue();
-		if (fog == null || fog.environmentalEnd < 24f) return; // blindness, darkness: vanilla's
+		boolean effect = camera.entity() instanceof LivingEntity living && (living.hasEffect(MobEffects.BLINDNESS) || living.hasEffect(MobEffects.DARKNESS));
+		if (fog == null || !ShadeDims.replaceAirFog(fog.environmentalEnd, effect)) return;
 		// our fog's density follows vanilla's fog end, but other mods may have pushed it away already (Distant Horizons does:
 		// the Nether then had no fog at all); never more than vanilla's own Nether distance / the render distance
 		float rd = renderDistanceInChunks * 16f;

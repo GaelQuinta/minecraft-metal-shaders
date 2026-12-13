@@ -122,7 +122,7 @@ void mc_water_free(WaterState *s) {
 	free(s);
 }
 
-// This frame's parameters (36 floats: still, flow, state, tune, swell, swell2, swell3, rhist, mirror); state.x (copies valid) is cleared until the
+// This frame's parameters (44 floats, including far and drift). state.x (copies valid) is cleared until the
 // capture. Called once per frame, before anything draws: the reflection history's pair swaps roles here (rhist.y: what is now last
 // frame's was written by a capture last frame; rhist.z: the tag this frame's texels get, the opposite of last frame's).
 void mc_water_params(WaterState *s, const float *p) {
@@ -236,7 +236,7 @@ void mc_water_bind(Enc *enc) {
 
 // The scene copy at the switch to translucent terrain: ends the open render encoder (stored), copies colour attachment 0
 // and the depth attachment, reopens the pass (loaded back) and binds the copies. Returns 1 when it did (the caller must
-// then restore its encoder state: pipeline, uniforms, scissor, vertex buffers, shade globals), 0 when there was nothing
+// then restore the frontend state, the native reopen hook restores shade globals), 0 when there was nothing
 // to copy (no open encoder, no depth or colour attachment, or a memoryless one), with the encoder untouched.
 int mc_water_capture(Enc *enc, WaterState *s) {
 	if (!enc->render || !enc->depth || enc->colorCount < 1 || !enc->colors[0]) return 0;
@@ -420,12 +420,13 @@ int mc_water_capture(Enc *enc, WaterState *s) {
 				}];
 			}
 		}
+		// reopenBind copies WaterParams by value. Publish validity before it binds the scene, depth and GI textures.
+		s->params.state[0] = 1.0f;
 		mc_reopen_why = "after water copy";
 		mc_render_reopen(enc);
+		if (!mc_reopen_hook) mc_water_bind(enc);
 	}
-	s->params.state[0] = 1.0f;
 	s->captures++;
-	mc_water_bind(enc);
 	return 1;
 }
 

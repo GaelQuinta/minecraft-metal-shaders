@@ -158,7 +158,7 @@ constant bool waterCausticsEnabled = is_function_constant_defined(WATER_CAUSTICS
 #define SHADE_SSR_TOP 0.15
 #endif
 
-// Mirrors mcwater.m's WaterParams (144 bytes, written by ShadeWater.frame).
+// Mirrors mcwater.m's WaterParams (176 bytes, written by ShadeWater.frame).
 struct ShadeWaterParams {
 	float4 still;  // atlas uv rectangle (u0, v0, u1, v1) of minecraft:block/water_still (all 0: unknown)
 	float4 flow;   // the same for minecraft:block/water_flow
@@ -392,11 +392,22 @@ static inline float shadeWaterOmega(float w) {
 // uvs), by ~1e-3 rad: over kilometres of drift neighbouring quads read the field blocks apart, and after half an hour of play
 // a current's ripples, and what they refract and mirror, were noise. Per pixel this costs what the old drift did, plus a second
 // read of each wave texture during the fade.
+// The lean variant keeps the original continuous single read if a current escaped the scan. A wrapped
+// offset without the second read would restart the waves abruptly every eight seconds.
+static inline float shadeWaterDrift(constant ShadeFrame &f, constant ShadeWaterParams &wp) {
+#ifdef SHADE_LEAN_NOFALLS
+	return shadeWaterTime(f) * 1.40625;
+#else
+	return wp.drift.x;
+#endif
+}
+#ifndef SHADE_LEAN_NOFALLS
 // The fade's two reads (slope, height, Laplacian: zero-mean fields, which add in quadrature) mixed by ShadeWater.drift's
 // weights, which keep one field's spread.
 static inline half4 shadeWaterDriftMix(half4 a, half4 b, constant ShadeWaterParams &wp) {
 	return half4(float4(a) * wp.drift.z + float4(b) * wp.drift.w);
 }
+#endif
 
 // Absolute world xz for camera-relative xz, wrapped every 2048 blocks (float precision; the pattern jumps once per 2048
 // blocks travelled, at a wrap of the camera's block position).
@@ -853,10 +864,34 @@ fragment float4 shade_water_pyr_fs(float4 pos [[position]], depth2d<float> d [[t
 	}
 	return float4(zn > 0.0 ? zn * (1.0 + 1.0 / 1024.0) + 6.0e-8 : 0.0, max(zf * (1.0 - 1.0 / 1024.0) - 6.0e-8, 0.0), 0.0, 0.0);
 }
+// A full footprint covers 4x4 or 16x16 source texels. Gather each channel at the common corner of
+// four texels. Coordinates use the physical texture size, including any unused rows below the live rect.
+template <int Side>
+static inline float2 shadeWaterPyrInterior(texture2d<float> b, int2 lo) {
+	constexpr sampler g(coord::normalized, filter::nearest, address::clamp_to_edge);
+	float2 inv = 1.0 / float2(b.get_width(), b.get_height());
+	float4 nearZ = float4(0.0), farZ = float4(1.0);
+	for (int y = 1; y < Side; y += 2) {
+		for (int x = 1; x < Side; x += 2) {
+			float2 uv = float2(lo + int2(x, y)) * inv;
+			nearZ = max(nearZ, b.gather(g, uv, int2(0), component::x));
+			farZ = min(farZ, b.gather(g, uv, int2(0), component::y));
+		}
+	}
+	return float2(max(max(nearZ.x, nearZ.y), max(nearZ.z, nearZ.w)), min(min(farZ.x, farZ.y), min(farZ.z, farZ.w)));
+}
+
 fragment float4 shade_water_pyr2_fs(float4 pos [[position]], texture2d<float> b [[texture(0)]], constant ShadeSsrPyrBuild &u [[buffer(0)]]) {
 	int2 valid = max(u.b.xy, int2(1));
 	int2 t = int2(pos.xy) - u.a.yz;
-	int2 lo = clamp(t * u.a.x - u.a.w, int2(0), valid - 1), hi = clamp(t * u.a.x + (u.a.x - 1 + u.a.w), int2(0), valid - 1);
+	int2 lo = t * u.a.x - u.a.w, hi = t * u.a.x + (u.a.x - 1 + u.a.w);
+	if (all(lo >= 0) && all(hi < valid)) {
+		if (u.a.x == 2 && u.a.w == 1) return float4(shadeWaterPyrInterior<4>(b, lo), 0.0, 0.0);
+		if (u.a.x == 8 && u.a.w == 4) return float4(shadeWaterPyrInterior<16>(b, lo), 0.0, 0.0);
+	}
+	// The edges, including partial DRS tiles, must never sample outside the rendered rect.
+	lo = clamp(lo, int2(0), valid - 1);
+	hi = clamp(hi, int2(0), valid - 1);
 	float2 o = float2(0.0, 1.0);
 	for (int y = lo.y; y <= hi.y; y++) {
 		for (int x = lo.x; x <= hi.x; x++) {
@@ -1090,8 +1125,9 @@ static float4 shadeSsrTraceQuad(float3 s0, float3 ds, bool screenEnd, float yFlo
 			if (min(z1a, z1b) > r1.x || r1.x <= 0.0) f1 |= 1u << uint(j);
 			else if (max(z1a, z1b) < r1.y) b1 |= 1u << uint(j);
 		}
-		f1 = shadeQuadOr(f1);
-		b1 = shadeQuadOr(b1);
+		uint masks = shadeQuadOr(f1 | (b1 << 8u));
+		f1 = masks & 0xffu;
+		b1 = masks >> 8u;
 		for (int j = 0; j < 8 && !done && budget > 0; j++) {
 			if (((f1 >> uint(j)) & 1u) != 0u) { front = true; continue; }
 			if (((b1 >> uint(j)) & 1u) != 0u && !front) continue;
@@ -1337,8 +1373,9 @@ static float4 shadeSsrTraceQuadOwn(float3 s0, float3 ds, float3 so, float3 dso, 
 				if (min(z1aLo, z1bLo) > r1.x || r1.x <= 0.0) f1 |= 1u << uint(j);
 				else if (max(z1aHi, z1bHi) < r1.y) b1 |= 1u << uint(j);
 			}
-			f1 = shadeQuadOr(f1);
-			b1 = shadeQuadOr(b1);
+			uint masks = shadeQuadOr(f1 | (b1 << 8u));
+			f1 = masks & 0xffu;
+			b1 = masks >> 8u;
 			if (f1 == 0xffu) { front = true; continue; }
 		} else if (!done) {
 			// (2.0.1 opt) spread quad: two 4-read batches (no float2[8] array) keeps live registers low while hiding latency
@@ -1426,8 +1463,8 @@ static float4 shadeSsrTraceQuadOwn(float3 s0, float3 ds, float3 so, float3 dso, 
 					float stepW = abs(wr - B / max(zr - dzr + A, 1e-7));
 					// Near-camera thickness scales with distance (reaches full SHADE_SSRH_THICK by ~7.4 blocks)
 					float thick = min(float(SHADE_SSRH_THICK), 0.25 * wh + 0.15) + 0.03 * wh + stepW * SHADE_SSR_THICK_K;
-					float zp = k > 0 ? depth.read(uint2(clamp(ao + dox * (t - inv2), float2(0.0), top))) : zk;
 					if (wr - wh < thick) {
+						float zp = k > 0 ? depth.read(uint2(clamp(ao + dox * (t - inv2), float2(0.0), top))) : zk;
 						float tH = t;
 #ifdef SHADE_SSRH_THIN
 						bool sus = wh < SHADE_SSRH_THIN_W && wr - wh > shadeSsrhThin(wh, zp > 0.0 ? B / max(zp + A, 1e-7) : 1e9, stepW);
@@ -2396,8 +2433,8 @@ static inline float4 shadeWaterDetailIn(ShadeWaterIn w, constant ShadeFrame &f, 
 	float far = 1.0 - smoothstep(0.6 * SHADE_WATER_DETAIL_FAR, SHADE_WATER_DETAIL_FAR, length(w.p));
 	if (far <= 0.0) return float4(0.0);
 	float2 xa = shadeWaterXZ(w.p.xz, f);
-	float2 x = xa - w.flowDir * wp.drift.x; // as shadeWaterNormal: flowing water carries its waves downstream
-	float2 cell = (floor(xa * 16.0) + 0.5) * (1.0 / 16.0) - w.flowDir * wp.drift.x;
+	float2 x = xa - w.flowDir * shadeWaterDrift(f, wp); // as shadeWaterNormal: flowing water carries its waves downstream
+	float2 cell = (floor(xa * 16.0) + 0.5) * (1.0 / 16.0) - w.flowDir * shadeWaterDrift(f, wp);
 #ifdef SHADE_WATER_SMOOTH
 	// FT1.3 (style photon): no 1/16-block cells and no crest pattern: each cell tilted the reflection on its own, and mirrored
 	// clouds and shores broke into small rectangles (Gael: "reflejos pixeleados")
@@ -2411,9 +2448,11 @@ static inline float4 shadeWaterDetailIn(ShadeWaterIn w, constant ShadeFrame &f, 
 	float2 m = mix(x, cell, q);
 	float2 gx = shadeWaterRot(w.dxz.xy) * g, gy = shadeWaterRot(w.dxz.zw) * g;
 	half4 d = waves.sample(shadeWaveDetailSampler, shadeWaterDetailXZ(m) * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy));
+#ifndef SHADE_LEAN_NOFALLS
 	if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) // a current's next drift period fading in (ShadeWater.drift)
 		d = shadeWaterDriftMix(d, waves.sample(shadeWaveDetailSampler, shadeWaterDetailXZ(m + w.flowDir * wp.drift.y) * (1.0 / SHADE_WAVE_TILE),
 		                                       gradient2d(gx, gy)), wp);
+#endif
 	return float4(shadeWaterRotT(float2(d.xy)) * (s * far), float(d.z) * far, -float(d.w) * (nearP / 0.19));
 }
 #endif
@@ -2445,7 +2484,7 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
                                thread float &pattern, float detail = 1.0) {
 	pattern = 0.0;
 	float t = shadeWaterTime(f);
-	float2 x = shadeWaterXZ(w.p.xz, f) - w.flowDir * wp.drift.x; // flowing water carries its waves downstream (ShadeWater.drift)
+	float2 x = shadeWaterXZ(w.p.xz, f) - w.flowDir * shadeWaterDrift(f, wp); // flowing water carries its waves downstream (ShadeWater.drift)
 #ifdef SHADE_LEAN_NOFALLS
 	const float mv = 0.0;
 #else
@@ -2461,8 +2500,10 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
 	if (wp.state.w > 0.5) { // this frame's bake exists
 		float2 gx = w.dxz.xy * (1.0 / SHADE_WAVE_TILE), gy = w.dxz.zw * (1.0 / SHADE_WAVE_TILE);
 		half4 b = waves.sample(shadeWaveSampler, x * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy));
+#ifndef SHADE_LEAN_NOFALLS
 		if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) // a current's next drift period fading in (ShadeWater.drift)
 			b = shadeWaterDriftMix(b, waves.sample(shadeWaveSampler, (x + w.flowDir * wp.drift.y) * (1.0 / SHADE_WAVE_TILE), gradient2d(gx, gy)), wp);
+#endif
 		height = float(b.z) * strength;
 		float2 gb = float2(b.xy) * strength;
 #ifdef SHADE_WATER_DETAIL
@@ -2493,12 +2534,14 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
 #else
 	float lap;
 	float2 g = shadeWaves(x, t, strength, w.footprint, lap, height);
+#ifndef SHADE_LEAN_NOFALLS
 	if (wp.drift.w > 0.0 && any(w.flowDir != 0.0)) { // a current's next drift period fading in (ShadeWater.drift)
 		float lap2, height2;
 		float2 g2 = shadeWaves(x + w.flowDir * wp.drift.y, t, strength, w.footprint, lap2, height2);
 		g = g * wp.drift.z + g2 * wp.drift.w;
 		height = height * wp.drift.z + height2 * wp.drift.w;
 	}
+#endif
 	return normalize(float3(-g.x, 1.0, -g.y));
 #endif
 }

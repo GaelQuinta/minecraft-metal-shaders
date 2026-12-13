@@ -13,16 +13,19 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import mcopt.metal.MetalBridge;
+import mcopt.metal.shade.water.ShadeWater;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.util.Util;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
@@ -388,6 +391,8 @@ public final class OwnTerrain {
 		 * ahead of every section's order (drawTranslucent).
 		 */
 		int tSeams, seamRec = -1, seamRecCount;
+		/** Non-null only if this entire layer was proved dry against this particular atlas upload. */
+		@Nullable WaterAtlas tDryAtlas;
 		/** TCULL: per translucent quad (compile order) its facing bucket (OwnTerrain.facing: 0-5, 6 any) and plane coordinate. */
 		byte @Nullable [] tFace;
 		float @Nullable [] tPlane;
@@ -875,12 +880,84 @@ public final class OwnTerrain {
 		}
 	}
 
+	// Meshing workers only read immutable rectangles. Each upload gets a new identity, even when the atlas size is unchanged.
+	private static volatile @Nullable WaterAtlas waterAtlas;
+
+	private record SpriteRect(float u0, float v0, float u1, float v1) {
+		SpriteRect(TextureAtlasSprite s) {
+			this(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+		}
+
+		boolean apart(SpriteRect other) {
+			// shadeWaterSpriteTol reaches 2e-5. Also cover compact UV rounding (1/65536) and float interpolation.
+			final float pad = 4e-5f;
+			return u1 + pad < other.u0 || v1 + pad < other.v0 || u0 - pad > other.u1 || v0 - pad > other.v1;
+		}
+
+		boolean contains(long vertex) {
+			float u = MemoryUtil.memGetFloat(vertex + 16), v = MemoryUtil.memGetFloat(vertex + 20);
+			return u >= u0 && u <= u1 && v >= v0 && v <= v1;
+		}
+	}
+
+	private record WaterAtlas(SpriteRect still, SpriteRect flow, SpriteRect[] dry) {
+		boolean matchesFrame() {
+			return ShadeWater.matchesSprite(false, still.u0, still.v0, still.u1, still.v1)
+				&& ShadeWater.matchesSprite(true, flow.u0, flow.v0, flow.u1, flow.v1);
+		}
+
+		boolean allDry(long src, int n) {
+			// A whole quad must fit one known sprite. Checking just its centre can miss an edge crossing water.
+			SpriteRect last = null;
+			for (int q = 0; q < n; q++, src += QUAD_BYTES) {
+				if (last == null || !last.contains(src)) {
+					if (still.contains(src) || flow.contains(src)) return false;
+					last = null;
+					for (SpriteRect r : dry) if (r.contains(src)) { last = r; break; }
+					if (last == null) return false;
+				}
+				for (int v = 1; v < 4; v++) if (!last.contains(src + (long) v * VERTEX_BYTES)) return false;
+			}
+			return true;
+		}
+	}
+
+	/** Block atlas upload on the render thread. Unknown sprites (including other fluids) always keep the scene copy. */
+	public static void translucentAtlas(List<TextureAtlasSprite> sprites) {
+		waterAtlas = null;
+		SpriteRect still = null, flow = null;
+		List<SpriteRect> dry = new ArrayList<>();
+		for (TextureAtlasSprite sprite : sprites) {
+			var name = sprite.contents().name();
+			if (!name.getNamespace().equals("minecraft")) continue;
+			String path = name.getPath();
+			switch (path) {
+				case "block/water_still" -> still = new SpriteRect(sprite);
+				case "block/water_flow" -> flow = new SpriteRect(sprite);
+				case "block/ice", "block/frosted_ice_0", "block/frosted_ice_1", "block/frosted_ice_2", "block/frosted_ice_3",
+					"block/slime_block", "block/honey_block_top", "block/honey_block_side", "block/honey_block_bottom",
+					"block/glass", "block/tinted_glass", "block/glass_pane_top", "block/nether_portal" -> dry.add(new SpriteRect(sprite));
+				default -> {
+					if (path.startsWith("block/") && (path.endsWith("_stained_glass") || path.endsWith("_stained_glass_pane_top")))
+						dry.add(new SpriteRect(sprite));
+				}
+			}
+		}
+		if (still == null || flow == null) return;
+		for (int i = dry.size() - 1; i >= 0; i--) {
+			SpriteRect r = dry.get(i);
+			if (!r.apart(still) || !r.apart(flow)) dry.remove(i);
+		}
+		waterAtlas = new WaterAtlas(still, flow, dry.toArray(SpriteRect[]::new));
+	}
+
 	/**
 	 * A meshing worker's translucent layer: vertices in compile order, and the compile's sorted quad order. seams: how many of the
 	 * quads, the last, are a lake's seams (OwnWaterMerge; 0 from vanilla's compile).
 	 */
 	public void storeTranslucent(Object mesh, ByteBuffer vertices, ByteBuffer indices, int seams) {
 		int n = vertices.remaining() / QUAD_BYTES;
+		WaterAtlas atlas = ShadeWater.ON && !ShadeWater.GLOSSY && seams == 0 && vertices.remaining() == n * QUAD_BYTES ? waterAtlas : null;
 		if (seams < 0 || seams > n) seams = 0;
 		int ordered = n - seams;
 		if (TSTAT) {
@@ -908,6 +985,7 @@ public final class OwnTerrain {
 		OwnMesh m = this.meshes.computeIfAbsent(mesh, k -> new OwnMesh());
 		m.layers[2] = new Layer(start, n, new int[0], -1);
 		m.tSeams = seams;
+		m.tDryAtlas = atlas != null && atlas.allDry(src, n) ? atlas : null;
 		if (TFRUSTUM || TFR_PROBE) {
 			float[] box = {Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE};
 			for (int v = 0, nv = n * 4; v < nv; v++) {
@@ -2941,11 +3019,14 @@ public final class OwnTerrain {
 		// lake to the horizon): a blended quad over fragments not shaded yet has the GPU shade those first, in a batch far from full.
 		// (the far water stage on: a section's seams ahead of its own order instead, the far run and the near each with theirs)
 		boolean seamsFirst = OwnWaterMerge.ON && wFar <= 0f;
+		WaterAtlas currentAtlas = ShadeWater.ON && !ShadeWater.GLOSSY ? waterAtlas : null;
+		boolean needsCopy = currentAtlas == null || !currentAtlas.matchesFrame() || mcopt.metal.shade.terrain.ShadeTerrain.giVariant();
 		if (seamsFirst) {
 			for (int i = order != null ? orderCount - 1 : visible.size() - 1; i >= 0; i--) {
 				int slot = order != null ? order[orderCount - 1 - i] : visible.get(i).index;
 				OwnMesh m = slot < this.slotCap ? this.slotMesh[slot] : null;
 				if (m == null || m.tRecCount == 0 || m.seamRec < 0 || this.tFrNow && m.tOut) continue;
+				needsCopy = true;
 				at = this.tListSeams(out, at, m, slot);
 			}
 			tSplit = at;  // (thalf: the seams with the rich part, which draws any section right)
@@ -2963,6 +3044,7 @@ public final class OwnTerrain {
 					continue;
 				}
 			}
+			if (!needsCopy && m.tDryAtlas != currentAtlas) needsCopy = true;
 			if (TSTAT) {
 				this.tsMeshes++;
 				this.tsUnits += TCULL && m.tUse ? m.fRecCount : m.tRecCount;
@@ -3018,16 +3100,9 @@ public final class OwnTerrain {
 		MemoryUtil.memPutInt(args + 12, 0);
 		MemoryUtil.memPutInt(args + 16, 0);
 		if (at == 0) return true;
-		// mcopt-shade: the water copy (a pass split, colour and depth blits), only for a frame that draws translucent terrain (1.2.7,
-		// audit E2: it ran before this test, ~0.4-0.7 ms in caves, forests and mountains with no water in view); before the useBuffer
-		// calls below, as reopening the pass drops earlier ones
-		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.beforeTranslucent(this.encoder);
-		Matrix4f proj = new Matrix4f();
-		long pa = MetalBridge.bufferAddress(projection.buffer());
-		if (pa != 0) proj.setFromAddress(pa + projection.offset());
-		else proj.set(camera.projectionMatrix);
+		// Split before useBuffer (reopening drops earlier bindings). A dry list can skip both blits and the SSR pyramid.
+		if (ShadeWater.ON && needsCopy) mcopt.metal.shade.terrain.ShadeTerrain.beforeTranslucent(this.encoder);
 		Matrix4fc view = camera.viewRotationMatrix;
-		Matrix4f clip = new Matrix4f(proj).mul(view);
 		GpuBufferSlice terrain = RenderSystem.getDynamicUniforms().writeTerrainTransform(new Matrix4f(view), atlas.getWidth(0), atlas.getHeight(0));
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long u = stack.nmalloc(8, 8 * 8);
@@ -3045,8 +3120,12 @@ public final class OwnTerrain {
 			MemoryUtil.memPutInt(d + 4, (int) (Util.getMillis() - this.baseMs));
 			MemoryUtil.memPutInt(d + 8, (int) fadeMs);
 			if (CPU_CLIP) {
+				long pa = MetalBridge.bufferAddress(projection.buffer());
+				Matrix4f clip = new Matrix4f();
+				if (pa != 0) clip.setFromAddress(pa + projection.offset());
+				else clip.set(camera.projectionMatrix);
 				MemoryUtil.memPutInt(d + 12, 1);
-				clip.getToAddress(d + 16);
+				clip.mul(view).getToAddress(d + 16);
 			}
 			// (tprobe 8: the translucent draw with the frag variants' half colour and lean varyings: K_HALF 1 << 18, K_LEAN 1 << 19; thalf:
 			// half on both parts, lean on the second)
@@ -3058,7 +3137,7 @@ public final class OwnTerrain {
 			// a frame among a lush cave's waterfalls, M1 Max, 1353x720; docs/dev/WATER.md). Not with the far water's run, whose stage
 			// blends, nor with the reflection's history (mcopt.shade.water.reflHist): its write makes the GPU run the colour stage
 			// whatever the depth test says, so nothing would be spared.
-			boolean wPre = mcopt.metal.shade.terrain.ShadeTerrain.ON && mcopt.metal.shade.water.ShadeWater.ON && !mcopt.metal.shade.water.ShadeWater.RHIST
+			boolean wPre = ShadeWater.ON && needsCopy && !ShadeWater.RHIST
 				&& wFar <= 0f && !TFLAT && TPROBE == 0 && mcopt.metal.shade.Live.b("mcopt.shade.water.prepass", true);
 			for (int pass = wPre ? 0 : 1; pass < 2; pass++) {
 				int pre = pass == 0 ? OwnFrag.K_WPRE : 0;

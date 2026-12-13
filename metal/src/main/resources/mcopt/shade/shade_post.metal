@@ -9,6 +9,7 @@
 // M2 post passes (compiled once by mcshade.m after shade_look + shade_common + shade_m2; driven by
 // mcopt.metal.shade.ShadePost). All full-screen work is fragment passes into compressible render targets (apple-gpu §0.2).
 //   shade_fs_vs              full-screen triangle (uv = (pixel + 0.5) / size, GL row order: no flip)
+//   shade_end_sky            HDR background when the game skips the End sky pass (dragon fight)
 //   shade_bloom_down0        HDR scene -> bloom level 0 (half size): 13-tap downsample with a Karis average (no fireflies)
 //   shade_bloom_down         level i -> i + 1: 13-tap downsample (Jimenez 2014, "Next generation post processing in CoD:AW")
 //   shade_bloom_up           U_i = w_i L_i + tent(U_i+1): the octave spectrum accumulated from the smallest level up
@@ -32,6 +33,18 @@ vertex ShadeFsOut shade_fs_vs(uint vid [[vertex_id]]) {
 }
 
 constexpr sampler shadeLinearClamp(filter::linear, address::clamp_to_edge);
+
+// ShadeRender.pass covers the allocation. Only the live rectangle participates in this frame's jittered raster.
+// The post library is built without MCOPT_HDR, so pre-expose exactly as end_sky.fs does in its HDR variant.
+fragment float4 shade_end_sky(ShadeFsOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]],
+                              constant ShadeGpu &g [[buffer(18)]], constant ShadeResources &sr [[buffer(19)]]) {
+	if (any(in.position.xy >= f.screen.xy)) return float4(0.0);
+	float2 uv = in.position.xy * f.screen.zw;
+	float3 dir = normalize(shadeViewRay(uv * 2.0 - 1.0, f.invViewProj));
+	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
+	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle);
+	return float4(min(max(sky, 0.0) * g.exposure.x, 60000.0), 1.0);
+}
 
 // 13 taps: a 4x4 box from 4 bilinear taps in the middle, and 4 overlapping 2x2 boxes at the corners and edges.
 static inline half3 shadeDown13(texture2d<half> src, float2 uv, float2 texel, bool karis) {
@@ -217,16 +230,25 @@ static inline half3 shadeSharpen(texture2d<half> img, uint2 px, half3 m, half am
 static inline half3 shadeVlScaled(half3 rgb, half rr, half airNegCap) {
 	return airNegCap > 1.0h ? max(rgb, 0.0h) * saturate(rr) + min(rgb, 0.0h) * min(rr, airNegCap) : rgb * saturate(rr);
 }
+// Depth-independent part of the upsample. Both layers of a silhouette have the same bilinear footprint.
+struct ShadeVlFootprint {
+	float2 dim, uv;
+	half4 depths;
+};
+
+// The near upsample can export its grid to the far one. Keep the usual single-layer evaluation order, including the
+// tolerance before the gather: changing it can alter half-precision rounding on Apple GPUs with fast math.
 static inline half4 shadeVlUpsample(texture2d<half> vlT, texture2d<half> vlD, float2 uv, float dist, float maxD, float2 uvScale,
-                                    float mode = 0.0, float tolScale = 1.0, half airNegCap = 1.0h) {
+                                    float mode, float tolScale, half airNegCap,
+                                    thread ShadeVlFootprint *outGrid = nullptr, thread const ShadeVlFootprint *inGrid = nullptr) {
 	// the live part of the VL targets (TAAU dynamic resolution: allocated for the largest scale; uvScale = live / allocated)
-	float2 dim = float2(vlT.get_width(), vlT.get_height());
-	uv = min(uv * uvScale, uvScale - 0.5 / dim);
+	float2 dim = inGrid ? inGrid->dim : float2(vlT.get_width(), vlT.get_height());
+	uv = inGrid ? inGrid->uv : min(uv * uvScale, uvScale - 0.5 / dim);
 	float tolerance = (0.04 * dist + 0.15) * max(tolScale, 0.05);
 	float hd = min(dist, 3e4);
-	// the four distances of the bilinear footprint in one fetch (gather order: (0,1) (1,1) (1,0) (0,0)); when all of them
-	// are at this pixel's depth (most of the screen) one hardware-filtered sample does it
-	half4 dd = vlD.gather(shadeLinearClamp, uv, int2(0), component::w);
+	// gather order: (0,1) (1,1) (1,0) (0,0)
+	half4 dd = inGrid ? inGrid->depths : vlD.gather(shadeLinearClamp, uv, int2(0), component::w);
+	if (outGrid) *outGrid = ShadeVlFootprint{dim, uv, dd};
 	if (mode > 1.5 && mode < 3.5) {
 		half4 s = vlT.sample(shadeLinearClamp, uv);
 		if (mode < 2.5) return s;
@@ -380,7 +402,7 @@ static __attribute__((noinline)) float3 shadeAerialSunGlowCold(float3 wp, textur
 	return shadeAerialSunGlow(wp, skyLut, lutS, f, L);
 }
 
-static __attribute__((noinline)) void shadeHazeTwoLayerCold(float2 uv, float d, float3 wp, float vlFarD, float vlNearW, float hazeNear,
+static __attribute__((noinline)) void shadeHazeTwoLayerCold(float3 pf, float d, float3 wp, float vlFarD, float vlNearW, float hazeNear,
                                                             bool hazeFade, constant ShadeFrame &f, constant ShadeLook &L,
                                                             thread float3 &T, thread float3 &S, thread float3 &U) {
 	float3 Tn = float3(1.0), Sn = float3(0.0), Un = float3(0.0);
@@ -389,31 +411,23 @@ static __attribute__((noinline)) void shadeHazeTwoLayerCold(float2 uv, float d, 
 		if (hazeFade) { float kk = shadeHazeBorderKeep(wp, L); Tn = mix(float3(1.0), Tn, kk); Sn *= kk; Un *= kk; }
 	}
 	float3 Tf = float3(1.0), Sf = float3(0.0), Uf = float3(0.0);
-	if (vlFarD > 0.0) {
-		float3 pf = shadeWorldFromDepth(uv, vlFarD, f);
-		if (dot(pf, pf) > hazeNear) {
-			Sf = shadeHazeInscatter(pf, f, L, 1.0, Tf, Uf);
-			if (hazeFade) { float kk = shadeHazeBorderKeep(pf, L); Tf = mix(float3(1.0), Tf, kk); Sf *= kk; Uf *= kk; }
-		}
+	if (vlFarD > 0.0 && dot(pf, pf) > hazeNear) {
+		Sf = shadeHazeInscatter(pf, f, L, 1.0, Tf, Uf);
+		if (hazeFade) { float kk = shadeHazeBorderKeep(pf, L); Tf = mix(float3(1.0), Tf, kk); Sf *= kk; Uf *= kk; }
 	}
 	T = mix(Tf, Tn, vlNearW);
 	S = mix(Sf, Sn, vlNearW);
 	U = mix(Uf, Un, vlNearW);
 }
 
-static __attribute__((noinline)) half4 shadeVlTwoLayerCold(texture2d<half> vlT, texture2d<half> vlD, float2 uv, float3 pNear, float vlFarD,
+static __attribute__((noinline)) half4 shadeVlTwoLayerCold(texture2d<half> vlT, texture2d<half> vlD, float2 uv, float3 pNear, float3 pFar, bool farSky,
                                                            float vlNearW, float maxD, float2 vlScale, float upMode, float tolScale,
-                                                           half airNegCap, bool airNegSky, constant ShadeFrame &f, thread float3 &pFar) {
+                                                           half airNegCap, bool airNegSky) {
+	ShadeVlFootprint grid;
 	float distNear = length(pNear);
-	bool farSky = vlFarD <= 0.0;
-	float distFar = 1e4;
-	pFar = float3(0.0);
-	if (!farSky) {
-		pFar = shadeWorldFromDepth(uv, vlFarD, f);
-		distFar = length(pFar);
-	}
-	half4 vNear = shadeVlUpsample(vlT, vlD, uv, distNear, maxD, vlScale, upMode, tolScale, airNegCap);
-	half4 vFar = shadeVlUpsample(vlT, vlD, uv, distFar, maxD, vlScale, upMode, tolScale, (!farSky || airNegSky) ? airNegCap : 1.0h);
+	float distFar = farSky ? 1e4 : length(pFar);
+	half4 vNear = shadeVlUpsample(vlT, vlD, uv, distNear, maxD, vlScale, upMode, tolScale, airNegCap, &grid);
+	half4 vFar = shadeVlUpsample(vlT, vlD, uv, distFar, maxD, vlScale, upMode, tolScale, (!farSky || airNegSky) ? airNegCap : 1.0h, nullptr, &grid);
 	return mix(vFar, vNear, half(vlNearW));
 }
 
@@ -479,9 +493,17 @@ static __attribute__((noinline)) void shadeHazeEdgeSlow(float2 uv, float2 dsize,
 }
 #endif
 
+// The two layers share one resolved HDR colour. shadeDimsFog is affine in it: mixing the two fogged colours blends
+// both transmission and in-scatter, including noise and the border. Alpha carries the usual transmission for fog glow.
+// A sky layer (also DH's already-fogged LODs) passes that colour through unchanged.
+static inline float4 shadeEndFogLayer(float3 c, float3 p, float d, constant ShadeFrame &f, constant ShadeLook &L, float ex, texture2d<half> mw) {
+	if (d <= 0.0) return float4(c, 1.0);
+	return float4(shadeDimsFog(c, p, true, f, L, ex, true, mw), exp(-L.dimTint.x * length(p)));
+}
+
 // Everything of the final pass before the display transform: the exposed scene colour (haze, the dimension fogs, camera
 // media, VL, bloom, Purkinje, vignette, vibrance). lum: the scene luminance before exposure (debug view 4).
-// DIMS (M3): compiled with the Nether/End fog, End sky, heat shimmer and camera media; the overworld variant (DIMS false)
+// DIMS (M3): compiled with the Nether/End fog, heat shimmer and camera media; the overworld variant (DIMS false)
 // carries none of that code (ShadePost picks the variant per frame), so the overworld's final pass costs what it did in M2.1.
 // LEAN (v12-opt, shade_final_lean / shade_final_xdr_lean; ShadePost picks them while the settings are the defaults they assume,
 // mcopt.shade.finalLean): the volumetric light's edge fix off (a.y 0), its upsample mode 1 (q.y 1) and no debug view, as
@@ -506,7 +528,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		&& L.user4.x > 0.5 && L.user4.x < 1.5 && L.fogMisc.z > 0.0; // (1.2.9, see shadeHazeSkyEnd)
 	// (2.0.1c) r.w bit 4 (or compile-time constant in LEAN): temporally resolved 2-layer TAA depth eliminates post-TAAU Halton
 	// depth-jitter strobing AND lets LEAN dead-code-eliminate depth.gather + shadeHazeEdgeSlow completely
-	const bool useTaaDepth = LEAN || (!DIMS && !skyHaze && (rw & 4) != 0);
+	const bool endTaaDepth = DIMS && f.flags.x == SHADE_DIM_END && f.flags.y == 0 && (rw & 4) != 0;
+	const bool useTaaDepth = LEAN || endTaaDepth || (!DIMS && !skyHaze && (rw & 4) != 0);
 	float d = 0.0;
 	float vlNearW = 1.0;
 	float vlNearD = 0.0;
@@ -525,7 +548,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		float pz = f.proj[3][2], p2 = f.proj[2][2];
 		vlNearD = nSky ? 0.0 : (pz > 0.0 ? max(pz / max(vN, 0.01) - p2, 1e-6) : 0.0);
 		vlFarD = fSky ? 0.0 : (pz > 0.0 ? max(pz / max(vF, 0.01) - p2, 1e-6) : 0.0);
-		bool twoL = !nSky && wN > 0.015 && wN < 0.985 && (fSky || (vF > 8.0 && vF > vN * 1.20 + 0.5));
+		bool twoL = !nSky && wN > 0.015 && wN < 0.985 && (endTaaDepth || fSky || (vF > 8.0 && vF > vN * 1.20 + 0.5));
 		vlNearW = twoL ? wN : 1.0;
 		d = twoL ? vlNearD : (wN < 0.5 ? vlFarD : vlNearD);
 	} else {
@@ -576,6 +599,9 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	// a sphere 2 blocks around the player (Gael 2026-10-10). Its sky glow follows the eye's sky light (shadeAirSky)
 	float hazeNear = shadeAirSmooth(L) ? 0.0 : 4.0;
 	float3 wp = d > 0.0 ? shadeWorldFromDepth(uv, d, f) : float3(0.0);
+	// Reconstruct a mixed pixel's far surface once for haze, volumetric light and its aerial shadow clamp.
+	float3 pFar = float3(0.0);
+	if (useTaaDepth && vlNearW < 0.985 && vlFarD > 0.0 && (hazeOn || dims || P.v.x > 0.5)) pFar = shadeWorldFromDepth(uv, vlFarD, f);
 	// (FT2.7, audit idx 47) where the haze below blends the 2x2 depth texels (an edge), their distances and weights: the air mode's
 	// VL is then read at the same keys, so what its shadows take out matches the haze glow that was added
 	bool hazeEdge = false;
@@ -588,7 +614,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		if (useTaaDepth) {
 			if (vlNearW < 0.985) {
 				float3 S, U;
-				shadeHazeTwoLayerCold(uv, d, wp, vlFarD, vlNearW, hazeNear, hazeFade, f, L, T, S, U);
+				shadeHazeTwoLayerCold(pFar, d, wp, vlFarD, vlNearW, hazeNear, hazeFade, f, L, T, S, U);
 				c = c * T + S * ex;
 				sunGlow = U * ex;
 			} else if (d > 0.0 && dot(wp, wp) > hazeNear) {
@@ -673,21 +699,21 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		sunGlow = U * ex;
 	}
 #endif
-	// M3: the End's sky where vanilla drew none (the dragon fight), then the Nether's layered glowing haze / the End's violet
-	// haze (shade_dims.metal), in open air
-	// r.w is a bit field: 1 = Distant Horizons drew into this frame (its LODs sit where depth is empty), 2 = M2.2's VL unjitter
-	bool dhDrew = (int(P.r.w) & 1) != 0;
-	// M3.3 (mcopt.shade.dhClear): with DH in the frame, the sky still goes where nothing drew: the pixel holds the frame's clear
-	// colour (vanilla's fog colour, which ShadePost's bridge now applies to the HDR target), not one of DH's LODs (brighter)
-	bool endSkyHere = !dhDrew || (shadeDimsBit(L, SHADE_DIMS_DH_SKY) && shadeLuma(c) <= shadeLuma(shadeLdrToHdr(f.fogColor.rgb, L)) * 1.5 + 1e-4);
-	if (dims && d <= 0.0 && shadeDimKind(L) == 3 && f.flags.y == 0 && endSkyHere) {
-		float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) / float(scene.get_height());
-		// (FT2.8, audit idx 80: the jitter-corrected uv, as depth and the VL here: the End's stars and beams shifted every frame)
-		c = shadeEndSky(normalize(shadeViewRay(uv * 2.0 - 1.0, f.invViewProj)), f, L, sr.milkyWay, pixelAngle) * ex;
-	}
+	// The End sky is already in the HDR scene. Only fog belongs here, after the temporal resolve.
 	if (dims && f.flags.y == 0) {
-		c = shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay);
-		T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
+		if (endTaaDepth) {
+			float4 fog = shadeEndFogLayer(c, wp, d, f, L, ex, sr.milkyWay);
+			if (vlNearW < 0.985) {
+				float4 farFog = shadeEndFogLayer(c, pFar, vlFarD, f, L, ex, sr.milkyWay);
+				fog = mix(farFog, fog, vlNearW);
+			}
+			c = fog.rgb;
+			T = float3(fog.a);
+		} else {
+			bool dhDrew = (rw & 1) != 0;
+			c = shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay);
+			T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
+		}
 	}
 	// M3: the camera inside lava or powder snow (E26)
 	if (DIMS && (L.tier.y & SHADE_FEATURE_MEDIA) != 0 && (f.flags.y == 2 || f.flags.y == 3)) c = shadeMedia(c, in.uv, d > 0.0 ? length(wp) : 1e4, f, sr.milkyWay);
@@ -703,17 +729,19 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		const bool airOn = P.a.x > 0.0;
 		const half airNegCap = LEAN ? 1.0h : (airOn ? max(half(abs(P.a.z)), 1.0h) : 1.0h);
 		const bool airNegSky = !LEAN && (edgeFix & 2) != 0;
-		float3 pNear = wp, pFar = float3(0.0);
-		if (vlEdge && !useTaaDepth) pNear = shadeWorldFromDepth(uv, vlNearD, f);
+		float3 pNear = wp;
+		if (vlEdge && !useTaaDepth) {
+			pNear = shadeWorldFromDepth(uv, vlNearD, f);
+			if (!vlFarSky) pFar = shadeWorldFromDepth(uv, vlFarD, f);
+		}
 		half4 v;
 		if (hazeEdge && (edgeFix & 1) != 0) {
-			if (vlEdge && !vlFarSky) pFar = shadeWorldFromDepth(uv, vlFarD, f);
 			v = 0.0h;
 			for (int k = 0; k < 4; k++) {
 				if (wqq[k] > 0.0) v += shadeVlUpsample(vlT, vlD, uv, dkq[k], P.v.y, vlScale, upMode, P.q.z, (dkq[k] < 9000.0 || airNegSky) ? airNegCap : 1.0h) * half(wqq[k]);
 			}
 		} else if (vlEdge) {
-			v = shadeVlTwoLayerCold(vlT, vlD, uv, pNear, vlFarD, vlNearW, P.v.y, vlScale, upMode, P.q.z, airNegCap, airNegSky, f, pFar);
+			v = shadeVlTwoLayerCold(vlT, vlD, uv, pNear, pFar, vlFarSky, vlNearW, P.v.y, vlScale, upMode, P.q.z, airNegCap, airNegSky);
 		} else {
 			v = shadeVlUpsample(vlT, vlD, uv, d > 0.0 ? length(wp) : 1e4, P.v.y, vlScale, upMode, P.q.z, (d > 0.0 || airNegSky) ? airNegCap : 1.0h);
 		}
@@ -760,6 +788,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		float mSky = L.bloom.z * (0.25 + 0.75 * (1.0 - tv));
 		float mTerr = L.bloom.z * (1.0 - shadeLuma(T) * tv);
 		float m = L.bloom.x + ((vlEdge && vlFarSky) ? mix(mSky, mTerr, vlNearW) : (d > 0.0 ? mTerr : mSky));
+		// End transmission already includes the uncovered sky. Add only its extra glow, without weighting the fog twice.
+		if (endTaaDepth && vlEdge && vlFarSky) m = L.bloom.x + mTerr + 0.25 * L.bloom.z * tv * (1.0 - vlNearW);
 		bloomLum = shadeLuma(max(b, 0.0));
 		if (d > 0.0 && L.dt.z > 0.0) {
 			// Fade the low-HDR veil over the stone, keeping the halo where the bloom itself is bright.

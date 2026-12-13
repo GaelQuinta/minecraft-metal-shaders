@@ -491,12 +491,16 @@ public final class ShadeTaa {
 		this.reset = true;
 	}
 
-	/**
-	 * Whether {@link #history()} holds a resolved frame: false from a (re)allocation until the next resolve (the textures are
-	 * then undefined memory), and after a frame that never reached its resolve.
-	 */
+	/** Cut before world draws can read the old colour or depth. The next resolve seeds both histories from this frame. */
+	public void invalidateHistory() {
+		this.reset = true;
+		this.still = false;
+		this.stillFrames = 0;
+	}
+
+	/** Whether the latest resolve is usable by the current world, before the next resolve checks for a camera cut. */
 	public boolean historyValid() {
-		return !this.reset;
+		return !this.reset && this.level == Minecraft.getInstance().level;
 	}
 
 	/** The latest resolved history (MTLTexture: RGBA16Float, output size; rgb as the input encodes it, a = age in frames), for later passes. */
@@ -504,7 +508,7 @@ public final class ShadeTaa {
 		return TaaNative.history(this.taa);
 	}
 
-	/** Its linear view depth (MTLTexture: R16Float, output size, blocks). */
+	/** Its RGBA16Float depth history (view depth, near coverage, near view depth, far view depth). */
 	public long historyDepth() {
 		return TaaNative.historyDepth(this.taa);
 	}
