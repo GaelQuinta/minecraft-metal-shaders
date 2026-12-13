@@ -120,6 +120,11 @@ public final class ShadeFrame {
 	public int frameIndex;
 	public boolean underwater;
 	public int eyeSkyLight = 15;
+	/**
+	 * Sky light at the first non-water block above the submerged eye, or the eye's light when unused.
+	 * CPU only, shared by underwater fog and volumetric light in the Overworld.
+	 */
+	public int waterSkyLight = 15;
 	/** (#107) Smoothed dry-biome fraction around the camera (0 = wet biome, 1 = deep desert/savanna/badlands). */
 	public float biomeDry;
 

@@ -69,7 +69,7 @@ public final class ShadowPass {
 	private double camX, camY, camZ;
 	/** The quantized direction to the light that casts (sun, or moon at night), world space. */
 	private final double[] light = new double[3];
-	private boolean lightIsMoon;
+	private boolean lightIsMoon, overworld;
 	private long lightKey = Long.MIN_VALUE, farLightKey = Long.MIN_VALUE;
 	/** (1.1) The far cascade's half-width it was last fitted for (mcopt.shade.shadowDist is live: a new one re-fits it). */
 	private double fitDist = Double.NaN;
@@ -215,6 +215,14 @@ public final class ShadowPass {
 		return p != null && p.lightIsMoon;
 	}
 
+	/** A portal can land close to the old camera. Drop both lists before the near cascade can reuse another level's entities. */
+	public static void invalidateEntityHistory() {
+		ShadowPass p = instance;
+		if (p == null || p.shadow == 0 || !EntityCasters.ON) return;
+		ShadowNative.entityReset(p.shadow);
+		ShadowNative.entityShift(p.shadow, 0f, 0f, 0f, 1);
+	}
+
 	/**
 	 * Binds the map at texture(16) and the compare sampler at sampler(12), vertex and fragment, on the open render encoder
 	 * of native encoder enc (MetalBridge.enc). For the infrastructure's global rebinds; a no-op before the first frame.
@@ -285,6 +293,7 @@ public final class ShadowPass {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.level == null || !cam.initialized) return;
 		SkyRenderState sky = mc.gameRenderer.gameRenderState().levelRenderState.skyRenderState;
+		this.overworld = sky.skybox == DimensionType.Skybox.OVERWORLD;
 		if (sky.skybox == DimensionType.Skybox.NONE) return; // no sun: Nether
 		if (sky.skybox == DimensionType.Skybox.END) {
 			// M3 (mcopt.shade.endShadows; (1.1) live): the End's fixed key light (ShadeDims), so the far cascade stays cached
@@ -759,8 +768,12 @@ public final class ShadowPass {
 		// in heavy rain on performance/balanced (ShadeWeather.tintHidden) the receivers' tint has faded out: no pass either
 		// (1.1) mcopt.shade.colorShadows live off (ShadeWeather.colorShadows; the map exists only when it was on at startup): no tint
 		// pass, and the receivers are told there are no casters (ssr.w = 0, an empty rectangle), so they skip the lookup
-		boolean colour = mcopt.metal.shade.weather.ShadeWeather.colorShadows() && !this.lightIsMoon; // (2.0.1 opt) moonlight is too dim for stained-glass colour tinting
-		if (this.tintMap != 0 && !colour) mcopt.metal.shade.ShadeBindings.setShadowTint(0, 1f, 1f, -1f, -1f);
+		// Only sunlit Overworld receivers sample tint. The End's key light still uses both depth cascades.
+		boolean colour = this.overworld && !this.lightIsMoon && mcopt.metal.shade.weather.ShadeWeather.colorShadows();
+		if (this.tintMap != 0 && !colour) {
+			mcopt.metal.shade.ShadeBindings.setShadowTint(0, 1f, 1f, -1f, -1f);
+			mcopt.metal.shade.ShadeRender.resource(mcopt.metal.shade.weather.ShadeWeather.RES_SHADOW_TINT, 0);
+		}
 		boolean tint = this.tintMap != 0 && colour && (Integer.getInteger("mcopt.shade.dev", 0) & 16384) == 0 && !mcopt.metal.shade.weather.ShadeWeather.tintHidden();
 		int tintDev = ShadowConfig.tintDev();
 		this.casters.tintTight = ShadowConfig.tintTight();

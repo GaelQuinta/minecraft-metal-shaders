@@ -50,7 +50,7 @@ public final class GiTestKey extends KeyMapping {
 	// A preview too: blurry traced reflections on rough labPBR metals (ptgi_rough_reflections.metal). Property only, no binding.
 	static final String ROUGH_REFLECTIONS = "mcopt.shade.ptgi.test.roughReflections";
 	// A preview: the sky's fill the trace takes (GiPixelParams.sky) fades through sun height -0.22, where the sky stops adding
-	// the sun's scattering and the fill stepped, instead of stepping (ShadeGiSky). The visible sky is untouched. Property only.
+	// the sun's scattering and the fill stepped, instead of stepping (ShadeGiSky). The visible sky is untouched. On by default; property only.
 	static final String SKY_BLEND = "mcopt.shade.ptgi.test.skyBlend";
 	// A preview: reflections and glowing surfaces without a resource pack. Blocks with a built-in surface class
 	// (ShadeGiSurfaces) get the rough reflections, and full-cube light sources glow from the texels a built-in mask picks

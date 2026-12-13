@@ -54,8 +54,9 @@ final class GiBudget {
 	/**
 	 * The value each level gives each knob, in KNOBS order (OFF sets none). Costs measured on an M4 Pro (PTGI_ISOLATION.md, quality
 	 * levels): water mirror about 1 ms over open water, glass mirror about 3.4 ms in a glass room and nothing without glass, shafts
-	 * 0.4-1 ms, rough reflections about 0.3 ms, entity lights 0.1-0.2 ms, many lights 1.09-1.29 times the trace; highlights,
-	 * paired bounce lights, far range and the player's model are not measured yet and stay out of the cheaper levels.
+	 * 0.4-1 ms, rough reflections about 0.3 ms, entity lights 0.1-0.2 ms, many lights 1.09-1.29 times the trace. Highlights (one
+	 * shadow ray per light whose highlight shows) and the player's model in the mirror and in the light are on from balanced
+	 * without a measured GPU cost; paired bounce lights and far range are not measured either and wait for quality and ultra.
 	 * Traced shafts are in no level: the mod's own volumetric light gives the same beams outdoors and nearly the same indoors,
 	 * for none of their visibility volume's cost (a preview switch on its own). The look switches for sky and lamps and the
 	 * Nether's ambient are in every level: they make traced light agree with the mod's own look, for next to nothing. The
@@ -178,10 +179,11 @@ final class GiBudget {
 	static final int SCALE_STEP = -1;
 	/**
 	 * A feature's cost (ms) while no measurement separates it: the measured costs above (the materials' worst case, 1.09 ms with reflecting blocks filling the view, so they go early), and for the two that work inside the
-	 * trace a share of the trace (paired bounce lights: assumed a tenth; many lights: the middle of 1.09-1.29).
+	 * trace a share of the trace (paired bounce lights: assumed a tenth; many lights: the middle of 1.09-1.29; the cloud-dimmed
+	 * sun: the middle of 7-8% more trace, counted whether or not clouds cast a shadow just then).
 	 */
-	private static final float[] ESTIMATE_MS = {1.0f, 3.4f, 0.1f, 0.2f, 0.3f, 0.7f, 0.15f, 0f, 0f, 0.5f, 1.1f, 0.05f, 0.1f, 0f, 0f, 0.05f};
-	private static final float[] ESTIMATE_TRACE_SHARE = {0, 0, 0, 0, 0, 0, 0, 0.1f, 0.19f / 1.19f, 0, 0, 0, 0, 0, 0, 0};
+	private static final float[] ESTIMATE_MS = {1.0f, 3.4f, 0.1f, 0.2f, 0.3f, 0.7f, 0.15f, 0f, 0f, 0.5f, 1.1f, 0.05f, 0.1f, 0f, 0f, 0f};
+	private static final float[] ESTIMATE_TRACE_SHARE = {0, 0, 0, 0, 0, 0, 0, 0.1f, 0.19f / 1.19f, 0, 0, 0, 0, 0, 0, 0.075f / 1.075f};
 
 	/**
 	 * The governor's state; immutable. stack: what it lowered, oldest first (SCALE_STEP or a feature); saved: the frame time (ms)

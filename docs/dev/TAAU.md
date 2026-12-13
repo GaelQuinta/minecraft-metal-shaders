@@ -32,6 +32,9 @@ VL, water, Distant Horizons): see "Integration into M2" here and M2_STATUS.md fo
 | `mcopt.shade.taaDebug` | `0` | 1 history age (red→green), 2 rejection (red clip, green disocclusion, blue off-screen/no history), 3 no history (raw jittered input). |
 | `mcopt.shade.taa.stillCycle` | `1` | Live. On a still camera below ~0.8x the history spans the jitter cycle and a still pixel takes a clip over a few frames ("The still picture rippled"). `0` = as up to 2.0.1. |
 | `mcopt.shade.drsLog` | `false` | Log every scale change with the controller's GPU ms. |
+| `mcopt.shade.dh.taaDepth` | `true` | Live. Use DH distance for motion in the direct RGBA16F composite. Set to `false` to compare against the earlier sky fallback. |
+| `mcopt.shade.dh.taaStability` | `1` | Live, 0–1. Protect missed highlights on DH terrain in motion and at rest. Zero keeps the depth reprojection alone. |
+| `mcopt.shade.dh.taaFix` | `true` | Startup switch for both DH reprojection and the fallback from #82. `mcopt.shade.dh.taaRef` sets the fallback distance (250 blocks). |
 
 Presets (bible §5; "never default below 0.67x", critique C2):
 
@@ -209,6 +212,227 @@ with `TAAHDR=1` (3.39 → 3.40 %); the rest are main's.
   run, and judge a variant against its neighbour in time.
   `taatest`'s `run.sh` builds to the same `$TMPDIR/mcopt-taatest/taatest` from every checkout: the last one run wins.
 
+## Horizon and canopy flicker at 80–90% (2026-12-12)
+
+A still recording reported with DH 3.3.4 shows 5 Hz on the terraces and distant
+trees at 60 fps, 2048×1152 → 2560×1440. The spyglass recording without DH shows
+6 Hz at 2304×1296 → 2560×1440. These are the 12- and 10-frame jitter cycles.
+Reproduced on an M1 Max in a fresh mcbench test world (the poses below are in it),
+Minecraft 26.3, a 64x resource pack, Balanced, 32 chunks, 60 fps cap.
+
+* Compute the variance around the first tap as the GI crease resolve already did.
+  FP16 cancellation in one nearly flat channel sometimes clipped all three. In
+  `tools/shade/taatest/run.sh moments`, one red half-step moved resolved green from
+  0.331543 to 0.256104 in the standard resolve. Both now give 0.331543. This alone
+  made little difference to the periodic signal in the game.
+* On a still camera, far steps can alternate between lit grass and a dark side
+  inside the clip box. With the still cycle active, reduce the current sample's
+  weight over 64–128 blocks and ages 4–8, down to half without pushing an already
+  small weight below 0.04. Leave the clip boost and reactive mask in charge of
+  larger changes. A subtle change of lighting at distance can take longer to settle.
+* Even with the camera still, leaves use motion reprojection. A different leaf
+  visible through a hole made the nearest depth jump and throw away the whole
+  colour history. Adjusting the depth coverage alone barely helped. Keep the
+  reprojected history for subpixel sway outside moving objects, still clipping
+  colour. The fixture checks history age 17 there and 1 when the camera moves.
+
+For a repeat, use `mcbench.ab` at `still=1467.149,107,-1351.546,47.9,3.1,8300`
+and `still=1433.564,77,-1183.948,45.2,9.2,8300`, `mcopt.shade.drs=false`,
+`mcopt.shade.scale=0.8`, `mcopt.shade.clouds.shadows=false`,
+`mcopt.shade.clouds.freeze=true`, `mcopt.rec.everyFrame=true`. The measurement
+used a temporary shader switch between the old and new maths inside one run
+with DH. From each hold, skip 76 frames and use the next 168. Average 8-bit
+luma at each pixel by frame number modulo 12, then take the RMS deviation from
+that pixel's mean. For the swaying leaves count one-frame peaks more than 12
+levels above **both** neighbours per 10,000 pixel-frames instead.
+
+| Region (x, y, width, height in output pixels) | Measure | Before | After |
+|---|---|---:|---:|
+| Terraces (1680, 720, 516, 160) | cycle RMS | 0.424 | 0.262 |
+| Distant trees (832, 620, 365, 130) | cycle RMS | 0.571 | 0.350 |
+| Leaves (895, 570, 550, 166) | peaks per 10,000 | 15.78 | 1.68 |
+
+The mean absolute vertical luma gradient was 12.20 → 12.17 on the terraces,
+3.73 → 3.70 in the forest and 5.64 → 5.27 on the moving leaves. The latter
+includes the lost flashes as well as any loss of detail. Wind differs between holds.
+
+### Lateral motion
+
+The still-camera changes left the moving view almost unchanged. The depth test
+only looked for a second layer among this frame's four taps. Sometimes **all**
+the taps jump to the next terrace. For two non-sky depths beyond 96 blocks,
+outside moving objects, estimate the screen separation along the current ray
+from the translation in the previous view-projection matrix. Keep history below
+0.12 pixels of parallax, fading back to the usual rejection at 0.4 pixels. The
+colour clip and motion floor still apply. The `moments` fixture tests both sides
+of the transition with depths of 100 and 160 blocks.
+
+In mcbench cine, near (1475, 108, −1353), yaw 39.9°, pitch 6.8°, strafe about
+2.5 blocks back and forth in six seconds (positions sampled every half second
+from the reported recording). With DH, changing only this depth test reduced
+consecutive luma jumps over 8 levels per 10,000 pixel-frames from 38.64 to
+20.26 on the hill and 42.35 to 14.87 in the forest. Repeating the control gave
+39.66 and 42.45. Vertical gradients were 10.06 → 10.06 and 3.53 → 3.48.
+These jumps include real movement. Reducing the new sample's weight during
+motion too softened the trees (3.30), so the weight change stayed on still pixels.
+
+Repeating the comparison without DH, with all fixes together, gave 38.67 →
+21.13 jumps on the hill and 41.00 → 11.36 in the forest. The stationary views
+gave cycle RMS 0.426 → 0.262 and 0.516 → 0.315, and 22.37 → 3.63 leaf peaks.
+The spyglass itself was measured only in the submitted recording.
+
+GPU cost on M1 Max, headless `taatest perf 2560 1440 0.8`, HDR and linear
+history, median of three interleaved runs of 320 frames per variant. Resolve
+plus output took 0.791 → 0.849 ms still (`TAASTILL=2`) and 0.939 → 1.024 ms
+moving. These are timings for the two passes alone.
+
+### Moving Distant Horizons terrain
+
+At 8 chunks the hillside fills much of the frame with DH geometry. Its pixels
+have clear vanilla depth. The resolve used the sky ray for motion and #82
+raised the current frame's weight by the estimated parallax at 250 blocks.
+Walking bob made this particularly visible on the alternating lit and dark
+faces. Removing that floor alone left the history in the wrong place.
+
+* In direct RGBA16F mode, `ShadeDh.directFlag` selects the same packing for
+  both passes. In DH's intermediate RGBA8 alpha, codes 0–127 represent the
+  far fade and 128–255 represent full coverage with a quantized
+  `sqrt(16 / radial distance)`. The fade gets 7 bits of precision. The copy
+  writes negative reciprocal distance to HDR alpha only at full coverage.
+  Leaf sway still uses values above 1.5. The bridge, RG11B10F and unmarked
+  sky rays retain #82. No new textures or passes.
+* Take the marker from the centre tap of the existing colour neighbourhood
+  only when all four native depth taps are clear. Convert to reciprocal view
+  depth using the ray length and solve the inverse projection's W row for Z.
+  This includes the current and previous eye offsets in the reprojection.
+  Using just the previous offset visibly softened the hillside during steps.
+  Keep the two-layer depth output unchanged for post effects.
+* Give tagged history a two-sigma clip box. Ease small clips over ages 3–8,
+  reducing that allowance back to zero at three box radii. Keep averaging
+  distant steps through translation while retaining the motion floor, large
+  clip response and reactive mask. Small lighting changes can settle more
+  slowly. The `moments` GPU fixture checks the actual sample location on an
+  off-axis ray at 240 and 480 blocks and on unmarked sky.
+
+For the in-game comparison use the same world and Balanced settings above, DH
+3.3.4 and `mcbench.cine` with `mcopt.shade.dh.taaDepth=false`, then `true`.
+For the 32-chunk holds, measure the 12-phase cycle RMS on 192 frames after
+skipping 70. The test harness used a 7° field of view for the spyglass views.
+The coast camera was raised seven blocks to clear a tree in the test world.
+
+| View (feet x, y, z, yaw, pitch) | Output region (x, y, w, h) | Before | After |
+|---|---|---:|---:|
+| Snow at 7° (1474.721, 108, −1352.863, 120.6, 1.2) | 980, 530, 860, 356 | 0.85 | 0.58 |
+| Same position at 70° (yaw 115.8, pitch 2.3) | 1030, 632, 470, 105 | 0.66 | 0.44 |
+| Coast at 7° (1489.637, 117, −1355.291, −97.8, 4.1) | 1370, 811, 535, 82 | 0.27 | 0.18 |
+
+At 8 chunks, replay the recording's lateral path around (1493, 110, −1327),
+yaw −14.3°, pitch 0°, time 3600. For the walking pair, use `mcbench.bob=0.1`
+with the test harness's step clock reset for each clip at 60 fps. On the
+hillside (500, 805, 256, 128), take 300 frames after skipping 70. Estimate
+translation between neighbours by windowed cross-correlation with a quadratic
+subpixel fit. Shift both halfway using bilinear sampling and drop ten pixels
+at each edge. Count absolute 8-bit luma changes over 8 per 10,000 comparisons.
+This still includes some real motion, especially in flight.
+
+| Motion | Before | After | Mean absolute vertical gradient before → after |
+|---|---:|---:|---:|
+| Walking | 503.1 | 60.8 | 6.81 → 5.73 |
+| Walking repeat | 503.5 | 61.0 | 6.79 → 5.73 |
+| Strafe without bob | 203.6 | 21.0 | 5.57 → 5.30 |
+| Fast lateral flight | 1869.8 | 91.1 | 7.37 → 5.29 |
+
+The gradient includes both detail and aliasing. Fine steps look softer in
+fast flight. Halving the motion floor across the whole hillside reduced
+flicker further but softened it during walking. The depth-only comparison
+above keeps the normal floor. On a fixed camera the 12-phase cycle RMS on
+this patch fell from 1.01 to 0.56.
+
+The M1 Max median over three interleaved 320-frame samples of the resolve
+and output was 1.063 → 1.079 ms moving and 0.846 → 0.886 ms still. This
+used a temporary `taatest perf 2560 1440 0.8` scene with RGBA16F input, the
+middle half of the image at clear depth with negative reciprocal distances
+of 128–640 blocks, and a 0.06-block lateral shift for motion. It excludes
+DH's own rendering, the far fade and the copy.
+
+### Sunlit steps during walking
+
+Distance reprojection still left a sparkle on the thin sunlit tops between
+dark block sides. At 8 chunks, yaw −39.69°, pitch 9.48°, the lower slope
+(950, 682, 264, 104) showed 66.2 aligned luma jumps per 10,000 comparisons
+while walking. Setting direct light visibility to zero on DH geometry in
+a test shader brought that to 1.0. Shadowing just the upward faces also
+gave 1.0. These diagnostic overrides were confined to the test JAR.
+
+A bright face can fit between taps for a frame, leaving very little variance
+in the current 3×3 patch. A tight clip then removes its contribution from
+history. The next bright sample comes back strongly at the motion floor.
+The resolve now checks the alpha of the nine taps it already reads. When all
+are DH samples, a pixel with established history gets up to 0.018 extra
+clip range in compressed colour. In motion, the floor drops by up to 76%.
+The running average, reactive mask and disocclusion checks remain active.
+
+The response ramps in over ages 3–8 and fades out at 2–6 pixels per frame.
+Use the larger of the neighbourhood deviation and the difference between
+history and mean to detect contrast even during a miss. Leave flat shade
+alone below 0.002 and reach full strength at 0.012. A history mismatch of
+0.125–0.25 fades out the adjustment. The `moments` test includes a missed
+highlight, a patch adjoining sky, and a sudden change of colour.
+
+To reproduce the comparison, use the same 8-chunk setup and path origin as
+above, yaw −41.4°, pitch 9.85° (estimated from the recording). Walk back
+and forth along (0.75, 0, −0.66) for about nine blocks in total with
+`mcbench.bob=0.07`. Keep distance reprojection on and toggle
+`mcopt.shade.dh.taaStability` from 0 to 1.
+Use 240 frames after skipping 70 with the alignment and threshold above.
+Cloud shadows were off except for the shadow pair with frozen clouds.
+
+| Patch and motion | Jumps per 10,000 off → on | Aligned luma RMS off → on | Mean absolute vertical gradient off → on |
+|---|---:|---:|---:|
+| Top (1010, 575, 220, 96), walking | 86.9 → 3.9 | 1.88 → 1.01 | 3.54 → 3.58 |
+| Top, walking with a 4.4° turn | 82.0 → 3.9 | 1.83 → 1.00 | 3.28 → 3.31 |
+| Top, walking under cloud shadow | 5.5 → 3.7 | 0.96 → 0.90 | 1.84 → 1.69 |
+| Lower slope, walking | 46.2 → 4.8 | 1.86 → 1.33 | 7.99 → 7.07 |
+| Second view (1460, 621, 220, 96), yaw −58.4°, pitch 6.85° | 92.8 → 0.6 | 1.92 → 0.93 | 3.68 → 3.82 |
+
+Fine steps can look softer on the lower slope during motion. Mean luma
+on the sunlit top rose from 120.9 to 122.5 as more highlights survived.
+In cloud shadow it stayed at 118.5. The lighting calculation is unchanged.
+
+Repeating the M1 Max synthetic timing above with the depth-only shader
+and the motion-only fix gave 1.089 → 1.136 ms moving and 0.891 → 0.920 ms still
+for resolve plus output (median of three 320-frame runs per variant).
+
+### Stopping after a walk
+
+The motion-only fix removed the extra clip range when `stillPx` became
+true. Jitter continues at rest. The first phase to miss a thin sunlit
+step clipped its history down to the dark sides, even when motion had
+just resolved that step correctly. Use the same clip range at zero speed.
+The still path keeps its exact history read and zero motion floor.
+
+Run `tools/shade/taatest/run.sh moments` to check the same missed step
+on both sides of the transition. Resolved green used to fall from 0.3364
+to 0.3071. Both now give 0.3364. The control with a large lighting change
+still gives 0.0431 with or without the extra range.
+
+For an in-game check, stop at (1494.255, 110, −1328.104), yaw −41.4°,
+pitch 9.85°. The test clip starts with a one-second hold and walks for
+2.67 seconds. The test harness ramps bob from 0.07 to zero over frames
+216–226 and holds the camera for another 3.6 seconds. Use the side of
+the hill (1334, 610, 228, 124). Count pixels whose 8-bit luma exceeds
+the average three rows above and below by more than 12. This measures
+thin bright lines on this patch. Compare frames 89–208 with 290–433.
+
+| Clip | Bright pixels during walk | Bright pixels at rest | At-rest 12-phase RMS |
+|---|---:|---:|---:|
+| Motion-only protection | 9.86% | 7.74% | 0.51 |
+| Protection through stop | 9.85% | 10.60% | 0.35 |
+| Same end pose held throughout, protection on | — | 10.62% | 0.35 |
+
+Detail sharpens as resampling ends. The last row checks that the settled
+result is also reached without first accumulating highlights in motion.
+
 ## Dynamic resolution (`DynamicResolution.java`)
 
 Busy GPU time per frame (union of command-buffer intervals) → EMA over 12 frames → target 0.86 × budget (7.2 ms at
@@ -311,6 +535,6 @@ neighbourhood flickered 20–25% more; both rejected (taatest numbers in the sha
   output pass (−0.33 ms; the final pass sharpens).
 - Motion softness while strafing (above): candidates are a motion-aware sharpen in the output/final pass and FSR2-style
   "locks" on thin features.
-- Distant Horizons under TAAU: only reasoned (jitter in the projection, fixed allocation); test on `mcopt DEV-DH` after
-  the merge with `ft0`/`m2`.
+- Distant Horizons currently carries distance for reprojection only. The
+  two-layer post depth still describes the vanilla world.
 - Reactive mask producers (particles, rain, water) belong to E09/E14.

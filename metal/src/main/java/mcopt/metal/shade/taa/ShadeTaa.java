@@ -468,7 +468,8 @@ public final class ShadeTaa {
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
 			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
-			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), 0);
+			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
+			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), lodStability);
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);
@@ -490,12 +491,16 @@ public final class ShadeTaa {
 		this.reset = true;
 	}
 
-	/**
-	 * Whether {@link #history()} holds a resolved frame: false from a (re)allocation until the next resolve (the textures are
-	 * then undefined memory), and after a frame that never reached its resolve.
-	 */
+	/** Cut before world draws can read the old colour or depth. The next resolve seeds both histories from this frame. */
+	public void invalidateHistory() {
+		this.reset = true;
+		this.still = false;
+		this.stillFrames = 0;
+	}
+
+	/** Whether the latest resolve is usable by the current world, before the next resolve checks for a camera cut. */
 	public boolean historyValid() {
-		return !this.reset;
+		return !this.reset && this.level == Minecraft.getInstance().level;
 	}
 
 	/** The latest resolved history (MTLTexture: RGBA16Float, output size; rgb as the input encodes it, a = age in frames), for later passes. */
@@ -503,7 +508,7 @@ public final class ShadeTaa {
 		return TaaNative.history(this.taa);
 	}
 
-	/** Its linear view depth (MTLTexture: R16Float, output size, blocks). */
+	/** Its RGBA16Float depth history (view depth, near coverage, near view depth, far view depth). */
 	public long historyDepth() {
 		return TaaNative.historyDepth(this.taa);
 	}

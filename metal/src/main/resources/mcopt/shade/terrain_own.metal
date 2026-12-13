@@ -545,6 +545,19 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
 				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
 				env += materialLit / max(float3(wetAlbedo), 0.02) * ((1.0 - open) * 0.5);
+#ifdef SHADE_PBR_SSR
+				// Use the same reflection ray, Fresnel and matte suppression as the environment (#102).
+				if (sl.pbrSsr.x > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sg.exposure.z > 0.0 && envRoughVis > 0.0) {
+					float gloss = 1.0 - smoothstep(sl.pbrSsr.z * 0.6, sl.pbrSsr.z, rough);
+					float visibility = max3(F_env.r, F_env.g, F_env.b) * envRoughVis * min(sl.user3.z, 1.0);
+					float gate = gloss * smoothstep(sl.pbrSsr.y, sl.pbrSsr.y * 1.8, visibility);
+					if (gate > 0.0) {
+						ShadePbrSsrIn si = {p, R, gN, fragXY, rough, gate};
+						float4 hit = shadePbrSsr(si, sg.exposure.z, sf, sl, sr.prevScene, sr.prevDepth);
+						env = mix(env, hit.rgb, saturate(hit.w * sl.pbrSsr.x));
+					}
+				}
+#endif
 				float3 Ldir = sf.lightDirWorld.xyz;
 				float3 H = normalize(Ldir - V);
 				float lh = saturate(dot(Ldir, H));
@@ -1270,7 +1283,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		wi.detail = float4(0.0);
 #ifdef SHADE_WATER_DETAIL
 #ifndef SHADE_PRICE_NODETAIL
-		if (!SHADE_FAR_NODETAIL && !SHADE_WDEV_IS(sf, SHADE_WDEV_NO_DETAIL) && (n.y > 0.5h || (n.y < -0.5h && SHADE_CAMERA_UNDERWATER(sf))) && wp.state.w > 0.5) wi.detail = shadeWaterDetailIn(wi, sf, waterDetail);
+		if (!SHADE_FAR_NODETAIL && !SHADE_WDEV_IS(sf, SHADE_WDEV_NO_DETAIL) && (n.y > 0.5h || (n.y < -0.5h && SHADE_CAMERA_UNDERWATER(sf))) && wp.state.w > 0.5) wi.detail = shadeWaterDetailIn(wi, sf, wp, waterDetail);
 #endif
 #endif
 #ifdef SHADE_WATER_SWELL

@@ -450,7 +450,7 @@ public class MixinCheck {
 		return want.getSort() == Type.OBJECT && got.getDescriptor().equals("Ljava/lang/Object;");
 	}
 
-	// ---- 26.3 vs 26.4 -----------------------------------------------------------------------------------------------------
+	// ---- this version vs OLD (e.g. 26.4 vs 26.3) ------------------------------------------------------------------------------
 	void compare(String handler, ClassNode target, MethodNode now) {
 		if (this.oldJars.isEmpty()) return;
 		ClassNode old = this.target(target.name, true);

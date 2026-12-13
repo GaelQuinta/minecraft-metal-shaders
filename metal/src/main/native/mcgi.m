@@ -202,6 +202,15 @@ static id<MTLBuffer> giLightBuffer(id<MTLDevice> device, GiGrid grid, int n, con
 // pixel renderer. Published identities remain unique across both scene owners.
 static atomic_uint_fast64_t giPublicationSerial;
 
+// The options page and the switch ask before any scene exists (ShadePathGi.unavailable): the same test, on the device the
+// game renders with (mcmetal.m takes the system default too).
+int mc_gi_device_supported(void) {
+	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+	int supported = mcGiDeviceSupported(device) ? 1 : 0;
+	[device release];
+	return supported;
+}
+
 GiState *mc_gi_new(Ctx *ctx, char *err, int cap) {
 	if (!mcGiDeviceSupported(ctx->device)) {
 		snprintf(err, cap, "Experimental GI requires hardware ray tracing (Apple M3 or newer)");

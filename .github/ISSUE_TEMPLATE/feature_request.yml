@@ -1,0 +1,57 @@
+name: Feature request
+description: Suggest a new effect, setting or improvement, or claim one to build yourself.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! Before you write it up, have a quick look at the roadmap in
+        [`docs/research/packs/comparison-2026-12.md`](https://github.com/GaelQuinta/minecraft-metal-shaders/blob/main/docs/research/packs/comparison-2026-12.md)
+        and at the open issues and pull requests: someone may already be on it.
+        Want to build it yourself? Tick the box below, and read
+        [CONTRIBUTING.md](https://github.com/GaelQuinta/minecraft-metal-shaders/blob/main/CONTRIBUTING.md) before you start.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: Describe the effect or change. If another shader pack does it well, name the pack and where to see it.
+      placeholder: Puddles that form on flat ground while it rains and slowly dry afterwards, as in Photon.
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why does it matter to you?
+      description: What it adds to playing, or the problem it solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: media
+    attributes:
+      label: Reference pictures or videos
+      description: Drag and drop screenshots or clips of what you have in mind (from another pack, a mockup, a real place...).
+    validations:
+      required: false
+
+  - type: dropdown
+    id: version
+    attributes:
+      label: Minecraft version you play on
+      options:
+        - "26.3"
+        - "26.4"
+        - Both / doesn't matter
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Building it
+      description: New looks are added behind their own setting, OFF by default, with before/after FPS measured on the same Mac.
+      options:
+        - label: I'd like to work on this myself (a maintainer will assign the issue to you, so others know it's taken).
+        - label: I can test it on my Mac and send screenshots or FPS numbers.

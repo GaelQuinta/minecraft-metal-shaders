@@ -24,12 +24,12 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.material.Fluids;
 
 /**
- * (FT2.11) Whether moving water (falling or running water, not a source) is within {@link #RANGE} sections of the camera: the
- * translucent terrain then draws with the variant that has the moving water's look compiled in (falling water's ripples and white
- * water, rougher currents: water.metal SHADE_WATER_FALL_*, ShadeMsl.LEAN_NOFALLS off). The water shader is bound by registers and
+ * (FT2.11) Tracks flowing water within {@link #RANGE} sections of the camera. Currents need the drift cross-fade even
+ * with the falls setting at zero. The full variant also supports ripples, white water and rougher currents
+ * (water.metal SHADE_WATER_FALL_*, ShadeMsl.LEAN_NOFALLS off). The water shader is bound by registers and
  * that code cost every water pixel ~0.2 ms in the lake spin even where it never ran (FT2.11 prices), so a lake or sea with no
  * stream or waterfall around keeps FT2.10's shader. The shader fades the look out by SHADE_WATER_FALL_RANGE blocks, inside the
- * scanned box (+-RANGE sections cover at least 96 blocks each way), so the switch never shows.
+ * scanned box (+-RANGE sections cover at least 96 blocks each way).
  * <p>
  * Cheap: a section is tested on its palette (PalettedContainer.maybeHas: a handful of states, no block walk; the global palette
  * answers yes), a slice of the box per frame ({@link #COLUMNS_PER_FRAME} section columns, the whole box in ~7 frames). Once moving
@@ -54,8 +54,7 @@ public final class WaterFlowScan {
 
 	/** Once per frame (WaterFrame.update): the next slice of the box around the camera at (x, y, z). */
 	static void update(ClientLevel level, double x, double y, double z) {
-		if (level == null || level.dimension() != net.minecraft.world.level.Level.OVERWORLD
-			|| mcopt.metal.shade.Live.f("mcopt.shade.water.falls", 1f, 0f, 2f) <= 0f) {
+		if (level == null || level.dimension() != net.minecraft.world.level.Level.OVERWORLD) {
 			lastLevel = null;
 			return;
 		}

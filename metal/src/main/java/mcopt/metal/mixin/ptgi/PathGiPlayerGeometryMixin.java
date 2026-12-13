@@ -2,6 +2,8 @@
 package mcopt.metal.mixin.ptgi;
 
 import com.mojang.blaze3d.vertex.PoseStack;
+import mcopt.metal.shade.ShadeGiHooks;
+import mcopt.metal.shade.ShadePathGi;
 import mcopt.metal.shade.ShadePlayerGeometry;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
@@ -16,6 +18,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 abstract class PathGiPlayerGeometryMixin {
 	@Inject(method = "submitEntities", at = @At("RETURN"))
 	private void mcopt$capturePlayerForReflections(PoseStack pose, LevelRenderState state, SubmitNodeCollector collector, CallbackInfo ci) {
-		ShadePlayerGeometry.capture(((LevelRenderer)(Object)this).entityRenderDispatcher(), state);
+		// (not without the accessors it casts to; an error turns path tracing off with a notice, never into the frame)
+		if (!ShadeGiHooks.playerModel()) return;
+		try {
+			ShadePlayerGeometry.capture(((LevelRenderer)(Object)this).entityRenderDispatcher(), state);
+		} catch (Throwable e) {
+			ShadePathGi.fail(e);
+		}
 	}
 }
