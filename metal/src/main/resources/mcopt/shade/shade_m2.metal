@@ -1207,7 +1207,7 @@ static inline float shadeRainbowHeight(float dy) {
 // Sample the middle of each third, stopping at the cloud ceiling or the first opaque surface.
 static inline float shadeRainbowSun(float3 dir, float showerEnd, constant ShadeLook &L, constant ShadeResources *R) {
 	int shadows = int(L.rainbow.x) >> 17;
-	if (shadows == 0 || L.clouds0.z <= 0.0 || R == nullptr) return 1.0;
+	if (shadows == 0 || L.clouds0.z <= 0.001 || R == nullptr) return 1.0;
 	float near = L.rainbow.z;
 	float step = near * (min(showerEnd, SHADE_RAINBOW_FAR) - 1.0) / 3.0;
 	ShadeCloudRay ray = shadeCloudRay(dir, L);

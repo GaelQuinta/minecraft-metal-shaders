@@ -321,7 +321,8 @@ public final class ShadeFrameUpdater {
 		LOOK.update(f, moonPhaseIndex, dt); // grades f.sky.light: before f.pack
 
 		// (rainbow) the shower's memory and the bow (ShadeLook.user6): the rain that falls here, the sky's coverage as of last frame
-		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
+		float bowDt = Math.min(dt, 0.25f) * (level != null ? ShadeTicks.rate(level.tickRateManager()) : 1f);
+		mcopt.metal.shade.weather.Rainbow.step(bowDt,
 			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
 			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
 			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap,

@@ -125,12 +125,22 @@ public final class Rainbow {
 		return z ^ (z >>> 31);
 	}
 
+	private static long seedOverride() {
+		String raw = Live.s("mcopt.shade.rainbow.seed", "");
+		if (raw.isEmpty()) return -1L;
+		try {
+			return Long.parseLong(raw.trim());
+		} catch (NumberFormatException e) {
+			return -1L;
+		}
+	}
+
 	/** Fraction of the usual secondary. Its contrast falls faster than the primary as the shower fades. */
 	public static float secondary() {
 		float chance = Live.f("mcopt.shade.rainbow.secondChance", 1f, 0f, 1f);
-		int seed = Live.i("mcopt.shade.rainbow.seed", -1);
 		if (chance == 1f) return 1f; // original double bow, even in a faint shower
-		long bits = seed >= 0 ? draw(seed) : placed ? placementDraw : draw(0);
+		long seed = seedOverride();
+		long bits = seed >= 0L ? draw(seed) : placed ? placementDraw : draw(0);
 		if ((bits >>> 40) * 0x1p-24f >= chance) return 0f;
 		float v = primary();
 		return (0.5f + (bits & 0xffffff) * 0x1p-25f) * v * v;

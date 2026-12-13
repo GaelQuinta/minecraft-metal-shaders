@@ -665,7 +665,7 @@ public final class ShadeOptions {
 			pct("mcopt.shade.rainbow.feet", "Extremos del arcoíris", "Rainbow fade",
 				"Cuánto se pierden los extremos del arcoíris en la bruma del horizonte y sobre el terreno lejano.",
 				"How much the ends of the rainbow fade into the haze at the horizon and over distant land.", 0, 100, 0),
-			pct("mcopt.shade.rainbow.shadows", "Sombras en el arcoíris", "Rainbow shadows",
+			pct("mcopt.shade.rainbow.shadows", "Arcoíris en sombra", "Rainbow shadows",
 				"Cuánto se atenúa el arcoíris donde las nubes tapan el sol. Al 0% mantiene su brillo. Requiere sombras de nubes.",
 				"How much the rainbow dims where clouds block the sun. 0% keeps it bright. Requires cloud shadows.", 0, 100, 0),
 			pct(U + "snow", "Nieve acumulada", "Snow cover", "Cuánta nieve se junta al nevar.", "How much snow builds up.", 0, 200, 100),
