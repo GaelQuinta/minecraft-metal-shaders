@@ -45,6 +45,9 @@ fragment half4 shade_lut_fs(ShadeLutOut in [[stage_in]], constant ShadeFrame &f 
 		float w = rose * (0.55 + 0.45 * toward) * (1.0 - 0.3 * smoothstep(0.55, 1.0, dir.y)) * smoothstep(0.03, 0.2, dir.y);
 		sky = mix(sky, l * tint, w);
 	}
+	// Deepen the high sky as moonlight takes over, leaving the horizon and its fog match alone.
+	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+	sky *= 1.0 - 0.22 * night * smoothstep(0.08, 1.0, dir.y);
 	// (fantasy style) The pastel sky (Fantasy.pct("pastelSky"), ShadeLook.fantasyPost.w). A sky's two dials are how bright it is
 	// and how much colour it carries, and pastel is the one corner every other control here moves away from: the gold, rose and
 	// blue-hour terms all push CHROMA, so a high, soft storybook sky had no way to be asked for.
@@ -72,5 +75,6 @@ fragment half4 shade_lut_fs(ShadeLutOut in [[stage_in]], constant ShadeFrame &f 
 		sky *= 1.0 + k * 0.18 * smoothstep(0.3, 1.0, saturate(l / max(l + 1.0, 1e-3)));
 	}
 	// Apply also to the art tint added above, so reducing the atmospheric chroma can't be undone by the rose overlay.
-	return half4(half3(min(shadeAwaySunset(sky, dir, f), 60000.0)), 1.0h);
+	// Alpha carries the scattering integral's view transmittance for stars and the Milky Way.
+	return half4(half3(min(shadeAwaySunset(sky, dir, f), 60000.0)), half(shadeLuma(transmittance)));
 }

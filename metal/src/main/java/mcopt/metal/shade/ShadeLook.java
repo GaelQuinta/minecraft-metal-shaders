@@ -404,8 +404,8 @@ public final class ShadeLook {
 		this.darkLift = (float) Math.pow(2, darkNightEv(f, rain, thunder, nightEv));
 		this.exposureRef *= this.darkLift;
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
-		// night sky
-		this.starBrightness = f.starBrightness * (1f - rain) * Live.f(U + "stars", 1f, 0f, 4f); // (1.1) user.stars
+		// NIGHT.xy are independent gains. The sky shader applies the shared night and weather fade from ShadeFrame.weather.
+		this.starBrightness = Live.f(U + "stars", 1f, 0f, 4f);
 		this.moonPhaseAngle = (float) Math.toRadians(45.0 * Math.floorMod(moonPhaseIndex, 8));
 		// celestial frame: e1 = the sun direction, e3 = the (tilted) pole of its path, e2 = e3 x e1
 		float t = (float) Math.toRadians(ShadeSky.SUN_TILT);

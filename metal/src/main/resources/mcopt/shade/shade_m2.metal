@@ -904,10 +904,15 @@ static inline float3 shadeBlackbody(float kelvin) {
 	return mix(float3(1.0), b, 0.55);
 }
 
-// Stars in star space s (unit): a cube map of cells (N per face side), at most one star per cell, tested in the 2x2 cells
-// nearest the direction. Magnitudes skewed to faint ones, temperature mixture of cool, sun-like and hot stars, a Gaussian
-// spot of sigma cells, twinkle growing with the airmass. Returns radiance (unscaled).
-static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) {
+static inline float shadeStarPulse(uint h, float phase, bool cubic) {
+	float i = floor(phase), t = phase - i;
+	if (cubic) t = t * t * (3.0 - 2.0 * t);
+	return mix(shadeHash01(h ^ uint(i)), shadeHash01(h ^ uint(i + 1.0)), t) - 0.5;
+}
+
+// One fixed catalogue in star space s. Minecraft already shows faint stars before sunset, so keep their original
+// profile at dusk and dawn and blend into the night profile in the same 2x2 search as the moonlight takes over.
+static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float renderScale, float pixelAngle, float night) {
 	float3 a = abs(s);
 	float2 uv; uint face;
 	if (a.x >= a.y && a.x >= a.z) { uv = s.yz / a.x; face = s.x > 0.0 ? 0u : 1u; }
@@ -916,11 +921,21 @@ static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) 
 	const float N = 420.0;
 	float2 cell = (uv * 0.5 + 0.5) * N;
 	float2 base = floor(cell - 0.5);
-	float sig2 = sigmaCells * sigmaCells;
+	// Area per pixel of a perspective projection varies as cos^3. Divide by the cube face's corresponding
+	// factor and work in variance throughout: sigma in render pixels is hypot(0.65 * renderScale, 0.32).
+	float cosView = abs((f.viewProj * float4(dir, 0.0)).w);
+	float ratio = cosView / max(a.x, max(a.y, a.z));
+	float scale = N * f.screen.w / max(abs(f.proj[1][1]), 1e-3);
+	float sigmaPx = 0.65 * renderScale;
+	float sig2 = (sigmaPx * sigmaPx + 0.32 * 0.32) * scale * scale * ratio * ratio * ratio;
+	if (night < 1.0) {
+		float early = clamp(0.7 * pixelAngle / (1.5707963 / N), 0.25, 0.8);
+		sig2 = mix(early * early, sig2, night);
+	}
+	sig2 = max(sig2, 1e-8);
 	float maxR2 = 9.0 * sig2;
 	float inv2Sig2 = -0.72134752 / sig2; // -0.5 * log2(e) / sig2
-	float t7 = time * 7.0;
-	float twAmp = 0.35 * min(airmass, 4.0);
+	float twAmp = mix(0.16, 0.04, smoothstep(0.0, 0.75, dir.y));
 	uint faceSalt = shadeHash(face * 0xcb1ab31fu ^ 0x5bd1e995u);
 	float3 sum = float3(0.0);
 	for (int j = 0; j < 4; j++) {
@@ -934,28 +949,55 @@ static float3 shadeStars(float3 s, float airmass, float time, float sigmaCells) 
 		float2 dd = cell - pos;
 		float r2 = dot(dd, dd);
 		if (r2 > maxR2) continue;
-		float mag = -1.0 + 7.5 * pow(shadeHash01(h ^ 0x1b56c4e9u), 0.45);
+		float rank = shadeHash01(h ^ 0x1b56c4e9u);
+		float mag = -1.0 + 7.5 * pow(rank, 0.45);
 		float flux = exp2(-1.328771 * mag); // 10^(-0.4 m)
 		float pick = shadeHash01(h ^ 0x7f4a7c15u);
 		float kelvin = pick < 0.55 ? mix(3200.0, 5200.0, pick * (1.0 / 0.55)) : pick < 0.9 ? mix(5200.0, 7500.0, (pick - 0.55) * (1.0 / 0.35))
-			: mix(7500.0, 15000.0, (pick - 0.9) * 10.0);
-		float ph = t7 + shadeHash01(h ^ 0x2545f491u) * 64.0;
-		float pf = floor(ph);
-		float tw0 = shadeHash01(h ^ uint(pf)), tw1 = shadeHash01(h ^ uint(pf + 1.0));
-		float twinkle = 1.0 + twAmp * (mix(tw0, tw1, ph - pf) - 0.5);
-		sum += shadeBlackbody(kelvin) * (flux * twinkle * exp2(r2 * inv2Sig2));
+			: mix(7500.0, 15000.0 + 10000.0 * night, (pick - 0.9) * 10.0);
+		float phase = shadeHash01(h ^ 0x2545f491u) * 64.0;
+		float3 color = shadeBlackbody(kelvin);
+		float early = 1.0;
+		if (night < 1.0) {
+			early += 0.35 * min(1.0 / max(dir.y, 0.05), 4.0) * shadeStarPulse(h, f.time.y * 7.0 + phase, false);
+			if (night <= 0.0) {
+				sum += color * (flux * early * exp2(r2 * inv2Sig2));
+				continue;
+			}
+		}
+		// Rank is uniform before the magnitude curve. Lift the middle, reserving 3x and a faint, twice-as-wide
+		// halo for the brightest ~1%. Keep both Gaussians inside the existing search radius.
+		float hero = night * (1.0 - smoothstep(0.006, 0.014, rank));
+		flux *= 1.0 + 0.65 * night * (1.0 - smoothstep(0.45, 0.86, rank)) + 1.35 * hero;
+		float falloff = r2 * inv2Sig2;
+		float spot = exp2(falloff) + 0.025 * hero * exp2(0.25 * falloff);
+		float rate = 2.0 + 0.2 * float(h & 15u); // 2..5 Hz, independent of brightness
+		float twinkle = 1.0 + 2.0 * twAmp * shadeStarPulse(h, f.time.y * rate + phase, true);
+		sum += color * (flux * mix(early, twinkle, night) * spot);
 	}
 	return sum;
 }
 
 // The Milky Way, baked into ShadeResources.milkyWay (equirectangular in galactic longitude/latitude; shade_post.metal's
 // bake): the band sits 62.9 degrees from the sun path, wheeling with the stars.
-static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw) {
+static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	const float ct = 0.4540, st = 0.8910; // cos, sin 62.9 deg
 	float3 g = float3(s.x, ct * s.y - st * s.z, st * s.y + ct * s.z);
 	float lon = atan2(g.y, g.x), lat = asin(clamp(g.z, -1.0, 1.0));
 	constexpr sampler lin(filter::linear, address::repeat);
-	return float3(mw.sample(lin, float2(lon * 0.1591549 + 0.5, lat * 0.3183099 + 0.5), level(0.0)).rgb);
+	float2 uv = float2(lon * 0.1591549 + 0.5, lat * 0.3183099 + 0.5);
+	// Crossfade only at twilight: moving the UV over time would sweep the core across the entire sky at dusk.
+	float3 early = night < 1.0 ? float3(mw.sample(lin, uv, level(0.0)).rgb) : float3(0.0);
+	if (night <= 0.0) return early;
+	// +120 degrees along the band puts the core 55 degrees up at midnight, 60 degrees from the moon (30 deg tilt).
+	uv.x -= 1.0 / 3.0;
+	float4 band = float4(mw.sample(lin, uv, level(0.0)));
+	float core = smoothstep(0.78, 1.0, dot(g.xy, float2(-0.5, 0.8660254)));
+	float3 tint = mix(float3(0.92, 1.04, 1.18), float3(1.14, 1.04, 0.94), core);
+	// The shared bake already contains tileable noise in alpha. Modulate dust most near the galactic plane.
+	float lane = 1.0 - smoothstep(0.015, 0.18, abs(g.z));
+	float dust = 1.16 + (band.a - 0.5) * (0.30 + 0.90 * lane);
+	return mix(early, band.rgb * tint * dust, night);
 }
 
 // The moon's disc, procedural: maria (low-frequency patches) and craters (bowls with bright rims) on a sphere, lit by the
@@ -993,12 +1035,25 @@ static float3 shadeMoonDisc(float2 q, float3 md, float3 pole, float phase) {
 	return float3(albedo * (lit * 3.2 + earthshine)) * limb;
 }
 
+// Same mapping and below-horizon fade as shadeSkyLookup (uMin = 0). The sky also needs the view transmittance
+// in alpha, so keep all four channels of the one atmosphere sample.
+static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
+	float hl2 = dot(dir.xz, dir.xz);
+	float c = hl2 > 1e-8 ? dot(dir.xz, shadeSkyAxis(f)) * rsqrt(hl2) : 1.0;
+	float2 uv = sqrt(saturate(float2(0.5 - 0.5 * c, dir.y)));
+	uv = (uv * float2(SHADE_LUT_W - 1, SHADE_LUT_H - 1) + 0.5) / float2(SHADE_LUT_W, SHADE_LUT_H);
+	float4 sky = float4(lut.sample(s, uv, level(0.0)));
+	if (dir.y < 0.0) sky.rgb *= mix(1.0, 0.55, saturate(-dir.y * 3.0));
+	return sky;
+}
+
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
 static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f, constant ShadeLook &L,
                                 texture2d<half> milkyWay, float pixelAngle) {
 	if (shadeDev(f, SHADE_DEV_FLAT_SKY)) return float3(0.3, 0.5, 0.8);
-	float3 sky = shadeSkyLookup(dir, lut, s, f);
+	float4 atmosphere = shadeSkyLookupRGBA(dir, lut, s, f);
+	float3 sky = atmosphere.rgb;
 	float rain = f.weather.x;
 	float above = smoothstep(-0.03, 0.01, dir.y);
 	// sun: disc + aureole
@@ -1038,24 +1093,25 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
 	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
 	bool ownMoon = L.user5.x <= 0.0;
-	float night = shadeFeature(L, SHADE_FEATURE_STARS) ? L.night.x : 0.0;
+	bool shaderSky = shadeFeature(L, SHADE_FEATURE_STARS) && (L.night.x > 0.0 || L.night.y > 0.0);
+	float brightness = shaderSky ? f.weather.w * (1.0 - rain) : 0.0;
 	float3 md = f.moonDirWorld.xyz;
 	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
 	float cm = dot(dir, md);
 	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
-	if (dir.y > -0.03 && (night > 0.0 || (ownMoon && atMoon))) {
-		// star space (wheels with the tilted sun path)
-		float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
-		float clear = (1.0 - rain) * above;
-		float airmass = 1.0 / max(dir.y, 0.05);
-		float ext = exp(-0.12 * min(airmass, 12.0));
+	if (dir.y > -0.03 && (brightness > 0.0 || (ownMoon && atMoon))) {
 		// (FT2.8, audit idx 79) what lies BEHIND the moon (stars, Milky Way) kept apart: the disc hides it, not the air in front
 		float3 behind = float3(0.0);
-		if (night > 0.0 && clear > 0.0) {
-			float sigma = clamp(0.7 * pixelAngle / (1.5707963 / 420.0), 0.25, 0.8);
-			float3 stars = shadeStars(st, airmass, f.time.y, sigma);
-			float3 mw = L.night.y > 0.001 ? shadeMilkyWay(st, milkyWay) * L.night.y : float3(0.0);
-			behind = (stars * 0.9 + mw) * (night * clear * ext);
+		if (brightness > 0.0) {
+			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
+			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
+			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
+			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
+			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
+			float ext = atmosphere.a * (1.0 - glare);
+			if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
+			behind *= brightness * ((1.0 - rain) * above) * ext;
 		}
 		float cover = 0.0;
 		float3 moonLight = float3(0.0);
