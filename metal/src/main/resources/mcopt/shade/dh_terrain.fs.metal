@@ -332,11 +332,13 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// The footprint softens the square edges and fades back to the tile mean in the distance.
 		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == 0u && d < 360.0) {
 			half green = smoothstep(0.0h, 0.065h, in.color.g - max(in.color.r, in.color.b));
-			float2 q = fract(in.cell) - 0.5;
-			float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
-			half3 blade = half3(0.707h, 0.0h, 0.707h);
-			float3 grass = shadeLit2(albedo, blade, sky, block, shadow, true, false, sf, sl, shadeLook2Near(p, sl), p);
-			radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
+			if (green > 0.0h) {
+				float2 q = fract(in.cell) - 0.5;
+				float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
+				half3 blade = half3(0.707h, 0.0h, 0.707h);
+				float3 grass = shadeLit2(albedo, blade, sky, block, shadow, true, false, sf, sl, shadeLook2Near(p, sl), p);
+				radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
+			}
 		}
 #endif
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge

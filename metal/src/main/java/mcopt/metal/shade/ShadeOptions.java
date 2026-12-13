@@ -104,7 +104,7 @@ public final class ShadeOptions {
 		toggle("mcopt.shade.dh.grass", "Pasto lejano", "Distant grass",
 			"Da a la hierba de DH la luz del pasto, para que no se vea más clara y lisa que la de los chunks cercanos.",
 			"Gives DH's grass the light of real grass, so it doesn't look paler and flatter than in nearby chunks.", true),
-		toggle("mcopt.shade.dh.absorption", "Profundidad del agua lejana", "Distant water depth",
+		toggle("mcopt.shade.dh.absorption", "Profundidad lejana", "Distant water depth",
 			"El agua de DH se oscurece según la profundidad real de su fondo, como el agua cercana.",
 			"DH's water darkens with the real depth of its bed, like nearby water.", true),
 		toggle("mcopt.shade.dh.shore", "Borde del agua cercana", "Near water's edge",

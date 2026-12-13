@@ -36,6 +36,10 @@ abstract class ShadeGlowParticleMixin {
 		int packed = LightCoordsUtil.addSmoothBlockEmission(world, emission);
 		if (!ShadeEntity.ON || !ShadeSelfLit.self()) return packed;
 		int level = LightCoordsUtil.block(world);
-		return (packed & 0xFFFF) >> 4 > level ? ShadeSelfLit.mark(packed, level, ShadeSelfLit.TAG_SELF) : packed;
+		// UV2.x stores 16 units per level. Keep all four fractional bits until emission raises the whole level.
+		// On tagged particles shadeSelfRead needs those bits for world light and UV2.y's low nibble for TAG_SELF.
+		// This rounds the emitted level down by at most 15/16. Keeping the fraction would change the world's light.
+		if (LightCoordsUtil.block(packed) <= level) return packed;
+		return ShadeSelfLit.mark(packed, level, ShadeSelfLit.TAG_SELF);
 	}
 }

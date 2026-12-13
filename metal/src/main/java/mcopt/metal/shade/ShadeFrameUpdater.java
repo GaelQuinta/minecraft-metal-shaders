@@ -315,10 +315,8 @@ public final class ShadeFrameUpdater {
 			? mcopt.metal.shade.weather.ShadeWeather.biomeDry() : 0f;
 		f.updateAtmosphere(Math.min(dt, 0.25f), snap);
 		if (snap) LOOK.snapExposure();
-		// M3 sky and dimensions (mcopt.shade.dims / aurora): Nether and End light, palettes and exposure; the aurora's state
-		if (mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.aurora() != 0) {
-			mcopt.metal.shade.dims.ShadeDims.update(f, level, sky, camera.blockPos, Math.min(dt, 0.25f), snap);
-		}
+		// Publish the effective dimension for entity lighting even with skydims off. ShadeDims gates the looks and aurora itself.
+		mcopt.metal.shade.dims.ShadeDims.update(f, level, sky, camera.blockPos, Math.min(dt, 0.25f), snap);
 		ShadeShadows.beforePack(camera, f);
 		LOOK.update(f, moonPhaseIndex, dt); // grades f.sky.light: before f.pack
 

@@ -308,12 +308,10 @@ public final class ShadeClouds {
 			boolean coherent = CloudConfig.coherent();
 			WEATHER.rainSoon = coherent ? CloudGame.rainSoon(mc, f.rain) : 0f;
 			WEATHER.biomeHumidity = coherent ? CloudGame.biomeHumidity(level, f) : CloudWeather.TEMPERATE;
-			WEATHER.update(days, f.skyRain(), f.thunder, dt, snap, CloudConfig.SEED);
-			// (M3.3: mcopt.shade.clouds.freeze, read every frame, default false: the clouds stand still, no wind displacement at
-			// all, for look comparisons of variants shot one after another inside one session; the bench sets it)
-			// The wind follows the level's tick rate (ShadeTicks), as the game's own clouds do: they and their shadows stand still
-			// under /tick freeze
-			float move = Boolean.getBoolean("mcopt.shade.clouds.freeze") ? 0f : dt * mcopt.metal.shade.ShadeTicks.rate(level.tickRateManager());
+			// /tick freeze holds both weather transitions and wind. The bench switch only stops displacement for comparisons.
+			float tickDt = dt * mcopt.metal.shade.ShadeTicks.rate(level.tickRateManager());
+			WEATHER.update(days, f.skyRain(), f.thunder, tickDt, snap, CloudConfig.SEED);
+			float move = Boolean.getBoolean("mcopt.shade.clouds.freeze") ? 0f : tickDt;
 			float sx = WEATHER.windX * WEATHER.windSpeed * move, sz = WEATHER.windZ * WEATHER.windSpeed * move;
 			CloudParams p = PARAMS;
 			p.windX += sx;

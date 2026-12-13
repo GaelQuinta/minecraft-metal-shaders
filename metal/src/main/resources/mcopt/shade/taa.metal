@@ -212,7 +212,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 anchor = 0.h;
 	uint leafCount = 0u;
 #ifdef TAA_DH_SKY
-	half lodInvDist = 0.0h;
+	half centreAlpha = 0.0h;
 	half maxAlpha = -1.0h;
 #endif
 	constexpr sampler texel(coord::pixel, filter::nearest, address::clamp_to_edge);
@@ -224,7 +224,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			half4 s = cur.sample(texel, centre, int2(dx - 1, dy - 1));
 #ifdef TAA_DH_SKY
 			maxAlpha = max(maxAlpha, s.a);
-			if (dx == 1 && dy == 1) lodInvDist = -s.a;
+			if (dx == 1 && dy == 1) centreAlpha = s.a;
 #endif
 			leafCount += uint(s.a > 1.5h);
 			half3 c = taaCompress(clamp(s.rgb, 0.0h, 60000.0h));
@@ -251,14 +251,15 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	float4 v4 = float4(ndc, zmax, 1.0);
 	float4 invWRow = float4(p.invCur[0].w, p.invCur[1].w, p.invCur[2].w, p.invCur[3].w);
 #ifdef TAA_DH_SKY
-	// dh_copy carries reciprocal distance in negative alpha. The ray length
-	// converts it to reciprocal view depth. Solve for the projection's clip z
+	// dh_copy mode 1 reserves -1 for shore coverage only. Mode 2 carries
+	// negative reciprocal distance between two clamped endpoints. Use the
+	// ray length to recover reciprocal view depth and solve for clip z
 	// so reproj includes both frames' view bob, even at the edge of the screen.
 	// Native geometry wins the gather. Leave zmax and the two-layer depth
 	// alone: post effects still expect the sky sentinel behind the near world.
-	bool lod = zmax <= 0.0 && lodInvDist > 0.0h;
+	bool lod = zmax <= 0.0 && centreAlpha < -1.0h / 16384.0h && centreAlpha > -1.0h / 16.0h;
 	if (lod) {
-		float invDepth = length((p.invCur * v4).xyz) * float(lodInvDist);
+		float invDepth = length((p.invCur * v4).xyz) * float(-centreAlpha);
 		v4.z += (invDepth - dot(invWRow, v4)) / invWRow.z;
 	}
 #else
