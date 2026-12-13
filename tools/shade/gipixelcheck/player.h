@@ -1262,9 +1262,12 @@ static void checkPlayerMatch(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 // (b) The body bounces light: a lamp beside the player lights its side while a baffle hides the lamp from part of the
 //     wall, and every block is nearly black (albedo .02) while the skin is white. That part of the wall gains light.
 // (c) First person, a held light at the eye inside the head and one inside the arm: the light reaching the wall equals
-//     the held-light reference (moving.h) as without the model, and the head's quads are left out of the trace (11 of
-//     the model's 18 quads recorded, all 18 under the third-person rule).
+//     the held-light reference (moving.h) as without the model, though the held item's stick stands between the eye and
+//     the middle of the wall beyond the source core, and the head's quads are left out of the trace (17 of the model's
+//     24 quads recorded, all 24 under the third-person rule).
 // (d) Off (bit 2 clear, the model still set), the frame equals the frame without any model, bit for bit.
+// (e) A moving light at the same place that is not the player's own (shape.y 0): the stick shadows the wall behind it
+//     (no light there) and the rest of the wall equals the reference.
 static void playerLightBox(PlayerVertex *v, simd_float3 lo, simd_float3 hi, simd_float3 camera) {
 	const uint8_t white[4] = {255, 255, 255, 255};
 	simd_float3 c[8];
@@ -1457,12 +1460,16 @@ static void checkPlayerLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 	p.sky = p.sun = (simd_float4){0};
 	p.moving = (simd_float4){2.4f, 1.2f, .48f, 1};
 	simd_float3 eye = {-p.grid.x, -p.grid.y, -p.grid.z};
-	// Head, body and the arm that holds the light, camera-relative as the game places them (the eye 1.62 above the feet).
-	PlayerVertex model[18 * 4];
+	// Head, body and the arm that holds the light, camera-relative as the game places them (the eye 1.62 above the feet),
+	// and the held item's stick in the line of sight, 0.85 to 1 block in front of the eye: beyond the source core of 0.75,
+	// so only the holder's own rule keeps it from shadowing the wall in the middle of the view.
+	PlayerVertex model[24 * 4];
 	playerLightBox(model, eye + (simd_float3){-.25f, -.12f, -.25f}, eye + (simd_float3){.25f, .38f, .25f}, eye);
 	playerLightBox(model + 24, eye + (simd_float3){-.25f, -.87f, -.125f}, eye + (simd_float3){.25f, -.12f, .125f}, eye);
 	playerLightBox(model + 48, eye + (simd_float3){.3f, -1, -.4f}, eye + (simd_float3){.55f, -.25f, -.1f}, eye);
-	GiPlayerDrawInput draw = {(uint64_t)(uintptr_t)white, 0, 18, .1f, 0};
+	const simd_float3 stickLo = {.05f, -.35f, -1}, stickHi = {.25f, -.05f, -.85f};
+	playerLightBox(model + 72, eye + stickLo, eye + stickHi, eye);
+	GiPlayerDrawInput draw = {(uint64_t)(uintptr_t)white, 0, 24, .1f, 0};
 	simd_float3 holds[2] = {{0, 0, 0}, {.42f, -.6f, -.25f}};
 	for (int hold = 0; hold < 2; hold++) {
 		MovingTestSource *hand = &frame->lights[0];
@@ -1472,31 +1479,78 @@ static void checkPlayerLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 		p.moving.w = 1;
 		for (int third = 0; third < 2; third++) {
 			mc_gipixel_actor_begin(s, 1);
-			check(mc_gipixel_player_set(s, model, 18, &draw, 1, 0) == 1, "first-person model kept");
+			check(mc_gipixel_player_set(s, model, 24, &draw, 1, 0) == 1, "first-person model kept");
 			mc_gipixel_player_look(s, 4 | (third ? 0 : 8));
 			p.control = (simd_uint4){1, 2, 12157, 1};
 			check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "trace the held light with the model in the light");
 			uint32_t recorded = mc_gipixel_player_light_quads(s);
 			float *raw = pixels(enc, s->raw);
 			double maxError = 0;
+			int behind = 0;
 			for (int y = s->h / 4; y < 3 * s->h / 4; y++)
 				for (int x = s->w / 4; x < 3 * s->w / 4; x++) {
 					int rx = (x + .5f) * p.screen.x / s->w, ry = (y + .5f) * p.screen.y / s->h;
 					simd_float4 q = simd_mul(p.invViewProj, (simd_float4){(rx + .5f) * 2 / p.screen.x - 1, (ry + .5f) * 2 / p.screen.y - 1, z, 1});
 					simd_float3 receiver = q.xyz / q.w;
 					receiver.z += .003f;
+					double from[3] = {receiver.x, receiver.y, receiver.z}, to[3] = {hand->position.x, hand->position.y, hand->position.z};
+					behind += playerSegmentHitsBox(from, to, stickLo, stickHi);
 					simd_float3 value = p.moving.xyz * expectedMoving(receiver, *hand);
 					for (int k = 0; k < 3; k++) maxError = fmax(maxError, fabs(raw[4 * (x + y * s->w) + k] - value[k]));
 				}
 			free(raw);
-			printf("PLAYER_LIGHT held light %s, %s: %u of 18 quads in the trace, max rgb error %.7f\n", hold ? "in the arm" : "at the eye",
-			       third ? "third-person rule" : "first person", recorded, maxError);
+			printf("PLAYER_LIGHT held light %s, %s: %u of 24 quads in the trace, %d texels behind the held item, max rgb error %.7f\n",
+			       hold ? "in the arm" : "at the eye", third ? "third-person rule" : "first person", recorded, behind, maxError);
 			fflush(stdout);
-			bool ok = maxError < .00005 && recorded == (third ? 18u : 11u);
+			bool ok = maxError < .00005 && recorded == (third ? 24u : 17u) && (hold || behind > 100);
 			failures += !ok;
-			check(maxError < .00005, "a held light is not blocked by the hand, arm or head that hold it");
-			check(recorded == (third ? 18u : 11u), "first person leaves the head out of the trace");
+			check(hold || behind > 100, "the held item stands between the held light and the middle of the wall");
+			check(maxError < .00005, "a held light is not blocked by the hand, arm, held item or head that hold it");
+			check(recorded == (third ? 24u : 17u), "first person leaves the head out of the trace");
 		}
+	}
+	// (e) The same model and a light of the same place and reach that is not the player's own (ShadeDynLight.shape.y 0:
+	// another player's or a mob's held light, or any moving light): the player's model blocks it as any traced entity does,
+	// so the held item's stick, beyond the source core, shadows the wall behind it, and the rest of the wall is lit as
+	// without the model.
+	{
+		MovingTestSource *other = &frame->lights[0];
+		*other = (MovingTestSource){.position = {0, 0, 0, 14}, .color = {1, 1, 1, 0}, .shape = {1.5, 0, 0, 0}, .volume = {0, 0, 0, -1}};
+		movingMask(frame, 1, 0);
+		mc_gipixel_actor_begin(s, 1);
+		check(mc_gipixel_player_set(s, model, 24, &draw, 1, 0) == 1, "model kept for another holder's light");
+		mc_gipixel_player_look(s, 4 | 8);
+		p.control = (simd_uint4){1, 2, 12158, 1};
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == 1, "trace another holder's light with the model in the light");
+		float *raw = pixels(enc, s->raw);
+		double shadowPeak = 0, clearError = 0;
+		int behind = 0, clear = 0;
+		const simd_float3 shrink = {.01f, .01f, .01f}, grow = {.03f, .03f, .03f};
+		for (int y = s->h / 4; y < 3 * s->h / 4; y++)
+			for (int x = s->w / 4; x < 3 * s->w / 4; x++) {
+				int rx = (x + .5f) * p.screen.x / s->w, ry = (y + .5f) * p.screen.y / s->h;
+				simd_float4 q = simd_mul(p.invViewProj, (simd_float4){(rx + .5f) * 2 / p.screen.x - 1, (ry + .5f) * 2 / p.screen.y - 1, z, 1});
+				simd_float3 receiver = q.xyz / q.w;
+				receiver.z += .003f;
+				double from[3] = {receiver.x, receiver.y, receiver.z}, to[3] = {0, 0, 0};
+				const float *t = raw + 4 * (x + y * s->w);
+				if (playerSegmentHitsBox(from, to, stickLo + shrink, stickHi - shrink)) {
+					behind++;
+					for (int k = 0; k < 3; k++) shadowPeak = fmax(shadowPeak, t[k]);
+				} else if (!playerSegmentHitsBox(from, to, stickLo - grow, stickHi + grow)) {
+					clear++;
+					simd_float3 value = p.moving.xyz * expectedMoving(receiver, *other);
+					for (int k = 0; k < 3; k++) clearError = fmax(clearError, fabs(t[k] - value[k]));
+				}
+			}
+		free(raw);
+		printf("PLAYER_LIGHT another holder's light at the eye: %d texels behind the held item, brightest %.7f; %d clear texels, max rgb "
+		       "error %.7f\n", behind, shadowPeak, clear, clearError);
+		fflush(stdout);
+		bool ok = behind > 100 && shadowPeak < .00005 && clear > 1000 && clearError < .00005;
+		failures += !ok;
+		check(behind > 100 && shadowPeak < .00005, "the player's model shadows a light that is not the player's own");
+		check(clear > 1000 && clearError < .00005, "the rest of the wall keeps that light");
 	}
 	mc_gipixel_player_look(s, 0);
 	mc_gipixel_actor_begin(s, 0);

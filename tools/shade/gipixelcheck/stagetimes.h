@@ -93,3 +93,27 @@ static void stageTimes(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	      "no stamps while the readout is off");
 	printf("PASS stage timing: identical images, totals within the command buffer\n");
 }
+
+// The guide clear claims the frame's timing slot before the resolve (mc_gi_time_open). A frame whose resolve never came
+// (path tracing turned off, a frame not traced) hands its slot back from the next frame's guide clear, when its command
+// buffer is already committed and released: the slot must only be dropped (in the game, adding a completion handler to
+// that buffer stopped the client), and the frames after it are timed as before.
+static void skippedResolveTiming(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, int expect,
+                                 int w, int h, int numerator, int denominator, const _Float16 *material, const _Float16 *base, float z) {
+	mc_gi_timing_enable(1);
+	for (int i = 0; i < 3; i++) {
+		check(mc_gipixel_begin_scaled(s, enc, w, h, w, h, numerator, denominator, 0) != 0, "timed guide clear");
+		finish(enc); // (no resolve: the frame's command buffer is committed and released with the slot still claimed)
+	}
+	restoreGuides(enc, s, scene, material, base, z);
+	for (int i = 0; i < 3; i++) {
+		p.control.z = 4096 + i;
+		p.control.w = i == 0;
+		check(mc_gipixel_resolve(s, g, enc, scene, depth, &p) == expect, "resolve after frames that were never traced");
+		finish(enc);
+	}
+	float v[GI_TIMING_VALUES];
+	check(readTimes(v) > 0 && v[GI_TIMING_TOTAL] > 0, "frames after one that was never traced are timed");
+	mc_gi_timing_enable(0);
+	printf("PASS timing slot of a frame never traced: dropped, the frames after it timed\n");
+}

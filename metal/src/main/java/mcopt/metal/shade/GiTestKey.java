@@ -36,8 +36,18 @@ public final class GiTestKey extends KeyMapping {
 	// Under it, glass mirrors as well (ptgi_glass_reflections.metal): on unless set false, so glass can be compared off with
 	// the water mirror kept.
 	static final String GLASS_REFLECTIONS = "mcopt.shade.ptgi.test.reflections.glass";
+	// Under it, a glass mirror ray that leaves the traced volume shows the author's sky as his glossy glass shows it (his
+	// sky reflection, clouds, aurora and sun glint; ptgi_glass_sky.metal, GiGlassSky): on unless set false (the GI sky).
+	static final String GLASS_SKY = "mcopt.shade.ptgi.test.reflections.glassSky";
+	// Under it, the entities GI traces ("Mobs and items", ShadeEntityGeometry) in both mirrors: on unless set false. Without
+	// traced entities it does nothing.
+	static final String MIRROR_MOBS = "mcopt.shade.ptgi.test.reflections.mobs";
 	// The glass mirror's grid: 1 the trace grid, 2 half its width and height brought back to it (a quarter of the rays).
 	static final String GLASS_SCALE = "mcopt.shade.ptgi.test.reflections.glassScale";
+	// Under it, each water and glass mirror texel averages its last 8 frames along the reflected point's path (the hit seen
+	// through the mirror, reprojected; a different surface starts it again), so the reflection holds still as the view moves
+	// (giMirrorHistory, ptgi_water_reflections.metal): on unless set false (each frame's mirror alone, as before).
+	static final String MIRROR_HISTORY = "mcopt.shade.ptgi.test.reflections.history";
 	// A test aid: while the view holds still, the raw traced light of every frame is averaged into a converged image
 	// (ShadePixelGi.referenceText, mcgireference.h). .bounces=<n> traces deeper paths meanwhile (0: the paths in play).
 	static final String REFERENCE = "mcopt.shade.ptgi.test.reference", REFERENCE_BOUNCES = "mcopt.shade.ptgi.test.reference.bounces";
@@ -62,6 +72,7 @@ public final class GiTestKey extends KeyMapping {
 	static final String REFRACTION = "mcopt.shade.ptgi.test.refraction", CAUSTICS = "mcopt.shade.ptgi.test.caustics";
 	private static final int LIGHTS = 0, MOVING = 1, BOUNCES = 2, MIRROR = 3, STILL = 4, SHAFT = 5;
 	private final int which;
+
 
 	private GiTestKey(String name, int key, int which) {
 		super(name, key, KeyMapping.Category.GAMEPLAY);

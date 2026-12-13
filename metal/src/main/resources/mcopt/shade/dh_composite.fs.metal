@@ -55,5 +55,8 @@ fragment float4 main0(DhCompositeIn in [[stage_in]], float4 dst [[color(0)]],
 	}
 	float alpha = dst.a;
 	if (tag && keep == 1.0 && d > 0.0) alpha = -clamp(1.0 / d, 1.0 / 16384.0, 1.0 / 16.0);
+	// Mode 1 marks full shore coverage without TAA depth. Keep leaf motion tags above 1.5.
+	else if (sl.waterShadow.y == 1.0 && !sky && !u.coverageAlpha && keep == 1.0 && dst.a <= 1.5 && shadeDh(sl, SHADE_DH_SHORE))
+		alpha = -1.0;
 	return float4(mix(dst.rgb, shadeLdrToHdr(c.rgb, sl), keep), alpha);
 }

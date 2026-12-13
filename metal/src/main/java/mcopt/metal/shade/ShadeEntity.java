@@ -112,7 +112,8 @@ public final class ShadeEntity {
 
 	private static String receiverLibrary() {
 		String l = receiverLibrary;
-		if (l == null) receiverLibrary = l = ShadeMsl.prelude() + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
+		if (l == null) receiverLibrary = l = ShadeMsl.prelude() + ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n"
+			+ ShadeMsl.resource("shade_entity.metal") + "\n";
 		return l;
 	}
 
@@ -124,7 +125,7 @@ public final class ShadeEntity {
 		String l = library;
 		if (l == null) library = l = ShadeMsl.prelude()
 			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
-			+ ShadeMsl.resource("shade_entity.metal") + "\n";
+			+ ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
 		return l;
 	}
 
@@ -174,8 +175,22 @@ public final class ShadeEntity {
 		String pos = m.group(1); // in.Position, pos or in.Position + _N.ModelOffset
 		String nrm = in.contains(" Normal [[attribute(") ? "in.Normal" : "float3(0.0)";
 		String patched = msl.replaceFirst(Pattern.quote("    float4 gl_Position [[position]];"), Matcher.quoteReplacement(OUT_MEMBERS + "    float4 gl_Position [[position]];"));
+		// The self-lit mobs' marks (ShadeSelfLit: a tag in the sky coordinate's low nibble, the world's block light in the
+		// block coordinate's) are for shadeEntityShade only: the game's own lightmap lookup and the dynamic lights' (which read
+		// in.UV2 after this) get the coordinates without them, the renderer's levels, as if there were no mark.
+		boolean strip = in.contains(" int2 UV2 [[attribute(");
+		String raw = strip ? "mcoptUv2" : "in.UV2";
+		if (strip) {
+			int open = patched.indexOf('{', patched.indexOf(VERTEX_ENTRY));
+			if (open < 0) {
+				log(pipelineName, "vertex entry");
+				return null;
+			}
+			patched = patched.substring(0, open + 1) + "\n    int2 mcoptUv2 = in.UV2;\n    if ((mcoptUv2.y & 15) != 0) in.UV2 = mcoptUv2 & int2(~15);"
+				+ patched.substring(open + 1);
+		}
 		patched = patched.replace(FLIP, "out.mcoptPos = " + pos + ";\n    out.mcoptNrm = " + nrm + ";\n    out.mcoptColor = in.Color;\n"
-			+ "    out.mcoptLight = float2(in.UV2) * (1.0 / 240.0);\n    " + FLIP);
+			+ "    out.mcoptLight = float2(" + raw + ") * (1.0 / 240.0);\n    " + FLIP);
 		return patched;
 	}
 
@@ -262,6 +277,7 @@ public final class ShadeEntity {
 		String fogV = hasFog ? "float4(" + fog.group(1) + ".FogEnvironmentalStart, " + fog.group(1) + ".FogEnvironmentalEnd, " + fog.group(1)
 			+ ".FogRenderDistanceStart, " + fog.group(1) + ".FogRenderDistanceEnd)" : "float4(1e6, 1e6, 1e6, 1e6)";
 		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
+			+ "float4(in.texCoord0, float(Sampler0.get_width()), float(Sampler0.get_height())), " // (shade_selflit.metal: the glow squid's look is per texel)
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
 			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
 			+ (capture ? ", gi" : "") + ");\n    ";

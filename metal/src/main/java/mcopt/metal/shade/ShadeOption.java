@@ -162,7 +162,9 @@ public final class ShadeOption {
 	public void set(int pos) {
 		int p = clamp(pos);
 		String text = this.toProp.apply(p);
-		System.setProperty(this.key, text);
+		// Only GI knobs need a fresh identity for ShadeGiQuality.adopt. Other settings cache the String instance.
+		System.setProperty(this.key, ShadeExperimental.PTGI && this.key.startsWith("mcopt.shade.ptgi.") ? new String(text) : text);
+		if (ShadeExperimental.PTGI && ShadePathGi.KEY.equals(this.key) && "false".equalsIgnoreCase(text)) GiWarmUp.cancel();
 		ShadeSettings.changed(this.key, p == defaultPos() ? null : text);
 	}
 

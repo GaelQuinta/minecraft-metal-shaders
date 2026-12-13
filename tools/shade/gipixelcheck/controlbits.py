@@ -189,10 +189,10 @@ summary.append(f'control.x: {len(java_bits)} switch bits against {len(defs)} def
 # ---- 3. GI ray flags ----
 pixel = csource.strip_comments(csource.read(os.path.join(NATIVE, 'mcgipixel.m')))
 flags = {}
-for m in re.finditer(r'\b(GI_RAY_\w+)\s*=\s*1u\s*<<\s*(\d+)', pixel):
+for m in re.finditer(r'\b(GI_RAY_\w+)\s*=\s*1u(?:ll)?\s*<<\s*(\d+)', pixel):
     flags.setdefault(m.group(1), []).append(int(m.group(2)))
 elsewhere = [f for f in os.listdir(NATIVE) if f != 'mcgipixel.m' and f.endswith(('.m', '.h'))
-             and re.search(r'\bGI_RAY_\w+\s*=\s*1u\s*<<', csource.strip_comments(csource.read(os.path.join(NATIVE, f))))]
+             and re.search(r'\bGI_RAY_\w+\s*=\s*1u(?:ll)?\s*<<', csource.strip_comments(csource.read(os.path.join(NATIVE, f))))]
 if elsewhere:
     fails.append(f'GI_RAY_* flags are also defined in {", ".join(elsewhere)}: compare them with mcgipixel.m')
 fbits = {}

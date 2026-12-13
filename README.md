@@ -138,11 +138,12 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
 - **Path-traced global illumination** (experimental): needs an M3 or newer Mac, the HDR shader pipeline (on by default; the
   experimental far terrain, `mcopt.lod`, turns it off) and **Shaders → Lighting → Improved lighting**. Turn on Shaders → Experimental → Experimental features
   and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
-  to toggle it. The feature defaults to off. Expect some stutter the first time you enter a world with it on, and
-  sometimes during the first minute of play: the game is compiling the path tracer's shader pipelines for your Mac and your
-  settings, and traced light appears once they are ready. macOS keeps the compiled pipelines, so later sessions start
-  smoothly; the wait comes back once after a mod or macOS update, and briefly the first time you switch on a path-tracing
-  feature. It is still experimental: if you try it, please report what you see in an
+  to toggle it. The feature defaults to off. With it on, the game compiles the path tracer's shader pipelines for your Mac,
+  for every quality level, from the title screen on (a line at the top left shows the progress), and keeps them: in macOS's
+  shader cache and in a file in `mcopt-cache/ptgi` in the game folder (safe to delete; a few hundred MB, rebuilt after a mod,
+  GPU or macOS update). The first time, and once after such an update, that takes about 40 seconds on an M4 Pro; later
+  launches take a few seconds. Enter a world sooner and a bar at the bottom of the screen shows the shaders being prepared;
+  the world shows the normal lighting until traced light is ready. A shader that fails to build is reported in the log and on screen. It is still experimental: if you try it, please report what you see in an
   [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
   [Requirements, settings and validation](docs/dev/PTGI.md)
 - **labPBR resource packs** (since 1.2.6): tangent-space normals, material AO, roughness/specular highlights,

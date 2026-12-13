@@ -96,7 +96,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	[setup commit];
 
 	// Two adjacent representable red values, with both greens held constant.
-	enum { redA, redB, distant, leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky,
+	enum { redA, redB, distant, leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky, dhShore, dhMin, dhMax,
 	       dhMiss, dhHold, dhOutline, dhChange, dhStop, dhStopBaseChange, dhStopChange, cases };
 	simd_float4 result[cases];
 	simd_half4 terraceDepth = {0};
@@ -153,6 +153,10 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 			p.reproj = simd_mul(p.prevVP, p.invCur);
 		}
 		if (test == dhNear || test == dhFar) alpha = -1.f / (test == dhNear ? 240 : 480);
+		// Mode 1 marks coverage only. The two saturated mode-2 codes also lack a usable distance.
+		if (test == dhShore) alpha = -1.f;
+		if (test == dhMin) alpha = -1.f / 16;
+		if (test == dhMax) alpha = -1.f / 16384;
 		if (test >= dhMiss) {
 			alpha = -1.f / 480;
 			p.sharpen.y = .18f;
@@ -231,6 +235,10 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		bool reprojection = fabsf(result[dhNear].w - 9) < .1f && fabsf(result[dhFar].w - 13) < .1f && result[sky].w > 16.5f;
 		printf("%s DH history age: 240 blocks %.2f, 480 blocks %.2f, sky %.2f\n", reprojection ? "OK" : "FAIL",
 		       result[dhNear].w, result[dhFar].w, result[sky].w);
+		// A mistaken one-block reprojection leaves the target and resets history age to 1.
+		bool noDepth = result[dhShore].w == result[sky].w && result[dhMin].w == result[sky].w && result[dhMax].w == result[sky].w;
+		printf("%s DH fallback age: shore %.2f, 16 blocks %.2f, 16384 blocks %.2f, sky %.2f\n", noDepth ? "OK" : "FAIL",
+		       result[dhShore].w, result[dhMin].w, result[dhMax].w, result[sky].w);
 		bool coverage = result[dhHold].y > result[dhMiss].y + .01f
 			&& fabsf(result[dhOutline].y - result[dhMiss].y) < .002f && result[dhChange].y < .042f;
 		printf("%s DH missed step: baseline %.4f, held %.4f, outline %.4f, change %.4f\n", coverage ? "OK" : "FAIL",
@@ -239,7 +247,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 			&& fabsf(result[dhStopChange].y - result[dhStopBaseChange].y) < .001f;
 		printf("%s DH stop: moving %.4f, still %.4f, changed %.4f\n", stop ? "OK" : "FAIL",
 		       result[dhHold].y, result[dhStop].y, result[dhStopChange].y);
-		ok &= steady && leaf && parallax && singleLayer && reprojection && coverage && stop;
+		ok &= steady && leaf && parallax && singleLayer && reprojection && noDepth && coverage && stop;
 	}
 	return ok;
 }

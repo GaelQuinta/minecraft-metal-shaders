@@ -64,11 +64,31 @@ static float3 giTexturedMaterial(device const GiCell &cell, float3 normal, float
 		return linear * cell.faces[1].rgb;
 	return modelMaterial ? linear : clamp(linear * face.rgb / max(m.mean.rgb, .000001), 0.0, 1.0);
 }
+// A model face not aligned to an axis (realModels: a lectern's desk, a candle's wick, a potted plant's leaves) carries the
+// axis nearest its normal in its face code. Its true normal is the plane of its material's mapping (the u and v gradients
+// lie in the face), turned to that axis's side; for an axis-aligned face the plane is the axis and nothing changes. A plant
+// (faces[0].w < 0) has its own normal and is left alone. One detail record read per model hit, which shading reads anyway.
+static float3 giModelNormal(float3 axisNormal, uint model, device const GiCell &cell, device const GiDetail *details) {
+	if (model < 2 || cell.faces[0].w < 0) return axisNormal;
+	GiDetail m = details[model - 2];
+	float3 c = cross(m.u.xyz, m.v.xyz);
+	float l = length(c);
+	if (!(l > 1e-8)) return axisNormal;
+	c /= l;
+	// (the face code is the axis nearest the normal, so a tilted face's normal lies at least 1/sqrt(3) along it; a plane
+	// further off is no tilted face's: a mapping shared across faces, as the fixtures' one-texel materials are)
+	float facing = dot(c, axisNormal);
+	return abs(facing) > .9999 || abs(facing) < .577 ? axisNormal : facing < 0 ? -c : c;
+}
 struct GiLight {
 	float4 position, power, distribution, areaDistribution;
 };
 struct GiLightBin {float cdf,probability;uint first,count;};
 struct GiLightReference {uint index;float cdf;};
+// mcopt.shade.ptgi.test.look.reach: the strength (0 off), the power of a level-15 light's brightest channel, the author's cave
+// look at its strength (ShadeLook dt.z, 0 off), his cave torch tint and pool curve (shade_m2.metal, GiLampReach), whether bounce
+// vertices take the gain too (look.reach.bounces; 0: the visible surface only), the grid side.
+struct GiReach { float strength, unit, cave, poolLinear; float3 tint; float poolBase; float bounces; uint side; };
 struct GiLightSampler {
 	device const GiLight *lights;
 	device const GiLightBin *bins;
@@ -92,6 +112,9 @@ struct GiLightSampler {
 	// mcopt.shade.ptgi.test.leafLight (ptgi.metal GI_LEAF_LIGHT): the leaves' transmitted share at most, from the author's Leaf
 	// light setting; set only with its function constant (67), nothing reads it otherwise.
 	float leafTransmit;
+	// mcopt.shade.ptgi.test.look.reach (giReachGain, ptgi_emitters.metal): all zero, the switch off, unless the diffuse kernel
+	// sets it from the frame (giReachOf).
+	GiReach reach;
 };
 static device const GiLightBin *giReceiverBins(float3 p, float3 normal, thread const GiLightSampler &sampler) {
 	uint side=sampler.counts.z, flags=sampler.counts.w;
@@ -129,11 +152,26 @@ struct GiPixelParams {
 	uint4 control;
 	float4 screen, settings;
 	uint4 movers;
-	float4 moverBounds[32 * 3];
+	float4 moverBounds[32 * 3]; // xyz; the w of [0..8] carry mcopt.shade.ptgi.test.look.reach (giReachOf, GiLampReach), of [93..95] look.lampTotal (giLampTotal), of
+	                            // [91..92] look.bounceAlbedo (giBounceAlbedo), of [87..90] look.lampPower's cave part (giLampCave),
+	                            // of [86] youngPaths' frames after a resize (set natively for the path kernel, mcgiyoung.h),
+	                            // of [50] the highlights' cap for the moon (ptgi_highlights.metal)
 	float4 moving;
 	float4 environment;
 	float4 conductor;
 };
+// mcopt.shade.ptgi.test.look.bounceAlbedo (ShadePixelGi; off while moverBounds[91].w, the ceiling, is 0): the reflectance a
+// path takes at a vertex after the visible surface, never the visible surface's own colour (composition takes that from the
+// raster). A diffuse reflectance at or below ceiling - width is kept; above, its brightest channel rolls into the ceiling along
+// ceiling - width e^((ceiling - width - peak) / width) (C1 at the knee) and all three channels scale with it, so the hue stays.
+static float3 giBounceAlbedo(float3 albedo, constant GiPixelParams &p) {
+	float ceiling = p.moverBounds[91].w;
+	if (!(ceiling > 0)) return albedo;
+	float width = clamp(p.moverBounds[92].w, 1e-3, ceiling), knee = ceiling - width;
+	float peak = max(albedo.x, max(albedo.y, albedo.z));
+	if (!(peak > knee)) return albedo;
+	return albedo * ((ceiling - width * exp((knee - peak) / width)) / peak);
+}
 static float3 giCosineSample(float3 n, float2 sample) {
 	float u = sample.x, a = 6.2831853 * sample.y;
 	float3 t = normalize(cross(abs(n.y) < .9 ? float3(0, 1, 0) : float3(1, 0, 0), n));
@@ -219,6 +257,78 @@ constant bool GI_SURFACE_PATHS = is_function_constant_defined(GI_SURFACE_PATHS_S
 // those of nearby texels. Compiled in only while the switch is on; off, the path kernel is the same code as without it.
 constant bool GI_RESERVOIRS_SWITCH [[function_constant(62)]];
 constant bool GI_HAS_RESERVOIRS = is_function_constant_defined(GI_RESERVOIRS_SWITCH) && GI_RESERVOIRS_SWITCH;
+// More paths where history is young (mcopt.shade.ptgi.test.youngPaths, mcgiyoung.h): the path kernel reads the length
+// of the history each texel is about to extend (the compute filter's last output at the reprojected texel) and traces
+// GI_YOUNG_EXTRA more paths where it is under GI_YOUNG_FRAMES (71). With GI_YOUNG_SKIP (72) a texel whose history is
+// GI_YOUNG_SETTLED frames or more, in a held view, traces on every other frame only (a checkerboard of 8x8 tiles turning
+// each frame: a SIMD group whose lanes skip apart takes as long as one that traces);
+// on the other its raw alpha is GI_YOUNG_SKIPPED (a valid texel without a sample this frame), and the compute filter,
+// built with the same constant, keeps that texel's history as it was. Both left undefined, nothing of this is compiled.
+constant bool GI_YOUNG_PATHS_SWITCH [[function_constant(71)]];
+constant bool GI_YOUNG_PATHS = is_function_constant_defined(GI_YOUNG_PATHS_SWITCH) && GI_YOUNG_PATHS_SWITCH;
+constant bool GI_YOUNG_SKIP_SWITCH [[function_constant(72)]];
+constant bool GI_YOUNG_SKIP = is_function_constant_defined(GI_YOUNG_SKIP_SWITCH) && GI_YOUNG_SKIP_SWITCH;
+constant bool GI_YOUNG_SCHEDULE = GI_YOUNG_PATHS || GI_YOUNG_SKIP;
+constant uint GI_YOUNG_EXTRA = 1;      // paths added per base path on a young texel
+constant float GI_YOUNG_FRAMES = 4.;   // a history shorter than this (frames, before this one) is young
+constant float GI_YOUNG_SETTLED = 128.; // a history at least this long may skip every other frame
+constant float GI_YOUNG_SKIPPED = .75; // raw alpha of a texel that skipped: valid (>= .5), but below every sample's 1
+// What counts as a fresh sample in raw alpha: .5 (valid) without the skip, which no sample's alpha (0, or 1 and up) lies
+// between, so the threshold changes nothing then.
+constant float GI_SAMPLE_FLOOR = GI_YOUNG_SKIP ? .875 : .5;
+// Bounced light at a lower rate than direct light (mcopt.shade.ptgi.test.bounceScale, mcgibounce.h; needs bounce sample
+// reuse, GI_HAS_RESERVOIRS). The path kernel runs twice. With GI_BOUNCE_SPLIT (79) it is the direct pass over every
+// texel: light at the receiver and what its first segment reaches (open sky, an emitter's face, the sun at its first
+// hit), and no bounce. With
+// GI_BOUNCE_PASS (80) it is the bounce pass over one texel in GI_BOUNCE_CYCLE (2, 4, 9 or 16, moverBounds[80].w) on a
+// lattice that turns each frame (giBounceTexel): the light leaving the first hit and everything after it, as a bounce
+// sample for gi_bounce_resample, which then gives every texel the bounce of the lattice texels around it on its surface
+// (the same reuse, with GI_BOUNCE_SPLIT). Both left undefined, nothing of this is compiled.
+constant bool GI_BOUNCE_SPLIT_SWITCH [[function_constant(79)]];
+constant bool GI_BOUNCE_SPLIT = is_function_constant_defined(GI_BOUNCE_SPLIT_SWITCH) && GI_BOUNCE_SPLIT_SWITCH;
+constant bool GI_BOUNCE_PASS_SWITCH [[function_constant(80)]];
+constant bool GI_BOUNCE_PASS = is_function_constant_defined(GI_BOUNCE_PASS_SWITCH) && GI_BOUNCE_PASS_SWITCH;
+static uint giBounceCycle(constant GiPixelParams &p) { return max(uint(abs(p.moverBounds[80].w)), 1u); }
+// The frame the lattice turns by. With the young paths' skip (moverBounds[80].w below 0) it turns every second frame: a
+// settled tile traces one frame of each pair, so each of its texels meets its own turn on one traced frame per cycle of
+// traced frames (turning each frame, a texel whose turns all fall on the skipped parity would never trace its bounce).
+static uint giBounceFrame(constant GiPixelParams &p, uint frame) { return p.moverBounds[80].w < 0 ? frame >> 1u : frame; }
+static uint giBounceSide(uint cycle) { return cycle >= 16u ? 4u : cycle >= 9u ? 3u : 2u; }
+// The lattice point of an s x s block that traces bounce this frame: every block position once per cycle, the next one
+// far from the last (2x2: the diagonals first; 3x3: steps of 4 along the rows; 4x4: Bayer order).
+constant uchar giBounceOrder4[4] = {0, 3, 1, 2};
+constant uchar giBounceOrder16[16] = {0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12};
+static int2 giBounceOrigin(uint cycle, uint frame) {
+	if (cycle >= 16u) {
+		uint j = giBounceOrder16[frame & 15u];
+		return int2(j & 3u, j >> 2u);
+	}
+	if (cycle >= 9u) {
+		uint j = (frame % 9u) * 4u % 9u;
+		return int2(j % 3u, j / 3u);
+	}
+	uint j = giBounceOrder4[frame & 3u];
+	return int2(j & 1u, j >> 1u);
+}
+// Whether a texel traces bounce this frame. A cycle of 2 is a checkerboard that alternates.
+static bool giBounceOn(int2 at, uint cycle, uint frame) {
+	if (cycle < 4u) return ((uint(at.x) + uint(at.y) + frame) & 1u) == 0u;
+	int s = int(giBounceSide(cycle));
+	int2 o = giBounceOrigin(cycle, frame);
+	return all(((at - o) % s + s) % s == 0);
+}
+// The bounce pass's thread to its texel.
+static uint2 giBounceTexel(uint2 lane, uint cycle, uint frame) {
+	if (cycle < 4u) return uint2(2u * lane.x + ((lane.y + frame) & 1u), lane.y);
+	return lane * giBounceSide(cycle) + uint2(giBounceOrigin(cycle, frame));
+}
+// The nearest texel that traces bounce this frame.
+static int2 giBounceSnap(int2 at, uint cycle, uint frame) {
+	if (cycle < 4u) return giBounceOn(at, cycle, frame) ? at : int2(at.x ^ 1, at.y);
+	float s = float(giBounceSide(cycle));
+	int2 o = giBounceOrigin(cycle, frame);
+	return o + int2(floor(float2(at - o) / s + .5)) * int(s);
+}
 // What a path's first bounce found, for reuse: the hit and its normal in grid-local blocks and the radiance leaving it
 // towards the receiver, before the absorption between the two. Only a hit whose radiance does not depend on where it is
 // seen from is taken: diffuse terrain, with no estimator at or after it weighted by the receiver's own densities.

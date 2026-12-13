@@ -97,6 +97,12 @@ constant bool giStoreWaterLight [[function_constant(7)]];
 // mcopt.shade.ptgi.test.highlights: add the specular highlights gi_pixel_highlights wrote (ptgi_highlights.metal).
 constant bool giHighlightsSwitch [[function_constant(46)]];
 constant bool giHighlights = is_function_constant_defined(giHighlightsSwitch) && giHighlightsSwitch;
+// The MetalFX upscale trial (mc_gipixel_metalfx_upscale, mcgimetalfxupscale.h; replay only): 1, the scaler's output is the
+// light without its albedo at the render size; 2, it is the light with the trace grid's albedo, divided here by that of the
+// accepted taps. The taps still decide which pixels take traced light.
+constant int giUpscaledSwitch [[function_constant(90)]];
+constant int giUpscaled = is_function_constant_defined(giUpscaledSwitch) ? giUpscaledSwitch : 0;
+constant bool giUpscaledOn = giUpscaled != 0;
 struct GiComposed {
 	float4 scene [[color(0)]];
 	float4 waterLight [[color(1), function_constant(giStoreWaterLight)]];
@@ -140,6 +146,58 @@ static bool giConnectedBakedDonor(float3 donor, int3 targetVoxel, float3 n, uint
 	}
 	return giBakedFace(donor, donor, voxel, n, face, 1, registry) == face;
 }
+// mcopt.shade.ptgi.test.look.lampTotal (ShadePixelGi; off when moverBounds[93].w, the ceiling k, is 0): the author's light at a
+// pixel, the raster's replaced term (block light, sky fill and warm fill), taken as the whole of what lamps give it, with
+// bounces. The traced light that replaces it is held under k times it (and under a floor, a level-2 lamp's light, where his
+// is nil), by luminance, so its colour is kept: unchanged up to three quarters of the ceiling, then rounded into it by a
+// tanh tangent there. moverBounds[94].w mixes it in (Java: the night), moverBounds[95].w is the floor per unit albedo.
+static float giLampTotal(float3 light, float3 replaced, float3 albedo, float exposure, constant GiPixelParams &p) {
+	float k = p.moverBounds[93].w, strength = saturate(p.moverBounds[94].w);
+	if (!(k > 0) || !(strength > 0)) return 1;
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float traced = dot(max(light, 0.0), luminance);
+	float ceiling = max(k * dot(max(replaced, 0.0), luminance), p.moverBounds[95].w * dot(albedo, luminance) * exposure);
+	float knee = .75 * ceiling;
+	if (!(traced > knee)) return 1;
+	float kept = knee + (ceiling - knee) * tanh((traced - knee) / max(ceiling - knee, 1e-20));
+	return mix(1.0, kept / traced, strength);
+}
+// mcopt.shade.ptgi.test.look.lampPower's cave part (ShadePixelGi; off while moverBounds[87].w, the author's cave look at the
+// eye, is 0): his cave look (mcopt.shade.caveLook) lights caves by a wider, cooler lamp curve; as one quantity, the room average
+// of that curve over his plain one in the reference room (GiLampLight.CAVE), in his cave tint (moverBounds[88..90].w: that
+// ratio times the tint over its luminance). A receiver takes it as far as his look reaches it: his strength at the eye, faded
+// out by the sky light of the air cell in front of it from 0 to 5 (his shadeCaveSurface), as look.reach's cave part does.
+static float3 giLampCave(float3 local, float3 normal, GiGrid cells, constant GiPixelParams &p) {
+	float strength = p.moverBounds[87].w;
+	if (!(strength > 0)) return 1;
+	int side = int(p.grid.w);
+	int3 air = int3(floor(local + .5 * normal));
+	float sky = any(air < 0) || any(air >= side) ? 1. : cells[giIndex(uint3(air), uint(side))].sky.x;
+	float cave = saturate(strength) * (1 - smoothstep(0., 5. / 15., sky));
+	return mix(float3(1), float3(p.moverBounds[88].w, p.moverBounds[89].w, p.moverBounds[90].w), cave);
+}
+// A fallback body's faces (giFallbackBody: a shelf, chest, bed, anvil or hopper traced as its outline boxes) are its
+// model's, which those boxes only approximate, so they show the raster's light as far as the trace finds it at the face
+// (support: its own traced over its raster light, by luminance). Where the support is three quarters or more the face is
+// lit and keeps the author's light exactly (a lit shelf front; a traced light brighter than his, which turned an anvil's
+// faces light grey, is not shown); a quarter or less, it takes that share of his light, the traced light (a shelf's back in
+// a dark nook, which vanilla's flood fill lights through the shelf, is lit as the nook's floor); between, a cubic joins the
+// two with matching slopes, no steeper than twice the support's, so the face's own noise and gradients are not sharpened
+// into edges. Returns the share kept.
+static float giFallbackKeep(float support) {
+	support = max(support, 0.0);
+	const float a = .25, b = .75;
+	if (support <= a) return support;
+	if (support >= b) return 1;
+	float t = (support - a) / (b - a), t2 = t * t, t3 = t2 * t;
+	return (2 * t3 - 3 * t2 + 1) * a + (t3 - 2 * t2 + t) * (b - a) + (-2 * t3 + 3 * t2);
+}
+// Where the face itself is traced (bodyFaces 0, or 1 with no receiver beside it, gi_pixel_trace): the same on its own
+// traced light, in the raster's colour.
+static float3 giFallbackSupport(float3 light, float3 raster) {
+	const float3 luminance = float3(.2126, .7152, .0722);
+	return raster * giFallbackKeep(dot(max(light, 0.0), luminance) / max(dot(max(raster, 0.0), luminance), 1e-8));
+}
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
@@ -155,6 +213,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
                                  texture2d<half, access::read> guideAlbedo [[texture(9)]],
                                  texture2d<uint, access::read> prepared [[texture(10), function_constant(giPackedTaps)]],
                                  texture2d<half, access::read> highlights [[texture(11), function_constant(giHighlights)]],
+                                 texture2d<half, access::read> upscaledLight [[texture(12), function_constant(giUpscaledOn)]],
                                  device const GiDetail *details [[buffer(6), function_constant(GI_MATERIALS)]],
                                  device const uint *texels [[buffer(7), function_constant(GI_MATERIALS)]]) {
 	GiGrid cells = giGrid(cellStorage);
@@ -163,7 +222,8 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	half4 mat = material.read(xy);
 	GiGuide guide = giUnpackGuide(mat.a);
 	float z = depth.read(xy);
-	float3 irradiance = 0, emission = 0;
+	float3 irradiance = 0, emission = 0, lampCave = 1;
+	bool fallbackFace = false;
 	float total = 0;
 	float3 reflectanceWeight = 0;
 	// MetalFX filters reflected color. A dark tap can contain neighboring
@@ -186,6 +246,13 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			uint metadata=0;
 			guide.coverage *= far.info.x && giFarReceiver(at,guide.normal,far.info.x,farCells,origin,metadata) ? giFarEdgeWeight(metadata) : 0;
 		}
+		// mcopt.shade.ptgi.test.edgeFade (mc_gipixel_edge_fade): with nothing traced beyond the near cube, fade from the traced
+		// light to the raster's over its last blocks, so its face shows no step. Set only without distant terrain; 0 is off.
+		float edgeFade = as_type<float>(far.info.w);
+		if (edgeFade > 0 && !guide.far) {
+			float3 inner = position - p.grid.xyz, edge = min(inner, p.grid.w - inner);
+			guide.coverage *= smoothstep(0.0, min(edgeFade, .25 * p.grid.w), min3(edge.x, edge.y, edge.z));
+		}
 		if (p.settings.y == 0 && !guide.plant && !guide.foliage && !guide.entity && !guide.far) {
 			bool fluid = false, keepRaster = false;
 			float3 own = giPrimaryEmission(position, guide.normal, float3(mat.rgb), float(replaced.read(xy).a), cells, p, fluid,
@@ -198,11 +265,15 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		// that this exact receiver also belongs to the published terrain before
 		// substituting traced radiance, as a full-resolution primary ray would.
 		float3 local = position - p.grid.xyz;
+		if (!guide.entity && !guide.plant && !guide.far) lampCave = giLampCave(local, guide.normal, cells, p);
 		bool reconstruct = true;
-		if (any(p.screen.xy != p.screen.zw) && !guide.entity && !guide.plant && !guide.far) {
+		if (!guide.entity && !guide.plant && !guide.far) {
 			int3 solid = int3(floor(local - guide.normal * .03)), air = int3(floor(local + guide.normal * .03));
 			int side = int(p.grid.w);
-			reconstruct = all(min(solid, air) >= 0) && all(max(solid, air) < side) && giTerrainReceiver(cells, side, guide.foliage, solid, air);
+			bool inside = all(min(solid, air) >= 0) && all(max(solid, air) < side);
+			bool receiver = inside && giTerrainReceiver(cells, side, guide.foliage, solid, air, true);
+			fallbackFace = receiver && giFallbackBody(cells[giIndex(uint3(solid), uint(side))]);
+			if (any(p.screen.xy != p.screen.zw)) reconstruct = receiver && (!fallbackFace || giBodyFaces(p) != 2);
 		}
 		float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy - .5, f = fract(q);
 		int2 first = int2(floor(q));
@@ -311,11 +382,65 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 	}
 	float weight = total > 1e-6 ? guide.coverage : 0;
 	float3 light = irradiance / max(reflectanceWeight, max(total, 1e-6) * (1./16384.)) * float3(mat.rgb) * gpu[44];
+	if (giUpscaledOn) {
+		float3 upscaled = max(float3(upscaledLight.read(xy).rgb), 0.0);
+		if (giUpscaled == 2) upscaled *= total / max(reflectanceWeight, max(total, 1e-6) * (1./16384.));
+		light = upscaled * float3(mat.rgb) * gpu[44];
+	}
 	if (p.settings.y == 1 || p.settings.y == 3)
 		return giComposeResult(float4(clamp(light * weight, 0.0, 60000.0), 1), light * weight);
 	if (p.settings.y == 2)
 		return giComposeResult(float4(mix(float3(.45, .02, .01), float3(.02, .7, .07), weight), 1), 0);
 	float3 replacedLight = float3(replaced.read(xy).rgb);
+	int bodyFaces = giBodyFaces(p);
+	if (fallbackFace && bodyFaces != 0) {
+		float keep = 1;
+		// Its untraced faces (bodyFaces 1): the support of the receivers beside it on its side (giBodyNeighbour). With none,
+		// the face was traced (gi_pixel_trace) and its own taps above take the rule below; with neither, the raster's light.
+		bool decided = bodyFaces == 2;
+		if (bodyFaces == 1) {
+			const float3 luminance = float3(.2126, .7152, .0722);
+			float3 position = giUnproject(float2(xy) + .5, z, p);
+			float2 q = (float2(xy) + .5) * p.screen.zw / p.screen.xy;
+			float footprint = giBodyFootprint(float2(xy) + .5, z, position, p);
+			float traced = 0, raster = 0;
+			uint found = 0;
+			for (int i = 0; i < GI_BODY_TAPS; i++) {
+				int2 c = giBodyTap(i, q, footprint);
+				uint2 at;
+				if (!giBodyNeighbour(c, position, guide.normal, material, rasterDepth, p, cells, at)) continue;
+				uint2 uv = uint2(c);
+				float3 value, albedo;
+				if (giPackedTaps) {
+					uint4 tap = prepared.read(uv);
+					if (tap.w == giInvalidTap) continue;
+					albedo = float3(as_type<half3>(ushort3(tap.xyz)));
+					value = float3(as_type<half3>(ushort3(tap.xyz >> 16)));
+				} else {
+					if (raw.read(uv).a < .5h) continue;
+					albedo = float3(guideAlbedo.read(uv).rgb);
+					value = float3(filtered.read(uv).rgb);
+				}
+				found++;
+				traced += dot(max(value, 0.0) / max(albedo, .01), luminance);
+				raster += dot(max(float3(replaced.read(at).rgb), 0.0) / max(float3(material.read(at).rgb), .01), luminance);
+				if (found == 3) break; // (enough to judge the side by; composition runs at the output's resolution)
+			}
+			if (found > 0) {
+				decided = true;
+				if (raster > 1e-8) keep = giFallbackKeep(traced * gpu[44] / raster);
+			}
+		}
+		if (decided || total <= 1e-6) {
+			if (giHighlights)
+				color += float3(highlights.read(xy).rgb) * gpu[44];
+			if (keep >= 1) return giComposeResult(float4(clamp(color, 0.0, 60000.0), baseColor.a), 0);
+			return giComposeResult(float4(clamp(color - replacedLight * guide.coverage * (1 - keep), 0.0, 60000.0), baseColor.a), 0);
+		}
+	}
+	light *= lampCave;
+	light *= giLampTotal(light, replacedLight, float3(mat.rgb), gpu[44], p);
+	if (fallbackFace) light = giFallbackSupport(light, replacedLight);
 	float3 transported = (emission + light) * weight;
 	// A distant lamp face can fit between all diffuse rays. The raster still
 	// identifies its emission. Preserve any brighter raster lighting there.
