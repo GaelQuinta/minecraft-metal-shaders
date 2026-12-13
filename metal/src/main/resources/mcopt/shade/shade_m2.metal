@@ -994,9 +994,9 @@ static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	float4 band = float4(mw.sample(lin, uv, level(0.0)));
 	float core = smoothstep(0.78, 1.0, dot(g.xy, float2(-0.5, 0.8660254)));
 	float3 tint = mix(float3(0.92, 1.04, 1.18), float3(1.14, 1.04, 0.94), core);
-	// The shared bake already contains tileable noise in alpha. Modulate dust most near the galactic plane.
-	float lane = 1.0 - smoothstep(0.015, 0.18, abs(g.z));
-	float dust = 1.16 + (band.a - 0.5) * (0.30 + 0.90 * lane);
+	// The shared bake already contains tileable noise in alpha. Modulate softly so the Great Rift stays organic.
+	float lane = 1.0 - smoothstep(0.02, 0.22, abs(g.z));
+	float dust = 1.08 + (band.a - 0.5) * (0.20 + 0.35 * lane);
 	return mix(early, band.rgb * tint * dust, night);
 }
 
