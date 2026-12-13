@@ -301,6 +301,8 @@ public final class ShadeMsl {
 	 */
 	public static String weather(String generated) {
 		int at = generated.indexOf(WEATHER_RESULT);
+		// (26.4) SPIRV-Cross assigns calculateFinalColor(...) to a temp before "out.fragColor = _N;".
+		if (at < 0) at = generated.lastIndexOf("out.fragColor = ");
 		if (!generated.contains(WEATHER_SIGNATURE) || at < 0) return generated;
 		int end = generated.indexOf(';', at) + 1;
 		if (end == 0) return generated;
