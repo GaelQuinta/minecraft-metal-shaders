@@ -1553,7 +1553,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
 		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
-		s->emptyActors = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+		s->emptyActors = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
 		GI_PREP_STEP(1);
 		if (giWarmStop(probe)) {
 			mc_gipixel_free(s);
@@ -3274,6 +3274,11 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		[c setBuffer:s->reflectPending offset:0 atIndex:18];
 		[c setBuffer:s->reflectCount offset:0 atIndex:19];
 		[c setBuffer:s->reflectPaths offset:0 atIndex:20];
+	} else {
+		[c setBuffer:s->emptyActors offset:0 atIndex:17];
+		[c setBuffer:s->emptyActors offset:0 atIndex:18];
+		[c setBuffer:s->emptyActors offset:0 atIndex:19];
+		[c setBuffer:s->emptyActors offset:0 atIndex:20];
 	}
 	if (body) {
 		[c setAccelerationStructure:body->structure atBufferIndex:23];
@@ -3429,6 +3434,11 @@ static id<MTLTexture> giPixelWaterRefract(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		[c setBuffer:s->reflectPending offset:0 atIndex:18];
 		[c setBuffer:s->reflectCount offset:0 atIndex:19];
 		[c setBuffer:s->reflectPaths offset:0 atIndex:20];
+	} else {
+		[c setBuffer:s->emptyActors offset:0 atIndex:17];
+		[c setBuffer:s->emptyActors offset:0 atIndex:18];
+		[c setBuffer:s->emptyActors offset:0 atIndex:19];
+		[c setBuffer:s->emptyActors offset:0 atIndex:20];
 	}
 	[c setTexture:s->waterRefraction atIndex:0];
 	[c setTexture:depth atIndex:2];
@@ -3852,10 +3862,15 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		[c setBuffer:s->reflectPending offset:0 atIndex:18];
 		[c setBuffer:s->reflectCount offset:0 atIndex:19];
 		[c setBuffer:s->reflectPaths offset:0 atIndex:20];
+	} else {
+		[c setBuffer:s->emptyActors offset:0 atIndex:17];
+		[c setBuffer:s->emptyActors offset:0 atIndex:18];
+		[c setBuffer:s->emptyActors offset:0 atIndex:19];
+		[c setBuffer:s->emptyActors offset:0 atIndex:20];
 	}
 	[c setBuffer:giGlassKindsBuffer(s) offset:0 atIndex:21];
 	[c setBuffer:s->glassBricks offset:0 atIndex:22];
-	if (sky) [c setBuffer:s->glassSkyDraw offset:0 atIndex:30];
+	[c setBuffer:sky ? s->glassSkyDraw : s->emptyActors offset:0 atIndex:30];
 	// Half grid (glassScale 2): the mirror and its corner cache over half the trace grid's width and height, then
 	// gi_glass_upsample to the trace grid (ptgi_glass_reflections.metal).
 	bool half = halfGrid;
