@@ -162,15 +162,19 @@ public final class ShadeMsl {
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
 		boolean gi = (leanBits & GI) != 0;
+		// (2.1) labPBR screen-space reflections (pbr_ssr.metal): the opaque layers' PBR variants only (the translucent stage is
+		// register-bound by the water; its materials keep the sky and the cave fill). Never with path-traced GI: the traced
+		// scene's variant has the traced mirror instead, so the SSR switches itself off while a traced scene runs.
+		boolean pbrSsr = (leanBits & PBR_MATERIALS) != 0 && !translucent && !gi && ShadeConfig.HDR && ShadePbr.SSR;
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
-			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
 			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + resource("terrain_own.metal");
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**

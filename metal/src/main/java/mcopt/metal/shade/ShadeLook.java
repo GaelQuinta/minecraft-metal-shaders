@@ -33,8 +33,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (lavaFlow at 1232 = 1248 bytes). */
-	public static final int SIZE = ShadeExperimental.PTGI ? 1280 : 1248; // (experimental path-traced GI: + giScene, giControl)
+	/** Bytes of struct ShadeLook (shade_look.metal); must cover its last field (pbrSsr at 1280 = 1296 bytes). */
+	public static final int SIZE = 1296; // 1248 + giScene, giControl (experimental path-traced GI, 1280) + pbrSsr (2.1 PBR SSR)
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -63,7 +63,9 @@ public final class ShadeLook {
 		// (lava blackbody emissives) block/lava_still and block/lava_flow atlas UV rectangles (u0, v0, u1, v1)
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1248, GI_CONTROL = 1264;
+		GI_SCENE = 1248, GI_CONTROL = 1264,
+		// (2.1 PBR SSR) labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
+		PBR_SSR = 1280;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -710,6 +712,8 @@ public final class ShadeLook {
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
 		}
+		// (2.1 PBR SSR) x strength, y gate, z roughness cut-off, w blur scale (all live; 0s when the module is not compiled in)
+		ShadePbr.packSsr(b, PBR_SSR);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

@@ -515,6 +515,33 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			// G is linear F0 below 230, otherwise an albedo-coloured conductor.
 			bool metal = materialS.g * 255.0 > 229.5;
 			float3 F0 = metal ? float3(albedo) : float3(materialS.g);
+#ifdef SHADE_PBR_SSR
+			// (2.1, pbr_ssr.metal) the screen's mirror image along this pixel's mirror ray, rough materials filtered by their
+			// roughness. Its march is shared by the 2x2 quad (shuffles), so every lane of the quad reaches it: it sits before the
+			// lane-dependent specular branch below, and the per-pixel gate is 0 where no mirror shows (F x gloss x specular below
+			// the gate: dielectrics seen head-on, rough materials, no specular). The frame's flags decide uniformly.
+			// Never in the path-traced GI variant (ShadeMsl.ownFragmentSource): there the traced mirror replaces this environment.
+			float4 ssrHit = float4(0.0);
+			if (sl.pbrSsr.x > 0.0 && sl.user3.z > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5) {
+				float roughS = max((1.0-materialS.r)*(1.0-materialS.r), 0.045);
+				float3 Ns = float3(materialN), Vs = normalize(p-shadeEye(sf.invViewProj)), gNs = float3(n);
+				// The normal the environment term below uses: double-sided foliage / thin quads face the eye, and a grazing
+				// normal-map normal eases toward the geometric one.
+				if ((thin || foliage) && dot(Ns, -Vs) < 0.0) Ns = -Ns;
+				else if (dot(Ns, -Vs) < 0.05) Ns = normalize(mix(Ns, gNs, saturate((0.05 - dot(Ns, -Vs)) * 4.0)));
+				float3 Fs = F0 + (1.0-F0)*pow(1.0-saturate(dot(Ns,-Vs)),5.0);
+				float gloss = 1.0 - smoothstep(sl.pbrSsr.z*0.6, sl.pbrSsr.z, roughS); // 0 beyond the cut-off: the sky/ambient stays
+				ShadePbrSsrIn si;
+				si.p = p;
+				si.r = reflect(Vs,Ns);
+				si.nf = gNs;
+				si.pixel = fragXY;
+				si.rough = roughS;
+				si.gate = smoothstep(sl.pbrSsr.y, sl.pbrSsr.y*1.8, max3(Fs.r,Fs.g,Fs.b)*min(sl.user3.z,1.0)*gloss);
+				ssrHit = shadePbrSsr(si, sg.exposure.z, sf, sl, sr.prevScene, sr.prevDepth);
+				ssrHit.w = saturate(ssrHit.w*sl.pbrSsr.x);
+			}
+#endif
 			if (sl.user3.z > 0.0 && max3(F0.r,F0.g,F0.b) > 0.0) {
 				// (issue #102) labPBR 1.3: perceptual roughness = 1 - smoothness, GGX alpha = perRough^2 (no double-squaring).
 				float perRough = clamp(1.0 - materialS.r, 0.045, 1.0);
@@ -545,6 +572,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
 				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
 				env += materialLit / max(float3(wetAlbedo), 0.02) * ((1.0 - open) * 0.5);
+#ifdef SHADE_PBR_SSR
+				env = mix(env, ssrHit.rgb, ssrHit.w); // (2.1) where the screen has the reflected thing, it replaces the sky/cave environment
+#endif
 				float3 Ldir = sf.lightDirWorld.xyz;
 				float3 H = normalize(Ldir - V);
 				float lh = saturate(dot(Ldir, H));

@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1216 B)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1248 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -118,6 +118,15 @@ struct ShadeLook {
 #ifdef MCOPT_GI
 	float4 giScene;       // 1248 camera-relative scene origin, width in blocks (0 before publication)
 	float4 giControl;     // 1264 x = entity receivers, z = pixel capture active, w = replacing baked block light
+#endif
+#ifdef SHADE_PBR_SSR
+#ifndef MCOPT_GI
+	float4 _ssrPad[2];    // 1248 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1280 either way
+#endif
+	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
+	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
+	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
+	float4 pbrSsr;        // 1280 (only in the SSR-compiled terrain variants; every other struct ends where it did)
 #endif
 };
 
