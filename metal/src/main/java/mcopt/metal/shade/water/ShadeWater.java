@@ -358,6 +358,13 @@ public final class ShadeWater {
 	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(176).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
 	private static int captures;
 
+	/** Render thread only. The model may remap either water sprite, or publish zero rectangles during reload. */
+	public static boolean matchesSprite(boolean flowing, float u0, float v0, float u1, float v1) {
+		int at = flowing ? 16 : 0;
+		return u0 < u1 && v0 < v1 && PARAMS.getFloat(at) == u0 && PARAMS.getFloat(at + 4) == v0
+			&& PARAMS.getFloat(at + 8) == u1 && PARAMS.getFloat(at + 12) == v1;
+	}
+
 	private ShadeWater() {
 	}
 
@@ -472,7 +479,7 @@ public final class ShadeWater {
 	static final int RES_SWELL = 15;
 
 	/** The module's own passes (wave bake, coarse depth): prelude + post (shade_fs_vs) + this prelude. */
-	/** How many scene copies (= frames that drew translucent terrain) so far. */
+	/** How many scene copies so far. Dry translucent draws may skip capture. */
 	static int captures() {
 		return captures;
 	}
@@ -562,7 +569,7 @@ public final class ShadeWater {
 
 	/**
 	 * The scene copy at the switch to translucent terrain (enc's open encoder is ended, copied and reopened). True when it
-	 * happened: the caller must restore its encoder state (pipeline, uniforms, scissor, vertex buffers, shade globals).
+	 * happened. The native reopen hook restores shade globals and the caller restores the frontend bindings.
 	 */
 	public static boolean capture(long ctx, long enc) {
 		if (!ready(ctx) || fastNoCopy()) return false;
@@ -626,7 +633,8 @@ public final class ShadeWater {
 	 * did: x how far the waves shown have drifted (blocks, water.metal multiplies by flowDir), y how much further on the next
 	 * period's start sits (blocks), z / w the weights of the two (w > 0 only while the next period fades in, over the last
 	 * mcopt.shade.water.flowFade of a period: live, 0.25). The weights keep one wave field's spread: two unrelated zero-mean
-	 * fields add in quadrature. The waves shown drift at most flowWrap x (1 - flowFade) x 1.40625 blocks (8.4 by default).
+	 * fields add in quadrature. The fade starts at flowWrap x (1 - flowFade) x 1.40625 blocks (8.4 by default).
+	 * The outgoing layer keeps moving up to flowWrap x 1.40625 blocks (11.25 by default) as its weight falls to zero.
 	 * A glow squid seen through a pool fed by a fall, at each period's worst moment: 4.9 blocks crisp, 9.8 a few dots on the
 	 * brightest edges, 19.7 and 39.4 more.
 	 */

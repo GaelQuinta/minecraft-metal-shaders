@@ -17,6 +17,7 @@ package mcopt.metal.shade;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.frontend.FrontendCommandEncoder;
+import java.lang.ref.WeakReference;
 import mcopt.metal.MetalBridge;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -26,10 +27,10 @@ import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
-import net.minecraft.world.level.material.Fluids;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector3fc;
@@ -116,14 +117,25 @@ public final class ShadeFrameUpdater {
 		dest.set(c[0], c[1], c[2], dest.w);
 	}
 
-	/** The sky light just above the water the block at start is in, up its column (32 blocks of water or more: 15, the open sea). */
+	// Render thread only. The cache must not keep a disconnected world alive.
+	private static WeakReference<ClientLevel> waterLevel = new WeakReference<>(null);
+	private static long waterBlock, waterTick;
+	private static int waterSky;
+
+	/** Follow the water to its actual roof, even in flooded caves deeper than the sky-light range. */
 	private static int skyAboveWater(ClientLevel level, BlockPos start) {
+		long tick = level.getGameTime(), block = start.asLong();
+		boolean sameLevel = waterLevel.get() == level;
+		if (sameLevel && waterTick == tick && waterBlock == block) return waterSky;
 		BlockPos.MutableBlockPos p = start.mutable();
-		for (int i = 0; i < 32; i++) {
-			if (!level.getFluidState(p).getType().isSame(Fluids.WATER)) return level.getBrightness(LightLayer.SKY, p);
-			p.move(0, 1, 0);
-		}
-		return 15;
+		int top = level.getMaxY();
+		while (p.getY() <= top && level.getFluidState(p).is(FluidTags.WATER)) p.move(0, 1, 0);
+		int light = p.getY() > top ? 15 : level.getBrightness(LightLayer.SKY, p);
+		if (!sameLevel) waterLevel = new WeakReference<>(level);
+		waterTick = tick;
+		waterBlock = block;
+		waterSky = light;
+		return light;
 	}
 
 	/** Called with the matrix RenderSystem.setProjectionMatrix receives in GameRenderer.renderLevel. */
@@ -251,7 +263,9 @@ public final class ShadeFrameUpdater {
 
 		// light around the camera, brightness, night vision
 		f.eyeSkyLight = level != null ? level.getBrightness(LightLayer.SKY, camera.blockPos) : 15;
-		f.waterSkyLight = f.underwater && level != null ? skyAboveWater(level, camera.blockPos) : f.eyeSkyLight;
+		f.waterSkyLight = f.underwater && level != null && f.dimension == ShadeFrame.DIM_OVERWORLD
+			&& (Live.b("mcopt.shade.water.fogSky", true) || Live.b("mcopt.shade.vl.waterSky", true))
+			? skyAboveWater(level, camera.blockPos) : f.eyeSkyLight;
 		var lightmap = game.lightmapRenderState;
 		f.nightVision = lightmap.nightVisionEffectIntensity;
 		// (1.1) user.caveLight: the least light a place gets (caves; the game's Brightness option raises it too)
@@ -318,6 +332,14 @@ public final class ShadeFrameUpdater {
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
+		// The DH composite mode in LOOK needs this frame's HDR availability and DH's own AA setting.
+		// PTGI begins capture inside beginWorld, after ShadePathGi.frame publishes the scene and LOOK clears the GI fields.
+		boolean hdr = ShadeConfig.HDR && !ShadeBindings.fallback();
+		if (hdr) {
+			if (!ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
+			else if (!ShadePost.active()) ShadePost.init();
+		}
+		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
 		LOOK.pack(ShadeBindings.currentLook(), f);
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
@@ -332,8 +354,6 @@ public final class ShadeFrameUpdater {
 		// cloudlike fog: registers its before-tonemap hook (the work happens there, on the HDR scene with the depth still live)
 		// and publishes this frame's haze scale for ShadeLook. After the clouds: it marches their noise texture.
 		if (mcopt.metal.shade.fog.ShadeFog.on() && ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.fog.ShadeFog.frame(f, LOOK);
-		// FT1: Distant Horizons' own SSAO / TAA / vanilla fade off while the shade frame runs (back to its settings otherwise)
-		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(ShadeConfig.HDR && !ShadeBindings.fallback());
 		// M3 dynamic lights: this frame's lights into their ring slot, occupancy refresh, visibility volumes (before the world)
 		if (mcopt.metal.shade.light.DynLights.ON) mcopt.metal.shade.light.DynLights.frame(ShadeBindings.ctx(), enc, camera, level, partial, LOOK.caveLook() > 0f);
 		if (ShadeExperimental.PTGI) ShadePathGi.frame(ShadeBindings.ctx(), level, f); // (experimental path-traced GI)
@@ -341,7 +361,7 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.frame(); // (v12) own terrain's shaded stage for it
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
-		if (ShadeConfig.HDR && !ShadeBindings.fallback()) ShadePost.beginWorld(encoder, enc, mc.gameRenderer.mainRenderTarget());
+		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
 		// (1.2.7 candidate 8) last frame's image into the reflections' panorama (what mirrors past the screen's sides); after
 		// beginWorld: ShadeResources.prevScene / prevDepth and ShadeLook.ssr are this frame's
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.water.ShadeWaterPano.update(enc, f);

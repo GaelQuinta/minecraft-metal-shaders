@@ -16,7 +16,7 @@ marching, Tessendorf 2001 dispersion, caustics as the inverse Jacobian of the re
 
 | Feature | How |
 |---|---|
-| Scene + depth copy | At the first `sodium:pipeline/translucent_terrain` of a main pass the render encoder is ended, colour attachment 0 and depth are blitted into private ShaderRead textures (losslessly compressed), and the pass is reopened with its contents loaded (`mc_render_reopen`). |
+| Scene + depth copy | Before translucent terrain that may sample the scene, Metal stores the main pass, blits colour attachment 0 and depth to private ShaderRead textures, and reloads the pass with `mc_render_reopen`. |
 | Waves | 7 directional waves with sharpened crests, deep-water dispersion, each warping the next (no tiling), analytic slopes; LOD by pixel footprint, amplitude fades with distance (e^-d/90), grazing angles calm toward a mirror. Flowing water advects its waves along the current (from the flow sprite's uv orientation). Rain makes it choppier. |
 | Fresnel | Schlick, n = 1.333 (f0 0.0204), wave-aware. |
 | Sky reflection | M1 atmosphere LUT in the reflected direction, scaled by the sky light (no sky reflections under roofs). |
@@ -40,7 +40,7 @@ marching, Tessendorf 2001 dispersion, caustics as the inverse Jacobian of the re
 | `metal/src/main/java/mcopt/metal/shade/water/ShadeWater.java` | Flags, MSL prelude (defines + water.metal), native state, per-frame params. Free of game types. |
 | `.../shade/water/WaterFrame.java` | Game-typed per-frame part: water sprite uv rectangles (exact water detection on every face), surface height above the eye. |
 | `.../shade/water/WaterNative.java` | FFM downcalls. |
-| `MetalRenderPass.setPipeline` | The capture hook (once per pass, main passes with depth), then `restoreAfterReopen` (scissor, vertex buffers, push constants, shade globals). |
+| `OwnTerrain.drawTranslucent`, `MetalRenderPass.captureWater` | At most one capture per pass. Vanilla terrain triggers it through `setPipeline`. The reopen hook binds shade globals, water and lights once. Java restores the frontend bindings before the next pipeline. |
 | `ShadeBindings.bind/rebind`, `ShadeFrameUpdater.update`, `ShadeMsl.terrain` | Bind the copies, feed the frame, assemble the translucent fragment with the module. |
 | `tools/shade/validate.sh`, `ShadeMslDump.java` | Validates the translucent fragment with the module (opt-in glossy on) and without it (`shade_translucentnowater`). |
 
@@ -55,7 +55,7 @@ marching, Tessendorf 2001 dispersion, caustics as the inverse Jacobian of the re
 | `texture(32)` `waterGi` `texture2d<half>` | (path-traced GI only, function constant 43) The traced light that reached the riverbed: RG11B10F at the world target's size. |
 | `texture(28)` `waterReflect` `texture2d<half>` | (path-traced GI only, function constant 44, preview `mcopt.shade.ptgi.test.reflections`) The traced flat-water mirror, RGBA16F, two GI trace grids stacked. Upper grid: `a < 0` the water surface's height relative to the eye, accepted when within 0.06 of the fragment's; `rgb >= 0` the mirrored terrain's radiance before exposure and Fresnel, `r = -1` sky, `r = -2` defer to SSR; `a = 0` no surface. Lower grid, for terrain hits: `r` the traced share (1, falling to 0 over the last 3 blocks before the traced volume's side) and `g` the hit's share of the way from the eye, t / (distance + t). The lookup is shifted by the ripples (the mirrored ray `rr` met t beyond the surface, whose image below the plane the flat mirror shows; at most 3% of the screen). Accepted terrain replaces the SSR hit in proportion to its traced share, accepted sky keeps the sky term, and a quad accepted on all four lanes at full share skips the SSR march. Encoding in `ptgi_water_reflections.metal`. |
 | `buffer(19)` `ShadeResources` (m2 HDR variant) | `prevScene`: last frame's finished HDR world, the colour source of SSR hits and of the rendered sky in reflections. |
-| `buffer(23)` `ShadeWaterParams` (64 B, setFragmentBytes) | `still`, `flow` water sprite uv rects; `state` x copies valid this frame, y surface height above the eye, z wetness; `tune` x waves, y SSR distance, z reflection strength, w caustics. `state.x == 0` means never read the copies (they are dummies or last frame's). |
+| `buffer(23)` `ShadeWaterParams` (176 B, setFragmentBytes) | Eleven float4s hold `still`, `flow`, `state`, `tune`, `swell`, `swell2`, `swell3`, `rhist`, `mirror`, `far` and `drift`. Read the scene and depth copies only when `state.x` is 1. |
 
 Slot notes: textures 16/17 are M1's shadow map and sky LUT; M2's buffers 17/18/19 (ShadeLook, ShadeGpu, ShadeResources) do
 not collide (buffer vs texture namespaces). Far terrain's own pipelines use buffers 22-28 but rebind shade (and with it
@@ -111,9 +111,16 @@ matrices (w5, w7).
 
 Cost split at native Retina in this worst-case view (~2.6 ms over water off): scene copy ~0.85, waves ~0.8, SSR
 ~0.5, caustics ~0.3, the rest ~0.1. Every item scales with the pixel count, so TAAU at 0.67x (0.45x pixels) brings it to
-~1.2 ms. The shading costs nothing when no water is on screen; the copy (~0.85 ms native) runs whenever a main pass
-uses Sodium's translucent pipeline, i.e. almost every frame. A possible saving: skip it when last frame drew no water
-and no glossy translucent pixels.
+~1.2 ms. In that measurement Sodium triggered the copy (~0.85 ms native) on every switch to translucent terrain in a main pass.
+
+## When the terrain renderer skips capture
+
+`OwnTerrain` checks the current draw list. A meshing worker marks a section as dry only if all four UVs of each
+translucent quad fit a known non-water sprite separated from both water rectangles. The mark belongs to one block atlas
+upload. Water, currents, lake seams, unknown sprites, missing or remapped water rectangles and stale marks all keep
+the copy. Glossy glass and the GI terrain variant also keep it, since glass can use the scene without water nearby.
+If every listed section qualifies, the renderer skips the pass split, both blits, the reflection depth pyramid and the
+water depth pre-pass. The translucent colour draw still runs.
 
 ## M2 integration (done, branch `m2`)
 
@@ -273,9 +280,10 @@ off changes nothing (the window shows the cave's ceiling from the copy).
 
 Fix, `mcopt.shade.water.fogSky` (true, live): the floor is times the openness of the water to the sky,
 max(sky light at the eye, the sky light just above the water's column over the eye) / 15, on the same curve as the eye's
-term (x / (4 - 3x)). `ShadeFrameUpdater.skyAboveWater` scans up the column (32 blocks of water or more: 15, the open sea)
-once a frame under water; `ShadeFrame.waterSkyLight` (CPU only) keeps it. The open sea keeps its floor at any depth; with
-the sky open (15) the factor is exactly 1 and the colour is computed as before.
+term (x / (4 - 3x)). In the Overworld, `ShadeFrameUpdater.skyAboveWater` follows `FluidTags.WATER` from the submerged
+eye to the first non-water block and reads its sky light. A column of water through `level.getMaxY()` counts as open
+sky (15). This distinguishes deep flooded caves from the open sea. The scan runs only when fog or volumetric light
+uses it. Both share `ShadeFrame.waterSkyLight`, cached for the same level, eye block and game tick.
 
 Measured in game on 619ae93 with this change, M1 Max, the mod's default settings (preset Balanced), vanilla textures,
 window 1920x1022 (frame 3840x2044), the key switched between shots of one run (`-Dmcbench.variantShots`, three shots per
@@ -289,8 +297,8 @@ more than 2 levels apart:
 | Pool open to the sky, 31 deep, eye 27.8 down (sky light 0 there) | 26.4 35.2 36.9 | 26.4 35.2 36.9 | 11, 8, 19 | up to 21 |
 | The same pool, eye 1.8 under the surface | red 57.5-71.9 by shot | red 63.6-70.6 | (the surface's animation moves 5.0-7.8 M pixels shot to shot) | |
 
-Under the sealed box's water the frame is now about as dark as the cave seen from above its water. Cost: one column scan
-of at most 32 block lookups a frame, under water only (not timed).
+Under the sealed box's water the frame is now about as dark as the cave seen from above its water. The CPU cost of
+scanning a column on a cache miss has yet to be measured.
 
 In a natural cave the light shafts under water lit the pool as well (the box's roof is in the shadow map, the rock over a
 cave's pool may not be): `mcopt.shade.vl.waterSky` gates them on the same sky light (VL.md, "Under water in a cave's pool").
@@ -480,17 +488,22 @@ refraction 1): a few dots on the brightest edges at 30 s, speckled edges at 120 
 everywhere at 3900 s; refraction 0 removes it.
 
 Fix, `mcopt.shade.water.flowWrap` (live, seconds, 8; rounded to a power of two; 0 = the drift over the whole clock, as
-before) and `mcopt.shade.water.flowFade` (live, 0.25): the drift starts over every period, and the next period's start
-(drift 0) fades in over the period's last quarter, so the waves never jump. `ShadeWater.drift` works it out once a frame on
+before) and `mcopt.shade.water.flowFade` (live, 0.25): the drift starts over every period. The incoming layer fades in
+over the last quarter and reaches zero drift at the wrap. `ShadeWater.drift` works it out once a frame on
 the CPU from the water clock and hands the shader `ShadeWaterParams.drift` (16 bytes, 160 -> 176; `mcwater.m` copies the
 struct as Java packs it): x the shown layer's distance downstream (blocks), y how much further on the next period's start
 sits, z / w their weights. Per pixel the shader then does what the old drift did (`xz - flowDir * drift.x`, in
 `shadeWaterNormal` for the long waves and `shadeWaterDetailIn` for the fine ripples), and only while w > 0 reads each wave
 texture a second time, at `drift.y` blocks further along flowDir. The weights keep one field's spread: two unrelated
 zero-mean fields (slope, height, Laplacian) add in quadrature, so they are (1 - n, n) / sqrt((1 - n)^2 + n^2). Still water
-(flowDir 0) never takes the second read. The shown layer drifts at most 8 x 0.75 x 1.40625 = 8.4 blocks. A power of two
-divides 4096, so the clock's wrap ends a period. With `flowWrap` 0 the shader gets the clock times the speed, the product it
+(flowDir 0) never takes the second read. By default the fade starts after 6 seconds, at about 8.4 blocks
+(8 × 0.75 × 1.40625). The outgoing layer continues to drift up to 11.25 blocks (8 × 1.40625) as its weight falls to zero.
+The period divides 4096, so the clock's wrap ends a period. With `flowWrap` 0 the shader gets the clock times the speed, the product it
 used to take itself.
+
+`WaterFlowScan` tracks currents even with `mcopt.shade.water.falls=0`. That setting controls the waterfall effects.
+With no moving water detected nearby, `SHADE_LEAN_NOFALLS` omits all three second samples. Any current outside the
+scan uses the continuous single-sample clock so that it cannot jump at the wrap of each short period.
 
 A first version took the period and the fade's share and worked the drift out per pixel in the shader (an fmod and a
 smoothstep, the reads held at float precision): with the same pictures it cost every water pixel, still water too

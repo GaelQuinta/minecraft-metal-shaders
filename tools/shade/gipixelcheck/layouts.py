@@ -72,8 +72,8 @@ def struct_body(text, name, c=True):
     return m.group(1) if m else None
 
 
-def unifdef(text, flag):
-    r = subprocess.run(['unifdef', flag], input=text, capture_output=True, text=True)
+def unifdef(text, *flags):
+    r = subprocess.run(['unifdef', *flags], input=text, capture_output=True, text=True)
     return r.stdout
 
 
@@ -93,8 +93,9 @@ look_body = struct_body(look, 'ShadeLook', c=False)
 if look_body is None:
     fails.append('shade_look.metal: no struct ShadeLook')
 else:
-    msl_structs['MslShadeLookGi'] = ('shade_look.metal (MCOPT_GI)', unifdef(look_body, '-DMCOPT_GI'))
-    msl_structs['MslShadeLookOff'] = ('shade_look.metal (no MCOPT_GI)', unifdef(look_body, '-UMCOPT_GI'))
+    msl_structs['MslShadeLookPbr'] = ('shade_look.metal (SHADE_PBR_SSR)', unifdef(look_body, '-UMCOPT_GI', '-DSHADE_PBR_SSR'))
+    msl_structs['MslShadeLookGi'] = ('shade_look.metal (MCOPT_GI)', unifdef(look_body, '-DMCOPT_GI', '-USHADE_PBR_SSR'))
+    msl_structs['MslShadeLookOff'] = ('shade_look.metal (no MCOPT_GI)', unifdef(look_body, '-UMCOPT_GI', '-USHADE_PBR_SSR'))
 for name, path in (('GiPixelParams', 'ptgi_transport_types.metal'), ('GiCell', 'ptgi.metal')):
     body = struct_body(csource.strip_comments(csource.read(os.path.join(SHADE, path))), name, c=False)
     if body is None:
@@ -303,6 +304,8 @@ covered.append(f'GiParams {len(w)} writes')
 sl = java('ShadeLook.java')
 m = re.search(r'public\s+static\s+final\s+int\s+(VIEW_PROJ\s*=.*?);', sl, re.S)
 look_fields = {re.sub('_', '', n).lower(): (n, o) for n, o, _, _ in field.get('MslShadeLookGi', [])}
+for n, o, _, _ in field.get('MslShadeLookPbr', []):
+    look_fields.setdefault(re.sub('_', '', n).lower(), (n, o))
 ALIASES = {'VIEW_PROJ': 'viewProjNoJitter', 'PREV_VIEW_PROJ': 'prevViewProjNoJitter'}
 nlook = 0
 if not m:
@@ -315,14 +318,20 @@ else:
             fails.append(f'ShadeLook.java: {name} = {value} names no field of shade_look.metal\'s ShadeLook')
         elif look_fields[key][1] != int(value):
             fails.append(f'ShadeLook.java: {name} = {value}, shade_look.metal puts {look_fields[key][0]} at {look_fields[key][1]}')
-sm = re.search(r'\bSIZE\s*=\s*[\w.]+\s*\?\s*(\d+)\s*:\s*(\d+)\s*;', sl)
-if not sm:
-    fails.append('ShadeLook.java: no "SIZE = <PTGI> ? <with GI> : <without>"')
-else:
-    for value, s, what in ((sm.group(1), 'MslShadeLookGi', 'with MCOPT_GI'), (sm.group(2), 'MslShadeLookOff', 'without MCOPT_GI')):
+sm3 = re.search(r'\bSIZE\s*=\s*[\w.]+\s*\?\s*(\d+)\s*:\s*[\w.]+\s*\?\s*(\d+)\s*:\s*(\d+)\s*;', sl)
+sm2 = None if sm3 else re.search(r'\bSIZE\s*=\s*[\w.]+\s*\?\s*(\d+)\s*:\s*(\d+)\s*;', sl)
+if sm3:
+    for value, s, what in ((sm3.group(1), 'MslShadeLookPbr', 'with SHADE_PBR_SSR'), (sm3.group(2), 'MslShadeLookGi', 'with MCOPT_GI'), (sm3.group(3), 'MslShadeLookOff', 'without MCOPT_GI/SHADE_PBR_SSR')):
         if int(value) != size.get(s):
             fails.append(f'ShadeLook.java: SIZE {what} is {value}, shade_look.metal\'s ShadeLook is {size.get(s)} bytes')
-covered.append(f'ShadeLook {nlook} offsets and both sizes')
+    covered.append(f'ShadeLook {nlook} offsets and all three sizes')
+elif sm2:
+    for value, s, what in ((sm2.group(1), 'MslShadeLookGi', 'with MCOPT_GI'), (sm2.group(2), 'MslShadeLookOff', 'without MCOPT_GI')):
+        if int(value) != size.get(s):
+            fails.append(f'ShadeLook.java: SIZE {what} is {value}, shade_look.metal\'s ShadeLook is {size.get(s)} bytes')
+    covered.append(f'ShadeLook {nlook} offsets and both sizes')
+else:
+    fails.append('ShadeLook.java: no "SIZE = ... ? ... : ..."')
 
 if VERBOSE:
     for x in skipped:

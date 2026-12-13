@@ -71,8 +71,8 @@ public final class ShadePathGi {
 		if (device == 0) {
 			try {
 				device = (int) Native.DEVICE_SUPPORTED.invokeExact() != 0 ? 1 : -1;
-			} catch (Throwable e) { // (every scene maker asks again natively: an M1 or M2 still gets no scene)
-				device = 1;
+			} catch (Throwable e) {
+				device = -1;
 				System.err.println("[mcopt] Path-traced GI: could not ask the GPU about ray tracing: " + e);
 			}
 			if (device < 0) System.err.println("[mcopt] Path-traced GI unavailable: it needs hardware ray tracing (Apple M3 or newer)");
@@ -188,6 +188,8 @@ public final class ShadePathGi {
 	/** Never throws (it runs inside fail and from the device's and the level's teardown): a release that fails is logged and the rest still run. */
 	public static void close() {
 		failed = false;
+		quiet = false;
+		quietLevel = null;
 		if (world == null) return;
 		world = null;
 		running = false;

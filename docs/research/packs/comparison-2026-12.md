@@ -1,7 +1,7 @@
 # Other shader packs in December 2026: what they offer, and a suggested roadmap
 
-This note compares Metal Shaders with 17 current Java shader packs. It ends with a suggested order for future work, to
-start a conversation about it: nothing here is decided.
+This note compares Metal Shaders with 19 entries in the source list, counting related editions together and including
+the Euphoria Patches add-on. The roadmap is a proposal for discussion.
 
 **How the comparison was made (2026-12-11).** For most packs, the current release was downloaded from Modrinth and
 its `shaders.properties` and lang files were read: together they list every menu option. Modrinth changelogs, GitHub
@@ -10,8 +10,10 @@ READMEs and documentation fill the gaps. The main sources of each pack are liste
 - Some claims could not be checked against a primary source. Those are marked *(uncertain)*.
 - **Costs are estimates, not measurements.** They are scaled from the M4 numbers in `docs/research/apple-gpu.md` and
   `docs/research/packs/photon-and-permissive.md` (section 6.3). Each item still needs its own before/after timing.
-- **Other packs are reference only** (`docs/shader-bible.md`). Of the packs inspected, only Mellow is permissive (MIT).
-  The others are copyleft, custom or all rights reserved, so this note is about what they do, not about their code.
+- **Other packs are references for design.** [Mellow](https://modrinth.com/shader/mellow) is MIT-licensed. Our
+  [source policy](../../shader-bible.md#8-licensing-what-code-may-be-adapted-and-the-attribution-required) limits reuse
+  to specific approved sources and revisions. Mellow is outside that list. For Photon, the policy covers only
+  approved files from MIT snapshot `26c2906e`.
 
 ## Where we stand
 
@@ -32,8 +34,10 @@ Strengths that no pack running on Iris matches on a Mac:
   - gem sparkles and the glowing ores volume;
   - cave look and cave air;
   - storm skies tied to coherent weather;
-  - rainbows over far land;
-  - self-lit mobs and the glow squid.
+  - rainbows over far land.
+
+  [PR #122](https://github.com/GaelQuinta/minecraft-metal-shaders/pull/122) proposes preserving glowing mobs' own
+  colours and adding a separate look for the glow squid. Those changes were pending at the time of this comparison.
 - **Water** on a par with the best packs: waves and swell, caustics, refraction, foam, waterfalls, reflected clouds,
   torch caustics.
 
@@ -44,14 +48,14 @@ Strengths that no pack running on Iris matches on a Mac:
 | Area | Metal Shaders | Photon | Eclipse | Complementary | Others worth noting |
 |---|---|---|---|---|---|
 | Physical sky, aurora, Milky Way, rainbows | ✓ | ✓ | ✓, plus a real moon orbit with eclipses | ✓ | Alpha Piscium: real constellations |
-| Cloud types | cumulus, altocumulus, cirrus, storm | **6 named types, a different sky each day** | 4 layers; lightning lights the clouds | planar and volumetric | Nostalgia: shaped from the cloud texture |
+| Cloud types | cumulus, altocumulus, cirrus, storm, daily humidity variation | **6 named types, a different sky each day** | 4 layers; lightning lights the clouds | planar and volumetric | Nostalgia: shaped from the cloud texture |
 | Soft and coloured shadows | ✓ | ✓, plus screen-space shadows | ✓, plus a flashlight | ✓ | Rethinking Voxels: sharp block-light shadows |
-| Ambient occlusion | vanilla's only (traced on M3+) | SSAO / GTAO | from Bliss | SSAO | Bliss, Noble: ray-traced AO |
+| Ambient occlusion | vanilla AO, labPBR material AO, traced AO on M3+ | SSAO / GTAO | from Bliss | SSAO | Bliss, Noble: ray-traced AO |
 | Coloured block light | ✓ (volume) | ✓ (voxels) | ✓ (flood fill) | ✓ (voxels; items and mobs too) | |
-| Global illumination | path traced, M3+ only | only with Photonics | ✗ | ✗ | Kappa, Alpha Piscium: screen-space GI |
-| labPBR | normal, specular, emission | full, **POM** | full | full | |
+| Global illumination | path traced, M3+ only | with Photonics | screen-space GI and Photonics support | ✗ | Kappa, Alpha Piscium: screen-space GI |
+| labPBR | normal, AO, specular, emission | full, **POM** | full | full | |
 | Built-in materials for vanilla blocks | traced path only | ~ | ~ | **its signature** | |
-| Reflections on rough surfaces | water and glass only (#110 adds labPBR SSR) | ✓ | ✓ | ✓ (through voxels) | |
+| Reflections on rough surfaces | roughness-aware labPBR environment reflections, optional screen reflections in #110 | ✓ | ✓ | ✓ (through voxels) | |
 | Rain, puddles, ripples | ✓ | ✓, plus sandstorms | ✓, plus snow and sand storms | ✓ | |
 | Water that reacts to the player | ✗ | ✗ | **✓** | ✗ | Rethinking Voxels |
 | Foliage | waving, plants make way | ✓ | **generated grass blades** | ✓ | |
@@ -61,15 +65,15 @@ Strengths that no pack running on Iris matches on a Mac:
 | Far terrain | Distant Horizons | DH, Voxy | DH, Voxy | DH | |
 | Seasons | ✗ | ✗ | ✓ | with Euphoria | Bliss |
 
-Features found in three packs or more ("table stakes") that we lack:
+Features found in three packs or more that we could add or extend:
 - GTAO/SSAO;
-- reflections on rough labPBR surfaces;
+- screen-space detail in rough labPBR reflections (opt-in in #110);
 - POM;
 - built-in materials in the raster path;
 - screen-space contact shadows;
 - lens flare and chromatic aberration;
 - biome atmospheres;
-- daily weather variety in the clouds.
+- more cloud shapes and biome-specific weather on top of `CloudWeather`'s daily humidity, warmth and wind.
 
 ## A suggested roadmap
 
@@ -89,17 +93,17 @@ The "Already in progress" column lists open work that the item touches.
 |---|---|---|---|---|
 | 1 | GTAO, half resolution with temporal accumulation | The largest gap: corners and interiors look flat without M3. Its bent normals can also aim the sky light. About 0.10–0.25 ms on an M4 (estimate). | light | |
 | 2 | Built-in materials for vanilla blocks in the raster path | Specular on polished stone, metal and ice without a resource pack. The table exists in the traced path (`ptgi_surface_defaults.metal`). | light | |
-| 3 | Reflections on rough labPBR surfaces | Most labPBR surfaces are rough. Full-screen SSR measured 6.1 ms native on an M4; on reflective pixels only, about 0.3–0.5 ms. On a base M1, smooth and wet surfaces only. | moderate | #110 |
+| 3 | Screen reflections on rough labPBR surfaces | A [synthetic M4 benchmark](../apple-gpu.md) measured 6.1 ms for 16 full-screen SSR steps at native resolution. The 0.3–0.5 ms estimate for selected pixels needs an in-game measurement of #110. | moderate | #110 |
 | 4 | POM for labPBR, with self-shadowing | In every major pack that reads labPBR. Needs a distance limit. | moderate | |
 | 5 | Screen-space contact shadows | Small details, and beyond the shadow map's reach. | moderate | |
 | 6 | Lens flare and chromatic aberration | Cheap post effects that nearly every pack offers. | light | |
-| 7 | Distant Horizons 3.4 | DH 3.4 changed its data layout; today the shaders fall back to vanilla with it. | light | #117, #112 |
+| 7 | Distant Horizons 3.4 | DH 3.4 changed the LOD data layout. The 26.4 port handles the new format. The 26.3 integration targets 3.4.0 and 3.4.1 alongside 3.3.3 and 3.3.4. | light | #117, #112 |
 
 ### Tier 2: visible differentiators, building on what exists
 
 | # | Feature | Notes | M1 |
 |---|---|---|---|
-| 8 | More cloud types and a different sky each day, by biome | Congestus, cumulonimbus, noctilucent, cirrocumulus. Photon's signature; the coherent-weather work is the base. The planar types are cheap, the tall ones need more march steps. | moderate |
+| 8 | More cloud types by biome | Build on the daily variation in `CloudWeather` with congestus, cumulonimbus, noctilucent and cirrocumulus clouds. The taller types need more march steps. | moderate |
 | 9 | Biome atmospheres; lightning lighting the clouds | Sandstorms, snowstorms, humid jungles and swamps, mostly fog colour and density. | light |
 | 10 | Water that reacts to the player | A small height simulation around the player, as in Eclipse. | light |
 | 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | All in the sky pass or as particles. | light |
@@ -136,7 +140,9 @@ path.
   https://raw.githubusercontent.com/sixthsurge/photon/main/shaders/shaders.properties
 - **Eclipse** (Merlin1809, GitHub only). An edit of Bliss, not a Photon derivative. Moon orbit with real eclipses;
   generated grass; water that reacts to the player; four cloud layers; lightning that lights the clouds; flashlight.
-  https://github.com/Merlin1809/Eclipse-Shader. The Modrinth project named "Eclipse" (`eclipseshaders`) is an unrelated
+  The [project README](https://github.com/Merlin1809/Eclipse-Shader) lists Photonics support and the
+  [shader settings](https://github.com/Merlin1809/Eclipse-Shader/blob/Unstable/shaders/shaders.properties) include a
+  screen-space GI mode. The Modrinth project named "Eclipse" (`eclipseshaders`) is an unrelated
   low-end pack.
 - **Complementary Reimagined / Unbound** (EminGT, r5.10, 2026-12). Hand-made materials for nearly every vanilla block;
   voxel coloured light from blocks, dropped items and mobs; reflections traced through the light voxels; pixelated
@@ -171,7 +177,7 @@ path.
     https://modrinth.com/shader/alpha-piscium
   - **Luster:** a Photon base with screen-space path tracing; lists Apple support through GLA.
     https://modrinth.com/shader/luster-shaders
-  - **Steadfast:** very cheap by design; Apple Silicon support.
+  - **[Steadfast](https://modrinth.com/shader/steadfast-shaders)** targets low GPU cost and supports Apple Silicon.
 - **Ecosystem.**
   - Iris features (compute, SSBOs, custom images, Distant Horizons programs, the `voxy.json` contract):
     https://raw.githubusercontent.com/IrisShaders/ShaderDoc/master/iris-features.md
