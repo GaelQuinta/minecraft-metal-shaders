@@ -1178,7 +1178,7 @@ static inline float3 shadeBowColour(float t) {
 	return c * (smoothstep(0.0, 0.12, t) * smoothstep(1.0, 0.93, t));
 }
 static inline float4 shadeBowProfile(float t, constant ShadeLook &L) {
-	if (L.rainbow.x <= 0.5) return float4(shadeBowColour(t), 0.0);
+	if ((int(L.rainbow.x) & 1) == 0) return float4(shadeBowColour(t), 0.0);
 	// Overlap the channel responses across the band, like a spectrum blurred by a spread of drop sizes. The weaker
 	// red response at the inner end gives violet as it overlaps blue.
 	float r = shadeBowBand((t - 0.88) / 0.47), v = shadeBowBand((t - 0.08) / 0.29);
@@ -1199,15 +1199,41 @@ static inline float shadeRainbowCos(float3 dir, constant ShadeFrame &f, constant
 static inline float4 shadeRainbowRings(float a, constant ShadeLook &L) {
 	float t1 = (a - 39.6) / 3.2, t2 = (54.6 - a) / 4.4;
 	if (t1 > 0.0 && t1 < 1.0) return shadeBowProfile(t1, L);
-	if (t2 > 0.0 && t2 < 1.0) return shadeBowProfile(t2, L) * SHADE_RAINBOW_SECOND;
+	if (t2 > 0.0 && t2 < 1.0) {
+		int loss = (int(L.rainbow.x) >> 1) & 511;
+		if (loss == 511) return float4(0.0);
+		return shadeBowProfile(t2, L) * (SHADE_RAINBOW_SECOND * (1.0 - float(loss) / 511.0));
+	}
 	return float4(0.0);
 }
-static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L) {
+static inline float shadeRainbowFeet(constant ShadeLook &L) {
+	return float((int(L.rainbow.x) >> 10) & 127) * 0.01;
+}
+// Meet the existing curtain at nine degrees. Carry a trace through the horizon for views down from a hill.
+static inline float shadeRainbowHeight(float dy) {
+	return smoothstep(-0.03, 0.16, dy);
+}
+// Direct sunlight on the visible part of the shower. Project the ray once, as for the light shafts.
+// Sample the middle of each third, stopping at the cloud ceiling or the first opaque surface.
+static inline float shadeRainbowSun(float3 dir, float showerEnd, constant ShadeLook &L, constant ShadeResources *R) {
+	int shadows = int(L.rainbow.x) >> 17;
+	if (shadows == 0 || L.clouds0.z <= 0.0 || R == nullptr) return 1.0;
+	float near = L.rainbow.z;
+	float step = near * (min(showerEnd, SHADE_RAINBOW_FAR) - 1.0) / 3.0;
+	ShadeCloudRay ray = shadeCloudRay(dir, L);
+	float sun = shadeCloudShadowRay(ray, near + 0.5 * step, L, R->cloudShadow)
+		+ shadeCloudShadowRay(ray, near + 1.5 * step, L, R->cloudShadow)
+		+ shadeCloudShadowRay(ray, near + 2.5 * step, L, R->cloudShadow);
+	return mix(1.0, sun / 3.0, float(shadows) * 0.01);
+}
+static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, constant ShadeFrame &f, constant ShadeLook &L,
+		constant ShadeResources &R) {
 	float c = shadeRainbowCos(dir, f, L);
 	if (dir.y <= -0.2 || f.lightDirWorld.w < 0.5 || c < 0.17) return float4(0.0); // by day only
 	// the drops the eye reaches under the clouds: fewer where the clouds' base is nearer than the shower; and down to the land
 	// that hides the bow's feet (from a hill the sky shows below the horizon)
-	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, L.user6.w / max(dir.y, 1e-3));
+	float showerEnd = L.user6.w / max(dir.y, 1e-3);
+	float reach = smoothstep(-0.2, -0.03, dir.y) * smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd);
 	// the curtain: within 55 degrees of the point opposite the sun (none past 80), thinner with the height, and rising out of
 	// the horizon's haze (whole from 9 degrees up: the far land fades into that haze, and stood out white against a curtain
 	// that reached down to it)
@@ -1216,11 +1242,16 @@ static __attribute__((noinline)) float4 shadeRainbow(float3 dir, float3 sky, con
 	float3 light = mix(f.ambientSky.rgb, float3(shadeLuma(f.ambientSky.rgb)), 0.5) * (SHADE_RAINBOW_GREY * dark);
 	// the bow: 55 .. 39 degrees, .. 15.6 with the veil inside
 	if (c < 0.574 || c > 0.963) return float4(light, dark);
+	float feet = shadeRainbowFeet(L);
+	if (feet > 0.0) reach *= mix(1.0, shadeRainbowHeight(dir.y), feet);
 	float a = acos(c) * 57.29578;
 	float4 rings = shadeRainbowRings(a, L);
+	// The grey curtain remains under a cloud. Only the rings, their colour correction and the inner veil need sun.
+	if (reach <= 0.0 || (a >= 42.8 && !any(rings.rgb > 0.0))) return float4(light, dark);
+	reach *= shadeRainbowSun(dir, showerEnd, L, &R);
 	float3 bow = rings.rgb;
 	float veil = saturate(1.0 - (39.6 - a) / 24.0);
-	if (L.rainbow.x > 0.5) {
+	if ((int(L.rainbow.x) & 1) != 0) {
 		bow += SHADE_RAINBOW_VEIL * veil * veil * (1.0 - smoothstep(39.0, 41.1, a));
 		// Red light over a blue sky reads pink. At the red lobe only, trim the blue above green in the light behind
 		// the curtain. With a grey or warm background there is no blue excess to take away.
@@ -1252,8 +1283,16 @@ static __attribute__((noinline)) float3 shadeRainInscatter(float3 p, constant Sh
 	float d = d2 * invDist;
 	float showerEnd = min(d / max(near, 1e-3), L.user6.w / max(dir.y, 1e-3));
 	float reach = smoothstep(1.0, SHADE_RAINBOW_FAR, showerEnd) * smoothstep(-0.2, -0.03, dir.y) * smoothstep(96.0, 192.0, d);
+	// The feet over land fade with the height alone, the same curve as the sky's. Kept this small on purpose: this function
+	// runs on every land pixel inside the bow, and with the aerial perspective and the cloud shadow taps compiled in, the
+	// land's bow cost 3.9 ms more a frame even with both keys at 0 (registers, not work; shore pose, M1 Max, 2560x1440 at
+	// 0.8). Noinline helpers for them were worse (+1.5 ms on all terrain). So the cloud shadows dim the sky's bow only.
+	float feet = shadeRainbowFeet(L);
+	if (feet > 0.0) reach *= mix(1.0, shadeRainbowHeight(dir.y), feet);
 	if (reach <= 0.0) return float3(0.0);
 	float3 bow = shadeRainbowRings(acos(c) * 57.29578, L).rgb;
+	if (!any(bow > 0.0)) return float3(0.0);
+
 	return f.sunColor.rgb * bow * (0.55 * SHADE_RAINBOW_GAIN * L.user6.x * L.rainbow.y * reach * shadeAirSun(L));
 }
 static inline float3 shadeRainbowFog(float3 radiance, float3 p, constant ShadeFrame &f, constant ShadeLook &L) {

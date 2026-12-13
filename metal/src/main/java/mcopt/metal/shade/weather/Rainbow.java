@@ -54,6 +54,11 @@ public final class Rainbow {
 	 */
 	private static float placeX, placeY, lastSunX = Float.NaN;
 	private static boolean placed;
+	/** The first drop in the global rain level marks a clearing, even where the local biome is dry. */
+	private static float lastRain;
+	private static long clearingHour = Long.MIN_VALUE;
+	/** Independent chance and brightness bits, held while the bow shows even across a jump of the sun. */
+	private static long placementDraw;
 	static final float SUN_JUMP = 0.02f;
 
 	private Rainbow() {}
@@ -63,8 +68,15 @@ public final class Rainbow {
 	 * rain); coverage: the sky's (CloudWeather; above 1 = the rain's deck), NaN where these clouds don't draw; sunY: the sine of
 	 * the sun's elevation, sunX: its direction along the world's x (ShadeFrame.sunDir); open: the camera is in the overworld's
 	 * open air (not under water, in lava or in powder snow); snap: forget the shower (world load, dimension change, a long pause).
+	 * dayTicks: the world's clock including whole days. worldRain: the server's rain level before biome and camera effects.
 	 */
-	public static void step(float dt, float rain, float coverage, float sunX, float sunY, boolean open, boolean snap) {
+	public static void step(float dt, float rain, float coverage, float sunX, float sunY, boolean open, boolean snap,
+			long dayTicks, float worldRain) {
+		// The ramp starts before the local shower clears. Keep its first falling tick through the whole dry spell.
+		if (snap || worldRain > lastRain) clearingHour = Long.MIN_VALUE;
+		else if (worldRain < lastRain && clearingHour == Long.MIN_VALUE) clearingHour = Math.floorDiv(dayTicks, 1000L);
+		lastRain = worldRain;
+
 		rain = Math.min(Math.max(rain, 0f), 1f);
 		float s = Math.max(dt, 0f);
 		if (snap) shower = 0f;
@@ -74,9 +86,12 @@ public final class Rainbow {
 		float clouds = Float.isNaN(coverage) ? 1f : 1f - smoothstep(OPEN_COVER, CLOSED_COVER, coverage);
 		float v = open ? smoothstep(0f, 0.5f, shower) * (1f - rain) * clouds * sun : 0f;
 		strength = v < 0.004f ? 0f : v; // (exactly none below what can be seen: the sky skips the bow's code)
-		if (strength <= 0f || Math.abs(sunX - lastSunX) > SUN_JUMP) placed = false;
+		boolean jumped = Math.abs(sunX - lastSunX) > SUN_JUMP;
 		lastSunX = sunX;
-		if (strength > 0f && !placed) {
+		if (strength <= 0f) placed = false;
+		else if (!placed || jumped) {
+			// Without an observed clearing (late join or an early local break), use the current world hour.
+			if (!placed) placementDraw = draw(clearingHour == Long.MIN_VALUE ? Math.floorDiv(dayTicks, 1000L) : clearingHour);
 			placeY = Math.min(height(sunX), PLACE_SUN);
 			placeX = Math.copySign((float) Math.sqrt(1f - placeY * placeY), sunX);
 			placed = true;
@@ -88,14 +103,37 @@ public final class Rainbow {
 		return strength;
 	}
 
+	private static float primary() {
+		float forced = Live.f("mcopt.shade.rainbow", -1f, -1f, 1f);
+		return forced >= 0f ? forced : strength;
+	}
+
 	/**
 	 * The bow as the look packs it (ShadeLook.user6.x): its strength times the player's amount (mcopt.shade.user.rainbow, live,
 	 * 1; 0 = no rainbows). mcopt.shade.rainbow (live, -1 = from the weather): this strength whatever the weather, while the sun
 	 * shines (look development and shots).
 	 */
 	public static float amount() {
-		float forced = Live.f("mcopt.shade.rainbow", -1f, -1f, 1f);
-		return (forced >= 0f ? forced : strength) * Live.f("mcopt.shade.user.rainbow", 1f, 0f, 2f);
+		return primary() * Live.f("mcopt.shade.user.rainbow", 1f, 0f, 2f);
+	}
+
+	/** One SplitMix64 draw. The shot override can reproduce it without a generator or any frame state. */
+	private static long draw(long seed) {
+		long z = seed + 0x9e3779b97f4a7c15L;
+		z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+		z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+		return z ^ (z >>> 31);
+	}
+
+	/** Fraction of the usual secondary. Its contrast falls faster than the primary as the shower fades. */
+	public static float secondary() {
+		float chance = Live.f("mcopt.shade.rainbow.secondChance", 1f, 0f, 1f);
+		int seed = Live.i("mcopt.shade.rainbow.seed", -1);
+		if (chance == 1f) return 1f; // original double bow, even in a faint shower
+		long bits = seed >= 0 ? draw(seed) : placed ? placementDraw : draw(0);
+		if ((bits >>> 40) * 0x1p-24f >= chance) return 0f;
+		float v = primary();
+		return (0.5f + (bits & 0xffffff) * 0x1p-25f) * v * v;
 	}
 
 	/**

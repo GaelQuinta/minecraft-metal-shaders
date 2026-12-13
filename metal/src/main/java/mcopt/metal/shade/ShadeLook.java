@@ -17,6 +17,7 @@ package mcopt.metal.shade;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import mcopt.metal.shade.weather.Rainbow;
 import org.joml.Matrix4f;
 
 /**
@@ -510,10 +511,13 @@ public final class ShadeLook {
 		// over the clouds; all of the bow where these clouds don't draw, and with the key at 0)
 		float bowBase = mcopt.metal.shade.clouds.ShadeClouds.layerBase(), bowNear = Live.f("mcopt.shade.rainbowNear", 60f, 0f, 1e6f);
 		float bowReach = Float.isNaN(bowBase) || bowNear <= 0f ? 1e6f : Math.max(bowBase - (float) f.cameraY, 0f) / bowNear;
-		put4(b, USER6, mcopt.metal.shade.weather.Rainbow.amount(), mcopt.metal.shade.weather.Rainbow.placeX(f.sunDir.x),
-			mcopt.metal.shade.weather.Rainbow.placeY(f.sunDir.x), bowReach);
-		// (rainbow) live controls in the old, unread sunArt slot: colours, land strength, the shower's near edge in blocks
-		put4(b, RAINBOW, Live.i("mcopt.shade.rainbowColours", 1) == 1 ? 1f : 0f, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
+		put4(b, USER6, Rainbow.amount(), Rainbow.placeX(f.sunDir.x), Rainbow.placeY(f.sunDir.x), bowReach);
+		// Exact integer in rainbow.x: colour bit, 9-bit secondary loss and two 7-bit percentages.
+		int bow = Live.i("mcopt.shade.rainbowColours", 1) == 1 ? 1 : 0;
+		bow |= Math.round((1f - Rainbow.secondary()) * 511f) << 1;
+		bow |= Math.round(Live.f("mcopt.shade.rainbow.feet", 0f, 0f, 1f) * 100f) << 10;
+		bow |= Math.round(Live.f("mcopt.shade.rainbow.shadows", 0f, 0f, 1f) * 100f) << 17;
+		put4(b, RAINBOW, bow, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
 		float skyRain = f.skyRain(), fogRain = f.fogRain();
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * skyRain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);

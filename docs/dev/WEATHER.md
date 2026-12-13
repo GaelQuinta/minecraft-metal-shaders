@@ -52,6 +52,144 @@ are M2.1's (the weather prelude is empty), and `mcopt.shade=false` is upstream.
 | **Coloured shadows** | The shadow pass draws Sodium's translucent terrain (stained glass and panes, ice, slime, honey, water) of the **near cascade** into a tint map (RGBA16F, 1024² default, 2048² on ultra): rgb = the light they let through (MIN blend), a = the light depth of the one nearest the light (MAX blend). Receivers more than a quarter block below it take the tint on their direct light. Water casters let through ~2 blocks of the biome water's absorption (deeper floors stay bluish-green). |
 | **Water caustics** | Not in the shadow pass: M2's water module already draws physically based caustics (the refracted sun's inverse Jacobian) on the bottom seen through the surface (`mcopt.shade.caustics`, water.metal). A tint-map pattern was tried (2026-10-07) and dropped because it would double them. |
 
+## Rainbow after rain · #131
+
+The Rainbow row above describes the default picture. The three controls beside Rainbow in Weather are live
+percentages. The table gives the property values.
+
+| Property | Default | Suggested | Menu |
+|---|---:|---:|---|
+| `mcopt.shade.rainbow.secondChance` | 1 | 0.4 | Double rainbow |
+| `mcopt.shade.rainbow.feet` | 0 | 0.8 | Rainbow fade |
+| `mcopt.shade.rainbow.shadows` | 0 | 0.4 | Rainbow shadows |
+
+At byte 272, `ShadeLook.rainbow.x` still packs an exact integer. Bit 0 selects the colour profile, bits 1–9
+hold the secondary loss in 511 steps and bits 10–16 and 17–23 hold the two dimming amounts in whole percent.
+The largest word is 13,210,623. With defaults the word is still 0 or 1. No uniform grew or gained a binding.
+
+### Secondary bow
+
+At 100% the original reversed secondary always has 0.2 of the primary's gain. At 0% it disappears. In between,
+two separate 24-bit parts of one SplitMix64 draw decide whether it appears and how bright it is. A hit gives
+50–100% of the old gain times the square of the primary strength before the menu multiplier. The chance slider
+retests the same draw. `mcopt.shade.rainbow.seed` (development, default −1) accepts a non-negative integer to
+repeat a draw for shots.
+
+`ShadeFrameUpdater` passes the current global rain level (`getRainLevel(1f)`) and absolute world clock
+(`getDefaultClockTime()`) into `Rainbow.step`. The first decrease in global rain records the world hour
+(`floor(ticks / 1000)`, including whole days). Rising rain arms the next clearing. Local rain and cloud cover
+still decide when the bow forms. Placement uses the recorded hour and holds the draw through the fade, even if
+a clock jump moves the arc. Without an observed clearing, placement uses its own world hour. A late join or a
+reset can lose the shower altogether. An early local break, joining during the rain ramp or clock skew at an
+hour boundary can give different draws. Clearings in the same hour repeat the draw.
+
+At 40%, `RainbowCheck` found 4,071 hits in 10,000 showers at t10500 on successive days. On hits the mean
+secondary gain was 15.00% of the primary at full strength, 3.75% at half and 0.94% at a quarter. The multiplier
+held for 300 one-second updates per shower. In 2,000 paired simulations at 24 and 120 fps, with 60 and 32 s
+of rain and local breaks 12 and 72 s after clearing began, all 2,000 results agreed. With two ticks of skew,
+1,997 agreed including brightness and 1,998 agreed on presence. These tests compare the draw at equal primary
+strength. Actual visibility still depends on local conditions.
+
+### Fade near the horizon
+
+At 100%, `smoothstep(-0.03, 0.16, dir.y)` takes the light from zero about 1.7° below the horizon to full
+just over 9° above it. Both bows, the red correction and the veil follow this curve. The grey curtain has
+its own falloff. Over native and Distant Horizons terrain the ring follows the same curve and nothing else: an
+aerial blend to the middle of the shower cost too much there (see the GPU time below). The 96–192 block distance
+ramp stays. **Limit** — the fade follows
+elevation. Above about 9° a bow in front of a tall, nearby mountain face can still lie on it at full strength.
+
+In the earlier shore test, a full fade nearly erased the foot below the horizon. At 80% enough remained to
+follow the arc over land. Mean display luma added above the curtain along the primary's green band follows.
+
+| Elevation | 12° | 10° | 8° | 6° | 4° | 2° | 0° | −2° |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Shore, default | 31.23 | 30.98 | 24.40 | 25.63 | 23.26 | 22.76 | 21.10 | 24.20 |
+| Shore, fade 0.8 | 31.27 | 30.98 | 23.96 | 21.41 | 15.25 | 10.22 | 5.87 | 5.61 |
+
+### Cloud shadows
+
+The shadow slider controls how much light a fully shadowed drop loses. `shadeRainbowSun` mixes 1 with the
+mean sunlight at the midpoints of three equal sections of the visible shower (normally 80, 120 and 160
+blocks). The result multiplies the rings, colour correction and veil. The ambient curtain stays. At zero,
+without a map or with cloud shadows off, the factor is 1. Only the sky's bow is dimmed: the ring over land
+keeps its light, because the taps cost too much in the terrain shaders (see the GPU time below). At the
+recommended 40% the difference is a fifth of a faint ring, and at the poses above it was not visible.
+
+`CloudParams` projects each drop along the light onto the cloud layer. The horizontal offset is the height
+to the reference plane times `light.xz / max(light.y, 0.05)`. `shadeCloudRay` computes the map coordinates
+along the view ray once and `shadeCloudShadowRay` samples them at the three distances. This accounts for a
+low sun shining under a cloud edge. The map's own strength (0.8 here), low-sun, map-edge and height fades
+still apply. A gap narrower than the sample spacing can be missed.
+
+### Measurements
+
+Apple M1 Max, balanced, 2560×1440, fixed scale 0.8, HDR, 8 chunks, Distant Horizons 3.3.4. Each comparison
+switched live settings in one launch at fixed exposure with clouds held still.
+
+| Pose | Time | x, y, z, yaw, pitch |
+|---|---:|---|
+| Hill | 10500 | 1494.797, 110, −1327.633, −100, −13 |
+| Shore | 1500 | 1795, 74, −1365, 107, −8 |
+| River | 10500 | 1433.564, 77, −1183.948, −104, −8 |
+
+A temporary comparison build could select the original bow functions from `2f46cbc7` or keep just the grey
+curtain. At 75% coverage, across both rings in all three views, mean luma differed from the
+original by less than 0.015 levels with defaults, unset or explicit. Repeating the original shifted it
+by up to 0.027. The 95th percentile absolute channel difference was one level in every case.
+
+For each coverage a separate launch fixed `mcopt.shade.clouds.coverage`. Stills used the bow override with
+`1 − smoothstep(0.70, 0.98, coverage)`, the coverage fade for a full shower memory, low sun and no remaining
+local rain. Foot fade was off. Measured light is mean added display luma (0–255) over the matching curtain-only
+frame, across the primary ring (about 39.6–42.8° radius, elevation above −3°). Off averages two controls.
+Each percentage compares the three-pose mean to off within the same launch.
+
+| Coverage | Bow gain | Off | Shadows 40% | Shadows 60% | Shadows 100% |
+|---|---:|---:|---:|---:|---:|
+| 75% | 0.916 | 14.303 | 11.659 (82%) | 10.094 (71%) | 6.447 (45%) |
+| 85% | 0.447 | 7.044 | 5.482 (78%) | 4.577 (65%) | 2.606 (37%) |
+| 95% | 0.032 | 0.447 | 0.347 (78%) | 0.284 (63%) | 0.147 (33%) |
+
+**40%** kept a continuous arc at 75% and 85% coverage. At 85% the green band at the shore, 2–8° above
+the horizon, kept 76% on one side and 95% on the other. At the hill, 40% kept 73% of the primary, 60%
+kept 57% and full shadows left only 24%, a few faint patches. At 95% coverage **no setting gave a clear bow**.
+Even with shadows off the mean signal was under half a display level. Forcing full brightness at the same
+coverages, 40% shadows retained 82%, 80% and 79%. Keep the projected lookup. The early fade at 95% comes
+from the weather curve, which stays unchanged.
+
+### GPU time
+
+The cost of a bow is measured as the difference between phases with a bow and phases with none
+(`mcopt.shade.rainbow=0`) in one launch: shore pose above, 0.60 coverage, clouds frozen, exposure fixed, VSync off,
+unlimited frame rate, phases of 6 s in the order bow / none / bow / none / land0 / bow / none / land0, where land0 is
+`mcopt.shade.rainbowLand=0` (the sky's bow only). One jar per launch, `gpuMsPerFrame`. Main's jar in its own launches
+is the reference. Toggling a key inside the new jar can't see a cost that the new code adds with the key at 0, and
+that is what happened first:
+
+| Jar | Launches | bow − none, ms | land0 − none, ms |
+|---|---:|---|---|
+| main 2f46cbc7 | 6 | 0.71, 0.71, 0.73, 0.74, 0.73, 0.76 | 0.00 .. 0.02 |
+| first version, defaults | 1 | 4.60 | 0.06 |
+| first version without the shadow taps on land | 1 | 2.71 | 0.07 |
+| first version without the land feet | 1 | 1.82 | 0.06 |
+| first version without either | 1 | 0.71 | 0.05 |
+| both in noinline helpers, defaults | 3 | 5.05 .. 5.15 (and 1.5 more with no bow) | 0.01 .. 0.06 |
+| land feet = height × the fog's exponential | 3 | 1.02 .. 1.05 | 0.06 .. 0.07 |
+| **final (land feet = height only), defaults** | 3 | **0.67, 0.70, 0.70** | 0.04 .. 0.06 |
+| **final, all three at the recommended values** | 2 | **0.72, 0.72** | 0.08 |
+
+The land's ring runs in a noinline function on every terrain pixel inside the bow beyond 96 blocks. Code compiled
+into it costs time even where it never runs, because the function's registers rise (the shadow taps and the aerial
+blend with its cave and haze terms). In helpers of their own it was worse, and the frame with no bow also got
+slower. So the final land path has only the height fade, one smoothstep. The terrain shaders are unchanged from
+main, and the cloud shadows act only in the sky, where the bow is drawn once per pixel of sky. With the defaults
+and with the recommended values a bow costs what it costs on main, within 0.05 ms. With no bow every frame
+matched main (10.4–10.6 ms in all launches).
+
+The shots of the three poses at the recommended values, the first version against the final one in separate
+launches, gave the same added light along the bow (mean within 0.05 levels; the per-pixel difference was the
+size of the difference between two shots of one launch).
+
 ## Flags (system properties or config/mcopt.properties; read once at startup)
 
 | Flag | Default | |
