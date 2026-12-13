@@ -78,7 +78,7 @@ struct ShadeLook {
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
 	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)
 	float4 user0;         // 1024 x soft shadows' sun radius (rad), y vignette strength (0.12), z leaves' / plants' light through them, w glowing blocks
-	float4 user1;         // 1040 x Distant Horizons' far water reflection strength, y its screen-space part on (1) / off (0), z foam, w refraction
+	float4 user1;         // 1040 x Distant Horizons' far water reflection strength, y bit 0 its screen-space part on / off, bits 1-5 the DH seam flags (ShadeLook.dhFlags, shadeDh), z foam, w refraction
 	float4 user2;         // 1056 x the sun's glint on water, y beacon radiance multiplier, z (cand. 6) Distant Horizons' sea swell, w its mirrored share
 	float4 user3;         // 1072 x Natural lighting daylight strength 0..2 (0 = Current, 1 = original Natural), y signed normal strength (negative flips Y), z specular, w emission (0 without PBR)
 	float4 user4;         // 1088 (1.2.9) x 1 = the haze and mist over the sky too, up to the border fog's radius (mcopt.shade.skyHaze; shade_post.metal shadeHazeSkyEnd), y > 0 = Minecraft's own sun texture instead of the sky's disc, at this HDR gain (issue #67, mcopt.shade.sun=false, mcopt.shade.sunTexGain; celestial.fs.metal), z the border fog's clouds behind terrain: 0 late ramp, 1 from the fog's start, 2 late only toward a low sun (mcopt.shade.clouds.fogBlend), w the mist's sunlit part's multiple-scattering gain (mcopt.shade.mistSun, 1 = before; shadeHazeInscatterFrom)
@@ -131,6 +131,14 @@ struct ShadeLook {
 };
 
 // ShadeLook.tier.y feature bits
+// DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.
+#define SHADE_DH_GRASS 1
+#define SHADE_DH_ABSORPTION 2
+#define SHADE_DH_SHORE 4
+#define SHADE_DH_COVERAGE 8
+#define SHADE_DH_FACES 16
+static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user1.y) >> 1) & bit) != 0; }
+
 #define SHADE_FEATURE_HDR 1        // the world draws into the HDR target (shaders output pre-exposed linear radiance)
 #define SHADE_FEATURE_BLOOM 2
 #define SHADE_FEATURE_AUTO_EXPOSURE 4

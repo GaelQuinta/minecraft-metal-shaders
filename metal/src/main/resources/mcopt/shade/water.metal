@@ -2187,13 +2187,6 @@ static inline float4 shadeSsr(float3 p0, float3 r, float2 pixel, float maxDist, 
 }
 
 // ---- optics -------------------------------------------------------------------------------------------------------------------
-// Schlick's Fresnel for water (n = 1.333, f0 = 0.0204), cosine on the air side.
-static inline float shadeWaterFresnel(float cosT) {
-	float m = 1.0 - saturate(cosT);
-	float m2 = m * m;
-	return 0.0204 + 0.9796 * m2 * m2 * m;
-}
-
 // GGX (Trowbridge-Reitz) specular of the sun or moon off a surface with normal n, viewed along v (camera to point),
 // light from unit l; alpha = roughness^2. Radiance per unit sunColor (irradiance / pi), Smith-correlated visibility.
 static inline float shadeGgxSpec(float3 n, float3 v, float3 l, float alpha) {
@@ -2206,19 +2199,6 @@ static inline float shadeGgxSpec(float3 n, float3 v, float3 l, float alpha) {
 	float vis = 0.5 / max(gv + gl, 1e-5);
 	return 3.14159265 * D * vis * nl * shadeWaterFresnel(dot(h, -v));
 }
-
-// Absorption (1/block) from the biome's water colour (the vertex tint, linear): pure water's red-first absorption plus the
-// tint's own darkness per channel (vanilla's default blue gives clear teal shallows and deep blue; swamp water turns green
-// and murky; warm oceans stay clear cyan).
-static inline float3 shadeWaterSigmaALin(float3 tintLinear) {
-	float3 t = max(tintLinear, float3(0.004));
-	return float3(0.26, 0.07, 0.035) + 0.09 * -log(t);
-}
-static inline float3 shadeWaterSigmaA(half3 tint) {
-	// (2.0.1 opt) exact algebraic simplification: -log(max(pow(tint, 2.2), 0.004)) == -2.2*ln(2)*log2(max(tint, 0.004^(1/2.2)))
-	return float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(tint, half3(0.08138h))));
-}
-#define SHADE_WATER_SIGMA_S 0.022 // scattering (1/block), grey: the blue of deep water comes from absorbing red and green
 
 // A 2D value noise in [0, 1] (smooth, cheap: four hashed lattice corners), for the foam's patches.
 static inline float shadeWaterHash2(float2 c) {
@@ -2949,14 +2929,7 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		bedPoint = w.p + t * bent.path;
 	}
 #endif
-	half3 sigmaA = half3(shadeWaterSigmaA(w.tint));
-	if (w.look != nullptr) {
-		float4 uw = w.look->vl;
-		if (uw.w > 0.0) sigmaA = mix(sigmaA, half3(shadeWaterSigmaALin(uw.rgb)), half(uw.w));
-		float clarity = w.look->grade0.w;
-		if (clarity > 0.0) sigmaA /= half(clarity);
-	}
-	half3 sigmaT = sigmaA + half3(SHADE_WATER_SIGMA_S);
+	half3 sigmaT = shadeWaterExtinction(w.tint, w.look);
 	// (2.0.1 opt) compute Beer-Lambert transmittance BEFORE sampling sceneCopy: over deep ocean or horizon water where no
 	// floor is visible (or transmittance is extinguished to < 2e-4), skip both sceneCopy.sample and caustics completely!
 	half3 tBottom = hasFloor ? exp(-sigmaT * half(min(lView + dy, 512.0))) : half3(0.0h);
@@ -3021,7 +2994,7 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	}
 #endif
 	// light scattered toward the eye inside the water: what reaches a mean depth of ~2 blocks, single-scattering albedo
-	float3 inScatter = w.lit * float3(exp(-sigmaT * 2.0h) * (half3(SHADE_WATER_SIGMA_S) / sigmaT) * 0.8h);
+	float3 inScatter = shadeWaterScatter(w.lit, sigmaT);
 #ifdef MCOPT_GI
 	float3 body = bottom * float3(tBottom) + tracedBottom * float3(tView) + inScatter * float3(1.0h - tView);
 #else

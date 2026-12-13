@@ -667,7 +667,8 @@ public final class ShadeLook {
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
-		put4(b, USER1, ShadeSettings.reflect(), ShadeSettings.ssr() ? 1f : 0f, Live.f(U + "foam", 1f, 0f, 3f), Live.f(U + "refraction", 1f, 0f, 3f));
+		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags
+			Live.f(U + "foam", 1f, 0f, 3f), Live.f(U + "refraction", 1f, 0f, 3f));
 		// user2: x the sun's glint on water (user.glint), y beacon radiance, z (candidate 6) Distant Horizons' sea: the swell's strength
 		// (ShadeWater.dhSwell, 0 = flat), w its share in the mirrored direction (= the near water's mcopt.shade.water.swellRefl)
 		put4(b, USER2, Live.f(U + "glint", 1f, 0f, 3f), Live.f("mcopt.shade.beaconBrightness", 1f, 1f, 8f),
@@ -720,6 +721,16 @@ public final class ShadeLook {
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
 		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
+	}
+
+	/** Live flags in user1.y above its bit 0 (an exact small float), shared by the two terrain libraries and DH's HDR copy (shade_look.metal). */
+	private static int dhFlags() {
+		if (!mcopt.metal.shade.dh.ShadeDh.LIGHT) return 0;
+		boolean water = Live.b("mcopt.shade.dh.water", true);
+		return (Live.b("mcopt.shade.dh.grass", true) ? 1 : 0)
+			| (water && Live.b("mcopt.shade.dh.absorption", true) ? 2 : 0)
+			| (water && Live.b("mcopt.shade.dh.shore", true) ? 4 : 0)
+			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 2) << 3);
 	}
 
 	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */

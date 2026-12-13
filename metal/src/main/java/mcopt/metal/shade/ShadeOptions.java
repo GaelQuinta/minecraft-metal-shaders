@@ -99,6 +99,18 @@ public final class ShadeOptions {
 			new String[] {"16 bloques", "8 bloques", "4 bloques", "2 bloques", "1 bloque"},
 			new String[] {"16 blocks", "8 blocks", "4 blocks", "2 blocks", "1 block"}, () -> 4));
 
+	/** The border between the game's chunks and DH's terrain (ShadeLook.dhFlags, read every frame: they switch at once). */
+	static final List<ShadeOption> DH_EDGE = List.of(
+		toggle("mcopt.shade.dh.grass", "Pasto lejano", "Distant grass",
+			"Da a la hierba de DH la luz del pasto, para que no se vea más clara y lisa que la de los chunks cercanos.",
+			"Gives DH's grass the light of real grass, so it doesn't look paler and flatter than in nearby chunks.", true),
+		toggle("mcopt.shade.dh.absorption", "Profundidad del agua lejana", "Distant water depth",
+			"El agua de DH se oscurece según la profundidad real de su fondo, como el agua cercana.",
+			"DH's water darkens with the real depth of its bed, like nearby water.", true),
+		toggle("mcopt.shade.dh.shore", "Borde del agua cercana", "Near water's edge",
+			"Donde el agua cercana no muestra su fondo, en los últimos chunks, usa el agua de DH.",
+			"Where nearby water shows no bed, in the last chunks, DH's water is used instead.", true));
+
 	public static final List<Page> PAGES = new ArrayList<>();
 
 	private static Page page(String es, String en, String tipEs, String tipEn, Object... items) {
@@ -722,6 +734,8 @@ public final class ShadeOptions {
 			items.add(DH_PRESET);
 			items.add(h("Ajustes personalizados de DH", "Custom DH settings"));
 			items.addAll(DH_CUSTOM);
+			items.add(h("Borde con el terreno lejano", "Edge with distant terrain"));
+			items.addAll(DH_EDGE);
 		}
 	}
 

@@ -30,12 +30,17 @@ fragment float4 main0(DhCopyIn in [[stage_in]], float4 dst [[color(0)]], texture
 	if (packed) {
 		// Undo dh_far_fade's packing. Only a fully covered LOD owns the ray.
 		// Negative reciprocal distance is distinct from ordinary alpha and leaf sway (>1.5).
+		// It also marks full coverage for the near water's shore (terrain_own.metal reads alpha < 0).
 		float code = rint(c.a * 255.0);
 		if (code > 127.5) {
 			float k = (code - 128.0) / 127.0;
 			alpha = -max(k * k / 16.0, 1.0 / 16384.0);
 		}
 		c.a = code / 127.0;
+	} else if (c.a == 1.0 && dst.a <= 1.5 && shadeDh(sl, SHADE_DH_SHORE)) {
+		// Mark full coverage in the water scene copy. Negative alpha is distinct from the leaf motion tag (>1.5).
+		// Never over that tag: DH's vanilla fade (Single / Double pass) copies alpha 1 over all near ground.
+		alpha = -1.0;
 	}
 	return float4(mix(dst.rgb, shadeLdrToHdr(c.rgb, sl), saturate(c.a)), alpha);
 }
