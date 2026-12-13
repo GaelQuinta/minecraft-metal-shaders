@@ -476,7 +476,7 @@ uint32_t giPlayerQuads(GiPlayer *p) {
 }
 bool giPlayerBox(GiPlayer *p, simd_float3 *lo, simd_float3 *hi, uint64_t *hash) {
 	if (!p || !p->count) return false;
-	simd_float3 a = simd_make_float3(INFINITY), b = simd_make_float3(-INFINITY);
+	simd_float3 a = INFINITY, b = -INFINITY;
 	for (uint32_t i = 0; i < p->quads * 4; i++) {
 		const float *v = (const float *)((const uint8_t *)p->vertices + (size_t)i * GI_PLAYER_STRIDE);
 		simd_float3 at = {v[0], v[1], v[2]};

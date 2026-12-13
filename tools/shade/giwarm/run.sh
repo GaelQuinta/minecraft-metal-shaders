@@ -66,6 +66,8 @@ T="$(fresh)"
 "$T" "$SHADERS" prepare variants
 echo "== cold: the warm-up at the title screen (ultra), then a first world's pipelines must all come from the cache"
 "$(fresh)" "$SHADERS" probe=warm-up warmed=4
+echo "== cold: the same with Fast player shadows on (mcopt.shade.ptgi.test.entityShade: off by default, in no level)"
+"$(fresh)" "$SHADERS" warmed=4s
 echo "== the binary archive (mcopt.shade.ptgi.test.archive): written by a cold first world, then read by a new identity"
 python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$OUT/archive"
 "$(fresh)" "$SHADERS" archive="$OUT/archive" build=3 save

@@ -8,53 +8,131 @@ static float3 giEntityTranslation(float3 position, constant GiPixelParams &p) {
 }
 // The previous visible surface must agree before camera/object reprojection can reuse its radiance.
 // Keep a coarse normal and material identity, plus half-precision reversed depth. Zero marks terrain.
-// mcopt.shade.ptgi.test.entityShade (GI_RAY_ACTOR_SHADE in mcgipixel.m, on by default; function constant 140, the diffuse
-// trace only, and only with traced entities and their history). A placed light's samples carry no signature bit (they land
+// mcopt.shade.ptgi.test.entityShade (GI_RAY_ACTOR_SHADE in mcgipixel.m, the option "Fast player shadows", off by default;
+// function constant 140, the diffuse trace only, and only with traced entities and their history). A placed light's samples carry no signature bit (they land
 // on a different light or point each frame), so a moving body's shadow from it used to come in at the history's rate. The
 // signal here does not wait for a sample: for each body that moved since last frame (the game's movers, the entities whose
 // place changed, from moverBounds; the player's model in the trace, moverBounds[64..76].w, set natively while it moved) the
 // native side lists the GI_ACTOR_LAMPS placed lights near it that light the most (giActorShadeMovers, after the footprint
-// box in the actor arguments). A receiver whose segment to one of them meets the body's box (widened by GI_ACTOR_PAD) now and
-// did not last frame, or the reverse, is where that lamp's shadow of it arrived or left: its history starts anew there
-// (reactivity 1, seeded from its surface's fresh rays). A still scene has no mover, so nothing changes there; a body that
-// only animates in place does not change place, so it is no mover either.
+// box in the actor arguments). Where the segments from a receiver to one of them meet the body's box now in a different
+// number than last frame, that lamp's shadow of it arrived, left or moved: the receiver's history is shortened by the share
+// of its light that changed (giActorShadowsMoved), and starts anew (reactivity 1, seeded from its surface's fresh rays) only
+// where that share is large. A still scene has no mover, so nothing changes there; a game mover that only animates in place
+// does not change place, so it is no mover either (the player's model is one whenever its vertices change, its box then
+// changing with its limbs).
 constant bool GI_ACTOR_SHADE_SET [[function_constant(140)]];
 constant bool GI_ACTOR_SHADE = is_function_constant_defined(GI_ACTOR_SHADE_SET) && GI_ACTOR_SHADE_SET;
-constant float GI_ACTOR_REACH = 16, GI_ACTOR_PAD = .15;
+constant float GI_ACTOR_REACH = 16;
 constant uint GI_ACTOR_LAMPS = 4, GI_ACTOR_LAMP_SLOTS = 33;
+// How much a moved body changed a receiver's light (see giActorReactivity): GI_ACTOR_LEFT, and the longest history it
+// keeps, the settled limit's top (gi_filter_temporal), GI_ACTOR_LONGEST.
+constant float GI_ACTOR_LEFT = .1, GI_ACTOR_LONGEST = 320;
+static bool giLampSight(float3 from, float3 to, int3 target, GiGrid cells, int side);
 static bool giSegmentMeetsBox(float3 from, float3 to, float3 lo, float3 hi) {
 	float3 d = to - from, inverse = 1 / select(d, float3(1e-9), abs(d) < 1e-9);
 	float3 t0 = (lo - from) * inverse, t1 = (hi - from) * inverse;
 	float enter = max3(min(t0.x, t1.x), min(t0.y, t1.y), min(t0.z, t1.z)), leave = min3(max(t0.x, t1.x), max(t0.y, t1.y), max(t0.z, t1.z));
 	return leave >= max(enter, 0.0) && enter <= 1;
 }
-// Whether one of the lamps of mover slot m sees the box [lo, hi] and the box last frame [lastLo, lastHi] differently from
-// camera-relative point at.
-static bool giActorShadowMoved(float3 at, uint m, float3 lo, float3 hi, float3 lastLo, float3 lastHi, device const float4 *lamps) {
-	if (any(at < min(lo, lastLo) - GI_ACTOR_REACH) || any(at > max(hi, lastHi) + GI_ACTOR_REACH)) return false;
-	// (a placed lamp is a block or a model within one: its centre and the middles of its six faces, so that a penumbra that
-	// moved counts as well)
-	const float3 spots[7] = {float3(0), float3(.45, 0, 0), float3(-.45, 0, 0), float3(0, .45, 0), float3(0, -.45, 0), float3(0, 0, .45), float3(0, 0, -.45)};
-	for (uint k = 0; k < GI_ACTOR_LAMPS; k++) {
-		float4 lamp = lamps[m * GI_ACTOR_LAMPS + k];
-		if (lamp.w <= 0) break;
-		for (uint j = 0; j < 7; j++)
-			if (giSegmentMeetsBox(at, lamp.xyz + spots[j], lo - GI_ACTOR_PAD, hi + GI_ACTOR_PAD) !=
-			    giSegmentMeetsBox(at, lamp.xyz + spots[j], lastLo - GI_ACTOR_PAD, lastHi + GI_ACTOR_PAD)) return true;
-	}
-	return false;
+// Mover slot m's box this frame and last: the game's movers first (moverBounds, the step since last frame in the third
+// lane), then the player's model in the trace in the last slot (moverBounds[64..76].w, set natively while it moved). False
+// for a slot that holds no mover or whose boxes are beyond GI_ACTOR_REACH of camera-relative point at.
+static bool giActorSlot(constant GiPixelParams &p, uint m, float3 at, thread float3 &lo, thread float3 &hi, thread float3 &lastLo,
+                        thread float3 &lastHi) {
+	if (m < min(p.movers.x, 32u)) {
+		lo = p.moverBounds[3*m].xyz, hi = p.moverBounds[3*m + 1].xyz;
+		lastLo = lo - p.moverBounds[3*m + 2].xyz, lastHi = hi - p.moverBounds[3*m + 2].xyz;
+	} else if (m == GI_ACTOR_LAMP_SLOTS - 1 && p.moverBounds[76].w > 0) {
+		lo = float3(p.moverBounds[70].w, p.moverBounds[71].w, p.moverBounds[72].w);
+		hi = float3(p.moverBounds[73].w, p.moverBounds[74].w, p.moverBounds[75].w);
+		lastLo = float3(p.moverBounds[64].w, p.moverBounds[65].w, p.moverBounds[66].w);
+		lastHi = float3(p.moverBounds[67].w, p.moverBounds[68].w, p.moverBounds[69].w);
+	} else return false;
+	return all(at >= min(lo, lastLo) - GI_ACTOR_REACH) && all(at <= max(hi, lastHi) + GI_ACTOR_REACH);
 }
-static bool giActorShadowsMoved(float3 at, constant GiPixelParams &p, device const GiActorArgs &actors) {
+// A placed lamp is a block or a model within one: its centre and the middles of its six faces, so that a penumbra that moved
+// counts as well. The bits of the spots whose segment from at meets the box; a lamp's change at a receiver is the change
+// in their number.
+static uint giActorSpots(float3 at, float3 lamp, float3 lo, float3 hi) {
+	const float3 spots[7] = {float3(0), float3(.45, 0, 0), float3(-.45, 0, 0), float3(0, .45, 0), float3(0, -.45, 0), float3(0, 0, .45), float3(0, 0, -.45)};
+	uint bits = 0;
+	for (uint j = 0; j < 7; j++) bits |= giSegmentMeetsBox(at, lamp + spots[j], lo, hi) ? 1u << j : 0u;
+	return bits;
+}
+// How much a moved body changed a receiver's light, as a share of that light, turned into a reactivity (giActorShadowsMoved).
+// A share s keeps a history of about GI_ACTOR_LEFT / s frames, so that what the history still holds from before is about
+// GI_ACTOR_LEFT of the light, and one over GI_ACTOR_LEFT starts anew; a share that keeps GI_ACTOR_LONGEST or more changes
+// nothing. The filter's history under a reactivity r is mix(80, 2, r) frames with the camera still (gi_filter_temporal),
+// so r is set for that up to 79 frames; from 79 to GI_ACTOR_LONGEST its settled limit runs from 80 to the steady limit
+// over r 1/78 to 0 (giSettledLimit, ptgi_denoise.metal), so the history's length follows the share without a step. (A
+// hard threshold at a share of 1% cut it from 80, or up to 320 on a still block face, to 10 frames.)
+static float giActorReactivity(float share) {
+	float frames = GI_ACTOR_LEFT / max(share, 1e-9);
+	return frames <= 79. ? saturate((80. - frames) / 78.) : saturate((GI_ACTOR_LONGEST - frames) / ((GI_ACTOR_LONGEST - 79.) * 78.));
+}
+// For camera-relative point at (normal n) and the bodies that moved: the light their listed lamps gain or lose there (each
+// lamp's facing power over its squared distance times the change in the share of its spots a body hides), over the larger
+// of the light those lamps leave open to it now and this frame's light over its albedo (irradiance, light before albedo in
+// max channel). Only lamps the receiver sees count, in both (giLampSight: a lamp behind a wall changes nothing here and
+// lights nothing here), and a lamp that more than one body lists counts once, its spots hidden by any of them.
+static float giActorShadowsMoved(float3 at, float3 n, float irradiance, constant GiPixelParams &p, device const GiActorArgs &actors,
+                                 GiGrid cells, int side) {
 	device const float4 *lamps = reinterpret_cast<device const float4 *>(giActorDraws(actors) + actors.info.y) + 2;
-	for (uint i = 0; i < min(p.movers.x, 32u); i++) {
-		float3 lo = p.moverBounds[3*i].xyz, hi = p.moverBounds[3*i + 1].xyz, step = p.moverBounds[3*i + 2].xyz;
-		if (giActorShadowMoved(at, i, lo, hi, lo - step, hi - step, lamps)) return true;
+	float3 lo, hi, lastLo, lastHi;
+	// (first whether any listed lamp's spots changed here at all: most receivers stop here, with no walk through the cells)
+	bool moved = false;
+	for (uint m = 0; m < GI_ACTOR_LAMP_SLOTS && !moved; m++) {
+		if (!giActorSlot(p, m, at, lo, hi, lastLo, lastHi)) continue;
+		for (uint k = 0; k < GI_ACTOR_LAMPS && !moved; k++) {
+			float4 lamp = lamps[m * GI_ACTOR_LAMPS + k];
+			if (lamp.w <= 0) break;
+			moved = dot(n, lamp.xyz - at) > 0 && popcount(giActorSpots(at, lamp.xyz, lo, hi)) != popcount(giActorSpots(at, lamp.xyz, lastLo, lastHi));
+		}
 	}
-	if (!(p.moverBounds[76].w > 0)) return false;
-	return giActorShadowMoved(at, GI_ACTOR_LAMP_SLOTS - 1, float3(p.moverBounds[70].w, p.moverBounds[71].w, p.moverBounds[72].w),
-	                          float3(p.moverBounds[73].w, p.moverBounds[74].w, p.moverBounds[75].w),
-	                          float3(p.moverBounds[64].w, p.moverBounds[65].w, p.moverBounds[66].w),
-	                          float3(p.moverBounds[67].w, p.moverBounds[68].w, p.moverBounds[69].w), lamps);
+	if (!moved) return 0;
+	float changed = 0, open = 0;
+	for (uint m = 0; m < GI_ACTOR_LAMP_SLOTS; m++) {
+		if (!giActorSlot(p, m, at, lo, hi, lastLo, lastHi)) continue;
+		for (uint k = 0; k < GI_ACTOR_LAMPS; k++) {
+			float4 lamp = lamps[m * GI_ACTOR_LAMPS + k];
+			if (lamp.w <= 0) break;
+			float3 toward = lamp.xyz - at;
+			float distance2 = dot(toward, toward), facing = dot(n, toward) * rsqrt(max(distance2, 1e-6));
+			if (facing <= 0) continue;
+			// (counted at the first slot near here that lists it)
+			bool counted = false;
+			for (uint e = 0; e < m && !counted; e++) {
+				float3 a, b, c, d;
+				if (!giActorSlot(p, e, at, a, b, c, d)) continue;
+				for (uint q = 0; q < GI_ACTOR_LAMPS && !counted; q++) {
+					float4 other = lamps[e * GI_ACTOR_LAMPS + q];
+					if (other.w <= 0) break;
+					counted = all(other.xyz == lamp.xyz);
+				}
+			}
+			if (counted || !giLampSight(at - p.grid.xyz + .02 * n, lamp.xyz - p.grid.xyz, int3(floor(lamp.xyz - p.grid.xyz)), cells, side))
+				continue;
+			// this lamp's spots that some body hides now, and the change in the number each body that lists it hides
+			uint hidden = giActorSpots(at, lamp.xyz, lo, hi);
+			int turned = abs(int(popcount(hidden)) - int(popcount(giActorSpots(at, lamp.xyz, lastLo, lastHi))));
+			for (uint e = m + 1; e < GI_ACTOR_LAMP_SLOTS; e++) {
+				float3 a, b, c, d;
+				if (!giActorSlot(p, e, at, a, b, c, d)) continue;
+				for (uint q = 0; q < GI_ACTOR_LAMPS; q++) {
+					float4 other = lamps[e * GI_ACTOR_LAMPS + q];
+					if (other.w <= 0) break;
+					if (any(other.xyz != lamp.xyz)) continue;
+					uint now = giActorSpots(at, lamp.xyz, a, b);
+					hidden |= now;
+					turned += abs(int(popcount(now)) - int(popcount(giActorSpots(at, lamp.xyz, c, d))));
+				}
+			}
+			float power = lamp.w * facing / max(distance2, .25);
+			open += power * float(7 - popcount(hidden)) / 7;
+			changed += power * float(turned) / 7;
+		}
+	}
+	return giActorReactivity(changed / max(max(open, irradiance), 1e-6));
 }
 static uint giEntitySignature(half4 material, float depth) {
 	uint oct = uint(as_type<ushort>(material.a)) - 0x8400u;
@@ -562,7 +640,8 @@ kernel void gi_pixel_trace(
 	bool jitterEdge = !previousVisible && valid && old.w > 0 && !guide.entity && !guide.plant && !guide.foliage &&
 	                  giStationaryViewportEdge(prev, velocity, rasterJitter, p);
 	bool usablePrevious = previousVisible || jitterEdge;
-	bool entityReject = false, hasPrevious = false, actorEdge = false;
+	bool entityReject = false, hasPrevious = false;
+	float actorEdge = 0;
 	uint signature = valid && guide.entity ? giEntitySignature(mat, z) : 0;
 	uint last = 0, actorShadow = 0;
 	if ((p.movers.w & 1u) != 0) {
@@ -917,7 +996,10 @@ kernel void gi_pixel_trace(
 		if (!guide.entity) {
 			signature = actorShadow;
 			if (valid && hasPrevious && !(last >> 16u) && (last & 65535u) != actorShadow) entityReject = true;
-			if (GI_ACTOR_SHADE && valid && hasPrevious) actorEdge = giActorShadowsMoved(local + p.grid.xyz, p, actors);
+			if (GI_ACTOR_SHADE && valid && hasPrevious) {
+				float3 own = light / max(filteringAlbedo, float3(.02));
+				actorEdge = giActorShadowsMoved(local + p.grid.xyz, n, max3(own.x, own.y, own.z), p, actors, cells, side);
+			}
 		}
 		currentEntity.write(uint4(signature), xy);
 	}
@@ -978,7 +1060,7 @@ kernel void gi_pixel_trace(
 	if (guide.plant)
 		edited = max(edited, saturate(length(bladeMotion) * 5));
 	if (guide.entity) edited = max(edited, any(abs(translation) > 1e-5) ? .6 : .25);
-	if (actorEdge) edited = 1; // (GI_ACTOR_SHADE)
+	edited = max(edited, actorEdge); // (GI_ACTOR_SHADE)
 	// A change to a bright distant lamp can dominate a dark receiver without a
 	// nearby geometry edit. Its inverse-square bound scales with the source
 	// change and is tested only on the frame that publishes the edited scene.

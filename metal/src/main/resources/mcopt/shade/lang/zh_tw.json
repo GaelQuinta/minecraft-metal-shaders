@@ -900,5 +900,7 @@
   "Light band": "光帶",
   "The band of light that runs down its body and tentacles now and then.": "不時沿著身體和觸手流過的光帶。",
   "How blurred what shows through its body is where light falls on it, as through frosted glass. In the dark it is never blurred. 0%: sharp, and a lit body is clear only when you are in the water with it.": "在光線照到的地方，透過其身體看到的景物有多模糊，如同透過磨砂玻璃。在黑暗中從不模糊。0%：清晰，且被照亮的身體只有在你與它同在水中時才透明。",
-  "Blur": "模糊"
+  "Blur": "模糊",
+  "Fast player shadows": "快速玩家陰影",
+  "Shadows that you and mobs cast from placed lights keep up as you move. Adds visible noise around a moving player.": "你和生物在放置的光源下投出的陰影會隨移動立即跟上。移動中的玩家周圍會出現明顯雜點。"
 }

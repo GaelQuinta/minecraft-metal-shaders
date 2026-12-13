@@ -585,6 +585,7 @@ static intptr_t waitForPreparation(McGiPreparation *job, char *err, int cap) {
 #include "pair.h"
 #endif
 #include "player.h"
+#include "playerwalk.h"
 #ifdef GI_MIRROR_MOBS_BASE
 // (to run GI_MIRROR_MOBS_ONLY against sources from before the mobs switch: it did not exist, so setting it does nothing)
 static void mc_gipixel_reflection_actors(GiPixel *s, int on) { (void)s; (void)on; }
@@ -767,7 +768,8 @@ int main(int argc, char **argv) {
 		// GI_ALSO=fixed: mcopt.shade.ptgi.test.fixed.* as the game sets it (GI_FIXED=<bits>, default 1: guideWrite), from the
 		// first allocation on (set once: the census case, roughreflect.h, turns its own bit on and off).
 		if (giAlso("fixed")) mc_gipixel_fixed(s, getenv("GI_FIXED") ? atoi(getenv("GI_FIXED")) : 1);
-		// GI_ALSO=entityshade: mcopt.shade.ptgi.test.entityShade as the game sets it (on by default there; GI_PLAYER_MOTION_ONLY sets its own)
+		// GI_ALSO=entityshade: mcopt.shade.ptgi.test.entityShade on, as the game sets it with "Fast player shadows" on (off by
+		// default there, and so here without it; GI_PLAYER_MOTION_ONLY and GI_PLAYER_WALK_ONLY set their own)
 		if (giAlso("entityshade")) mc_gipixel_entity_shade(s, 1);
 		// GI_ALSO=playerfeet: mcopt.shade.ptgi.test.playerFeet as the game sets it (on by default there; GI_PLAYER_SUN_FEET sets its own)
 		if (giAlso("playerfeet")) mc_gipixel_player_feet(s, 1);
@@ -1320,6 +1322,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_PLAYER_SUN_ONLY")) {
 			checkPlayerSun(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLAYER_WALK_ONLY")) {
+			checkPlayerWalk(s, g, &enc, scene, depth, p, cells, &gp, source);
 			return 0;
 		}
 		if (getenv("GI_PLAYER_MOTION_ONLY")) {

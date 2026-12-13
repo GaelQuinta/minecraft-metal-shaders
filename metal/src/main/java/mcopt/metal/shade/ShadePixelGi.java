@@ -381,8 +381,9 @@ public final class ShadePixelGi {
 	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
 	// set false for MetalFX's own result (the key keeps its test name so that saved values still apply).
 	static final String METALFX_ENERGY = "mcopt.shade.ptgi.test.metalfxEnergy";
-	// An entity's shadow from placed lights follows it within a few frames (GI_RAY_ACTOR_SHADE, PTGI_ISOLATION.md). On by
-	// default; false for the history as before (the shadow comes in at the filter's rate).
+	// An entity's shadow from placed lights follows it within a few frames (GI_RAY_ACTOR_SHADE, PTGI_ISOLATION.md): the page's
+	// "Fast player shadows" (ShadeGiOptions.FAST_PLAYER_SHADOWS), in no preset. Off by default (it adds noise around a moving
+	// player): the history as before, the shadow coming in at the filter's rate. Read live.
 	static final String ENTITY_SHADE = "mcopt.shade.ptgi.test.entityShade";
 	// In first person the ground under the player's feet, which the game does not draw, is lit as if "Your body" were not
 	// over it (GI_RAY_PLAYER_FEET, PTGI_ISOLATION.md). On by default; false for the body's full occlusion there.
@@ -843,7 +844,7 @@ public final class ShadePixelGi {
 			Native.CAUSTICS.invokeExact(state, Live.b(GiTestKey.CAUSTICS, false) && daylight ? 1 : 0);
 			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, true) ? 1 : 0);
 			Native.METALFX_ENERGY.invokeExact(state, Live.b(METALFX_ENERGY, true) ? 1 : 0);
-			Native.ENTITY_SHADE.invokeExact(state, Live.b(ENTITY_SHADE, true) ? 1 : 0);
+			Native.ENTITY_SHADE.invokeExact(state, Live.b(ENTITY_SHADE, false) ? 1 : 0);
 			Native.PLAYER_FEET.invokeExact(state, Live.b(PLAYER_FEET, true) ? 1 : 0);
 			// Look test switch: the clouds dim the traced sun at each path vertex as shadeCloudShadow dims the raster's (mcgilook.h).
 			boolean cloudSun = daylight && Live.b(LOOK_CLOUD_SUN, false);

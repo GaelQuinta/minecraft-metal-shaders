@@ -1568,8 +1568,8 @@ static void checkPlayerLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sc
 // GI_PM_AFTER frames. For the wall texels in A's umbra only and in B's umbra only, the filtered luminance after the move is
 // printed as the share of the way from its level before the move to its level at the end (1: caught up). GI_PM_YOUNG sets
 // the young paths' mode (0 off, 3 both parts), GI_PM_BUDGET their budget in percent, GI_PM_LAMPS 2 adds a second lamp off
-// to the side (more than one placed light in reach). GI_PM_SHADE=0 turns mcopt.shade.ptgi.test.entityShade off (on by default,
-// as in the game). It also prints the noise with the box standing (the last 64 frames at A): the frame-to-frame spread of
+// to the side (more than one placed light in reach). GI_PM_SHADE=0 turns mcopt.shade.ptgi.test.entityShade off (on by default
+// here, as the game has it with "Fast player shadows" on; off is the game's default). It also prints the noise with the box standing (the last 64 frames at A): the frame-to-frame spread of
 // each texel's filtered luminance over its mean, averaged over A's umbra and over its penumbra. With the switch on (the
 // default) it fails unless both regions come 80% of the way within GI_PM_BOUND frames (8).
 static void checkPlayerMotion(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,

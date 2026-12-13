@@ -77,9 +77,10 @@ enum : GiRayFlags {
 	// sample reuse pass's lattice-aware variant) and its bounce pass (80)
 	GI_RAY_BOUNCE_SPLIT = 1ull << 34,
 	GI_RAY_BOUNCE_PASS = 1ull << 35,
-	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, on by default): the path kernel restarts the history where a
-	// moving body's shadow from a nearby placed light arrived or left (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140,
-	// giActorShadeMovers), set only with traced entities and their history
+	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, the option "Fast player shadows", off by default): the path
+	// kernel shortens the history by the share of a receiver's light that a moving body's shadow from a nearby placed light
+	// changed (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140, giActorShadeMovers), set only with traced entities and
+	// their history
 	GI_RAY_ACTOR_SHADE = 1ull << 36,
 	// mcopt.shade.ptgi.test.playerFeet (mc_gipixel_player_feet, on by default): in first person, rays leaving from under the
 	// player's feet pass through its model (the entity cutout built with function constant 141, gi_entity_cutout), set only
@@ -2284,8 +2285,9 @@ static bool giPixelHighlights(GiPixel *s, GiScene *g, id<MTLComputeCommandEncode
 // vertices or the camera's place), with its box this frame and last (in this frame's camera-relative space), and for each
 // body that moved (the game's movers, then the player's model) the GI_ACTOR_LAMPS placed lights near it that light the most:
 // within 16 blocks of the box around both its places, by brightest channel over the square of that distance (at least a
-// quarter). gi_pixel_trace restarts a receiver's history where the segment to one of those lamps meets the body's box now
-// and did not last frame, or the reverse: where its shadow from that lamp arrived or left, whichever lamp it sampled.
+// quarter). gi_pixel_trace shortens a receiver's history by the share of its light that the body's shadow from those lamps
+// changed (giActorShadowsMoved: the segments to seven spots of each lamp that meet the body's box, not widened, now against
+// last frame), whichever lamp it sampled.
 static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
 	bool was = s->actorShadeMoved;
 	s->actorShadeMoved = false;
@@ -2336,7 +2338,7 @@ static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams
 				lamps[m * GI_ACTOR_LAMPS + k] = lamps[m * GI_ACTOR_LAMPS + k - 1];
 			}
 			best[k] = score;
-			lamps[m * GI_ACTOR_LAMPS + k] = (simd_float4){at.x, at.y, at.z, 1};
+			lamps[m * GI_ACTOR_LAMPS + k] = (simd_float4){at.x, at.y, at.z, MAX(MAX(power.x, power.y), MAX(power.z, 1e-6f))};
 		}
 	}
 	giActorsSetLamps(s->actors, lamps);
@@ -3073,8 +3075,8 @@ void mc_gipixel_look_emitters(GiPixel *s, int on) {
 void mc_gipixel_reflections(GiPixel *s, int on) {
 	if (s) s->reflections = on != 0;
 }
-// mcopt.shade.ptgi.test.entityShade, every frame from Java (on by default): an entity's shadow from placed lights follows it
-// (GI_RAY_ACTOR_SHADE). Off, the path kernel is built as before.
+// mcopt.shade.ptgi.test.entityShade, every frame from Java (the option "Fast player shadows", off by default and in no
+// preset): an entity's shadow from placed lights follows it (GI_RAY_ACTOR_SHADE). Off, the path kernel is built as before.
 void mc_gipixel_entity_shade(GiPixel *s, int on) {
 	if (s) s->actorShade = on != 0;
 }

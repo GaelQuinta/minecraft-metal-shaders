@@ -328,12 +328,26 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # the model (another holder's light shadowed by it), the head left out
     # in first person, and nothing changed with the switch off.
     step GI_PLAYER_LIGHT_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
-    # A moving entity's shadow from placed lamps (mcopt.shade.ptgi.test.entityShade): the player's model steps one block over
+    # A moving entity's shadow from placed lamps (mcopt.shade.ptgi.test.entityShade, the option "Fast player shadows": off by
+    # default in the game, so set on here; the other steps run with it off, as the game does): the player's model steps one block over
     # in front of a lamp, and the wall in its old and its new umbra comes 80% of the way within 8 frames (about 110 without
     # the switch), with 1, 2, 9 and 32 lamps in the room; prints the noise with it standing beside it.
     for lamps in 1 2 9 32; do
-        step GI_PM_LAMPS=$lamps GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+        step GI_PM_SHADE=1 GI_PM_LAMPS=$lamps GI_PLAYER_MOTION_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     done
+    # Its noise: the box walking past the lamp (1 and 9 lamps) and standing with a swinging limb; at most 5% of the texels it
+    # restarts may be ones whose own light did not change (86% walking before), and the texels its shadow does not reach flicker
+    # no more than 1.25 times as much as while it stood (36 and 85 times before). And that the shadow is still followed: of
+    # the texels whose light a frame changes by 10% or more, at least 55% restarted or shortened (none with the signal at 0),
+    # and walking, the crossed texels' light at most 4 frames behind their direct light (14 to 21 with the signal at 0).
+    # Each run first checks that the history shortens with the share of the light changed without a step (32 times at 1% before).
+    for walk in GI_PW_LAMPS=1 GI_PW_LAMPS=9; do
+        step GI_PW_SHADE=1 "$walk" GI_PW_LAG=4 GI_PW_FOLLOW=.55 GI_PW_SPURIOUS=.05 GI_PW_FLICKER=1.25 GI_PLAYER_WALK_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    done
+    # A bright lamp behind the wall among the box's lamps leaves the share of the visible lamp's change as it is (it lit
+    # nothing there: followed 0.47 before it was left out).
+    step GI_PW_SHADE=1 GI_PW_HIDDEN=400 GI_PW_LAMPS=1 GI_PW_LAG=4 GI_PW_FOLLOW=.55 GI_PW_SPURIOUS=.05 GI_PW_FLICKER=1.25 GI_PLAYER_WALK_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    step GI_PW_SHADE=1 GI_PW_MODE=idle GI_PW_FOLLOW=.55 GI_PW_SPURIOUS=.05 GI_PW_FLICKER=1.25 GI_PLAYER_WALK_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The player's sun shadow in first person (mcopt.shade.ptgi.test.playerSun): on the ground where two sun directions put
     # it, on the frame the model is set; none with the switch off or in third person.
     step GI_PLAYER_SUN_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
