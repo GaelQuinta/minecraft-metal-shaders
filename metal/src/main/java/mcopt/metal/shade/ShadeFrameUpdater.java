@@ -324,7 +324,8 @@ public final class ShadeFrameUpdater {
 		mcopt.metal.shade.weather.Rainbow.step(Math.min(dt, 0.25f),
 			mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain,
 			mcopt.metal.shade.clouds.ShadeClouds.skyCoverage(), f.sunDir.x, f.sunDir.y,
-			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap);
+			f.dimension == ShadeFrame.DIM_OVERWORLD && f.fogType == ShadeFrame.FOG_AIR, snap,
+			level == null ? 0L : level.getDefaultClockTime(), level == null ? 0f : level.getRainLevel(1f));
 
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
