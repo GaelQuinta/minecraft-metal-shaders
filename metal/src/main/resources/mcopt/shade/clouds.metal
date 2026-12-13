@@ -1132,7 +1132,11 @@ static CloudResult cloudBlocky(float3 dir, constant CloudParams &c, texture2d<ha
 	float albedo = c.ambTop.w;
 	o.S = albedo * (c.light.rgb * (wrap * vis * 0.3183 + rim * vis) + amb) * 0.92;
 	o.T = 0.08;
-	o.dist = t;
+	// The blocky layer ends before the general aerial fade. Fade it to clear sky over its own last 40%.
+	float fade = 1.0 - smoothstep(0.60 * maxT, maxT, t);
+	o.S *= fade;
+	o.T = mix(1.0, o.T, fade);
+	o.dist = fade > 0.001 ? t : -1.0;
 	return o;
 }
 
