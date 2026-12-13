@@ -30,6 +30,8 @@ fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 strip() { unifdef "$@" || [ $? -eq 1 ]; }   # unifdef exits 1 when it removed something
 # comments, indentation and blank lines aside (for the comparisons that are about code, not bytes)
 code() { sed -e 's|//.*$||' -e 's/[[:space:]]*$//' -e 's/^[[:space:]]*//' | grep -v '^$' || true; }
+# comments removed, their line breaks kept (so grep -n still names the shader's own lines): a GI name in a comment is prose
+nocomments() { perl -0pe 's{//[^\n]*|/\*.*?\*/}{ my $m = $&; $m =~ s/[^\n]//g; $m }gse'; }
 
 echo "base $(git rev-parse --short "$BASE")"
 for f in metal/src/main/native/mcmetal.m metal/src/main/native/mcxdr.m metal/src/main/java/mcopt/metal/MetalSurface.java \
@@ -39,7 +41,9 @@ for f in metal/src/main/native/mcmetal.m metal/src/main/native/mcxdr.m metal/src
 	if git diff --quiet "$BASE" -- "$f"; then ok "untouched       $f"; else fail "modified        $f"; fi
 done
 # every mixin and mixin config of base: one line for all of them, plus one per file that changed
-mixins=$(git ls-tree -r --name-only "$BASE" -- metal/src/main/java/mcopt/metal/mixin; git ls-tree --name-only "$BASE" -- metal/src/main/resources/ | grep '\.mixins\.json$')
+# (GI's own package and config are in base once path tracing is in main: they are GI's files, not shared ones)
+mixins=$( (git ls-tree -r --name-only "$BASE" -- metal/src/main/java/mcopt/metal/mixin; git ls-tree --name-only "$BASE" -- metal/src/main/resources/ | grep '\.mixins\.json$') \
+	| grep -vE '/mixin/ptgi/|/mcopt-metal-shade-ptgi\.mixins\.json$' || true)
 before=$fails
 for f in $mixins; do
 	if git diff --quiet "$BASE" -- "$f"; then :; else fail "modified        $f"; fi
@@ -53,8 +57,9 @@ for f in $shared; do
 	strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY "$f" > "$a"
 	git show "$BASE:$f" | strip -UMCOPT_GI -USO_GI_RECEIVER -UMCOPT_GI_ENTITY > "$b"
 	if cmp -s "$a" "$b"; then ok "off = base      $f"; else fail "off differs     $f"; fi
-	# GI's names must not survive the removal: a GI line outside its fence (left by a merge, or moved by an edit)
-	if grep -nE '\b(gi[A-Z_][A-Za-z0-9_]*|Gi[A-Z][A-Za-z0-9_]*|ptgi[A-Za-z0-9_]*|MCOPT_GI|SO_GI_RECEIVER)\b' "$a" > "$b"; then
+	# GI's names must not survive the removal: a GI line outside its fence (left by a merge, or moved by an edit). Code only:
+	# a comment outside the fence may mention GI's names (a shared effect explaining how it sits next to GI)
+	if nocomments < "$a" | grep -nE '\b(gi[A-Z_][A-Za-z0-9_]*|Gi[A-Z][A-Za-z0-9_]*|ptgi[A-Za-z0-9_]*|MCOPT_GI|SO_GI_RECEIVER)\b' > "$b"; then
 		fail "GI code outside an MCOPT_GI fence in $f: $(head -3 "$b" | tr '\n' ' ')"
 	fi
 	rm -f "$a" "$b"
