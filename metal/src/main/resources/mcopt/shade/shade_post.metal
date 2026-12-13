@@ -1089,16 +1089,28 @@ fragment half4 shade_milkyway_bake(ShadeFsOut in [[stage_in]]) {
 	float lon = (in.uv.x - 0.5) * 6.2831853, lat = (in.uv.y - 0.5) * 3.1415927;
 	float3 dir = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
 	float lc = abs(lon);                       // angle to the galactic centre (at lon 0)
-	float b = abs(lat) * 57.29578, l = lc * 57.29578;
-	float disc = exp(-b / (3.0 + 3.0 * pow(cos(lon * 0.5), 2.0))) * (0.6 + 0.4 * shadeFbm(dir * 6.0, 4, 11u));
-	float bulge = 2.2 * exp(-(l * l / 144.0 + b * b / 36.0));
-	float dust = 1.0 - 0.75 * (1.0 - abs(2.0 * shadeFbm(dir * 9.0, 3, 23u) - 1.0)) * exp(-b / 2.0);
-	float clouds = 0.3 * pow(shadeFbm(dir * 40.0, 2, 37u), 4.0) * exp(-b / 8.0);
+	float l = lc * 57.29578;
+	// Domain-warped galactic coordinates for organic star clouds and an irregular Great Rift dust lane (0 ms runtime cost: baked once at startup)
+	float3 warp = float3(shadeFbm(dir * 3.5, 3, 41u), shadeFbm(dir * 3.5 + 4.2, 3, 53u), shadeFbm(dir * 3.5 + 8.7, 3, 67u)) - 0.5;
+	float3 wdir = normalize(dir + warp * 0.22);
+	float bWarp = abs(lat * 57.29578 + warp.z * 7.0);
+	float starClouds = 0.35 + 0.95 * pow(shadeFbm(wdir * 6.5, 4, 11u), 1.35);
+	float fineWisps = 0.70 + 0.60 * shadeFbm(wdir * 18.0, 3, 37u);
+	float bandW = 4.2 + 5.0 * pow(cos(lon * 0.5), 2.0);
+	float disc = exp(-bWarp / bandW) * starClouds * fineWisps;
+	float bulgeShape = exp(-(l * l / 420.0 + bWarp * bWarp / 75.0));
+	float bulge = 1.45 * bulgeShape * (0.55 + 0.90 * shadeFbm(wdir * 8.0, 4, 79u));
+	float riftLat = lat * 57.29578 + (shadeFbm(dir * 4.5, 3, 23u) - 0.5) * 6.5;
+	float rift = exp(-abs(riftLat) / 2.8) * smoothstep(0.32, 0.72, shadeFbm(wdir * 11.0, 4, 29u));
+	float darkTendrils = exp(-bWarp / 7.5) * smoothstep(0.56, 0.84, shadeFbm(wdir * 16.0, 3, 97u)) * 0.45;
+	float dust = clamp(1.0 - 0.82 * rift - darkTendrils, 0.14, 1.0);
+	float clouds = 0.42 * pow(shadeFbm(wdir * 34.0, 3, 61u), 3.2) * exp(-bWarp / 9.5) * dust;
 	float v = (disc + bulge) * dust + clouds;
-	float3 col = mix(float3(1.0, 0.86, 0.66), float3(0.74, 0.82, 1.0), saturate(l / 70.0));
+	float3 col = mix(float3(1.00, 0.86, 0.68), float3(0.68, 0.80, 1.00), smoothstep(0.0, 65.0, l));
+	col = mix(col, float3(0.84, 0.88, 1.00), saturate(bWarp / 14.0) * 0.45);
 	// alpha (M3): a tileable fbm over the texture for the sky effects (shade_dims.metal shadeDimsNoise: aurora, End nebula
 	// and beams, Nether fog, media), so they need no texture of their own
-	return half4(half3(col * v * 0.035), half(shadeDimsBakeNoise(in.uv)));
+	return half4(half3(col * v * 0.036), half(shadeDimsBakeNoise(in.uv)));
 }
 
 // ---- output resolution (2026-10-09, ShadeOutput) -------------------------------------------------------------------------
