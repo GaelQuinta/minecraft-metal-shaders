@@ -468,7 +468,8 @@ public final class ShadeTaa {
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
 			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
-			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), 0);
+			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
+			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), lodStability);
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);

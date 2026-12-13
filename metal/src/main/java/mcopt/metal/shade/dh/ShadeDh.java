@@ -18,7 +18,10 @@ package mcopt.metal.shade.dh;
 import java.lang.reflect.Method;
 import java.util.List;
 import mcopt.metal.MetalShaderRegistry;
+import mcopt.metal.shade.Live;
+import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.taa.TaaConfig;
 
 /**
  * FT1: Distant Horizons under the shade frame.
@@ -95,15 +98,17 @@ public final class ShadeDh {
 	public static final boolean DIRECT = LIGHT && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
 	private static volatile boolean directFrame;
 
-	/** FT2: this frame DH composites straight into the HDR target (ShadePost: no bridge; ShadeLook.waterShadow.y = 1). */
+	/** FT2: this frame DH composites straight into the HDR target (ShadeLook.waterShadow.y > 0). */
 	public static boolean directFrame() {
 		return directFrame;
 	}
 
-	/** Once per frame when ShadeLook is packed: whether this frame composites DH directly (1) or through the bridge (0). */
+	/** Both stages read the same flag: bridge (0), direct (1), direct with depth in the RGBA16F alpha channel (2). */
 	public static float directFlag(boolean hdrFrame) {
 		directFrame = DIRECT && hdrFrame && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
-		return directFrame ? 1f : 0f;
+		if (!directFrame) return 0f;
+		return TaaConfig.ENABLED && TaaConfig.DH_FIX && ShadeConfig.HDR_FORMAT == 115
+			&& Live.b("mcopt.shade.dh.taaDepth", true) ? 2f : 1f;
 	}
 
 	private ShadeDh() {
