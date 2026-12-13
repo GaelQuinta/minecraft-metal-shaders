@@ -11,13 +11,17 @@
 int mc_gi_timing_on;
 
 #define GI_TIME_RING 4
-#define GI_TIME_PAIRS 32
+// Stamped encoders a frame can time. A frame that asks for more (many plant leaves made at once, a frame with every mirror)
+// is left out of the readout altogether (giTime.overflows counts them): before, its encoders past the 32nd went unstamped
+// and the frame was averaged with its later stages, the trace among them, read as 0.
+#define GI_TIME_PAIRS 64
 
 typedef struct {
 	id<MTLCounterSampleBuffer> samples;
 	id<MTLCommandBuffer> cb; // retained while recording; released once the handler is attached or the slot is dropped
 	_Atomic int busy;
 	int pairs, method;
+	bool overflow; // more encoders asked for a stamp than the slot holds: not averaged
 	int denoiser; // pairs stamped before MetalFX's denoiser was encoded, -1 without it
 	uint8_t stage[GI_TIME_PAIRS];
 } GiTimeFrame;
@@ -37,6 +41,7 @@ static struct {
 	_Atomic uint64_t jobNanos, jobCount;
 	uint64_t readJobNanos;
 	uint32_t readFrames;
+	_Atomic uint32_t overflows; // frames left out of the readout for want of stamps
 } giTime = {.support = -1, .lock = OS_UNFAIR_LOCK_INIT};
 
 // A readout turned on again starts from fresh numbers, not from where it was left minutes ago.
@@ -91,6 +96,7 @@ void mc_gi_time_begin(id<MTLDevice> device, Enc *enc) {
 	if (atomic_load(&f->busy)) return;
 	giTime.next = (giTime.next + 1) % GI_TIME_RING;
 	f->pairs = 0;
+	f->overflow = false;
 	f->method = 0;
 	f->denoiser = -1;
 	[f->cb release];
@@ -110,7 +116,11 @@ void mc_gi_time_open(id<MTLDevice> device, Enc *enc) {
 // The sample indices for one more encoder of a stage, or false (untimed frame, full slot, other command buffer).
 static bool giTimePair(id<MTLCommandBuffer> cb, int stage, NSUInteger *start, NSUInteger *end) {
 	GiTimeFrame *f = giTime.recording;
-	if (!f || f->pairs >= GI_TIME_PAIRS || (f->cb && f->cb != cb)) return false;
+	if (!f || (f->cb && f->cb != cb)) return false;
+	if (f->pairs >= GI_TIME_PAIRS) {
+		f->overflow = true;
+		return false;
+	}
 	if (!f->cb) f->cb = [cb retain]; // (kept until mc_gi_time_end: a slot can outlive its frame, see there)
 	f->stage[f->pairs] = (uint8_t)stage;
 	*start = 2 * f->pairs;
@@ -165,6 +175,10 @@ void mc_gi_time_render(id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp, int
 
 static void giTimeResolve(GiTimeFrame *f, double nsPerTick) {
 	if (nsPerTick <= 0) return;
+	if (f->overflow) {
+		atomic_fetch_add(&giTime.overflows, 1);
+		return;
+	}
 	const MTLCounterResultTimestamp *ts = [f->samples resolveCounterRange:NSMakeRange(0, 2 * f->pairs)].bytes;
 	if (!ts) return;
 	double stage[GI_TIME_STAGES] = {0};

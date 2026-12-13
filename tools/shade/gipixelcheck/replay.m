@@ -1896,7 +1896,7 @@ static int modeStages(Replay *r, NSString *dir) {
 	enum { TOTAL, TRACE, DISTANT, DENOISE, COMPOSE, BUILDS, REFLECT, SHAFTS, COLUMNS };
 	const char *names[COLUMNS] = {"GI", "trace", "distant", "denoise", "compose", "builds", "reflect", "shafts"};
 	float *v = calloc((size_t)frames * COLUMNS, sizeof(float));
-	int n = 0;
+	int n = 0, maxStamps = 0;
 	Side side;
 	sideOpen(r, &side, NULL, nil);
 	mc_gi_timing_enable(1);
@@ -1906,6 +1906,8 @@ static int modeStages(Replay *r, NSString *dir) {
 		mc_gi_timing_enable(1);
 		FrameResult result = sideFrame(r, &side, &c, f, &spec, &rc);
 		frameRelease(&result);
+		// (the stamps this frame's slot took: the most a frame of this capture and these switches asks for)
+		maxStamps = MAX(maxStamps, giTime.ring[(giTime.next + GI_TIME_RING - 1) % GI_TIME_RING].pairs);
 		float t[GI_TIMING_VALUES] = {0};
 		int got = 0;
 		for (int tries = 0; tries < 2000 && (got = mc_gi_timing_read(t, GI_TIMING_VALUES)) == 0; tries++) usleep(100);
@@ -1930,6 +1932,8 @@ static int modeStages(Replay *r, NSString *dir) {
 		printf(" %s %.3f [%.3f %.3f] mean %.3f", names[k], col[n / 2], col[n / 4], col[3 * n / 4], mean);
 	}
 	printf("\n");
+	printf("STAGE_STAMPS most stamped encoders in a frame %d of %d; frames left out for want of stamps %u\n", maxStamps, GI_TIME_PAIRS,
+	       atomic_load(&giTime.overflows));
 	free(v);
 	captureClose(&c);
 	return n ? 0 : 1;
