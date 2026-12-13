@@ -28,7 +28,7 @@ struct ShadeLook {
 	float4x4 celestial;            // 128  rows: world dir -> star space (sun-fixed frame of the tilted sky; stars, Milky Way)
 	float4x4 cloudShadowVP;        // 192  M3 clouds: camera-relative world -> cloud shadow map uv (xy), along the light onto the layer (shade_clouds.metal)
 	float4 sunGeom;    // 256  x sun path tilt (rad), y sun disc angular radius (rad), z moon disc radius (rad), w sun elevation (rad)
-	float4 rainbow;    // 272  x bow colours (1, 0 = legacy), y bow strength over land (1, 0 = sky only), z shower's near edge (blocks), w 0
+	float4 rainbow;    // 272  x bow colours (1, 0 = legacy), y bow strength over land (1, 0 = sky only), z shower's near edge (blocks), w (glow squid) its animation's clock (s; shade_selflit.metal)
 	float4 ambientArt; // 288  rgb ambient tint applied to the sky light, w ground-bounce strength
 	float4 bounce;     // 304  rgb ground albedo for bounce light, w cave minimum light
 	float4 grade0;     // 320  x EV bias, y saturation, z vibrance, w (1.1) the water's clarity (its absorption divided by it; was the unused scene contrast)
@@ -72,8 +72,10 @@ struct ShadeLook {
 	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z cave look strength at the eye, w +1 morning / -1 evening
 	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
 	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
-	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, first w glow lichen atlas v1
-	float4 gradeInInv[3]; // 912  inverse of gradeIn (xyz), w lanes: 0 gem sparkle phase, 1 gem sparkle sensitivity
+	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, w lanes: 0 glow lichen atlas v1, 1 and 2 the glow squid's look, three bytes each
+	                      //      (1: body glow / 2, light points / 4, opacity; 0 = no squid look. 2: iridescence, pulse, wave; shade_selflit.metal)
+	float4 gradeInInv[3]; // 912  inverse of gradeIn (xyz), w lanes: 0 gem sparkle phase, 1 gem sparkle sensitivity, 2 three bytes: the glow squid's
+	                      //      magenta patches, the self-lit mobs' light / 4, the glow of the squid's outline
 	float4 gradeOutInv[3];// 960  inverse of gradeOut (xyz), w lanes: 0 gem strength, 1 ore glow strength, 2 gem range
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
 	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)

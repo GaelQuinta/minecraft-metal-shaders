@@ -609,7 +609,9 @@ public final class DynLights {
 				} else if (e instanceof MagmaCube cube) {
 					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, Math.min(6 + 2 * cube.getSize(), 13), DynLightTable.MAGMA, 0.9f, false);
 				} else if (e instanceof GlowSquid squid && squid.getDarkTicksRemaining() <= 0) {
-					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, 7, DynLightTable.SQUID, 0.7f, false);
+					// (mcopt.shade.glowSquid) the light it casts breathes with its body (1 with the look off)
+					set(source(key(e, KIND_BODY)), p.x, p.y + e.getBbHeight() * 0.5, p.z, 7, DynLightTable.SQUID,
+						0.7f * mcopt.metal.shade.ShadeSelfLit.squidCast(e.getId()), false);
 				}
 			} else if (e instanceof SpectralArrow) {
 				set(source(key(e, KIND_BODY)), p.x, p.y, p.z, 8, DynLightTable.SPECTRAL, 0.8f, false);
