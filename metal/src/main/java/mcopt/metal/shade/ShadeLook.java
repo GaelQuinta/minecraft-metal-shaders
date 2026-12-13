@@ -485,7 +485,7 @@ public final class ShadeLook {
 		this.scratchMat.translation(-f.prevJitterX, -f.prevJitterY, 0f).mul(f.prevViewProj).get(PREV_VIEW_PROJ, b);
 		this.celestial.get(CELESTIAL, b);
 		this.scratchMat.identity().get(CLOUD_SHADOW_VP, b);
-		// M3.4 x; FT2 y: Distant Horizons composites straight into the HDR target this frame (dh_far_fade.fs, ShadeDh.directFrame)
+		// M3.4 x; FT2 y: Distant Horizons composites straight into the HDR target this frame (dh_composite.fs, ShadeDh.directFrame)
 		put4(b, WATER_SHADOW, mcopt.metal.shade.water.ShadeWater.shadowSoft(), mcopt.metal.shade.dh.ShadeDh.LOADED
 			? mcopt.metal.shade.dh.ShadeDh.directFlag(ShadeConfig.HDR && ShadePost.active() && !ShadeBindings.fallback()) : 0f,
 			mcopt.metal.shade.water.ShadeWater.shadowContact(),

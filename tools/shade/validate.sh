@@ -15,6 +15,7 @@ OUT="$(mktemp -d "${TMPDIR:-/tmp}/mcopt-shade-validate.XXXXXX")" # private: para
 JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
 rm -rf "$OUT" && mkdir -p "$OUT/classes"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/pipecheck.m" -o "$OUT/pipecheck"
+clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/dh_composite_check.m" -o "$OUT/dh_composite_check"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/vlcheck.m" -o "$OUT/vlcheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/cloudcheck.m" -o "$OUT/cloudcheck"
 CP="$METAL/build/classes/java/main:$METAL/src/main/resources:$(find ~/.gradle/caches -name 'jspecify-*.jar' | grep -v sources | head -1)"
@@ -32,9 +33,12 @@ done
 # Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word), on DH 3.4's vertex format
 for v in dh_terrain_34 dh_terrain_34_jitter; do
 	for fs in dh_terrain_34 dh_terrain_34_water; do
-		PIPECHECK_HDR= ./pipecheck dh "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+		./pipecheck dh "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
 	done
 done
+# Run both 26.4 composites against synthetic DH color, depth and inverse-projection data.
+./dh_composite_check variants/mc_composite_reverse_z.fs.metal 1 2 3 || fail=1
+./dh_composite_check variants/mc_composite_forward_z.fs.metal 3 0 1 || fail=1
 [ -f variants/hdr_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/hdr_translucentnowater.vs.metal variants/hdr_translucentnowater.fs.metal || fail=1; }
 for k in solid cutout translucent; do
 	for p in up shade hdr; do

@@ -86,7 +86,12 @@ public class ShadeMslDump {
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
 		}
-		// FT2: DH's far fade and copy (ShadeDh.DIRECT), DH's uniform orders; the copy also as the HDR target's variant
+		// DH 3.4.1: both depth directions use one fragment. Exercise slot remapping as well as the usual order.
+		String composite = MetalShaderRegistry.slotDefines(List.of("compositeVertUniformBlock", "compositeFragUniformBlock", "uDhColorTexture", "uDhDepthTexture"));
+		Files.writeString(out.resolve("mc_composite_reverse_z.fs.metal"), composite + ShadeMsl.dhComposite());
+		String reordered = MetalShaderRegistry.slotDefines(List.of("uDhColorTexture", "uDhDepthTexture", "compositeVertUniformBlock", "compositeFragUniformBlock"));
+		Files.writeString(out.resolve("mc_composite_forward_z.fs.metal"), reordered + ShadeMsl.dhComposite());
+		// FT2 legacy fade and copy (kept for 26.3).
 		String sf = MetalShaderRegistry.slotDefines(List.of("fragUniformBlock", "uMcColorTexture", "uDhColorTexture", "uDhDepthTexture"));
 		Files.writeString(out.resolve("dh_far_fade.fs.metal"), sf + ShadeMsl.prelude() + ShadeMsl.resource("dh_far_fade.fs.metal"));
 		String sc = MetalShaderRegistry.slotDefines(List.of("uCopyTexture"));

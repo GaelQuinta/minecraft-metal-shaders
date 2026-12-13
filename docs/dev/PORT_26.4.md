@@ -135,8 +135,12 @@ build of it.
     `validate.sh` builds the four DH pairs on that exact format (`pipecheck dh`). Seen in game in `dh264-metal3` (below).
   - **Compositing**: DH draws Minecraft's sky into its own colour texture (`SkyRenderer.render`, so our sky stages run
     there too) and composites into Minecraft's pass with a depth test (`mc_composite_reverse_z` / `_forward_z`, new; the
-    far fade is folded into it). `copy` and `far_fade` still exist by name. Whether `ShadeDh`'s direct path and
-    `ShadePost`'s bridge still see DH's pixels where they expect them is the open question for the first DH run.
+    far fade is folded into it). The direct path keeps DH's vertex stage and world depth test. Its replacement fragment
+    reads the current RGBA16F pixel, mixes in the LOD colour once and writes negative reciprocal distance for TAAU
+    only at fully covered pixels. `mcopt.shade.dh.direct=false`, DH's own AA and RG11B10F use the generated stages.
+    `tools/shade/validate.sh` exercises the fragment on Metal with a synthetic vertex stage and two binding orders.
+    In game, check for the log line "Distant Horizons composite directly into HDR" and compare against the bridge
+    on the same route. The measurements below predate the direct path.
   - **Version gate** (`DhCompat.MIN/MAX`): was 3.3.3-3.3.4, so with 3.4.1 the mod went to the game's own renderer on
     purpose (`dh264-first` ran on Vulkan / MoltenVK; it showed DH 3.4.1 itself works on 26.4). Now 3.4.1 only.
   - **`vanillaFadeMode`**: DH 3.4 writes its config as `_version = 6` (3.3: 5), and `DhCompat.fixVanillaFade` only
@@ -147,8 +151,8 @@ build of it.
     ~69, GPU ~12 ms a frame (first runs of a fresh world; no 26.3 number on this machine to compare). The log says
     "bridging them through the HDR frame": DH 3.4 composites inside the game's main pass (Fabric `MixinLevelRenderer`:
     `executeClassicTransparency` HEAD), so `ShadePost`'s direct path (FT2: DH's last copy into main redirected into the
-    HDR target) never matches and the bridge (~0.7 ms at 0.80 scale, profdh1) runs every frame. Open: a direct path for
-    3.4's composite. Models in the LODs (3.4's plants with their own uv) not looked at up close.
+    HDR target) never matched and the bridge (~0.7 ms at 0.80 scale, profdh1) ran every frame.
+    Models in the LODs (3.4's plants with their own uv) not looked at up close.
   - **After the rebase** (`dh264-rebase`, same instance, machine, preset and command as `dh264-metal3`, fullscreen): the
     five standard shots look as before, the log has the same DH lines (Metal backend, bridge) and no errors besides the
     offline account's. Spin 75.9 fps (1 % low 52.4), flight 81.0 fps (1 % low 65.1), GPU 13.2 / 12.4 ms a frame: one run

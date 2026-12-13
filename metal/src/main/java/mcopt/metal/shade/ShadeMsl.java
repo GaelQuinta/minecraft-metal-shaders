@@ -112,6 +112,11 @@ public final class ShadeMsl {
 		return prelude;
 	}
 
+	/** Only the inverse display transform and ShadeLook are needed by the in-pass DH composite. */
+	public static String dhComposite() {
+		return look() + resource("dh_composite.fs.metal");
+	}
+
 	/** DH has no ShadeWaterParams block. Match near water's tuning at shader registration without another binding. */
 	public static String dhWaterDefines() {
 		return "#define SHADE_DH_TRANSLUCENT\n"
@@ -447,8 +452,9 @@ public final class ShadeMsl {
 	private static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarmWorld(String name) {
 		if (!ShadeConfig.HDR) return null;
 		String n = name.toLowerCase(java.util.Locale.ROOT);
-		// Only the final DH copy/composite can target the HDR world. Terrain and intermediate passes stay RGBA8.
-		if (n.equals("distanthorizons:copy") || n.equals("distanthorizons:composite")) return new int[][] {{ShadeConfig.HDR_FORMAT}};
+		// Only the final DH composite can target the HDR world. Terrain and intermediate passes stay RGBA8.
+		if (n.startsWith("distanthorizons:") && mcopt.metal.shade.dh.ShadeDh.COMPOSITES.contains(n))
+			return new int[][] {{ShadeConfig.HDR_FORMAT}};
 		if (n.contains("gui") || n.contains("panorama") || n.contains("lightmap") || n.contains("blit") || n.contains("blur") || n.contains("oit_")
 			|| n.contains("animate_sprite") || n.contains("crosshair") || n.contains("distanthorizons") || n.contains("post/")) return null;
 		// M3: the lit hand's tagged variants too (the "Item in hand" pass: arm, held items and their glint), so its first frame

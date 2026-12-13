@@ -25,6 +25,8 @@ import mcopt.metal.MetalShaderRegistry;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadeRender;
+import mcopt.metal.shade.taa.ShadeTaa;
 import mcopt.metal.shade.taa.TaaConfig;
 
 /**
@@ -53,6 +55,8 @@ public final class ShadeDh {
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
 	public static final List<String> PIPELINES = List.of("distanthorizons:opaque_terrain", "distanthorizons:transparent_terrain");
+	/** Both use the same fragment interface. The generated vertex stage sets Minecraft's far depth. */
+	public static final List<String> COMPOSITES = List.of("distanthorizons:mc_composite_reverse_z", "distanthorizons:mc_composite_forward_z");
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 
@@ -98,30 +102,20 @@ public final class ShadeDh {
 	private static boolean warnedFade;
 	private static Class<?> fadeEnum, shadingEnum;
 	private static boolean failed, resolved, logged;
-	/**
-	 * FT2 (2026-10-08 night; mcopt.shade.dh.direct, default true): DH's composite goes straight into the HDR world target
-	 * instead of through ShadePost's bridge (the HDR image tone-mapped into main before DH's first pass and decoded back after
-	 * its last: two full-screen passes, 0.7 ms at 0.80 scale, profdh1). Our stages for DH's far fade and copy
-	 * (dh_far_fade.fs, dh_copy.fs): the far fade leaves the LODs' coverage in alpha instead of mixing them over main, and DH's
-	 * last copy, redirected into the HDR target, composites by it there. Live: mcopt.shade.dh.direct=false (read every frame)
-	 * goes back to the bridge, as does anything that keeps the HDR frame from running.
-	 */
-	public static final boolean DIRECT = LIGHT && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
+	/** DH 3.4.1 composites inside Main. Keep its generated stages for the bridge and DH's own temporal AA. */
+	public static final boolean DIRECT = LIGHT && ShadeConfig.HDR_FORMAT == ShadeRender.RGBA16F
+		&& !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
 	private static volatile boolean directFrame;
 
-	/** FT2: this frame DH composites straight into the HDR target (ShadeLook.waterShadow.y > 0). */
 	public static boolean directFrame() {
 		return directFrame;
 	}
 
-	/** Both stages read the same flag: bridge (0), direct (1), direct with depth in the RGBA16F alpha channel (2). */
+	/** ShadeLook.waterShadow.y: generated (0), direct (1), direct with radial distance in HDR alpha (2). */
 	public static float directFlag(boolean hdrFrame) {
-		directFrame = DIRECT && hdrFrame && !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
+		directFrame = DIRECT && hdrFrame && Live.b("mcopt.shade.dh.direct", true) && taaHeldOff();
 		if (!directFrame) return 0f;
-		// (2) only while DH's own TAA is held off: it runs on DH's RGBA8 image after the far fade and would blend the
-		// packed distance codes in its alpha into wrong distances (mcopt.shade.dh.aa=dh gives DH its TAA back)
-		return TaaConfig.ENABLED && TaaConfig.DH_FIX && ShadeConfig.HDR_FORMAT == 115
-			&& Live.b("mcopt.shade.dh.taaDepth", true) && taaHeldOff() ? 2f : 1f;
+		return TaaConfig.DH_FIX && ShadeTaa.activeFrame() && Live.b("mcopt.shade.dh.taaDepth", true) ? 2f : 1f;
 	}
 
 	/** Another mod can win the API override. Only the value DH actually sees makes distance packing safe. */
@@ -152,12 +146,13 @@ public final class ShadeDh {
 			MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(generated -> vertex, generated -> fragment,
 				List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
 		}
-		if (DIRECT) { // FT2: the far fade and the copy, fragment stages only (DH's full-screen vertex stage stays)
-			String fade = ShadeMsl.prelude() + ShadeMsl.resource("dh_far_fade.fs.metal");
-			String copy = ShadeMsl.prelude() + ShadeMsl.resource("dh_copy.fs.metal");
-			MetalShaderRegistry.register("distanthorizons:far_fade", new MetalShaderRegistry.Variant(null, generated -> fade,
-				List.of("fragUniformBlock", "uMcColorTexture", "uDhColorTexture", "uDhDepthTexture")));
-			MetalShaderRegistry.register("distanthorizons:copy", new MetalShaderRegistry.Variant(null, generated -> copy, List.of("uCopyTexture")));
+		if (DIRECT) {
+			// MetalPipeline retains this separately from the generated fragment and only selects it for RGBA16F.
+			String composite = ShadeMsl.dhComposite();
+			for (String name : COMPOSITES) {
+				MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(null, generated -> composite,
+					List.of("compositeVertUniformBlock", "compositeFragUniformBlock", "uDhColorTexture", "uDhDepthTexture")));
+			}
 		}
 		System.out.println("[mcopt] shade dh: Distant Horizons' LOD terrain lit by the shade model (" + FORMAT + ", mcopt.shade.dh.light=false: DH's own look)");
 	}

@@ -43,6 +43,14 @@ public final class PassAttachments {
 	private PassAttachments() {
 	}
 
+	/** Inspect the sole color attachment before a redirect. Its first use is necessarily subpass zero. */
+	public static RenderPassDescriptor.@Nullable Attachment singleColor(RenderPassDescriptor d) {
+		ByteList indices = d.layout().subpass(0).colorAttachments();
+		if (indices.size() != 1) return null;
+		int a = indices.getByte(0);
+		return a == RenderPassLayout.ATTACHMENT_UNUSED ? null : d.attachments().get(a);
+	}
+
 	/** The first subpass's color attachments (null where the subpass leaves a color target unused). */
 	public static List<@Nullable Attachment<Optional<Vector4fc>>> colors(RenderPassDescriptor d) {
 		return colors(d, 0);
@@ -65,7 +73,7 @@ public final class PassAttachments {
 				continue;
 			}
 			RenderPassDescriptor.Attachment attachment = d.attachments().get(a);
-			boolean first = firstUse(layout, a) == subpass;
+			boolean first = subpass == 0 || firstUse(layout, a) == subpass;
 			RenderPassDescriptor.Attachment.ClearValue clear = first ? attachment.clearValue() : null;
 			out.add(new Attachment<>(attachment.textureView(), clear != null ? Optional.of(clear.color()) : Optional.empty(), !first || attachment.load()));
 		}
@@ -77,7 +85,7 @@ public final class PassAttachments {
 		int a = layout.subpass(subpass).depthStencilAttachment();
 		if (a == RenderPassLayout.ATTACHMENT_UNUSED) return null;
 		RenderPassDescriptor.Attachment attachment = d.attachments().get(a);
-		boolean first = firstUse(layout, a) == subpass;
+		boolean first = subpass == 0 || firstUse(layout, a) == subpass;
 		RenderPassDescriptor.Attachment.ClearValue clear = first ? attachment.clearValue() : null;
 		return new Attachment<>(attachment.textureView(), clear != null ? OptionalDouble.of(clear.depth()) : OptionalDouble.empty(), !first || attachment.load());
 	}

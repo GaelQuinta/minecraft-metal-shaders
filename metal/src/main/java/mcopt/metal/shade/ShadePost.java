@@ -23,7 +23,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import mcopt.metal.MetalBridge;
 import mcopt.metal.MetalHooks;
 import net.minecraft.client.Minecraft;
@@ -502,50 +501,37 @@ public final class ShadePost {
 		if (!world && ShadeEntity.HAND) return handRedirect(d);
 		if (!world || mainColor == null) return null;
 		if (mcopt.metal.shade.dims.DimsDebug.logging()) mcopt.metal.shade.dims.DimsDebug.pass(d, mainColor); // M3.3 dev
-		// Distant Horizons: every one of its passes (also those drawing into its own targets: its far fade samples the main
-		// colour) sees the display-referred image in main and composites there, as without shading
+		// DH 3.4.1 usually composites inside Main. Its intermediate passes must never open a bridge on a
+		// direct frame. The optional separate DhMcComposite pass targets main and follows the same redirect.
 		String label = d.label().get();
-		var colors = mcopt.metal.PassAttachments.colors(d);
-		boolean dhComposite = false;
-		if (label != null && label.startsWith("distantHorizons:")) {
-			// FT2 (ShadeDh.direct): DH's own passes draw into its own targets as they are; only its last copy into main (its
-			// composite) is redirected into the HDR target like a world pass (the format adapter turns its display-referred
-			// colours into radiance), so no bridge encodes the HDR image into main before and decodes it after
-			boolean intoMain = colors.size() == 1 && colors.get(0) != null && colors.get(0).textureView().texture() == mainColor;
+		var attachment = mcopt.metal.PassAttachments.singleColor(d);
+		boolean intoMain = attachment != null && attachment.textureView().texture() == mainColor && attachment.textureView().baseMipLevel() == 0;
+		boolean dhComposite = label != null && label.startsWith("distantHorizons:");
+		if (dhComposite) {
 			boolean direct = mcopt.metal.shade.dh.ShadeDh.directFrame();
-			// (the frame's pending clear of main, when no world pass took it before DH's first pass: the HDR target gets it, as
-			// openBridge does; the backend would otherwise apply it to main itself at this pass, leaving last frame's image in the
-			// HDR target where nothing else draws: the End's void showed the island of a scene before, ft2 shotsdh)
-			// A direct composite into main consumes its own explicit or pending clear below, before the sky is drawn.
-			if (direct && !bridgeOpen && !intoMain) applyPendingClear();
-			if (!(intoMain && direct && !bridgeOpen)) {
-				if (ShadeConfig.DH_BRIDGE && !bridgeOpen && !direct && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
-				if (intoMain && bridgeOpen) dhDrew = true;
-				// (FT2.8, audit idx 112) DH's far fade and its copy into its own target draw one full-screen triangle that writes
-				// every pixel (no blend; dh_far_fade.fs / dh_copy.fs without MCOPT_HDR): their colour isn't loaded first
-				if (direct && DH_NO_LOAD && !intoMain && colors.size() == 1 && colors.get(0) != null && colors.get(0).clearValue().isEmpty()
-					&& colors.get(0).textureView().baseMipLevel() == 0
+			if (!direct) {
+				if (ShadeConfig.DH_BRIDGE && !bridgeOpen && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
+				return null;
+			}
+			if (!intoMain) {
+				applyPendingClear();
+				// DH's full-screen copies overwrite every pixel of their own color target.
+				if (DH_NO_LOAD && attachment != null && attachment.clearValue() == null && attachment.textureView().baseMipLevel() == 0
 					&& ("distantHorizons:DhFarFadeRenderer".equals(label) || "distantHorizons:CopyRenderer".equals(label))) {
-					var t = colors.get(0).textureView().texture();
-					// (a pending clear of it is moot too; left pending, the backend would flush it as a pass of its own)
+					var t = attachment.textureView().texture();
 					MetalBridge.takePendingColorClear(encoder, t);
 					return new MetalHooks.Redirect(new long[] {MetalBridge.textureHandle(t)}, new float[][] {MetalBridge.DONT_CARE}, t.getWidth(0),
 						t.getHeight(0), 0, MetalHooks.Redirect.NO_CLEAR, null, null);
 				}
 				return null;
 			}
-			dhDrew = true;
-			mcopt.metal.shade.dims.DimsDebug.note("DH composite straight into the HDR target");
-			dhComposite = true;
 		}
-		if (colors.size() != 1 || colors.get(0) == null) return null;
-		var attachment = colors.get(0);
-		if (attachment.textureView().texture() != mainColor || attachment.textureView().baseMipLevel() != 0) return null;
+		if (!intoMain) return null;
 		if (bridgeOpen) closeBridge();
 		float[] clear = null;
-		Optional<Vector4fc> explicit = attachment.clearValue();
-		if (explicit.isPresent()) {
-			Vector4fc c = explicit.get();
+		var explicit = attachment.clearValue();
+		if (explicit != null) {
+			Vector4fc c = explicit.color();
 			clear = new float[] {c.x(), c.y(), c.z(), c.w()};
 			MetalBridge.takePendingColorClear(encoder, mainColor);
 		} else {
@@ -571,9 +557,7 @@ public final class ShadePost {
 		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
 		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
 		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
-		// (FT2.8, audit idx 110) DH's composite (no depth test, no depth write: its own depth is a dummy) on the world's depth,
-		// loaded: the game's 'Main' pass right after it then continues the same encoder instead of storing the HDR target and
-		// loading it again (and the dummy depth's load + store). mcopt.shade.dh.mergeMain=false: on its own depth, as FT2.7
+		// The optional separate composite must depth-test against the world's depth, just like the quad inside Main.
 		if (dhComposite && worldDepth != null && DH_MERGE_MAIN)
 			return new MetalHooks.Redirect(targets, clears, width, height, MetalBridge.textureHandle(worldDepth),
 				MetalHooks.Redirect.NO_CLEAR, null, formats);
@@ -588,10 +572,10 @@ public final class ShadePost {
 	private static MetalHooks.@Nullable Redirect handRedirect(RenderPassDescriptor d) {
 		String label = d.label().get();
 		if (!"Item in hand".equals(label)) return null;
-		var colors = mcopt.metal.PassAttachments.colors(d);
-		if (colors.size() != 1 || colors.get(0) == null || colors.get(0).clearValue().isPresent()) return null;
-		var texture = colors.get(0).textureView().texture();
-		if (colors.get(0).textureView().baseMipLevel() != 0 || MetalBridge.textureFormat(texture) != ShadeRender.RGBA8) return null;
+		var attachment = mcopt.metal.PassAttachments.singleColor(d);
+		if (attachment == null || attachment.clearValue() != null) return null;
+		var texture = attachment.textureView().texture();
+		if (attachment.textureView().baseMipLevel() != 0 || MetalBridge.textureFormat(texture) != ShadeRender.RGBA8) return null;
 		float[] clear = MetalBridge.takePendingColorClear(encoder, texture);
 		return MetalHooks.Redirect.formats(new long[] {MetalBridge.textureHandle(texture)}, clear == null ? null : new float[][] {clear}, texture.getWidth(0),
 			texture.getHeight(0), new int[] {ShadeEntity.HAND_FORMAT});
@@ -939,8 +923,15 @@ public final class ShadePost {
 		ShadeDof.afterHand(enc, main, frame);
 	}
 
-	/** Legacy name used by ShadeClouds: LODs may occupy empty world depth in either direct or bridge mode. */
-	public static boolean bridgedThisFrame() {
+	/** Called only after encoding a nonempty DH composite draw, never on a pipeline bind or a preparatory DH pass. */
+	public static void dhCompositeDrawn(boolean redirected) {
+		if (!world || !(redirected || bridgeOpen)) return;
+		dhDrew = true;
+		mcopt.metal.shade.dims.DimsDebug.note(redirected ? "DH composite in HDR" : "DH composite in bridge");
+	}
+
+	/** LODs may occupy empty world depth in either direct or bridge mode. */
+	public static boolean dhDrewThisFrame() {
 		return dhDrew;
 	}
 }

@@ -350,6 +350,11 @@ public final class ShadeTaa {
 	/** The jitter cycle's length this frame, and the frames since the camera last moved (0 while it moves): TaaConfig.stillCycle. */
 	private int phases = 8, stillFrames;
 
+	/** True only while TAAU owns the current world target. Querying this must never initialize the renderer. */
+	public static boolean activeFrame() {
+		return ON && instance != null && instance.swapped && instance.output != null;
+	}
+
 	public boolean swapped() {
 		return this.swapped;
 	}

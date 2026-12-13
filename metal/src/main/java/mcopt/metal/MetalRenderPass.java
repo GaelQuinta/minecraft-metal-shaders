@@ -56,6 +56,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	private int pushConstantsLength;
 	/** Native shading's water module took its scene copy in this pass (at the first translucent terrain pipeline). */
 	private boolean waterCaptured;
+	/** DH 3.4.1 submits a full-screen quad in Main, often without a separately labelled pass. */
+	private boolean dhComposite;
 
 	/** Whether the current subpass has a depth attachment (26.4: it can change at nextSubpass). */
 	private boolean hasDepth;
@@ -102,6 +104,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.flushTerrain(false);
 		this.hasDepth = this.encoder.beginSubpass(d, ++this.subpass);
 		this.pipeline = null;
+		this.dhComposite = false;
 		this.recording = null;
 		this.restoreAfterSplit();
 	}
@@ -132,6 +135,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		if (mcopt.metal.shade.water.ShadeWater.ON && this.hasDepth && !this.waterCaptured && mcopt.metal.shade.water.ShadeWater.translucentTerrain(p.name))
 			this.captureWater();
 		this.pipeline = p;
+		this.dhComposite = p.dhComposite && this.hasDepth && mcopt.metal.shade.ShadeBindings.ON;
 		this.recording = record ? p : null;
 		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), this.hasDepth ? p.depthState : 0, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
 		Arrays.fill(this.pending, 0, p.uniforms.size(), null);
@@ -392,6 +396,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		if (this.encoder.terrain.split && clouds && instanceCount == 1 && firstIndex == 0 && vertexOffset == 0 && this.drawClouds(indexCount / 6)) return;
 		if (indexCount <= 0 || instanceCount <= 0) return; // an empty draw (Metal's validation rejects zero counts)
 		Native.drawIndexed(this.enc, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+		if (this.dhComposite) mcopt.metal.shade.ShadePost.dhCompositeDrawn(this.formats != null);
 		MetalDrawTap.Listener tap = MetalDrawTap.listener;
 		MetalDrawTap.EntityListener entityTap = MetalDrawTap.entityListener;
 		if (this.formats != null && (tap != null || entityTap != null))
@@ -472,6 +477,7 @@ final class MetalRenderPass implements RenderPassBackend {
 		this.indices += (long) vertexCount * instanceCount;
 		if (vertexCount <= 0 || instanceCount <= 0) return; // an empty draw (Metal's validation rejects zero counts)
 		Native.draw(this.enc, vertexCount, instanceCount, firstVertex, firstInstance);
+		if (this.dhComposite) mcopt.metal.shade.ShadePost.dhCompositeDrawn(this.formats != null);
 	}
 
 	@Override
