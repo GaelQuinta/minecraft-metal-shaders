@@ -2,8 +2,10 @@
 
 Two looks, on a settings page of their own, **Mobs** (`ShadeOptions.java`). The code is `ShadeSelfLit.java` and
 `shade_selflit.metal`, with three mixins (`ShadeSelfLitMixin`, `ShadeGlowSquidMixin`, `ShadeGlowParticleMixin`) and the
-entity shading in `shade_entity.metal`. Both looks are on by default. With both keys off, nothing is marked and the
-entity shading is main's.
+entity shading in `shade_entity.metal`. Own colours is a bug fix and on by default. The glow squid's look is opt-in:
+off by default and read at startup (`ShadeSelfLit.SQUID_ON`). Off, its code is not compiled (`SHADE_GLOW_SQUID`), its
+lanes are not packed, `ShadeGlowSquidMixin` leaves the game's pipeline alone, and a glow squid is a self-lit mob like the
+others. With both keys off, nothing is marked and the entity shading is main's.
 
 ## Own colours (`mcopt.shade.selfLit`)
 
@@ -22,7 +24,10 @@ which the game's own values leave at 0 (multiples of 16):
 | block, low | the world's block light where the mob stands |
 | block, high | the renderer's level, as before |
 
-A path that does not know the tags (the game's lightmap lookup, a pipeline left unpatched) sees what it saw before. The
+The marks are for `shadeEntityShade` only. In the patched entity vertex stages (`ShadeEntity.vertexPatch`) the game's
+own lightmap lookup and the dynamic lights read the coordinates with both low nibbles cleared when there is a tag: the
+renderer's levels, as before. (They sample the lightmap at uv / 256 with no masking, so a tag of 13 moved the lookup by
+13/16 of a texel.) A pipeline left unpatched (a resource pack's own shaders) still reads the marked coordinates. The
 shader lights a marked mob with the world's light where it stands, as any other mob, and adds its own light as
 emission in its own colours: the light a white lamp of the torch's luminance would give (`.gain`, 1). Not marked: a mob
 on fire (its fire lights it) and the local player (its level may be the light it holds).
@@ -39,7 +44,7 @@ their size with a finer resource pack.
 
 | Key | Default | Menu |
 |---|---:|---|
-| `mcopt.shade.glowSquid` | true | **Bioluminescence** (off: a self-lit mob like the others) |
+| `mcopt.shade.glowSquid` | false | **Bioluminescence** (off: a self-lit mob like the others; restart) |
 | `.speed` | 1 | **Speed** of every cycle (0: still) |
 | `.opacity` | 0.6 | **Opacity in the dark**: where its own light is what one sees of it |
 | `.dayOpacity` | 0.6 | **Opacity in light**: by day, near torches. Both at 1: the game's cutout pipeline, as before |
@@ -113,6 +118,24 @@ The plain squid is drawn as the game draws it. Tried on it: a clear body (a glas
 front its texture's flat pale middle read as a hole, which the blur and then pigment spots were added to hide), then a
 solid body with a living skin (pigment patches that drift, a wet sheen, chromatophores that open and close). A squid
 keeps moving, and the skin was not seen in play.
+
+## After the first review
+
+- The look's switch went to startup and off by default (above). Its other keys stay live while it is on.
+- A glow squid made dark by a hit asks its renderer for the brighter of its fading level and the world's, so beside a
+  block of light 15 it asked for 15, which the shader reads as its lights being on. While it is dark, its level is capped
+  at 14 there (`ShadeSelfLit.squidDark`).
+- Marked glow particles reach lightmap 15/15 under the open sky and in bright places, and took the full-bright particles'
+  early return (flames, sparks) before their own light. They are excluded from it.
+- The blur's ring of taps turns with the frame index only when the TAA can smooth it (`ssr.y`).
+- The clear body's pipeline follows the shading: in the Nether and End without their own lighting, entities keep the
+  game's colour and alpha, so the squid keeps the game's pipeline there too (`ShadeDims.entitiesLit`).
+
+Checked offline: `validate.sh` with the game's entity stages (`MCOPT_GEN_DIR`), with and without
+`-Dmcopt.shade.glowSquid=true` (38 entity pipelines build both ways), `own/check.sh`, `lightingcheck`,
+`mixins/check.sh`, `lang/check.py` and `taatest moments`. In game, the dark cave with three glow squids, an allay and a
+vex, once with the defaults and once with the look on: the defaults show the squid in its own teal, the allay blue and
+the vex white. With the look on, the picture is the PR's.
 
 ## Not checked
 

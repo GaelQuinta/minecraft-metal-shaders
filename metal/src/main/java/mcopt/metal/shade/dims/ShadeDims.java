@@ -104,6 +104,14 @@ public final class ShadeDims {
 		return new float[] {(float) (Math.cos(e) * Math.sin(a)), (float) Math.sin(e), (float) (Math.cos(e) * Math.cos(a))};
 	}
 
+	/**
+	 * The shader lights entities in this dimension (shade_entity.metal): the overworld, or the Nether and End with their own
+	 * lighting on. Elsewhere entities keep the game's colour (ShadeGlowSquidMixin follows it).
+	 */
+	public static boolean entitiesLit() {
+		return dimension == ShadeFrame.DIM_OVERWORLD || dimsLit;
+	}
+
 	/** DimsFogMixin: vanilla's fog distances in the Nether / End before they are pushed away (our fog scales with them). */
 	public static void vanillaFog(float start, float end) {
 		vanillaFogStart = start;

@@ -124,13 +124,16 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	float selfAlpha = 1.0, selfLit = 1.0, selfLevel = 0.0;
 	bool selfWet = false; // a glow squid in water
 	half selfSky = 0.0h;  // its sky light (whether the water above it is open to the sky)
+	int selfKind = 0;
 	if (kind == SHADE_ENT_ENTITY || kind == SHADE_ENT_PARTICLE) {
 		ShadeSelf self = shadeSelfRead(light, L);
+		selfKind = self.kind;
 		if (self.kind != 0) {
 			block = self.block;
 			sky = self.sky;
 			// (a particle faces the camera: no face shading)
 			half form = kind == SHADE_ENT_PARTICLE ? half(1.0) : mix(half(1.0), shadeVanillaFace(half3(n), f.flags.x), half(0.7));
+#ifdef SHADE_GLOW_SQUID
 			if (self.kind == 2 && kind == SHADE_ENT_ENTITY && debug == 0) {
 				ShadeSquid squid = shadeSquidLook(albedoSrgb.rgb, uvSize, n, p, float(form), self, f, L);
 				albedo = mix(shadeToLinear(half3(saturate(overlay.rgb))), squid.albedo, half(saturate(overlay.a)));
@@ -140,14 +143,17 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 				selfGlow = squid.glow;
 				selfWet = self.wet;
 				selfSky = self.sky;
-			} else {
+			} else
+#endif
+			{
 				selfGlow = shadeSelfGlow(albedo, self, form, f, L);
 			}
 		}
 	}
 	float ex = shadeExposure(f, g);
-	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow
-	if (kind == SHADE_ENT_PARTICLE && light.x > 0.99 && light.y > 0.99) {
+	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow; not the
+	// marked glow particles, whose coordinates reach 15/15 too (their own light is added below, in their own colours)
+	if (kind == SHADE_ENT_PARTICLE && selfKind == 0 && light.x > 0.99 && light.y > 0.99) {
 		float3 rad = albedo.b > albedo.r * 1.35h
 			? float3(albedo) * 7.5
 			: float3(albedo) * float3(f.ambientBlock.xyz) * 3.8 + float3(albedo) * 0.9;
@@ -261,8 +267,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		}
 	}
 	// (the glow squid's clear body, below) the world's light on it: taken before the dynamic lights, the glow squid's own among them
+#ifdef SHADE_GLOW_SQUID
 	bool selfClear = min(selfAlpha, selfLit) < 1.0;
 	float selfWorld = selfClear ? max(shadeLuma(radiance), 0.0) : 0.0;
+#endif
 	int dynKind = kind == SHADE_ENT_PARTICLE ? SHADE_DYN_PARTICLE : kind == SHADE_ENT_HAND ? SHADE_DYN_HAND : SHADE_DYN_ENTITY;
 	radiance += shadeDynamicLights(shadeDynIn(p, n, float3(albedo), frag.xy, sky, block, dynKind), f, L, &R);
 #ifdef SHADE_DYNLIGHT
@@ -286,6 +294,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	if (cl.ore.w > 0.0 && debug == 0)
 		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), f.cameraFract.xyz, p, sky);
 #endif
+#ifdef SHADE_GLOW_SQUID
 	float selfOwn = 0.0; // how much of what one sees of the glow squid's clear body is its own light, not the world's
 	if (selfClear) {
 		// The glow squid's clear body has two opacities: one where its own light is what one sees of it, in the dark, and
@@ -297,6 +306,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		selfAlpha = mix(selfLit, selfAlpha, selfOwn);
 		selfGlow *= 1.0 / max(selfAlpha, 0.05); // (blended over what is behind: the glow is not thinned with the body)
 	}
+#endif
 	radiance += selfGlow;
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
@@ -321,7 +331,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	}
 #endif
 	float3 rgb = shadeFinish2(radiance, vanillaFog, f, L, ex);
-#ifndef MCOPT_HAND
+#if !defined(MCOPT_HAND) && defined(SHADE_GLOW_SQUID)
 	// What stands behind the glow squid's clear body (shade_selflit.metal): the blur, painted on the body; or, with the blur off,
 	// what the blending finds there, except where the view goes up to the water's surface from below (the surface is drawn
 	// after the squid and fails the depth test behind it: the sky itself showed): there, the water at the end of sight

@@ -34,7 +34,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * glow item frame at 5 or more), and the glow squid, which also carries its phase and whether it is in water. The mark
  * sits in the lightmap coordinates' low nibbles, with the world's block light; shade_selflit.metal reads it. An entity on
  * fire is lit by its fire, and the local player's level may be the light it holds (DynLightEntityRendererMixin): neither is
- * marked.
+ * marked. A glow squid made dark by a hit does not ask for its own light beside a block of light 15 (ShadeSelfLit.squidDark).
  */
 @Mixin(EntityRenderer.class)
 abstract class ShadeSelfLitMixin {
@@ -43,7 +43,7 @@ abstract class ShadeSelfLitMixin {
 		if (!ShadeEntity.ON) return;
 		int packed = cir.getReturnValueI();
 		if (entity instanceof GlowSquid squid && ShadeSelfLit.squid()) {
-			cir.setReturnValue(ShadeSelfLit.mark(packed, worldBlock(entity, partialTickTime),
+			cir.setReturnValue(ShadeSelfLit.mark(ShadeSelfLit.squidDark(packed, squid.getDarkTicksRemaining()), worldBlock(entity, partialTickTime),
 				ShadeSelfLit.squidTag(entity.getId(), squid.isInWater())));
 			return;
 		}

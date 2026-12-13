@@ -675,7 +675,8 @@ public final class ShadeOptions {
 			h("Calamar luminoso", "Glow squid"),
 			toggle(ShadeSelfLit.SQUID, "Bioluminiscencia", "Bioluminescence",
 				"Cuerpo azul translúcido, con manchas magenta y verdes que se desplazan y luces que se encienden y se apagan. No: su textura original.",
-				"A clear blue body with drifting patches of magenta and green, and lights that come and go. Off: its original texture.", true),
+				"A clear blue body with drifting patches of magenta and green, and lights that come and go. Off: its original texture.", false)
+				.restart(),
 			pct(ShadeSelfLit.SQUID + ".speed", "Velocidad", "Speed",
 				"Qué tan rápido cambian sus luces y sus colores. 0 %: quietos.",
 				"How fast its lights and colours change. 0%: still.", 0, 400, Math.round(ShadeSelfLit.SPEED * 100f)),

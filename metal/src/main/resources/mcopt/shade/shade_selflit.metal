@@ -59,12 +59,17 @@ static inline ShadeSelf shadeSelfRead(float2 light, constant ShadeLook &L) {
 	int tag = int(lo.y);
 	if (tag == 0) return s;
 	s.sky = half(saturate(hi.y * (1.0 / 15.0)));
+#ifdef SHADE_GLOW_SQUID
 	s.kind = tag >= 2 && L.gradeOut[1].w > 0.0 ? 2 : 1;
+#else
+	s.kind = 1; // (no glow squid tags without its look: ShadeSelfLit.SQUID_ON)
+#endif
 	s.block = half(lo.x * (1.0 / 15.0));
 	// the game's lightmap brightness of a level: b / (4 - 3 b). No own light when the renderer's level is the world's
 	// (a squid relighting where a torch is brighter than it)
 	float b = saturate(hi.x * (1.0 / 15.0));
 	s.own = hi.x > lo.x ? half(b / (4.0 - 3.0 * b)) : 0.0h;
+#ifdef SHADE_GLOW_SQUID
 	if (tag >= 2) {
 		int k = tag - 2;
 		if (k >= 6) {
@@ -76,9 +81,11 @@ static inline ShadeSelf shadeSelfRead(float2 light, constant ShadeLook &L) {
 		// a hit, unless the world's own block light there is 15)
 		if (hi.x >= 15.0) s.own = 1.0h;
 	}
+#endif
 	return s;
 }
 
+#ifdef SHADE_GLOW_SQUID // (mcopt.shade.glowSquid, at startup: ShadeSelfLit.defines)
 // ---- the glow squid's clear body, and what stands behind it---------------------------------------------------------------
 // A blended mob is drawn before the water, which then takes it for what lies behind its surface. Through a clear body the
 // lake's bed got the water of the short way to the squid only, and came out as if dry (a sunlit brown window in the blue);
@@ -118,7 +125,7 @@ static float3 shadeSquidAround(float3 p, float2 pixel, texture2d<half> prev, con
 	float4 pc = L.prevViewProjNoJitter * float4(p, 1.0);
 	float2 uv = pc.w > 1e-3 ? pc.xy / pc.w * 0.5 + 0.5 : pixel * f.screen.zw;
 	float2 r = (SHADE_SQUID_AROUND * 0.5) * abs(float2(f.proj[0][0], f.proj[1][1])) / max(pc.w, 1.0);
-	float turn = 6.2831853 * shadeNoise(pixel, f.flags2.x);
+	float turn = 6.2831853 * shadeNoise(pixel, L.ssr.y > 0.5 ? f.flags2.x : 0); // (a still pattern without the TAA to smooth it)
 	float4 sum = float4(0.0);
 	for (int i = 0; i < 8; i++) {
 		float a = turn + float(i) * 2.39996323, d = sqrt(0.3 + 0.0875 * (float(i) + 0.5));
@@ -129,6 +136,8 @@ static float3 shadeSquidAround(float3 p, float2 pixel, texture2d<half> prev, con
 	return sum.rgb / sum.a;
 }
 
+#endif
+
 // A self-lit mob's own light: its colours under a white light of the torch's luminance (gain 1), with part of the game's
 // face shading (form: 1 = none) so that the mob keeps its shape.
 static inline float3 shadeSelfGlow(half3 albedo, ShadeSelf self, half form, constant ShadeFrame &f, constant ShadeLook &L) {
@@ -136,6 +145,7 @@ static inline float3 shadeSelfGlow(half3 albedo, ShadeSelf self, half form, cons
 	return float3(albedo) * (shadeLuma(float3(f.ambientBlock.xyz)) * gain * float(self.own * form));
 }
 
+#ifdef SHADE_GLOW_SQUID
 // ---- the glow squid ----------------------------------------------------------------------------------------------------
 // A clear body with an iridescent film (a soft blue, with patches of magenta and of green that drift over it and shift with
 // the view), which glows faintly in those colours, and the texture's own light points (its mint spots, eyes, mouth ring and
@@ -232,5 +242,6 @@ static ShadeSquid shadeSquidLook(float3 tex, float4 uvSize, float3 n, float3 p, 
 	q.lit = litOpacity >= 0.995 ? 1.0 : saturate(litOpacity + (1.0 - litOpacity) * dense);
 	return q;
 }
+#endif
 
 #endif
