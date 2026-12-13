@@ -282,6 +282,8 @@ public final class ShadeMsl {
 
 	private static final String WEATHER_SIGNATURE = "fragment main0_out main0(main0_in in [[stage_in]]";
 	private static final String WEATHER_RESULT = "out.fragColor = calculateFinalColor(";
+	// Locations 0..3 carry vanilla fog distances, texture coordinates and colour. Block light and type are per column.
+	private static final String WEATHER_COLUMN = "\n    float2 mcoptWeatherColumn [[user(locn4), flat]];\n";
 
 	/**
 	 * minecraft:pipeline/weather (fragment): vanilla's generated rain and snow shader, with its result re-lit at the end
@@ -293,10 +295,13 @@ public final class ShadeMsl {
 		int at = generated.indexOf(WEATHER_RESULT);
 		if (!generated.contains(WEATHER_SIGNATURE) || at < 0) return generated;
 		int end = generated.indexOf(';', at) + 1;
-		boolean m3 = ShadeWeather.MODULE && !generated.contains("[[position]]");
-		String call = m3 ? "shadeWeather3(out.fragColor, mcoptFragCoord, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu, mcoptSkyLut, mcoptSkyLutSmplr)"
+		if (end == 0) return generated;
+		boolean m3 = ShadeWeather.MODULE && !generated.contains("[[position]]") && !generated.contains("user(locn4)");
+		String call = m3 ? "shadeWeather3(out.fragColor, mcoptFragCoord, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu, mcoptSkyLut, mcoptSkyLutSmplr, in.mcoptWeatherColumn)"
 			: "shadeWeather(out.fragColor, mcoptShadeFrame, mcoptShadeLook, mcoptShadeGpu)";
-		String patched = generated.substring(0, end) + "\n    out.fragColor = " + call + ";" + generated.substring(end);
+		String patched = generated.substring(0, end) + "\n    out.fragColor = " + call + ";"
+			+ (m3 ? "\n    if (out.fragColor.a <= 0.0) discard_fragment();" : "") + generated.substring(end);
+		if (m3) patched = patched.replaceFirst("struct main0_in\\s*\\{", "$0" + WEATHER_COLUMN);
 		patched = patched.replace(WEATHER_SIGNATURE, WEATHER_SIGNATURE
 			+ ", constant ShadeFrame& mcoptShadeFrame [[buffer(16)]], constant ShadeLook& mcoptShadeLook [[buffer(17)]], constant ShadeGpu& mcoptShadeGpu [[buffer(18)]]"
 			+ (m3 ? ", float4 mcoptFragCoord [[position]], texture2d<half> mcoptSkyLut [[texture(17)]], sampler mcoptSkyLutSmplr [[sampler(13)]]" : ""));
@@ -307,14 +312,18 @@ public final class ShadeMsl {
 	private static final String VERTEX_BODY = "main0_out out = {};";
 
 	/**
-	 * minecraft:pipeline/weather (vertex, M3 weather with mcopt.shade.rainSlant): vanilla's generated stage with the column
-	 * vertices leaned along the wind before anything uses them (weather.metal shadeRainSlant). Unchanged if the source doesn't
-	 * have the expected shape.
+	 * Minecraft 26.3 gives rain columns U endpoints 0 and 1, while snow adds a scrolling offset. Identify them here,
+	 * before interpolation, so snow keeps its own lighting and visibility even across a biome border. A live slant of
+	 * zero leaves the positions untouched. The original UV2 still feeds vanilla's lightmap.
 	 */
 	public static String weatherVertex(String generated) {
-		if (!ShadeWeather.MODULE || !ShadeWeather.SLANT || !generated.contains(VERTEX_SIGNATURE) || !generated.contains(VERTEX_BODY)
-			|| !generated.contains("in.Position")) return generated;
-		String patched = generated.replace(VERTEX_BODY, VERTEX_BODY + "\n    in.Position = shadeRainSlant(in.Position, mcoptShadeLook);")
+		if (!ShadeWeather.MODULE || !generated.contains(VERTEX_SIGNATURE) || !generated.contains(VERTEX_BODY)
+			|| !generated.contains("in.Position") || generated.contains("user(locn4)")) return generated;
+		String block = generated.contains("in.UV2") ? "saturate(float(in.UV2.x) / 240.0)" : "0.0";
+		String snow = generated.contains("in.UV0") ? "float(in.UV0.x != 0.0 && in.UV0.x != 1.0)" : "-1.0";
+		String patched = generated.replaceFirst("struct main0_out\\s*\\{", "$0" + WEATHER_COLUMN)
+			.replace(VERTEX_BODY, VERTEX_BODY + "\n    out.mcoptWeatherColumn = float2(" + block + ", " + snow + ");"
+				+ "\n    in.Position = shadeRainSlant(in.Position, mcoptShadeLook);")
 			.replace(VERTEX_SIGNATURE, VERTEX_SIGNATURE + ", constant ShadeLook& mcoptShadeLook [[buffer(17)]]");
 		return prelude() + resource("weather.metal") + "\n" + patched;
 	}
@@ -498,7 +507,7 @@ public final class ShadeMsl {
 			List.of("DynamicTransforms", "Projection", "Sampler0")));
 		MetalShaderRegistry.register(SUNRISE, new MetalShaderRegistry.Variant(generated -> sunriseVertex, null, matrices));
 		for (String name : CLOUDS) MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(null, generated -> cloudFragment, List.of("CloudInfo")));
-		MetalShaderRegistry.register(WEATHER, new MetalShaderRegistry.Variant(ShadeWeather.MODULE && ShadeWeather.SLANT ? ShadeMsl::weatherVertex : null,
+		MetalShaderRegistry.register(WEATHER, new MetalShaderRegistry.Variant(ShadeWeather.MODULE ? ShadeMsl::weatherVertex : null,
 			ShadeMsl::weather, List.of()));
 		if (ShadeWeather.MODULE && ShadeWeather.LIGHTNING) MetalShaderRegistry.register(LIGHTNING, new MetalShaderRegistry.Variant(null, ShadeMsl::lightning, List.of()));
 		MetalShaderRegistry.register(STARS, new MetalShaderRegistry.Variant(generated -> starsVertex, null, matrices));
