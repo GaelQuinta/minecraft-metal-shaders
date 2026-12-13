@@ -57,6 +57,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
 			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			LAMP_EDIT_REACH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_lamp_edit_reach").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			YOUNG_BUDGET = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_budget").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
@@ -442,6 +444,10 @@ public final class ShadePixelGi {
 	}
 	// The page's "Catch-up rays" (ShadeGiOptions.CATCH_UP) stores its choice here: off, or the budget in percent (0: no limit).
 	static final String YOUNG_BUDGET = YOUNG_PATHS + ".budget";
+	// A placed light that changes restarts the history of receivers more than 12 blocks from it only where they see it (the
+	// trace's lamp-edit bound, ptgi_pixel.metal emitterReject): on by default, read live; false restarts every receiver the
+	// bound alone reaches, as before (in a dim 96-block view, most of it for any lamp in the scene).
+	static final String LAMP_EDIT_REACH = "mcopt.shade.ptgi.test.lampEditReach";
 
 	/**
 	 * The young paths' mode. The budget decides (the page's row, and every preset gives one: GiBudget.CATCH_UP): off when it
@@ -810,6 +816,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_BUDGET, 0f, 0f, 100f) / 100f);
+			Native.LAMP_EDIT_REACH.invokeExact(state, Live.b(LAMP_EDIT_REACH, true) ? 1 : 0);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);

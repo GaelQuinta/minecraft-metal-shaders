@@ -545,6 +545,7 @@ static void mirrorGuideRestart(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 #include "hiddenedits.h"
 #include "dooredits.h"
 #include "lightedits.h"
+#include "lampreach.h"
 #include "energylamp.h"
 #include "fence.h"
 #include "furniture.h"
@@ -960,6 +961,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_LIGHT_EDITS")) {
 			lightEdits(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_LAMP_REACH_ONLY")) {
+			lampReach(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_SHAFTS_ONLY")) {

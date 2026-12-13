@@ -122,6 +122,10 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # receivers walled off from it keep their history, a lamp on a clock leaves the receivers it barely lights theirs, and
     # frames without an edit are the same bit for bit with the switch. (quick: the feature's one check)
     step GI_LIGHT_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
+    # A placed light that changes restarts only the receivers that can see it beyond 12 blocks (mcopt.shade.ptgi.test.lampEditReach):
+    # a lamp sealed in the stone going out restarts at most 1% of a dim view (all of it without the switch), and the room's
+    # own lamp is followed no later (lampreach.h).
+    step GI_LAMP_REACH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # A window filled with joined fences passes the sky and sun its gaps allow, lone posts more, a solid wall none.
     step GI_FENCE_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=200 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 320 compute 2
     # Furniture traced as its outline boxes: a face on its box (a hopper's) and a model inside it (a bell's) are lit as with no

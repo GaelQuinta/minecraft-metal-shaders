@@ -4,6 +4,10 @@ struct GiChangedRegion { float4 minimum, maximum; };
 struct GiChanges {
 	float4 minimum, maximum, emitterMinimum, emitterMaximum;
 	GiChangedRegion earlier[3];
+	// mcopt.shade.ptgi.test.lampEditReach: the changed lamps one by one (local cell, peak change in source power) and
+	// their number in lampInfo.x (0: the box above alone), mcgipixel.m GiFrameChanges.
+	float4 lamps[4];
+	uint4 lampInfo;
 };
 struct GiGeometry {
 	uint4 info;

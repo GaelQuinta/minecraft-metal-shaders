@@ -273,6 +273,9 @@ typedef struct {
 	bool youngResized, youngQuieted;
 	// mcopt.shade.ptgi.test.youngPaths.budget (mcgiyoung.h): the share, the counts' ring and its kernel (built with the tracer).
 	float youngBudget;
+	// mcopt.shade.ptgi.test.lampEditReach (on by default): a lamp edit restarts receivers more than GI_LAMP_EDIT_NEAR blocks
+	// from it only where they see the lamp (ptgi_pixel.metal, emitterReject).
+	bool lampEditReach;
 	id<MTLBuffer> youngCounts[3];
 	int youngCountFrame;
 	id<MTLComputePipelineState> youngCount;
@@ -422,6 +425,10 @@ typedef struct {
 	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): one texel in this many traces bounce each frame; 0 or 1 off.
 	uint32_t bounceCycle;
 } GiPixel;
+// mcopt.shade.ptgi.test.lampEditReach (Java, every frame; on by default): see emitterReject in ptgi_pixel.metal.
+void mc_gipixel_lamp_edit_reach(GiPixel *s, int on) {
+	if (s) s->lampEditReach = on != 0;
+}
 // GI_FIXED_GUIDE_WRITE: the full-size raster guides (material, replaced) are allocated without shader write while the
 // polished mirrors (the one kernel that writes them) are not asked for, so that Metal may keep them losslessly compressed:
 // the world pass's writes, the guide clear and every later read move less memory. A frame that asks for the mirrors while
@@ -1565,6 +1572,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		}
 		s->device = [device retain];
 		s->leafTransmit = .5f; // (the author's back light at his default Leaf light, until Java sets it)
+		s->lampEditReach = true; // (as in the game; fixtures turn it off with mc_gipixel_lamp_edit_reach to compare)
 		s->rayLibrary = [lib retain];
 		// The filter kernels declare function constant 57 (GI_TEST_DETAIL), so they are specialized here with it left
 		// undefined: the kernels without the detail code. giFilterDetail builds the other pair.
@@ -2098,6 +2106,10 @@ typedef struct {
 	GiChanges geometry;
 	GiEmitterEdit emitter;
 	GiChanges earlier[3];
+	// mcopt.shade.ptgi.test.lampEditReach: the publication's changed lamps one by one (local cell, peak change), and
+	// lampInfo.x their number (0: more than four or the switch off: the box above alone), as ptgi_pixel.metal's GiChanges.
+	simd_float4 lamps[4];
+	simd_uint4 lampInfo;
 } GiFrameChanges;
 
 static GiFrameChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p, GiEmitterEdit emitter) {
@@ -2376,6 +2388,14 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		s->lightEditCount = count;
 		s->lightEditAge = 0;
 		if (again && !(p->control.x & GI_TRY_LIGHT_MEMORY)) changes.emitter.minimum.w = 0;
+	}
+	// The changed lamps one by one, for the trace's bounded restart (mcopt.shade.ptgi.test.lampEditReach).
+	if (changes.emitter.minimum.w > 0) {
+		if (s->lampEditReach && lights->count >= 1 && lights->count <= 4) {
+			for (int i = 0; i < lights->count; i++)
+				changes.lamps[i] = (simd_float4){lights->at[i].x, lights->at[i].y, lights->at[i].z, lights->peak[i]};
+			changes.lampInfo.x = (uint32_t)lights->count;
+		}
 	}
 	// Receivers this close to the changed cells lose their reprojection on the publication frame.
 	if (changes.geometry.maximum.w > 0) changes.geometry.maximum.w = filterEdits ? 1e-6f : 6.0f;

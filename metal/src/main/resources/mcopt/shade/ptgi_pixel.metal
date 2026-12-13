@@ -143,6 +143,27 @@ static int giBodyFaces(constant GiPixelParams &p) {
 	float m = p.moverBounds[61].w;
 	return m > 1.5 ? 2 : m > .5 ? 1 : 0;
 }
+// mcopt.shade.ptgi.test.lampEditReach: how near a changed lamp a receiver restarts on the bound alone (the geometry edits'
+// reach, ptgi_denoise.metal), and whether a receiver sees a lamp's cell: a walk through the cells (3D DDA, as giEditSight)
+// that full opaque blocks stop, the lamp's own cell excepted (a lit furnace or a redstone lamp is one). Cells outside
+// the scene count as open.
+constant float GI_LAMP_EDIT_NEAR = 12.;
+static bool giLampSight(float3 from, float3 to, int3 target, GiGrid cells, int side) {
+	float3 d = to - from;
+	int3 cell = int3(floor(from)), step = int3(sign(d));
+	float3 inverse = 1. / max(abs(d), float3(1e-6));
+	float3 next = select(from - floor(from), floor(from) + 1. - from, d > 0) * inverse;
+	for (int k = 0; k < 3 * side; k++) {
+		if (all(cell == target)) return true;
+		if (k > 0 && all(cell >= 0) && all(cell < side) && cells[giIndex(uint3(cell), uint(side))].albedo.w == 1) return false;
+		float t = min(next.x, min(next.y, next.z));
+		if (t >= 1.) return true;
+		if (next.x == t) { cell.x += step.x; next.x += inverse.x; }
+		else if (next.y == t) { cell.y += step.y; next.y += inverse.y; }
+		else { cell.z += step.z; next.z += inverse.z; }
+	}
+	return true;
+}
 static bool giTerrainReceiver(GiGrid cells, int side, bool foliage, thread int3 &solid, thread int3 &air, bool bodies = false) {
 	device const GiCell &back = cells[giIndex(uint3(solid), side)];
 	device const GiCell &front = cells[giIndex(uint3(air), side)];
@@ -937,12 +958,26 @@ kernel void gi_pixel_trace(
 	// A change to a bright distant lamp can dominate a dark receiver without a
 	// nearby geometry edit. Its inverse-square bound scales with the source
 	// change and is tested only on the frame that publishes the edited scene.
+	// (mcopt.shade.ptgi.test.lampEditReach, on by default: beyond GI_LAMP_EDIT_NEAR blocks of the changed lamps a receiver
+	// restarts only for a lamp whose own change passes the bound and that it can see, giLampSight. The bound alone, with
+	// no sight and the summed change of every lamp at the box's distance, restarted most of a night view at 96 blocks for
+	// a lamp toggled 40 blocks away behind walls: the dimmer the view, the lower the threshold. Within the near distance,
+	// where light from the lamp reaches round a doorway or off the next wall, nothing changes.)
 	bool emitterReject = false;
 	if (valid && changes.emitterMinimum.w > 0 && p.settings.w > .5) {
 		float3 delta = max(max(changes.emitterMinimum.xyz-local,local-changes.emitterMaximum.xyz),0.);
 		float potential = changes.emitterMinimum.w / max(dot(delta,delta),.25);
 		float visible = max(.001 / max(gpu[44],.001), .10 * max(light.r,max(light.g,light.b)));
 		emitterReject = potential >= visible;
+		if (emitterReject && changes.lampInfo.x > 0 && length(delta) > GI_LAMP_EDIT_NEAR) {
+			emitterReject = false;
+			for (uint i = 0; i < min(changes.lampInfo.x, 4u) && !emitterReject; i++) {
+				float4 lamp = changes.lamps[i];
+				float3 away = max(max(lamp.xyz - local, local - (lamp.xyz + 1.)), 0.);
+				if (lamp.w / max(dot(away, away), .25) < visible) continue;
+				emitterReject = giLampSight(local + .02 * n, lamp.xyz + .5, int3(lamp.xyz), cells, side);
+			}
+		}
 	}
 	// An offscreen receiver has no prior observation. A zero motion vector at a
 	// camera cut would instead point to a different patch of the same wall.
