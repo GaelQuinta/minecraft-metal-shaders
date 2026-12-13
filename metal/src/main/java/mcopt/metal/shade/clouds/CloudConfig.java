@@ -592,7 +592,8 @@ public final class CloudConfig {
 		String v = System.getProperty(key);
 		if (v == null) return def;
 		try {
-			return Float.parseFloat(v.trim());
+			float parsed = Float.parseFloat(v.trim());
+			return Float.isFinite(parsed) ? parsed : def;
 		} catch (NumberFormatException e) {
 			return def;
 		}
