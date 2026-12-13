@@ -244,7 +244,8 @@ public final class ShadeFoliage {
 		if (ShadeBindings.ctx() == 0) return;
 		if (pending != null) upload(pending);
 		long now = System.nanoTime();
-		double dt = lastNanos == 0 ? 0 : Math.min(0.25, (now - lastNanos) / 1e9);
+		// at the level's tick rate (ShadeTicks): leaves and plants stand still under /tick freeze, as the clouds do
+		double dt = lastNanos == 0 ? 0 : Math.min(0.25, (now - lastNanos) / 1e9) * ShadeTicks.rate(level.tickRateManager());
 		lastNanos = now;
 		float leaves = Live.f("mcopt.shade.foliage.leaves", 1f, 0f, 3f), plants = Live.f("mcopt.shade.foliage.plants", 1f, 0f, 3f);
 		boolean push = Live.b("mcopt.shade.foliage.push", true);

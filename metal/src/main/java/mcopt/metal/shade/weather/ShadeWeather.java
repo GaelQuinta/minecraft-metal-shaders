@@ -170,9 +170,9 @@ public final class ShadeWeather {
 	}
 	/** Wind direction (radians from +x toward +z), slant, gust; snowfall at the camera 0..1 (smoothed: snow flakes' look). */
 	static float windAngle, slant, gust, snowfall;
-	/** (1.2.7) windAngle's eased value (radians, unwrapped) and the time of its last step (0: not yet). */
+	/** (1.2.7) windAngle's eased value (radians, unwrapped) and the weather's seconds at its last step (NaN: not yet). */
 	private static double windEase;
-	private static long windNanos;
+	private static double windSeconds = Double.NaN;
 
 	/** (1.2.7) The wind's direction (radians from +x toward +z), for the waving foliage. */
 	public static float windAngle() {
@@ -278,10 +278,11 @@ public final class ShadeWeather {
 		// 1.2.7 (audit B11/D3): eased toward that along the shorter arc over a few seconds. It used to jump in one frame at every
 		// game day (a new hashed direction) and every hour (the wall clock's wrap): the rain's slant flipped, and with 1.2.7 every
 		// plant and leaf swung to the new lean at once
-		long now = System.nanoTime();
-		if (windNanos == 0) windEase = target;
-		else windEase += Math.IEEEremainder(target - windEase, Math.PI * 2) * (1 - Math.exp(-Math.min(1.0, (now - windNanos) / 1e9) / 6.0));
-		windNanos = now;
+		// The easing runs on the same seconds (ShadeFrameUpdater: at the level's tick rate, wrapped every hour), so the lean stops
+		// with them under /tick freeze instead of catching up with the target for a few more seconds
+		if (Double.isNaN(windSeconds)) windEase = target;
+		else windEase += Math.IEEEremainder(target - windEase, Math.PI * 2) * (1 - Math.exp(-Math.min(1.0, Math.floorMod((long) Math.round((seconds - windSeconds) * 1e6), 3_600_000_000L) / 1e6) / 6.0));
+		windSeconds = seconds;
 		windAngle = (float) windEase;
 		gust = (float) (0.5 + 0.5 * Math.sin(seconds * 0.71) * Math.sin(seconds * 0.23 + 1.3));
 		slant = rainSlant() ? (0.12f + 0.22f * thunder) * (0.75f + 0.5f * gust) : 0f;

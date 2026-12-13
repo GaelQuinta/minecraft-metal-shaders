@@ -699,3 +699,30 @@ overhead and the resolve is DRAM-bound, so the remaining levers are fewer pixels
 timer 0.20 -> 0.15 in M3.1, whole frame not measurable then), a 4x4 checkerboard (now that the comb is fixed, march rays
 -44 %, more grain in motion) or the async/previous-frame scheme of "M3.1 performance" step 4 - each a look/latency
 trade-off for Gael to choose, not done here.
+
+## Game ticks (/tick freeze, step, rate)
+
+The game's own clouds move by game ticks, so `/tick freeze` stops them. Ours, their shadows and the waving foliage kept
+moving: each integrated real frame time. They now run at the level's tick rate (`ShadeTicks.rate`: 0 while frozen, 1 at
+20 ticks per second, scaled by `/tick rate`; a `/tick step` moves them for its ticks):
+
+- `ShadeClouds`: the wind step (`move`), which also carries the cloud shadows and the blocky cells.
+- `ShadeFoliage`: the wobble and gust phases of plants, leaves and vines.
+- `ShadeFrameUpdater` / `ShadeWeather`: the weather's seconds (the wind's slow wander and gusts, the rain's slant), and the
+  easing of the wind's direction, which ran on its own nanosecond clock and kept turning the plants for ~6-18 s after a freeze.
+
+The water's and the sky's clocks stay on real time. `mcopt.shade.tickTime=false` (read every frame) restores real time
+everywhere. `ShadeTicks.rate` takes the `TickRateManager`, not the level: passing a `ClientLevel` as a `Level` made the
+verifier load game classes in `ShadeClouds`, which the offline checks reach (`ShadeLook.pack`), and lightingcheck died with
+`NoClassDefFoundError`.
+
+Measured on M1 Max, 2560 x 1440 at render scale 0.8, in the bench's variant shots, which freeze ticks around the shots
+(five shots ~2 s apart, each compared with the first; mean absolute difference per channel, 8-bit):
+
+| | main | this change |
+|---|---|---|
+| sky with clouds (top 45 %) | 5.86, 9.48, 12.02, 13.85 | 0.76, 0.76, 0.82, 0.80 |
+| ground with grass, flowers and their shadows | 3.74, 4.24, 6.63, 7.69 | 0.58, 0.31, 0.45, 0.69 |
+
+With foliage, leaves and push off in the same session the ground gives 0.64, 0.62, 0.20: what is left is TAA's noise. No GPU
+work changes.
