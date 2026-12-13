@@ -120,6 +120,11 @@ public final class ShadeFrame {
 	public int frameIndex;
 	public boolean underwater;
 	public int eyeSkyLight = 15;
+	/**
+	 * (mcopt.shade.water.fogSky) Under water: the sky light just above the water over the camera, where daylight enters the
+	 * water the eye is in (15 over 32 blocks of water or more: the open sea); out of water the eye's. CPU only (waterFog).
+	 */
+	public int waterSkyLight = 15;
 	/** (#107) Smoothed dry-biome fraction around the camera (0 = wet biome, 1 = deep desert/savanna/badlands). */
 	public float biomeDry;
 

@@ -25,9 +25,11 @@ import net.minecraft.client.renderer.state.GameRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
+import net.minecraft.world.level.material.Fluids;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.joml.Vector3fc;
@@ -91,7 +93,8 @@ public final class ShadeFrameUpdater {
 	/**
 	 * The fog (and clear) colour under water while shading is on in the overworld (ShadeFogMixin): the light scattered in
 	 * the water toward the eye, from last frame's sun or moon and sky light, darker with depth (sky light at the eye), through
-	 * the frame's exposure and tone curve (ShadeFrame.output). Deep teal by day, near black at night. dest: sRGB, alpha kept.
+	 * the frame's exposure and tone curve (ShadeFrame.output). Deep teal by day, near black at night and in a cave's pools
+	 * (mcopt.shade.water.fogSky). dest: sRGB, alpha kept.
 	 */
 	public static void waterFog(ClientLevel level, Vector4f dest) {
 		ShadeFrame f = FRAME;
@@ -99,13 +102,28 @@ public final class ShadeFrameUpdater {
 		float[] l = f.sky.light, a = f.sky.ambientSky;
 		float sun = Math.max(f.sky.lightDir[1], 0f) * 0.5f + 0.5f;
 		float eye = f.eyeSkyLight / 15f;
-		float depth = eye / (4f - 3f * eye) * 0.85f + 0.15f;
+		// The deep water's floor of daylight (sky light 0 at the eye, 15 blocks down) came in through the surface, so it needs
+		// sky over the water: the open sea keeps it at any depth, a pool under a cave's rock has none (its sky light is 0 too,
+		// and through a cave's exposure the floor read as daylight in the water). mcopt.shade.water.fogSky (live; false =
+		// the floor everywhere, as before).
+		float open = Live.b("mcopt.shade.water.fogSky", true) ? Math.max(f.eyeSkyLight, f.waterSkyLight) / 15f : 1f;
+		float depth = eye / (4f - 3f * eye) * 0.85f + 0.15f * (open / (4f - 3f * open));
 		float[] c = {
 			(l[0] * sun * 0.02f + a[0] * 0.02f) * depth,
 			(l[1] * sun * 0.085f + a[1] * 0.07f) * depth,
 			(l[2] * sun * 0.11f + a[2] * 0.09f) * depth};
 		ShadeFrame.output(c, f.exposure, c);
 		dest.set(c[0], c[1], c[2], dest.w);
+	}
+
+	/** The sky light just above the water the block at start is in, up its column (32 blocks of water or more: 15, the open sea). */
+	private static int skyAboveWater(ClientLevel level, BlockPos start) {
+		BlockPos.MutableBlockPos p = start.mutable();
+		for (int i = 0; i < 32; i++) {
+			if (!level.getFluidState(p).getType().isSame(Fluids.WATER)) return level.getBrightness(LightLayer.SKY, p);
+			p.move(0, 1, 0);
+		}
+		return 15;
 	}
 
 	/** Called with the matrix RenderSystem.setProjectionMatrix receives in GameRenderer.renderLevel. */
@@ -233,6 +251,7 @@ public final class ShadeFrameUpdater {
 
 		// light around the camera, brightness, night vision
 		f.eyeSkyLight = level != null ? level.getBrightness(LightLayer.SKY, camera.blockPos) : 15;
+		f.waterSkyLight = f.underwater && level != null ? skyAboveWater(level, camera.blockPos) : f.eyeSkyLight;
 		var lightmap = game.lightmapRenderState;
 		f.nightVision = lightmap.nightVisionEffectIntensity;
 		// (1.1) user.caveLight: the least light a place gets (caves; the game's Brightness option raises it too)
