@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation and settings help
+    url: https://github.com/GaelQuinta/minecraft-metal-shaders#install
+    about: Requirements, installing the jar, the settings keys and Distant Horizons setup.
+  - name: Downloads and release notes
+    url: https://github.com/GaelQuinta/minecraft-metal-shaders/releases
+    about: The latest jar and what changed in each version. Please check you're on the newest one before reporting a bug.
+  - name: Contributing guide
+    url: https://github.com/GaelQuinta/minecraft-metal-shaders/blob/main/CONTRIBUTING.md
+    about: How to claim work, which branch to target, the ground rules and the offline checks.
