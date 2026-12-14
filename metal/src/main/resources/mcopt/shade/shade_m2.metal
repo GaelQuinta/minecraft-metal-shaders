@@ -302,7 +302,11 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false,
                         thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr) {
 #else
-                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false) {
+                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
+#ifdef SHADE_AO
+                        , half visibility = 1.0h, half blockVisibility = 1.0h
+#endif
+                        ) {
 #endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
@@ -386,6 +390,11 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	// cave floor. Capturing these here also respects the current Natural lighting and face grading.
 	if (replaceDiffuse != nullptr)
 		*replaceDiffuse = float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+#endif
+#ifdef SHADE_AO
+	torch *= blockVisibility;
+	ambient *= visibility;
+	fill *= visibility;
 #endif
 	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through
@@ -508,6 +517,19 @@ constant float2 SHADE_VOGEL8[8] = {
 #define SHADE_PCSS_TAPS 8
 #define SHADE_PCSS_FAR 40.0 // blocks: PCSS within, M1's tent beyond
 
+#ifndef SHADE_OWN_TRANSLUCENT
+// At grazing incidence a circular kernel in the map reaches 1 / lightY times farther along
+// the ground than across it. Project a ground disc into the map instead: shorten only its
+// component along projected world up (texture v runs down). Both gathers and every PCF tap
+// use this basis. No change to the centre, reference depth, or bias at a block's foot.
+static inline float2x2 shadeGroundPcss(float2x2 disc, float2 clipUp, float lightY) {
+	float2 axis = normalize(clipUp * float2(1.0, -1.0));
+	float squash = (1.0 - lightY) * (1.0 - smoothstep(0.16, 0.25, lightY));
+	float2 along = axis * disc;
+	return disc - float2x2(axis * along.x, axis * along.y) * squash;
+}
+#endif
+
 static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, constant ShadeLook &L, float3 p, half3 n, bool thin,
                          bool foliage, float2 pixel, half sky) {
 	if (f.flags.z == 0 || shadeDev(f, SHADE_DEV_NO_SHADOW)) return half(1.0);
@@ -544,6 +566,10 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 #endif
 		float csX, csY = sincos(rot, csX);
 		float2x2 R = float2x2(csX, csY, -csY, csX);
+#ifndef SHADE_OWN_TRANSLUCENT
+		if (!thin && !foliage && n.y == 1.0h && Ld.y < 0.25)
+			R = shadeGroundPcss(R, f.shadowViewProj[0][1].xy, Ld.y);
+#endif
 		constexpr sampler pt(filter::nearest, address::clamp_to_edge);
 		float2 o = R * float2(0.7, 0.25) * searchTex * texelUv;
 		float4 d0 = map.gather(pt, uv + o, 0u);

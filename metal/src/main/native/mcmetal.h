@@ -76,6 +76,7 @@ void mc_pre_end_encoders(Enc *enc);
 id<MTLComputeCommandEncoder> mc_render_suspend(Enc *enc);
 id<MTLBlitCommandEncoder> mc_blit(Enc *enc);  // the frame's blit encoder, ending any open render encoder (shaderpack runtime)
 void mc_set_rp_log(int on);
+int mc_tl_restart_ok(Enc *enc);  // 0 if the open pass can store and reload all its attachments
 id<MTLCommandBuffer> mc_frame_cmd(Enc *enc);  // the frame's command buffer with no encoder open (native shading pipeline)
 void mc_render_resume(Enc *enc, id<MTLComputeCommandEncoder> compute);
 extern const char *mc_reopen_why;  // -Dmcopt.metal.labels: why the next mc_render_reopen happens (its encoder's name)

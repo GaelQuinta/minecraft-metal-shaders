@@ -1622,6 +1622,11 @@ constant bool F_GROUP = is_function_constant_defined(F_GROUP_SET) && F_GROUP_SET
 // ownSway below. own_shadow_vs does the same for the near cascade's cutout casters (OwnShadowFrame.flags bit 2).
 constant bool F_SWAY_SET [[function_constant(26)]];
 constant bool F_SWAY = is_function_constant_defined(F_SWAY_SET) && F_SWAY_SET;
+#ifdef MCOPT_SHADE
+// Only the shaded translucent variant with moving water needs the other corners.
+constant bool F_FLOW_SET [[function_constant(27)]];
+constant bool F_FLOW = is_function_constant_defined(F_FLOW_SET) && F_FLOW_SET;
+#endif
 
 // vanilla's linear_fog_value (the same as the fragment stage's below), for F_FV's per-vertex fog
 static float linearFogV(float vertexDistance, float fogStart, float fogEnd) {
@@ -1651,6 +1656,7 @@ struct VOut {
 	// camera-relative position and the block / sky light 0..1; vertexColor then leaves the lightmap out
 	float3 shadePos [[function_constant(F_VARY)]];
 	half2 shadeLight [[function_constant(F_VARY)]];
+	half3 flowNormal [[flat]] [[function_constant(F_FLOW)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half4 shadeColor [[function_constant(F_VARY)]];
@@ -1787,9 +1793,9 @@ struct ShadeSway {
 	float4 leafPhase; // (1.2.7 candidate 7) the leaves' and vines' own wobble phases (ShadeFoliage: mcopt.shade.foliage.leafSpeed)
 };
 
-static Vtx ownFetch(uint vi, device const void *arenaRaw) {
+static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = false) {
 	Vtx v;
-	if (OWN_REC && COMPACT) {
+	if (OWN_REC && COMPACT && !translucent) {
 		v = ownQrec(arenaRaw, vi >> 2, vi & 3);
 	} else if (COMPACT && F_TIGHT) {
 		uint4 w = ((device const uint4 *) arenaRaw)[vi];
@@ -1813,19 +1819,22 @@ static Vtx ownFetch(uint vi, device const void *arenaRaw) {
 // so v.pos + cam is the vertex's camera-relative position).
 // swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else.
 // nonFoliage (issue #105): true when the class map marks this cutout sprite as non-foliage (e.g. grass_block_side_overlay, ladders).
-static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls, thread float &swA, thread bool &nonFoliage) {
+static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls,
+                      thread float &swA, thread bool &nonFoliage, float shorten = 0.0) {
 	swA = 0.0;
 	nonFoliage = false;
-	if (sw.info.x < 1.0) return float3(0);
+	if (sw.info.x < 1.0 && shorten == 0.0) return float3(0);
 	Vtx v = ownFetch(vi, arenaRaw);
 	float3 p = float3(v.pos);
 	// still past 48 blocks (fading from 24): sub-pixel motion there only shimmers under TAAU, and the far shadow cascade (opaque,
 	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5).
 	float fade = 1.0 - smoothstep(24.0, 48.0, length(p + cam));
-	if (fade <= 0.0) return float3(0);
+	if (fade <= 0.0 && shorten == 0.0) return float3(0);
 	Vtx o = ownFetch(vi ^ 2u, arenaRaw);
 	float2 mid = (float2(v.uv0) + float2(o.uv0)) * 0.5;
-	uint k = uint(cls.read(uint2(clamp(mid * sw.info.xy, float2(0), sw.info.xy - 1.0))).r * 255.0 + 0.5);
+	// Shadows still need the sprite past the wind's range and with all animation disabled.
+	float2 size = sw.info.x >= 1.0 ? sw.info.xy : float2(cls.get_width(), cls.get_height());
+	uint k = uint(cls.read(uint2(clamp(mid * size, float2(0), size - 1.0))).r * 255.0 + 0.5);
 	if (k == 0 || k > 6) { nonFoliage = true; return float3(0); }
 	float3 a = float3(origin & 1023) + p;  // (wrapped: every wavelength below divides 1024)
 	float sky01 = saturate(float(v.uv2.y) / 240.0);
@@ -1902,6 +1911,12 @@ static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arena
 			d.xz += away * (f * 0.55 * sw.info.w * w * fade);
 			d.y -= f * 0.25 * sw.info.w * w * fade;
 		}
+	}
+	// Only the caster passes shorten > 0. Rooted classes 2-4 and 6 (crops) reach here. Keep the actual
+	// offset of a full cross's foot, and anchor both halves of a double plant to the SAME lower foot.
+	if (shorten > 0.0) {
+		float root = (abs(dy) >= 0.95 ? yq : floorY) - (k == 4 ? 1.0 : 0.0);
+		d.y -= shorten * (p.y + d.y - root);
 	}
 	return d;
 }
@@ -2107,6 +2122,16 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	return ov;
 }
 
+#ifdef MCOPT_SHADE
+// A current can have four different corner heights. The cross of the diagonals sums the two
+// area-weighted triangle normals, independent of the split. Face it once at the quad centre.
+static inline half3 ownFlowNormal(float3 a, float3 b, float3 c, float3 d, float3 cam) {
+	float3 n = cross(c - a, d - b);
+	n *= rsqrt(max(dot(n, n), 1e-20));
+	return half3(dot(n, cam + (a + b + c + d) * 0.25) > 0.0 ? -n : n);
+}
+#endif
+
 // one arena vertex as vanilla's terrain.vsh shades it (own_vs, own_mesh); rel: its section-relative position
 static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
 	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
@@ -2129,7 +2154,17 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 	} else {
 		v = ((device const Vtx *) arenaRaw)[vi];
 	}
-	return ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+	VOut out = ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+#ifdef MCOPT_SHADE
+	if (F_FLOW) {
+		// vi already follows the translucent sort order. Even with OWN_QREC these are ordinary vertices.
+		uint q = vi & ~3u;
+		out.flowNormal = ownFlowNormal(float3(ownFetch(q, arenaRaw, true).pos), float3(ownFetch(q + 1, arenaRaw, true).pos),
+			float3(ownFetch(q + 2, arenaRaw, true).pos), float3(ownFetch(q + 3, arenaRaw, true).pos),
+			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
+	}
+#endif
+	return out;
 }
 
 // a vertex as vanilla's terrain.vsh shades it (ownVertex's fetched one, or own_vs' from a quad record)
@@ -3846,7 +3881,13 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 	// (1.2.7) bit 2: the near cascade's alpha-tested cutout, its foliage waving as own_vs waves it
 	float swA;
 	bool nonFoliage;
-	if ((f.flags & 4) != 0) p += ownSway(vi, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage);
+	if ((f.flags & 4) != 0) {
+		// ShadowCascade's depth row points to the light. At 5 degrees a one-block blade would cast
+		// an eleven-block stripe. Shorten its caster only, smoothly back to full height by ~14.5 degrees.
+		float3 z = float3(c.viewProj[0][2], c.viewProj[1][2], c.viewProj[2][2]);
+		float shorten = 1.0 - smoothstep(0.08, 0.25, normalize(z).y);
+		p += ownSway(vi, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, shorten);
+	}
 	o.pos = c.viewProj * float4(p, 1.0);
 	o.pos.z -= c.depthBias * o.pos.w;
 	o.uv = float2(v.uv0);

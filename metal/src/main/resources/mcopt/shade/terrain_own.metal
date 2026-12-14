@@ -134,6 +134,9 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+#if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
+	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
+#endif
 #ifdef SHADE_COLOR_LIGHT
 	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
 #endif
@@ -429,13 +432,40 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 			);
 #else
+#ifdef SHADE_AO
+		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
+		uint packedScale = uint(sl.bounce.w);
+		half visibility = 1.0h, blockVisibility = 1.0h;
+		if (packedScale != 0) {
+			float4 prev = sf.prevViewProj * float4(p, 1.0);
+			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
+			float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
+			float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
+			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
+			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
+			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w) {
+				// A power curve preserves the gradient into a crease. The signed colour correction
+				// and the torch it corrects must share exactly the same block-light attenuation.
+				visibility = pow(saturate(ao.r), half(sl.dimTint.y));
+				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
+			}
+		}
+#endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-			shadeLook2Near(p, sl), p, weak, lichen);
+			shadeLook2Near(p, sl), p, weak, lichen
+#ifdef SHADE_AO
+			, visibility, blockVisibility
+#endif
+			);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #endif
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
+#ifdef SHADE_AO
+		colored *= float(blockVisibility);
+#endif
 		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
 		else if (weak > 0.0h) colored *= float(1.0h - weak);
 		radiance += colored;
@@ -1084,6 +1114,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	half amax = max(max(a.x, a.y), a.z);
 	bool thin = amax < 0.9h; // crossed plants and other slanted cutouts
 	if (!thin) n = half3(a.x == amax ? sign(n.x) : 0.0h, a.x != amax && a.y == amax ? sign(n.y) : 0.0h, a.x != amax && a.y != amax ? sign(n.z) : 0.0h);
+#if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
+	// The 0.9 axis snap can turn just one triangle of a stream flat. Use the unsnapped
+	// quad normal for the whole current, including the shadow, wave and Fresnel decisions.
+	if (waterFull && waterSprite == 2 && any(in.flowNormal != half3(0.0h))) {
+		n = in.flowNormal;
+		thin = false; // keep the same translucent-light receiver on both triangles too
+	}
+#endif
 	// outside the overworld: vanilla's lightmapped colour, unless the dims module (M3, shade_dims.metal) lights it below
 #ifdef SHADE_LEAN_OW
 	const bool dims = false;
@@ -1348,9 +1386,6 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			}
 #endif
 		}
-#endif
-#if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
-		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) wi.nFace = shadeWaterFallNormal(wi, sf, waterWaves);
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
