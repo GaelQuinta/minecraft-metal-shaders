@@ -45,7 +45,9 @@ public final class DynLightMsl {
 	/** "#define SHADE_DYNLIGHT" + dynlight.metal, or "" with the module off. */
 	public static String prelude() {
 		if (!ON) return "";
-		if (prelude == null) prelude = "#define SHADE_DYNLIGHT\n" + module() + "\n"
+		// SHADE_DL_OCC (realistic, soft edges): the block occupancy is bound at fragment buffer(22) (mc_dl_bind); unlike
+		// SHADE_DYNLIGHT it stays defined in the SHADE_LEAN_NODL variants (no light in range), where the edges still shade
+		if (prelude == null) prelude = "#define SHADE_DYNLIGHT\n" + (DynLightConfig.OCCLUSION ? "#define SHADE_DL_OCC\n" : "") + module() + "\n"
 			+ (COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "");
 		return prelude;
 	}

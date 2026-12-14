@@ -34,8 +34,12 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1296 : ShadeExperimental.PTGI ? 1280 : 1248;
+	/**
+	 * Bytes of struct ShadeLook (shade_look.metal), the same in every variant: the GI and PBR SSR slots are padding where their
+	 * code is not compiled in, so the realistic fields after them keep their offsets (pom at 1360 ends at 1376; the ring slot's
+	 * room, ShadeBindings, is 1536).
+	 */
+	public static final int SIZE = 1376;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -66,7 +70,16 @@ public final class ShadeLook {
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
 		GI_SCENE = 1248, GI_CONTROL = 1264,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1280;
+		PBR_SSR = 1280,
+		// (realistic) x the hard-coded metals, y porosity, z subsurface scattering, w reserved (shade_look.metal pbr2)
+		PBR2 = 1296,
+		// (realistic) x reserved, y the soft edges' strength, z their width (blocks), w
+		// the labPBR maps with one tap (shade_look.metal pbr3); OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
+		PBR3 = 1312, OCC_ORIGIN = 1328,
+		// (realistic) x the ambient occlusion's strength on the terrain (0 = none: no history from last frame), y the contact shadows' strength, zw its live part
+		AO = 1344,
+		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
+		POM = 1360;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -103,8 +116,10 @@ public final class ShadeLook {
 	private static final float[][] SKY_ROSE = {{-6, 0f}, {-3, 0.32f}, {0, 0.64f}, {4, 0.70f}, {9, 0.56f}, {16, 0.28f}, {26, 0.07f}, {34, 0f}};
 	/** This frame's rose weight (0 by day and in rain). */
 	public float skyRose;
-	/** Rose strength per look (epic, storybook, natural, fantasy: a storybook evening keeps the rose). */
-	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f};
+	/** (realistic, soft edges) scratch for OccWindow.get (pack). */
+	private final int[] occWindow = new int[4];
+	/** Rose strength per look (epic, storybook, natural, fantasy, realistic: a storybook evening keeps the rose). */
+	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f, 0.5f};
 	/** (2026-11) The evening rose's default share (mcopt.shade.skyRoseAmount; 1 = M3 to candidate 4). */
 	static final float ROSE_AMOUNT = 0.25f; // (run at-e: 0.25-0.3 keeps a warm hint low down, the upper sky blue as Photon's)
 	/**
@@ -116,13 +131,16 @@ public final class ShadeLook {
 	}
 	private static final int K_GAMMA = 1, K_LIGHT = 2, K_AMB = 3, K_SAT = 6, K_CONTRAST = 7, K_BLOOM = 8, K_VL = 9, K_MIST = 10, K_WB = 11;
 
-	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy -----------------------------------------------------
+	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy, realistic --------------------------------------------
 	// (fantasy, index 3, Fantasy.java: soft warm light and a lilac shade: more saturation than storybook with a softer, lower
 	// contrast curve, so nothing crushes to black; a wide, soft bloom; a slightly lower auto-exposure share so the golden hour holds)
-	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f},
-		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f},
-		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f}, PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f},
-		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f};
+	// (realistic, index 4, Realistic.java: Natural's restraint with less art: no added saturation, a neutral contrast, a weaker and
+	// less coloured bloom, and an exposure that follows the scene a little more, as a camera's meter does)
+	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f, 0.9f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f, 0f},
+		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f, 1.0f},
+		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f, 0.6f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f, 0.75f},
+		PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f, 0.24f},
+		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f, 0.8f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f, 0.2f};
 
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
@@ -521,7 +539,7 @@ public final class ShadeLook {
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * skyRain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
 		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
-		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
+		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : Realistic.style() ? 0.04f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
 		put4(b, GRADE1, this.wbGain[0], this.wbGain[1], this.wbGain[2],
 			0.55f * (0.15f + 0.85f * this.outdoor) * Live.f(U + "purkinje", 1f, 0f, 2f)); // (1.1) user.purkinje: the night's blue shift
 		float dark = Math.max(1f - this.outdoor, 1f - smooth(-10f, -2f, this.elevation));
@@ -723,6 +741,28 @@ public final class ShadeLook {
 		}
 		// x strength, y gate, z roughness cut-off, w blur scale (live when compiled in)
 		if (ShadePbr.SSR) ShadePbr.packSsr(b, PBR_SSR);
+		// (realistic) the rest of the labPBR material model (terrain_own.metal): x the hard-coded metals' conductor Fresnel, y the
+		// porosity's share of the wet darkening, z the subsurface scattering, w reserved (the glossy blocks' scene reflections are PBR_SSR's). All 0
+		// without a labPBR pack; y-z default on with the Realistic style only (ShadePbr.extra); x
+		// off by default: packs paint the metal's colour into the albedo, and n, k's paler colours read wrong next to it (gold
+		// pale green under a blue sky, copper near white: in-game A/B ab3, 2026-12-07; the labPBR page notes that many packs'
+		// shaders treat 230-255 as 255, "albedo = F0", which is what x = 0 keeps)
+		put4(b, PBR2, ShadePbr.extra("metals", false), ShadePbr.extra("porosity", Realistic.style()),
+			ShadePbr.extra("sss", Realistic.style()), 0f);
+		// (realistic) x reserved (the labPBR specular's roughness-aware Fresnel is always on since #102's model);
+		// w: the labPBR maps with one tap where the colour takes RGSS's four (mcopt.shade.pbr.singleTap, live)
+		put4(b, PBR3, 0f, 0f, 0f, Live.b("mcopt.shade.pbr.singleTap", ShadePbr.builtinOnly()) ? 1f : 0f);
+		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
+		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
+		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
+		b.putFloat(PBR3 + 4, edges).putFloat(PBR3 + 8, Realistic.edgeWidth());
+		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
+			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
+		// (realistic) the ambient occlusion (ao.metal, ShadeAo: last frame's, at ShadeResources.aoHist)
+		put4(b, AO, mcopt.metal.shade.ao.AoLook.strength, mcopt.metal.shade.ao.AoLook.contact, mcopt.metal.shade.ao.AoLook.fracX, mcopt.metal.shade.ao.AoLook.fracY);
+		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
+		ShadePbr.pom(this.pom);
+		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
@@ -738,6 +778,8 @@ public final class ShadeLook {
 			| (water && Live.b("mcopt.shade.dh.shore", true) ? 4 : 0)
 			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 2) << 3);
 	}
+
+	private final float[] pom = new float[4];
 
 	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
 	private float darkLift = 1f;

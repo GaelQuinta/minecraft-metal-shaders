@@ -2,7 +2,7 @@
 # mcbench-run: launch one automated bench/screenshot run of a Prism DEV instance and collect the results.
 #
 #   mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS"|"mcopt DEV-DH" --mods <jar> [--mods <jar> ...] [--jvm "<extra jvm args>"] [--label <name>]
-#               [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none] [--timeout-min N]
+#               [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none] [--resourcepack <zip|dir>|none] [--timeout-min N]
 #               [--display builtin|main|keep|<name>] [--fullscreen|--windowed] [--window WxH]
 #               [--env KEY=VAL] [--no-gpu-times] [--fresh-world] [--wait-user-min N] [--direct (default)] [--prism]
 #
@@ -17,7 +17,7 @@ STATE="$WORK/.mcbench"
 LOCK="$WORK/.gamelock"
 DEV_INSTANCES=("mcopt DEV" "mcopt DEV-IRIS" "mcopt DEV-DH")
 
-INSTANCE="" ; MODS=() ; JVM="" ; LABEL="run" ; SCENES="all" ; SECONDS_ARG="20" ; SHADERPACK="" ; TIMEOUT_MIN=15
+INSTANCE="" ; MODS=() ; JVM="" ; LABEL="run" ; SCENES="all" ; SECONDS_ARG="20" ; SHADERPACK="" ; RESOURCEPACK="" ; TIMEOUT_MIN=15
 WINDOW="" ; FULLSCREEN=1 ; DISPLAY_T="builtin" ; ENVS=() ; GPU_TIMES=1 ; FRESH=0 ; WAIT_USER_MIN=30 ; WAIT_LOCK_MIN=90 ; DIRECT="${MCBENCH_DIRECT:-1}"  # default: offline direct launch (no Prism, no Microsoft login)
 
 die() { echo "mcbench-run: $*" >&2; exit 2; }
@@ -32,6 +32,7 @@ while [ $# -gt 0 ]; do
 		--scenes) SCENES="$2"; shift 2 ;;
 		--seconds) SECONDS_ARG="$2"; shift 2 ;;
 		--shaderpack) SHADERPACK="$2"; shift 2 ;;
+		--resourcepack) RESOURCEPACK="$2"; shift 2 ;;
 		--timeout-min) TIMEOUT_MIN="$2"; shift 2 ;;
 		--window) WINDOW="$2"; shift 2 ;;
 		--fullscreen) FULLSCREEN=1; shift ;;
@@ -56,6 +57,7 @@ IDIR="$INST_ROOT/$INSTANCE"; MCDIR="$IDIR/minecraft"
 case "$SCENES" in all|perf|shots) ;; *) die "--scenes must be all|perf|shots" ;; esac
 for m in ${MODS[@]+"${MODS[@]}"}; do [ -f "$m" ] || die "mod jar not found: $m"; done
 if [ -n "$SHADERPACK" ] && [ "$SHADERPACK" != none ]; then [ -f "$SHADERPACK" ] || die "shaderpack not found: $SHADERPACK"; fi
+if [ -n "$RESOURCEPACK" ] && [ "$RESOURCEPACK" != none ]; then [ -e "$RESOURCEPACK" ] || die "resource pack not found: $RESOURCEPACK"; fi
 if [ -n "$WINDOW" ]; then [[ "$WINDOW" =~ ^[0-9]+x[0-9]+$ ]] || die "--window must be WxH in points, e.g. 960x540"; fi
 LABEL="$(echo "$LABEL" | tr -c 'A-Za-z0-9._-' '-' | sed 's/-*$//')"
 BENCH_JAR="$(ls -t "$WORK"/mcbench/build/libs/mcbench-*.jar 2>/dev/null | grep -v sources | head -1)"
@@ -199,7 +201,22 @@ EOF
 if [ -n "$WINDOW" ]; then set_opt overrideWidth "${WINDOW%x*}"; set_opt overrideHeight "${WINDOW#*x}"; fi
 # the game always starts windowed on the main display; mcbench then moves it to --display and goes fullscreen
 set_opt fullscreen false
-grep -E '^(fullscreen|exclusiveFullscreen|overrideWidth|overrideHeight|renderDistance|simulationDistance|maxFps|enableVsync):' "$MCDIR/options.txt" > "$RD/options-bench.txt"
+# resource pack (e.g. a labPBR pack for mcopt.shade.pbr): copied into resourcepacks/ (a zip, or a folder pack) and enabled on top of
+# vanilla. Not listed in incompatibleResourcePacks: for a pack the game finds compatible, that listing makes Options only take it
+# off the list and leave it unselected for this launch (seen 2026-12-07: "Removed resource pack ... from incompatibility list",
+# then vanilla only). A pack of another pack_format is dropped by the game. none: vanilla only. Unset: options.txt stays.
+if [ -n "$RESOURCEPACK" ]; then
+	if [ "$RESOURCEPACK" = none ]; then
+		set_opt resourcePacks '["vanilla"]'; set_opt incompatibleResourcePacks '[]'
+	else
+		RP_NAME="$(basename "$RESOURCEPACK")"
+		mkdir -p "$MCDIR/resourcepacks"
+		rm -rf "$MCDIR/resourcepacks/$RP_NAME"
+		cp -R "$RESOURCEPACK" "$MCDIR/resourcepacks/$RP_NAME"
+		set_opt resourcePacks "[\"vanilla\",\"file/$RP_NAME\"]"; set_opt incompatibleResourcePacks '[]'
+	fi
+fi
+grep -E '^(fullscreen|exclusiveFullscreen|overrideWidth|overrideHeight|renderDistance|simulationDistance|maxFps|enableVsync|resourcePacks|incompatibleResourcePacks):' "$MCDIR/options.txt" > "$RD/options-bench.txt"
 
 if [ $FRESH = 1 ]; then rm -rf "$MCDIR/saves/mcbench-world"; log "deleted mcbench-world (fresh world)"; fi
 

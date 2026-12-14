@@ -27,7 +27,9 @@ own ambient colours. A screen hit replaces a fraction of this environment before
 ## Per-pixel trace
 
 1. Require valid colour and depth history (`ShadeLook.ssr.xy`), positive previous exposure and positive SSR strength.
-   Visibility is `max(F_env) × envRoughVis × min(specular, 1)`. The weight rises smoothly from zero at `ssrGate`
+   Plants and leaves never trace (thin or foliage surfaces: crossed blades show no mirror image, and a pack's glossy
+   grass cost 4.8 ms at native before this gate, `REALISTIC.md`). Visibility is
+   `max(F_env) × envRoughVis × min(specular, 1) × material AO`. The weight rises smoothly from zero at `ssrGate`
    to one at `1.8 × ssrGate`, then fades with GGX alpha from `0.6 × ssrRough` to `ssrRough`. A zero weight skips the trace.
 2. Each eligible pixel traces its own ray in `pbr_ssr.metal`. Cutout fragments can discard neighbours, so this path
    uses no quad shuffles. The ray starts 0.02 blocks above the face and follows the normal map's reflection direction
@@ -66,8 +68,8 @@ The **PTGI terrain variant excludes PBR SSR** and uses its own reflection path. 
 the startup choice applies again. Translucent terrain, water and wet film retain their own reflection paths.
 Rain can therefore add a second reflection over a polished block.
 
-`ShadeLook` uses 1248 bytes normally and 1280 with the experimental GI fields. With PBR SSR compiled in, the
-CPU reserves 1296 bytes. The SSR shader reads strength, threshold, cut-off and blur from a float4 at byte 1280.
+`ShadeLook` is 1376 bytes in every variant (the Realistic fields follow at 1296, `REALISTIC.md`). Without the SSR
+compiled in, its float4 at byte 1280 is padding. The SSR shader reads strength, threshold, cut-off and blur from there.
 
 History can lag moving objects by a frame. Off-screen geometry is unavailable, and thin fences or panes can leak
 background colour. The first frame after history invalidation uses the environment alone.

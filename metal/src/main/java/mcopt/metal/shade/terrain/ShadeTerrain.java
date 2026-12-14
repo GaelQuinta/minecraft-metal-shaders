@@ -147,7 +147,9 @@ public final class ShadeTerrain {
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
 		int pbr = mcopt.metal.shade.ShadePbr.active() ? ShadeMsl.PBR_MATERIALS : 0;
-		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr, translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr;
+		// (realistic) POM's code only in the opaque variant used while it is on (ShadeMsl.PBR_POM)
+		int pom = pbr != 0 && mcopt.metal.shade.ShadePbr.pomActive() ? ShadeMsl.PBR_POM : 0;
+		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | pom, translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr;
 		// (1.2.9, issue #68) the water settings that are off: their code compiled out, once that variant (library and pipelines) is
 		// ready in the background; until then the variant without (the same image, the settings' uniforms skip that code)
 		int woff = ShadeLean.waterOff();
@@ -170,7 +172,7 @@ public final class ShadeTerrain {
 		giVariant = gi;
 		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
-			| (gi ? 1 << 29 : 0);
+			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.PBR_POM) != 0 ? 1 << 30 : 0);
 		try {
 			shadeFs.invokeExact(own, opaque, translucent, key, ShadeConfig.HDR ? 1 : 0);
 		} catch (Throwable t) {

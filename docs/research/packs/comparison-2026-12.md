@@ -50,10 +50,10 @@ Strengths that no pack running on Iris matches on a Mac:
 | Physical sky, aurora, Milky Way, rainbows | ✓ | ✓ | ✓, plus a real moon orbit with eclipses | ✓ | Alpha Piscium: real constellations |
 | Cloud types | cumulus, altocumulus, cirrus, storm, daily humidity variation | **6 named types, a different sky each day** | 4 layers; lightning lights the clouds | planar and volumetric | Nostalgia: shaped from the cloud texture |
 | Soft and coloured shadows | ✓ | ✓, plus screen-space shadows | ✓, plus a flashlight | ✓ | Rethinking Voxels: sharp block-light shadows |
-| Ambient occlusion | vanilla AO, labPBR material AO, traced AO on M3+ | SSAO / GTAO | from Bliss | SSAO | Bliss, Noble: ray-traced AO |
+| Ambient occlusion | vanilla AO, labPBR material AO, GTAO (quality and up, `realistic/land`), traced AO on M3+ | SSAO / GTAO | from Bliss | SSAO | Bliss, Noble: ray-traced AO |
 | Coloured block light | ✓ (volume) | ✓ (voxels) | ✓ (flood fill) | ✓ (voxels; items and mobs too) | |
 | Global illumination | path traced, M3+ only | with Photonics | screen-space GI and Photonics support | ✗ | Kappa, Alpha Piscium: screen-space GI |
-| labPBR | normal, AO, specular, emission | full, **POM** | full | full | |
+| labPBR | normal, AO, specular, emission; porosity, SSS and POM (`realistic/land`) | full, **POM** | full | full | |
 | Built-in materials for vanilla blocks | traced path only | ~ | ~ | **its signature** | |
 | Reflections on rough surfaces | roughness-aware labPBR environment reflections, optional screen reflections in #110 | ✓ | ✓ | ✓ (through voxels) | |
 | Rain, puddles, ripples | ✓ | ✓, plus sandstorms | ✓, plus snow and sand storms | ✓ | |
@@ -91,10 +91,10 @@ The "Already in progress" column lists open work that the item touches.
 
 | # | Feature | Why | M1 | Already in progress |
 |---|---|---|---|---|
-| 1 | GTAO, half resolution with temporal accumulation | The largest gap: corners and interiors look flat without M3. Its bent normals can also aim the sky light. About 0.10–0.25 ms on an M4 (estimate). | light | |
+| 1 | GTAO, half resolution with temporal accumulation | The largest gap: corners and interiors look flat without M3. Its bent normals can also aim the sky light. About 0.10–0.25 ms on an M4 (estimate). | light | built: `realistic/land` (1.1 ms at native, M4 Pro, ultra); bent normals open |
 | 2 | Built-in materials for vanilla blocks in the raster path | Specular on polished stone, metal and ice without a resource pack. The table exists in the traced path (`ptgi_surface_defaults.metal`). | light | |
 | 3 | Screen reflections on rough labPBR surfaces | A [synthetic M4 benchmark](../apple-gpu.md) measured 6.1 ms for 16 full-screen SSR steps at native resolution. The 0.3–0.5 ms estimate for selected pixels needs an in-game measurement of #110. | moderate | #110 |
-| 4 | POM for labPBR, with self-shadowing | In every major pack that reads labPBR. Needs a distance limit. | moderate | |
+| 4 | POM for labPBR, with self-shadowing | In every major pack that reads labPBR. Needs a distance limit. | moderate | built: `realistic/land` (0.85–1.14 ms, ultra, own variant) |
 | 5 | Screen-space contact shadows | Small details, and beyond the shadow map's reach. | moderate | |
 | 6 | Lens flare and chromatic aberration | Cheap post effects that nearly every pack offers. | light | |
 | 7 | Distant Horizons 3.4 | DH 3.4 changed the LOD data layout. The 26.4 port handles the new format. The 26.3 integration targets 3.4.0 and 3.4.1 alongside 3.3.3 and 3.3.4. | light | #117, #112 |

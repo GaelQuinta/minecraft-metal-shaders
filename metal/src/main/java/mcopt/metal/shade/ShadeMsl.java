@@ -104,7 +104,9 @@ public final class ShadeMsl {
 				+ resource("shade_m2.metal") + "\n"
 				+ resource("shade_dims.metal") + "\n" // M3 sky / dimensions (skydims)
 				+ mcopt.metal.shade.light.DynLightMsl.prelude() // M3 dynamic lights (empty when off)
-				+ resource("shade_dynlight.metal") + "\n";
+				+ resource("shade_dynlight.metal") + "\n"
+				+ resource("shade_ssr.metal") + "\n" // reflections from last frame's image (the puddles)
+				+ resource("shade_edges.metal") + "\n"; // (realistic) soft block edges, from the dynamic lights' occupancy
 		}
 		return prelude;
 	}
@@ -145,6 +147,12 @@ public final class ShadeMsl {
 	 * the shared shaders keep under that define. Without the bit the source is exactly the one without path tracing.
 	 */
 	public static final int GI = 1 << 9;
+	/**
+	 * (realistic) Own-terrain opaque-only variant bit, with PBR_MATERIALS: parallax occlusion mapping compiled in (SHADE_POM), only
+	 * while it is on (ShadePbr.pomActive). Its code alone weighed on every opaque pixel even with POM off (registers): 0.9 ms at
+	 * ultra, 3024x1964, M4 Pro, 0.8 of it in the part of the frame that doesn't shrink with the render scale (docs/dev/REALISTIC.md).
+	 */
+	public static final int PBR_POM = 1 << 10;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -178,6 +186,7 @@ public final class ShadeMsl {
 		boolean pbrSsr = (leanBits & PBR_MATERIALS) != 0 && !translucent && !gi && ShadeConfig.HDR && ShadePbr.SSR;
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")

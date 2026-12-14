@@ -183,6 +183,9 @@ public final class OwnMesher {
 			if (merge != null) merge.other();
 			return translucent(startedLayers, builders, translucent);
 		});
+		// mcopt-shade (realistic, phase 3b): natural terrain, the ground's cubes as slopes (OwnSmooth; not in verify mode)
+		OwnSmooth smooth = startedLayers != null ? OwnSmooth.begin(level, minPos) : null;
+		quads.smooth = smooth;
 		// BlockPos.betweenClosed's order (x fastest, then y, then z) with its one mutable cursor, without the iterator
 		BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 		int minX = minPos.getX(), minY = minPos.getY(), minZ = minPos.getZ();
@@ -192,6 +195,7 @@ public final class OwnMesher {
 			if (OwnGridStat.ON || OwnQrStat.ON) OwnGridStat.block(blockState, quads);
 			if (OwnMaterials.ON) OwnMaterials.block(pos.getX(), pos.getY(), pos.getZ(), blockState);  // as OwnIntCompilerMixin's redirect
 			if (!blockState.isAir()) {
+				if (smooth != null) smooth.block(i & 15, i >> 4 & 15, i >> 8);
 				try {
 					if (blockState.isSolidRender()) {
 						if (ownVis != null) ownVis.setOpaque(i & 15, i >> 4 & 15, i >> 8);
@@ -230,6 +234,8 @@ public final class OwnMesher {
 			}
 		}
 		BlockModelLighter.clearCache();
+		if (smooth != null) smooth.end();
+		quads.smooth = null;
 		// (while the region is open: the faces beside the section's borders are read from it)
 		if (merge != null) merge.analyze(level, fluidModelSet, minPos);
 		if (own != null) own.release();

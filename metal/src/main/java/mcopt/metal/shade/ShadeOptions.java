@@ -59,10 +59,10 @@ public final class ShadeOptions {
 		new String[] {"performance", "balanced", "quality", "ultra"}, new String[] {"Rendimiento", "Balanceado", "Calidad", "Ultra"},
 		new String[] {"Performance", "Balanced", "Quality", "Ultra"}, () -> Shade.TIER).restart();
 	public static final ShadeOption STYLE = choice("mcopt.shade.look", "Estilo", "Style",
-		"Épico: colores intensos. Cuento: más suave y cálido. Natural: más realista. Fantasía: luz dorada, sombras violetas y neblina en los valles.",
-		"Epic: rich colours. Storybook: softer and warmer. Natural: more realistic. Fantasy: golden light, violet shade and mist in the valleys.",
-		new String[] {"epic", "storybook", "natural", "fantasy"}, new String[] {"Épico", "Cuento", "Natural", "Fantasía"},
-		new String[] {"Epic", "Storybook", "Natural", "Fantasy"}, () -> 0);
+		"Épico: colores intensos. Cuento: más suave y cálido. Natural: más realista. Fantasía: luz dorada, sombras violetas y neblina en los valles. Realista: la luz y los materiales de una foto; mejor con un paquete de recursos labPBR.",
+		"Epic: rich colours. Storybook: softer and warmer. Natural: more realistic. Fantasy: golden light, violet shade and mist in the valleys. Realistic: a photograph's light and materials; best with a labPBR resource pack.",
+		new String[] {"epic", "storybook", "natural", "fantasy", "realistic"}, new String[] {"Épico", "Cuento", "Natural", "Fantasía", "Realista"},
+		new String[] {"Epic", "Storybook", "Natural", "Fantasy", "Realistic"}, () -> 0);
 	/** (1.2.9 look pass) The atmosphere: the new one (Look2) or 1.2.8's. Live. */
 	public static final ShadeOption ATMOSPHERE = choice(Look2.KEY, "Atmósfera", "Atmosphere",
 		"Nueva: luz dorada de tarde, sombras más profundas, atardeceres más oscuros y nubes más altas. Clásica: el look de la 1.2.8.",
@@ -220,6 +220,9 @@ public final class ShadeOptions {
 			toggle("mcopt.shade.pbr", "Materiales labPBR", "labPBR materials",
 				"Usa mapas labPBR del pack: relieve, brillo y emisión. Sin pack compatible no cambia la imagen.",
 				"Use a pack's labPBR normal, specular and emissive maps. No image change without a compatible pack.", true),
+			toggle("mcopt.shade.pbr.builtin", "Materiales integrados", "Built-in materials",
+				"Sin mapas del pack, los bloques pulidos, de metal y de gemas brillan y reflejan con valores físicos propios. Un pack labPBR los reemplaza bloque a bloque.",
+				"Without a pack's maps, polished stone, metal and gem blocks shine and reflect with physically based values of their own. A labPBR pack replaces them block by block.", ShadePbr::builtinDefault),
 			pct("mcopt.shade.pbr.normal", "Relieve", "Normal strength", "Intensidad del relieve; no modifica la silueta.",
 				"Normal-map strength; does not change the silhouette.", 0, 200, 100),
 			pct("mcopt.shade.pbr.specular", "Brillo especular", "Specular strength", "Reflejos y brillo de los materiales del pack.",
@@ -233,6 +236,9 @@ public final class ShadeOptions {
 				"How much what is reflected on screen replaces the sky's reflection.", 0, 200, 100),
 			pct("mcopt.shade.pbr.ssrBlur", "Desenfoque SSR", "SSR blur", "Qué tanto se difuminan los reflejos de materiales rugosos.",
 				"How much reflections of rough materials blur.", 25, 400, 100),
+			toggle("mcopt.shade.pbr.pom", "Profundidad (POM)", "Depth (POM)",
+				"Las texturas ganan profundidad con el mapa de altura del pack; la silueta no cambia. Cuesta algo de rendimiento.",
+				"Textures gain depth from the pack's height map; silhouettes stay. Costs some performance.", ShadePbr::pomDefault),
 			h("Materiales", "Materials"),
 			pct(U + "leafLight", "Luz en hojas", "Leaf light", "Cuánta luz pasa por las hojas y plantas a contraluz.",
 				"How much light shines through leaves and plants against the sun.", 0, 300, 100),

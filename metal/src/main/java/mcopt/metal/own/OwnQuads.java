@@ -224,6 +224,9 @@ public final class OwnQuads {
 		int stubs;
 		boolean hinted;
 		int hintGreys, hintTint;
+		/** (natural terrain, OwnSmooth) the next quad's corner normals (OwnSmooth.oct codes), set by OwnQuads.smoothQuad. */
+		boolean normals;
+		final int[] nrm = new int[4];
 
 		Layer() {
 			for (int b = 0; b < BUCKETS; b++) {
@@ -631,12 +634,17 @@ public final class OwnQuads {
 			if (OwnQrec.ON) {
 				// (from the 64 bytes just written, so the record holds exactly them or the layer stays 64 bytes a quad)
 				long r = this.qaddr[b] + (long) i * OwnQrec.BYTES;
-				if (!OwnQrec.write(r, d, this.hinted, this.hintGreys, this.hintTint)) {
+				if (this.normals) {
+					// (natural terrain: a stub, its smooth normals in the record's free words)
+					OwnQrec.stubNormals(r, 0, this.nrm);
+					this.stubs++;
+				} else if (!OwnQrec.write(r, d, this.hinted, this.hintGreys, this.hintTint)) {
 					OwnQrec.stub(r, 0);  // (its quad index is set when the layer is placed)
 					this.stubs++;
 				}
 				this.hinted = false;
 			}
+			this.normals = false;  // (without quad records the normals have nowhere to go: the shader's face normal stays)
 		}
 	}
 
@@ -752,6 +760,9 @@ public final class OwnQuads {
 	}
 
 	/** A block model quad, as VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
+	/** (realistic, phase 3b) The section's natural terrain while OwnMesher's block loop runs (moves the quads' vertices), else null. */
+	@org.jspecify.annotations.Nullable OwnSmooth smooth;
+
 	public void put(int layer, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
 		int emission = quad.materialInfo().lightEmission();
 		float[] p = this.p, uv = this.uv;
@@ -767,6 +778,7 @@ public final class OwnQuads {
 			abgr[v] = toABGR(instance.getColor(v));
 			light[v] = LightCoordsUtil.lightCoordsWithEmission(instance.getLightCoords(v), emission);
 		}
+		if (this.smooth != null) this.smoothQuad(this.layers[layer], p, abgr, this.hinted, quad);
 		if (OwnMergeStat.ON) this.layers[layer].spriteOk = !quad.materialInfo().sprite().contents().isAnimated();
 		if (OwnQrec.ON) {
 			Layer l = this.layers[layer];
@@ -776,6 +788,44 @@ public final class OwnQuads {
 			this.hinted = false;
 		}
 		this.layers[layer].quad(p, abgr, uv, light);
+	}
+
+	/** smoothQuad's scratch: the 4 vertex normals OwnSmooth.apply writes. */
+	private final float[] smoothN = new float[12];
+
+	/**
+	 * (realistic, natural terrain) Moves the quad (p, section-relative) for the block OwnMesher is meshing (OwnSmooth.apply) and,
+	 * where it gets smooth normals, flags l's next quad with them and takes vanilla's AO out of the flagged vertices' colours
+	 * (abgr, compact order). hinted (OwnBlockRenderer's hint for this quad: its corners were grey before the tint, hintGreys,
+	 * hintTint) and quad: the colour without AO exactly, the tint times the face's shade (OwnBlockRenderer.directionalBrightness).
+	 * Without them (vanilla's or Fabric API's renderer) the quad's brightest vertex's colour stands in for it: exact whenever
+	 * one corner of the quad is unoccluded.
+	 */
+	void smoothQuad(Layer l, float[] p, int[] abgr, boolean hinted, @org.jspecify.annotations.Nullable BakedQuad quad) {
+		OwnSmooth s = this.smooth;
+		float[] n = this.smoothN;
+		int r = s.apply(p, n);
+		if ((r & OwnSmooth.NORMALS) == 0) return;
+		for (int v = 0; v < 4; v++) l.nrm[v] = OwnSmooth.oct(n[v * 3], n[v * 3 + 1], n[v * 3 + 2]);
+		l.normals = true;
+		if ((r & 15) == 0) return;
+		int free;
+		if (hinted && quad != null && s.lighting != null) {
+			net.minecraft.core.Direction o = quad.materialInfo().shadeDirectionOverride();
+			int grey = Math.round(Math.max(0f, Math.min(1f, s.lighting.byFace(o != null ? o : quad.direction()))) * 255f);
+			free = OwnQrec.colour(this.hintTint | 0xFF000000, grey) & 0x00FFFFFF;
+		} else {
+			int best = 0, lum = -1;
+			for (int v = 0; v < 4; v++) {
+				int c = abgr[v], y = (c & 255) + (c >> 8 & 255) + (c >> 16 & 255);
+				if (y > lum) {
+					lum = y;
+					best = v;
+				}
+			}
+			free = abgr[best] & 0x00FFFFFF;
+		}
+		for (int v = 0; v < 4; v++) if ((r & (1 << v)) != 0) abgr[v] = abgr[v] & 0xFF000000 | free;
 	}
 
 	private static int toABGR(int c) {
