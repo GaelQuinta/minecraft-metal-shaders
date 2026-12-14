@@ -748,7 +748,7 @@ public final class ShadeLook {
 			ShadePbr.extra("sss", Realistic.style()), 0f);
 		// (realistic) x reserved (the labPBR specular's roughness-aware Fresnel is always on since #102's model);
 		// w: the labPBR maps with one tap where the colour takes RGSS's four (mcopt.shade.pbr.singleTap, live)
-		put4(b, PBR3, 0f, 0f, 0f, Live.b("mcopt.shade.pbr.singleTap", false) ? 1f : 0f);
+		put4(b, PBR3, 0f, 0f, 0f, Live.b("mcopt.shade.pbr.singleTap", ShadePbr.builtinOnly()) ? 1f : 0f);
 		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
 		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
 		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
