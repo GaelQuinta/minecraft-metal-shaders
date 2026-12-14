@@ -13,9 +13,11 @@
 //
 // Two passes at half the world target's size (mcao.m), after the world is drawn (ShadeAo, a before-tonemap hook), from the
 // main depth (reversed Z; its live sub-rect under TAAU dynamic resolution):
-//   ao_gtao      raw AO (noisy: 2 slices x 4 steps, the slices turned per pixel and frame) and the pixel's view depth
-//   ao_temporal  a depth-aware 5-tap spatial filter of that, blended into last frame's result reprojected (alpha 0.15)
-// Output, RG16F: x AO (1 = open), y the view depth (blocks along the unjittered view axis: ShadeLook.viewProjNoJitter's w).
+//   ao_gtao      raw AO (noisy: 2 slices x 4 steps, the slices turned per pixel and frame), the pixel's view depth and its
+//                contact shadow (a short march toward the sun through the depth: aoContact)
+//   ao_temporal  a depth-aware 5-tap spatial filter of those, blended into last frame's result reprojected (alpha 0.15)
+// Output, RGBA16F: x AO (1 = open), y the view depth (blocks along the unjittered view axis: ShadeLook.viewProjNoJitter's w),
+// z the contact shadow (1 = lit), w 0.
 // The forward lighting of the NEXT frame reads it (terrain_own.metal: ShadeResources.aoHist at the point's reprojected uv,
 // accepted where its view depth matches) and darkens the ambient terms only (shade_m2.metal shadeLit2's aoAmb).
 // Part of ShadeMsl.prelude() + this file (AoConfig.source). UNITS: as shade_common.metal (camera-relative world, blocks).
@@ -27,6 +29,8 @@ struct AoParams {
 	float4 shape;    // 16 x world radius (blocks), y slices, z steps per side, w thickness: how far a horizon sample may rise above the receiver (blocks)
 	float4 temporal; // 32 x frame index (noise), y the current frame's weight, z 1 = the history is valid, w max view depth with AO (blocks)
 	float4 maxRadius;// 48 x the radius' cap in depth pixels, yz the history's live part (last frame's live size / the targets' size), w 0
+	float4 contact;  // 64 x the march's length toward the light (blocks; 0 = off), y its steps, z how thick a depth sample counts
+	                 //    (blocks behind the visible surface), w the farthest view depth with contact shadows (blocks)
 };
 
 struct AoOut { float4 position [[position]]; };
@@ -55,16 +59,45 @@ static inline float aoIgn(float2 p) {
 	return fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y));
 }
 
+// (realistic, phase C: mcopt.shade.contactShadows) Screen-space contact shadow at the camera-relative point P (normal N, view
+// depth vz): a short march toward the sun or moon through this frame's depth. A sample whose visible surface lies in front of
+// the ray point by less than the thickness occludes it. It finds the small occluders the shadow map's texels are too coarse
+// for (grass blades and flowers on the ground, a step's lip, a mob's feet, a block's edge in a low sun). Our own code; the
+// technique is the usual one (screen-space shadows, as in Photon, Sildur's and most engines). 1 = lit.
+static float aoContact(float3 P, float3 N, float vz, float2 live, float jit, constant ShadeFrame &f, constant AoParams &p,
+                       depth2d<float> depth) {
+	float len = p.contact.x;
+	float3 L = f.lightDirWorld.xyz;
+	if (len <= 0.0 || vz > p.contact.w || dot(N, L) <= 0.02) return 1.0; // (facing away: the shadow map's own terminator)
+	float3 eye = shadeEye(f.invViewProj);
+	float3 o = P + N * (0.02 + 0.004 * vz); // off the surface, more with distance (the depth's precision)
+	int steps = int(p.contact.y);
+	for (int k = 0; k < steps; k++) {
+		float t = (float(k) + jit) / float(steps);
+		float3 Q = o + L * (t * len);
+		float4 c = f.viewProj * float4(Q, 1.0);
+		if (c.w <= 0.05) break;
+		float2 spos = (c.xy / c.w + 1.0) * 0.5 * live;
+		if (any(spos < float2(0.0)) || any(spos >= live)) break;
+		float ds = aoDepthAt(depth, spos, live);
+		if (ds <= c.z / c.w) continue; // (reversed Z: the visible surface there is behind the ray point, or the sky)
+		float3 S = aoPos(floor(spos) + 0.5, ds, live, f);
+		float behind = length(Q - eye) - length(S - eye);
+		if (behind > 0.0 && behind < p.contact.z) return t * t; // (an occluder right at the receiver darkens fully)
+	}
+	return 1.0;
+}
+
 fragment float4 ao_gtao(AoOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]],
                         constant AoParams &p [[buffer(0)]], depth2d<float> depth [[texture(0)]]) {
 	float2 live = p.size.zw;
 	float2 uv = in.position.xy / p.size.xy;
 	float2 fpos = floor(uv * live) + 0.5;
 	float d = aoDepthAt(depth, fpos, live);
-	if (d <= 0.0) return float4(1.0, 65000.0, 0.0, 0.0); // sky
+	if (d <= 0.0) return float4(1.0, 65000.0, 1.0, 0.0); // sky
 	float3 P = aoPos(fpos, d, live, f);
 	float vz = (sl.viewProjNoJitter * float4(P, 1.0)).w;
-	if (vz > p.temporal.w) return float4(1.0, vz, 0.0, 0.0);
+	if (vz > p.temporal.w) return float4(1.0, vz, 1.0, 0.0);
 	float3 eye = shadeEye(f.invViewProj);
 	float3 V = normalize(eye - P);
 	// the surface normal from the depth: the smaller of the left/right and up/down differences, so no halo across an edge
@@ -76,15 +109,16 @@ fragment float4 ao_gtao(AoOut in [[stage_in]], constant ShadeFrame &f [[buffer(1
 	float3 dy = length_squared(Pu - P) < length_squared(P - Pd) ? Pu - P : P - Pd;
 	float3 N = normalize(cross(dx, dy));
 	if (dot(N, V) < 0.0) N = -N;
-	// the world radius on screen (depth pixels), capped (very near surfaces would march across the screen)
-	float R = p.shape.x;
-	float rpx = min(R * abs(sl.viewProjNoJitter[1][1]) * live.y * 0.5 / max(vz, 0.05), p.maxRadius.x);
-	if (rpx < 1.5) return float4(1.0, vz, 0.0, 0.0);
-	int slices = int(p.shape.y), steps = int(p.shape.z);
-	float thick = p.shape.w;
 	float frame = p.temporal.x;
 	float rot = fract(aoIgn(in.position.xy) + frame * 0.6180339887);
 	float jit = fract(aoIgn(in.position.xy + float2(5.3, 11.7)) + frame * 0.7548776662);
+	float contact = aoContact(P, N, vz, live, jit, f, p, depth);
+	// the world radius on screen (depth pixels), capped (very near surfaces would march across the screen)
+	float R = p.shape.x;
+	float rpx = min(R * abs(sl.viewProjNoJitter[1][1]) * live.y * 0.5 / max(vz, 0.05), p.maxRadius.x);
+	if (rpx < 1.5) return float4(1.0, vz, contact, 0.0);
+	int slices = int(p.shape.y), steps = int(p.shape.z);
+	float thick = p.shape.w;
 	float vis = 0.0, wsum = 0.0;
 	for (int s = 0; s < slices; s++) {
 		float phi = (float(s) + rot) * (M_PI_F / float(slices));
@@ -127,7 +161,7 @@ fragment float4 ao_gtao(AoOut in [[stage_in]], constant ShadeFrame &f [[buffer(1
 		wsum += nPLen;
 	}
 	float ao = wsum > 0.0 ? saturate(vis / wsum) : 1.0;
-	return float4(ao, vz, 0.0, 0.0);
+	return float4(ao, vz, contact, 0.0);
 }
 
 fragment float4 ao_temporal(AoOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]],
@@ -135,18 +169,19 @@ fragment float4 ao_temporal(AoOut in [[stage_in]], constant ShadeFrame &f [[buff
                             depth2d<float> depth [[texture(2)]]) {
 	int2 px = int2(in.position.xy);
 	int2 hi = int2(p.size.xy) - 1; // (the live part)
-	float2 c0 = raw.read(uint2(px)).xy;
-	if (c0.y > 60000.0) return float4(1.0, c0.y, 0.0, 0.0);
-	// depth-aware cross filter of the raw AO (its slice noise)
-	float sum = c0.x, w = 1.0;
+	float3 c0 = raw.read(uint2(px)).xyz;
+	if (c0.y > 60000.0) return float4(1.0, c0.y, 1.0, 0.0);
+	// depth-aware cross filter of the raw AO (its slice noise) and of the contact shadow (its step jitter)
+	float2 sum = c0.xz;
+	float w = 1.0;
 	const int2 offs[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
 	for (int i = 0; i < 4; i++) {
-		float2 c = raw.read(uint2(clamp(px + offs[i], int2(0), hi))).xy;
+		float3 c = raw.read(uint2(clamp(px + offs[i], int2(0), hi))).xyz;
 		float wi = exp(-abs(c.y - c0.y) / (0.03 * c0.y + 0.05));
-		sum += c.x * wi;
+		sum += c.xz * wi;
 		w += wi;
 	}
-	float ao = sum / w;
+	float ao = sum.x / w, contact = sum.y / w;
 	if (p.temporal.z > 0.5) {
 		// where this pixel's surface was last frame: its position from the depth, through last frame's view-projection
 		float2 live = p.size.zw;
@@ -157,12 +192,15 @@ fragment float4 ao_temporal(AoOut in [[stage_in]], constant ShadeFrame &f [[buff
 		if (pc.w > 0.05) {
 			float2 puv = pc.xy / pc.w * 0.5 + 0.5;
 			if (all(puv > float2(0.0)) && all(puv < float2(1.0))) {
-				float2 h = hist.sample(aoLinear, puv * p.maxRadius.yz).xy; // (its live part)
-				if (abs(h.y - pc.w) < 0.04 * pc.w + 0.1) ao = mix(h.x, ao, p.temporal.y);
+				float3 h = hist.sample(aoLinear, puv * p.maxRadius.yz).xyz; // (its live part)
+				if (abs(h.y - pc.w) < 0.04 * pc.w + 0.1) {
+					ao = mix(h.x, ao, p.temporal.y);
+					contact = mix(h.z, contact, p.temporal.y);
+				}
 			}
 		}
 	}
-	return float4(ao, c0.y, 0.0, 0.0);
+	return float4(ao, c0.y, contact, 0.0);
 }
 
 #endif

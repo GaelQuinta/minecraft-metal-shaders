@@ -637,6 +637,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
 				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
 				env += materialLit / max(float3(wetAlbedo), 0.02) * ((1.0 - open) * 0.5);
+				// (phase C) specular occlusion from GTAO (Lagarde & de Rousiers 2014, their fit): a corner, a cave or the ground under
+				// a tree reflects less of the sky than an open face; 1 where there is no AO. The screen reflections below replace a part
+				// of it with what is really there, so they are not occluded twice.
+				if (aoG < 1.0h) env *= saturate(pow(nv + float(aoG), exp2(-16.0 * rough - 1.0)) - 1.0 + float(aoG));
 #ifdef SHADE_PBR_SSR
 				// Use the same reflection ray, Fresnel and matte suppression as the environment (#102).
 				if (sl.pbrSsr.x > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sg.exposure.z > 0.0 && envRoughVis > 0.0 && !thin && !foliage) {
@@ -1464,8 +1468,12 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (ac.w > 0.05) {
 			float2 auv = ac.xy / ac.w * 0.5 + 0.5;
 			if (all(auv > float2(0.0)) && all(auv < float2(1.0))) {
-				float2 ah = float2(sr.aoHist.sample(shadeSsrLinear, auv * sl.ao.zw, level(0.0)).xy); // (zw: its live part)
-				if (abs(ah.y - ac.w) < 0.05 * ac.w + 0.15) aoG = half(pow(saturate(ah.x), sl.ao.x));
+				float3 ah = float3(sr.aoHist.sample(shadeSsrLinear, auv * sl.ao.zw, level(0.0)).xyz); // (zw: its live part)
+				if (abs(ah.y - ac.w) < 0.05 * ac.w + 0.15) {
+					aoG = half(pow(saturate(ah.x), sl.ao.x));
+					// (phase C, mcopt.shade.contactShadows) the contact shadow found with it (ao.metal aoContact) on the sun's shadow
+					if (sl.ao.y > 0.0) shadow *= half(mix(1.0, saturate(ah.z), saturate(sl.ao.y)));
+				}
 			}
 		}
 	}

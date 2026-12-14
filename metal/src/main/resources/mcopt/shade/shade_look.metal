@@ -143,7 +143,8 @@ struct ShadeLook {
 	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off
 	int4 occOrigin;        // 1328
 	// (realistic) x the ambient occlusion's strength (ao.metal, ShadeAo; 0 = none: ShadeResources.aoHist holds no last frame),
-	// y reserved, zw the part of aoHist that frame drew (its live size / its size: TAAU dynamic resolution)
+	// y the contact shadows' strength on the sun's shadow (aoHist.z; 0 = none), zw the part of aoHist that frame drew (its live
+	// size / its size: TAAU dynamic resolution)
 	float4 ao;             // 1344
 	// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom; ShadePbr.pom): x the height map's
 	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
@@ -202,7 +203,7 @@ struct ShadeResources {
 	texture2d<half> cloudScreen; // 14 M3 clouds: RGBA16F the same for this frame's view (no TAA jitter), reconstructed history
 	texture2d<half> waterSwell;  // 15 (2.0.1 opt) RGBA16F 256^2 mipmapped baked sea swell (xy unit slope, z height, w |slope|^2 for Toksvig variance)
 	texture2d<float> oreMask;   // 16 gem ore lookup and grain masks
-	texture2d<half> aoHist;      // 17 (realistic) RG16F last frame's ambient occlusion (x AO, y view depth along last frame's unjittered view axis), half size (ao.metal; ShadeAo)
+	texture2d<half> aoHist;      // 17 (realistic) RGBA16F last frame's ambient occlusion (x AO, y view depth along last frame's unjittered view axis, z contact shadow), half size (ao.metal; ShadeAo)
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of

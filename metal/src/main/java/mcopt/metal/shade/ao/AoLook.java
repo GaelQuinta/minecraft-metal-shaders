@@ -24,6 +24,8 @@ public final class AoLook {
 	public static float strength;
 	/** The part of the history that frame drew (its live size over the texture's: TAAU dynamic resolution), x and y. */
 	public static float fracX = 1f, fracY = 1f;
+	/** (phase C) The contact shadows' strength on the sun's shadow (0 = none). */
+	public static float contact;
 
 	private AoLook() {
 	}

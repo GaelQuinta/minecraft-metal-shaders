@@ -9,8 +9,8 @@
 // Ground-truth ambient occlusion (mcopt.metal.shade.ao, resources/mcopt/shade/ao.metal): the two passes' pipelines, their
 // targets and the per-frame encoding, on the frame's command buffer (mc_frame_cmd ends whatever the backend had open) after
 // the world is drawn:
-//   ao_gtao (raw AO + view depth) -> ao_temporal (filtered, blended with last frame's, into the history ping-pong).
-// Targets: private RenderTarget|ShaderRead RG16Float (compressible) at the size the caller asks for (half the world target).
+//   ao_gtao (raw AO + view depth + contact shadow) -> ao_temporal (filtered, blended with last frame's, into the history ping-pong).
+// Targets: private RenderTarget|ShaderRead RGBA16Float (compressible; AO, view depth, contact shadow) at the size the caller asks for (half the world target).
 // The history written this frame is what the next frame's terrain reads (ShadeAo.frame sets ShadeResources.aoHist to it).
 // Manual retain/release (the dylib builds with -fno-objc-arc).
 #import "mcmetal.h"
@@ -38,7 +38,7 @@ static id<MTLRenderPipelineState> aoPso(id<MTLDevice> dev, id<MTLLibrary> lib, N
 	pd.label = fragment;
 	pd.vertexFunction = [vs autorelease];
 	pd.fragmentFunction = [fs autorelease];
-	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+	pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
 	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
 	if (!p) snprintf(err, errCap, "%s pipeline: %s", fragment.UTF8String, e.localizedDescription.UTF8String);
 	return p;
@@ -83,7 +83,7 @@ void mc_ao_free(AoState *s) {
 }
 
 static id<MTLTexture> aoTarget(id<MTLDevice> dev, int w, int h, NSString *label) {
-	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:w height:h mipmapped:NO];
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:w height:h mipmapped:NO];
 	td.storageMode = MTLStorageModePrivate;
 	td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
 	id<MTLTexture> t = [dev newTextureWithDescriptor:td];

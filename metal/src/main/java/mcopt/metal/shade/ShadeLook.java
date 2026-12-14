@@ -75,7 +75,7 @@ public final class ShadeLook {
 		// (realistic) x reserved, y the soft edges' strength, z their width (blocks), w
 		// the labPBR maps with one tap (shade_look.metal pbr3); OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1312, OCC_ORIGIN = 1328,
-		// (realistic) x the ambient occlusion's strength on the terrain (0 = none: no history from last frame), y reserved, zw its live part
+		// (realistic) x the ambient occlusion's strength on the terrain (0 = none: no history from last frame), y the contact shadows' strength, zw its live part
 		AO = 1344,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
 		POM = 1360;
@@ -756,7 +756,7 @@ public final class ShadeLook {
 		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
 			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
 		// (realistic) the ambient occlusion (ao.metal, ShadeAo: last frame's, at ShadeResources.aoHist)
-		put4(b, AO, mcopt.metal.shade.ao.AoLook.strength, 0f, mcopt.metal.shade.ao.AoLook.fracX, mcopt.metal.shade.ao.AoLook.fracY);
+		put4(b, AO, mcopt.metal.shade.ao.AoLook.strength, mcopt.metal.shade.ao.AoLook.contact, mcopt.metal.shade.ao.AoLook.fracX, mcopt.metal.shade.ao.AoLook.fracY);
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
 		ShadePbr.pom(this.pom);
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);

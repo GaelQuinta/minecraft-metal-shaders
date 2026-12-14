@@ -39,15 +39,19 @@ import org.lwjgl.system.MemoryUtil;
  * </ul>
  * mcopt.shade.ao (live, 0..2; default 1 with the Realistic style or from the quality preset up, 0 otherwise),
  * mcopt.shade.ao.radius (blocks, 1.75), .slices (2), .steps (4 on ultra, 3 below), .maxDist (blocks, 96).
+ * <p>(phase C) The same pass marches a short ray toward the sun through the depth: contact shadows (ao.metal aoContact) for
+ * what the shadow map's texels are too coarse for. mcopt.shade.contactShadows (live, 0..1, the strength on the sun's shadow;
+ * default as the AO's; needs the AO on), .length (blocks, 0.75), .steps (8 on ultra, 6 below), .thickness (blocks, 0.35),
+ * .maxDist (blocks, 48). The terrain reads it with the AO, so it lags a frame as the AO does.
  */
 public final class ShadeAo {
 	public static final int HOOK_ORDER = 50;
 	/** ShadeResources entry of the history the terrain reads (shade_look.metal aoHist). */
 	public static final int RESOURCE = 17;
-	private static final int PARAM_BYTES = 64, ERR = 2048;
+	private static final int PARAM_BYTES = 80, ERR = 2048;
 	private static final ByteBuffer PARAMS = MemoryUtil.memAlloc(PARAM_BYTES).order(ByteOrder.nativeOrder());
 	private static long state, lastHist;
-	private static boolean failed, hooked, ranThisFrame, ranLastFrame;
+	private static boolean failed, hooked, ranThisFrame, ranLastFrame, lastContact;
 	private static int frame, lastW, lastH;
 	/** The live part of the history written last (live size / texture size). */
 	private static float lastFracX = 1f, lastFracY = 1f;
@@ -62,6 +66,11 @@ public final class ShadeAo {
 	public static float strength() {
 		if (mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()) return 0f;
 		return Live.f("mcopt.shade.ao", Realistic.byDefault() ? 1f : 0f, 0f, 2f);
+	}
+
+	/** (phase C) The contact shadows' strength (mcopt.shade.contactShadows, live, 0..1; default as the AO's). */
+	public static float contactStrength() {
+		return Live.f("mcopt.shade.contactShadows", Realistic.byDefault() ? 1f : 0f, 0f, 1f);
 	}
 
 	/**
@@ -84,6 +93,7 @@ public final class ShadeAo {
 		boolean valid = k > 0f && ranLastFrame && lastHist != 0;
 		ShadeRender.resource(RESOURCE, valid ? lastHist : 0);
 		AoLook.strength = valid ? k : 0f;
+		AoLook.contact = valid && lastContact ? contactStrength() : 0f;
 		AoLook.fracX = lastFracX;
 		AoLook.fracY = lastFracY;
 	}
@@ -105,6 +115,11 @@ public final class ShadeAo {
 			put(b, 32, frame & 1023, Live.f("mcopt.shade.ao.blend", 0.15f, 0.02f, 1f), history ? 1f : 0f, Live.f("mcopt.shade.ao.maxDist", 96f, 8f, 512f));
 			// the radius' cap: 48 pixels of the AO target, in depth pixels
 			put(b, 48, 48f * c.width() / (float) lw, lastFracX, lastFracY, 0f);
+			// (phase C) the contact shadows' march: length (0 = off), steps, thickness, farthest view depth
+			boolean contact = contactStrength() > 0f;
+			put(b, 64, contact ? Live.f("mcopt.shade.contactShadows.length", 0.75f, 0.1f, 4f) : 0f,
+				Live.i("mcopt.shade.contactShadows.steps", ultra ? 8 : 6), Live.f("mcopt.shade.contactShadows.thickness", 0.35f, 0.05f, 2f),
+				Live.f("mcopt.shade.contactShadows.maxDist", 48f, 4f, 256f));
 			long out = AoNative.render(c.enc(), state, c.depth(), MemoryUtil.memAddress(b), PARAM_BYTES, w, h, lw, lh);
 			if (out != 0) {
 				lastHist = out;
@@ -112,6 +127,7 @@ public final class ShadeAo {
 				lastH = h;
 				lastFracX = lw / (float) w;
 				lastFracY = lh / (float) h;
+				lastContact = contact;
 				ranThisFrame = true;
 			}
 		} catch (Throwable t) {
