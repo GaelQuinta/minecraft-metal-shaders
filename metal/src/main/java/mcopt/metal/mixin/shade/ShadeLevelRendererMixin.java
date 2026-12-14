@@ -18,6 +18,7 @@ package mcopt.metal.mixin.shade;
 import com.mojang.blaze3d.resource.GraphicsResourceAllocator;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import mcopt.metal.shade.ShadeFrameUpdater;
+import mcopt.metal.shade.ShadePost;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.joml.Vector4f;
@@ -33,5 +34,10 @@ abstract class ShadeLevelRendererMixin {
 	private void mcopt$shadeFrame(GraphicsResourceAllocator resourceAllocator, boolean renderOutline, CameraRenderState cameraState, GpuBufferSlice terrainFog,
 		Vector4f fogColor, boolean shouldRenderSky, boolean consistentDepthRequired, CallbackInfo ci) {
 		ShadeFrameUpdater.update(cameraState);
+	}
+
+	@Inject(method = "executeSolid", at = @At("RETURN"))
+	private void mcopt$opaqueAo(CallbackInfo ci) {
+		ShadePost.opaqueAo();
 	}
 }

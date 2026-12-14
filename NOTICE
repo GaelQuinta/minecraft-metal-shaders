@@ -55,3 +55,8 @@ techniques: multiple importance sampling with the power heuristic (Veach 1997), 
 caps (Dupuy and Benyoub 2023), the R2 low-discrepancy sequence (Roberts 2018) and a Sobol sequence table; the integer
 hash is Chris Wellons' lowbias32 (public domain), as in M2. Denoising can use Apple's MetalFX, a system framework that is
 not included.
+
+Native shading ambient occlusion (metal/src/main/resources/mcopt/shade/cortao.metal): the packed depth and normal
+prepass with stochastic mip selection, spiral sampling, circular occluder construction, tangent-space ray masks and
+lookup table generation are adapted from CORTAO (https://github.com/theagentd/CORTAO), commit 420b168,
+Copyright (c) 2026 Daniel Isheden, MIT License (full text in LICENSES/MIT-CORTAO.txt).

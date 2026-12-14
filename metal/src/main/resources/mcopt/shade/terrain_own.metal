@@ -429,8 +429,27 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 			);
 #else
+#ifdef SHADE_AO
+		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
+		uint packedScale = uint(sl.bounce.w);
+		half visibility = 1.0h;
+		if (packedScale != 0) {
+			float4 prev = sf.prevViewProj * float4(p, 1.0);
+			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
+			float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
+			float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
+			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
+			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
+			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w) visibility = ao.r;
+		}
+#endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-			shadeLook2Near(p, sl), p, weak, lichen);
+			shadeLook2Near(p, sl), p, weak, lichen
+#ifdef SHADE_AO
+			, visibility
+#endif
+			);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #endif
 #ifdef SHADE_COLOR_LIGHT

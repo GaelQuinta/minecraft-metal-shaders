@@ -363,10 +363,12 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.light.DynLights.ON) mcopt.metal.shade.light.DynLights.frame(ShadeBindings.ctx(), enc, camera, level, partial, LOOK.caveLook() > 0f);
 		if (ShadeExperimental.PTGI) ShadePathGi.frame(ShadeBindings.ctx(), level, f); // (experimental path-traced GI)
 		ShadeLean.update(f.dimension, f.underwater); // M3.1: which lean terrain variant this frame's world pass draws with
-		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.frame(); // (v12) own terrain's shaded stage for it
+		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
+			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr && ShadeAo.requested(f));
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
 		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
+		ShadePost.beginAo(aoReader);
 		// (1.2.7 candidate 8) last frame's image into the reflections' panorama (what mirrors past the screen's sides); after
 		// beginWorld: ShadeResources.prevScene / prevDepth and ShadeLook.ssr are this frame's
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.water.ShadeWaterPano.update(enc, f);

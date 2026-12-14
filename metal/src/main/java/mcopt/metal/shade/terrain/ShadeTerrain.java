@@ -140,10 +140,10 @@ public final class ShadeTerrain {
 
 	/**
 	 * Every frame, after ShadeLean.update: this frame's shaded fragment stage for own's draws (the lean variant's libraries, built
-	 * now if the background thread hasn't got to them yet).
+	 * now if the background thread hasn't got to them yet). Returns whether the selected opaque stage reads AO.
 	 */
-	public static void frame() {
-		if (own == 0 || shadeFs == null) return;
+	public static boolean frame(boolean ao) {
+		if (own == 0 || shadeFs == null) return false;
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
 		int pbr = mcopt.metal.shade.ShadePbr.active() ? ShadeMsl.PBR_MATERIALS : 0;
@@ -154,7 +154,7 @@ public final class ShadeTerrain {
 		if (woff != 0 && (translucentBits & ShadeMsl.LEAN_ABOVE) != 0) {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
 			boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
-			if (woffReady(want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
+			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
 		}
 		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
 		boolean gi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()
@@ -162,6 +162,8 @@ public final class ShadeTerrain {
 		if (gi) {
 			opaqueBits |= ShadeMsl.GI;
 			translucentBits |= ShadeMsl.GI;
+		} else if (ao && variantReady(false, opaqueBits | ShadeMsl.AO)) {
+			opaqueBits |= ShadeMsl.AO;
 		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
@@ -170,7 +172,7 @@ public final class ShadeTerrain {
 		giVariant = gi;
 		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
-			| (gi ? 1 << 29 : 0);
+			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
 			shadeFs.invokeExact(own, opaque, translucent, key, ShadeConfig.HDR ? 1 : 0);
 		} catch (Throwable t) {
@@ -184,6 +186,7 @@ public final class ShadeTerrain {
 			said = true;
 			System.out.println("[mcopt] shade: mcopt's own terrain lit per pixel (" + LIBRARIES.size() + " stage variants building or built)");
 		}
+		return (opaqueBits & ShadeMsl.AO) != 0;
 	}
 
 	private static final long BUILT = org.lwjgl.system.MemoryUtil.nmemAlloc(16);
@@ -235,34 +238,31 @@ public final class ShadeTerrain {
 		return d > 0f ? Math.max(d, 32f) : 0f;
 	}
 
-	/** (1.2.9) Water-off translucent variants (bits) whose library and pipelines are built (woffReady). */
-	private static final java.util.Set<Integer> WOFF_READY = ConcurrentHashMap.newKeySet(), WOFF_STARTED = ConcurrentHashMap.newKeySet();
+	// Live variants that can wait for background compilation. A missing water-off stage keeps the full water
+	// shader. A missing AO stage keeps ordinary lighting until its library and the layouts seen so far are ready.
+	private static final java.util.Set<Integer> VARIANT_READY = ConcurrentHashMap.newKeySet(), VARIANT_STARTED = ConcurrentHashMap.newKeySet();
 
-	/**
-	 * (1.2.9) Whether the translucent variant bits (with water-off bits) can be drawn with now; if not, its library and then its
-	 * pipelines (the layouts met so far) are built in the background, and a later frame takes it.
-	 */
-	private static boolean woffReady(int bits) {
-		if (WOFF_READY.contains(bits)) return true;
-		if (WOFF_STARTED.add(bits)) {
-			int key = TRANSLUCENT | bits;
+	private static boolean variantReady(boolean translucent, int bits) {
+		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		if (VARIANT_READY.contains(key)) return true;
+		if (VARIANT_STARTED.add(key)) {
 			CompletableFuture<Long> mine = new CompletableFuture<>();
 			CompletableFuture<Long> f = LIBRARIES.putIfAbsent(key, mine);
 			if (f == null) {
 				f = mine;
-				Runnable task = () -> mine.complete(compile(true, bits));
+				Runnable task = () -> mine.complete(compile(translucent, bits));
 				if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 			}
 			f.whenComplete((lib, ex) -> {
 				if (lib == null || lib == 0) return; // (failed: the variant without stays)
 				Runnable task = () -> {
 					try {
-						int n = (int) shadePrewarm.invokeExact(own, (long) lib, 1, ShadeConfig.HDR ? 1 : 0);
-						if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: water-off variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
+						int n = (int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 : 0, ShadeConfig.HDR ? 1 : 0);
+						if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: " + (translucent ? "water-off" : "AO") + " variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}
-					WOFF_READY.add(bits);
+					VARIANT_READY.add(key);
 				};
 				if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 			});
@@ -305,7 +305,7 @@ public final class ShadeTerrain {
 		// pipelines for them) took the compiler from what the first traced frame needs (12 December 2026)
 		if (giVariant && !giTwinsStarted) {
 			giTwinsStarted = true;
-			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & ShadeMsl.GI) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
+			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & (ShadeMsl.GI | ShadeMsl.AO)) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
 		}
 		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
 		if (giVariant) { // tracing: built here if the background hasn't started on it
@@ -641,7 +641,7 @@ public final class ShadeTerrain {
 			}
 			// (1.2.9) the player's water settings that are off (their variants, above water, no moving water near first)
 			int woff = mcopt.metal.shade.water.ShadeWater.ON ? mcopt.metal.shade.water.ShadeWater.offBits() : 0;
-			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) woffReady(ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT);
+			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) variantReady(true, ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT);
 		} else {
 			sets.add(new int[] {0, 0});
 			sets.add(new int[] {1, 0});
