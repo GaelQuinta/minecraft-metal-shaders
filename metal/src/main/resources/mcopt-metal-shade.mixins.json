@@ -19,6 +19,7 @@
 		"ShadeWindowAccessor",
 		"ShadePbrSpritesMixin",
 		"ShadeWeatherRendererMixin",
+		"ShadeRainSplashMixin",
 		"ShadeSelfLitMixin",
 		"ShadeGlowSquidMixin",
 		"ShadeGlowParticleMixin"

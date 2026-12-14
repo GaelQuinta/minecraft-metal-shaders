@@ -150,6 +150,11 @@ public final class ShadeFrame {
 		return this.rain * (1f - relief * d * (1f - 0.20f * Math.clamp(this.thunder, 0f, 1f)));
 	}
 
+	/** Shared rain contribution to distance haze, ground mist and volumetric air, after dry-biome relief. */
+	public float rainFogAmount() {
+		return fogRain() * Live.f(ShadeLook.U + "rainFog", 1f, 0f, 3f) * 0.60f;
+	}
+
 	/**
 	 * Recomputes everything derived from the raw inputs above (sun and moon directions, phase, rain, thunder, eye sky light,
 	 * night vision): the atmosphere's light, ambient and horizon colours, haze, and the eye-adapted exposure, which moves
@@ -157,7 +162,6 @@ public final class ShadeFrame {
 	 */
 	public void updateAtmosphere(float dtSeconds, boolean snap) {
 		float skyRain = skyRain();
-		float fogRain = fogRain();
 		ShadeSky.sunsetAway = this.sunsetAway = Live.f(ShadeLook.U + "sunsetAway", 1f, 0f, 1f);
 		ShadeSky.Sky s = new ShadeSky.Sky(this.sunDir.x, this.sunDir.y, this.sunDir.z, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase,
 			skyRain, this.thunder);
@@ -165,8 +169,7 @@ public final class ShadeFrame {
 		this.sunIntensity = s.sunIntensity();
 		this.moonIntensity = s.moonIntensity();
 		this.mie = s.mie();
-		// (1.1) user.distanceHaze: the far land's haze; user.rainFog: the rain's share of it (ShadeLook.update reads the same key)
-		float rainFog = fogRain * Live.f(ShadeLook.U + "rainFog", 1f, 0f, 3f);
+		float rainFog = rainFogAmount();
 		this.hazeDensity = 0.0008f * Live.f(ShadeLook.U + "distanceHaze", 1f, 0f, 4f) * (1f + 8f * rainFog); // rain closes the distance in
 		this.hazeStrength = Math.min(0.5f + 0.4f * rainFog, 1f);
 		// Eye adaptation: the light around the camera. Outdoors (sky light 15 at the eye) that's the sky's; deeper in, torches.
