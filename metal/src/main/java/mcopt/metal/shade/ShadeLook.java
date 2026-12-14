@@ -754,7 +754,10 @@ public final class ShadeLook {
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
-		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		// w (built-in materials): the labPBR maps with one tap where the colour takes RGSS's four (terrain_own.metal); on while only
+		// the built-in maps are loaded (ShadePbr.builtinOnly: they vary smoothly across a sprite), mcopt.shade.pbr.singleTap wins, live
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f,
+			Live.b("mcopt.shade.pbr.singleTap", ShadePbr.builtinOnly()) ? 1f : 0f);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);

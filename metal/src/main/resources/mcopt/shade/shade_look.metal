@@ -118,7 +118,7 @@ struct ShadeLook {
 	float4 fantasyMagic;   // 1200
 	float4 lavaStill;      // 1216 block/lava_still atlas UV bounds (u0, v0, u1, v1)
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
-	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
+	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep, w the labPBR maps with one tap (ShadePbr.builtinOnly, mcopt.shade.pbr.singleTap)
 	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1, v1; 0 = not found)
 #ifdef MCOPT_GI
 	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)

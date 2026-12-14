@@ -50,6 +50,8 @@ public final class ShadePbr {
 	private static boolean attempted, oreAttempted, oreMaskReady;
 	/** The loaded pack had normal maps (without any, the built-in materials alone bind a flat 1x1 default: ShadePbr.strength). */
 	private static boolean packNormals;
+	/** The loaded pack had specular maps (without any, only the built-in materials fill the specular atlas). */
+	private static boolean packSpecular;
 	/** The atlases were built with the built-in materials (builtinWanted() then); a change rebuilds them. */
 	private static boolean builtinBuilt;
 	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
@@ -168,6 +170,7 @@ public final class ShadePbr {
 				spec.addAll(bs);
 			}
 			packNormals = !ns.isEmpty();
+			packSpecular = !ss.isEmpty();
 			if (!ns.isEmpty()) normal = upload(a, ns, true, Map.of());
 			if (!spec.isEmpty()) {
 				// Both loads share the atlas's Sprite instances, but either list can have gaps. A built-in map whose sprite has the
@@ -204,7 +207,7 @@ public final class ShadePbr {
 		if (normal != 0) ShadeNative.textureRelease(normal);
 		if (specular != 0) ShadeNative.textureRelease(specular);
 		normal = specular = 0;
-		packNormals = false;
+		packNormals = packSpecular = false;
 	}
 
 	/**
@@ -216,6 +219,14 @@ public final class ShadePbr {
 	 */
 	static boolean builtinWanted() {
 		return Live.b("mcopt.shade.pbr.builtin", builtinDefault()) && !(ShadeExperimental.PTGI && ShadePathGi.enabled());
+	}
+
+	/**
+	 * The maps hold only the built-in materials (no pack map at all): one tap for the specular map instead of RGSS's four
+	 * (ShadeLook.pbr3.w), the built-in maps vary smoothly across a sprite; mcopt.shade.pbr.singleTap still wins either way.
+	 */
+	static boolean builtinOnly() {
+		return enabled() && specular != 0 && !packNormals && !packSpecular;
 	}
 
 	/** The built-in materials' default: from the quality preset up (the PBR maps' sampling then reaches every opaque pixel). */
@@ -272,6 +283,8 @@ public final class ShadePbr {
 
 	static float strength(String key) {
 		if (!enabled() || normal == 0) return 0;
+		// (built-in materials) no pack normal maps: the flat default would cost the terrain its normal map's taps for nothing
+		if (key.equals("normal") && !packNormals) return 0;
 		float v = Live.f("mcopt.shade.pbr." + key, 1f, 0f, 2f);
 		return key.equals("normal") && Live.b("mcopt.shade.pbr.flipY", false) ? -v : v;
 	}

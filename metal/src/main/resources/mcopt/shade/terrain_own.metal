@@ -979,7 +979,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !water;
 	if (pbr) {
 		if (abs(sl.user3.y) > 0.0) {
-			float4 nm = useRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			float4 nm = (useRgss == 1 && sl.lookEm.w < 0.5) ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 			float2 xy = nm.rg * 2.0 - 1.0;
 			if (all(abs(nm.rg - 128.0 / 255.0) < 0.001)) xy = float2(0.0);
@@ -995,7 +995,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y), 1.0));
 		}
 		if (sl.user3.z > 0.0 || sl.user3.w > 0.0)
-			materialS = useRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			materialS = (useRgss == 1 && sl.lookEm.w < 0.5) ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 	}
 #else
@@ -1387,7 +1387,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	bool pbr = any(abs(sl.user3.yzw) > 0.0) && !waterFull && !water;
 	if (pbr) {
 		if (abs(sl.user3.y) > 0.0) {
-			float4 nm = g.UseRgss == 1 ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
+			float4 nm = (g.UseRgss == 1 && sl.lookEm.w < 0.5) ? soSampleRgss(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrNormal, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 			float2 xy = nm.rg * 2.0 - 1.0;
 			// Make the canonical flat 128,128 exactly neutral.
@@ -1404,7 +1404,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			materialAo = mix(1.0, nm.b, min(abs(sl.user3.y),1.0));
 		}
 		if (sl.user3.z > 0.0 || sl.user3.w > 0.0)
-			materialS = g.UseRgss == 1 ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
+			materialS = (g.UseRgss == 1 && sl.lookEm.w < 0.5) ? soSampleRgss(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv)
 			    : soSampleNearestG(sr.pbrSpecular, atlasSampler, uv, pixelSize, du, dv, sqrt(du*du+dv*dv));
 	}
 #endif
