@@ -434,6 +434,7 @@
   "Self-light from the pack's emissive pixels.": "资源包像素的自发光亮度。",
   "Depth (POM)": "深度 (POM)",
   "Textures gain depth from the pack's height map; silhouettes stay. Costs some performance.": "用资源包的高度图让纹理产生深度；物体轮廓不变。会消耗一些性能。",
+  "Without a pack's maps, polished stone, metal and gem blocks shine and reflect with physically based values of their own. A labPBR pack replaces them block by block.": "没有资源包贴图时，抛光石材、金属和宝石方块也会以自带的物理参数产生高光和反射。labPBR 资源包会逐个方块替换它们。",
   "Motion blur": "动态模糊",
   "Blur camera motion. 0% is off; the hand and menus stay sharp.": "模糊相机运动。0% 为关闭；手部与菜单保持清晰。",
   "Opposite sunset": "太阳背面晚霞颜色",
