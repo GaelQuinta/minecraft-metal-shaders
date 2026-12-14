@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 18  // entries of ShadeResources (shade_look.metal) through aoPrev
+#define SHADE_RESOURCES 19  // entries of ShadeResources (shade_look.metal) through ssgiPrev
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -379,6 +379,8 @@ id<MTLRenderPipelineState> mc_shade_pso(Ctx *ctx, id<MTLLibrary> lib, const char
 			return nil;
 		}
 		pd.colorAttachments[0].pixelFormat = (MTLPixelFormat)format;
+		// The joint mask pass also stores incident light alongside AO in the same draw.
+		if (!strcmp(fs, "ssgi_fs")) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
 		if (blend) {
 			MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
 			c.blendingEnabled = YES;
@@ -471,7 +473,7 @@ static void bindGlobalsRender(id<MTLRenderCommandEncoder> r, id<MTLTexture> skip
 }
 
 static void encodeFullscreenPass(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLTexture> target, int load, id<MTLTexture> const *textures, int count,
-                                 const void *bytes, int length, int bindMode, const char *label) {
+                                 const void *bytes, int length, int bindMode, const char *label, id<MTLTexture> auxiliary) {
 	if (!pso || !target) return;
 	@autoreleasepool {
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
@@ -480,6 +482,11 @@ static void encodeFullscreenPass(Enc *enc, id<MTLRenderPipelineState> pso, id<MT
 		rp.colorAttachments[0].loadAction = load == 1 ? MTLLoadActionLoad : load == 2 ? MTLLoadActionClear : MTLLoadActionDontCare;
 		rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
 		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		if (auxiliary) {
+			rp.colorAttachments[1].texture = auxiliary;
+			rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+			rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+		}
 		if (enc->samples && enc->sampleCount + 4 <= (int) enc->samples.sampleCount) { // -Dmcopt.metal.trace: profiled like the game's encoders
 			MTLRenderPassSampleBufferAttachmentDescriptor *s = rp.sampleBufferAttachments[0];
 			s.sampleBuffer = enc->samples;
@@ -519,7 +526,9 @@ id<MTLTexture> mc_shade_ao_texture(Ctx *ctx, int w, int h, int table) {
 // the attachments for subsequent draws, just as for the opaque GI resolve.
 int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> scene, id<MTLTexture> depth,
                 id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
-                id<MTLComputePipelineState> bake, id<MTLTexture> table, const void *params, int size) {
+                id<MTLComputePipelineState> bake, id<MTLTexture> table,
+                id<MTLTexture> light, id<MTLTexture> previousLight,
+                id<MTLRenderPipelineState> filter, id<MTLTexture> filtered, const void *params, int size) {
 	@autoreleasepool {
 		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
 		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
@@ -539,8 +548,14 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 			[c dispatchThreads:MTLSizeMake(data.width, data.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 			[c endEncoding];
 		}
-		id<MTLTexture> inputs[] = {pre ? data : depth, history, table};
-		encodeFullscreenPass(enc, pipeline, target, 0, inputs, pre ? 3 : 2, params, size, 0, "mcopt shade: AO");
+		// SSGI: the scene's opaque HDR at 3, the previous bounce at 4, this frame's bounce written to colour attachment 1
+		id<MTLTexture> inputs[] = {pre ? data : depth, history, table, scene, previousLight};
+		encodeFullscreenPass(enc, pipeline, target, 0, inputs, light ? 5 : pre ? 3 : 2, params, size, light ? 1 : 0,
+			light ? "mcopt shade: AO + SSGI" : "mcopt shade: AO", light);
+		if (filter) {
+			id<MTLTexture> taps[] = {light, target};
+			encodeFullscreenPass(enc, filter, filtered, 0, taps, 2, NULL, 0, 0, "mcopt shade: SSGI filter", nil);
+		}
 		mc_reopen_why = "after AO";
 		mc_render_reopen(enc);
 		return 1;
@@ -549,13 +564,13 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 
 void mc_shade_pass(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLTexture> target, int load, id<MTLTexture> const *textures, int count,
                    const void *bytes, int length, const char *label) {
-	encodeFullscreenPass(enc, pso, target, load, textures, count, bytes, length, 2, label);
+	encodeFullscreenPass(enc, pso, target, load, textures, count, bytes, length, 2, label, nil);
 }
 
 // (2.0.1 opt) Bare fullscreen pass without ShadeResources / global bindings (bindGpu=1 binds ShadeGpu at buffer 18 only, e.g. bloom_down0)
 void mc_shade_pass_plain(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLTexture> target, int load, id<MTLTexture> const *textures, int count,
                          const void *bytes, int length, int bindGpu, const char *label) {
-	encodeFullscreenPass(enc, pso, target, load, textures, count, bytes, length, bindGpu ? 1 : 0, label);
+	encodeFullscreenPass(enc, pso, target, load, textures, count, bytes, length, bindGpu ? 1 : 0, label, nil);
 }
 
 // (2.0.1 opt) Fuses shade_histogram (2x2 rotating strided grid) and shade_exposure into ONE serial compute encoder

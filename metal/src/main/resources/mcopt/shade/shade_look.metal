@@ -68,7 +68,7 @@ struct ShadeLook {
 	                   //      around the camera gets (shadeAirSun; 1 with mcopt.shade.caveAir.sun=false)
 	float4 renderScale;// 720  TAAU dynamic resolution: x render scale (live / output), y texture mip bias (log2), zw live render size (px)
 	float4 exposureCfg;// 736  x EV below the reference, y EV above it (bounds), z adapt-up tau (s), w adapt-down tau (s)
-	float4 dimTint;    // 752  dimension fog (Overworld only, yz spare for AO strength / block light)
+	float4 dimTint;    // 752  dimension fog (Overworld xyz: SSGI gain, AO exponent and block light share)
 	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
 	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z cave look strength at the eye, w +1 morning / -1 evening
 	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
@@ -186,6 +186,9 @@ struct ShadeResources {
 	texture2d<float> oreMask;   // 16 gem ore lookup and grain masks
 #ifdef SHADE_AO
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
+#ifdef SHADE_SSGI
+	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#endif
 #endif
 };
 

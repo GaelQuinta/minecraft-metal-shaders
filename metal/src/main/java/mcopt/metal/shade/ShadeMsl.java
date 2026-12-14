@@ -147,6 +147,8 @@ public final class ShadeMsl {
 	public static final int GI = 1 << 9;
 	/** Own opaque stage only. Leave the AO read and its register cost out of the default pipeline. */
 	public static final int AO = 1 << 10;
+	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
+	public static final int SSGI = 1 << 11;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -180,6 +182,7 @@ public final class ShadeMsl {
 		boolean pbrSsr = (leanBits & PBR_MATERIALS) != 0 && !translucent && !gi && ShadeConfig.HDR && ShadePbr.SSR;
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
+			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")

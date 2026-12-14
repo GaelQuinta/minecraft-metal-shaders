@@ -305,6 +305,9 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
 #ifdef SHADE_AO
                         , half visibility = 1.0h, half blockVisibility = 1.0h
+#ifdef SHADE_SSGI
+                        , half4 bounceLight = half4(0.0h)
+#endif
 #endif
                         ) {
 #endif
@@ -395,6 +398,12 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	torch *= blockVisibility;
 	ambient *= visibility;
 	fill *= visibility;
+#endif
+#ifdef SHADE_SSGI
+	// Replace warm fill only for the cosine-weighted directions with known radiance.
+	// Bound the diffuse feedback even at double strength. Misses retain their original fill.
+	half gain = min(half(L.dimTint.x), 0.95h / max(bounceLight.a, 0.001h));
+	fill = fill * (1.0h - min(1.0h, gain) * bounceLight.a) + gain * bounceLight.rgb;
 #endif
 	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through

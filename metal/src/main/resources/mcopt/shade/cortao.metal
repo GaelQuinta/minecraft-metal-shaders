@@ -112,7 +112,11 @@ static inline uint coMask(float3 d, float radius, texture2d<uint> table) {
 
 template<int Count>
 static inline float coLoss(constant AoParams &a, texture2d<uint> data, texture2d<uint> table,
-		uint2 xy, float3 ray, float3 dx, float3 dy, float z, float3 n) {
+		uint2 xy, float3 ray, float3 dx, float3 dy, float z, float3 n
+#ifdef SSGI_PASS
+		, texture2d<half> scene, float inverseExposure, thread float4 &bounce, thread uint &covered
+#endif
+		) {
 	float noise = fract(52.982 * fract(dot(float2(xy), float2(0.06711, 0.00584))));
 	float jitter = fract(7.0 * noise + a.sampling.y);
 	float3 view = -normalize(ray);
@@ -161,11 +165,26 @@ static inline float coLoss(constant AoParams &a, texture2d<uint> data, texture2d
 		if (dot(sn, direction) < 0.5)
 			direction = normalize(direction - sn * (size / max(1.0 - 0.5 * size * size, 1e-6)));
 		float3 local = float3(dot(t, direction), dot(b, direction), dot(n, direction));
-		bits |= coMask(local, size, table);
+		uint mask = coMask(local, size, table);
+#ifdef SSGI_PASS
+		// First coverage (Screen Space Indirect Lighting with Visibility Bitmask, 2023).
+		// These rays already follow a cosine distribution. Back faces can block but cannot emit.
+		uint fresh = mask & ~bits;
+		if (fresh && dot(sn, v) < 0.0) {
+			uint2 pixelXY = min(2u * cell + 1u, uint2(a.size.xy) - 1u);
+			float3 light = float3(scene.read(pixelXY).rgb) * inverseExposure;
+			bounce += float4(clamp(light, 0.0, 6.0), 1.0) * (float(popcount(fresh)) / CORTAO_RAYS);
+		}
+#endif
+		bits |= mask;
 	}
+#ifdef SSGI_PASS
+	covered = bits;
+#endif
 	return float(popcount(bits)) / CORTAO_RAYS;
 }
 
+#ifndef SSGI_PASS
 fragment half2 cortao_fs(float4 pos [[position]], constant AoParams &a [[buffer(0)]],
 		texture2d<uint> data [[texture(0)]], texture2d<half> previous [[texture(1)]], texture2d<uint> table [[texture(2)]]) {
 	uint2 xy = uint2(pos.xy);
@@ -186,3 +205,4 @@ fragment half2 cortao_fs(float4 pos [[position]], constant AoParams &a [[buffer(
 		: coLoss<CORTAO_LOW>(a, data, table, xy, ray, dx, dy, z, n);
 	return aoHistory(a, previous, eye + ray * z, z, loss);
 }
+#endif
