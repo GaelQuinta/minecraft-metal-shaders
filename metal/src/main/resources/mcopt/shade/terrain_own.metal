@@ -390,6 +390,17 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
 		half weak = lichen ? 0.0h : shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
+		// (mcopt.shade.light.ember) a plant's albedo under flame light outdoors (shade_m2.metal shadeEmberWeight), for every block-light
+		// term here: shadeLit2's torch, the coloured lights' correction and the held lights, so the coloured correction cancels against
+		// the same albedo it was added to (rv round 1: a soul lantern on grass went orange when they differed)
+		half ember = dims ? 0.0h : shadeEmberWeight(wetAlbedo, tint, skyLight, sf, sl);
+#ifdef SHADE_COLOR_LIGHT
+		// a light of a colour of its own (red taken away: soul, cyan, by its share of the white term, the same curve) keeps the plant's
+		// (lt8: an absolute 0.02-0.15 left a soul lantern's grass grey-teal instead of green)
+		if (ember > 0.0h)
+			ember *= 1.0h - smoothstep(0.08h, 0.3h, -shadeColor.r / max(shadeBlockCurve(blockLight, shadeIndoor(skyLight, sf), sl), 1e-3h));
+#endif
+		half3 emberAlbedo = ember > 0.0h ? shadeEmberAlbedo(wetAlbedo, ember) : wetAlbedo;
 #ifdef MCOPT_GI
 #ifdef SHADE_OWN_TRANSLUCENT
 		// What the light volume replaces, as composition replaces it for an opaque receiver: sky, fill and (when placed light
@@ -403,11 +414,12 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 #ifdef SO_GI_RECEIVER
 		half giCaveFace = 1.0h; // shadeLit2's darkening of cave and overhang faces, which the traced light takes too
+		half3 giAlbedo = wetAlbedo; // the albedo the traced light sees (shadeLit2: the ember share under traced block light)
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-			shadeLook2Near(p, sl), p, weak, lichen
+			shadeLook2Near(p, sl), p, weak, lichen, ember
 #ifdef SO_GI_RECEIVER
-			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5, &giCaveFace
+			, gi != nullptr ? &gi->replaced : nullptr, gi != nullptr && !gi->far && sl.giControl.w > 0.5, &giCaveFace, &giAlbedo
 #endif
 #ifdef SHADE_OWN_TRANSLUCENT
 			, translucentTraced ? &translucentReplaced : nullptr, sl.giControl.w > 0.5
@@ -420,7 +432,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr) {
-			gi->albedo = float3(wetAlbedo) * float(giCaveFace);
+			gi->albedo = float3(giAlbedo) * float(giCaveFace);
 			// Undo baked face shading for the source block's own glow. Transmission is applied below.
 			gi->emissionRatio = float(shadeLumaH(shadeToLinear(half3(texel.rgb))))
 				/ max(float(shadeLumaH(wetAlbedo)) * float(giCaveFace), 1e-4) * sl.user0.w;
@@ -457,12 +469,12 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_AO
 			, visibility, blockVisibility
 #endif
-			);
+			, ember);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #endif
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
-		float3 colored = float3(wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
+		float3 colored = float3(blockLight > 0.0h ? emberAlbedo : wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
 #ifdef SHADE_AO
 		colored *= float(blockVisibility);
 #endif
@@ -503,7 +515,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_DYNLIGHT
 		float3 dynamicLight = shadeCaveDynamicColor(skyLight, sf, sl)
 			* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
-		float3 moving = float3(wetAlbedo) * dynamicLight;
+		// a held flame on a plant as a placed one (ember); a held light of its own colour (soul torch: little red over blue) keeps the plant's
+		half heldWarm = smoothstep(0.3h, 0.6h, half((dynamicLight.r - dynamicLight.b) / max(dynamicLight.r, 1e-4)));
+		float3 moving = float3(mix(wetAlbedo, emberAlbedo, heldWarm)) * dynamicLight;
 		radiance += moving;
 #if defined(MCOPT_GI) && defined(SO_GI_RECEIVER)
 		if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0) gi->replaced += moving;
@@ -723,6 +737,20 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 					}
 					glow = shadeWarmGlow(texel.rgb, luma, warmCov, netherLit, sl);
 				}
+			}
+			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0 && blockLight > 0.96h && shadeEmLook(sl, SHADE_EM_TINT)
+				&& !SO_CUTOUT_PASS && texel.b >= texel.r - 0.02 && texel.g > 0.55
+				&& shadeSeaLanternAt(uv, sl, float(atlas.get_width()) / float(atlas.get_height()))) {
+				// (look pass, mcopt.shade.emissive.tint) the sea lantern (its sprite): its torch-coloured light on itself flattened its face to one cream white (lroom (241,232,222), no pattern). Most of
+				// that light goes and the texel's own colour glows instead, so the face keeps its pale aqua and its pattern
+				float cov = smoothstep(0.96, 0.99, float(blockLight)) * smoothstep(0.55, 0.70, texel.g);
+				float keep = 1.0 - 0.85 * cov;
+				radiance *= keep;
+				lightKeep = keep;
+#ifdef SO_GI_RECEIVER
+				if (gi != nullptr) gi->replaced *= keep;
+#endif
+				glow = shadeCoolGlow(float3(shadeToLinear(half3(texel.rgb))), cov) * sl.user0.w;
 			}
 #ifdef SHADE_COLOR_LIGHT
 			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0) {
@@ -1430,7 +1458,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (translucentGiEnabled && !underBelow && traced.w > 0.0 && giTranslucentAll(translucentGi)) {
 			waterTraced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0));
 		}
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false,
+		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
 		                                              waterTraced.w > 0.0 ? &waterReplaced : nullptr, sl.giControl.w > 0.5);
 #else
 		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);

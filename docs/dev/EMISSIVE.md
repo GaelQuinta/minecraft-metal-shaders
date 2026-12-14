@@ -22,6 +22,8 @@ keep and exposure are in `GRADE.md`.
 | `mcopt.shade.lava.core` | 1 / 0.2 | how far lava's hottest texels go toward a warm white (0..1) |
 | `mcopt.shade.lava.light` | 1 / 1 | lava's cast light in the colour-light volume has lava's colour (id 234, `colorlight.metal`) |
 | `mcopt.shade.light.pool` | 1 / 1 | outdoors (overworld sky light over ~0.4, and the Nether) block light's steeper curve 0.4 b^12 + 0.6 b^5; indoors the old 0.76 b^9 + 0.24 b^3.2 (`shadeIndoor`) |
+| `mcopt.shade.light.ember` | 1 / 1 | 0..1: outdoors (overworld, faded out by `shadeIndoor`), the block-light term sees a green albedo pulled toward its own luminance in a warm grey (1.35, .85, .5) (`shadeEmberWeight` / `shadeEmberAlbedo`); under path tracing the receiver's GI albedo gets it by the block light's share (`shadeLit2` giAlbedo) |
+| `mcopt.shade.emissive.tint` | 1 / 1 | warm emitters' hottest texels keep their own hue (hue hold k 3, gain 3 instead of a pale (1, .86, .62) at 4.8x); a pale cool emitter on its own block light 15 (sea lantern) keeps 0.15 of that light and glows in its own aqua (`shadeCoolGlow`, terrain_own.metal) |
 
 The first five and the pool flag are packed into `ShadeLook.rainbow.w` (`ShadeLook.emissiveLook()`, bit table there and in
 `shade_m2.metal`); the colour volume gets the pool flag as the sign of `ShadeColorLights.tune.z`. Style defaults follow
@@ -57,14 +59,52 @@ The first five and the pool flag are packed into `ShadeLook.rainbow.w` (`ShadeLo
 - Colour-volume cost over the Nether lava sea, lava.light 0 vs 1 (ColorLights log, 600-frame windows, M-series, balanced):
   0.12-0.17 ms CPU a frame either way, 0 slots spreading once settled; no measurable difference.
 
+## Torches on grass and hot emitter texels (lt pass, 2026-12-14)
+
+Why torch pools on grass were lime: the RGB product. The torch light's bright end is ~(3.8, 1.62, .38) (no blue), grass albedo has
+red low and green high, so the product keeps the light's red and the grass's green and nothing else: (133,118,8) on screen, hue 54°.
+Not the grade (hue keep is gated to the shoulder), not exposure (the pool sits mid-tone). Real leaves reflect strongly past ~700 nm
+where a flame puts most of its light, so under a flame they read brown-olive. The ember key pulls a green albedo (weight
+(g - max(r, b)) / g, smoothstep .1-.4: grass/leaves ~.6, stone/sand/wood/flowers ~0) toward its own luminance in a warm grey, for
+the block-light term only, outdoors only. Under PT the traced light (sky and block light in one) is multiplied by the GI albedo in
+`ptgi_compose.metal`, so the receiver writes mix(albedo, ember albedo, block light's luminance share).
+
+Measured in one run (lt9, display sRGB, 2560x1600, final grey (1.35, .85, .5); each look's old shot after a discarded warm-up shot of
+the same look, PT also old again after new; lmeadow_night box 1750,1060-2250,1200 at the near torch, night box 1100,1000-1800,1300):
+
+| hue / S, old -> new | lmeadow pool, raster | lmeadow pool, PT | night field, raster | night field, PT |
+|---|---|---|---|---|
+| epic | 54.2 / .90 -> 32.9 / .91 | 58.6 / .73 -> 32.6 / .78 | 54.7 -> 33.8 | 59.1 -> 34.0 |
+| iteration | 54.0 / .88 -> 31.8 / .89 | 58.0 / .72 -> 32.2 / .78 | 54.5 -> 33.1 | 58.5 -> 33.6 |
+| storybook | 54.6 / .94 -> 34.3 / .96 | 58.5 / .80 -> 34.7 / .85 | 54.7 -> 34.3 | 58.3 -> 35.2 |
+| natural | 53.7 / .72 -> 30.8 / .77 | 58.3 / .57 -> 31.0 / .67 | 54.7 -> 32.0 | 59.0 -> 32.7 |
+| fantasy | 53.7 / .95 -> 36.5 / .96 | 58.3 / .78 -> 34.7 / .84 | 53.2 -> 35.7 | 57.0 -> 35.4 |
+
+The pool keeps its luminance (the grey keeps the albedo's). Between the torches the grass is unchanged (hue 170, S .39). A torch held
+in the hand on grass (lab_meadow_down, the moving-light term takes the same albedo when the held light is warm): 56.2 -> 30.8 (epic),
+56.3 -> 32.4 (fantasy); a soul torch in the hand unchanged (162.6). lab_greens (lgreens_night): lime / green concrete, green wool,
+emerald, moss and a creeper beside a torch unchanged (the plant gate is the vertex tint: biome-tinted grass and leaves only); a sea
+lantern's or verdant froglight's own cyan/green light on grass stays green (the coloured light's red cut fades ember out), the
+torch's pool next to it is orange, with the hue change at the edge where the coloured light gives way. Rooms (lroom, lhall,
+lroomclose, lglow_night), every look raster and PT iteration/fantasy (lroom/lhall all PT looks too): whole-frame mean old / new /
+old within 0.3 levels.
+
+Hot texels (lt9 lroom, every look, raster and PT the same), share of the block's box with min channel >= 235, old -> new:
+glowstone 7.3 % (epic) / 0.3 (iteration) / 6.2 (storybook) / 8.4 (natural) / 5.0 (fantasy) -> 0 %, top 5 % (255,251,231) ->
+(254,242,218); shroomlight 8.1 / 2.6 / 7.0 / 8.9 / 3.1 % -> 0 %, top 5 % (255,253,241) -> (255,243,204), fantasy (255,242,149)
+(rv round 1 had (255,225,11) at a full k 3: an already coloured hot texel now gets half the chroma raise); sea lantern cream
+(244,237,230) -> (227,227,221) with its aqua frame. lt2/lt3 tuned the hot hold k (2..5) and gain (2..3.4): k 3, gain 3 is the first
+with 0 % at min >= 235 and a visibly tinted top; the sea lantern's gain (.4..1.5) barely moved its centre (225-236). The sea lantern
+glow is keyed to its sprite (ShadePbr -> ShadeLook gradeOut[1..2].w / gradeInInv[2].w), so snow, quartz, beacon, froglights and a
+lit copper bulb at block light 15 are untouched (lgreens_night).
+
 ## Open (end of the look pass)
 
 - Fault 3 outdoors: `night` (45 torches) epic = HEAD; lmeadow only slightly tighter (p50 31 vs 38). ab2's 0.7 b^12 + 0.3 b^5 gave
   local pools; with shadeIndoor it could go back outdoors.
-- Torch on grass is lime (hue 54°, S .93, blue 8), as in HEAD: the block light's bright end has ~no blue. Lever: a slightly whiter
-  colour near the source, warm further out; must keep lhall's stone floor S ≥ .6.
-- Glowstone/shroomlight hot texels: lroomclose glowstone 14.4 % clipped (HEAD 17.8 %), body deep orange (229,146,23): cut
-  shadeWarmGlow2's span as lava's was and keep the body nearer the sprite's tan-yellow.
+- Torch on grass lime: fixed by `light.ember` (above). `night` (a torch every ~3 blocks) still reads as one lit field, now warm:
+  that density lights the whole patch. Fantasy stays a few degrees yellower (36-39°) than the others (33-37°).
+- Glowstone/shroomlight hot texels: fixed by `emissive.tint` (above); the glowstone body is still a deep orange (234,156,6).
 - Lava's cast drifts red with distance: lglow floor 24.9° near, 16.9° six blocks out (HEAD 25.8°): move the lava light's tint a few
   degrees toward orange.
 - PT: lglow stone beside the pool is grey under PT in both ptold and ptepic (lava casts little traced light), pre-existing.

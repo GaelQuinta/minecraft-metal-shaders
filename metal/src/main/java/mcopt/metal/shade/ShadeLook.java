@@ -446,6 +446,7 @@ public final class ShadeLook {
 	private float lichenU0, lichenV0, lichenU1, lichenV1;
 	private float lavaStillU0, lavaStillV0, lavaStillU1, lavaStillV1;
 	private float lavaFlowU0, lavaFlowV0, lavaFlowU1, lavaFlowV1;
+	private float seaLanternU0, seaLanternV0, seaLanternU1;
 
 	void lichenRect(float u0, float v0, float u1, float v1) {
 		this.lichenU0 = u0;
@@ -459,6 +460,13 @@ public final class ShadeLook {
 		this.lavaStillV0 = v0;
 		this.lavaStillU1 = u1;
 		this.lavaStillV1 = v1;
+	}
+
+	// (mcopt.shade.emissive.tint) the sea lantern's sprite: u0, v0, u1 (square, so the shader takes v1 from the atlas' aspect)
+	void seaLanternRect(float u0, float v0, float u1) {
+		this.seaLanternU0 = u0;
+		this.seaLanternV0 = v0;
+		this.seaLanternU1 = u1;
 	}
 
 	void lavaFlowRect(float u0, float v0, float u1, float v1) {
@@ -481,6 +489,8 @@ public final class ShadeLook {
 	 * bits 2-11  mcopt.shade.lava.churn     x 100, 0..3 (classic 1, iteration 0): the drift of hot patches across lava
 	 * bits 12-18 mcopt.shade.lava.core      x 100, 0..1 (classic 1, iteration 0.2): lava's hottest texels toward a warm white
 	 * bit 19     mcopt.shade.light.pool     (1) block light's steeper curve (also ColorLights' tune.z sign)
+	 * bits 20-22 mcopt.shade.light.ember    x 7, 0..1 (1): green albedo toward a warm grey under block light outdoors (shadeEmberWeight)
+	 * bit 23     mcopt.shade.emissive.tint  (1) warm emitters' hottest texels keep their tint under white (shadeWarmGlow2)
 	 * </pre>
 	 * Style defaults follow ShadeSettings.iteration(); a key that is set wins.
 	 */
@@ -490,7 +500,9 @@ public final class ShadeLook {
 		int churn = Math.round(Live.f("mcopt.shade.lava.churn", it ? 0f : 1f, 0f, 3f) * 100f) & 1023;
 		int core = Math.round(Live.f("mcopt.shade.lava.core", it ? 0.2f : 1f, 0f, 1f) * 100f) & 127;
 		if (Live.i("mcopt.shade.light.pool", 1) == 1) bits |= 524288; // (shade_m2.metal shadeBlockCurve) torches light pools
-		return bits + 4 * churn + 4096 * core;
+		int ember = Math.round(Live.f("mcopt.shade.light.ember", 1f, 0f, 1f) * 7f) & 7;
+		if (Live.i("mcopt.shade.emissive.tint", 1) == 1) bits |= 8388608;
+		return bits + 4 * churn + 4096 * core + 1048576 * ember;
 	}
 
 	/** Writes the struct (SIZE bytes) at out's position 0. */

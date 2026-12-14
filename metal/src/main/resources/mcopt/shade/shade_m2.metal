@@ -117,8 +117,11 @@ static inline bool shadeInRect(float2 uv, float4 r) {
 //   bits 2-11   mcopt.shade.lava.churn     x 100 (0..300): the drift of hot and cool patches across lava
 //   bits 12-18  mcopt.shade.lava.core      x 100 (0..100): how far lava's hottest texels go toward a warm white
 //   bit 19      mcopt.shade.light.pool     block light's steeper curve (shadeBlockCurve; colorlight.metal gets it as tune.z < 0)
+//   bits 20-22  mcopt.shade.light.ember    x 7 (0..7): green albedo's share pulled to its own grey under block light outdoors (shadeEmberAlbedo)
+//   bit 23      mcopt.shade.emissive.tint  warm emitters' hottest texels keep their own tint under white (shadeWarmGlow2)
 #define SHADE_EM_LAVA 1
 #define SHADE_EM_WARM 2
+#define SHADE_EM_TINT 8388608
 static inline bool shadeEmLook(constant ShadeLook &L, int bit) { return (int(L.rainbow.w) & bit) != 0; }
 static inline float shadeLavaChurn(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 2) & 1023) * 0.01; }
 static inline float shadeLavaCore(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 12) & 127) * 0.01; }
@@ -153,8 +156,32 @@ static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn
 
 // A warm emitter's texel (flame, lantern, glowstone, shroomlight) in its own hue: richer where the texel is darker, toward a warm
 // white at its hottest texels. cov: the warm-core mask (0..1), luma: the texel's display luma.
-static inline float3 shadeWarmGlow2(float3 lin, float luma, float cov) {
+// (mcopt.shade.emissive.tint) A pale cool emitter's texel (sea lantern) in its own hue, chroma raised (k 2) so its aqua reads, and
+// its brightness squared so the face keeps the sprite's pattern instead of one flat pale plate (lt3: gains .4-.9 all landed the
+// centre at sRGB 225-236, none clipped; the old torch-lit face sat at (241,232,222), cream).
+// The sea lantern's sprite (ShadePbr: u0, v0, u1 in ShadeLook's free w lanes; square, so v1 from the atlas' aspect): the cool glow is
+// its own, not every pale face at block light 15 (rv round 1: snow, quartz, white concrete beside a lantern with smooth lighting
+// off, other level-15 emitters)
+static inline bool shadeSeaLanternAt(float2 uv, constant ShadeLook &L, float aspect) {
+	float u0 = L.gradeOut[1].w, v0 = L.gradeOut[2].w, u1 = L.gradeInInv[2].w;
+	return shadeInRect(uv, float4(u0, v0, u1, v0 + (u1 - u0) * aspect));
+}
+static inline float3 shadeCoolGlow(float3 lin, float cov) {
+	float m = max(max(lin.r, lin.g), lin.b);
+	return shadeHueHold(lin, 2.0) * (m * m * cov * 0.8);
+}
+static inline float3 shadeWarmGlow2(float3 lin, float luma, float cov, bool tint) {
 	float hot = smoothstep(0.74, 0.95, luma);
+	if (tint) {
+		// (mcopt.shade.emissive.tint) the hottest texels keep the sprite's own hue, raised in chroma, and a gentler gain: through the
+		// display curve's shoulder a pale (1, .86, .62) at 4.8x went flat white over 14 % of a glowstone (lroomclose); the darker
+		// texels keep their contrast to them, so the sprite's pattern reads
+		// an already coloured hot texel (shroomlight's (254, 221, 159): linear min/max .36) gets half the chroma raise: at k 3 fantasy's
+		// grade floored its blue, a flat saturated yellow plate (rv round 1: top 5 % (255, 225, 11)); glowstone's pale ones (.71) keep k 3
+		float pale = min(min(lin.r, lin.g), lin.b) / max(max(max(lin.r, lin.g), lin.b), 1e-4);
+		float3 hue = shadeHueHold(lin, mix(1.35, 3.0, hot * mix(0.5, 1.0, smoothstep(0.3, 0.7, pale))));
+		return hue * (cov * mix(2.6, 3.0, hot));
+	}
 	// the hottest texels stay a pale warm yellow in their own hue, under white: 7.5x toward (1,.88,.7) clipped glowstone and
 	// shroomlight's centres to pure white
 	float3 hue = mix(shadeHueHold(lin, mix(1.35, 1.0, hot)), float3(1.0, 0.86, 0.62), 0.25 * hot);
@@ -176,7 +203,7 @@ static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, boo
 // A warm emitter's glow for both terrains: its own hue (mcopt.shade.emissive.look) or the fixed orange ramp from before it.
 static inline float3 shadeWarmGlow(float3 srgb, half luma, float cov, bool netherLit, constant ShadeLook &L) {
 	if (shadeEmLook(L, SHADE_EM_WARM))
-		return shadeWarmGlow2(float3(shadeToLinear(half3(srgb))), float(luma), cov) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
+		return shadeWarmGlow2(float3(shadeToLinear(half3(srgb))), float(luma), cov, shadeEmLook(L, SHADE_EM_TINT)) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
 	half hotTip = smoothstep(0.76h, 0.94h, luma);
 	return mix(float3(1.0, 0.52, 0.10), float3(1.0, 0.92, 0.65), float(hotTip)) * (cov * (netherLit ? 9.5 : 7.5) * L.user0.w);
 }
@@ -291,6 +318,30 @@ static inline half shadeSunShape(half nl, float softness) {
 static inline half shadeIndoor(half sky, constant ShadeFrame &f) {
 	return f.flags.x == SHADE_DIM_OVERWORLD ? half(1.0) - smoothstep(half(0.2), half(0.6), sky) : half(0.0);
 }
+// (look pass, mcopt.shade.light.ember, ShadeLook.rainbow.w bits 20-22) How much of a green albedo's colour block light sees, outdoors
+// in the overworld: a torch on grass read lime (lmeadow_night display (133,118,8), hue 53) because the RGB product of an amber light
+// (3.8, 1.62, .38: no blue) and a green albedo (red low, green high) keeps the albedo's green and the light's red and nothing else.
+// Leaves and grass reflect strongly past ~700 nm (chlorophyll's red edge), where a flame puts most of its light, so under it they
+// read brown-olive rather than lime. The weight pulls the albedo toward its own luminance for the block-light term only, by the
+// key's strength times how green the albedo is ((g - max(r, b)) / g: grass and leaves ~.6; stone, sand, wood, flowers ~0), faded out
+// indoors (shadeIndoor) so rooms and caves keep the light they had. Only plants: the biome tint (vertex colour: grass, leaves, vines,
+// ferns) must be green too, so lime concrete, green wool, emerald and the mobs (entities pass no ember) keep their colour (rv round 1).
+// terrain_own computes it and passes it to shadeLit2 and to its coloured and held-light terms, so those use the same albedo.
+static inline half shadeEmberWeight(half3 albedo, half3 tint, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	int k = (int(L.rainbow.w) >> 20) & 7;
+	if (k == 0 || f.flags.x != SHADE_DIM_OVERWORLD) return half(0.0);
+	half green = (albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, half(1e-3));
+	half plant = (tint.g - max(tint.r, tint.b)) / max(tint.g, half(1e-3)); // plains grass .23, birch .23, spruce .37; untinted 0
+	return half(float(k) / 7.0) * smoothstep(half(0.1), half(0.4), green) * smoothstep(half(0.04), half(0.12), plant)
+		* (half(1.0) - shadeIndoor(sky, f));
+}
+// The albedo the block-light term sees: toward the albedo's own luminance in a warm grey (red over green, little blue: the red edge
+// under a flame-weighted light; luminance kept). lt1 run, a plain grey target: grass under a torch 39-42 degrees (HEAD 54), still
+// a little yellow. lt4, (1.2, .95, .7): lmeadow_night pool 33.5-36.7 degrees (fantasy 39.8), S .72-.95; lt8, (1.25, .9, .6):
+// 32.4-36.0 (fantasy 38.5), while a torch on stone reads 30.0-31.6 (fantasy 33.7): grass stayed 3-5 degrees yellower, one more step.
+static inline half3 shadeEmberAlbedo(half3 albedo, half ember) {
+	return mix(albedo, shadeLumaH(albedo) * half3(1.35h, 0.85h, 0.5h), ember);
+}
 static inline half shadeBlockCurve(half block, half indoor, constant ShadeLook &L) {
 	float reach = L.fantasy.z;
 	half b3 = block * block * block;
@@ -388,13 +439,14 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow, bool thin, bool foliage, constant ShadeFrame &f,
 #ifdef MCOPT_GI
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false,
-                        thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr) {
+                        half ember = 0.0h, thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr,
+                        thread half3 *giAlbedo = nullptr) {
 #else
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
 #ifdef SHADE_AO
                         , half visibility = 1.0h, half blockVisibility = 1.0h
 #endif
-                        ) {
+                        , half ember = 0.0h) {
 #endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
@@ -476,15 +528,34 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 #ifdef MCOPT_GI
 	// The GI resolve replaces the baked diffuse terms while retaining sun, held lights and the
 	// cave floor. Capturing these here also respects the current Natural lighting and face grading.
+	if (block <= half(0.0)) ember = half(0.0);
+	half3 torchAlbedo = ember > half(0.0) ? shadeEmberAlbedo(albedo, ember) : albedo;
 	if (replaceDiffuse != nullptr)
-		*replaceDiffuse = float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+		*replaceDiffuse = ember > half(0.0) && traceBlock
+			? float3(albedo) * float3((ambient + fill) * face) + float3(torchAlbedo) * float3(torch * face)
+			: float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+	// (mcopt.shade.light.ember) The path tracer multiplies its traced light (sky and placed light in one) by the receiver's albedo, so
+	// the ember albedo enters there by the block light's share of what the trace replaces (lt5: PT meadow pools stayed at 59 degrees)
+	if (giAlbedo != nullptr) {
+		half3 all = ambient + fill + torch;
+		half share = ember > half(0.0) && traceBlock ? shadeLumaH(torch) / max(shadeLumaH(all), half(1e-4)) : half(0.0);
+		*giAlbedo = mix(albedo, torchAlbedo, saturate(share));
+	}
+#else
+	if (block <= half(0.0)) ember = half(0.0);
+	half3 torchAlbedo = ember > half(0.0) ? shadeEmberAlbedo(albedo, ember) : albedo;
 #endif
 #ifdef SHADE_AO
 	torch *= blockVisibility;
 	ambient *= visibility;
 	fill *= visibility;
 #endif
-	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
+	float3 lit;
+	if (ember > half(0.0)) {
+		lit = float3(albedo) * float3((direct + ambient + fill + minimum) * face) + float3(torchAlbedo) * float3(torch * face);
+	} else {
+		lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
+	}
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through
 	// the thin blades, in the light's colour partly tinted by the plant's own hue (look2a.z: a yellow-green glow), plants x1, leaves x0.5
 	if ((thin || foliage) && L.look2a.x > 0.0 && !SHADE_CAMERA_UNDERWATER(f))
