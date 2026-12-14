@@ -99,6 +99,8 @@ if [ -n "$MCOPT_GEN_DIR" ]; then
 	done
 	echo "OK   $n game vertex stages with dynamic lights (DynLightMsl.patch) compile"
 fi
+# AO compiles the same standalone source as the game and checks it on synthetic opaque depth.
+"$HERE/aocheck.sh" || fail=1
 # TAAU passes (mctaa.m + taa.metal): both TAA_HDR variants, real resolve + output pipelines
 TMPDIR="$OUT" "$HERE/taatest/run.sh" compile || fail=1
 echo "validate: $([ $fail = 0 ] && echo ALL OK || echo FAILURES) ($OUT)"

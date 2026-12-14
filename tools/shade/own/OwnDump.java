@@ -28,6 +28,9 @@ public class OwnDump {
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
+		// AO only changes the opaque stage. Check with and without a labPBR pack.
+		for (int b : new int[] {0, ow | dry | nodl, ow | ShadeMsl.PBR_MATERIALS})
+			Files.writeString(out.resolve("frag_o_ao_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.AO));
 		// (experimental path-traced GI) its variants of the same stages: the receiver guides and the capture attachments
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI));

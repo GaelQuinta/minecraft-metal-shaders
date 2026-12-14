@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 17  // entries of ShadeResources (shade_look.metal) through oreMask
+#define SHADE_RESOURCES 18  // entries of ShadeResources (shade_look.metal) through aoPrev
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -499,6 +499,48 @@ static void encodeFullscreenPass(Enc *enc, id<MTLRenderPipelineState> pso, id<MT
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[r endEncoding];
 	}
+}
+
+// CORTAO writes the packed surface mips in one dispatch. The ray masks need only a single level.
+id<MTLTexture> mc_shade_ao_texture(Ctx *ctx, int w, int h, int table) {
+	@autoreleasepool {
+		MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+			width:w height:h mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+		if (!table) td.mipmapLevelCount = MIN(w, h) >= 4 ? 3 : 1;
+		id<MTLTexture> t = [ctx->device newTextureWithDescriptor:td];
+		t.label = table ? @"mcopt shade: CORTAO masks" : @"mcopt shade: CORTAO surface";
+		return t;
+	}
+}
+
+// executeSolid and classic transparency can share a logical pass. Store opaque depth and restore
+// the attachments for subsequent draws, just as for the opaque GI resolve.
+int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> depth,
+                id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
+                id<MTLComputePipelineState> bake, id<MTLTexture> table, const void *params, int size) {
+	if (!enc->render || enc->depth != depth || !depth || depth.storageMode == MTLStorageModeMemoryless) return 0;
+	if (pre) {
+		id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+		c.label = @"mcopt shade: CORTAO prepass";
+		if (bake) {
+			[c setComputePipelineState:bake];
+			[c setTexture:table atIndex:0];
+			[c dispatchThreads:MTLSizeMake(table.width, table.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		}
+		[c setComputePipelineState:pre];
+		[c setTexture:depth atIndex:0];
+		[c setTexture:data atIndex:1];
+		[c setBytes:params length:size atIndex:0];
+		[c dispatchThreads:MTLSizeMake(data.width, data.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		[c endEncoding];
+	}
+	id<MTLTexture> inputs[] = {pre ? data : depth, history, table};
+	encodeFullscreenPass(enc, pipeline, target, 0, inputs, pre ? 3 : 2, params, size, 0, "mcopt shade: AO");
+	mc_reopen_why = "after AO";
+	mc_render_reopen(enc);
+	return 1;
 }
 
 void mc_shade_pass(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLTexture> target, int load, id<MTLTexture> const *textures, int count,

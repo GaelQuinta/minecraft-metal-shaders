@@ -302,7 +302,11 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false,
                         thread float3 *replaceDiffuse = nullptr, bool traceBlock = false, thread half *caveFace = nullptr) {
 #else
-                        constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false) {
+						constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
+#ifdef SHADE_AO
+						, half visibility = 1.0h
+#endif
+						) {
 #endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
@@ -386,6 +390,13 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	// cave floor. Capturing these here also respects the current Natural lighting and face grading.
 	if (replaceDiffuse != nullptr)
 		*replaceDiffuse = float3(albedo) * float3((ambient + fill + (traceBlock ? torch : half3(0.0h))) * face);
+#endif
+#ifdef SHADE_AO
+	// dimTint.y: the exponent. A power curve keeps the gradient into a crease where a linear scale above 1 clips to black.
+	visibility = pow(saturate(visibility), half(L.dimTint.y));
+	torch *= mix(1.0h, visibility, half(L.dimTint.z));
+	ambient *= visibility;
+	fill *= visibility;
 #endif
 	float3 lit = float3(albedo) * float3((direct + ambient + fill + torch + minimum) * face);
 	// (1.2.9 look pass, Look2 sheen; ShadeLook.look2a.x, 0 = 1.2.8) plants and leaves against the sun: light scattered forward through

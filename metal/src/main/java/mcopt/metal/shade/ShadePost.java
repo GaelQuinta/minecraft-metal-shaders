@@ -485,7 +485,7 @@ public final class ShadePost {
 		}
 	}
 
-	private static void retire(long t) {
+	static void retire(long t) {
 		if (t != 0) retired.add(new long[] {t, frame + 4});
 	}
 
@@ -640,6 +640,20 @@ public final class ShadePost {
 		long main = MetalBridge.textureHandle(mainColor);
 		mcopt.metal.shade.dims.DimsDebug.note("bridge decode (main -> HDR)");
 		pass(psoDecode, hdr[frame & 1], ShadeRender.LOAD, new long[] {main}, null, "mcopt shade: DH bridge decode");
+	}
+
+	/** Once terrain has selected its live stage and beginWorld has set up the depth attachment. */
+	static void beginAo(boolean reader) {
+		// ShadePixelGi.begin has now decided whether the resolve will replace raster ambient. A traced
+		// frame drops the entire history, even outside the traced volume. The GI stage also has no reader.
+		boolean traced = ShadeExperimental.PTGI && ShadePixelGi.active();
+		ShadeAo.begin(reader && !traced && world && worldDepth != null, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+	}
+
+	/** LevelRenderer.executeSolid RETURN. The main depth is still opaque here, before water writes it. */
+	public static void opaqueAo() {
+		if (!world || !ShadeAo.pending() || bridgeOpen || worldDepth == null) return;
+		ShadeAo.render(encoder, enc, MetalBridge.textureHandle(worldDepth), width, height, liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
 	}
 
 	/** Opaque terrain and opaque features are complete. Water's scene copy, translucents, and particles
@@ -913,6 +927,7 @@ public final class ShadePost {
 			passPlain(psoUpscale, mainHandle, ShadeRender.DONT_CARE, TMP1, UPSCALE_PARAMS, false, "mcopt shade: upscale");
 		}
 		if (fullHdr) mcopt.metal.shade.dims.ShadeXdr.fullFrame(enc, xdrExcess, mainHandle);
+		ShadeAo.debug(enc, mainHandle, out.getWidth(0), out.getHeight(0), f.frameIndex);
 		// after the final pass: the kernel advances ShadeGpu.exposure.x to next frame's value, and everything this frame
 		// (world, TAA history, haze and VL in the final pass, Purkinje) must use this frame's
 		// (2.0.1 opt) fuse 2x2 strided histogram + exposure reduce into one serial compute encoder

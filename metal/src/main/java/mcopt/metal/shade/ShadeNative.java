@@ -49,6 +49,9 @@ final class ShadeNative {
 	private static final MethodHandle TEXTURE = fn("mc_shade_texture", false, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle BUFFER = fn("mc_shade_buffer", false, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle PASS = fn("mc_shade_pass", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
+	private static final MethodHandle AO_TEXTURE = fn("mc_shade_ao_texture", false, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT);
+	private static final MethodHandle AO = fn("mc_shade_ao", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle PASS_PLAIN = fn("mc_shade_pass_plain", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle EXPOSURE_RUN = fn("mc_shade_exposure_run", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle DISPATCH = fn("mc_shade_dispatch", false, null, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
@@ -97,6 +100,22 @@ final class ShadeNative {
 	static long texture(long ctx, int format, int w, int h, int lossy, long label) { try { return (long) TEXTURE.invokeExact(ctx, format, w, h, lossy, label); } catch (Throwable t) { throw rethrow(t); } }
 	static long buffer(long ctx, long size) { try { return (long) BUFFER.invokeExact(ctx, size); } catch (Throwable t) { throw rethrow(t); } }
 	static void pass(long enc, long pso, long target, int load, long textures, int count, long bytes, int length, long label) { try { PASS.invokeExact(enc, pso, target, load, textures, count, bytes, length, label); } catch (Throwable t) { throw rethrow(t); } }
+	static long aoTexture(int w, int h, boolean table) {
+		try {
+			long handle = (long) AO_TEXTURE.invokeExact(ShadeBindings.ctx(), w, h, table ? 1 : 0);
+			if (handle == 0) throw new IllegalStateException("AO texture allocation failed");
+			return handle;
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+	static int ao(long enc, long pipeline, long target, long depth, long history, long pre, long data, long bake, long table, long params, int size) {
+		try {
+			return (int) AO.invokeExact(enc, pipeline, target, depth, history, pre, data, bake, table, params, size);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
 	static void passPlain(long enc, long pso, long target, int load, long textures, int count, long bytes, int length, int bindGpu, long label) { try { PASS_PLAIN.invokeExact(enc, pso, target, load, textures, count, bytes, length, bindGpu, label); } catch (Throwable t) { throw rethrow(t); } }
 	static void exposureRun(long enc, long histPso, long expPso, long histTex) { try { EXPOSURE_RUN.invokeExact(enc, histPso, expPso, histTex); } catch (Throwable t) { throw rethrow(t); } }
 	static void dispatch(long enc, long pso, int w, int h, int tw, int th, long textures, int count, long bytes, int length, long label) { try { DISPATCH.invokeExact(enc, pso, w, h, tw, th, textures, count, bytes, length, label); } catch (Throwable t) { throw rethrow(t); } }
