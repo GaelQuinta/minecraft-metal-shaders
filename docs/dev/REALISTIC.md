@@ -12,7 +12,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 3c | smooth shading of the natural terrain (corner normals in the quad records, vanilla's cube AO out on the slopes) | done, seen and timed in the game; only with 3b, so off with it |
 | 3d | parallax occlusion mapping with the labPBR height, with its own shadows | done, seen and timed in the game |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
-| land | the phases above merged onto `main` (branch `realistic/land`, 2026-12-13) | built and checked offline; the in-game runs are owed (below) |
+| land | the phases above merged onto `main` (branch `realistic/land`, 2026-12-13) | done, seen and timed in the game, path tracing checked |
 
 ## Landing on `main` (branch `realistic/land`, 2026-12-13)
 
@@ -67,8 +67,15 @@ The whole frame is ~3 ms above phase 3d's route (26.4-27.2 ms then): `main`'s 16
 plumbing, ore masks, clouds) and #110's longer march; not split further. POM on the route (2.06 ms) is the largest item;
 its earlier 0.85-1.14 ms were the ground pose and the spin, and phase 3d's own route number priced the execution only.
 
-Still owed in the game: the looks (variant shots), one run with `--resourcepack none`, one with path tracing on (no AO
-pass, no SSR).
+**Seen in the game** (run `land-look1`, same setup, variant shots inside one run; a test wall of bricks, stone bricks,
+cobblestone and oak log with a stone-brick floor built over the torch field and taken down afterwards): POM gives the cobbles
+and the bark real relief with their own shadows (flat paint without it); GTAO darkens the plants' feet, step edges and the
+ground under trees (amplified diff of `ground_all` / `ground_noao`).
+
+**Path tracing on** (run `ptgi-check2`: `-Dmcopt.shade.experimental=true -Dmcopt.shade.ptgi=true`, the same wall): the GTAO pass
+never starts (no "ambient occlusion on" in the log), the shots with and without `mcopt.shade.ao=0` differ only by the noise of
+two identical shots (PSNR 41.7 vs 41.5 dB), the wall with POM renders as without path tracing. (Without
+`mcopt.shade.experimental` the path tracing is not compiled in at all: run `ptgi-check1` measured nothing.)
 
 ## What phase 1 changed
 
