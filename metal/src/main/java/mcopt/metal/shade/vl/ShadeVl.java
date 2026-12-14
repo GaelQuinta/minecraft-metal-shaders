@@ -336,7 +336,7 @@ public final class ShadeVl {
 		boolean sunLight = f.sky.sunLight;
 		boolean morning = f.dayTime > 0.5f; // dayTime: 0 noon, 0.25 sunset, 0.5 midnight, 0.75 sunrise
 		float rain = f.skyRain();
-		float fogRain = f.fogRain();
+		float fogRain = f.rainFogAmount();
 		float hum = humidity(level, SCRATCH_POS.set(Math.floor(f.cameraX), Math.floor(f.cameraY), Math.floor(f.cameraZ)), dt);
 		// golden hour: the sun below ~30 degrees (sunY 0.5), full below ~6 (with the default 30-degree sun path tilt the sun
 		// never climbs above sunY 0.87)

@@ -545,12 +545,13 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float lumR = dot(sigR, float3(0.2126, 0.7152, 0.0722));
 		float prevB = 0.0;
 		float forestCanopyK = mix(p.air5.z, 1.0, saturate(canopy));
+		bool forestFade = p.air5.y > p.air5.x;
 		bool skyForestOnly = skyPx && p.air2.y == 0.0 && p.air8.y <= 0.0;
 		float tStop = D;
 		if (skyPx && p.air6.w > 0.0 && p.air2.y == 0.0 && p.air4.x <= 0.0) {
 			float3 ex = select(-p.grid.xyz, p.grid.xyz + gridSpan, dir > 0.0) / max(abs(dir), 1e-6);
 			float tGrid = local > 0.0 ? min(min(ex.x, min(ex.y, ex.z)) + 1.0, D) : 0.0;
-			if (p.air5.y > p.air5.x) tGrid = min(tGrid, p.air5.y);
+			if (forestFade) tGrid = min(tGrid, p.air5.y);
 			if (p.air8.y <= 0.0) {
 				tStop = tGrid;
 			} else if (dir.y > 1e-4) {
@@ -572,14 +573,15 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			float fR = float(exp2(half(-max(y - y0R, 0.0) * invHR)));
 			float dM = sigM * float(exp2(half(-max(y - y0M, 0.0) * invHM)));
 			float dF = 0.0;
-			if (local > 0.0) {
+			// Beyond the fade end the forest contributes exactly zero, even inside the shade grid.
+			if (local > 0.0 && forestCanopyK != 0.0 && (!forestFade || t < p.air5.y) && (p.air3.z <= 0.0 || t > 0.0)) {
 				float3 g = (dir * t - p.grid.xyz) * invGridSpan;
 				float3 edge = min(g, 1.0 - g) * gridSpan;
 				float inGrid = saturate(min(edge.x, min(edge.y, edge.z)) * 0.125);
 				float shade = p.air4.x;
 				if (inGrid > 0.0) shade = mix(p.air4.x, max(saturate((p.air3.y - float(shadeGrid.sample(gridLin, g + gridWrap).r)) * litK), p.air4.x), inGrid);
 				dF = local * shade * (p.air3.z > 0.0 ? saturate(t / p.air3.z) : 1.0) * forestCanopyK;
-				if (p.air5.y > p.air5.x) dF *= 1.0 - smoothstep(p.air5.x, p.air5.y, t);
+				if (forestFade) dF *= 1.0 - smoothstep(p.air5.x, p.air5.y, t);
 			}
 			float ext = lumR * fR + dM + dF * p.mist.w;
 			// (2.0.1 opt) midpoint rule: single FP16 exp2, zero division; stepT = midT * midT is exact exp(-ext * dt)
