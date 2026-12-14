@@ -52,10 +52,23 @@ Checks (M4 Pro, no game): `validate.sh` ALL OK; `lightingcheck` OK (ShadeLook at
 each of the 66 shaded fragment variants OK in an owncheck process of its own (the one-process run stalled twice in
 MTLCompilerService, at 0 % CPU, after many uncached compiles; each variant alone compiles in under a second).
 
-Owed in the game: one run with Optimum Realism and one with `--resourcepack none`; variant shots of GTAO, POM, the soft
-edges and the glossy-block SSR on and off; the route's A/B timings (ultra, 3024x1964, DRS off, alternated phases) against
-the phase numbers above, the SSR now #110's march instead of phase 1's 12 steps; one run with path tracing on (no AO pass,
-no SSR).
+**Timed in the game** (run `land-ab1`, 2026-12-14: M4 Pro, AC, `profile=realistic`, ultra, 3024x1964, DRS off, Optimum
+Realism R4.2.2 64x, the route, 15 phases of 20 s: each feature off between full phases, three rounds; GPU ms per frame):
+
+| Phases | Round 1 | Round 2 | Round 3 | Median | The feature costs |
+|---|---|---|---|---|---|
+| all on | 30.40 | 30.56 | 30.65 | **30.56** | |
+| GTAO off (`mcopt.shade.ao=0`) | 29.75 | 29.66 | 29.74 | 29.74 | **0.82** (phase 3: 1.1) |
+| POM off (`mcopt.shade.pbr.pom=false`) | 28.50 | 28.55 | 28.27 | 28.50 | **2.06** (phase 3d: 0.85-1.14, ground pose / spin) |
+| glossy-block SSR off (`ssrStrength=0`) | 29.30 | 29.30 | 28.89 | 29.30 | **1.26** (#110's march, 24 steps + 10 taps at ultra, with the gate; phase 1's 12 steps: 0.75) |
+| soft edges off (`mcopt.shade.edges=0`) | 30.34 | 30.34 | 29.79 | 30.34 | **0.22** (phase 2: 0.2) |
+
+The whole frame is ~3 ms above phase 3d's route (26.4-27.2 ms then): `main`'s 164 commits in between (path-tracing
+plumbing, ore masks, clouds) and #110's longer march; not split further. POM on the route (2.06 ms) is the largest item;
+its earlier 0.85-1.14 ms were the ground pose and the spin, and phase 3d's own route number priced the execution only.
+
+Still owed in the game: the looks (variant shots), one run with `--resourcepack none`, one with path tracing on (no AO
+pass, no SSR).
 
 ## What phase 1 changed
 
