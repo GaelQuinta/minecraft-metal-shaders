@@ -34,7 +34,7 @@ import java.util.Map;
  *
  * <ul>
  * <li>{@code mcopt.shade.preset}: performance, balanced, quality, ultra (at the next start).</li>
- * <li>{@code mcopt.shade.look}: epic, storybook, natural, fantasy (Fantasy).</li>
+ * <li>{@code mcopt.shade.look}: epic, storybook, natural, fantasy (Fantasy), iteration (calm filmic: hue-keeping soft tone curve, neutral grade).</li>
  * <li>{@code mcopt.shade.ev} (0): brightness in EV, -2..2.</li>
  * <li>{@code mcopt.shade.user.saturation} (100): percent, 0..150 (2x turned a sunset neon orange, v11-s1).</li>
  * <li>{@code mcopt.shade.user.bloom}, {@code .godrays}, {@code .haze} (100): percent, 0..200 (haze: the air's haze only; the
@@ -57,8 +57,8 @@ public final class ShadeSettings {
 		REFLECT = "mcopt.shade.waterReflect", FOG = "mcopt.shade.fog.mode";
 
 	public static final String[] PRESETS = {"performance", "balanced", "quality", "ultra"};
-	/** The styles (Fantasy, index 3, is new: Fantasy.LOOK). Every per-style table in ShadeLook has 4 entries, in this order. */
-	public static final String[] LOOKS = {"epic", "storybook", "natural", "fantasy"};
+	/** The styles (Fantasy, index 3, is new: Fantasy.LOOK). Every per-style table in ShadeLook has 5 entries, in this order. */
+	public static final String[] LOOKS = {"epic", "storybook", "natural", "fantasy", "iteration"};
 	public static final int CLOUDS_VOLUMETRIC = 0, CLOUDS_BLOCKY = 1, CLOUDS_VANILLA = 2, CLOUDS_OFF = 3;
 	public static final String[] CLOUD_MODES = {"volumetric", "blocky", "vanilla", "off"};
 	/**
@@ -123,9 +123,21 @@ public final class ShadeSettings {
 	}
 
 	// ---- the values, read every frame -----------------------------------------------------------------------------------
-	/** 0 epic, 1 storybook, 2 natural. */
+	/** 0 epic, 1 storybook, 2 natural, 3 fantasy, 4 iteration. */
 	public static int look() {
 		return look;
+	}
+
+	/** ShadeSettings.LOOKS index of "iteration". */
+	public static final int ITERATION = 4;
+
+	/**
+	 * The iteration style (live): a calm filmic look, a soft tone curve that keeps hues, a neutral grade. Its own defaults
+	 * go in the Live default argument, so an explicitly set key still overrides the style:
+	 * {@code Live.f(key, ShadeSettings.iteration() ? styleValue : classicValue, min, max)}.
+	 */
+	public static boolean iteration() {
+		return look == ITERATION;
 	}
 
 	public static float ev() {

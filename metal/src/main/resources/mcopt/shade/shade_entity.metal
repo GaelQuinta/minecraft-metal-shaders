@@ -49,7 +49,7 @@
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
 #ifdef MCOPT_HAND
-	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(preExposed, L))), alpha);
+	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
 #endif

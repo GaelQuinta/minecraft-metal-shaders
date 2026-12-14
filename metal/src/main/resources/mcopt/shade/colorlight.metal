@@ -41,10 +41,23 @@ struct ShadeColorLights {
 	float4 ore;      // xyz the ore-bounce box's origin in blocks (informative: the volume is found by world position), w bounce strength (0 = off or no ores in box)
 };
 
+// The block-light curve, as shade_m2.metal shadeBlockCurve (reach 0): pool = mcopt.shade.light.pool's steeper one.
+// indoor: shade_m2.metal shadeIndoor's share (overworld only: tune.z's fraction, see shadeColorLightAt).
+static inline float shadeClCurve(float b, bool pool, float indoor) {
+	float b3 = b * b * b, b9 = b3 * b3 * b3;
+	float old = 0.76 * b9 + 0.24 * pow(max(b, 1e-3), 3.2);
+	return pool ? mix(0.4 * b9 * b3 + 0.6 * b3 * b * b, old, indoor) : old;
+}
+
 #define SHADE_CL_WEAK_ID 144u
 #define SHADE_CL_BERRY_ID 208u
 #define SHADE_CL_ORE_ID 224u
 #define SHADE_CL_ORE_LIT_REDSTONE 233u
+// (look pass, mcopt.shade.lava.light) lava: a light of its own colour, a deeper orange-red than a torch's (ColorLights.LAVA_ID;
+// level 15, an ordinary source, not an ore). With the key off lava is a torch-coloured light like before.
+#define SHADE_CL_LAVA_ID 234u
+// log2 offsets below the torch's colour, as SHADE_CL_CLASS: (1.00, 0.27, 0.05) against the torch's (1.00, 0.43, 0.10)
+constant float4 SHADE_CL_LAVA = float4(0.000, -0.672, -1.000, 0.0);
 // The ore-bounce volume (mcopt.shade.oreGlow): a cell a block, a box around the camera whose origin follows it in steps of
 // SNAP blocks, stored by world position modulo its size (a block keeps its texel while the box moves). An ore's light loses
 // DECAY a block and reaches RANGE blocks: the nearest ore's by count, another's while over CUT, which carries a full channel
@@ -130,7 +143,7 @@ static inline float shadeClWeakCoverage(float2 levels, float blockLevel) {
 
 #ifdef SHADE_CL_KERNELS
 static inline uint shadeClOrdinaryId(uint id) {
-	if (id < SHADE_CL_ORE_ID) return id;
+	if (id < SHADE_CL_ORE_ID || id == SHADE_CL_LAVA_ID) return id;
 	return id == SHADE_CL_ORE_LIT_REDSTONE ? 57u : 15u;
 }
 
@@ -262,9 +275,10 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 		if (glow) source = max(source, shadeClSourceLevels(uint(rint(c.a * 255.0))));
 	}
 	uint damp = (id >= 1u && id <= 14u ? id : 1u) * (coarse ? 4u : 1u);
-	bool glowSource = id >= SHADE_CL_WEAK_ID;
-	bool berry = id >= SHADE_CL_BERRY_ID;
-	uint emission = glowSource && !berry ? (id - SHADE_CL_WEAK_ID) & 7u : id & 15u;
+	bool lava = id == SHADE_CL_LAVA_ID;
+	bool glowSource = id >= SHADE_CL_WEAK_ID && !lava;
+	bool berry = id >= SHADE_CL_BERRY_ID && !lava;
+	uint emission = lava ? 15u : glowSource && !berry ? (id - SHADE_CL_WEAK_ID) & 7u : id & 15u;
 	uint3 t = uint3(sc * 16 + l);
 	float4 o = float4(0.0);
 	if (!rgb || (!coarse && !glow && (H.fineMin.w & 2) != 0)) o = coarse ? coarseTex.read(t) : fineTex.read(t);
@@ -273,7 +287,7 @@ kernel void shade_cl_flood(uint3 tg3 [[threadgroup_position_in_grid]], uint3 tid
 		uint3 r = select(m - step, uint3(0u), m < step);
 		if (id >= 16u) {
 			uint cls = berry ? 0u : glowSource ? (id - SHADE_CL_WEAK_ID) >> 3 : (id - 16u) >> 4;
-			float4 c = SHADE_CL_CLASS[min(cls, 7u)];
+			float4 c = lava ? SHADE_CL_LAVA : SHADE_CL_CLASS[min(cls, 7u)];
 			float lv = max(float(emission), c.w);
 			r = max(r, uint3(clamp((lv + SHADE_CL_BIAS + c.xyz) * 8.0, 0.0, 255.0)));
 		}
@@ -380,7 +394,7 @@ static float shadeClWeakAt(constant ShadeColorLights &H, texture3d<float> fineTe
 	float level = block * 15.0;
 	float fallback = shadeClWeakCoverage(float2(0.0), level);
 	if ((H.fineDim.w & 2) == 0) return fallback;
-	float weight = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / max(H.tune.z, 1.0));
+	float weight = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / max(abs(H.tune.z), 1.0));
 	if (weight <= 0.0) return fallback;
 	return mix(fallback, shadeClSample(H, fineTex, qi, qf, false, level).a, weight);
 }
@@ -398,7 +412,7 @@ static float4 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> f
 	float fallback = weakLevel > 0.0 ? shadeClWeakCoverage(float2(0.0), weakLevel) : 0.0;
 	if (H.fineMin.w == 0 || (H.tune.x <= 0.0 && (H.fineMin.w & 2) == 0) || block < 0.02)
 		return float4(0.0, 0.0, 0.0, fallback);
-	float band = max(H.tune.z, 1.0);
+	float band = max(abs(H.tune.z), 1.0);
 	float wFine = saturate(shadeClInside(qi, H.fineMin, H.fineDim, 16) / band);
 	float3 L = float3(0.0);
 	float weak = fallback;
@@ -419,15 +433,16 @@ static float4 shadeColorLightAt(constant ShadeColorLights &H, texture3d<float> f
 	// how surely the surface's own block light is these lights': full while their level is within one of it, none once vanilla's is
 	// three brighter (a torch the volume doesn't hold yet: a section not read, past the window)
 	float w = saturate(1.0 - (bl - level - 1.0) * 0.5) * H.tune.x;
-	float b3 = block * block * block;
-	float b9 = b3 * b3 * b3;
-	float F = 0.76 * b9 + 0.24 * pow(max(block, 1e-3), 3.2);
-	float3 add = F * w * (tint - 1.0);
+	// the same curve as the white block light's (shade_m2.metal shadeBlockCurve; tune.z < 0: mcopt.shade.light.pool), so the
+	// tint only moves the colour: with a flatter curve here than there, the channels a tint lacks went negative (crimson casts)
+	// tune.z = -16.25 in the overworld: the curve's indoor share applies (sky light 0..1 here, as shadeIndoor's)
+	bool pool = H.tune.z < 0.0;
+	float indoor = pool && fract(-H.tune.z) > 0.1 ? 1.0 - smoothstep(0.2, 0.6, sky) : 0.0;
+	float F = shadeClCurve(block, pool, indoor);
+	float3 add = max(F * w * (tint - 1.0), -0.7 * F); // the white term is >= 0.75 F: never a negative light
 	if (level > bl + 0.25 && H.tune.y > 0.0) {
 		// the boosted lights' own light past vanilla's (only a coloured one: a torch-coloured light has no saturation)
-		float c = saturate(level / 15.0), c3 = c * c * c;
-		float c9 = c3 * c3 * c3;
-		float Fc = 0.76 * c9 + 0.24 * pow(max(c, 1e-3), 3.2);
+		float Fc = shadeClCurve(saturate(level / 15.0), pool, indoor);
 		float sat = saturate((1.0 - min(hue.x, min(hue.y, hue.z))) * 2.0);
 		add += max(Fc - F, 0.0) * sat * H.tune.y * H.tune.x * tint;
 	}

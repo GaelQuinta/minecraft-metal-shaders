@@ -354,7 +354,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_COLOR_LIGHT
 		float3 colored = sf.ambientBlock.xyz * float3(shadeColor.rgb);
 		if (weak > 0.0h) colored *= float(1.0h - weak);
-		lit += colored;
+		lit = max(lit + colored, 0.0); // a tint never takes away more than the light there is
 #endif
 #ifdef SHADE_DYNLIGHT
 		lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
@@ -468,7 +468,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
 		else if (weak > 0.0h) colored *= float(1.0h - weak);
-		radiance += colored;
+		radiance = max(radiance + colored, 0.0);
 #ifdef MCOPT_GI
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr && !gi->far && sl.giControl.w > 0.5) gi->replaced += colored;
@@ -646,7 +646,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (oreFx.x > 0.0) {
 			float3 incident = float3(0.0);
 			if (blockLight > 0.0h)
-				incident += sf.ambientBlock.xyz * float(shadeBlockCurve(blockLight, sl.fantasy.z));
+				incident += sf.ambientBlock.xyz * float(shadeBlockCurve(blockLight, shadeIndoor(skyLight, sf), sl));
 			if (!dims && skyLight > 0.0h && shadow > 0.0h)
 				incident += 0.35 * float3(shadeLit2Direct(n, skyLight, shadow, false, false, sf, sl));
 #ifdef SHADE_DYNLIGHT
@@ -680,13 +680,30 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
+		float lightKeep = 1.0; // (look pass) the share of the light it gets an emitter keeps (lava.look, emissive.look)
 		if (blockLight > 0.42h && sl.user0.w > 0.0) {
 			float3 glow = float3(0.0);
 			if (blockLight > 0.92h && !SO_CUTOUT_PASS && (shadeInRect(uv, sl.lavaStill) || shadeInRect(uv, sl.lavaFlow))) {
-				half heat = saturate((shadeLumaH(half3(texel.rgb)) - 0.22h) * 1.85h);
-				float h2 = float(heat * heat);
-				float3 lavaCol = mix(float3(1.0, 0.24, 0.015), float3(1.0, 0.80, 0.24), h2);
-				glow = lavaCol * ((2.2 + 15.0 * h2) * (netherLit ? 1.15 : 1.0) * sl.user0.w);
+				if (shadeEmLook(sl, SHADE_EM_LAVA)) {
+					// (look pass, mcopt.shade.lava.look) lava's glow is its own: all the light it gets (its own block light 15,
+					// torch-coloured, and sun, sky and the rest alike) would only wash the crust toward a flat orange-brown, so only
+					// a trace of it stays
+					float keep = 0.15;
+					radiance *= keep;
+					lightKeep = keep;
+#ifdef SO_GI_RECEIVER
+					// and the GI composition leaves it alone: no albedo = not a receiver, the raster colour stays (what
+					// ptgi_compose's `fluid` path does for lava; with the albedo x0.15 the composition, where that test missed
+					// a cell, would replace the glow by a traced emission scaled down with it)
+					if (gi != nullptr) {
+						gi->albedo = 0.0;
+						gi->replaced = 0.0;
+					}
+#endif
+				}
+				// the drift fades out before Distant Horizons' terrain takes over (none there)
+				float2 wxz = p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
+				glow = shadeLavaGlow(texel.rgb, wxz, 1.0 - smoothstep(48.0, 96.0, length(p)), netherLit, sl);
 			} else if (blockLight > 0.90h && texel.r > 0.86) {
 				half luma = shadeLumaH(half3(texel.rgb));
 				float warmCov = smoothstep(0.90, 0.94, float(blockLight))
@@ -694,9 +711,17 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 					* smoothstep(0.10, 0.20, texel.r - texel.b)
 					* smoothstep(0.58, 0.78, float(luma));
 				if (warmCov > 0.0) {
-					half hotTip = smoothstep(0.76h, 0.94h, luma);
-					float3 warmCol = mix(float3(1.0, 0.52, 0.10), float3(1.0, 0.92, 0.65), float(hotTip));
-					glow = warmCol * (warmCov * (netherLit ? 9.5 : 7.5) * sl.user0.w);
+					if (shadeEmLook(sl, SHADE_EM_WARM)) {
+						// (look pass) as lava: the glowing texels' own light on themselves (block light 15) pushed them to white
+						float keep = 1.0 - 0.65 * warmCov;
+						radiance *= keep;
+						lightKeep = keep;
+#ifdef SO_GI_RECEIVER
+						// only what the composition takes away: the albedo also scales the traced emission that replaces the glow
+						if (gi != nullptr) gi->replaced *= keep;
+#endif
+					}
+					glow = shadeWarmGlow(texel.rgb, luma, warmCov, netherLit, sl);
 				}
 			}
 #ifdef SHADE_COLOR_LIGHT
@@ -730,7 +755,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #if defined(SHADE_COLOR_SHADOW) && defined(MCOPT_HDR)
 		// light that came through stained glass, ice or water takes their colour (the shadow pass's tint map, near cascade)
 		if (!dims && shadow > 0.0h && skyLight > 0.3h && sl.ssr.w > 0.5 && !shadeDev(sf, SHADE_DEV_WX_NO_TINT))
-			radiance += shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint), thin, foliage, sf);
+			// (scaled as the sun it recolours was: at full strength under lava.look it took all the red out of lava's glow where
+			// the sun came through water, the lwater_noon dark-green cells)
+			radiance += lightKeep * shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint), thin, foliage, sf);
 #endif
 #if defined(SHADE_LIGHTNING) && !defined(SHADE_LEAN_DRY)
 		if (!dims) radiance += shadeWxFlash(wetAlbedo, n, skyLight, sl); // ShadeLook.flash is the End flash in the End
@@ -1415,7 +1442,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (!underBelow) {
 			float3 colored = sf.ambientBlock.xyz * float3(in.shadeColor.rgb);
 			if (weak > 0.0h) colored *= float(1.0h - weak);
-			wi.lit += colored;
+			wi.lit = max(wi.lit + colored, 0.0);
 #if defined(MCOPT_GI) && defined(SHADE_OWN_TRANSLUCENT)
 			if (waterTraced.w > 0.0 && sl.giControl.w > 0.5) waterReplaced += colored;
 #endif

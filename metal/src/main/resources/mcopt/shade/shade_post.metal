@@ -902,7 +902,7 @@ static inline float4 shadeFinalSdr(ShadeFsOut in, texture2d<half> scene, texture
                                    texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
-	return float4(shadeFinalEncode<LEAN>(shadeDisplay(c, L), in.position, P, L, lum), 1.0);
+	return float4(shadeFinalEncode<LEAN>(shadeDisplayFinal(c, L), in.position, P, L, lum), 1.0);
 }
 
 fragment float4 shade_final(SHADE_FINAL_ARGS) { return shadeFinalSdr<false>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, skyLut, lutS); }
@@ -922,7 +922,7 @@ static inline ShadeFinalXdrOut shadeFinalXdr(ShadeFsOut in, texture2d<half> scen
                                              texture2d<half> skyLut, sampler lutS) {
 	float lum;
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
-	float3 y = shadeDisplay(c, L);
+	float3 y = shadeDisplayFinal(c, L);
 	// (FT2.8, audit idx 39) only above the knee with a peak over SDR white: elsewhere h, boost and the excess are 0
 	float lc = shadeLuma(c), h = 0.0, boost = 0.0;
 	float3 excess = float3(0.0);
@@ -942,10 +942,11 @@ static inline ShadeFinalXdrOut shadeFinalXdr(ShadeFsOut in, texture2d<half> scen
 // unchanged for screenshots, vanilla passes and the Distant Horizons bridge.
 // P.x = (2, peak, curve b, curve beta); P.a.w = scene exposure multiplier.
 static inline float3 shadeFullHdr(float3 scene, constant ShadeLook &L, constant ShadeFinalParams &P) {
-	float3 c = max(shadeRows(L.gradeIn, max(scene * P.a.w, 0.0)), 0.0);
-	c = shadeLottes(c, float4(L.tonemap.xy, P.x.zw));
+	float3 c0 = max(shadeRows(L.gradeIn, max(scene * P.a.w, 0.0)), 0.0);
+	float3 c = shadeLottes(c0, float4(L.tonemap.xy, P.x.zw));
 	float3 y = max(shadeRows(L.gradeOut, c), 0.0);
 	y = max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
+	y = shadeHueKeep(c0, y, L.bounce.w, P.x.y, shadeSceneSat(scene)); // (grade.hueKeep) the same keep as the SDR image, capped at the peak
 	y = shadeBlackFloor(y, L.grade2.w);
 	// Hue-preserving peak bound after grading; never independently clip colour channels.
 	return y / max(1.0, max(max(y.r, y.g), y.b) / P.x.y);
@@ -961,7 +962,7 @@ static inline ShadeFinalXdrOut shadeFinalHdr(ShadeFsOut in, texture2d<half> scen
 	float3 c = shadeFinalScene<DIMS, LEAN>(in, scene, bloom, depth, bloom0, vlT, vlD, taaDepth, P, f, L, g, sr, lum, skyLut, lutS);
 	ShadeFinalXdrOut o;
 	// Compatibility image, with alpha reserved for subsequent hand/HUD coverage.
-	o.sdr = float4(shadeFinalEncode<LEAN>(shadeDisplay(c, L), in.position, P, L, lum), 0.0);
+	o.sdr = float4(shadeFinalEncode<LEAN>(shadeDisplayFinal(c, L), in.position, P, L, lum), 0.0);
 	// Unlike the highlights mode, this is the complete display-linear world image.
 	o.excess = half4(half3(shadeFullHdr(c, L, P)), 1.0h);
 	return o;

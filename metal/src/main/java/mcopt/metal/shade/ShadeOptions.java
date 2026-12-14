@@ -59,10 +59,10 @@ public final class ShadeOptions {
 		new String[] {"performance", "balanced", "quality", "ultra"}, new String[] {"Rendimiento", "Balanceado", "Calidad", "Ultra"},
 		new String[] {"Performance", "Balanced", "Quality", "Ultra"}, () -> Shade.TIER).restart();
 	public static final ShadeOption STYLE = choice("mcopt.shade.look", "Estilo", "Style",
-		"Épico: colores intensos. Cuento: más suave y cálido. Natural: más realista. Fantasía: luz dorada, sombras violetas y neblina en los valles.",
-		"Epic: rich colours. Storybook: softer and warmer. Natural: more realistic. Fantasy: golden light, violet shade and mist in the valleys.",
-		new String[] {"epic", "storybook", "natural", "fantasy"}, new String[] {"Épico", "Cuento", "Natural", "Fantasía"},
-		new String[] {"Epic", "Storybook", "Natural", "Fantasy"}, () -> 0);
+		"Épico: colores intensos. Cuento: más suave y cálido. Natural: más realista. Fantasía: luz dorada, sombras violetas y neblina en los valles. Iteración: sereno y cinematográfico, los colores vivos conservan su tono, gradación neutra.",
+		"Epic: rich colours. Storybook: softer and warmer. Natural: more realistic. Fantasy: golden light, violet shade and mist in the valleys. Iteration: calm and filmic, bright colours keep their hue, a neutral grade.",
+		new String[] {"epic", "storybook", "natural", "fantasy", "iteration"}, new String[] {"Épico", "Cuento", "Natural", "Fantasía", "Iteración"},
+		new String[] {"Epic", "Storybook", "Natural", "Fantasy", "Iteration"}, () -> 0);
 	/** (1.2.9 look pass) The atmosphere: the new one (Look2) or 1.2.8's. Live. */
 	public static final ShadeOption ATMOSPHERE = choice(Look2.KEY, "Atmósfera", "Atmosphere",
 		"Nueva: luz dorada de tarde, sombras más profundas, atardeceres más oscuros y nubes más altas. Clásica: el look de la 1.2.8.",

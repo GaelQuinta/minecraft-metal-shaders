@@ -110,6 +110,77 @@ static inline bool shadeInRect(float2 uv, float4 r) {
 	return all(r.zw > r.xy) && all(uv >= r.xy - 0.000008) && all(uv <= r.zw + 0.000008);
 }
 
+// ---- (look pass) glowing blocks' colour ------------------------------------------------------------------------------------
+// ShadeLook.rainbow.w, the glowing blocks' look (packed by ShadeLook.emissiveLook(), live; float-exact, < 2^24):
+//   bit 0       mcopt.shade.lava.look      lava glows in its own texture's colours (0: the colour ramp before it)
+//   bit 1       mcopt.shade.emissive.look  flames, lanterns, glowstone glow in their own hue (0: one fixed orange)
+//   bits 2-11   mcopt.shade.lava.churn     x 100 (0..300): the drift of hot and cool patches across lava
+//   bits 12-18  mcopt.shade.lava.core      x 100 (0..100): how far lava's hottest texels go toward a warm white
+//   bit 19      mcopt.shade.light.pool     block light's steeper curve (shadeBlockCurve; colorlight.metal gets it as tune.z < 0)
+#define SHADE_EM_LAVA 1
+#define SHADE_EM_WARM 2
+static inline bool shadeEmLook(constant ShadeLook &L, int bit) { return (int(L.rainbow.w) & bit) != 0; }
+static inline float shadeLavaChurn(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 2) & 1023) * 0.01; }
+static inline float shadeLavaCore(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 12) & 127) * 0.01; }
+
+// A colour's hue kept, its chroma raised (k > 1: toward its strongest channel) or lowered (k < 1: toward white), peak 1.
+static inline float3 shadeHueHold(float3 c, float k) {
+	float m = max(max(c.r, c.g), max(c.b, 1e-4));
+	return pow(saturate(c / m), float3(k));
+}
+
+// Lava's own glow from its linear texel: heat from the texel's brightness (the sprite's dark crust cold, its bright veins hot),
+// nudged by a slow drift of hot and cool patches across the pool (world xz in blocks, wrapped every 2048 blocks: every frequency
+// below is a whole number of cycles per 2048, so the wrap shows no seam; t the sky's slow clock in s, churn its strength). Cold: the
+// texture's own orange crust; hot: brighter and a little paler, the hottest toward a warm white (core 0..1). The brightness spans
+// about 4.6x from crust to veins (the sprite itself spans ~1.7x): wider and the veins read as polka dots, and a distant
+// (minified, averaged) texel would get a different colour than the near pixels' mean.
+#define SHADE_LAVA_CYCLE (6.2831853 / 2048.0)
+static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn, float core) {
+	float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
+	float heat = smoothstep(0.07, 0.60, l);
+	if (churn > 0.0) {
+		float2 q = wxz * SHADE_LAVA_CYCLE;
+		float n = sin(q.x * 112.0 + t * 0.060 + sin(q.y * 87.0 + t * 0.13)) * sin(q.y * 131.0 - t * 0.055 - sin(q.x * 75.0 - t * 0.083));
+		heat = saturate(heat + churn * 0.16 * n);
+	}
+	// the texture's own hue, a little more orange: its crust is linear 1 : .125-.17 : .01, raised to g/r ~ .15-.2 (lv4 A/B: .2-.25
+	// read 30-33 degrees on screen under epic's highlight keep; the target is 15-25), its veins paler still
+	float3 hue = shadeHueHold(lin, mix(0.9, 0.7, heat));
+	hue = mix(hue, float3(1.0, 0.82, 0.58), 0.55 * core * smoothstep(0.80, 1.0, heat));
+	return hue * (0.9 * exp2(2.2 * heat));
+}
+
+// A warm emitter's texel (flame, lantern, glowstone, shroomlight) in its own hue: richer where the texel is darker, toward a warm
+// white at its hottest texels. cov: the warm-core mask (0..1), luma: the texel's display luma.
+static inline float3 shadeWarmGlow2(float3 lin, float luma, float cov) {
+	float hot = smoothstep(0.74, 0.95, luma);
+	// the hottest texels stay a pale warm yellow in their own hue, under white: 7.5x toward (1,.88,.7) clipped glowstone and
+	// shroomlight's centres to pure white
+	float3 hue = mix(shadeHueHold(lin, mix(1.35, 1.0, hot)), float3(1.0, 0.86, 0.62), 0.25 * hot);
+	return hue * (cov * mix(3.0, 4.8, hot));
+}
+
+// Lava's glow for both terrains (terrain_own.metal, far_terrain.metal), from the sprite's own texel (display-encoded; not the
+// vertex colour, which carries the faces' shading: the sides of a fall would read cold). churnFade: the drift's share here (1 near,
+// 0 far). Without mcopt.shade.lava.look, the colour ramp from before it.
+static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, bool netherLit, constant ShadeLook &L) {
+	float k = (netherLit ? 1.15 : 1.0) * L.user0.w;
+	if (shadeEmLook(L, SHADE_EM_LAVA))
+		return shadeLavaGlow2(float3(shadeToLinear(half3(srgb))), wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L)) * k;
+	half heat = saturate((shadeLumaH(half3(srgb)) - 0.22h) * 1.85h);
+	float h2 = float(heat * heat);
+	return mix(float3(1.0, 0.24, 0.015), float3(1.0, 0.80, 0.24), h2) * ((2.2 + 15.0 * h2) * k);
+}
+
+// A warm emitter's glow for both terrains: its own hue (mcopt.shade.emissive.look) or the fixed orange ramp from before it.
+static inline float3 shadeWarmGlow(float3 srgb, half luma, float cov, bool netherLit, constant ShadeLook &L) {
+	if (shadeEmLook(L, SHADE_EM_WARM))
+		return shadeWarmGlow2(float3(shadeToLinear(half3(srgb))), float(luma), cov) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
+	half hotTip = smoothstep(0.76h, 0.94h, luma);
+	return mix(float3(1.0, 0.52, 0.10), float3(1.0, 0.92, 0.65), float(hotTip)) * (cov * (netherLit ? 9.5 : 7.5) * L.user0.w);
+}
+
 static inline bool shadeCaveLichen(float2 uv, constant ShadeLook &L) {
 	float2 lo = float2(L.gradeIn[0].w, L.gradeIn[1].w);
 	float2 hi = float2(L.gradeIn[2].w, L.gradeOut[0].w);
@@ -209,10 +280,27 @@ static inline half shadeSunShape(half nl, float softness) {
 
 // (fantasy style) The block-light curve F(b) = 0.76 b^9 + 0.24 b^3.2 (hot core, steep falloff) blended toward a broader falloff (reach 0 = F):
 // a torch keeps more of its energy far from the light, so a lantern's pool is larger and softer and coloured lights read further.
-static inline half shadeBlockCurve(half block, float reach) {
+// (look pass) with mcopt.shade.light.pool (ShadeLook.rainbow.w bit 2^19) the curve is steeper in its tail: 0.4 b^12 + 0.6 b^5
+// matches the old curve at levels 12-15 and stays within ~15 % down to level 9 (rooms lit by glowstone and lanterns), but is
+// half of it at level 6 and a quarter at level 4, so a torch lights a pool around itself (night meadows and lava-lit walls were
+// flooded flat) and a base torched every 4-5 blocks still reads lit (0.75 b^12 + 0.25 b^7 left dark gaps there;
+// 0.7 b^12 + 0.3 b^5 and 0.68 b^12 + 0.32 b^4 left rooms near-black). Indoors (overworld, the surface's sky light under ~0.4,
+// shadeIndoor) it fades back to the old curve: the steep one took 0.34 EV off a room lit by glowstone and lanterns (lroom, raster,
+// exposure already at its bound; the path tracer meters it 1.2 EV brighter still), so rooms and caves keep the old light and
+// the open air (and the Nether, sky light 0 there: shadeIndoor is overworld only) gets the pools. colorlight.metal shadeClCurve must stay the same curve.
+static inline half shadeIndoor(half sky, constant ShadeFrame &f) {
+	return f.flags.x == SHADE_DIM_OVERWORLD ? half(1.0) - smoothstep(half(0.2), half(0.6), sky) : half(0.0);
+}
+static inline half shadeBlockCurve(half block, half indoor, constant ShadeLook &L) {
+	float reach = L.fantasy.z;
 	half b3 = block * block * block;
 	half b9 = b3 * b3 * b3;
-	half f = half(0.76) * b9 + half(0.24) * pow(max(block, half(1e-3)), half(3.2));
+	half f;
+	f = half(0.76) * b9 + half(0.24) * pow(max(block, half(1e-3)), half(3.2));
+	if ((int(L.rainbow.w) & 524288) != 0 && indoor < half(1.0)) {
+		half b5 = b3 * block * block;
+		f = mix(half(0.4) * b9 * b3 + half(0.6) * b5, f, indoor);
+	}
 	return reach > 0.0 ? mix(f, half(pow(max(float(block), 1e-3), 2.6)), half(saturate(reach))) : f;
 }
 
@@ -332,7 +420,7 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	half3 torch = half3(0.0h);
 	if (block > half(0.0)) {
 		// (fantasy) shadeBlockCurve: with reach 0 it returns exactly the inlined F(b) below, so the other styles are unchanged
-		half F = shadeBlockCurve(block, L.fantasy.z);
+		half F = shadeBlockCurve(block, shadeIndoor(sky, f), L);
 		half day = half(saturate(f.sunDirWorld.w * 4.0 + 0.2));
 		torch = half3(f.ambientBlock.xyz) * F * (half(1.0) - half(0.25) * smoothstep(half(0.5), half(1.0), sky) * day);
 		if (cave > 0.0h) {

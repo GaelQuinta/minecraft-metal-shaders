@@ -250,6 +250,68 @@ static inline float3 shadeDisplay(float3 x, constant ShadeLook &L) {
 	return max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
 }
 
+// ---- (grade.hueKeep) hue-keeping display transform ---------------------------------------------------------------------
+// shadeDisplay's curve runs per channel, so a saturated bright colour drifts towards its strongest neighbour as the channels
+// reach the shoulder one after another: lava and fire (red with rising green) turn yellow, then white. shadeHueKeep takes
+// the per-channel result y and keeps its value (max), its saturation (max - min) and so its path to white, but puts the
+// middle channel back where the graded scene colour c had it between min and max: the scene's hue. The luminance may only
+// go DOWN to y's (when the kept hue is brighter, e.g. a blue sky's green rises), never up: raising it by a gain lifted
+// the bottom channel with the top one clamped, and an orange (1, .45, .1) whose middle channel the keep had lowered came
+// out salmon-pink (lv_ab1, look=iteration). An orange that is darker than the yellow it would have skewed to is the point.
+// Blue on top: keeping an RGB hue there pushes a bright sky from blue towards violet, so the keep fades out as blue leads
+// the other two (to a quarter of s when blue leads by the full range). It acts only in the highlights (top channel from
+// 0.45 to 0.9 of display white): below that the curve is near-linear and the hue barely moves anyway. And it fades out
+// as y nears white (its saturation (top - bottom) / top from 0.35 down to 0.12): a red-orange hue kept on an almost
+// white pixel reads pink (a lava vein, the sun's glow at sunset), while the per-channel path there goes through pale
+// yellow to white, as a hot body does. Last, only strongly saturated scene colours get it: sat, the scene colour's
+// (max - min) / max BEFORE the grade matrix (so the gate does not move with the style's saturation and inset or the time
+// of day), from 0.88 to 0.96. Lava ((1, .1-.25, .02-.04): S .96-.98) gets it fully; torch and fire flames (yellow-orange,
+// S ~.85-.9) little; golden-hour haze, clouds and the sun's glow keep the old golden skew. At sunset the ungated keep
+// (ab2, 0.6) turned the glow from gold (29°) to peach (24°), and a 0.75-0.9 gate still took the sun's glint core from
+// 41° to 30° (ab3): its scene S sits in the 0.75-0.9 band. The final pass cannot tell an emitter from a lit surface:
+// strongly saturated ALBEDO in bright sun (orange/red wool, pumpkin, poppy, gold, red sand) passes the same gate and comes
+// out darker and deeper than per channel (rev8 sim, epic: orange wool Y -26%, gold -12%; iteration up to -40%).
+// Where the gate is open the keep also holds the scene's saturation (h's bottom channel at yhi (1 - sat) if that is lower
+// than y's): per channel, the shoulder lifted lava's weak channels and turned a deep orange body salmon-cream at +2..+4 EV
+// in the darker styles (lv3, iteration: lava body S .53, magma veins .49). A hot body still goes to white: the whole keep
+// fades out as the brightest graded channel goes from 6 to 24 (WHITE is 12), past where an emitter's body sits.
+// Assumes grade2.rgb = 0 and grade3.rgb = 1 (no tinted lift or gain: the order of c's channels is taken as y's); a tinted
+// lift would give near-greys a random hue, so weaken or skip the keep if one is ever added.
+// It is lossy, so it is used only in the final pass and the hand; shadeDisplay stays exactly invertible (shadeLdrToHdr,
+// the Distant Horizons bridge). s = 0: y unchanged (one compare).
+static inline float shadeSceneSat(float3 x) {
+	x = clamp(x, 0.0, 1e4); // a half-float overflow (inf) must not reach the ratio
+	float hi = max(max(x.r, x.g), x.b);
+	return hi > 1e-9 ? (hi - min(min(x.r, x.g), x.b)) / hi : 0.0;
+}
+
+static inline float3 shadeHueKeep(float3 c, float3 y, float s, float cap, float sat) {
+	if (s <= 0.0) return y;
+	c = min(c, 1e4); // far past where the keep acts (it is faded out above 24)
+	float chi = max(max(c.r, c.g), c.b), clo = min(min(c.r, c.g), c.b);
+	float yhi = max(max(y.r, y.g), y.b), ylo = min(min(y.r, y.g), y.b);
+	float range = chi - clo;
+	if (range < 1e-6 * chi + 1e-9) return y; // grey: no hue to keep
+	s *= smoothstep(0.88, 0.96, sat); // strongly saturated colours only (emitters AND sunlit saturated albedo): haze keeps its skew
+	s *= 1.0 - 0.75 * saturate((c.b - max(c.r, c.g)) / range);
+	s *= smoothstep(0.12, 0.35, (yhi - ylo) / max(yhi, 1e-6)); // near white: the per-channel path (pale yellow), not pink
+	s *= smoothstep(0.45, 0.9, yhi); // only where the shoulder bends hues: mid-tones (skin, sand, foliage) keep the old look
+	s *= 1.0 - smoothstep(6.0, 24.0, chi); // far past white: the per-channel path to white
+	if (!(s > 1e-4)) return y; // also catches a NaN strength
+	float lo = yhi * (1.0 - max((yhi - ylo) / max(yhi, 1e-6), sat)); // the scene's saturation, not the shoulder's
+	float3 h = lo + (yhi - lo) * ((c - clo) / range);
+	const float3 w = float3(0.2126, 0.7152, 0.0722);
+	h = min(h * min(dot(y, w) / max(dot(h, w), 1e-6), 1.0), max(yhi, cap));
+	return mix(y, h, s);
+}
+
+// shadeDisplay with the hue keep (strength L.bounce.w): the final pass and the hand.
+static inline float3 shadeDisplayFinal(float3 x, constant ShadeLook &L) {
+	float3 y = shadeDisplay(x, L);
+	if (L.bounce.w <= 0.0) return y;
+	return shadeHueKeep(max(shadeRows(L.gradeIn, max(x, 0.0)), 0.0), y, L.bounce.w, 1.0, shadeSceneSat(x));
+}
+
 // ---- (fantasy style) the scene grade: teal shadows, magenta midtones, gold highlights -------------------------------
 // The three-way split a painter works with: one colour for the darks, one for the mids, one for the lights. Teal in the
 // shadows, magenta through the midtones, gold in the highlights: the classic fairy-tale palette, and the one that makes
