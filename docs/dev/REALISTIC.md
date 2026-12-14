@@ -13,6 +13,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 3d | parallax occlusion mapping with the labPBR height, with its own shadows | done, seen and timed in the game |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
 | B | built-in materials: vanilla blocks shine without a pack (branch `realistic/builtin-materials`) | done, seen and timed in the game |
+| C | contact shadows and specular occlusion from the GTAO pass (branch `realistic/light`) | done, seen and timed in the game |
 | land | the phases above merged onto `main` (branch `realistic/land`, 2026-12-13) | built and checked offline; the in-game runs are owed (below) |
 
 ## Landing on `main` (branch `realistic/land`, 2026-12-13)
@@ -100,6 +101,29 @@ pass, no SSR).
   `mcopt.shade.pbr=false`): run `builtin2` 18.78 / 18.79 / 18.82 vs 17.35 / 17.33 / 17.32 ms, **+1.46 ms**: the PBR variant
   took the normal atlas' four RGSS taps on a flat 1x1 default and four for the specular map. Without any pack map the normal
   strength is now 0 and the specular map takes one tap: run `light1` **0.88 ms** (18.39 vs 17.51 ms medians).
+
+## Phase C: contact shadows and specular occlusion (`mcopt.shade.contactShadows`; with GTAO)
+
+- **Contact shadows** (`ao.metal aoContact`, in the GTAO pass at half resolution): from each depth pixel a short march toward
+  the sun or moon (`.length` 0.75 blocks, `.steps` 8 on ultra / 6 below, linear with the AO's per-pixel jitter) through this
+  frame's depth; a sample whose visible surface lies in front of the ray point by less than `.thickness` (0.35 blocks)
+  occludes it, darker the nearer the occluder (t^2). Off past `.maxDist` (48 blocks) and on faces turned from the light (the
+  shadow map's terminator). Filtered and accumulated with the AO (the history is RGBA16F now: AO, view depth, contact), read by
+  the next frame's terrain where the AO is accepted and multiplied into the sun's shadow (`ShadeLook.ao.y` = strength,
+  live 0..1, default as the AO's: Realistic or the quality preset up). What it adds: the small occluders the shadow map's
+  texels are too coarse for, grass blades and flowers on each other and on the ground, plants' feet, step lips.
+- **Specular occlusion** (`terrain_own.metal`, the labPBR / built-in specular): the environment reflection times Lagarde &
+  de Rousiers' fit, saturate((n.v + ao)^(2^(-16 alpha - 1)) - 1 + ao), with GTAO's ao; 1 without AO. Corners, caves and the
+  ground under trees reflect less sky. The screen reflections replace part of it afterwards with what is really there, so they
+  are not occluded twice. No key of its own: it is the AO's.
+- **Checks.** `validate.sh` now compiles `ao.metal` as `ShadeAo` assembles it (it was not covered: the first build of this
+  phase had a function used before its definition, and only the new line found it); `own/check` per variant; lightingcheck.
+- **Cost** (run `light1`, M4 Pro, AC, ultra, 3024x1964, DRS off, vanilla textures, the route, 3 alternated phases each): all on
+  18.75 / 18.39 / 18.35 ms, contact shadows off 18.43 / 18.37 / 18.30: **~0.02 ms**, within the noise. (Same run: the
+  built-in materials, now without normal-map taps and with one specular tap, 17.46 / 17.51 / 17.53 ms with
+  `mcopt.shade.pbr=false`: **0.88 ms**, down from 1.46.)
+- **Seen** (same run, `wxground` at 6000 and 11000, contact shadows on / off): the difference sits on the grass and flower
+  sprites (blades shading each other toward the low sun) and at plants' feet; subtle at full view, no streaks or halos.
 
 ## What phase 1 changed
 
