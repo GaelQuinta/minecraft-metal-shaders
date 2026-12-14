@@ -24,8 +24,9 @@
 //                          back to radiance by shadeWaterSceneRadiance); M2 HDR: pre-exposed linear radiance (MCOPT_HDR or
 //                          SHADE_HDR).
 //   texture(19) depthCopy  the depth attachment at the same moment (Depth32Float, reversed-Z).
-//   texture(20) waves      (SHADE_WAVE_BAKE) the baked wave field, RGBA16F SHADE_WAVE_BAKE_SIZE^2 mipmapped (slope xz, height, Laplacian)
+//   texture(20) waves      (SHADE_WAVE_BAKE) the baked wave field, RGBA16F SHADE_WAVE_BAKE_SIZE^2 mipmapped (slope xz, height, 0)
 //   texture(21) coarse     the SSR march's half-size nearest depth (R32F reversed-Z), made after the copy
+//   texture(22) detail     the fine waves (slope xz, height, Laplacian for Pixel only)
 //   buffer(23)  ShadeWaterParams (below). state.x == 1 only after this frame's copy: otherwise callers must not read the
 //                          copies (they are 1x1 dummies or last frame's).
 //   prev                   (M2 HDR, optional) last frame's finished HDR world (ShadeResources.prevScene: everything incl.
@@ -417,7 +418,7 @@ static inline float2 shadeWaterXZ(float2 rel, constant ShadeFrame &f) {
 
 // The baked waves (SHADE_WAVE_BAKE, mcopt.shade.waterBake): the same wave set with its wave vectors snapped to a lattice
 // over a SHADE_WAVE_TILE-block tile (so the field tiles), rendered once per frame into a mipmapped RGBA16F texture
-// (slope xz, height, Laplacian) by shade_water_bake_fs and sampled once per pixel with hardware mips + anisotropy instead
+// (slope xz, height, 0) by shade_water_bake_fs and sampled once per pixel with hardware mips + anisotropy instead
 // of evaluating 7 waves per pixel (the mips replace the footprint LOD: no shimmer far away).
 #define SHADE_WAVE_TILE 64.0
 constant int2 SHADE_WAVE_LATTICE[SHADE_WAVE_COUNT] = { // wave vector = 2 pi / tile * lattice (wavelengths 8.40 ... 0.62)
@@ -433,9 +434,12 @@ constant int3 SHADE_WAVE_EXTRA_LATTICE[SHADE_WAVE_EXTRA] = { // lattice x, z, am
 
 // speed: the time scale of the whole set (1 for the long waves; the detail layer runs faster, see
 // shade_water_bake_detail_fs), phase: added to every wave's phase. Every angular speed is rounded by shadeWaterOmega
-// (seamless clock wrap).
-static float2 shadeWavesTiled(float2 x, float t, float speed, float phase, thread float &height, bool extras = true) {
+// (seamless clock wrap). Specialize at compile time so only Pixel's detail bake accumulates curvature.
+template<bool pixelDetail = false>
+static float2 shadeWavesTiled(float2 x, float t, float speed, float phase, thread float &height, bool extras = true,
+                              thread float *lapOut = nullptr) {
 	float2 g = 0.0;
+	float lap = 0.0;
 	height = 0.0;
 	const float base = 6.2831853 / SHADE_WAVE_TILE;
 #ifdef SHADE_WATER_SMOOTH
@@ -460,6 +464,7 @@ static float2 shadeWavesTiled(float2 x, float t, float speed, float phase, threa
 		float s = sincos(th, c);
 		float e = float(exp2(half(s - 1.0) * 1.442695h));
 		g += dir * (a * k * c * e);
+		if (pixelDetail) lap += a * k * k * (c * c - s) * e;
 		height += a * e;
 		x -= dir * (c * e * a * 1.6);
 	}
@@ -473,8 +478,10 @@ static float2 shadeWavesTiled(float2 x, float t, float speed, float phase, threa
 		float s = sincos(th, c);
 		float e = float(exp2(half(s - 1.0) * 1.442695h));
 		g += kv * (a * c * e);
+		if (pixelDetail) lap += a * k * k * (c * c - s) * e;
 		height += a * e;
 	}
+	if (lapOut != nullptr) *lapOut = lap;
 	return g;
 }
 
@@ -503,11 +510,18 @@ fragment half4 shade_water_bake_detail_fs(float4 pos [[position]], constant Shad
 	float2 x = pos.xy * (SHADE_WAVE_TILE / float(SHADE_WATER_DETAIL_SIZE));
 	float height;
 #ifdef SHADE_WATER_DETAIL_EXTRAS
-	float2 g = shadeWavesTiled(x, shadeWaterTime(f), SHADE_WATER_DETAIL_SPEED, 2.4, height, true);
+	const bool extras = true;
 #else
-	float2 g = shadeWavesTiled(x, shadeWaterTime(f), SHADE_WATER_DETAIL_SPEED, 2.4, height, false);
+	const bool extras = false;
 #endif
+#if defined(SHADE_WATER_DETAIL) && !defined(SHADE_WATER_SMOOTH)
+	float lap;
+	float2 g = shadeWavesTiled<true>(x, shadeWaterTime(f), SHADE_WATER_DETAIL_SPEED, 2.4, height, extras, &lap);
+	return half4(half2(g), half(height), half(lap));
+#else
+	float2 g = shadeWavesTiled(x, shadeWaterTime(f), SHADE_WATER_DETAIL_SPEED, 2.4, height, extras);
 	return half4(half2(g), half(height), 0.0h);
+#endif
 }
 constexpr sampler shadeWaveSampler(filter::linear, mip_filter::linear, address::repeat, max_anisotropy(4));
 
@@ -2362,6 +2376,9 @@ static inline float shadeWaterOpen(float3 p, constant ShadeFrame &f, constant Sh
 #endif
 
 // ---- the surface ------------------------------------------------------------------------------------------------------------
+#if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_DYNLIGHT) && !defined(SHADE_LEAN_NODL)
+#define SHADE_WATER_DYNLIGHT
+#endif
 struct ShadeWaterIn {
 	float3 p;        // camera-relative position of the surface fragment
 	float3 nFace;    // geometric face normal, turned toward the camera ((FT2.11) on falling water's sides tilted by their ripples: shadeWaterFallNormal)
@@ -2376,6 +2393,12 @@ struct ShadeWaterIn {
 	                 // reflections, z its surroundings' share in them (the sky's shape in the place's light), w (FT2.11) moving water's look
 	                 // (mcopt.shade.water.falls, ShadeLook.bloom.w; 0 = FT2.10): ripples on falling water's sides, rougher streaky currents
 	float3 lit;      // light on an upward white surface (shadeLit(1, up, ...)): sun, sky and block light, radiance
+#ifdef SHADE_WATER_DYNLIGHT
+	constant ShadeDynLights *lights;
+	texture3d<half> lightVis;
+	uint2 lightMask; // top faces only, evaluated once the same normal as the sun glint is available
+	half blockLight;
+#endif
 	float4 dxz;      // screen derivatives of the position's xz (dfdx(p).xz, dfdy(p).xz): the baked waves' mip/anisotropy
 	float exposure;  // the exposure this frame is drawn with (M1: sf.time.z; M2 HDR: ShadeGpu.exposure.x)
 	float prevExposure; // M2 HDR: the exposure `prev` was drawn with (ShadeGpu.exposure.z); 0 = no prev (M1, first frame)
@@ -2730,6 +2753,40 @@ static inline float3 shadeWaterEndSky(float3 dir, float4 clip, constant ShadeFra
 }
 #endif
 
+#ifdef SHADE_WATER_DYNLIGHT
+// One pass over the cell, using dynlight.metal's attenuation and visibility. Weight the specular term per source:
+// the player's omnidirectional light sits at the eye, so a straight-down view gets water's 2% reflectance instead
+// of the boosted glint of a separate light. Keep this loop out of the registers of unlit water pixels.
+static SHADE_COLD float3 shadeWaterLights(constant ShadeDynLights &dl, texture3d<half> vis, uint2 mask, float3 p, half block,
+                                          float3 n, float3 V, thread float3 &spec) {
+	float m = 1.0 - saturate(dot(n, V));
+	float m2 = m * m;
+	float fres = 0.02 + 0.98 * m2 * m2 * m;
+	const float shininess = 160.0;
+	const float norm = (shininess + 8.0) * (1.0 / 8.0);
+	float3 diffuse = 0.0, glint = 0.0;
+	for (uint word = 0u; word < 2u; ++word) {
+		uint bits = mask[word];
+		while (bits != 0u) {
+			constant ShadeDynLight &light = dl.lights[32u * word + ctz(bits)];
+			bits &= bits - 1u;
+			float3 l;
+			float d;
+			float3 c = shadeDlOne(dl, light, p, n, false, vis, l, d);
+			if (all(c == 0.0)) continue; // outside its reach shadeDlOne leaves l unset
+			diffuse += c;
+			float3 h = l + V;
+			h *= rsqrt(max(dot(h, h), 1e-8));
+			float weight = light.shape.y > 0.5 ? fres : 0.25 + 3.0 * fres;
+			glint += c * (light.color.w * norm * pow(saturate(dot(n, h)), shininess) * weight);
+		}
+	}
+	float k = dl.params.y * (1.0 - 0.5 * shadeDlCurve(float(block)));
+	spec = glint * (k * dl.params.z);
+	return diffuse * k;
+}
+#endif
+
 // Water seen from above (or a side face): reflection (SSR over the sky, sun glint), refraction of the bottom, absorption and
 // in-scattering along the path through the water, caustics on the bottom, shoreline foam. Composites what is behind the
 // water itself (draw with alpha 1). Radiance before exposure, without air fog between the camera and the surface.
@@ -2755,12 +2812,15 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #endif
 	if (top) {
 		n = shadeWaterNormal(w, f, wp, waves, height, pattern);
-#if defined(SHADE_WEATHER) && defined(SHADE_RIPPLES)
+#if defined(SHADE_WEATHER) && defined(SHADE_RIPPLES) && !defined(SHADE_LEAN_DRY)
 		// M3 weather: raindrop rings on water under open sky (weather_surface.metal), faded out where they would alias
 		if (wp.state.z > 0.02 && w.sky > 0.95h) {
+			// ShadeWeather.packLine: bit 13 distinguishes an explicit 0% from older frames without the slider.
+			uint wx = uint(f.wxLine.w);
+			float wxRipples = (wx & 8192u) != 0u ? float((wx >> 6u) & 127u) * 0.01 : 1.0;
 			float rf = 1.0 - smoothstep(0.03, 0.06, w.footprint);
-			if (rf > 0.0) {
-				float2 rs = shadeWxRipples(shadeWxXZ(w.p.xz, f), f.sunPath.w, min(wp.state.z * 1.1, 1.0), w.footprint) * (rf * 1.4);
+			if (wxRipples > 0.005 && rf > 0.0) {
+				float2 rs = shadeWxRipples(shadeWxXZ(w.p.xz, f), f.sunPath.w, min(wp.state.z * 1.1, 1.0), w.footprint) * (rf * 1.4 * wxRipples);
 				n = normalize(n + float3(-rs.x, 0.0, -rs.y));
 			}
 		}
@@ -2778,6 +2838,13 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		}
 #endif
 	}
+#ifdef SHADE_WATER_DYNLIGHT
+	float3 dlSpec = 0.0;
+	if ((w.lightMask.x | w.lightMask.y) != 0u) {
+		w.lit += f.ambientBlock.xyz * shadeWaterLights(*w.lights, w.lightVis, w.lightMask, w.p, w.blockLight, n, -v, dlSpec);
+		dlSpec *= f.ambientBlock.xyz;
+	}
+#endif
 	float cosV = max(dot(-v, n), 0.02);
 #ifdef SHADE_WATER_SWELL
 	if (cosV0 > 0.0) {
@@ -3306,6 +3373,9 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			color = mix(color, w.lit * 0.5, foam * (w.look != nullptr ? 0.3 * w.look->user1.z : 0.3)); // (1.1) user1.z: foam
 		}
 	}
+#endif
+#ifdef SHADE_WATER_DYNLIGHT
+	color += dlSpec;
 #endif
 	return color;
 }

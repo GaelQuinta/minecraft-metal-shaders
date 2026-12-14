@@ -58,8 +58,9 @@ import mcopt.metal.shade.ShadeMsl;
  * <li>{@code mcopt.shade.snowLine} (2026-10-11, true): snow cover only above the camera biome's snow line, rain's wetness and
  * puddles only below it ({@link #SNOW_LINE}); false = M3's look (the whole terrain takes what falls at the camera). (1.1) live
  * (the shaders gate it by a bit of ShadeFrame.wxLine).</li>
- * <li>{@code mcopt.shade.rainSlant} (true): rain leans with the wind (more in thunderstorms). (1.1) live off: the slanted
- * vertex stage is compiled at startup only while it is on there; off then leaves the rain upright (slant 0).</li>
+ * <li>{@code mcopt.shade.rainSlant} (true, live): rain leans with the wind (more in thunderstorms).</li>
+ * <li>Live rain options: {@code mcopt.shade.user.rainStyle} (soft, classic, detailed, off), {@code rainSplashes}
+ * (50 percent of ground splashes) and {@code rainRipples} (35 percent ring strength on puddles and water).</li>
  * <li>{@code mcopt.shade.lightning} (true): bolts light the scene and the sky, and glow (the game's "Hide Lightning Flashes"
  * option turns the flash light off). (1.1) live off: no flash light (the code stays compiled; the bolts still glow).</li>
  * <li>{@code mcopt.shade.colorShadows} (true) and {@code mcopt.shade.colorShadowRes} (1024; 2048 on ultra): coloured light
@@ -298,9 +299,26 @@ public final class ShadeWeather {
 		return Live.b("mcopt.shade.snowLine", SNOW_LINE);
 	}
 
-	/** (1.1) live off: mcopt.shade.rainSlant (the slanted rain stage exists only when it was on at startup, SLANT). */
+	/** The weather vertex stage always reads the packed slant, even if it was zero at startup. */
 	static boolean rainSlant() {
-		return SLANT && Live.b("mcopt.shade.rainSlant", true);
+		return Live.b("mcopt.shade.rainSlant", true);
+	}
+
+	private static int rainStyle() {
+		return switch (Live.s("mcopt.shade.user.rainStyle", "soft")) {
+			case "classic" -> 1;
+			case "detailed" -> 2;
+			case "off" -> 3;
+			default -> 0;
+		};
+	}
+
+	public static boolean hideRainColumns() {
+		return ON && rainStyle() == 3;
+	}
+
+	public static int rainSplashesPct() {
+		return Math.clamp(Live.i("mcopt.shade.user.rainSplashes", 50), 0, 100);
 	}
 
 	/** (1.1) live off: mcopt.shade.lightning, the flash light (its code compiled only when it was on at startup, LIGHTNING). */
@@ -408,11 +426,17 @@ public final class ShadeWeather {
 	 * 4 = (2026-10-12) mcopt.shade.wetVegLight (true, read every frame): grass and leaves darken a third as much when wet (water
 	 * beads on blades; porous stone, dirt and wood keep the full darkening); 8 = (2026-10-12) mcopt.shade.wetVegPuddles (true, read
 	 * every frame): grass tops hold about a third of the puddles, shallower (blades stand out of the water: x0.7).
+	 * Bits 4..5 select falling rain, 6..12 are ripple strength in percent. Bit 13 distinguishes a live zero from older
+	 * fixtures (detailed rain, full ripples). All 14 bits are exact in the existing float.
 	 */
 	public static void packLine(ByteBuffer b, int at) {
 		boolean on = ON && snowLine(); // (1.1) live
 		int bits = (on ? 1 : 0) | (flag("mcopt.shade.wetWalls", true) ? 2 : 0) | (flag("mcopt.shade.wetVegLight", true) ? 4 : 0)
 			| (flag("mcopt.shade.wetVegPuddles", true) ? 8 : 0);
+		if (ON) {
+			int rainRipplesPct = Math.clamp(Live.i("mcopt.shade.user.rainRipples", 35), 0, 100);
+			bits |= (rainStyle() << 4) | (rainRipplesPct << 6) | 8192;
+		}
 		put4(b, at, on ? snowFloor : -1e4f, on ? rainTop : 1e4f, LINE_BAND, bits);
 	}
 
