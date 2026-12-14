@@ -55,7 +55,8 @@ static inline bool aoPlane(uint2 pos, constant AoParams &a, depth2d<float> depth
 	float4 base = a.inverseVP * float4(ndc, 0.0, 1.0);
 	p.depthScale = a.inverseVP[2].w;
 	p.z = 1.0 / max(base.w + d * p.depthScale, 1e-5);
-	if (p.z > 128.0) return false;
+	// A rejected pixel also skips eye reconstruction in cortao_fs (packed surface = 0).
+	if (p.z > 128.0 || abs(p.depthScale) < 1e-8) return false;
 	p.eye = a.inverseVP[2].xyz / p.depthScale;
 	p.ray = base.xyz - base.w * p.eye;
 	p.reciprocal = float3(base.w, a.inverseVP[0].w * scale.x, a.inverseVP[1].w * scale.y);

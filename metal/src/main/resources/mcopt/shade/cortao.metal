@@ -122,11 +122,11 @@ static inline float coLoss(constant AoParams &a, texture2d<uint> data, texture2d
 	float radius = min(1.75, 48.0 * pixel);
 	float3 right = coTangent(view, 2.0 * M_PI_F * fract(noise + a.sampling.x));
 	float3 up = cross(view, right);
-	// Project the view-facing disk via the dual basis of the reconstruction rays.
+	// All three dual basis vectors share the same signed determinant.
 	float3 dz = cross(dx, dy);
-	dz /= dot(dz, ray);
-	float3x3 project = transpose(float3x3(cross(dy, ray) / dot(dx, cross(dy, ray)),
-		cross(ray, dx) / dot(dy, cross(ray, dx)), dz));
+	float det = dot(dz, ray);
+	if (abs(det) < 1e-20) return 0.0;
+	float3x3 project = transpose(float3x3(cross(dy, ray), cross(ray, dx), dz)) * (1.0 / det);
 	float3 dr = (project * right) * radius;
 	float3 du = (project * up) * radius;
 	float3 centre = ray * z + n * (0.35 * pixel);

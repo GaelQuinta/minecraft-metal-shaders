@@ -178,7 +178,7 @@ public final class ShadeOptions {
 			pct("mcopt.shade.ao.strength", "Intensidad de oclusión", "AO strength",
 				"Cuánto se oscurecen las esquinas. No cambia la luz directa del sol.",
 				"How much corners darken. Direct sunlight stays the same.", 0, 200, 100),
-			pct("mcopt.shade.ao.blockLight", "Oclusión de luz de bloques", "Block light occlusion",
+			pct("mcopt.shade.ao.blockLight", "AO en luz de bloques", "Block light occlusion",
 				"Parte de la luz de antorchas y otros bloques que se oscurece en las esquinas.",
 				"How much light from torches and other blocks darkens in corners.", 0, 100, 50),
 			choice("mcopt.shade.ao.quality", "Calidad de oclusión", "AO quality",

@@ -517,30 +517,34 @@ id<MTLTexture> mc_shade_ao_texture(Ctx *ctx, int w, int h, int table) {
 
 // executeSolid and classic transparency can share a logical pass. Store opaque depth and restore
 // the attachments for subsequent draws, just as for the opaque GI resolve.
-int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> depth,
+int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> scene, id<MTLTexture> depth,
                 id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
                 id<MTLComputePipelineState> bake, id<MTLTexture> table, const void *params, int size) {
-	if (!enc->render || enc->depth != depth || !depth || depth.storageMode == MTLStorageModeMemoryless) return 0;
-	if (pre) {
-		id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
-		c.label = @"mcopt shade: CORTAO prepass";
-		if (bake) {
-			[c setComputePipelineState:bake];
-			[c setTexture:table atIndex:0];
-			[c dispatchThreads:MTLSizeMake(table.width, table.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+	@autoreleasepool {
+		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
+		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
+		    enc->depth != depth || depth.textureType != MTLTextureType2D || !(depth.usage & MTLTextureUsageShaderRead)) return 0;
+		if (pre) {
+			id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+			c.label = @"mcopt shade: CORTAO prepass";
+			if (bake) {
+				[c setComputePipelineState:bake];
+				[c setTexture:table atIndex:0];
+				[c dispatchThreads:MTLSizeMake(table.width, table.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+			}
+			[c setComputePipelineState:pre];
+			[c setTexture:depth atIndex:0];
+			[c setTexture:data atIndex:1];
+			[c setBytes:params length:size atIndex:0];
+			[c dispatchThreads:MTLSizeMake(data.width, data.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+			[c endEncoding];
 		}
-		[c setComputePipelineState:pre];
-		[c setTexture:depth atIndex:0];
-		[c setTexture:data atIndex:1];
-		[c setBytes:params length:size atIndex:0];
-		[c dispatchThreads:MTLSizeMake(data.width, data.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
-		[c endEncoding];
+		id<MTLTexture> inputs[] = {pre ? data : depth, history, table};
+		encodeFullscreenPass(enc, pipeline, target, 0, inputs, pre ? 3 : 2, params, size, 0, "mcopt shade: AO");
+		mc_reopen_why = "after AO";
+		mc_render_reopen(enc);
+		return 1;
 	}
-	id<MTLTexture> inputs[] = {pre ? data : depth, history, table};
-	encodeFullscreenPass(enc, pipeline, target, 0, inputs, pre ? 3 : 2, params, size, 0, "mcopt shade: AO");
-	mc_reopen_why = "after AO";
-	mc_render_reopen(enc);
-	return 1;
 }
 
 void mc_shade_pass(Enc *enc, id<MTLRenderPipelineState> pso, id<MTLTexture> target, int load, id<MTLTexture> const *textures, int count,

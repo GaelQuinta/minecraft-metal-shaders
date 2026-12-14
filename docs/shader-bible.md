@@ -82,6 +82,7 @@ of fighting it.
     - Photon @ `26c2906e` (MIT, minus the exclusions in §8);
     - Spectrum (MIT);
     - SE Natural Bloom & Dirty Lens and SEGI (MIT);
+    - CORTAO (MIT, `theagentd/CORTAO` `420b168`, [`LICENSES/MIT-CORTAO.txt`](../LICENSES/MIT-CORTAO.txt))
     - MJP's Catmull-Rom gist (MIT);
     - AMD FidelityFX (MIT; verify the LICENSE before use).
 
@@ -2091,6 +2092,7 @@ function body come from a pack? If yes, which license and which file?"
 | **Spectrum** (`work/packs/spectrum/`) | MIT, "Copyright (c) 2017-2018 Jacob Eriksson" (checked) | `include/color/display_transform/*` (an alternative display transform for a future "Natural" variant), `program/histogram.glsl` + `autoexposure.glsl`, `include/fragment/waterCaustics.fsh`, `program/rsmCompute.glsl` / `rsmFilterIteration.glsl` | the **Dave Hoskins hash** at `include/utility/noise.glsl:74` (CC-BY-SA); check each file's header before adapting | `Portions adapted from Spectrum by Jacob Eriksson (Zombye), MIT License.` |
 | **SE Natural Bloom & Dirty Lens** (`work/packs/seus/SE-Natural-Bloom-Dirty-Lens/`) | MIT, "Copyright (c) 2019 sonicether" (checked) | the composite maths of `Assets/SE Natural Bloom/Shaders/SENaturalBloomAndDirtyLens.shader` (lerp composite, i^s spectrum, fog-bloom bell + fog fix) → E19 | lens-dirt PNGs: allowed, but we generate our own | `Bloom composite adapted from SE Natural Bloom & Dirty Lens (c) 2019 sonicether, MIT License.` |
 | **SEGI** (`work/packs/seus/SEGI/`) | MIT, "Copyright (c) 2017 sonicether" (checked) | cone-trace loop, temporal blend with world-position rejection, depth+normal bilateral blur/upsample, voxel feedback bounce → E09-U | – | `Portions adapted from SEGI (c) 2017 sonicether, MIT License.` |
+| **CORTAO** (`theagentd/CORTAO` at `420b168`) | MIT, "Copyright (c) 2026 Daniel Isheden" | Screen-space ambient occlusion in `cortao.metal` | – | Keep the source credit, `NOTICE` and [`LICENSES/MIT-CORTAO.txt`](../LICENSES/MIT-CORTAO.txt) |
 | **Metallum (Sergey fork)** (`work/community/metallum-sergey/`) | MIT text, but the copyright line reads "Copyright (c) Microsoft Corporation" (an unedited template, checked) | `MetallumPresent.metal` headroom mapping (E23), `MetallumEntityMotion.metal` (E17), `MetallumHdrEffects.metal` histogram ideas | none known; **ambiguity:** the stated holder is wrong | Keep the LICENSE text verbatim and credit "Metallum contributors (kokodio/metallum, SergeyWithNormalName/metallum)" (critique §2.9) |
 | **minecraft-metal-renderer** (Kausik-Velaga) | MIT, "Copyright (c) 2026 Minecraft Metal Renderer contributors" (checked) | little of value for shading (`native/shaders/presentation.metal`) | – | standard MIT notice |
 | **MJP Catmull-Rom 5-tap** (gist referenced at Photon `include/utility/bicubic.glsl:50`) | MIT (as stated in the source comment) | TAAU history sampling (E18) | – | `Catmull-Rom sampling after Matt Pettineo (MJP), MIT.` |

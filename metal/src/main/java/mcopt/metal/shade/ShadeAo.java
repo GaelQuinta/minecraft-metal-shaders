@@ -28,7 +28,7 @@ final class ShadeAo {
 	private static boolean baked, debug;
 	private static int read, width, height, liveW, liveH, lastFrame;
 	private static double x, y, z;
-	private static boolean pending, valid, failed, logged;
+	private static boolean pending, valid, bound, failed, logged;
 	/** The reader raises visibility to this power at 100%. Ambient and fill are a small share of daylight, so the
 	 * physically scaled visibility barely shows; squared, creases read at normal viewing size. */
 	static final float EXPONENT = 2f;
@@ -63,16 +63,12 @@ final class ShadeAo {
 	static void begin(boolean active, boolean sameWorld, int w, int h, ShadeFrame f) {
 		pending = active && !failed;
 		if (!pending) debug = false;
-		if (!pending) {
-			if (valid) ShadeRender.resource(17, 0);
-			valid = false;
-			return;
-		}
-		int aw = (w + 1) / 2, ah = (h + 1) / 2;
-		valid &= sameWorld && width == aw && height == ah && lastFrame + 1 == f.frameIndex
+		valid &= pending && sameWorld && width == (w + 1) / 2 && height == (h + 1) / 2 && lastFrame + 1 == f.frameIndex
 			&& Math.abs(f.cameraX - x) + Math.abs(f.cameraY - y) + Math.abs(f.cameraZ - z) <= 8;
 		if (!valid) {
-			ShadeRender.resource(17, 0);
+			// A quality change can invalidate history before PTGI takes over. The ring still carries its binding.
+			if (bound) ShadeRender.resource(17, 0);
+			bound = false;
 			return;
 		}
 		// Previous live fraction of the allocation, two UNORM12 values exact in one float. Resizing
@@ -85,6 +81,7 @@ final class ShadeAo {
 		look.putFloat(ShadeLook.DIM_TINT + 4, EXPONENT * strength); // 100% = visibility squared
 		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight);
 		ShadeRender.resource(17, HISTORY[read]);
+		bound = true;
 	}
 
 	static boolean pending() {
@@ -138,7 +135,7 @@ final class ShadeAo {
 			PARAMS.putFloat(liveWidth).putFloat(liveHeight).putFloat(valid ? liveW : 0).putFloat(valid ? liveH : 0);
 			PARAMS.putFloat(phase * 0.618034f % 1f).putFloat(phase * 0.414214f % 1f).putFloat(phase).putFloat(tier);
 			PARAMS.flip();
-			if (ShadeNative.ao(enc, cortao, HISTORY[1 - read], depth, HISTORY[read],
+			if (ShadeNative.ao(enc, cortao, HISTORY[1 - read], ShadePost.sceneTexture(), depth, HISTORY[read],
 				prepass, surface, baked ? 0 : bake, table, MemoryUtil.memAddress(PARAMS), PARAMS.remaining()) == 0) return;
 			baked = true;
 			MetalBridge.restorePass(encoder);
