@@ -12,6 +12,7 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 | 3c | smooth shading of the natural terrain (corner normals in the quad records, vanilla's cube AO out on the slopes) | done, seen and timed in the game; only with 3b, so off with it |
 | 3d | parallax occlusion mapping with the labPBR height, with its own shadows | done, seen and timed in the game |
 | 4 | hardware ray tracing on Ultra (spike first) | open |
+| B | built-in materials: vanilla blocks shine without a pack (branch `realistic/builtin-materials`) | done, seen and timed in the game |
 | land | the phases above merged onto `main` (branch `realistic/land`, 2026-12-13) | built and checked offline; the in-game runs are owed (below) |
 
 ## Landing on `main` (branch `realistic/land`, 2026-12-13)
@@ -69,6 +70,36 @@ its earlier 0.85-1.14 ms were the ground pose and the spin, and phase 3d's own r
 
 Still owed in the game: the looks (variant shots), one run with `--resourcepack none`, one with path tracing on (no AO
 pass, no SSR).
+
+## Phase B: built-in materials (`mcopt.shade.pbr.builtin`; live)
+
+- **Why.** Complementary's signature (shader bible E12; pack comparison, tier 1 item 2): without a labPBR pack the whole PBR
+  path stayed off, so polished stone, metal blocks and gems were as matte as dirt. Most players have no labPBR pack.
+- **What.** When the block atlas' PBR maps are built (`ShadePbr.frame`), every sprite of a block whose surface class should
+  shine gets a specular map made from its own texture, wherever the pack has none (a pack's map wins, sprite by sprite).
+  The classes are `ShadeGiSurfaces`' table, the one path tracing reads: polished stones, quartz, glazed terracotta, iron,
+  gold, copper with its oxidation stages and wax, netherite, diamond, emerald, obsidian, amethyst. Water, ice and glass get
+  none (translucent, reflections of their own); terracotta, concrete and mud stay matte, as the table says.
+- **The bake** (`BuiltinSpecular`, game-free): R smoothness = the class' 1 - roughness, moved by each texel's luminance against
+  the sprite's mean (at most +0.08 for brighter texels, -0.20 for cracks, seams and rivets); G linear F0 x 255, labPBR's ids
+  for iron 230 / gold 231 / copper 234 (the albedo as F0 unless `mcopt.shade.pbr.metals`), 255 for netherite and weathered
+  copper; B porosity 8 / 64 for the polished dielectrics (they barely darken in the rain), 0 for metals; A no emission.
+  Without a pack: 117 sprites in 67 ms on the render thread at the atlas' (re)load.
+- **Downstream, unchanged:** the GGX sun highlight, environment and cloud reflections, #110's SSR where compiled in, the
+  Realistic style's porosity. Without the pack's normal maps the normal strength is 0 (no taps) and the specular map takes
+  one tap (`ShadePbr.builtinOnly`, `ShadeLook.pbr3.w`); POM needs the pack's normals (`ShadePbr.packNormals`).
+- **Default:** from the quality preset up (`ShadePbr.builtinDefault`). Off while path tracing is enabled: its own built-in
+  materials and highlights read the same table, and a raster highlight on top would count the sun twice. Menu: "Built-in
+  materials" under PBR.
+- **Seen** (run `builtin2`, vanilla textures, ultra: a wall of ten materials and a polished andesite floor built over the
+  torch field and taken down afterwards; noon, 10500, a grazing view along the wall): the floor takes the sky's sheen
+  toward the horizon, obsidian a glassy sheen, glazed terracotta and diamond a bright gloss; iron, gold and copper turn darker
+  and reflect the sky instead of showing a diffuse colour (metals have none). Seen straight on in side light the difference is
+  small; at grazing angles it is the look.
+- **Cost** (M4 Pro, AC, ultra, 3024x1964, DRS off, vanilla textures, the route, 3 alternated phases each, against
+  `mcopt.shade.pbr=false`): run `builtin2` 18.78 / 18.79 / 18.82 vs 17.35 / 17.33 / 17.32 ms, **+1.46 ms**: the PBR variant
+  took the normal atlas' four RGSS taps on a flat 1x1 default and four for the specular map. Without any pack map the normal
+  strength is now 0 and the specular map takes one tap: run `light1` **0.88 ms** (18.39 vs 17.51 ms medians).
 
 ## What phase 1 changed
 
