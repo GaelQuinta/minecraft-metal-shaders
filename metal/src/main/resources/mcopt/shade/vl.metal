@@ -395,6 +395,12 @@ kernel void vl_shade_grid(uint3 tid [[thread_position_in_grid]], uint ltid [[thr
 			float3 m2 = float3(f.shadowViewProj[1][0][2], f.shadowViewProj[1][1][2], f.shadowViewProj[1][2][2]);
 			float zB = 1.0 / max(length(m2), 1e-6), dmax = p.air7.y;
 			float3 colY = f.shadowViewProj[1][1].xyz;
+			// A grazing ray can hit a neighbouring terrace well within dmax. Start the column
+			// above those steps and ease in the first block of cover. Redistributing the taps
+			// keeps a probe in low oak crowns (~3.3 blocks), below the taller ones at ~6 and ~10.
+			float low = 1.0 - smoothstep(0.12, 0.28, f.lightDirWorld.y);
+			float minHeight = 2.25 + 0.25 * low;
+			lo = max(lo, minHeight);
 			for (int i = 0; i < cols; i++) {
 				float3 hBase = hC;
 				if (cols > 1) {
@@ -405,8 +411,12 @@ kernel void vl_shade_grid(uint3 tid [[thread_position_in_grid]], uint ltid [[thr
 				float col = 1.0;
 				for (int j = 0; j < taps && col > 0.02; j++) {
 					float s = float(j) / float(taps - 1);
-					float3 hq = hBase + colY * (lo + s * s * (up - lo));
-					col = min(col, dmax > 0.0 ? vlGridTapNearClip(hq, map, zB, dmax) : vlGridTapClip(hq, map));
+					float height = lo + s * s * (up - lo);
+					if (height <= minHeight) continue;
+					float3 hq = hBase + colY * height;
+					float sunlit = dmax > 0.0 ? vlGridTapNearClip(hq, map, zB, dmax) : vlGridTapClip(hq, map);
+					float overhead = smoothstep(minHeight, minHeight + 1.0 + 0.5 * low, height);
+					col = min(col, 1.0 - overhead * (1.0 - sunlit));
 				}
 				open += col;
 			}

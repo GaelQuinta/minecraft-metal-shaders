@@ -134,6 +134,9 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+#if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
+	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
+#endif
 #ifdef SHADE_COLOR_LIGHT
 	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
 #endif
@@ -1111,6 +1114,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	half amax = max(max(a.x, a.y), a.z);
 	bool thin = amax < 0.9h; // crossed plants and other slanted cutouts
 	if (!thin) n = half3(a.x == amax ? sign(n.x) : 0.0h, a.x != amax && a.y == amax ? sign(n.y) : 0.0h, a.x != amax && a.y != amax ? sign(n.z) : 0.0h);
+#if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
+	// The 0.9 axis snap can turn just one triangle of a stream flat. Use the unsnapped
+	// quad normal for the whole current, including the shadow, wave and Fresnel decisions.
+	if (waterFull && waterSprite == 2 && any(in.flowNormal != half3(0.0h))) {
+		n = in.flowNormal;
+		thin = false; // keep the same translucent-light receiver on both triangles too
+	}
+#endif
 	// outside the overworld: vanilla's lightmapped colour, unless the dims module (M3, shade_dims.metal) lights it below
 #ifdef SHADE_LEAN_OW
 	const bool dims = false;
@@ -1375,9 +1386,6 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			}
 #endif
 		}
-#endif
-#if defined(SHADE_WAVE_BAKE) && !defined(SHADE_LEAN_NOFALLS)
-		if (shadeWaterIsFall(float(n.y), sl.bloom.w, wp)) wi.nFace = shadeWaterFallNormal(wi, sf, waterWaves);
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.

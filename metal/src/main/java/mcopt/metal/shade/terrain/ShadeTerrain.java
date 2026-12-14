@@ -170,7 +170,7 @@ public final class ShadeTerrain {
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		int key = (opaqueBits & 255) | (translucentBits & 255) << 8 | (opaque != 0 ? 1 << 16 : 0)
+		int key = (opaqueBits & 255) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
@@ -238,6 +238,13 @@ public final class ShadeTerrain {
 		return d > 0f ? Math.max(d, 32f) : 0f;
 	}
 
+	// The translucent byte in the pipeline key also selects own_vs' quad normals. Pass the same
+	// byte to prewarm: the library being prepared need not be this frame's variant.
+	private static int translucentTag(int bits) {
+		if (!mcopt.metal.shade.water.ShadeWater.MODULE) bits |= ShadeMsl.LEAN_NOFALLS;
+		return (bits & 255) << 8;
+	}
+
 	// Live variants that can wait for background compilation. A missing water-off stage keeps the full water
 	// shader. A missing AO stage keeps ordinary lighting until its library and the layouts seen so far are ready.
 	private static final java.util.Set<Integer> VARIANT_READY = ConcurrentHashMap.newKeySet(), VARIANT_STARTED = ConcurrentHashMap.newKeySet();
@@ -257,7 +264,7 @@ public final class ShadeTerrain {
 				if (lib == null || lib == 0) return; // (failed: the variant without stays)
 				Runnable task = () -> {
 					try {
-						int n = (int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 : 0, ShadeConfig.HDR ? 1 : 0);
+						int n = (int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(bits) : 0, ShadeConfig.HDR ? 1 : 0);
 						if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: " + (translucent ? "water-off" : "AO") + " variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
@@ -317,7 +324,7 @@ public final class ShadeTerrain {
 			return false;
 		}
 		if (generation != giGeneration) return false;
-		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join());
+		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join(), translucentTag(translucentBits));
 		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
 		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
 		return false;
@@ -426,7 +433,7 @@ public final class ShadeTerrain {
 	 * Metal's cache cold 20 to 52 of them, 1 to 8 s of hitches). A layout the plain stage never met still builds its plain
 	 * capture twin in the frame that first needs it. With the warm-up's test switch off (GiWarmUp), true at once, as before.
 	 */
-	private static boolean giPipelinesReady(long opaque, long translucent) {
+	private static boolean giPipelinesReady(long opaque, long translucent, int tag) {
 		boolean gate = mcopt.metal.shade.GiWarmUp.terrainGate();
 		if (gate != giDeferSet && shadeGiDefer != null) {
 			try {
@@ -476,7 +483,7 @@ public final class ShadeTerrain {
 					if (generation != giGeneration) return;
 					built += (int) shadePrewarmGi.invokeExact(own, opaque, 2);
 					if (generation != giGeneration) return;
-					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 2);
+					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 2 | tag);
 				} catch (Throwable t) {
 					System.out.println("[mcopt] shade: own terrain's path-tracing pipelines not prebuilt: " + t);
 				} finally {
@@ -493,7 +500,7 @@ public final class ShadeTerrain {
 					if (generation != giGeneration) return;
 					try {
 						long t1 = System.nanoTime();
-						int more = (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 4);
+						int more = (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 4 | tag);
 						if (mcopt.metal.shade.GiWarmUp.detailLog()) System.out.println(String.format("[mcopt] shade: own terrain's path-tracing pipelines, their combinations for %d layouts met: %d in %.1f s",
 							round, more, (System.nanoTime() - t1) / 1e9));
 					} catch (Throwable t) {
@@ -713,7 +720,7 @@ public final class ShadeTerrain {
 				Runnable task = () -> {
 					try {
 						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration)))
-							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 : 0, ShadeConfig.HDR ? 1 : 0));
+							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(e.getKey()) : 0, ShadeConfig.HDR ? 1 : 0));
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}

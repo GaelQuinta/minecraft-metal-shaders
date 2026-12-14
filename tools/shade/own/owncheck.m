@@ -26,6 +26,7 @@ static id<MTLFunction> fnc(NSString *name, MTLFunctionConstantValues *cv) { retu
 
 // (1.2.7) the shaded library's pipelines: every opaque kind's own_vs has F_SWAY (the cutout ones wave), as mcown.m ownSwayKind
 static int gShade;
+static bool gFlow;
 
 // ownStage's constants for kind (vertex 1: own_vs, 0: the fragment stage)
 static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) {
@@ -50,6 +51,7 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	[cv setConstantValue:&fogvertT type:MTLDataTypeBool atIndex:20];
 	if (group) [cv setConstantValue:&group type:MTLDataTypeBool atIndex:25];
 	if (vertex == 1 && gShade && frag != 3) { bool t = true; [cv setConstantValue:&t type:MTLDataTypeBool atIndex:26]; }
+	if (vertex == 1 && translucent && gFlow) [cv setConstantValue:&gFlow type:MTLDataTypeBool atIndex:27];
 	if (vertex) {
 		bool cmp = true, fatv = false, clipv = false, tr = translucent != 0;
 		[cv setConstantValue:&cmp type:MTLDataTypeBool atIndex:1];
@@ -211,6 +213,7 @@ int main(int argc, const char **argv) {
 			double fms = -[t1 timeIntervalSinceNow] * 1000;
 			bool translucent = strstr(argv[a], "_t_") != NULL;
 			bool wpre = translucent && [fragLib.functionNames containsObject:@"shade_own_wpre_fs"];  // (as mcown.m mco_draw asks)
+			gFlow = wpre && ![fsrc containsString:@"#define SHADE_LEAN_NOFALLS"];
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
