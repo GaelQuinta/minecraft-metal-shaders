@@ -50,7 +50,7 @@ public final class Shade {
 	 * or p/b/q/u): render scale and dynamic resolution (TAAU), HDR format, bloom levels, volumetric light resolution and
 	 * steps, SSR steps, shadow map size. Default {@link #PRESET_DEFAULT}; unknown names fall back to it.
 	 */
-	public static final String PRESET_DEFAULT = "balanced";
+	public static final String PRESET_DEFAULT = ENABLED && mcopt.metal.Profile.smallGpu() ? "performance" : "balanced";
 	public static final int TIER = tier(System.getProperty("mcopt.shade.preset", PRESET_DEFAULT));
 	public static final String PRESET = new String[] {"performance", "balanced", "quality", "ultra"}[TIER];
 

@@ -287,6 +287,23 @@ fragment FogMarchOut fog_march(FogOut in [[stage_in]], constant ShadeFrame &f [[
 	// read as a property of the player's altitude: a hillside above the eye got `pAbs.y < groundY` on every sample of a ray aimed
 	// at it and so no fog at all, while the valley below got a full bank, and the sky used a third anchor at sea level.
 	// Four taps in a cross once per fog texel, cheap.
+	// --- where the ray meets the band ----------------------------------------------------------------------------------------
+	// Test slab intersection BEFORE the 4 valley depth probes so rays that miss the fog band exit with zero extra fetches.
+	float eyeY = eyeAbs.y;
+	float yLo = p.base.x, yHi = p.base.x + p.base.y;
+	float dy = dir.y;
+	float ta = t0, tb = tEnd;
+	if (abs(dy) < 1e-6) {
+		if (eyeY < yLo || eyeY > yHi) tb = ta;
+	} else {
+		float t1 = (yLo - eyeY) / dy, t2 = (yHi - eyeY) / dy;
+		ta = max(min(t1, t2), t0);
+		tb = min(max(t1, t2), tEnd);
+	}
+	if (tb <= ta) {
+		o.light = half4(0.0h, 0.0h, 0.0h, 1.0h);
+		return o;
+	}
 	float2 uv0 = (float2(fpx) + 0.5) / p.size.zw;
 	float2 liveToDepth = p.size.zw / max(float2(depth.get_width(), depth.get_height()), float2(1.0));
 	float groundY = eyeAbs.y + dir.y * tEnd; // where this ray stops (the surface, or the march's end for the sky)
@@ -308,24 +325,6 @@ fragment FogMarchOut fog_march(FogOut in [[stage_in]], constant ShadeFrame &f [[
 			// hollows gather it: this ground below its surroundings by up to 24 blocks is up to 2x as thick
 			valley = 1.0 + saturate((surround - groundY) / 24.0);
 		}
-	}
-	// --- where the ray meets the band ----------------------------------------------------------------------------------------
-	// One slab for the whole world: the same air looking up at the sky and down at a lake, so there is no seam at the horizon and
-	// nothing here depends on the camera's altitude beyond the ordinary integral along the ray.
-	float eyeY = eyeAbs.y;
-	float yLo = p.base.x, yHi = p.base.x + p.base.y;
-	float dy = dir.y;
-	float ta = t0, tb = tEnd;
-	if (abs(dy) < 1e-6) {
-		if (eyeY < yLo || eyeY > yHi) tb = ta;
-	} else {
-		float t1 = (yLo - eyeY) / dy, t2 = (yHi - eyeY) / dy;
-		ta = max(min(t1, t2), t0);
-		tb = min(max(t1, t2), tEnd);
-	}
-	if (tb <= ta) {
-		o.light = half4(0.0h, 0.0h, 0.0h, 1.0h);
-		return o;
 	}
 	// The daylight the air at this ray gets: the sky light at the eye, 0 in a cave and 1 under open sky (ShadeLook clock2.y).
 	// A cave's ground is under a roof, so its band sits in the dark and fogDensity fades it out; a valley in the open keeps it.

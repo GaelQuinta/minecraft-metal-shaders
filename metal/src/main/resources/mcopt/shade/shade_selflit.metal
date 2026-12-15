@@ -219,10 +219,12 @@ static ShadeSquid shadeSquidLook(float3 tex, float4 uvSize, float3 n, float3 p, 
 	float3 glow = film * (bodyGlow * form * (breath * (tone + rim * (1.2 * edge + 1.5 * graze)) + 1.6 * band));
 
 	// the light points: each on its own slow cycle (neighbouring texels together: a point is 2 x 2 of them)
-	float tw = shadeSquidNoise(cell * (1.0 / 5.0) + 31.7) * 2.0 + self.phase;
-	float k1 = 0.5 + 0.5 * sin(6.2831853 * (t * 0.21 + tw)), k2 = 0.5 + 0.5 * sin(6.2831853 * (t * 0.083 - tw * 1.7));
-	float twinkle = mix(1.0, 0.12 + 2.2 * k1 * k1 * (0.4 + 0.6 * k2), pulse);
-	glow += mix(float3(0.55, 0.88, 1.0), film * 2.0, 0.35) * (pointGlow * points * twinkle * (1.0 + 1.5 * band));
+	if (points > 0.0 && pointGlow > 0.0) {
+		float tw = shadeSquidNoise(cell * (1.0 / 5.0) + 31.7) * 2.0 + self.phase;
+		float k1 = 0.5 + 0.5 * sin(6.2831853 * (t * 0.21 + tw)), k2 = 0.5 + 0.5 * sin(6.2831853 * (t * 0.083 - tw * 1.7));
+		float twinkle = mix(1.0, 0.12 + 2.2 * k1 * k1 * (0.4 + 0.6 * k2), pulse);
+		glow += mix(float3(0.55, 0.88, 1.0), film * 2.0, 0.35) * (pointGlow * points * twinkle * (1.0 + 1.5 * band));
+	}
 
 	// glints: one of the model's texels in six, each flashing for about half a second every five to nine (a round dot
 	// where the texture is finer than the model's texels)

@@ -58,8 +58,8 @@ public final class ShadowConfig {
 
 	public static final boolean SHADE = mcopt.metal.shade.Shade.ENABLED;
 	public static final boolean SHADOWS = mcopt.metal.shade.Shade.SHADOWS; // one parser for every gate
-	/** Per cascade; preset default (Shade.TIER): 2048 for performance, balanced and quality, 3072 for ultra. */
-	public static final int RES = clamp(Integer.getInteger("mcopt.shade.shadowRes", mcopt.metal.shade.Shade.TIER >= 3 ? 3072 : 2048), 512, 8192);
+	/** Per cascade; preset default (Shade.TIER): 1536 for performance, 2048 for balanced and quality, 3072 for ultra. */
+	public static final int RES = clamp(Integer.getInteger("mcopt.shade.shadowRes", new int[] {1536, 2048, 2048, 3072}[mcopt.metal.shade.Shade.TIER]), 512, 8192);
 	// (FT2.8, audit idx 83) 16 bits by default: -0.1..-0.15 ms in the spin and the flight (d16 A/B x2; the far spread loads and stores
 	// the map, PCSS and the VL read it), the same image at noon, sunset and low sun (d16look-*, d16taiga-*; 0.003 / 0.005 block per
 	// step in the near / far range, the bias is ~10x that). -Dmcopt.shade.shadowDepth=32: FT2.7's Depth32Float

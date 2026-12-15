@@ -76,18 +76,23 @@ public final class ShadeWater {
 	 * -Dmcopt.shade.water.fastNoCopy=true (live, proposal): fast without the scene copy and the pass split, the water blended over the
 	 * scene (M1's stand-in, terrain_own.metal shadeWater).
 	 */
+	/** Default water quality: Fast on <=8-core Performance, Medium on >=9-core Performance, Normal on Balanced+. */
+	public static String defaultQuality() {
+		if (Shade.TIER == 0) return mcopt.metal.Profile.smallGpu() ? "fast" : "medium";
+		return "normal";
+	}
+
 	public static boolean fast() {
 		if (!ON) return false;
-		String q = mcopt.metal.shade.Live.s("mcopt.shade.water.quality", "normal");
+		String q = mcopt.metal.shade.Live.s("mcopt.shade.water.quality", defaultQuality());
 		if ("fast".equalsIgnoreCase(q)) return true;
 		if (!"auto".equalsIgnoreCase(q)) return false;
-		int cores = mcopt.metal.Profile.gpuCores();
-		return cores > 0 && cores <= 8;
+		return mcopt.metal.Profile.smallGpu();
 	}
 
 	/** (1.2.9) Water quality Medium: Normal without the scene and side reflections (compiled out: WOFF_SSR, WOFF_PANO), the sky's stays. */
 	public static boolean medium() {
-		return ON && "medium".equalsIgnoreCase(mcopt.metal.shade.Live.s("mcopt.shade.water.quality", "normal"));
+		return ON && "medium".equalsIgnoreCase(mcopt.metal.shade.Live.s("mcopt.shade.water.quality", defaultQuality()));
 	}
 
 	static boolean fastNoCopy() {

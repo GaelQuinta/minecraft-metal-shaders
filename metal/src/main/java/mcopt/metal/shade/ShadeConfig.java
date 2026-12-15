@@ -76,7 +76,8 @@ public final class ShadeConfig {
 		String v = System.getProperty("mcopt.shade.hdrFormat", "auto").trim().toLowerCase(Locale.ROOT);
 		if (v.equals("rg11b10f")) return 92;
 		if (v.equals("rgba16f")) return 115;
-		return Shade.TIER >= 1 ? 115 : 92;
+		// Keep RGBA16F when Distant Horizons is loaded so Performance retains direct HDR composite and TAA depth packing.
+		return Shade.TIER >= 1 || mcopt.metal.DhCompat.loaded() ? 115 : 92;
 	}
 
 	static boolean flag(String key, boolean fallback) {

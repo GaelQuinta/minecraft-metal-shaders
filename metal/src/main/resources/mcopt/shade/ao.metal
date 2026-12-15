@@ -12,7 +12,7 @@ using namespace metal;
 struct AoParams {
 	float4x4 inverseVP;
 	float4x4 previousVP; // camera-rebased, including last frame's jitter like the depth we actually sampled
-	float4 size;         // xy live depth dimensions, zw previous live depth dimensions (zero on reset)
+	float4 size;         // byte 128: xy live depth dimensions (also read by mc_shade_ao), zw previous (zero on reset)
 	float4 sampling;     // rotation in turns of pi, radial jitter, frame seed, quality tier (0 Low, 1 Normal, 2 High)
 };
 
@@ -46,7 +46,8 @@ static inline float3 aoDerivative(depth2d<float> depth, thread const AoPlane &p,
 static inline bool aoPlane(uint2 pos, constant AoParams &a, depth2d<float> depth, thread AoPlane &p) {
 	p.end = int2(a.size.xy) - 1;
 	int2 origin = int2(pos) * 2;
-	if (any(origin > p.end)) return false; // outside the live DRS rectangle
+	// The prepass extends past the live rectangle. Return an empty surface there even after DRS shrinks.
+	if (any(origin > p.end)) return false;
 	p.pixel = min(origin + 1, p.end);
 	float d = depth.read(uint2(p.pixel));
 	if (d <= 0.0) return false;
@@ -95,6 +96,6 @@ static inline half2 aoHistory(constant AoParams &a, texture2d<half> previous, fl
 // Display ungraded visibility directly in the SDR output. No exposure, bloom, TAA or tone curve.
 fragment half4 ao_debug(float4 pos [[position]], constant float4 &scale [[buffer(0)]],
 		texture2d<half> history [[texture(0)]]) {
-	half v = history.read(uint2(pos.xy * scale.xy)).r;
+	half v = history.read(min(uint2(pos.xy * scale.xy), uint2(scale.zw))).r;
 	return half4(v, v, v, 1.0h);
 }

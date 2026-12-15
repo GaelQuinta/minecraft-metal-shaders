@@ -131,6 +131,8 @@ final class ShadeAo {
 			PARAMS.clear(); // the debug pass leaves a 16-byte limit behind
 			f.invViewProj.get(0, PARAMS);
 			f.prevViewProj.get(64, PARAMS);
+			// AoParams.size at byte 128 is also the native dispatch/viewport contract. Pass full-resolution
+			// pixel counts so both odd-sized edge footprints and the previous frame's DRS rectangle survive.
 			PARAMS.position(128);
 			PARAMS.putFloat(liveWidth).putFloat(liveHeight).putFloat(valid ? liveW : 0).putFloat(valid ? liveH : 0);
 			PARAMS.putFloat(phase * 0.618034f % 1f).putFloat(phase * 0.414214f % 1f).putFloat(phase).putFloat(tier);
@@ -160,7 +162,7 @@ final class ShadeAo {
 	static void debug(long enc, long target, int w, int h, int frame) {
 		if (!debug || !valid || lastFrame != frame) return;
 		PARAMS.clear();
-		PARAMS.putFloat(0.5f * liveW / w).putFloat(0.5f * liveH / h).putFloat(0).putFloat(0).flip();
+		PARAMS.putFloat(0.5f * liveW / w).putFloat(0.5f * liveH / h).putFloat((liveW - 1) / 2).putFloat((liveH - 1) / 2).flip();
 		ShadeRender.passPlain(enc, debugPipeline, target, ShadeRender.DONT_CARE, new long[] {HISTORY[read]}, PARAMS, false, "mcopt shade: AO visibility");
 	}
 }

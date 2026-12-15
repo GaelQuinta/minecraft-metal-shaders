@@ -210,6 +210,7 @@ public final class Profile {
 	}
 
 	private static int gpuCores = -2;
+	private static long memCached = -2;
 
 	/** The GPU's core count from the IORegistry (AGXAccelerator "gpu-core-count"), -1 if unreadable; read once. */
 	public static synchronized int gpuCores() {
@@ -221,12 +222,27 @@ public final class Profile {
 		return gpuCores;
 	}
 
-	private static long memBytes() {
-		try {
-			return Long.parseLong(run("/usr/sbin/sysctl", "-n", "hw.memsize").trim());
-		} catch (NumberFormatException e) {
-			return -1;
+	/** True on base Apple Silicon GPUs with 8 or fewer cores (M1 7/8-core, M2 8-core). */
+	public static boolean smallGpu() {
+		int c = gpuCores();
+		return c > 0 && c <= 8;
+	}
+
+	/** True on 8 GB unified-memory Macs (or less). */
+	public static boolean lowMemory() {
+		long m = memBytes();
+		return m > 0 && m <= 8L << 30;
+	}
+
+	private static synchronized long memBytes() {
+		if (memCached == -2) {
+			try {
+				memCached = Long.parseLong(run("/usr/sbin/sysctl", "-n", "hw.memsize").trim());
+			} catch (NumberFormatException e) {
+				memCached = -1;
+			}
 		}
+		return memCached;
 	}
 
 	private static String run(String... cmd) {

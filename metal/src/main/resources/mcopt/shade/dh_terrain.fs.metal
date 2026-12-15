@@ -402,17 +402,6 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		if (water && !shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) {
 			float3 v = p / max(d, 1e-4);
 			float3 litWhite = radiance;
-			// Same deep-water limit as shadeWaterAbove. DH provides no bottom depth in this pass.
-			// Retain shallow transmission when looking down nearby, then close it smoothly toward the horizon and far LODs.
-			float deep = max(1.0 - smoothstep(0.10, 0.40, -v.y), smoothstep(128.0, 384.0, d));
-			float3 sigmaA = float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(in.color.rgb, half3(0.08138h))));
-			if (sl.vl.w > 0.0) {
-				float3 custom = float3(0.26, 0.07, 0.035) - 0.09 * log(max(sl.vl.rgb, float3(0.004)));
-				sigmaA = mix(sigmaA, custom, sl.vl.w);
-			}
-			float clarity = sl.grade0.w > 0.0 ? sl.grade0.w : 1.0;
-			float3 sigmaT = sigmaA / clarity + 0.022;
-			float3 body = litWhite * exp(-2.0 * sigmaT) * (0.0176 / sigmaT);
 			float4 mirror = dhWaterReflection(p, v, d, pdxz, sky, shadow, sf, sl, sg, sr, skyLut, skyLutSmplr);
 			if (bedBody) {
 				// The bed's height is known (useBed): absorb along the real path down to it instead of the angle and distance
@@ -431,6 +420,17 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 				radiance = (mirror.rgb + scatter * ((1.0 - fr) * (1.0 - float3(thru)))) / max(1.0 - bedWeight, 1e-3);
 				outAlpha = 1.0h;
 			} else {
+				// Same deep-water limit as shadeWaterAbove. DH provides no bottom depth in this pass.
+				// Retain shallow transmission when looking down nearby, then close it smoothly toward the horizon and far LODs.
+				float deep = max(1.0 - smoothstep(0.10, 0.40, -v.y), smoothstep(128.0, 384.0, d));
+				float3 sigmaA = float3(0.26, 0.07, 0.035) + float3((-0.09h * 2.2h * 0.693147h) * log2(max(in.color.rgb, half3(0.08138h))));
+				if (sl.vl.w > 0.0) {
+					float3 custom = float3(0.26, 0.07, 0.035) - 0.09 * log(max(sl.vl.rgb, float3(0.004)));
+					sigmaA = mix(sigmaA, custom, sl.vl.w);
+				}
+				float clarity = sl.grade0.w > 0.0 ? sl.grade0.w : 1.0;
+				float3 sigmaT = sigmaA / clarity + 0.022;
+				float3 body = litWhite * exp(-2.0 * sigmaT) * (0.0176 / sigmaT);
 				// Blend in premultiplied space. At the deep limit alpha is 1 and only the body, reflection and glint remain.
 				float ba = float(in.color.a);
 				float3 through = mix(litWhite * float3(albedo) * ba, body, deep);

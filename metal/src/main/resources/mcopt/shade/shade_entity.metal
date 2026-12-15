@@ -193,7 +193,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		shadow = sky <= 0.3h ? half(1.0) : shadeShadow(shadowMap, cmp, f, ps, hn, thin);
 #ifndef MCOPT_HAND
 		// M3 clouds: the volumetric clouds' shadow on mobs like on the terrain (1 when the clouds are off; not the hand: hand-space p)
-		if (sky > 0.3h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
+		if (sky > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
 #endif
 #ifdef MCOPT_GI
 #ifdef MCOPT_GI_PARTICLE

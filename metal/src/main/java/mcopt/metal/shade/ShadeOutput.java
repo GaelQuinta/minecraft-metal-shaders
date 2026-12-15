@@ -43,7 +43,8 @@ public final class ShadeOutput {
 	/** The choices in menu order: -1 = native (the window), else an output height in pixels. */
 	private static final int[] CHOICES = {-1, 2160, 1440, 1200, 1080, 900};
 
-	private static volatile int index = parse(System.getProperty("mcopt.shade.output", "native"));
+	private static volatile int index = parse(System.getProperty("mcopt.shade.output",
+		Shade.ENABLED && mcopt.metal.Profile.smallGpu() ? "1080" : "native"));
 	/** The window's real framebuffer height, as last seen by framebuffer() / size() (0 before the first). */
 	private static volatile int realHeight;
 

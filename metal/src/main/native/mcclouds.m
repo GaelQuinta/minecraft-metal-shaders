@@ -327,13 +327,13 @@ int mc_clouds_size(CloudState *s, Ctx *ctx, int hw, int hh, int mw, int mh, int 
 				[s->hist[i] release];
 				[s->data[i] release];
 				[s->dataSt[i] release];
+				s->data[i] = nil;
+				s->dataSt[i] = nil;
 			}
 			s->marchColor = cloudTarget(dev, MTLPixelFormatRGBA16Float, mw, mh, 1, @"mcopt shade: cloud march");
 			s->marchDist = cloudTarget(dev, MTLPixelFormatR16Float, mw, mh, 0, @"mcopt shade: cloud march distance");
 			for (int i = 0; i < 2; i++) {
 				s->hist[i] = cloudTarget(dev, MTLPixelFormatRGBA16Float, hw, hh, 0, i ? @"mcopt shade: cloud history B" : @"mcopt shade: cloud history A");
-				s->data[i] = cloudTarget(dev, MTLPixelFormatR8Unorm, hw, hh, 0, i ? @"mcopt shade: cloud age B" : @"mcopt shade: cloud age A");
-				s->dataSt[i] = cloudTarget(dev, MTLPixelFormatR16Uint, hw, hh, 0, i ? @"mcopt shade: cloud age+distance B" : @"mcopt shade: cloud age+distance A");
 			}
 			s->hw = hw;
 			s->hh = hh;
@@ -445,6 +445,13 @@ void mc_clouds_render(Enc *enc, CloudState *s, const void *params, int bytes, in
 				bytes, in, 2, 1, MTLLoadActionDontCare, NULL, times, base + 2);
 			int next = s->cur ^ 1;
 			BOOL st = (flags & 16) != 0;
+			if (st && !s->dataSt[0]) {
+				for (int i = 0; i < 2; i++)
+					s->dataSt[i] = cloudTarget(dev, MTLPixelFormatR16Uint, s->hw, s->hh, 0, i ? @"mcopt shade: cloud age+distance B" : @"mcopt shade: cloud age+distance A");
+			} else if (!st && !s->data[0]) {
+				for (int i = 0; i < 2; i++)
+					s->data[i] = cloudTarget(dev, MTLPixelFormatR8Unorm, s->hw, s->hh, 0, i ? @"mcopt shade: cloud age B" : @"mcopt shade: cloud age A");
+			}
 			id<MTLTexture> const *data = st ? s->dataSt : s->data;
 			id<MTLTexture> in2[4] = {s->marchColor, s->marchDist, s->hist[s->cur], data[s->cur]};
 			id<MTLRenderPipelineState> rs = st ? (lean ? s->resolveStLean : s->resolveSt) : (lean ? s->resolveLean : s->resolve);

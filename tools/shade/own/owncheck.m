@@ -127,6 +127,7 @@ int main(int argc, const char **argv) {
 		MTLCompileOptions *o = [MTLCompileOptions new];
 		o.languageVersion = MTLLanguageVersion3_0;
 		o.mathMode = MTLMathModeFast;
+		o.preserveInvariance = shade != 0;
 		NSError *e = nil;
 		NSDate *t0 = [NSDate date];
 		lib = [dev newLibraryWithSource:src options:o error:&e];
