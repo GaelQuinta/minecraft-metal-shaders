@@ -276,7 +276,7 @@ public final class ShadeClouds {
 			int dev = CloudConfig.devBits();
 			// M3.3 mode bits (read every frame): switching the resolve drops the history once (its data target differs)
 			int mode = CloudConfig.modeBits();
-			boolean modeChanged = lastMode < 0 || ((mode ^ lastMode) & CloudConfig.MODE_STABLE) != 0;
+			boolean modeChanged = lastMode < 0 || ((mode ^ lastMode) & (CloudConfig.MODE_STABLE | CloudConfig.MODE_REALISTIC)) != 0; // (2026-12: the realistic-er look changes every density: drop the history too)
 			lastMode = mode;
 			int style = blocky() ? 1 : 0;
 			if (style != lastStyle) modeChanged = true;

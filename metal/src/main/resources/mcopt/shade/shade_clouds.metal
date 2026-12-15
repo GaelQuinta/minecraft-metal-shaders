@@ -20,6 +20,23 @@
 
 constexpr sampler shadeCloudSampler(filter::linear, address::clamp_to_edge);
 
+// Cloud shadows are deliberately broader than the cloud silhouette: cumulus stays readable, while
+// thin cirrus and high sheets mostly soften the existing block/entity shadow instead of stamping a new hard shape.
+static inline float shadeCloudShadowMap(texture2d<half> map, float2 uv) {
+	float2 px = 1.0 / float2(map.get_width(), map.get_height());
+	float t = float(map.sample(shadeCloudSampler, uv, level(0.0)).r) * 0.40;
+	t += float(map.sample(shadeCloudSampler, uv + float2(px.x, 0.0), level(0.0)).r);
+	t += float(map.sample(shadeCloudSampler, uv - float2(px.x, 0.0), level(0.0)).r);
+	t += float(map.sample(shadeCloudSampler, uv + float2(0.0, px.y), level(0.0)).r);
+	t += float(map.sample(shadeCloudSampler, uv - float2(0.0, px.y), level(0.0)).r);
+	t *= 0.10;
+	t += float(map.sample(shadeCloudSampler, uv + px, level(0.0)).r) * 0.05;
+	t += float(map.sample(shadeCloudSampler, uv + float2(px.x, -px.y), level(0.0)).r) * 0.05;
+	t += float(map.sample(shadeCloudSampler, uv + float2(-px.x, px.y), level(0.0)).r) * 0.05;
+	t += float(map.sample(shadeCloudSampler, uv - px, level(0.0)).r) * 0.05;
+	return t;
+}
+
 // M3.1 dev bits (ShadeLook.clouds1.z = mcopt.shade.clouds.dev, read every frame; 0 normally, CloudConfig.DEV_*): the bench's
 // price phases switch a consumer off, or an M3.1 saving back to M3's way, inside one session.
 #define SHADE_CLOUD_DEV_NO_SKY 4      // the sky pass skips the composite
@@ -40,9 +57,10 @@ static inline float shadeCloudShadow(float3 p, constant ShadeLook &L, texture2d<
 	float edge = saturate((0.5 - max(e.x, e.y)) * 12.0);
 	// fades out for receivers up in (or above) the cloud layer
 	float above = 1.0 - smoothstep(L.clouds0.x - 16.0, L.clouds0.x + 40.0, p.y);
-	float w = L.clouds0.z * edge * above;
+	// Keep the slider strong enough to replace an existing block/entity shadow, but never extrapolate past full occlusion.
+	float w = saturate(L.clouds0.z * edge * above);
 	if (w <= 0.0) return 1.0; // (FT2.8, audit idx 31: past the map, e.g. DH's LODs, no fetch for a weight of 0)
-	float t = float(map.sample(shadeCloudSampler, uv, level(0.0)).r);
+	float t = shadeCloudShadowMap(map, uv);
 	return mix(1.0, t, w);
 }
 
@@ -67,9 +85,10 @@ static inline float shadeCloudShadowRay(ShadeCloudRay r, float t, constant Shade
 	float2 e = abs(uv - 0.5);
 	float edge = saturate((0.5 - max(e.x, e.y)) * 12.0);
 	float above = 1.0 - smoothstep(L.clouds0.x - 16.0, L.clouds0.x + 40.0, r.dy * t);
-	float w = L.clouds0.z * edge * above;
+	// Keep the slider strong enough to replace an existing block/entity shadow, but never extrapolate past full occlusion.
+	float w = saturate(L.clouds0.z * edge * above);
 	if (w <= 0.0) return 1.0;
-	float s = float(map.sample(shadeCloudSampler, uv, level(0.0)).r);
+	float s = shadeCloudShadowMap(map, uv);
 	return mix(1.0, s, w);
 }
 
@@ -107,7 +126,7 @@ static inline float4 shadeCloudsDome(float3 dir, constant ShadeLook &L, texture2
 
 // (moon glint) How much of the sun's or the moon's mirror image on water the clouds in front of the disc leave. With the
 // light high in the sky the clouds' shadow on the water hides the glint already (the shadow term it is masked with); toward
-// a low light that shadow fades out (clouds0.z: CloudParams.shadowStrength, 0.8 at its strongest), and the clouds toward the
+// a low light that shadow fades out (clouds0.z: CloudParams.shadowStrength, clamped at full occlusion), and the clouds toward the
 // disc, from the reflection dome, take over. Before, a low moon behind the clouds kept its road on the water.
 static inline float shadeGlintClouds(float3 lightDir, constant ShadeLook &L, texture2d<half> dome) {
 	float low = 1.0 - saturate(L.clouds0.z * 1.25);

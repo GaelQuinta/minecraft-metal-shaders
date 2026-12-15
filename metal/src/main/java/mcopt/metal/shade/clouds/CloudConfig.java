@@ -74,7 +74,7 @@ public final class CloudConfig {
 	public static final int STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.steps", new int[] {20, 20, 40, 56}[TIER]), 6, 128);
 	public static final int LIGHT_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.lightSteps", new int[] {3, 3, 4, 5}[TIER]), 1, 8);
 	public static final boolean SHADOWS = flag("mcopt.shade.clouds.shadows", true);
-	public static final float SHADOW_STRENGTH = clamp(floatProperty("mcopt.shade.clouds.shadowStrength", 0.8f), 0f, 1f);
+	public static final float SHADOW_STRENGTH = clamp(floatProperty("mcopt.shade.clouds.shadowStrength", 1.6f), 0f, 3f);
 	public static final float SHADOW_EXTENT = clamp(floatProperty("mcopt.shade.clouds.shadowExtent", 1024f), 256f, 4096f);
 	public static final boolean DOME = flag("mcopt.shade.clouds.dome", true);
 	public static final int DOME_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.domeSteps", new int[] {8, 10, 12, 16}[TIER]), 4, 64);
@@ -202,9 +202,9 @@ public final class CloudConfig {
 		return Live.b("mcopt.shade.clouds.shadows", SHADOWS);
 	}
 
-	/** (1.1) live: mcopt.shade.clouds.shadowStrength ({@link #SHADOW_STRENGTH}, 0..1). */
+	/** (1.1) live: mcopt.shade.clouds.shadowStrength ({@link #SHADOW_STRENGTH}, 0..3): cumulus shadow force. */
 	public static float shadowStrength() {
-		return Live.f("mcopt.shade.clouds.shadowStrength", SHADOW_STRENGTH, 0f, 1f);
+		return Live.f("mcopt.shade.clouds.shadowStrength", SHADOW_STRENGTH, 0f, 3f);
 	}
 
 	/** (1.1) live: mcopt.shade.clouds.dome, the reflection dome ({@link #DOME}); turned on, the history drops once (a fresh dome). */
@@ -452,6 +452,174 @@ public final class CloudConfig {
 	public static float altoSigma() {
 		return Live.f("mcopt.shade.clouds.altoSigma", ALTO_SIGMA, 0.01f, 1f);
 	}
+
+	// ---- (2026-12) the curled cirrus and the high sheet (clouds.metal cloudCirrusCurled / cloudStrat). Every key is live. ----
+
+	/** (2026-12) The realistic high layers are on (mcopt.shade.clouds.realistic): the mode bit that lets the curled cirrus and the high sheet draw at all. */
+	public static boolean realistic() {
+		return (modeBits() & MODE_REALISTIC) != 0;
+	}
+
+	/** The high sheet's shade on the cumulus: how blurred it is (the weather map's mip) and how far its taps spread (blocks). */
+	static final float SHEET_SHADE_BLUR = 3f, SHEET_SHADE_RADIUS = 160f;
+
+	/**
+	 * live: mcopt.shade.clouds.sheetShadow, how much of the sun the high sheet takes off the cumulus beneath it (0..1, 0.5; 0 = none).
+	 * Always very soft: a broad dimming of the cumulus' light, never a shape.
+	 */
+	public static float sheetShadow() {
+		return Live.f("mcopt.shade.clouds.sheetShadow", 0.5f, 0f, 1f);
+	}
+
+	/** The curled cirrus' extinction per unit of the day's density, and the high sheet's (the shader's tau = shape x this x density). */
+	static final float CIRRUS_SIGMA = 18f, ALTO_LAYER_SIGMA = 6f, ALTO_LAYER_ABOVE = 450f;
+
+	/** live: mcopt.shade.clouds.cirrusIntortus, the curled cirrus layer (alongside the cirrus fibratus; opt-in, false). */
+	public static boolean cirrusIntortus() {
+		return Live.b("mcopt.shade.clouds.cirrusIntortus", false);
+	}
+
+	/** live: mcopt.shade.clouds.highSheet, the high sheet of broken blankets (opt-in, false). */
+	public static boolean highSheet() {
+		return Live.b("mcopt.shade.clouds.highSheet", false);
+	}
+
+	/** live: mcopt.shade.clouds.cirrusCurl, how strongly the cirrus' filaments are swirled (1 = default, 0 = straight, 0..3). */
+	public static float cirrusCurl() {
+		return Live.f("mcopt.shade.clouds.cirrusCurl", 1f, 0f, 3f);
+	}
+
+	/** live: mcopt.shade.clouds.cirrusFilaments, the fine filaments' amount (0.4; 0 = smooth patches, 0..0.8). */
+	public static float cirrusFilaments() {
+		return Live.f("mcopt.shade.clouds.cirrusFilaments", 0.4f, 0f, 0.8f);
+	}
+
+	/** live: mcopt.shade.clouds.cirrusSize, a whole number 1..4: how many times finer the cirrus field is (1 = one weather tile per 16384 blocks). */
+	public static float cirrusSize() {
+		return Math.max(1, Math.min(4, Math.round(Live.f("mcopt.shade.clouds.cirrusSize", 1f, 1f, 4f))));
+	}
+
+	/** live: mcopt.shade.clouds.cirrusSoft, the cirrus' edge softness (1 = default, 0.4..2). */
+	public static float cirrusSoft() {
+		return Live.f("mcopt.shade.clouds.cirrusSoft", 1f, 0.4f, 2f);
+	}
+
+	/** live: mcopt.shade.clouds.cirrusDensity, a multiplier on the cirrus' thickness (the day's density x this; 0.1..4). */
+	public static float cirrusDensity() {
+		return Live.f("mcopt.shade.clouds.cirrusDensity", 0.15f, 0.1f, 4f);
+	}
+
+	/** live: mcopt.shade.clouds.altoLayer, the high sheet's amount x the day's (1; 0 = none, 0..2). */
+	public static float altoLayer() {
+		return Live.f("mcopt.shade.clouds.altoLayer", 1f, 0f, 2f);
+	}
+
+	/** live: mcopt.shade.clouds.altoLayerAbove, the high sheet's height over the cumulus base (450 blocks, 100..1500). */
+	public static float altoLayerAbove() {
+		return Live.f("mcopt.shade.clouds.altoLayerAbove", ALTO_LAYER_ABOVE, 100f, 1500f);
+	}
+
+	/** live: mcopt.shade.clouds.altoLayerDensity, a multiplier on the high sheet's thickness (1; 0.1..4). */
+	public static float altoLayerDensity() {
+		return Live.f("mcopt.shade.clouds.altoLayerDensity", 1f, 0.1f, 4f);
+	}
+
+	/** live: mcopt.shade.clouds.altoLayerSize, a whole number 1..4: how many times finer the sheet's field is. */
+	public static float altoLayerSize() {
+		return Math.max(1, Math.min(4, Math.round(Live.f("mcopt.shade.clouds.altoLayerSize", 1f, 1f, 4f))));
+	}
+
+	/** live: mcopt.shade.clouds.altoLayerHoles, how much the finer field breaks the sheet up (0.5; 0 = one blanket, 1 = very broken). */
+	public static float altoLayerHoles() {
+		return Live.f("mcopt.shade.clouds.altoLayerHoles", 0.5f, 0f, 1f);
+	}
+
+	/** live: mcopt.shade.clouds.altoLayerSoft, the sheet's shape exponent (2 = soft blankets, 1 = harder edges, 3 = very soft; 1..3). */
+	public static float altoLayerSoft() {
+		return Live.f("mcopt.shade.clouds.altoLayerSoft", 2f, 1f, 3f);
+	}
+
+	/** live: mcopt.shade.clouds.rainCoverage, how much rain closes the high sheet in (0.9 per unit of rain; 0..2). */
+	public static float rainCoverage() {
+		return Live.f("mcopt.shade.clouds.rainCoverage", 0.9f, 0f, 2f);
+	}
+
+	/** live: mcopt.shade.clouds.thunderCoverage, the same for thunder (1.0; 0..2). */
+	public static float thunderCoverage() {
+		return Live.f("mcopt.shade.clouds.thunderCoverage", 1.0f, 0f, 2f);
+	}
+
+	/** live: mcopt.shade.clouds.hgAnisotropy, Henyey-Greenstein forward-scattering g (-0.95..0.95; 0.8 = the previous look). */
+	public static float hgAnisotropy() {
+		return Live.f("mcopt.shade.clouds.hgAnisotropy", 0.8f, -0.95f, 0.95f);
+	}
+
+	/** live: mcopt.shade.clouds.sunSpread, broadens the HG lobe for a wider glow when the sun is behind cloud (0 = the previous look). */
+	public static float sunSpread() {
+		return Live.f("mcopt.shade.clouds.sunSpread", 0f, 0f, 1f);
+	}
+
+	/** live: mcopt.shade.clouds.smallPuff, extra billow/edge sculpting for the small-cumulus population (1.6; 0.5..2.5). */
+	public static float smallPuff() {
+		return Live.f("mcopt.shade.clouds.smallPuff", 1.6f, 0.5f, 2.5f);
+	}
+
+	// ---- (2026-12) daily cloud profiles (from the branch; merged into Metal's three layers) ----
+
+	/** live: mcopt.shade.clouds.dailyWeather, the twenty daily cloud profiles instead of the humidity-based weather (opt-in, false). */
+	public static boolean dailyWeather() {
+		return Live.b("mcopt.shade.clouds.dailyWeather", false);
+	}
+
+	/** live: mcopt.shade.clouds.dailyMode, 0 sequence, 1 deterministic random, 2 fixed, 3 shuffled bag (0..3; 3). */
+	public static int dailyMode() {
+		return clampInt(Live.i("mcopt.shade.clouds.dailyMode", 3), 0, 3);
+	}
+
+	/**
+	 * live: mcopt.shade.clouds.dailyLink, how much of the daily variety is shared (0..1, 0.7): the day's own lean and the
+	 * layer's, which move a layer's coverage and its density the same way. 0 = every value drifts on its own.
+	 */
+	public static float dailyLink() {
+		return Live.f("mcopt.shade.clouds.dailyLink", 0.7f, 0f, 1f);
+	}
+
+	/**
+	 * live: mcopt.shade.clouds.dailyRarity, how far the profiles' frequencies apply (0..1, 1): 1 = the weights as set (rare
+	 * profiles rarely, common ones often), 0 = all twenty equally often.
+	 */
+	public static float dailyRarity() {
+		return Live.f("mcopt.shade.clouds.dailyRarity", 1f, 0f, 1f);
+	}
+
+	/** live: mcopt.shade.clouds.dailyGradual, the shuffled bag avoids abrupt changes between days (a clear sky straight to a storm; true). */
+	public static boolean dailyGradual() {
+		return Live.b("mcopt.shade.clouds.dailyGradual", true);
+	}
+
+	/**
+	 * live: mcopt.shade.clouds.dailyVariety, how far each day nudges its profile's amounts and densities, as a fraction of
+	 * each value (0.15 = up to +-15 %; 0 = the profile exactly; 0..0.5). Zero stays zero: a clear profile stays clear.
+	 */
+	public static float dailyVariety() {
+		return Live.f("mcopt.shade.clouds.dailyVariety", 0.15f, 0f, 0.5f);
+	}
+
+	/** live: mcopt.shade.clouds.dailyPreset, the fixed profile (0..19). */
+	public static int dailyPreset() {
+		return clampInt(Live.i("mcopt.shade.clouds.dailyPreset", 0), 0, 19);
+	}
+
+	/** live: mcopt.shade.clouds.dailyOffset, the sequence shift (-1000..1000). */
+	public static int dailyOffset() {
+		return clampInt(Live.i("mcopt.shade.clouds.dailyOffset", 0), -1000, 1000);
+	}
+
+	/** live: mcopt.shade.clouds.dailyTransition, seconds the weather takes to blend into a new profile (4; 0.25..120). */
+	public static float dailyTransition() {
+		return Live.f("mcopt.shade.clouds.dailyTransition", 4f, 0.25f, 120f);
+	}
+
 	public static final int DEBUG = Integer.getInteger("mcopt.shade.clouds.debug", 0);
 	/**
 	 * M3.1 performance pass (CLOUDS.md "M3.1 performance"): the cheaper ways of the passes and consumers (fog lookup only where
@@ -533,6 +701,11 @@ public final class CloudConfig {
 	 * magnified history at full age, so the clouds stayed blurry and blocky for 1-2 s; the resolve lowers its age by the magnification.
 	 */
 	public static final int MODE_ZOOM = 64;
+	/**
+	 * (2026-12) {@link #MODE_REALISTIC} (mcopt.shade.clouds.realistic, default true): the curled cirrus and the high sheet may draw
+	 * (each is also opt-in: cirrusIntortus, highSheet). Read on the Java side only; the shader never tests this bit.
+	 */
+	public static final int MODE_REALISTIC = 128;
 
 	/**
 	 * This frame's mode bits (the flags are read every frame: the bench can switch them inside one session; dev bits 32768 /
@@ -548,7 +721,8 @@ public final class CloudConfig {
 			| (flag("mcopt.shade.clouds.pair", true) && (dev & DEV_OLD_PAIR) == 0 ? MODE_PAIR : 0)
 			| (flag("mcopt.shade.clouds.edgeGate", true) ? MODE_EDGE : 0)
 			| (flag("mcopt.shade.clouds.driftClamp", true) ? MODE_DRIFT : 0)
-			| (flag("mcopt.shade.clouds.zoomAge", true) ? MODE_ZOOM : 0);
+			| (flag("mcopt.shade.clouds.zoomAge", true) ? MODE_ZOOM : 0)
+			| (flag("mcopt.shade.clouds.realistic", true) ? MODE_REALISTIC : 0);
 	}
 	/**
 	 * M3.4 (Gael: cloud edges look pixelated and flicker at sunset): the sky, fog and VL read the clouds' history (0.45 of the

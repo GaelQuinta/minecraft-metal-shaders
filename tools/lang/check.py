@@ -76,13 +76,21 @@ def english():
                 items = re.fullmatch(r'new\s+String\s*\[\s*\]\s*\{(.*)\}', expr, re.S)
                 for e in (args('(' + items.group(1) + ')', mask('(' + items.group(1) + ')'), 0) if items else [expr]):
                     v = literal(e.strip())
-                    if v is None and '"' in e:  # (a parameter passed on, e.g. ShadeOption's this.en, is checked where it is given)
+                    day = re.fullmatch(r'\s*(%s)\s*\+\s*day\s*' % STRING.pattern, e)
+                    if v is None and day:  # (a text + the day number of a 0..19 loop, ShadeOptions' daily profiles: all twenty are checked)
+                        for n in range(20):
+                            texts.setdefault(literal(day.group(1)) + str(n), where)
+                    elif v is None and '"' in e:  # (a parameter passed on, e.g. ShadeOption's this.en, is checked where it is given)
                         warnings.append('%s: %s(... %s ...) is not a literal' % (where, m.group(1), e.strip()))
                     elif v is not None and v.strip() and not v.isdigit():
                         texts.setdefault(v, where)
         # String[] constants of {es, en} pairs (ShadeOptions.ON)
         for m in re.finditer(r'String\[\]\s+\w+\s*=\s*\{\s*("(?:[^"\\]|\\.)*")\s*,\s*("(?:[^"\\]|\\.)*")\s*\}', src):
             texts.setdefault(literal(m.group(2)), '%s:%d' % (path.relative_to(ROOT), src.count('\n', 0, m.start()) + 1))
+        # String[][] tables of {es, en} pairs (ShadeOptions' daily layer names and tips): the English item of each pair
+        for m in re.finditer(r'String\[\]\[\]\s+\w+\s*=\s*\{(.*?)\};', src, re.S):
+            for pair in re.finditer(r'\{\s*(\"(?:[^\"\\]|\\.)*\")\s*,\s*(\"(?:[^\"\\]|\\.)*\")\s*\}', m.group(1)):
+                texts.setdefault(literal(pair.group(2)), '%s:%d' % (path.relative_to(ROOT), src.count('\n', 0, m.start()) + 1))
     return texts, warnings
 
 

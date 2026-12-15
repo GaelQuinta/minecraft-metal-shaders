@@ -21,6 +21,13 @@ package mcopt.metal.shade.clouds;
  * others crowded with tall ones, with streaky cirrus or without, calm or windy. The day's values hold from morning to
  * evening and change overnight (smoothly, between dusk and the next sunrise). Rain and thunder take over on top: the sky
  * closes into one continuous deck (coverage above 1), bases darken, storms tower. Cosmetic and per client. Pure maths, no game types.
+ * (2026-12, merged from the branch) With mcopt.shade.clouds.dailyWeather on (opt-in; off by default), twenty varied profiles
+ * mapped onto this mod's cumulus, altocumulus, cirrus and high sheet) set the day's amounts and densities instead;
+ * the humidity-based weather above remains with the key off. Clear days, coherent weather and rain still apply on top.
+ * The profiles are dealt from a weighted shuffled bag (dailyMode 3, the default: common skies come more often, the heavy ones
+ * rarely, none twice in a row, and with the gradual changes no jump from a clear sky to a storm) and each day nudges its
+ * profile's values a little (dailyVariety; a layer's coverage and density together), so no two days repeat and no cycle
+ * shows. The curled cirrus and the high sheet are opt-in too.
  */
 public final class CloudWeather {
 	/**
@@ -32,6 +39,13 @@ public final class CloudWeather {
 	public float coverage = 0.45f, type = 0.5f, cirrus = 0.4f, storm, windSpeed = 4f;
 	/** (2026-11) The day's altocumulus amount (0..1; CloudParams x the player's mcopt.shade.clouds.alto). */
 	public float alto;
+	/** (2026-12) Daily profile density multipliers (1 = the mod's normal extinction). */
+	public float cumulusDensity = 1f, altoDensity = 1f;
+	/**
+	 * (2026-12, the realistic-er look) The curled cirrus' coverage and density and the high sheet's, in the profile's own units
+	 * (coverage 0..2, density 0..1.5). {@link #cirrus} stays the cirrus fibratus' amount for the previous look.
+	 */
+	public float cirrusCoverage = 0.07f, cirrusDensity = 0.1f, astrCoverage, astrDensity = 0.3f;
 	/**
 	 * (storm sky) How far the sky is in its rain (0..1): the rain or the thunder itself and, with the coherent weather, the
 	 * minutes of gathering before it (up to 0.62) and of breaking up after it (up to 0.68). The storm looks follow it.
@@ -66,6 +80,34 @@ public final class CloudWeather {
 	 */
 	static final float BIOME_GAIN = 0.5f, BIOME_SECONDS = 45f, AFTER_SECONDS = 150f, GATHER_COVER = 0.95f;
 
+	/**
+	 * (2026-12, daily profiles; merged from the branch) Per day: cumulus coverage/density, large-cumulus c/d, altocumulus c/d
+	 * (the puffs), cirrus c/d, and the high sheet c/d (coverage 0..2, density 0..1.5). The two cumulus-family layers
+	 * are merged into this mod's single cumulus system; its l2 and l3 map to the altocumulus and the curled cirrus.
+	 */
+	private static final float[][] DAILY = {
+		{0.00f,0.00f,0.00f,0.00f,0.00f,0.00f,0.01f,0.02f,0.00f,0.00f},
+		{0.32f,0.22f,0.06f,0.08f,0.04f,0.05f,0.08f,0.06f,0.00f,0.00f},
+		{0.08f,0.12f,0.72f,0.78f,0.06f,0.05f,0.10f,0.06f,0.00f,0.00f},
+		{0.18f,0.14f,0.10f,0.10f,1.15f,0.58f,0.20f,0.12f,0.03f,0.03f},
+		{0.04f,0.03f,0.05f,0.04f,0.12f,0.07f,1.30f,0.36f,0.08f,0.05f},
+		{0.10f,0.08f,0.06f,0.05f,0.10f,0.08f,0.35f,0.12f,1.35f,0.68f},
+		{0.58f,0.42f,0.18f,0.16f,0.28f,0.18f,0.12f,0.08f,0.18f,0.12f},
+		{0.86f,0.62f,0.24f,0.22f,0.12f,0.10f,0.06f,0.04f,0.04f,0.03f},
+		{0.14f,0.10f,1.05f,0.92f,0.35f,0.24f,0.18f,0.10f,0.16f,0.10f},
+		{0.48f,0.32f,0.38f,0.30f,0.92f,0.50f,0.28f,0.15f,0.42f,0.30f},
+		{0.78f,0.68f,0.88f,0.72f,0.70f,0.52f,0.18f,0.10f,1.30f,0.82f},
+		{1.28f,1.18f,1.72f,1.42f,0.48f,0.34f,0.10f,0.06f,0.28f,0.18f},
+		{0.06f,0.05f,0.12f,0.10f,0.22f,0.14f,0.72f,0.22f,0.55f,0.34f},
+		{0.38f,0.26f,0.02f,0.02f,0.70f,0.44f,0.42f,0.18f,0.12f,0.08f},
+		{0.02f,0.02f,0.42f,0.34f,0.04f,0.03f,0.06f,0.04f,0.00f,0.00f},
+		{0.68f,0.48f,0.58f,0.46f,0.18f,0.12f,0.95f,0.28f,0.68f,0.46f},
+		{0.24f,0.18f,0.30f,0.25f,1.32f,0.72f,0.32f,0.14f,0.76f,0.50f},
+		{1.12f,0.98f,1.34f,1.12f,0.86f,0.66f,0.16f,0.09f,1.48f,1.05f},
+		{0.12f,0.08f,0.82f,0.88f,0.05f,0.04f,0.28f,0.11f,0.20f,0.14f},
+		{0.52f,0.36f,0.14f,0.12f,0.46f,0.30f,1.05f,0.31f,0.92f,0.62f},
+	};
+
 	/** Day values: humidity, warmth, wind, cirrus, wind angle (radians), altocumulus (2026-11), clear-day roll (clear skies). */
 	static float[] day(long day, long seed) {
 		long h = mix(day * 0x9E3779B97F4A7C15L + seed * 0xD1B54A32D192ED03L + 0x2545F4914F6CDD1DL);
@@ -77,6 +119,205 @@ public final class CloudWeather {
 		float alto = unit(mix(mix(h))); // (2026-11, after the others: they stay as they were)
 		float clear = unit(mix(mix(mix(h)))); // (clear skies, after the others too)
 		return new float[] {humidity, warmth, wind, cirrus, angle, alto, clear};
+	}
+
+	/**
+	 * (variety) How often each profile comes, relative to the average (1 = as often as every twentieth day): common fair-weather
+	 * days 2.0, plain ones 1.2, the more particular skies (a field of altocumulus, a cirrus day, a thin sheet) 0.8, the clear
+	 * sky and the heavy overcast and towering ones 0.5, the full storm 0.3. Live per profile (mcopt.shade.clouds.day<N>.weight,
+	 * 0..4; 0 = never); mcopt.shade.clouds.dailyRarity blends them toward all-equal (0 = every profile as often as any other).
+	 */
+	private static final float[] WEIGHT = {
+		0.5f, 2.0f, 1.2f, 0.8f, 0.8f, 0.8f, 2.0f, 2.0f, 0.8f, 1.2f,
+		0.5f, 0.5f, 0.8f, 1.2f, 1.2f, 1.2f, 0.8f, 0.3f, 0.8f, 0.8f,
+	};
+	private static final String[] WEIGHT_KEYS = new String[20];
+	/** (variety) How much sky each profile closes, 0 (clear) .. 1 (the heaviest): the gradual changes compare days by it. */
+	private static final float[] LOAD = new float[20];
+	/** (variety) The largest step in LOAD between two days that the gradual changes leave alone (a clear sky next to a storm is 1). */
+	static final float MAX_STEP = 0.45f;
+	static {
+		float top = 1e-6f;
+		for (int i = 0; i < 20; i++) {
+			WEIGHT_KEYS[i] = "mcopt.shade.clouds.day" + i + ".weight";
+			float[] r = DAILY[i];
+			float cumulus = 1f - (1f - Math.min(r[0], 1f)) * (1f - Math.min(r[2], 1f));
+			float density = (r[0] * r[1] + r[2] * r[3]) / Math.max(r[0] + r[2], 0.001f);
+			LOAD[i] = cumulus * (0.5f + 0.5f * Math.min(density / 0.6f, 1.2f)) + 0.35f * Math.min(r[4], 1f)
+				+ 0.45f * Math.min(r[8], 1.4f) * (0.5f + r[9]);
+			top = Math.max(top, LOAD[i]);
+		}
+		for (int i = 0; i < 20; i++) LOAD[i] /= top;
+	}
+
+	/** (variety) A profile's default frequency (the settings screen shows it). */
+	public static float defaultWeight(int profile) {
+		return WEIGHT[Math.floorMod(profile, 20)];
+	}
+
+	/**
+	 * (variety) The twenty profiles' weights now: each live value blended toward 1 by the rarity setting, so at 0 they are all
+	 * equal (the plain shuffled bag). Never all zero.
+	 */
+	static float[] weights() {
+		float rarity = CloudConfig.dailyRarity();
+		float[] w = new float[20];
+		float sum = 0f;
+		for (int i = 0; i < 20; i++) {
+			w[i] = lerp(1f, mcopt.metal.shade.Live.f(WEIGHT_KEYS[i], WEIGHT[i], 0f, 4f), rarity);
+			sum += w[i];
+		}
+		if (sum < 1e-4f) java.util.Arrays.fill(w, 1f);
+		return w;
+	}
+
+	/** (variety) A hash's signed roll, -1..1, for a day, a seed and a tag (the values below each take their own). */
+	private static float roll(long day, long seed, int tag) {
+		return 2f * unit(mix(day * 0x9E3779B97F4A7C15L + seed * 0xD1B54A32D192ED03L + tag * 0xA24BAED4963EE407L + 0x5851F42D4C957F2DL)) - 1f;
+	}
+
+	/**
+	 * (2026-12) The twenty profile values of a day, each overridable live (mcopt.shade.clouds.dayN.<n>), then (variety) nudged
+	 * by the day itself: each value by up to +-dailyVariety of itself, from three rolls of the day number. One is the whole day's
+	 * (a day leans a little heavier or lighter in every layer), one is the layer's (its coverage and its density move the same
+	 * way, so more cloud is also thicker cloud) and one is the value's own; dailyLink is the share the first two take.
+	 */
+	private static float[] profile(int preset, long day, long seed) {
+		float[] base = DAILY[Math.floorMod(preset, DAILY.length)];
+		float variety = CloudConfig.dailyVariety(), link = CloudConfig.dailyLink();
+		float whole = variety > 0f ? roll(day, seed, 31) : 0f, layer = 0f;
+		float[] values = new float[10];
+		String[] names = {"cumulusCoverage", "cumulusDensity", "largeCumulusCoverage", "largeCumulusDensity",
+			"altocumulusCoverage", "altocumulusDensity", "cirrusCoverage", "cirrusDensity", "altostratusCoverage", "altostratusDensity"};
+		for (int i = 0; i < values.length; i++) {
+			float hi = (i & 1) == 0 ? 2f : 1.5f;
+			float v = mcopt.metal.shade.Live.f("mcopt.shade.clouds.day" + Math.floorMod(preset, 20) + "." + names[i], base[i], 0f, hi);
+			if (variety > 0f) {
+				if ((i & 1) == 0) layer = roll(day, seed, 21 + (i >> 1)); // (a layer's coverage and its density share the roll)
+				float shared = 0.4f * whole + 0.6f * layer;
+				// keyed by the day number, not the preset: the same preset on another day differs. A fraction of the value, so a
+				// zero stays zero; a day's values are the same whichever frame asks, so the blend into the next day is continuous
+				v *= 1f + variety * ((1f - link) * roll(day, seed, i + 1) + link * shared);
+			}
+			values[i] = Math.max(0f, Math.min(hi, v));
+		}
+		return values;
+	}
+
+	/**
+	 * (variety) What it costs for profile b to follow profile a: the same profile twice is ruled out (100), and with the
+	 * gradual changes a change of sky above MAX_STEP costs 1, and more the further it goes.
+	 */
+	private static float cost(int a, int b, boolean gradual) {
+		if (a == b) return 100f;
+		float gap = Math.abs(LOAD[a] - LOAD[b]);
+		return gradual && gap > MAX_STEP ? 1f + 10f * (gap - MAX_STEP) : 0f;
+	}
+
+	/**
+	 * (variety) One round's cards, in a random order: twenty cards drawn from the profiles by their weights (systematic
+	 * resampling: a profile of weight w gets 20 w / sum cards, rounded up or down by the round's own roll, so a common one
+	 * comes about twice, a rare one in about every second round, and with all weights equal each comes exactly once), then
+	 * shuffled (Fisher-Yates on a hash of the round and the seed).
+	 */
+	private static void draw(long round, long seed, float[] weight, int[] cards) {
+		double total = 0.0;
+		for (float w : weight) total += w;
+		long h = mix(round * 0x9E3779B97F4A7C15L + seed * 0xD1B54A32D192ED03L + 0x14057B7EF767814FL);
+		double offset = (h >>> 11) / (double) (1L << 53), edge = 0.0;
+		int n = 0, top = 0;
+		for (int i = 0; i < 20; i++) {
+			if (weight[i] > weight[top]) top = i;
+			double from = Math.ceil(edge - offset);
+			edge += 20.0 * weight[i] / total;
+			double to = Math.ceil(edge - offset);
+			for (long c = (long) Math.max(from, 0.0); c < (long) to && n < 20; c++) cards[n++] = i;
+		}
+		while (n < 20) cards[n++] = top; // (rounding at the edge: the commonest takes the last card)
+		for (int i = 19; i > 0; i--) {
+			h = mix(h);
+			int j = (int) ((h >>> 33) % (i + 1));
+			int t = cards[i];
+			cards[i] = cards[j];
+			cards[j] = t;
+		}
+	}
+
+	/** (variety) The cost of a whole round's order (see cost), with its first card after the one the round before ended on. */
+	private static float cost(int[] c, int last, boolean gradual) {
+		float total = cost(last, c[0], gradual);
+		for (int i = 0; i < 19; i++) total += cost(c[i], c[i + 1], gradual);
+		return total;
+	}
+
+	/**
+	 * (variety) The profile the shuffled bag deals to a day. The round's shuffled cards are put in a better order by swapping:
+	 * each step makes the one swap that lowers the cost of the order most (none twice in a row; with the gradual changes, as
+	 * few abrupt changes of sky as the cards allow), until no swap helps. The last card never moves, and the first is judged
+	 * against the previous round's last card as drawn, so a day needs its round and the one before and no more, and the
+	 * answer is the same whichever day is asked first.
+	 */
+	static int dealt(long day, long seed, float[] weight, boolean gradual) {
+		long round = Math.floorDiv(day, 20L);
+		int slot = (int) Math.floorMod(day, 20L);
+		// (two rounds are kept: a frame asks for today's and tomorrow's, which are one round but for the last day of each)
+		int key = java.util.Arrays.hashCode(weight);
+		Deck a = deckA, b = deckB;
+		if (a != null && a.matches(round, seed, gradual, key)) return a.cards[slot];
+		if (b != null && b.matches(round, seed, gradual, key)) return b.cards[slot];
+		int[] cards = order(round, seed, weight, gradual);
+		deckB = a;
+		deckA = new Deck(round, seed, gradual, key, cards);
+		return cards[slot];
+	}
+
+	/** (variety) A round's order, kept for the frames that follow (see dealt). */
+	private record Deck(long round, long seed, boolean gradual, int weights, int[] cards) {
+		boolean matches(long r, long s, boolean g, int w) {
+			return this.round == r && this.seed == s && this.gradual == g && this.weights == w;
+		}
+	}
+
+	private static volatile Deck deckA, deckB;
+
+	private static int[] order(long round, long seed, float[] weight, boolean gradual) {
+		int[] c = new int[20], before = new int[20];
+		draw(round, seed, weight, c);
+		draw(round - 1, seed, weight, before);
+		int last = before[19];
+		float now = cost(c, last, gradual);
+		for (int step = 0; step < 40 && now > 0f; step++) {
+			float best = now;
+			int bi = -1, bj = -1;
+			for (int i = 0; i < 19; i++) {
+				for (int j = i + 1; j < 19; j++) {
+					if (c[i] == c[j]) continue;
+					int t = c[i]; c[i] = c[j]; c[j] = t;
+					float x = cost(c, last, gradual);
+					c[j] = c[i]; c[i] = t;
+					if (x < best - 1e-4f) { best = x; bi = i; bj = j; }
+				}
+			}
+			if (bi < 0) break;
+			int t = c[bi]; c[bi] = c[bj]; c[bj] = t;
+			now = best;
+		}
+		return c;
+	}
+
+	/** (2026-12) Which profile a day takes: the shuffled bag, the sequence (offset), a weighted deterministic random pick, or the fixed one. */
+	private static int profileIndex(long day, long seed, float[] weight) {
+		int mode = CloudConfig.dailyMode();
+		if (mode == 1) {
+			float sum = 0f;
+			for (float w : weight) sum += w;
+			float t = unit(mix(day * 0x9E3779B97F4A7C15L + seed)) * sum;
+			for (int i = 0; i < 20; i++) if ((t -= weight[i]) < 0f) return i;
+			return 19;
+		}
+		if (mode == 2) return CloudConfig.dailyPreset();
+		if (mode == 3) return dealt(day + CloudConfig.dailyOffset(), seed, weight, CloudConfig.dailyGradual());
+		return (int) Math.floorMod(day + CloudConfig.dailyOffset(), 20L);
 	}
 
 	/**
@@ -179,16 +420,43 @@ public final class CloudWeather {
 		if (VANILLA_DIRECTION) { dx = 1f; dz = 0f; dl = 1f; }
 		// fair-weather days stay open; humid ones crowd; warm humid windy days tower
 		float cov = baseCover(humidity, warmth);
-		// (coherent weather) where and when the player is: the biome (the sky follows a new one over BIOME_SECONDS) and the hour
-		boolean coherent = CloudConfig.coherent();
-		if (!this.started || snap || !coherent) this.biome = coherent ? this.biomeHumidity : TEMPERATE;
-		else this.biome += (this.biomeHumidity - this.biome) * (1f - (float) Math.exp(-Math.max(dt, 0f) / BIOME_SECONDS));
-		if (coherent) cov = coherentCover(cov, warmth, u, this.biome);
 		float typ = clamp01(0.15f + 0.75f * humidity * warmth + 0.35f * wind - 0.1f);
 		float cirrusAmount = clamp01(cir * 1.3f - 0.25f) * (1f - 0.5f * humidity) + 0.1f;
 		// (2026-11) the altocumulus: none on about one day in six, a full field on about one in six, some in between; less on humid
 		// days (the cumulus crowd the sky), none in rain (the overcast hides it)
 		float altoAmount = smoothstep(0.15f, 0.85f, lerp(a[5], b[5], w)) * (1f - 0.4f * humidity);
+		// (2026-12) the curled cirrus and the high sheet with the previous weather: they follow its humidity and its cirrus amount
+		float cumulusDensityTarget = 1f, altoDensityTarget = 1f;
+		float cirrusCoverageTarget = 0.03f + 0.3f * cirrusAmount, cirrusDensityTarget = 0.1f;
+		float astrCoverageTarget = 0.1f + 0.9f * humidity * humidity, astrDensityTarget = 0.3f;
+		// (2026-12, daily profiles; merged from the branch) twenty graduated presets, mapped onto this mod's layers
+		boolean daily = CloudConfig.dailyWeather();
+		if (daily) {
+			float[] weight = weights();
+			float[] da = profile(profileIndex(k, seed, weight), k, seed), db = profile(profileIndex(k + 1, seed, weight), k + 1, seed);
+			// the two cumulus-family layers become one field: their union controls coverage, the large-cumulus share the type
+			float c0 = da[0], c1 = da[2], n0 = db[0], n1 = db[2];
+			float ca = 1f - (1f - Math.min(c0, 1f)) * (1f - Math.min(c1, 1f));
+			float cb = 1f - (1f - Math.min(n0, 1f)) * (1f - Math.min(n1, 1f));
+			cov = lerp(ca * 0.62f, cb * 0.62f, w);
+			float shareA = c1 / Math.max(c0 + c1, 0.001f), shareB = n1 / Math.max(n0 + n1, 0.001f);
+			typ = lerp(0.18f + 0.72f * shareA, 0.18f + 0.72f * shareB, w);
+			float densA = (c0 * da[1] + c1 * da[3]) / Math.max(c0 + c1, 0.001f);
+			float densB = (n0 * db[1] + n1 * db[3]) / Math.max(n0 + n1, 0.001f);
+			cumulusDensityTarget = lerp(densA, densB, w) / 0.5f;
+			altoAmount = lerp(da[4] * 0.9f, db[4] * 0.9f, w);
+			altoDensityTarget = lerp(da[5], db[5], w) / 0.5f;
+			cirrusCoverageTarget = lerp(da[6], db[6], w);
+			cirrusDensityTarget = lerp(da[7], db[7], w);
+			astrCoverageTarget = lerp(da[8], db[8], w);
+			astrDensityTarget = lerp(da[9], db[9], w);
+			wind = 0.35f + 0.65f * wind;
+		}
+		// (coherent weather) where and when the player is: the biome (the sky follows a new one over BIOME_SECONDS) and the hour
+		boolean coherent = CloudConfig.coherent();
+		if (!this.started || snap || !coherent) this.biome = coherent ? this.biomeHumidity : TEMPERATE;
+		else this.biome += (this.biomeHumidity - this.biome) * (1f - (float) Math.exp(-Math.max(dt, 0f) / BIOME_SECONDS));
+		if (coherent) cov = coherentCover(cov, warmth, u, this.biome);
 		float speed = 2.5f + 7.5f * wind * wind;
 		// (1.1) the player's cloud settings (live): coverage offset on the day's (0.10..0.72 without it, so the clamp leaves the
 		// default exact) and the day's type forced, both before the rain and thunder below, which still close in and tower
@@ -209,6 +477,8 @@ public final class CloudWeather {
 		if (userType < 0f) typ = lerp(typ, Math.min(typ, 0.3f), clear); // (a shape the player forced stays)
 		altoAmount *= 1f - clear;
 		cirrusAmount *= 1f - 0.6f * clear;
+		cirrusCoverageTarget *= 1f - 0.6f * clear;
+		astrCoverageTarget *= 1f - clear;
 		// (overcast) rain: the sky closes into one continuous deck (coverage above 1), darker; thunder: towering storm clouds
 		// (coherent weather) the rain announces itself (single player: its timer's last minutes) and leaves slowly (its memory
 		// fades over AFTER_SECONDS): the clouds gather to a nearly closed sky before the first drop and break up from one after
@@ -235,20 +505,33 @@ public final class CloudWeather {
 		speed *= CloudConfig.wind(); // (1.1: live)
 		cirrusAmount *= 1f - 0.7f * rain;
 		altoAmount *= 1f - rain;
+		// (2026-12) rain and thunder close the high sheet in (a setting per unit of rain and thunder, and the sheet thickens) and
+		// thin the curled cirrus out as before
+		cirrusCoverageTarget *= 1f - 0.7f * rain;
+		astrCoverageTarget += CloudConfig.rainCoverage() * rain + CloudConfig.thunderCoverage() * thunder;
+		astrDensityTarget = lerp(astrDensityTarget, Math.max(astrDensityTarget, 0.6f), Math.max(rain, thunder));
+		float transition = daily ? CloudConfig.dailyTransition() : 4f;
 		if (!this.started || snap) {
 			this.started = true;
 			this.coverage = cov;
 			this.type = typ;
 			this.cirrus = cirrusAmount;
 			this.alto = altoAmount;
+			this.cumulusDensity = cumulusDensityTarget;
+			this.altoDensity = altoDensityTarget;
+			this.cirrusCoverage = cirrusCoverageTarget;
+			this.cirrusDensity = cirrusDensityTarget;
+			this.astrCoverage = astrCoverageTarget;
+			this.astrDensity = astrDensityTarget;
 			this.storm = stormy;
 			this.windSpeed = speed;
 			this.windX = dx / dl;
 			this.windZ = dz / dl;
 			return;
 		}
-		// rain thickens the clouds over a few seconds (the game's rain level itself ramps over ~5 s)
-		float f = 1f - (float) Math.exp(-Math.max(dt, 0f) / 4f);
+		// rain thickens the clouds over a few seconds (the game's rain level itself ramps over ~5 s; with the daily profiles,
+		// over mcopt.shade.clouds.dailyTransition)
+		float f = 1f - (float) Math.exp(-Math.max(dt, 0f) / transition);
 		this.coverage += (cov - this.coverage) * f;
 		this.type += (typ - this.type) * f;
 		// (1.1: a change in the settings screen shows at once, not over the weather's ~4 s; the history blends it in in ~1 s)
@@ -258,6 +541,12 @@ public final class CloudWeather {
 		}
 		this.cirrus += (cirrusAmount - this.cirrus) * f;
 		this.alto += (altoAmount - this.alto) * f;
+		this.cumulusDensity += (cumulusDensityTarget - this.cumulusDensity) * f;
+		this.altoDensity += (altoDensityTarget - this.altoDensity) * f;
+		this.cirrusCoverage += (cirrusCoverageTarget - this.cirrusCoverage) * f;
+		this.cirrusDensity += (cirrusDensityTarget - this.cirrusDensity) * f;
+		this.astrCoverage += (astrCoverageTarget - this.astrCoverage) * f;
+		this.astrDensity += (astrDensityTarget - this.astrDensity) * f;
 		this.storm += (stormy - this.storm) * f;
 		this.windSpeed += (speed - this.windSpeed) * f;
 		float nx = this.windX + (dx / dl - this.windX) * f, nz = this.windZ + (dz / dl - this.windZ) * f;
@@ -297,7 +586,8 @@ public final class CloudWeather {
 	}
 
 	public String describe() {
-		return String.format(java.util.Locale.ROOT, "coverage %.2f type %.2f cirrus %.2f storm %.2f wind %.1f b/s (%.2f, %.2f)", this.coverage, this.type,
-			this.cirrus, this.storm, this.windSpeed, this.windX, this.windZ);
+		return String.format(java.util.Locale.ROOT, "coverage %.2f type %.2f cirrus %.2f (%.3f x %.2f) sheet %.2f x %.2f storm %.2f wind %.1f b/s (%.2f, %.2f)",
+			this.coverage, this.type, this.cirrus, this.cirrusCoverage, this.cirrusDensity, this.astrCoverage, this.astrDensity, this.storm, this.windSpeed,
+			this.windX, this.windZ);
 	}
 }
