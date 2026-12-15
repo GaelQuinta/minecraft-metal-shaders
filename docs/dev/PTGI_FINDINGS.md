@@ -21,9 +21,7 @@ What was tried for path-traced lighting and what came of it, one row each with i
 | Real block models in place of outline boxes | Beds, chests and shelves take and cast light by their shape | Balanced | [Test switches](PTGI_ISOLATION.md#test-switches) |
 | Waving leaves lit from the face at rest | A shaded leaf block holds at 28 to 29 of 255 where it swung between 25 and 42 | Every preset | [Leaves](PTGI_ISOLATION.md#waving-leaves-going-dark) |
 | The strip a waving leaf face slides past its block, lit from the leaf it slid out of | Leaf texels left untraced: 2,232 to 29,184 by case to none; about 0.03 ms of trace where no face has slid | Every preset | [Leaves](PTGI_ISOLATION.md#waving-leaves-going-dark) |
-| A moved shadow's share counted only against lamps the receiver sees, with no step at 1% | With a bright lamp behind a wall, strongly changed texels followed: 0.47 to 0.64; flicker near a walking player unchanged at 1.02 to 1.04 of a standing one | Balanced | [Shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest) |
 | The player's sun shadow and lit feet in first person | The player casts a sun shadow where the game draws no body, and the ground under the feet is no longer black | Every preset (sun), Balanced (feet) | [Shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest) |
-| Lamp shadows that follow a moving entity, history shortened by the share of light that changed | Light near a walking player changed 36 times as much as near a standing one before the share rule, 1.02 times after | Balanced | [Shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest) |
 | Shaders prepared from the title screen and saved per machine | A launch with an empty system cache prepares in 4.6 s against 39.5 s | Every preset | [Warm-up](PTGI_ISOLATION.md#warm-up) |
 | Build first what the first traced frame needs | First traced frame 8.2 s after the world's first frame on a first-ever launch | Every preset | [Warm-up](PTGI_ISOLATION.md#warm-up) |
 | Ray grids of 42% and 37.5% | Error 3.70 and 3.73 against 3.65 at 50% in a lamp-lit interior | Ray resolution steps | [MetalFX upscale](PTGI_ISOLATION.md#metalfx-upscale-replay-only) |
@@ -33,6 +31,7 @@ What was tried for path-traced lighting and what came of it, one row each with i
 
 | Tried | Result so far | Waits for | Record |
 |---|---|---|---|
+| Lamp shadows that keep up with a moving entity, history shortened by the share of light that changed (the option "Fast player shadows") | The shadow follows within a few frames where it took about 110. Measured flicker near a walking player is 1.02 to 1.04 of a standing one, yet in play the noise around the moving player was still judged not worth it (15 December 2026), so it is off by default and in no preset | Less noise around a moving player | [Shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest) |
 | Light memory for hidden lights | The best filtered image in a lit interior, at 1.36 times the trace; no gain where nothing is hidden | A cheaper way to know which lamps are hidden | [Lamp sampling trials](PTGI_ISOLATION.md#lamp-sampling-trials-that-were-not-taken-up) |
 | Light detail in the filter's edge stop | Settled blur 2.06% to 1.22% of the level in a lamp-lit room | A look in play; flicker beside features one texel wide | [Item 4, detail](#item-4-light-detail) |
 | Lamp changes answered by the filter | Error 16 frames after a torch is removed, 5.3% to 3.2% | A look in play | [Item 4, lamp changes](#item-4-lamp-changes) |
@@ -80,7 +79,6 @@ What was tried for path-traced lighting and what came of it, one row each with i
 
 - Bounced light that lingers after a lamp is removed.
 - Base M3 and M4 chips, and memory on an 8 GB machine.
-- Lamp shadows behind a walking player, judged in play with the share rule (the step at a 1% share is gone and hidden lamps no longer count).
 - Waving leaves with a moving camera and in rain.
 - The saved pipeline file's size after days of play.
 - A traced reflection on wet ground, and a sky-wide lightning flash.
@@ -105,7 +103,10 @@ Found on the way and still open:
 |---|---|---|
 | Any block edit shortens every rough reflection's history on screen to three frames | `GI_ROUGH_EDIT_FRAMES`, `ptgi_rough_reflections.metal`: one value for the frame, not for the edited region | A held rough floor under a small bright lamp goes from no specks to about 11 a frame while a block far away is edited. Limiting it to the edit's surroundings would leave a lamp put out across the room in the floor for longer |
 | A lamp put out keeps about 15% of its rough reflection 16 frames after | The same file | The reflection of a removed light fades over about half a second |
+| Hold frame rate judges the frame too soon after its own change, and after arriving | `GiBudget.step`: the next step may come 45 frames after the last, while a ray grid step makes the frame dearer until the history has refilled, and the first seconds in a world are not counted as loading | In the game at Quality it lowers six things in fourteen seconds and ends at a 25% ray grid and 73 fps for a target of 60. [Record](PTGI_ISOLATION.md#hold-frame-rate-absent-stages-and-dependencies) |
 | Without stage timings Hold frame rate works from estimates | `GiBudget`: a GPU with no stage timestamps, a failed readout, or a view where the stamps overflow (every mirror at once) | It can still drop a feature that saves less than its estimate. It no longer flips |
+| The replay of a capture taken at Quality runs without the built-in materials, the cloud-dimmed sun and the player's feet | `replay.m`: these are not among the switches it takes from a capture, and it has no player | The replayed frames are not the game's: 0 of 96 dispatches matched on a capture from the game. The replay says so for each frame. [Record](PTGI_ISOLATION.md#what-a-gi-capture-holds-and-the-replays-measurements-14-december-2026) |
+| The replay's check of a real capture expects identical frames from identical seeds | `replay.m`, `check`: with the light cache on, its sums land in a different order each run | The step fails on any capture taken at Balanced or above unless `GI_LIGHT_CACHE=0` is set for it |
 | With the bounce split on, a failed window-sun pass leaves the direct pass on the wrong sun variant | `mcgipixel.m`, the swap to the live sun: the split's passes were built before it | Wrong sunlight through windows, on a failure path of a switch that is off by default |
 | A vine drawn within a fifth of a block of a leaf face in the same plane can take the leaf's light | `giFoliageSlid`, `ptgi_pixel.metal` | A thin strip of vine lit as the leaf beside it |
 
