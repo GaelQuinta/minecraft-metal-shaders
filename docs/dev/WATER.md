@@ -212,6 +212,14 @@ draws, so the depths are equal bit for bit and the depth test stays GreaterEqual
 
 - `shade_own_wpre_fs` has to follow `shade_own_fs`: a fragment it keeps that `shade_own_fs` blends or drops would hide what
   is behind it. Today: `waterFull`, and not the unlit Nether / End path nor the flat-light switch.
+- It also has to read every vertex output whose computation `shade_own_fs` keeps alive in `own_vs`. The same vertex
+  function is not enough for equal depths: each pipeline is compiled with the outputs its own fragment stage reads, and
+  under fast math the position can come out a last bit apart when one of them drops work the other keeps. The current's
+  quad normal (`flowNormal`, 2026-12-14) did that: with moving water near, the colour draw failed the depth test against
+  the pre-pass in whole 32-pixel tiles and a lake beside a current showed dark flickering squares (M4 Pro, macOS 27.2,
+  with path tracing on or off; clean with `mcopt.shade.water.prepass=false`). The pre-pass now reads the normal too.
+  An invariant position (`[[position, invariant]]` with `preserveInvariance`) cured it as well and would hold for any
+  later output; it was not taken here because it changes how every terrain vertex is compiled.
 - Not issued with `mcopt.shade.water.far` (that stage blends) nor with `mcopt.shade.water.reflHist` (its history write is a
   side effect: the GPU runs the colour stage whatever the depth test says, so nothing would be spared).
 - `tools/shade/own/check.sh` links the stage into its pipelines for every translucent variant. In game a pipeline that

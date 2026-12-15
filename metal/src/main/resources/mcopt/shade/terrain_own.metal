@@ -955,6 +955,13 @@ fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame 
 	bool dims = sf.flags.x != SHADE_DIM_OVERWORLD;
 #endif
 	if (!waterFull || (dims && !shadeDimsLit(sf)) || shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) discard_fragment();
+#ifndef SHADE_LEAN_NOFALLS
+	// Read own_vs' quad normal as shade_own_fs does (a unit normal never passes this test). A pipeline whose fragment stage
+	// leaves a vertex output unread is compiled without it, and with the normal's fetches gone the same vertices came out a
+	// last bit apart in depth: the colour draw then failed GreaterEqual against this one's depth in whole 32-pixel tiles, and
+	// a lake beside a current showed dark flickering squares where the water was not drawn.
+	if (in.flowNormal.y > 2.0h) discard_fragment();
+#endif
 }
 #endif
 
