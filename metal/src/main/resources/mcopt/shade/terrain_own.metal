@@ -428,7 +428,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_OWN_TRANSLUCENT
 		if (translucentTraced && translucentGlass)
 			shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
-				shadeLook2Near(p, sl), p, weak, lichen, &translucentSky, false);
+				shadeLook2Near(p, sl), p, weak, lichen, ember, &translucentSky, false);
 #endif
 #ifdef SO_GI_RECEIVER
 		if (gi != nullptr) {
