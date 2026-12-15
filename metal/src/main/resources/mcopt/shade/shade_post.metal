@@ -946,7 +946,7 @@ static inline float3 shadeFullHdr(float3 scene, constant ShadeLook &L, constant 
 	float3 c = shadeLottes(c0, float4(L.tonemap.xy, P.x.zw));
 	float3 y = max(shadeRows(L.gradeOut, c), 0.0);
 	y = max(y * L.grade3.rgb + L.grade2.rgb, 0.0);
-	y = shadeHueKeep(c0, y, L.bounce.w, P.x.y, shadeSceneSat(scene)); // (grade.hueKeep) the same keep as the SDR image, capped at the peak
+	y = shadeHueKeep(c0, y, L.lookEm.y, P.x.y, shadeSceneSat(scene)); // (grade.hueKeep) the same keep as the SDR image, capped at the peak
 	y = shadeBlackFloor(y, L.grade2.w);
 	// Hue-preserving peak bound after grading; never independently clip colour channels.
 	return y / max(1.0, max(max(y.r, y.g), y.b) / P.x.y);

@@ -25,7 +25,7 @@ keep and exposure are in `GRADE.md`.
 | `mcopt.shade.light.ember` | 1 / 1 | 0..1: outdoors (overworld, faded out by `shadeIndoor`), the block-light term sees a green albedo pulled toward its own luminance in a warm grey (1.35, .85, .5) (`shadeEmberWeight` / `shadeEmberAlbedo`); under path tracing the receiver's GI albedo gets it by the block light's share (`shadeLit2` giAlbedo) |
 | `mcopt.shade.emissive.tint` | 1 / 1 | warm emitters' hottest texels keep their own hue (hue hold k 3, gain 3 instead of a pale (1, .86, .62) at 4.8x); a pale cool emitter on its own block light 15 (sea lantern) keeps 0.15 of that light and glows in its own aqua (`shadeCoolGlow`, terrain_own.metal) |
 
-The first five and the pool flag are packed into `ShadeLook.rainbow.w` (`ShadeLook.emissiveLook()`, bit table there and in
+The first five and the pool flag are packed into `ShadeLook.lookEm.x` (offset 1248) (`ShadeLook.emissiveLook()`, bit table there and in
 `shade_m2.metal`); the colour volume gets the pool flag as the sign of `ShadeColorLights.tune.z`. Style defaults follow
 `ShadeSettings.iteration()`; a set key wins. `mcopt.shade.user.torchKelvin` has no style default (see below).
 

@@ -35,7 +35,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1296 : ShadeExperimental.PTGI ? 1280 : 1248;
+	public static final int SIZE = ShadePbr.SSR ? 1328 : ShadeExperimental.PTGI ? 1312 : 1280;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -63,10 +63,12 @@ public final class ShadeLook {
 		FANTASY_MAGIC = 1200,
 		// (lava blackbody emissives) block/lava_still and block/lava_flow atlas UV rectangles (u0, v0, u1, v1)
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
+		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep; the sea lantern's atlas sprite (u0, v0, u1)
+		LOOK_EM = 1248, SEA_LANTERN = 1264,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1248, GI_CONTROL = 1264,
+		GI_SCENE = 1280, GI_CONTROL = 1296,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1280;
+		PBR_SSR = 1312;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -554,8 +556,7 @@ public final class ShadeLook {
 		put4(b, RAINBOW, bow, Live.f("mcopt.shade.rainbowLand", 1f, 0f, 2f), bowNear, 0f);
 		float skyRain = f.skyRain(), fogRain = f.fogRain();
 		put4(b, AMBIENT_ART, this.ambientTint[0], this.ambientTint[1], this.ambientTint[2], 0.06f * (1f - 0.7f * skyRain) * Live.f(U + "bounce", 1f, 0f, 4f) * this.l2Bounce);
-		// w: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
-		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f));
+		put4(b, BOUNCE, 0.62f, 0.56f, 0.44f, 0f);
 		// w (1.1): the water's clarity (ShadeSettings: its absorption divided by it; 1 = as released; was the unused scene contrast)
 		put4(b, GRADE0, 0f, this.saturation, (ShadeSettings.look() == 1 ? 0.18f : ShadeSettings.iteration() ? 0f : 0.10f) * Live.f(U + "vibrance", 1f, 0f, 4f), ShadeSettings.clarity());
 		put4(b, GRADE1, this.wbGain[0], this.wbGain[1], this.wbGain[2],
@@ -753,6 +754,9 @@ public final class ShadeLook {
 			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
+		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, 0f);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);

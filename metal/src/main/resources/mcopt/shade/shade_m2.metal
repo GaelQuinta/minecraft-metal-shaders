@@ -111,7 +111,7 @@ static inline bool shadeInRect(float2 uv, float4 r) {
 }
 
 // ---- (look pass) glowing blocks' colour ------------------------------------------------------------------------------------
-// ShadeLook.rainbow.w, the glowing blocks' look (packed by ShadeLook.emissiveLook(), live; float-exact, < 2^24):
+// ShadeLook.lookEm.x, the glowing blocks' look (packed by ShadeLook.emissiveLook(), live; float-exact, < 2^24):
 //   bit 0       mcopt.shade.lava.look      lava glows in its own texture's colours (0: the colour ramp before it)
 //   bit 1       mcopt.shade.emissive.look  flames, lanterns, glowstone glow in their own hue (0: one fixed orange)
 //   bits 2-11   mcopt.shade.lava.churn     x 100 (0..300): the drift of hot and cool patches across lava
@@ -122,9 +122,9 @@ static inline bool shadeInRect(float2 uv, float4 r) {
 #define SHADE_EM_LAVA 1
 #define SHADE_EM_WARM 2
 #define SHADE_EM_TINT 8388608
-static inline bool shadeEmLook(constant ShadeLook &L, int bit) { return (int(L.rainbow.w) & bit) != 0; }
-static inline float shadeLavaChurn(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 2) & 1023) * 0.01; }
-static inline float shadeLavaCore(constant ShadeLook &L) { return float((int(L.rainbow.w) >> 12) & 127) * 0.01; }
+static inline bool shadeEmLook(constant ShadeLook &L, int bit) { return (int(L.lookEm.x) & bit) != 0; }
+static inline float shadeLavaChurn(constant ShadeLook &L) { return float((int(L.lookEm.x) >> 2) & 1023) * 0.01; }
+static inline float shadeLavaCore(constant ShadeLook &L) { return float((int(L.lookEm.x) >> 12) & 127) * 0.01; }
 
 // A colour's hue kept, its chroma raised (k > 1: toward its strongest channel) or lowered (k < 1: toward white), peak 1.
 static inline float3 shadeHueHold(float3 c, float k) {
@@ -163,7 +163,7 @@ static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn
 // its own, not every pale face at block light 15 (rv round 1: snow, quartz, white concrete beside a lantern with smooth lighting
 // off, other level-15 emitters)
 static inline bool shadeSeaLanternAt(float2 uv, constant ShadeLook &L, float aspect) {
-	float u0 = L.gradeOut[1].w, v0 = L.gradeOut[2].w, u1 = L.gradeInInv[2].w;
+	float u0 = L.seaLantern.x, v0 = L.seaLantern.y, u1 = L.seaLantern.z;
 	return shadeInRect(uv, float4(u0, v0, u1, v0 + (u1 - u0) * aspect));
 }
 static inline float3 shadeCoolGlow(float3 lin, float cov) {
@@ -307,7 +307,7 @@ static inline half shadeSunShape(half nl, float softness) {
 
 // (fantasy style) The block-light curve F(b) = 0.76 b^9 + 0.24 b^3.2 (hot core, steep falloff) blended toward a broader falloff (reach 0 = F):
 // a torch keeps more of its energy far from the light, so a lantern's pool is larger and softer and coloured lights read further.
-// (look pass) with mcopt.shade.light.pool (ShadeLook.rainbow.w bit 2^19) the curve is steeper in its tail: 0.4 b^12 + 0.6 b^5
+// (look pass) with mcopt.shade.light.pool (ShadeLook.lookEm.x bit 2^19) the curve is steeper in its tail: 0.4 b^12 + 0.6 b^5
 // matches the old curve at levels 12-15 and stays within ~15 % down to level 9 (rooms lit by glowstone and lanterns), but is
 // half of it at level 6 and a quarter at level 4, so a torch lights a pool around itself (night meadows and lava-lit walls were
 // flooded flat) and a base torched every 4-5 blocks still reads lit (0.75 b^12 + 0.25 b^7 left dark gaps there;
@@ -318,7 +318,7 @@ static inline half shadeSunShape(half nl, float softness) {
 static inline half shadeIndoor(half sky, constant ShadeFrame &f) {
 	return f.flags.x == SHADE_DIM_OVERWORLD ? half(1.0) - smoothstep(half(0.2), half(0.6), sky) : half(0.0);
 }
-// (look pass, mcopt.shade.light.ember, ShadeLook.rainbow.w bits 20-22) How much of a green albedo's colour block light sees, outdoors
+// (look pass, mcopt.shade.light.ember, ShadeLook.lookEm.x bits 20-22) How much of a green albedo's colour block light sees, outdoors
 // in the overworld: a torch on grass read lime (lmeadow_night display (133,118,8), hue 53) because the RGB product of an amber light
 // (3.8, 1.62, .38: no blue) and a green albedo (red low, green high) keeps the albedo's green and the light's red and nothing else.
 // Leaves and grass reflect strongly past ~700 nm (chlorophyll's red edge), where a flame puts most of its light, so under it they
@@ -328,7 +328,7 @@ static inline half shadeIndoor(half sky, constant ShadeFrame &f) {
 // ferns) must be green too, so lime concrete, green wool, emerald and the mobs (entities pass no ember) keep their colour (rv round 1).
 // terrain_own computes it and passes it to shadeLit2 and to its coloured and held-light terms, so those use the same albedo.
 static inline half shadeEmberWeight(half3 albedo, half3 tint, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
-	int k = (int(L.rainbow.w) >> 20) & 7;
+	int k = (int(L.lookEm.x) >> 20) & 7;
 	if (k == 0 || f.flags.x != SHADE_DIM_OVERWORLD) return half(0.0);
 	half green = (albedo.g - max(albedo.r, albedo.b)) / max(albedo.g, half(1e-3));
 	half plant = (tint.g - max(tint.r, tint.b)) / max(tint.g, half(1e-3)); // plains grass .23, birch .23, spruce .37; untinted 0
@@ -348,7 +348,7 @@ static inline half shadeBlockCurve(half block, half indoor, constant ShadeLook &
 	half b9 = b3 * b3 * b3;
 	half f;
 	f = half(0.76) * b9 + half(0.24) * pow(max(block, half(1e-3)), half(3.2));
-	if ((int(L.rainbow.w) & 524288) != 0 && indoor < half(1.0)) {
+	if ((int(L.lookEm.x) & 524288) != 0 && indoor < half(1.0)) {
 		half b5 = b3 * block * block;
 		f = mix(half(0.4) * b9 * b3 + half(0.6) * b5, f, indoor);
 	}

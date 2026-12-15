@@ -118,18 +118,20 @@ struct ShadeLook {
 	float4 fantasyMagic;   // 1200
 	float4 lavaStill;      // 1216 block/lava_still atlas UV bounds (u0, v0, u1, v1)
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
+	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
+	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1; 0 = not found)
 #ifdef MCOPT_GI
-	float4 giScene;       // 1248 camera-relative scene origin, width in blocks (0 before publication)
-	float4 giControl;     // 1264 x = entity receivers, z = pixel capture active, w = replacing baked block light
+	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)
+	float4 giControl;     // 1296 x = entity receivers, z = pixel capture active, w = replacing baked block light
 #endif
 #ifdef SHADE_PBR_SSR
 #ifndef MCOPT_GI
-	float4 _ssrPad[2];    // 1248 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1280 either way
+	float4 _ssrPad[2];    // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1312 either way
 #endif
 	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
-	float4 pbrSsr;        // 1280 (only in the SSR-compiled terrain variants; every other struct ends where it did)
+	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants; every other struct ends where it did)
 #endif
 };
 
@@ -305,11 +307,11 @@ static inline float3 shadeHueKeep(float3 c, float3 y, float s, float cap, float 
 	return mix(y, h, s);
 }
 
-// shadeDisplay with the hue keep (strength L.bounce.w): the final pass and the hand.
+// shadeDisplay with the hue keep (strength L.lookEm.y): the final pass and the hand.
 static inline float3 shadeDisplayFinal(float3 x, constant ShadeLook &L) {
 	float3 y = shadeDisplay(x, L);
-	if (L.bounce.w <= 0.0) return y;
-	return shadeHueKeep(max(shadeRows(L.gradeIn, max(x, 0.0)), 0.0), y, L.bounce.w, 1.0, shadeSceneSat(x));
+	if (L.lookEm.y <= 0.0) return y;
+	return shadeHueKeep(max(shadeRows(L.gradeIn, max(x, 0.0)), 0.0), y, L.lookEm.y, 1.0, shadeSceneSat(x));
 }
 
 // ---- (fantasy style) the scene grade: teal shadows, magenta midtones, gold highlights -------------------------------

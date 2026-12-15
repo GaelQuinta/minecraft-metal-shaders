@@ -52,7 +52,7 @@ Distant Horizons bridge (`shade_bridge_*`, `dh_terrain.fs.metal`) round-trip dis
 Assumption: `grade2.rgb` = 0 and `grade3.rgb` = 1 (no tinted lift or gain). The channel order is taken from the scene and
 the range from `y`. A tinted lift would give near-greys a random hue, so weaken or skip the keep if one is ever added.
 
-Lane: `ShadeLook.bounce.w` (offset 316). It was packed as 0 and read by no shader or tool, so SIZE and offsets are unchanged.
+Lane: `ShadeLook.lookEm.y` (offset 1252), a float4 added after lavaFlow with the sea lantern sprite after it; SIZE grew by 32.
 
 Cost: `tools/shade/finaltime` (needs `SHADE_CLOUD_DEV_*` from `shade_clouds.metal` and `shade_dynlight.metal` in its
 prelude now; ran with a patched copy), Apple M5 Pro, 3024x1964, worst case (every pixel coloured, keep on), best of 8 x 3
