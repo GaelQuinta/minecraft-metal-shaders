@@ -3389,25 +3389,28 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 
 #if defined(SHADE_WATER_RTR) && !defined(SHADE_PRICE_NORTR)
 	if (!SHADE_FAR_NORTR && wp.swell3.w > 0.0 && w.prevExposure > 0.0 && w.look != nullptr && w.res != nullptr && w.look->ssr.y > 0.5) {
-		float3 qlo = float3(shadeQuadMin(color.r), shadeQuadMin(color.g), shadeQuadMin(color.b));
-		float3 qhi = float3(shadeQuadMax(color.r), shadeQuadMax(color.g), shadeQuadMax(color.b));
 #ifdef SHADE_WFAR_RTR
 		float kT = wp.swell3.w * fres * (1.0 - farT); // (1.2.9 far water: faded out toward D)
 #else
 		float kT = wp.swell3.w * fres;
 #endif
-		if (top && kT >= 0.04) {
-			bool far = !(hitWeight > 0.5 && tHit > 0.0);
-			float4 pc = w.look->prevViewProjNoJitter * (far ? float4(v, 0.0) : float4(w.p + v * tHit, 1.0));
-			float2 uvp = pc.xy / pc.w * 0.5 + 0.5;
-			if (pc.w > 0.0 && all(uvp > 0.0) && all(uvp < 1.0)) {
-				constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
-				float pd = float(w.res->prevDepth.sample(nearestClamp, uvp).r);
-				float vd = wSurf; // (2.0.1 opt) linear view depth already computed at wSurf (saves mat4xvec4)
-				if (pd < 60000.0 && abs(pd - vd) < 0.3 * vd + 1.0) {
-					float3 hp = float3(prev.sample(shadeWaterLinear, uvp).rgb) / w.prevExposure;
-					float3 pad = (qhi - qlo) * 0.25 + qhi * 0.02;
-					color = mix(color, clamp(hp, qlo - pad, qhi + pad), kT);
+		bool wantRtr = top && kT >= 0.04;
+		if (simd_any(wantRtr)) {
+			float3 qlo = float3(shadeQuadMin(color.r), shadeQuadMin(color.g), shadeQuadMin(color.b));
+			float3 qhi = float3(shadeQuadMax(color.r), shadeQuadMax(color.g), shadeQuadMax(color.b));
+			if (wantRtr) {
+				bool far = !(hitWeight > 0.5 && tHit > 0.0);
+				float4 pc = w.look->prevViewProjNoJitter * (far ? float4(v, 0.0) : float4(w.p + v * tHit, 1.0));
+				float2 uvp = pc.xy / pc.w * 0.5 + 0.5;
+				if (pc.w > 0.0 && all(uvp > 0.0) && all(uvp < 1.0)) {
+					constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
+					float pd = float(w.res->prevDepth.sample(nearestClamp, uvp).r);
+					float vd = wSurf; // (2.0.1 opt) linear view depth already computed at wSurf (saves mat4xvec4)
+					if (pd < 60000.0 && abs(pd - vd) < 0.3 * vd + 1.0) {
+						float3 hp = float3(prev.sample(shadeWaterLinear, uvp).rgb) / w.prevExposure;
+						float3 pad = (qhi - qlo) * 0.25 + qhi * 0.02;
+						color = mix(color, clamp(hp, qlo - pad, qhi + pad), kT);
+					}
 				}
 			}
 		}

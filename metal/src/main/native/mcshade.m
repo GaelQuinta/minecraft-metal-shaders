@@ -524,8 +524,16 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
 		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
 		    enc->depth != depth || depth.textureType != MTLTextureType2D || !(depth.usage & MTLTextureUsageShaderRead)) return 0;
+		// AoParams.size.xy (ShadeAo.render): full-resolution live DRS rectangle after the two matrices.
+		if (!pipeline || !target || !params || size < 160) return 0;
+		float live[2];
+		memcpy(live, (const char *)params + 128, sizeof live);
+		if (!(live[0] > 0.0f && live[1] > 0.0f) || !isfinite(live[0]) || !isfinite(live[1])) return 0;
+		NSUInteger w = ((NSUInteger)live[0] + 1) / 2, h = ((NSUInteger)live[1] + 1) / 2;
+		if (!w || !h || w > target.width || h > target.height) return 0;
+		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		if (pre) {
-			id<MTLComputeCommandEncoder> c = [mc_frame_cmd(enc) computeCommandEncoder];
+			id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
 			c.label = @"mcopt shade: CORTAO prepass";
 			if (bake) {
 				[c setComputePipelineState:bake];
@@ -536,11 +544,43 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 			[c setTexture:depth atIndex:0];
 			[c setTexture:data atIndex:1];
 			[c setBytes:params length:size atIndex:0];
-			[c dispatchThreads:MTLSizeMake(data.width, data.height, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+			// coLoss reaches 48 texels beyond a receiver. Include every possible 4x4 representative of
+			// that footprint so aoPlane writes the same empty border through mip 2 after a scale change.
+			NSUInteger pw = MIN(data.width, (w + 48 + 3) & ~(NSUInteger)3);
+			NSUInteger ph = MIN(data.height, (h + 48 + 3) & ~(NSUInteger)3);
+			[c dispatchThreads:MTLSizeMake(pw, ph, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 			[c endEncoding];
 		}
-		id<MTLTexture> inputs[] = {pre ? data : depth, history, table};
-		encodeFullscreenPass(enc, pipeline, target, 0, inputs, pre ? 3 : 2, params, size, 0, "mcopt shade: AO");
+		// aoHistory clamps to the previous live rectangle. Above 4095 world pixels terrain_own's
+		// UNORM12 scale can round its edge up. Clear that narrow guard to the old empty result (1,0)
+		// without shading any extra pixels or changing the history texture's dimensions.
+		NSUInteger storeW = MIN(target.width, w + (target.width + 2047) / 4095);
+		NSUInteger storeH = MIN(target.height, h + (target.height + 2047) / 4095);
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.renderTargetWidth = storeW;
+		rp.renderTargetHeight = storeH;
+		rp.colorAttachments[0].texture = target;
+		rp.colorAttachments[0].loadAction = storeW > w || storeH > h ? MTLLoadActionClear : MTLLoadActionDontCare;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 0);
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		if (enc->samples && enc->sampleCount + 4 <= (int)enc->samples.sampleCount) {
+			MTLRenderPassSampleBufferAttachmentDescriptor *s = rp.sampleBufferAttachments[0];
+			s.sampleBuffer = enc->samples;
+			s.startOfVertexSampleIndex = enc->sampleCount++;
+			s.endOfVertexSampleIndex = enc->sampleCount++;
+			s.startOfFragmentSampleIndex = enc->sampleCount++;
+			s.endOfFragmentSampleIndex = enc->sampleCount++;
+		}
+		id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
+		r.label = @"mcopt shade: AO";
+		[r setViewport:(MTLViewport){0, 0, w, h, 0, 1}];
+		[r setRenderPipelineState:pipeline];
+		[r setFragmentBytes:params length:size atIndex:0];
+		[r setFragmentTexture:pre ? data : depth atIndex:0];
+		[r setFragmentTexture:history atIndex:1];
+		if (pre) [r setFragmentTexture:table atIndex:2];
+		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[r endEncoding];
 		mc_reopen_why = "after AO";
 		mc_render_reopen(enc);
 		return 1;

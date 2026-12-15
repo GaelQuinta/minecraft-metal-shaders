@@ -387,9 +387,14 @@ kernel void own_cull_r(constant CullFrame &f [[buffer(0)]], device const Section
 	}
 #ifdef MCOPT_SHADE
 	if (f.shadeClasses != 0) {  // (P8, the shadow culls: occ 0, no fat lists) the unit's size class (f is uniform: every lane gets here)
+		if (!simd_any(want)) return;
 		uint id = want ? shadeClassId(f, layer, rec.meta) : 0xFFFFFFFFu;
-		for (uint j = 0; j < 2 * SHADE_CLASSES; j++)
+		uint active = simd_or(want && id < 2 * SHADE_CLASSES ? (1u << id) : 0u);
+		while (active != 0u) {
+			uint j = ctz(active);
+			active &= active - 1u;
 			cullAppend((device atomic_uint *) &args[SHADE_CLASS_ARGS + j * 5 + 1], lists + j * f.listCap, f.listCap, id == j, r);
+		}
 		return;
 	}
 #endif
@@ -1641,7 +1646,12 @@ constant bool F_ORACLE_SET [[function_constant(17)]];
 constant bool F_ORACLE = is_function_constant_defined(F_ORACLE_SET) && F_ORACLE_SET;
 
 struct VOut {
+#ifdef MCOPT_SHADE
+	// Invariant position guarantees bit-identical depth between the water depth pre-pass (OWN_K_WPRE) and shade_own_fs.
+	float4 pos [[position, invariant]];
+#else
 	float4 pos [[position]];
+#endif
 	float sphericalVertexDistance [[function_constant(F_VARY)]];
 	float cylindricalVertexDistance [[function_constant(F_RICH)]];
 	float4 vertexColor [[function_constant(F_FLOATCOLOR)]];
@@ -1711,6 +1721,9 @@ constant int VS_MODE [[function_constant(7)]];
 constant bool FAT [[function_constant(2)]];
 constant bool CPU_CLIP [[function_constant(3)]];
 
+static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
+	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0),
+	bool seam = false);
 static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
 	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp = float3(0),
 	bool seam = false);
@@ -1819,12 +1832,11 @@ static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = fal
 // so v.pos + cam is the vertex's camera-relative position).
 // swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else.
 // nonFoliage (issue #105): true when the class map marks this cutout sprite as non-foliage (e.g. grass_block_side_overlay, ladders).
-static float3 ownSway(uint vi, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls,
+static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls,
                       thread float &swA, thread bool &nonFoliage, float shorten = 0.0) {
 	swA = 0.0;
 	nonFoliage = false;
 	if (sw.info.x < 1.0 && shorten == 0.0) return float3(0);
-	Vtx v = ownFetch(vi, arenaRaw);
 	float3 p = float3(v.pos);
 	// still past 48 blocks (fading from 24): sub-pixel motion there only shimmers under TAAU, and the far shadow cascade (opaque,
 	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5).
@@ -2051,10 +2063,11 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	if (OWN_TPROBE == 2 && TRANSLUCENT && !QUADS) vi = (base + tOff + quad) * 4 + corner;
 #endif
 	float3 rel;
+	Vtx v = ownFetch(vi, arenaRaw, TRANSLUCENT);
 	// (mcopt-shade 1.2.7) waving foliage: the cutout kinds' displacement, camera-relative
 	float swA = 0.0;
 	bool nonFoliage = false;
-	float3 disp = F_SWAY ? ownSway(vi, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage) : float3(0);
+	float3 disp = F_SWAY ? ownSway(vi, v, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage) : float3(0);
 #ifdef OWN_WATER_SEAMS
 	// (OwnWaterMerge) a lake's seam: a quad of the units listed apart, meta bit 19 (ownShade draws it a fraction of a pixel wide)
 	bool seam = TRANSLUCENT && !QUADS && (meta & (1u << 19)) != 0;
@@ -2062,12 +2075,12 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	const bool seam = false;
 #endif
 	if (F_ORACLE) {
-		VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+		VOut ov = ownVertex(vi, v, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 		ov.oracleUnit = unitRec;
 		if (quad == 0 && corner == 0 && unitRec != 0xffffffffu) oracleKept[unitRec] = oracleFrame;
 		return ov;
 	}
-	VOut ov = ownVertex(vi, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
+	VOut ov = ownVertex(vi, v, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	// (mcopt-shade 1.2.8) the coloured block light at this vertex (only where vanilla's block light reaches)
 	if (F_VARY && ov.shadeLight.x >= 0.02h) {
@@ -2133,27 +2146,8 @@ static inline half3 ownFlowNormal(float3 a, float3 b, float3 c, float3 d, float3
 #endif
 
 // one arena vertex as vanilla's terrain.vsh shades it (own_vs, own_mesh); rel: its section-relative position
-static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
+static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
 	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
-	Vtx v;
-	if (OWN_REC && COMPACT && !TRANSLUCENT) {
-		v = ownQrec(arenaRaw, vi >> 2, vi & 3);  // (solid / cutout: vi = record id * 4 + corner)
-	} else if (COMPACT && F_TIGHT) {
-		// CVtx as one uint4: px | py << 16, pz | lu << 16 | lv << 24, colour, u | v << 16
-		uint4 w = ((device const uint4 *) arenaRaw)[vi];
-		v.pos = packed_float3(OWN_POS3(arenaRaw, ushort(w.x), ushort(w.x >> 16), ushort(w.y)));
-		v.color = as_type<uchar4>(w.z);
-		v.uv0 = packed_float2(float2(ushort(w.w), ushort(w.w >> 16)) / 65536.0);
-		v.uv2 = short2(uchar(w.y >> 16), uchar(w.y >> 24));
-	} else if (COMPACT) {
-		CVtx c = ((device const CVtx *) arenaRaw)[vi];
-		v.pos = packed_float3(OWN_POS3(arenaRaw, c.px, c.py, c.pz));
-		v.color = c.color;
-		v.uv0 = packed_float2(float2(c.u, c.v) / 65536.0);
-		v.uv2 = short2(c.lu, c.lv);
-	} else {
-		v = ((device const Vtx *) arenaRaw)[vi];
-	}
 	VOut out = ownShade(v, origin, uploadMs, df, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 #ifdef MCOPT_SHADE
 	if (F_FLOW) {
@@ -2165,6 +2159,11 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 	}
 #endif
 	return out;
+}
+
+static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df, device const void *arenaRaw, constant Projection &proj,
+	constant Globals &g, constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
+	return ownVertex(vi, ownFetch(vi, arenaRaw, TRANSLUCENT), origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 }
 
 // a vertex as vanilla's terrain.vsh shades it (ownVertex's fetched one, or own_vs' from a quad record)
@@ -3873,6 +3872,7 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 		v.pos = packed_float3(OWN_POS3(arenaRaw, k.px, k.py, k.pz));
 		v.color = k.color;
 		v.uv0 = packed_float2(float2(k.u, k.v) / 65536.0);
+		v.uv2 = short2(k.lu, k.lv);
 	} else {
 		v = ((device const Vtx *) arenaRaw)[vi];
 	}
@@ -3886,7 +3886,7 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 		// an eleven-block stripe. Shorten its caster only, smoothly back to full height by ~14.5 degrees.
 		float3 z = float3(c.viewProj[0][2], c.viewProj[1][2], c.viewProj[2][2]);
 		float shorten = 1.0 - smoothstep(0.08, 0.25, normalize(z).y);
-		p += ownSway(vi, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, shorten);
+		p += ownSway(vi, v, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, shorten);
 	}
 	o.pos = c.viewProj * float4(p, 1.0);
 	o.pos.z -= c.depthBias * o.pos.w;
@@ -3960,6 +3960,9 @@ kernel void own_shadow_tcull(constant OwnTcullFrame &f [[buffer(0)]], device con
 	if (i >= f.sectionCount) return;
 	Section s = sections[i];
 	if (s.recCount == 0) return;
+	// When pad0 carries valid solid/cutout counts (bit 31), jump directly past opaque records (and exit if none translucent).
+	uint skip = (s.pad0 & (1u << 31)) != 0u ? ((s.pad0 & 0xFFFFu) + ((s.pad0 >> 16) & 0x7FFFu)) : 0u;
+	if (skip >= s.recCount) return;
 	int3 sec = int3(s.x, s.y, s.z) >> 4;
 	int dx = max(0, abs(sec.x - f.camSection.x) - 1), dz = max(0, abs(sec.z - f.camSection.z) - 1);
 	if (dx * dx + dz * dz >= f.viewDistance * f.viewDistance) return;
@@ -3971,7 +3974,7 @@ kernel void own_shadow_tcull(constant OwnTcullFrame &f [[buffer(0)]], device con
 		float3 v = o + select(float3(0), float3(16), pl.xyz > 0);
 		if (dot(pl.xyz, v) + pl.w < -0.5) return;
 	}
-	for (uint r = s.recStart; r < s.recStart + s.recCount; r++) {
+	for (uint r = s.recStart + skip; r < s.recStart + s.recCount; r++) {
 		uint meta = recs[r].meta;
 		if (((meta >> 9) & 3) != 2 || (meta & (1u << 18)) != 0) continue;  // (one version: the order-indexed units, not tsorted's copies)
 		if (tp.mode.x > 0.5) {

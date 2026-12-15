@@ -164,7 +164,6 @@ vertex ShadowTintOut shadow_tint_vs(uint vid [[vertex_id]], uint iid [[instance_
 fragment float4 shadow_tint_fs(ShadowTintOut in [[stage_in]], texture2d<float> atlas [[texture(0)]], sampler s [[sampler(0)]],
                                constant ShadowTintParams &tp [[buffer(0)]])
 {
-    float4 t = atlas.sample(s, in.uv, level(0.0));
     float3 vc = float3(in.color.rgb);
     bool water = tp.still.z > 0.0 && ((all(in.uv >= tp.still.xy) && all(in.uv <= tp.still.zw)) || (all(in.uv >= tp.flow.xy) && all(in.uv <= tp.flow.zw)));
     float3 T;
@@ -174,6 +173,7 @@ fragment float4 shadow_tint_fs(ShadowTintOut in [[stage_in]], texture2d<float> a
         float3 tint = max(vc * vc, float3(0.004));
         T = exp(-(float3(0.26, 0.07, 0.035) + 0.09 * -log(tint)) * 2.0);
     } else {
+        float4 t = atlas.sample(s, in.uv, level(0.0));
         float a = t.a * float(in.color.a);
         if (a < 0.03) discard_fragment(); // the clear parts of glass
         float3 c = t.rgb * vc;

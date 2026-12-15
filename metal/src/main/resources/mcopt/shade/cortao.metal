@@ -21,6 +21,7 @@
 
 constant float coGolden = 2.39996323;
 constant uint coSide = 24, coLayers = 16;
+constant float coRadius = 48.0; // in AO texels, also the zero border dispatched by mc_shade_ao
 
 static inline float3 coRay(uint i) {
 	float r2 = (float(i) + 0.5) / CORTAO_RAYS;
@@ -119,7 +120,7 @@ static inline float coLoss(constant AoParams &a, texture2d<uint> data, texture2d
 	float3 t = coTangent(n, 2.0 * M_PI_F * fract(17.0 * noise + a.sampling.x + a.sampling.y));
 	float3 b = cross(n, t);
 	float pixel = z * length(dy);
-	float radius = min(1.75, 48.0 * pixel);
+	float radius = min(1.75, coRadius * pixel);
 	float3 right = coTangent(view, 2.0 * M_PI_F * fract(noise + a.sampling.x));
 	float3 up = cross(view, right);
 	// All three dual basis vectors share the same signed determinant.
@@ -140,7 +141,7 @@ static inline float coLoss(constant AoParams &a, texture2d<uint> data, texture2d
 		float angle = coGolden * i;
 		float3 offset = (cos(angle) * dr + sin(angle) * du) * mix(inner, outer, jitter);
 		float2 step = offset.xy / max(z + offset.z, 0.001);
-		step *= min(1.0, 48.0 * rsqrt(max(dot(step, step), 1e-6)));
+		step *= min(1.0, coRadius * rsqrt(max(dot(step, step), 1e-6)));
 		int2 q = int2(xy) + int2(round(step));
 		uint lod = uint(clamp(round(baseMip + log2(outer)), 0.0, float(data.get_num_mip_levels() - 1)));
 		uint2 cell = uint2(q) >> lod;

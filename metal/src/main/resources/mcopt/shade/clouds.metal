@@ -1514,31 +1514,33 @@ fragment CloudResolveStOut cloud_resolve_st(CloudVsOut in [[stage_in]], constant
 			float sz = A.w > 1e-4 && a1.w > 1e-4 ? length((a1.xy / a1.w - A.xy / A.w) * 0.5 * c.size.xy) : 1.0;
 			age *= min(1.0, sz * sz);
 		}
-		uint4 qd = q & 0xfffu;
-		qOwn = f.y < 0.5 ? (f.x < 0.5 ? qd.w : qd.z) : (f.x < 0.5 ? qd.x : qd.y);
-		ownCloud = qOwn != CLOUD_DIST_NONE;
-		if (ownCloud) dOwn = cloudDistDecode(qOwn);
-		h = cloudCatmullRom(hist, puv, c.size.xy);
-		int2 mi = int2(mp), ms = int2(c.size.zw) - 1;
-		int2 ax = int2(min(mi.x + 1, ms.x), mi.y), bx = int2(max(mi.x - 1, 0), mi.y);
-		int2 ay = int2(mi.x, min(mi.y + 1, ms.y)), by = int2(mi.x, max(mi.y - 1, 0));
-		float4 g1 = curDist.gather(gatherS, (float2(mp) + 1.0) / msz);
-		float d1 = g1.z, d2 = g0.x, d3 = g1.x, d4 = g0.z;
-		float dMin = min(min(min(d1, d2), min(d3, d4)), g0.y), dMax = max(max(max(d1, d2), max(d3, d4)), g0.y);
-		bool jump = dMax > dMin * 1.3 + 4.0;
-		if (jump && cloudMode(c, CLOUD_MODE_EDGE)) {
-			float4 pa = dMin * A + B, pb = dMax * A + B;
-			float2 sep = (pa.xy / max(pa.w, 1e-6) - pb.xy / max(pb.w, 1e-6)) * 0.5 * c.size.xy;
-			jump = dot(sep, sep) > 0.25;
+		if (mine || age > 0.5) {
+			uint4 qd = q & 0xfffu;
+			qOwn = f.y < 0.5 ? (f.x < 0.5 ? qd.w : qd.z) : (f.x < 0.5 ? qd.x : qd.y);
+			ownCloud = qOwn != CLOUD_DIST_NONE;
+			if (ownCloud) dOwn = cloudDistDecode(qOwn);
+			h = cloudCatmullRom(hist, puv, c.size.xy);
+			int2 mi = int2(mp), ms = int2(c.size.zw) - 1;
+			int2 ax = int2(min(mi.x + 1, ms.x), mi.y), bx = int2(max(mi.x - 1, 0), mi.y);
+			int2 ay = int2(mi.x, min(mi.y + 1, ms.y)), by = int2(mi.x, max(mi.y - 1, 0));
+			float4 g1 = curDist.gather(gatherS, (float2(mp) + 1.0) / msz);
+			float d1 = g1.z, d2 = g0.x, d3 = g1.x, d4 = g0.z;
+			float dMin = min(min(min(d1, d2), min(d3, d4)), g0.y), dMax = max(max(max(d1, d2), max(d3, d4)), g0.y);
+			bool jump = dMax > dMin * 1.3 + 4.0;
+			if (jump && cloudMode(c, CLOUD_MODE_EDGE)) {
+				float4 pa = dMin * A + B, pb = dMax * A + B;
+				float2 sep = (pa.xy / max(pa.w, 1e-6) - pb.xy / max(pb.w, 1e-6)) * 0.5 * c.size.xy;
+				jump = dot(sep, sep) > 0.25;
+			}
+			if (mine || jump || drift > 0.0) now = cur.read(mp);
+			if (jump || drift > 0.0) {
+				half4 c1 = cur.read(uint2(ax)), c2 = cur.read(uint2(bx)), c3 = cur.read(uint2(ay)), c4 = cur.read(uint2(by));
+				half4 lo = min(min(min(c1, c2), min(c3, c4)), now), hi = max(max(max(c1, c2), max(c3, c4)), now);
+				half4 pad = (hi - lo) * 0.15h;
+				h = jump ? clamp(h, lo - pad, hi + pad) : mix(h, clamp(h, lo - pad, hi + pad), half(drift));
+			}
+			age = min(age, mix(min(maxAge, 15.0), 1.0, drift));
 		}
-		if (mine || jump || drift > 0.0) now = cur.read(mp);
-		if (jump || drift > 0.0) {
-			half4 c1 = cur.read(uint2(ax)), c2 = cur.read(uint2(bx)), c3 = cur.read(uint2(ay)), c4 = cur.read(uint2(by));
-			half4 lo = min(min(min(c1, c2), min(c3, c4)), now), hi = max(max(max(c1, c2), max(c3, c4)), now);
-			half4 pad = (hi - lo) * 0.15h;
-			h = jump ? clamp(h, lo - pad, hi + pad) : mix(h, clamp(h, lo - pad, hi + pad), half(drift));
-		}
-		age = min(age, mix(min(maxAge, 15.0), 1.0, drift));
 	} else if (mine) now = cur.read(mp);
 	const half clear = 0.995h;
 	bool histCloud = valid && age > 0.5 && ownCloud && h.a < clear;

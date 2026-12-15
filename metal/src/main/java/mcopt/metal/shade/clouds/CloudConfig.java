@@ -68,11 +68,11 @@ public final class CloudConfig {
 	 * Checkerboard N: one pixel of each N x N block is marched per frame (P 3, B 3, Q 2, U 2; 1 = every pixel; M3.3: up to 4,
 	 * a 16-frame cycle with 44 % fewer march rays than 3).
 	 */
-	public static final int CHECKER = clampInt(Integer.getInteger("mcopt.shade.clouds.checker", new int[] {3, 3, 2, 2}[TIER]), 1, 4);
+	public static final int CHECKER = clampInt(Integer.getInteger("mcopt.shade.clouds.checker", new int[] {4, 3, 2, 2}[TIER]), 1, 4);
 	/** M3.3: the checkerboard dev bit {@link #DEV_CHECKER_ALT} switches to (mcopt.shade.clouds.checkerAlt, 4): in-session pricing. */
 	public static final int CHECKER_ALT = clampInt(Integer.getInteger("mcopt.shade.clouds.checkerAlt", 4), 1, 4);
-	public static final int STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.steps", new int[] {20, 20, 40, 56}[TIER]), 6, 128);
-	public static final int LIGHT_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.lightSteps", new int[] {3, 3, 4, 5}[TIER]), 1, 8);
+	public static final int STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.steps", new int[] {14, 20, 40, 56}[TIER]), 6, 128);
+	public static final int LIGHT_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.lightSteps", new int[] {2, 3, 4, 5}[TIER]), 1, 8);
 	public static final boolean SHADOWS = flag("mcopt.shade.clouds.shadows", true);
 	public static final float SHADOW_STRENGTH = clamp(floatProperty("mcopt.shade.clouds.shadowStrength", 0.8f), 0f, 1f);
 	public static final float SHADOW_EXTENT = clamp(floatProperty("mcopt.shade.clouds.shadowExtent", 1024f), 256f, 4096f);

@@ -357,23 +357,18 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			[s->lightR release];
 			s->lightR = nil;
 			[s->od release];
+			s->od = nil;
 			[s->odHist[0] release];
 			[s->odHist[1] release];
 			s->odHist[0] = s->odHist[1] = nil;
 			s->odRan = 0;
 			// (2.0.1 opt) keep raw & hist[0..1] lossless (alpha carries exact distance with temporal feedback);
-			// use Apple8+ lossy compression on single-frame lightT, and lazy-allocate rarely-used lightR / veil[0..1] on first use
+			// lazy-allocate od, odHist[0..1], lightT, lightR and veil[0..1] only when their mode actually runs.
 			s->raw = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL march");
 			s->hist[0] = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL history A");
 			s->hist[1] = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL history B");
 			s->sky[0] = target(dev, MTLPixelFormatR8Unorm, vlWidth, vlHeight, 0, @"mcopt shade: VL sky mask A");
 			s->sky[1] = target(dev, MTLPixelFormatR8Unorm, vlWidth, vlHeight, 0, @"mcopt shade: VL sky mask B");
-			s->od = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od");
-			if (s->temporalFold) {
-				s->odHist[0] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history A");
-				s->odHist[1] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history B");
-				s->lightT = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL light + T");
-			}
 			s->veilRan = 0;
 			s->width = vlWidth;
 			s->height = vlHeight;
@@ -390,8 +385,15 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 		// (2.0.1 opt) air4.w >= 8.0 skips the shade-grid dispatch on this frame (e.g. odd night frames)
 		int runGrid = air && !(paramBytes >= 112 * 4 && local[111] >= 8.0f);
 		// (2026-11) VlParams.air8.z (float 126): the forest air dims the scene (air mode, fold): the march stores its od, the fold
-		// filters it into T (no plain temporal pass then, below)
-		int dim = (flags & 16) != 0 && s->temporalFold && s->odHist[0] && paramBytes >= 127 * 4 && local[88] > 0.5f && local[126] != 0.0f;
+		// filters it into T (no plain temporal pass then, below). Allocate od/odHist lazily on first use.
+		int dimWant = (flags & 16) != 0 && s->temporalFold && paramBytes >= 127 * 4 && local[88] > 0.5f && local[126] != 0.0f;
+		if (dimWant && !s->od) {
+			s->od = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od");
+			s->odHist[0] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history A");
+			s->odHist[1] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history B");
+			s->odRan = 0;
+		}
+		int dim = dimWant && s->od && s->odHist[0];
 		// (FT2.8, audit idx 6) the canopy factor (1 threadgroup, writes the state buffer) and the shade grid (writes the grid
 		// texture) are independent: one concurrent encoder, so the tiny canopy group overlaps the grid's instead of a pass of its own
 		if ((flags & 1) || runGrid) {
@@ -459,6 +461,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 				pass(cb, s->hist[next], nil, MTLLoadActionDontCare, s->temporal, @"mcopt shade: VL temporal", params, paramBytes, nil, s->raw,
 					s->hist[s->cur], times, base + 2, liveW, liveH, nil, nil, 0, nil, nil);
 			} else {
+				if (!s->lightT) s->lightT = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL light + T");
 				// (2026-11) no od history kept last frame (dim just came on, a resize): air8.z negative, the fold uses this frame's od
 				if (dim && !s->odRan && local[126] > 0.0f) local[126] = -local[126];
 				pass(cb, s->hist[next], s->lightT, MTLLoadActionDontCare, s->temporalFold, @"mcopt shade: VL temporal", params, paramBytes, s->state,

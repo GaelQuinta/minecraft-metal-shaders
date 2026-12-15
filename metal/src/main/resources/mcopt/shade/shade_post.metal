@@ -187,15 +187,30 @@ struct ShadeFinalParams { float4 p; float4 q; float4 v; float4 r; float4 x; floa
 // (v12-opt) LEAN: the four neighbours by nearest samples at immediate texel offsets, clamped to the edge by the sampler (the same
 // texels as the clamped reads, without their address maths: -0.02..-0.04 ms at 3024x1964, the same image)
 template <bool LEAN = false>
-static inline half3 shadeSharpen(texture2d<half> img, uint2 px, half3 m, half amount) {
+static inline half3 shadeSharpen(texture2d<half> img, uint2 px, half3 m, half amount, bool quadShare = false) {
 	half3 n, s, e, w;
 	if (LEAN) {
+		// Unconditional quad exchanges keep control flow uniform across all 4 lanes; interior quads reuse 2 of 4 neighbors (5 -> 3 reads).
+		half3 hPeer = quad_shuffle_xor(m, 1);
+		half3 vPeer = quad_shuffle_xor(m, 2);
 		constexpr sampler pxs(coord::pixel, filter::nearest, address::clamp_to_edge);
 		float2 cc = float2(px) + 0.5;
-		n = img.sample(pxs, cc, int2(0, 1)).rgb;
-		s = img.sample(pxs, cc, int2(0, -1)).rgb;
-		e = img.sample(pxs, cc, int2(1, 0)).rgb;
-		w = img.sample(pxs, cc, int2(-1, 0)).rgb;
+		uint iw = img.get_width(), ih = img.get_height();
+		if (quadShare && px.x > 0u && px.y > 0u && (px.x | 1u) < iw && (px.y | 1u) < ih) {
+			bool rx = (px.x & 1u) != 0u;
+			bool by = (px.y & 1u) != 0u;
+			half3 hOuter = img.sample(pxs, cc + float2(rx ? 1.0 : -1.0, 0.0)).rgb;
+			half3 vOuter = img.sample(pxs, cc + float2(0.0, by ? 1.0 : -1.0)).rgb;
+			w = rx ? hPeer : hOuter;
+			e = rx ? hOuter : hPeer;
+			s = by ? vPeer : vOuter;
+			n = by ? vOuter : vPeer;
+		} else {
+			n = img.sample(pxs, cc, int2(0, 1)).rgb;
+			s = img.sample(pxs, cc, int2(0, -1)).rgb;
+			e = img.sample(pxs, cc, int2(1, 0)).rgb;
+			w = img.sample(pxs, cc, int2(-1, 0)).rgb;
+		}
 	} else {
 		int2 c = int2(px), last = int2(img.get_width(), img.get_height()) - 1;
 		n = img.read(uint2(min(c + int2(0, 1), last))).rgb;
@@ -589,7 +604,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 			half lit = saturate((y - 0.015h) * 40.0h) * saturate((0.5h - y) * 4.0h);
 			amount = saturate(amount * (1.0h + 0.5h * half(L.dt.z) * lit));
 		}
-		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount);
+		bool noShift = !(dims && (L.tier.y & SHADE_FEATURE_SHIMMER) != 0 && shadeDimKind(L) == 1);
+		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount, noShift);
 	}
 	float3 c = float3(c0);
 	float3 T = float3(1.0);

@@ -629,7 +629,7 @@ public final class ShadeTerrain {
 		sets.add(new int[] {1, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)});
 		if (ShadeLean.ON) {
 			for (int t = 7; t >= 0; t--) {
-				sets.add(new int[] {0, t | ShadeMsl.LEAN_ABOVE});
+				if ((t & ShadeMsl.LEAN_OW) != 0) sets.add(new int[] {0, t | ShadeMsl.LEAN_ABOVE});
 				sets.add(new int[] {0, t});
 			}
 			for (int t = 0; t < 4; t++) sets.add(new int[] {0, ShadeMsl.LEAN_NETHER | t << 1});

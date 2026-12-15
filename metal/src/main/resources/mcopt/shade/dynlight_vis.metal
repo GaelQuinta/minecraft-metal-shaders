@@ -176,12 +176,12 @@ kernel void shade_dl_flood(uint tg [[threadgroup_position_in_grid]], uint ti [[t
 		for (uint r = ti; r < DL_FD * DL_FD; r += tn) {
 			uint row[8];
 			for (uint k = 0u; k < 8u; k++) row[k] = g[r * 8u + k];
-			uint v[DL_FROW];
-			for (uint x = 0u; x < DL_FROW; x++) v[x] = (row[x >> 2] >> (8u * (x & 3u))) & 255u;
-			for (uint x = 1u; x < DL_FD; x++) v[x] = dlFloodStep1(v[x], v[x - 1u]);
-			for (int x = DL_FD - 2; x >= 0; x--) v[x] = dlFloodStep1(v[x], v[x + 1]);
+			ushort v[DL_FROW];
+			for (uint x = 0u; x < DL_FROW; x++) v[x] = ushort((row[x >> 2] >> (8u * (x & 3u))) & 255u);
+			for (uint x = 1u; x < DL_FD; x++) v[x] = ushort(dlFloodStep1(uint(v[x]), uint(v[x - 1u])));
+			for (int x = DL_FD - 2; x >= 0; x--) v[x] = ushort(dlFloodStep1(uint(v[x]), uint(v[x + 1])));
 			for (uint k = 0u; k < 8u; k++) {
-				uint word = v[k * 4u] | v[k * 4u + 1u] << 8u | v[k * 4u + 2u] << 16u | v[k * 4u + 3u] << 24u;
+				uint word = uint(v[k * 4u]) | uint(v[k * 4u + 1u]) << 8u | uint(v[k * 4u + 2u]) << 16u | uint(v[k * 4u + 3u]) << 24u;
 				if (word != row[k]) {
 					g[r * 8u + k] = word;
 					moved = true;

@@ -175,8 +175,14 @@ int mc_fog_render(Enc *enc, FogState *s, id<MTLTexture> color, id<MTLTexture> de
 		params = local;
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		int next = 1 - s->cur;
-		fogPass(cb, s->raw, nil, s->march, @"mcopt shade: fog march", params, paramBytes, depth, weather, noise, liveW, liveH);
-		fogPass(cb, s->hist[next], nil, s->temporal, @"mcopt shade: fog temporal", params, paramBytes, s->raw, s->hist[s->cur], depth, liveW, liveH);
+		// When history is ignored (reset or temporal.x <= 0), fog_temporal is a pure copy of raw: render march directly into hist[next].
+		int skipTemporal = reset || (paramBytes >= 38 * 4 && (local[37] > 0.5f || local[36] <= 0.0f));
+		if (skipTemporal) {
+			fogPass(cb, s->hist[next], nil, s->march, @"mcopt shade: fog march", params, paramBytes, depth, weather, noise, liveW, liveH);
+		} else {
+			fogPass(cb, s->raw, nil, s->march, @"mcopt shade: fog march", params, paramBytes, depth, weather, noise, liveW, liveH);
+			fogPass(cb, s->hist[next], nil, s->temporal, @"mcopt shade: fog temporal", params, paramBytes, s->raw, s->hist[s->cur], depth, liveW, liveH);
+		}
 		s->cur = next;
 		// the composite runs at the live resolution: load the scene, write it back fogged (under DRS avoid touching padding)
 		int cw = liveW > 0 ? MIN(liveW, (int) color.width) : (int) color.width;

@@ -859,10 +859,15 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 				float sharp = L.user4.z > 2.5 ? smoothstep(0.75, 1.0, edge) : 1.0;
 				bool useDome = L.clouds1.x > 0.5 && v.y > 0.03;
 				if (sharp > 0.0 || useDome) {
-					float4 cl = shadeCloudsScreen(v, L, R->cloudScreen);
-					if (sharp < 1.0) {
-						if (useDome) cl = mix(shadeCloudsDome(v, L, R->cloudDome), cl, sharp);
-						else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
+					float4 cl;
+					if (sharp == 0.0 && useDome) {
+						cl = shadeCloudsDome(v, L, R->cloudDome);
+					} else {
+						cl = shadeCloudsScreen(v, L, R->cloudScreen);
+						if (sharp < 1.0) {
+							if (useDome) cl = mix(shadeCloudsDome(v, L, R->cloudDome), cl, sharp);
+							else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
+						}
 					}
 					skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
 				}
