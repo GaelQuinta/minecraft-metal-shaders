@@ -295,6 +295,11 @@ public final class ShadePost {
 		return initialized && !failed;
 	}
 
+	/** Whether the HDR path failed to set up (M1's tone curve draws instead): no output-size final pass to upscale from. */
+	public static boolean failed() {
+		return failed;
+	}
+
 	/**
 	 * After nextSlot, before LOOK.pack chooses the DH mode. PTGI initializes HDR there and starts capture here after its scene
 	 * update. Only redirect() may draw the background, once this frame's uniforms and the game's clear are available.
