@@ -265,6 +265,18 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The mirror and census parts again with the game's default fixed bits (guideWrite: the guides made without shader
     # write until the mirrors are asked for, then made again), about 2 seconds.
     step GI_ALSO=fixed GI_FIXED=1 GI_ROUGH_PARTS=rc GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # Light arriving in a dark room (a lamp lit by its edit, in a dim room, 4 frames after its edit, with no publication,
+    # moving): the rough reflection reaches 90% of a history reset's within 16 frames, held and jittered; a lamp put out
+    # leaves; a held view gains no bright texels, also through edits far from it, and a republished one stays as steady,
+    # against the cap before the fix.
+    step GI_ROUGH_PARTS=l GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # Mirror, polished and rough tiles side by side: a tile gains at most 1% of a neighbouring mirror's light, held and
+    # sliding, and a textured metal (codes 6 to 8) is at most 5% noisier than with every filter step blind to roughness.
+    step GI_ROUGH_PARTS=t GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The motion part where the trace grid is not a whole fraction of the raster (40%, and an odd width at 50%): a held
+    # reflection settles within a quarter texel of the reference, its history reprojected through the inverse map.
+    step GI_ROUGH_PARTS=m GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2.5
+    step GI_ROUGH_PARTS=m GI_ROUGH_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=301 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 481 compute 2
     # Built-in materials (mcopt.shade.ptgi.test.materials): with no pack, a dielectric and two metals reflect a lamp as the
     # CPU GGX reference does, sharper for the smoother class; nothing changes off the reflecting floor or for a matte class;
     # metal blocks keep their colour by day; a masked emitter glows only on its glowing texels and casts the uniform block's light.
