@@ -301,14 +301,21 @@ static bool giCacheBounceRead(constant GiCacheArgs &c, float3 local, float3 norm
 	if (slot == ~0u) return false;
 	device GiCacheNode &n = c.nodes[slot];
 	float count = atomic_load_explicit(&n.bounceCount, memory_order_relaxed);
-	if (count < c.bounceConfident) return false;
+	if (count < c.bounceConfident || count <= 0) return false;
 	for (uint k = 0; k < 3; k++) light[k] = atomic_load_explicit(&n.bounce[k], memory_order_relaxed);
 	float found = atomic_load_explicit(&n.bounceDaylight, memory_order_relaxed);
 	float now = atomic_load_explicit(&n.bounceDaylightLevel, memory_order_relaxed) * max(c.level, 1e-4);
 	float luminance = dot(light, GI_CACHE_LUMINANCE);
-	if (luminance > 0 && found > 0) light *= max(1 + (now - found) / luminance, 0.0);
-	light = max(light, 0.0) / count;
-	daylight = luminance > 0 ? min(now / luminance, 1.0) : 0;
+	// The daylight part (found, in the sums' luminance) moves to this frame's level (now) and the rest stays. The share
+	// handed back is that of the light returned: the daylight it holds after the move over its luminance after the move.
+	// A node with no daylight as found moves nothing and hands back none; a dark node, or one whose move leaves nothing,
+	// hands back no light and no share. (The move scales the whole colour by one factor: where the daylight and the lamp
+	// light differ in colour, the lamp light's hue shifts with the level. Left as it is.)
+	bool moved = luminance > 0 && found > 0;
+	float scale = moved ? max(1 + (now - found) / luminance, 0.0) : 1;
+	light = max(light * scale, 0.0) / count;
+	float held = moved ? now : found, after = luminance * scale;
+	daylight = after > 0 && held > 0 ? saturate(held / after) : 0;
 	// (seen: the resolve keeps it; a cheap test first, as many paths a frame read one node)
 	if ((atomic_load_explicit(&n.touched, memory_order_relaxed) >> 1) != c.frame)
 		atomic_fetch_max_explicit(&n.touched, 2 * c.frame, memory_order_relaxed);

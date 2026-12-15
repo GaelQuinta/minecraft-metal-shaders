@@ -35,7 +35,7 @@ enum { LC_ROOM, LC_WINDOW, LC_NIGHT, LC_WHITE, LC_LAMPS, LC_FURNACE };
 static const double lcTorch[3] = {10.5, 12.5, 16.5}, lcTorch2[3] = {22.5, 8.5, 10.5};
 // kind LC_ROOM and LC_WHITE: a closed room (interior 4..27 x 4..19 x 4..27) of albedo a with a pillar; torch (bit 0),
 // second torch (bit 1), wall at x 14 from floor to y 15 (bit 2). LC_WINDOW: the room with an opening through its +X wall,
-// open to the sky beyond. LC_NIGHT: ground up to y 4 with a few walls and pillars, open sky, a torch.
+// open to the sky beyond, and its torches only with bit 3. LC_NIGHT: ground up to y 4 with a few walls and pillars, open sky, a torch.
 static void lcScene(GiCell *cells, int n, int kind, float a, int extras) {
 	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
 	for (int z = 0; z < n; z++)
@@ -85,7 +85,7 @@ static void lcScene(GiCell *cells, int n, int kind, float a, int extras) {
 	if (kind == LC_LAMPS || kind == LC_FURNACE) return;
 	const double *torches[2] = {lcTorch, lcTorch2};
 	for (int i = 0; i < 2; i++) {
-		if (kind == LC_WINDOW || !(extras & (1 << i))) continue;
+		if ((kind == LC_WINDOW && !(extras & 8)) || !(extras & (1 << i))) continue;
 		const double *t = kind == LC_NIGHT ? (const double[3]){16.5, 6.5, 14.5} : torches[i];
 		GiCell *c = cells + giIndex((int)t[0], (int)t[1], (int)t[2], n);
 		c->emission[0] = 2.4f;
@@ -921,6 +921,64 @@ static void lcBounceEdits(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 		check(within[1] > 0 && within[1] <= within[0] + 2, "the cache's image follows the edit as fast as today's path");
 	}
 }
+// The traced image's daylight share over `frames` frames: the luminance of its valid texels that the sky and sun carry
+// (raw alpha is 1 + the share that is not daylight, with the compute filter) over their luminance.
+static double lcDaylightShare(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p,
+                              const GiCell *cells, int n, int frames, uint32_t *frame, bool reset) {
+	double day = 0, all = 0;
+	for (int f = 0; f < frames; f++) {
+		lcFrame(s, g, enc, scene, depth, p, cells, n, (*frame)++, reset && f == 0);
+		float *v = pixels(enc, s->raw);
+		for (int i = 0; i < s->w * s->h; i++) {
+			float a = v[4 * i + 3];
+			if (a < 1 || a > 2 || !isfinite(v[4 * i] + v[4 * i + 1] + v[4 * i + 2])) continue;
+			double l = lcLum(v + 4 * i);
+			day += l * (2 - a);
+			all += l;
+		}
+		free(v);
+	}
+	return all > 0 ? day / all : 0;
+}
+// (l) The daylight share of the bounce part's light after the daylight level changes under a settled cache (dawn, dusk): a
+// node keeps its light with the daylight it held as found and moves that part to this frame's level as it is read
+// (giCacheBounceRead), and the share it hands the path must be that of the light it returns. The traced image's daylight
+// share (which sets the filter's history limit per texel), the cache's against today's path at the new level, frames 1 to
+// 32 after the change: the window room at dawn (a fifth of the level to all of it) and at dusk, a closed room lit by a
+// torch (no daylight reaches it: the share stays 0) and the window room with a torch at dawn and at dusk.
+static void lcDaylightLevels(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                             GiCell *cells, GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const int kinds[5] = {LC_WINDOW, LC_WINDOW, LC_ROOM, LC_WINDOW, LC_WINDOW}, extras[5] = {0, 0, 1, 1 | 8, 1 | 8};
+	const float from[5] = {.2f, 1, 1, .2f, 1}, to[5] = {1, .2f, .2f, 1, .2f};
+	const char *names[5] = {"window room at dawn", "window room at dusk", "torch-lit closed room at dusk", "window room with a torch at dawn",
+	                        "window room with a torch at dusk"};
+	uint32_t frame = 500000;
+	for (int k = 0; k < 5; k++) {
+		lcScene(cells, n, kinds[k], .6f, extras[k]);
+		lcLight(&p, LC_WINDOW);
+		publish(g, cells, gp);
+		lcView(&p, proj, kinds[k], n);
+		const simd_float4 sun = p.sun, sky = p.sky;
+		double before[2], after[2], settledShare = 0;
+		for (int on = 0; on < 2; on++) {
+			lcOnBounce(s, on);
+			p.sun = sun * from[k], p.sky = sky * from[k];
+			before[on] = lcDaylightShare(s, g, enc, scene, depth, &p, cells, n, on ? 300 : 32, &frame, true);
+			p.sun = sun * to[k], p.sky = sky * to[k];
+			after[on] = lcDaylightShare(s, g, enc, scene, depth, &p, cells, n, 32, &frame, false);
+		}
+		lcOnBounce(s, false);
+		settledShare = after[0];
+		printf("LIGHT_CACHE daylight share, %s (level x%.1f to x%.1f): the traced image's share before the change %.4f with today's "
+		       "path, %.4f with the cache's; frames 1 to 32 after it %.4f and %.4f (%+.4f)\n", names[k], from[k], to[k], before[0],
+		       before[1], after[0], after[1], after[1] - after[0]);
+		check(fabs(after[1] - after[0]) <= .01 + .02 * settledShare, "the cache's daylight share after a change of level is today's path's (within 0.01 + 2%)");
+		if (kinds[k] == LC_ROOM) check(after[1] == 0 && after[0] == 0, "no daylight share where no daylight reaches");
+		fflush(stdout);
+	}
+}
 // (k) Cost with the bounce part (with GI_LIGHT_CACHE_PARTS=k alone): the room of 54 torches and the pool at night, held, at
 // the run's trace grid, in ABCD blocks: off, the cache with its bounce part, bounce sample reuse alone, both.
 static void lcBounceCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
@@ -1066,6 +1124,7 @@ static void lightCacheTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 	if (strchr(parts, 'i')) lcFurnace(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'j')) lcBounceEdits(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'k')) lcBounceCost(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'l')) lcDaylightLevels(s, g, enc, scene, depth, p, cells, gp);
 	printf("PASS light cache\n");
 #endif
 }
