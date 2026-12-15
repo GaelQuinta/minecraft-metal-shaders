@@ -12,6 +12,30 @@ extern volatile int giCaptureArmed; // 1 while a capture runs
 // ray-pipeline variants (GI_RAY_* in mcgipixel.m) the frame actually used, ~0 when it used none.
 enum { GI_NOTE_ALLOCATION, GI_NOTE_DIFFUSE, GI_NOTE_MIRROR, GI_NOTES };
 extern uint32_t giCaptureNotes[GI_NOTES];
+// Written by the trace beside the notes (mcgipixel.m giCaptureTraceNote), read by the capture after the frame: the full
+// flags (GI_RAY_*, all 64 bits, without GI_RAY_NO_ABSORBERS, a timing detail) of each trace dispatch that ran, 0 for one
+// that did not, and the switches and state a replay needs to build and run the same pipelines. ran is 0 on a frame that
+// traced nothing. The manifest's "dispatch", "switches" and "state" (mcgicapture.m).
+typedef struct {
+	uint64_t diffuse;       // the path kernel's pipeline (with the bounce split, the base the two passes are built from)
+	uint64_t direct, bounce; // the bounce split's direct and bounce passes (mcgibounce.h)
+	uint64_t reuse;         // the bounce sample reuse pass (mcgireservoirs.h)
+	uint64_t sceneSerial;   // the scene publication traced (GiScene.serial)
+	uint64_t youngSchedule; // the GI_RAY_YOUNG_* bits the trace ran with
+	uint32_t ran;
+	uint32_t lightCache;    // the switch: bit 0 the cache, bit 1 its bounce part (mc_gipixel_light_cache)
+	uint32_t cacheLive;     // the cache's table was live this frame
+	int32_t cacheSpacing;   // the bounce part's tune in effect: lattice in quarter blocks, samples it needs, refresh
+	float cacheConfident;
+	uint32_t cacheRefresh;
+	uint32_t bounceCycle;   // mc_gipixel_bounce_scale's cycle (0 off)
+	float bounceTurn;       // the lattice's turn sent to the kernel (moverBounds[80].w; 0 without the split)
+	uint32_t youngPaths;    // mc_gipixel_young_paths
+	float youngBudget;      // mc_gipixel_young_budget
+	float youngLane;        // moverBounds[86].w: 1 the quiet frames after a resize, minus the budget's chance, 0 neither
+	uint32_t entityShade, playerFeet; // mc_gipixel_entity_shade, mc_gipixel_player_feet
+} GiCaptureTrace;
+extern GiCaptureTrace giCaptureTrace;
 
 typedef struct {
 	GiState *gi;

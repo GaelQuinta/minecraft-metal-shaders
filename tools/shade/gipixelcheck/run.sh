@@ -426,14 +426,22 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # The first glass or water entering a scene and the last leaving it switch between those pipelines on the next
     # frame, with no frame changed and nothing compiled on the render thread. (quick: the no-absorber pipelines' identity)
     step --same-switches "$OUT/fasttrace" "$ROOT/metal/src/main/resources/mcopt/shade" switch
+    # The profile's ablations find their text in today's shaders, and the visibility one removes the shadow rays.
+    # (march-walk and march-terms are left out: their text is found twice, README)
+    step --same-switches "$OUT/fasttrace" "$ROOT/metal/src/main/resources/mcopt/shade" ablations search proposal direct-only march noinline noinline-direct direct visibility nee16 hit
     # GI test captures (mcgicapture.m): synthetic scenes written through the game's capture path replay bit for bit,
     # and so do the committed ones (regenerate with: replay <shaders> write <scene> <new dir>). A held capture
-    # looped over its jitter period gives the frames of a capture that goes on, bit for bit.
+    # looped over its jitter period gives the frames of a capture that goes on, bit for bit. A capture keeps every trace
+    # dispatch's flags in all 64 bits and the switches behind them, and a replay runs them from the capture alone, frames
+    # the game traced while those features' pipelines were still building without them.
     build replay
     step --long --same-switches "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" roundtrip "$HERE/captures/models" "$HERE/captures/actors"
     # Two replays of one published scene give identical frames; two that each build the scene are judged by their
     # statistics, since rebuilt acceleration structures may pick the other of two coincident triangles (README).
     step --same-switches GI_CHECK_TRY= "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" check
+    # shadertime times with the light cache's counters off and counts in a run of its own: each side into its own
+    # counters, from the frames after the warm-up, settled by the threshold it ran with; a side without the cache counts nothing.
+    step --same-switches GI_LIGHT_CACHE=3 GI_LIGHT_CACHE_B=0 GI_LIGHT_CACHE_TUNE=2,8,16 GI_LIGHT_CACHE_STATS=1 GI_FRAMES=48 GI_WARMUP=16 "$OUT/replay" "$ROOT/metal/src/main/resources/mcopt/shade" "$HERE/captures/models" shadertime
     # Real captures are not committed: GI_CAPTURES=<dir> replays every capture in it as a regression check,
     # and counts specks (specks.h) in those that hold the camera still, looped over their jitter period. Folders
     # that hold no usable capture (no manifest, an unfinished or older capture) are passed over with a SKIP line.

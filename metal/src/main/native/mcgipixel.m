@@ -898,6 +898,22 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 #define GI_RAY_SYNC 0
 #endif
 static int giRaySync = GI_RAY_SYNC;
+#if GI_RAY_SYNC
+// The replay alone (fixtures define GI_RAY_SYNC; the game has none of this): the deferred features a captured frame traced
+// without because their pipelines were still building in the game, so that the replay traces that frame without them too
+// (tools/shade/gipixelcheck/replay.m replaySwitches). [0] the path kernel, the bounce split's passes built from it and the
+// young paths' schedule; [1] the bounce sample reuse pass. A deferred lookup asking for one of these bits is answered as one
+// still building is in the game; 0 (the fixtures) none.
+static GiRayFlags giTestUnready[2], giTestUnreadyHeld; // (Held: the bits a lookup was refused for, for the replay's count)
+static bool giTestHeld(GiRayKernel kernel, GiRayFlags flags) {
+	int i = kernel == GI_DIFFUSE_KERNEL ? 0 : kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL ? 1 : -1;
+	GiRayFlags held = i >= 0 ? flags & giTestUnready[i] : 0;
+	giTestUnreadyHeld |= held;
+	return held != 0;
+}
+#else
+#define giTestHeld(kernel, flags) false
+#endif
 // What the game's frame drew with and what it waited for (mcgihold.h). Allocated on the first game frame, never in fixtures.
 enum { GI_HOLD_RECORDS = 48, GI_HOLD_COMPOSES = 8 };
 typedef struct {
@@ -1226,10 +1242,11 @@ static GiRayPipeline *giRayAsyncUrgent(GiPixel *s, GiRayKernel kernel, GiRayFlag
 // A variant whose absence only means its feature is off this frame: giRayAsync in the game, compiled at once in fixtures.
 static GiRayPipeline *giRayDeferred(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
 	if (pending) *pending = false;
+	if (giTestHeld(kernel, flags)) return NULL; // (the replay: still building when the game traced this frame)
 	return giRaySync ? giRayCompileVariant(s, kernel, flags) : giRayAsyncUrgent(s, kernel, flags, pending);
 }
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
-	if (giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) {
+	if ((giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) && !giTestHeld(kernel, flags)) {
 		GiRayPipeline *lean = giRayAsync(s, kernel, flags, NULL);
 		if (lean) return lean;
 		flags &= ~GI_RAY_NO_ABSORBERS;
@@ -2343,6 +2360,37 @@ static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams
 	}
 	giActorsSetLamps(s->actors, lamps);
 }
+// The test capture's record of the trace (mcgicapture.h GiCaptureTrace): what each dispatch ran with, in all 64 bits, and
+// the switches behind it. A few stores a traced frame, as the notes.
+static void giCaptureTraceNote(GiPixel *s, GiScene *g, const GiRayPipeline *diffuse, const GiRayPipeline *direct,
+                               const GiRayPipeline *bounce, const GiPixelParams *traceParams) {
+	GiCaptureTrace *t = &giCaptureTrace;
+	t->ran = 1;
+	t->diffuse = diffuse->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
+	t->direct = direct ? direct->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS : 0;
+	t->bounce = bounce ? bounce->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS : 0;
+	t->reuse = 0; // (set once the reuse pass is encoded)
+	t->sceneSerial = g->serial;
+	t->youngSchedule = s->youngSchedule;
+	t->lightCache = (s->lightCache ? 1u : 0u) | (s->lightCacheBounce ? 2u : 0u);
+	t->cacheLive = s->cache && s->cache->live;
+	t->cacheSpacing = s->cache ? s->cache->args.bounceSpacing : giCacheTune[0] > 0 ? (int32_t)giCacheTune[0] : GI_CACHE_BOUNCE_SPACING;
+	t->cacheConfident = s->cache ? s->cache->args.bounceConfident : giCacheTune[1] > 0 ? giCacheTune[1] : GI_CACHE_BOUNCE_CONFIDENT;
+	t->cacheRefresh = s->cache ? s->cache->args.bounceRefresh : giCacheTune[2] > 0 ? (uint32_t)giCacheTune[2] : GI_CACHE_BOUNCE_REFRESH;
+	t->bounceCycle = s->bounceCycle;
+	t->bounceTurn = traceParams->moverBounds[80].w;
+	t->youngPaths = s->youngPaths;
+	t->youngBudget = s->youngBudget;
+	t->youngLane = traceParams->moverBounds[86].w;
+	t->entityShade = s->actorShade;
+	t->playerFeet = s->playerFeet;
+}
+// A frame the trace gives up on after giCaptureTraceNote (a bind failure, a kernel still building): it is not drawn, so the
+// capture records no dispatch and no variant for it, as for a frame that traced nothing.
+static void giCaptureUntraced(void) {
+	giCaptureNotes[GI_NOTE_DIFFUSE] = giCaptureNotes[GI_NOTE_MIRROR] = ~0u;
+	giCaptureTrace.ran = 0;
+}
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
                          id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors, GiEmitterEdit emitter,
                          const GiLightEdits *lights) {
@@ -2488,6 +2536,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		GiRayFlags want = (s->youngLastFlags & ~(GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP | GI_RAY_SINGLE_PATH)) | s->youngSchedule;
 		if (!giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, want, &pending) && pending) s->youngSchedule = 0;
 	}
+	if (giTestHeld(GI_DIFFUSE_KERNEL, s->youngSchedule)) s->youngSchedule = 0; // (the replay, as just above in the game)
 	if (s->youngSchedule && s->youngQuieted) traceParams.moverBounds[86].w = 1; // (the frames after a resize: no added paths)
 	else if (s->youngSchedule & GI_RAY_YOUNG_PATHS) traceParams.moverBounds[86].w = -giYoungBudgetChance(s); // (0: no budget)
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
@@ -2666,8 +2715,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	split = bouncePass != NULL;
 	traceParams.moverBounds[80].w = split ? (s->youngPaths & 2u ? -1.f : 1.f) * (float)s->bounceCycle : 0;
-	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail.
-	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
+	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail. The notes
+	// keep flags 0-31 of the base pipeline, as captures always had them; giCaptureTrace keeps every dispatch in all 64 bits.
+	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS);
+	giCaptureTraceNote(s, g, diffuse, split ? directPass : NULL, split ? bouncePass : NULL, &traceParams);
 	if (reuse) {
 		[c setBuffer:s->reuse.table offset:0 atIndex:26];
 		[c setBuffer:s->reuse.samples offset:0 atIndex:27];
@@ -2749,7 +2800,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			if (live && giRayBind(c, cb, live, g->texels, actors->arguments)) {
 				diffuse = live;
 				s->tracedFlags = diffuse->flags;
-				giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
+				giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS);
+				giCaptureTrace.diffuse = diffuse->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
 				traceParams.sun.w = 3;
 			} else {
 				traceParams.sun.w = 2;
@@ -2826,6 +2878,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		// residual image stands at the raw light's slot.
 		if (!giRayBind(c, cb, bouncePass, g->texels, actors->arguments)) {
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		[c setTexture:s->reservoirs->residual atIndex:3];
@@ -2833,6 +2886,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c memoryBarrierWithScope:MTLBarrierScopeTextures];
 		if (!giRayBind(c, cb, directPass, g->texels, actors->arguments)) {
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		[c setTexture:s->reservoirs->traced atIndex:3];
@@ -2871,6 +2925,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		if (!mirror || !giRayBind(c, cb, mirror, g->texels, mirror->actorAlpha ? actors->arguments : nil)) {
 			s->mirrorHistoryValid = false;
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		giCaptureNotes[GI_NOTE_MIRROR] = (uint32_t)(mirror->flags & ~GI_RAY_NO_ABSORBERS);
@@ -2923,12 +2978,15 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		// The game: a kernel after the trace (window sun donors, light subpaths) still building. Its dispatches are
 		// encoded, but the frame is not drawn, and nothing below records it as a traced frame.
 		s->mirrorHistoryValid = false;
+		giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 		return NO;
 	}
 	if (reservoirs) {
 		// A removed lamp or a changed sun or sky may be in any kept sample's light: every reservoir starts anew.
 		bool history = !s->reset && !p->control.w && !(changes.emitter.minimum.w > 0) && !giPixelLightingChanged(s, p);
-		if (!giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry, split ? s->reservoirs->residual : nil)) {
+		if (giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry, split ? s->reservoirs->residual : nil))
+			giCaptureTrace.reuse = resample->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
+		else {
 			id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 			[copy copyFromTexture:s->reservoirs->traced toTexture:s->raw];
 			[copy endEncoding];
