@@ -273,6 +273,41 @@ static float3 giFoliageRest(float3 local, float3 n, GiGrid cells, int side) {
 	if (any(solid < 0) || any(solid >= side) || cells[giIndex(uint3(solid), side)].albedo.w != 3) return local;
 	return rest;
 }
+// The waving also slides a leaf's face along its plane (.075 of a block along x and z, .025 along y at the default
+// strength, 2.7 times that in a thunderstorm), so a strip of the drawn face lies over the next cell (open, a plank, a log),
+// where the receiver test finds no leaf cell. Only there (gi_pixel_trace and gi_pixel_compose call this once that test has
+// failed for a foliage texel) the face is taken as the leaf cell it slid out of: across the nearer cell edge along the
+// plane, then the other, then the corner, when the drawn point lies within GI_FOLIAGE_REACH of that edge (the waving's
+// .075 times a thunderstorm's 2.7; a third of it along y, as the waving), and the point moves onto the plane and 1/256
+// inside that cell's edge, so the strip is lit as the leaf's own edge. A leaf whose face there is no receiver (a block in
+// front of it) is passed over; with none, the point is returned unchanged. The lanes are picked with masks, not by a
+// component index known only at run time. A face the scene leaves out (a vine that realModels does not bake) drawn within
+// the reach of a leaf face on its plane takes the leaf's light there too: the cells cannot tell it from a leaf.
+constant float GI_FOLIAGE_REACH = .21;
+static float3 giFoliageSlid(float3 local, float3 n, GiGrid cells, int side) {
+	bool3 along = abs(n) < .5;
+	float3 rest = select(round(local), local, along), f = local - floor(local);
+	float3 reach = float3(GI_FOLIAGE_REACH, GI_FOLIAGE_REACH / 3., GI_FOLIAGE_REACH);
+	int3 d = select(int3(0), select(int3(0), int3(-1), f < reach) + select(int3(0), int3(1), f > 1. - reach), along);
+	if (all(d == 0)) return local;
+	// the nearer edge first (x before y before z on a tie), then the other, then the corner
+	float3 edge = select(float3(2), select(1. - f, f, d < 0), d != 0);
+	float nearest = min(edge.x, min(edge.y, edge.z));
+	bool3 pick = edge == nearest;
+	pick.y = pick.y && !pick.x;
+	pick.z = pick.z && !pick.x && !pick.y;
+	int3 first = select(int3(0), d, pick), second = d - first;
+	int3 solid = int3(floor(rest - n * .03));
+	for (int k = 0; k < 3; k++) {
+		int3 step = k == 0 ? first : k == 1 ? second : d;
+		if (k > 0 && all(second == 0)) break;
+		int3 leaf = solid + step, front = leaf + int3(n);
+		if (any(min(leaf, front) < 0) || any(max(leaf, front) >= side) || cells[giIndex(uint3(leaf), side)].albedo.w != 3 ||
+		    !giTerrainReceiver(cells, side, true, leaf, front, true)) continue;
+		return select(rest, clamp(rest, float3(leaf) + 1. / 256., float3(leaf + 1) - 1. / 256.), along);
+	}
+	return local;
+}
 
 // With bodyFaces 1 a fallback body's face is lit from the traced light of the ordinary receivers beside it on screen: the trace
 // grid's texels at GI_BODY_TAPS places around it, eight directions at 0.5, then 1, then 1.75 blocks (composition stops at the third that counts) (giBodyFootprint: blocks per
@@ -612,8 +647,24 @@ kernel void gi_pixel_trace(
 			}
 		}
 	}
-	if (valid && !guide.entity && !guide.plant)
+	if (valid && !guide.entity && !guide.plant) {
 		valid = giTerrainReceiver(cells, side, guide.foliage, solid, air, giBodyFaces(p) != 2);
+		// (a leaf face slid past its cube's edge: the leaf it slid out of, giFoliageSlid)
+		if (!valid && guide.foliage) {
+			float3 slid = giFoliageSlid(local, n, cells, side);
+			if (any(slid != local)) {
+				int3 back = int3(floor(slid - n * .03)), front = int3(floor(slid + n * .03));
+				if (all(min(back, front) >= 0) && all(max(back, front) < side) &&
+				    giTerrainReceiver(cells, side, true, back, front, giBodyFaces(p) != 2)) {
+					local = slid;
+					swayed = true;
+					solid = back;
+					air = front;
+					valid = true;
+				}
+			}
+		}
+	}
 	if (valid && !guide.entity && !guide.plant)
 		n = giTiltedReceiver(local, solid, n, cells[giIndex(uint3(solid), side)], modelRects);
 	// A fallback body's face is traced with bodyFaces 0, and with 1 only where no receiver beside it gives composition its

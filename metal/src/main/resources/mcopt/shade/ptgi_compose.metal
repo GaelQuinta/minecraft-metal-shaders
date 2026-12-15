@@ -352,6 +352,19 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 			int side = int(p.grid.w);
 			bool inside = all(min(solid, air) >= 0) && all(max(solid, air) < side);
 			bool receiver = inside && giTerrainReceiver(cells, side, guide.foliage, solid, air, true);
+			// (a leaf face slid past its cube's edge: the leaf it slid out of, as gi_pixel_trace takes it)
+			if (!receiver && guide.foliage) {
+				float3 slid = giFoliageSlid(local, guide.normal, cells, side);
+				int3 back = int3(floor(slid - guide.normal * .03)), front = int3(floor(slid + guide.normal * .03));
+				if (any(slid != local) && all(min(back, front) >= 0) && all(max(back, front) < side) &&
+				    giTerrainReceiver(cells, side, true, back, front, true)) {
+					local = slid;
+					solid = back;
+					air = front;
+					receiver = true;
+					lampCave = giLampCave(local, guide.normal, cells, p);
+				}
+			}
 			fallbackFace = receiver && giFallbackBody(cells[giIndex(uint3(solid), uint(side))]);
 			if (any(p.screen.xy != p.screen.zw)) reconstruct = receiver && (!fallbackFace || giBodyFaces(p) != 2);
 		}
