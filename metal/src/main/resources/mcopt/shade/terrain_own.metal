@@ -54,6 +54,11 @@ constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
 constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+// (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
+// EQUAL against what shade_own_cpre_fs kept, so no alpha test of its own. With one, the draw would be alpha-tested again: shaded
+// fragment by fragment in order, with no hidden surface removal (OwnFrag.cutoutPre).
+constant bool SO_CEQ_SET [[function_constant(60)]];
+constant bool SO_CEQ = is_function_constant_defined(SO_CEQ_SET) && SO_CEQ_SET;
 
 #ifdef MCOPT_GI
 // Four color targets only in the path-tracing capture pass. Other variants specialize to
@@ -876,7 +881,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	float4 texel = useRgss == 1 ? soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv)
 	                            : soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 	float4 color = texel * vertexColor;
-	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+	if (SO_CUTOUT && !SO_CEQ && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 	alpha = color.a;
 	half3 albedo = debug == 3 ? half3(0.45h) : shadeToLinear(half3(texel.rgb) * half3(vertexColor.rgb));
 	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
@@ -955,6 +960,57 @@ fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame 
 	bool dims = sf.flags.x != SHADE_DIM_OVERWORLD;
 #endif
 	if (!waterFull || (dims && !shadeDimsLit(sf)) || shadeDev(sf, SHADE_DEV_FLAT_LIGHT)) discard_fragment();
+}
+#endif
+
+#ifndef SHADE_OWN_TRANSLUCENT
+// (path tracing's cutout pre-pass) The cutout's depth before its colour, while path tracing's capture pass runs (OwnFrag's
+// cutoutPre, mcown.m OWN_K_CPRE). An alpha-tested draw is shaded in order, fragment by fragment, with no hidden surface removal,
+// and under the capture pass's four targets that overdraw is costly (OwnFrag.cutoutPre has the numbers). This stage writes no
+// colour: it keeps the fragments shade_own_fs's alpha test
+// keeps and drops the rest. The colour draw after it (OWN_K_CEQ, SO_CEQ: depth EQUAL, both with the same one-unit depth bias)
+// then shades one fragment a pixel with no alpha test, so the coverage is this stage's alone: keep it in step with shade_own_fs's
+// (its texture coordinates, parallax included, its sampling and its vertex colour's alpha).
+fragment void shade_own_cpre_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
+	texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]], constant ShadeFrame &sf [[buffer(16)]]
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM)
+	, constant ShadeLook &sl [[buffer(17)]], constant ShadeResources &sr [[buffer(19)]]
+#endif
+	) {
+	float2 uv = in.texCoord0;
+	float2 pixelSize = 1.0 / float2(t.TextureSize);
+	float2 du = dfdx(uv);
+	float2 dv = dfdy(uv);
+	float4 vertexColor = SO_HALF ? float4(in.vertexColorH) : in.vertexColor;
+	// (shade_own_fs: a non-foliage cutout's mark and a waving plant's sway amplitude ride above 1 in the alpha)
+	if (SO_CUTOUT_PASS && vertexColor.a > 3.0) vertexColor.a = 1.0;
+	else if (vertexColor.a > 1.0005) vertexColor.a = 1.0;
+	float mipScale = sf.cameraBlock.w > 0.0 ? sf.cameraBlock.w : 1.0;
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM)
+	float2 pbrDu = du, pbrDv = dv;
+	float3 p = in.shadePos;
+	float3 dpx = dfdx(p), dpy = dfdy(p);
+	float3 nf = cross(dpx, dpy);
+#endif
+	du *= mipScale;
+	dv *= mipScale;
+#if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM)
+	if (sl.pom.x > 0.0 && in.shadeRect.z > in.shadeRect.x) {
+		float3 gn = nf * rsqrt(max(dot(nf, nf), 1e-30));
+		if (dot(gn, p) > 0.0) gn = -gn;
+		float3 ga = abs(gn);
+		bool slanted = max3(ga.x, ga.y, ga.z) < 0.9 && dot(in.shadeNrm, in.shadeNrm) < 0.01h;
+		float det = pbrDu.x * pbrDv.y - pbrDu.y * pbrDv.x;
+		if (!slanted && abs(det) > 1e-20) {
+			float3 T = (dpx * pbrDv.y - dpy * pbrDu.y) / det, B = (dpy * pbrDu.x - dpx * pbrDv.x) / det;
+			uv = soPom(sr.pbrNormal, atlasSampler, uv, in.shadeRect, du, dv, p, gn, T, B, sf.lightDirWorld.xyz, sl.pom).uv;
+		}
+	}
+#endif
+	float4 texel = g.UseRgss == 1 ? soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv)
+	                              : soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
+	float4 color = texel * vertexColor;
+	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 }
 #endif
 
@@ -1097,7 +1153,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_OWN_NONCE
 	if (in.fragCoord.x < -float(SHADE_OWN_NONCE)) discard_fragment(); // (dev: -Dmcopt.shade.terrain.nonce, a cold Metal cache)
 #endif
-	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+	if (SO_CUTOUT && !SO_CEQ && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 #endif
 	float2 envFog = float2(fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd), renderFog = float2(fog.FogRenderDistanceStart, fog.FogRenderDistanceEnd);
 	float4 fogColor = float4(fog.FogColor);
@@ -1136,7 +1192,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 			texel = g.UseRgss == 1 ? soSampleRgss(atlas, atlasSampler, uv, pixelSize, du, dv)
 			                       : soSampleNearestG(atlas, atlasSampler, uv, pixelSize, du, dv, sqrt(du * du + dv * dv));
 			color = texel * vertexColor;
-			if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
+			if (SO_CUTOUT && !SO_CEQ && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 		}
 #endif
 		// vanilla's lightmap (own's vertices leave it out under shading: sampled here from the interpolated light) and its
