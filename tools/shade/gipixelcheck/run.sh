@@ -309,6 +309,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # strengths; a torch removed and a wall placed followed as fast as today's path; after a change of the daylight level
     # (dawn, dusk) the share of the traced light that is daylight stays today's path's.
     step --long GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=hijl GI_LIGHT_CACHE_REFERENCE_FRAMES=512 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # The bounce part's refresh against the young paths' skip and the bounce lattice, from the shaders' own schedule: every
+    # settled tile refreshes on a traced frame within 34 frames, and every lattice offset takes its share (quick: seconds).
+    step GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=m GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     step --long --full GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=d GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.

@@ -283,6 +283,17 @@ static void giCacheOffer(constant GiCacheArgs &c, float3 local, float3 normal, f
 	giCacheAdd(c.nodes[slot], max(lamp, 0.0), max(onward, 0.0), max(daylight, 0.0), c.level, 1);
 }
 
+// Whether an 8x8 tile's first-bounce vertices trace on and refresh their nodes this frame (GI_CACHE_BOUNCE): once in each
+// `refresh` frames, at a phase hashed per tile that turns back by one each `refresh` frames. A fixed phase with an even
+// period (16) put all of a tile's turns on one parity, and the young paths' skip (giYoungSkipTurn) leaves a settled tile one
+// frame of each pair, so about half of the settled tiles never refreshed while the others did every 16 frames; and the bounce
+// pass's lattice, turning with the frame, met a tile's turns always at the same offset (cycles 2, 4 and 16). Turning the
+// phase alternates the parity and walks the offsets: once every 16 frames as before, and on a settled tile once in 32 traced
+// frames on average, at most 34 apart (tools/shade/gipixelcheck lightcache.h, part m).
+static bool giCacheRefreshDue(uint2 tile, uint frame, uint refresh) {
+	uint r = max(refresh, 1u);
+	return (giHash(tile.x | (tile.y << 16)) + frame + (r - 1u) * (frame / r)) % r == 0;
+}
 // The bounce part at a first-bounce vertex (grid-local, its normal facing the arriving ray): the nearest node's mean per
 // unit albedo with its daylight moved to this frame's level, when it holds bounceConfident samples. A vertex whose node
 // is not there yet, or young, gets false and traces on (and adds what it finds, giCacheBounceDeposit).

@@ -743,11 +743,11 @@ kernel void gi_pixel_trace(
 	uint youngTraced = 0;
 	float3 cacheLamp = 0; // GI_CACHE_DEPOSIT: the next-event share of light, for the light cache's lamp part
 	// GI_CACHE_BOUNCE: this 8x8 tile's first-bounce vertices trace on this frame and refresh their nodes (one tile in
-	// bounceRefresh a frame, turning with the frame)
+	// bounceRefresh a frame, giCacheRefreshDue)
 	// (GI_BOUNCE_PASS: by the tile of its packed threads, whose SIMD groups trace together, not the lattice texels' own)
 	const uint2 refreshTile = (GI_BOUNCE_PASS ? lane : xy) >> 3;
 	bool cacheRefresh = GI_CACHE_DEPOSIT && GI_CACHE_BOUNCE &&
-	                    (giHash(refreshTile.x | (refreshTile.y << 16)) + p.control.z) % max(cache.bounceRefresh, 1u) == 0;
+	                    giCacheRefreshDue(refreshTile, p.control.z, cache.bounceRefresh);
 	uint2 cacheKept = 0; // GI_CACHE_RECORDS: the key this receiver's deposit went to and its paths, for the reuse pass
 	if (valid) {
 		GiLightSampler sampler{lights,lightBins,lightReferences,lightCounts,details,texels,
@@ -787,7 +787,7 @@ kernel void gi_pixel_trace(
 		// turn on the lattice, which turns every second frame then, falls on one of its traced frames)
 		if (GI_YOUNG_SKIP && !GI_BOUNCE_PASS && youngBefore >= GI_YOUNG_SETTLED && !guide.entity && !guide.plant && !separateHand && changes.maximum.w <= 0 &&
 		    changes.minimum.w <= 0 && changes.emitterMinimum.w <= 0 && all(abs(velocity - rasterJitter) < 1. / 64.) &&
-		    (((xy.x >> 3) + (xy.y >> 3) + p.control.z) & 1u) != 0) { // (whole 8x8 tiles, as SIMD groups trace together)
+		    giYoungSkipTurn(xy >> 3, p.control.z)) { // (whole 8x8 tiles, as SIMD groups trace together)
 			youngSkipped = true;
 			samples = 0;
 			reservoirs = false;

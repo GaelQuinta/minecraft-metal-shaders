@@ -1341,6 +1341,7 @@ int main(int argc, char **argv) {
 			return 0;
 		}
 		if (getenv("GI_LIGHT_CACHE_ONLY") || getenv("GI_LIGHT_CACHE_HASH")) {
+			lcShaderDir = dir;
 			lightCacheTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
