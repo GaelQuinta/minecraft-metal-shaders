@@ -214,11 +214,13 @@ public final class ShadePbr {
 	 * Built-in materials (mcopt.shade.pbr.builtin, live; default from the quality preset up): vanilla blocks
 	 * that should shine (ShadeGiSurfaces' classes: polished stone, quartz, glazed terracotta, metals, gems, obsidian, amethyst,
 	 * copper) get specular maps made from their own textures (BuiltinSpecular) wherever the resource pack has none, so they
-	 * shine without a pack. Off while path tracing is on: its own built-in materials (mcopt.shade.ptgi.test.materials) and
-	 * highlights read the same table, and a raster highlight on top would count the sun twice.
+	 * shine without a pack. Off while path tracing is on with its own built-in materials (mcopt.shade.ptgi.test.materials, from
+	 * its Quality level up): those and its highlights read the same table, and a raster highlight on top would count the sun
+	 * twice. With that switch off (its Performance and Balanced levels) path tracing takes these maps as it takes a pack's.
 	 */
 	static boolean builtinWanted() {
-		return Live.b("mcopt.shade.pbr.builtin", builtinDefault()) && !(ShadeExperimental.PTGI && ShadePathGi.enabled());
+		return Live.b("mcopt.shade.pbr.builtin", builtinDefault())
+			&& !(ShadeExperimental.PTGI && ShadePathGi.enabled() && Live.b(GiTestKey.MATERIALS, false));
 	}
 
 	/**
