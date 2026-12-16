@@ -68,13 +68,14 @@ public final class ShadeOutput {
 	}
 
 	/**
-	 * The taau mode needs the HDR final pass to feed shade_upscale (configured and set up: after a failed setup M1's resolve
+	 * The taau mode needs the HDR final pass to feed shade_upscale (configured, set up, and not in the bindings' fallback, which a
+	 * failed sky LUT turns on and which leaves HDR off: after a failed setup M1's resolve
 	 * writes the window's target directly, so the output falls back to the window's size). DH sizes its viewport from GameRenderer.mainRenderTarget(),
 	 * which ShadeTaaGameRendererMixin has already swapped for the world target. FIXED_FOR_DH keeps that whole target live
 	 * at the render scale of the chosen output, so DH's full-viewport copy still covers exactly the world.
 	 */
 	public static boolean available() {
-		return !taauMode() || ShadeConfig.HDR && !ShadePost.failed() && (Live.b("mcopt.shade.output.dhTaau", true) || !mcopt.metal.DhCompat.loaded());
+		return !taauMode() || ShadeConfig.HDR && !ShadePost.failed() && !ShadeBindings.fallback() && (Live.b("mcopt.shade.output.dhTaau", true) || !mcopt.metal.DhCompat.loaded());
 	}
 
 	/** The chosen output height (the property read live: a bench phase may set it directly), or -1 for native. */
