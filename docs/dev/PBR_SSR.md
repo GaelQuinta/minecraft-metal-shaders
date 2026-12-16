@@ -24,6 +24,23 @@ The existing environment includes sky, clouds, ambient light and local cave ligh
 own ambient colours. A screen hit replaces a fraction of this environment before the shader applies `F_env`,
 `envRoughVis`, material AO and specular strength. Direct sunlight and the pack's emission remain separate.
 
+## Smoothness mips: Toksvig (2026-12-16)
+
+A bumpy surface used to keep its full gloss in its mips: each 2x2 normal average was renormalised and smoothness was a
+plain box average, so the far terrain of a PBR pack shone as if it were flat. At bake time (`ShadePbr.MipChain`), the
+specular mips of a sprite that has a normal map now take the normals' disagreement as extra roughness: `L` is the
+length of the unnormalised mean of the level-0 normals under the texel (accumulated down the chain, never
+renormalised), `sigma2 = (1 - L) / L`, `alpha'^2 = alpha^2 + sigma2` with `alpha = perRough^2`, and smoothness only ever
+goes down. Level 0, F0, the material ID, porosity and emission are untouched; the normal mips are unchanged.
+`mcopt.shade.pbr.toksvig` (default true, read when the maps are baked: a resource reload re-bakes) turns it off, and off
+gives the old mips byte for byte (2048 mip chains compared). `tools/shade/pbrcheck.sh` checks it (14 checks).
+
+Lab, M1 Max, 75 % of 1440p, a generated test pack (`tools/shade/pbrtestpack.py`: `_n` tilted ~40 degrees in four directions, `_s` smoothness 235 on
+eight ground blocks), low sun across a flat field: far ground luma 49.7 / 49.8 on vs 53.3 / 53.2 off (the false gloss
+gone), one-frame blinks there 53 / 57 vs 55 / 64.5 (TAA already held most of the sparkle); near ground identical. With
+FaithfulPBR 64x on a grass field no visible change. Bake time unchanged (~0.6-0.7 s for an 8192x4096 atlas). No runtime
+cost: only the texture data changes.
+
 ## Per-pixel trace
 
 1. Require valid colour and depth history (`ShadeLook.ssr.xy`), positive previous exposure and positive SSR strength.
