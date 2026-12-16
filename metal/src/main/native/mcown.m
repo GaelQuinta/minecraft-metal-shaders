@@ -948,11 +948,11 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	bool giStages = shadeFs >= 0 && (w->shadeKey & (1 << 29));  // (experimental path-traced GI: this frame's stages are its variant, ShadeTerrain)
 	bool waterGi = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_light() != nil;
 	bool waterReflect = waterGi && mc_water_gi_reflection() != nil;
-	bool farRange = giStages && hdrTarget && enc->colorCount == 4 && mc_gipixel_far_range_guides();
+	bool farRange = giStages && hdrTarget && enc->colorCount == 4 && !(cutout & OWN_K_CPRE) && mc_gipixel_far_range_guides();
 	bool glassReflect = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_glass() != nil;
 	bool waterRefract = waterGi && mc_water_gi_refraction() != nil;
 	bool waterCaustics = waterGi && mc_water_gi_caustics();
-	bool refractSun = (shadeFrag == 0 || shadeFrag == 1) && giStages && hdrTarget && mc_water_gi_columns() != nil;
+	bool refractSun = (shadeFrag == 0 || shadeFrag == 1) && giStages && hdrTarget && !(cutout & OWN_K_CPRE) && mc_water_gi_columns() != nil;
 	bool translucentGi = shadeFrag == 3 && giStages && hdrTarget && mc_gipixel_translucent_volume() != nil;
 	// (experimental path-traced GI, with the warm-up on: mco_shade_gi_defer) the traced water light, the water and glass mirrors
 	// and the far-range guides are deferred the same way: a capture layout met with them for the first time draws without them,
@@ -1187,7 +1187,7 @@ int mco_shade_prewarm_gi(Own *w, id<MTLLibrary> lib, int translucent) {
 	dispatch_apply((size_t) n * (size_t) (combos + 1), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t job) {
 		OwnSeen *k = &seen[job / (size_t) (combos + 1)];
 		int x = (int) (job % (size_t) (combos + 1));
-		if (((k->cutout & 15) == 3) != (translucent != 0) || !k->hdr || k->capture || k->colorCount != 1) return;
+		if (((k->cutout & 15) == 3) != (translucent != 0) || !k->hdr || k->capture || k->colorCount != 1 || (k->cutout & (OWN_K_CPRE | OWN_K_CEQ))) return;
 		bool alone = x == combos;
 		if ((part == 2 && x != 0 && !alone) || (part == 4 && (x == 0 || alone))) return;
 		MTLPixelFormat colors[MAX_COLORS] = {k->colors[0], MTLPixelFormatRGBA16Float, MTLPixelFormatR32Float, MTLPixelFormatRGBA16Float};
@@ -1375,7 +1375,7 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 		}
 		int hdrT = enc->colorCount > 0 && enc->colors[0]
 			&& (enc->colors[0].pixelFormat == MTLPixelFormatRGBA16Float || enc->colors[0].pixelFormat == MTLPixelFormatRG11B10Float);
-		int usable = cpreHas && (cutout & 15) == 1 && hdrT == w->shadeHdrLib;
+		int usable = cpreHas && (cutout & 15) == 1 && enc->colorCount == 4 && hdrT == w->shadeHdrLib;
 		if ((cutout & OWN_K_CPRE) && usable && !ownPipeline(w, enc, cutout, err, errCap)) {
 			fprintf(stderr, "mcopt-own: no pipeline for the cutout's depth pre-pass (%s): cutout is drawn alpha-tested\n", err && errCap > 0 ? err : "");
 			if (err && errCap > 0) err[0] = 0;

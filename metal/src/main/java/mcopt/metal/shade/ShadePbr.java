@@ -532,7 +532,7 @@ public final class ShadePbr {
 			this.pixels = pixels;
 			this.normal = normal;
 			// Read at sprite bake time. A resource reload re-bakes the maps.
-			this.normals = normals != null && Live.b("mcopt.shade.pbr.toksvig", true) ? normals : null;
+			this.normals = !normal && normals != null && Live.b("mcopt.shade.pbr.toksvig", true) ? normals : null;
 		}
 
 		int[] next(int w, int h, boolean more) {

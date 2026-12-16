@@ -1882,10 +1882,11 @@ static inline float4 shadeWaterPano(float3 p0, float3 r, float t0, float yFloor,
 			float3 qh = o + r * hi;
 			float dh = length(qh);
 			float3 dirH = qh / dh;
-			half4 c = pano.sample(wrapN, shadePanoUv(dirH), level(0.0));
+			float2 uvH = shadePanoUv(dirH);
+			half4 c = pano.sample(wrapN, uvH, level(0.0));
 			float ca = float(c.a);
 			if (ca > 0.5 && ca < 50000.0 && dh - ca < 2.0 + 0.1 * dh && (eye.y + dirH.y * ca) >= yFloor) {
-				half4 cl = pano.sample(wrapU, shadePanoUv(dirH), level(0.0)); // (smooth where the texels around show the same thing)
+				half4 cl = pano.sample(wrapU, uvH, level(0.0)); // (smooth where the texels around show the same thing)
 				float3 rgb = float3(abs(float(cl.a) - ca) < 0.1 * ca + 0.5 ? cl.rgb : c.rgb) * (1.0 / SHADE_PANO_SCALE);
 				return float4(shadeWaterHazed(rgb, p0 + r * hi, p0, f, L), 1.0);
 			}
