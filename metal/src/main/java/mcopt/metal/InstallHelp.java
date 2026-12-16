@@ -15,11 +15,11 @@ public final class InstallHelp {
 		String json = modJson();
 		boolean noSodium = breaksSodium(json);
 		String name = noSodium ? modName(json) : "mcopt Metal";
-		String text = noSodium ? withoutSodium(name, version) : "mcopt Metal" + (version == null ? "" : " " + version) + " is a Fabric mod for Minecraft: Java Edition 26.3, not an app to open.\n"
+		String text = noSodium ? withoutSodium(name, version) : "mcopt Metal" + (version == null ? "" : " " + version) + " is a Fabric mod for Minecraft: Java Edition 26.4, not an app to open.\n"
 			+ "\n"
 			+ "To install it (Apple Silicon Mac, macOS 15 or later):\n"
-			+ "1. Install Fabric for Minecraft 26.3: https://fabricmc.net/use/installer/\n"
-			+ "2. Put this jar and Sodium 0.9.3 for 26.3 in your mods folder:\n"
+			+ "1. Install Fabric for Minecraft 26.4: https://fabricmc.net/use/installer/\n"
+			+ "2. Put this jar and Sodium for 26.4 in your mods folder:\n"
 			+ "   ~/Library/Application Support/minecraft/mods (official launcher)\n"
 			+ "3. Start Minecraft with the Fabric profile.\n"
 			+ "\n"
