@@ -50,6 +50,11 @@ final class OwnFrag {
 	static final int K_GREATER = 1 << 16, K_HALF = 1 << 18;
 	/** (issue #109) The water's depth pre-pass of the translucent draws (mcown.m OWN_K_WPRE): no colour, terrain_own.metal shade_own_wpre_fs. */
 	static final int K_WPRE = 1 << 10;
+	/**
+	 * (path tracing's cutout pre-pass: cutoutPre) A cutout draw's depth pre-pass, no colour (mcown.m OWN_K_CPRE,
+	 * terrain_own.metal shade_own_cpre_fs), and the cutout's colour after it with no alpha test (OWN_K_CEQ, drawn with K_EQUAL).
+	 */
+	private static final int K_CPRE = 1 << 9, K_CEQ = 1 << 8;
 	private static final int K_EQUAL = 64, K_BIAS = 1 << 17, K_LEAN = 1 << 19, K_NONIDX = 1 << 20,
 		K_MESH = 1 << 21, K_REVERSE = 1 << 22, K_MESH4 = 1 << 23, K_BOUND = 1 << 24, K_TIGHT = 1 << 25, K_POSONLY = 1 << 26, K_OCCA = 1 << 27,
 		K_OCCB = 1 << 28, K_QMESH = 1 << 29, K_FOGVERT = 1 << 14, K_FOGVERT_ALL = 1 << 15, K_FOGVERT_T = 1 << 13;
@@ -941,6 +946,7 @@ final class OwnFrag {
 		this.hLightSampler = MetalBridge.samplerHandle(lightSampler);
 		this.bound = false;
 		int base = (c.half ? K_HALF : 0) | (c.nonidx ? K_NONIDX : 0) | (c.mesh ? K_MESH : 0) | (c.mesh4 ? K_MESH4 : 0) | (c.tight ? K_TIGHT : 0);
+		boolean pre = cutoutPre(c);
 		boolean oSample = false;
 		if (ORACLE) {
 			this.oDraws++;
@@ -970,7 +976,7 @@ final class OwnFrag {
 				if (this.a1sDidSplit) split = true;
 			}
 			if (SPLIT_A || SPLIT_NEAR > 0) oSample = false;
-			else this.layer(c, 1, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args);
+			else this.cutout(c, pre, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, 0);
 			// the oracle's phase A redraw before the split: the unit test between the phases rewrites phase A's arguments (its depth
 			// then lacks only phase B's quads, a handful in steady state)
 			if (oSample) {
@@ -1003,19 +1009,19 @@ final class OwnFrag {
 				this.layer(c, 0, base | ex, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, bank);
 				if (ex != 0) this.bound = false;  // (after the table draws: bind everything again)
 				if (A2_ENC > 0 && split) this.a2Split();
-				this.layer(c, 1, base | 1 | ex, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, 0);
+				this.cutout(c, pre, base | 1 | ex, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, 0);
 				if (ex != 0) this.bound = false;
 				if (A2_ENC > 1 && split) this.a2Split();
-				this.layer(c, 1, base | 1 | ex, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, bank);
+				this.cutout(c, pre, base | 1 | ex, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, bank);
 				if (ex != 0) this.bound = false;
 				this.afterLater(c, split, late, uoccMode, table, recs);
 			} else if (SPLIT_A) {
 				// phase A's cutout units after the test, in an encoder of their own, then phase B in another (it reads the test's arguments)
-				this.layer(c, 1, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args);
+				this.cutout(c, pre, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, 0);
 				this.afterLater(c, split, late, uoccMode, table, recs);
 			}
 			this.layer(c, 0, base, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.listsB, this.bArgs);
-			this.layer(c, 1, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.listsB, this.bArgs);
+			this.cutout(c, pre, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.listsB, this.bArgs, 0);
 			if (oSample) {
 				this.oracleLists(c, base, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.listsB, this.bArgs);
 				this.oracleEnd(c);
@@ -1061,7 +1067,7 @@ final class OwnFrag {
 				// where -Dmcopt.own.frag.uoccMaxMp turns uocc off; off = base, unchanged)
 				int s0 = aKind(base);
 				if (s0 >= 0) this.layer(c, 0, s0, d, arena, table, recs, u, atlas, sampler, light, lightSampler);
-				this.layer(c, 1, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler);
+				this.cutout(c, pre, base | 1, d, arena, table, recs, u, atlas, sampler, light, lightSampler, this.lists, this.args, 0);
 			}
 		}
 		if (oSample) {
@@ -1071,6 +1077,39 @@ final class OwnFrag {
 		}
 		if (OwnTerrain.STATS) this.stats(c);
 		return split;
+	}
+
+	/**
+	 * (path tracing's cutout pre-pass; mcopt.shade.ptgi.test.cutoutPre, read every frame) While path tracing's capture pass runs,
+	 * each cutout list is drawn twice: its depth with the alpha test and no colour (terrain_own.metal shade_own_cpre_fs), then its
+	 * colour with depth EQUAL and no alpha test, both with the same one-unit depth bias (cutout keeps winning its depth ties with
+	 * solid, also with a solid unit phase B draws after it, and the colour meets the pre-pass's depth exactly). Depth EQUAL needs
+	 * the invariant terrain position (VOut.pos [[position, invariant]] with preserveInvariance): both draws run the same own_vs. An
+	 * alpha-tested draw is shaded in order, fragment by fragment, with no hidden surface removal, and under the capture pass's four
+	 * targets that overdraw is costly. Run cpre4 (M4 Pro, 3024x1964, shaders on ultra, vanilla textures, path tracing Balanced,
+	 * alternated in one run): the forest close-up 29.56 -> 27.35 ms a frame (13.21 without path tracing), the route 22.02 -> 20.58,
+	 * the picture as two shots of the old way. With a 64x labPBR pack and parallax the cutout shading costs more and the gain is
+	 * larger: 64.5 -> 29.6 ms on the route. On by default; false: the alpha-tested draws as before. Only the vanilla order's draws
+	 * (with and without uocc), not the probes' orders, mesh or occ.
+	 */
+	private static boolean cutoutPre(Config c) {
+		return c.order == VANILLA && !c.mesh && !c.occ && !c.posonly && mcopt.metal.shade.terrain.ShadeTerrain.giVariant()
+			&& mcopt.metal.shade.Live.b("mcopt.shade.ptgi.test.cutoutPre", true);
+	}
+
+	/**
+	 * One cutout list set (kind: base | 1 and its variant bits): with pre, its depth pre-pass and then its colour (cutoutPre), else as
+	 * before. A colour kind that failed (skipped from then on) takes its pre-pass with it: never a depth without its colour.
+	 */
+	private void cutout(Config c, boolean pre, int kind, long d, long arena, long table, long recs, long u, GpuTextureView atlas, GpuSampler sampler,
+		GpuTextureView light, GpuSampler lightSampler, long lists, long args, int bank) {
+		int colour = kind | K_CEQ | K_EQUAL | K_BIAS;
+		if (pre && !this.failed.contains(colour) && !this.failed.contains(colour | K_LEAN)) {
+			this.layer(c, 1, kind | K_CPRE | K_BIAS, d, arena, table, recs, u, atlas, sampler, light, lightSampler, lists, args, bank);
+			if ((kind & K_EXACT) != 0) this.bound = false;  // (after the table draws: bind everything again)
+			kind = colour;
+		}
+		this.layer(c, 1, kind, d, arena, table, recs, u, atlas, sampler, light, lightSampler, lists, args, bank);
 	}
 
 	/**
