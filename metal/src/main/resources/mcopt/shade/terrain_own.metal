@@ -436,6 +436,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
 		uint packedScale = uint(sl.bounce.w);
 		half visibility = 1.0h, blockVisibility = 1.0h;
+#ifdef SHADE_SSGI
+		half4 bounceLight = 0.0h;
+#endif
 		if (packedScale != 0) {
 			float4 prev = sf.prevViewProj * float4(p, 1.0);
 			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
@@ -444,18 +447,30 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
 			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
 			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w) {
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
+#ifdef SHADE_SSGI
+				&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
+#endif
+				) {
 				// A power curve preserves the gradient into a crease. The signed colour correction
 				// and the torch it corrects must share exactly the same block-light attenuation.
 				visibility = pow(saturate(ao.r), half(sl.dimTint.y));
 				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
 			}
+#ifdef SHADE_SSGI
+			half4 giSample = sr.ssgiPrev.sample(aoLinear, q);
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
+				bounceLight = giSample;
+#endif
 		}
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SHADE_AO
 			, visibility, blockVisibility
+#ifdef SHADE_SSGI
+			, bounceLight
+#endif
 #endif
 			);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);

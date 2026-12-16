@@ -142,7 +142,7 @@ public final class ShadeTerrain {
 	 * Every frame, after ShadeLean.update: this frame's shaded fragment stage for own's draws (the lean variant's libraries, built
 	 * now if the background thread hasn't got to them yet). Returns whether the selected opaque stage reads AO.
 	 */
-	public static boolean frame(boolean ao) {
+	public static boolean frame(int aoBits) {
 		if (own == 0 || shadeFs == null) return false;
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
@@ -162,15 +162,16 @@ public final class ShadeTerrain {
 		if (gi) {
 			opaqueBits |= ShadeMsl.GI;
 			translucentBits |= ShadeMsl.GI;
-		} else if (ao && variantReady(false, opaqueBits | ShadeMsl.AO)) {
-			opaqueBits |= ShadeMsl.AO;
+		} else if (aoBits != 0 && variantReady(false, opaqueBits | aoBits)) {
+			opaqueBits |= aoBits;
 		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		int key = (opaqueBits & 255) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
+		// Native shadeFs must stay nonnegative. Bit 7 of the opaque byte is unused (NOFALLS is translucent only).
+		int key = (opaqueBits & 255) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
@@ -312,7 +313,7 @@ public final class ShadeTerrain {
 		// pipelines for them) took the compiler from what the first traced frame needs (12 December 2026)
 		if (giVariant && !giTwinsStarted) {
 			giTwinsStarted = true;
-			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & (ShadeMsl.GI | ShadeMsl.AO)) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
+			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & (ShadeMsl.GI | ShadeMsl.AO | ShadeMsl.SSGI)) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
 		}
 		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
 		if (giVariant) { // tracing: built here if the background hasn't started on it
