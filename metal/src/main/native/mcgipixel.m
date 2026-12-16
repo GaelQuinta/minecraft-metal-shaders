@@ -2306,12 +2306,17 @@ static bool giPixelHighlights(GiPixel *s, GiScene *g, id<MTLComputeCommandEncode
 // changed (giActorShadowsMoved: the segments to seven spots of each lamp that meet the body's box, not widened, now against
 // last frame), whichever lamp it sampled.
 static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
+	if (!s->actorShade) {
+		s->actorShadeMoved = false;
+		s->actorShadeHash = 0;
+		return;
+	}
 	bool was = s->actorShadeMoved;
 	s->actorShadeMoved = false;
 	simd_float4 lamps[GI_ACTOR_LAMP_SLOTS * GI_ACTOR_LAMPS] = {};
 	simd_float3 lo, hi;
 	uint64_t hash;
-	if (s->actorShade && s->playerLightQuads && giPlayerBox(s->player, &lo, &hi, &hash)) {
+	if (s->playerLightQuads && giPlayerBox(s->player, &lo, &hi, &hash)) {
 		// (last frame's box where it lies now: boxes are camera-relative, and the grid offset moves against the camera)
 		simd_float3 step = p->grid.xyz - s->actorShadeGrid;
 		s->actorShadeMoved = hash != s->actorShadeHash || !simd_equal(s->actorShadeGrid, p->grid.xyz);
@@ -3380,6 +3385,9 @@ static void giMirrorHistoryEncode(GiPixel *s, GiMirrorHistory *h, id<MTLComputeC
 	h->serial = g->serial;
 	memcpy(h->light, light, sizeof h->light);
 }
+static inline const GiPlayerFrame *giPixelMirrorPlayer(const GiPixel *s) {
+	return s->playerFrame.structure && !(s->playerLook & 32u) ? &s->playerFrame : NULL;
+}
 // The traced water mirror over the trace grid (ptgi_water_reflections.metal), in its own encoder and pipeline after
 // composition: a hit the eye also sees reads the composed scene. Terrain, sky and the player's own model (GiPlayer in
 // mcgientities.m, bound at 23 and 24 when captured; 17-20 are the corner cache's) and, under the mobs switch, the entity
@@ -3400,7 +3408,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		giMirrorHistoryDrop(&s->waterHistory);
 		return nil;
 	}
-	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, when captured
+	const GiPlayerFrame *body = giPixelMirrorPlayer(s); // the player's model, when captured for mirrors
 	const GiActorFrame *mobs = giPixelMirrorActors(s);
 	if (mobs && !giWaterMirrorSees(p, g, mobs)) mobs = NULL;
 	const GiActorFrame *seen = mobs;
@@ -3412,7 +3420,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_WATER_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
 	if (!ray) {
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = seen;
 		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
 	}
@@ -3421,7 +3429,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	else if (!giMirrorHistoryEnsure(s, &s->waterHistory, (NSUInteger)s->w, (NSUInteger)s->h)) {
 		// (no textures for it: the pipeline without the hits)
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = seen;
 		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
 		if (!ray) return nil;
@@ -3859,7 +3867,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		giPixelGlassDrop(s);
 		return false;
 	}
-	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, as the water mirror
+	const GiPlayerFrame *body = giPixelMirrorPlayer(s); // the player's model, as the water mirror
 	const GiActorFrame *mobs = giPixelMirrorActors(s); // and the entities
 	// (compiled off the render thread, as the water mirror's; with the history, the kernel that also writes the hits, and
 	// until that one is ready the mirror without its history)
@@ -3868,7 +3876,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_GLASS_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
 	if (!ray) {
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = giPixelMirrorActors(s);
 		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
 	}
@@ -3958,7 +3966,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	else history = giMirrorHistoryEnsure(s, &s->glassHistory, (NSUInteger)s->w, (NSUInteger)s->h);
 	// A pipeline without the hits after all (its history variant not ready): bind the one without them.
 	if (!history && (ray->flags & GI_RAY_MIRROR_HITS)) {
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = giPixelMirrorActors(s);
 		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
 		if (!ray) return false;

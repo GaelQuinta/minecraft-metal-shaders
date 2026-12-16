@@ -107,12 +107,12 @@ public final class ShadePlayerGeometry {
 
 	/** End of LevelRenderer.submitEntities. */
 	public static void capture(EntityRenderDispatcher dispatcher, LevelRenderState level) {
+		long pixels = ShadePathGi.ready() ? ShadePixelGi.nativeState() : 0;
+		if (pixels == 0) { sent = false; return; }
 		// (PLAYER false keeps the model out of the mirrors: captured only for the player-in-light switch or the sun shadow, sent
 		// with look bit 5)
 		boolean inLight = Live.b(IN_LIGHT, false), mirrors = Live.b(KEY, false) && Live.b(PLAYER, true), on = mirrors || inLight || sunShadow(level);
 		if (!on && !sent) return;
-		long pixels = ShadePathGi.ready() ? ShadePixelGi.nativeState() : 0;
-		if (pixels == 0) { sent = false; return; }
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			capture(dispatcher, level, on, inLight, mirrors, pixels);

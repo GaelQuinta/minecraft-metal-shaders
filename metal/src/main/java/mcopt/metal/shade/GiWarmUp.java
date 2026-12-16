@@ -42,8 +42,8 @@ public final class GiWarmUp {
 	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
 	private static boolean configured, lowered, titleTried, archiveTried;
 	private static volatile boolean archiveOpen;
-	// A file read this session and not yet written anew (mcgiarchive.h); and the last warm-up stopped before it built its list
-	private static volatile boolean archiveRead, warmStopped;
+	// A file read this session and not yet written anew (mcgiarchive.h); and whether a warm-up completed its full list
+	private static volatile boolean archiveRead, warmDone;
 
 	private GiWarmUp() {}
 
@@ -782,7 +782,7 @@ public final class GiWarmUp {
 				}
 				running = false;
 				stopping = false;
-				warmStopped = stopped;
+				warmDone = !stopped;
 				if (!stopped) {
 					if (failedCount > 0) System.err.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: ERROR: %d of %d pipelines failed to build (each named above): path tracing runs without the features that need them",
 						failedCount, total));
@@ -950,7 +950,7 @@ public final class GiWarmUp {
 				synchronized (GiWarmUp.class) {
 					saveScheduled = false;
 					if (!archiveOpen || running) return; // (its end asks again)
-					if (archiveRead && warmStopped) return; // (a complete file kept rather than cut to a stopped warm-up's part)
+					if (archiveRead && !warmDone) return; // (keep a complete file until a warm-up finishes its full list)
 				}
 				int unused = (int) Native.FREES_WAIT.invokeExact(30_000);
 				int added = (int) Native.ARCHIVE_SAVE.invokeExact();

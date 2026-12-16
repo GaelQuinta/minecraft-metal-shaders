@@ -28,6 +28,7 @@ enum { GI_ARCHIVE_MAX_BYTES = 1024 * 1024 * 1024, GI_ARCHIVE_TRIES = 3 };
 static os_unfair_lock giArchiveLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic int giArchiveAdded; // pipelines added since the last save
 static bool giArchiveSuspended; // oversized output or failed saves: stop growing or serializing this session's archive
+static bool giArchiveSaving; // serialize concurrent mc_gipixel_archive_save callers across the unlocked rewrite step
 static int giArchiveFailures; // saves failed in a row
 static NSMutableDictionary *giArchiveUsed; // a file read, until it is written anew: the session's pipelines (descriptor copies) by key
 static long long giArchiveReadBytes; // the file's size when read
@@ -144,10 +145,11 @@ int mc_gipixel_archive_save(void) {
 		id<MTLBinaryArchive> archive = atomic_load_explicit(&giArchive, memory_order_acquire);
 		if (!archive) return 0;
 		os_unfair_lock_lock(&giArchiveLock);
-		if (!atomic_load(&giArchiveAdded) || giArchiveSuspended) {
+		if (!atomic_load(&giArchiveAdded) || giArchiveSuspended || giArchiveSaving) {
 			os_unfair_lock_unlock(&giArchiveLock);
 			return 0;
 		}
+		giArchiveSaving = true;
 		NSDictionary *used = [giArchiveUsed autorelease];
 		if (used) giArchiveUsed = [NSMutableDictionary new]; // (noted meanwhile: copied below, under the lock)
 		os_unfair_lock_unlock(&giArchiveLock);
@@ -203,6 +205,7 @@ int mc_gipixel_archive_save(void) {
 			fprintf(stderr, "[mcopt] GI binary archive not written: %s%s\n", regular && st.st_size > GI_ARCHIVE_MAX_BYTES ? "over its size limit" :
 			        (error.localizedDescription.UTF8String ?: "temporary file check or rename failed"), giArchiveSuspended ? "; writes suspended" : "");
 		}
+		giArchiveSaving = false;
 		os_unfair_lock_unlock(&giArchiveLock);
 		return ok ? added : -1;
 	}
