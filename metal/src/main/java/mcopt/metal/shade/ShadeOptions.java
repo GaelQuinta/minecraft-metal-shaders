@@ -445,8 +445,10 @@ public final class ShadeOptions {
 			num("mcopt.shade.clouds.blockThickness", "Grosor cuadradas", "Blocky thickness", "Altura de las nubes cuadradas (Minecraft: 4).",
 				"Height of the blocky clouds (Minecraft: 4).", 2, 32, () -> 4, 1, ""),
 			pct("mcopt.shade.clouds.wind", "Viento", "Wind", "Qué tan rápido se mueven.", "How fast they move.", 0, 400, 100),
-			toggle("mcopt.shade.clouds.cirrus", "Cirros", "Cirrus", "Nubes altas y delgadas como plumas.", "High, thin, feathery clouds.", true),
-			pct(U + "cirrusAmount", "Cantidad de cirros", "Cirrus amount", "Cuántos cirros hay.", "How many cirrus clouds there are.", 0, 200, 100),
+			toggle("mcopt.shade.clouds.cirrus", "Cirros fibratus", "Cirrus fibratus", "Nubes altas y delgadas como plumas (cirrus fibratus).",
+				"High, thin, feathery clouds (cirrus fibratus).", true),
+			pct(U + "cirrusAmount", "Cantidad (fibratus)", "Cirrus fibratus amount", "Cuántos cirros fibratus hay.",
+				"How many cirrus fibratus clouds there are.", 0, 200, 100),
 			toggle("mcopt.shade.clouds.dome", "Nubes en reflejos", "Reflected clouds", "El agua refleja también las nubes fuera de la pantalla.",
 				"Water also mirrors clouds outside the screen.", true),
 			h("Calidad", "Quality"),
@@ -459,6 +461,129 @@ public final class ShadeOptions {
 				tier(20, 20, 40, 56), 1, ""),
 			num("mcopt.shade.clouds.lightSteps", "Pasos de luz", "Light steps", "Muestras de luz. Más = sombras internas más finas.",
 				"Light samples. More = finer inner shading.", 1, 8, tier(3, 3, 4, 5), 1, ""));
+
+		// (2026-12, merged from the branch) the daily cloud profiles: twenty presets mapped onto this mod's cumulus,
+		// altocumulus, cirrus and high sheet. The humidity-based weather stays with the toggle off.
+		List<Object> dailyWeather = new ArrayList<>();
+		dailyWeather.add(h("Sistema diario", "Daily system"));
+		dailyWeather.add(toggle("mcopt.shade.clouds.dailyWeather", "Clima diario", "Daily weather",
+			"Usa una secuencia de 20 perfiles de nubes (cúmulos, altocúmulos, cirros y capa alta). Desactívalo para volver al clima procedural original.",
+			"Use a 20-profile cloud-weather sequence (cumulus, altocumulus, cirrus and high sheet). Turn off to restore the original procedural weather.", false));
+		dailyWeather.add(choice("mcopt.shade.clouds.dailyMode", "Rotación", "Rotation",
+			"Mezclado: los perfiles en orden aleatorio, los raros menos veces y nunca el mismo dos días seguidos. Secuencia: día 0–19 y vuelve a empezar. Aleatorio: elige un perfil determinista por día. Fijo: usa siempre el perfil elegido abajo.",
+			"Shuffled: the profiles in a random order, rare ones less often, never the same one two days running. Sequence: days 0–19, then repeat. Random: deterministic daily profile selection. Fixed: always use the selected profile.",
+			new String[] {"3", "0", "1", "2"}, new String[] {"Mezclado", "Secuencia", "Aleatorio", "Fijo"}, new String[] {"Shuffled", "Sequence", "Random", "Fixed"}, () -> 0));
+		dailyWeather.add(pct("mcopt.shade.clouds.dailyVariety", "Variedad diaria", "Daily variety",
+			"Cuánto se desvía cada día de su perfil (± este porcentaje de cada cantidad). 0 = el perfil exacto.",
+			"How far each day strays from its profile (± this percentage of each amount). 0 = the exact profile.", 0, 50, 15));
+		dailyWeather.add(pct("mcopt.shade.clouds.dailyLink", "Variedad coherente", "Linked variety",
+			"Cuánta de la variedad diaria es compartida: 100% = cobertura y grosor cambian juntos y todo el día se inclina un poco a más o a menos nubes; 0% = cada valor cambia por su cuenta.",
+			"How much of the daily variety is shared: 100% = coverage and thickness move together and the whole day leans a little heavier or lighter; 0% = every value drifts on its own.", 0, 100, 70));
+		dailyWeather.add(pct("mcopt.shade.clouds.dailyRarity", "Rareza", "Rarity",
+			"Cuánto cuenta la frecuencia de cada perfil: 100% = los raros salen poco y los comunes a menudo; 0% = los veinte por igual.",
+			"How much each profile's frequency counts: 100% = rare ones come seldom and common ones often; 0% = all twenty equally.", 0, 100, 100));
+		dailyWeather.add(toggle("mcopt.shade.clouds.dailyGradual", "Cambios graduales", "Gradual changes",
+			"Evita saltos bruscos entre días seguidos (de un cielo despejado a una tormenta, por ejemplo).",
+			"Avoids abrupt jumps between consecutive days (a clear sky straight to a storm, say).", true));
+		dailyWeather.add(choice("mcopt.shade.clouds.dailyPreset", "Perfil fijo", "Fixed profile",
+			"Perfil que se usa cuando Rotación está en Fijo.", "Profile used when Rotation is Fixed.",
+			new String[] {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19"},
+			new String[] {"Día 0", "Día 1", "Día 2", "Día 3", "Día 4", "Día 5", "Día 6", "Día 7", "Día 8", "Día 9", "Día 10", "Día 11", "Día 12", "Día 13", "Día 14", "Día 15", "Día 16", "Día 17", "Día 18", "Día 19"},
+			new String[] {"Day 0", "Day 1", "Day 2", "Day 3", "Day 4", "Day 5", "Day 6", "Day 7", "Day 8", "Day 9", "Day 10", "Day 11", "Day 12", "Day 13", "Day 14", "Day 15", "Day 16", "Day 17", "Day 18", "Day 19"}, () -> 0));
+		dailyWeather.add(num("mcopt.shade.clouds.dailyOffset", "Desfase inicial", "Sequence offset",
+			"Desplaza el día inicial de la secuencia.", "Shifts the starting day in the sequence.", -100, 100, () -> 0, 1, ""));
+		dailyWeather.add(num("mcopt.shade.clouds.dailyTransition", "Suavidad del cambio", "Transition time",
+			"Segundos que tarda el clima en adaptarse al nuevo perfil.", "Seconds for the weather to blend into the next profile.", 1, 120, () -> 4, 1, " s"));
+		String[] layerKeys = {"cumulusCoverage", "cumulusDensity", "largeCumulusCoverage", "largeCumulusDensity",
+			"altocumulusCoverage", "altocumulusDensity", "cirrusCoverage", "cirrusDensity", "altostratusCoverage", "altostratusDensity"};
+		String[][] layerNames = {
+			{"Cobertura cúmulos", "Cumulus coverage"}, {"Densidad cúmulos", "Cumulus density"},
+			{"Cob. cúm. grandes", "Big cumulus coverage"}, {"Dens. cúm. grandes", "Big cumulus density"},
+			{"Cob. altocúmulos", "Altocumulus coverage"}, {"Densidad altocúmulos", "Altocumulus density"},
+			{"Cobertura cirros", "Cirrus coverage"}, {"Densidad cirros", "Cirrus density"},
+			{"Cobertura capa alta", "High-sheet coverage"}, {"Densidad capa alta", "High-sheet density"}
+		};
+		String[][] layerTips = {
+			{"Cantidad del primer grupo de cúmulos.", "Amount of the first cumulus group."},
+			{"Grosor del primer grupo de cúmulos.", "Thickness of the first cumulus group."},
+			{"Se combina con Cúmulos: más peso produce formas más desarrolladas.", "Merged with Cumulus: more weight produces taller formations."},
+			{"Grosor del grupo de cúmulos grandes.", "Thickness of the large-cumulus group."},
+			{"Cantidad de la capa de altocúmulos.", "Amount of the altocumulus layer."},
+			{"Grosor de la capa de altocúmulos.", "Thickness of the altocumulus layer."},
+			{"Cantidad de cirros intortus (filamentos curvos; 0.1 = pocos, 0.3 = medio cielo).", "Amount of cirrus intortus (curled filaments; 0.1 = few, 0.3 = half the sky)."},
+			{"Grosor de los cirros intortus (0.1 = visibles y finos).", "Thickness of the cirrus intortus (0.1 = visible and thin)."},
+			{"Cantidad de la capa alta de mantos rotos (altoestratos). Con lluvia se cierra sola.", "Amount of the high layer of broken blankets (altostratus). It closes in by itself in rain."},
+			{"Grosor de la capa alta (1 = cielo muy cubierto y gris).", "Thickness of the high layer (1 = a heavy grey overcast)."}
+		};
+			int[][] defaults = {
+				{0,0,0,0,0,0,1,2,0,0},
+				{32,22,6,8,4,5,8,6,0,0},
+				{8,12,72,78,6,5,10,6,0,0},
+				{18,14,10,10,115,58,20,12,3,3},
+				{4,3,5,4,12,7,130,36,8,5},
+				{10,8,6,5,10,8,35,12,135,68},
+				{58,42,18,16,28,18,12,8,18,12},
+				{86,62,24,22,12,10,6,4,4,3},
+				{14,10,105,92,35,24,18,10,16,10},
+				{48,32,38,30,92,50,28,15,42,30},
+				{78,68,88,72,70,52,18,10,130,82},
+				{128,118,172,142,48,34,10,6,28,18},
+				{6,5,12,10,22,14,72,22,55,34},
+				{38,26,2,2,70,44,42,18,12,8},
+				{2,2,42,34,4,3,6,4,0,0},
+				{68,48,58,46,18,12,95,28,68,46},
+				{24,18,30,25,132,72,32,14,76,50},
+				{112,98,134,112,86,66,16,9,148,105},
+				{12,8,82,88,5,4,28,11,20,14},
+				{52,36,14,12,46,30,105,31,92,62},
+			};
+			for (int day = 0; day < 20; day++) {
+			dailyWeather.add(h("Perfil " + day, "Profile " + day));
+			for (int j = 0; j < layerKeys.length; j++) {
+				boolean coverage = (j & 1) == 0;
+				dailyWeather.add(pct("mcopt.shade.clouds.day" + day + "." + layerKeys[j],
+					layerNames[j][0], layerNames[j][1], layerTips[j][0], layerTips[j][1],
+					0, coverage ? 200 : 150, defaults[day][j]));
+			}
+			dailyWeather.add(pct("mcopt.shade.clouds.day" + day + ".weight", "Frecuencia", "Frequency",
+				"Cada cuánto sale este perfil frente a los demás (100% = el promedio, 0% = nunca). Con la rotación Mezclado o Aleatorio.",
+				"How often this profile comes compared with the others (100% = average, 0% = never). With the Shuffled or Random rotation.",
+				0, 400, Math.round(100f * mcopt.metal.shade.clouds.CloudWeather.defaultWeight(day))));
+		}
+		page("Clima diario", "Daily weather", "Veinte perfiles diarios configurables de cúmulos, altocúmulos, cirros y la capa alta.",
+			"Twenty customizable daily profiles for cumulus, altocumulus, cirrus and the high layer.", dailyWeather.toArray());
+
+		// (2026-12) the realistic-er look: the cumulus' shape and light, the curled cirrus and the high sheet (clouds.metal
+		page("Nubes altas", "High clouds", "Cirros curvos y una capa alta de mantos rotos; los cúmulos conservan su aspecto habitual.",
+			"Curled cirrus and a high layer of broken blankets; cumulus keeps its normal look.",
+			toggle("mcopt.shade.clouds.realistic", "Capas altas realistas", "Realistic high layers",
+				"Activa los cirros intortus y la capa alta de mantos rotos. Los cúmulos conservan su aspecto habitual.",
+				"Enables cirrus intortus and the high layer of broken blankets. Cumulus keeps its normal look.", true),
+			h("Cirros", "Cirrus"),
+			toggle("mcopt.shade.clouds.cirrusIntortus", "Cirros intortus", "Cirrus intortus", "Una capa de cirros curvos, además de los cirros fibratus.",
+				"A layer of curled cirrus, on top of the cirrus fibratus.", false),
+			toggle("mcopt.shade.clouds.highSheet", "Capa alta de mantos", "High sheet", "Una capa alta de mantos rotos. Desactivada por defecto.",
+				"A high layer of broken blankets. Off by default.", false),
+			pct("mcopt.shade.clouds.sheetShadow", "Sombra capa alta", "High sheet shade",
+				"Cuánta luz del sol quita, muy suavemente, la capa alta a los cúmulos que tiene debajo. 0% = nada. Solo con la capa alta.",
+				"How much sunlight the high sheet very softly takes off the cumulus beneath it. 0% = none. Only with the high sheet.", 0, 100, 50),
+			pct("mcopt.shade.clouds.cirrusDensity", "Grosor intortus", "Intortus thickness", "Qué tan visibles son los cirros intortus (se suma a la del clima diario).",
+				"How visible the cirrus intortus are (on top of the daily weather's).", 10, 400, 15),
+			pct("mcopt.shade.clouds.cirrusCurl", "Remolinos", "Swirls", "Cuánto se enroscan los filamentos. 0 = rectos.", "How much the filaments curl. 0 = straight.", 0, 300, 100),
+			pct("mcopt.shade.clouds.cirrusFilaments", "Filamentos", "Filaments", "Cantidad de filamentos finos. 0 = manchas lisas.", "Amount of fine filaments. 0 = smooth patches.", 0, 80, 40),
+			num("mcopt.shade.clouds.cirrusSize", "Tamaño de cirros", "Cirrus size", "1: grandes. Más alto: más chicos y más numerosos.", "1: large. Higher: smaller and more numerous.", 1, 4, () -> 1, 1, ""),
+			pct("mcopt.shade.clouds.cirrusSoft", "Suavidad de cirros", "Cirrus softness", "Bordes más suaves o más duros.", "Softer or harder edges.", 40, 200, 100),
+			h("Capa alta (altoestratos)", "High layer (altostratus)"),
+			pct("mcopt.shade.clouds.altoLayer", "Cantidad", "Amount", "Cuánta capa alta hay (por encima de la del clima diario). 0 = ninguna.",
+				"How much high layer there is (on top of the daily weather's). 0 = none.", 0, 200, 100),
+			num("mcopt.shade.clouds.altoLayerAbove", "Altura", "Height", "A qué altura flota sobre la base de los cúmulos.",
+				"How high it floats over the cumulus base.", 100, 1500, () -> 450, 1, ShadeOption.BLOCKS),
+			pct("mcopt.shade.clouds.altoLayerDensity", "Grosor", "Thickness", "Qué tan gruesa y gris es la capa.", "How thick and grey the layer is.", 10, 400, 100),
+			num("mcopt.shade.clouds.altoLayerSize", "Tamaño", "Size", "1: manchas grandes. Más alto: más chicas.", "1: large patches. Higher: smaller.", 1, 4, () -> 1, 1, ""),
+			pct("mcopt.shade.clouds.altoLayerHoles", "Huecos", "Holes", "Cuánto se rompe la capa. 0 = una sola manta.", "How broken up the layer is. 0 = a single blanket.", 0, 100, 50),
+			pct("mcopt.shade.clouds.altoLayerSoft", "Suavidad de bordes", "Edge softness", "100%: bordes duros. 300%: muy suaves.", "100%: hard edges. 300%: very soft.", 100, 300, 200),
+			pct("mcopt.shade.clouds.rainCoverage", "Cierre con lluvia", "Rain closes in", "Cuánto cubre la capa alta cuando llueve.", "How much the high layer covers the sky in rain.", 0, 200, 90),
+			pct("mcopt.shade.clouds.thunderCoverage", "Cierre con tormenta", "Thunder closes in", "Lo mismo con tormenta eléctrica.", "The same in a thunderstorm.", 0, 200, 100));
 
 		// (the cloudlike fog module: its own page, like the clouds' one)
 		page("Niebla", "Fog", "Tipo de niebla, densidad, altura, forma y calidad de la niebla con volumen.",

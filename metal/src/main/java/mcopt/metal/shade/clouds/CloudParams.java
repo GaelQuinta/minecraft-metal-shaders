@@ -29,7 +29,7 @@ import org.joml.Matrix4f;
  * ShadeFrame and CloudWeather, no game types: the offline preview packs it too.
  */
 public final class CloudParams {
-	public static final int SIZE = 560;
+	public static final int SIZE = 624;
 	/** Art knobs: multiple-scattering octave weight and extinction factors, sky-light extinction (diffuse) factor. */
 	static final float OCTAVE_WEIGHT = CloudConfig.floatProperty("mcopt.shade.clouds.octaveWeight", 0.68f),
 		OCTAVE_EXTINCTION = CloudConfig.floatProperty("mcopt.shade.clouds.octaveExtinction", 0.48f),
@@ -125,7 +125,7 @@ public final class CloudParams {
 		// (overcast) 0 up to coverage 1, so no day without rain changes; 1 from 1.35, a deck closed for good. With the game's cloud
 		// texture the cells come from clouds.png and never close, so that style keeps today's rain light (closed stays 0)
 		float closed = this.vanillaCells ? 0f : smoothstep(1f, 1.35f, w.coverage);
-		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale)
+		float sigma = 0.15f * CloudConfig.density() * CloudConfig.sigmaScale() * w.cumulusDensity * (1f + 0.6f * storm); // (1.1: density live; 2026-11: x sigmaScale; 2026-12: x the day's)
 		put4(b, 176, w.coverage, w.type, sigma, 0.78f);
 		if (this.vanillaCells) {
 			put4(b, 192, (float) wrap(f.cameraX + this.vanillaX, this.vanillaPeriodX), (float) wrap(f.cameraZ + 3.96, this.vanillaPeriodZ),
@@ -267,7 +267,7 @@ public final class CloudParams {
 		put4(b, 448, this.cellScale, this.billowScale, ShadeClouds.blocky() ? 1f : CloudConfig.edge(), CloudConfig.photonLight());
 		float altoDay = CloudConfig.altoDay();
 		float alto = ShadeClouds.blocky() || this.vanillaCells ? 0f : (altoDay >= 0f ? altoDay : w.alto) * CloudConfig.alto();
-		put4(b, 464, alto, this.top + CloudConfig.altoAbove(), CloudConfig.altoThickness(), CloudConfig.altoSigma() * CloudConfig.density());
+		put4(b, 464, alto, this.top + CloudConfig.altoAbove(), CloudConfig.altoThickness(), CloudConfig.altoSigma() * CloudConfig.density() * w.altoDensity);
 		// (2026-11) from farStart to farEnd blocks the cumulus go back to M3's edges and extinction (the long grazing steps toward the
 		// horizon sliced crisp, dense small cells into stripes)
 		float farStart = Live.f("mcopt.shade.clouds.farStart", 1200f, 100f, 20000f);
@@ -290,6 +290,21 @@ public final class CloudParams {
 		float cells = ShadeClouds.blocky() || this.vanillaCells ? 0f : CloudConfig.stormCells() * smoothstep(0f, 1f, f.thunder);
 		this.looks = (deck > 0f || horizon > 0f ? 1 : 0) | (cells > 0f ? 2 : 0);
 		put4(b, 544, deck, horizon, f.thunder, cells);
+		// (2026-12) the high sheet's shade on the cumulus: strength (0 = none; only with a sheet), the weather map's mip it is read at, the
+		// radius (blocks) of the ring of taps around the point
+		boolean shade = CloudConfig.realistic() && CloudConfig.highSheet() && !ShadeClouds.blocky() && !this.vanillaCells;
+		put4(b, 560, shade ? CloudConfig.sheetShadow() : 0f, CloudConfig.SHEET_SHADE_BLUR, CloudConfig.SHEET_SHADE_RADIUS, 0f);
+		// the curled cirrus' look (curl, filaments, size, softness)
+		put4(b, 576, CloudConfig.cirrusCurl(), CloudConfig.cirrusFilaments(), CloudConfig.cirrusSize(), CloudConfig.cirrusSoft());
+		// the high sheet (coverage, altitude, extinction, size; shape exponent, holes) and the curled cirrus' coverage and
+		// extinction (astr2.zw; 0 = none). No sheet with the blocky or vanilla styles.
+		boolean sheet = CloudConfig.realistic() && CloudConfig.highSheet() && !ShadeClouds.blocky() && !this.vanillaCells;
+		float intortus = CloudConfig.realistic() && !ShadeClouds.blocky() && !this.vanillaCells && CloudConfig.cirrusIntortus()
+			? w.cirrusCoverage * CloudConfig.userCirrus() : 0f;
+		put4(b, 592, sheet ? w.astrCoverage * CloudConfig.altoLayer() : 0f, this.base + CloudConfig.altoLayerAbove(),
+			CloudConfig.ALTO_LAYER_SIGMA * w.astrDensity * CloudConfig.altoLayerDensity(), CloudConfig.altoLayerSize());
+		put4(b, 608, CloudConfig.altoLayerSoft(), CloudConfig.altoLayerHoles(), intortus,
+			CloudConfig.CIRRUS_SIGMA * w.cirrusDensity * CloudConfig.cirrusDensity());
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
 		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 
