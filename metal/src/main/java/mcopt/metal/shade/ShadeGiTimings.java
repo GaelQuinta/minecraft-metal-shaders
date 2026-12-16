@@ -34,6 +34,13 @@ public final class ShadeGiTimings {
 	/** The GI_TRY switches tries() last saw (bits in its order) and their text. */
 	private static int triesSeen, budgetSeen = -1, bounceSeen = -1;
 	private static String triesText = "";
+	/**
+	 * For the frame budget: when the timed frame count last grew (System.nanoTime; 0: not since the readout turned on), that
+	 * count, and the stage values and stages that ran (a bit per stage index) as of that read.
+	 */
+	private static long advanced;
+	private static int advancedFrames, ran;
+	private static final float[] previous = new float[VALUES];
 
 	private ShadeGiTimings() {}
 
@@ -197,6 +204,8 @@ public final class ShadeGiTimings {
 			enabled = want;
 			everEnabled |= want;
 			frames = 0;
+			advanced = 0;
+			advancedFrames = ran = 0;
 			cpuNanos = lastFrame = 0; // (fresh averages, as the stages start afresh)
 			// Only when the readout turns on: turned off, the averages stay for the diag line, which is printed after its 3 s
 			// window has closed and reads them with the stage times (kept too); zeroed then, it always printed 0.00 ms.
@@ -211,6 +220,16 @@ public final class ShadeGiTimings {
 			if (frames > 0) {
 				out.get(0, values);
 				measured = now;
+				if (frames != advancedFrames) {
+					// a stage ran in the frames since the last read unless its average only faded (GiBudget.faded)
+					int mask = 0;
+					for (int i = 0; i < VALUES; i++)
+						if (values[i] > 0 && (advancedFrames == 0 || !GiBudget.faded(previous[i], values[i], frames - advancedFrames))) mask |= 1 << i;
+					ran = mask;
+					System.arraycopy(values, 0, previous, 0, VALUES);
+					advancedFrames = frames;
+					advanced = now;
+				}
 			}
 		}
 		compact = format();
@@ -252,6 +271,23 @@ public final class ShadeGiTimings {
 	/** The latest smoothed stage times by index (TRACE, REFLECT, ...), for the frame budget (ShadeGiQuality); zeros before any. */
 	static float[] stages() {
 		return values.clone();
+	}
+
+	/**
+	 * The stage times are fresh (GiBudget.fresh): the readout is on and its timed frame count grew within the last second. Not
+	 * fresh: before the first timed frame, on a GPU without stage timestamps, with the readout broken, and while every frame is
+	 * left out of the averages (more encoders than stamps, a busy ring slot, the encoder profiler), when the values freeze.
+	 */
+	static boolean timed() {
+		return enabled && !broken && GiBudget.fresh(frames, advanced == 0 ? Long.MAX_VALUE : System.nanoTime() - advanced);
+	}
+
+	/**
+	 * A stage's pass ran in the timed frames between the last two reads that advanced (or, at the first, its average is above
+	 * 0); false for a pass that stopped, whose average only fades. Meaningful while timed().
+	 */
+	static boolean ran(int stage) {
+		return (ran & 1 << stage) != 0;
 	}
 
 	/**

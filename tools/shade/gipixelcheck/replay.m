@@ -53,8 +53,11 @@
 //   replay <shaders> roundtrip [capture...]   synthetic scenes captured through the game's capture path and replayed
 //                                             bit for bit; each capture named is replayed against its scene made anew;
 //                                             and a held capture of two jitter periods looped against one of four
-//   replay <shaders> write <scene> <dir>      writes a synthetic capture (models, actors, held): the committed round trip
+//   replay <shaders> write <scene> <dir>      writes a synthetic capture (models, actors, held, switches): the committed round trip
 //
+// A capture's own switches (its manifest's "switches": light cache, bounce split, young paths and budget, entity shadow,
+// player's feet, cache tune) are applied each frame unless the environment names the switch; GI_CAPTURED_SWITCHES=0
+// applies none (replaySwitches).
 // GI_FILTER=compute  the temporal Metal compute filter (default); raw for none; game for the game's own choice, MetalFX
 //                     included, which is also the only setting that compares the filter and variant with the game's;
 //                     metalfx for Apple's denoiser on any capture (macOS 26 or later; the compute filter where it has none)
@@ -129,6 +132,7 @@ typedef struct {
 	NSData *raw, *output, *color;
 	int w, h, colorW, colorH, colorBytes, method;
 	uint32_t diffuse, mirror;
+	uint64_t dispatch[4]; // the trace's dispatches in all 64 bits (giCaptureTrace): diffuse, direct, bounce, reuse
 	float travel; // GI_MEANS: the median over the traced texels of the larger motion component, in trace texels
 } FrameResult;
 static void frameRelease(FrameResult *r) {
@@ -168,7 +172,8 @@ static FrameResult frameResult(Enc *e, GiPixel *s, id<MTLTexture> color, int met
 	id<MTLBuffer> motion = getenv("GI_MEANS") ? encodeRead(e, s->motion) : nil;
 	finish(e);
 	FrameResult r = {bufferData(raw), bufferData(output), bufferData(composed), s->w, s->h, (int)color.width, (int)color.height,
-	                 (int)texelBytes(color.pixelFormat), method, giCaptureNotes[GI_NOTE_DIFFUSE], giCaptureNotes[GI_NOTE_MIRROR]};
+	                 (int)texelBytes(color.pixelFormat), method, giCaptureNotes[GI_NOTE_DIFFUSE], giCaptureNotes[GI_NOTE_MIRROR],
+	                 {giCaptureTrace.diffuse, giCaptureTrace.direct, giCaptureTrace.bounce, giCaptureTrace.reuse}};
 	if (motion) {
 		const _Float16 *v = motion.contents, *light = r.raw.bytes;
 		float *travel = malloc((size_t)s->w * s->h * sizeof(float));
@@ -392,6 +397,8 @@ typedef struct Side {
 	// GI_METER=1: the game's flicker meter on this side, summed over the frames after GI_WARMUP
 	double meter[GI_FLICKER_VALUES];
 	bool sideB; // replaySides' second side (GI_FIXED_B)
+	bool ownCache; // the mode sets the light cache's switch itself: the capture's is not applied (replaySwitches)
+	bool takesB;   // the second side of compare and shadertime: GI_X_B overrides the captured switch (replaySwitches)
 } Side;
 typedef struct {
 	Ctx ctx;
@@ -634,7 +641,99 @@ typedef struct {
 } RunSpec;
 typedef struct {
 	int frames, methodsMatched, variantsMatched, gridsMatched, compared, forced; // forced: frames not run with the game's filter
+	int dispatchCompared, dispatchMatched; // frames whose capture keeps every dispatch's 64-bit flags, and those equal
+	int unready, unreadyKinds[5]; // frames replayed without a feature the game's pipelines were not ready for: cache, split, shade, feet, young
 } RunCheck;
+
+// The trace's dispatches a capture row keeps (mcgicapture.m "dispatch"): false for a capture written before it kept them.
+static bool captureDispatch(NSDictionary *row, uint64_t out[4]) {
+	NSDictionary *d = [row isKindOfClass:NSDictionary.class] ? row[@"dispatch"] : nil;
+	memset(out, 0, 4 * sizeof *out);
+	if (![d isKindOfClass:NSDictionary.class]) return false;
+	NSString *const names[4] = {@"diffuse", @"direct", @"bounce", @"reuse"};
+	for (int i = 0; i < 4; i++) out[i] = [d[names[i]][@"flags"] unsignedLongLongValue];
+	return true;
+}
+// The switches the game traced each captured frame with (mcgicapture.m "switches"), applied to the side before its resolve,
+// so that the replay builds and runs the estimator the capture was taken with: the light cache and its bounce part, the
+// bounce split's cycle, the young paths and their budget, the entity shadow and the player's feet, the cache's tune.
+// The environment still wins, side by side: side A (and every side of a mode without a side B) keeps GI_X when it is set;
+// side B (Side.takesB: compare's and shadertime's) takes GI_X_B when set, else GI_X when set, else the captured value, for
+// GI_LIGHT_CACHE, GI_BOUNCE_SCALE, GI_YOUNG_PATHS and GI_YOUNG_BUDGET; GI_LIGHT_CACHE_TUNE (both sides). A mode that sets
+// the light cache itself keeps it (Side.ownCache). GI_CAPTURED_SWITCHES=0 applies none, as replays did before. A capture
+// written before the manifest kept them (no "switches") replays as before.
+//
+// What ran, not only what was asked: in the game a feature whose pipelines are still building is traced without (the light
+// cache and its bounce part, the entity shadow, the player's feet, the bounce split, the young paths' schedule), while its
+// switch says on. Where a frame's recorded dispatch lacks such a feature that its recorded switch asks for, the replay
+// traces that frame without it too (giTestUnready in mcgipixel.m, the deferred lookups answered as still building), and
+// counts the frames where that held a lookup back (RunCheck.unready, printed by printChecks; replayUnreadyCount).
+static bool replayIgnoresSwitches; // the round trip's control replay
+static bool replayIgnoresUnready;  // the round trip's control replay of frames that ran before their pipelines were ready
+static void applyLightCache(GiPixel *s, const char *v) { mc_gipixel_light_cache(s, atoi(v), 1); }
+static void applyBounceScale(GiPixel *s, const char *v) { mc_gipixel_bounce_scale(s, atoi(v)); }
+static void applyYoungPaths(GiPixel *s, const char *v) { mc_gipixel_young_paths(s, atoi(v)); }
+static void applyYoungBudget(GiPixel *s, const char *v) { mc_gipixel_young_budget(s, (float)atof(v) / 100); }
+// true: the side keeps its own value from the environment (set at its opening, or here for side B's _B form).
+static bool sideOverride(const Side *d, const char *name, void (*apply)(GiPixel *, const char *)) {
+	char b[64];
+	snprintf(b, sizeof b, "%s_B", name);
+	if (d->takesB && getenv(b)) {
+		apply(d->s, getenv(b));
+		return true;
+	}
+	return getenv(name) != NULL;
+}
+static void replaySwitches(Side *d, NSDictionary *row) {
+	memset(giTestUnready, 0, sizeof giTestUnready);
+	giTestUnreadyHeld = 0;
+	NSDictionary *w = [row isKindOfClass:NSDictionary.class] ? row[@"switches"] : nil;
+	if (![w isKindOfClass:NSDictionary.class] || replayIgnoresSwitches || envNumber("GI_CAPTURED_SWITCHES", 1) == 0) return;
+	bool ownCache = d->ownCache || sideOverride(d, "GI_LIGHT_CACHE", applyLightCache);
+	bool ownSplit = sideOverride(d, "GI_BOUNCE_SCALE", applyBounceScale);
+	bool ownYoung = sideOverride(d, "GI_YOUNG_PATHS", applyYoungPaths);
+	int cache = [w[@"lightCache"] intValue], young = [w[@"youngPaths"] intValue];
+	uint32_t cycle = [w[@"bounceCycle"] unsignedIntValue];
+	bool shade = [w[@"entityShade"] intValue] != 0, feet = [w[@"playerFeet"] intValue] != 0;
+	if (!ownCache) mc_gipixel_light_cache(d->s, cache, 1);
+	if (!ownSplit) d->s->bounceCycle = cycle;
+	if (!ownYoung) mc_gipixel_young_paths(d->s, young);
+	if (!sideOverride(d, "GI_YOUNG_BUDGET", applyYoungBudget)) mc_gipixel_young_budget(d->s, [w[@"youngBudget"] floatValue]);
+	mc_gipixel_entity_shade(d->s, shade);
+	mc_gipixel_player_feet(d->s, feet);
+	NSArray *tune = w[@"cacheTune"];
+	if (!getenv("GI_LIGHT_CACHE_TUNE") && [tune isKindOfClass:NSArray.class] && tune.count == 3)
+		mc_gipixel_light_cache_tune([tune[0] intValue], [tune[1] floatValue], [tune[2] intValue]);
+	// The features the frame asked for and traced without.
+	uint64_t ran[4];
+	if (!captureDispatch(row, ran) || replayIgnoresUnready) return;
+	uint64_t traced = ran[0] | ran[1] | ran[2];
+	NSDictionary *state = row[@"state"];
+	GiRayFlags held = 0;
+	if (!ownCache && (cache & 1) && !(traced & GI_RAY_LIGHT_CACHE)) held |= GI_RAY_LIGHT_CACHE | GI_RAY_LIGHT_CACHE_BOUNCE;
+	if (!ownCache && (cache & 3) == 3 && (traced & GI_RAY_LIGHT_CACHE) && !(traced & GI_RAY_LIGHT_CACHE_BOUNCE)) held |= GI_RAY_LIGHT_CACHE_BOUNCE;
+	if (!ownSplit && cycle > 1 && !ran[1] && !ran[2]) held |= GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS;
+	if (shade && !(traced & GI_RAY_ACTOR_SHADE)) held |= GI_RAY_ACTOR_SHADE;
+	if (feet && !(traced & GI_RAY_PLAYER_FEET)) held |= GI_RAY_PLAYER_FEET;
+	if (!ownYoung && young && [state isKindOfClass:NSDictionary.class] && [state[@"youngSchedule"] unsignedLongLongValue] == 0)
+		held |= GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP;
+	giTestUnready[0] = held;
+	// The reuse pass: its own pipeline with the light cache may still have been building when the path kernel's was ready.
+	if (ran[3] && !ownCache && (cache & 1) && (traced & GI_RAY_LIGHT_CACHE) && !(ran[3] & GI_RAY_LIGHT_CACHE)) giTestUnready[1] = GI_RAY_LIGHT_CACHE;
+	// (a feature whose conditions did not hold, such as the entity shadow without entities, is not asked for in the replay
+	// either: holding it back changes nothing, and the frame is counted only where a lookup was refused, replayUnreadyCount)
+}
+// After the resolve: whether holding back a feature changed what the frame looked up, counted by kind.
+static void replayUnreadyCount(RunCheck *rc) {
+	GiRayFlags held = giTestUnreadyHeld;
+	memset(giTestUnready, 0, sizeof giTestUnready); // (this frame's alone)
+	giTestUnreadyHeld = 0;
+	if (!held) return;
+	const GiRayFlags kinds[5] = {GI_RAY_LIGHT_CACHE | GI_RAY_LIGHT_CACHE_BOUNCE, GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS, GI_RAY_ACTOR_SHADE,
+	                             GI_RAY_PLAYER_FEET, GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP};
+	rc->unready++;
+	for (int i = 0; i < 5; i++) rc->unreadyKinds[i] += (held & kinds[i]) != 0;
+}
 
 static uint8_t replaySway[240];
 // One frame on one side: the inputs exactly as captured, then the resolve. extended frames repeat the last one;
@@ -865,6 +964,8 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 	const char *highlights = getenv("GI_HIGHLIGHTS");
 	if (highlights) p.control.x = atoi(highlights) ? p.control.x | GI_TEST_HIGHLIGHTS : p.control.x & ~GI_TEST_HIGHLIGHTS;
 	giCaptureNotes[GI_NOTE_DIFFUSE] = giCaptureNotes[GI_NOTE_MIRROR] = ~0u;
+	memset(&giCaptureTrace, 0, sizeof giCaptureTrace);
+	replaySwitches(d, source < (int)c->rows.count ? c->rows[source] : nil);
 	if (getenv("GI_STEADY_PRINT"))
 		printf("STEADY frame=%d global_limit=%.1f sky=%.5g sun=%.5g sun_direction=%.5f,%.5f,%.5f\n", f, giSteadyHistoryLimit(d->s, &p),
 		       simd_reduce_max(p.sky.xyz), simd_reduce_max(p.sun.xyz), p.lightDir.x, p.lightDir.y, p.lightDir.z);
@@ -874,6 +975,7 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 	// modes that compare it set it per side themselves (replayEnergySet).
 	if (!replayEnergySet) mc_gipixel_metalfx_energy(d->s, getenv("GI_METALFX_ENERGY") ? atoi(getenv("GI_METALFX_ENERGY")) : 1);
 	int method = mc_gipixel_resolve(d->s, d->g, e, d->color, d->depth, &p);
+	replayUnreadyCount(rc);
 	check(method > 0, "replayed resolve");
 	const char *reflectDump = getenv("GI_REFLECT_DUMP");
 	id<MTLTexture> mirror = reflectDump && f == (int)envNumber("GI_REFLECT_DUMP_FRAME", c->frames - 1) ? mc_gipixel_water_reflection() : nil;
@@ -929,12 +1031,23 @@ static FrameResult sideFrame(Replay *r, Side *d, Capture *c, int f, const RunSpe
 		rc->compared++;
 		bool sameMethod = [row[@"method"] intValue] == method;
 		bool sameVariant = [row[@"diffuseFlags"] unsignedIntValue] == result.diffuse && [row[@"mirrorFlags"] unsignedIntValue] == result.mirror;
+		// A capture that keeps every dispatch in all 64 bits (its "dispatch") is compared on all of them.
+		uint64_t game[4];
+		bool dispatches = captureDispatch(row, game);
+		bool sameDispatch = !dispatches || !memcmp(game, result.dispatch, sizeof game);
 		rc->methodsMatched += sameMethod;
-		rc->variantsMatched += sameVariant;
+		rc->variantsMatched += sameVariant && sameDispatch;
+		rc->dispatchCompared += dispatches;
+		rc->dispatchMatched += dispatches && sameDispatch;
 		if (!sameMethod || !sameVariant) {
 			fprintf(stderr, "frame %d: method %d variant 0x%x/0x%x, the game's was %d 0x%x/0x%x\n", f, method, result.diffuse, result.mirror,
 			        [row[@"method"] intValue], [row[@"diffuseFlags"] unsignedIntValue], [row[@"mirrorFlags"] unsignedIntValue]);
 			check(!spec->strict, "replayed frame runs the game's filter and ray-pipeline variant");
+		}
+		if (!sameDispatch) {
+			fprintf(stderr, "frame %d: dispatches 0x%llx/0x%llx/0x%llx/0x%llx (diffuse/direct/bounce/reuse), the game's were 0x%llx/0x%llx/0x%llx/0x%llx\n",
+			        f, result.dispatch[0], result.dispatch[1], result.dispatch[2], result.dispatch[3], game[0], game[1], game[2], game[3]);
+			check(!spec->strict, "replayed frame runs the game's trace dispatches in all 64 flag bits");
 		}
 	}
 	d->frames++;
@@ -965,8 +1078,13 @@ static long long seedOverride(void) {
 }
 
 static void printChecks(const char *name, const RunCheck *rc) {
-	printf("REPLAY_GAME capture=%s frames=%d filter_matched=%d/%d variant_matched=%d/%d grid_matched=%d/%d%s\n", name, rc->frames,
-	       rc->methodsMatched, rc->compared, rc->variantsMatched, rc->compared, rc->gridsMatched, rc->frames,
+	char unready[160] = "";
+	if (rc->unready)
+		snprintf(unready, sizeof unready, " traced_without_unready=%d (cache %d, split %d, shade %d, feet %d, young %d: as the game, its pipelines building)",
+		         rc->unready, rc->unreadyKinds[0], rc->unreadyKinds[1], rc->unreadyKinds[2], rc->unreadyKinds[3], rc->unreadyKinds[4]);
+	printf("REPLAY_GAME capture=%s frames=%d filter_matched=%d/%d variant_matched=%d/%d dispatch_matched=%d/%d grid_matched=%d/%d%s%s\n", name,
+	       rc->frames, rc->methodsMatched, rc->compared, rc->variantsMatched, rc->compared, rc->dispatchMatched, rc->dispatchCompared,
+	       rc->gridsMatched, rc->frames, unready,
 	       rc->forced ? " (GI_FILTER replaced the game's denoiser: GI_FILTER=game compares filter and variant)" : "");
 }
 
@@ -1106,7 +1224,7 @@ static void cyclePrint(const char *name, const Cycle *cy) {
 static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, int frames, Metrics *m, RunCheck *checks, bool shared) {
 	Side side[2];
 	for (int k = 0; k < sides; k++) sideOpen(r, &side[k], k && shared ? &side[0] : NULL, k ? r->sourceB : nil);
-	if (sides > 1) side[1].sideB = true;
+	if (sides > 1) side[1].sideB = side[1].takesB = true;
 	// GI_YOUNG_TILES_B=<0|1>: side B's mcopt.shade.ptgi.test.youngTiles (compare: the frames must be identical either way)
 	if (sides > 1 && getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(side[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
 	// GI_BOUNCE_SCALE_B=<percent>: side B's mcopt.shade.ptgi.test.bounceScale
@@ -1471,6 +1589,93 @@ static void shaderTimeEnv(int side) {
 		count = -1;
 	}
 }
+// The two sides of shadertime, each with its own scene, B with its own switches.
+static void shaderTimeOpen(Replay *r, Side sides[2]) {
+	sideOpen(r, &sides[0], NULL, nil);
+	sideOpen(r, &sides[1], NULL, r->sourceB);
+	sides[1].takesB = true;
+	if (getenv("GI_YOUNG_PATHS_B")) mc_gipixel_young_paths(sides[1].s, atoi(getenv("GI_YOUNG_PATHS_B")));
+	if (getenv("GI_YOUNG_BUDGET_B")) mc_gipixel_young_budget(sides[1].s, (float)atof(getenv("GI_YOUNG_BUDGET_B")) / 100);
+	if (getenv("GI_BOUNCE_LENDERS_B")) mc_gipixel_reservoir_limits(sides[1].s, -1, -1, atoi(getenv("GI_BOUNCE_LENDERS_B")));
+	if (getenv("GI_YOUNG_CLAMP_B")) mc_gipixel_young_clamp(sides[1].s, (float)atof(getenv("GI_YOUNG_CLAMP_B")));
+	if (getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(sides[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
+	if (getenv("GI_REFLECT_ACTORS_B")) mc_gipixel_reflection_actors(sides[1].s, atoi(getenv("GI_REFLECT_ACTORS_B")));
+	if (getenv("GI_LIGHT_CACHE_B")) mc_gipixel_light_cache(sides[1].s, atoi(getenv("GI_LIGHT_CACHE_B")), 1);
+	if (getenv("GI_BOUNCE_SCALE_B")) mc_gipixel_bounce_scale(sides[1].s, atoi(getenv("GI_BOUNCE_SCALE_B")));
+	if (getenv("GI_FAST_INTERSECTION_B")) mc_gi_fast_intersection(sides[1].g, atoi(getenv("GI_FAST_INTERSECTION_B")));
+	if (getenv("GI_INSET_B")) sides[1].g->testInset = atoi(getenv("GI_INSET_B"));
+	if (getenv("GI_COMPACT_B")) sides[1].g->testCompact = atoi(getenv("GI_COMPACT_B")) > 0;
+}
+// GI_LIGHT_CACHE_STATS=1: shadertime's counting run, after its timing run. The light cache's counters are atomics in the
+// path kernel, which cost time, so the timing run has them off; this run repeats the frames on fresh sides with each side
+// counting into its own buffer (bound before each of its frames), the counts reset after GI_WARMUP, and then reads what
+// each side's cache holds, a bounce part counted as settled from the threshold that side's cache ran with
+// (GI_LIGHT_CACHE_TUNE's samples, or GI_CACHE_BOUNCE_CONFIDENT). A side whose cache was off must count nothing.
+static void shaderTimeCount(Replay *r, Capture *c, NSString *dir, const RunSpec specs[2], int frames, int warm) {
+	Side sides[2];
+	RunCheck rc[2] = {{0}};
+	shaderTimeOpen(r, sides);
+	id<MTLBuffer> stats[2];
+	for (int s = 0; s < 2; s++) {
+		stats[s] = [sides[s].s->device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+		memset(stats[s].contents, 0, 16);
+	}
+	bool cacheRan[2] = {false, false};
+	for (int f = 0; f < frames; f++) @autoreleasepool {
+		if (f == warm)
+			for (int s = 0; s < 2; s++) memset(stats[s].contents, 0, 16); // (every earlier frame has finished: sideFrame waits)
+		for (int k = 0; k < 2; k++) {
+			int s = (f & 1) ? 1 - k : k;
+			mc_gipixel_light_cache_stats(stats[s]);
+			shaderTimeEnv(s);
+			FrameResult result = sideFrame(r, &sides[s], c, f, &specs[s], &rc[s]);
+			shaderTimeEnv(-1);
+			frameRelease(&result);
+			if (f >= warm) cacheRan[s] |= sides[s].s->cache && sides[s].s->cache->live;
+		}
+	}
+	mc_gipixel_light_cache_stats(nil);
+	for (int s = 0; s < 2; s++) {
+		const uint32_t *st = stats[s].contents;
+		GiLightCache *k = sides[s].s->cache;
+		long live = 0, settled = 0, bounce = 0, slots = 0;
+		float confident = k ? k->args.bounceConfident : GI_CACHE_BOUNCE_CONFIDENT;
+		if (k && k->keys) {
+			id<MTLDevice> device = sides[s].s->device;
+			id<MTLCommandQueue> queue = [device newCommandQueue];
+			id<MTLBuffer> keys = [device newBufferWithLength:k->keys.length options:MTLResourceStorageModeShared];
+			id<MTLBuffer> nodes = [device newBufferWithLength:k->nodes.length options:MTLResourceStorageModeShared];
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+			[blit copyFromBuffer:k->keys sourceOffset:0 toBuffer:keys destinationOffset:0 size:k->keys.length];
+			[blit copyFromBuffer:k->nodes sourceOffset:0 toBuffer:nodes destinationOffset:0 size:k->nodes.length];
+			[blit endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			const uint32_t *key = keys.contents;
+			const float *node = nodes.contents;
+			slots = (long)k->buckets * 8;
+			for (long i = 0; i < slots; i++) {
+				if (!key[i]) continue;
+				live++;
+				if (node[16 * i + 13] > 0) bounce++;
+				if (node[16 * i + 13] >= confident) settled++;
+			}
+			[keys release];
+			[nodes release];
+			[queue release];
+		}
+		double all = fmax((double)st[0] + st[1] + st[2], 1);
+		printf("LIGHT_CACHE_STATS capture=%s side=%c counting run, frames %d to %d (its own counters): %ld of %ld slots live, %ld with a bounce "
+		       "part, %ld of them settled (>= %g samples); first-bounce vertices that could read: %.1f%% read, %.1f%% traced on (node young or "
+		       "missing), %.1f%% refreshed (%u %u %u)\n", dir.lastPathComponent.UTF8String, 'A' + s, warm, frames - 1, live, slots, bounce, settled,
+		       confident, 100.0 * st[0] / all, 100.0 * st[1] / all, 100.0 * st[2] / all, st[0], st[1], st[2]);
+		check(cacheRan[s] || (st[0] == 0 && st[1] == 0 && st[2] == 0), "a side whose light cache was off counts no first-bounce vertex");
+		[stats[s] release];
+	}
+	sideClose(&sides[1]);
+	sideClose(&sides[0]);
+}
 static int modeShaderTime(Replay *r, NSString *dir) {
 	Capture c;
 	captureOpen(&c, dir);
@@ -1486,24 +1691,9 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 	RunSpec specs[2] = {{0, tries, seedOverride(), false}, {clearB, (tries | setB) & ~clearB, seedOverride(), false}};
 	RunCheck rc[2] = {{0}};
 	Side sides[2];
-	sideOpen(r, &sides[0], NULL, nil);
-	sideOpen(r, &sides[1], NULL, r->sourceB);
-	if (getenv("GI_YOUNG_PATHS_B")) mc_gipixel_young_paths(sides[1].s, atoi(getenv("GI_YOUNG_PATHS_B")));
-	if (getenv("GI_YOUNG_BUDGET_B")) mc_gipixel_young_budget(sides[1].s, (float)atof(getenv("GI_YOUNG_BUDGET_B")) / 100);
-	if (getenv("GI_BOUNCE_LENDERS_B")) mc_gipixel_reservoir_limits(sides[1].s, -1, -1, atoi(getenv("GI_BOUNCE_LENDERS_B")));
-	if (getenv("GI_YOUNG_CLAMP_B")) mc_gipixel_young_clamp(sides[1].s, (float)atof(getenv("GI_YOUNG_CLAMP_B")));
-	if (getenv("GI_YOUNG_TILES_B")) mc_gipixel_young_tiles(sides[1].s, atoi(getenv("GI_YOUNG_TILES_B")));
-	if (getenv("GI_REFLECT_ACTORS_B")) mc_gipixel_reflection_actors(sides[1].s, atoi(getenv("GI_REFLECT_ACTORS_B")));
-	if (getenv("GI_LIGHT_CACHE_B")) mc_gipixel_light_cache(sides[1].s, atoi(getenv("GI_LIGHT_CACHE_B")), 1);
-	if (getenv("GI_BOUNCE_SCALE_B")) mc_gipixel_bounce_scale(sides[1].s, atoi(getenv("GI_BOUNCE_SCALE_B")));
-	if (getenv("GI_FAST_INTERSECTION_B")) mc_gi_fast_intersection(sides[1].g, atoi(getenv("GI_FAST_INTERSECTION_B")));
-	if (getenv("GI_INSET_B")) sides[1].g->testInset = atoi(getenv("GI_INSET_B"));
-	if (getenv("GI_COMPACT_B")) sides[1].g->testCompact = atoi(getenv("GI_COMPACT_B")) > 0;
-	id<MTLBuffer> cacheStats = getenv("GI_LIGHT_CACHE_STATS") ? [sides[0].s->device newBufferWithLength:16 options:MTLResourceStorageModeShared] : nil;
-	if (cacheStats) {
-		memset(cacheStats.contents, 0, 16);
-		mc_gipixel_light_cache_stats(cacheStats);
-	}
+	shaderTimeOpen(r, sides);
+	// The timing run: the light cache's counters (atomics in the path kernel) are off.
+	mc_gipixel_light_cache_stats(nil);
 	for (int f = 0; f < frames; f++) @autoreleasepool {
 		for (int k = 0; k < 2; k++) {
 			int s = (f & 1) ? 1 - k : k;
@@ -1543,41 +1733,10 @@ static int modeShaderTime(Replay *r, NSString *dir) {
 		}
 		printf("\n");
 	}
-	// GI_LIGHT_CACHE_STATS=1: what the light cache of each side holds at the end (nodes, those with a settled bounce part).
-	for (int s = 0; s < 2 && getenv("GI_LIGHT_CACHE_STATS"); s++) {
-		GiLightCache *k = sides[s].s->cache;
-		if (!k || !k->keys) continue;
-		id<MTLDevice> device = sides[s].s->device;
-		id<MTLCommandQueue> queue = [device newCommandQueue];
-		id<MTLBuffer> keys = [device newBufferWithLength:k->keys.length options:MTLResourceStorageModeShared];
-		id<MTLBuffer> nodes = [device newBufferWithLength:k->nodes.length options:MTLResourceStorageModeShared];
-		id<MTLCommandBuffer> cb = [queue commandBuffer];
-		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-		[blit copyFromBuffer:k->keys sourceOffset:0 toBuffer:keys destinationOffset:0 size:k->keys.length];
-		[blit copyFromBuffer:k->nodes sourceOffset:0 toBuffer:nodes destinationOffset:0 size:k->nodes.length];
-		[blit endEncoding];
-		[cb commit];
-		[cb waitUntilCompleted];
-		const uint32_t *key = keys.contents;
-		const float *node = nodes.contents;
-		long live = 0, settled = 0, bounce = 0, slots = (long)k->buckets * 8;
-		for (long i = 0; i < slots; i++) {
-			if (!key[i]) continue;
-			live++;
-			if (node[16 * i + 13] > 0) bounce++;
-			if (node[16 * i + 13] >= GI_CACHE_BOUNCE_CONFIDENT) settled++;
-		}
-		const uint32_t *st = cacheStats ? cacheStats.contents : NULL;
-		double all = st ? fmax((double)st[0] + st[1] + st[2], 1) : 1;
-		printf("LIGHT_CACHE_STATS side=%c: %ld of %ld slots live, %ld with a bounce part, %ld of them settled; first-bounce vertices "
-		       "that could read: %.1f%% read, %.1f%% traced on (node young or missing), %.1f%% refreshed (%u %u %u)\n", 'A' + s, live, slots, bounce,
-		       settled, st ? 100.0 * st[0] / all : 0, st ? 100.0 * st[1] / all : 0, st ? 100.0 * st[2] / all : 0, st ? st[0] : 0, st ? st[1] : 0, st ? st[2] : 0);
-		[keys release];
-		[nodes release];
-		[queue release];
-	}
 	sideClose(&sides[1]);
 	sideClose(&sides[0]);
+	// GI_LIGHT_CACHE_STATS=1: a counting run of the same frames after it (shaderTimeCount).
+	if (getenv("GI_LIGHT_CACHE_STATS")) shaderTimeCount(r, &c, dir, specs, frames, warm);
 	free(v);
 	captureClose(&c);
 	return 0;
@@ -1597,6 +1756,7 @@ static int modeCacheError(Replay *r, NSString *dir) {
 	RunCheck rc = {0};
 	Side side;
 	sideOpen(r, &side, NULL, nil);
+	side.ownCache = true; // (it turns the light cache on and off itself)
 	int frames = (int)envNumber("GI_CACHE_REFERENCE", 1024), f = 0;
 	double *ref = NULL;
 	int texels = 0;
@@ -1709,6 +1869,7 @@ static int modeCacheSettle(Replay *r, NSString *dir) {
 	RunCheck rc = {0};
 	Side side;
 	sideOpen(r, &side, NULL, nil);
+	side.ownCache = true; // (it turns the light cache on and off itself)
 	int state = (int)envNumber("GI_LIGHT_CACHE_STATE", 3);
 	mc_gipixel_light_cache(side.s, 0, 1);
 	int refFrames = (int)envNumber("GI_CACHE_REFERENCE", 1024), oneFrames = (int)envNumber("GI_SETTLE_ONE", 256), f = 0, texels = 0;
@@ -1896,7 +2057,7 @@ static int modeStages(Replay *r, NSString *dir) {
 	enum { TOTAL, TRACE, DISTANT, DENOISE, COMPOSE, BUILDS, REFLECT, SHAFTS, COLUMNS };
 	const char *names[COLUMNS] = {"GI", "trace", "distant", "denoise", "compose", "builds", "reflect", "shafts"};
 	float *v = calloc((size_t)frames * COLUMNS, sizeof(float));
-	int n = 0;
+	int n = 0, maxStamps = 0;
 	Side side;
 	sideOpen(r, &side, NULL, nil);
 	mc_gi_timing_enable(1);
@@ -1906,6 +2067,8 @@ static int modeStages(Replay *r, NSString *dir) {
 		mc_gi_timing_enable(1);
 		FrameResult result = sideFrame(r, &side, &c, f, &spec, &rc);
 		frameRelease(&result);
+		// (the stamps this frame's slot took: the most a frame of this capture and these switches asks for)
+		maxStamps = MAX(maxStamps, giTime.ring[(giTime.next + GI_TIME_RING - 1) % GI_TIME_RING].pairs);
 		float t[GI_TIMING_VALUES] = {0};
 		int got = 0;
 		for (int tries = 0; tries < 2000 && (got = mc_gi_timing_read(t, GI_TIMING_VALUES)) == 0; tries++) usleep(100);
@@ -1930,6 +2093,8 @@ static int modeStages(Replay *r, NSString *dir) {
 		printf(" %s %.3f [%.3f %.3f] mean %.3f", names[k], col[n / 2], col[n / 4], col[3 * n / 4], mean);
 	}
 	printf("\n");
+	printf("STAGE_STAMPS most stamped encoders in a frame %d of %d; frames left out for want of stamps %u\n", maxStamps, GI_TIME_PAIRS,
+	       atomic_load(&giTime.overflows));
 	free(v);
 	captureClose(&c);
 	return n ? 0 : 1;
@@ -1947,6 +2112,7 @@ static bool compareMask(Replay *r, Capture *c, NSString *name, uint32_t mask, bo
 	m.scene = shared ? "shared" : "rebuilt";
 	replaySides(r, c, 2, specs, frames, &m, rc, shared);
 	printChecks(name.UTF8String, &rc[0]);
+	printChecks([name stringByAppendingString:@" (side B)"].UTF8String, &rc[1]);
 	bool ok = metricsCompare(&m, pass, identical);
 	metricsClose(&m);
 	return ok;

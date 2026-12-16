@@ -14,6 +14,7 @@
 //   fasttrace <shaders> time <scene> <w> <h> <divisor> [pairs] [bounces]     inlined (base) against shared march
 //   fasttrace <shaders> ablate <part> <scene> <w> <h> <divisor> [pairs] [bounces]
 //   fasttrace <shaders> versus <other shaders> <scene> <w> <h> <divisor> [pairs] [bounces]
+//   fasttrace <shaders> ablations [part...]   (the parts, all by default, find their text; visibility removes the shadow rays)
 //
 // Timing alternates the two sides per frame in ABBA order with the same path seed,
 // so drift and other GPU work affect both alike. ablate compares the shipped kernel
@@ -312,8 +313,18 @@ static const Ablation ablations[] = {
 	// Direct light at every vertex: emitter selection, its shadow ray and transmission.
 	{"direct", "const float3 luminance = float3(.2126, .7152, .0722);\n\tfloat3 adjacentLight = 0;",
 	 "if (p.control.y < 99) return 0;\n\tconst float3 luminance = float3(.2126, .7152, .0722);\n\tfloat3 adjacentLight = 0;"},
-	// Only the shadow ray and transmission of each direct sample.
-	{"visibility", "if (edit && !edit->crosses) edit->crosses", "if (side < 99999) return 1;\n\tif (edit && !edit->crosses) edit->crosses"},
+	// Only the shadow ray and transmission of each direct sample: giLightVisibility (ptgi_emitters.metal) returns unit
+	// transmission at its entry. Its whole signature is matched, so a changed one fails the ablation rather than missing it.
+	{"visibility",
+	 "static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,\n"
+	 "                                 device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,\n"
+	 "                                 intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,\n"
+	 "                                 thread GiShadowEdit *edit = nullptr) {\n",
+	 "static float3 giLightVisibility(float3 origin, float3 direction, float distance, float core, GiAcceleration scene,\n"
+	 "                                 device const GiActorArgs &actors, GiGrid cells, uint side, constant GiAbsorbers &absorbers,\n"
+	 "                                 intersection_function_table<triangle_data, instancing> alpha, uint marker, thread uint *actorShadow,\n"
+	 "                                 thread GiShadowEdit *edit = nullptr) {\n"
+	 "\tif (side < 99999) return 1;\n"},
 	// Direct light at every path vertex after the receiver averaged over 16 samples: what is left of a bounce's
 	// noise is the choice of its direction (for splitting variance, not timing).
 	{"nee16", "result += throughput * giDirectLights(", "for (uint k16 = 0; k16 < 16; k16++) result += (1./16) * throughput * giDirectLights("},
@@ -2047,6 +2058,42 @@ int main(int argc, char **argv) {
 			char label[256];
 			snprintf(label, sizeof label, "%s=%s", argv[2], argv[3]);
 			timing(&b, findScene(argv[4]), argc > 8 ? atoi(argv[8]) : 24, argc > 9 ? atoi(argv[9]) : 2, label);
+			return 0;
+		}
+		if (argc > 2 && !strcmp(argv[2], "ablations")) {
+			// The named ablations (all without names) find their text once in today's shaders (ablate fails otherwise), and
+			// the visibility ablation does what it says: on the same seed, the lava lake under the hall's torches is brighter
+			// without shadow rays where a torch or the lava was hidden, and the same everywhere else.
+			for (size_t i = 0; i < sizeof ablations / sizeof *ablations; i++) {
+				if (i && !strcmp(ablations[i - 1].name, ablations[i].name)) continue;
+				bool named = argc <= 3;
+				for (int k = 3; k < argc; k++) named |= !strcmp(argv[k], ablations[i].name);
+				if (!named) continue;
+				ablate(source, ablations[i].name);
+				printf("ABLATION %s: its text is found once\n", ablations[i].name);
+			}
+			setup(&b, source, ablate(source, "visibility"), 120, 80, "2");
+			const Scene *scene = findScene("lava-torches");
+			load(&b, scene);
+			GiPixelParams p = sceneParams(&b, scene);
+			double mean[2] = {0};
+			long differing = 0;
+			float *pair[2];
+			for (int k = 0; k < 2; k++) {
+				frame(&b, k, 4242, &p);
+				pair[k] = pixels(&b.enc, b.side[k].s->raw);
+			}
+			int n = b.side[0].s->w * b.side[0].s->h;
+			for (int i = 0; i < n; i++) {
+				for (int k = 0; k < 2; k++) mean[k] += (.2126 * pair[k][4 * i] + .7152 * pair[k][4 * i + 1] + .0722 * pair[k][4 * i + 2]) / n;
+				differing += memcmp(pair[0] + 4 * i, pair[1] + 4 * i, 3 * sizeof(float)) != 0;
+			}
+			free(pair[0]);
+			free(pair[1]);
+			printf("ABLATION visibility in %s: raw mean %.5g with shadow rays, %.5g without (x%.3f), %ld of %d texels changed\n", scene->name, mean[0],
+			       mean[1], mean[0] > 0 ? mean[1] / mean[0] : 0, differing, n);
+			check(mean[0] > 0 && mean[1] > mean[0] && differing > 0, "the visibility ablation removes the shadow rays");
+			printf("PASS the ablations find their text, and the visibility ablation removes the shadow rays\n");
 			return 0;
 		}
 		if (argc > 2 && !strcmp(argv[2], "switch")) {

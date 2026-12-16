@@ -61,6 +61,8 @@ void giPlayerClear(GiPlayer *player);
 // Replaces what an earlier call this frame gave. Returns 0 and keeps nothing for an invalid set.
 int giPlayerSet(GiPlayer *player, const void *vertices, uint32_t quads, const GiPlayerDrawInput *draws, uint32_t count);
 uint32_t giPlayerQuads(GiPlayer *player);
+// The box around the kept model's vertices (camera-relative) and a hash of its vertices and draws; false with none kept.
+bool giPlayerBox(GiPlayer *player, simd_float3 *lo, simd_float3 *hi, uint64_t *hash);
 bool giPlayerBuild(GiPlayer *player, id<MTLCommandBuffer> cb, simd_float3 cameraToGrid, float side, bool measure,
                    GiPlayerFrame *frame);
 void giPlayerReleaseFrame(GiPlayerFrame *frame);
@@ -68,4 +70,10 @@ void giPlayerReleaseFrame(GiPlayerFrame *frame);
 // light like a traced entity. firstPerson leaves out the head (quads within 0.7 of the neck, 0.12 below the eye, and
 // above 0.2 below it), which holds the camera; skipTapped leaves out draws the entity tap records itself (third person
 // with "Trace entity models" on). Returns the quads recorded.
-uint32_t giPlayerAddToActors(GiPlayer *player, GiActors *actors, bool firstPerson, bool skipTapped);
+// feet (mcopt.shade.ptgi.test.playerFeet, first person only): the box under the model's feet (giPlayerFeet) goes after the
+// draw arguments, so that rays leaving from inside it pass through the player's model (gi_entity_cutout, constant 141).
+uint32_t giPlayerAddToActors(GiPlayer *player, GiActors *actors, bool firstPerson, bool skipTapped, bool feet);
+// mcopt.shade.ptgi.test.entityShade: the lamps near each body that moved this frame (GI_ACTOR_LAMPS float4 per mover slot,
+// camera-relative, w its brightest channel's power where set (more than 0): the game's movers in slots 0-31, the player's model in 32), after the footprint box.
+enum { GI_ACTOR_LAMPS = 4, GI_ACTOR_LAMP_SLOTS = 33 };
+void giActorsSetLamps(GiActors *actors, const simd_float4 *lamps);

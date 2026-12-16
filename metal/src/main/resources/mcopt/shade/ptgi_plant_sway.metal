@@ -11,7 +11,7 @@ struct ShadeSway {
 };
 // Called by both the raster vertex stage and the hardware ray geometry update.
 static inline float3 shadeRootedSway(float3 p, float3 opposite, int3 origin, float3 cam, uint k, float gate, float fade,
-									 constant ShadeSway &sw) {
+									 constant ShadeSway &sw, float shorten = 0.0) {
 	float3 d = 0;
 	// rooted plants: weight by height (the opposite corner is the quad's other end), 0..1 over a double plant's two halves
 	float dy = p.y - opposite.y;
@@ -72,6 +72,12 @@ static inline float3 shadeRootedSway(float3 p, float3 opposite, int3 origin, flo
 			d.xz += away * (f * 0.55 * sw.info.w * w * fade);
 			d.y -= f * 0.25 * sw.info.w * w * fade;
 		}
+	}
+	// Only the terrain shader's shadow caster passes shorten > 0 (grass seen at a grazing angle by the sun); the traced
+	// geometry follows the drawn plant, so its callers pass none. Kept so that this stays his sway, statement for statement.
+	if (shorten > 0.0) {
+		float root = (abs(dy) >= 0.95 ? yq : floorY) - (k == 4 ? 1.0 : 0.0);
+		d.y -= shorten * (p.y + d.y - root);
 	}
 	return d;
 }

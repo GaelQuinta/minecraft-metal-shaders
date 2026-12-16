@@ -15,7 +15,8 @@
 //   gi_rough_temporal  a short spatial pre-blur of the new samples (it keeps their energy and spreads a lone bright path),
 //                      a clamp against the history's spread, and a history reprojected through the reflected hit's
 //                      virtual point (the surface point pushed along the view ray by the hit distance), moving to the
-//                      surface point as the roughness grows. Histories are matched by plane and face.
+//                      surface point as the roughness grows. Histories are matched by plane and face, and samples
+//                      and histories weighted by how like their roughness is (giRoughLike).
 //   gi_rough_spatial   a same-plane Gaussian as wide as the lobe's footprint on screen (capped), narrower as the history
 //                      grows.
 // Then gi_rough_compose, a full-screen fragment pass, upsamples over same-plane texels and replaces the raster
@@ -33,7 +34,8 @@ constant bool GI_ROUGH = is_function_constant_defined(GI_ROUGH_SET) && GI_ROUGH_
 struct GiRoughFrame {
 	uint valid;  // the previous history belongs to this volume, size and lighting
 	uint debug;  // test aid: 1 no pre-blur and clamp, 2 reproject by the surface point, 4 no history or spatial filter,
-	             // 8 no spatial filter
+	             // 8 no spatial filter, 16 the clamp from the history alone, 32 the pre-blur, the history's taps and the
+	             // spatial filter's mirror rule blind to roughness (gi_rough_temporal, gi_rough_spatial)
 	uint editCap; // a publication that edits the scene: the history kept is at most this many frames long (0: no cap)
 	uint census;  // mcopt.shade.ptgi.test.fixed.roughCensus (mcgirough.h): bit 0 on, bits 1-2 this frame's set of the
 	              // census buffer, bit 3 the last frame's set is valid (its pass was a census one too)
@@ -125,13 +127,45 @@ static float giRoughWeight(float3 n, float3 v, float3 l, float alpha) {
 static uint2 giRoughRaster(uint2 xy, constant GiPixelParams &p) {
 	return min(uint2((float2(xy) + .5) * p.screen.xy / p.screen.zw), uint2(p.screen.xy) - 1);
 }
-// The inverse: a raster position (pixels, centre at .5) in trace texels, so that a texel's own pixel centre maps to the
-// texel exactly (exact for whole-number grid ratios; the bilinear taps absorb the rest at 2.5).
+// The inverse: a raster position (pixels, centre at .5) in trace texels, so that every texel's own pixel centre maps to
+// the texel exactly, at any grid ratio: along each axis linear between the pixels two neighbouring texels sample. (A
+// single linear map, exact for whole-number ratios, was off by a fifth of a texel on every other texel at 40% and by up
+// to half a texel where the raster is a pixel short of twice the grid, as at an odd width at 50%; a held view's history,
+// reprojected through it every frame, drifted by up to 3 texels.)
+static float giRoughSampled(float i, float size, float grid) { return floor((i + .5) * size / grid); }
+static float giRoughInverse(float x, float size, float grid) {
+	float i = ceil((floor(x) + 1) * grid / size - .5) - 1; // the last texel that samples at or before x
+	if (giRoughSampled(i + 1, size, grid) <= x) i += 1; // (rounding)
+	else if (giRoughSampled(i, size, grid) > x) i -= 1;
+	float at = giRoughSampled(i, size, grid);
+	return i + (x - at) / max(giRoughSampled(i + 1, size, grid) - at, 1.0);
+}
 static float2 giRoughTexel(float2 pixel, constant GiPixelParams &p) {
-	float2 ratio = p.screen.xy / p.screen.zw;
-	return (pixel - .5 + fract(.5 * ratio)) / ratio - .5;
+	return float2(giRoughInverse(pixel.x - .5, p.screen.x, p.screen.z), giRoughInverse(pixel.y - .5, p.screen.y, p.screen.w));
 }
 static float giRoughLuminance(float3 c) { return dot(c, float3(.2126, .7152, .0722)); }
+// How far above its history's clamp the new samples around a texel must be for its history to start anew
+// (gi_rough_temporal): the light under it has risen. At 2 a held view under a small bright lamp gained specks.
+constant float GI_ROUGH_RISE = 4;
+// How much a sample or history of GGX alpha b may stand in for one of alpha a (gi_rough_temporal, gi_rough_spatial): none
+// between a mirror (alpha 0, traced along its one ray) and a rough metal, else a Gaussian in perceptual roughness (the
+// square root of alpha) GI_ROUGH_LIKE wide. Neighbouring codes (.062 apart) keep .91, codes 2 and 12 nothing.
+constant float GI_ROUGH_LIKE = .2;
+static float giRoughLike(float a, float b) {
+	if ((a > 0) != (b > 0)) return 0;
+	float apart = (sqrt(a) - sqrt(b)) / GI_ROUGH_LIKE;
+	return exp(-apart * apart);
+}
+// The history's plane key carries the texel's roughness in bits 1 to 5 (the square root of alpha in 31 steps), so the
+// next frame's reprojection can weigh it; plane keys are compared without them (giRoughPlane).
+static uint giRoughHistoryKey(uint key, float alpha) {
+	return (key & ~0x3eu) | uint(round(saturate(sqrt(alpha)) * 31)) << 1;
+}
+static float giRoughHistoryAlpha(uint key) {
+	float rough = float((key >> 1) & 31u) / 31;
+	return rough * rough;
+}
+static bool giRoughPlane(uint a, uint b) { return ((a ^ b) & ~0x3eu) == 0; }
 
 kernel void gi_rough_trace(
     GiAcceleration scene [[buffer(0)]], device const ushort *faces [[buffer(1)]],
@@ -311,8 +345,10 @@ kernel void gi_rough_trace(
 	keys.write(uint4(giRoughKey(position, guide, p, worldOrigin)), xy);
 }
 
-// The previous history at a camera-relative point, bilinear over texels of the same plane.
-static bool giRoughPrevious(float3 point, uint key, constant GiPixelParams &p, texture2d<half, access::read> previous,
+// The previous history at a camera-relative point, bilinear over texels of the same plane, each weighted by how like its
+// roughness is (giRoughLike; blind: not).
+static bool giRoughPrevious(float3 point, uint key, float alpha, bool blind, constant GiPixelParams &p,
+                            texture2d<half, access::read> previous,
                             texture2d<float, access::read> previousMoments, texture2d<uint, access::read> previousKeys,
                             thread float4 &color, thread float4 &moments) {
 	float4 clip = p.prevViewProj * float4(point, 1);
@@ -327,7 +363,11 @@ static bool giRoughPrevious(float3 point, uint key, constant GiPixelParams &p, t
 	for (int i = 0; i < 4; i++) {
 		int2 offset = int2(i & 1, i >> 1), at = start + offset;
 		float w = (offset.x ? f.x : 1 - f.x) * (offset.y ? f.y : 1 - f.y);
-		if (w <= 0 || any(at < 0) || any(at >= int2(p.screen.zw)) || previousKeys.read(uint2(at)).r != key) continue;
+		if (w <= 0 || any(at < 0) || any(at >= int2(p.screen.zw))) continue;
+		uint kept = previousKeys.read(uint2(at)).r;
+		if (!giRoughPlane(kept, key)) continue;
+		if (!blind) w *= giRoughLike(alpha, giRoughHistoryAlpha(kept));
+		if (w <= 0) continue;
 		float4 c = float4(previous.read(uint2(at))), m = previousMoments.read(uint2(at));
 		if (!all(isfinite(c)) || m.x < 1) continue;
 		sum += c * w;
@@ -358,28 +398,41 @@ kernel void gi_rough_temporal(
 	}
 	float alpha = float(aux.read(xy).z);
 	// The pre-blur: the new samples of the same plane within a radius that grows with roughness, so a lone bright path
-	// is shared out at a fraction of its height instead of entering the history whole. The hit distance is averaged
-	// over the 3x3 for the reprojection.
-	bool raw = (frame.debug & 1u) != 0;
+	// is shared out at a fraction of its height instead of entering the history whole. Each neighbour is weighted by how
+	// like its roughness is (giRoughLike), as the history's taps are: a mirror tile beside a rough one fed its light into
+	// the rough one's history, while a textured metal's neighbouring codes keep most of their weight. The hit distance is
+	// averaged over the 3x3 for the reprojection, weighed the same. (Test aid, GiRoughFrame.debug 32: all of it blind to roughness, as
+	// before.)
+	bool raw = (frame.debug & 1u) != 0, blind = (frame.debug & 32u) != 0;
 	int radius = raw ? 0 : alpha < .02 ? 0 : alpha < .12 ? 1 : 2;
 	float4 current = 0;
 	float taps = 0, distance = 0, hits = 0, farDistance = 0, farHits = 0;
+	// The new samples' luminance in the 3x3 of the same plane and of a like roughness (weight above one half), before the
+	// pre-blur, for the clamp's neighbour level below.
+	float around[9];
+	int arounds = 0;
 	for (int dy = -2; dy <= 2; dy++)
 		for (int dx = -2; dx <= 2; dx++) {
 			int2 at = int2(xy) + int2(dx, dy);
 			if (any(at < 0) || any(at >= extent) || keys.read(uint2(at)).r != key) continue;
-			if (abs(dx) <= radius && abs(dy) <= radius) {
-				float w = (dx == 0 && dy == 0) ? 1.0 : exp(-.5 * float(dx * dx + dy * dy) / max(float(radius * radius), 1.0));
-				current += float4(sampled.read(uint2(at))) * w;
-				taps += w;
-			}
 			half4 a = aux.read(uint2(at));
+			float like = blind ? 1.0 : giRoughLike(alpha, float(a.z));
+			bool inner = abs(dx) <= 1 && abs(dy) <= 1, blurred = abs(dx) <= radius && abs(dy) <= radius;
+			if (blurred || (inner && like > .5)) { // (the samples only where a tap or the median takes them)
+				float4 here = float4(sampled.read(uint2(at)));
+				if (blurred) {
+					float w = (dx == 0 && dy == 0) ? 1.0 : exp(-.5 * float(dx * dx + dy * dy) / max(float(radius * radius), 1.0)) * like;
+					current += here * w;
+					taps += w;
+				}
+				if (inner && like > .5) around[arounds++] = giRoughLuminance(here.rgb);
+			}
+			// (the hit distance weighed the same: a mirror neighbour's would move a rough texel's virtual point)
 			if (a.y > 0) {
-				bool near = abs(dx) <= 1 && abs(dy) <= 1;
-				distance += near ? float(a.x) : 0.0;
-				hits += near ? 1.0 : 0.0;
-				farDistance += float(a.x);
-				farHits++;
+				distance += inner ? float(a.x) * like : 0.0;
+				hits += inner ? like : 0.0;
+				farDistance += float(a.x) * like;
+				farHits += like;
 			}
 		}
 	current /= taps;
@@ -396,7 +449,8 @@ kernel void gi_rough_temporal(
 	// (the census: a last frame whose passes did not run left no history; today's would hold no reflector, kept by none)
 	bool kept = frame.valid && (frame.debug & 4u) == 0 &&
 	            ((frame.census & 8u) == 0 || census[GI_ROUGH_CENSUS_WORDS * ((((frame.census >> 1) & 3u) + 2u) % 3u) + 8u] != 0);
-	bool atSurface = kept && giRoughPrevious(position, key, p, previous, previousMoments, previousKeys, before, beforeMoments);
+	bool atSurface = kept && giRoughPrevious(position, key, alpha, blind, p, previous, previousMoments, previousKeys, before,
+	                                         beforeMoments);
 	float reach = hits > 0      ? distance / hits
 	              : farHits > 0 ? farDistance / farHits
 	              : atSurface && beforeMoments.w > 0 ? beforeMoments.w : 1000.0;
@@ -404,7 +458,7 @@ kernel void gi_rough_temporal(
 	bool found = atSurface && reach <= 0;
 	if (kept && reach > 0) {
 		float4 c, m;
-		found = giRoughPrevious(position + incident * reach, key, p, previous, previousMoments, previousKeys, c, m);
+		found = giRoughPrevious(position + incident * reach, key, alpha, blind, p, previous, previousMoments, previousKeys, c, m);
 		if (found) {
 			before = c;
 			beforeMoments = m;
@@ -412,18 +466,41 @@ kernel void gi_rough_temporal(
 			found = atSurface;
 	}
 	float level = giRoughLuminance(current.rgb);
-	// A path far above what this texel has seen is cut to the history's mean plus three spreads, or twice the mean.
-	if (found && !raw && beforeMoments.x >= 4) {
+	// A path far above what this texel has seen is cut to the history's mean plus three spreads, or twice the mean, or
+	// twice the median of the new samples around it (the 3x3 of the plane before the pre-blur), whichever is highest. A
+	// history of exact black has no spread, so on its own it cut every later sample to black and taught the history black
+	// again (a lamp lit in a dark room never showed): one bright path among dark neighbours is still cut, a neighbourhood
+	// lit now passes. Where the median is GI_ROUGH_RISE times the history's cap or more, the light has risen under the
+	// history (a lamp lit, with or without a publication, or its light reaching the samples frames after the edit): the
+	// history starts anew, as a reset would start it, from the clamped samples. Whether to cut at all is decided by the
+	// history's own count, not the one an edit leaves: frame.editCap holds for the whole screen on any edit, and deciding
+	// with it let every path through on each edit publication, anywhere in the volume. (Test aid, GiRoughFrame.debug 16:
+	// the cap from the history alone, as before.)
+	bool historyAlone = (frame.debug & 16u) != 0;
+	float prior = frame.editCap > 0 ? min(beforeMoments.x, float(frame.editCap)) : beforeMoments.x;
+	if (found && !raw) {
 		float spread = sqrt(max(beforeMoments.z - beforeMoments.y * beforeMoments.y, 0.0));
 		float cap = max(beforeMoments.y + 3 * spread, 2 * beforeMoments.y);
-		if (level > cap) {
+		if (!historyAlone) {
+			for (int i = 1; i < arounds; i++) // (insertion sort of at most nine)
+				for (int j = i; j > 0 && around[j - 1] > around[j]; j--) {
+					float t = around[j];
+					around[j] = around[j - 1];
+					around[j - 1] = t;
+				}
+			float median = around[(arounds - 1) / 2];
+			if (median >= GI_ROUGH_RISE * cap && median > 0) {
+				prior = 0;
+				cap = 2 * median;
+			}
+		}
+		if (beforeMoments.x >= 4 && level > cap) {
 			current.rgb *= cap / level;
 			level = cap;
 		}
 	}
 	// A mirror keeps few frames (its reflection follows the eye and its samples agree); rough metal 8 to 32.
 	float limit = alpha > 0 ? clamp(8 + 80 * alpha, 8.0, 32.0) : 4.0;
-	float prior = frame.editCap > 0 ? min(beforeMoments.x, float(frame.editCap)) : beforeMoments.x;
 	float count = found ? min(prior + 1, limit) : 1;
 	float blend = 1 / count;
 	float4 color = found ? mix(before, current, blend) : current;
@@ -432,7 +509,7 @@ kernel void gi_rough_temporal(
 	float span = hits > 0 ? distance / hits : (found ? beforeMoments.w : 0.0);
 	history.write(half4(clamp(color, 0.0, 60000.0)), xy);
 	moments.write(float4(count, m, found && beforeMoments.w > 0 ? mix(beforeMoments.w, span, blend) : span), xy);
-	historyKeys.write(uint4(key), xy);
+	historyKeys.write(uint4(giRoughHistoryKey(key, alpha)), xy);
 }
 kernel void gi_rough_spatial(
     constant GiPixelParams &p [[buffer(3)]], constant GiRoughFrame &frame [[buffer(16)]],
@@ -453,6 +530,7 @@ kernel void gi_rough_spatial(
 	// (one texel spans 2 / (projection y scale x grid height) of it). Capped, and narrowed as the history grows.
 	float texel = 2 / max(p.projection[1][1] * p.screen.w, 1e-6);
 	float footprint = alpha * max(m.w, 1.0) / max(float(info.w) * texel, 1e-6);
+	bool blind = (frame.debug & 32u) != 0;
 	float sigma = (frame.debug & 12u) != 0 ? 0.0 : min(.5 * footprint, 2.5) * min(1.0, 2.0 * rsqrt(max(count, 1.0)));
 	if (sigma < .35) {
 		filtered.write(history.read(xy), xy);
@@ -464,9 +542,11 @@ kernel void gi_rough_spatial(
 	for (int dy = -radius; dy <= radius; dy++)
 		for (int dx = -radius; dx <= radius; dx++) {
 			int2 at = int2(xy) + int2(dx, dy);
-			if (any(at < 0) || any(at >= extent) || historyKeys.read(uint2(at)).r != key) continue;
-			float w = exp(-.5 * float(dx * dx + dy * dy) / (sigma * sigma)) *
-			          exp(-16 * abs(float(aux.read(uint2(at)).z) - alpha));
+			if (any(at < 0) || any(at >= extent) || !giRoughPlane(historyKeys.read(uint2(at)).r, key)) continue;
+			float other = float(aux.read(uint2(at)).z);
+			// (a mirror and a rough metal never mix: below alpha .06 this weight alone kept half of a mirror's light)
+			float w = exp(-.5 * float(dx * dx + dy * dy) / (sigma * sigma)) * exp(-16 * abs(other - alpha)) *
+			          (blind || (other > 0) == (alpha > 0) ? 1.0 : 0.0);
 			sum += float4(history.read(uint2(at))) * w;
 			weights += w;
 		}
