@@ -130,6 +130,14 @@ public final class ShadeWater {
 	 * (ShadeWaterPano.on, live).
 	 */
 	public static final boolean PANO = Boolean.parseBoolean(System.getProperty("mcopt.shade.water.pano", "true"));
+
+	/** The panorama's share for ShadeWaterParams.mirror.z: 0 while it holds nothing, + 2 when it also stands in past the screen's top. */
+	private static float panoShare() {
+		float share = ShadeWaterPano.ready() ? mcopt.metal.shade.Live.f("mcopt.shade.water.reflPano", 1f, 0f, 1f) : 0f;
+		// Default on Ultra (TIER >= 3): costs ~0.32 ms on Balanced over open water (M4 1440p A/B), live-overridable on any preset.
+		return share > 0f && mcopt.metal.shade.Live.b("mcopt.shade.water.reflTop", mcopt.metal.shade.Shade.TIER >= 3) ? share + 2f : share;
+	}
+
 	public static final float SSR_DIST = Math.clamp(floatProperty("mcopt.shade.ssrDist", 512f), 8f, 1024f);
 	public static final float WAVES = Math.clamp(floatProperty("mcopt.shade.waterWaves", 1f), 0f, 4f);
 	public static final boolean CAUSTICS = Boolean.parseBoolean(System.getProperty("mcopt.shade.caustics", "true"));
@@ -707,7 +715,8 @@ public final class ShadeWater {
 			// (candidate 8) the mirrored image read over each pixel's footprint (water.metal shadeWaterPrevTaps; 0 = one tap, as before)
 			.putFloat(132, mcopt.metal.shade.Live.f("mcopt.shade.water.reflFilter", 1f, 0f, 2f))
 			// (candidate 8) the panorama's share in what mirrors past the screen's sides (0 while it holds nothing)
-			.putFloat(136, ShadeWaterPano.ready() ? mcopt.metal.shade.Live.f("mcopt.shade.water.reflPano", 1f, 0f, 1f) : 0f)
+			// (mcopt.shade.water.reflTop, live, true: + 2 = past the top of the screen too, for a shore above the view when looking down)
+			.putFloat(136, panoShare())
 			// (1.2.8) the bright lines' gain in the caustics seen from above the water (water.metal shadeWaterAbove; 1 = 1.2.7's)
 			.putFloat(140, mcopt.metal.shade.Live.f("mcopt.shade.water.causticGain", CAUSTIC_GAIN, 0f, 8f));
 		// (1.2.9 far water) far: D and its band (0 = off: no fade in the near draw; OwnTerrain draws no far part)

@@ -180,7 +180,8 @@ struct ShadeWaterParams {
 	               // the texels last frame wrote carry -z), w the clamp box's scale (.reflHistBox; 0 = the code isn't compiled in)
 	float4 mirror; // (2026-11-06, SHADE_WATER_MIRROR_AA) x the ripple-aware mirror normal's strength (mcopt.shade.water.mirrorAAStrength,
 	               // 0 = none), y (candidate 8, SHADE_SSR_HIER) the mirrored image's footprint filter (mcopt.shade.water.reflFilter, 1; 0 = one
-	               // tap per pixel), z (candidate 8, SHADE_WATER_PANO) the panorama's share off screen (mcopt.shade.water.reflPano, 1; 0 = none),
+	               // tap per pixel), z (candidate 8, SHADE_WATER_PANO) the panorama's share off screen (mcopt.shade.water.reflPano, 1; 0 = none;
+	               // + 2 past the top of the screen too, mcopt.shade.water.reflTop),
 	               // w (1.2.8) the gain of the caustics' bright lines seen from above (mcopt.shade.water.causticGain; 1 = 1.2.7's)
 	float4 far;    // (1.2.9, water phase 2) x the far water's distance D (blocks, mcopt.shade.water.far; 0 = off), y its fade band (blocks)
 	float4 drift;  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance downstream (blocks), y the next layer's further on, z / w their weights (w > 0 only in the fade)
@@ -1859,29 +1860,34 @@ fragment half4 shade_water_pano_fs(float4 pos [[position]], texture2d<half> was 
 // depth a thing may have (2 blocks + 10 % of the distance) the ray passed it and goes on.
 static inline float4 shadeWaterPano(float3 p0, float3 r, float t0, float yFloor, constant ShadeFrame &f, constant ShadeLook *L, texture2d<half> pano) {
 	constexpr sampler wrapU(filter::linear, s_address::repeat, t_address::clamp_to_edge);
+	// (the distances one texel at a time: blended with a neighbour never seen, 0, the sky's 60000 passed through every distance in
+	// between and the ray hit nothing there: a thin dotted line over the water along the border of what the view has shown)
+	constexpr sampler wrapN(filter::nearest, s_address::repeat, t_address::clamp_to_edge);
 	float3 eye = shadeEye(f.invViewProj);
 	float3 o = p0 - eye;
 	float tp = t0 * 0.6, t = t0;
 	for (int i = 0; i < 6; i++) {
 		float3 q = o + r * t;
 		float dq = length(q);
-		float a = float(pano.sample(wrapU, shadePanoUv(q / dq), level(0.0)).a);
+		float a = float(pano.sample(wrapN, shadePanoUv(q / dq), level(0.0)).a);
 		if (a > 0.5 && a < dq) { // behind what was seen there: where between the last step and this one
 			float lo = tp, hi = t;
 			for (int j = 0; j < 2; j++) {
 				float m = 0.5 * (lo + hi);
 				float3 qm = o + r * m;
 				float dm = length(qm);
-				float am = float(pano.sample(wrapU, shadePanoUv(qm / dm), level(0.0)).a);
+				float am = float(pano.sample(wrapN, shadePanoUv(qm / dm), level(0.0)).a);
 				if (am > 0.5 && am < dm) hi = m; else lo = m;
 			}
 			float3 qh = o + r * hi;
 			float dh = length(qh);
 			float3 dirH = qh / dh;
-			half4 c = pano.sample(wrapU, shadePanoUv(dirH), level(0.0));
+			float2 uvH = shadePanoUv(dirH);
+			half4 c = pano.sample(wrapN, uvH, level(0.0));
 			float ca = float(c.a);
 			if (ca > 0.5 && ca < 50000.0 && dh - ca < 2.0 + 0.1 * dh && (eye.y + dirH.y * ca) >= yFloor) {
-				float3 rgb = float3(c.rgb) * (1.0 / SHADE_PANO_SCALE);
+				half4 cl = pano.sample(wrapU, uvH, level(0.0)); // (smooth where the texels around show the same thing)
+				float3 rgb = float3(abs(float(cl.a) - ca) < 0.1 * ca + 0.5 ? cl.rgb : c.rgb) * (1.0 / SHADE_PANO_SCALE);
 				return float4(shadeWaterHazed(rgb, p0 + r * hi, p0, f, L), 1.0);
 			}
 		}
@@ -1893,11 +1899,12 @@ static inline float4 shadeWaterPano(float3 p0, float3 r, float t0, float yFloor,
 }
 // Whether the march above is worth making for the mirrored ray p0 + r t, and from where: x how far its vanishing point is past a
 // SIDE of the screen (0: inside, the screen march saw all of the ray; 1: outside), y the distance at which the ray leaves the
-// screen. Only the sides: most rays that leave the screen go out through the top into the sky (looking down at a lake nearly all
-// of them do, and testing those cost 0.3 ms, price-1 2026-11-09), and it is at the sides that Gael saw the reflections cut off.
-static inline float2 shadeWaterPanoWanted(float3 p0, float3 r, constant ShadeFrame &f, bool haveDc = false, float4 dcIn = float4(0.0)) {
+// screen. The sides always; past the TOP only with overTop (mcopt.shade.water.reflTop): looking down at the water beside a shore, the
+// bank and its trees are above the screen and their mirror image ended in the sky's along a line that swept over the water as the view
+// tilted. (Most rays that leave through the top only meet the sky: 0.3 ms over a lake, price-1 2026-11-09.)
+static inline float2 shadeWaterPanoWanted(float3 p0, float3 r, constant ShadeFrame &f, bool haveDc = false, float4 dcIn = float4(0.0), bool overTop = false) {
 	float4 dc = haveDc ? dcIn : (f.viewProj * float4(r, 0.0));
-	float outside = dc.w <= 1e-4 ? 1.0 : smoothstep(1.0, 1.1, abs(dc.x) / dc.w);
+	float outside = dc.w <= 1e-4 ? 1.0 : smoothstep(1.0, 1.1, max(abs(dc.x), overTop ? dc.y : 0.0) / dc.w);
 	if (outside <= 0.0) return float2(0.0);
 	// where x / w = +-1 or y / w = 1 along c0 + dc t: the first one ahead
 	float4 c0 = f.viewProj * float4(p0, 1.0);
@@ -2088,11 +2095,11 @@ static float4 shadeSsrT(float3 p0, float3 r, float2 pixel, float maxDist, float 
 #if defined(SHADE_WATER_PANO) && !defined(SHADE_PRICE_NOPANO)
 	if (panoShare > 0.0 && (hit.w < 0.0 || hit.z < 0.999) && R != nullptr && L != nullptr && prevExposure > 0.0) {
 #ifdef SHADE_SSR_QUAD
-		want = shadeWaterPanoWanted(p0Own, rOwn, f, haveDc, dcIn);
+		want = shadeWaterPanoWanted(p0Own, rOwn, f, haveDc, dcIn, panoShare >= 2.0);
 #else
-		want = shadeWaterPanoWanted(p0, r, f, haveDc, dcIn);
+		want = shadeWaterPanoWanted(p0, r, f, haveDc, dcIn, panoShare >= 2.0);
 #endif
-		want.x *= min(panoShare, 1.0);
+		want.x *= panoShare >= 2.0 ? panoShare - 2.0 : min(panoShare, 1.0);
 	}
 #endif
 	if (dev == 4) want = 0.0;
@@ -2126,9 +2133,13 @@ static float4 shadeSsrT(float3 p0, float3 r, float2 pixel, float maxDist, float 
 	                       raw, so, dso, endOwn, yFloor);
 #undef SHADE_SSRH_ONRAY
 #elif defined(SHADE_SSR_QUAD)
-	return shadeSsrResolve(hit.w >= 0.0, hit.z, hit.xy, p0Own, rOwn, exposure, prevExposure, f, L, R, scene, depth, prev, fx, fy, span > 1.5, false, float3(0.0), want.x, want.y);
+	return shadeSsrResolve(hit.w >= 0.0, hit.z, hit.xy, p0Own, rOwn, exposure, prevExposure, f, L, R, scene, depth, prev, fx, fy, span > 1.5, false, float3(0.0), want.x, want.y,
+	                       float4(0.0), float3(0.0), float3(0.0), false, yFloor);
 #else
-	return shadeSsrResolve(hit.w >= 0.0, hit.z, hit.xy, p0, r, exposure, prevExposure, f, L, R, scene, depth, prev, fx, fy, span > 1.5, false, float3(0.0), want.x, want.y);
+	// (yFloor too: left out it was 0 = the eye's height, and the panorama dropped every shore and tree below it on Ultra, whose
+	// reflections then ended at the sides of the screen)
+	return shadeSsrResolve(hit.w >= 0.0, hit.z, hit.xy, p0, r, exposure, prevExposure, f, L, R, scene, depth, prev, fx, fy, span > 1.5, false, float3(0.0), want.x, want.y,
+	                       float4(0.0), float3(0.0), float3(0.0), false, yFloor);
 #endif
 #elif defined(SHADE_SSR_QUAD)
 #ifdef SHADE_SSR_LANE

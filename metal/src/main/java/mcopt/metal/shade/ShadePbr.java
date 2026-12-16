@@ -11,8 +11,10 @@ package mcopt.metal.shade;
 import com.mojang.blaze3d.platform.NativeImage;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import mcopt.metal.mixin.AtlasDoubleAtlasAccess;
 import mcopt.metal.mixin.AtlasDoubleSpriteAccess;
 import net.minecraft.client.Minecraft;
@@ -146,8 +148,13 @@ public final class ShadePbr {
 		}
 		try {
 			List<Material> ns = load(a, "_n"), ss = load(a, "_s");
-			if (!ns.isEmpty()) normal = upload(a, ns, true);
-			if (!ss.isEmpty()) specular = upload(a, ss, false);
+			if (!ns.isEmpty()) normal = upload(a, ns, true, Map.of());
+			if (!ss.isEmpty()) {
+				// Both loads share the atlas's Sprite instances, but either list can have gaps.
+				var normals = new IdentityHashMap<Sprite, int[]>(ns.size());
+				for (Material m : ns) normals.put(m.sprite, m.pixels);
+				specular = upload(a, ss, false, normals);
+			}
 			// Each slot needs valid defaults, even when a pack contains only one kind of map.
 			if (!ns.isEmpty() || !ss.isEmpty()) {
 				if (normal == 0) normal = defaultTexture(true);
@@ -488,11 +495,11 @@ public final class ShadePbr {
 		return tex;
 	}
 
-	private static long upload(Atlas a, List<Material> maps, boolean n) {
+	private static long upload(Atlas a, List<Material> maps, boolean n, Map<Sprite, int[]> normals) {
 		long tex = create(a.w, a.h, a.mips, n ? "mcopt labPBR normals" : "mcopt labPBR specular");
 		try {
-			List<int[]> pixels = new ArrayList<>();
-			for (Material m : maps) pixels.add(m.pixels);
+			List<MipChain> chains = new ArrayList<>(maps.size());
+			for (Material m : maps) chains.add(new MipChain(m.pixels, n, normals.get(m.sprite)));
 			for (int level = 0; level < a.mips; level++) {
 				int w = Math.max(1, a.w >> level), h = Math.max(1, a.h >> level);
 				ByteBuffer b = MemoryUtil.memAlloc(w * h * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -503,11 +510,10 @@ public final class ShadePbr {
 						int sw = Math.max(1, s.w >> level), sh = Math.max(1, s.h >> level);
 						int x0 = (s.x + s.pad) >> level, y0 = (s.y + s.pad) >> level;
 						int pad = s.pad >> level;
-						int[] p = pixels.get(i);
+						int[] p = chains.get(i).next(sw, sh, level + 1 < a.mips);
 						for (int y = Math.max(0, y0 - pad); y < Math.min(h, y0 + sh + pad); y++)
 							for (int x = Math.max(0, x0 - pad); x < Math.min(w, x0 + sw + pad); x++)
 								b.putInt((y * w + x) * 4, p[Math.clamp(y-y0, 0, sh-1) * sw + Math.clamp(x-x0, 0, sw-1)]);
-						if (level + 1 < a.mips) pixels.set(i, mip(p, sw, sh, n));
 					}
 					ShadeNative.textureUpload(tex, level, 0, 0, w, h, MemoryUtil.memAddress(b), w * 4);
 				} finally { MemoryUtil.memFree(b); }
@@ -516,12 +522,91 @@ public final class ShadePbr {
 		} catch (Throwable e) { ShadeNative.textureRelease(tex); throw e; }
 	}
 
+	static final class MipChain {
+		private int[] pixels;
+		private final boolean normal;
+		private final int[] normals;
+		private float[] mean;
+
+		MipChain(int[] pixels, boolean normal, int[] normals) {
+			this.pixels = pixels;
+			this.normal = normal;
+			// Read at sprite bake time. A resource reload re-bakes the maps.
+			this.normals = !normal && normals != null && Live.b("mcopt.shade.pbr.toksvig", true) ? normals : null;
+		}
+
+		int[] next(int w, int h, boolean more) {
+			int[] current = pixels;
+			// Box-filter before adjusting R. The next mean already includes all level-0 variance,
+			// so filtering adjusted R would count the same variance twice.
+			if (more) pixels = mip(current, w, h, normal);
+			if (mean != null) toksvig(current, mean);
+			if (more && normals != null) mean = meanMip(normals, mean, w, h);
+			return current;
+		}
+	}
+
+	/** Decode straight into mip 1 to avoid a full-resolution XYZ buffer (192 MiB at 4096²).
+	 * Later 2x2 averages retain the shortening that the uploaded normal mips discard. */
+	private static float[] meanMip(int[] normals, float[] mean, int w, int h) {
+		int nw = Math.max(1, w / 2), nh = Math.max(1, h / 2);
+		float[] out = new float[3 * nw * nh];
+		for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) {
+			double sx = 0, sy = 0, sz = 0;
+			for (int yy = 0; yy < 2; yy++) for (int xx = 0; xx < 2; xx++) {
+				int i = Math.min(h-1, y*2+yy)*w + Math.min(w-1, x*2+xx);
+				if (mean == null) {
+					int v = normals[i];
+					double nx = (v & 255)/127.5-1, ny = ((v>>>8)&255)/127.5-1;
+					double xy2 = nx*nx + ny*ny;
+					// Quantized XY can fall outside the unit disk. Project it onto the rim.
+					if (xy2 > 1) {
+						double scale = 1 / Math.sqrt(xy2);
+						nx *= scale;
+						ny *= scale;
+					} else sz += Math.sqrt(1 - xy2);
+					sx += nx;
+					sy += ny;
+				} else {
+					sx += mean[3*i];
+					sy += mean[3*i+1];
+					sz += mean[3*i+2];
+				}
+			}
+			int j = 3 * (y*nw+x);
+			out[j] = (float) (sx * 0.25);
+			out[j+1] = (float) (sy * 0.25);
+			out[j+2] = (float) (sz * 0.25);
+		}
+		return out;
+	}
+
+	static void toksvig(int[] spec, float[] mean) {
+		for (int i = 0; i < spec.length; i++) {
+			double x = mean[3*i], y = mean[3*i+1], z = mean[3*i+2];
+			double len = Math.sqrt(x*x + y*y + z*z);
+			// Allow float roundoff on unit normals. Even R=255 must survive the 0.045 floor here.
+			if (len >= 1 - 1e-7) continue;
+			int r = spec[i] & 255;
+			// At L <= 0.5 the variance alone saturates roughness, including cancelling normals.
+			int smooth = 0;
+			if (len > 0.5) {
+				double sigma2 = (1 - len) / len;
+				double perRough = Math.max(0.045, 1 - r / 255.0);
+				double alpha = perRough * perRough;
+				double rough = Math.min(1, Math.sqrt(Math.sqrt(alpha * alpha + sigma2)));
+				smooth = (int) Math.round(255 * (1 - rough));
+			}
+			spec[i] = (spec[i] & ~255) | Math.min(r, smooth);
+		}
+	}
+
 	/** Sprite-local mips avoid bleeding. Decode emission's 255 sentinel before filtering. */
 	static int[] mip(int[] p, int w, int h, boolean normal) {
 		int nw = Math.max(1, w / 2), nh = Math.max(1, h / 2);
 		int[] out = new int[nw * nh];
 		for (int y = 0; y < nh; y++) for (int x = 0; x < nw; x++) {
-			int[] sum = new int[4];
+			int r = 0, g = 0, b = 0, a = 0;
 			double sx = 0, sy = 0, sz = 0;
 			for (int yy = 0; yy < 2; yy++) for (int xx = 0; xx < 2; xx++) {
 				int v = p[Math.min(h-1, y*2+yy)*w + Math.min(w-1, x*2+xx)];
@@ -529,10 +614,12 @@ public final class ShadePbr {
 					double nx = (v & 255)/127.5-1, ny = ((v>>>8)&255)/127.5-1;
 					sx += nx; sy += ny; sz += Math.sqrt(Math.max(0,1-nx*nx-ny*ny));
 				}
-				for (int c = 0; c < 4; c++) { int q = (v >>> (c*8)) & 255;
-					sum[c] += q; }
+				r += v & 255;
+				g += (v >>> 8) & 255;
+				b += (v >>> 16) & 255;
+				a += v >>> 24;
 			}
-			int r = (sum[0]+2)/4, g = (sum[1]+2)/4, b = (sum[2]+2)/4, a = (sum[3]+2)/4;
+			r = (r+2)/4; g = (g+2)/4; b = (b+2)/4; a = (a+2)/4;
 			if (normal) {
 				double len = Math.sqrt(sx*sx+sy*sy+sz*sz);
 				if (len > 1e-8) { r = (int)Math.round((sx/len+1)*127.5); g = (int)Math.round((sy/len+1)*127.5); }
