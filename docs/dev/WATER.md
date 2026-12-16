@@ -82,7 +82,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.water.fogSky` | true | The underwater fog colour's floor of daylight (the deep sea's teal) only where the water over the eye has sky above it: none in a cave's pools. false = the floor everywhere, as before. Read every frame. See "Daylight in a cave's water". |
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
-| `mcopt.shade.water.reflTop` | true | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. false = the sides only, as before. Read every frame. See "Reflections past the screen on Ultra" below. |
+| `mcopt.shade.water.reflTop` | Ultra (`TIER >= 3`) | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. Defaults on Ultra (`+0.32 ms` on M4 Balanced 1440p over open water); live-overridable (`true`/`false`) on any preset. Read every frame. See "Reflections past the screen on Ultra" below. |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
@@ -320,7 +320,7 @@ edges, along a line that swept over the water as the view tilted or turned. Thre
   `SHADE_SSRH_OWN` passed it. Ultra traces a ray per pixel (`ssrQuad` false) and took the default, so shores and trees lower
   than the eye never came back from the panorama. Both other calls pass `yFloor` now. Any new call has to.
 - **Rays through the top** did not ask the panorama at all. When the view tilts down, what stands on the shore leaves the screen
-  there (`mcopt.shade.water.reflTop`).
+  there (`mcopt.shade.water.reflTop`, default on Ultra; on Balanced 1440p AC M4 it adds `+0.32 ms/f` over open water so lower presets keep it opt-in live).
 - **A thin dotted line** along the border of what the view has shown became visible with the first part fixed: the distance was
   sampled linearly, and between a texel never seen (0) and the sky (60000) it passes through every distance, so the ray hit
   nothing there. Distances are read one texel at a time; the colour stays linear where the texels around hold the same thing.

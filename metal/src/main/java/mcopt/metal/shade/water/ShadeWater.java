@@ -134,7 +134,8 @@ public final class ShadeWater {
 	/** The panorama's share for ShadeWaterParams.mirror.z: 0 while it holds nothing, + 2 when it also stands in past the screen's top. */
 	private static float panoShare() {
 		float share = ShadeWaterPano.ready() ? mcopt.metal.shade.Live.f("mcopt.shade.water.reflPano", 1f, 0f, 1f) : 0f;
-		return share > 0f && mcopt.metal.shade.Live.b("mcopt.shade.water.reflTop", true) ? share + 2f : share;
+		// Default on Ultra (TIER >= 3): costs ~0.32 ms on Balanced over open water (M4 1440p A/B), live-overridable on any preset.
+		return share > 0f && mcopt.metal.shade.Live.b("mcopt.shade.water.reflTop", mcopt.metal.shade.Shade.TIER >= 3) ? share + 2f : share;
 	}
 
 	public static final float SSR_DIST = Math.clamp(floatProperty("mcopt.shade.ssrDist", 512f), 8f, 1024f);
