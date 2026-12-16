@@ -709,19 +709,25 @@ public final class ShadeTerrain {
 	private static void prewarmPipelines(boolean giRound) {
 		if (PREWARM_LEFT.get() > 0) return; // (the last round is still going)
 		long generation = giGeneration;
+		List<Map.Entry<Integer, CompletableFuture<Long>>> all = new ArrayList<>();
+		for (Map.Entry<Integer, CompletableFuture<Long>> e : LIBRARIES.entrySet()) {
+			if (!giRound || (e.getKey() & ShadeMsl.GI) != 0) all.add(e);
+		}
+		if (all.isEmpty()) return;
 		prewarmT0 = System.nanoTime();
 		PREWARM_BUILT.set(0);
-		List<Map.Entry<Integer, CompletableFuture<Long>>> all = new ArrayList<>(LIBRARIES.entrySet());
 		PREWARM_LEFT.set(all.size());
 		long round = frames;
 		for (Map.Entry<Integer, CompletableFuture<Long>> e : all) {
 			boolean translucent = (e.getKey() & TRANSLUCENT) != 0;
-			boolean gi = giRound || (e.getKey() & ShadeMsl.GI) != 0;
+			boolean isGiLib = (e.getKey() & ShadeMsl.GI) != 0;
+			boolean gi = giRound || isGiLib;
+			int hdrFlags = (ShadeConfig.HDR ? 1 : 0) | (isGiLib ? 2 : 0);
 			e.getValue().whenComplete((lib, ex) -> {
 				Runnable task = () -> {
 					try {
 						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration)))
-							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(e.getKey()) : 0, ShadeConfig.HDR ? 1 : 0));
+							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(e.getKey()) : 0, hdrFlags));
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}

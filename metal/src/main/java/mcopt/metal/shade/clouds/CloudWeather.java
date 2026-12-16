@@ -459,11 +459,13 @@ public final class CloudWeather {
 			cov = lerp(ca * 0.62f, cb * 0.62f, w);
 			float shareA = c1 / Math.max(c0 + c1, 0.001f), shareB = n1 / Math.max(n0 + n1, 0.001f);
 			typ = lerp(0.18f + 0.72f * shareA, 0.18f + 0.72f * shareB, w);
-			float densA = (c0 * da[1] + c1 * da[3]) / Math.max(c0 + c1, 0.001f);
-			float densB = (n0 * db[1] + n1 * db[3]) / Math.max(n0 + n1, 0.001f);
+			float densA = c0 + c1 > 1e-4f ? (c0 * da[1] + c1 * da[3]) / (c0 + c1) : 0.5f;
+			float densB = n0 + n1 > 1e-4f ? (n0 * db[1] + n1 * db[3]) / (n0 + n1) : 0.5f;
 			cumulusDensityTarget = lerp(densA, densB, w) / 0.5f;
 			altoAmount = lerp(da[4] * 0.9f, db[4] * 0.9f, w);
-			altoDensityTarget = lerp(da[5], db[5], w) / 0.5f;
+			float aDensA = da[4] > 1e-4f ? da[5] : 0.5f;
+			float aDensB = db[4] > 1e-4f ? db[5] : 0.5f;
+			altoDensityTarget = lerp(aDensA, aDensB, w) / 0.5f;
 			cirrusCoverageTarget = lerp(da[6], db[6], w);
 			cirrusDensityTarget = lerp(da[7], db[7], w);
 			astrCoverageTarget = lerp(da[8], db[8], w);
