@@ -484,6 +484,18 @@ public final class ShadeLook {
 	}
 
 	/**
+	 * (black hole) mcopt.shade.blackHole, read live: off, small or large. The shadow's angular radius in radians (2 and 4 degrees),
+	 * 0 = none: the sky then skips it with one compare (shade_m2.metal shadeBlackHole; docs/dev/BLACKHOLE.md).
+	 */
+	static float blackHoleRadius() {
+		return switch (Live.s("mcopt.shade.blackHole", "off")) {
+			case "small" -> 0.0349f;
+			case "large" -> 0.0698f;
+			default -> 0f;
+		};
+	}
+
+	/**
 	 * (look pass) lookEm.x, the glowing blocks' look, read by shade_m2.metal (shadeEmLook, shadeLavaChurn, shadeLavaCore,
 	 * shadeBlockCurve), live. Float-exact (< 2^24):
 	 * <pre>
@@ -754,7 +766,9 @@ public final class ShadeLook {
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
-		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		// z, w: (black hole) its shadow's angular radius (rad, 0 = none) and its disk's brightness (shade_m2.metal shadeBlackHole)
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), blackHoleRadius(),
+			Live.f(U + "blackHoleDisk", 1f, 0f, 4f));
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);

@@ -1187,6 +1187,133 @@ static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	return mix(early, band.rgb * tint * dust, night);
 }
 
+// ---- (black hole) a Schwarzschild black hole among the stars (mcopt.shade.blackHole; docs/dev/BLACKHOLE.md) ---------------
+// Opt-in, night only. It sits at a fixed point of star space, so it wheels with the stars, 50 degrees from the moon (which
+// always stands at -x there). Units: the Schwarzschild radius is 1. The eye is at distance D, chosen so the shadow (the
+// critical impact parameter 3 sqrt(3) / 2) has the angular radius the player picked (ShadeLook.lookEm.z). Near it each view ray
+// is traced through the curved space (the null geodesic's x'' = -3/2 h^2 x / r^5, leapfrog, steps in proportion to r, out to
+// r = 25), and it picks up a thin accretion disk wherever it crosses the disk's plane: the direct image across the shadow, and
+// the far side's image lensed over the top and under the bottom, plus the thin photon rings inside. The disk's light is a thin-disk
+// temperature profile, with Doppler beaming (one side brighter) and gravitational redshift. Farther out, the bend has its
+// weak-field closed form, so the stars and the Milky Way are lensed into the Einstein ring without a trace.
+constant float3 SHADE_BH_DIR = float3(-0.6400, -0.4000, 0.6560); // unit, star space (x toward the sun, z its path's pole)
+
+// Value noise on a lattice that wraps every `period` cells in x (the disk's angle).
+static inline float shadeBhNoise(float2 p, int period) {
+	float2 i = floor(p), u = fract(p);
+	u = u * u * (3.0 - 2.0 * u);
+	int x0 = int(i.x) % period;
+	x0 += x0 < 0 ? period : 0;
+	int x1 = (x0 + 1) % period, y0 = int(i.y), y1 = y0 + 1;
+	float a = shadeHash01(shadeHash3(int3(x0, y0, 23), 0x2545f491u)), b = shadeHash01(shadeHash3(int3(x1, y0, 23), 0x2545f491u));
+	float c = shadeHash01(shadeHash3(int3(x0, y1, 23), 0x2545f491u)), d = shadeHash01(shadeHash3(int3(x1, y1, 23), 0x2545f491u));
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// The disk where a ray crosses its plane at xc, travelling along rayDir: rgb its light (radiance, pre-exposure, already times
+// its opacity), a its opacity. n the disk's normal, e1/e2 its plane; t the sky's clock (s); gain the player's brightness.
+static float4 shadeBhDisk(float3 xc, float3 rayDir, float3 n, float3 e1, float3 e2, float t, float gain) {
+	const float RIN = 3.0, ROUT = 11.0; // the innermost stable orbit, and the outer edge
+	float r = length(xc);
+	if (r < RIN * 0.97 || r > ROUT) return float4(0.0);
+	// thin-disk temperature, softened at the inner edge so it stays bright there (about 1 at its peak)
+	float x = RIN / r;
+	float temp = 1.55 * pow(x, 0.75) * pow(max(1.0 - 0.92 * sqrt(x), 0.0), 0.25);
+	// orbital speed (fraction of c) and its Doppler factor toward the eye, times the gravitational redshift
+	float beta = min(sqrt(0.5 / (r - 1.0)), 0.7);
+	float3 vhat = normalize(cross(n, xc));
+	float g = sqrt(1.0 - beta * beta) / (1.0 - beta * dot(vhat, -rayDir)) * sqrt(1.0 - 1.0 / r);
+	float te = temp * g;
+	// black-body-like ramp: deep red, orange, warm white, blue-white
+	float3 col = te < 0.6 ? mix(float3(1.0, 0.18, 0.02), float3(1.0, 0.47, 0.10), saturate((te - 0.25) / 0.35))
+		: te < 1.0 ? mix(float3(1.0, 0.47, 0.10), float3(1.0, 0.80, 0.50), (te - 0.6) / 0.4)
+		: mix(float3(1.0, 0.80, 0.50), float3(0.92, 0.95, 1.04), saturate((te - 1.0) / 0.6));
+	// streaks that orbit, faster inside (differential rotation)
+	float phi = atan2(dot(xc, e2), dot(xc, e1)) * 0.1591549 + t * beta / r * 0.1;
+	float lr = log(r);
+	float streak = 0.6 * shadeBhNoise(float2(phi * 14.0, lr * 34.0), 14) + 0.4 * shadeBhNoise(float2(phi * 28.0, lr * 71.0), 28);
+	float density = 0.45 + 0.9 * streak;
+	float alpha = saturate(density * 1.15) * smoothstep(RIN * 0.97, RIN * 1.1, r) * (1.0 - smoothstep(ROUT * 0.65, ROUT, r));
+	float lum = pow(temp, 2.5) * mix(1.0, g * g * g, 0.7) * 2.2 * gain;
+	return float4(col * (lum * density * alpha), alpha);
+}
+
+// The weak-field bend (rad) of a ray with impact parameter b over the share of its path still to come: 2/b + (15 pi / 16)/b^2 +
+// (16 / 3)/b^3 for the whole path (Schwarzschild radius 1). Along this geodesic equation the share left from a point where the
+// ray makes cos c with the outward radius is (1 - c (3 - c^2) / 2) / 2 (not Newtonian gravity's (1 - c) / 2): integrate
+// 3/2 b^3 / r^5 along the line. Against an exact trace it is within 1' from b = 14 on, 2' at 12.5.
+static inline float shadeBhWeak(float b, float share) {
+	return share * (2.0 + (2.9452 + 5.3333 / b) / b) / b;
+}
+
+// s: a unit view direction in star space, changed to the direction the bent ray leaves for (what the stars and the Milky Way
+// are looked up along). Returns rgb the disk's light along the ray, a the share of what lies behind that still reaches the eye
+// (0 inside the shadow). shadowR: the shadow's angular radius (rad); gain: the disk's brightness; t: the sky's clock (s).
+static float4 shadeBlackHole(thread float3 &s, float shadowR, float gain, float t) {
+	float3 bh = SHADE_BH_DIR;
+	float D = 2.598076 / tan(shadowR);
+	float c = dot(s, bh);
+	float b = D * sqrt(max(1.0 - c * c, 0.0)); // the ray's impact parameter
+	const float BMAX = 12.5; // past the disk (it fades out by r = 11)
+	if (c <= 0.0 || b > BMAX) {
+		// weak field, from the eye to infinity (the eye sees the hole at cos c from the ray: its share is 1 - the share left behind
+		// it). Faded out far from the hole: the whole sky's stars would otherwise shift by a little, which only costs.
+		float a = shadeBhWeak(b, 0.5 + 0.25 * c * (3.0 - c * c)) * smoothstep(0.35, 0.6, c);
+		if (a > 1e-5) {
+			float3 axis = normalize(cross(s, bh));
+			s = s * cos(a) + cross(axis, s) * sin(a); // toward the hole
+		}
+		return float4(0.0, 0.0, 0.0, 1.0);
+	}
+	// the disk's frame: its normal near the pole's direction on the sky, turned 14 degrees about the line of sight and tipped 4
+	// away from the eye (nearly edge-on: the far side's image arches over the shadow, the near side crosses in front of it)
+	float3 up = normalize(float3(0.0, 0.0, 1.0) - bh * bh.z);
+	float3 side = cross(bh, up);
+	float3 n = normalize((up * 0.9703 + side * 0.2419) * 0.9976 + bh * 0.0698);
+	float3 e1 = normalize(cross(n, bh)), e2 = cross(n, e1);
+	float3 x = -bh * D, v = s;
+	float h2 = length_squared(cross(x, v));
+	float4 acc = float4(0.0, 0.0, 0.0, 1.0);
+	float dPrev = dot(x, n);
+	bool escaped = false;
+	for (int i = 0; i < 240; i++) {
+		float r2 = dot(x, x), r = sqrt(r2);
+		if (r < 1.02) break; // through the horizon
+		float dt = clamp(0.1 * r, 0.015, 2.5);
+		v += x * (-1.5 * h2 / (r2 * r2 * r) * 0.5 * dt);
+		float3 xn = x + v * dt;
+		float rn2 = dot(xn, xn), rn = sqrt(rn2);
+		v += xn * (-1.5 * h2 / (rn2 * rn2 * rn) * 0.5 * dt);
+		float dN = dot(xn, n);
+		if ((dPrev < 0.0) != (dN < 0.0)) {
+			float4 e = shadeBhDisk(mix(x, xn, dPrev / (dPrev - dN)), normalize(v), n, e1, e2, t, gain);
+			acc.rgb += acc.a * e.rgb;
+			acc.a *= 1.0 - e.a;
+			if (acc.a < 0.01) break;
+		}
+		x = xn;
+		dPrev = dN;
+		if (rn > 25.0 && dot(x, v) > 0.0) {
+			// on its way out (the eye is at D >= 33, so this is after the closest approach): the rest of the bend in closed form
+			// instead of ~25 more steps. The seam with the weak field outside BMAX stays under 2' (< 1 px at 1440p).
+			float3 vh = normalize(v), xh = x / rn;
+			float cp = dot(xh, vh);
+			float3 perp = vh * cp - xh; // toward the hole, square to the ray
+			float lp = length(perp);
+			if (lp > 1e-5) {
+				float tail = shadeBhWeak(rn * lp, 0.5 - 0.25 * cp * (3.0 - cp * cp));
+				v = vh * cos(tail) + perp * (sin(tail) / lp);
+			}
+			escaped = true;
+			break;
+		}
+	}
+	if (escaped) s = normalize(v);
+	else acc.a = 0.0; // captured, or circling the photon sphere past the step budget: dark
+	return acc;
+}
+// ---- end black hole ----------------------------------------------------------------------------------------------------
+
 // The moon's disc, procedural: maria (low-frequency patches) and craters (bowls with bright rims) on a sphere, lit by the
 // sun from the phase angle (0 full .. pi new) with the Lommel-Seeliger law, plus earthshine on the dark side. md: unit
 // direction to the moon; q: the view direction's offset from it in the moon's tangent frame, in disc radii. Radiance.
@@ -1292,8 +1419,11 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		if (brightness > 0.0) {
 			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
+			// (black hole) lookEm.z its shadow's radius (0 = none): bends st, darkens what lies behind, adds its disk
+			float4 hole = L.lookEm.z > 0.0 ? shadeBlackHole(st, L.lookEm.z, L.lookEm.w, L.clock2.x) : float4(0.0, 0.0, 0.0, 1.0);
 			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
+			behind = behind * hole.a + hole.rgb * night;
 			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
 			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
 			float ext = atmosphere.a * (1.0 - glare);
