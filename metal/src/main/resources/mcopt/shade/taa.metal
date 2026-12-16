@@ -177,8 +177,8 @@ static inline half3 taaCatmullRom(texture2d<half> tex, sampler s, float2 uv, flo
 // (terrain_own.metal soPlantAlpha: 1024 + 32 qx + qy with qx, qy 0..30, i.e. 1024..2014, square-root steps up to 0.02; halves
 // are whole numbers there, so the bound is the last code itself)
 static inline bool taaPlantCode(half a) { return a >= 1023.5h && a <= 2014.0h; }
-// shade_own_fs writes 1.4375 (exact in RGBA16F). Under glass or water the translucent blend (alpha One, 1 - srcA) pulls it
-// towards 1: anything in (1, 1.4375] is ground cover seen through a translucent surface. No other code lies there.
+// shade_own_fs writes 1.4375 (exact in RGBA16F); the range also takes a blend that pulled it towards 1 (translucent terrain
+// writes its own alpha today, so that case does not occur). No other code lies in (1, 1.4375].
 static inline bool taaGroundCode(half a) { return a > 1.004h && a <= 1.4375h; }
 static inline float2 taaPlantStep(half a) {
 	float code = float(a) - 1024.0;

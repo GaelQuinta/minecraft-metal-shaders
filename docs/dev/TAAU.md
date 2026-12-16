@@ -596,8 +596,9 @@ extra varying and the resolve's few added reads not measured yet.
 Wildflowers, pink petals and leaf litter (and their stems) are flat, sub-pixel detail at 10-30 blocks: the jitter shows
 and hides them, and the global `taa.flickerHold` that holds them costs ~7 % sharpness everywhere. `ShadeFoliage` class 7
 marks their sprites (by name, and through the blocks' models for resource packs); they stay still and keep their lighting.
-Within the foliage lookup range (48 blocks) the cutout pass writes scene alpha 1.4375; the translucent blend (glass,
-water) pulls it towards 1, so the resolve takes (1, 1.4375] as ground cover. Only the nearest depth tap can claim the
+Within the foliage lookup range (48 blocks) the cutout pass writes scene alpha 1.4375 and the resolve takes (1, 1.4375]
+as ground cover. Translucent terrain (glass, water) writes its own alpha into the RGBA16F scene, so ground cover seen
+through it is not tagged and keeps the plain resolve. Only the nearest depth tap can claim the
 pixel, and particle coverage cancels it. The resolve then uses the greater of `taa.flickerHold` and `taa.groundHold`,
 whole below `groundFullPx` of motion a frame and gone from `groundZeroPx`: a sub-pixel drift (a crouch's eye easing, the
 end of a stop) keeps it, a real turn or walk drops it, since a held history would smear there.

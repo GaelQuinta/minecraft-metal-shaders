@@ -216,7 +216,9 @@ int mcl_seam_taa_history(Ctx *ctx, Enc *enc, id<MTLTexture> color, int r0, int r
 // attachment, or no pipeline); err gets the reason once.
 int mcl_seam_tile(LodSeam *s, Enc *enc, const void *frame, int frameLength, char *err, int errCap) {
 	id<MTLRenderCommandEncoder> r = enc->render;
-	if (!r || enc->colorCount != 1 || !enc->colors[0] || !s->tileFn) return -1;
+	// (a second R8 colour is the TAA's particle mask: the tile function only touches colour 0)
+	bool maskOnly = enc->colorCount == 2 && enc->colors[1] && enc->colors[1].pixelFormat == MTLPixelFormatR8Unorm;
+	if (!r || (enc->colorCount != 1 && !maskOnly) || !enc->colors[0] || !s->tileFn) return -1;
 	id<MTLTexture> color = enc->colors[0];
 	int made = 0;
 	@autoreleasepool {

@@ -1384,7 +1384,9 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 		}
 		int hdrT = enc->colorCount > 0 && enc->colors[0]
 			&& (enc->colors[0].pixelFormat == MTLPixelFormatRGBA16Float || enc->colors[0].pixelFormat == MTLPixelFormatRG11B10Float);
-		int usable = cpreHas && (cutout & 15) == 1 && enc->colorCount == 4 && hdrT == w->shadeHdrLib;
+		// (four: the path tracer's capture; a fifth R8 is the TAA's particle mask)
+		int guides = enc->colorCount == 4 || (enc->colorCount == 5 && enc->colors[4] && enc->colors[4].pixelFormat == MTLPixelFormatR8Unorm);
+		int usable = cpreHas && (cutout & 15) == 1 && guides && hdrT == w->shadeHdrLib;
 		if ((cutout & OWN_K_CPRE) && usable && !ownPipeline(w, enc, cutout, err, errCap)) {
 			fprintf(stderr, "mcopt-own: no pipeline for the cutout's depth pre-pass (%s): cutout is drawn alpha-tested\n", err && errCap > 0 ? err : "");
 			if (err && errCap > 0) err[0] = 0;

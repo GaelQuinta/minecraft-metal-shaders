@@ -1851,8 +1851,9 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	// the second vertex fetch; the per-quad test below fetched it for every vertex, shadow pass included, and cost fps. A
 	// shortened shadow caster goes on: its low-sun shortening applies at any distance)
 	if (dv >= 50.0 && shorten == 0.0) return float3(0);
+	// (fade reaches 0 only past 48 blocks, inside the 46..50 band that the per-quad test below decides: a corner past 48 of a
+	// quad whose centre is nearer keeps its marker and just doesn't move)
 	float fade = 1.0 - smoothstep(24.0, 48.0, dv);
-	if (fade <= 0.0 && shorten == 0.0) return float3(0);
 	Vtx o = ownFetch(vi ^ 2u, arenaRaw);
 	// (TAA) still or not decided per quad, from its centre: a plant quad across the 48-block line with some corners marked and
 	// some not blended its alpha marker (5) with 1 into the leaf and non-foliage bands (a ring of grass read as leaves there)
