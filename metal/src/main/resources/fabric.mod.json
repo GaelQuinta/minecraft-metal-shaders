@@ -6,6 +6,7 @@
 	"description": "Native Apple Metal rendering backend (mcopt) with native Metal shaders: shadows, volumetric clouds, god rays, reflective water, HDR.",
 	"contact": { "sources": "https://github.com/GaelQuinta/minecraft-metal-shaders" },
 	"license": ["Apache-2.0"],
+	"icon": "assets/mcopt-metal/icon.png",
 	"authors": ["Noah Dunnagan", "Gael Quintanilla"],
 	"environment": "client",
 	"entrypoints": { "preLaunch": ["mcopt.metal.Preload"] },

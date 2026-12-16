@@ -1,3 +1,5 @@
+<img src="media/logo/metal-shaders-logo-512.png" alt="Metal Shaders logo" width="112" align="right">
+
 # Metal Shaders
 
 **Native Metal shaders for Minecraft: Java Edition on Apple Silicon Macs.** Real-time shadows, volumetric clouds, god rays,
@@ -263,7 +265,8 @@ by Noah Dunnagan, so a star on his repo is a nice thank-you too.
   sixthsurge, from its MIT-licensed snapshot `26c2906e` (`LICENSES/MIT-Photon.txt`). Other techniques credited in
   `NOTICE` (SE Natural Bloom, MJP's Catmull-Rom, public papers). No code from Complementary, BSL or SEUS: those were only studied.
 - Distant Horizons is LGPL and is not included; install it separately.
-- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (cave lighting, gem sparkles, moonlight reflections, glowing ores, DH TAA stability & Custom preset, water fixes), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@bmachek](https://github.com/bmachek) (Minecraft 26.4 port & mixin checker), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), and [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (LabPBR screen-space reflections, DH TAA & PBR foliage improvements, testing and feedback).
+- **Project logo & mod icon:** designed by [@aaravchour](https://github.com/aaravchour) (PR #160).
+- **Community contributors:** huge thanks to [@andreaselias](https://github.com/andreaselias) (CORTAO AO, SSGI, Toksvig labPBR mips, cave lighting, gem sparkles, moonlight reflections, glowing ores, rainbow & DH improvements, water fixes), [@HuthLiam](https://github.com/HuthLiam) (hardware path-traced GI), [@bmachek](https://github.com/bmachek) (Minecraft 26.4 port, PTGI cutout pre-pass & mixin checker), [@Psipheron](https://github.com/Psipheron) (volumetric fog, painterly sky, Fantasy preset), [@Carmenpaca-droid](https://github.com/Carmenpaca-droid) (cirrus intortus, high-sheet clouds, daily weather, LabPBR SSR, DH TAA & PBR foliage improvements, testing and feedback), [@fatyzzz](https://github.com/fatyzzz) (lava, emissive & Nether portal colour preservation), [@ChocolatePapi](https://github.com/ChocolatePapi) (Ultra water edge reflections fix), and [@aaravchour](https://github.com/aaravchour) (project logo & mod icon, 26.4 install dialog).
 - Shader code and the harness: Apache-2.0. Not affiliated with Mojang or Microsoft.
 
 Made by Gael Quintanilla, with Claude (Anthropic) writing most of the code.
