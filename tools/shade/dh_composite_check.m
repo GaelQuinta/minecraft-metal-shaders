@@ -57,7 +57,7 @@ int main(int argc, const char **argv) {
 		MTLRegion one = MTLRegionMake2D(0, 0, 1, 1);
 		uint8_t pixel[] = {128, 128, 128, 0}; // even alpha-zero water owns a ray when DH AA is off
 		// Identity grade and Lottes x / (1 + x/2): middle grey decodes to a known radiance.
-		float look[324] = {0};
+		float look[332] = {0};
 		for (int i = 0; i < 3; i++) look[368/4+i] = look[912/4+5*i] = look[960/4+5*i] = 1;
 		look[384/4] = look[388/4] = look[396/4] = look[412/4] = 1;
 		look[392/4] = 0.5;
