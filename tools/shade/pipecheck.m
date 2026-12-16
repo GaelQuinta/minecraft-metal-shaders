@@ -2,7 +2,7 @@
 // (http://www.apache.org/licenses/LICENSE-2.0). Dev tool for mcopt native shading, not part of the mod.
 // pipecheck LAYOUT VS.metal FS.metal [VENTRY FENTRY]   |   pipecheck compile FILE.metal
 // Compiles both stages like mcopt (MSL 3.0, fast math) and builds a real MTLRenderPipelineState with mcopt's vertex
-// layout for LAYOUT (sodium | none | pos | postex | postexcolor | poscolor | lut | mrt), RGBA8Unorm color + Depth32Float (lut: RGBA16Float only; mrt: + RG11B10Float, no depth). Prints OK or the error.
+// layout for LAYOUT (sodium | none | pos | postex | postexcolor | poscolor | dh33 | dh34 | lut | mrt), RGBA8Unorm color + Depth32Float (lut: RGBA16Float only; mrt: + RG11B10Float, no depth). Prints OK or the error.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -54,6 +54,20 @@ int main(int argc, const char **argv) {
 			vd.layouts[27].stride = 16;
 			vd.attributes[0].bufferIndex = 27; vd.attributes[0].format = MTLVertexFormatFloat3;
 			vd.attributes[1].bufferIndex = 27; vd.attributes[1].offset = 12; vd.attributes[1].format = MTLVertexFormatUChar4Normalized;
+		} else if ([layout isEqualToString:@"dh33"] || [layout isEqualToString:@"dh34"]) {
+			// Same two layouts as MetalPipeline.dhTerrainLayout.
+			BOOL model = [layout isEqualToString:@"dh34"];
+			MTLVertexFormat legacy[] = {MTLVertexFormatUShort3, MTLVertexFormatUShort, MTLVertexFormatUChar4Normalized,
+				MTLVertexFormatUChar, MTLVertexFormatUChar, MTLVertexFormatUShort};
+			MTLVertexFormat current[] = {MTLVertexFormatUShort4, MTLVertexFormatUChar4Normalized,
+				MTLVertexFormatUChar4, MTLVertexFormatUChar4, MTLVertexFormatUChar4};
+			int offsets[] = {0,6,8,12,13,14};
+			vd.layouts[27].stride = model ? 24 : 16;
+			for (int i = 0; i < (model ? 5 : 6); i++) {
+				vd.attributes[i].bufferIndex = 27;
+				vd.attributes[i].offset = model ? (i ? 4*i+4 : 0) : offsets[i];
+				vd.attributes[i].format = model ? current[i] : legacy[i];
+			}
 		} else if ([layout isEqualToString:@"auto"]) {
 			// the game's own vertex formats (entities, items, particles): every stage_in attribute in buffer 27, packed
 			int off = 0;
@@ -79,6 +93,10 @@ int main(int argc, const char **argv) {
 		if (useVd) pd.vertexDescriptor = vd;
 		BOOL lut = [layout isEqualToString:@"lut"], mrt = [layout isEqualToString:@"mrt"];
 		pd.colorAttachments[0].pixelFormat = lut || getenv("PIPECHECK_HDR") ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+		if (getenv("PIPECHECK_DH_AO")) {
+			pd.colorAttachments[1].pixelFormat = MTLPixelFormatR32Float;
+			if (!atoi(getenv("PIPECHECK_DH_AO"))) pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
+		}
 		if (mrt) pd.colorAttachments[1].pixelFormat = (getenv("PIPECHECK_FULL_HDR") ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG11B10Float); // the XDR final pass: main + excess, no depth
 		if (!lut && !mrt) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
 		NSError *e = nil;

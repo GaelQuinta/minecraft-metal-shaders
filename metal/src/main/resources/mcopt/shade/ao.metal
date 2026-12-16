@@ -20,6 +20,37 @@ vertex float4 ao_vs(uint id [[vertex_id]]) {
 	return float4(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0, 0.0, 1.0);
 }
 
+#ifdef CORTAO_DH
+constant float aoFadeStart = 144.0, aoFadeEnd = 224.0;
+#else
+constant float aoFadeStart = 96.0, aoFadeEnd = 128.0;
+#endif
+
+static inline bool ssgiOnly(constant AoParams &a) {
+	return (uint(a.sampling.z) & (1u << 21)) != 0u;
+}
+
+// Solid draws over the DH composite, regardless of which mesh was closer. Apply that same
+// ownership rule at the receiver AND at every tap used to reconstruct the normal.
+struct AoDepth {
+	depth2d<float> world;
+#ifdef CORTAO_DH
+	texture2d<float> dh;
+#endif
+};
+
+static inline float aoZ(AoDepth depth, uint2 q, float base, float scale) {
+	float d = depth.world.read(q);
+	if (d <= 0.0) {
+#ifdef CORTAO_DH
+		float z = depth.dh.read(q).r; // vanilla clip w, independent of DH's near/far
+		if (z > 0.0) return z;
+#endif
+		return 1e5;
+	}
+	return 1.0 / max(base + d * scale, 1e-5);
+}
+
 // The eye-relative ray for unit clip w is affine in pixel coordinates, even with view bobbing.
 // Keep depth reconstruction in float. Reversed-Z sky is out of range for every horizon search.
 struct AoPlane {
@@ -30,34 +61,32 @@ struct AoPlane {
 	int2 pixel, end;
 };
 
-static inline float3 aoDelta(depth2d<float> depth, thread const AoPlane &p, int2 offset) {
+static inline float3 aoDelta(AoDepth depth, thread const AoPlane &p, int2 offset) {
 	int2 q = p.pixel + offset;
-	float d = depth.read(uint2(clamp(q, int2(0), p.end)));
 	float2 step = float2(offset);
-	float z = 1.0 / max(p.reciprocal.x + dot(p.reciprocal.yz, step) + d * p.depthScale, 1e-5);
+	float z = aoZ(depth, uint2(clamp(q, int2(0), p.end)), p.reciprocal.x + dot(p.reciprocal.yz, step), p.depthScale);
 	return p.ray * (z - p.z) + (step.x * p.dx + step.y * p.dy) * z;
 }
 
-static inline float3 aoDerivative(depth2d<float> depth, thread const AoPlane &p, int2 axis) {
+static inline float3 aoDerivative(AoDepth depth, thread const AoPlane &p, int2 axis) {
 	float3 a = aoDelta(depth, p, axis), b = -aoDelta(depth, p, -axis);
 	return dot(a, a) < dot(b, b) ? a : b;
 }
 
-static inline bool aoPlane(uint2 pos, constant AoParams &a, depth2d<float> depth, thread AoPlane &p) {
+static inline bool aoPlane(uint2 pos, constant AoParams &a, AoDepth depth, thread AoPlane &p) {
 	p.end = int2(a.size.xy) - 1;
 	int2 origin = int2(pos) * 2;
 	// The prepass extends past the live rectangle. Return an empty surface there even after DRS shrinks.
 	if (any(origin > p.end)) return false;
 	p.pixel = min(origin + 1, p.end);
-	float d = depth.read(uint2(p.pixel));
-	if (d <= 0.0) return false;
 	float2 scale = 2.0 / a.size.xy;
 	float2 ndc = (float2(p.pixel) + 0.5) * scale - 1.0;
 	float4 base = a.inverseVP * float4(ndc, 0.0, 1.0);
 	p.depthScale = a.inverseVP[2].w;
-	p.z = 1.0 / max(base.w + d * p.depthScale, 1e-5);
+	p.z = aoZ(depth, uint2(p.pixel), base.w, p.depthScale);
 	// A rejected pixel also skips eye reconstruction in cortao_fs (packed surface = 0).
-	if (p.z > 128.0 || abs(p.depthScale) < 1e-8) return false;
+	// Keep emitters within one maximum ray plus the hit tolerance of the last bounce receiver.
+	if (p.z > (ssgiOnly(a) ? 80.0 + 6.0 + 0.2 : aoFadeEnd) || abs(p.depthScale) < 1e-8) return false;
 	p.eye = a.inverseVP[2].xyz / p.depthScale;
 	p.ray = base.xyz - base.w * p.eye;
 	p.reciprocal = float3(base.w, a.inverseVP[0].w * scale.x, a.inverseVP[1].w * scale.y);
@@ -66,7 +95,7 @@ static inline bool aoPlane(uint2 pos, constant AoParams &a, depth2d<float> depth
 	return true;
 }
 
-static inline float3 aoNormal(depth2d<float> depth, thread const AoPlane &p) {
+static inline float3 aoNormal(AoDepth depth, thread const AoPlane &p) {
 	float3 view = -normalize(p.ray);
 	float3 n = cross(aoDerivative(depth, p, int2(1, 0)), aoDerivative(depth, p, int2(0, 1)));
 	n *= rsqrt(max(dot(n, n), 1e-24));
@@ -77,7 +106,7 @@ static inline float3 aoNormal(depth2d<float> depth, thread const AoPlane &p) {
 
 // Accumulate physical visibility. Artistic strength belongs to the lighting reader, after averaging.
 static inline half2 aoHistory(constant AoParams &a, texture2d<half> previous, float3 world, float z, float loss) {
-	float visibility = saturate(1.0 - loss * (1.0 - smoothstep(96.0, 128.0, z)));
+	float visibility = saturate(1.0 - loss * (1.0 - smoothstep(aoFadeStart, aoFadeEnd, z)));
 	if (a.size.z > 0.0) {
 		float4 clip = a.previousVP * float4(world, 1.0);
 		float2 uv = clip.xy / max(clip.w, 1e-5) * 0.5 + 0.5;

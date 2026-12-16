@@ -50,7 +50,7 @@ final class ShadeNative {
 	private static final MethodHandle BUFFER = fn("mc_shade_buffer", false, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle PASS = fn("mc_shade_pass", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle AO_TEXTURE = fn("mc_shade_ao_texture", false, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT);
-	private static final MethodHandle AO = fn("mc_shade_ao", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+	private static final MethodHandle AO = fn("mc_shade_ao", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
 		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle PASS_PLAIN = fn("mc_shade_pass_plain", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle EXPOSURE_RUN = fn("mc_shade_exposure_run", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
@@ -109,10 +109,10 @@ final class ShadeNative {
 			throw rethrow(t);
 		}
 	}
-	static int ao(long enc, long pipeline, long target, long scene, long depth, long history, long pre, long data, long bake, long table,
+	static int ao(long enc, long pipeline, long target, long scene, long depth, long dhDepth, long history, long pre, long data, long bake, long table,
 			long light, long previousLight, long filter, long filtered, long params, int size) {
 		try {
-			return (int) AO.invokeExact(enc, pipeline, target, scene, depth, history, pre, data, bake, table,
+			return (int) AO.invokeExact(enc, pipeline, target, scene, depth, dhDepth, history, pre, data, bake, table,
 				light, previousLight, filter, filtered, params, size);
 		} catch (Throwable t) {
 			throw rethrow(t);

@@ -199,7 +199,11 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 // rounding. A second shadeLit2 call slowed every DH pixel even with the key off (16.8 -> 10.9 ms a frame at a shore
 // over DH land, M1 Max, 2560x1440 at 0.8, docs/dev/DH.md).
 static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, constant ShadeFrame &f, constant ShadeLook &L,
+#ifdef SHADE_AO
+		float look2Near, ShadeAoLight aoLight) {
+#else
 		float look2Near) {
+#endif
 	bool v2 = shadeFeature(L, SHADE_FEATURE_LIGHT_V2);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nlUp = half(Ld.y), nlBlade = half(float(0.707h) * (Ld.x + Ld.z));
@@ -234,6 +238,16 @@ static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, c
 		ambient *= half3(0.35h, 0.62h, 0.8h);
 		fill *= half3(0.3h, 0.55h, 0.7h);
 	}
+#ifdef SHADE_AO
+	// The ground already includes the attenuated torch. Only the blade's ambient and fill deltas need AO.
+	ambient *= aoLight.visibility;
+	fill *= aoLight.visibility;
+#ifdef SHADE_SSGI
+	// Both normals receive the same bounce RGB. Only the unreplaced share of warm fill differs.
+	half hit = aoLight.bounceLight.a;
+	fill *= 1.0h - min(min(half(L.dimTint.x), 1.0h) * hit, 0.95h);
+#endif
+#endif
 	float3 lit = ground + float3(albedo) * float3(direct + ambient + fill);
 	if (v2) {
 		// The up face's factor is 1. Thin blades skip the look's extra side darkening.
@@ -245,7 +259,20 @@ static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, c
 	return max(lit, float3(0.0));
 }
 
-fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
+#ifdef SHADE_AO
+// The existing depth test and discards select the visible opaque fragment. Store its linear
+// depth in the same units as the AO history, without touching DH's colour, alpha or D32.
+struct DhResult {
+	float4 color [[color(0)]];
+	float z [[color(1)]];
+};
+#define DH_RESULT(c) DhResult{c, viewZ}
+#else
+#define DhResult float4
+#define DH_RESULT(c) c
+#endif
+
+fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
                       texture2d<float> atlas [[texture(MCOPT_SLOT_uBlockAtlas)]], sampler atlasSmplr [[sampler(MCOPT_SLOT_uBlockAtlas)]],
                       constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
                       constant ShadeResources &sr [[buffer(19)]], texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
@@ -264,6 +291,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half2 light = half2(half(l >> 4), half(l & 15u)) / 15.0h; // x block light, y sky light, 0..1
 #endif
 	float3 p = in.p;
+#ifdef SHADE_AO
+	float viewZ = (sf.viewProj * float4(p, 1.0)).w;
+#endif
 	float d = length(p);
 	// the tile's mip gradients, before any discard (the whole 2x2 quad takes part), as at native resolution under TAAU
 	// (cameraBlock.w: the render scale, mip bias log2(scale), like Sodium's terrain)
@@ -304,18 +334,18 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// the game's lightmap at those levels (u = block light, v = sky light, texel centres), as DH draws it
 		float3 v = float3(srgb) * lightMap.sample(lightMapSmplr, (float2(light) * 15.0 + 0.5) / 16.0, level(0.0)).rgb;
 		float fa = saturate((d - sf.fogRange.x) / max(sf.fogRange.y - sf.fogRange.x, 1.0)) * sf.fogColor.a;
-		return float4(mix(v, sf.fogColor.rgb, fa), in.color.a);
+		return DH_RESULT(float4(mix(v, sf.fogColor.rgb, fa), in.color.a));
 	}
 	half3 n = dhNormal(face);
 	half block = light.x, sky = light.y;
 	half3 albedo = shadeToLinear(srgb);
 	uint mat = in.pk >> 28; // DH material (dh_terrain.vs)
-	if (shadeDh(sl, SHADE_DH_FACES)) return float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0);
+	if (shadeDh(sl, SHADE_DH_FACES)) return DH_RESULT(float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0));
 	if (shadeDh(sl, SHADE_DH_COVERAGE)) {
 #ifdef SHADE_DH_TRANSLUCENT
-		return float4(0.0, 0.9, 0.9, 1.0);
+		return DH_RESULT(float4(0.0, 0.9, 0.9, 1.0));
 #else
-		return float4(0.9, 0.0, 0.9, 1.0);
+		return DH_RESULT(float4(0.9, 0.0, 0.9, 1.0));
 #endif
 	}
 	bool overworld = sf.flags.x == SHADE_DIM_OVERWORLD;
@@ -378,7 +408,17 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #endif
 		// Water uses the same white receiver as terrain_own.metal; absorption supplies its colour below.
 		half3 receiver = water ? half3(1.0h) : albedo;
+#ifdef SHADE_AO
+		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr, viewZ);
+		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), p,
+			0.0h, false, aoLight.visibility, aoLight.blockVisibility
+#ifdef SHADE_SSGI
+			, aoLight.bounceLight
+#endif
+			);
+#else
 		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), water ? float3(0.0) : p);
+#endif
 #ifndef SHADE_DH_TRANSLUCENT
 		// DH folds short grass into the colour of the block under it. Those tops arrive as UNKNOWN (0)
 		// alongside bare GRASS (13). Use the crossed plant's light in the middle of each such green cell.
@@ -388,7 +428,11 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 			if (green > 0.0h) {
 				float2 q = fract(in.cell) - 0.5;
 				float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
+#ifdef SHADE_AO
+				float3 grass = dhGrassLight(radiance, albedo, sky, shadow, sf, sl, shadeLook2Near(p, sl), aoLight);
+#else
 				float3 grass = dhGrassLight(radiance, albedo, sky, shadow, sf, sl, shadeLook2Near(p, sl));
+#endif
 				radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
 			}
 		}
@@ -460,5 +504,5 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #ifdef SHADE_DH_TRANSLUCENT
 	if (any(bedWeight > 0.0002)) c = mix(c, shadeLdrToHdr(bed.rgb, sl), bedWeight);
 #endif
-	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha);
+	return DH_RESULT(float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha));
 }

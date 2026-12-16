@@ -430,6 +430,59 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 	return hue * (edge * near * gate * lightK * strength * 0.30);
 }
 
+#ifdef SHADE_AO
+// Both opaque meshes use exactly the same history, depth rejection and lighting weights.
+struct ShadeAoLight {
+	half visibility, blockVisibility;
+#ifdef SHADE_SSGI
+	half4 bounceLight;
+#endif
+};
+
+static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeResources &sr, float dhZ = 0.0) {
+	// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
+	uint packedScale = uint(sl.bounce.w);
+	half visibility = 1.0h, blockVisibility = 1.0h;
+#ifdef SHADE_SSGI
+	half4 bounceLight = 0.0h;
+	bool inRange = dhZ < 80.0 || (sl.dimTint.y > 0.0 && dhZ < 224.0);
+#else
+	bool inRange = dhZ < 224.0;
+#endif
+	if (packedScale != 0 && inRange) {
+		float4 prev = sf.prevViewProj * float4(p, 1.0);
+		float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
+		float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
+		float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
+		float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
+		constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
+		half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
+		if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
+#ifdef SHADE_SSGI
+			&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
+#endif
+			) {
+			// A power curve preserves the gradient into a crease. The signed colour correction
+			// and the torch it corrects must share exactly the same block-light attenuation.
+			visibility = pow(saturate(ao.r), half(sl.dimTint.y));
+			blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
+		}
+#ifdef SHADE_SSGI
+		if (dhZ < 80.0) {
+			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
+				bounceLight = ssgiSample;
+		}
+#endif
+	}
+	return {visibility, blockVisibility
+#ifdef SHADE_SSGI
+		, bounceLight
+#endif
+	};
+}
+#endif
+
 // (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
 //
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
