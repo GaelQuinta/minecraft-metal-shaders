@@ -1187,16 +1187,15 @@ static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	return mix(early, band.rgb * tint * dust, night);
 }
 
-// ---- (black hole) a Schwarzschild black hole among the stars (mcopt.shade.blackHole; docs/dev/BLACKHOLE.md) ---------------
-// Opt-in, night only. It sits at a fixed point of star space, so it wheels with the stars, 50 degrees from the moon (which
-// always stands at -x there). Units: the Schwarzschild radius is 1. The eye is at distance D, chosen so the shadow (the
-// critical impact parameter 3 sqrt(3) / 2) has the angular radius the player picked (ShadeLook.lookEm.z). Near it each view ray
-// is traced through the curved space (the null geodesic's x'' = -3/2 h^2 x / r^5, leapfrog, steps in proportion to r, out to
-// r = 25), and it picks up a thin accretion disk wherever it crosses the disk's plane: the direct image across the shadow, and
-// the far side's image lensed over the top and under the bottom, plus the thin photon rings inside. The disk's light is a thin-disk
-// temperature profile, with Doppler beaming (one side brighter) and gravitational redshift. Farther out, the bend has its
-// weak-field closed form, so the stars and the Milky Way are lensed into the Einstein ring without a trace.
-constant float3 SHADE_BH_DIR = float3(-0.6400, -0.4000, 0.6560); // unit, star space (x toward the sun, z its path's pole)
+// ---- (black hole) a Schwarzschild black hole (mcopt.shade.blackHole; docs/dev/BLACKHOLE.md) --------------------------------
+// Opt-in, in the End: the dead star behind the End's eclipse (its key light, shade_dims.metal shadeEndSky) becomes a black
+// hole. Units: the Schwarzschild radius is 1. The eye is at distance D, chosen so the shadow (the critical impact parameter 3
+// sqrt(3) / 2) has the angular radius the player picked (ShadeLook.lookEm.z). Near it each view ray is traced through the
+// curved space (the null geodesic's x'' = -3/2 h^2 x / r^5, leapfrog, steps in proportion to r, out to r = 25), and it picks up
+// a thin accretion disk wherever it crosses the disk's plane: the direct image across the shadow, and the far side's image
+// lensed over the top and under the bottom, plus the thin photon rings inside. The disk's light is a thin-disk temperature
+// profile, with Doppler beaming (one side brighter) and gravitational redshift. Farther out, the bend has its weak-field closed
+// form, so the sky behind (the End's stars, nebula and beams) is lensed into the Einstein ring without a trace.
 
 // Value noise on a lattice that wraps every `period` cells in x (the disk's angle).
 static inline float shadeBhNoise(float2 p, int period) {
@@ -1246,11 +1245,11 @@ static inline float shadeBhWeak(float b, float share) {
 	return share * (2.0 + (2.9452 + 5.3333 / b) / b) / b;
 }
 
-// s: a unit view direction in star space, changed to the direction the bent ray leaves for (what the stars and the Milky Way
-// are looked up along). Returns rgb the disk's light along the ray, a the share of what lies behind that still reaches the eye
-// (0 inside the shadow). shadowR: the shadow's angular radius (rad); gain: the disk's brightness; t: the sky's clock (s).
-static float4 shadeBlackHole(thread float3 &s, float shadowR, float gain, float t) {
-	float3 bh = SHADE_BH_DIR;
+// s: a unit view direction, changed to the direction the bent ray leaves for (what the sky behind is looked up along). bh: the
+// unit direction to the hole; upRef: the direction the disk's normal leans toward (not along bh). Returns rgb the disk's light
+// along the ray, a the share of what lies behind that still reaches the eye (0 inside the shadow). shadowR: the shadow's
+// angular radius (rad); gain: the disk's brightness; t: the sky's clock (s).
+static float4 shadeBlackHole(thread float3 &s, float3 bh, float3 upRef, float shadowR, float gain, float t) {
 	float D = 2.598076 / tan(shadowR);
 	float c = dot(s, bh);
 	float b = D * sqrt(max(1.0 - c * c, 0.0)); // the ray's impact parameter
@@ -1265,9 +1264,9 @@ static float4 shadeBlackHole(thread float3 &s, float shadowR, float gain, float 
 		}
 		return float4(0.0, 0.0, 0.0, 1.0);
 	}
-	// the disk's frame: its normal near the pole's direction on the sky, turned 14 degrees about the line of sight and tipped 4
+	// the disk's frame: its normal near upRef's direction on the sky, turned 14 degrees about the line of sight and tipped 4
 	// away from the eye (nearly edge-on: the far side's image arches over the shadow, the near side crosses in front of it)
-	float3 up = normalize(float3(0.0, 0.0, 1.0) - bh * bh.z);
+	float3 up = normalize(upRef - bh * dot(upRef, bh));
 	float3 side = cross(bh, up);
 	float3 n = normalize((up * 0.9703 + side * 0.2419) * 0.9976 + bh * 0.0698);
 	float3 e1 = normalize(cross(n, bh)), e2 = cross(n, e1);
@@ -1419,11 +1418,8 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		if (brightness > 0.0) {
 			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
-			// (black hole) lookEm.z its shadow's radius (0 = none): bends st, darkens what lies behind, adds its disk
-			float4 hole = L.lookEm.z > 0.0 ? shadeBlackHole(st, L.lookEm.z, L.lookEm.w, L.clock2.x) : float4(0.0, 0.0, 0.0, 1.0);
 			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
-			behind = behind * hole.a + hole.rgb * night;
 			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
 			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
 			float ext = atmosphere.a * (1.0 - glare);

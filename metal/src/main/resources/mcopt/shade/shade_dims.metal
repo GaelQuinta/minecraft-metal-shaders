@@ -206,6 +206,13 @@ static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame
 // multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
 // island, brightening with the End flash. Pre-exposure radiance.
 static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle) {
+	// (black hole, mcopt.shade.blackHole; ShadeLook.lookEm.z its shadow's radius, 0 = the eclipse) the dead star is a black hole:
+	// everything here lies behind it (no air in the End), so the whole sky is looked up along the bent ray. Its disk is scaled
+	// with the beams' colour, as the End flash is: it follows the End sky's brightness and exposure (about twice the
+	// eclipse rim it replaces)
+	float4 hole = float4(0.0, 0.0, 0.0, 1.0);
+	bool blackHole = L.lookEm.z > 0.0;
+	if (blackHole) hole = shadeBlackHole(dir, f.lightDirWorld.xyz, float3(0.0, 1.0, 0.0), L.lookEm.z, L.lookEm.w, L.clock2.x);
 	float y = clamp(dir.y, -1.0, 1.0);
 	float e = asin(y);
 	float3 sky = shadeEndGradient(y, f);
@@ -243,6 +250,7 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 		float c = saturate(dot(dir, L.flash.xyz));
 		sky += float3(0.55, 0.7, 1.0) * (flash * (pow(c, 96.0) * 14.0 + pow(c, 6.0) * 0.5)) * length(f.horizon[4].rgb);
 	}
+	if (blackHole) return sky * hole.a + hole.rgb * (1.5 * length(f.horizon[4].rgb));
 	return shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
 }
 

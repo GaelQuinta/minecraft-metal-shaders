@@ -485,7 +485,7 @@ public final class ShadeLook {
 
 	/**
 	 * (black hole) mcopt.shade.blackHole, read live: off, small or large. The shadow's angular radius in radians (2 and 4 degrees),
-	 * 0 = none: the sky then skips it with one compare (shade_m2.metal shadeBlackHole; docs/dev/BLACKHOLE.md).
+	 * 0 = none: the End sky keeps its eclipse (shade_dims.metal shadeEndSky, shade_m2.metal shadeBlackHole; docs/dev/BLACKHOLE.md).
 	 */
 	static float blackHoleRadius() {
 		return switch (Live.s("mcopt.shade.blackHole", "off")) {

@@ -1,23 +1,27 @@
 # Black hole (mcopt.shade.blackHole)
 
-An opt-in Schwarzschild black hole among the stars, with a thin accretion disk and the light it bends: the shadow, the
-far side of the disk lensed over the top and under the bottom, the photon rings, and the stars and the Milky Way pulled
-into an Einstein ring. Night only, like the stars. **Off by default** (Night sky page: *Black hole* Off / Small / Large,
-*Disk brightness*).
+An opt-in Schwarzschild black hole in the End. The dead star behind the End's eclipse (its key light, 55° up) becomes a
+black hole, with a thin accretion disk and the light it bends: the shadow, the far side of the disk lensed over the top and
+under the bottom, the photon rings, and the End's stars, nebula and beams pulled into an Einstein ring. **Off by default**
+(Nether and End page: *Black hole* Off / Small / Large, *Disk brightness*). With it off, the End keeps its eclipse.
+
+It first lived in the overworld's night sky. It moved to the End after review (#161): with no air and no day, the End
+always shows it, and its dark star was already a black disc.
 
 ## Where it lives
 
 - `shade_m2.metal`, between `// ---- (black hole)` and `// ---- end black hole`: `shadeBlackHole` (the trace),
   `shadeBhDisk` (the disk's light), `shadeBhWeak` (the weak-field bend), `shadeBhNoise`.
-- `shadeSkyRadiance2` calls it where the stars and the Milky Way are looked up: it bends the star-space direction they are
-  looked up along, multiplies what lies behind by its transmittance (0 in the shadow) and adds the disk. Everything in front
-  (the atmosphere, the moon, clouds, the rainbow) is drawn as before. Water and glass that reflect the sky through
-  `shadeSkyRadiance2` reflect it too.
+- `shade_dims.metal` `shadeEndSky` calls it first, toward `ShadeFrame.lightDirWorld` (the End's key light,
+  `ShadeDims.endDirection`) with its disk leaning toward world up. The End has no air, so the whole sky (gradient, nebula,
+  stars, beams, the End flash) is looked up along the bent ray. The result is that sky times the hole's transmittance (0 in
+  the shadow) plus the disk, in place of `shadeEndEclipse`. The disk is scaled by 1.5 × |the beams' colour| (`horizon[4]`),
+  as the End flash is: it follows *End sky* and the End's exposure, about twice the eclipse rim it replaces.
+- Both callers of `shadeEndSky` show it: the `end_sky` pipeline, and `shade_end_sky` (the final pass's End sky while vanilla
+  skips the sky during the dragon fight).
 - Settings: `ShadeLook.lookEm.z` = the shadow's angular radius in radians (`ShadeLook.blackHoleRadius`: Small 2°, Large
   4°; 0 = off), `lookEm.w` = `mcopt.shade.user.blackHoleDisk` (1 = as tuned, 0..4). Both lanes were written 0 before, so
   the struct's layout is unchanged.
-- The hole sits at a fixed point of star space, `SHADE_BH_DIR`, 50° from the moon (which always stands at -x there): it
-  wheels with the stars and stands about 40° up at midnight.
 
 ## The model
 
@@ -40,19 +44,22 @@ Schwarzschild radius 1. The eye is at D = (3√3/2) / tan(shadow radius): D = 74
 
 ## Measured
 
-`tools/shade/blackhole/run.sh` runs the real functions (cut out of `shade_m2.metal`) over a test star field. It is not
-the game's sky.
+`tools/shade/blackhole/run.sh` runs the real functions (cut out of `shade_m2.metal`), aimed at the End's key light, over a
+stand-in End sky (the palette's gradient, a test star field and band). It is not the game's End sky.
 
 - **Seam** (traced vs closed form at b = 12.5..14, against an exact trace with dt = 0.004 r): under 2′ for both sizes,
   under a pixel at 1440p. Before the closed form was corrected, it was 13′ to 31′ (4 to 10 px).
-- **Cost**, Apple M5, 3024×1964, 70° vertical field of view, the hole centred, test background off, median of 9:
-  baseline 0.094 ms, Small 0.56 ms, Large 2.10 ms. That's an upper bound for the sky pass: it runs at the render scale's
-  size, and only pixels within ~20° (Large) or ~10° (Small) of the hole trace. Off-screen, the hole costs the one compare.
-- **Not measured in the game**: the brightness against the game's exposure and bloom. `Disk brightness` is there for that.
+- **Cost**, Apple M5 (a laptop: its clocks wander, about ±30 % between rounds), 3024×1964, 70° vertical field of view, the
+  hole centred, test background off. Median of 5 alternated rounds, each a median of 9: baseline (no hole) 0.14 ms, Small
+  1.19 ms, Large 1.76 ms. That's an upper bound for the sky pass: it runs at the render scale's size, and only pixels within
+  ~10° (Small) or ~20° (Large) of the hole trace. Looking away from it costs a few multiplies; with the option off, one
+  compare.
+- **Not measured in the game**: the brightness against the End's exposure and bloom. `Disk brightness` is there for that.
 
 ## Known limits
 
 - The disk's streaks orbit on the sky's clock (`clock2.x`), which wraps every 65536 s (~18 h of play). At the wrap the
   streaks jump once, as the aurora's did before FT2.8. Their speed varies with radius, so there's no wrap-safe period.
-- The moon isn't lensed (it's drawn in front). The hole stays 50° from it, so they never meet.
-- Fixed in star space: every night it rises in the same place.
+- Water's off-screen reflection fallback (`water.metal` `shadeWaterEndSky`) still draws the cheap eclipse there: it has
+  no `ShadeLook`, and per water pixel it skips everything costly. Reflections of on-screen sky show the hole itself.
+- It stands where the End's light is, fixed: the island's shadows fall away from it, as they did from the eclipse.
