@@ -557,7 +557,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	if (useTaaDepth) {
 		half4 td = taaDepth.read(px);
 		float vN = float(td.b), vF = float(td.a);
-		float wN = float(td.g);
+		float wN = float(td.g) < 0.0 ? -1.0 - float(td.g) : float(td.g); // (-1 - g: a moving plant's mark, taa.metal plantLeave)
 		bool nSky = vN > 60000.0;
 		bool fSky = vF > 60000.0;
 		float pz = f.proj[3][2], p2 = f.proj[2][2];

@@ -29,7 +29,7 @@ enum { GI_CAP_FAILED = -1, GI_CAP_IDLE, GI_CAP_ARMED, GI_CAP_CAPTURING, GI_CAP_W
 // once: about 1.5 GB of shared buffers plus three times a frame's largest texture per worker.
 #define GI_CAP_BUDGET (1536ll << 20)
 #define GI_CAP_WORKERS 4
-#define GI_SWAY_BYTES 240 // OWN_SWAY_BYTES in mcown.m
+#define GI_SWAY_BYTES 240 // OWN_SWAY_BYTES' first 240 in mcown.m (the replay needs no plantMotion step)
 
 typedef struct {
 	char directory[1024];

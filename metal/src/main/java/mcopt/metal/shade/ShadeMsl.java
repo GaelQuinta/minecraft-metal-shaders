@@ -384,9 +384,43 @@ public final class ShadeMsl {
 		return colorFormats.length == 1 && colorFormats[0] == ShadeEntity.HAND_FORMAT;
 	}
 
-	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
+	/** The particle mask follows the scene and any GI guides. Keep their indices unchanged. */
+	static int[] withParticleMask(int[] formats) {
+		int[] masked = java.util.Arrays.copyOf(formats, formats.length + 1);
+		masked[formats.length] = ShadeRender.R8;
+		return masked;
+	}
+
+	public static boolean particleFormats(int[] formats) {
+		return (formats.length == 2 || formats.length == 5 && ShadeExperimental.PTGI && ShadePixelGi.captureFormats(formats))
+			&& formats[formats.length - 1] == ShadeRender.R8 && (formats[0] & ~LEAN_MASK) == ShadeConfig.HDR_FORMAT;
+	}
+
+	private static final String PARTICLE_OUTPUT = "// mcopt: particle coverage\n";
+
+	/** Only enable writes on a successfully patched stage, including when entity lighting is off. */
+	public static boolean writesParticleMask(String source) {
+		return source.startsWith(PARTICLE_OUTPUT);
+	}
+
+	// Patch the final HDR stage so both the lit and vanilla paths keep their own cutout and alpha.
+	// The render target takes the maximum across overlapping particles, independently of the scene blend.
+	static String particleFragment(String name, String msl, int slot) {
+		if (ShadeEntity.PIPELINES.getOrDefault(name, -1) != 2) return msl;
+		int out = msl.indexOf("struct main0_out");
+		int end = out < 0 ? -1 : msl.indexOf("};", out);
+		int entry = msl.indexOf(FRAGMENT_ENTRY);
+		if (end < 0 || entry < end || msl.indexOf("return out;", entry) < 0) return msl;
+		Matcher color = COLOR0.matcher(msl).region(out, end);
+		if (!color.find() || msl.substring(out, end).contains("[[color(" + slot + ")]]")) return msl;
+		String coverage = name.equals("minecraft:pipeline/opaque_particle") ? "1.0h" : "half(out." + color.group(1) + ".a)";
+		return PARTICLE_OUTPUT + msl.substring(0, end) + "    half mcoptParticle [[color(" + slot + ")]];\n"
+			+ msl.substring(end, entry) + msl.substring(entry).replace("return out;", "{ out.mcoptParticle = " + coverage + "; return out; }");
+	}
+
+	/** Whether colorFormats are an HDR world target's (scene, optional guides and particle mask). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
+		if (colorFormats.length != 1 && !particleFormats(colorFormats) && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
 		int f = colorFormats[0] & ~LEAN_MASK;
 		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
 	}
@@ -421,7 +455,8 @@ public final class ShadeMsl {
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
 			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
-			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			String hdr = lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			return particleFormats(colorFormats) ? particleFragment(pipelineName, hdr, colorFormats.length - 1) : hdr;
 		}
 
 		@Override
@@ -445,15 +480,25 @@ public final class ShadeMsl {
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
 		int[][] sets = prewarmWorld(name);
-		if (sets == null || !ShadeExperimental.PTGI || !(ShadePathGi.running() || GiWarmUp.prewarmCapture())) return sets;
+		if (sets == null) return null;
+		boolean capture = ShadeExperimental.PTGI && (ShadePathGi.running() || GiWarmUp.prewarmCapture());
+		boolean mask = mcopt.metal.shade.taa.TaaConfig.ENABLED && mcopt.metal.shade.taa.TaaConfig.particleMask();
+		if (!capture && !mask) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
 		// (GiWarmUp.prewarmCapture: also at the start-up reload when path tracing is switched on, so that the first traced
 		// frames do not build these on the render thread: with Metal's cache cold 0.2 to 0.8 s each, 6 to 19 of them.)
 		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
 		for (int[] formats : sets) {
+			boolean hdr = hdrTarget(formats);
+			// both layouts: only some HDR passes (sky, main, solid, the merged DH composite) carry the particle mask
 			expanded.add(formats);
-			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+			if (mask && hdr) expanded.add(withParticleMask(formats));
+			if (hdr && capture) {
+				int[] guides = ShadePixelGi.formats(formats[0]);
+				expanded.add(guides);
+				if (mask) expanded.add(withParticleMask(guides));
+			}
 		}
 		return expanded.toArray(int[][]::new);
 	}
