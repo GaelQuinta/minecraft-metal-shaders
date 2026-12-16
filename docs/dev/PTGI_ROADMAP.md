@@ -1,97 +1,121 @@
 # Path-traced lighting: roadmap
 
-Features in the order they are worth doing, looking ahead to a complete path-traced lighting system. Written on 3 December 2026. Effort is a rough guess. "Unchecked" marks an item whose current state in the code was not confirmed when this was written.
+Where path-traced lighting stands and what is still to do, one row per feature. The item numbers and phases are fixed, so other notes can refer to them. Checked against the code on 14 December 2026.
+
+- What was measured, taken up or set aside: [PTGI_FINDINGS.md](PTGI_FINDINGS.md).
+- How each switch works and how to check it: [PTGI_ISOLATION.md](PTGI_ISOLATION.md).
+- Settings and presets for players: [PTGI.md](PTGI.md#trying-it).
+
+Status words:
+
+- **Preset**: on for players from the preset named and in every preset above it (Performance, Balanced, Quality, Ultra).
+- **Switch**: built and checked offline, off until its `mcopt.shade.ptgi.test.*` property is set.
+- **Part**: some of it is in a preset, the rest is open.
+- **Open**: not started.
+
+"Lamp" in these notes means any placed block that gives light (a torch, a lantern, a glowing block), not only the redstone lamp.
+
+## Where it stands
+
+The four phases list every feature, 20 items in all, in the order they are worth having. They are the map, and their numbers do not change. A phase is finished when none of its rows has anything left under "Still open". None is finished yet; the counts say how far each has come.
+
+| Phase | Items | In a preset | In part | Behind a switch | Not started | Stages that take it further |
+|---|---|---|---|---|---|---|
+| 1: make what exists dependable | 1 to 5 | 2 | 2 | 1 | 0 | 1, 3, 4, 5 |
+| 2: the features people notice | 6 to 11 | 5 | 0 | 1 | 0 | 1, 5 |
+| 3: coverage and scale | 12 to 16 | 1 | 2 | 2 | 0 | 5 |
+| 4: long horizon | 17 to 20 | 0 | 3 | 1 | 0 | 1, 2 |
+| All | 20 | 8 | 7 | 5 | 0 | |
+
+Every item has been started: 8 are on for players, 7 are partly on, and 5 wait behind a switch.
+
+## Next
+
+The stages are the order of work from here, in five steps. A stage is not a phase: each takes up open points of the items it names, wherever they sit in the phases, and no stage finishes a phase alone. Each piece of work becomes an issue before it starts ([CONTRIBUTING.md](../../CONTRIBUTING.md)). A fix for a fault may change a default; new behaviour ships off, behind its own switch.
+
+| Stage | Items | What | Why here | Done when |
+|---|---|---|---|---|
+| 1. Lose no light, measure honestly | 2, 8, 18 | Done: the six known faults are fixed (below), a capture records every switch and all ray flags, and the replay counts the light cache's work for each run. Left: build the shared test world below with fixed routes (a held view, a strafe, a fast turn, a placed light switched on and off), and find the noise band of paired runs | Small, checkable offline, and everything later is judged through them | A light placed in a dark room shows in a rough metal floor within 16 frames (met: in the game it is there in the first shot, under 0.1 s); paired runs agree within a known noise band (open) |
+| 2. Slower Macs | 18 | Hold frame rate waits for the frame to settle after its own change and after arriving (it lowers six things in fourteen seconds at Quality now). First measurements on a base M3 or M4; a default preset by GPU and memory; the frame-time spikes at Ultra | Every number so far is from one M4 Pro | Balanced holds 60 fps on the M4 Pro (1.7 ms away in a village at night); a measured target exists for a base chip |
+| 3. Placed lights and visibility | 3, 4, 5 | For placed lights (torches, lanterns, glowing blocks): keep whether a surface can see a light apart from the light it gives. Skip shadow rays to lights that full blocks hide. Answer a placed or removed light at once, by tracing the same sample with and without it | Most samples of placed lights go to hidden ones, and bounced light lingers for more than a second after one is removed | Trace time falls in scenes with many placed lights; light after a removed one settles in half the time, and walls it does not reach stay steady |
+| 4. Light that stays with the world | 2 | Two replay tests first: the trace time with the scattered ray skipped at every settled full-block receiver, and each receiver's cached light against its own converged light, by distance to a corner. Only if both pass: settled receivers take their indirect light from the light cache | The largest gain on offer, most of it while the view turns. Lamp light read from the cache saved nothing in the game, so this has to earn its place | The first test shows a saving worth the work, and the second shows corners keep their shade |
+| 5. The switches, seen in a world | 4, 6, 9, 13, 14 | Judge shafts, lit translucents, light through leaves, refraction, caustics and light detail in play. Try full-rate glass rays only beside placed lights at Balanced | They pass their checks and have not been judged in play | Each is in a preset or set aside with a reason |
+
+### The faults fixed in stage 1
+
+Six faults were found by reading the code; none had been reported from play. All six are fixed, each with a check that failed before and passes now. In the order a player would notice them:
+
+1. **A light placed in a dark room was slow to show in a rough metal floor, or never did** (item 8; Quality and Ultra). In the game, with a light placed in a sealed dark room over an iron floor, the reflection stood at a third of its strength for half a second and was not all there after three; it is all there in the first shot now.
+2. **A polished tile's reflection bled into a rough tile beside it** (item 8). Neighbours are weighed by how alike their roughness is.
+3. **Hold frame rate could drop a feature that cost nothing** (item 18). A feature whose pass is not running is never dropped, and dropping a mirror counts what goes with it. In the game it still lowers more than the target needs, because it judges the frame too soon after its own changes: that is the first work of stage 2.
+4. **In a held view, about half the settled tiles never refreshed the light cache** (item 2). Every settled tile now refreshes about once in 32 frames, at no measurable cost.
+5. **The daylight share of cached light was off at dawn, at dusk and in rain** (item 2). It agrees with the traced path within 0.002 now.
+6. **Captures did not record every setting.** They do, and the replay follows what each frame ran.
+
+Two more came from play and are fixed with them: the strip of a waving leaf face that slides past its block was left at the raster's light ([leaves](PTGI_ISOLATION.md#waving-leaves-going-dark)), and a walking player's shadow from placed lights restarted more history than its light changed ([shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest)). With that corrected a playtest still found the noise around the moving player not worth it, so lamp shadows that keep up with a moving entity are the option "Fast player shadows", off by default and in no preset.
+
+What each fix measured, and the faults found on the way that are still open: [PTGI_FINDINGS.md](PTGI_FINDINGS.md#known-faults).
 
 ## Phase 1: make what exists dependable
 
 Everything later is judged through the noise floor and the frame budget, so these come first.
 
-| # | Feature | Why here | Effort |
-|---|---|---|---|
-| 1 | In-game timing readout and quality presets | Done: F3 (and the `mcopt.shade.ptgi.showTimings` HUD line) shows each stage's GPU time and which test switches are on, and a Preset row heads the GI page, with levels named after the shader preset's (Performance, Balanced, Quality, Ultra), following it by default. Trace time is one number: what the light memory or bounce reuse adds inside it is measured in the fixtures, not on screen. | Done |
-| 2 | Bounce-light reuse across pixels and frames | The largest remaining visible flaw: light that arrives only by bounce still flickers after a reset. The same idea as the light memory, applied to indirect paths. | Weeks |
-| 3 | Finish the light memory | Ship the light memory and extend it past three lights. Short rays were measured and dropped (`PTGI_ISOLATION.md`). | 1 week |
-| 4 | Denoiser robustness | Newly revealed areas, thin geometry (fences, bars, leaves) and moving lights are where half-resolution tracing shows. Also a specular channel for the compute filter, which item 8 needs. | Weeks |
-| 5 | Trace cost in heavy scenes | The glass and water absorption march costs about 1.6 ms in a water cave, and many-light scenes need to scale. This buys the budget for phase 2. | 1–2 weeks |
+Standing: 2 of 5 in a preset, 2 in part, 1 behind a switch.
 
-In the game, the first light memory added small flashes (about ten on screen) at a torch-lit porch at night. It now steers a texel only where most of its light is hidden, which removed them, and `GI_SPECKS=1` in the pixel fixture counts such specks for every test switch.
-
-Where the rest of phase 1 stands:
-
-- Item 2: bounce reuse is in behind a test switch (remembered bounces, `mcopt.shade.ptgi.try.bounceReuse`). It calms bounce-lit scenes in the fixtures for about a tenth to a quarter more trace time, but it has no mean check with the deep-bounce cache on and has not been tried in a world yet. A second test switch, bounce sample reuse (`mcopt.shade.ptgi.test.bounceReuse`, 4 December 2026), lets each texel choose among the first-bounce samples that it and eight nearby texels of the same surface found in the same frame, with one shadow ray, and keeps nothing between frames. In the fixtures it halves the raw noise of rooms lit through a door or window (also with the game's guided sun), of the lava lake and of open ground, takes a third off the torch hall's, and lowers the filtered image's error by about a third to a half after a reset and a quarter to a third on a held view, with unchanged means (also either side of a partition) and an unchanged response to a closed door or a removed lamp. It does not combine with light paths, surface light paths or the deep-bounce cache yet, its cost is one more pass over the trace grid, about 0.3 ms at 480x300 (1.2 to 1.4 times the fixture scenes' trace; 1.17 times the trace and 1.13 times all of GI in a captured room), which leaves 0.53 to 0.60 of the noise that the same time spent on paths would in the daylit rooms, the lava lake and outdoors, and it has not been looked at in a world. Reservoirs kept between frames, the usual next step, were measured and left out: their raw frames are far calmer, but the frames stop being independent and the temporal filter, which counts on that, ends up worse (`PTGI_ISOLATION.md`, bit 15).
-- Item 3: the light memory steers only where most light is hidden (above). It has not shipped, and still remembers three lights. Measured against light count (4 to 576 lights, `fasttrace noise`) it lowers no noise where nothing is hidden and costs a fifth to a half more trace time; past three lights, the many-light switch below takes its place for lights in view, and remembered visibility is what it still lacks for lights behind walls.
-- Item 4: the steady history limit now applies per texel, in proportion to the share of its light that comes from the sky and sun, so torch-lit rooms no longer fill with specks at dawn and dusk. The filter trial (`mcopt.shade.ptgi.try.filter`), which restarts history a moved light has left stale, no longer restarts settled texels in held views by chance. It is still a test switch. The compute filter's specular channel exists for rough metals only (item 8, below): kernels of its own beside the diffuse filter, which is unchanged; MetalFX still gets constant specular guides. Grain on lamp-lit walls seen close up in small rooms came mostly from the second bounce: in a lantern room it carries about 3% of a wall's light and about 80% of its one-path variance. Paired bounce lights (`mcopt.shade.ptgi.test.pairedBounceLights`, `PTGI_ISOLATION.md`) let the second vertex sample lights as the first does, which cuts that wall's one-path variance about 4.5 times at the same mean; it is a test switch until it has been seen in a world. Rooms lit by glowing blocks (froglights) do not gain from it, and a wider spatial filter for close-up surfaces was measured and set aside: it calmed the remaining noise by about a third but blurred light detail.
-- Item 4, light detail: the compute filter blurs light edges and dim light more than its noise needs. Its edge stop works on log2(1 + 16 L) with an absolute floor that is 40% of a moonlit texel's level, and keeps a tolerance of 11.5 standard errors through all three steps. `mcopt.shade.ptgi.test.detail` (`PTGI_ISOLATION.md`, off by default) puts the stop in linear light, in standard errors that each step hands on reduced, and closes it across differences well beyond the error, tested for a tap together with the one opposite it so that a steady slope of light is averaged along rather than stopped at. In the fixture's lamp-lit room the settled blur against a converged reference falls from 2.06% of the mean level to 1.22% and in a moonlit yard from 0.74% to 0.48%, with no added specks, flicker or crawl (`GI_DETAIL_ONLY=1`), for no extra passes or texture reads; testing each tap alone gave 0.71% and 0.46% but 83% and 42% more crawl. Not yet seen in a world. Still open from the same measurements: after a lamp is removed, light kept in the history stays for more than a second (5% of the level; the trace restarts receivers only on the publication frame, against one noisy sample), which needs a change signal such as re-traced samples (temporal gradients) or an emitter edit that stays marked like a geometry edit; in a camera pan the blur is twice the settled one and the switch recovers only an eighth of it; beside a feature one texel wide the pair test stops at half strength, and in the thin-column stress scene a walking camera sees more flicker next to the column than without the switch (0.135 against 0.058 at 96x64); a fourth, wider step for young histories was measured and dropped (a third fewer blotches in the first two frames for nearly three times the blur).
-- Item 4, light changes: `mcopt.shade.ptgi.test.lightEdits` (`PTGI_ISOLATION.md`, off by default) lets the compute filter answer a lamp placed, removed or switched by the share of each receiver's light it can account for, where the lamp can reach the receiver. In the detail fixture's room the error after a torch is removed falls from 5.9% of the level at frame 1, 5.3% at frame 16 and 4.3% at frame 60 to 4.9%, 3.2% and 2.7%, and after it is placed the curve is that of a history reset (2.6% at frame 16, against 4.1%); a lamp switched once keeps the trace's restart too, so nothing follows later than before; a lamp on a clock leaves receivers it gives under 5% of their light at 168 frames of history instead of 66 and those behind a wall untouched after its first toggle (`GI_LIGHT_EDITS=1`). Not yet seen in a world. Open: a lamp switched once still restarts receivers behind a wall (as before); the frames between the block change and the scene's publication are not touched (50 to 100 ms typically, from a 100 ms gate between publications and one scene job at a time in `ShadeChunkGi`).
-- Item 5: in progress. On 4 December 2026 the trace got about a third cheaper in captures of real scenes without changing a pixel (`OPTIMIZATION_LOG.md`, "PTGI trace kernel"): the trial switches' state compiles only when a switch is on (24-29%), the glass and water march is one shared copy (2-5%; it was the fast-trace switch, now the only trace), and the per-receiver window-sun donor compiles only for the sun mode that uses it (3-5%). A lantern-lit room at an 864x542 trace grid went from 12.8 to 8.6 ms. Scenes with no glass or water also drop the march (6-11% in such fixture scenes, measured before the window-sun change). Many lights already scale: 4 to 1,024 emitters add about 10% to the trace. Still open: the march, which costs 13-27% of trace time just by being compiled in even where no ray crosses an absorber; the window-guide code, which costs about 0.35 ms by being present; and direct-light sampling, half of the remaining time. Scaling to many lights: `mcopt.shade.ptgi.test.manyLights` (GI_TRY bit 25, fixture mask 2, function constant 53, off by default) resamples eight emitter proposals for each direct-light ray. It lowers the noise of direct light from 4 to 576 lights two to three times at the same mean, for 1.1 to 1.4 times the trace time, but the whole image gains at equal trace time only where direct light is most of the noise (rooms of glowing blocks); in torch-lit halls and across a lava lake most of the noise is bounced light, which item 2 addresses ([measurements](OPTIMIZATION_LOG.md#many-lights)). Item 15 still needs that, and a visibility-aware weight for lights behind walls.
-- Item 19: a reference image is in behind a test switch (`mcopt.shade.ptgi.test.reference`, `PTGI_ISOLATION.md`): on a still view it averages the raw traced light of every frame at full ray resolution, and `replay ... reference` writes a converged picture of a real capture. Not yet tried in a world.
-- Outside the list: banners keep their dyed colours under path-traced lighting, and `mcopt.test.screenshot.after=<seconds>` (with `-Dmcopt.shade.ptgi.dev=true`) saves the finished frame to PNG without anyone at the screen, so unattended test runs can be judged by eye.
-
-### A shared test world
-
-Planned: one standard world that holds every scene the tests care about, so any developer can load it and see or measure the same thing. The plan is a data pack rather than a saved world, so it lives in the repository as text: on load it builds numbered stations in an empty flat world (the night porch with and without its railing, a bright lamp hidden behind a wall, post shadows, stained glass, water, lava, glowing blocks, a daylit room with a window, plus stations generated from the same seeds as the fixture's random scenes), and a function per station places the player, the time and the weather. An unattended tour then visits each station with the flicker meter on and takes a GI capture there, which gives the offline replay its regression set. Every flicker or brightness regression found in play gets a station.
+| # | Feature | Status | On from | Still open | Detail |
+|---|---|---|---|---|---|
+| 1 | Timing readout and quality presets | Preset | Every preset | Times for what runs inside the trace | [Levels](PTGI_ISOLATION.md#quality-levels-and-the-frame-budget), [F3](PTGI_ISOLATION.md#where-a-frames-time-goes-f3) |
+| 2 | Bounce light reused across pixels and frames | Preset | Balanced (light cache), Quality (shared bounce samples) | Samples kept between frames made the filtered image worse | [Notes](PTGI_FINDINGS.md#item-2-bounce-reuse) |
+| 3 | Light memory for hidden lights | Switch | | Remembers three lights and costs a fifth to a half more trace; lamps chosen by sight may take its place | [Notes](PTGI_FINDINGS.md#item-3-light-memory) |
+| 4 | Denoiser robustness | Part | Every preset (speck filter, lamp changes bounded by sight) | Light that lingers after a lamp is removed; blur while the view turns; light detail and lamp changes in the filter are switches | [Filter](PTGI_FINDINGS.md#item-4-history-and-the-filter), [detail](PTGI_FINDINGS.md#item-4-light-detail), [lamp changes](PTGI_FINDINGS.md#item-4-lamp-changes) |
+| 5 | Trace cost in heavy scenes | Part | Every preset (a third cheaper), Quality (many lights) | The glass and water march; direct-light sampling, half of what remains | [Notes](PTGI_FINDINGS.md#item-5-trace-cost) |
 
 ## Phase 2: the features people notice
 
-| # | Feature | Why here | Effort |
-|---|---|---|---|
-| 6 | Glass and water reflections, with the player's own body in the ray scene | Highest visual return: flat mirrors need no extra denoising, and glass and water are everywhere. | 2–3 weeks |
-| 7 | Specular highlights from torches and sun on smooth non-metals | Glints on polished stone, ice and wet ground. Cheap next to full reflections, and it makes materials read as materials. | 1 week |
-| 8 | Blurry reflections on rough metals | Most of a PBR pack is rough, not polished. Needs item 4's specular channel and several rays, so it is the costliest per frame. | Weeks |
-| 9 | Light shafts and lit fog | Sun through windows, leaves and cave mouths; torchlight in mist; shafts underwater. Reuses visibility the tracer already computes. | 2 weeks |
-| 10 | Built-in materials for vanilla blocks | Without a labPBR pack most of items 6–8 would not show. Defaults for water, ice, glass, metal blocks and polished stone make the system work out of the box. | 1 week |
-| 11 | Light from entities and effects | Fire, blazes, glow squid, lightning, explosions. The sources existed; their timing is behind a test switch (below). | 1–2 weeks |
+Standing: 5 of 6 in a preset, 1 behind a switch.
 
-Where item 11 stands (checked 4 December 2026): moving lights (DynLights) already gave light to burning mobs, blazes, magma cubes, glow squid, light items held, dropped or in item frames, projectiles, lit TNT, rockets and lightning, and placed fire and campfires are ordinary emitters, so the list of sources was nearly complete; explosions and firework bursts had none. What was missing was time: the compute filter kept their light in its history, so a light walking at mob speed trailed by about 40 frames, and a flash lingered after it. `mcopt.shade.ptgi.test.entityLights` (`PTGI_ISOLATION.md`) adds explosions and firework bursts, takes all of these from one table, and keeps the direct light of up to four mobile lights and events a frame out of the history: in the fixtures a walking light is followed within 3 frames and a one-frame flash comes and goes on its frame, with no history shortened. Not yet tried in a world. Open: lightning lights only 24 blocks around the bolt (a sky-wide flash needs a sky term kept apart from the history, item 16), events give no bounced light, and the separate channel exists only under the compute filter.
-
-Where phase 2 stands:
-
-- Item 7: specular highlights from the sun and placed lights are in behind a test switch (`mcopt.shade.ptgi.test.highlights`, [PTGI_HIGHLIGHTS.md](PTGI_HIGHLIGHTS.md)). They match a CPU GGX reference in the fixture, cast none in shadow and repeat exactly in a held view, and they have been seen in a world. On from the Balanced preset. Held lights and pack-provided surfaces under placed lights get none so far.
-- Item 10: the built-in surface table (F0 and roughness for water, ice, glass, polished stones, quartz, glazed terracotta, metal blocks, gems, obsidian and a few others) is written into every traced cell; a labPBR pack's specular maps override it block by block. The highlights read it, and `mcopt.shade.ptgi.test.materials` ("Built-in materials") uses it for reflections and glowing surfaces without a pack: metals keep their colour in the mirror and lit furnaces glow. The materials are on in the Quality and Ultra presets (about 0.35 ms in an ordinary view, 1.09 ms with reflecting blocks filling it; the frame budget drops them first).
-- Item 9: behind a test switch (`mcopt.shade.ptgi.test.shafts`, `PTGI_ISOLATION.md`), the mod's own volumetric light gets traced visibility: the GI module traces the sun's (or moon's) visibility into a volume over the near scene and the volumetric light's march reads it in place of its shadow map there, so fence rails, leaves and small openings shape the author's shafts with his medium, colour and sliders, and nothing is added beside them. In open air it is his picture exactly (`GI_SHAFTS_ONLY=1`); indoors, where his gate on the camera's sky light hid the shafts, his haze now scatters the sun inside the traced volume up to its open-air level (`.indoor`, 0 = his gate). An earlier slice drew a medium of its own, much denser than his, and was replaced. In no preset: the mod's own shafts look the same outdoors for none of the cost. Still open: lamps lighting the air, tinted shafts through stained glass, the canopy-mist mode and the underwater curtains, and the look in play.
-
-Where phase 2 stands:
-
-- Item 8: in behind a preview switch (`mcopt.shade.ptgi.test.roughReflections`, off by default): rough labPBR metals get one GGX visible-normal ray and one light sample per trace texel with a specular history reprojected through the reflected hit's virtual point, a firefly pre-blur and clamp, and a roughness-aware spatial filter. The fixtures check it against a CPU GGX reference at three roughnesses, against the mirror pass at roughness 0, for specks in a held view and for smear under a sliding camera. On from the Quality preset. Not yet tried in a world; entities and moving lights in the reflection, MetalFX's specular guides and rough non-metals are open.
-
-State of item 6 (4 December 2026): a preview behind `mcopt.shade.ptgi.test.reflections`, off by default ([isolation](PTGI_ISOLATION.md#preview-features)). Still water mirrors terrain and sky by a traced ray with light at the hit. Glass (sub-switch `.glass`) mirrors the same way: clear glass blocks and panes through a blend after composition, stained and tinted glass in the translucent pass, with Schlick's Fresnel for n = 1.5. Your own model shows in the mirror (`.player`). The water mirror is on from the Balanced preset, the glass mirror from Quality (at half resolution below Ultra). Bending the view through water and glass is item 14. Not yet: entities in the mirror, distant terrain beyond the traced volume, ripples, and judging it in play.
+| # | Feature | Status | On from | Still open | Detail |
+|---|---|---|---|---|---|
+| 6 | Water and glass reflections, with the player in them | Preset | Balanced (glass at full detail from Quality) | Entities in the mirror; terrain beyond the traced scene; ripples | [Notes](PTGI_FINDINGS.md#item-6-reflections) |
+| 7 | Highlights from the sun and lamps on smooth surfaces | Preset | Balanced | Held lights; a pack's surfaces under placed lamps | [PTGI_HIGHLIGHTS.md](PTGI_HIGHLIGHTS.md#the-highlights) |
+| 8 | Blurry reflections on rough metals | Preset | Quality | Entities and moving lights in the reflection; rough non-metals | [Notes](PTGI_FINDINGS.md#item-8-rough-reflections) |
+| 9 | Light shafts and lit fog | Switch | | Lamps lighting the air; tinted shafts; under water. Outdoors the mod's own shafts look the same for none of the cost | [Notes](PTGI_FINDINGS.md#item-9-light-shafts) |
+| 10 | Built-in materials for vanilla blocks | Preset | Quality (highlights read the table from Balanced) | Listed in [PTGI_HIGHLIGHTS.md](PTGI_HIGHLIGHTS.md#not-done-yet) | [Materials](PTGI_HIGHLIGHTS.md#built-in-materials) |
+| 11 | Light from entities and effects | Preset | Balanced | A sky-wide lightning flash; bounced light from explosions and fireworks | [Notes](PTGI_FINDINGS.md#item-11-light-from-entities-and-effects) |
 
 ## Phase 3: coverage and scale
 
-| # | Feature | Why here | Effort |
-|---|---|---|---|
-| 12 | Seamless range beyond 64 blocks | The handover to the coarser distant fallback is most visible in open terrain and large builds. | Weeks |
-| 13 | Translucent things receiving traced light | Particles, clouds, stained glass and light passing through leaves sit outside the traced result. | 2 weeks |
-| 14 | Water refraction and simple caustics | The step after item 6 for water; noticeable in pools and shorelines, less so elsewhere. | Weeks |
-| 15 | Nether and other dimensions (unchecked) | Lava fields are the worst case for many lights, and there is no sky. Depends on items 3 and 5. | 2 weeks |
-| 16 | Weather and time of day | Wet reflective ground in rain, moonlight, lightning flashes handled without a history reset. | 1–2 weeks |
+Standing: 1 of 5 in a preset, 2 in part, 2 behind a switch.
 
-Where item 12 stands: `mcopt.shade.ptgi.test.farRange` (off by default) removes the strip of raster lighting where the near scene met the distant terrain and ramps the near trace into the distant one over four blocks. In a corridor fixture across the 64-block line (`GI_FAR_RANGE=1`) the step at the line falls from 34% to 1.4% of the light by day and the pop on a recentre from 53% to 4%. It turns the distant terrain on, which High and Ultra already do; the band itself is a separate pass in the distant stage. Its GPU cost was not yet measured alone (`GI_FAR_COST=1`). Lamps beyond the line keep raster light, and it has not been tried in a world yet.
-
-Item 16 so far: the moon was already the traced directional light at night (the tracer takes the raster's light, which `ShadeSky` hands from the sun to the moon at dusk), so moonlight bounces, passes windows and casts traced shadows with its phase and tint, and rain and thunder dim it at the game's rate. The pixel fixture now replays the game's own dusk, dawn and storm inputs through the filter (no history restart, lamp-lit texels keep their history, the light followed within 4% or 8 frames), checks the moon through an opening at a full and a new moon, and finds that the moon adds no specks at night. Wet reflective ground and lightning flashes belong to items 7 and 11. In rain today the author's wet layer stays whole under path tracing: the trace receives his darkened wet albedo, his film's dimming of the diffuse light (1 - F k) scales the traced light as it scales his, and his film and puddle reflections (last frame's finished image, so traced light shows in them, else his sky) and the sun's glint are kept on top, never replaced, so nothing is counted twice or lost; the rough-reflection pass does not know a surface is wet. Tracing the wet reflection needs two things the raster does not hand over yet: the pixel's wetness beside its diffuse guide (the guide is one half value, and the rough-metal code would take the diffuse guide's place and lose the ground's traced light) and his reflection term, so that a missed ray keeps his sky. A floor of rough reflectors filling the view costs 2.4 ms in the rough passes at the game's trace grid (`GI_ROUGH_COST=1`, 864x542), so Quality could afford puddles, not all wet ground. A lightning flash is the author's light on top of the frame, never part of the traced sky or sun, and a bolt is a brief event under the entity-lights switch, so neither restarts history.
-
-Where item 13 stands (6 December 2026): in behind two test switches, off by default and in no preset, on the page's Water and translucent section. `mcopt.shade.ptgi.test.translucents` ("Lit translucents") gives stained glass, ice, slime, honey, the water's surface and particles traced light from a 32-block light volume that follows the camera: block light, sky light and bounce, darker in shade and tinted by lamps; the direct sun stays the raster's. It costs about 0.2 to 0.4 ms. `mcopt.shade.ptgi.test.leafLight` ("Light through leaves") lets leaves pass part of the light on, tinted by their colour, as much as the Leaf light slider says, for about 1% of the trace. The fixtures check the volume against a CPU torch reference and the light under a canopy within 1%. Not yet: clouds, light tinted by stained glass on what lies behind it, and judging either in play.
-
-Where item 14 stands (6 December 2026): in behind two test switches, off by default and in no preset, governed by the author's Refraction and Caustics sliders. `mcopt.shade.ptgi.test.refraction` ("Traced refraction") bends the view through still water from above and from below (Snell's window and total internal reflection), shifts what is seen through clear glass blocks as a slab does, bends the sun at traced vertices and in the raster's shadows under water, and bends rays that leave water; about 0.8 ms with water filling the view. `mcopt.shade.ptgi.test.caustics` ("Traced caustics") makes the author's caustics follow the refracted sun and keep their mean light, at no cost. The fixtures check the bent view against Snell's law and the caustics' mean at every depth. Not yet: panes and flowing water (unchanged), and judging both in play.
-
-- Tried and rejected (11 December 2026): Apple's MetalFX denoised scaler as an upscaler from a smaller trace grid; measurements and what would change the verdict are in `PTGI_ISOLATION.md`, "MetalFX upscale (replay only)".
+| # | Feature | Status | On from | Still open | Detail |
+|---|---|---|---|---|---|
+| 12 | Seamless range beyond 64 blocks | Preset | Ultra | Lamps beyond the line keep raster light; its cost alone | [Notes](PTGI_FINDINGS.md#item-12-seamless-range) |
+| 13 | Translucent things receiving traced light | Switch | | Clouds; light tinted by stained glass | [Notes](PTGI_FINDINGS.md#item-13-translucents) |
+| 14 | Water refraction and caustics | Switch | | Panes and flowing water | [Notes](PTGI_FINDINGS.md#item-14-refraction-and-caustics) |
+| 15 | Nether and other dimensions | Part | Every preset (the Nether's ambient light) | Lava fields as many lights, which needs items 3 and 5 | [Preview features](PTGI_ISOLATION.md#preview-features) |
+| 16 | Weather and time of day | Part | Every preset (moon, dusk, dawn and storms without a history restart), Quality (cloud-dimmed sun) | A traced reflection on wet ground | [Notes](PTGI_FINDINGS.md#item-16-weather-and-time-of-day) |
 
 ## Phase 4: long horizon
 
-| # | Feature | Why here | Effort |
-|---|---|---|---|
-| 17 | Adaptive sampling | Spend extra paths only where the image is still noisy, instead of a fixed one per pixel. | Weeks |
-| 18 | Hardware tiers | Presets that hold a frame rate from the base M-series up, tied to dynamic resolution. Needs item 1. | 1–2 weeks |
-| 19 | Reference / photo mode | Accumulate many paths on a still camera for screenshots. It doubles as ground truth for checking everything above. | 1 week |
-| 20 | Mod and pack compatibility | Modded block models and emission, resource reloads, and a documented way for packs to tune materials. | Ongoing |
+Standing: none of 4 wholly in a preset, 3 in part, 1 behind a switch.
 
-A known limit under item 20, not yet a problem: the baked-model registry that the real-models switch fills
-(`ShadeGiArchitecture`, `LIMIT`) addresses 65536 faces, 16 bits' worth. Every vanilla model in view at once takes
-roughly two thirds of that, so vanilla fits; a large mod pack, a resource pack with heavy models, or tinted models met
-in many biomes (baked once per tint colour) may not. When it fills, the game logs one line and further models keep
-their outline boxes, so nothing breaks, but those blocks lose their real geometry. The remedy, when it is needed, is
-20-bit addressing (about a million faces): a wider start index per traced cell, a table that grows on demand instead of
-being allocated whole, and an upload of what changed instead of the whole table. Lookups are by index, so the wider
-table costs nothing per ray. Nothing is implemented; measure a real mod pack first.
+| # | Feature | Status | On from | Still open | Detail |
+|---|---|---|---|---|---|
+| 17 | Adaptive sampling | Part | Every preset (catch-up rays where the view just changed) | More rays where the image is still noisy | [Test switches](PTGI_ISOLATION.md#test-switches) |
+| 18 | Hardware tiers | Part | Four presets, Hold frame rate, ray grids from 25% to 100% | Untested below an M4 Pro; no default preset by GPU or memory | [Levels](PTGI_ISOLATION.md#quality-levels-and-the-frame-budget) |
+| 19 | Reference and photo mode | Switch | | A mode a player can use for screenshots | [Notes](PTGI_FINDINGS.md#item-19-reference-image) |
+| 20 | Mod and pack compatibility | Part | Balanced (real block models) | The model registry holds 65,536 faces, which a large mod pack may fill; modded emission; resource reloads | [Notes](PTGI_FINDINGS.md#item-20-the-model-registrys-limit) |
 
-Two judgement calls in the order: the readout is first because it is nearly free and unblocks tuning, and built-in materials (10) come after reflections, since they only matter once there is something for them to show.
+## Outside the numbered list
+
+| Feature | Status | On from | Still open | Detail |
+|---|---|---|---|---|
+| The player's and mobs' shadows | Preset | Every preset (the player's sun shadow in first person), Balanced (lit ground at the feet, the player's lamp shadow), Quality (mobs'); lamp shadows that keep up with a moving entity are an option, off by default | Fast player shadows adds noise around a moving player | [Shadows](PTGI_ISOLATION.md#the-players-shadows-in-a-playtest) |
+| Steady light on waving leaves | Preset | Every preset | A moving camera; rain | [Leaves](PTGI_ISOLATION.md#waving-leaves-going-dark) |
+| Start-up: shaders prepared from the title screen and saved per machine | Preset | Every preset | The saved file's size after days of play | [Warm-up](PTGI_ISOLATION.md#warm-up) |
+| Agreement with the mod's own look (sky light, lamp colours) | Preset | Every preset | Lamp reach and lamp power by the mod's curve stay switches | [Test switches](PTGI_ISOLATION.md#test-switches) |
+| A shared test world | Open | | See below | |
+
+### A shared test world
+
+Planned: a data pack, so that it lives in the repository as text. On load it builds numbered stations in an empty flat world (a night porch, a lamp hidden behind a wall, post shadows, stained glass, water, lava, glowing blocks, a daylit room), and a function per station sets the player, the time and the weather. An unattended tour then takes a capture at each station for the offline replay. Every flicker or brightness fault found in play gets a station.

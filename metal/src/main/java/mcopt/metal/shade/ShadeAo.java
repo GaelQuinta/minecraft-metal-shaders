@@ -24,6 +24,12 @@ import org.lwjgl.system.MemoryUtil;
 final class ShadeAo {
 	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(160).order(ByteOrder.LITTLE_ENDIAN); // AoParams
 	private static final long[] HISTORY = new long[2];
+	// The optional RGB history follows the same index, reprojection and reset rules as visibility.
+	private static final long[] LIGHT = new long[2];
+	private static boolean ssgi, normal, lightBound;
+	private static float gain;
+	private static int radius;
+	private static long joint, spatial, filtered;
 	private static long cortao, prepass, bake, surface, table, debugPipeline;
 	private static boolean baked, debug;
 	private static int read, width, height, liveW, liveH, lastFrame;
@@ -41,22 +47,32 @@ final class ShadeAo {
 	}
 
 	/** Read on the render thread every frame, before choosing the opaque fragment stage. */
-	static boolean requested(ShadeFrame f) {
-		if (failed || !Live.b("mcopt.shade.ao", false) || f.dimension != ShadeFrame.DIM_OVERWORLD
-			|| !Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return false;
-		float amount = Live.f("mcopt.shade.ao.strength", 1f, 0f, 2f);
-		debug = Live.b("mcopt.shade.ao.debug", false);
-		if (amount <= 0f && !debug) return false;
-		String q = Live.s("mcopt.shade.ao.quality", "normal");
+	static int requested(ShadeFrame f) {
+		if (failed || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0;
+		boolean ao = Live.b("mcopt.shade.ao", false);
+		boolean bounce = Live.b("mcopt.shade.ssgi", false);
+		if ((!ao && !bounce) || !Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return 0;
+		strength = ao ? Live.f("mcopt.shade.ao.strength", 1f, 0f, 2f) : 0f;
+		debug = ao && Live.b("mcopt.shade.ao.debug", false);
+		ao &= strength > 0f || debug;
+		gain = bounce ? Live.f("mcopt.shade.ssgi.strength", 1f, 0f, 2f) : 0f;
+		bounce &= gain > 0f;
+		if (!ao && !bounce) return 0;
+		boolean normalTier = bounce && !"low".equals(Live.s("mcopt.shade.ssgi.quality", "normal"));
+		// Preserve the chosen AO pattern when sharing. Standalone bounce chooses its own 4 or 6 samples.
+		String q = ao ? Live.s("mcopt.shade.ao.quality", "normal") : normalTier ? "normal" : "low";
 		int quality = "low".equals(q) ? 0 : "high".equals(q) ? 2 : 1;
-		if (tier != quality) {
+		int reach = bounce ? Math.round(16f * Live.f("mcopt.shade.ssgi.radius", 4f, 2f, 6f)) : 0;
+		if (tier != quality || ssgi != bounce || normal != normalTier || radius != reach) {
 			valid = false;
 			logged = false;
 		}
-		blockLight = Live.f("mcopt.shade.ao.blockLight", 0.5f, 0f, 1f);
-		strength = amount;
+		blockLight = ao ? Live.f("mcopt.shade.ao.blockLight", 0.5f, 0f, 1f) : 0f;
+		radius = reach;
+		ssgi = bounce;
+		normal = normalTier;
 		tier = quality;
-		return true;
+		return ShadeMsl.AO | (ssgi ? ShadeMsl.SSGI : 0);
 	}
 
 	/** Called after the terrain stages and this frame's world targets have been selected. */
@@ -66,10 +82,16 @@ final class ShadeAo {
 		valid &= pending && sameWorld && width == (w + 1) / 2 && height == (h + 1) / 2 && lastFrame + 1 == f.frameIndex
 			&& Math.abs(f.cameraX - x) + Math.abs(f.cameraY - y) + Math.abs(f.cameraZ - z) <= 8;
 		if (!valid) {
-			// A quality change can invalidate history before PTGI takes over. The ring still carries its binding.
+			// A quality change, resize, or jump can invalidate history before PTGI takes over. Clear both slots.
 			if (bound) ShadeRender.resource(17, 0);
 			bound = false;
+			if (lightBound) ShadeRender.resource(18, 0);
+			lightBound = false;
 			return;
+		}
+		if (lightBound && !ssgi) {
+			ShadeRender.resource(18, 0);
+			lightBound = false;
 		}
 		// Previous live fraction of the allocation, two UNORM12 values exact in one float. Resizing
 		// the DRS viewport leaves both textures allocated and the old depth in its original rectangle.
@@ -82,6 +104,11 @@ final class ShadeAo {
 		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight);
 		ShadeRender.resource(17, HISTORY[read]);
 		bound = true;
+		if (ssgi) {
+			look.putFloat(ShadeLook.DIM_TINT, gain); // x is fog density in other dimensions only
+			ShadeRender.resource(18, filtered);
+			lightBound = true;
+		}
 	}
 
 	static boolean pending() {
@@ -89,6 +116,17 @@ final class ShadeAo {
 	}
 
 	private static void allocate(int w, int h) {
+		if (ssgi && joint == 0) {
+			String source = ShadeMsl.resource("ao.metal") + "\n#define SSGI_PASS\n"
+				+ ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("ssgi.metal");
+			long lib = ShadeRender.library(source);
+			try {
+				joint = ShadeRender.pipeline(lib, "ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE);
+				spatial = ShadeRender.pipeline(lib, "ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE);
+			} finally {
+				MetalBridge.release(lib);
+			}
+		}
 		if (cortao == 0 || (debug && debugPipeline == 0)) {
 			String source = ShadeMsl.resource("ao.metal");
 			boolean compile = cortao == 0;
@@ -111,8 +149,20 @@ final class ShadeAo {
 		if (resized) {
 			ShadePost.retire(surface);
 			surface = 0;
+			for (int i = 0; i < 2; i++) {
+				ShadePost.retire(LIGHT[i]);
+				LIGHT[i] = 0;
+			}
+			ShadePost.retire(filtered);
+			filtered = 0;
 		}
 		if (surface == 0) surface = ShadeNative.aoTexture(w, h, false);
+		if (ssgi && LIGHT[0] == 0) {
+			for (int i = 0; i < 2; i++)
+				LIGHT[i] = ShadeRender.texture(ShadeRender.RGBA16F, w, h, false, "mcopt shade: SSGI history " + i);
+		}
+		if (ssgi && filtered == 0)
+			filtered = ShadeRender.texture(ShadeRender.RGBA16F, w, h, false, "mcopt shade: filtered SSGI");
 		if (!resized) return;
 		width = w;
 		height = h;
@@ -135,10 +185,13 @@ final class ShadeAo {
 			// pixel counts so both odd-sized edge footprints and the previous frame's DRS rectangle survive.
 			PARAMS.position(128);
 			PARAMS.putFloat(liveWidth).putFloat(liveHeight).putFloat(valid ? liveW : 0).putFloat(valid ? liveH : 0);
-			PARAMS.putFloat(phase * 0.618034f % 1f).putFloat(phase * 0.414214f % 1f).putFloat(phase).putFloat(tier);
+			// CORTAO uses the low seed bits. Add SSGI radius in sixteenths and the wide sampling tier above them.
+			int seed = phase | radius << 12 | (normal ? 1 << 20 : 0);
+			PARAMS.putFloat(phase * 0.618034f % 1f).putFloat(phase * 0.414214f % 1f).putFloat(seed).putFloat(tier);
 			PARAMS.flip();
-			if (ShadeNative.ao(enc, cortao, HISTORY[1 - read], ShadePost.sceneTexture(), depth, HISTORY[read],
-				prepass, surface, baked ? 0 : bake, table, MemoryUtil.memAddress(PARAMS), PARAMS.remaining()) == 0) return;
+			if (ShadeNative.ao(enc, ssgi ? joint : cortao, HISTORY[1 - read], ShadePost.sceneTexture(), depth, HISTORY[read],
+				prepass, surface, baked ? 0 : bake, table, ssgi ? LIGHT[1 - read] : 0, ssgi ? LIGHT[read] : 0,
+				ssgi ? spatial : 0, ssgi ? filtered : 0, MemoryUtil.memAddress(PARAMS), PARAMS.remaining()) == 0) return;
 			baked = true;
 			MetalBridge.restorePass(encoder);
 			read = 1 - read;
@@ -151,7 +204,8 @@ final class ShadeAo {
 			valid = true;
 			if (!logged) {
 				logged = true;
-				System.out.println("[mcopt] shade: AO CORTAO " + TIER_NAMES[tier] + " " + ((liveW + 1) / 2) + "x" + ((liveH + 1) / 2) + " from opaque depth");
+				System.out.println("[mcopt] shade: AO CORTAO " + TIER_NAMES[tier] + " " + ((liveW + 1) / 2) + "x" + ((liveH + 1) / 2) + " from opaque depth"
+					+ (ssgi ? " + SSGI " + (normal ? "Normal" : "Low") : ""));
 			}
 		} catch (RuntimeException e) {
 			failed = true; // begin drops the slot next frame, after this frame’s draw has finished encoding

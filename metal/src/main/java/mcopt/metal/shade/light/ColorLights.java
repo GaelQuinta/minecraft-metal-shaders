@@ -65,6 +65,12 @@ public final class ColorLights {
 	private static final int COARSE_SLOT = 1 << 31, SKIP_RGB = 1 << 30, SKIP_GLOW = 1 << 29;
 	private static final int NO_GLOW_SEED = 1 << 28;
 	private static final int WEAK_ID = 144, BERRY_ID = 208, ORE_ID = 224, ORE_LIT_REDSTONE = 233, MAX_WEAK = 7, GLOW_STEPS = 16;
+	/**
+	 * (look pass) lava's own light colour (colorlight.metal SHADE_CL_LAVA_ID / SHADE_CL_LAVA): a deeper orange-red than a torch's.
+	 * mcopt.shade.lava.light (live, 1 = on, 0 = torch-coloured like before); a change re-reads every section (frame()).
+	 */
+	private static final int LAVA_ID = 234;
+	private static int lavaLight = -1;
 	/** Frames between the log lines (mcopt.shade.coloredLights.logEvery; 600 while measuring, ~1 min at 120 fps by default). */
 	static final int LOG_EVERY = Math.max(Integer.getInteger("mcopt.shade.coloredLights.logEvery", 7200), 60);
 	private static final long NONE = Long.MIN_VALUE;
@@ -255,6 +261,10 @@ public final class ColorLights {
 		Byte c = IDS.get(s);
 		if (c != null) return c & 255;
 		int id;
+		if (lavaLight == 1 && s.getFluidState().is(net.minecraft.tags.FluidTags.LAVA) && s.getLightEmission() > 0) {
+			IDS.put(s, (byte) LAVA_ID);
+			return LAVA_ID;
+		}
 		Source source = sourceOf(s.getBlock());
 		int e = s.getLightEmission();
 		if (source.ore() != 0) {
@@ -275,17 +285,19 @@ public final class ColorLights {
 	private static final int LOADED = 1, COLORED = 2, EMITS = 4, HAS_ORE = 8;
 
 	private static int ordinaryId(int id) {
-		if (id < ORE_ID) return id;
+		if (id < ORE_ID || id == LAVA_ID) return id;
 		return id == ORE_LIT_REDSTONE ? 16 + 2 * 16 + 9 : 15;
 	}
 
 	private static int emission(int id) {
 		int oid = ordinaryId(id);
+		if (oid == LAVA_ID) return 15;
 		return oid >= WEAK_ID && oid < BERRY_ID ? (oid - WEAK_ID) & 7 : oid & 15;
 	}
 
 	private static int sourceFlags(int id) {
 		int oid = ordinaryId(id);
+		if (oid == LAVA_ID) return EMITS | COLORED;
 		if (oid >= BERRY_ID) return EMITS;
 		if (oid >= WEAK_ID) return EMITS | (oid >= WEAK_ID + 8 ? COLORED : 0);
 		return (oid >= 16 ? EMITS : 0) | (oid >= 32 ? COLORED : 0);
@@ -327,7 +339,7 @@ public final class ColorLights {
 				int id = palMap[0], oid = ordinaryId(id);
 				if (fine) Arrays.fill(fineBuf, (byte) id);
 				Arrays.fill(coarseBuf, (byte) (oid >= 16 ? oid : oid == 15 ? 15 : 0));
-				return LOADED | sourceFlags(oid) | (id >= ORE_ID ? HAS_ORE : 0);
+				return LOADED | sourceFlags(oid) | (id >= ORE_ID && id <= ORE_LIT_REDSTONE ? HAS_ORE : 0);
 			}
 			if (!fine) {
 				if (!anyOpaque && !anyLight) {
@@ -347,7 +359,7 @@ public final class ColorLights {
 			int k = pal[i];
 			int id = local && k < n ? palMap[k] : idOf(p.valueFor(k));
 			if (fine) fineBuf[i] = (byte) id;
-			if (id >= ORE_ID) flags |= HAS_ORE;
+			if (id >= ORE_ID && id <= ORE_LIT_REDSTONE) flags |= HAS_ORE;
 			int oid = ordinaryId(id);
 			int x = i & 15, z = (i >> 4) & 15, y = i >> 8, c = ((y >> 2) * 4 + (z >> 2)) * 4 + (x >> 2);
 			if (oid == 15) {
@@ -545,6 +557,13 @@ public final class ColorLights {
 				DynLightNative.clFrame(enc, state, slot, 0, 0, 0, 0, -1);
 			}
 			return;
+		}
+		int lavaWanted = Live.i("mcopt.shade.lava.light", 1) == 1 ? 1 : 0;
+		if (lavaWanted != lavaLight) {
+			// lava's light colour switched: new ids, every section read again (as for another level, below)
+			lavaLight = lavaWanted;
+			IDS.clear();
+			lastLevel = null;
 		}
 		if (glowOn != cave) {
 			glowOn = cave;
@@ -763,7 +782,10 @@ public final class ColorLights {
 		h.putInt(32, cx0).putInt(36, cy0).putInt(40, cz0).putInt(44, FINE * CELLS);
 		h.putInt(48, CX).putInt(52, CY).putInt(56, CZ).putInt(60, coarseFlags);
 		h.putFloat(64, colored ? Live.f("mcopt.shade.coloredLights.strength", 1f, 0f, 1f) : 0f).putFloat(68, Live.f("mcopt.shade.coloredLights.glow", 1f, 0f, 3f))
-			.putFloat(72, 16f).putFloat(76, glowOn ? 1f : 0f);
+			// tune.z: the edge band, negative with mcopt.shade.light.pool (colorlight.metal shadeClCurve: the white light's curve),
+			// -16.25 in the overworld, where the curve is broader indoors (shade_m2.metal shadeIndoor)
+			.putFloat(72, Live.i("mcopt.shade.light.pool", 0) == 1
+				? (lastLevel != null && lastLevel.dimension() == net.minecraft.world.level.Level.OVERWORLD ? -16.25f : -16f) : 16f).putFloat(76, glowOn ? 1f : 0f);
 		h.putFloat(80, ox).putFloat(84, oy).putFloat(88, oz).putFloat(92, oreStrength);
 		DynLightNative.clHeader(state, header);
 		DynLightNative.clFrame(enc, state, slot, nClear, nFine, nCoarse, 1, oreRegions);

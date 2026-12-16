@@ -4,6 +4,10 @@ struct GiChangedRegion { float4 minimum, maximum; };
 struct GiChanges {
 	float4 minimum, maximum, emitterMinimum, emitterMaximum;
 	GiChangedRegion earlier[3];
+	// mcopt.shade.ptgi.test.lampEditReach: the changed lamps one by one (local cell, peak change in source power) and
+	// their number in lampInfo.x (0: the box above alone), mcgipixel.m GiFrameChanges.
+	float4 lamps[4];
+	uint4 lampInfo;
 };
 struct GiGeometry {
 	uint4 info;
@@ -273,6 +277,8 @@ constant uint GI_YOUNG_EXTRA = 1;      // paths added per base path on a young t
 constant float GI_YOUNG_FRAMES = 4.;   // a history shorter than this (frames, before this one) is young
 constant float GI_YOUNG_SETTLED = 128.; // a history at least this long may skip every other frame
 constant float GI_YOUNG_SKIPPED = .75; // raw alpha of a texel that skipped: valid (>= .5), but below every sample's 1
+// The frames a settled 8x8 tile skips with GI_YOUNG_SKIP: one of each pair, the tiles in a checkerboard that turns each frame.
+static bool giYoungSkipTurn(uint2 tile, uint frame) { return ((tile.x + tile.y + frame) & 1u) != 0; }
 // What counts as a fresh sample in raw alpha: .5 (valid) without the skip, which no sample's alpha (0, or 1 and up) lies
 // between, so the threshold changes nothing then.
 constant float GI_SAMPLE_FLOOR = GI_YOUNG_SKIP ? .875 : .5;

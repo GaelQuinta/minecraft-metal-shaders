@@ -305,6 +305,10 @@ final class ShadeGiOptions {
 	static final ShadeOption PLAYER_LIGHT = toggle("mcopt.shade.ptgi.test.playerInLight", "Tu cuerpo", "Your body",
 		"Tu cuerpo tapa y rebota la luz trazada. Coste bajo, como un modelo trazado.",
 		"Your body blocks and bounces traced light. Low cost, like one traced model.", GiBudget.FEATURE0 + GiBudget.PLAYER_LIGHT, false);
+	/** An entity's shadow from placed lights follows it (ShadePixelGi.ENTITY_SHADE): in no preset, off by default, read live. */
+	static final ShadeOption FAST_PLAYER_SHADOWS = ShadeOption.toggle(ShadePixelGi.ENTITY_SHADE, "Sombras rápidas", "Fast player shadows",
+		"Tu sombra y la de los mobs bajo las luces colocadas siguen su movimiento al momento. Añade ruido visible alrededor del jugador mientras se mueve.",
+		"Shadows that you and mobs cast from placed lights keep up as you move. Adds visible noise around a moving player.", false);
 	/**
 	 * Real block models (ShadeGiArchitecture.REAL_MODELS, a level knob: on from Balanced): read live, the near scene's sections
 	 * are built again with it, no pipeline changes.
@@ -454,6 +458,7 @@ final class ShadeGiOptions {
 		PLANTS,
 		ENTITIES,
 		PLAYER_LIGHT,
+		FAST_PLAYER_SHADOWS,
 		REAL_MODELS,
 	};
 	static final Object[] SKY = {

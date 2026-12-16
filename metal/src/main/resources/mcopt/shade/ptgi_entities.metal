@@ -37,12 +37,24 @@ static GiActorTriangle giActorTriangle(device const GiActorDraw &draw, uint prim
 	return t;
 }
 static constexpr sampler giActorSampler(coord::normalized, address::clamp_to_edge, filter::nearest);
+// mcopt.shade.ptgi.test.playerFeet (GI_RAY_PLAYER_FEET in mcgipixel.m): in first person the game draws no feet, so one sees
+// the ground they cover. A ray leaving from inside the box under them (camera-relative, after the draw arguments; written by
+// giPlayerAddToActors, its first w 1 when set) passes through the player's model, so that ground takes sky, bounce and lamp
+// light as if the model were not over it. Other rays, and every other entity, as before.
+constant bool GI_PLAYER_FEET_SET [[function_constant(141)]];
+constant bool GI_PLAYER_FEET = is_function_constant_defined(GI_PLAYER_FEET_SET) && GI_PLAYER_FEET_SET;
 [[intersection(triangle, triangle_data, instancing)]]
 bool gi_entity_cutout(float2 bary [[barycentric_coord]], uint primitive [[primitive_id]], uint geometry [[geometry_id]],
-                      device const GiActorArgs &args [[buffer(1)]]) {
+                      float distance [[distance]], float3 direction [[direction]], device const GiActorArgs &args [[buffer(1)]]) {
 	device const GiActorDraw &d = giActorDraws(args)[geometry];
 	GiActorTriangle t = giActorTriangle(d, primitive, bary);
 	float3 local = args.grid.xyz + t.position[0] * (1-bary.x-bary.y) + t.position[1] * bary.x + t.position[2] * bary.y;
+	if (GI_PLAYER_FEET && geometry - args.info.z < args.info.w) {
+		// (where the ray left from, camera-relative: back from the hit along the ray)
+		device const float4 *feet = reinterpret_cast<device const float4 *>(giActorDraws(args) + args.info.y);
+		float3 at = local - distance * direction - args.grid.xyz;
+		if (feet[0].w > 0 && all(at >= feet[0].xyz) && all(at <= feet[1].xyz)) return false;
+	}
 	// Visible batches can contain models beyond the local voxel volume. Reject those
 	// exact intersections before they can sample unrelated local lighting or terrain.
 	if (any(local < 0) || any(local >= args.grid.w)) return false;

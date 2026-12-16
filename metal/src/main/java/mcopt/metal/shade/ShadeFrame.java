@@ -74,6 +74,8 @@ public final class ShadeFrame {
 	 */
 	float[] torchLight() {
 		float k = Live.f(ShadeLook.U + "torch", 1f, 0f, 3f), kelvin = Live.f(ShadeLook.U + "torchKelvin", 0f, 0f, 6500f);
+		// (look pass) no style default: on our lv3 A/B (lhall floor at the torch, look=iteration) 2900/3500/4200 K gave S .43/.30/.17 at
+		// 37-44 degrees, a beige light from an orange flame; the torch's own colour keeps it warm in both looks
 		float[] base = this.blockLight;
 		if (kelvin >= 1000f) {
 			float[] bb = ShadeLook.blackbody(kelvin);

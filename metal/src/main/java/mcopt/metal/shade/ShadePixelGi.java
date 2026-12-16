@@ -57,6 +57,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_INT)),
 			YOUNG_PATHS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_paths").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			LAMP_EDIT_REACH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_lamp_edit_reach").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			YOUNG_BUDGET = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_young_budget").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
@@ -104,6 +106,10 @@ public final class ShadePixelGi {
 			LOOK_EMITTERS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_look_emitters").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			METALFX_ENERGY = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_metalfx_energy").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			ENTITY_SHADE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_entity_shade").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			PLAYER_FEET = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_player_feet").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			CLOUD_SUN = function("mc_gipixel_cloud_sun", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT),
 			GLASS_IDS = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_glass_ids").orElseThrow(),
@@ -375,6 +381,13 @@ public final class ShadePixelGi {
 	// MetalFX's denoised light scaled back to the traced light's level, tile by tile (mcgimetalfxenergy.h). On by default;
 	// set false for MetalFX's own result (the key keeps its test name so that saved values still apply).
 	static final String METALFX_ENERGY = "mcopt.shade.ptgi.test.metalfxEnergy";
+	// An entity's shadow from placed lights follows it within a few frames (GI_RAY_ACTOR_SHADE, PTGI_ISOLATION.md): the page's
+	// "Fast player shadows" (ShadeGiOptions.FAST_PLAYER_SHADOWS), in no preset. Off by default (it adds noise around a moving
+	// player): the history as before, the shadow coming in at the filter's rate. Read live.
+	static final String ENTITY_SHADE = "mcopt.shade.ptgi.test.entityShade";
+	// In first person the ground under the player's feet, which the game does not draw, is lit as if "Your body" were not
+	// over it (GI_RAY_PLAYER_FEET, PTGI_ISOLATION.md). On by default; false for the body's full occlusion there.
+	static final String PLAYER_FEET = "mcopt.shade.ptgi.test.playerFeet";
 	// The compute filter keeps more light detail (PTGI_ISOLATION.md, test switches). Off by default.
 	static final String DETAIL = "mcopt.shade.ptgi.test.detail";
 	// The compute filter shares a young history's lone bright paths out over their surface, at this strength (on, 1, by
@@ -432,6 +445,10 @@ public final class ShadePixelGi {
 	}
 	// The page's "Catch-up rays" (ShadeGiOptions.CATCH_UP) stores its choice here: off, or the budget in percent (0: no limit).
 	static final String YOUNG_BUDGET = YOUNG_PATHS + ".budget";
+	// A placed light that changes restarts the history of receivers more than 12 blocks from it only where they see it (the
+	// trace's lamp-edit bound, ptgi_pixel.metal emitterReject): on by default, read live; false restarts every receiver the
+	// bound alone reaches, as before (in a dim 96-block view, most of it for any lamp in the scene).
+	static final String LAMP_EDIT_REACH = "mcopt.shade.ptgi.test.lampEditReach";
 
 	/**
 	 * The young paths' mode. The budget decides (the page's row, and every preset gives one: GiBudget.CATCH_UP): off when it
@@ -800,6 +817,7 @@ public final class ShadePixelGi {
 			Native.YOUNG_PRIOR.invokeExact(state, youngPrior(), Math.max(0, Math.min(15, Live.i(YOUNG_PRIOR + ".warm", 7))));
 			Native.YOUNG_PATHS.invokeExact(state, youngPaths());
 			Native.YOUNG_BUDGET.invokeExact(state, Live.f(YOUNG_BUDGET, 0f, 0f, 100f) / 100f);
+			Native.LAMP_EDIT_REACH.invokeExact(state, Live.b(LAMP_EDIT_REACH, true) ? 1 : 0);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
@@ -826,6 +844,8 @@ public final class ShadePixelGi {
 			Native.CAUSTICS.invokeExact(state, Live.b(GiTestKey.CAUSTICS, false) && daylight ? 1 : 0);
 			Native.LOOK_EMITTERS.invokeExact(state, Live.b(LOOK_EMITTERS, true) ? 1 : 0);
 			Native.METALFX_ENERGY.invokeExact(state, Live.b(METALFX_ENERGY, true) ? 1 : 0);
+			Native.ENTITY_SHADE.invokeExact(state, Live.b(ENTITY_SHADE, false) ? 1 : 0);
+			Native.PLAYER_FEET.invokeExact(state, Live.b(PLAYER_FEET, true) ? 1 : 0);
 			// Look test switch: the clouds dim the traced sun at each path vertex as shadeCloudShadow dims the raster's (mcgilook.h).
 			boolean cloudSun = daylight && Live.b(LOOK_CLOUD_SUN, false);
 			ByteBuffer cloudLook = cloudSun ? ShadeBindings.currentLook() : null;

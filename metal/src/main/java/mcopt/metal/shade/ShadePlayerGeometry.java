@@ -1,6 +1,7 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 package mcopt.metal.shade;
 
+import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 
@@ -52,7 +53,8 @@ import org.lwjgl.system.MemoryUtil;
  * game would in third person, but into a collector of our own that runs the models and items on the CPU into one vertex
  * list: nothing reaches the screen. The quads go to a primitive acceleration structure of their own (GiPlayer in
  * mcgientities.m) that only reflection rays intersect, so GI is unchanged. Also in third person, so a reflection shows the
- * player whether or not "Trace entity models" is on. Off, it costs one property read a frame.
+ * player whether or not "Trace entity models" is on. Off, it costs one property read a frame. The same model casts the
+ * player's sun shadow in first person (SUN, on by default), which the author's shadow map cannot have.
  */
 public final class ShadePlayerGeometry {
 	static final String KEY = GiTestKey.REFLECTIONS;
@@ -68,6 +70,9 @@ public final class ShadePlayerGeometry {
 	static final String IN_LIGHT = "mcopt.shade.ptgi.test.playerInLight";
 	// On by default under the switch: false leaves the player's model out of the mirrors (a quality level's knob, GiBudget).
 	static final String PLAYER = KEY + ".player";
+	// The player's sun shadow in first person, traced against this model (gi_player_sun, look bit 6), at every level. On by
+	// default; in third person the author's entity casters draw it, and a spectator or an invisible player casts none.
+	static final String SUN = "mcopt.shade.ptgi.test.playerSun";
 	private static final boolean STATS = ShadeExperimental.PTGI_DEV && Boolean.getBoolean("mcopt.shade.ptgi.playerGeometry.stats"); // (developer aid)
 	// GI_PLAYER_STRIDE, GI_PLAYER_QUADS and GI_PLAYER_DRAWS in mcgientities.h; a draw record is GiPlayerDrawInput.
 	private static final int STRIDE = 24, MAX_QUADS = 8192, MAX_DRAWS = 64, DRAW_BYTES = 24;
@@ -95,23 +100,38 @@ public final class ShadePlayerGeometry {
 		static final MethodHandle COST = function("mc_gipixel_player_cost", FunctionDescriptor.of(JAVA_LONG, JAVA_LONG));
 		static final MethodHandle LOOK = function("mc_gipixel_player_look", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
 		static final MethodHandle LIGHT_QUADS = function("mc_gipixel_player_light_quads", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
+		static final MethodHandle SUN = function("mc_gipixel_player_sun", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT));
 	}
 
 	private ShadePlayerGeometry() {}
 
 	/** End of LevelRenderer.submitEntities. */
 	public static void capture(EntityRenderDispatcher dispatcher, LevelRenderState level) {
-		// (PLAYER false keeps the model out of the mirrors: captured only for the player-in-light switch, sent with look bit 5)
-		boolean inLight = Live.b(IN_LIGHT, false), mirrors = Live.b(KEY, false) && Live.b(PLAYER, true), on = mirrors || inLight;
-		if (!on && !sent) return;
 		long pixels = ShadePathGi.ready() ? ShadePixelGi.nativeState() : 0;
 		if (pixels == 0) { sent = false; return; }
+		// (PLAYER false keeps the model out of the mirrors: captured only for the player-in-light switch or the sun shadow, sent
+		// with look bit 5)
+		boolean inLight = Live.b(IN_LIGHT, false), mirrors = Live.b(KEY, false) && Live.b(PLAYER, true), on = mirrors || inLight || sunShadow(level);
+		if (!on && !sent) return;
 		long cpu = ShadeGiTimings.cpuMark();
 		try {
 			capture(dispatcher, level, on, inLight, mirrors, pixels);
 		} finally {
 			ShadeGiTimings.cpuAdd(cpu);
 		}
+	}
+
+	/**
+	 * The player's sun shadow is traced this frame: the switch is on, the camera is the player's own in first person, the player
+	 * is neither a spectator nor invisible, and the author's shadows and entity shadows are on (without them no entity casts a
+	 * sun shadow in third person either; EntityCasters, its live pause included).
+	 */
+	private static boolean sunShadow(LevelRenderState level) {
+		Minecraft mc = Minecraft.getInstance();
+		LocalPlayer player = mc.player;
+		return Live.b(SUN, true) && level.cameraRenderState.isFirstPerson && player != null && mc.getCameraEntity() == player
+			&& !player.isSpectator() && !player.isInvisible() && Shade.frame().shadowsEnabled && EntityCasters.ON
+			&& !Boolean.getBoolean("mcopt.shade.entityShadows.pause");
 	}
 
 	private static void capture(EntityRenderDispatcher dispatcher, LevelRenderState level, boolean on, boolean inLight, boolean mirrors,
@@ -121,10 +141,18 @@ public final class ShadePlayerGeometry {
 			LocalPlayer player = mc.player;
 			int quads = 0;
 			boolean log = STATS || ShadeExperimental.PTGI_DEV && Live.b(LOG, false), firstPerson = level.cameraRenderState.isFirstPerson;
+			boolean sun = sunShadow(level);
+			if (sun) {
+				// The author's soft shadow's spread (shade_m2.metal shadeShadow2): his sun radius for the penumbra, his least
+				// blur and his near cascade's blocks per texel.
+				java.nio.ByteBuffer look = ShadeBindings.currentLook().order(java.nio.ByteOrder.LITTLE_ENDIAN);
+				Native.SUN.invokeExact(pixels, (float)Math.tan(look.getFloat(ShadeLook.USER0) * 1.6f), look.getFloat(ShadeLook.LOOK2B + 12),
+					Shade.frame().cascadeTexel0);
+			}
 			String view = player == null ? "no player" : mc.getCameraEntity() != player ? "camera on another entity"
 				: firstPerson ? "first person" : "third person";
 			Native.LOOK.invokeExact(pixels, (ShadeExperimental.PTGI_DEV && Live.b(DEBUG, false) ? 1 : 0) | (Live.b(LIGHTS, true) ? 2 : 0) | (inLight ? 4 : 0)
-				| (firstPerson ? 8 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) && !firstPerson ? 16 : 0) | (mirrors ? 0 : 32)
+				| (firstPerson ? 8 : 0) | (Live.b(ShadeEntityGeometry.KEY, false) && !firstPerson ? 16 : 0) | (mirrors ? 0 : 32) | (sun ? 64 : 0)
 				| Math.round(Live.f(STRENGTH, 0, 0, 100)) << 8);
 			if (on && player != null && mc.level != null && mc.getCameraEntity() == player) {
 				float partial = mc.getDeltaTracker().getGameTimeDeltaPartialTick(!mc.level.tickRateManager().isEntityFrozen(player));

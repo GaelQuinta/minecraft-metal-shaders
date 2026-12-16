@@ -159,7 +159,9 @@ void mc_gipixel_rough_reflections(GiPixel *s, int on) {
 void mc_gipixel_materials(GiPixel *s, int on) {
 	if (s) s->materials = s->materialsWanted = on != 0;
 }
-// Test aid (fixtures only): GiRoughFrame.debug, 1 no pre-blur or clamp, 2 reproject by the surface point, 4 no history.
+// Test aid (fixtures only): GiRoughFrame.debug, 1 no pre-blur or clamp, 2 reproject by the surface point, 4 no history,
+// 16 the clamp from the history alone, as before the clamp looked at the new samples around it.
+// 32 the pre-blur, the history's taps and the spatial filter's mirror rule blind to roughness, as before.
 void mc_gipixel_rough_debug(GiPixel *s, int bits) {
 	if (s) s->roughDebug = (uint32_t)bits;
 }

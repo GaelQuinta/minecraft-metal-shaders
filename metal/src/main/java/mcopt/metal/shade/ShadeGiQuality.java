@@ -232,25 +232,46 @@ final class ShadeGiQuality {
 		float budget = GiBudget.budgetMs(targetFps());
 		float frame = (float) (mcopt.metal.shade.taa.ShadeTaa.ON ? mcopt.metal.shade.taa.ShadeTaa.gpuFrameMs() : 0);
 		float[] stages = ShadeGiTimings.stages();
-		float[] features = new float[GiBudget.FEATURES];
-		boolean water = on(base[GiBudget.FEATURE0 + GiBudget.WATER], GiBudget.WATER);
-		boolean rough = on(base[GiBudget.FEATURE0 + GiBudget.ROUGH], GiBudget.ROUGH);
-		// The reflection stage times the water mirror and rough metals together: split it only when one of them runs.
-		if (water != rough) features[water ? GiBudget.WATER : GiBudget.ROUGH] = stages[ShadeGiTimings.REFLECT];
-		features[GiBudget.GLASS] = stages[ShadeGiTimings.GLASS] + stages[ShadeGiTimings.GLASS_BLEND];
-		features[GiBudget.SHAFTS] = stages[ShadeGiTimings.SHAFTS];
-		// on before the budget and not dropped yet (glass and the player's model run only under the water mirror's switch)
+		// running now: on before the budget and not dropped (glass and the player's model only under the water mirror's switch)
 		int droppable = 0;
-		for (int f = 0; f < GiBudget.FEATURES; f++)
-			if (on(base[GiBudget.FEATURE0 + f], f) && (f != GiBudget.GLASS && f != GiBudget.PLAYER || water)) droppable |= 1 << f;
+		for (int f = 0; f < GiBudget.FEATURES; f++) if (on(base[GiBudget.FEATURE0 + f], f)) droppable |= 1 << f;
 		droppable &= ~state.dropped();
+		if ((droppable & 1 << GiBudget.WATER) == 0) droppable &= ~(1 << GiBudget.GLASS | 1 << GiBudget.PLAYER);
 		int percent = scalePercent(base[GiBudget.SCALE], autoPercent), drops = state.scaleDrops();
 		int at = GiBudget.ladderScale(percent, drops);
 		int steps = GiBudget.stepsBelow(at);
 		float next = steps > 0 ? (float) GiBudget.ladderScale(percent, drops + 1) / at : 1f;
 		float up = drops > 0 ? (float) at / GiBudget.ladderScale(percent, drops - 1) : 1f;
 		var room = new GiBudget.Room(steps, next * next, up * up, droppable, worldCanLower(), loading());
-		state = GiBudget.step(state, new GiBudget.Measure(frame, stages[ShadeGiTimings.TRACE], features), budget, room);
+		// Fresh stage times tell a pass that ran from one that did not (no glass in the scene): a stage whose pass did not run
+		// since the last read goes in as 0, absent. GiBudget.measure splits the reflection stage between the water mirror and
+		// the rough passes.
+		float reflect = ShadeGiTimings.ran(ShadeGiTimings.REFLECT) ? stages[ShadeGiTimings.REFLECT] : 0f;
+		float glass = ShadeGiTimings.ran(ShadeGiTimings.GLASS) || ShadeGiTimings.ran(ShadeGiTimings.GLASS_BLEND)
+			? stages[ShadeGiTimings.GLASS] + stages[ShadeGiTimings.GLASS_BLEND] : 0f;
+		float shafts = ShadeGiTimings.ran(ShadeGiTimings.SHAFTS) ? stages[ShadeGiTimings.SHAFTS] : 0f;
+		var measure = GiBudget.measure(frame, stages[ShadeGiTimings.TRACE], reflect, glass, shafts, ShadeGiTimings.timed(), droppable,
+			ShadePbr.strength("specular") > 0);
+		var before = state;
+		state = GiBudget.step(state, measure, budget, room);
+		if (state.stack().length != before.stack().length) note(before, state, measure, budget, reflect, glass);
+	}
+
+	/**
+	 * One log line for each thing the budget lowers or puts back, with the measurement it acted on: the budget changes what is
+	 * drawn, and without the line a log cannot say which step it took or why. Changes are at least SETTLE frames apart.
+	 */
+	private static void note(GiBudget.State before, GiBudget.State after, GiBudget.Measure m, float budget, float reflect, float glass) {
+		boolean lowered = after.stack().length > before.stack().length;
+		int i = lowered ? after.stack().length - 1 : GiBudget.restoreIndex(before);
+		int action = (lowered ? after : before).stack()[i];
+		float ms = (lowered ? after : before).saved()[i];
+		StringBuilder down = new StringBuilder();
+		for (int a : after.stack()) down.append(down.length() > 0 ? " " : "").append(a == GiBudget.SCALE_STEP ? "rays" : GiBudget.FEATURE_NAMES[a]);
+		System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI budget: %s %s (%.2f ms predicted; frame %.2f of %.2f ms, trace %.2f, "
+			+ "reflections %.2f, glass %.2f); lowered now: %s", lowered ? "lowered" : "restored",
+			action == GiBudget.SCALE_STEP ? "rays" : GiBudget.FEATURE_NAMES[action], ms, m.frameMs(), budget, m.traceMs(), reflect, glass,
+			down.length() > 0 ? down : "nothing"));
 	}
 
 	/** Sections waiting for the world's mesh compiler above which the world counts as loading (a block edit queues a few). */

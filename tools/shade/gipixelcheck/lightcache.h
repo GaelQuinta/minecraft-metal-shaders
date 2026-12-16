@@ -35,7 +35,7 @@ enum { LC_ROOM, LC_WINDOW, LC_NIGHT, LC_WHITE, LC_LAMPS, LC_FURNACE };
 static const double lcTorch[3] = {10.5, 12.5, 16.5}, lcTorch2[3] = {22.5, 8.5, 10.5};
 // kind LC_ROOM and LC_WHITE: a closed room (interior 4..27 x 4..19 x 4..27) of albedo a with a pillar; torch (bit 0),
 // second torch (bit 1), wall at x 14 from floor to y 15 (bit 2). LC_WINDOW: the room with an opening through its +X wall,
-// open to the sky beyond. LC_NIGHT: ground up to y 4 with a few walls and pillars, open sky, a torch.
+// open to the sky beyond, and its torches only with bit 3. LC_NIGHT: ground up to y 4 with a few walls and pillars, open sky, a torch.
 static void lcScene(GiCell *cells, int n, int kind, float a, int extras) {
 	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
 	for (int z = 0; z < n; z++)
@@ -85,7 +85,7 @@ static void lcScene(GiCell *cells, int n, int kind, float a, int extras) {
 	if (kind == LC_LAMPS || kind == LC_FURNACE) return;
 	const double *torches[2] = {lcTorch, lcTorch2};
 	for (int i = 0; i < 2; i++) {
-		if (kind == LC_WINDOW || !(extras & (1 << i))) continue;
+		if ((kind == LC_WINDOW && !(extras & 8)) || !(extras & (1 << i))) continue;
 		const double *t = kind == LC_NIGHT ? (const double[3]){16.5, 6.5, 14.5} : torches[i];
 		GiCell *c = cells + giIndex((int)t[0], (int)t[1], (int)t[2], n);
 		c->emission[0] = 2.4f;
@@ -921,6 +921,312 @@ static void lcBounceEdits(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene
 		check(within[1] > 0 && within[1] <= within[0] + 2, "the cache's image follows the edit as fast as today's path");
 	}
 }
+// The traced image's daylight share over `frames` frames: the luminance of its valid texels that the sky and sun carry
+// (raw alpha is 1 + the share that is not daylight, with the compute filter) over their luminance.
+static double lcDaylightShare(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams *p,
+                              const GiCell *cells, int n, int frames, uint32_t *frame, bool reset) {
+	double day = 0, all = 0;
+	for (int f = 0; f < frames; f++) {
+		lcFrame(s, g, enc, scene, depth, p, cells, n, (*frame)++, reset && f == 0);
+		float *v = pixels(enc, s->raw);
+		for (int i = 0; i < s->w * s->h; i++) {
+			float a = v[4 * i + 3];
+			if (a < 1 || a > 2 || !isfinite(v[4 * i] + v[4 * i + 1] + v[4 * i + 2])) continue;
+			double l = lcLum(v + 4 * i);
+			day += l * (2 - a);
+			all += l;
+		}
+		free(v);
+	}
+	return all > 0 ? day / all : 0;
+}
+// (l) The daylight share of the bounce part's light after the daylight level changes under a settled cache (dawn, dusk): a
+// node keeps its light with the daylight it held as found and moves that part to this frame's level as it is read
+// (giCacheBounceRead), and the share it hands the path must be that of the light it returns. The traced image's daylight
+// share (which sets the filter's history limit per texel), the cache's against today's path at the new level, frames 1 to
+// 32 after the change: the window room at dawn (a fifth of the level to all of it) and at dusk, a closed room lit by a
+// torch (no daylight reaches it: the share stays 0) and the window room with a torch at dawn and at dusk.
+static void lcDaylightLevels(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
+                             GiCell *cells, GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const int kinds[5] = {LC_WINDOW, LC_WINDOW, LC_ROOM, LC_WINDOW, LC_WINDOW}, extras[5] = {0, 0, 1, 1 | 8, 1 | 8};
+	const float from[5] = {.2f, 1, 1, .2f, 1}, to[5] = {1, .2f, .2f, 1, .2f};
+	const char *names[5] = {"window room at dawn", "window room at dusk", "torch-lit closed room at dusk", "window room with a torch at dawn",
+	                        "window room with a torch at dusk"};
+	uint32_t frame = 500000;
+	for (int k = 0; k < 5; k++) {
+		lcScene(cells, n, kinds[k], .6f, extras[k]);
+		lcLight(&p, LC_WINDOW);
+		publish(g, cells, gp);
+		lcView(&p, proj, kinds[k], n);
+		const simd_float4 sun = p.sun, sky = p.sky;
+		double before[2], after[2], settledShare = 0;
+		for (int on = 0; on < 2; on++) {
+			lcOnBounce(s, on);
+			p.sun = sun * from[k], p.sky = sky * from[k];
+			before[on] = lcDaylightShare(s, g, enc, scene, depth, &p, cells, n, on ? 300 : 32, &frame, true);
+			p.sun = sun * to[k], p.sky = sky * to[k];
+			after[on] = lcDaylightShare(s, g, enc, scene, depth, &p, cells, n, 32, &frame, false);
+		}
+		lcOnBounce(s, false);
+		settledShare = after[0];
+		printf("LIGHT_CACHE daylight share, %s (level x%.1f to x%.1f): the traced image's share before the change %.4f with today's "
+		       "path, %.4f with the cache's; frames 1 to 32 after it %.4f and %.4f (%+.4f)\n", names[k], from[k], to[k], before[0],
+		       before[1], after[0], after[1], after[1] - after[0]);
+		check(fabs(after[1] - after[0]) <= .01 + .02 * settledShare, "the cache's daylight share after a change of level is today's path's (within 0.01 + 2%)");
+		if (kinds[k] == LC_ROOM) check(after[1] == 0 && after[0] == 0, "no daylight share where no daylight reaches");
+		fflush(stdout);
+	}
+}
+// The CPU's giHash (ptgi.metal).
+static uint32_t lcHashWord(uint32_t v) {
+	v ^= v >> 16;
+	v *= 0x7feb352du;
+	v ^= v >> 15;
+	v *= 0x846ca68bu;
+	return v ^ (v >> 16);
+}
+static NSString *lcShaderDir; // (the shaders the run was given, for the schedule probe)
+// (m) The bounce part's refresh schedule against the young skip and the bounce lattice, enumerated on the GPU with the
+// shaders' own functions (giCacheRefreshDue, giYoungSkipTurn, giBounceTexel, giBounceFrame) over 4096 frames at the 692x434
+// and 864x542 trace grids. A settled 8x8 tile in a held view traces one frame of each pair; every such tile must still get
+// a refresh on a frame it traces at least once in 34 frames (one in 32 on average), and before the skip applies one in 16
+// (at most 17 apart). In the bounce pass (mcopt.shade.ptgi.test.bounceScale) a tile of packed threads refreshes at the lattice
+// offset of its due frames: over the run every offset of cycles 2, 4, 9 and 16 must take its share (within 20%), the
+// lattice turning each frame and every second frame (with the skip).
+static void lcRefreshSchedule(Enc *enc) {
+	static const char *probe =
+		"\nkernel void lc_refresh_settled(constant uint4 *q [[buffer(0)]], device uint4 *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {"
+		"	if (i >= q[0].x * q[0].y) return;"
+		"	uint2 tile = uint2(i % q[0].x, i / q[0].x);"
+		"	uint last = q[1].x, longest = 0, traced = 0, due = 0, dueLongest = 0, dueLast = q[1].x;"
+		"	for (uint f = q[1].x; f < q[1].x + q[0].z; f++) {"
+		"		if (!giCacheRefreshDue(tile, f, q[0].w)) continue;"
+		"		due++; dueLongest = max(dueLongest, f + 1 - dueLast); dueLast = f + 1;"
+		"		if (giYoungSkipTurn(tile, f)) continue;"
+		"		traced++; longest = max(longest, f + 1 - last); last = f + 1;"
+		"	}"
+		"	out[i] = uint4(traced, max(longest, q[1].x + q[0].z - last), due, max(dueLongest, q[1].x + q[0].z - dueLast));"
+		"}\n"
+		"kernel void lc_refresh_lattice(constant GiPixelParams &p [[buffer(0)]], constant uint4 *q [[buffer(1)]], device uint *out [[buffer(2)]],"
+		"                               uint i [[thread_position_in_grid]]) {"
+		"	if (i >= q[0].x * q[0].y) return;"
+		"	uint2 tile = uint2(i % q[0].x, i / q[0].x), lane = tile * 8u;"
+		"	uint cycle = giBounceCycle(p), side = cycle < 4u ? 2u : giBounceSide(cycle);"
+		"	for (uint k = 0; k < 16u; k++) out[16u * i + k] = 0;"
+		"	for (uint f = q[1].x; f < q[1].x + q[0].z; f++) {"
+		"		if (!giCacheRefreshDue(tile, f, q[0].w)) continue;"
+		"		uint2 at = giBounceTexel(lane, cycle, giBounceFrame(p, f));"
+		"		uint k = cycle < 4u ? at.x - 2u * lane.x : (at.y - lane.y * side) * side + (at.x - lane.x * side);"
+		"		out[16u * i + min(k, 15u)]++;"
+		"	}"
+		"}\n";
+	NSError *err = nil;
+	id<MTLLibrary> lib = [enc->ctx->device newLibraryWithSource:[fixtureShaders(lcShaderDir) stringByAppendingString:@(probe)] options:nil error:&err];
+	check(lib != nil, err.localizedDescription.UTF8String);
+	id<MTLFunction> settledFn = [lib newFunctionWithName:@"lc_refresh_settled"], latticeFn = [lib newFunctionWithName:@"lc_refresh_lattice"];
+	id<MTLComputePipelineState> settled = [enc->ctx->device newComputePipelineStateWithFunction:settledFn error:&err];
+	id<MTLComputePipelineState> lattice = settled ? [enc->ctx->device newComputePipelineStateWithFunction:latticeFn error:&err] : nil;
+	check(settled && lattice, "the refresh schedule probe builds");
+	enum { FRAMES = 4096, REFRESH = 16 };
+	const uint32_t start = 1000003; // (any frame number: the schedule turns with it)
+	const int grids[2][2] = {{692, 434}, {864, 542}};
+	id<MTLBuffer> out = [enc->ctx->device newBufferWithLength:(size_t)16 * 4 * 120 * 72 options:MTLResourceStorageModeShared];
+	bool ok = true;
+	for (int gi = 0; gi < 2; gi++) {
+		int w = grids[gi][0], h = grids[gi][1], tx = (w + 7) / 8, ty = (h + 7) / 8, tiles = tx * ty;
+		uint32_t q[8] = {(uint32_t)tx, (uint32_t)ty, FRAMES, REFRESH, start, 0, 0, 0};
+		id<MTLComputeCommandEncoder> e = [mc_frame_cmd(enc) computeCommandEncoder];
+		[e setComputePipelineState:settled];
+		[e setBytes:q length:sizeof q atIndex:0];
+		[e setBuffer:out offset:0 atIndex:1];
+		[e dispatchThreads:MTLSizeMake((NSUInteger)tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+		[e endEncoding];
+		finish(enc);
+		const uint32_t *v = out.contents;
+		int never = 0, longest = 0, dueLongest = 0, over = 0;
+		long traced = 0, due = 0;
+		for (int t = 0; t < tiles; t++) {
+			never += v[4 * t] == 0;
+			over += v[4 * t + 1] > 34;
+			longest = v[4 * t + 1] > (uint32_t)longest ? (int)v[4 * t + 1] : longest;
+			dueLongest = v[4 * t + 3] > (uint32_t)dueLongest ? (int)v[4 * t + 3] : dueLongest;
+			traced += v[4 * t], due += v[4 * t + 2];
+		}
+		printf("LIGHT_CACHE refresh schedule, %dx%d trace grid (%d tiles), %d frames: settled tiles with no refresh on a traced frame %d, "
+		       "with a wait over 34 frames %d, longest wait %d frames, refreshes traced 1 in %.1f tile-frames; before the skip: due 1 in "
+		       "%.1f, longest wait %d\n", w, h, tiles, FRAMES, never, over, longest, (double)tiles * FRAMES / fmax(traced, 1),
+		       (double)tiles * FRAMES / fmax(due, 1), dueLongest);
+		ok = ok && never == 0 && over == 0 && dueLongest <= REFRESH + 1 && fabs((double)tiles * FRAMES / fmax(due, 1) - REFRESH) < .01 &&
+		     fabs((double)tiles * FRAMES / fmax(traced, 1) - 2 * REFRESH) < .5;
+		// The bounce pass's packed tiles
+		const int cycles[4] = {2, 4, 9, 16};
+		for (int c = 0; c < 4; c++)
+			for (int half = 0; half < 2; half++) {
+				int cycle = cycles[c], side = cycle < 4 ? 0 : cycle >= 16 ? 4 : cycle >= 9 ? 3 : 2;
+				int lw = cycle < 4 ? (w + 1) / 2 : (w + side - 1) / side, lh = cycle < 4 ? h : (h + side - 1) / side;
+				int ltx = (lw + 7) / 8, lty = (lh + 7) / 8, lt = ltx * lty, offsets = cycle < 4 ? 2 : cycle;
+				GiPixelParams pp = {0};
+				pp.moverBounds[80].w = half ? -cycle : cycle;
+				uint32_t lq[8] = {(uint32_t)ltx, (uint32_t)lty, FRAMES, REFRESH, start, 0, 0, 0};
+				e = [mc_frame_cmd(enc) computeCommandEncoder];
+				[e setComputePipelineState:lattice];
+				[e setBytes:&pp length:sizeof pp atIndex:0];
+				[e setBytes:lq length:sizeof lq atIndex:1];
+				[e setBuffer:out offset:0 atIndex:2];
+				[e dispatchThreads:MTLSizeMake((NSUInteger)lt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+				[e endEncoding];
+				finish(enc);
+				const uint32_t *o = out.contents;
+				double least = 1e9, most = 0;
+				int missing = 0;
+				for (int t = 0; t < lt; t++) {
+					double total = 0;
+					for (int k = 0; k < offsets; k++) total += o[16 * t + k];
+					bool miss = false;
+					for (int k = 0; k < offsets; k++) {
+						double share = o[16 * t + k] / fmax(total, 1) * offsets;
+						least = fmin(least, share), most = fmax(most, share);
+						miss |= o[16 * t + k] == 0;
+					}
+					missing += miss;
+				}
+				printf("LIGHT_CACHE refresh schedule, %dx%d, bounce cycle %d, lattice turning %s: per tile of packed threads, the due "
+				       "frames' share at each lattice offset from %.2f to %.2f of an equal share; tiles that never refresh at some offset "
+				       "%d of %d\n", w, h, cycle, half ? "every second frame" : "each frame", least, most, missing, lt);
+				ok = ok && least >= .8 && most <= 1.25 && missing == 0;
+			}
+	}
+	fflush(stdout);
+	check(ok, "every settled tile refreshes on a traced frame within 34 frames, every tile once in 16 before the skip, and every "
+	          "lattice offset takes its share of the refreshes");
+	printf("PASS light cache refresh schedule\n");
+	[out release];
+	[settled release];
+	[lattice release];
+	[settledFn release];
+	[latticeFn release];
+	[lib release];
+}
+// (n) What the schedule does to the light (a measurement for choosing it; GI_LIGHT_CACHE_PARTS=n alone): the lamp-lit room,
+// the room of 54 torches and the window room by day, held, with the bounce part and the young paths' skip (mode 2), as the
+// game runs a settled view: against a converged reference with the cache off (GI_LIGHT_CACHE_REFERENCE_FRAMES, 512), the mean
+// of the frames each texel traced over 256 frames after 300 of warm-up, by class: the trace tiles whose refreshes the
+// even period put on skipped frames only (giHash(tile) + x + y odd) and the others; with GI_BOUNCE_SCALE (the split: its
+// lattice at 25%, cycle 4), the texels at the lattice offset that period refreshed and the others. And the nodes' age: per
+// node read on every frame of the 256, the frames between two changes of its mean (a deposit moves it; the window's decay
+// does not). GI_LIGHT_CACHE_SEED=<n> starts at other frame numbers (other random sequences).
+static void lcRefreshLight(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                           GiParams *gp) {
+	int n = gp->info[0];
+	simd_float4x4 proj = lcLens((int)scene.width, (int)scene.height);
+	const int kinds[3] = {LC_ROOM, LC_LAMPS, LC_WINDOW};
+	const char *names[3] = {"lamp-lit room", "room of 54 torches", "window room by day"};
+	int frames = getenv("GI_LIGHT_CACHE_REFERENCE_FRAMES") ? atoi(getenv("GI_LIGHT_CACHE_REFERENCE_FRAMES")) : 512;
+	int split = getenv("GI_BOUNCE_SCALE") ? atoi(getenv("GI_BOUNCE_SCALE")) : 0;
+	// (GI_LIGHT_CACHE_SEED=<n>: other frame numbers, so other random sequences, for the spread of a run against itself)
+	uint32_t frame = 600000 + (getenv("GI_LIGHT_CACHE_SEED") ? (uint32_t)atoi(getenv("GI_LIGHT_CACHE_SEED")) * 7919u : 0);
+	for (int k = 0; k < 3; k++) {
+		int kind = kinds[k];
+		lcScene(cells, n, kind, .6f, 1);
+		GiParams params = *gp;
+		lcLight(&p, kind);
+		for (int c = 0; c < 3; c++) params.sun[c] = p.sun[c], params.sky[c] = p.sky[c], params.dir[c] = p.lightDir[c];
+		publish(g, cells, &params);
+		lcView(&p, proj, kind, n);
+		mc_gipixel_young_paths(s, 0);
+		mc_gipixel_bounce_scale(s, 0);
+		double *reference = lcReferenceImage(s, g, enc, scene, depth, &p, cells, n, frames, &frame);
+		int texels = s->w * s->h;
+		// The classes
+		uint8_t *cls = calloc(texels, 1);
+		for (int y = 0; y < s->h; y++)
+			for (int x = 0; x < s->w; x++) {
+				if (!split) {
+					uint32_t tx = x >> 3, ty = y >> 3;
+					cls[y * s->w + x] = ((tx + ty + lcHashWord(tx | (ty << 16))) & 1) != 0;
+				} else {
+					// (cycle 4, turning every second frame: the due frames f = -h mod 16 always meet (f >> 1) & 3 = (r >> 1) & 3)
+					static const int order4[4] = {0, 3, 1, 2};
+					uint32_t lx = x >> 1, ly = y >> 1, tx = lx >> 3, ty = ly >> 3, r = (0u - lcHashWord(tx | (ty << 16))) & 15u;
+					int j = order4[(r >> 1) & 3];
+					cls[y * s->w + x] = !((x & 1) == (j & 1) && (y & 1) == (j >> 1));
+				}
+			}
+		mc_gipixel_young_paths(s, 2);
+		if (split) mc_gipixel_bounce_scale(s, split);
+		lcOnBounce(s, true);
+		for (int f = 0; f < 300; f++) lcFrame(s, g, enc, scene, depth, &p, cells, n, frame++, f == 0);
+		double *sum = calloc(texels, sizeof(double));
+		int *seen = calloc(texels, sizeof(int)), skipped = 0, judged = 0;
+		LcTable last = lcTable(s, enc);
+		int slots = last.slots;
+		int *lastChange = calloc(slots, sizeof(int)), *longest = calloc(slots, sizeof(int)), *reads = calloc(slots, sizeof(int));
+		long gapSum = 0, gapCount = 0;
+		enum { RUN = 256 };
+		for (int f = 0; f < RUN; f++) {
+			lcFrame(s, g, enc, scene, depth, &p, cells, n, frame++, false);
+			float *v = pixels(enc, s->raw);
+			for (int i = 0; i < texels; i++) {
+				float a = v[4 * i + 3];
+				if (a >= .5f && a < 1) skipped++;
+				if (a < 1 || !isfinite(v[4 * i] + v[4 * i + 1] + v[4 * i + 2])) continue;
+				sum[i] += lcLum(v + 4 * i), seen[i]++, judged++;
+			}
+			free(v);
+			LcTable now = lcTable(s, enc);
+			uint32_t stamp = 2 * s->cache->frame;
+			for (int i = 0; i < slots; i++) {
+				const float *a = last.nodes + LC_FLOATS * i, *b = now.nodes + LC_FLOATS * i;
+				if (now.keys[i] != last.keys[i] || b[13] <= 0) {
+					lastChange[i] = f, longest[i] = 0, reads[i] = 0;
+					continue;
+				}
+				if ((((const uint32_t *)b)[0] >> 1) + 1 >= (stamp >> 1)) reads[i]++;
+				double before = a[13] > 0 ? lcLum(a + 10) / a[13] : -1, after = lcLum(b + 10) / b[13];
+				if (fabs(after - before) > 1e-6 * fmax(after, 1e-6)) {
+					int gap = f - lastChange[i];
+					if (gap > longest[i]) longest[i] = gap;
+					if (reads[i] == f + 1) gapSum += gap, gapCount++;
+					lastChange[i] = f;
+				}
+			}
+			lcFree(&last);
+			last = now;
+		}
+		// The nodes read on every frame: their longest wait for a deposit (counting the run's end as one)
+		int readNodes = 0, over32 = 0, over64 = 0, worst = 0;
+		for (int i = 0; i < slots; i++) {
+			if (reads[i] != RUN) continue;
+			int wait = longest[i] > RUN - 1 - lastChange[i] ? longest[i] : RUN - 1 - lastChange[i];
+			readNodes++, over32 += wait > 32, over64 += wait > 64;
+			if (wait > worst) worst = wait;
+		}
+		lcFree(&last);
+		lcOnBounce(s, false);
+		mc_gipixel_young_paths(s, 0);
+		mc_gipixel_bounce_scale(s, 0);
+		double m[2] = {0}, r[2] = {0}, e2[2] = {0};
+		int c[2] = {0};
+		for (int i = 0; i < texels; i++) {
+			if (reference[i] < 0 || !seen[i]) continue;
+			double mean = sum[i] / seen[i];
+			int q = cls[i];
+			m[q] += mean, r[q] += reference[i], e2[q] += (mean - reference[i]) * (mean - reference[i]), c[q]++;
+		}
+		printf("LIGHT_CACHE refresh and the light, %s%s: texels skipped %.1f%% of texel-frames; against the %d-frame reference, the "
+		       "classes %s %d texels %+.2f%% (rms %.4f), %s %d texels %+.2f%% (rms %.4f); nodes read on every frame %d, the frames "
+		       "between deposits %.2f on average, a wait over 32 frames on %d, over 64 on %d, longest %d\n", names[k],
+		       split ? " (bounce split, cycle 4)" : "", 100.0 * skipped / fmax(skipped + judged, 1), frames,
+		       split ? "off the refreshed offset" : "refreshed on skipped frames only", c[1], 100 * (m[1] / fmax(r[1], 1e-30) - 1),
+		       sqrt(e2[1] / fmax(c[1], 1)) / (r[1] / fmax(c[1], 1)), split ? "at it" : "the others", c[0],
+		       100 * (m[0] / fmax(r[0], 1e-30) - 1), sqrt(e2[0] / fmax(c[0], 1)) / (r[0] / fmax(c[0], 1)), readNodes,
+		       gapCount ? (double)gapSum / gapCount : 0, over32, over64, worst);
+		fflush(stdout);
+		free(lastChange), free(longest), free(reads), free(sum), free(seen), free(cls), free(reference);
+	}
+}
 // (k) Cost with the bounce part (with GI_LIGHT_CACHE_PARTS=k alone): the room of 54 torches and the pool at night, held, at
 // the run's trace grid, in ABCD blocks: off, the cache with its bounce part, bounce sample reuse alone, both.
 static void lcBounceCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
@@ -1066,6 +1372,9 @@ static void lightCacheTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scen
 	if (strchr(parts, 'i')) lcFurnace(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'j')) lcBounceEdits(s, g, enc, scene, depth, p, cells, gp);
 	if (strchr(parts, 'k')) lcBounceCost(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'l')) lcDaylightLevels(s, g, enc, scene, depth, p, cells, gp);
+	if (strchr(parts, 'm')) lcRefreshSchedule(enc);
+	if (strchr(parts, 'n')) lcRefreshLight(s, g, enc, scene, depth, p, cells, gp);
 	printf("PASS light cache\n");
 #endif
 }

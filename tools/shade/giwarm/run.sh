@@ -66,7 +66,29 @@ T="$(fresh)"
 "$T" "$SHADERS" prepare variants
 echo "== cold: the warm-up at the title screen (ultra), then a first world's pipelines must all come from the cache"
 "$(fresh)" "$SHADERS" probe=warm-up warmed=4
+echo "== cold: the same with Fast player shadows on (mcopt.shade.ptgi.test.entityShade: off by default, in no level)"
+"$(fresh)" "$SHADERS" warmed=4s
 echo "== the binary archive (mcopt.shade.ptgi.test.archive): written by a cold first world, then read by a new identity"
 python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$OUT/archive"
 "$(fresh)" "$SHADERS" archive="$OUT/archive" build=3 save
 "$(fresh)" "$SHADERS" archive="$OUT/archive" build=3
+echo "== the archive read and added to: written anew (a first world's file; a session that reads it and adds ultra's first"
+echo "   pipelines must write it and make it grow; the next must find everything that one used in it)"
+AR="$OUT/archive-anew"
+python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)" "$AR"
+"$(fresh)" "$SHADERS" archive="$AR" build=1 save
+"$(fresh)" "$SHADERS" archive="$AR" build=1 extra=24 save=grow
+"$(fresh)" "$SHADERS" archive="$AR" build=1 extra=24 hits fileok
+echo "== two games on one archive folder at once, each reading that file and writing it after every new pipeline"
+python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True); shutil.copytree(sys.argv[2], sys.argv[1])" "$OUT/archive-two" "$AR"
+T1="$(fresh)"
+T2="$(fresh)"
+"$T1" "$SHADERS" archive="$OUT/archive-two" build=1 resave=40 fileok > "$OUT/two-1.log" 2>&1 &
+P=$!
+"$T2" "$SHADERS" archive="$OUT/archive-two" build=1 resave=40 fileok > "$OUT/two-2.log" 2>&1 || { cat "$OUT/two-2.log"; exit 1; }
+wait $P || { cat "$OUT/two-1.log"; exit 1; }
+grep -h "^STEP" "$OUT/two-1.log" "$OUT/two-2.log"
+"$(fresh)" "$SHADERS" archive="$OUT/archive-two" fileok
+echo "== the warm-up's end leaves the world's distant range guides on; a warm-up stopped mid-compile ends soon and runs again"
+"$(fresh)" "$SHADERS" farrange
+"$(fresh)" "$SHADERS" cancelmid=2

@@ -37,7 +37,7 @@
 #ifndef MCOPT_SHADE_CLOUDS_PASSES
 #define MCOPT_SHADE_CLOUDS_PASSES
 
-// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 27 float4 = 560 bytes).
+// Per-frame parameters (mcopt.metal.shade.clouds.CloudParams packs exactly this layout: 2 matrices + 32 float4 = 640 bytes).
 struct CloudParams {
 	float4x4 invViewProj;  //   0 this frame's clip -> camera-relative world, without the TAA jitter
 	float4x4 prevViewProj; //  64 last frame's camera-relative world (re-based on this camera) -> clip, without jitter
@@ -103,8 +103,17 @@ struct CloudParams {
 	                       //     CloudWeather.wetLook, how far the sky is in its rain), y how much its far underside lightens
 	                       //     (.stormHorizon, the same x the closed deck), z the thunder (0..1), w the thunder's light and dark
 	                       //     areas (.stormCells x the thunder)
+	float4 sheetShade;     // 560 (2026-12) the high sheet's shade on the cumulus: x its strength (0 = none; mcopt.shade.clouds.sheetShadow),
+	                       //     y the weather map mip it is read at (its blur), z the radius of the ring of taps (blocks), w unused
+	float4 cirrus2;        // 576 (2026-12, the curled cirrus) x the curl (cirrusCurl), y the
+	                       //     fine filaments' amount (cirrusFilaments), z the field's size (1..4, cirrusSize), w the edge softness
+	                       //     (cirrusSoft); its coverage and extinction are astr2.zw
+	float4 astr;           // 592 (2026-12) the high sheet: x coverage (0 = none), y altitude (absolute y), z extinction per block at
+	                       //     density 1, w the field's size (1..4)
+	float4 astr2;          // 608 x the sheet's shape exponent (soft blankets), y how much the finer field breaks it up (holes),
+	                       //     z the curled cirrus' coverage (0 = none), w its extinction per block at density 1
 };
-static_assert(sizeof(CloudParams) == 560, "CloudParams layout (CloudParams.java)");
+static_assert(sizeof(CloudParams) == 624, "CloudParams layout (CloudParams.java)");
 
 // M3.1 dev bits (CloudParams.lightDir.w; CloudConfig.DEV_*): an M3.1 saving switched back to M3's way, for pricing in game
 #define CLOUD_DEV_OLD_RESOLVE 1024 // the resolve reads its five march distances one by one (M3)
@@ -150,6 +159,7 @@ static inline float cloudStyle(constant CloudParams &c) { return cloudFc ? cloud
 #define CLOUD_MODE_EDGE 16  // the stable resolve's history clamp only where the reprojection depends on the distance (FT1.2)
 #define CLOUD_MODE_ZOOM 64  // (FT2.8, audit idx 12) a zoom in (spyglass, FOV) lowers the history's age by how magnified it is
 #define CLOUD_MODE_DRIFT 32 // the stable resolve trusts less a history that drifts against a pure turn (near clouds: FT2.6)
+// (bit 128, CloudConfig.MODE_REALISTIC: whether the curled cirrus and the high sheet draw at all, is read on the Java side only)
 static inline bool cloudMode(constant CloudParams &c, int bit) { return ((cloudFc ? cloudFcMode : int(c.shadowDir.w)) & bit) != 0; }
 
 constexpr sampler cloudRep(filter::linear, address::repeat);
@@ -621,7 +631,8 @@ static inline float cloudHG(float mu, float g) {
 }
 
 // Phase: a strong forward lobe, a narrow silver-lining peak and a backward lobe (Photon's mix, our weights); k narrows
-// the lobes for the multiple-scattering octaves.
+// the lobes for the multiple-scattering octaves. g and the wider lobe (sunSpread) are the realistic-er page's live keys;
+// their defaults (0.8, 0) keep the previous look exactly.
 static inline float cloudPhase(float mu, float k, constant CloudParams &c) {
 	float g = c.look.z * k;
 	return 0.7 * cloudHG(mu, g) + c.look.y * k * cloudHG(mu, 0.97) + 0.3 * cloudHG(mu, -0.25 * k);
@@ -943,6 +954,174 @@ static inline CloudResult cloudCirrusEnd(CloudCirrusPre pre, float3 dir, constan
 	return o;
 }
 
+// ---- (2026-12) the curled cirrus (cirrus intortus) and the high sheet (astr.*) ---------------------------------------------
+// Two thin high layers: a cirrus of curled, hooked filaments cut by a coverage threshold, and a broken altostratus blanket. The curl
+// is the derivative of a gradient noise (Quilez's analytic form, public), the cut is a threshold on a sum of fields, the light
+// is two Henyey-Greenstein lobes picked by density. Both are thin sheets on the curved plane of their altitude, in the weather
+// map's 16384-block frame (cirrus.zw, wrapped: every multiplier below is a whole number so the field has no seam where it wraps).
+
+// A random unit gradient of lattice point i, the lattice wrapping every n cells.
+static inline float2 cloudHiGrad(int2 i, int n) {
+	int2 m = int2(i.x % n, i.y % n);
+	m += int2(m.x < 0 ? n : 0, m.y < 0 ? n : 0);
+	float a = shadeHash01(shadeHash3(int3(m, 7), 0x51ed270bu)) * 6.2831853;
+	return float2(cos(a), sin(a));
+}
+
+// Gradient noise at p (lattice period n): the value in x, its derivative in yz.
+static inline float3 cloudHiNoiseD(float2 p, int n) {
+	int2 i = int2(floor(p));
+	float2 f = p - float2(i);
+	float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+	float2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+	float2 ga = cloudHiGrad(i, n), gb = cloudHiGrad(i + int2(1, 0), n), gc = cloudHiGrad(i + int2(0, 1), n), gd = cloudHiGrad(i + int2(1, 1), n);
+	float va = dot(ga, f), vb = dot(gb, f - float2(1.0, 0.0)), vc = dot(gc, f - float2(0.0, 1.0)), vd = dot(gd, f - float2(1.0, 1.0));
+	float k = va - vb - vc + vd;
+	float v = va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * k;
+	float2 g = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (float2(u.y, u.x) * k + float2(vb, vc) - va);
+	return float3(v, g);
+}
+
+// The curl (the gradient turned a quarter: divergence free, so the displacement swirls instead of bunching up).
+static inline float2 cloudHiCurl(float2 p, int n) {
+	float3 d = cloudHiNoiseD(p, n);
+	return float2(d.z, -d.y);
+}
+
+// The curled cirrus (cirrus intortus): the broad field (the weather map's cirrus channel, w0) and a finer one, less three
+// octaves of filaments sampled through the curl displaced further each octave (hooks and swirls), cut at the day's coverage.
+// It floats a little above the cirrus fibratus (this mod's own layer, drawn separately), so neither replaces the other.
+static inline CloudResult cloudCirrusCurled(float2 s, half4 w0, float t, float3 dir, constant CloudParams &c, texture2d<half> weather) {
+	CloudResult o;
+	o.S = 0.0;
+	o.T = 1.0;
+	o.dist = -1.0;
+	if (c.astr2.z <= 0.001) return o;
+	float size = c.cirrus2.z;
+	float2 q = s * (size / 16384.0);
+	int n = max(int(size + 0.5), 1);
+	float2 curl = (cloudHiCurl(q * 2.0, 2 * n) * 0.5 + cloudHiCurl(q * 5.0, 5 * n) * 0.25 + cloudHiCurl(q * 17.0, 17 * n) * 0.125) * c.cirrus2.x;
+	// the weather map's mip for this footprint (texels per block at one tile per 16384 blocks / size)
+	float lod = max(log2(max(t * c.windDir.w, 1e-3) * (512.0 * size / 16384.0)), 0.0);
+	// the weather map's channels are flat 0..1; the cut wants fields that sit low and bunch up (a broad one around 0.5, the fine ones around
+	// 0.24), so that the coverage is a small number of the sky, as the day's profiles give it (0.01..0.34: from 2 % to half of the sky)
+	float large = 0.19 + 0.62 * float(w0.b);
+	float base = 0.0085 + 0.455 * float(weather.sample(cloudRepMip, q * 2.0 + curl * 0.05, level(lod + 1.0)).b);
+	float amp = c.cirrus2.y, fil = 0.0, freq = 3.0, push = 0.7;
+	for (int i = 0; i < 3; i++) {
+		fil += amp * 0.455 * (float(weather.sample(cloudRepMip, q * freq + curl * push, level(lod + log2(freq))).a) - 0.5);
+		amp *= 0.5;
+		freq *= 3.0;
+		push *= 0.75;
+	}
+	// (the filaments are centred: their amount changes the shape of the cut, not how much of the sky it takes; 0.124 = the mean of the
+	// three octaves at 0.3, 0.15 and 0.075 of a field centred on 0.236)
+	float f = 0.4 * large + base - 0.124 - fil;
+	float cov = c.astr2.z;
+	float shape = saturate((cov - f) / sqrt(max(cov, 1e-3)));
+	if (shape <= 0.0) return o;
+	float d = pow(shape, 1.0 / max(c.cirrus2.w, 0.2));
+	// thin sheets look denser slantwise (the path through them grows toward the horizon)
+	float tau = d * c.astr2.w * mix(1.0, 1.0 / max(abs(dir.y), 0.2), 0.5);
+	float T = exp(-tau);
+	float mu = dot(dir, c.lightDir.xyz);
+	// the lobe by density: thin filaments scatter forward (the silver edge), dense ones evenly with a little backscatter
+	float pd = 1.0 - exp(-5.0 * d);
+	float phase = mix(cloudHG(mu, 0.8), cloudHG(mu, 0.15), pd) + 0.35 * pd * cloudHG(mu, -0.3);
+	float3 S = (c.light.rgb * (phase * 3.0 * exp(-0.6 * tau)) + c.ambTop.rgb * 0.9) * (1.0 - T) * 0.9;
+	o.S = S;
+	o.T = T;
+	o.dist = t;
+	return o;
+}
+
+// The curled cirrus on its own plane, a little above the cirrus fibratus (cirrus.x + 260 blocks), so both layers show.
+static __attribute__((noinline)) CloudResult cloudCirrusIntortus(float3 dir, constant CloudParams &c, texture2d<half> weather) {
+	CloudResult o;
+	o.S = 0.0;
+	o.T = 1.0;
+	o.dist = -1.0;
+	if (c.astr2.z <= 0.001) return o;
+	CloudRay r = cloudRay(dir, c);
+	float r1, r2;
+	if (!cloudRoots(r.a, r.b, r.y0 - (c.cirrus.x + 260.0), r1, r2)) return o;
+	float t = r1 > 0.0 ? r1 : r2;
+	if (t <= 0.0 || t > c.march.z * 1.6) return o;
+	float2 rel = dir.xz * t;
+	float2 wd = c.windDir.xy, wn = float2(-wd.y, wd.x);
+	float2 s = c.cirrus.zw + float2(dot(rel, wd), dot(rel, wn));
+	float lod = max(log2(max(t * c.windDir.w, 1e-3) * (512.0 * c.cirrus2.z / 16384.0)), 0.0);
+	half4 w0 = weather.sample(cloudRepMip, s * (c.cirrus2.z / 16384.0), level(lod));
+	return cloudCirrusCurled(s, w0, t, dir, c, weather);
+}
+
+// The shape (0..1) of the high sheet at s (the streaks' frame): a broad field and a finer, leaning one, cut at the coverage and
+// squared (soft blankets with holes).
+static inline float cloudStratShape(float2 s, float lod, constant CloudParams &c, texture2d<half> weather) {
+	float2 q = s * (c.astr.w / 16384.0);
+	float large = float(weather.sample(cloudRepMip, q, level(lod)).r);
+	float fine = 1.0 - float(weather.sample(cloudRepMip, q * 4.0 + float2(large, -large) * 0.06, level(lod + 2.0)).b);
+	float f = large + fine * (0.8 * c.astr2.y) * saturate(0.9 - large);
+	float cov = c.astr.x;
+	float shape = saturate((cov - f) / sqrt(max(cov, 1e-3)));
+	return pow(shape, max(c.astr2.x, 0.5));
+}
+
+// The high sheet: a thin sheet on the curved plane at astr.y, lit from above through its own density: the underside shows what gets through.
+static __attribute__((noinline)) CloudResult cloudStrat(float3 dir, constant CloudParams &c, texture2d<half> weather) {
+	CloudResult o;
+	o.S = 0.0;
+	o.T = 1.0;
+	o.dist = -1.0;
+	if (c.astr.x <= 0.001) return o;
+	CloudRay r = cloudRay(dir, c);
+	float r1, r2;
+	if (!cloudRoots(r.a, r.b, r.y0 - c.astr.y, r1, r2)) return o;
+	float t = r1 > 0.0 ? r1 : r2;
+	if (t <= 0.0 || t > c.march.z * 1.6) return o;
+	float2 rel = dir.xz * t;
+	float2 wd = c.windDir.xy, wn = float2(-wd.y, wd.x);
+	float2 s = c.cirrus.zw + float2(dot(rel, wd), dot(rel, wn));
+	float lod = max(log2(max(t * c.windDir.w, 1e-3) * (512.0 * c.astr.w / 16384.0)), 0.0);
+	float d = cloudStratShape(s, lod, c, weather);
+	if (d <= 0.0) return o;
+	float tau = d * c.astr.z * mix(1.0, 1.0 / max(abs(dir.y), 0.25), 0.5);
+	float T = exp(-tau);
+	float mu = dot(dir, c.lightDir.xyz);
+	float ly = max(c.lightDir.y, 0.12);
+	float pd = 1.0 - exp(-4.0 * d);
+	float phase = mix(cloudHG(mu, 0.7), cloudHG(mu, 0.1), pd);
+	// the beam crosses the sheet's own density slantwise; the sky's light gets through more than the beam does
+	float3 direct = c.light.rgb * (phase * 3.0 * exp(-0.5 * tau / ly));
+	float3 amb = c.ambTop.rgb * (0.25 + 0.75 * exp(-0.4 * tau)) + c.ambBottom.rgb * 0.6;
+	o.S = (direct + amb) * (1.0 - T) * 0.9;
+	o.T = T;
+	o.dist = t;
+	return o;
+}
+
+// (2026-12) The high sheet's shade on the cumulus, extremely soft. The sheet is a thin, patchy layer far above the cumulus, so what it
+// does to them is a broad, gentle dimming of the sunlight, never a hard shape. One value per ray, where the ray meets the cumulus (t):
+// the sunward line from that point is followed up to the sheet (the projection the ground's shadow map uses), the sheet's shape is
+// read there from a coarse mip of the weather map (sheetShade.y) and averaged over the point and a ring of four around it
+// (sheetShade.z blocks), so the patches' edges melt into one another and no hole in the sheet shows as a lit spot. The sheet's optics
+// are the ground shade's (exp(-0.16 tau)); only a share of the light is the sun's (the sky's goes on lighting the cumulus), hence
+// the mix: sheetShade.x of the sun's dimming, at most, reaches the cumulus' colour.
+static __attribute__((noinline)) float cloudSheetShade(float3 dir, float t, constant CloudParams &c, texture2d<half> weather) {
+	float ly = max(c.lightDir.y, 0.12);
+	float2 wd = c.windDir.xy, wn = float2(-wd.y, wd.x);
+	float2 sheet = dir.xz * t + c.lightDir.xz * ((c.astr.y - 0.5 * (c.layer.x + c.layer.y)) / ly);
+	float2 s = c.cirrus.zw + float2(dot(sheet, wd), dot(sheet, wn));
+	float lod = c.sheetShade.y, r = c.sheetShade.z;
+	float d = cloudStratShape(s, lod, c, weather)
+		+ cloudStratShape(s + float2(r, r), lod, c, weather)
+		+ cloudStratShape(s + float2(r, -r), lod, c, weather)
+		+ cloudStratShape(s + float2(-r, r), lod, c, weather)
+		+ cloudStratShape(s - float2(r, r), lod, c, weather);
+	float sun = exp(-0.16 * (0.2 * d) * c.astr.z / max(ly, 0.2));
+	return 1.0 - c.sheetShade.x * (1.0 - sun);
+}
+
 // ---- (2026-11) the altocumulus: a thin layer of small puffs well above the cumulus (alto.*) --------------------------------
 // Portions adapted from Photon Shaders by Benjamin Stott ("sixthsurge"), MIT License, commit 26c2906e (full text:
 // LICENSES/MIT-Photon.txt), include/sky/clouds/altocumulus.glsl: the layer's density (a broad coverage, the puffs where a finer noise
@@ -1208,9 +1387,11 @@ static __attribute__((noinline)) float3 cloudStormCellLight(CloudResult cu, floa
 static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitter, constant ShadeFrame &f, constant CloudParams &c,
                             texture2d<half> weather, texture3d<half> noise, texture2d<half> lut, sampler lutS, float foot,
                             bool allowAlto, float domeDtMax, thread float &fallbackDist) {
-	CloudResult ci, cu, al;
+	CloudResult ci, ci2, cu, al, sh;
 	ci.S = 0.0; ci.T = 1.0; ci.dist = -1.0;
+	ci2.S = 0.0; ci2.T = 1.0; ci2.dist = -1.0;
 	al.S = 0.0; al.T = 1.0; al.dist = -1.0;
+	sh.S = 0.0; sh.T = 1.0; sh.dist = -1.0;
 	CloudRay rs = cloudRay(dir, c);
 	float cu0 = 0.0, cu1 = 0.0;
 	bool hitCu = cloudStyle(c) < 0.5 && cloudSegment(rs, c.layer.x, c.layer.y, c.misc.z, c.march.z, cu0, cu1);
@@ -1231,24 +1412,37 @@ static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitt
 		ph3 = cloudPhase(mu, 0.125, c);
 	}
 	float3 skyPre = 0.0;
+	bool wantHi = allowAlto && cloudStyle(c) < 0.5;
+	bool wantIntortus = wantHi && c.astr2.z > 0.001;
+	bool wantSheet = wantHi && c.astr.x > 0.001;
 	if (batch) {
 		CloudCirrusPre pre = cloudCirrusBegin(dir, c, weather);
-		if (cloudStyle(c) > 0.5 || pre.t > 0.0 || cloudDev(c, CLOUD_DEV_OLD_MARCH) || hitCu || hitAl)
+		if (cloudStyle(c) > 0.5 || pre.t > 0.0 || cloudDev(c, CLOUD_DEV_OLD_MARCH) || hitCu || hitAl || wantIntortus || wantSheet)
 			skyPre = shadeSkyLookup(dir, lut, lutS, f);
 		cu = cloudStyle(c) > 0.5 ? cloudBlocky(dir, c, weather)
 			: cloudMarch(dir, rs, hitCu, cu0, cu1, mu, ph0, ph1, ph2, ph3, hasLight, steps, lsteps, q, jitter, c, weather, noise, foot, domeDtMax);
 		if (hitAl && (aboveAlto || cu.T > 0.015))
 			al = cloudAlto(dir, rs, hitAl, al0, al1, mu, ph0, ph1, ph2, hasLight, fract(jitter + 0.381966), c, weather, noise, foot);
-		if (cu.T * al.T > 0.015) ci = cloudCirrusEnd(pre, dir, c, weather);
+		if (cu.T * al.T > 0.015) {
+			ci = cloudCirrusEnd(pre, dir, c, weather);
+			if (wantIntortus) ci2 = cloudCirrusIntortus(dir, c, weather);
+		}
 	} else {
 		cu = cloudStyle(c) > 0.5 ? cloudBlocky(dir, c, weather)
 			: cloudMarch(dir, rs, hitCu, cu0, cu1, mu, ph0, ph1, ph2, ph3, hasLight, steps, lsteps, q, jitter, c, weather, noise, foot, domeDtMax);
 		if (hitAl && (aboveAlto || cu.T > 0.015))
 			al = cloudAlto(dir, rs, hitAl, al0, al1, mu, ph0, ph1, ph2, hasLight, fract(jitter + 0.381966), c, weather, noise, foot);
-		if (cu.T * al.T > 0.015) ci = cloudCirrus(dir, c, weather);
+		if (cu.T * al.T > 0.015) {
+			ci = cloudCirrus(dir, c, weather);
+			if (wantIntortus) ci2 = cloudCirrusIntortus(dir, c, weather);
+		}
 	}
+	// (2026-12) the high sheet, a thin layer between the cumulus and the altocumulus (not in the blocky or vanilla styles)
+	if (wantSheet && cu.T * al.T > 0.015) sh = cloudStrat(dir, c, weather);
+	// (2026-12) and its shade on the cumulus beneath, before the air softens it (not in the blocky or vanilla styles)
+	if (wantSheet && c.sheetShade.x > 0.001 && hasLight && cu.dist > 0.0) cu.S *= cloudSheetShade(dir, cu.dist, c, weather);
 	// the clear sky behind only matters where a cloud is (aerial perspective; M3.1: no lookup for the empty rays)
-	if (cu.dist >= 0.0 || ci.dist >= 0.0 || al.dist >= 0.0 || cloudDev(c, CLOUD_DEV_OLD_MARCH)) {
+	if (cu.dist >= 0.0 || ci.dist >= 0.0 || ci2.dist >= 0.0 || al.dist >= 0.0 || sh.dist >= 0.0 || cloudDev(c, CLOUD_DEV_OLD_MARCH)) {
 		float3 sky = batch ? skyPre : shadeSkyLookup(dir, lut, lutS, f);
 		float hf = cloudHorizonFade(dir, c);
 		if (c.hz.x > 0.0) hf *= mix(1.0, smoothstep(-0.5 * c.hz.y, c.hz.y, dir.y), c.hz.x);
@@ -1277,17 +1471,24 @@ static CloudResult cloudSky(float3 dir, int steps, int lsteps, int q, float jitt
 			cu.S = mix(cu.S, veil, c.storm.y * low * distant * below * hf);
 		}
 		ci = cloudAerial(ci, sky, hf, c);
+		ci2 = cloudAerial(ci2, sky, hf, c);
 		al = cloudAerial(al, sky, hf, c);
+		sh = cloudAerial(sh, sky, hf, c);
 	}
+	// Keep cloud layers visually independent: clouds do not cast shadows onto other clouds.
+	// The separate cloud shadow pass still projects cumulus shadows onto terrain and water.
 	CloudResult o;
-	float3 back = al.S + al.T * ci.S;
+	// the intortus sits above the fibratus: it is seen through it
+	float3 ciS = ci.S + ci.T * ci2.S;
+	float ciT = ci.T * ci2.T;
+	float3 back = sh.S + sh.T * (al.S + al.T * ciS);
 	if (aboveAlto) {
-		o.S = al.S + al.T * (cu.S + cu.T * ci.S);
+		o.S = al.S + al.T * (sh.S + sh.T * (cu.S + cu.T * ciS));
 	} else {
 		o.S = cu.S + cu.T * back;
 	}
-	o.T = cu.T * al.T * ci.T;
-	o.dist = cu.dist >= 0.0 ? cu.dist : al.dist >= 0.0 ? al.dist : ci.dist;
+	o.T = cu.T * sh.T * al.T * ciT;
+	o.dist = cu.dist >= 0.0 ? cu.dist : sh.dist >= 0.0 ? sh.dist : al.dist >= 0.0 ? al.dist : ci.dist >= 0.0 ? ci.dist : ci2.dist;
 	float fade = c.look.w;
 	o.S *= fade;
 	o.T = mix(1.0, o.T, fade);
@@ -1683,7 +1884,27 @@ fragment half cloud_shadow(CloudVsOut in [[stage_in]], constant CloudParams &c [
 		tau += cloudDensity(p, yRef + ly * s, 1, c, weather, noise, 1.0, cloudDev(c, CLOUD_DEV_OLD_MIP) ? 1.1 : 0.0) * ds;
 		if (tau >= tauStop) return 0.0h;
 	}
-	return half(exp(-tau * c.shape.z * 0.8));
+	float Tc = exp(-tau * c.shape.z * 0.8);
+	// Opt-in high layers cast broad, very soft shadows when enabled (0 cost and bit-identical to default when off).
+	if (ly > 0.05 && (c.astr.x > 0.001 || c.astr2.z > 0.001)) {
+		float2 pxz = rel;
+		float2 wd = c.windDir.xy;
+		if (c.astr.x > 0.001) {
+			float2 sheet = pxz + float2(L.x, L.z) * ((c.astr.y - yRef) / ly);
+			float2 ss = c.cirrus.zw + float2(dot(sheet, wd), dot(sheet, float2(-wd.y, wd.x)));
+			float d = cloudStratShape(ss, 0.0, c, weather);
+			Tc *= exp(-0.16 * d * c.astr.z / max(ly, 0.2));
+		}
+		if (c.astr2.z > 0.001) {
+			float2 cir = pxz + float2(L.x, L.z) * ((c.cirrus.x + 260.0 - yRef) / ly);
+			float2 ss = c.cirrus.zw + float2(dot(cir, wd), dot(cir, float2(-wd.y, wd.x)));
+			float2 q = ss * (c.cirrus2.z / 16384.0);
+			half4 w0 = weather.sample(cloudRepMip, q, level(1.0));
+			CloudResult cr = cloudCirrusCurled(ss, w0, 128.0, L, c, weather);
+			Tc *= exp(-0.55 * (1.0 - cr.T));
+		}
+	}
+	return half(Tc);
 }
 
 #endif

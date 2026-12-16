@@ -68,7 +68,8 @@ typedef struct { simd_float4 minimum, maximum; } GiEmitterEdit;
 // The same publication's changed emitters one by one: each one's cell (xyz, local) and the luminance of its change in
 // source power (w, a face source's times its 4.5). count 5: more than four changed, and GiEmitterEdit's bounds stand
 // for them all.
-typedef struct { simd_float4 at[4]; int count; } GiLightEdits;
+// peak: each one's largest channel change in source power (a face source's times its 4.5), as GiEmitterEdit sums them.
+typedef struct { simd_float4 at[4]; int count; float peak[4]; } GiLightEdits;
 // Half-open local bounds and a bit for each 4³ brick containing an absorbing block.
 typedef struct {
 	simd_int4 minimum, maximum;

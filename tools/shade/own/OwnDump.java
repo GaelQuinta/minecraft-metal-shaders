@@ -20,7 +20,7 @@ public class OwnDump {
 		int ow = ShadeMsl.LEAN_OW, dry = ShadeMsl.LEAN_DRY, nodl = ShadeMsl.LEAN_NODL;
 		int[] opaque = {0, ow, ow | dry | nodl, ShadeMsl.LEAN_NETHER, ShadeMsl.LEAN_NETHER | dry | nodl};
 		int[] translucent = {0, ow, ow | dry | nodl | ShadeMsl.LEAN_ABOVE, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS, ow | ShadeMsl.LEAN_NOFALLS,
-			ShadeMsl.LEAN_NETHER | dry};
+			ShadeMsl.LEAN_NETHER | dry, ShadeMsl.LEAN_NETHER | dry | nodl};
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
 		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
@@ -31,6 +31,8 @@ public class OwnDump {
 		// AO only changes the opaque stage. Check with and without a labPBR pack.
 		for (int b : new int[] {0, ow | dry | nodl, ow | ShadeMsl.PBR_MATERIALS})
 			Files.writeString(out.resolve("frag_o_ao_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.AO));
+		for (int b : new int[] {0, ow | dry | nodl, ow | ShadeMsl.PBR_MATERIALS})
+			Files.writeString(out.resolve("frag_o_ssgi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.AO | ShadeMsl.SSGI));
 		// (experimental path-traced GI) its variants of the same stages: the receiver guides and the capture attachments
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI));

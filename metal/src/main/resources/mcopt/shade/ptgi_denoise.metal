@@ -437,6 +437,13 @@ kernel void gi_young_excess(constant GiPixelParams &p [[buffer(0)]], constant fl
 	if (lane == 0 && all(group < uint2(tiles.get_width(), tiles.get_height())))
 		tiles.write(uint4(atomic_load_explicit(&tileGives, memory_order_relaxed)), group);
 }
+// The settled history limit of a still block face under reactivity r (gi_filter_temporal): the steady limit at r 0, 80 frames
+// from r 1/78 on (mix(80, 2, r) is then 79 frames or fewer), and between the two for the least reactivities, so that a
+// texel's limit does not fall from the steady limit (up to 320) to 80 for any reactivity at all (giActorReactivity in
+// ptgi_pixel.metal sets its least values for that).
+static float giSettledLimit(float steady, float reactivity) {
+	return mix(steady, 80., saturate(78. * reactivity));
+}
 kernel void gi_filter_temporal(
     constant GiPixelParams &p [[buffer(0)]], constant uint &reset [[buffer(1)]], constant float2 &jitterMotion [[buffer(2)]], constant uint &alternateMode [[buffer(7)]],
     constant uint &separateHand [[buffer(4)]], constant float &steadyLimit [[buffer(6)]],
@@ -620,7 +627,7 @@ kernel void gi_filter_temporal(
 				float share = saturate(GI_STEADY_SHARE_MARGIN * (historyDaylight + 1e-6) / (historyMean + 1e-6));
 				steady = min(320., steadyLimit / max(share, GI_STEADY_SHARE_FLOOR));
 			}
-			float settled = planeHistory && travel < 1./512. && reactivity == 0 ? steady : 80.;
+			float settled = planeHistory && travel < 1./512. ? giSettledLimit(steady, reactivity) : 80.;
 			float historyLimit = mix(settled, mix(32., 64., grazing), smoothstep(.03, .5, travel));
 			float powerChange = saturate(1 - abs(material.a));
 			float powerLimit = 1. / clamp(2. * sqrt(powerChange), 1. / historyLimit, 1.);

@@ -49,7 +49,7 @@
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
 #ifdef MCOPT_HAND
-	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(preExposed, L))), alpha);
+	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
 #endif
@@ -210,7 +210,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #ifdef MCOPT_HAND
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
-			, 1.0, float3(0.0), 0.0h, false, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+			, 1.0, float3(0.0), 0.0h, false, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
 #endif
 		);
 #else
@@ -225,10 +225,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L, 1.0, p, weak, false
 #ifdef MCOPT_GI_ENTITY
-			, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
+			, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
 #endif
 #ifdef MCOPT_GI_PARTICLE
-			, particleTraced.w > 0.0 ? &particleReplaced : nullptr, L.giControl.w > .5
+			, 0.0h, particleTraced.w > 0.0 ? &particleReplaced : nullptr, L.giControl.w > .5
 #endif
 		);
 #endif

@@ -76,7 +76,18 @@ enum : GiRayFlags {
 	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): the path kernel's direct pass (function constant 79, also the bounce
 	// sample reuse pass's lattice-aware variant) and its bounce pass (80)
 	GI_RAY_BOUNCE_SPLIT = 1ull << 34,
-	GI_RAY_BOUNCE_PASS = 1ull << 35
+	GI_RAY_BOUNCE_PASS = 1ull << 35,
+	// mcopt.shade.ptgi.test.entityShade (mc_gipixel_entity_shade, the option "Fast player shadows", off by default): the path
+	// kernel shortens the history by the share of a receiver's light that a moving body's shadow from a nearby placed light
+	// changed (ptgi_pixel.metal GI_ACTOR_SHADE, function constant 140, giActorShadeMovers), set only with traced entities and
+	// their history
+	GI_RAY_ACTOR_SHADE = 1ull << 36,
+	// mcopt.shade.ptgi.test.playerFeet (mc_gipixel_player_feet, on by default): in first person, rays leaving from under the
+	// player's feet pass through its model (the entity cutout built with function constant 141, gi_entity_cutout), set only
+	// with the model in the trace
+	GI_RAY_PLAYER_FEET = 1ull << 37,
+	// Above every flag, moved with a new highest one: a remembered record with a flag from here up is dropped (mcgihold.h)
+	GI_RAY_FLAGS_END = GI_RAY_PLAYER_FEET << 1
 };
 typedef enum { GI_DIFFUSE_KERNEL, GI_MIRROR_KERNEL, GI_SOLAR_KERNEL, GI_LIGHT_KERNEL, GI_HIGHLIGHT_KERNEL, GI_SHAFT_KERNEL, GI_ROUGH_KERNEL, GI_WATER_KERNEL, GI_WATER_LIGHT_KERNEL, GI_WATER_RESOLVE_KERNEL,
 	GI_GLASS_KERNEL, GI_GLASS_LIGHT_KERNEL, GI_RESERVOIR_KERNEL, GI_RESERVOIR_HISTORY_KERNEL, GI_REFRACT_KERNEL, GI_TRANSLUCENT_KERNEL, GI_CACHE_KERNEL } GiRayKernel;
@@ -159,7 +170,7 @@ typedef struct {
 	dispatch_group_t building; // GI_RAY_NO_ABSORBERS records still compiling
 	GiRayFlags tracedFlags;    // the diffuse variant of the last trace
 	id<MTLLibrary> rayLibrary;
-	id<MTLFunction> cutout, actorCutout;
+	id<MTLFunction> cutout, actorCutout, actorCutoutFeet;
 	GiActors *actors;
 	id<MTLBuffer> emptyActors, solarSamples, lightVertices;
 	GiDiffuseReuse reuse;
@@ -177,7 +188,19 @@ typedef struct {
 	uint32_t playerDraws, playerQuads, playerBytes, playerMicros;
 	bool playerMeasure;
 	uint32_t playerLook; // mc_gipixel_player_look; bits 0-1 go to GiReflectFrame.player
+	// mcopt.shade.ptgi.test.playerSun (look bit 6): the player's sun shadow traced in first person (giPixelPlayerSun)
+	id<MTLComputePipelineState> playerSunPipeline;
+	id<MTLTexture> playerSun;
+	float playerSunShape[3]; // mc_gipixel_player_sun: the author's sun radius (tan), least blur (blocks), blocks per texel
+	simd_float3 playerSunLo, playerSunHi; // the model's box this frame
+	bool playerSunBox, playerSunDrawn;
+	uint32_t playerSunFrame;
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
+	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
+	bool playerFeet; // mc_gipixel_player_feet: GI_RAY_PLAYER_FEET
+	uint64_t actorShadeHash; // the player's model and camera offset last frame, to tell whether it moved (giActorShadeMovers)
+	simd_float3 actorShadeGrid, actorShadeLo, actorShadeHi, actorShadePrevLo, actorShadePrevHi; // its box this frame and last
+	bool actorShadeMoved;
 	// mcopt.shade.ptgi.test.reflections.mobs (mc_gipixel_reflection_actors), and the frame's entities kept for the mirrors
 	// from the trace to the end of giPixelResolve: set only while the switch is on, the water mirror runs and some entity
 	// besides the player's own model was recorded (giPixelMirrorActors).
@@ -253,6 +276,9 @@ typedef struct {
 	bool youngResized, youngQuieted;
 	// mcopt.shade.ptgi.test.youngPaths.budget (mcgiyoung.h): the share, the counts' ring and its kernel (built with the tracer).
 	float youngBudget;
+	// mcopt.shade.ptgi.test.lampEditReach (on by default): a lamp edit restarts receivers more than GI_LAMP_EDIT_NEAR blocks
+	// from it only where they see the lamp (ptgi_pixel.metal, emitterReject).
+	bool lampEditReach;
 	id<MTLBuffer> youngCounts[3];
 	int youngCountFrame;
 	id<MTLComputePipelineState> youngCount;
@@ -402,6 +428,10 @@ typedef struct {
 	// mcopt.shade.ptgi.test.bounceScale (mcgibounce.h): one texel in this many traces bounce each frame; 0 or 1 off.
 	uint32_t bounceCycle;
 } GiPixel;
+// mcopt.shade.ptgi.test.lampEditReach (Java, every frame; on by default): see emitterReject in ptgi_pixel.metal.
+void mc_gipixel_lamp_edit_reach(GiPixel *s, int on) {
+	if (s) s->lampEditReach = on != 0;
+}
 // GI_FIXED_GUIDE_WRITE: the full-size raster guides (material, replaced) are allocated without shader write while the
 // polished mirrors (the one kernel that writes them) are not asked for, so that Metal may keep them losslessly compressed:
 // the world pass's writes, the guide clear and every later read move less memory. A frame that asks for the mirrors while
@@ -603,6 +633,8 @@ static void giPixelReleaseImages(GiPixel *s) {
 	[s->composeTaps release];
 	s->composeTaps = nil;
 	s->composeTapsTried = false;
+	[s->playerSun release];
+	s->playerSun = nil;
 	[s->highlights release];
 	s->highlights = nil;
 	[s->raw release];
@@ -665,8 +697,10 @@ static void giRayRelease(GiRayPipeline *ray) {
 }
 // The per-machine binary archive (mcgiarchive.h), published once by the archive worker.
 static _Atomic(id<MTLBinaryArchive>) giArchive;
-static void giArchiveAddCompute(MTLComputePipelineDescriptor *desc);
-static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction> kernel, id<MTLFunction> cutout, id<MTLFunction> actorCutout, NSError **error) {
+static void giArchiveKeep(id desc, NSString *key, bool compiled);
+static NSString *giArchiveKey(uint32_t kind, uint64_t flags);
+// key: what identifies the pipeline for the archive (giArchiveKey; nil from a test fixture).
+static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction> kernel, id<MTLFunction> cutout, id<MTLFunction> actorCutout, NSString *key, NSError **error) {
 	if (!kernel || !cutout) return false;
 	MTLComputePipelineDescriptor *desc = [[MTLComputePipelineDescriptor new] autorelease];
 	desc.computeFunction = kernel;
@@ -681,7 +715,9 @@ static bool giRayCreate(id<MTLDevice> device, GiRayPipeline *ray, id<MTLFunction
 	                                                              reflection:nil error:NULL] : nil;
 	if (!ray->pipeline) {
 		ray->pipeline = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:error];
-		if (archive && ray->pipeline) giArchiveAddCompute(desc);
+		if (archive && ray->pipeline) giArchiveKeep(desc, key, true);
+	} else {
+		giArchiveKeep(desc, key, false); // (taken from the archive: noted for its rewrite, mcgiarchive.h)
 	}
 	ray->alpha = [[ray->pipeline functionHandleWithFunction:cutout] retain];
 	if (actorCutout) ray->actorAlpha = [[ray->pipeline functionHandleWithFunction:actorCutout] retain];
@@ -719,9 +755,10 @@ static bool giRayBind(id<MTLComputeCommandEncoder> enc, id<MTLCommandBuffer> cb,
 static GiRayFlags giRayVariantFlags(GiRayKernel kernel, GiRayFlags flags) {
 	// The bounce reuse pass traces shadow rays through terrain and entities and marches absorbers, nothing else.
 	// (and with the light cache, adds each receiver's bounce to the cache's deposit the path kernel recorded)
-	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT | GI_RAY_LIGHT_CACHE);
-	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS);
-	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS);
+	if (kernel == GI_RESERVOIR_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_BOUNCE_SPLIT | GI_RAY_LIGHT_CACHE | GI_RAY_PLAYER_FEET);
+	if (kernel == GI_RESERVOIR_HISTORY_KERNEL) return flags & (GI_RAY_ACTORS | GI_RAY_NO_ABSORBERS | GI_RAY_PLAYER_FEET);
+	if (kernel != GI_DIFFUSE_KERNEL) flags &= ~(GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS | GI_RAY_ACTOR_SHADE | GI_RAY_PLAYER_FEET);
+	if (!(flags & GI_RAY_ACTORS)) flags &= ~GI_RAY_PLAYER_FEET;
 	// The translucent preview's light volume (mcgitranslucent.h): terrain paths as the corner cache traces them, and light
 	// through leaves when that switch is on.
 	if (kernel == GI_TRANSLUCENT_KERNEL) return flags & (GI_RAY_LEAF_LIGHT | GI_RAY_MATERIALS);
@@ -828,6 +865,10 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		bool on = true; // ptgi_transport_types.metal GI_BOUNCE_PASS: left undefined in every other pipeline
 		[options setConstantValue:&on type:MTLDataTypeBool atIndex:80];
 	}
+	if (flags & GI_RAY_ACTOR_SHADE) {
+		bool on = true; // ptgi_emitters.metal GI_ACTOR_SHADE: left undefined in every other pipeline
+		[options setConstantValue:&on type:MTLDataTypeBool atIndex:140];
+	}
 	GiRayKernel kernel = v->kernel;
 	if (kernel == GI_ROUGH_KERNEL) {
 		bool rough = true; // ptgi_rough_reflections.metal: compiled in only for its own pipelines
@@ -842,8 +883,9 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 		: kernel == GI_TRANSLUCENT_KERNEL ? @"gi_translucent_volume" : kernel == GI_CACHE_KERNEL ? @"gi_cache_feed" : @"gi_pixel_trace";
 	NSError *error = nil;
 	id<MTLFunction> fn = [[s->rayLibrary newFunctionWithName:name constantValues:options error:&error] autorelease];
-	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? s->actorCutout : nil;
-	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->device,&v->ray,fn,s->cutout,actorCutout,&error)) {
+	// (GI_RAY_PLAYER_FEET: the cutout that lets rays from under the player's feet through its model)
+	id<MTLFunction> actorCutout = (flags & GI_RAY_ACTORS) ? (flags & GI_RAY_PLAYER_FEET ? s->actorCutoutFeet : s->actorCutout) : nil;
+	if (((flags & GI_RAY_ACTORS) && !actorCutout) || !giRayCreate(s->device,&v->ray,fn,s->cutout,actorCutout,giArchiveKey(kernel,flags),&error)) {
 		fprintf(stderr,"[mcopt] GI %s variant 0x%llx unavailable: %s\n",name.UTF8String,(unsigned long long)flags,error.localizedDescription.UTF8String ?: "missing function");
 		giRayRelease(&v->ray);
 		v->ray = (GiRayPipeline){0};
@@ -856,6 +898,22 @@ static void giRayBuildVariant(GiPixel *s, GiRayVariant *v) {
 #define GI_RAY_SYNC 0
 #endif
 static int giRaySync = GI_RAY_SYNC;
+#if GI_RAY_SYNC
+// The replay alone (fixtures define GI_RAY_SYNC; the game has none of this): the deferred features a captured frame traced
+// without because their pipelines were still building in the game, so that the replay traces that frame without them too
+// (tools/shade/gipixelcheck/replay.m replaySwitches). [0] the path kernel, the bounce split's passes built from it and the
+// young paths' schedule; [1] the bounce sample reuse pass. A deferred lookup asking for one of these bits is answered as one
+// still building is in the game; 0 (the fixtures) none.
+static GiRayFlags giTestUnready[2], giTestUnreadyHeld; // (Held: the bits a lookup was refused for, for the replay's count)
+static bool giTestHeld(GiRayKernel kernel, GiRayFlags flags) {
+	int i = kernel == GI_DIFFUSE_KERNEL ? 0 : kernel == GI_RESERVOIR_KERNEL || kernel == GI_RESERVOIR_HISTORY_KERNEL ? 1 : -1;
+	GiRayFlags held = i >= 0 ? flags & giTestUnready[i] : 0;
+	giTestUnreadyHeld |= held;
+	return held != 0;
+}
+#else
+#define giTestHeld(kernel, flags) false
+#endif
 // What the game's frame drew with and what it waited for (mcgihold.h). Allocated on the first game frame, never in fixtures.
 enum { GI_HOLD_RECORDS = 48, GI_HOLD_COMPOSES = 8 };
 typedef struct {
@@ -1184,10 +1242,11 @@ static GiRayPipeline *giRayAsyncUrgent(GiPixel *s, GiRayKernel kernel, GiRayFlag
 // A variant whose absence only means its feature is off this frame: giRayAsync in the game, compiled at once in fixtures.
 static GiRayPipeline *giRayDeferred(GiPixel *s, GiRayKernel kernel, GiRayFlags flags, bool *pending) {
 	if (pending) *pending = false;
+	if (giTestHeld(kernel, flags)) return NULL; // (the replay: still building when the game traced this frame)
 	return giRaySync ? giRayCompileVariant(s, kernel, flags) : giRayAsyncUrgent(s, kernel, flags, pending);
 }
 static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags flags) {
-	if (giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) {
+	if ((giRayVariantFlags(kernel, flags) & GI_RAY_NO_ABSORBERS) && !giTestHeld(kernel, flags)) {
 		GiRayPipeline *lean = giRayAsync(s, kernel, flags, NULL);
 		if (lean) return lean;
 		flags &= ~GI_RAY_NO_ABSORBERS;
@@ -1202,9 +1261,11 @@ static GiRayPipeline *giRayVariant(GiPixel *s, GiRayKernel kernel, GiRayFlags fl
 	// And the refracted sun under water (64), and light through leaves (67): until its pipeline is ready leaves reflect only,
 	// as with the switch off.
 	// And the light cache (GI_RAY_LIGHT_CACHE): until its pipeline is ready nothing deposits or reads, as with the switch off.
+	// And the entities' shadows from placed lights (GI_RAY_ACTOR_SHADE): until its pipeline is ready they follow as before.
+	// And the ground under the player's feet (GI_RAY_PLAYER_FEET): until its pipeline is ready it is as before.
 	GiRayFlags deferred = giRayVariantFlags(kernel, flags) & (GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_DIMENSIONS | GI_RAY_LOOK_CLOUD_SUN |
 	                                                        GI_RAY_REFRACT_LIGHT | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
-	                                                        GI_RAY_LIGHT_CACHE_BOUNCE);
+	                                                        GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_ACTOR_SHADE | GI_RAY_PLAYER_FEET);
 	if (deferred) {
 		GiRayPipeline *full = giRayDeferred(s, kernel, flags, NULL);
 		if (full) return full;
@@ -1253,7 +1314,7 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 				pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float; // (the water bed's light, left alone)
 				pd.colorAttachments[1].writeMask = MTLColorWriteMaskNone;
 			}
-			v->pipeline = giArchiveRender(s->device, pd, &error);
+			v->pipeline = giArchiveRender(s->device, pd, giArchiveKey(0xffu, key), &error);
 		} else if (fn) {
 			v->pipeline = [s->device newComputePipelineStateWithFunction:fn error:&error];
 		}
@@ -1278,7 +1339,7 @@ static void giComposeBuild(GiPixel *s, GiComposeVariant *v) {
 		pd.fragmentFunction = fragment;
 		pd.colorAttachments[0].pixelFormat = format;
 		if (wet) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRG11B10Float;
-		pipeline = giArchiveRender(s->device, pd, &error);
+		pipeline = giArchiveRender(s->device, pd, giArchiveKey(0xffu, key), &error);
 	}
 	if (!pipeline) fprintf(stderr, "[mcopt] GI compose: %s\n", error.localizedDescription.UTF8String);
 	v->pipeline = pipeline;
@@ -1412,6 +1473,7 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->farTrace release];
 	[s->farTraceCloud release];
 	[s->actorCutout release];
+	[s->actorCutoutFeet release];
 	[s->emptyActors release];
 	giFlickerFree(s);
 	giEnergyFree(s);
@@ -1483,6 +1545,7 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->translucentSpare[0] release];
 	[s->translucentSpare[1] release];
 	[s->prepareCompose release];
+	[s->playerSunPipeline release];
 	[s->prepareReceiver release];
 	[s->highlightSlots release];
 	[s->highlightLights release];
@@ -1533,6 +1596,7 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		}
 		s->device = [device retain];
 		s->leafTransmit = .5f; // (the author's back light at his default Leaf light, until Java sets it)
+		s->lampEditReach = true; // (as in the game; fixtures turn it off with mc_gipixel_lamp_edit_reach to compare)
 		s->rayLibrary = [lib retain];
 		// The filter kernels declare function constant 57 (GI_TEST_DETAIL), so they are specialized here with it left
 		// undefined: the kernels without the detail code. giFilterDetail builds the other pair.
@@ -1552,7 +1616,14 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		[constants setConstantValue:&wet type:MTLDataTypeBool atIndex:7];
 		s->wetFs = [lib newFunctionWithName:@"gi_pixel_compose" constantValues:constants error:&e];
 		s->cutout = [lib newFunctionWithName:@"gi_cutout"];
-		s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout"];
+		{
+			// (both specialised: the plain one with 141 undefined; constants left unresolved fail the pipelines that link it)
+			s->actorCutout = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:[[MTLFunctionConstantValues new] autorelease] error:NULL];
+			MTLFunctionConstantValues *feet = [[MTLFunctionConstantValues new] autorelease];
+			bool on = true; // ptgi_entities.metal GI_PLAYER_FEET (mcopt.shade.ptgi.test.playerFeet): undefined in the plain cutout
+			[feet setConstantValue:&on type:MTLDataTypeBool atIndex:141];
+			s->actorCutoutFeet = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:feet error:NULL];
+		}
 		s->emptyActors = [device newBufferWithLength:64 options:MTLResourceStorageModeShared];
 		GI_PREP_STEP(1);
 		if (giWarmStop(probe)) {
@@ -1589,6 +1660,10 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		aside(timed(^{
 			id<MTLFunction> prepare = [[lib newFunctionWithName:@"gi_prepare_compose"] autorelease];
 			if (prepare) s->prepareCompose = [device newComputePipelineStateWithFunction:prepare error:NULL];
+		}));
+		aside(timed(^{
+			id<MTLFunction> sun = [[lib newFunctionWithName:@"gi_player_sun"] autorelease];
+			if (sun) s->playerSunPipeline = [device newComputePipelineStateWithFunction:sun error:NULL];
 		}));
 		aside(timed(^{
 			id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -2055,6 +2130,10 @@ typedef struct {
 	GiChanges geometry;
 	GiEmitterEdit emitter;
 	GiChanges earlier[3];
+	// mcopt.shade.ptgi.test.lampEditReach: the publication's changed lamps one by one (local cell, peak change), and
+	// lampInfo.x their number (0: more than four or the switch off: the box above alone), as ptgi_pixel.metal's GiChanges.
+	simd_float4 lamps[4];
+	simd_uint4 lampInfo;
 } GiFrameChanges;
 
 static GiFrameChanges giPixelChanges(GiPixel *s, const GiScene *g, const GiPixelParams *p, GiEmitterEdit emitter) {
@@ -2159,8 +2238,16 @@ int mc_gipixel_player_set(GiPixel *s, const void *vertices, int quads, const GiP
 // bit 3 the view is first person (the head is left out); bit 4 the entity tap runs ("Trace entity models"), so draws it
 // records itself are left out. Bit 5: the model is for the light trace only ("You in reflections" off while "Your body" is
 // on): no mirror structure is built, so the mirrors run as with no model captured.
+// mcopt.shade.ptgi.test.playerSun: the author's soft shadow's spread, each frame the shadow is wanted (look bit 6): the tangent
+// of his sun radius for the penumbra, his least blur in blocks and his near cascade's blocks per shadow texel.
+void mc_gipixel_player_sun(GiPixel *s, float tanSun, float least, float blocksPerTexel) {
+	if (!s) return;
+	s->playerSunShape[0] = tanSun > 0 ? tanSun : 0;
+	s->playerSunShape[1] = least > 0 ? least : 0;
+	s->playerSunShape[2] = blocksPerTexel > 0 ? blocksPerTexel : 1.f / 32;
+}
 void mc_gipixel_player_look(GiPixel *s, int flags) {
-	if (s) s->playerLook = (uint32_t)flags & 0xff3fu; // bits 8-15: the strength look in percent, for the placement check
+	if (s) s->playerLook = (uint32_t)flags & 0xff7fu; // bits 8-15: the strength look in percent, for the placement check
 }
 uint32_t mc_gipixel_player_light_quads(GiPixel *s) {
 	return s ? s->playerLightQuads : 0;
@@ -2210,6 +2297,104 @@ static bool giPixelHighlights(GiPixel *s, GiScene *g, id<MTLComputeCommandEncode
 	[c setTexture:s->highlights atIndex:27];
 	[c dispatchThreads:MTLSizeMake(s->renderW, s->renderH, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 	return true;
+}
+// GI_RAY_ACTOR_SHADE, before the actors are built: whether the player's model in the trace moved since last frame (its
+// vertices or the camera's place), with its box this frame and last (in this frame's camera-relative space), and for each
+// body that moved (the game's movers, then the player's model) the GI_ACTOR_LAMPS placed lights near it that light the most:
+// within 16 blocks of the box around both its places, by brightest channel over the square of that distance (at least a
+// quarter). gi_pixel_trace shortens a receiver's history by the share of its light that the body's shadow from those lamps
+// changed (giActorShadowsMoved: the segments to seven spots of each lamp that meet the body's box, not widened, now against
+// last frame), whichever lamp it sampled.
+static void giActorShadeMovers(GiPixel *s, const GiScene *g, const GiPixelParams *p) {
+	if (!s->actorShade) {
+		s->actorShadeMoved = false;
+		s->actorShadeHash = 0;
+		return;
+	}
+	bool was = s->actorShadeMoved;
+	s->actorShadeMoved = false;
+	simd_float4 lamps[GI_ACTOR_LAMP_SLOTS * GI_ACTOR_LAMPS] = {};
+	simd_float3 lo, hi;
+	uint64_t hash;
+	if (s->playerLightQuads && giPlayerBox(s->player, &lo, &hi, &hash)) {
+		// (last frame's box where it lies now: boxes are camera-relative, and the grid offset moves against the camera)
+		simd_float3 step = p->grid.xyz - s->actorShadeGrid;
+		s->actorShadeMoved = hash != s->actorShadeHash || !simd_equal(s->actorShadeGrid, p->grid.xyz);
+		s->actorShadePrevLo = s->actorShadeLo + step;
+		s->actorShadePrevHi = s->actorShadeHi + step;
+		if (!was && s->actorShadeMoved && s->actorShadeHash == 0) s->actorShadePrevLo = lo, s->actorShadePrevHi = hi;
+		s->actorShadeHash = hash;
+		s->actorShadeGrid = p->grid.xyz;
+		s->actorShadeLo = lo;
+		s->actorShadeHi = hi;
+	} else
+		s->actorShadeHash = 0;
+	uint32_t movers = MIN(p->movers.x, 32u);
+	if (!s->actorShade || !g->lights || !g->lightCount || (!movers && !s->actorShadeMoved)) {
+		giActorsSetLamps(s->actors, lamps);
+		return;
+	}
+	const GiLight *lights = g->lights.contents;
+	for (uint32_t m = 0; m < GI_ACTOR_LAMP_SLOTS; m++) {
+		simd_float3 a, b;
+		if (m < movers) {
+			simd_float3 t = p->moverBounds[3 * m + 2].xyz;
+			a = simd_min(p->moverBounds[3 * m].xyz, p->moverBounds[3 * m].xyz - t);
+			b = simd_max(p->moverBounds[3 * m + 1].xyz, p->moverBounds[3 * m + 1].xyz - t);
+		} else if (m == GI_ACTOR_LAMP_SLOTS - 1 && s->actorShadeMoved) {
+			a = simd_min(s->actorShadeLo, s->actorShadePrevLo);
+			b = simd_max(s->actorShadeHi, s->actorShadePrevHi);
+		} else continue;
+		float best[GI_ACTOR_LAMPS] = {0};
+		for (uint32_t j = 0; j < g->lightCount; j++) {
+			simd_float3 at = lights[j].position.xyz + p->grid.xyz;
+			simd_float3 out = simd_max(simd_max(a - at, at - b), 0);
+			float d2 = simd_dot(out, out);
+			if (d2 > 16 * 16) continue;
+			simd_float3 power = lights[j].power.xyz;
+			float score = MAX(power.x, MAX(power.y, power.z)) / MAX(d2, .25f);
+			if (!(score > best[GI_ACTOR_LAMPS - 1])) continue;
+			int k = GI_ACTOR_LAMPS - 1;
+			for (; k > 0 && score > best[k - 1]; k--) {
+				best[k] = best[k - 1];
+				lamps[m * GI_ACTOR_LAMPS + k] = lamps[m * GI_ACTOR_LAMPS + k - 1];
+			}
+			best[k] = score;
+			lamps[m * GI_ACTOR_LAMPS + k] = (simd_float4){at.x, at.y, at.z, MAX(MAX(power.x, power.y), MAX(power.z, 1e-6f))};
+		}
+	}
+	giActorsSetLamps(s->actors, lamps);
+}
+// The test capture's record of the trace (mcgicapture.h GiCaptureTrace): what each dispatch ran with, in all 64 bits, and
+// the switches behind it. A few stores a traced frame, as the notes.
+static void giCaptureTraceNote(GiPixel *s, GiScene *g, const GiRayPipeline *diffuse, const GiRayPipeline *direct,
+                               const GiRayPipeline *bounce, const GiPixelParams *traceParams) {
+	GiCaptureTrace *t = &giCaptureTrace;
+	t->ran = 1;
+	t->diffuse = diffuse->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
+	t->direct = direct ? direct->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS : 0;
+	t->bounce = bounce ? bounce->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS : 0;
+	t->reuse = 0; // (set once the reuse pass is encoded)
+	t->sceneSerial = g->serial;
+	t->youngSchedule = s->youngSchedule;
+	t->lightCache = (s->lightCache ? 1u : 0u) | (s->lightCacheBounce ? 2u : 0u);
+	t->cacheLive = s->cache && s->cache->live;
+	t->cacheSpacing = s->cache ? s->cache->args.bounceSpacing : giCacheTune[0] > 0 ? (int32_t)giCacheTune[0] : GI_CACHE_BOUNCE_SPACING;
+	t->cacheConfident = s->cache ? s->cache->args.bounceConfident : giCacheTune[1] > 0 ? giCacheTune[1] : GI_CACHE_BOUNCE_CONFIDENT;
+	t->cacheRefresh = s->cache ? s->cache->args.bounceRefresh : giCacheTune[2] > 0 ? (uint32_t)giCacheTune[2] : GI_CACHE_BOUNCE_REFRESH;
+	t->bounceCycle = s->bounceCycle;
+	t->bounceTurn = traceParams->moverBounds[80].w;
+	t->youngPaths = s->youngPaths;
+	t->youngBudget = s->youngBudget;
+	t->youngLane = traceParams->moverBounds[86].w;
+	t->entityShade = s->actorShade;
+	t->playerFeet = s->playerFeet;
+}
+// A frame the trace gives up on after giCaptureTraceNote (a bind failure, a kernel still building): it is not drawn, so the
+// capture records no dispatch and no variant for it, as for a frame that traced nothing.
+static void giCaptureUntraced(void) {
+	giCaptureNotes[GI_NOTE_DIFFUSE] = giCaptureNotes[GI_NOTE_MIRROR] = ~0u;
+	giCaptureTrace.ran = 0;
 }
 static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> cb, const GiPixelParams *p,
                          id<MTLTexture> depth, id<MTLBuffer> gpu, const GiActorFrame *actors, GiEmitterEdit emitter,
@@ -2265,11 +2450,29 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		s->lightEditAge = 0;
 		if (again && !(p->control.x & GI_TRY_LIGHT_MEMORY)) changes.emitter.minimum.w = 0;
 	}
+	// The changed lamps one by one, for the trace's bounded restart (mcopt.shade.ptgi.test.lampEditReach).
+	if (changes.emitter.minimum.w > 0) {
+		if (s->lampEditReach && lights->count >= 1 && lights->count <= 4) {
+			for (int i = 0; i < lights->count; i++)
+				changes.lamps[i] = (simd_float4){lights->at[i].x, lights->at[i].y, lights->at[i].z, lights->peak[i]};
+			changes.lampInfo.x = (uint32_t)lights->count;
+		}
+	}
 	// Receivers this close to the changed cells lose their reprojection on the publication frame.
 	if (changes.geometry.maximum.w > 0) changes.geometry.maximum.w = filterEdits ? 1e-6f : 6.0f;
 	// With only point lights (or none), the surface distribution is identical and no
 	// diffuse ray can hit an emitter. Keep the cheaper terminal visibility query.
 	GiPixelParams traceParams = *p;
+	// GI_RAY_ACTOR_SHADE: the player's model as one more mover (giActorShadeMovers): its box now at moverBounds[70..75].w,
+	// last frame's at [64..69].w, 1 at [76].w.
+	if (s->actorShadeMoved)
+		for (int k = 0; k < 3; k++) {
+			traceParams.moverBounds[64 + k].w = s->actorShadePrevLo[k];
+			traceParams.moverBounds[67 + k].w = s->actorShadePrevHi[k];
+			traceParams.moverBounds[70 + k].w = s->actorShadeLo[k];
+			traceParams.moverBounds[73 + k].w = s->actorShadeHi[k];
+		}
+	traceParams.moverBounds[76].w = s->actorShadeMoved;
 	traceParams.control.x &= ~(1u<<20);
 	// GI_TEST_SURFACE_PATHS: where surface emitters light the scene (lava), most of a receiver's noise is which way its
 	// first bounce goes: the bright patches their light falls on cover a small part of its hemisphere. Light subpaths
@@ -2338,6 +2541,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		GiRayFlags want = (s->youngLastFlags & ~(GI_RAY_YOUNG_PATHS | GI_RAY_YOUNG_SKIP | GI_RAY_SINGLE_PATH)) | s->youngSchedule;
 		if (!giRayAsyncUrgent(s, GI_DIFFUSE_KERNEL, want, &pending) && pending) s->youngSchedule = 0;
 	}
+	if (giTestHeld(GI_DIFFUSE_KERNEL, s->youngSchedule)) s->youngSchedule = 0; // (the replay, as just above in the game)
 	if (s->youngSchedule && s->youngQuieted) traceParams.moverBounds[86].w = 1; // (the frames after a resize: no added paths)
 	else if (s->youngSchedule & GI_RAY_YOUNG_PATHS) traceParams.moverBounds[86].w = -giYoungBudgetChance(s); // (0: no budget)
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_TRACE, MTLDispatchTypeSerial) : nil;
@@ -2351,6 +2555,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	id<MTLBuffer> actorArgs = actors->arguments ?: s->emptyActors;
 	[c setBuffer:actorArgs offset:0 atIndex:21];
 	GiRayFlags flags = (actors->scene ? GI_RAY_ACTORS : 0) | (g->absorbers.minimum.w ? 0 : GI_RAY_NO_ABSORBERS);
+	if (s->actorShade && actors->scene && (p->movers.w & 1u)) flags |= GI_RAY_ACTOR_SHADE; // (the marks live in the entity history)
+	if (s->playerFeet && actors->scene && s->playerLightQuads && (s->playerLook & 8u)) flags |= GI_RAY_PLAYER_FEET; // (first person)
 	// A fixed one-path budget removes the sample loop without changing its sequence.
 	// Fractional budgets retain the spatially interleaved scheduling in giPathBudget.
 	if ((p->control.x & 0x30fu) == 1u && !s->youngSchedule) flags |= GI_RAY_SINGLE_PATH;
@@ -2514,8 +2720,10 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 	}
 	split = bouncePass != NULL;
 	traceParams.moverBounds[80].w = split ? (s->youngPaths & 2u ? -1.f : 1.f) * (float)s->bounceCycle : 0;
-	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail.
-	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
+	// Captures name the estimator; whether its lean build (GI_RAY_NO_ABSORBERS) was ready yet is a timing detail. The notes
+	// keep flags 0-31 of the base pipeline, as captures always had them; giCaptureTrace keeps every dispatch in all 64 bits.
+	giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS);
+	giCaptureTraceNote(s, g, diffuse, split ? directPass : NULL, split ? bouncePass : NULL, &traceParams);
 	if (reuse) {
 		[c setBuffer:s->reuse.table offset:0 atIndex:26];
 		[c setBuffer:s->reuse.samples offset:0 atIndex:27];
@@ -2597,7 +2805,8 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 			if (live && giRayBind(c, cb, live, g->texels, actors->arguments)) {
 				diffuse = live;
 				s->tracedFlags = diffuse->flags;
-				giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS); // (the notes keep flags 0-31)
+				giCaptureNotes[GI_NOTE_DIFFUSE] = (uint32_t)(diffuse->flags & ~GI_RAY_NO_ABSORBERS);
+				giCaptureTrace.diffuse = diffuse->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
 				traceParams.sun.w = 3;
 			} else {
 				traceParams.sun.w = 2;
@@ -2674,6 +2883,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		// residual image stands at the raw light's slot.
 		if (!giRayBind(c, cb, bouncePass, g->texels, actors->arguments)) {
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		[c setTexture:s->reservoirs->residual atIndex:3];
@@ -2681,6 +2891,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		[c memoryBarrierWithScope:MTLBarrierScopeTextures];
 		if (!giRayBind(c, cb, directPass, g->texels, actors->arguments)) {
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		[c setTexture:s->reservoirs->traced atIndex:3];
@@ -2719,6 +2930,7 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		if (!mirror || !giRayBind(c, cb, mirror, g->texels, mirror->actorAlpha ? actors->arguments : nil)) {
 			s->mirrorHistoryValid = false;
 			[c endEncoding]; [c release];
+			giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 			return NO;
 		}
 		giCaptureNotes[GI_NOTE_MIRROR] = (uint32_t)(mirror->flags & ~GI_RAY_NO_ABSORBERS);
@@ -2771,12 +2983,15 @@ static BOOL giPixelTrace(GiPixel *s, GiScene *g, Enc *enc, id<MTLCommandBuffer> 
 		// The game: a kernel after the trace (window sun donors, light subpaths) still building. Its dispatches are
 		// encoded, but the frame is not drawn, and nothing below records it as a traced frame.
 		s->mirrorHistoryValid = false;
+		giCaptureUntraced(); // (not drawn: the capture records no dispatch)
 		return NO;
 	}
 	if (reservoirs) {
 		// A removed lamp or a changed sun or sky may be in any kept sample's light: every reservoir starts anew.
 		bool history = !s->reset && !p->control.w && !(changes.emitter.minimum.w > 0) && !giPixelLightingChanged(s, p);
-		if (!giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry, split ? s->reservoirs->residual : nil)) {
+		if (giReservoirsResample(s, g, cb, &traceParams, actors, resample, history, changes.geometry, split ? s->reservoirs->residual : nil))
+			giCaptureTrace.reuse = resample->flags & ~(GiRayFlags)GI_RAY_NO_ABSORBERS;
+		else {
 			id<MTLBlitCommandEncoder> copy = giOtherBlit(cb);
 			[copy copyFromTexture:s->reservoirs->traced toTexture:s->raw];
 			[copy endEncoding];
@@ -2922,6 +3137,16 @@ void mc_gipixel_look_emitters(GiPixel *s, int on) {
 }
 void mc_gipixel_reflections(GiPixel *s, int on) {
 	if (s) s->reflections = on != 0;
+}
+// mcopt.shade.ptgi.test.entityShade, every frame from Java (the option "Fast player shadows", off by default and in no
+// preset): an entity's shadow from placed lights follows it (GI_RAY_ACTOR_SHADE). Off, the path kernel is built as before.
+void mc_gipixel_entity_shade(GiPixel *s, int on) {
+	if (s) s->actorShade = on != 0;
+}
+// mcopt.shade.ptgi.test.playerFeet, every frame from Java (on by default): in first person the ground under the player's
+// feet is lit as if the model were not over it (GI_RAY_PLAYER_FEET). Off, the trace is built as before.
+void mc_gipixel_player_feet(GiPixel *s, int on) {
+	if (s) s->playerFeet = on != 0;
 }
 // mcopt.shade.ptgi.test.reflections.mobs: the traced mirrors show the entities GI traces ("Mobs and items", recorded by
 // ShadeEntityGeometry). Java passes it each frame; off (the default, and in every fixture that does not set it) the mirrors
@@ -3160,6 +3385,9 @@ static void giMirrorHistoryEncode(GiPixel *s, GiMirrorHistory *h, id<MTLComputeC
 	h->serial = g->serial;
 	memcpy(h->light, light, sizeof h->light);
 }
+static inline const GiPlayerFrame *giPixelMirrorPlayer(const GiPixel *s) {
+	return s->playerFrame.structure && !(s->playerLook & 32u) ? &s->playerFrame : NULL;
+}
 // The traced water mirror over the trace grid (ptgi_water_reflections.metal), in its own encoder and pipeline after
 // composition: a hit the eye also sees reads the composed scene. Terrain, sky and the player's own model (GiPlayer in
 // mcgientities.m, bound at 23 and 24 when captured; 17-20 are the corner cache's) and, under the mobs switch, the entity
@@ -3180,7 +3408,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 		giMirrorHistoryDrop(&s->waterHistory);
 		return nil;
 	}
-	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, when captured
+	const GiPlayerFrame *body = giPixelMirrorPlayer(s); // the player's model, when captured for mirrors
 	const GiActorFrame *mobs = giPixelMirrorActors(s);
 	if (mobs && !giWaterMirrorSees(p, g, mobs)) mobs = NULL;
 	const GiActorFrame *seen = mobs;
@@ -3192,7 +3420,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_WATER_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
 	if (!ray) {
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = seen;
 		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
 	}
@@ -3201,7 +3429,7 @@ static id<MTLTexture> giPixelWaterReflect(GiPixel *s, Enc *enc, id<MTLCommandBuf
 	else if (!giMirrorHistoryEnsure(s, &s->waterHistory, (NSUInteger)s->w, (NSUInteger)s->h)) {
 		// (no textures for it: the pipeline without the hits)
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = seen;
 		ray = giMirrorPipeline(s, GI_WATER_KERNEL, 0, &body, &mobs);
 		if (!ray) return nil;
@@ -3639,7 +3867,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 		giPixelGlassDrop(s);
 		return false;
 	}
-	const GiPlayerFrame *body = s->playerFrame.structure ? &s->playerFrame : NULL; // the player's model, as the water mirror
+	const GiPlayerFrame *body = giPixelMirrorPlayer(s); // the player's model, as the water mirror
 	const GiActorFrame *mobs = giPixelMirrorActors(s); // and the entities
 	// (compiled off the render thread, as the water mirror's; with the history, the kernel that also writes the hits, and
 	// until that one is ready the mirror without its history)
@@ -3648,7 +3876,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	GiRayPipeline *ray = history ? giMirrorPipeline(s, GI_GLASS_KERNEL, GI_RAY_MIRROR_HITS, &body, &mobs) : NULL;
 	if (!ray) {
 		history = false;
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = giPixelMirrorActors(s);
 		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
 	}
@@ -3738,7 +3966,7 @@ static bool giPixelGlassReflect(GiPixel *s, Enc *enc, id<MTLCommandBuffer> cb, c
 	else history = giMirrorHistoryEnsure(s, &s->glassHistory, (NSUInteger)s->w, (NSUInteger)s->h);
 	// A pipeline without the hits after all (its history variant not ready): bind the one without them.
 	if (!history && (ray->flags & GI_RAY_MIRROR_HITS)) {
-		body = s->playerFrame.structure ? &s->playerFrame : NULL;
+		body = giPixelMirrorPlayer(s);
 		mobs = giPixelMirrorActors(s);
 		ray = giMirrorPipeline(s, GI_GLASS_KERNEL, 0, &body, &mobs);
 		if (!ray) return false;
@@ -4088,6 +4316,42 @@ static id<MTLRenderPipelineState> giPrepareCompose(GiPixel *s, id<MTLCommandBuff
 	[c endEncoding];
 	return compose;
 }
+// mcopt.shade.ptgi.test.playerSun: the player's sun shadow in first person (ptgi_compose.metal gi_player_sun), into an
+// R8 visibility at half the render size that composition reads (moverBounds[77].w 1). Only with the player's model built this
+// frame (look bit 6, which Java sets in first person only) and a sun or moon that lights; false otherwise, and composition
+// is as without it.
+static bool giPixelPlayerSun(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> depth) {
+	if (!s->playerSunBox || !s->playerFrame.structure || !s->playerSunPipeline || !simd_any(p->sun.xyz > 0)) return false;
+	int w = (s->renderW + 1) / 2, h = (s->renderH + 1) / 2;
+	if (!s->playerSun || s->playerSun.width != (NSUInteger)w || s->playerSun.height != (NSUInteger)h) {
+		[s->playerSun release];
+		s->playerSun = giPixelTexture(s, MTLPixelFormatR8Unorm, w, h,
+		                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI player sun visibility");
+		if (!s->playerSun) return false;
+	}
+	struct { simd_float4 lo, hi, shape; } args = {
+		{s->playerSunLo.x, s->playerSunLo.y, s->playerSunLo.z, s->playerSunShape[0]},
+		{s->playerSunHi.x, s->playerSunHi.y, s->playerSunHi.z, s->playerSunShape[1]},
+		{s->playerSunShape[2], (float)(s->playerSunFrame++ & 63u), 0, 0}};
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_COMPOSE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
+	if (!c) return false;
+	c.label = @"GI player sun shadow";
+	[c setComputePipelineState:s->playerSunPipeline];
+	[c setBytes:p length:sizeof(*p) atIndex:0];
+	[c setBytes:&args length:sizeof(args) atIndex:1];
+	const GiPlayerFrame *body = &s->playerFrame;
+	[c setAccelerationStructure:body->structure atBufferIndex:2];
+	[c setBuffer:body->arguments offset:0 atIndex:3];
+	[c useResource:body->vertices usage:MTLResourceUsageRead];
+	for (id<MTLTexture> t in body->textures) [c useResource:t usage:MTLResourceUsageRead];
+	[c setTexture:s->material atIndex:0];
+	[c setTexture:depth atIndex:1];
+	[c setTexture:s->playerSun atIndex:2];
+	[c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+	return true;
+}
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
                            id<MTLTexture> result, GiScene *near, bool wet) {
@@ -4119,6 +4383,13 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	r.label = @"GI composite or diagnostic";
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
 	[r setRenderPipelineState:packed ?: compose];
+	GiPixelParams sunlit;
+	if (s->playerSunDrawn) { // (the player's sun shadow: giPixelPlayerSun)
+		sunlit = *p;
+		sunlit.moverBounds[77].w = 1;
+		p = &sunlit;
+	}
+	[r setFragmentTexture:s->playerSunDrawn ? s->playerSun : s->material atIndex:13];
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
@@ -4211,8 +4482,9 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 			return 0;
 		GiActorFrame actors = {};
 		s->playerLightQuads = (s->playerLook & 4u) && s->actors && giPlayerQuads(s->player)
-		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0) : 0;
+		    ? giPlayerAddToActors(s->player, s->actors, (s->playerLook & 8u) != 0, (s->playerLook & 16u) != 0, s->playerFeet) : 0;
 		giActorsWantBounds(s->actors, s->reflections && s->reflectionActors); // (giPixelMirrorActors)
+		giActorShadeMovers(s, g, p);
 		giActorsBuild(s->actors, g, cb, -p->grid.xyz, &actors);
 		s->actorDraws=actors.draws; s->actorQuads=actors.quads;
 		s->actorBytes=actors.allocatedBytes; s->actorMicros=actors.buildMicros;
@@ -4269,7 +4541,10 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		giPlayerReleaseFrame(&s->playerFrame);
 		// (for the water mirror, which needs water in the volume, and for the glass mirror, whose clear glass leaves no absorber)
 		// (not for a model captured for the light trace alone, look bit 5)
-		if (traced && giPlayerQuads(s->player) && s->reflections && !(s->playerLook & 32u) && (g->absorbers.maximum.w || s->glass))
+		// (and for the player's sun shadow, look bit 6, in first person, bit 3: giPixelPlayerSun)
+		uint64_t unused;
+		s->playerSunBox = traced && (s->playerLook & 72u) == 72u && giPlayerBox(s->player, &s->playerSunLo, &s->playerSunHi, &unused);
+		if (traced && giPlayerQuads(s->player) && ((s->reflections && !(s->playerLook & 32u) && (g->absorbers.maximum.w || s->glass)) || s->playerSunBox))
 			giPlayerBuild(s->player, cb, -p->grid.xyz, g->params.info[0], s->playerMeasure, &s->playerFrame);
 		s->playerDraws = s->playerFrame.draws; s->playerQuads = s->playerFrame.quads;
 		s->playerBytes = s->playerFrame.allocatedBytes; s->playerMicros = s->playerFrame.buildMicros;
@@ -4290,6 +4565,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		giFlickerMeasure(s, cb, result, s->lastReset);
 		bool fold = (s->fixedBits & GI_FIXED_ROUGH_FOLD) != 0; // (mcopt.shade.ptgi.test.fixed.roughFold)
 		if (fold) giPixelRoughTrace(s, enc, cb, p, g, depth, scene.pixelFormat, wet);
+		s->playerSunDrawn = giPixelPlayerSun(s, cb, p, depth);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		if (!fold) giPixelRough(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> reflection = giPixelWaterReflect(s, enc, cb, p, g, depth, scene, gpu);

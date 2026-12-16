@@ -35,7 +35,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1296 : ShadeExperimental.PTGI ? 1280 : 1248;
+	public static final int SIZE = ShadePbr.SSR ? 1328 : ShadeExperimental.PTGI ? 1312 : 1280;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -63,10 +63,12 @@ public final class ShadeLook {
 		FANTASY_MAGIC = 1200,
 		// (lava blackbody emissives) block/lava_still and block/lava_flow atlas UV rectangles (u0, v0, u1, v1)
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
+		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep; the sea lantern's atlas sprite (u0, v0, u1, v1)
+		LOOK_EM = 1248, SEA_LANTERN = 1264,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1248, GI_CONTROL = 1264,
+		GI_SCENE = 1280, GI_CONTROL = 1296,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1280;
+		PBR_SSR = 1312;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -104,7 +106,7 @@ public final class ShadeLook {
 	/** This frame's rose weight (0 by day and in rain). */
 	public float skyRose;
 	/** Rose strength per look (epic, storybook, natural, fantasy: a storybook evening keeps the rose). */
-	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f};
+	private static final float[] ROSE_LOOK = {1f, 1.15f, 0.6f, 1.1f, 0.85f};
 	/** (2026-11) The evening rose's default share (mcopt.shade.skyRoseAmount; 1 = M3 to candidate 4). */
 	static final float ROSE_AMOUNT = 0.25f; // (run at-e: 0.25-0.3 keeps a warm hint low down, the upper sky blue as Photon's)
 	/**
@@ -116,13 +118,15 @@ public final class ShadeLook {
 	}
 	private static final int K_GAMMA = 1, K_LIGHT = 2, K_AMB = 3, K_SAT = 6, K_CONTRAST = 7, K_BLOOM = 8, K_VL = 9, K_MIST = 10, K_WB = 11;
 
-	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy -----------------------------------------------------
+	// ---- look presets (bible §3.6): epic, storybook, natural, fantasy --------------------------------------------------------
 	// (fantasy, index 3, Fantasy.java: soft warm light and a lilac shade: more saturation than storybook with a softer, lower
 	// contrast curve, so nothing crushes to black; a wide, soft bloom; a slightly lower auto-exposure share so the golden hour holds)
 	private static final float[] PRESET_GAMMA = {1.0f, 1.15f, 0.9f, 1.18f}, PRESET_SAT = {0.08f, 0.14f, 0.02f, 0.17f},
 		PRESET_CONTRAST = {1.05f, 0.97f, 0.95f, 0.93f},
 		PRESET_BLOOM = {1.0f, 1.25f, 0.8f, 1.35f}, PRESET_LAMBDA = {0.55f, 0.40f, 0.70f, 0.45f}, PRESET_INSET = {0.20f, 0.16f, 0.24f, 0.14f},
-		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f};
+		PRESET_VL = {1.0f, 1.25f, 0.8f, 1.3f}, PRESET_SPECTRUM = {0.6f, 0.9f, 0.3f, 0.95f},
+		// (grade.hueKeep) the final pass's hue keeping (shade_look.metal shadeDisplayFinal), per style; the key overrides it
+		PRESET_HUE_KEEP = {0.6f, 0.6f, 0.6f, 0.6f}; // highlights only (shade_look.metal shadeHueKeep); 0 = the old look
 
 	// ---- tuning knobs ----------------------------------------------------------------------------------------------------
 	/** Tone curve anchors: mid-grey in -> out, white point (scene) -> peak (display). */
@@ -444,6 +448,7 @@ public final class ShadeLook {
 	private float lichenU0, lichenV0, lichenU1, lichenV1;
 	private float lavaStillU0, lavaStillV0, lavaStillU1, lavaStillV1;
 	private float lavaFlowU0, lavaFlowV0, lavaFlowU1, lavaFlowV1;
+	private float seaLanternU0, seaLanternV0, seaLanternU1, seaLanternV1;
 
 	void lichenRect(float u0, float v0, float u1, float v1) {
 		this.lichenU0 = u0;
@@ -459,6 +464,14 @@ public final class ShadeLook {
 		this.lavaStillV1 = v1;
 	}
 
+	// (mcopt.shade.emissive.tint) the sea lantern's atlas sprite UV bounds (u0, v0, u1, v1)
+	void seaLanternRect(float u0, float v0, float u1, float v1) {
+		this.seaLanternU0 = u0;
+		this.seaLanternV0 = v0;
+		this.seaLanternU1 = u1;
+		this.seaLanternV1 = v1;
+	}
+
 	void lavaFlowRect(float u0, float v0, float u1, float v1) {
 		this.lavaFlowU0 = u0;
 		this.lavaFlowV0 = v0;
@@ -468,6 +481,29 @@ public final class ShadeLook {
 
 	public float caveLook() {
 		return this.caveLook;
+	}
+
+	/**
+	 * (look pass) lookEm.x, the glowing blocks' look, read by shade_m2.metal (shadeEmLook, shadeLavaChurn, shadeLavaCore,
+	 * shadeBlockCurve), live. Float-exact (< 2^24):
+	 * <pre>
+	 * bit 0      mcopt.shade.lava.look      (1) lava in its own texture's colours; 0 = the colour ramp before it
+	 * bit 1      mcopt.shade.emissive.look  (1) flames, lanterns, glowstone in their own hue; 0 = one fixed orange
+	 * bits 2-11  mcopt.shade.lava.churn     x 100, 0..3 (1): the drift of hot patches across lava
+	 * bits 12-18 mcopt.shade.lava.core      x 100, 0..1 (1): lava's hottest texels toward a warm white
+	 * bit 19     mcopt.shade.light.pool     (0) opt-in steeper outdoor block-light curve (also ColorLights' tune.z sign)
+	 * bits 20-22 mcopt.shade.light.ember    x 7, 0..1 (0.6): green albedo toward a warm olive under block light outdoors (shadeEmberWeight)
+	 * bit 23     mcopt.shade.emissive.tint  (1) warm emitters' hottest texels keep their tint under white (shadeWarmGlow2)
+	 * </pre>
+	 */
+	static float emissiveLook() {
+		int bits = (Live.i("mcopt.shade.lava.look", 1) == 1 ? 1 : 0) | (Live.i("mcopt.shade.emissive.look", 1) == 1 ? 2 : 0);
+		int churn = Math.round(Live.f("mcopt.shade.lava.churn", 1f, 0f, 3f) * 100f) & 1023;
+		int core = Math.round(Live.f("mcopt.shade.lava.core", 1f, 0f, 1f) * 100f) & 127;
+		if (Live.i("mcopt.shade.light.pool", 0) == 1) bits |= 524288; // opt-in steeper outdoor torch pools (shadeBlockCurve)
+		int ember = Math.round(Live.f("mcopt.shade.light.ember", 0.6f, 0f, 1f) * 7f) & 7;
+		if (Live.i("mcopt.shade.emissive.tint", 1) == 1) bits |= 8388608;
+		return bits + 4 * churn + 4096 * core + 1048576 * ember;
 	}
 
 	/** Writes the struct (SIZE bytes) at out's position 0. */
@@ -717,6 +753,9 @@ public final class ShadeLook {
 			Fantasy.magic("motes", 0f), Fantasy.magic("bloomDispersion", 0.5f));
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
+		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
@@ -802,7 +841,8 @@ public final class ShadeLook {
 			float blend = Math.min(f.naturalLighting, 1f), extra = Math.max(f.naturalLighting - 1f, 0f);
 			up += blend * (0.75f - 0.4f * extra - up);
 		}
-		return up;
+		// (exposure.darkLift) optional live multiplier on the auto-exposure upward bound (1.0 = full bound, issue #66).
+		return up * Live.f("mcopt.shade.exposure.darkLift", 1f, 0f, 1f);
 	}
 
 	/** (1.1) How much of the metered scene the exposure follows, before the look's own share (l2Lambda); 0 with a fixed exposure. */

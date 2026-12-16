@@ -166,7 +166,7 @@ void mc_gipixel_remembered_import(const uint64_t *in, int n) {
 				if (giRememberedComposeCount < GI_HOLD_COMPOSES && giImportedComposeValid(flags))
 					giRememberedComposes[giRememberedComposeCount++] = (uint32_t) flags;
 			} else if (kernel <= GI_CACHE_KERNEL && giRememberedRayCount < GI_HOLD_RECORDS) {
-				if (flags >= (1ull << 36) || giRayVariantFlags((GiRayKernel) kernel, flags) != flags) continue;
+				if (flags >= GI_RAY_FLAGS_END || giRayVariantFlags((GiRayKernel) kernel, flags) != flags) continue;
 				giRememberedRays[giRememberedRayCount].kernel = (GiRayKernel) kernel;
 				giRememberedRays[giRememberedRayCount].flags = flags;
 				giRememberedRayCount++;
@@ -225,7 +225,7 @@ static int giFrameSet(uint32_t features, uint32_t format, uint64_t *out, bool ur
 	uint64_t remembered[2 * (GI_HOLD_RECORDS + GI_HOLD_COMPOSES)];
 	int r = mc_gipixel_remembered_export(remembered, GI_HOLD_RECORDS + GI_HOLD_COMPOSES);
 	const GiRayFlags optional = GI_RAY_SECOND_PAIR | GI_RAY_MANY_LIGHTS | GI_RAY_LOOK_CLOUD_SUN | GI_RAY_LEAF_LIGHT | GI_RAY_LIGHT_CACHE |
-	                            GI_RAY_LIGHT_CACHE_BOUNCE;
+	                            GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_ACTOR_SHADE | GI_RAY_PLAYER_FEET;
 	for (int i = 0; i < (r ? r : c) && n < GI_FRAME_SET_MAX; i++) {
 		uint32_t kernel = (uint32_t) (r ? remembered : census)[2 * i];
 		uint64_t f = (r ? remembered : census)[2 * i + 1];

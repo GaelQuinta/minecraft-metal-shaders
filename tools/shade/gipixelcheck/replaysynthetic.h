@@ -28,19 +28,30 @@ typedef struct {
 
 //   held    the models scene without the edit, the camera held under the game's jitter: every input of frame f is
 //           that of f mod period, the reprojection is the previous frame's jittered projection
+//   switches the actors scene traced with the switches whose flags lie above bit 31: the light cache and its bounce part,
+//           the bounce split (bounceScale 25) and the entity shadow, with the young paths under a budget; the replay
+//           sets none of them itself and must take them from the capture
+//   late    the switches scene taken as the game takes it when those switches were just turned on: after synchronous
+//           warm-up frames without them (bounce sample reuse on, so the pipelines a frame cannot do without are built),
+//           the pipelines compile on workers as in the game (giRaySync 0), and the first frames trace without the
+//           features whose pipelines are still building; from frame SYN_LATE on each frame first waits for the builds
 typedef struct {
 	const char *name;
 	bool models, actors;
 	int frames;
-	int period; // held: the jitter period
+	int period;    // held: the jitter period
+	bool switches; // the switches scene
+	bool late;     // the late scene
 } SynthScene;
-static const SynthScene synthScenes[] = {{"models", true, false, 10, 0}, {"actors", false, true, 10, 0}, {"held", true, false, 16, 8}};
+static const SynthScene synthScenes[] = {{"models", true, false, 10, 0}, {"actors", false, true, 10, 0}, {"held", true, false, 16, 8},
+                                         {"switches", false, true, 10, 0, true}, {"late", false, true, 12, 0, true, true}};
+enum { SYN_LATE = 5, SYN_WARM = 3 };
 enum { SYN_N = 32, SYN_AW = 104, SYN_AH = 72, SYN_RW = 96, SYN_RH = 64, SYN_EDIT = 5 };
 
 static const SynthScene *synthFind(const char *name) {
 	for (size_t i = 0; i < sizeof synthScenes / sizeof *synthScenes; i++)
 		if (!strcmp(synthScenes[i].name, name)) return &synthScenes[i];
-	check(0, "synthetic scene: models, actors or held");
+	check(0, "synthetic scene: models, actors, held, switches or late");
 	return NULL;
 }
 static void synthSolid(GiCell *c, float r, float g, float b) {
@@ -182,6 +193,14 @@ typedef struct {
 	bool edited;
 } Synth;
 
+static bool synthWarming; // the late scene's warm-up frames
+static void synthSwitchesOn(GiPixel *s) {
+	mc_gipixel_light_cache(s, 3, 1);
+	mc_gipixel_bounce_scale(s, 25);
+	mc_gipixel_entity_shade(s, 1);
+	mc_gipixel_young_paths(s, 1);
+	mc_gipixel_young_budget(s, .5f);
+}
 static GiPixelParams synthParams(const SynthScene *sc, int f) {
 	float near = .1f, far = 100, w = SYN_RW, h = SYN_RH;
 	simd_float4x4 proj = {.columns = {{4.0f * h / w, 0, 0, 0}, {0, 4, 0, 0}, {0, 0, near / (far - near), -1}, {0, 0, near * far / (far - near), 0}}};
@@ -202,6 +221,8 @@ static GiPixelParams synthParams(const SynthScene *sc, int f) {
 		p.environment = (simd_float4){sun.x, sun.z, 1, 1};
 		p.control.y = 3;
 	}
+	if (sc->switches) p.movers.w = 1; // (the entity history is kept: GI_RAY_ACTOR_SHADE)
+	if (synthWarming) p.control.x |= GI_TEST_BOUNCE_RESERVOIRS; // (the late scene's warm-up: bounce sample reuse's pipelines)
 	return p;
 }
 static void synthActorInputs(Replay *r, Synth *s, GiPixelParams *p, int f) {
@@ -234,6 +255,7 @@ static void synthActorInputs(Replay *r, Synth *s, GiPixelParams *p, int f) {
 static void synthOpen(Replay *r, Synth *s, const SynthScene *sc) {
 	memset(s, 0, sizeof(*s));
 	sideOpen(r, &s->side, NULL, nil);
+	if (sc->switches && !sc->late) synthSwitchesOn(s->side.s);
 	s->cells = calloc((size_t)SYN_N * SYN_N * SYN_N, sizeof(GiCell));
 	synthDetails(s->side.g);
 	synthCells(s->cells, sc, 0);
@@ -326,6 +348,17 @@ static FrameResult synthFrame(Replay *r, Synth *s, const SynthScene *sc, int f) 
 static void synthRun(Replay *r, const SynthScene *sc, int frames, const char *directory, int options, FrameResult *out) {
 	Synth s;
 	synthOpen(r, &s, sc);
+	if (sc->late) {
+		synthWarming = true;
+		for (int w = 0; w < SYN_WARM; w++) @autoreleasepool {
+			FrameResult result = synthFrame(r, &s, sc, 0);
+			frameRelease(&result);
+		}
+		synthWarming = false;
+		if (s.side.s->building) dispatch_group_wait(s.side.s->building, DISPATCH_TIME_FOREVER);
+		synthSwitchesOn(s.side.s);
+		giRaySync = 0;
+	}
 	if (directory) {
 		NSString *notes = [NSString stringWithFormat:@"{\"synthetic\":\"%s\",\"frames\":%d}", sc->name, frames];
 		check(mc_gicap_begin(directory, notes.UTF8String, frames, options) == 1, "arm the capture");
@@ -333,6 +366,7 @@ static void synthRun(Replay *r, const SynthScene *sc, int frames, const char *di
 	// The capture records a frame's outcome when the next one starts: one more frame finishes it.
 	for (int f = 0; f < frames + (directory ? 1 : 0); f++) {
 		@autoreleasepool {
+			if (sc->late && f >= SYN_LATE && s.side.s->building) dispatch_group_wait(s.side.s->building, DISPATCH_TIME_FOREVER);
 			FrameResult result = synthFrame(r, &s, sc, f);
 			if (out && f < frames) out[f] = result;
 			else frameRelease(&result);
@@ -347,6 +381,8 @@ static void synthRun(Replay *r, const SynthScene *sc, int frames, const char *di
 		}
 		check(state == 4, message);
 	}
+	if (sc->late && s.side.s->building) dispatch_group_wait(s.side.s->building, DISPATCH_TIME_FOREVER);
+	giRaySync = GI_RAY_SYNC;
 	synthClose(&s);
 }
 static void replayFrames(Replay *r, NSString *dir, int frames, FrameResult *out) {
@@ -396,6 +432,118 @@ static int modeWrite(Replay *r, const char *scene, const char *directory) {
 	synthRun(r, sc, sc->frames, directory, 2, NULL); // LZFSE: the committed copy is the smallest
 	printf("WROTE %s: %s, %lld bytes\n", sc->name, directory, directoryBytes([NSString stringWithUTF8String:directory]));
 	return 0;
+}
+// The switches scene's capture keeps the flags above bit 31 of every dispatch (the strict replay above has compared them
+// frame by frame), and a replay that leaves the captured switches aside, as replays did before captures kept them, runs
+// other pipelines and gives other frames: the control that shows the replay takes them from the capture.
+static void replaySides(Replay *r, Capture *c, int sides, const RunSpec *specs, int frames, Metrics *m, RunCheck *checks, bool shared);
+static bool synthSwitches(Replay *r, NSString *dir, FrameResult *direct, int frames) {
+	NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]]
+	                                                         options:0 error:NULL];
+	uint64_t seen = 0;
+	int kept = 0;
+	for (NSDictionary *row in manifest[@"frame"]) {
+		uint64_t d[4];
+		if (!captureDispatch(row, d)) continue;
+		kept++;
+		seen |= d[0] | d[1] | d[2] | d[3];
+	}
+	const uint64_t want = GI_RAY_LIGHT_CACHE | GI_RAY_LIGHT_CACHE_BOUNCE | GI_RAY_BOUNCE_SPLIT | GI_RAY_BOUNCE_PASS | GI_RAY_ACTOR_SHADE;
+	Capture c;
+	captureOpen(&c, dir);
+	Side d;
+	sideOpen(r, &d, NULL, nil);
+	RunSpec spec = {0, 0, -1, false};
+	RunCheck rc = {0};
+	int raw = 0;
+	replayIgnoresSwitches = true;
+	for (int f = 0; f < frames; f++) @autoreleasepool {
+		FrameResult result = sideFrame(r, &d, &c, f, &spec, &rc);
+		raw += [result.raw isEqualToData:direct[f].raw];
+		frameRelease(&result);
+	}
+	replayIgnoresSwitches = false;
+	sideClose(&d);
+	captureClose(&c);
+	printf("SWITCHES rows_with_dispatch=%d/%d high_flags=0x%llx (want 0x%llx: %s); without the captured switches: dispatch_matched=%d/%d "
+	       "raw_identical=%d/%d\n", kept, frames, (unsigned long long)(seen >> 32 << 32), (unsigned long long)want,
+	       capVariantName64(seen & ~0xffffffffull).UTF8String, rc.dispatchMatched, rc.dispatchCompared, raw, frames);
+	bool ok = kept == frames && (seen & want) == want && rc.dispatchMatched < rc.dispatchCompared && raw < frames;
+	if (!ok) printf("FAIL the capture does not keep the high flags, or the replay does not need them\n");
+	// An override for one side leaves the other side the captured switch: compare's side B without the cache
+	// (GI_LIGHT_CACHE_B=0) beside a side A that keeps the cache the capture was taken with.
+	check(!getenv("GI_LIGHT_CACHE") && !getenv("GI_LIGHT_CACHE_B"), "the round trip sets the light cache's environment itself");
+	setenv("GI_LIGHT_CACHE_B", "0", 1);
+	captureOpen(&c, dir);
+	RunSpec specs[2] = {{0, 0, -1, false}, {0, 0, -1, false}};
+	RunCheck sides[2] = {};
+	Metrics m;
+	metricsOpen(&m, @"switches", frames, 2);
+	replaySides(r, &c, 2, specs, frames, &m, sides, false);
+	metricsClose(&m);
+	captureClose(&c);
+	unsetenv("GI_LIGHT_CACHE_B");
+	printf("ONE_SIDED GI_LIGHT_CACHE_B=0: side A dispatch_matched=%d/%d (the captured cache), side B %d/%d (without it)\n", sides[0].dispatchMatched,
+	       sides[0].dispatchCompared, sides[1].dispatchMatched, sides[1].dispatchCompared);
+	bool sided = sides[0].dispatchMatched == frames && sides[1].dispatchMatched < frames;
+	if (!sided) printf("FAIL an override for side B alone changed side A's captured switch\n");
+	return ok && sided;
+}
+// The late scene: its first frames traced without the features whose pipelines were still building, the later ones with
+// them; no row records a dispatch for a frame that was not drawn. The replay follows what ran (the strict replay above
+// matched every dispatch and frame), and counts the frames it held a feature back on; a control replay that traces every
+// frame with what its switches ask for, as the replay did before, differs on the early frames.
+static void synthReplayCount(Replay *r, Capture *c, FrameResult *direct, int frames, RunCheck *rc, int *raw) {
+	Side d;
+	sideOpen(r, &d, NULL, nil);
+	RunSpec spec = {0, 0, -1, false};
+	*raw = 0;
+	for (int f = 0; f < frames; f++) @autoreleasepool {
+		FrameResult result = sideFrame(r, &d, c, f, &spec, rc);
+		*raw += [result.raw isEqualToData:direct[f].raw];
+		frameRelease(&result);
+	}
+	sideClose(&d);
+}
+static bool synthLate(Replay *r, NSString *dir, FrameResult *direct, int frames) {
+	NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"manifest.json"]]
+	                                                         options:0 error:NULL];
+	int cacheWithout = 0, cacheWith = 0, splitWithout = 0, splitWith = 0, drawnWithout = 0, undrawnWith = 0;
+	for (NSDictionary *row in manifest[@"frame"]) {
+		uint64_t d[4];
+		bool kept = captureDispatch(row, d);
+		bool drawn = [row[@"method"] intValue] > 0 && [row[@"method"] intValue] != GI_RESOLVE_WAITING;
+		drawnWithout += drawn && !kept;
+		undrawnWith += !drawn && kept;
+		if (!kept) continue;
+		uint64_t traced = d[0] | d[1] | d[2];
+		bool cacheOn = ([row[@"switches"][@"lightCache"] intValue] & 1) != 0, splitOn = [row[@"switches"][@"bounceCycle"] intValue] > 1;
+		cacheWithout += cacheOn && !(traced & GI_RAY_LIGHT_CACHE);
+		cacheWith += cacheOn && (traced & GI_RAY_LIGHT_CACHE);
+		splitWithout += splitOn && !d[1];
+		splitWith += splitOn && d[1];
+	}
+	Capture c;
+	captureOpen(&c, dir);
+	RunCheck follow = {0}, control = {0};
+	int followRaw, controlRaw;
+	synthReplayCount(r, &c, direct, frames, &follow, &followRaw);
+	replayIgnoresUnready = true;
+	synthReplayCount(r, &c, direct, frames, &control, &controlRaw);
+	replayIgnoresUnready = false;
+	captureClose(&c);
+	printf("LATE frames=%d light cache asked: traced without %d, with %d; bounce split asked: without %d, with %d; drawn frames without a "
+	       "dispatch %d, undrawn frames with one %d; replay following what ran: dispatch_matched=%d/%d raw_identical=%d/%d "
+	       "traced_without_unready=%d (cache %d, split %d, shade %d, feet %d, young %d); every frame with what its switches ask: "
+	       "dispatch_matched=%d/%d raw_identical=%d/%d\n", frames, cacheWithout, cacheWith, splitWithout, splitWith, drawnWithout, undrawnWith,
+	       follow.dispatchMatched, follow.dispatchCompared, followRaw, frames, follow.unready, follow.unreadyKinds[0], follow.unreadyKinds[1],
+	       follow.unreadyKinds[2], follow.unreadyKinds[3], follow.unreadyKinds[4], control.dispatchMatched, control.dispatchCompared,
+	       controlRaw, frames);
+	bool ok = cacheWithout > 0 && cacheWith > 0 && drawnWithout == 0 && undrawnWith == 0 && follow.unready > 0 &&
+	          follow.dispatchMatched == follow.dispatchCompared && followRaw == frames && control.dispatchMatched < control.dispatchCompared &&
+	          controlRaw < frames;
+	if (!ok) printf("FAIL the late capture does not show frames traced before their pipelines were ready, or the replay does not follow them\n");
+	return ok;
 }
 // The loop a held capture is replayed in (specks) must be indistinguishable from a capture that goes on: two jitter
 // periods captured and looped twice against four periods captured, from the same synthetic run. As a control, the
@@ -471,6 +619,8 @@ static int modeRoundTrip(Replay *r, int count, char **captures) {
 		printf("CAPTURED %s: %d frames, %lld bytes\n", sc->name, frames, directoryBytes(dir));
 		replayFrames(r, dir, frames, replayed);
 		ok &= sameFrames(sc->name, direct, replayed, frames);
+		if (sc->switches && !sc->late) ok &= synthSwitches(r, dir, direct, frames);
+		if (sc->late) ok &= synthLate(r, dir, direct, frames);
 		for (int f = 0; f < frames; f++) {
 			frameRelease(&direct[f]);
 			frameRelease(&replayed[f]);

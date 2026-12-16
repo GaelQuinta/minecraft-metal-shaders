@@ -40,6 +40,8 @@ enum {
 	GI_WARM_LIGHT_CACHE = 1 << 27,  // the light cache (mcgicache.h, a test switch): its readers' and feed's variants (75, 76)
 	GI_WARM_LIGHT_CACHE_BOUNCE = 1 << 28, // and its bounce part read by the trace (77)
 	GI_WARM_BOUNCE_SPLIT = 1 << 29, // bounced light on a lattice (mcgibounce.h, a test switch): shared bounces and the passes (79, 80)
+	GI_WARM_ACTOR_SHADE = 1u << 30, // an entity's shadow from placed lamps follows it (mcopt.shade.ptgi.test.entityShade, 140)
+	GI_WARM_PLAYER_FEET = 1u << 31, // the ground under the player's feet in first person (test.playerFeet, with "Your body": 141)
 };
 enum { GI_WARM_MAX = 1024, GI_WARM_COMPOSE = 0xffu };
 
@@ -86,6 +88,12 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 	uint32_t reservoirs = features & (GI_WARM_RESERVOIRS | GI_WARM_BOUNCE_SPLIT) ? GI_RAY_RESERVOIRS : 0;
 	// The bounce lattice's direct and bounce passes beside each shared-bounces pipeline, and the reuse pass's variant.
 	GiRayFlags split = features & GI_WARM_BOUNCE_SPLIT ? GI_RAY_BOUNCE_SPLIT : 0;
+	// The traced entities' constants, deferred as the optional ones are and asked for with them: an entity's shadow from
+	// placed lamps (GI_RAY_ACTOR_SHADE, with the entity history) and, in first person with the player's model in the trace,
+	// the ground under its feet (GI_RAY_PLAYER_FEET, also the reuse passes'); first person, then third. (Without models in
+	// the frame giRayVariantFlags drops them, and the record is one listed already.)
+	GiRayFlags shade = features & GI_WARM_ACTOR_SHADE ? GI_RAY_ACTOR_SHADE : 0, feet = features & GI_WARM_PLAYER_FEET ? GI_RAY_PLAYER_FEET : 0;
+	const GiRayFlags bodies[3] = {0, shade | feet, shade};
 	uint32_t diffuse[32];
 	int d = 0;
 	// (a moving light, ENTITY_LIGHTS, comes with or without traced models: the player's torch, a mob's lantern)
@@ -114,6 +122,16 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional | cache | GI_RAY_BOUNCE_SPLIT);
 				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, f | reservoirs | optional | cache | GI_RAY_BOUNCE_PASS);
 			}
+			// (the entities' constants: only with every deferred constant on, the one such a frame asks for)
+			for (int b = 1; b < 3; b++) {
+				if (!bodies[b]) continue;
+				GiRayFlags full = f | reservoirs | optional | cache | bodies[b];
+				n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, full);
+				if (split) {
+					n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, full | GI_RAY_BOUNCE_SPLIT);
+					n = giWarmAdd(out, n, GI_DIFFUSE_KERNEL, full | GI_RAY_BOUNCE_PASS);
+				}
+			}
 		}
 		if (reservoirs) {
 			n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i]);
@@ -122,6 +140,12 @@ int mc_gipixel_warm_census(uint32_t features, uint32_t format, uint64_t *out) {
 			// (the light cache: the reuse adds each receiver's bounce to its deposit)
 			if (cache) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | split | GI_RAY_LIGHT_CACHE);
 			if (cache && split) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | GI_RAY_LIGHT_CACHE);
+			// (the ground under the player's feet: the reuse passes take it too, with the light cache's constant where it is on)
+			if (feet) {
+				n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | (cache ? GI_RAY_LIGHT_CACHE : 0) | feet);
+				if (split) n = giWarmAdd(out, n, GI_RESERVOIR_KERNEL, diffuse[i] | split | (cache ? GI_RAY_LIGHT_CACHE : 0) | feet);
+				n = giWarmAdd(out, n, GI_RESERVOIR_HISTORY_KERNEL, diffuse[i] | feet);
+			}
 		}
 		// the window sun's donors (sun mode 6, the default), traced from the same scene
 		if ((features & GI_WARM_SOLAR) && (diffuse[i] & GI_RAY_APERTURES))

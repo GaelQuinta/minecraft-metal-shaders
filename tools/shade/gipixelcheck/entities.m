@@ -40,7 +40,7 @@ static void actorFrame(Ctx *ctx, GiScene *terrain, GiActors *actors, id<MTLFunct
                        id<MTLFunction> actorCutout, int phase) {
 	GiRayPipeline pipe = {};
 	NSError *error = nil;
-	check(giRayCreate(ctx->device, &pipe, kernel, cutout, actorCutout, &error), error.description.UTF8String);
+	check(giRayCreate(ctx->device, &pipe, kernel, cutout, actorCutout, nil, &error), error.description.UTF8String);
 	// The left half of a slanted trapezoid is red and opaque. The right half is fully transparent.
 	// World shape is fixed in phases 0/1 although the source vertices change to the new camera.
 	float cameraX = phase ? 13 : 10, poseY = phase == 3 ? 32 : phase == 2 ? 3 : 0;
@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
 		[testOptions setConstantValue:&withActors type:MTLDataTypeBool atIndex:5];
 		id<MTLFunction> kernel = [lib newFunctionWithName:@"actor_test" constantValues:testOptions error:&err],
 		                cutout = [lib newFunctionWithName:@"gi_cutout"],
-		                actor = [lib newFunctionWithName:@"gi_entity_cutout"];
+		                actor = [lib newFunctionWithName:@"gi_entity_cutout" constantValues:[[MTLFunctionConstantValues new] autorelease] error:&err]; // (141 undefined, as mcgipixel.m)
 		char e[1024] = {};
 		GiState *g = mc_gi_new(&ctx, e, sizeof(e));
 		check(g != NULL, e);

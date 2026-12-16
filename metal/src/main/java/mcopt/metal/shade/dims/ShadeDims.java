@@ -261,7 +261,9 @@ public final class ShadeDims {
 		float glow = NETHER_FOG_GAIN * DimsConfig.user("mcopt.shade.user.netherFogGlow");
 		setLuma(fog, fogLuma * glow / E_REF); // the palette's fog as the screen should show it, a little lifted
 		copy3(fog, f.sky.horizon[0]);
-		float[] lavaC = {1.0f, 0.42f, 0.12f};
+		// (look pass) with mcopt.shade.lava.light (live, 1) lava's own light colour, as the coloured lights' (colorlight.metal
+		// SHADE_CL_LAVA) and the path tracer's (ShadeGiMaterials.LAVA_COLOUR) give it; 0 = the torch-like orange before it
+		float[] lavaC = mcopt.metal.shade.Live.i("mcopt.shade.lava.light", 1) == 1 ? new float[] {1.0f, 0.27f, 0.05f} : new float[] {1.0f, 0.42f, 0.12f};
 		setLuma(lavaC, NETHER_LAVA_UP * DimsConfig.user("mcopt.shade.user.lavaGlow") / E_REF * lava);
 		copy3(lavaC, f.sky.horizon[1]);
 		setLuma(acc, fogLuma * glow / E_REF);

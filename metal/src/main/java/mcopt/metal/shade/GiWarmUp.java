@@ -42,6 +42,8 @@ public final class GiWarmUp {
 	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
 	private static boolean configured, lowered, titleTried, archiveTried;
 	private static volatile boolean archiveOpen;
+	// A file read this session and not yet written anew (mcgiarchive.h); and whether a warm-up completed its full list
+	private static volatile boolean archiveRead, warmDone;
 
 	private GiWarmUp() {}
 
@@ -57,6 +59,7 @@ public final class GiWarmUp {
 			ALSO = handle("mc_gipixel_warm_also", FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			ARCHIVE_OPEN = handle("mc_gipixel_archive_open", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)),
 			ARCHIVE_SAVE = handle("mc_gipixel_archive_save", FunctionDescriptor.of(JAVA_INT)),
+			ARCHIVE_ANEW = handle("mc_gipixel_archive_anew", FunctionDescriptor.of(JAVA_INT, JAVA_LONG)),
 			FREES_WAIT = handle("mc_gipixel_frees_wait", FunctionDescriptor.of(JAVA_INT, JAVA_INT)),
 			WARM_QOS = handle("mc_gipixel_warm_qos", FunctionDescriptor.ofVoid(JAVA_INT)),
 			WARM_GATE = handle("mc_gipixel_warm_gate", FunctionDescriptor.ofVoid(JAVA_INT)),
@@ -779,6 +782,7 @@ public final class GiWarmUp {
 				}
 				running = false;
 				stopping = false;
+				warmDone = !stopped;
 				if (!stopped) {
 					if (failedCount > 0) System.err.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: ERROR: %d of %d pipelines failed to build (each named above): path tracing runs without the features that need them",
 						failedCount, total));
@@ -919,6 +923,7 @@ public final class GiWarmUp {
 			String hash = shaderHash();
 			String dir = frameSetPath().getParent().toString();
 			int r = (int) Native.ARCHIVE_OPEN.invokeExact(MemoryUtil.memAddress(stack.UTF8(dir)), MemoryUtil.memAddress(stack.UTF8(hash)));
+			archiveRead = r == 1;
 			archiveOpen = r != 0;
 			if (r == 0 || detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
 		} catch (Throwable t) {
@@ -932,7 +937,10 @@ public final class GiWarmUp {
 	 * Writes the archive back if pipelines were added to it since it was read or last written (after a warm-up;
 	 * ShadePixelGi.close), once, a few seconds later and off the calling thread: requests meanwhile join that one write, and
 	 * one made while a warm-up runs is left to the warm-up's end. Before writing it waits (a while at most) for tracers
-	 * still being freed in the background (mc_gipixel_free), whose last builds add to it. Never throws.
+	 * still being freed in the background (mc_gipixel_free), whose last builds add to it. A file read this session is not
+	 * written while the last warm-up was stopped before its end: its rewrite keeps only what the session used, so a
+	 * stopped warm-up would leave the file with what it had got to; the file stays as read until a warm-up ends (what this
+	 * session compiled anew meanwhile is compiled again next time). Never throws.
 	 */
 	static synchronized void saveArchive() {
 		if (!archiveTried || saveScheduled) return;
@@ -942,10 +950,20 @@ public final class GiWarmUp {
 				synchronized (GiWarmUp.class) {
 					saveScheduled = false;
 					if (!archiveOpen || running) return; // (its end asks again)
+					if (archiveRead && !warmDone) return; // (keep a complete file until a warm-up finishes its full list)
 				}
 				int unused = (int) Native.FREES_WAIT.invokeExact(30_000);
 				int added = (int) Native.ARCHIVE_SAVE.invokeExact();
-				if (added > 0 && detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
+				try (MemoryStack stack = MemoryStack.stackPush()) {
+					long out = stack.nmalloc(8, 4 * 8);
+					// (a file read this session is written anew from the pipelines the session used, mcgiarchive.h)
+					boolean anew = (int) Native.ARCHIVE_ANEW.invokeExact(out) != 0;
+					if (anew) archiveRead = false;
+					if (anew)
+						System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive written anew from %.1f MB to %.1f MB (kept the %d pipelines this session used, %d added; %.1f s)",
+							MemoryUtil.memGetDouble(out), MemoryUtil.memGetDouble(out + 8), (int) MemoryUtil.memGetDouble(out + 16), added, MemoryUtil.memGetDouble(out + 24)));
+					else if (added > 0 && detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive written (" + added + " pipelines added)");
+				}
 			} catch (Throwable e) {
 				// (the archive is only a cache)
 			}
@@ -1036,6 +1054,8 @@ public final class GiWarmUp {
 			| (water && Live.b(GiTestKey.MIRROR_HISTORY, true) ? 1 << 25 : 0) | (Live.b(ShadePixelGi.PANE_LIGHT, true) ? 1 << 26 : 0)
 			| (cache ? 1 << 27 : 0)
 			| (cache && Live.b(ShadePixelGi.LIGHT_CACHE_BOUNCE, cache) ? 1 << 28 : 0)
-			| (ShadePixelGi.bounceScale() < 100 ? 1 << 29 : 0);
+			| (ShadePixelGi.bounceScale() < 100 ? 1 << 29 : 0)
+			| (actors && Live.b(ShadePixelGi.ENTITY_SHADE, false) ? 1 << 30 : 0)
+			| (actors && feature(GiBudget.PLAYER_LIGHT) && Live.b(ShadePixelGi.PLAYER_FEET, true) ? 1 << 31 : 0);
 	}
 }

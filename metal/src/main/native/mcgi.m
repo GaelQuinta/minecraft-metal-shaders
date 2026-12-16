@@ -262,9 +262,11 @@ static GiEmitterEdit giChangedEmitters(const GiScene *old, const GiScene *next, 
 		edit.minimum.xyz = simd_min(edit.minimum.xyz,position);
 		edit.maximum.xyz = simd_max(edit.maximum.xyz,position+1);
 		edit.minimum.w += power;
-		if (each->count < 4)
+		if (each->count < 4) {
 			each->at[each->count] = (simd_float4){position.x, position.y, position.z,
 			                                      simd_dot(delta, (simd_float3){.2126f, .7152f, .0722f}) * (surface ? 4.5f : 1.0f)};
+			each->peak[each->count] = power;
+		}
 		each->count = MIN(each->count + 1, 5);
 	}
 	return edit;

@@ -259,9 +259,9 @@ final class GiBudget {
 
 	/**
 	 * The governor's state; immutable. stack: what it lowered, oldest first (SCALE_STEP or a feature); saved: the frame time (ms)
-	 * each saved when taken. over, under: frames running over and under the band; sinceChange, sinceScale: frames since the last
-	 * change and the last scale change; backoff: the restore wait's doubling (0..MAX_BACKOFF); restored: the last change was a
-	 * restore.
+	 * each was predicted to save when taken, with what went with it. over, under: frames running over and under the band;
+	 * sinceChange, sinceScale: frames since the last change and the last scale change; backoff: the restore wait's doubling
+	 * (0..MAX_BACKOFF); restored: the last change was a restore.
 	 */
 	record State(int[] stack, float[] saved, int over, int under, int sinceChange, int sinceScale, int backoff, boolean restored) {
 		static final State START = new State(new int[0], new float[0], 0, 0, 1 << 20, 1 << 20, 0, false);
@@ -287,9 +287,79 @@ final class GiBudget {
 
 	/**
 	 * One frame's measurement: the whole frame's GPU time (ms, the dynamic resolution's average; 0 = none yet), the trace stage
-	 * (ms) and each feature's own stage (ms; 0 where no stage separates it or it did not run).
+	 * (ms), each feature's own stage (ms) and which of those are valid timings (timed, a bit per feature). A feature is then in
+	 * one of three states: timed with a time above 0 (active: that is its cost); timed at 0 (absent: its pass did not run in the
+	 * timed frames, a glass mirror with no glass in the scene, so it costs nothing and dropping it saves nothing); not timed
+	 * (active at an unknown cost: only then the estimate, capped by featureMs when that is above 0, the time of a stage it
+	 * shares with another). measure() builds it from the stage times as the game reads them.
 	 */
-	record Measure(float frameMs, float traceMs, float[] featureMs) {}
+	record Measure(float frameMs, float traceMs, float[] featureMs, int timed) {
+		/** Every time above 0 is the feature's own; 0 is unknown (the form before absent features were told apart). */
+		Measure(float frameMs, float traceMs, float[] featureMs) {
+			this(frameMs, traceMs, featureMs, positive(featureMs));
+		}
+
+		private static int positive(float[] ms) {
+			int m = 0;
+			if (ms != null) for (int f = 0; f < Math.min(ms.length, FEATURES); f++) if (ms[f] > 0) m |= 1 << f;
+			return m;
+		}
+	}
+
+	/** mcgitiming.h's smoothing: each timed frame moves a stage's average this share of the way to that frame's time. */
+	static final float STAGE_SMOOTH = 0.05f;
+	/** How long the stage times stay fresh after their timed frame count last grew (4 reads at ShadeGiTimings' 4 a second). */
+	static final long STAGE_FRESH_NANOS = 1_000_000_000L;
+
+	/**
+	 * The stage times can tell a pass that did not run: some frame was timed (frames, the native count since the readout turned
+	 * on, above 0) and the count grew within STAGE_FRESH_NANOS (sinceGrown). Otherwise the values may be frozen (every frame left
+	 * out of the averages), and a stage at 0 says nothing.
+	 */
+	static boolean fresh(int frames, long sinceGrown) {
+		return frames > 0 && sinceGrown >= 0 && sinceGrown < STAGE_FRESH_NANOS;
+	}
+
+	/**
+	 * A stage whose pass ran in none of the frames timed between two reads (frames of them): its average only faded, each
+	 * frame keeping 1 - STAGE_SMOOTH of it (a little slack for the float rounding of the native average). A pass that ran in
+	 * any of them adds its share and reads above the fade. Such a stage counts as absent: without this a 3.4 ms pass that
+	 * stopped would read above MIN_SAVING for about 50 frames.
+	 */
+	static boolean faded(float before, float now, int frames) {
+		if (!(now > 0)) return true;
+		if (frames <= 0 || !(before > 0)) return false;
+		return now <= before * Math.pow(1 - STAGE_SMOOTH, frames) * 1.001 + 1e-6;
+	}
+
+	/**
+	 * The measurement as the game has it (ShadeGiQuality.govern). reflectMs, glassMs, shaftsMs: the reflection stage (the water
+	 * mirror and the rough passes together), the glass mirror with its blend, the traced shafts, smoothed over the timed frames;
+	 * each 0 where its pass did not run since the last read (ShadeGiTimings.ran); timed: those are fresh (ShadeGiTimings.timed,
+	 * fresh: false before the first timed frame, on a GPU without stage timestamps, and while the readout is frozen); on: the features running now by their switches (on, not dropped, the water mirror on for glass and the
+	 * player's model); specular: the shaders' specular strength is above 0 (without it no rough pass runs, ShadePixelGi). A
+	 * feature that is off is not timed (a dropped glass mirror's stage fades to 0, which says nothing about what it costs back).
+	 */
+	static Measure measure(float frameMs, float traceMs, float reflectMs, float glassMs, float shaftsMs, boolean timed, int on, boolean specular) {
+		float[] ms = new float[FEATURES];
+		int valid = 0;
+		boolean water = (on & 1 << WATER) != 0;
+		// the rough passes run under the rough switch or the built-in materials (ShadePixelGi: roughMetals), only with specular
+		boolean rough = specular && (on & (1 << ROUGH | 1 << MATERIALS)) != 0;
+		if (!specular) valid |= 1 << ROUGH; // (absent, timed or not)
+		if (timed) {
+			if ((on & 1 << GLASS) != 0) { ms[GLASS] = glassMs; valid |= 1 << GLASS; }
+			if ((on & 1 << SHAFTS) != 0) { ms[SHAFTS] = shaftsMs; valid |= 1 << SHAFTS; }
+			if (water && !rough) { ms[WATER] = reflectMs; valid |= 1 << WATER; }
+			else if (rough && !water) { ms[ROUGH] = reflectMs; valid |= 1 << ROUGH; }
+			else if (water) {
+				// both in one stage: each its estimate, capped by the stage; a stage that did not run, both absent
+				ms[WATER] = ms[ROUGH] = reflectMs;
+				if (!(reflectMs > 0)) valid |= 1 << WATER | 1 << ROUGH;
+			}
+		}
+		return new Measure(frameMs, traceMs, ms, valid);
+	}
 
 	/**
 	 * What may move: trace-scale steps left below the scale in effect; the pixel share of the next step down (its scale over the
@@ -300,11 +370,34 @@ final class GiBudget {
 	 */
 	record Room(int scaleSteps, float nextScalePixels, float upScalePixels, int droppable, boolean worldCanLower, boolean loading) {}
 
-	/** A feature's cost now: its measured stage, else an estimate (a share of the trace for those inside it). */
+	/**
+	 * A feature's own cost now: its timed stage (0: absent), else an estimate (a share of the trace for those inside it), capped
+	 * by the time of a stage it shares when one is given.
+	 */
 	static float cost(int feature, Measure m) {
 		float measured = m.featureMs() != null && feature < m.featureMs().length ? m.featureMs()[feature] : 0f;
-		if (measured > 0) return measured;
-		return ESTIMATE_MS[feature] + ESTIMATE_TRACE_SHARE[feature] * m.traceMs();
+		if ((m.timed() & 1 << feature) != 0) return Math.max(0f, measured);
+		float estimate = ESTIMATE_MS[feature] + ESTIMATE_TRACE_SHARE[feature] * m.traceMs();
+		return measured > 0 ? Math.min(measured, estimate) : estimate;
+	}
+
+	/** The switch a feature runs under besides its own (glass and the player's model in the mirror: the water mirror), or -1. */
+	static int parent(int feature) {
+		return feature == GLASS || feature == PLAYER ? WATER : -1;
+	}
+
+	/**
+	 * What dropping a feature saves now, by the effective dependencies (on: the features running now, Room.droppable): its own
+	 * cost, with that of the features on under its switch (the water mirror takes the glass mirror and the player's model with
+	 * it) and of the rough passes the built-in materials run alone; nothing for the rough reflections while the built-in
+	 * materials keep their passes running (ShadePixelGi: roughMetals), since that drop changes nothing.
+	 */
+	static float saving(int feature, Measure m, int on) {
+		if (feature == ROUGH && (on & 1 << MATERIALS) != 0) return 0f;
+		float c = cost(feature, m);
+		for (int g = 0; g < FEATURES; g++) if (parent(g) == feature && (on & 1 << g) != 0) c += cost(g, m);
+		if (feature == MATERIALS && (on & 1 << ROUGH) == 0) c += cost(ROUGH, m);
+		return c;
 	}
 
 	/**
@@ -319,14 +412,18 @@ final class GiBudget {
 
 	/**
 	 * What putting stack[i] back is expected to cost now. A scale step: the trace measured now, grown by the pixels of the step
-	 * above (the trace follows the pixel count). A feature: the lower of what it saved when dropped and its estimate now, which
-	 * follows the trace (a feature dropped in a costly view costs less in a cheap one). A low guess is caught by the band's gap
-	 * and, past that, by the backoff.
+	 * above (the trace follows the pixel count). A feature: the lower of what it was predicted to save when dropped and its cost
+	 * now with what comes back with it (the water mirror's glass and player's model, the rough passes the materials
+	 * run alone), which follows the trace (a feature dropped in a costly view costs less in a cheap one). A low guess is caught
+	 * by the band's gap and, past that, by the backoff.
 	 */
 	static float restoreCost(State s, int i, Measure m, Room r) {
 		int a = s.stack()[i];
 		if (a == SCALE_STEP) return r.upScalePixels() > 0 && r.upScalePixels() < 1 ? m.traceMs() * (1f / r.upScalePixels() - 1f) : s.saved()[i];
-		return Math.min(s.saved()[i], cost(a, m));
+		// (the features under a dropped switch are not running, so not in droppable: counted as if on)
+		int children = 0;
+		for (int g = 0; g < FEATURES; g++) if (parent(g) == a) children |= 1 << g;
+		return Math.min(s.saved()[i], saving(a, m, r.droppable() | children));
 	}
 
 	/**
@@ -335,7 +432,9 @@ final class GiBudget {
 	 * restore, under) the band for a while and the averages have settled since the last change. Over: of the steps allowed now
 	 * (a trace-scale step if one is left and the last was at least SCALE_DWELL frames ago, and the droppable features) the
 	 * cheapest that alone brings the frame to AIM; if none would, the trace-scale step, else the costliest feature; nothing worth
-	 * MIN_SAVING: hold. Under: restoreIndex's step is undone once the frame plus its expected cost stays under UP.
+	 * MIN_SAVING: hold. A feature is offered at what dropping it saves (saving: absent ones and drops that change nothing are not
+	 * offered). A drop stays down until the restore rule brings it back. Under: restoreIndex's step is undone once the frame plus
+	 * its expected cost stays under UP.
 	 */
 	static State step(State s, Measure m, float budgetMs, Room r) {
 		int sinceChange = Math.min(s.sinceChange() + 1, 1 << 20), sinceScale = Math.min(s.sinceScale() + 1, 1 << 20);
@@ -356,9 +455,10 @@ final class GiBudget {
 			int pick = NONE;
 			float pickSaving = Float.MAX_VALUE;
 			if (scaleSaving >= need) { pick = SCALE_STEP; pickSaving = scaleSaving; }
+			int offered = r.droppable();
 			for (int f = 0; f < FEATURES; f++) {
-				if ((r.droppable() & 1 << f) == 0) continue;
-				float c = cost(f, m);
+				if ((offered & 1 << f) == 0) continue;
+				float c = saving(f, m, r.droppable());
 				if (c >= need && c < pickSaving) { pick = f; pickSaving = c; }
 			}
 			// none alone: the trace scale, else the costliest feature
@@ -366,8 +466,8 @@ final class GiBudget {
 			if (pick == NONE) {
 				float bestCost = MIN_SAVING;
 				for (int f = 0; f < FEATURES; f++) {
-					if ((r.droppable() & 1 << f) == 0) continue;
-					float c = cost(f, m);
+					if ((offered & 1 << f) == 0 || childFirst(f, offered, m, r.droppable())) continue;
+					float c = saving(f, m, r.droppable());
 					if (c >= bestCost) { pick = f; pickSaving = c; bestCost = c; } // (ties: the later feature, but costs rarely tie)
 				}
 			}
@@ -389,6 +489,17 @@ final class GiBudget {
 	}
 
 	private static final int NONE = -2;
+
+	/**
+	 * A switch with a feature under it that may itself be dropped for MIN_SAVING: when no single step reaches the aim, the one
+	 * under it goes first (the glass mirror before the water mirror), as the features went before their dependencies were
+	 * counted.
+	 */
+	private static boolean childFirst(int feature, int offered, Measure m, int on) {
+		for (int g = 0; g < FEATURES; g++)
+			if (parent(g) == feature && (offered & 1 << g) != 0 && saving(g, m, on) >= MIN_SAVING) return true;
+		return false;
+	}
 
 	private static State push(State s, int action, float saving, int sinceScale, int backoff) {
 		int n = s.stack().length;

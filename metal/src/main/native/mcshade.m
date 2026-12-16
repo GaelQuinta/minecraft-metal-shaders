@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 18  // entries of ShadeResources (shade_look.metal) through aoPrev
+#define SHADE_RESOURCES 19  // entries of ShadeResources (shade_look.metal) through ssgiPrev
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -379,6 +379,8 @@ id<MTLRenderPipelineState> mc_shade_pso(Ctx *ctx, id<MTLLibrary> lib, const char
 			return nil;
 		}
 		pd.colorAttachments[0].pixelFormat = (MTLPixelFormat)format;
+		// The joint mask pass also stores incident light alongside AO in the same draw.
+		if (!strcmp(fs, "ssgi_fs")) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
 		if (blend) {
 			MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0];
 			c.blendingEnabled = YES;
@@ -519,7 +521,9 @@ id<MTLTexture> mc_shade_ao_texture(Ctx *ctx, int w, int h, int table) {
 // the attachments for subsequent draws, just as for the opaque GI resolve.
 int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> scene, id<MTLTexture> depth,
                 id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
-                id<MTLComputePipelineState> bake, id<MTLTexture> table, const void *params, int size) {
+                id<MTLComputePipelineState> bake, id<MTLTexture> table,
+                id<MTLTexture> light, id<MTLTexture> previousLight,
+                id<MTLRenderPipelineState> filter, id<MTLTexture> filtered, const void *params, int size) {
 	@autoreleasepool {
 		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
 		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
@@ -531,6 +535,10 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 		if (!(live[0] > 0.0f && live[1] > 0.0f) || !isfinite(live[0]) || !isfinite(live[1])) return 0;
 		NSUInteger w = ((NSUInteger)live[0] + 1) / 2, h = ((NSUInteger)live[1] + 1) / 2;
 		if (!w || !h || w > target.width || h > target.height) return 0;
+		if (pre && (!data || !table || w > data.width || h > data.height)) return 0;
+		if (light && (!previousLight || !gpuBuffer || !(scene.usage & MTLTextureUsageShaderRead) ||
+		              light.width != target.width || light.height != target.height)) return 0;
+		if (filter && (!light || !filtered || filtered.width != target.width || filtered.height != target.height)) return 0;
 		id<MTLCommandBuffer> cb = mc_frame_cmd(enc);
 		if (pre) {
 			id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
@@ -551,18 +559,25 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 			[c dispatchThreads:MTLSizeMake(pw, ph, 1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 			[c endEncoding];
 		}
-		// aoHistory clamps to the previous live rectangle. Above 4095 world pixels terrain_own's
-		// UNORM12 scale can round its edge up. Clear that narrow guard to the old empty result (1,0)
-		// without shading any extra pixels or changing the history texture's dimensions.
+		// aoHistory/ssgiHistory clamp to the previous live rectangle. Above 4095 world pixels terrain_own's
+		// UNORM12 scale can round its edge up. Clear that narrow guard to the old empty result ((1,0) / (0,0,0,0))
+		// without shading any extra pixels or changing the history textures' dimensions.
 		NSUInteger storeW = MIN(target.width, w + (target.width + 2047) / 4095);
 		NSUInteger storeH = MIN(target.height, h + (target.height + 2047) / 4095);
+		bool clearGuard = storeW > w || storeH > h;
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 		rp.renderTargetWidth = storeW;
 		rp.renderTargetHeight = storeH;
 		rp.colorAttachments[0].texture = target;
-		rp.colorAttachments[0].loadAction = storeW > w || storeH > h ? MTLLoadActionClear : MTLLoadActionDontCare;
+		rp.colorAttachments[0].loadAction = clearGuard ? MTLLoadActionClear : MTLLoadActionDontCare;
 		rp.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 0);
 		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		if (light) {
+			rp.colorAttachments[1].texture = light;
+			rp.colorAttachments[1].loadAction = clearGuard ? MTLLoadActionClear : MTLLoadActionDontCare;
+			rp.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+		}
 		if (enc->samples && enc->sampleCount + 4 <= (int)enc->samples.sampleCount) {
 			MTLRenderPassSampleBufferAttachmentDescriptor *s = rp.sampleBufferAttachments[0];
 			s.sampleBuffer = enc->samples;
@@ -572,15 +587,46 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 			s.endOfFragmentSampleIndex = enc->sampleCount++;
 		}
 		id<MTLRenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:rp];
-		r.label = @"mcopt shade: AO";
+		r.label = light ? @"mcopt shade: AO + SSGI" : @"mcopt shade: AO";
 		[r setViewport:(MTLViewport){0, 0, w, h, 0, 1}];
 		[r setRenderPipelineState:pipeline];
 		[r setFragmentBytes:params length:size atIndex:0];
 		[r setFragmentTexture:pre ? data : depth atIndex:0];
 		[r setFragmentTexture:history atIndex:1];
 		if (pre) [r setFragmentTexture:table atIndex:2];
+		if (light) {
+			[r setFragmentBuffer:gpuBuffer offset:0 atIndex:18];
+			[r setFragmentTexture:scene atIndex:3];
+			[r setFragmentTexture:previousLight atIndex:4];
+		}
 		[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[r endEncoding];
+		if (filter) {
+			MTLRenderPassDescriptor *frp = [MTLRenderPassDescriptor renderPassDescriptor];
+			frp.renderTargetWidth = storeW;
+			frp.renderTargetHeight = storeH;
+			frp.colorAttachments[0].texture = filtered;
+			frp.colorAttachments[0].loadAction = clearGuard ? MTLLoadActionClear : MTLLoadActionDontCare;
+			frp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+			frp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			if (enc->samples && enc->sampleCount + 4 <= (int)enc->samples.sampleCount) {
+				MTLRenderPassSampleBufferAttachmentDescriptor *s = frp.sampleBufferAttachments[0];
+				s.sampleBuffer = enc->samples;
+				s.startOfVertexSampleIndex = enc->sampleCount++;
+				s.endOfVertexSampleIndex = enc->sampleCount++;
+				s.startOfFragmentSampleIndex = enc->sampleCount++;
+				s.endOfFragmentSampleIndex = enc->sampleCount++;
+			}
+			id<MTLRenderCommandEncoder> fr = [cb renderCommandEncoderWithDescriptor:frp];
+			fr.label = @"mcopt shade: SSGI filter";
+			[fr setViewport:(MTLViewport){0, 0, w, h, 0, 1}];
+			[fr setRenderPipelineState:filter];
+			[fr setFragmentBytes:params length:size atIndex:0];
+			[fr setFragmentTexture:light atIndex:0];
+			[fr setFragmentTexture:target atIndex:1];
+			[fr drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[fr endEncoding];
+		}
 		mc_reopen_why = "after AO";
 		mc_render_reopen(enc);
 		return 1;

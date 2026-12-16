@@ -22,6 +22,7 @@ extern id<MTLCommandBuffer> mc_frame_cmd(Enc *e);
 
 volatile int giCaptureArmed;
 uint32_t giCaptureNotes[GI_NOTES] = {0, ~0u, ~0u};
+GiCaptureTrace giCaptureTrace;
 
 enum { GI_CAP_FAILED = -1, GI_CAP_IDLE, GI_CAP_ARMED, GI_CAP_CAPTURING, GI_CAP_WRITING, GI_CAP_DONE };
 // Readback bytes waiting for the writer before the render thread waits, and the number of frames compressed at
@@ -267,14 +268,47 @@ static uint32_t capFar(GiFarState *far) {
 }
 
 // Bit names of GI_RAY_* (mcgipixel.m), for people reading the manifest; the number is what the replay compares.
-static NSString *capVariantName(uint32_t flags) {
-	if (flags == ~0u) return @"none";
-	static const char *names[16] = {"apertures", "distant", "lightMemory", "bounceReuse", "mirrorHistory", "actors", "conductors", 0, "mirrorPoints",
-	                                "reuse", "lightPaths", "secondary", 0, "singlePath", "preparedReceiver", 0};
+// The GI_RAY_* names (mcgipixel.m), all 64 bits; bits without a name print as bitN.
+static NSString *capVariantName64(uint64_t flags) {
+	static const char *names[38] = {"apertures", "distant", "lightMemory", "bounceReuse", "mirrorHistory", "actors", "conductors", "mirrorHits",
+	                                "mirrorPoints", "reuse", "lightPaths", "secondary", "youngSkip", "singlePath", "preparedReceiver", "liveSolar",
+	                                "noAbsorbers", "secondPair", "manyLights", "reflectPlayer", "surfacePaths", "materials", "dimensions",
+	                                "reservoirs", "lookCloudSun", "refractLight", 0, "reflectActors", "leafLight", "youngPaths", "entityLights", 0,
+	                                "lightCache", "lightCacheBounce", "bounceSplit", "bouncePass", "actorShade", "playerFeet"};
 	NSMutableArray *parts = [NSMutableArray array];
-	for (int i = 0; i < 32; i++)
-		if (flags & (1u << i)) [parts addObject:i < 16 && names[i] ? @(names[i]) : [NSString stringWithFormat:@"bit%d", i]];
+	for (int i = 0; i < 64; i++)
+		if (flags & (1ull << i)) [parts addObject:i < 38 && names[i] ? @(names[i]) : [NSString stringWithFormat:@"bit%d", i]];
 	return parts.count ? [parts componentsJoinedByString:@"|"] : @"base";
+}
+static NSString *capVariantName(uint32_t flags) {
+	return flags == ~0u ? @"none" : capVariantName64(flags);
+}
+// The trace's record of the frame (giCaptureTrace) as the manifest row's "dispatch", "switches" and "state".
+static void capTraceRow(NSMutableDictionary *row, const GiCaptureTrace *t) {
+	if (!t->ran) return;
+	NSMutableDictionary *dispatch = [NSMutableDictionary dictionary];
+	const uint64_t flags[4] = {t->diffuse, t->direct, t->bounce, t->reuse};
+	NSString *const names[4] = {@"diffuse", @"direct", @"bounce", @"reuse"};
+	for (int i = 0; i < 4; i++)
+		if (i == 0 || flags[i]) dispatch[names[i]] = @{@"flags": @(flags[i]), @"variant": capVariantName64(flags[i])};
+	row[@"dispatch"] = dispatch;
+	row[@"switches"] = @{
+		@"lightCache": @(t->lightCache),
+		@"cacheTune": @[@(t->cacheSpacing), @(t->cacheConfident), @(t->cacheRefresh)],
+		@"bounceCycle": @(t->bounceCycle),
+		@"youngPaths": @(t->youngPaths),
+		@"youngBudget": @(t->youngBudget),
+		@"entityShade": @(t->entityShade),
+		@"playerFeet": @(t->playerFeet),
+	};
+	row[@"state"] = @{
+		@"cacheLive": @(t->cacheLive),
+		@"lattice": @(t->bounce != 0),
+		@"bounceTurn": @(t->bounceTurn),
+		@"youngSchedule": @(t->youngSchedule),
+		@"youngLane": @(t->youngLane),
+		@"sceneSerial": @(t->sceneSerial),
+	};
 }
 
 static void capReset(void) {
@@ -421,8 +455,10 @@ void mc_gicap_resolve(const GiCaptureInputs *in) {
 			row[@"diffuseVariant"] = capVariantName(giCaptureNotes[GI_NOTE_DIFFUSE]);
 			row[@"mirrorFlags"] = @(giCaptureNotes[GI_NOTE_MIRROR]);
 			row[@"mirrorVariant"] = capVariantName(giCaptureNotes[GI_NOTE_MIRROR]);
+			capTraceRow(row, &giCaptureTrace);
 		}
 		giCaptureNotes[GI_NOTE_DIFFUSE] = giCaptureNotes[GI_NOTE_MIRROR] = ~0u;
+		memset(&giCaptureTrace, 0, sizeof giCaptureTrace);
 		cap.lastHook = start;
 		if (cap.captured == cap.frames) {
 			capFinish();

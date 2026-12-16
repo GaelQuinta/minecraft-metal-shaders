@@ -208,8 +208,14 @@ colour, as a depth pre-pass (`OwnFrag.K_WPRE`, mcown.m `OWN_K_WPRE`, kind bit 10
 (terrain_own.metal) writes no colour, keeps the fragments `shade_own_fs` draws as the module's water and drops the rest.
 The colour draws then find the nearest water's depth in place and shade that layer alone; whatever is behind it fails the
 depth test, other translucents included (the water overwrote them as well). Same vertex stage and draw frame as the colour
-draws, so the depths are equal bit for bit and the depth test stays GreaterEqual.
+draws, with `[[position, invariant]]` on `VOut.pos` (`own/terrain.metal` under `MCOPT_SHADE`) and `preserveInvariance = YES`
+(`mcown.m`, `owncheck.m`), so the depths stay equal bit for bit under fast math and the depth test stays GreaterEqual.
 
+- `[[position, invariant]]` + `preserveInvariance` is required (issue #149 / PR #147, diagnosed by `@HuthLiam` and fixed in
+  `4239a904`): `shade_own_wpre_fs` does not read all vertex outputs that `shade_own_fs` reads (for example `flowNormal`), and
+  under `MTLMathModeFast` Metal specializes `own_vs` per fragment stage; without position invariance, dead-stripping an unused
+  varying can shift `pos` by 1 ULP and make whole 32-px tiles fail `GreaterEqual`, leaving see-through flickering water. Keeping
+  position invariant fixes this for any future vertex output and also supports depth-`EQUAL` pre-passes (such as cutout).
 - `shade_own_wpre_fs` has to follow `shade_own_fs`: a fragment it keeps that `shade_own_fs` blends or drops would hide what
   is behind it. Today: `waterFull`, and not the unlit Nether / End path nor the flat-light switch.
 - Not issued with `mcopt.shade.water.far` (that stage blends) nor with `mcopt.shade.water.reflHist` (its history write is a

@@ -283,6 +283,17 @@ static void giCacheOffer(constant GiCacheArgs &c, float3 local, float3 normal, f
 	giCacheAdd(c.nodes[slot], max(lamp, 0.0), max(onward, 0.0), max(daylight, 0.0), c.level, 1);
 }
 
+// Whether an 8x8 tile's first-bounce vertices trace on and refresh their nodes this frame (GI_CACHE_BOUNCE): once in each
+// `refresh` frames, at a phase hashed per tile that turns back by one each `refresh` frames. A fixed phase with an even
+// period (16) put all of a tile's turns on one parity, and the young paths' skip (giYoungSkipTurn) leaves a settled tile one
+// frame of each pair, so about half of the settled tiles never refreshed while the others did every 16 frames; and the bounce
+// pass's lattice, turning with the frame, met a tile's turns always at the same offset (cycles 2, 4 and 16). Turning the
+// phase alternates the parity and walks the offsets: once every 16 frames as before, and on a settled tile once in 32 traced
+// frames on average, at most 34 apart (tools/shade/gipixelcheck lightcache.h, part m).
+static bool giCacheRefreshDue(uint2 tile, uint frame, uint refresh) {
+	uint r = max(refresh, 1u);
+	return (giHash(tile.x | (tile.y << 16)) + frame + (r - 1u) * (frame / r)) % r == 0;
+}
 // The bounce part at a first-bounce vertex (grid-local, its normal facing the arriving ray): the nearest node's mean per
 // unit albedo with its daylight moved to this frame's level, when it holds bounceConfident samples. A vertex whose node
 // is not there yet, or young, gets false and traces on (and adds what it finds, giCacheBounceDeposit).
@@ -301,14 +312,21 @@ static bool giCacheBounceRead(constant GiCacheArgs &c, float3 local, float3 norm
 	if (slot == ~0u) return false;
 	device GiCacheNode &n = c.nodes[slot];
 	float count = atomic_load_explicit(&n.bounceCount, memory_order_relaxed);
-	if (count < c.bounceConfident) return false;
+	if (count < c.bounceConfident || count <= 0) return false;
 	for (uint k = 0; k < 3; k++) light[k] = atomic_load_explicit(&n.bounce[k], memory_order_relaxed);
 	float found = atomic_load_explicit(&n.bounceDaylight, memory_order_relaxed);
 	float now = atomic_load_explicit(&n.bounceDaylightLevel, memory_order_relaxed) * max(c.level, 1e-4);
 	float luminance = dot(light, GI_CACHE_LUMINANCE);
-	if (luminance > 0 && found > 0) light *= max(1 + (now - found) / luminance, 0.0);
-	light = max(light, 0.0) / count;
-	daylight = luminance > 0 ? min(now / luminance, 1.0) : 0;
+	// The daylight part (found, in the sums' luminance) moves to this frame's level (now) and the rest stays. The share
+	// handed back is that of the light returned: the daylight it holds after the move over its luminance after the move.
+	// A node with no daylight as found moves nothing and hands back none; a dark node, or one whose move leaves nothing,
+	// hands back no light and no share. (The move scales the whole colour by one factor: where the daylight and the lamp
+	// light differ in colour, the lamp light's hue shifts with the level. Left as it is.)
+	bool moved = luminance > 0 && found > 0;
+	float scale = moved ? max(1 + (now - found) / luminance, 0.0) : 1;
+	light = max(light * scale, 0.0) / count;
+	float held = moved ? now : found, after = luminance * scale;
+	daylight = after > 0 && held > 0 ? saturate(held / after) : 0;
 	// (seen: the resolve keeps it; a cheap test first, as many paths a frame read one node)
 	if ((atomic_load_explicit(&n.touched, memory_order_relaxed) >> 1) != c.frame)
 		atomic_fetch_max_explicit(&n.touched, 2 * c.frame, memory_order_relaxed);
