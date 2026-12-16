@@ -35,7 +35,7 @@ goes down. Level 0, F0, the material ID, porosity and emission are untouched; th
 `mcopt.shade.pbr.toksvig` (default true, read when the maps are baked: a resource reload re-bakes) turns it off, and off
 gives the old mips byte for byte (2048 mip chains compared). `tools/shade/pbrcheck.sh` checks it (14 checks).
 
-Lab, M1 Max, 75 % of 1440p, a generated test pack (`_n` tilted ~40 degrees in four directions, `_s` smoothness 235 on
+Lab, M1 Max, 75 % of 1440p, a generated test pack (`tools/shade/pbrtestpack.py`: `_n` tilted ~40 degrees in four directions, `_s` smoothness 235 on
 eight ground blocks), low sun across a flat field: far ground luma 49.7 / 49.8 on vs 53.3 / 53.2 off (the false gloss
 gone), one-frame blinks there 53 / 57 vs 55 / 64.5 (TAA already held most of the sparkle); near ground identical. With
 FaithfulPBR 64x on a grass field no visible change. Bake time unchanged (~0.6-0.7 s for an 8192x4096 atlas). No runtime
