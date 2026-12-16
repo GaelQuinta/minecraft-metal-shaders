@@ -154,6 +154,7 @@ public final class ShadePost {
 	private static final long[] particles = new long[2];
 	private static boolean maskParticles;
 	private static long particleMask;
+	private static boolean particleBound, previousParticleBound;
 	private static long[] bloomLevels = new long[0], bloomAccum = new long[0];
 	private static int width, height, frame, bloomWidth, bloomHeight;
 	/** World passes are being redirected (between LevelRenderer.render HEAD and the tone map). */
@@ -298,6 +299,11 @@ public final class ShadePost {
 		}
 	}
 
+	/** Render thread, on binding either pipeline that can write the R8 target. A bind without a draw is harmless. */
+	public static void particlePipelineBound() {
+		particleBound = true;
+	}
+
 	/** Whether the HDR path is live (set up and not failed); shaded pipelines then must be the HDR variants. */
 	public static boolean active() {
 		return initialized && !failed;
@@ -336,6 +342,7 @@ public final class ShadePost {
 		mcopt.metal.shade.taa.ShadeTaa taa = taa();
 		maskParticles = taa != null && mcopt.metal.shade.taa.TaaConfig.particleMask();
 		particleMask = 0;
+		particleBound = false;
 		if (!maskParticles) {
 			// switched off live (or no TAAU): give the two R8 masks back (about 16 MiB at 4K) instead of keeping them to a resize
 			for (int i = 0; i < particles.length; i++) {
@@ -759,7 +766,11 @@ public final class ShadePost {
 		if (taa != null && depth != 0) {
 			// TAAU (E18): the jittered internal-resolution world + last frame's history -> this frame's output-size history,
 			// which the final pass tone-maps (sharpened) into the game's real main target, before the hand
-			scene = taa.resolveHdr(scene, depth, particleMask);
+			// Keep the shared pass layout. After the last particle, resolve one more frame with the
+			// cleared mask so the previous footprint still breaks holds. Then both gathers are zero.
+			boolean empty = particleMask != 0 && !particleBound && !previousParticleBound && Live.b("mcopt.shade.taa.costCut1", true);
+			scene = taa.resolveHdr(scene, depth, empty ? 0 : particleMask);
+			previousParticleBound = particleBound && particleMask != 0;
 			out = taa.outputTarget().getColorTexture();
 			sharpen = mcopt.metal.shade.taa.TaaConfig.sharpen(taa.scale());
 		} else {

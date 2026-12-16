@@ -588,8 +588,8 @@ Review fixes (2026-12-16, a code review and Codex's):
 - not taken: `layerKeep` only on a two-layer history (pTwo, the review's idea). Flowers and blades half a block before the
   ground keep their two depths closer than pTwo's 22 % + 0.5, and the shimmer after walking came back in the user's game.
 
-Left: the very nearest blade can move more than the code's range (~14 px a frame at 1440p) and stays soft; GPU cost of the
-extra varying and the resolve's few added reads not measured yet.
+The very nearest blade can move more than the code's range (~14 px a frame at 1440p) and stays soft.
+The resolve timings below exclude terrain draws, so the varying's cost remains unmeasured.
 
 ## Ground cover (#137)
 
@@ -606,6 +606,39 @@ end of a stop) keeps it, a real turn or walk drops it, since a held history woul
 Lab (M1 Max, native 2294x1440, user's test world, still camera, flickerHold 0): the flower crop 7.3 -> 1.3 jumps per 1e4
 px (global flickerHold 1: 0.3), sharpness of the rest unchanged (96.2 / 96.1). The user's videos: petals smooth at rest,
 also behind tinted glass; while turning, single petal pixels still blink as all fine detail does.
+
+## Resolve cost after #137 (2026-12-16, exp/taa-cost)
+
+Headless Apple M1 Max (24 GPU cores), 1920×1080 → 2560×1440, RGBA16F, linear history, DH fallback compiled,
+no movers. GPU ms for the resolve only. Medians of three interleaved runs, 320 timed frames each after 80 warm-up
+frames. Both paths use the same view and alternate two jitter phases. The moving column forces the moving code path.
+These are synthetic checks, with no world draws in the timed loop.
+
+| Input | Still before → after | Moving before → after |
+|---|---:|---:|
+| New features off (main 15ec1a40 took 0.784 / 0.937) | 1.131 → 0.939 | 1.316 → 1.132 |
+| Features on, empty R8 masks bound | 1.183 → 1.010 | 1.370 → 1.204 |
+| Same plus resting and moving plant codes and ground cover | 1.281 → 1.097 | 1.371 → 1.214 |
+
+Before is 1a565cbf. To repeat after building, save its `taa.metal` with `git show` and run
+`tools/shade/taatest/run.sh cost plants /path/to/before.metal metal/src/main/resources/mcopt/shade/taa.metal`.
+Use `off` and `on` for the first two rows. The final colour and depth hashes (including age and signed coverage)
+matched before and after for all six cases. The test bypasses the Java particle-bind tracking and terrain stages.
+
+The nine samples already contain the nearest depth corner's alpha. Reuse it with the original depth tie order
+and clamped base. That drops two sets of nine range tests and counts, plus the conditional tenth scene read.
+Only canopy rejection uses the leaf count. That change alone took the last row to 1.171 / 1.282 ms.
+Skip decoding a resting blade (1519), skip rejection where it was unconditionally cleared, and reuse the near
+match for the layer update and lock. History depth still takes one read per valid pixel. Keep checking both
+layers for layerKeep even when the depths are close.
+
+The one live control for the lab defaults to true.
+
+* `mcopt.shade.taa.costCut1` skips the mask gathers when neither this nor the previous resolve had a possible
+  particle writer. A bind counts even if the draw is empty. The first empty frame still consumes the old mask.
+  Check falling leaves that disappear and switching particleMask live. The R8 attachment stays in the shared pass.
+* Not kept: skipping the previous wind's rebuild when unchanged (no measurable gain in the lab, 3 runs). The shadow
+  caster no longer builds the step (it never used it).
 
 ## Not done / next
 

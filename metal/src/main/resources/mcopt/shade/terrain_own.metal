@@ -54,6 +54,8 @@ constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
 constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+// Solid and cutout share the same vertex function for depth ties. Only the cutout fragment needs this varying.
+constant bool SO_PLANT_STEP = SO_VARY && SO_CUTOUT_PASS;
 
 #ifdef MCOPT_GI
 // (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
@@ -148,7 +150,7 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
-	half2 plantStep [[function_constant(SO_VARY)]];   // (TAA) a waving plant's step in NDC, or (1,0) on still ground cover
+	half2 plantStep [[function_constant(SO_PLANT_STEP)]];   // (TAA) a waving plant's step in NDC, or (1,0) on still ground cover
 #if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
@@ -1155,11 +1157,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
 	float swayA = 0.0;
 	bool nonFoliageCutout = false, plantSway = false;
-	float plantOut = 1.0;
 	if (vertexColor.a > 4.5) {
 		// a waving plant (own_vs): out with its step on the screen since last frame for the TAA (taa.metal taaPlantStep), which
 		// follows the blade from there (mcopt.shade.taa.plantMotion)
-		plantOut = soPlantAlpha(in.plantStep);
 		vertexColor.a = 1.0;
 		plantSway = SO_CUTOUT_PASS;
 	} else if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
@@ -1793,8 +1793,11 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		rgb = shadeVanillaOut(tint1 * (0.25 + 0.75 * float(shadow)), sl);
 	}
 	// Only the winning cutout writes the tag. A waving plant owns both components of plantStep, even at extreme motion.
-	bool ground = SO_CUTOUT_PASS && !plantSway && in.plantStep.x > 0.5h;
-	float sceneAlpha = swayA > 0.0 ? 2.0 + swayA : plantSway ? plantOut : ground ? 1.4375 : alpha;
+	float sceneAlpha = swayA > 0.0 ? 2.0 + swayA : alpha;
+	if (SO_PLANT_STEP && swayA <= 0.0) {
+		if (plantSway) sceneAlpha = soPlantAlpha(in.plantStep);
+		else if (in.plantStep.x > 0.5h) sceneAlpha = 1.4375;
+	}
 #ifdef MCOPT_GI
 	ShadeOwnOut out = soColor(float4(rgb, sceneAlpha));
 #ifdef SO_GI_RECEIVER

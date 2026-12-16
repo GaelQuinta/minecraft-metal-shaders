@@ -403,10 +403,14 @@ public final class ShadeMsl {
 		return source.startsWith(PARTICLE_OUTPUT);
 	}
 
+	public static boolean particlePipeline(String name) {
+		return ShadeEntity.PIPELINES.getOrDefault(name, -1) == 2;
+	}
+
 	// Patch the final HDR stage so both the lit and vanilla paths keep their own cutout and alpha.
 	// The render target takes the maximum across overlapping particles, independently of the scene blend.
 	static String particleFragment(String name, String msl, int slot) {
-		if (ShadeEntity.PIPELINES.getOrDefault(name, -1) != 2) return msl;
+		if (!particlePipeline(name)) return msl;
 		int out = msl.indexOf("struct main0_out");
 		int end = out < 0 ? -1 : msl.indexOf("};", out);
 		int entry = msl.indexOf(FRAGMENT_ENTRY);

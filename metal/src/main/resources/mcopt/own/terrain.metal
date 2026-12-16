@@ -1832,12 +1832,22 @@ static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = fal
 	return v;
 }
 
+// Last frame's lean for the colour pass. The shadow caster only needs the current displacement.
+static inline float2 ownPreviousLean(constant ShadeSway &sw, float2 cxz, float ph, float amp, float w) {
+	float st = sw.prev.x;
+	float4 pp = sw.phase - st * float4(1.7, 2.9, 4.3, 6.1);
+	float2 dirP = sw.prev.yz, sideP = float2(-dirP.y, dirP.x);
+	float frontP = 0.5 + 0.5 * sin(sw.wind.w - 0.8 * st - dot(dirP, cxz) * (6.2831853 / 24.0));
+	float wobP = sin(pp.y + ph) + 0.4 * sin(pp.w + 2.0 * ph);
+	return (dirP * (0.3 + 0.7 * frontP * frontP + 0.3 * wobP) + sideP * 0.3 * sin(pp.x + 1.7 * ph)) * (amp * w * sw.prev.w);
+}
+
 // The camera-relative displacement of arena vertex vi of the section at origin (cam: the section origin minus the camera,
 // so v.pos + cam is the vertex's camera-relative position).
-// swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else.
+// swA (candidate 7): the leaves' / vines' amplitude (amp / 1.5, gate included), -1 for plants, 0 otherwise.
 // nonFoliage (issue #105): true when the class map marks this cutout sprite as non-foliage (e.g. grass_block_side_overlay, ladders).
 static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls,
-                      thread float &swA, thread bool &nonFoliage, thread float2 &plantStep, float shorten = 0.0) {
+                      thread float &swA, thread bool &nonFoliage, thread float2 &plantStep, bool trackStep, float shorten = 0.0) {
 	swA = 0.0;
 	plantStep = float2(0.0);
 	nonFoliage = false;
@@ -1913,7 +1923,6 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	float w = hw * hw;
 	if (w <= 0.0) return float3(0);
 	float amp = (k == 6 ? sw.amp.w : sw.amp.y) * gate;
-	swA = -1.0 - min(amp * w, 0.9); // (TAA) the sway's reach here, in blocks: own_vs turns it into screen units
 	if (amp > 0.0) {
 		// a lean down the wind that gust fronts sweep across the field (24-block waves travelling down the wind at ~3 blocks/s:
 		// whole patches bend together, visible while walking too) and a sway of each plant's own (its column's phase, from its
@@ -1927,15 +1936,8 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 		float front = 0.5 + 0.5 * sin(sw.wind.w - dot(dir, cxz) * (6.2831853 / 24.0));
 		float wob = sin(sw.phase.y + ph) + 0.4 * sin(sw.phase.w + 2.0 * ph);
 		d.xz = (dir * (0.3 + 0.7 * front * front + 0.3 * wob) + side * 0.3 * sin(sw.phase.x + 1.7 * ph)) * (amp * w);
-		// (TAA, mcopt.shade.taa.plantMotion) the same lean and sway at last frame's phases (ShadeSway.prev.x, the phases' step): the
-		// resolve follows the blade from where it was instead of blending two places of it (the swaying grass looked soft, and the
-		// shadow filter's per-frame noise showed on it as a mesh: the user, 2026-12-15). The pushers' share is left out.
-		float st = sw.prev.x;
-		float4 pp = sw.phase - st * float4(1.7, 2.9, 4.3, 6.1);
-		float2 dirP = sw.prev.yz, sideP = float2(-dirP.y, dirP.x);
-		float frontP = 0.5 + 0.5 * sin(sw.wind.w - 0.8 * st - dot(dirP, cxz) * (6.2831853 / 24.0));
-		float wobP = sin(pp.y + ph) + 0.4 * sin(pp.w + 2.0 * ph);
-		plantStep = d.xz - (dirP * (0.3 + 0.7 * frontP * frontP + 0.3 * wobP) + sideP * 0.3 * sin(pp.x + 1.7 * ph)) * (amp * w * sw.prev.w);
+		// Previous wind only. Pushers affect the position but never the step.
+		plantStep = trackStep ? d.xz - ownPreviousLean(sw, cxz, ph, amp, w) : float2(0.0);
 	}
 	// pushed aside by nearby entities (indoors too)
 	int n = int(sw.info.z);
@@ -2100,7 +2102,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	bool nonFoliage = false;
 	float2 plantStep = float2(0.0);
 	float3 disp = F_SWAY ? ownSway(vi, v, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage,
-		plantStep) : float3(0);
+		plantStep, F_VARY && sway.prev.w >= 0.0) : float3(0);
 #ifdef OWN_WATER_SEAMS
 	// (OwnWaterMerge) a lake's seam: a quad of the units listed apart, meta bit 19 (ownShade draws it a fraction of a pixel wide)
 	bool seam = TRANSLUCENT && !QUADS && (meta & (1u << 19)) != 0;
@@ -2149,7 +2151,8 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 			c.a = 5.0;
 			putColor(ov, c);
 #ifdef MCOPT_SHADE
-			if (F_VARY) {
+			// ownShade already wrote zero for fixed feet and frames without a step.
+			if (F_VARY && any(plantStep != float2(0.0))) {
 				// the step on the screen (NDC, the game's clip before the row flip): this frame's corner and where last frame's sway
 				// had it, through this frame's matrices (the camera's own move is the TAA's depth reprojection)
 				float4x4 m = CPU_CLIP ? df.clip : proj.ProjMat * t.ModelViewMat;
@@ -3944,7 +3947,7 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 		float3 z = float3(c.viewProj[0][2], c.viewProj[1][2], c.viewProj[2][2]);
 		float shorten = 1.0 - smoothstep(0.08, 0.25, normalize(z).y);
 		float2 plantStep;
-		p += ownSway(vi, v, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, plantStep, shorten);
+		p += ownSway(vi, v, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, plantStep, false, shorten);
 	}
 	o.pos = c.viewProj * float4(p, 1.0);
 	o.pos.z -= c.depthBias * o.pos.w;

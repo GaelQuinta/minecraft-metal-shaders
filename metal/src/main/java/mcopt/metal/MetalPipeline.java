@@ -645,6 +645,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 	long state(int @Nullable [] formats, boolean depth) {
 		long own = depth ? this.withDepth : this.withoutDepth;
 		if (formats == null || this.info == null || !acceptsFormats(formats)) return own;
+		// Count a possible writer on bind, including cache hits. variant() also runs on prewarm workers.
+		if (ShadeBindings.ON && ShadeMsl.particleFormats(formats) && ShadeMsl.particlePipeline(this.name))
+			mcopt.metal.shade.ShadePost.particlePipelineBound();
 		try {
 			return this.variant(formats, depth, false);
 		} catch (RuntimeException e) {
