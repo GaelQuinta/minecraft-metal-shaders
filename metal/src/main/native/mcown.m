@@ -823,7 +823,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 // mcopt-shade: the shaded pipelines' layouts met so far (attachments and kind; not the mesh ones), which mco_shade_prewarm builds
 // for the shaded stage's other variants off the render thread, so a variant met later (rain, a light, the Nether) finds its
 // pipelines in Metal's cache instead of compiling them in the frame that needs them
-#define OWN_SEEN_MAX 64
+#define OWN_SEEN_MAX 128
 typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout; int hdr; bool capture, waterGi, waterReflect, glassReflect, farRange, waterRefract, waterCaustics, refractSun, translucentGi; } OwnSeen;
 static OwnSeen ownSeen[OWN_SEEN_MAX];
 static int ownSeenCount;
@@ -1127,10 +1127,11 @@ int mco_shade_seen(void) {
 }
 
 // mcopt-shade (ShadeTerrain's compile thread): builds and drops the pipelines of the layouts met so far (ownSeen) with lib (a shaded
-// stage's library: the translucent layer's or the opaque ones', built for the HDR target or not), so Metal caches them and
-// ownPipeline finds them there when the frame first needs that variant. Returns how many were built.
+// stage's library: the translucent layer's or the opaque ones', built for the HDR target or not; hdrLib bit 1 = GI library), so
+// Metal caches them and ownPipeline finds them there when the frame first needs that variant. Returns how many were built.
 int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 	if (!w || !lib || !w->shade) return 0;
+	int hdr = hdrLib & 1, isGi = (hdrLib & 2) != 0;
 	OwnSeen seen[OWN_SEEN_MAX];
 	os_unfair_lock_lock(&ownSeenLock);
 	int n = ownSeenCount;
@@ -1139,7 +1140,9 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int translucent, int hdrLib) {
 	int built = 0;
 	for (int i = 0; i < n; i++) {
 		OwnSeen *k = &seen[i];
-		if (((k->cutout & 15) == 3) != (translucent != 0) || k->hdr != (hdrLib != 0)) continue;
+		if (((k->cutout & 15) == 3) != (translucent != 0) || k->hdr != hdr) continue;
+		if (!isGi && (k->capture || (k->cutout & (OWN_K_CPRE | OWN_K_CEQ)) || k->waterGi || k->waterReflect
+			|| k->glassReflect || k->farRange || k->waterRefract || k->waterCaustics || k->refractSun || k->translucentGi)) continue;
 		@autoreleasepool {
 			NSError *e = nil;
 			id<MTLFunction> vs = ownStageMake(w, w->library, @"own_vs", k->cutout, 1, ownFlowNormals(k->cutout, translucent), &e);
