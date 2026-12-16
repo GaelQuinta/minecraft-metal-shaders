@@ -1,3 +1,5 @@
+<img src="media/logo/metal-shaders-logo-512.png" alt="Metal Shaders logo" width="112" align="right">
+
 # Metal Shaders
 
 **Native Metal shaders for Minecraft: Java Edition on Apple Silicon Macs.** Real-time shadows, volumetric clouds, god rays,
