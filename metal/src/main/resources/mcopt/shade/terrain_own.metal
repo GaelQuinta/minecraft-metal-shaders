@@ -472,9 +472,9 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
 			}
 #ifdef SHADE_SSGI
-			half4 giSample = sr.ssgiPrev.sample(aoLinear, q);
+			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
 			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
-				bounceLight = giSample;
+				bounceLight = ssgiSample;
 #endif
 		}
 #endif
