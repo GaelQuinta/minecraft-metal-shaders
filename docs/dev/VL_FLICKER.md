@@ -186,3 +186,18 @@ The picture does not change (mean 0.03 levels; a texel's mean light is the same 
 remaining flicker halves again (x3: 338 -> 137); its cost in the final pass was not measured, so it stays a key. At the golden
 hour (time 12300, same pose, x3 and the first-difference test) 422 -> 262 (rays off 131). Foliage-heavy views cost the most:
 a SIMD group with one silhouette texel marches the longer loop for all of its lanes.
+
+## Unjittered history (#137 follow-up, 2026-12-16)
+
+`mcopt.shade.vl.stableDepth` bit 2 marches the ray through the texel's pixel centre without the TAA jitter, but the two
+temporal passes still reprojected the jittered ray with the jittered last-frame matrix, and the final pass still read the
+light at `uv + jitter.xy / 2` (`unjitter`, bit 2 of `r.w`, which is right for a jittered march). On a still camera the
+history lookup and the final read moved by the jitter every frame. Bit 4 (default `stableDepth=7`) reprojects along the
+unjittered ray to last frame's unjittered position (`f.jitter.zw`) and reads the light at the pixel itself (`r.w` bit 8;
+the depth keeps the jittered position).
+
+Lab, M1 Max, bench world, a leaf wall in front of the sunrise (t300), 75 %, ticks frozen, still camera, 2940x1846
+recording, 8 s phases alternated three times in one run (`vl-unjit-ab2`): pixels changing by more than 8 levels from one
+frame to the next, per frame: 3 = 1583 / 1589 / 1585, 7 = 1126 / 1128 / 1123, god rays off 1509. Per-pixel temporal std
+p99 2.10 -> 2.02. Mean images of 3 and 7 differ as much as two phases of 3 (0.28 vs 0.26 levels): same picture. Cost: a
+vector add per texel.

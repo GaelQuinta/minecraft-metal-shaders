@@ -494,7 +494,9 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// this frame's own depth). 2: the ray through the texel's pixel centre without the TAA jitter: the jittered ray crosses the
 	// leaf gaps at another place every frame, and each air step's sun test is binary. Each alone gained ~nothing, both together
 	// (3, the default) took the user's sunlit cherry grove from 293 to 80 flashing pixels (rays off: 81-92; +0.25 ms with
-	// airEdgeSteps 3 and upMode 4, M1 Max 2560x1440, VL_FLICKER.md).
+	// airEdgeSteps 3 and upMode 4, M1 Max 2560x1440, VL_FLICKER.md). 4 (with 2; 7 is the default): the temporal passes and the
+	// final pass follow that unjittered ray too (vlTemporalRaw, ShadeFinalParams r.w bit 8): they still reprojected and read the
+	// jittered one, so a still camera's lookup moved by the jitter every frame.
 	const int stableMode = int(p.air9.w + 0.5);
 	if (VL_HDR && (stableMode & 2) != 0) dir = vlDirection(ndc + f.jitter.xy, f);
 	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5) {
@@ -996,13 +998,17 @@ static inline half4 vlTemporalRaw(VlOut in, constant ShadeFrame &f, constant VlP
 	float2 scale = p.size.zw / p.size.xy;
 	float2 fpos = floor(in.position.xy * scale) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
-	float3 dir = vlDirection(ndc, f);
+	// (mcopt.shade.vl.stableDepth bits 2 + 4) the march took the ray without the TAA jitter: the history is found along that
+	// ray and at last frame's unjittered position (f.jitter.zw), not where the jittered ray landed: reprojecting the jittered
+	// one moved a still camera's lookup by this frame's and last frame's jitter every frame
+	const bool unjit = (int(p.air9.w + 0.5) & 6) == 6;
+	float3 dir = vlDirection(unjit ? ndc + f.jitter.xy : ndc, f);
 	bool sky = d >= 9000.0;
 	// (the point from the eye, where the march starts: view bobbing moves it up to 0.1 block, ~0.5 degrees at 10 blocks; from
 	// the camera's origin the history trailed the bob while walking, 2026-10-09)
 	float4 pc = sky ? f.prevViewProj * float4(dir, 0.0) : f.prevViewProj * float4(shadeEye(f.invViewProj) + dir * d, 1.0);
 	if (pc.w <= 1e-4) return half4(half3(cur), half(d));
-	float2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+	float2 puv = (pc.xy / pc.w - (unjit ? f.jitter.zw : float2(0.0))) * 0.5 + 0.5;
 	if (any(puv < 0.0) || any(puv > 1.0)) return half4(half3(cur), half(d));
 	// the history covers the live part of its target that last frame used (TAAU dynamic resolution: carve.zw)
 	float2 hs = p.carve.z > 0.0 ? p.carve.zw : float2(1.0);
@@ -1161,13 +1167,15 @@ static inline half4 vlTemporalFoldCore(VlOut in, constant ShadeFrame &f, constan
 	float2 scale = p.size.zw / p.size.xy;
 	float2 fpos = floor(in.position.xy * scale) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
-	float3 dir = vlDirection(ndc, f);
+	// (stableDepth bits 2 + 4) the march's unjittered ray and last frame's unjittered position, as vlTemporalRaw
+	const bool unjit = (int(p.air9.w + 0.5) & 6) == 6;
+	float3 dir = vlDirection(unjit ? ndc + f.jitter.xy : ndc, f);
 	dirOut = dir;
 	if (p.temporal.y > 0.5) return half4(cur, half(d));
 	bool sky = d >= 9000.0;
 	float4 pc = sky ? f.prevViewProj * float4(dir, 0.0) : f.prevViewProj * float4(shadeEye(f.invViewProj) + dir * d, 1.0);
 	if (pc.w <= 1e-4) return half4(curDisocc, half(d));
-	float2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+	float2 puv = (pc.xy / pc.w - (unjit ? f.jitter.zw : float2(0.0))) * 0.5 + 0.5;
 	if (any(puv < 0.0) || any(puv > 1.0)) return half4(curDisocc, half(d));
 	float2 hs = p.carve.z > 0.0 ? p.carve.zw : float2(1.0);
 	float2 hdim = float2(history.get_width(), history.get_height());

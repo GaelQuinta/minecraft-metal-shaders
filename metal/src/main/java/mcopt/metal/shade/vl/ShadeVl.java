@@ -646,9 +646,10 @@ public final class ShadeVl {
 		// camera: pixels flashing 3+ times in 400 frames 1010 -> 287 (x3: 212; rays off: 55); march at 922x540 on an M1 Max
 		// 0.36 -> 0.54 ms there, +0.08 on an open hilltop (x3: +0.35 / +0.15). Raising airMin instead costs as much for less
 		// (16: 416 at +0.20 ms); a wider soft shadow footprint per step flickered more (its rotation is per frame).
-		// w (#137): mcopt.shade.vl.stableDepth, live, bits: 1 march to the TAA history's depth, 2 the unjittered ray (vl.metal)
+		// w (#137): mcopt.shade.vl.stableDepth, live, bits: 1 march to the TAA history's depth, 2 the unjittered ray (vl.metal),
+		// 4 (with 2) the VL history reprojected and the final pass's read along that same unjittered ray (default 7)
 		put(b, Math.max(0f, Math.min(1f, VlConfig.live("mcopt.shade.vl.skyMistCloud", 0.2f))), VlConfig.live("mcopt.shade.vl.airEdgeSteps", 2f),
-			VlConfig.live("mcopt.shade.vl.airEdgeTol", 0.02f), VlConfig.live("mcopt.shade.vl.stableDepth", 3f));
+			VlConfig.live("mcopt.shade.vl.airEdgeTol", 0.02f), VlConfig.live("mcopt.shade.vl.stableDepth", 7f));
 		// (air mode: the haze's shadows count wherever the sun is up, even with no forest around)
 		if (userRays <= 0f) return false;
 		if (userWater <= 0f) return false; // (1.1: under water with its shafts at 0 nothing is added: no passes, as above)
