@@ -25,6 +25,13 @@ the light into a 2-slice depth array texture. The game's world passes ("Sky", "M
   - The cascade box is a fixed-size square in light space. Turning the camera never changes its size.
   - Its center is snapped to whole texels of a grid fixed in light space, and the depth range snaps the same way.
   - So static geometry keeps its texels while the camera moves. That gives no shimmer when walking or turning.
+  - The near cascade's center sits ahead of the view, so turning moves it too. It snaps to whole texels of the tint map
+    as well (`mcopt.shade.tintSnap`, live, default on): `res / gcd(res, tintRes)` depth texels, 2 with balanced's 2048 /
+    1024, 3 with ultra's 3072 / 2048 (a hand-set `shadowRes` whose step would span more than 2 tint texels keeps the
+    plain snap). With one depth texel the tint map's grid moved by half its texel on odd steps and
+    coloured shadows' edges hopped by a sixteenth of a block while turning (2026-12-16, a player's report). Stills of a
+    stained-glass shadow at 12 view angles 0.05 degrees apart, balanced: edge steps of -0.8 to -1.0 px per step with it,
+    +-21.5 to 23.5 px every other step without it.
   - Shimmer only steps when the quantized sun moves: every 0.1°, about every 0.33 s of game time.
 - **Light:** the sun, or the moon while the sun is below the horizon.
   - Direction: vanilla's celestial transform `RotY(-90°)·RotX(angle)·(0,1,0) = (-sin a, cos a, 0)`, using
