@@ -79,7 +79,7 @@ static void curves(NSString *folder) {
     in[514*4]=1000; in[514*4+1]=10; in[514*4+2]=.01;
     in[515*4]=.01; in[515*4+1]=10; in[515*4+2]=1000;
     for(int row=0;row<30;row++) for(int brightness=0;brightness<3;brightness++) {
-        float l[272]={0}, p[24]={0};
+        float l[332]={0}, p[24]={0};
         for(int k=0;k<3;k++) { l[816/4+k*5]=1; l[864/4+k*5]=1; l[368/4+k]=1; }
         l[384/4]=cs[row*4]; l[384/4+1]=.92f;
         p[16]=2; p[17]=cs[row*4+1]; p[18]=cs[row*4+2]; p[19]=cs[row*4+3]; p[23]=(float[]){.5,1,2}[brightness];
@@ -239,7 +239,7 @@ static void benchmark(NSString *folder) {
         d.colorAttachments[1].pixelFormat=k?MTLPixelFormatRGBA16Float:MTLPixelFormatRG11B10Float;
         pipes[k]=[device newRenderPipelineStateWithDescriptor:d error:&error]; check(pipes[k]!=nil,error.description.UTF8String);
     }
-    float look[272]={0}, frame[512]={0}, gpu[256]={0}, resource[256]={0};
+    float look[332]={0}, frame[512]={0}, gpu[256]={0}, resource[256]={0};
     NSData *data=[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"curves.bin"]];
     const float *cs=data.bytes;
     for(int i=0;i<3;i++) { look[816/4+i*5]=1; look[864/4+i*5]=1; look[368/4+i]=1; }

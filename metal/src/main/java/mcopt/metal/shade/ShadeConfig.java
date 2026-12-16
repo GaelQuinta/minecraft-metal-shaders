@@ -33,7 +33,7 @@ import java.util.Locale;
  * dropped).</li>
  * <li>{@code mcopt.shade.haze} (true): height haze, ground mist, border fog.</li>
  * <li>{@code mcopt.shade.light2} (true): lighting model v2.</li>
- * <li>{@code mcopt.shade.look} (epic): epic, storybook, natural or fantasy art preset (Fantasy).</li>
+ * <li>{@code mcopt.shade.look} (epic): epic, storybook, natural or fantasy (Fantasy) art preset.</li>
  * <li>{@code mcopt.shade.preset} (Shade.PRESET_DEFAULT, balanced): performance, balanced, quality or ultra (Shade.TIER: bloom
  * levels, HDR format and every module's defaults).</li>
  * <li>{@code mcopt.shade.dhBridge} (true): Distant Horizons' passes see a display-referred copy of the HDR sky and their
