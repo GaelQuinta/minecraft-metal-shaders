@@ -462,8 +462,10 @@ public final class ShadeTaa {
 			this.combined.set(this.combinedD).getToAddress(p + 240);
 			// (candidate 7) waving leaves: their wobble phases now and last frame, the camera modulo 1024 (taa.metal taaLeafSway)
 			float[] ln = mcopt.metal.shade.ShadeFoliage.leafNow(), lp = mcopt.metal.shade.ShadeFoliage.leafPrev();
-			// (only with an RGBA16F world, quality and ultra: rg11b10f, the default below them, has no alpha for the leaves' flag)
-			boolean leaf = !cut && mcopt.metal.shade.ShadeConfig.HDR_FORMAT == 115 && mcopt.metal.shade.Live.f("mcopt.shade.taa.leafMotion", 1f, 0f, 1f) > 0.5f
+			// (only with an RGBA16F world, quality and ultra: rg11b10f, the default below them, has no alpha for the leaves' flag;
+			// skip when foliage phases did not advance, e.g. /tick freeze or foliage.leaves=0, so still canopies keep stillPx)
+			boolean leafPhaseMoved = ln[0] != lp[0] || ln[1] != lp[1] || ln[2] != lp[2] || ln[3] != lp[3];
+			boolean leaf = !cut && leafPhaseMoved && mcopt.metal.shade.ShadeConfig.HDR_FORMAT == 115 && mcopt.metal.shade.Live.f("mcopt.shade.taa.leafMotion", 1f, 0f, 1f) > 0.5f
 				&& this.position != null;
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
