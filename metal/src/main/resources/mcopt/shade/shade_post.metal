@@ -539,6 +539,9 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	// scene point jitter.xy / 2 (uv) further on; reading them at in.uv moved them against the steady resolved image by up to
 	// half a render pixel every frame (god rays wobbling at their edges and at the leaves)
 	float2 uv = (rw & 2) != 0 ? clamp(in.uv + 0.5 * f.jitter.xy, 0.0, 1.0) : in.uv;
+	// (r.w bit 8, mcopt.shade.vl.stableDepth bits 2 + 4) the volumetric light was marched along the unjittered ray: it is
+	// read at the pixel itself (the depth keeps the jittered position above)
+	float2 vlUv = (rw & 8) != 0 ? in.uv : uv;
 	const bool skyHaze = !LEAN && (L.tier.y & SHADE_FEATURE_HAZE) != 0 && f.flags.x == SHADE_DIM_OVERWORLD && f.fogColor.a < 0.5
 		&& L.user4.x > 0.5 && L.user4.x < 1.5 && L.fogMisc.z > 0.0; // (1.2.9, see shadeHazeSkyEnd)
 	// (2.0.1c) r.w bit 4 (or compile-time constant in LEAN): temporally resolved 2-layer TAA depth eliminates post-TAAU Halton
@@ -754,12 +757,12 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		if (hazeEdge && (edgeFix & 1) != 0) {
 			v = 0.0h;
 			for (int k = 0; k < 4; k++) {
-				if (wqq[k] > 0.0) v += shadeVlUpsample(vlT, vlD, uv, dkq[k], P.v.y, vlScale, upMode, P.q.z, (dkq[k] < 9000.0 || airNegSky) ? airNegCap : 1.0h) * half(wqq[k]);
+				if (wqq[k] > 0.0) v += shadeVlUpsample(vlT, vlD, vlUv, dkq[k], P.v.y, vlScale, upMode, P.q.z, (dkq[k] < 9000.0 || airNegSky) ? airNegCap : 1.0h) * half(wqq[k]);
 			}
 		} else if (vlEdge) {
-			v = shadeVlTwoLayerCold(vlT, vlD, uv, pNear, pFar, vlFarSky, vlNearW, P.v.y, vlScale, upMode, P.q.z, airNegCap, airNegSky);
+			v = shadeVlTwoLayerCold(vlT, vlD, vlUv, pNear, pFar, vlFarSky, vlNearW, P.v.y, vlScale, upMode, P.q.z, airNegCap, airNegSky);
 		} else {
-			v = shadeVlUpsample(vlT, vlD, uv, d > 0.0 ? length(wp) : 1e4, P.v.y, vlScale, upMode, P.q.z, (d > 0.0 || airNegSky) ? airNegCap : 1.0h);
+			v = shadeVlUpsample(vlT, vlD, vlUv, d > 0.0 ? length(wp) : 1e4, P.v.y, vlScale, upMode, P.q.z, (d > 0.0 || airNegSky) ? airNegCap : 1.0h);
 		}
 		tv = P.v.x > 1.5 ? 1.0 : float(v.a); // (v.x 2: vlT is the history, a = distance; no medium dims the scene: FT2.8 idx 2)
 		// v.rgb < 0 on the sky: the crepuscular shadows (dark rays), floored at 55 % of the pixel
