@@ -30,9 +30,20 @@ done
 # (v12, mcopt 0.3: no Sodium terrain variants when its sources are gone; own terrain is tools/shade/own/check.sh)
 [ -f variants/shade_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/shade_translucentnowater.vs.metal variants/shade_translucentnowater.fs.metal || fail=1; }
 # Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word)
-for v in dh_terrain dh_terrain_jitter; do
-	for fs in dh_terrain dh_terrain_water; do
-		PIPECHECK_HDR= ./pipecheck auto "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+# Both passes carry the extra attachment. Only opaque writes it.
+for layout in dh33 dh34; do
+	v=dh_terrain
+	if [ "$layout" = dh34 ]; then v=dh_terrain_34; fi
+	for fs in "${v}_ao" "${v}_ssgi"; do
+		for vs in "$v" "${v}_jitter"; do
+			PIPECHECK_DH_AO=1 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+		done
+	done
+	for fs in "$v" "${v}_water"; do
+		PIPECHECK_DH_AO=0 ./pipecheck "$layout" "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+		for vs in "$v" "${v}_jitter"; do
+			./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+		done
 	done
 done
 [ -f variants/hdr_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/hdr_translucentnowater.vs.metal variants/hdr_translucentnowater.fs.metal || fail=1; }
@@ -101,6 +112,7 @@ if [ -n "$MCOPT_GEN_DIR" ]; then
 fi
 # AO compiles the same standalone source as the game and checks it on synthetic opaque depth.
 "$HERE/aocheck.sh" || fail=1
+"$HERE/ssgicheck.sh" dh || fail=1
 # TAAU passes (mctaa.m + taa.metal): both TAA_HDR variants, real resolve + output pipelines
 TMPDIR="$OUT" "$HERE/taatest/run.sh" compile || fail=1
 echo "validate: $([ $fail = 0 ] && echo ALL OK || echo FAILURES) ($OUT)"

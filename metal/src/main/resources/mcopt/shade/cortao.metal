@@ -79,8 +79,16 @@ static inline uint2 coChild(uint2 parent, uint seed, uint lod) {
 	return (parent.yx ^ (uint2(seed) >> uint2(2 * lod, 2 * lod + 1))) & 1u;
 }
 
-kernel void cortao_pre(constant AoParams &a [[buffer(0)]], depth2d<float> depth [[texture(0)]],
+kernel void cortao_pre(constant AoParams &a [[buffer(0)]], depth2d<float> world [[texture(0)]],
+#ifdef CORTAO_DH
+		texture2d<float> dh [[texture(2)]],
+#endif
 		texture2d<uint, access::write> data [[texture(1)]], uint2 xy [[thread_position_in_grid]]) {
+#ifdef CORTAO_DH
+	AoDepth depth = {world, dh};
+#else
+	AoDepth depth = {world};
+#endif
 	AoPlane p;
 	uint value = aoPlane(xy, a, depth, p) ? coPack(aoNormal(depth, p), p.z) : 0u;
 	data.write(uint4(value), xy);

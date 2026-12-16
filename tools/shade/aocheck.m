@@ -204,7 +204,7 @@ static id<MTLComputePipelineState> compute(id<MTLLibrary> lib, NSString *name) {
 	return p;
 }
 
-static Method method(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter) {
+static Method buildMethod(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter, BOOL dh) {
 	Method m = {0};
 	snprintf(m.label,sizeof(m.label),"%s",name);
 	m.tier = tier;
@@ -215,6 +215,7 @@ static Method method(const char *name, int tier, int rays, int samples, BOOL ana
 	if (filter) [s appendString:filterSource];
 	MTLCompileOptions *options = [MTLCompileOptions new];
 	options.languageVersion = MTLLanguageVersion3_0;
+	if (dh) options.preprocessorMacros = @{@"CORTAO_DH": @1};
 	options.mathMode = MTLMathModeFast;
 	NSError *error = nil;
 	id<MTLLibrary> lib = [dev newLibraryWithSource:s options:options error:&error];
@@ -235,9 +236,13 @@ static Method method(const char *name, int tier, int rays, int samples, BOOL ana
 	return m;
 }
 
+static Method method(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter) {
+	return buildMethod(name,tier,rays,samples,analytic,filter,NO);
+}
+
 typedef struct {
 	int w,h;
-	Texture depth, surface, history[2], filtered;
+	Texture depth, dh, surface, history[2], filtered;
 	id<MTLBuffer> upload;
 } Targets;
 
@@ -252,14 +257,18 @@ static Targets targets(int w, int h, BOOL shared) {
 	return t;
 }
 
-static AoParams prepare(Targets *t, int scene, BOOL reference) {
-	AoParams a = renderScene(scene,t->w,t->h,t->upload.contents,reference ? truth[scene] : NULL);
+static void uploadDepth(Targets *t) {
 	Command cb = [queue commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 	[blit copyFromBuffer:t->upload sourceOffset:0 sourceBytesPerRow:4*t->w sourceBytesPerImage:4*t->w*t->h
 		sourceSize:MTLSizeMake(t->w,t->h,1) toTexture:t->depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
 	[blit endEncoding];
 	complete(cb);
+}
+
+static AoParams prepare(Targets *t, int scene, BOOL reference) {
+	AoParams a = renderScene(scene,t->w,t->h,t->upload.contents,reference ? truth[scene] : NULL);
+	uploadDepth(t);
 	return a;
 }
 
@@ -290,6 +299,7 @@ static Texture draw(Command cb, Targets *t, Method *m, AoParams a, int frame) {
 		[c setComputePipelineState:m->pre];
 		[c setTexture:t->depth atIndex:0];
 		[c setTexture:t->surface atIndex:1];
+		if (t->dh) [c setTexture:t->dh atIndex:2];
 		[c setBytes:&a length:sizeof(a) atIndex:0];
 		[c dispatchThreads:MTLSizeMake(t->w/2,t->h/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 		[c endEncoding];
@@ -356,6 +366,57 @@ static void gate(Targets *t, Method *m) {
 			case REJECT: check("depth rejection",mean>.995,mean); break;
 		}
 	}
+}
+
+// A one-block step across the old cutoff. Split horizontally through its crease, including
+// an overlapping, closer LOD behind vanilla coverage. The composite always gives vanilla priority.
+static double dhStep(Targets *t, Method *m, float z, BOOL split) {
+	float *world = t->upload.contents;
+	static float lod[H][W];
+	for (int y=0; y<H; y++) for (int x=0; x<W; x++) {
+		float surface = x < W/2 ? z : z-1;
+		BOOL far = split && y >= H/2;
+		world[y*W+x] = far ? 0 : .05f/surface;
+		lod[y][x] = far ? surface : z-10;
+	}
+	uploadDepth(t);
+	[t->dh replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:lod bytesPerRow:W*4];
+	// Keep the same projected footprint when testing the fade.
+	float sx = W/(12*z), sy = H/(12*z);
+	AoParams a = {
+		.inverse = {sx,0,0,0, 0,sy,0,0, 0,0,0,20, 0,0,1,0},
+		.previous = {1/sx,0,0,0, 0,1/sy,0,0, 0,0,0,1, 0,0,.05,0},
+		.size = {W,H,0,0}
+	};
+	Command cb = [queue commandBuffer];
+	Texture out = nil;
+	for (int f=0; f<32; f++) out = draw(cb,t,m,a,f);
+	complete(cb);
+	readback(out);
+	double mean=0;
+	for (int y=H/4; y<H/2; y++) mean += result[y*W/2+W/4-1].visibility;
+	return mean/(H/4);
+}
+
+static void dhGate(Targets *t) {
+	Method m = buildMethod("DH",1,32,0,NO,NO,YES);
+	t->dh = texture(W,H,MTLPixelFormatR32Float,1,YES);
+	dhStep(t,&m,128,NO);
+	memcpy(last,result,sizeof(last));
+	double v = dhStep(t,&m,128,YES), delta=0;
+	int bad=0;
+	for (int i=0; i<N; i++) {
+		if (result[i].z != last[i].z || result[i].z != (i%(W/2) < W/4 ? 128 : 127)) bad++;
+		delta = fmax(delta,fabs(result[i].visibility-last[i].visibility));
+	}
+	check("DH opaque ownership",bad==0,bad);
+	check("DH split vs continuous max delta",delta<.001,delta);
+	check("DH crease at 128",v>.1 && v<.98,v);
+	double mid = dhStep(t,&m,184,YES);
+	check("DH half fade at 184",fabs(mid-(1+v)/2)<.025,mid);
+	double end = dhStep(t,&m,224,YES);
+	check("DH fade end at 224",end==1,end);
+	t->dh = nil;
 }
 
 static void compareScene(Targets *t, int scene, Method *methods, int count) {
@@ -454,6 +515,7 @@ int main(int argc, const char **argv) {
 		Targets t=targets(W,H,YES);
 		if (!compare) {
 			for (int i=0; i<count; i++) gate(&t,&methods[i]);
+			dhGate(&t);
 		} else {
 			printf("AO %d cosine rays, radius 1.75. Columns MAE bias at frames 1, 4, %d. Positive means too bright.\n",RAYS,FRAMES);
 			for (int scene=0; scene<SCENES; scene++) compareScene(&t,scene,methods,count);

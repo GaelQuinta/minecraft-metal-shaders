@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Optional;
 import mcopt.metal.MetalBridge;
 import mcopt.metal.MetalHooks;
+import mcopt.metal.shade.dh.ShadeDh;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.joml.Matrix4f;
@@ -512,7 +513,7 @@ public final class ShadePost {
 			// composite) is redirected into the HDR target like a world pass (the format adapter turns its display-referred
 			// colours into radiance), so no bridge encodes the HDR image into main before and decodes it after
 			boolean intoMain = colors.size() == 1 && colors.get(0) != null && colors.get(0).textureView().texture() == mainColor;
-			boolean direct = mcopt.metal.shade.dh.ShadeDh.directFrame();
+			boolean direct = ShadeDh.directFrame();
 			// (the frame's pending clear of main, when no world pass took it before DH's first pass: the HDR target gets it, as
 			// openBridge does; the backend would otherwise apply it to main itself at this pass, leaving last frame's image in the
 			// HDR target where nothing else draws: the End's void showed the island of a scene before, ft2 shotsdh)
@@ -521,6 +522,20 @@ public final class ShadePost {
 			if (!(intoMain && direct && !bridgeOpen)) {
 				if (ShadeConfig.DH_BRIDGE && !bridgeOpen && !direct && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
 				if (intoMain && bridgeOpen) dhDrew = true;
+				// DH uses its own clip planes and later writes translucent depth. Capture linear opaque
+				// depth with the colour, preserving its D32 attachment and the RGBA8 bed codes in both modes.
+				if (ShadeAo.pending() && "distantHorizons:TerrainRenderer".equals(label) && ShadeDh.aoAvailable()
+					&& !intoMain && d.depthAttachment() != null && colors.size() == 1 && colors.get(0) != null
+					&& colors.get(0).textureView().baseMipLevel() == 0 && colors.get(0).clearValue().isEmpty()) {
+					var t = colors.get(0).textureView().texture();
+					if (MetalBridge.textureFormat(t) == ShadeRender.RGBA8 && t.getWidth(0) == liveWidth && t.getHeight(0) == liveHeight) {
+						boolean first = !ShadeAo.dhAttached();
+						long z = ShadeAo.captureDh(liveWidth, liveHeight);
+						if (z != 0) return MetalHooks.Redirect.formats(new long[] {MetalBridge.viewHandle(colors.get(0).textureView()), z},
+							new float[][] {MetalBridge.takePendingColorClear(encoder, t), first ? new float[4] : null},
+							liveWidth, liveHeight, new int[] {ShadeRender.RGBA8, ShadeAo.dhFormat()});
+					}
+				}
 				// (FT2.8, audit idx 112) DH's far fade and its copy into its own target draw one full-screen triangle that writes
 				// every pixel (no blend; dh_far_fade.fs / dh_copy.fs without MCOPT_HDR): their colour isn't loaded first
 				if (direct && DH_NO_LOAD && !intoMain && colors.size() == 1 && colors.get(0) != null && colors.get(0).clearValue().isEmpty()
@@ -648,6 +663,14 @@ public final class ShadePost {
 		// frame drops the entire history, even outside the traced volume. The GI stage also has no reader.
 		boolean traced = ShadeExperimental.PTGI && ShadePixelGi.active();
 		ShadeAo.begin(reader && !traced && world && worldDepth != null, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+	}
+
+	public static void dhOpaqueDraw() {
+		ShadeAo.dhOpaqueDraw();
+	}
+
+	public static void beforeSolid() {
+		if (ShadeAo.pending()) ShadeAo.checkSource();
 	}
 
 	/** LevelRenderer.executeSolid RETURN. The main depth is still opaque here, before water writes it. */

@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import mcopt.metal.MetalShaderRegistry;
+import mcopt.metal.shade.dh.ShadeDh;
 import mcopt.metal.shade.water.ShadeWater;
 import mcopt.metal.shade.weather.ShadeWeather;
 
@@ -414,6 +415,8 @@ public final class ShadeMsl {
 
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
+			if (colorFormats.length == 2 && ShadeDh.writesAo(pipelineName, registry, colorFormats))
+				return "#define SHADE_AO\n" + (colorFormats[1] == ShadeDh.SSGI_DEPTH ? "#define SHADE_SSGI\n" : "") + msl;
 			if (handTarget(colorFormats)) {
 				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
@@ -522,7 +525,7 @@ public final class ShadeMsl {
 				List.of("DynamicTransforms", "Projection", "Sampler0")));
 		}
 		if (ShadeConfig.HDR) {
-			mcopt.metal.shade.dh.ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
+			ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
 			MetalShaderRegistry.setFormatAdapter(FORMAT_ADAPTER);
 			MetalShaderRegistry.setPrewarm(ShadeMsl::prewarm);
 		}

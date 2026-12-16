@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
+import mcopt.metal.shade.dh.ShadeDh;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
@@ -371,6 +372,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 		// A redirect that keeps the pass's attachments only hands its pipelines to the delegate (native shading's lite tier).
 		PassDelegate keptDelegate = redirect != null && redirect.keepsAttachments() ? redirect.delegate() : null;
 		if (keptDelegate != null) redirect = null;
+		int[] formats = redirect != null && redirect.delegate() == null ? redirect.colorFormats() : null;
 		List<RenderPassDescriptor.@Nullable Attachment<Optional<Vector4fc>>> colors = redirect != null ? List.of() : descriptor.colorAttachments();
 		RenderPassDescriptor.@Nullable Attachment<OptionalDouble> depth = redirect != null && redirect.depth() != 0 ? null : descriptor.depthAttachment();
 		// Anything sampled inside this pass must have its deferred clear in memory before the pass starts (with lazyClears: when it's bound)
@@ -464,7 +466,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 			if (mcopt.metal.cpu.Cpu.PASS_AB) mcopt.metal.cpu.Cpu.PASS_TIMER.end();
 			if (mcopt.metal.shade.ShadeBindings.ON && continued == 0) mcopt.metal.shade.ShadeBindings.bind(this.ctx, this.enc); // a new encoder has no bindings
 			this.passLazy = lazy && colorCount <= this.passColors.length;
-			if (this.passLazy) {
+			if (this.passLazy || formats != null && formats.length == 2 && ShadeDh.aoTarget(formats)) {
 				for (int i = 0; i < colorCount; i++) this.passColors[i] = MemoryUtil.memGetAddress(colorHandles + i * 8L);
 				this.passColorCount = colorCount;
 				this.passDepth = depthHandle;
@@ -500,7 +502,6 @@ final class MetalEncoder implements CommandEncoderBackend {
 			if (continued == 0) this.encoderIndex++;
 		}
 		var area = descriptor.renderArea();
-		int[] formats = redirect != null && redirect.delegate() == null ? redirect.colorFormats() : null;
 		this.passFormats = formats;
 		if (redirect != null && redirect.depth() != 0) {
 			this.currentPass = new MetalRenderPass(this, true, 0, 0, sub ? width : redirect.width(), sub ? height : redirect.height(), redirect.delegate(), formats);
@@ -595,18 +596,29 @@ final class MetalEncoder implements CommandEncoderBackend {
 			return;
 		}
 		this.flushClear(t);  // (ends the open render encoder: other attachments)
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long colors = stack.nmalloc(8, Math.max(1, this.passColorCount) * 8);
-			long clears = stack.ncalloc(4, Math.max(1, this.passColorCount) * 5, 4);  // all zero: load
-			for (int i = 0; i < this.passColorCount; i++) MemoryUtil.memPutAddress(colors + i * 8L, this.passColors[i]);
-			Native.renderBegin(this.enc, this.passColorCount, colors, clears, this.passDepth, 0, 0, this.passWidth, this.passHeight);
-		}
+		this.reloadPass();
 		this.currentPass.restoreAfterSplit();
 		this.lazySplits++;
 		long now = System.nanoTime();
 		if (now - this.lazySplitLog > 10_000_000_000L) {
 			System.out.println("mcopt-metal: lazy clears split a pass " + this.lazySplits + " times so far (" + t.getLabel() + ")");
 			this.lazySplitLog = now;
+		}
+	}
+
+	void dropDhDepth() {
+		this.passFormats = null;
+		this.passColorCount = 1;
+		this.reloadPass();
+		mcopt.metal.shade.ShadeBindings.bind(this.ctx, this.enc);
+	}
+
+	private void reloadPass() {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long colors = stack.nmalloc(8, Math.max(1, this.passColorCount) * 8);
+			long clears = stack.ncalloc(4, Math.max(1, this.passColorCount) * 5, 4);  // all zero: load
+			for (int i = 0; i < this.passColorCount; i++) MemoryUtil.memPutAddress(colors + i * 8L, this.passColors[i]);
+			Native.renderBegin(this.enc, this.passColorCount, colors, clears, this.passDepth, 0, 0, this.passWidth, this.passHeight);
 		}
 	}
 
