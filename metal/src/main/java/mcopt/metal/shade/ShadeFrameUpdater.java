@@ -366,6 +366,7 @@ public final class ShadeFrameUpdater {
 		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
 			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr ? ShadeAo.requested(f) : 0);
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
+		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.WaterWake.simulate(ShadeBindings.ctx(), enc); // the player's wake, after the bake
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
 		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
 		ShadePost.beginAo(aoReader);

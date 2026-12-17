@@ -55,7 +55,8 @@ marching, Tessendorf 2001 dispersion, caustics as the inverse Jacobian of the re
 | `texture(32)` `waterGi` `texture2d<half>` | (path-traced GI only, function constant 43) The traced light that reached the riverbed: RG11B10F at the world target's size. |
 | `texture(28)` `waterReflect` `texture2d<half>` | (path-traced GI only, function constant 44, preview `mcopt.shade.ptgi.test.reflections`) The traced flat-water mirror, RGBA16F, two GI trace grids stacked. Upper grid: `a < 0` the water surface's height relative to the eye, accepted when within 0.06 of the fragment's; `rgb >= 0` the mirrored terrain's radiance before exposure and Fresnel, `r = -1` sky, `r = -2` defer to SSR; `a = 0` no surface. Lower grid, for terrain hits: `r` the traced share (1, falling to 0 over the last 3 blocks before the traced volume's side) and `g` the hit's share of the way from the eye, t / (distance + t). The lookup is shifted by the ripples (the mirrored ray `rr` met t beyond the surface, whose image below the plane the flat mirror shows; at most 3% of the screen). Accepted terrain replaces the SSR hit in proportion to its traced share, accepted sky keeps the sky term, and a quad accepted on all four lanes at full share skips the SSR march. Encoding in `ptgi_water_reflections.metal`. |
 | `buffer(19)` `ShadeResources` (m2 HDR variant) | `prevScene`: last frame's finished HDR world, the colour source of SSR hits and of the rendered sky in reflections. |
-| `buffer(23)` `ShadeWaterParams` (176 B, setFragmentBytes) | Eleven float4s hold `still`, `flow`, `state`, `tune`, `swell`, `swell2`, `swell3`, `rhist`, `mirror`, `far` and `drift`. Read the scene and depth copies only when `state.x` is 1. |
+| `texture(40)` `waterWake` `texture2d<half>` | (WaterWake) the player's wake: RGBA16F 512^2 over 64 blocks (pressure, velocity, pressure gradient xz); a 1x1 dummy while `wake.x` is 0. |
+| `buffer(23)` `ShadeWaterParams` (192 B, setFragmentBytes) | Twelve float4s hold `still`, `flow`, `state`, `tune`, `swell`, `swell2`, `swell3`, `rhist`, `mirror`, `far`, `drift` and `wake`. Read the scene and depth copies only when `state.x` is 1. |
 
 Slot notes: textures 16/17 are M1's shadow map and sky LUT; M2's buffers 17/18/19 (ShadeLook, ShadeGpu, ShadeResources) do
 not collide (buffer vs texture namespaces). Far terrain's own pipelines use buffers 22-28 but rebind shade (and with it
@@ -71,6 +72,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.ssrSteps` | 24 | March steps (4-64) + 4 bisection steps; shared by the quad (6 per lane). |
 | `mcopt.shade.ssrDist` | 512 | Max ray length (blocks). Screen-space march: longer costs nothing. |
 | `mcopt.shade.waterWaves` | 1.0 | Wave strength (0 = mirror). |
+| `mcopt.shade.water.wakeOn` | false | Player wake (opt-in, live). Its other keys (`wake`, `wakeSize`, `wakeSpeed`, `wakeLife`, `splash`) and `wakeCode` are in [WAKE.md](WAKE.md). |
 | `mcopt.shade.caustics` | true | Caustics on the bottom. |
 | `mcopt.shade.waterFoam` | true | Shoreline foam. |
 | `mcopt.shade.waterReflect` | 1.0 | Artistic scale on Fresnel (0-2). |
@@ -564,3 +566,9 @@ Cost, GPU ms per frame, M1 Max, preset Balanced, Native 2706x1440, 10 s phases (
 Left as it is: the per-quad error of `flowDir` itself (at 8.4 blocks of drift about 0.01 block from quad to quad); the
 pattern's jump where still water meets a current, as before. The falls (`shadeWaterFallNormal`, `shadeWaterFallFoam`) scroll
 along exact vertical directions and were not affected.
+
+## The player's wake (roadmap item 10, 2026-12-17)
+
+Water that reacts to the player: ripples when you wade, swim or sail a boat, and a splash when you enter or leave the water.
+**Off by default** (Water > Wake > Player wake, `mcopt.shade.water.wakeOn`); when off no pass runs and nothing is sampled. The
+whole design, the equation, the numbers and how to tune it are in [WAKE.md](WAKE.md).

@@ -1103,6 +1103,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	, texture2d<half> waterWaves [[texture(20)]], texture2d<float> waterCoarse [[texture(21)]], texture2d<half> waterDetail [[texture(22)]]
 #endif
+#ifdef SHADE_WATER_WAKE
+	, texture2d<half> waterWake [[texture(40)]] // (WaterWake.java) the player's wake: a dummy until a sim runs
+#endif
 #ifdef SHADE_WATER_RHIST
 	// (2026-11-06) the reflection's own history (water.metal SHADE_RH_PARAMS; mcwater.m): last frame's, and this frame's to write
 	, texture2d<half> rhPrev [[texture(29)]], texture2d<half, access::write> rhOut [[texture(30)]]
@@ -1476,6 +1479,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 		wi.dxz = float4(dpx.xz, dpy.xz);
 		wi.detail = float4(0.0);
+#ifdef SHADE_WATER_WAKE
+		wi.wake = float3(0.0);
+		if (n.y > 0.5h && wp.state.w > 0.5) wi.wake = shadeWaterWakeIn(wi, wp, waterWake);
+#endif
 #ifdef SHADE_WATER_DETAIL
 #ifndef SHADE_PRICE_NODETAIL
 		if (!SHADE_FAR_NODETAIL && !SHADE_WDEV_IS(sf, SHADE_WDEV_NO_DETAIL) && (n.y > 0.5h || (n.y < -0.5h && SHADE_CAMERA_UNDERWATER(sf))) && wp.state.w > 0.5) wi.detail = shadeWaterDetailIn(wi, sf, wp, waterDetail);
