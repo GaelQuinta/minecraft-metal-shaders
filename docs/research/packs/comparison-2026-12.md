@@ -128,6 +128,73 @@ The "Already in progress" column lists open work that the item touches.
 | 20 | Sharp shadows from block lights by ray tracing | The most praised feature of Rethinking Voxels and Photonics. Natural on M3+ hardware ray tracing. |
 | 21 | Screen-space GI for M1/M2 | In the manner of Alpha Piscium (ReSTIR) or Kappa: the GI path for Macs without hardware ray tracing. heavy on M1. |
 
+### Status on 2026-12-16
+
+Where each item stands five days after the proposal. "Merged" is on `main`; "open" is a pull request waiting for review;
+"claimed" is an issue someone has said they are working on.
+
+| # | Feature | Status | Where |
+|---|---|---|---|
+| 1 | GTAO / ambient occlusion | Merged: CORTAO at half resolution with temporal accumulation, three tiers. Open: on Distant Horizons terrain; bmachek's own GTAO (with POM and more) overlaps it. | #136; #154, #140 |
+| 2 | Built-in materials, raster path | Open | #141 |
+| 3 | Screen reflections on rough labPBR surfaces | Merged, opt-in | #110 |
+| 4 | POM with self-shadowing | Open, as part of a larger PR | #140 |
+| 5 | Screen-space contact shadows | Open | #142 |
+| 6 | Lens flare and chromatic aberration | Claimed (the Fantasy style's bloom has a chromatic dispersion of its own) | #170 |
+| 7 | Distant Horizons 3.4 | Merged: 3.3.x and 3.4.x both supported | 9c99b87c (#117, #134) |
+| 8 | More cloud types | In part: cirrus intortus and an altostratus high sheet, and a daily weather from 20 day types; not yet by biome | #150 |
+| 9 | Biome atmospheres; lightning lighting the clouds | In part: a lightning flash lights the sky and the storm deck; no biome atmospheres yet | #99 |
+| 10 | Water that reacts to the player | Not started | |
+| 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | Claimed: shooting stars, blood moon and fireflies, opt-in (the End's eclipse exists) | #174 |
+| 12 | A richer End sky (black hole with a disk) | Open, opt-in | #161 |
+| 13 | Seasons | Not started | |
+| 14 | Generated grass blades | Not started | |
+| 15 | Outlines, pixelated shadows and light, cel shading | Pixel-locked shadows open, opt-in | #144, #173 |
+| 16 | Colour-blindness modes, named colour schemes | Not started | |
+| 17 | Camera effects, tilt-shift, framing grid | Not started | |
+| 18 | Tonemap choice; local exposure | Not started | |
+| 19 | PTGI roadmap phases 1–2 | In progress: of its 20 items, 8 are in a preset, 7 in part, 5 behind a switch | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #120, #126, #148, #151 |
+| 20 | Sharp shadows from block lights by ray tracing | In part, inside path tracing: lamp light is traced with shadow rays to the lamps (the player's lamp shadow is in a preset); stage 3 of the PTGI roadmap takes it further. No sharp lamp shadows without path tracing yet | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #171 |
+| 21 | Screen-space GI for M1/M2 | Merged: one bounce on the CORTAO pass, Low and Normal tiers. Open: on Distant Horizons terrain | #145; #154 |
+
+### Additions on 2026-12-17
+
+New items from a second pass over the code. Each was checked against `main` (15ec1a40) so that none repeats what
+already exists. The numbers continue from 21, and the Tier column says where each item would sit.
+
+| # | Feature | Notes | Tier | M1 |
+|---|---|---|---|---|
+| 22 | Torches, lanterns and lava lighting the air | The fog banks and the light shafts scatter only the sun's and the moon's light, so a lantern in a misty cave lights the walls but not the mist. Bliss lights its fog from its flood-fill light. Our coloured-light volume (`colorlight.metal`) holds light levels and knows nothing of walls, so the march needs a visibility test first, or the light leaks through walls. | 2 | moderate |
+| 23 | Weather that stays where it fell | Wetness, puddles and snow cover follow the camera's biome (`ShadeWeather`). A coarse grid around the player, with cells of about 4 blocks, would keep the snow in a snowy biome after the player walks into the plains, and dry the ground only where the rain has stopped. It is the base for item 13's snow on the ground. | 2 | light |
+| 24 | One wind for foliage, rain, clouds and water | Foliage and rain share `ShadeWeather`'s wind. The clouds follow `CloudWeather`'s wind (vanilla's east to west by default), and the water's waves keep a fixed direction. One direction and the same gusts for all of them, with vanilla's cloud direction kept as a choice. | 2 | light |
+| 25 | Block lights' highlights on polished surfaces | With item 2's materials, a sea lantern, glowstone or froglight next to polished stone or metal would leave a highlight in the shape of the block: an area light by linearly transformed cosines (Heitz et al. 2016), for the one to four nearest lights. Matte surfaces pay nothing. | 2 | moderate |
+| 26 | Sun halo (22°) and sundogs | The daytime counterpart of item 11: a thin ring around the sun under cirrus, and sundogs when the sun is low. Sky pass only. | 2 | light |
+| 27 | Heat shimmer over lava, fire and campfires | It exists only over distant Nether terrain (`shade_dims.metal`), not in the Overworld and not over nearby lava. A small screen-space offset above hot blocks. | 2 | light |
+| 28 | Photo mode | A still camera accumulates many jittered frames in HDR, tone maps them once and saves a PNG (optionally a linear EXR), without the GUI. Costs nothing during play. | 3 | light |
+| 29 | Steady thin foliage in the distance | Only if shimmer remains after #166: an alpha test with a threshold hashed in world space, which keeps the coverage of grass and leaves across mip levels (Wyman and McGuire 2017, hashed alpha testing). | 1 | light |
+| 30 | A quality budget per effect | When frames run long, first lower the steps of the most expensive effects (SSR, SSGI, light shafts, clouds), with hysteresis, before dynamic resolution drops. Switched off while benchmarking, so that runs stay comparable. | 4 | light |
+| 31 | Off-screen reflections on polished blocks | Water keeps a panorama of what has left the screen (`ShadeWaterPano`). Other polished surfaces fall back to the sky. A few small probes anchored in the world and filled from visible surfaces could answer SSR's misses. Stop if the panorama and the sky already cover most cases. | 4 | moderate |
+| 32 | Light from behind the camera on M1/M2 | Screen-space GI (item 21) can't see a light behind the camera. The idea: sparse irradiance probes over a coarse occupancy grid, updated a few rays at a time (after DDGI, Majercik et al. 2019), without hardware ray tracing. Start with a research spike: can the chunk data give occupancy and emission cheaply? | 4 | heavy |
+
+More detail on existing items:
+- **10, water that reacts to the player:** a height field of 128 × 128 cells of a quarter block each (32 × 32 blocks
+  around the player), and a damped wave equation in a compute pass at a fixed step. Up to 8–16 impulses a tick come
+  from the player, boats, mobs and dropped items. The field's slope adds to the current wave normals and foam; the
+  geometry doesn't move. With no water nearby there is no work. Target: about 0.25 ms on an M1 Max.
+- **13, seasons:** shift the biome's grass and foliage tint, not the texture, so that resource packs keep their look.
+  Apply the same curve to Distant Horizons terrain, and leave seasons off by default. The snow on the ground builds on
+  item 23.
+- **18, local exposure:** compute a low-resolution log luminance, blur it along edges, and cap the correction to a few
+  tenths of a stop (0.3–0.7 EV), so that a cave mouth or a window stays readable without flattening the contrast. Off
+  must leave the picture unchanged.
+
+Considered and not proposed:
+- MetalFX in place of our TAAU: [apple-gpu.md](../apple-gpu.md) measured MetalFX's temporal scaler alone at 3.3–5.5 ms
+  on an M4 at 3024×1964, against 0.62–1.26 ms for a custom TAAU.
+- Made-up texture detail on Distant Horizons terrain: the seam is LOD geometry (#167), and DH gives no texture to
+  recover.
+- Rebuilding the lighting around radiance cascades.
+
 Not proposed: Voxy. Upstream needs OpenGL 4.6, and the one Apple Silicon port targets Minecraft 1.21.11 with Sodium on
 OpenGL, bridging into it through an IOSurface. Its licence is all rights reserved. Distant Horizons stays the far-terrain
 path.
