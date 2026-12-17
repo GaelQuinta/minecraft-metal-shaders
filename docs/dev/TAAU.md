@@ -652,3 +652,13 @@ The one live control for the lab defaults to true.
 - Distant Horizons currently carries distance for reprojection only. The
   two-layer post depth still describes the vanilla world.
 - Further reactive mask producers (rain, water) belong to E09/E14.
+
+## Plant codes that nothing can forge (2026-12-16, review follow-up)
+
+The plant motion code (`soPlantAlpha`) had 31 levels an axis, 1024..2014. What blends over a plant later can land back in
+that band: the block outline (0.4 + 0.6 × alpha) took codes from 1706 up to 1024..1209, and a translucent particle over a
+still blade (1519) made 1140, both read as a moving plant with a false step. The code now has 25 levels an axis (-12..12,
+`1024 + 25 qx + qy`, 1024..1648, a still blade 1336): the outline lands at 989 at most. A pixel the particle mask covers this
+frame is never decoded as a plant either (the mask's gather is taken before the plant decode; it was taken after). Steps
+keep their square-root spacing up to 0.02 NDC (12 levels instead of 15 a side). Gates: validate, own/check, taatest
+(correctness, moments, crease) as before; resolve cost with plants 1.141 → 1.134 ms still, 1.262 → 1.276 moving (noise).

@@ -79,7 +79,7 @@ static NSString *sceneSource = @
 	"  if (s.camera.w > 0.5 && w.x > 6.0) col *= 0.45;\n"              // camera.w 1 (ripple): the scene changed, a shadow over one side
 	"  if (s.camera.w > 0.5 && w.x > -6.0 && w.x < -2.0 && w.z < -10.0 && w.z > -40.0) col = float3(0.1, 0.1, 0.5);\n" // and a dark patch
 	// cost plants: patches of resting blades, moving blades and ground cover in the scene alpha.
-	"  if (s.camera.w < 0.0) return float4(col, k < 0.5 ? (f.x < 0.35 ? 1519.0 : 1584.0) : (f.x < 0.1 ? 1.4375 : 1.0));\n"
+	"  if (s.camera.w < 0.0) return float4(col, k < 0.5 ? (f.x < 0.35 ? 1336.0 : 1387.0) : (f.x < 0.1 ? 1.4375 : 1.0));\n"
 	"  return float4(col, 1.0);\n"
 	"}\n"
 	"struct Out { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"

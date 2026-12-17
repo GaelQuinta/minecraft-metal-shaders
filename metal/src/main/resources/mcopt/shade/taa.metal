@@ -174,15 +174,15 @@ static inline half3 taaCatmullRom(texture2d<half> tex, sampler s, float2 uv, flo
 #include "ptgi_taa.metal"
 #endif
 // (mcopt.shade.taa.plantMotion) a waving plant's step on the screen since last frame, NDC x and y, from the scene alpha
-// (terrain_own.metal soPlantAlpha: 1024 + 32 qx + qy with qx, qy 0..30, i.e. 1024..2014, square-root steps up to 0.02; halves
-// are whole numbers there, so the bound is the last code itself)
-static inline bool taaPlantCode(half a) { return a >= 1023.5h && a <= 2014.0h; }
+// (terrain_own.metal soPlantAlpha: 1024 + 25 qx + qy with qx, qy 0..24, i.e. 1024..1648, square-root steps up to 0.02; the
+// bound is the last code itself)
+static inline bool taaPlantCode(half a) { return a >= 1023.5h && a <= 1648.0h; }
 // shade_own_fs writes 1.4375 (exact in RGBA16F); the range also takes a blend that pulled it towards 1 (translucent terrain
 // writes its own alpha today, so that case does not occur). No other code lies in (1, 1.4375].
 static inline bool taaGroundCode(half a) { return a > 1.004h && a <= 1.4375h; }
 static inline float2 taaPlantStep(half a) {
 	float code = float(a) - 1024.0;
-	float2 q = (float2(floor(code / 32.0), fmod(code, 32.0)) - 15.0) / 15.0;
+	float2 q = (float2(floor(code / 25.0), fmod(code, 25.0)) - 12.0) / 12.0;
 	return sign(q) * q * q * 0.02;
 }
 
@@ -329,13 +329,16 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// calm.w (an integer, TaaConfig): bit 0 layerKeep, 1 plantSway, 2 plantMotion, 3 unused, bits 4-9 plantHold, 10-15 plantMinPx
 	// in 0.05 px, 16-21 plantNear in blocks, 22-23 plantLeave
 	int plantBits = int(p.calm.w);
-	bool plantFlag = taaPlantCode(la) && (plantBits & 2) != 0;
+	// (particle mask) a particle over the plant here this frame: its blended alpha is no plant's step (a translucent one over a
+	// still blade made a false code), so the pixel is resolved as the particle's, not reprojected by a step
+	half coverageNow = p.misc.z > 0.0 ? taaCoverage(reactive, pin, p.input.xy) : 0.0h;
+	bool plantFlag = taaPlantCode(la) && (plantBits & 2) != 0 && coverageNow == 0.0h;
 	half plantLeave = half((plantBits >> 22) & 3);
 	float2 plantNdc = float2(0.0);
 	bool plantPx = false;
 	half plantCap = 1024.0h;
-	// A resting blade (15,15) still owns the pixel for plantLeave. Its step is exactly zero.
-	if (plantFlag && la != 1519.0h) {
+	// A resting blade (12,12) still owns the pixel for plantLeave. Its step is exactly zero.
+	if (plantFlag && la != 1336.0h) {
 		plantNdc = taaPlantStep(la);
 		float stepPx = length(plantNdc * 0.5 * p.output.xy);
 		float plantMinPx = float((plantBits >> 10) & 63) * 0.05;
@@ -385,9 +388,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	bool valid = p.blend.w < 0.5 && prev.w > 0.0 && all(uvPrev > 0.0) && all(uvPrev < 1.0);
 	// A falling leaf can have the depth of the grass behind it. Reject its colour where it was as
 	// well as where it is, even if it crossed several pixels or vanished between frames.
-	half coverage = 0.0h, coverageNow = 0.0h, coverageBoth = 0.0h;
+	half coverage = 0.0h, coverageBoth = 0.0h;
 	if (p.misc.z > 0.0) {
-		coverage = coverageNow = taaCoverage(reactive, pin, p.input.xy);
+		coverage = coverageNow;
 		if (valid && prevRaster.x > 0.0) {
 			half then = taaCoverage(prevReactive, uvPrev * prevRaster.xy + prevRaster.zw, prevRaster.xy);
 			coverage = max(coverage, then);

@@ -817,7 +817,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 			pd.colorAttachments[c].sourceAlphaBlendFactor = MTLBlendFactorOne;
 			// (mcopt-shade, the RGBA16F scene) the glass's or water's own alpha replaces what was there: the scene's alpha below
 			// carries the TAA's codes (a leaf's sway, a waving plant's step, terrain_own.metal), and blended they read as other
-			// codes (stained glass at 0.25 over a still plant, 1519, made 1140: a step of ~16 pixels)
+			// codes (stained glass at 0.25 over a still plant, then 1519, made 1140: a step of ~16 pixels)
 			pd.colorAttachments[c].destinationAlphaBlendFactor = colors[c] == MTLPixelFormatRGBA16Float ? MTLBlendFactorZero : MTLBlendFactorOneMinusSourceAlpha;
 			pd.colorAttachments[c].alphaBlendOperation = MTLBlendOperationAdd;
 		}
