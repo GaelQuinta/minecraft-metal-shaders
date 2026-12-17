@@ -41,6 +41,25 @@ Checks (M4 Pro, no game): `validate.sh` ALL OK; `own/check.sh` 0 failures (85 OK
 included); `lightingcheck` 10 OK; `tools/lang/check.py` 1032 texts, 0 problems; `pbrcheck` 14 checks passed;
 `skystrokecheck` OK. (`raincheck/run.py` stops at its arguments on `main` too.)
 
+**Timed in the game** (run `rb140ab`, 2026-12-17: M4 Pro, AC, `profile=realistic`, ultra, 3024x1964, DRS off, Optimum
+Realism R4.2.2 64x, the route, 9 phases of 20 s: each feature off between full phases, three rounds; GPU ms per frame):
+
+| Phases | Round 1 | Round 2 | Round 3 | Median | The feature costs |
+|---|---|---|---|---|---|
+| all on | 33.08 | 32.42 | 33.61 | **33.08** | |
+| POM off (`mcopt.shade.pbr.pom=false`) | 30.49 | 30.35 | 30.18 | 30.35 | **2.73** (`land-ab1`: 2.06) |
+| soft edges off (`mcopt.shade.edges=0`) | 32.76 | 33.06 | 32.92 | 32.92 | **0.16** (`land-ab1`: 0.22) |
+
+The stage key switched with POM between `72767` and `72727` (bit 6: the POM variant in and out). The whole frame is
+~2.5 ms above `land-ab1`'s with GTAO gone: `main`'s commits in between, not split further, and POM costs ~0.7 ms more
+than then (not explained by this run). `main`'s CORTAO was off throughout: `mcopt.shade.ao` defaults to false and
+`profile=realistic` does not set it (GTAO was on by default with Realistic before).
+
+**Seen in the game** (run `rb140look`, same setup, variant shots inside one run, `land-look1`'s test wall and poses): the
+wall, the grazing view and the overview look as in `land-look1` (POM's relief and shadows on bricks, cobbles and bark; the
+march's steps on the stone-brick floor as before). PSNR on / off: POM 24.6 dB (wall), 18.6 dB (grazing); soft edges
+36.9 dB (wall), 41.3 dB (ground); Realistic / Natural style 40.8 dB (overview).
+
 ## First landing on `main` (branch `realistic/land`, 2026-12-13; superseded by the rebase above)
 
 The phase branches started from 2.0.2 (`0e44a746`); `main` had moved 164 commits on (PTGI, #110's labPBR SSR, the ore
