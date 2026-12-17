@@ -128,6 +128,35 @@ The "Already in progress" column lists open work that the item touches.
 | 20 | Sharp shadows from block lights by ray tracing | The most praised feature of Rethinking Voxels and Photonics. Natural on M3+ hardware ray tracing. |
 | 21 | Screen-space GI for M1/M2 | In the manner of Alpha Piscium (ReSTIR) or Kappa: the GI path for Macs without hardware ray tracing. heavy on M1. |
 
+### Status on 2026-12-16
+
+Where each item stands five days after the proposal. "Merged" is on `main`; "open" is a pull request waiting for review;
+"claimed" is an issue someone has said they are working on.
+
+| # | Feature | Status | Where |
+|---|---|---|---|
+| 1 | GTAO / ambient occlusion | Merged: CORTAO at half resolution with temporal accumulation, three tiers. Open: on Distant Horizons terrain; bmachek's own GTAO (with POM and more) overlaps it. | #136; #154, #140 |
+| 2 | Built-in materials, raster path | Open | #141 |
+| 3 | Screen reflections on rough labPBR surfaces | Merged, opt-in | #110 |
+| 4 | POM with self-shadowing | Open, as part of a larger PR | #140 |
+| 5 | Screen-space contact shadows | Open | #142 |
+| 6 | Lens flare and chromatic aberration | Claimed (the Fantasy style's bloom has a chromatic dispersion of its own) | #170 |
+| 7 | Distant Horizons 3.4 | Merged: 3.3.x and 3.4.x both supported | 9c99b87c (#117, #134) |
+| 8 | More cloud types | In part: cirrus intortus and an altostratus high sheet, and a daily weather from 20 day types; not yet by biome | #150 |
+| 9 | Biome atmospheres; lightning lighting the clouds | In part: a lightning flash lights the sky and the storm deck; no biome atmospheres yet | #99 |
+| 10 | Water that reacts to the player | Not started | |
+| 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | Not started in the Overworld (the End's eclipse exists) | |
+| 12 | A richer End sky (black hole with a disk) | Open, opt-in | #161 |
+| 13 | Seasons | Not started | |
+| 14 | Generated grass blades | Not started | |
+| 15 | Outlines, pixelated shadows and light, cel shading | Pixel-locked shadows claimed | #144 |
+| 16 | Colour-blindness modes, named colour schemes | Not started | |
+| 17 | Camera effects, tilt-shift, framing grid | Not started | |
+| 18 | Tonemap choice; local exposure | Not started | |
+| 19 | PTGI roadmap phases 1–2 | In progress: of its 20 items, 8 are in a preset, 7 in part, 5 behind a switch | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #120, #126, #148, #151 |
+| 20 | Sharp shadows from block lights by ray tracing | In part, inside path tracing: lamp light is traced with shadow rays to the lamps (the player's lamp shadow is in a preset); stage 3 of the PTGI roadmap takes it further. No sharp lamp shadows without path tracing yet | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #171 |
+| 21 | Screen-space GI for M1/M2 | Merged: one bounce on the CORTAO pass, Low and Normal tiers. Open: on Distant Horizons terrain | #145; #154 |
+
 Not proposed: Voxy. Upstream needs OpenGL 4.6, and the one Apple Silicon port targets Minecraft 1.21.11 with Sodium on
 OpenGL, bridging into it through an IOSurface. Its licence is all rights reserved. Distant Horizons stays the far-terrain
 path.
