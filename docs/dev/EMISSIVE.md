@@ -126,8 +126,12 @@ edge where the light crosses the threshold. 252 of `diamond_block`'s 256 texels 
   coloured light in the fixture; from `own_vs`, with the two tests kept side by side in the fragment stage, +0.07 (four launches
   each, mirrored order: 7.44 -> 7.51); nested under the one compare, as it is now, no cost found (7.54 -> 7.46, two launches each).
   Launches differ by about 0.1 ms: mirror their order, an always-first jar read 0.1 to 0.4 ms slower.
-- The red branch (redstone torch) is cutout only, and vanilla draws that torch's quads solid: in the same run it lit neither the torch
-  nor the poppies, tulip and cherry leaves beside it. Left as it was, but for the 13 sprites' own quads, which no longer reach it.
+- The red branch next to them was left as it was, but for the 13 sprites' own quads, which no longer reach it. It showed no effect in
+  any case tried: glow on against `user.emissive=0` in one run, every difference under the noise, for a standing and a wall redstone
+  torch, a poppy, red tulip and cherry leaves beside a torch, and a poppy, red mushroom, sweet berry bush, red tulip, cherry leaves and
+  nether wart beside lit redstone ore. So no false glow of #179's kind there, and no glow on the redstone torch either. Why is not
+  established: the branch is cutout only and the torch's glowing quads read as solid in vanilla's models, but that does not explain
+  the cutout plants beside the lit ore. Not tried: repeater, comparator, path tracing.
 - The header at buffer 15 is bound by value, and MSL rounds `OwnColorLights` (96 + 13 x 8 = 200 bytes) up to 208: bound at 200, Metal's
   validation reported one error per terrain draw (204710 in a one-minute run; none on `main`, none at 208) while the picture and
   every offline check stayed fine. When a struct bound with `setVertexBytes` grows, run the game once with `MTL_DEBUG_LAYER=1`
