@@ -499,7 +499,9 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// jittered one, so a still camera's lookup moved by the jitter every frame.
 	const int stableMode = int(p.air9.w + 0.5);
 	if (VL_HDR && (stableMode & 2) != 0) dir = vlDirection(ndc + f.jitter.xy, f);
-	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5) {
+	// (not on a frame whose VL history was dropped: a teleport or a dimension change; TAA may not have seen the cut yet and its
+	// history depth is then of the old place)
+	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5 && p.temporal.y < 0.5) {
 		// a surface's own point, so the camera's move since last frame (parallax) is in the lookup; the sky by its direction.
 		// Along this ray last frame's view depth is hD.w t + hO.w, so a depth z of that history lies at t = (z - hO.w) / hD.w.
 		bool surf = d > 0.0;
