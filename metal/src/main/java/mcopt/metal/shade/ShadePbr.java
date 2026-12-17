@@ -211,7 +211,7 @@ public final class ShadePbr {
 	}
 
 	/**
-	 * Built-in materials (mcopt.shade.pbr.builtin, live; default from the quality preset up): vanilla blocks
+	 * Built-in materials (mcopt.shade.pbr.builtin, live; on by default with the ultra preset): vanilla blocks
 	 * that should shine (ShadeGiSurfaces' classes: polished stone, quartz, glazed terracotta, metals, gems, obsidian, amethyst,
 	 * copper) get specular maps made from their own textures (BuiltinSpecular) wherever the resource pack has none, so they
 	 * shine without a pack. Off while path tracing is on with its own built-in materials (mcopt.shade.ptgi.test.materials, from
@@ -231,9 +231,12 @@ public final class ShadePbr {
 		return enabled() && specular != 0 && !packNormals && !packSpecular;
 	}
 
-	/** The built-in materials' default: from the quality preset up (the PBR maps' sampling then reaches every opaque pixel). */
+	/**
+	 * The built-in materials' default: the ultra preset only (TIER >= 3), so the default Balanced and Quality frames don't
+	 * change: the PBR maps' sampling then reaches every opaque pixel (docs/dev/PBR_SSR.md, built-in materials).
+	 */
 	public static boolean builtinDefault() {
-		return Shade.TIER >= 2;
+		return Shade.TIER >= 3;
 	}
 
 	/**
