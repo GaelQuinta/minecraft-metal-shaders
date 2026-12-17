@@ -139,6 +139,7 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+	half3 shadeNrm [[function_constant(SO_VARY)]];    // (natural terrain) the ground's smooth normal, else 0 (own_vs)
 #if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
@@ -1239,6 +1240,16 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (waterFull && waterSprite == 2 && any(in.flowNormal != half3(0.0h))) {
 		n = in.flowNormal;
 		thin = false; // keep the same translucent-light receiver on both triangles too
+	}
+#endif
+#ifndef SHADE_OWN_TRANSLUCENT
+	// (natural terrain: OwnSmooth) the ground's smooth normal where its quad carries one: it shades (and offsets the shadow
+	// lookup) in the triangle's place, so the slopes show no triangles. Ground, not a plant: a slope steeper than the snap
+	// above (~26 degrees) was lit as a two-sided cutout before.
+	half3 smoothNrm = in.shadeNrm;
+	if (dot(smoothNrm, smoothNrm) > 0.01h) {
+		n = normalize(smoothNrm);
+		thin = false;
 	}
 #endif
 	// outside the overworld: vanilla's lightmapped colour, unless the dims module (M3, shade_dims.metal) lights it below

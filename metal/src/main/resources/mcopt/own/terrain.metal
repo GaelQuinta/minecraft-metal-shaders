@@ -1667,6 +1667,9 @@ struct VOut {
 	float3 shadePos [[function_constant(F_VARY)]];
 	half2 shadeLight [[function_constant(F_VARY)]];
 	half3 flowNormal [[flat]] [[function_constant(F_FLOW)]];
+	// (natural terrain: OwnSmooth) the ground's smooth normal from a quad record that carries one (ownQrecNormal), else 0:
+	// shade_own_fs then shades with the triangle's own plane
+	half3 shadeNrm [[function_constant(F_VARY)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half4 shadeColor [[function_constant(F_VARY)]];
@@ -1761,6 +1764,19 @@ static Vtx ownQrec(device const void *arenaRaw, uint r, uint c) {
 	v.uv0 = packed_float2(float2(u, vv) / 65536.0);
 	v.uv2 = short2(light & 255, light >> 8);
 	return v;
+}
+
+// (natural terrain: OwnSmooth, OwnQrec.stubNormals) record r's corner c normal: a stub with bit 30 carries one per corner in
+// words 2..5, octahedral, 16 bits a component (OwnSmooth.oct); 0 for every other record
+static half3 ownQrecNormal(device const void *arenaRaw, uint r, uint c) {
+	device const uint *w = ((device const uint *) arenaRaw) + r * 10;
+	if ((w[0] & 0xC0000000u) != 0xC0000000u) return half3(0.0h);
+	uint e = w[2 + c];
+	float2 f = float2(float(e & 0xffffu), float(e >> 16)) * (2.0 / 65535.0) - 1.0;
+	float3 n = float3(f, 1.0 - abs(f.x) - abs(f.y));
+	float t = saturate(-n.z);
+	n.xy += select(float2(t), float2(-t), n.xy >= 0.0);
+	return half3(normalize(n));
 }
 
 // the position alone of record r's corner c (as ownQrec decodes it)
@@ -2157,6 +2173,8 @@ static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFr
 			float3(ownFetch(q + 2, arenaRaw, true).pos), float3(ownFetch(q + 3, arenaRaw, true).pos),
 			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
 	}
+	// (natural terrain) the slope's smooth normal from its quad record
+	if (F_VARY && OWN_REC && COMPACT && !TRANSLUCENT) out.shadeNrm = ownQrecNormal(arenaRaw, vi >> 2, vi & 3);
 #endif
 	return out;
 }
@@ -2170,6 +2188,9 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, constant Projection &proj, constant Globals &g,
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
+#ifdef MCOPT_SHADE
+	if (F_VARY) o.shadeNrm = half3(0.0h);
+#endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {
 		o.shadeColor = half4(0.0h);
