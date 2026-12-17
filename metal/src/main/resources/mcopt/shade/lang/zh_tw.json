@@ -98,6 +98,8 @@
   "Shadows get softer farther from what casts them.": "離投影物越遠，陰影越柔和。",
   "Softness": "柔和度",
   "How blurry shadow edges are.": "陰影邊緣的模糊程度。",
+  "Pixel-locked shadows": "像素對齊陰影",
+  "Sets sharp sun shadow edges in pixels per block. Auto follows your texture pack, up to what the shadow map can show.": "依每個方塊的像素數設定清晰的日照陰影邊緣。自動模式會配合你的材質包解析度，最高不超過陰影貼圖的精度。",
   "Distance": "距離",
   "How far shadows reach. Farther = a little less detail.": "陰影的覆蓋距離。越遠細節略少。",
   "Resolution": "解析度",

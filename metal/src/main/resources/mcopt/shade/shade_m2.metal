@@ -697,8 +697,12 @@ static inline float2x2 shadeGroundPcss(float2x2 disc, float2 clipUp, float light
 #endif
 
 static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, constant ShadeLook &L, float3 p, half3 n, bool thin,
-                         bool foliage, float2 pixel, half sky) {
+	bool foliage, float2 pixel, half sky, bool pixelLocked) {
 	if (f.flags.z == 0 || shadeDev(f, SHADE_DEV_NO_SHADOW)) return half(1.0);
+	if (pixelLocked) {
+		float outside = shadeFeature(L, SHADE_FEATURE_PCSS) ? float(smoothstep(half(0.75), half(0.95), sky)) : 1.0;
+		return shadeShadow(map, cmp, f, p, n, thin, true, outside);
+	}
 	if (!shadeFeature(L, SHADE_FEATURE_PCSS)) return shadeShadow(map, cmp, f, p, n, thin);
 	float3 Ld = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), Ld);
