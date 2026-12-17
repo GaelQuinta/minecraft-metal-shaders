@@ -1933,6 +1933,24 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	return d;
 }
 
+#if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
+// Vertex buffer 15: the colour volume's header, then the sprites the coloured glow is for (ShadePbr.GLOW_SPRITES: u0, v0, u1, v1
+// x 65535, rounded outward, all 0 where the atlas lacks one).
+constant int OWN_GLOW_SPRITES = 13;
+struct OwnColorLights {
+	ShadeColorLights base;
+	ushort4 glow[OWN_GLOW_SPRITES];
+};
+static bool ownGlowSprite(float2 mid, constant OwnColorLights &c) {
+	float2 q = mid * 65535.0;
+	for (int i = 0; i < OWN_GLOW_SPRITES; i++) {
+		float4 r = float4(c.glow[i]);
+		if (all(q > r.xy) && all(q < r.zw)) return true;
+	}
+	return false;
+}
+#endif
+
 vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant DrawFrame &df [[buffer(20)]],
 	device const void *arenaRaw [[buffer(16)]], device const Section *sections [[buffer(17)]], device const Rec *recs [[buffer(18)]],
 	device const uint *lists [[buffer(19)]], constant Projection &proj [[buffer(21)]], constant Globals &g [[buffer(22)]],
@@ -1942,7 +1960,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	constant Fog &fogV [[buffer(24), function_constant(F_FOGVERT_ANY)]], constant uint4 &grp [[buffer(29), function_constant(F_GROUP)]],
 	constant ShadeSway &sway [[buffer(30), function_constant(F_SWAY)]], texture2d<float> swayCls [[texture(28), function_constant(F_SWAY)]]
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
-	, texture3d<float> clFine [[texture(33)]], texture3d<float> clCoarse [[texture(34)]], constant ShadeColorLights &clh [[buffer(15)]]
+	, texture3d<float> clFine [[texture(33)]], texture3d<float> clCoarse [[texture(34)]], constant OwnColorLights &clGlow [[buffer(15)]]
 #endif
 #ifdef OWN_VCOUNT
 	, device atomic_uint *vcount [[buffer(28)]]
@@ -2083,11 +2101,16 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	VOut ov = ownVertex(vi, v, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	// (mcopt-shade 1.2.8) the coloured block light at this vertex (only where vanilla's block light reaches)
+	constant ShadeColorLights &clh = clGlow.base;
 	if (F_VARY && ov.shadeLight.x >= 0.02h) {
 		float3 w = ov.shadePos - float3(g.CameraOffset);
 		float3 fw = floor(w);
 		ov.shadeColor = half4(clamp(shadeColorLightAt(clh, clFine, clCoarse, int3(fw) + int3(g.CameraBlockPos), w - fw,
 			float(ov.shadeLight.x), float(ov.shadeLight.y)), -16.0, 16.0));
+		// (issue #179) a quad of a soul, copper or verdant emitter (its centre: a corner may lie on two sprites' edge): a = -1 lets
+		// shade_own_fs glow it. Not tested there: the same tests in the fragment stage cost 0.1 to 0.3 ms with none in view (docs/dev/EMISSIVE.md).
+		if (any(abs(ov.shadeColor.rgb) > 0.02h)
+			&& ownGlowSprite((float2(v.uv0) + float2(ownFetch(vi ^ 2u, arenaRaw, TRANSLUCENT).uv0)) * 0.5, clGlow)) ov.shadeColor.a = -1.0h;
 	} else if (F_VARY && clh.tune.w > 0.0) {
 		// The weak curve already goes to zero with UV2. Keep its share at one so
 		// a triangle ending at level zero cannot pick up a torch tail by interpolation.

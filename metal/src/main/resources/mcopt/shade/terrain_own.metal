@@ -143,7 +143,7 @@ struct ShadeOwnIn {
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
 #ifdef SHADE_COLOR_LIGHT
-	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
+	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs); a: the weak share, or -1 on a coloured emitter
 #endif
 };
 
@@ -394,7 +394,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
-		half weak = lichen ? 0.0h : shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
+		half weak = lichen ? 0.0h : saturate(shadeCaveWeakBlend(skyLight, shadeColor.a, sl)); // (a is -1 on a coloured emitter: 0)
 		// (mcopt.shade.light.ember) a plant's albedo under flame light outdoors (shade_m2.metal shadeEmberWeight), gated on
 		// blockLight > 0 so sunlit daylight grass/leaves pay zero cost (held flame light evaluates its own ember below only when active).
 		half ember = 0.0h;
@@ -785,15 +785,18 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			}
 #ifdef SHADE_COLOR_LIGHT
 			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0) {
-				if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
-					&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
-					half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
-					glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
-				} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
-					half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
-					glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+				// a < 0: a quad of an emitter these two are for (own_vs), not a diamond block or ice one shines on (issue #179)
+				if (shadeColor.a < -0.5h) {
+					if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
+						&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
+						half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+						glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
+					} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+						half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+						glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+					}
 				} else if (SO_CUTOUT_PASS && blockLight > 0.42h && shadeColor.r > shadeColor.g + 0.15h && texel.r > 0.78 && texel.r > texel.g + 0.28) {
 					half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel.rgb)));
 					float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);

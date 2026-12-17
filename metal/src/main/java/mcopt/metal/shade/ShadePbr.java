@@ -82,12 +82,33 @@ public final class ShadePbr {
 		b.putFloat(at, x).putFloat(at + 4, y).putFloat(at + 8, z).putFloat(at + 12, w);
 	}
 
+	/**
+	 * The sprites the coloured glow of terrain_own.metal is for: soul flames and lanterns, copper ones, the verdant froglight. That glow
+	 * is told from a texel's colour and the coloured light on it, which a diamond block beside a verdant froglight has too (issue #179):
+	 * own_vs marks the quads of these sprites for it (own/terrain.metal ownGlowSprite, whose table has OWN_GLOW_SPRITES entries).
+	 */
+	private static final List<String> GLOW_SPRITES = List.of(
+		"block/soul_torch", "block/soul_lantern", "block/soul_fire_0", "block/soul_fire_1", "block/soul_campfire_fire",
+		"block/soul_campfire_log_lit",
+		"block/copper_torch", "block/copper_lantern", "block/exposed_copper_lantern", "block/weathered_copper_lantern",
+		"block/oxidized_copper_lantern", "block/verdant_froglight_side", "block/verdant_froglight_top");
+	/** GLOW_SPRITES' rectangles as ushort4 (u0, v0, u1, v1) x 65535, rounded outward; 0 where the atlas lacks the sprite. */
+	private static final ByteBuffer glowRects = ByteBuffer.allocate(8 * GLOW_SPRITES.size()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+
+	public static final int GLOW_RECTS_SIZE = 8 * GLOW_SPRITES.size();
+
+	/** Writes the rectangles at offset at (ColorLights: after the colour volume's header). */
+	public static void packGlowRects(ByteBuffer b, int at) {
+		b.put(at, glowRects.array());
+	}
+
 	public static void atlasUploaded(TextureAtlas atlas) {
 		if (!Shade.ENABLED || !atlas.location().getPath().endsWith("atlas/blocks.png")) return;
 		AtlasDoubleAtlasAccess a = (AtlasDoubleAtlasAccess) atlas;
 		if (mcopt.metal.shade.water.ShadeWater.ON && !mcopt.metal.shade.water.ShadeWater.GLOSSY && TextureAtlas.LOCATION_BLOCKS.equals(atlas.location()))
 			mcopt.metal.own.OwnTerrain.translucentAtlas(a.mcopt$adSprites());
 		List<Sprite> sprites = new ArrayList<>();
+		java.util.Arrays.fill(glowRects.array(), (byte) 0);
 		ShadeLook look = ShadeFrameUpdater.look();
 		Identifier glowLichen = Identifier.withDefaultNamespace("block/glow_lichen");
 		Identifier lavaStill = Identifier.withDefaultNamespace("block/lava_still");
@@ -98,6 +119,13 @@ public final class ShadePbr {
 		Identifier seaLantern = Identifier.withDefaultNamespace("block/sea_lantern");
 		look.seaLanternRect(0f, 0f, 0f, 0f);
 		for (var s : a.mcopt$adSprites()) {
+			int i = s.contents().name().getNamespace().equals("minecraft") ? GLOW_SPRITES.indexOf(s.contents().name().getPath()) : -1;
+			if (i >= 0) {
+				glowRects.putShort(8 * i, (short) Math.floor(s.getU0() * 65535));
+				glowRects.putShort(8 * i + 2, (short) Math.floor(s.getV0() * 65535));
+				glowRects.putShort(8 * i + 4, (short) Math.ceil(s.getU1() * 65535));
+				glowRects.putShort(8 * i + 6, (short) Math.ceil(s.getV1() * 65535));
+			}
 			sprites.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
 				((AtlasDoubleSpriteAccess) s).mcopt$adPadding(), s.contents().width(), s.contents().height()));
 			if (s.contents().name().equals(glowLichen)) look.lichenRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
