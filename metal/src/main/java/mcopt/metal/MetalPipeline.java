@@ -576,6 +576,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 	 * recompile cheap) and cached until the pipeline closes. Needs RETAIN (-Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true).
 	 */
 	long variant(int[] colorFormats, boolean depth, boolean pulled) {
+		return this.variant(colorFormats, depth, pulled, false);
+	}
+
+	/** plain: the pipeline's own stages with only the colour converted (FormatAdapter.plainFragment), kept under the same key. */
+	private long variant(int[] colorFormats, boolean depth, boolean pulled, boolean plain) {
 		if (this.info == null) throw new IllegalStateException("MetalPipeline.variant needs -Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true");
 		if (!acceptsFormats(colorFormats)) {
 			throw new IllegalArgumentException(this.name + " has " + this.info.colorTargetStates().size() + " color targets, not " + colorFormats.length);
@@ -596,7 +601,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 			long err = stack.nmalloc(1, 4096);
 			String vsrc = pulled ? this.pulledMsl : this.vertexMsl, fsrc = this.fragmentMsl;
 			MetalShaderRegistry.FormatAdapter adapter = MetalShaderRegistry.formatAdapter();
-			if (adapter != null) {
+			if (plain) {
+				fsrc = adapter.plainFragment(fsrc, colorFormats);
+			} else if (adapter != null) {
 				vsrc = adapter.vertex(this.name, vsrc, this.registryVertex || pulled, colorFormats);
 				fsrc = adapter.fragment(this.name, fsrc, this.registryFragment, colorFormats);
 			}
@@ -638,8 +645,28 @@ final class MetalPipeline implements BackendRenderPipeline {
 			return this.variant(formats, depth, false);
 		} catch (RuntimeException e) {
 			if (FAILED_VARIANTS.add(this.name)) System.out.println("mcopt-metal: no " + java.util.Arrays.toString(formats) + " variant of " + this.name + ": " + firstLine(e));
-			return own;
+			if (!this.canBePlain(formats, e)) return own;
+			try {
+				return this.variant(formats, depth, false, true);
+			} catch (RuntimeException again) {
+				if (FAILED_VARIANTS.add(this.name + "+plain")) System.out.println("mcopt-metal: no plain variant of " + this.name + ": " + firstLine(again));
+				return own;
+			}
 		}
+	}
+
+	/**
+	 * Whether the adapter's rewritten stages failed on their source (a resource pack's shader of another shape), so that the
+	 * pipeline's own stages are worth building with only the colour converted: its own state writes display-referred colours
+	 * at another format. Not after a crash of Metal's compiler service: the next try builds the real variant.
+	 */
+	private boolean canBePlain(int[] formats, RuntimeException e) {
+		MetalShaderRegistry.FormatAdapter adapter = MetalShaderRegistry.formatAdapter();
+		return adapter != null && !this.registryVertex && !this.registryFragment && sourceError(e) && adapter.plainFragment(this.fragmentMsl, formats) != null;
+	}
+
+	private static boolean sourceError(RuntimeException e) {
+		return String.valueOf(e.getMessage()).lines().anyMatch(l -> l.contains("program_source:") && l.contains(" error: "));
 	}
 
 	private boolean acceptsFormats(int[] formats) {
@@ -661,8 +688,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private static final java.util.Set<String> FAILED_VARIANTS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+	/** The message's first line, then the compiler's first error: Metal lists its warnings first, so the first line alone can be one. */
 	private static String firstLine(RuntimeException e) {
-		return String.valueOf(e.getMessage()).lines().findFirst().orElse("");
+		String message = String.valueOf(e.getMessage()), first = message.lines().findFirst().orElse("");
+		if (first.contains("error:")) return first;
+		return message.lines().filter(l -> l.contains("error:")).findFirst().map(l -> first + " ... " + l.strip()).orElse(first);
 	}
 
 	/**

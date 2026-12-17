@@ -425,6 +425,11 @@ public final class ShadeMsl {
 		}
 
 		@Override
+		public @org.jspecify.annotations.Nullable String plainFragment(String msl, int[] colorFormats) {
+			return handTarget(colorFormats) ? msl : hdrTarget(colorFormats) ? hdrFragment(msl) : null;
+		}
+
+		@Override
 		public int[] canonical(String pipelineName, int[] colorFormats) {
 			// M3.1: the lean tags only mean something to the Sodium terrain; any other pipeline keeps one HDR variant
 			if (!hdrTarget(colorFormats) || (colorFormats[0] & LEAN_MASK) == 0) return colorFormats;
