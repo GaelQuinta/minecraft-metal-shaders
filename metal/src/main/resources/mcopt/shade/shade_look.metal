@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1280 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1392 B = ShadeLook.SIZE in every variant)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -71,7 +71,7 @@ struct ShadeLook {
 	float4 dimTint;    // 752  dimension fog (Overworld xyz: SSGI gain, AO exponent and block light share)
 	float4 flash;      // 768  (M3 weather) xyz unit direction toward a lightning flash (camera-relative), w its light (radiance on a white surface, before exposure)
 	float4 dt;         // 784  x frame dt (s), y time (s, wraps hourly), z cave look strength at the eye, w +1 morning / -1 evening
-	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural), w debug view
+	int4 tier;         // 800  x tier (0 P .. 3 U), y feature bits (SHADE_FEATURE_*), z look preset (0 epic, 1 storybook, 2 natural, 3 fantasy, 4 realistic), w debug view
 	float4 gradeIn[3];    // 816  xyz rows of the scene grade + inset matrix, w glow lichen atlas u0, v0, u1
 	float4 gradeOut[3];   // 864  xyz rows of the outset matrix, w lanes: 0 glow lichen atlas v1, 1 and 2 the glow squid's look, three bytes each
 	                      //      (1: body glow / 2, light points / 4, opacity; 0 = no squid look. 2: iridescence, pulse, wave; shade_selflit.metal)
@@ -123,16 +123,31 @@ struct ShadeLook {
 #ifdef MCOPT_GI
 	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)
 	float4 giControl;     // 1296 x = entity receivers, z = pixel capture active, w = replacing baked block light
+#else
+	float4 _giPad[2];     // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr and the realistic fields in place
 #endif
 #ifdef SHADE_PBR_SSR
-#ifndef MCOPT_GI
-	float4 _ssrPad[2];    // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1312 either way
-#endif
 	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
-	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants; every other struct ends where it did)
+	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants)
+#else
+	float4 _ssrPad;       // 1312 where pbrSsr sits in the SSR-compiled variants: keeps the realistic fields at 1328 either way
 #endif
+	// (realistic) the rest of the labPBR material model (terrain_own.metal; ShadePbr.extra): x the hard-coded metals 230-237 as
+	// conductors (labPBR 1.3's n, k; 0 = every G >= 230 takes the albedo as F0), y the porosity's share of the wet darkening (B
+	// 0-64), z the subsurface scattering (B 65-255), w reserved (the glossy blocks' scene reflections are pbr_ssr.metal's, pbrSsr). 0 without a pack.
+	float4 pbr2;           // 1328
+	// (realistic) x reserved (the labPBR specular's Fresnel is roughness-aware in every style), y the soft block edges' strength
+	// (shade_edges.metal; 0 = off), z their band width in blocks, w reserved
+	float4 pbr3;           // 1344
+	// (realistic, soft edges) the dynamic lights' block occupancy window that buffer(22) holds: xyz its min block corner
+	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off
+	int4 occOrigin;        // 1360
+	// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom; ShadePbr.pom): x the height map's
+	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
+	// map's self-shadowing (0 = none)
+	float4 pom;            // 1376 (the struct ends at 1392 = ShadeLook.SIZE in every variant)
 };
 
 // ShadeLook.tier.y feature bits

@@ -40,6 +40,9 @@ public class OwnDump {
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI, true));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_pbr_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS, true));
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS));
+		// (realistic) with parallax occlusion mapping compiled in (SHADE_POM: its own variant, only while POM is on)
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }
