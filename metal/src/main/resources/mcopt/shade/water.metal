@@ -159,7 +159,7 @@ constant bool waterCausticsEnabled = is_function_constant_defined(WATER_CAUSTICS
 #define SHADE_SSR_TOP 0.15
 #endif
 
-// Mirrors mcwater.m's WaterParams (176 bytes, written by ShadeWater.frame).
+// Mirrors mcwater.m's WaterParams (192 bytes, written by ShadeWater.frame).
 struct ShadeWaterParams {
 	float4 still;  // atlas uv rectangle (u0, v0, u1, v1) of minecraft:block/water_still (all 0: unknown)
 	float4 flow;   // the same for minecraft:block/water_flow
@@ -185,6 +185,8 @@ struct ShadeWaterParams {
 	               // w (1.2.8) the gain of the caustics' bright lines seen from above (mcopt.shade.water.causticGain; 1 = 1.2.7's)
 	float4 far;    // (1.2.9, water phase 2) x the far water's distance D (blocks, mcopt.shade.water.far; 0 = off), y its fade band (blocks)
 	float4 drift;  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance downstream (blocks), y the next layer's further on, z / w their weights (w > 0 only in the fade)
+	float4 wake;   // (SHADE_WATER_WAKE, WaterWake.java) x the player's wake strength (0 = no sim this frame: texture(40) is a dummy), y 1 / the grid's
+	               // size in blocks, zw the eye's xz in blocks from the grid's corner (the grid is snapped to whole texels)
 };
 
 // (1.2.9, water phase 2: the far water) Own's far draw (OwnTerrain: the translucent list's farthest run of sections, all wholly
@@ -2390,6 +2392,52 @@ static inline float shadeWaterOpen(float3 p, constant ShadeFrame &f, constant Sh
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_DYNLIGHT) && !defined(SHADE_LEAN_NODL)
 #define SHADE_WATER_DYNLIGHT
 #endif
+#ifdef SHADE_WATER_WAKE
+// ---- the player's wake (SHADE_WATER_WAKE, mcopt.shade.water.wake; WaterWake.java) ---------------------------------------------
+// A small height field that follows the player: a 2D wave equation on SHADE_WATER_WAKE_SIZE^2 texels over SHADE_WATER_WAKE_EXTENT
+// blocks, stepped on the GPU at 60 Hz by shade_water_wake_fs (RGBA16F ping-pong: pressure, velocity, pressure gradient xz) and
+// read by the water's fragments, which add its slope and height to the baked waves' (shadeWaterNormal). The grid is snapped to
+// whole texels and scrolls with the player (the step reads its previous state shifted by the whole texels the eye moved).
+// Technique: a damped 2D wave equation, as in Eclipse's player-reactive water (reference only: this shader is original, and every
+// constant was retuned; docs/dev/WAKE.md has the equation term by term and the numbers). The player is a disc of pressure added each
+// step while on water, entering or leaving it adds a splash, and a boat's disc is a little bigger.
+struct ShadeWakeStep {
+	float4 a; // xy: whole texels the grid moved since the last step (prev is read at pixel + this), zw: the disc's centre (texels, new grid)
+	float4 b; // x the disc's radius (texels, 0 = none), y its pressure per step, z the time step (0 = only shift), w 1 = prev holds nothing
+	float4 c; // x the pressure's damping per step (how long waves last), y the velocity's damping, z the spring, w unused
+	float4 d; // a splash at the same centre (entering or leaving the water), this step only: x radius (texels, 0 = none), y pressure (negative = a dent)
+};
+fragment half4 shade_water_wake_fs(float4 pos [[position]], texture2d<half, access::read> prev [[texture(0)]], constant ShadeWakeStep &s [[buffer(0)]]) {
+	int2 n = int2(prev.get_width(), prev.get_height());
+	int2 i = int2(pos.xy);
+	int2 j = i + int2(s.a.xy);
+	bool empty = s.b.w > 0.5;
+	// outside the grid (or the previous one): calm water (the edge's fade keeps it from showing)
+#define SHADE_WAKE_READ(c) ((empty || any((c) < int2(1)) || any((c) > n - int2(2))) ? float2(0.0) : float2(prev.read(uint2(c)).xy))
+	float2 st = SHADE_WAKE_READ(j);
+	float pl = SHADE_WAKE_READ(j + int2(-1, 0)).x, pr = SHADE_WAKE_READ(j + int2(1, 0)).x;
+	float pd = SHADE_WAKE_READ(j + int2(0, -1)).x, pu = SHADE_WAKE_READ(j + int2(0, 1)).x;
+#undef SHADE_WAKE_READ
+	float p = st.x, v = st.y;
+	float d = s.b.z;
+	if (d > 0.0) {
+		v += d * (pl + pr + pu + pd - 4.0 * p) * 0.25; // the wave equation (stable below d = 1.4)
+		p += d * v;
+		v -= s.c.z * d * p;                           // the spring: waves, not sound
+		v *= 1.0 - s.c.y * d;                          // velocity damping
+		float2 c = float2(i) + 0.5 - 0.5 * float2(n);
+		float fade = 1.0 - smoothstep(0.25 * float(n.x), 0.49 * float(n.x), length(c)); // the edge is calm: the grid scrolls over still water
+		p *= s.c.x * fade;                             // pressure damping, so nothing builds up forever
+		v *= fade;
+		float r = s.b.x;
+		float dd = length(float2(i) + 0.5 - s.a.zw);
+		if (r > 0.0) p += s.b.y * (1.0 - smoothstep(0.7 * r, r, dd));
+		if (s.d.x > 0.0) p += s.d.y * (1.0 - smoothstep(0.7 * s.d.x, s.d.x, dd)); // the splash
+	}
+	return half4(half(p), half(v), half((pr - pl) * 0.5), half((pu - pd) * 0.5));
+}
+#endif
+
 struct ShadeWaterIn {
 	float3 p;        // camera-relative position of the surface fragment
 	float3 nFace;    // geometric face normal toward the camera, before any ripples (the reference for refraction)
@@ -2418,10 +2466,34 @@ struct ShadeWaterIn {
 	float3 fog;      // the game's fog colour as radiance before exposure (the water seen from below, the TIR fallback)
 	float4 detail;   // (SHADE_WATER_DETAIL, top faces) shadeWaterDetailIn: xy fine-ripple slope (world, before the strength),
 	                 // z their height, w the pixel pattern; 0 where not computed
+#ifdef SHADE_WATER_WAKE
+	float3 wake;     // (SHADE_WATER_WAKE, top faces) shadeWaterWakeIn: xy the player's wake slope (world), z its height (blocks); 0 where none
+#endif
 #ifdef SHADE_WATER_SWELL
 	float4 swell;    // (2026-11-02, still water's top faces seen from above) shadeWaterSwell at p; 0 = none
 #endif
 };
+
+#ifdef SHADE_WATER_WAKE
+constexpr sampler shadeWakeSampler(filter::linear, address::clamp_to_edge);
+// The wake at a top face: xy its slope (world, dimensionless), z its height in blocks. 0 where the sim isn't running, past its
+// edge, and for pixels coarser than ~2 texels (no mips: it would only alias). Slope = height scale x the stored gradient (per
+// texel) / the texel's size in blocks. The slope's gain is artistic, not the height's derivative: at the true ratio (0.02 blocks of
+// height per unit of pressure) the wake's slopes stay under 0.025 even running (WaterWake: numpy replica of the step), a tenth of
+// what the ripples show; at 0.1 a splash starts at ~0.4 and a walk's wake is ~0.08.
+#define SHADE_WATER_WAKE_H 0.02      // blocks of height per unit of pressure
+#define SHADE_WATER_WAKE_SLOPE 0.1   // slope per unit of pressure gradient (per texel, over the texel's size in blocks)
+static inline float3 shadeWaterWakeIn(ShadeWaterIn w, constant ShadeWaterParams &wp, texture2d<half> wake) {
+	if (wp.wake.x <= 0.0) return float3(0.0);
+	float2 q = (w.p.xz + wp.wake.zw) * wp.wake.y; // 0..1 over the grid
+	float2 e = min(q, 1.0 - q);
+	float k = wp.wake.x * saturate(min(e.x, e.y) * 12.0) * (1.0 - smoothstep(0.12, 0.35, w.footprint));
+	if (k <= 0.0) return float3(0.0);
+	half4 s = wake.sample(shadeWakeSampler, q);
+	float slope = SHADE_WATER_WAKE_SLOPE * float(SHADE_WATER_WAKE_SIZE) * wp.wake.y * k;
+	return float3(float2(s.zw) * slope, float(s.x) * SHADE_WATER_WAKE_H * k);
+}
+#endif
 
 #ifdef SHADE_WATER_DETAIL
 // M2.1's fine ripples on a top face (and, with the camera under water, the surface seen from below): the detail octave's slope (world units, before the wave strength), its height and the
@@ -2539,6 +2611,10 @@ static float3 shadeWaterNormal(ShadeWaterIn w, constant ShadeFrame &f, constant 
 			height *= c;
 		}
 #endif
+#endif
+#ifdef SHADE_WATER_WAKE
+		height += w.wake.z; // the player's wake rides on whatever the waves are
+		gb += w.wake.xy;
 #endif
 		return normalize(float3(-gb.x, 1.0, -gb.y));
 	}
