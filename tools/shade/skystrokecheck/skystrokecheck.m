@@ -235,9 +235,9 @@ static int runView(id<MTLDevice> dev, id<MTLComputePipelineState> pipe, float *n
 // screen and returns the painted colour, so a stroke model that is world-anchored but wired to the screen somewhere
 // else shows up here (the same world direction would get a different paint from two cameras).
 //
-// The frame buffer is the game's ShadeFrame (1024 bytes) and the look buffer is the game's ShadeLook (1184 bytes).
+// The frame buffer is the game's ShadeFrame (1024 bytes) and the look buffer is the game's ShadeLook (1392 bytes, ShadeLook.SIZE).
 #define FRAME_SIZE 1024
-#define LOOK_SIZE 1280
+#define LOOK_SIZE 1392
 
 // A texture of w x h, filled with the given floats (the rows are w * comps floats each).
 static id<MTLTexture> makeTexture(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h, const float *fill, int comps) {

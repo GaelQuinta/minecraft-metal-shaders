@@ -24,7 +24,9 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 /** Parallel labPBR 1.3 atlases. Render thread only; no allocations or lookups per frame once built.
- * Animated materials use their first frame. Height/POM, porosity and SSS are reserved for a later version.
+ * Animated materials use their first frame. Height/POM is not used. Porosity, subsurface scattering and the hard-coded
+ * metals are read by the shaders through {@link #extra} (ShadeLook.pbr2). A sprite without a specular map reads B = 64
+ * (100 % porous, no SSS): it darkens in the rain exactly as the shaders darken every block without a pack.
  */
 public final class ShadePbr {
 	static final String GEM_SPARKLES_KEY = "mcopt.shade.gemSparkles",
@@ -452,6 +454,51 @@ public final class ShadePbr {
 		return Math.clamp(Math.round(w * 255f), 0, 255);
 	}
 
+	/**
+	 * A strength of the material model's later parts (mcopt.shade.pbr.KEY, live: metals, porosity, sss, ssr): 0 without loaded
+	 * maps or with the specular maps' strength at 0; else the key's value (true = 1), def when unset.
+	 */
+	static float extra(String key, boolean def) {
+		if (!enabled() || normal == 0 || strength("specular") <= 0f) return 0f;
+		String k = "mcopt.shade.pbr." + key;
+		boolean on = Live.b(k, def); // true / false, or def for a number or nothing
+		return Live.f(k, on ? 1f : 0f, 0f, 2f); // a number wins
+	}
+
+	/** Parallax occlusion mapping's default: the ultra preset, or the Realistic style (its own profile sets ultra). */
+	public static boolean pomDefault() {
+		return Shade.TIER >= 3 || Realistic.style();
+	}
+
+	/** POM's depth in blocks this frame (ShadeLook.pom.x), 0 = off. */
+	private static float pomDepth() {
+		boolean on = enabled() && normal != 0 && strength("normal") != 0f && Live.b("mcopt.shade.pbr.pom", pomDefault());
+		float k = on ? Live.f("mcopt.shade.pbr.pom", 1f, 0f, 2f) : 0f;
+		return k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
+	}
+
+	/**
+	 * POM is on this frame (ShadeLook.pom.x > 0): own terrain's opaque stage then takes the variant with its code
+	 * (ShadeMsl.PBR_POM, ShadeTerrain.frame); without, the code is compiled out.
+	 */
+	public static boolean pomActive() {
+		return pomDepth() > 0f;
+	}
+
+	/**
+	 * (realistic, POM) ShadeLook.pom: x the height map's depth in blocks (0 = off: no loaded normal maps, their strength at 0, or
+	 * mcopt.shade.pbr.pom false; a number there scales mcopt.shade.pbr.pomDepth, 0.25 blocks, labPBR's usual), y the march's
+	 * steps at a grazing view (mcopt.shade.pbr.pomSteps, 32; a quarter of them looking straight on), z the distance it fades out
+	 * by (mcopt.shade.pbr.pomDistance, 24 blocks), w the height map's self-shadowing (mcopt.shade.pbr.pomShadow, 1; 0 = none).
+	 * All live.
+	 */
+	static void pom(float[] out) {
+		out[0] = pomDepth();
+		out[1] = Live.f("mcopt.shade.pbr.pomSteps", 32f, 4f, 64f);
+		out[2] = Live.f("mcopt.shade.pbr.pomDistance", 24f, 4f, 64f);
+		out[3] = Live.f("mcopt.shade.pbr.pomShadow", 1f, 0f, 1f);
+	}
+
 	private static List<Material> load(Atlas a, String suffix) {
 		List<Material> out = new ArrayList<>();
 		var manager = Minecraft.getInstance().getResourceManager();
@@ -485,7 +532,7 @@ public final class ShadePbr {
 		}
 	}
 
-	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00000000; }
+	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00400000; }
 	private static long defaultTexture(boolean n) {
 		long tex = create(1, 1, 1, "mcopt PBR default");
 		ByteBuffer b = MemoryUtil.memAlloc(4);

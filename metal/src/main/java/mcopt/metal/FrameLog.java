@@ -186,8 +186,8 @@ public final class FrameLog {
 				int i = (int) (r % ENC_CAP);
 				b.setLength(0);
 				b.append(encSubmit[i]).append(',').append(encGroup[i]).append(',').append(LABEL_LIST.get(encLabel[i]).replace(',', ';')).append(',')
-					.append(String.format("%.1f", encOrigin[i]));
-				for (int k = 0; k < 4; k++) b.append(',').append(String.format("%.1f", encT[k][i]));
+					.append(String.format(java.util.Locale.ROOT, "%.1f", encOrigin[i]));
+				for (int k = 0; k < 4; k++) b.append(',').append(String.format(java.util.Locale.ROOT, "%.1f", encT[k][i]));
 				w.write(b.append('\n').toString());
 			}
 		} catch (IOException e) {

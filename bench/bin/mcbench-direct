@@ -50,12 +50,20 @@ name="$( { cat "$mcdir/logs/latest.log"; gzcat "$mcdir"/logs/*.log.gz; } 2>/dev/
 [ -n "$name" ] || name="mcbench"
 uuid="$(ls "$mcdir/saves/mcbench-world/players/data/" 2>/dev/null | sed -n 's/\.dat$//p' | head -1 || true)"
 [ -n "$uuid" ] || uuid="$(python3 -c "import uuid,hashlib,sys; h=bytearray(hashlib.md5(('OfflinePlayer:'+sys.argv[1]).encode()).digest()); h[6]=h[6]&0x0f|0x30; h[8]=h[8]&0x3f|0x80; print(uuid.UUID(bytes=bytes(h)))" "$name")"
-index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex']['id'])" "$PRISM/meta/net.minecraft/26.3.json")"
+# assets: Prism's, or (an instance made by mcbench-setup-official, no Prism) the meta file it wrote next to the template
+meta="$STATE/$inst.direct-meta.json"
+if [ -f "$meta" ]; then
+	index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex'])" "$meta")"
+	assets="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetsDir'])" "$meta")"
+else
+	index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex']['id'])" "$PRISM/meta/net.minecraft/26.3.json")"
+	assets="$PRISM/assets"
+fi
 args=()
 while IFS= read -r l || [ -n "$l" ]; do [ -n "$l" ] && args+=("$l"); done < "$tpl"
 cd "$mcdir"
 export INST_ID="$inst" INST_MC_DIR="$mcdir" INST_NAME="$inst"
 nohup "$W/bin/mcbench-wrap" "${args[@]}" net.fabricmc.loader.impl.launch.knot.KnotClient \
-	--username "$name" --version 26.3 --gameDir "$mcdir" --assetsDir "$PRISM/assets" --assetIndex "$index" \
+	--username "$name" --version 26.3 --gameDir "$mcdir" --assetsDir "$assets" --assetIndex "$index" \
 	--uuid "$uuid" --accessToken 0 --versionType release >/dev/null 2>&1 &
 echo $!

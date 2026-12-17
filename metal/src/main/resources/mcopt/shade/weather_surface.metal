@@ -219,6 +219,7 @@ struct ShadeWet {
 	half vegK;  // (2026-10-12, shadeWxVegLight) 1: vegetation's albedo darkens a third as much (shadeWetAlbedo)
 	half veg;   // (2.0.1 opt) cached shadeWxVegHue(albedo) reused by shadeWetAlbedo & shadeWetShade
 	half porous; // 0 on smooth surfaces, 0.8 for earth, 1 on grass
+	half por;   // (realistic) the surface's share of the wet darkening, 0..1: labPBR porosity (terrain_own.metal); 1 = every block as before
 };
 
 // (M3.3 wet ground) the texel's height proxy: its luminance against its sprite's mean (the atlas' coarsest mip), scaled by
@@ -247,6 +248,7 @@ static ShadeWet shadeWetSurface(float3 p, half3 n, half sky, bool thin, bool fol
 	w.vegK = shadeWxVegLight(f) ? 1.0h : 0.0h;
 	w.veg = veg;
 	w.porous = 0.0h;
+	w.por = 1.0h;
 	half open = smoothstep(0.90h, 0.995h, sky);
 	if (open <= 0.0h || shadeDev(f, SHADE_DEV_WX_DRY)) return w;
 	half face = n.y > 0.5h ? 1.0h : n.y < -0.5h ? 0.0h : 0.55h; // walls get wet streaks, undersides stay dry
@@ -340,7 +342,7 @@ static inline half3 shadeWetAlbedo(half3 albedo, thread ShadeWet &w) {
 		w.low *= 1.0h - 0.75h * w.porous;
 	}
 	half3 a = albedo;
-	half om = w.omega * (1.0h - 0.67h * w.vegK * w.veg);
+	half om = w.omega * (1.0h - 0.67h * w.vegK * w.veg) * w.por; // (realistic) impermeable materials take a film, not the soak
 	// (2.0.1 opt) combine wetness and film-darkening pows into a single pow()
 	if (om > 0.0h) {
 		half ex = 1.0h + 0.65h * om;
