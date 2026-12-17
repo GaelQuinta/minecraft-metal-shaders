@@ -108,3 +108,31 @@ lit copper bulb at block light 15 are untouched (lgreens_night).
 - Lava's cast drifts red with distance: lglow floor 24.9° near, 16.9° six blocks out (HEAD 25.8°): move the lava light's tint a few
   degrees toward orange.
 - PT: lglow stone beside the pool is grey under PT in both ptold and ptepic (lava casts little traced light), pre-existing.
+
+## Coloured glow only on the emitters (issue #179, 2026-12-17)
+
+The soul (blue) and copper / verdant (green) glow of `terrain_own.metal` was told from a texel's colour and the coloured light the
+surface *receives*. A verdant froglight's light passes the blue test too (relative to a torch its largest correction is the blue
+channel), so diamond blocks, ice, light blue wool and concrete glowed white-blue near it, down to about block light 9, with a hard
+edge where the light crosses the threshold. 252 of `diamond_block`'s 256 texels pass the colour test.
+
+- Now `own_vs` marks the quads of 13 sprites (`ShadePbr.GLOW_SPRITES`, rectangles after the colour volume's header at vertex buffer
+  15) with `shadeColor.a = -1`, only where coloured light arrives; the fragment stage glows nothing else. It tests the quad's
+  centre, since a corner may lie on two sprites' shared edge. A pack's or mod's emitter under another sprite name doesn't glow.
+- One run, old / new switched live, night, vanilla textures: the false glow is gone (diamond (249,252,252) -> (27,160,126), the same
+  as with `user.emissive=0`); soul torch, lantern, campfire and fire, copper torch and lantern and verdant froglight keep theirs
+  (mean difference under 1 level, the noise).
+- GPU, M1 Max, 2560x1440 at scale 1, grove by day, medians per launch: the sprite tests in the fragment stage cost 0.1 to 0.3 ms with no
+  coloured light in the fixture; from `own_vs`, with the two tests kept side by side in the fragment stage, +0.07 (four launches
+  each, mirrored order: 7.44 -> 7.51); nested under the one compare, as it is now, no cost found (7.54 -> 7.46, two launches each).
+  Launches differ by about 0.1 ms: mirror their order, an always-first jar read 0.1 to 0.4 ms slower.
+- The red branch next to them was left as it was, but for the 13 sprites' own quads, which no longer reach it. It showed no effect in
+  any case tried: glow on against `user.emissive=0` in one run, every difference under the noise, for a standing and a wall redstone
+  torch, a poppy, red tulip and cherry leaves beside a torch, and a poppy, red mushroom, sweet berry bush, red tulip, cherry leaves and
+  nether wart beside lit redstone ore. So no false glow of #179's kind there, and no glow on the redstone torch either. Why is not
+  established: the branch is cutout only and the torch's glowing quads read as solid in vanilla's models, but that does not explain
+  the cutout plants beside the lit ore. Not tried: repeater, comparator, path tracing.
+- The header at buffer 15 is bound by value, and MSL rounds `OwnColorLights` (96 + 13 x 8 = 200 bytes) up to 208: bound at 200, Metal's
+  validation reported one error per terrain draw (204710 in a one-minute run; none on `main`, none at 208) while the picture and
+  every offline check stayed fine. When a struct bound with `setVertexBytes` grows, run the game once with `MTL_DEBUG_LAYER=1`
+  (`bench/HARNESS.md`, `--env`).
