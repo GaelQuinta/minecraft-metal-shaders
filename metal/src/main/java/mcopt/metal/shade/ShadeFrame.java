@@ -103,6 +103,8 @@ public final class ShadeFrame {
 	/** Issue #18: chroma on the side opposite the low sun, 1 keeps the released sky. Stored in zenithColor.w. */
 	public float sunsetAway = 1f;
 	public float cascadeSplit0 = 32, cascadeSplit1 = 128, cascadeTexel0 = 1f / 32f, cascadeTexel1 = 1f / 8f;
+	// Set on each block atlas upload. Keep the packer independent of Minecraft's texture classes.
+	static int blockTexels = 16;
 	public int shadowResolution = 2048;
 	public float shadowDepthBias = 0.00015f, shadowNormalOffset = 1.5f;
 	public boolean shadowsEnabled;
@@ -227,6 +229,16 @@ public final class ShadeFrame {
 		return y * y * 1.006f / (y + 0.006f);
 	}
 
+	private int shadowPixel() {
+		int pixel = Live.i("mcopt.shade.shadowPixel", 0);
+		if (pixel == -1) {
+			// Auto: the near cascade reports blocks per texel, and the atlas reports texels per block.
+			int limit = Math.min(blockTexels, (int) (1f / this.cascadeTexel0));
+			return Integer.highestOneBit(Math.clamp(limit, 8, 32));
+		}
+		return pixel == 8 || pixel == 16 || pixel == 32 ? pixel : 0;
+	}
+
 	/** Writes the struct at address (at least SIZE bytes, any alignment the buffer gives). */
 	public void pack(ByteBuffer out) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -264,7 +276,9 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
+		// The horizon palette uses RGB only. Its first w holds the shadow grid in texels per block.
+		int pixel = shadowPixel();
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 0 ? pixel : 0);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);
@@ -285,6 +299,7 @@ public final class ShadeFrame {
 	/** Only the shadow fields, for patching a slot already packed this frame. */
 	void packShadow(ByteBuffer out) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+		b.putFloat(HORIZON + 12, shadowPixel());
 		this.shadowViewProj[0].get(SHADOW_VIEW_PROJ, b);
 		this.shadowViewProj[1].get(SHADOW_VIEW_PROJ + 64, b);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
