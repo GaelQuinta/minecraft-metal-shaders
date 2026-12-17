@@ -100,6 +100,13 @@ static inline float3 shadeDynamicLights(ShadeDynIn d, constant ShadeFrame &f, co
   shape"), emissive (eyes, energy swirl, entity_translucent_emissive), text, lines, leash, beacon, end portal/gateway.
 - A fragment is patched only if the same variant's vertex stage was (thread-local `VERTEX_LIT`, set by `ShadeEntity.vertex`,
   reset at the top of `FORMAT_ADAPTER.vertex`; per variant, not per name: three pipelines are named `item_cutout`).
+- A resource pack can replace these shaders. Wynncraft's server pack (2026-12-17) does: its entity stages put 12 outputs at
+  up to `locn12`, its item stages 17 at up to `locn17`, so the four added at `locn12..15` did not compile ("invalid return
+  type 'main0_out' for vertex function"), and the RGBA8 pipeline drew into the HDR target: one white, blooming patch over
+  every mob and item. Such a stage is skipped (logged "a resource pack's shader uses its outputs") and takes the M2 path:
+  its colouring is its own, which `shadeEntityShade` would replace with texture x vertex colour. The cost: no shade lighting
+  on mobs and items with such a pack. Any other rewritten stage with a source error falls back to the M2 conversion too
+  (`MetalPipeline.state`, `FormatAdapter.plainFragment`).
 - Hand variants are prewarmed with the HDR ones (`ShadeMsl.prewarm` returns `{HDR}, {HAND}` for `PIPELINES` + glint
   pipelines while `handLight` is on): no 0.2-0.5 s render-thread compile the first time the hand shows.
 - Shading (`shade_entity.metal`): `shadeLit2` with `shadeShadow` (4-tap, cheaper than PCSS; skipped at sky light <= 0.3),
