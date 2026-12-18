@@ -43,6 +43,9 @@
 //     one high from a lamp on a post two high three blocks off, its raster light 4.8 times its traced light; the block's top
 //     takes the lamp's light, the plant's ground lies in the block's shadow. Nothing stands on the step, so the pass must read
 //     the plant's ground alone, and the plant must not exceed its traced light.
+// (m) edits elsewhere (GI_PG_EDITS=1, after (g), then stops): a lamp sealed in the ground switched on and off, a sealed albedo
+//     change eight blocks off and a sealed edit under E's ground; the true light at B and E does not change, so on no frame
+//     of the 24 after each may B or E leave 0.8 to 1.25 of its light before.
 // GI_PLANT_GROUND_OFF=1 runs (a) to (l) with the switch off, as the base behaves: (a) fails.
 // GI_PLANT_GROUND_COST=1 (alone): a field of plants filling the view, the switch off and on in ABBA blocks of 48 frames held:
 // GI total, the cache stage (which holds the pass and the feed) and composition, medians and quartiles. =pass leaves the feed
@@ -298,13 +301,13 @@ static void pgLight(GiPixelParams *p) {
 	p->sky = (simd_float4){.004f, .005f, .01f, 0};
 }
 #ifndef GI_PLANT_GROUND_BASE
-// gi_plant_ground's image (RG16Float, half the render size): the mean ground light (r) over the texels a plant's pixels
+// gi_plant_ground's image (RGBA16Float, half the render size): the mean ground light (r) over the texels a plant's pixels
 // read, and the least weight (g) among them.
 static double pgGroundLight(GiPixel *s, Enc *enc, const PgRaster *r, int which, double *weight) {
 	id<MTLTexture> t = s->plantGround;
 	*weight = -1;
 	if (!t) return -1;
-	int pitch = (int)((t.width * 4 + 255) & ~255);
+	int pitch = (int)((t.width * 8 + 255) & ~255); // (RGBA16Float: light, weight, the ground's key)
 	id<MTLBuffer> b = [enc->ctx->device newBufferWithLength:pitch * t.height options:MTLResourceStorageModeShared];
 	id<MTLBlitCommandEncoder> c = [mc_frame_cmd(enc) blitCommandEncoder];
 	[c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1)
@@ -316,7 +319,7 @@ static double pgGroundLight(GiPixel *s, Enc *enc, const PgRaster *r, int which, 
 	for (int i = 0; i < r->w * r->h; i++) {
 		if (r->plant[i] != which) continue;
 		int x = (i % r->w) / 2, y = (i / r->w) / 2;
-		const _Float16 *v = (const _Float16 *)((const char *)b.contents + y * pitch) + 2 * x;
+		const _Float16 *v = (const _Float16 *)((const char *)b.contents + y * pitch) + 4 * x;
 		sum += v[0];
 		least = fmin(least, v[1]);
 		count++;
@@ -1369,6 +1372,79 @@ static void plantGroundTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 			printf("FAIL (g) %c turned back: up to %.4f, settled %.4f, raster %.4f\n", 'A' + watched[k], most[k], settled[k], rasterOf[k]);
 			failures++;
 		} else printf("PASS (g) %c turned back after its nodes faded: at most %.3f of its settled light\n", 'A' + watched[k], most[k] / settled[k]);
+	}
+	// (m) Edits elsewhere that change no light at B or E: a lamp sealed in the ground (every cell round it solid) switched on
+	// and off, a cell inside the ground changing its albedo eight blocks from the plants, and one under E's ground block (within
+	// the cache's restart reach of E's nodes, but sealed). The true light at B and E is the same before and after each; on no
+	// frame of the 24 after it may B or E leave 0.8 to 1.25 of its settled light. GI_PG_EDITS=1 runs it after (g) and stops.
+	if (getenv("GI_PG_EDITS")) {
+		const char *names[4] = {"a sealed lamp on", "the sealed lamp off", "a sealed albedo change 8 blocks off", "a sealed edit under E"};
+		for (int edit = 0; edit < 4; edit++) {
+			for (int f = 0; f < 300; f++) pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+			double before[2];
+			{
+				float *v = pixels(enc, scene);
+				for (int k = 0; k < 2; k++) before[k] = pgMean(v, &r, watched[k], pgAlbedoLum());
+				free(v);
+			}
+			GiCell *c;
+			switch (edit) {
+			case 0:
+				c = cells + giIndex(24, 2, 8, n);
+				memset(c, 0, sizeof(*c));
+				c->emission[0] = 2.4f;
+				c->emission[1] = 1.9f;
+				c->emission[2] = 1.3f;
+				c->emission[3] = 1;
+				break;
+			case 1:
+				c = cells + giIndex(24, 2, 8, n);
+				for (int k = 0; k < 4; k++) c->emission[k] = 0;
+				break;
+			case 2:
+				c = cells + giIndex(24, 1, 16, n);
+				for (int k = 0; k < 3; k++) c->albedo[k] = .9f;
+				for (int fc = 0; fc < 6; fc++)
+					for (int k = 0; k < 3; k++) c->faces[fc][k] = .9f;
+				break;
+			default:
+				c = cells + giIndex(20, 3, 24, n);
+				for (int k = 0; k < 3; k++) c->albedo[k] = .9f;
+				for (int fc = 0; fc < 6; fc++)
+					for (int k = 0; k < 3; k++) c->faces[fc][k] = .9f;
+				break;
+			}
+			publish(g, cells, gp);
+			double low[2] = {1e9, 1e9}, high[2] = {0, 0}, seen[2][24];
+			for (int f = 0; f < 24; f++) {
+				pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+				float *v = pixels(enc, scene);
+				for (int k = 0; k < 2; k++) {
+					double x = seen[k][f] = pgMean(v, &r, watched[k], pgAlbedoLum()) / before[k];
+					low[k] = fmin(low[k], x);
+					high[k] = fmax(high[k], x);
+				}
+				free(v);
+			}
+			for (int k = 0; k < 2; k++) {
+				printf("PLANT_GROUND (m) %s, %c over its light before, by frame:", names[edit], 'A' + watched[k]);
+				for (int f = 0; f < 24; f++) printf(" %.3f", seen[k][f]);
+				printf("\n");
+				if (!(low[k] > .8 && high[k] < 1.25)) {
+					printf("FAIL (m) %s: %c %.3f to %.3f of its light before (raster %.3f of it)\n", names[edit], 'A' + watched[k], low[k],
+					       high[k], rasterOf[k] / before[k]);
+					failures++;
+				} else printf("PASS (m) %s: %c within %.3f to %.3f of its light before\n", names[edit], 'A' + watched[k], low[k], high[k]);
+			}
+		}
+		pgScene(cells, n, false);
+		publish(g, cells, gp);
+		printf("PLANT_GROUND (m) failures %d\n", failures);
+		pgRasterFree(&r);
+		free(plantAt);
+		pgOn(s, false);
+		mc_gipixel_light_cache(s, 0, 1);
+		return;
 	}
 	failures += pglLampTest(s, g, enc, scene, depth, p, cells, gp);
 	pglNook = true;

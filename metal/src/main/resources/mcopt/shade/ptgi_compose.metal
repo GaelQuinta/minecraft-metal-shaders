@@ -284,9 +284,9 @@ static float3 giPlayerSunLoss(float3 color, float3 replaced, half4 material, GiG
 // deposits fill them on the frame the plant comes into view. Beside a step (a block one high) with a lamp standing on it
 // the plant keeps its raster light (below). Lanes of a SIMD group on one ground read it once. Writes the pooled light
 // (luminance per unit albedo, before exposure) and its weight, the pooled samples over `full` (0 to 1; 0 with no ground or
-// no samples yet: composition keeps the raster's light); no rays. `full` is five times GI_CACHE_FADED: a node unseen for two
-// seconds keeps that many samples of its old mean, so a plant turned back to after that takes its old ground light whole and
-// does not blink to its raster light while the nodes fill again.
+// no samples yet: composition keeps the raster's light) and the ground's key, next frame's memory (below); no rays. `full`
+// is five times GI_CACHE_FADED: a node unseen for two seconds keeps that many samples of its old mean, so a plant turned
+// back to after that takes its old ground light whole and does not blink to its raster light while the nodes fill again.
 static bool giPlantGroundTop(GiGrid cells, int side, float3 local, thread float3 &top, thread uint &key) {
 	int3 c = int3(floor(local));
 	if (any(c < 0) || any(c >= side)) return false;
@@ -321,8 +321,11 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
                             device const uint *cellStorage [[buffer(2)]], constant GiCacheArgs &cache [[buffer(25)]],
                             texture2d<half> material [[texture(0)]], depth2d<float, access::read> depth [[texture(1)]],
                             texture2d<float, access::read> rasterDepth [[texture(2)]],
-                            texture2d<half, access::write> ground [[texture(3)]], uint2 cell [[thread_position_in_grid]]) {
+                            texture2d<half, access::read_write> ground [[texture(3)]], uint2 cell [[thread_position_in_grid]]) {
 	if (any(cell >= uint2(ground.get_width(), ground.get_height()))) return;
+	// (full is negative on frames without the memory: a new image, an emptied table, a history reset)
+	bool remember = full > 0;
+	float whole = abs(full);
 	GiGrid cells = giGrid(cellStorage);
 	uint2 size = uint2(depth.get_width(), depth.get_height());
 	// (the block's four guides in one gather, in raster order)
@@ -347,7 +350,7 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
 			if (simd_is_first()) {
 				float samples;
 				float light = giPlantGroundPool(cache, top, samples);
-				if (samples > 0) read = float2(light, saturate(samples / max(full, 1e-4)));
+				if (samples > 0) read = float2(light, saturate(samples / max(whole, 1e-4)));
 				// Beside a step, a block one high (a full block, a leaf, a model or body cell at the plant's height) with a placed point
 				// light standing on it (the open cell over the step emits: a lantern or a torch on a pot or a block), the step's shadow
 				// covers the ground at the plant's foot while the plant's top rises into the lamp's light over it, as bright as the
@@ -375,7 +378,16 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
 			pending = false;
 		}
 	}
-	ground.write(half4(half(min(result.x, 60000.0)), half(result.y), 0, 0), cell);
+	// The memory of a ground: where this texel read the same ground last frame and its nodes now hold fewer samples than their
+	// whole weight (started anew by a changed lamp within reach or an edit beside them), the missing weight takes last
+	// frame's light, so the plant does not blink to its raster light for a frame. The key (the ground cell's index + 1, under
+	// 96^3 + 1) is kept exactly as two halves of 10 bits.
+	if (remember && key != 0 && result.y < 1) {
+		half4 last = ground.read(cell);
+		if (uint(last.z) == (key & 1023u) && uint(last.w) == (key >> 10) && last.y > 0)
+			result = float2(mix(float(last.x), result.x, result.y), max(result.y, float(last.y)));
+	}
+	ground.write(half4(half(min(result.x, 60000.0)), half(result.y), half(key & 1023u), half(key >> 10)), cell);
 }
 // The plant's colour with its replaceable raster light (ambient, fill and block light: replaced) kept as far as its ground
 // supports it; its sun, its held and moving lights and its own glow are not in replaced and stay. A plant pixel at block light

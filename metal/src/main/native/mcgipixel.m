@@ -4369,22 +4369,26 @@ static bool giPixelPlayerSun(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelP
 void mc_gipixel_plant_ground(GiPixel *s, int on) {
 	if (s) s->plantGroundOn = on != 0;
 }
-// The ground's light under each untraced plant (ptgi_compose.metal gi_plant_ground), into an RG16Float image at half the
+// The ground's light under each untraced plant (ptgi_compose.metal gi_plant_ground), into an RGBA16Float image at half the
 // render size that composition reads (moverBounds[78].w 1): the light cache's on the top the plant stands on (five nodes
-// round its cell's centre) and its weight. Reads the cache (claims and lists nodes for this frame's feed, giCacheFeed) and
+// round its cell's centre) and its weight, and the ground's key (the pass's memory of it next frame). Reads the cache (claims and lists nodes for this frame's feed, giCacheFeed) and
 // traces nothing. Timed with the light cache (GI_TIME_CACHE). False when it did not run, and composition is as without it.
 static bool giPixelPlantGround(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> depth, const GiScene *g) {
 	if (!s->plantGroundOn || !s->plantGroundPipeline || !giCacheFlag(s) || p->settings.y != 0) return false;
 	int w = (s->renderW + 1) / 2, h = (s->renderH + 1) / 2;
+	// (the image holds last frame's light and ground key too, which the pass reads before it writes: the memory of a ground.
+	// A new image, an emptied table or a history reset start without it.)
+	bool remember = s->plantGround && !(s->cache && s->cache->cleared) && !p->control.w;
 	if (!s->plantGround || s->plantGround.width != (NSUInteger)w || s->plantGround.height != (NSUInteger)h) {
 		[s->plantGround release];
-		s->plantGround = giPixelTexture(s, MTLPixelFormatRG16Float, w, h,
+		s->plantGround = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h,
 		                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI plants' ground light");
 		if (!s->plantGround) return false;
+		remember = false;
 	}
 	// (the pooled samples of its five nodes at which their light takes its whole weight: what five nodes unseen for two seconds
-	// keep of their old mean)
-	float full = 5 * GI_CACHE_FADED;
+	// keep of their old mean; negative: no memory this frame)
+	float full = (remember ? 1 : -1) * 5 * GI_CACHE_FADED;
 	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_CACHE, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
 	if (!c) return false;
