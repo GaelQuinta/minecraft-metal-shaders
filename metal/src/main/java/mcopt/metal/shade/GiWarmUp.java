@@ -530,10 +530,10 @@ public final class GiWarmUp {
 			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
 			noticeShown = true;
 			String text = warming && total > 0 && built > 0
-				? String.format(Locale.ROOT, ShadeLang.t("los sombreadores se compilan en segundo plano (%d de %d). Puede haber tirones hasta que estén listos.",
-					"shaders are compiling in the background (%d of %d). Expect some stuttering until they are ready."), built, total)
-				: ShadeLang.t("los sombreadores se compilan en segundo plano. Puede haber tirones hasta que estén listos.",
-					"shaders are compiling in the background. Expect some stuttering until they are ready.");
+				? String.format(Locale.ROOT, ShadeLang.t("los sombreadores se compilan en segundo plano (%d de %d). Puede haber tirones durante el primer minuto o dos.",
+					"shaders are compiling in the background (%d of %d). Expect stuttering for the first minute or two."), built, total)
+				: ShadeLang.t("los sombreadores se compilan en segundo plano. Puede haber tirones durante el primer minuto o dos.",
+					"shaders are compiling in the background. Expect stuttering for the first minute or two.");
 			say(player, text);
 			return;
 		}
