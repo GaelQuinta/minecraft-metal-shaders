@@ -529,7 +529,7 @@ public final class GiWarmUp {
 			if (compilingNs == 0) compilingNs = now;
 			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
 			noticeShown = true;
-			String text = warming && total > 0
+			String text = warming && total > 0 && built > 0
 				? String.format(Locale.ROOT, ShadeLang.t("los sombreadores se compilan en segundo plano (%d de %d). Puede haber tirones hasta que estén listos.",
 					"shaders are compiling in the background (%d of %d). Expect some stuttering until they are ready."), built, total)
 				: ShadeLang.t("los sombreadores se compilan en segundo plano. Puede haber tirones hasta que estén listos.",
