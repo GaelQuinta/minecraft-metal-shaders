@@ -940,26 +940,38 @@ public final class GiWarmUp {
 
 	/**
 	 * With the archive off: the archive files an earlier version wrote in this game directory (mcopt-cache/ptgi/ptgi-*.binarchive,
-	 * up to 1 GiB each) deleted, once a session, on the archive's worker. Only those names, only that folder. Never throws.
+	 * up to 1 GiB each) deleted, once a session, on the archive's worker, with the temporary files of saves that did not end
+	 * (ptgi-*.binarchive.<pid>.tmp, or an older build's ptgi-*.binarchive.tmp; kept while that process runs, as
+	 * mc_gipixel_archive_open does). Only those names, only that folder. Never throws.
 	 */
 	private static void dropArchives() {
 		try (var files = java.nio.file.Files.list(frameSetPath().getParent())) {
-			long[] dropped = new long[2];
+			long[] dropped = new long[3]; // archives, save leftovers, bytes
 			files.filter(f -> {
 				String name = f.getFileName().toString();
-				return name.startsWith("ptgi-") && name.endsWith(".binarchive") && java.nio.file.Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+				if (!name.startsWith("ptgi-") || !java.nio.file.Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false;
+				if (name.endsWith(".binarchive") || name.endsWith(".binarchive.tmp")) return true; // (and an older build's <archive>.tmp)
+				int at = name.lastIndexOf(".binarchive.");
+				if (at < 0 || !name.endsWith(".tmp")) return false;
+				String pid = name.substring(at + ".binarchive.".length(), name.length() - ".tmp".length());
+				try {
+					long p = Long.parseLong(pid);
+					return p > 0 && p != ProcessHandle.current().pid() && ProcessHandle.of(p).isEmpty();
+				} catch (NumberFormatException e) {
+					return false;
+				}
 			}).forEach(f -> {
 				try {
 					long size = java.nio.file.Files.size(f);
 					java.nio.file.Files.delete(f);
-					dropped[0]++;
-					dropped[1] += size;
+					dropped[f.getFileName().toString().endsWith(".tmp") ? 1 : 0]++;
+					dropped[2] += size;
 				} catch (Throwable t) {
 					// (left as it is)
 				}
 			});
-			if (dropped[0] > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s), %.1f MB",
-				ARCHIVE, dropped[0], dropped[1] / 1048576.0));
+			if (dropped[0] + dropped[1] > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s) and %d unfinished save(s), %.1f MB",
+				ARCHIVE, dropped[0], dropped[1], dropped[2] / 1048576.0));
 		} catch (Throwable t) {
 			// (no folder, or it cannot be read: nothing to delete)
 		}
