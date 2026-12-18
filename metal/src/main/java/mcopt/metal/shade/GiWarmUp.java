@@ -27,11 +27,14 @@ import static java.lang.foreign.ValueLayout.*;
 public final class GiWarmUp {
 	static final String KEY = "mcopt.shade.ptgi.test.warmup";
 	/**
-	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), on by
-	 * default: opened in the background at the first compile, written back only when pipelines were added to it, a few seconds
-	 * after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's hash, the GPU and the OS
-	 * build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that cannot be read is
-	 * replaced.
+	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), off by
+	 * default since 18 December 2026: opened in the background at the first compile, written back only when pipelines were
+	 * added to it, a few seconds after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's
+	 * hash, the GPU and the OS build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that
+	 * cannot be read is replaced. Off because every archive given a pipeline leaves a working folder of its size (hundreds of
+	 * MB) in the user's cache (com.apple.gpuarchiver under the Java process's cache folder) that Metal removes neither when
+	 * the archive is released nor when the process exits (macOS 27.2), one or two a session; and Metal's own shader cache
+	 * already keeps the same pipelines. Off, the files an earlier version wrote are deleted (dropArchives).
 	 */
 	static final String ARCHIVE = "mcopt.shade.ptgi.test.archive";
 	/**
@@ -40,7 +43,7 @@ public final class GiWarmUp {
 	 * false: every slot, no gate, as before.
 	 */
 	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
-	private static boolean configured, lowered, titleTried, archiveTried;
+	private static boolean configured, lowered, titleTried, archiveTried, archiveDropped;
 	private static volatile boolean archiveOpen;
 	// A file read this session and not yet written anew (mcgiarchive.h); and whether a warm-up completed its full list
 	private static volatile boolean archiveRead, warmDone;
@@ -591,7 +594,11 @@ public final class GiWarmUp {
 
 	/** Before a preparation or a warm-up: the preparation queue's QoS, utility with the warm-up on (once it changes). */
 	static synchronized void configure() throws Throwable {
-		if (!archiveTried && Live.b(ARCHIVE, true)) openArchive();
+		if (!archiveTried && Live.b(ARCHIVE, false)) openArchive();
+		else if (!archiveTried && !archiveDropped) {
+			archiveDropped = true;
+			ARCHIVE_WORKER.execute(GiWarmUp::dropArchives);
+		}
 		// the first frame's set (mcgihold.h, giFrameSet): these settings, the last session's at them read once
 		int features = features();
 		Native.FRAME_FEATURES.invokeExact(features, ShadeConfig.HDR_FORMAT);
@@ -928,6 +935,33 @@ public final class GiWarmUp {
 			if (r == 0 || detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no binary archive: " + t);
+		}
+	}
+
+	/**
+	 * With the archive off: the archive files an earlier version wrote in this game directory (mcopt-cache/ptgi/ptgi-*.binarchive,
+	 * up to 1 GiB each) deleted, once a session, on the archive's worker. Only those names, only that folder. Never throws.
+	 */
+	private static void dropArchives() {
+		try (var files = java.nio.file.Files.list(frameSetPath().getParent())) {
+			long[] dropped = new long[2];
+			files.filter(f -> {
+				String name = f.getFileName().toString();
+				return name.startsWith("ptgi-") && name.endsWith(".binarchive") && java.nio.file.Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+			}).forEach(f -> {
+				try {
+					long size = java.nio.file.Files.size(f);
+					java.nio.file.Files.delete(f);
+					dropped[0]++;
+					dropped[1] += size;
+				} catch (Throwable t) {
+					// (left as it is)
+				}
+			});
+			if (dropped[0] > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s), %.1f MB",
+				ARCHIVE, dropped[0], dropped[1] / 1048576.0));
+		} catch (Throwable t) {
+			// (no folder, or it cannot be read: nothing to delete)
 		}
 	}
 
