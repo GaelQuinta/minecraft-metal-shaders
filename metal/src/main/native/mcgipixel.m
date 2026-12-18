@@ -200,6 +200,7 @@ typedef struct {
 	id<MTLComputePipelineState> plantGroundPipeline;
 	id<MTLTexture> plantGround;
 	bool plantGroundOn, plantGroundDrawn;
+	simd_int4 plantGroundGrid; // the grid (world corner, side) its image's ground keys (grid-local cell indices) were written in
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
 	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
 	bool playerFeet; // mc_gipixel_player_feet: GI_RAY_PLAYER_FEET
@@ -4377,8 +4378,11 @@ static bool giPixelPlantGround(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixe
 	if (!s->plantGroundOn || !s->plantGroundPipeline || !giCacheFlag(s) || p->settings.y != 0) return false;
 	int w = (s->renderW + 1) / 2, h = (s->renderH + 1) / 2;
 	// (the image holds last frame's light and ground key too, which the pass reads before it writes: the memory of a ground.
-	// A new image, an emptied table or a history reset start without it.)
-	bool remember = s->plantGround && !(s->cache && s->cache->cleared) && !p->control.w;
+	// A new image, an emptied table, a history reset or a moved or grown grid, where a key names another cell, start without
+	// it.)
+	simd_int4 grid = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2], (int32_t)g->params.info[0]};
+	bool remember = s->plantGround && !(s->cache && s->cache->cleared) && !p->control.w && simd_all(s->plantGroundGrid == grid);
+	s->plantGroundGrid = grid;
 	if (!s->plantGround || s->plantGround.width != (NSUInteger)w || s->plantGround.height != (NSUInteger)h) {
 		[s->plantGround release];
 		s->plantGround = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h,

@@ -323,7 +323,7 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
                             texture2d<float, access::read> rasterDepth [[texture(2)]],
                             texture2d<half, access::read_write> ground [[texture(3)]], uint2 cell [[thread_position_in_grid]]) {
 	if (any(cell >= uint2(ground.get_width(), ground.get_height()))) return;
-	// (full is negative on frames without the memory: a new image, an emptied table, a history reset)
+	// (full is negative on frames without the memory: a new image, an emptied table, a history reset, a moved grid)
 	bool remember = full > 0;
 	float whole = abs(full);
 	GiGrid cells = giGrid(cellStorage);
