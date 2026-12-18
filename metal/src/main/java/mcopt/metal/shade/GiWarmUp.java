@@ -549,9 +549,16 @@ public final class GiWarmUp {
 		noticeRun = runId;
 	}
 
+	/**
+	 * The line in the chat, and in the log: the game logs a chat line ("[CHAT]") only when the chat shows it, and with the
+	 * chat hidden (Chat: Hidden, chatVisibility:2) it shows and logs none, this one included.
+	 */
 	private static void say(net.minecraft.client.player.LocalPlayer player, String text) {
-		player.sendSystemMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
-			net.minecraft.network.chat.Component.literal(text)));
+		var line = net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+			net.minecraft.network.chat.Component.literal(text));
+		player.sendSystemMessage(line);
+		boolean hidden = net.minecraft.client.Minecraft.getInstance().options.chatVisibility().get() == net.minecraft.world.entity.player.ChatVisiblity.HIDDEN;
+		System.out.println("[mcopt] PTGI: chat notice" + (hidden ? " (the chat is hidden: not shown)" : "") + ": " + line.getString());
 	}
 
 	// ---- the progress bar at the bottom of the screen (12 December 2026) ---------------------------------------------------
