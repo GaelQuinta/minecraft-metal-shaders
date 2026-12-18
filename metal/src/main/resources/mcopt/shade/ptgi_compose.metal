@@ -287,10 +287,11 @@ static float3 giPlayerSunLoss(float3 color, float3 replaced, half4 material, GiG
 // no samples yet: composition keeps the raster's light) and the ground's key, next frame's memory (below); no rays. `full`
 // is five times GI_CACHE_FADED: a node unseen for two seconds keeps that many samples of its old mean, so a plant turned
 // back to after that takes its old ground light whole and does not blink to its raster light while the nodes fill again.
-static bool giPlantGroundTop(GiGrid cells, int side, float3 local, thread float3 &top, thread uint &key) {
+static bool giPlantGroundTop(GiGrid cells, int side, float3 local, thread float3 &top, thread uint &key, thread int &below) {
 	int3 c = int3(floor(local));
 	if (any(c < 0) || any(c >= side)) return false;
 	for (int k = 0; k <= 3 && c.y >= 0; k++, c.y--) {
+		below = k;
 		float kind = cells[giIndex(uint3(c), uint(side))].albedo.w;
 		if (kind == 0) continue;
 		// (a full block, a leaf, a model or body cell: a slab, farmland, a flower pot. The cell data holds no height for the
@@ -317,6 +318,46 @@ static float giPlantGroundPool(constant GiCacheArgs &cache, float3 top, thread f
 	}
 	return samples > 0 ? dot(sum / samples, GI_CACHE_LUMINANCE) : 0;
 }
+// The ground a plant pixel stands for. The game moves short grass and flowers up to a quarter block from their cell's centre
+// and the wind sways them, so a blade may cross into the column beside, and which pixel leads a 2x2 block moves with the
+// TAA's jitter: over a drop that column has no ground (the raster's light), over a trench a lower one, over a step its top.
+// So the nearer column along x and the nearer along z (half a block away: the offset and the sway together reach about a
+// third of a block past the edge) are candidates beside the pixel's own. A candidate needs an open cell at the pixel's
+// height over its top (the pixel's own column also where the point dips into the top quarter of its ground, as short grass
+// is drawn). The pixel's own column is kept unless it has no such top or a candidate's top is two or more blocks higher (a
+// trench, a drop of two); a block one higher beside a plant (a low wall, a riser) leaves its upper half on its own ground.
+// Without any candidate the pixel's own column is read as before.
+static bool giPlantGroundPick(GiGrid cells, int side, float3 local, thread float3 &top, thread uint &key) {
+	float3 bestTop = 0;
+	uint bestKey = 0;
+	int below = 0;
+	float3 t;
+	uint k = 0;
+	bool own = giPlantGroundTop(cells, side, local, t, k, below), ownFirst = false;
+	if (own && (below >= 1 || fract(local.y) > .75)) {
+		bestTop = t;
+		bestKey = k;
+		ownFirst = true;
+	}
+	float2 f = fract(local.xz);
+	float3 beside[2] = {local + float3(f.x < .5 ? -.5 : .5, 0, 0), local + float3(0, 0, f.y < .5 ? -.5 : .5)};
+	for (uint i = 0; i < 2; i++) {
+		if (all(beside[i] == local)) continue;
+		uint other = 0;
+		if (giPlantGroundTop(cells, side, beside[i], t, other, below) && below >= 1 &&
+		    (bestKey == 0 || t.y >= bestTop.y + (ownFirst ? 1.5 : .5))) {
+			bestTop = t;
+			bestKey = other;
+			ownFirst = false;
+		}
+	}
+	if (bestKey != 0) {
+		top = bestTop;
+		key = bestKey;
+		return true;
+	}
+	return own && giPlantGroundTop(cells, side, local, top, key, below);
+}
 kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant float &full [[buffer(1)]],
                             device const uint *cellStorage [[buffer(2)]], constant GiCacheArgs &cache [[buffer(25)]],
                             texture2d<half> material [[texture(0)]], depth2d<float, access::read> depth [[texture(1)]],
@@ -339,7 +380,7 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
 		if (any(xy >= size) || !giPlantGroundGuide(guides[k], coverage)) continue;
 		float z = depth.read(xy);
 		if (!(z > 0) || abs(rasterDepth.read(xy).x - z) >= 1e-7) continue;
-		giPlantGroundTop(cells, int(p.grid.w), giUnproject(float2(xy) + .5, z, p) - p.grid.xyz, top, key);
+		giPlantGroundPick(cells, int(p.grid.w), giUnproject(float2(xy) + .5, z, p) - p.grid.xyz, top, key);
 	}
 	float2 result = 0;
 	bool pending = key != 0;
