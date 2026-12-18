@@ -1249,7 +1249,11 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	float sunUp = smoothstep(-0.12, 0.0, sd.y);
 	if (sunUp > 0.0 && f.sunColor.w >= 0.0) {
 		float3 sunLight = f.lightDirWorld.w > 0.5 ? f.sunColor.rgb : float3(0.0);
-		float aureole = (shadeHG(cosA, 0.85) - shadeHG(cosA, 0.6)) * 0.35 * f.atmosphere.z * (1.0 - 0.7 * rain);
+		// (#170) f.sunColor.w: this aureole's scale, 1 unless the sun glare's Natural style draws (ShadeFrame.skyAureole: down to
+		// half at 100 %, the light given to the glare's lobes); where the glare can't (the camera in water, lava or powder snow:
+		// shade_flare_vis) the sky keeps it whole
+		float aureoleK = f.flags.y == 0 && !SHADE_CAMERA_UNDERWATER(f) ? f.sunColor.w : 1.0;
+		float aureole = (shadeHG(cosA, 0.85) - shadeHG(cosA, 0.6)) * 0.35 * f.atmosphere.z * (1.0 - 0.7 * rain) * aureoleK;
 		sky += sunLight * max(aureole, 0.0) * above;
 		float rs = L.sunGeom.y;
 		// (2.0.1 opt) skip acos on 99.8% of sky pixels outside the sun disc neighborhood

@@ -122,6 +122,72 @@ public final class ShadePost {
 	// ---- state -----------------------------------------------------------------------------------------------------------
 	private static boolean initialized, failed;
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
+	private static volatile long psoFlareVis; // (#170) the lens flare's lights, once a frame
+	/** (#170) the flare's own pass and its target (half the output's size per axis, ShadeResources 19). */
+	private static volatile long psoFlareDraw; // (#170) built with psoFlareVis, off the render thread
+	private static long flareTex;
+	private static int flareW, flareH;
+	private static final ByteBuffer flareDrawParams = ByteBuffer.allocateDirect(32).order(ByteOrder.LITTLE_ENDIAN);
+	/** (#170) The lens effects' strengths (0..2, 1 = the balanced composition; 0 = that look is skipped). */
+	static final String SUN_GLARE = "mcopt.shade.sunGlare", LENS_GHOSTS = "mcopt.shade.lensGhosts", LENS_RING = "mcopt.shade.lensRing";
+	/** (#170) The sun glare's style: natural (default; shade_post.metal shadeSunGlare) or diffraction (shadeSunStar). */
+	static final String SUN_GLARE_STYLE = "mcopt.shade.sunGlare.style";
+	private static float lens(String key) {
+		return Live.f(key, 0f, 0f, 2f);
+	}
+	private static boolean naturalGlare() {
+		return !"diffraction".equals(Live.s(SUN_GLARE_STYLE, "natural"));
+	}
+
+	/** (#170) A lens effect is on (one of the three keys above 0) and can draw: the lights' kernel and the pass run. */
+	private static boolean flareOn(long depth) {
+		if (depth == 0 || !(lens(SUN_GLARE) > 0f || lens(LENS_GHOSTS) > 0f || lens(LENS_RING) > 0f)) return false;
+		if (psoFlareVis != 0) return true;
+		// built the first time one is switched on, not with the chain: with both pipelines made at start the frame cost
+		// ~0.1-0.2 ms more with all keys at 0 (M1 Max, 2940x1846 at 75 %, lab 471-506; not explained, but gone this way). Built
+		// on the compile pool (ShadeCompile.background), not here: on the render thread the first frame took 73 ms with Metal's
+		// shader cache cold (lab 520). Until both are ready the effects are simply not drawn (the final pass doesn't read their
+		// target); switched off meanwhile, the build still finishes and the pipelines wait for the next time. The library lives as
+		// long as the game, as the pipelines do, so nothing is released under the build.
+		if (!flareFailed && library != 0 && flareBuilding.compareAndSet(false, true)) {
+			long lib = library;
+			Runnable build = () -> {
+				long t0 = System.nanoTime();
+				try {
+					long draw = ShadeRender.pipeline(lib, "shade_fs_vs", "shade_flare_pass", ShadeRender.RG11B10F, ShadeRender.BLEND_NONE);
+					long vis = ShadeRender.computePipeline(lib, "shade_flare_vis");
+					psoFlareDraw = draw;
+					psoFlareVis = vis; // published last: the render thread reads it first (both volatile)
+					ShadeFrame.lensReady = true; // the sky's aureole may give way to the sun glare from the next frame (ShadeFrame.skyAureole)
+					System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: lens effects ready (%.1f ms, %s)",
+						(System.nanoTime() - t0) * 1e-6, Thread.currentThread().getName()));
+				} catch (RuntimeException e) {
+					flareFailed = true;
+					System.out.println("[mcopt] shade: lens flare off: " + e.getMessage());
+				}
+			};
+			if (!ShadeCompile.background(build)) build.run();
+		}
+		return psoFlareVis != 0;
+	}
+	private static volatile boolean flareFailed;
+	private static final java.util.concurrent.atomic.AtomicBoolean flareBuilding = new java.util.concurrent.atomic.AtomicBoolean();
+	private static final int RES_LENS_FLARE = 19;
+	/** (#170) The sun's exposed luminance at its disc for whole reflections and a whole Diffraction glare (they fade in from half
+	 * of it; the moon's is a quarter). */
+	private static final float FLARE_THRESHOLD = 10f;
+	/**
+	 * (#170) The same for the Natural glare. The disc's exposed luminance is ~80 at noon but 6.5-8.5 with the sun 3 degrees up
+	 * (the air reddens and dims it), so at 10 the glare was at 3-15 % there (lab 535, M1 Max, the sun clear and whole); at 5,
+	 * 89 %, and from 5 degrees up whole either way. Its fade still follows the disc's share of sky: rising past a wall it came in
+	 * over ~3 s (0.019 a frame at most), behind leaves it followed the gaps (0.06 a frame at most), no flicker (lab 537).
+	 */
+	private static final float NATURAL_THRESHOLD = 5f;
+	private static final ByteBuffer flareParams = ByteBuffer.allocateDirect(48).order(ByteOrder.LITTLE_ENDIAN);
+	/** (#170) the flare's easing clock and the camera at its last frame (a pause or a teleport starts it afresh). */
+	private static long flareLastNs;
+	private static double flareCamX, flareCamY, flareCamZ;
+	private static final long[] TMP2F = new long[2];
 	/** M3 XDR (mcopt.shade.xdr, dims.ShadeXdr): the final pass with a second target, the highlights' excess above SDR white. */
 	private static long psoFinalXdr, xdrExcess;
 	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean;
@@ -163,7 +229,7 @@ public final class ShadePost {
 	private static long enc;
 	/** Textures waiting for the frames that may still use them to finish: {handle, frame to release at}. */
 	private static final List<long[]> retired = new ArrayList<>();
-	private static final ByteBuffer params = ByteBuffer.allocateDirect(96).order(ByteOrder.LITTLE_ENDIAN);
+	private static final ByteBuffer params = ByteBuffer.allocateDirect(112).order(ByteOrder.LITTLE_ENDIAN);
 	private static boolean loggedDh, loggedBridge;
 	/** This frame's live render size (the TAAU sub-rect of the HDR targets; = width x height without TAAU) and world depth. */
 	private static int liveWidth, liveHeight;
@@ -868,6 +934,11 @@ public final class ShadePost {
 		params.putFloat(vl ? vlAirFloor : 0f).putFloat(edgeFix)
 			.putFloat(airClamp ? airNegCap : (airNegCap > 1f ? -airNegCap : 0f))
 			.putFloat(fullHdr ? mcopt.metal.shade.dims.ShadeXdr.sceneBrightness() : 0f);
+		// l (#170, live, 0 = off as released): x 1 when the lens effects are drawn this frame (shade_flare_pass, its
+		// strengths applied there), y the chromatic aberration's offset at the corners (0.004 uv at 100 %), zw 0
+		params.putFloat(flareOn(depth) ? 1f : 0f)
+			.putFloat(0.004f * Live.f("mcopt.shade.chromaticAberration", 0f, 0f, 2f))
+			.putFloat(0f).putFloat(0f);
 		params.flip();
 		// (v12-opt + 2.0.1c + 2.0.1h) the lean final pass compiles with useTaaDepth=true and airNegCap=1 as constants
 		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && upMode == 1f && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
@@ -893,6 +964,43 @@ public final class ShadePost {
 			}
 			finalTarget = outScaled;
 		}
+		// (#170) the lens flare's sun and moon: where they are on screen and how visible, into ShadeGpu for the final pass
+		if (flareOn(depth)) {
+			// the easing in time, not frames: in over ~110 ms, out over ~45 ms (an exponential's share for this frame's dt)
+			long now = System.nanoTime();
+			double dt = flareLastNs == 0 ? 1.0 : (now - flareLastNs) * 1e-9;
+			double jx = f.cameraX - flareCamX, jy = f.cameraY - flareCamY, jz = f.cameraZ - flareCamZ;
+			boolean reset = dt > 0.25 || jx * jx + jy * jy + jz * jz > 16.0 * 16.0;
+			flareLastNs = now;
+			flareCamX = f.cameraX;
+			flareCamY = f.cameraY;
+			flareCamZ = f.cameraZ;
+			flareParams.clear();
+			// z: the sun's exposed luminance for a whole flare (the moon's a quarter); w: depth is the jittered raster (as r.w bit 2)
+			flareParams.putFloat(liveWidth).putFloat(liveHeight).putFloat(FLARE_THRESHOLD).putFloat(taa != null && VL_UNJITTER ? 1f : 0f);
+			float star = lens(SUN_GLARE), ghosts = lens(LENS_GHOSTS), ring = lens(LENS_RING);
+			boolean natural = naturalGlare();
+			// w: the moon is measured only for its reflections (the sun glare is the sun's only); then the glare's own threshold
+			flareParams.putFloat((float) (1.0 - Math.exp(-dt / 0.11))).putFloat((float) (1.0 - Math.exp(-dt / 0.045))).putFloat(reset ? 1f : 0f)
+				.putFloat(ghosts > 0f || ring > 0f ? 1f : 0f)
+				.putFloat(natural ? NATURAL_THRESHOLD : FLARE_THRESHOLD).putFloat(0f).putFloat(0f).putFloat(0f).flip();
+			TMP2F[0] = scene;
+			TMP2F[1] = depth;
+			ShadeRender.dispatch(enc, psoFlareVis, 1, 1, 1, 1, TMP2F, flareParams, "mcopt shade: lens flare lights");
+			int fw = Math.max(1, (targetW + 1) / 2), fh = Math.max(1, (targetH + 1) / 2);
+			if (flareTex == 0 || fw != flareW || fh != flareH) {
+				retire(flareTex);
+				flareTex = ShadeRender.texture(ShadeRender.RG11B10F, fw, fh, false, "mcopt shade: lens flare");
+				flareW = fw;
+				flareH = fh;
+			}
+			flareDrawParams.clear();
+			flareDrawParams.putFloat((float) targetW / Math.max(1, targetH)).putFloat(1f / Math.max(1, fh)).putFloat(star).putFloat(ghosts)
+				.putFloat(ring).putFloat(natural ? 1f : 0f).putFloat(0f).putFloat(0f).flip();
+			ShadeRender.passPlain(enc, psoFlareDraw, flareTex, ShadeRender.DONT_CARE, null, flareDrawParams, true, "mcopt shade: lens flare");
+			ShadeRender.resource(RES_LENS_FLARE, flareTex);
+		}
+		else flareLastNs = 0; // off this frame: start afresh when it comes back
 		TMP7[0] = scene;
 		TMP7[1] = n > 1 ? bloomAccum[1] : scene;
 		TMP7[2] = depth;
