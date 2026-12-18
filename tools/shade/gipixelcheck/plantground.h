@@ -1437,6 +1437,54 @@ static void plantGroundTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 				} else printf("PASS (m) %s: %c within %.3f to %.3f of its light before\n", names[edit], 'A' + watched[k], low[k], high[k]);
 			}
 		}
+		// A ground that gets no samples after it starts anew (the feed left out, as with a full table or list; E's ground takes
+		// no deposits): E may keep its old light on the first frame only, then must go back towards its raster light, at least
+		// nine tenths of the way by the fifth frame.
+		for (int f = 0; f < 300; f++) pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+		{
+			float *v = pixels(enc, scene);
+			double before = pgMean(v, &r, PG_E, pgAlbedoLum()), way[8];
+			free(v);
+			mc_gipixel_light_cache_tune_passes(0, 1);
+			GiCell *c = cells + giIndex(20, 3, 24, n);
+			for (int k = 0; k < 3; k++) c->albedo[k] = .35f;
+			for (int fc = 0; fc < 6; fc++)
+				for (int k = 0; k < 3; k++) c->faces[fc][k] = .35f;
+			publish(g, cells, gp);
+			printf("PLANT_GROUND (m) nothing fed after E's nodes start anew, E's way to its raster light by frame:");
+			for (int f = 0; f < 8; f++) {
+				pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+				v = pixels(enc, scene);
+				way[f] = (pgMean(v, &r, PG_E, pgAlbedoLum()) - before) / (rasterOf[1] - before);
+				free(v);
+				printf(" %.3f", way[f]);
+			}
+			printf("\n");
+			mc_gipixel_light_cache_tune_passes(0, 0);
+			if (!(way[0] < .1 && way[4] > .9)) {
+				printf("FAIL (m) nothing fed: E %.3f of the way on the first frame, %.3f on the fifth\n", way[0], way[4]);
+				failures++;
+			} else printf("PASS (m) nothing fed: E keeps its light one frame (%.3f), then goes back (%.3f of the way on the fifth)\n", way[0], way[4]);
+		}
+		// The grid moved by a section (the cells the same, so every key names the cell it named, 16 blocks further): the memory must
+		// not be taken. E's ground is new and takes no deposits, so E shows its raster light on that frame.
+		for (int f = 0; f < 300; f++) pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+		{
+			float *v = pixels(enc, scene);
+			double before = pgMean(v, &r, PG_E, pgAlbedoLum());
+			free(v);
+			const int moved[3] = {16, 0, 0}, home[3] = {0, 0, 0};
+			lcPublishAt(g, cells, gp, moved);
+			pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+			v = pixels(enc, scene);
+			double way = (pgMean(v, &r, PG_E, pgAlbedoLum()) - before) / (rasterOf[1] - before);
+			free(v);
+			lcPublishAt(g, cells, gp, home);
+			if (!(way > .9)) {
+				printf("FAIL (m) the grid moved: E %.3f of the way to its raster light, the memory was taken\n", way);
+				failures++;
+			} else printf("PASS (m) the grid moved: the memory is not taken (E %.3f of the way to its raster light)\n", way);
+		}
 		pgScene(cells, n, false);
 		publish(g, cells, gp);
 		pgRasterFree(&r);

@@ -381,13 +381,21 @@ kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant fl
 	// The memory of a ground: where this texel read the same ground last frame and its nodes now hold fewer samples than their
 	// whole weight (started anew by a changed lamp within reach or an edit beside them), the missing weight takes last
 	// frame's light, so the plant does not blink to its raster light for a frame. The key (the ground cell's index + 1, under
-	// 96^3 + 1) is kept exactly as two halves of 10 bits.
+	// 96^3 + 1) is kept exactly as two halves, 10 bits in z and the rest in w, with 1024 added to w where the weight came
+	// from the memory. Held a second frame in a row, the remembered weight halves: the feed's young paths at the end of the
+	// frame a node starts anew give it its whole weight on the next, so a ground that still holds nothing then (a full table,
+	// a feed list over its length) goes back towards its raster light, within a sixteenth of it five frames on.
+	bool remembered = false;
 	if (remember && key != 0 && result.y < 1) {
 		half4 last = ground.read(cell);
-		if (uint(last.z) == (key & 1023u) && uint(last.w) == (key >> 10) && last.y > 0)
-			result = float2(mix(float(last.x), result.x, result.y), max(result.y, float(last.y)));
+		uint high = uint(last.w);
+		float held = float(last.y) * ((high & 1024u) != 0 ? .5 : 1.0);
+		if (uint(last.z) == (key & 1023u) && (high & 1023u) == (key >> 10) && held > result.y) {
+			result = float2((result.x * result.y + float(last.x) * (held - result.y)) / held, held);
+			remembered = true;
+		}
 	}
-	ground.write(half4(half(min(result.x, 60000.0)), half(result.y), half(key & 1023u), half(key >> 10)), cell);
+	ground.write(half4(half(min(result.x, 60000.0)), half(result.y), half(key & 1023u), half((key >> 10) + (remembered ? 1024u : 0u))), cell);
 }
 // The plant's colour with its replaceable raster light (ambient, fill and block light: replaced) kept as far as its ground
 // supports it; its sun, its held and moving lights and its own glow are not in replaced and stay. A plant pixel at block light
