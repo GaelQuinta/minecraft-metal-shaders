@@ -1439,11 +1439,12 @@ static void plantGroundTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 		}
 		pgScene(cells, n, false);
 		publish(g, cells, gp);
-		printf("PLANT_GROUND (m) failures %d\n", failures);
 		pgRasterFree(&r);
 		free(plantAt);
 		pgOn(s, false);
 		mc_gipixel_light_cache(s, 0, 1);
+		check(failures == 0, "(a) to (g) and (m) edits elsewhere");
+		printf("PASS plants' ground with edits elsewhere\n");
 		return;
 	}
 	failures += pglLampTest(s, g, enc, scene, depth, p, cells, gp);

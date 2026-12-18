@@ -319,6 +319,9 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # nodes faded does not blink; a plant beside a step with a lamp on it keeps its light, one beside a bare step reads its
     # ground alone, plants on terraces come within 15% of their traced light. (quick: about half a minute)
     step GI_PLANT_GROUND_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
+    # A lamp sealed in the ground switched on and off, and sealed edits, change no light at the plants: none blinks to its
+    # raster light while the light cache starts its ground's nodes anew (part (m), after (a) to (g)). (quick: about 15 s)
+    step GI_PLANT_GROUND_ONLY=1 GI_PG_EDITS=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"
