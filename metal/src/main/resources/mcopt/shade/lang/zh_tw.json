@@ -144,6 +144,11 @@
   "The glow around the sun, torches and lava.": "太陽、火把和熔岩周圍的光暈。",
   "Vignette": "暗角",
   "Slightly darker image corners.": "畫面四角略微變暗。",
+  "Sun glare": "太陽光暈",
+  "Sun glare style": "太陽光暈樣式",
+  "Diffraction": "繞射",
+  "Chromatic aberration": "色差",
+  "Splits red and blue slightly toward the image's edges, like a real lens. 0% = off.": "像真實鏡頭一樣，在畫面邊緣讓紅色和藍色略微分離。0% = 關閉。",
   "Sharpening": "銳化",
   "Sharpens the image after anti-aliasing.": "抗鋸齒之後銳化畫面。",
   "Anti-aliasing": "抗鋸齒",
@@ -1027,5 +1032,12 @@
   "Profile 16": "預設 16",
   "Profile 17": "預設 17",
   "Profile 18": "預設 18",
-  "Profile 19": "預設 19"
+  "Profile 19": "預設 19",
+  "Lens effects": "鏡頭效果",
+  "Light spreading around the sun, as in a photo. 0% = off.": "太陽周圍散開的光，就像照片中一樣。0% = 關閉。",
+  "Natural: broad soft beams in several directions. Diffraction: thin rays, like a camera's sunstar.": "自然：向多個方向散開的柔和寬光束。繞射：細光芒，就像相機的星芒。",
+  "Lens reflections": "鏡頭反光",
+  "Coloured reflections inside the camera when looking toward the sun or the moon. 0% = off.": "朝向太陽或月亮時，鏡頭內部產生的彩色反光。0% = 關閉。",
+  "Optical ring": "光學光環",
+  "A large, faint ring of light the camera draws when looking toward the sun or the moon. 0% = off.": "朝向太陽或月亮時，鏡頭產生的一個淡淡的大光環。0% = 關閉。"
 }

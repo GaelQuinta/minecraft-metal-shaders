@@ -178,7 +178,236 @@ fragment half4 shade_bloom_up(ShadeFsOut in [[stage_in]], texture2d<half> level 
 // a (godrays v3): x > 0 the volumetric light's air mode (vl.metal: the shadows take the haze's sunlit glow out of the air, so its
 // light is negative on surfaces too): the floor of a surface's light it may leave (share; the sky keeps 0.55), y (FT2.7) its edge
 // fix bits (audit idx 47: 1 read at the haze edge's keys, 2 the fallbacks' negative part uncapped), zw 0
-struct ShadeFinalParams { float4 p; float4 q; float4 v; float4 r; float4 x; float4 a; };
+// l (#170, all 0 = off, as released): x 1 when the lens effects drew this frame (ShadeResources.lensFlare, drawn by
+// shade_flare_pass from the lights shade_flare_vis put in ShadeGpu, the strengths already in), y the chromatic aberration's
+// offset at the corners (uv; mcopt.shade.chromaticAberration), zw 0
+struct ShadeFinalParams { float4 p; float4 q; float4 v; float4 r; float4 x; float4 a; float4 l; };
+
+// (#170) The lens effects, three looks on three keys drawn by one pass (shade_flare_pass): the ghosts (mcopt.shade.lensGhosts),
+// the sun's (and, dimmer, the moon's) reflections in a row on the line from the light through the screen's centre, as a
+// camera's lens elements reflect it; the optical ring (mcopt.shade.lensRing), one large faint ring among them; the sun glare
+// (mcopt.shade.sunGlare), the light spreading around the sun as in a photo, in two styles (mcopt.shade.sunGlare.style):
+// Natural, broad soft lobes, and Diffraction, a diaphragm's thin rays.
+// All are shares of the light's brightness at its disc, measured once a frame by shade_flare_vis (a sun behind a hill, a
+// cloud or under water is not bright there, and they fade with it), tinted partly by the light's own colour. Original.
+// Composed in linear HDR after the bloom, before the grade and the tonemap (shadeFinalScene).
+//
+// Each ghost has its own optics, in three families (a photo's ghosts are neither all solid discs nor all soft blurs):
+// filled (a soft body, continuous falloff), hollow (an almost clear inside, light gathered at a soft rim) and hybrid (a weak
+// body, a slightly stronger rim). Tables:
+// A: position on the line (1 = the light, 0 = the centre), radius (screen heights), weight, where a hard-edged disc's soft
+//    edge starts (share of the radius);
+// B: rim (a soft brighter edge), hexagon (0 round .. 1 a six-bladed aperture, softened), blur (0 the soft-edged disc .. 1 a
+//    bell with no edge at all: (1 - d^2)^2), dip (0 an even body .. 1 a clear middle, light rising toward the edge).
+// The weights keep the brightness per area close (a small ghost with a large weight is a near-opaque dot that draws the eye
+// before the sun does), and the larger a ghost the fainter (the first design's weight for the small ones, 0.8 for the
+// medium, 0.6 for the large, the ring 0.4: at the first design's strength the large ghost and the ring led the picture).
+// These are twice the weights first tuned: played in game, 200 % of both was the look wanted, so it is now 100 %.
+constant float4 SHADE_FLARE_A[6] = {float4(0.45, 0.035, 0.05, 0.3), float4(-0.25, 0.06, 0.04, 0.55), float4(-0.6, 0.025, 0.02, 0.4),
+                                    float4(-0.95, 0.12, 0.027, 0.75), float4(-1.35, 0.05, 0.036, 0.5), float4(1.6, 0.15, 0.021, 0.8)};
+constant float4 SHADE_FLARE_B[6] = {float4(0.0, 0.0, 0.7, 0.0),   // filled: warm, small, diffuse, near the light
+                                    float4(0.25, 0.0, 0.2, 0.55), // hybrid: weak body, soft rim
+                                    float4(0.0, 0.0, 0.5, 0.0),   // filled: small, faint
+                                    float4(0.5, 0.0, 0.0, 0.92),  // hollow: clear inside, a faint rim
+                                    float4(0.2, 1.0, 0.3, 0.35),  // hybrid, hexagonal (the diaphragm's shape)
+                                    float4(0.45, 0.0, 0.0, 0.85)};// hollow, large, beyond the light
+// each ghost's own colour (the coatings'): kept more than the light's (35 %), so a sunset's flare is warm without the ghosts
+// all turning the same orange
+constant float3 SHADE_FLARE_TINT[6] = {float3(1.0, 0.78, 0.45), float3(0.5, 0.95, 0.75), float3(1.0, 0.95, 0.45), float3(0.6, 0.85, 1.0),
+                                       float3(1.0, 0.6, 0.75), float3(0.75, 0.65, 1.0)};
+// a colour of the light's (luminance 1) mixed into a tint, the tint's brightness kept: colour, not energy
+static float3 shadeFlareTint(float3 tint, float3 col, float share) {
+	float3 tc = tint * mix(float3(1.0), col, share);
+	return tc * (shadeLuma(tint) / max(shadeLuma(tc), 1e-3));
+}
+// The ghosts and the ring of a light at uv s, each times its strength (0 = not evaluated). col: the light's colour, luminance 1
+// (shade_flare_vis).
+static float3 shadeFlareFrom(float2 uv, float2 s, float aspect, float3 col, float ghosts, float ring) {
+	float2 a = float2(aspect, 1.0), c = float2(0.5);
+	float3 sum = float3(0.0);
+	// all the ghosts lie on the line through the light and the centre: a pixel farther from it than the largest ghost's
+	// reach (0.16 x 1.16, its rim and a hexagon's corners) skips them all (most of the screen)
+	float2 ld = (s - c) * a, pc = (uv - c) * a;
+	float ll = dot(ld, ld);
+	float2 perp = ll > 1e-8 ? pc - ld * (dot(pc, ld) / ll) : pc;
+	// a light near the centre stacks every ghost on the crosshair: they fade to 18 % there, whole again 0.15 away
+	float centre = mix(0.18, 1.0, smoothstep(0.0, 0.15, sqrt(ll)));
+	const float cInf = 0.35;
+	if (ghosts > 0.0 && dot(perp, perp) < 0.035) {
+		for (int k = 0; k < 6; k++) {
+			float4 A = SHADE_FLARE_A[k];
+			float4 B = SHADE_FLARE_B[k];
+			float2 q = (uv - (c + (s - c) * A.x)) * a;
+			float r2 = dot(q, q), rr = A.y * A.y;
+			if (r2 >= 1.35 * rr) continue;
+			float d = sqrt(r2) / A.y;
+			if (B.y > 0.0) {
+				// a hexagon's distance (its apothem at 0.93 of the radius: about a circle's area), blended in
+				float3 h = abs(float3(q.x, dot(q, float2(0.5, 0.8660254)), dot(q, float2(-0.5, 0.8660254))));
+				d = mix(d, max(h.x, max(h.y, h.z)) / (0.93 * A.y), 0.85 * B.y);
+			}
+			float t = saturate(1.0 - d * d);
+			float disc = 1.0 - smoothstep(A.w, 1.0, d);
+			float e = mix(disc, t * t, B.z) * (1.0 - B.w + B.w * saturate(d * d));
+			e += B.x * smoothstep(0.78, 0.94, d) * (1.0 - smoothstep(0.94, 1.06, d));
+			sum += shadeFlareTint(SHADE_FLARE_TINT[k], col, cInf) * (A.z * e * centre * ghosts);
+		}
+	}
+	// the ring: 0.3 screen heights around a point beyond the centre, thin, its red and blue a little apart at the edge (the
+	// channels mostly overlap, or it is a rainbow)
+	if (ring <= 0.0) return sum;
+	const float R = 0.3;
+	float2 rq = (uv - (c + (s - c) * -0.7)) * a;
+	float rd = length(rq);
+	if (abs(rd - R) < 0.05) {
+		float3 x = (rd - R * float3(1.008, 1.0, 0.992)) / (0.035 * R);
+		float3 rr = saturate(1.0 - x * x);
+		sum += rr * rr * (0.0072 * centre * ring) * shadeFlareTint(float3(1.0, 0.95, 0.9), col, cInf);
+	}
+	return sum;
+}
+// (#170) Diffraction, the sun glare's second style (mcopt.shade.sunGlare.style diffraction): rays from the diaphragm's 8 blades
+// (an even count gives as many rays), fixed on the screen
+// (the lens doesn't turn with the view), and 8 fainter ones between them, each of its own length, width and strength (hashes
+// of its index), only within 0.35 screen heights of the sun (one atan2 per pixel there). Each ray is a core and a glow
+// around it, both sharing the ray's distance and angle. Along the ray (u: 0 at the sun, 1 at its end): the core
+// (1 - (u/e)^2)^4 is gone at e = 0.8..0.95 of the length (82 % at a fifth, 42 % at two fifths, 10 % at three; flat where it
+// ends, no step); the glow (1 - u)^2 (1 + u) runs the whole length (77 / 50 / 26 / 7 %, flat at the tip) and narrows to 3/8
+// of its width at the sun, so the end dissolves into soft light instead of thinning to a needle or ending in a blob. Across:
+// the core (1 - x^2)^2, never thinner than 0.75 of a texel of the pass (thinner, a line breaks into steps and crawls: it keeps
+// that width and dims by what it lost); the glow 1/(1 + x^2)^2 (a lens spike's long soft tail), 4x the core's width, cut to
+// nothing halfway to the next ray (one ray per layer is evaluated). The core near the light's white, the glow in its colour
+// (warm at sunset, near neutral at noon). Brightest when the sun is partly hidden by blocks (the depth's sky share 0.2..0.8
+// around it: leaves, a ridge), as a camera shows a small bright source's star. texel: one texel of the pass (screen heights).
+static float3 shadeSunStar(float2 uv, float2 s, float aspect, float3 col, float sky, float texel) {
+	float2 q = (uv - s) * float2(aspect, 1.0);
+	float r2 = dot(q, q);
+	const float RS = 0.35;
+	if (r2 >= RS * RS) return float3(0.0);
+	float r = sqrt(r2);
+	float phi = (atan2(q.y, q.x) + 0.21) * (8.0 / 6.2831853); // 0.21 rad: off the screen's axes
+	float star = 0.0, glow = 0.0;
+	for (int layer = 0; layer < 2; layer++) {
+		float ph = phi + 0.5 * float(layer);
+		float idx = floor(ph + 0.5);
+		float f = ph - idx;                                     // -0.5..0.5 between two rays
+		float h = fract((idx + 3.0 * float(layer)) * 0.6180339 + 0.31); // each ray's own length and strength (golden-ratio steps)
+		float len = RS * (layer == 0 ? mix(0.45, 1.0, h) : mix(0.25, 0.5, h));
+		float perp = r * abs(f) * (6.2831853 / 8.0);            // distance from the ray's line (screen heights)
+		float t = saturate(1.0 - r / len), u = 1.0 - t;
+		// the primary rays 0.6, the secondary 0.125 (0.25 of a primary's strength, then half)
+		float amp = mix(0.6, 1.0, fract(h * 7.31)) * (layer == 0 ? 0.6 : 0.125);
+		float base = (layer == 0 ? 0.0036 : 0.0024) * 1.5 * mix(0.85, 1.15, fract(h * 3.71));
+		float wc = base * (0.25 + 0.75 * t);
+		float wE = max(wc, 0.75 * texel);
+		float a = perp / wE;
+		float across = saturate(1.0 - a * a);
+		float uc = u / mix(0.8, 0.95, fract(h * 5.13));
+		float cf = saturate(1.0 - uc * uc);
+		cf *= cf;
+		star += across * across * cf * cf * amp * (wc / wE);
+		float b = perp / (base * 4.0 * (0.6 + t));
+		float side = 1.0 - 4.0 * f * f;
+		float g1 = 1.0 / (1.0 + b * b);
+		glow += g1 * g1 * side * side * t * t * (1.0 + u) * amp;
+	}
+	float core = saturate(1.0 - r / 0.025);
+	float partial = 1.0 + 0.5 * saturate(4.0 * sky * (1.0 - sky)); // up to 1.5x around half hidden
+	float3 rc = mix(float3(1.0), col, saturate(r / 0.08) * 0.4);
+	return (rc * (0.54 * star + 0.15 * core * core) + col * (0.108 * glow)) * partial;
+}
+// (#170) Natural, the sun glare's default style: seven broad positive lobes around a white core, as a photo's glare spreads
+// light in a few irregular directions with no single ray to pick out (rounds 8-10 of #170: soft diffraction, a harmonic glow
+// and a hybrid were tried and dropped). Each lobe has its own direction (fixed on the screen: the lens's, not the sky's),
+// width (the angular profile's full width at half maximum, a von Mises bump exp(k (cos - 1)): positive, smooth, never 0, so
+// between two lobes the light only thins and never reads as a dark wedge), strength, reach and radial falloff
+// (exp(-(r / R)^q)). A lobe is wider near the sun (by 1 + 0.3 exp(-r / 0.05)) and merges into the core there. An aureole a
+// little wider than the disc softens the disc's edge. No radial base under the lobes: over a lit cloud it washed them out.
+// The lobes in the sun's colour pushed warmer (colour^1.5, luminance kept: orange at sunset, near neutral at noon; 1.7 and 2
+// turned the low sun red and tinted lit clouds beige), the core near white.
+// No atan2 and no cosine per lobe: cos(phi - lobe) is the dot product of the pixel's unit direction from the sun with the
+// lobe's (kGlareN[i].xy); the lobe's 1 - cos(w / 2) is its series x^2 / 2 (1 - x^2 / 12 (1 - x^2 / 30)) (the half width x
+// reaches 0.39 rad at the sun: off by under 1e-6), so kap is the table's ln2 / (x0^2 / 2) over the widening squared times
+// 1 + y + y^2 (y the series' correction, under 0.013); the radial falloff (r / R)^q is exp2(q (log2 r - log2 R)) with log2 r
+// once per pixel, and the angular and radial factors share one exp. At the sun's centre the direction has no meaning: within
+// 0.012 screen heights (inside the disc) each lobe blends to its mean over the angle (kGlareN[i + 7].w, at the centre's
+// width), so the glare is round and continuous there. Against the first form (atan2, a cosine per lobe; a numpy port):
+// 3e-5 at most outside 0.012, the same energy; in game the two pictures differ by the shot-to-shot noise, and Natural costs
+// what Diffraction does (+0.147 against +0.156 ms over off, M1 Max, 2940x1846 at 75 %, lab 531).
+constant float4 kGlareN[14] = { // [i]: cos, sin of the direction, strength, log2 of the reach (screen heights); [i + 7]: ln2 / (x0^2 / 2), x0^2, falloff q, angular mean
+	float4(0.990268, -0.139173, 1.00, -1.473931), float4(0.798636, 0.601815, 0.55, -1.921390), float4(-0.500000, 0.866025, 0.85, -1.293359),
+	float4(-0.965926, 0.258819, 0.60, -1.795859), float4(-0.819152, -0.573576, 0.95, -1.573467), float4(-0.258819, -0.965926, 0.50, -2.058894),
+	float4(0.500000, -0.866025, 0.75, -1.380822),
+	float4(20.2264, 0.068539, 1.15, 0.11601), float4(56.1844, 0.024674, 1.30, 0.06933), float4(15.7472, 0.088034, 1.00, 0.13172),
+	float4(37.6110, 0.036859, 1.25, 0.08483), float4(23.2191, 0.059705, 1.10, 0.10819), float4(71.1084, 0.019496, 1.35, 0.06160),
+	float4(17.7771, 0.077982, 1.05, 0.12385) };
+static float3 shadeSunGlare(float2 uv, float2 s, float aspect, float3 col, float sky) {
+	float2 q = (uv - s) * float2(aspect, 1.0);
+	float r2 = dot(q, q);
+	if (r2 >= 0.6 * 0.6) return float3(0.0);
+	float r = sqrt(r2);
+	float2 dn = q / max(r, 1e-6);
+	float win = saturate(1.0 - r / 0.6);
+	win *= win;
+	float widen = 1.0 + 0.3 * exp(-r / 0.05);
+	float w2 = widen * widen, iw2 = 1.0 / w2;
+	float lr = log2(max(r, 1e-6));
+	float t = saturate(r * (1.0 / 0.012));
+	float lob = 0.0;
+	for (int i = 0; i < 7; i++) {
+		float4 A = kGlareN[i], B = kGlareN[i + 7];
+		float x2 = min(B.y * w2, 2.4674011); // (w / 2)^2, the width at most pi
+		float y = x2 * (1.0 / 12.0) * (1.0 - x2 * (1.0 / 30.0));
+		float kap = B.x * iw2 * (1.0 + y + y * y);
+		float rad = exp2(B.z * (lr - A.w));
+		float a = kap * (dot(dn, A.xy) - 1.0);
+		lob += A.z * (t >= 1.0 ? exp(a - rad) : mix(B.w, exp(a), t) * exp(-rad));
+	}
+	lob *= win;
+	float c1 = 1.0 + r2 * (1.0 / (0.025 * 0.025));
+	float core = 1.0 / (c1 * sqrt(c1));
+	float a1 = 1.0 + r2 * (1.0 / (0.045 * 0.045));
+	float aure = 1.0 / (a1 * a1);
+	float partial = 1.0 + 0.5 * saturate(4.0 * sky * (1.0 - sky));
+	float3 cw = max(col, 1e-3);
+	cw *= sqrt(cw); // col^1.5
+	cw /= max(shadeLuma(cw), 1e-3);
+	float3 cc = mix(float3(1.0), cw, saturate(r / 0.06));
+	// 0.18: the lobes' strength with the sky's aureole at half (ShadeFrame SUN_COLOR.w): at 100 % the light around the sun is
+	// the sky's as it was, given to the lobes (lab 535: the rings 9-18 degrees off the sun within -5..+3 of 255 of off)
+	return (cc * (0.3 * core + 0.25 * aure) + cw * (0.18 * lob)) * partial;
+}
+// g.sunAtCamera / g.moonAtCamera (shade_flare_vis, this frame): x visibility (the reflections'), y exposed luminance at the
+// disc, zw its uv; g.sh[0] / sh[1]: the sun's / moon's colour (luminance 1), g.sh[2].x the sky's share around the sun, y the
+// sun glare's own visibility (its style's threshold). The gain puts 100 % of each at the balanced composition. The glare is the
+// sun's only (the moon is too faint for one to show). star / ghosts / ring: the three looks' strengths (0 = skipped; uniform
+// for the pass); natural: the glare's style (true Natural, false Diffraction).
+static float3 shadeLensFlare(constant ShadeGpu &g, float2 uv, float aspect, float texel, float star, float ghosts, float ring, bool natural) {
+	const float gain = 0.06;
+	float3 sum = float3(0.0);
+	bool refl = ghosts > 0.0 || ring > 0.0;
+	float2 s = g.sunAtCamera.zw;
+	if (refl && g.sunAtCamera.x > 0.0)
+		sum += shadeFlareFrom(uv, s, aspect, g.sh[0].rgb, ghosts, ring) * (g.sunAtCamera.x * g.sunAtCamera.y * gain);
+	if (star > 0.0 && g.sh[2].y > 0.0) {
+		float3 c = g.sh[0].rgb;
+		float3 v = natural ? shadeSunGlare(uv, s, aspect, c, g.sh[2].x) : shadeSunStar(uv, s, aspect, c, g.sh[2].x, texel);
+		sum += v * (g.sh[2].y * g.sunAtCamera.y * gain * star);
+	}
+	if (refl && g.moonAtCamera.x > 0.0)
+		sum += shadeFlareFrom(uv, g.moonAtCamera.zw, aspect, g.sh[1].rgb, ghosts, ring) * (g.moonAtCamera.x * g.moonAtCamera.y * gain);
+	return sum;
+}
+
+// (#170) The flare's own pass, at half the output's size per axis (ShadePost, before the final pass, which adds it with one
+// bilinear read): its ghosts are soft, and evaluated in the final pass they cost 0.2-0.4 ms at 2940x1846 on an M1 Max (that
+// pass's few threads in flight hide little of the extra work), against the 0.03 ms the work itself is. p.a: x the output's
+// aspect, y one texel of this pass in screen heights, z the sun glare's strength, w the ghosts'; p.b: x the ring's, y the sun
+// glare's style (1 Natural, 0 Diffraction), zw 0.
+struct ShadeFlarePassParams { float4 a; float4 b; };
+fragment half4 shade_flare_pass(ShadeFsOut in [[stage_in]], constant ShadeFlarePassParams &p [[buffer(0)]], constant ShadeGpu &g [[buffer(18)]]) {
+	return half4(half3(min(shadeLensFlare(g, in.uv, p.a.x, p.a.y, p.a.z, p.a.w, p.b.x, p.b.y > 0.5), 60000.0)), 1.0h);
+}
 
 // Contrast-limited sharpen of the resolved TAAU history (original; was the TAAU module's output pass, folded in here: one
 // full-resolution pass less): an unsharp mask from the 4-neighbour cross, weaker where the local contrast is already high,
@@ -589,13 +818,14 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		float dist = length(shadeWorldFromDepth(in.uv, d, f));
 		sp = uint2(clamp(int2(px) + int2(round(shadeShimmer(in.uv, dist, f, sr.milkyWay))), int2(0), int2(scene.get_width(), scene.get_height()) - 1));
 	}
-	half3 c0;
+	half3 c0, cRaw;
 	if (LEAN) { // (v12-opt) a nearest sample at the texel's centre: the same texel, no address maths (shadeSharpen<LEAN>)
 		constexpr sampler pxc(coord::pixel, filter::nearest, address::clamp_to_edge);
 		c0 = scene.sample(pxc, float2(sp) + 0.5).rgb;
 	} else {
 		c0 = scene.read(sp).rgb;
 	}
+	cRaw = c0;
 	if (P.r.z > 0.0) {
 		half amount = half(P.r.z);
 		if (d > 0.0 && L.dt.z > 0.0) {
@@ -606,6 +836,16 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		}
 		bool noShift = !(dims && (L.tier.y & SHADE_FEATURE_SHIMMER) != 0 && shadeDimKind(L) == 1);
 		c0 = shadeSharpen<LEAN>(scene, sp, c0, amount, noShift);
+	}
+	if (P.l.y > 0.0) {
+		// (#170) chromatic aberration: red read a little farther from the centre, blue a little nearer, by the square of the
+		// distance (none in the middle, P.l.y uv at the corners); green stays the pixel itself
+		float2 ssz = float2(scene.get_width(), scene.get_height());
+		float2 suv = (float2(sp) + 0.5) / ssz, cd = suv - 0.5;
+		float2 off = cd * (P.l.y * 2.0 * dot(cd, cd));
+		// (the sharpen's own change is kept on the moved channels: none of them loses the output sharpening)
+		c0.r += scene.sample(shadeLinearClamp, suv + off).r - cRaw.r;
+		c0.b += scene.sample(shadeLinearClamp, suv - off).b - cRaw.b;
 	}
 	float3 c = float3(c0);
 	float3 T = float3(1.0);
@@ -813,6 +1053,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		}
 		c = mix(c, b, saturate(m));
 	}
+	// (#170) the lens flare, on top of the bloom (light the lens itself scatters: neither the haze nor the bloom's weights apply)
+	if (P.l.x > 0.0) c += float3(sr.lensFlare.sample(shadeLinearClamp, in.uv).rgb) * P.l.x; // drawn by shade_flare_pass
 	// (fantasy style, magic) The glowing mist: light that lives in the AIR between the camera and this pixel. It is added
 	// here, once per pixel, after the haze has already fogged the surface (the mist's glow is on top of the air the haze drew)
 	// and before the grade (which then shapes it like the rest of the image). It reads no surface normal or block face: it
@@ -1043,6 +1285,137 @@ kernel void shade_histogram(texture2d<half> src [[texture(0)]], device ShadeGpu 
 		uint v = atomic_load_explicit(&bins[lid], memory_order_relaxed);
 		if (v != 0) atomic_fetch_add_explicit((device atomic_uint *)&g.histogram[lid], v, memory_order_relaxed);
 	}
+}
+
+// (#170) The lens effects' lights, once a frame before the final pass (one thread; the final pass only reads
+// the result: a read of the same point in every pixel stalled each SIMD group on the texture, +0.35 ms at 1440p). For the sun
+// and the moon: where the disc is on screen, how much of it is sky (empty depth: leaves or a fence edge in front fade the
+// flare instead of switching it, and a lantern, lava or a lit wall drawn where a hidden light sits is bright but not sky), and
+// how bright the scene is there (exposed) and its colour. Clouds are not in the depth: their dimming of the disc is what hides
+// the light behind them. Blocks that write depth hide it too, glass included (a known limit). The visibility and the colour
+// ease toward the new values, in time (not frames): in over ~110 ms, out over ~45 ms, so jitter and swaying leaves don't
+// flicker it and a light that disappears goes quickly; the position never lags (the ghosts stay on the light while the camera
+// turns). The colour only follows a light bright enough to show it (a hidden one keeps its last).
+// p0: xy the live render size of depth, z the sun's luminance for a full flare (the moon's is a quarter), w 1 when depth is
+// this frame's jittered raster (TAAU; the scene point of resolved uv s is at s + jitter / 2 there, as in the final pass).
+// p1: x the easing's share this frame when rising, y when falling, z 1 = start afresh (first frame, a pause, a teleport).
+// The disc is sampled where it is, whatever the render scale and the FOV: 25 taps over the projected disc of angular radius
+// discR (1 at the centre, 8 at 0.447 and 16 at 0.825 of the radius: the centres of equal areas; turned 0.2 rad so a block's
+// straight edge crosses them one at a time), each the 2x2 depth texels around it, taps outside the frame skipped. Measured
+// offline against a dense reference (lab tool of #170, synthetic edges, occluders, openings, swaying leaves; 720..1440 rows,
+// FOV 70/90): mean error 0.02..0.05 of the disc's area, against 0.24..0.71 for the first design's 5x5 texels at the centre
+// (which saw a sixth to a third of the radius, and changed with the render scale). The brightness is the scene's at the taps,
+// see below: the disc's own light wherever it shows, so the sky share is the only thing that counts the cover (a leaf's dark
+// texels don't dim it a second time; a cloud in front, which the depth can't see, does).
+// thr: the exposed luminance for the whole reflections (x); thrG: the sun glare's own (glareVis, eased in and out the same way:
+// Natural's disc is dimmer at a low sun, see ShadePost NATURAL_THRESHOLD).
+static float4 shadeFlareLight(texture2d<half> scene, depth2d<float> depth, float3 dir, float thr, float thrG, float4 p0, float4 p1, float4 prev,
+                              thread float4 &col, thread float &skyOut, thread float &glareVis, constant ShadeFrame &f,
+                              constant ShadeLook &L, float discR) {
+	bool reset = p1.z > 0.5;
+	float4 clip = f.viewProj * float4(dir, 0.0);
+	// behind the camera or below the horizon: off at once, the glare with the reflections (left as it was, it came back at its
+	// old strength when the light re-entered the frame while the reflections faded in)
+	if (dir.y < -0.05 || clip.w <= 1e-4) {
+		glareVis = 0.0;
+		return float4(0.0);
+	}
+	float2 s = (clip.xy / clip.w - f.jitter.xy) * 0.5 + 0.5; // the resolved image's position; GL row order (shade_fs_vs)
+	float vis = 0.0, vg = 0.0, y = 0.0;
+	if (all(s >= 0.0) && all(s <= 1.0)) {
+		float2 dsize = p0.x > 0.0 ? p0.xy : float2(depth.get_width(), depth.get_height());
+		float2 ds = (p0.w > 0.5 ? s + 0.5 * f.jitter.xy : s) * dsize;
+		constexpr sampler lin(filter::linear, address::clamp_to_edge);
+		float sky = 0.0;
+		float3 rgb = float3(0.0);
+		// the disc's radius in depth texels: a direction discR off dir, projected
+		float3 side = normalize(abs(dir.y) < 0.99 ? cross(dir, float3(0.0, 1.0, 0.0)) : cross(dir, float3(1.0, 0.0, 0.0)));
+		float4 c2 = f.viewProj * float4(normalize(dir + side * tan(discR)), 0.0);
+		float2 s2 = (c2.xy / max(c2.w, 1e-4) - f.jitter.xy) * 0.5 + 0.5;
+		float R = max(length((s2 - s) * dsize), 1.0);
+		// each tap gathers the 2x2 texels around it (100 depth samples for 25 reads: half the noise under foliage)
+		constexpr sampler pt(coord::normalized, filter::nearest, address::clamp_to_edge);
+		float2 inv = 1.0 / float2(depth.get_width(), depth.get_height());
+		// the sky's disc darkens toward its limb (shade_m2: I = 1 - u (1 - mu) - v (1 - mu)^2), so the brightness is read where it
+		// is steady: the taps of the centre and the inner ring that are wholly sky (a tap half on a leaf or a ridge would mix
+		// its colour in), divided by the limb's darkening there; the outer ring's only when the disc's edge alone shows. How
+		// much of the disc shows is the sky share alone (applied once). Taps outside the frame count for neither: the frame's
+		// edge already fades the flare out (Minecraft's own sun texture, user4.y, has no limb)
+		bool limb = L.user4.y < 0.5;
+		float3 cIn = float3(0.0), cOut = float3(0.0), cAny = float3(0.0);
+		float nIn = 0.0, nOut = 0.0, nAny = 0.0, inFrame = 0.0;
+		for (int i = 0; i < 25; i++) {
+			float rad = i == 0 ? 0.0 : i < 9 ? 0.447 : 0.825;
+			float ang = 0.2 + (i < 9 ? float(i - 1) * (6.2831853 / 8.0) : (float(i - 9) + 0.5) * (6.2831853 / 16.0));
+			float2 o = R * rad * float2(cos(ang), sin(ang));
+			float2 t = ds + o;
+			if (any(t < 1.0) || any(t > dsize - 1.0)) continue;
+			inFrame += 1.0;
+			float4 d4 = depth.gather(pt, t * inv);
+			float open = dot(float4(d4 <= 0.0), float4(0.25));
+			if (open > 0.0) {
+				sky += open;
+				float m1 = 1.0 - sqrt(1.0 - rad * rad);
+				float3 I = limb ? 1.0 - float3(0.40, 0.55, 0.70) * m1 - float3(0.25, 0.20, 0.12) * (m1 * m1) : float3(1.0);
+				float3 c = float3(scene.sample(lin, s + o / dsize, level(0.0)).rgb);
+				c /= I;
+				if (open > 0.99) {
+					if (i < 9) { cIn += c; nIn += 1.0; } else { cOut += c; nOut += 1.0; }
+				}
+				cAny += c * open;
+				nAny += open;
+			}
+		}
+		rgb = nIn > 0.0 ? cIn / nIn : nOut > 0.0 ? cOut / nOut : cAny / max(nAny, 1e-4);
+		sky /= max(inFrame, 1.0); // the share of the taps in the frame
+		skyOut = reset ? sky : mix(skyOut, sky, sky > skyOut ? p1.x : p1.y); // the star's partial-cover response
+		sky = smoothstep(0.3, 0.9, sky);
+		y = shadeLuma(rgb);
+		float2 e = min(s, 1.0 - s); // fades in from half the threshold to twice it, and out toward the frame's edge
+		float seen = sky * smoothstep(0.0, 0.08, min(e.x, e.y));
+		vis = seen * smoothstep(0.5 * thr, 2.0 * thr, y);
+		vg = seen * smoothstep(0.5 * thrG, 2.0 * thrG, y);
+		if (y > 0.5 * min(thr, thrG) && sky > 0.5) {
+			float3 cn = clamp(rgb / max(y, 1e-4), 0.0, 3.0);
+			col.rgb = reset || col.w < 0.5 ? cn : mix(col.rgb, cn, p1.x);
+			col.w = 1.0;
+		}
+	}
+	float pv = reset ? vis : clamp(prev.x, 0.0, 1.0);
+	vis = mix(pv, vis, vis > pv ? p1.x : p1.y);
+	float pg = reset ? vg : clamp(glareVis, 0.0, 1.0);
+	vg = mix(pg, vg, vg > pg ? p1.x : p1.y);
+	glareVis = vg < 0.002 ? 0.0 : vg;
+	if (col.w < 0.5) col = float4(1.0, 1.0, 1.0, 1.0);
+	// every look is scaled by y: with no tap open (the disc wholly covered for a frame, or the light out of the frame) the last
+	// lit brightness is kept, so the looks fade out with vis instead of vanishing that frame
+	if (y <= 0.0 && !reset) y = prev.y;
+	return float4(vis < 0.002 ? 0.0 : vis, min(y, 100.0), s);
+}
+struct ShadeFlareVisParams { float4 p0; float4 p1; float4 p2; };
+// P.p1.w: 1 when the moon is measured (the ghosts or the ring are on: the sun glare is the sun's only). P.p2.x: the sun glare's
+// threshold (its style's), yzw 0.
+// g.sh[2]: x the sky's share around the sun (eased: the sun glare's partial-cover response), y the sun glare's visibility, zw 0.
+kernel void shade_flare_vis(texture2d<half> scene [[texture(0)]], depth2d<float> depth [[texture(1)]],
+                            constant ShadeFlareVisParams &P [[buffer(0)]], constant ShadeFrame &f [[buffer(16)]],
+                            constant ShadeLook &L [[buffer(17)]], device ShadeGpu &g [[buffer(18)]], uint id [[thread_position_in_grid]]) {
+	if (id != 0) return;
+	// the Overworld's air only: in powder snow or lava the final pass paints the medium over the scene, and under water the
+	// surface's own refraction and fog are the look
+	bool on = f.flags.x == SHADE_DIM_OVERWORLD && f.flags.y == 0 && !SHADE_CAMERA_UNDERWATER(f);
+	bool reset = P.p1.z > 0.5;
+	float4 cs = reset ? float4(0.0) : g.sh[0], cm = reset ? float4(0.0) : g.sh[1];
+	float skyS = g.sh[2].x, skyM = 0.0, glareS = reset ? 0.0 : g.sh[2].y, glareM = 0.0;
+	float sunR = L.sunGeom.y > 0.0 ? L.sunGeom.y : SHADE_SUN_RADIUS, moonR = L.sunGeom.z > 0.0 ? L.sunGeom.z : SHADE_SUN_RADIUS;
+	g.sunAtCamera = on ? shadeFlareLight(scene, depth, f.sunDirWorld.xyz, P.p0.z, P.p2.x, P.p0, P.p1, g.sunAtCamera, cs, skyS, glareS, f, L, sunR)
+		: float4(0.0);
+	if (!on) glareS = 0.0;
+	g.moonAtCamera = on && P.p1.w > 0.5
+		? shadeFlareLight(scene, depth, f.moonDirWorld.xyz, 0.25 * P.p0.z, 0.25 * P.p0.z, P.p0, P.p1, g.moonAtCamera, cm, skyM, glareM, f, L, moonR)
+		: float4(0.0);
+	g.sh[0] = cs;
+	g.sh[1] = cm;
+	g.sh[2] = float4(skyS, glareS, 0.0, 0.0);
 }
 
 kernel void shade_exposure(device ShadeGpu &g [[buffer(18)]], constant ShadeLook &L [[buffer(17)]], uint id [[thread_position_in_grid]]) {
