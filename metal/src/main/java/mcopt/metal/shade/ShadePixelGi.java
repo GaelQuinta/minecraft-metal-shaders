@@ -65,6 +65,8 @@ public final class ShadePixelGi {
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)),
 			BOUNCE_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_bounce_scale").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			PLANT_GROUND = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_plant_ground").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
 			RESOLVE = function("mc_gipixel_resolve", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG),
@@ -427,6 +429,11 @@ public final class ShadePixelGi {
 	// trace grid's texels that trace bounce each frame, 100 (off, the default), 50, 25, 11 or 6; read live. A change keeps the
 	// lighting history.
 	static final String BOUNCE_SCALE = "mcopt.shade.ptgi.test.bounceScale";
+	// Plants the trace leaves out (Grass and flowers off) keep their raster light only as far as the traced light of the
+	// ground they stand on supports it, read from the light cache (gi_plant_ground, PTGI_ISOLATION.md, test switches): on by
+	// default, read live, no option on the page. Only with the light cache; it changes composition alone, so a toggle keeps
+	// the lighting history.
+	static final String PLANT_GROUND = "mcopt.shade.ptgi.test.plantGround";
 
 	/** The bounce lattice's share in percent (100: off). */
 	static int bounceScale() {
@@ -820,6 +827,7 @@ public final class ShadePixelGi {
 			Native.LAMP_EDIT_REACH.invokeExact(state, Live.b(LAMP_EDIT_REACH, true) ? 1 : 0);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
+			Native.PLANT_GROUND.invokeExact(state, Live.b(PLANT_GROUND, true) && !Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 1 : 0);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);

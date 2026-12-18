@@ -270,6 +270,126 @@ static float3 giPlayerSunLoss(float3 color, float3 replaced, half4 material, GiG
 	float3 full = float3(material.rgb) * p.sun.rgb * (shape * exposure);
 	return min(max(color - replaced, 0.0), full) * (1 - visibility);
 }
+// mcopt.shade.ptgi.test.plantGround (on by default; mcgipixel.m giPixelPlantGround): with Grass and flowers off the trace
+// leaves crossed plants out, and their raster light (vanilla's flood fill, which lights a bush behind a wall as brightly as
+// one beside the lamp) stood out against the traced ground at night. A plant keeps its raster light only as far as the traced
+// light of the ground it stands on supports it, by giFallbackKeep's rule (the fallback bodies'): raster colour kept, never
+// brighter than the raster. This pass finds that ground for every texel of half the render size that holds a plant: from the
+// first plant pixel of its 2x2 block (giPlantGroundGuide), down from the pixel's cell through open cells, at most three, to the
+// first cell with a top (giPlantGroundTop), and reads the light cache on that top, normal up, at the cell's centre and a
+// quarter block from it along x and z: five nodes (giCacheNodeLight: each claimed and listed, so the feed lights it even
+// where the plant hides the ground), their samples pooled (each node's mean weighted by its samples). The cell's centre, not
+// the pixel's own point: the plant takes one share however it sways or spans cells, as the raster lights it flat. The four
+// beside the centre lie between the crossed quads, where the ground is seen more often than under them: the trace's own
+// deposits fill them on the frame the plant comes into view. Beside a step (a block one high) with a lamp standing on it
+// the plant keeps its raster light (below). Lanes of a SIMD group on one ground read it once. Writes the pooled light
+// (luminance per unit albedo, before exposure) and its weight, the pooled samples over `full` (0 to 1; 0 with no ground or
+// no samples yet: composition keeps the raster's light); no rays. `full` is five times GI_CACHE_FADED: a node unseen for two
+// seconds keeps that many samples of its old mean, so a plant turned back to after that takes its old ground light whole and
+// does not blink to its raster light while the nodes fill again.
+static bool giPlantGroundTop(GiGrid cells, int side, float3 local, thread float3 &top, thread uint &key) {
+	int3 c = int3(floor(local));
+	if (any(c < 0) || any(c >= side)) return false;
+	for (int k = 0; k <= 3 && c.y >= 0; k++, c.y--) {
+		float kind = cells[giIndex(uint3(c), uint(side))].albedo.w;
+		if (kind == 0) continue;
+		// (a full block, a leaf, a model or body cell: a slab, farmland, a flower pot. The cell data holds no height for the
+		// last, so its top is taken at the cell's; a node a sixteenth or two above a lower top is lit almost alike. A fluid or a
+		// cell not loaded yet is no ground.)
+		if (kind < 1 || kind > 3) return false;
+		top = float3(c) + float3(.5, 1, .5);
+		key = giIndex(uint3(c), uint(side)) + 1;
+		return true;
+	}
+	return false;
+}
+// The light of the five nodes round a cell's top centre (the centre and a quarter block from it along x and z), each claimed
+// and listed, pooled by their samples (luminance per unit albedo); samples their sum.
+static float giPlantGroundPool(constant GiCacheArgs &cache, float3 top, thread float &samples) {
+	const float2 around[5] = {float2(0), float2(.25, 0), float2(-.25, 0), float2(0, .25), float2(0, -.25)};
+	float3 sum = 0;
+	samples = 0;
+	for (uint k = 0; k < 5; k++) {
+		float count;
+		float3 light = giCacheNodeLight(cache, top + float3(around[k].x, 0, around[k].y), float3(0, 1, 0), count);
+		sum += light * count;
+		samples += count;
+	}
+	return samples > 0 ? dot(sum / samples, GI_CACHE_LUMINANCE) : 0;
+}
+kernel void gi_plant_ground(constant GiPixelParams &p [[buffer(0)]], constant float &full [[buffer(1)]],
+                            device const uint *cellStorage [[buffer(2)]], constant GiCacheArgs &cache [[buffer(25)]],
+                            texture2d<half> material [[texture(0)]], depth2d<float, access::read> depth [[texture(1)]],
+                            texture2d<float, access::read> rasterDepth [[texture(2)]],
+                            texture2d<half, access::write> ground [[texture(3)]], uint2 cell [[thread_position_in_grid]]) {
+	if (any(cell >= uint2(ground.get_width(), ground.get_height()))) return;
+	GiGrid cells = giGrid(cellStorage);
+	uint2 size = uint2(depth.get_width(), depth.get_height());
+	// (the block's four guides in one gather, in raster order)
+	constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+	half4 guides = material.gather(nearest, (float2(2 * cell) + 1) / float2(size), int2(0), component::w).wzxy;
+	float3 top = 0;
+	uint key = 0;
+	for (uint k = 0; k < 4 && key == 0; k++) {
+		uint2 xy = 2 * cell + uint2(k & 1u, k >> 1);
+		float coverage;
+		if (any(xy >= size) || !giPlantGroundGuide(guides[k], coverage)) continue;
+		float z = depth.read(xy);
+		if (!(z > 0) || abs(rasterDepth.read(xy).x - z) >= 1e-7) continue;
+		giPlantGroundTop(cells, int(p.grid.w), giUnproject(float2(xy) + .5, z, p) - p.grid.xyz, top, key);
+	}
+	float2 result = 0;
+	bool pending = key != 0;
+	while (pending) {
+		uint leader = simd_broadcast_first(key);
+		if (key == leader) {
+			float2 read = 0;
+			if (simd_is_first()) {
+				float samples;
+				float light = giPlantGroundPool(cache, top, samples);
+				if (samples > 0) read = float2(light, saturate(samples / max(full, 1e-4)));
+				// Beside a step, a block one high (a full block, a leaf, a model or body cell at the plant's height) with a placed point
+				// light standing on it (the open cell over the step emits: a lantern or a torch on a pot or a block), the step's shadow
+				// covers the ground at the plant's foot while the plant's top rises into the lamp's light over it, as bright as the
+				// raster has it (a bush beside a pot with a lamp on it): the plant keeps its raster light whole, as a plant at block
+				// light 14 or 15 does in composition. A step with nothing on it, lit or not, changes nothing (a flower beside a stone
+				// block whose top a lamp elsewhere lights stays in the block's shadow); nor does a lamp hanging higher over a step, or
+				// one on a block two high (limits).
+				if (samples > 0) {
+					int side = int(p.grid.w);
+					int3 c = int3(floor(top - float3(.5, 1, .5)));
+					const int2 beside[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+					bool lit = false;
+					for (uint k = 0; k < 4 && !lit; k++) {
+						int3 q = c + int3(beside[k].x, 0, beside[k].y);
+						if (any(q < 0) || any(q + int3(0, 2, 0) >= side)) continue;
+						float k0 = cells[giIndex(uint3(q), uint(side))].albedo.w, k1 = cells[giIndex(uint3(q + int3(0, 1, 0)), uint(side))].albedo.w;
+						device const GiCell &over = cells[giIndex(uint3(q + int3(0, 2, 0)), uint(side))];
+						lit = k0 >= 1 && k0 <= 3 && k1 >= 1 && k1 <= 3 && over.albedo.w == 0 && any(over.emission.rgb > 0);
+					}
+					// (a support far over three quarters: composition keeps the raster light whole)
+					if (lit) read.x = 60000;
+				}
+			}
+			result = simd_broadcast_first(read);
+			pending = false;
+		}
+	}
+	ground.write(half4(half(min(result.x, 60000.0)), half(result.y), 0, 0), cell);
+}
+// The plant's colour with its replaceable raster light (ambient, fill and block light: replaced) kept as far as its ground
+// supports it; its sun, its held and moving lights and its own glow are not in replaced and stay. A plant pixel at block light
+// 14 or 15 (an emissive layer, a firefly bush's or an open eyeblossom's glow, which the game lights at 15; lit cave vines, or
+// a plant beside a level-15 light) keeps its raster light: that light is its own, or the lamp is next to it.
+static float3 giPlantGroundLight(float3 color, half4 replaced, half4 material, half4 ground, float coverage, float exposure) {
+	float share = float(ground.g);
+	if (!(share > 0) || replaced.a >= .9h) return color;
+	const float3 luminance = float3(.2126, .7152, .0722);
+	float raster = dot(max(float3(replaced.rgb), 0.0) / max(float3(material.rgb), .01), luminance);
+	if (!(raster > 1e-8)) return color;
+	float keep = giFallbackKeep(float(ground.r) * exposure / raster);
+	return max(color - float3(replaced.rgb) * (coverage * share * (1 - keep)), 0.0);
+}
 fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPixelParams &p [[buffer(0)]],
                                  constant float *gpu [[buffer(1)]], device const uint *cellStorage [[buffer(2)]],
                                  device const GiFarCell *farCells [[buffer(3)]], constant GiFarParams &far [[buffer(4)]],
@@ -287,6 +407,7 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
                                  texture2d<half, access::read> highlights [[texture(11), function_constant(giHighlights)]],
                                  texture2d<half, access::read> upscaledLight [[texture(12), function_constant(giUpscaledOn)]],
                                  texture2d<half, access::read> playerSun [[texture(13)]],
+                                 texture2d<half, access::read> plantGround [[texture(14)]],
                                  device const GiDetail *details [[buffer(6), function_constant(GI_MATERIALS)]],
                                  device const uint *texels [[buffer(7), function_constant(GI_MATERIALS)]]) {
 	GiGrid cells = giGrid(cellStorage);
@@ -300,6 +421,19 @@ fragment GiComposed gi_pixel_compose(GiFullscreen in [[stage_in]], constant GiPi
 		if (seen < 1) color = max(color - giPlayerSunLoss(color, float3(replaced.read(xy).rgb), mat, guide, seen, gpu[44], p), 0.0);
 	}
 	float z = depth.read(xy);
+	// A plant the trace leaves out (gi_plant_ground ran: moverBounds[78].w 1), faded out over the near cube's last blocks as a
+	// traced receiver is (edgeFade). No other decoder reads its guide, so the rest of this pass leaves its colour as it is.
+	float plantCoverage;
+	if (p.moverBounds[78].w > 0 && p.settings.y == 0 && giPlantGroundGuide(mat.a, plantCoverage) && z > 0 &&
+	    abs(rasterDepth.read(xy).x - z) < 1e-7) {
+		float edgeFade = as_type<float>(far.info.w);
+		if (edgeFade > 0) {
+			float3 inner = giUnproject(float2(xy) + .5, z, p) - p.grid.xyz, edge = min(inner, p.grid.w - inner);
+			plantCoverage *= smoothstep(0.0, min(edgeFade, .25 * p.grid.w), min3(edge.x, edge.y, edge.z));
+		}
+		uint2 at = min(xy / 2, uint2(plantGround.get_width(), plantGround.get_height()) - 1);
+		color = giPlantGroundLight(color, replaced.read(xy), mat, plantGround.read(at), plantCoverage, gpu[44]);
+	}
 	float3 irradiance = 0, emission = 0, lampCave = 1;
 	bool fallbackFace = false;
 	float total = 0;

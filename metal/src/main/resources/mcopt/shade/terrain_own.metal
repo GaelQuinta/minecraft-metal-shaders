@@ -545,7 +545,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			float3 moving = float3(heldAlbedo) * dynamicLight;
 			radiance += moving;
 #if defined(MCOPT_GI) && defined(SO_GI_RECEIVER)
-			if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0) gi->replaced += moving;
+			// (not on an untraced plant: its held light stays the raster's)
+			if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0 && (!thin || (uint(sl.giControl.y) & 8u) != 0)) gi->replaced += moving;
 #endif
 		}
 #endif
@@ -1416,8 +1417,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SO_GI_RECEIVER
 	SoGiReceiver guide = {};
 	float weight = 0.0;
+	// (crossed plants: traced with giControl.y bit 3, else a guide of their own for mcopt.shade.ptgi.test.plantGround)
 	if (SO_GI && sl.giControl.z > 0.5 && (!dims || netherLit || endLit) &&
-		(!thin || (SO_CUTOUT_PASS && (uint(sl.giControl.y) & 8u) != 0)) && debug == 0 &&
+		(!thin || SO_CUTOUT_PASS) && debug == 0 &&
 		shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - sl.giScene.xyz;
 		float3 edge = min(local, sl.giScene.w - local);
@@ -1772,7 +1774,8 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
-		half geometry = thin		? giPackPlantGuide(float3(n))
+		bool tracedPlant = (uint(sl.giControl.y) & 8u) != 0;
+		half geometry = thin		? (tracedPlant ? giPackPlantGuide(float3(n)) : giPackPlantGroundGuide(weight))
 						: guide.far ? giPackFarGuide(n, weight, foliage)
 									: giPackGuide(n, weight, foliage);
 		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? (guide.rough > 0.0h ? giPackRoughGuide(n, weight, float(guide.rough))
@@ -1783,7 +1786,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		out.rasterDepth = in.fragCoord.z;
 		out.replaced = half4(half3(clamp(guide.replaced * (ex * transmission), -60000.0, 60000.0)),
 							 guide.mirror ? guide.mirrorNormal
-							 : thin		  ? half(weight)
+							 : thin		  ? (tracedPlant ? half(weight) : blockLight)
 										  : half(min(guide.emissionRatio, 60000.0)));
 	}
 #endif
