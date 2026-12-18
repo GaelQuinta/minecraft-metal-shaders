@@ -758,6 +758,8 @@
   "%d shaders failed to build (see the log)": "%d 個著色器建置失敗（見記錄）",
   "ready": "就緒",
   "shaders ready": "著色器就緒",
+  "shaders are compiling in the background (%d of %d). Expect some stuttering until they are ready.": "著色器正在背景編譯（%d / %d）。完成之前可能會出現卡頓。",
+  "shaders are compiling in the background. Expect some stuttering until they are ready.": "著色器正在背景編譯。完成之前可能會出現卡頓。",
   "preparing the tracer": "正在準備追蹤器",
   "preparing the scene": "正在準備場景",
   "not traced here": "此處不追蹤",

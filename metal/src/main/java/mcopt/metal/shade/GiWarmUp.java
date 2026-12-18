@@ -320,6 +320,11 @@ public final class GiWarmUp {
 	public static void worldLeft() {
 		firstWorldNs = startUpNs = screenClosedNs = 0;
 		timelineSaid = false;
+		synchronized (GiWarmUp.class) { // (the compile notice watched for again)
+			noticeOpen = true;
+			noticeShown = false;
+			compilingNs = idleNs = 0;
+		}
 		NOT_TRACED.clear();
 	}
 
@@ -482,6 +487,71 @@ public final class GiWarmUp {
 			mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
 				net.minecraft.network.chat.Component.literal(debugPart())));
 		}
+		try {
+			notice(mc.player);
+		} catch (Throwable t) {
+			// (no notice)
+		}
+	}
+
+	// ---- the chat notice while shaders compile in a world just joined (18 December 2026) ---------------------------------
+	/**
+	 * A chat line when a world is joined while path tracing's shaders are still compiling (default true, read live): the
+	 * warm-up running, the tracer's preparation, or builds the frames asked for, for over a second (with Metal's cache warm
+	 * all of it ends in milliseconds and nothing is said); "shaders ready" once nothing has compiled and traced light has
+	 * been on screen for two seconds. Once per world joined (a dimension change is not a join), and again only for a warm-up
+	 * started after that, as for settings changed in play.
+	 */
+	static final String NOTICE = "mcopt.shade.ptgi.compileNotice";
+	/** Whether the notice is watched for (a world joined, or a new warm-up), and whether it was said; the last run settled. */
+	private static boolean noticeOpen = true, noticeShown;
+	private static long noticeRun = -1, compilingNs, idleNs;
+
+	/** worldFrame, render thread: the notice, then its ready line, said at most once each per join or new warm-up. */
+	private static void notice(net.minecraft.client.player.LocalPlayer player) {
+		if (!Live.b(NOTICE, true)) return;
+		boolean warming = running && !stopping;
+		if (!noticeOpen) {
+			if (!warming || runId == noticeRun) return;
+			noticeOpen = true;
+			noticeShown = false;
+			compilingNs = idleNs = 0;
+		}
+		if (failed() || ShadePathGi.failed()) { // (the action bar says the failure)
+			noticeOpen = false;
+			noticeRun = runId;
+			return;
+		}
+		long now = System.nanoTime();
+		int[] n = warming ? null : needed();
+		if (warming || !ShadePixelGi.tracerReady() || n[1] > n[0]) {
+			idleNs = 0;
+			if (compilingNs == 0) compilingNs = now;
+			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
+			noticeShown = true;
+			String text = warming && total > 0
+				? String.format(Locale.ROOT, ShadeLang.t("los sombreadores se compilan en segundo plano (%d de %d). Puede haber tirones hasta que estén listos.",
+					"shaders are compiling in the background (%d of %d). Expect some stuttering until they are ready."), built, total)
+				: ShadeLang.t("los sombreadores se compilan en segundo plano. Puede haber tirones hasta que estén listos.",
+					"shaders are compiling in the background. Expect some stuttering until they are ready.");
+			say(player, text);
+			return;
+		}
+		compilingNs = 0;
+		if (!tracedRecently()) {
+			idleNs = 0;
+			return;
+		}
+		if (idleNs == 0) idleNs = now;
+		if (now - idleNs < 2_000_000_000L) return;
+		if (noticeShown) say(player, ShadeLang.t("sombreadores listos", "shaders ready"));
+		noticeOpen = false;
+		noticeRun = runId;
+	}
+
+	private static void say(net.minecraft.client.player.LocalPlayer player, String text) {
+		player.sendSystemMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+			net.minecraft.network.chat.Component.literal(text)));
 	}
 
 	// ---- the progress bar at the bottom of the screen (12 December 2026) ---------------------------------------------------
