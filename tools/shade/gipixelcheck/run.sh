@@ -313,6 +313,12 @@ if [ -z "${GI_TIMING_ONLY:-}" ]; then
     # settled tile refreshes on a traced frame within 34 frames, and every lattice offset takes its share (quick: seconds).
     step GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=m GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     step --long --full GI_LIGHT_CACHE_ONLY=1 GI_LIGHT_CACHE_PARTS=d GI_TIMING_ONLY=1 GI_HEIGHT=600 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 960 compute 2
+    # Plants the trace leaves out take their ground's light from the cache (mcopt.shade.ptgi.test.plantGround; plantground.h): a
+    # plant in a lamp's shadow goes dark like its ground, one beside the lamp keeps its light, an emissive layer and a hanging
+    # plant are unchanged, the switch off changes no frame, an empty cache flashes nothing, a plant turned back to after its
+    # nodes faded does not blink; a plant beside a step with a lamp on it keeps its light, one beside a bare step reads its
+    # ground alone, plants on terraces come within 15% of their traced light. (quick: about half a minute)
+    step GI_PLANT_GROUND_ONLY=1 GI_TIMING_ONLY=1 GI_HEIGHT=300 "$OUT/check" "$ROOT/metal/src/main/resources/mcopt/shade" 480 compute 2
     # The GI textures the water and glass shader reads reach it: mc_water_bind binds each where terrain_own.metal declares
     # it, and no other native binder (they bind after it on every shaded encoder) sets a fragment texture at those slots.
     step sh "$HERE/slots.sh" "$ROOT"

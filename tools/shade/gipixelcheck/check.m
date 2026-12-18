@@ -600,6 +600,7 @@ static void mc_gipixel_reflection_actors(GiPixel *s, int on) { (void)s; (void)on
 #include "youngcompare.h"
 #include "lookcost.h"
 #include "lightcache.h"
+#include "plantground.h"
 // min() alone stores a NaN path sample at the 60000 ceiling, where the temporal history
 // would hold it. A non-finite channel must contribute no light; finite ones keep the clamp.
 static void checkStoredRadiance(Ctx *ctx, NSString *source) {
@@ -1338,6 +1339,10 @@ int main(int argc, char **argv) {
 		}
 		if (getenv("GI_PLAYER_POOL_ONLY")) {
 			checkPlayerPool(s, g, &enc, scene, depth, p, cells, &gp);
+			return 0;
+		}
+		if (getenv("GI_PLANT_GROUND_ONLY") || getenv("GI_PLANT_GROUND_HASH") || getenv("GI_PLANT_GROUND_COST")) {
+			plantGroundTest(s, g, &enc, scene, depth, p, cells, &gp);
 			return 0;
 		}
 		if (getenv("GI_LIGHT_CACHE_ONLY") || getenv("GI_LIGHT_CACHE_HASH")) {
