@@ -1181,6 +1181,202 @@ static int pgtTerraces(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, i
 	pglLampTotal = 0; // (the lamp on a block's lamps are drawn again when next asked for)
 	return failures;
 }
+// (n) Blades over the column beside (pgnEdges; GI_PLANT_GROUND_ONLY=edges alone): plants drawn with the game's offset (a
+// quarter block towards x, as vanilla moves short grass and flowers) and swaying (their tops sheared by up to GI_PG_SWAY of a
+// block, default 0.1, over a 40-frame cycle), under the TAA's jitter (32 phases), so that blades cross into the column beside
+// and which pixel leads each 2x2 block moves from frame to frame. P at a ledge (the column beside drops four blocks), Q at a
+// shore (the column beside is a trench two deep, its bed lit like the ground), S beside a block with a lamp on it (its blades
+// over the open ground on the far side), T on open ground (the same offset and sway, no edge). Each plant's raster light is
+// 0.1 per unit albedo. Over 64 frames after 300 settled: each plant's light per frame against its light held still without
+// the jitter, the largest change from one frame to the next, the share of its pixels over three times that light and the
+// share whose light doubles or halves from one frame to the next. With GI_PG_EDGES_ASSERT=1 a plant may change by at most a
+// tenth between frames and at most 0.5% of its pixels may double or halve. GI_PG_SHIFT sets the offset (0: none).
+enum { PGN_P, PGN_Q, PGN_S, PGN_T, PGN_PLANTS };
+static const PgPlant pgnPlants[PGN_PLANTS] = {{{19, 5, 12}, 1, 10.f / 15, 0}, {{19, 5, 18}, 1, 10.f / 15, 0}, {{12, 5, 15}, 1, 10.f / 15, 0},
+                                              {{15, 5, 21}, 1, 10.f / 15, 0}};
+// One plant's crossed quads moved by `shift` (x, z) at its foot and sheared by `sway` (x, z) at its top, hit by o + t d
+// with t in [t0, t1): the nearest t, or -1.
+static double pgnQuads(const int cell[3], double top, const double shift[2], const double sway[2], const double o[3], const double d[3],
+                       double t0, double t1) {
+	double cx = cell[0] + .5 + shift[0], cz = cell[2] + .5 + shift[1], best = -1;
+	for (int q = 0; q < 2; q++) {
+		double nx = 1, nz = q ? 1 : -1;
+		// nx (x - cx - sway.x h / top) + nz (z - cz - sway.z h / top) = 0, h = y - cell.y
+		double a = nx * (d[0] - sway[0] * d[1] / top) + nz * (d[2] - sway[1] * d[1] / top);
+		double b = nx * (o[0] - cx - sway[0] * (o[1] - cell[1]) / top) + nz * (o[2] - cz - sway[1] * (o[1] - cell[1]) / top);
+		if (fabs(a) < 1e-12) continue;
+		double t = -b / a;
+		if (t < t0 || t >= t1) continue;
+		double y = o[1] + t * d[1] - cell[1], x = o[0] + t * d[0] - cx - sway[0] * y / top;
+		if (fabs(x) > .45 || y < 0 || y > top) continue;
+		if (best < 0 || t < best) best = t;
+	}
+	return best;
+}
+// The raster with the plants moved and swayed: the terrain as pgRaster draws it (no plants), then each plant's quads
+// tested on every pixel in front of the terrain.
+static void pgnRaster(PgRaster *r, const GiCell *cells, int n, const int8_t *none, const GiPixelParams *p, simd_float4x4 viewProj, int w,
+                      int h, double lr, const double sway[2]) {
+	pgRaster(r, cells, n, none, pgnPlants, p, viewProj, w, h, (float)lr, NULL);
+	float eye[3];
+	wrEye(p, eye);
+	const double shift[2] = {getenv("GI_PG_SHIFT") ? atof(getenv("GI_PG_SHIFT")) : .25, 0};
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			int i = y * w + x;
+			float q[3];
+			wrUnproject(p, x + .5f, y + .5f, .5f, q);
+			double o[3], d[3], len = 0;
+			for (int k = 0; k < 3; k++) {
+				d[k] = q[k] - eye[k];
+				len += d[k] * d[k];
+			}
+			len = sqrt(len);
+			for (int k = 0; k < 3; k++) {
+				d[k] /= len;
+				o[k] = eye[k] - p->grid[k];
+			}
+			int cell[3];
+			double normal[3], near;
+			double t = wrWalk(cells, n, o, d, 1e9, cell, normal, &near), best = -1;
+			int id = -1;
+			for (int k = 0; k < PGN_PLANTS; k++) {
+				double hit = pgnQuads(pgnPlants[k].cell, .9, shift, sway, o, d, 0, t >= 0 ? t : 1e9);
+				if (hit >= 0 && (best < 0 || hit < best)) {
+					best = hit;
+					id = k;
+				}
+			}
+			if (id < 0) continue;
+			simd_float4 world = {eye[0] + d[0] * best, eye[1] + d[1] * best, eye[2] + d[2] * best, 1};
+			simd_float4 clip = simd_mul(viewProj, world);
+			r->depth[i] = clip.z / clip.w;
+			r->plant[i] = (int8_t)id;
+			uint16_t guide = (uint16_t)(0x6e00u + 511u);
+			for (int k = 0; k < 3; k++) {
+				float light = pgAlbedo[k] * pgTorch[k] * (float)lr;
+				r->material[4 * i + k] = (_Float16)pgAlbedo[k];
+				r->replaced[4 * i + k] = (_Float16)light;
+				r->base[4 * i + k] = (_Float16)light;
+			}
+			memcpy(r->material + 4 * i + 3, &guide, sizeof guide);
+			r->replaced[4 * i + 3] = (_Float16)pgnPlants[id].blockLight;
+		}
+}
+static int pgnEdges(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
+                    GiParams *gp) {
+	int n = gp->info[0], w = (int)scene.width, h = (int)scene.height;
+	memset(cells, 0, (size_t)n * n * n * sizeof(*cells));
+	for (int z = 0; z < n; z++)
+		for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++) {
+				GiCell *c = cells + giIndex(x, y, z, n);
+				// the ledge: x 20 and up, z 8 to 15, down to y 0; the trench: x 20 to 21, z 16 to 21, bed y 2; the block at 11, 5, 15
+				bool pit = x >= 20 && z >= 8 && z <= 15 && y >= 1, trench = x >= 20 && x <= 21 && z >= 16 && z <= 21 && y >= 3;
+				bool solid = (y <= 4 && !pit && !trench) || (x == 11 && y == 5 && z == 15);
+				c->sky[0] = solid ? 0 : 1;
+				if (!solid) continue;
+				for (int k = 0; k < 3; k++) c->albedo[k] = .35f;
+				c->albedo[3] = 1;
+				for (int f = 0; f < 6; f++)
+					for (int k = 0; k < 3; k++) c->faces[f][k] = .35f;
+			}
+	const int lamps[2][3] = {{11, 6, 15}, {6, 5, 9}};
+	for (int i = 0; i < 2; i++) {
+		GiCell *lamp = cells + giIndex(lamps[i][0], lamps[i][1], lamps[i][2], n);
+		lamp->emission[0] = 2.4f;
+		lamp->emission[1] = 1.9f;
+		lamp->emission[2] = 1.3f;
+		lamp->emission[3] = 1;
+	}
+	publish(g, cells, gp);
+	int8_t *none = malloc((size_t)n * n * n);
+	memset(none, -1, (size_t)n * n * n);
+	pgLight(&p);
+	simd_float4x4 proj = lcLens(w, h);
+	lcCamera(&p, proj, (simd_float3){15.5f, 11, 6}, 35, 180, n);
+	simd_float4x4 view = p.view;
+	double sway = getenv("GI_PG_SWAY") ? atof(getenv("GI_PG_SWAY")) : .1, lr = .1 / (.2126 * pgTorch[0] + .7152 * pgTorch[1] + .0722 * pgTorch[2]);
+	PgRaster r = {0};
+	const double still[2] = {0, 0};
+	pgnRaster(&r, cells, n, none, &p, simd_mul(p.projection, view), w, h, lr, still);
+	printf("PLANT_GROUND (n) pixels:");
+	for (int i = 0; i < PGN_PLANTS; i++) printf(" %c %d", "PQST"[i], pgCount(&r, i));
+	printf("\n");
+	for (int i = 0; i < PGN_PLANTS; i++) check(pgCount(&r, i) > 40, "(n) every plant is in view");
+	pgOn(s, true);
+	mc_gipixel_plant_ground(s, 1);
+	pgFresh(s);
+	uint32_t frame = 900000;
+	for (int f = 0; f < 300; f++) pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, f == 0);
+	// (still and unjittered, settled: each plant's light)
+	double base[PGN_PLANTS];
+	{
+		float *v = pixels(enc, scene);
+		for (int i = 0; i < PGN_PLANTS; i++) base[i] = pgMean(v, &r, i, pgAlbedoLum());
+		free(v);
+	}
+	const int frames = 64;
+	double light[PGN_PLANTS][64], speck[PGN_PLANTS] = {0}, flick[PGN_PLANTS] = {0};
+	float *prev = NULL;
+	int8_t *prevPlant = malloc((size_t)w * h);
+	for (int f = 0; f < frames; f++) {
+		double phase = 2 * M_PI * f / 40, sheared[2] = {sway * sin(phase), .5 * sway * cos(phase)};
+		simd_float4x4 jittered = fixtureJitteredProjection(proj, frame, 32, w, h);
+		p.projection = jittered;
+		p.invViewProj = simd_inverse(simd_mul(jittered, view));
+		p.prevViewProj = simd_mul(fixtureJitteredProjection(proj, frame + 31, 32, w, h), view);
+		pgnRaster(&r, cells, n, none, &p, simd_mul(jittered, view), w, h, lr, sheared);
+		pgFrame(s, g, enc, scene, depth, &p, &r, false, frame++, false);
+		float *v = pixels(enc, scene);
+		for (int i = 0; i < PGN_PLANTS; i++) {
+			light[i][f] = pgMean(v, &r, i, pgAlbedoLum());
+			int bright = 0, count = 0;
+			for (int k = 0; k < w * h; k++) {
+				if (r.plant[k] != i) continue;
+				double l = (.2126 * v[4 * k] + .7152 * v[4 * k + 1] + .0722 * v[4 * k + 2]) / pgAlbedoLum();
+				bright += l > 3 * base[i];
+				count++;
+			}
+			speck[i] = fmax(speck[i], count ? (double)bright / count : 0);
+			// (pixels of the plant on both frames whose light doubled or halved from the last frame)
+			int flicked = 0, both = 0;
+			for (int k = 0; prev && k < w * h; k++) {
+				if (r.plant[k] != i || prevPlant[k] != i) continue;
+				double a = .2126 * v[4 * k] + .7152 * v[4 * k + 1] + .0722 * v[4 * k + 2];
+				double b = .2126 * prev[4 * k] + .7152 * prev[4 * k + 1] + .0722 * prev[4 * k + 2];
+				flicked += a > 2 * b || b > 2 * a;
+				both++;
+			}
+			flick[i] = fmax(flick[i], both ? (double)flicked / both : 0);
+		}
+		free(prev);
+		prev = v;
+		memcpy(prevPlant, r.plant, (size_t)w * h);
+	}
+	int failures = 0;
+	for (int i = 0; i < PGN_PLANTS; i++) {
+		double lo = 1e9, hi = 0, step = 0, mean = 0;
+		for (int f = 0; f < frames; f++) {
+			lo = fmin(lo, light[i][f]);
+			hi = fmax(hi, light[i][f]);
+			mean += light[i][f] / frames;
+			if (f) step = fmax(step, fabs(light[i][f] - light[i][f - 1]) / fmin(light[i][f], light[i][f - 1]));
+		}
+		printf("PLANT_GROUND (n) %c still %.5f (raster %.3f of it); swaying under the jitter %.5f to %.5f (mean %.3f of still), the largest "
+		       "change between frames %.3f, pixels over three times the still light up to %.1f%%, pixels doubling or halving between frames "
+		       "up to %.1f%%\n", "PQST"[i], base[i], .1 / base[i], lo, hi, mean / base[i], step, 100 * speck[i], 100 * flick[i]);
+		if ((step > .1 || flick[i] > .005) && getenv("GI_PG_EDGES_ASSERT")) {
+			printf("FAIL (n) %c changes by %.3f between frames, %.1f%% of its pixels double or halve\n", "PQST"[i], step, 100 * flick[i]);
+			failures++;
+		}
+	}
+	free(prev);
+	free(prevPlant);
+	pgRasterFree(&r);
+	free(none);
+	return failures;
+}
 #endif
 static void plantGroundTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p, GiCell *cells,
                             GiParams *gp) {
@@ -1199,6 +1395,12 @@ static void plantGroundTest(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	}
 	if (getenv("GI_PLANT_GROUND_ONLY") && !strcmp(getenv("GI_PLANT_GROUND_ONLY"), "terraces")) {
 		check(pgtTerraces(s, g, enc, scene, depth, p, cells, gp) == 0, "(i) plants on terraces");
+		pgOn(s, false);
+		mc_gipixel_light_cache(s, 0, 1);
+		return;
+	}
+	if (getenv("GI_PLANT_GROUND_ONLY") && !strcmp(getenv("GI_PLANT_GROUND_ONLY"), "edges")) {
+		check(pgnEdges(s, g, enc, scene, depth, p, cells, gp) == 0, "(n) blades over the column beside");
 		pgOn(s, false);
 		mc_gipixel_light_cache(s, 0, 1);
 		return;
