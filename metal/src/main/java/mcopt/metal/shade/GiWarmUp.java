@@ -496,11 +496,14 @@ public final class GiWarmUp {
 
 	// ---- the chat notice while shaders compile in a world just joined (18 December 2026) ---------------------------------
 	/**
-	 * A chat line when a world is joined while path tracing's shaders are still compiling (default true, read live): the
-	 * warm-up running, the tracer's preparation, or builds the frames asked for, for over a second (with Metal's cache warm
-	 * all of it ends in milliseconds and nothing is said); "shaders ready" once nothing has compiled and traced light has
-	 * been on screen for two seconds. Once per world joined (a dimension change is not a join), and again only for a warm-up
-	 * started after that, as for settings changed in play.
+	 * A chat line when a world is joined while path tracing's shaders are still compiling where the frames wait for them
+	 * (default true, read live): the tracer's preparation not done, or builds the frames asked for still waiting, for over a
+	 * second. The warm-up running in the background is not enough on its own: once the frames' pipelines are in Metal's
+	 * cache it does not make them stutter, however long it runs (with the cache warm the preparation and each frame's build
+	 * take milliseconds, and nothing is said). "shaders ready" once the warm-up has ended, nothing waits and traced light has
+	 * been on screen for two seconds, only if the first line was said. Once per world joined (a dimension change is not a
+	 * join), and again only for a warm-up started after that, as for settings changed in play. Closed early, the first line
+	 * not said, once traced light has been on screen for two seconds with nothing waiting.
 	 */
 	static final String NOTICE = "mcopt.shade.ptgi.compileNotice";
 	/** Whether the notice is watched for (a world joined, or a new warm-up), and whether it was said; the last run settled. */
@@ -523,8 +526,7 @@ public final class GiWarmUp {
 			return;
 		}
 		long now = System.nanoTime();
-		int[] n = warming ? null : needed();
-		if (warming || !ShadePixelGi.tracerReady() || n[1] > n[0]) {
+		if (!ShadePixelGi.tracerReady() || framesWaiting()) {
 			idleNs = 0;
 			if (compilingNs == 0) compilingNs = now;
 			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
@@ -538,7 +540,7 @@ public final class GiWarmUp {
 			return;
 		}
 		compilingNs = 0;
-		if (!tracedRecently()) {
+		if (!tracedRecently() || (noticeShown && warming)) { // (said: ready only once the warm-up has ended)
 			idleNs = 0;
 			return;
 		}
@@ -547,6 +549,18 @@ public final class GiWarmUp {
 		if (noticeShown) say(player, ShadeLang.t("sombreadores listos", "shaders ready"));
 		noticeOpen = false;
 		noticeRun = runId;
+	}
+
+	/** Whether builds the frames asked for are still waiting (needed(), read without allocating): the notice, per frame. */
+	private static boolean framesWaiting() {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long out = stack.nmalloc(8, 12 * 8);
+			Native.URGENT.invokeExact(out);
+			double asked = MemoryUtil.memGetDouble(out + 8) + MemoryUtil.memGetDouble(out + 16) + MemoryUtil.memGetDouble(out + 24);
+			return MemoryUtil.memGetDouble(out + 80) < asked;
+		} catch (Throwable t) {
+			return false;
+		}
 	}
 
 	/**
