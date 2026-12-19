@@ -89,6 +89,16 @@ static inline float3 taaMoverDelta(float3 world, constant TaaMovers &mv) {
 	return float3(0.0);
 }
 
+// Whether world (camera-relative) lay in a mover's box last frame: the mover has since moved off it.
+static inline bool taaMoverLeft(float3 world, constant TaaMovers &mv) {
+	uint n = min(mv.count.x, uint(TAA_MOVERS));
+	for (uint i = 0; i < n; i++) {
+		float3 d = mv.box[i * 3 + 2].xyz;
+		if (all(world >= mv.box[i * 3].xyz - d) && all(world <= mv.box[i * 3 + 1].xyz - d)) return true;
+	}
+	return false;
+}
+
 // (1.1.1) Inf or NaN, by the bit pattern: under fast math (mctaa.m) the compiler may fold isfinite() to true, and a bad
 // pixel kept in the history spreads into a growing black or white block.
 static inline bool taaBad(half4 v) { return any((as_type<ushort4>(v) & ushort4(0x7c00)) == ushort4(0x7c00)); }
@@ -408,6 +418,8 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	bool leftPlant = false;
 	// (issue #137, the lock below) this pixel still shows one of the two surfaces its history was made of, and nothing came or went
 	bool lockLayers = false;
+	// the history's near layer (view depth; 0: none read)
+	float histNear = 0.0;
 #ifdef MCOPT_GI
 	bool sameStationaryDepth = false;
 #endif
@@ -415,6 +427,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	if (valid) {
 		uint2 hp = stillPx ? uint2(q) : uint2(min(uvPrev * p.output.xy, p.output.xy - 1.0));
 		half4 pd = histDepth.read(hp);
+		histNear = float(pd.b);
 		// (plantLeave) the mark rides in g's sign: read with this nearest read, never filtered (a filtered colour alpha averaged
 		// a plant's and its neighbour's ages to nothing)
 		if (pd.g < 0.0h) {
@@ -668,7 +681,15 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// Never below still.y: the age is also the running average's length, and a young one let the raw frame through (5x the
 	// canopy's sparkle, measured).
 	bool changeNow = p.edge.y > 0.0 && outside > half(max(p.misc.y, 1.0));
-	bool edgeHere = p.edge.x > 0.0 && stillPx && o.depth.z != o.depth.w && !leftPlant;
+	// A mob that stood still is a two-layer edge too (a skeleton's ribs, a spider's legs): when it moves off, the near layer
+	// its history was made of is gone for good, not missed by one jitter phase, and the hold below kept a ghost of it where it
+	// had stood for a second (seen in game 2026-12-19: a skeleton knocked back). Where that near surface lay in a mover's box
+	// last frame, no edge hold and no lock: the clip is taken at once and the age starts again from still.y.
+	bool edgeCand = p.edge.x > 0.0 && stillPx && o.depth.z != o.depth.w && !leftPlant;
+	bool lockCand = lockLayers && o.depth.z != o.depth.w;
+	bool moverLeft = (edgeCand || lockCand) && hasMovers && histNear > 0.0 && histNear < 60000.0
+		&& taaMoverLeft((p.invCur * v4).xyz * iw * (histNear / iw), movers);
+	bool edgeHere = edgeCand && !moverLeft;
 	half persistE = edgeHere && changeNow ? max(persist - half(p.edge.y), half(p.still.y)) : persist;
 	if (edgeHere)
 		soft = max(soft, half(p.edge.x) * saturate((persistE - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h)));
@@ -682,7 +703,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// held history there would smear). Ground just uncovered has a young age and is not locked; something passing in front at
 	// another depth is neither of the history's two surfaces (lockLayers), and one at the same depth pays edge.y as above.
 	half lock = 0.0h;
-	bool lockHere = lockLayers && o.depth.z != o.depth.w;
+	bool lockHere = lockCand && !moverLeft;
 	half ageL = lockHere && changeNow ? max(age - half(p.edge.y), min(age, half(p.still.y))) : age;
 	if (lockHere) {
 		lock = half(p.edge.z) * saturate((ageL - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h))
@@ -791,6 +812,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	if (p.edge.x > 0.0 && stillPx) newAge = freshLayer ? 1.0h : min(max(persist, age) + 1.0h, half(p.blend.z));
 	if (edgeHere && changeNow) newAge = min(newAge, persistE);
 	if (lockHere && changeNow) newAge = min(newAge, ageL);
+	if (moverLeft) newAge = min(newAge, half(p.still.y));
 	if (plantPx) newAge = min(newAge, floor(plantCap));
 	if (leftPlant) newAge = min(newAge, plantLeave + 1.0h);
 	if (coverage > 0.0h) newAge = min(newAge, half(p.still.y)); // both holds must build up again on the uncovered ground (never older)

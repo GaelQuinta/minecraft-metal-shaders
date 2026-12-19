@@ -457,6 +457,29 @@ The frame's colour box alone cannot distinguish this from a gap in the canopy mi
   leaves against grass, unoccluded canopy gaps against sky, and smoke against detailed terrain. Force
   `mcopt.shade.hdrFormat=rg11b10f` and `rgba16f` in separate runs. GPU cost and visual results are unmeasured.
 
+### A mob that leaves its spot (2026-12-19)
+
+A mob that stands still long enough becomes a still two-layer edge, like a canopy: a skeleton's ribs against
+the ground behind. The edge hold then keeps its history. When the mob is knocked back, the pixels it left keep
+the mob's colour, and the colour box does not clip it. Seen in game 2026-12-19 as a large ghost of an attacked
+skeleton. `edgeSoft=0` removed the ghost and brought the canopy sparkle back.
+
+* `taaMoverLeft` tests the history's near layer (`pd.b`), unprojected to camera-relative world, against the
+  `TaaMovers` boxes shifted back by their delta: that point lay inside a mob that has since moved. Such a pixel
+  gets no edge hold and no lock, and its stored age is capped at `still.y`. The test runs only on edge and lock
+  candidates, and only when this frame has movers.
+* Offline jump test (`taatest`, a dim ribbed ball that stands still and then jumps). Error where it stood:
+
+| Frames after the jump | +1 | +2 | +4 | +8 | +16 |
+|---|---:|---:|---:|---:|---:|
+| Edge hold (before) | 52.5 | 17.5 | 10.5 | 6.9 | 5.0 |
+| `edgeSoft=0` | 9.7 | 8.2 | — | — | — |
+| Mover test | 10.2 | 7.4 | 6.0 | 5.0 | 4.3 |
+
+  Without movers the output is identical to before. Ripple and trail scenes are identical too. Seen in game
+  2026-12-19: no ghost after a knockback, no canopy sparkle. GPU cost is unmeasured (at most 32 boxes, edge
+  and lock candidates only).
+
 ## Dynamic resolution (`DynamicResolution.java`)
 
 Busy GPU time per frame (union of command-buffer intervals) → EMA over 12 frames → target 0.86 × budget (7.2 ms at
