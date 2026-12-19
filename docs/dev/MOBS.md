@@ -140,3 +140,27 @@ the vex white. With the look on, the picture is the PR's.
 ## Not checked
 
 The Nether and End paths, many self-lit mobs at once, TAA off, the baby glow squid.
+
+## The rim light (`mcopt.shade.entityRim`)
+
+`shadeEntityRim` (`shade_entity.metal`) adds a Fresnel edge to mobs, block entities, armour, items and moving blocks —
+not particles (two-sided quads facing the eye have no silhouette to outline) and not the hand. `(1 - N.V)^4`, carrying
+the key light where it reaches the fragment and the sky's colour where it doesn't, times a **share of what the fragment
+is already lit by** (`saturate(luma * 6)`).
+
+Both of those follow the terrain's iridescent rim (`shade_m2.metal` `shadeFantasyRim`), which records why: a fixed
+radiance turns every face seen at a grazing angle white as soon as the scene behind it is dark, and the rim then reads as
+a glitch travelling with the view. Being a fraction of the scene's light keeps it a glint at any hour and in a cave.
+
+Packed into `ShadeLook.lookExtra.y` (1328, `ShadeLook.LOOK_EXTRA`), read every frame, 1 = as released, 0 = the shader
+skips it with one compare. `mcopt.shade.entityRim`, Lighting → Entities, 0–200 %.
+
+Verified offline: `metal:build`, `validate.sh` (`validate: ALL OK`), `own/check.sh`, `lightingcheck/run.sh` (every line
+`OK`: the `shadeSunGate` extraction left `shadeLit2`'s gate exactly as it was), `lang/check.py` (1034 texts, 0 problems).
+The struct offset was measured, not assumed: a probe kernel compiled against the real `shade_look.metal` in all four
+variants (plain, `MCOPT_GI`, `SHADE_PBR_SSR`, both) reads `lookExtra` at byte 1328 and `seaLantern`/`lookEm` at 1264/1248
+in each.
+
+Not checked: the look in game, its cost, and how it reads at night and in the Nether (both are where a rim is most
+wanted and where the light it carries is weakest). A run with `-Dmcbench.variantShots` switching `mcopt.shade.entityRim`
+0 | 1 on a dark-background mob shot is what the next session should do first.

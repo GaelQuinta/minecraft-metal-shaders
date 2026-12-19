@@ -10,7 +10,7 @@ static void ok(BOOL b, NSString *s) {
 	}
 }
 
-enum { Samples = 160, LegacyScenes = 7, Styles = 3, LookBytes = 1328 };
+enum { Samples = 160, LegacyScenes = 7, Styles = 3, LookBytes = 1360 };
 
 int main(int argc, const char **argv) {
 	@autoreleasepool {

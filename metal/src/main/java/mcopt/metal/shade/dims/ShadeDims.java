@@ -74,7 +74,7 @@ public final class ShadeDims {
 
 	// tuning (luminance after exposure E_REF: what a white surface / the fog shows)
 	static final float NETHER_AMBIENT = 0.26f, NETHER_FOG_GAIN = 3.0f, NETHER_LAVA_UP = 0.55f, NETHER_LAVA_Y = 31f, NETHER_SIGMA = 1.2f;
-	static final float END_KEY = 0.72f, END_AMBIENT = 0.135f, END_FOG = 0.05f, END_FOG_SIGMA = 0.0045f;
+	static final float END_KEY = 0.72f, END_AMBIENT = 0.135f, END_FOG = 0.042f, END_FOG_SIGMA = 0.0045f;
 	static final float END_ELEVATION = 55f, END_AZIMUTH = 30f;
 
 	private static final float[] netherW = {1f, 0f, 0f, 0f, 0f};
@@ -299,7 +299,10 @@ public final class ShadeDims {
 		for (int c = 0; c < 3; c++) side[c] = 0.8f * (0.88f * amb[c] + 0.12f * side[c]);
 		copy3(side, f.sky.ambientToward);
 		copy3(side, f.sky.ambientAway);
-		float[] fog = srgbLin(0x1A1030);
+		// The air's own colour: a deep violet (red three fifths of the blue in linear, green down to an eighth), so the
+		// distances fade into the dimension rather than into the sky's indigo. END_FOG keeps it a dark violet: the haze is
+		// well under the lit stone's luminance (END_FOG vs E_REF, the reference the islands read pale lilac-white at).
+		float[] fog = srgbLin(0x2A0F38);
 		setLuma(fog, END_FOG / E_REF);
 		copy3(fog, f.sky.horizon[0]);
 		// Use the same submerged colour for distant geometry and the underside of the water. Keep the game's

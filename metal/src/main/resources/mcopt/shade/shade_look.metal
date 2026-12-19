@@ -11,7 +11,8 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1280 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1344 B in
+//                                      every variant = ShadeLook.SIZE: the GI and PBR SSR slots are padded where absent)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -120,19 +121,32 @@ struct ShadeLook {
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
 	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
 	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1, v1; 0 = not found)
+	// The two slots below are compiled in only where their module is (GI, PBR SSR), but their offsets are not conditional:
+	// each variant pads what it lacks, so every field of every variant sits at the byte it sits at in the others and lookExtra
+	// is at 1328 in all of them (ShadeLook.java packs one SIZE for the three). The padding must stay here, above lookExtra:
+	// MSL lays a struct out in declaration order.
 #ifdef MCOPT_GI
 	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)
 	float4 giControl;     // 1296 x = entity receivers, z = pixel capture active, w = replacing baked block light
+#else
+	float4 _giSlot[2];    // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1312 either way
 #endif
 #ifdef SHADE_PBR_SSR
-#ifndef MCOPT_GI
-	float4 _ssrPad[2];    // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1312 either way
-#endif
 	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
-	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants; every other struct ends where it did)
+	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants)
+#else
+	float4 _ssrSlot;      // 1312 where pbrSsr sits with the PBR SSR compiled in
 #endif
+	// (snow & entities & the End) x the snow cover's own scattering (mcopt.shade.snowGlow; shade_m2.metal shadeSnowGlow), y
+	// entities', block entities' and dropped items' rim light (mcopt.shade.entityRim; shade_entity.metal shadeEntityRim), z the
+	// End's galaxies (mcopt.shade.endGalaxies; shade_dims.metal shadeEndGalaxies), w the End's layered air with its purple
+	// band (mcopt.shade.dims.endFog; shade_dims.metal shadeDimsFog). Live, like every player setting: ShadeLook.java packs them.
+	float4 lookExtra;      // 1328
+	// (the End's sky) x the black hole behind the dimension's key light (mcopt.shade.endBlackHole; shade_dims.metal
+	// shadeEndEclipse: horizon, photon ring and accretion disk), y kept 0 for the next one
+	float4 lookExtra2;     // 1344
 };
 
 // ShadeLook.tier.y feature bits
@@ -191,6 +205,7 @@ struct ShadeResources {
 #ifdef SHADE_SSGI
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
 #endif
+	texture2d<half> contactPrev; // 19 (mcopt.shade.contactShadows) R16F the light's visibility from the screen-space march
 #endif
 };
 

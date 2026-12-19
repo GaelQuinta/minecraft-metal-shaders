@@ -389,8 +389,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			wet.grain = half(clamp(float(shadeLumaH(half3(texel.rgb))) / max(float(shadeLumaH(half3(atlas.sample(atlasSampler, uv, level(4.0)).rgb))), 0.02) - 1.0, -0.5, 0.5));
 #endif
 		half3 wetAlbedo = debug == 3 ? albedo : shadeWetAlbedo(albedo, wet);
+		half snowCover = wet.snow; // (snowGlow) the weather's cover, for the glow added below (outside this block)
 #else
 		half3 wetAlbedo = albedo;
+		half snowCover = 0.0h;
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
@@ -455,18 +457,35 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
 		uint packedScale = uint(sl.bounce.w);
 		half visibility = 1.0h, blockVisibility = 1.0h;
+		// (mcopt.shade.contactShadows) the contact pass's own history and rectangle (ShadeContact): zero without it
+		half sunContact = 1.0h;
+		uint packedContact = uint(sl.lookExtra2.z);
+		bool contactOn = sl.lookExtra2.y > 0.0 && packedContact != 0;
 #ifdef SHADE_SSGI
 		half4 bounceLight = 0.0h;
 #endif
-		if (packedScale != 0) {
+		if (packedScale != 0 || contactOn) {
 			float4 prev = sf.prevViewProj * float4(p, 1.0);
 			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
-			float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
-			float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
-			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
 			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
-			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
+			half2 ao = half2(1.0h, prev.w);
+			float2 q = float2(0.0);
+			if (packedScale != 0) {
+				float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
+				float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
+				q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
+				ao = sr.aoPrev.sample(aoLinear, q).rg;
+			}
+			if (contactOn) {
+				// (mcopt.shade.contactShadows) the same reprojection on the contact pass's own half-resolution history: a march of
+				// the previous frame's depth, one frame behind exactly as the AO history is, so the acceptance rule is its own.
+				float2 csize = float2(sr.contactPrev.get_width(), sr.contactPrev.get_height());
+				float2 clive = round(csize * float2(packedContact & 4095u, packedContact >> 12) / 4095.0 * 2.0) * 0.5;
+				float2 cq = clamp(uvPrev * clive - 0.25, 0.5, ceil(clive) - 0.5);
+				if (all(abs(uvPrev - 0.5) <= 0.5))
+					sunContact = half(saturate(mix(1.0, float(sr.contactPrev.sample(aoLinear, cq).r), float(sl.lookExtra2.y))));
+			}
+			if (packedScale != 0 && all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
 #ifdef SHADE_SSGI
 				&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
 #endif
@@ -477,16 +496,15 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
 			}
 #ifdef SHADE_SSGI
-			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
-				bounceLight = ssgiSample;
+			if (packedScale != 0 && all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
+				bounceLight = sr.ssgiPrev.sample(aoLinear, q);
 #endif
 		}
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SHADE_AO
-			, visibility, blockVisibility
+			, visibility, blockVisibility, sunContact
 #ifdef SHADE_SSGI
 			, bounceLight
 #endif
@@ -494,6 +512,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			, ember);
 		if (dims) radiance += shadeLitDimsExtra(wetAlbedo, materialN, shadow, thin, foliage, p, sf, sl);
 #endif
+		// (mcopt.shade.snowGlow) the snow cover's own scattering: the light that entered it and comes back out (shade_m2.metal
+		// shadeSnowGlow). One compare without a cover, which is every fragment without the weather module.
+		if (snowCover > 0.0h)
+			radiance += shadeSnowGlow(wetAlbedo, materialN, snowCover, dims ? half(0.0) : shadow, dims ? half(0.0) : skyLight, sf, sl);
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(blockLight > 0.0h ? emberAlbedo : wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);

@@ -95,3 +95,36 @@ Compare identical mcbench views with `mcopt.shade.pbr.ssr` off and on in separat
 Include a matte scene and a close view of polished blocks. Within an enabled run, setting `ssrStrength=0` isolates
 the trace and filter cost. Restart with `ssrTaps=0` to isolate filtering. Each filtered hit costs one centre colour
 read plus the extra colour taps and, when bilateral weighting is enabled, one depth read per extra tap.
+
+## Parallax occlusion mapping: built, proved, dropped (2026-12)
+
+Asked for, implemented, then dropped before it reached a commit at the author's request. Recorded here so the next session
+neither re-derives it nor repeats the two faults the offline probe found.
+
+**What existed already:** real runtime tangent-space normal mapping on the terrain (`terrain_own.metal:978-995` in the
+version of that day): `sr.pbrNormal` sampled, a TBN from the screen-space derivatives, `materialN` feeding `shadeLit2`,
+the dynamic lights and the reflections. On by default (`mcopt.shade.pbr`, `pbr.normal` 100). The note in
+`PTGI_HIGHLIGHTS.md` — "face normals only" — is about the **path-traced** path, which carries no normals into its cells;
+the raster path has them. The height channel (labPBR: the normal map's alpha) was sampled there and thrown away.
+
+**What POM would have been:** `shadePomMarch` (pure maths on a sampler: march the view ray through the height field in
+tangent space, bisect the hit, then march the field toward the light for its own shadow) in `shade_m2.metal`, called from
+one `soPbrLanding` helper that both terrain material paths would have shared, shifting the normal and specular samples and
+scaling the sun's shadow. Cost: 8 + 3 taps for the depth, 6 for the shadow, on close-up material pixels only (a fade from
+16 to 26 blocks).
+
+**The two faults the probe found** (a throwaway harness that ran the march over synthetic fields: a plateau, a step, and
+no height at all, against analytic answers):
+
+1. **A ray that never meets the field still needs its shadow.** On a flat, deepest part of a field (height 0) the ray
+   descends into nothing and the march returns "no hit" — and the first version returned there, so the floor beside a
+   step was never shadowed by it. The shadow march has to run whether or not the ray met anything: that floor is exactly
+   what the step shadows.
+2. **The shadow probes must nearly reach the top of the climb.** Probes at 1/2 ... 1 of the climb are wasted at its top
+   (the ray has left the field there, so no texel can stand above it), and with 4/5 as the highest probe a low sun's
+   shadow just past a step was missed. Probes strictly inside, at j/(n+1) with n = 6, fixed it (the marginal case: a step
+   at 45 degrees, a point 0.04 uv inside its shadow, read lit with the old spacing and shadowed with the new).
+
+After both fixes every case passed, including the analytic shift of a 0.5-height plateau at 17 and 37 degrees
+(0.0013 and 0.0012 of uv from the exact answer with 8 steps and 3 bisections). If it is ever revived, those two faults are
+the ones to keep fixed.

@@ -97,8 +97,12 @@ public final class DynLights {
 	private static final int VIS_PARAMS = 16 + 64 * 32;
 	/** Fade time constants (s): quick to light up, a little slower to go out. */
 	private static final float TAU_IN = 0.06f, TAU_OUT = 0.18f;
-	/** Pink-magenta against the End's lavender fill, relative to the warm block light like DynLightTable.CRYSTAL. */
-	private static final float[] END_CRYSTAL = {0.83f, 0.85f, 7.35f};
+	/**
+	 * (2026-12-18) The End's own violet, the same one its rods, its portals and crying obsidian take (DynLightTable.VIOLET,
+	 * colorlight.metal's purple class): the crystal's pool was a pink-magenta against the End's lavender fill, the one light
+	 * there that did not belong to it. Relative to the warm block light like DynLightTable.CRYSTAL, at that violet's luminance.
+	 */
+	private static final float[] END_CRYSTAL = DynLightTable.VIOLET;
 
 	private static long state;
 	private static boolean failed, fallback;
@@ -635,7 +639,9 @@ public final class DynLights {
 				set(source(key(e, KIND_BODY)), p.x, p.y + 4, p.z, 15, DynLightTable.LIGHTNING, 3f, false);
 			} else if (e instanceof EndCrystal) {
 				boolean end = level.dimension() == Level.END;
-				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, end ? END_CRYSTAL : DynLightTable.CRYSTAL, end ? 1.05f : 0.9f, false);
+				// (in the End: DynLightTable.VIOLET, the dimension's own purple, at its luminance: the 1.05 the pink-magenta needed
+				// to hold its own is gone with it)
+				set(source(key(e, KIND_BODY)), p.x, p.y + 1, p.z, 10, end ? END_CRYSTAL : DynLightTable.CRYSTAL, end ? 1f : 0.9f, false);
 			} else if (e instanceof AbstractMinecart cart) {
 				int emission = cart.getDisplayBlockState().getLightEmission();
 				if (emission > 0) set(source(key(e, KIND_BODY)), p.x, p.y + 0.5, p.z, emission, DynLightTable.FIRE, 1f, true);

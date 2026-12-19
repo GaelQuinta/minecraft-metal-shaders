@@ -27,6 +27,6 @@ fragment float4 main0(EndSkyOut in [[stage_in]], constant ShadeFrame& sf [[buffe
 	}
 	float ex = shadeExposure(sf, sg);
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(sf.proj[1][1]), 1e-3)) * sf.screen.w;
-	float3 sky = shadeEndSky(normalize(in.dir), sf, sl, sr.milkyWay, pixelAngle);
+	float3 sky = shadeEndSky(normalize(in.dir), sf, sl, sr.milkyWay, pixelAngle, in.position.xy);
 	return float4(shadeOut(sky, sf, ex), 1.0);
 }

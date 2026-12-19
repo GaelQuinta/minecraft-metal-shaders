@@ -42,7 +42,7 @@ fragment float4 shade_end_sky(ShadeFsOut in [[stage_in]], constant ShadeFrame &f
 	float2 uv = in.position.xy * f.screen.zw;
 	float3 dir = normalize(shadeViewRay(uv * 2.0 - 1.0, f.invViewProj));
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
-	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle);
+	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle, in.position.xy);
 	return float4(min(max(sky, 0.0) * g.exposure.x, 60000.0), 1.0);
 }
 

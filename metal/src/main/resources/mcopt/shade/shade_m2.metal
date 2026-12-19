@@ -430,6 +430,39 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 	return hue * (edge * near * gate * lightK * strength * 0.30);
 }
 
+// How much of the sun's (or the moon's) light a surface with this sky light receives: the same gate shadeLit2 puts on its
+// direct term, shared with the snow's glow below so the two can't drift apart.
+static inline half shadeSunGate(half sky, constant ShadeFrame &f) {
+	return f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+}
+
+// (mcopt.shade.snowGlow) Snow's own scattering: the light that enters the cover, bounces between the grains and comes back
+// out. The plain N.L the cover gets from shadeLit2 falls to nothing as the sun grazes it, which is what turns snowfields at
+// sunset into grey-brown stone; the cover should stay bright up to the horizon, and the far side of a drift should pass its
+// own light. Two terms, both only light the cover's own scattering can supply:
+//   wrap:    the part of the terminator a smooth N.L leaves dark (a Lambert wrap of 0.35, the standard foliage/snow trick);
+//   through: light crossing the cover from behind (the back of a drift, a dune's crest against a low sun), the only part
+//            that takes the grains' hue: what comes back out of snow is bluer than what went in.
+// albedo is the shaded (snow-covered) albedo (shadeWetAlbedo: ~0.86-0.92 grey), snow the cover 0..1, shadow the key light's
+// visibility and sky the surface's sky light. Radiance, pre-exposure, like the rest of shadeLit2's terms.
+static inline float3 shadeSnowGlow(half3 albedo, half3 n, half snow, half shadow, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	float k = L.lookExtra.x; // (snowGlow) 1 = as released, 0 = the cover as it lit before this term
+	if (k <= 0.0 || snow <= 0.0h) return float3(0.0);
+	float3 N = float3(n), Ld = normalize(f.lightDirWorld.xyz);
+	float nl = dot(N, Ld);
+	float wrap = saturate((nl + 0.35) / 1.35) - saturate(nl);
+	float through = saturate(-nl);
+	float3 sun = f.sunColor.xyz * float(shadow * shadeSunGate(sky, f));
+	// The grains' hue at full through-light. Not a tint on the diffuse (that would move every snowfield's white balance all
+	// day): only the light that crossed the cover carries it.
+	float3 cool = float3(0.40, 0.70, 1.00);
+	float3 glow = sun * (0.55 * wrap) + sun * (0.45 * through) * mix(float3(1.0), cool, saturate(through * 1.5));
+	// The sky's share: snow under an open sky keeps a cool floor even where the sun doesn't reach (a drift's own shade),
+	// scaled by the cover so a half-covered block shows half of it.
+	glow += f.ambientSky.xyz * (0.25 * through * cool * float(shadeSkyCurve(sky)));
+	return glow * (float(snow) * k * float3(albedo));
+}
+
 // (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
 //
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
@@ -442,12 +475,17 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 #else
                         constant ShadeLook &L, float look2Near = 1.0, float3 p = float3(0.0), half weak = 0.0h, bool lichen = false
 #ifdef SHADE_AO
-                        , half visibility = 1.0h, half blockVisibility = 1.0h
+                        , half visibility = 1.0h, half blockVisibility = 1.0h, half sunContact = 1.0h
 #ifdef SHADE_SSGI
                         , half4 bounceLight = half4(0.0h)
 #endif
 #endif
                         , half ember = 0.0h) {
+#endif
+#ifndef SHADE_AO
+	// (mcopt.shade.contactShadows) the screen-space march's result is read in the AO stage, which is the only one that has the
+	// history; every other stage lights the direct term unoccluded, as it did.
+	half sunContact = 1.0h;
 #endif
 	if (!shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) return shadeLit(albedo, n, sky, block, shadow, thin, foliage, f);
 	float3 Ld = f.lightDirWorld.xyz;
@@ -455,9 +493,11 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl) // (1.1) user0.z: leaves' light through them
 		: shadeSunShape(nl, L.fantasy.x); // (fantasy: a soft terminator; 0 = the same max(N.L, 0) as before)
-	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+	half gate = shadeSunGate(sky, f);
 	half3 sun = half3(f.sunColor.xyz);
-	half3 direct = sun * (ndl * shadow * gate);
+	// (mcopt.shade.contactShadows) sunContact: what the screen-space march found between this surface and the light, for the
+	// small geometry the shadow map cannot resolve. 1 without the pass (every other stage, and the overworld's default).
+	half3 direct = sun * (ndl * shadow * gate * sunContact);
 	float2 axis = shadeSkyAxis(f);
 	half towardSun = half(dot(float2(n.xz), axis)) * half(0.5) + half(0.5);
 	half3 side = mix(half3(f.ambientAway.xyz), half3(f.ambientToward.xyz), towardSun);
@@ -586,7 +626,7 @@ static half3 shadeLit2Direct(half3 n, half sky, half shadow, bool thin, bool fol
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl)
 		: shadeSunShape(nl, L.fantasy.x); // (fantasy: the same soft terminator as shadeLit2)
-	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+	half gate = shadeSunGate(sky, f);
 	half3 direct = half3(f.sunColor.xyz) * (ndl * shadow * gate);
 	if (SHADE_CAMERA_UNDERWATER(f)) direct *= half3(0.22h, 0.5h, 0.62h);
 	return direct * (half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y)));
