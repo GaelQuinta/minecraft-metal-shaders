@@ -47,6 +47,14 @@ abstract class ShadePostMixin {
 		ShadeHooks.afterHand(this.mainRenderTarget);
 	}
 
+	// (mcopt.shade.handInScene) the hand drew into the HDR scene: bloom, the tone map and the final pass now, before
+	// the screen effects draw over main
+	@Inject(method = "render3dHud", at = @At(value = "INVOKE", shift = At.Shift.AFTER,
+		target = "Lnet/minecraft/client/renderer/GameRenderer;renderItemInHand(Lnet/minecraft/client/renderer/state/level/CameraRenderState;Lnet/minecraft/client/renderer/state/level/PlayerRenderState;Lcom/mojang/renderpearl/api/textures/GpuTextureView;)V"))
+	private void mcopt$shadeAfterHandItem(CallbackInfo ci) {
+		ShadeHooks.afterHandItem();
+	}
+
 	@Inject(method = "render", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/fog/FogRenderer;endFrame()V"))
 	private void mcopt$shadeBeforeGui(CallbackInfo ci) {
 		ShadeHooks.beforeHand(this.mainRenderTarget);

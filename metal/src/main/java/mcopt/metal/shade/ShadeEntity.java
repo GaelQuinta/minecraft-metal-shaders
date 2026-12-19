@@ -52,6 +52,19 @@ public final class ShadeEntity {
 	public static final boolean HAND = ON && ShadeConfig.flag("mcopt.shade.handLight", true);
 	/** The hand's redirect format: RGBA8Unorm with variant tag 1 (MetalHooks.TAG_SHIFT). */
 	public static final int HAND_FORMAT = ShadeRender.RGBA8 | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
+	/**
+	 * mcopt.shade.handInScene (live, default false): the "Item in hand" pass draws into the HDR image after TAA
+	 * and before bloom and the tone map (ShadePost.handRedirect), through variants tagged {@link #HAND_SCENE_FORMAT}: the same
+	 * hand lighting, its radiance left pre-exposed like the world's (shade_entity.metal MCOPT_HAND_SCENE).
+	 */
+	public static final String SCENE_KEY = "mcopt.shade.handInScene";
+	/** The hand's redirect format in the scene: the HDR world format with variant tag 1 (never a world target's format). */
+	public static final int HAND_SCENE_FORMAT = ShadeConfig.HDR_FORMAT | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
+
+	/** Whether the hand goes into the HDR scene this frame (its key, read live). */
+	public static boolean inScene() {
+		return HAND && Live.b(SCENE_KEY, false);
+	}
 
 	/** Patched pipelines: kind 0 entity (vertex normals), 1 moving block (flat normal), 2 particle. */
 	static final Map<String, Integer> PIPELINES = Map.ofEntries(
@@ -207,6 +220,15 @@ public final class ShadeEntity {
 		// MCOPT_GI_PARTICLE), lit as before unless the frame has one.
 		if (capture && !hand && PIPELINES.get(pipelineName) == 2) return fragmentPatch(pipelineName, msl, false, false, false, true);
 		return fragmentPatch(pipelineName, msl, hand, capture && opaqueReceiver(pipelineName));
+	}
+
+	/** The hand's variant for the HDR scene (mcopt.shade.handInScene), patched, or null to take the M2 path. */
+	static @Nullable String sceneHandFragment(String pipelineName, String msl) {
+		boolean[] lit = VERTEX_LIT.get();
+		if (!ON || !lit[0]) return null;
+		lit[0] = false;
+		String patched = fragmentPatch(pipelineName, msl, true, false, false, false);
+		return patched == null ? null : "#define MCOPT_HAND_SCENE\n" + patched;
 	}
 
 	static @Nullable String fragmentPatch(String pipelineName, String msl) {

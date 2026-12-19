@@ -587,10 +587,28 @@ public final class ShadePost {
 	 */
 	private static MetalHooks.@Nullable Redirect handRedirect(RenderPassDescriptor d) {
 		String label = d.label().get();
+		if (pending != null && !"Item in hand".equals(label)) afterHandItem(); // (anything else drawn before the chain ran: the chain first)
 		if (!"Item in hand".equals(label)) return null;
 		var colors = d.colorAttachments();
-		if (colors.size() != 1 || colors.get(0) == null || colors.get(0).clearValue().isPresent()) return null;
+		if (colors.size() != 1 || colors.get(0) == null || colors.get(0).clearValue().isPresent()) {
+			afterHandItem();
+			return null;
+		}
 		var texture = colors.get(0).textureView().texture();
+		if (pending != null) {
+			// (mcopt.shade.handInScene) into the scene's copy on the hand's own depth, which must have the copy's size
+			var depthAttachment = d.depthAttachment();
+			GpuTexture hd = depthAttachment == null ? null : depthAttachment.textureView().texture();
+			if (hd != null && hd.getWidth(0) == handSceneWidth && hd.getHeight(0) == handSceneHeight && colors.get(0).textureView().baseMipLevel() == 0) {
+				double clear = MetalBridge.pendingDepthClear(hd);
+				if (!Double.isNaN(clear)) handDepthClear = (float) clear;
+				else if (!handDrawn) handDepthClear = 0f; // (the game clears it to 0 right before)
+				handDepth = hd;
+				handDrawn = true;
+				return MetalHooks.Redirect.formats(new long[] {handScene}, null, handSceneWidth, handSceneHeight, new int[] {ShadeEntity.HAND_SCENE_FORMAT});
+			}
+			afterHandItem();
+		}
 		if (colors.get(0).textureView().baseMipLevel() != 0 || MetalBridge.textureFormat(texture) != ShadeRender.RGBA8) return null;
 		float[] clear = MetalBridge.takePendingColorClear(encoder, texture);
 		return MetalHooks.Redirect.formats(new long[] {MetalBridge.textureHandle(texture)}, clear == null ? null : new float[][] {clear}, texture.getWidth(0),
@@ -670,6 +688,7 @@ public final class ShadePost {
 	// ---- before the hand: hooks, bloom, exposure, tone map ---------------------------------------------------------------
 	/** GameRenderer.render3dHud HEAD (and FogRenderer.endFrame as a fallback): ends the world phase and tone-maps into main. */
 	static void beforeHand(RenderTarget main) {
+		afterHandItem(); // (mcopt.shade.handInScene: a frame whose hand pass never came, at the GUI's start)
 		if (!world) return;
 		world = false;
 		if (bridgeOpen) closeBridge();
@@ -761,6 +780,91 @@ public final class ShadePost {
 				}
 			}
 		}
+		// (mcopt.shade.handInScene) the hand draws into a copy of this image before bloom and the tone map: the rest of
+		// the chain waits for it (afterHandItem). Only under TAA at the window's size: the hand then has the window's depth
+		// to itself, the world's stays as the final pass reads it, and the TAA history never sees the hand.
+		if (ShadeEntity.inScene() && taa != null && depth != 0 && !taa.outputScaled() && ShadeRender.width(scene) == out.getWidth(0)
+			&& ShadeRender.height(scene) == out.getHeight(0) && handSceneReady()) {
+			int sw = ShadeRender.width(scene), sh = ShadeRender.height(scene);
+			if (handScene == 0 || sw != handSceneWidth || sh != handSceneHeight) {
+				retire(handScene);
+				retire(handDepthFix);
+				handScene = handDepthFix = 0;
+				handSceneWidth = sw;
+				handSceneHeight = sh;
+				handScene = ShadeRender.texture(ShadeConfig.HDR_FORMAT, sw, sh, false, "mcopt shade: hand in scene");
+				handDepthFix = ShadeRender.texture(ShadeRender.RGBA16F, sw, sh, false, "mcopt shade: hand in scene, depth");
+			}
+			TMP1[0] = scene;
+			passPlain(psoHandCopy, handScene, ShadeRender.DONT_CARE, TMP1, null, false, "mcopt shade: hand in scene, copy");
+			pending = new Pending(out, taa, depth, taaDepthTex, sharpen, f);
+			handDrawn = false;
+			return;
+		}
+		finish(scene, bloomSource, srcU, srcV, out, taa, depth, taaDepthTex, sharpen, f);
+	}
+
+	/** The chain after the hand, waiting for it (mcopt.shade.handInScene). */
+	private record Pending(GpuTexture out, mcopt.metal.shade.taa.@Nullable ShadeTaa taa, long depth, long taaDepthTex, float sharpen, ShadeFrame f) {
+	}
+
+	private static @Nullable Pending pending;
+	private static long psoHandCopy, psoHandDepth, handScene, handDepthFix;
+	private static int handSceneWidth, handSceneHeight;
+	private static boolean handSceneFailed, handDrawn;
+	private static @Nullable GpuTexture handDepth;
+	private static float handDepthClear;
+	private static final ByteBuffer HAND_PARAMS = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+
+	/** The hand's two passes, built the first time the hand is in the scene. */
+	private static boolean handSceneReady() {
+		if (psoHandCopy != 0) return true;
+		if (handSceneFailed) return false;
+		try {
+			long lib = ShadeRender.library(ShadeMsl.prelude() + ShadeMsl.resource("shade_hand_scene.metal"));
+			try {
+				psoHandCopy = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_copy", ShadeConfig.HDR_FORMAT, 0);
+				psoHandDepth = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_depth", ShadeRender.RGBA16F, 0);
+			} finally {
+				MetalBridge.release(lib);
+			}
+			System.out.println("[mcopt] shade: the hand draws into the HDR scene (" + ShadeEntity.SCENE_KEY + ")");
+			return true;
+		} catch (RuntimeException e) {
+			handSceneFailed = true;
+			psoHandCopy = 0;
+			System.out.println("[mcopt] shade: hand in scene unavailable: " + e);
+			return false;
+		}
+	}
+
+	/**
+	 * GameRenderer.render3dHud after renderItemInHand (and render3dHud's end and the GUI's start as fallbacks): the hand is in
+	 * the scene's copy, so bloom, the exposure meter, the final pass and the XDR output take it like the world.
+	 */
+	static void afterHandItem() {
+		Pending p = pending;
+		if (p == null) return;
+		pending = null;
+		long taaDepth = p.taaDepthTex();
+		GpuTexture hd = handDepth;
+		handDepth = null;
+		if (handDrawn && hd != null && taaDepth != 0 && psoHandDepth != 0) {
+			// the hand's pixels at their own depth for the final pass's haze, fog glow and volumetric light (shade_hand_depth)
+			MetalBridge.flushClear(encoder, hd);
+			HAND_PARAMS.clear();
+			HAND_PARAMS.putFloat(handDepthClear).putFloat(Live.f("mcopt.shade.handInScene.depth", 0.5f, 0.05f, 4f)).putFloat(0f).putFloat(0f).flip();
+			TMP2[0] = taaDepth;
+			TMP2[1] = MetalBridge.textureHandle(hd);
+			passPlain(psoHandDepth, handDepthFix, ShadeRender.DONT_CARE, TMP2, HAND_PARAMS, false, "mcopt shade: hand in scene, depth");
+			taaDepth = handDepthFix;
+		}
+		handDrawn = false;
+		finish(handScene, handScene, 1f, 1f, p.out(), p.taa(), p.depth(), taaDepth, p.sharpen(), p.f());
+	}
+
+	private static void finish(long scene, long bloomSource, float srcU, float srcV, GpuTexture out, mcopt.metal.shade.taa.@Nullable ShadeTaa taa,
+		long depth, long taaDepthTex, float sharpen, ShadeFrame f) {
 		// the bloom pyramid follows the output image (constant under dynamic resolution)
 		if (scene != hdr[frame & 1]) sizeBloom(ShadeRender.width(scene), ShadeRender.height(scene));
 		else sizeBloom(width, height);
@@ -951,6 +1055,7 @@ public final class ShadePost {
 
 	/** GameRenderer.render3dHud TAIL: optional player-hand blur when DoF is enabled with Sharp hand = Off (1-check no-op otherwise). */
 	static void afterHand(RenderTarget main) {
+		afterHandItem();
 		ShadeDof.afterHand(enc, main, frame);
 	}
 

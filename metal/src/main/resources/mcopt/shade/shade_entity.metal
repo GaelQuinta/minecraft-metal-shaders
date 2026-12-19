@@ -47,8 +47,10 @@
 
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
+// MCOPT_HAND_SCENE (mcopt.shade.handInScene): the hand draws into the HDR scene after TAA, before bloom and the
+// tone map, and keeps its radiance pre-exposed like the world's.
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
-#ifdef MCOPT_HAND
+#if defined(MCOPT_HAND) && !defined(MCOPT_HAND_SCENE)
 	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
@@ -63,8 +65,18 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 // texels glow, the share of their own light they keep, their glow's colour and strength. The lava bucket's lava and the sea
 // lantern are found by colour here (the terrain keys them by their atlas sprites; an item draws from its own sprite).
 // texel: the item's colour as drawn (display-encoded); p: hand space, the right hand at x > 0.
-static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L) {
+static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L
+#ifdef MCOPT_HAND_SCENE
+                                   , constant ShadeFrame &f
+#endif
+                                   ) {
+#ifdef MCOPT_HAND_SCENE
+	// The hand's p is camera-relative and world-aligned (26.3's renderItemInHand turns the pose by the inverse view rotation
+	// and the model-view by the view rotation), so the side of the screen is the view-space x.
+	int code = int((f.view * float4(p, 0.0)).x >= 0.0 ? L.lookEm.z : L.lookEm.w) & 511;
+#else
 	int code = int(p.x >= 0.0 ? L.lookEm.z : L.lookEm.w);
+#endif
 	if (code == 0 || L.user0.w <= 0.0) return radiance;
 	float blockLight = float(code & 15) * (1.0 / 15.0);
 	if (blockLight <= 0.42) return radiance;
@@ -148,7 +160,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
-#ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_SCENE
+	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	const bool dimsLit = false;
+#elif defined(MCOPT_HAND)
 	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return vanilla;
 	const bool dimsLit = false;
 #else
@@ -370,7 +385,11 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	radiance += selfGlow;
 #ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_SCENE
+	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f); // (mcopt.shade.handGlow)
+#else
 	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L); // (mcopt.shade.handGlow)
+#endif
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
