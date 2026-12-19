@@ -783,9 +783,13 @@ public final class ShadePost {
 		// (mcopt.shade.handInScene) the hand draws into a copy of this image before bloom and the tone map: the rest of
 		// the chain waits for it (afterHandItem). Only under TAA at the window's size: the hand then has the window's depth
 		// to itself, the world's stays as the final pass reads it, and the TAA history never sees the hand.
-		// (Not in a third-person view, where the game draws no first-person hand: the frame is then the one without the key.)
+		// Not in a frame where the game draws no first-person hand (handDrawnThisFrame: a third-person view, F1, sleeping,
+		// spectator): the frame is then the one without the key. Not with depth of field blurring the hand under the XDR output
+		// either: that blur (ShadeDof.afterHand) changes main's colours only, and the hand's highlights above white would stay
+		// sharp. (The output, not this frame's XDR pass: that one comes and goes with what is hot on screen and in menus.)
 		if (ShadeEntity.inScene() && taa != null && depth != 0 && !taa.outputScaled() && ShadeRender.width(scene) == out.getWidth(0)
-			&& ShadeRender.height(scene) == out.getHeight(0) && Minecraft.getInstance().options.getCameraType().isFirstPerson() && handSceneReady()) {
+			&& ShadeRender.height(scene) == out.getHeight(0) && handDrawnThisFrame()
+			&& !(ShadeDof.blursHand() && psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.active()) && handSceneReady()) {
 			int sw = ShadeRender.width(scene), sh = ShadeRender.height(scene);
 			if (handScene == 0 || sw != handSceneWidth || sh != handSceneHeight) {
 				retire(handScene);
@@ -830,6 +834,20 @@ public final class ShadePost {
 	private static @Nullable GpuTexture handDepth;
 	private static float handDepthClear;
 	private static final ByteBuffer HAND_PARAMS = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
+
+	/**
+	 * Whether GameRenderer.renderItemInHand draws the first-person hand this frame: its own test, on the render state it reads
+	 * (extracted before the level renders): not a panorama, a player, a first-person camera, the camera's entity not asleep,
+	 * the HUD shown (F1) and not in spectator mode. Read at render3dHud's call, right before the hand pass.
+	 */
+	private static boolean handDrawnThisFrame() {
+		Minecraft mc = Minecraft.getInstance();
+		var state = mc.gameRenderer.gameRenderState();
+		var camera = state.levelRenderState.cameraRenderState;
+		return camera != null && !camera.isPanoramicMode && state.levelRenderState.playerRenderState.hasPlayer
+			&& state.optionsRenderState.cameraType.isFirstPerson() && (camera.entityRenderState == null || !camera.entityRenderState.isSleeping)
+			&& !state.guiRenderState.isHudHidden && mc.gameMode != null && mc.gameMode.getPlayerMode() != net.minecraft.world.level.GameType.SPECTATOR;
+	}
 
 	/** The hand's two passes, built the first time the hand is in the scene. */
 	private static boolean handSceneReady() {
