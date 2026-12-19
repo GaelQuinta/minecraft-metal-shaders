@@ -587,7 +587,7 @@ public final class ShadePost {
 	 */
 	private static MetalHooks.@Nullable Redirect handRedirect(RenderPassDescriptor d) {
 		String label = d.label().get();
-		if (pending != null && !"Item in hand".equals(label)) afterHandItem(); // (anything else drawn before the chain ran: the chain first)
+		if (pendingOut != null && !"Item in hand".equals(label)) afterHandItem(); // (anything else drawn before the chain ran: the chain first)
 		if (!"Item in hand".equals(label)) return null;
 		var colors = d.colorAttachments();
 		if (colors.size() != 1 || colors.get(0) == null || colors.get(0).clearValue().isPresent()) {
@@ -595,7 +595,7 @@ public final class ShadePost {
 			return null;
 		}
 		var texture = colors.get(0).textureView().texture();
-		if (pending != null) {
+		if (pendingOut != null) {
 			// (mcopt.shade.handInScene) into the scene's copy on the hand's own depth, which must have the copy's size
 			var depthAttachment = d.depthAttachment();
 			GpuTexture hd = depthAttachment == null ? null : depthAttachment.textureView().texture();
@@ -783,8 +783,9 @@ public final class ShadePost {
 		// (mcopt.shade.handInScene) the hand draws into a copy of this image before bloom and the tone map: the rest of
 		// the chain waits for it (afterHandItem). Only under TAA at the window's size: the hand then has the window's depth
 		// to itself, the world's stays as the final pass reads it, and the TAA history never sees the hand.
+		// (Not in a third-person view, where the game draws no first-person hand: the frame is then the one without the key.)
 		if (ShadeEntity.inScene() && taa != null && depth != 0 && !taa.outputScaled() && ShadeRender.width(scene) == out.getWidth(0)
-			&& ShadeRender.height(scene) == out.getHeight(0) && handSceneReady()) {
+			&& ShadeRender.height(scene) == out.getHeight(0) && Minecraft.getInstance().options.getCameraType().isFirstPerson() && handSceneReady()) {
 			int sw = ShadeRender.width(scene), sh = ShadeRender.height(scene);
 			if (handScene == 0 || sw != handSceneWidth || sh != handSceneHeight) {
 				retire(handScene);
@@ -793,23 +794,37 @@ public final class ShadePost {
 				handSceneWidth = sw;
 				handSceneHeight = sh;
 				handScene = ShadeRender.texture(ShadeConfig.HDR_FORMAT, sw, sh, false, "mcopt shade: hand in scene");
-				handDepthFix = ShadeRender.texture(ShadeRender.RGBA16F, sw, sh, false, "mcopt shade: hand in scene, depth");
 			}
 			TMP1[0] = scene;
 			passPlain(psoHandCopy, handScene, ShadeRender.DONT_CARE, TMP1, null, false, "mcopt shade: hand in scene, copy");
-			pending = new Pending(out, taa, depth, taaDepthTex, sharpen, f);
+			pendingOut = out;
+			pendingTaa = taa;
+			pendingDepth = depth;
+			pendingTaaDepth = taaDepthTex;
+			pendingSharpen = sharpen;
+			pendingFrame = f;
 			handDrawn = false;
 			return;
 		}
 		finish(scene, bloomSource, srcU, srcV, out, taa, depth, taaDepthTex, sharpen, f);
 	}
 
-	/** The chain after the hand, waiting for it (mcopt.shade.handInScene). */
-	private record Pending(GpuTexture out, mcopt.metal.shade.taa.@Nullable ShadeTaa taa, long depth, long taaDepthTex, float sharpen, ShadeFrame f) {
-	}
-
-	private static @Nullable Pending pending;
+	/** The chain after the hand, waiting for it (mcopt.shade.handInScene): its output while one is pending, and the rest of it. */
+	private static @Nullable GpuTexture pendingOut;
+	private static mcopt.metal.shade.taa.@Nullable ShadeTaa pendingTaa;
+	private static @Nullable ShadeFrame pendingFrame;
+	private static long pendingDepth, pendingTaaDepth;
+	private static float pendingSharpen;
 	private static long psoHandCopy, psoHandDepth, handScene, handDepthFix;
+	/**
+	 * The final pass's variants that read the hand's depth themselves (shade_post.metal SHADE_HAND_DEPTH), in place of the
+	 * depth fix-up pass, by the pipeline they stand in for; their library, built the first time the key is on.
+	 */
+	private static final java.util.Map<Long, Long> HAND_FINALS = new java.util.HashMap<>();
+	private static long handFinalLibrary, handFinalDepth;
+	private static boolean handFinalFailed;
+	private static final ByteBuffer HAND_FINAL_PARAMS = ByteBuffer.allocateDirect(112).order(ByteOrder.LITTLE_ENDIAN);
+	private static final long[] TMP8 = new long[8];
 	private static int handSceneWidth, handSceneHeight;
 	private static boolean handSceneFailed, handDrawn;
 	private static @Nullable GpuTexture handDepth;
@@ -843,25 +858,98 @@ public final class ShadePost {
 	 * the scene's copy, so bloom, the exposure meter, the final pass and the XDR output take it like the world.
 	 */
 	static void afterHandItem() {
-		Pending p = pending;
-		if (p == null) return;
-		pending = null;
-		long taaDepth = p.taaDepthTex();
+		GpuTexture out = pendingOut;
+		ShadeFrame f = pendingFrame;
+		if (out == null || f == null) return;
+		pendingOut = null;
+		pendingFrame = null;
+		long taaDepth = pendingTaaDepth;
 		GpuTexture hd = handDepth;
 		handDepth = null;
-		if (handDrawn && hd != null && taaDepth != 0 && psoHandDepth != 0) {
-			// the hand's pixels at their own depth for the final pass's haze, fog glow and volumetric light (shade_hand_depth)
+		if (handDrawn && hd != null && taaDepth != 0) {
+			// the hand's pixels at their own depth for the final pass's haze, fog glow and volumetric light: read by the final
+			// pass itself (handFinal), or, with mcopt.shade.handInScene.depthPass (live, default false: the first form,
+			// for comparison), written into a copy of the TAA depth first (shade_hand_depth)
 			MetalBridge.flushClear(encoder, hd);
 			HAND_PARAMS.clear();
 			HAND_PARAMS.putFloat(handDepthClear).putFloat(Live.f("mcopt.shade.handInScene.depth", 0.5f, 0.05f, 4f)).putFloat(0f).putFloat(0f).flip();
-			TMP2[0] = taaDepth;
-			TMP2[1] = MetalBridge.textureHandle(hd);
-			passPlain(psoHandDepth, handDepthFix, ShadeRender.DONT_CARE, TMP2, HAND_PARAMS, false, "mcopt shade: hand in scene, depth");
-			taaDepth = handDepthFix;
+			if (!Live.b(ShadeEntity.SCENE_KEY + ".depthPass", false) && handFinalReady()) {
+				handFinalDepth = MetalBridge.textureHandle(hd);
+			} else if (psoHandDepth != 0) {
+				if (handDepthFix == 0) handDepthFix = ShadeRender.texture(ShadeRender.RGBA16F, handSceneWidth, handSceneHeight, false, "mcopt shade: hand in scene, depth");
+				TMP2[0] = taaDepth;
+				TMP2[1] = MetalBridge.textureHandle(hd);
+				passPlain(psoHandDepth, handDepthFix, ShadeRender.DONT_CARE, TMP2, HAND_PARAMS, false, "mcopt shade: hand in scene, depth");
+				taaDepth = handDepthFix;
+			}
 		}
 		handDrawn = false;
-		finish(handScene, handScene, 1f, 1f, p.out(), p.taa(), p.depth(), taaDepth, p.sharpen(), p.f());
+		try {
+			finish(handScene, handScene, 1f, 1f, out, pendingTaa, pendingDepth, taaDepth, pendingSharpen, f);
+		} finally {
+			handFinalDepth = 0;
+		}
 	}
+
+	/** The final pass's library with SHADE_HAND_DEPTH, built the first time the hand's depth goes to the final pass. */
+	private static boolean handFinalReady() {
+		if (handFinalLibrary != 0) return true;
+		if (handFinalFailed) return false;
+		try {
+			handFinalLibrary = ShadeRender.library("#define SHADE_HAND_DEPTH\n" + ShadeMsl.post());
+			return true;
+		} catch (RuntimeException e) {
+			handFinalFailed = true;
+			System.out.println("[mcopt] shade: hand in scene, final pass with the hand's depth unavailable: " + e);
+			return false;
+		}
+	}
+
+	/** The final pass's variant with the hand's depth (SHADE_HAND_DEPTH) for the pipeline base, built when first drawn; 0 if none. */
+	private static long handFinal(long base) {
+		Long have = HAND_FINALS.get(base);
+		if (have != null) return have;
+		String name = base == psoFinal ? "shade_final" : base == psoFinalLean ? "shade_final_lean" : base == psoFinalDims ? "shade_final_dims"
+			: base == psoFinalXdr ? "shade_final_xdr" : base == psoFinalXdrLean ? "shade_final_xdr_lean" : base == psoFinalXdrDims ? "shade_final_xdr_dims"
+			: base == psoFinalHdr ? "shade_final_hdr" : base == psoFinalHdrLean ? "shade_final_hdr_lean" : base == psoFinalHdrDims ? "shade_final_hdr_dims" : null;
+		long pso = 0;
+		if (name != null && base != 0 && handFinalLibrary != 0) {
+			try {
+				pso = !name.contains("xdr") && !name.contains("hdr") ? ShadeRender.pipeline(handFinalLibrary, "shade_fs_vs", name, ShadeRender.RGBA8, 0)
+					: mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), handFinalLibrary, "shade_fs_vs", name, ShadeRender.RGBA8,
+						name.contains("hdr") ? ShadeRender.RGBA16F : ShadeRender.RG11B10F);
+			} catch (RuntimeException e) {
+				System.out.println("[mcopt] shade: hand in scene, " + name + " with the hand's depth unavailable: " + e);
+				pso = 0;
+			}
+		}
+		HAND_FINALS.put(base, pso);
+		return pso;
+	}
+
+	/**
+	 * In the final pass: its pipeline, textures and parameters with the hand's depth (handFinalDepth, this frame's) when it has
+	 * a variant for it; the textures and parameters to use are left in handFinalTextures and handFinalParams.
+	 */
+	private static long handFinalPass(long pso, long[] textures, ByteBuffer p) {
+		handFinalTextures = textures;
+		handFinalParams = p;
+		if (handFinalDepth == 0) return pso;
+		long hp = handFinal(pso);
+		if (hp == 0) return pso;
+		System.arraycopy(textures, 0, TMP8, 0, 7);
+		TMP8[7] = handFinalDepth;
+		HAND_FINAL_PARAMS.clear();
+		HAND_FINAL_PARAMS.put(p.duplicate());
+		HAND_FINAL_PARAMS.put(HAND_PARAMS.duplicate());
+		HAND_FINAL_PARAMS.flip();
+		handFinalTextures = TMP8;
+		handFinalParams = HAND_FINAL_PARAMS;
+		return hp;
+	}
+
+	private static long[] handFinalTextures = TMP7;
+	private static ByteBuffer handFinalParams = params;
 
 	private static void finish(long scene, long bloomSource, float srcU, float srcV, GpuTexture out, mcopt.metal.shade.taa.@Nullable ShadeTaa taa,
 		long depth, long taaDepthTex, float sharpen, ShadeFrame f) {
@@ -1017,11 +1105,12 @@ public final class ShadePost {
 			if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'mcopt shade: final (XDR)'");
 			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean ? psoFinalHdrLean : psoFinalHdr)
 				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean ? psoFinalXdrLean : psoFinalXdr);
-			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, TMP7, params,
+			finalPso = handFinalPass(finalPso, TMP7, params);
+			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, handFinalTextures, handFinalParams,
 				fullHdr ? "mcopt shade: final (full HDR)" : "mcopt shade: final (XDR)");
 		} else {
-			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && psoFinalLean != 0 ? psoFinalLean : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
-				params, "mcopt shade: final");
+			long finalPso = handFinalPass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && psoFinalLean != 0 ? psoFinalLean : psoFinal, TMP7, params);
+			pass(finalPso, finalTarget, ShadeRender.DONT_CARE, handFinalTextures, handFinalParams, "mcopt shade: final");
 		}
 		if (upscale) {
 			// (the XDR excess stays at the output size: the present's compose samples it by uv, mcxdr.m)
