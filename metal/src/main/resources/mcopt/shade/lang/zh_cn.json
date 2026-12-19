@@ -758,6 +758,8 @@
   "%d shaders failed to build (see the log)": "%d 个着色器构建失败（见日志）",
   "ready": "就绪",
   "shaders ready": "着色器就绪",
+  "shaders are compiling in the background (%d of %d). Expect stuttering for the first minute or two.": "着色器正在后台编译（%d / %d）。最初一两分钟内可能会出现卡顿。",
+  "shaders are compiling in the background. Expect stuttering for the first minute or two.": "着色器正在后台编译。最初一两分钟内可能会出现卡顿。",
   "preparing the tracer": "正在准备追踪器",
   "preparing the scene": "正在准备场景",
   "not traced here": "此处不追踪",
