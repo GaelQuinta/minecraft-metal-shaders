@@ -358,6 +358,50 @@ public final class ShadePost {
 		if (ShadeExperimental.PTGI) ShadePixelGi.begin(enc, width, height, liveWidth, liveHeight, taa != null && !ShadeResolution.fixed());
 	}
 
+	/** Stage only the format-dependent targets and PSOs. A failed allocation or save leaves the active frame intact. */
+	static final class FormatChange implements AutoCloseable {
+		private long sky, decode, a, b;
+		private final int format;
+
+		FormatChange(int format) {
+			this.format = format;
+		}
+
+		void prepare() {
+			if (format == ShadeConfig.HDR_FORMAT || !initialized) return;
+			if (psoEndSky != 0) sky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", format, 0);
+			decode = ShadeRender.pipeline(library, "shade_fs_vs", "shade_bridge_decode", format, 0);
+			if (hdr[0] == 0) return;
+			a = ShadeRender.texture(format, width, height, false, "mcopt shade: HDR world A");
+			if (hdr[1] != hdr[0]) b = ShadeRender.texture(format, width, height, false, "mcopt shade: HDR world B");
+		}
+
+		void commit() {
+			ShadeConfig.HDR_FORMAT = format;
+			if (decode == 0) return;
+			retire(psoEndSky);
+			retire(psoDecode);
+			psoEndSky = sky;
+			psoDecode = decode;
+			sky = decode = 0;
+			if (a == 0) return;
+			retire(hdr[0]);
+			if (hdr[1] != hdr[0]) retire(hdr[1]);
+			hdr[0] = a;
+			hdr[1] = b == 0 ? a : b;
+			a = b = 0;
+			prevWritten = false;
+			ShadeFrameUpdater.LOOK.snapExposure();
+		}
+
+		@Override public void close() {
+			if (sky != 0) MetalBridge.release(sky);
+			if (decode != 0) MetalBridge.release(decode);
+			if (a != 0) MetalBridge.release(a);
+			if (b != 0) MetalBridge.release(b);
+		}
+	}
+
 	private static void resize(int w, int h) {
 		retire(hdr[0]);
 		if (hdr[1] != hdr[0]) retire(hdr[1]);
@@ -374,20 +418,24 @@ public final class ShadePost {
 
 	/** The bloom pyramid for a w x h source (the HDR world, or the resolver's image); kept while the size stays. */
 	private static void sizeBloom(int w, int h) {
-		if (w == bloomWidth && h == bloomHeight) return;
-		for (long t : bloomLevels) retire(t);
-		for (long t : bloomAccum) retire(t);
+		int n = ShadeConfig.BLOOM ? ShadeConfig.BLOOM_LEVELS : 0;
+		boolean same = w == bloomWidth && h == bloomHeight;
+		if (same && bloomLevels.length == n) return;
+		// Changing tier at the same output size adds or removes only the tail of the pyramid.
+		int keep = same ? Math.min(n, bloomLevels.length) : 0;
+		for (int i = keep; i < bloomLevels.length; i++) retire(bloomLevels[i]);
+		for (int i = Math.max(0, keep - 1); i < bloomAccum.length; i++) retire(bloomAccum[i]);
 		bloomWidth = w;
 		bloomHeight = h;
-		int n = ShadeConfig.BLOOM ? ShadeConfig.BLOOM_LEVELS : 0;
-		bloomLevels = new long[n];
-		bloomAccum = new long[n];
+		bloomLevels = java.util.Arrays.copyOf(bloomLevels, n);
+		bloomAccum = java.util.Arrays.copyOf(bloomAccum, n);
 		int lw = w, lh = h;
 		for (int i = 0; i < n; i++) {
 			lw = Math.max(1, (lw + 1) / 2);
 			lh = Math.max(1, (lh + 1) / 2);
 			// (2.0.1 opt) RG11B10F (4 B/px lossless RGB HDR) + skip coarsest bloomAccum[n - 1] when n >= 3 (folded into bloomAccum[n - 2])
-			bloomLevels[i] = ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom L" + i);
+			if (i < keep - 1) continue;
+			if (i >= keep) bloomLevels[i] = ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom L" + i);
 			bloomAccum[i] = (i == 0 || (n >= 3 && i == n - 1)) ? 0 : ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom U" + i);
 		}
 		ShadeRender.resource(3, n > 1 ? bloomAccum[1] : 0);

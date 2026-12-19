@@ -85,16 +85,28 @@ public final class ShadeWeather {
 	public static final boolean MODULE = flag("mcopt.shade.weather", true);
 	public static final boolean ON = Shade.ENABLED && MODULE;
 	public static final boolean PUDDLES = flag("mcopt.shade.puddles", true);
-	public static final boolean PUDDLE_SSR = PUDDLES && flag("mcopt.shade.puddleSsr", Shade.TIER >= 1);
+	public static boolean PUDDLE_SSR = puddleSsr(Shade.TIER);
+	public static boolean puddleSsr(int tier) {
+		return PUDDLES && flag("mcopt.shade.puddleSsr", tier >= 1);
+	}
 	/** The 2x2 quad shares one reflection ray (each lane marches a quarter of it): default except ultra. */
-	public static final boolean PUDDLE_QUAD = flag("mcopt.shade.puddleQuad", Shade.TIER < 3);
+	public static boolean PUDDLE_QUAD = puddleQuad(Shade.TIER);
+	public static boolean puddleQuad(int tier) {
+		return flag("mcopt.shade.puddleQuad", tier < 3);
+	}
 	/** March steps per ray (quad-shared: split over 4 lanes) + 3 bisection steps. */
-	public static final int PUDDLE_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.puddleSteps", PUDDLE_QUAD ? new int[] {12, 12, 20, 24}[Shade.TIER]
-		: new int[] {8, 10, 14, 20}[Shade.TIER]), 4, 64);
+	public static int PUDDLE_STEPS = puddleSteps(Shade.TIER);
+	public static int puddleSteps(int tier) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.puddleSteps", puddleQuad(tier) ? new int[] {12, 12, 20, 24}[tier]
+			: new int[] {8, 10, 14, 20}[tier]), 4, 64);
+	}
 	public static final float PUDDLE_DIST = Math.clamp(floatFlag("mcopt.shade.puddleDist", 64f), 8f, 256f);
 	public static final boolean RIPPLES = flag("mcopt.shade.ripples", true);
 	/** Raindrop grids: 2 (quality, ultra) or 1 with faster drops (performance, balanced: about half the cost). */
-	public static final int RIPPLE_LAYERS = Integer.getInteger("mcopt.shade.rippleLayers", Shade.TIER >= 2 ? 2 : 1) >= 2 ? 2 : 1;
+	public static int RIPPLE_LAYERS = rippleLayers(Shade.TIER);
+	public static int rippleLayers(int tier) {
+		return Integer.getInteger("mcopt.shade.rippleLayers", tier >= 2 ? 2 : 1) >= 2 ? 2 : 1;
+	}
 	/**
 	 * Budget gates (performance, balanced): no sun highlight on wet surfaces in heavy rain (the sun is behind the clouds),
 	 * raindrop rings only where the puddle mirror shows them, rain streaks lit by the sky's mean light (no sky-view LUT per
@@ -103,7 +115,10 @@ public final class ShadeWeather {
 	 * feet reflect 2-5 % and keep the sky alone). The mirror (grazing views) is untouched. Quality/ultra keep the full shading
 	 * (dev bits 32/64/128/256/512/131072 price each gate there).
 	 */
-	public static final boolean LITE = flag("mcopt.shade.weatherLite", Shade.TIER <= 1);
+	public static boolean LITE = lite(Shade.TIER);
+	public static boolean lite(int tier) {
+		return flag("mcopt.shade.weatherLite", tier <= 1);
+	}
 	/**
 	 * M3.3 rain budget options (mcopt.shade.rainBudget: a comma list of gate, ripples, steps; empty or none = M3.2), each with
 	 * a small look cost: gate = puddle reflections marched from F x P 0.06 (puddles within ~3 blocks of the feet lose a ~5 %
@@ -137,7 +152,10 @@ public final class ShadeWeather {
 	public static final boolean LIGHTNING = flag("mcopt.shade.lightning", true);
 	/** HDR only: the terrain reads the tint map through ShadeResources (no reader in LDR, so no tint pass either). */
 	public static final boolean COLOR_SHADOWS = ON && Shade.SHADOWS && mcopt.metal.shade.ShadeConfig.HDR && flag("mcopt.shade.colorShadows", true);
-	public static final int COLOR_SHADOW_RES = Integer.getInteger("mcopt.shade.colorShadowRes", Shade.TIER >= 3 ? 2048 : 1024) >= 2048 ? 2048 : 1024;
+	public static int COLOR_SHADOW_RES = colorShadowRes(Shade.TIER);
+	public static int colorShadowRes(int tier) {
+		return Integer.getInteger("mcopt.shade.colorShadowRes", tier >= 3 ? 2048 : 1024) >= 2048 ? 2048 : 1024;
+	}
 	public static final float TIME_SCALE = Math.clamp(floatFlag("mcopt.shade.weatherTime", 1f), 0.1f, 100f);
 	public static final float FORCE_WET = floatFlag("mcopt.shade.wetness", -1f);
 	public static final float FORCE_SNOW = floatFlag("mcopt.shade.snowAmount", -1f);
@@ -149,7 +167,7 @@ public final class ShadeWeather {
 	 */
 	public static final boolean WET_ALL = flag("mcopt.shade.wetAll", true);
 	/** Film reflections' gate (F x k x gloss; 0 = off): on wherever the puddles reflect (puddleSsr: not on performance). */
-	static final float WET_SSR = PUDDLE_SSR ? 0.06f : 0f;
+	static float WET_SSR = PUDDLE_SSR ? 0.06f : 0f;
 
 	/** ShadeResources entries (shade_look.metal): last frame's linear view depth (TAA history), the coloured-shadow map. */
 	public static final int RES_PREV_DEPTH = 5, RES_SHADOW_TINT = 6, RES_NOISE = 4;
@@ -480,9 +498,22 @@ public final class ShadeWeather {
 	 * made it crash with XPC_ERROR_CONNECTION_INTERRUPTED, see WATER_M21.md).
 	 */
 	public static String prelude(boolean translucent) {
+		return prelude(translucent, Shade.TIER);
+	}
+
+	public static void reloadPreset(int tier) {
+		LITE = lite(tier);
+		PUDDLE_SSR = puddleSsr(tier);
+		PUDDLE_QUAD = puddleQuad(tier);
+		PUDDLE_STEPS = puddleSteps(tier);
+		RIPPLE_LAYERS = rippleLayers(tier);
+		WET_SSR = PUDDLE_SSR ? 0.06f : 0f;
+	}
+
+	public static String prelude(boolean translucent, int tier) {
 		if (!MODULE) return "";
 		StringBuilder s = new StringBuilder("#define SHADE_WEATHER\n");
-		if (LITE) s.append("#define SHADE_WX_LITE\n");
+		if (lite(tier)) s.append("#define SHADE_WX_LITE\n");
 		if (B_GATE) s.append("#define SHADE_WX_B_GATE\n");
 		if (B_RIPPLE) s.append("#define SHADE_WX_B_RIPPLE\n");
 		if (B_STEPS) s.append("#define SHADE_WX_B_STEPS\n");
@@ -490,10 +521,10 @@ public final class ShadeWeather {
 		// (M3.3 wet ground; not in the translucent fragment: that pipeline is at the edge of what the Metal compiler builds)
 		if (WET_ALL && !translucent) s.append("#define SHADE_WET_ALL\n");
 		if (PUDDLES && !translucent) s.append("#define SHADE_PUDDLES\n");
-		if (PUDDLE_SSR && !translucent) s.append("#define SHADE_PUDDLE_SSR\n#define SHADE_PUDDLE_STEPS ").append(PUDDLE_STEPS).append('\n')
+		if (puddleSsr(tier) && !translucent) s.append("#define SHADE_PUDDLE_SSR\n#define SHADE_PUDDLE_STEPS ").append(puddleSteps(tier)).append('\n')
 			.append("#define SHADE_PUDDLE_DIST ").append(String.format(Locale.ROOT, "%.1f", PUDDLE_DIST)).append('\n')
-			.append(PUDDLE_QUAD ? "#define SHADE_PUDDLE_QUAD\n" : "");
-		if (RIPPLES) s.append("#define SHADE_RIPPLES\n#define SHADE_RIPPLE_LAYERS ").append(RIPPLE_LAYERS).append('\n');
+			.append(puddleQuad(tier) ? "#define SHADE_PUDDLE_QUAD\n" : "");
+		if (RIPPLES) s.append("#define SHADE_RIPPLES\n#define SHADE_RIPPLE_LAYERS ").append(rippleLayers(tier)).append('\n');
 		if (SNOW) s.append("#define SHADE_SNOW_COVER\n");
 		if (SNOW && SNOW_GRAIN) s.append("#define SHADE_SNOW_GRAIN\n"); // (2026-10-11)
 		if (LIGHTNING) s.append("#define SHADE_LIGHTNING\n");

@@ -51,10 +51,10 @@ public final class Shade {
 	 * steps, SSR steps, shadow map size. Default {@link #PRESET_DEFAULT}; unknown names fall back to it.
 	 */
 	public static final String PRESET_DEFAULT = ENABLED && mcopt.metal.Profile.smallGpu() ? "performance" : "balanced";
-	public static final int TIER = tier(System.getProperty("mcopt.shade.preset", PRESET_DEFAULT));
-	public static final String PRESET = new String[] {"performance", "balanced", "quality", "ultra"}[TIER];
+	public static volatile int TIER = tier(System.getProperty("mcopt.shade.preset", PRESET_DEFAULT));
+	public static volatile String PRESET = new String[] {"performance", "balanced", "quality", "ultra"}[TIER];
 
-	private static int tier(String name) {
+	static int tier(String name) {
 		return switch (name.trim().toLowerCase(java.util.Locale.ROOT)) {
 			case "performance", "p" -> 0;
 			case "balanced", "b" -> 1;

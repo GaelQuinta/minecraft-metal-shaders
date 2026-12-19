@@ -50,7 +50,7 @@ public final class ShadeConfig {
 	 * rgba16f from balanced up), rg11b10f or rgba16f. (1.2.7 candidate 7, Gael's choice 2026-11-09: balanced moved to rgba16f: its alpha
 	 * carries the swaying leaves' flag to the TAA (ShadeTaa leafMotion), backlit canopies flicker 40-47 % less, -4.5 % fps.)
 	 */
-	public static final int HDR_FORMAT = hdrFormat();
+	public static volatile int HDR_FORMAT = hdrFormat(Shade.TIER);
 	public static final boolean BLOOM = HDR && flag("mcopt.shade.bloom", true);
 	public static final boolean AUTO_EXPOSURE = HDR && !"fixed".equalsIgnoreCase(System.getProperty("mcopt.shade.exposure", "auto").trim());
 	public static final boolean PCSS = flag("mcopt.shade.pcss", true);
@@ -65,19 +65,19 @@ public final class ShadeConfig {
 		case "fantasy" -> Fantasy.LOOK;
 		default -> 0;
 	};
-	public static final int TIER = Shade.TIER;
+	public static int TIER = Shade.TIER;
 	/** Bloom levels (half size down to 1/2^levels). */
-	public static final int BLOOM_LEVELS = TIER >= 2 ? 7 : 6;
+	public static int BLOOM_LEVELS = TIER >= 2 ? 7 : 6;
 
 	private ShadeConfig() {
 	}
 
-	private static int hdrFormat() {
+	static int hdrFormat(int tier) {
 		String v = System.getProperty("mcopt.shade.hdrFormat", "auto").trim().toLowerCase(Locale.ROOT);
 		if (v.equals("rg11b10f")) return 92;
 		if (v.equals("rgba16f")) return 115;
 		// Keep RGBA16F when Distant Horizons is loaded so Performance retains direct HDR composite and TAA depth packing.
-		return Shade.TIER >= 1 || mcopt.metal.DhCompat.loaded() ? 115 : 92;
+		return tier >= 1 || mcopt.metal.DhCompat.loaded() ? 115 : 92;
 	}
 
 	static boolean flag(String key, boolean fallback) {

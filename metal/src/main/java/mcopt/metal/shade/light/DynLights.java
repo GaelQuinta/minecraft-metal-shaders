@@ -252,7 +252,7 @@ public final class DynLights {
 				long err = stack.nmalloc(1, 4096);
 				MemoryUtil.memPutByte(err, (byte) 0);
 				long t0 = mcopt.metal.shade.ShadeCompile.now();
-				state = DynLightNative.create(ctx, MemoryUtil.memAddress(src), BYTES, RING, Math.max(1, DynLightConfig.VOLUMES), Occupancy.BYTES, IRR_X, IRR_Y, IRR_Z, err, 4096);
+				state = DynLightNative.create(ctx, MemoryUtil.memAddress(src), BYTES, RING, DynLightConfig.CAPACITY, Occupancy.BYTES, IRR_X, IRR_Y, IRR_Z, err, 4096);
 				mcopt.metal.shade.ShadeCompile.setup("dynamic lights", t0);
 				if (state == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 				flood = DynLightNative.hasFlood(state);
@@ -411,7 +411,7 @@ public final class DynLights {
 		int gz0 = Math.floorDiv((int) Math.floor(camZ) + 4, CELL) * CELL - GRID_Z * CELL / 2;
 		b.putInt(0, count).putInt(4, volumes).putInt(8, frame).putInt(12, fastOmni ? 1 : 0);
 		b.putFloat(16, (float) (gx0 - camX)).putFloat(20, (float) (gy0 - camY)).putFloat(24, (float) (gz0 - camZ)).putFloat(28, 1f / CELL);
-		b.putFloat(32, Math.max(1, DynLightConfig.VOLUMES)).putFloat(36, DynLightConfig.strength()).putFloat(40, DynLightConfig.spec()).putFloat(44, DynLightConfig.entity());
+		b.putFloat(32, DynLightConfig.CAPACITY).putFloat(36, DynLightConfig.strength()).putFloat(40, DynLightConfig.spec()).putFloat(44, DynLightConfig.entity());
 		int ix0 = (int) Math.floor(camX) - IRR_X / 2, iy0 = (int) Math.floor(camY) - IRR_Y / 2, iz0 = (int) Math.floor(camZ) - IRR_Z / 2;
 		b.putFloat(48, (float) (ix0 - camX)).putFloat(52, (float) (iy0 - camY)).putFloat(56, (float) (iz0 - camZ)).putFloat(60, count > 0 && !fastOmni ? 1f : 0f);
 		// (2.0.1 opt) skip zeroing + uploading 24 KB cells grid when count == 0 (shaders early-exit on info.x == 0)
@@ -494,7 +494,15 @@ public final class DynLights {
 		}
 	}
 
-	private static final boolean[] SLAB_USED = new boolean[Math.max(1, DynLightConfig.VOLUMES)];
+	private static final boolean[] SLAB_USED = new boolean[DynLightConfig.CAPACITY];
+
+	public static void reloadPreset(int tier) {
+		int count = DynLightConfig.volumes(tier);
+		if (count < DynLightConfig.VOLUMES) {
+			for (Src s : SOURCES.values()) if (s.slab >= count) freeSlab(s);
+		}
+		DynLightConfig.VOLUMES = count;
+	}
 
 	private static int allocSlab() {
 		for (int i = 0; i < DynLightConfig.VOLUMES; i++) {

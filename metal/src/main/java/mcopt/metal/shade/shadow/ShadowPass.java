@@ -233,6 +233,44 @@ public final class ShadowPass {
 		ShadowNative.bind(enc, p.shadow, TEXTURE_SLOT, SAMPLER_SLOT);
 	}
 
+	/** Called between frames. Preserve shaders, caster buffers, samplers and the optional 512px tint map. */
+	public static boolean resize(int resolution, int tint, java.util.function.BooleanSupplier save) {
+		ShadowPass p = instance;
+		boolean depthChanged = ShadowConfig.RES != resolution;
+		boolean tintChanged = mcopt.metal.shade.weather.ShadeWeather.COLOR_SHADOW_RES != tint;
+		long maps = 0;
+		if (p != null && p.shadow != 0 && (depthChanged || tintChanged && p.tintMap != 0)) {
+			maps = ShadowNative.maps(p.shadow, resolution, tint);
+			if (maps == 0) throw new IllegalStateException("Cannot allocate shadow maps at " + resolution);
+		}
+		try {
+			if (!save.getAsBoolean()) return false;
+			ShadowConfig.RES = resolution;
+			mcopt.metal.shade.weather.ShadeWeather.COLOR_SHADOW_RES = tint;
+			if (p == null || maps == 0) return true;
+			if (depthChanged) mcopt.metal.shade.ShadeShadows.clearBinding();
+			if (tintChanged && p.tintMap != 0) {
+				mcopt.metal.shade.ShadeRender.resource(mcopt.metal.shade.weather.ShadeWeather.RES_SHADOW_TINT, 0);
+				mcopt.metal.shade.ShadeBindings.setShadowTint(0, 1f, 1f, -1f, -1f);
+			}
+			ShadowNative.finish(p.shadow, maps);
+			maps = 0;
+			p.texture = ShadowNative.texture(p.shadow);
+			p.tintMap = ShadowNative.tintTexture(p.shadow);
+			p.tintRes = tint;
+			p.preparedToken = -1;
+			p.prepared = false;
+			if (depthChanged) {
+				p.cascades[1].valid = false;
+				p.backPart = -1;
+				p.spreadReady = p.spreadFailed = false;
+			}
+			return true;
+		} finally {
+			if (maps != 0) ShadowNative.finish(0, maps);
+		}
+	}
+
 	// ---- frame hooks (ShadowLevelRendererMixin) ----
 
 	/**

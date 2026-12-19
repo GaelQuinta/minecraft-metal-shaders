@@ -463,7 +463,12 @@ static id<MTLTexture> wavesTexture(Ctx *ctx, int size, NSString *label) {
 }
 
 id<MTLTexture> mc_water_waves(Ctx *ctx, WaterState *s, int size) {
-	if (!s->waves) s->waves = wavesTexture(ctx, size, @"mcopt shade water: baked waves");
+	if (!s->waves || s->waves.width != (NSUInteger)size) {
+		id<MTLTexture> next = wavesTexture(ctx, size, @"mcopt shade water: baked waves");
+		if (!next) return nil;
+		[s->waves release];
+		s->waves = next;
+	}
 	s->swellBaked = 0;
 	return s->waves;
 }

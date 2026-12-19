@@ -29,10 +29,10 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.preset} (performance, like the base): performance | balanced | quality | ultra picks the defaults below.</li>
  * <li>{@code mcopt.shade.vl.scale}: march resolution relative to the render target (P 0.25, B 0.33, Q 0.5, U 0.5; at the
  * native 3024x1964 Retina target 0.25 is 756x491, VL tools/shade/vlbench.sh prices each).</li>
- * <li>{@code mcopt.shade.vl.steps}: shadow-map samples per ray (P 10, B 12, Q 16, U 24).</li>
- * <li>{@code mcopt.shade.vl.nearSteps}: canopy-mist samples, linear over the first ~40 blocks (P 6, B 8, Q 10, U 12; 0 = the
+ * <li>{@code mcopt.shade.vl.steps}: shadow-map samples per ray (P 8, B 12, Q 16, U 24).</li>
+ * <li>{@code mcopt.shade.vl.nearSteps}: canopy-mist samples, linear over the first ~40 blocks (P 5, B 8, Q 10, U 12; 0 = the
  * canopy mist rides on the main march, as before M2's review).</li>
- * <li>{@code mcopt.shade.vl.ssTaps}: screen-space crepuscular taps toward the sun (P 6, B 8, Q 10, U 12); 0 = off.</li>
+ * <li>{@code mcopt.shade.vl.ssTaps}: screen-space crepuscular taps toward the sun (P 5, B 8, Q 10, U 12); 0 = off.</li>
  * <li>{@code mcopt.shade.vl.dist}: march distance in blocks (P 160, B 160, Q 224, U 224).</li>
  * <li>{@code mcopt.shade.vl.strength} (1): overall brightness of the shafts.</li>
  * <li>{@code mcopt.shade.vl.mist} (1): density of the canopy mist (the air under trees and overhangs that shows the shafts).</li>
@@ -78,14 +78,28 @@ import mcopt.metal.shade.Shade;
  */
 public final class VlConfig {
 	public static final boolean ENABLED = Shade.ENABLED && Boolean.parseBoolean(System.getProperty("mcopt.shade.vl", "true"));
-	public static final String PRESET = Shade.PRESET;
-	private static final int TIER = Shade.TIER;
-	public static final float SCALE = clamp(floatProperty("mcopt.shade.vl.scale", new float[] {0.25f, 0.33f, 0.5f, 0.5f}[TIER]), 0.125f, 1f);
-	public static final int STEPS = Math.max(4, Math.min(64, Integer.getInteger("mcopt.shade.vl.steps", new int[] {8, 12, 16, 24}[TIER])));
+	public static String PRESET;
+	private static int TIER;
+	public static float SCALE;
+	public static int STEPS;
 	/** Canopy-mist samples (its own linear march over the first ~40 blocks, where the shafts under trees are): P 5, B 8, Q 10, U 12. */
-	public static final int NEAR_STEPS = Math.max(0, Math.min(32, Integer.getInteger("mcopt.shade.vl.nearSteps", new int[] {5, 8, 10, 12}[TIER])));
-	public static final int SS_TAPS = Math.max(0, Math.min(32, Integer.getInteger("mcopt.shade.vl.ssTaps", new int[] {5, 8, 10, 12}[TIER])));
-	public static final float DIST = clamp(floatProperty("mcopt.shade.vl.dist", TIER >= 2 ? 224f : 160f), 16f, 512f);
+	public static int NEAR_STEPS;
+	public static int SS_TAPS;
+	public static float DIST;
+
+	static {
+		reloadPreset();
+	}
+
+	public static void reloadPreset() {
+		PRESET = Shade.PRESET;
+		TIER = Shade.TIER;
+		SCALE = clamp(floatProperty("mcopt.shade.vl.scale", new float[] {0.25f, 0.33f, 0.5f, 0.5f}[TIER]), 0.125f, 1f);
+		STEPS = Math.max(4, Math.min(64, Integer.getInteger("mcopt.shade.vl.steps", new int[] {8, 12, 16, 24}[TIER])));
+		NEAR_STEPS = Math.max(0, Math.min(32, Integer.getInteger("mcopt.shade.vl.nearSteps", new int[] {5, 8, 10, 12}[TIER])));
+		SS_TAPS = Math.max(0, Math.min(32, Integer.getInteger("mcopt.shade.vl.ssTaps", new int[] {5, 8, 10, 12}[TIER])));
+		DIST = clamp(floatProperty("mcopt.shade.vl.dist", TIER >= 2 ? 224f : 160f), 16f, 512f);
+	}
 	public static final float STRENGTH = Math.max(0f, floatProperty("mcopt.shade.vl.strength", 1f));
 	public static final float MIST = Math.max(0f, floatProperty("mcopt.shade.vl.mist", 1f));
 	public static final boolean EXTINCTION = Boolean.parseBoolean(System.getProperty("mcopt.shade.vl.extinction", "true"));

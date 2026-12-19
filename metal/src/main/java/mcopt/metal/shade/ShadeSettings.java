@@ -29,11 +29,10 @@ import java.util.Map;
  * (1.1, 2026-10-13; players on Reddit asked for shader settings in game) The player's settings that several modules read as
  * typed values (the rest are read where they are used, through Live; every setting of the screen is in ShadeOptions). Each one is a system property, so
  * config/mcopt.properties and -D flags set it as before; the screen changes it live and writes the changed ones back to
- * config/mcopt.properties when it closes. Everything but the preset applies on the next frame (the preset sizes every module's
- * buffers and passes at startup). The defaults are the look as released: every multiplier at 100.
+ * config/mcopt.properties only on Apply. The defaults are the look as released: every multiplier at 100.
  *
  * <ul>
- * <li>{@code mcopt.shade.preset}: performance, balanced, quality, ultra (at the next start).</li>
+ * <li>{@code mcopt.shade.preset}: performance, balanced, quality, ultra (on Apply).</li>
  * <li>{@code mcopt.shade.look}: epic, storybook, natural, fantasy (Fantasy), iteration (calm filmic: hue-keeping soft tone curve, neutral grade).</li>
  * <li>{@code mcopt.shade.ev} (0): brightness in EV, -2..2.</li>
  * <li>{@code mcopt.shade.user.saturation} (100): percent, 0..150 (2x turned a sunset neon orange, v11-s1).</li>
@@ -103,7 +102,7 @@ public final class ShadeSettings {
 	/**
 	 * Re-reads every setting from its system property (ShadeLook.update, once per frame: ~13 lookups). The screen sets the
 	 * properties too, so this changes nothing then; a bench phase or variant that sets one (mcbench.variantShots) shows on the
-	 * next frame, as the other live flags do. The preset is not re-read (it applies at the next start).
+	 * next frame, as the other live flags do. The preset is not re-read (it changes on Apply).
 	 */
 	public static void sync() {
 		look = indexOf(LOOKS, System.getProperty(LOOK, "epic"), 0);
@@ -211,21 +210,124 @@ public final class ShadeSettings {
 	 * removed, so the default follows the preset and later releases). The property itself is set by the caller.
 	 */
 	static synchronized void changed(String key, String value) {
+		if (editing) {
+			draft.put(key, value);
+			return;
+		}
 		CHANGED.put(key, value);
 	}
 
 	/** Writes the changed settings to config/mcopt.properties (each key's line replaced, or added at the end). */
 	public static synchronized void save(Path gameDir) {
-		if (CHANGED.isEmpty()) return;
+		if (!editing && write(gameDir, CHANGED)) CHANGED.clear();
+	}
+
+	// One menu tree shares one edit. A null value removes the override (including after a preset change).
+	private static boolean editing;
+	private static final Map<String, String> draft = new LinkedHashMap<>();
+	private static final Map<String, String> original = new LinkedHashMap<>();
+	private static final Map<String, String> deferred = new LinkedHashMap<>();
+
+	static void beginEdit() {
+		if (editing) return;
+		editing = true;
+		if (ShadeExperimental.PTGI) ShadeGiQuality.snapshot(original);
+	}
+
+	static void remember(String key) {
+		if (editing && !original.containsKey(key)) original.put(key, System.getProperty(key));
+	}
+
+	static boolean defer(String key, String value) {
+		if (!editing) return false;
+		deferred.put(key, value);
+		changed(key, value);
+		return true;
+	}
+
+	static String deferredValue(String key) {
+		return deferred.get(key);
+	}
+
+	// These live controls inherit a different value per tier. A reset must not pin the old tier in memory.
+	private static boolean followsPreset(String key) {
+		return switch (key) {
+			case "mcopt.shade.clouds.scale", "mcopt.shade.clouds.steps", "mcopt.shade.clouds.lightSteps",
+				"mcopt.shade.clouds.checker", "mcopt.shade.vl.scaleLive", "mcopt.shade.vl.stepsLive",
+				"mcopt.shade.taaMode", "mcopt.shade.drsFps", "mcopt.shade.water.quality", "mcopt.shade.netherShimmer" -> true;
+			default -> false;
+		};
+	}
+
+	static String value(String key) {
+		if (draft.containsKey(key) && followsPreset(key)) return draft.get(key);
+		return deferred.containsKey(key) ? deferred.get(key) : System.getProperty(key);
+	}
+
+	static int menuTier() {
+		return deferred.containsKey(PRESET) ? Shade.tier(deferred.get(PRESET)) : Shade.TIER;
+	}
+
+	static void put(String key, String value) {
+		if (value == null) System.clearProperty(key);
+		else System.setProperty(key, value);
+	}
+
+	static void cancelEdit() {
+		if (!editing) return;
+		if (ShadeExperimental.PTGI && draft.keySet().stream().anyMatch(k -> k.startsWith("mcopt.shade.ptgi"))) ShadeGiQuality.idle();
+		else if (ShadeExperimental.PTGI) original.keySet().removeIf(k -> k.startsWith("mcopt.shade.ptgi"));
+		original.forEach(ShadeSettings::put);
+		endEdit();
+		sync();
+	}
+
+	static void commitProperties() {
+		deferred.forEach((key, value) -> {
+			if (!key.equals("mcopt.shade") && !key.equals(ShadeExperimental.KEY)) put(key, value);
+		});
+		draft.forEach((key, value) -> {
+			if (value == null && followsPreset(key)) System.clearProperty(key);
+		});
+	}
+
+	private static void endEdit() {
+		editing = false;
+		draft.clear();
+		original.clear();
+		deferred.clear();
+	}
+
+	static synchronized boolean applyEdit(Path gameDir) {
+		if (!editing) return true;
+		Map<String, String> changes = new LinkedHashMap<>(CHANGED);
+		changes.putAll(draft);
+		boolean quality = deferred.containsKey(PRESET) || deferred.containsKey("mcopt.shade.shadowRes")
+			|| deferred.containsKey("mcopt.shade.ssrSteps") || deferred.containsKey("mcopt.shade.ssrQuad");
+		if (quality) {
+			if (!ShadeQuality.apply(menuTier(), () -> write(gameDir, changes))) return false;
+		} else {
+			if (!write(gameDir, changes)) return false;
+			commitProperties();
+		}
+		if (changes.containsKey("mcopt.shade")) ShadeToggle.pending = Boolean.valueOf(changes.get("mcopt.shade"));
+		if (changes.containsKey(ShadeExperimental.KEY)) ShadeExperimentalToggle.pending = Boolean.valueOf(changes.get(ShadeExperimental.KEY));
+		CHANGED.clear();
+		endEdit();
+		return true;
+	}
+
+	private static boolean write(Path gameDir, Map<String, String> changes) {
+		if (changes.isEmpty()) return true;
 		Path file = gameDir.resolve("config").resolve("mcopt.properties");
 		try {
 			List<String> lines = Files.exists(file) ? new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8)) : new ArrayList<>();
 			boolean header = false;
-			for (Map.Entry<String, String> e : CHANGED.entrySet()) {
+			for (Map.Entry<String, String> e : changes.entrySet()) {
 				boolean found = false;
 				for (int i = lines.size() - 1; i >= 0; i--) {
 					String t = lines.get(i).trim();
-					if (t.startsWith(e.getKey() + "=") || t.startsWith(e.getKey() + " ")) {
+					if (t.startsWith(e.getKey()) && t.length() > e.getKey().length() && "=:\t ".indexOf(t.charAt(e.getKey().length())) >= 0) {
 						if (e.getValue() == null) lines.remove(i);
 						else lines.set(i, e.getKey() + "=" + e.getValue());
 						found = true;
@@ -240,11 +342,18 @@ public final class ShadeSettings {
 				}
 			}
 			Files.createDirectories(file.getParent());
-			Files.write(file, lines, StandardCharsets.UTF_8);
-			System.out.println("[mcopt] shade: settings saved: " + CHANGED);
-			CHANGED.clear();
+			Path tmp = Files.createTempFile(file.getParent(), "mcopt-", ".tmp");
+			try {
+				Files.write(tmp, lines, StandardCharsets.UTF_8);
+				Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+			} finally {
+				Files.deleteIfExists(tmp);
+			}
+			System.out.println("[mcopt] shade: settings saved: " + changes);
+			return true;
 		} catch (IOException e) {
 			System.out.println("[mcopt] shade: could not save the shader settings: " + e);
+			return false;
 		}
 	}
 
