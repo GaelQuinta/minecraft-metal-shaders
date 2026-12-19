@@ -497,36 +497,32 @@ public final class GiWarmUp {
 	// ---- the chat notice while shaders compile in a world just joined (18 December 2026) ---------------------------------
 	/**
 	 * A chat line when a world is joined while path tracing's shaders are still compiling where the frames wait for them
-	 * (default true, read live): the tracer's preparation not done, or builds the frames asked for still waiting, for over a
-	 * second. The warm-up running in the background is not enough on its own: once the frames' pipelines are in Metal's
-	 * cache it does not make them stutter, however long it runs (with the cache warm the preparation and each frame's build
-	 * take milliseconds, and nothing is said). "shaders ready" once the warm-up has ended, nothing waits and traced light has
-	 * been on screen for two seconds, only if the first line was said. Once per world joined (a dimension change is not a
-	 * join), and again only for a warm-up started after that, as for settings changed in play. Closed early, the first line
-	 * not said, once traced light has been on screen for two seconds with nothing waiting.
+	 * (default true, read live): the tracer's preparation not done, or builds the frames asked for still waiting while the
+	 * warm-up compiles (or is switched off), for over a second. The warm-up running in the background is not enough on its
+	 * own: once the frames' pipelines are in Metal's cache it does not make them stutter, however long it runs (with the
+	 * cache warm the preparation and each frame's build take milliseconds, and nothing is said). "shaders ready" once the
+	 * warm-up has ended, nothing waits and traced light has been on screen for two seconds, only if the first line was said.
+	 * Once per world joined (a dimension change is not a join) and never again in that world: closed, the first line not
+	 * said, once traced light has been on screen for two seconds with nothing waiting. Path tracing switched off and on
+	 * again in play starts the warm-up anew and makes the frames wait for the tracer with every shader compiled; that
+	 * said the line and "shaders ready" right after it (seen in play, 19 December 2026), and is the progress bar's to show.
 	 */
 	static final String NOTICE = "mcopt.shade.ptgi.compileNotice";
-	/** Whether the notice is watched for (a world joined, or a new warm-up), and whether it was said; the last run settled. */
+	/** Whether the notice is watched for (from a world joined until it closes), and whether it was said. */
 	private static boolean noticeOpen = true, noticeShown;
-	private static long noticeRun = -1, compilingNs, idleNs;
+	private static long compilingNs, idleNs;
 
-	/** worldFrame, render thread: the notice, then its ready line, said at most once each per join or new warm-up. */
+	/** worldFrame, render thread: the notice, then its ready line, said at most once each per world joined. */
 	private static void notice(net.minecraft.client.player.LocalPlayer player) {
 		if (!Live.b(NOTICE, true)) return;
 		boolean warming = running && !stopping;
-		if (!noticeOpen) {
-			if (!warming || runId == noticeRun) return;
-			noticeOpen = true;
-			noticeShown = false;
-			compilingNs = idleNs = 0;
-		}
+		if (!noticeOpen) return;
 		if (failed() || ShadePathGi.failed()) { // (the action bar says the failure)
 			noticeOpen = false;
-			noticeRun = runId;
 			return;
 		}
 		long now = System.nanoTime();
-		if (!ShadePixelGi.tracerReady() || framesWaiting()) {
+		if (!ShadePixelGi.tracerReady() || ((warming || !on()) && framesWaiting())) { // (a wait with nothing compiling is not this)
 			idleNs = 0;
 			if (compilingNs == 0) compilingNs = now;
 			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
@@ -548,7 +544,6 @@ public final class GiWarmUp {
 		if (now - idleNs < 2_000_000_000L) return;
 		if (noticeShown) say(player, ShadeLang.t("sombreadores listos", "shaders ready"));
 		noticeOpen = false;
-		noticeRun = runId;
 	}
 
 	/** Whether builds the frames asked for are still waiting (needed(), read without allocating): the notice, per frame. */
