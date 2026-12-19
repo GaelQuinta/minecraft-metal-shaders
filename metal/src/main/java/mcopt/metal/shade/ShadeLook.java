@@ -74,7 +74,7 @@ public final class ShadeLook {
 
 	/** ShadeLook.tier.y bits (SHADE_FEATURE_* in shade_look.metal). */
 	public static final int FEATURE_HDR = 1, FEATURE_BLOOM = 2, FEATURE_AUTO_EXPOSURE = 4, FEATURE_PCSS = 8, FEATURE_STARS = 16, FEATURE_HAZE = 32,
-		FEATURE_LIGHT_V2 = 64;
+		FEATURE_LIGHT_V2 = 64, FEATURE_FOG_HORIZON_CLAMP = 2048;
 
 	// ---- keyframes (bible §3.2), by sun elevation in degrees --------------------------------------------------------------
 	// columns: elevation, chroma gamma, light multiplier, ambient tint r g b, saturation, contrast a, bloom mix, VL k, mist sigma
@@ -432,6 +432,8 @@ public final class ShadeLook {
 		if (Live.b("mcopt.shade.stars", ShadeConfig.STARS)) bits |= FEATURE_STARS;
 		if (Live.b("mcopt.shade.haze", ShadeConfig.HAZE)) bits |= FEATURE_HAZE;
 		if (Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) bits |= FEATURE_LIGHT_V2;
+		// (issue #184) the border fog into the sky as drawn below the horizon; true: the horizon row, as before (shade_m2.metal shadeFogAir2)
+		if (Live.b("mcopt.shade.fogHorizonClamp", false)) bits |= FEATURE_FOG_HORIZON_CLAMP;
 		this.features = bits;
 	}
 
