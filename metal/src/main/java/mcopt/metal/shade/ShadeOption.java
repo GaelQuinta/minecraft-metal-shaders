@@ -45,6 +45,8 @@ public final class ShadeOption {
 	/** CHOICE: the names shown, by position. */
 	final String[] namesEs, namesEn;
 	boolean restart;
+	/** null, or while it gives false the row is greyed out: the setting can't act in this run (see {@link #needs}). */
+	java.util.function.@org.jspecify.annotations.Nullable BooleanSupplier needs;
 
 	private ShadeOption(String key, Kind kind, String es, String en, String tipEs, String tipEn, int min, int max, IntSupplier def,
 		IntFunction<String> toProp, ToIntFunction<String> fromProp, IntFunction<String> display, String[] namesEs, String[] namesEn) {
@@ -131,6 +133,12 @@ public final class ShadeOption {
 	/** Applies at the next start (the label says so while the choice differs from what runs). */
 	ShadeOption restart() {
 		this.restart = true;
+		return this;
+	}
+
+	/** Greyed out on the page while ok gives false (read when the page opens): what it needs is off in this run. */
+	ShadeOption needs(java.util.function.BooleanSupplier ok) {
+		this.needs = ok;
 		return this;
 	}
 

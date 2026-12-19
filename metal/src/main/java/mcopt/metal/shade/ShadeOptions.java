@@ -938,6 +938,15 @@ public final class ShadeOptions {
 				"Mobs, items and particles lit by the shader.", true).restart(),
 			toggle("mcopt.shade.handLight", "Mano iluminada", "Lit hand", "Tu mano iluminada por el shader.", "Your hand lit by the shader.", true)
 				.restart(),
+			// (both off by default, live; greyed out while the hand isn't lit, and the scene's hand without TAA, where it would
+			// draw as before: ShadePost.beforeHand)
+			toggle(ShadeEntity.SCENE_KEY, "Mano en la escena", "Hand in the scene",
+				"Tu mano pasa por el resplandor, el mapeo de tonos y el HDR igual que el mundo, y con la iluminación trazada recibe su luz. Requiere Mano iluminada.",
+				"Your hand goes through bloom, tone mapping and HDR like the world; with path-traced lighting it takes traced light. Requires Lit hand.",
+				false).needs(() -> ShadeEntity.HAND && mcopt.metal.shade.taa.ShadeTaa.ON),
+			toggle(ShadeHandGlow.KEY, "Brillo en la mano", "Held lamps glow",
+				"Las partes luminosas de una lámpara en tu mano brillan como las de una colocada. Requiere Mano iluminada.",
+				"The glowing parts of a lamp in your hand glow like placed ones. Requires Lit hand.", false).needs(() -> ShadeEntity.HAND),
 			// (1.1.1, macOS 27) for players who see tearing or black/white blocks: MetalSurface.PACE_SYNC (on by default with
 			// shading, Shade.init) and mc_math_mode (MetalDevice)
 			h("Compatibilidad", "Compatibility"),
