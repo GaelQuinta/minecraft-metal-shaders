@@ -45,6 +45,8 @@ public final class ShadePixelGi {
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
 			HAND_VOLUME = function("mc_gipixel_hand_volume", JAVA_INT, JAVA_LONG),
+			HAND_REACH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_hand_reach").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			PANE_LIGHT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_pane_light").orElseThrow(),
@@ -811,8 +813,11 @@ public final class ShadePixelGi {
 			// Only while a section within 16 blocks of the camera holds a pane: with none the volume costs nothing.
 			boolean paneLight = Live.b(PANE_LIGHT, true) && ShadeChunkGi.panesNear(frame.cameraX, frame.cameraY, frame.cameraZ, 16);
 			// (mcopt.shade.handInScene) the first-person hand in the HDR scene takes its traced light from the same
-			// volume (2: every texel estimated, glass alone reads it in the world); handInScene.traced=false keeps the raster's
+			// volume (2: glass alone reads it in the world); handInScene.traced=false keeps the raster's. Only the texels within
+			// handInScene.reach blocks of the camera (10.5, the reach of mode 1's texels near glass) are estimated besides those
+			// near glass; 0 estimates every texel, the first form.
 			handVolume = ShadeEntity.inScene() && Live.b(ShadeEntity.SCENE_KEY + ".traced", true) && mcopt.metal.shade.water.ShadeWater.ON;
+			if (handVolume) Native.HAND_REACH.invokeExact(state, Live.f(ShadeEntity.SCENE_KEY + ".reach", 10.5f, 0f, 64f));
 			Native.PANE_LIGHT.invokeExact(state, handVolume ? 2 : paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
