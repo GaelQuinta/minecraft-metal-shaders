@@ -64,19 +64,12 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 // that level in place of the texel's block light, the same tests and gains as the placed block's (terrain_own.metal): which
 // texels glow, the share of their own light they keep, their glow's colour and strength. The lava bucket's lava and the sea
 // lantern are found by colour here (the terrain keys them by their atlas sprites; an item draws from its own sprite).
-// texel: the item's colour as drawn (display-encoded); p: hand space, the right hand at x > 0.
-static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L
-#ifdef MCOPT_HAND_SCENE
-                                   , constant ShadeFrame &f
-#endif
-                                   ) {
-#ifdef MCOPT_HAND_SCENE
-	// The hand's p is camera-relative and world-aligned (26.3's renderItemInHand turns the pose by the inverse view rotation
-	// and the model-view by the view rotation), so the side of the screen is the view-space x.
+// texel: the item's colour as drawn (display-encoded); p: the stage's position, camera-relative and world-aligned.
+static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L, constant ShadeFrame &f) {
+	// 26.3's renderItemInHand turns the pose by the inverse view rotation and the model-view by the view rotation, so the
+	// side of the screen is the view-space x, not p.x (that is the world's x: the side then followed the way the player
+	// faced). Bits 9 and up of lookEm.z are the hand in the scene's (ShadePixelGi), not the item's.
 	int code = int((f.view * float4(p, 0.0)).x >= 0.0 ? L.lookEm.z : L.lookEm.w) & 511;
-#else
-	int code = int(p.x >= 0.0 ? L.lookEm.z : L.lookEm.w);
-#endif
 	if (code == 0 || L.user0.w <= 0.0) return radiance;
 	float blockLight = float(code & 15) * (1.0 / 15.0);
 	if (blockLight <= 0.42) return radiance;
@@ -406,11 +399,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	radiance += selfGlow;
 #ifdef MCOPT_HAND
-#ifdef MCOPT_HAND_SCENE
 	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f); // (mcopt.shade.handGlow)
-#else
-	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L); // (mcopt.shade.handGlow)
-#endif
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
