@@ -55,6 +55,67 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 #endif
 }
 
+#ifdef MCOPT_HAND
+// (mcopt.shade.handGlow, live, off by default) A lamp held in the first-person hand glows as the placed block does. The hand's
+// light coordinates are the player's, not the lamp's own level, so ShadeLook.lookEm.z / w carry what the item on the screen's
+// right / left side gives off (ShadeHandGlow: its light level, the kind of its light; 0 = nothing, always 0 while off). With
+// that level in place of the texel's block light, the same tests and gains as the placed block's (terrain_own.metal): which
+// texels glow, the share of their own light they keep, their glow's colour and strength. The lava bucket's lava and the sea
+// lantern are found by colour here (the terrain keys them by their atlas sprites; an item draws from its own sprite).
+// texel: the item's colour as drawn (display-encoded); p: hand space, the right hand at x > 0.
+static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L) {
+	int code = int(p.x >= 0.0 ? L.lookEm.z : L.lookEm.w);
+	if (code == 0 || L.user0.w <= 0.0) return radiance;
+	float blockLight = float(code & 15) * (1.0 / 15.0);
+	if (blockLight <= 0.42) return radiance;
+	float3 glow = float3(0.0);
+	float keep = 1.0;
+	if ((code & 128) != 0) {
+		// the lava bucket: its orange texels, not the iron's grey
+		float cov = smoothstep(0.25, 0.40, texel.r - texel.b) * smoothstep(0.55, 0.70, texel.r);
+		if (cov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_LAVA)) keep = mix(1.0, 0.15, cov);
+			glow = shadeLavaGlow(texel, float2(0.0), 0.0, false, L) * cov;
+		}
+	} else if (blockLight > 0.90 && texel.r > 0.86) {
+		half luma = shadeLumaH(half3(texel));
+		float warmCov = smoothstep(0.90, 0.94, blockLight)
+			* smoothstep(0.86, 0.93, texel.r)
+			* smoothstep(0.10, 0.20, texel.r - texel.b)
+			* smoothstep(0.58, 0.78, float(luma));
+		if (warmCov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_WARM)) keep = 1.0 - 0.65 * warmCov;
+			glow = shadeWarmGlow(texel, luma, warmCov, false, L);
+		}
+	}
+	if (all(glow == 0.0) && blockLight > 0.96 && shadeEmLook(L, SHADE_EM_TINT) && (code & 256) != 0
+		&& texel.b >= texel.r - 0.02 && texel.g > 0.55) {
+		float cov = smoothstep(0.96, 0.99, blockLight) * smoothstep(0.55, 0.70, texel.g);
+		keep = 1.0 - 0.85 * cov;
+		glow = shadeCoolGlow(float3(shadeToLinear(half3(texel))), cov) * L.user0.w;
+	}
+#ifdef SHADE_COLOR_LIGHT
+	// the coloured flames (soul, copper, redstone), as the terrain's colour-light branches, the light's colour from the item
+	if (all(glow == 0.0)) {
+		if (blockLight > 0.58 && (code & 16) != 0 && texel.b > 0.72 && texel.b > texel.r + 0.12 && texel.g > texel.r) {
+			half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+			glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * L.user0.w);
+		} else if (blockLight > 0.82 && (code & 32) != 0 && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+			half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+			glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * L.user0.w);
+		} else if ((code & 64) != 0 && texel.r > 0.78 && texel.r > texel.g + 0.28) {
+			half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
+			glow = mix(float3(1.0, 0.12, 0.05), float3(1.0, 0.55, 0.40), float(rHot)) * (cov * 5.5 * L.user0.w);
+		}
+	}
+#endif
+	return radiance * keep + glow;
+}
+#endif
+
 // vanilla: the game's final colour (display-referred sRGB, fogged), only its alpha is kept (and its colour outside the
 // overworld); albedoSrgb: texture x raw vertex colour x ColorModulator (display-encoded, as vanilla multiplies it); overlay:
 // vanilla's overlay texel (rgb, a = 1 - overlay strength; (0,0,0,1) for none); uvSize: the texture coordinates (xy) and the
@@ -309,6 +370,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	radiance += selfGlow;
 #ifdef MCOPT_HAND
+	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L); // (mcopt.shade.handGlow)
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
