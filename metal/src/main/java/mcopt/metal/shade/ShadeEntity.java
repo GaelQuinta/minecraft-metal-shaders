@@ -53,7 +53,7 @@ public final class ShadeEntity {
 	/** The hand's redirect format: RGBA8Unorm with variant tag 1 (MetalHooks.TAG_SHIFT). */
 	public static final int HAND_FORMAT = ShadeRender.RGBA8 | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
 	/**
-	 * mcopt.shade.handInScene (live, default false): the "Item in hand" pass draws into the HDR image after TAA
+	 * mcopt.shade.handInScene (live; unset, see handAuto): the "Item in hand" pass draws into the HDR image after TAA
 	 * and before bloom and the tone map (ShadePost.handRedirect), through variants tagged {@link #HAND_SCENE_FORMAT}: the same
 	 * hand lighting, its radiance left pre-exposed like the world's (shade_entity.metal MCOPT_HAND_SCENE).
 	 */
@@ -61,9 +61,27 @@ public final class ShadeEntity {
 	/** The hand's redirect format in the scene: the HDR world format with variant tag 1 (never a world target's format). */
 	public static final int HAND_SCENE_FORMAT = ShadeConfig.HDR_FORMAT | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
 
-	/** Whether the hand goes into the HDR scene this frame (its key, read live). */
+	/** Whether the hand goes into the HDR scene this frame: the key as set, read live, else {@link #handAuto}. */
 	public static boolean inScene() {
-		return HAND && Live.b(SCENE_KEY, false);
+		return HAND && Live.b(SCENE_KEY, handAuto());
+	}
+
+	/**
+	 * The default of mcopt.shade.handInScene and mcopt.shade.handGlow (ShadeHandGlow.on) while the player has set neither, and
+	 * of their rows: on while path tracing is on at its Balanced preset or higher, off otherwise. A "true" or "false" from the
+	 * config or the row always wins. New looks start off; these follow path tracing instead, itself an opt-in, so a default
+	 * install is unchanged. For plain off, return false here.
+	 * The level is the preset chosen on path tracing's page (ShadeGiQuality.level; "Same as shaders" resolves by the shader
+	 * preset, fixed for the run), not what the frame budget lowers in play, so the hand does not switch with the budget.
+	 * "None" (every setting by hand) counts as below Balanced.
+	 */
+	static boolean handAuto() {
+		if (!ShadeExperimental.PTGI) return false;
+		try {
+			return ShadePathGi.enabled() && ShadeGiQuality.level() >= GiBudget.BALANCED;
+		} catch (Throwable t) { // (a tool that loads the options without the game)
+			return false;
+		}
 	}
 
 	/** Patched pipelines: kind 0 entity (vertex normals), 1 moving block (flat normal), 2 particle. */

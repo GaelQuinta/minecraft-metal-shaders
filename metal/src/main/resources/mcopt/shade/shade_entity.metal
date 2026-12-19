@@ -58,7 +58,7 @@ static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant Sha
 }
 
 #ifdef MCOPT_HAND
-// (mcopt.shade.handGlow, live, off by default) A lamp held in the first-person hand glows as the placed block does. The hand's
+// (mcopt.shade.handGlow, live; ShadeHandGlow.on) A lamp held in the first-person hand glows as the placed block does. The hand's
 // light coordinates are the player's, not the lamp's own level, so ShadeLook.lookEm.z / w carry what the item on the screen's
 // right / left side gives off (ShadeHandGlow: its light level, the kind of its light; 0 = nothing, always 0 while off). With
 // that level in place of the texel's block light, the same tests and gains as the placed block's (terrain_own.metal): which

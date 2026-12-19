@@ -25,11 +25,12 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.phys.Vec3;
 
 /**
- * mcopt.shade.handGlow (live, default off): a lamp held in the first-person hand glows as the placed block does. The hand
- * draws after the final pass with its own tone mapping (ShadePost.handRedirect, shade_entity.metal MCOPT_HAND), and its
- * shader only sees the player's light where it stands, not what it holds. Each frame this tells it, per side of the
- * screen, the held item's light level and the kind of its light (ShadeLook.handGlowRight, lookEm.z / w); the shader then
- * picks the glowing texels and boosts them with the terrain's own tests and gains (shadeHandGlow). Game side, render thread.
+ * mcopt.shade.handGlow (live; unset, on with path tracing at Balanced or higher: ShadeEntity.handAuto): a lamp held in
+ * the first-person hand glows as the placed block does. The hand draws after the final pass with its own tone mapping
+ * (ShadePost.handRedirect, shade_entity.metal MCOPT_HAND), and its shader only sees the player's light where it stands,
+ * not what it holds. Each frame this tells it, per side of the screen, the held item's light level and the kind of its
+ * light (ShadeLook.handGlowRight, lookEm.z / w); the shader then picks the glowing texels and boosts them with the
+ * terrain's own tests and gains (shadeHandGlow). Game side, render thread.
  */
 public final class ShadeHandGlow {
 	public static final String KEY = "mcopt.shade.handGlow";
@@ -37,10 +38,15 @@ public final class ShadeHandGlow {
 	private ShadeHandGlow() {
 	}
 
-	/** Before ShadeLook.pack: the codes of the items the local player holds (0 for none, or with the key off). */
+	/** Whether held lamps glow this frame: the key as set, read live, else ShadeEntity.handAuto. */
+	static boolean on() {
+		return Live.b(KEY, ShadeEntity.handAuto());
+	}
+
+	/** Before ShadeLook.pack: the codes of the items the local player holds (0 for none, or with the setting off). */
 	static void frame() {
 		float right = 0f, left = 0f;
-		LocalPlayer player = Live.b(KEY, false) ? Minecraft.getInstance().player : null;
+		LocalPlayer player = on() ? Minecraft.getInstance().player : null;
 		if (player != null) {
 			float main = code(player.getMainHandItem()), off = code(player.getOffhandItem());
 			boolean rightMain = player.getMainArm() == HumanoidArm.RIGHT;

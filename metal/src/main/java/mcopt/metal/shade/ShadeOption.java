@@ -47,6 +47,8 @@ public final class ShadeOption {
 	boolean restart;
 	/** null, or while it gives false the row is greyed out: the setting can't act in this run (see {@link #needs}). */
 	java.util.function.@org.jspecify.annotations.Nullable BooleanSupplier needs;
+	/** The default follows a state that changes in play (see {@link #automatic}). */
+	boolean automatic;
 
 	private ShadeOption(String key, Kind kind, String es, String en, String tipEs, String tipEn, int min, int max, IntSupplier def,
 		IntFunction<String> toProp, ToIntFunction<String> fromProp, IntFunction<String> display, String[] namesEs, String[] namesEn) {
@@ -142,6 +144,15 @@ public final class ShadeOption {
 		return this;
 	}
 
+	/**
+	 * The default follows a state that changes in play (path tracing, for the hand's rows): a choice from the row is kept and
+	 * saved as made, also when it equals the default now, and Reset clears the property, so the setting follows that state again.
+	 */
+	ShadeOption automatic() {
+		this.automatic = true;
+		return this;
+	}
+
 	/** A preset-dependent default: values by tier (performance, balanced, quality, ultra). */
 	static IntSupplier tier(int p, int b, int q, int u) {
 		int[] v = {p, b, q, u};
@@ -173,10 +184,15 @@ public final class ShadeOption {
 		// Only GI knobs need a fresh identity for ShadeGiQuality.adopt. Other settings cache the String instance.
 		System.setProperty(this.key, ShadeExperimental.PTGI && this.key.startsWith("mcopt.shade.ptgi.") ? new String(text) : text);
 		if (ShadeExperimental.PTGI && ShadePathGi.KEY.equals(this.key) && "false".equalsIgnoreCase(text)) GiWarmUp.cancel();
-		ShadeSettings.changed(this.key, p == defaultPos() ? null : text);
+		ShadeSettings.changed(this.key, p == defaultPos() && !this.automatic ? null : text);
 	}
 
 	public void reset() {
+		if (this.automatic) {
+			System.clearProperty(this.key);
+			ShadeSettings.changed(this.key, null);
+			return;
+		}
 		set(defaultPos());
 	}
 

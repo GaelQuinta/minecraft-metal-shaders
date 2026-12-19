@@ -810,6 +810,12 @@ public final class ShadePost {
 			handDrawn = false;
 			return;
 		}
+		// the setting went off (by hand, or path tracing was switched off or lowered: ShadeEntity.handAuto): its targets go
+		if (handScene != 0 && !ShadeEntity.inScene()) {
+			retire(handScene);
+			retire(handDepthFix);
+			handScene = handDepthFix = 0;
+		}
 		finish(scene, bloomSource, srcU, srcV, out, taa, depth, taaDepthTex, sharpen, f);
 	}
 
