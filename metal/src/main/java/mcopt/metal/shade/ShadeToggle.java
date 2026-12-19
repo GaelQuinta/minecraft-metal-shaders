@@ -38,13 +38,15 @@ import net.minecraft.network.chat.Component;
 public final class ShadeToggle {
 	public static final String KOFI = "https://ko-fi.com/gaelquintanilla";
 	/** What the config file holds after a click this session; null: untouched (the running state). */
-	private static Boolean pending;
+	static Boolean pending;
 
 	private ShadeToggle() {
 	}
 
 	/** On at the next start. */
 	public static boolean target() {
+		String draft = ShadeSettings.deferredValue("mcopt.shade");
+		if (draft != null) return Boolean.parseBoolean(draft);
 		return pending != null ? pending : Shade.ENABLED;
 	}
 
@@ -70,6 +72,7 @@ public final class ShadeToggle {
 
 	/** Writes mcopt.shade=on to config/mcopt.properties (its line replaced, or added at the end). */
 	static synchronized void set(Path gameDir, boolean on) {
+		if (ShadeSettings.defer("mcopt.shade", Boolean.toString(on))) return;
 		Path file = gameDir.resolve("config").resolve("mcopt.properties");
 		try {
 			List<String> lines = Files.exists(file) ? new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8)) : new ArrayList<>();

@@ -53,17 +53,21 @@ public final class ShadePbr {
 	static final boolean SSR = ShadeConfig.HDR && ShadeConfig.flag("mcopt.shade.pbr.ssr", false);
 	private static final boolean SSR_BILATERAL = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.pbr.ssrBilateral", "true").trim());
 	/** March steps per ray plus 3 bisection steps per crossing. */
-	private static final int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
-		new int[] {8, 12, 16, 24}[Shade.TIER]), 4, 64);
+	private static int ssrSteps(int tier) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
+			new int[] {8, 12, 16, 24}[tier]), 4, 64);
+	}
 	/** Taps of the roughness-sized filter at the hit (0 = mirror-sharp reflections whatever the roughness). */
-	private static final int SSR_TAPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrTaps", new int[] {4, 6, 8, 10}[Shade.TIER]), 0, 16);
+	private static int ssrTaps(int tier) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrTaps", new int[] {4, 6, 8, 10}[tier]), 0, 16);
+	}
 	private static final float SSR_DIST = Math.clamp(Live.f("mcopt.shade.pbr.ssrDist", 96f), 8f, 256f);
 
 	/** The defines of pbr_ssr.metal for the opaque PBR variants (ShadeMsl.ownFragmentSource); empty with the module off. */
-	static String ssrDefines() {
+	static String ssrDefines(int tier) {
 		if (!SSR) return "";
-		return "#define SHADE_PBR_SSR\n#define SHADE_PBR_SSR_STEPS " + SSR_STEPS + "\n#define SHADE_PBR_SSR_DIST " + String.format(Locale.ROOT, "%.1f", SSR_DIST)
-			+ "\n#define SHADE_PBR_SSR_TAPS " + SSR_TAPS + "\n" + (SSR_BILATERAL ? "#define SHADE_PBR_SSR_BILATERAL\n" : "");
+		return "#define SHADE_PBR_SSR\n#define SHADE_PBR_SSR_STEPS " + ssrSteps(tier) + "\n#define SHADE_PBR_SSR_DIST " + String.format(Locale.ROOT, "%.1f", SSR_DIST)
+			+ "\n#define SHADE_PBR_SSR_TAPS " + ssrTaps(tier) + "\n" + (SSR_BILATERAL ? "#define SHADE_PBR_SSR_BILATERAL\n" : "");
 	}
 
 	/**

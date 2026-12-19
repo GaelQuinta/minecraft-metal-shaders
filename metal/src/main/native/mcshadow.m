@@ -405,6 +405,58 @@ void mc_shadow_free(Shadow *s) {
 	free(s);
 }
 
+// Stage new textures before saving the menu. Existing command buffers retain the textures they encoded.
+// The back cascade is lazy: the first frame after a resize writes both front slices in full.
+typedef struct {
+	id<MTLTexture> depth, tint;
+} ShadowMaps;
+
+void mc_shadow_maps_finish(Shadow *s, ShadowMaps *m) {
+	if (!m) return;
+	if (s && m->depth) {
+		[s->map release];
+		[s->back release];
+		s->back = nil;
+		s->map = m->depth;
+		s->resolution = (int)m->depth.width;
+	} else [m->depth release];
+	if (s && m->tint) {
+		[s->tintMap release];
+		s->tintMap = m->tint;
+	} else [m->tint release];
+	free(m);
+}
+
+ShadowMaps *mc_shadow_maps(Shadow *s, int resolution, int tint) {
+	if (!s) return NULL;
+	@autoreleasepool {
+		ShadowMaps *m = calloc(1, sizeof(*m));
+		if (!m) return NULL;
+		if (s->resolution != resolution) {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:s->format width:resolution height:resolution mipmapped:NO];
+			td.textureType = MTLTextureType2DArray;
+			td.arrayLength = s->layers;
+			td.storageMode = MTLStorageModePrivate;
+			td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+			m->depth = [s->device newTextureWithDescriptor:td];
+			m->depth.label = @"mcopt shadow map";
+			if (!m->depth) goto fail;
+		}
+		if (s->tintMap && (int)s->tintMap.width != tint) {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:s->tintMap.pixelFormat width:tint height:tint mipmapped:NO];
+			td.storageMode = MTLStorageModePrivate;
+			td.usage = s->tintMap.usage;
+			m->tint = [s->device newTextureWithDescriptor:td];
+			m->tint.label = @"mcopt shadow tint";
+			if (!m->tint) goto fail;
+		}
+		return m;
+	fail:
+		mc_shadow_maps_finish(NULL, m);
+		return NULL;
+	}
+}
+
 id<MTLTexture> mc_shadow_texture(Shadow *s) { return s->map; }
 id<MTLSamplerState> mc_shadow_compare_sampler(Shadow *s) { return s->compare; }
 

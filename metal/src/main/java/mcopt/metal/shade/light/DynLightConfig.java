@@ -48,7 +48,12 @@ public final class DynLightConfig {
 	public static final int MAX = clamp(Integer.getInteger("mcopt.shade.dynLights.max", 64), 1, 64);
 	public static final float RANGE = floatFlag("mcopt.shade.dynLights.range", 48f, 8f, 60f);
 	public static final boolean OCCLUSION = flag("mcopt.shade.dynLights.occlusion", true);
-	public static final int VOLUMES = OCCLUSION ? clamp(Integer.getInteger("mcopt.shade.dynLights.volumes", new int[] {8, 16, 24, 32}[Shade.TIER]), 1, 64) : 0;
+	// Reserve the largest selectable slab grid once. Only active volumes consume dispatch work.
+	public static final int CAPACITY = Math.max(1, volumes(3));
+	public static int VOLUMES = volumes(Shade.TIER);
+	static int volumes(int tier) {
+		return OCCLUSION ? clamp(Integer.getInteger("mcopt.shade.dynLights.volumes", new int[] {8, 16, 24, 32}[tier]), 1, 64) : 0;
+	}
 	/** Lights farther than this from the camera get no visibility volume (their volume must fit the occupancy window). */
 	public static final float VOLUME_RANGE = 40f;
 	public static final int OCC_BUDGET_US = clamp(Integer.getInteger("mcopt.shade.dynLights.occBudgetUs", 300), 20, 20000);

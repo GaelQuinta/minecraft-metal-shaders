@@ -73,9 +73,16 @@ public final class ShadeTaa {
 	 * with DH needs its passes on the sub-rect too (FT2).
 	 */
 	private static final boolean FIXED_FOR_DH = mcopt.metal.DhCompat.loaded();
-	private static final DynamicResolution DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
+	private static volatile DynamicResolution DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
 	/** (1.1) Whether the last frame ran the dynamic resolution (mcopt.shade.drs is live: on again, the controller starts over). */
 	private static boolean drsLast = TaaConfig.DRS;
+
+	public static void reloadPreset() {
+		TaaConfig.reloadPreset();
+		DRS = new DynamicResolution(TaaConfig.SCALE, TaaConfig.SCALE_MIN, TaaConfig.SCALE_MAX, TaaConfig.DRS_FPS);
+		drsLast = TaaConfig.drs();
+		if (instance != null) instance.invalidateHistory();
+	}
 
 	private final Object encoder;
 	private final long ctx, enc, taa;

@@ -32,7 +32,7 @@ import mcopt.metal.shade.fog.FogDefaults;
 /**
  * (1.1, Gael: "deja la configuración totalmente abierta, como los otros shaderpacks") Every setting of the shader settings
  * screen, by page: the look (light, shadows, colour, atmosphere, god rays, clouds, night sky, water, weather, Nether and End) and
- * performance. Each is a property its module reads live (Live, ShadeSettings) unless marked restart(). The keys and what they do
+ * performance. Live values preview immediately. onApply() batches expensive changes and restart() marks startup flags. The keys and what they do
  * are in work/notes/v11-2026-10-13/SPEC.md; the defaults here must be the modules' own (preset-dependent ones by tier()).
  */
 public final class ShadeOptions {
@@ -52,12 +52,12 @@ public final class ShadeOptions {
 	private static final String U = "mcopt.shade.user.";
 	private static final String[] ON = {"Sí", "On"};
 
-	/** The quality preset (restart) and the style: on the main page. */
+	/** The quality preset (on Apply) and the style: on the main page. */
 	public static final ShadeOption PRESET = choice("mcopt.shade.preset", "Preset", "Preset",
 		"Cuánto trabaja la GPU: resolución interna, sombras, nubes, reflejos y rayos de sol.",
 		"How hard the GPU works: internal resolution, shadows, clouds, reflections and god rays.",
 		new String[] {"performance", "balanced", "quality", "ultra"}, new String[] {"Rendimiento", "Balanceado", "Calidad", "Ultra"},
-		new String[] {"Performance", "Balanced", "Quality", "Ultra"}, () -> Shade.TIER).restart();
+		new String[] {"Performance", "Balanced", "Quality", "Ultra"}, () -> Shade.TIER).onApply();
 	public static final ShadeOption STYLE = choice("mcopt.shade.look", "Estilo", "Style",
 		"Épico: colores intensos. Cuento: más suave y cálido. Natural: más realista. Fantasía: luz dorada, sombras violetas y neblina en los valles.",
 		"Epic: rich colours. Storybook: softer and warmer. Natural: more realistic. Fantasy: golden light, violet shade and mist in the valleys.",
@@ -287,8 +287,8 @@ public final class ShadeOptions {
 			num("mcopt.shade.shadowDist", "Distancia", "Distance", "Hasta dónde hay sombras. Más lejos = un poco menos de detalle.",
 				"How far shadows reach. Farther = a little less detail.", 64, 512, () -> 128, 1, ShadeOption.BLOCKS),
 			choice("mcopt.shade.shadowRes", "Resolución", "Resolution", "Detalle de las sombras. Más alto = más nítidas y más lentas.",
-				"Shadow detail. Higher = sharper and slower.", new String[] {"1024", "2048", "3072", "4096"}, new String[] {"1024", "2048", "3072", "4096"},
-				new String[] {"1024", "2048", "3072", "4096"}, tier(1, 1, 1, 2)).restart(),
+				"Shadow detail. Higher = sharper and slower.", new String[] {"1024", "1536", "2048", "3072", "4096"}, new String[] {"1024", "1536", "2048", "3072", "4096"},
+				new String[] {"1024", "1536", "2048", "3072", "4096"}, tier(1, 2, 2, 3)).onApply(),
 			toggle("mcopt.shade.entityShadows.pause", "Sombras de mobs", "Mob shadows", "Mobs, objetos y cofres proyectan sombras del sol.",
 				"Mobs, items and chests cast sun shadows.", true, true),
 			toggle("mcopt.shade.colorShadows", "Sombras de colores", "Coloured shadows", "La luz que pasa por vidrio de color o agua toma su color.",
@@ -405,7 +405,7 @@ public final class ShadeOptions {
 			pctOf("mcopt.shade.vl.scaleLive", "Resolución", "Resolution", "Resolución de los rayos. Más alta = más nítidos y más lentos.",
 				"Resolution of the rays. Higher = sharper and slower.", 20, 100, tier(25, 33, 50, 50), 1f),
 			num("mcopt.shade.vl.stepsLive", "Pasos", "Steps", "Muestras por rayo. Más = menos ruido y más lento.", "Samples per ray. More = less noise and slower.",
-				4, 48, tier(10, 12, 16, 24), 1, ""));
+				4, 48, tier(8, 12, 16, 24), 1, ""));
 
 		page("Nubes", "Clouds", "Tipo, cantidad, forma, altura, viento y calidad de las nubes.", "Cloud type, amount, shape, height, wind and quality.",
 			choice("mcopt.shade.clouds.mode", "Nubes", "Clouds",
@@ -456,11 +456,11 @@ public final class ShadeOptions {
 				"Cloud resolution. Higher = sharper and slower.", 20, 100, tier(40, 45, 50, 67), 1f),
 			choice("mcopt.shade.clouds.checker", "Píxeles", "Pixels", "Cuántos píxeles se calculan en cada cuadro (el resto se reutiliza).",
 				"How many pixels are traced each frame (the rest are reused).", new String[] {"1", "2", "3", "4"},
-				new String[] {"Todos", "1 de 4", "1 de 9", "1 de 16"}, new String[] {"All", "1 in 4", "1 in 9", "1 in 16"}, tier(2, 2, 1, 1)),
+				new String[] {"Todos", "1 de 4", "1 de 9", "1 de 16"}, new String[] {"All", "1 in 4", "1 in 9", "1 in 16"}, tier(3, 2, 1, 1)),
 			num("mcopt.shade.clouds.steps", "Pasos", "Steps", "Muestras por rayo. Más = más detalle y más lento.", "Samples per ray. More = more detail and slower.", 6, 128,
-				tier(20, 20, 40, 56), 1, ""),
+				tier(14, 20, 40, 56), 1, ""),
 			num("mcopt.shade.clouds.lightSteps", "Pasos de luz", "Light steps", "Muestras de luz. Más = sombras internas más finas.",
-				"Light samples. More = finer inner shading.", 1, 8, tier(3, 3, 4, 5), 1, ""));
+				"Light samples. More = finer inner shading.", 1, 8, tier(2, 3, 4, 5), 1, ""));
 
 		// (2026-12, merged from the branch) the daily cloud profiles: twenty presets mapped onto this mod's cumulus,
 		// altocumulus, cirrus and high sheet. The humidity-based weather stays with the toggle off.
@@ -655,7 +655,7 @@ public final class ShadeOptions {
 				"Rápida: agua más ligera, sin reflejo del paisaje (más FPS en Macs pequeñas). Media: refleja el cielo y las nubes, pero no el paisaje. Auto: Rápida en Macs con 8 núcleos de GPU o menos.",
 				"Fast: lighter water, no scene reflections (more FPS on small Macs). Medium: reflects the sky and clouds but not the landscape. Auto: Fast on Macs with 8 or fewer GPU cores.",
 				new String[] {"fast", "medium", "normal", "auto"}, new String[] {"Rápida", "Media", "Normal", "Auto"}, new String[] {"Fast", "Medium", "Normal", "Auto"},
-				() -> Shade.TIER == 0 ? (mcopt.metal.Profile.smallGpu() ? 0 : 1) : 2),
+				() -> ShadeSettings.menuTier() == 0 ? (mcopt.metal.Profile.smallGpu() ? 0 : 1) : 2),
 			pctInt("mcopt.shade.water.clarity", "Transparencia", "Clarity", "Qué tan lejos se ve dentro del agua.", "How far you can see into the water.", 25, 300, 100),
 			pct("mcopt.shade.waterWaves", "Olas", "Waves", "La altura de las olas.", "How high the waves are.", 0, 200, 100),
 			pct("mcopt.shade.water.swell", "Oleaje", "Swell", "Olas largas en mar abierto; lagos y ríos quedan tranquilos. 0 = como antes (más FPS mirando el mar).",
@@ -901,7 +901,7 @@ public final class ShadeOptions {
 			pct(U + "netherFogGlow", "Brillo de la niebla", "Fog glow", "Qué tanto brilla la niebla del Nether.", "How much the Nether's fog glows.", 0, 300, 100),
 			pct(U + "netherLight", "Luz del ambiente", "Ambient light", "La luz general del Nether.", "The Nether's overall light.", 0, 300, 100),
 			pct(U + "lavaGlow", "Brillo de la lava", "Lava glow", "La luz de los mares de lava hacia arriba.", "The lava seas' light upward.", 0, 300, 100),
-			toggle("mcopt.shade.netherShimmer", "Calor sobre la lava", "Heat shimmer", "El aire caliente ondula a lo lejos.", "Hot air shimmers in the distance.", Shade.TIER >= 2),
+			toggle("mcopt.shade.netherShimmer", "Calor sobre la lava", "Heat shimmer", "El aire caliente ondula a lo lejos.", "Hot air shimmers in the distance.", () -> ShadeSettings.menuTier() >= 2),
 			toggle("mcopt.shade.dims.motes", "Partículas visibles", "Visible particles", "Las esporas y cenizas oscuras se ven mejor.", "Dark spores and ash stay visible.", true),
 			pct(U + "endFog", "Niebla del End", "End fog", "Qué tan espesa es la niebla del End.", "How thick the End's fog is.", 0, 300, 100),
 			pct(U + "endLight", "Luz del End", "End light", "La luz general del End.", "The End's overall light.", 0, 300, 100),
@@ -922,16 +922,16 @@ public final class ShadeOptions {
 				"With the internal resolution on Auto, lowers it a little to hold the FPS.", true),
 			choice("mcopt.shade.drsFps", "FPS objetivo", "Target FPS", "Los FPS que trata de mantener la resolución dinámica.", "The FPS dynamic resolution tries to hold.",
 				new String[] {"30", "45", "60", "80", "90", "120", "144"}, new String[] {"30", "45", "60", "80", "90", "120", "144"},
-				new String[] {"30", "45", "60", "80", "90", "120", "144"}, tier(5, 5, 3, 2)),
+				new String[] {"30", "45", "60", "80", "90", "120", "144"}, () -> ShadeSettings.menuTier() == 0 && mcopt.metal.Profile.smallGpu() ? 2 : tier(5, 5, 3, 2).getAsInt()),
 			pctOf("mcopt.shade.drsFloor", "Resolución mínima", "Lowest resolution",
 				"Lo más que puede bajar la resolución dinámica (Auto). No fija la resolución: para eso usa Resolución interna. Con Distant Horizons, Auto no es dinámica.",
 				"The lowest dynamic resolution (Auto) may go. It doesn't fix the resolution: use Internal resolution for that. With Distant Horizons, Auto isn't dynamic.",
 				40, 100, () -> 55, 1f),
 			choice("mcopt.shade.ssrSteps", "Calidad de reflejos", "Reflection quality", "Pasos del reflejo del paisaje en el agua.", "Steps of the scene reflections on water.",
 				new String[] {"8", "16", "24", "32", "48"}, new String[] {"8", "16", "24", "32", "48"}, new String[] {"8", "16", "24", "32", "48"},
-				tier(1, 2, 2, 3)).restart(),
+				tier(1, 2, 2, 3)).onApply(),
 			toggle("mcopt.shade.ssrQuad", "Reflejos rápidos", "Fast reflections", "4 píxeles comparten un reflejo: mucho más rápido.",
-				"4 pixels share one reflection: much faster.", Shade.TIER < 3).restart(),
+				"4 pixels share one reflection: much faster.", () -> ShadeSettings.menuTier() < 3).onApply(),
 			num("mcopt.shade.dynLights.max", "Luces en movimiento", "Moving lights", "Cuántas luces en movimiento a la vez.", "How many moving lights at once.", 1, 64,
 				() -> 64, 1, ""),
 			toggle("mcopt.shade.entities", "Mobs iluminados", "Lit mobs", "Mobs, objetos y partículas iluminados por el shader.",

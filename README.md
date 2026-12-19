@@ -198,12 +198,15 @@ compatible with Sodium. There isn't one, and none is needed: **remove Sodium** (
 along with the mods that need it (Iris, Sodium Extra, Reese's Sodium Options...). Since 1.2, Metal Shaders draws the
 terrain itself.
 
-**Settings:** pause the game and press **Shaders...** (above the Resolution and Output buttons). Changes show at once behind
-the menu; the ones marked with `*` apply after restarting the game. **Reset page** / **Reset all** bring back the defaults.
+**Settings:** pause the game and press **Shaders...** (above the Resolution and Output buttons). Most changes preview behind
+the menu. **Back** keeps your draft across pages. **Apply** saves all pages and switches the preset, shadow resolution,
+water reflection quality and fast reflections together. The first use of a new shader variant can briefly pause rendering.
+**Cancel** or Escape on the main settings page discards all previews. **Reset page** and **Reset all** also wait for Apply
+before saving. Options marked `*`, the main Shaders switch and Experimental features still need a restart.
 The **Fabulous** graphics preset works too (since 1.2.2; before, it made the water invisible).
 **General → Shaders: On/Off** (since 1.2.1) turns the shaders off after a restart, so the game runs plain mcopt 0.3 (Metal
 without effects, more FPS); the pause menu keeps its **Shaders...** button to turn them back on.
-Everything you change is saved in `config/mcopt.properties` in your game folder (written on the first launch), where you can
+Applied settings are saved in `config/mcopt.properties` in your game folder (written on the first launch), where you can
 also edit it by hand:
 
 | Key | Values | Default |
@@ -290,7 +293,9 @@ junto con los mods que lo necesitan (Iris, Sodium Extra, Reese's Sodium Options.
 
 **Ajustes:** pausa el juego y entra a **Shaders...**: unos 120 ajustes en 11 páginas (iluminación, sombras, color y cámara,
 atmósfera, rayos de sol, nubes, cielo de noche, agua, clima, Nether y End, rendimiento), en español e inglés según el idioma del
-juego. Casi todos se ven al momento; los marcados con `*` se aplican al reiniciar. Nubes: volumétricas, **cuadradas** (las de
+juego. Casi todos se ven al momento. Atrás conserva los cambios entre páginas. Aplicar guarda los cambios y activa el
+preset, la resolución de sombras y la calidad de los reflejos sin reiniciar. Cancelar descarta los cambios de todas las páginas.
+Los marcados con `*` se aplican al reiniciar. Nubes: volumétricas, **cuadradas** (las de
 Minecraft con volumen, luz y sombras), las normales del juego, o ninguna. **General → Shaders: Sí/No** (desde la 1.2.1) los apaga al reiniciar para usar mcopt 0.3 tal cual (más FPS); el botón **Shaders...** sigue en el menú de pausa para volver a prenderlos. Desde la 1.2.5 (aportes de LiamHuth): HDR de **escena completa** opcional (Shaders... → Color y cámara → Pantalla HDR → Modo HDR), iluminación **Natural** opcional (Iluminación → Modo de iluminación), brillo del haz del faro y salida 2160p para monitores 4K. La resolución de salida se cambia con el botón
 **"Salida"** del menú de pausa, y la interna con **"Resolución"** (desde la 1.2.4, en % de la salida: 85, 75, 67, 59 o 50 %, o Auto; también en **Shaders... → Rendimiento**). Compatible con Distant Horizons 3.3.4 o 3.4.x + Fabric API (opcional); desde la 1.2.2, en **Shaders... → Rendimiento → Distant Horizons** eliges presets de DH probados con los shaders (Rendimiento, Balanceado, Calidad, Ultra, Personalizado), y el agua lejana de DH siempre tiene los reflejos de los shaders. El preset gráfico **Fabulous** ya funciona (antes el agua se volvía invisible). Desde la 1.2.3, cuando estás alto (a la altura de las nubes o arriba de ellas), los bordes de las nubes ya no se ven a través de las lomas y los árboles que tienes enfrente; con DH, una nube detrás de una montaña lejana de DH, por debajo del horizonte, todavía puede verse encima de ella. Si con DH la mitad de
 abajo de la pantalla se ve oscura (versión 1.0-alpha): en `config/DistantHorizons.toml` pon `vanillaFadeMode = "NONE"` y

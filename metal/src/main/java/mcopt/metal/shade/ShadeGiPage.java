@@ -64,7 +64,7 @@ final class ShadeGiPage {
 				flush(list, row, options);
 				ShadeOptions.Page advanced = ShadeGiOptions.ADVANCED;
 				list.addBig(Button.builder(Component.literal(advanced.title() + "..."),
-						b -> Minecraft.getInstance().gui.setScreen(new ShadeSettingsScreen(screen, advanced)))
+						b -> screen.open(advanced))
 					.tooltip(Tooltip.create(Component.literal(t(advanced.tipEs(), advanced.tipEn())))).build());
 			} else if (item == Row.BACK_TO_PRESET) {
 				row.add(new BackToPreset(screen));
@@ -248,6 +248,7 @@ final class ShadeGiPage {
 	 */
 	static void nextPreset() {
 		if (!ShadeGiQuality.on()) { // (levels switched off by mcopt.shade.ptgi.test.presets=false: a click turns them on)
+			ShadeSettings.remember(ShadeGiQuality.KEY);
 			System.clearProperty(ShadeGiQuality.KEY);
 			ShadeSettings.changed(ShadeGiQuality.KEY, null);
 		} else {

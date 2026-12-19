@@ -21,12 +21,14 @@ import net.minecraft.network.chat.Component;
  */
 final class ShadeExperimentalToggle {
 	/** What the config file holds after a click this session; null: untouched (the running state). */
-	private static Boolean pending;
+	static Boolean pending;
 
 	private ShadeExperimentalToggle() {
 	}
 
 	private static boolean target() {
+		String draft = ShadeSettings.deferredValue(ShadeExperimental.KEY);
+		if (draft != null) return Boolean.parseBoolean(draft);
 		return pending != null ? pending : ShadeExperimental.ON;
 	}
 
@@ -49,13 +51,14 @@ final class ShadeExperimentalToggle {
 			"Show features that are still being tested, such as path-traced lighting. They may have bugs or cost performance. Applies after restarting the game.")))).build());
 		if (ShadeExperimental.PTGI) {
 			ShadeOptions.Page page = ShadeGiOptions.PAGE;
-			list.addBig(Button.builder(Component.literal(page.title() + "..."), b -> mc.gui.setScreen(new ShadeSettingsScreen(screen, page)))
+			list.addBig(Button.builder(Component.literal(page.title() + "..."), b -> screen.open(page))
 				.tooltip(Tooltip.create(Component.literal(ShadeLang.t(page.tipEs(), page.tipEn())))).build());
 		}
 	}
 
 	/** Writes mcopt.shade.experimental=true or false to config/mcopt.properties (its line replaced, or added at the end). */
 	private static synchronized void set(Path gameDir, boolean on) {
+		if (ShadeSettings.defer(ShadeExperimental.KEY, Boolean.toString(on))) return;
 		Path file = gameDir.resolve("config").resolve("mcopt.properties");
 		try {
 			List<String> lines = Files.exists(file) ? new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8)) : new ArrayList<>();

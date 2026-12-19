@@ -14,6 +14,7 @@ typedef struct {
 	int colorCount;
 	int cutout;
 	id<MTLRenderPipelineState> pso;
+	id<MTLLibrary> stageLibrary; // borrowed, ShadeTerrain keeps each quality variant for the session
 	int shadeFs;  // mcopt-shade: the shade fragment library's key this state was built with, -1 own's own stages
 	bool waterGi;
 	bool waterReflect; // (the traced water mirror's variant: constant 44, only while mcopt.shade.ptgi.test.reflections runs)
@@ -674,6 +675,7 @@ static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char
 	NSString *key = [NSString stringWithFormat:@"%@ %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d%@%@", name, vertex ? vsMode | translucent << 2 | quads << 3 : frag, half, lean, nonidx,
 		rev, tight, posonly, occA, occB, (kind >> 29) & 1, oracle, fogvert, fogvertAll, fogvertT, qflat, group ? @" g" : @"", sway ? @" s" : @""];
 	if (vertex && shadeHdr) key = [key stringByAppendingString:@" flow"];
+	if (!vertex && (shadeHdr & 2)) key = [key stringByAppendingFormat:@" lib%p", lib];
 	if (shadeHdr && !vertex) key = [key stringByAppendingFormat:@" hdr%d k%d%@%@", shadeHdr, (shadeHdr & 2) ? ownStageShadeKey(w->shadeKey, translucent) : 0,
 		(shadeHdr & 2) && ((unsigned) kind >> 31) ? @" wf" : @"",  // (mcopt-shade; 1.2.9: wf the far water, kind bit 31)
 		(shadeHdr & 2) && (kind & OWN_K_WPRE) ? @" wpre" : (shadeHdr & 2) && (kind & OWN_K_CPRE) ? @" cpre" : (shadeHdr & 2) && (kind & OWN_K_CEQ) ? @" ceq" : @""];
@@ -851,7 +853,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 // finished, ownPipeline draws without them, as with their switches off, so turning one on, water coming into view or the
 // translucent light volume first existing never stops a frame for the terrain or water shader's compile. The pipeline built
 // there is the one drawn (ownPipeline files it as a layout): the render thread compiles nothing for it.
-typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout, shadeFs, fragFlags; bool capture; } OwnWarmKey;
+typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelFormat depth; int cutout, shadeFs, fragFlags; bool capture; id<MTLLibrary> stageLibrary; } OwnWarmKey;
 #define OWN_WARM_MAX 256
 static struct { OwnWarmKey key; atomic_int state; id<MTLRenderPipelineState> pso; } ownWarm[OWN_WARM_MAX]; // state: 0 none, 1 building, 2 built (pso nil: failed)
 static int ownWarmCount;
@@ -865,6 +867,7 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 	k.depth = enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid;
 	k.cutout = cutout;
 	k.shadeFs = shadeFs;
+	k.stageLibrary = w->shadeLib[(cutout & 15) == 3];
 	k.fragFlags = fragFlags;
 	k.capture = capture;
 	os_unfair_lock_lock(&ownWarmLock);
@@ -945,6 +948,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	int shadeFrag = cutout & 15;
 	int shadeFs = w->shade && (shadeFrag == 0 || shadeFrag == 1 || shadeFrag == 3) && w->shadeLib[shadeFrag == 3] && hdrTarget == w->shadeHdrLib
 		&& !(cutout & ((1 << 26) | (1 << 30))) ? ownStageShadeKey(w->shadeKey, shadeFrag == 3) : -1;
+	id<MTLLibrary> stageLibrary = shadeFs >= 0 ? w->shadeLib[shadeFrag == 3] : nil;
 	bool giStages = shadeFs >= 0 && (w->shadeKey & (1 << 29));  // (experimental path-traced GI: this frame's stages are its variant, ShadeTerrain)
 	bool waterGi = shadeFrag == 3 && giStages && hdrTarget && mc_water_gi_light() != nil;
 	bool waterReflect = waterGi && mc_water_gi_reflection() != nil;
@@ -963,7 +967,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		// (a layout with a preview's variant already made needs no warm build: found in the first pass)
 		for (int i = 0; i < w->layoutCount; i++) {
 			OwnLayout *k = &w->layouts[i];
-			if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi || k->waterReflect != waterReflect
+			if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->stageLibrary != stageLibrary || k->waterGi != waterGi || k->waterReflect != waterReflect
 				|| k->farRange != farRange || k->glassReflect != glassReflect || k->waterRefract != waterRefract || k->waterCaustics != waterCaustics
 				|| k->refractSun != refractSun || k->translucentGi != translucentGi) continue;
 			if ((enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid) != k->depth) continue;
@@ -994,6 +998,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 			k->cutout = cutout;
 			k->pso = [built retain];
 			k->shadeFs = shadeFs;
+			k->stageLibrary = stageLibrary;
 			k->waterGi = waterGi;
 			k->waterReflect = waterReflect;
 			k->farRange = farRange;
@@ -1009,7 +1014,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 	}
 	for (int i = 0; i < w->layoutCount; i++) {
 		OwnLayout *k = &w->layouts[i];
-		if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->waterGi != waterGi || k->waterReflect != waterReflect
+		if (k->colorCount != enc->colorCount || k->cutout != cutout || k->shadeFs != shadeFs || k->stageLibrary != stageLibrary || k->waterGi != waterGi || k->waterReflect != waterReflect
 			|| k->farRange != farRange || k->glassReflect != glassReflect || k->waterRefract != waterRefract || k->waterCaustics != waterCaustics
 			|| k->refractSun != refractSun || k->translucentGi != translucentGi) continue;
 		if ((enc->depth ? enc->depth.pixelFormat : MTLPixelFormatInvalid) != k->depth) continue;
@@ -1100,6 +1105,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		k->cutout = cutout;
 		k->pso = pso;
 		k->shadeFs = shadeFs;
+		k->stageLibrary = stageLibrary;
 		k->waterGi = waterGi;
 		k->waterReflect = waterReflect;
 		k->farRange = farRange;
