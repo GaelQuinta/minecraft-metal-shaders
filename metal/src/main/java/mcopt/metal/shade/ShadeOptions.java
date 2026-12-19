@@ -951,7 +951,7 @@ public final class ShadeOptions {
 				"El vacío del End como un medio de verdad: bancos y jirones morados que llenan el hueco bajo las islas, en vez de "
 					+ "cielo vacío. Cuesta unos 7 ms de la pasada del cielo a 4K. 0 = sin él.",
 				"The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of "
-					+ "empty sky. Costs about 7 ms of the sky pass at 4K. 0 = none.",
+					+ "empty sky. Costs about 6 ms of the sky pass at 4K. 0 = none.",
 				0, 200, 100));
 
 		page("Rendimiento", "Performance", "Resolución dinámica, FPS objetivo, calidad de reflejos y compatibilidad.",

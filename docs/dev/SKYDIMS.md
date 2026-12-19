@@ -386,64 +386,63 @@ and `shadeDimsFog` through a throwaway harness (equirectangular, 62- and 70-degr
 **Not checked:** any of it in game — in particular how the black hole reads at the End's own exposure (the offline
 previews use a hand-set palette), whether the galaxies survive the End's bloom, and the cost of the fog on a real frame.
 
-### 7.2 The air under the islands (2026-12-18, rewritten 2026-12-19 after the strips)
+### 7.2 The air under the islands (2026-12-18, rewritten 2026-12-19 for the strips, reshaped for thick fog)
 
 `shadeDimsFog` can only ever be a film on geometry — the final pass hands sky pixels through — so the space under the islands
 stayed empty sky whatever the haze's colour was. `shadeEndVoid` (called at the end of `shadeEndSky`; `end_sky.fs` and the final
 pass both pass their pixel for the jitter) is the medium itself, built to the recipe for Bliss's `lib/end_fog.glsl`.
 
-**The bug that this rewrite is about.** The first version carried two things *per ray* instead of per sample, and the screen
-showed both:
+**What it got wrong, and why the screen said so.**
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Strips radiating from one point, smeared wedges, long thin bands along the view | the swell that sets the height of the mass's top was a **single value per ray**, probed 90 blocks out from the eye: one number over the whole column of air, so it shaded as strips drawn *along* the rays. The probe was also an **`atan2` about the world's y axis**, and that has a pole wherever the probe crosses the eye's own `x, z` — the screen drew the pole as spokes fanning out of one pixel. Measured, not assumed: rendering `0.5 + churn * 0.035` alone showed a smooth gradient pinched to a point at the nadir, with a discontinuity running across the whole frame. | `shadeEndSwell`: a sum of sines replaced first by **per-step world-space** evaluation, then by the **baked noise read through a coarser coordinate** (12-block cells, drifting 2 blocks/s) — one texture read, no pole, no value shared down the ray. Also `hueMix` (which of the two deep colours a ray shows) is per ray on purpose, from the same noise at 60 blocks: it is low frequency and, without the `atan2`, it is smooth in direction. |
-| Hard-edged dark rectangles and slivers of another colour | the sky behind the mass is cut by `exp(-tau)`, so any *step* in `tau` at a fixed screen position draws its own contour: (a) the tail term was still being paid on a ray that broke out early, so `tau` stepped by up to 6.9 at whichever step the break landed on; (b) at 45 texels of baked noise per block **every sample was a fresh random draw** — the mass had no shape of its own, and what structure it had was the height envelope, i.e. horizontal bands. | (a) a ray that is already optically solid drops its tail (`lastDens = 0` before the break): it needs nothing behind it; (b) the field's cell is now ~8 blocks across and ~17 up, so the fbm is a field rather than a per-sample hash, and the noise finally modulates the *shape* of the mass instead of its speckle. |
+| Strips radiating from one point, smeared wedges, long thin bands along the view | the swell that sets the height of the mass's top was a **single value per ray**, probed 90 blocks out from the eye: one number over the whole column of air, so it shaded as strips drawn *along* the rays. The probe was also an **`atan2` about the world's y axis**, which has a pole wherever the probe crosses the eye's own `x, z` — the screen drew the pole as spokes fanning out of one pixel. | `shadeEndSwell`: the baked noise read through a coarse coordinate (12-block cells, drifting 2 blocks/s), evaluated **per step**. One texture read, no pole, no value shared down a ray. `hueMix` (which of the two deep colours a ray shows) stays per ray on purpose — it is low frequency and, without the `atan2`, smooth in direction. |
+| Hard-edged dark rectangles and slivers of another colour | `exp(-tau)` cuts the sky behind the mass, so any *step* in `tau` at a fixed screen position draws its own contour: the tail term was still paid on a ray that broke out early, so `tau` stepped by up to 6.9 at whichever step the break landed on. | a ray that is already optically solid drops its tail (`lastDens = 0` before the break): it needs nothing behind it. |
+| Flat patches with hard, jagged coasts — the ones that read as blotches | **the in-scatter was summed without a transmittance factor**: `sum += lit * ext * 0.30 * exp(-s * 0.0045)`, and `ext` is proportional to the step's *length*, so the far (long) steps counted as much as the near ones and nothing weighted a sample by the air in front of it. Anything that truncates the march — the early-out, the render distance, a thin ray's last step — then steps the brightness, and an opaque medium draws those steps as patches. Removing the early-out made the patches vanish, which is what pointed at it. | emission-absorption: `Ts = exp(-ext)`, `sum += lit * T * (1 - Ts) * kGlow`, `T *= Ts`, with the early-out on `T` rather than on `tau`. The sum is now bounded by `lit`, continuous in every parameter, and independent of where the march happens to stop. |
+| Horizontal striping in the mass | four separate things, all of them y-only: the `0.1 sin(0.05 y)` ripple riding on the noise (a band every 126 blocks of height); a field flattened to 17 blocks vertically against 7.7 horizontally (the noise's y axis is the texture's, so the structure stacked in layers); a shoulder 35 blocks long, which drew the mass's whole top as one horizontal line; and the two-tone tint keyed to the optical depth reached at that *sample*, which switched between samples. | ripple removed; the field sheared with height and brought to 12 blocks vertically; the shoulder opened to 110 blocks; the tint keyed to height and the hue to the ray. |
 
-**The field, as it stands.**
+**The field, as it stands — thick fog, not banks.**
 
 | Piece | Here |
 |---|---|
-| Height envelope | `exp(-max(y - 20, 0) * 0.028)` times a soft shoulder `mix(1, 0.15, smoothstep(voidHeight, voidHeight + 35, y))`: dense at the old void floor and thinner with every block of height, but **no ceiling** — the air exists at every y, so the sky is seen through the top of the mass rather than beside it, and each level shows the void's light through however much air its ray crossed. |
-| The mass's top | `voidHeight = 58 + 28 * (noise - 0.5)`, from `shadeEndSwell` at the *sample's* position: ±14 blocks of relief, which is what the banks and the lumpy silhouette come from |
-| 3D field | the dimension's tileable noise as a world-space fbm, flattened (`kFieldXz = 7`, `kNoiseY = 0.06`), **modulating** the envelope rather than cutting it: `h * (0.12 + 0.88 * smoothstep(0.18, 0.82, n + 0.1 sin(0.05 y + 0.07 t)))`. A wide cut with a floor — thresholding the noise and squaring it (even earlier versions) is what made the void read as blobs with rims |
-| Two-tone light | indigo/violet in the high wisps (`0.18, 0.12, 0.32`), magenta and pale cyan in the deep body (`0.30, 0.055, 0.24` / `0.10, 0.17, 0.26`), mixed over the envelope's last 25 blocks, plus the End's flash from below; the body of a billow is shaded by its own density (`lit *= mix(1, 0.55, smoothstep(0.30, 0.85, n))`) so a saturated lobe is not one flat colour |
-| Density budget | `kExt = 0.18` per block at full density: eight or ten optical depths down through the void, so it is **full** — no star of the sky under the islands comes through. This is the number that has to stay high: 0.03 and 0.06 read as haze and the structure of the banks disappears into it. `kTail = 2.6` (the tail stands for everything past the last sample) with `kTailLight = 0.02` — the far void is depth, not glow, or it flattens the view into its own colour |
-| March | **12 steps**, `ds = max(2, 0.45 s)`, reaching ~110 blocks, then the tail; **every** step jittered by interleaved gradient noise inside its own length (a fixed 2-block offset stopped covering a step once the steps grew, and the far half of the mass banded into rings round the camera); early-out at `tau > 4` |
-| Scatter | single scattering only, times `exp(-0.0045 s)`: the air dims with distance instead of glowing, which separates the levels |
-| Gates | `mcopt.shade.endVoid` (live, 0-200 %, 1 = as released) in `ShadeLook.lookExtra2.w`, with its row on the menu's **Nether/End fog** page (2026-12-19: the dimension fog got a page of its own — the Nether's thickness, glow and heat shimmer, the End's fog, its layered air and this — because the Nether and End page had grown past what it could hold and this had no row anywhere); a ray that never comes near the world costs one compare |
+| Where it sits | the top of the mass is at `voidHeight = 30 ± 14`, *below* the islands (tops 60-75), so the eye looks down into the sea of fog instead of sitting in its top. At 58 the frame was crossed by the mass's own horizon and every band in it showed. |
+| Height envelope | `exp(-max(y - 4, 0) * 0.060)` — an e-fold every 17 blocks — times a 110-block shoulder. The *steep* gradient is what makes it read as thick: an opaque mass shows only the air at the eye, and within 20 blocks of the eye every ray of the frame is inside one cell of the field, so it washes flat. Thin air up high pushes the visible surface 40-60 blocks down, where the rays have spread across several cells, and that surface is the billows. |
+| 3D field | the dimension's tileable noise as a world-space fbm, `kFieldXz = 7` (~8 blocks) and `kNoiseY = 0.085` (~12 blocks up), **sheared with height** (`float2(0.031, -0.013) * y`) so its isosurfaces are tilted rather than flat |
+| Density | `h * (0.25 + 0.75 * smoothstep(0.22, 0.85, n))`: a wide cut with a floor, so there are no gaps to read as separate clouds. (0.12 + 0.88 left thin patches for the sky to show through.) |
+| Light | indigo/violet high (`0.18, 0.12, 0.32`), magenta and pale cyan deep (`0.30, 0.055, 0.24` / `0.10, 0.17, 0.26`), plus the End's flash from below. Two shadings on top: the *body* of a billow is darker than its thin edges (by its own density), and **the mass twelve blocks above the sample shadows it** — one extra read per step. That shadow is where the billows come from: the integral of a smooth density field along a ray is smooth in every direction and has no shape in it at all. |
+| Budget | `kExt = 0.110` per block at full density (opaque by ~60 blocks down; the void is *full*, no star under the islands comes through), `kGlow = 1.05`, and the tail at `kTail = 2.6, kTailGlow = 0.35` — the far void is depth, not glow |
+| March | 12 steps, `ds = max(2, 0.45 s)`, reaching ~110 blocks, then the tail; every step jittered inside its own length; early-out at `T < 0.008` |
+| Gates | `mcopt.shade.endVoid` (live, 0-200 %, 1 = as released) in `ShadeLook.lookExtra2.w`, with its row on the menu's **Nether/End fog** page; a ray that never comes near the world costs one compare |
 
-**Measured** (this machine, 3024x1964, `void.metal` — a look down over the drop, every pixel marching: the worst case):
+**Measured** (this machine, 3024x1964, `graze.metal` — a look out over the void, every pixel marching):
 
 | | sky pass, void off | void on | the void's share |
 |---|---|---|---|
 | first version (8 steps, per-ray `atan2` swell) | 1.97 ms (p10 1.48) | 9.15 ms (p10 5.65) | ~7.2 ms |
-| this one (12 steps, per-step noise swell) | 2.80 ms (p10 1.49) | 9.59 ms (p10 6.25) | ~6.8 ms |
+| 12 steps, per-step swell, before the transmittance fix | 2.80 ms (p10 1.49) | 9.59 ms (p10 6.25) | ~6.8 ms |
+| this one (12 steps, emission-absorption, one shadow read) | 1.53 ms (p10 1.51) | 7.42 ms (p10 7.36) | ~5.9 ms |
 
-Same cost as the version it replaces, at 50 % more steps. Absolute milliseconds on this machine drift by ±50 % between runs
-(it throttles: the earlier 5.57 ms figure for the old version was measured on the same harness, before the harness fix below),
-so the *difference* between void on and off in one session is the number to trust. The first attempt at a per-step swell used
-three sines and cost **17.9 ms** — more than the entire march; that is why it is a texture read now.
+Absolute milliseconds on this machine drift by ±50 % between runs (it throttles: the 2.80 ms in the middle row and the 1.53
+here are the *same* sky pass), so the on-minus-off difference within one session is the number to trust. The first attempt at
+a per-step swell used three sines and cost **17.9 ms** — more than the entire march; that is why it is a texture read now.
 
-**Harness fidelity, fixed this session.** The offline preview encoded its fake fbm as half in `[0.5, 1)`, while the real bake
+**Harness fidelity, fixed 2026-12-19.** The offline preview encoded its fake fbm as half in `[0.5, 1)`, while the real bake
 writes `saturate((fbm - 0.5) * 1.9 + 0.5)` over the whole of `[0, 1)`. Every preview before this — including the ones the
-earlier tuning was judged on — understated the density contrast about fivefold: with the real texture the same code showed
-the strips and the rectangles plainly. Corrected, the harness now reproduces what the game draws.
+earlier tuning was judged on — understated the density contrast about fivefold.
 
-**Still not what it should be.** The *visible surface* of an optically thick march can only sit at a sample position, so where
-it steps from one bank to the next the silhouette is quantised (visible as one hard notch in the preview frames); the jitter
-turns that edge into noise for the temporal resolve, and this harness has no TAA, so in game it should be much less visible
-than in the frames this was tuned on. Fixing it properly is the plan below: it is a resolution problem, not a shading one.
+**Known limits.** With 12 steps the samples are 10-70 blocks apart at the far end, so the deepest half of the mass carries no
+detail and the *visible surface* can only sit at a sample position; the per-step jitter turns that edge into noise for the
+temporal resolve, and this harness has no TAA, so it should read better in game than in the frames this was tuned on. Fixing
+it properly is a resolution problem, not a shading one — see below.
 
-**Next, in order** (the remaining 4-5x): the march belongs in a half- or quarter-resolution pass of its own with a
-depth-weighted bilateral upsample, not in the sky pass — 4x fewer pixels for a low-frequency medium, which then buys the step
-count this needs (24-32 steps at under the current cost) and the silhouette stops being quantised. The same pass can clamp
-`tEnd` to `sceneLinearDepth` so island undersides get a soft contact fade on the last step
+**Next, in order:** the march belongs in a half- or quarter-resolution pass with a depth-weighted bilateral upsample, not in
+the sky pass — 4x fewer pixels for a low-frequency medium, which buys 24-32 steps at under the current cost. The same pass can
+clamp `tEnd` to `sceneLinearDepth` so island undersides get a soft contact fade on the last step
 (`saturate((sceneDepth - tCurrent) / step)`) instead of being left to `shadeDimsFog`'s analytic in-scatter, and the slab clamp
 (`tStart`/`tEnd` against `voidHeight + 25`) belongs there too: today a ray spends its first steps in clear air above the band,
 because the sky pass has no depth. The per-step fbm should also become one or two `texture3d.sample` reads on a baked 64^3 R8
-tileable tile (the clouds module already bakes one; R8 in L1 on Apple GPUs is far cheaper than the reads here).
+tileable tile (the clouds module already bakes one; R8 in L1 on Apple GPUs is cheaper than the reads here).
 
-**Seen offline only.** The preview harness renders `shadeEndSky` from a hand-set palette and a synthetic fbm, at a fixed camera;
-it shows the banks, the lumpy top, the two-tone and the filled void, but not the motion, the depth-buffer contact, or the
-temporal resolve's handling of the jitter. Not verified in game.
+**Seen offline only.** The preview harness renders `shadeEndSky` from a hand-set palette and a synthetic fbm, at a fixed
+camera; it shows the sea of fog, its billowing top, the two-tone and the filled void, but not the motion, the depth-buffer
+contact, or the temporal resolve's handling of the jitter. Not verified in game.

@@ -1047,5 +1047,5 @@
   "Nether": "下界",
   "End": "末地",
   "Air under the islands": "岛屿下方的空气",
-  "The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of empty sky. Costs about 7 ms of the sky pass at 4K. 0 = none.": "末地虚空作为一种真实介质：紫色云团与薄絮填满岛屿下方的空间，而不是空白天空。4K 下大约耗时 7 毫秒。0 = 关闭。"
+  "The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of empty sky. Costs about 6 ms of the sky pass at 4K. 0 = none.": "末地虚空作为一种真实介质：紫色云团与薄絮填满岛屿下方的空间，而不是空白天空。4K 下大约耗时 6 毫秒。0 = 关闭。"
 }

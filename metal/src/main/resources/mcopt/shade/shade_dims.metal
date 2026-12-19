@@ -329,19 +329,26 @@ static float3 shadeEndVoid(float3 c, float3 dir, constant ShadeFrame &f, constan
 	// Extinction per block at full density: a ray down through the void crosses eight or ten optical depths of it, so the mass
 	// is *full* — no star of the sky under the islands comes through — and what the eye reads is its own top, which the height
 	// envelope and the noise are what shape. (Thin enough to see through — 0.03, 0.06 — reads as haze and loses the void.)
-	const float kExt = 0.180;
+	const float kExt = 0.110;
 	// The field's cell, in blocks: the structure the eye reads is the density in the nearest cell or two, so a cell has to be
 	// small enough that several of them fit across the patch it is seen through, and coarse enough that twelve steps don't
-	// integrate it away. Across the world it is finer than up it, which is what flattens the mass into banks.
-	const float kFieldXz = 7.0;  // cell ~ 7.7 blocks
-	const float kNoiseY = 0.060; // cell ~ 17 blocks
-	// The tail is denser than the march's own average — it stands for everything past the last sample — but it is *depth*,
-	// not glow: its light is a small share of its extinction, or it flattens the whole view into its own colour.
-	const float kTail = 2.6, kTailLight = 0.02;
+	// integrate it away. Only a little wider than it is tall: flattened much further and the mass stacks in horizontal
+	// layers, which is what read as striping.
+	const float kFieldXz = 7.0;   // cell ~ 7.7 blocks
+	const float kNoiseY = 0.085;  // cell ~ 12 blocks
+	// How much of the air's own light reaches the eye, and how much of the far air's does. The tail is denser than the march's
+	// own average — it stands for everything past the last sample — but it is *depth*, not glow: its light is a fraction of
+	// the near mass's, or it flattens the whole view into its own colour.
+	const float kGlow = 1.05, kTail = 2.6, kTailGlow = 0.35;
 	// IGN (Jimenez): a per-pixel offset that decorrelates the neighbouring pixels' steps from each other
 	float ign = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
 	float3 sum = float3(0.0);
 	float tau = 0.0;
+	// Transmittance to the sample being shaded. Every step's light is weighted by how much air stands between it and the eye;
+	// without that weight the sum grows with the *length* of the late steps (their extinction is ∝ the step), so the far air
+	// counts as much as the near and anything that truncates the march — the early-out, the render distance, a thin ray's
+	// last step — steps the brightness and draws the flat, hard-edged patches the march is not otherwise capable of.
+	float T = 1.0;
 	// Which of the two deep colours a ray shows, as one value for the whole ray: the mass is optically thick, so what the eye
 	// gets is the colour at the sample that dominates it, and *which* sample that is jumps by a whole step from one pixel to
 	// the next — a hue that is chosen per sample therefore snaps back and forth across a step boundary, which is what drew
@@ -367,45 +374,58 @@ static float3 shadeEndVoid(float3 c, float3 dir, constant ShadeFrame &f, constan
 		// A saturated ray needs nothing past it — and it must not *add* its tail either: the tail is the rest of the ray's
 		// extinction, so paying it here would step tau (and so the sky behind) at whatever step the break lands on, which is
 		// where the quantised rectangles in earlier versions came from.
-		if (tau > 4.0) { lastDens = 0.0; break; }
+		if (T < 0.008) { lastDens = 0.0; break; }
 		if (s > far) break;
 		float swell = shadeEndSwell(mw, p.xz, t) - 0.5;
-		float voidHeight = 58.0 + 28.0 * swell;
-		// height envelope: opaque at the old void floor, feathered around the undersides, capped under the eye, and above the
-		// islands a soft shoulder (voidHeight) rather than a cut, so the sky is seen *through* the top of the mass
-		float h = exp(-max(p.y - 20.0, 0.0) * 0.028) * mix(1.0, 0.15, smoothstep(voidHeight, voidHeight + 35.0, p.y));
+		// The top of the mass sits *below* the islands (island tops are 60-75), so the eye looks down into a sea of fog instead
+		// of sitting in its top: at 58 the frame was crossed by the mass's own horizon and every band in it showed.
+		float voidHeight = 30.0 + 14.0 * swell;
+		// Height envelope: full at the void floor and an e-fold every 17 blocks upward, which is what makes it read as thick:
+		// an opaque mass shows only the air *at the eye*, and within 20 blocks of the eye every ray of the frame is inside one
+		// cell of the field — the fog washes flat. Thin air up high pushes the visible surface 40-60 blocks down, where the rays
+		// have spread apart across several cells, and that surface is what the billows are. Above it, a long shoulder instead
+		// of a cut (110 blocks): thick fog has no top edge, and a short shoulder draws one across the sky.
+		float h = exp(-max(p.y - 4.0, 0.0) * 0.060) * mix(1.0, 0.30, smoothstep(voidHeight + 10.0, voidHeight + 110.0, p.y));
 		if (h <= 0.002) continue;
-		// 3D fbm in world space, flattened in y: one cell counts for ~8 blocks across and ~17 up. (At 45 texels of the baked
-		// noise per block — the first version — every sample was a fresh random draw and the mass had no shape of its own:
-		// what structure there was came from the height envelope, which on screen is horizontal bands.)
-		float2 a = float2(dot(p.xz, float2(0.0152, 0.0107)) * kFieldXz, p.y * kNoiseY) + t * float2(0.042, 0.018);
+		// 3D fbm in world space, sheared with height: its isosurfaces are tilted rather than flat. Unsheared, the noise's y
+		// axis is the texture's, so the mass's structure stacks in horizontal layers and looking down at it draws stripes.
+		float2 a = float2(dot(p.xz, float2(0.0152, 0.0107)) * kFieldXz, p.y * kNoiseY) + float2(0.031, -0.013) * p.y
+			+ t * float2(0.042, 0.018);
 		float n = shadeDimsNoise(mw, a);
-		// Fog, not blobs: the height envelope carries the mass and the noise only modulates it, through a wide smoothstep with
-		// a floor — no cut to zero, so there are no rims to read as lobes. (The first versions thresholded the noise and squared
-		// it, which is what made islands of density with hard edges.)
-		float dens = h * (0.12 + 0.88 * smoothstep(0.18, 0.82, n + 0.10 * sin(p.y * 0.05 + t * 0.07)));
+		// The mass twelve blocks above the sample, in the same sheared field: what stands between it and the light. A thick fog
+		// shows its *surface*, and a surface is lit by what is over it — the integral of a smooth density field along a ray is
+		// smooth in every direction and has no shape in it at all, so this one read is where the billows come from.
+		float nUp = shadeDimsNoise(mw, a + float2(0.0, 12.0 * kNoiseY));
+		// Fog, not banks: the envelope carries the mass and the noise modulates it through a wide smoothstep with a floor, so
+		// there are no gaps to read as separate clouds. (0.12 + 0.88 left thin patches for the sky to show through, and the
+		// 0.1 sin(y) ripple that used to ride on the noise was a band every 126 blocks of height, drawn as stripes.)
+		float dens = h * (0.25 + 0.75 * smoothstep(0.22, 0.85, n));
 		float ext = dens * ds * kExt * w;
+		float Ts = exp(-ext); // the light that survives this step
 		tau += ext;
 		// Two-tone by *depth crossed*, not by height alone: the deeper the ray has already sunk into the mass, the deeper the
 		// purple it shows through it (the wisps keep the sky's indigo), which is what makes the levels read as depths of light.
-		float deep = saturate(max(tau * 1.5, (1.0 - smoothstep(16.0, 56.0, p.y)) * 0.6));
+		float deep = saturate(max(tau * 1.5, (1.0 - smoothstep(4.0, 44.0, p.y)) * 0.45));
 		float3 lit = mix(high, mix(deepA, deepB, hueMix), deep);
 		// The body of a billow is in its own shade and its thin edges are lit, which is the gradient an optically thick mass
 		// needs: without it every lobe it saturates into is one flat colour and the mass reads as stained glass rather than
 		// as air. The density the sample already has is what says which of the two it is — no second read.
-		lit *= mix(1.0, 0.55, smoothstep(0.30, 0.85, n));
+		lit *= mix(1.0, 0.62, smoothstep(0.30, 0.85, n));
+		// the tops of the billows are lit and the air under them is not
+		lit *= 0.35 + 0.65 * exp(-2.2 * smoothstep(0.15, 0.85, nUp));
 		// the End's flash lights the mass from below, as the recipe asks (shadeEndSky adds the sky's own flash)
 		lit += float3(0.55, 0.7, 1.0) * (L.flash.w * 0.35 * deep);
-		// single scattering only, with the air's own distance falloff: the far mass dims instead of glowing, which is what
-		// separates the levels instead of flattening them into one bright surface
-		sum += lit * ext * 0.30 * exp(-s * 0.0045);
+		// single scattering: the sample's own extinction, weighted by the air in front of it
+		sum += lit * (T * (1.0 - Ts)) * kGlow;
+		T *= Ts;
 		lastDens = dens;
 		lastLit = lit;
 	}
 	float rem = max(far - s, 0.0) + 4.0; // + the step the loop's last sample stood for
 	float close = lastDens * rem * kExt * kTail * w;
+	float Tc = exp(-close);
 	tau += close;
-	sum += lastLit * (close * kTailLight) * 0.30; // nearly none: the far void is depth, the light belongs to the near mass
+	sum += lastLit * (T * (1.0 - Tc)) * (kGlow * kTailGlow); // the far void is depth: its light is a fraction of the mass's
 	return c * exp(-tau) + sum;
 }
 
