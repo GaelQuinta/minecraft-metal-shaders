@@ -31,6 +31,9 @@ VL, water, Distant Horizons): see "Integration into M2" here and M2_STATUS.md fo
 | `mcopt.shade.taaLossy` | `false` | Lossy framebuffer compression for the colour history (Apple8+). Measured no faster (the pass is ALU/latency bound); kept for M2's heavier frames. |
 | `mcopt.shade.taaDebug` | `0` | 1 history age (red→green), 2 rejection (red clip, green disocclusion, blue off-screen/no history), 3 no history (raw jittered input). |
 | `mcopt.shade.taa.stillCycle` | `1` | Live. On a still camera below ~0.8x the history spans the jitter cycle and a still pixel takes a clip over a few frames ("The still picture rippled"). `0` = as up to 2.0.1. |
+| `mcopt.shade.taa.groundHold` | `1` | Live, 0–1. Hold unclipped history on wildflowers, pink petals and leaf litter in the RGBA16F scene. Zero disables the local hold. |
+| `mcopt.shade.taa.groundFullPx` / `groundZeroPx` | `1` / `2` | Live. The ground-cover hold is whole below this motion (output px a frame) and gone from the second. |
+| `mcopt.shade.taa.particleMask` | `true` | Live. In the HDR world, drop the clip holds where particles are or were last frame. |
 | `mcopt.shade.drsLog` | `false` | Log every scale change with the controller's GPU ms. |
 | `mcopt.shade.dh.taaDepth` | `true` | Live. Use DH distance for motion in the direct RGBA16F composite. Set to `false` to compare against the earlier sky fallback. |
 | `mcopt.shade.dh.taaStability` | `1` | Live, 0–1. Protect missed highlights on DH terrain in motion and at rest. Zero keeps the depth reprojection alone. |
@@ -433,6 +436,50 @@ thin bright lines on this patch. Compare frames 89–208 with 290–433.
 Detail sharpens as resampling ends. The last row checks that the settled
 result is also reached without first accumulating highlights in motion.
 
+### Falling particles at canopy edges (#137)
+
+The edge hold and motion lock can keep a falling leaf's colour when the grass behind it has the same depth.
+The frame's colour box alone cannot distinguish this from a gap in the canopy missed by one jitter phase.
+
+* `ShadePost` alternates two R8Unorm targets at the HDR allocation size. Clear the live area on the first
+  shared pass (Sky, merged DH composite, Main or Solid). Encoder restarts load it with the scene. The
+  particle fragments write coverage after cutout, subject to the scene depth test. Opaque writes 1,
+  translucent writes alpha and overlaps take the maximum. Only these pipelines write the attachment,
+  at index 1 or after the three PTGI guides. Forcing vanilla OIT puts translucent draws in separate passes
+  outside this path.
+* `mctaa.m` binds the current and previous masks at textures 4 and 7. Buffer 6 carries the previous
+  live size and jitter. Gather the four nearest samples at the current input position and at the
+  reprojected history UV mapped back to the previous raster. Use the greater coverage for the 0.85
+  reactive floor. Any coverage cancels the holds and sets stored age to `still.y`. A cut or an absent
+  mask drops previous coverage. Switching off restores the original attachment layout and skips both reads.
+* `tools/shade/taatest/run.sh compile` includes a synthetic two-layer history with a change of scale and
+  jitter. For an in-game comparison toggle the live key, let each layout warm up, and compare falling
+  leaves against grass, unoccluded canopy gaps against sky, and smoke against detailed terrain. Force
+  `mcopt.shade.hdrFormat=rg11b10f` and `rgba16f` in separate runs. GPU cost and visual results are unmeasured.
+
+### A mob that leaves its spot (2026-12-19)
+
+A mob that stands still long enough becomes a still two-layer edge, like a canopy: a skeleton's ribs against
+the ground behind. The edge hold then keeps its history. When the mob is knocked back, the pixels it left keep
+the mob's colour, and the colour box does not clip it. Seen in game 2026-12-19 as a large ghost of an attacked
+skeleton. `edgeSoft=0` removed the ghost and brought the canopy sparkle back.
+
+* `taaMoverLeft` tests the history's near layer (`pd.b`), unprojected to camera-relative world, against the
+  `TaaMovers` boxes shifted back by their delta: that point lay inside a mob that has since moved. Such a pixel
+  gets no edge hold and no lock, and its stored age is capped at `still.y`. The test runs only on edge and lock
+  candidates, and only when this frame has movers.
+* Offline jump test (`taatest`, a dim ribbed ball that stands still and then jumps). Error where it stood:
+
+| Frames after the jump | +1 | +2 | +4 | +8 | +16 |
+|---|---:|---:|---:|---:|---:|
+| Edge hold (before) | 52.5 | 17.5 | 10.5 | 6.9 | 5.0 |
+| `edgeSoft=0` | 9.7 | 8.2 | — | — | — |
+| Mover test | 10.2 | 7.4 | 6.0 | 5.0 | 4.3 |
+
+  Without movers the output is identical to before. Ripple and trail scenes are identical too. Seen in game
+  2026-12-19: no ghost after a knockback, no canopy sparkle. GPU cost is unmeasured (at most 32 boxes, edge
+  and lock candidates only).
+
 ## Dynamic resolution (`DynamicResolution.java`)
 
 Busy GPU time per frame (union of command-buffer intervals) → EMA over 12 frames → target 0.86 × budget (7.2 ms at
@@ -484,7 +531,7 @@ What the merge did (frame diagram and module rules: M2_INTEGRATION.md section 6)
    format redirect) to the sub-rect when the pass's original attachments are the world target's, so `ShadePost.redirect`
    is unchanged.
 2. `ShadeTaa` defaults `hdrInput` to `ShadeConfig.HDR` (the first `get()` happens at the camera jitter, before ShadePost
-   exists). New: `resolveHdr(color, depth)` (resolve without an output pass, returns `history()`), `outputTarget()` (the
+   exists). New: `resolveHdr(color, depth, reactive)` (resolve without an output pass, returns `history()`), `outputTarget()` (the
    real main target), `allocWidth/allocHeight()`.
 3. `ShadePost.beforeHand` (runs right before render3dHud, i.e. before the TAA mixin's HEAD inject): hooks (VL) on the
    sub-rect -> `resolveHdr` -> bloom L0 from the **internal** HDR scene (uv scaled to the sub-rect, bible E19) -> exposure
@@ -506,7 +553,7 @@ What the merge did (frame diagram and module rules: M2_INTEGRATION.md section 6)
 9. Distant Horizons: fixed scale while DH is loaded (`ShadeTaa.FIXED_FOR_DH`; DH copies its full-viewport targets 1:1
    into main, which breaks under a smaller sub-rect). Verified on DEV-DH (`ti4-dh`).
 
-Still open: reactive mask producers (particles/rain/water), per-object motion vectors, MetalFX as the ultra upscaler,
+Still open: reactive mask producers (rain/water), per-object motion vectors, MetalFX as the ultra upscaler,
 FT2's merged scene distance as the resolve's depth for DH pixels.
 
 ## Per-object motion (plan, M3)
@@ -526,6 +573,96 @@ is full from 0.5 px/frame of motion (`TaaConfig.motionAlpha`: Responsive 0.25, S
 sharpen. A sharper resampling cubic (Keys a = −0.75) helped motion error a little but flickered more; a 5-tap cross
 neighbourhood flickered 20–25% more; both rejected (taatest numbers in the shader comments).
 
+## Waving plants and still leaves (2026-12-15, branch `fix/taau-grass-flicker`)
+
+Reported by a player on an M1 Max (1440p output, world at 75 %, Faithful 64x): near grass flickered and left trails over
+the sky, later blades looked soft with a mesh of the shadow filter's noise on them, and autumn canopies sparkled under
+`/tick freeze`. Measured in the lab on a copy of the player's world with the same pack; the metrics are scripts over an
+every-frame recording (one-frame blinks in a crop; ghost darkening over the sky). In order:
+
+1. `taa.plantSway`: plants carry a flag in the scene alpha, so they are not held as still pixels. The flag needed a leaf
+   among the nine taps to be read at all (dead for grass alone), and narrowing the box for flagged pixels combed the
+   blade edges: both fixed. Every swaying plant flagged made the far grass band blink 3 -> ~100 a frame: only plants
+   moving more than `plantMinPx` (0.25 px) a frame, or nearer than `plantNear` (6 blocks), are resolved as moving.
+2. A short history for near grass (`plantHold`, the plant2 trial) removed the flicker and trails but softened the blades.
+3. `taa.plantMotion`: own_vs rebuilds last frame's sway (ShadeSway.prev.x, the phases' step), the step on the screen rides
+   in the scene alpha (1024 + 32 qx + qy, square-root steps up to 0.02 NDC; under 2048 so the block outline blended over
+   a plant reads as no plant), and the resolve reprojects the blade by it. With the blade's history long, the pixel it
+   leaves inherited a ghost of it, kept by the still cycle, edge hold, lock and flicker hold: a moving plant's age is
+   stored negative and such a pixel drops to `plantLeave` (1) frames with no holds. Ghost darkening over the sky 8339
+   (no flag) / 8730 (motion without the mark) / 5330 (with it). A box without the plant taps (a `plantClip` trial, from a
+   GPT report) striped the sky beside the blades: removed.
+4. `taa.leafMinPx` (0.02 px): a leaf (or near plant) that doesn't move resolves as still. Autumn canopy blinks with the
+   leaves stopped, near / far 7.5 / 50 -> 0.2 / 1.1; in the wind 7.1 / 34 -> 6.7 / 17. At 0.25 px the near canopy in the
+   wind went to 57.
+
+Review fixes (2026-12-16, a code review and Codex's):
+- the plant code's band ended at 1984 while the encoder reaches 2014: blades moving fast to the right lost their mark.
+- the moving plant's mark moved from a negative colour age (averaged with its neighbours' by the bilinear and Catmull-Rom
+  history reads) to the history depth's g, stored as -1 - g and read nearest (dof, the final pass and vl undo it).
+- a pixel "left by a plant" only where no plant is now: a plant slowing under `plantMinPx` kept its history.
+- the sway's 48-block cut is decided per quad (its centre): a quad across it blended the marker 5 with 1 into the leaf and
+  non-foliage bands.
+- last frame's sway uses last frame's wind direction and strength (ShadeSway.prev.yzw).
+- translucent terrain into the RGBA16F scene writes its own alpha (mcown.m ownAttachments): stained glass at 0.25 over a
+  still plant (1519) blended to 1140, a ~16 px step.
+- the cutout pre-pass and own_fs clamp the vertex alpha markers to 1; the god rays'
+  history depth (`vl.stableDepth` bit 1) is looked up at the surface's own point, so the camera's move is in it.
+- not taken: `layerKeep` only on a two-layer history (pTwo, the review's idea). Flowers and blades half a block before the
+  ground keep their two depths closer than pTwo's 22 % + 0.5, and the shimmer after walking came back in the user's game.
+
+The very nearest blade can move more than the code's range (~14 px a frame at 1440p) and stays soft.
+The resolve timings below exclude terrain draws, so the varying's cost remains unmeasured.
+
+## Ground cover (#137)
+
+Wildflowers, pink petals and leaf litter (and their stems) are flat, sub-pixel detail at 10-30 blocks: the jitter shows
+and hides them, and the global `taa.flickerHold` that holds them costs ~7 % sharpness everywhere. `ShadeFoliage` class 7
+marks their sprites (by name, and through the blocks' models for resource packs); they stay still and keep their lighting.
+Within the foliage lookup range (48 blocks) the cutout pass writes scene alpha 1.4375 and the resolve takes (1.004, 1.4375]
+as ground cover. Translucent terrain (glass, water) writes its own alpha into the RGBA16F scene, so ground cover seen
+through it is not tagged and keeps the plain resolve. Only the nearest depth tap can claim the
+pixel, and particle coverage cancels it. The resolve then uses the greater of `taa.flickerHold` and `taa.groundHold`,
+whole below `groundFullPx` of motion a frame and gone from `groundZeroPx`: a sub-pixel drift (a crouch's eye easing, the
+end of a stop) keeps it, a real turn or walk drops it, since a held history would smear there.
+
+Lab (M1 Max, native 2294x1440, user's test world, still camera, flickerHold 0): the flower crop 7.3 -> 1.3 jumps per 1e4
+px (global flickerHold 1: 0.3), sharpness of the rest unchanged (96.2 / 96.1). The user's videos: petals smooth at rest,
+also behind tinted glass; while turning, single petal pixels still blink as all fine detail does.
+
+## Resolve cost after #137 (2026-12-16, exp/taa-cost)
+
+Headless Apple M1 Max (24 GPU cores), 1920×1080 → 2560×1440, RGBA16F, linear history, DH fallback compiled,
+no movers. GPU ms for the resolve only. Medians of three interleaved runs, 320 timed frames each after 80 warm-up
+frames. Both paths use the same view and alternate two jitter phases. The moving column forces the moving code path.
+These are synthetic checks, with no world draws in the timed loop.
+
+| Input | Still before → after | Moving before → after |
+|---|---:|---:|
+| New features off (main 15ec1a40 took 0.784 / 0.937) | 1.131 → 0.939 | 1.316 → 1.132 |
+| Features on, empty R8 masks bound | 1.183 → 1.010 | 1.370 → 1.204 |
+| Same plus resting and moving plant codes and ground cover | 1.281 → 1.097 | 1.371 → 1.214 |
+
+Before is 1a565cbf. To repeat after building, save its `taa.metal` with `git show` and run
+`tools/shade/taatest/run.sh cost plants /path/to/before.metal metal/src/main/resources/mcopt/shade/taa.metal`.
+Use `off` and `on` for the first two rows. The final colour and depth hashes (including age and signed coverage)
+matched before and after for all six cases. The test bypasses the Java particle-bind tracking and terrain stages.
+
+The nine samples already contain the nearest depth corner's alpha. Reuse it with the original depth tie order
+and clamped base. That drops two sets of nine range tests and counts, plus the conditional tenth scene read.
+Only canopy rejection uses the leaf count. That change alone took the last row to 1.171 / 1.282 ms.
+Skip decoding a resting blade (1519), skip rejection where it was unconditionally cleared, and reuse the near
+match for the layer update and lock. History depth still takes one read per valid pixel. Keep checking both
+layers for layerKeep even when the depths are close.
+
+The one live control for the lab defaults to true.
+
+* `mcopt.shade.taa.costCut1` skips the mask gathers when neither this nor the previous resolve had a possible
+  particle writer. A bind counts even if the draw is empty. The first empty frame still consumes the old mask.
+  Check falling leaves that disappear and switching particleMask live. The R8 attachment stays in the shared pass.
+* Not kept: skipping the previous wind's rebuild when unchanged (no measurable gain in the lab, 3 runs). The shadow
+  caster no longer builds the step (it never used it).
+
 ## Not done / next
 
 - MetalFX as the Ultra upscaler (bible E18 option: depth at H7, exposure texture, reactive mask, inputContentWidth for
@@ -537,4 +674,14 @@ neighbourhood flickered 20–25% more; both rejected (taatest numbers in the sha
   "locks" on thin features.
 - Distant Horizons currently carries distance for reprojection only. The
   two-layer post depth still describes the vanilla world.
-- Reactive mask producers (particles, rain, water) belong to E09/E14.
+- Further reactive mask producers (rain, water) belong to E09/E14.
+
+## Plant codes that nothing can forge (2026-12-16, review follow-up)
+
+The plant motion code (`soPlantAlpha`) had 31 levels an axis, 1024..2014. What blends over a plant later can land back in
+that band: the block outline (0.4 + 0.6 × alpha) took codes from 1706 up to 1024..1209, and a translucent particle over a
+still blade (1519) made 1140, both read as a moving plant with a false step. The code now has 25 levels an axis (-12..12,
+`1024 + 25 qx + qy`, 1024..1648, a still blade 1336): the outline lands at 989 at most. A pixel the particle mask covers this
+frame is never decoded as a plant either (the mask's gather is taken before the plant decode; it was taken after). Steps
+keep their square-root spacing up to 0.02 NDC (12 levels instead of 15 a side). Gates: validate, own/check, taatest
+(correctness, moments, crease) as before; resolve cost with plants 1.141 → 1.134 ms still, 1.262 → 1.276 moving (noise).

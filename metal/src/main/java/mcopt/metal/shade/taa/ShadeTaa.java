@@ -27,6 +27,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Vector4f;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
@@ -56,7 +57,7 @@ public final class ShadeTaa {
 	private static final double TELEPORT = 8;
 	/** Frames further apart than this (a menu, a loading screen) start a fresh history. */
 	private static final long GAP_NANOS = 500_000_000L;
-	private static final int PARAMS = 368; // (1.2.7 candidate 7: + leafNow, leafPrev, leafCam; then + still)
+	private static final int PARAMS = 400; // (1.2.7 candidate 7: + leafNow, leafPrev, leafCam; then + still; then + edge, #137; then + calm)
 
 	private static @Nullable ShadeTaa instance;
 	private static boolean failed;
@@ -330,8 +331,8 @@ public final class ShadeTaa {
 	 * with this frame's exposure: the resolve rescales the old history by ShadeGpu.exposure.x / .z on the GPU). The final
 	 * pass sharpens it while tone mapping, so there is no output pass.
 	 */
-	public long resolveHdr(long color, long depth) {
-		this.resolveTextures(color, depth, 0, 0, 0f);
+	public long resolveHdr(long color, long depth, long reactive) {
+		this.resolveTextures(color, depth, reactive, 0, 0f);
 		return this.history();
 	}
 
@@ -347,8 +348,35 @@ public final class ShadeTaa {
 	}
 
 	private boolean still;
+	private final Vector4f probe = new Vector4f(), probeNow = new Vector4f(), probeThen = new Vector4f();
+
+	/**
+	 * How far, in render pixels, the camera's move since last frame shifts the picture: the most of the four corners and the
+	 * centre of the view, one block in front of the camera (the nearest ground in view is farther, so a move counts at least
+	 * what it shows). Infinity when a probe falls behind either camera.
+	 */
+	private float screenShift() {
+		float most = 0f;
+		for (int i = 0; i < 5; i++) {
+			float x = i == 4 ? 0f : (i & 1) * 2 - 1, y = i == 4 ? 0f : (i >> 1) * 2 - 1;
+			this.invViewProj.transform(this.probe.set(x, y, 0.5f, 1f));
+			float len = (float) Math.sqrt(this.probe.x * this.probe.x + this.probe.y * this.probe.y + this.probe.z * this.probe.z) / this.probe.w;
+			if (!(len > 0f) || !Float.isFinite(len)) return Float.POSITIVE_INFINITY;
+			float s = 1f / (this.probe.w * len); // a point on the same ray, one block away (camera-relative: the camera is at 0)
+			this.probe.set(this.probe.x * s, this.probe.y * s, this.probe.z * s, 1f);
+			this.viewProj.transform(this.probeNow.set(this.probe));
+			this.reprojection.transform(this.probeThen.set(this.probe));
+			if (this.probeNow.w <= 0f || this.probeThen.w <= 0f) return Float.POSITIVE_INFINITY;
+			float dx = (this.probeNow.x / this.probeNow.w - this.probeThen.x / this.probeThen.w) * 0.5f * this.width;
+			float dy = (this.probeNow.y / this.probeNow.w - this.probeThen.y / this.probeThen.w) * 0.5f * this.height;
+			most = Math.max(most, dx * dx + dy * dy);
+		}
+		return (float) Math.sqrt(most);
+	}
 	/** The jitter cycle's length this frame, and the frames since the camera last moved (0 while it moves): TaaConfig.stillCycle. */
 	private int phases = 8, stillFrames;
+	/** Frames since the camera last moved more than TaaConfig.calmPx (0 while it does): the still cycle's count, for still and calm pixels. */
+	private int calmFrames;
 
 	public boolean swapped() {
 		return this.swapped;
@@ -434,29 +462,31 @@ public final class ShadeTaa {
 		boolean cut = this.reset || this.position == null || this.prevPosition == null || level != this.level || now - this.lastResolve > GAP_NANOS
 			|| this.position.distanceTo(this.prevPosition) > TELEPORT
 			|| Boolean.getBoolean("mcopt.shade.taa.cut"); // M3.3 dev (live): no history at all, for diagnosing feedback
-		boolean still = false;
+		boolean still = false, calm = false;
+		this.viewProj.invert(this.invViewProj); // (also screenShift's)
 		if (cut) {
 			this.reprojection.set(this.viewProj);
 		} else {
 			Vec3 d = this.position.subtract(this.prevPosition);
 			this.prevViewProj.translate((float) d.x, (float) d.y, (float) d.z, this.reprojection); // last frame's clip from this frame's camera-relative world
-			still = d.lengthSqr() < 1e-8 && this.reprojection.equals(this.viewProj, 1e-6f);
+			float px = TaaConfig.stillPx(), shift = this.screenShift();
+			still = px > 0f ? shift < px : d.lengthSqr() < 1e-8 && this.reprojection.equals(this.viewProj, 1e-6f);
+			calm = still || shift < TaaConfig.calmPx();
 		}
 		this.still = still;
 		this.stillFrames = still ? Math.min(this.stillFrames + 1, 1 << 20) : 0;
-		this.viewProj.invert(this.invViewProj);
+		this.calmFrames = calm ? Math.min(this.calmFrames + 1, 1 << 20) : 0;
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long p = stack.nmalloc(16, PARAMS);
 			this.invViewProj.getToAddress(p);
 			this.reprojection.getToAddress(p + 64);
-			Matrix4f m = this.viewProj; // row 3: clip w (linear view depth)
-			put4(p + 128, m.m03(), m.m13(), m.m23(), m.m33());
+			put4(p + 128, calm ? TaaConfig.groundHold() : 0f, TaaConfig.groundFullPx(), Math.max(TaaConfig.groundFullPx(), TaaConfig.groundZeroPx()), 0f);
 			put4(p + 144, this.width, this.height, TaaConfig.flickerHold(), TaaConfig.flickerHoldSensitivity());
 			put4(p + 160, this.outWidth, this.outHeight, 1f / this.outWidth, 1f / this.outHeight);
 			put4(p + 176, this.jittered ? this.jitterX : 0, this.jittered ? this.jitterY : 0, (float) this.width / this.outWidth, (float) this.height / this.outHeight);
 			// (2.0.1c) blend.w: 1 = cut, -1 = still camera + 0 movers (1-read identity), -2 = still camera + movers (identity outside mover boxes)
 			put4(p + 192, TaaConfig.alphaMin(), TaaConfig.clipGamma(still), 32, cut ? 1f : (still ? (this.motion.count == 0 ? -1f : -2f) : 0f));
-			put4(p + 208, this.historyRescale, TaaConfig.boostFrom(), reactive != 0 ? 0.85f : 0f, TaaConfig.DEBUG); // no mask: the shader skips its read
+			put4(p + 208, this.historyRescale, TaaConfig.boostFrom(), reactive != 0 ? 0.85f + TaaConfig.particleStill() : 0f, TaaConfig.DEBUG); // no mask: the shader skips its read
 			put4(p + 224, sharpen, TaaConfig.motionAlpha(), TaaConfig.antiFlicker(), TaaConfig.floorCentre());
 			this.combinedD.set(this.reprojection).mul(this.invD.set(this.invViewProj));
 			this.combined.set(this.combinedD).getToAddress(p + 240);
@@ -469,9 +499,13 @@ public final class ShadeTaa {
 				&& this.position != null;
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
-			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
+			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f + TaaConfig.leafMinPx() : 0f);
 			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
-			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), lodStability);
+			put4(p + 352, TaaConfig.stillSoft(this.calmFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.calmFrames, this.phases), lodStability);
+			put4(p + 384, this.calmFrames > 0 ? 1f : 0f, TaaConfig.calmFade(), TaaConfig.clipGamma(true) - TaaConfig.clipGamma(false), (float) ((TaaConfig.layerKeep() ? 1 : 0) | (TaaConfig.plantSway() ? 2 : 0) | (TaaConfig.plantMotion() ? 4 : 0)
+				| TaaConfig.plantHold() << 4 | Math.round(TaaConfig.plantMinPx() * 20f) << 10 | TaaConfig.plantNear() << 16
+				| TaaConfig.plantLeave() << 22));
+			put4(p + 368, TaaConfig.edgeSoft(), TaaConfig.edgeBreak(), TaaConfig.lock(), TaaConfig.lockPx());
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);
@@ -498,6 +532,7 @@ public final class ShadeTaa {
 		this.reset = true;
 		this.still = false;
 		this.stillFrames = 0;
+		this.calmFrames = 0;
 	}
 
 	/** Whether the latest resolve is usable by the current world, before the next resolve checks for a camera cut. */

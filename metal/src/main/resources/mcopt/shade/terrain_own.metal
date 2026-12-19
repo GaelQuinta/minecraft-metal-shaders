@@ -54,6 +54,8 @@ constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
 constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+// Solid and cutout share the same vertex function for depth ties. Only the cutout fragment needs this varying.
+constant bool SO_PLANT_STEP = SO_VARY && SO_CUTOUT_PASS;
 
 #ifdef MCOPT_GI
 // (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
@@ -131,6 +133,17 @@ struct SoGiReceiver {
 
 #endif
 // own/terrain.metal's VOut, the members this stage reads (names and types as own_vs writes them)
+// (TAA, mcopt.shade.taa.plantMotion) a waving plant's step on the screen since last frame (NDC x, y) as the scene's alpha: 25
+// levels an axis (-12..12), square-root steps up to 0.02 (about 14 px at 1440p; finer for slow ones), as an integer from 1024 to
+// 1648 (exact in RGBA16F; leaves are 2 + amplitude, ground cover 1.4375); a still blade is 1336. The top code is kept below 1706 so
+// that what blends over a plant later never reads as one: the block outline (0.4 + 0.6 x alpha) lands at 989 at most (with 31
+// levels, codes up to 2014, fast blades under the outline still decoded to a false step), and a translucent particle pulls it down
+// the same way. taa.metal taaPlantStep reads it back.
+static inline float soPlantAlpha(half2 s) {
+	float2 q = clamp(round(sign(float2(s)) * sqrt(min(abs(float2(s)) / 0.02, 1.0)) * 12.0), -12.0, 12.0) + 12.0;
+	return 1024.0 + q.x * 25.0 + q.y;
+}
+
 struct ShadeOwnIn {
 	float4 fragCoord [[position]];
 	float4 vertexColor [[function_constant(SO_FLOATCOLOR)]];
@@ -139,6 +152,7 @@ struct ShadeOwnIn {
 	float chunkVisibility [[function_constant(SO_RICH)]];
 	float3 shadePos [[function_constant(SO_VARY)]];   // camera-relative world position
 	half2 shadeLight [[function_constant(SO_VARY)]];  // block, sky light 0..1
+	half2 plantStep [[function_constant(SO_PLANT_STEP)]];   // (TAA) a waving plant's step in NDC, or (1,0) on still ground cover
 #if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
@@ -1144,8 +1158,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (1.2.7 candidate 7) a waving leaf's or vine's sway amplitude, carried above 1 in the colour's alpha by own_vs: back to 1 here
 	// (the cutout test and the albedo see the real colour), and out through this pass's alpha as 2 + it for the TAA (taa.metal)
 	float swayA = 0.0;
-	bool nonFoliageCutout = false;
-	if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
+	bool nonFoliageCutout = false, plantSway = false;
+	if (vertexColor.a > 4.5) {
+		// a waving plant (own_vs): out with its step on the screen since last frame for the TAA (taa.metal taaPlantStep), which
+		// follows the blade from there (mcopt.shade.taa.plantMotion)
+		vertexColor.a = 1.0;
+		plantSway = SO_CUTOUT_PASS;
+	} else if (SO_CUTOUT_PASS && vertexColor.a > 3.0) {
 		vertexColor.a = 1.0;
 		nonFoliageCutout = true;
 	} else if (vertexColor.a > 1.0005) {
@@ -1775,8 +1794,14 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		float3 tint1 = sf.flags.z == 0 ? float3(1.0, 0.3, 0.3) : d < sf.cascadeSplits.x ? float3(0.4, 1.0, 0.4) : d < sf.cascadeSplits.y ? float3(0.4, 0.6, 1.0) : float3(1.0);
 		rgb = shadeVanillaOut(tint1 * (0.25 + 0.75 * float(shadow)), sl);
 	}
+	// Only the winning cutout writes the tag. A waving plant owns both components of plantStep, even at extreme motion.
+	float sceneAlpha = swayA > 0.0 ? 2.0 + swayA : alpha;
+	if (SO_PLANT_STEP && swayA <= 0.0) {
+		if (plantSway) sceneAlpha = soPlantAlpha(in.plantStep);
+		else if (in.plantStep.x > 0.5h) sceneAlpha = 1.4375;
+	}
 #ifdef MCOPT_GI
-	ShadeOwnOut out = soColor(float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha));
+	ShadeOwnOut out = soColor(float4(rgb, sceneAlpha));
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
@@ -1797,6 +1822,6 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 	return out;
 #else
-	return float4(rgb, swayA > 0.0 ? 2.0 + swayA : alpha);
+	return float4(rgb, sceneAlpha);
 #endif
 }

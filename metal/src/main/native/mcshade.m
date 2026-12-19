@@ -526,7 +526,9 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
                 id<MTLRenderPipelineState> filter, id<MTLTexture> filtered, const void *params, int size) {
 	@autoreleasepool {
 		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
-		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
+		// (the TAA's particle mask, an R8 second colour in Main / Solid, rides along: mc_render_reopen restores every colour)
+		bool maskOnly = enc && enc->colorCount == 2 && enc->colors[1] && enc->colors[1].pixelFormat == MTLPixelFormatR8Unorm;
+		if (!enc || mc_tl_restart_ok(enc) != 0 || (enc->colorCount != 1 && !maskOnly) || enc->colors[0] != scene ||
 		    enc->depth != depth || depth.textureType != MTLTextureType2D || !(depth.usage & MTLTextureUsageShaderRead)) return 0;
 		// AoParams.size.xy (ShadeAo.render): full-resolution live DRS rectangle after the two matrices.
 		if (!pipeline || !target || !params || size < 160) return 0;
