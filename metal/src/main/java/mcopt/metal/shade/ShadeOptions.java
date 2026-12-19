@@ -191,6 +191,14 @@ public final class ShadeOptions {
 			pct("mcopt.shade.ssgi.strength", "Intensidad del rebote", "Bounce light strength",
 				"Cuánta luz de los bloques visibles llega a sus vecinos.",
 				"How much light from visible blocks reaches their neighbours.", 0, 200, 100),
+			toggle("mcopt.shade.contactShadows", "Sombras de contacto", "Contact shadows",
+				"Las hojas de hierba, las flores, las vallas y los raíles proyectan su sombra sobre el bloque donde están, a la "
+					+ "altura del sol. Cuesta una pasada a media resolución.",
+				"Grass blades, flowers, fences and rails cast their shadow onto the block they stand on, at the sun's angle. "
+					+ "Costs a half-resolution pass.", false),
+			pct("mcopt.shade.contactShadows.strength", "Fuerza", "Strength",
+				"Cuánto oscurecen esas sombras. 0 = ninguna.",
+				"How much those shadows darken. 0 = none.", 0, 200, 100),
 			choice("mcopt.shade.ssgi.quality", "Calidad del rebote", "Bounce quality",
 				"Baja usa un rayo adicional. Normal usa dos y da un color más estable.",
 				"Low traces one extra ray. Normal traces two for steadier colour.",
@@ -261,6 +269,10 @@ public final class ShadeOptions {
 				"How much light shines through leaves and plants against the sun.", 0, 300, 100),
 			pct(U + "emissive", "Bloques de luz", "Glowing blocks", "Cuánto brillan las llamas, la glowstone y la lava.",
 				"How much flames, glowstone and lava glow.", 0, 300, 100),
+			h("Entidades", "Entities"),
+			pct("mcopt.shade.entityRim", "Luz en los bordes", "Entity rim",
+				"Un filo de luz en el contorno de mobs, cofres y objetos tirados que los separa de lo que tienen detrás.",
+				"A light on the outline of mobs, chests and dropped items that separates them from what stands behind them.", 0, 200, 100),
 			h("Luz en la mano", "Held light"),
 			pctOf("mcopt.shade.dynLights.strength", "Intensidad", "Strength", "Luz de las antorchas y linternas que llevas o que llevan los mobs.",
 				"Light from torches and lanterns you or mobs hold.", 0, 400, () -> 100, 1f),
@@ -588,6 +600,10 @@ public final class ShadeOptions {
 		// (the cloudlike fog module: its own page, like the clouds' one)
 		page("Niebla", "Fog", "Tipo de niebla, densidad, altura, forma y calidad de la niebla con volumen.",
 			"Fog type, density, height, shape and the quality of the volumetric fog.",
+			pct("mcopt.shade.endBlackHole", "Agujero negro del End", "End black hole",
+				"El disco y el anillo de luz alrededor del sol negro que ilumina el End. 0 = solo el disco oscuro de antes.",
+				"The disk and ring of light around the black sun the End is lit by. 0 = the plain dark disc of before.",
+				0, 200, 100),
 			choice(ShadeSettings.FOG, "Niebla", "Fog",
 				"Con volumen: la niebla de verdad, con bancos, jirones y su propia luz. Clásica: la neblina y la neblina del suelo "
 					+ "de siempre, más barata. Sin niebla: ninguna.",
@@ -630,6 +646,10 @@ public final class ShadeOptions {
 			pct(U + "auroraBrightness", "Brillo de auroras", "Aurora brightness", "Qué tan intensas son las auroras.", "How bright auroras are.", 0, 300, 100),
 			pct(U + "stars", "Estrellas", "Stars", "Brillo de las estrellas.", "How bright the stars are.", 0, 400, 100),
 			pct(U + "milkyWay", "Vía Láctea", "Milky Way", "Brillo de la Vía Láctea.", "How bright the Milky Way is.", 0, 400, 100),
+			pct("mcopt.shade.endGalaxies", "Galaxias del End", "End galaxies",
+				"Dos galaxias girando muy despacio en el vacío del End, con su núcleo, sus brazos y su franja de polvo. 0 = el cielo del End sin ellas.",
+				"Two slowly turning galaxies out in the End's void, with their core, arms and dust lane. 0 = the End's sky without them.",
+				0, 200, 100),
 			toggle(U + "moonPhases", "Fases de la luna", "Moon phases", "No = siempre luna llena.", "Off = always a full moon.", true),
 			pct(U + "sunSize", "Tamaño del sol", "Sun size", "Tamaño del disco del sol (las sombras no cambian).", "Size of the sun's disc (shadows don't change).", 25, 400, 100),
 			pct(U + "moonSize", "Tamaño de la luna", "Moon size", "Tamaño del disco de la luna.", "Size of the moon's disc.", 25, 400, 100),
@@ -818,6 +838,10 @@ public final class ShadeOptions {
 				"Cuánto se atenúa el arcoíris donde las nubes tapan el sol. Al 0% mantiene su brillo. Requiere sombras de nubes.",
 				"How much the rainbow dims where clouds block the sun. 0% keeps it bright. Requires cloud shadows.", 0, 100, 0),
 			pct(U + "snow", "Nieve acumulada", "Snow cover", "Cuánta nieve se junta al nevar.", "How much snow builds up.", 0, 200, 100),
+			pct("mcopt.shade.snowGlow", "Luz en la nieve", "Snow glow",
+				"Cuánta luz entra en la nieve y vuelve a salir: mantiene el campo blanco hasta el atardecer y azula la nieve a contraluz. 0 = la nieve como antes.",
+				"How much light enters snow and comes back out: keeps a field white into the sunset and turns snow blue against a low sun. 0 = snow as it was.",
+				0, 300, 100),
 			toggle("mcopt.shade.wetAll", "Todo se moja", "Everything gets wet", "Con lluvia, todo el suelo al aire libre se moja (no solo los charcos).",
 				"In rain all open ground gets wet (not just puddles).", true),
 			toggle("mcopt.shade.wetWalls", "Paredes mojadas", "Wet walls", "Las paredes también se oscurecen con la lluvia.", "Walls darken in the rain too.", true),
@@ -897,17 +921,38 @@ public final class ShadeOptions {
 				"The shader's own light, fog and sky in the Nether and the End.", true, true),
 			choice("mcopt.shade.dims.netherLight", "Luz del Nether", "Nether lighting", "Completa: luz por píxel. Rápida: la del juego.", "Full: per-pixel light. Fast: the game's.",
 				new String[] {"full", "vanilla"}, new String[] {"Completa", "Rápida"}, new String[] {"Full", "Fast"}, () -> 0),
-			pct(U + "netherFog", "Niebla del Nether", "Nether fog", "Qué tan espesa es la niebla del Nether.", "How thick the Nether's fog is.", 0, 300, 100),
-			pct(U + "netherFogGlow", "Brillo de la niebla", "Fog glow", "Qué tanto brilla la niebla del Nether.", "How much the Nether's fog glows.", 0, 300, 100),
 			pct(U + "netherLight", "Luz del ambiente", "Ambient light", "La luz general del Nether.", "The Nether's overall light.", 0, 300, 100),
 			pct(U + "lavaGlow", "Brillo de la lava", "Lava glow", "La luz de los mares de lava hacia arriba.", "The lava seas' light upward.", 0, 300, 100),
-			toggle("mcopt.shade.netherShimmer", "Calor sobre la lava", "Heat shimmer", "El aire caliente ondula a lo lejos.", "Hot air shimmers in the distance.", Shade.TIER >= 2),
 			toggle("mcopt.shade.dims.motes", "Partículas visibles", "Visible particles", "Las esporas y cenizas oscuras se ven mejor.", "Dark spores and ash stay visible.", true),
-			pct(U + "endFog", "Niebla del End", "End fog", "Qué tan espesa es la niebla del End.", "How thick the End's fog is.", 0, 300, 100),
 			pct(U + "endLight", "Luz del End", "End light", "La luz general del End.", "The End's overall light.", 0, 300, 100),
 			pct(U + "endSky", "Cielo del End", "End sky", "Brillo del cielo del End.", "How bright the End's sky is.", 0, 300, 100),
 			toggle("mcopt.shade.media", "En lava o nieve", "Inside lava or snow", "Efecto al tener la cabeza dentro de lava o nieve en polvo.",
 				"The effect with your head inside lava or powder snow.", true));
+
+		// (2026-12-19) the fog of both dimensions on a page of its own: it had grown past what the Nether and End page could
+		// hold between the light and the sky rows, and the air under the islands (`endVoid`, until now property only) had no
+		// row anywhere at all. The page reads top to bottom as it is seen: Nether above, End below.
+		page("Niebla Nether/End", "Nether/End fog",
+			"Densidad, brillo y aire de la niebla del Nether y del End.",
+			"Density, glow and air of the Nether's and the End's fog.",
+			h("Nether", "Nether"),
+			pct(U + "netherFog", "Niebla del Nether", "Nether fog", "Qué tan espesa es la niebla del Nether.", "How thick the Nether's fog is.", 0, 300, 100),
+			pct(U + "netherFogGlow", "Brillo de la niebla", "Fog glow", "Qué tanto brilla la niebla del Nether.", "How much the Nether's fog glows.", 0, 300, 100),
+			toggle("mcopt.shade.netherShimmer", "Calor sobre la lava", "Heat shimmer", "El aire caliente ondula a lo lejos.", "Hot air shimmers in the distance.", Shade.TIER >= 2),
+			h("End", "End"),
+			pct(U + "endFog", "Niebla del End", "End fog", "Qué tan espesa es la niebla del End.", "How thick the End's fog is.", 0, 300, 100),
+			pct("mcopt.shade.dims.endFog", "Aire del End", "End void air",
+				"El aire del End en capas: morado oscuro a la altura de las islas y apagado por debajo, para que el vacío tenga "
+					+ "profundidad. 0 = el aire liso de antes.",
+				"The End's air in layers: dark purple at island height, fading below them, so the void reads deep. "
+					+ "0 = the flat air of before.",
+				0, 200, 100),
+			pct("mcopt.shade.endVoid", "Aire bajo las islas", "Air under the islands",
+				"El vacío del End como un medio de verdad: bancos y jirones morados que llenan el hueco bajo las islas, en vez de "
+					+ "cielo vacío. Cuesta unos 7 ms de la pasada del cielo a 4K. 0 = sin él.",
+				"The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of "
+					+ "empty sky. Costs about 7 ms of the sky pass at 4K. 0 = none.",
+				0, 200, 100));
 
 		page("Rendimiento", "Performance", "Resolución dinámica, FPS objetivo, calidad de reflejos y compatibilidad.",
 			"Dynamic resolution, target FPS, reflection quality and compatibility.",

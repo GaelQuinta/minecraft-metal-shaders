@@ -647,13 +647,19 @@ public final class ShadePost {
 		// ShadePixelGi.begin has now decided whether the resolve will replace raster ambient. A traced
 		// frame drops the entire history, even outside the traced volume. The GI stage also has no reader.
 		boolean traced = ShadeExperimental.PTGI && ShadePixelGi.active();
-		ShadeAo.begin(reader && !traced && world && worldDepth != null, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+		boolean active = reader && !traced && world && worldDepth != null;
+		ShadeAo.begin(active, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+		// (mcopt.shade.contactShadows) the same hook, the same history rules, its own pass (ShadeContact)
+		ShadeContact.begin(active, prevWritten, width, height, ShadeFrameUpdater.FRAME);
 	}
 
 	/** LevelRenderer.executeSolid RETURN. The main depth is still opaque here, before water writes it. */
 	public static void opaqueAo() {
-		if (!world || !ShadeAo.pending() || bridgeOpen || worldDepth == null) return;
-		ShadeAo.render(encoder, enc, MetalBridge.textureHandle(worldDepth), width, height, liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
+		if (!world || bridgeOpen || worldDepth == null) return;
+		if (ShadeAo.pending())
+			ShadeAo.render(encoder, enc, MetalBridge.textureHandle(worldDepth), width, height, liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
+		if (ShadeContact.pending())
+			ShadeContact.render(encoder, enc, MetalBridge.textureHandle(worldDepth), width, height, liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
 	}
 
 	/** Opaque terrain and opaque features are complete. Water's scene copy, translucents, and particles

@@ -35,6 +35,8 @@ final class ShadeAo {
 	private static int read, width, height, liveW, liveH, lastFrame;
 	private static double x, y, z;
 	private static boolean pending, valid, bound, failed, logged;
+	/** (mcopt.shade.contactShadows) whether CORTAO's own march runs at all: its terrain stage may be selected for that pass alone. */
+	private static boolean passWanted;
 	/** The reader raises visibility to this power at 100%. Ambient and fill are a small share of daylight, so the
 	 * physically scaled visibility barely shows; squared, creases read at normal viewing size. */
 	static final float EXPONENT = 2f;
@@ -48,10 +50,13 @@ final class ShadeAo {
 
 	/** Read on the render thread every frame, before choosing the opaque fragment stage. */
 	static int requested(ShadeFrame f) {
+		// (mcopt.shade.contactShadows) its reader lives in this pass's terrain stage (slot 19) but it runs a pass of its own:
+		// the stage is selected here, and passWanted below keeps CORTAO itself from running for it alone.
+		boolean contact = ShadeContact.requested(f);
 		if (failed || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0;
 		boolean ao = Live.b("mcopt.shade.ao", false);
 		boolean bounce = Live.b("mcopt.shade.ssgi", false);
-		if ((!ao && !bounce) || !Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return 0;
+		if ((!ao && !bounce && !contact) || !Live.b("mcopt.shade.light2", ShadeConfig.LIGHT2)) return 0;
 		strength = ao ? Live.f("mcopt.shade.ao.strength", 1f, 0f, 2f) : 0f;
 		debug = ao && Live.b("mcopt.shade.ao.debug", false);
 		ao &= strength > 0f || debug;
@@ -72,12 +77,13 @@ final class ShadeAo {
 		ssgi = bounce;
 		normal = normalTier;
 		tier = quality;
+		passWanted = ao || bounce; // contact shadows alone need the stage, not CORTAO's rays
 		return ShadeMsl.AO | (ssgi ? ShadeMsl.SSGI : 0);
 	}
 
 	/** Called after the terrain stages and this frame's world targets have been selected. */
 	static void begin(boolean active, boolean sameWorld, int w, int h, ShadeFrame f) {
-		pending = active && !failed;
+		pending = active && passWanted && !failed;
 		if (!pending) debug = false;
 		valid &= pending && sameWorld && width == (w + 1) / 2 && height == (h + 1) / 2 && lastFrame + 1 == f.frameIndex
 			&& Math.abs(f.cameraX - x) + Math.abs(f.cameraY - y) + Math.abs(f.cameraZ - z) <= 8;

@@ -32,7 +32,7 @@ What moves and glows now lights its surroundings in real time, in every shaded p
 | Small fireball / large fireball / dragon fireball | 11 / 14 fire / 12 violet | the projectile |
 | Primed TNT | 11, white, pulsing with vanilla's white flash | the block |
 | Furnace minecart with fuel (any minecart whose display block emits) | the block's emission, fire | the cart |
-| Firework rocket, lightning bolt, end crystal | 13 warm white / 15 x3 blue-white / 10 pink-violet | |
+| Firework rocket, lightning bolt, end crystal | 13 warm white / 15 x3 blue-white / 10 violet in the End (the same `DynLightTable.VIOLET` its rods and portals take as coloured block light, SKYDIMS.md 7.1; pink-magenta `CRYSTAL` outside it) | |
 
 Item light (`DynLightTable`): a level like vanilla's block emission, so a carried torch reaches as far as a placed one
 (torch 14, lantern 15, soul torch/lantern 10, campfire 15, glowstone 15, sea lantern 15, shroomlight 15, jack o'lantern 15,

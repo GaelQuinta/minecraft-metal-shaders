@@ -92,7 +92,7 @@ constant float4 SHADE_CL_CLASS[8] = {
 	float4(-6.506, -2.488,  0.000, 13.0), // 1 soul fire (0.11, 0.76, 1.00; boosted from lv 10 -> 13 for vibrant cyan glow)
 	float4( 0.000, -1.829, -0.737, 11.0), // 2 redstone (1.00, 0.12, 0.06)
 	float4(-2.602, -0.536,  0.000,  0.0), // 3 copper (0.56, 1.00, 0.34)
-	float4(-3.878, -3.343,  0.000,  9.0), // 4 purple: nether portal, crying obsidian, amethyst (0.68, 0.42, 1.00)
+	float4(-4.012, -4.035,  0.000,  9.0), // 4 purple: nether portal, end portal and gateway, end rods, crying obsidian, amethyst (0.62, 0.26, 1.00)
 	float4(-3.135, -1.003,  0.000,  0.0), // 5 verdant froglight (0.535, 1.00, 0.470)
 	float4(-3.163, -2.651,  0.000,  0.0), // 6 pearlescent froglight (1.00, 0.608, 0.896)
 	float4(-3.986, -2.342,  0.000,  0.0), // 7 sea lantern, conduit (0.631, 0.841, 1.00)

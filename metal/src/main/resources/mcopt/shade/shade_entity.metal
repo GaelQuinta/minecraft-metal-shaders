@@ -74,6 +74,26 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 #define SHADE_ENT_GI_PARAMS
 #endif
 #endif
+// (mcopt.shade.entityRim) The light that grazes a silhouette: what separates a mob, a block entity or a dropped item from the
+// dark behind it. Two rules from the terrain's iridescent rim (shade_m2.metal shadeFantasyRim) hold here too, and both were
+// learnt the hard way there:
+//   - it is a FRACTION of the light the surface already receives, never a fixed radiance: a fixed one turns every face seen
+//     at a grazing angle white as soon as the scene behind it is dark, and reads as the glitch moving when the view turns;
+//   - the light it carries is the key light's where it reaches and the sky's where it does not, so a rim reads at noon, at
+//     midnight and in a cave without a second curve.
+// n: the surface's normal, p: camera-relative position, sceneLight: everything radiance already holds for this fragment.
+static inline float3 shadeEntityRim(float3 n, float3 p, float3 sceneLight, half shadow, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
+	float k = L.lookExtra.y;
+	if (k <= 0.0) return float3(0.0);
+	float3 toEye = normalize(shadeEye(f.invViewProj) - p);
+	float grazing = 1.0 - saturate(dot(n, toEye));
+	float fres = grazing * grazing * grazing * grazing; // (1 - N.V)^4: the last degrees before the silhouette
+	if (fres <= 0.0) return float3(0.0);
+	float3 light = f.sunColor.xyz * float(shadow) + f.ambientSky.xyz * (0.35 * float(shadeSkyCurve(sky)));
+	float share = saturate(shadeLuma(max(sceneLight, 0.0)) * 6.0);
+	return light * (fres * share * k * 0.6);
+}
+
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
 #ifdef MCOPT_GI
@@ -329,6 +349,11 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		gi.depth = frag.z;
 		gi.replaced = half4(half3(clamp(replaced * (ex * viewTransmission), -60000.0, 60000.0)), half(weight));
 	}
+#endif
+#ifndef MCOPT_HAND
+	// (mcopt.shade.entityRim) added last, on the finished light, so the rim is a share of exactly what the fragment has. Not
+	// particles: they are two-sided quads facing the eye, where a silhouette rim has nothing to outline.
+	if (kind != SHADE_ENT_PARTICLE) radiance += shadeEntityRim(n, p, radiance, shadow, sky, f, L);
 #endif
 	float3 rgb = shadeFinish2(radiance, vanillaFog, f, L, ex);
 #if !defined(MCOPT_HAND) && defined(SHADE_GLOW_SQUID)

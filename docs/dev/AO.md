@@ -181,3 +181,40 @@ off as well (a player's recording shows the same with AO off): it belongs to cut
 not to this pass. At night with two torches, a lantern and glowstone, and with a torch in the hand, the block light is
 unchanged at `blockLight` 0 and nothing changes between the pair; `blockLight` 1 darkens the corners next to the
 lights without halos or flicker. The default became 0.5 after that look.
+
+## Contact shadows (2026-12-18)
+
+`mcopt.shade.contactShadows` (off by default, live; Lighting page, "Contact shadows"): a short march of the opaque depth buffer
+toward the sun, so the small geometry the shadow map cannot resolve — a grass blade, a flower, a fence post, a rail on its bed
+— shadows the block it stands on. The shadow map loses those at its texel size and its depth bias; the depth buffer is at pixel
+size, and a contact shadow only has to reach a few blocks, which is where it reads.
+
+It is a pass of its own (`ShadeContact`, `contact.metal`), not CORTAO's: that pass spends 4 to 12 rays a pixel to get its
+visibility, and the depth history a march needs comes free with the opaque depth buffer. The arrangement is otherwise the AO
+pass's, deliberately, and so is every consequence of it:
+
+| | |
+|---|---|
+| Where it runs | `ShadePost.opaqueAo` (the opaque stage has finished, the depth buffer is this frame's), half resolution, one fullscreen pass |
+| What it reads | the opaque depth as `depth2d<float>`, and `ContactParams` alone — no `ShadeFrame` and no `ShadeLook`, so the kernel compiles on its own like CORTAO's (`ShadeContact.render` works the camera out on the CPU: the light's screen direction, its depth recession per pixel of the march, the bias and the thickness) |
+| What it writes | R16F, the light's visibility, two textures alternating as the history |
+| Who reads it | `terrain_own.metal`'s `SHADE_AO` stage, slot 19 (`ShadeResources.contactPrev`), reprojected with `prevViewProj` exactly as the AO history is — a pass cannot read the depth buffer the terrain drew into, so this result is one frame old and reprojected, and a camera that jumps drops it |
+| What it multiplies | the direct sun and moon only (`shadeLit2`'s `sunContact`, `direct = sun * (ndl * shadow * gate * sunContact)`): the ambient, the bounce, the block light and vanilla/labPBR AO are untouched, so it cannot darken a room |
+| Gates | `mcopt.shade.contactShadows` (strength 0-200 %), `.strength`, `.steps` (4-16, 10), `.range` (8-96 px, 40); Overworld + native HDR + Improved lighting only, and the whole thing is off with path tracing (which has its own traced contact) |
+| Where its lanes live | `ShadeLook.lookExtra2.y` (strength), `.z` (the live rectangle as two 12-bit fractions, the AO history's convention) — the End's black hole left those free, so no uniform block grew |
+
+The march: from the pixel's own view depth, step 4 px at a time along the light's screen direction, up to 10 steps, and compare
+each step's depth with the ray's (the receiver's depth plus the light's recession over that screen distance). A depth in front
+of the ray by more than the bias (0.02 blocks, growing with distance) and inside the thickness (0.6 blocks) is a caster, and
+the occlusion falls off over the last steps so the shadow has no rim where the march stops. Steps and range are live, so a
+tighter or longer march can be priced without a rebuild.
+
+**Measured** (this M2, `contact.metal` alone in a throwaway harness, a 1512x982 target — half of 3024x1964 — 10 steps, 4 px
+steps, a synthetic depth buffer): **0.551 ms** median of 40 (p10 0.515) for the pass at the game's output size, and the same
+harness's two control cases (a ray that recedes into a wall, and one that comes back toward the eye) give visibility 0 and 1
+as they should. That is the AO pass's order of cost, and it is why the feature is off by default and priced as one.
+
+**Not verified in game.** Two things to look at first: whether the march's vertical direction matches the sun (the light's
+screen direction is `-proj.m11 * lightView.y` in texture rows, Metal's row 0 at the top of the screen; if it reads inverted,
+the sign of `dirY` in `ShadeContact.render` is the single line to flip), and whether a 0.6-block thickness leaves a gap under
+a leaf canopy, where the caster is further than that from the receiver.

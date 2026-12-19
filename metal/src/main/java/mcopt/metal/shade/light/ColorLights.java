@@ -212,7 +212,8 @@ public final class ColorLights {
 				int c = p.startsWith("soul_") ? 1
 					: p.equals("redstone_torch") || p.equals("redstone_wall_torch") || p.equals("redstone_ore") || p.equals("deepslate_redstone_ore") ? 2
 					: p.equals("copper_torch") || p.equals("copper_wall_torch") || p.endsWith("copper_lantern") ? 3
-					: p.equals("nether_portal") || p.equals("crying_obsidian") || p.endsWith("amethyst_cluster") || p.endsWith("amethyst_bud") || p.equals("respawn_anchor") ? 4
+					: p.equals("nether_portal") || p.equals("crying_obsidian") || p.endsWith("amethyst_cluster") || p.endsWith("amethyst_bud") || p.equals("respawn_anchor")
+						|| p.equals("end_rod") || p.equals("end_portal") || p.equals("end_gateway") ? 4 // (2026-12-18) the End's own lights, purple: an end rod's pool was a torch's warm orange in the coolest dimension
 					: p.equals("verdant_froglight") ? 5
 					: p.equals("pearlescent_froglight") ? 6
 					: p.equals("sea_lantern") || p.equals("conduit") ? 7
@@ -244,9 +245,11 @@ public final class ColorLights {
 	}
 
 	// Linear RGB relative to the warm torch. Matches the hue of the existing flood fill
-	// (SHADE_CL_CLASS), normalized to peak 1 for the path tracer's emitter power.
+	// (SHADE_CL_CLASS), normalized to peak 1 for the path tracer's emitter power. (2026-12-18) the purple class deepened
+	// from (0.68, 0.42, 1.00): a green-light lavender read pale against the End's violet, and the End's rods and portals
+	// join it, so it is the colour of every violet light in the game.
 	private static final float[][] EMITTER_COLORS = {null, {.110f,.760f,1f}, {1f,.120f,.060f}, {.560f,1f,.340f},
-		{.680f,.420f,1f}, {.535f,1f,.470f}, {1f,.608f,.896f}, {.631f,.841f,1f}};
+		{.620f,.260f,1f}, {.535f,1f,.470f}, {1f,.608f,.896f}, {.631f,.841f,1f}};
 
 	public static float[] emitterColor(Block block) {
 		return EMITTER_COLORS[classOf(block)];
