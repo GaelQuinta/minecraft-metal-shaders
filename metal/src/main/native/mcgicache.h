@@ -236,10 +236,10 @@ static bool giCacheBegin(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParam
 	                    .restartReach = GI_CACHE_REACH, .unseen = GI_CACHE_UNSEEN, .faded = GI_CACHE_FADED,
 	                    .relaxReach = GI_CACHE_RELAX, .bounceLeast = GI_CACHE_BOUNCE_LEAST, .sweepCount = GI_CACHE_SWEEP};
 	r.sweepFirst = (uint32_t)((uint64_t)k->frame * GI_CACHE_SWEEP % ((uint64_t)k->buckets * 8));
-	// Only the mirrors and the rough reflections read what the feed keeps (the bounce part is the trace's own): without them
-	// in the frame neither the sweep nor the feed runs. (The feed's small dispatch costs its paths' latency, a few tenths of
-	// a millisecond, whatever their number.)
-	k->readers = s->reflections || s->roughReflections || s->materials || p->lightDir.w > .5f;
+	// Only the mirrors, the rough reflections and the plants' ground (mcopt.shade.ptgi.test.plantGround, giPixelPlantGround)
+	// read what the feed keeps (the bounce part is the trace's own): without them in the frame neither the sweep nor the feed
+	// runs. (The feed's small dispatch costs its paths' latency, a few tenths of a millisecond, whatever their number.)
+	k->readers = s->reflections || s->roughReflections || s->materials || p->lightDir.w > .5f || s->plantGroundOn;
 	if (!k->readers) r.sweepCount = 0;
 	if (giCacheTune[3] != 0) r.sweepCount = giCacheTune[3] < 0 ? 0 : (uint32_t)giCacheTune[3];
 	if (why) {

@@ -52,7 +52,7 @@ final class OwnFrag {
 	static final int K_WPRE = 1 << 10;
 	/**
 	 * (path tracing's cutout pre-pass: cutoutPre) A cutout draw's depth pre-pass, no colour (mcown.m OWN_K_CPRE,
-	 * terrain_own.metal shade_own_cpre_fs), and the cutout's colour after it with no alpha test (OWN_K_CEQ, drawn with K_EQUAL).
+	 * terrain_own.metal shade_own_cpre_fs), and the cutout's colour after it (OWN_K_CEQ, drawn with K_EQUAL).
 	 */
 	private static final int K_CPRE = 1 << 9, K_CEQ = 1 << 8;
 	private static final int K_EQUAL = 64, K_BIAS = 1 << 17, K_LEAN = 1 << 19, K_NONIDX = 1 << 20,
@@ -1082,8 +1082,10 @@ final class OwnFrag {
 	/**
 	 * (path tracing's cutout pre-pass; mcopt.shade.ptgi.test.cutoutPre, read every frame) While path tracing's capture pass runs,
 	 * each cutout list is drawn twice: its depth with the alpha test and no colour (terrain_own.metal shade_own_cpre_fs), then its
-	 * colour with depth EQUAL and no alpha test, both with the same one-unit depth bias (cutout keeps winning its depth ties with
-	 * solid, also with a solid unit phase B draws after it, and the colour meets the pre-pass's depth exactly). Depth EQUAL needs
+	 * colour with depth EQUAL, both with the same one-unit depth bias (cutout keeps winning its depth ties with
+	 * solid, also with a solid unit phase B draws after it, and the colour meets the pre-pass's depth exactly). The colour keeps its
+	 * alpha test: some plants are two layers in one plane (a firefly bush or an open eyeblossom and its glow), and without it the
+	 * clear texels of the second would cover the first. Depth EQUAL needs
 	 * the invariant terrain position (VOut.pos [[position, invariant]] with preserveInvariance): both draws run the same own_vs. An
 	 * alpha-tested draw is shaded in order, fragment by fragment, with no hidden surface removal, and under the capture pass's four
 	 * targets that overdraw is costly. Run cpre4 (M4 Pro, 3024x1964, shaders on ultra, vanilla textures, path tracing Balanced,

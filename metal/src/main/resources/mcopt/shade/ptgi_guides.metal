@@ -48,6 +48,18 @@ static inline half giPackPlantGuide(float3 n) {
 	uint2 q = uint2(round(saturate(.5 + .5 * oct) * float2(63, 31)));
 	return as_type<half>(ushort(0x7000u + q.x + (q.y << 6)));
 }
+// A crossed plant the trace leaves out (Grass and flowers off: no plant guide above), for mcopt.shade.ptgi.test.plantGround:
+// the unused range 0x6e00-0x6fff, 9 bits of range coverage. Every other decoder reads band 13 there and treats the texel as
+// no receiver (giUnpackGuide, the TAA's and the trace's face bands); only gi_plant_ground and composition read it. The
+// raster's block light, 0 to 1, rides in replaced.a.
+static inline half giPackPlantGroundGuide(float coverage) {
+	return as_type<half>(ushort(0x6e00u + uint(round(saturate(coverage) * 511.0))));
+}
+static inline bool giPlantGroundGuide(half alpha, thread float &coverage) {
+	uint payload = as_type<ushort>(alpha);
+	coverage = float(payload & 511u) / 511.0;
+	return payload >= 0x6e00u && payload < 0x7000u && coverage > 0;
+}
 struct GiGuide {
 	float3 normal;
 	float coverage;
