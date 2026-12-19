@@ -16,11 +16,13 @@
 package mcopt.metal.shade;
 
 import mcopt.metal.shade.light.DynLightTable;
+import mcopt.metal.shade.light.DynLights;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.entity.HumanoidArm;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * mcopt.shade.handGlow (live, default off): a lamp held in the first-person hand glows as the placed block does. The hand
@@ -47,6 +49,21 @@ public final class ShadeHandGlow {
 		}
 		ShadeLook.handGlowRight = right;
 		ShadeLook.handGlowLeft = left;
+	}
+
+	/**
+	 * (mcopt.shade.handInScene with path tracing) The block light level the lamps the local player holds give it where it
+	 * stands: the dynamic level DynLightEntityRendererMixin raises the hand's light to, or 0 when nothing held gives off light
+	 * or the hand light is off. The light volume the hand reads holds no moving light, so the hand keeps the raster's block
+	 * light where this level is its block light (shade_entity.metal MCOPT_HAND_GI, lookEm.z bits 10 to 13). Render thread.
+	 */
+	static int heldLevel() {
+		Minecraft mc = Minecraft.getInstance();
+		LocalPlayer player = mc.player;
+		if (player == null || !DynLights.handLight()) return 0;
+		if (code(player.getMainHandItem()) == 0f && code(player.getOffhandItem()) == 0f) return 0;
+		Vec3 at = player.getLightProbePosition(mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
+		return Math.min(15, Math.max(0, DynLights.levelAt(at.x, at.y, at.z)));
 	}
 
 	/** The packed code (ShadeLook.handGlowRight's bit table) of a stack: 0 when it gives off no light. */

@@ -345,6 +345,7 @@ typedef struct {
 	uint32_t translucentFrame;
 	bool translucents, leafLight, translucentLeaves, translucentSurfaces; // (translucentSurfaces: mcgiyoung.h's prior alone)
 	bool paneLight; // mcopt.shade.ptgi.test.paneLight (mc_gipixel_pane_light): the volume for glass faces alone
+	bool handLight; // mcopt.shade.handInScene (mc_gipixel_pane_light 2): the volume for the first-person hand too, every texel
 	bool translucentNear; // the volume last kept only the texels near glass and the camera (mcgitranslucent.h, bit 3)
 	float leafTransmit, translucentLeafShare; // (the share as set, and as the volume's estimates last used it)
 	uint64_t translucentSerial; // the scene publication the volume last saw (its changed lamps restart texels once)

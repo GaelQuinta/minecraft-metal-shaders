@@ -227,8 +227,21 @@ public final class ShadeEntity {
 		boolean[] lit = VERTEX_LIT.get();
 		if (!ON || !lit[0]) return null;
 		lit[0] = false;
+		if (ShadeExperimental.PTGI) return fragmentPatch(pipelineName, msl, true, false, false, false, true);
 		String patched = fragmentPatch(pipelineName, msl, true, false, false, false);
 		return patched == null ? null : "#define MCOPT_HAND_SCENE\n" + patched;
+	}
+
+	private static volatile @Nullable String handGiLibrary;
+
+	/** The hand's library in the scene with path tracing: library() plus ptgi_guides.metal (the light volume's reader). */
+	private static String handGiLibrary() {
+		String l = handGiLibrary;
+		if (l == null) handGiLibrary = l = ShadeMsl.prelude()
+			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
+			+ ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n"
+			+ ShadeMsl.resource("shade_entity.metal") + "\n";
+		return l;
 	}
 
 	static @Nullable String fragmentPatch(String pipelineName, String msl) {
@@ -251,7 +264,17 @@ public final class ShadeEntity {
 
 	/** particleGi: a particle stage in the traced world pass, which also takes the light volume at texture 38. */
 	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend, boolean particleGi) {
+		return fragmentPatch(pipelineName, msl, hand, capture, blend, particleGi, false);
+	}
+
+	/**
+	 * handGi: the hand's variant in the HDR scene with path tracing on (mcopt.shade.handInScene): it also takes the light
+	 * volume at texture 38 (shade_entity.metal MCOPT_HAND_GI), read only while ShadeLook.lookEm.z carries bit 512.
+	 */
+	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend, boolean particleGi,
+		boolean handGi) {
 		if (!PIPELINES.containsKey(pipelineName)) return null;
+		particleGi |= handGi;
 		blend &= capture;
 		String in = struct(msl, "main0_in"), outS = struct(msl, "main0_out");
 		Matcher dt = DT_PARAM.matcher(msl), fog = FOG_PARAM.matcher(msl), color = FRAG_COLOR.matcher(outS == null ? "" : outS);
@@ -319,6 +342,7 @@ public final class ShadeEntity {
 			int end = patched.indexOf("};", patched.indexOf("struct main0_out\n{"));
 			patched = patched.substring(0, end) + "    half4 mcoptGiMaterial [[color(1)]];\n    float mcoptGiDepth [[color(2)]];\n    half4 mcoptGiReplaced [[color(3)]];\n" + patched.substring(end);
 		}
+		if (handGi) return "#define MCOPT_HAND_SCENE\n#define MCOPT_HAND_GI\n" + ShadeMsl.GI_DEFINE + "#define MCOPT_HDR\n#define MCOPT_HAND\n" + handGiLibrary() + patched;
 		if (particleGi) return PARTICLE_GI_SOURCE + "#define MCOPT_HDR\n" + receiverLibrary() + patched;
 		return (blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
 	}

@@ -23,6 +23,7 @@ public final class ShadePixelGi {
 	/** mc_gipixel_resolve's answer for a frame drawn without path tracing while a pipeline builds (GI_RESOLVE_WAITING). */
 	private static final int RESOLVE_WAITING = 4;
 	private static int movingLightMode;
+	private static boolean handVolume;
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static long frameTraceSize, lastTraceSize;
 	private static double prevX, prevY, prevZ;
@@ -43,6 +44,7 @@ public final class ShadePixelGi {
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
+			HAND_VOLUME = function("mc_gipixel_hand_volume", JAVA_INT, JAVA_LONG),
 			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			PANE_LIGHT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_pane_light").orElseThrow(),
@@ -808,7 +810,10 @@ public final class ShadePixelGi {
 			// Glass panes take the light volume's light on each face (on by default): vanilla's flood fill lights both sides alike.
 			// Only while a section within 16 blocks of the camera holds a pane: with none the volume costs nothing.
 			boolean paneLight = Live.b(PANE_LIGHT, true) && ShadeChunkGi.panesNear(frame.cameraX, frame.cameraY, frame.cameraZ, 16);
-			Native.PANE_LIGHT.invokeExact(state, paneLight ? 1 : 0);
+			// (mcopt.shade.handInScene) the first-person hand in the HDR scene takes its traced light from the same
+			// volume (2: every texel estimated, glass alone reads it in the world); handInScene.traced=false keeps the raster's
+			handVolume = ShadeEntity.inScene() && Live.b(ShadeEntity.SCENE_KEY + ".traced", true) && mcopt.metal.shade.water.ShadeWater.ON;
+			Native.PANE_LIGHT.invokeExact(state, handVolume ? 2 : paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_TILES.invokeExact(state, Live.b(YOUNG_TILES, true) ? 1 : 0);
@@ -921,6 +926,12 @@ public final class ShadePixelGi {
 			if (mark > 0) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 				look.putFloat(ShadeLook.GI_CONTROL + 4, (float) Math.floor(look.getFloat(ShadeLook.GI_CONTROL + 4)) + mark);
+			}
+			// The hand's variant reads the volume where lookEm.z carries bit 512 (shade_entity.metal MCOPT_HAND_GI), and keeps
+			// the raster's block light where bits 10 to 13, the level the held lamps give, are its block light
+			if (handVolume && (int) Native.HAND_VOLUME.invokeExact(state) != 0) {
+				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+				look.putFloat(ShadeLook.LOOK_EM + 8, (float) ((int) look.getFloat(ShadeLook.LOOK_EM + 8) | 512 | ShadeHandGlow.heldLevel() << 10));
 			}
 			if (reference) {
 				long reason = stack.nmalloc(4, 4);

@@ -92,7 +92,8 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 	bool leaves = (ray->flags & GI_RAY_LEAF_LIGHT) != 0, surfaces = s->youngPrior > 0 && !s->translucents && !s->paneLight;
 	// Glass alone reads it, without the young prior: only the texels near glass and the camera are kept (bit 3), so the
 	// volume starts anew when that ends.
-	bool nearGlass = s->paneLight && !s->translucents && !(s->youngPrior > 0);
+	// (mcopt.shade.handInScene: the hand reads it around the camera, so every texel is estimated)
+	bool nearGlass = s->paneLight && !s->translucents && !(s->youngPrior > 0) && !s->handLight;
 	bool anew = fresh || !placed || surfaces != s->translucentSurfaces || (s->translucentNear && !nearGlass) || (p->control.w != 0 && !(s->youngPrior > 0)) || leaves != s->translucentLeaves ||
 	            (leaves && s->leafTransmit != s->translucentLeafShare) ||
 	            (moved && (abs(move.x) >= n || abs(move.y) >= n || abs(move.z) >= n));
@@ -180,8 +181,17 @@ static id<MTLTexture> giPixelTranslucent(GiPixel *s, Enc *enc, id<MTLCommandBuff
 // (giTranslucentFaceLight in ptgi_guides.metal) in place of the raster's sky, fill and block light, which vanilla's flood
 // fill gives both of a pane's sides alike. Without the translucents preview nothing else reads it: the corner texel says
 // so to the translucent terrain, and the particles are not told the frame has it (mc_gipixel_translucent_ready).
+// 2 (mcopt.shade.handInScene): as 1, every texel estimated (not only those near glass), and the first-person hand
+// reads it (mc_gipixel_hand_volume, shade_entity.metal MCOPT_HAND_GI).
 void mc_gipixel_pane_light(GiPixel *s, int on) {
-	if (s) s->paneLight = on != 0;
+	if (s) {
+		s->paneLight = on != 0;
+		s->handLight = on == 2;
+	}
+}
+// Java, after the resolve: 1 when this frame has the volume for the hand (mc_gipixel_pane_light 2).
+int mc_gipixel_hand_volume(GiPixel *s) {
+	return s && s->handLight && currentTranslucentVolume && currentTranslucentVolume == s->translucentLight ? 1 : 0;
 }
 // mcopt.shade.ptgi.test.leafLight: the leaves' transmitted share at most, every frame from Java: the author's back light on
 // leaves, .5 times his Leaf light setting (shadeLit2's foliage term; 0 to 1.5). Read by the kernels with function constant 67.

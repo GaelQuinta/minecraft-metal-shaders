@@ -141,7 +141,7 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 // The particles' GI variant (ShadeEntity, capture formats): the light volume of mcopt.shade.ptgi.test.translucents at
 // fragment texture 38, read only while giControl.y carries a half above its bits (ShadePixelGi, after the resolve that
 // filled it); otherwise the particle is lit exactly as without it.
-#ifdef MCOPT_GI_PARTICLE
+#if defined(MCOPT_GI_PARTICLE) || defined(MCOPT_HAND_GI)
 #define SHADE_ENT_GI_PARAMS , texture3d<half> giVolume
 #else
 #define SHADE_ENT_GI_PARAMS
@@ -283,7 +283,28 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 			particleTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
 		}
 #endif
-#ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_GI
+		// (mcopt.shade.handInScene with path tracing) The traced light where the hand is, for its facing, from the light volume
+		// over the near scene (giTranslucentLight, as the particles take it) in place of the raster's sky, fill and block light;
+		// the sun stays the raster's with its shadow map. Read only while lookEm.z carries bit 512 (ShadePixelGi: this frame's
+		// volume exists and is bound at texture 38). p and n are camera-relative and world-aligned.
+		float3 handReplaced = 0;
+		float4 handTraced = 0;
+		if ((int(L.lookEm.z) & 512) != 0 && L.giControl.z > .5 && debug == 0 && !SHADE_CAMERA_UNDERWATER(f) && shadeFeature(L, SHADE_FEATURE_LIGHT_V2))
+			handTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
+		// The volume holds no moving light (its estimates sample placed lamps, sky and bounce only), so a held lamp's light,
+		// which reaches the hand as its block light (DynLightEntityRendererMixin raises the player's light to it), stays the
+		// raster's: lookEm.z bits 10 to 13 carry the level the player's held lamps give where it stands (ShadePixelGi, with
+		// bit 512; 0 when nothing held glows). While a lamp is held and the volume is read, the hand's block light is that
+		// level alone and is not replaced: the held lamp's light from the raster, every placed lamp's from the volume on top.
+		// (Not "where that level is the hand's block light": beside placed lamps brighter than a soul lantern the hand's
+		// block light is theirs, it was replaced, and the lamp in the hand went dark again.)
+		int handLevel = (int(L.lookEm.z) >> 10) & 15;
+		bool handHeld = handLevel > 0 && handTraced.w > 0.0;
+		radiance = shadeLit2(albedo, hn, sky, handHeld ? half(float(handLevel) / 15.0) : block, shadow, thin, false, f, L, 1.0, float3(0.0), 0.0h, false, 0.0h,
+			handTraced.w > 0.0 ? &handReplaced : nullptr, L.giControl.w > .5 && !handHeld);
+		if (handTraced.w > 0.0) radiance = max(radiance + handTraced.w * (float3(albedo) * handTraced.rgb - handReplaced), 0.0);
+#elif defined(MCOPT_HAND)
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
 			, 1.0, float3(0.0), 0.0h, false, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
