@@ -506,6 +506,19 @@ public final class ShadeLook {
 		return bits + 4 * churn + 4096 * core + 1048576 * ember;
 	}
 
+	/**
+	 * (mcopt.shade.handGlow) lookEm.z / w: what the item in the first-person hand on the screen's right / left side gives off
+	 * (ShadeHandGlow.frame, set each frame before the pack; 0 = nothing, and always 0 while the setting is off).
+	 * shade_entity.metal shadeHandGlow reads it. Float-exact (< 2^24):
+	 * <pre>
+	 * bits 0-3   the item's light level (DynLightTable, the placed block's own level for a block item)
+	 * bit 4      its light is blue against the torch's, bit 5 green, bit 6 red (as the colour-light volume's addition would be)
+	 * bit 7      a lava bucket (its lava texels glow as lava)
+	 * bit 8      a sea lantern (its pale texels glow in their own aqua)
+	 * </pre>
+	 */
+	static volatile float handGlowRight, handGlowLeft;
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		// Restrict the look to low sky access at the eye. Raw skylight clears it on exit while entry follows the smoothed eye.
@@ -754,7 +767,9 @@ public final class ShadeLook {
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
-		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		// z, w: (mcopt.shade.handGlow) the held lamps' codes, right and left (handGlowRight); ShadeHandGlow.frame sets 0 while off
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f),
+			handGlowRight, handGlowLeft);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);

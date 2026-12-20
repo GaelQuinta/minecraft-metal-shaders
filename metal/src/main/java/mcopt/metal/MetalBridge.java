@@ -215,6 +215,11 @@ public final class MetalBridge {
 		((MetalEncoder) encoder).dropPendingClear((MetalTexture) texture);
 	}
 
+	/** Native shading only: the texture's deferred depth clear, left pending; NaN when none is. */
+	public static double pendingDepthClear(GpuTexture texture) {
+		return ((MetalTexture) texture).pendingDepthClear;
+	}
+
 	/** Native shading only: move the deferred main-depth clear to its tile-local replacement. */
 	public static float takePendingDepthClear(Object encoder, GpuTexture texture) {
 		MetalTexture t = (MetalTexture) texture;

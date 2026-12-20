@@ -113,6 +113,7 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 		if (ShadeExperimental.PTGI && ShadeGiPage.addTo(this, this.page, this.list)) return; // path tracing's pages: its preset rows first
 		List<OptionInstance<?>> row = new ArrayList<>();
 		List<AbstractWidget> dhControls = new ArrayList<>();
+		java.util.Map<OptionInstance<Integer>, ShadeOption> needing = new java.util.LinkedHashMap<>();
 		for (Object item : this.page.items()) {
 			if (item instanceof String[] h) {
 				if (!row.isEmpty()) this.list.addSmall(row.toArray(OptionInstance[]::new));
@@ -131,10 +132,17 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 				widget.active = "custom".equals(Live.s(ShadeDh.PRESET, "balanced"));
 				dhControls.add(widget);
 			} else if (item instanceof ShadeOption o) {
-				row.add(instance(o));
+				OptionInstance<Integer> option = instance(o);
+				row.add(option);
+				if (o.needs != null) needing.put(option, o);
 			}
 		}
 		if (!row.isEmpty()) this.list.addSmall(row.toArray(OptionInstance[]::new));
+		// a row whose setting can't act in this run (ShadeOption.needs) is greyed out
+		needing.forEach((option, o) -> {
+			AbstractWidget widget = this.list.findOption(option);
+			if (widget != null) widget.active = o.needs.getAsBoolean();
+		});
 	}
 
 	/** (1.2.1) The main page's small "☕" support button in the top-right corner (ShadeToggle.supportButton). */

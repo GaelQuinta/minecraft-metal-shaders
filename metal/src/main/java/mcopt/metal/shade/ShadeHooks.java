@@ -27,6 +27,11 @@ public final class ShadeHooks {
 		if (ShadeConfig.HDR) ShadePost.beforeHand(main);
 	}
 
+	/** GameRenderer.render3dHud after renderItemInHand: the HDR chain that waited for the hand (mcopt.shade.handInScene). */
+	public static void afterHandItem() {
+		if (ShadeConfig.HDR) ShadePost.afterHandItem();
+	}
+
 	/** GameRenderer.render3dHud TAIL: optional player-hand blur when DoF has Sharp hand turned off. */
 	public static void afterHand(RenderTarget main) {
 		if (ShadeConfig.HDR) ShadePost.afterHand(main);

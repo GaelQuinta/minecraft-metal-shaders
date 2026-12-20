@@ -47,13 +47,79 @@
 
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
+// MCOPT_HAND_SCENE (mcopt.shade.handInScene): the hand draws into the HDR scene after TAA, before bloom and the
+// tone map, and keeps its radiance pre-exposed like the world's.
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
-#ifdef MCOPT_HAND
+#if defined(MCOPT_HAND) && !defined(MCOPT_HAND_SCENE)
 	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
 #endif
 }
+
+#ifdef MCOPT_HAND
+// (mcopt.shade.handGlow, live; ShadeHandGlow.on) A lamp held in the first-person hand glows as the placed block does. The hand's
+// light coordinates are the player's, not the lamp's own level, so ShadeLook.lookEm.z / w carry what the item on the screen's
+// right / left side gives off (ShadeHandGlow: its light level, the kind of its light; 0 = nothing, always 0 while off). With
+// that level in place of the texel's block light, the same tests and gains as the placed block's (terrain_own.metal): which
+// texels glow, the share of their own light they keep, their glow's colour and strength. The lava bucket's lava and the sea
+// lantern are found by colour here (the terrain keys them by their atlas sprites; an item draws from its own sprite).
+// texel: the item's colour as drawn (display-encoded); p: the stage's position, camera-relative and world-aligned.
+static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L, constant ShadeFrame &f) {
+	// 26.3's renderItemInHand turns the pose by the inverse view rotation and the model-view by the view rotation, so the
+	// side of the screen is the view-space x, not p.x (that is the world's x: the side then followed the way the player
+	// faced). Bits 9 and up of lookEm.z are the hand in the scene's (ShadePixelGi), not the item's.
+	int code = int((f.view * float4(p, 0.0)).x >= 0.0 ? L.lookEm.z : L.lookEm.w) & 511;
+	if (code == 0 || L.user0.w <= 0.0) return radiance;
+	float blockLight = float(code & 15) * (1.0 / 15.0);
+	if (blockLight <= 0.42) return radiance;
+	float3 glow = float3(0.0);
+	float keep = 1.0;
+	if ((code & 128) != 0) {
+		// the lava bucket: its orange texels, not the iron's grey
+		float cov = smoothstep(0.25, 0.40, texel.r - texel.b) * smoothstep(0.55, 0.70, texel.r);
+		if (cov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_LAVA)) keep = mix(1.0, 0.15, cov);
+			glow = shadeLavaGlow(texel, float2(0.0), 0.0, false, L) * cov;
+		}
+	} else if (blockLight > 0.90 && texel.r > 0.86) {
+		half luma = shadeLumaH(half3(texel));
+		float warmCov = smoothstep(0.90, 0.94, blockLight)
+			* smoothstep(0.86, 0.93, texel.r)
+			* smoothstep(0.10, 0.20, texel.r - texel.b)
+			* smoothstep(0.58, 0.78, float(luma));
+		if (warmCov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_WARM)) keep = 1.0 - 0.65 * warmCov;
+			glow = shadeWarmGlow(texel, luma, warmCov, false, L);
+		}
+	}
+	if (all(glow == 0.0) && blockLight > 0.96 && shadeEmLook(L, SHADE_EM_TINT) && (code & 256) != 0
+		&& texel.b >= texel.r - 0.02 && texel.g > 0.55) {
+		float cov = smoothstep(0.96, 0.99, blockLight) * smoothstep(0.55, 0.70, texel.g);
+		keep = 1.0 - 0.85 * cov;
+		glow = shadeCoolGlow(float3(shadeToLinear(half3(texel))), cov) * L.user0.w;
+	}
+#ifdef SHADE_COLOR_LIGHT
+	// the coloured flames (soul, copper, redstone), as the terrain's colour-light branches, the light's colour from the item
+	if (all(glow == 0.0)) {
+		if (blockLight > 0.58 && (code & 16) != 0 && texel.b > 0.72 && texel.b > texel.r + 0.12 && texel.g > texel.r) {
+			half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+			glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * L.user0.w);
+		} else if (blockLight > 0.82 && (code & 32) != 0 && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+			half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+			glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * L.user0.w);
+		} else if ((code & 64) != 0 && texel.r > 0.78 && texel.r > texel.g + 0.28) {
+			half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
+			glow = mix(float3(1.0, 0.12, 0.05), float3(1.0, 0.55, 0.40), float(rHot)) * (cov * 5.5 * L.user0.w);
+		}
+	}
+#endif
+	return radiance * keep + glow;
+}
+#endif
 
 // vanilla: the game's final colour (display-referred sRGB, fogged), only its alpha is kept (and its colour outside the
 // overworld); albedoSrgb: texture x raw vertex colour x ColorModulator (display-encoded, as vanilla multiplies it); overlay:
@@ -68,7 +134,7 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 // The particles' GI variant (ShadeEntity, capture formats): the light volume of mcopt.shade.ptgi.test.translucents at
 // fragment texture 38, read only while giControl.y carries a half above its bits (ShadePixelGi, after the resolve that
 // filled it); otherwise the particle is lit exactly as without it.
-#ifdef MCOPT_GI_PARTICLE
+#if defined(MCOPT_GI_PARTICLE) || defined(MCOPT_HAND_GI)
 #define SHADE_ENT_GI_PARAMS , texture3d<half> giVolume
 #else
 #define SHADE_ENT_GI_PARAMS
@@ -87,7 +153,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
-#ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_SCENE
+	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	const bool dimsLit = false;
+#elif defined(MCOPT_HAND)
 	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return vanilla;
 	const bool dimsLit = false;
 #else
@@ -207,7 +276,28 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 			particleTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
 		}
 #endif
-#ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_GI
+		// (mcopt.shade.handInScene with path tracing) The traced light where the hand is, for its facing, from the light volume
+		// over the near scene (giTranslucentLight, as the particles take it) in place of the raster's sky, fill and block light;
+		// the sun stays the raster's with its shadow map. Read only while lookEm.z carries bit 512 (ShadePixelGi: this frame's
+		// volume exists and is bound at texture 38). p and n are camera-relative and world-aligned.
+		float3 handReplaced = 0;
+		float4 handTraced = 0;
+		if ((int(L.lookEm.z) & 512) != 0 && L.giControl.z > .5 && debug == 0 && !SHADE_CAMERA_UNDERWATER(f) && shadeFeature(L, SHADE_FEATURE_LIGHT_V2))
+			handTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
+		// The volume holds no moving light (its estimates sample placed lamps, sky and bounce only), so a held lamp's light,
+		// which reaches the hand as its block light (DynLightEntityRendererMixin raises the player's light to it), stays the
+		// raster's: lookEm.z bits 10 to 13 carry the level the player's held lamps give where it stands (ShadePixelGi, with
+		// bit 512; 0 when nothing held glows). While a lamp is held and the volume is read, the hand's block light is that
+		// level alone and is not replaced: the held lamp's light from the raster, every placed lamp's from the volume on top.
+		// (Not "where that level is the hand's block light": beside placed lamps brighter than a soul lantern the hand's
+		// block light is theirs, it was replaced, and the lamp in the hand went dark again.)
+		int handLevel = (int(L.lookEm.z) >> 10) & 15;
+		bool handHeld = handLevel > 0 && handTraced.w > 0.0;
+		radiance = shadeLit2(albedo, hn, sky, handHeld ? half(float(handLevel) / 15.0) : block, shadow, thin, false, f, L, 1.0, float3(0.0), 0.0h, false, 0.0h,
+			handTraced.w > 0.0 ? &handReplaced : nullptr, L.giControl.w > .5 && !handHeld);
+		if (handTraced.w > 0.0) radiance = max(radiance + handTraced.w * (float3(albedo) * handTraced.rgb - handReplaced), 0.0);
+#elif defined(MCOPT_HAND)
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
 			, 1.0, float3(0.0), 0.0h, false, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
@@ -309,6 +399,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	radiance += selfGlow;
 #ifdef MCOPT_HAND
+	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f); // (mcopt.shade.handGlow)
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
