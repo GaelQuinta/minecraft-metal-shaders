@@ -700,12 +700,14 @@ static inline float3 shadeWxFlash(half3 albedo, half3 n, half sky, constant Shad
 // casters' transmittance with the light depth of the one nearest the light in alpha). Only below a caster: the receiver must
 // be farther from the light than it by a quarter block (and the map fades out with the near cascade's edge). 1 = untinted.
 // L.tintRect: the casters' rectangle in the same light clip space (ShadowPass): receivers outside it skip the sample.
-static half3 shadeShadowTint(float3 p, half3 n, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> tint, bool pixelLocked) {
+static half3 shadeShadowTint(float3 p, half3 n, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> tint SHADE_PIXEL_PARAM) {
 	// (SHADE_DEV_WX_RAIN_TINT: in heavy rain the sun behind the clouds gives a third of its light or less: the tint fades out
 	// over rain 0.5-0.8 and is not looked up above it; per frame, so the branch is uniform)
 	float rw = SHADE_WX_BUDGET(f, SHADE_DEV_WX_RAIN_TINT) ? 1.0 - smoothstep(0.5, 0.8, L.wet.w) : 1.0;
 	if (rw <= 0.0) return half3(1.0h);
+#ifdef SHADE_SHADOW_PIXEL
 	if (pixelLocked) p = shadeShadowCenter(p, n, f);
+#endif
 	float4 c = f.shadowViewProj[0] * float4(p + float3(n) * (0.75 * f.cascadeSplits.z), 1.0);
 	if (any(c.xy < L.tintRect.xy) || any(c.xy > L.tintRect.zw)) return half3(1.0h);
 	float m = max(abs(c.x), abs(c.y));

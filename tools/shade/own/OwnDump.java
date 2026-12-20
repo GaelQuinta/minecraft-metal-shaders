@@ -23,6 +23,12 @@ public class OwnDump {
 			ShadeMsl.LEAN_NETHER | dry, ShadeMsl.LEAN_NETHER | dry | nodl};
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
+		// Pixel-locked sun shadows, including the full water stage and GI refraction.
+		int pixel = ShadeMsl.SHADOW_PIXEL;
+		Files.writeString(out.resolve("frag_o_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel));
+		Files.writeString(out.resolve("frag_o_gi_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel | ShadeMsl.GI));
+		Files.writeString(out.resolve("frag_t_pixel.metal"), ShadeMsl.ownFragmentSource(true, pixel, true));
+		Files.writeString(out.resolve("frag_t_pixel_above.metal"), ShadeMsl.ownFragmentSource(true, pixel | ow | ShadeMsl.LEAN_ABOVE, true));
 		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b, true));
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.

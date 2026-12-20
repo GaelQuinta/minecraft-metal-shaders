@@ -229,14 +229,19 @@ public final class ShadeFrame {
 		return y * y * 1.006f / (y + 0.006f);
 	}
 
-	private int shadowPixel() {
+	public static int shadowPixelSetting() {
 		int pixel = Live.i("mcopt.shade.shadowPixel", 0);
+		return pixel == -1 || pixel == 8 || pixel == 16 || pixel == 32 ? pixel : 0;
+	}
+
+	private int shadowPixel() {
+		int pixel = shadowPixelSetting();
 		if (pixel == -1) {
 			// Auto: the near cascade reports blocks per texel, and the atlas reports texels per block.
 			int limit = Math.min(blockTexels, (int) (1f / this.cascadeTexel0));
 			return Integer.highestOneBit(Math.clamp(limit, 8, 32));
 		}
-		return pixel == 8 || pixel == 16 || pixel == 32 ? pixel : 0;
+		return pixel;
 	}
 
 	/** Writes the struct at address (at least SIZE bytes, any alignment the buffer gives). */

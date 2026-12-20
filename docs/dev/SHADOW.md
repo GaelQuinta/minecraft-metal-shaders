@@ -169,7 +169,20 @@ preview (it needs ray-tracing hardware).
 
 Cost (same session, M1 Max, Balanced, render scale 75 % of a 1440p output, uncapped, a hilltop over trees at noon,
 Off and 16 alternated four times, 8 s each): median frame 13.30 ms off, 13.32 ms at 16; the pairs differ by
--0.06 to +0.09 ms, inside the drift between pairs (up to 1.4 ms). No measurable cost. Off is a uniform branch.
+-0.06 to +0.09 ms, inside the drift between pairs (up to 1.4 ms). Both modes used the same shader.
+
+Against main (`15ec1a40`), that shader (`e0468000`) with Off cost +0.77 ms GPU at noon and +1.13 ms at night
+under water, about 10 blocks down looking up 34° through a lake. Above the lake looking down it cost +0.04 ms,
+on grass −0.01 ms (M1 Max, 3840×2160, TAA scale 0.8, uncapped, four samples each). The full translucent
+stage includes the view from below even when a uniform skips pixel locking.
+
+`ShadeTerrain` now prewarms only the selected mode. Off omits `SHADE_SHADOW_PIXEL` in both terrain stages,
+including the extra arguments to the out-of-line functions. On a live toggle the two stages switch together
+after background compilation. Off sets the grid to zero immediately. Auto and 8/16/32 share one shader.
+After it (same poses, main / `e0468000` / this alternated, mirrored, four samples each): under water +0.03 ms at
+noon and +0.11 ms at night against main, where `e0468000` cost +1.05 / +1.24 ms in that run; above the lake +0.10
+(`e0468000` +0.35), grass +0.10 (+0.15), all inside the run's spread (0.13-0.36 ms). Off -> 16 -> 8 -> Off switched
+live within a 10 s hold each, with the pixel cells in the 16 and 8 shots and the soft edges back after.
 
 ## 4. Java API (`mcopt.metal.shade.shadow.ShadowPass`, render thread)
 
