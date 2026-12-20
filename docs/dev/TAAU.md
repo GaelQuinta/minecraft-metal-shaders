@@ -504,6 +504,13 @@ nearer the ball than the truth:
 What stays on the ground is fresh ground's aliasing: the trail scene's ground uncovered one frame ago is 26.8.
 Scenes without movers are identical (ripple, trail, the correctness runs). Seen in game 2026-12-20: no ghost.
 
+A dropped item left the same ghost above itself (seen in game 2026-12-20: a spyglass thrown from the eye, a
+fading stack of its top over the far land). Its mover box was the 0.25 block entity box plus `PAD` 0.3, but
+vanilla's `ItemEntityRenderer` draws the model from 1/16 above the feet plus its bob (up to 0.2), and a flat
+item is 0.5 tall: up to 0.76 above the feet. The top stayed outside the box, so it was neither followed nor
+dropped where it left. `ShadeMotion` now pads a dropped item's box by `ITEM_TOP` 0.7 above. Seen in game
+2026-12-20: no ghost.
+
 ## Dynamic resolution (`DynamicResolution.java`)
 
 Busy GPU time per frame (union of command-buffer intervals) → EMA over 12 frames → target 0.86 × budget (7.2 ms at
