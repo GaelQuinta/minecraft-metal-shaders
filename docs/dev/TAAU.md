@@ -480,6 +480,30 @@ skeleton. `edgeSoft=0` removed the ghost and brought the canopy sparkle back.
   2026-12-19: no ghost after a knockback, no canopy sparkle. GPU cost is unmeasured (at most 32 boxes, edge
   and lock candidates only).
 
+Against the sky or Distant Horizons' land the ghost stayed (seen in game 2026-12-20: a creeper's head hung for
+about a second where a hit had thrown it, and a walking mob left one too). With the camera still, the pixel the
+mob left is outside this frame's boxes, so it takes the still path, which skips the depth test, and where the
+native depth is the sky (`zmax` 0: sky or LOD) `hasMovers` is false and no mover test ran. The LOD holds then
+kept the mob's history. Now, before `reuseDepth`, a pixel whose history's near layer lay in a mover's box last
+frame and which no longer shows that surface (`taaSameLayer`) is a full disocclusion, whatever is behind it.
+`(p.invCur * v4).xyz` is the ray's point at view depth 1 for any `v4.z`, so the test holds on sky pixels too.
+
+`tools/shade/taatest/run.sh mobghost [scale]`: a ball stands still, is thrown up and back for 8 frames (one
+`TaaMovers` box) and stands again, still camera, scale 0.8. Error where it stood, and the share of those pixels
+nearer the ball than the truth:
+
+| Background | +2 | +4 | +8 | +16 | +32 | nearer the ball at +2 / +4 |
+|---|---:|---:|---:|---:|---:|---|
+| sky, before | 97.9 | 63.8 | 18.9 | 1.2 | 0.4 | 82 % / 50 % |
+| sky, after | 1.0 | 0.3 | 0.2 | 0.9 | 0.3 | 0 % / 0 % |
+| DH land, before | 27.1 | 20.6 | 12.5 | 7.6 | 4.7 | 87 % / 66 % |
+| DH land, after | 2.3 | 1.9 | 1.8 | 2.1 | 1.8 | 0 % / 0 % |
+| ground, before | 28.2 | 12.8 | 6.8 | 4.4 | 3.2 | 32 % / 8 % |
+| ground, after | 25.5 | 11.0 | 5.5 | 4.1 | 3.1 | 25 % / 6 % |
+
+What stays on the ground is fresh ground's aliasing: the trail scene's ground uncovered one frame ago is 26.8.
+Scenes without movers are identical (ripple, trail, the correctness runs). Seen in game 2026-12-20: no ghost.
+
 ## Dynamic resolution (`DynamicResolution.java`)
 
 Busy GPU time per frame (union of command-buffer intervals) → EMA over 12 frames → target 0.86 × budget (7.2 ms at

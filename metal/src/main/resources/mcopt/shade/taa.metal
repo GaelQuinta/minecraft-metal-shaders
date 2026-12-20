@@ -483,6 +483,15 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		}
 		// Only the original rejection and silhouette exceptions may reuse geometry. Similar
 		// projected colours on different terraces or leaves do not imply a second depth layer.
+		// A mob that moved off this pixel (knocked back, walking) while the camera stands still: the pixel is outside this frame's
+		// boxes, so it took the still path above, which skips the depth test, and over the sky or Distant Horizons' land (zmax 0)
+		// no mover test ran at all; the LOD holds then kept the mob's history there for a second (seen in game 2026-12-20: a
+		// creeper's head over DH land). Where the history's near layer lay in a mover's box last frame and this pixel no longer
+		// shows that surface, the history is dropped as on any disocclusion. (p.invCur * v4).xyz is the ray's point at view depth 1
+		// whatever v4.z, so it holds for a sky pixel too.
+		if (disocclusion < 1.0h && taaMoversOn && movers.count.x > 0u && histNear > 0.0 && histNear < 60000.0
+			&& !taaSameLayer(vdNear, histNear) && taaMoverLeft((p.invCur * v4).xyz * histNear, movers))
+			disocclusion = 1.0h;
 		bool reuseDepth = disocclusion < 0.5h;
 		if (disocclusion > 0.0h && all(moved == float3(0.0))) {
 			// Jitter can pick a different leaf through a cutout even when both depths

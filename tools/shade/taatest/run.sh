@@ -47,6 +47,10 @@ fi
 if [ "$1" = perf ]; then
 	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" perf "${2:-3024}" "${3:-1964}" "${4:-0.67}"
 fi
+if [ "$1" = mobghost ]; then
+	shift
+	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" mobghost "$@"
+fi
 if [ "$1" = ripple ]; then
 	shift
 	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" ripple "$@"
