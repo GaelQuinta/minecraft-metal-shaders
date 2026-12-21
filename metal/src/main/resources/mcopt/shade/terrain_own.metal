@@ -1507,6 +1507,17 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		}
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
+		// The water's shadeLit2 is inlined at this call alone. shadeLit2 has several callers in this shader, so the compiler
+		// keeps it as one out-of-line function, and entering and leaving that call cost a water pixel more than the lighting
+		// itself (as soOreEffects found). Inlined: a lake 30.2 ms instead of 34.3, a sea view 34.2 instead of 38.6 (M1 Max,
+		// 3840x2036 at TAAU 0.8, noon, frame interval, in-run A/B with -Dmcopt.shade.leanDev=SHADE_PRICE_LITCALL, which
+		// restores the call). The picture is the same within frame noise. The statement attribute leaves the other callers
+		// as they were.
+#ifdef SHADE_PRICE_LITCALL
+#define SHADE_WATER_LIT_INLINE
+#else
+#define SHADE_WATER_LIT_INLINE [[clang::always_inline]]
+#endif
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
 #ifdef SHADE_COLOR_LIGHT
@@ -1522,10 +1533,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (translucentGiEnabled && !underBelow && traced.w > 0.0 && giTranslucentAll(translucentGi)) {
 			waterTraced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0));
 		}
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
 		                                              waterTraced.w > 0.0 ? &waterReplaced : nullptr, sl.giControl.w > 0.5);
 #else
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
 #endif
 #if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
 		if (endLit && !underBelow) wi.lit += shadeLitDimsExtra(half3(1.0h), up, shadow, false, false, p, sf, sl);
