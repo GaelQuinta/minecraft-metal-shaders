@@ -63,7 +63,7 @@ public final class ShadeLook {
 		FANTASY_MAGIC = 1200,
 		// (lava blackbody emissives) block/lava_still and block/lava_flow atlas UV rectangles (u0, v0, u1, v1)
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
-		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep; the sea lantern's atlas sprite (u0, v0, u1, v1)
+		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep, zw the meteors in flight (ShadeMeteors); the sea lantern's atlas sprite (u0, v0, u1, v1)
 		LOOK_EM = 1248, SEA_LANTERN = 1264,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
 		GI_SCENE = 1280, GI_CONTROL = 1296,
@@ -669,7 +669,14 @@ public final class ShadeLook {
 		float airSky = caveAir ? smooth(2f / 15f, 10f / 15f, this.eyeSky) : 1f;
 		caveAirOff = caveSun && airSky <= 0f; // (1.2.7, audit P5: ShadeVl.pack)
 		put4(b, CLOCK2, f.skyTime, airSky, caveAir ? 1f : 0f, caveSun ? airSky : 1f);
-		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features).putInt(TIER + 8, ShadeSettings.look()).putInt(TIER + 12, f.debug);
+		// (star twinkle) bits 23-29 of the feature lane: user.starTwinkle in signed steps of 5 % around 100 % (0 = as released;
+		// shade_m2.metal shadeStarTwinkle). Bit 30: (night depth) mcopt.shade.nightDepth, off as released, 10 or 20 (per cent; bit 8
+		// with it for 20). The modules that add their bits afterwards read the lane back and keep these
+		int twinkle = Math.round(Live.f(U + "starTwinkle", 1f, 0f, 4f) * 20f) - 20;
+		String depth = Live.s("mcopt.shade.nightDepth", "off");
+		int night = "20".equals(depth) ? 1 << 30 | 256 : "10".equals(depth) || "true".equals(depth) ? 1 << 30 : 0;
+		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features | (twinkle & 127) << 23 | night).putInt(TIER + 8, ShadeSettings.look())
+			.putInt(TIER + 12, f.debug);
 		putRows(b, GRADE_IN, this.gradeIn);
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);
@@ -755,6 +762,16 @@ public final class ShadeLook {
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
 		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		// (shooting stars, meteor showers: ShadeMeteors) the meteors of this second and of the one before, or 0: the sky tests
+		// the two lanes and skips its meteor code on the frames without one
+		float rate = Live.f("mcopt.shade.shootingStars", 0f, 0f, 4f);
+		float shower = f.meteorShower > 0f ? ShadeMeteors.envelope(f.dayTime) : 0f;
+		if ((rate > 0f || shower > 0f) && this.starBrightness > 0f && f.starBrightness > 0f && f.rain <= 0f && f.thunder <= 0f) {
+			int slot = (int) f.gameTimeSeconds; // (wraps hourly: ShadeFrameUpdater)
+			float age = f.gameTimeSeconds - slot;
+			b.putFloat(LOOK_EM + 8, ShadeMeteors.event(slot, age, rate, shower));
+			b.putFloat(LOOK_EM + 12, ShadeMeteors.event(slot == 0 ? 3599 : slot - 1, age + 1f, rate, shower));
+		}
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);

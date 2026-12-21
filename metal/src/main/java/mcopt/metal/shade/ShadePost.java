@@ -121,6 +121,10 @@ public final class ShadePost {
 
 	// ---- state -----------------------------------------------------------------------------------------------------------
 	private static boolean initialized, failed;
+	/** (Milky Way dust, hues) The current bake with fine dust or more colours (0: none), its look (dust * 3 + hues, -1: none),
+	 * and the looks whose bake failed (bits: not tried again). */
+	private static long milkyWayLook;
+	private static int milkyWayLookIndex = -1, milkyWayFailed;
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
 	/** M3 XDR (mcopt.shade.xdr, dims.ShadeXdr): the final pass with a second target, the highlights' excess above SDR white. */
 	private static long psoFinalXdr, xdrExcess;
@@ -296,6 +300,49 @@ public final class ShadePost {
 	}
 
 	/**
+	 * (Milky Way dust, hues) ShadeResources entry 0 for this frame: the Milky Way as released (1024x512), or the bake that
+	 * mcopt.shade.milkyWayDust (off, 13, 20: per cent of the band's light) and mcopt.shade.milkyWayHues (off, 50, 100) ask
+	 * for. With dust the texture is 2048x1024: its finest streaks are three texels of that wide. The keys are read every
+	 * frame; a look is baked when it is asked for (about 40 ms of GPU on an M1 Max) and kept while it is in use; a bake that
+	 * fails leaves the released look (and is not tried again this session). The alpha
+	 * channel, the noise the other sky effects read, is the same function of uv in all of them.
+	 */
+	private static long milkyWay() {
+		String d = Live.s("mcopt.shade.milkyWayDust", "off"), h = Live.s("mcopt.shade.milkyWayHues", "off");
+		int dust = "20".equals(d) ? 20 : "13".equals(d) || "true".equals(d) ? 13 : 0, hues = "100".equals(h) ? 100 : "50".equals(h) ? 50 : 0;
+		int i = dust == 0 && hues == 0 ? -1 : (dust == 20 ? 6 : dust == 13 ? 3 : 0) + (hues == 100 ? 2 : hues == 50 ? 1 : 0);
+		if (i == milkyWayLookIndex) return milkyWayLook != 0 ? milkyWayLook : milkyWay;
+		if (i >= 0 && (milkyWayFailed & 1 << i) != 0) return milkyWay;
+		// only the look in use is kept (a dust bake is 16 MiB): the one before goes once the frames that may read it are done
+		retire(milkyWayLook);
+		milkyWayLook = 0;
+		milkyWayLookIndex = i;
+		if (i < 0) return milkyWay;
+		long tex = 0;
+		try {
+			long bake = ShadeRender.pipeline(library, "shade_fs_vs", "shade_milkyway_bake_" + dust + "_" + hues, ShadeRender.RGBA16F, 0);
+			try {
+				tex = ShadeRender.texture(ShadeRender.RGBA16F, dust > 0 ? 2048 : 1024, dust > 0 ? 1024 : 512, false,
+					"mcopt shade: Milky Way, dust " + dust + ", hues " + hues);
+				ShadeNative.bake(ShadeBindings.ctx(), bake, tex);
+			} finally {
+				MetalBridge.release(bake);
+			}
+		} catch (RuntimeException e) {
+			if (tex != 0) MetalBridge.release(tex);
+			tex = 0;
+			System.out.println("[mcopt] shade: Milky Way dust " + dust + ", hues " + hues + " unavailable, the released look instead: " + e);
+		}
+		if (tex == 0) {
+			milkyWayFailed |= 1 << i;
+			milkyWayLookIndex = -1;
+			return milkyWay;
+		}
+		milkyWayLook = tex;
+		return tex;
+	}
+
+	/**
 	 * After nextSlot, before LOOK.pack chooses the DH mode. PTGI initializes HDR there and starts capture here after its scene
 	 * update. Only redirect() may draw the background, once this frame's uniforms and the game's clear are available.
 	 */
@@ -348,6 +395,7 @@ public final class ShadePost {
 			prevValid = false;
 		}
 		ShadeBindings.setPrevSceneValid(prevValid);
+		ShadeRender.resource(0, milkyWay());
 		ShadeRender.resource(1, prevValid ? prevScene : 0);
 		// (2.0.1 opt) Do not publish the active HDR render target into ShadeResources during the world phase (avoids read-residency on write target)
 		ShadeRender.resource(2, 0);

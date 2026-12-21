@@ -122,6 +122,50 @@ Open / next:
 
 Underwater keeps the M2.1 water module's treatment (it already looked right; E26 water absorption is a later polish).
 
+### Night sky additions (#174, 2026-12-21)
+
+Additions to the night sky Gael built (catalogue stars, Milky Way bake, moon). Every key is live, off by default, and the
+defaults draw the sky as released.
+
+- **Shooting stars** (`mcopt.shade.shootingStars`, 0 = off to 4 = 400 %). At 1, one meteor every 10 seconds across the clear
+  overworld sky; at 4, one every 2.5 s. The camera sees only a fraction of the sky: the first rate (one in 30 s) showed one
+  in 16 s looking up at 400 % and one in 30 to 40 s toward the horizon (seen in game 2026-12-18), so it was tripled.
+  `ShadeMeteors` treats each second of the hourly clock as a slot that may start one meteor, anywhere inside it and for
+  0.38 to 0.94 s, so only the current slot and the one before can be in flight: the spare `lookEm.zw` lanes carry slot plus
+  progress, or 0, and idle frames skip both calls. `shade_m2.metal shadeShootingStar` draws the path from the slot alone:
+  a great-circle arc 14 to 70 degrees from the zenith, mostly falling, with a round head, a tapered tail, a tint and a
+  Gaussian profile about 1.3 render pixels wide. The streaks take the stars' brightness, twilight, lunar glare and moon
+  mask, fade at the horizon, stop in rain, and clouds and terrain cover them.
+- **Meteor showers** (`mcopt.shade.meteorShower`: off, rare = one night in twelve, often = one in four, always). A shower is
+  a whole night picked from the night's number (as the aurora's): meteors leave one point fixed among the stars, 40 degrees
+  from the anti-sun point (50 degrees up at midnight), few at dusk, 36 a minute at the midnight peak, few before dawn. With
+  the daily weather on, 85 % of showers fall on clear nights. They share the two lanes, so a shower adds no work.
+- **Star twinkle** (`mcopt.shade.user.starTwinkle`, 100 % = as released, exactly). Below 100 it scales the released flicker, twilight's included.
+  Above 100 the stars pulse over a second or two instead, the faint ones deeply (half of them are out at any moment), and
+  about 120 big stars appear over the sky (`shadeBigStars`): a core as narrow as the pixels allow, two soft skirts, round on
+  the screen, the peak under the display's white so it reads as a point with a glow. They have their own 12-cell grid per
+  cube face with each star a quarter cell from the edges, so a pixel only evaluates its own cell's star: the first version
+  searched 2x2 cells as the catalogue does and cost 0.49 ms at 4K.
+- **Milky Way dust** (`mcopt.shade.milkyWayDust`: off, 13, 20 per cent of the band's light) and **hues**
+  (`mcopt.shade.milkyWayHues`: off, 50, 100). Both change the Milky Way bake only (`shade_post.metal
+  shade_milkyway_bake_<dust>_<hues>`, `ShadePost.milkyWay`): five layers of dark streaks at their own angles and patches
+  plus two scales of mottling, around the band's mean so it stays as bright; the hues give a warm white core, a bluish
+  grey middle and muted blue-violet ends at the released luminance. The look in use is baked when it is asked for
+  (about 40 ms of GPU on an M1 Max) and only that one is kept (a dust bake is 16 MiB: 2048x1024 instead of 1024x512); a
+  bake that fails leaves the released look.
+- **Deeper night sky** (`mcopt.shade.nightDepth`: off, 10, 20): the night sky's picture 10 or 20 % darker toward the
+  zenith, the horizon unchanged (`shadeNightDepth`; the water's looks at the plain sky take it too, so the mirror matches;
+  the clouds' sky term and the terrain's sky reflections still read the plain table). The light on the land comes from the
+  sky table, which is left alone (the terrain moved by
+  less than 0.02 of a display level in the lab, with a full moon and with none).
+
+Cost, M1 Max, the sky function alone over 3840x2160 with every pixel in the star branch (the worst case; a synthetic LUT,
+the old and the new function in one library, alternated, medians of 3 runs x 9 rounds x 25 frames): the defaults +0.010 ms
+with a picture bit-identical to main's; one meteor in flight +0.027 ms, two +0.044 ms; Star twinkle above 100 % +0.141 ms
+(the big stars). At Shooting stars 100 % a meteor is in flight 6.6 % of clear night frames (26.5 % at 400 %); the others pay
+the idle cost. Night depth (one uniform test and a multiply) and the 2048x1024 dust texture were not timed in the sky
+function after these numbers.
+
 ## 2. Files
 
 New:

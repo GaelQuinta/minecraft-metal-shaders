@@ -59,7 +59,7 @@ struct ShadeLook {
 	                   //      water the sky doesn't light follow its ripples (mcopt.shade.water.caveRipples), w smoothed sky light at the eye 0..1
 	float4 skyGoldH;   // 640  rgb golden-hour gain of the sky toward the horizon (sky LUT pass: sky, reflections, fog behind), w 0
 	float4 skyGoldZ;   // 656  rgb the same toward the zenith (rose at sunset), w M3 evening rose hue weight (sky LUT)
-	float4 night;      // 672  x star brightness, y Milky Way, z aurora (unused), w moon phase angle (rad, 0 = full)
+	float4 night;      // 672  x star brightness, y Milky Way, z aurora (ShadeDims), w moon phase angle (rad, 0 = full)
 	float4 ssr;        // 688  x 1 = ShadeResources.prevScene holds a finished frame (0: just allocated, undefined), y 1 = ShadeResources.prevDepth is its depth (TAAU), z 1 = ShadeResources.weatherNoise is baked (M3 weather), w 1 = ShadeResources.shadowTint holds casters this frame (M3 weather, written after the shadow pass; M3.3: 2 = only their rectangle, top-left at texel 0)
 	float4 clock2;     // 704  (FT2.8, audit idx 78) x the sky's slow clock (s): real time like the water's, wrapped every 65536 s (the
 	                   //      water's 4096-s wrap made the aurora and the End sky jump once every 68 min: their speeds aren't whole
@@ -119,6 +119,8 @@ struct ShadeLook {
 	float4 lavaStill;      // 1216 block/lava_still atlas UV bounds (u0, v0, u1, v1)
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
 	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
+	                       // zw the meteors of the current and the previous second (ShadeMeteors: slot + progress, the slot
+	                       // + 4096 for a meteor shower's; 0 = none in flight)
 	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1, v1; 0 = not found)
 #ifdef MCOPT_GI
 	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)
@@ -135,7 +137,7 @@ struct ShadeLook {
 #endif
 };
 
-// ShadeLook.tier.y feature bits
+// ShadeLook.tier.y feature bits (bits 23-30 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.
 #define SHADE_DH_GRASS 1
 #define SHADE_DH_ABSORPTION 2
@@ -152,6 +154,9 @@ static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user
 #define SHADE_FEATURE_HAZE 32      // height haze and mist, border fog
 #define SHADE_FEATURE_LIGHT_V2 64  // lighting model v2
 #define SHADE_FEATURE_CLOUDS 4096  // M3 volumetric clouds (mcopt.shade.clouds): ShadeLook.clouds0.w says whether they draw this frame
+// bits 23-29: mcopt.shade.user.starTwinkle (shade_m2.metal shadeStarTwinkle)
+#define SHADE_FEATURE_NIGHT_DEPTH 0x40000000 // (night depth) mcopt.shade.nightDepth: the night sky a tenth darker toward the zenith
+#define SHADE_FEATURE_NIGHT_DEPTH_2 256 // ... a fifth darker (mcopt.shade.nightDepth=20), with the bit above
 
 struct ShadeGpu {
 	float4 sh[9];          //   0  reserved (M2b: irradiance SH)
