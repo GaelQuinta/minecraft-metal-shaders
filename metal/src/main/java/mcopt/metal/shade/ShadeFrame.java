@@ -52,6 +52,8 @@ public final class ShadeFrame {
 
 	/** DIM_VANILLA: the overworld drawn the vanilla way (shading setup failed half way; see ShadeBindings.fallback). */
 	public static final int DIM_OVERWORLD = 0, DIM_NETHER = 1, DIM_END = 2, DIM_VANILLA = 3;
+	/** (night horizon) How much darker the far land's air turns on a clear night: 61 %, picked in game (2026-12-19). */
+	static final float NIGHT_LAND = 5f * 0.85f / 7f;
 	public static final int FOG_AIR = 0, FOG_WATER = 1, FOG_LAVA = 2, FOG_POWDER_SNOW = 3;
 
 	// ---- values (camera-relative world space unless noted) ----
@@ -267,6 +269,10 @@ public final class ShadeFrame {
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
 		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
+		// (night horizon) horizon[1].w: how much darker than the sky behind it the far land's air is tonight (shade_m2.metal
+		// shadeNightLand; 0 = as before), once a frame here: worked out per pixel in the fog it cost 0.36 ms over a lake
+		if (ShadeLook.nightHorizon() && this.dimension == DIM_OVERWORLD)
+			b.putFloat(HORIZON + 28, NIGHT_LAND * ShadeSky.smoothstep(0.10f, 0.22f, -this.sunDir.y) * (1f - skyRain));
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);

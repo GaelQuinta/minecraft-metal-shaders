@@ -157,6 +157,8 @@ static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user
 // bits 23-29: mcopt.shade.user.starTwinkle (shade_m2.metal shadeStarTwinkle)
 #define SHADE_FEATURE_NIGHT_DEPTH 0x40000000 // (night depth) mcopt.shade.nightDepth: the night sky a tenth darker toward the zenith
 #define SHADE_FEATURE_NIGHT_DEPTH_2 256 // ... a fifth darker (mcopt.shade.nightDepth=20), with the bit above
+#define SHADE_FEATURE_NIGHT_HORIZON 512 // (night horizon) mcopt.shade.nightHorizon: a clear night's horizon (sky_lut.metal shadeNightGlow,
+                                        // shade_m2.metal shadeSkyRadiance2's stars, shadeNightLand)
 
 struct ShadeGpu {
 	float4 sh[9];          //   0  reserved (M2b: irradiance SH)

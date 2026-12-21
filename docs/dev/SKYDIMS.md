@@ -166,6 +166,45 @@ with a picture bit-identical to main's; one meteor in flight +0.027 ms, two +0.0
 the idle cost. Night depth (one uniform test and a multiply) and the 2048x1024 dust texture were not timed in the sky
 function after these numbers.
 
+### Night horizon (#174 follow-up, 2026-12-21)
+
+`mcopt.shade.nightHorizon` (Settings → Night sky → Night horizon, live, **off** by default; ShadeLook tier.y bit 9,
+`SHADE_FEATURE_NIGHT_HORIZON`). It turns the low night sky toward a clear night's horizon, as night photographs show it:
+
+- **Glow** (`sky_lut.metal shadeNightGlow`): in the lowest ~16 degrees, the sky-view table's lilac grey turns a teal blue at
+  the same luminance. It is baked into the table, so the sky, the water's reflections, the border fog and the far clouds all
+  fade into the same colour. Applied to the sky's picture alone, it left the reflections and the border fog lilac: a pale
+  ghost round far terrain. Moonlight turns it a deeper blue, and greys a tenth of the moon's share. Neither happens at the
+  new moon. Not in rain; it fades in with the night like the rest of it.
+- **Stars down to the horizon** (`shadeSkyRadiance2`): the stars dim as through clear air, `exp(-0.045 airmass)`, instead
+  of fading out with the table's transmittance, which leaves none 8-10 degrees up.
+- **Dark far land** (`shade_m2.metal shadeNightLand`): at night the far land's aerial blend and the air layer's Rayleigh
+  in-scatter take 61 % less of the sky behind, so distant hills stand as silhouettes. ShadeFrame works the factor out once
+  a frame into `horizon[1].w`: worked out per pixel in the fog, it cost 0.36 ms over a lake. The border fog is left alone.
+
+The values were picked in game from a test build with nine keys, 2026-12-18 to 19:
+
+| Test key | Value | Meaning |
+|---|---|---|
+| `stars` | 3 | extinction 0.045 |
+| `glow` | 7 | the glow at full |
+| `land` | 5 | 5 × 0.85 / 7 = 61 % darker |
+| `style` / `cyanCut` | H / 60 | narrower band, teal 60 % toward deep blue |
+| `moonBlue` | 3 | + 0.42 × moon toward blue |
+| `moonDesat` | 1 | 10 % |
+| `warm`, `warmShape`, `dim` | 0 | dropped |
+
+In that build the land's factor had drifted into `ShadeFrame.packShadow` while other branches were merged, and so did
+nothing. Here it is written in `pack`. With the switch on, the sky matches the test build within 0.3 of 255 at the full and
+the new moon (lab 819 / 820, same pose and time); only the land is darker.
+
+**Default.** With the key off none of it runs: the two sky terms are behind the bit, and `horizon[1].w` stays 0, so the land
+is multiplied by exactly 1.
+
+**Cost** (lab 822, M1 Max, 1440p output, Distant Horizons, full moon, looking over far land at the horizon; frame interval,
+in-run A/B, three rounds): off 13.014 / 13.001 / 13.015 ms, on 13.029 / 13.018 / 13.020 ms, so about +0.01 ms.
+
+
 ## 2. Files
 
 New:

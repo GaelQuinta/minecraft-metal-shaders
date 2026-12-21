@@ -845,6 +845,12 @@ static inline float3 shadeHazeTransmittance(float3 p, constant ShadeFrame &f, co
 // scattering boost, and the evening glow around sunset. sunVis scales the sun term (the VL module owns the shadowed part).
 // (FT2.7) shadeHazeInscatterFrom: the same over a segment p that starts yc (absolute height) instead of at the camera.
 // (FT2.12) Ssun: the sun's (or moon's) part of what it returns, the glow the VL air mode's shadows may take back out (shade_post.metal)
+// (night horizon) mcopt.shade.nightHorizon: at night the far land fades toward a darker air than the sky behind it (the aerial
+// blend and the air layer's Rayleigh in-scatter), so distant hills stand as silhouettes against the horizon, as in a night
+// photograph. The border fog is left alone (it hides the world's edge). 1 with the key off, by day and in rain.
+static inline float shadeNightLand(constant ShadeFrame &f) {
+	return 1.0 - f.horizon[1].w; // (ShadeFrame.java: the darkening, worked out once a frame)
+}
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T,
                                      thread float3 &Ssun) {
 	float t = length(p);
@@ -884,7 +890,7 @@ static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f,
 	// (FT2.10) what the cave air scatters instead: neutral grey at a share of the minimum cave light (L.eye.x, BSL's "minimum light
 	// x 0.5" fog colour, Photon's faint dark cave fog), so far walls fade into the cave's darkness, never into a tint
 	float cave = (1.0 - airSun) * L.eye.x * f.ambientBlock.w;
-	float3 inscatter = w * (tauR * sR + tauM * sM) + (1.0 - T) * cave;
+	float3 inscatter = w * (tauR * sR * shadeNightLand(f) + tauM * sM) + (1.0 - T) * cave;
 	return inscatter;
 }
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T) {
@@ -969,7 +975,7 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 	if (leanFog) {
 		if (apMix > 0.0) {
 			float3 skyBehind = shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f);
-			radiance = mix(radiance, skyBehind, apMix);
+			radiance = mix(radiance, skyBehind * shadeNightLand(f), apMix);
 		}
 #ifndef MCOPT_HDR
 		if (air && (smoothAir || d > 2.0)) {
@@ -1040,7 +1046,7 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 			}
 		}
 	}
-	if (apMix > 0.0) radiance = mix(radiance, skyBehind, apMix);
+	if (apMix > 0.0) radiance = mix(radiance, skyBehind * shadeNightLand(f), apMix);
 #ifndef MCOPT_HDR
 	// (in the HDR target the final pass applies the haze once per pixel, from depth: no cost per overdrawn fragment)
 	if (air && (smoothAir || d > 2.0)) {
@@ -1437,6 +1443,9 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
 			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
 			float ext = atmosphere.a * (1.0 - glare);
+			// (night horizon) the stars dim toward the horizon as through clear air, exp(-k airmass), instead of fading out with
+			// the sky table's transmittance (none left 8-10 degrees up)
+			if ((L.tier.y & SHADE_FEATURE_NIGHT_HORIZON) != 0) ext = max(ext, exp(-0.045 * min(1.0 / max(dir.y, 0.035), 28.0)) * (1.0 - glare));
 			if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
 			behind *= brightness * ((1.0 - rain) * above) * ext;
 		}

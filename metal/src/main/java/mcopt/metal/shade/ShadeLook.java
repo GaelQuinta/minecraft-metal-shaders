@@ -72,6 +72,11 @@ public final class ShadeLook {
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
+	/** (night horizon) mcopt.shade.nightHorizon, live, off as released: a clear night's horizon (shade_look.metal SHADE_FEATURE_NIGHT_HORIZON). */
+	public static boolean nightHorizon() {
+		return Live.b("mcopt.shade.nightHorizon", false);
+	}
+
 	/** ShadeLook.tier.y bits (SHADE_FEATURE_* in shade_look.metal). */
 	public static final int FEATURE_HDR = 1, FEATURE_BLOOM = 2, FEATURE_AUTO_EXPOSURE = 4, FEATURE_PCSS = 8, FEATURE_STARS = 16, FEATURE_HAZE = 32,
 		FEATURE_LIGHT_V2 = 64;
@@ -675,6 +680,8 @@ public final class ShadeLook {
 		int twinkle = Math.round(Live.f(U + "starTwinkle", 1f, 0f, 4f) * 20f) - 20;
 		String depth = Live.s("mcopt.shade.nightDepth", "off");
 		int night = "20".equals(depth) ? 1 << 30 | 256 : "10".equals(depth) || "true".equals(depth) ? 1 << 30 : 0;
+		// bit 9: (night horizon) mcopt.shade.nightHorizon, off as released (ShadeFrame packs its darkening of the far land)
+		if (nightHorizon()) night |= 512;
 		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features | (twinkle & 127) << 23 | night).putInt(TIER + 8, ShadeSettings.look())
 			.putInt(TIER + 12, f.debug);
 		putRows(b, GRADE_IN, this.gradeIn);
