@@ -90,6 +90,50 @@ static inline float2 dhWaterSwellMask(float2 s, float3 v, float k) {
 	return s + vh * (max(al, -k * (-v.y) * rsqrt(max(1.0 - v.y * v.y, 1e-6))) - al);
 }
 
+// (mcopt.shade.water.starRefl) water.metal shadeWaterStarKeep for the far sea (that library is not in this one): the stars' share of
+// the mirrored screen sky, packed above bit 7 of ShadeLook user1.y (ShadeLook.java). The star is the sky's own catalogue toward
+// rf (shade_m2.metal shadeStarsSeen), its spots twice as wide: the far sea's image of a star, softened by the TAA and spread by the
+// swell, is wider than the near water's. The moon's disc is already left out of scr here.
+// The flat sea's star (mcopt.shade.water.starReflFixed), as water.metal shadeWaterStarFlat: the star in last frame's image toward
+// rflat, the mirror direction of a sea with no swell. The swell's own image of a star is a column of dashes, one per wave, that
+// changes with every step of the camera; this one is a point that stays where the sky is. The caller reads sF at uvF and
+// compares both with shadeStarGate first; here, each must also stand above last frame's image 4 px to either side.
+// The one call the stars make in dhWaterReflection: the swell's image cut (cut: scr past the gate) and the flat sea's star
+// (flat: sF past the gate), returned in star. One call and not two: a second call site in this stage slowed every far pixel,
+// star or not (+0.19 ms over a far sea at 4K, the call taken by one pixel in a thousand; docs/dev/WATER.md).
+static __attribute__((noinline)) float3 dhWaterStar(float3 scr, float2 uvp, float3 rf, float keep, bool cut, float3 sF, float2 uvF, float3 rflat,
+                                                    float keepFlat, bool flat, texture2d<half> lut, sampler lutS, texture2d<half> prev,
+                                                    texture2d<half> prevDepth, float prevExposure, constant ShadeFrame &f, constant ShadeLook &L,
+                                                    thread float3 &star) {
+	// one body for both, run once or twice: two copies of it made this stage slower for every far pixel
+	constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
+	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
+	float2 px = float2(4.0 / float(prev.get_width()), 0.0);
+	for (int i = cut ? 0 : 1, n = flat ? 2 : 1; i < n; i++) {
+		bool fl = i == 1;
+		float3 c = fl ? sF : scr, d = fl ? rflat : rf;
+		float2 uv = fl ? uvF : uvp;
+		float side = max(shadeLuma(float3(prev.sample(lin, saturate(uv + px), level(0.0)).rgb)),
+		                 shadeLuma(float3(prev.sample(lin, saturate(uv - px), level(0.0)).rgb))) / prevExposure;
+		if (shadeLuma(c) <= side * 1.15) continue;
+		float4 atmo = shadeSkyLookupRGBA(d, lut, lutS, f);
+		float3 st = min(max(c - atmo.rgb, 0.0), shadeStarsSeen(d, f, L, atmo.a, pixelAngle, fl ? 1.6 : 2.0));
+		if (fl) {
+			// the sky was there (or a LOD, which the depth does not hold: darker than the sky at night, nothing above the LUT)
+			constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
+			half4 dz = prevDepth.gather(nearestClamp, uvF);
+			float far = smoothstep(400.0, 600.0, float(min(min(dz.x, dz.y), min(dz.z, dz.w))));
+			float2 edge = saturate(min(uvF, 1.0 - uvF) * 8.0);
+			float rm = L.sunGeom.z;
+			star = st * (keepFlat * night * far * edge.x * edge.y * (1.0 - smoothstep(cos(rm * 4.0), cos(rm * 2.0), dot(rflat, f.moonDirWorld.xyz))));
+		} else {
+			scr -= st * (1.0 - mix(1.0, keep, night));
+		}
+	}
+	return scr;
+}
+
 // RGB is the reflected radiance times Fresnel plus glint. Alpha is Fresnel, used to attenuate the body.
 static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half sky, half shadow, constant ShadeFrame &sf,
 	constant ShadeLook &sl, constant ShadeGpu &sg, constant ShadeResources &sr, texture2d<half> skyLut, sampler skyLutSmplr) {
@@ -125,6 +169,13 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 	// (FT2.8, audit idx 115) the screen-space part first; the sky LUT and the clouds' dome only where it doesn't cover it all
 	float3 scr = float3(0.0);
 	float wS = 0.0;
+	// (mcopt.shade.water.starRefl / .starReflFixed) the stars' share, and whether they are drawn once, where a flat sea mirrors them
+	uint q = (uint(sl.user1.y) >> 8) & 255u;
+	bool starFixed = q != 0u && ((int(sl.user1.y) >> 16) & 1) != 0;
+	float3 starFlat = float3(0.0), sF = float3(0.0);
+	float2 uvS = float2(0.0), uvF = float2(0.0);
+	float keepS = 1.0, frF = 0.0;
+	bool cutS = false, flatS = false;
 	// w3 (Gael: the far sea's reflections looked low quality, a flat colour): where the flat mirror direction is on
 	// screen, the rendered sky there (last frame's HDR image, as the near water's shadeWaterSkyRefl does): the clouds at
 	// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
@@ -152,9 +203,48 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 			wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.z), cos(1.5 * sl.sunGeom.z), dot(rf, sf.moonDirWorld.xyz));
 			if (wgt > 0.0) {
 				scr = float3(sr.prevScene.sample(lin, uvp).rgb) / max(sg.exposure.z, 1e-6);
+				if (q != 0u) {
+					bool soft = q >= 101u;
+					float keep = float(soft ? q - 101u : q) * 0.01;
+					// soft: the swell's tilt of the mirror (and, far out, the slope it no longer resolves) spreads a star
+					if (starFixed) keep = 0.0;
+					else if (soft) {
+						float3 rsS = reflect(v, ns);
+						rsS.y = abs(rsS.y);
+						float sp2 = (length_squared(rsS - rf) + 4.0 * lost) / (0.06 * 0.06);
+						keep /= 1.0 + sp2;
+					}
+					cutS = keep < 1.0 && sf.sunDirWorld.w < -0.10 && shadeLuma(scr) > shadeStarGate(sf); // (night only)
+					keepS = keep;
+					uvS = uvp;
+				}
 				wS = wgt;
 			}
 		}
+	}
+	if (starFixed && sf.sunDirWorld.w < -0.10 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && (int(sl.user1.y) & 1) != 0) {
+		// the flat sea's own Fresnel: the swell's would make the star wink as each wave passes under it. No read where the
+		// mirror returns too little of a star to show (as water.metal)
+		float mF = 1.0 - saturate(max(-v.y, 0.02));
+		float frS = min((0.0204 + 0.9796 * mF * mF * mF * mF * mF) * sl.user1.x, 1.0);
+		float show = frS * (float(q >= 101u ? q - 101u : q) * 0.01) * 80.0 - 1.0;
+		if (show > 0.0) {
+			float3 rflat = normalize(float3(v.x, max(-v.y, 0.01), v.z));
+			float4 pf = sl.prevViewProjNoJitter * float4(rflat, 0.0);
+			uvF = pf.xy / max(pf.w, 1e-4) * 0.5 + 0.5;
+			if (pf.w > 1e-4 && all(uvF > 0.0) && all(uvF < 1.0)) {
+				constexpr sampler linF(filter::linear, address::clamp_to_edge, coord::normalized);
+				sF = float3(sr.prevScene.sample(linF, uvF, level(0.0)).rgb) / max(sg.exposure.z, 1e-6);
+				// twice the cut's gate: a star's core, not its skirt (see docs/dev/WATER.md for what the skirt cost)
+				flatS = shadeLuma(sF) > 2.0 * shadeStarGate(sf);
+				frF = frS * open * saturate(show);
+			}
+		}
+	}
+	if (cutS || flatS) {
+		scr = dhWaterStar(scr, uvS, rf, keepS, cutS, sF, uvF, normalize(float3(v.x, max(-v.y, 0.01), v.z)), float(q >= 101u ? q - 101u : q) * 0.01, flatS,
+			skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth, max(sg.exposure.z, 1e-6), sf, sl, starFlat);
+		starFlat *= frF;
 	}
 	float3 refl = scr;
 	if (wS < 1.0) {
@@ -188,7 +278,7 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 		float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
 		glint = sf.sunColor.rgb * min(spec, 60.0) * (mask * shadeGlintClouds(l, sl, sr.cloudDome));
 	}
-	return float4(refl * fr + glint, fr);
+	return float4(refl * fr + glint + starFlat, fr);
 }
 #endif
 

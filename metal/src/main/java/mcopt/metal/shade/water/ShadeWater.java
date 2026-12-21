@@ -100,6 +100,20 @@ public final class ShadeWater {
 	}
 	/** The module's flag on its own (what ShadeMsl assembles the MSL by; validation tools run without mcopt.shade). */
 	public static final boolean MODULE = Boolean.parseBoolean(System.getProperty("mcopt.shade.water", "true"));
+	/**
+	 * (2026-12-19) mcopt.shade.water.starRefl (percent, 100 = as released) and .starReflSoft (default on): the stars' share of the
+	 * sky the water mirrors, as a code 0-200 (water.metal shadeWaterStarKeep, packed in the fraction of the water params' far.z;
+	 * ShadeLook user1.y bits 8-15 for Distant Horizons' sea). 0 = untouched; 1-99 the percent; 101-200 the percent + 101 when the
+	 * waves spread the stars.
+	 * The water mirrored the screen's stars at full strength, so a still lake showed them as bright as the sky above (seen in game
+	 * 2026-12-19); a real lake reflects a few per cent of a star's light and its ripples break it up.
+	 */
+	public static int starReflCode() {
+		int pct = Math.clamp(mcopt.metal.shade.Live.i("mcopt.shade.water.starRefl", 100), 0, 100);
+		// 0 is "untouched" in both readers (a block packed without the code): 0 % without the spread is sent as 1 %
+		return pct == 100 ? 0 : mcopt.metal.shade.Live.b("mcopt.shade.water.starReflSoft", true) ? pct + 101 : Math.max(pct, 1);
+	}
+
 	/** The module is live: shading on and the flag on. The backend's hooks test this static final. */
 	public static final boolean ON = Shade.ENABLED && MODULE;
 	public static final boolean SSR = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssr", "true"));
@@ -721,7 +735,7 @@ public final class ShadeWater {
 		// (1.2.9 far water) far: D and its band (0 = off: no fade in the near draw; OwnTerrain draws no far part)
 		float far = FAR_CODE ? mcopt.metal.shade.terrain.ShadeTerrain.waterFar() : 0f;
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
-			.putFloat(152, Integer.getInteger("mcopt.shade.water.devSsr", 0)).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev)
+			.putFloat(152, Integer.getInteger("mcopt.shade.water.devSsr", 0) + starReflCode() / 256f).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev)
 		drift(p, waterTime); // (2026-12-10) a current's drift
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}

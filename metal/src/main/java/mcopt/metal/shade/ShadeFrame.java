@@ -264,7 +264,11 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
+		// horizon[7].w (mcopt.shade.water.starRefl): the luma a mirrored sky pixel must pass to be looked at for a star, 1.3 times
+		// the brightest of the nine colours packed here (shade_m2.metal shadeStarGate)
+		float brightest = luma(this.sky.zenith);
+		for (float[] h : this.sky.horizon) brightest = Math.max(brightest, luma(h));
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 7 ? 1.3f * brightest + 1e-6f : 0f);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);
@@ -319,6 +323,10 @@ public final class ShadeFrame {
 
 	private static void put4(ByteBuffer b, int at, float x, float y, float z, float w) {
 		b.putFloat(at, x).putFloat(at + 4, y).putFloat(at + 8, z).putFloat(at + 12, w);
+	}
+
+	private static float luma(float[] c) {
+		return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
 	}
 
 	private static void put3(ByteBuffer b, int at, float[] v, float w) {

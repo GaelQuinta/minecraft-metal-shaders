@@ -327,6 +327,67 @@ edges, along a line that swept over the water as the view tilted or turned. Thre
 
 What the view has not shown yet still mirrors as the sky.
 
+## Stars in the water (2026-12-19, reworked 2026-12-21)
+
+The water mirrors last frame's image of the sky, stars included, at full strength: a calm lake at night showed every star as
+bright as the sky above it, and the far sea (Distant Horizons) showed them as round blobs, larger and whiter than the near
+water's (seen in game 2026-12-19). A real lake reflects a few per cent of a star's light and its ripples break the point up.
+The rippled mirror also made each star a handful of dots, one per facet, that rode the waves across the screen while the
+camera walked (measured 8 to 33 pixels a frame at a walk), and the TAA, which reprojects the water with its surface, drew a
+trail behind each.
+
+Keys (all live; with `starRefl` at its default 100 nothing below runs and the picture is main's):
+
+- `mcopt.shade.water.starRefl` (percent, default 100 = as released): the stars' share of the mirrored sky. 25 is the look
+  chosen in game: the stars stay visible on calm water without matching the sky above.
+- `.starReflSoft` (default on, used only below 100): the waves spread each star, keep / (1 + (|rs - rr| / 0.06)^2).
+- `.starReflFixed` (default on, used only below 100): the rippled mirror's stars are taken out entirely and each star is put
+  back once, where a flat mirror shows it (the face's own reflection direction), after the water's two temporal blends.
+  It stays where the sky is while the camera walks: trail 0 px between frames, against 8 to 33 before.
+- `mcopt.shade.taa.waterStars` (default 1, used only below starRefl 100, at night in the overworld): where a bright point
+  sits on a water top, the TAA also reads the history where a point at infinity was, as for the sky, and keeps the one nearer
+  this frame. The water is known by its height: a source's top lies 8/9 up its block, found on the nearest depth sample's own
+  ray (the scene's alpha has no code left for it); on Distant Horizons' sea, by the LOD's height at y 63. It rides in
+  TaaParams `leafCam.w` as + 16 (`taa.metal taaLeafW` / `taaWaterStars`), so the leaves keep the rest. 2 = by day too, only
+  to time it.
+
+How a star is found, in steps that each run only for the pixels the one before lets through:
+
+1. the caller compares the mirrored pixel with `shadeStarGate`: 1.3 times the plain sky's brightest colour this frame, packed
+   by `ShadeFrame.pack` in `horizon[7].w` (found in the shader from the uniforms, by every pixel, it cost 0.04 ms on a lake at
+   4K). Most of a night sky stops here.
+2. a point: brighter by 1.15 than last frame's image 4 px to either side (a cloud's lit edge, the moon's glow and land are
+   not).
+3. the catalogue: `shade_m2.metal shadeStarsSeen` draws the sky's own stars toward that direction, so only stars are cut, not
+   a lit window on far land or a spark.
+
+Written as one inlined function, the compiler flattened the three steps and every mirrored sky pixel paid both reads and the
+catalogue: 0.27 ms on a lake at 4K, against 0.04 ms as separate `noinline` steps. The far sea makes all its star calls through
+one `noinline` function (`dh_terrain.fs.metal dhWaterStar`): a second call site slowed every far pixel by 0.19 ms, star or
+not, though one pixel in a thousand took it. The flat star is not read where the water returns under 1.25 % of a star
+(Fresnel times the percent; looking down into the water), and on the far sea only past twice the gate (the star's core).
+
+Cost, M1 Max, output 3840x2036 at render 75 %, still camera, night, starRefl 25 against 100 in one run, alternated, 8 rounds,
+frame interval:
+
+| Scene | Cost |
+|---|---|
+| lake (water about half the picture) | +0.109 ms |
+| far-sea panorama (Distant Horizons' sea to the horizon) | +0.316 ms (near water about 0.11, the far sea's read about 0.06, the rest star pixels entering the call) |
+| the TAA rule alone, forced by day over a turning camera | +0.049 ms, +0.077 with the far sea |
+| starRefl 100 (default), any scene | 0 (the code is skipped) |
+
+Not done: Distant Horizons lakes above sea level (the TAA's LOD rule takes the sea at y 63). The walk at night was not timed
+directly (the moving bench scenes are at noon). Any small bright point missing from the depth the water reads can still be
+taken for a star where it matches the catalogue's position.
+The gate is one value for the whole sky (1.3 times its brightest colour): a faint star over a zenith much darker than a
+moonlit horizon is not looked at and keeps its full share. The steps run at night only (the share is 1 by day), and not in
+the water variants whose sky reflection leaves out the on-screen sky (Fast, the far band). In the TAA rule the history at
+infinity replaces a point's only when brighter by a quarter, so a torch's or the moon's glint on a ripple keeps its own.
+A TAA change that read the history at infinity for every bright point (`taa.pointSky`, tried 2026-12-19) removed the trails
+but could not tell water from land: it dropped the LOD holds on Distant Horizons' terraces and their flicker (#127) came back
+(seen in game 2026-12-20). The water-top test above is what it lacked.
+
 ## Known issues / next
 
 - (fixed on m2) Clouds in sky reflections and water reflecting water/glass: via `prevScene` (`ssrPrev`). The hit search

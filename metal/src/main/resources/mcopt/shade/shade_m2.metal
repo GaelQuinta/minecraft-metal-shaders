@@ -1326,6 +1326,32 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	return sky;
 }
 
+// (mcopt.shade.water.starRefl) The mirrored sky's luma (pre-exposure) above which a pixel may hold a star: 1.3 times the plain
+// sky's brightest this frame, straight up or on the horizon. ShadeFrame.pack takes it from the nine colours it packs and puts it
+// in horizon[7].w: found here from the uniforms, by every mirrored sky pixel, it cost 0.04 ms a frame on a lake at 4K.
+// 0 where nothing packed it (an offline tool's own frame): every pixel is looked at then. One value for the whole sky: a faint
+// star over a zenith darker than the brightest horizon by more than its own excess is not looked at and keeps its full share.
+static inline float shadeStarGate(constant ShadeFrame &f) {
+	return f.horizon[7].w;
+}
+
+// (mcopt.shade.water.starRefl) The stars as shadeSkyRadiance2 draws them toward dir (pre-exposure), without the Milky Way and
+// the moon's disc, for the water that mirrors them: the catalogue itself, so only stars are found (not a lit point on far land,
+// a spark or a cloud's edge in the mirrored image). atmoA: the sky LUT's alpha toward dir; widen: the spots' width times this
+// (the mirrored image is last frame's, softened by the TAA).
+static float3 shadeStarsSeen(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, float atmoA, float pixelAngle, float widen) {
+	float rain = f.weather.x;
+	float brightness = f.weather.w * (1.0 - rain);
+	if (!shadeFeature(L, SHADE_FEATURE_STARS) || L.night.x <= 0.0 || brightness <= 0.0 || dir.y <= -0.03) return float3(0.0);
+	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+	float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
+	float3 stars = shadeStars(st, dir, f, L.renderScale.x * widen, pixelAngle, night) * (0.9 * L.night.x);
+	float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, dot(dir, f.moonDirWorld.xyz));
+	float ext = atmoA * (1.0 - glare);
+	if (night < 1.0) ext = mix(exp(-0.12 * min(1.0 / max(dir.y, 0.05), 12.0)), ext, night);
+	return stars * (brightness * (1.0 - rain) * smoothstep(-0.03, 0.01, dir.y) * ext);
+}
+
 // (rainbow) The rainbow after rain (ShadeLook.user6.x: how much shows, weather.Rainbow): rgb the light the shower's drops send
 // to the eye along dir, a the share of what lies behind them that they take. The primary bow sits 42 degrees from the point
 // opposite the sun, red outside; the secondary at 52, fainter, its colours the other way round. Both a little wider than the
