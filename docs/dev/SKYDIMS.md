@@ -122,6 +122,243 @@ Open / next:
 
 Underwater keeps the M2.1 water module's treatment (it already looked right; E26 water absorption is a later polish).
 
+### Night sky additions (#174, 2026-12-21)
+
+Additions to the night sky Gael built (catalogue stars, Milky Way bake, moon). Every key is live, off by default, and the
+defaults draw the sky as released.
+
+- **Shooting stars** (`mcopt.shade.shootingStars`, 0 = off to 4 = 400 %). At 1, one meteor every 10 seconds across the clear
+  overworld sky; at 4, one every 2.5 s. The camera sees only a fraction of the sky: the first rate (one in 30 s) showed one
+  in 16 s looking up at 400 % and one in 30 to 40 s toward the horizon (seen in game 2026-12-18), so it was tripled.
+  `ShadeMeteors` treats each second of the hourly clock as a slot that may start one meteor, anywhere inside it and for
+  0.38 to 0.94 s, so only the current slot and the one before can be in flight. It works the path out from the slot alone
+  (`slotPath`): a great-circle arc 14 to 70 degrees from the zenith, mostly falling, with a round head, a tapered tail, a
+  tint and a Gaussian profile about 1.3 render pixels wide; `shade_m2.metal shadeMeteors` draws the meteors in flight from
+  the buffer described under "Meteor showers, phase 1". The streaks take the stars' brightness, twilight, lunar glare and
+  moon mask, fade at the horizon, stop in rain, and clouds and terrain cover them.
+- **Meteor showers** (`mcopt.shade.meteorShower`: off, rare = one night in twelve, often = one in four, always). A shower is
+  a whole night picked from the night's number (as the aurora's): meteors leave one point fixed among the stars, the
+  radiant, 10 degrees from the anti-sun point toward the pole of the sun's path that lies under the horizon. With the
+  path tilted 30 degrees that is 50 degrees up at midnight, lower before and after and just under the horizon at dusk
+  and dawn. Few at dusk, most at the midnight peak, few before dawn: a steady fall of about 150 a minute across the sky
+  and two or three bursts a minute (see "Meteor showers, phase 1"). With the daily weather on, 85 % of showers fall on
+  clear nights. Three more options on the Night sky page say how a shower night looks ("Meteor showers, phase 3"):
+  **Meteor colours** (100 %), **Fireballs** (Few: one a minute across the sky) and **Meteor storms** (Rare: one shower
+  night in five).
+- **Star twinkle** (`mcopt.shade.user.starTwinkle`, 100 % = as released, exactly). Below 100 it scales the released flicker, twilight's included.
+  Above 100 the stars pulse over a second or two instead, the faint ones deeply (half of them are out at any moment), and
+  about 120 big stars appear over the sky (`shadeBigStars`): a core as narrow as the pixels allow, two soft skirts, round on
+  the screen, the peak under the display's white so it reads as a point with a glow. They have their own 12-cell grid per
+  cube face with each star a quarter cell from the edges, so a pixel only evaluates its own cell's star: the first version
+  searched 2x2 cells as the catalogue does and cost 0.49 ms at 4K.
+- **Milky Way dust** (`mcopt.shade.milkyWayDust`: off, 13, 20 per cent of the band's light) and **hues**
+  (`mcopt.shade.milkyWayHues`: off, 50, 100). Both change the Milky Way bake only (`shade_post.metal
+  shade_milkyway_bake_<dust>_<hues>`, `ShadePost.milkyWay`): five layers of dark streaks at their own angles and patches
+  plus two scales of mottling, around the band's mean so it stays as bright; the hues give a warm white core, a bluish
+  grey middle and muted blue-violet ends at the released luminance. The look in use is baked when it is asked for
+  (about 40 ms of GPU on an M1 Max) and only that one is kept (a dust bake is 16 MiB: 2048x1024 instead of 1024x512); a
+  bake that fails leaves the released look.
+- **Deeper night sky** (`mcopt.shade.nightDepth`: off, 10, 20): the night sky's picture 10 or 20 % darker toward the
+  zenith, the horizon unchanged (`shadeNightDepth`; the water's looks at the plain sky take it too, so the mirror matches;
+  the clouds' sky term and the terrain's sky reflections still read the plain table). The light on the land comes from the
+  sky table, which is left alone (the terrain moved by
+  less than 0.02 of a display level in the lab, with a full moon and with none).
+
+Cost, M1 Max, the sky function alone over 3840x2160 with every pixel in the star branch (the worst case; a synthetic LUT,
+the old and the new function in one library, alternated, medians of 3 runs x 9 rounds x 25 frames): the defaults +0.010 ms
+with a picture bit-identical to main's; one meteor in flight +0.027 ms, two +0.044 ms; Star twinkle above 100 % +0.141 ms
+(the big stars). At Shooting stars 100 % a meteor is in flight 6.6 % of clear night frames (26.5 % at 400 %); the others pay
+the idle cost. Night depth (one uniform test and a multiply) and the 2048x1024 dust texture were not timed in the sky
+function after these numbers.
+
+
+### Meteor showers, phase 1 (2026-12-21)
+
+What a shower night looks like was chosen among four models, each counted, timed and filmed. The choice: **model d with
+150 births a minute outside its bursts, and the radiant 50 degrees up at midnight**. `mcopt.shade.meteorShower.model`
+(live, not in the menu) still switches to the others, for a comparison inside one run:
+
+| model | births a minute across the sky at the peak | on screen, mean / most at once (1) | a medium or large one comes into view (2) | longest with none on screen |
+|---|---|---|---|---|
+| a, the first showers: the shooting stars' slots | 35, never more than two in flight | 0.13 / 2 | 75 % / 93 % | 24.7 s |
+| b | 152 | 0.63 / 7 | 76 % / 93 % | 3.6 s |
+| c | 301 | 1.25 / 8 | 94 % / 100 % | 2.7 s |
+| d as first tried: 80 plus 2.5 bursts a minute, each 2 to 3 s of 12 to 20 births a second | 159 | 0.67 / 12 | 69 % / 91 % | 10.1 s |
+| d with 150 (the default) | 231 | 0.97 / 13 | 81 % / 96 % | 3.6 s |
+
+(1) a 16:9 view 70 degrees tall, 20 degrees up, toward the radiant. (2) share of 5 s / 10 s windows. Counted by
+`tools/shade/meteors/run.sh` (the mod's own `ShadeMeteors`, 30 minutes of a peak at 60 frames a second; clouds and
+terrain not counted), **with the radiant where it was then, 20 degrees up at midnight** (`.radiant=40`). a is too thin
+(a quarter of a minute with nothing), c fills the gaps but has no moments, d has them but its fall of 80 left gaps of
+10 s between the bursts: hence d with b's fall.
+
+The radiant. The first showers' text said 50 degrees up at midnight; it was 20 (40 degrees from the anti-sun point,
+which the sun's tilt puts 60 degrees up: the text forgot the tilt). At 20 degrees every meteor rises from one side of
+the sky and a player facing the other way sees none: a shower could pass unseen. The same counts for the default model:
+
+| radiant at midnight | 20 degrees up, toward it | 20 degrees up, away | 60 degrees up, away |
+|---|---|---|---|
+| 20 degrees up (`.radiant=40`) | 0.97 on screen | 0 | 0.12 |
+| 50 degrees up (the default, `.radiant=10`) | 0.67, most 10; a medium or large one in 69 % / 92 % of the windows; 4.8 s | 0.05; 38 % / 61 % | 0.41; 87 % / 98 % |
+
+80 degrees up (`.radiant=-40`) was filmed too with the first d: 0.27 toward it, 0.12 away, 0.46 looking up; it empties
+the view a player has most of the time.
+
+What phase 1 leaves open: in one frame a burst is still thin (3 or 4 meteors at once, though 10 to 16 streaks a second
+cross the view), because a meteor lasts under half a second. More births would not change that much. Trails that stay
+were tried for it and dropped (below); a storm night (phase 3) is the heavier sky.
+
+How it is built:
+
+- `ShadeMeteors` rebuilds the meteors in flight every frame from the hourly game clock and the night's number, with
+  nothing kept between frames: the same moment gives every player the same sky and `/tick freeze` holds it. Two
+  channels: the slots (one a second: the shooting stars and model a) and, for models b to d, the slices: each 1/32 s
+  rolls twice for a birth at a moment of its own inside the slice. A slice's meteor has a size class (68 % small, 26 %
+  medium, 6 % large) that sets how far from the radiant it starts (8-45, 20-70, 35-85 degrees), its path (short near the
+  radiant: seen head-on), its life (0.22-0.45, 0.4-0.8, 0.8-1.3 s), its light (1.2-2.6, 3-6.5, 7-14; model a's are
+  3-7) and, for the large, a wider streak.
+- The night's strength (few at dusk, most at midnight) moves during a meteor's life, so a birth is not a hard test
+  against it: a meteor comes in over 3 % of the strength (`SOFT`). `tools/shade/meteors/run.sh check` fails when one
+  switches on or off in flight; with a hard test it does (6 to 28 of 900 to 3900 meteors in 20 minutes). A meteor
+  whose streak goes wholly under the horizon in flight is left out from then on (with the radiant high they fall toward
+  it): the sky's fade at the horizon has taken it by then, and the check counts those apart (3 to 8 of the same
+  meteors).
+- The radiant moves with the sun, and a meteor that would start too low starts on the other side of the radiant
+  instead: so one whose start crossed that height in flight jumped across the sky. Rare (2 or 3 of 2200 to 3900
+  meteors in 20 minutes with the sun swinging at up to twice its speed, which the check does since phase 3), and
+  unseen until the check compared a meteor's path from one frame to the next. Now a meteor has no light when its start
+  is at that height and all of it 0.03 above or below, as a sine (`RISE`).
+- The buffer: `ShadeMeteorBuf` (5136 bytes: a count, the meteors' cones four to a `float4`, then 64 meteors of four
+  `float4`), in the frame's ring slot after ShadeFrame and ShadeLook, bound at the fragment stage's buffer(20)
+  (`mcshade.m`); `sky.fs.metal` hands it to `shadeSkyRadiance2`. The CPU has worked everything out (the path's plane,
+  the vector back from the head, the tail's length, the light at the head and its fade, the light at the tail's end, a
+  cone around the streak as it is now) and has dropped the meteors outside the view or under the horizon;
+  `shadeMeteors` pays one dot product per four meteors and pixel, and the whole evaluation only inside a cone. The two
+  `lookEm.zw` lanes are unused again.
+- Room: 64, two of them the slots' and ten the fireballs' (phase 3). A slice's meteor that would be one too many is
+  never born, decided from the births before it at the peak's rates (not tonight's strength, which would change the
+  answer during its life): none is taken away in flight. With these models the most in flight over the whole sky was
+  17, so the rule never acted; the check runs it with room for 3.
+- Other keys (live): `.rate` (births a minute outside the bursts), `.bursts` (a minute), `.burstRate` (per cent),
+  `.intensity` (per cent of the light), and for tests `.burstHold` (a burst all the time), `.strength` (holds the
+  night's strength), `.radiant`.
+
+Cost, M1 Max:
+
+- CPU: 0.1 us a frame for model a, 0.7 to 1.1 us for b to d (the tool's timing of `build`, 192 hashes a frame).
+- GPU, in game (lab run 827, 3840x2036 native, a still view 50 degrees up where the sky fills the screen, phases
+  alternated in one run, medians of three, the sky pass's own fragment time): off 2.068 ms; a shower night with no
+  meteor in flight 2.094 (the rounds differ by as much); a +0.04; b +0.06; c +0.15; a burst held all the time +0.39.
+  The whole frame (8.6 ms) moves by the same amounts within its noise of 0.1 ms.
+- GPU, the defaults at a player's view (lab run 834, same resolution, 20 degrees up toward the radiant, over land and
+  water: a 15.2 ms frame; same method, 10 s phases): the sky pass off 1.766 ms, the default shower +0.05 (three rounds:
+  +0.04 to +0.08, a round holding a burst or not), b +0.04, a burst held all the time +0.19.
+- GPU, the loop alone at 3840x2036 (a scratch copy of the skill's fragbench, with one cone test per meteor as phase 1
+  had it): about 0.045 ms for each meteor in the view, 0 with none. Tried then and not kept: the cones in an array of
+  their own (no gain), a pass of cone tests that builds a bit mask before the evaluations (a quarter dearer). Four
+  cones a test came in later (below). If a later phase puts many more on screen, draw them as their own
+  geometry instead: the cost then follows the streaks' pixels, not the sky's.
+- The Metal validation layer (`MTL_DEBUG_LAYER=1`, a short game with a burst held) reported nothing about the new
+  binding.
+
+### Meteor showers: four cones a test, and the wakes that were dropped (2026-12-21)
+
+Phase 2 tried wakes: the path of a medium or large meteor staying lit for 0.5 to 4 s after it (`.trails`, off by
+default), so that a burst would look fuller without more births. Built, measured, shown in six recordings, and
+**dropped: the look was not liked**. Do not bring them back without a new reason. What it found:
+
+- On screen at the default shower, 20 degrees up toward the radiant: 0.67 meteors on average without wakes, 0.96 with
+  them, 1.25 at twice their length. At 30 % of the streak's light a wake left the eye well before its end.
+- A wake that dies as the square of its age and gives up its light to its width shows for a third of its time only; a
+  straight fall was needed.
+- Cost: nothing that shows on an ordinary moment, but a burst's peak doubled (twice the entries on screen): a burst held
+  all the time +0.16 ms without wakes, +0.32 with them (lab run 838, 3840x2036 native, the sky pass).
+
+That peak is what brought in **four cones a test**, kept after the wakes went: the cones sit in arrays of their own,
+four meteors to a `float4`, and one dot product of four rejects a pixel for four meteors. Phase 1 had measured it and
+left it out (dearer for one meteor, the usual count then). The product's own function at 3840x2036, every pixel
+(fragbench copy): 1 meteor 0.06 -> 0.09 ms, 2: 0.10 -> 0.09, 4: 0.19 -> 0.09, 8: 0.37 -> 0.17, 16: 0.73 -> 0.35, 32:
+1.46 -> 0.69; 0 with none in both. In game the same held burst went from +0.16 to +0.10 ms (lab run 839).
+
+### Meteor showers, phase 3: colours, fireballs, storm nights (2026-12-22)
+
+Three keys, live, each an option of the Night sky page; they act on shower nights only (`mcopt.shade.meteorShower`,
+off by default), and with colour 0, no fireballs and no storms the picture is phase 1's. The defaults are the looks
+that were chosen from recordings: colours 100 %, one fireball a minute, storms on one shower night in five.
+
+- `mcopt.shade.meteorShower.colour` (per cent, 0 to 100; 100). Four meteors in five burn in one of four hues, the head
+  in one colour and the tail's end in another (`ShadeMeteors.HUES`): green to yellow-orange (30 % of the meteors),
+  teal to blue-violet (15 %), yellow-orange to red (20 %), violet to pink (15 %); the rest keep the plain warm to
+  blue-white. The small ones take 60 % of the setting, the medium 85 %. A hue is scaled up toward the light it would
+  have white, or the red and violet ones come out dim. The hues are deep on purpose: a streak is a pixel wide and near
+  the top of the tone curve, and the first set, half as deep and with a white core, came out white in the recordings.
+  Judge the colours on single frames: a picture that keeps each pixel's brightest value over a clip turns every streak
+  white.
+- `mcopt.shade.meteorShower.fireballs` (a minute across the sky at the peak, 0 to 15; 1, the menu's None / Few / Many
+  are 0 / 1 / 4). A fireball starts 40 to 85 degrees from the radiant and at least 14 degrees up, crosses a long arc
+  in 1.6 to 3 s, 3 times a large meteor's light and about as wide at the head, its tail narrowing to 40 % of that at
+  its end, with a white core. (Twice as wide and the same width all along at first: the tail read as too thick. On one
+  fireball held still at 3840x2036 the middle of the tail was 9 px across then, 7 at 70 % of that width, 5 at half, 3
+  to 4 at 35 %; half and narrowing was chosen. Next to the head it is 11 to 13 px in all of them: the glow's.) Its
+  head, after a photograph of a real one: the hue's second, hotter colour at the head and the first left behind along
+  the tail (the reverse of a meteor's), a spindle of glow half a degree wide that runs a degree back into the tail,
+  and a faint round haze that never reaches white. Two round glows came first and read as a ball on a stick: one that
+  clipped to a hard white disc 4 degrees across, then a soft one a degree wide. Between 55 and 75 % of its path it
+  flares and breaks: it goes on at half its light and 2 to 4 pieces leave the break 2 to 6 degrees to either side,
+  each for under a second. One cell of the clock (4 s) starts one at most, so two with their pieces are the most at
+  once: ten entries of the buffer are theirs (`BALL_ROOM`). In the entry a negative width marks a fireball, and the
+  fourth `float4` holds the tail's end's light and the core's.
+- `mcopt.shade.meteorShower.storm` (off, rare = one shower night in five, always; rare): on a storm night the steady
+  fall is 2.5 times the shower's, the bursts 1.6 times as many with 1.4 times the births, the fireballs 3 times as
+  many.
+
+Counted (`tools/shade/meteors/run.sh 30 d -D...`, 30 minutes at the peak):
+
+| | births a minute | in flight over the sky, mean / most | on screen 20 degrees up toward the radiant, mean / most | 3 or more on screen | fireballs a minute over the sky | CPU a frame |
+|---|---|---|---|---|---|---|
+| shower, `.fireballs=1` | 235 | 1.78 / 18 | 0.67 / 10 | 5.8 % of the time | 0.93 | 1.8 us |
+| storm, `.fireballs=1` | 552 | 4.23 / 27 | 1.57 / 14 | 19.4 % | 2.67 | 2.4 us |
+
+Where the fireballs show: they start away from the radiant and fly on away from it, so a view 20 degrees up toward
+the radiant holds next to none; at `.fireballs=1`, one enters a view 60 degrees up toward the radiant 0.43 times a
+minute, 20 degrees up away from it 0.67, 60 degrees up away 0.73.
+
+Cost, M1 Max, 3840x2036 native, the sky pass's own fragment time, phases alternated in one run, medians of three:
+
+| a player's view, 20 degrees up toward the radiant (lab run 845) | off | shower | + colours 100 % | storm with colours and fireballs | a burst held | a storm with a burst held |
+|---|---|---|---|---|---|---|
+| | 1.794 ms | +0.04 | +0.05 | +0.07 | +0.10 | +0.14 |
+
+| 60 degrees up away from the radiant, the sky filling the screen (lab run 846) | off | shower | + colours 100 % | + 15 fireballs a minute | storm with colours and fireballs |
+|---|---|---|---|---|---|
+| | 2.242 ms | +0.06 | +0.06 | +0.07 | +0.08 |
+
+The colours cost nothing that can be read (a `mix` and one more `exp2` inside the streak), a fireball in the view
+about 0.01 ms, a storm about half as much again as a shower.
+
+With the final fireball and the defaults (lab run 852, the same view 60 degrees up): off 2.225 ms; a plain shower
++0.05; the defaults (colours, one fireball a minute) +0.06; a storm night +0.08; a storm with a burst held all the
+time +0.17; 15 fireballs a minute +0.09.
+
+The ordinary shooting stars give way on a shower night (2026-12-22). They start near the zenith and fall every way,
+so across the shower's stream they read as meteors flying the wrong way: counted offline over 30 minutes with
+Shooting stars at 400 %, looking 60 degrees up away from the radiant, 305 of the 1434 streaks in the view were
+theirs and 151 of those flew sideways or upward, against none of the shower's 1129 (20 degrees up: 99 of 210, and
+none of 257). Their light now falls to nothing as the shower's strength rises over `SOFT`, evenly (a star in flight
+at a quarter, half, three quarters of it has 0.75, 0.50, 0.25 of its light), and they come back as the shower wanes.
+`mcopt.shade.meteorShower.strays` (live, not in the menu, per cent, 0) keeps a share of them. A picture of every
+streak of a 40 s recording shows it at once: each frame against the frames a second before and after, the largest
+value over the clip.
+
+Comparing two looks of a fireball: two game runs do not hold the same meteors at the same instants, and a run at 4
+fireballs a minute may show none in 50 s. Use `-Dmcbench.variantShots` groups at several times of the night with
+`.fireballs=15`, the looks as variants and one variant with `.fireballs=0`: the ticks are held, so every variant of a
+group shows the same fireball, and the difference against the variant without finds it (the aurora and lit clouds
+alone look like one).
+
+`tools/shade/meteors/run.sh check` has two storm rounds (colours, the menu's most fireballs: twelve a minute on a
+storm night), and counts a meteor that jumps to another path. The Metal validation layer reported nothing (a short
+game, a storm with a burst held).
 ## 2. Files
 
 New:

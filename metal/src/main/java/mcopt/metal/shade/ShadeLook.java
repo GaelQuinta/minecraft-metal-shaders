@@ -669,7 +669,14 @@ public final class ShadeLook {
 		float airSky = caveAir ? smooth(2f / 15f, 10f / 15f, this.eyeSky) : 1f;
 		caveAirOff = caveSun && airSky <= 0f; // (1.2.7, audit P5: ShadeVl.pack)
 		put4(b, CLOCK2, f.skyTime, airSky, caveAir ? 1f : 0f, caveSun ? airSky : 1f);
-		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features).putInt(TIER + 8, ShadeSettings.look()).putInt(TIER + 12, f.debug);
+		// (star twinkle) bits 23-29 of the feature lane: user.starTwinkle in signed steps of 5 % around 100 % (0 = as released;
+		// shade_m2.metal shadeStarTwinkle). Bit 30: (night depth) mcopt.shade.nightDepth, off as released, 10 or 20 (per cent; bit 8
+		// with it for 20). The modules that add their bits afterwards read the lane back and keep these
+		int twinkle = Math.round(Live.f(U + "starTwinkle", 1f, 0f, 4f) * 20f) - 20;
+		String depth = Live.s("mcopt.shade.nightDepth", "off");
+		int night = "20".equals(depth) ? 1 << 30 | 256 : "10".equals(depth) || "true".equals(depth) ? 1 << 30 : 0;
+		b.putInt(TIER, ShadeConfig.TIER).putInt(TIER + 4, this.features | (twinkle & 127) << 23 | night).putInt(TIER + 8, ShadeSettings.look())
+			.putInt(TIER + 12, f.debug);
 		putRows(b, GRADE_IN, this.gradeIn);
 		putRows(b, GRADE_OUT, this.gradeOut);
 		putRows(b, GRADE_IN_INV, this.gradeInInv);

@@ -17,6 +17,7 @@
 //   buffer(17)  ShadeLook, the art layer (CPU, same ring slot as ShadeFrame, + 1024 bytes)
 //   buffer(18)  ShadeGpu, GPU-written state (auto-exposure); one shared buffer, read by the next frame
 //   buffer(19)  ShadeResources, an argument buffer of texture resource IDs (mc_shade_resource), made resident on every encoder
+//   buffer(20)  ShadeMeteorBuf, the night's meteors in flight (CPU, the same ring slot; fragment stage only: the sky's)
 // and the generic pieces the post chain (mcopt.metal.shade.ShadePost) is built from: libraries, pipelines, textures, and
 // full-screen fragment passes / compute dispatches on the frame's command buffer with the globals bound.
 // Until a shadow pass provides a map, texture(16) is a 1x1x2 Depth32Float array that is never sampled (ShadeFrame says
@@ -49,6 +50,9 @@ static id<MTLSamplerState> shadowSampler;
 static id<MTLBuffer> lookBuffer;
 static uint64_t lookOffset;
 static id<MTLBuffer> gpuBuffer;
+// (shooting stars, meteor showers: mc_shade_set_meteors) ShadeMeteorBuf, in the frame's ring slot. Not retained either.
+static id<MTLBuffer> meteorBuffer;
+static uint64_t meteorOffset;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
@@ -266,6 +270,7 @@ int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
 		[r setFragmentBuffer:resourceBuffer offset:0 atIndex:19];
 		useResources(r, MTLRenderStageVertex | MTLRenderStageFragment, nil);
 	}
+	if (meteorBuffer) [r setFragmentBuffer:meteorBuffer offset:meteorOffset atIndex:20];
 	return 1;
 }
 
@@ -322,6 +327,12 @@ void mc_shade_set_m2(Ctx *ctx, id<MTLBuffer> look, uint64_t lookOff, id<MTLBuffe
 			}
 		}
 	}
+}
+
+// (shooting stars, meteor showers) ShadeMeteorBuf at buffer+off, bound at fragment buffer(20) by mc_shade_bind from now on.
+void mc_shade_set_meteors(id<MTLBuffer> buffer, uint64_t off) {
+	meteorBuffer = buffer;
+	meteorOffset = off;
 }
 
 // ShadeResources entry index = texture (nil: the dummy), in this frame's ring slot only: frames already encoded keep theirs.

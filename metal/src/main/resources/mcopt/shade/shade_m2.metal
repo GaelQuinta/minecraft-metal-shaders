@@ -1097,9 +1097,21 @@ static inline float shadeStarPulse(uint h, float phase, bool cubic) {
 	return mix(shadeHash01(h ^ uint(i)), shadeHash01(h ^ uint(i + 1.0)), t) - 0.5;
 }
 
+// (star twinkle) mcopt.shade.user.starTwinkle from the feature lane's bits 23-29 (ShadeLook.pack: signed steps of 5 % around
+// 100 %): 1 = the stars as released, exactly.
+static inline float shadeStarTwinkle(constant ShadeLook &L) { return 1.0 + 0.05 * float(int(uint(L.tier.y) << 2) >> 25); }
+
 // One fixed catalogue in star space s. Minecraft already shows faint stars before sunset, so keep their original
 // profile at dusk and dawn and blend into the night profile in the same 2x2 search as the moonlight takes over.
-static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float renderScale, float pixelAngle, float night) {
+// tw: shadeStarTwinkle. Up to 1 it scales the released flicker (a few per cent at 2 to 5 Hz: the temporal filter halves
+// it, and nothing of it shows). Above 1 the stars pulse instead, each over a second or two: the fainter ones deeply and
+// around a lower brightness, so that half of them are out at any moment and they come and go, the bright ones gently;
+// and the brightest few per cent (not just the top one) grow brighter. Their size cannot grow here: a star is only
+// sure to be found within 0.7 of a cell, a third of that in angle at a face's corner (the big ones are shadeBigStars).
+// Only the one pulse's amplitude and rate and a few constants change: what the loop's body computes is paid by every
+// pixel (a second pulse behind a test cost 0.15 ms at 4K with the control up, a colour change with the flicker 0.02 ms,
+// the distance on the sphere and a disc 0.04 ms, at any setting: docs/dev/SKYDIMS.md).
+static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float renderScale, float pixelAngle, float night, float tw) {
 	float3 a = abs(s);
 	float2 uv; uint face;
 	if (a.x >= a.y && a.x >= a.z) { uv = s.yz / a.x; face = s.x > 0.0 ? 0u : 1u; }
@@ -1120,9 +1132,16 @@ static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float ren
 		sig2 = mix(early * early, sig2, night);
 	}
 	sig2 = max(sig2, 1e-8);
+	float twMore = max(tw - 1.0, 0.0), twLook = min(twMore, 1.0);
 	float maxR2 = 9.0 * sig2;
 	float inv2Sig2 = -0.72134752 / sig2; // -0.5 * log2(e) / sig2
-	float twAmp = mix(0.16, 0.04, smoothstep(0.0, 0.75, dir.y));
+	float twHigh = smoothstep(0.0, 0.75, dir.y);
+	float twAmp = mix(0.16, 0.04, twHigh) * tw + 0.04 * twMore;
+	float twFaint = 0.9 * twMore; // by rank: the stars that show are the brighter 45 %, and the pulse is full from a third on
+	float twRate = 1.0 / (1.0 + 0.8 * twLook); // the noise's steps: 2..5 a second as released, 1.1..2.8 from 200 % (a pulse takes two or three)
+	float twDim = 0.7 * twLook;
+	float twMiddle = 0.2 * twLook; // the ranks between the brightest 3 % and the faint 60 %: a fifth dimmer, so that the bright ones stand apart
+	float twHero = 1.35 + 1.5 * twLook, twHalo = 0.025 + 0.1 * twLook, twHeroEnd = 0.014 + 0.05 * twLook;
 	uint faceSalt = shadeHash(face * 0xcb1ab31fu ^ 0x5bd1e995u);
 	float3 sum = float3(0.0);
 	for (int j = 0; j < 4; j++) {
@@ -1146,7 +1165,7 @@ static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float ren
 		float3 color = shadeBlackbody(kelvin);
 		float early = 1.0;
 		if (night < 1.0) {
-			early += 0.35 * min(1.0 / max(dir.y, 0.05), 4.0) * shadeStarPulse(h, f.time.y * 7.0 + phase, false);
+			early += 0.35 * min(tw, 1.0) * min(1.0 / max(dir.y, 0.05), 4.0) * shadeStarPulse(h, f.time.y * 7.0 + phase, false); // (twilight's flicker: Star twinkle below 100 % scales it too)
 			if (night <= 0.0) {
 				sum += color * (flux * early * exp2(r2 * inv2Sig2));
 				continue;
@@ -1154,15 +1173,143 @@ static float3 shadeStars(float3 s, float3 dir, constant ShadeFrame &f, float ren
 		}
 		// Rank is uniform before the magnitude curve. Lift the middle, reserving 3x and a faint, twice-as-wide
 		// halo for the brightest ~1%. Keep both Gaussians inside the existing search radius.
-		float hero = night * (1.0 - smoothstep(0.006, 0.014, rank));
-		flux *= 1.0 + 0.65 * night * (1.0 - smoothstep(0.45, 0.86, rank)) + 1.35 * hero;
+		float hero = night * (1.0 - smoothstep(0.006, twHeroEnd, rank));
+		flux *= 1.0 + 0.65 * night * (1.0 - smoothstep(0.45, 0.86, rank)) + twHero * hero;
+		flux *= 1.0 - twMiddle * smoothstep(0.004, 0.03, rank) * (1.0 - smoothstep(0.2, 0.4, rank));
 		float falloff = r2 * inv2Sig2;
-		float spot = exp2(falloff) + 0.025 * hero * exp2(0.25 * falloff);
-		float rate = 2.0 + 0.2 * float(h & 15u); // 2..5 Hz, independent of brightness
-		float twinkle = 1.0 + 2.0 * twAmp * shadeStarPulse(h, f.time.y * rate + phase, true);
+		float spot = exp2(falloff) + twHalo * hero * exp2(0.25 * falloff);
+		float rate = (2.0 + 0.2 * float(h & 15u)) * twRate; // 2..5 Hz as released
+		float pulse = shadeStarPulse(h, f.time.y * rate + phase, true);
+		float fainter = saturate(3.0 * rank);
+		float twinkle = max(1.0 - twDim * fainter + 2.0 * (twAmp + twFaint * fainter) * pulse, 0.0);
 		sum += color * (flux * mix(early, twinkle, night) * spot);
 	}
 	return sum;
+}
+
+// (star twinkle) The big stars of a raised Star twinkle: about 120 over the whole sky, each a point of light as a lens
+// shows it: a core as narrow as the pixels allow (never under 0.054 degrees, three pixels across at 4K), a soft skirt
+// around it (0.16 degrees, 6 % of the core's light per pixel) and a wider, fainter one (0.29 degrees, 2 %), faded out by
+// 0.7 degrees. Round on the screen wherever they are (on the sphere a spot is an oval at the screen's corners, 1.5 to 1
+// at a field of view of 70). The core's peak stays under the display's white, so the star reads as a point with a glow
+// and not as a disc: the first version (a disc with a hard edge, its peak 2 to 5 times over white, three in eight with a
+// streak level with the screen) read as flat discs, diamonds and "a small Saturn". Measured on 25 of them, the world
+// drawn at 1440p and shown at 4K (lab 644): 7.2 x 5.9 px at half height and a peak at level 223 then, 5.0 x 4.8 px
+// and 171 now.
+// They have a grid of their own, 12 cells to a cube face, because the catalogue's cells are too small for a skirt
+// (shadeStars). A star keeps a quarter of a cell from its cell's edges, more than the skirt reaches even at a face's
+// corner, so a pixel only ever sees the star of its own cell: one star's arithmetic for each pixel, and no search (the
+// first version searched 2x2 cells as the catalogue does and cost 0.49 ms at 4K, all four being paid).
+// s: the pixel in star space; ahead: the camera's axis there; look: 0..1 with the setting from 100 % to 200 %.
+static float3 shadeBigStars(float3 s, float3 ahead, constant ShadeFrame &f, float pixelAngle, float night, float look) {
+	// the face's own frame, x out of the face
+	float3 a = abs(s);
+	float3 sl, al; uint face;
+	if (a.x >= a.y && a.x >= a.z) { sl = s; al = ahead; face = 0u; }
+	else if (a.y >= a.z) { sl = s.yxz; al = ahead.yxz; face = 2u; }
+	else { sl = s.zxy; al = ahead.zxy; face = 4u; }
+	if (sl.x < 0.0) { sl.x = -sl.x; al.x = -al.x; face += 1u; }
+	const float N = 12.0;
+	float2 c = min(floor((sl.yz / sl.x * 0.5 + 0.5) * N), N - 1.0);
+	uint h = shadeHash((uint(c.x) + uint(c.y) * 12u + face * 144u) * 0x8da6b343u ^ 0x3c6ef372u);
+	if ((h & 127u) > 17u) return float3(0.0); // 14 cells in a hundred hold a star
+	float2 q = (c + 0.25 + float2(float(h >> 24), float((h >> 16) & 255u)) * (0.5 / 255.0)) * (2.0 / N) - 1.0;
+	float3 d = sl - float3(1.0, q) * rsqrt(1.0 + dot(q, q));
+	// the step from the star on the screen, in the angle of a pixel at the screen's middle: a perspective stretches
+	// it by 1 / cos across the line to the middle and by 1 / cos^2 along it
+	float invCos = 1.0 / max(dot(sl, al), 0.05);
+	float deep = dot(d, al) * invCos;
+	float d2 = (dot(d, d) + deep * deep) * invCos * invCos;
+	const float reach = 0.0122; // 0.7 degrees
+	if (d2 > reach * reach) return float3(0.0);
+	// one hash feeds everything: its fields overlap the position's, which nobody can tell
+	float size = float((h >> 20) & 255u) * (1.0 / 255.0);
+	float core = max(0.00095, pixelAngle);
+	const float inner = 0.0028, outer = 0.0050;
+	float spot = exp2(d2 * (-0.72134752 / (core * core))) + 0.06 * exp2(d2 * (-0.72134752 / (inner * inner))) + 0.02 * exp2(d2 * (-0.72134752 / (outer * outer)));
+	float window = saturate(1.0 - d2 * (1.0 / (reach * reach)));
+	float pulse = shadeStarPulse(h, f.time.y * (0.9 + 0.1 * float((h >> 11) & 7u)) + float((h >> 12) & 255u) * 0.25, true);
+	float pick = float((h >> 18) & 255u) * (1.0 / 255.0);
+	float3 color = mix(float3(1.0, 0.82, 0.62), float3(0.72, 0.84, 1.0), pick); // warm to blue-white, near 4500 K to 12000 K
+	return color * ((0.7 + 1.6 * size) * spot * (window * window) * (1.0 + 0.5 * pulse) * (look * night * night));
+}
+
+// (shooting stars, meteor showers) The meteors in flight this frame, worked out by ShadeMeteors (its frame() writes this
+// buffer: the sky's fragment buffer(20), in the frame's ring slot) and already culled to the view: count.x of them.
+struct ShadeMeteor {
+	float4 side;  // xyz the unit normal of the path's plane (world), w the streak's width in pixels (negative: a fireball)
+	float4 back;  // xyz the unit vector pointing back from the head along the path, w the tail's length
+	float4 light; // rgb the light at the head (colour and brightness), w its fade in and out now
+	float4 ext;   // rgb the light at the tail's end, w the white core's
+};
+#define SHADE_METEORS 64 // ShadeMeteors.CAPACITY
+struct ShadeMeteorBuf {
+	int4 count;
+	// a cone around each meteor, four meteors to a float4: the axes' x, y, z and the cosines (the rest of the last four
+	// in use: cosines no direction reaches)
+	float4 coneX[SHADE_METEORS / 4];
+	float4 coneY[SHADE_METEORS / 4];
+	float4 coneZ[SHADE_METEORS / 4];
+	float4 coneW[SHADE_METEORS / 4];
+	ShadeMeteor m[SHADE_METEORS];
+};
+
+// One meteor toward dir, a direction inside its cone: a short arc of a great circle, a round cap in front of the head
+// and a tail that tapers toward where it came from, its colour running from the head's to the tail's end's, with a
+// white core half as wide down its middle; around a fireball's head, a spindle of glow half a degree wide that runs
+// a degree back along the tail, and a faint haze.
+static inline float3 shadeMeteor(float3 dir, float pixelAngle, constant ShadeMeteor &m) {
+	float4 side = m.side, back4 = m.back, light = m.light, ext = m.ext;
+	float off = dot(dir, side.xyz);
+	float back = dot(dir, back4.xyz);
+	float width = abs(side.w) * pixelAngle;
+	// a fireball's tail narrows toward its end, to 40 % of its width
+	if (side.w < 0.0) width *= 1.0 - 0.6 * saturate(back / back4.w);
+	float across = off / width;
+	float3 c = float3(0.0);
+	if (abs(across) <= 3.5 && back >= -3.5 * width && back < back4.w) {
+		float cap = min(back, 0.0) / width;
+		float along = saturate(back / back4.w);
+		float trail = (1.0 - along) * (1.0 - along);
+		float g = across * across + cap * cap;
+		c = mix(light.rgb, ext.rgb, along) * (exp2(-0.72134752 * g) * trail) + ext.w * (exp2(-2.88539008 * g) * trail * trail);
+	}
+	// (a round glow read as a ball on a stick: 0.12 and -5000 drew a hard white one 4 degrees wide, 0.05 and -12000 a
+	// soft one a degree wide. As in photographs of fireballs now: a spindle along the path, half a degree wide, a little
+	// longer than wide in front of the head and four times as long behind it, so that the head runs into the tail; and
+	// a faint round haze around it, which never reaches white)
+	if (side.w < 0.0) {
+		float along = back > 0.0 ? back * 0.25 : back * 0.6;
+		float d = off * off + back * back;
+		c += light.rgb * (0.05 * exp2((off * off + along * along) * -48000.0) + 0.006 * exp2(d * -6000.0));
+	}
+	return c * light.w;
+}
+
+// The meteors toward dir (count.x > 0). Four dot products at once reject the pixels away from four meteors: a test per
+// meteor cost twice as much from four of them up (a burst, a storm).
+static float3 shadeMeteors(float3 dir, float pixelAngle, constant ShadeMeteorBuf &M) {
+	float3 sum = float3(0.0);
+	int n = min(M.count.x, SHADE_METEORS);
+	int g = 0;
+	do {
+		bool4 hit = M.coneX[g] * dir.x + M.coneY[g] * dir.y + M.coneZ[g] * dir.z >= M.coneW[g];
+		if (any(hit)) {
+			for (int k = 0; k < 4; k++) if (hit[k]) sum += shadeMeteor(dir, pixelAngle, M.m[g * 4 + k]);
+		}
+		g++;
+	} while (g * 4 < n);
+	return sum * smoothstep(0.0, 0.16, dir.y);
+}
+
+// (night depth) mcopt.shade.nightDepth: the night sky's picture a tenth darker toward the zenith (a fifth with
+// mcopt.shade.nightDepth=20), the horizon as it was; 1 with the key off. shadeSkyRadiance2 draws it, and the water's own
+// looks at the plain sky take it too (water.metal shadeWaterSkySeen, shadeWaterSkyRefl), so that the mirror matches the
+// sky. The light on the land comes from the sky's table, which is left alone (the terrain's level did not move by 0.02 of
+// a display level in the lab, with a full moon and with none).
+static inline float shadeNightDepth(float3 dir, constant ShadeFrame &f, constant ShadeLook &L) {
+	if ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH) == 0) return 1.0;
+	return 1.0 - ((L.tier.y & SHADE_FEATURE_NIGHT_DEPTH_2) != 0 ? 0.2 : 0.1) * smoothstep(0.05, 0.80, dir.y) * smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 }
 
 // The Milky Way, baked into ShadeResources.milkyWay (equirectangular in galactic longitude/latitude; shade_post.metal's
@@ -1236,11 +1383,13 @@ static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler
 
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
+// M: the night's meteors in flight.
 static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f, constant ShadeLook &L,
-                                texture2d<half> milkyWay, float pixelAngle) {
+                                texture2d<half> milkyWay, float pixelAngle, constant ShadeMeteorBuf &M) {
 	if (shadeDev(f, SHADE_DEV_FLAT_SKY)) return float3(0.3, 0.5, 0.8);
 	float4 atmosphere = shadeSkyLookupRGBA(dir, lut, s, f);
 	float3 sky = atmosphere.rgb;
+	sky *= shadeNightDepth(dir, f, L); // (night depth)
 	float rain = f.weather.x;
 	float above = smoothstep(-0.03, 0.01, dir.y);
 	// sun: disc + aureole
@@ -1292,7 +1441,18 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		if (brightness > 0.0) {
 			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
-			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
+			if (L.night.x > 0.0) {
+				float twinkle = shadeStarTwinkle(L);
+				behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night, twinkle);
+				if (twinkle > 1.0) {
+					// the view's axis in the stars' frame: the big stars are drawn round on the screen
+					float3 ahead = normalize(float3(f.viewProj[0][3], f.viewProj[1][3], f.viewProj[2][3]));
+					ahead = float3(dot(L.celestial[0].xyz, ahead), dot(L.celestial[1].xyz, ahead), dot(L.celestial[2].xyz, ahead));
+					behind += shadeBigStars(st, ahead, f, pixelAngle, night, min(twinkle - 1.0, 1.0));
+				}
+				if (M.count.x > 0) behind += shadeMeteors(dir, pixelAngle, M);
+				behind *= 0.9 * L.night.x;
+			}
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
 			// Lunar glare fades with the phase. Keep the existing weather fade and twilight extinction.
 			float glare = 0.85 * f.moonDirWorld.w * smoothstep(0.94, 0.999, cm);
