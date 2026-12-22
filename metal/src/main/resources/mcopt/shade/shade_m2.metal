@@ -1234,52 +1234,72 @@ static float3 shadeBigStars(float3 s, float3 ahead, constant ShadeFrame &f, floa
 	return color * ((0.7 + 1.6 * size) * spot * (window * window) * (1.0 + 0.5 * pulse) * (look * night * night));
 }
 
-// A meteor: a short great-circle arc in world space. ShadeLook has already culled the idle slots for the whole frame
-// (ShadeMeteors.event: the slot's number plus the meteor's progress).
-// A shooting star starts 14 to 70 degrees from the zenith and mostly falls, a little sideways. (meteor showers) A shower's
-// (slots from 4096: ShadeMeteors.SHOWER_SLOT) starts as far from the radiant, a point fixed among the stars (40 degrees from
-// the point opposite the sun, toward the pole of its path: 50 degrees up at midnight), and flies straight away from it,
-// shorter the nearer it starts (seen more head-on). One path for both, around the zenith or around the radiant: as two
-// branches, or two functions the caller chose from, the compiler ran both for every pixel, twice a meteor's cost.
-static float3 shadeShootingStar(float3 dir, float pixelAngle, float eventTime, constant ShadeLook &L) {
-	uint slot = uint(eventTime);
-	float t = fract(eventTime);
-	uint h = shadeHash(slot ^ 0xb5297a4du);
-	bool shower = slot >= 4096u;
-	float3 radiant = 0.6427876 * L.celestial[2].xyz - 0.7660444 * L.celestial[0].xyz;
-	float3 pole = shower ? radiant : float3(0.0, 1.0, 0.0);
-	float3 u = shower ? L.celestial[1].xyz : float3(1.0, 0.0, 0.0);
-	float3 v = shower ? cross(radiant, L.celestial[1].xyz) : float3(0.0, 0.0, 1.0);
-	float c, s = sincos(float(h & 65535u) * (6.2831853 / 65536.0), c);
-	float y = 0.34 + float((h >> 16) & 255u) * (0.63 / 255.0); // the cosine of the start's distance from the pole
-	float r = sqrt(1.0 - y * y);
-	float3 ring = u * c + v * s;
-	if (pole.y * y + ring.y * r < 0.2) ring = -ring; // (a shower's only) under the horizon: the other side of the radiant
-	float3 start = pole * y + ring * r;
-	if (dot(dir, start) < 0.92) return float3(0.0);
+// (shooting stars, meteor showers) The meteors in flight this frame, worked out by ShadeMeteors (its frame() writes this
+// buffer: the sky's fragment buffer(20), in the frame's ring slot) and already culled to the view: count.x of them.
+struct ShadeMeteor {
+	float4 side;  // xyz the unit normal of the path's plane (world), w the streak's width in pixels (negative: a fireball)
+	float4 back;  // xyz the unit vector pointing back from the head along the path, w the tail's length
+	float4 light; // rgb the light at the head (colour and brightness), w its fade in and out now
+	float4 ext;   // rgb the light at the tail's end, w the white core's
+};
+#define SHADE_METEORS 64 // ShadeMeteors.CAPACITY
+struct ShadeMeteorBuf {
+	int4 count;
+	// a cone around each meteor, four meteors to a float4: the axes' x, y, z and the cosines (the rest of the last four
+	// in use: cosines no direction reaches)
+	float4 coneX[SHADE_METEORS / 4];
+	float4 coneY[SHADE_METEORS / 4];
+	float4 coneZ[SHADE_METEORS / 4];
+	float4 coneW[SHADE_METEORS / 4];
+	ShadeMeteor m[SHADE_METEORS];
+};
 
-	// away from the pole (ring * y - pole * r: down, for a shooting star) and sideways
-	float drop = shower ? 1.0 : 0.25 + float(h >> 25) * (0.65 / 127.0);
-	float lateral = sqrt(1.0 - drop * drop);
-	float3 travel = (ring * y - pole * r) * drop + cross(pole, ring) * ((h & 0x1000000u) ? lateral : -lateral);
-	float width = 0.55 * pixelAngle;
-	float across = dot(dir, cross(start, travel)) / width;
-	if (abs(across) > 3.5) return float3(0.0);
+// One meteor toward dir, a direction inside its cone: a short arc of a great circle, a round cap in front of the head
+// and a tail that tapers toward where it came from, its colour running from the head's to the tail's end's, with a
+// white core half as wide down its middle; around a fireball's head, a spindle of glow half a degree wide that runs
+// a degree back along the tail, and a faint haze.
+static inline float3 shadeMeteor(float3 dir, float pixelAngle, constant ShadeMeteor &m) {
+	float4 side = m.side, back4 = m.back, light = m.light, ext = m.ext;
+	float off = dot(dir, side.xyz);
+	float back = dot(dir, back4.xyz);
+	float width = abs(side.w) * pixelAngle;
+	// a fireball's tail narrows toward its end, to 40 % of its width
+	if (side.w < 0.0) width *= 1.0 - 0.6 * saturate(back / back4.w);
+	float across = off / width;
+	float3 c = float3(0.0);
+	if (abs(across) <= 3.5 && back >= -3.5 * width && back < back4.w) {
+		float cap = min(back, 0.0) / width;
+		float along = saturate(back / back4.w);
+		float trail = (1.0 - along) * (1.0 - along);
+		float g = across * across + cap * cap;
+		c = mix(light.rgb, ext.rgb, along) * (exp2(-0.72134752 * g) * trail) + ext.w * (exp2(-2.88539008 * g) * trail * trail);
+	}
+	// (a round glow read as a ball on a stick: 0.12 and -5000 drew a hard white one 4 degrees wide, 0.05 and -12000 a
+	// soft one a degree wide. As in photographs of fireballs now: a spindle along the path, half a degree wide, a little
+	// longer than wide in front of the head and four times as long behind it, so that the head runs into the tail; and
+	// a faint round haze around it, which never reaches white)
+	if (side.w < 0.0) {
+		float along = back > 0.0 ? back * 0.25 : back * 0.6;
+		float d = off * off + back * back;
+		c += light.rgb * (0.05 * exp2((off * off + along * along) * -48000.0) + 0.006 * exp2(d * -6000.0));
+	}
+	return c * light.w;
+}
 
-	uint k = shadeHash(h);
-	float length = (0.17 + float(k & 255u) * (0.20 / 255.0)) * (shower ? 0.4 + 0.6 * r : 1.0);
-	float advance = t * length;
-	// Project onto the tangent pointing back from the head. A round cap in front and a taper toward the start.
-	float back = dot(dir, advance * start - travel) * rsqrt(1.0 + advance * advance);
-	float tail = length * min(t, 0.40);
-	if (back < -3.5 * width || back >= tail) return float3(0.0);
-	float cap = min(back, 0.0) / width;
-	float profile = exp2(-0.72134752 * (across * across + cap * cap));
-	float trail = 1.0 - saturate(back / tail);
-	float light = (3.0 + float((k >> 8) & 255u) * (4.0 / 255.0)) * trail * trail;
-	light *= smoothstep(0.0, 0.12, t) * (1.0 - smoothstep(0.68, 1.0, t)) * smoothstep(0.0, 0.16, dir.y);
-	float3 tint = mix(float3(1.0, 0.94, 0.85), float3(0.81, 0.91, 1.0), float(k >> 16) / 65535.0);
-	return tint * (profile * light);
+// The meteors toward dir (count.x > 0). Four dot products at once reject the pixels away from four meteors: a test per
+// meteor cost twice as much from four of them up (a burst, a storm).
+static float3 shadeMeteors(float3 dir, float pixelAngle, constant ShadeMeteorBuf &M) {
+	float3 sum = float3(0.0);
+	int n = min(M.count.x, SHADE_METEORS);
+	int g = 0;
+	do {
+		bool4 hit = M.coneX[g] * dir.x + M.coneY[g] * dir.y + M.coneZ[g] * dir.z >= M.coneW[g];
+		if (any(hit)) {
+			for (int k = 0; k < 4; k++) if (hit[k]) sum += shadeMeteor(dir, pixelAngle, M.m[g * 4 + k]);
+		}
+		g++;
+	} while (g * 4 < n);
+	return sum * smoothstep(0.0, 0.16, dir.y);
 }
 
 // (night depth) mcopt.shade.nightDepth: the night sky's picture a tenth darker toward the zenith (a fifth with
@@ -1363,8 +1383,9 @@ static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler
 
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
+// M: the night's meteors in flight.
 static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f, constant ShadeLook &L,
-                                texture2d<half> milkyWay, float pixelAngle) {
+                                texture2d<half> milkyWay, float pixelAngle, constant ShadeMeteorBuf &M) {
 	if (shadeDev(f, SHADE_DEV_FLAT_SKY)) return float3(0.3, 0.5, 0.8);
 	float4 atmosphere = shadeSkyLookupRGBA(dir, lut, s, f);
 	float3 sky = atmosphere.rgb;
@@ -1429,8 +1450,7 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 					ahead = float3(dot(L.celestial[0].xyz, ahead), dot(L.celestial[1].xyz, ahead), dot(L.celestial[2].xyz, ahead));
 					behind += shadeBigStars(st, ahead, f, pixelAngle, night, min(twinkle - 1.0, 1.0));
 				}
-				if (L.lookEm.z > 0.0) behind += shadeShootingStar(dir, pixelAngle, L.lookEm.z, L);
-				if (L.lookEm.w > 0.0) behind += shadeShootingStar(dir, pixelAngle, L.lookEm.w, L);
+				if (M.count.x > 0) behind += shadeMeteors(dir, pixelAngle, M);
 				behind *= 0.9 * L.night.x;
 			}
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
