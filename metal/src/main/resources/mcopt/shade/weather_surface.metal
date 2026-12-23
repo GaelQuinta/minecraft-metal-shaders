@@ -516,7 +516,7 @@ static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &
 	float2 q = float2(dot(r, cross(up, md)), dot(r, up)) / sin(rm);
 	if (dot(q, q) >= 1.0) return float3(0.0);
 	float cover = smoothstep(-0.02, 0.02, md.y) * (1.0 - smoothstep(0.9, 1.0, length(q)));
-	return shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05) * (0.9 * (1.0 - 0.85 * f.weather.x) * cover);
+	return shadeMoonDiscColour(shadeMoonDisc(q, md, up, L.night.w), q, f) * (0.9 * (1.0 - 0.85 * f.weather.x) * cover);
 }
 
 // The sky in reflected direction r: the atmosphere LUT, or last frame's rendered sky where r lands on screen and the history

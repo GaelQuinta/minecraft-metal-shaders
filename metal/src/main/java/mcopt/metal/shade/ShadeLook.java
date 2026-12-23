@@ -534,10 +534,10 @@ public final class ShadeLook {
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
 		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
 		boolean ownMoon = ownMoon();
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize * ShadeBloodMoon.size() : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
-		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
+		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f) * ShadeBloodMoon.glow());
 		// (rainbow) x how much of the bow shows this frame: the weather's (after rain, weather.Rainbow) times user.rainbow (live).
 		// yz the sun it stands opposite of, along the sun's path (x along the world's x, y up the path): the one it formed under,
 		// not this frame's (weather.Rainbow). w the eye's reach under the clouds: the shower's near edge is
