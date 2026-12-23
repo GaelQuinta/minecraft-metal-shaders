@@ -12,6 +12,8 @@ default, and every setting is live. The occlusion comes from CORTAO, a screen-sp
 | `mcopt.shade.ao.strength` | `1` | 0–2, shown as 0–200%. The reader raises visibility to the power 2 × strength. Zero skips the effect |
 | `mcopt.shade.ao.quality` | `normal` | `low`, `normal` or `high`: 4, 6 or 12 depth samples a pixel, 32 rays each |
 | `mcopt.shade.ao.blockLight` | `0.5` | 0–1: how much of the block (torch) light the occlusion also darkens. Half by default: the full share looked right next to torches too, and the effect as a whole is off by default |
+| `mcopt.shade.ao.contact` | `false` | Contact shadows (below). Needs the AO or the bounce light on |
+| `mcopt.shade.ao.contact.strength` | `1` | 0–1, no menu entry |
 | `mcopt.shade.ao.debug` | `false` | Shows the visibility buffer as the image (no menu entry) |
 
 ## One frame
@@ -200,6 +202,43 @@ For the picture, use the seam and water poses in [DH.md](DH.md) with `mcopt.shad
 then compare AO off/on and `mcopt.shade.ao.debug=true` in one run. Look for a light or dark band following the last
 chunks, especially as grass and cutouts change mesh. The log text `from opaque depth + DH` confirms capture.
 
+## Contact shadows (`contact.metal`)
+
+The sun shadow map's texels are too coarse for the feet of grass and flowers, rails or buttons. With
+`mcopt.shade.ao.contact` a short march toward the sun or moon runs over the surfaces the CORTAO prepass has just packed,
+in the same compute encoder. The next frame's terrain (chunks and DH's opaque LODs) multiplies the result into the shadow
+map's, through `shadeAoLight` and its depth test. It shades terrain only: entities and water do not receive it.
+
+- **March**: 0.6 blocks, an occluder at most 0.3 blocks thick, one sample per 4 half-resolution texels and at most 48. The first
+  hit is bisected four times. The shadow is full at the foot and fades with the occluder's distance, so its tip melts into the
+  shadow map's softer edge. It fades out at 24–48 blocks. Close to the camera, where 0.6 blocks cover more than 192 texels, the
+  reach shortens instead of the gap growing.
+- **Filter**: a 3 × 3 tent over the texels at the receiver's depth. Both textures are R8 at half resolution.
+- **No history.** The reprojection does not know how a plant sways, so an accumulated edge left one copy of itself per frame
+  on moving grass. The march has no per-frame noise either, so there is nothing to accumulate.
+- **Slots**: `ShadeResources` 19. Entries are read by offset, so 18 keeps a placeholder without SSGI. `dimTint.z` carries the
+  block light's share plus twice the strength in percent.
+- A failure to build it switches off the contact shadows alone.
+
+Found on the way:
+
+- 24 samples over the full reach put them tens of texels apart on a leaf next to the camera, and the shadow of a thin leaf
+  became a comb with one tooth per sample. `aocheck.m` `bladeGate` compares thin leaves with a march at a quarter of a texel:
+  13 % of the shadow's texels were wrong, 3.6 % with a gap of 4.
+- Five bits an axis leave a crossed plant's normal 4° off, so a leaf lit from behind shaded itself (1 % of its texels in
+  `backlitGate`). The own-plane test now widens with the distance from the receiver.
+- A jittered cone toward the sun, for a penumbra, showed as hatching without a history. At 0.6 blocks the sun's real penumbra
+  is about half a centimetre, so a sharp edge is close to the truth.
+- `contactGate` compares the shadow of a block with traced rays: mean error 0.039 inside it, 0 outside.
+- At night without other lights the difference was not visible in the scene tried.
+- Not looked at in the game: the step at the chunks' edge at 2–3 chunks of render distance, the only place where the fade reaches
+  the LODs.
+
+GPU cost, M1 Max, 3840 × 2036, the grove at noon, balanced, one launch, four mirrored phases each: AO and contact off 21.19,
+AO Normal 22.90, with contact shadows 23.29 ms (+0.39).
+Those launches had the own-plane test before its last change (the backlit leaf above). The final shader was timed at 2716 × 1440 in
+a build that also held other open pull requests, with the AO and the bounce light on: +0.21 ms at the grove, +0.17 ms at a lake.
+
 ## Tried and changed
 
 - The terrain reader always compiled in, with a 1×1 white texture and the key off, cost +0.040 ms (medians 9.135 /
@@ -217,7 +256,7 @@ chunks, especially as grass and cutouts change mesh. The log text `from opaque d
 `tools/shade/aocheck.sh` (also run by `tools/shade/validate.sh`) runs the shipping passes on synthetic D32F depth: an
 open plane stays at 1, an inside corner and a one-block wall darken, depth beyond the thickness limit (GTAO) or a small
 distant disk (CORTAO) stays light, a still camera changes little between frames, a translated camera follows its history
-and a depth jump restores full visibility. `aocheck.sh compare` prints the tables above. `tools/shade/own/check.sh`
+and a depth jump restores full visibility. The contact shadows have three gates of their own (above). `aocheck.sh compare` prints the tables above. `tools/shade/own/check.sh`
 builds the reader with and without a material pack.
 
 Stability, CORTAO Normal at 100%: still pairs three seconds apart in one launch, 99th / 99.9th percentile of the absolute

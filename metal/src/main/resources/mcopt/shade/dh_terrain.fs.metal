@@ -410,6 +410,9 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 		half3 receiver = water ? half3(1.0h) : albedo;
 #ifdef SHADE_AO
 		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr, viewZ);
+#ifndef SHADE_DH_TRANSLUCENT
+		shadow *= aoLight.contact; // the surfaces it marched include the LODs: no step at the chunks' edge
+#endif
 		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), p,
 			0.0h, false, aoLight.visibility, aoLight.blockVisibility
 #ifdef SHADE_SSGI

@@ -453,6 +453,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #else
 #ifdef SHADE_AO
 		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr);
+		shadow *= aoLight.contact;
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen

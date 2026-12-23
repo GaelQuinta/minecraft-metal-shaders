@@ -190,7 +190,10 @@ struct ShadeResources {
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
 #ifdef SHADE_SSGI
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#else
+	texture2d<half> ssgiUnused;  // 18 the entries are read by their offset, so this one keeps its place
 #endif
+	texture2d<half> contactPrev; // 19 R8 contact shadow, 1 = lit (contact.metal)
 #endif
 };
 
