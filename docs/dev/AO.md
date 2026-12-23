@@ -8,34 +8,37 @@ default, and every setting is live. The occlusion comes from CORTAO, a screen-sp
 
 | Property | Default | Effect |
 |---|---|---|
-| `mcopt.shade.ao` | `false` | The half-resolution pass and the terrain stage that reads it |
+| `mcopt.shade.ao` | `false` | Apply ambient visibility. Screen-space bounce light can run the same pass independently |
 | `mcopt.shade.ao.strength` | `1` | 0–2, shown as 0–200%. The reader raises visibility to the power 2 × strength. Zero skips the effect |
 | `mcopt.shade.ao.quality` | `normal` | `low`, `normal` or `high`: 4, 6 or 12 depth samples a pixel, 32 rays each |
 | `mcopt.shade.ao.blockLight` | `0.5` | 0–1: how much of the block (torch) light the occlusion also darkens. Half by default: the full share looked right next to torches too, and the effect as a whole is off by default |
+| `mcopt.shade.ao.contact` | `false` | Contact shadows (below). Needs the AO or the bounce light on |
+| `mcopt.shade.ao.contact.strength` | `1` | 0–1, no menu entry |
 | `mcopt.shade.ao.debug` | `false` | Shows the visibility buffer as the image (no menu entry) |
 
 ## One frame
 
 1. `ShadeFrameUpdater` reads the settings through `ShadeAo.requested`. `ShadeTerrain.frame` selects the opaque library
    with `ShadeMsl.AO` (bit 10, native pipeline key bit 30), prewarmed in the background like the water variants. Until it
-   is ready ordinary lighting continues. With the key off the terrain stage has no AO sample, no extra parameter and no
-   pass runs: measured +0.006 / +0.008 ms against main, within noise.
+   is ready ordinary lighting continues. With both AO and [SSGI](SSGI.md) off the terrain stage has no AO sample or
+   extra parameter and the pass does not run.
 2. `ShadePost.beginAo` publishes the previous RG16F history in `ShadeResources` slot 17 (R visibility, G linear view depth
    in blocks). `ShadeLook.bounce.w` carries the previous live width and height as two 12-bit fractions (below 2²⁴; zero =
    no history); `dimTint.y` / `dimTint.z` carry the exponent and the block-light share (`ShadeDims.pack` clears both in
    the Overworld; AO never runs elsewhere). No uniform block grew.
-3. `shade_own_fs` (`terrain_own.metal`) reprojects the camera-relative position with `ShadeFrame.prevViewProj` (camera
+3. `shadeAoLight` (`shade_m2.metal`) reprojects the camera-relative position with `ShadeFrame.prevViewProj` (camera
    translation and last frame's jitter included), takes one linear sample and accepts it inside the view at a depth error
    under 3%; otherwise visibility is 1. `shadeLit2` raises it to the exponent and multiplies sky ambient and bounce fill
    (and the block light by the `blockLight` share). Direct sun and moon, the cave floor, vanilla AO and labPBR AO keep
    their own paths.
 4. At `LevelRenderer.executeSolid` return the opaque depth is complete and water has not written it yet. `mc_shade_ao`
    stores the attachments, runs a compute prepass and one full-screen triangle, then reopens with load and restores the
-   frontend bindings.
+   frontend bindings. SSGI adds a second output to the draw and a spatial filter before reopening.
 5. `ao.metal` holds what does not depend on the method: position from depth, the normal from the shorter one-sided depth difference on each
    axis (exact on block faces), and the history: reprojection with the same depth test, new weight 0.15 (Low and Normal) or 0.12
    (High), full weight on rejection. History resets on a world change, reallocation, skipped frame, a camera jump over
-   eight blocks, a quality change, or switching the effect off. Occlusion fades out at 96–128 blocks.
+   eight blocks, a quality change, a change of depth sources or switching the effect off. Occlusion fades out at
+   96–128 blocks with vanilla depth alone.
 
 ### CORTAO (`cortao.metal`)
 
@@ -145,8 +148,96 @@ later, so the transition still needs a look on such a Mac. Keeping AO on the far
 need the near and distant receiver weights and the transition ramps from the tracing side, and AO applied only to the
 residual raster ambient: to agree with the path-tracing maintainer first.
 
-Distant Horizons has its own depth and composite modes, and moving entities have no last-frame position for the lookup,
-so neither fragment reads the buffer. Opaque entities in the native depth still occlude the terrain around them.
+Moving entities have no last-frame position for the lookup. Opaque entities in the native depth still occlude the
+terrain around them.
+
+## Distant Horizons terrain (#138)
+
+DH draws at `prepareTranslucents` HEAD, before vanilla solid. Its RGBA8 composite reaches the world colour through the
+direct copy or the bridge. Its D32 uses DH's own near/far planes and stays private. While raster AO or SSGI is active,
+`ShadePost` adds a full-size R32F attachment to `distantHorizons:TerrainRenderer`. Only the opaque pipeline writes
+vanilla clip w from the camera-relative position. The translucent pipeline preserves it, including under water.
+The first pass clears R32F. Only a nonempty opaque registry draw selects the merged prepass. Empty and
+translucent-only frames keep the vanilla prepass and 96–128 fade.
+With both off or tracing active, DH keeps the original single-colour pipeline. Only tagged opaque variants define
+`SHADE_AO` and, for bounce light, `SHADE_SSGI` before the shared prelude.
+
+If the opaque variant fails, `MetalPipeline` retries the ordinary fragment with R32F writes masked. If that fails or another
+pipeline cannot bind both attachments, the encoder reloads RGBA8 and D32 alone and restores the bindings.
+These failures disable future captures. A DH allocation or `CORTAO_DH` pipeline failure logs once and leaves
+the vanilla AO and SSGI pipelines available in the same frame.
+
+At `executeSolid` return, the same half-resolution prepass takes vanilla depth wherever solid drew over DH, otherwise
+the captured depth. This includes the four normal taps. Both meshes read one history through `shadeAoLight` and apply
+the same ambient, fill and block-light weights, including the grass lighting differences. With DH capture, both use
+`1 − loss × (1 − smoothstep(144, 224, z))` before temporal accumulation, with z in view-axis blocks. The eight-chunk
+edge stays at full strength. Keeping the 1.75-block radius and fading before the disk gets too small avoids broad
+shadows from coarse LODs. Longer render distances can put the whole seam beyond AO range.
+
+`ShadeAo` caches the prepass, AO draw, joint SSGI draw and spatial filter separately for vanilla and `CORTAO_DH`.
+The first opaque DH draw checks the depth source before lighting. A second check at `executeSolid` entry covers
+frames without a capture. A change zeros the packed history scale for both readers and resets accumulation.
+Only the prepass reads the extra texture (compute slot 2). The joint draw samples the merged surface and the
+composited scene colour. The filter uses the
+resulting RG16F depth. Bounce light keeps its 48–80 block fade, so it can reach nearby LODs but normally fades out
+before an eight-chunk boundary. Both meshes accept filtered bounce from slot 18 only within 2.5% and 0.2 blocks of
+the expected depth. DH skips the bounce lookup at 80 blocks and the visibility lookup at 224. With SSGI alone,
+`dimTint.y` is zero and visibility stays at one. Bit 21 of `AoParams.sampling.z` limits receiver work to z < 80
+in both depth modes. The prepass keeps potential emitters through 86.2 blocks for the longest ray and hit tolerance.
+
+DH water can contribute reflected sky at the depth of its bed. The short gather projects a 1.75-block disk capped
+at 48 half-resolution texels and rejects samples outside 1.75 blocks in 3D. The wider rays reach four blocks
+by default (two to six) and require a matching normal and a depth error of at most 0.2 blocks at the refined hit.
+Neither test distinguishes the water colour from the bed. For a head-on seam at 16 blocks per chunk, DH is inside
+the bounce range at four chunks or fewer. Rays can cross the seam at five chunks. At six or more it is out of reach.
+The fade uses view depth, so off-axis pixels and gaps in vanilla coverage can bring DH into range at higher settings.
+
+Known costs include separate compilation of the spatial filter for each depth source and no DH terrain prewarm.
+The first draw of a new variant can stall.
+
+`tools/shade/aocheck.sh` compares a split step at 128 blocks with a continuous one and checks the fade at 184 and 224.
+`tools/shade/ssgicheck.sh dh` compares filtered bounce with the right half of a floor and wall supplied by DH
+and checks the receiver cutoff with and without AO.
+For the picture, use the seam and water poses in [DH.md](DH.md) with `mcopt.shade.dh.debug=1` to locate the boundary,
+then compare AO off/on and `mcopt.shade.ao.debug=true` in one run. Look for a light or dark band following the last
+chunks, especially as grass and cutouts change mesh. The log text `from opaque depth + DH` confirms capture.
+
+## Contact shadows (`contact.metal`)
+
+The sun shadow map's texels are too coarse for the feet of grass and flowers, rails or buttons. With
+`mcopt.shade.ao.contact` a short march toward the sun or moon runs over the surfaces the CORTAO prepass has just packed,
+in the same compute encoder. The next frame's terrain (chunks and DH's opaque LODs) multiplies the result into the shadow
+map's, through `shadeAoLight` and its depth test. It shades terrain only: entities and water do not receive it.
+
+- **March**: 0.6 blocks, an occluder at most 0.3 blocks thick, one sample per 4 half-resolution texels and at most 48. The first
+  hit is bisected four times. The shadow is full at the foot and fades with the occluder's distance, so its tip melts into the
+  shadow map's softer edge. It fades out at 24–48 blocks. Close to the camera, where 0.6 blocks cover more than 192 texels, the
+  reach shortens instead of the gap growing.
+- **Filter**: a 3 × 3 tent over the texels at the receiver's depth. Both textures are R8 at half resolution.
+- **No history.** The reprojection does not know how a plant sways, so an accumulated edge left one copy of itself per frame
+  on moving grass. The march has no per-frame noise either, so there is nothing to accumulate.
+- **Slots**: `ShadeResources` 19. Entries are read by offset, so 18 keeps a placeholder without SSGI. `dimTint.z` carries the
+  block light's share plus twice the strength in percent.
+- A failure to build it switches off the contact shadows alone.
+
+Found on the way:
+
+- 24 samples over the full reach put them tens of texels apart on a leaf next to the camera, and the shadow of a thin leaf
+  became a comb with one tooth per sample. `aocheck.m` `bladeGate` compares thin leaves with a march at a quarter of a texel:
+  13 % of the shadow's texels were wrong, 3.6 % with a gap of 4.
+- Five bits an axis leave a crossed plant's normal 4° off, so a leaf lit from behind shaded itself (1 % of its texels in
+  `backlitGate`). The own-plane test now widens with the distance from the receiver.
+- A jittered cone toward the sun, for a penumbra, showed as hatching without a history. At 0.6 blocks the sun's real penumbra
+  is about half a centimetre, so a sharp edge is close to the truth.
+- `contactGate` compares the shadow of a block with traced rays: mean error 0.039 inside it, 0 outside.
+- At night without other lights the difference was not visible in the scene tried.
+- Not looked at in the game: the step at the chunks' edge at 2–3 chunks of render distance, the only place where the fade reaches
+  the LODs.
+
+GPU cost, M1 Max, 3840 × 2036, the grove at noon, balanced, one launch, four mirrored phases each: AO and contact off 21.19,
+AO Normal 22.90, with contact shadows 23.29 ms (+0.39).
+Those launches had the own-plane test before its last change (the backlit leaf above). The final shader was timed at 2716 × 1440 in
+a build that also held other open pull requests, with the AO and the bounce light on: +0.21 ms at the grove, +0.17 ms at a lake.
 
 ## Tried and changed
 
@@ -165,7 +256,7 @@ so neither fragment reads the buffer. Opaque entities in the native depth still 
 `tools/shade/aocheck.sh` (also run by `tools/shade/validate.sh`) runs the shipping passes on synthetic D32F depth: an
 open plane stays at 1, an inside corner and a one-block wall darken, depth beyond the thickness limit (GTAO) or a small
 distant disk (CORTAO) stays light, a still camera changes little between frames, a translated camera follows its history
-and a depth jump restores full visibility. `aocheck.sh compare` prints the tables above. `tools/shade/own/check.sh`
+and a depth jump restores full visibility. The contact shadows have three gates of their own (above). `aocheck.sh compare` prints the tables above. `tools/shade/own/check.sh`
 builds the reader with and without a material pack.
 
 Stability, CORTAO Normal at 100%: still pairs three seconds apart in one launch, 99th / 99.9th percentile of the absolute

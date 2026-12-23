@@ -21,10 +21,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import mcopt.metal.DhCompat;
+import mcopt.metal.MetalHooks;
 import mcopt.metal.MetalShaderRegistry;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.taa.TaaConfig;
 
 /**
@@ -52,7 +54,33 @@ public final class ShadeDh {
 	public static final DhCompat.Format FORMAT = LOADED ? DhCompat.format(DhCompat.version()) : DhCompat.Format.UNKNOWN;
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
-	public static final List<String> PIPELINES = List.of("distanthorizons:opaque_terrain", "distanthorizons:transparent_terrain");
+	public static final String OPAQUE = "distanthorizons:opaque_terrain";
+	public static final List<String> PIPELINES = List.of(OPAQUE, "distanthorizons:transparent_terrain");
+
+	// Both terrain passes have the same label. Only the opaque registry fragment writes the second target.
+	public static final int AO_DEPTH = ShadeRender.R32F | (1 << MetalHooks.TAG_SHIFT);
+	// Distinct PSO keys for the two readers. MetalHooks strips both tags before pipeline creation.
+	public static final int SSGI_DEPTH = ShadeRender.R32F | (2 << MetalHooks.TAG_SHIFT);
+	private static volatile boolean aoFailed;
+
+	public static boolean aoAvailable() {
+		return LIGHT && !aoFailed;
+	}
+
+	/** Stop attaching the extra target after an allocation or variant failure. */
+	public static void disableAo() {
+		aoFailed = true;
+	}
+
+	public static boolean aoTarget(int[] formats) {
+		return formats.length == 2 && formats[0] == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
+	}
+
+	/** Keep the PSO write mask and the fragment's SHADE_AO define in lockstep. */
+	public static boolean writesAo(String name, boolean registry, int[] formats) {
+		return registry && OPAQUE.equals(name) && aoTarget(formats) && aoAvailable();
+	}
+
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 

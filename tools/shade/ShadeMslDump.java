@@ -82,6 +82,8 @@ public class ShadeMslDump {
 			String prefix = sd + ShadeMsl.prelude() + (model ? "#define SHADE_DH_34\n" : "");
 			Files.writeString(out.resolve(name + ".vs.metal"), prefix + ShadeMsl.resource("dh_terrain.vs.metal"));
 			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_ao.fs.metal"), "#define SHADE_AO\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_ssgi.fs.metal"), "#define SHADE_AO\n#define SHADE_SSGI\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
 		}
