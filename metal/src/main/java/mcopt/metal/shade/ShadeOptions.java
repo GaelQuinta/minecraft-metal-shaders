@@ -836,7 +836,22 @@ public final class ShadeOptions {
 			pct("mcopt.shade.foliage.plants", "Plantas al viento", "Waving plants", "Cuánto se mecen el pasto, las flores y los cultivos. 0 = quietos.",
 				"How much grass, flowers and crops sway. 0 = still.", 0, 300, 100),
 			toggle("mcopt.shade.foliage.push", "Pasto que se aparta", "Plants make way", "El pasto y las flores se hacen a un lado cuando pasas tú o un animal.",
-				"Grass and flowers bend aside as you or a mob walk through.", true));
+				"Grass and flowers bend aside as you or a mob walk through.", true),
+			// (issue #174) the firefly bush and its fireflies (ShadeFireflies)
+			h("Luciérnagas", "Fireflies"),
+			toggle(ShadeFireflies.KEY, "Luciérnagas", "Fireflies",
+				"Las luciérnagas y los puntos de luz de su arbusto brillan en verde amarillento. No: ámbar, como iluminadas por una antorcha.",
+				"Fireflies and the points of light of their bush glow yellow green. Off: amber, as if lit by a torch.", false),
+			toggle(ShadeFireflies.KEY + ".blink", "Parpadeo", "Blinking",
+				"Cada luciérnaga se enciende y se apaga a su propio ritmo. No: luz continua, y los arbustos parpadean todos a la vez.",
+				"Each firefly lights up and goes dark at its own pace. Off: steady light, and the bushes blink all together.", true),
+			pct(ShadeFireflies.KEY + ".blinkSpeed", "Velocidad", "Speed", "Qué tan rápido se encienden y se apagan. Bajo: un vaivén lento; alto: destellos.",
+				"How fast they light up and go dark. Low: a slow swell and fade; high: flashes.", 10, 300, 30),
+			pct(ShadeFireflies.KEY + ".brightness", "Brillo", "Brightness", "Qué tan fuerte brillan.", "How brightly they glow.", 10, 100, 100),
+			num(ShadeFireflies.KEY + ".height", "Altura de vuelo", "Flight height",
+				"Hasta qué altura sobre su arbusto vuelan. 5 bloques: como en el juego, donde muchas se ven contra el cielo.",
+				"How high above their bush they fly. 5 blocks: as in the game, where many are seen against the sky.", 10, 50, () -> 20, 10,
+				ShadeOption.BLOCKS));
 
 		// Mobs that give their own light and the glow squid's look (ShadeSelfLit,
 		// shade_selflit.metal). The defaults are the module's own; a strength whose unit says nothing (the glows, the patches,

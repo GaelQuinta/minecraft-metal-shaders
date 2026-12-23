@@ -97,6 +97,8 @@ public final class ShadePbr {
 		look.lavaFlowRect(0f, 0f, 0f, 0f);
 		Identifier seaLantern = Identifier.withDefaultNamespace("block/sea_lantern");
 		look.seaLanternRect(0f, 0f, 0f, 0f);
+		Identifier fireflyBush = Identifier.withDefaultNamespace("block/firefly_bush_emissive");
+		look.fireflyBushRect(0f, 0f, 0f, 0f);
 		for (var s : a.mcopt$adSprites()) {
 			sprites.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
 				((AtlasDoubleSpriteAccess) s).mcopt$adPadding(), s.contents().width(), s.contents().height()));
@@ -104,6 +106,7 @@ public final class ShadePbr {
 			else if (s.contents().name().equals(lavaStill)) look.lavaStillRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 			else if (s.contents().name().equals(lavaFlow)) look.lavaFlowRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 			else if (s.contents().name().equals(seaLantern)) look.seaLanternRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+			else if (s.contents().name().equals(fireflyBush)) look.fireflyBushRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 		}
 		pending = new Atlas(a.mcopt$adWidth(), a.mcopt$adHeight(), a.mcopt$adMaxMip() + 1, List.copyOf(sprites));
 		attempted = false;

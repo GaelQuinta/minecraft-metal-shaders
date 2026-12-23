@@ -726,7 +726,27 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Emissive light sources: incandescent blackbody lava, hot-core warm flames/lamps, and vibrant colored torches/lanterns.
 		float lightKeep = 1.0; // (look pass) the share of the light it gets an emitter keeps (lava.look, emissive.look)
-		if (blockLight > 0.42h && sl.user0.w > 0.0) {
+		// (mcopt.shade.fireflies) the firefly bush's glowing texels. Their quads carry the plant's own light here, not the
+		// light emission of 15 the game lit them with, torch amber (OwnQuads.put, ShadeFireflies.ownLight): a texel is lit as
+		// the leaf under it is (opaque there, in the same plane), toned down to a leaf's, with its glow over that. So it
+		// fades in and out over the leaf, beside a torch and by day as in the dark, and between two blinks it is not drawn.
+		bool firefly = SO_CUTOUT_PASS && shadeFireflyBushAt(uv, sl);
+		if (firefly) {
+			float lit = shadeFireflyLit(uv, p + sf.cameraFract.xyz + fmod(sf.cameraBlock.xyz, 1024.0), sf.time.y, sl);
+			float3 own = shadeFireflyGlow(float3(shadeToLinear(half3(texel.rgb))), sl) * (lit * sl.user0.w);
+			// (nothing to show: the leaf under it shows; also with the Glowing blocks slider or the brightness at 0)
+			if (own.r + own.g + own.b <= 0.0) discard_fragment();
+			// What the light the plant gets leaves on the texel, as much as on a leaf's (the glowing texels are near white,
+			// linear 0.9, the leaf's under them 0.04 to 0.1), in the firefly's hue: under the bush's own block light, or a
+			// torch's, the pale texel came up amber for a moment before its glow covered it.
+			lightKeep = 0.06;
+			float3 hue = shadeFireflyColour(sl);
+			radiance = hue * (dot(radiance, float3(0.2126, 0.7152, 0.0722)) * lightKeep / max(dot(hue, float3(0.2126, 0.7152, 0.0722)), 0.05)) + own;
+#ifdef SO_GI_RECEIVER
+			if (gi != nullptr) gi->replaced *= lightKeep;
+#endif
+		}
+		if (blockLight > 0.42h && sl.user0.w > 0.0 && !firefly) {
 			float3 glow = float3(0.0);
 			if (blockLight > 0.92h && !SO_CUTOUT_PASS && (shadeInRect(uv, sl.lavaStill) || shadeInRect(uv, sl.lavaFlow))) {
 				if (shadeEmLook(sl, SHADE_EM_LAVA)) {

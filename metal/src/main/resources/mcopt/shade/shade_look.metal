@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1280 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1312 B + giScene/giControl with PTGI + pbrSsr with the PBR SSR = ShadeLook.SIZE)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -120,18 +120,22 @@ struct ShadeLook {
 	float4 lavaFlow;       // 1232 block/lava_flow atlas UV bounds (u0, v0, u1, v1)
 	float4 lookEm;         // 1248 x the glowing blocks' look bits (ShadeLook.emissiveLook; shade_m2.metal shadeEmLook), y grade.hueKeep
 	float4 seaLantern;     // 1264 block/sea_lantern atlas sprite (u0, v0, u1, v1; 0 = not found)
+	float4 fireflyBush;    // 1280 block/firefly_bush_emissive atlas sprite (u0, v0, u1, v1; 0 = not found, or mcopt.shade.fireflies off)
+	float4 fireflyLook;    // 1296 x the fireflies' colour (sRGB, a byte each: r + 256 g + 65536 b), y a byte each: their brightness,
+	                       //      the share of its cycle a bush's texel is lit in x 510 (0 = no blink in the shader), z the cycles'
+	                       //      speed (1 = 2.5 to 5 s) (ShadeFireflies)
 #ifdef MCOPT_GI
-	float4 giScene;       // 1280 camera-relative scene origin, width in blocks (0 before publication)
-	float4 giControl;     // 1296 x = entity receivers, z = pixel capture active, w = replacing baked block light
+	float4 giScene;       // 1312 camera-relative scene origin, width in blocks (0 before publication)
+	float4 giControl;     // 1328 x = entity receivers, z = pixel capture active, w = replacing baked block light
 #endif
 #ifdef SHADE_PBR_SSR
 #ifndef MCOPT_GI
-	float4 _ssrPad[2];    // 1280 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1312 either way
+	float4 _ssrPad[2];    // 1312 where giScene / giControl sit with MCOPT_GI: keeps pbrSsr at 1344 either way
 #endif
 	// (2.1 PBR SSR, pbr_ssr.metal; all 0 without the module compiled in) labPBR screen-space reflections: x strength (0 = off), y the
 	// gate on F x gloss x specular below which the march is skipped (0.05), z the roughness cut-off (labPBR (1 - smoothness)^2)
 	// beyond which the screen contributes nothing (0.55), w the blur scale: the reflection lobe's tangent per unit roughness (1)
-	float4 pbrSsr;        // 1312 (only in the SSR-compiled terrain variants; every other struct ends where it did)
+	float4 pbrSsr;        // 1344 (only in the SSR-compiled terrain variants; every other struct ends where it did)
 #endif
 };
 
