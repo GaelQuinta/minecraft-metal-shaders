@@ -84,7 +84,8 @@ struct ShadeFrame {
 	                            //      w (mcopt.shade.glowSquid) three bytes, shadeLane3: the green patches' amount, the body's opacity
 	                            //      under the world's light, the blur behind its clear body (shade_selflit.metal)
 	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w (mcopt.shade.glowSquid.openSky)
-	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky
+	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky,
+	                            //      yz (mcopt.shade.bloodMoon) tonight's blood moon, shadeBloodMoon
 	int4 flags;                 // 960  x dimension (0 overworld, 1 nether / no sky, 2 end), y fog type (0 air, 1 water, 2 lava, 3 powder snow),
 	                            //      z shadows enabled (0/1), w debug mode (0 off, 1 shadow map, 2 normals, 3 lighting only)
 	int4 flags2;                // 976  x frame index (wraps), y underwater (0/1), z cascade count, w sky light at the camera (0..15)
@@ -374,12 +375,32 @@ static inline float3 shadeSunsetStretch(float3 dir, float3 sun, float sunY, floa
 	return float3(dir.xz * sqrt(max(1.0 - y * y, 0.0) / max(dl, 1e-8)), y).xzy;
 }
 
+// (blood moon, mcopt.shade.bloodMoon) Tonight's blood moon: x how far the moon has turned (0 on every other night .. 1), y its
+// tone (0 copper .. 1 crimson). The second and third bytes of ambientAway.w (ShadeBloodMoon.packFrame), beside the glow
+// squid's first
+static inline float2 shadeBloodMoon(constant ShadeFrame &f) {
+	uint u = uint(f.ambientAway.w);
+	return float2(float((u >> 8) & 255u), float((u >> 16) & 255u)) * (1.0 / 255.0);
+}
+
+// The moonlight's colour over the sun's (ShadeSky.MOON_TINT; a blood moon's: ShadeBloodMoon.COPPER and CRIMSON)
+static inline float3 shadeMoonTint(constant ShadeFrame &f) {
+	float2 b = shadeBloodMoon(f);
+	return mix(float3(0.85, 0.95, 1.25), mix(float3(1.45, 0.70, 0.40), float3(1.50, 0.22, 0.18), b.y), b.x);
+}
+
+// The colour of the moon's disc over its grey (shadeMoonDisc); a blood moon's is dimmer as well, as its light is
+static inline float3 shadeMoonDiscTint(constant ShadeFrame &f) {
+	float2 b = shadeBloodMoon(f);
+	return mix(float3(0.92, 0.96, 1.05), mix(float3(0.75, 0.27, 0.12), float3(0.60, 0.08, 0.055), b.y), b.x);
+}
+
 // (storm nights) How much of the haze's glow around the moon's place in the sky shows (shadeScatter's forward): the disc's
 // brightness over its light's, as the water's glint (shadeGlintDisc), so the new moon, which has no disc, leaves no bright
 // patch on the horizon either; and none in the rain, whose closed deck hides the moon. ShadeSky.Sky.moonGlow mirrors it.
 static inline float shadeMoonGlow(constant ShadeFrame &f) {
 	float p = f.moonDirWorld.w;
-	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x);
+	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x) * mix(1.0, 0.25, shadeBloodMoon(f).x); // (blood moon) ShadeBloodMoon.GLOW
 }
 
 // The sky's radiance along dir (no sun disc): sun and moon scattering, faint airglow, overcast in rain. Linear, pre-exposure.
@@ -397,7 +418,7 @@ static float3 shadeSkyRadiance(float3 dir, constant ShadeFrame &f, thread float3
 	float3 tr = float3(1.0);
 	float mie = f.atmosphere.z;
 	if (f.sunDirWorld.w > -0.22) sky += shadeScatter(dir, f.sunDirWorld.xyz, f.atmosphere.x, mie, 1.0, tr);
-	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, shadeMoonGlow(f), tr) * float3(0.85, 0.95, 1.25);
+	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, shadeMoonGlow(f), tr) * shadeMoonTint(f);
 	sky += float3(0.0003, 0.00045, 0.0009) * (1.0 - 0.5 * f.weather.x);  // airglow: the night sky is never black
 	float rain = f.weather.x;
 	float l = shadeLuma(sky);

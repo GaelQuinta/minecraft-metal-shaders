@@ -1222,6 +1222,49 @@ static float3 shadeMoonDisc(float2 q, float3 md, float3 pole, float phase) {
 	return float3(albedo * (lit * 3.2 + earthshine)) * limb;
 }
 
+// (blood moon) Smooth noise over the moon's face, 0..1 (hashed cells, blended)
+static inline float shadeBloodNoise(float2 p) {
+	float2 i = floor(p), u = p - i;
+	u = u * u * (3.0 - 2.0 * u);
+	float a = shadeHash01(shadeHash3(int3(int2(i), 11), 0x9e3779b9u)), b = shadeHash01(shadeHash3(int3(int2(i) + int2(1, 0), 11), 0x9e3779b9u));
+	float c = shadeHash01(shadeHash3(int3(int2(i) + int2(0, 1), 11), 0x9e3779b9u)), d = shadeHash01(shadeHash3(int3(int2(i) + int2(1, 1), 11), 0x9e3779b9u));
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// (blood moon) The eclipsed moon's disc, before its brightness (shadeMoonDiscColour). q as shadeMoonDisc's. The moon is in
+// the Earth's shadow, deeper on one side than the other: a copper limb where the shadow's edge is near, a deep red face, a
+// dark limb opposite. The maria sit where shadeMoonDisc has them, darker against the highlands than in full light (the
+// shadow's light is flat: the face is all there is to see), over a little uneven ground; no craters, which at this light
+// are lost.
+static float3 shadeBloodDisc(float2 q) {
+	float r2 = dot(q, q);
+	float mu = sqrt(max(1.0 - r2, 0.0));
+	float3 nrm = float3(q, mu);
+	float2 sp = float2(atan2(nrm.x, nrm.z), asin(clamp(nrm.y, -1.0, 1.0)));
+	// (the maria: soft patches where shadeMoonDisc has its own, summed so that neighbours run into each other, with the
+	// noise moving their shores: a round patch reads as a stamp)
+	float2 w = sp + 0.10 * (float2(shadeBloodNoise(sp * 2.5 + 1.5), shadeBloodNoise(sp * 2.5 + 9.5)) - 0.5);
+	float2 d0 = w - float2(-0.52, 0.38), d1 = w - float2(0.34, 0.52), d2 = w - float2(0.12, -0.28), d3 = w - float2(-0.76, -0.46), d4 = w - float2(0.80, -0.04);
+	float field = exp(-dot(d0, d0) * 6.0) + 0.9 * exp(-dot(d1, d1) * 9.0) + 0.85 * exp(-dot(d2, d2) * 12.0) + 0.75 * exp(-dot(d3, d3) * 20.0)
+		+ 0.75 * exp(-dot(d4, d4) * 22.0);
+	field += 0.6 * (0.6 * shadeBloodNoise(sp * 4.0 + 4.0) + 0.4 * shadeBloodNoise(sp * 9.0 + 2.0) - 0.5);
+	float maria = smoothstep(0.38, 0.80, field);
+	float ground = 0.5 * shadeBloodNoise(sp * 4.0 + 7.0) + 0.3 * shadeBloodNoise(sp * 9.0 + 3.0) + 0.2 * shadeBloodNoise(sp * 19.0);
+	float albedo = mix(1.0, 0.38, saturate(maria)) * (0.78 + 0.44 * ground);
+	float g = saturate(0.5 + 0.5 * dot(q, float2(-0.35, 0.937))); // 0 the limb deep in the shadow .. 1 the limb at its edge
+	float3 col = mix(float3(0.16, 0.010, 0.008), float3(0.66, 0.040, 0.018), smoothstep(0.0, 0.6, g));
+	col = mix(col, float3(1.0, 0.15, 0.03), smoothstep(0.5, 1.0, g) * smoothstep(0.5, 1.0, g));
+	return col * (albedo * (0.7 + 0.3 * mu) * smoothstep(1.0, 0.97, sqrt(r2)));
+}
+
+// (blood moon) The disc's colour: a cool white over shadeMoonDisc's grey, the eclipsed disc as far as the moon has turned
+static inline float3 shadeMoonDiscColour(float3 grey, float2 q, constant ShadeFrame &f) {
+	float3 plain = grey * float3(0.92, 0.96, 1.05);
+	float s = shadeBloodMoon(f).x;
+	if (s <= 0.0) return plain;
+	return mix(plain, shadeBloodDisc(q) * 0.6, s); // (0.6: 2.2 times the plain highlands' 0.272)
+}
+
 // Same mapping and below-horizon fade as shadeSkyLookup (uMin = 0). The sky also needs the view transmittance
 // in alpha, so keep all four channels of the one atmosphere sample.
 static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f) {
@@ -1310,7 +1353,7 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float3 right = cross(up, md);
 				float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
 				if (dot(q, q) < 1.0) {
-					float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
+					float3 moon = shadeMoonDiscColour(shadeMoonDisc(q, md, up, L.night.w), q, f);
 					// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
 					// horizon at dusk, on the unlit part of the moon)
 					cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
