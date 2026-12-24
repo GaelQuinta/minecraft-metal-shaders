@@ -1677,7 +1677,7 @@ static inline float3 shadeWaterSkySeen(float3 sky, float2 uv, float wgt, float3 
 				// nothing in the opaque depth copy, but clouds (drawn after it) may be in last frame's image: where it
 				// differs from the plain sky in that direction, haze it as far as the cloud layer (on screen the final
 				// pass hazes clouds from the main depth; unhazed they mirror as dark slabs)
-				float3 plain = shadeSkyLookup(rs, lut, lutS, f);
+				float3 plain = shadeSkyLookup(rs, lut, lutS, f) * (L != nullptr ? shadeNightDepth(rs, f, *L) : 1.0);
 				float ls = shadeLuma(plain);
 				float cloudy = saturate(abs(shadeLuma(s) - ls) / max(ls, 1e-5) * 4.0);
 				if (cloudy > 0.0) {
@@ -1745,7 +1745,7 @@ static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposur
 					}
 					scr = shadeWaterHazed(scr, pw, o, f, L);
 				} else if (rs.y > 0.02 && !volumetricClouds) {
-					float3 plain = shadeSkyLookup(rs, lut, lutS, f);
+					float3 plain = shadeSkyLookup(rs, lut, lutS, f) * (L != nullptr ? shadeNightDepth(rs, f, *L) : 1.0);
 					float ls = shadeLuma(plain);
 					float cloudy = saturate(abs(shadeLuma(scr) - ls) / max(ls, 1e-5) * 4.0);
 					if (cloudy > 0.0) {
@@ -1757,7 +1757,7 @@ static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposur
 		}
 	}
 	if (wgt >= 0.999) return scr;
-	float3 sky = shadeSkyLookup(r, lut, lutS, f);
+	float3 sky = shadeSkyLookup(r, lut, lutS, f) * (L != nullptr ? shadeNightDepth(r, f, *L) : 1.0); // (night depth: as the sky drawn)
 #ifdef SHADE_DIMS_AURORA_TEX
 	if (L != nullptr && R != nullptr && shadeDimsBit(*L, SHADE_DIMS_AURORA_TEX) && rd.y > 0.02 && c.w > 1e-4) {
 		float aEdge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
