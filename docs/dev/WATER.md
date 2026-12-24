@@ -336,7 +336,7 @@ The rippled mirror also made each star a handful of dots, one per facet, that ro
 camera walked (measured 8 to 33 pixels a frame at a walk), and the TAA, which reprojects the water with its surface, drew a
 trail behind each.
 
-Keys (all live; with `starRefl` at its default 100 nothing below runs and the picture is main's):
+Keys (all live; with `starRefl` at its default 100 the water is compiled without the code below and the picture is main's):
 
 - `mcopt.shade.water.starRefl` (percent, default 100 = as released): the stars' share of the mirrored sky. 25 is the look
   chosen in game: the stars stay visible on calm water without matching the sky above.
@@ -367,15 +367,35 @@ one `noinline` function (`dh_terrain.fs.metal dhWaterStar`): a second call site 
 not, though one pixel in a thousand took it. The flat star is not read where the water returns under 1.25 % of a star
 (Fresnel times the percent; looking down into the water), and on the far sea only past twice the gate (the star's core).
 
-Cost, M1 Max, output 3840x2036 at render 75 %, still camera, night, starRefl 25 against 100 in one run, alternated, 8 rounds,
-frame interval:
+**The code is compiled in only while there are stars to dim** (`SHADE_WATER_STARS`, 2026-12-23): `starRefl` below 100, in the
+Overworld, the sun a little under the height where the stars come out (`ShadeWater.starsNow`). The chunks' water has a variant
+for it (`ShadeMsl.WATER_STARS`, stage key bit 6), Distant Horizons' sea a second pipeline (`ShadeDh.STARS`, a tag in the colour
+format, `MetalPipeline.background`). Both are built in the background, the chunks' night variants ahead of time when `starRefl`
+is below 100; until one is ready the water mirrors the stars as released. As first published a uniform skipped the code in
+every variant, by day too.
+
+Cost, M1 Max, output 3840x2036 at render 75 %, Distant Horizons, AO High, still camera, frame interval in ms, the mean of two
+6 s phases a value (equal phases within 0.03 of each other), `main` timed before and after (the lake once):
+
+| | `main` | first version, starRefl 100 / 25 | now, 100 / 25 |
+|---|---|---|---|
+| lake, night | 22.23 | not timed | 22.22 / 22.89 |
+| open sea, night | 25.91 / 25.96 | 27.36 / 27.71 | 26.01 / 27.74 |
+| open sea, noon | 26.90 / 27.00 | 28.56 / 28.62 | 27.08 / 27.09 |
+| under trees, noon | 17.89 / 17.88 | 18.31 / 18.32 | 18.00 / 18.01 |
+
+So the default costs 0.1 ms or less (the TAA's rule is still skipped by a uniform). Below 100 the stars cost 0.67 ms on a lake
+and 1.73 ms over the open sea, at night only. Over the sea about 1.3 of it is in Distant Horizons' stage, and most of that is
+paid for having the code there, not for the stars it finds: the first version paid 1.1 there by day too.
+
+The steps alone, timed in the first version with the key switched in one run, night, alternated, 8 rounds. Both phases had the
+code in the shader, so these leave out what having it costs, and were once given here as the whole cost:
 
 | Scene | Cost |
 |---|---|
 | lake (water about half the picture) | +0.109 ms |
 | far-sea panorama (Distant Horizons' sea to the horizon) | +0.316 ms (near water about 0.11, the far sea's read about 0.06, the rest star pixels entering the call) |
 | the TAA rule alone, forced by day over a turning camera | +0.049 ms, +0.077 with the far sea |
-| starRefl 100 (default), any scene | 0 (the code is skipped) |
 
 Not done: Distant Horizons lakes above sea level (the TAA's LOD rule takes the sea at y 63). The walk at night was not timed
 directly (the moving bench scenes are at noon). Any small bright point missing from the depth the water reads can still be

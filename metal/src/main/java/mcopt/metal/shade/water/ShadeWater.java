@@ -114,6 +114,13 @@ public final class ShadeWater {
 		return pct == 100 ? 0 : mcopt.metal.shade.Live.b("mcopt.shade.water.starReflSoft", true) ? pct + 101 : Math.max(pct, 1);
 	}
 
+	/** This frame's water leaves out or moves the stars it mirrors: starRefl below 100, in the overworld, once they are out (water.metal's own test). */
+	public static boolean starsNow() {
+		if (starReflCode() == 0) return false;
+		mcopt.metal.shade.ShadeFrame f = Shade.frame();
+		return f.dimension == mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD && f.sunDir.y < -0.08f; // (the shader's -0.10, a little early: the variant is built by then)
+	}
+
 	/** The module is live: shading on and the flag on. The backend's hooks test this static final. */
 	public static final boolean ON = Shade.ENABLED && MODULE;
 	public static final boolean SSR = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssr", "true"));

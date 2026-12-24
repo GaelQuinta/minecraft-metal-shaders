@@ -90,6 +90,7 @@ static inline float2 dhWaterSwellMask(float2 s, float3 v, float k) {
 	return s + vh * (max(al, -k * (-v.y) * rsqrt(max(1.0 - v.y * v.y, 1e-6))) - al);
 }
 
+#ifdef SHADE_WATER_STARS // (ShadeDh.STARS: the far sea's variant while there are stars and their share is below 100)
 // (mcopt.shade.water.starRefl) water.metal shadeWaterStarKeep for the far sea (that library is not in this one): the stars' share of
 // the mirrored screen sky, packed above bit 7 of ShadeLook user1.y (ShadeLook.java). The star is the sky's own catalogue toward
 // rf (shade_m2.metal shadeStarsSeen), its spots twice as wide: the far sea's image of a star, softened by the TAA and spread by the
@@ -133,6 +134,7 @@ static __attribute__((noinline)) float3 dhWaterStar(float3 scr, float2 uvp, floa
 	}
 	return scr;
 }
+#endif
 
 // RGB is the reflected radiance times Fresnel plus glint. Alpha is Fresnel, used to attenuate the body.
 static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half sky, half shadow, constant ShadeFrame &sf,
@@ -170,12 +172,14 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 	float3 scr = float3(0.0);
 	float wS = 0.0;
 	// (mcopt.shade.water.starRefl / .starReflFixed) the stars' share, and whether they are drawn once, where a flat sea mirrors them
+#ifdef SHADE_WATER_STARS
 	uint q = (uint(sl.user1.y) >> 8) & 255u;
 	bool starFixed = q != 0u && ((int(sl.user1.y) >> 16) & 1) != 0;
 	float3 starFlat = float3(0.0), sF = float3(0.0);
 	float2 uvS = float2(0.0), uvF = float2(0.0);
 	float keepS = 1.0, frF = 0.0;
 	bool cutS = false, flatS = false;
+#endif
 	// w3 (Gael: the far sea's reflections looked low quality, a flat colour): where the flat mirror direction is on
 	// screen, the rendered sky there (last frame's HDR image, as the near water's shadeWaterSkyRefl does): the clouds at
 	// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
@@ -203,6 +207,7 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 			wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.z), cos(1.5 * sl.sunGeom.z), dot(rf, sf.moonDirWorld.xyz));
 			if (wgt > 0.0) {
 				scr = float3(sr.prevScene.sample(lin, uvp).rgb) / max(sg.exposure.z, 1e-6);
+#ifdef SHADE_WATER_STARS
 				if (q != 0u) {
 					bool soft = q >= 101u;
 					float keep = float(soft ? q - 101u : q) * 0.01;
@@ -218,10 +223,12 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 					keepS = keep;
 					uvS = uvp;
 				}
+#endif
 				wS = wgt;
 			}
 		}
 	}
+#ifdef SHADE_WATER_STARS
 	if (starFixed && sf.sunDirWorld.w < -0.10 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && (int(sl.user1.y) & 1) != 0) {
 		// the flat sea's own Fresnel: the swell's would make the star wink as each wave passes under it. No read where the
 		// mirror returns too little of a star to show (as water.metal)
@@ -246,6 +253,7 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 			skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth, max(sg.exposure.z, 1e-6), sf, sl, starFlat);
 		starFlat *= frF;
 	}
+#endif
 	float3 refl = scr;
 	if (wS < 1.0) {
 		float3 rs = reflect(v, ns);
@@ -278,7 +286,11 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 		float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
 		glint = sf.sunColor.rgb * min(spec, 60.0) * (mask * shadeGlintClouds(l, sl, sr.cloudDome));
 	}
+#ifdef SHADE_WATER_STARS
 	return float4(refl * fr + glint + starFlat, fr);
+#else
+	return float4(refl * fr + glint, fr);
+#endif
 }
 #endif
 

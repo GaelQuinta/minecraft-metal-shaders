@@ -149,6 +149,11 @@ public final class ShadeMsl {
 	public static final int AO = 1 << 10;
 	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
 	public static final int SSGI = 1 << 11;
+	/**
+	 * Own translucent stage only: the stars' share in the water's mirror (mcopt.shade.water.starRefl below 100), only while
+	 * there are stars (ShadeWater.starsNow). Skipped by a uniform, that code still cost 1.6 ms over a sea by day (docs/dev/WATER.md).
+	 */
+	public static final int WATER_STARS = 1 << 13;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -186,6 +191,7 @@ public final class ShadeMsl {
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
+			+ (translucent && (leanBits & WATER_STARS) != 0 ? "#define SHADE_WATER_STARS 1\n" : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
@@ -228,7 +234,8 @@ public final class ShadeMsl {
 		// before the water module (whose surface uses its ripples)
 		String weather = source.contains("fragment main0_out main0(") ? ShadeWeather.prelude(source.startsWith(TRANSLUCENT_DEFINE)) : "";
 		String lean = source.contains("fragment main0_out main0(") ? LEAN_TEST : "";
-		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather + ShadeWater.prelude() + source;
+		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather
+			+ (ShadeWater.starReflCode() != 0 ? "#define SHADE_WATER_STARS 1\n" : "") + ShadeWater.prelude() + source;
 		return lean + prelude() + weather + source;
 	}
 
@@ -414,6 +421,7 @@ public final class ShadeMsl {
 
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
+			if (mcopt.metal.shade.dh.ShadeDh.WATER.equals(pipelineName) && (colorFormats[0] & mcopt.metal.shade.dh.ShadeDh.STARS) != 0) return "#define SHADE_WATER_STARS 1\n" + msl;
 			if (handTarget(colorFormats)) {
 				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;

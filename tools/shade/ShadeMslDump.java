@@ -83,6 +83,7 @@ public class ShadeMslDump {
 			Files.writeString(out.resolve(name + ".vs.metal"), prefix + ShadeMsl.resource("dh_terrain.vs.metal"));
 			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_water_stars.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + "#define SHADE_WATER_STARS 1\n" + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
 		}
 		// FT2: DH's far fade and copy (ShadeDh.DIRECT), DH's uniform orders; the copy also as the HDR target's variant
