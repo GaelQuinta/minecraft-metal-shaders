@@ -493,7 +493,7 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// dominant layer is the one marched, and only while this frame's depth is one of the two (a trunk strafed past, a teleport:
 	// this frame's own depth). 2: the ray through the texel's pixel centre without the TAA jitter: the jittered ray crosses the
 	// leaf gaps at another place every frame, and each air step's sun test is binary. Each alone gained ~nothing, both together
-	// (3, the default) took the user's sunlit cherry grove from 293 to 80 flashing pixels (rays off: 81-92; +0.25 ms with
+	// (3, the default) took a sunlit cherry grove from 293 to 80 flashing pixels (rays off: 81-92; +0.25 ms with
 	// airEdgeSteps 3 and upMode 4, M1 Max 2560x1440, VL_FLICKER.md). 4 (with 2; 7 is the default): the temporal passes and the
 	// final pass follow that unjittered ray too (vlTemporalRaw, ShadeFinalParams r.w bit 8): they still reprojected and read the
 	// jittered one, so a still camera's lookup moved by the jitter every frame.
@@ -882,8 +882,10 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			float4 pcP = f.prevViewProj * float4(dir, 0.0), pcS = f.prevViewProj * float4(L, 0.0);
 			maskValid = pcP.w > 1e-4 && pcS.w > 1e-4;
 			if (maskValid) {
-				fv = (pcP.xy / pcP.w * 0.5 + 0.5) * prevLiveV;
-				toV = (pcS.xy / pcS.w * 0.5 + 0.5) * prevLiveV - fv;
+				// (stableMode bit 2) the mask was written along the unjittered ray: last frame's jitter comes off, as in the temporal fold
+				float2 pj = VL_HDR && (stableMode & 2) != 0 ? f.jitter.zw : float2(0.0);
+				fv = ((pcP.xy / pcP.w - pj) * 0.5 + 0.5) * prevLiveV;
+				toV = ((pcS.xy / pcS.w - pj) * 0.5 + 0.5) * prevLiveV - fv;
 				liveV = prevLiveV;
 			}
 		}
