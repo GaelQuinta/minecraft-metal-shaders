@@ -640,7 +640,7 @@ Review fixes (2026-12-16, a code review and Codex's):
 - the cutout pre-pass and own_fs clamp the vertex alpha markers to 1; the god rays'
   history depth (`vl.stableDepth` bit 1) is looked up at the surface's own point, so the camera's move is in it.
 - not taken: `layerKeep` only on a two-layer history (pTwo, the review's idea). Flowers and blades half a block before the
-  ground keep their two depths closer than pTwo's 22 % + 0.5, and the shimmer after walking came back in the user's game.
+  ground keep their two depths closer than pTwo's 22 % + 0.5, and the shimmer after walking came back in game.
 
 The very nearest blade can move more than the code's range (~14 px a frame at 1440p) and stays soft.
 The resolve timings below exclude terrain draws, so the varying's cost remains unmeasured.
@@ -657,8 +657,8 @@ pixel, and particle coverage cancels it. The resolve then uses the greater of `t
 whole below `groundFullPx` of motion a frame and gone from `groundZeroPx`: a sub-pixel drift (a crouch's eye easing, the
 end of a stop) keeps it, a real turn or walk drops it, since a held history would smear there.
 
-Lab (M1 Max, native 2294x1440, user's test world, still camera, flickerHold 0): the flower crop 7.3 -> 1.3 jumps per 1e4
-px (global flickerHold 1: 0.3), sharpness of the rest unchanged (96.2 / 96.1). The user's videos: petals smooth at rest,
+Lab (M1 Max, native 2294x1440, still camera, flickerHold 0): the flower crop 7.3 -> 1.3 jumps per 1e4
+px (global flickerHold 1: 0.3), sharpness of the rest unchanged (96.2 / 96.1). In game: petals smooth at rest,
 also behind tinted glass; while turning, single petal pixels still blink as all fine detail does.
 
 ## Resolve cost after #137 (2026-12-16, exp/taa-cost)
@@ -682,9 +682,9 @@ matched before and after for all six cases. The test bypasses the Java particle-
 The nine samples already contain the nearest depth corner's alpha. Reuse it with the original depth tie order
 and clamped base. That drops two sets of nine range tests and counts, plus the conditional tenth scene read.
 Only canopy rejection uses the leaf count. That change alone took the last row to 1.171 / 1.282 ms.
-Skip decoding a resting blade (1519), skip rejection where it was unconditionally cleared, and reuse the near
-match for the layer update and lock. History depth still takes one read per valid pixel. Keep checking both
-layers for layerKeep even when the depths are close.
+Skip decoding a resting blade (1336; 1519 before the re-encoding below), skip rejection where it was
+unconditionally cleared, and reuse the near match for the layer update and lock. History depth still takes one
+read per valid pixel. Keep checking both layers for layerKeep even when the depths are close.
 
 The one live control for the lab defaults to true.
 
@@ -716,3 +716,30 @@ still blade (1519) made 1140, both read as a moving plant with a false step. The
 frame is never decoded as a plant either (the mask's gather is taken before the plant decode; it was taken after). Steps
 keep their square-root spacing up to 0.02 NDC (12 levels instead of 15 a side). Gates: validate, own/check, taatest
 (correctness, moments, crease) as before; resolve cost with plants 1.141 → 1.134 ms still, 1.262 → 1.276 moving (noise).
+
+## Worlds without plant codes, rain and Distant Horizons' fade (2026-12-23)
+
+- **RG11B10F worlds** (the performance preset without Distant Horizons, the default on Macs with up to 8 GPU cores) have no
+  alpha, so the resolve can't tell a swaying blade from a still edge. `edgeSoft` and `lock` held on to the blade's old place all
+  the same: a dotted, doubled rim on grass in the wind. `ShadeTaa` now packs both as 0 unless the world is RGBA16F, as it did the
+  leaf and plant rules. Lab, M1 Max with `mcopt.shade.hdrFormat=rg11b10f`, tall grass in the wind, holds on against off,
+  alternated: by eye the rim is there with them on and gone with them off; mean difference between neighbouring pixels 1.93
+  against 1.84. With `rgba16f` 1.82 both ways, and no rim.
+- **Rain**: the game's weather pipeline blended over the scene's alpha too. A streak of alpha 0.1 turns a resting blade's 1336
+  into 1202, another valid code, a step of 7 x 10 pixels. That pipeline no longer writes the alpha of an RGBA16F world
+  (`MetalPipeline.describe`). Found in the code; three attempts to see it in game did not show it.
+- **Distant Horizons' fade over near ground**, in the mode without packed depth, kept the leaf and plant codes but wrote over the
+  ground cover's 1.4375 (`dh_copy.fs.metal`). It keeps it now. Found in the code.
+- **Cost at 4K** (M1 Max, output 3840x2036 at 75 %, Distant Horizons, AO High, still camera, frame interval in ms, 6 s phases
+  within 0.04 of each other). This branch, #164 and #165 included; the keys switched live in one game, each column with the
+  ones before it; `main`'s jar timed before and after:
+
+  | | `main` | everything on | `vl.airEdgeSteps` 1 | `vl.stableDepth` 0 | the keys here off |
+  |---|---|---|---|---|---|
+  | under the trees, noon | 17.88 | 19.05 | 18.72 | 18.67 | 18.47 |
+  | open sea, noon | 27.00 / 27.08 | 27.87 | 27.79 | 27.76 | 27.58 |
+
+  1.2 and 0.8 ms in all, more than the 0.25 ms once measured over a grass field at 1440p. The part that stays with every key off
+  (`particleMask`, `plantSway`, `plantMotion`, `layerKeep`, `edgeSoft`, `lock`, `groundHold`, `calmPx`) is mostly the resolve
+  itself: the stretch of the frame it runs in is 0.4 ms longer, and every pixel pays for the longer code. A cheaper resolve is
+  open work.

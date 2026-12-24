@@ -505,7 +505,10 @@ public final class ShadeTaa {
 			put4(p + 384, this.calmFrames > 0 ? 1f : 0f, TaaConfig.calmFade(), TaaConfig.clipGamma(true) - TaaConfig.clipGamma(false), (float) ((TaaConfig.layerKeep() ? 1 : 0) | (TaaConfig.plantSway() ? 2 : 0) | (TaaConfig.plantMotion() ? 4 : 0)
 				| TaaConfig.plantHold() << 4 | Math.round(TaaConfig.plantMinPx() * 20f) << 10 | TaaConfig.plantNear() << 16
 				| TaaConfig.plantLeave() << 22));
-			put4(p + 368, TaaConfig.edgeSoft(), TaaConfig.edgeBreak(), TaaConfig.lock(), TaaConfig.lockPx());
+			// (only with an RGBA16F world, as the leaves above: a swaying blade is told from a still edge by the code in its alpha, and
+			// without it the holds kept a translucent copy of the blade where it was)
+			boolean codes = mcopt.metal.shade.ShadeConfig.HDR_FORMAT == 115;
+			put4(p + 368, codes ? TaaConfig.edgeSoft() : 0f, TaaConfig.edgeBreak(), codes ? TaaConfig.lock() : 0f, TaaConfig.lockPx());
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);
 		}
 		this.prevViewProj.set(this.viewProj);

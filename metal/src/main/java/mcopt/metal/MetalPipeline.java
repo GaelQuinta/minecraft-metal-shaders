@@ -434,6 +434,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 			}
 			// MTLColorWriteMask is ABGR-ordered (red = 8), renderpearl's is RGBA-ordered (red = 1).
 			int mask = (c.writeRed() ? 8 : 0) | (c.writeGreen() ? 4 : 0) | (c.writeBlue() ? 2 : 0) | (c.writeAlpha() ? 1 : 0);
+			// (mcopt.shade) The RGBA16F scene's alpha holds a waving plant's step (terrain_own.metal, taa.metal taaPlantStep). A rain
+			// streak blended over it, alpha 0.1, turned a resting blade's 1336 into 1202, a step of 7 x 10 px: rain and snow leave it.
+			if (index == 0 && colorFormats != null && colorFormats[0] == ShadeRender.RGBA16F && mcopt.metal.shade.ShadeMsl.WEATHER.equals(info.name())) mask &= ~1;
 			d.put(colorFormats != null ? colorFormats[index] : MetalConst.pixelFormat(c.format())).put(mask);
 			if (c.blendFunction().isPresent()) {
 				var b = c.blendFunction().get();

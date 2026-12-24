@@ -205,7 +205,7 @@ public final class TaaConfig {
 	 *  move since last frame shifts the picture by less than this many render pixels, one block in front of it. 0 = the old
 	 *  exact test (no move and the same matrices within 1e-6). The exact test kept the resolve in its moving mode for most of
 	 *  a second after the camera came to rest: crouching or standing up eases the eye height by half each tick, a few
-	 *  thousandths of a pixel a frame by the end, and the distant grass shimmered until then (the user's video, 2026-12-15:
+	 *  thousandths of a pixel a frame by the end, and the distant grass shimmered until then (a game video, 2026-12-15:
 	 *  ~0.5 s of grass flicker after the visible move, then calm at once). A drift under 0.01 px a frame, read without
 	 *  reprojection, adds up to under a tenth of a pixel. Live. */
 	public static float stillPx() {
@@ -237,7 +237,7 @@ public final class TaaConfig {
 	 *  no cap (every waving plant leaves the still and calm resolves, as before). An integer: rides in TaaParams.calm.w / 4. Live. */
 	/** A waving leaf whose sway moves it less than this many output pixels this frame is resolved as a still pixel (the still
 	 *  cycle and the edge hold) instead of a moving one: under /tick freeze, or in a light wind, the autumn canopies' high-contrast
-	 *  leaves sparkled (the user, 2026-12-15) though nothing moved. Lab, the user's autumn forest, Faithful 64x, blinks a frame
+	 *  leaves sparkled (in game, 2026-12-15) though nothing moved. Lab, an autumn forest, a 64x resource pack, blinks a frame
 	 *  near / far canopy: leaves stopped (foliage.leafSpeed=0, as /tick freeze) 7.5 / 50 at 0, 0.2 / 1.1 at 0.02; in the wind 7.1 /
 	 *  34 at 0, 6.7 / 17 at 0.02, but 57 / 6 at 0.25 (slow near leaves held unreprojected blink). 0 = always the moving resolve.
 	 *  Live, 0..4 (rides in TaaParams.leafCam.w, 1 + this). */
@@ -260,7 +260,7 @@ public final class TaaConfig {
 	}
 
 	/** With plantSway: a pixel a moving plant just left keeps a history this many frames old at most, and none of the holds:
-	 *  the blade's long history (plantMotion) was kept over the sky beside it as a ghost of the blade (the user, 2026-12-15). 0 =
+	 *  the blade's long history (plantMotion) was kept over the sky beside it as a ghost of the blade (in game, 2026-12-15). 0 =
 	 *  off (no plant mark in the history depth). 0..3. Live. */
 	public static int plantLeave() {
 		return Math.round(Live.f("mcopt.shade.taa.plantLeave", 1f, 0f, 3f));
@@ -287,7 +287,7 @@ public final class TaaConfig {
 
 	/** On pixels a particle covers this frame and last, the share of the history it keeps: 0 = the particle's own colour, as
 	 *  where it arrives or leaves; 1 (default) = the ordinary blend. At 0 a slow or hovering leaf's jittered rim showed raw
-	 *  and flickered in the haze; at 1 the user saw calm rims and no ghost (in game, 2026-12-15). Live. */
+	 *  and flickered in the haze; at 1 the rims were calm and there was no ghost (in game, 2026-12-15). Live. */
 	public static float particleStill() {
 		return Live.f("mcopt.shade.taa.particleStill", 1f, 0f, 1f);
 	}

@@ -478,7 +478,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			// grass band: 99 -> 73 blinks a frame (lab, 2026-12-15)
 			if (disocclusion > 0.0h && !skyNow && !skyThen && (int(p.calm.w) & 1) != 0
 				// (not only a two-layer history (pTwo): a flower or blade half a block before the ground keeps its layers closer than
-				// that, and requiring it brought back the shimmer after walking, the user 2026-12-16)
+				// that, and requiring it brought back the shimmer after walking, in game 2026-12-16)
 				&& (taaSameLayer(prev.w, float(pd.b)) || taaSameLayer(prev.w, float(pd.a)))) disocclusion = 0.0h;
 		}
 		// Only the original rejection and silhouette exceptions may reuse geometry. Similar
@@ -610,7 +610,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	}
 	// (mcopt.shade.taa.plantLeave) a pixel a moving plant just left: its history is the blade, and so is its age, which the plant's
 	// own reprojection lets grow long. The holds below (still cycle, edge, lock, flicker hold) kept that copy over the sky in the
-	// clip's place: blades left translucent ghosts of themselves where they had been (the user, 2026-12-15, mid waving). Its age
+	// clip's place: blades left translucent ghosts of themselves where they had been (in game, 2026-12-15, mid waving). Its age
 	// drops to plantLeave and the holds are off, as on the blade's edge in the plant2 trial, whose short history left no trail.
 	// (not a plant still here that just slowed below plantMinPx: its own history is right)
 	if (leftPlant) {

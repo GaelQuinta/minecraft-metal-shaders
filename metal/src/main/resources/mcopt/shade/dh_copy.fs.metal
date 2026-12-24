@@ -37,9 +37,10 @@ fragment float4 main0(DhCopyIn in [[stage_in]], float4 dst [[color(0)]], texture
 			alpha = -max(k * k / 16.0, 1.0 / 16384.0);
 		}
 		c.a = code / 127.0;
-	} else if (sl.waterShadow.y > 0.5 && c.a == 1.0 && dst.a <= 1.5 && shadeDh(sl, SHADE_DH_SHORE)) {
+	} else if (sl.waterShadow.y > 0.5 && c.a == 1.0 && dst.a <= 1.004 && shadeDh(sl, SHADE_DH_SHORE)) {
 		// Mode 1: reserve -1 for full shore coverage without depth. TAA must use its no-depth fallback.
-		// Preserve leaf motion tags (>1.5) where DH's vanilla fade copies alpha 1 over near ground.
+		// Preserve the leaf and plant motion codes and the ground cover's 1.4375 (taa.metal taaGroundCode: above 1.004)
+		// where DH's vanilla fade copies alpha 1 over near ground.
 		alpha = -1.0;
 	}
 	return float4(mix(dst.rgb, shadeLdrToHdr(c.rgb, sl), saturate(c.a)), alpha);
