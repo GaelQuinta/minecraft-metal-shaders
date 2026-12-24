@@ -203,6 +203,8 @@
   "Resolution of the rays. Higher = sharper and slower.": "光束的分辨率。越高越清晰，也越慢。",
   "Steps": "采样数",
   "Samples per ray. More = less noise and slower.": "每条光线的采样数。越多噪点越少，也越慢。",
+  "3D grid": "3D 网格",
+  "Computes the rays in a 3D grid: more FPS and less flicker. Resolution and Steps then only apply under water.": "用三维网格计算光束：帧数更高，闪烁更少。“分辨率”和“采样数”此时只在水下起作用。",
   "Clouds": "云",
   "Cloud type, amount, shape, height, wind and quality.": "云的类型、数量、形状、高度、风和画质。",
   "Volumetric: realistic clouds. Blocky: Minecraft's clouds with volume, light and shadows. Minecraft: the game's normal clouds.": "体积云：写实的云。方块云：带体积、光照和阴影的原版云。原版：游戏的普通云。",

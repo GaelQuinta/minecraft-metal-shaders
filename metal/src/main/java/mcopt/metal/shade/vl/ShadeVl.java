@@ -70,7 +70,12 @@ public final class ShadeVl {
 	private static final long TIMES_OUT = MemoryUtil.nmemCalloc(4, 4);
 	/** Measurement only: run the passes but don't fold them into the final pass (prices the final pass's share). */
 	private static final boolean FOLD_SKIP = Boolean.getBoolean("mcopt.shade.vl.foldSkip");
-	private static final long OUTPUTS_OUT = MemoryUtil.nmemCalloc(2, 8);
+	/** ShadeResources.vlFroxel (shade_look.metal). */
+	private static final int RES_FROXELS = 19;
+	private static boolean froxels, froxelsFailed, froxelsBound;
+	/** The march's resolution while the froxels carry the air's light. */
+	private static final float FROXEL_SKY_SCALE = 0.16f, FROXEL_SKY_ROWS = 230f;
+	private static final long OUTPUTS_OUT = MemoryUtil.nmemCalloc(3, 8);
 	private static double prevX, prevY, prevZ;
 	private static boolean hasPrevious;
 	private static long lastNanos, lastLog;
@@ -184,8 +189,18 @@ public final class ShadeVl {
 		long now = System.nanoTime();
 		float dt = lastNanos == 0 ? 0f : Math.min((now - lastNanos) / 1e9f, 1f);
 		lastNanos = now;
-		// (and when the camera enters or leaves water: the two histories hold different light)
-		boolean reset = !hasPrevious || lastLevel != level || !VlConfig.TEMPORAL || f.underwater != lastUnderwater;
+		// (mcopt.shade.vl.froxel, live, off by default) the air's light in a camera-aligned volume (vl.metal vl_froxel), read by the
+		// final pass at each pixel's own distance. Not under water (the caustic shafts are the march's own) nor with path-traced
+		// light shafts (their march reads the traced visibility)
+		boolean froxelKey = mcopt.metal.shade.Live.b("mcopt.shade.vl.froxel", false), hadFroxels = froxels;
+		froxels = froxelKey && look != null && VlConfig.FOLD && !f.underwater && !froxelsFailed && VlConfig.look("mcopt.shade.vl.air", 1f, 0f) > 0.5f
+			&& !(mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePixelGi.tracedShafts()) && ShadePost.froxelReady();
+		if (!froxelKey && froxelsBound) {
+			mcopt.metal.shade.ShadeRender.resource(RES_FROXELS, 0);
+			froxelsBound = false;
+		}
+		// (and when the camera enters or leaves water, or the froxels start or stop: the two histories hold different light)
+		boolean reset = froxels != hadFroxels || !hasPrevious || lastLevel != level || !VlConfig.TEMPORAL || f.underwater != lastUnderwater;
 		lastUnderwater = f.underwater;
 		double dx = f.cameraX - prevX, dy = f.cameraY - prevY, dz = f.cameraZ - prevZ;
 		if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) > 8) reset = true;
@@ -210,7 +225,10 @@ public final class ShadeVl {
 		float vlScale = VlConfig.scaleLive(VlConfig.ft21() ? VlConfig.SCALE
 			: Math.max(VlConfig.SCALE, Math.min(0.5f, minRows / Math.max(texHeight, 1))));
 		int vw = Math.max(1, Math.round(texWidth * vlScale)), vh = Math.max(1, Math.round(texHeight * vlScale));
-		int lw = Math.clamp(Math.round(width * vlScale), 1, vw), lh = Math.clamp(Math.round(height * vlScale), 1, vh);
+		// (with the froxels the march holds only the streaks in front of the sky: a smaller live part of the same targets, so crossing
+		// the water's surface reallocates nothing)
+		float liveScale = froxels ? Math.min(vlScale, Math.max(FROXEL_SKY_SCALE, FROXEL_SKY_ROWS / Math.max(height, 1))) : vlScale;
+		int lw = Math.clamp(Math.round(width * liveScale), 1, vw), lh = Math.clamp(Math.round(height * liveScale), 1, vh);
 		if (vw != allocW || vh != allocH) {
 			allocW = vw;
 			allocH = vh;
@@ -227,7 +245,7 @@ public final class ShadeVl {
 		}
 
 		boolean fold = look != null && VlConfig.FOLD;
-		int flags = (VlConfig.CANOPY < 0 ? 1 : 0) | (reset ? 2 : 0) | (look != null ? 4 : 0) | (VlConfig.GPU_TIMER ? 8 : 0) | (fold ? 16 : 0);
+		int flags = (VlConfig.CANOPY < 0 ? 1 : 0) | (reset ? 2 : 0) | (look != null ? 4 : 0) | (VlConfig.GPU_TIMER ? 8 : 0) | (fold ? 16 : 0) | (froxelKey ? 0 : 32);
 		if (MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'VL canopy/march/temporal/composite' (" + vw + "x" + vh + ")");
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long err = stack.ncalloc(1, ERR, 1);
@@ -240,6 +258,15 @@ public final class ShadeVl {
 			// (1.1: the march's end this frame, the air mode's or mcopt.shade.vl.dist, live: pack's airEnd either way)
 			ShadePost.setVolumetric(MemoryUtil.memGetAddress(OUTPUTS_OUT), MemoryUtil.memGetAddress(OUTPUTS_OUT + 8), airEndUsed, (float) lw / vw,
 				(float) lh / vh, airActive ? Math.max(VlConfig.live("mcopt.shade.vl.airFloor", 0.3f), 1e-3f) : 0f);
+			long volume = froxels ? MemoryUtil.memGetAddress(OUTPUTS_OUT + 16) : 0;
+			if (volume != 0) {
+				mcopt.metal.shade.ShadeRender.resource(RES_FROXELS, volume);
+				froxelsBound = true;
+				ShadePost.setFroxels();
+			} else if (froxels) {
+				froxelsFailed = true; // (its pipeline did not build: the march as before, from the next frame)
+				System.out.println("[mcopt] shade: volumetric light froxels unavailable, using the march");
+			}
 			// (2026-11 godrays, C4) the air mode shadowed the haze this frame: the art layer may make the golden-hour mist denser
 			// (mcopt.shade.vl.goldenMist; it stops two frames after the air mode does: VL off, under water, a cave, a failure)
 			if (airActive && look != null) look.markVlAir();
@@ -639,7 +666,7 @@ public final class ShadeVl {
 		// by the clouds' transmittance). 1 = round 1 (candidate 4), where it veiled their sunset colours, the dark blue shadowed sides and
 		// the red lit ones (Gael 2026-11-03); 0.3 brought those back as in candidate 3 (run scf-a), 0.2 with skyMist 1.0 the sunrise's
 		// blue-grey cloud shadows too (run at-e); the clear sky and the ground keep the mist and its shafts (notes/2026-11-03/clouds)
-		put(b, Math.max(0f, Math.min(1f, VlConfig.live("mcopt.shade.vl.skyMistCloud", 0.2f))), 0f, 0f, 0f);
+		put(b, Math.max(0f, Math.min(1f, VlConfig.live("mcopt.shade.vl.skyMistCloud", 0.2f))), 0f, 0f, froxels ? 8f : 0f); // (w: the froxels, vl.metal)
 		// (air mode: the haze's shadows count wherever the sun is up, even with no forest around)
 		if (userRays <= 0f) return false;
 		if (userWater <= 0f) return false; // (1.1: under water with its shafts at 0 nothing is added: no passes, as above)

@@ -283,3 +283,50 @@ Measured in game with a test build (619ae93 with this branch, and a change to fl
 shared by both shots), the report's settings (Native, 2706x1440), vanilla textures, the key switched between shots of one
 run (`-Dmcbench.variantShots`), noon, eye in the pool: mean sRGB of the frame 38/54/52 with the key off, 9/13/13 on (the
 same pool at midnight, in an earlier run with another texture pack: 9 to 10 / 13 to 15 / 15 to 18).
+
+## The air's light in a 3D grid: froxels (2026-12-24, off by default)
+
+`mcopt.shade.vl.froxel` (live; menu: God rays, "3D grid"). Why: the march works at a third of the render's resolution, and
+the final pass has to spread each of its texels over nine pixels by comparing distances. That upsample is a large part of the
+cost, and on leaves and grass the coarse texel's one depth stands for blade and background in turn, which flickers.
+
+`vl_froxel` (vl.metal) marches a camera-aligned grid of 240x136 columns and 64 slices once a frame, in the encoder of the shade
+grid. Each slice keeps the light scattered in between the eye and its far side (rgb) and the forest air's transmittance over it
+(a), blended with last frame's grid at the same place in the world. The last slice is the light in front of the sky. The medium,
+the phases and the shadow test are the air mode's. The final pass (`shade_final*_froxel`) reads the grid at each pixel's own
+distance: one fetch, two on an edge where the TAA depth holds two layers. Slices are spaced `D * w * (w + 1) / 2`
+(`vlFroxelT`; its inverse is in `shadeVlFroxel`), so they are thinner near the eye.
+
+- The march still runs, at 0.16 of the render's scale (at least 230 rows), for the streaks in front of the sky only.
+- The grid ignores the TAA jitter: its rays, last frame's position and the final pass's read are all the unjittered ones.
+- The march does everything, as with the key off, under water (caustic shafts), with path-traced light shafts, and when a
+  pipeline does not build. The final passes are built the first time the key is on. Two grids take 33 MB, freed with the key off.
+- The march's soft shadow edge (`vl.soft`, a 0.15 block offset per step) is left out. It turned in step with the depth offset, so
+  each column kept its own error: a fine check pattern on a close trunk in the low sun. More history did not help, a
+  turn of its own only weakened it; without the offset it is gone, and the columns are soft enough by themselves.
+- Not followed either: `vl.airLinear`, `vl.airSkyCut`, `vl.farShadow` and the geometry share of the streaks (all are defaults there).
+  `vl.gpuTimer` does not count the grid's dispatch.
+- The clamp on what the shadows may take out of a surface's light (`lo`) stays. Without it, land in the border fog could
+  lose more light than the haze had added (found by reading the code).
+
+Measured on an M1 Max, 3840x2036 at native scale, Distant Horizons 3.4.1, the bench world, still camera, ticks frozen, frame
+interval, phases alternated three times in a run, this / `main` (15ec1a40) / this. Cost of the rays = frame with them minus frame
+without:
+
+| | `main` | this, key off | this, key on |
+|---|---|---|---|
+| Forest, sun low (t11000) | 2.39 ms | 2.39 / 2.42 ms | 0.97 / 1.03 ms |
+| Hill over a forest, noon | 2.17 ms | 2.31 / 2.21 ms | 0.75 / 0.75 ms |
+
+(2.31: one of its three phases was 0.28 ms over the other two, which give 2.22.) Flicker, same setup, recorded at 60 fps: pixels
+with three or more one-frame peaks above 8 levels in about 4 s:
+
+| | rays off | march | froxels |
+|---|---|---|---|
+| Forest, sun low (t11000) | 2743 | 7911 | 4046 |
+| Forest, noon | 2167 | 3339 | 1700 |
+| Hill, sun low (t11500) | 735 | 4959 | 1900 |
+| Forest, morning (t900) | 2068 | 6173 | 2450 |
+
+Pictures against the march in one run, before the soft edge was left out: mean difference 0.6 to 0.7 levels of 255 at the border
+fog without Distant Horizons (sunrise and sunset, haze on and off).

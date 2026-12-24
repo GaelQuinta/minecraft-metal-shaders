@@ -405,7 +405,9 @@ public final class ShadeOptions {
 			pctOf("mcopt.shade.vl.scaleLive", "Resolución", "Resolution", "Resolución de los rayos. Más alta = más nítidos y más lentos.",
 				"Resolution of the rays. Higher = sharper and slower.", 20, 100, tier(25, 33, 50, 50), 1f),
 			num("mcopt.shade.vl.stepsLive", "Pasos", "Steps", "Muestras por rayo. Más = menos ruido y más lento.", "Samples per ray. More = less noise and slower.",
-				4, 48, tier(10, 12, 16, 24), 1, ""));
+				4, 48, tier(10, 12, 16, 24), 1, ""),
+			toggle("mcopt.shade.vl.froxel", "Rejilla 3D", "3D grid", "Calcula los rayos en una rejilla 3D: más FPS y menos parpadeo. Resolución y Pasos quedan solo para bajo el agua.",
+				"Computes the rays in a 3D grid: more FPS and less flicker. Resolution and Steps then only apply under water.", false));
 
 		page("Nubes", "Clouds", "Tipo, cantidad, forma, altura, viento y calidad de las nubes.", "Cloud type, amount, shape, height, wind and quality.",
 			choice("mcopt.shade.clouds.mode", "Nubes", "Clouds",

@@ -55,7 +55,10 @@ for i in 0 1; do ./pipecheck postexcolor variants/endsky$i.vs.metal variants/end
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr || fail=1
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr_dims || fail=1
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr_lean || fail=1 # (v12-opt) the lean final pass
-for fn in shade_final_hdr shade_final_hdr_dims shade_final_hdr_lean; do
+for fn in shade_final_xdr_froxel shade_final_xdr_lean_froxel; do # reading the volumetric light from its froxels
+	./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs $fn || fail=1
+done
+for fn in shade_final_hdr shade_final_hdr_dims shade_final_hdr_lean shade_final_hdr_froxel shade_final_hdr_lean_froxel; do
 	PIPECHECK_FULL_HDR=1 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs "$fn" || fail=1
 done
 ./pipecheck compile variants/post.metal || fail=1
