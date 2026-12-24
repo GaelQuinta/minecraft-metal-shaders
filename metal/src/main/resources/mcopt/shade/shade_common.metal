@@ -70,7 +70,8 @@ struct ShadeFrame {
 	float4 fogSky;              // 640  x vanilla sky fog end, y cloud fog end, z aerial haze density (1/blocks), w haze strength 0..1
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
-	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1
+	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1;
+	                            //      [7].w the luma a mirrored star must pass (shade_m2.metal shadeStarGate)
 	                            //      (index i <-> x = i / 3.5 - 1; the sun moves in the x-y plane, so x alone sets the angle to it)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
 	float4 shadowParams;        // 832  x 1 / map size, y map size (texels), z depth bias (clip z), w normal offset (texels)

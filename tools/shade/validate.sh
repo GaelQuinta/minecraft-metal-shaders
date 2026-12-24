@@ -31,7 +31,7 @@ done
 [ -f variants/shade_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/shade_translucentnowater.vs.metal variants/shade_translucentnowater.fs.metal || fail=1; }
 # Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word)
 for v in dh_terrain dh_terrain_jitter; do
-	for fs in dh_terrain dh_terrain_water; do
+	for fs in dh_terrain dh_terrain_water dh_terrain_water_stars; do
 		PIPECHECK_HDR= ./pipecheck auto "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
 	done
 done

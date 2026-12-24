@@ -1691,8 +1691,72 @@ static inline float3 shadeWaterSkySeen(float3 sky, float2 uv, float wgt, float3 
 	return sky;
 }
 
+// (SHADE_WATER_STARS: ShadeMsl.WATER_STARS, the water's variant while there are stars and their share is below 100. In every
+// variant and skipped by a uniform, this and the far sea's part cost 1.6 ms over a sea by day: docs/dev/WATER.md)
+#ifdef SHADE_WATER_STARS
+// mcopt.shade.water.starRefl (percent, 100 = as released) and .starReflSoft (ShadeWater.starReflCode), packed in the fraction of
+// wp.far.z: the stars' share of the rendered sky mirrored in the water. The star is the sky's own catalogue toward rs
+// (shade_m2.metal shadeStarsSeen), so the sky, clouds, the moon, the land and any other bright point are left as they were.
+// Only at night, and away from the moon's disc.
+// Three steps, each paid only by the pixels the one before lets through. In one inlined function the compiler flattened them
+// and every mirrored sky pixel paid the two reads and the catalogue: 0.27 ms on a lake at 4K, against 0.04 ms split like this
+// (docs/dev/WATER.md, "Stars in the water"). 1: the caller's compare with shadeStarGate (most of a night sky stops there);
+// 2: shadeWaterStarKeep, a point among its neighbours; 3: shadeWaterStarCut, the catalogue.
+static __attribute__((noinline)) float3 shadeWaterStarCut(float3 scr, float3 rs, texture2d<half> lut, sampler lutS, constant ShadeFrame &f, constant ShadeLook &L,
+                                                          float keep) {
+	float4 atmo = shadeSkyLookupRGBA(rs, lut, lutS, f);
+	float3 excess = max(scr - atmo.rgb, 0.0);
+	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
+	float3 star = min(excess, shadeStarsSeen(rs, f, L, atmo.a, pixelAngle, 1.6));
+	return scr - star * (1.0 - keep);
+}
+
+static __attribute__((noinline)) float3 shadeWaterStarKeep(float3 scr, float2 uvp, float3 rs, texture2d<half> lut, sampler lutS, texture2d<half> prev,
+                                                           float prevExposure, constant ShadeFrame &f, constant ShadeLook &L, float keep) {
+	keep = mix(1.0, keep, smoothstep(0.10, 0.22, -f.sunDirWorld.w));
+	float rm = L.sunGeom.z;
+	keep = mix(keep, 1.0, smoothstep(cos(rm * 4.0), cos(rm * 2.0), dot(rs, f.moonDirWorld.xyz)));
+	if (keep >= 0.999) return scr;
+	// a point: brighter than the mirrored image 4 pixels to each side (a cloud's lit edge, the moon's glow and far land are not)
+	float2 px = float2(4.0 / float(prev.get_width()), 0.0);
+	float side = max(shadeLuma(float3(prev.sample(shadeWaterLinear, saturate(uvp + px), level(0.0)).rgb)),
+	                 shadeLuma(float3(prev.sample(shadeWaterLinear, saturate(uvp - px), level(0.0)).rgb))) / prevExposure;
+	if (shadeLuma(scr) <= side * 1.15) return scr;
+	return shadeWaterStarCut(scr, rs, lut, lutS, f, L, keep);
+}
+
+// (mcopt.shade.water.starReflFixed) A star as the flat water mirrors it: the star in last frame's image toward rflat, the mirror
+// direction of the face itself. The ripples' own image of a star is a handful of dots, one per facet, and each dot
+// rides its facet across the screen while the camera walks (measured: 8 to 33 pixels a frame at a walk). So what the rippled
+// mirror shows of a star is taken out (shadeWaterStarKeep with keep 0) and the star is put back once, where a still lake
+// would show it, after the water's two temporal blends: both would carry it along with the surface.
+// The caller reads sF, last frame's image toward rflat at uvF, and calls only where it is brighter than shadeStarGate: this
+// function called for every water pixel cost 1.56 ms on a lake at 4K, the read and the compare in the caller 0.11 ms.
+static __attribute__((noinline)) float3 shadeWaterStarFlat(float3 sF, float2 uvF, float3 rflat, texture2d<half> lut, sampler lutS, depth2d<float> depth,
+                                                           texture2d<half> prev, float prevExposure, constant ShadeFrame &f, constant ShadeLook &L, float keep) {
+	float rm = L.sunGeom.z;
+	keep *= smoothstep(0.10, 0.22, -f.sunDirWorld.w) * (1.0 - smoothstep(cos(rm * 4.0), cos(rm * 2.0), dot(rflat, f.moonDirWorld.xyz)));
+	if (keep <= 0.001) return float3(0.0);
+	float2 px = float2(4.0 / float(prev.get_width()), 0.0);
+	float side = max(shadeLuma(float3(prev.sample(shadeWaterLinear, saturate(uvF + px), level(0.0)).rgb)),
+	                 shadeLuma(float3(prev.sample(shadeWaterLinear, saturate(uvF - px), level(0.0)).rgb))) / prevExposure;
+	if (shadeLuma(sF) <= side * 1.15) return float3(0.0);
+	// the sky itself is there now: not the land, a mob or a block placed since
+	float4 c = f.viewProj * float4(rflat, 0.0);
+	float2 uv = c.xy / max(c.w, 1e-4) * 0.5 + 0.5;
+	if (c.w <= 1e-4 || any(uv <= 0.0) || any(uv >= 1.0)) return float3(0.0);
+	float2 size = shadeWaterRenderSize(f, float2(depth.get_width(), depth.get_height()));
+	if (depth.read(uint2(clamp(uv * size, float2(0.0), size - 1.0))) > 0.0) return float3(0.0);
+	float2 edge = saturate(min(uv, 1.0 - uv) * 12.0);
+	float4 atmo = shadeSkyLookupRGBA(rflat, lut, lutS, f);
+	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
+	return min(max(sF - atmo.rgb, 0.0), shadeStarsSeen(rflat, f, L, atmo.a, pixelAngle, 1.6)) * (keep * edge.x * edge.y);
+}
+#endif
+
 static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposure, constant ShadeFrame &f, constant ShadeLook *L, constant ShadeResources *R,
-                                texture2d<half> lut, sampler lutS, depth2d<float> depth, texture2d<half> prev, float seenK = 1.0, bool haveC = false, float4 cIn = float4(0.0)) {
+                                texture2d<half> lut, sampler lutS, depth2d<float> depth, texture2d<half> prev, float seenK = 1.0, bool haveC = false, float4 cIn = float4(0.0),
+                                float starKeep = 1.0) {
 	bool volumetricClouds = L != nullptr && R != nullptr && L->clouds0.w > 0.5;
 #ifdef SHADE_WATER_EDGE_REFL
 	bool domeSides = volumetricClouds && L->clouds1.x > 0.5;
@@ -1744,7 +1808,12 @@ static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposur
 						pw = h.xyz / h.w;
 					}
 					scr = shadeWaterHazed(scr, pw, o, f, L);
-				} else if (rs.y > 0.02 && !volumetricClouds) {
+				}
+#ifdef SHADE_WATER_STARS
+				else if (starKeep < 1.0 && L != nullptr && f.sunDirWorld.w < -0.10 && shadeLuma(scr) > shadeStarGate(f)) // (night only: keep is 1 by day)
+					scr = shadeWaterStarKeep(scr, uvp, rs, lut, lutS, prev, prevExposure, f, *L, starKeep);
+#endif
+				if (z <= 0.0 && rs.y > 0.02 && !volumetricClouds) {
 					float3 plain = shadeSkyLookup(rs, lut, lutS, f);
 					float ls = shadeLuma(plain);
 					float cloudy = saturate(abs(shadeLuma(scr) - ls) / max(ls, 1e-5) * 4.0);
@@ -3189,6 +3258,49 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	float4 dcRr = f.viewProj * float4(rr, 0.0);
 #endif
 	float3 rl = normalize(mix(rs, rr, 0.6));
+	// the stars' share kept (mcopt.shade.water.starRefl), and with .starReflSoft spread by the waves: the
+	// mirrored sky follows the calm normal rr, but the surface's own normal sends each pixel's reflection |rs - rr| away from it, and a
+	// point of light seen through that spread keeps about (footprint / spread)^2 of its peak (0.06 rad: no change on still water)
+#ifndef SHADE_WATER_STARS
+	const float starKeep = 1.0;
+#else
+	float starKeep = 1.0;
+	float3 starFlat = float3(0.0);
+	{
+		uint q = uint(round(fract(wp.far.z) * 256.0)); // 0: untouched (ShadeWater.starReflCode)
+		bool soft = q >= 101u;
+		starKeep = q == 0u ? 1.0 : float(soft ? q - 101u : q) * 0.01;
+		if (soft) { float sp = length(rs - rr) / 0.06; starKeep /= 1.0 + sp * sp; }
+		// (mcopt.shade.water.starReflFixed, user1.y bit 16) the stars where the face itself mirrors them (shadeWaterStarFlat): none
+		// is kept of the rippled mirror's
+		// (not in the variants whose sky reflection leaves out the on-screen sky: Fast, the far band, the pricing ones)
+#if defined(SHADE_WOFF_FAST) || defined(SHADE_PRICE_NOSKY) || defined(SHADE_WOFF_REFL)
+		const bool starScreen = false;
+#else
+		const bool starScreen = !SHADE_FAR_NOSKY;
+#endif
+		if (starScreen && q != 0u && top && w.prevExposure > 0.0 && w.look != nullptr && ((int(w.look->user1.y) >> 16) & 1) != 0) {
+			float3 rf = reflect(v, w.nFace);
+			rf = normalize(float3(rf.x, max(rf.y, horizon), rf.z));
+			// the share alone: the waves' spread (.starReflSoft) follows each ripple, so under a camera that walks it would dim
+			// every star to its mean and give them back at the first halt. (Asking the catalogue's cells first, to spare nine
+			// pixels in ten the read of last frame's image, cost four times the read: 0.41 against 0.11 ms on a lake at 4K.)
+			// No read where the mirror returns too little of a star to show: under 1.25 % of it (looking down into the water,
+			// where Fresnel leaves 2 %), fading in up to 2.5 %.
+			float pctF = float(soft ? q - 101u : q) * 0.01, show = fres * pctF * 80.0 - 1.0;
+			if (f.sunDirWorld.w < -0.10 && show > 0.0) {
+				float4 pf = w.look->prevViewProjNoJitter * float4(rf, 0.0);
+				float2 uvF = pf.xy / max(pf.w, 1e-4) * 0.5 + 0.5;
+				if (pf.w > 1e-4 && all(uvF > 0.0) && all(uvF < 1.0)) {
+					float3 sF = float3(prev.sample(shadeWaterLinear, uvF, level(0.0)).rgb) / w.prevExposure;
+					if (shadeLuma(sF) > shadeStarGate(f))
+						starFlat = shadeWaterStarFlat(sF, uvF, rf, lut, lutS, depth, prev, w.prevExposure, f, *w.look, pctF) * (open * saturate(show));
+				}
+			}
+			starKeep = 0.0;
+		}
+	}
+#endif
 #if defined(SHADE_SSR) && defined(SHADE_LEAN_ABOVE)
 	bool needSkyRefl = ssrW < 0.999;
 #else
@@ -3212,13 +3324,13 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #ifdef SHADE_WOFF_REFL
 		refl = 0.0;
 #elif defined(SHADE_WOFF_FAST)
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, 0.0, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, 0.0, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
 #elif defined(SHADE_PRICE_NOSKY)
 		if (open > 0.001) refl = shadeSkyLookup(rl, lut, lutS, f) * open;
 #elif defined(SHADE_WFAR_SKY)
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, SHADE_FAR_NOSKY ? 0.0 : w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0 - farT, true, dcRr) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, SHADE_FAR_NOSKY ? 0.0 : w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0 - farT, true, dcRr, starKeep) * open;
 #else
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
 #endif
 		// (FT2.10, w.cave.z) where no sky lights the water, what it mirrors beyond SSR (off screen, behind the camera) was black: the
 		// waves had nothing to show by, and a strip of water in a cave read as flat dark glass next to a lake's rippled sky (Gael
@@ -3426,6 +3538,14 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 			}
 		}
 	}
+#endif
+	// (mcopt.shade.water.starReflFixed) the stars the flat face mirrors, after the two temporal blends above
+#ifdef SHADE_WATER_STARS
+#ifndef SHADE_LEAN_NOFALLS
+	color += starFlat * (fres * (1.0 - miss) * (1.0 - hitWeight));
+#else
+	color += starFlat * (fres * (1.0 - hitWeight));
+#endif
 #endif
 
 #if defined(SHADE_FOAM) && !defined(SHADE_PRICE_NOFOAM)

@@ -709,7 +709,7 @@ public final class ShadeLook {
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
-		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags
+		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags() + 256f * dhStarRefl() + 65536f * starFixed(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags, 8-15 dhStarRefl
 			Live.f(U + "foam", 1f, 0f, 3f), Live.f(U + "refraction", 1f, 0f, 3f));
 		// user2: x the sun's glint on water (user.glint), y beacon radiance, z (candidate 6) Distant Horizons' sea: the swell's strength
 		// (ShadeWater.dhSwell, 0 = flat), w its share in the mirrored direction (= the near water's mcopt.shade.water.swellRefl)
@@ -766,6 +766,16 @@ public final class ShadeLook {
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
 		if (this.darkLift > 1f) b.putFloat(FLASH + 12, b.getFloat(FLASH + 12) / this.darkLift);
+	}
+
+	/** user1.y bit 16 (mcopt.shade.water.starReflFixed, live, on; used below starRefl 100): the stars mirrored once, by the flat face. */
+	private static int starFixed() {
+		return Live.b("mcopt.shade.water.starReflFixed", true) ? 1 : 0;
+	}
+
+	/** user1.y bits 8-15: 0 = the far sea mirrors the stars as before, else ShadeWater.starReflCode (dh_terrain.fs.metal dhWaterReflection, dhWaterStar). */
+	private static int dhStarRefl() {
+		return mcopt.metal.shade.water.ShadeWater.starReflCode();
 	}
 
 	/** Live flags in user1.y above its bit 0 (an exact small float), shared by the two terrain libraries and DH's HDR copy (shade_look.metal). */

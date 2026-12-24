@@ -25,6 +25,9 @@ public class OwnDump {
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
 		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b, true));
+		// the stars in the water (ShadeMsl.WATER_STARS), as at night from above, from below and under path tracing
+		for (int b : new int[] {ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS, ow | ShadeMsl.LEAN_ABOVE, ow, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.GI})
+			Files.writeString(out.resolve("frag_t_stars_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.WATER_STARS, true));
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
