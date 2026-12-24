@@ -31,6 +31,7 @@ public final class CompatMixinPlugin implements IMixinConfigPlugin {
 				+ (DhCompat.versionSupported() ? "" : " (tested: " + DhCompat.range() + ")"));
 			return apply;
 		}
+		if (mixinClassName.endsWith(".DhBlockIdMixin")) return DhCompat.blockIds();
 		return false;
 	}
 

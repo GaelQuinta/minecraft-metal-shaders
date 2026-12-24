@@ -66,6 +66,7 @@ int main(int argc, const char **argv) {
 					case MTLDataTypeFloat2: f = MTLVertexFormatFloat2; size = 8; break;
 					case MTLDataTypeInt2: f = MTLVertexFormatShort2; size = 4; break;
 					case MTLDataTypeUInt3: f = MTLVertexFormatUInt3; size = 12; break; // (Distant Horizons' LOD vertices)
+					case MTLDataTypeUInt4: f = MTLVertexFormatUChar4; size = 4; break; // (those of DH 3.4)
 					case MTLDataTypeUInt: f = MTLVertexFormatUInt; size = 4; break;
 					default: f = MTLVertexFormatFloat; size = 4; break;
 				}

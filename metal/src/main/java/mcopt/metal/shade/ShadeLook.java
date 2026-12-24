@@ -775,7 +775,8 @@ public final class ShadeLook {
 		return (Live.b("mcopt.shade.dh.grass", true) ? 1 : 0)
 			| (water && Live.b("mcopt.shade.dh.absorption", true) ? 2 : 0)
 			| (water && Live.b("mcopt.shade.dh.shore", true) ? 4 : 0)
-			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 2) << 3);
+			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 3) << 3)
+			| (Live.b("mcopt.shade.dh.glow", true) ? 32 : 0);
 	}
 
 	/** (dark nights) What darkNightEv multiplied the exposure reference by this frame (1 = nothing). */
