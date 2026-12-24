@@ -1756,12 +1756,24 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (depthCopy.read(px) == 0.0) {
 			half4 lod = sceneCopy.read(px);
 			if (lod.a < 0.0h) {
-				radiance = float3(lod.rgb) / max(ex, 1e-6);
+				float3 far = float3(lod.rgb) / max(ex, 1e-6);
 				if (shadeFeature(sl, SHADE_FEATURE_HAZE) && sf.fogColor.a < 0.5) {
 					float3 T;
 					float3 S = shadeHazeInscatter(p, sf, sl, 1.0, T);
-					radiance = max(radiance - S, 0.0) / max(T, 0.01);
+					far = max(far - S, 0.0) / max(T, 0.01);
 				}
+				// DH's own water lies on this same surface and is taken whole. A surface behind it is the bed or an underwater
+				// wall: it shows through as much water as a bed of the near mesh would (shadeWaterAbove's path), or it stood
+				// dry and sharp in the water's place. In mode 2 the alpha is -1 / distance, never nearer than 16 blocks. The
+				// slack is half a step of that code and the two meshes' surface heights. Mode 1 has no distance.
+				float3 keep = float3(1.0);
+				if (sl.waterShadow.y > 1.5) {
+					float d = length(p), down = abs(p.y) / max(d, 1e-3);
+					float slack = d * sqrt(d) / 508.0 + 0.15 / max(down, 0.15 / max(d, 0.15));
+					float path = max(-1.0 / min(float(lod.a), -1e-5) - max(d, 16.0) - slack, 0.0);
+					keep = float3(exp(-shadeWaterExtinction(tint, &sl) * half(min(path * (1.0 + down), 512.0))));
+				}
+				radiance = mix(radiance, far, keep);
 			}
 		}
 	}
