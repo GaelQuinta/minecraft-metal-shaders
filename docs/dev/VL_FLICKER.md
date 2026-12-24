@@ -201,3 +201,17 @@ recording, 8 s phases alternated three times in one run (`vl-unjit-ab2`): pixels
 frame to the next, per frame: 3 = 1583 / 1589 / 1585, 7 = 1126 / 1128 / 1123, god rays off 1509. Per-pixel temporal std
 p99 2.10 -> 2.02. Mean images of 3 and 7 differ as much as two phases of 3 (0.28 vs 0.26 levels): same picture. Cost: a
 vector add per texel.
+
+The dark rays (2026-12-23): their march toward the sun reads last frame's mask, which is written along that unjittered ray too,
+but both ends of the march were still looked up with last frame's jitter in them, up to a quarter of a mask texel off and at
+another place every frame. With bit 2 the jitter comes off there as well. Found in the code; no picture was compared.
+
+Cost in a forest (2026-12-23), M1 Max, output 3840x2036 at 75 %, Distant Horizons, AO High, still camera, frame interval,
+`airEdgeSteps` 2 against 1 switched live, alternated twice in one game (6 s phases, equal ones within 0.02 ms):
+
+| | 1 | 2 (default) | |
+|---|---|---|---|
+| under the trees, noon | 18.01 | 18.33 | +0.32 ms |
+| over the open sea, noon | 27.01 | 27.04 | +0.03 ms |
+
+With the edge steps off, everything else here takes about 0.1 ms under the trees (`main`'s jar: 17.88 ms before and after).
