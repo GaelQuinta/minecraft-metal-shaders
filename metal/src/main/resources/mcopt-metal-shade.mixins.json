@@ -22,6 +22,10 @@
 		"ShadeRainSplashMixin",
 		"ShadeSelfLitMixin",
 		"ShadeGlowSquidMixin",
+		"ShadeFireflyParticleMixin",
+		"ShadeFireflyBushSpriteMixin",
+		"ShadeFireflyBushBlockMixin",
+		"ShadeFireflyBushAnimMixin",
 		"ShadeGlowParticleMixin"
 	],
 	"injectors": {

@@ -164,6 +164,41 @@ static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn
 static inline bool shadeSeaLanternAt(float2 uv, constant ShadeLook &L) {
 	return shadeInRect(uv, L.seaLantern);
 }
+// (mcopt.shade.fireflies, ShadeFireflies) The firefly bush's glowing texels (its emissive sprite; the game draws it at
+// block light 15, torch amber here): their own light in the fireflies' colour instead, over the plant's own light.
+// The game dims and lights them with the sprite's animation, one for every bush: all bushes went in step. With
+// mcopt.shade.fireflies.blink (a lit share in fireflyLook.y) that animation is held on one frame and each texel of each
+// bush has its own cycle here: its length (2.5 to 5 s over the speed in fireflyLook.z; a whole number of cycles an hour,
+// as the clock t wraps every hour) and its phase from a hash of the bush's block and of the texel's place in the sprite. The block is floor(world): the
+// three glowing texels sit 0.2 blocks or more inside their block, so a swaying plant does not leave it. (A phase linear
+// in the world position, the first version, put bushes a diagonal step apart in step: 391 + 635 = 1024 + 2.)
+static inline bool shadeFireflyBushAt(float2 uv, constant ShadeLook &L) {
+	return shadeInRect(uv, L.fireflyBush);
+}
+// The fireflies' colour, scene-linear.
+static inline float3 shadeFireflyColour(constant ShadeLook &L) {
+	uint u = uint(L.fireflyLook.x);
+	return float3(shadeToLinear(half3(float3(float(u & 255u), float((u >> 8) & 255u), float((u >> 16) & 255u)) * (1.0 / 255.0))));
+}
+// How lit a glowing texel is now, 0 (dark, between two blinks) to 1; 1 always without the shader's blink.
+// world: the fragment's world position, wrapped every 1024 blocks.
+static inline float shadeFireflyLit(float2 uv, float3 world, float t, constant ShadeLook &L) {
+	uint v = uint(L.fireflyLook.y) >> 8;
+	if (v == 0u) return 1.0;
+	float duty = float(v) * (1.0 / 510.0);
+	int2 cell = int2(floor((uv - L.fireflyBush.xy) / (L.fireflyBush.zw - L.fireflyBush.xy) * 16.0));
+	int3 block = int3(fmod(floor(world) + 1024.0, 1024.0));
+	int3 key = int3(block.x * 16 + cell.x, block.y * 16 + cell.y, block.z);
+	float cycles = max(floor(mix(720.0, 1440.0, shadeHash01(shadeHash3(key, 0x5f1e3a7du))) * L.fireflyLook.z), 1.0);
+	float phase = t * (6.2831853 / 3600.0) * cycles + 6.2831853 * shadeHash01(shadeHash3(key, 0x1b873593u));
+	// lit while the wave is above 1 - 2 duty (duty 0.25: half the cycle, with the rise and the fall)
+	float lo = 1.0 - 2.0 * duty;
+	return smoothstep(lo, min(lo + 0.65, 1.0), 0.5 + 0.5 * sin(phase));
+}
+// A glowing texel's light when lit. lin: its texel, linear.
+static inline float3 shadeFireflyGlow(float3 lin, constant ShadeLook &L) {
+	return shadeFireflyColour(L) * (dot(lin, float3(0.2126, 0.7152, 0.0722)) * 3.0 * float(uint(L.fireflyLook.y) & 255u) * (1.0 / 255.0));
+}
 static inline float3 shadeCoolGlow(float3 lin, float cov) {
 	float m = max(max(lin.r, lin.g), lin.b);
 	return shadeHueHold(lin, 2.0) * (m * m * cov * 0.8);

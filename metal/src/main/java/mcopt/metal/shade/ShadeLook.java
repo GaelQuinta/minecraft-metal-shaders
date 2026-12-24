@@ -35,7 +35,7 @@ import org.joml.Matrix4f;
  */
 public final class ShadeLook {
 	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1328 : ShadeExperimental.PTGI ? 1312 : 1280;
+	public static final int SIZE = ShadePbr.SSR ? 1360 : ShadeExperimental.PTGI ? 1344 : 1312;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -65,10 +65,13 @@ public final class ShadeLook {
 		LAVA_STILL = 1216, LAVA_FLOW = 1232,
 		// (look pass) x the glowing blocks' look bits (emissiveLook), y grade.hueKeep; the sea lantern's atlas sprite (u0, v0, u1, v1)
 		LOOK_EM = 1248, SEA_LANTERN = 1264,
+		// (mcopt.shade.fireflies) the firefly bush's glowing sprite (u0, v0, u1, v1; 0 with the key off), then x the
+		// fireflies' colour, y their brightness and lit share, z their speed (ShadeFireflies)
+		FIREFLY_BUSH = 1280, FIREFLY_LOOK = 1296,
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
-		GI_SCENE = 1280, GI_CONTROL = 1296,
+		GI_SCENE = 1312, GI_CONTROL = 1328,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1312;
+		PBR_SSR = 1344;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -449,6 +452,7 @@ public final class ShadeLook {
 	private float lavaStillU0, lavaStillV0, lavaStillU1, lavaStillV1;
 	private float lavaFlowU0, lavaFlowV0, lavaFlowU1, lavaFlowV1;
 	private float seaLanternU0, seaLanternV0, seaLanternU1, seaLanternV1;
+	private float fireflyBushU0, fireflyBushV0, fireflyBushU1, fireflyBushV1;
 
 	void lichenRect(float u0, float v0, float u1, float v1) {
 		this.lichenU0 = u0;
@@ -470,6 +474,14 @@ public final class ShadeLook {
 		this.seaLanternV0 = v0;
 		this.seaLanternU1 = u1;
 		this.seaLanternV1 = v1;
+	}
+
+	/** (mcopt.shade.fireflies) the atlas sprite of the firefly bush's glowing texels (block/firefly_bush_emissive). */
+	void fireflyBushRect(float u0, float v0, float u1, float v1) {
+		this.fireflyBushU0 = u0;
+		this.fireflyBushV0 = v0;
+		this.fireflyBushU1 = u1;
+		this.fireflyBushV1 = v1;
 	}
 
 	void lavaFlowRect(float u0, float v0, float u1, float v1) {
@@ -755,7 +767,10 @@ public final class ShadeLook {
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
 		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		put4(b, FIREFLY_LOOK, ShadeFireflies.packedColour(), ShadeFireflies.packedLevel(), ShadeFireflies.speed(), 0f);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
+		if (ShadeFireflies.on()) put4(b, FIREFLY_BUSH, this.fireflyBushU0, this.fireflyBushV0, this.fireflyBushU1, this.fireflyBushV1);
+		else put4(b, FIREFLY_BUSH, 0f, 0f, 0f, 0f);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);
