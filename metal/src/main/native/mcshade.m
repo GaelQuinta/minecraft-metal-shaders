@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 19  // entries of ShadeResources (shade_look.metal) through ssgiPrev
+#define SHADE_RESOURCES 20  // entries of ShadeResources (shade_look.metal) through vlFroxel
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -68,6 +68,8 @@ static id<MTLTexture> dummyTexture;
 id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
 id<MTLTexture> mc_gi_cloud_shadow(void) { return resourceTextures[12]; }
+id<MTLTexture> mc_shade_cloud_screen(void) { return resourceTextures[14]; }
+id<MTLTexture> mc_shade_dummy(void) { return dummyTexture; }
 
 ShadeState *mc_shade_new(Ctx *ctx) {
 	@autoreleasepool {

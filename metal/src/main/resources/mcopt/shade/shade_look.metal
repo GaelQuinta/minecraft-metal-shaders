@@ -192,6 +192,14 @@ struct ShadeResources {
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
 #endif
 #endif
+	// (entries are positional: a library built without AO / SSGI keeps their slots, so the ones after them stay in place)
+#ifndef SHADE_AO
+	texture2d<half> _slot17;
+#endif
+#if !defined(SHADE_AO) || !defined(SHADE_SSGI)
+	texture2d<half> _slot18;
+#endif
+	texture3d<half> vlFroxel;    // 19 RGBA16F the air's light (rgb) and transmittance (a) from the eye to each distance (vl.metal vl_froxel)
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of

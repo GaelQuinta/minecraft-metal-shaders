@@ -65,7 +65,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
 
     // Air-mode defaults, with no forest medium or shadow casters. The only possible
     // shadow in this clear scene is from the actual screen-space crepuscular march.
-    float params[124]={0}, stateData[4]={0};
+    float params[132]={0}, stateData[4]={0};
     float *p=params, *state=stateData;
     put4(p,0,W,H,W*2,H*2);                       // size: quality preset's half resolution
     put4(p,16,1,128,16,.68);                      // shape
@@ -96,7 +96,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         [e setRenderPipelineState:pipe];
         [e setFragmentBytes:u.bytes length:FRAME atIndex:16];
         [e setFragmentBytes:(const char*)u.bytes+FRAME length:LOOK atIndex:17];
-        [e setFragmentBytes:p length:496 atIndex:0]; [e setFragmentBytes:state length:16 atIndex:1];
+        [e setFragmentBytes:p length:528 atIndex:0]; [e setFragmentBytes:state length:16 atIndex:1];
         [e setFragmentBuffer:resources offset:0 atIndex:19]; [e useResource:lut usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
         [e setFragmentTexture:depth atIndex:0]; [e setFragmentTexture:prev atIndex:1];
         [e setFragmentTexture:grid atIndex:2]; [e setFragmentTexture:shadow atIndex:16]; [e setFragmentTexture:lut atIndex:17];
