@@ -141,7 +141,17 @@ public final class ShadePost {
 
 	/** (#170) A lens effect is on (one of the three keys above 0) and can draw: the lights' kernel and the pass run. */
 	private static boolean flareOn(long depth) {
-		if (depth == 0 || !(lens(SUN_GLARE) > 0f || lens(LENS_GHOSTS) > 0f || lens(LENS_RING) > 0f)) return false;
+		if (depth == 0) return false;
+		if (!(lens(SUN_GLARE) > 0f || lens(LENS_GHOSTS) > 0f || lens(LENS_RING) > 0f)) {
+			if (flareTex != 0) { // (switched off: its ~8 MB at 4K go back)
+				ShadeRender.resource(RES_LENS_FLARE, 0);
+				retire(flareTex);
+				flareTex = 0;
+			}
+			return false;
+		}
+		// (shade_flare_vis draws nothing outside the overworld or with the camera in a fluid or powder snow)
+		if (Shade.frame().dimension != ShadeFrame.DIM_OVERWORLD || Shade.frame().fogType != ShadeFrame.FOG_AIR) return false;
 		if (psoFlareVis != 0) return true;
 		// built the first time one is switched on, not with the chain: with both pipelines made at start the frame cost
 		// ~0.1-0.2 ms more with all keys at 0 (M1 Max, 2940x1846 at 75 %, lab 471-506; not explained, but gone this way). Built

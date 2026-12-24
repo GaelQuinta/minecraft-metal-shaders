@@ -231,7 +231,9 @@ an effect is switched on, not with the post chain: built at start, the frame cos
 alternated runs against main, M1 Max, labs 471-497; bisected to the two pipelines' creation, cause not found); built on
 first use, +0.02 (noise, labs 507-514). They are built on the compile pool (`ShadeCompile.background`), not the render
 thread, where the first frame took 73 ms with Metal's shader cache cold (lab 520); until both are ready nothing draws (and
-the sky keeps its aureole), a failure switches the effects off once, and one build is ever requested.
+the sky keeps its aureole), a failure switches the effects off once, and one build is ever requested. With every
+effect back at 0 the half-size target (about 8 MB at 4K) is released, and outside the Overworld or with the camera in water,
+lava or powder snow neither the lights' kernel nor the pass runs: they drew nothing there (2026-12-23).
 
 Tried and dropped: ghosts mirrored from the bloom (they copied any bright shape, the silver lining of a cloud included, into
 opaque blobs); the light's visibility read in the final pass (the same texels in every pixel: +0.35 ms at 1440p, each
