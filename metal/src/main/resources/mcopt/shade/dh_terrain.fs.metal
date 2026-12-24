@@ -161,7 +161,7 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 		float3 rs = reflect(v, ns);
 		rs.y = abs(rs.y);
 		float3 r = normalize(mix(rs, rf, 0.6));
-		float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf);
+		float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf) * shadeNightDepth(r, sf, sl); // (night depth: as the sky drawn)
 #ifdef SHADE_WATER_EDGE_REFL
 		float4 cd = shadeCloudsDome(rf, sl, sr.cloudDome);
 #else

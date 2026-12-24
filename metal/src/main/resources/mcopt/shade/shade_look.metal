@@ -137,7 +137,7 @@ struct ShadeLook {
 #endif
 };
 
-// ShadeLook.tier.y feature bits (bits 23-30 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
+// ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.
 #define SHADE_DH_GRASS 1
 #define SHADE_DH_ABSORPTION 2
