@@ -62,8 +62,8 @@ Other settings: `moonOrbitAngle` (the path's lean off the sun's, default 14.6 de
 * Lunar: the Earth's shadow is centred on the antisolar point, umbra 2.7 and penumbra 4.9 moon radii (the real ratios).
   The disc is shaded per pixel (the shadow's curved edge sweeps across it, copper inside); the ground's moonlight is the
   same shadow averaged over the disc (`ShadeFrame.moonLit`, `LunarOrbit.shadowLight` mirrors `shadeMoonDisc`).
-* Odds in REALISTIC: those of the real sky, from the Earth's centre (the game's view): over 100 game years, 0.97 solar eclipses a year (all
-  partial, `tools/eclipse/results`) and 2.3 lunar (1.4 umbral, 0.85 total; the real averages are 2.4, 1.5 and 0.7); every total lunar eclipse
+* Odds in REALISTIC: those of the real sky, from the Earth's centre (the game's view): over 100 game years, 0.97 solar eclipses a year (as seen from
+  the Earth's centre, all partial; *Eclipses from the best spot* makes the central ones total or annular) and 2.3 lunar (1.4 umbral, 0.85 total; the real averages are 2.4, 1.5 and 0.7); every total lunar eclipse
   from 2000 to 2019 is on its real date. `eclipses` 0 = never holds at every Sun size / Moon size.
 * Odds in ORBIT: the game's discs are ~8× wider than the real ones (2° and 2.5° radii), which with the real 5.145° inclination would
   eclipse nearly every month, so the inclination is scaled: `orbit angle / Eclipses` (14.6° at 100 %). Measured over 400 lunations at 100 %:
@@ -83,7 +83,8 @@ waning differ. The air reddens and dims a low moon (`shadeMoonAir`). *Moon relie
 
 ## The real surface (optional, NASA data)
 
-No image ships in the repo. With NASA's CGI Moon Kit (https://svs.gsfc.nasa.gov/4720: the LROC colour map and the LOLA height
+Two maps baked from NASA's CGI Moon Kit ship in the jar (`metal/src/main/resources/assets/mcopt-metal/shade/moon/`, credit in
+`NASA_CREDIT.txt` beside them). To bake them again, with NASA's CGI Moon Kit (https://svs.gsfc.nasa.gov/4720: the LROC colour map and the LOLA height
 map; credit "NASA's Scientific Visualization Studio", check the page's usage terms) the moon is the real one:
 
     pip install numpy pillow tifffile

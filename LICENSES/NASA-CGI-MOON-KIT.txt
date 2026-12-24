@@ -1,4 +1,4 @@
-NASA CGI Moon Kit (optional data; not included in this repository)
+NASA CGI Moon Kit (optional to use; two maps baked from it are included in this repository)
 
 Source:    https://svs.gsfc.nasa.gov/4720  (NASA Scientific Visualization Studio, released 2019-09-06, last updated 2026-01-09)
 Made by:   Ernie Wright (visualizer), Noah Petro (scientist, NASA/GSFC)

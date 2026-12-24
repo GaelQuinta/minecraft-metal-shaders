@@ -22,7 +22,7 @@ import org.lwjgl.system.MemoryUtil;
  * into two S x S PNG atlases (moon_albedo.png, moon_normal.png: the equirectangular map on top, its mip chain below), and this
  * class uploads them once and binds them as the sky pass's fragment textures 40 and 41 (sky.fs.metal moonAlbedo / moonNormal).
  * shadeMoonDisc reads them (shade_m2.metal lunarAtlas) in place of its procedural surface; ShadeLook.celestial[1].w carries S (0 = no map,
- * the procedural moon). No image ships in this repository: the PNGs are looked up in &lt;game dir&gt;/config/mcopt-metal/moon/
+ * the procedural moon). Baked maps ship in the jar; the PNGs are looked up first in &lt;game dir&gt;/config/mcopt-metal/moon/
  * first (no rebuild needed) and then in the jar under assets/mcopt-metal/shade/moon/. Render thread only.
  */
 public final class ShadeMoonMap {
