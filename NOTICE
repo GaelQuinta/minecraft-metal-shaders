@@ -60,3 +60,10 @@ Native shading ambient occlusion (metal/src/main/resources/mcopt/shade/cortao.me
 prepass with stochastic mip selection, spiral sampling, circular occluder construction, tangent-space ray masks and
 lookup table generation are adapted from CORTAO (https://github.com/theagentd/CORTAO), commit 420b168,
 Copyright (c) 2026 Daniel Isheden, MIT License (full text in LICENSES/MIT-CORTAO.txt).
+
+Moon orbit, phases, eclipses and surface (metal/src/main/java/mcopt/metal/shade/LunarOrbit.java, ShadeMoonMap.java; shade_m2.metal
+shadeMoonDisc; tools/moon/make_moon_map.py): original code. The Eclipse Shaders pack was a reference for what to have only; none of its
+code, textures or images is used. The procedural moon places the maria and craters at the public catalogue's selenographic positions
+(numbers, not an image). The optional real moon surface uses NASA's CGI Moon Kit (https://svs.gsfc.nasa.gov/4720; the LRO LROC colour
+mosaic and the LOLA heights; credit: NASA's Scientific Visualization Studio): no NASA file is included in this repository, the user bakes
+them with tools/moon/make_moon_map.py. See LICENSES/NASA-CGI-MOON-KIT.txt.

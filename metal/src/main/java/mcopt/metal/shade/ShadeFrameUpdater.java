@@ -213,6 +213,20 @@ public final class ShadeFrameUpdater {
 			int phase = Live.b(ShadeLook.U + "moonPhases", true) ? sky.moonPhase.index() : 0;
 			f.moonPhase = MOON_BRIGHTNESS[Math.floorMod(phase, 8)];
 			moonPhaseIndex = phase;
+			f.sunVisible = 1f;
+			f.moonLit = 1f;
+			f.moonRed = 0f;
+			// (lunar orbit) the moon on its own orbit: its place, its lit share from the true sun-moon angle, and the two eclipses'
+			// shares of light (LunarOrbit); vanilla's moon opposite the sun above stays the answer while the orbit is off
+			ShadeMoonMap.ensure(); // (real moon map) loads the NASA maps once, when they are installed
+			LunarOrbit.State lunar = LunarOrbit.update(sunAngle, phase, state.gameTime + (double) partial);
+			if (lunar.valid()) {
+				f.moonDir.set((float) lunar.dir[0], (float) lunar.dir[1], (float) lunar.dir[2]);
+				if (lunar.realPhase) f.moonPhase = (float) (lunar.lit * lunar.moonLit); // ROTATION keeps vanilla's phase (and its brightness)
+				f.moonLit = (float) lunar.moonLit;
+				f.sunVisible = (float) lunar.sunVisible;
+				f.moonRed = (float) lunar.moonRed;
+			}
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
 			Vector3fc skyColor = sky.skyColor;
@@ -224,6 +238,9 @@ public final class ShadeFrameUpdater {
 		} else {
 			f.sunDir.set(0f, 1f, 0f);
 			f.moonDir.set(0f, -1f, 0f);
+			f.sunVisible = f.moonLit = 1f;
+			f.moonRed = 0f;
+			LunarOrbit.off();
 			f.starBrightness = 0f;
 		}
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;

@@ -18,14 +18,14 @@ struct SkyOut {
 };
 
 static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSmplr, constant ShadeFrame &sf, constant ShadeLook &sl, float ex,
-                            constant ShadeResources &sr, float2 pixel) {
+                            constant ShadeResources &sr, texture2d<half> moonAlbedo, texture2d<half> moonNormal, float2 pixel) {
 #ifdef MCOPT_HDR
 	// (2.0.1 opt) sample volumetric clouds first: opaque cloud cores (clouds.a <= 0.001) skip sky LUT, sun/moon/stars/Milky Way and aurora completely (DH-safe)
 	float4 clouds = shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_SKY) ? float4(0.0, 0.0, 0.0, 1.0) : shadeCloudsScreen(dir, sl, sr.cloudScreen);
 	float3 sky = clouds.rgb;
 	if (clouds.a > 0.001) {
 		float pixelAngle = 2.0 * atan(1.0 / max(abs(sf.proj[1][1]), 1e-3)) * sf.screen.w;
-		float3 back = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle);
+		float3 back = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, moonAlbedo, moonNormal, pixelAngle);
 		// M3 aurora (shade_dims.metal; ShadeLook.night.z, 0 unless it shows tonight): emission over the night sky
 		if (sl.night.z > 0.002) {
 			if (shadeDimsBit(sl, SHADE_DIMS_AURORA_TEX)) back += shadeAuroraTex(dir, sf, sr, pixel);
@@ -43,7 +43,7 @@ static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSm
 	}
 #else
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(sf.proj[1][1]), 1e-3)) * sf.screen.w;
-	float3 sky = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle);
+	float3 sky = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, moonAlbedo, moonNormal, pixelAngle);
 	if (sl.night.z > 0.002) {
 		if (shadeDimsBit(sl, SHADE_DIMS_AURORA_TEX)) sky += shadeAuroraTex(dir, sf, sr, pixel);
 #ifndef SHADE_LEAN_NOAURORA
@@ -66,6 +66,7 @@ static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSm
 fragment float4 main0(SkyOut in [[stage_in]], constant ShadeFrame& sf [[buffer(16)]], constant ShadeLook& sl [[buffer(17)]],
                       constant ShadeGpu& sg [[buffer(18)]], constant ShadeResources& sr [[buffer(19)]],
                       texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
+                      texture2d<half> moonAlbedo [[texture(40)]], texture2d<half> moonNormal [[texture(41)]], // (real moon map)
                       constant Fog& fog [[buffer(MCOPT_SLOT_Fog)]], constant DynamicTransforms& dt [[buffer(MCOPT_SLOT_DynamicTransforms)]])
 {
 	float ex = shadeExposure(sf, sg);
@@ -77,7 +78,7 @@ fragment float4 main0(SkyOut in [[stage_in]], constant ShadeFrame& sf [[buffer(1
 			dt.ColorModulator.a);
 	}
 	// (2.0.1 opt) single shadeSkyPixel call site: halves sky fragment shader code size and register pressure
-	float3 sky = shadeSkyPixel(normalize(in.dir), skyLut, skyLutSmplr, sf, sl, ex, sr, in.position.xy);
+	float3 sky = shadeSkyPixel(normalize(in.dir), skyLut, skyLutSmplr, sf, sl, ex, sr, moonAlbedo, moonNormal, in.position.xy);
 	if (in.vanilla.x > 0.5) {
 		float a = saturate(in.vanilla.y / max(fog.FogSkyEnd, 1e-3));
 		float b = in.vanilla.z >= fog.FogSkyEnd ? 1.0 : 0.0;

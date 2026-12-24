@@ -70,7 +70,8 @@ struct ShadeFrame {
 	float4 fogSky;              // 640  x vanilla sky fog end, y cloud fog end, z aerial haze density (1/blocks), w haze strength 0..1
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
-	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1
+	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1; w of [0]..[3]:
+	                            //      eclipse totality glow, metallic light, corona seed, crescent shadows on (shade_m2.metal)
 	                            //      (index i <-> x = i / 3.5 - 1; the sun moves in the x-y plane, so x alone sets the angle to it)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
 	float4 shadowParams;        // 832  x 1 / map size, y map size (texels), z depth bias (clip z), w normal offset (texels)
@@ -382,6 +383,26 @@ static inline float shadeMoonGlow(constant ShadeFrame &f) {
 	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x);
 }
 
+// (eclipse light) The sky and the light through a solar eclipse: ShadeSky.eclipseSky, term for term (the share of the sun the
+// moon leaves is the frame's sun intensity over the full one, ShadeSky.SUN_INTENSITY). Metallic: while the sun is a crescent
+// the sky turns cool, silvery and a little desaturated. Totality: a faint all-round horizon band, peach low and mauve higher
+// up, like a very weak sunset that is not red (the air beyond the moon's shadow is still lit).
+#define SHADE_SUN_INTENSITY 20.0f
+static inline float3 shadeEclipseSky(float3 sky, float3 dir, constant ShadeFrame &f) {
+	float e = 1.0 - saturate(f.atmosphere.x / SHADE_SUN_INTENSITY);
+	if (e < 0.3) return sky;
+	// horizon[0].w the glow's strength, horizon[1].w the metallic light's (user.eclipseGlow, user.eclipseMetal; 1 = as designed, 0 = off)
+	float m = min(smoothstep(0.30, 0.90, e) * (1.0 - smoothstep(0.985, 1.0, e)) * f.horizon[1].w, 1.0);
+	float g = smoothstep(0.90, 0.995, e) * smoothstep(0.02, 0.25, f.sunDirWorld.w) * (1.0 - 0.7 * f.weather.x) * f.horizon[0].w;
+	float l = shadeLuma(sky);
+	sky = mix(sky, float3(l), 0.35 * m) * (1.0 + (float3(0.90, 0.98, 1.10) - 1.0) * m);
+	if (g > 0.0) {
+		float a = min(abs(dir.y), 1.0), band = pow(1.0 - a, 6.0), up = smoothstep(0.0, 0.4, a);
+		sky += mix(float3(1.00, 0.60, 0.40), float3(0.78, 0.58, 0.70), up) * (SHADE_SUN_INTENSITY * 0.004) * band * g * f.atmosphere.w;
+	}
+	return sky;
+}
+
 // The sky's radiance along dir (no sun disc): sun and moon scattering, faint airglow, overcast in rain. Linear, pre-exposure.
 // art: M3 sunset art (shadeSunsetGrade) instead of M2's shadeGoldenHour.
 static inline float3 shadeAwaySunset(float3 sky, float3 dir, constant ShadeFrame &f) {
@@ -405,6 +426,7 @@ static float3 shadeSkyRadiance(float3 dir, constant ShadeFrame &f, thread float3
 	sky *= art ? shadeSunsetGrade(dir, f.sunDirWorld.xyz, f.sunDirWorld.w, rain) : shadeGoldenHour(dir.y, f.sunDirWorld.w, rain);
 	if (art) sky = shadeSunsetChroma(sky, f.sunDirWorld.w, rain);
 	sky = mix(sky, float3(l) * float3(0.92, 0.96, 1.0) * (1.0 - 0.45 * f.weather.y), rain * 0.75) * f.atmosphere.w;
+	sky = shadeEclipseSky(sky, dir, f);
 	transmittance = tr;
 	return gradeAway ? shadeAwaySunset(sky, dir, f) : sky;
 }

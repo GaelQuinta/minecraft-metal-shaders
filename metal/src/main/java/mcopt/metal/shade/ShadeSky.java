@@ -29,6 +29,8 @@ public final class ShadeSky {
 	static final float[] BETA_O = {0.650e-3f * 2.2f, 1.881e-3f * 2.2f, 0.085e-3f * 2.2f};
 	/** Moonlight tint, as the shader's shadeSkyRadiance applies it. */
 	static final float[] MOON_TINT = {0.85f, 0.95f, 1.25f};
+	/** (red moon) The moonlight's tint at full red: copper, about as bright as the moon's own tint. */
+	static final float[] MOON_RED = {1.35f, 0.55f, 0.28f};
 	static final float[] AIRGLOW = {0.0003f, 0.00045f, 0.0009f};
 
 	// ---- art direction: the knobs, in one place ----
@@ -156,14 +158,34 @@ public final class ShadeSky {
 	private static final float[] WHITE = {1f, 1f, 1f};
 
 	/** Everything the per-frame atmosphere depends on. */
-	public record Sky(float sunX, float sunY, float sunZ, float moonX, float moonY, float moonZ, float moonPhase, float rain, float thunder) {
+	public record Sky(float sunX, float sunY, float sunZ, float moonX, float moonY, float moonZ, float moonPhase, float rain, float thunder,
+			float sunVisible, float moonLit, float moonRed) {
+		/** Without an eclipse: the whole sun and the whole moonlight (the orbit off, the offline checks). */
+		public Sky(float sunX, float sunY, float sunZ, float moonX, float moonY, float moonZ, float moonPhase, float rain, float thunder) {
+			this(sunX, sunY, sunZ, moonX, moonY, moonZ, moonPhase, rain, thunder, 1f, 1f, 0f);
+		}
+
+		public Sky(float sunX, float sunY, float sunZ, float moonX, float moonY, float moonZ, float moonPhase, float rain, float thunder,
+				float sunVisible, float moonLit) {
+			this(sunX, sunY, sunZ, moonX, moonY, moonZ, moonPhase, rain, thunder, sunVisible, moonLit, 0f);
+		}
+
+		/** (red moon) The moonlight's colour: the moon's own, toward copper by moonRed (a lunar eclipse's umbra, or a blood moon). */
+		float[] moonTint() {
+			float k = Math.max(0f, Math.min(1f, this.moonRed));
+			return new float[] {MOON_TINT[0] + (MOON_RED[0] - MOON_TINT[0]) * k, MOON_TINT[1] + (MOON_RED[1] - MOON_TINT[1]) * k,
+				MOON_TINT[2] + (MOON_RED[2] - MOON_TINT[2]) * k};
+		}
+
+		/** (lunar orbit) The sun's light through a solar eclipse: the share of it the moon leaves (LunarOrbit.sunVisible). */
 		float sunIntensity() {
-			return SUN_INTENSITY;
+			return SUN_INTENSITY * this.sunVisible;
 		}
 
 		/** The moon fades in as the sun's last scattering fades out (the shader computes both only while both count). */
 		float moonIntensity() {
-			return MOON_INTENSITY * (0.35f + 0.65f * this.moonPhase) * smoothstep(-0.10f, -0.22f, this.sunY);
+			// (lunar orbit) x moonLit: the Earth's shadow over the moon in a lunar eclipse (1 otherwise), the new moon's floor too
+			return MOON_INTENSITY * (0.35f + 0.65f * this.moonPhase) * this.moonLit * smoothstep(-0.10f, -0.22f, this.sunY);
 		}
 
 		float mie() {
@@ -199,7 +221,7 @@ public final class ShadeSky {
 		out[0] = out[1] = out[2] = 0f;
 		if (sun) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), 1f, WHITE, out);
 		float moon = s.moonIntensity();
-		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), MOON_TINT, out);
+		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), s.moonTint(), out);
 		for (int k = 0; k < 3; k++) out[k] += AIRGLOW[k] * (1f - 0.5f * s.rain);
 		float l = luma(out[0], out[1], out[2]);
 		for (int k = 0; k < 3; k++) out[k] = Math.max(l + (out[k] - l) * SKY_SATURATION, out[k] * 0.5f);
@@ -244,6 +266,63 @@ public final class ShadeSky {
 			float k = (1f - sunsetAway) * (1f - smoothstep(-0.2f, 0.4f, az)) * gh;
 			float lum = luma(out[0], out[1], out[2]);
 			for (int c = 0; c < 3; c++) out[c] = mix(out[c], lum, k);
+		}
+		eclipseSky(s, dy, out); // (eclipse light) shade_common.metal shadeSkyRadiance, the same two terms
+	}
+
+	// ---- (eclipse light) the sky and the light through a solar eclipse ---------------------------------------------------------
+	// Two things a real eclipse does that the sun's share alone (Sky.sunVisible) does not:
+	//  - metallic light: while the sun is a thin crescent the light turns cool, silvery and a little desaturated (the sun is a
+	//    point-like source of white light, and the blue sky it lights is thin); it fades out as totality starts.
+	//  - the totality horizon: the sky does not go to night. All round the horizon the sunlit air beyond the moon's shadow shows
+	//    as a faint peach-amber band, mauve higher up (like a very weak, all-round sunset; deliberately not red).
+	/** Render-thread snapshots of the menu's strengths (ShadeFrame.updateAtmosphere; 1 = as designed, 0 = off); same values in horizon[0].w and [1].w. */
+	public static volatile float eclipseGlowAmount = 1f, eclipseMetalAmount = 1f;
+	/** Silver-blue cast of the crescent's light (multipliers around 1). */
+	static final float[] ECLIPSE_STEEL = {0.90f, 0.98f, 1.10f};
+	/** The totality horizon's colour at the horizon and higher up (linear; peach, not red). */
+	static final float[] ECLIPSE_PEACH = {1.00f, 0.60f, 0.40f}, ECLIPSE_ROSE = {0.78f, 0.58f, 0.70f};
+	/** Peak radiance of the totality horizon (before SKY_BRIGHTNESS), as a share of the sun's own intensity. */
+	static final float ECLIPSE_GLOW = SUN_INTENSITY * 0.004f;
+
+	/** 0..1: how metallic the light is: rises through the partial phase, gone again by totality (the glow takes over). */
+	static float eclipseMetal(float sunVisible) {
+		float e = 1f - sunVisible;
+		return Math.min(smoothstep(0.30f, 0.90f, e) * (1f - smoothstep(0.985f, 1f, e)) * eclipseMetalAmount, 1f);
+	}
+
+	/** 0..1: how much of the totality horizon shows: only in the last moments of the cover, with the sun up, thinned by rain. */
+	static float eclipseGlow(float sunVisible, float sunY, float rain) {
+		return smoothstep(0.90f, 0.995f, 1f - sunVisible) * smoothstep(0.02f, 0.25f, sunY) * (1f - 0.7f * rain) * eclipseGlowAmount;
+	}
+
+	/**
+	 * Multiplier (1 down to 0.08 at amount 1; amount 0 = off, user.eclipseSharp) on the soft shadows' penumbra: as the moon covers the sun, what is left is a thinner and thinner
+	 * crescent, a smaller and smaller light source, so shadow edges sharpen (leaf shadows turn into crescents). It starts with the
+	 * partial phase and is nearly crisp at totality. Applied to the sun's penumbra radius and the smallest blur (ShadeLook).
+	 */
+	public static float eclipseSharpness(float sunVisible, float amount) {
+		return 1f - 0.92f * amount * smoothstep(0.20f, 0.995f, 1f - sunVisible);
+	}
+
+	/** The metallic cast on the direct light (Result.light). */
+	static void eclipseLight(float sunVisible, float[] light) {
+		float m = eclipseMetal(sunVisible);
+		if (m <= 0f) return;
+		float l = luma(light[0], light[1], light[2]);
+		for (int k = 0; k < 3; k++) light[k] = mix(light[k], l, 0.45f * m) * (1f + (ECLIPSE_STEEL[k] - 1f) * m);
+	}
+
+	/** The metallic cast and the totality horizon on the sky toward dir's height dy. */
+	static void eclipseSky(Sky s, float dy, float[] out) {
+		float m = eclipseMetal(s.sunVisible), g = eclipseGlow(s.sunVisible, s.sunY, s.rain);
+		if (m > 0f) {
+			float l = luma(out[0], out[1], out[2]);
+			for (int k = 0; k < 3; k++) out[k] = mix(out[k], l, 0.35f * m) * (1f + (ECLIPSE_STEEL[k] - 1f) * m);
+		}
+		if (g > 0f) {
+			float a = Math.min(Math.abs(dy), 1f), band = (float) Math.pow(1f - a, 6.0), up = smoothstep(0f, 0.4f, a);
+			for (int k = 0; k < 3; k++) out[k] += mix(ECLIPSE_PEACH[k], ECLIPSE_ROSE[k], up) * ECLIPSE_GLOW * band * g * SKY_BRIGHTNESS;
 		}
 	}
 
@@ -291,7 +370,7 @@ public final class ShadeSky {
 		private final float[] transmittance = new float[3], sample = new float[3], up = new float[3], toward = new float[3], away = new float[3];
 		// (2.0.1 opt) cache un-mutated physical atmosphere outputs (callers like ShadeLook/ShadeDims grade/overwrite Result fields in place!)
 		private boolean cached;
-		private float cSunX, cSunY, cSunZ, cMoonX, cMoonY, cMoonZ, cMoonPhase, cRain, cThunder, cSunsetAway;
+		private float cSunX, cSunY, cSunZ, cMoonX, cMoonY, cMoonZ, cMoonPhase, cRain, cThunder, cSunsetAway, cSunVisible, cMoonLit, cMoonRed, cEclGlow, cEclMetal;
 		private boolean cSunsetArt;
 		private final float[] rawLightDir = new float[3], rawLight = new float[3], rawAmbientSky = new float[3], rawAmbientGround = new float[3],
 			rawZenith = new float[3], rawAmbientToward = new float[3], rawAmbientAway = new float[3];
@@ -330,15 +409,17 @@ public final class ShadeSky {
 		if (r.cached && r.cSunsetArt == sunsetArt && r.cSunsetAway == sunsetAway
 			&& Math.abs(s.sunX - r.cSunX) < 1e-4f && Math.abs(s.sunY - r.cSunY) < 1e-4f && Math.abs(s.sunZ - r.cSunZ) < 1e-4f
 			&& Math.abs(s.moonX - r.cMoonX) < 1e-4f && Math.abs(s.moonY - r.cMoonY) < 1e-4f && Math.abs(s.moonZ - r.cMoonZ) < 1e-4f
-			&& Math.abs(s.moonPhase - r.cMoonPhase) < 1e-4f && Math.abs(s.rain - r.cRain) < 1e-4f && Math.abs(s.thunder - r.cThunder) < 1e-4f) {
+			&& Math.abs(s.moonPhase - r.cMoonPhase) < 1e-4f && Math.abs(s.rain - r.cRain) < 1e-4f && Math.abs(s.thunder - r.cThunder) < 1e-4f
+			&& r.cEclGlow == eclipseGlowAmount && r.cEclMetal == eclipseMetalAmount
+			&& Math.abs(s.sunVisible - r.cSunVisible) < 1e-4f && Math.abs(s.moonLit - r.cMoonLit) < 1e-4f && Math.abs(s.moonRed - r.cMoonRed) < 1e-4f) {
 			r.restoreRaw();
 			return;
 		}
 		r.cached = true;
 		r.cSunX = s.sunX; r.cSunY = s.sunY; r.cSunZ = s.sunZ;
 		r.cMoonX = s.moonX; r.cMoonY = s.moonY; r.cMoonZ = s.moonZ;
-		r.cMoonPhase = s.moonPhase; r.cRain = s.rain; r.cThunder = s.thunder;
-		r.cSunsetArt = sunsetArt; r.cSunsetAway = sunsetAway;
+		r.cMoonPhase = s.moonPhase; r.cRain = s.rain; r.cThunder = s.thunder; r.cSunVisible = s.sunVisible; r.cMoonLit = s.moonLit; r.cMoonRed = s.moonRed;
+		r.cSunsetArt = sunsetArt; r.cSunsetAway = sunsetAway; r.cEclGlow = eclipseGlowAmount; r.cEclMetal = eclipseMetalAmount;
 		float mie = s.mie();
 		float[] t = r.transmittance, tmp = r.sample;
 		// The light: the sun while it's up, the moon once the sun is well down (both are near zero at the switch).
@@ -346,8 +427,9 @@ public final class ShadeSky {
 		if (r.sunLight) {
 			transmittance(s.sunY, mie, t);
 			// (issue #105) Extinguish direct sun smoothly as it drops below the 2 deg shadow elevation floor.
-			float f = SUN_INTENSITY * smoothstep(-0.015f, 0.035f, s.sunY) * (1f - 0.85f * s.rain) * (1f - 0.5f * s.thunder) / (float) Math.PI;
+			float f = s.sunIntensity() * smoothstep(-0.015f, 0.035f, s.sunY) * (1f - 0.85f * s.rain) * (1f - 0.5f * s.thunder) / (float) Math.PI;
 			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f;
+			eclipseLight(s.sunVisible, r.light); // (eclipse light) the crescent's metallic light
 			r.lightDir[0] = s.sunX; r.lightDir[1] = s.sunY; r.lightDir[2] = s.sunZ;
 		} else {
 			transmittance(Math.max(s.moonY, -1f), mie, t);
@@ -355,7 +437,8 @@ public final class ShadeSky {
 			// switch of the shadow-casting light never pops (lighting, shadows, specular and volumetric light follow it)
 			float handover = smoothstep(0.06f, 0.13f, -s.sunY);
 			float f = s.moonIntensity() * smoothstep(-0.04f, 0.06f, s.moonY) * handover * (1f - 0.85f * s.rain) / (float) Math.PI;
-			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f * MOON_TINT[k];
+			float[] tint = s.moonTint();
+			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f * tint[k];
 			r.lightDir[0] = s.moonX; r.lightDir[1] = s.moonY; r.lightDir[2] = s.moonZ;
 		}
 		// Sky light on an upward face and on vertical faces turned toward / away from the sun's azimuth: directions in rings,
