@@ -184,6 +184,10 @@ noon and +0.11 ms at night against main, where `e0468000` cost +1.05 / +1.24 ms 
 (`e0468000` +0.35), grass +0.10 (+0.15), all inside the run's spread (0.13-0.36 ms). Off -> 16 -> 8 -> Off switched
 live within a 10 s hold each, with the pixel cells in the 16 and 8 shots and the soft edges back after.
 
+After a live toggle the other terrain variants met so far (a torch in the hand, rain, under water) are now built for the new
+mode in the background too (`ShadeTerrain.frame`). Only the two in use were, and each other one was compiled in the frame that
+first needed it. Found in the code (2026-12-23); that stall was not timed.
+
 ## 4. Java API (`mcopt.metal.shade.shadow.ShadowPass`, render thread)
 
 | Call | Returns |

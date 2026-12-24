@@ -183,6 +183,10 @@ public final class ShadeTerrain {
 				shadowPixel = pixel;
 				opaqueBits = o;
 				translucentBits = t;
+				// (the other variants met so far with the new bit, in the background: else each was compiled, and its pipelines built,
+				// in the frame that first needed it: a torch in the hand, rain, going under water)
+				for (int k : new ArrayList<>(LIBRARIES.keySet()))
+					if ((k & ShadeMsl.GI) == 0 && (k & ShadeMsl.SHADOW_PIXEL) != pixel) variantReady((k & TRANSLUCENT) != 0, k & ~TRANSLUCENT ^ ShadeMsl.SHADOW_PIXEL);
 			}
 		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
