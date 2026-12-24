@@ -524,7 +524,7 @@ static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &
 // sky gets (0 = none; the history's sky has its own).
 static float3 shadeWxSkyRefl(float3 r, float prevExposure, bool histOk, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> lut, sampler lutS,
                              texture2d<half> hist, texture2d<half> histDepth, float moon) {
-	float3 sky = shadeSkyLookup(float3(r.x, max(r.y, 0.0), r.z), lut, lutS, f);
+	float3 sky = shadeSkyLookup(float3(r.x, max(r.y, 0.0), r.z), lut, lutS, f) * shadeNightDepth(r, f, L); // (night depth: as the sky drawn)
 	if (moon > 0.0) sky += shadeWxMoon(r, f, L) * moon;
 	if (histOk) {
 		float4 c = L.prevViewProjNoJitter * float4(r, 0.0);
