@@ -25,12 +25,12 @@ static void sizes(id<MTLLibrary> lib,NSData *packed){NSError *error=nil;MTLCompu
  check([dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"probe"] options:MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo reflection:&r error:&error]!=nil,error.description.UTF8String);
  for(id<MTLBinding> b in r.bindings)if(b.type==MTLBindingTypeBuffer){int n=(int)((id<MTLBufferBinding>)b).bufferDataSize;if(b.index==16)FRAME=n;else if(b.index==17)LOOK=n;}
  check(FRAME>0&&LOOK>0,"ShadeFrame and ShadeLook among the probe's buffers");
- if(packed.length!=FRAME+LOOK+96){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 96 are %d + %d + 96\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
+ if(packed.length!=FRAME+LOOK+112){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 112 are %d + %d + 112\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
 }
 static double renderWithTexture(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu,id<MTLTexture> tex){
- const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+96,"uniform size");
+ const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+112,"uniform size");
  id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
- [e setComputePipelineState:p];[e setBuffer:out offset:0 atIndex:0];[e setBytes:u+FRAME+LOOK length:96 atIndex:1];
+ [e setComputePipelineState:p];[e setBuffer:out offset:0 atIndex:0];[e setBytes:u+FRAME+LOOK length:112 atIndex:1];
  [e setBytes:u length:FRAME atIndex:16];[e setBytes:u+FRAME length:LOOK atIndex:17];if(gpu)[e setBuffer:gpu offset:0 atIndex:18];
  if(tex)[e setTexture:tex atIndex:0];
  [e dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];complete(cb);
