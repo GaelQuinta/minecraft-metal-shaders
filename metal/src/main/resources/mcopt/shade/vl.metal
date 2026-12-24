@@ -649,7 +649,8 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float phM = 0.8 * shadeHG(mu, SHADE_HAZE_MIE_G) + 0.2 * shadeHG(mu, -0.2);
 		float glow = 1.0 + sl.fogMisc.w;
 		float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
-		float3 shadowed = E * ((hL - hA) * (phR * 2.0) + (mistLit - mistAll) * (phM * glow * alM / (1.0 - 0.5 * alM)));
+		// (shadeNightLand: the shadows take back only what the haze and the aerial blend added, shadeHazeInscatterFrom)
+		float3 shadowed = E * ((hL - hA) * (phR * 2.0 * shadeNightLand(f)) + (mistLit - mistAll) * (phM * glow * alM / (1.0 - 0.5 * alM)));
 #ifdef MCOPT_GI
 		shadowed += vlTracedIndoor(shadeAirSun(sl), p.traced.x, f.sunColor.rgb, hazeIn * sigR, mistIn, phR, phM * glow * alM / (1.0 - 0.5 * alM));
 #endif

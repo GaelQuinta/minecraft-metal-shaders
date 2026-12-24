@@ -886,7 +886,7 @@ static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f,
 	float msGain = L.user4.w > 0.0 ? L.user4.w : 1.0;
 	float3 sM = (E * phM * glow * msGain + sky) * aM / (1.0 - 0.5 * aM);
 	float3 w = (1.0 - T) / max(tau, 1e-6);
-	Ssun = w * E * (tauR * (phR * 2.0) + tauM * (phM * glow * msGain * aM / (1.0 - 0.5 * aM)));
+	Ssun = w * E * (tauR * (phR * 2.0 * shadeNightLand(f)) + tauM * (phM * glow * msGain * aM / (1.0 - 0.5 * aM)));
 	// (FT2.10) what the cave air scatters instead: neutral grey at a share of the minimum cave light (L.eye.x, BSL's "minimum light
 	// x 0.5" fog colour, Photon's faint dark cave fog), so far walls fade into the cave's darkness, never into a tint
 	float cave = (1.0 - airSun) * L.eye.x * f.ambientBlock.w;
@@ -1081,7 +1081,7 @@ static inline float3 shadeAerialSunGlow(float3 p, texture2d<half> lut, sampler s
 	float apMix = shadeAerialMix(d, v.y, f, L);
 	if (apMix <= 0.0) return float3(0.0);
 	float3 vs = float3(v.x, max(v.y, 0.0), v.z);
-	return apMix * max(shadeSkyLookup(vs, lut, s, f) - shadeSkyLookup(vs, lut, s, f, 0.7071068), 0.0);
+	return apMix * shadeNightLand(f) * max(shadeSkyLookup(vs, lut, s, f) - shadeSkyLookup(vs, lut, s, f, 0.7071068), 0.0);
 }
 
 // ---- sky (E03, E04) -------------------------------------------------------------------------------------------------------

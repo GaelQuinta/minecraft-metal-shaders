@@ -181,6 +181,10 @@ function after these numbers.
 - **Dark far land** (`shade_m2.metal shadeNightLand`): at night the far land's aerial blend and the air layer's Rayleigh
   in-scatter take 61 % less of the sky behind, so distant hills stand as silhouettes. ShadeFrame works the factor out once
   a frame into `horizon[1].w`: worked out per pixel in the fog, it cost 0.36 ms over a lake. The border fog is left alone.
+  What the shadows in the air take back (the haze's sunlit part, the aerial blend's glow) is scaled by the same factor since
+  2026-12-23: they took back the full light, more than the darker air had added. It is a small thing: under a full moon behind
+  a ridge they took at most 1.5 % of the hills' light before and take 1.1 % now, and two shots of the same settings differ by
+  up to 1 %.
 
 The values were picked in game from a test build with nine keys, 2026-12-18 to 19:
 
