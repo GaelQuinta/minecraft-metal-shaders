@@ -1,0 +1,13 @@
+NASA CGI Moon Kit (optional to use; two maps baked from it are included in this repository)
+
+Source:    https://svs.gsfc.nasa.gov/4720  (NASA Scientific Visualization Studio, released 2019-09-06, last updated 2026-01-09)
+Made by:   Ernie Wright (visualizer), Noah Petro (scientist, NASA/GSFC)
+Contents:  a colour map adapted from the LROC Hapke-normalized WAC mosaic (Lunar Reconnaissance Orbiter camera, Arizona State
+           University), and a displacement map taken from the LOLA gridded elevation products (LRO laser altimeter)
+Credit:    "NASA's Scientific Visualization Studio" (the page asks to "please give credit for this item to" it)
+Terms:     the page links NASA's reproduction guidelines, https://www.nasa.gov/multimedia/guidelines/index.html ; read them before you
+           redistribute the maps or anything baked from them. This file records the source and the credit; it is not a licence text.
+Use here:  tools/moon/make_moon_map.py bakes the two maps into moon_albedo.png and moon_normal.png (downsampled, mip-chained, the
+           heights turned into slopes); metal/.../ShadeMoonMap.java loads them from <game dir>/config/mcopt-metal/moon/ or, if a
+           release ships them, from the jar. The baked files carry NASA_CREDIT.txt next to them.
+Note:      NASA says the colour map "is optimized for aesthetics, not science".

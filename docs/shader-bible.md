@@ -2098,6 +2098,7 @@ function body come from a pack? If yes, which license and which file?"
 | **MJP Catmull-Rom 5-tap** (gist referenced at Photon `include/utility/bicubic.glsl:50`) | MIT (as stated in the source comment) | TAAU history sampling (E18) | – | `Catmull-Rom sampling after Matt Pettineo (MJP), MIT.` |
 | **AMD FidelityFX** (RCAS/EASU, FSR2): not downloaded | MIT per AMD GPUOpen (**verify the LICENSE before use**) | RCAS sharpening (E22); FSR2 reactive/lock ideas (E18) | – | AMD copyright + MIT text |
 | **Christoph Peters blue-noise textures** | CC0 (per author; verify) | `blueNoise` | – | credit (courtesy) |
+| **NASA CGI Moon Kit** (https://svs.gsfc.nasa.gov/4720, Ernie Wright / Noah Petro; LROC colour mosaic and LOLA heights): optional *data*, not code, **never shipped in this repository** | NASA's Scientific Visualization Studio page asks for the credit "NASA's Scientific Visualization Studio" and links NASA's reproduction guidelines (https://www.nasa.gov/multimedia/guidelines/index.html); the maps are baked by the user with `tools/moon/make_moon_map.py` into `config/mcopt-metal/moon/` | the real moon surface (`ShadeMoonMap`, `shadeMoonDisc`) | – | `NOTICE`, `LICENSES/NASA-CGI-MOON-KIT.txt`, the credit line in `docs/dev/MOON.md`; if the baked PNGs are ever put in a release jar, the credit goes in that release's notes too |
 
 ### 8.2 Technique-only (study, describe in our own words, implement from public sources)
 
@@ -2108,6 +2109,7 @@ function body come from a pack? If yes, which license and which file?"
 | SEUS Renewed / PTGI / legacy | SEUS License forbids using "snippets from its source code" in other work. **Not downloaded** (EULA acceptance needs the user's OK) |
 | Photon after 2025-01-09 (`work/packs/photon`, main) | custom license: no redistribution on Modrinth or CurseForge; unsafe for a project that may be published there |
 | Iris, Vitrail | LGPL: reference only (shadow-tree idea, separateAo idea) |
+| Eclipse Shaders | All rights reserved: reference only, for *what to have* (its option list: real moon, normals, custom rotation, eclipses). No code, texture or image from it is used; the moon's orbit, phases, eclipses and surface here are original (`docs/dev/MOON.md`) |
 | Noble, Alpha Piscium, Sundial Lite | GPL-3.0: reference only |
 | Bliss, Solas, Super Duper Vanilla, Lux, RRe36 packs, Shrimple, Visual Vibrance | restrictive |
 | Glimmer (MIT) | its README credits Complementary-derived shadow bias and Photon code: avoid those parts |

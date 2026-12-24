@@ -508,15 +508,16 @@ static float4 shadeWxHistSsr(float3 p, float3 r, float2 pixel, float maxDist, fl
 // (moon on wet ground) The moon's disc toward r, as the sky draws it (shade_m2.metal shadeSkyRadiance2: the same disc, phase
 // and light): what standing water mirrors of it where the mirror ray leaves the screen. Nothing with a resource pack's moon
 // texture kept (ShadeLook.user5.x), which this pass has no copy of.
-static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &L) {
+static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> hist) { // hist: a stand-in texture, never read (no map here)
 	float3 md = f.moonDirWorld.xyz;
 	float rm = L.sunGeom.z;
 	if (L.user5.x > 0.0 || dot(r, md) <= cos(rm)) return float3(0.0);
-	float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
-	float2 q = float2(dot(r, cross(up, md)), dot(r, up)) / sin(rm);
+	float3 up = shadeMoonUp(md, -L.celestial[2].xyz, L.celestial[3].z);
+	float2 q = float2(dot(r, cross(md, up)), dot(r, up)) / sin(rm);
 	if (dot(q, q) >= 1.0) return float3(0.0);
 	float cover = smoothstep(-0.02, 0.02, md.y) * (1.0 - smoothstep(0.9, 1.0, length(q)));
-	return shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05) * (0.9 * (1.0 - 0.85 * f.weather.x) * cover);
+	return shadeMoonDisc(q, md, up, f.sunDirWorld.xyz, L.celestial[3], rm, 0.02, L.night.w, hist, hist, 0.0, L.celestial[2].w) * shadeMoonAir(md)
+		* (0.9 * (1.0 - 0.85 * f.weather.x) * cover * L.celestial[0].w);
 }
 
 // The sky in reflected direction r: the atmosphere LUT, or last frame's rendered sky where r lands on screen and the history
@@ -525,7 +526,7 @@ static float3 shadeWxMoon(float3 r, constant ShadeFrame &f, constant ShadeLook &
 static float3 shadeWxSkyRefl(float3 r, float prevExposure, bool histOk, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> lut, sampler lutS,
                              texture2d<half> hist, texture2d<half> histDepth, float moon) {
 	float3 sky = shadeSkyLookup(float3(r.x, max(r.y, 0.0), r.z), lut, lutS, f);
-	if (moon > 0.0) sky += shadeWxMoon(r, f, L) * moon;
+	if (moon > 0.0) sky += shadeWxMoon(r, f, L, hist) * moon;
 	if (histOk) {
 		float4 c = L.prevViewProjNoJitter * float4(r, 0.0);
 		if (c.w > 1e-4) {

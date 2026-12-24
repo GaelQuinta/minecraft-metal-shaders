@@ -681,6 +681,33 @@ constant float2 SHADE_VOGEL8[8] = {
 	float2(0.2500, 0.0000), float2(-0.3201, 0.2931), float2(0.0549, -0.5564), float2(0.4228, 0.4807),
 	float2(-0.7319, -0.1257), float2(0.6453, -0.4760), float2(-0.2162, 0.8480), float2(-0.5028, -0.8020)};
 #define SHADE_PCSS_TAPS 8
+
+// (eclipse light) Crescent shadows. A gap in the leaves is a pinhole: it throws an image of the sun on the ground, and in a partial
+// eclipse that image is the sun's crescent. The taps of the soft shadow are points on the sun's disc, so while the moon covers part
+// of it they must sample the uncovered part only: every tap the moon covers moves to the moon's limb (the crescent's inner edge),
+// which keeps all 8 taps on the crescent. Dapples under a canopy then come out as crescents, and edges sharpen across the crescent.
+// shadeCrescent: xy the moon's centre over the sun's, in sun radii, on the map's axes (uv: x right, y down), z the moon's radius
+// over the sun's; z = 0 when there is nothing to do (no sun light, no lunar orbit, no overlap, or the sun fully covered).
+static inline float3 shadeCrescent(constant ShadeFrame &f, constant ShadeLook &L) {
+	float rs = L.sunGeom.y, rm = L.sunGeom.z;
+	if (f.horizon[3].w < 0.5 || f.lightDirWorld.w < 0.5 || L.user5.x > 0.0 || floor(L.celestial[3].z + 0.5) < 1.5 || rs < 1e-5 || rm < 1e-5) return float3(0.0);
+	float3 sd = f.sunDirWorld.xyz, md = f.moonDirWorld.xyz;
+	float cs = dot(md, sd);
+	if (cs <= cos(rs + rm) || acos(clamp(cs, -1.0, 1.0)) <= rm - rs) return float3(0.0);
+	float3 d = (md - sd * cs) / rs;
+	constant float4x4 &M = f.shadowViewProj[0];
+	float3 ax = normalize(float3(M[0][0], M[1][0], M[2][0])), ay = normalize(float3(M[0][1], M[1][1], M[2][1]));
+	return float3(dot(d, ax), -dot(d, ay), rm / rs);
+}
+static inline float2 shadeCrescentTap(float2 u, float3 cr) {
+	float2 d = u - cr.xy;
+	float len = length(d);
+	if (len < cr.z) u = cr.xy + d / max(len, 1e-4) * cr.z;
+	float l = length(u);
+	return l > 1.0 ? u / l : u;
+}
+// The crescent's images are a few texels wide at the sun's real size, so the filter is widened to show them (tune by eye).
+#define SHADE_CRESCENT_BOOST 3.0
 #define SHADE_PCSS_FAR 40.0 // blocks: PCSS within, M1's tent beyond
 
 #ifndef SHADE_OWN_TRANSLUCENT
@@ -725,6 +752,7 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 		float zBlocks = 1.0 / max(length(float3(f.shadowViewProj[0][0][2], f.shadowViewProj[0][1][2], f.shadowViewProj[0][2][2])), 1e-6);
 		float tanSun = tan(L.user0.x * 1.6) * (foliage ? 1.5 : 1.0); // (1.1) user0.x: the sun's radius for the penumbra (user.shadowSoftness), not the disc's
 		float searchTex = clamp(tanSun * 16.0 / blocksPerTexel, 1.5, 6.0);
+		float3 cr = shadeCrescent(f, L); // (eclipse light) crescent taps, z 0 = off
 #ifdef SHADE_PCSS_TAA
 		float rot = shadeNoise(pixel, f.flags2.x) * 6.2831853;
 #else
@@ -753,22 +781,24 @@ static half shadeShadow2(depth2d_array<float> map, sampler cmp, constant ShadeFr
 				wTex = mix(wTex, 0.75, tentT);
 				k = mix(k, 1.0, tentT);
 			}
-			float wt = wTex * texelUv;
+			float wt = wTex * texelUv * (cr.z > 0.0 ? SHADE_CRESCENT_BOOST : 1.0);
+#define SHADE_TAP(i) ((cr.z > 0.0 ? shadeCrescentTap(R * SHADE_VOGEL8[i], cr) : R * SHADE_VOGEL8[i]) * wt)
 			// (2.0.1 opt) deep-shadow early-out: when all 8 blocker depths are occluded, probe 3 spread disc taps first; if all 3 are 0, skip the remaining 5
-			float s = map.sample_compare(cmp, uv + R * SHADE_VOGEL8[0] * wt, 0u, c.z)
-				+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[4] * wt, 0u, c.z)
-				+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[6] * wt, 0u, c.z);
+			float s = map.sample_compare(cmp, uv + SHADE_TAP(0), 0u, c.z)
+				+ map.sample_compare(cmp, uv + SHADE_TAP(4), 0u, c.z)
+				+ map.sample_compare(cmp, uv + SHADE_TAP(6), 0u, c.z);
 			if (count >= 8.0 && s <= 0.0) {
 				nearVis = 0.0;
 			} else {
-				s += map.sample_compare(cmp, uv + R * SHADE_VOGEL8[1] * wt, 0u, c.z)
-					+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[2] * wt, 0u, c.z)
-					+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[3] * wt, 0u, c.z)
-					+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[5] * wt, 0u, c.z)
-					+ map.sample_compare(cmp, uv + R * SHADE_VOGEL8[7] * wt, 0u, c.z);
+				s += map.sample_compare(cmp, uv + SHADE_TAP(1), 0u, c.z)
+					+ map.sample_compare(cmp, uv + SHADE_TAP(2), 0u, c.z)
+					+ map.sample_compare(cmp, uv + SHADE_TAP(3), 0u, c.z)
+					+ map.sample_compare(cmp, uv + SHADE_TAP(5), 0u, c.z)
+					+ map.sample_compare(cmp, uv + SHADE_TAP(7), 0u, c.z);
 				s *= 1.0 / float(SHADE_PCSS_TAPS);
 				nearVis = saturate((s - 0.5) * k + 0.5);
 			}
+#undef SHADE_TAP
 		} else {
 			nearVis = map.sample_compare(cmp, uv, 0u, c.z); // nothing nearer the light around: lit, unless right at an edge
 		}
@@ -1187,39 +1217,447 @@ static inline float3 shadeMilkyWay(float3 s, texture2d<half> mw, float night) {
 	return mix(early, band.rgb * tint * dust, night);
 }
 
-// The moon's disc, procedural: maria (low-frequency patches) and craters (bowls with bright rims) on a sphere, lit by the
-// sun from the phase angle (0 full .. pi new) with the Lommel-Seeliger law, plus earthshine on the dark side. md: unit
-// direction to the moon; q: the view direction's offset from it in the moon's tangent frame, in disc radii. Radiance.
-static float3 shadeMoonDisc(float2 q, float3 md, float3 pole, float phase) {
-	float r2 = dot(q, q);
-	float mu = sqrt(max(1.0 - r2, 0.0));
-	// sphere normal in a frame: x right, y up (toward the pole), z toward the viewer
-	float3 nrm = float3(q, mu);
-	// sun direction on the moon: from the viewer (full) rotating to behind it (new) about the up axis
-	float3 ls = float3(sin(phase), 0.0, cos(phase));
-	float mu0 = dot(nrm, ls);
-	float2 sp = float2(atan2(nrm.x, nrm.z), asin(clamp(nrm.y, -1.0, 1.0))); // selenographic-ish coordinates
-	// albedo: maria from a few smooth bumps, craters from hashed cells
-	float maria = 0.0;
-	maria += smoothstep(0.55, 0.15, length(sp - float2(-0.35, 0.25)));
-	maria += 0.8 * smoothstep(0.45, 0.1, length(sp - float2(0.25, 0.35)));
-	maria += 0.7 * smoothstep(0.40, 0.05, length(sp - float2(0.05, -0.2)));
-	maria += 0.5 * smoothstep(0.30, 0.05, length(sp - float2(-0.55, -0.35)));
-	float albedo = mix(0.17, 0.09, saturate(maria));
-	float2 cg = sp * 7.0;
-	float2 ci = floor(cg);
-	for (int j = 0; j < 4; j++) {
-		float2 c = ci + float2(j & 1, j >> 1) - 0.5;
-		uint h = shadeHash3(int3(int2(c), 7), 0x9e3779b9u);
-		float2 center = c + 0.5 + 0.4 * (float2(shadeHash01(h), shadeHash01(h ^ 0x85ebca6bu)) - 0.5);
-		float rad = 0.12 + 0.25 * shadeHash01(h ^ 0xc2b2ae35u);
-		float d = length(cg - center) / rad;
-		albedo *= d < 1.0 ? mix(0.82, 1.0, d * d) : 1.0 + 0.25 * exp(-(d - 1.0) * (d - 1.0) * 30.0);
+// ---- the moon's surface (lunar orbit) -------------------------------------------------------------------------------------
+// The disc is a sphere shaded from a height field and an albedo map, both procedural and original: the nearside's large
+// features (the maria, the bright ray craters, the dark-floored ones) stand where the real ones do (selenographic longitude
+// east and latitude north, degrees; sizes in degrees of arc: the public catalogue's positions, not an image), with hashed
+// craters at two scales and noise for the highlands' roughness between them. The picture's orientation is the real
+// one: lunar north toward the sky's north pole, so the face turns with the moon's path through the night, and the libration
+// (the face's nod and turn, ShadeLook celestial[3].xy) shows a little of the limb. The light is the sun's true direction on the
+// disc (the phase and its side), Lommel-Seeliger on the height field's normal (flat at full moon, relief along the terminator).
+constant float4 kLunarMaria[24] = {
+	float4(-15.6, 32.8, 17.0, 15.0), float4(17.5, 28.0, 10.5, 10.5),
+	float4(30.7, 8.5, 15.0, 9.5), float4(51.3, -7.8, 11.0, 11.0),
+	float4(59.1, 17.0, 10.0, 6.5), float4(34.6, -15.2, 5.5, 5.5),
+	float4(-16.6, -21.3, 12.0, 8.5), float4(-38.6, -24.4, 6.5, 6.0),
+	float4(-23.1, -10.0, 6.0, 5.0), float4(-30.9, 7.5, 9.0, 7.5),
+	float4(3.6, 13.3, 4.5, 4.5), float4(-57.4, 18.4, 22.0, 18.0),
+	float4(-52.0, -2.0, 14.0, 12.0), float4(1.4, 56.0, 24.0, 3.8),
+	float4(30.0, 38.0, 6.5, 4.5), float4(-8.3, 12.5, 5.5, 5.0),
+	float4(1.7, 0.4, 3.5, 3.5), float4(-50.0, 54.0, 7.0, 4.5),
+	float4(87.0, -1.3, 3.8, 3.2), float4(86.0, 13.0, 3.5, 3.2),
+	float4(-93.0, -19.0, 6.5, 6.5), float4(82.0, 57.0, 4.5, 3.0),
+	float4(65.0, 3.0, 3.5, 3.0), float4(27.0, 45.5, 4.2, 3.2)
+};
+constant float2 kLunarMariaTone[24] = {
+	float2(1.0, 0.0), float2(0.95, 0.5), float2(0.95, 0.9), float2(0.8, 0.3),
+	float2(0.95, 0.2), float2(0.8, 0.1), float2(0.75, 0.0), float2(0.9, 0.0),
+	float2(0.8, 0.0), float2(0.85, 0.0), float2(0.8, 0.0), float2(0.85, 0.0),
+	float2(0.75, 0.0), float2(0.55, 0.0), float2(0.6, 0.0), float2(0.8, 0.0),
+	float2(0.7, 0.0), float2(0.55, 0.0), float2(0.9, 0.0), float2(0.8, 0.0),
+	float2(0.8, 0.0), float2(0.7, 0.0), float2(0.6, 0.2), float2(0.5, 0.0)
+};
+
+constant float4 kLunarCraterPos[22] = {
+	float4(-0.14385, -0.68582, 0.71341, 0.02618), float4(-0.33885, 0.16677, 0.92594, 0.02618),
+	float4(-0.60952, 0.1409, 0.78015, 0.01571), float4(-0.6751, 0.40195, 0.61861, 0.01571),
+	float4(0.70152, 0.27731, 0.65648, 0.01571), float4(-0.1897, 0.25038, 0.94938, 0.01745),
+	float4(-0.10038, 0.78369, 0.61298, 0.02967), float4(-0.06059, 0.49546, 0.86652, 0.02793),
+	float4(-0.92531, -0.09063, 0.36823, 0.04887), float4(-0.9611, -0.05756, 0.27015, 0.03491),
+	float4(-0.12883, -0.85536, 0.50175, 0.06458), float4(-0.03273, -0.15988, 0.98659, 0.04189),
+	float4(-0.0543, -0.23175, 0.97126, 0.02793), float4(-0.0315, -0.31233, 0.94945, 0.02443),
+	float4(0.86325, -0.15471, 0.48048, 0.03142), float4(0.7861, -0.42736, 0.44656, 0.04887),
+	float4(0.19035, 0.76828, 0.61115, 0.03142), float4(0.4232, 0.52844, 0.73597, 0.02967),
+	float4(0.43586, -0.19766, 0.87804, 0.03316), float4(-0.0698, -0.77162, 0.63224, 0.04712),
+	float4(-0.5874, -0.69966, 0.40673, 0.05236), float4(-0.61431, -0.30071, 0.72952, 0.02793)
+};
+constant float kLunarCraterFlags[22] = {
+	21.0, 5.0, 1.0, 33.0, 1.0, 1.0,
+	2.0, 2.0, 2.0, 2.0, 0.0, 2.0,
+	4.0, 4.0, 4.0, 4.0, 0.0, 2.0,
+	4.0, 0.0, 2.0, 2.0
+};
+
+static inline float lunarSq(float x) { return x * x; }
+static inline float lunarSS(float e0, float e1, float x) { float t = saturate((x - e0) / (e1 - e0)); return t * t * (3.0 - 2.0 * t); }
+
+static float lunarNoise(float3 x) {
+	float3 i = floor(x), fr = x - i;
+	fr = fr * fr * (3.0 - 2.0 * fr);
+	float n = 0.0;
+	for (int k = 0; k < 8; k++) {
+		int ox = k & 1, oy = (k >> 1) & 1, oz = k >> 2;
+		float w = (ox ? fr.x : 1.0 - fr.x) * (oy ? fr.y : 1.0 - fr.y) * (oz ? fr.z : 1.0 - fr.z);
+		n += w * shadeHash01(shadeHash3(int3(i) + int3(ox, oy, oz), 0x51ed270bu));
 	}
-	float lit = mu0 > 0.0 ? mu0 / (mu0 + max(mu, 0.05)) : 0.0;
-	float earthshine = 0.012;
-	float limb = smoothstep(1.0, 0.97, sqrt(r2));
-	return float3(albedo * (lit * 3.2 + earthshine)) * limb;
+	return n;
+}
+
+// ---- the real map (optional): two atlases, albedo and normals, equirectangular (longitude east to the right, north up), baked by
+// tools/moon/make_moon_map.py from NASA's LRO data and uploaded by ShadeMoonMap. Each atlas is S x S: the S x S/2 map on top and
+// its mip chain stacked below (level l is S/2^l wide, starting at row S - S/2^l), so the shader can pick its own level.
+static float4 lunarAtlasLevel(texture2d<half> t, float2 uv, float l, float S) {
+	constexpr sampler sm(filter::linear, address::clamp_to_edge);
+	float sc = exp2(l);
+	float W = S / sc, H = S * 0.5 / sc;
+	float u = clamp(uv.x, 0.5 / W, 1.0 - 0.5 / W), v = clamp(uv.y, 0.5 / H, 1.0 - 0.5 / H);
+	return float4(t.sample(sm, float2(u / sc, ((S - S / sc) + v * H) / S))); // level l is S/2^l wide, at the atlas' left
+}
+
+static float4 lunarAtlas(texture2d<half> t, float2 uv, float lod, float S) {
+	float l0 = floor(lod);
+	return mix(lunarAtlasLevel(t, uv, l0, S), lunarAtlasLevel(t, uv, l0 + 1.0, S), lod - l0);
+}
+
+static float3 lunarDecode(float3 c) { // sRGB-encoded map value to linear
+	return float3(pow(max(c.x, 0.0), 2.2), pow(max(c.y, 0.0), 2.2), pow(max(c.z, 0.0), 2.2));
+}
+
+static float lunarFbm(float3 p, float fade) {
+	return 0.55 * lunarNoise(p) + 0.30 * lunarNoise(p * 2.07 + 3.1) + 0.15 * fade * lunarNoise(p * 4.3 + 7.7);
+}
+
+// the inverse of lunarRot: a moon-fixed vector back into the view's frame
+static float3 lunarRotInv(float3 v, float2 cs, float2 sn) {
+	float3 a = float3(v.x, cs.y * v.y + sn.y * v.z, -sn.y * v.y + cs.y * v.z);
+	return float3(cs.x * a.x - sn.x * a.z, a.y, sn.x * a.x + cs.x * a.z);
+}
+
+// the libration: the moon-fixed frame is the view's turned by the longitude (about up) and the latitude (about right)
+static float3 lunarRot(float3 v, float2 cs, float2 sn) {
+	float3 a = float3(cs.x * v.x + sn.x * v.z, v.y, -sn.x * v.x + cs.x * v.z);
+	return float3(a.x, cs.y * a.y - sn.y * a.z, sn.y * a.y + cs.y * a.z);
+}
+
+// hashed craters on a (longitude, latitude) grid, cell the cell's size (rad): their height only (a bowl and a rim)
+static float lunarGrid(float2 ll, float cell, uint salt, float cover, thread float &alb) {
+	float cl = max(cos(ll.y), 0.25);
+	float2 g = float2(ll.x * cl, ll.y) / cell;
+	int2 b = int2(floor(g - 0.5));
+	float h = 0.0;
+	for (int j = 0; j < 4; j++) {
+		int2 c = b + int2(j & 1, j >> 1);
+		uint hh = shadeHash3(int3(c, 11), salt);
+		if (shadeHash01(hh ^ 0x2c1b3c6du) > cover) continue;
+		float2 ctr = float2(c) + 0.5 + 0.35 * (float2(shadeHash01(hh), shadeHash01(hh ^ 0x85ebca6bu)) - 0.5);
+		float r = 0.10 + 0.34 * lunarSq(lunarSq(shadeHash01(hh ^ 0xc2b2ae35u)));
+		float2 dv = g - ctr;
+		float d = sqrt(dv.x * dv.x + dv.y * dv.y) / r;
+		float s = r * cell * 0.07;
+		h += d < 1.0 ? s * 0.5 * -(1.0 - d * d) : 0.0;
+		h += s * 0.30 * exp(-lunarSq((d - 1.0) / 0.22));
+		// young craters throw bright ejecta (they show at full moon, when relief is flat); old floors are a little darker
+		float fresh = shadeHash01(hh ^ 0x68e31da4u);
+		if (fresh > 0.72) alb += (d < 1.0 ? 0.30 : 0.30 * exp(-(d - 1.0) * 1.6)) * (fresh - 0.72) * 3.0;
+		else if (d < 0.9) alb -= 0.06;
+	}
+	return h;
+}
+
+// the named craters and the grids' height at the unit vector p (moon-fixed: x east, y north, z toward the Earth); with
+// wantAlbedo also what the ray craters brighten and the dark floors darken
+static float lunarHeight(float3 p, float px, bool wantAlbedo, thread float &albMul, thread float &flood) {
+	float h = 0.0;
+	for (int i = 0; i < 22; i++) {
+		float4 c = kLunarCraterPos[i];
+		int fl = int(kLunarCraterFlags[i]);
+		float cd = dot(p, float3(c.x, c.y, c.z)), r = c.w;
+		float reach = (wantAlbedo && (fl & 1)) ? ((fl & 16) ? 30.0 : 7.0) : 3.0;
+		if (cd < cos(min(r * reach, 1.5))) continue;
+		float d = acos(min(cd, 1.0)) / r;
+		if (d < 3.0) {
+			float bowl = d < 1.0 ? -(1.0 - d * d) : 0.0;
+			float rim = exp(-lunarSq((d - 1.0) / 0.16));
+			float ej = d > 1.0 ? exp(-(d - 1.0) * 2.2) : 0.0;
+			float peak = (fl & 4) ? exp(-lunarSq(d / 0.16)) : 0.0;
+			float amp = (fl & 2) ? 0.18 : 0.5;
+			h += 0.14 * r * (amp * bowl + 0.35 * rim + 0.08 * ej + 0.45 * peak);
+		}
+		if (wantAlbedo) {
+			if (fl & 2) flood = max(flood, lunarSS(1.0, 0.8, d));
+			if (fl & 1) {
+				float lng = (fl & 16) ? 14.0 : 5.0;
+				float gain = (fl & 32) ? 1.6 : ((fl & 16) ? 0.7 : 0.9);
+				float3 ctr = float3(c.x, c.y, c.z);
+				float3 nc = normalize(float3(0.0, 1.0, 0.0) - ctr * ctr.y);
+				float3 t = p - ctr * cd;
+				float ang = atan2(dot(t, cross(nc, ctr)), dot(t, nc));
+				float s1 = lunarNoise(float3(cos(ang) * 2.4, sin(ang) * 2.4, float(i) * 1.7));
+				float s2 = lunarNoise(float3(cos(ang) * 6.0, sin(ang) * 6.0, float(i) * 3.1));
+				float s3 = lunarNoise(float3(cos(ang) * 13.0, sin(ang) * 13.0, float(i) * 5.3));
+				float streak = saturate((s1 * 0.55 + s2 * 0.4 + s3 * 0.25 - 0.5) * 1.5);
+				float fall = exp(-max(d - 1.0, 0.0) / lng);
+				float halo = exp(-max(d - 1.0, 0.0) * 0.9) * 0.55;
+				float ray = d < 1.0 ? 1.0 : max(halo, fall * (0.25 + 1.1 * streak));
+				albMul *= 1.0 + gain * 0.55 * ray;
+			}
+		}
+	}
+	float lon = atan2(p.x, p.z), lat = asin(clamp(p.y, -1.0, 1.0));
+	float2 ll = float2(lon, lat);
+	float ga = 0.0;
+	h += lunarGrid(ll, 0.14, 0x1b873593u, 0.55, ga) * lunarSS(0.08, 0.03, px);
+	float gb = 0.0;
+	h += lunarGrid(ll, 0.052, 0x7f4a7c15u, 0.6, gb) * lunarSS(0.035, 0.012, px);
+	if (wantAlbedo) albMul *= max(1.0 + ga + gb * lunarSS(0.035, 0.012, px), 0.6);
+	h += 0.0012 * (lunarNoise(p * 15.0) - 0.5) * lunarSS(0.06, 0.02, px);
+	return h;
+}
+
+static void lunarMare(float3 p, thread float &mare, thread float &blue) {
+	float2 ll = float2(atan2(p.x, p.z), asin(clamp(p.y, -1.0, 1.0))) * 57.29578;
+	float2 warp = float2(lunarNoise(p * 5.0), lunarNoise(p * 5.0 + 7.3)) - 0.5;
+	ll += warp * 7.0;
+	float edge = lunarNoise(p * 9.0 + 2.2);
+	mare = 0.0;
+	blue = 0.0;
+	for (int i = 0; i < 24; i++) {
+		float4 m = kLunarMaria[i];
+		float2 tone = kLunarMariaTone[i];
+		float2 d = float2((ll.x - m.x) * cos(m.y * 0.0174533), ll.y - m.y) / float2(m.z, m.w);
+		float k = tone.x * lunarSS(1.0, 0.5, sqrt(d.x * d.x + d.y * d.y) + 0.22 * (edge - 0.5));
+		mare = 1.0 - (1.0 - mare) * (1.0 - k);
+		blue = max(blue, k * tone.y);
+	}
+}
+
+// celestial[3].z = mode + roll (ShadeLook): mode 0 vanilla's moon, 1 the orbit's ROTATION mode (vanilla's phase, the face rolled), 2 the
+// true phase and the Earth's shadow, 3 the same on the real orbit (REALISTIC: see kRealDiscScale); the roll is +-0.4 of a half turn on top of it.
+static inline float shadeMoonMode(float z) { return floor(z + 0.5); }
+// (mode 3) The REALISTIC discs are drawn this many times the real ones (LunarOrbit.REALISTIC_DISC_SCALE = ShadeLook.SUN_DISC / the sun's
+// mean radius), so the Earth's shadow stands this many times farther from the moon than it really does: the bigger moon meets the
+// bigger shadow on the same dates and by the same share as the real ones. The moon itself is where the orbit puts it.
+constant float kRealDiscScale = 7.5060;
+static inline float shadeMoonRoll(float z) { return (z - floor(z + 0.5)) * 7.853982; }
+// the moon's up, rolled by the user's rotation about the line of sight
+static float3 shadeMoonUp(float3 md, float3 north, float z) {
+	float3 up = normalize(north - md * dot(north, md));
+	float roll = shadeMoonRoll(z);
+	return up * cos(roll) + cross(md, up) * sin(roll);
+}
+
+// The moon's disc radiance (pre-atmosphere). q: the view direction's offset from the moon's centre in the moon's tangent frame
+// (x right, y up), in disc radii; md: unit direction to the moon; up: the tangent frame's up (the sky's north projected);
+// sd: unit direction to the sun; lun: (libration longitude, libration latitude, mode, relief) (ShadeLook celestial[3]); rm: the
+// disc's angular radius (rad); px: radians of the moon's arc per pixel; phase: vanilla's phase angle (0 full .. pi new), used
+// with mode 0 only (mode 1: the real sun direction and the Earth's shadow). mmAlb / mmNrm / mapSize: the real map's atlases and
+// their size (celestial[1].w; 0 = no map, the procedural surface above). redExt: a red moon from outside the orbit (celestial[2].w, 0..1).
+static float3 shadeMoonDisc(float2 q, float3 md, float3 up, float3 sd, float4 lun, float rm, float px, float phase,
+                            texture2d<half> mmAlb, texture2d<half> mmNrm, float mapSize, float redExt) {
+	float r2 = q.x * q.x + q.y * q.y;
+	float mu = sqrt(max(1.0 - r2, 0.0));
+	float3 nGeo = float3(q.x, q.y, mu); // x right, y up, z toward the viewer
+	bool lunar = shadeMoonMode(lun.z) > 1.5;
+	float3 right = cross(md, up);
+	float3 ls;
+	float kLit;
+	float3 eclip = float3(1.0);
+	if (lunar) {
+		ls = float3(dot(sd, right), dot(sd, up), -dot(sd, md));
+		kLit = 0.5 * (1.0 - dot(sd, md));
+		// the Earth's shadow: centred on the antisolar point, its umbra and penumbra in moon radii as the real ones
+		float2 aT = float2(dot(-sd, right), dot(-sd, up));
+		if (shadeMoonMode(lun.z) > 2.5) aT = dot(-sd, md) > 0.0 ? aT * kRealDiscScale : float2(4.0); // (mode 3) only on the antisolar side
+		float2 dv = float2(q.x * rm - aT.x, q.y * rm - aT.y);
+		float dist = sqrt(dv.x * dv.x + dv.y * dv.y);
+		float ru = 2.7 * rm, rp = 4.9 * rm;
+		float pen = lunarSS(rp, ru, dist);
+		float white = 1.0 - 0.55 * pen * pen;
+		float u = lunarSS(ru * 1.06, ru * 0.94, dist);
+		float red = 0.012 + 0.07 * exp(-max(ru - dist, 0.0) / (0.28 * ru));
+		eclip = mix(float3(white), float3(1.0, 0.33, 0.12) * (red / 0.457), u);
+	} else {
+		ls = float3(sin(phase), 0.0, cos(phase));
+		kLit = 0.5 * (1.0 + cos(phase));
+	}
+	// the moon-fixed frame and the surface point
+	float2 cs = float2(cos(lun.x), cos(lun.y)), sn = float2(sin(lun.x), sin(lun.y));
+	float3 p0 = lunarRot(nGeo, cs, sn);
+	float pxe = px / max(mu, 0.2); // detail fades toward the limb, where the surface is foreshortened
+	float3 alb, nP;
+	if (mapSize > 0.5) {
+		// the real surface: albedo and slope from the baked LRO maps, at the mip level the pixel's footprint wants
+		float lon = atan2(p0.x, p0.z), lat = asin(clamp(p0.y, -1.0, 1.0));
+		float2 uv = float2(lon * 0.15915494 + 0.5, 0.5 - lat * 0.31830989);
+		float lod = clamp(log2(max(pxe * mapSize * 0.15915494, 1.0)), 0.0, log2(mapSize) - 3.0);
+		float4 ca = lunarAtlas(mmAlb, uv, lod, mapSize), cn = lunarAtlas(mmNrm, uv, lod, mapSize);
+		alb = lunarDecode(float3(ca.x, ca.y, ca.z)) * 0.24; // the bake puts the mean at half scale: the moon's mean albedo is ~0.12
+		float2 sl = float2(cn.x, cn.y) * 2.0 - 1.0;
+		float nz = sqrt(max(1.0 - (sl.x * sl.x + sl.y * sl.y), 0.0));
+		float3 east = float3(cos(lon), 0.0, -sin(lon));
+		float3 north = float3(-sin(lat) * sin(lon), cos(lat), -sin(lat) * cos(lon));
+		float3 nv = lunarRotInv(normalize(east * sl.x + north * sl.y + p0 * nz), cs, sn);
+		nP = normalize(nGeo + lun.w * (nv - nGeo));
+	} else {
+		float mare, blue;
+		lunarMare(p0, mare, blue);
+		float albMul = 1.0, flood = 0.0;
+		float eps = clamp(pxe * 0.9, 0.006, 0.05);
+		float h0 = lunarHeight(p0, pxe, true, albMul, flood);
+		// the height field's slope in the view frame: two steps along the disc's tangents
+		float3 t1 = normalize(cross(float3(0.0, 1.0, 0.0), nGeo));
+		float3 t2 = cross(nGeo, t1);
+		float3 pa = lunarRot(normalize(nGeo + eps * t1), cs, sn), pb = lunarRot(normalize(nGeo + eps * t2), cs, sn);
+		float dummyA = 1.0, dummyF = 0.0;
+		float h1 = lunarHeight(pa, pxe, false, dummyA, dummyF), h2 = lunarHeight(pb, pxe, false, dummyA, dummyF);
+		float3 grad = ((h1 - h0) / eps) * t1 + ((h2 - h0) / eps) * t2;
+		nP = normalize(nGeo - lun.w * 1.0 * grad);
+		// albedo: highlands, maria (bluer where the titanium is), the dark floors, the bright rays, a mottling between
+		float3 hi = float3(0.178, 0.170, 0.158);
+		float3 lo = mix(float3(0.082, 0.082, 0.084), float3(0.074, 0.080, 0.091), blue);
+		alb = mix(hi, lo, mare);
+		alb *= 1.0 + 0.45 * (lunarFbm(p0 * 5.0, lunarSS(0.06, 0.02, pxe)) - 0.5);
+		// the maria are not flat: lighter and darker lava flows inside them, and a faint colour drift across the face
+		alb *= mix(1.0, 0.80 + 0.40 * lunarNoise(p0 * 7.0 + 4.1), mare);
+		alb *= mix(float3(1.02, 0.99, 0.95), float3(0.97, 0.995, 1.03), lunarNoise(p0 * 2.3 + 9.0));
+		alb *= mix(1.0, 0.62, flood) * albMul;
+	}
+	float mu0g = dot(nGeo, ls), mu0p = max(dot(nP, ls), 0.0);
+	// (the real moon brightens sharply near full: the opposition surge)
+	float lit = mu0p / (mu0p + max(nP.z, 0.08)) * lunarSS(-0.07, 0.03, mu0g) * (1.0 + 0.35 * lunarSS(0.92, 1.0, ls.z));
+	eclip *= mix(float3(1.0), float3(1.15, 0.42, 0.17), redExt); // a blood moon: the disc turns copper, as bright as it was
+	float3 earth = 0.012 * (1.0 - kLit) * float3(0.8, 0.95, 1.2);
+	float limb = lunarSS(1.0, 1.0 - max(0.03, px), sqrt(r2));
+	return alb * (lit * 3.2 * eclip + earth) * limb;
+}
+
+// (corona) The total eclipse's corona: lobes and gaps of low-frequency noise, soft cirrus-like fibres along the radius, bent and
+// tangled by warping the angle (slowly: the family curves; quickly: each strand hooks), a bright inner haze that follows the
+// lobes, and the hydrogen-alpha prominences and limb at the edge. Everything is value noise periodic in the angle round the sun
+// (cells round the circle, v in cell units along the radius), so there is no texture and no seam. shadeCorona is line by line
+// tools/moon/corona_preview.py's corona_new (to look at it without the game: keep them in step; the prominences are only here).
+// kCoronaSeed picks the corona's shape.
+constant uint kCoronaSeed = 7u;
+
+static inline float coronaH(uint ix, uint iy, uint seed) {
+	uint h = (ix * 374761393u) ^ (iy * 668265263u) ^ (seed * 2246822519u);
+	h = (h ^ (h >> 13)) * 1274126177u;
+	h = h ^ (h >> 16);
+	return float(h & 0xffffffu) * (1.0 / 16777215.0);
+}
+
+static float coronaN(float th, float v, int cells, uint seed) {
+	float u = (th * 0.15915494 + 0.5) * float(cells);
+	float iu = floor(u), fu = u - iu;
+	float iv = floor(v), fv = v - iv;
+	fu = fu * fu * fu * (fu * (fu * 6.0 - 15.0) + 10.0);
+	fv = fv * fv * fv * (fv * (fv * 6.0 - 15.0) + 10.0);
+	int i0 = ((int(iu) % cells) + cells) % cells, i1 = (i0 + 1) % cells;
+	uint y0 = uint(max(int(iv), 0)), y1 = y0 + 1u;
+	float a = coronaH(uint(i0), y0, seed), b = coronaH(uint(i1), y0, seed);
+	float c = coronaH(uint(i0), y1, seed), d = coronaH(uint(i1), y1, seed);
+	return mix(mix(a, b, fu), mix(c, d, fu), fv);
+}
+
+// The corona's radiance (the old one's units: ~0.75 at rho 1.25). rho: sun radii from its centre; th: the angle round it;
+// fine 0..1: how much of the two finest strand layers to keep (the pixel footprint fades them: a strand under a pixel aliases);
+// s: per-eclipse seed (ShadeFrame.horizon[2].w; fallback kCoronaSeed).
+static float shadeCorona(float rho, float th, float fine, uint s) {
+	float r = max(rho, 0.95);
+	float k = max(r - 1.0, 0.0);
+	float kw = 1.0 - exp(-1.6 * k);                                   // the bending saturates: far out the fibres stay radial overall
+	// lobes and the gaps between them (variation 0.9: the gaps keep a tenth of the lobes' level), leaning with the radius
+	float thl = th + 0.50 * kw * (coronaN(th, r * 0.7, 3, s + 1u) - 0.5);
+	float lobe = 0.62 * coronaN(thl, r * 0.22, 5, s + 2u) + 0.38 * coronaN(thl, r * 0.30 + 4.0, 8, s + 3u);
+	lobe = smoothstep(0.34, 0.68, lobe);
+	float lobeRaw = lobe;
+	float env = pow(0.035 + 0.965 * lobe, 1.0 + 1.4 * kw);
+	env = 0.1 + 0.9 * env;
+	lobe = 0.5 + 0.9 * (lobe - 0.5);
+	// the radial falloff; the long arms (the lobes' far reach) die out sooner and are dimmer (0.6)
+	float tail = 0.035 * (0.3 + 1.4 * lobe) * exp(-k / ((0.7 + 0.6 * lobe) * 0.62));
+	tail *= exp(-1.1 * lobe * max(k - 0.7, 0.0));
+	float base = 1.55 * exp(-pow(k / (0.5 * (0.8 + 0.5 * lobe)), 2.4)) + tail;
+	base *= 1.0 - 0.4 * smoothstep(0.30, 1.0, k) * (0.35 + 0.65 * lobe);
+	// cirrus intortus: the angle warped before the fibres are read
+	float w1 = coronaN(th, r * 1.5, 9, s + 4u) - 0.5;
+	float w2 = coronaN(th, r * 2.6, 27, s + 5u) - 0.5;
+	float w3 = coronaN(th, r * 4.4, 71, s + 6u) - 0.5;
+	float twist = sin(r * 4.6 + 9.0 * coronaN(th, r * 0.5, 5, s + 7u));
+	float thf = th + (0.085 * w1 + 0.040 * twist * w2 + 0.008 * w3) * kw * 2.0 * (0.4 + 0.6 * smoothstep(0.3, 1.0, k)) / (1.0 + 2.2 * max(k - 0.7, 0.0));
+	float f1 = coronaN(thf, r * 0.75, 46, s + 8u);
+	float f2 = coronaN(thf + 0.25 * w2 * kw, r * 1.25 + 3.3, 182, s + 9u);
+	float fib = 0.40 * smoothstep(0.22, 0.86, f1) + 0.30 * smoothstep(0.25, 0.85, f2);
+	if (fine > 0.001) {
+		float f3 = coronaN(thf, r * 1.05 + 7.1, 495, s + 10u);
+		float f4 = coronaN(thf, r * 0.85 + 13.7, 700, s + 12u);    // the hair: very thin, very many
+		fib += fine * (0.20 * smoothstep(0.31, 0.76, f3) + 0.10 * smoothstep(0.33, 0.78, f4));
+	}
+	float mottle = 0.62 + 0.76 * coronaN(thf, r * 0.55 + 11.0, 17, s + 11u);   // the milky mottling between the strands
+	float fibre = (0.30 + 1.3 * fib) * mottle;
+	fibre = 1.0 + (fibre - 1.0) * smoothstep(0.0, 0.30, k) * (1.0 - 0.45 * smoothstep(1.0, 2.2, k));
+	float outc = base * env * fibre / 0.595;
+	// the inner haze: bright, hugging the moon, thick under the lobes and thin in the gaps, softly mottled
+	float hz = 0.60 + 0.40 * coronaN(thf, r * 0.40 + 20.0, 12, s + 13u);
+	float var = smoothstep(0.10, 0.90, 0.72 * lobeRaw + 0.28 * coronaN(thf, r * 0.30 + 31.0, 7, s + 14u));
+	float hmod = 0.2 + 0.8 * (1.75 * pow(var, 1.25) + 0.04);
+	float inner = 2.0 * exp(-pow(k / 0.40, 1.2)) + 0.12 * exp(-k / 0.55);
+	return outc + inner * hz * hmod * (0.80 + 0.20 * min(fibre, 1.6));
+}
+
+// The hydrogen-alpha prominences and the limb's thin glow, crisp-edged, red: three loops and surges and knots from hashed
+// numbers, and two belts hugging the limb. An RGB radiance that outshines the corona behind it. Only where the moon is no
+// bigger than the sun (otherwise its disc hides them).
+static float3 shadeCoronaProm(float rho, float th, uint s) {
+	uint sp = 91u ^ (s * 2654435761u);
+	float k = rho - 1.0;
+	float above = k >= -0.002 ? 1.0 : 0.0;
+	const float3 crimson = float3(1.0, 0.0035, 0.006), hot = float3(1.0, 0.03, 0.02);
+	float3 acc = float3(0.0);
+	for (int i = 0; i < 7; i++) {
+		uint ui = uint(i);
+		float a0 = (coronaH(ui, 0u, sp) * 2.0 - 1.0) * 3.14159265;
+		float amp = 7.0 + 4.0 * coronaH(ui, 1u, sp);
+		float p0 = coronaH(ui, 2u, sp), p1 = coronaH(ui, 3u, sp);
+		float d = th - a0;
+		d -= 6.2831853 * floor((d + 3.14159265) / 6.2831853);
+		float m, core;
+		if (i < 2) {                                                  // a loop: filled, ragged outline, brighter toward the rim
+			float sw = 0.05 + 0.08 * p0, h = 0.03 + 0.035 * p1;
+			float E = length(float2(d / sw, k / h));
+			float jag = 0.16 * (coronaN(th, max(k, 0.0) * 60.0 + 3.0, 140, s + 20u + ui) - 0.5);
+			m = (1.0 - smoothstep(-0.02, 0.02, E - 1.0 + jag)) * (0.45 + 0.55 * smoothstep(-0.10, 0.10, E - 0.60));
+			m *= 1.0 - 0.35 * saturate(k / h);
+			core = pow(saturate(1.0 - abs(E - 0.85) / 0.25), 1.5);
+		} else if (i < 4) {                                           // a surge: a narrow plume tapering with height
+			float sw = 0.012 + 0.018 * p0, h = 0.05 + 0.07 * p1;
+			float half_ = sw * clamp(1.0 - 0.75 * k / h, 0.05, 1.0);
+			float wh = max(0.025 * h, 0.002);
+			m = (1.0 - smoothstep(-0.0075, 0.0075, abs(d) - half_)) * (1.0 - smoothstep(-wh, wh, k - h));
+			m *= 1.0 - 0.55 * saturate(k / h);
+			core = pow(saturate(1.0 - abs(d) / max(half_, 1e-4)), 1.5);
+		} else {                                                      // a knot, detached above the limb
+			float rk = 0.016 + 0.018 * p0, k0 = 0.03 + 0.08 * p1;
+			float E = length(float2(d, k - k0)) / rk;
+			m = 1.0 - smoothstep(-0.05, 0.05, E - 1.0);
+			core = pow(saturate(1.0 - E), 1.5);
+			amp *= 0.8;
+		}
+		acc += amp * m * above * mix(crimson, hot, core);
+	}
+	for (int b = 0; b < 2; b++) {                                     // belts: the limb's glow in patches
+		uint ub = uint(b);
+		float a0 = (coronaH(ub, 4u, sp) * 2.0 - 1.0) * 3.14159265;
+		float wid = 0.18 + 0.27 * coronaH(ub, 5u, sp);
+		float d = th - a0;
+		d -= 6.2831853 * floor((d + 3.14159265) / 6.2831853);
+		float thick = 0.006 + 0.030 * pow(coronaN(th, 1.0, 90, s + 50u + ub), 1.6);
+		float m = (1.0 - smoothstep(-0.012, 0.012, abs(d) - wid)) * (1.0 - smoothstep(-0.0025, 0.0025, k - thick));
+		float core = pow(saturate(1.0 - k / max(thick, 1e-4)), 1.2);
+		acc += 7.0 * m * above * mix(crimson, hot, core);
+	}
+	// the thin warm rim of the chromosphere, patchy
+	float ring = (1.0 - smoothstep(0.003, 0.007, k)) * above * (0.35 + 0.65 * coronaN(th, 3.0, 9, s + 40u)) * 2.4;
+	return acc + float3(1.0, 0.42, 0.22) * (0.7 * ring);
+}
+
+
+// (lunar orbit) The share of the sun's disc (radius rs) a disc of radius rm covers with their centres d apart (radians): the
+// two circles' lens over the sun's area. LunarOrbit.discOverlap is the same formula (it sets the light this eclipse leaves).
+static float shadeDiscOverlap(float rs, float rm, float d) {
+	if (d >= rs + rm) return 0.0;
+	if (d <= fabs(rm - rs)) return rm >= rs ? 1.0 : (rm * rm) / (rs * rs);
+	float a = acos(clamp((d * d + rs * rs - rm * rm) / (2.0 * d * rs), -1.0, 1.0));
+	float b = acos(clamp((d * d + rm * rm - rs * rs) / (2.0 * d * rm), -1.0, 1.0));
+	float area = rs * rs * a + rm * rm * b - 0.5 * sqrt(max((-d + rs + rm) * (d + rs - rm) * (d - rs + rm) * (d + rs + rm), 0.0));
+	return saturate(area / (3.14159265 * rs * rs));
+}
+
+// The air between the eye and the moon: it reddens and dims a low moon (a few airmasses at 10 degrees, 18 at the horizon).
+static float3 shadeMoonAir(float3 md) {
+	float y = max(md.y, 0.0);
+	float X = min(1.0 / (y + 0.025 * exp(-11.0 * y)), 18.0);
+	return float3(0.97, 0.975, 0.985) * exp(-(X - 1.0) * float3(0.032, 0.062, 0.130));
 }
 
 // Same mapping and below-horizon fade as shadeSkyLookup (uMin = 0). The sky also needs the view transmittance
@@ -1237,7 +1675,7 @@ static inline float4 shadeSkyLookupRGBA(float3 dir, texture2d<half> lut, sampler
 // The overworld sky's radiance toward unit dir (pre-exposure): the atmosphere (sky-view LUT), a procedural sun disc with
 // per-channel limb darkening and its Mie aureole, the moon, stars and the Milky Way at night. pixelAngle: radians per pixel.
 static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, constant ShadeFrame &f, constant ShadeLook &L,
-                                texture2d<half> milkyWay, float pixelAngle) {
+                                texture2d<half> milkyWay, texture2d<half> moonAlb, texture2d<half> moonNrm, float pixelAngle) {
 	if (shadeDev(f, SHADE_DEV_FLAT_SKY)) return float3(0.3, 0.5, 0.8);
 	float4 atmosphere = shadeSkyLookupRGBA(dir, lut, s, f);
 	float3 sky = atmosphere.rgb;
@@ -1247,6 +1685,26 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	float3 sd = f.sunDirWorld.xyz;
 	float cosA = dot(dir, sd);
 	float sunUp = smoothstep(-0.12, 0.0, sd.y);
+	bool ownMoon = L.user5.x <= 0.0;
+	float3 md = f.moonDirWorld.xyz;
+	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
+	float cm = dot(dir, md);
+	// (lunar orbit) the moon on its own orbit (celestial[3].z): it can stand in front of the sun. sunCover: the share of the
+	// sun's disc it covers (the frame's light already carries what is left: ShadeFrame.sunVisible); moonSil: this pixel is
+	// the moon's dark disc, in front of the sun's
+	bool lunarOn = ownMoon && shadeMoonMode(L.celestial[3].z) > 1.5;
+	float sunCover = 0.0, sunVis = 1.0, moonSil = 0.0;
+	if (lunarOn) {
+		float msCos = dot(md, sd);
+		if (msCos > cos(L.sunGeom.y + rm)) {
+			sunCover = shadeDiscOverlap(L.sunGeom.y, rm, acos(clamp(msCos, -1.0, 1.0)));
+			sunVis = pow(max(1.0 - sunCover, 0.0), 1.15);
+		}
+		if (cm > cos(rm * 1.15)) {
+			float w = 1.5 * pixelAngle;
+			moonSil = smoothstep(-0.02, 0.02, md.y) * (1.0 - smoothstep(rm - w, rm + w, acos(clamp(cm, -1.0, 1.0))));
+		}
+	}
 	if (sunUp > 0.0 && f.sunColor.w >= 0.0) {
 		float3 sunLight = f.lightDirWorld.w > 0.5 ? f.sunColor.rgb : float3(0.0);
 		float aureole = (shadeHG(cosA, 0.85) - shadeHG(cosA, 0.6)) * 0.35 * f.atmosphere.z * (1.0 - 0.7 * rain);
@@ -1264,7 +1722,29 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 				float edge = smoothstep(1.0 + w, 1.0 - w, rho);
 				// (bigger discs) the disc is twice as wide as it was (ShadeLook.SUN_DISC): a quarter of the radiance keeps its light,
 				// and with it the bloom around it, as they were
-				sky += sunLight * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above;
+				// (lunar orbit) the light carries the eclipse's share, the disc's own radiance doesn't: what the moon leaves of it
+				// (a crescent) stays as bright as the whole disc was; the moon's dark disc in front hides the rest
+				sky += (sunLight / max(sunVis, 0.02)) * (40.0 * (1.0 - 0.9 * rain)) * I * edge * above * (1.0 - moonSil);
+			}
+		}
+		// (lunar orbit) totality: advanced procedural corona merged from the corona branch, seeded per eclipse (horizon[2].w).
+		if (lunarOn && sunCover > 0.9 && cosA > cos(7.0 * rs)) {
+			float rho = acos(clamp(cosA, -1.0, 1.0)) / rs;
+			if (rho > 0.9) {
+				uint coronaSeed = f.horizon[2].w > 0.5 ? uint(f.horizon[2].w + 0.5) : kCoronaSeed;
+				float3 t = dir - sd * cosA;
+				float ang = atan2(dot(t, L.celestial[1].xyz), dot(t, L.celestial[2].xyz));
+				float fine = saturate(1.0 - 2.0 * pixelAngle / max(rs, 1e-5));
+				// Tint the corona with the sun's un-eclipsed atmospheric transmittance relative to peak elevation (silver at noon -> orange at sunset).
+				float r0 = SHADE_R_GROUND + SHADE_ALTITUDE;
+				float cR = shadeColumn(r0, max(sd.y, 0.0), SHADE_H_R), cM = shadeColumn(r0, max(sd.y, 0.0), SHADE_H_M);
+				float cR0 = shadeColumn(r0, 0.866, SHADE_H_R), cM0 = shadeColumn(r0, 0.866, SHADE_H_M);
+				float3 sunRel = exp(-(SHADE_BETA_R + SHADE_BETA_O) * max(cR - cR0, 0.0) - SHADE_BETA_M_EXT * f.atmosphere.z * max(cM - cM0, 0.0));
+				sunRel /= max(max(sunRel.r, max(sunRel.g, sunRel.b)), 1e-4);
+				float3 cor = mix(float3(1.0, 0.96, 0.92), float3(0.86, 0.93, 1.0), 0.35 * smoothstep(1.2, 2.6, rho)) * sunRel * shadeCorona(rho, ang, fine, coronaSeed);
+				float3 pr = shadeCoronaProm(rho, ang, coronaSeed);
+				float gain = smoothstep(0.9, 1.0, sunCover) * (1.0 - moonSil) * above * (1.0 - 0.9 * rain);
+				sky += (cor + pr) * gain;
 			}
 		}
 	}
@@ -1279,18 +1759,16 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 	}
 	// (pack moon) the stars and the Milky Way are the sky's own with SHADE_FEATURE_STARS (mcopt.shade.stars), the moon with
 	// user5.x == 0 (mcopt.shade.moon): a kept moon texture (celestial.fs.metal) keeps the sky's stars, hidden behind its disc
-	bool ownMoon = L.user5.x <= 0.0;
+	// (lunar orbit) during solar eclipse totality, bring stars and the Milky Way out as the sky darkens into night
+	float eclipseNight = lunarOn ? smoothstep(0.98, 1.0, sunCover) : 0.0;
 	bool shaderSky = shadeFeature(L, SHADE_FEATURE_STARS) && (L.night.x > 0.0 || L.night.y > 0.0);
-	float brightness = shaderSky ? f.weather.w * (1.0 - rain) : 0.0;
-	float3 md = f.moonDirWorld.xyz;
-	float rm = L.sunGeom.z; // the sky's disc, or the kept texture's (PackMoon)
-	float cm = dot(dir, md);
+	float brightness = shaderSky ? max(f.weather.w, 0.5 * eclipseNight * eclipseNight) * (1.0 - rain) : 0.0;
 	bool atMoon = cm > 0.9 && cm > cos(rm * 1.2);
 	if (dir.y > -0.03 && (brightness > 0.0 || (ownMoon && atMoon))) {
 		// (FT2.8, audit idx 79) what lies BEHIND the moon (stars, Milky Way) kept apart: the disc hides it, not the air in front
 		float3 behind = float3(0.0);
 		if (brightness > 0.0) {
-			float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+			float night = max(smoothstep(0.10, 0.22, -f.sunDirWorld.w), eclipseNight);
 			float3 st = float3(dot(L.celestial[0].xyz, dir), dot(L.celestial[1].xyz, dir), dot(L.celestial[2].xyz, dir));
 			if (L.night.x > 0.0) behind = shadeStars(st, dir, f, L.renderScale.x, pixelAngle, night) * (0.9 * L.night.x);
 			if (L.night.y > 0.0) behind += shadeMilkyWay(st, milkyWay, night) * L.night.y;
@@ -1306,15 +1784,17 @@ static float3 shadeSkyRadiance2(float3 dir, texture2d<half> lut, sampler s, cons
 		if (atMoon) {
 			float moonUp = smoothstep(-0.02, 0.02, md.y);
 			if (ownMoon) {
-				float3 up = normalize(L.celestial[2].xyz - md * dot(L.celestial[2].xyz, md));
-				float3 right = cross(up, md);
+				// the moon's north is the sky's: the path's north pole projected on the disc (the face turns through the night)
+				float3 up = shadeMoonUp(md, -L.celestial[2].xyz, L.celestial[3].z);
+				float3 right = cross(md, up);
 				float2 q = float2(dot(dir, right), dot(dir, up)) / sin(rm);
 				if (dot(q, q) < 1.0) {
-					float3 moon = shadeMoonDisc(q, md, up, L.night.w) * float3(0.92, 0.96, 1.05);
+					float3 moon = shadeMoonDisc(q, md, up, sd, L.celestial[3], rm, max(pixelAngle / rm, 0.004), L.night.w,
+						moonAlb, moonNrm, L.celestial[1].w, L.celestial[2].w) * shadeMoonAir(md);
 					// (the whole sky x 0.2 inside the disc darkened the twilight air in front of it: a dark disc above the antisolar
 					// horizon at dusk, on the unlit part of the moon)
 					cover = moonUp * (1.0 - smoothstep(0.9, 1.0, length(q)));
-					moonLight = moon * 0.9 * (1.0 - 0.85 * rain);
+					moonLight = moon * 0.9 * (1.0 - 0.85 * rain) * L.celestial[0].w; // celestial[0].w: the daytime moon's gain
 				}
 			} else {
 				// (pack moon) the kept texture's disc hides what lies behind it too; its light is the texture's (celestial.fs.metal)

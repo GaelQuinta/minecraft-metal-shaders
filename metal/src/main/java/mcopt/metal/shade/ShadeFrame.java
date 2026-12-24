@@ -62,6 +62,14 @@ public final class ShadeFrame {
 	public final Vector3f sunDir = new Vector3f(0, 1, 0), moonDir = new Vector3f(0, -1, 0);
 	private final Vector3f scratchSunView = new Vector3f();
 	public float moonPhase = 1f;
+	/** (lunar orbit) The share of the sun's light an eclipse leaves (1 = none covered), and of the moonlight the Earth's shadow leaves. */
+	public float sunVisible = 1f, moonLit = 1f;
+	/**
+	 * (red moon) One path for a red moon, from whatever makes it: moonRed is what the lunar orbit's eclipse writes (the share of the disc in
+	 * the Earth's umbra); moonRedExt is for anything else (a seeded blood moon, #174): set it each frame it should show (it is 0 when
+	 * nobody does). The sky, the moonlight on the ground and the disc take the larger; the eclipse also shades the disc itself, per pixel.
+	 */
+	public float moonRed, moonRedExt;
 	public final ShadeSky.Result sky = new ShadeSky.Result();
 	public float sunIntensity, moonIntensity, mie = 1f;
 	public final float[] blockLight = {3.8f, 1.62f, 0.38f}; // torches: rich warm amber (~2200 K), hot core, steep falloff (shadeBlockCurve)
@@ -165,8 +173,11 @@ public final class ShadeFrame {
 	public void updateAtmosphere(float dtSeconds, boolean snap) {
 		float skyRain = skyRain();
 		ShadeSky.sunsetAway = this.sunsetAway = Live.f(ShadeLook.U + "sunsetAway", 1f, 0f, 1f);
+		// (eclipse light) the menu's strengths (user.eclipseGlow, user.eclipseMetal): 1 = as designed, 0 = off
+		ShadeSky.eclipseGlowAmount = Live.f(ShadeLook.U + "eclipseGlow", 1f, 0f, 3f);
+		ShadeSky.eclipseMetalAmount = Live.f(ShadeLook.U + "eclipseMetal", 1f, 0f, 3f);
 		ShadeSky.Sky s = new ShadeSky.Sky(this.sunDir.x, this.sunDir.y, this.sunDir.z, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase,
-			skyRain, this.thunder);
+			skyRain, this.thunder, this.sunVisible, this.moonLit, Math.max(this.moonRed, this.moonRedExt));
 		ShadeSky.compute(s, this.sky);
 		this.sunIntensity = s.sunIntensity();
 		this.moonIntensity = s.moonIntensity();
@@ -264,7 +275,11 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
+		// w of horizon[0..3]: (eclipse light) the totality glow's and the metallic light's strength (shade_common.metal shadeEclipseSky),
+		// the eclipse's corona seed and the crescent shadows' switch (shade_m2.metal)
+		float[] eclipse = {ShadeSky.eclipseGlowAmount, ShadeSky.eclipseMetalAmount, LunarOrbit.active() ? LunarOrbit.current().coronaSeed : 0f,
+			Live.b(ShadeLook.U + "eclipseCrescents", true) ? 1f : 0f};
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i < 4 ? eclipse[i] : 0f);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);

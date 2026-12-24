@@ -410,14 +410,25 @@ public final class ShadeLook {
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
 		// NIGHT.xy are independent gains. The sky shader applies the shared night and weather fade from ShadeFrame.weather.
 		this.starBrightness = Live.f(U + "stars", 1f, 0f, 4f);
-		this.moonPhaseAngle = (float) Math.toRadians(45.0 * Math.floorMod(moonPhaseIndex, 8));
+		// (lunar orbit) the phase angle from the true sun-moon angle while the orbit drives the moon; else vanilla's step of 45 degrees
+		this.moonPhaseAngle = LunarOrbit.active() && LunarOrbit.current().realPhase ? (float) LunarOrbit.current().phaseAngle : (float) Math.toRadians(45.0 * Math.floorMod(moonPhaseIndex, 8));
 		// celestial frame: e1 = the sun direction, e3 = the (tilted) pole of its path, e2 = e3 x e1
 		float t = (float) Math.toRadians(ShadeSky.SUN_TILT);
 		float px = 0f, py = (float) -Math.sin(t), pz = (float) Math.cos(t);
 		float sx = f.sunDir.x, sy = f.sunDir.y, sz = f.sunDir.z;
 		float ex = py * sz - pz * sy, ey = pz * sx - px * sz, ez = px * sy - py * sx;
 		// stored so that the shader's celestial[i] (a column in MSL) is e(i+1): it reads them as rows of the world -> star space map
-		this.celestial.set(sx, sy, sz, 0, ex, ey, ez, 0, px, py, pz, 0, 0, 0, 0, 1);
+		// (lunar orbit) the lanes the rotation leaves free: 0.w the daytime moon's gain, 1.w the real moon map's atlas size (0 = none), 3.xyz the libration (longitude, latitude, rad)
+		// and the mode (1 = the orbit drives the moon: real phase side and eclipses; 0 = vanilla's), 3.w the craters' relief
+		LunarOrbit.State lo = LunarOrbit.current();
+		boolean lunar = LunarOrbit.active();
+		float dayMoon = lunar ? 1f + 3f * Live.f(U + "dayMoon", 1f, 0f, 3f) * smooth(-0.05f, 0.3f, sy) : 1f;
+		// 3.z = mode + roll: 0 vanilla's moon, 1 ROTATION (vanilla's phase, the face rolled), 2 the true phase and the Earth's shadow, 3 the same with the
+		// real orbit's discs drawn bigger (REALISTIC: the shadow is drawn farther from the moon by the same factor, shadeMoonDisc); the
+		// roll rides on it as +-0.4 of its half turn (shade_m2.metal shadeMoonMode / shadeMoonRoll). 2.w: the red moon from outside the orbit
+		float modeLane = !lunar ? 0f : (lo.realPhase ? (lo.mode == LunarOrbit.MODE_REALISTIC ? 3f : 2f) : 1f) + 0.4f * (float) Math.max(-1.0, Math.min(1.0, lo.roll / Math.PI));
+		this.celestial.set(sx, sy, sz, dayMoon, ex, ey, ez, ShadeMoonMap.size(), px, py, pz, Math.max(0f, Math.min(1f, f.moonRedExt)),
+			lunar ? (float) lo.libLon : 0f, lunar ? (float) lo.libLat : 0f, modeLane, Live.f(U + "moonRelief", 1f, 0f, 3f));
 		// border fog radius: vanilla's render distance fog end, unless something moved it away (Distant Horizons: start >= end)
 		this.borderRadius = f.fogRenderStart < f.fogRenderEnd && f.fogRenderEnd < 1e5f ? Math.max(f.fogRenderEnd - 8f, 16f) : 0f;
 		int bits = 0;
@@ -440,6 +451,15 @@ public final class ShadeLook {
 	 * drawn in HDR behind the clouds (celestial.fs.metal). Unset, it follows "Shader sky" (mcopt.shade.stars), which decided the
 	 * moon too before this option existed: a player who had turned the shader's sky off keeps Minecraft's moon.
 	 */
+	/** (lunar orbit) The sun's and the moon's disc radii in the sky now (rad), at the player's Sun size / Moon size. */
+	static float sunDisc() {
+		return SUN_DISC * Live.f(U + "sunSize", 1f, 0.25f, 4f);
+	}
+
+	static float moonDisc() {
+		return MOON_DISC * Live.f(U + "moonSize", 1f, 0.25f, 4f);
+	}
+
 	public static boolean ownMoon() {
 		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
 	}
@@ -534,7 +554,11 @@ public final class ShadeLook {
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
 		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
 		boolean ownMoon = ownMoon();
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
+		// (real moon) in the lunar orbit's REALISTIC mode the discs are the ephemeris's as it has them now (0.2666 and 0.259 degrees on
+		// average, each with its distance), drawn at the game's size (LunarOrbit.REALISTIC_DISC_SCALE), times Sun size / Moon size
+		boolean realDiscs = ownMoon && LunarOrbit.exactActive();
+		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), realDiscs ? (float) LunarOrbit.current().sunRadius : SUN_DISC * sunSize,
+			realDiscs ? (float) LunarOrbit.current().moonRadius : ownMoon ? MOON_DISC * moonSize * LunarOrbit.sizeScale() : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
 		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
@@ -705,7 +729,7 @@ public final class ShadeLook {
 		// (1.1) the player's settings for the shaders (shade_look.metal user0..3)
 		// user0: x the soft shadows' sun radius (rad: the real sun's x user.shadowSoftness; shade_m2 PCSS), y the vignette's strength
 		// (0.12 as released, x user.vignette), z leaves' and plants' light through them (user.leafLight), w glowing blocks (user.emissive)
-		put4(b, USER0, SUN_RADIUS * Live.f(U + "shadowSoftness", 1f, 0.25f, 4f), 0.12f * Live.f(U + "vignette", 1f, 0f, 4f),
+		put4(b, USER0, SUN_RADIUS * Live.f(U + "shadowSoftness", 1f, 0.25f, 4f) * ShadeSky.eclipseSharpness(f.sunVisible, Live.f(U + "eclipseSharp", 1f, 0f, 1f)), 0.12f * Live.f(U + "vignette", 1f, 0f, 4f),
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
@@ -731,7 +755,7 @@ public final class ShadeLook {
 		// w (candidate 4): the sheen and the side faces' darkening only near the camera (mcopt.shade.look2.nearEnd, live, blocks; 0 = everywhere)
 		put4(b, LOOK2A, this.l2Sheen, this.l2Face, Look2.v("sheenHue", 0.75f, 0f, 1f), Look2.v("nearEnd", 80f, 0f, 512f));
 		// w (candidate 8): the soft shadows' smallest penumbra, blocks (mcopt.shade.shadowMinBlur, live; 0 = 1.2.8's crisp contact shadows)
-		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f));
+		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f) * ShadeSky.eclipseSharpness(f.sunVisible, Live.f(U + "eclipseSharp", 1f, 0f, 1f))); // (eclipse light) sharper with the crescent
 		// (fantasy style, shade_m2.metal) x the soft terminator's softness, y the violet fill the shaded side keeps, z the block
 		// light's extra reach (all 0 with another style: its exact numbers)
 		put4(b, FANTASY, Fantasy.k("softness") * Fantasy.v("terminator", 0.85f, 0f, 1f),
@@ -783,6 +807,7 @@ public final class ShadeLook {
 	/** (dark nights) This night's clear midnight, the moon at its highest: its own result, so it keeps its own cache (ShadeSky.compute). */
 	private final ShadeSky.Result midnight = new ShadeSky.Result();
 	private ShadeSky.Sky midnightSky;
+	private final LunarOrbit.State midnightState = new LunarOrbit.State(); // (lunar orbit) tonight's midnight moon
 
 	/**
 	 * (dark nights) Stops of exposure the eye gains while the land under the open sky is darker than its night. Every night's
@@ -805,10 +830,23 @@ public final class ShadeLook {
 	private float darkNightEv(ShadeFrame f, float rain, float thunder, float nightEv) {
 		float amount = Live.f(U + "darkAdapt", 1f, 0f, 2f);
 		if (this.outdoor <= 0f || amount <= 0f || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0f;
-		if (this.midnightSky == null || this.midnightSky.moonPhase() != f.moonPhase) {
-			double[] sun = new double[3];
-			ShadeSky.celestial(Math.PI, sun); // the sun straight under, the moon opposite it
-			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) -sun[0], (float) -sun[1], (float) -sun[2], f.moonPhase, 0f, 0f);
+		// the night's clear midnight: the sun straight under and the moon where it stands at that midnight. Opposite the sun for vanilla's;
+		// on the lunar orbit (true phase) where the orbit puts it tonight, lit as it will be, so a moonless night has its own reference and
+		// the eclipse (moonLit, moonRed) stays in it (exposure doesn't lift it back)
+		double[] sun = new double[3];
+		ShadeSky.celestial(Math.PI, sun);
+		double[] md = {-sun[0], -sun[1], -sun[2]};
+		float midPhase = f.moonPhase;
+		if (LunarOrbit.active() && LunarOrbit.current().realPhase) {
+			LunarOrbit.midnight(LunarOrbit.current(), this.midnightState);
+			md = this.midnightState.dir;
+			midPhase = (float) (this.midnightState.lit * f.moonLit);
+		}
+		float midRed = Math.max(f.moonRed, f.moonRedExt);
+		if (this.midnightSky == null || this.midnightSky.moonPhase() != midPhase || this.midnightSky.moonLit() != f.moonLit || this.midnightSky.moonRed() != midRed
+			|| Math.abs(this.midnightSky.moonX() - md[0]) > 1e-4 || Math.abs(this.midnightSky.moonY() - md[1]) > 1e-4 || Math.abs(this.midnightSky.moonZ() - md[2]) > 1e-4) {
+			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) md[0], (float) md[1], (float) md[2], midPhase, 0f, 0f,
+				1f, f.moonLit, midRed);
 		}
 		ShadeSky.Result s = f.sky, m = this.midnight;
 		ShadeSky.compute(this.midnightSky, m);

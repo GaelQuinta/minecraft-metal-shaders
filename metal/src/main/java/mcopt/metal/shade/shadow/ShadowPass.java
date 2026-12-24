@@ -385,10 +385,15 @@ public final class ShadowPass {
 		// the same switch as the shade sky (ShadeSky.compute: the moon once the sun is 0.06 below the horizon), so the light
 		// the terrain is lit by and the one the map is drawn from are always the same
 		boolean useMoon = Math.cos(sunAngle) * Math.cos(Math.toRadians(mcopt.metal.shade.Shade.SUN_TILT)) < -0.06;
-		double raw = useMoon ? moonAngle : sunAngle;
+		// (lunar orbit) the moon casts from where its orbit puts it (hour angle and latitude off the sun's path, each quantized), not
+		// from vanilla's place opposite the sun; the sun, and the moon with the orbit off, as before
+		boolean lunar = useMoon && mcopt.metal.shade.LunarOrbit.active();
+		double raw = lunar ? mcopt.metal.shade.LunarOrbit.current().hourAngle : useMoon ? moonAngle : sunAngle;
 		double a = quantize(raw, this.sunStep(raw));
+		double lat = lunar ? quantize(mcopt.metal.shade.LunarOrbit.current().lat, Math.toRadians(0.05)) : 0;
 		double[] d = this.dirScratch;
-		mcopt.metal.shade.Shade.celestial(a, d); // vanilla's direction, tilted by the shared sun path tilt
+		if (lunar) mcopt.metal.shade.LunarOrbit.direction(a, lat, Math.toRadians(mcopt.metal.shade.Shade.SUN_TILT), d);
+		else mcopt.metal.shade.Shade.celestial(a, d); // vanilla's direction, tilted by the shared sun path tilt
 		double lx = d[0], ly = d[1], lz = d[2];
 		if (ly < MIN_ELEVATION) { // keep the projection sane at the horizon (direct light is ~0 there anyway)
 			double h = Math.sqrt(1 - MIN_ELEVATION * MIN_ELEVATION), n = Math.sqrt(lx * lx + lz * lz);
@@ -405,7 +410,7 @@ public final class ShadowPass {
 		this.light[1] = ly;
 		this.light[2] = lz;
 		this.lightIsMoon = useMoon;
-		this.lightKey = Double.doubleToLongBits(a) ^ (useMoon ? 1L : 0L);
+		this.lightKey = Double.doubleToLongBits(a) ^ (useMoon ? 1L : 0L) ^ (lunar ? Double.doubleToLongBits(lat) * 31L : 0L);
 	}
 
 	/** This frame's maps weren't drawn: say so to receivers, and refit (redraw) the far cascade next frame. */

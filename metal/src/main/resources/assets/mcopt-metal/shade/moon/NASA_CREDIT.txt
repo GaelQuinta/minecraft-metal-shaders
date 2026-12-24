@@ -1,0 +1,2 @@
+moon_albedo.png and moon_normal.png are baked from NASA's CGI Moon Kit (https://svs.gsfc.nasa.gov/4720).
+Credit: NASA's Scientific Visualization Studio.
