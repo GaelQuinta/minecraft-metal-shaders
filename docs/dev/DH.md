@@ -195,6 +195,7 @@ for each block would split faces and give back the memory 3.5 saves. `DhBlocks` 
 
 - **Plants.** DH's folded grass keeps the id of the grass itself, not of the block under it (seen with `dh.debug=3`). The colour test
   it replaces wanted green over red: the grass of savannas and badlands never passed it and stayed flat and pale.
+  Leaf litter, petals and wildflowers are vegetation to the game too, but lie flat: they stay at 0 (`DhBlocks.kind`).
 - **Lamps.** The chunks find a lamp's hot texels by their colour. Far away the texture is close to its mean and has none left, so a
   lamp takes the mean of that glow over its texture. Computed from the game's sprites with the formulas of `terrain_own.metal`, it
   is the mean linear colour times 1.1 to 1.9 (glowstone 1.1, shroomlight 1.3, redstone lamp 1.5, ochre froglight 1.9 in red): one

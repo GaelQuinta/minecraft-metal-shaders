@@ -21,6 +21,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CropBlock;
+import net.minecraft.world.level.block.SegmentableBlock;
 import net.minecraft.world.level.block.VegetationBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -41,17 +42,23 @@ public final class DhBlocks {
 	/** The class of a block, from DH's IDhApiBlockStateWrapper. */
 	public static int id(Object wrapper) {
 		if (failed || wrapper == null) return 0;
+		Object block;
 		try {
 			Method m = unwrap;
 			if (m == null) {
 				unwrap = m = Class.forName("com.seibel.distanthorizons.api.interfaces.IDhApiUnsafeWrapper", true, wrapper.getClass().getClassLoader())
 					.getMethod("getWrappedMcObject");
 			}
-			return m.invoke(wrapper) instanceof BlockState state ? kind(state) : 0;
+			block = m.invoke(wrapper);
 		} catch (ReflectiveOperationException | RuntimeException e) {
 			failed = true;
 			System.out.println("[mcopt] shade dh: no block ids for Distant Horizons (" + e + ")");
 			return 0;
+		}
+		try {
+			return block instanceof BlockState state ? kind(state) : 0;
+		} catch (RuntimeException e) {
+			return 0; // a mod's block whose shape needs its world or its block entity: only that block goes without a class
 		}
 	}
 
@@ -61,8 +68,9 @@ public final class DhBlocks {
 		// lamps that glow on every face, which is all an id can say (a lit pumpkin glows on one)
 		if (block == Blocks.GLOWSTONE || block == Blocks.SHROOMLIGHT || block == Blocks.OCHRE_FROGLIGHT
 			|| block == Blocks.REDSTONE_LAMP && state.getLightEmission() > 0) return WARM;
-		// crossed plants (grass, dry grass, ferns, flowers, saplings); crops stand in rows of upright faces
-		return block instanceof VegetationBlock && !(block instanceof CropBlock)
+		// crossed plants (grass, dry grass, ferns, flowers, saplings); crops stand in rows of upright faces, and leaf litter, petals and
+		// wildflowers (SegmentableBlock) lie flat on the ground, lit like it
+		return block instanceof VegetationBlock && !(block instanceof CropBlock) && !(block instanceof SegmentableBlock)
 			&& state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).isEmpty() ? PLANT : 0;
 	}
 }
