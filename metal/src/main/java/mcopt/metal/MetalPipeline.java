@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
+import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.api.SpvModule;
 import java.io.IOException;
@@ -69,7 +70,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private final @Nullable CreateInfo info;
 	private final @Nullable String vertexMsl, fragmentMsl, pulledMsl, vertexEntry, fragmentEntry;
 	/** Whether the registry replaced the vertex / fragment stage (told to MetalShaderRegistry's format adapter). */
-	private final boolean registryVertex, registryFragment;
+	final boolean registryVertex, registryFragment;
 	/** The pipeline's declared color targets. A GI world pass can append read-only guide attachments. */
 	private final int colorTargets;
 	/** variant() PSOs by key, released with the pipeline. */
@@ -293,7 +294,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 		if (variant == null) return null;
 		if (info.name().startsWith("distanthorizons:") && ShadeDh.PIPELINES.contains(info.name()) && !dhTerrainLayout(info, ShadeDh.FORMAT)) {
 			if (SKIPPED.add(info.name())) System.out.println("mcopt-metal: registry MSL for " + info.name()
-				+ " skipped, unexpected vertex layout for " + ShadeDh.FORMAT + ": " + info.vertexBuffers() + " " + info.attribBindings());
+				+ " skipped, unexpected vertex layout for " + ShadeDh.FORMAT + ": " + info.vertexBuffers() + " " + info.attribBindings() + " " + info.uniforms());
 			return null;
 		}
 		for (String required : variant.required()) {
@@ -307,6 +308,12 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/** DH reuses its pipeline names across incompatible layouts. Check the complete descriptor before creating a Metal PSO. */
 	private static boolean dhTerrainLayout(CreateInfo info, DhCompat.Format format) {
+		if (format == DhCompat.Format.RECORD_35) { // no vertex input: the stage reads the faces from a texture and a texel buffer
+			return info.vertexBuffers().isEmpty() && info.attribBindings().isEmpty()
+				&& info.uniforms().stream().anyMatch(u -> u.name().equals("uQuadRecords") && u.type() == UniformType.COMBINED_IMAGE_SAMPLER)
+				&& info.uniforms().stream().anyMatch(u -> u.name().equals("uModelQuadTable") && u.type() == UniformType.TEXEL_BUFFER
+					&& u.gpuFormat() == GpuFormat.RGBA32_UINT);
+		}
 		if (info.vertexBuffers().size() != 1) return false;
 		CreateInfo.VertexBuffer vb = info.vertexBuffers().getFirst();
 		if (vb.bufferSlot() != 0 || vb.stepRate() != 0) return false;
@@ -324,7 +331,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 				new CreateInfo.AttribBinding(0, 2, 12, GpuFormat.RGBA8_UINT),
 				new CreateInfo.AttribBinding(0, 3, 16, GpuFormat.RGBA8_UINT),
 				new CreateInfo.AttribBinding(0, 4, 20, GpuFormat.RGBA8_UINT)).equals(info.attribBindings());
-			case UNKNOWN -> false;
+			case RECORD_35, UNKNOWN -> false;
 		};
 	}
 

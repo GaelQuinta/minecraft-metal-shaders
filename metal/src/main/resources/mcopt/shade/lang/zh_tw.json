@@ -855,6 +855,8 @@
   "Edge with distant terrain": "與遠景地形的交界",
   "Distant grass": "遠處草地",
   "Gives DH's grass the light of real grass, so it doesn't look paler and flatter than in nearby chunks.": "為 DH 的草地加上真實草叢的光照，使其不再比附近區塊更淺、更平。",
+  "Distant glow": "遠處發光",
+  "Glowstone, shroomlights, sea lanterns and other lamps glow in the distance too, in their own colours. Needs Distant Horizons 3.5.": "螢光石、蕈光體、海燈籠等光源在遠處也會以自身的顏色發光。需要 Distant Horizons 3.5。",
   "Distant water depth": "遠處水深",
   "DH's water darkens with the real depth of its bed, like nearby water.": "DH 的水會依水底的實際深度變暗，與近處的水一致。",
   "Near water's edge": "近處水面邊緣",

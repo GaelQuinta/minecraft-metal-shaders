@@ -43,7 +43,7 @@ import mcopt.metal.shade.taa.TaaConfig;
  * own settings back. Live flags, read every frame (the bench's in-session A/B sets them): {@code mcopt.shade.dh.ssao},
  * {@code .aa}, {@code .fog}, {@code .shading} = "off" (default) or "dh" (DH's own setting); {@code mcopt.shade.dh.fade} =
  * "dh" (default: run ft1-1 priced DH's SINGLE_PASS fade at ~0 ms), "NONE", "SINGLE_PASS" or "DOUBLE_PASS". Reflection on DH's internal config entries
- * (Config.Client.Advanced.Graphics; DH 3.3.3-3.3.4 and 3.4.0-3.4.1): no compile-time dependency on
+ * (Config.Client.Advanced.Graphics; DH 3.3.3-3.3.4, 3.4.0-3.4.1 and 3.5.0): no compile-time dependency on
  * DH (LGPL, shipped unmodified). Any failure turns the overrides off for the session and leaves DH's settings alone.
  */
 public final class ShadeDh {
@@ -137,10 +137,25 @@ public final class ShadeDh {
 	private ShadeDh() {
 	}
 
+	/** Texels a row of DH 3.5's face records (LodQuadBuilder.RECORD_TEXTURE_WIDTH); a face takes four, so rows never split one. */
+	public static final int RECORD_ROW = 1024;
+
+	/**
+	 * Whether a sampled-only 2D texture of RGBA16_UNORM holds DH 3.5's face records. Nothing else makes textures of that format that no
+	 * pass draws to; one that did would only lie on a buffer without need. Our vertex stage reads the records from that buffer: over a
+	 * million faces that costs the GPU about half of what reading the texels adds to DH 3.4's vertices (docs/dev/DH.md).
+	 */
+	public static boolean quadRecords(int width, int height) {
+		return mcopt.metal.shade.ShadeConfig.HDR && LIGHT && FORMAT == DhCompat.Format.RECORD_35 && (width == RECORD_ROW || height == 1 && width < RECORD_ROW);
+	}
+
 	/** ShadeMsl.register (HDR shading on): our stages for DH's two terrain pipelines. */
 	public static void register() {
 		if (!LIGHT) return;
-		String defines = (FORMAT == DhCompat.Format.MODEL_34 ? "#define SHADE_DH_34\n" : "")
+		boolean records = FORMAT == DhCompat.Format.RECORD_35;
+		String defines = (FORMAT == DhCompat.Format.MODEL_34 || records ? "#define SHADE_DH_34\n" : "")
+			+ (records ? "#define SHADE_DH_35\n" : "") // the uniforms and model faces of 3.4, read from records instead of vertices
+			+ (DhCompat.blockIds() ? "#define SHADE_DH_BLOCKS\n" : "") // the classes of DhBlocks in the material bits
 			+ (Boolean.getBoolean("mcopt.shade.dh.jitter") ? "#define SHADE_DH_JITTER\n" : "") // (audit idx 109: doubles the jitter, DH already copies the jittered projection; dev only, off)
 			+ (Boolean.getBoolean("mcopt.shade.dh.skyHigh") ? "#define SHADE_DH_SKY_HIGH\n" : "")
 			+ (Boolean.getBoolean("mcopt.shade.dh.noclip") ? "#define SHADE_DH_NOCLIP\n" : ""); // (dev, FT2: the cost of the discard)
@@ -150,7 +165,8 @@ public final class ShadeDh {
 			boolean water = name.endsWith("transparent_terrain") && !"false".equals(System.getProperty("mcopt.shade.dh.water"));
 			String fragment = ShadeMsl.prelude() + defines + (water ? ShadeMsl.dhWaterDefines() : "") + ShadeMsl.resource("dh_terrain.fs.metal");
 			MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(generated -> vertex, generated -> fragment,
-				List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
+				records ? List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap", "uQuadRecords", "uModelQuadTable")
+					: List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
 		}
 		if (DIRECT) { // FT2: the far fade and the copy, fragment stages only (DH's full-screen vertex stage stays)
 			String fade = ShadeMsl.prelude() + ShadeMsl.resource("dh_far_fade.fs.metal");

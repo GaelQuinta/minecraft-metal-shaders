@@ -192,6 +192,22 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 }
 #endif
 
+#ifdef SHADE_DH_BLOCKS
+// The class of the block (DhBlocks.java), in the bits of DH's material.
+#define SHADE_DH_KIND_PLANT 1u
+#define SHADE_DH_KIND_WARM 2u
+#define SHADE_DH_KIND_COOL 3u
+
+// Lamps glow as in the chunks (terrain_own.metal): most of the light they get goes, their own takes its place. A far
+// face is close to its texture's mean, where the hot texels the chunks look for are gone, so a lamp takes the mean of their glow
+// over its texture (glowstone, shroomlight, redstone lamp, ochre froglight; sea lantern): docs/dev/DH.md.
+static float3 dhGlow(float3 lit, half3 srgb, uint kind, bool netherLit, constant ShadeLook &L) {
+	float3 lin = float3(shadeToLinear(srgb));
+	if (kind == SHADE_DH_KIND_COOL) return shadeEmLook(L, SHADE_EM_TINT) ? lit * 0.36 + shadeCoolGlow(lin, 1.25) * L.user0.w : lit;
+	return lit * (shadeEmLook(L, SHADE_EM_WARM) ? 0.76 : 1.0) + lin * float3(1.25, 1.25, 0.7) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
+}
+#endif
+
 // The light of a crossed grass blade standing on an up face, from that face's own light (shadeLit2 with n up, not thin).
 // The two differ only in the terms that depend on the normal: the sun's N.L (thin: 0.3 + 0.5 |N.L|), the ambient (the side
 // colours in place of the sky's) and, in v2, the warm fill, face factor and thin blades' sheen against the sun. Torch light,
@@ -285,6 +301,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	// albedo: the block's colour, with the tile's detail around it (the tile stores the texture relative to its mean,
 	// 0.5 = the mean: x2), weighed by the tile's alpha
 	half3 srgb = in.color.rgb;
+	half opacity = in.color.a;
 	if (tile != 0u) {
 		float2 cellOrigin = float2(float(tile & 255u), float(tile >> 8)) * 16.0;
 		float2 asz = float2(atlas.get_width(), atlas.get_height());
@@ -297,6 +314,10 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #endif
 		float4 t = atlas.sample(atlasSmplr, (cellOrigin + tuv * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
 		srgb = mix(srgb, saturate(srgb * half3(t.rgb) * 2.0h), half(t.a));
+#if defined(SHADE_DH_35) && defined(SHADE_DH_TRANSLUCENT)
+		// (DH 3.5) glass has its texture's own opacity: a solid frame around a clear pane. Water keeps DH's, which its body needs.
+		if (opacity < 0.998h && (in.pk >> 28) != 12u) opacity = half(t.a);
+#endif
 	}
 	// not lit by the shade model (Nether / End without the dims module's light, the setup fallback's vanilla frames): the
 	// game's lightmap, as DH draws it, and the game's fog colour over the environmental range
@@ -304,12 +325,17 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// the game's lightmap at those levels (u = block light, v = sky light, texel centres), as DH draws it
 		float3 v = float3(srgb) * lightMap.sample(lightMapSmplr, (float2(light) * 15.0 + 0.5) / 16.0, level(0.0)).rgb;
 		float fa = saturate((d - sf.fogRange.x) / max(sf.fogRange.y - sf.fogRange.x, 1.0)) * sf.fogColor.a;
-		return float4(mix(v, sf.fogColor.rgb, fa), in.color.a);
+		return float4(mix(v, sf.fogColor.rgb, fa), opacity);
 	}
 	half3 n = dhNormal(face);
 	half block = light.x, sky = light.y;
 	half3 albedo = shadeToLinear(srgb);
 	uint mat = in.pk >> 28; // DH material (dh_terrain.vs)
+#ifdef SHADE_DH_BLOCKS
+	bool glows = (mat == SHADE_DH_KIND_WARM || mat == SHADE_DH_KIND_COOL) && shadeDh(sl, SHADE_DH_GLOW) && sl.user0.w > 0.0;
+	if (shadeDh(sl, SHADE_DH_COVERAGE) && shadeDh(sl, SHADE_DH_FACES))
+		return mat == 0u ? float4(0.25, 0.25, 0.25, 1.0) : float4(mat == SHADE_DH_KIND_WARM, mat == SHADE_DH_KIND_PLANT || mat == SHADE_DH_KIND_WARM, mat >= SHADE_DH_KIND_COOL, 1.0);
+#endif
 	if (shadeDh(sl, SHADE_DH_FACES)) return float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0);
 	if (shadeDh(sl, SHADE_DH_COVERAGE)) {
 #ifdef SHADE_DH_TRANSLUCENT
@@ -321,7 +347,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	bool overworld = sf.flags.x == SHADE_DIM_OVERWORLD;
 	float ex = max(sg.exposure.x, 1e-6);
 	float3 radiance;
-	half outAlpha = in.color.a;
+	half outAlpha = opacity;
 	// In direct mode the far fade only asks whether alpha is positive. Between DH's opaque and
 	// translucent draws use codes 1..254 for bed heights -64..189, keeping 0 for empty pixels.
 	bool useBed = shadeDh(sl, SHADE_DH_ABSORPTION) && sl.waterShadow.y > 0.5 && overworld && sf.flags.y == 0;
@@ -335,6 +361,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
 		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, shadeLook2Near(p, sl), p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
+#ifdef SHADE_DH_BLOCKS
+		if (glows) radiance = dhGlow(radiance, srgb, mat, sf.flags.x == SHADE_DIM_NETHER, sl);
+#endif
 	} else {
 #ifdef SHADE_DH_TRANSLUCENT
 		bool water = face == 1u && (in.pk >> 28) == 12u; // DH material, not alpha: glass and ice also have translucent tops
@@ -383,8 +412,13 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// DH folds short grass into the colour of the block under it. Those tops arrive as UNKNOWN (0)
 		// alongside bare GRASS (13). Use the crossed plant's light in the middle of each such green cell.
 		// The footprint softens the square edges and fades back to the tile mean in the distance.
+#ifdef SHADE_DH_BLOCKS
+		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == SHADE_DH_KIND_PLANT && d < 360.0) {
+			const half green = 1.0h; // the block says so: dry grass and flowers too
+#else
 		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == 0u && d < 360.0) {
 			half green = smoothstep(0.0h, 0.065h, in.color.g - max(in.color.r, in.color.b));
+#endif
 			if (green > 0.0h) {
 				float2 q = fract(in.cell) - 0.5;
 				float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
@@ -392,6 +426,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 				radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
 			}
 		}
+#endif
+#ifdef SHADE_DH_BLOCKS
+		if (glows) radiance = dhGlow(radiance, srgb, mat, false, sl);
 #endif
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
@@ -459,6 +496,14 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	}
 #ifdef SHADE_DH_TRANSLUCENT
 	if (any(bedWeight > 0.0002)) c = mix(c, shadeLdrToHdr(bed.rgb, sl), bedWeight);
+#endif
+#ifdef SHADE_DH_BLOCKS
+	// DH's target ends at display white. A lamp at night is past it, and its red stopping there while its green goes on made
+	// orange yellow: hold the brightest channel just below, the other two in proportion.
+	if (glows) {
+		float3 top = shadeLdrToHdr(float3(0.98), sl);
+		c *= min(1.0, min(top.r, min(top.g, top.b)) / max(max(c.r, max(c.g, c.b)), 1e-4));
+	}
 #endif
 	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha);
 }

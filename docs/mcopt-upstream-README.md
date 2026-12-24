@@ -52,7 +52,7 @@ For the most fps: Options > Video Settings, VSync off and Max Framerate Unlimite
 - Mods that call OpenGL directly can't draw on the Metal backend. To switch mcopt's renderer off, add
   `mcopt.metal=false` to `config/mcopt.properties` (or launch with `-Dmcopt.metal=false`).
 - Distant Horizons runs on the Metal renderer next to mcopt's own terrain. With DH set to its OpenGL renderer, mcopt
-  switches its renderer off for it. With the shaders on (`mcopt.shade=true`), only the tested DH versions 3.3.3-3.3.4 run
+  switches its renderer off for it. With the shaders on (`mcopt.shade=true`), only the tested DH versions (3.3.3-3.3.4, 3.4.0-3.4.1, 3.5.0) run
   on Metal (`-Dmcopt.dh.anyVersion=true` tries another anyway), and mcopt's own far terrain (`mcopt.lod`) is switched off
   while DH is installed.
 - Far terrain is experimental. On Macs with fewer than 10 GPU cores, it costs most of the fps.

@@ -755,7 +755,14 @@ final class MetalEncoder implements CommandEncoderBackend {
 		this.trace("writeToTexture", destination, width + "x" + height);
 		this.flushClear(destination);
 		GpuBufferSlice staging = this.transientMemory.uploadGpu(source, 16L, GpuBuffer.USAGE_COPY_SRC);
-		int bytesPerRow = width * destination.getFormat().blockSize();
+		int texel = destination.getFormat().blockSize(), bytesPerRow = width * texel;
+		long records = ((MetalTexture) destination).recordBuffer;
+		if (records != 0) { // the draws read the buffer, so the copy goes to the buffer as well: Metal orders the two
+			for (int row = 0, rows = width == mcopt.metal.shade.dh.ShadeDh.RECORD_ROW ? 1 : height; row < rows; row++)
+				Native.blitBuffer(this.enc, this.use(staging.buffer()).handle, staging.offset() + (long) row * bytesPerRow, records,
+					((y + row) * (long) mcopt.metal.shade.dh.ShadeDh.RECORD_ROW + x) * texel, rows == 1 ? (long) bytesPerRow * height : bytesPerRow);
+			return;
+		}
 		Native.blitBufferToTexture(this.enc, this.use(staging.buffer()).handle, staging.offset(), bytesPerRow, bytesPerRow * height,
 			((MetalTexture) destination).handle, layer, mip, x, y, width, height);
 	}

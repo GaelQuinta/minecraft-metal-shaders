@@ -316,6 +316,11 @@ final class MetalRenderPass implements RenderPassBackend {
 			}
 			case COMBINED_IMAGE_SAMPLER -> {
 				TextureViewAndSampler ts = (TextureViewAndSampler) value;
+				long records = ((MetalTexture.View) ts.view()).metalTexture().recordBuffer;
+				if (records != 0 && this.delegate == null && Objects.requireNonNull(this.pipeline).registryVertex) { // dh_terrain.vs reads the buffer
+					Native.buffer(this.enc, i, records, 0);
+					return;
+				}
 				Native.texture(this.enc, i, ((MetalTexture.View) ts.view()).handle, ((MetalSampler) ts.sampler()).handle());
 				if (this.encoder.encLogOn()) this.encoder.encBind(((MetalTexture.View) ts.view()).metalTexture());
 				if (this.delegate != null) this.delegate.texture(this.enc, i, ts.view());
