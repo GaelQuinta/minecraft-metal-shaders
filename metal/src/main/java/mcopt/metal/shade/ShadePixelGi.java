@@ -131,7 +131,8 @@ public final class ShadePixelGi {
 	}
 
 	public static boolean captureFormats(int[] formats) {
-		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
+		return (formats.length == 4 || formats.length == 5 && formats[4] == ShadeRender.R8)
+			&& formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
 	private enum TraceScale {

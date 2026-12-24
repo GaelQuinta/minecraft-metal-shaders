@@ -196,6 +196,102 @@ public final class TaaConfig {
 		return 1f / alphaMin() - 1f;
 	}
 
+	/** Live, sampled at the start of the HDR frame so the world pass and resolve agree. */
+	public static boolean particleMask() {
+		return Live.b("mcopt.shade.taa.particleMask", true);
+	}
+
+	/** The camera counts as still (the still-camera resolve: no reprojection, the wider clip, the still jitter cycle) when its
+	 *  move since last frame shifts the picture by less than this many render pixels, one block in front of it. 0 = the old
+	 *  exact test (no move and the same matrices within 1e-6). The exact test kept the resolve in its moving mode for most of
+	 *  a second after the camera came to rest: crouching or standing up eases the eye height by half each tick, a few
+	 *  thousandths of a pixel a frame by the end, and the distant grass shimmered until then (a game video, 2026-12-15:
+	 *  ~0.5 s of grass flicker after the visible move, then calm at once). A drift under 0.01 px a frame, read without
+	 *  reprojection, adds up to under a tenth of a pixel. Live. */
+	public static float stillPx() {
+		return Live.f("mcopt.shade.taa.stillPx", 0.01f, 0f, 1f);
+	}
+
+	/** A camera that moves less than this many render pixels a frame (one block in front of it, as stillPx) is calm: still
+	 *  and moving resolves are blended per pixel by its own motion (calmFade), the history still reprojected. 0 = off (a
+	 *  drift is resolved as motion). Lab 2026-12-15, a sideways drift of 0.01 block over 3 s: the far grass band blinked 324
+	 *  times a frame in the moving resolve, 10 at rest and in the still one. Live. */
+	public static float calmPx() {
+		return Live.f("mcopt.shade.taa.calmPx", 2f, 0f, 100f);
+	}
+
+	/** In motion, a depth that matches either of the history's two depth layers is no disocclusion (the jitter's pick of a
+	 *  grass blade or the ground behind it). false = the single stored depth decides, as before. Live. */
+	public static boolean layerKeep() {
+		return Live.b("mcopt.shade.taa.layerKeep", true);
+	}
+
+	/** Waving plants (grass, flowers; the terrain flags them) get the moving resolve's clip on a still camera too: no still, calm,
+	 *  lock or flicker hold, whose history left translucent copies of swaying blades. false = as before. Live. */
+	public static boolean plantSway() {
+		return Live.b("mcopt.shade.taa.plantSway", true);
+	}
+
+	/** With plantSway: a waving plant's history is kept at most this many frames over its sway's reach in output pixels (a blade
+	 *  reaching 8 px: 1 frame at 8), and so is the history of the pixel it uncovers next frame, which held the blade's copy. 0 =
+	 *  no cap (every waving plant leaves the still and calm resolves, as before). An integer: rides in TaaParams.calm.w / 4. Live. */
+	/** A waving leaf whose sway moves it less than this many output pixels this frame is resolved as a still pixel (the still
+	 *  cycle and the edge hold) instead of a moving one: under /tick freeze, or in a light wind, the autumn canopies' high-contrast
+	 *  leaves sparkled (in game, 2026-12-15) though nothing moved. Lab, an autumn forest, a 64x resource pack, blinks a frame
+	 *  near / far canopy: leaves stopped (foliage.leafSpeed=0, as /tick freeze) 7.5 / 50 at 0, 0.2 / 1.1 at 0.02; in the wind 7.1 /
+	 *  34 at 0, 6.7 / 17 at 0.02, but 57 / 6 at 0.25 (slow near leaves held unreprojected blink). 0 = always the moving resolve.
+	 *  Live, 0..4 (rides in TaaParams.leafCam.w, 1 + this). */
+	public static float leafMinPx() {
+		return Live.f("mcopt.shade.taa.leafMinPx", 0.02f, 0f, 4f);
+	}
+
+	/** With plantSway: beyond plantNear, only a plant that moves more than this many output pixels a frame is resolved as moving.
+	 *  Far grass moves a fraction of one: with every swaying plant flagged the far grass band blinked 30 times as much (lab, rest,
+	 *  3-5 -> ~100 jumps a frame). Live, 0..3.15 in steps of 0.05 (they ride in TaaParams.calm.w). */
+	public static float plantMinPx() {
+		return Live.f("mcopt.shade.taa.plantMinPx", 0.25f, 0f, 3.15f);
+	}
+
+	/** With plantSway: a plant nearer than this many blocks is resolved as moving even when it stands still for a moment (the end
+	 *  of a swing), so its history keeps the mark plantLeave reads. Plant2's reach threshold (32 px at 1440p, default sway) was about
+	 *  6 blocks. An integer, 0..63. Live. */
+	public static int plantNear() {
+		return Math.round(Live.f("mcopt.shade.taa.plantNear", 6f, 0f, 63f));
+	}
+
+	/** With plantSway: a pixel a moving plant just left keeps a history this many frames old at most, and none of the holds:
+	 *  the blade's long history (plantMotion) was kept over the sky beside it as a ghost of the blade (in game, 2026-12-15). 0 =
+	 *  off (no plant mark in the history depth). 0..3. Live. */
+	public static int plantLeave() {
+		return Math.round(Live.f("mcopt.shade.taa.plantLeave", 1f, 0f, 3f));
+	}
+
+	/** With plantSway: a moving plant is reprojected from where its sway had it last frame (own_vs computes the step, the scene's
+	 *  alpha carries it): a sharp blade with a full history instead of two places of it blended (soft blades, the shadow filter's
+	 *  noise as a mesh on them). false = the camera's reprojection only. Live. */
+	public static boolean plantMotion() {
+		return Live.b("mcopt.shade.taa.plantMotion", true);
+	}
+
+	/** With plantSway: a moving plant's history is kept at most this many frames over its px a frame (a blade moving 2 px a
+	 *  frame: 2 frames at 4). 0 = no cap, the default since plantLeave takes the blade's copy off the pixels it leaves: the cap
+	 *  also shortened the blade's own history, which plantMotion is there to keep. An integer, 0..63. Live. */
+	public static int plantHold() {
+		return Math.round(Live.f("mcopt.shade.taa.plantHold", 0f, 0f, 63f));
+	}
+
+	/** The output px per frame at which a pixel of a calm camera is resolved as moving (linear from 0). Live. */
+	public static float calmFade() {
+		return Live.f("mcopt.shade.taa.calmFade", 0.5f, 0.01f, 10f);
+	}
+
+	/** On pixels a particle covers this frame and last, the share of the history it keeps: 0 = the particle's own colour, as
+	 *  where it arrives or leaves; 1 (default) = the ordinary blend. At 0 a slow or hovering leaf's jittered rim showed raw
+	 *  and flickered in the haze; at 1 the rims were calm and there was no ghost (in game, 2026-12-15). Live. */
+	public static float particleStill() {
+		return Live.f("mcopt.shade.taa.particleStill", 1f, 0f, 1f);
+	}
+
 	/** Floor of the current frame's weight on moving pixels (full from 0.5 px/frame; Responsive 0.25, Stable 0.18): keeps texture detail in motion. */
 	public static float motionAlpha() {
 		return stable() ? 0.18f : 0.25f;
@@ -222,8 +318,48 @@ public final class TaaConfig {
 		return Live.f("mcopt.shade.taa.boostFrom", 3f, 1f, 8f);
 	}
 
+	/** (issue #137) The share of a clip a still two-layer edge pixel holds back, 0..1, live; 0 = as before. */
+	public static float edgeSoft() {
+		return Live.f("mcopt.shade.taa.edgeSoft", 1f, 0f, 1f);
+	}
+
+	/**
+	 * (issue #137) The frames of age a change far outside the clip box (past boostFrom) costs a held edge or a locked pixel, live;
+	 * 0 = off. A jitter phase that misses a layer costs it once and is paid back; a leaf falling past costs it every frame.
+	 */
+	public static float edgeBreak() {
+		return Live.f("mcopt.shade.taa.edgeBreak", 2f, 0f, 32f);
+	}
+
+	/**
+	 * (issue #137) The lock (taa.metal): the share of a clip held back on a two-layer pixel with a long history that moves less than
+	 * {@link #lockPx} output pixels a frame (swaying leaves, a canopy's gaps), 0..1, live; 0 = off, as before.
+	 */
+	public static float lock() {
+		return Live.f("mcopt.shade.taa.lock", 1f, 0f, 1f);
+	}
+
+	/** (issue #137) The motion, in output pixels per frame, at which the lock has faded out, live. */
+	public static float lockPx() {
+		return Live.f("mcopt.shade.taa.lockPx", 1f, 0.1f, 8f);
+	}
+
 	public static float flickerHold() {
 		return Live.f("mcopt.shade.taa.flickerHold", 0f, 0f, 1f);
+	}
+
+	/** Local flicker hold for still ground cover, fading with camera drift. */
+	public static float groundHold() {
+		return Live.f("mcopt.shade.taa.groundHold", 1f, 0f, 1f);
+	}
+
+	/** The ground-cover hold is whole below this motion (output px a frame) and gone from groundZeroPx. */
+	public static float groundFullPx() {
+		return Live.f("mcopt.shade.taa.groundFullPx", 1f, 0f, 8f);
+	}
+
+	public static float groundZeroPx() {
+		return Live.f("mcopt.shade.taa.groundZeroPx", 2f, 0f, 16f);
 	}
 
 	public static float flickerHoldSensitivity() {

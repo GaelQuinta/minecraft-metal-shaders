@@ -26,17 +26,23 @@ Enc *mc_enc_new(Ctx *ctx);
 id<MTLCommandBuffer> mc_enc_commit(Enc *enc);
 Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap);
 int mc_taa_resize(Taa *t, Ctx *ctx, int width, int height);
+id<MTLTexture> mc_taa_history(Taa *t);
+id<MTLTexture> mc_taa_history_depth(Taa *t);
+void mc_taa_free(Taa *t);
 void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> reactive, id<MTLTexture> dst,
 	const void *params, int paramsLength);
+void mc_taa_movers(Taa *t, const void *data, int length);
 
 // Same layout as TaaParams in taa.metal.
 typedef struct {
 	simd_float4x4 invCur, prevVP;
-	simd_float4 curRowW, input, output, jitter, blend, misc, sharpen;
+	simd_float4 ground, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj; // prevVP x invCur (FT2.8)
 	simd_float4 leafNow, leafPrev, leafCam, still; // 0: no swaying leaves, the whole clip at once
+	simd_float4 edge; // still two-layer edges (#137): 0 = as before
+	simd_float4 calm; // a drifting camera (TaaConfig.calmPx), the layer test (layerKeep): 0 = off
 } Params;
-_Static_assert(sizeof(Params) == 368, "TaaParams shader ABI");
+_Static_assert(sizeof(Params) == 400, "TaaParams shader ABI");
 
 static NSString *sceneSource = @
 	"#include <metal_stdlib>\n"
@@ -59,6 +65,11 @@ static NSString *sceneSource = @
 	"      return float4(float3(0.75, 0.1, 0.55) * (0.7 + 0.3 * (ps.y - s.mover.y) / s.mover.w), 1.0);\n"
 	"    }\n"
 	"  }\n"
+	"  if (d.y > -1e-4 && s.camera.w > 1.5) {\n"                     // camera.w 2 (mobghost): Distant Horizons' far land there instead
+	"    depth = 0.0; float2 a = floor(float2(atan2(d.x, d.z), d.y) * 160.0);\n"
+	"    float k = fmod(abs(a.x + a.y), 2.0);\n"
+	"    return float4(k < 0.5 ? float3(0.22, 0.30, 0.18) : float3(0.30, 0.27, 0.20), -1.0 / 300.0);\n"
+	"  }\n"
 	"  if (d.y > -1e-4) { depth = 0.0; return float4(mix(float3(0.75, 0.85, 1.0), float3(0.3, 0.5, 0.9), saturate(d.y * 2.0)), 1.0); }\n"
 	"  float3 p = o + d * t;\n"
 	"  float4 c = s.VP * float4(p, 1.0);\n"
@@ -73,6 +84,8 @@ static NSString *sceneSource = @
 	"  col *= (g.x < 0.5) == (g.y < 0.5) ? 1.0 : 0.85;\n"
 	"  if (s.camera.w > 0.5 && w.x > 6.0) col *= 0.45;\n"              // camera.w 1 (ripple): the scene changed, a shadow over one side
 	"  if (s.camera.w > 0.5 && w.x > -6.0 && w.x < -2.0 && w.z < -10.0 && w.z > -40.0) col = float3(0.1, 0.1, 0.5);\n" // and a dark patch
+	// cost plants: patches of resting blades, moving blades and ground cover in the scene alpha.
+	"  if (s.camera.w < 0.0) return float4(col, k < 0.5 ? (f.x < 0.35 ? 1336.0 : 1387.0) : (f.x < 0.1 ? 1.4375 : 1.0));\n"
 	"  return float4(col, 1.0);\n"
 	"}\n"
 	"struct Out { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n"
@@ -225,7 +238,6 @@ static void run(Ctx *ctx, Enc *enc, Taa *taa, const char *name, Motion m, float 
 		memset(&p, 0, sizeof p);
 		p.invCur = simd_inverse(vp);
 		p.prevVP = f == 0 ? vp : simd_mul(prevVP, translation(cam.x - prevCam.x, cam.y - prevCam.y, cam.z - prevCam.z));
-		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
 		p.reproj = simd_mul(p.prevVP, p.invCur);
 		p.input = simd_make_float4(aw, ah, 0, 0);
 		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
@@ -349,7 +361,6 @@ static void ripple(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycl
 		memset(&p, 0, sizeof p);
 		p.invCur = simd_inverse(vp);
 		p.prevVP = vp;
-		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
 		p.reproj = simd_mul(p.prevVP, p.invCur);
 		p.input = simd_make_float4(aw, ah, 0, 0);
 		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
@@ -359,6 +370,8 @@ static void ripple(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycl
 		p.misc = simd_make_float4(1, 3, 0, 0);
 		p.sharpen = simd_make_float4(0, 0.18f, 0, 1);
 		p.still = stillOf(cycle, phases, f);
+		p.edge = simd_make_float4(getenv("TAAEDGE") ? (float) atof(getenv("TAAEDGE")) : 1.0f, getenv("TAABREAK") ? (float) atof(getenv("TAABREAK")) : 2.0f, getenv("TAALOCK") ? (float) atof(getenv("TAALOCK")) : 1.0f, getenv("TAALOCKPX") ? (float) atof(getenv("TAALOCKPX")) : 1.0f); // TaaConfig.edgeSoft, edgeBreak, lock, lockPx (#137): the shipping defaults
+		p.calm = simd_make_float4(0, 0, 0, 0); // TaaConfig.calmPx / layerKeep: off (the resolve as before)
 		mc_taa_resolve(enc, taa, color, depth, nil, out, &p, sizeof p);
 		id<MTLCommandBuffer> c = mc_enc_commit(enc);
 		[c waitUntilCompleted];
@@ -440,7 +453,6 @@ static void trail(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycle
 		memset(&p, 0, sizeof p);
 		p.invCur = inv;
 		p.prevVP = vp;
-		p.curRowW = simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w);
 		p.reproj = simd_mul(p.prevVP, p.invCur);
 		p.input = simd_make_float4(aw, ah, 0, 0);
 		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
@@ -449,6 +461,8 @@ static void trail(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycle
 		p.misc = simd_make_float4(1, 3, 0, 0);
 		p.sharpen = simd_make_float4(0, 0.18f, 0, 1);
 		p.still = stillOf(cycle, phases, f);
+		p.edge = simd_make_float4(getenv("TAAEDGE") ? (float) atof(getenv("TAAEDGE")) : 1.0f, getenv("TAABREAK") ? (float) atof(getenv("TAABREAK")) : 2.0f, getenv("TAALOCK") ? (float) atof(getenv("TAALOCK")) : 1.0f, getenv("TAALOCKPX") ? (float) atof(getenv("TAALOCKPX")) : 1.0f); // TaaConfig.edgeSoft, edgeBreak, lock, lockPx (#137): the shipping defaults
+		p.calm = simd_make_float4(0, 0, 0, 0); // TaaConfig.calmPx / layerKeep: off (the resolve as before)
 		mc_taa_resolve(enc, taa, color, depth, nil, out, &p, sizeof p);
 		id<MTLCommandBuffer> c = mc_enc_commit(enc);
 		[c waitUntilCompleted];
@@ -494,6 +508,205 @@ static void trail(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int cycle
 	free(tr);
 }
 
+// (mobghost) A mob knocked back on a still camera (seen in game 2026-12-20: a creeper's head stayed for a second where it had
+// been, against Distant Horizons' far land). A ball stands still for six jitter cycles (no TaaMovers entry: a still mob is no
+// mover), then is thrown up and back for 8 frames (one TaaMovers box with its delta), then stands still again. The mean error
+// against the truth on the pixels the ball covered before the throw and no longer covers, 1 to 32 frames after it started.
+// bg 0: the plain sky behind the ball, 1: DH land (TAA_DH_SKY), 2: the ground.
+static void mobghost(Ctx *ctx, Enc *enc, Taa *taa, float s, int W, int H, int bg) {
+	int aw = (int) lroundf(W * s), ah = (int) lroundf(H * s), n = W * H;
+	MTLTextureUsage u = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> color = tex(MTLPixelFormatRGBA16Float, W, H, u), depth = tex(MTLPixelFormatDepth32Float, W, H, u);
+	id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, W, H, u), truth = tex(MTLPixelFormatRGBA8Unorm, W, H, u);
+	mc_taa_resize(taa, ctx, 1, 1);
+	mc_taa_resize(taa, ctx, W, H);
+	int phases = (int) fmaxf(8, fminf(32, roundf(8 / (s * s))));
+	int warm = phases * 6 < 96 ? 96 : phases * 6, throwN = 8, after = 40;
+	simd_float3 cam = {0.3f, 0.0f, 0.0f};
+	simd_float4x4 vp = simd_mul(perspective(70.0f * M_PI / 180.0f, (float) W / H, 0.05f, 512.0f), rotation(0.4f, bg == 2 ? 0.35f : -0.05f));
+	simd_float4x4 inv = simd_inverse(vp);
+	// the ball 4 blocks out along the ray through the picture's centre (bg 0/1: above the horizon; bg 2: on the ground side)
+	simd_float4 a4 = simd_mul(inv, simd_make_float4(0, bg == 2 ? 0 : 0.25f, 1, 1)), b4 = simd_mul(inv, simd_make_float4(0, bg == 2 ? 0 : 0.25f, 0, 1));
+	simd_float3 o = simd_make_float3(a4.x, a4.y, a4.z) / a4.w, d = simd_normalize(simd_make_float3(b4.x, b4.y, b4.z) / b4.w - o);
+	simd_float3 c0 = o + d * 4.0f, step = d * 0.12f + simd_make_float3(0, 0.10f, 0); // knocked up and away, about 9 blocks/s
+	float r = 0.45f;
+	float camW = bg == 1 ? 2 : 0;
+	uint8_t *mask0 = NULL, *old0 = NULL;
+	double err[6] = {0}, steady = 0, ghost[6] = {0};
+	long count[6] = {0};
+	static const int at[6] = {1, 2, 4, 8, 16, 32};
+	for (int f = 0; f < warm + throwN + after; f++) {
+		int j = f - warm; // frames since the throw started
+		simd_float3 c = c0 + step * (float) (j < 0 ? 0 : j < throwN ? j : throwN), cPrev = c0 + step * (float) (j - 1 < 0 ? 0 : j - 1 < throwN ? j - 1 : throwN);
+		simd_float4 ball = simd_make_float4(c, r);
+		struct { simd_uint4 count; simd_float4 box[3]; } mv = {{0}};
+		bool moving = j >= 0 && j < throwN;
+		if (moving) {
+			mv.count.x = 1;
+			mv.box[0] = simd_make_float4(c - (r + 0.1f), 0);
+			mv.box[1] = simd_make_float4(c + (r + 0.1f), 0);
+			mv.box[2] = simd_make_float4(c - cPrev, 0);
+		}
+		mc_taa_movers(taa, &mv, sizeof mv);
+		float jx = halton(f % phases + 1, 2) - 0.5f, jy = halton(f % phases + 1, 3) - 0.5f;
+		simd_float4x4 vpJit = simd_mul(translation(2 * jx / aw, 2 * jy / ah, 0), vp);
+		Scene sc = {simd_inverse(vpJit), vpJit, simd_make_float4(cam, camW), simd_make_float4(aw, ah, aw, ah), ball};
+		id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+		drawScene(cb, scenePso, color, depth, aw, ah, &sc, nil);
+		[cb commit];
+		Params p;
+		memset(&p, 0, sizeof p);
+		p.invCur = inv;
+		p.prevVP = vp;
+		p.reproj = simd_mul(p.prevVP, p.invCur);
+		p.input = simd_make_float4(aw, ah, 0, 5);
+		p.output = simd_make_float4(W, H, 1.0f / W, 1.0f / H);
+		p.jitter = simd_make_float4(jx, jy, (float) aw / W, (float) ah / H);
+		p.blend = simd_make_float4(0.08f, 1.75f, 32, f == 0 ? 1 : moving ? -2 : -1); // still camera; -2: movers this frame
+		p.misc = simd_make_float4(1, 3, 0, 0);
+		p.sharpen = simd_make_float4(0, 0.18f, 0, 1);
+		p.still = stillOf(1, phases, f);
+		p.still.w = 1; // mcopt.shade.dh.taaStability (lodHold)
+		p.edge = simd_make_float4(1, 2, 1, 1); // TaaConfig.edgeSoft, edgeBreak, lock, lockPx: the shipping defaults
+		p.calm = simd_make_float4(1, .5, .5, 7 | (5<<10) | (6<<16) | (1<<22));
+		mc_taa_resolve(enc, taa, color, depth, nil, out, &p, sizeof p);
+		id<MTLCommandBuffer> e = mc_enc_commit(enc);
+		[e waitUntilCompleted];
+		if (e.error) { printf("GPU error: %s\n", e.error.description.UTF8String); exit(1); }
+		if (j < -1) continue;
+		// the truth with the ball where it is now; its mask: where the truth with the ball differs from the truth without
+		Scene tb = {inv, vp, simd_make_float4(cam, camW), simd_make_float4(W, H, W, H), ball}, tn = tb;
+		tn.mover = simd_make_float4(0, 0, 0, 0);
+		id<MTLCommandBuffer> mb = [ctx->queue commandBuffer];
+		drawScene(mb, truthPso, truth, nil, W, H, &tn, nil);
+		[mb commit];
+		uint8_t *without = readback(truth, ctx->queue);
+		mb = [ctx->queue commandBuffer];
+		drawScene(mb, truthPso, truth, nil, W, H, &tb, nil);
+		[mb commit];
+		uint8_t *with = readback(truth, ctx->queue), *now = readback(out, ctx->queue), *mask = malloc(n);
+		for (int i = 0; i < n; i++) {
+			int e2 = 0;
+			for (int ch = 0; ch < 3; ch++) e2 = fmax(e2, abs(with[i * 4 + ch] - without[i * 4 + ch]));
+			mask[i] = e2 > 8;
+		}
+		if (j == -1) { // settled, before the throw: the error over the ball's pixels
+			double sum = 0; long cn = 0;
+			for (int i = 0; i < n; i++) if (mask[i]) { for (int ch = 0; ch < 3; ch++) sum += abs(now[i * 4 + ch] - with[i * 4 + ch]); cn++; }
+			steady = sum / (3.0 * fmax(cn, 1));
+			mask0 = mask;
+			old0 = with; with = NULL; // the truth with the mob where it stood
+		} else {
+			for (int a = 0; a < 6; a++) {
+				if (j + 1 != at[a]) continue;
+				for (int i = 0; i < n; i++) {
+					if (!mask0[i] || mask[i]) continue; // where the ball stood and no longer is
+					int dn = 0, dg = 0;
+					for (int ch = 0; ch < 3; ch++) {
+						err[a] += abs(now[i * 4 + ch] - with[i * 4 + ch]);
+						dn += abs(now[i * 4 + ch] - with[i * 4 + ch]);
+						dg += abs(now[i * 4 + ch] - old0[i * 4 + ch]);
+					}
+					ghost[a] += dg < dn; // nearer the mob than what is there now: a ghost
+					count[a]++;
+				}
+			}
+			free(mask);
+		}
+		free(without); free(with); free(now);
+	}
+	static const char *bgName[3] = {"sky   ", "DH    ", "ground"};
+	printf("mobghost %s scale %.2f  error where the mob stood, frames +1 %5.1f  +2 %5.1f  +4 %5.1f  +8 %5.1f  +16 %5.1f  +32 %5.1f  (on the mob, settled: %4.2f)\n",
+		bgName[bg], s, err[0] / (3.0 * fmax(count[0], 1)), err[1] / (3.0 * fmax(count[1], 1)), err[2] / (3.0 * fmax(count[2], 1)),
+		err[3] / (3.0 * fmax(count[3], 1)), err[4] / (3.0 * fmax(count[4], 1)), err[5] / (3.0 * fmax(count[5], 1)), steady);
+	printf("         %s             nearer the mob than the truth: +2 %4.0f%%  +4 %4.0f%%  +8 %4.0f%%  +16 %4.0f%%  +32 %4.0f%%\n", bgName[bg],
+		100 * ghost[1] / fmax(count[1], 1), 100 * ghost[2] / fmax(count[2], 1), 100 * ghost[3] / fmax(count[3], 1), 100 * ghost[4] / fmax(count[4], 1),
+		100 * ghost[5] / fmax(count[5], 1));
+	mc_taa_movers(taa, NULL, 0);
+	free(mask0); free(old0);
+}
+
+// Same-depth particle on a mature two-layer pixel (#137). Seed the same red history each time so the
+// second resolve can only reject it by finding the previous mask, across a change of scale and jitter.
+static bool checkParticles(Ctx *ctx, Enc *enc, Taa *t, MTLPixelFormat format, bool still) {
+	enum { n = 16 };
+	mc_taa_resize(t, ctx, n, n);
+	MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> color = tex(format, n, n, usage), depth = tex(MTLPixelFormatDepth32Float, n, n, usage);
+	MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:n height:n mipmapped:NO];
+	desc.storageMode = MTLStorageModeShared;
+	desc.usage = MTLTextureUsageShaderRead;
+	id<MTLTexture> mask[2] = {[dev newTextureWithDescriptor:desc], [dev newTextureWithDescriptor:desc]};
+	id<MTLBuffer> pixels = [dev newBufferWithLength:n * n * sizeof(simd_half4) options:MTLResourceStorageModeShared];
+	Params p = {0};
+	p.invCur = p.prevVP = p.reproj = matrix_identity_float4x4;
+	p.output = simd_make_float4(n, n, 1.f/n, 1.f/n);
+	p.blend = simd_make_float4(.08, 1.75, 32, still ? -1 : 0);
+	p.still = simd_make_float4(.25, 11.5, .08, 0);
+	p.edge = simd_make_float4(1, 0, 1, 1);
+	p.calm = simd_make_float4(0, 0, 0, 0); // TaaConfig.calmPx / layerKeep: off (the resolve as before)
+	bool ok = true;
+	for (int f = 0; f < 4; f++) {
+		int size = f == 0 ? n : 12;
+		float jitter = f == 0 ? .25f : -.25f;
+		p.input = simd_make_float4(size, size, 0, 0);
+		p.jitter = simd_make_float4(jitter, jitter, (float)size/n, (float)size/n);
+		p.misc = simd_make_float4(1, 3, f == 3 ? 0 : .85, 0);
+		uint8_t a[n*n] = {0};
+		if (f == 0) a[9*n+9] = 255;
+		[mask[f&1] replaceRegion:MTLRegionMake2D(0,0,n,n) mipmapLevel:0 withBytes:a bytesPerRow:n];
+		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.colorAttachments[0].texture = color;
+		rp.colorAttachments[0].clearColor = MTLClearColorMake(0,1,0,1);
+		rp.colorAttachments[1].texture = mc_taa_history(t);
+		rp.colorAttachments[1].clearColor = MTLClearColorMake(1,0,0,32);
+		rp.colorAttachments[2].texture = mc_taa_history_depth(t);
+		rp.colorAttachments[2].clearColor = MTLClearColorMake(1,.5,1,65000);
+		for (int i = 0; i < 3; i++) {
+			rp.colorAttachments[i].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[i].storeAction = MTLStoreActionStore;
+		}
+		rp.depthAttachment.texture = depth;
+		rp.depthAttachment.loadAction = MTLLoadActionClear;
+		rp.depthAttachment.clearDepth = .5;
+		rp.depthAttachment.storeAction = MTLStoreActionStore;
+		[[mc_frame_cmd(enc) renderCommandEncoderWithDescriptor:rp] endEncoding];
+		mc_taa_resolve(enc, t, color, depth, f == 3 ? nil : mask[f&1], nil, &p, sizeof p);
+		id<MTLBlitCommandEncoder> bl = [mc_frame_cmd(enc) blitCommandEncoder];
+		[bl copyFromTexture:mc_taa_history(t) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(n,n,1)
+			toBuffer:pixels destinationOffset:0 destinationBytesPerRow:n*sizeof(simd_half4) destinationBytesPerImage:pixels.length];
+		[bl endEncoding];
+		id<MTLCommandBuffer> cb = mc_enc_commit(enc);
+		[cb waitUntilCompleted];
+		// Four output pixels apart: identical subpixel phase at both scales.
+		simd_half4 *data = pixels.contents, center = data[8*n+8], other = data[4*n+4];
+		ok &= !cb.error && other.x > .8 && other.w == 32;
+		ok &= f < 2 ? center.x < .01 && center.y > .98 && center.w == 11.5 : center.x == other.x && center.w == other.w;
+	}
+	printf("%s   particle mask, format %lu, %s: current, previous, empty, off\n", ok ? "OK" : "FAIL", (unsigned long)format, still ? "still" : "lock");
+	[pixels release]; [mask[0] release]; [mask[1] release]; [color release]; [depth release];
+	return ok;
+}
+
+// Read back after timing. Include age and the signed coverage in the two RGBA16Float histories.
+static uint64_t historyHash(Ctx *ctx, id<MTLTexture> t) {
+	NSUInteger row = t.width * sizeof(simd_half4);
+	id<MTLBuffer> data = [dev newBufferWithLength:row * t.height options:MTLResourceStorageModeShared];
+	id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+	id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+	[bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(t.width,t.height,1)
+		toBuffer:data destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:data.length];
+	[bl endEncoding];
+	[cb commit];
+	[cb waitUntilCompleted];
+	if (cb.error) { fprintf(stderr, "%s\n", cb.error.description.UTF8String); exit(1); }
+	const uint64_t *words = data.contents;
+	uint64_t hash = 14695981039346656037ULL;
+	for (NSUInteger i = 0; i < t.width * t.height; i++) hash = (hash ^ words[i]) * 1099511628211ULL;
+	[data release];
+	return hash;
+}
+
 int main(int argc, const char **argv) {
 	@autoreleasepool {
 		if (argc < 3) {
@@ -506,6 +719,9 @@ int main(int argc, const char **argv) {
 		dev = ctx->device;
 		Enc *enc = mc_enc_new(ctx);
 		NSString *src = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:argv[1]] encoding:NSUTF8StringEncoding error:nil];
+		bool cost = argc == 7 && !strcmp(argv[2], "perf"), ghostMode = !strcmp(argv[2], "mobghost");
+		bool features = cost && strcmp(argv[6], "off");
+		if (cost || ghostMode) src = [@"#define TAA_LINEAR_HISTORY\n#define TAA_DH_SKY 250.0\n" stringByAppendingString:src];
 		Taa *taa = mc_taa_new(ctx, src.UTF8String, (getenv("TAALOSSY") ? 2 : 0) | (getenv("TAAHDR") ? 1 : 0), err, sizeof err); // TAAHDR: the M2 (TAA_HDR) variant
 		if (!taa) { printf("FAIL compile taa.metal: %s\n", err); return 1; }
 		NSError *e = nil;
@@ -514,10 +730,12 @@ int main(int argc, const char **argv) {
 		MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 		pd.vertexFunction = [lib newFunctionWithName:@"scene_vs"];
 		pd.fragmentFunction = [lib newFunctionWithName:@"scene_fs"];
-		pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		MTLPixelFormat sceneFormat = cost || ghostMode ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+		pd.colorAttachments[0].pixelFormat = sceneFormat;
 		pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
 		scenePso = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
 		pd.depthAttachmentPixelFormat = MTLPixelFormatInvalid;
+		if (ghostMode) pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; // its truth is read back as 8-bit
 		pd.fragmentFunction = [lib newFunctionWithName:@"truth_fs"];
 		truthPso = [dev newRenderPipelineStateWithDescriptor:pd error:&e];
 		pd.fragmentFunction = [lib newFunctionWithName:@"upscale_fs"];
@@ -540,7 +758,7 @@ int main(int argc, const char **argv) {
 				MTLPixelFormat formats[2] = {MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA16Float};
 				for (int k = 0; k < 2; k++) {
 					id<MTLTexture> o = tex(formats[k], 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-					Params p = {matrix_identity_float4x4, matrix_identity_float4x4, simd_make_float4(0, 0, 0, 1), simd_make_float4(48, 48, 0, 0),
+					Params p = {matrix_identity_float4x4, matrix_identity_float4x4, {0}, simd_make_float4(48, 48, 0, 0),
 						simd_make_float4(64, 64, 1 / 64.0f, 1 / 64.0f), simd_make_float4(0, 0, 0.75f, 0.75f), simd_make_float4(0.1f, 1, 32, 1),
 						simd_make_float4(1, 0, 0, 0), simd_make_float4(0.3f, 0, 0, 0)};
 					mc_taa_resolve(enc, t, c, d, nil, o, &p, sizeof p);
@@ -549,6 +767,9 @@ int main(int argc, const char **argv) {
 					if (cb.error) { printf("FAIL taa resolve (hdr %d, format %lu): %s\n", hdr, (unsigned long) formats[k], cb.error.description.UTF8String); return 1; }
 				}
 				printf("OK   taa.metal: TAAU %s (TAA_HDR %d) to RGBA8Unorm and RGBA16Float\n", dbg ? "debug resolve" : "resolve + output", hdr);
+				if (hdr && !dbg && (!checkParticles(ctx, enc, t, MTLPixelFormatRG11B10Float, true)
+					|| !checkParticles(ctx, enc, t, MTLPixelFormatRGBA16Float, false))) return 1;
+				mc_taa_free(t);
 			}
 			return 0;
 		}
@@ -556,7 +777,7 @@ int main(int argc, const char **argv) {
 			int W = argc > 3 ? atoi(argv[3]) : 3024, H = argc > 4 ? atoi(argv[4]) : 1964;
 			float s = argc > 5 ? atof(argv[5]) : 0.67f;
 			int aw = (int) lroundf(W * s), ah = (int) lroundf(H * s);
-			id<MTLTexture> color = tex(MTLPixelFormatRGBA8Unorm, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+			id<MTLTexture> color = tex(sceneFormat, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 			id<MTLTexture> depth = tex(MTLPixelFormatDepth32Float, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 			id<MTLTexture> out = tex(MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 			mc_taa_resize(taa, ctx, W, H);
@@ -564,14 +785,24 @@ int main(int argc, const char **argv) {
 			// Only the TAAU passes run in the timed loop, over two pre-rendered inputs (different jitter, so successive frames
 			// differ: identical re-renders are short-circuited by the hardware, apple-gpu.md), with the queue kept full like the
 			// game; the cost per frame is the GPU span of the loop divided by its frames.
-			id<MTLTexture> color2 = tex(MTLPixelFormatRGBA8Unorm, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+			id<MTLTexture> color2 = tex(sceneFormat, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 			id<MTLTexture> depth2 = tex(MTLPixelFormatDepth32Float, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
 			simd_float4x4 vp = simd_mul(proj, rotation(0.4f, 0.35f));
+			id<MTLTexture> mask[2] = {};
 			for (int k = 0; k < 2; k++) {
 				float jx = halton(k + 1, 2) - 0.5f, jy = halton(k + 1, 3) - 0.5f;
 				simd_float4x4 vpJit = simd_mul(translation(2 * jx / aw, 2 * jy / ah, 0), vp);
 				Scene sc = {simd_inverse(vpJit), vpJit, simd_make_float4(0, 0, 0, 0), simd_make_float4(aw, ah, aw, ah)};
+				if (cost && !strcmp(argv[6], "plants")) sc.camera.w = -1;
 				id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+				if (features) {
+					mask[k] = tex(MTLPixelFormatR8Unorm, aw, ah, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+					MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+					rp.colorAttachments[0].texture = mask[k];
+					rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+					rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+					[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+				}
 				drawScene(cb, scenePso, k ? color2 : color, k ? depth2 : depth, aw, ah, &sc, nil);
 				[cb commit];
 				[cb waitUntilCompleted];
@@ -582,17 +813,34 @@ int main(int argc, const char **argv) {
 			NSMutableArray<id<MTLCommandBuffer>> *cbs = [NSMutableArray array];
 			for (int f = 0; f < frames; f++) {
 				float jx = halton(f % 2 + 1, 2) - 0.5f, jy = halton(f % 2 + 1, 3) - 0.5f;
-				Params p = {simd_inverse(vp), vp, simd_make_float4(vp.columns[0].w, vp.columns[1].w, vp.columns[2].w, vp.columns[3].w),
+				Params p = {simd_inverse(vp), vp, {0},
 					simd_make_float4(aw, ah, 0, 0), simd_make_float4(W, H, 1.0f / W, 1.0f / H), simd_make_float4(jx, jy, (float) aw / W, (float) ah / H),
 					simd_make_float4(0.08f, stillMode ? 1.75f : 1.25f, 32, f == 0 ? 1 : stillMode ? -1 : 0),
 					simd_make_float4(1, 0, 0, 0), simd_make_float4(getenv("NOSHARP") ? 0.0f : 0.3f, 0, 0, 0)};
 				p.reproj = simd_mul(p.prevVP, p.invCur);
 				p.still = stillOf(stillMode == 2, phases, f);
-				mc_taa_resolve(enc, taa, f % 2 ? color2 : color, f % 2 ? depth2 : depth, nil, getenv("NOOUT") ? nil : out, &p, sizeof p);
+				if (cost) {
+					p.leafCam.w = 1.02f;
+					p.input.w = 5;
+					p.misc.y = 3;
+					p.sharpen.y = .18f;
+					p.sharpen.w = 1;
+				}
+				if (features) {
+					p.misc.z = 1.85f;
+					p.ground = simd_make_float4(stillMode ? 1 : 0, 1, 2, 0);
+					p.edge = simd_make_float4(1, 2, 1, 1);
+					p.calm = simd_make_float4(stillMode ? 1 : 0, .5, .5, 7 | (5<<10) | (6<<16) | (1<<22));
+				}
+				mc_taa_resolve(enc, taa, f % 2 ? color2 : color, f % 2 ? depth2 : depth, mask[f%2], getenv("NOOUT") ? nil : out, &p, sizeof p);
 				[cbs addObject:mc_enc_commit(enc)];
 				if (cbs.count > 3) [cbs[cbs.count - 4] waitUntilCompleted];
 			}
 			[cbs.lastObject waitUntilCompleted];
+			if (cost) {
+				for (id<MTLCommandBuffer> cb in cbs) if (cb.error) { fprintf(stderr, "%s\n", cb.error.description.UTF8String); return 1; }
+				printf("history: %016llx depth: %016llx\n", historyHash(ctx, mc_taa_history(taa)), historyHash(ctx, mc_taa_history_depth(taa)));
+			}
 			int n = frames - from;
 			double total = cbs.lastObject.GPUEndTime - cbs[from].GPUStartTime;
 			printf("perf: %dx%d -> %dx%d (scale %.2f%s): TAAU resolve%s %.3f ms GPU (GPU span / %d frames, queue kept full)\n", aw, ah, W, H, s,
@@ -600,6 +848,11 @@ int main(int argc, const char **argv) {
 			return 0;
 		}
 
+		if (ghostMode) {
+			float s = argc > 3 ? atof(argv[3]) : 0.8f;
+			for (int bg = 0; bg < 3; bg++) mobghost(ctx, enc, taa, s, 960, 600, bg);
+			return 0;
+		}
 		if (strcmp(argv[2], "ripple") == 0) { // the still camera's ripple and its ghosting, without and with the still cycle
 			static const char *defaults[] = {"1.0", "0.8", "0.67", "0.55"};
 			for (int i = 0; i < (argc > 3 ? argc - 3 : 4); i++) {

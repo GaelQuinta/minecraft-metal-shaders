@@ -124,7 +124,7 @@ public final class ShadePost {
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
 	/** M3 XDR (mcopt.shade.xdr, dims.ShadeXdr): the final pass with a second target, the highlights' excess above SDR white. */
 	private static long psoFinalXdr, xdrExcess;
-	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean;
+	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean, psoFinalHdrLean4;
 	private static boolean fullHdrFailed;
 	private static int xdrFormat;
 	// M3: the final pass with dimension fog, shimmer and camera media, plus the End's separate HDR sky pass.
@@ -138,7 +138,7 @@ public final class ShadePost {
 	 * its upsample modes other than 1, the debug views; shade_post.metal LEAN): picked while those are at their defaults, the
 	 * same image ~0.25 ms cheaper at 3024x1964 (fewer live registers). mcopt.shade.finalLean (live, true; false = the full pass).
 	 */
-	private static long psoFinalLean, psoFinalXdrLean;
+	private static long psoFinalLean, psoFinalXdrLean, psoFinalLean4, psoFinalXdrLean4;
 	private static boolean loggedLean;
 	private static int xdrWidth, xdrHeight;
 	/**
@@ -149,6 +149,12 @@ public final class ShadePost {
 	private static int outScaledWidth, outScaledHeight;
 	private static final ByteBuffer UPSCALE_PARAMS = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 	private static final long[] hdr = new long[2];
+	// Last resolve's particle coverage stays readable while the next frame draws. Like the HDR scene, only the
+	// live sub-rect is written. A frame without the world pass must never hand the resolve a stale mask.
+	private static final long[] particles = new long[2];
+	private static boolean maskParticles;
+	private static long particleMask;
+	private static boolean particleBound, previousParticleBound;
 	private static long[] bloomLevels = new long[0], bloomAccum = new long[0];
 	private static int width, height, frame, bloomWidth, bloomHeight;
 	/** World passes are being redirected (between LevelRenderer.render HEAD and the tone map). */
@@ -254,6 +260,7 @@ public final class ShadePost {
 			psoFinal = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final", ShadeRender.RGBA8, 0);
 			psoUpscale = ShadeRender.pipeline(library, "shade_fs_vs", "shade_upscale", ShadeRender.RGBA8, 0);
 			psoFinalLean = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean", ShadeRender.RGBA8, 0);
+			psoFinalLean4 = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean4", ShadeRender.RGBA8, 0);
 			boolean dimsVariant = mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.MEDIA;
 			if (dimsVariant) psoFinalDims = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_dims", ShadeRender.RGBA8, 0);
 			if (mcopt.metal.shade.dims.DimsConfig.DIMS) psoEndSky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", ShadeConfig.HDR_FORMAT, 0);
@@ -261,6 +268,8 @@ public final class ShadePost {
 				psoFinalXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr", ShadeRender.RGBA8,
 					ShadeRender.RG11B10F);
 				psoFinalXdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_lean",
+					ShadeRender.RGBA8, ShadeRender.RG11B10F);
+				psoFinalXdrLean4 = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_lean4",
 					ShadeRender.RGBA8, ShadeRender.RG11B10F);
 				if (dimsVariant) psoFinalXdrDims = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_dims",
 					ShadeRender.RGBA8, ShadeRender.RG11B10F);
@@ -290,9 +299,19 @@ public final class ShadePost {
 		}
 	}
 
+	/** Render thread, on binding either pipeline that can write the R8 target. A bind without a draw is harmless. */
+	public static void particlePipelineBound() {
+		particleBound = true;
+	}
+
 	/** Whether the HDR path is live (set up and not failed); shaded pipelines then must be the HDR variants. */
 	public static boolean active() {
 		return initialized && !failed;
+	}
+
+	/** Whether the HDR path failed to set up (M1's tone curve draws instead): no output-size final pass to upscale from. */
+	public static boolean failed() {
+		return failed;
 	}
 
 	/**
@@ -321,6 +340,16 @@ public final class ShadePost {
 		liveWidth = w;
 		liveHeight = h;
 		mcopt.metal.shade.taa.ShadeTaa taa = taa();
+		maskParticles = taa != null && mcopt.metal.shade.taa.TaaConfig.particleMask();
+		particleMask = 0;
+		particleBound = false;
+		if (!maskParticles) {
+			// switched off live (or no TAAU): give the two R8 masks back (about 16 MiB at 4K) instead of keeping them to a resize
+			for (int i = 0; i < particles.length; i++) {
+				if (particles[i] != 0) retire(particles[i]);
+				particles[i] = 0;
+			}
+		}
 		// A portal can keep the same resolution and camera position. Cut before SSR, the reflection panorama and the
 		// near shadow cascade see the old world, even when TAA is disabled or both levels use the same skybox.
 		ClientLevel level = Minecraft.getInstance().level;
@@ -359,6 +388,10 @@ public final class ShadePost {
 	}
 
 	private static void resize(int w, int h) {
+		for (int i = 0; i < particles.length; i++) {
+			retire(particles[i]);
+			particles[i] = 0;
+		}
 		retire(hdr[0]);
 		if (hdr[1] != hdr[0]) retire(hdr[1]);
 		prevWritten = false;
@@ -474,6 +507,7 @@ public final class ShadePost {
 			long t0 = System.nanoTime();
 			long ctx = ShadeBindings.ctx();
 			psoFinalHdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+			psoFinalHdrLean4 = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean4", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			if (psoFinalDims != 0) psoFinalHdrDims = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_dims", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			psoFinalHdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: full-scene HDR final passes built (%.0f ms)", (System.nanoTime() - t0) / 1e6));
@@ -570,11 +604,27 @@ public final class ShadePost {
 		boolean capture = ShadeExperimental.PTGI && ShadePixelGi.needsResolve(); // (experimental path-traced GI: its guide attachments)
 		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
 		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
-		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
+		// Both particle pipelines draw in Main (Solid for the opaque ones with OIT). Sky or the direct DH
+		// composite can share its encoder: clear the mask there so Main can load it without a pass break.
+		boolean merge = dhComposite && worldDepth != null && DH_MERGE_MAIN;
+		if (maskParticles && (merge || "Sky".equals(label) || "Main".equals(label) || "Solid".equals(label))) {
+			int slot = targets.length;
+			formats = ShadeMsl.withParticleMask(formats);
+			targets = java.util.Arrays.copyOf(targets, slot + 1);
+			if (particleMask == 0) {
+				int i = frame & 1;
+				if (particles[i] == 0) particles[i] = ShadeRender.texture(ShadeRender.R8, width, height, false, "mcopt shade: particles " + i);
+				particleMask = particles[i];
+				clears = clears == null ? new float[slot + 1][] : java.util.Arrays.copyOf(clears, slot + 1);
+				clears[slot] = new float[4];
+			}
+			targets[slot] = particleMask;
+		}
+		if (clears != null && clears.length != targets.length) clears = java.util.Arrays.copyOf(clears, targets.length);
 		// (FT2.8, audit idx 110) DH's composite (no depth test, no depth write: its own depth is a dummy) on the world's depth,
 		// loaded: the game's 'Main' pass right after it then continues the same encoder instead of storing the HDR target and
 		// loading it again (and the dummy depth's load + store). mcopt.shade.dh.mergeMain=false: on its own depth, as FT2.7
-		if (dhComposite && worldDepth != null && DH_MERGE_MAIN)
+		if (merge)
 			return new MetalHooks.Redirect(targets, clears, width, height, MetalBridge.textureHandle(worldDepth),
 				MetalHooks.Redirect.NO_CLEAR, null, formats);
 		return MetalHooks.Redirect.formats(targets, clears, width, height, formats);
@@ -716,7 +766,11 @@ public final class ShadePost {
 		if (taa != null && depth != 0) {
 			// TAAU (E18): the jittered internal-resolution world + last frame's history -> this frame's output-size history,
 			// which the final pass tone-maps (sharpened) into the game's real main target, before the hand
-			scene = taa.resolveHdr(scene, depth);
+			// Keep the shared pass layout. After the last particle, resolve one more frame with the
+			// cleared mask so the previous footprint still breaks holds. Then both gathers are zero.
+			boolean empty = particleMask != 0 && !particleBound && !previousParticleBound && Live.b("mcopt.shade.taa.costCut1", true);
+			scene = taa.resolveHdr(scene, depth, empty ? 0 : particleMask);
+			previousParticleBound = particleBound && particleMask != 0;
 			out = taa.outputTarget().getColorTexture();
 			sharpen = mcopt.metal.shade.taa.TaaConfig.sharpen(taa.scale());
 		} else {
@@ -840,7 +894,8 @@ public final class ShadePost {
 		// w: a bit field (as an exact small float): 1 = Distant Horizons drew into this frame (its LODs are where the depth is
 		// empty: the Nether's fog leaves them); 2 (TAAU) = depth and the volumetric light read at the jittered raster's
 		// position of the pixel's scene point (M2.2, mcopt.shade.vl.unjitter); 4 (2.0.1c) = temporally resolved 2-layer TAA depth
-		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes
+		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes; 8 = the volumetric light was marched along the
+		// unjittered ray (mcopt.shade.vl.stableDepth bits 2 + 4): read at the pixel itself
 		boolean dimsPass = f.dimension != ShadeFrame.DIM_OVERWORLD || f.fogType == ShadeFrame.FOG_LAVA || f.fogType == ShadeFrame.FOG_POWDER_SNOW;
 		float edgeFix = vl && vlAirFloor > 0f ? mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.edgeFix", 0f) : 0f;
 		boolean skyHazeActive = Live.b("mcopt.shade.skyHaze", true) && Math.round(Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f)) == 1;
@@ -848,7 +903,8 @@ public final class ShadePost {
 		boolean useTaaDepth = taaDepthTex != 0 && (endAir || (!dimsPass && !skyHazeActive && (int) edgeFix == 0))
 			&& mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.taaDepth", 1f) > 0.5f;
 		params.putFloat(liveWidth).putFloat(liveHeight).putFloat(sharpen)
-			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f));
+			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f)
+				+ (vl && taa != null && ((int) mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.stableDepth", 7f) & 6) == 6 ? 8f : 0f));
 		// x: highlights = (1, peak, knee, range); full scene = (2, peak, curve b, curve beta)
 		boolean xdr = psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.highlights()
 			&& (!mcopt.metal.shade.dims.ShadeXdr.fullScene() || f.debug == 0f);
@@ -870,7 +926,9 @@ public final class ShadePost {
 			.putFloat(fullHdr ? mcopt.metal.shade.dims.ShadeXdr.sceneBrightness() : 0f);
 		params.flip();
 		// (v12-opt + 2.0.1c + 2.0.1h) the lean final pass compiles with useTaaDepth=true and airNegCap=1 as constants
-		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && upMode == 1f && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
+		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && (upMode == 1f || upMode == 4f) && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
+		// upsample mode 4 has its own lean variant (*_lean4): mode 4 used to drop to the full pass, +0.9 ms at 2560x1440
+		boolean up4 = lean && upMode == 4f;
 		if (lean != loggedLean) {
 			loggedLean = lean;
 			System.out.println("[mcopt] shade: final pass " + (lean ? "lean (mcopt.shade.finalLean)" : "full"));
@@ -911,12 +969,14 @@ public final class ShadePost {
 				xdrExcess = ShadeRender.texture(format, ow, oh, false, fullHdr ? "mcopt shade: HDR world output" : "mcopt shade: XDR excess");
 			}
 			if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'mcopt shade: final (XDR)'");
-			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean ? psoFinalHdrLean : psoFinalHdr)
-				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean ? psoFinalXdrLean : psoFinalXdr);
+			long hdrLean = up4 ? psoFinalHdrLean4 : psoFinalHdrLean, xdrLean = up4 ? psoFinalXdrLean4 : psoFinalXdrLean;
+			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
+				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
 			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, TMP7, params,
 				fullHdr ? "mcopt shade: final (full HDR)" : "mcopt shade: final (XDR)");
 		} else {
-			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && psoFinalLean != 0 ? psoFinalLean : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
+			long leanPso = up4 ? psoFinalLean4 : psoFinalLean;
+			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
 				params, "mcopt shade: final");
 		}
 		if (upscale) {

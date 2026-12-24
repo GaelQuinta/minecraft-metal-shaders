@@ -4610,7 +4610,9 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 // and renderer state so water refraction, glass and particles consume the lit opaque scene.
 int mc_gipixel_resolve_opaque(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                               const GiPixelParams *p) {
-	if (!s || !enc || !enc->render || enc->colorCount != 4 || enc->colors[0] != scene || enc->depth != depth ||
+	// The optional TAA particle mask follows the guides and is loaded again by mc_render_reopen.
+	if (!s || !enc || !enc->render || (enc->colorCount != 4 && !(enc->colorCount == 5 && enc->colors[4].pixelFormat == MTLPixelFormatR8Unorm)) ||
+	    enc->colors[0] != scene || enc->depth != depth ||
 	    enc->colors[1] != s->material || enc->colors[2] != s->rasterDepth || enc->colors[3] != s->replaced)
 		return -1;
 	@try {

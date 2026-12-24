@@ -34,12 +34,13 @@ using namespace metal;
 struct TaaParams {
 	float4x4 invCur;  //   0  this frame's unjittered clip -> camera-relative world
 	float4x4 prevVP;  //  64  camera-relative world (this frame's camera) -> last frame's unjittered clip
-	float4 curRowW;   // 128  4th row of this frame's unjittered viewProj (clip w = linear view depth, blocks)
+	float4 ground;    // 128  x ground-cover flicker hold (0 outside calm frames), y its full strength below this motion (output
+	                  //      px a frame), z zero from this motion, w reserved
 	float4 input;     // 144  xy active input size (px), z flicker hold (0 off), w its sensitivity
 	float4 output;    // 160  xy output size (px), zw 1 / output size
 	float4 jitter;    // 176  xy this frame's jitter (input px), zw input px per output px (input.xy / output.xy)
 	float4 blend;     // 192  x minimum blend weight of the current frame, y clip box size (sigmas), z history age cap, w 1 = no history
-	float4 misc;      // 208  x history rescale (exposure now / then; M2 reads ShadeGpu.exposure at buffer(1) instead), y where the clip boost starts (box units, <= 1: 1), z reactive strength, w debug view (taau_debug_fs)
+	float4 misc;      // 208  x history rescale (exposure now / then; M2 reads ShadeGpu.exposure at buffer(1) instead), y where the clip boost starts (box units, <= 1: 1), z particle mask: 0 off, else 0.85 + share kept on pixels covered in both frames, w debug view (taau_debug_fs)
 	float4 sharpen;   // 224  x strength (0 off), y current-frame weight floor in motion (full at 0.5 px/frame), z anti-flicker (0 off), w motion floor only off-centre (0 off)
 	float4x4 reproj;  // 240  (FT2.8, audit idx 64) prevVP x invCur: this frame's unjittered clip -> last frame's, times h.w
 	// (1.2.7 candidate 7) swaying leaves: the leaves' wobble phases this frame and last (ShadeFoliage, own/terrain.metal ownSway),
@@ -50,6 +51,12 @@ struct TaaParams {
 	float4 still;     // 352  the still cycle (TaaConfig.stillCycle), for still pixels: x the share of a clip held back each frame (0: off),
 	                  //      y the age one with two depth layers is kept at, z their minimum weight of the current frame (blend.x: off),
 	                  //      w DH stability (0..1)
+	float4 edge;      // 368  still pixels with two depth layers (a leaf against the sky, a skyline; issue #137): x the share of
+	                  //      a clip held back (TaaConfig.edgeSoft, 0: as before), y the age a change far outside the box costs
+	                  //      that hold and the lock (TaaConfig.edgeBreak, 0: off), z the lock: the share held back on a two-layer pixel
+	                  //      that moves less than w output px per frame (swaying leaves; TaaConfig.lock, 0: off), w TaaConfig.lockPx
+	float4 calm;      // 384  a camera that drifts (TaaConfig.calmPx): x 1 = this frame's move is small enough, y the output px per
+	                  //      frame at which a pixel stops counting as calm, z the still camera's wider clip box (sigmas added), w bit 1 TaaConfig.layerKeep, bit 2 TaaConfig.plantSway
 };
 
 // (1.2.7 candidate 7) The leaves' and vines' wobble at absolute (mod 1024) position a for phases ph, times amplitude A: own/terrain.metal
@@ -80,6 +87,16 @@ static inline float3 taaMoverDelta(float3 world, constant TaaMovers &mv) {
 		if (all(world >= lo) && all(world <= hi)) return mv.box[i * 3 + 2].xyz;
 	}
 	return float3(0.0);
+}
+
+// Whether world (camera-relative) lay in a mover's box last frame: the mover has since moved off it.
+static inline bool taaMoverLeft(float3 world, constant TaaMovers &mv) {
+	uint n = min(mv.count.x, uint(TAA_MOVERS));
+	for (uint i = 0; i < n; i++) {
+		float3 d = mv.box[i * 3 + 2].xyz;
+		if (all(world >= mv.box[i * 3].xyz - d) && all(world <= mv.box[i * 3 + 1].xyz - d)) return true;
+	}
+	return false;
 }
 
 // (1.1.1) Inf or NaN, by the bit pattern: under fast math (mctaa.m) the compiler may fold isfinite() to true, and a bad
@@ -166,6 +183,19 @@ static inline half3 taaCatmullRom(texture2d<half> tex, sampler s, float2 uv, flo
 // put here in the GI variant of this file only (ShadeTaa)
 #include "ptgi_taa.metal"
 #endif
+// (mcopt.shade.taa.plantMotion) a waving plant's step on the screen since last frame, NDC x and y, from the scene alpha
+// (terrain_own.metal soPlantAlpha: 1024 + 25 qx + qy with qx, qy 0..24, i.e. 1024..1648, square-root steps up to 0.02; the
+// bound is the last code itself)
+static inline bool taaPlantCode(half a) { return a >= 1023.5h && a <= 1648.0h; }
+// shade_own_fs writes 1.4375 (exact in RGBA16F); the range also takes a blend that pulled it towards 1 (translucent terrain
+// writes its own alpha today, so that case does not occur). No other code lies in (1, 1.4375].
+static inline bool taaGroundCode(half a) { return a > 1.004h && a <= 1.4375h; }
+static inline float2 taaPlantStep(half a) {
+	float code = float(a) - 1024.0;
+	float2 q = (float2(floor(code / 25.0), fmod(code, 25.0)) - 12.0) / 12.0;
+	return sign(q) * q * q * 0.02;
+}
+
 static inline bool taaSameLayer(float a, float b) {
 	bool sa = a > 60000.0, sb = b > 60000.0;
 	if (sa || sb) return sa == sb;
@@ -179,9 +209,19 @@ struct TaaOut {
 	half4 depth [[color(1)]];
 };
 
+// One gather covers the four nearest contributors to the reconstruction. Keep all four in the live
+// sub-rect: a larger scale last frame can leave particles in the unused border.
+static inline half taaCoverage(texture2d<half> mask, float2 pixel, float2 size) {
+	constexpr sampler point(filter::nearest, address::clamp_to_edge);
+	float2 pos = clamp(pixel, float2(0.5), size - 1.0);
+	half4 a = mask.gather(point, pos / float2(mask.get_width(), mask.get_height()));
+	return max(max(a.x, a.y), max(a.z, a.w));
+}
+
 // The resolve of output pixel centre q; debug (mcopt.shade.taaDebug views) gets the colour to show instead, so the
 // history itself is never polluted by a debug view.
 static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float4 &exposure, constant TaaMovers &movers, texture2d<half> cur,
+                                 texture2d<half> prevReactive, float4 prevRaster,
 #ifdef MCOPT_GI
                                  depth2d<float> curDepth, texture2d<half> hist, texture2d<half> histDepth, texture2d<half> reactive,
                                  texture2d<half, access::read> material, texture2d<float, access::read> opaqueDepth,
@@ -198,8 +238,6 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	int2 last = int2(p.input.xy) - 1;
 	int2 base = clamp(int2(floor(pin)), int2(1), last - 1); // the 3x3 stays inside the live sub-rect (the rest is stale)
 
-	// (2.0.1 opt) issue depth gather BEFORE 3x3 colour loop so its latency hides behind the 9 reads AND we capture the
-	// nearest corner's alpha (la) directly inside the 3x3 loop, eliminating 5.9M redundant cur.gather(..., component::w) calls
 	constexpr sampler point(filter::nearest, address::clamp_to_edge);
 	float4 z4 = curDepth.gather(point, pin / float2(curDepth.get_width(), curDepth.get_height()));
 	float zmax = max(max(z4.x, z4.y), max(z4.z, z4.w));
@@ -210,7 +248,16 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 wx = exp2(-3.30377h * ox * ox), wy = exp2(-3.30377h * oy * oy);
 	half3 sum = 0.0h, m1 = 0.0h, m2 = 0.0h;
 	half3 anchor = 0.h;
-	uint leafCount = 0u;
+	// Only leaf disocclusion needs a count. For plants and ground, checking the
+	// nearest tap suffices: a matching tap was itself counted by the old read gate.
+	// Match the depth gather's corner and tie order (x, y, z, w). The old base + pick
+	// is always in the clamped 3x3, even at the live border. Select its alpha as we go.
+	bool right = z4.x != zmax && (z4.y == zmax || z4.z == zmax);
+	bool bottom = z4.x == zmax || z4.y == zmax;
+	int pickX = int(off.x <= 0.0h) + int(right);
+	int pickY = int(off.y <= 0.0h) + int(bottom);
+	half la = 0.0h;
+	ushort leafCount = 0;
 #ifdef TAA_DH_SKY
 	half centreAlpha = 0.0h;
 	half maxAlpha = -1.0h;
@@ -219,6 +266,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	float2 centre = float2(base) + 0.5;
 	for (int dy = 0; dy < 3; dy++) {
 		half3 row = 0.0h;
+		half3 alphas;
 		for (int dx = 0; dx < 3; dx++) { // immediate texel offsets: no address maths per tap
 			// (1.2.4, issue #8) an Inf from a shader's own maths would compress to NaN: at most 60000 (NaN: 0, outweighed by its neighbours)
 			half4 s = cur.sample(texel, centre, int2(dx - 1, dy - 1));
@@ -226,7 +274,8 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			maxAlpha = max(maxAlpha, s.a);
 			if (dx == 1 && dy == 1) centreAlpha = s.a;
 #endif
-			leafCount += uint(s.a > 1.5h);
+			alphas[dx] = s.a;
+			leafCount += ushort(s.a > 1.5h && s.a < 8.0h);
 			half3 c = taaCompress(clamp(s.rgb, 0.0h, 60000.0h));
 			row += c * wx[dx];
 			// Center both moments on the first tap. Otherwise FP16 cancellation in one
@@ -236,9 +285,11 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			m1 += offset;
 			m2 += offset * offset;
 		}
+		if (dy == pickY) la = pickX == 0 ? alphas.x : pickX == 1 ? alphas.y : alphas.z;
 		sum += row * wy[dy];
 	}
 	if (p.leafCam.w <= 0.5) leafCount = 0u;
+	if (zmax <= 0.0) la = 0.0h;
 	half wsum = (wx.x + wx.y + wx.z) * (wy.x + wy.y + wy.z);
 	half wnear = max3(wx.x, wx.y, wx.z) * max3(wy.x, wy.y, wy.z);
 	half3 current = sum / wsum;
@@ -268,15 +319,45 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	float iw = 1.0 / dot(invWRow, v4);
 	float viewDepth = iw;
 	float3 moved = float3(0.0);
-	// (2.0.1 opt) skip cur.read entirely on non-leaf pixels (leafCount == 0u covers ~90% of the screen!)
-	half la = 0.0h;
-	if (leafCount > 0u && zmax > 0.0) {
-		int dx0 = off.x > 0.0h ? -1 : 0, dx1 = dx0 + 1;
-		int dy0 = off.y > 0.0h ? -1 : 0, dy1 = dy0 + 1;
-		int2 pick = z4.x == zmax ? int2(dx0, dy1) : z4.y == zmax ? int2(dx1, dy1) : z4.z == zmax ? int2(dx1, dy0) : int2(dx0, dy0);
-		la = cur.read(uint2(base + pick)).a;
+	bool leafMoved = la > 1.5h && la < 8.0h && p.leafCam.w > 0.5;
+	// the leaf's sway since last frame (world blocks), and (mcopt.shade.taa.leafMinPx, leafCam.w = 1 + it) a leaf that moves less than
+	// that many output px is resolved as still: the moving resolve made still autumn canopies sparkle under /tick freeze
+	float3 leafDelta = float3(0.0);
+	if (leafMoved) {
+		float A = float(la) - 2.0;
+		float3 a = (p.invCur * v4).xyz * iw + p.leafCam.xyz;
+		leafDelta = taaLeafSway(a, p.leafNow, A) - taaLeafSway(a, p.leafPrev, A);
+		float leafMinPx = float(p.leafCam.w) - 1.0;
+		if (leafMinPx > 0.0) {
+			float4 pr = (p.reproj * v4) * iw, pl = pr - p.prevVP * float4(leafDelta, 0.0);
+			float px = pr.w > 1e-4 && pl.w > 1e-4 ? length((pl.xy / pl.w - pr.xy / pr.w) * 0.5 * p.output.xy) : 1e3;
+			if (px < leafMinPx) leafMoved = false;
+		}
 	}
-	bool leafMoved = la > 1.5h;
+	// plantSway selects the moving resolve for a moving blade even on a still camera.
+	// Only plantMotion adds its step to the reprojection.
+	// calm.w (an integer, TaaConfig): bit 0 layerKeep, 1 plantSway, 2 plantMotion, 3 unused, bits 4-9 plantHold, 10-15 plantMinPx
+	// in 0.05 px, 16-21 plantNear in blocks, 22-23 plantLeave
+	int plantBits = int(p.calm.w);
+	// (particle mask) a particle over the plant here this frame: its blended alpha is no plant's step (a translucent one over a
+	// still blade made a false code), so the pixel is resolved as the particle's, not reprojected by a step
+	half coverageNow = p.misc.z > 0.0 ? taaCoverage(reactive, pin, p.input.xy) : 0.0h;
+	bool plantFlag = taaPlantCode(la) && (plantBits & 2) != 0 && coverageNow == 0.0h;
+	half plantLeave = half((plantBits >> 22) & 3);
+	float2 plantNdc = float2(0.0);
+	bool plantPx = false;
+	half plantCap = 1024.0h;
+	// A resting blade (12,12) still owns the pixel for plantLeave. Its step is exactly zero.
+	if (plantFlag && la != 1336.0h) {
+		plantNdc = taaPlantStep(la);
+		float stepPx = length(plantNdc * 0.5 * p.output.xy);
+		float plantMinPx = float((plantBits >> 10) & 63) * 0.05;
+		float plantNear = float((plantBits >> 16) & 63);
+		// Keep the still resolve for distant, sub-pixel movement. Nearby plants follow even small steps.
+		plantPx = stepPx > plantMinPx || (iw < plantNear && stepPx > 0.01);
+		float plantHold = float((plantBits >> 4) & 63);
+		if (plantPx && plantHold > 0.0) plantCap = half(clamp(plantHold / max(stepPx, 1e-3), 1.0, 1024.0));
+	}
 	// (2.0.1c) camStill covers both blend.w == -1 (0 movers) and -2 (movers present, e.g. villagers/mobs): outside mover
 	// boxes, static pixels still use 1-read exact identity reprojection and avoid Halton-jittered depth disocclusion strobing
 	bool camStill = p.blend.w < -0.5 && p.misc.w < 0.5;
@@ -284,7 +365,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	if (camStill && !leafMoved && hasMovers) {
 		moved = taaMoverDelta((p.invCur * v4).xyz * iw, movers);
 	}
-	bool stillPx = camStill && !leafMoved && all(moved == float3(0.0));
+	bool stillPx = camStill && !leafMoved && !plantPx && all(moved == float3(0.0));
 	float4 prev;
 	float2 uvPrev, prevNdc = ndc;
 	if (stillPx) {
@@ -296,26 +377,49 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			if (!camStill || leafMoved) moved = taaMoverDelta((p.invCur * v4).xyz * iw, movers);
 			prev -= p.prevVP * float4(moved, 0.0);
 		}
-		if (leafMoved) {
-			float A = float(la) - 2.0;
-			float3 w = (p.invCur * v4).xyz * iw;
-			float3 a = w + p.leafCam.xyz;
-			float3 leafDelta = taaLeafSway(a, p.leafNow, A) - taaLeafSway(a, p.leafPrev, A);
-			prev -= p.prevVP * float4(leafDelta, 0.0);
-		}
+		// (plantMotion) a moving plant: from where its sway had it last frame
+		if (plantPx && (plantBits & 4) != 0) prev.xy -= plantNdc * prev.w;
+		if (leafMoved) prev -= p.prevVP * float4(leafDelta, 0.0);
 		prevNdc = prev.xy / prev.w;
 		uvPrev = prevNdc * 0.5 + 0.5;
 	}
 
 	float motionPx = stillPx ? 0.0 : length(uvPrev * p.output.xy - q);
+	// (calm) A camera that drifts by a fraction of a pixel a frame (crouching or standing up eases the eye height for most of a
+	// second; the last frames of a stop) is resolved like a still one, the history still reprojected: the still cycle's soft
+	// clip and running average and the wider box, faded out by the pixel's own motion. In the moving resolve such a drift made
+	// thin far detail (grass tips) blink every jitter cycle, 30 times as often as at rest (lab, 2026-12-15). 1 on still pixels.
+	half calm = stillPx ? 1.0h : (p.calm.x > 0.0 && !leafMoved && !plantPx && all(moved == float3(0.0))
+		? half(saturate(1.0 - motionPx / max(p.calm.y, 1e-3))) : 0.0h);
 	TaaOut o;
 	bool skyNow = zmax <= 0.0;
 	float vdNear = skyNow ? 65000.0 : clamp(viewDepth, 0.01, 60000.0);
 	float zmin = min(min(z4.x, z4.y), min(z4.z, z4.w));
 	bool valid = p.blend.w < 0.5 && prev.w > 0.0 && all(uvPrev > 0.0) && all(uvPrev < 1.0);
+	// A falling leaf can have the depth of the grass behind it. Reject its colour where it was as
+	// well as where it is, even if it crossed several pixels or vanished between frames.
+	half coverage = 0.0h, coverageBoth = 0.0h;
+	if (p.misc.z > 0.0) {
+		coverage = coverageNow;
+		if (valid && prevRaster.x > 0.0) {
+			half then = taaCoverage(prevReactive, uvPrev * prevRaster.xy + prevRaster.zw, prevRaster.xy);
+			coverage = max(coverage, then);
+			coverageBoth = min(coverageNow, then);
+		}
+	}
 	half age = 0.0h;
 	half3 history = current;
 	half disocclusion = 0.0h;
+	// (issue #137, edge.x > 0) the stored age of a still pixel, which keeps growing on a two-layer edge, and whether one
+	// layer just replaced another (uncovered ground, a block placed): that restarts it
+	half persist = 0.0h;
+	bool freshLayer = false;
+	// (plantLeave) the history here was a moving plant: its history depth's g (near-layer coverage, 0..1) is stored as -1 - g
+	bool leftPlant = false;
+	// (issue #137, the lock below) this pixel still shows one of the two surfaces its history was made of, and nothing came or went
+	bool lockLayers = false;
+	// the history's near layer (view depth; 0: none read)
+	float histNear = 0.0;
 #ifdef MCOPT_GI
 	bool sameStationaryDepth = false;
 #endif
@@ -323,6 +427,13 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	if (valid) {
 		uint2 hp = stillPx ? uint2(q) : uint2(min(uvPrev * p.output.xy, p.output.xy - 1.0));
 		half4 pd = histDepth.read(hp);
+		histNear = float(pd.b);
+		// (plantLeave) the mark rides in g's sign: read with this nearest read, never filtered (a filtered colour alpha averaged
+		// a plant's and its neighbour's ages to nothing)
+		if (pd.g < 0.0h) {
+			pd.g = -1.0h - pd.g;
+			leftPlant = !plantFlag && plantLeave > 0.0h;
+		}
 #ifdef MCOPT_GI
 		sameStationaryDepth = taaGiCreases && stillPx && !skyNow && abs(float(pd.r) - vdNear) < .015 + .008 * vdNear;
 #endif
@@ -331,7 +442,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		// leafCount is unavailable); color variance clipping handles real block edits cleanly, so keep disocclusion = 0.
 		float stored = float(pd.r);
 		bool skyThen = stored > 60000.0;
-		if (!stillPx) {
+		// Still and calm pixels keep the layer history across jitter flips, as do moving plants
+		// on a still or drifting camera. Skip the rejection tests whose result they would clear.
+		if (!stillPx && calm == 0.0h && !(plantPx && (camStill || p.calm.x > 0.0))) {
 			float tolerance = 0.03 * prev.w + 0.1;
 			disocclusion = skyNow || skyThen ? half(skyNow != skyThen) : half(saturate((abs(stored - prev.w) - tolerance) / tolerance));
 			// In motion (panning, walking), when z4 straddles a silhouette with low relative parallax (<1.5 output px, e.g.
@@ -360,9 +473,25 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 					disocclusion = min(disocclusion, 0.15h);
 				}
 			}
+			// (calm.w, TaaConfig.layerKeep) the depth found is one of the history's two layers (#137): the jitter picked a grass
+			// blade or the ground behind it, which the single stored depth calls a disocclusion. Sideways walk through grass, far
+			// grass band: 99 -> 73 blinks a frame (lab, 2026-12-15)
+			if (disocclusion > 0.0h && !skyNow && !skyThen && (int(p.calm.w) & 1) != 0
+				// (not only a two-layer history (pTwo): a flower or blade half a block before the ground keeps its layers closer than
+				// that, and requiring it brought back the shimmer after walking, in game 2026-12-16)
+				&& (taaSameLayer(prev.w, float(pd.b)) || taaSameLayer(prev.w, float(pd.a)))) disocclusion = 0.0h;
 		}
 		// Only the original rejection and silhouette exceptions may reuse geometry. Similar
 		// projected colours on different terraces or leaves do not imply a second depth layer.
+		// A mob that moved off this pixel (knocked back, walking) while the camera stands still: the pixel is outside this frame's
+		// boxes, so it took the still path above, which skips the depth test, and over the sky or Distant Horizons' land (zmax 0)
+		// no mover test ran at all; the LOD holds then kept the mob's history there for a second (seen in game 2026-12-20: a
+		// creeper's head over DH land). Where the history's near layer lay in a mover's box last frame and this pixel no longer
+		// shows that surface, the history is dropped as on any disocclusion. (p.invCur * v4).xyz is the ray's point at view depth 1
+		// whatever v4.z, so it holds for a sky pixel too.
+		if (disocclusion < 1.0h && taaMoversOn && movers.count.x > 0u && histNear > 0.0 && histNear < 60000.0
+			&& !taaSameLayer(vdNear, histNear) && taaMoverLeft((p.invCur * v4).xyz * histNear, movers))
+			disocclusion = 1.0h;
 		bool reuseDepth = disocclusion < 0.5h;
 		if (disocclusion > 0.0h && all(moved == float3(0.0))) {
 			// Jitter can pick a different leaf through a cutout even when both depths
@@ -384,7 +513,13 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		bool isEdgeNow = !skyNow && (zmin <= 0.0 || zmax > zmin * 1.25);
 		float pN = float(pd.b), pF = float(pd.a);
 		bool pTwo = pF > pN * 1.22 + 0.5;
-		if (isEdgeNow || pTwo || (reuseDepth && !taaSameLayer(vdNear, pN))) {
+		bool sameNear = taaSameLayer(vdNear, pN);
+		if (isEdgeNow || pTwo || (reuseDepth && !sameNear)) {
+			// With neither edge, only a new layer can get here. Only lock
+			// candidates need the comparison against the old far surface.
+			freshLayer = !pTwo && !isEdgeNow && !skyNow && !skyThen;
+			if (pTwo && !stillPx && !plantPx && !leftPlant && p.edge.z > 0.0 && disocclusion < 0.25h)
+				lockLayers = sameNear || taaSameLayer(vdNear, pF);
 			float cN = vdNear, cF = vdNear, cCen = vdNear;
 			half curW = 1.0h;
 			if (isEdgeNow) {
@@ -417,7 +552,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 						}
 					}
 				} else if (isEdgeNow) {
-					if (taaSameLayer(pN, cN)) {
+					if (sameNear) {
 						outN = mix(pN, cN, 0.25); outF = cF; outW = mix(1.0h, curW, covA);
 					} else if (taaSameLayer(pN, cF)) {
 						outN = cN; outF = cF > 60000.0 ? 65000.0 : mix(pN, cF, 0.25); outW = mix(0.0h, curW, covA);
@@ -434,6 +569,13 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			else if (outW < 0.015h) { outN = outF; outW = 1.0h; }
 			o.depth = half4(half(vdNear), outW, half(outN), half(outF));
 		}
+		// (particle mask) where a particle was last frame and is gone now, the depth history restarts from this frame's depth:
+		// blended out over ~10 frames, a falling leaf's layer stayed behind it and the god rays, which march to that depth
+		// (vl.stableDepth) and composite by it (shade_post), drew dark streaks along its path. Where it is now, the ordinary
+		// two-layer update stays: it is what keeps the jittered rim of a hovering leaf from flickering in the haze. Keeping
+		// the old layers there instead gave the leaf the depth of what is behind it and a light halo (all seen in game,
+		// 2026-12-15).
+		if (coverage > 0.0h && coverageNow == 0.0h) o.depth = half4(half(vdNear), 1.0h, half(vdNear), half(vdNear));
 		// (2.0.1 opt) skip 5-tap Catmull-Rom on full disocclusion, use exact 1-read on still pixels, and use 1 bilinear tap
 		// on flat low-variance gradients (sky, smooth clouds, calm ocean) where bilinear and Catmull-Rom are mathematically equal
 		if (disocclusion < 1.0h || p.misc.w >= 0.5) {
@@ -442,7 +584,8 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 				// (still cycle) Where the depth just resolved has two layers, an edge or a surface that came or went in the last
 				// frames (a mob that walked on, a block broken), the pixel goes back to still.y, the age of a moving one: it
 				// settles at that pace and gets the whole clip (soft, below), as before.
-				age = min(hc0.a, o.depth.z != o.depth.w && p.still.x > 0.0 ? half(p.still.y) : half(p.blend.z));
+				persist = hc0.a;
+				age = min(persist, o.depth.z != o.depth.w && p.still.x > 0.0 ? half(p.still.y) : half(p.blend.z));
 #ifndef TAA_LINEAR_HISTORY
 				history = taaTap(hc0.rgb, float(rescale), taaHdr);
 #else
@@ -465,13 +608,22 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			}
 		}
 	}
+	// (mcopt.shade.taa.plantLeave) a pixel a moving plant just left: its history is the blade, and so is its age, which the plant's
+	// own reprojection lets grow long. The holds below (still cycle, edge, lock, flicker hold) kept that copy over the sky in the
+	// clip's place: blades left translucent ghosts of themselves where they had been (in game, 2026-12-15, mid waving). Its age
+	// drops to plantLeave and the holds are off, as on the blade's edge in the plant2 trial, whose short history left no trail.
+	// (not a plant still here that just slowed below plantMinPx: its own history is right)
+	if (leftPlant) {
+		age = min(age, plantLeave);
+		persist = min(persist, age);
+	}
 	// Rectify: the history may only take colours this frame's neighbourhood could produce (variance box). It is clipped
 	// toward the mean along the line between them, which (unlike a per-channel clamp) keeps the history's hue; outside = how
 	// far outside the box it was, in box units. A still camera allows a wider box (p.blend.y is set wider by the CPU), which
 	// keeps thin detail stable.
 	// Small lit tops of LOD steps can disappear for a jitter phase. Give
 	// their reprojected history room to survive the alternating samples.
-	half3 extent = (lod ? 2.0h : half(p.blend.y)) * sigma + 0.002h;
+	half3 extent = (lod ? 2.0h : half(p.blend.y + (stillPx ? 0.0 : p.calm.z * float(calm)))) * sigma + 0.002h;
 	half3 v = history - mean;
 #ifdef TAA_DH_SKY
 	// Viewed edge-on, a sunlit block top can slip between samples for a
@@ -483,7 +635,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half lodHold = 0.0h;
 	// Jitter continues at rest. Closing the box at the first still frame
 	// would erase thin highlights each time the input raster misses them.
-	if (lod && maxAlpha < 0.0h) {
+	if (lod && maxAlpha < 0.0h && coverage == 0.0h) {
 		lodHold = half(p.still.w * saturate((6.0 - motionPx) * 0.25)) * lodAge;
 		// A missed highlight shows up in history even when sigma is zero.
 		// Leave low-contrast shade and large colour changes alone.
@@ -498,10 +650,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 #ifdef MCOPT_GI
 	half creaseResponse = 0.h;
 	bool creaseFound = false;
-	uint2 reactivePixel = uint2(clamp(base, int2(0), int2(reactive.get_width(), reactive.get_height()) - 1));
 	if (taaGiCreases && stillPx && !skyNow && age >= 2.h &&
 	    (outside > 1.h || max3(sigma.x, sigma.y, sigma.z) > max(.035h, .28h * max3(mean.x, mean.y, mean.z))) &&
-	    (p.misc.z <= 0 || reactive.read(reactivePixel).r < .05h) &&
+	    coverage == 0.0h &&
 	    ((sameStationaryDepth && taaGiCrease(cur, curDepth, material, opaqueDepth, p, base, pin, z4, current)) ||
 	     taaModelEdge(cur, curDepth, material, opaqueDepth, p, base, pin, z4, cells, models, grid, current))) {
 		half3 error = abs(history - current) / max(extent, half3(.004h));
@@ -525,7 +676,49 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// 1 - scale, 0 at native), a rejection has to last a few frames, which a real change does and one phase's miss does not. The
 	// clip boost below is held back alike: it pulls toward the same nine samples. Only for a pixel with a long history of one
 	// surface: the share grows with the age, from still.y (where two depth layers keep it, above) to the age cap.
-	half soft = stillPx ? half(p.still.x) * saturate((age - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h)) : 0.0h;
+	half soft = half(p.still.x) * calm * saturate((age - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h));
+	// (issue #137) A still edge between two depth layers sees the near and the far layer in turn as the jitter moves: some
+	// phases' nine samples miss one of them, the box closes on the other and the edge's history was clipped whole, then built
+	// up again: the canopy's lower edge and leaves against the sky sparkled. Hold back a share of that clip too.
+	// Only for an edge that has stood for a while: ground just uncovered by something passing in front also has two layers
+	// for a few frames, and holding its clip back would leave a trail.
+	// A history far outside the box (past where the clip boost starts, misc.y) costs the hold edge.y frames of its age
+	// (mcopt.shade.taa.edgeBreak, 0: off), and the age grows back one frame at a time. One jitter phase that misses a layer
+	// costs a little and is paid back; swaying grass (no motion vectors) or a leaf moving at the depth of what is behind it is
+	// far outside frame after frame, so the hold is gone within a few frames and the clip takes the old colour away (with 0 or
+	// 1 both left a visible trail in game; particles are covered by the particle mask instead). The lock below does the same.
+	// Never below still.y: the age is also the running average's length, and a young one let the raw frame through (5x the
+	// canopy's sparkle, measured).
+	bool changeNow = p.edge.y > 0.0 && outside > half(max(p.misc.y, 1.0));
+	// A mob that stood still is a two-layer edge too (a skeleton's ribs, a spider's legs): when it moves off, the near layer
+	// its history was made of is gone for good, not missed by one jitter phase, and the hold below kept a ghost of it where it
+	// had stood for a second (seen in game 2026-12-19: a skeleton knocked back). Where that near surface lay in a mover's box
+	// last frame, no edge hold and no lock: the clip is taken at once and the age starts again from still.y.
+	bool edgeCand = p.edge.x > 0.0 && stillPx && o.depth.z != o.depth.w && !leftPlant;
+	bool lockCand = lockLayers && o.depth.z != o.depth.w;
+	bool moverLeft = (edgeCand || lockCand) && hasMovers && histNear > 0.0 && histNear < 60000.0
+		&& taaMoverLeft((p.invCur * v4).xyz * iw * (histNear / iw), movers);
+	bool edgeHere = edgeCand && !moverLeft;
+	half persistE = edgeHere && changeNow ? max(persist - half(p.edge.y), half(p.still.y)) : persist;
+	if (edgeHere)
+		soft = max(soft, half(p.edge.x) * saturate((persistE - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h)));
+	// (issue #137, edge.z > 0, mcopt.shade.taa.lock) The lock, after FSR 2's thin-feature locks (AMD GDC 2022; idea only, our own
+	// code), for what the still cycle and the edge above can't reach: a pixel that is not still. A swaying leaf is reprojected
+	// with its sway, so it never counts as still, and a gap in a canopy showing the sky sees leaf and sky in turn as the jitter
+	// moves, as on a still edge: its history was clipped whole each frame and the floor below took the current frame, and the
+	// canopy sparkled whenever the wind blew. A two-layer pixel with a long history (the age survives reprojection and is cut by a
+	// real disocclusion) that moves less than edge.w output pixels this frame is locked: it holds back a share of the clip and
+	// skips the motion floor. More motion fades the lock out (walking, turning: what moves that much shows no sparkle, and a
+	// held history there would smear). Ground just uncovered has a young age and is not locked; something passing in front at
+	// another depth is neither of the history's two surfaces (lockLayers), and one at the same depth pays edge.y as above.
+	half lock = 0.0h;
+	bool lockHere = lockCand && !moverLeft;
+	half ageL = lockHere && changeNow ? max(age - half(p.edge.y), min(age, half(p.still.y))) : age;
+	if (lockHere) {
+		lock = half(p.edge.z) * saturate((ageL - half(p.still.y)) / max(half(p.blend.z - p.still.y), 1.0h))
+		     * half(saturate(1.0 - motionPx / max(p.edge.w, 0.05)));
+		soft = max(soft, lock);
+	}
 #ifdef TAA_DH_SKY
 	// Only ease small corrections on established LOD history. A large
 	// colour change (new silhouette, tile or lighting) still clips at once.
@@ -535,6 +728,8 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// A crease found above is a change of the surface under the pixel, not one jitter phase's miss: its clip is taken at once.
 	if (creaseFound) soft = 0.0h;
 #endif
+	// No still-cycle softening, edge hold or motion lock on either footprint (#137).
+	if (coverage > 0.0h || leftPlant) soft = lock = 0.0h;
 	half3 clipped = outside > 1.0h ? mean + v * mix(1.0h / outside, 1.0h, soft) : history;
 #ifdef MCOPT_GI
 	if (taaGiCreases) clipped = mix(clipped, current, creaseResponse);
@@ -544,7 +739,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// the confidence that an input sample actually landed near this output pixel (upscaling: output pixels between input
 	// samples rely on the history), raised where the history had to be clipped hard (something changed: anti-ghosting)
 	// and where the reactive mask says the input is not reprojectable (particles, animated translucents).
-	half weight = max(1.0h / (age + 1.0h), half(stillPx ? p.still.z : p.blend.x));
+	half weight = max(1.0h / (age + 1.0h), mix(half(p.blend.x), half(p.still.z), calm));
 	// Distant terraces alternate lit tops and dark sides over a jitter cycle even when
 	// the history fits the box. A settled LOD can keep averaging through a
 	// strafe now that its translation is known. Keep the normal motion floor,
@@ -569,9 +764,17 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// (candidate 7) flicker hold (Photon MIT 26c2906e c4_taa_exposure get_flicker_reduction, adapted; Photon Shaders by Benjamin
 	// Stott ("sixthsurge"), MIT License): an unclipped history well inside a wide box (a noisy, flickering neighbourhood: rippled
 	// reflections, leaves) is kept rather than replaced; only the running average, not the motion floor or the clip boost.
-	if (p.input.z > 0.0 && outside <= 1.0h) {
+	// The local hold stays whole through a sub-pixel drift (a crouch's eye easing, the last frames of a stop: the calm factor
+	// fell to half at a quarter pixel and the petals blinked for seconds) and fades out by ground.z px a frame, where a held
+	// history would smear. Leave the global setting intact.
+	float strength = p.input.z;
+	if (p.ground.x > 0.0 && taaGroundCode(la) && coverage == 0.0h) {
+		float g = stillPx ? 1.0 : saturate((p.ground.z - motionPx) / max(p.ground.z - p.ground.y, 1e-3));
+		strength = max(strength, p.ground.x * g);
+	}
+	if (strength > 0.0 && outside <= 1.0h && !plantPx && !leftPlant) {
 		half3 dc = max(extent - abs(history - mean), 0.0h);
-		hold = 1.0h - half(p.input.z) * saturate(length(dc) * half(p.input.w));
+		hold = 1.0h - half(strength) * saturate(length(dc) * half(p.input.w));
 	}
 	alpha *= kf * hold;
 	// (candidate 7) misc.y: where the boost starts. From 1 (the box's edge) it fired on every pixel that oscillates around the edge,
@@ -584,7 +787,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// stability in motion, where shimmer is far less visible than smear.
 	half floorW = 0.0h;
 	if (!stillPx) {
-		floorW = half(saturate(motionPx * 2.0));
+		floorW = half(saturate(motionPx * 2.0)) * (1.0h - lock) * (1.0h - calm);
 		if (p.sharpen.w > 0.0) {
 			float2 px = 1.0 - abs(2.0 * fract(uvPrev * p.output.xy) - 1.0);
 			floorW *= half(mix(1.0, 1.0 - sqrt(px.x * px.y), p.sharpen.w));
@@ -608,15 +811,24 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		}
 	}
 #endif
-#ifdef MCOPT_GI
-	if (p.misc.z > 0.0 && alpha < 1.0h) alpha = max(alpha, reactive.read(reactivePixel).r * half(p.misc.z));
-#else
-	if (p.misc.z > 0.0 && alpha < 1.0h) alpha = max(alpha, reactive.read(uint2(clamp(base, int2(0), int2(reactive.get_width(), reactive.get_height()) - 1))).r * half(p.misc.z));
-#endif
+	// The particle's own colour replaces the history (0.85) where it arrives or leaves. Where it covers the pixel in both frames
+	// (a slow or hovering leaf), misc.z - 0.85 (mcopt.shade.taa.particleStill) of that is taken back: the full current frame
+	// showed the leaf's jittered rim raw and it flickered in the haze.
+	if (coverage > 0.0h) alpha = max(alpha, 0.85h * max(coverage - half(saturate(p.misc.z - 0.85)) * coverageBoth, 0.0h));
 	half3 resolved = mix(clipped, current, saturate(alpha));
 	float3 rgb = taaExpand(float3(resolved));
 	half newAge = min(age + 1.0h, half(p.blend.z));
+	if (p.edge.x > 0.0 && stillPx) newAge = freshLayer ? 1.0h : min(max(persist, age) + 1.0h, half(p.blend.z));
+	if (edgeHere && changeNow) newAge = min(newAge, persistE);
+	if (lockHere && changeNow) newAge = min(newAge, ageL);
+	if (moverLeft) newAge = min(newAge, half(p.still.y));
+	if (plantPx) newAge = min(newAge, floor(plantCap));
+	if (leftPlant) newAge = min(newAge, plantLeave + 1.0h);
+	if (coverage > 0.0h) newAge = min(newAge, half(p.still.y)); // both holds must build up again on the uncovered ground (never older)
 	o.color = half4(half3(max(rgb, 0.0)), newAge);
+	// (plantLeave) a moving plant marks its history depth (g as -1 - g; dof, vl and the final pass undo it):
+	// the pixel it leaves next frame knows its history was the blade
+	if (plantPx && plantLeave > 0.0h) o.depth.g = -1.0h - o.depth.g;
 	// (FT2.8, audit idx 72) the fallback in the history's own (linear) encoding, not the range-compressed current
 	// (1.1.1) tested by bits (fast math may drop isfinite), and black if the current frame is bad too (clamp may pass a NaN)
 	// (1.2.4, issue #8) rgb tested too: max(NaN, 0) is 0 where NaN is kept (Precise math, IEEE), which stored a black pixel
@@ -635,6 +847,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 }
 
 fragment TaaOut taau_fs(TaaVOut in [[stage_in]], constant TaaParams &p [[buffer(0)]], constant float4 &exposure [[buffer(1)]],
+                        texture2d<half> prevReactive [[texture(7)]], constant float4 &prevRaster [[buffer(6)]],
                         constant TaaMovers &movers [[buffer(2)]],
                         texture2d<half> cur [[texture(0)]], depth2d<float> curDepth [[texture(1)]],
                         texture2d<half> hist [[texture(2)]], texture2d<half> histDepth [[texture(3)]],
@@ -651,9 +864,9 @@ fragment TaaOut taau_fs(TaaVOut in [[stage_in]], constant TaaParams &p [[buffer(
 {
 	half3 debug;
 #ifdef MCOPT_GI
-	return taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
+	return taauResolve(in.position.xy, p, exposure, movers, cur, prevReactive, prevRaster, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
 #else
-	return taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, debug);
+	return taauResolve(in.position.xy, p, exposure, movers, cur, prevReactive, prevRaster, curDepth, hist, histDepth, reactive, debug);
 #endif
 }
 
@@ -665,6 +878,7 @@ struct TaaDebugOut {
 };
 
 fragment TaaDebugOut taau_debug_fs(TaaVOut in [[stage_in]], constant TaaParams &p [[buffer(0)]], constant float4 &exposure [[buffer(1)]],
+                                   texture2d<half> prevReactive [[texture(7)]], constant float4 &prevRaster [[buffer(6)]],
                                    constant TaaMovers &movers [[buffer(2)]],
                                    texture2d<half> cur [[texture(0)]], depth2d<float> curDepth [[texture(1)]],
                                    texture2d<half> hist [[texture(2)]], texture2d<half> histDepth [[texture(3)]],
@@ -681,9 +895,9 @@ fragment TaaDebugOut taau_debug_fs(TaaVOut in [[stage_in]], constant TaaParams &
 {
 	half3 debug;
 #ifdef MCOPT_GI
-	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
+	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, prevReactive, prevRaster, curDepth, hist, histDepth, reactive, material, opaqueDepth, cells, models, grid, debug);
 #else
-	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, curDepth, hist, histDepth, reactive, debug);
+	TaaOut r = taauResolve(in.position.xy, p, exposure, movers, cur, prevReactive, prevRaster, curDepth, hist, histDepth, reactive, debug);
 #endif
 	TaaDebugOut o;
 	o.color = r.color;

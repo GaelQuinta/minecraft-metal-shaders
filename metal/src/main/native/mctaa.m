@@ -28,6 +28,8 @@ typedef struct {
 	NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *debug;  // taau_debug_fs per destination pixel format
 	id<MTLTexture> hist[2], depth[2];
 	id<MTLTexture> noReactive;  // 1x1 R8 zero: bound when no reactive mask is given
+	id<MTLTexture> prevReactive;
+	simd_float4 prevRaster;     // previous mask's live size and jitter, both in input pixels
 	int width, height, cur;     // history size; hist[cur] is the latest
 	bool lossy;                 // history targets use lossy framebuffer compression (Apple8+, guaranteed 2:1)
 	NSString *giSource;         // (experimental path-traced GI) taa.metal, kept for the MCOPT_GI variant; nil once built or not eligible
@@ -229,7 +231,7 @@ int mc_taa_resize(Taa *t, Ctx *ctx, int width, int height) {
 
 // Resolves this frame: color/depth = the jittered world render (textures of any size; params say which sub-rect is live),
 // reactive = an R8 mask in input pixels or NULL, dst = where the sharpened result goes (NULL: only the history is written).
-// params: struct TaaParams of taa.metal (368 bytes: 304 of FT2.8 + leafNow, leafPrev, leafCam, still). Ends whatever encoder is open; encodes into the frame's command buffer.
+// params: struct TaaParams of taa.metal (400 bytes through calm). Ends whatever encoder is open; encodes into the frame's command buffer.
 void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> reactive, id<MTLTexture> dst,
 	const void *params, int paramsLength) {
 	if (!t->hist[0]) return;
@@ -283,6 +285,16 @@ void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth
 		[r setFragmentTexture:t->hist[t->cur] atIndex:2];
 		[r setFragmentTexture:t->depth[t->cur] atIndex:3];
 		[r setFragmentTexture:reactive ? reactive : t->noReactive atIndex:4];
+		// ShadePost alternates R8 targets. A cut (blend.w), a frame without a mask or a reused target
+		// leaves no previous coverage. Keep the transform with the mask: DRS can change every frame.
+		bool havePrev = reactive && t->prevReactive && reactive != t->prevReactive && p[51] < .5f;
+		[r setFragmentTexture:havePrev ? t->prevReactive : t->noReactive atIndex:7];
+		simd_float4 raster = havePrev ? t->prevRaster : (simd_float4){0};
+		[r setFragmentBytes:&raster length:sizeof raster atIndex:6];
+		[reactive retain];
+		[t->prevReactive release];
+		t->prevReactive = reactive;
+		t->prevRaster = (simd_float4){p[36], p[37], p[44], p[45]};
 		// history rescale: M2's exposure (x this frame, z the frame the history was made with) straight from ShadeGpu, which
 		// the CPU never sees; otherwise (M1, headless tests) x = the CPU's TaaParams.misc.x over z = 1
 		id<MTLBuffer> gpu = t->hdr ? mc_shade_gpu_buffer() : nil;
@@ -347,6 +359,7 @@ static void taaRelease(Taa *t) {
 		[t->depth[i] release];
 	}
 	[t->noReactive release];
+	[t->prevReactive release];
 	free(t);
 }
 void mc_taa_free(Taa *t) {

@@ -50,7 +50,7 @@ abstract class ShadePauseScreenMixin extends Screen {
 		boolean resolution = mcopt.metal.shade.taa.ShadeTaa.ON
 			&& !(mcopt.metal.shade.taa.ShadeTaa.failed() && !"false".equals(System.getProperty("mcopt.shade.robustFallback")));
 		// (2026-10-09) the output resolution's button to its right (ShadeOutput: the whole window at that resolution; with
-		// mcopt.shade.outputMode=taau only the shaded frame, then not with Distant Horizons: "Nativa (DH)", does nothing)
+		// mcopt.shade.outputMode=taau only the shaded frame)
 		boolean output = resolution;
 		if (resolution) {
 			int w = mc.getWindow().getWidth(), h = mc.getWindow().getHeight();

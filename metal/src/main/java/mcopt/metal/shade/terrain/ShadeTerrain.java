@@ -369,7 +369,8 @@ public final class ShadeTerrain {
 			// (no seed shipped)
 		}
 		List<int[]> rows = new ArrayList<>();
-		var kinds = new java.util.HashSet<Integer>();
+		// (the colour count too: with TAAU's particle mask the solid and cutout kinds come as 1 and as 2 colours)
+		var kinds = new java.util.HashSet<Long>();
 		int skipped = 0;
 		var lines = text.toString().lines().iterator();
 		while (lines.hasNext() && rows.size() < 64) {
@@ -383,10 +384,12 @@ public final class ShadeTerrain {
 				// only the colour format this session draws into: another's twins (and the prewarm rounds' pipelines for
 				// them, in every stage variant) only took compile time from the first traced frame (12 December 2026)
 				int kind = r[6] & ~0x80000;
-				if (r[0] != 1 || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[2] != 0 || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
+				// (also the scene with TAAU's particle mask beside it: 2 colours, the second R8Unorm = 10)
+				boolean colours = r[0] == 1 ? r[2] == 0 : r[0] == 2 && r[2] == 10;
+				if (!colours || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
 				if (kind != 0x40800 && kind != 0x40801 && kind != 0x40403 && kind != 0x40003) continue;
 				if (r[1] != ShadeConfig.HDR_FORMAT) skipped++;
-				else if (kinds.add(r[6])) rows.add(r); // only the draw kind can vary for this format
+				else if (kinds.add((long) r[0] << 32 | (r[6] & 0xffffffffL))) rows.add(r); // only the kind and the mask can vary here
 			} catch (NumberFormatException e) {
 				// (skipped)
 			}
