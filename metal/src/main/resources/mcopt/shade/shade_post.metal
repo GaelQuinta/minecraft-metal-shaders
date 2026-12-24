@@ -18,7 +18,8 @@
 //   shade_bridge_decode      RGBA8 -> HDR where that mod changed a pixel (programmable blending reads the HDR value)
 //   shade_histogram          compute: log-luminance histogram of bloom level 2 into ShadeGpu
 //   shade_exposure           compute (1 thread): metered exposure, bounded around the reference, adapted -> ShadeGpu.exposure
-//   shade_milkyway_bake      the Milky Way texture (once)
+//   shade_milkyway_bake      the Milky Way texture (once); shade_milkyway_bake_<dust>_<hues>: with fine dust and more colours
+//                            (mcopt.shade.milkyWayDust, mcopt.shade.milkyWayHues), baked the first time each is asked for
 // The bloom composite follows the idea of SE Natural Bloom & Dirty Lens (c) 2019 sonicether, MIT License: a lerp toward
 // the blurred image instead of an additive threshold, with octave weights i^s and a fog-weighted extra; the code is ours.
 
@@ -1108,8 +1109,11 @@ static float shadeFbm(float3 x, int octaves, uint salt) {
 	return s / n;
 }
 
-fragment half4 shade_milkyway_bake(ShadeFsOut in [[stage_in]]) {
-	float lon = (in.uv.x - 0.5) * 6.2831853, lat = (in.uv.y - 0.5) * 3.1415927;
+// fil, grain: (Milky Way dust, mcopt.shade.milkyWayDust) the strength of the fine dust below and of its mottling, for the
+// texture of twice the size; hues: (mcopt.shade.milkyWayHues) how far the colours go toward the second set below. All 0: the
+// texture as released.
+static half4 shadeMilkyWayBake(float2 uv, float fil, float grain, float hues) {
+	float lon = (uv.x - 0.5) * 6.2831853, lat = (uv.y - 0.5) * 3.1415927;
 	float3 dir = float3(cos(lat) * cos(lon), cos(lat) * sin(lon), sin(lat));
 	float lc = abs(lon);                       // angle to the galactic centre (at lon 0)
 	float l = lc * 57.29578;
@@ -1129,12 +1133,69 @@ fragment half4 shade_milkyway_bake(ShadeFsOut in [[stage_in]]) {
 	float dust = clamp(1.0 - 0.82 * rift - darkTendrils, 0.14, 1.0);
 	float clouds = 0.42 * pow(shadeFbm(wdir * 34.0, 3, 61u), 3.2) * exp(-bWarp / 9.5) * dust;
 	float v = (disc + bulge) * dust + clouds;
+	float streaks = 0.0;
+	if (fil > 0.0) {
+		// (Milky Way dust) Fine dust over the band, up to 21 degrees from its plane: five layers of dark streaks, each at
+		// its own angle to the band (6, 36, -29, 62 and -57 degrees) and living in its own patches, so that the direction
+		// changes from place to place and the layers cross where their patches meet; each streak three times as long as
+		// it is wide, broken along its length, wider here and narrower there; then two scales of soft mottling. A tenth of
+		// the light at most (fil 0.13), around the same mean (0.27: the streaks' own, weighted by the band's light), so the band is
+		// as bright as it was. All of it is paid here, once: the sky pass reads the texture as before.
+		// Longitude has a seam, so toward the anticentre the same layers are measured from there and blended in.
+		float inBand = 1.0 - smoothstep(0.10, 0.36, abs(dir.z));
+		float far = smoothstep(1.7, 2.6, lc);
+		float lon2 = lon - (lon > 0.0 ? 3.1415927 : -3.1415927);
+		float2 bend = (float2(shadeFbm(dir * 8.0 + 1.7, 2, 311u), shadeFbm(dir * 8.0 + 5.9, 2, 331u)) - 0.5) * 0.06;
+		for (int i = 0; i < 5; i++) {
+			uint s = 131u + uint(i) * 977u;
+			float3 off = float3(3.1, 7.7, 1.3) * float(i + 1);
+			float ang = (i == 0 ? 0.10 : i == 1 ? 0.62 : i == 2 ? -0.50 : i == 3 ? 1.08 : -1.00);
+			float fx = i == 0 ? 9.0 : i == 1 ? 13.0 : i == 2 ? 11.0 : i == 3 ? 16.0 : 15.0;
+			float fz = fx * (i == 0 ? 3.4 : i == 1 ? 3.0 : i == 2 ? 3.2 : i == 3 ? 2.6 : 2.8);
+			float ca = cos(ang), sa = sin(ang);
+			float2 p1 = float2(lon, lat) + bend, p2 = float2(lon2, lat) + bend;
+			float3 q1 = float3((p1.x * ca + p1.y * sa) * fx, (p1.y * ca - p1.x * sa) * fz, off.x);
+			float3 q2 = float3((p2.x * ca + p2.y * sa) * fx, (p2.y * ca - p2.x * sa) * fz, off.y + 40.0);
+			float n = mix(shadeFbm(q1, 4, s + 31u), shadeFbm(q2, 4, s + 31u), far);
+			float cut = mix(shadeFbm(q1 * float3(2.3, 0.9, 1.0) + 4.0, 2, s + 71u), shadeFbm(q2 * float3(2.3, 0.9, 1.0) + 4.0, 2, s + 71u), far);
+			float width = shadeFbm(dir * 7.0 + off, 2, s + 53u);
+			float f = smoothstep(0.47 - 0.10 * width, 0.72, n) * (0.40 + 0.60 * smoothstep(0.34, 0.62, cut));
+			float region = smoothstep(0.44, 0.66, shadeFbm(dir * 3.2 + off.zxy * 1.7, 3, s + 97u));
+			streaks += (1.0 - streaks) * f * region;
+		}
+		float fineGrain = shadeFbm(dir * 55.0, 2, 201u) - 0.5;
+		float puff = shadeFbm(dir * 13.0 + 6.1, 3, 223u) - 0.5;
+		v *= 1.0 + inBand * (grain * (2.0 * fineGrain + 1.6 * puff) - fil * (streaks - 0.27));
+	}
 	float3 col = mix(float3(1.00, 0.86, 0.68), float3(0.68, 0.80, 1.00), smoothstep(0.0, 65.0, l));
 	col = mix(col, float3(0.84, 0.88, 1.00), saturate(bWarp / 14.0) * 0.45);
+	if (hues > 0.0) {
+		// (Milky Way hues) A little more variety of colour along the band, at the same light: a warm white core, lightly
+		// golden; a bluish grey middle; muted blue-violet ends; the dust a touch browner; and a slow drift between warmer
+		// and cooler patches. The targets are written as the colours wanted on the screen divided by the tint that
+		// shade_m2.metal shadeMilkyWay applies to this texture, and brought to the released colour's luminance.
+		const float3 Y = float3(0.2126, 0.7152, 0.0722);
+		float3 c2 = mix(float3(0.957, 0.875, 0.847), float3(0.935, 0.788, 0.847), max(smoothstep(55.0, 140.0, l), saturate(bWarp / 18.0) * 0.7));
+		c2 = mix(c2, float3(0.88, 0.885, 0.80), bulgeShape);
+		c2 *= mix(float3(1.0), float3(1.12, 0.96, 0.78), saturate((1.0 - dust) * 1.2 + fil * 3.0 * streaks));
+		c2 *= 1.0 + 0.22 * (shadeFbm(dir * 9.0 + 2.2, 3, 211u) - 0.5) * float3(1.0, 0.0, -1.0);
+		c2 *= dot(col, Y) / dot(c2, Y);
+		col = mix(col, c2, hues);
+	}
 	// alpha (M3): a tileable fbm over the texture for the sky effects (shade_dims.metal shadeDimsNoise: aurora, End nebula
 	// and beams, Nether fog, media), so they need no texture of their own
-	return half4(half3(col * v * 0.036), half(shadeDimsBakeNoise(in.uv)));
+	return half4(half3(col * v * 0.036), half(shadeDimsBakeNoise(uv)));
 }
+fragment half4 shade_milkyway_bake(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.0, 0.0, 0.0); }
+// (Milky Way dust, Milky Way hues) shade_milkyway_bake_<dust>_<hues>, the settings' values (ShadePost.milkyWay)
+fragment half4 shade_milkyway_bake_13_0(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.13, 0.06, 0.0); }
+fragment half4 shade_milkyway_bake_20_0(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.20, 0.08, 0.0); }
+fragment half4 shade_milkyway_bake_0_50(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.0, 0.0, 0.5); }
+fragment half4 shade_milkyway_bake_13_50(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.13, 0.06, 0.5); }
+fragment half4 shade_milkyway_bake_20_50(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.20, 0.08, 0.5); }
+fragment half4 shade_milkyway_bake_0_100(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.0, 0.0, 1.0); }
+fragment half4 shade_milkyway_bake_13_100(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.13, 0.06, 1.0); }
+fragment half4 shade_milkyway_bake_20_100(ShadeFsOut in [[stage_in]]) { return shadeMilkyWayBake(in.uv, 0.20, 0.08, 1.0); }
 
 // ---- output resolution (2026-10-09, ShadeOutput) -------------------------------------------------------------------------
 // The final pass's image at the chosen output size (display-referred RGBA8, the same encoding as the window's target) -> the

@@ -262,6 +262,16 @@
   "How bright auroras are.": "極光的亮度。",
   "Stars": "星星",
   "How bright the stars are.": "星星的亮度。",
+  "Star twinkle": "星星閃爍",
+  "How much the stars twinkle, more so near the horizon. 100% = as before.": "星星閃爍的強度，越靠近地平線越明顯。100% = 與之前相同。",
+  "Milky Way dust": "銀河塵埃",
+  "Fine lanes of dark dust across the Milky Way. No cost per frame.": "銀河上細小的暗色塵埃帶。不增加每幀開銷。",
+  "Deeper night sky": "更深邃的夜空",
+  "Shooting stars": "流星",
+  "Frequency on clear nights. 0% turns them off. At 100%, expect one every 10 seconds across the whole sky.": "晴朗夜晚流星出現的頻率。0% 為關閉，100% 時整片天空平均每 10 秒出現一顆。",
+  "Meteor showers": "流星雨",
+  "Nights when many shooting stars leave one point of the sky, peaking at midnight. Rare: about one night in twelve, mostly clear ones.": "在這些夜晚，許多流星從天空中的同一點散開，午夜時最多。罕見：大約每十二個夜晚一次，多為晴朗的夜晚。",
+  "Often": "經常",
   "Milky Way": "銀河",
   "How bright the Milky Way is.": "銀河的亮度。",
   "Moon phases": "月相",
@@ -1027,5 +1037,9 @@
   "Profile 16": "預設 16",
   "Profile 17": "預設 17",
   "Profile 18": "預設 18",
-  "Profile 19": "預設 19"
+  "Profile 19": "預設 19",
+  "The night sky darker toward the zenith. The horizon and the light on the land don't change.": "夜空朝天頂方向更暗。地平線和地面上的光照不變。",
+  "Milky Way hues": "銀河色調",
+  "A little more variety of colour: a warm white core, a bluish grey middle, muted blue-violet ends. No cost per frame.": "色彩略微更豐富：暖白色的核心、偏藍灰的中段、柔和藍紫色的兩端。不增加每幀開銷。",
+  "13%": "13%"
 }
