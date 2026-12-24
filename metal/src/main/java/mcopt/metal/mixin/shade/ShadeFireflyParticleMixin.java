@@ -15,7 +15,6 @@
  */
 package mcopt.metal.mixin.shade;
 
-import mcopt.metal.shade.ShadeEntity;
 import mcopt.metal.shade.ShadeFireflies;
 import mcopt.metal.shade.ShadeSelfLit;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -74,7 +73,7 @@ abstract class ShadeFireflyParticleMixin extends SingleQuadParticle {
 	@ModifyArg(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/particle/FireflyParticle;setParticleSpeed(DDD)V"),
 		index = 1)
 	private double mcopt$lowFlight(double vy) {
-		if (Double.isNaN(mcopt$base) || !ShadeEntity.ON || !ShadeSelfLit.self() || !ShadeFireflies.on()) return vy;
+		if (Double.isNaN(mcopt$base) || !ShadeFireflies.on()) return vy;
 		float height = ShadeFireflies.height();
 		if (height >= 5f) return vy;
 		double v = vy * (height / 5f), up = this.y - mcopt$base;
@@ -83,14 +82,13 @@ abstract class ShadeFireflyParticleMixin extends SingleQuadParticle {
 
 	@ModifyArg(method = "tick", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/particle/FireflyParticle;setAlpha(F)V"))
 	private float mcopt$pulsedAlpha(float alpha) {
-		if (!ShadeEntity.ON || !ShadeSelfLit.self() || !ShadeFireflies.on()) return alpha;
+		if (!ShadeFireflies.on()) return alpha;
 		return alpha * ShadeFireflies.pulse(mcopt$seed(), this.age * 0.05f);
 	}
 
 	@Inject(method = "getLightCoords", at = @At("RETURN"), cancellable = true)
 	private void mcopt$ownLight(float partial, CallbackInfoReturnable<Integer> cir) {
-		if (!ShadeEntity.ON) return;
-		if (!ShadeSelfLit.self() || !ShadeFireflies.on()) {
+		if (!ShadeFireflies.on()) {
 			if (mcopt$tinted) { // (the key was switched off in this firefly's life; the game's tick sets the alpha again)
 				setColor(1f, 1f, 1f);
 				mcopt$tinted = false;

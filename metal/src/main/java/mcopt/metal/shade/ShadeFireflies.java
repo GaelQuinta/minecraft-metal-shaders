@@ -45,8 +45,12 @@ public final class ShadeFireflies {
 	private ShadeFireflies() {
 	}
 
+	/**
+	 * The look is on: its key, and what draws the flying fireflies in their colour, Lit mobs ({@code mcopt.shade.entities}) and
+	 * {@code mcopt.shade.selfLit}. Without those the bush's points alone turned green, beside fireflies still amber.
+	 */
 	public static boolean on() {
-		return Live.b(KEY, false);
+		return Live.b(KEY, false) && ShadeEntity.ON && ShadeSelfLit.self();
 	}
 
 	/** Reads the colour key (parsed again only when its text changes). Call before red(), green(), blue(). */

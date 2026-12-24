@@ -468,7 +468,7 @@
   "Plants make way": "植物避让",
   "Grass and flowers bend aside as you or a mob walk through.": "你或生物走过时，草和花会向两侧弯开。",
   "Fireflies": "萤火虫",
-  "Fireflies and the points of light of their bush glow yellow green. Off: amber, as if lit by a torch.": "萤火虫和萤火虫灌木上的光点发出黄绿色的光。关：呈琥珀色，如同被火把照亮。",
+  "Fireflies and the points of light of their bush glow yellow green. Off: amber, as if lit by a torch. Requires Lit mobs.": "萤火虫和萤火虫灌木上的光点发出黄绿色的光。关：呈琥珀色，如同被火把照亮。需要开启生物照明。",
   "Blinking": "闪烁",
   "Each firefly lights up and goes dark at its own pace. Off: steady light, and the bushes blink all together.": "每只萤火虫按各自的节奏亮起和熄灭。关：持续发光，所有灌木同步闪烁。",
   "How brightly they glow.": "它们发光的亮度。",

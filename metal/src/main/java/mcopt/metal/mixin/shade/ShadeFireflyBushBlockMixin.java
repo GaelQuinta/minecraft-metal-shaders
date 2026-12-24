@@ -18,9 +18,7 @@ package mcopt.metal.mixin.shade;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
-import mcopt.metal.shade.ShadeEntity;
 import mcopt.metal.shade.ShadeFireflies;
-import mcopt.metal.shade.ShadeSelfLit;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.world.level.Level;
@@ -40,7 +38,7 @@ abstract class ShadeFireflyBushBlockMixin {
 		target = "Lnet/minecraft/world/level/Level;addParticle(Lnet/minecraft/core/particles/ParticleOptions;DDDDDD)V"))
 	private void mcopt$lowFlight(Level level, ParticleOptions particle, double x, double y, double z, double dx, double dy, double dz,
 		Operation<Void> original, @Local(argsOnly = true) BlockPos pos) {
-		float height = ShadeEntity.ON && ShadeSelfLit.self() && ShadeFireflies.on() ? ShadeFireflies.height() : 5f;
+		float height = ShadeFireflies.on() ? ShadeFireflies.height() : 5f;
 		if (height >= 5f) {
 			original.call(level, particle, x, y, z, dx, dy, dz);
 			return;

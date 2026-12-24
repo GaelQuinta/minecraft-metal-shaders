@@ -6,7 +6,11 @@ world: no fireflies of ours, no light on the ground. Settings page **Foliage**, 
 (`ShadeFireflyParticleMixin`, `ShadeFireflyBushBlockMixin`, `ShadeFireflyBushSpriteMixin`, `ShadeFireflyBushAnimMixin`),
 two lanes of `ShadeLook`
 (`fireflyBush`, `fireflyLook`), one line of the terrain mesher (`OwnQuads.put`), the helpers `shadeFirefly*` in
-`shade_m2.metal` and one branch ahead of the glow chain in `terrain_own.metal`.
+`shade_m2.metal` and two places in `terrain_own.metal`: beside the alpha test, and a branch ahead of the glow chain.
+
+It needs the entity lighting (`mcopt.shade.entities`, Lit mobs, and `mcopt.shade.selfLit`): that is what draws a flying
+firefly in its colour. `ShadeFireflies.on()` is the one test of all three keys. Without Lit mobs the bush's points alone used
+to turn green, beside fireflies still amber.
 
 ## What the game does (26.3)
 
@@ -47,8 +51,9 @@ marked self-lit (`docs/dev/MOBS.md`).
 - **What a point is lit by**: the game lights the emissive quads at light emission 15, which here is sky 15 and block
   15 (`LightCoordsUtil.lightCoordsWithEmission`), torch amber. With the key on the mesher drops that emission for this
   one sprite (`ShadeFireflies.ownLight` in `OwnQuads.put`), so the quad carries the light the plant gets. In the shader
-  a texel with no glow (resting, or Glowing blocks or the brightness at 0) is discarded and the opaque leaf texel under
-  it shows (same plane, drawn by the plant's own quad); a lit one is what the plant's light leaves on a leaf (x 0.06 of
+  a texel with no glow (resting, or Glowing blocks or the brightness at 0) is cut away and the opaque leaf texel under
+  it shows (same plane, drawn by the plant's own quad), beside the alpha test and not after the lighting (see the cost
+  below); a lit one is what the plant's light leaves on a leaf (x 0.06 of
   the pale texel: the glowing texels are linear 0.9, the leaf's under them 0.04 to 0.1) in the firefly's hue, plus the
   glow x how lit it is x the Glowing blocks slider. The glow chain is not entered for these texels. So a point fades in
   over the leaf beside a torch and by day as in the dark. The hue matters: the bush gives off block light itself, so
@@ -84,12 +89,22 @@ is not taken. The mixins are shade mixins: with `mcopt.shade=false` they are not
 - **Flight height**: three bushes seen from eye height 10 blocks away, 15 s of clip a height, the share of lit pixels
   above the eye-level row: 48 % at the game's 5 blocks (tracks up to 6 blocks, some out of frame), 60 % at 3, 20 % at 2,
   2 % at 1.5. Lit pixels in view 4212 / 5340 / 5396 / 5233: lowering the flight does not thin them out.
-- **Cost**: none measured. M1 Max, 3840 x 2036 window, Distant Horizons on, 25 bushes filling the lower half of the
-  screen at night, the key switched live between alternated 15 s phases of one game (each switch meshes the chunks
-  again, so each phase's median). Frame interval with the key off 29.97 / 29.95 / 30.24 / 30.08 / 30.02 ms, on 30.05 /
-  29.92 / 30.21 / 29.88 ms: medians 30.02 off, 29.99 on, where equal phases differ by up to 0.29 ms. The terrain branch
-  runs only on the bush's own texels and discards the resting ones; the particles' part is a few multiplications a
-  firefly on the CPU.
+- **Cost, key off** (2026-12-23), M1 Max, output 3840x2036 at 75 %, Distant Horizons, AO High, still camera, frame interval in
+  ms, the mean of two or four 6 s phases a game (within 0.06 of each other), `main` timed before, between and after:
+
+  | | `main` | texel cut after the lighting | beside the alpha test |
+  |---|---|---|---|
+  | under the trees, noon | 17.89 / 17.88 / 17.88 | 20.41 | 17.91 |
+  | open sea, noon | 26.90 / 27.00 / 27.08 | 27.92 | 27.03 |
+  | open sea, night | 25.91 / 25.96 / 26.02 | 26.86 | 26.04 |
+
+  This GPU settles a pixel's depth at the last `discard_fragment()` a shader may take. With one after the lighting, every
+  leaf and blade hidden behind another was lit in full, whether the key was on or not. Cut away first, the test of the
+  sprite's rectangle is all that is left of it with the key off, and it is inside `main`'s own drift.
+- **Cost, key on against off**: none measured. 25 bushes filling the lower half of the screen at night, the key switched live
+  between alternated 15 s phases of one game: medians 30.02 ms off, 29.99 on, where equal phases differ by up to 0.29 ms. This
+  was timed with the late cut, so it says nothing about the table above: both phases paid for it. The particles' part is a few
+  multiplications a firefly on the CPU.
 
 ## ShadeLook grew 32 bytes
 
@@ -116,8 +131,17 @@ the key off, on and on without the blink printed no validation error.
 - **Discarding the resting texel with a dithered coverage on the way up and down** (a per-frame noise against how lit
   it is, for the temporal pass to blend): at a slow fade the stipple shows for seconds, and stills catch it. With the
   plant's own light the fade needs no coverage trick.
+- **Cutting the resting texel away after the lighting** (as first published, 2026-12-23): see the cost above.
 - **Marking the bush's points without a new lane**: through the foliage class in the vertex colour's alpha (only within
   the sway's 48 blocks, and one more texture read), or packing the rectangle into two free lanes (too coarse).
+
+## Known limits
+
+- With path tracing on, a cutout draw gets a depth pass first and its colour is then drawn with an equal depth test and no
+  alpha test (`SO_CEQ`). The resting texel is still cut away in that colour draw. The pixels hidden behind another should
+  fail the depth test there all the same. Not measured: path tracing needs an M3 or newer.
+- In the Nether and the End with `mcopt.shade.dims=false` (the game's own lightmap there) the mesher has still dropped the
+  bush's emission, so its points are as dark as the plant. The game places no firefly bush in either.
 
 ## Looking at it
 

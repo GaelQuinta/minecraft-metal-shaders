@@ -840,8 +840,8 @@ public final class ShadeOptions {
 			// (issue #174) the firefly bush and its fireflies (ShadeFireflies)
 			h("Luciérnagas", "Fireflies"),
 			toggle(ShadeFireflies.KEY, "Luciérnagas", "Fireflies",
-				"Las luciérnagas y los puntos de luz de su arbusto brillan en verde amarillento. No: ámbar, como iluminadas por una antorcha.",
-				"Fireflies and the points of light of their bush glow yellow green. Off: amber, as if lit by a torch.", false),
+				"Las luciérnagas y los puntos de luz de su arbusto brillan en verde amarillento. No: ámbar, como iluminadas por una antorcha. Requiere Mobs iluminados.",
+				"Fireflies and the points of light of their bush glow yellow green. Off: amber, as if lit by a torch. Requires Lit mobs.", false),
 			toggle(ShadeFireflies.KEY + ".blink", "Parpadeo", "Blinking",
 				"Cada luciérnaga se enciende y se apaga a su propio ritmo. No: luz continua, y los arbustos parpadean todos a la vez.",
 				"Each firefly lights up and goes dark at its own pace. Off: steady light, and the bushes blink all together.", true),
