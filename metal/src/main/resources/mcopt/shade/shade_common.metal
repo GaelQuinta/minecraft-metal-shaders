@@ -71,7 +71,7 @@ struct ShadeFrame {
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
 	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1
-	                            //      (index i <-> x = i / 3.5 - 1; the sun moves in the x-y plane, so x alone sets the angle to it)
+	                            //      (index i <-> x = i / 3.5 - 1). horizon[0].w = shadow texels per block (0 disables snapping)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
 	float4 shadowParams;        // 832  x 1 / map size, y map size (texels), z depth bias (clip z), w normal offset (texels)
 	float4 screen;              // 848  xy render size (pixels: the live sub-rect under TAA dynamic resolution), zw 1 / size
@@ -616,6 +616,22 @@ static float3 shadeSkyColor(float3 dir, texture2d<half> lut, sampler s, constant
 // 2x2 PCF taps per cascade (deterministic: no noise to shimmer while M1 has no TAA).
 static inline float2 shadeShadowUV(float3 clip) { return float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5); }
 
+#ifdef SHADE_SHADOW_PIXEL
+#define SHADE_PIXEL_PARAM , bool pixelLocked
+#define SHADE_PIXEL_ARG , pixelLocked
+
+// The integer camera block cancels on an integral grid. Work near the origin even at the world border.
+// Only the two in-plane coordinates move, so a slab, for example, keeps its actual height.
+static inline float3 shadeShadowCenter(float3 p, half3 n, constant ShadeFrame &f) {
+	float grid = f.horizon[0].w;
+	float3 center = (floor((p + f.cameraFract.xyz) * grid) + 0.5) / grid - f.cameraFract.xyz;
+	return select(center, p, abs(float3(n)) > 0.5);
+}
+#else
+#define SHADE_PIXEL_PARAM
+#define SHADE_PIXEL_ARG
+#endif
+
 // One cascade: visibility, and m = how far out in its square the point is (>= 1: outside it or its depth range).
 static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, uint layer, float4x4 vp, float3 p, float3 offset,
                                        float texelUv, float spread, thread float &m) {
@@ -624,6 +640,13 @@ static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, ui
 	if (c.z <= 0.0 || c.z >= 1.0) m = 2.0;
 	if (m >= 1.0) return 1.0;
 	float2 uv = shadeShadowUV(c.xyz);
+#ifdef SHADE_SHADOW_PIXEL
+	if (spread == 0.0) {
+		// The bound compare sampler still filters 2x2 even with zero tap spacing.
+		constexpr sampler point(coord::normalized, filter::nearest, address::clamp_to_edge, compare_func::greater_equal);
+		return map.sample_compare(point, uv, layer, c.z);
+	}
+#endif
 	float h = spread * texelUv;
 	float s = map.sample_compare(cmp, uv + float2(-h, -h), layer, c.z);
 	s += map.sample_compare(cmp, uv + float2(h, -h), layer, c.z);
@@ -632,22 +655,51 @@ static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, ui
 	return s * 0.25;
 }
 
+#ifdef SHADE_SHADOW_PIXEL
+// Nearest can miss by half a texel diagonal, at most sqrt(0.5) * sin(theta) along N.
+// 0.75 N covers that even at grazing angles. Limit the extra depth margin along L to 1/16 block
+// so the comparison can't skip a nearby caster at low sun.
+static inline float3 shadeShadowPixelOffset(float3 n, float3 L, float nl, float texel) {
+	float slope = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
+	return n * (0.75 * texel) + L * min((0.5 + 0.75 * slope) * texel, 1.0 / 16.0);
+}
+#endif
+
 // Visibility (0 shadowed .. 1 lit) of camera-relative world point p with unit face normal n (facing the camera) from the
 // light (f.lightDirWorld). thin: two-sided foliage, offset toward the light only. 1 when shadows are off, past the far
 // cascade (fading out over its outer 15%), and for faces turned away from the light (N.L is 0 there anyway).
-static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, float3 p, half3 n, bool thin) {
+// Pixel-locked terrain passes its texel centre. Entities always use the ordinary filtered lookup.
+static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, float3 p, half3 n, bool thin
+#ifdef SHADE_SHADOW_PIXEL
+	, bool pixelLocked = false, float outside = 1.0
+#endif
+) {
 	if (f.flags.z == 0 || shadeDev(f, SHADE_DEV_NO_SHADOW)) return half(1.0);
 	float3 L = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
 	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
 	float3 dir = thin ? L * 1.5 : float3(n) * 1.15 + L * (0.4 + 0.35 * tanT); // offset per texel of world size
+#ifdef SHADE_SHADOW_PIXEL
+	// Keep the snapped centre, but use the normal PCF bias and taps where the map can't resolve the grid.
+	bool point0 = pixelLocked && f.cascadeSplits.z * f.horizon[0].w <= 1.0;
+	bool point1 = pixelLocked && f.cascadeSplits.w * f.horizon[0].w <= 1.0;
+	float texelUv = f.shadowParams.x;
+	float m0, m1;
+	float3 offset0 = point0 ? shadeShadowPixelOffset(float3(n), L, nl, f.cascadeSplits.z) : dir * f.cascadeSplits.z;
+	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, offset0, texelUv, point0 ? 0.0 : 0.75, m0);
+	if (m0 < 0.85) return half(near);
+	float3 offset1 = point1 ? shadeShadowPixelOffset(float3(n), L, nl, f.cascadeSplits.w) : dir * f.cascadeSplits.w;
+	float far = shadeShadowCascade(map, cmp, 1u, f.shadowViewProj[1], p, offset1, texelUv, point1 ? 0.0 : 0.5, m1);
+	far = mix(far, outside, smoothstep(0.85, 1.0, m1));
+#else
 	float texelUv = f.shadowParams.x;
 	float m0, m1;
 	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, dir * f.cascadeSplits.z, texelUv, 0.75, m0);
 	if (m0 < 0.85) return half(near);
 	float far = shadeShadowCascade(map, cmp, 1u, f.shadowViewProj[1], p, dir * f.cascadeSplits.w, texelUv, 0.5, m1);
 	far = mix(far, 1.0, smoothstep(0.85, 1.0, m1));
+#endif
 	return half(m0 >= 1.0 ? far : mix(near, far, smoothstep(0.85, 1.0, m0)));
 }
 

@@ -321,8 +321,13 @@ static inline __attribute__((always_inline)) float3 soOreEffects(float2 atlasPix
 #else
 #define SO_OTHER_ATTR __attribute__((always_inline))
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+#define SO_SHADOW_POS shadowPos
+#else
+#define SO_SHADOW_POS p
+#endif
 static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float3 p, half3 n, half3 materialN, float4 materialS, float materialAo, bool pbr,
-	float4 texel, half3 albedo, half3 tint, float3 oreFx, half skyLight, half blockLight, half shadow, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
+	float4 texel, half3 albedo, half3 tint, float3 oreFx, half skyLight, half blockLight, half shadow SHADE_PIXEL_PARAM, bool thin, bool foliage, bool dimsIn, bool netherLitIn,
 	float3 dpx, float3 dpy, float2 uv, int debug, float ex, float2 fragXY, half4 shadeColor, texture2d<float> atlas, sampler atlasSampler,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
 #ifdef SHADE_DYNLIGHT
@@ -817,7 +822,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (!dims && shadow > 0.0h && skyLight > 0.3h && sl.ssr.w > 0.5 && !shadeDev(sf, SHADE_DEV_WX_NO_TINT))
 			// (scaled as the sun it recolours was: at full strength under lava.look it took all the red out of lava's glow where
 			// the sun came through water, the lwater_noon dark-green cells)
-			radiance += lightKeep * shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint), thin, foliage, sf);
+			radiance += lightKeep * shadeShadowTintDelta(wetAlbedo, n, skyLight, shadow, shadeShadowTint(p, n, sf, sl, sr.shadowTint SHADE_PIXEL_ARG), thin, foliage, sf);
 #endif
 #if defined(SHADE_LIGHTNING) && !defined(SHADE_LEAN_DRY)
 		if (!dims) radiance += shadeWxFlash(wetAlbedo, n, skyLight, sl); // ShadeLook.flash is the End flash in the End
@@ -945,7 +950,7 @@ static void soGlassMix(thread float3 &radiance, thread float &alpha, float3 trac
 #endif
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, thread half &shadowOut, bool water, float3 p, half3 n, float4 vertexColor,
-	half skyLight, half blockLight, half shadowSky, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
+	half skyLight, half blockLight, half shadowSky SHADE_PIXEL_PARAM, bool thin, bool foliage, bool dims, bool endLit, bool netherLit,
 	float3 dpx, float3 dpy, float2 uv, float2 pixelSize, float2 du, float2 dv, float2 pbrDu, float2 pbrDv, int useRgss, int debug, float ex, float2 fragXY, half4 shadeColor,
 	texture2d<float> atlas, sampler atlasSampler, depth2d_array<float> shadowMap, sampler shadowCompare,
 	constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeGpu &sg, texture2d<half> skyLut, sampler skyLutSmplr
@@ -966,8 +971,11 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
 	alpha = color.a;
 	half3 albedo = debug == 3 ? half3(0.45h) : shadeToLinear(half3(texel.rgb) * half3(vertexColor.rgb));
+#ifdef SHADE_SHADOW_PIXEL
+	float3 shadowPos = pixelLocked ? shadeShadowCenter(p, n, sf) : p;
+#endif
 	half shadow = (skyLight <= 0.3h && !endLit) || netherLit ? half(1.0)
-		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, fragXY, shadowSky);
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, SO_SHADOW_POS, n, thin || foliage, foliage, fragXY, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 	if (!dims && skyLight > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, sl, sr.cloudShadow));
 #endif
@@ -1002,7 +1010,7 @@ static __attribute__((noinline)) float3 shadeOwnOtherFull(thread float &alpha, t
 	const bool pbr = false;
 #endif
 	return shadeOwnOther(alpha, water, p, n, materialN, materialS, materialAo, pbr, texel, albedo, half3(vertexColor.rgb), float3(0.0, 0.0, 1.0),
-		skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
+		skyLight, blockLight, shadow SHADE_PIXEL_ARG, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, fragXY, shadeColor,
 		atlas, atlasSampler, sf, sl, sg, skyLut, skyLutSmplr
 #ifdef SHADE_DYNLIGHT
 		, dl, dlIrr, dlDir
@@ -1299,6 +1307,13 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	bool endLit = sf.flags.x == SHADE_DIM_END, netherLit = sf.flags.x == SHADE_DIM_NETHER;
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+	// Check the geometric normal before lighting's broad 0.9 axis snap can admit slopes.
+	// Keep foliage filtered throughout a sway. Rooted plants can tilt without a leaf's swayA mark.
+	bool pixelLocked = sf.horizon[0].w > 0.0 && !thin && !foliage
+		&& all(n == round(n)) && all(abs(nf - float3(n)) < 0.002);
+	float3 shadowPos = pixelLocked ? shadeShadowCenter(p, n, sf) : p;
+#endif
 	half shadowSky = endLit ? half(1.0) : skyLight;
 	float alpha = color.a;
 #ifdef SHADE_OWN_TRANSLUCENT
@@ -1323,6 +1338,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	if (waterFull) {
 #ifndef SHADE_PRICE_NOWSHADOW
 		shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
+#ifdef SHADE_SHADOW_PIXEL
+			: pixelLocked ? shadeShadow(shadowMap, shadowCompare, sf, shadowPos, n, false, true)
+#endif
 #ifdef SHADE_WOFF_WSHADOW
 			: shadeShadow(shadowMap, shadowCompare, sf, p, n, false);
 #elif defined(SHADE_WFAR_SHADOW)
@@ -1346,6 +1364,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 	half shadow = (skyLight <= shadowSkyMin && !endLit) || netherLit ? half(1.0)
 #endif
+#ifdef SHADE_SHADOW_PIXEL
+		// Bypass both the rotating water disc and the far-water linear tap.
+		: waterFull && pixelLocked ? shadeShadow(shadowMap, shadowCompare, sf, shadowPos, n, false, true)
+#endif
 		// M3.4 (mcopt.shade.waterShadowSoft, ShadeLook.waterShadow.x, read every frame): up-facing water gets a soft-edged shadow
 #ifdef SHADE_WOFF_WSHADOW
 		: waterFull ? shadeShadow(shadowMap, shadowCompare, sf, p, n, false) // (1.2.9: Water shadow blur 0, the soft one compiled out)
@@ -1358,7 +1380,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		: waterFull ? (n.y > 0.5h && sl.waterShadow.x > 0.0 ? shadeShadowSoft(shadowMap, shadowCompare, sf, p, n, sl.waterShadow.x, in.fragCoord.xy, sl.waterShadow.z)
 		                                                    : shadeShadow(shadowMap, shadowCompare, sf, p, n, false))
 #endif
-		: shadeShadow2(shadowMap, shadowCompare, sf, sl, p, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky);
+		: shadeShadow2(shadowMap, shadowCompare, sf, sl, SO_SHADOW_POS, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 	// M3: the volumetric clouds' shadows (shade_clouds.metal; 1 when they are off); overworld only (only where the sun or moon
 	// still reaches: a pixel already in terrain shadow needs no cloud-map fetch)
@@ -1371,8 +1393,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		underwater = soUnderwater(p, n, waterColumns, columnsOrigin, sf);
 		if (underwater > 0.0) {
 			float3 l = sf.lightDirWorld.xyz, lw = soRefractedSun(l);
-			float3 pSun = p + lw * (underwater / max(lw.y, 1e-3)) - l * (underwater / max(l.y, 1e-3));
-			shadow = shadeShadow2(shadowMap, shadowCompare, sf, sl, pSun, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky);
+			// (pixel lock) the receiver is snapped first and shifted after: the shift is the same across a flat floor, so
+			// each floor texel keeps one lookup and the cells stay on its texels as the sun moves
+			float3 pSun = SO_SHADOW_POS + lw * (underwater / max(lw.y, 1e-3)) - l * (underwater / max(l.y, 1e-3));
+			shadow = shadeShadow2(shadowMap, shadowCompare, sf, sl, pSun, n, thin || foliage, foliage, in.fragCoord.xy, shadowSky SHADE_PIXEL_ARG);
 #ifdef MCOPT_HDR
 			if (shadow > 0.0h) shadow *= half(shadeCloudShadow(pSun, sl, sr.cloudShadow));
 #endif
@@ -1604,7 +1628,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_WATER) && (defined(SHADE_WP_COLD) || defined(SHADE_OWN_COLD_OTHER))
 	{
-	radiance = shadeOwnOtherFull(alpha, shadow, water, p, n, vertexColor, skyLight, blockLight, shadowSky, thin, foliage, dims, endLit, netherLit,
+	radiance = shadeOwnOtherFull(alpha, shadow, water, p, n, vertexColor, skyLight, blockLight, shadowSky SHADE_PIXEL_ARG, thin, foliage, dims, endLit, netherLit,
 		dpx, dpy, uv, pixelSize, du, dv, pbrDu, pbrDv, g.UseRgss, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
@@ -1659,7 +1683,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		false,
 #endif
 		texel, albedo, half3(vertexColor.rgb),
-		oreFx, skyLight, blockLight, shadow, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
+		oreFx, skyLight, blockLight, shadow SHADE_PIXEL_ARG, thin, foliage, dims, netherLit, dpx, dpy, uv, debug, ex, in.fragCoord.xy,
 #ifdef SHADE_COLOR_LIGHT
 		in.shadeColor,
 #else
