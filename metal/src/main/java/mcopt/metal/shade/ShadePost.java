@@ -514,7 +514,9 @@ public final class ShadePost {
 				return null;
 			}
 			if (!intoMain) {
-				applyPendingClear();
+				// 26.4's Main carries the frame's clear itself: an End sky drawn here would be wiped by it (a black sky with Distant
+				// Horizons on). It stays pending, and Main draws it in place of its clear; nothing reads the HDR target before.
+				if (!endSkyPending) applyPendingClear();
 				// DH's full-screen copies overwrite every pixel of their own color target.
 				if (DH_NO_LOAD && attachment != null && attachment.clearValue() == null && attachment.textureView().baseMipLevel() == 0
 					&& ("distantHorizons:DhFarFadeRenderer".equals(label) || "distantHorizons:CopyRenderer".equals(label))) {
