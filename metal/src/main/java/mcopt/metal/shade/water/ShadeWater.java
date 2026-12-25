@@ -642,6 +642,14 @@ public final class ShadeWater {
 	}
 
 	/**
+	 * (2026-12-25) mcopt.shade.water.ssrBelow (live, 32, 0..64): the water below mirrored in the surface seen from under it, at most
+	 * so many samples per pixel in its short search (water.metal shadeSsrBelow; never under 4). 0 = the exact march, as before. The exact march only (ssrExact).
+	 */
+	static int ssrBelow() {
+		return Math.clamp(mcopt.metal.shade.Live.i("mcopt.shade.water.ssrBelow", 32), 0, 64);
+	}
+
+	/**
 	 * (2026-12-10) ShadeWaterParams.drift (bytes 160-175), worked out once a frame so the shader pays per pixel what the old drift
 	 * did: x how far the waves shown have drifted (blocks, water.metal multiplies by flowDir), y how much further on the next
 	 * period's start sits (blocks), z / w the weights of the two (w > 0 only while the next period fades in, over the last
@@ -721,7 +729,7 @@ public final class ShadeWater {
 		// (1.2.9 far water) far: D and its band (0 = off: no fade in the near draw; OwnTerrain draws no far part)
 		float far = FAR_CODE ? mcopt.metal.shade.terrain.ShadeTerrain.waterFar() : 0f;
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
-			.putFloat(152, Integer.getInteger("mcopt.shade.water.devSsr", 0)).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev)
+			.putFloat(152, Math.clamp(Integer.getInteger("mcopt.shade.water.devSsr", 0), 0, 7) + 8 * ssrBelow()).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev, + 8 x the samples from below; w: mcwater.m)
 		drift(p, waterTime); // (2026-12-10) a current's drift
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}
