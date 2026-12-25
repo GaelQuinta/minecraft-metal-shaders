@@ -727,7 +727,29 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 			T = float3(fog.a);
 		} else {
 			bool dhDrew = (rw & 1) != 0;
-			c = shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay);
+			if ((rw & 8) != 0) {
+				// An edge of the Nether's near terrain in front of Distant Horizons' LODs, which have their fog already: the colour is
+				// the resolved one, so how much of the pixel is near terrain, the part without fog, comes from the resolved depth too.
+				// This frame's jittered depth alone left dark dots there (#205). Off the edges it decides as before: right away over
+				// a surface that just came or went (the resolved share takes ~14 frames), and without the read for most of the image.
+				constexpr sampler gatherClamp(coord::normalized, address::clamp_to_edge, filter::nearest);
+				float2 t0 = floor(clamp(uv * dsize - 0.5, float2(0.0), dsize - 1.001));
+				float4 dq = depth.gather(gatherClamp, (t0 + 1.0) / float2(depth.get_width(), depth.get_height()));
+				if (any(dq > 0.0) && any(dq <= 0.0)) {
+					half4 td = taaDepth.read(px);
+					float vN = float(td.b), vF = float(td.a);
+					bool lodBehind = vF > 60000.0; // (else two layers of terrain, such as ash that just passed)
+					if (lodBehind || d <= 0.0) {
+						float v = lodBehind || td.g > 0.5h ? vN : vF;
+						float pz = f.proj[3][2];
+						d = v > 60000.0 || pz <= 0.0 ? 0.0 : max(pz / max(v, 0.01) - f.proj[2][2], 1e-6);
+						if (d > 0.0) wp = shadeWorldFromDepth(uv, d, f);
+						vlNearD = d;
+						if (lodBehind) vlNearW = float(td.g); // (the bloom below weighs the two layers by it too)
+					}
+				}
+			}
+			c = mix(c, shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay), vlNearW);
 			T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
 		}
 	}

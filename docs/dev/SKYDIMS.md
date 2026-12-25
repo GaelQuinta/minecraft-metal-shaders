@@ -304,6 +304,16 @@ assumed its terrain was already lit per pixel; in M2.1 it still used vanilla's f
   without it. Remaining: DH's far LODs in the Nether are not fogged (our fog leaves the pixels DH drew, which have no
   depth for us), so a few distant shapes show as dark unfogged silhouettes (`dh_nether_soul.jpg`). Fogging them needs
   DH's depth: FT1 work.
+- **Dark dots on near edges in front of the LODs (#205, 2026-12-25).** The fog went by this frame's jittered depth and the colour is
+  the resolved one, so an edge pixel whose sample was empty kept its near terrain without fog. On an edge (the 2x2 depths hold both
+  terrain and nothing) the fog is now weighed by the near share of TAA's two-layer depth, as in the End. Thin dark pixels within 3 px
+  of those edges, main / fixed, one game run: soul sand valley 1758, 2133 / 75; warped forest 427, 420 / 69; lava sea 367, 351 / 70;
+  basalt deltas 194, 200 / 59; wastes 127, 146 / 38; crimson forest 121, 114 / 56. Cost +0.10 ms (5.66 -> 5.76 ms, four 6 s spins
+  each, M1 Max, 2560x1440 at 75 %, DH 3.4.1). Reading the resolved depth at every pixel cost +0.21 ms and removed no more. It was
+  also wrong for a surface that just appeared: its share grows from 25 % over ~14 frames, so the fog came in late.
+  Filmed in the soul sand valley, walking, turning, and with a wall placed in front of the LODs: no trail, and the wall has its
+  settled fog from its first frame. A thin dark line stays on a few edges.
+  `mcopt.shade.vl.taaDepth=0` is the old picture.
 - **End with DH is broken, but not by this module**: a grey checkerboard / coloured noise over the whole frame. A baseline
   with the End look off (`-Dmcopt.shade.dims=false`, run `20261007-194816-sdr-dh-base`, i.e. M2.1's End) is just as
   broken (worse: coloured noise over the sky, the island olive-green), so it comes from the M2 base + Distant Horizons
