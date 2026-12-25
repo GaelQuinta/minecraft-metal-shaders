@@ -840,7 +840,7 @@ public final class ShadePost {
 		// w: a bit field (as an exact small float): 1 = Distant Horizons drew into this frame (its LODs are where the depth is
 		// empty: the Nether's fog leaves them); 2 (TAAU) = depth and the volumetric light read at the jittered raster's
 		// position of the pixel's scene point (M2.2, mcopt.shade.vl.unjitter); 4 (2.0.1c) = temporally resolved 2-layer TAA depth
-		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes; 8 = the same depth tells the Nether's fog how much of
+		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes; 16 = the same depth tells the Nether's fog how much of
 		// an edge in front of Distant Horizons' LODs is near terrain
 		boolean dimsPass = f.dimension != ShadeFrame.DIM_OVERWORLD || f.fogType == ShadeFrame.FOG_LAVA || f.fogType == ShadeFrame.FOG_POWDER_SNOW;
 		float edgeFix = vl && vlAirFloor > 0f ? mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.edgeFix", 0f) : 0f;
@@ -850,7 +850,7 @@ public final class ShadePost {
 		boolean useTaaDepth = taaDepthOn && (endAir || (!dimsPass && !skyHazeActive && (int) edgeFix == 0));
 		boolean netherLods = taaDepthOn && dhDrew && f.dimension == ShadeFrame.DIM_NETHER && f.fogType == ShadeFrame.FOG_AIR;
 		params.putFloat(liveWidth).putFloat(liveHeight).putFloat(sharpen)
-			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f) + (netherLods ? 8f : 0f));
+			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f) + (netherLods ? 16f : 0f));
 		// x: highlights = (1, peak, knee, range); full scene = (2, peak, curve b, curve beta)
 		boolean xdr = psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.highlights()
 			&& (!mcopt.metal.shade.dims.ShadeXdr.fullScene() || f.debug == 0f);

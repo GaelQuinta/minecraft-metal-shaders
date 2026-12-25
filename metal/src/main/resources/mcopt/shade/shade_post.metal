@@ -727,7 +727,8 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 			T = float3(fog.a);
 		} else {
 			bool dhDrew = (rw & 1) != 0;
-			if ((rw & 8) != 0) {
+			float3 cFar = c; // the LODs' part of an edge pixel
+			if ((rw & 16) != 0) {
 				// An edge of the Nether's near terrain in front of Distant Horizons' LODs, which have their fog already: the colour is
 				// the resolved one, so how much of the pixel is near terrain, the part without fog, comes from the resolved depth too.
 				// This frame's jittered depth alone left dark dots there (#205). Off the edges it decides as before: right away over
@@ -736,7 +737,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 				float2 t0 = floor(clamp(uv * dsize - 0.5, float2(0.0), dsize - 1.001));
 				float4 dq = depth.gather(gatherClamp, (t0 + 1.0) / float2(depth.get_width(), depth.get_height()));
 				if (any(dq > 0.0) && any(dq <= 0.0)) {
-					half4 td = taaDepth.read(px);
+					half4 td = taaDepth.read(sp); // (sp: the pixel c came from, the heat shimmer moves it)
 					float vN = float(td.b), vF = float(td.a);
 					bool lodBehind = vF > 60000.0; // (else two layers of terrain, such as ash that just passed)
 					if (lodBehind || d <= 0.0) {
@@ -745,11 +746,26 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 						d = v > 60000.0 || pz <= 0.0 ? 0.0 : max(pz / max(v, 0.01) - f.proj[2][2], 1e-6);
 						if (d > 0.0) wp = shadeWorldFromDepth(uv, d, f);
 						vlNearD = d;
-						if (lodBehind) vlNearW = float(td.g); // (the bloom below weighs the two layers by it too)
+						if (lodBehind) {
+							vlNearW = float(td.g); // (the bloom below weighs the two layers by it too)
+							// The LODs' own colour, from the neighbours past the edge's blend where the resolved depth has nothing near: only
+							// the near part gets the fog. Fog over the mix of both is too dark by w (1 - w) (1 - T) (far - near), a thin
+							// line on the edge. At most what the pixel holds: a lava LOD beside a dark edge must not light it up.
+							int st = 1 + int(float(scene.get_width()) / dsize.x);
+							int2 hi = int2(scene.get_width(), scene.get_height()) - 1;
+							float4 sum = float4(0.0);
+							for (int k = 0; k < 4; k++) {
+								int2 o = k < 2 ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
+								uint2 q = uint2(clamp(int2(sp) + st * o, int2(0), hi));
+								if (taaDepth.read(q).b > 60000.0h) sum += float4(float3(scene.read(q).rgb), 1.0);
+							}
+							if (sum.a > 0.0) cFar = min(sum.rgb / sum.a, c / max(1.0 - vlNearW, 0.015));
+						}
 					}
 				}
 			}
-			c = mix(c, shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay), vlNearW);
+			float3 cNear = max(c - (1.0 - vlNearW) * cFar, 0.0) / max(vlNearW, 0.015);
+			c = mix(cFar, shadeDimsFog(cNear, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay), vlNearW);
 			T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
 		}
 	}
