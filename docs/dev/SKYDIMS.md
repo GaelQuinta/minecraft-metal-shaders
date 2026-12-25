@@ -304,6 +304,27 @@ assumed its terrain was already lit per pixel; in M2.1 it still used vanilla's f
   without it. Remaining: DH's far LODs in the Nether are not fogged (our fog leaves the pixels DH drew, which have no
   depth for us), so a few distant shapes show as dark unfogged silhouettes (`dh_nether_soul.jpg`). Fogging them needs
   DH's depth: FT1 work.
+- **Dark dots on near edges in front of the LODs (#205, 2026-12-25).** The fog went by this frame's jittered depth and the colour is
+  the resolved one, so an edge pixel whose sample was empty kept its near terrain without fog. On an edge (the 2x2 depths hold both
+  terrain and nothing) the fog is now weighed by the near share of TAA's two-layer depth, as in the End. Thin dark pixels within 3 px
+  of those edges, main / fixed, one game run: soul sand valley 1758, 2133 / 75; warped forest 427, 420 / 69; lava sea 367, 351 / 70;
+  basalt deltas 194, 200 / 59; wastes 127, 146 / 38; crimson forest 121, 114 / 56. Cost +0.10 ms (5.66 -> 5.76 ms, four 6 s spins
+  each, M1 Max, 2560x1440 at 75 %, DH 3.4.1). Reading the resolved depth at every pixel cost +0.21 ms and removed no more. It was
+  also wrong for a surface that just appeared: its share grows from 25 % over ~14 frames, so the fog came in late.
+  Filmed in the soul sand valley, walking, turning, and with a wall placed in front of the LODs: no trail, and the wall has its
+  settled fog from its first frame.
+  The first form put the fog over the pixel's mixed colour, weighed by the near share w: too dark by w (1 - w) (1 - T) (LOD - near),
+  a soft continuous line on a smooth wall (the lava sea; sharpening is not the cause, it is there without it). Now the LODs' colour
+  is taken out first and only the near part gets the fog. It is the mean of the four neighbours past the edge's blend whose resolved
+  depth has nothing near, and at most what the pixel holds. Line on the opening's top edge, median levels of 255, first form / now:
+  4.7 / 1.3 at 75 %, 7.6 / 2.3 at 50 %. Pixels that change by more than 4 levels from frame to frame, still camera, lava sea: 1038 /
+  57. Same cost (main 5.70, first form 5.82, now 5.81 ms, four spins each, one run). Tried: one neighbour, toward this frame's empty
+  depths: a thinner line still (0.7 and 0.5), but it flickered as much as the first form or more (soul sand valley 1979 against 973).
+  The near share settles slowly on a still camera (7 % a frame), so the outline of a block that just came or went could keep a wrong
+  fog. On the test wall it does not show: the outline is within about 1 level of its settled look from the next frame on; when the
+  wall goes, 2 levels fade in ~0.2 s (main: 3.5). Measured on the earlier forms, which take the same share.
+  What stays: faint dashes, most in small openings, and a short dark line where a level edge lies on the render pixels' border.
+  `mcopt.shade.vl.taaDepth=0` is the old picture.
 - **End with DH is broken, but not by this module**: a grey checkerboard / coloured noise over the whole frame. A baseline
   with the End look off (`-Dmcopt.shade.dims=false`, run `20261007-194816-sdr-dh-base`, i.e. M2.1's End) is just as
   broken (worse: coloured noise over the sky, the island olive-green), so it comes from the M2 base + Distant Horizons
