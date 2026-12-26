@@ -3448,6 +3448,20 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	return color;
 }
 
+// (issue #216) Minecraft's or the resource pack's sun (mcopt.shade.sun=false) toward t, in units of the sun's colour, as
+// celestial.fs.metal draws its texture. That texture isn't bound here: its bright body is drawn flat, in its mean colour,
+// square along the sun's path or round (PackSun measures it), without the drawing inside it or the faint glow around it.
+static float3 shadeWaterKeptSun(float3 t, constant ShadeFrame &f, constant ShadeLook &L) {
+	float along = dot(t, L.celestial[0].xyz);
+	if (along < 0.5) return float3(0.0);
+	uint k = uint(L.sunGeom.x);
+	// on the sun's quad: its half side is 30 at a distance of 100 (SkyRenderer), times the player's Sun size
+	float2 q = float2(dot(t, L.celestial[1].xyz), dot(t, L.celestial[2].xyz)) / (along * 0.3 * L.user5.y);
+	float d = ((k & 256u) != 0u ? length(q) : max(abs(q.x), abs(q.y))) * 255.0 / max(float(k & 255u), 1.0);
+	float3 c = float3(uint3(k >> 9, k >> 14, k >> 19) & 31u) / 31.0;
+	return c * c * (L.user4.y * (1.0 - 0.9 * f.weather.x) * smoothstep(1.04, 0.96, d));
+}
+
 // The surface seen from below (the camera under water): inside Snell's window (48.6 degrees around the normal) the world
 // above, refracted (the scene copy, or the sky where the copy has none); outside it total internal reflection mirrors the
 // water below (SSR into the underwater scene, else the water's own colour). The vanilla underwater fog then applies
@@ -3530,7 +3544,12 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 				sky = sky * cd.a + cd.rgb;
 				cloudT = cd.a;
 			}
-			if (f.lightDirWorld.w > 0.5) sky += f.sunColor.rgb * (exp((ct - 1.0) * 6000.0) * 30.0 + exp((ct - 1.0) * 400.0) * 0.35) * float(w.shadow) * cloudT;
+			if (f.lightDirWorld.w > 0.5) {
+				float3 disc = float3(exp((ct - 1.0) * 6000.0) * 30.0);
+				// (issue #216) while the player keeps Minecraft's / the resource pack's sun (user4.y), that sun and not the sky's disc
+				if (w.look != nullptr && w.look->user4.y >= 0.5) disc = shadeWaterKeptSun(t, f, *w.look);
+				sky += f.sunColor.rgb * (disc + exp((ct - 1.0) * 400.0) * 0.35) * float(w.shadow) * cloudT;
+			}
 			above = sky;
 		}
 		above *= float(shadeSkyCurve(w.sky)) * 0.6 + 0.4;
