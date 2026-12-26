@@ -83,6 +83,8 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
 | `mcopt.shade.water.reflTop` | Ultra (`TIER >= 3`) | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. Defaults on Ultra (`+0.32 ms` on M4 Balanced 1440p over open water); live-overridable (`true`/`false`) on any preset. Read every frame. See "Reflections past the screen on Ultra" below. |
+| `mcopt.shade.water.ssrBelow` | 32 | The water below mirrored in the surface, seen from under it: at most so many samples per pixel in its short search on screen (4 to 64). 0 = the exact march, as before. All presets; only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a short search". |
+| `mcopt.shade.water.mirror` | 1 | The water below mirrored in the surface, seen from under it, read from a map of mirror images made once a frame: the short search's reflection without its two-pixel grain. 0 = the short search (`ssrBelow`; with that at 0, the exact march, this is off too). A surface at another height than the camera's water, and a current's sloped top, keep the search. Dev: 2 marks the map's parts, 3 to 6 price them (`ShadeWater.mirror`). Only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a mirror map". |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
@@ -326,6 +328,136 @@ edges, along a line that swept over the water as the view tilted or turned. Thre
   nothing there. Distances are read one texel at a time; the colour stays linear where the texels around hold the same thing.
 
 What the view has not shown yet still mirrors as the sky.
+
+## The surface seen from below: a short search (2026-12-25)
+
+From a sea floor in kelp, looking up, half of the frame was the mirrored water below. The exact march (`shadeSsrTraceQuadOwn`) opens
+up to 32 intervals of 16 pixels, and in kelp nearly every interval holds something, so every pixel spent all of them. Priced on a
+test build at 0.8 of the render scale: the search took about 13 of the reflection's 15 ms, the colour of its hits 2.
+
+`shadeSsrBelow` (water.metal) replaces it for the camera under water only, on every preset (Ultra's march per pixel too). The quad
+shares 4 n samples of the depth copy along its mean ray (n = `mcopt.shade.water.ssrBelow`, fewer where the ray is short on screen: one
+every 4 pixels on average), then each pixel looks for the crossing on its own ray (`shadeSsrBelowHit`). The ray is short (28 blocks, as
+before), which is what makes a fixed number of samples enough; the march from above is not touched.
+
+What it needed to look like the march:
+
+- **A fixed offset per quad.** One per frame made the hits blink: 11 times the pixels changing from frame to frame.
+- **The colour of a silhouette from the hit's own texel**, since a filtered read mixed the water behind into the kelp (teal kelp); but
+  **on one surface the crossing's place between the two reads and a filtered colour**, as the march does. With the texel alone a thin
+  bright ledge mirrored as a fine comb that flickered, twice the march's flicker over a stone slope.
+- **The small-thing test** (`shadeSsrhSmall`, from the march). Without it the drifting particles are mirrored as dotted streaks.
+- **Going on.** A pixel whose own ray does not have the quad's crossing, or only passed behind the thing, walks on along its ray (up to
+  24 growing steps) instead of giving up.
+- **The second half in a call** (`SHADE_COLD`): inline it cost 0.4 to 1.4 ms more in the three views from below (separate launches).
+
+GPU ms per frame, M1 Max, 3840x2036 native, Distant Horizons, still camera, ticks frozen, 3 s phases, two of each in a run
+(`main` in a run of its own):
+
+| | `main` | `ssrBelow` 0 | `ssrBelow` 32 | Ultra, 0 | Ultra, 32 |
+|---|---|---|---|---|---|
+| sea floor in kelp, looking up | 52.5 / 53.0 | 52.7 / 52.7 | 33.1 / 32.9 | 80.2 / 78.4 | 38.0 / 38.2 |
+| stone slope | 36.4 / 36.1 | 36.4 / 36.3 | 30.5 / 30.5 | 43.3 / 43.5 | 35.7 / 35.8 |
+| close under the surface, open sea | 26.8 / 26.9 | 27.2 / 26.9 | 28.2 / 27.9 | 33.9 / 34.1 | 33.3 / 33.1 |
+| the sea from above | 42.1 / 42.1 | 42.3 / 42.6 | 42.0 / 42.4 | | |
+
+Close under the surface in open water, where the march finds its intervals empty at once, the fixed samples cost 1 ms (not on Ultra).
+
+Flicker, pixels changing by more than 8 levels from one recorded frame to the next (mean, of 7.8 million; the march twice, the search
+once): the stone slope 840 / 833 -> 609, the kelp 99 / 101 -> 198. Take the mean: the recording repeats frames, and the median jumps
+between 0 and 1000 with their share. The picture: a mean difference of 0.7 to 1.3 levels of 255 against the march. Far thin kelp is a
+little weaker, greener and speckled at its rims, and a mirrored ledge a few pixels high keeps some of the comb, visible at 100 %.
+
+Tried instead, on the march: a budget of 8 or 16 intervals, or a ray of 14 blocks. Both lose part of the mirrored kelp.
+
+## The surface seen from below: a mirror map (2026-12-26)
+
+The short search has a grain of its own: a quad shares the samples and their offset, so mirrored kelp and ledges come out chequered two
+pixels wide (visible at 100 %), where the march has bars and dots. `mcopt.shade.water.mirror` (on; 0 = the search) draws the same
+reflection without either, at about the search's price.
+
+Seen from below, still water is a plane at one height (`ShadeWaterParams.state.y`), and what it mirrors is what the picture already
+shows under it. Once a frame, after the copy, a compute pass (`shade_water_mirror`, dispatched in `mc_water_capture`) takes every pixel of
+the depth copy under the plane, mirrors its point in the plane and writes its view depth where that image falls on screen, keeping the
+nearest per pixel (an atomic min on a buffer of words) with the nearest per 8 x 8 and per 128 x 128 pixels beside it;
+`shade_water_mirror_close` closes the one-pixel holes. The water's fragment (`shadeWaterMirror`, a cold call) follows its reflected ray,
+mirrored, across that map: on flat water that is the view ray itself, one pixel; a wave's tilt makes it a walk of up to 96, stretches of
+8 skipped where the cells hold nothing, stretches of 128 pixels where the four 128-cells around them hold nothing (past 96 pixels
+the steps are longer than a pixel). The image met is unprojected,
+mirrored back, and its colour read where the scene copy shows the thing itself. At 3840x2036 the map is 31 MB.
+
+What it needed to look like the march:
+
+- **Thickness.** A map holds surfaces; the march and the search take whatever lies within a thickness behind one. So behind each upper
+  edge of a thing a wall of images is written: the points behind the edge's pixel along its view ray, as deep as the search's thickness
+  (up to 192 pixels). A small thing (`shadeSsrhSmall`) gets none.
+- **Joined pixels.** On a surface seen at a grazing angle the images of two adjacent pixels lie tens of pixels apart. The stretch
+  between them is filled (up to 48 pixels) where the two are one surface, or lie in one plane with a third. In the offline bench a
+  stone slope's missed pixels went from 1.33 % to 0.42 %.
+- **The picture's edge.** A reflected ray that leaves the picture through a side or the top (the top corners) would mirror what the
+  picture does not show, so the map is empty there; the search goes on against the edge's pixels, stretched outward. The fragment does
+  that itself (`shadeMirrorEdge`): every pixel of the edge's column the ray passes, with the search's thickness rule. The second kernel
+  writes that column's nearest and furthest depth per 16 pixels and its nearest per 128, so the walk skips what the ray cannot meet;
+  it looks into at most 16 of the 16s (kelp along the edge: 33.1 ms so, 33.8 without the limit, the picture the same to 0.02 % of
+  its pixels; 30.5 with nothing past the edge, which leaves the corners without a reflection).
+- **Where on the edge the colour is read.** A few pixels of that column are drawn out over hundreds of the reflection's, so the place
+  shows: on one surface, where the ray passes the line between the depths of the two pixels around the crossing (as the search puts a
+  hit between its two reads); at a silhouette, the met pixel's centre.
+
+Tried and dropped, with what was measured (the stone slope's top right corner, which mirrors a lit ledge a dozen pixels high in the
+picture's last column; "changing" = by more than 8 levels from one game frame to the next, still camera, in the top right block of an
+8 x 4 grid; the march 0.48 % of its pixels, the search 0.22 %, the map as it is 0.44 %):
+
+- The edge's column written into the map as sheets past the sides and the top: 3.3 % changing. A sheet stretched from one row of
+  pixels moves by many pixels when the frame's jitter moves that row's depth.
+- The search called after the map found nothing, whole or only for the ray's part past the edge: the right picture, but a second call
+  in the fragment function costs 1.3 to 1.8 ms wherever the surface shows, taken or not, and 2.4 to 3.3 ms more in the corners.
+- 12 samples along the ray past the edge, or one row in three: stripes over a flight of steps, whose rows are met and missed in turn.
+- The colour at the met pixel's centre always: 0.79 % changing, a quarter of them by more than 32, and a seam two pixels high between
+  two lit faces drawn as a thin dark line around every patch of their reflection. At the place within the pixel where the ray's depth
+  reaches the pixel's (the pixel's border for a thing met from behind): no lines, 1.42 % changing, whole patches together. A filter
+  of 3 pixels either way on top of that: 2.29 %. The mean of 5 pixels along the edge: dim, banded patches. Their median: kelp's
+  leaves go with the seam (the right 5 % of the kelp picture 0.99 from the march's, against 0.73).
+- The search's other rule past the edge, a thing met only where the ray goes from in front to behind: kelp then needs far more rows
+  than the 16 x 16, its reflections cut short (2.2 from the march's).
+
+GPU ms per frame, M1 Max, 3840x2036 native, Distant Horizons, still camera, ticks frozen, 4 s phases, three of each alternated in a
+run (medians):
+
+| | no reflection | `ssrBelow` 0 | `mirror` 0 | `mirror` 1 |
+|---|---|---|---|---|
+| sea floor in kelp, looking up | 21.5 | 53.5 | 33.1 | 33.2 |
+| stone slope | 20.6 | 36.3 | 30.5 | 29.0 |
+| close under the surface, open sea | 20.6 | 27.3 | 28.2 | 26.3 |
+| a slope, looking 60 degrees up | 16.5 | 22.7 | 22.0 | 21.3 |
+| close under the surface in kelp | | 30.6 | 28.9 | 27.0 |
+| close under the surface beside a slope, grazing | | 28.5 | 30.2 | 29.3 |
+
+With the key at 0 the build is 0.3 to 0.4 ms slower under water than one without this code (the cold call's place in the fragment
+function): kelp 32.93 / 32.92 against 32.58 / 32.54, close under the surface 27.97 / 28.02 against 27.71 / 27.68, the two jars in
+mirrored order. From above the surface nothing: 41.64 / 41.83 against 41.70 / 41.78.
+
+Flicker, the share of the picture's pixels changing by more than 8 levels from one game frame to the next (march / search / map):
+the stone slope 0.023 / 0.014 / 0.035 %, the kelp 0.006 / 0.005 / 0.018 %. On three camera moves (swim, turn, rise; a common time
+grid) the mean change is 4.65 / 4.71 / 4.83, 10.30 / 10.38 / 10.62 and 5.39 / 5.44 / 5.64.
+
+The picture against the march's, mean difference in levels of 255 and the share of pixels differing by more than 16 (two shots of
+the march itself: 0.7 to 0.8, under 0.01 %), search then map: the stone slope 0.97, 0.34 % / 1.07, 0.39 %; the kelp 0.89, 0.24 % /
+1.13, 0.16 %; looking 60 degrees up 0.75, 0.02 % / 0.68, 0.03 %; close under the surface 0.92, 0.45 % / 0.91, 0.32 %.
+
+Close under the surface beside a slope, at a grazing view, a mirrored edge comes out in steps a pixel high and a few pixels from
+the march's place (the picture against the march's there: 1.55, of its pixels 0.39 % differing by more than 48 in a channel; the
+search 0.64, 0.06 %): every pixel of the reflection that meets one pixel of the map shows that pixel's one place. Tried: the ray's
+own point where it passes the line between the images under two steps, as the search places a hit. The steps went, dark streaks
+came across mirrored faces (2.54, 1.36 %; kelp from below 0.66 % against 0.05 %), so the map's own pixel stayed.
+
+Limits: the map holds one image per pixel, the nearest; it is made for the height of the water the camera is in, so a surface at
+another height, and a current's sloped top, keep the search (the fragment compares its own height); inside the picture, thin lines
+along mirrored stone edges shimmer more than the march's (one block of the slope picture 0.32 % changing against 0.09 %, a few
+hundred pixels, measured on an earlier build of the map).
+
+Metal's API and shader validation (`MTL_DEBUG_LAYER=1`, `MTL_SHADER_VALIDATION=1`) at four under-water poses: nothing from the two
+kernels or the fragment's reads of the map; the only lines are issue #206's (colour attachment 2 without a texture).
 
 ## Known issues / next
 

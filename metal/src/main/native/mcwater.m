@@ -28,6 +28,7 @@
 #import "mcmetal.h"
 
 const void *mc_shade_frame_bytes(void);
+int mc_shade_bind_compute(id<MTLComputeCommandEncoder> c); // mcshade.m: ShadeFrame at buffer(16) (ShadeLook 17, ShadeGpu 18)
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r); // mcshade.m: the shade globals (ShadeFrame at buffer(16)) on an encoder of our own
 
 typedef struct {
@@ -66,6 +67,13 @@ typedef struct {
 	id<MTLTexture> rh[2], dummyRh;
 	int rhCur, rhCaptured;
 	int dev; // (1.2.9 pricing, ShadeWater.frame: state.x as Java sends it) bit 0: no depth pyramid (-Dmcopt.shade.water.devNoPyr)
+	// (2026-12-25, mcopt.shade.water.mirror) the mirrored scene's depth map for the surface seen from below (water.metal
+	// shade_water_mirror: its layout), made after each copy while the camera is under water; fragment buffer(20). mirrorWant: the
+	// key as Java sent it this frame (far.z's 4096s, which only a capture that made the map puts back). dummyMirror: bound before.
+	id<MTLBuffer> mirror, dummyMirror;
+	id<MTLComputePipelineState> mirrorPso, mirrorClosePso;
+	int mirrorWant;
+	float farZ; // (far.z without them)
 } WaterState;
 
 // The one state mc_water_bind binds from (set by mc_water_new).
@@ -93,6 +101,8 @@ WaterState *mc_water_new(Ctx *ctx) {
 		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 		s->dummyRh = [ctx->device newTextureWithDescriptor:td];
 		s->dummyRh.label = @"mcopt shade water: no reflection history";
+		s->dummyMirror = [ctx->device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+		s->dummyMirror.label = @"mcopt shade water: no mirror map";
 		water = s;
 		return s;
 	}
@@ -119,6 +129,10 @@ void mc_water_free(WaterState *s) {
 	[s->rh[0] release];
 	[s->rh[1] release];
 	[s->dummyRh release];
+	[s->mirror release];
+	[s->dummyMirror release];
+	[s->mirrorPso release];
+	[s->mirrorClosePso release];
 	free(s);
 }
 
@@ -129,6 +143,13 @@ void mc_water_params(WaterState *s, const float *p) {
 	memcpy(&s->params, p, sizeof(WaterParams));
 	s->dev = (int) s->params.state[0];
 	s->params.state[0] = 0.0f;
+	s->mirrorWant = (int) s->params.far[2] >> 12;
+	s->params.far[2] -= 4096.0f * s->mirrorWant;
+	s->farZ = s->params.far[2];
+	if (s->mirrorWant == 3) { // (dev pricing: no reflection from below at all; no map either)
+		s->params.far[2] += 4096.0f * 3.0f;
+		s->mirrorWant = 0;
+	}
 	s->rhCur ^= 1;
 	s->params.rhist[1] = s->rhCaptured && s->rh[0] && s->rh[1] ? 1.0f : 0.0f;
 	s->params.rhist[2] = s->rhCur ? 1.0f : -1.0f;
@@ -227,6 +248,8 @@ void mc_water_bind(Enc *enc) {
 	[r setFragmentTexture:valid && s->pyr && s->pyrPso && s->pyr2Pso ? s->pyr : valid && s->hz && s->hzPso ? s->hz : s->dummyHz atIndex:21];
 	if (s->pyrPso && s->hzPso) [r setFragmentTexture:valid && s->hz ? s->hz : s->dummyHz atIndex:31]; // (dev: both marches)
 	[r setFragmentBytes:&s->params length:sizeof(WaterParams) atIndex:23];
+	// (read only while far.z says this frame's was made)
+	[r setFragmentBuffer:s->mirror ? s->mirror : s->dummyMirror offset:0 atIndex:20];
 	if (s->params.rhist[3] > 0.0f) { // (2026-11-06) the reflection history's code is compiled in (SHADE_WATER_RHIST)
 		int have = s->rh[0] && s->rh[1];
 		[r setFragmentTexture:have ? s->rh[s->rhCur ^ 1] : s->dummyColor atIndex:29];
@@ -420,6 +443,40 @@ int mc_water_capture(Enc *enc, WaterState *s) {
 				}];
 			}
 		}
+		// (2026-12-25, mcopt.shade.water.mirror) the mirrored scene's depth map, from the depth copy: cleared, every pixel under the
+		// surface's plane projected to its image's place, one-pixel holes closed
+		if (s->mirrorWant > 0 && s->mirrorPso && s->mirrorClosePso && mc_shade_frame_bytes() && s->params.state[1] > 0.0f && s->params.tune[1] > 0.0f) {
+			// (water.metal's layout: the images, their nearest per 8 x 8 and per 128 x 128, the picture's three edges)
+			NSUInteger longest = MAX(depth.width, depth.height);
+			NSUInteger words = depth.width * depth.height + ((depth.width + 7) / 8) * ((depth.height + 7) / 8) + ((depth.width + 127) / 128) * ((depth.height + 127) / 128)
+				+ 3 * (2 * ((longest + 15) / 16) + (longest + 127) / 128);
+			if (!s->mirror || s->mirror.length != words * 4) {
+				[s->mirror release];
+				s->mirror = [enc->ctx->device newBufferWithLength:words * 4 options:MTLResourceStorageModePrivate];
+				s->mirror.label = @"mcopt shade water: mirror map";
+			}
+			if (s->mirror) {
+				id<MTLBlitCommandEncoder> mb = [cb blitCommandEncoder];
+				mb.label = @"mcopt shade water: mirror map clear";
+				[mb fillBuffer:s->mirror range:NSMakeRange(0, words * 4) value:0xff];
+				[mb endEncoding];
+				id<MTLComputeCommandEncoder> mc = [cb computeCommandEncoder];
+				mc.label = @"mcopt shade water: mirror map";
+				float plane[4] = { s->params.state[1], fminf(s->params.tune[1], 28.0f), 0.0f, 0.0f };
+				MTLSize groups = MTLSizeMake((cw + 15) / 16, (ch + 15) / 16, 1), group = MTLSizeMake(16, 16, 1);
+				if (mc_shade_bind_compute(mc)) {
+					[mc setComputePipelineState:s->mirrorPso];
+					[mc setTexture:s->depth atIndex:0];
+					[mc setBytes:plane length:sizeof plane atIndex:0];
+					[mc setBuffer:s->mirror offset:0 atIndex:1];
+					[mc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+					[mc setComputePipelineState:s->mirrorClosePso];
+					[mc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+					s->params.far[2] = s->farZ + 4096.0f * s->mirrorWant;
+				}
+				[mc endEncoding];
+			}
+		}
 		// reopenBind copies WaterParams by value. Publish validity before it binds the scene, depth and GI textures.
 		s->params.state[0] = 1.0f;
 		mc_reopen_why = "after water copy";
@@ -435,6 +492,17 @@ void mc_water_set_hz(WaterState *s, id<MTLRenderPipelineState> pso) {
 	[pso retain];
 	[s->hzPso release];
 	s->hzPso = pso;
+}
+
+// (2026-12-25, mcopt.shade.water.mirror) the mirror map's kernels (ShadeRender compute pipeline handles: water.metal shade_water_mirror
+// and shade_water_mirror_close); retained. Without them no map is made and the surface seen from below keeps its search.
+void mc_water_set_mirror(WaterState *s, id<MTLComputePipelineState> pso, id<MTLComputePipelineState> close) {
+	[pso retain];
+	[close retain];
+	[s->mirrorPso release];
+	[s->mirrorClosePso release];
+	s->mirrorPso = pso;
+	s->mirrorClosePso = close;
 }
 
 // (candidate 8) the exact march's depth pyramid pipelines (water.metal shade_water_pyr_fs / _pyr2_fs into RG16Float); retained. With it set the

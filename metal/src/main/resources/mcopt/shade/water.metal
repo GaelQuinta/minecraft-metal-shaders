@@ -183,7 +183,10 @@ struct ShadeWaterParams {
 	               // tap per pixel), z (candidate 8, SHADE_WATER_PANO) the panorama's share off screen (mcopt.shade.water.reflPano, 1; 0 = none;
 	               // + 2 past the top of the screen too, mcopt.shade.water.reflTop),
 	               // w (1.2.8) the gain of the caustics' bright lines seen from above (mcopt.shade.water.causticGain; 1 = 1.2.7's)
-	float4 far;    // (1.2.9, water phase 2) x the far water's distance D (blocks, mcopt.shade.water.far; 0 = off), y its fade band (blocks)
+	float4 far;    // (1.2.9, water phase 2) x the far water's distance D (blocks, mcopt.shade.water.far; 0 = off), y its fade band (blocks),
+	               // z devSsr (0..7) + 8 x mcopt.shade.water.ssrBelow (shadeSsrBelow's samples per pixel) + 4096 x mcopt.shade.water.mirror
+	               // where this frame's mirror map was made (mcwater.m sets it; shadeWaterMirror),
+	               // w 1 when the baked swell is this frame's (mcwater.m)
 	float4 drift;  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance downstream (blocks), y the next layer's further on, z / w their weights (w > 0 only in the fade)
 };
 
@@ -256,6 +259,14 @@ static half shadeWaterShadowFar(depth2d_array<float> map, sampler cmp, constant 
 #else
 #define SHADE_RH_PARAMS
 #define SHADE_RH_ARGS
+#endif
+// (2026-12-25) the mirrored scene's depth map for the surface seen from below (shadeWaterMirror; fragment buffer(20), mcwater.m)
+#ifdef SHADE_SSR_HIER
+#define SHADE_MIRROR_PARAMS , const device uint *mirrorMap
+#define SHADE_MIRROR_ARGS , mirrorMap
+#else
+#define SHADE_MIRROR_PARAMS
+#define SHADE_MIRROR_ARGS
 #endif
 
 constexpr sampler shadeWaterLinear(filter::linear, address::clamp_to_edge, coord::normalized);
@@ -2021,7 +2032,7 @@ static float4 shadeSsrT(float3 p0, float3 r, float2 pixel, float maxDist, float 
 	bool endOwn = false;
 	bool ownOk = shadeSsrSegment(p0Own, rOwn, maxDist, f, so, dso, endOwn);
 #ifndef SHADE_PRICE_NOMARCH // (pricing, -Dmcopt.shade.leanDev=SHADE_PRICE_...: in-session A/B of the exact march's parts)
-	// (1.2.9 pricing, ShadeWaterParams.far.z = -Dmcopt.shade.water.devSsr, live: 1 no march, 2 only the 128-pixel level, 3 no resolve
+	// (1.2.9 pricing, the low 3 bits of ShadeWaterParams.far.z = -Dmcopt.shade.water.devSsr, live: 1 no march, 2 only the 128-pixel level, 3 no resolve
 	// or panorama after the march, 4 no panorama)
 	if (dev == 1) seg = false;
 	if (seg) hit = shadeSsrTraceQuadOwn(s0, ds, so, dso, ownOk, endOwn, yFloor, int(q.x & 1u) + 2 * int(q.y & 1u), f, depth, hz, dev == 2);
@@ -2987,7 +2998,7 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #else
 	if (fq > 0.022 && wp.tune.y > 0.0 && !SHADE_WDEV_IS(f, SHADE_WDEV_NO_SSR)) { // (1.1) tune.y 0: the player turned screen reflections off
 #endif
-		ssrHit = shadeSsrT(w.p + n * 0.02, rr, w.pixel, wp.tune.y, w.exposure, w.prevExposure, f, w.look, scene, depth, prev, hz, tHit, wp.mirror.y, top ? wp.mirror.z : 0.0, w.res, int(wp.far.z), true, dcRr);
+		ssrHit = shadeSsrT(w.p + n * 0.02, rr, w.pixel, wp.tune.y, w.exposure, w.prevExposure, f, w.look, scene, depth, prev, hz, tHit, wp.mirror.y, top ? wp.mirror.z : 0.0, w.res, int(wp.far.z) & 7, true, dcRr);
 		ssrW = ssrHit.a * smoothstep(0.022, 0.03, fq);
 	}
 #endif
@@ -3448,6 +3459,569 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	return color;
 }
 
+#ifdef SHADE_SSR_HIER
+// (shadeSsrBelow's reads along a pixel's own ray: ao + dox t on screen, ray.x + ray.y t in depth)
+static inline float shadeSsrBelowAt(float t, float2 ao, float2 dox, float2 top, depth2d<float> depth) {
+	return depth.read(uint2(clamp(ao + dox * t, float2(0.0), top)));
+}
+// k halvings of the crossing between t.x (in front) and t.y (behind); z the depths read there, < 0 where none was yet
+static inline void shadeSsrBelowHalve(thread float2 &t, thread float2 &z, int k, float2 ray, float zFg, float2 ao, float2 dox, float2 top, depth2d<float> depth) {
+	for (int i = 0; i < k; i++) {
+		float m = 0.5 * (t.x + t.y), zm = shadeSsrBelowAt(m, ao, dox, top, depth);
+		if (zm > 0.0 && zm <= zFg && ray.x + ray.y * m <= zm) { t.y = m; z.y = zm; } else { t.x = m; z.x = zm; }
+	}
+}
+// What a pixel's own ray (so + dso t) meets from the quad's crossing on (best, inv: shadeSsrBelow), and its weight. Where its own ray has
+// no crossing there, passed too far behind the thing, or only behind a small one (shadeSsrhSmall: a particle, a dropped item, drawn as a
+// streak otherwise), it goes on along the ray, as shadeSsrhPast does: dropped at once, the lanes of one quad alternated along a grazed
+// surface, a fine comb over mirrored edges. A call (SHADE_COLD): open water, whose rays meet nothing, does not pay for it.
+static SHADE_COLD float4 shadeSsrBelowHit(float best, float inv, float3 so, float3 dso, bool end, float zFg, float exposure, constant ShadeFrame &f,
+                                          texture2d<half> scene, depth2d<float> depth) {
+	float2 tex = float2(depth.get_width(), depth.get_height()), size = shadeWaterRenderSize(f, tex), top = size - 1.0;
+	float A = f.proj[2][2], B = f.proj[3][2];
+	float2 ao = (so.xy * 0.5 + 0.5) * size, dox = dso.xy * 0.5 * size, ray = float2(so.z, dso.z);
+	float2 ts = float2(max(best - inv, 0.0), best), z = -1.0; // x in front, y behind
+	ts *= 0.35 + 0.65 * ts;
+	shadeSsrBelowHalve(ts, z, 4, ray, zFg, ao, dox, top, depth);
+	if (z.y < 0.0) z.y = shadeSsrBelowAt(ts.y, ao, dox, top, depth);
+	bool met = z.y > 0.0 && z.y <= zFg && ray.x + ray.y * ts.y <= z.y;
+	float u = best, st = inv;
+	for (int i = 0;;) {
+		float3 sh = so + dso * ts.y;
+		float2 at = clamp(ao + dox * ts.y, float2(0.0), top);
+		float wh = B / max(z.y + A, 1e-7), wr = B / max(sh.z + A, 1e-7), thick = min(float(SHADE_SSRH_THICK), 0.25 * wh + 0.15) + 0.03 * wh;
+		bool taken = met && wr - wh < thick;
+#ifdef SHADE_SSRH_THIN
+		if (taken && wh < SHADE_SSRH_THIN_W && wr - wh > 0.1 + 0.015 * wh)
+			taken = !shadeSsrhSmall(depth, at, dox / max(length(dox), 1e-6), wh, 0.5 * size.y * abs(f.proj[1][1]), top, A, B);
+#endif
+		if (!taken) { // on to the next place where the ray goes from in front to behind
+			bool front = !met;
+			met = false;
+			for (; i < 24 && u < 1.0 && !met; i++) {
+				u = min(u + st, 1.0);
+				st *= 1.12;
+				float t = u * (0.35 + 0.65 * u), zt = shadeSsrBelowAt(t, ao, dox, top, depth);
+				bool behind = zt > 0.0 && zt <= zFg && ray.x + ray.y * t <= zt;
+				met = behind && front;
+				front = !behind;
+				ts = float2(ts.y, t);
+				z = float2(z.y, zt);
+			}
+			if (!met) return 0.0;
+			shadeSsrBelowHalve(ts, z, 3, ray, zFg, ao, dox, top, depth);
+			continue;
+		}
+		// (the exact march's fades: toward the screen's bottom, past its sides and top, far behind what it hit, toward the ray's far end)
+		float off = max(abs(sh.x) - 1.0, 0.0), offT = max(sh.y - 1.0, 0.0), side = saturate(off / SHADE_SSR_SIDE);
+		float fade = smoothstep(0.0, 0.07, sh.y * 0.5 + 0.5) * mix(1.0, SHADE_SSR_SIDE_END, side * side) * (1.0 - smoothstep(0.0, SHADE_SSR_TOP, offT));
+		fade *= mix(1.0, saturate((wh / max(wr, 1e-3) - 0.72) * 5.0), saturate(max(off, offT) * 20.0));
+		fade *= 1.0 - smoothstep(0.6, 1.0, (wr - wh) / thick);
+		if (!end) fade *= 1.0 - smoothstep(0.85, 1.0, wr / max(B / max(so.z + dso.z + A, 1e-7), 1e-3));
+		// one surface on both sides of the crossing: its place between the two reads, and a filtered colour. Else a silhouette: the texel.
+		if (z.x < 0.0) z.x = shadeSsrBelowAt(ts.x, ao, dox, top, depth);
+		if (z.x > 0.0 && abs(B / max(z.x + A, 1e-7) - wh) < thick) {
+			float dA = ray.x + ray.y * ts.x - z.x, dB = z.y - sh.z;
+			at = clamp(ao + dox * mix(ts.y, ts.x, saturate(dB / max(dA + dB, 1e-12))), float2(0.5), size - 0.5);
+			return float4(shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, at / tex).rgb, exposure), fade);
+		}
+		return float4(shadeWaterSceneRadiance(scene.read(uint2(at)).rgb, exposure), fade);
+	}
+}
+
+// (2026-12-25) The mirrored water below, seen from under the surface: a short search on screen instead of the exact march. In kelp
+// nearly every interval of the depth pyramid holds something, so the march spent its whole budget in every pixel (at 3840x2036 on an
+// M1 Max a frame of 53 ms, 33 with this). The quad shares the search: 4 n samples of the depth copy along its mean ray, n in each pixel, closer
+// together near the surface. Then every pixel looks for the crossing on its own ray (shadeSsrBelowHit).
+// Two rules keep it steady and in the right colour: the samples' offset is fixed (one per frame made the hits blink), and at a
+// silhouette the colour is the hit's own texel (a filtered read mixes in the water behind).
+// Called in quad-uniform control flow, like shadeSsrT.
+static float4 shadeSsrBelow(float3 p0, float3 r, float2 pixel, float maxDist, float exposure, int n, constant ShadeFrame &f, texture2d<half> scene,
+                            depth2d<float> depth) {
+	float2 tex = float2(depth.get_width(), depth.get_height()), size = shadeWaterRenderSize(f, tex), top = size - 1.0;
+	float A = f.proj[2][2], B = f.proj[3][2];
+	float3 s0 = 0.0, ds = 0.0, so = 0.0, dso = 0.0;
+	bool endQ = false, end = false;
+	bool seg = shadeSsrSegment(shadeQuadSum(p0) * 0.25, normalize(shadeQuadSum(r)), maxDist, f, s0, ds, endQ);
+	bool ok = shadeSsrSegment(p0, r, maxDist, f, so, dso, end);
+	uint2 q = uint2(pixel);
+	int c = int(q.x & 1u) + 2 * int(q.y & 1u);
+	float2 a = (s0.xy * 0.5 + 0.5) * size, d = ds.xy * 0.5 * size;
+	n = clamp(int(ceil(length(d) * 0.0625)), 4, max(n, 4)); // (a ray short on screen, toward the horizon: no more than a sample every 4 pixels)
+	float jit = shadeNoise(floor(pixel * 0.5), 0), inv = 0.25 / float(n);
+	// (nothing nearer than the water's own point stands in for a reflection: zFg)
+	float wStart = B / max(s0.z + A, 1e-7), zFg = ds.z <= 0.0 ? (B / max(wStart - 0.15, 0.05) - A) : 2.0;
+	float best = 9.0; // the first sample behind something
+	for (int m = 0; m < n; m++) {
+		float u = (float(4 * m + c) + jit) * inv, t = u * (0.35 + 0.65 * u), tb = max(u - inv, 0.0);
+		tb *= 0.35 + 0.65 * tb;
+		float z = depth.read(uint2(clamp(a + d * t, float2(0.0), top))), zr = s0.z + ds.z * t;
+		float wh = B / max(z + A, 1e-7), wr = B / max(zr + A, 1e-7), stepW = abs(wr - B / max(s0.z + ds.z * tb + A, 1e-7));
+		bool hit = seg && z > 0.0 && z <= zFg && zr <= z && wr - wh < min(float(SHADE_SSRH_THICK), 0.25 * wh + 0.15) + 0.03 * wh + stepW;
+		best = min(best, hit ? u : 9.0);
+	}
+	best = shadeQuadMin(best);
+	if (best > 1.0 || !ok) return 0.0;
+	return shadeSsrBelowHit(best, inv, so, dso, end, zFg, exposure, f, scene, depth);
+}
+#endif
+
+#ifdef SHADE_SSR_HIER
+// ---- the surface seen from below as a plane mirror (mcopt.shade.water.mirror) ------------------------------------------------
+// (2026-12-25) From below the surface is one flat plane, and what a plane mirrors needs no search: a thing's image is the thing
+// itself, as far above the plane as it lies below. So once a frame (mcwater.m, after the copies) every pixel of the depth copy under
+// the plane is projected to where its image falls on screen (shade_water_mirror) and the nearest image's view depth is kept per
+// pixel: the mirrored scene's own depth buffer, in a buffer of words (several pixels land in one: atomic min). A water pixel then
+// follows its mirrored ray across that map and not its reflected ray across the scene (shadeWaterMirror): flat water reads its own
+// pixel, a ripple's tilt moves the ray a few pixels from there, where the search on screen crosses hundreds.
+// The search treats what the copy shows as thick (shadeSsrBelowHit's thick: a ray that passes behind a thing within it still meets
+// it), and the picture needs that: it is what fills a mirrored flight of steps, whose treads the eye below cannot see, and what
+// makes mirrored kelp more than a few threads. The map holds the same: behind each upper edge a wall, the images of the points
+// behind that pixel as deep as the thing is thick (shadeMirrorWall).
+// What the map cannot hold is what the picture does not show: a reflected ray that leaves the picture through a side or the top
+// (the top corners' rays) goes on against the edge's pixels, as the search does (shadeMirrorEdge).
+//
+// The map (fragment buffer(20)): width x height words of the depth copy's texture, row by row, then ((width + 7) / 8) x
+// ((height + 7) / 8) words, the nearest image of each 8 x 8 pixels, then ((width + 127) / 128) x ((height + 127) / 128), the
+// nearest of each 128 x 128 (open water, which mirrors nothing, asks those and is done). A word: the image's view depth (clip w) as
+// float bits (positive floats order as their bits do), 0xffffffff none. Bit 0 set: filled in by shade_water_mirror_close.
+// Then the picture's edges (shadeMirrorEdge), not images but the depth copy's own left column, right column and top row
+// (shadeMirrorEdgeAt): for every 16 pixels along it the nearest view depth and, inverted, the furthest (so a minimum too), then
+// for every 128 the nearest.
+struct ShadeWaterMirrorBuild {
+	float4 plane; // x the surface's height (camera-relative y: ShadeWaterParams.state.y), y the farthest mirrored distance (blocks)
+};
+
+// The mirror image of the depth copy's pixel px (depth z): xy where it falls (pixels), z its view depth. z < 0: none (the sky, a
+// thing above the plane, one further along the mirrored ray than far, an image behind the eye).
+static inline float3 shadeMirrorImage(float2 px, float z, float2 size, float h, float far, float3 eye, constant ShadeFrame &f) {
+	if (z <= 0.0) return float3(0.0, 0.0, -1.0);
+	float4 q = f.invViewProj * float4(px / size * 2.0 - 1.0, z, 1.0);
+	float3 x = q.xyz / q.w;
+	if (x.y > h - 0.02) return float3(0.0, 0.0, -1.0);
+	float3 m = float3(x.x, 2.0 * h - x.y, x.z);
+	float4 c = f.viewProj * float4(m, 1.0);
+	// (the eye's ray to the image crosses the plane a share k of the way: the rest is the mirrored ray's length)
+	float k = (h - eye.y) / max(m.y - eye.y, 1e-4);
+	if (c.w <= 0.05 || length(m - eye) * (1.0 - k) > far) return float3(0.0, 0.0, -1.0);
+	return float3((c.xy / c.w * 0.5 + 0.5) * size, c.w);
+}
+
+static inline void shadeMirrorPut(device atomic_uint *map, float2 t, float w, float2 size, uint2 dim) {
+	if (t.x < 0.0 || t.y < 0.0 || t.x >= size.x || t.y >= size.y) return;
+	uint2 q = uint2(t);
+	uint v = as_type<uint>(w) & ~1u;
+	atomic_fetch_min_explicit(&map[q.y * dim.x + q.x], v, memory_order_relaxed);
+	atomic_fetch_min_explicit(&map[dim.x * dim.y + (q.y >> 3u) * ((dim.x + 7u) >> 3u) + (q.x >> 3u)], v, memory_order_relaxed);
+}
+
+// (the search's thickness of a thing at view depth w: shadeSsrBelowHit's thick)
+static inline float shadeMirrorThick(float w) { return min(float(SHADE_SSRH_THICK), 0.25 * w + 0.15) + 0.03 * w; }
+
+// (the map's words of an edge of the picture, 0 left, 1 right, 2 top: a pair for every 16 pixels along it, then one for every 128)
+static inline uint shadeMirrorEdgeAt(uint2 dim, uint edge) {
+	uint m = max(dim.x, dim.y);
+	return dim.x * dim.y + ((dim.x + 7u) >> 3u) * ((dim.y + 7u) >> 3u) + ((dim.x + 127u) >> 7u) * ((dim.y + 127u) >> 7u)
+		+ edge * (2u * ((m + 15u) >> 4u) + ((m + 127u) >> 7u));
+}
+static inline void shadeMirrorEdgePut(device atomic_uint *map, uint2 dim, uint edge, uint v, uint bits) {
+	uint at = shadeMirrorEdgeAt(dim, edge), b = at + 2u * (v >> 4u);
+	atomic_fetch_min_explicit(&map[b], bits, memory_order_relaxed);
+	atomic_fetch_min_explicit(&map[b + 1u], ~bits, memory_order_relaxed);
+	atomic_fetch_min_explicit(&map[at + 2u * ((max(dim.x, dim.y) + 15u) >> 4u) + (v >> 7u)], bits, memory_order_relaxed);
+}
+
+// A wall: the pixel px (depth z, image a) is the upper edge of a thing, what the copy shows beyond it lies gap further off. The
+// images of the points behind the pixel on its own view ray, as deep as the thing is thick or as far as that neighbour, at most
+// 192 pixels of them.
+static inline void shadeMirrorWall(device atomic_uint *map, float2 px, float z, float3 a, float gap, float2 size, uint2 dim, float h, float far, float3 eye,
+                                   constant ShadeFrame &f) {
+	float A = f.proj[2][2], B = f.proj[3][2], wn = B / (z + A), s = min(gap, shadeMirrorThick(wn));
+	float4 q = f.invViewProj * float4(px / size * 2.0 - 1.0, z, 1.0);
+	float y = q.y / q.w;
+	if (y > eye.y + 1e-3) s = min(s, wn * ((h - 0.02 - eye.y) / (y - eye.y) - 1.0)); // (not above the plane)
+	if (s < 0.02) return;
+	float3 b = shadeMirrorImage(px, B / (wn + s) - A, size, h, far, eye, f);
+	for (int i = 0; i < 3 && b.z < 0.0; i++) { // (past the mirror's reach: the nearer part)
+		s *= 0.5;
+		b = shadeMirrorImage(px, B / (wn + s) - A, size, h, far, eye, f);
+	}
+	if (b.z < 0.0) return;
+	float2 dd = b.xy - a.xy;
+	int full = int(ceil(max(abs(dd.x), abs(dd.y)))), n = min(full, 192);
+	for (int i = 1; i <= n; i++) {
+		float t = float(i) / float(full);
+		shadeMirrorPut(map, a.xy + dd * t, 1.0 / mix(1.0 / a.z, 1.0 / b.z, t), size, dim);
+	}
+}
+
+// (the depth copy at pixel v, the edge's pixel past it)
+static inline float shadeMirrorDepth(depth2d<float> depth, int2 v, int2 top) { return depth.read(uint2(clamp(v, int2(0), top))); }
+
+// Each pixel of the depth copy to its image's place, with its wall where it is an upper edge. The image lies up the screen line
+// toward the point straight above the eye, and a ray mirrored down behind a thing crosses the view ray of its upper edge first:
+// only a pixel whose neighbour that way is further off needs a wall (on a slanted line the neighbour on the side it leans to
+// counts too). A small thing (a particle, a dropped item: shadeSsrhSmall) gets none, as in the search: it would be a streak.
+// An upward face seen at a low angle is mirrored at a steeper one: its image is taller than the face on screen, and single points
+// would leave rows of holes. So a pixel also fills the way to the image of the next pixel along the axis the image moved most,
+// up to 48 pixels, where the two are no silhouette (one thing, or two that touch: a step's tread one pixel thin and its riser)
+// or lie on one flat surface (depth is linear across the screen on a plane: three pixels in a row on one line, on either side).
+kernel void shade_water_mirror(depth2d<float> depth [[texture(0)]], constant ShadeFrame &f [[buffer(16)]], constant ShadeWaterMirrorBuild &u [[buffer(0)]],
+                               device atomic_uint *map [[buffer(1)]], uint2 q [[thread_position_in_grid]]) {
+	uint2 dim = uint2(depth.get_width(), depth.get_height());
+	float2 size = shadeWaterRenderSize(f, float2(dim));
+	int2 top = int2(size) - 1, v = int2(q);
+	if (v.x > top.x || v.y > top.y) return;
+	float A = f.proj[2][2], B = f.proj[3][2];
+	float3 eye = shadeEye(f.invViewProj);
+	float z = depth.read(q);
+	float2 px = float2(q) + 0.5;
+	float3 a = shadeMirrorImage(px, z, size, u.plane.x, u.plane.y, eye, f);
+	if (a.z < 0.0) return;
+	shadeMirrorPut(map, a.xy, a.z, size, dim);
+	float w1 = B / (z + A);
+	float2 d = a.xy - px;
+	bool vertical = abs(d.y) >= abs(d.x);
+	int2 up = vertical ? int2(0, d.y > 0.0 ? 1 : -1) : int2(d.x > 0.0 ? 1 : -1, 0);
+	float zu = shadeMirrorDepth(depth, v + up, top);
+	float gap = (zu > 0.0 ? B / (zu + A) : 1e9) - w1;
+	if (min(abs(d.x), abs(d.y)) > 0.35 * max(abs(d.x), abs(d.y))) {
+		float zl = shadeMirrorDepth(depth, v + (vertical ? int2(d.x > 0.0 ? 1 : -1, 0) : int2(0, d.y > 0.0 ? 1 : -1)), top);
+		gap = max(gap, (zl > 0.0 ? B / (zl + A) : 1e9) - w1);
+	}
+	if (gap > 0.05 + 0.03 * w1) {
+#ifdef SHADE_SSRH_THIN
+		if (w1 >= SHADE_SSRH_THIN_W || !shadeSsrhSmall(depth, px, d / max(length(d), 1e-6), w1, 0.5 * size.y * abs(f.proj[1][1]), float2(top), A, B))
+#endif
+		shadeMirrorWall(map, px, z, a, gap, size, dim, u.plane.x, u.plane.y, eye, f);
+	}
+	int2 e = vertical ? int2(0, 1) : int2(1, 0), v2 = v + e;
+	if (v2.x > top.x || v2.y > top.y) return;
+	float z2 = depth.read(uint2(v2));
+	float3 b = shadeMirrorImage(float2(v2) + 0.5, z2, size, u.plane.x, u.plane.y, eye, f);
+	if (b.z < 0.0) return;
+	float2 dd = b.xy - a.xy;
+	int n = int(ceil(max(abs(dd.x), abs(dd.y))));
+	if (n <= 1 || n > 48) return;
+	float w2 = B / (z2 + A);
+	if (abs(w2 - w1) > 0.05 + 0.03 * min(w1, w2)) { // (a silhouette, unless both lie on one plane seen at a low angle)
+		float zm = shadeMirrorDepth(depth, v - e, top), z3 = shadeMirrorDepth(depth, v2 + e, top);
+		float tol = 0.2 * abs(z2 - z) + 2e-4 * z;
+		if (abs(zm - 2.0 * z + z2) > tol && abs(z - 2.0 * z2 + z3) > tol) return;
+	}
+	for (int i = 1; i < n; i++) {
+		float t = float(i) / float(n);
+		shadeMirrorPut(map, a.xy + dd * t, mix(a.z, b.z, t), size, dim);
+	}
+}
+
+// One-pixel holes: an empty pixel between two images (left and right, or above and below) takes the nearer. Only what
+// shade_water_mirror wrote counts as a neighbour (bit 0 clear), so the result does not depend on the order the pixels are done in.
+// And the nearest image of each 128 x 128 pixels, from those of its 8 x 8 cells (one thread of each), and the edges' words.
+kernel void shade_water_mirror_close(depth2d<float> depth [[texture(0)]], constant ShadeFrame &f [[buffer(16)]], device atomic_uint *map [[buffer(1)]],
+                                     uint2 q [[thread_position_in_grid]]) {
+	uint2 dim = uint2(depth.get_width(), depth.get_height());
+	float2 size = shadeWaterRenderSize(f, float2(dim));
+	if (q.x >= dim.x || q.y >= dim.y) return;
+	uint cw = (dim.x + 7u) >> 3u, coarse = dim.x * dim.y, far = coarse + cw * ((dim.y + 7u) >> 3u) + (q.y >> 7u) * ((dim.x + 127u) >> 7u) + (q.x >> 7u);
+	if (((q.x | q.y) & 7u) == 0u) {
+		uint c = atomic_load_explicit(&map[coarse + (q.y >> 3u) * cw + (q.x >> 3u)], memory_order_relaxed);
+		if (c != 0xffffffffu) atomic_fetch_min_explicit(&map[far], c, memory_order_relaxed);
+	}
+	int2 lp = int2(size) - 1;
+	if (int(q.x) <= lp.x && int(q.y) <= lp.y && (q.x == 0u || int(q.x) == lp.x || int(q.y) == lp.y)) {
+		float z = depth.read(q);
+		if (z > 0.0) {
+			uint bits = as_type<uint>(f.proj[3][2] / (z + f.proj[2][2]));
+			if (q.x == 0u) shadeMirrorEdgePut(map, dim, 0u, q.y, bits);
+			if (int(q.x) == lp.x) shadeMirrorEdgePut(map, dim, 1u, q.y, bits);
+			if (int(q.y) == lp.y) shadeMirrorEdgePut(map, dim, 2u, q.x, bits);
+		}
+	}
+	if (q.x < 1u || q.y < 1u || float(q.x) + 1.0 >= size.x || float(q.y) + 1.0 >= size.y) return;
+	uint i = q.y * dim.x + q.x;
+	if (atomic_load_explicit(&map[i], memory_order_relaxed) != 0xffffffffu) return;
+	uint a = atomic_load_explicit(&map[i - 1u], memory_order_relaxed), b = atomic_load_explicit(&map[i + 1u], memory_order_relaxed);
+	uint v = 0xffffffffu;
+	if (((a | b) & 1u) == 0u) v = min(a, b);
+	else {
+		a = atomic_load_explicit(&map[i - dim.x], memory_order_relaxed);
+		b = atomic_load_explicit(&map[i + dim.x], memory_order_relaxed);
+		if (((a | b) & 1u) == 0u) v = min(a, b);
+	}
+	if (v == 0xffffffffu) return;
+	atomic_store_explicit(&map[i], v | 1u, memory_order_relaxed);
+	atomic_fetch_min_explicit(&map[coarse + (q.y >> 3u) * cw + (q.x >> 3u)], v, memory_order_relaxed);
+	atomic_fetch_min_explicit(&map[far], v, memory_order_relaxed);
+}
+
+// (the map's word at pixel t as a view depth, < 0 none; the nearest image of the 8 x 8 pixels of cell c, 1e30 none; of the 128 x 128)
+static inline float shadeMirrorRead(const device uint *map, float2 t, float2 size, uint2 dim) {
+	if (t.x < 0.0 || t.y < 0.0 || t.x >= size.x || t.y >= size.y) return -1.0;
+	uint v = map[uint(t.y) * dim.x + uint(t.x)];
+	return v == 0xffffffffu ? -1.0 : as_type<float>(v);
+}
+static inline float shadeMirrorNear(const device uint *map, int2 c, uint2 dim) {
+	int2 cells = int2((dim + 7u) >> 3u);
+	if (c.x < 0 || c.y < 0 || c.x >= cells.x || c.y >= cells.y) return 1e30;
+	uint v = map[dim.x * dim.y + uint(c.y * cells.x + c.x)];
+	return v == 0xffffffffu ? 1e30 : as_type<float>(v);
+}
+static inline float shadeMirrorNearFar(const device uint *map, int2 c, uint2 dim) {
+	int2 cells = int2((dim + 127u) >> 7u);
+	if (c.x < 0 || c.y < 0 || c.x >= cells.x || c.y >= cells.y) return 1e30;
+	uint v = map[dim.x * dim.y + ((dim.x + 7u) >> 3u) * ((dim.y + 7u) >> 3u) + uint(c.y * cells.x + c.x)];
+	return v == 0xffffffffu ? 1e30 : as_type<float>(v);
+}
+
+#ifdef SHADE_SSR_EDGE
+// The part of the reflected ray (from p0 along r, maxDist blocks) past the picture's sides or top, where the search goes on against
+// the edge's pixels, stretched outward (SHADE_SSR_SIDE, SHADE_SSR_TOP). The map cannot hold that: its sheets are thin, and one
+// stretched from a single row of pixels moves by many pixels when the frame's jitter moves that row's depth (tried: 3.3 % of such
+// a corner's pixels changed from one frame to the next; the search, which takes whatever lies within a thickness, 0.2 %).
+// Past a side there is one column of pixels to meet, the same whatever the ray's x: so the ray is taken a row of it at a time
+// (past the top: a column of the top row), with the search's rule, a thing met where the ray's depths across that row reach into
+// its thickness. Every row it crosses and none left out (a steep ray crosses most of the column): samples along the ray, and one
+// row in three too, gave stripes over a flight of steps, whose rows are met or missed in turn. The map's words of that edge say
+// which 128 and which 16 rows hold nothing the ray could meet; it looks into at most 16 of those 16s (kelp along the edge: 33.1
+// ms a frame so, 33.8 without that limit, the picture the same to 0.02 % of its pixels; 30.5 with nothing past the edge).
+// (The search's own call after the map's is no way either: 1.3-1.8 ms a frame wherever the surface shows, 4K on an M1 Max, the
+// second call's live values in the fragment function.) Returns the share of the ray's length to what it met, cs the ray's place
+// there (clip xy and w) and own the place on the edge whose colour it takes; < 0 none, or the ray does not leave that way.
+// That place: a few pixels of the edge's column are drawn out over hundreds of the reflection's, so where within them the colour
+// is read shows. On one surface it is where the ray passes the line between the depths of the two pixels around the crossing
+// (the search's "between its two reads"); at a silhouette the met pixel's centre, the next pixel being another thing's.
+// Measured at the slope pose (docs/dev/WATER.md), the share of the top right block's pixels that change by more than 8 from one
+// frame to the next, still camera: 0.44 % so (the march 0.48, the search 0.22); 0.79 % at the pixel's centre always, where a
+// seam two pixels high between two lit faces was also drawn as a thin dark line around every patch of their reflection; 1.42 %
+// at the place within the pixel where the ray's depth reaches the pixel's (the pixel's border for a thing met from behind: whole
+// patches changed together); 2.29 % with the colour taken over 3 pixels either way on top of that. (Also tried against the thin
+// lines, 2026-12-25: the mean of five pixels along the edge dimmed the patches and banded them; their median took kelp's leaves
+// with the seam, the right 5 % of the kelp picture 0.99 from the march's against 0.73, and was less steady; the search's other
+// rule, a thing met only where the ray goes from in front to behind, needs far more rows in kelp than the 16 x 16, its
+// reflections cut short, 2.2 from the march's, and the lines stayed.) (The lines the images move along meet above the eye: these
+// are the picture's top corners.)
+static float shadeMirrorEdge(float3 p0, float3 r, float maxDist, constant ShadeFrame &f, depth2d<float> depth, const device uint *map, float2 size,
+                             thread float4 &cs, thread float2 &own) {
+	uint2 dim = uint2(depth.get_width(), depth.get_height());
+	float A = f.proj[2][2], B = f.proj[3][2];
+	float4 a = f.viewProj * float4(p0, 1.0), b = f.viewProj * float4(p0 + r * maxDist, 1.0);
+	if (a.w < 0.05) return -1.0;
+	float cut = 1.0;
+	if (b.w < 0.05) {
+		cut = (a.w - 0.05) / max(a.w - b.w, 1e-6);
+		b = mix(a, b, cut);
+	}
+	// (clip space is linear along the ray) how far inside the right, left, top and bottom edges both ends lie, then inside where the
+	// search ends; where the ray crosses them
+	const float sx = 1.0 + SHADE_SSR_SIDE, sy = 1.0 + SHADE_SSR_TOP;
+	float4 da = float4(a.w - a.x, a.w + a.x, a.w - a.y, a.w + a.y), db = float4(b.w - b.x, b.w + b.x, b.w - b.y, b.w + b.y);
+	float4 ea = float4(sx * a.w - a.x, sx * a.w + a.x, sy * a.w - a.y, da.w), eb = float4(sx * b.w - b.x, sx * b.w + b.x, sy * b.w - b.y, db.w);
+	float4 ti = select(float4(2.0), da / max(da - db, 1e-9), db < 0.0), to = select(float4(2.0), ea / max(ea - eb, 1e-9), eb < 0.0);
+	float t0 = max(min(min(ti.x, ti.y), ti.z), 0.0), t1 = min(min(min(to.x, to.y), min(to.z, to.w)), 1.0);
+	if (t0 >= t1) return -1.0;
+	float4 c0 = mix(a, b, t0), c1 = mix(a, b, t1);
+	float2 n0 = c0.xy / c0.w, dn = c1.xy / c1.w - n0, q0 = (n0 * 0.5 + 0.5) * size, dq = dn * 0.5 * size;
+	// (the edge's pixels differ along v: rows past a side, columns past the top; "row" below is either)
+	bool sideways = min(ti.x, ti.y) <= ti.z;
+	float v0 = sideways ? q0.y : q0.x, dv = sideways ? dq.y : dq.x, len = max(abs(dv), 1e-6);
+	int last = int(sideways ? size.y : size.x) - 1, sgn = dv < 0.0 ? -1 : 1, r0 = int(floor(v0));
+	uint at = uint(sideways ? (n0.x > 0.0 ? size.x - 1.0 : 0.0) : size.y - 1.0);
+	uint words = shadeMirrorEdgeAt(dim, sideways ? (n0.x > 0.0 ? 1u : 0u) : 2u), words128 = words + 2u * ((max(dim.x, dim.y) + 15u) >> 4u);
+	// (the ray leaves its k-th row a share (k + 1 - in0) / len of the way: in0, how far into the first it starts)
+	float in0 = sgn > 0 ? v0 - float(r0) : float(r0) + 1.0 - v0;
+	int rows = min(int(len + in0) + 1, 2048);
+	float iw0 = 1.0 / c0.w, diw = 1.0 / c1.w - iw0, wFg = a.w - 0.15; // (nothing nearer than the water's own point)
+	float wA = c0.w, uA = 0.0;
+	int steps = 16; // (the 16s it may look into)
+	for (int k = 0; k < rows && steps > 0;) {
+		int row = clamp(r0 + sgn * k, 0, last);
+		// (to the end of this row's 128, the way the ray goes: nothing there it could be behind?)
+		int k1 = min(k + (sgn > 0 ? 128 - (row & 127) : (row & 127) + 1), rows);
+		float uB = min((float(k1) - in0) / len, 1.0), wB = 1.0 / (iw0 + diw * uB);
+		uint e = map[words128 + uint(row >> 7)];
+		if (e == 0xffffffffu || max(wA, wB) < as_type<float>(e)) {
+			wA = wB;
+			uA = uB;
+			k = k1;
+			continue;
+		}
+		for (; k < k1 && steps > 0; steps--) { // its 16s: nothing the ray could be behind, or all of it more than a thickness in front?
+			row = clamp(r0 + sgn * k, 0, last);
+			int k2 = min(k + (sgn > 0 ? 16 - (row & 15) : (row & 15) + 1), k1);
+			uB = min((float(k2) - in0) / len, 1.0);
+			wB = 1.0 / (iw0 + diw * uB);
+			e = map[words + 2u * uint(row >> 4)];
+			bool open = e == 0xffffffffu || max(wA, wB) < as_type<float>(e);
+			if (!open) {
+				float far = as_type<float>(~map[words + 2u * uint(row >> 4) + 1u]);
+				open = min(wA, wB) - far >= shadeMirrorThick(far);
+			}
+			if (!open) {
+				float wa = wA, ua = uA;
+				for (int i = k; i < k2; i++) {
+					float ub = min((float(i + 1) - in0) / len, 1.0), wb = 1.0 / (iw0 + diw * ub);
+					uint v = uint(clamp(r0 + sgn * i, 0, last));
+					float z = depth.read(sideways ? uint2(at, v) : uint2(v, at));
+					float wh = B / max(z + A, 1e-7), thick = shadeMirrorThick(wh);
+					if (z > 0.0 && wh >= wFg && max(wa, wb) >= wh && min(wa, wb) - wh < thick) {
+						// where in the row: its start if the ray is within the thing there, else where it comes to it (1 / w is
+						// linear along it)
+						float wr = clamp(wa, wh, wh + 0.99 * thick);
+						own = (sideways ? float2(float(at), float(v)) : float2(float(v), float(at))) + 0.5;
+#ifdef SHADE_SSRH_THIN
+						// (a particle, a dropped item: no thickness, as in the search. It would be a patch: every ray behind it met it)
+						if (wh >= SHADE_SSRH_THIN_W || wr - wh <= 0.1 + 0.015 * wh
+						    || !shadeSsrhSmall(depth, own, dq / max(length(dq), 1e-6), wh, 0.5 * size.y * abs(f.proj[1][1]), size - 1.0, A, B))
+#endif
+						{
+							float u = abs(diw) > 1e-9 ? clamp((1.0 / wr - iw0) / diw, ua, ub) : ua;
+							cs = float4((n0 + dn * u) * wr, 0.0, wr);
+							// Where along the edge the colour is read: on one surface, where the ray passes the line between the depths of the
+							// two pixels around the crossing (at their centres), as the search places a hit between its two reads; else this
+							// pixel's centre.
+							float sc = 1.0 / (iw0 + diw * saturate((float(i) + 0.5 - in0) / len)) - wh;
+							int j = sc >= 0.0 ? i - 1 : i + 1; // (the pixel on the other side of the crossing)
+							uint vj = uint(clamp(r0 + sgn * j, 0, last));
+							if (j >= 0 && vj != v) {
+								float zj = depth.read(sideways ? uint2(at, vj) : uint2(vj, at)), whj = B / max(zj + A, 1e-7);
+								float sj = 1.0 / (iw0 + diw * saturate((float(j) + 0.5 - in0) / len)) - whj;
+								if (zj > 0.0 && abs(whj - wh) < thick && (sj < 0.0) != (sc < 0.0))
+									own += (sideways ? float2(0.0, 1.0) : float2(1.0, 0.0)) * (float(sgn * (j - i)) * sc / (sc - sj));
+							}
+							// (clip w is linear along the ray: the share of it from c0 to c1)
+							return cut * mix(t0, t1, abs(c1.w - c0.w) > 1e-4 ? saturate((wr - c0.w) / (c1.w - c0.w)) : u);
+						}
+					}
+					wa = wb;
+					ua = ub;
+				}
+			}
+			wA = wB;
+			uA = uB;
+			k = k2;
+		}
+	}
+	return -1.0;
+}
+#endif
+
+// What the surface point p0 (on the map's plane, at height h) mirrors along r, its reflected ray down into the water: the colour
+// and its weight, as shadeSsrBelow gives them. The mirrored ray (r with y flipped: up through the plane, into the mirrored scene)
+// is followed across the map from p0's own pixel, a pixel at a time, at most 96 steps (longer ones beyond that). It met an image
+// where its depth passed the image's within the step, or where it went behind the surface it was in front of a pixel before;
+// an image it only passes behind is a thin thing in front of it. A stretch of up to 8 pixels whose cells hold nothing the ray
+// could be behind is skipped whole.
+static SHADE_COLD float4 shadeWaterMirror(float3 p0, float3 r, float maxDist, float h, float exposure, constant ShadeFrame &f, texture2d<half> scene,
+                                          depth2d<float> depth, const device uint *map, int dev) {
+	uint2 dim = uint2(depth.get_width(), depth.get_height());
+	float2 tex = float2(dim), size = shadeWaterRenderSize(f, tex);
+	float A = f.proj[2][2], B = f.proj[3][2];
+	float4 c0 = f.viewProj * float4(p0, 1.0), c1 = f.viewProj * float4(p0 + float3(r.x, -r.y, r.z) * maxDist, 1.0);
+	if (c0.w < 0.05) return 0.0;
+	if (c1.w < 0.05) c1 = mix(c0, c1, (c0.w - 0.05) / max(c0.w - c1.w, 1e-6));
+	float2 a = (c0.xy / c0.w * 0.5 + 0.5) * size, d = (c1.xy / c1.w * 0.5 + 0.5) * size - a;
+	float len = max(abs(d.x), abs(d.y));
+	int n = clamp(int(ceil(len)), 1, 96), per = clamp(int(8.0 * float(n) / max(len, 1.0)), 1, 8);
+	// (no further than where it leaves the picture)
+	float2 lim = float2(d.x > 0.0 ? size.x - a.x : a.x, d.y > 0.0 ? size.y - a.y : a.y) / max(abs(d), 1e-6);
+	int last = min(n, int(ceil(min(min(lim.x, lim.y), 1.0) * float(n))));
+	if (dev == 5) last = min(last, 1); // (dev: no walk, to price it)
+	float iw0 = 1.0 / c0.w, iw1 = 1.0 / c1.w, inv = 1.0 / float(n), wrPrev = c0.w, wsPrev = -1.0;
+	// (a stretch of the walk at most 128 pixels long lies within four of the 128 x 128 cells; the whole walk is one such stretch
+	// up to 128 pixels, and its steps are longer than a pixel past 96. Nothing in the four the ray could be behind: not walked)
+	int per128 = max(int(128.0 * float(n) / max(len, 1.0)), per);
+	bool front = true;
+	float3 met = float3(0.0, 0.0, -1.0); // the map's pixel and the image's depth there
+	for (int j0 = 0; j0 < last && met.z < 0.0; j0 += per128) {
+		int j1 = min(j0 + per128, last);
+		int2 fa = int2(floor((a + d * (float(j0) * inv)) * (1.0 / 128.0))), fb = int2(floor((a + d * (float(j1) * inv)) * (1.0 / 128.0)));
+		float nearest = min(min(shadeMirrorNearFar(map, fa, dim), shadeMirrorNearFar(map, fb, dim)),
+		                    min(shadeMirrorNearFar(map, int2(fb.x, fa.y), dim), shadeMirrorNearFar(map, int2(fa.x, fb.y), dim)));
+		float wFar = 1.0 / mix(iw0, iw1, float(j1) * inv);
+		if (max(1.0 / mix(iw0, iw1, float(j0) * inv), wFar) < nearest) {
+			front = true;
+			wsPrev = -2.0; // (not read)
+			wrPrev = wFar;
+			continue;
+		}
+		for (int k0 = j0; k0 < j1 && met.z < 0.0; k0 += per) {
+			int k1 = min(k0 + per, j1);
+			int2 ca = int2(floor((a + d * (float(k0 + 1) * inv)) * 0.125)), cb = int2(floor((a + d * (float(k1) * inv)) * 0.125));
+			float near = min(min(shadeMirrorNear(map, ca, dim), shadeMirrorNear(map, cb, dim)),
+			                 min(shadeMirrorNear(map, int2(cb.x, ca.y), dim), shadeMirrorNear(map, int2(ca.x, cb.y), dim)));
+			float wEnd = 1.0 / mix(iw0, iw1, float(k1) * inv);
+			if (wEnd < near) { // in front of all of it to the stretch's end
+				front = true;
+				wsPrev = -2.0; // (not read)
+				wrPrev = wEnd;
+				continue;
+			}
+			if (wsPrev < -1.5) wsPrev = shadeMirrorRead(map, a + d * (float(k0) * inv), size, dim); // (the pixel before, skipped)
+			for (int k = k0 + 1; k <= k1; k++) {
+				float sg = float(k) * inv;
+				float2 t = a + d * sg;
+				float wr = 1.0 / mix(iw0, iw1, sg), ws = shadeMirrorRead(map, t, size, dim);
+				if (ws > 0.0) {
+					bool behind = wr >= ws;
+					if (behind && (ws >= min(wrPrev, wr) - 0.02 || (front && wsPrev > 0.0 && abs(ws - wsPrev) < 0.05 + 0.03 * ws))) {
+						met = float3(floor(t) + 0.5, ws);
+						break;
+					}
+					front = !behind;
+				} else front = true;
+				wsPrev = ws;
+				wrPrev = wr;
+			}
+		}
+	}
+	float4 cs; // the thing's place in the copy (clip xy and w)
+	float2 own = 0.0; // (past the picture's edge: the edge's pixel it stands at)
+	float reach; // the share of the ray's length to it
+	bool past = false;
+	if (met.z >= 0.0) { // the image's point, then the thing itself and where the copy shows it
+		float4 mq = f.invViewProj * float4(met.xy / size * 2.0 - 1.0, B / met.z - A, 1.0);
+		float3 mi = mq.xyz / mq.w;
+		cs = f.viewProj * float4(mi.x, 2.0 * h - mi.y, mi.z, 1.0);
+		reach = length(mi - p0) / maxDist;
+	} else {
+#ifdef SHADE_SSR_EDGE
+		reach = dev == 6 ? -1.0 : shadeMirrorEdge(p0, r, maxDist, f, depth, map, size, cs, own);
+		if (reach < 0.0) return 0.0;
+		past = true;
+#else
+		return 0.0;
+#endif
+	}
+	// (the search's fades: toward the ray's far end, toward the screen's bottom, past its sides and top)
+	float2 nd = cs.xy / cs.w, uv = clamp(past ? own : (nd * 0.5 + 0.5) * size, float2(1.0), size - 1.0);
+	float off = max(abs(nd.x) - 1.0, 0.0), offT = max(nd.y - 1.0, 0.0), side = saturate(off / SHADE_SSR_SIDE);
+	float fade = (1.0 - smoothstep(0.85, 1.0, reach)) * smoothstep(0.0, 0.07, nd.y * 0.5 + 0.5)
+		* mix(1.0, SHADE_SSR_SIDE_END, side * side) * (1.0 - smoothstep(0.0, SHADE_SSR_TOP, offT));
+	if (dev == 2 && past) return float4(0.0, 4.0, 4.0, fade > 0.0 ? 1.0 : 0.0);
+	// one surface under the four texels around it: a filtered colour. A silhouette, or a point behind what the copy shows (a wall):
+	// the texel it was made from (the one it falls in, which lies in front of it or at it), not a filtered read, which mixes in
+	// the water behind. Should that texel lie behind the point (rounding), the nearest of the four in front. Then the search's
+	// fades far behind what it met, and past the picture's edge for a thing much nearer than the ray.
+	float2 g = floor(uv - 0.5);
+	float4 ws = B / max(depth.gather(shadeWaterLinear, (g + 1.0) / tex) + A, 1e-7); // (x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y)
+	float4 back = cs.w - ws; // (how far behind each texel's surface the point lies)
+	float tol = 0.05 + 0.03 * cs.w;
+	if (all(abs(back) < tol)) return float4(shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, uv / tex).rgb, exposure), fade);
+	bool2 o = floor(uv) > g;
+	uint2 at = uint2(g) + uint2(o);
+	float wt = o.y ? (o.x ? ws.y : ws.x) : (o.x ? ws.z : ws.w);
+	if (cs.w - wt < -tol) {
+		float4 cost = select(back, 1e3 - back, back < -tol);
+		float best = min(min(cost.x, cost.y), min(cost.z, cost.w));
+		at = uint2(g) + (best == cost.w ? uint2(0u, 0u) : best == cost.z ? uint2(1u, 0u) : best == cost.y ? uint2(1u, 1u) : uint2(0u, 1u));
+		wt = best == cost.w ? ws.w : best == cost.z ? ws.z : best == cost.y ? ws.y : ws.x;
+	}
+	fade *= (1.0 - smoothstep(0.6, 1.0, (cs.w - wt) / shadeMirrorThick(wt))) * mix(1.0, saturate((wt / max(cs.w, 1e-3) - 0.72) * 5.0), saturate(max(off, offT) * 20.0));
+	return float4(shadeWaterSceneRadiance(scene.read(at).rgb, exposure), fade);
+}
+#endif
+
 // The surface seen from below (the camera under water): inside Snell's window (48.6 degrees around the normal) the world
 // above, refracted (the scene copy, or the sky where the copy has none); outside it total internal reflection mirrors the
 // water below (SSR into the underwater scene, else the water's own colour). The vanilla underwater fog then applies
@@ -3455,10 +4029,11 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #ifdef MCOPT_GI
 static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
                               texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz,
-                              texture2d<half> waterRefract) {
+                              texture2d<half> waterRefract SHADE_MIRROR_PARAMS) {
 #else
 static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
-                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz) {
+                              texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz
+                              SHADE_MIRROR_PARAMS) {
 #endif
 	float3 pe = w.p - shadeEye(f.invViewProj); // from the eye: view bobbing moves it (shade_common.metal)
 	float dist = length(pe);
@@ -3542,7 +4117,22 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		// (2.0.1 opt) calm the TIR reflection normal like above-water SSR (prevents 1.8x amplified ripples from diverging
 		// every 2x2 quad and triggering catastrophic L1/fine SSR reads in water_underwater_up!) and cap at underwater fog range
 		float3 nTir = normalize(mix(n, float3(0.0, -1.0, 0.0), 0.7));
-		float4 hit = shadeSsr(w.p + n * 0.02, reflect(v, nTir), w.pixel, min(wp.tune.y, 28.0), w.exposure, 0.0, f, w.look, scene, depth, prev, hz);
+		float3 rTir = reflect(v, nTir);
+#ifdef SHADE_SSR_HIER
+		int fz = int(wp.far.z), nb = (fz >> 3) & 511, mk = fz >> 12; // (mcopt.shade.water.ssrBelow: samples per pixel; 0 = the exact march)
+		float4 hit;
+		// (mcopt.shade.water.mirror) the plane the mirror map was made for: its image, read from the map. Another level, or a
+		// current's sloped top: the search. Chosen per quad, the search's lanes work together. One of the two and never one after
+		// the other (shadeMirrorEdge). Dev: 2 the search's pixels in magenta, the edge's in cyan; to price the parts: 3 no
+		// reflection, 4 the same with the map made, 5 no walk, 6 nothing past the picture's edge.
+		if (mk == 3 || mk == 4) hit = float4(0.0);
+		else if (mk > 0 && shadeQuadMax(abs(w.p.y - wp.state.y)) < 0.03) hit = shadeWaterMirror(w.p, rTir, min(wp.tune.y, 28.0), wp.state.y, w.exposure, f, scene, depth, mirrorMap, mk);
+		else if (mk == 2) hit = float4(4.0, 0.0, 4.0, 1.0);
+		else hit = nb > 0 ? shadeSsrBelow(w.p + n * 0.02, rTir, w.pixel, min(wp.tune.y, 28.0), w.exposure, nb, f, scene, depth)
+			: shadeSsr(w.p + n * 0.02, rTir, w.pixel, min(wp.tune.y, 28.0), w.exposure, 0.0, f, w.look, scene, depth, prev, hz);
+#else
+		float4 hit = shadeSsr(w.p + n * 0.02, rTir, w.pixel, min(wp.tune.y, 28.0), w.exposure, 0.0, f, w.look, scene, depth, prev, hz);
+#endif
 		below = mix(below, hit.rgb, hit.a);
 	}
 #endif
@@ -3565,15 +4155,16 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 static float3 shadeWaterSurface(ShadeWaterIn w, constant ShadeFrame &f, constant ShadeWaterParams &wp, texture2d<half> lut, sampler lutS,
 #ifdef MCOPT_GI
                                 texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz, texture2d<half> waterGi,
-                                texture2d<half> waterReflect, texture2d<half> waterRefract SHADE_RH_PARAMS) {
+                                texture2d<half> waterReflect, texture2d<half> waterRefract SHADE_RH_PARAMS SHADE_MIRROR_PARAMS) {
 #else
-                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS) {
+                                texture2d<half> scene, depth2d<float> depth, texture2d<half> prev, texture2d<half> waves, texture2d<float> hz SHADE_RH_PARAMS
+                                SHADE_MIRROR_PARAMS) {
 #endif
 #ifdef MCOPT_GI
-	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterRefract);
+	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterRefract SHADE_MIRROR_ARGS);
 	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz, waterGi, waterReflect, waterRefract SHADE_RH_ARGS);
 #else
-	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz);
+	if (SHADE_CAMERA_UNDERWATER(f) && w.nFace.y < -0.5) return shadeWaterBelow(w, f, wp, lut, lutS, scene, depth, prev, waves, hz SHADE_MIRROR_ARGS);
 	return shadeWaterAbove(w, f, wp, lut, lutS, scene, depth, prev, waves, hz SHADE_RH_ARGS);
 #endif
 }
