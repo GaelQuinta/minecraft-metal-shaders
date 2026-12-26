@@ -128,35 +128,6 @@ The "Already in progress" column lists open work that the item touches.
 | 20 | Sharp shadows from block lights by ray tracing | The most praised feature of Rethinking Voxels and Photonics. Natural on M3+ hardware ray tracing. |
 | 21 | Screen-space GI for M1/M2 | In the manner of Alpha Piscium (ReSTIR) or Kappa: the GI path for Macs without hardware ray tracing. heavy on M1. |
 
-### Status on 2026-12-16
-
-Where each item stands five days after the proposal. "Merged" is on `main`; "open" is a pull request waiting for review;
-"claimed" is an issue someone has said they are working on.
-
-| # | Feature | Status | Where |
-|---|---|---|---|
-| 1 | GTAO / ambient occlusion | Merged: CORTAO at half resolution with temporal accumulation, three tiers. Open: on Distant Horizons terrain; bmachek's own GTAO (with POM and more) overlaps it. | #136; #154, #140 |
-| 2 | Built-in materials, raster path | Open | #141 |
-| 3 | Screen reflections on rough labPBR surfaces | Merged, opt-in | #110 |
-| 4 | POM with self-shadowing | Open, as part of a larger PR | #140 |
-| 5 | Screen-space contact shadows | Open | #142 |
-| 6 | Lens flare and chromatic aberration | Claimed (the Fantasy style's bloom has a chromatic dispersion of its own) | #170 |
-| 7 | Distant Horizons 3.4 | Merged: 3.3.x and 3.4.x both supported | 9c99b87c (#117, #134) |
-| 8 | More cloud types | In part: cirrus intortus and an altostratus high sheet, and a daily weather from 20 day types; not yet by biome | #150 |
-| 9 | Biome atmospheres; lightning lighting the clouds | In part: a lightning flash lights the sky and the storm deck; no biome atmospheres yet | #99 |
-| 10 | Water that reacts to the player | Not started | |
-| 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | Claimed: shooting stars, blood moon and fireflies, opt-in (the End's eclipse exists) | #174 |
-| 12 | A richer End sky (black hole with a disk) | Open, opt-in | #161 |
-| 13 | Seasons | Not started | |
-| 14 | Generated grass blades | Not started | |
-| 15 | Outlines, pixelated shadows and light, cel shading | Pixel-locked shadows open, opt-in | #144, #173 |
-| 16 | Colour-blindness modes, named colour schemes | Not started | |
-| 17 | Camera effects, tilt-shift, framing grid | Not started | |
-| 18 | Tonemap choice; local exposure | Not started | |
-| 19 | PTGI roadmap phases 1–2 | In progress: of its 20 items, 8 are in a preset, 7 in part, 5 behind a switch | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #120, #126, #148, #151 |
-| 20 | Sharp shadows from block lights by ray tracing | In part, inside path tracing: lamp light is traced with shadow rays to the lamps (the player's lamp shadow is in a preset); stage 3 of the PTGI roadmap takes it further. No sharp lamp shadows without path tracing yet | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #171 |
-| 21 | Screen-space GI for M1/M2 | Merged: one bounce on the CORTAO pass, Low and Normal tiers. Open: on Distant Horizons terrain | #145; #154 |
-
 ### Additions on 2026-12-17
 
 New items from a second pass over the code. Each was checked against `main` (15ec1a40) so that none repeats what
@@ -198,6 +169,60 @@ Considered and not proposed:
 Not proposed: Voxy. Upstream needs OpenGL 4.6, and the one Apple Silicon port targets Minecraft 1.21.11 with Sodium on
 OpenGL, bridging into it through an IOSurface. Its licence is all rights reserved. Distant Horizons stays the far-terrain
 path.
+
+### Status on 2026-12-26
+
+Where each of the 32 items stands. "Merged" is on `main` (15ec1a40, 2026-12-16); "open" is a pull request waiting for
+review, so it is built but not on `main` yet; "claimed" is an issue where the work has been agreed.
+
+In short: 4 merged (1, 3, 7, 21), 7 built and open (2, 4, 5, 6, 10, 11, 12), 5 in part (8, 9, 15, 19, 20), 1 claimed (32)
+and 15 not started (13, 14, 16, 17, 18, 22 to 31).
+
+| # | Feature | Status | Where |
+|---|---|---|---|
+| 1 | GTAO / ambient occlusion | Merged: CORTAO at half resolution with temporal accumulation, three tiers. Open: on Distant Horizons terrain | #136; #154 |
+| 2 | Built-in materials, raster path | Open | #141 |
+| 3 | Screen reflections on rough labPBR surfaces | Merged, opt-in. Toksvig smoothness mips for labPBR are merged too | #110; #153 |
+| 4 | POM with self-shadowing | Open, with soft block edges and labPBR porosity | #140 |
+| 5 | Screen-space contact shadows | Open: on the CORTAO pass, opt-in. #142 will keep only its specular occlusion; #185 has a version of its own, and only one should land | #203 (on #154); #142, #185 |
+| 6 | Lens flare and chromatic aberration | Open, opt-in: sun glare, lens reflections, an optical ring and chromatic aberration | #181 (#170) |
+| 7 | Distant Horizons 3.4 | Merged: 3.3.x and 3.4.x both supported. Open: 3.5.0, with its new terrain format and block ids | 9c99b87c (#117, #134); #210 (#207) |
+| 8 | More cloud types | In part: cirrus intortus and an altostratus high sheet, and a daily weather from 20 day types; not yet by biome | #150 |
+| 9 | Biome atmospheres; lightning lighting the clouds | In part: a lightning flash lights the sky and the storm deck; no biome atmospheres yet | #99 |
+| 10 | Water that reacts to the player | Open, opt-in: ripples and a wake for players and their boats; not yet for mobs or dropped items | #177 |
+| 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | Open, opt-in: shooting stars, star twinkle and Milky Way; meteor showers; blood moon; fireflies; stars mirrored in water; the night horizon. Eclipses come with an optional moon orbit | #194, #199, #202, #201, #195, #197 (#174); #209 (#191) |
+| 12 | A richer End sky (black hole with a disk) | Open, opt-in | #161 |
+| 13 | Seasons | Not started | |
+| 14 | Generated grass blades | Not started | |
+| 15 | Outlines, pixelated shadows and light, cel shading | In part: pixel-locked sun shadows open, opt-in. No outlines or cel shading yet | #173 (#144) |
+| 16 | Colour-blindness modes, named colour schemes | Not started | |
+| 17 | Camera effects, tilt-shift, framing grid | Not started | |
+| 18 | Tonemap choice; local exposure | Not started | |
+| 19 | PTGI roadmap phases 1–2 | In part: of its 20 items, 8 are in a preset, 7 in part, 5 behind a switch. Open: fixes, and traced light on the first-person hand | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #120, #126, #148, #151; #178, #182, #188, #190, #193 |
+| 20 | Sharp shadows from block lights by ray tracing | In part, inside path tracing: lamp light is traced with shadow rays to the lamps. Without path tracing, bmachek has a working prototype for M3 and later, with no pull request yet | [PTGI_ROADMAP.md](../../dev/PTGI_ROADMAP.md), #171 |
+| 21 | Screen-space GI for M1/M2 | Merged: one bounce on the CORTAO pass, Low and Normal tiers. Open: on Distant Horizons terrain | #145; #154 |
+| 22 | Torches, lanterns and lava lighting the air | Not started | |
+| 23 | Weather that stays where it fell | Not started | |
+| 24 | One wind for foliage, rain, clouds and water | Not started | |
+| 25 | Block lights' highlights on polished surfaces | Not started; builds on item 2 | |
+| 26 | Sun halo (22°) and sundogs | Not started. The optical ring of #181 is a reflection in the lens, not this halo in the sky | |
+| 27 | Heat shimmer over lava, fire and campfires | Not started | |
+| 28 | Photo mode | Not started | |
+| 29 | Steady thin foliage in the distance | Not started: waits for #166, and is needed only if shimmer remains after it | |
+| 30 | A quality budget per effect | Not started | |
+| 31 | Off-screen reflections on polished blocks | Not started | |
+| 32 | Light from behind the camera on M1/M2 | Claimed: probes for M1 and M2 first, starting with an offline bench | #200 |
+
+Work outside the list since the proposal:
+
+| Area | Merged | Open |
+|---|---|---|
+| Distant Horizons | Steady far terrain and a Custom preset (#127); the seam with the near terrain (#129, #132) | The dry lake bed over near water (#204); dark dots on near edges in the Nether (#212); the black End sky on 26.4 (#213) |
+| Water | Waves that stay clean in long sessions (#121); no daylight in cave pools (#119); reflections at the screen's edges on Ultra (#152) | A cheaper lake (#196); a cheaper and cleaner reflection seen from below (#214, #215) |
+| Flicker and resolution | | Canopies, particles, grass and plants (#166); light shafts on leaves (#165); shadow edges behind stained glass (#169); TAAU output with Distant Horizons (#164) |
+| Light and colour | Lava, torches and the iteration style (#146); mobs that glow (#122) | Coloured glow only on the right blocks (#180); glow of held lamps (#193); white patches with server packs (#176) |
+| Sky, fog and the End | A secondary rainbow and cloud shadows on the bow (#133); clouds that follow `/tick freeze` (#130) | Pale ghost hills at the border fog (#186); light shafts in a 3D grid (#208); the End's void and a fog page (#185) |
+| Terrain and settings | | Natural terrain, experimental (#175); quality changes without a restart (#187) |
 
 ## The packs, one line each, with sources
 
