@@ -9,6 +9,7 @@ fragment textures 40-43); `shade_entity.metal` (`SHADE_ENT_PBR`) reads them.
 | the items, chest, shulker, bed, sign... atlases | parallel atlases from each sprite's `_n`, `_s`, `_e` file |
 | the blocks atlas | the terrain's `_n` / `_s` (ShadePbr), plus an `_e` atlas |
 
+Keys: `mcopt.shade.entityPbr` (true, restart), `.entityPbr.eyes` (2.5, restart: gain of eye / energy layers). The
 `mcopt.shade.pbr` switch and its normal / specular / emission strengths apply live. SSR follows `mcopt.shade.pbr.ssr`.
 
 The hand gets sky and cloud reflections (its mirror direction is turned from view space into the world), no SSR and no
