@@ -50,8 +50,8 @@ public final class ShadeEntity {
 	 * tone-mapped in the fragment, no fog).
 	 */
 	public static final boolean HAND = ON && ShadeConfig.flag("mcopt.shade.handLight", true);
-	/** mcopt.shade.entityPbr (default true, read at startup): labPBR _n / _s and _e maps on mobs, items and the hand. */
-	public static final boolean PBR = ON && ShadeConfig.flag("mcopt.shade.entityPbr", true);
+	/** mcopt.shade.entityPbr (default false, read at startup): labPBR _n / _s and _e maps on mobs, items and the hand. */
+	public static final boolean PBR = ON && ShadeConfig.flag("mcopt.shade.entityPbr", false);
 	/** Scene-linear gain of the eye and energy layers (mcopt.shade.entityPbr.eyes, 1 = as the game draws them). */
 	static final float EYES = Math.clamp(Live.f("mcopt.shade.entityPbr.eyes", 2.5f), 1f, 8f);
 

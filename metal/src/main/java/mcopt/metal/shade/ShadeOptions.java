@@ -251,7 +251,7 @@ public final class ShadeOptions {
 				"Self-light from the pack's emissive pixels.", 0, 200, 100),
 			toggle("mcopt.shade.entityPbr", "PBR en criaturas y objetos", "PBR on mobs and items",
 				"Relieve, brillo y emisivos del pack en criaturas, objetos y la mano.",
-				"The pack's normal, specular and emissive maps on mobs, items and the hand.", true).restart(),
+				"The pack's normal, specular and emissive maps on mobs, items and the hand.", false).restart(),
 			pct("mcopt.shade.entityPbr.emission", "Emisión en criaturas", "Mob emission",
 				"Brillo de los píxeles emisivos del pack en criaturas. 0 si otro mod ya dibuja los ojos.",
 				"Glow of the pack's emissive pixels on mobs. 0 if another mod already draws the eyes.", 0, 200, 100),

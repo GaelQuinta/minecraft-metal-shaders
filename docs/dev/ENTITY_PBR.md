@@ -9,16 +9,21 @@ fragment textures 40-43); `shade_entity.metal` (`SHADE_ENT_PBR`) reads them.
 | the items, chest, shulker, bed, sign... atlases | parallel atlases from each sprite's `_n`, `_s`, `_e` file |
 | the blocks atlas | the terrain's `_n` / `_s` (ShadePbr), plus an `_e` atlas |
 
-Keys: `mcopt.shade.entityPbr` (true, restart), `.entityPbr.eyes` (2.5, restart: gain of eye / energy layers). The
-`mcopt.shade.pbr` switch and its normal / specular / emission strengths apply live. SSR follows `mcopt.shade.pbr.ssr`.
+Opt-in. Keys: `mcopt.shade.entityPbr` (false, restart), `.entityPbr.eyes` (2.5, restart: gain of eye / energy layers). The
+`mcopt.shade.pbr` switch and its normal / specular / emission strengths apply live. SSR follows `mcopt.shade.pbr.ssr`;
+`mcopt.shade.pbr.ssrHand` (true, restart) turns it off for the hand alone.
 
-The hand gets sky and cloud reflections (its mirror direction is turned from view space into the world), no SSR and no
-sun highlight. Path tracing: entities get the maps, not SSR.
+The hand and held items get sky and cloud reflections, plus SSR when it is on, but no sun highlight. Their positions,
+normals and mirror directions go through the hand's model-view matrix and the camera's axes into the world first.
+Path tracing: entities get the maps; those it is capturing get no SSR.
+
+Shoulder Surfing Reloaded draws worn armour through its own pipelines (`shouldersurfing:pipeline/armor_translucent_no_cull`
+and its `_glint` form); both are listed in `ShadeEntity` and `EntityCasters`.
 
 Enchanted armour, tridents and shields (26.3's combined glint pipelines) are lit and get the maps too; the game's own
-glint lookup is added back on top. Not yet run in game.
+glint lookup is added back on top.
 
 Not done: parallax, porosity / SSS, animated map frames, armour trims, `emissive.properties` suffixes other than `_e`.
 
-Not checked: nothing here has been compiled or run (written without a JDK 25, a game jar or Metal). Unverified names:
-the eye pipelines (matched by "eyes" / "emissive" / "energy_swirl"), the atlas ids, and that the hand's space is view space.
+Tested in game on 26.3 with SPBR 23. Not checked: performance, and the eye / energy pipeline name matching
+("eyes" / "emissive" / "energy_swirl") one by one.
