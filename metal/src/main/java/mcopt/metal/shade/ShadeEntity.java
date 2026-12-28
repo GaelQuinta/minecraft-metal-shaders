@@ -50,6 +50,23 @@ public final class ShadeEntity {
 	 * tone-mapped in the fragment, no fog).
 	 */
 	public static final boolean HAND = ON && ShadeConfig.flag("mcopt.shade.handLight", true);
+	/** mcopt.shade.entityPbr (default true, read at startup): labPBR _n / _s and _e maps on mobs, items and the hand. */
+	public static final boolean PBR = ON && ShadeConfig.flag("mcopt.shade.entityPbr", true);
+	/** Scene-linear gain of the eye and energy layers (mcopt.shade.entityPbr.eyes, 1 = as the game draws them). */
+	static final float EYES = Math.clamp(Live.f("mcopt.shade.entityPbr.eyes", 2.5f), 1f, 8f);
+
+	/** Whether this pipeline's Sampler0 needs its companion maps bound (MetalRenderPass). */
+	public static boolean wantsMaps(String name) {
+		Integer kind = PIPELINES.get(name);
+		return PBR && kind != null && kind != 2;
+	}
+
+	/** The unlit glowing layers (spider, enderman eyes, charged creeper...): brighter, so that they glow and bloom. */
+	static String glow(String name, String hdr) {
+		if (!PBR || !(name.contains("eyes") || name.contains("emissive") || name.contains("energy_swirl"))) return hdr;
+		return hdr.replaceFirst("(out\\.(\\w+) = shadeLdrToHdr\\(out\\.\\w+, mcoptShadeLook\\);)", "$1 out.$2.rgb *= " + EYES + ";");
+	}
+
 	/** The hand's redirect format: RGBA8Unorm with variant tag 1 (MetalHooks.TAG_SHIFT). */
 	public static final int HAND_FORMAT = ShadeRender.RGBA8 | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
 
@@ -60,7 +77,11 @@ public final class ShadeEntity {
 		Map.entry("minecraft:pipeline/entity_cutout_z_offset", 0), Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0),
 		Map.entry("minecraft:pipeline/entity_translucent", 0), Map.entry("minecraft:pipeline/entity_translucent_cull", 0),
 		Map.entry("minecraft:pipeline/armor_cutout_no_cull", 0), Map.entry("minecraft:pipeline/armor_decal_cutout_no_cull", 0),
-		Map.entry("minecraft:pipeline/armor_translucent", 0), Map.entry("minecraft:pipeline/banner_pattern", 0),
+		Map.entry("minecraft:pipeline/armor_translucent", 0),
+		// Shoulder Surfing draws worn armour through its own pipelines (so that it can fade it near the camera)
+		Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull", 0), Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull_glint", 0),
+		// 26.3 draws enchanted armour (and tridents / shields) together with its glint, in one draw
+		Map.entry("minecraft:pipeline/armor_cutout_no_cull_glint", 0), Map.entry("minecraft:pipeline/entity_solid_glint", 0), Map.entry("minecraft:pipeline/banner_pattern", 0),
 		Map.entry("minecraft:pipeline/item_cutout", 0), Map.entry("minecraft:pipeline/item_translucent", 0),
 		Map.entry("minecraft:pipeline/solid_block", 1), Map.entry("minecraft:pipeline/cutout_block", 1), Map.entry("minecraft:pipeline/translucent_block", 1),
 		Map.entry("minecraft:pipeline/opaque_particle", 2), Map.entry("minecraft:pipeline/translucent_particle", 2));
@@ -90,6 +111,7 @@ public final class ShadeEntity {
 			case "minecraft:pipeline/entity_solid", "minecraft:pipeline/entity_solid_offset_forward",
 				"minecraft:pipeline/entity_cutout", "minecraft:pipeline/entity_cutout_cull", "minecraft:pipeline/entity_cutout_z_offset",
 				"minecraft:pipeline/entity_cutout_dissolve", "minecraft:pipeline/armor_cutout_no_cull",
+				"minecraft:pipeline/armor_cutout_no_cull_glint", "minecraft:pipeline/entity_solid_glint",
 				"minecraft:pipeline/item_cutout", "minecraft:pipeline/solid_block", "minecraft:pipeline/cutout_block",
 				// (the same pipelines under the game's later names; none of these exists in 26.3)
 				"minecraft:pipeline/entity_armor_cutout_no_cull", "minecraft:pipeline/block_solid", "minecraft:pipeline/block_cutout" -> true;
@@ -123,7 +145,7 @@ public final class ShadeEntity {
 		String l = library;
 		if (l == null) library = l = ShadeMsl.prelude()
 			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
-			+ ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
+			+ ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n" + ShadeMsl.resource("pbr_ssr.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
 		return l;
 	}
 
@@ -144,6 +166,10 @@ public final class ShadeEntity {
 	private static void log(String name, String why) {
 		if (LOGGED.add(name + why)) System.out.println("[mcopt] shade: entity lighting skips " + name + " (" + why + ")");
 	}
+
+	/** The game's own glint lookup in a combined "item and glint" fragment, and its strength uniform. */
+	private static final Pattern GLINT_SAMPLE = Pattern.compile("GlintSampler\\.sample\\(GlintSamplerSmplr, [\\w.]+\\)");
+	private static final Pattern GLINT_ALPHA = Pattern.compile("\\b\\w+\\.GlintAlpha\\b");
 
 	/** The HDR variant's vertex stage for pipelineName, patched, or null to keep msl as it is. */
 	static @Nullable String vertex(String pipelineName, String msl) {
@@ -235,11 +261,26 @@ public final class ShadeEntity {
 		Matcher dt = DT_PARAM.matcher(msl), fog = FOG_PARAM.matcher(msl), color = FRAG_COLOR.matcher(outS == null ? "" : outS);
 		int sig = msl.indexOf(FRAGMENT_ENTRY);
 		if (in == null || sig < 0 || !color.find() || !msl.contains("texture2d<float> Sampler0 [[texture(") || !in.contains(" texCoord0 [[user(")
-			|| msl.contains("GlintSampler") || msl.contains("[[position]]")) {
+			|| msl.contains("[[position]]")) {
 			log(pipelineName, "fragment shape");
 			return null;
 		}
 		boolean hasDt = dt.find(sig), hasFog = fog.find(sig);
+		// Combined glint: our lighting replaces the game's colour, so the glint has to be added back. A shader whose glint
+		// lookup is not recognised is left alone, as before.
+		Matcher glint = GLINT_SAMPLE.matcher(msl);
+		String glintSample = glint.find(sig) ? glint.group() : null;
+		// The lookup may sit in a helper function (calculateFinalColor): then repeat it in main0, from main0's own bindings.
+		if (glintSample == null) {
+			String entry = msl.substring(sig, msl.indexOf('{', sig));
+			if (entry.contains("GlintSampler [[texture(") && entry.contains("GlintSamplerSmplr [[sampler(") && in.contains(" texCoordGlint [[user(")
+					&& GLINT_ALPHA.matcher(msl).find(sig))
+				glintSample = "GlintSampler.sample(GlintSamplerSmplr, in.texCoordGlint)";
+		}
+		if (glintSample == null && msl.contains("GlintSampler")) {
+			log(pipelineName, "glint shape");
+			return null;
+		}
 		int open = sig + FRAGMENT_ENTRY.length() - 1, depth = 0, close = -1;
 		for (int i = open; i < msl.length(); i++) {
 			char c = msl.charAt(i);
@@ -270,6 +311,9 @@ public final class ShadeEntity {
 		if (!hand && mcopt.metal.shade.light.DynLightMsl.COLOR)
 			params.append(", constant ShadeColorLights& mcoptCL [[buffer(15)]], texture3d<float> mcoptCLFine [[texture(33)]], texture3d<float> mcoptCLOre [[texture(39)]]");
 		int kind = hand ? 3 : PIPELINES.get(pipelineName);
+		boolean pbr = wantsMaps(pipelineName);
+		if (pbr) params.append(", texture2d<float> mcoptPbrN [[texture(40)]], texture2d<float> mcoptPbrS [[texture(41)]]")
+			.append(", texture2d<float> mcoptPbrE [[texture(42)]], texture2d<float> mcoptPbrCfg [[texture(43)]]");
 		String overlay = in.contains(" overlayColor [[user(") ? "in.overlayColor" : "float4(0.0, 0.0, 0.0, 1.0)";
 		String modulator = hasDt ? dt.group(1) + ".ColorModulator" : "float4(1.0)";
 		String fogV = hasFog ? "float4(" + fog.group(1) + ".FogEnvironmentalStart, " + fog.group(1) + ".FogEnvironmentalEnd, " + fog.group(1)
@@ -277,8 +321,15 @@ public final class ShadeEntity {
 		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
 			+ "float4(in.texCoord0, float(Sampler0.get_width()), float(Sampler0.get_height())), " // (shade_selflit.metal: the glow squid's look is per texel)
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
-			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
+			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS SHADE_ENT_PBR_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
+			+ (hand ? ", " + (hasDt ? dt.group(1) + ".ModelViewMat" : "float4x4(1.0)") : "") // (shade_entity.metal SHADE_ENT_HAND_PARAMS)
 			+ (capture ? ", gi" : "") + ");\n    ";
+		if (glintSample != null) {
+			Matcher ga = GLINT_ALPHA.matcher(msl);
+			String g = "mcoptGlint";
+			shade += "{ float3 " + g + " = " + glintSample + ".rgb" + (ga.find(sig) ? " * " + ga.group() : "") + ";\n    " + g + " *= " + g + ";\n    "
+				+ "out." + member + ".rgb += " + (hand ? g : "shadeLdrToHdr(float4(" + g + ", 1.0), mcoptSL).rgb") + "; }\n    ";
+		}
 		if (blend) {
 			// the layer's albedo and replaced light over the receiver's below, with its colour's blend (translucent: source alpha);
 			// the receiver's normal, coverage and depth are kept. Only on the receiver this layer lies on (same depth, guided).
@@ -298,7 +349,8 @@ public final class ShadeEntity {
 			patched = patched.substring(0, end) + "    half4 mcoptGiMaterial [[color(1)]];\n    float mcoptGiDepth [[color(2)]];\n    half4 mcoptGiReplaced [[color(3)]];\n" + patched.substring(end);
 		}
 		if (particleGi) return PARTICLE_GI_SOURCE + "#define MCOPT_HDR\n" + receiverLibrary() + patched;
-		return (blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
+		String pbrDefines = !pbr ? "" : "#define SHADE_ENT_PBR\n" + (ShadePbr.SSR && !capture && (!hand || ShadePbr.SSR_HAND) ? "#define SHADE_PBR\n" + ShadePbr.ssrDefines() : "");
+		return (blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + pbrDefines + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
 	}
 
 }

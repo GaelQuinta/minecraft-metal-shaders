@@ -67,6 +67,7 @@ Preset values run from Performance through Balanced and Quality to Ultra.
 | Key | Default | When read | Effect |
 |---|---|---|---|
 | `ssr` | false | Startup | Compile the SSR variant. Restart after changing this switch. |
+| `ssrHand` | true | Startup | Also reflect on the first-person hand and held items (needs `ssr`). |
 | `ssrStrength` | 1 | Live | Blend strength from 0 to 2. Zero bypasses the trace. |
 | `ssrBlur` | 1 | Live | Radius multiplier from 0.25 to 4. |
 | `ssrRough` | 0.55 | Live | GGX alpha cut-off from 0.1 to 1. |
