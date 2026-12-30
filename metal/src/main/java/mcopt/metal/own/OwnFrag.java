@@ -274,6 +274,11 @@ final class OwnFrag {
 	 */
 	static final int VGROUP = Integer.getInteger("mcopt.own.frag.vGroup", 0), VGROUP_MIN_CORES = Integer.getInteger("mcopt.own.frag.vGroupMinCores", 0);
 	private static final int VGROUP_SH = vGroupShift();
+
+	/** Whether the class draws are grouped on this GPU (kind bit 11 of their pipelines). */
+	static boolean grouped() {
+		return VGROUP_SH > 0;
+	}
 	/** -Dmcopt.own.frag.vArgsCopy (measurement): the class draws read their arguments from the finishes' private copy, ungrouped. */
 	static final boolean VARGS_COPY = Boolean.getBoolean("mcopt.own.frag.vArgsCopy");
 	/**

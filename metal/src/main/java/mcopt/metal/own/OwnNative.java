@@ -16,6 +16,7 @@ final class OwnNative {
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static final MethodHandle TL_RESTART = fn("mc_tl_restart", false, JAVA_INT, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle UOCC_MAKE = fn("mco_frag_uocc_make", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle NEW = fn("mco_new", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle BUFFER = fn("mco_buffer", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle CONTENTS = fn("mco_contents", true, JAVA_LONG, JAVA_LONG);
@@ -98,6 +99,15 @@ final class OwnNative {
 			}
 			if (own == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 			return own;
+		}
+	}
+
+	/** The unit occlusion's pipelines ahead of the first frame that needs them (mco_frag_uocc_make); that frame makes them if this failed. */
+	static void uoccMake(long own) {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			int ok = (int) UOCC_MAKE.invokeExact(own, stack.nmalloc(1, 1024), 1024);
+		} catch (Throwable t) {
+			throw rethrow(t);
 		}
 	}
 

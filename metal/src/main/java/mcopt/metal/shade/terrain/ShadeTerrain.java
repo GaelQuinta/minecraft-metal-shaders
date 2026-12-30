@@ -79,7 +79,7 @@ public final class ShadeTerrain {
 		t.setPriority(Thread.MIN_PRIORITY);
 		return t;
 	});
-	private static long own;
+	private static volatile long own;
 	private static MethodHandle shadeFs, shadeBuilt, shadePrewarm, shadePrewarmGi, shadeGiDefer, shadeSeenExport, shadeSeenImport;
 	/**
 	 * -Dmcopt.shade.terrain.prewarmPipelines (true): the pipelines of the layouts own has drawn with so far are built for every
@@ -87,9 +87,13 @@ public final class ShadeTerrain {
 	 * libraries), so a variant met later finds them in Metal's cache instead of building them in the frame that needs it.
 	 */
 	private static final boolean PREWARM_PIPELINES = !"false".equals(System.getProperty("mcopt.shade.terrain.prewarmPipelines"));
-	private static long frames;
+	private static volatile long frames;
 	private static double builtSeen;
 	private static boolean said, failedSaid, prewarmed;
+	/** The variants' libraries are being built by the start-up warm-up, each with its pipelines. */
+	private static volatile boolean warming;
+	/** How many of its first variants a world's first frames may draw with (prewarm's order). */
+	private static final int FIRST = 5;
 
 	private ShadeTerrain() {
 	}
@@ -111,7 +115,45 @@ public final class ShadeTerrain {
 	 * OwnTerrain's constructor, right after OwnNative.create built the library with {@link #prefix} (own: the native Own*;
 	 * waterSeams: its translucent layer holds a lake's seams).
 	 */
-	public static void created(long own, boolean waterSeams) {
+	public static synchronized void created(long own, boolean waterSeams) {
+		bind(own, waterSeams);
+		mcopt.metal.shade.ShadeCompile.loaded();
+		prewarm();
+	}
+
+	/** The Metal context while the start-up warm-up compiles (ShadeRender has none yet). */
+	private static volatile long warmCtx;
+
+	/**
+	 * (issue #219) From the game's start, on the shader pool (OwnTerrain.warmUp): the stage variants' libraries, and with each the
+	 * pipelines of the layouts a world draws with, known beforehand. With Metal's shader cache empty (the first launch, a mod
+	 * update, a macOS update) the world otherwise met them one by one in its frames: the water alone 1.5 s for each of its two
+	 * parts, standing still. own: the native Own* the terrain will take over; grouped: its class draws are (kind bit 11).
+	 */
+	public static synchronized void warmUp(long ctx, long own, boolean waterSeams, boolean grouped) {
+		if (ShadeTerrain.own != 0 && ShadeTerrain.own != own) return;
+		warmCtx = ctx;
+		bind(own, waterSeams);
+		if (ShadeConfig.HDR) seedLayouts(grouped);
+		warming = true;
+		prewarm();
+	}
+
+	/** The layouts of own's draws into the HDR world target: solid, cutout, the water's depth pre-pass and colour, each also in its lean part. */
+	private static void seedLayouts(boolean grouped) {
+		int g = grouped ? 0x800 : 0;
+		int[] kinds = {0x40000 | g, 0x40001 | g, 0x40403, 0x40003};
+		try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
+			java.nio.IntBuffer b = stack.mallocInt(8 * 2 * kinds.length);
+			for (int kind : kinds) for (int lean : new int[] {0x80000, 0}) b.put(new int[] {1, ShadeConfig.HDR_FORMAT, 0, 0, 0, 252, kind | lean, 1});
+			shadeSeenImport.invokeExact(org.lwjgl.system.MemoryUtil.memAddress(b.flip()), 2 * kinds.length);
+		} catch (Throwable t) {
+			throw new IllegalStateException("mcopt-shade: own terrain's layouts", t);
+		}
+	}
+
+	private static void bind(long own, boolean waterSeams) {
+		if (ShadeTerrain.own == own) return;
 		try {
 			Linker linker = Linker.nativeLinker();
 			MethodHandle shade = linker.downcallHandle(native_("mco_shade"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
@@ -119,19 +161,18 @@ public final class ShadeTerrain {
 			shadeFs = linker.downcallHandle(native_("mco_shade_fs"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
 			shadeBuilt = linker.downcallHandle(native_("mco_shade_built"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG));
 			shadePrewarm = linker.downcallHandle(native_("mco_shade_prewarm"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
+			shadeSeenImport = linker.downcallHandle(native_("mco_shade_seen_import"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
 			if (mcopt.metal.shade.ShadeExperimental.PTGI) {
 				shadeSeen = linker.downcallHandle(native_("mco_shade_seen"), FunctionDescriptor.of(JAVA_INT));
 				shadePrewarmGi = linker.downcallHandle(native_("mco_shade_prewarm_gi"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT));
 				shadeGiDefer = linker.downcallHandle(native_("mco_shade_gi_defer"), FunctionDescriptor.ofVoid(JAVA_INT));
 				shadeSeenExport = linker.downcallHandle(native_("mco_shade_seen_export"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT));
-				shadeSeenImport = linker.downcallHandle(native_("mco_shade_seen_import"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
 			}
 		} catch (Throwable t) {
 			throw new IllegalStateException("mcopt-shade: own terrain's shade slots", t);
 		}
-		ShadeTerrain.own = own;
 		ShadeTerrain.waterSeams = waterSeams;
-		prewarm();
+		ShadeTerrain.own = own;
 	}
 
 	private static java.lang.foreign.MemorySegment native_(String name) {
@@ -164,6 +205,10 @@ public final class ShadeTerrain {
 			translucentBits |= ShadeMsl.GI;
 		} else if (aoBits != 0 && variantReady(false, opaqueBits | aoBits)) {
 			opaqueBits |= aoBits;
+		}
+		if (!gi) {
+			opaqueBits = readyOrFull(false, opaqueBits);
+			translucentBits = readyOrFull(true, translucentBits);
 		}
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
@@ -250,6 +295,20 @@ public final class ShadeTerrain {
 	// shader. A missing AO stage keeps ordinary lighting until its library and the layouts seen so far are ready.
 	private static final java.util.Set<Integer> VARIANT_READY = ConcurrentHashMap.newKeySet(), VARIANT_STARTED = ConcurrentHashMap.newKeySet();
 
+	/** The start-up warm-up's variants (TRANSLUCENT | lean bits) whose library and pipelines are both done. */
+	private static final java.util.Set<Integer> WARMED = ConcurrentHashMap.newKeySet();
+
+	/**
+	 * (issue #219) bits, or 0, the full stage (the same image, only slower), while the start-up warm-up still has bits' library or
+	 * pipelines to build: a world entered early, or a change of weather, light or dimension before the queue is done, then waits
+	 * for neither.
+	 */
+	private static int readyOrFull(boolean translucent, int bits) {
+		int t = translucent ? TRANSLUCENT : 0;
+		if (!warming || (bits & ~255) != 0 || WARMED.contains(t | bits) || !WARMED.contains(t) || !LIBRARIES.containsKey(t | bits)) return bits;
+		return 0;
+	}
+
 	private static boolean variantReady(boolean translucent, int bits) {
 		int key = (translucent ? TRANSLUCENT : 0) | bits;
 		if (VARIANT_READY.contains(key)) return true;
@@ -259,7 +318,7 @@ public final class ShadeTerrain {
 			if (f == null) {
 				f = mine;
 				Runnable task = () -> mine.complete(compile(translucent, bits));
-				if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+				queue(task, frames > 0);
 			}
 			f.whenComplete((lib, ex) -> {
 				if (lib == null || lib == 0) return; // (failed: the variant without stays)
@@ -272,10 +331,15 @@ public final class ShadeTerrain {
 					}
 					VARIANT_READY.add(key);
 				};
-				if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+				queue(task, frames > 0);
 			});
 		}
 		return false;
+	}
+
+	/** A build off the render thread. first: on the pool as any; else, from the start-up warm-up, behind the game's own load and work. */
+	private static void queue(Runnable task, boolean first) {
+		if (!(warming ? mcopt.metal.shade.ShadeCompile.afterLoad(task, first) : mcopt.metal.shade.ShadeCompile.background(task))) COMPILER.execute(task);
 	}
 
 	private static volatile boolean giVariant, giPrewarmed;
@@ -593,13 +657,31 @@ public final class ShadeTerrain {
 				f = mine;
 			}
 		}
+		if (f instanceof StageLibrary stage) stage.run(); // (still behind the pool's queue: built here)
 		return f.join();
+	}
+
+	/** A variant's library, built by whichever thread runs it first. */
+	private static final class StageLibrary extends CompletableFuture<Long> implements Runnable {
+		private final boolean translucent;
+		private final int bits;
+		private final AtomicBoolean claimed = new AtomicBoolean();
+
+		StageLibrary(boolean translucent, int bits) {
+			this.translucent = translucent;
+			this.bits = bits;
+		}
+
+		@Override public void run() {
+			if (claimed.compareAndSet(false, true)) complete(compile(this.translucent, this.bits));
+		}
 	}
 
 	private static long compile(boolean translucent, int bits) {
 		long t0 = System.nanoTime();
 		try {
-			long lib = ShadeRender.library(ShadeMsl.ownFragmentSource(translucent, bits, waterSeams));
+			String source = ShadeMsl.ownFragmentSource(translucent, bits, waterSeams);
+			long lib = ShadeRender.ready() ? ShadeRender.library(source) : mcopt.metal.shade.ShadeCompile.library(warmCtx, source);
 			if (Boolean.getBoolean("mcopt.shade.terrain.log")) {
 				System.out.println(String.format("[mcopt] shade: own terrain stage %s lean %d built in %.0f ms", translucent ? "translucent" : "opaque", bits,
 					(System.nanoTime() - t0) / 1e6));
@@ -622,12 +704,34 @@ public final class ShadeTerrain {
 	 * then the translucent layer's water variants (above water, no moving water near, the leanDev ones).
 	 */
 	private static void prewarm() {
-		if (!ShadeRender.ready()) return; // (frame() tries again: no device to build with yet)
+		if (!warming && !ShadeRender.ready()) return; // (frame() tries again: no device to build with yet)
+		if (prewarmed) return; // (the start-up warm-up queued them)
 		prewarmed = true;
+		boolean pipelines = warming && PREWARM_PIPELINES;
 		int tag = ShadeLean.tag();
 		List<int[]> sets = new ArrayList<>();
-		sets.add(new int[] {0, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)});
-		sets.add(new int[] {1, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)});
+		if (!warming) {
+			sets.add(new int[] {0, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)});
+			sets.add(new int[] {1, tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)});
+		} else if (ShadeLean.ON) {
+			// (FIRST of them ahead of the rest, ShadeCompile.afterLoad: a clear day's, and the full stages, which stand in for any
+			// other until it is built: readyOrFull)
+			int day = ShadeMsl.LEAN_OW | ShadeMsl.LEAN_DRY | ShadeMsl.LEAN_NODL | ShadeMsl.LEAN_ABOVE;
+			sets.add(new int[] {0, day});
+			sets.add(new int[] {1, day});
+			sets.add(new int[] {1, day | ShadeMsl.LEAN_NOFALLS});
+			sets.add(new int[] {0, 0});
+			sets.add(new int[] {1, 0});
+			// at the start-up no frame has set a tag: what a session most likely meets first, for a world entered before the queue
+			// is done: the overworld on a clear day, then in the rain, then near a light; each above water, then under it
+			int dry = ShadeMsl.LEAN_DRY, noLight = ShadeMsl.LEAN_NODL;
+			for (int t : new int[] {dry | noLight, noLight, dry}) for (int above : new int[] {ShadeMsl.LEAN_ABOVE, 0}) {
+				int v = ShadeMsl.LEAN_OW | t | above;
+				sets.add(new int[] {0, v});
+				sets.add(new int[] {1, v});
+				sets.add(new int[] {1, v | ShadeMsl.LEAN_NOFALLS});
+			}
+		}
 		if (ShadeLean.ON) {
 			for (int t = 7; t >= 0; t--) {
 				if ((t & ShadeMsl.LEAN_OW) != 0) sets.add(new int[] {0, t | ShadeMsl.LEAN_ABOVE});
@@ -654,13 +758,24 @@ public final class ShadeTerrain {
 			sets.add(new int[] {0, 0});
 			sets.add(new int[] {1, 0});
 		}
+		int at = 0;
 		for (int[] v : sets) {
 			boolean translucent = v[0] == 1;
 			int key = (translucent ? TRANSLUCENT : 0) | v[1];
-			CompletableFuture<Long> mine = new CompletableFuture<>();
+			StageLibrary mine = new StageLibrary(translucent, v[1]);
 			if (LIBRARIES.putIfAbsent(key, mine) != null) continue;
-			Runnable task = () -> mine.complete(compile(translucent, v[1]));
-			if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task); // (v12: on the shader pool when there is one)
+			Runnable task = !pipelines ? mine : () -> {
+				mine.run();
+				long lib = mine.join();
+				if (lib == 0) return; // (never WARMED: the full stage stays)
+				try {
+					int n = (int) shadePrewarm.invokeExact(own, lib, translucent ? 1 | translucentTag(v[1]) : 0, ShadeConfig.HDR ? 1 : 0);
+				} catch (Throwable t) {
+					System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
+				}
+				if (ShadeConfig.HDR) WARMED.add(key); // (without HDR the layouts aren't seeded: its pipelines are built as met)
+			};
+			queue(task, at++ < FIRST); // (v12: on the shader pool when there is one)
 		}
 	}
 

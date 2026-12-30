@@ -21,6 +21,7 @@
 		"ShadeWeatherRendererMixin",
 		"ShadeRainSplashMixin",
 		"ShadeSelfLitMixin",
+		"ShadeShadersLoadedMixin",
 		"ShadeGlowSquidMixin",
 		"ShadeGlowParticleMixin"
 	],
