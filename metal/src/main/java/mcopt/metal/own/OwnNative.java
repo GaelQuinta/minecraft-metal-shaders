@@ -16,6 +16,7 @@ final class OwnNative {
 	private static final Linker LINKER = Linker.nativeLinker();
 
 	private static final MethodHandle TL_RESTART = fn("mc_tl_restart", false, JAVA_INT, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle KERNELS_WARM = fn("mco_kernels_warm", false, null, JAVA_LONG, JAVA_INT, JAVA_INT);
 	private static final MethodHandle UOCC_MAKE = fn("mco_frag_uocc_make", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle NEW = fn("mco_new", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle BUFFER = fn("mco_buffer", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
@@ -103,6 +104,14 @@ final class OwnNative {
 	}
 
 	/** The unit occlusion's pipelines ahead of the first frame that needs them (mco_frag_uocc_make); that frame makes them if this failed. */
+	static void warmKernels(long own, int which, int lanes) {
+		try {
+			KERNELS_WARM.invokeExact(own, which, lanes);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
 	static void uoccMake(long own) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			int ok = (int) UOCC_MAKE.invokeExact(own, stack.nmalloc(1, 1024), 1024);

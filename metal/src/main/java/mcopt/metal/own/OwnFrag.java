@@ -275,6 +275,21 @@ final class OwnFrag {
 	static final int VGROUP = Integer.getInteger("mcopt.own.frag.vGroup", 0), VGROUP_MIN_CORES = Integer.getInteger("mcopt.own.frag.vGroupMinCores", 0);
 	private static final int VGROUP_SH = vGroupShift();
 
+	/** The kernels this session's flags use besides the ones made with the native part (mcown.m's mco_kernels_warm). */
+	static int warmKernels() {
+		Config c = FLAGS;
+		boolean fast = Boolean.getBoolean("mcopt.own.frag.testFast");
+		int which = Boolean.getBoolean("mcopt.own.int.atlasWrite") ? 32 : 0;
+		if (c == null || !c.uocc) return which;
+		return which | (!fast ? 0 : Boolean.getBoolean("mcopt.own.frag.testGather") ? 2 : 1) | (VGROUP_SH > 0 ? 4 : 0)
+			| (TL_A1_SPLIT > 0 && !TL_A1_GATED && SPLIT_NEAR > 0 ? 8 : 0) | (c.pyr > 0 && Boolean.getBoolean("mcopt.own.hizTile") ? 16 : 0);
+	}
+
+	/** The classified cull's lanes per section (0: the cull made with the native part). */
+	static int warmCullLanes() {
+		return FLAGS != null && CULL_R_ON ? CULL_W : 0;
+	}
+
 	/** The draw kinds of the solid and cutout layers with this session's flags on this GPU (for the pipelines built before a world). */
 	static java.util.List<Integer> worldKinds() {
 		Config c = FLAGS;

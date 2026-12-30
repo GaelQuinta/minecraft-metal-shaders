@@ -538,10 +538,12 @@ public final class OwnTerrain {
 		String source = source();
 		boolean seams = OwnWaterMerge.ON;
 		int[] kinds = worldKinds();
+		int kernels = OwnFrag.warmKernels(), lanes = OwnFrag.warmCullLanes();
 		var task = new java.util.concurrent.FutureTask<>(() -> {
 			long own = OwnNative.create(ctx, source, COMPACT, FAT, CPU_CLIP);
 			try {
 				OwnNative.uoccMake(own);
+				OwnNative.warmKernels(own, kernels, lanes);
 				mcopt.metal.shade.terrain.ShadeTerrain.warmUp(ctx, own, seams, kinds); // (before a waiting world can take own over)
 			} catch (Throwable t) {
 				System.out.println("[mcopt] shade: own terrain's stages not built ahead: " + t);
