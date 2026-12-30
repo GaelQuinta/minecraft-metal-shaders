@@ -1245,14 +1245,15 @@ int mco_shade_seen_export(int *out, int cap) {
 }
 // Layouts remembered from earlier sessions or shipped as a seed (the layout above), added to those met so far so that the
 // prewarm builds their twins before they are met. Accept only the plain HDR layouts in the seed. ShadeTerrain's start-up warm-up
-// adds its own the same way (the solid and cutout draws also ungrouped, without bit 11: a GPU below vGroup's core count).
+// adds its own the same way: any plain solid, cutout or translucent kind (OwnTerrain.worldKinds), with no mesh or probe bit.
 void mco_shade_seen_import(const int *in, int n) {
 	if (!in || n > 64) return;
 	for (int i = 0; i < n; i++) {
 		const int *o = in + 8 * i;
 		if (o[0] != 1 || o[7] != 1 || (o[1] != 115 && o[1] != 92) || o[2] || o[3] || o[4] || o[5] != 252) continue;
-		int kind = o[6] & ~0x80000;
-		if ((kind & ~0x800) != 0x40000 && (kind & ~0x800) != 0x40001 && kind != 0x40403 && kind != 0x40003) continue;
+		// (bits 10-15 the pre-pass, grouped, exact table and fog variants, 18 half, 19 lean, 25 tight)
+		int frag = o[6] & 15;
+		if ((frag != 0 && frag != 1 && frag != 3) || (o[6] & ~(15 | (0x3f << 10) | (3 << 18) | (1 << 25)))) continue;
 		OwnSeen k;
 		memset(&k, 0, sizeof k);
 		k.colorCount = 1;
@@ -2264,7 +2265,7 @@ void mco_frag_tie_verify(Own *w, id<MTLBuffer> lists, int on) {
 // The unit occlusion's two pipelines (made by the first frame that needs them, or before it by OwnTerrain's warm-up, while no
 // frame uses w yet). 0: err set.
 int mco_frag_uocc_make(Own *w, char *err, int errCap) {
-	if (w->uoccTest) return 1;
+	if (w->uoccTest && w->uoccFinish) return 1;
 	@autoreleasepool {
 		NSError *e = nil;
 		id<MTLFunction> t = [[w->library newFunctionWithName:@"frag_uocc_test"] autorelease];
@@ -2273,6 +2274,9 @@ int mco_frag_uocc_make(Own *w, char *err, int errCap) {
 		w->uoccFinish = f ? [w->ctx->device newComputePipelineStateWithFunction:f error:&e] : nil;
 		if (!w->uoccTest || !w->uoccFinish) {
 			ownErr(e, "frag_uocc", err, errCap);
+			[w->uoccTest release];
+			[w->uoccFinish release];
+			w->uoccTest = w->uoccFinish = nil;  // (both again at the next call)
 			return 0;
 		}
 	}
@@ -2295,7 +2299,7 @@ int mco_frag_uocc(Own *w, Enc *enc, const void *cullFrame, int cullLength, const
 		// (only in a frame whose phase A grouping was encoded, and with phase B's writer made: else B ungrouped like A)
 		vgSh = ownVgPrepare(w, w->uoccBArgs, &fragFrame, fragLength, (int) cap, w->vgFrameA && !vgFailB && w->uoccFinishG, ffb, &vgSlot);
 	}
-	if (!w->uoccTest && !mco_frag_uocc_make(w, err, errCap)) return -1;
+	if (!mco_frag_uocc_make(w, err, errCap)) return -1;
 	uint8_t qf[256];  // (ownPyramid writes the QuadFrame layout's pyramid fields, up to byte 140)
 	memset(qf, 0, sizeof qf);
 	uint32_t ft[28];  // FragTest: clip (16 floats), screen, hiz0, mips, fine, hull, debug, minLevel, (pad to the struct's 112 bytes)

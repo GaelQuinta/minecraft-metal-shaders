@@ -275,9 +275,20 @@ final class OwnFrag {
 	static final int VGROUP = Integer.getInteger("mcopt.own.frag.vGroup", 0), VGROUP_MIN_CORES = Integer.getInteger("mcopt.own.frag.vGroupMinCores", 0);
 	private static final int VGROUP_SH = vGroupShift();
 
-	/** Whether the class draws are grouped on this GPU (kind bit 11 of their pipelines). */
-	static boolean grouped() {
-		return VGROUP_SH > 0;
+	/** The draw kinds of the solid and cutout layers with this session's flags on this GPU (for the pipelines built before a world). */
+	static java.util.List<Integer> worldKinds() {
+		Config c = FLAGS;
+		if (c == null) return java.util.List.of(0, 1);
+		if (c.mesh || c.posonly) return java.util.List.of(); // (mesh pipelines are not built ahead)
+		int base = (c.half ? K_HALF : 0) | (c.tight ? K_TIGHT : 0);
+		java.util.List<Integer> kinds = new java.util.ArrayList<>();
+		boolean exact = !EXACT_GATED && (A1_EXACT || A2_EXACT && !A2_GATED && SPLIT_NEAR > 0);
+		for (int layer = 0; layer < 2; layer++) for (int lean = 0; lean < (c.lean ? 2 : 1); lean++) {
+			int k = base | layer | (lean == 1 ? K_LEAN : 0);
+			kinds.add(VGROUP_SH > 0 && !c.tight ? k | 1 << 11 : k); // (mcown.m's grouped class draws)
+			if (exact) kinds.add(k | K_EXACT);
+		}
+		return kinds;
 	}
 	/** -Dmcopt.own.frag.vArgsCopy (measurement): the class draws read their arguments from the finishes' private copy, ungrouped. */
 	static final boolean VARGS_COPY = Boolean.getBoolean("mcopt.own.frag.vArgsCopy");

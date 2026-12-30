@@ -22,8 +22,9 @@ The two water pipelines are the same variant: each half of the draw compiles its
 ## What is done now (`mcopt.shade.compile.terrain`, default true)
 
 - `OwnTerrain.warmUp`: the native part is built on the pool from the game's start; the world takes it over.
-- `ShadeTerrain.warmUp`: the layouts a world draws with are known (eight, `seedLayouts`), so each stage variant's library is
-  followed at once by its pipelines. All of it waits until the game's own shaders are in (`ShadeCompile.afterLoad`).
+- `ShadeTerrain.warmUp`: the layouts a world draws with follow from the session's flags and the GPU's cores
+  (`OwnTerrain.worldKinds`: eight on a large GPU, more where phase A2 draws from the exact table), so each stage variant's
+  library is followed at once by its pipelines. A new draw kind has to be added there and pass `mco_shade_seen_import`. All of it waits until the game's own shaders are in (`ShadeCompile.afterLoad`).
 - The clear day's three variants and the two full stages (lean 0) go first. Until another variant is ready the full stage
   stands in for it (`readyOrFull`: the lean variants only leave out code that cannot run), so rain, a torch or the Nether
   soon after joining waits for nothing.

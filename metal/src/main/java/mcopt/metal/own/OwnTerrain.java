@@ -536,10 +536,16 @@ public final class OwnTerrain {
 	public static @Nullable Runnable warmUp(long ctx) {
 		if (!FLAG || !mcopt.metal.shade.terrain.ShadeTerrain.ON || warm != null) return null;
 		String source = source();
-		boolean seams = OwnWaterMerge.ON, grouped = OwnFrag.grouped();
+		boolean seams = OwnWaterMerge.ON;
+		int[] kinds = worldKinds();
 		var task = new java.util.concurrent.FutureTask<>(() -> {
 			long own = OwnNative.create(ctx, source, COMPACT, FAT, CPU_CLIP);
-			OwnNative.uoccMake(own);
+			try {
+				OwnNative.uoccMake(own);
+				mcopt.metal.shade.terrain.ShadeTerrain.warmUp(ctx, own, seams, kinds); // (before a waiting world can take own over)
+			} catch (Throwable t) {
+				System.out.println("[mcopt] shade: own terrain's stages not built ahead: " + t);
+			}
 			return own;
 		});
 		warmCtx = ctx;
@@ -547,11 +553,19 @@ public final class OwnTerrain {
 		return () -> {
 			task.run();
 			try {
-				mcopt.metal.shade.terrain.ShadeTerrain.warmUp(ctx, task.get(), seams, grouped);
+				task.get();
 			} catch (InterruptedException | java.util.concurrent.ExecutionException e) {
 				throw new IllegalStateException(e.getCause() != null ? e.getCause() : e);
 			}
 		};
+	}
+
+	/** The kinds of own's draws in a world with this session's flags (mcown.m's cutout argument), without the probes' and mesh ones. */
+	private static int[] worldKinds() {
+		java.util.List<Integer> kinds = new java.util.ArrayList<>(OwnFrag.worldKinds());
+		if (TRANSLUCENT) for (int lean = 0; lean < (THALF ? 2 : 1); lean++) for (int pre : new int[] {OwnFrag.K_WPRE, 0})
+			kinds.add(3 | (THALF ? OwnFrag.K_HALF : 0) | (lean == 1 ? 1 << 19 : 0) | pre | OwnFrag.tKind());
+		return kinds.stream().mapToInt(Integer::intValue).toArray();
 	}
 
 	/** The warm-up's native part for the terrain being created on ctx; 0: none, or it failed (created as without it, with its error). */
