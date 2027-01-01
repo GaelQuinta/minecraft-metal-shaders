@@ -142,8 +142,8 @@ struct ShadeLook {
 	// conductors (labPBR 1.3's n, k; 0 = every G >= 230 takes the albedo as F0), y the porosity's share of the wet darkening (B
 	// 0-64), z the subsurface scattering (B 65-255), w single tap for labPBR maps (ShadePbr.builtinOnly by default).
 	float4 pbr2;           // 1360
-	// (realistic) x reserved (the labPBR specular's Fresnel is roughness-aware in every style), y the soft block edges' strength
-	// (shade_edges.metal; 0 = off), z their band width in blocks, w reserved
+	// (realistic) x lava noise strength, y the soft block edges' strength
+	// (shade_edges.metal; 0 = off), z their band width in blocks, w packed lava min/max/scale
 	float4 pbr3;           // 1376
 	// (realistic, soft edges) the dynamic lights' block occupancy window that buffer(22) holds: xyz its min block corner
 	// (absolute), w 1 = valid (the module on with its occlusion and the edges wanted), 0 = the edges are off

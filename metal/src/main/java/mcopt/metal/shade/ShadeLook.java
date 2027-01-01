@@ -78,7 +78,7 @@ public final class ShadeLook {
 		PBR_SSR = 1344,
 		// (realistic) x the hard-coded metals, y porosity, z subsurface scattering, w single tap for labPBR maps
 		PBR2 = 1360,
-		// (realistic) x reserved, y the soft edges' strength, z their width (blocks), w reserved (shade_look.metal pbr3);
+		// (realistic) x lava noise strength, y the soft edges' strength, z their width (blocks), w packed lava range (shade_look.metal pbr3);
 		// OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1376, OCC_ORIGIN = 1392,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
@@ -553,6 +553,14 @@ public final class ShadeLook {
 		return bits + 4 * churn + 4096 * core + 1048576 * ember;
 	}
 
+	/** pbr3.w: lava's darkest and brightest (% of its own glow) and the noise's patch scale, float-exact (&lt; 2^24). */
+	static float lavaRange() {
+		int min = Math.round(Live.f("mcopt.shade.lava.min", 1f, 0f, 2f) * 100f);
+		int max = Math.round(Live.f("mcopt.shade.lava.max", 0.85f, 0f, 2f) * 100f);
+		int scale = Math.round(Live.f("mcopt.shade.lava.scale", 1.3f, 0.25f, 4f) * 20f);
+		return min + 256 * max + 65536 * scale;
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		// Restrict the look to low sky access at the eye. Raw skylight clears it on exit while entry follows the smoothed eye.
@@ -836,12 +844,10 @@ public final class ShadeLook {
 		// shaders treat 230-255 as 255, "albedo = F0", which is what x = 0 keeps)
 		put4(b, PBR2, ShadePbr.extra("metals", false), ShadePbr.extra("porosity", Realistic.style()),
 			ShadePbr.extra("sss", Realistic.style()), Live.b("mcopt.shade.pbr.singleTap", ShadePbr.builtinOnly()) ? 1f : 0f);
-		// (realistic) x and w reserved (the labPBR specular's roughness-aware Fresnel is always on since #102's model)
-		put4(b, PBR3, 0f, 0f, 0f, 0f);
 		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
 		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
 		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
-		b.putFloat(PBR3 + 4, edges).putFloat(PBR3 + 8, Realistic.edgeWidth());
+		put4(b, PBR3, Live.f("mcopt.shade.lava.noise", 0f, 0f, 2f), edges, Realistic.edgeWidth(), lavaRange());
 		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
 			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)

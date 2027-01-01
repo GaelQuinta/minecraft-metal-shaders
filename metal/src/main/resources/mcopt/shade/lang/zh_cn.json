@@ -1121,5 +1121,13 @@
   "A little more variety of colour: a warm white core, a bluish grey middle, muted blue-violet ends. No cost per frame.": "色彩略微更丰富：暖白色的核心、偏蓝灰的中段、柔和蓝紫色的两端。不增加每帧开销。",
   "13%": "13%",
   "Night horizon": "夜间地平线",
-  "A clear night's horizon: blue near the ground, stars down to it, far hills as dark silhouettes. Bluer by moonlight.": "晴朗夜晚的地平线：近地面呈蓝色，星星一直延伸到地平线，远处的山丘成为深色剪影。有月光时更蓝。"
+  "A clear night's horizon: blue near the ground, stars down to it, far hills as dark silhouettes. Bluer by moonlight.": "晴朗夜晚的地平线：近地面呈蓝色，星星一直延伸到地平线，远处的山丘成为深色剪影。有月光时更蓝。",
+  "Lava noise": "熔岩纹理变化",
+  "Patches of dark crust and hot melt so lava does not repeat. 0 % is off.": "用暗色硬壳和炽热熔流打破熔岩的重复纹理。0% 为关闭。",
+  "Noise size": "熔岩纹理大小",
+  "How big the lava's patches are. Only with lava noise on.": "熔岩斑块的大小。仅在开启熔岩纹理变化时有效。",
+  "Lava minimum": "熔岩最低亮度",
+  "How bright lava's darkest crust is.": "熔岩最暗硬壳的亮度。",
+  "Lava maximum": "熔岩最高亮度",
+  "How bright lava's hottest parts are.": "熔岩最热部分的亮度。"
 }
