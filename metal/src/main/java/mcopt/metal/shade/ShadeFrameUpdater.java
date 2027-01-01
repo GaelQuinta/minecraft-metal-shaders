@@ -217,11 +217,28 @@ public final class ShadeFrameUpdater {
 			int phase = Live.b(ShadeLook.U + "moonPhases", true) ? sky.moonPhase.index() : 0;
 			f.moonPhase = MOON_BRIGHTNESS[Math.floorMod(phase, 8)];
 			moonPhaseIndex = phase;
+			f.sunVisible = 1f;
+			f.moonLit = 1f;
+			f.moonRed = 0f;
+			// (lunar orbit) the moon on its own orbit: its place, its lit share from the true sun-moon angle, and the two eclipses'
+			// shares of light (LunarOrbit); vanilla's moon opposite the sun above stays the answer while the orbit is off
+			ShadeMoonMap.ensure(); // (real moon map) loads the NASA maps once, when they are installed
+			LunarOrbit.State lunar = LunarOrbit.update(sunAngle, phase, state.gameTime + (double) partial);
+			if (lunar.valid()) {
+				f.moonDir.set((float) lunar.dir[0], (float) lunar.dir[1], (float) lunar.dir[2]);
+				if (lunar.realPhase) f.moonPhase = (float) (lunar.lit * lunar.moonLit); // ROTATION keeps vanilla's phase (and its brightness)
+				f.moonLit = (float) lunar.moonLit;
+				f.sunVisible = (float) lunar.sunVisible;
+				f.moonRed = (float) lunar.moonRed;
+			}
 			// (blood moon) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
-			// and the game's own phase: "Moon phases" off draws every moon full, which makes none of them an eclipse
+			// and the game's own phase: "Moon phases" off draws every moon full, which makes none of them an eclipse. On the real
+			// orbit, which the game's phase says nothing about, the orbit's own full moon. The orbit's lunar eclipse goes in too
+			// (moonRed): one tint for both
 			long clock = level != null ? level.getDefaultClockTime() : 6000L;
 			ShadeBloodMoon.update(Math.floorDiv(clock - 6000L, 24000L), Math.floorMod(clock, 24000L) >= 6000L,
-				Math.floorMod(sky.moonPhase.index(), 8) == 0, (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI))));
+				LunarOrbit.fullMoonTonight(sky.moonPhase.index()), (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI))), f.moonRed);
+			f.moonRedExt = ShadeBloodMoon.turned();
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
 			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
@@ -238,6 +255,9 @@ public final class ShadeFrameUpdater {
 		} else {
 			f.sunDir.set(0f, 1f, 0f);
 			f.moonDir.set(0f, -1f, 0f);
+			f.sunVisible = f.moonLit = 1f;
+			f.moonRed = f.moonRedExt = 0f;
+			LunarOrbit.off();
 			f.starBrightness = 0f;
 			f.meteorShower = 0f;
 			ShadeBloodMoon.clear();
@@ -353,7 +373,7 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;
-			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
+			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime, partial);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
 		int fireflies = ShadeFireflies.on() ? 1 : 0; // (the firefly bush's points are meshed with or without their emission)
@@ -394,6 +414,7 @@ public final class ShadeFrameUpdater {
 		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
 			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr ? ShadeAo.requested(f) : 0);
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
+		if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.WaterWake.active()) mcopt.metal.shade.water.WaterWake.simulate(ShadeBindings.ctx(), enc); // the player's wake, after the bake
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
 		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
 		ShadePost.beginAo(aoReader);

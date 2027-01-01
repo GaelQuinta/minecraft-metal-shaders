@@ -700,7 +700,7 @@ public final class ShadePixelGi {
 			float[] fill = frame.sky.ambientSky;
 			if (daylight && Live.b(GiTestKey.SKY_BLEND, true)) {
 				ShadeGiSky.fill(new ShadeSky.Sky(frame.sunDir.x, frame.sunDir.y, frame.sunDir.z, frame.moonDir.x, frame.moonDir.y, frame.moonDir.z,
-					frame.moonPhase, frame.rain, frame.thunder), frame.sky.ambientSky, tracedFill);
+					frame.moonPhase, frame.rain, frame.thunder, frame.sunVisible, frame.moonLit), frame.sky.ambientSky, tracedFill);
 				fill = tracedFill;
 			}
 			// Test switch mcopt.shade.ptgi.test.look.nightSky (off by default; look.sky, when on, already applies the whole tint): the

@@ -67,6 +67,18 @@ public class OwnDump {
 		if (water.contains("#define SHADE_POM\n") || !water.contains("#define SHADE_WATER_STARS 1") || !water.contains("#define SHADE_SHADOW_PIXEL\n"))
 			throw new AssertionError("Translucent material flags");
 		Files.writeString(out.resolve("frag_t_pbr_pixel_stars.metal"), water);
+		// Wake is opt-in and translucent only. Exercise it alone and with the other water variant bits.
+		String wakeDefine = "#define SHADE_WATER_WAKE 1";
+		if (water.contains(wakeDefine) || ShadeMsl.ownFragmentSource(false, ShadeMsl.WATER_WAKE).contains(wakeDefine))
+			throw new AssertionError("Wake leaked into ordinary water or opaque terrain");
+		if (mcopt.metal.shade.water.WaterWake.CODE) {
+			for (int b : new int[] {0, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS,
+					pixel | ShadeMsl.WATER_STARS | ShadeMsl.PBR_MATERIALS | ShadeMsl.GI}) {
+				String src = ShadeMsl.ownFragmentSource(true, b | ShadeMsl.WATER_WAKE, true);
+				if (!src.contains(wakeDefine) || !src.contains("waterWake [[texture(44)]]")) throw new AssertionError("Wake ABI");
+				Files.writeString(out.resolve(((b & ShadeMsl.GI) != 0 ? "frag_t_gi_wake_" : "frag_t_wake_") + b + ".metal"), src);
+			}
+		}
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }

@@ -33,6 +33,7 @@ import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeFrame;
 import mcopt.metal.shade.ShadeLean;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.water.WaterWake;
 import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.taa.ShadeTaa;
 
@@ -216,6 +217,11 @@ public final class ShadeTerrain {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
 			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
 		}
+		// Ask for the exact water variant (including stars and WOFF). Keep ordinary water until it is ready.
+		if (WaterWake.active()) {
+			int want = translucentBits | ShadeMsl.WATER_WAKE;
+			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
+		}
 		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
 		boolean gi = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running()
 			&& giReady(opaqueBits | ShadeMsl.GI, translucentBits | ShadeMsl.GI);
@@ -261,9 +267,9 @@ public final class ShadeTerrain {
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
 		// Native shadeFs must stay nonnegative. Opaque bit 6 is POM, 7 is SSGI.
-		// Bit 17 identifies water stars. A missing stage already uses -1 (mcown.m ownPipeline).
+		// Native bits 16 and 17 identify wake and stars. ownPipeline already checks each library for nil.
 		int key = stageTag(opaqueBits) | pomTag(opaqueBits)
-			| ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
+			| ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits)
 			| ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
@@ -350,7 +356,7 @@ public final class ShadeTerrain {
 	// byte to prewarm: the library being prepared need not be this frame's variant.
 	private static int translucentTag(int bits) {
 		if (!mcopt.metal.shade.water.ShadeWater.MODULE) bits |= ShadeMsl.LEAN_NOFALLS;
-		return stageTag(bits) << 8;
+		return stageTag(bits) << 8 | ((bits & ShadeMsl.WATER_WAKE) != 0 ? 1 << 16 : 0);
 	}
 
 	// Live variants that can wait for background compilation. A missing water-off stage keeps the full water
@@ -371,7 +377,7 @@ public final class ShadeTerrain {
 	private static int readyOrFull(boolean translucent, int bits) {
 		int t = translucent ? TRANSLUCENT : 0;
 		// When the requested lean stage is still compiling, keep the exact same material and shadow model.
-		// Water stars, WOFF, AO and GI have their own readiness gates above and must never be stripped here.
+		// Wake, water stars, WOFF, AO and GI have their own readiness gates above and must never be stripped here.
 		int full = bits & (ShadeMsl.SHADOW_PIXEL | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM);
 		if ((bits & ShadeMsl.PBR_MATERIALS) != 0 && bits != full && (bits & ~(255 | full)) == 0) {
 			if (VARIANT_READY.contains(t | full) && !variantReady(translucent, bits)) return full;
@@ -795,6 +801,7 @@ public final class ShadeTerrain {
 		prewarmed = true;
 		boolean pipelines = warming && PREWARM_PIPELINES;
 		shadowPixel = shadowPixelBit();
+		int wake = WaterWake.setting() > 0f ? ShadeMsl.WATER_WAKE : 0;
 		int tag = ShadeLean.tag();
 		List<int[]> sets = new ArrayList<>();
 		if (!warming) {
@@ -840,11 +847,19 @@ public final class ShadeTerrain {
 			}
 			// (1.2.9) the player's water settings that are off (their variants, above water, no moving water near first)
 			int woff = mcopt.metal.shade.water.ShadeWater.ON ? mcopt.metal.shade.water.ShadeWater.offBits() : 0;
-			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) startVariant(true, shadowPixel | ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT, VARIANT_AHEAD, false);
+			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) {
+				int bits = shadowPixel | ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT;
+				startVariant(true, bits, VARIANT_AHEAD, false);
+				if (wake != 0) startVariant(true, bits | wake, VARIANT_AHEAD, false);
+			}
 			if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.ShadeWater.starReflCode() != 0)
 				for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) for (int above : new int[] {ShadeMsl.LEAN_ABOVE, 0}) {
 					int stars = shadowPixel | ShadeMsl.LEAN_OW | t << 1 | above | nf | ShadeMsl.WATER_STARS;
 					startVariant(true, stars, VARIANT_AHEAD, false);
+					if (wake != 0) {
+						startVariant(true, stars | wake, VARIANT_AHEAD, false);
+						if (above != 0 && woff != 0) startVariant(true, stars | wake | woff << ShadeMsl.WOFF_SHIFT, VARIANT_AHEAD, false);
+					}
 					if (above != 0 && woff != 0) startVariant(true, stars | woff << ShadeMsl.WOFF_SHIFT, VARIANT_AHEAD, false);
 				}
 		} else {
@@ -856,6 +871,8 @@ public final class ShadeTerrain {
 		for (int[] v : sets) {
 			boolean translucent = v[0] == 1;
 			int bits = v[1] | shadowPixel;
+			if (translucent && wake != 0 && (bits & ShadeMsl.LEAN_NETHER) == 0)
+				startVariant(true, bits | wake, VARIANT_AHEAD, false);
 			int key = (translucent ? TRANSLUCENT : 0) | bits;
 			StageLibrary mine = new StageLibrary(translucent, bits);
 			mine.coveredLayouts = seeded;

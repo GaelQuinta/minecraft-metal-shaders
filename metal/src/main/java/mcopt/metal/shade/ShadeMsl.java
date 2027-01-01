@@ -164,6 +164,8 @@ public final class ShadeMsl {
 	public static final int WATER_STARS = 1 << 13;
 	/** Both terrain stages. The grid size stays live in ShadeFrame. */
 	public static final int SHADOW_PIXEL = 1 << 14;
+	/** Translucent only. An idle or disabled wake must not cost water fragments registers or a texture. */
+	public static final int WATER_WAKE = 1 << 15;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -204,6 +206,7 @@ public final class ShadeMsl {
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
 			+ (translucent && (leanBits & WATER_STARS) != 0 ? "#define SHADE_WATER_STARS 1\n" : "")
+			+ (translucent && (leanBits & WATER_WAKE) != 0 ? mcopt.metal.shade.water.WaterWake.prelude() : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")

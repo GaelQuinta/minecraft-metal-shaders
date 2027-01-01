@@ -3,7 +3,7 @@
 An occasional night when the full moon turns red: its disc, the glow around it, the moonlight and with it everything
 the moonlight reaches (the ground, the clouds, the water's glint, the night sky's own scattering). Issue #174, part 2.
 The code is `ShadeBloodMoon.java`, three helpers in `shade_common.metal` (`shadeBloodMoon`, `shadeMoonTint`,
-`shadeMoonDiscTint`) and the eclipsed disc in `shade_m2.metal` (`shadeBloodDisc`, `shadeMoonDiscColour`). Off by
+`shadeMoonDiscTint`) and the blood moon's disc in `shade_m2.metal` (`shadeBloodDisc`, `shadeMoonDiscColour`). Off by
 default: `mcopt.shade.bloodMoon=off`, and then nothing is written and every colour is the constant it was.
 
 ## One value
@@ -15,10 +15,10 @@ There is one value, the strength (0 none .. 1 the moon fully turned), worked out
 |---|---|
 | `ShadeSky.compute`, `ShadeSky.radiance` (the moonlight on the ground, the sky's light on faces, GI's sky) | `ShadeSky.moonTint` in place of `MOON_TINT`, `moonLight` in the moon's intensity (both written by `ShadeBloodMoon`) |
 | `shadeSkyRadiance` (the sky LUT) | `shadeMoonTint(f)` in place of the constant `(0.85, 0.95, 1.25)` |
-| the moon's disc (`shadeSkyRadiance2`) and its mirror image on wet ground (`weather_surface.metal`) | `shadeMoonDiscColour`: the plain disc times `(0.92, 0.96, 1.05)` as before, mixed toward `shadeBloodDisc` by the strength |
+| the moon's disc (`shadeSkyRadiance2`) and its mirror image on wet ground (`weather_surface.metal`) | `shadeMoonDiscColour`: the plain disc (`shadeMoonDisc`), mixed toward `shadeBloodDisc` by how far a blood moon has turned (`ShadeLook.celestial[2].w`, `ShadeBloodMoon.turned()`) |
 | a kept moon texture (`celestial.fs.metal`, `mcopt.shade.moon=false`) | `shadeMoonDiscTint(f)`, a flat tint over the plain disc's, only while the strength is above 0 |
 | the haze's glow around the moon (`shadeMoonGlow`, `ShadeSky.Sky.moonGlow`) and the halo (`ShadeLook`, user5.w) | times what a blood moon keeps of it, down to `GLOW` = 0.25 |
-| the disc's size (`ShadeLook`, sunGeom.z) | times `ShadeBloodMoon.size()`, 1.3 the whole of a blood moon's night |
+| the disc's size (`ShadeLook.moonScale`: sunGeom.z, and the lunar orbit's eclipses) | times `ShadeBloodMoon.size()`, 1.3 the whole of a blood moon's night |
 | the water's glint, the clouds, the wet ground's highlight | nothing new: they are lit by `ShadeFrame.sunColor`, the moonlight by night |
 
 The shaders get the strength and the tone as the second and third bytes of `ShadeFrame.ambientAway.w`
@@ -30,13 +30,26 @@ its key, and the dark nights' reference midnight
 (`ShadeLook.darkNightEv`) is computed with the same tint, so the exposure follows a dimmer, redder moon as it follows a
 thinner one.
 
-A system that decides for itself when the moon turns and how far (an eclipse on a moon orbit of its own, issue #191)
-has only the strength to drive: `update` is the one place that sets it.
+## The lunar orbit's eclipses (issue #191, `MOON.md`)
+
+A lunar eclipse of the lunar orbit turns the moonlight red through the same value, so the ground, GI, the sky LUT and the glow
+have one tint to read whichever made it. `update` takes the eclipse's share of the disc in the umbra (`ShadeFrame.moonRed`):
+the strength is the larger of the two and the tone the mean of `TONE` and `ECLIPSE_TONE` (0.32: `(1.47, 0.55, 0.33)`, the copper
+the Earth's shadow has on the disc) weighed by each one's part. The blood moon keeps three things to itself:
+
+- its disc: `turned()` (`ShadeFrame.moonRedExt`, `celestial[2].w`) is the blood moon's strength without the eclipse's. In an
+  eclipse the Earth's shadow crosses the disc pixel by pixel (`shadeMoonDisc`), and `shadeBloodDisc` over it would hide it;
+- the light it keeps (`light`): an eclipse has its own share, `ShadeFrame.moonLit`; on a night with both they multiply;
+- its size.
+
+A kept moon texture turns the orbit off, so only the blood moon reaches `shadeMoonDiscTint`.
 
 ## Which nights, and when in the night
 
 - Only the game's full moon turns (its own phase: with "Moon phases" off every moon is drawn full, which makes none of
-  them an eclipse). That is one night in eight.
+  them an eclipse). That is one night in eight. In the lunar orbit's Realistic mode, which the game's phase says nothing
+  about, it is the orbit's own full moon, one night in 29.5 (`LunarOrbit.fullMoonTonight`: the night the full moon falls in,
+  asked once a night).
 - Among the full moons, the share the menu sets: rare 1 in 4, often 1 in 2, "every full moon". The roll is a hash of
   the night's number, a night belonging to the day it starts in, as the aurora's nights
   (`Math.floorDiv(clock - 6000, 24000)`). Its own hash: a blood moon says nothing about the night's aurora or weather.
@@ -64,9 +77,9 @@ and beside clouds brighter still. What was wrong, and what `shadeBloodDisc` does
   fixed direction in the disc's own frame (the limb turns with the maria as the moon crosses the sky). Greener ends
   (`0.30` at the limb, `0.065` on the face) came out orange and yellow at this brightness.
 - **No face.** The plain disc's maria are 0.09 against 0.17 and its craters small rings; in the shadow's flat light the
-  maria are all there is to see. The blood disc has its own: five soft patches near the plain disc's, summed so that
-  neighbours run into each other, their shores moved by noise (round patches read as a stamp, and thresholded harder
-  they merged into one shape), 0.38 against 1, over a little uneven ground. No craters.
+  maria are all there is to see: 0.38 against 1, over a little uneven ground, no craters. The blood disc had five soft patches
+  of its own, near the old plain disc's; since the plain disc has the real maria (#209) it takes those (`lunarMare`), turned by
+  the same libration and roll, or the face would change while the moon turns. The shadow's direction is the sky's, not the face's.
 - **Dim next to the sky around it.** The disc is 2.2 times the plain highlands' radiance (at 1.2 a cirrus in the
   moonlight outshone it, at 3.5 to 4.5 the face went orange), and the haze's glow and the halo keep a quarter of
   theirs. All of the glow gone left the disc pasted on; 0.4 began to veil it again.
@@ -82,7 +95,7 @@ Looked at in the lab (M1 Max, 3840x2036, one run per comparison, live keys betwe
 highlands, the glow at 0, 0.15, 0.3, 0.4 and 1, the size at 1, 1.3 and 1.6, in a clear sky and behind cirrus; the turn
 at ticks 12900 to 15400 of night 8; the seeded nights (night 8, a full moon whose roll is 0.104: red with rare, often
 and always; night 9, no full moon: plain with always; night 0, a full moon whose roll is 0.752: plain with rare, red
-with always). The disc's shape was first worked out without the game, in a copy of `tools/shade/clouds` whose
+with always). These looks were before the maria were the plain disc's (#209): since then the disc has only been drawn offline. Its shape was first worked out without the game, in a copy of `tools/shade/clouds` whose
 composite draws the moon.
 
 ## Dev keys

@@ -389,7 +389,7 @@ public final class ShadeWater {
 
 	private static long state;
 	private static boolean failed;
-	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(176).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
+	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(192).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
 	private static int captures;
 
 	/** Render thread only. The model may remap either water sprite, or publish zero rectangles during reload. */
@@ -479,7 +479,7 @@ public final class ShadeWater {
 	}
 
 	/** Lazily creates the native state (first bind or frame). False after a failure: the shaders then fall back by themselves. */
-	private static boolean ready(long ctx) {
+	static boolean ready(long ctx) {
 		if (state != 0) return true;
 		if (failed || ctx == 0) return false;
 		try {
@@ -520,7 +520,11 @@ public final class ShadeWater {
 	/** (2.0.1 opt) ShadeResources entry for the baked 256^2 mipmapped sea swell texture (shade_look.metal waterSwell). */
 	static final int RES_SWELL = 15;
 
-	/** The module's own passes (wave bake, coarse depth): prelude + post (shade_fs_vs) + this prelude. */
+	/** (WaterWake) the wake sim's current texture, bound at texture(44). */
+	static void setWake(long tex) {
+		if (state != 0) WaterNative.setWake(state, tex);
+	}
+
 	/** How many scene copies so far. Dry translucent draws may skip capture. */
 	static int captures() {
 		return captures;
@@ -537,7 +541,7 @@ public final class ShadeWater {
 
 	/** The module's own passes' source: prelude + post (shade_fs_vs) + this prelude. */
 	public static String librarySource() {
-		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + prelude();
+		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + WaterWake.prelude() + prelude();
 	}
 
 	/**
@@ -774,6 +778,7 @@ public final class ShadeWater {
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
 			.putFloat(152, Math.clamp(Integer.getInteger("mcopt.shade.water.devSsr", 0), 0, 7) + 8 * ssrBelow() + 4096 * mirror() + starReflCode() / 256f).putFloat(156, 0f); // (z: SSR flags, samples, mirror mode and fractional star code; w: mcwater.m)
 		drift(p, waterTime); // (2026-12-10) a current's drift
+		WaterWake.params(p, 176); // (WaterWake) the player's wake
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}
 }

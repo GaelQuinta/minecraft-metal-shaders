@@ -72,7 +72,8 @@ struct ShadeFrame {
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
 	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1;
-	                            //      [0].w shadow texels per block, [1].w night land darkening, [2..5].w reserved,
+	                            //      [0].w shadow texels per block, [1].w night land darkening, [2..5].w a solar eclipse's (lunar orbit):
+	                            //      [2] totality glow, [3] metallic light, [4] corona seed, [5] crescent shadows on; [6].w free,
 	                            //      [7].w the luma a mirrored star must pass (shade_m2.metal shadeStarGate)
 	                            //      (index i <-> x = i / 3.5 - 1; the sun moves in the x-y plane, so x alone sets the angle to it)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
@@ -378,8 +379,8 @@ static inline float3 shadeSunsetStretch(float3 dir, float3 sun, float sunY, floa
 	return float3(dir.xz * sqrt(max(1.0 - y * y, 0.0) / max(dl, 1e-8)), y).xzy;
 }
 
-// (blood moon, mcopt.shade.bloodMoon) Tonight's blood moon: x how far the moon has turned (0 on every other night .. 1), y its
-// tone (0 copper .. 1 crimson). The second and third bytes of ambientAway.w (ShadeBloodMoon.packFrame), beside the glow
+// (blood moon, mcopt.shade.bloodMoon; a lunar eclipse of the lunar orbit) The red moon: x how far its light has turned (0 on every
+// other night .. 1), y its tone (0 copper .. 1 crimson). The second and third bytes of ambientAway.w (ShadeBloodMoon.packFrame), beside the glow
 // squid's first
 static inline float2 shadeBloodMoon(constant ShadeFrame &f) {
 	uint u = uint(f.ambientAway.w);
@@ -406,6 +407,26 @@ static inline float shadeMoonGlow(constant ShadeFrame &f) {
 	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x) * mix(1.0, 0.25, shadeBloodMoon(f).x); // (blood moon) ShadeBloodMoon.GLOW
 }
 
+// (eclipse light) The sky and the light through a solar eclipse: ShadeSky.eclipseSky, term for term (the share of the sun the
+// moon leaves is the frame's sun intensity over the full one, ShadeSky.SUN_INTENSITY). Metallic: while the sun is a crescent
+// the sky turns cool, silvery and a little desaturated. Totality: a faint all-round horizon band, peach low and mauve higher
+// up, like a very weak sunset that is not red (the air beyond the moon's shadow is still lit).
+#define SHADE_SUN_INTENSITY 20.0f
+static inline float3 shadeEclipseSky(float3 sky, float3 dir, constant ShadeFrame &f) {
+	float e = 1.0 - saturate(f.atmosphere.x / SHADE_SUN_INTENSITY);
+	if (e < 0.3) return sky;
+	// horizon[2].w the glow's strength, horizon[3].w the metallic light's (user.eclipseGlow, user.eclipseMetal; 1 = as designed, 0 = off)
+	float m = min(smoothstep(0.30, 0.90, e) * (1.0 - smoothstep(0.985, 1.0, e)) * f.horizon[3].w, 1.0);
+	float g = smoothstep(0.90, 0.995, e) * smoothstep(0.02, 0.25, f.sunDirWorld.w) * (1.0 - 0.7 * f.weather.x) * f.horizon[2].w;
+	float l = shadeLuma(sky);
+	sky = mix(sky, float3(l), 0.35 * m) * (1.0 + (float3(0.90, 0.98, 1.10) - 1.0) * m);
+	if (g > 0.0) {
+		float a = min(abs(dir.y), 1.0), band = pow(1.0 - a, 6.0), up = smoothstep(0.0, 0.4, a);
+		sky += mix(float3(1.00, 0.60, 0.40), float3(0.78, 0.58, 0.70), up) * (SHADE_SUN_INTENSITY * 0.004) * band * g * f.atmosphere.w;
+	}
+	return sky;
+}
+
 // The sky's radiance along dir (no sun disc): sun and moon scattering, faint airglow, overcast in rain. Linear, pre-exposure.
 // art: M3 sunset art (shadeSunsetGrade) instead of M2's shadeGoldenHour.
 static inline float3 shadeAwaySunset(float3 sky, float3 dir, constant ShadeFrame &f) {
@@ -429,6 +450,7 @@ static float3 shadeSkyRadiance(float3 dir, constant ShadeFrame &f, thread float3
 	sky *= art ? shadeSunsetGrade(dir, f.sunDirWorld.xyz, f.sunDirWorld.w, rain) : shadeGoldenHour(dir.y, f.sunDirWorld.w, rain);
 	if (art) sky = shadeSunsetChroma(sky, f.sunDirWorld.w, rain);
 	sky = mix(sky, float3(l) * float3(0.92, 0.96, 1.0) * (1.0 - 0.45 * f.weather.y), rain * 0.75) * f.atmosphere.w;
+	sky = shadeEclipseSky(sky, dir, f);
 	transmittance = tr;
 	return gradeAway ? shadeAwaySunset(sky, dir, f) : sky;
 }

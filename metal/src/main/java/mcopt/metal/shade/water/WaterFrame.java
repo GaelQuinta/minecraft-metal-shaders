@@ -20,6 +20,10 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.block.FluidModel;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 
@@ -34,12 +38,46 @@ public final class WaterFrame {
 	private WaterFrame() {
 	}
 
-	public static void update(long ctx, ClientLevel level, double camX, double camY, double camZ, boolean underwater, float wetness, float waterTime) {
+	public static void update(long ctx, ClientLevel level, double camX, double camY, double camZ, boolean underwater, float wetness, float waterTime, float partial) {
 		boolean sprites = sprites();
 		WaterFlowScan.update(level, camX, camY, camZ); // (FT2.11) moving water near: the translucent terrain's variant with its look
 		WaterOpenScan.update(level, camX, camZ); // (2026-11-02, S2) where the swell belongs (only while it is on)
 		float surface = underwater && level != null ? surfaceAbove(level, camX, camY, camZ) : 0f;
+		wake(level, camX, camZ, partial); // (before frame: its params go in with the water's)
 		ShadeWater.frame(ctx, sprites ? STILL : NONE, sprites ? FLOW : NONE, surface, wetness, waterTime);
+	}
+
+	/** The player's wake (WaterWake): where the player, or the vehicle they ride, is, and whether that is on an exposed water surface. */
+	private static void wake(ClientLevel level, double camX, double camZ, float partial) {
+		float k = WaterWake.setting();
+		if (k <= 0f || level == null) {
+			WaterWake.stop();
+			return;
+		}
+		Minecraft mc = Minecraft.getInstance();
+		Entity player = mc.player;
+		if (player == null || mc.getCameraEntity() != player || player.isSpectator()) {
+			WaterWake.stop();
+			return;
+		}
+		Entity vehicle = player.getVehicle();
+		Entity e = vehicle != null ? vehicle : player;
+		double x = Mth.lerp(partial, e.xo, e.getX()), y = Mth.lerp(partial, e.yo, e.getY()), z = Mth.lerp(partial, e.zo, e.getZ());
+		WaterWake.update(k, camX, camZ, x, y, z, onSurface(level, x, y, z), vehicle instanceof AbstractBoat);
+	}
+
+	/** Whether (x, y, z) is on an exposed water surface: in the top of a water block with no water above it, within a body's height of it. */
+	private static boolean onSurface(ClientLevel level, double x, double y, double z) {
+		BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+		for (int dy = 0; dy >= -1; dy--) {
+			pos.set(Mth.floor(x), Mth.floor(y) + dy, Mth.floor(z));
+			FluidState fluid = level.getFluidState(pos);
+			if (!fluid.is(FluidTags.WATER)) continue;
+			double top = pos.getY() + fluid.getHeight(level, pos);
+			if (level.getFluidState(pos.above()).is(FluidTags.WATER)) continue; // deeper: diving, not on the surface
+			return y > top - 1.2 && y < top + 0.6;
+		}
+		return false;
 	}
 
 	/** The water sprites' atlas rectangles as last found (still u0 v0 u1 v1, flowing u0 v0 u1 v1; zeros when unknown): M3 coloured shadows. */
