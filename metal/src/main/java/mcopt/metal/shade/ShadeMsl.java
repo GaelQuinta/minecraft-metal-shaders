@@ -105,7 +105,8 @@ public final class ShadeMsl {
 				+ resource("shade_m2.metal") + "\n"
 				+ resource("shade_dims.metal") + "\n" // M3 sky / dimensions (skydims)
 				+ mcopt.metal.shade.light.DynLightMsl.prelude() // M3 dynamic lights (empty when off)
-				+ resource("shade_dynlight.metal") + "\n";
+				+ resource("shade_dynlight.metal") + "\n"
+				+ resource("shade_edges.metal") + "\n"; // (realistic) soft block edges, from the dynamic lights' occupancy
 		}
 		return prelude;
 	}
@@ -150,7 +151,12 @@ public final class ShadeMsl {
 	public static final int AO = 1 << 10;
 	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
 	public static final int SSGI = 1 << 11;
-	// Bit 12 is reserved for POM (native opaque bit 6).
+	/**
+	 * (realistic) Own-terrain opaque-only variant bit, with PBR_MATERIALS: parallax occlusion mapping compiled in (SHADE_POM), only
+	 * while it is on (ShadePbr.pomActive). Its code alone weighed on every opaque pixel even with POM off (registers): 0.9 ms at
+	 * ultra, 3024x1964, M4 Pro, 0.8 of it in the part of the frame that doesn't shrink with the render scale (docs/dev/REALISTIC.md).
+	 */
+	public static final int PBR_POM = 1 << 12;
 	/**
 	 * Own translucent stage only: the stars' share in the water's mirror (mcopt.shade.water.starRefl below 100), only while
 	 * there are stars (ShadeWater.starsNow). Skipped by a uniform, that code still cost 1.6 ms over a sea by day (docs/dev/WATER.md).
@@ -193,6 +199,7 @@ public final class ShadeMsl {
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
 			+ ((leanBits & SHADOW_PIXEL) != 0 ? "#define SHADE_SHADOW_PIXEL\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")

@@ -192,7 +192,9 @@ public final class ShadeTerrain {
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
 		int pbr = mcopt.metal.shade.ShadePbr.active() ? ShadeMsl.PBR_MATERIALS : 0;
-		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | shadowPixel;
+		// (realistic) POM's code only in the opaque variant used while it is on (ShadeMsl.PBR_POM)
+		int pom = pbr != 0 && mcopt.metal.shade.ShadePbr.pomActive() ? ShadeMsl.PBR_POM : 0;
+		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | pom | shadowPixel;
 		int translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr | shadowPixel;
 		// (1.2.9, issue #68) the water settings that are off: their code compiled out, once that variant (library and pipelines) is
 		// ready in the background; until then the variant without (the same image, the settings' uniforms skip that code)
@@ -248,9 +250,10 @@ public final class ShadeTerrain {
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		// Native shadeFs must stay nonnegative. Opaque bit 6 is reserved for POM, 7 is SSGI.
+		// Native shadeFs must stay nonnegative. Opaque bit 6 is POM, 7 is SSGI.
 		// Bit 17 identifies water stars. A missing stage already uses -1 (mcown.m ownPipeline).
-		int key = stageTag(opaqueBits) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
+		int key = stageTag(opaqueBits) | ((opaqueBits & ShadeMsl.PBR_POM) != 0 ? 1 << 6 : 0)
+			| ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+# Copyright 2026 mcopt-shade contributors. Licensed under the Apache License, Version 2.0. Dev tool, not part of the mod.
+"""Create the "mcopt DEV" bench instance on a Mac WITHOUT Prism, from the official launcher's installed 26.3 + Fabric.
+
+Usage: mcbench-setup-official [--fabric fabric-loader-X-26.3]
+
+For a machine that has the official Minecraft launcher (with 26.3 and a Fabric loader for it installed, e.g. by the Fabric
+installer) but no Prism and no bench/instances-backup (what mcbench-setup-instances needs). It writes:
+  - ~/Library/Application Support/PrismLauncher/instances/mcopt DEV/  (the path mcbench-run expects; no Prism is needed):
+      minecraft/options.txt (the bench settings of mcbench-setup-instances), minecraft/config/mcopt.properties
+      (profile=indie), natives/ (LWJGL's extraction dir), assets/ (symlinks to the launcher's indexes and objects, so the
+      game never writes into the launcher's folder);
+  - bench/.mcbench/mcopt DEV.direct-template: the java command line (the launcher's own Java runtime, the version's JVM
+    arguments for macOS, the classpath of Fabric + 26.3 libraries + the client jar), for `mcbench-run --direct`.
+Reads the official launcher's folder only (versions/, libraries/, runtime/, assets/); never its saves, options or mods.
+Launch only through mcbench-run, which runs it offline (mcbench-direct: no Microsoft login).
+"""
+import importlib.machinery, importlib.util, json, os, platform, sys
+
+HOME = os.path.expanduser("~")
+OFFICIAL = os.path.join(HOME, "Library/Application Support/minecraft")
+INST_ROOT = os.path.join(HOME, "Library/Application Support/PrismLauncher/instances")
+BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATE = os.path.join(BENCH, ".mcbench")
+NAME = "mcopt DEV"
+MC = "26.3"
+
+
+def setup_module():
+    path = os.path.join(BENCH, "bin", "mcbench-setup-instances")
+    loader = importlib.machinery.SourceFileLoader("mcbench_setup_instances", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def allowed(lib):
+    """Mojang's library rules for this Mac (os osx; arch only when given)."""
+    rules = lib.get("rules")
+    if not rules:
+        return True
+    ok = False
+    for r in rules:
+        os_ = r.get("os", {})
+        match = (not os_.get("name") or os_["name"] == "osx") and (not os_.get("arch") or os_["arch"] in (platform.machine(), "arm64"))
+        if match:
+            ok = r["action"] == "allow"
+    return ok
+
+
+def maven_path(name):
+    parts = name.split(":")
+    group, artifact, version = parts[0], parts[1], parts[2]
+    classifier = "-" + parts[3] if len(parts) > 3 else ""
+    return os.path.join(group.replace(".", "/"), artifact, version, f"{artifact}-{version}{classifier}.jar")
+
+
+def main():
+    fabric = sys.argv[sys.argv.index("--fabric") + 1] if "--fabric" in sys.argv else None
+    versions = os.path.join(OFFICIAL, "versions")
+    if fabric is None:
+        cands = sorted(d for d in os.listdir(versions) if d.startswith("fabric-loader-") and d.endswith("-" + MC))
+        if not cands:
+            sys.exit(f"no fabric-loader-*-{MC} in {versions}: install Fabric for {MC} with the Fabric installer first")
+        fabric = cands[-1]
+    vjson = json.load(open(os.path.join(versions, MC, MC + ".json")))
+    fjson = json.load(open(os.path.join(versions, fabric, fabric + ".json")))
+    libs_dir = os.path.join(OFFICIAL, "libraries")
+    cp, seen = [], set()
+    for lib in fjson["libraries"] + vjson["libraries"]:
+        if not allowed(lib):
+            continue
+        art = lib.get("downloads", {}).get("artifact")
+        rel = art["path"] if art else maven_path(lib["name"])
+        p = os.path.join(libs_dir, rel)
+        key = ":".join(lib["name"].split(":")[:2] + lib["name"].split(":")[3:])  # group:artifact[:classifier]
+        if key in seen:
+            continue
+        if not os.path.exists(p):
+            sys.exit("missing library (start the version once in the official launcher): " + p)
+        seen.add(key)
+        cp.append(p)
+    client = os.path.join(versions, MC, MC + ".jar")
+    if not os.path.exists(client):
+        sys.exit("missing client jar: " + client)
+    cp.append(client)
+
+    comp = vjson.get("javaVersion", {}).get("component", "java-runtime-epsilon")
+    java = os.path.join(OFFICIAL, "runtime", comp, "mac-os-arm64", comp, "jre.bundle/Contents/Home/bin/java")
+    if not os.path.exists(java):
+        sys.exit("missing Java runtime: " + java)
+
+    inst = os.path.join(INST_ROOT, NAME)
+    mc = os.path.join(inst, "minecraft")
+    natives = os.path.join(inst, "natives")
+    for d in (os.path.join(mc, "mods"), os.path.join(mc, "config"), natives, os.path.join(inst, "assets", "skins")):
+        os.makedirs(d, exist_ok=True)
+    for sub in ("indexes", "objects", "log_configs"):
+        link, target = os.path.join(inst, "assets", sub), os.path.join(OFFICIAL, "assets", sub)
+        if os.path.isdir(target) and not os.path.lexists(link):
+            os.symlink(target, link)
+
+    jvm = []
+    for a in vjson["arguments"]["jvm"] + fjson.get("arguments", {}).get("jvm", []):
+        if isinstance(a, dict):
+            if not allowed(a):
+                continue
+            vals = a["value"] if isinstance(a["value"], list) else [a["value"]]
+        else:
+            vals = [a]
+        for v in vals:
+            if v in ("-cp", "${classpath}"):
+                continue
+            v = v.replace("${natives_directory}", natives).replace("${launcher_name}", "mcbench").replace("${launcher_version}", "1.0")
+            v = v.replace("${classpath_separator}", ":").replace("${library_directory}", libs_dir)
+            jvm.append(v)
+    # options whose value is the next argument become one "--opt=value" argument: mcbench-wrap drops every argument before
+    # -cp that doesn't start with "-" (it takes those for fragments of a space-split value)
+    joined = []
+    for v in jvm:
+        if joined and joined[-1] in ("--add-exports", "--add-opens", "--add-modules", "--add-reads", "--enable-native-access"):
+            joined[-1] += "=" + v
+        else:
+            joined.append(v)
+    jvm = ["-Xmx6144m", "-Xms1024m"] + joined
+
+    os.makedirs(STATE, exist_ok=True)
+    tpl = os.path.join(STATE, NAME + ".direct-template")
+    with open(tpl, "w") as f:
+        f.write("\n".join([java] + jvm + ["-cp", ":".join(cp)]) + "\n")
+    with open(os.path.join(STATE, NAME + ".direct-meta.json"), "w") as f:
+        json.dump({"assetsDir": os.path.join(inst, "assets"), "assetIndex": vjson["assetIndex"]["id"], "version": MC,
+                   "fabric": fabric}, f, indent=1)
+
+    cfg = os.path.join(inst, "instance.cfg")  # mcbench-run mirrors the run's JVM args into it (read by Prism only)
+    if not os.path.exists(cfg):
+        with open(cfg, "w") as f:
+            f.write("[General]\nname=" + NAME + "\nJvmArgs=\"\"\nnotes=\"mcbench dev instance without Prism (mcbench-setup-official)\"\n")
+
+    s = setup_module()
+    s.SRC_METAL = "/nonexistent"  # no Prism instance to copy options from: the bench settings alone
+    opt = os.path.join(mc, "options.txt")
+    if not os.path.exists(opt):
+        open(opt, "w").close()
+    s.write_options(opt)
+    # exclusive fullscreen takes the display's current mode unless options.txt names one: the built-in 14" panel's
+    # 1512x982@120 mode is the 3024x1964 framebuffer every Retina number of the harness is measured at (a Mac set to
+    # "larger text" would otherwise bench at e.g. 2294x1490)
+    # (26.3: VideoMode.read parses the value as JSON through its codec; the old "WxH@Hz:bits" text fails to parse)
+    s.OPTIONS = {"fullscreenResolution": '{"width":1512,"height":982,"red_bits":8,"green_bits":8,"blue_bits":8,"refresh_rate":120.0}'}
+    s.write_options(opt)
+    with open(os.path.join(mc, "config", "mcopt.properties"), "w") as f:
+        f.write("# mcbench dev instance (mcbench-setup-official): mcopt's default renderer profile; flags on the command line win\n")
+        f.write("profile=indie\n")
+    print("ok:", inst)
+    print("ok:", tpl, f"({len(cp)} classpath entries, {fabric}, Java {java})")
+
+
+if __name__ == "__main__":
+    main()
