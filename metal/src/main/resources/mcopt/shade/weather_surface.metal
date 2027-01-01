@@ -700,11 +700,14 @@ static inline float3 shadeWxFlash(half3 albedo, half3 n, half sky, constant Shad
 // casters' transmittance with the light depth of the one nearest the light in alpha). Only below a caster: the receiver must
 // be farther from the light than it by a quarter block (and the map fades out with the near cascade's edge). 1 = untinted.
 // L.tintRect: the casters' rectangle in the same light clip space (ShadowPass): receivers outside it skip the sample.
-static half3 shadeShadowTint(float3 p, half3 n, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> tint) {
+static half3 shadeShadowTint(float3 p, half3 n, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> tint SHADE_PIXEL_PARAM) {
 	// (SHADE_DEV_WX_RAIN_TINT: in heavy rain the sun behind the clouds gives a third of its light or less: the tint fades out
 	// over rain 0.5-0.8 and is not looked up above it; per frame, so the branch is uniform)
 	float rw = SHADE_WX_BUDGET(f, SHADE_DEV_WX_RAIN_TINT) ? 1.0 - smoothstep(0.5, 0.8, L.wet.w) : 1.0;
 	if (rw <= 0.0) return half3(1.0h);
+#ifdef SHADE_SHADOW_PIXEL
+	if (pixelLocked) p = shadeShadowCenter(p, n, f);
+#endif
 	float4 c = f.shadowViewProj[0] * float4(p + float3(n) * (0.75 * f.cascadeSplits.z), 1.0);
 	if (any(c.xy < L.tintRect.xy) || any(c.xy > L.tintRect.zw)) return half3(1.0h);
 	float m = max(abs(c.x), abs(c.y));
@@ -712,6 +715,7 @@ static half3 shadeShadowTint(float3 p, half3 n, constant ShadeFrame &f, constant
 	// M3.3 (ssr.w = 2, mcopt.shade.tintSub): the tint pass drew only the casters' rectangle, its top-left corner at texel (0, 0)
 	// and at the near cascade's texel size (ShadowPass.tintSubMatrix); 1 = M3.2: the map spans the whole near cascade
 	float2 tuv = L.ssr.w > 1.5 ? float2(0.5 * (c.x - L.tintRect.x), 0.5 * (L.tintRect.w - c.y)) : shadeShadowUV(c.xyz);
+	// The tint sub-rectangle can move relative to the block grid. Interpolate even at snapped centres.
 	half4 t = tint.sample(shadeWxLinear, tuv, level(0.0));
 	float zBlocks = 1.0 / max(length(float3(f.shadowViewProj[0][0][2], f.shadowViewProj[0][1][2], f.shadowViewProj[0][2][2])), 1e-6);
 	float gate = saturate(((float(t.a) - c.z) * zBlocks - 0.25) * 4.0) * (1.0 - smoothstep(0.85, 1.0, m));
