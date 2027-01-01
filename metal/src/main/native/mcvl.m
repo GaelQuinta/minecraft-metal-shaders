@@ -39,7 +39,7 @@ typedef struct {
 	int histOnly;                        // (FT2.8) the fold wrote no light + T this frame (T = 1): mc_vl_outputs hands the history out
 	// (2026-11, VlParams.air8.z) the forest air dims the scene: the march's optical depth (R16F, its third target) and the fold's
 	// filtered one (ping-pong with hist: its history)
-	id<MTLTexture> od, odHist[2];
+	id<MTLTexture> od, odHist[2], odDiscard;
 	int odRan;                           // the fold kept an od history last frame (else air8.z goes negative: none to read)
 	int width, height, cur, lossy;
 	id<MTLBuffer> state;  // VlState: the canopy factor (GPU-written, read by the march)
@@ -201,6 +201,7 @@ void mc_vl_free(VlState *s) {
 	[s->hist[1] release];
 	[s->sky[0] release];
 	[s->sky[1] release];
+	[s->odDiscard release];
 	[s->od release];
 	[s->odHist[0] release];
 	[s->odHist[1] release];
@@ -356,8 +357,9 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			s->veil[0] = s->veil[1] = nil;
 			[s->lightR release];
 			s->lightR = nil;
+			[s->odDiscard release];
 			[s->od release];
-			s->od = nil;
+			s->odDiscard = s->od = nil;
 			[s->odHist[0] release];
 			[s->odHist[1] release];
 			s->odHist[0] = s->odHist[1] = nil;
@@ -393,7 +395,23 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			s->odHist[1] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history B");
 			s->odRan = 0;
 		}
-		int dim = dimWant && s->od && s->odHist[0];
+		if (dimWant && (!s->od || !s->odHist[0] || !s->odHist[1])) {
+			snprintf(err, errCap, "VL: OD textures unavailable");
+			return -1;
+		}
+		int dim = dimWant;
+		// The march and fold always write color(2). Share a discard-only target until OD is first needed.
+		if ((!s->od || (fold && (!s->odHist[0] || !s->odHist[1]))) && !s->odDiscard) {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+				width:vlWidth height:vlHeight mipmapped:NO];
+			td.usage = MTLTextureUsageRenderTarget;
+			td.storageMode = [dev supportsFamily:MTLGPUFamilyApple1] ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+			s->odDiscard = [dev newTextureWithDescriptor:td];
+			if (!s->odDiscard) {
+				snprintf(err, errCap, "VL: OD discard target unavailable");
+				return -1;
+			}
+		}
 		// (FT2.8, audit idx 6) the canopy factor (1 threadgroup, writes the state buffer) and the shade grid (writes the grid
 		// texture) are independent: one concurrent encoder, so the tiny canopy group overlaps the grid's instead of a pass of its own
 		if ((flags & 1) || runGrid) {
@@ -436,7 +454,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 		id<MTLRenderPipelineState> tracedMarch = nil;
 		id<MTLTexture> traced = s->marchAirFar && paramBytes == 132 * 4 ? mc_gipixel_vl_traced(useAirFar, &tracedMarch, local + 132) : nil;
 		pass(cb, s->raw, s->sky[next], MTLLoadActionDontCare, traced ? tracedMarch : useAirFar ? s->marchAirFar : s->march, @"mcopt shade: VL march", params, traced ? paramBytes + 16 : paramBytes, s->state, depth, s->sky[s->cur],
-			times, base, liveW, liveH, s->shadeGrid, s->od, dim, traced, nil);
+			times, base, liveW, liveH, s->shadeGrid, s->od ?: s->odDiscard, dim, traced, nil);
 		if (fold) {
 			// M2 fold: no full-resolution pass here; ShadePost's final pass upsamples lightT (mc_vl_outputs)
 			int hp = s->veilBlurV && paramBytes >= 80 * 4 && local[79] > 0.5f;
@@ -465,7 +483,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 				// (2026-11) no od history kept last frame (dim just came on, a resize): air8.z negative, the fold uses this frame's od
 				if (dim && !s->odRan && local[126] > 0.0f) local[126] = -local[126];
 				pass(cb, s->hist[next], s->lightT, MTLLoadActionDontCare, s->temporalFold, @"mcopt shade: VL temporal", params, paramBytes, s->state,
-					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next], dim, s->od, s->odHist[s->cur]);
+					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next] ?: s->odDiscard, dim, s->od, s->odHist[s->cur]);
 			}
 			s->odRan = dim && !s->histOnly;
 			if (hp) {

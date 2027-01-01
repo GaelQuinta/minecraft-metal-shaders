@@ -47,10 +47,15 @@ The LOD clip lies mostly under the chunks, so the visible line follows the last 
   of 1.45. A 1.5-block minimum depth keeps the sand visible without bright steps. Lakes above y 188 and the bridge
   keep `main`'s estimate.
 - **Shore.** Below a shallow surface in the last chunk, the near water's ray reaches the end of the mesh and finds no
-  bed: a strip of deep-water colour several pixels wide. `dh_copy` marks fully covered LOD pixels with a negative HDR
-  alpha. That is -1 in direct mode 1. With #127's packed distance (mode 2) its negative reciprocal distance already
-  marks them. The leaf sway tag (> 1.5) is never overwritten. `terrain_own.metal` then takes the covered DH surface
+  bed: a strip of deep-water colour several pixels wide. On 26.4, `dh_composite` marks fully covered LOD pixels with a
+  negative HDR alpha. Mode 1 writes -1 and preserves leaf sway tags (> 1.5). Mode 2 writes the negative reciprocal
+  distance directly to half precision, so the shore allows up to `d / 2047` blocks for rounding when recovering the
+  distance. The generated path (`mcopt.shade.dh.direct=false`) skips the lookup. `terrain_own.metal` takes the covered DH surface
   where the near water has no opaque depth behind it, and undoes the height haze the final pass adds back.
+  In mode 2 the distance tells DH's water, on the same surface and taken whole, from DH's bed or an underwater wall behind
+  it. Those were drawn dry and sharp over the near water of a deep lake. They now fade with the water in front of them,
+  along the same path and extinction as a bed of the near mesh.
+  Mode 1 (no TAA) carries no distance and still takes any covered surface.
 
 The material test is a proxy. It cannot give exact plant geometry, shadows past the cascades or real depth for
 reflected terrain. Water sprite brightness depends on the resource pack.

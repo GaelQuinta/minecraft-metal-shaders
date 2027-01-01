@@ -56,11 +56,6 @@ constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
 
 #ifdef MCOPT_GI
-// (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
-// EQUAL against what shade_own_cpre_fs kept, so no alpha test of its own. With one, the draw would be alpha-tested again: shaded
-// fragment by fragment in order, with no hidden surface removal (OwnFrag.cutoutPre).
-constant bool SO_CEQ_SET [[function_constant(60)]];
-constant bool SO_CEQ = is_function_constant_defined(SO_CEQ_SET) && SO_CEQ_SET;
 // Four color targets only in the path-tracing capture pass. Other variants specialize to
 // their original single target and don't evaluate any receiver data.
 constant bool SO_GI_SET [[function_constant(42)]];
@@ -143,7 +138,7 @@ struct ShadeOwnIn {
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
 #ifdef SHADE_COLOR_LIGHT
-	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs)
+	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs); a: the weak share, or -1 on a coloured emitter
 #endif
 };
 
@@ -394,7 +389,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
-		half weak = lichen ? 0.0h : shadeCaveWeakBlend(skyLight, shadeColor.a, sl);
+		half weak = lichen ? 0.0h : saturate(shadeCaveWeakBlend(skyLight, shadeColor.a, sl)); // (a is -1 on a coloured emitter: 0)
 		// (mcopt.shade.light.ember) a plant's albedo under flame light outdoors (shade_m2.metal shadeEmberWeight), gated on
 		// blockLight > 0 so sunlit daylight grass/leaves pay zero cost (held flame light evaluates its own ember below only when active).
 		half ember = 0.0h;
@@ -785,15 +780,18 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			}
 #ifdef SHADE_COLOR_LIGHT
 			if (glow.r == 0.0 && glow.g == 0.0 && glow.b == 0.0) {
-				if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
-					&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
-					half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
-					glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
-				} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
-					half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
-					float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
-					glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+				// a < 0: a quad of an emitter these two are for (own_vs), not a diamond block or ice one shines on (issue #179)
+				if (shadeColor.a < -0.5h) {
+					if (blockLight > 0.58h && shadeColor.b > shadeColor.r + 0.15h && texel.b > 0.72 && texel.b > texel.r + 0.12
+						&& texel.g > texel.r) { // cyan soul flames only: a nether portal's purple texels (r > g) glowed cyan-white
+						half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+						glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * sl.user0.w);
+					} else if (blockLight > 0.82h && shadeColor.g > shadeColor.r + 0.15h && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+						half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel.rgb)));
+						float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+						glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * sl.user0.w);
+					}
 				} else if (SO_CUTOUT_PASS && blockLight > 0.42h && shadeColor.r > shadeColor.g + 0.15h && texel.r > 0.78 && texel.r > texel.g + 0.28) {
 					half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel.rgb)));
 					float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
@@ -1050,9 +1048,10 @@ fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame 
 // cutoutPre, mcown.m OWN_K_CPRE). An alpha-tested draw is shaded in order, fragment by fragment, with no hidden surface removal,
 // and under the capture pass's four targets that overdraw is costly (OwnFrag.cutoutPre has the numbers). This stage writes no
 // colour: it keeps the fragments shade_own_fs's alpha test
-// keeps and drops the rest. The colour draw after it (OWN_K_CEQ, SO_CEQ: depth EQUAL, both with the same one-unit depth bias)
-// then shades one fragment a pixel with no alpha test, so the coverage is this stage's alone: keep it in step with shade_own_fs's
-// (its texture coordinates, its sampling and its vertex colour's alpha).
+// keeps and drops the rest. The colour draw after it (OWN_K_CEQ: depth EQUAL, both with the same one-unit depth bias) then shades
+// only the layers at the depth kept here, one fragment a pixel but where layers share a plane (a firefly bush or an open
+// eyeblossom and its glow). It keeps its alpha test for those: depth EQUAL alone lets the clear texels of one layer cover the
+// other. Keep this stage's test in step with shade_own_fs's (its texture coordinates, its sampling and its vertex colour's alpha).
 fragment void shade_own_cpre_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
 	texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]], constant ShadeFrame &sf [[buffer(16)]]) {
 	float2 uv = in.texCoord0;
@@ -1212,11 +1211,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_OWN_NONCE
 	if (in.fragCoord.x < -float(SHADE_OWN_NONCE)) discard_fragment(); // (dev: -Dmcopt.shade.terrain.nonce, a cold Metal cache)
 #endif
-#ifdef MCOPT_GI
-	if (SO_CUTOUT && !SO_CEQ && color.a < SO_CUTOUT_LIMIT) discard_fragment();
-#else
 	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
-#endif
 #endif
 	float2 envFog = float2(fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd), renderFog = float2(fog.FogRenderDistanceStart, fog.FogRenderDistanceEnd);
 	float4 fogColor = float4(fog.FogColor);
@@ -1507,6 +1502,17 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		}
 #endif
 		// (2.0.1 opt) shadeWaterBelow never reads wi.lit: skip shadeLit2 + dynlights when looking up from underwater!
+		// The water's shadeLit2 is inlined at this call alone. shadeLit2 has several callers in this shader, so the compiler
+		// keeps it as one out-of-line function, and entering and leaving that call cost a water pixel more than the lighting
+		// itself (as soOreEffects found). Inlined: a lake 30.2 ms instead of 34.3, a sea view 34.2 instead of 38.6 (M1 Max,
+		// 3840x2036 at TAAU 0.8, noon, frame interval, in-run A/B with -Dmcopt.shade.leanDev=SHADE_PRICE_LITCALL, which
+		// restores the call). The picture is the same within frame noise. The statement attribute leaves the other callers
+		// as they were.
+#ifdef SHADE_PRICE_LITCALL
+#define SHADE_WATER_LIT_INLINE
+#else
+#define SHADE_WATER_LIT_INLINE [[clang::always_inline]]
+#endif
 		// Water applies its own rippled shadeFantasyRim inside water.metal, so omit p here to avoid double-applying it.
 		bool underBelow = SHADE_CAMERA_UNDERWATER(sf) && n.y < -0.5h;
 #ifdef SHADE_COLOR_LIGHT
@@ -1522,10 +1528,10 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (translucentGiEnabled && !underBelow && traced.w > 0.0 && giTranslucentAll(translucentGi)) {
 			waterTraced = giTranslucentLight(translucentGi, sl.giScene.xyz, p + float3(0.0, 0.5, 0.0), float3(0.0, 1.0, 0.0));
 		}
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak, false, 0.0h,
 		                                              waterTraced.w > 0.0 ? &waterReplaced : nullptr, sl.giControl.w > 0.5);
 #else
-		wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
+		SHADE_WATER_LIT_INLINE wi.lit = underBelow ? float3(0.0) : shadeLit2(half3(1.0h), up, skyLight, blockLight, shadow, false, false, sf, sl, 1.0, float3(0.0), weak);
 #endif
 #if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
 		if (endLit && !underBelow) wi.lit += shadeLitDimsExtra(half3(1.0h), up, shadow, false, false, p, sf, sl);
@@ -1756,12 +1762,25 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		if (depthCopy.read(px) == 0.0) {
 			half4 lod = sceneCopy.read(px);
 			if (lod.a < 0.0h) {
-				radiance = float3(lod.rgb) / max(ex, 1e-6);
+				float3 far = float3(lod.rgb) / max(ex, 1e-6);
 				if (shadeFeature(sl, SHADE_FEATURE_HAZE) && sf.fogColor.a < 0.5) {
 					float3 T;
 					float3 S = shadeHazeInscatter(p, sf, sl, 1.0, T);
-					radiance = max(radiance - S, 0.0) / max(T, 0.01);
+					far = max(far - S, 0.0) / max(T, 0.01);
 				}
+				// DH's own water lies on this same surface and is taken whole. A surface behind it is the bed or an underwater
+				// wall: it shows through as much water as a bed of the near mesh would (shadeWaterAbove's path), or it stood
+				// dry and sharp in the water's place. In mode 2 dh_composite writes -1 / distance directly to half alpha.
+				// Rounding down by at most 1/2048 relative can add d/2047 on inversion. Also allow for the two surface
+				// heights. Mode 1 has no distance, and the generated path (mode 0) never enters this shore lookup.
+				float3 keep = float3(1.0);
+				if (sl.waterShadow.y > 1.5) {
+					float d = length(p), down = abs(p.y) / max(d, 1e-3);
+					float slack = d / 2047.0 + 0.15 / max(down, 0.15 / max(d, 0.15));
+					float path = max(-1.0 / min(float(lod.a), -1e-5) - max(d, 16.0) - slack, 0.0);
+					keep = float3(exp(-shadeWaterExtinction(tint, &sl) * half(min(path * (1.0 + down), 512.0))));
+				}
+				radiance = mix(radiance, far, keep);
 			}
 		}
 	}

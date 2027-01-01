@@ -629,6 +629,10 @@ final class MetalPipeline implements BackendRenderPipeline {
 	}
 
 	private long variant(int[] colorFormats, boolean depth, boolean pulled, boolean allowDirect) {
+		return this.variant(colorFormats, depth, pulled, allowDirect, false);
+	}
+
+	private long variant(int[] colorFormats, boolean depth, boolean pulled, boolean allowDirect, boolean plain) {
 		if (this.info == null) throw new IllegalStateException("MetalPipeline.variant needs -Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true");
 		if (!acceptsFormats(colorFormats)) {
 			throw new IllegalArgumentException(this.name + " has " + this.info.colorTargetStates().size() + " color targets, not " + colorFormats.length);
@@ -652,6 +656,8 @@ final class MetalPipeline implements BackendRenderPipeline {
 			if (direct) {
 				// Keep DH's original far-plane vertex stage and depth state. The fragment already converts to HDR.
 				fsrc = this.directFragment.msl;
+			} else if (plain) {
+				fsrc = canon.plainFragment(fsrc, colorFormats);
 			} else if (canon != null) {
 				vsrc = canon.vertex(this.name, vsrc, this.registryVertex || pulled, colorFormats);
 				fsrc = canon.fragment(this.name, fsrc, this.registryFragment, colorFormats);
@@ -705,8 +711,28 @@ final class MetalPipeline implements BackendRenderPipeline {
 				return this.state(formats, depth, false);
 			}
 			if (FAILED_VARIANTS.add(this.name)) System.out.println("mcopt-metal: no " + java.util.Arrays.toString(formats) + " variant of " + this.name + ": " + firstLine(e));
-			return own;
+			if (!this.canBePlain(formats, e)) return own;
+			try {
+				return this.variant(formats, depth, false, false, true);
+			} catch (RuntimeException again) {
+				if (FAILED_VARIANTS.add(this.name + "+plain")) System.out.println("mcopt-metal: no plain variant of " + this.name + ": " + firstLine(again));
+				return own;
+			}
 		}
+	}
+
+	/**
+	 * Whether the adapter's rewritten stages failed on their source (a resource pack's shader of another shape), so that the
+	 * pipeline's own stages are worth building with only the colour converted: its own state writes display-referred colours
+	 * at another format. Not after a crash of Metal's compiler service: the next try builds the real variant.
+	 */
+	private boolean canBePlain(int[] formats, RuntimeException e) {
+		MetalShaderRegistry.FormatAdapter adapter = MetalShaderRegistry.formatAdapter();
+		return adapter != null && !this.registryVertex && !this.registryFragment && sourceError(e) && adapter.plainFragment(this.fragmentMsl, formats) != null;
+	}
+
+	private static boolean sourceError(RuntimeException e) {
+		return String.valueOf(e.getMessage()).lines().anyMatch(l -> l.contains("program_source:") && l.contains(" error: "));
 	}
 
 	private boolean acceptsFormats(int[] formats) {
@@ -728,8 +754,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private static final java.util.Set<String> FAILED_VARIANTS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+	/** The message's first line, then the compiler's first error: Metal lists its warnings first, so the first line alone can be one. */
 	private static String firstLine(RuntimeException e) {
-		return String.valueOf(e.getMessage()).lines().findFirst().orElse("");
+		String message = String.valueOf(e.getMessage()), first = message.lines().findFirst().orElse("");
+		if (first.contains("error:")) return first;
+		return message.lines().filter(l -> l.contains("error:")).findFirst().map(l -> first + " ... " + l.strip()).orElse(first);
 	}
 
 	/**

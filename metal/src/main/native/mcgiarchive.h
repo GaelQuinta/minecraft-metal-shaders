@@ -1,5 +1,9 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 // A per-machine binary archive of path tracing's ray and composition pipelines (mcopt.shade.ptgi.test.archive).
+// Off by default since 18 December 2026: on macOS 27.2 every MTLBinaryArchive given a pipeline makes a working folder
+// (gpuarchiver-*, in com.apple.gpuarchiver under the process's cache folder) as large as what it holds, and Metal removes it
+// neither when the archive is released or serialized nor when the process exits, cleanly or by a signal (a test program,
+// five ways). Here that is one folder a session, two when a file read is written anew, hundreds of MB each.
 // GiWarmUp opens it in the background. Until it is published every function here is the plain call it wraps.
 //
 // Open, each pipeline the tracer and the warm-up build names the archive in its descriptor (binaryArchives), so Metal takes

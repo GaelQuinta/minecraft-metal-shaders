@@ -31,6 +31,17 @@ final class ShadowCascade {
 	 * kept behind / in front of the center beyond the half-width; casterReach: extra caster range toward the light.
 	 */
 	void fit(double[] l, double cx, double cy, double cz, double radius, int resolution, double back, double front, double casterReach) {
+		this.fit(l, cx, cy, cz, radius, resolution, back, front, casterReach, 1);
+	}
+
+	/**
+	 * fit, with the center snapped to whole steps of snap texels: a map drawn with this matrix at a coarser resolution
+	 * (the near cascade's tint map, ShadowPass) keeps its own texel grid on static geometry too only when every move of the
+	 * center is a whole number of its texels. One depth texel at 2048 is half a tint texel at 1024: as the view turned, the
+	 * ahead-shifted center moved by odd counts and the coloured shadow's edges hopped by a texel (a sixteenth of a block).
+	 */
+	void fit(double[] l, double cx, double cy, double cz, double radius, int resolution, double back, double front, double casterReach,
+	         int snap) {
 		basis(l, this.x, this.y, this.z);
 		this.radius = radius;
 		this.resolution = resolution;
@@ -38,10 +49,10 @@ final class ShadowCascade {
 		this.cy = cy;
 		this.cz = cz;
 		this.casterReach = casterReach;
-		double texel = this.texelWorld();
+		double texel = this.texelWorld(), step = texel * Math.max(1, snap);
 		double u = dot(this.x, cx, cy, cz), v = dot(this.y, cx, cy, cz);
-		this.u0 = Math.floor(u / texel) * texel;
-		this.v0 = Math.floor(v / texel) * texel;
+		this.u0 = Math.floor(u / step) * step;
+		this.v0 = Math.floor(v / step) * step;
 		this.w0 = dot(this.z, cx, cy, cz);
 		// depth range snapped to whole texels too, so depth values of static geometry stay put as well
 		double w = Math.floor(this.w0 / texel) * texel;

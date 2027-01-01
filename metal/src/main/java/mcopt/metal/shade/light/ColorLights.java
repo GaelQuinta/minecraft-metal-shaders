@@ -23,6 +23,7 @@ import java.util.Map;
 import mcopt.metal.own.OwnPalette;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadePbr;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -57,8 +58,12 @@ public final class ColorLights {
 	static final int FX = 16, FY = 8, FZ = 16, CX = 12, CY = 4, CZ = 12;
 	static final int FINE = FX * FY * FZ, COARSE = CX * CY * CZ, CELLS = 4096;
 	static final long TOTAL = (long) (FINE + COARSE) * CELLS;
-	/** (The list's entries are 4 bytes: after the slots' come the ore volume's update, OreVolume.UPDATE_INTS of them.) */
-	private static final int HEADER = 96, LIST_CAP = 3 * (FINE + COARSE) + 64 + 4 + OreVolume.UPDATE_INTS, RING = 6;
+	/**
+	 * (The header: ShadeColorLights, then the coloured glow's sprites for own_vs, own/terrain.metal OwnColorLights, whose size MSL
+	 * rounds up to 16; CL_HEADER in mcdynlight.m. The list's entries are 4 bytes: after the slots' come the ore volume's update,
+	 * OreVolume.UPDATE_INTS of them.)
+	 */
+	private static final int GLOW_RECTS = 96, HEADER = (GLOW_RECTS + ShadePbr.GLOW_RECTS_SIZE + 15) & ~15, LIST_CAP = 3 * (FINE + COARSE) + 64 + 4 + OreVolume.UPDATE_INTS, RING = 6;
 	/** Frames a slot keeps spreading after it was last near a coloured light (its light fades out in about 32 steps), then emptied. */
 	private static final int LINGER = 48;
 	// Slot-list flags shared with colorlight.metal. Clears use the same channel mask as the flood.
@@ -787,6 +792,7 @@ public final class ColorLights {
 			.putFloat(72, Live.i("mcopt.shade.light.pool", 0) == 1
 				? (lastLevel != null && lastLevel.dimension() == net.minecraft.world.level.Level.OVERWORLD ? -16.25f : -16f) : 16f).putFloat(76, glowOn ? 1f : 0f);
 		h.putFloat(80, ox).putFloat(84, oy).putFloat(88, oz).putFloat(92, oreStrength);
+		ShadePbr.packGlowRects(h, GLOW_RECTS);
 		DynLightNative.clHeader(state, header);
 		DynLightNative.clFrame(enc, state, slot, nClear, nFine, nCoarse, 1, oreRegions);
 		cpuNanos = System.nanoTime() - t0;

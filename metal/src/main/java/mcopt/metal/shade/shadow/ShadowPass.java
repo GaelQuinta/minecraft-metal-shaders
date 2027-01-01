@@ -318,7 +318,13 @@ public final class ShadowPass {
 		// near: every frame, pushed ahead of the view so more of it covers what's on screen ((1.1) its half-width read live)
 		Vector3f f = cam.orientation.transform(new Vector3f(0, 0, -1));
 		double near = ShadowConfig.near(), shift = 0.4 * near;
-		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, casterReach);
+		// (mcopt.shade.tintSnap, live) the center moves in whole texels of the tint map too (see ShadowCascade.fit): 2 depth
+		// texels with balanced's 2048 / 1024, 3 with ultra's 3072 / 2048. A hand-set shadowRes sharing few factors with the
+		// tint map (2047, 2500) would need a step of many tint texels, which moves the cascade away from the view: there it
+		// keeps the plain depth-texel snap
+		int tr = Math.max(1, this.tintRes), g = gcd(res, tr);
+		int snap = mcopt.metal.shade.Live.b("mcopt.shade.tintSnap", true) && tr / g <= 2 ? res / g : 1;
+		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, casterReach, snap);
 		this.draw[0] = true;
 		// far: kept between redraws, anchored in the world
 		ShadowCascade far = this.cascades[1];
@@ -436,6 +442,15 @@ public final class ShadowPass {
 		int n = 0;
 		while (n < 8 && base / (1 << n) > allowed) n++;
 		return base / (1 << n);
+	}
+
+	private static int gcd(int a, int b) {
+		while (b != 0) {
+			int t = a % b;
+			a = b;
+			b = t;
+		}
+		return a;
 	}
 
 	private static double quantize(double angle, double step) {

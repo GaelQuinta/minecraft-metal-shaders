@@ -564,3 +564,32 @@ Cost, GPU ms per frame, M1 Max, preset Balanced, Native 2706x1440, 10 s phases (
 Left as it is: the per-quad error of `flowDir` itself (at 8.4 blocks of drift about 0.01 block from quad to quad); the
 pattern's jump where still water meets a current, as before. The falls (`shadeWaterFallNormal`, `shadeWaterFallFoam`) scroll
 along exact vertical directions and were not affected.
+
+## The water's lighting call inlined (2026-12-21)
+
+A frame-time investigation found the water pass spending most of its time in one place it did not expect: the call to
+`shadeLit2` in `terrain_own.metal` (the white receiver facing up that gives the water its `wi.lit`). `shadeLit2` has several
+callers in the translucent shader, so the compiler keeps it as one out-of-line function, and the water pays for entering and
+leaving it, as `soOreEffects` did for ore pixels. Forcing it inline as a function attribute (`always_inline`) also inlines it at
+every other caller; a clang statement attribute, `[[clang::always_inline]]` on the water's call, inlines it there alone.
+
+Measured on an M1 Max, lab world, main 15ec1a40 + the change, 3840x2036 window at TAAU scale 0.8 (DH balanced), noon, still
+camera, frame interval, phases alternated in one run (`-Dmcopt.shade.leanDev=SHADE_PRICE_LITCALL` compiles the call back in,
+switched live with `mcopt.shade.leanDev.on`):
+
+| Scene | Call (as before) | Inlined | Saved |
+|---|---|---|---|
+| Lake, water about 40 % of the picture | 34.31 / 34.23 ms | 30.20 / 30.15 ms | 4.1 ms |
+| Sea view from y 90 | 38.82 / 38.44 ms | 34.11 / 34.38 ms | 4.1-4.7 ms |
+
+Control: the same jar with `-Dmcopt.shade.leanDev=SHADE_PRICE_NOOP` (both variants inlined) gives 30.16 / 30.14 against
+30.00 / 30.04 ms at the lake, so the LEAN_DEV variant itself adds nothing (it is 0.1 ms faster, if anything). With
+`SHADE_PRICE_LITCALL` the source is main's. The gain is larger than the 1.7 ms that `always_inline` on the whole function
+gave on a tree with more changes at 2716x1440 (3.9 MP against 5.0 MP here); the pixel count explains only part of it, so the
+call costs more on main, which may hold more live state at the call.
+
+The picture (same run, scene frozen: waterTime 100, clouds frozen, foliage still, TAA off, two shots of each version): over the
+water, the two versions differ by a mean of 0.49 levels, less than two shots of the same version (0.80 and 0.82), with the
+same 99.9th percentile (3 levels) and no shift in the mean (+-0.003). The compiler accepted the attribute silently; the timing
+above is what shows it took effect. Not measured: pipeline compile time, the Medium / Fast quality variants' timings (they
+compile: `tools/shade/own/check.sh` 75 OK).
