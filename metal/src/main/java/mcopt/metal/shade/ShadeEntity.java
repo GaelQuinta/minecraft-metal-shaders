@@ -51,15 +51,20 @@ public final class ShadeEntity {
 	 */
 	public static final boolean HAND = ON && ShadeConfig.flag("mcopt.shade.handLight", true);
 	/** The hand's redirect format: RGBA8Unorm with variant tag 1 (MetalHooks.TAG_SHIFT). */
-	public static final int HAND_FORMAT = ShadeRender.RGBA8 | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
+	private static final int HAND_TAG = 1 << mcopt.metal.MetalHooks.TAG_SHIFT;
+	public static final int HAND_FORMAT = ShadeRender.RGBA8 | HAND_TAG;
 	/**
 	 * mcopt.shade.handInScene (live; unset, see handAuto): the "Item in hand" pass draws into the HDR image after TAA
 	 * and before bloom and the tone map (ShadePost.handRedirect), through variants tagged {@link #HAND_SCENE_FORMAT}: the same
 	 * hand lighting, its radiance left pre-exposed like the world's (shade_entity.metal MCOPT_HAND_SCENE).
 	 */
 	public static final String SCENE_KEY = "mcopt.shade.handInScene";
-	/** The hand's redirect format in the scene: the HDR world format with variant tag 1 (never a world target's format). */
-	public static final int HAND_SCENE_FORMAT = ShadeConfig.HDR_FORMAT | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
+	/** Startup prewarm hint. The resolved scene may change format after motion blur, DoF, gameplay effects or a filter. */
+	public static final int HAND_SCENE_FORMAT = handSceneFormat(ShadeConfig.HDR_FORMAT);
+
+	static int handSceneFormat(int format) {
+		return format == ShadeRender.RGBA16F || format == ShadeRender.RG11B10F ? format | HAND_TAG : 0;
+	}
 
 	/** Whether the hand goes into the HDR scene this frame: the key as set, read live, else {@link #handAuto}. */
 	public static boolean inScene() {

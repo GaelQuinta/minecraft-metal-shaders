@@ -828,7 +828,7 @@ public final class ShadePixelGi {
 			// volume (2: glass alone reads it in the world); handInScene.traced=false keeps the raster's. Only the texels within
 			// handInScene.reach blocks of the camera (10.5, the reach of mode 1's texels near glass) are estimated besides those
 			// near glass; 0 estimates every texel, the first form.
-			handVolume = ShadeEntity.inScene() && Live.b(ShadeEntity.SCENE_KEY + ".traced", true) && mcopt.metal.shade.water.ShadeWater.ON;
+			handVolume = ShadeEntity.inScene() && Live.b(ShadeEntity.SCENE_KEY + ".traced", true);
 			if (handVolume) Native.HAND_REACH.invokeExact(state, Live.f(ShadeEntity.SCENE_KEY + ".reach", 10.5f, 0f, 64f));
 			Native.PANE_LIGHT.invokeExact(state, handVolume ? 2 : paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.

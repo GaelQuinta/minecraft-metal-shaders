@@ -8,7 +8,7 @@
  */
 // mcopt.shade.handInScene (ShadePost): the first-person hand drawn into the HDR scene after TAA, before bloom and the
 // tone map. Built only while the key is on.
-//   shade_hand_copy   this frame's finished HDR image (the TAA history, which the next frame reads) into a target of its own
+//   shade_hand_copy   the latest filtered HDR image, leaving TAA history untouched, into a target of its own
 //                     for the hand to draw into
 //   shade_hand_depth  the TAA depth the final pass fogs by (rgba: near depth, near weight, near depth, far depth in blocks),
 //                     with the hand's pixels (its pass's depth above the clear value) set to a single layer at HAND_DEPTH

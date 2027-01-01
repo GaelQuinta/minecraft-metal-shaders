@@ -248,8 +248,8 @@ south, west and east, each hand's lamp glows in its own colour on its own side i
 own x, which is the world's: the sides were right facing north, swapped facing south, and facing east or west both hands
 took one side's lamp.)
 
-With the setting off the packed words are 0 and the shader returns before any test: no pipeline variant, binding or
-uniform was added; the hand's variants carry one more branch on a value already in their uniform buffer.
+With the setting off the packed words are 0 and the shader returns before any test: the hand reads one extra float4 at byte 1440.
+The End black hole keeps lookEm.zw, and bytes 1424 through 1439 stay reserved for sky controls.
 
 Not covered: items in third-person hands (the player's and mobs'), dropped items and item frames (they draw in the world
 pass through the entity pipelines and are lit, not boosted; nothing tells their shader which item is which), GUI items,
@@ -270,11 +270,11 @@ the traced light reaches the hand another way (below).
 
 The frame with the setting on (`ShadePost`):
 
-1. `beforeHand` runs the world's chain as before up to TAA, motion blur, depth of field and the post filters, copies the
+1. `beforeHand` runs the world's chain as before through TAA, motion blur, depth of field, ShadeFx and Fantasy, copies the
    finished image into a target of its own (`shade_hand_copy`; the TAA history, which the next frame and the reflections
    read, never sees the hand) and stops.
-2. The "Item in hand" pass draws into that copy, on the window's depth, through variants tagged `HAND_SCENE_FORMAT` (the
-   HDR world format with tag 1): the hand's lighting (`MCOPT_HAND`) with its radiance left pre-exposed like the world's
+2. The "Item in hand" pass draws into that copy, on the window's depth, through variants tagged by `handSceneFormat`
+   from the last filter texture (RGBA16Float or RG11B10Float with tag 1): the hand's lighting (`MCOPT_HAND`) with its radiance left pre-exposed like the world's
    (`MCOPT_HAND_SCENE`); glint and the other unpatched pipelines take the HDR world target's conversion.
 3. Right after `renderItemInHand` (an injection in `ShadePostMixin`; render3dHud's end and the GUI's start as fallbacks, and
    any other pass that comes first) the rest runs on the copy: bloom, the final pass (haze, volumetric light, vignette,
@@ -301,7 +301,8 @@ position and normal need no reconstruction: in 26.3 `renderItemInHand` turns the
 model-view by the view rotation, so the stage's position is camera-relative and world-aligned like a mob's. The sun keeps
 the raster's shadow map. The volume runs in a third mode for this (`mc_gipixel_pane_light` 2, below); a native query
 (`mc_gipixel_hand_volume`) says the frame has it, and Java then sets bit 512 of `handGlow.x`, which the hand's variant tests
-before it samples texture 38 (bound for every pass with the water module, `mc_water_bind`).
+before it samples texture 38. With GI variants enabled, `mc_shade_bind` binds the volume even with water off and after
+an encoder restarts. A 1×1×1 3D texture fills the slot while the volume is unavailable or tracing is off.
 
 How this meets the expected problems:
 

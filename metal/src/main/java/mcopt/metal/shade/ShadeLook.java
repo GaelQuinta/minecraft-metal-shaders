@@ -34,13 +34,6 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/**
-	 * Bytes of struct ShadeLook (shade_look.metal), the same in every variant: the GI and PBR SSR slots are padding where their
-	 * code is not compiled in, so the realistic fields after them keep their offsets (the ring slot's room, ShadeBindings, is 1536).
-	 */
-	// The 16 bytes following POM belong to #216/#218/#168. Leave those bytes untouched here.
-	public static final int HAND_GLOW = ShadeLook.POM + 16 + 16;
-	public static final int SIZE = HAND_GLOW + 16;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -83,7 +76,11 @@ public final class ShadeLook {
 		// OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1376, OCC_ORIGIN = 1392,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
-		POM = 1408;
+		POM = 1408,
+		// 1424..1439 are reserved for #216/#218/#168. Held light codes and GI bits use a separate float4.
+		HAND_GLOW = 1440;
+	/** Bytes of ShadeLook in all variants, including GI and SSR padding. The slot ends at ShadeBindings.METEOR_OFFSET. */
+	public static final int SIZE = HAND_GLOW + 16;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -571,6 +568,8 @@ public final class ShadeLook {
 	 * bit 4      its light is blue against the torch's, bit 5 green, bit 6 red (as the colour-light volume's addition would be)
 	 * bit 7      a lava bucket (its lava texels glow as lava)
 	 * bit 8      a sea lantern (its pale texels glow in their own aqua)
+	 * bit 9      traced volume available this frame (right word only, set after resolve)
+	 * bits 10-13 light level of held lamps at the player (right word only)
 	 * </pre>
 	 */
 	static volatile float handGlowRight, handGlowLeft;

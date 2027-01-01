@@ -19,9 +19,10 @@ clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/vlcheck.m" -o
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/fxcheck.m" -o "$OUT/fxcheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/cloudcheck.m" -o "$OUT/cloudcheck"
 CP="$METAL/build/classes/java/main:$METAL/src/main/resources:$(find ~/.gradle/caches -name 'jspecify-*.jar' | grep -v sources | head -1)"
-"${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java"
+"${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java" "$HERE/EntityVariants.java"
 # VALIDATE_PROPS="-Dx=y ...": more switches for the dump (e.g. a startup-only shader variant under test)
 "${JAVA_BIN}java" -Dmcopt.shade=true -Dmcopt.shade.glossy=true $VALIDATE_PROPS -cp "$OUT/classes:$CP" ShadeMslDump "$OUT/variants"  # opt-in features on: the widest variant
+"${JAVA_BIN}java" -Dmcopt.shade=true $VALIDATE_PROPS -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
 cp "$HERE"/gen_*.fs.metal "$OUT/"
 cd "$OUT"
 fail=0

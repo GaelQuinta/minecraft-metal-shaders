@@ -220,13 +220,16 @@ id<MTLTexture> mc_water_gi_glass(void) {
 	return water && water->params.state[0] > 0.5f ? mc_gipixel_glass_reflection() : nil;
 }
 
+// Called with the shade globals, including on reopened encoders and when water is off. The hand and particle
+// variants still declare a 3D texture during warm-up, on skipped resolves and after a live PTGI toggle.
+void mc_water_bind_volume(id<MTLRenderCommandEncoder> r, id<MTLTexture> fallback) {
+	id<MTLTexture> translucent = mc_gipixel_translucent_volume() ?: fallback;
+	[r setFragmentTexture:translucent atIndex:38];
+}
+
 void mc_water_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	WaterState *s = water;
-	// The light volume for translucent surfaces and particles (mcopt.shade.ptgi.test.translucents, mcgitranslucent.h), with
-	// or without the water module.
-	id<MTLTexture> translucent = r ? mc_gipixel_translucent_volume() : nil;
-	if (translucent) [r setFragmentTexture:translucent atIndex:38];
 	if (!r || !s) return;
 	int valid = s->params.state[0] > 0.5f;
 	[r setFragmentTexture:valid ? s->color : s->dummyColor atIndex:18];

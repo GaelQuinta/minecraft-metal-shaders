@@ -405,7 +405,8 @@ public final class ShadeMsl {
 
 	/** Whether colorFormats are the hand's tagged HDR format in the scene (ShadeEntity.HAND_SCENE_FORMAT, mcopt.shade.handInScene). */
 	static boolean handSceneTarget(int[] colorFormats) {
-		return colorFormats.length == 1 && colorFormats[0] == ShadeEntity.HAND_SCENE_FORMAT;
+		return colorFormats.length == 1 && (colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RGBA16F)
+			|| colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RG11B10F));
 	}
 
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
@@ -463,7 +464,7 @@ public final class ShadeMsl {
 
 		@Override
 		public @org.jspecify.annotations.Nullable String plainFragment(String msl, int[] colorFormats) {
-			return handTarget(colorFormats) ? msl : hdrTarget(colorFormats) ? hdrFragment(msl) : null;
+			return handTarget(colorFormats) ? msl : handSceneTarget(colorFormats) || hdrTarget(colorFormats) ? hdrFragment(msl) : null;
 		}
 
 		@Override

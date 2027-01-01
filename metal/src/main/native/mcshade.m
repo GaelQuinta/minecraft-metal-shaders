@@ -201,8 +201,10 @@ void mc_shade_set(id<MTLBuffer> frame, uint64_t offset, id<MTLTexture> shadow, i
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r);
 
 // Binds the globals into enc's open render encoder (nothing when none is open or nothing is set yet).
+static bool bindGiVolume;
+void mc_water_bind_volume(id<MTLRenderCommandEncoder> r, id<MTLTexture> fallback);
 void mc_shade_bind(Enc *enc) {
-	mc_shade_bind_render(enc->render);
+	if (mc_shade_bind_render(enc->render) && bindGiVolume) mc_water_bind_volume(enc->render, dummyVolume);
 }
 
 void mc_water_bind(Enc *enc);  // mcwater.m
@@ -217,7 +219,9 @@ static void reopenBind(Enc *enc) {
 
 // mcopt 0.3 port (ShadeBindings.init): from now on every pass the backend splits and reopens in the middle of its draws
 // (mcopt's own terrain: its occlusion test, mc_tl_restart) gets the globals back before the next draw (mcmetal.m mc_reopen_hook).
-void mc_shade_reopen_hook(int on) {
+void mc_shade_reopen_hook(int on, int giVariants) {
+	// Compile-time capability, independent of whether tracing is currently running.
+	bindGiVolume = on && giVariants;
 	mc_reopen_hook = on ? reopenBind : NULL;
 }
 

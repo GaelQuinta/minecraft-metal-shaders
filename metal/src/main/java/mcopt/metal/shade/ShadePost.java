@@ -788,7 +788,7 @@ public final class ShadePost {
 				else if (!handDrawn) handDepthClear = 0f; // (the game clears it to 0 right before)
 				handDepth = hd;
 				handDrawn = true;
-				return MetalHooks.Redirect.formats(new long[] {handScene}, null, handSceneWidth, handSceneHeight, new int[] {ShadeEntity.HAND_SCENE_FORMAT});
+				return MetalHooks.Redirect.formats(new long[] {handScene}, null, handSceneWidth, handSceneHeight, new int[] {ShadeEntity.handSceneFormat(handColorFormat)});
 			}
 			afterHandItem();
 		}
@@ -989,7 +989,7 @@ public final class ShadePost {
 		// sharp. (The output, not this frame's XDR pass: that one comes and goes with what is hot on screen and in menus.)
 		if (ShadeEntity.inScene() && taa != null && depth != 0 && !taa.outputScaled() && ShadeRender.width(scene) == out.getWidth(0)
 			&& ShadeRender.height(scene) == out.getHeight(0) && handDrawnThisFrame()
-			&& !(ShadeDof.blursHand() && psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.active()) && handSceneReady()) {
+			&& !(ShadeDof.blursHand() && psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.active()) && handSceneReady(ShadeNative.textureFormat(scene))) {
 			int sw = ShadeRender.width(scene), sh = ShadeRender.height(scene);
 			if (handScene == 0 || sw != handSceneWidth || sh != handSceneHeight) {
 				retire(handScene);
@@ -997,8 +997,9 @@ public final class ShadePost {
 				handScene = handDepthFix = 0;
 				handSceneWidth = sw;
 				handSceneHeight = sh;
-				handScene = ShadeRender.texture(ShadeConfig.HDR_FORMAT, sw, sh, false, "mcopt shade: hand in scene");
+				handScene = ShadeRender.texture(handColorFormat, sw, sh, false, "mcopt shade: hand in scene");
 			}
+			// Copy the last filter result, including ShadeFx, never the earlier TAA history or the internal bloom source.
 			TMP1[0] = scene;
 			passPlain(psoHandCopy, handScene, ShadeRender.DONT_CARE, TMP1, null, false, "mcopt shade: hand in scene, copy");
 			pendingOut = out;
@@ -1035,7 +1036,7 @@ public final class ShadePost {
 	private static boolean handFinalFailed;
 	private static final ByteBuffer HAND_FINAL_PARAMS = ByteBuffer.allocateDirect(params.capacity() + 16).order(ByteOrder.LITTLE_ENDIAN);
 	private static final long[] TMP8 = new long[8];
-	private static int handSceneWidth, handSceneHeight;
+	private static int handSceneWidth, handSceneHeight, handColorFormat;
 	private static boolean handSceneFailed, handDrawn;
 	private static @Nullable GpuTexture handDepth;
 	private static float handDepthClear;
@@ -1056,14 +1057,23 @@ public final class ShadePost {
 	}
 
 	/** The hand's two passes, built the first time the hand is in the scene. */
-	private static boolean handSceneReady() {
+	private static boolean handSceneReady(int format) {
+		if (ShadeEntity.handSceneFormat(format) == 0) return false;
+		if (format != handColorFormat) {
+			// The final filter's actual texture determines both the destination and the pipeline's attachment.
+			retire(handScene);
+			retire(psoHandCopy);
+			handScene = psoHandCopy = 0;
+			handColorFormat = format;
+			handSceneFailed = false;
+		}
 		if (psoHandCopy != 0) return true;
 		if (handSceneFailed) return false;
 		try {
 			long lib = ShadeRender.library(ShadeMsl.prelude() + ShadeMsl.resource("shade_hand_scene.metal"));
 			try {
-				psoHandCopy = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_copy", ShadeConfig.HDR_FORMAT, 0);
-				psoHandDepth = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_depth", ShadeRender.RGBA16F, 0);
+				if (psoHandDepth == 0) psoHandDepth = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_depth", ShadeRender.RGBA16F, 0);
+				psoHandCopy = ShadeRender.pipeline(lib, "shade_hand_vs", "shade_hand_copy", format, 0);
 			} finally {
 				MetalBridge.release(lib);
 			}
@@ -1134,8 +1144,11 @@ public final class ShadePost {
 		Long have = HAND_FINALS.get(base);
 		if (have != null) return have;
 		String name = base == psoFinal ? "shade_final" : base == psoFinalLean ? "shade_final_lean" : base == psoFinalDims ? "shade_final_dims"
+			: base == psoFinalLean4 ? "shade_final_lean4" : base == psoFroxel ? "shade_final_froxel" : base == psoFroxelLean ? "shade_final_lean_froxel"
 			: base == psoFinalXdr ? "shade_final_xdr" : base == psoFinalXdrLean ? "shade_final_xdr_lean" : base == psoFinalXdrDims ? "shade_final_xdr_dims"
-			: base == psoFinalHdr ? "shade_final_hdr" : base == psoFinalHdrLean ? "shade_final_hdr_lean" : base == psoFinalHdrDims ? "shade_final_hdr_dims" : null;
+			: base == psoFinalXdrLean4 ? "shade_final_xdr_lean4" : base == psoFroxelXdr ? "shade_final_xdr_froxel" : base == psoFroxelXdrLean ? "shade_final_xdr_lean_froxel"
+			: base == psoFinalHdr ? "shade_final_hdr" : base == psoFinalHdrLean ? "shade_final_hdr_lean" : base == psoFinalHdrDims ? "shade_final_hdr_dims"
+			: base == psoFinalHdrLean4 ? "shade_final_hdr_lean4" : base == psoFroxelHdr ? "shade_final_hdr_froxel" : base == psoFroxelHdrLean ? "shade_final_hdr_lean_froxel" : null;
 		long pso = 0;
 		if (name != null && base != 0 && handFinalLibrary != 0) {
 			try {

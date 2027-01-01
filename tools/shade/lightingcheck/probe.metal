@@ -17,6 +17,8 @@ kernel void displayProbe(device float4 *result [[buffer(0)]], constant ShadeFina
 }
 
 #ifdef LIGHTINGCHECK_CURRENT_CAVES
+static_assert(__builtin_offsetof(ShadeLook, handGlow) == 1440, "hand light offset");
+static_assert(sizeof(ShadeLook) == 1456, "ShadeLook size");
 // Compare the full terrain path against the original glow with no noise or range adjustment.
 kernel void lavaProbe(device float4 *result [[buffer(0)]], constant ShadeLook &L [[buffer(17)]],
                       uint id [[thread_position_in_grid]]) {
