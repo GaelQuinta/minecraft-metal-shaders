@@ -41,6 +41,7 @@ typedef struct {
 	// filtered one (ping-pong with hist: its history)
 	id<MTLTexture> od, odHist[2];
 	int odRan;                           // the fold kept an od history last frame (else air8.z goes negative: none to read)
+	id<MTLTexture> odNone;               // (#206) memoryless: the third colour target of the march and the fold while od / odHist do not exist
 	int width, height, cur, lossy;
 	id<MTLBuffer> state;  // VlState: the canopy factor (GPU-written, read by the march)
 	// GPU timer (flag 8, -Dmcopt.shade.vl.gpuTimer): per-pass fragment start/end timestamps, a ring of 4 frames x 3 passes
@@ -204,6 +205,7 @@ void mc_vl_free(VlState *s) {
 	[s->od release];
 	[s->odHist[0] release];
 	[s->odHist[1] release];
+	[s->odNone release];
 	[s->state release];
 	[s->times release];
 	free(s);
@@ -267,6 +269,19 @@ static id<MTLTexture> target(id<MTLDevice> dev, MTLPixelFormat format, int w, in
 	if (lossy && [dev supportsFamily:MTLGPUFamilyApple8] && format != MTLPixelFormatRG11B10Float && format != MTLPixelFormatRGB9E5Float) {
 		if (@available(macOS 15.0, *)) td.compressionType = MTLTextureCompressionTypeLossy;
 	}
+	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+	t.label = label;
+	return t;
+}
+
+// (#206) The third colour target of the march and of the fold while the scene is not dimmed (no od, no odHist: they are
+// made the first time the dimming runs). Their pipelines always have that attachment, so the pass has to have one too: Metal's
+// validation layer stops the process on a pipeline with more colour attachments than its pass. Memoryless: it lives in tile
+// memory only, and nothing is stored from it.
+static id<MTLTexture> targetNone(id<MTLDevice> dev, MTLPixelFormat format, int w, int h, NSString *label) {
+	MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+	td.storageMode = MTLStorageModeMemoryless;
+	td.usage = MTLTextureUsageRenderTarget;
 	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
 	t.label = label;
 	return t;
@@ -362,6 +377,8 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			[s->odHist[1] release];
 			s->odHist[0] = s->odHist[1] = nil;
 			s->odRan = 0;
+			[s->odNone release];
+			s->odNone = targetNone(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, @"mcopt shade: VL scene dimming od (none)");
 			// (2.0.1 opt) keep raw & hist[0..1] lossless (alpha carries exact distance with temporal feedback);
 			// lazy-allocate od, odHist[0..1], lightT, lightR and veil[0..1] only when their mode actually runs.
 			s->raw = target(dev, MTLPixelFormatRGBA16Float, vlWidth, vlHeight, s->lossy, @"mcopt shade: VL march");
@@ -436,7 +453,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 		id<MTLRenderPipelineState> tracedMarch = nil;
 		id<MTLTexture> traced = s->marchAirFar && paramBytes == 132 * 4 ? mc_gipixel_vl_traced(useAirFar, &tracedMarch, local + 132) : nil;
 		pass(cb, s->raw, s->sky[next], MTLLoadActionDontCare, traced ? tracedMarch : useAirFar ? s->marchAirFar : s->march, @"mcopt shade: VL march", params, traced ? paramBytes + 16 : paramBytes, s->state, depth, s->sky[s->cur],
-			times, base, liveW, liveH, s->shadeGrid, s->od, dim, traced, nil);
+			times, base, liveW, liveH, s->shadeGrid, s->od ? s->od : s->odNone, dim, traced, nil);
 		if (fold) {
 			// M2 fold: no full-resolution pass here; ShadePost's final pass upsamples lightT (mc_vl_outputs)
 			int hp = s->veilBlurV && paramBytes >= 80 * 4 && local[79] > 0.5f;
@@ -465,7 +482,8 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 				// (2026-11) no od history kept last frame (dim just came on, a resize): air8.z negative, the fold uses this frame's od
 				if (dim && !s->odRan && local[126] > 0.0f) local[126] = -local[126];
 				pass(cb, s->hist[next], s->lightT, MTLLoadActionDontCare, s->temporalFold, @"mcopt shade: VL temporal", params, paramBytes, s->state,
-					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next], dim, s->od, s->odHist[s->cur]);
+					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next] ? s->odHist[next] : s->odNone, dim,
+					s->od, s->odHist[s->cur]);
 			}
 			s->odRan = dim && !s->histOnly;
 			if (hp) {

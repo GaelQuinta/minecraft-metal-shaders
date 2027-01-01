@@ -283,3 +283,20 @@ Measured in game with a test build (619ae93 with this branch, and a change to fl
 shared by both shots), the report's settings (Native, 2706x1440), vanilla textures, the key switched between shots of one
 run (`-Dmcbench.variantShots`), noon, eye in the pool: mean sRGB of the frame 38/54/52 with the key off, 9/13/13 on (the
 same pool at midnight, in an earlier run with another texture pack: 9 to 10 / 13 to 15 / 15 to 18).
+
+## The third colour target while nothing dims the scene (#206, 2027-01-01)
+
+`vl_march` (both pipelines, and the traced one in `mcgishafts.h`) and `vl_temporal_fold` are built with colour attachment 2
+(R16Float, the forest air's optical depth). Since 4239a904 its textures (`od`, `odHist`) are made the first time the dimming
+runs, so under water, with `mcopt.shade.vl.airDim=0` or without the fold the passes had a pipeline with one colour attachment
+more than the pass: Metal's validation layer reports it on every frame ("For color attachment 2, the renderPipelineState
+pixelFormat must be MTLPixelFormatInvalid, as no texture is set", and a per-sample imageBlock usage larger than the
+encoder's), and with `MTL_DEBUG_LAYER=1` alone the process stops at the first one.
+
+Fix (`mcvl.m`): `odNone`, a memoryless R16Float texture of the targets' size, made with them. The march and the fold attach it
+while `od` / `odHist[next]` do not exist. It lives in tile memory only and is never stored, so the memory 4239a904 saved
+stays saved. With the dimming on the passes attach the same textures as before.
+
+Checked in game (M1 Max, a 1280x720 window, `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog`, `airDim=0` from the start,
+shots on a hill and under a lake, then with `airDim=0.6`): 9303 validation errors in the run on 15ec1a40, none with the
+change; the shots of the two runs look alike. The passes' GPU time was not measured.
