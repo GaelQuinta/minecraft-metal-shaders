@@ -23,6 +23,3 @@ The world image is stored bottom row first (seen in game: drips ran upwards). fx
 ## Sources
 Original MSL. Eclipse Shader (all rights reserved, Chocapic13) was a reference for which effects to have only.
 
-## Not measured yet
-The droplet simulation and rain drops: not built with Gradle, not compiled as MSL, not seen in game, no GPU timing.
-Written without a Mac or a JDK 25: not built, `validate.sh` not run, not seen in game, no GPU timing.
