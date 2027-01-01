@@ -26,7 +26,7 @@ static id<MTLFunction> fnc(NSString *name, MTLFunctionConstantValues *cv) { retu
 
 // (1.2.7) the shaded library's pipelines: every opaque kind's own_vs has F_SWAY (the cutout ones wave), as mcown.m ownSwayKind
 static int gShade;
-static bool gFlow;
+static bool gFlow, gPom;
 
 // ownStage's constants for kind (vertex 1: own_vs, 0: the fragment stage)
 static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) {
@@ -52,6 +52,7 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	if (group) [cv setConstantValue:&group type:MTLDataTypeBool atIndex:25];
 	if (vertex == 1 && gShade && frag != 3) { bool t = true; [cv setConstantValue:&t type:MTLDataTypeBool atIndex:26]; }
 	if (vertex == 1 && translucent && gFlow) [cv setConstantValue:&gFlow type:MTLDataTypeBool atIndex:27];
+	if (vertex == 1 && !translucent && gPom) [cv setConstantValue:&gPom type:MTLDataTypeBool atIndex:29];
 	if (vertex) {
 		bool cmp = true, fatv = false, clipv = false, tr = translucent != 0;
 		[cv setConstantValue:&cmp type:MTLDataTypeBool atIndex:1];
@@ -214,16 +215,22 @@ int main(int argc, const char **argv) {
 			fragLib = [dev newLibraryWithSource:fsrc options:o error:&e];
 			if (!fragLib) { printf("FAIL compile %s\n%s\n", argv[a], e.localizedDescription.UTF8String); fails++; continue; }
 			double fms = -[t1 timeIntervalSinceNow] * 1000;
-			bool translucent = strstr(argv[a], "_t_") != NULL;
+			NSString *file = [@(argv[a]) lastPathComponent];
+			bool translucent = [file containsString:@"_t_"];
 			bool wpre = translucent && [fragLib.functionNames containsObject:@"shade_own_wpre_fs"];  // (as mcown.m mco_draw asks)
 			gFlow = wpre && ![fsrc containsString:@"#define SHADE_LEAN_NOFALLS"];
+			gPom = [fsrc containsString:@"#define SHADE_POM\n"];
+			if (gPom != [file containsString:@"_pom_"] || (gPom && translucent)) {
+				printf("FAIL unexpected POM specialization for %s\n", argv[a]);
+				fails++;
+			}
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
 				for (int f = 0; f < 2; f++) {
 					pso(ks[k], formats[f], 1, false, false);
 					if (wpre) pso(ks[k] | 1 << 10, formats[f], 1, false, false);
-					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
+					if (![file containsString:@"_gi_"]) continue; // (path-traced GI's variants: with its guide attachments too)
 					pso(ks[k], formats[f], 1, true, false);
 					if (translucent) pso(ks[k], formats[f], 1, true, true);
 					else if ((ks[k] & 15) == 1) {

@@ -167,13 +167,14 @@ public final class ShadeCompile {
 	/**
 	 * (issue #219) background(r) once the game's own shaders are in ({@link #loaded}): Metal runs only so many compiles at once, and
 	 * with its cache empty own terrain's stages in front of the game's took the resource load from 4 s to 27. first: what a world's
-	 * first frames draw with, on the pool as any; the rest a few at a time and at utility, below the game's workers: at the pool's
+	 * first frames draw with, ahead of other background work; the rest a few at a time and at utility, below the game's workers: at the pool's
 	 * QoS they took the cores from the opening world's data load (9 s instead of 0.6), and with every compile slot taken a pipeline
 	 * the render thread builds itself waited behind them (4 s). False: as background.
 	 */
 	public static synchronized boolean afterLoad(Runnable r, boolean first) {
 		if (pool == null) return false;
-		Runnable go = first ? () -> background(r) : () -> later(r);
+		// A stage requested by a frame can overtake speculative terrain work, still behind the game's reload.
+		Runnable go = first ? () -> execute(new Job(r, PRIORITY_WARM)) : () -> later(r);
 		if (held != null) held.add(go);
 		else go.run();
 		return true;
