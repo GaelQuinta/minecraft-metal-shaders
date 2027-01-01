@@ -22,7 +22,8 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 /**
- * The global resources every render encoder gets (shade_common.metal's header lists the slots): the ShadeFrame ring,
+ * The global resources every render encoder gets (shade_common.metal's header lists the slots): the ShadeFrame ring (each
+ * slot also holds the frame's ShadeLook and its meteors, ShadeMeteors),
  * the shadow map (a 1x1x2 dummy until the shadow pass sets one) with its comparison sampler, and the sky-view LUT, which
  * is rendered here once per frame. bind() is called by the backend wherever a new encoder starts: after
  * Native.renderBegin opened one (MetalEncoder.createRenderPass), after MetalTerrain's split reopened it
@@ -36,7 +37,10 @@ public final class ShadeBindings {
 	/** Ring slots: more than the frames that can be in flight (-Dmcopt.metal.inFlight, 2 by default) plus the one being written. */
 	private static final int RING = Math.max(3, Integer.getInteger("mcopt.metal.inFlight", 2) + 1);
 	/** ShadeFrame (1024 B) at 0, ShadeLook (1280 B, 1312 B with PTGI, 1328 B with the PBR SSR values) at LOOK_OFFSET. */
-	private static final int SLOT_SIZE = 2560, LOOK_OFFSET = 1024;
+	private static final int LOOK_OFFSET = 1024;
+	/** (shooting stars, meteor showers) ShadeMeteorBuf, after the two: buffer(20) of the fragment stage (the sky's). */
+	static final int METEOR_OFFSET = 2560;
+	private static final int SLOT_SIZE = METEOR_OFFSET + ShadeMeteors.SIZE;
 
 	private static long ctx, state, compareSampler, dummyShadow, shadowMap, gpuBuffer;
 	private static ByteBuffer gpuView;
@@ -140,6 +144,7 @@ public final class ShadeBindings {
 	static void publish() {
 		ShadeNative.set(buffers[slot], 0, shadowMap != 0 ? shadowMap : dummyShadow, compareSampler);
 		ShadeNative.setM2(ctx, buffers[slot], LOOK_OFFSET, gpuBuffer);
+		ShadeNative.setMeteors(buffers[slot], METEOR_OFFSET);
 	}
 
 	/**

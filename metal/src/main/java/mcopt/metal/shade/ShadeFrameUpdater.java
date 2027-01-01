@@ -216,7 +216,8 @@ public final class ShadeFrameUpdater {
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
 			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
-			f.meteorShower = level != null && ShadeMeteors.showerNight(Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L), ShadeMeteors.nights(),
+			f.meteorNight = level != null ? Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L) : 0L;
+			f.meteorShower = level != null && ShadeMeteors.showerNight(f.meteorNight, ShadeMeteors.nights(),
 				mcopt.metal.shade.clouds.ShadeClouds.followsWeather() ? mcopt.metal.shade.clouds.CloudConfig.clearDays() : 0f,
 				mcopt.metal.shade.clouds.CloudConfig.SEED) ? 1f : 0f;
 			Vector3fc skyColor = sky.skyColor;
@@ -351,6 +352,7 @@ public final class ShadeFrameUpdater {
 		}
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
 		LOOK.pack(ShadeBindings.currentLook(), f);
+		ShadeMeteors.frame(ShadeBindings.currentSlot(), ShadeBindings.METEOR_OFFSET, f, LOOK.starBrightness); // (shooting stars, meteor showers) this frame's
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
 		ShadeDiag.frame(); // (1.2.5) a latest.log line a minute: hitches, GC, thermal state
