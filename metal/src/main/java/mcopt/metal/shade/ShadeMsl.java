@@ -213,6 +213,16 @@ public final class ShadeMsl {
 		return prelude() + resource("shade_post.metal");
 	}
 
+	/** 3D generated grass blades library (ShadeGrass, mcgrass.m): MCOPT_HDR + prelude + grass.metal. */
+	public static String grass() {
+		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + prelude() + resource("grass.metal");
+	}
+
+	/** 3D short and tall grass (ShadePlants, mcgrass.m): MCOPT_HDR + prelude + plants.metal. */
+	public static String plants() {
+		return (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + prelude() + resource("plants.metal");
+	}
+
 	/**
 	 * A Sodium terrain stage (the source MetalPipeline would compile: built-in MSL, with its defines) with shading. The
 	 * translucent fragment (the only stage with "#define ALPHA_CUTOUT 0.01" and a fragment entry) also gets the water

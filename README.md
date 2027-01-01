@@ -134,6 +134,10 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
   from what you saw a moment ago (**Water → Side reflections**). Since 1.2.8: caustics on the bottom seen from under water
   too, stronger and steadier from above (also under a cloud's shadow and at 1080p), and the clouds show in the sky seen from
   under water.
+- **3D grass and plants** (experimental, off by default): generated grass blades on grass blocks and 3D short and tall
+  grass. Soft shadows (ovals under blades, cast shadows from plants), trampling that can spring back or slowly rise,
+  with a longer trail for you than for mobs, and lighting from held and coloured lights. Details and settings:
+  [`docs/dev/GRASS.md`](docs/dev/GRASS.md).
 - **Waving foliage** (since 1.2.7): leaves, grass, flowers and crops move in the wind, and plants make way when you or
   an animal walk through them (**Shaders → Foliage**). Since 1.2.8 short grass and ferns sway everywhere again, and
   resource-pack plants sway too.
@@ -287,6 +291,10 @@ y abre el juego: los shaders se activan solos (preset balanceado). **Si vienes d
 jar viejo por el nuevo; tus ajustes se conservan. **¿Fabric dice "Incompatible mods found!" por Sodium?** Te sugiere cambiar
 Metal Shaders por una versión compatible con Sodium, pero no existe ni hace falta: **quita Sodium** (`sodium-*.jar`) de `mods`,
 junto con los mods que lo necesitan (Iris, Sodium Extra, Reese's Sodium Options...).
+
+**Pasto y plantas 3D** (experimental, apagado de fábrica): briznas generadas sobre los bloques de césped y pasto corto y alto
+en 3D, con sombras suaves, pisoteo que rebota o se levanta poco a poco y luz de antorchas en la mano y de colores. Detalles
+y ajustes (en inglés): [`docs/dev/GRASS.md`](docs/dev/GRASS.md).
 
 **Ajustes:** pausa el juego y entra a **Shaders...**: unos 120 ajustes en 11 páginas (iluminación, sombras, color y cámara,
 atmósfera, rayos de sol, nubes, cielo de noche, agua, clima, Nether y End, rendimiento), en español e inglés según el idioma del

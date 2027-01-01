@@ -22,7 +22,8 @@
 		"ShadeRainSplashMixin",
 		"ShadeSelfLitMixin",
 		"ShadeGlowSquidMixin",
-		"ShadeGlowParticleMixin"
+		"ShadeGlowParticleMixin",
+		"ShadePlantHideMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

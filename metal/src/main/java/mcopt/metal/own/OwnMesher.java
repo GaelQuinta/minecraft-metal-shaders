@@ -208,15 +208,16 @@ public final class OwnMesher {
 						fluidRenderer.tesselate(level, pos, fluidOutput, blockState, fluidState);
 					}
 					plant[0] = PLANT_CUTOUT && startedLayers != null && mcopt.metal.shade.ShadeFoliage.rootedPlant(blockState);
-					if (blockState.getRenderShape() == RenderShape.MODEL && api != null) {
+					RenderShape shape = mcopt.metal.shade.ShadePlants.hides(blockState) ? RenderShape.INVISIBLE : blockState.getRenderShape();
+					if (shape == RenderShape.MODEL && api != null) {
 						// vanilla's region, not OwnRegion: Fabric API extends RenderSectionRegion (block entity render data, biomes) for FRAPI models
 						api.block(SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), region, pos,
 							blockState, blockModelSet.get(blockState), blockState.getSeed(pos), plant[0]);
-					} else if (blockState.getRenderShape() == RenderShape.MODEL && ownRenderer != null) {
+					} else if (shape == RenderShape.MODEL && ownRenderer != null) {
 						ownRenderer.tesselateBlock(ModelBlockRenderer.forceOpaque(cutoutLeaves, blockState) ? opaqueQuadOutput : quadOutput,
 							SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), own, pos,
 							blockState, blockModelSet.get(blockState), blockState.getSeed(pos));
-					} else if (blockState.getRenderShape() == RenderShape.MODEL) {
+					} else if (shape == RenderShape.MODEL) {
 						blockRenderer.tesselateBlock(ModelBlockRenderer.forceOpaque(cutoutLeaves, blockState) ? opaqueQuadOutput : quadOutput,
 							SectionPos.sectionRelative(pos.getX()), SectionPos.sectionRelative(pos.getY()), SectionPos.sectionRelative(pos.getZ()), level, pos,
 							blockState, blockModelSet.get(blockState), blockState.getSeed(pos));

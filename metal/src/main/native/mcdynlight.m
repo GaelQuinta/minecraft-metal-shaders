@@ -200,8 +200,8 @@ id<MTLBuffer> mc_dl_frame_buffer(void) {
 	return dl ? dl->ring[dl->slot] : nil;
 }
 
-void mc_dl_bind(Enc *enc) {
-	id<MTLRenderCommandEncoder> r = enc->render;
+// for an encoder of a pass's own (mcgrass.m's grass and plants)
+void mc_dl_bind_render(id<MTLRenderCommandEncoder> r) {
 	if (r) mc_cl_bind_render(r); // (1.2.8) the coloured light volume and source attribution
 	DlState *s = dl ? dl : fb;
 	if (!r || !s) return;
@@ -212,6 +212,10 @@ void mc_dl_bind(Enc *enc) {
 	[r setFragmentTexture:s->vis atIndex:23];
 	[r setFragmentTexture:s->irr atIndex:24];
 	[r setFragmentTexture:s->dir atIndex:25];
+}
+
+void mc_dl_bind(Enc *enc) {
+	mc_dl_bind_render(enc->render);
 }
 
 // (FT2.11) 1 when the flood fill's pipeline exists (DlVisParams.info.y = 1 is honoured), else 0.

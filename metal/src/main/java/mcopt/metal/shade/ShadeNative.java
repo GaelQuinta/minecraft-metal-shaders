@@ -39,6 +39,20 @@ final class ShadeNative {
 	// (1.2.7) waving foliage (mcown.m)
 	private static final MethodHandle SWAY_FRAME = fn("mco_sway_frame", true, null, JAVA_LONG);
 	private static final MethodHandle SWAY_CLASSES = fn("mco_sway_classes", false, null, JAVA_LONG);
+	// 3D generated grass blades (mcgrass.m, ShadeGrass)
+	private static final MethodHandle GRASS_NEW = fn("mc_grass_new", false, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle GRASS_INIT = fn("mc_grass_init", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle GRASS_DRAW = fn("mc_grass_draw", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT,
+		JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT,
+		JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT,
+		JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT,
+		JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT);
+	// 3D short and tall grass (mcgrass.m, ShadePlants)
+	private static final MethodHandle PLANTS_NEW = fn("mc_plants_new", false, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle PLANTS_INIT = fn("mc_plants_init", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle PLANTS_ASSETS = fn("mc_plants_assets", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle PLANTS_DRAW = fn("mc_plants_draw", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT,
+		JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);
 	// M2
 	private static final MethodHandle SET_M2 = fn("mc_shade_set_m2", true, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle RESOURCE = fn("mc_shade_resource", true, null, JAVA_INT, JAVA_LONG);
@@ -130,6 +144,34 @@ final class ShadeNative {
 	static void textureRelease(long tex) { try { TEX_RELEASE.invokeExact(tex); } catch (Throwable t) { throw rethrow(t); } }
 	static void swayFrame(long bytes) { try { SWAY_FRAME.invokeExact(bytes); } catch (Throwable t) { throw rethrow(t); } }
 	static void swayClasses(long tex) { try { SWAY_CLASSES.invokeExact(tex); } catch (Throwable t) { throw rethrow(t); } }
+	static long grassNew(long ctx) { try { return (long) GRASS_NEW.invokeExact(ctx); } catch (Throwable t) { throw rethrow(t); } }
+	static int grassInit(long state, long ctx, long source, int format, long err, int errCap) { try { return (int) GRASS_INIT.invokeExact(state, ctx, source, format, err, errCap); } catch (Throwable t) { throw rethrow(t); } }
+	static int grassDraw(long state, long enc, long color, long depth, int liveW, int liveH,
+			long params, int paramsLen, long sway, int swayLen, long instances, int instBytes,
+			int lod0Start, int lod0Count, int lod0Blades, int lod0Verts, int lod0Segs,
+			int lod1Start, int lod1Count, int lod1Blades, int lod1Verts,
+			int lod2Start, int lod2Count, int lod2Blades, int lod2Verts) {
+		try {
+			return (int) GRASS_DRAW.invokeExact(state, enc, color, depth, liveW, liveH,
+				params, paramsLen, sway, swayLen, instances, instBytes,
+				lod0Start, lod0Count, lod0Blades, lod0Verts, lod0Segs,
+				lod1Start, lod1Count, lod1Blades, lod1Verts,
+				lod2Start, lod2Count, lod2Blades, lod2Verts);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+	static long plantsNew(long ctx) { try { return (long) PLANTS_NEW.invokeExact(ctx); } catch (Throwable t) { throw rethrow(t); } }
+	static int plantsInit(long state, long ctx, long source, int format, long err, int errCap) { try { return (int) PLANTS_INIT.invokeExact(state, ctx, source, format, err, errCap); } catch (Throwable t) { throw rethrow(t); } }
+	static int plantsAssets(long state, long ctx, long verts, int vertBytes, long texels, int texelBytes) { try { return (int) PLANTS_ASSETS.invokeExact(state, ctx, verts, vertBytes, texels, texelBytes); } catch (Throwable t) { throw rethrow(t); } }
+	static int plantsDraw(long state, long enc, long color, long depth, int liveW, int liveH, long params, int paramsLen,
+			long sway, int swayLen, long instances, int instBytes, long draws, int drawCount) {
+		try {
+			return (int) PLANTS_DRAW.invokeExact(state, enc, color, depth, liveW, liveH, params, paramsLen, sway, swayLen, instances, instBytes, draws, drawCount);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
 	static int compileSetup(long ctx, int maximize) { try { return (int) COMPILE_SETUP.invokeExact(ctx, maximize); } catch (Throwable t) { throw rethrow(t); } }
 	static int compileThreadQos(int qos) { try { return (int) COMPILE_THREAD_QOS.invokeExact(qos); } catch (Throwable t) { throw rethrow(t); } }
 }

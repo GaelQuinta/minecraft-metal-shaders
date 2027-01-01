@@ -1800,11 +1800,40 @@ struct ShadeSway {
 	float4 phase;   // the wobble terms' time phases (radians)
 	float4 wind;    // x, z the wind's direction (unit), y its strength (weather included), w the gusts' time phase
 	float4 amp;     // amplitudes in blocks: x leaves, y plants, z vines, w crops (all 0: off)
-	float4 info;    // x, y the class map's size in texels, z pushers in use (0..8), w push strength (0..1)
-	float4 push[8]; // pushers: camera-relative feet centre xyz, w radius (blocks)
-	float4 pushH[2];// their heights (blocks), four a vector
+	float4 info;    // x, y the class map's size in texels, z pushers in use (0..32), w push strength (0..1)
+	float4 push[32]; // pushers: camera-relative feet centre xyz, w radius (blocks)
+	float4 pushH[8];// their heights (blocks), four a vector
 	float4 leafPhase; // (1.2.7 candidate 7) the leaves' and vines' own wobble phases (ShadeFoliage: mcopt.shade.foliage.leafSpeed)
+	float4 trample;  // x style (0 off, 1 springy, 2 trampled), y recover seconds, zw the camera in map cells
+	uint2 map[9216]; // 96 x 96 cells of half a block
 };
+
+// The trample map (TrampleMap.java): what walked near c (camera-relative). xy the sideways lean, z how far it presses down.
+static inline float3 swayTrample(constant ShadeSway &sw, float3 c) {
+	if (sw.trample.x < 0.5 || max(abs(c.x), abs(c.z)) > 23.0) return float3(0.0);
+	float2 g = c.xz * 2.0 + sw.trample.zw - 0.5;
+	int2 i0 = int2(floor(g));
+	float2 t = g - floor(g);
+	float3 sum = float3(0.0);
+	for (int k = 0; k < 4; k++) {
+		int2 o = int2(k & 1, k >> 1);
+		int2 cell = ((i0 + o) % 96 + 96) % 96;
+		uint2 v = sw.map[cell.y * 96 + cell.x];
+		float amp = float(v.y >> 24) / 255.0;
+		if (amp <= 0.0) continue;
+		float age = as_type<float>(v.x);
+		float w;
+		if (sw.trample.x > 1.5) w = 1.0 - smoothstep(0.3, 1.0, age / sw.trample.y);
+		else w = age < 1.4 ? exp(-3.0 * age) * cos(age * 13.82) * (1.0 - age / 1.4) : 0.0;
+		float2 lean = float2(float(int(v.y << 24) >> 24), float(int(v.y << 16) >> 24)) / 127.0;
+		float ry = c.y - float(int(v.y << 8) >> 24) * 0.25;
+		float vfade = smoothstep(-1.1, -0.4, ry) * (1.0 - smoothstep(1.0, 1.5, ry));
+		float bil = (o.x == 1 ? t.x : 1.0 - t.x) * (o.y == 1 ? t.y : 1.0 - t.y);
+		sum += float3(lean, 1.0) * (amp * w * vfade * bil);
+	}
+	return sum;
+}
+
 
 static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = false) {
 	Vtx v;
@@ -1907,22 +1936,33 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 		d.xz = (dir * (0.3 + 0.7 * front * front + 0.3 * wob) + side * 0.3 * sin(sw.phase.x + 1.7 * ph)) * (amp * w);
 	}
 	// pushed aside by nearby entities (indoors too)
+	float liveAmt = 0.0; // how hard something standing here pushes: the map gives way to it
 	int n = int(sw.info.z);
 	if (n > 0 && sw.info.w > 0.0) {
 		float3 c = p + cam;
 		for (int i = 0; i < n; i++) {
 			float4 e = sw.push[i];
 			float eh = sw.pushH[i >> 2][i & 3];
+			float code = floor(eh / 64.0); // a footprint's strength (ShadeFoliage.trail); 0 for live entities
+			eh -= code * 64.0;
 			float3 r = c - e.xyz;
-			if (r.y < -0.5 || r.y > eh + 0.25) continue;
+			float vfade = smoothstep(-0.95, -0.35, r.y) * (1.0 - smoothstep(eh, eh + 0.5, r.y));
+			if (vfade <= 0.0) continue;
 			float dist = length(r.xz);
 			float f = 1.0 - smoothstep(0.1, e.w, dist);
 			if (f <= 0.0) continue;
 			f *= f * (3.0 - 2.0 * f);
-			float2 away = dist > 0.001 ? r.xz / dist : sw.wind.xz;
+			f *= (1.0 - code / 512.0) * vfade;
+			liveAmt = max(liveAmt, f);
+			float2 away = (dist > 0.001 ? r.xz / dist : sw.wind.xz) * smoothstep(0.0, 0.45, dist);
 			d.xz += away * (f * 0.55 * sw.info.w * w * fade);
 			d.y -= f * 0.25 * sw.info.w * w * fade;
 		}
+	}
+	if (sw.info.w > 0.0) {
+		float3 tm = swayTrample(sw, p + cam) * ((1.0 - saturate(liveAmt)) * sw.info.w * w * fade);
+		d.xz += tm.xy * 0.55;
+		d.y -= tm.z * 0.25;
 	}
 	// Only the caster passes shorten > 0. Rooted classes 2-4 and 6 (crops) reach here. Keep the actual
 	// offset of a full cross's foot, and anchor both halves of a double plant to the SAME lower foot.

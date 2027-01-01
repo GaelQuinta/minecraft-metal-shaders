@@ -4456,7 +4456,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		s->windQuads = s->windSections = s->windPairs = 0;
 		s->windMicros = 0;
 		const void *plantFrame = g->windSources.count ? mco_gi_plant_sway() : NULL;
-		static const simd_float4 restFrame[15];
+		static const simd_float4 restFrame[4654];
 		if (!plantFrame && s->lastWind && g->windSources.count)
 			plantFrame = restFrame;
 		if (plantFrame) {
