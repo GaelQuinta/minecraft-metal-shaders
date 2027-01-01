@@ -8,17 +8,18 @@ linger for seconds, so a moving player leaves a trail that curves where they tur
 jump in, climbing out, a dive) adds a splash: one bigger dent that rebounds into rings. A boat's wake is a little bigger
 than a player's.
 
-**It is opt-in.** Water > Wake > *Player wake* is off by default. Off, `WaterWake.update` returns before touching anything:
-no pass runs, the texture slot holds a 1x1 dummy, and the water's fragments return at their first line (`wp.wake.x <= 0`).
-On, the cost is one 512x512 RGBA16F full-screen pass per 1/60 s while the player is on water or within 14 s of leaving it
-(not measured on a GPU yet, see the end).
+**Player wake** is off by default. With the option off, strength or waves at zero, or the simulation idle,
+the translucent stage omits the wake, including texture 44 and the final 16 bytes of water parameters.
+Java uses bit 15 of the fragment variant. The native key uses bit 16 for the wake and 17 for star reflections.
+Only the opted-in variants are prewarmed. Once enabled, the simulation runs at 60 Hz while the player is
+on water and for up to 14 seconds afterward. Disabling the option retires its textures after four frames.
 
 ## How it works, in the order a frame runs it
 
 1. **`WaterFrame.update`** (once per frame, has the game types) finds where the player is, or the vehicle they ride, with the
    partial tick; asks `onSurface` (the fluid block at the feet or the one below is water with none above it, and the position
-   is within 1.2 blocks under to 0.6 over its top: wading, swimming at the top, a boat; not diving, not on land) and `isBoat`
-   (the vehicle's entity type id ends in `boat` or `raft`, any wood, with or without a chest). It calls
+   is within 1.2 blocks under to 0.6 over its top: wading, swimming at the top, a boat; not diving, not on land) and checks for an
+   `AbstractBoat`, including rafts and chest boats. It calls
    `WaterWake.update(...)`. Only the camera entity being the player counts (no wake in a spectator's view of someone else).
 2. **`WaterWake.update`** (no game types: the offline checks load this class) decides everything else for the frame:
    - the settings: `wakeOn` and `wake` (strength; 0 = off), `wakeSize`, `wakeSpeed`, `wakeLife`, `splash`, all read live;
@@ -32,11 +33,10 @@ On, the cost is one 512x512 RGBA16F full-screen pass per 1/60 s while the player
    - the params for the water: strength, 1/64, and the eye's position from the grid's corner (in blocks, small numbers: no
      precision problem far from the origin). `ShadeWater.frame` writes them into `ShadeWaterParams.wake` (176..191).
 3. **`WaterWake.simulate`** (from `ShadeFrameUpdater`, right after the wave bake) runs the steps: a time accumulator gives
-   0 to 3 steps of 1/60 s. With 0 steps it still runs one *shift-only* pass (time step 0), so the grid always matches the
-   params sent in step 2. Each pass is a full-screen draw into the other texture of a ping-pong pair (`shade_water_wake_fs`);
+   0 to 3 steps of 1/60 s. With 0 steps a *shift-only* pass runs only if the grid moves or resets. Each pass is a full-screen draw into the other texture of a ping-pong pair (`shade_water_wake_fs`);
    the shift goes in the first, the splash in the first real step. The result texture is handed to the native side
-   (`mc_water_set_wake`), which binds it at **texture(40)** for the water's draws (the dummy when strength is 0).
-4. **`terrain_own.metal`**, for a water top face: `shadeWaterWakeIn` samples texture(40) and puts the result in
+   (`mc_water_set_wake`), which binds it at **texture(44)** for the water's draws.
+4. **`terrain_own.metal`**, for a water top face: `shadeWaterWakeIn` samples texture(44) and puts the result in
    `ShadeWaterIn.wake`; **`shadeWaterNormal`** adds it to the baked waves' slope and height, before the normal is built.
    Reflections, refraction, foam and the rest see the stirred normal like any other.
 
@@ -56,7 +56,7 @@ p += stirring disc + splash dent              what the player adds this step
 gradient = ((pr - pl) / 2, (pu - pd) / 2)     from the previous state (one step late, invisible)
 ```
 
-- Waves travel `d / 2` texels a step: at the default `d = 0.3`, 0.15 texel x 60 = 9 texels/s = **0.66 blocks/s**. A walking
+- Waves travel `d / 2` texels a step: at the default `d = 0.3`, 0.15 texel x 60 = 9 texels/s = **1.125 blocks/s**. A walking
   player (2 to 4 blocks/s) outruns the ripples, which is why the trail stays where it was laid instead of sticking to them.
   The step is stable below `d = 1.4` (the menu stops at twice the default).
 - `P_DAMP = 1 - 0.003 / life` per step: a pressure bump halves in about 3.8 s at 100 %, though the ring also spreads and thins,
@@ -115,7 +115,7 @@ All live, in Water > Wake. `mcopt.shade.water.wakeCode` (true, a startup flag) c
 | `mcopt.shade.water.wakeOn` | false | on/off | The opt-in. Off: nothing runs. |
 | `mcopt.shade.water.wake` | 1 | 0 to 3 | Strength: scales what the shader adds. 0 = off. Also off when *Waves* is 0. |
 | `mcopt.shade.water.wakeSize` | 1 | 0.25 to 3 | The stirring disc's and the splash's radius. |
-| `mcopt.shade.water.wakeSpeed` | 1 | 0.25 to 2 | The time step: how fast ripples travel (0.66 blocks/s at 1). |
+| `mcopt.shade.water.wakeSpeed` | 1 | 0.25 to 2 | The time step: how fast ripples travel (1.125 blocks/s at 1). |
 | `mcopt.shade.water.wakeLife` | 1 | 0.25 to 3 | Divides the damping: how long ripples last. |
 | `mcopt.shade.water.splash` | 1 | 0 to 3 | The splash's pressure; 0 = none. |
 
@@ -124,10 +124,10 @@ All live, in Water > Wake. `mcopt.shade.water.wakeCode` (true, a startup flag) c
 | What | Where |
 |---|---|
 | The step, the sampling, the normal's hook | `water.metal`: `shade_water_wake_fs`, `ShadeWakeStep`, `shadeWaterWakeIn`, `ShadeWaterIn.wake`, `shadeWaterNormal` |
-| Binding the texture | `terrain_own.metal` (`waterWake` at texture(40)), `mcwater.m` (`mc_water_set_wake`, the dummy), `WaterNative.setWake` |
+| Binding the texture | `terrain_own.metal` (`waterWake` at texture(44)), `mcwater.m` (`mc_water_set_wake`, the dummy), `WaterNative.setWake` |
 | Params (`wake` float4 at 176, 192 B in all) | `ShadeWaterParams` in `water.metal`, `WaterParams` in `mcwater.m`, `ShadeWater.PARAMS` / `frame` |
 | Decisions, grid, passes | `WaterWake.java` (no game types) |
-| The player, the water test, the boat test | `WaterFrame.wake`, `onSurface`, `isBoat` |
+| The player, the water test, the boat test | `WaterFrame.wake`, `onSurface`, `AbstractBoat` |
 | The pass call | `ShadeFrameUpdater`, right after `ShadeWater.bake` |
 | Menu and translations | `ShadeOptions` (Water page), `lang/zh_cn.json`, `lang/zh_tw.json` |
 | The replica | `tools/shade/wake/replica.py` |

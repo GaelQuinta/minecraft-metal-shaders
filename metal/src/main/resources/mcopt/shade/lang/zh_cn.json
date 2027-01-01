@@ -328,7 +328,7 @@
   "How high the waves are.": "水波的高度。",
   "Wake": "水波尾迹",
   "Player wake": "玩家尾迹",
-  "The water reacts when you move, enter or leave it, and when you sail a boat. Off by default: on, it costs one 512² GPU pass while you are on the water; off, nothing.": "你移动、进出水面或驾船时，水面会有反应。默认关闭：开启后，在水面上时会多一次 512² 的 GPU 渲染；关闭时无任何开销。",
+  "Walking through water, jumping in or sailing a boat leaves ripples. Off by default.": "涉水、跳入水中或划船时会留下涟漪。默认关闭。",
   "Wake strength": "尾迹强度",
   "How pronounced the ripples are. 0 = off.": "涟漪有多明显。0 = 关闭。",
   "Wake size": "尾迹大小",

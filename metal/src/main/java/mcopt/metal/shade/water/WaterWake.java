@@ -17,6 +17,7 @@ package mcopt.metal.shade.water;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import mcopt.metal.MetalBridge;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.ShadeSettings;
@@ -31,11 +32,11 @@ import mcopt.metal.shade.ShadeSettings;
  * <ul>
  * <li>Grid: {@link #SIZE}^2 texels over {@link #EXTENT} blocks (1/8 block per texel), snapped to whole texels around the eye, so
  *     scrolling it never resamples: the step reads its previous state shifted by the whole texels the eye moved.</li>
- * <li>Time: fixed 60 Hz steps from a time accumulator (at most 3 a frame). A frame that owes no step still runs a shift-only pass
+ * <li>Time: fixed 60 Hz steps from a time accumulator (at most 3 a frame). A frame that owes no step only runs a shift-only pass when the grid moves or resets
  *     (time step 0), so the grid always matches the {@code ShadeWaterParams.wake} this frame sends.</li>
  * <li>Stirring: while the player (or the vehicle they ride) is on a water surface, a small disc of pressure at their position each step,
  *     larger and stronger the faster they move. Entering or leaving the surface adds a splash: one bigger dent that rebounds into rings.</li>
- * <li>Waves: slow (~0.66 blocks/s at 100 %) and long-lived (a few seconds), so a moving player leaves a trail that curves where they turned.</li>
+ * <li>Waves: slow (~1.125 blocks/s at 100 %) and long-lived (a few seconds), so a moving player leaves a trail that curves where they turned.</li>
  * <li>Idle: {@link #IDLE} seconds after the last stirring the sim stops and its parameters go to 0 (no pass, no sampling); the
  *     next stirring starts from calm water.</li>
  * </ul>
@@ -51,7 +52,7 @@ public final class WaterWake {
 	private static final float SPRING = 0.0004f; // the spring's pull on the velocity (waves, not sound)
 	// A boat is a bigger body than a player, so its wake is a little bigger: 30 % wider, 25 % harder; its splash (entering the water on a boat) alike
 	private static final float BOAT_SIZE = 1.3f, BOAT_PUSH = 1.25f;
-	private static final float DELTA = 0.3f; // the wave equation's time step at 100 % (stable below 1.4); the wave speed is DELTA / 2 texels a step: ~0.66 blocks/s
+	private static final float DELTA = 0.3f; // the wave equation's time step at 100 % (stable below 1.4); the wave speed is DELTA / 2 texels a step: ~1.125 blocks/s
 	private static final float IDLE = 14f;   // seconds of calm after the last stirring before the sim stops (waves last longer than they did)
 	private static final ByteBuffer STEP_PARAMS = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 
@@ -59,6 +60,7 @@ public final class WaterWake {
 	private static int cur;
 	private static long pso;
 	private static boolean failed;
+	private static int retireFrames;
 
 	private static boolean running;         // the sim holds something (false: the next pass starts from calm water)
 	private static boolean haveOrigin;
@@ -83,26 +85,44 @@ public final class WaterWake {
 	private WaterWake() {
 	}
 
+	/** Read before touching the world, and at startup to prewarm only opted-in variants. */
+	public static float setting() {
+		return CODE && ShadeWater.ON && !failed && Live.b("mcopt.shade.water.wakeOn", false) && ShadeSettings.waves() > 0f
+			? Live.f("mcopt.shade.water.wake", 1f, 0f, 3f) : 0f;
+	}
+
+	public static boolean active() {
+		return strength > 0f;
+	}
+
+	static void stop() {
+		strength = accum = splashRadius = splashCooldown = 0f;
+		lastNanos = 0;
+		haveLast = running = wasOn = false;
+		// Let in-flight frames finish before releasing the two private textures. A quick toggle reuses them.
+		if (TEX[0] != 0 && ++retireFrames >= 4) {
+			ShadeWater.setWake(0);
+			for (int i = 0; i < TEX.length; i++) {
+				if (TEX[i] != 0) MetalBridge.release(TEX[i]);
+				TEX[i] = 0;
+			}
+		}
+	}
+
 	/**
 	 * Once per frame, before ShadeWater.frame (WaterFrame.update, which has the game types): the grid's place and what simulate() will run.
 	 * (x, y, z): the player's, or their vehicle's, position; onSurface: on an exposed water surface; boat: riding a boat or raft (its wake is a
 	 * little bigger than a player's).
 	 */
-	static void update(boolean available, double camX, double camZ, double x, double y, double z, boolean onSurface, boolean boat) {
+	static void update(float k, double camX, double camZ, double x, double y, double z, boolean onSurface, boolean boat) {
+		retireFrames = 0;
 		strength = 0f;
 		stirring = false;
 		long now = System.nanoTime();
 		float dt = lastNanos == 0 ? 0f : clamp((now - lastNanos) * 1e-9f, 0f, 0.1f);
 		lastNanos = now;
-		// Opt-in: off until the player turns "Player wake" on, and then nothing runs, binds or samples (see the class comment)
-		float k = Live.b("mcopt.shade.water.wakeOn", false) ? Live.f("mcopt.shade.water.wake", 1f, 0f, 3f) : 0f;
 		boolean was = wasOn;
 		wasOn = onSurface;
-		if (!CODE || failed || !available || k <= 0f || ShadeSettings.waves() <= 0f) {
-			running = false;
-			haveLast = false;
-			return;
-		}
 		float size = Live.f("mcopt.shade.water.wakeSize", 1f, 0.25f, 3f);       // the disc's size
 		float waveSpeed = Live.f("mcopt.shade.water.wakeSpeed", 1f, 0.25f, 2f); // how fast the ripples travel
 		float life = Live.f("mcopt.shade.water.wakeLife", 1f, 0.25f, 3f);       // how long they last
@@ -185,7 +205,7 @@ public final class WaterWake {
 	}
 
 	/** The MSL defines the water module's prelude adds when the code is on. */
-	static String prelude() {
+	public static String prelude() {
 		return CODE ? "#define SHADE_WATER_WAKE 1\n#define SHADE_WATER_WAKE_SIZE " + SIZE + "\n#define SHADE_WATER_WAKE_EXTENT " + EXTENT + "\n" : "";
 	}
 
@@ -201,6 +221,7 @@ public final class WaterWake {
 			}
 			int steps = (int) (accum / STEP);
 			accum -= steps * STEP;
+			if (steps == 0 && !restart && shiftX == 0 && shiftZ == 0) return;
 			int passes = Math.max(1, steps);
 			for (int i = 0; i < passes; i++) {
 				boolean first = i == 0;

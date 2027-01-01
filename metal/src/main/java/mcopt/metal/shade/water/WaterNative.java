@@ -68,7 +68,7 @@ final class WaterNative {
 	static void setPyr(long state, long pso, long pso2) { try { SET_PYR.invokeExact(state, pso, pso2); } catch (Throwable t) { throw rethrow(t); } }
 	/** The mirror map's kernels (compute pipeline handles: water.metal shade_water_mirror, shade_water_mirror_close). */
 	static void setMirror(long state, long pso, long close) { try { SET_MIRROR.invokeExact(state, pso, close); } catch (Throwable t) { throw rethrow(t); } }
-	/** (WaterWake) the player's wake sim's current texture (a ShadeRender.texture handle), bound at texture(40). */
+	/** (WaterWake) the player's wake sim's current texture (a ShadeRender.texture handle), bound at texture(44). */
 	static void setWake(long state, long tex) { try { SET_WAKE.invokeExact(state, tex); } catch (Throwable t) { throw rethrow(t); } }
 	static void wavesKeep(long state) { try { WAVES_KEEP.invokeExact(state); } catch (Throwable t) { throw rethrow(t); } }
 	static void wavesDone(long enc, long state) { try { WAVES_DONE.invokeExact(enc, state); } catch (Throwable t) { throw rethrow(t); } }

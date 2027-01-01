@@ -159,7 +159,7 @@ constant bool waterCausticsEnabled = is_function_constant_defined(WATER_CAUSTICS
 #define SHADE_SSR_TOP 0.15
 #endif
 
-// Mirrors mcwater.m's WaterParams (192 bytes, written by ShadeWater.frame).
+// Mirrors mcwater.m's WaterParams (176 bytes, 192 with wake, written by ShadeWater.frame).
 struct ShadeWaterParams {
 	float4 still;  // atlas uv rectangle (u0, v0, u1, v1) of minecraft:block/water_still (all 0: unknown)
 	float4 flow;   // the same for minecraft:block/water_flow
@@ -188,8 +188,10 @@ struct ShadeWaterParams {
 	               // where this frame's mirror map was made (mcwater.m sets it; shadeWaterMirror),
 	               // w 1 when the baked swell is this frame's (mcwater.m)
 	float4 drift;  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance downstream (blocks), y the next layer's further on, z / w their weights (w > 0 only in the fade)
-	float4 wake;   // (SHADE_WATER_WAKE, WaterWake.java) x the player's wake strength (0 = no sim this frame: texture(40) is a dummy), y 1 / the grid's
+#ifdef SHADE_WATER_WAKE
+	float4 wake;   // (SHADE_WATER_WAKE, WaterWake.java) x the player's wake strength (0 = no sim this frame: slot 44 unused), y 1 / the grid's
 	               // size in blocks, zw the eye's xz in blocks from the grid's corner (the grid is snapped to whole texels)
+#endif
 };
 
 // (1.2.9, water phase 2: the far water) Own's far draw (OwnTerrain: the translucent list's farthest run of sections, all wholly
@@ -2472,7 +2474,7 @@ static inline float shadeWaterOpen(float3 p, constant ShadeFrame &f, constant Sh
 #if defined(SHADE_OWN_TRANSLUCENT) && defined(SHADE_DYNLIGHT) && !defined(SHADE_LEAN_NODL)
 #define SHADE_WATER_DYNLIGHT
 #endif
-#ifdef SHADE_WATER_WAKE
+#if defined(SHADE_WATER_WAKE) && !defined(SHADE_OWN_TRANSLUCENT)
 // ---- the player's wake (SHADE_WATER_WAKE, mcopt.shade.water.wake; WaterWake.java) ---------------------------------------------
 // A small height field that follows the player: a 2D wave equation on SHADE_WATER_WAKE_SIZE^2 texels over SHADE_WATER_WAKE_EXTENT
 // blocks, stepped on the GPU at 60 Hz by shade_water_wake_fs (RGBA16F ping-pong: pressure, velocity, pressure gradient xz) and

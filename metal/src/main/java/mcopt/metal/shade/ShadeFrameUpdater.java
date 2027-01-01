@@ -348,7 +348,7 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;
-			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
+			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime, partial);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
 		int fireflies = ShadeFireflies.on() ? 1 : 0; // (the firefly bush's points are meshed with or without their emission)
@@ -389,7 +389,7 @@ public final class ShadeFrameUpdater {
 		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
 			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr ? ShadeAo.requested(f) : 0);
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
-		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.WaterWake.simulate(ShadeBindings.ctx(), enc); // the player's wake, after the bake
+		if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.WaterWake.active()) mcopt.metal.shade.water.WaterWake.simulate(ShadeBindings.ctx(), enc); // the player's wake, after the bake
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
 		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
 		ShadePost.beginAo(aoReader);

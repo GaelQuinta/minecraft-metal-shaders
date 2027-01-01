@@ -454,7 +454,6 @@ public final class ShadeWater {
 		}
 		if (GLITTER_CODE) b.append("#define SHADE_WATER_GLITTER 1\n");
 		if (BAKE) b.append("#define SHADE_WAVE_BAKE 1\n#define SHADE_WAVE_BAKE_SIZE ").append(BAKE_SIZE).append('\n');
-		b.append(WaterWake.prelude()); // the player's wake (needs the bake: the wake rides on the baked waves)
 		// TAAU (mcopt.shade.taa): the world draws into a live sub-rect of fixed-size targets (so do the copies), and the SSR
 		// jitter changes per frame for the temporal resolve to integrate. The sub-rect mapping is exact without TAAU too
 		// (ShadeFrame.screen = the copy's size then).
@@ -521,12 +520,11 @@ public final class ShadeWater {
 	/** (2.0.1 opt) ShadeResources entry for the baked 256^2 mipmapped sea swell texture (shade_look.metal waterSwell). */
 	static final int RES_SWELL = 15;
 
-	/** (WaterWake) the wake sim's current texture, bound at texture(40). */
+	/** (WaterWake) the wake sim's current texture, bound at texture(44). */
 	static void setWake(long tex) {
 		if (state != 0) WaterNative.setWake(state, tex);
 	}
 
-	/** The module's own passes (wave bake, coarse depth): prelude + post (shade_fs_vs) + this prelude. */
 	/** How many scene copies so far. Dry translucent draws may skip capture. */
 	static int captures() {
 		return captures;
@@ -543,7 +541,7 @@ public final class ShadeWater {
 
 	/** The module's own passes' source: prelude + post (shade_fs_vs) + this prelude. */
 	public static String librarySource() {
-		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + prelude();
+		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + WaterWake.prelude() + prelude();
 	}
 
 	/**

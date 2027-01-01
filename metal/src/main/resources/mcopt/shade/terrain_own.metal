@@ -1283,7 +1283,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	, texture2d<half> waterWaves [[texture(20)]], texture2d<float> waterCoarse [[texture(21)]], texture2d<half> waterDetail [[texture(22)]]
 #endif
 #ifdef SHADE_WATER_WAKE
-	, texture2d<half> waterWake [[texture(40)]] // (WaterWake.java) the player's wake: a dummy until a sim runs
+	, texture2d<half> waterWake [[texture(44)]] // (WaterWake.java) the player's wake: a dummy until a sim runs
 #endif
 #ifdef SHADE_WATER_RHIST
 	// (2026-11-06) the reflection's own history (water.metal SHADE_RH_PARAMS; mcwater.m): last frame's, and this frame's to write

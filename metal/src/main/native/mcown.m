@@ -650,8 +650,8 @@ static int ownStageShadeKey(int key, int translucent) {
 	// Keep opaque and translucent pipeline keys disjoint so water-only state changes (NOFALLS, WOFF_*)
 	// never invalidate opaque pipelines and AO/opaque changes never invalidate translucent pipelines.
 	return translucent
-		? (key & ((0xFF << 8) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))  // (bit 17: the stars in the water)
-		: (key & (0xFF | (1 << 16) | (1 << 18) | (1 << 29) | (1 << 30)));
+		? (key & ((0xFF << 8) | (1 << 16) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))  // (16: wake, 17: stars)
+		: (key & (0xFF | (1 << 18) | (1 << 29) | (1 << 30)));
 }
 
 static id<MTLFunction> ownStage(Own *w, int kind, int vertex, int shadeHdr, char *err, int errCap) {
@@ -1137,7 +1137,7 @@ int mco_shade_seen(void) {
 // mcopt-shade (ShadeTerrain's compile thread): builds and drops the pipelines of the layouts met so far (ownSeen) with lib (a shaded
 // stage's library: the translucent layer's or the opaque ones', built for the HDR target or not; hdrLib bit 1 = GI library), so
 // Metal caches them and ownPipeline finds them there when the frame first needs that variant. Returns how many were built.
-// tag: bit 0 selects the layer, bit 6 is opaque POM, bits 8..15 are the translucent stage tag.
+// tag: bit 0 selects the layer, bit 6 is opaque POM, bits 8..15 are the translucent stage tag and 16 identifies its wake library.
 int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int tag, int hdrLib) {
 	if (!w || !lib || !w->shade) return 0;
 	int translucent = tag & 1, hdr = hdrLib & 1, isGi = (hdrLib & 2) != 0;

@@ -17,7 +17,7 @@
 //  2. The bindings, fragment stage only, on every render encoder native shading binds (ShadeBindings.bind):
 //       texture(18)  sceneCopy  texture2d<half>  the copy of colour attachment 0 (a 1x1 dummy until the first capture)
 //       texture(19)  depthCopy  depth2d<float>   the copy of the depth attachment (a 1x1 dummy until the first capture)
-//       texture(40)  (WaterWake) the player's wake, RGBA16F (a dummy while params.wake[0] is 0)
+//       texture(44)  (WaterWake) the player's wake, RGBA16F (only while params.wake[0] > 0)
 //       buffer(23)   ShadeWaterParams (192 bytes, setFragmentBytes): this frame's water sprite rectangles and state; its
 //                    state.x is 1 only after this frame's capture, so shaders never trust last frame's copies.
 //       texture(29)  (2026-11-06, water.metal SHADE_WATER_RHIST; only while its code is compiled in: params.rhist.w > 0) the
@@ -44,7 +44,7 @@ typedef struct {
 	float mirror[4]; // (2026-11-06) x the ripple-aware mirror normal's strength, y the reflection filter, z the panorama, w (1.2.8) the caustics' gain from above
 	float far[4];    // (1.2.9) the far water: x its distance (0 = off), y the near draw's fade band
 	float drift[4];  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance (blocks), y the next layer's further on, z / w their weights
-	float wake[4];   // (WaterWake) x the player's wake strength (0 = the sim isn't running: texture(40) is the dummy), y 1 / the grid's size in blocks, zw the eye from the grid's corner
+	float wake[4];   // (WaterWake) x the player's wake strength (0 = the sim isn't running: slot 44 unused), y 1 / the grid's size in blocks, zw the eye from the grid's corner
 } WaterParams;
 
 typedef struct {
@@ -257,10 +257,12 @@ void mc_water_bind(Enc *enc) {
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? (s->detailBaked && s->detail ? s->detail : s->waves) : s->dummyColor atIndex:22];
 	[r setFragmentTexture:valid && s->pyr && s->pyrPso && s->pyr2Pso ? s->pyr : valid && s->hz && s->hzPso ? s->hz : s->dummyHz atIndex:21];
 	if (s->pyrPso && s->hzPso) [r setFragmentTexture:valid && s->hz ? s->hz : s->dummyHz atIndex:31]; // (dev: both marches)
-	[r setFragmentBytes:&s->params length:sizeof(WaterParams) atIndex:23];
+	// The wake is the optional final float4. Preserve the original binding size when the simulation is idle.
+	BOOL wake = s->params.wake[0] > 0.0f;
+	[r setFragmentBytes:&s->params length:(wake ? sizeof(WaterParams) : offsetof(WaterParams, wake)) atIndex:23];
 	// (read only while far.z says this frame's was made)
 	[r setFragmentBuffer:s->mirror ? s->mirror : s->dummyMirror offset:0 atIndex:21];
-	[r setFragmentTexture:s->wake && s->params.wake[0] > 0.0f ? s->wake : s->dummyColor atIndex:40]; // (WaterWake)
+	if (wake) [r setFragmentTexture:s->wake ?: s->dummyColor atIndex:44]; // (WaterWake)
 	if (s->params.rhist[3] > 0.0f) { // (2026-11-06) the reflection history's code is compiled in (SHADE_WATER_RHIST)
 		int have = s->rh[0] && s->rh[1];
 		[r setFragmentTexture:have ? s->rh[s->rhCur ^ 1] : s->dummyColor atIndex:29];
@@ -588,7 +590,7 @@ void mc_water_waves_keep(WaterState *s) {
 id<MTLTexture> mc_water_scene_copy(WaterState *s) { return s->color; }
 id<MTLTexture> mc_water_depth_copy(WaterState *s) { return s->depth; }
 
-// (WaterWake) the player's wake sim's texture for this frame (RGBA16F, made and stepped by Java); retained, bound at texture(40).
+// (WaterWake) the player's wake sim's texture for this frame (RGBA16F, made and stepped by Java); retained, bound at texture(44).
 void mc_water_set_wake(WaterState *s, id<MTLTexture> tex) {
 	if (s->wake == tex) return;
 	[tex retain];
