@@ -36,6 +36,7 @@ final class WaterNative {
 	private static final MethodHandle WAVES_SWELL = fn("mc_water_waves_swell", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle SET_HZ = fn("mc_water_set_hz", false, null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle SET_PYR = fn("mc_water_set_pyr", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle SET_MIRROR = fn("mc_water_set_mirror", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle WAVES_DONE = fn("mc_water_waves_done", false, null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle WAVES_KEEP = fn("mc_water_waves_keep", true, null, JAVA_LONG);
 
@@ -64,6 +65,8 @@ final class WaterNative {
 	static long wavesSwell(long ctx, long state, int size) { try { return (long) WAVES_SWELL.invokeExact(ctx, state, size); } catch (Throwable t) { throw rethrow(t); } }
 	static void setHz(long state, long pso) { try { SET_HZ.invokeExact(state, pso); } catch (Throwable t) { throw rethrow(t); } }
 	static void setPyr(long state, long pso, long pso2) { try { SET_PYR.invokeExact(state, pso, pso2); } catch (Throwable t) { throw rethrow(t); } }
+	/** The mirror map's kernels (compute pipeline handles: water.metal shade_water_mirror, shade_water_mirror_close). */
+	static void setMirror(long state, long pso, long close) { try { SET_MIRROR.invokeExact(state, pso, close); } catch (Throwable t) { throw rethrow(t); } }
 	static void wavesKeep(long state) { try { WAVES_KEEP.invokeExact(state); } catch (Throwable t) { throw rethrow(t); } }
 	static void wavesDone(long enc, long state) { try { WAVES_DONE.invokeExact(enc, state); } catch (Throwable t) { throw rethrow(t); } }
 }

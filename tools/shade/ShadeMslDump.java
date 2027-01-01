@@ -88,6 +88,7 @@ public class ShadeMslDump {
 			Files.writeString(out.resolve(name + "_ao.fs.metal"), "#define SHADE_AO\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_ssgi.fs.metal"), "#define SHADE_AO\n#define SHADE_SSGI\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_water_stars.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + "#define SHADE_WATER_STARS 1\n" + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
 		}
 		// DH 3.4.1: both depth directions use one fragment. Exercise slot remapping as well as the usual order.

@@ -67,6 +67,9 @@ public final class ShadeFrameUpdater {
 		return LOOK;
 	}
 
+	/** 1 / 0: mcopt.shade.fireflies as the chunks were last meshed with it (ShadeFireflies.ownLight); -1 not seen yet. */
+	private static int firefliesMeshed = -1;
+
 	/** Every chunk meshed again (F3+A), e.g. after the face shade setting changed. */
 	static void rebuildChunks() {
 		Minecraft mc = Minecraft.getInstance();
@@ -213,8 +216,18 @@ public final class ShadeFrameUpdater {
 			int phase = Live.b(ShadeLook.U + "moonPhases", true) ? sky.moonPhase.index() : 0;
 			f.moonPhase = MOON_BRIGHTNESS[Math.floorMod(phase, 8)];
 			moonPhaseIndex = phase;
+			// (blood moon) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			// and the game's own phase: "Moon phases" off draws every moon full, which makes none of them an eclipse
+			long clock = level != null ? level.getDefaultClockTime() : 6000L;
+			ShadeBloodMoon.update(Math.floorDiv(clock - 6000L, 24000L), Math.floorMod(clock, 24000L) >= 6000L,
+				Math.floorMod(sky.moonPhase.index(), 8) == 0, (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI))));
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
+			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			f.meteorNight = level != null ? Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L) : 0L;
+			f.meteorShower = level != null && ShadeMeteors.showerNight(f.meteorNight, ShadeMeteors.nights(),
+				mcopt.metal.shade.clouds.ShadeClouds.followsWeather() ? mcopt.metal.shade.clouds.CloudConfig.clearDays() : 0f,
+				mcopt.metal.shade.clouds.CloudConfig.SEED) ? 1f : 0f;
 			Vector3fc skyColor = sky.skyColor;
 			if (skyColor != null) {
 				f.skyColor[0] = skyColor.x();
@@ -225,6 +238,8 @@ public final class ShadeFrameUpdater {
 			f.sunDir.set(0f, 1f, 0f);
 			f.moonDir.set(0f, -1f, 0f);
 			f.starBrightness = 0f;
+			f.meteorShower = 0f;
+			ShadeBloodMoon.clear();
 		}
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
@@ -334,6 +349,11 @@ public final class ShadeFrameUpdater {
 			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
+		int fireflies = ShadeFireflies.on() ? 1 : 0; // (the firefly bush's points are meshed with or without their emission)
+		if (fireflies != firefliesMeshed) {
+			if (firefliesMeshed >= 0) rebuildChunks();
+			firefliesMeshed = fireflies;
+		}
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
@@ -346,6 +366,7 @@ public final class ShadeFrameUpdater {
 		}
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
 		LOOK.pack(ShadeBindings.currentLook(), f);
+		ShadeMeteors.frame(ShadeBindings.currentSlot(), ShadeBindings.METEOR_OFFSET, f, LOOK.starBrightness); // (shooting stars, meteor showers) this frame's
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
 		ShadeDiag.frame(); // (1.2.5) a latest.log line a minute: hitches, GC, thermal state

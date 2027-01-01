@@ -80,7 +80,7 @@ kernel void dir_kernel(device const float2 *ndc [[buffer(0)]], constant float4x4
 // the depth, sees the sky, and paints it.
 //
 // The frame buffer is the game's ShadeFrame (1024 bytes: the harness fills only the inverse view-projection, and zeroes
-// the rest), and the look buffer is the game's ShadeLook (1184 bytes, all zero: the painterly pass reads no look field
+// the rest), and the look buffer is the game's ShadeLook (1312 bytes, all zero: the painterly pass reads no look field
 // for the sky). The scene texture is a flat colour (the brush is off, so the scene only matters as the thing the paint
 // multiplies), the tensor is flat (no edges), and the depth is 0 everywhere (reversed Z: 0 is the sky).
 )";
@@ -235,9 +235,9 @@ static int runView(id<MTLDevice> dev, id<MTLComputePipelineState> pipe, float *n
 // screen and returns the painted colour, so a stroke model that is world-anchored but wired to the screen somewhere
 // else shows up here (the same world direction would get a different paint from two cameras).
 //
-// The frame buffer is the game's ShadeFrame (1024 bytes) and the look buffer is the game's ShadeLook (1184 bytes).
+// The frame buffer is the game's ShadeFrame (1024 bytes) and the look buffer is the game's ShadeLook (1312 bytes).
 #define FRAME_SIZE 1024
-#define LOOK_SIZE 1280
+#define LOOK_SIZE 1312
 
 // A texture of w x h, filled with the given floats (the rows are w * comps floats each).
 static id<MTLTexture> makeTexture(id<MTLDevice> dev, MTLPixelFormat fmt, int w, int h, const float *fill, int comps) {

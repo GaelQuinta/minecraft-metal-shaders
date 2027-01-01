@@ -7,7 +7,7 @@
 // limitations under the License.
 //
 // minecraft:pipeline/sky (fragment): the atmosphere (sky-view LUT) with M2's procedural sun disc and aureole, moon with
-// phases, stars and the Milky Way (shadeSkyRadiance2), through shadeFinish2 (pre-exposed radiance in the HDR target,
+// phases, stars, the Milky Way and the night's meteors (shadeSkyRadiance2; ShadeMeteorBuf at buffer(20)), through shadeFinish2 (pre-exposed radiance in the HDR target,
 // M1's tone curve in RGBA8), and the game's fog colour under water and the like. The dark disc stays black, fading into the
 // sky's horizon the way vanilla fades it into its fog. Outside the overworld (not expected: other skyboxes don't use this
 // pipeline) it is vanilla's sky.
@@ -18,14 +18,14 @@ struct SkyOut {
 };
 
 static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSmplr, constant ShadeFrame &sf, constant ShadeLook &sl, float ex,
-                            constant ShadeResources &sr, float2 pixel) {
+                            constant ShadeResources &sr, float2 pixel, constant ShadeMeteorBuf &sm) {
 #ifdef MCOPT_HDR
 	// (2.0.1 opt) sample volumetric clouds first: opaque cloud cores (clouds.a <= 0.001) skip sky LUT, sun/moon/stars/Milky Way and aurora completely (DH-safe)
 	float4 clouds = shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_SKY) ? float4(0.0, 0.0, 0.0, 1.0) : shadeCloudsScreen(dir, sl, sr.cloudScreen);
 	float3 sky = clouds.rgb;
 	if (clouds.a > 0.001) {
 		float pixelAngle = 2.0 * atan(1.0 / max(abs(sf.proj[1][1]), 1e-3)) * sf.screen.w;
-		float3 back = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle);
+		float3 back = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle, sm);
 		// M3 aurora (shade_dims.metal; ShadeLook.night.z, 0 unless it shows tonight): emission over the night sky
 		if (sl.night.z > 0.002) {
 			if (shadeDimsBit(sl, SHADE_DIMS_AURORA_TEX)) back += shadeAuroraTex(dir, sf, sr, pixel);
@@ -43,7 +43,7 @@ static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSm
 	}
 #else
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(sf.proj[1][1]), 1e-3)) * sf.screen.w;
-	float3 sky = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle);
+	float3 sky = shadeSkyRadiance2(dir, skyLut, skyLutSmplr, sf, sl, sr.milkyWay, pixelAngle, sm);
 	if (sl.night.z > 0.002) {
 		if (shadeDimsBit(sl, SHADE_DIMS_AURORA_TEX)) sky += shadeAuroraTex(dir, sf, sr, pixel);
 #ifndef SHADE_LEAN_NOAURORA
@@ -64,7 +64,7 @@ static float3 shadeSkyPixel(float3 dir, texture2d<half> skyLut, sampler skyLutSm
 }
 
 fragment float4 main0(SkyOut in [[stage_in]], constant ShadeFrame& sf [[buffer(16)]], constant ShadeLook& sl [[buffer(17)]],
-                      constant ShadeGpu& sg [[buffer(18)]], constant ShadeResources& sr [[buffer(19)]],
+                      constant ShadeGpu& sg [[buffer(18)]], constant ShadeResources& sr [[buffer(19)]], constant ShadeMeteorBuf& sm [[buffer(20)]],
                       texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
                       constant Fog& fog [[buffer(MCOPT_SLOT_Fog)]], constant DynamicTransforms& dt [[buffer(MCOPT_SLOT_DynamicTransforms)]])
 {
@@ -77,7 +77,7 @@ fragment float4 main0(SkyOut in [[stage_in]], constant ShadeFrame& sf [[buffer(1
 			dt.ColorModulator.a);
 	}
 	// (2.0.1 opt) single shadeSkyPixel call site: halves sky fragment shader code size and register pressure
-	float3 sky = shadeSkyPixel(normalize(in.dir), skyLut, skyLutSmplr, sf, sl, ex, sr, in.position.xy);
+	float3 sky = shadeSkyPixel(normalize(in.dir), skyLut, skyLutSmplr, sf, sl, ex, sr, in.position.xy, sm);
 	if (in.vanilla.x > 0.5) {
 		float a = saturate(in.vanilla.y / max(fog.FogSkyEnd, 1e-3));
 		float b = in.vanilla.z >= fog.FogSkyEnd ? 1.0 : 0.0;

@@ -52,6 +52,8 @@ public final class ShadeFrame {
 
 	/** DIM_VANILLA: the overworld drawn the vanilla way (shading setup failed half way; see ShadeBindings.fallback). */
 	public static final int DIM_OVERWORLD = 0, DIM_NETHER = 1, DIM_END = 2, DIM_VANILLA = 3;
+	/** (night horizon) How much darker the far land's air turns on a clear night: 61 %, picked in game (2026-12-19). */
+	static final float NIGHT_LAND = 5f * 0.85f / 7f;
 	public static final int FOG_AIR = 0, FOG_WATER = 1, FOG_LAVA = 2, FOG_POWDER_SNOW = 3;
 
 	// ---- values (camera-relative world space unless noted) ----
@@ -94,6 +96,10 @@ public final class ShadeFrame {
 	public float fogEnvStart, fogEnvEnd = 1e6f, fogRenderStart, fogRenderEnd = 1e6f, fogSkyEnd = 1e6f, fogCloudEnd = 1e6f, hazeDensity = 0.0008f, hazeStrength = 0.45f;
 	public final float[] skyColor = {0.5f, 0.7f, 1f};
 	public float rain, thunder, nightVision, starBrightness;
+	/** (meteor showers) 1 on a night with a shower (ShadeMeteors.showerNight, from the night's number), else 0. Not packed: ShadeMeteors.frame reads it. */
+	public float meteorShower;
+	/** (meteor showers) The night's number (a night belongs to the day it starts in): it varies a shower's pattern. Not packed. */
+	public long meteorNight;
 	/**
 	 * (dark nights) The share of the direct light the clouds keep from the land, on average (ShadeClouds.groundShade: their
 	 * shadows' strength x the covered share of the sky; 0 without them). A raw input like rain, for ShadeLook's ground meter
@@ -103,6 +109,8 @@ public final class ShadeFrame {
 	/** Issue #18: chroma on the side opposite the low sun, 1 keeps the released sky. Stored in zenithColor.w. */
 	public float sunsetAway = 1f;
 	public float cascadeSplit0 = 32, cascadeSplit1 = 128, cascadeTexel0 = 1f / 32f, cascadeTexel1 = 1f / 8f;
+	// Set on each block atlas upload. Keep the packer independent of Minecraft's texture classes.
+	static int blockTexels = 16;
 	public int shadowResolution = 2048;
 	public float shadowDepthBias = 0.00015f, shadowNormalOffset = 1.5f;
 	public boolean shadowsEnabled;
@@ -227,6 +235,21 @@ public final class ShadeFrame {
 		return y * y * 1.006f / (y + 0.006f);
 	}
 
+	public static int shadowPixelSetting() {
+		int pixel = Live.i("mcopt.shade.shadowPixel", 0);
+		return pixel == -1 || pixel == 8 || pixel == 16 || pixel == 32 ? pixel : 0;
+	}
+
+	private int shadowPixel() {
+		int pixel = shadowPixelSetting();
+		if (pixel == -1) {
+			// Auto: the near cascade reports blocks per texel, and the atlas reports texels per block.
+			int limit = Math.min(blockTexels, (int) (1f / this.cascadeTexel0));
+			return Integer.highestOneBit(Math.clamp(limit, 8, 32));
+		}
+		return pixel;
+	}
+
 	/** Writes the struct at address (at least SIZE bytes, any alignment the buffer gives). */
 	public void pack(ByteBuffer out) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
@@ -249,7 +272,9 @@ public final class ShadeFrame {
 		float[] l = this.sky.lightDir;
 		put4(b, LIGHT_DIR_WORLD, l[0], l[1], l[2], this.sky.sunLight ? 1 : 0);
 		float[] c = this.sky.light;
-		put4(b, SUN_COLOR, c[0], c[1], c[2], ShadeSky.luma(c[0], c[1], c[2]));
+		// w (#170): the sky's extra sun aureole's scale (skyAureole). It was the light's luminance, which the shaders only ever
+		// tested for w >= 0.
+		put4(b, SUN_COLOR, c[0], c[1], c[2], skyAureole());
 		// w: live, mcopt.shade.water.swellGlowSky (1): the sun's glow through the swell's crests is weighted by the water's sky light, as
 		// the sun on the terrain is; 0 = as before, the glow wherever the shadow value says lit, which it does in every cave
 		// (water.metal shadeWaterAbove, SHADE_WATER_SWELL)
@@ -264,7 +289,16 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], 0);
+		// horizon[7].w (mcopt.shade.water.starRefl): the luma a mirrored sky pixel must pass to be looked at for a star, 1.3 times
+		// the brightest of the nine colours packed here (shade_m2.metal shadeStarGate)
+		float brightest = luma(this.sky.zenith);
+		for (float[] h : this.sky.horizon) brightest = Math.max(brightest, luma(h));
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 7 ? 1.3f * brightest + 1e-6f : 0f);
+		b.putFloat(HORIZON + 12, shadowPixel()); // horizon[0].w: shadow texels per block
+		// (night horizon) horizon[1].w: how much darker than the sky behind it the far land's air is tonight (shade_m2.metal
+		// shadeNightLand; 0 = as before), once a frame here: worked out per pixel in the fog it cost 0.36 ms over a lake
+		if (ShadeLook.nightHorizon() && this.dimension == DIM_OVERWORLD)
+			b.putFloat(HORIZON + 28, NIGHT_LAND * ShadeSky.smoothstep(0.10f, 0.22f, -this.sunDir.y) * (1f - skyRain));
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);
@@ -275,6 +309,7 @@ public final class ShadeFrame {
 		put3(b, AMBIENT_TOWARD, this.sky.ambientToward, 0);
 		put3(b, AMBIENT_AWAY, this.sky.ambientAway, 0);
 		ShadeSelfLit.packFrame(b); // (the glow squid's look) the two w lanes above
+		ShadeBloodMoon.packFrame(b); // (blood moon) two more bytes of ambientAway.w
 		b.putInt(FLAGS, this.dimension).putInt(FLAGS + 4, this.fogType).putInt(FLAGS + 8, this.shadowsEnabled ? 1 : 0).putInt(FLAGS + 12, this.debug);
 		b.putInt(FLAGS2, this.frameIndex).putInt(FLAGS2 + 4, this.underwater ? 1 : 0).putInt(FLAGS2 + 8, this.cascades).putInt(FLAGS2 + 12, this.eyeSkyLight);
 		put4(b, SUN_PATH, (float) Math.sin(Math.toRadians(ShadeSky.SUN_TILT)), (float) Math.cos(Math.toRadians(ShadeSky.SUN_TILT)), devBits(), this.waterTime);
@@ -285,6 +320,7 @@ public final class ShadeFrame {
 	/** Only the shadow fields, for patching a slot already packed this frame. */
 	void packShadow(ByteBuffer out) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+		b.putFloat(HORIZON + 12, shadowPixel());
 		this.shadowViewProj[0].get(SHADOW_VIEW_PROJ, b);
 		this.shadowViewProj[1].get(SHADOW_VIEW_PROJ + 64, b);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
@@ -317,8 +353,34 @@ public final class ShadeFrame {
 		this.cascadeTexel1 = texel1;
 	}
 
+	/** (#170) Set by ShadePost once the lens effects' pipelines are built (off the render thread, the first time one is switched
+	 * on): until then the sun glare doesn't draw. */
+	static volatile boolean lensReady;
+
+	/**
+	 * (#170) The scale of the sky's extra sun aureole (shade_m2.metal shadeSkyRadiance2: a Mie lobe on top of the atmosphere's,
+	 * near white out to ~20 degrees around a high sun). 1, the sky as it always was, unless the sun glare's Natural style can
+	 * draw: then it goes down with the glare's strength to half at 100 % and stays there up to 200 %, and the glare's lobes carry
+	 * that light instead (shade_post.metal shadeSunGlare), so they read over the open sky and not only over clouds (lab 535, M1
+	 * Max: the rings 9-18 degrees off the sun within -5..+3 of 255 of the effect off). Not while the pipelines are still being
+	 * built, nor for Diffraction, nor with only the reflections or the ring on; the shader keeps it whole where the glare can't
+	 * draw (the camera in water, lava or powder snow). Reflections that read last frame's image near the sun (water, puddles,
+	 * PBR) mirror the sky as the screen shows it; putting the missing half back in the water's (a prototype, masked where a cloud
+	 * hid it) changed the reflection by under 1/255 with the sun 3 and 5 degrees up (lab 540): not worth a second sky term.
+	 */
+	static float skyAureole() {
+		if (!lensReady) return 1f;
+		float s = Live.f(ShadePost.SUN_GLARE, 0f, 0f, 2f);
+		if (s <= 0f || "diffraction".equals(Live.s(ShadePost.SUN_GLARE_STYLE, "natural"))) return 1f;
+		return 1f - 0.5f * Math.min(s, 1f);
+	}
+
 	private static void put4(ByteBuffer b, int at, float x, float y, float z, float w) {
 		b.putFloat(at, x).putFloat(at + 4, y).putFloat(at + 8, z).putFloat(at + 12, w);
+	}
+
+	private static float luma(float[] c) {
+		return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
 	}
 
 	private static void put3(ByteBuffer b, int at, float[] v, float w) {

@@ -56,7 +56,8 @@ public final class ShadeDh {
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
 	public static final String OPAQUE = "distanthorizons:opaque_terrain";
-	public static final List<String> PIPELINES = List.of(OPAQUE, "distanthorizons:transparent_terrain");
+	public static final String WATER = "distanthorizons:transparent_terrain";
+	public static final List<String> PIPELINES = List.of(OPAQUE, WATER);
 	/** Both use the same fragment interface. The generated vertex stage sets Minecraft's far depth. */
 	public static final List<String> COMPOSITES = List.of("distanthorizons:mc_composite_reverse_z", "distanthorizons:mc_composite_forward_z");
 
@@ -76,7 +77,8 @@ public final class ShadeDh {
 	}
 
 	public static boolean aoTarget(int[] formats) {
-		return formats.length == 2 && formats[0] == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
+		// The tagged transparent PSO still carries the depth attachment, with its write mask off.
+		return formats.length == 2 && (formats[0] & ~STARS) == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
 	}
 
 	/** Keep the PSO write mask and the fragment's SHADE_AO define in lockstep. */
@@ -84,6 +86,12 @@ public final class ShadeDh {
 		return registry && OPAQUE.equals(name) && aoTarget(formats) && aoAvailable();
 	}
 
+	/**
+	 * Tag on the format of the far sea's target: its variant with the stars' share (SHADE_WATER_STARS, mcopt.shade.water.starRefl below
+	 * 100), drawn only while there are stars (ShadeWater.starsNow). With that code in the one stage
+	 * the LODs' draws cost 6.71 ms over a sea by day against 5.61 (docs/dev/WATER.md).
+	 */
+	public static final int STARS = 4 << MetalHooks.TAG_SHIFT;
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 

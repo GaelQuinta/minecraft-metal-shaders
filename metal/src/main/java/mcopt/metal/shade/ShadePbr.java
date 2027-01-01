@@ -118,6 +118,10 @@ public final class ShadePbr {
 		look.lavaFlowRect(0f, 0f, 0f, 0f);
 		Identifier seaLantern = Identifier.withDefaultNamespace("block/sea_lantern");
 		look.seaLanternRect(0f, 0f, 0f, 0f);
+		Identifier fireflyBush = Identifier.withDefaultNamespace("block/firefly_bush_emissive");
+		look.fireflyBushRect(0f, 0f, 0f, 0f);
+		Identifier stone = Identifier.withDefaultNamespace("block/stone");
+		ShadeFrame.blockTexels = 16;
 		for (var s : a.mcopt$adSprites()) {
 			int i = s.contents().name().getNamespace().equals("minecraft") ? GLOW_SPRITES.indexOf(s.contents().name().getPath()) : -1;
 			if (i >= 0) {
@@ -132,6 +136,8 @@ public final class ShadePbr {
 			else if (s.contents().name().equals(lavaStill)) look.lavaStillRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 			else if (s.contents().name().equals(lavaFlow)) look.lavaFlowRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
 			else if (s.contents().name().equals(seaLantern)) look.seaLanternRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+			else if (s.contents().name().equals(fireflyBush)) look.fireflyBushRect(s.getU0(), s.getV0(), s.getU1(), s.getV1());
+			else if (s.contents().name().equals(stone)) ShadeFrame.blockTexels = s.contents().width();
 		}
 		pending = new Atlas(a.mcopt$adWidth(), a.mcopt$adHeight(), a.mcopt$adMaxMip() + 1, List.copyOf(sprites));
 		attempted = false;

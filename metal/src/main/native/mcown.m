@@ -647,7 +647,7 @@ static int ownStageShadeKey(int key, int translucent) {
 	// Keep opaque and translucent pipeline keys disjoint so water-only state changes (NOFALLS, WOFF_*)
 	// never invalidate opaque pipelines and AO/opaque changes never invalidate translucent pipelines.
 	return translucent
-		? (key & ((0xFF << 8) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))
+		? (key & ((0xFF << 8) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))  // (bit 17: the stars in the water)
 		: (key & (0xFF | (1 << 16) | (1 << 18) | (1 << 29) | (1 << 30)));
 }
 
@@ -735,6 +735,10 @@ static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, 
 		[cv setConstantValue:&cut type:MTLDataTypeBool atIndex:0];
 		[cv setConstantValue:&limit type:MTLDataTypeFloat atIndex:5];
 		[cv setConstantValue:&lvl type:MTLDataTypeBool atIndex:6];
+		if ((shadeHdr & 2) && (kind & OWN_K_CEQ)) {
+			bool ceq = true; // colour at the cutout pre-pass depth (terrain_own.metal SO_CEQ)
+			[cv setConstantValue:&ceq type:MTLDataTypeBool atIndex:28];
+		}
 		if (shadeHdr & 1) {
 			bool hdr = true;
 			[cv setConstantValue:&hdr type:MTLDataTypeBool atIndex:40];  // (mcopt-shade: terrain.metal SHADE_OWN_HDR)

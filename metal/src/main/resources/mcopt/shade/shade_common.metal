@@ -16,7 +16,8 @@
 //   texture(17)  texture2d<half>             sky-view LUT (RGBA16Float, SHADE_LUT_W x SHADE_LUT_H): the atmosphere's radiance
 //                                            for the upper hemisphere, rendered once per frame (sky_lut.metal) before the sky
 //   sampler(13)  linear, clamp to edge       for the LUT
-// Slots 16-19 (buffers, textures) and samplers 12-15 are reserved for shade.
+// Slots 16-19 (buffers, textures) and samplers 12-15 are reserved for shade; so is the fragment stage's buffer(20), the
+// night's meteors (shade_m2.metal ShadeMeteorBuf: the sky's shader reads it).
 //
 // SPACES. "World" below means camera-relative world space: world axes (+y up, the sun sets toward -x), origin at the
 // camera. Sodium terrain vertices, the sky and the shadow matrices all use it. Absolute = cameraBlock + cameraFract + P.
@@ -70,7 +71,9 @@ struct ShadeFrame {
 	float4 fogSky;              // 640  x vanilla sky fog end, y cloud fog end, z aerial haze density (1/blocks), w haze strength 0..1
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
-	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1
+	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1;
+	                            //      [0].w shadow texels per block, [1].w night land darkening, [2..5].w reserved,
+	                            //      [7].w the luma a mirrored star must pass (shade_m2.metal shadeStarGate)
 	                            //      (index i <-> x = i / 3.5 - 1; the sun moves in the x-y plane, so x alone sets the angle to it)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
 	float4 shadowParams;        // 832  x 1 / map size, y map size (texels), z depth bias (clip z), w normal offset (texels)
@@ -84,7 +87,8 @@ struct ShadeFrame {
 	                            //      w (mcopt.shade.glowSquid) three bytes, shadeLane3: the green patches' amount, the body's opacity
 	                            //      under the world's light, the blur behind its clear body (shade_selflit.metal)
 	float4 ambientAway;         // 944  rgb the same for a vertical face turned away from it, w (mcopt.shade.glowSquid.openSky)
-	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky
+	                            //      three bytes, shadeLane3: x 1 = the surface's water painted on its body only under open sky,
+	                            //      yz (mcopt.shade.bloodMoon) tonight's blood moon, shadeBloodMoon
 	int4 flags;                 // 960  x dimension (0 overworld, 1 nether / no sky, 2 end), y fog type (0 air, 1 water, 2 lava, 3 powder snow),
 	                            //      z shadows enabled (0/1), w debug mode (0 off, 1 shadow map, 2 normals, 3 lighting only)
 	int4 flags2;                // 976  x frame index (wraps), y underwater (0/1), z cascade count, w sky light at the camera (0..15)
@@ -374,12 +378,32 @@ static inline float3 shadeSunsetStretch(float3 dir, float3 sun, float sunY, floa
 	return float3(dir.xz * sqrt(max(1.0 - y * y, 0.0) / max(dl, 1e-8)), y).xzy;
 }
 
+// (blood moon, mcopt.shade.bloodMoon) Tonight's blood moon: x how far the moon has turned (0 on every other night .. 1), y its
+// tone (0 copper .. 1 crimson). The second and third bytes of ambientAway.w (ShadeBloodMoon.packFrame), beside the glow
+// squid's first
+static inline float2 shadeBloodMoon(constant ShadeFrame &f) {
+	uint u = uint(f.ambientAway.w);
+	return float2(float((u >> 8) & 255u), float((u >> 16) & 255u)) * (1.0 / 255.0);
+}
+
+// The moonlight's colour over the sun's (ShadeSky.MOON_TINT; a blood moon's: ShadeBloodMoon.COPPER and CRIMSON)
+static inline float3 shadeMoonTint(constant ShadeFrame &f) {
+	float2 b = shadeBloodMoon(f);
+	return mix(float3(0.85, 0.95, 1.25), mix(float3(1.45, 0.70, 0.40), float3(1.50, 0.22, 0.18), b.y), b.x);
+}
+
+// The colour of the moon's disc over its grey (shadeMoonDisc); a blood moon's is dimmer as well, as its light is
+static inline float3 shadeMoonDiscTint(constant ShadeFrame &f) {
+	float2 b = shadeBloodMoon(f);
+	return mix(float3(0.92, 0.96, 1.05), mix(float3(0.75, 0.27, 0.12), float3(0.60, 0.08, 0.055), b.y), b.x);
+}
+
 // (storm nights) How much of the haze's glow around the moon's place in the sky shows (shadeScatter's forward): the disc's
 // brightness over its light's, as the water's glint (shadeGlintDisc), so the new moon, which has no disc, leaves no bright
 // patch on the horizon either; and none in the rain, whose closed deck hides the moon. ShadeSky.Sky.moonGlow mirrors it.
 static inline float shadeMoonGlow(constant ShadeFrame &f) {
 	float p = f.moonDirWorld.w;
-	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x);
+	return p / (0.35 + 0.65 * p) * (1.0 - f.weather.x) * mix(1.0, 0.25, shadeBloodMoon(f).x); // (blood moon) ShadeBloodMoon.GLOW
 }
 
 // The sky's radiance along dir (no sun disc): sun and moon scattering, faint airglow, overcast in rain. Linear, pre-exposure.
@@ -397,7 +421,7 @@ static float3 shadeSkyRadiance(float3 dir, constant ShadeFrame &f, thread float3
 	float3 tr = float3(1.0);
 	float mie = f.atmosphere.z;
 	if (f.sunDirWorld.w > -0.22) sky += shadeScatter(dir, f.sunDirWorld.xyz, f.atmosphere.x, mie, 1.0, tr);
-	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, shadeMoonGlow(f), tr) * float3(0.85, 0.95, 1.25);
+	if (f.atmosphere.y > 0.0) sky += shadeScatter(dir, f.moonDirWorld.xyz, f.atmosphere.y, mie, shadeMoonGlow(f), tr) * shadeMoonTint(f);
 	sky += float3(0.0003, 0.00045, 0.0009) * (1.0 - 0.5 * f.weather.x);  // airglow: the night sky is never black
 	float rain = f.weather.x;
 	float l = shadeLuma(sky);
@@ -619,6 +643,22 @@ static float3 shadeSkyColor(float3 dir, texture2d<half> lut, sampler s, constant
 // 2x2 PCF taps per cascade (deterministic: no noise to shimmer while M1 has no TAA).
 static inline float2 shadeShadowUV(float3 clip) { return float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5); }
 
+#ifdef SHADE_SHADOW_PIXEL
+#define SHADE_PIXEL_PARAM , bool pixelLocked
+#define SHADE_PIXEL_ARG , pixelLocked
+
+// The integer camera block cancels on an integral grid. Work near the origin even at the world border.
+// Only the two in-plane coordinates move, so a slab, for example, keeps its actual height.
+static inline float3 shadeShadowCenter(float3 p, half3 n, constant ShadeFrame &f) {
+	float grid = f.horizon[0].w;
+	float3 center = (floor((p + f.cameraFract.xyz) * grid) + 0.5) / grid - f.cameraFract.xyz;
+	return select(center, p, abs(float3(n)) > 0.5);
+}
+#else
+#define SHADE_PIXEL_PARAM
+#define SHADE_PIXEL_ARG
+#endif
+
 // One cascade: visibility, and m = how far out in its square the point is (>= 1: outside it or its depth range).
 static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, uint layer, float4x4 vp, float3 p, float3 offset,
                                        float texelUv, float spread, thread float &m) {
@@ -627,6 +667,13 @@ static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, ui
 	if (c.z <= 0.0 || c.z >= 1.0) m = 2.0;
 	if (m >= 1.0) return 1.0;
 	float2 uv = shadeShadowUV(c.xyz);
+#ifdef SHADE_SHADOW_PIXEL
+	if (spread == 0.0) {
+		// The bound compare sampler still filters 2x2 even with zero tap spacing.
+		constexpr sampler point(coord::normalized, filter::nearest, address::clamp_to_edge, compare_func::greater_equal);
+		return map.sample_compare(point, uv, layer, c.z);
+	}
+#endif
 	float h = spread * texelUv;
 	float s = map.sample_compare(cmp, uv + float2(-h, -h), layer, c.z);
 	s += map.sample_compare(cmp, uv + float2(h, -h), layer, c.z);
@@ -635,22 +682,51 @@ static inline float shadeShadowCascade(depth2d_array<float> map, sampler cmp, ui
 	return s * 0.25;
 }
 
+#ifdef SHADE_SHADOW_PIXEL
+// Nearest can miss by half a texel diagonal, at most sqrt(0.5) * sin(theta) along N.
+// 0.75 N covers that even at grazing angles. Limit the extra depth margin along L to 1/16 block
+// so the comparison can't skip a nearby caster at low sun.
+static inline float3 shadeShadowPixelOffset(float3 n, float3 L, float nl, float texel) {
+	float slope = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.02), 0.0, 12.0);
+	return n * (0.75 * texel) + L * min((0.5 + 0.75 * slope) * texel, 1.0 / 16.0);
+}
+#endif
+
 // Visibility (0 shadowed .. 1 lit) of camera-relative world point p with unit face normal n (facing the camera) from the
 // light (f.lightDirWorld). thin: two-sided foliage, offset toward the light only. 1 when shadows are off, past the far
 // cascade (fading out over its outer 15%), and for faces turned away from the light (N.L is 0 there anyway).
-static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, float3 p, half3 n, bool thin) {
+// Pixel-locked terrain passes its texel centre. Entities always use the ordinary filtered lookup.
+static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFrame &f, float3 p, half3 n, bool thin
+#ifdef SHADE_SHADOW_PIXEL
+	, bool pixelLocked = false, float outside = 1.0
+#endif
+) {
 	if (f.flags.z == 0 || shadeDev(f, SHADE_DEV_NO_SHADOW)) return half(1.0);
 	float3 L = f.lightDirWorld.xyz;
 	float nl = thin ? 1.0 : dot(float3(n), L);
 	if (nl <= 0.0) return half(1.0);
 	float tanT = clamp(sqrt(max(1.0 - nl * nl, 0.0)) / max(nl, 0.05), 0.0, 3.0);
 	float3 dir = thin ? L * 1.5 : float3(n) * 1.15 + L * (0.4 + 0.35 * tanT); // offset per texel of world size
+#ifdef SHADE_SHADOW_PIXEL
+	// Keep the snapped centre, but use the normal PCF bias and taps where the map can't resolve the grid.
+	bool point0 = pixelLocked && f.cascadeSplits.z * f.horizon[0].w <= 1.0;
+	bool point1 = pixelLocked && f.cascadeSplits.w * f.horizon[0].w <= 1.0;
+	float texelUv = f.shadowParams.x;
+	float m0, m1;
+	float3 offset0 = point0 ? shadeShadowPixelOffset(float3(n), L, nl, f.cascadeSplits.z) : dir * f.cascadeSplits.z;
+	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, offset0, texelUv, point0 ? 0.0 : 0.75, m0);
+	if (m0 < 0.85) return half(near);
+	float3 offset1 = point1 ? shadeShadowPixelOffset(float3(n), L, nl, f.cascadeSplits.w) : dir * f.cascadeSplits.w;
+	float far = shadeShadowCascade(map, cmp, 1u, f.shadowViewProj[1], p, offset1, texelUv, point1 ? 0.0 : 0.5, m1);
+	far = mix(far, outside, smoothstep(0.85, 1.0, m1));
+#else
 	float texelUv = f.shadowParams.x;
 	float m0, m1;
 	float near = shadeShadowCascade(map, cmp, 0u, f.shadowViewProj[0], p, dir * f.cascadeSplits.z, texelUv, 0.75, m0);
 	if (m0 < 0.85) return half(near);
 	float far = shadeShadowCascade(map, cmp, 1u, f.shadowViewProj[1], p, dir * f.cascadeSplits.w, texelUv, 0.5, m1);
 	far = mix(far, 1.0, smoothstep(0.85, 1.0, m1));
+#endif
 	return half(m0 >= 1.0 ? far : mix(near, far, smoothstep(0.85, 1.0, m0)));
 }
 

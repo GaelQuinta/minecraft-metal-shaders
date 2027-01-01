@@ -23,8 +23,21 @@ public class OwnDump {
 			ShadeMsl.LEAN_NETHER | dry, ShadeMsl.LEAN_NETHER | dry | nodl};
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
+		// Pixel-locked sun shadows, including the full water stage and GI refraction.
+		int pixel = ShadeMsl.SHADOW_PIXEL;
+		Files.writeString(out.resolve("frag_o_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel));
+		Files.writeString(out.resolve("frag_o_gi_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel | ShadeMsl.GI));
+		Files.writeString(out.resolve("frag_t_pixel.metal"), ShadeMsl.ownFragmentSource(true, pixel, true));
+		Files.writeString(out.resolve("frag_t_pixel_above.metal"), ShadeMsl.ownFragmentSource(true, pixel | ow | ShadeMsl.LEAN_ABOVE, true));
 		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b, true));
+		// the stars in the water (ShadeMsl.WATER_STARS), as at night from above, from below and under path tracing
+		for (int b : new int[] {ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS, ow | ShadeMsl.LEAN_ABOVE, ow, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.GI})
+			Files.writeString(out.resolve("frag_t_stars_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.WATER_STARS, true));
+		// The same stages can be active together after a live pixel-shadow toggle.
+		Files.writeString(out.resolve("frag_t_pixel_stars.metal"), ShadeMsl.ownFragmentSource(true, pixel | ShadeMsl.WATER_STARS | ow | ShadeMsl.LEAN_ABOVE, true));
+		Files.writeString(out.resolve("frag_t_gi_pixel_stars.metal"), ShadeMsl.ownFragmentSource(true, pixel | ShadeMsl.WATER_STARS | ShadeMsl.GI, true));
+		Files.writeString(out.resolve("frag_o_pixel_ssgi.metal"), ShadeMsl.ownFragmentSource(false, pixel | ShadeMsl.AO | ShadeMsl.SSGI));
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));

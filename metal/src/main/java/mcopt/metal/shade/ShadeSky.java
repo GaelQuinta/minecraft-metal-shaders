@@ -163,7 +163,7 @@ public final class ShadeSky {
 
 		/** The moon fades in as the sun's last scattering fades out (the shader computes both only while both count). */
 		float moonIntensity() {
-			return MOON_INTENSITY * (0.35f + 0.65f * this.moonPhase) * smoothstep(-0.10f, -0.22f, this.sunY);
+			return MOON_INTENSITY * moonLight * (0.35f + 0.65f * this.moonPhase) * smoothstep(-0.10f, -0.22f, this.sunY);
 		}
 
 		float mie() {
@@ -177,7 +177,7 @@ public final class ShadeSky {
 		 * rain's haze, mie x4.3, made it a white patch under the clouds).
 		 */
 		float moonGlow() {
-			return this.moonPhase / (0.35f + 0.65f * this.moonPhase) * (1f - this.rain);
+			return this.moonPhase / (0.35f + 0.65f * this.moonPhase) * (1f - this.rain) * moonGlowKeep;
 		}
 
 		/**
@@ -199,7 +199,7 @@ public final class ShadeSky {
 		out[0] = out[1] = out[2] = 0f;
 		if (sun) scatter(dx, dy, dz, s.sunX, s.sunY, s.sunZ, s.sunIntensity(), s.mie(), 1f, WHITE, out);
 		float moon = s.moonIntensity();
-		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), MOON_TINT, out);
+		if (moon > 0f) scatter(dx, dy, dz, s.moonX, s.moonY, s.moonZ, moon, s.mie(), s.moonGlow(), moonTint, out);
 		for (int k = 0; k < 3; k++) out[k] += AIRGLOW[k] * (1f - 0.5f * s.rain);
 		float l = luma(out[0], out[1], out[2]);
 		for (int k = 0; k < 3; k++) out[k] = Math.max(l + (out[k] - l) * SKY_SATURATION, out[k] * 0.5f);
@@ -251,6 +251,15 @@ public final class ShadeSky {
 	public static volatile boolean sunsetArt = true;
 	/** Render-thread snapshot, set before computing a frame; same value packed at zenithColor.w. */
 	public static volatile float sunsetAway = 1f;
+	/**
+	 * (blood moon) The moonlight's colour over the sun's this frame (MOON_TINT on a plain night), its amount and the glow
+	 * around the moon over a plain night's, and a stamp that moves on whenever one of them changes (compute's cache). Set
+	 * by ShadeBloodMoon, which is the only writer; kept here so that this class still stands alone (an offline check
+	 * compiles it by itself).
+	 */
+	static final float[] moonTint = MOON_TINT.clone();
+	static volatile float moonLight = 1f, moonGlowKeep = 1f;
+	static volatile int moonStamp;
 	private static final float[] ART_HALO = {1.55f, 1.0f, 0.70f}, ART_TOWARD = {1.50f, 0.96f, 0.72f}, ART_SIDE = {1.40f, 0.97f, 0.82f}, ART_AWAY = {1.18f, 0.90f, 1.06f};
 
 	/** shade_common.metal's shadeGoldenHour weight: the warm grade on the sky while the sun is low. */
@@ -293,6 +302,7 @@ public final class ShadeSky {
 		private boolean cached;
 		private float cSunX, cSunY, cSunZ, cMoonX, cMoonY, cMoonZ, cMoonPhase, cRain, cThunder, cSunsetAway;
 		private boolean cSunsetArt;
+		private int cMoonStamp;
 		private final float[] rawLightDir = new float[3], rawLight = new float[3], rawAmbientSky = new float[3], rawAmbientGround = new float[3],
 			rawZenith = new float[3], rawAmbientToward = new float[3], rawAmbientAway = new float[3];
 		private final float[][] rawHorizon = new float[8][3];
@@ -327,7 +337,7 @@ public final class ShadeSky {
 	}
 
 	public static void compute(Sky s, Result r) {
-		if (r.cached && r.cSunsetArt == sunsetArt && r.cSunsetAway == sunsetAway
+		if (r.cached && r.cSunsetArt == sunsetArt && r.cSunsetAway == sunsetAway && r.cMoonStamp == moonStamp
 			&& Math.abs(s.sunX - r.cSunX) < 1e-4f && Math.abs(s.sunY - r.cSunY) < 1e-4f && Math.abs(s.sunZ - r.cSunZ) < 1e-4f
 			&& Math.abs(s.moonX - r.cMoonX) < 1e-4f && Math.abs(s.moonY - r.cMoonY) < 1e-4f && Math.abs(s.moonZ - r.cMoonZ) < 1e-4f
 			&& Math.abs(s.moonPhase - r.cMoonPhase) < 1e-4f && Math.abs(s.rain - r.cRain) < 1e-4f && Math.abs(s.thunder - r.cThunder) < 1e-4f) {
@@ -338,7 +348,7 @@ public final class ShadeSky {
 		r.cSunX = s.sunX; r.cSunY = s.sunY; r.cSunZ = s.sunZ;
 		r.cMoonX = s.moonX; r.cMoonY = s.moonY; r.cMoonZ = s.moonZ;
 		r.cMoonPhase = s.moonPhase; r.cRain = s.rain; r.cThunder = s.thunder;
-		r.cSunsetArt = sunsetArt; r.cSunsetAway = sunsetAway;
+		r.cSunsetArt = sunsetArt; r.cSunsetAway = sunsetAway; r.cMoonStamp = moonStamp;
 		float mie = s.mie();
 		float[] t = r.transmittance, tmp = r.sample;
 		// The light: the sun while it's up, the moon once the sun is well down (both are near zero at the switch).
@@ -355,7 +365,7 @@ public final class ShadeSky {
 			// switch of the shadow-casting light never pops (lighting, shadows, specular and volumetric light follow it)
 			float handover = smoothstep(0.06f, 0.13f, -s.sunY);
 			float f = s.moonIntensity() * smoothstep(-0.04f, 0.06f, s.moonY) * handover * (1f - 0.85f * s.rain) / (float) Math.PI;
-			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f * MOON_TINT[k];
+			for (int k = 0; k < 3; k++) r.light[k] = t[k] * f * moonTint[k];
 			r.lightDir[0] = s.moonX; r.lightDir[1] = s.moonY; r.lightDir[2] = s.moonZ;
 		}
 		// Sky light on an upward face and on vertical faces turned toward / away from the sun's azimuth: directions in rings,

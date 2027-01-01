@@ -121,7 +121,87 @@ public final class ShadePost {
 
 	// ---- state -----------------------------------------------------------------------------------------------------------
 	private static boolean initialized, failed;
+	/** (Milky Way dust, hues) The current bake with fine dust or more colours (0: none), its look (dust * 3 + hues, -1: none),
+	 * and the looks whose bake failed (bits: not tried again). */
+	private static long milkyWayLook;
+	private static int milkyWayLookIndex = -1, milkyWayFailed;
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
+	private static volatile long psoFlareVis; // (#170) the lens flare's lights, once a frame
+	/** (#170) the flare's own pass and its target (half the output's size per axis, ShadeResources 20). */
+	private static volatile long psoFlareDraw; // (#170) built with psoFlareVis, off the render thread
+	private static long flareTex;
+	private static int flareW, flareH;
+	private static final ByteBuffer flareDrawParams = ByteBuffer.allocateDirect(32).order(ByteOrder.LITTLE_ENDIAN);
+	/** (#170) The lens effects' strengths (0..2, 1 = the balanced composition; 0 = that look is skipped). */
+	static final String SUN_GLARE = "mcopt.shade.sunGlare", LENS_GHOSTS = "mcopt.shade.lensGhosts", LENS_RING = "mcopt.shade.lensRing";
+	/** (#170) The sun glare's style: natural (default; shade_post.metal shadeSunGlare) or diffraction (shadeSunStar). */
+	static final String SUN_GLARE_STYLE = "mcopt.shade.sunGlare.style";
+	private static float lens(String key) {
+		return Live.f(key, 0f, 0f, 2f);
+	}
+	private static boolean naturalGlare() {
+		return !"diffraction".equals(Live.s(SUN_GLARE_STYLE, "natural"));
+	}
+
+	/** (#170) A lens effect is on (one of the three keys above 0) and can draw: the lights' kernel and the pass run. */
+	private static boolean flareOn(long depth) {
+		if (depth == 0) return false;
+		if (!(lens(SUN_GLARE) > 0f || lens(LENS_GHOSTS) > 0f || lens(LENS_RING) > 0f)) {
+			if (flareTex != 0) { // (switched off: its ~8 MB at 4K go back)
+				ShadeRender.resource(RES_LENS_FLARE, 0);
+				retire(flareTex);
+				flareTex = 0;
+			}
+			return false;
+		}
+		// (shade_flare_vis draws nothing outside the overworld or with the camera in a fluid or powder snow)
+		if (Shade.frame().dimension != ShadeFrame.DIM_OVERWORLD || Shade.frame().fogType != ShadeFrame.FOG_AIR) return false;
+		if (psoFlareVis != 0) return true;
+		// built the first time one is switched on, not with the chain: with both pipelines made at start the frame cost
+		// ~0.1-0.2 ms more with all keys at 0 (M1 Max, 2940x1846 at 75 %, lab 471-506; not explained, but gone this way). Built
+		// on the compile pool (ShadeCompile.background), not here: on the render thread the first frame took 73 ms with Metal's
+		// shader cache cold (lab 520). Until both are ready the effects are simply not drawn (the final pass doesn't read their
+		// target); switched off meanwhile, the build still finishes and the pipelines wait for the next time. The library lives as
+		// long as the game, as the pipelines do, so nothing is released under the build.
+		if (!flareFailed && library != 0 && flareBuilding.compareAndSet(false, true)) {
+			long lib = library;
+			Runnable build = () -> {
+				long t0 = System.nanoTime();
+				try {
+					long draw = ShadeRender.pipeline(lib, "shade_fs_vs", "shade_flare_pass", ShadeRender.RG11B10F, ShadeRender.BLEND_NONE);
+					long vis = ShadeRender.computePipeline(lib, "shade_flare_vis");
+					psoFlareDraw = draw;
+					psoFlareVis = vis; // published last: the render thread reads it first (both volatile)
+					ShadeFrame.lensReady = true; // the sky's aureole may give way to the sun glare from the next frame (ShadeFrame.skyAureole)
+					System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: lens effects ready (%.1f ms, %s)",
+						(System.nanoTime() - t0) * 1e-6, Thread.currentThread().getName()));
+				} catch (RuntimeException e) {
+					flareFailed = true;
+					System.out.println("[mcopt] shade: lens flare off: " + e.getMessage());
+				}
+			};
+			if (!ShadeCompile.background(build)) build.run();
+		}
+		return psoFlareVis != 0;
+	}
+	private static volatile boolean flareFailed;
+	private static final java.util.concurrent.atomic.AtomicBoolean flareBuilding = new java.util.concurrent.atomic.AtomicBoolean();
+	private static final int RES_LENS_FLARE = 20;
+	/** (#170) The sun's exposed luminance at its disc for whole reflections and a whole Diffraction glare (they fade in from half
+	 * of it; the moon's is a quarter). */
+	private static final float FLARE_THRESHOLD = 10f;
+	/**
+	 * (#170) The same for the Natural glare. The disc's exposed luminance is ~80 at noon but 6.5-8.5 with the sun 3 degrees up
+	 * (the air reddens and dims it), so at 10 the glare was at 3-15 % there (lab 535, M1 Max, the sun clear and whole); at 5,
+	 * 89 %, and from 5 degrees up whole either way. Its fade still follows the disc's share of sky: rising past a wall it came in
+	 * over ~3 s (0.019 a frame at most), behind leaves it followed the gaps (0.06 a frame at most), no flicker (lab 537).
+	 */
+	private static final float NATURAL_THRESHOLD = 5f;
+	private static final ByteBuffer flareParams = ByteBuffer.allocateDirect(48).order(ByteOrder.LITTLE_ENDIAN);
+	/** (#170) the flare's easing clock and the camera at its last frame (a pause or a teleport starts it afresh). */
+	private static long flareLastNs;
+	private static double flareCamX, flareCamY, flareCamZ;
+	private static final long[] TMP2F = new long[2];
 	/** M3 XDR (mcopt.shade.xdr, dims.ShadeXdr): the final pass with a second target, the highlights' excess above SDR white. */
 	private static long psoFinalXdr, xdrExcess;
 	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean, psoFinalHdrLean4;
@@ -139,6 +219,9 @@ public final class ShadePost {
 	 * same image ~0.25 ms cheaper at 3024x1964 (fewer live registers). mcopt.shade.finalLean (live, true; false = the full pass).
 	 */
 	private static long psoFinalLean, psoFinalXdrLean, psoFinalLean4, psoFinalXdrLean4;
+	// the same passes reading the volumetric light from its froxels (froxelReady)
+	private static long psoFroxel, psoFroxelLean, psoFroxelXdr, psoFroxelXdrLean, psoFroxelHdr, psoFroxelHdrLean;
+	private static boolean froxelFailed;
 	private static boolean loggedLean;
 	private static int xdrWidth, xdrHeight;
 	/**
@@ -163,7 +246,7 @@ public final class ShadePost {
 	private static long enc;
 	/** Textures waiting for the frames that may still use them to finish: {handle, frame to release at}. */
 	private static final List<long[]> retired = new ArrayList<>();
-	private static final ByteBuffer params = ByteBuffer.allocateDirect(96).order(ByteOrder.LITTLE_ENDIAN);
+	private static final ByteBuffer params = ByteBuffer.allocateDirect(112).order(ByteOrder.LITTLE_ENDIAN);
 	private static boolean loggedDh, loggedBridge;
 	/** This frame's live render size (the TAAU sub-rect of the HDR targets; = width x height without TAAU) and world depth. */
 	private static int liveWidth, liveHeight;
@@ -179,6 +262,7 @@ public final class ShadePost {
 	private static final ByteBuffer downParams = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 	/** This frame's volumetric light for the final pass (setVolumetric): light + T, its distances, max distance. */
 	private static long vlLight, vlDist;
+	private static boolean vlFroxels;
 	/** (FT2.8) this frame's bloom level the exposure histogram reads, dispatched after the final pass (0: none). */
 	private static long histogramSource;
 	private static float vlMaxDist, vlScaleU = 1f, vlScaleV = 1f, vlAirFloor;
@@ -213,11 +297,17 @@ public final class ShadePost {
 	 */
 	public static void setVolumetric(long light, long dist, float maxDist, float uScale, float vScale, float airFloor) {
 		vlAirFloor = airFloor;
+		vlFroxels = false;
 		vlLight = light;
 		vlDist = dist;
 		vlMaxDist = maxDist;
 		vlScaleU = uScale;
 		vlScaleV = vScale;
+	}
+
+	/** After setVolumetric: this frame's light on surfaces is in ShadeResources.vlFroxel, by distance; light holds the sky's streaks. */
+	public static void setFroxels() {
+		vlFroxels = true;
 	}
 
 	/** TAAU when it drives this frame (on, set up and standing in for the main target), else null. */
@@ -299,6 +389,49 @@ public final class ShadePost {
 	}
 
 	/**
+	 * (Milky Way dust, hues) ShadeResources entry 0 for this frame: the Milky Way as released (1024x512), or the bake that
+	 * mcopt.shade.milkyWayDust (off, 13, 20: per cent of the band's light) and mcopt.shade.milkyWayHues (off, 50, 100) ask
+	 * for. With dust the texture is 2048x1024: its finest streaks are three texels of that wide. The keys are read every
+	 * frame; a look is baked when it is asked for (about 40 ms of GPU on an M1 Max) and kept while it is in use; a bake that
+	 * fails leaves the released look (and is not tried again this session). The alpha
+	 * channel, the noise the other sky effects read, is the same function of uv in all of them.
+	 */
+	private static long milkyWay() {
+		String d = Live.s("mcopt.shade.milkyWayDust", "off"), h = Live.s("mcopt.shade.milkyWayHues", "off");
+		int dust = "20".equals(d) ? 20 : "13".equals(d) || "true".equals(d) ? 13 : 0, hues = "100".equals(h) ? 100 : "50".equals(h) ? 50 : 0;
+		int i = dust == 0 && hues == 0 ? -1 : (dust == 20 ? 6 : dust == 13 ? 3 : 0) + (hues == 100 ? 2 : hues == 50 ? 1 : 0);
+		if (i == milkyWayLookIndex) return milkyWayLook != 0 ? milkyWayLook : milkyWay;
+		if (i >= 0 && (milkyWayFailed & 1 << i) != 0) return milkyWay;
+		// only the look in use is kept (a dust bake is 16 MiB): the one before goes once the frames that may read it are done
+		retire(milkyWayLook);
+		milkyWayLook = 0;
+		milkyWayLookIndex = i;
+		if (i < 0) return milkyWay;
+		long tex = 0;
+		try {
+			long bake = ShadeRender.pipeline(library, "shade_fs_vs", "shade_milkyway_bake_" + dust + "_" + hues, ShadeRender.RGBA16F, 0);
+			try {
+				tex = ShadeRender.texture(ShadeRender.RGBA16F, dust > 0 ? 2048 : 1024, dust > 0 ? 1024 : 512, false,
+					"mcopt shade: Milky Way, dust " + dust + ", hues " + hues);
+				ShadeNative.bake(ShadeBindings.ctx(), bake, tex);
+			} finally {
+				MetalBridge.release(bake);
+			}
+		} catch (RuntimeException e) {
+			if (tex != 0) MetalBridge.release(tex);
+			tex = 0;
+			System.out.println("[mcopt] shade: Milky Way dust " + dust + ", hues " + hues + " unavailable, the released look instead: " + e);
+		}
+		if (tex == 0) {
+			milkyWayFailed |= 1 << i;
+			milkyWayLookIndex = -1;
+			return milkyWay;
+		}
+		milkyWayLook = tex;
+		return tex;
+	}
+
+	/**
 	 * After nextSlot, before LOOK.pack chooses the DH mode. PTGI initializes HDR there and starts capture here after its scene
 	 * update. Only redirect() may draw the background, once this frame's uniforms and the game's clear are available.
 	 */
@@ -351,6 +484,7 @@ public final class ShadePost {
 			prevValid = false;
 		}
 		ShadeBindings.setPrevSceneValid(prevValid);
+		ShadeRender.resource(0, milkyWay());
 		ShadeRender.resource(1, prevValid ? prevScene : 0);
 		// (2.0.1 opt) Do not publish the active HDR render target into ShadeResources during the world phase (avoids read-residency on write target)
 		ShadeRender.resource(2, 0);
@@ -485,6 +619,36 @@ public final class ShadePost {
 		} catch (RuntimeException e) {
 			fullHdrFailed = true;
 			System.out.println("[mcopt] shade: full-scene HDR unavailable, SDR frame instead: " + e);
+			return false;
+		}
+	}
+
+	/**
+	 * Whether the final passes that read the volumetric light from its froxels are there, for the outputs in use: built the first time
+	 * mcopt.shade.vl.froxel asks for them, so nobody else pays for them. false: ShadeVl keeps its march.
+	 */
+	public static boolean froxelReady() {
+		boolean sdr = psoFroxel == 0, xdr = psoFinalXdr != 0 && psoFroxelXdr == 0, hdr = psoFinalHdr != 0 && psoFroxelHdr == 0;
+		if (froxelFailed || library == 0) return false;
+		if (!sdr && !xdr && !hdr) return true;
+		try {
+			long ctx = ShadeBindings.ctx();
+			if (sdr) {
+				psoFroxelLean = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean_froxel", ShadeRender.RGBA8, 0);
+				psoFroxel = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_froxel", ShadeRender.RGBA8, 0);
+			}
+			if (xdr) {
+				psoFroxelXdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_xdr_lean_froxel", ShadeRender.RGBA8, ShadeRender.RG11B10F);
+				psoFroxelXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_xdr_froxel", ShadeRender.RGBA8, ShadeRender.RG11B10F);
+			}
+			if (hdr) {
+				psoFroxelHdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean_froxel", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+				psoFroxelHdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_froxel", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+			}
+			return true;
+		} catch (RuntimeException e) {
+			froxelFailed = true;
+			System.out.println("[mcopt] shade: volumetric light froxels unavailable, using the march: " + e);
 			return false;
 		}
 	}
@@ -890,11 +1054,18 @@ public final class ShadePost {
 		params.putFloat(vl ? vlAirFloor : 0f).putFloat(edgeFix)
 			.putFloat(airClamp ? airNegCap : (airNegCap > 1f ? -airNegCap : 0f))
 			.putFloat(fullHdr ? mcopt.metal.shade.dims.ShadeXdr.sceneBrightness() : 0f);
+		// l (#170, live, 0 = off as released): x 1 when the lens effects are drawn this frame (shade_flare_pass, its
+		// strengths applied there), y the chromatic aberration's offset at the corners (0.004 uv at 100 %), zw 0
+		params.putFloat(flareOn(depth) ? 1f : 0f)
+			.putFloat(0.004f * Live.f("mcopt.shade.chromaticAberration", 0f, 0f, 2f))
+			.putFloat(0f).putFloat(0f);
 		params.flip();
 		// (v12-opt + 2.0.1c + 2.0.1h) the lean final pass compiles with useTaaDepth=true and airNegCap=1 as constants
 		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && (upMode == 1f || upMode == 4f) && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
 		// upsample mode 4 has its own lean variant (*_lean4): mode 4 used to drop to the full pass, +0.9 ms at 2560x1440
 		boolean up4 = lean && upMode == 4f;
+		// The froxel pass samples the volume directly, so its lean variant covers both upsample modes.
+		boolean froxel = vl && vlFroxels;
 		if (lean != loggedLean) {
 			loggedLean = lean;
 			System.out.println("[mcopt] shade: final pass " + (lean ? "lean (mcopt.shade.finalLean)" : "full"));
@@ -917,6 +1088,43 @@ public final class ShadePost {
 			}
 			finalTarget = outScaled;
 		}
+		// (#170) the lens flare's sun and moon: where they are on screen and how visible, into ShadeGpu for the final pass
+		if (flareOn(depth)) {
+			// the easing in time, not frames: in over ~110 ms, out over ~45 ms (an exponential's share for this frame's dt)
+			long now = System.nanoTime();
+			double dt = flareLastNs == 0 ? 1.0 : (now - flareLastNs) * 1e-9;
+			double jx = f.cameraX - flareCamX, jy = f.cameraY - flareCamY, jz = f.cameraZ - flareCamZ;
+			boolean reset = dt > 0.25 || jx * jx + jy * jy + jz * jz > 16.0 * 16.0;
+			flareLastNs = now;
+			flareCamX = f.cameraX;
+			flareCamY = f.cameraY;
+			flareCamZ = f.cameraZ;
+			flareParams.clear();
+			// z: the sun's exposed luminance for a whole flare (the moon's a quarter); w: depth is the jittered raster (as r.w bit 2)
+			flareParams.putFloat(liveWidth).putFloat(liveHeight).putFloat(FLARE_THRESHOLD).putFloat(taa != null && VL_UNJITTER ? 1f : 0f);
+			float star = lens(SUN_GLARE), ghosts = lens(LENS_GHOSTS), ring = lens(LENS_RING);
+			boolean natural = naturalGlare();
+			// w: the moon is measured only for its reflections (the sun glare is the sun's only); then the glare's own threshold
+			flareParams.putFloat((float) (1.0 - Math.exp(-dt / 0.11))).putFloat((float) (1.0 - Math.exp(-dt / 0.045))).putFloat(reset ? 1f : 0f)
+				.putFloat(ghosts > 0f || ring > 0f ? 1f : 0f)
+				.putFloat(natural ? NATURAL_THRESHOLD : FLARE_THRESHOLD).putFloat(0f).putFloat(0f).putFloat(0f).flip();
+			TMP2F[0] = scene;
+			TMP2F[1] = depth;
+			ShadeRender.dispatch(enc, psoFlareVis, 1, 1, 1, 1, TMP2F, flareParams, "mcopt shade: lens flare lights");
+			int fw = Math.max(1, (targetW + 1) / 2), fh = Math.max(1, (targetH + 1) / 2);
+			if (flareTex == 0 || fw != flareW || fh != flareH) {
+				retire(flareTex);
+				flareTex = ShadeRender.texture(ShadeRender.RG11B10F, fw, fh, false, "mcopt shade: lens flare");
+				flareW = fw;
+				flareH = fh;
+			}
+			flareDrawParams.clear();
+			flareDrawParams.putFloat((float) targetW / Math.max(1, targetH)).putFloat(1f / Math.max(1, fh)).putFloat(star).putFloat(ghosts)
+				.putFloat(ring).putFloat(natural ? 1f : 0f).putFloat(0f).putFloat(0f).flip();
+			ShadeRender.passPlain(enc, psoFlareDraw, flareTex, ShadeRender.DONT_CARE, null, flareDrawParams, true, "mcopt shade: lens flare");
+			ShadeRender.resource(RES_LENS_FLARE, flareTex);
+		}
+		else flareLastNs = 0; // off this frame: start afresh when it comes back
 		TMP7[0] = scene;
 		TMP7[1] = n > 1 ? bloomAccum[1] : scene;
 		TMP7[2] = depth;
@@ -936,13 +1144,13 @@ public final class ShadePost {
 			}
 			if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'mcopt shade: final (XDR)'");
 			long hdrLean = up4 ? psoFinalHdrLean4 : psoFinalHdrLean, xdrLean = up4 ? psoFinalXdrLean4 : psoFinalXdrLean;
-			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
-				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
+			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : froxel && psoFroxelHdr != 0 ? (lean ? psoFroxelHdrLean : psoFroxelHdr) : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
+				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : froxel && psoFroxelXdr != 0 ? (lean ? psoFroxelXdrLean : psoFroxelXdr) : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
 			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, TMP7, params,
 				fullHdr ? "mcopt shade: final (full HDR)" : "mcopt shade: final (XDR)");
 		} else {
 			long leanPso = up4 ? psoFinalLean4 : psoFinalLean;
-			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
+			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : froxel ? (lean ? psoFroxelLean : psoFroxel) : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
 				params, "mcopt shade: final");
 		}
 		if (upscale) {

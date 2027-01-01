@@ -708,6 +708,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private long state(int @Nullable [] formats, boolean depth, boolean allowDirect) {
 		long own = depth ? this.withDepth : this.withoutDepth;
+		if (this.registryFragment && ShadeDh.WATER.equals(this.name) && mcopt.metal.shade.water.ShadeWater.starReflCode() != 0) {
+			// (built the first time the far sea is drawn, day or night, so that it is there when the stars come out)
+			long stars = this.background(formats, depth, ShadeDh.STARS);
+			if (stars != 0 && mcopt.metal.shade.water.ShadeWater.starsNow()) return stars;
+		}
 		if (formats == null) return own;
 		boolean dh = formats.length == 2 && ShadeDh.aoTarget(formats);
 		if (this.info == null || !acceptsFormats(formats)) {
@@ -792,6 +797,30 @@ final class MetalPipeline implements BackendRenderPipeline {
 		if (first.contains("error:")) return first;
 		return message.lines().filter(l -> l.contains("error:")).findFirst().map(l -> first + " ... " + l.strip()).orElse(first);
 	}
+
+	/** The variant for formats (null: this pipeline's own) with tag on the first one, or 0 while the background still builds it. */
+	private long background(int @Nullable [] formats, boolean depth, int tag) {
+		if (this.info == null) return 0;
+		int[] tagged = formats != null ? formats.clone() : new int[] {colorPixelFormat(this.info, 0)};
+		tagged[0] |= tag;
+		String key = java.util.Arrays.toString(tagged) + (depth ? "+d" : "");
+		synchronized (this) {
+			long v = this.cachedVariant(tagged, depth, false, false);
+			if (v != 0) return v;
+			if (!acceptsFormats(tagged) || !this.started.add(key)) return 0;
+		}
+		Runnable build = () -> {
+			try {
+				this.variant(tagged, depth, false);
+			} catch (RuntimeException e) {
+				if (FAILED_VARIANTS.add(this.name + key)) System.out.println("mcopt-metal: no " + key + " variant of " + this.name + ": " + firstLine(e));
+			}
+		};
+		if (!mcopt.metal.shade.ShadeCompile.background(build)) build.run();
+		return 0;
+	}
+
+	private final java.util.Set<String> started = new java.util.HashSet<>(2); // (background: under this pipeline's lock)
 
 	/**
 	 * Builds the variants MetalShaderRegistry asks to have ready (prewarmFormats), on the compile thread, so the first

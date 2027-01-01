@@ -100,6 +100,27 @@ public final class ShadeWater {
 	}
 	/** The module's flag on its own (what ShadeMsl assembles the MSL by; validation tools run without mcopt.shade). */
 	public static final boolean MODULE = Boolean.parseBoolean(System.getProperty("mcopt.shade.water", "true"));
+	/**
+	 * (2026-12-19) mcopt.shade.water.starRefl (percent, 100 = as released) and .starReflSoft (default on): the stars' share of the
+	 * sky the water mirrors, as a code 0-200 (water.metal shadeWaterStarKeep, packed in the fraction of the water params' far.z;
+	 * ShadeLook user1.y bits 8-15 for Distant Horizons' sea). 0 = untouched; 1-99 the percent; 101-200 the percent + 101 when the
+	 * waves spread the stars.
+	 * The water mirrored the screen's stars at full strength, so a still lake showed them as bright as the sky above (seen in game
+	 * 2026-12-19); a real lake reflects a few per cent of a star's light and its ripples break it up.
+	 */
+	public static int starReflCode() {
+		int pct = Math.clamp(mcopt.metal.shade.Live.i("mcopt.shade.water.starRefl", 100), 0, 100);
+		// 0 is "untouched" in both readers (a block packed without the code): 0 % without the spread is sent as 1 %
+		return pct == 100 ? 0 : mcopt.metal.shade.Live.b("mcopt.shade.water.starReflSoft", true) ? pct + 101 : Math.max(pct, 1);
+	}
+
+	/** This frame's water leaves out or moves the stars it mirrors: starRefl below 100, in the overworld, once they are out (water.metal's own test). */
+	public static boolean starsNow() {
+		if (starReflCode() == 0) return false;
+		mcopt.metal.shade.ShadeFrame f = Shade.frame();
+		return f.dimension == mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD && f.sunDir.y < -0.08f; // (the shader's -0.10, a little early: the variant is built by then)
+	}
+
 	/** The module is live: shading on and the flag on. The backend's hooks test this static final. */
 	public static final boolean ON = Shade.ENABLED && MODULE;
 	public static final boolean SSR = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssr", "true"));
@@ -476,6 +497,14 @@ public final class ShadeWater {
 				} catch (Throwable e) {
 					System.out.println("[mcopt] shade: water coarse depth failed, SSR finds nothing: " + e);
 				}
+				if (SSR_EXACT) {
+					try {
+						WaterNative.setMirror(state, mcopt.metal.shade.ShadeRender.computePipeline(library(), "shade_water_mirror"),
+							mcopt.metal.shade.ShadeRender.computePipeline(library(), "shade_water_mirror_close"));
+					} catch (Throwable e) {
+						System.out.println("[mcopt] shade: water mirror map failed, the surface from below keeps its search: " + e);
+					}
+				}
 			}
 			System.out.println("[mcopt] shade: water on (ssr " + SSR + (SSR_EXACT ? " exact" : "") + (SSR_QUAD ? " quad" : "") + ", " + SSR_STEPS + " steps, " + SSR_DIST + " blocks; waves " + WAVES
 				+ ", detail " + DETAIL + ", ssr edges " + SSR_EDGE + ", real-time clock " + CLOCK + ", caustics " + CAUSTICS + ", foam " + FOAM + ", glossy " + GLOSSY + ", prev-frame reflections " + SSR_PREV + ", baked waves " + BAKE + ", glint graze " + GLINT_GRAZE + ", edge reflections " + EDGE_REFL + ", reflection history " + RHIST + ", mirror AA " + MIRROR_AA + ", style " + (SMOOTH ? "photon (calm " + CALM + ", ripple " + RIPPLE + ")" : "m21") + ")");
@@ -643,6 +672,28 @@ public final class ShadeWater {
 	}
 
 	/**
+	 * (2026-12-25) mcopt.shade.water.ssrBelow (live, 32, 0..64): the water below mirrored in the surface seen from under it, at most
+	 * so many samples per pixel in its short search (water.metal shadeSsrBelow; never under 4). 0 = the exact march, as before. The exact march only (ssrExact).
+	 */
+	static int ssrBelow() {
+		return Math.clamp(mcopt.metal.shade.Live.i("mcopt.shade.water.ssrBelow", 32), 0, 64);
+	}
+
+	/**
+	 * (2026-12-25) mcopt.shade.water.mirror (live, 1): the surface seen from below mirrors the water under it as the plane it is;
+	 * 0 = by the short search ({@link #ssrBelow}, whose 0, the exact march, switches this off too).
+	 * Each frame the depth copy's pixels are projected to where their images fall on screen (water.metal shade_water_mirror, mcwater.m),
+	 * and a water pixel reads its hit there (shadeWaterMirror) where the search ({@link #ssrBelow}) looked along the reflected ray. The
+	 * search stays for water at another level than the one over the camera. The part of a reflected ray past the picture's
+	 * sides or top is tested against the edge's pixels row by row (shadeMirrorEdge). Dev: 2 the search's pixels in magenta and the
+	 * edge's in cyan; to price the parts: 3 no reflection from below, 4 the same with the map made, 5 the map read without the walk
+	 * along the ray, 6 nothing past the picture's edge. The exact march only (ssrExact).
+	 */
+	static int mirror() {
+		return ssrBelow() == 0 ? 0 : Math.clamp(mcopt.metal.shade.Live.i("mcopt.shade.water.mirror", 1), 0, 6);
+	}
+
+	/**
 	 * (2026-12-10) ShadeWaterParams.drift (bytes 160-175), worked out once a frame so the shader pays per pixel what the old drift
 	 * did: x how far the waves shown have drifted (blocks, water.metal multiplies by flowDir), y how much further on the next
 	 * period's start sits (blocks), z / w the weights of the two (w > 0 only while the next period fades in, over the last
@@ -722,7 +773,7 @@ public final class ShadeWater {
 		// (1.2.9 far water) far: D and its band (0 = off: no fade in the near draw; OwnTerrain draws no far part)
 		float far = FAR_CODE ? mcopt.metal.shade.terrain.ShadeTerrain.waterFar() : 0f;
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
-			.putFloat(152, Integer.getInteger("mcopt.shade.water.devSsr", 0)).putFloat(156, 0f); // (z: 1.2.9 pricing, water.metal shadeSsrT dev)
+			.putFloat(152, Math.clamp(Integer.getInteger("mcopt.shade.water.devSsr", 0), 0, 7) + 8 * ssrBelow() + 4096 * mirror() + starReflCode() / 256f).putFloat(156, 0f); // (z: SSR flags, samples, mirror mode and fractional star code; w: mcwater.m)
 		drift(p, waterTime); // (2026-12-10) a current's drift
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}
