@@ -43,6 +43,7 @@ public final class EntityCasters {
 		Map.entry("minecraft:pipeline/entity_cutout", 0.1f), Map.entry("minecraft:pipeline/entity_cutout_cull", 0.1f),
 		Map.entry("minecraft:pipeline/entity_cutout_z_offset", 0.1f), Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0.1f),
 		Map.entry("minecraft:pipeline/entity_translucent", 0.5f), Map.entry("minecraft:pipeline/entity_translucent_cull", 0.5f),
+		Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull", 0.1f), Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull_glint", 0.1f),
 		Map.entry("minecraft:pipeline/armor_cutout_no_cull", 0.1f), Map.entry("minecraft:pipeline/armor_cutout_no_cull_glint", 0.1f),
 		Map.entry("minecraft:pipeline/item_cutout", 0.1f), Map.entry("minecraft:pipeline/item_translucent", 0.5f),
 		Map.entry("minecraft:pipeline/item_translucent_glint", 0.5f),
