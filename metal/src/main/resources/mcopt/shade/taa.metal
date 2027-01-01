@@ -46,11 +46,16 @@ struct TaaParams {
 	// and xyz the camera's absolute position modulo 1024 (the wobble's wrap), w 1 = follow them (mcopt.shade.taa.leafMotion)
 	float4 leafNow;   // 304
 	float4 leafPrev;  // 320
-	float4 leafCam;   // 336
+	float4 leafCam;   // 336  (w: 1 with the leaves' sway, 0 without, + 16 with mcopt.shade.taa.waterStars: taaLeafW, taaWaterStars)
 	float4 still;     // 352  the still cycle (TaaConfig.stillCycle), for still pixels: x the share of a clip held back each frame (0: off),
 	                  //      y the age one with two depth layers is kept at, z their minimum weight of the current frame (blend.x: off),
 	                  //      w DH stability (0..1)
 };
+
+// leafCam.w carries two things: the leaves' sway (w >= 1 when on; its fraction is free for the leaves' own use) and, as + 16, the
+// mirrored stars' rule (mcopt.shade.taa.waterStars)
+static inline float taaLeafW(float w) { return w >= 8.0 ? w - 16.0 : w; }
+static inline bool taaWaterStars(float w) { return w >= 8.0; }
 
 // (1.2.7 candidate 7) The leaves' and vines' wobble at absolute (mod 1024) position a for phases ph, times amplitude A: own/terrain.metal
 // ownSway's leaves branch, KEEP IN SYNC. The terrain's cutout pass writes 2 + A into the scene's alpha where a waving leaf is drawn.
@@ -238,7 +243,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 		}
 		sum += row * wy[dy];
 	}
-	if (p.leafCam.w <= 0.5) leafCount = 0u;
+	if (taaLeafW(p.leafCam.w) <= 0.5) leafCount = 0u;
 	half wsum = (wx.x + wx.y + wx.z) * (wy.x + wy.y + wy.z);
 	half wnear = max3(wx.x, wx.y, wx.z) * max3(wy.x, wy.y, wy.z);
 	half3 current = sum / wsum;
@@ -465,6 +470,64 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			}
 		}
 	}
+	bool starPx = false;
+	// (mcopt.shade.taa.waterStars: leafCam.w + 16, set at night only) A star mirrored by water sits at infinity: while
+	// the camera walks it stays where the sky is on the screen, not where the surface is. The history reprojected with the
+	// surface gave the star's pixel last frame's dark water, and gave the star to the pixel its surface moved to: mirrored stars
+	// dimmed and drew a trail. Where this frame's 3x3 holds a point of light on a water top, the history is also read where a
+	// point at infinity was (as for the sky) and the one nearer this frame's centre sample is kept.
+	// The water is known by its height: a source's top lies 8/9 up its block (the scene's alpha has no code left for it, and
+	// RG11B10F has no alpha). The height is that of the nearest depth sample on its own ray: this pixel's ray with a neighbour's
+	// depth is off by more than a block at a grazing angle.
+	if (taaWaterStars(p.leafCam.w) && valid && !stillPx && (!skyNow || lod)) {
+		const half3 LW = half3(0.25h, 0.5h, 0.25h);
+		// a point in this frame's 3x3, or a history brighter than all of it: the copy of a star the surface carried along
+		half lm = dot(mean, LW), ls = dot(sigma, LW);
+		bool point = ls > 0.25h * lm + 0.002h;
+		if (point || dot(history, LW) > lm + 1.5h * ls + 0.002h) {
+			bool waterTop;
+#ifdef TAA_DH_SKY
+			if (lod) {
+				// The far sea has no depth, only its distance in 7 bits (dh_copy.fs.metal: 1/distance = (code/127)^2 / 16, steps
+				// of 2/code: 8 % at 400 blocks). It is known by where that distance puts it: at the sea's level, 63, within
+				// what a step and a half of the code moves it (0.5 block from 6 blocks above the sea, 4 from 50). A lake
+				// above the sea is not known this way: its stars smear while the camera walks, as all did.
+				float4 vl = float4(ndc, zmax, 1.0);
+				vl.z += (length((p.invCur * vl).xyz) * float(-centreAlpha) - dot(invWRow, vl)) / invWRow.z;
+				float4 top = p.invCur * vl;
+				float h = -top.y / top.w;
+				waterTop = h > 0.0 && abs(p.leafCam.y - h - 63.0) < h * (1.5 / (127.0 * sqrt(16.0 * float(-centreAlpha)))) + 0.35;
+			} else
+#endif
+			{
+				float2 tap = floor(pin - 0.5) + 0.5 + (z4.x == zmax ? float2(0.0, 1.0) : z4.y == zmax ? float2(1.0) : z4.z == zmax ? float2(1.0, 0.0) : float2(0.0));
+				float4 top = p.invCur * float4((tap - p.jitter.xy) / p.jitter.zw * p.output.zw * 2.0 - 1.0, zmax, 1.0);
+				waterTop = abs(fract(top.y / top.w + p.leafCam.y) - 8.0 / 9.0) < 0.006;
+			}
+			if (waterTop) {
+				// a direction (world w = 0), not the far plane: the game's projection is finite, and its far plane moves with the camera
+				float4 ray = float4(ndc, 0.0, 1.0);
+				ray.z = -dot(invWRow, ray) / invWRow.z;
+				float4 ps = p.prevVP * float4((p.invCur * ray).xyz, 0.0);
+				float2 uvS = ps.xy / max(ps.w, 1e-6) * 0.5 + 0.5;
+				if (ps.w > 1e-6 && all(uvS > 0.0) && all(uvS < 1.0)) {
+#ifndef TAA_LINEAR_HISTORY
+					half3 hS = taaTap(hist.sample(linear, uvS).rgb, float(rescale), taaHdr);
+#else
+					half3 hS = taaCompress(min(min(hist.sample(linear, uvS).rgb, half3(16384.0h)) * rescale, half3(60000.0h)));
+#endif
+					// a point here: the brighter of the two is the one that has it (a star stays with the sky, a glint of the moon
+					// with its ripple), the one at infinity only when brighter by a quarter (a torch's or the moon's glint on the
+					// ripple keeps its own history: its age is reset below); no point here: the darker one, without the copy
+					bool sky = point ? dot(hS, LW) > dot(history, LW) * 1.25h + 0.001h : dot(hS, LW) < dot(history, LW);
+					if (sky) history = hS;
+					// kept as a star, it is stored young: next frame the surface carries this pixel's history one step on, to a
+					// pixel with no star, and a young history gives way to that pixel's own frame at once (no row of copies)
+					starPx = point && sky;
+				}
+			}
+		}
+	}
 	// Rectify: the history may only take colours this frame's neighbourhood could produce (variance box). It is clipped
 	// toward the mean along the line between them, which (unlike a per-channel clamp) keeps the history's hue; outside = how
 	// far outside the box it was, in box units. A still camera allows a wider box (p.blend.y is set wider by the CPU), which
@@ -615,7 +678,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 #endif
 	half3 resolved = mix(clipped, current, saturate(alpha));
 	float3 rgb = taaExpand(float3(resolved));
-	half newAge = min(age + 1.0h, half(p.blend.z));
+	half newAge = starPx ? 0.0h : min(age + 1.0h, half(p.blend.z));
 	o.color = half4(half3(max(rgb, 0.0)), newAge);
 	// (FT2.8, audit idx 72) the fallback in the history's own (linear) encoding, not the range-compressed current
 	// (1.1.1) tested by bits (fast math may drop isfinite), and black if the current frame is bad too (clamp may pass a NaN)

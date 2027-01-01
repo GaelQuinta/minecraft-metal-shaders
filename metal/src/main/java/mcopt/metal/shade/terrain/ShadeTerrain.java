@@ -189,10 +189,14 @@ public final class ShadeTerrain {
 		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr, translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr;
 		// (1.2.9, issue #68) the water settings that are off: their code compiled out, once that variant (library and pipelines) is
 		// ready in the background; until then the variant without (the same image, the settings' uniforms skip that code)
+		boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
+		if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.ShadeWater.starsNow()) {
+			int want = translucentBits | ShadeMsl.WATER_STARS;
+			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
+		}
 		int woff = ShadeLean.waterOff();
 		if (woff != 0 && (translucentBits & ShadeMsl.LEAN_ABOVE) != 0) {
 			int want = translucentBits | woff << ShadeMsl.WOFF_SHIFT;
-			boolean tracing = mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadePathGi.running();
 			if (variantReady(true, want) && (!tracing || giStart(true, want | ShadeMsl.GI).isDone())) translucentBits = want;
 		}
 		// (experimental path-traced GI) its variant of both stages while a traced scene runs (ShadeMsl.GI)
@@ -213,9 +217,10 @@ public final class ShadeTerrain {
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		// Native shadeFs must stay nonnegative. Bit 7 of the opaque byte is unused (NOFALLS is translucent only).
+		// Native shadeFs must stay nonnegative. Opaque bit 6 is reserved for POM, 7 is SSGI.
+		// Bit 17 identifies water stars. A missing stage already uses -1 (mcown.m ownPipeline).
 		int key = (opaqueBits & 255) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
-			| (translucent != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
+			| ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
 			shadeFs.invokeExact(own, opaque, translucent, key, ShadeConfig.HDR ? 1 : 0);
@@ -753,6 +758,12 @@ public final class ShadeTerrain {
 			// (1.2.9) the player's water settings that are off (their variants, above water, no moving water near first)
 			int woff = mcopt.metal.shade.water.ShadeWater.ON ? mcopt.metal.shade.water.ShadeWater.offBits() : 0;
 			if (woff != 0) for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) startVariant(true, ShadeMsl.LEAN_OW | t << 1 | ShadeMsl.LEAN_ABOVE | nf | woff << ShadeMsl.WOFF_SHIFT, VARIANT_AHEAD, false);
+			if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.ShadeWater.starReflCode() != 0)
+				for (int t = 0; t < 4; t++) for (int nf : new int[] {ShadeMsl.LEAN_NOFALLS, 0}) for (int above : new int[] {ShadeMsl.LEAN_ABOVE, 0}) {
+					int stars = ShadeMsl.LEAN_OW | t << 1 | above | nf | ShadeMsl.WATER_STARS;
+					startVariant(true, stars, VARIANT_AHEAD, false);
+					if (above != 0 && woff != 0) startVariant(true, stars | woff << ShadeMsl.WOFF_SHIFT, VARIANT_AHEAD, false);
+				}
 		} else {
 			sets.add(new int[] {0, 0});
 			sets.add(new int[] {1, 0});

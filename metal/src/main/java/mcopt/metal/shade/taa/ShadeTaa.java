@@ -469,7 +469,15 @@ public final class ShadeTaa {
 				&& this.position != null;
 			put4(p + 304, ln[0], ln[1], ln[2], ln[3]);
 			put4(p + 320, lp[0], lp[1], lp[2], lp[3]);
-			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f, leaf ? 1f : 0f);
+			// (mcopt.shade.taa.waterStars, live, on) w + 16: the mirrored stars' history is read at infinity (taa.metal), only
+			// while there are stars: the overworld's night, and only while the water's stars are changed (starRefl below 100). The
+			// camera's height is packed for it without the leaves too.
+			mcopt.metal.shade.ShadeFrame sf = mcopt.metal.shade.Shade.frame();
+			// (2: by day too, to time it over a scene that moves)
+			int ws = Math.clamp(Integer.getInteger("mcopt.shade.taa.waterStars", 1), 0, 2);
+			if (cut || this.position == null || mcopt.metal.shade.water.ShadeWater.starReflCode() == 0 || sf.dimension != mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD || (ws < 2 && sf.sunDir.y > -0.10f)) ws = 0;
+			put4(p + 336, leaf ? mod1024(this.position.x) : 0f, leaf || ws != 0 ? mod1024(this.position.y) : 0f, leaf ? mod1024(this.position.z) : 0f,
+				(leaf ? 1f : 0f) + (ws != 0 ? 16f : 0f)); // (w's fraction left to the leaves: taa.metal taaLeafW)
 			float lodStability = FIXED_FOR_DH ? mcopt.metal.shade.Live.f("mcopt.shade.dh.taaStability", 1f, 0f, 1f) : 0f;
 			put4(p + 352, TaaConfig.stillSoft(this.stillFrames, this.phases), TaaConfig.stillAge(), TaaConfig.alphaMin(this.stillFrames, this.phases), lodStability);
 			TaaNative.resolve(this.enc, this.taa, color, depth, reactive, dst, p, PARAMS);

@@ -43,7 +43,7 @@ for layout in dh33 dh34 dh35 dh35_blocks; do
 		for fs in "${v}_ao" "${v}_ssgi"; do
 			PIPECHECK_DH_AO=1 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
 		done
-		for fs in "$v" "${v}_water"; do
+		for fs in "$v" "${v}_water" "${v}_water_stars"; do
 			PIPECHECK_DH_AO=0 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
 			./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
 		done

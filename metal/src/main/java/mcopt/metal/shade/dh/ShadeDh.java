@@ -55,7 +55,8 @@ public final class ShadeDh {
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
 	public static final String OPAQUE = "distanthorizons:opaque_terrain";
-	public static final List<String> PIPELINES = List.of(OPAQUE, "distanthorizons:transparent_terrain");
+	public static final String WATER = "distanthorizons:transparent_terrain";
+	public static final List<String> PIPELINES = List.of(OPAQUE, WATER);
 
 	// Both terrain passes have the same label. Only the opaque registry fragment writes the second target.
 	public static final int AO_DEPTH = ShadeRender.R32F | (1 << MetalHooks.TAG_SHIFT);
@@ -81,6 +82,12 @@ public final class ShadeDh {
 		return registry && OPAQUE.equals(name) && aoTarget(formats) && aoAvailable();
 	}
 
+	/**
+	 * Tag on the format of the far sea's target: its variant with the stars' share (SHADE_WATER_STARS, mcopt.shade.water.starRefl below
+	 * 100), drawn only while there are stars (ShadeWater.starsNow). With that code in the one stage
+	 * the LODs' draws cost 6.71 ms over a sea by day against 5.61 (docs/dev/WATER.md).
+	 */
+	public static final int STARS = 4 << MetalHooks.TAG_SHIFT;
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 

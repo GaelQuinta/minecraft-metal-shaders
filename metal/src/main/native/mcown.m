@@ -647,7 +647,7 @@ static int ownStageShadeKey(int key, int translucent) {
 	// Keep opaque and translucent pipeline keys disjoint so water-only state changes (NOFALLS, WOFF_*)
 	// never invalidate opaque pipelines and AO/opaque changes never invalidate translucent pipelines.
 	return translucent
-		? (key & ((0xFF << 8) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))
+		? (key & ((0xFF << 8) | (1 << 17) | (1 << 18) | (0x3FF << 19) | (1 << 29)))  // (bit 17: the stars in the water)
 		: (key & (0xFF | (1 << 16) | (1 << 18) | (1 << 29) | (1 << 30)));
 }
 
