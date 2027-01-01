@@ -30,7 +30,6 @@ import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.layouts.LinearLayout;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.options.OptionsSubScreen;
-import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 
 /**
@@ -38,11 +37,12 @@ import net.minecraft.network.chat.Component;
  * page (preset, style and a button per page of ShadeOptions) and one page each (sliders and cycling buttons, two per row, under
  * section headers). Every text is in Spanish or English by the game's language (ShadeLang). Changes show on the next frame
  * behind the screen (no blur over the world, so a slider's effect can be judged while dragging it); options marked * apply at
- * the next start. Leaving a page writes the changed settings to config/mcopt.properties (ShadeSettings.save).
+ * the next start. Pages share one draft. Back keeps it, Apply commits it and Cancel discards it.
  */
 public final class ShadeSettingsScreen extends OptionsSubScreen {
 	/** null: the main page. */
 	private final ShadeOptions.Page page;
+	private boolean navigating;
 
 	public ShadeSettingsScreen(Screen lastScreen) {
 		this(lastScreen, null);
@@ -94,14 +94,14 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 			for (ShadeOptions.Page p : ShadeOptions.PAGES) {
 				// Fantasy has a dedicated entry below, rather than being buried among the general settings pages.
 				if (p.en().equals("Fantasy")) continue;
-				buttons.add(Button.builder(Component.literal(p.title() + "..."), b -> this.minecraft.gui.setScreen(new ShadeSettingsScreen(this, p)))
+				buttons.add(Button.builder(Component.literal(p.title() + "..."), b -> open(p))
 					.tooltip(Tooltip.create(Component.literal(t(p.tipEs(), p.tipEn())))).build());
 			}
 			this.list.addSmall(buttons);
 			ShadeOptions.Page fantasy = ShadeOptions.PAGES.stream().filter(p -> p.en().equals("Fantasy")).findFirst().orElseThrow();
 			this.list.addHeader(header("Estilo", "Style"));
 			this.list.addBig(Button.builder(Component.literal(t("Ajustes de Fantasía...", "Fantasy settings...")),
-				b -> this.minecraft.gui.setScreen(new ShadeSettingsScreen(this, fantasy)))
+				b -> open(fantasy))
 				.tooltip(Tooltip.create(Component.literal(t(fantasy.tipEs(), fantasy.tipEn())))).build());
 			// (1.2.1) the shaders' on/off switch, applied at the next start (off: plain mcopt 0.3)
 			this.list.addHeader(header("General", "General"));
@@ -140,13 +140,15 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 	/** (1.2.1) The main page's small "☕" support button in the top-right corner (ShadeToggle.supportButton). */
 	@Override
 	protected void init() {
+		navigating = false;
+		ShadeSettings.beginEdit();
 		super.init();
 		if (this.page == null) this.addRenderableWidget(ShadeToggle.supportButton(this));
 	}
 
 	@Override
 	protected void addFooter() {
-		LinearLayout footer = this.layout.addToFooter(LinearLayout.horizontal().spacing(8));
+		LinearLayout footer = this.layout.addToFooter(LinearLayout.horizontal().spacing(4));
 		boolean main = this.page == null;
 		footer.addChild(Button.builder(Component.literal(main ? t("Restaurar todo", "Reset all") : t("Restaurar página", "Reset page")), button -> {
 			// everything back to the released look (the preset stays: a performance choice, not a look)
@@ -154,12 +156,25 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 			if (main && ShadeExperimental.PTGI) for (ShadeOption o : ShadeGiOptions.PAGE.options()) o.reset(); // (its page is not in PAGES)
 			reopen();
 		}).tooltip(Tooltip.create(Component.literal(main ? t("Todos los ajustes como vienen (el preset no cambia).", "Every setting back to default (the preset stays).")
-			: t("Los ajustes de esta página como vienen.", "This page's settings back to default.")))).build());
-		footer.addChild(Button.builder(CommonComponents.GUI_DONE, button -> this.onClose()).build());
+			: t("Los ajustes de esta página como vienen.", "This page's settings back to default.")))).width(98).build());
+		if (!main) footer.addChild(Button.builder(Component.translatable("gui.back"), b -> onClose()).width(62).build());
+		footer.addChild(Button.builder(Component.translatable("gui.cancel"), b -> finish(false)).width(64).build());
+		footer.addChild(Button.builder(Component.literal(t("Aplicar", "Apply")), b -> {
+			if (!finish(true)) {
+				b.setMessage(Component.literal(t("Reintentar", "Retry")).withStyle(ChatFormatting.RED));
+				b.setTooltip(Tooltip.create(Component.literal(t("No se pudo aplicar. Consulta el registro.", "Could not apply. Check the log."))));
+			}
+		}).width(70).build());
+	}
+
+	void open(ShadeOptions.Page child) {
+		navigating = true;
+		minecraft.gui.setScreen(new ShadeSettingsScreen(this, child));
 	}
 
 	/** The same page built again, its widgets showing the values set now. */
 	void reopen() {
+		navigating = true;
 		this.minecraft.gui.setScreen(new ShadeSettingsScreen(this.lastScreen, this.page));
 	}
 
@@ -169,8 +184,28 @@ public final class ShadeSettingsScreen extends OptionsSubScreen {
 	}
 
 	@Override
+	public void onClose() {
+		if (lastScreen instanceof ShadeSettingsScreen parent) {
+			if (list != null) list.applyUnsavedChanges();
+			navigating = true;
+			parent.reopen();
+		} else finish(false);
+	}
+
+	private boolean finish(boolean apply) {
+		if (apply) {
+			if (list != null) list.applyUnsavedChanges();
+			if (!ShadeSettings.applyEdit(minecraft.gameDirectory.toPath())) return false;
+		} else ShadeSettings.cancelEdit();
+		Screen destination = lastScreen;
+		while (destination instanceof ShadeSettingsScreen parent) destination = parent.lastScreen;
+		minecraft.gui.setScreen(destination);
+		return true;
+	}
+
+	@Override
 	public void removed() {
 		super.removed();
-		ShadeSettings.save(this.minecraft.gameDirectory.toPath());
+		if (!navigating) ShadeSettings.cancelEdit();
 	}
 }

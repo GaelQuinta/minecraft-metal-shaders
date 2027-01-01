@@ -190,6 +190,10 @@ public final class ShadeMsl {
 	 * then knows a seam's mark and maps the stand-in's sprite by the block (SHADE_WATER_SEAMS).
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
+		return ownFragmentSource(translucent, leanBits, waterSeams, ShadeQuality.current());
+	}
+
+	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams, ShadeQuality quality) {
 		boolean gi = (leanBits & GI) != 0;
 		// (2.1) labPBR screen-space reflections (pbr_ssr.metal): the opaque layers' PBR variants only (the translucent stage is
 		// register-bound by the water; its materials keep the sky and the cave fill). Never with path-traced GI: the traced
@@ -198,7 +202,7 @@ public final class ShadeMsl {
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
-			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines(quality.tier()) : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
 			+ ((leanBits & SHADOW_PIXEL) != 0 ? "#define SHADE_SHADOW_PIXEL\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
@@ -207,8 +211,8 @@ public final class ShadeMsl {
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
+			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent, quality.tier())
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude(quality.steps(), quality.quad(), quality.bakeSize()) : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**

@@ -48,9 +48,8 @@ public final class ShadeAurora {
 	 * texture in {@link #render}, as a new output resolution does.
 	 */
 	static float scale() {
-		float user = mcopt.metal.shade.Live.f("mcopt.shade.aurora.scale", Float.NaN);
-		return Float.isNaN(user) ? SCALE
-			: Math.max(0.1f, Math.min(1f, user * (mcopt.metal.shade.taa.TaaConfig.ENABLED ? mcopt.metal.shade.taa.TaaConfig.SCALE : 1f)));
+		float user = mcopt.metal.shade.Live.f("mcopt.shade.aurora.scale", 0.35f);
+		return Math.max(0.1f, Math.min(1f, user * (mcopt.metal.shade.taa.TaaConfig.ENABLED ? mcopt.metal.shade.taa.TaaConfig.SCALE : 1f)));
 	}
 
 	private static long library, pipeline, texture;

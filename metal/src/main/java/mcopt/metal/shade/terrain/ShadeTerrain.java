@@ -33,6 +33,7 @@ import mcopt.metal.shade.ShadeConfig;
 import mcopt.metal.shade.ShadeFrame;
 import mcopt.metal.shade.ShadeLean;
 import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadeQuality;
 import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.taa.ShadeTaa;
 import mcopt.metal.shade.taa.TaaConfig;
@@ -73,8 +74,47 @@ public final class ShadeTerrain {
 	 */
 	public static final boolean LIT = true;
 	private static final int TRANSLUCENT = 1 << 16;
+	// Keep the inputs with queued builds. An older compile can finish after Apply without poisoning a new cache entry.
+	private record Variant(int bits, ShadeQuality quality) {
+		boolean current() {
+			return quality.equals((bits & TRANSLUCENT) != 0 ? ShadeQuality.current() : ShadeQuality.current().opaque());
+		}
+	}
+
+	private static Variant variant(boolean water, int bits, ShadeQuality quality) {
+		return new Variant(bits | (water ? TRANSLUCENT : 0), water ? quality : quality.opaque());
+	}
+
+	private static int lastOpaque, lastWater;
+
+	/** Build the visible stages before committing. Other layouts retain their normal lazy compilation. */
+	public static void prepare(ShadeQuality next) {
+		if (own == 0 || frames == 0) return;
+		prepare(variant(false, lastOpaque, next));
+		prepare(variant(true, lastWater, next));
+	}
+
+	private static void prepare(Variant key) {
+		if (key.current()) return;
+		CompletableFuture<Long> f = LIBRARIES.get(key);
+		if (f == null) {
+			CompletableFuture<Long> mine = new CompletableFuture<>();
+			f = LIBRARIES.putIfAbsent(key, mine);
+			if (f == null) {
+				compile(mine, key);
+				f = mine;
+			}
+		}
+		if (f instanceof GiLibrary g) g.run();
+		if (f instanceof StageLibrary stage) stage.run();
+		if (f.join() == 0) {
+			LIBRARIES.remove(key, f);
+			throw new IllegalStateException("Could not compile " + key);
+		}
+	}
+
 	/** Library handle per variant (TRANSLUCENT | lean bits); 0 = it failed. */
-	private static final Map<Integer, CompletableFuture<Long>> LIBRARIES = new ConcurrentHashMap<>();
+	private static final Map<Variant, CompletableFuture<Long>> LIBRARIES = new ConcurrentHashMap<>();
 	private static final ExecutorService COMPILER = Executors.newSingleThreadExecutor(r -> {
 		Thread t = new Thread(r, "mcopt-shade terrain compile");
 		t.setDaemon(true);
@@ -248,9 +288,12 @@ public final class ShadeTerrain {
 				translucentBits = t;
 				// (the other variants met so far with the new bit, in the background: else each was compiled, and its pipelines built,
 				// in the frame that first needed it: a torch in the hand, rain, going under water)
-				for (int k : new ArrayList<>(LIBRARIES.keySet()))
+				for (Variant v : new ArrayList<>(LIBRARIES.keySet())) {
+					if (!v.current()) continue;
+					int k = v.bits;
 					if ((k & ShadeMsl.GI) == 0 && (k & ShadeMsl.SHADOW_PIXEL) != pixel)
 						startVariant((k & TRANSLUCENT) != 0, (k & ~TRANSLUCENT) ^ ShadeMsl.SHADOW_PIXEL, VARIANT_AHEAD, false);
+				}
 			}
 		}
 		// Prioritize the requested variants even on a frame still drawing with a full stage.
@@ -262,6 +305,8 @@ public final class ShadeTerrain {
 		long opaque = library(false, opaqueBits), translucent = library(true, translucentBits);
 		if (opaque == 0 && opaqueBits != 0) opaque = library(false, opaqueBits = 0); // (the variant failed: the full stage)
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
+		lastOpaque = opaqueBits;
+		lastWater = translucentBits;
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
 		// Native shadeFs must stay nonnegative. Opaque bit 6 is POM, 7 is SSGI.
@@ -359,13 +404,13 @@ public final class ShadeTerrain {
 
 	// Live variants that can wait for background compilation. A missing water-off stage keeps the full water
 	// shader. A missing AO stage keeps ordinary lighting until its library and the layouts seen so far are ready.
-	private static final java.util.Set<Integer> VARIANT_READY = ConcurrentHashMap.newKeySet(), VARIANT_ASKED = ConcurrentHashMap.newKeySet(),
+	private static final java.util.Set<Variant> VARIANT_READY = ConcurrentHashMap.newKeySet(), VARIANT_ASKED = ConcurrentHashMap.newKeySet(),
 		VARIANT_AHEAD = ConcurrentHashMap.newKeySet();
 
 	/** The start-up warm-up's variants (TRANSLUCENT | lean bits) whose library and pipelines are both done. */
-	private static final java.util.Set<Integer> WARMED = ConcurrentHashMap.newKeySet();
+	private static final java.util.Set<Variant> WARMED = ConcurrentHashMap.newKeySet();
 	/** A late start-up task is claimed once, either by its utility worker or by the frame promoting it. */
-	private static final Map<Integer, Runnable> PENDING = new ConcurrentHashMap<>();
+	private static final Map<Variant, Runnable> PENDING = new ConcurrentHashMap<>();
 
 	/**
 	 * (issue #219) bits, or the full stage with the same shadow grid (the same image, only slower), while the start-up warm-up still has bits' library or
@@ -373,39 +418,40 @@ public final class ShadeTerrain {
 	 * for neither.
 	 */
 	private static int readyOrFull(boolean translucent, int bits) {
-		int t = translucent ? TRANSLUCENT : 0;
+		Variant target = variant(translucent, bits, ShadeQuality.current());
 		// When the requested lean stage is still compiling, keep the exact same material and shadow model.
 		// Water stars, WOFF, AO and GI have their own readiness gates above and must never be stripped here.
 		int full = bits & (ShadeMsl.SHADOW_PIXEL | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM);
+		Variant fallback = variant(translucent, full, ShadeQuality.current());
 		if ((bits & ShadeMsl.PBR_MATERIALS) != 0 && bits != full && (bits & ~(255 | full)) == 0) {
-			if (VARIANT_READY.contains(t | full) && !variantReady(translucent, bits)) return full;
+			if (VARIANT_READY.contains(fallback) && !variantReady(translucent, bits)) return full;
 			return bits;
 		}
-		if (!warming || (bits & ~(255 | ShadeMsl.SHADOW_PIXEL)) != 0 || WARMED.contains(t | bits) || !LIBRARIES.containsKey(t | bits)) return bits;
-		Runnable pending = PENDING.remove(t | bits);
+		if (!warming || (bits & ~(255 | ShadeMsl.SHADOW_PIXEL)) != 0 || WARMED.contains(target) || !LIBRARIES.containsKey(target)) return bits;
+		Runnable pending = PENDING.remove(target);
 		if (pending != null) queue(pending, true);
-		return WARMED.contains(t | full) || built(t | full) && !built(t | bits) ? full : bits; // (its library alone also saves building bits' here)
+		return WARMED.contains(fallback) || built(fallback) && !built(target) ? full : bits; // (its library alone also saves building bits' here)
 	}
 
-	private static boolean built(int key) {
+	private static boolean built(Variant key) {
 		CompletableFuture<Long> f = LIBRARIES.get(key);
 		return f != null && f.getNow(0L) != 0;
 	}
 
 	/** Whether a frame may draw with the variant: asked for by one, it is built ahead of the start-up's queue if it isn't yet. */
 	private static boolean variantReady(boolean translucent, int bits) {
-		return VARIANT_READY.contains((translucent ? TRANSLUCENT : 0) | bits) || startVariant(translucent, bits, VARIANT_ASKED, true);
+		return VARIANT_READY.contains(variant(translucent, bits, ShadeQuality.current())) || startVariant(translucent, bits, VARIANT_ASKED, true);
 	}
 
-	private static boolean startVariant(boolean translucent, int bits, java.util.Set<Integer> started, boolean first) {
-		int key = (translucent ? TRANSLUCENT : 0) | bits;
+	private static boolean startVariant(boolean translucent, int bits, java.util.Set<Variant> started, boolean first) {
+		Variant key = variant(translucent, bits, ShadeQuality.current());
 		if (!started.add(key)) return false;
 		boolean gi = (bits & ShadeMsl.GI) != 0;
 		CompletableFuture<Long> f;
 		if (gi) {
 			f = giStart(translucent, bits);
 		} else {
-			StageLibrary mine = new StageLibrary(translucent, bits);
+			StageLibrary mine = new StageLibrary(key);
 			CompletableFuture<Long> before = LIBRARIES.putIfAbsent(key, mine);
 			f = before != null ? before : mine;
 		}
@@ -467,7 +513,10 @@ public final class ShadeTerrain {
 		// pipelines for them) took the compiler from what the first traced frame needs (12 December 2026)
 		if (giVariant && !giTwinsStarted) {
 			giTwinsStarted = true;
-			for (int key : new ArrayList<>(LIBRARIES.keySet())) if ((key & (ShadeMsl.GI | ShadeMsl.AO | ShadeMsl.SSGI)) == 0) giStart((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT | ShadeMsl.GI);
+			for (Variant v : new ArrayList<>(LIBRARIES.keySet())) {
+				if (v.current() && (v.bits & (ShadeMsl.GI | ShadeMsl.AO | ShadeMsl.SSGI)) == 0)
+					giStart((v.bits & TRANSLUCENT) != 0, v.bits & ~TRANSLUCENT | ShadeMsl.GI);
+			}
 		}
 		CompletableFuture<Long> o = giStart(false, opaqueBits), t = giStart(true, translucentBits);
 		if (giVariant) { // tracing: built here if the background hasn't started on it
@@ -693,7 +742,7 @@ public final class ShadeTerrain {
 
 	/** now: the stages the first traced frame draws with, built at once beside the pool's backlog (GiWarmUp.soon). */
 	private static CompletableFuture<Long> giStart(boolean translucent, int bits, boolean now) {
-		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		Variant key = variant(translucent, bits, ShadeQuality.current());
 		CompletableFuture<Long> f = LIBRARIES.get(key);
 		if (f != null) return f;
 		GiLibrary mine = new GiLibrary(key);
@@ -706,18 +755,18 @@ public final class ShadeTerrain {
 
 	// The claim belongs to one future. A cancelled task cannot take the claim of a retry with the same key.
 	private static final class GiLibrary extends CompletableFuture<Long> implements Runnable {
-		private final int key;
+		private final Variant key;
 		private final long generation = giGeneration;
 		private final AtomicBoolean claimed = new AtomicBoolean();
 
-		GiLibrary(int key) {
+		GiLibrary(Variant key) {
 			this.key = key;
 		}
 
 		@Override public void run() {
 			if (!claimed.compareAndSet(false, true)) return;
 			if (generation != giGeneration) discard();
-			else compile(this, (key & TRANSLUCENT) != 0, key & ~TRANSLUCENT);
+			else compile(this, key);
 		}
 
 		void cancelQueued() {
@@ -742,10 +791,10 @@ public final class ShadeTerrain {
 
 	/** Variant (translucent, bits)'s library handle, built now if nobody has started it; 0 if it failed. */
 	private static long library(boolean translucent, int bits) {
-		int key = (translucent ? TRANSLUCENT : 0) | bits;
+		Variant key = variant(translucent, bits, ShadeQuality.current());
 		CompletableFuture<Long> f = LIBRARIES.get(key);
 		if (f == null) {
-			StageLibrary mine = new StageLibrary(translucent, bits);
+			StageLibrary mine = new StageLibrary(key);
 			f = LIBRARIES.putIfAbsent(key, mine);
 			if (f == null) f = mine;
 		}
@@ -755,26 +804,26 @@ public final class ShadeTerrain {
 
 	/** A variant's library, built by whichever thread runs it first. */
 	private static final class StageLibrary extends CompletableFuture<Long> implements Runnable {
-		private final boolean translucent;
-		private final int bits;
+		private final Variant key;
 		// ownSeen is append-only. The start-up task covers at least the layouts present when queued.
 		private volatile int coveredLayouts = -1;
 		private final AtomicBoolean claimed = new AtomicBoolean();
 
-		StageLibrary(boolean translucent, int bits) {
-			this.translucent = translucent;
-			this.bits = bits;
+		StageLibrary(Variant key) {
+			this.key = key;
 		}
 
 		@Override public void run() {
-			if (claimed.compareAndSet(false, true)) compile(this, this.translucent, this.bits);
+			if (claimed.compareAndSet(false, true)) compile(this, key);
 		}
 	}
 
-	private static void compile(CompletableFuture<Long> result, boolean translucent, int bits) {
+	private static void compile(CompletableFuture<Long> result, Variant key) {
+		boolean translucent = (key.bits & TRANSLUCENT) != 0;
+		int bits = key.bits & ~TRANSLUCENT;
 		long t0 = System.nanoTime();
 		try {
-			String source = ShadeMsl.ownFragmentSource(translucent, bits, waterSeams);
+			String source = ShadeMsl.ownFragmentSource(translucent, bits, waterSeams, key.quality);
 			long lib = ShadeRender.ready() ? ShadeRender.library(source) : mcopt.metal.shade.ShadeCompile.library(warmCtx, source);
 			if (Boolean.getBoolean("mcopt.shade.terrain.log")) {
 				System.out.println(String.format("[mcopt] shade: own terrain stage %s lean %d built in %.0f ms", translucent ? "translucent" : "opaque", bits,
@@ -865,8 +914,8 @@ public final class ShadeTerrain {
 		for (int[] v : sets) {
 			boolean translucent = v[0] == 1;
 			int bits = v[1] | shadowPixel;
-			int key = (translucent ? TRANSLUCENT : 0) | bits;
-			StageLibrary mine = new StageLibrary(translucent, bits);
+			Variant key = variant(translucent, bits, ShadeQuality.current());
+			StageLibrary mine = new StageLibrary(key);
 			mine.coveredLayouts = seeded;
 			if (LIBRARIES.putIfAbsent(key, mine) != null) continue;
 			Runnable task = !pipelines ? mine : () -> {
@@ -876,7 +925,7 @@ public final class ShadeTerrain {
 				try {
 					mine.coveredLayouts = seenLayouts();
 					int n = (int) shadePrewarm.invokeExact(own, lib, prewarmTag(translucent, bits), ShadeConfig.HDR ? 1 : 0);
-					if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: start-up terrain variant " + Integer.toHexString(key) + " ready (" + n + " pipelines)");
+					if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: start-up terrain variant " + Integer.toHexString(key.bits) + " ready (" + n + " pipelines)");
 				} catch (Throwable t) {
 					mine.coveredLayouts = -1;
 					System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
@@ -944,10 +993,11 @@ public final class ShadeTerrain {
 	private static void prewarmPipelines(boolean giRound, int activeOpaque, int activeTranslucent) {
 		if (PREWARM_LEFT.get() > 0) return; // (the last round is still going)
 		long generation = giGeneration;
-		List<Map.Entry<Integer, CompletableFuture<Long>>> all = new ArrayList<>();
+		List<Map.Entry<Variant, CompletableFuture<Long>>> all = new ArrayList<>();
 		int seen = seenLayouts();
-		for (Map.Entry<Integer, CompletableFuture<Long>> e : LIBRARIES.entrySet()) {
-			int key = e.getKey();
+		for (Map.Entry<Variant, CompletableFuture<Long>> e : LIBRARIES.entrySet()) {
+			if (!e.getKey().current()) continue;
+			int key = e.getKey().bits;
 			if (giRound && (key & ShadeMsl.GI) == 0) continue;
 			// Avoid racing the initial warm-up with a second build of the same seeded layouts.
 			if (seen >= 0 && e.getValue() instanceof StageLibrary stage && stage.coveredLayouts >= seen) continue;
@@ -959,16 +1009,16 @@ public final class ShadeTerrain {
 		PREWARM_BUILT.set(0);
 		PREWARM_LEFT.set(all.size());
 		long round = frames;
-		for (Map.Entry<Integer, CompletableFuture<Long>> e : all) {
-			boolean translucent = (e.getKey() & TRANSLUCENT) != 0;
-			boolean isGiLib = (e.getKey() & ShadeMsl.GI) != 0;
+		for (Map.Entry<Variant, CompletableFuture<Long>> e : all) {
+			boolean translucent = (e.getKey().bits & TRANSLUCENT) != 0;
+			boolean isGiLib = (e.getKey().bits & ShadeMsl.GI) != 0;
 			boolean gi = giRound || isGiLib;
 			int hdrFlags = (ShadeConfig.HDR ? 1 : 0) | (isGiLib ? 2 : 0);
 			e.getValue().whenComplete((lib, ex) -> {
 				Runnable task = () -> {
 					try {
 						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration))) {
-							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, prewarmTag(translucent, e.getKey()), hdrFlags));
+							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, prewarmTag(translucent, e.getKey().bits), hdrFlags));
 							if (e.getValue() instanceof StageLibrary stage) stage.coveredLayouts = Math.max(stage.coveredLayouts, seen);
 						}
 					} catch (Throwable t) {
@@ -979,7 +1029,7 @@ public final class ShadeTerrain {
 							PREWARM_BUILT.get(), all.size(), (System.nanoTime() - prewarmT0) / 1e9, round));
 					}
 				};
-				if (e.getKey() == activeOpaque || e.getKey() == activeTranslucent) queue(task, true);
+				if (e.getKey().bits == activeOpaque || e.getKey().bits == activeTranslucent) queue(task, true);
 				else if (!gi) queue(task, false);
 				else if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 			});

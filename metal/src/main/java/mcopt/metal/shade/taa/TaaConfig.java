@@ -73,18 +73,32 @@ public final class TaaConfig {
 	public static final boolean ENABLED = Boolean.parseBoolean(System.getProperty("mcopt.shade.taa", "true"));
 	/** Compile DH reprojection and its sky fallback together. The direct composite uses the same switch. */
 	public static final boolean DH_FIX = !"false".equals(System.getProperty("mcopt.shade.dh.taaFix"));
-	public static final Preset PRESET = Preset.values()[mcopt.metal.shade.Shade.TIER];
-	public static final float SCALE_MAX = clamp(floatProp("mcopt.shade.scaleMax", PRESET.max), FLOOR, 1f);
-	public static final float SCALE_MIN = clamp(floatProp("mcopt.shade.scaleMin", PRESET.min), FLOOR, SCALE_MAX);
-	public static final float SCALE = clamp(floatProp("mcopt.shade.scale", PRESET.scale), SCALE_MIN, SCALE_MAX);
-	public static final boolean DRS = Boolean.parseBoolean(System.getProperty("mcopt.shade.drs", "true")) && SCALE_MIN < SCALE_MAX;
-	public static final int DRS_FPS = Math.max(20, Integer.getInteger("mcopt.shade.drsFps",
-		mcopt.metal.shade.Shade.TIER == 0 && mcopt.metal.shade.Shade.ENABLED && mcopt.metal.Profile.smallGpu() ? 60 : PRESET.fps));
-	public static final boolean STABLE = switch (System.getProperty("mcopt.shade.taaMode", "").toLowerCase(Locale.ROOT)) {
-		case "stable" -> true;
-		case "responsive" -> false;
-		default -> PRESET.stable;
-	};
+	public static Preset PRESET;
+	public static float SCALE_MAX;
+	public static float SCALE_MIN;
+	public static float SCALE;
+	public static boolean DRS;
+	public static int DRS_FPS;
+	public static boolean STABLE;
+
+	static {
+		reloadPreset();
+	}
+
+	public static void reloadPreset() {
+		PRESET = Preset.values()[mcopt.metal.shade.Shade.TIER];
+		SCALE_MAX = clamp(floatProp("mcopt.shade.scaleMax", PRESET.max), FLOOR, 1f);
+		SCALE_MIN = clamp(floatProp("mcopt.shade.scaleMin", PRESET.min), FLOOR, SCALE_MAX);
+		SCALE = clamp(floatProp("mcopt.shade.scale", PRESET.scale), SCALE_MIN, SCALE_MAX);
+		DRS = Boolean.parseBoolean(System.getProperty("mcopt.shade.drs", "true")) && SCALE_MIN < SCALE_MAX;
+		DRS_FPS = Math.max(20, Integer.getInteger("mcopt.shade.drsFps",
+			mcopt.metal.shade.Shade.TIER == 0 && mcopt.metal.shade.Shade.ENABLED && mcopt.metal.Profile.smallGpu() ? 60 : PRESET.fps));
+		STABLE = switch (System.getProperty("mcopt.shade.taaMode", "").toLowerCase(Locale.ROOT)) {
+			case "stable" -> true;
+			case "responsive" -> false;
+			default -> PRESET.stable;
+		};
+	}
 	/** Negative: by scale (sharpen(scale)). */
 	private static final float SHARPEN = floatProp("mcopt.shade.sharpen", -1f);
 	public static final boolean MIP_BIAS = Boolean.parseBoolean(System.getProperty("mcopt.shade.mipBias", "true"));
@@ -140,7 +154,8 @@ public final class TaaConfig {
 
 	/** (1.1) live: the dynamic resolution's target frame rate (mcopt.shade.drsFps, at least 20; DRS_FPS at startup: the preset's). */
 	public static int drsFps() {
-		return Math.max(20, Live.i("mcopt.shade.drsFps", DRS_FPS));
+		return Math.max(20, Live.i("mcopt.shade.drsFps", PRESET == Preset.PERFORMANCE && mcopt.metal.shade.Shade.ENABLED
+			&& mcopt.metal.Profile.smallGpu() ? 60 : PRESET.fps));
 	}
 
 	/** Minimum weight of the current frame (Responsive 0.12, Stable 0.08). (1.1) taaMode live. */
