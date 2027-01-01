@@ -746,6 +746,12 @@ public final class ShadePost {
 			scene = bloomSource = dofed;
 			srcU = srcV = 1f;
 		}
+		// (mcopt.shade.fx.*, off by default) hurt, low health, water and fire on the screen; nothing encoded when idle
+		long affected = ShadeFx.apply(enc, scene, liveWidth, liveHeight, scene != hdr[frame & 1], frame);
+		if (affected != scene) {
+			scene = bloomSource = affected;
+			srcU = srcV = 1f;
+		}
 		// (fantasy style) post-resolve filters: the painterly brush paints the finished frame (0 when it is off: nothing encoded)
 		if (!POST_RESOLVE.isEmpty()) {
 			Context pc = new Context(enc, encoder, scene, prev, depth, liveWidth, liveHeight, ShadeConfig.HDR_FORMAT, f, look, width, height);

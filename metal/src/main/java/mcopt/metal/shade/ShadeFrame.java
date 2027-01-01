@@ -94,6 +94,8 @@ public final class ShadeFrame {
 	public float fogEnvStart, fogEnvEnd = 1e6f, fogRenderStart, fogRenderEnd = 1e6f, fogSkyEnd = 1e6f, fogCloudEnd = 1e6f, hazeDensity = 0.0008f, hazeStrength = 0.45f;
 	public final float[] skyColor = {0.5f, 0.7f, 1f};
 	public float rain, thunder, nightVision, starBrightness;
+	/** Rain (not snow) is falling on the camera: its biome gets rain and nothing is overhead. */
+	public boolean rainOnCamera;
 	/**
 	 * (dark nights) The share of the direct light the clouds keep from the land, on average (ShadeClouds.groundShade: their
 	 * shadows' strength x the covered share of the sky; 0 without them). A raw input like rain, for ShadeLook's ground meter
