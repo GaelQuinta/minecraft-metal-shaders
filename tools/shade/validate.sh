@@ -17,6 +17,7 @@ rm -rf "$OUT" && mkdir -p "$OUT/classes"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/pipecheck.m" -o "$OUT/pipecheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/dh_composite_check.m" -o "$OUT/dh_composite_check"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/vlcheck.m" -o "$OUT/vlcheck"
+clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/fxcheck.m" -o "$OUT/fxcheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/cloudcheck.m" -o "$OUT/cloudcheck"
 CP="$METAL/build/classes/java/main:$METAL/src/main/resources:$(find ~/.gradle/caches -name 'jspecify-*.jar' | grep -v sources | head -1)"
 "${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java"
@@ -63,6 +64,7 @@ for k in solid cutout translucent; do
 done
 ./pipecheck compile variants/motion_blur.metal || fail=1
 ./pipecheck compile variants/dof.metal || fail=1
+./fxcheck variants/fx.metal || fail=1
 for i in 0 1; do ./pipecheck pos variants/sky$i.vs.metal variants/sky$i.fs.metal || fail=1; ./pipecheck pos variants/hdrsky$i.vs.metal variants/hdrsky$i.fs.metal || fail=1; done
 # M3.3 (dims): the sky's lean variant and the reduced-resolution aurora pass (ShadeAurora, RGBA16F target)
 for i in 0 1; do ./pipecheck pos variants/hdrsky$i.vs.metal variants/hdrskylean$i.fs.metal || fail=1; done

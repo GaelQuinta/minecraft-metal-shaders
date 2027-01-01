@@ -17,6 +17,15 @@ kernel void displayProbe(device float4 *result [[buffer(0)]], constant ShadeFina
 }
 
 #ifdef LIGHTINGCHECK_CURRENT_CAVES
+// Compare the full terrain path against the original glow with no noise or range adjustment.
+kernel void lavaProbe(device float4 *result [[buffer(0)]], constant ShadeLook &L [[buffer(17)]],
+                      uint id [[thread_position_in_grid]]) {
+    float3 texel = float3(1.0, 0.45, 0.1) * (float(id + 1) / 384.0);
+    float2 pos = float2(id, 3.0);
+    float3 base = shadeLavaGlow2(float3(shadeToLinear(half3(texel))), pos, L.clock2.x, shadeLavaChurn(L), shadeLavaCore(L), 0.0) * L.user0.w;
+    float3 actual = shadeLavaGlow(texel, pos, 1.0, 0.0, false, L);
+    result[id] = float4(abs(actual - base), L.lookEm.w);
+}
 kernel void caveGlowProbe(device float4 *result [[buffer(0)]], constant ShadeFrame &f [[buffer(16)]],
                           constant ShadeLook &L [[buffer(17)]], uint id [[thread_position_in_grid]]) {
 	half block = id == 2 ? 0.0h : id >= 3 ? half(14.0 / 15.0) : half(7.0 / 15.0);

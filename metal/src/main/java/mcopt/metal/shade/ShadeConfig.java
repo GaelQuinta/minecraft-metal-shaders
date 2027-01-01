@@ -63,6 +63,7 @@ public final class ShadeConfig {
 		case "storybook" -> 1;
 		case "natural" -> 2;
 		case "fantasy" -> Fantasy.LOOK;
+		case "realistic" -> Realistic.LOOK;
 		default -> 0;
 	};
 	public static final int TIER = Shade.TIER;

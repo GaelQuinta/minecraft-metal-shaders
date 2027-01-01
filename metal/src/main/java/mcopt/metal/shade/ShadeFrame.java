@@ -100,6 +100,8 @@ public final class ShadeFrame {
 	public float meteorShower;
 	/** (meteor showers) The night's number (a night belongs to the day it starts in): it varies a shower's pattern. Not packed. */
 	public long meteorNight;
+	/** Rain (not snow) is falling on the camera: its biome gets rain and nothing is overhead. */
+	public boolean rainOnCamera;
 	/**
 	 * (dark nights) The share of the direct light the clouds keep from the land, on average (ShadeClouds.groundShade: their
 	 * shadows' strength x the covered share of the sky; 0 without them). A raw input like rain, for ShadeLook's ground meter

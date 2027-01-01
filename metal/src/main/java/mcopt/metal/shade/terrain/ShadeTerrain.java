@@ -95,7 +95,7 @@ public final class ShadeTerrain {
 	private static volatile boolean warming;
 	/** How many of its first variants a world's first frames may draw with (prewarm's order). */
 	private static final int FIRST = 5;
-	private static int shadowPixel;
+	private static int shadowPixel, warmedMaterials;
 
 	private static int shadowPixelBit() {
 		return ShadeFrame.shadowPixelSetting() != 0 ? ShadeMsl.SHADOW_PIXEL : 0;
@@ -192,7 +192,17 @@ public final class ShadeTerrain {
 		if (!prewarmed) prewarm();
 		int tag = ShadeLean.tag();
 		int pbr = mcopt.metal.shade.ShadePbr.active() ? ShadeMsl.PBR_MATERIALS : 0;
-		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | shadowPixel;
+		// (realistic) POM's code only in the opaque variant used while it is on (ShadeMsl.PBR_POM)
+		int pom = pbr != 0 && mcopt.metal.shade.ShadePbr.pomActive() ? ShadeMsl.PBR_POM : 0;
+		// The atlas is only known after start-up. Warm matching full stages once it arrives or the POM switch changes.
+		if (warmedMaterials != (pbr | pom)) {
+			warmedMaterials = pbr | pom;
+			if (pbr != 0) {
+				startVariant(false, shadowPixel | pbr | pom, VARIANT_AHEAD, true);
+				startVariant(true, shadowPixel | pbr, VARIANT_AHEAD, true);
+			}
+		}
+		int opaqueBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_ABOVE)) | pbr | pom | shadowPixel;
 		int translucentBits = (tag & (ShadeMsl.LEAN_TERRAIN | ShadeMsl.LEAN_WATER)) | pbr | shadowPixel;
 		// (1.2.9, issue #68) the water settings that are off: their code compiled out, once that variant (library and pipelines) is
 		// ready in the background; until then the variant without (the same image, the settings' uniforms skip that code)
@@ -248,9 +258,10 @@ public final class ShadeTerrain {
 		if (translucent == 0 && translucentBits != 0) translucent = library(true, translucentBits = 0);
 		gi = gi && opaque != 0 && translucent != 0 && (opaqueBits & translucentBits & ShadeMsl.GI) != 0; // (not after a fallback)
 		giVariant = gi;
-		// Native shadeFs must stay nonnegative. Opaque bit 6 is reserved for POM, 7 is SSGI.
+		// Native shadeFs must stay nonnegative. Opaque bit 6 is POM, 7 is SSGI.
 		// Bit 17 identifies water stars. A missing stage already uses -1 (mcown.m ownPipeline).
-		int key = stageTag(opaqueBits) | ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
+		int key = stageTag(opaqueBits) | ((opaqueBits & ShadeMsl.PBR_POM) != 0 ? 1 << 6 : 0)
+			| ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
 		try {
@@ -345,7 +356,13 @@ public final class ShadeTerrain {
 	 */
 	private static int readyOrFull(boolean translucent, int bits) {
 		int t = translucent ? TRANSLUCENT : 0;
-		int full = bits & ShadeMsl.SHADOW_PIXEL;
+		// When the requested lean stage is still compiling, keep the exact same material and shadow model.
+		// Water stars, WOFF, AO and GI have their own readiness gates above and must never be stripped here.
+		int full = bits & (ShadeMsl.SHADOW_PIXEL | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM);
+		if ((bits & ShadeMsl.PBR_MATERIALS) != 0 && bits != full && (bits & ~(255 | full)) == 0) {
+			if (VARIANT_READY.contains(t | full) && !variantReady(translucent, bits)) return full;
+			return bits;
+		}
 		if (!warming || (bits & ~(255 | ShadeMsl.SHADOW_PIXEL)) != 0 || WARMED.contains(t | bits) || !LIBRARIES.containsKey(t | bits)) return bits;
 		return WARMED.contains(t | full) || built(t | full) && !built(t | bits) ? full : bits; // (its library alone also saves building bits' here)
 	}

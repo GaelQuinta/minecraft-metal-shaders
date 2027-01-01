@@ -88,6 +88,15 @@ final class Occupancy {
 		return (sy & 7) << 6 | (sz & 7) << 3 | (sx & 7);
 	}
 
+	/** (realistic) The window's min corner in absolute blocks into out[0..2], out[3] = 1 once the window is placed (else 0). */
+	void origin(int[] out) {
+		boolean placed = this.ox != Integer.MIN_VALUE;
+		out[0] = placed ? this.ox << 4 : 0;
+		out[1] = placed ? this.oy << 4 : 0;
+		out[2] = placed ? this.oz << 4 : 0;
+		out[3] = placed ? 1 : 0;
+	}
+
 	/** The window's min corner in absolute blocks (x, y, z) and whether a block's section is inside it. */
 	boolean covers(int bx, int by, int bz) {
 		int sx = bx >> 4, sy = by >> 4, sz = bz >> 4;

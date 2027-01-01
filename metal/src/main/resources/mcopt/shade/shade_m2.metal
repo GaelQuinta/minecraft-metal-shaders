@@ -132,6 +132,44 @@ static inline float3 shadeHueHold(float3 c, float k) {
 	return pow(saturate(c / m), float3(k));
 }
 
+// (mcopt.shade.lava.noise, opt-in) Breaks up lava's tiling: large and small patches of dark crust and hot melt in world space,
+// smooth across texels. Value noise on a lattice that wraps with the world coordinates (2048 blocks)
+// and with the sky clock (65536 s): every speed below is a whole number of lattice periods per wrap, at any patch scale.
+static inline float shadeLavaHash(int2 c, int period) {
+	uint2 u = uint2((c % period + period) % period);
+	uint h = u.x * 1597334677u ^ u.y * 3812015801u;
+	h = (h ^ (h >> 16)) * 2246822519u;
+	return float(h >> 8) * (1.0 / 16777216.0);
+}
+static inline float shadeLavaValue(float2 p, int period) {
+	float2 i = floor(p), f = p - i;
+	f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+	int2 c = int2(i);
+	return mix(mix(shadeLavaHash(c, period), shadeLavaHash(c + int2(1, 0), period), f.x),
+		mix(shadeLavaHash(c + int2(0, 1), period), shadeLavaHash(c + int2(1, 1), period), f.x), f.y);
+}
+// The change in heat, about -0.55 (crust) .. +0.3 (melt) at strength 1. w: world position (wrapped), side: a vertical face
+// (a fall: the pattern runs down it), dist: blocks from the camera. The fine patches fade first, the large ones reach furthest.
+static inline float shadeLavaNoise(float3 w, bool side, float dist, float t, float strength, float scale) {
+	float nearFade = 1.0 - smoothstep(32.0, 72.0, dist), farFade = 1.0 - smoothstep(128.0, 256.0, dist);
+	if (strength <= 0.0 || farFade <= 0.0) return 0.0;
+	// whole lattice cells per 2048 blocks, so any scale still wraps; the speeds follow, keeping blocks per second the same
+	int per = max(int(round(256.0 / max(scale, 0.05))), 1), perFine = per * 4;
+	float freq = float(per) / 2048.0, freqFine = float(perFine) / 2048.0;
+	float big, fine;
+	if (side) {
+		float2 q = float2(w.x + w.z, w.y);
+		big = shadeLavaValue(q * freq + float2(0.0, t * (float(per) / 2048.0)), per);
+		fine = shadeLavaValue(q * freqFine + float2(0.0, t * (float(perFine) / 2048.0)), perFine);
+	} else {
+		big = shadeLavaValue(w.xz * freq + float2(t, -t) * (float(per) / 32768.0), per);
+		fine = shadeLavaValue(w.xz * freqFine + float2(-t, t) * (float(perFine) / 32768.0), perFine);
+	}
+	float v = mix(big, mix(big, fine, 0.22), nearFade);
+	float crust = smoothstep(0.25, 0.95, v), melt = 1.0 - smoothstep(0.05, 0.65, v);
+	return strength * farFade * (0.30 * melt - 0.55 * crust);
+}
+
 // Lava's own glow from its linear texel: heat from the texel's brightness (the sprite's dark crust cold, its bright veins hot),
 // nudged by a slow drift of hot and cool patches across the pool (world xz in blocks, wrapped every 2048 blocks: every frequency
 // below is a whole number of cycles per 2048, so the wrap shows no seam; t the sky's slow clock in s, churn its strength). Cold: the
@@ -139,7 +177,7 @@ static inline float3 shadeHueHold(float3 c, float k) {
 // about 4.6x from crust to veins (the sprite itself spans ~1.7x): wider and the veins read as polka dots, and a distant
 // (minified, averaged) texel would get a different colour than the near pixels' mean.
 #define SHADE_LAVA_CYCLE (6.2831853 / 2048.0)
-static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn, float core) {
+static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn, float core, float noise) {
 	float l = dot(lin, float3(0.2126, 0.7152, 0.0722));
 	float heat = smoothstep(0.07, 0.60, l);
 	if (churn > 0.0) {
@@ -147,12 +185,22 @@ static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn
 		float n = sin(q.x * 112.0 + t * 0.060 + sin(q.y * 87.0 + t * 0.13)) * sin(q.y * 131.0 - t * 0.055 - sin(q.x * 75.0 - t * 0.083));
 		heat = saturate(heat + churn * 0.16 * n);
 	}
+	if (noise != 0.0) heat = saturate(heat + noise);
 	// the texture's own hue, a little more orange: its crust is linear 1 : .125-.17 : .01, raised to g/r ~ .15-.2 (lv4 A/B: .2-.25
 	// read 30-33 degrees on screen under epic's highlight keep; the target is 15-25), its veins paler still
 	float3 hue = shadeHueHold(lin, mix(0.9, 0.7, heat));
 	hue = mix(hue, float3(1.0, 0.82, 0.58), 0.55 * core * smoothstep(0.80, 1.0, heat));
 	return hue * (0.9 * exp2(2.2 * heat));
 }
+// (mcopt.shade.lava.min / .max) the brightness of the darkest crust and the hottest melt, as a share of shadeLavaGlow2's own.
+// Packed in pbr3.w: min % + 256 x max % + 65536 x (patch scale % / 5).
+static inline float shadeLavaRange(float3 lin, float noise, constant ShadeLook &L) {
+	int v = int(L.pbr3.w);
+	float heat = saturate(smoothstep(0.07, 0.60, dot(lin, float3(0.2126, 0.7152, 0.0722))) + noise);
+	// the minimum's scale starts at -100: 100 % is a black floor, below it more of the crust goes black, 200 % is the glow's own
+	return max(mix(float(v & 255) - 100.0, float((v >> 8) & 255), heat) * 0.01, 0.0);
+}
+static inline float shadeLavaScale(constant ShadeLook &L) { return float(int(L.pbr3.w) >> 16) * 0.05; }
 
 // A warm emitter's texel (flame, lantern, glowstone, shroomlight) in its own hue: richer where the texel is darker, toward a warm
 // white at its hottest texels. cov: the warm-core mask (0..1), luma: the texel's display luma.
@@ -224,10 +272,14 @@ static inline float3 shadeWarmGlow2(float3 lin, float luma, float cov, bool tint
 // Lava's glow for both terrains (terrain_own.metal, far_terrain.metal), from the sprite's own texel (display-encoded; not the
 // vertex colour, which carries the faces' shading: the sides of a fall would read cold). churnFade: the drift's share here (1 near,
 // 0 far). Without mcopt.shade.lava.look, the colour ramp from before it.
-static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, bool netherLit, constant ShadeLook &L) {
+static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, float noise, bool netherLit, constant ShadeLook &L) {
 	float k = (netherLit ? 1.15 : 1.0) * L.user0.w;
-	if (shadeEmLook(L, SHADE_EM_LAVA))
-		return shadeLavaGlow2(float3(shadeToLinear(half3(srgb))), wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L)) * k;
+	if (shadeEmLook(L, SHADE_EM_LAVA)) {
+		float3 lin = float3(shadeToLinear(half3(srgb)));
+		// At zero noise even the dark crust keeps its original glow, independent of the range controls.
+		if (L.pbr3.x > 0.0) k *= shadeLavaRange(lin, noise, L);
+		return shadeLavaGlow2(lin, wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L), noise) * k;
+	}
 	half heat = saturate((shadeLumaH(half3(srgb)) - 0.22h) * 1.85h);
 	float h2 = float(heat * heat);
 	return mix(float3(1.0, 0.24, 0.015), float3(1.0, 0.80, 0.24), h2) * ((2.2 + 15.0 * h2) * k);

@@ -53,6 +53,20 @@ public class OwnDump {
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI, true));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_pbr_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS, true));
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS));
+		// (realistic) with parallax occlusion mapping compiled in (SHADE_POM: its own variant, only while POM is on)
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
+		// POM and the active AO/SSGI or GI layout must survive a pixel-shadow toggle. POM is opaque only.
+		int pom = ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM;
+		for (int b : new int[] {ShadeMsl.AO, ShadeMsl.AO | ShadeMsl.SSGI | pixel, ShadeMsl.GI | pixel}) {
+			String src = ShadeMsl.ownFragmentSource(false, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | pom | b);
+			if (!src.contains("#define SHADE_POM\n")) throw new AssertionError("POM missing from opaque source");
+			Files.writeString(out.resolve(((b & ShadeMsl.GI) != 0 ? "frag_o_gi_pom_mix_" : "frag_o_pom_mix_") + b + ".metal"), src);
+		}
+		String water = ShadeMsl.ownFragmentSource(true, ow | pom | pixel | ShadeMsl.WATER_STARS, true);
+		if (water.contains("#define SHADE_POM\n") || !water.contains("#define SHADE_WATER_STARS 1") || !water.contains("#define SHADE_SHADOW_PIXEL\n"))
+			throw new AssertionError("Translucent material flags");
+		Files.writeString(out.resolve("frag_t_pbr_pixel_stars.metal"), water);
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }

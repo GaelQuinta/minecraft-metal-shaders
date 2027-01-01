@@ -24,7 +24,10 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 /** Parallel labPBR 1.3 atlases. Render thread only; no allocations or lookups per frame once built.
- * Animated materials use their first frame. Height/POM, porosity and SSS are reserved for a later version.
+ * Animated materials use their first frame. Normal map alpha supplies POM height. Porosity, subsurface scattering and the hard-coded
+ * metals are read by the shaders through {@link #extra} (ShadeLook.pbr2). Built-in materials supply missing specular maps for selected vanilla blocks.
+ * A sprite without either reads B = 64
+ * (100 % porous, no SSS): it darkens in the rain exactly as the shaders darken every block without a pack.
  */
 public final class ShadePbr {
 	static final String GEM_SPARKLES_KEY = "mcopt.shade.gemSparkles",
@@ -46,6 +49,12 @@ public final class ShadePbr {
 	private static Atlas pending, current;
 	private static long normal, specular;
 	private static boolean attempted, oreAttempted, oreMaskReady;
+	/** The loaded pack had normal maps (without any, the built-in materials alone bind a flat 1x1 default: ShadePbr.strength). */
+	private static boolean packNormals;
+	/** The loaded pack had specular maps (without any, only the built-in materials fill the specular atlas). */
+	private static boolean packSpecular;
+	/** The atlases were built with the built-in materials (builtinWanted() then); a change rebuilds them. */
+	private static boolean builtinBuilt;
 	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
 
 	// Opaque labPBR reflections are opt-in at startup. Cutout pixels may already have discarded neighbours,
@@ -171,8 +180,14 @@ public final class ShadePbr {
 		}
 		// Keep loaded atlases cached when toggled off; only the packed strengths change.
 		if (!enabled()) return;
+		// (built-in materials, live) a change of mcopt.shade.pbr.builtin, or path tracing switched on or off, rebuilds the maps
+		if (attempted && current != null && builtinWanted() != builtinBuilt) {
+			clear();
+			attempted = false;
+		}
 		if (attempted || current == null) return;
 		attempted = true;
+		builtinBuilt = builtinWanted(); // (set before any early return: a refused atlas must not be retried every frame)
 		long start = System.nanoTime();
 		Atlas a = current;
 		// Includes both GPU mip chains; refuse giant allocations before loading any images.
@@ -182,22 +197,32 @@ public final class ShadePbr {
 		}
 		try {
 			List<Material> ns = load(a, "_n"), ss = load(a, "_s");
+			// (built-in materials) the vanilla blocks with a surface class whose sprites the pack gives no specular map
+			List<Material> bs = builtinBuilt ? builtin(a, ss) : List.of();
+			List<Material> spec = ss;
+			if (!bs.isEmpty()) {
+				spec = new ArrayList<>(ss);
+				spec.addAll(bs);
+			}
+			packNormals = !ns.isEmpty();
+			packSpecular = !ss.isEmpty();
 			if (!ns.isEmpty()) normal = upload(a, ns, true, Map.of());
-			if (!ss.isEmpty()) {
-				// Both loads share the atlas's Sprite instances, but either list can have gaps.
+			if (!spec.isEmpty()) {
+				// Both loads share the atlas's Sprite instances, but either list can have gaps. A built-in map whose sprite has the
+				// pack's normal map takes its variance too (Toksvig), as a pack's specular map would.
 				var normals = new IdentityHashMap<Sprite, int[]>(ns.size());
 				for (Material m : ns) normals.put(m.sprite, m.pixels);
-				specular = upload(a, ss, false, normals);
+				specular = upload(a, spec, false, normals);
 			}
 			// Each slot needs valid defaults, even when a pack contains only one kind of map.
-			if (!ns.isEmpty() || !ss.isEmpty()) {
+			if (!ns.isEmpty() || !spec.isEmpty()) {
 				if (normal == 0) normal = defaultTexture(true);
 				if (specular == 0) specular = defaultTexture(false);
 				ShadeRender.resource(7, normal);
 				ShadeRender.resource(8, specular);
 			}
-			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: PBR: %d normal maps, %d specular maps (atlas %dx%d, %.0f ms)",
-				ns.size(), ss.size(), a.w, a.h, (System.nanoTime() - start) / 1e6));
+			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: PBR: %d normal maps, %d specular maps, %d built-in (atlas %dx%d, %.0f ms)",
+				ns.size(), ss.size(), bs.size(), a.w, a.h, (System.nanoTime() - start) / 1e6));
 		} catch (Exception e) {
 			clear();
 			System.out.println("[mcopt] shade: PBR unavailable: " + e);
@@ -217,6 +242,79 @@ public final class ShadePbr {
 		if (normal != 0) ShadeNative.textureRelease(normal);
 		if (specular != 0) ShadeNative.textureRelease(specular);
 		normal = specular = 0;
+		packNormals = packSpecular = false;
+	}
+
+	/**
+	 * Built-in materials (mcopt.shade.pbr.builtin, live; on by default with the ultra preset): vanilla blocks
+	 * that should shine (ShadeGiSurfaces' classes: polished stone, quartz, glazed terracotta, metals, gems, obsidian, amethyst,
+	 * copper) get specular maps made from their own textures (BuiltinSpecular) wherever the resource pack has none, so they
+	 * shine without a pack. Off while path tracing is on with its own built-in materials (mcopt.shade.ptgi.test.materials, from
+	 * its Quality level up): those and its highlights read the same table, and a raster highlight on top would count the sun
+	 * twice. With that switch off (its Performance and Balanced levels) path tracing takes these maps as it takes a pack's.
+	 */
+	static boolean builtinWanted() {
+		return Live.b("mcopt.shade.pbr.builtin", builtinDefault())
+			&& !(ShadeExperimental.PTGI && ShadePathGi.enabled() && Live.b(GiTestKey.MATERIALS, false));
+	}
+
+	/**
+	 * The maps hold only the built-in materials (no pack map at all): one tap for the specular map instead of RGSS's four
+	 * (ShadeLook.pbr2.w), the built-in maps vary smoothly across a sprite; mcopt.shade.pbr.singleTap still wins either way.
+	 */
+	static boolean builtinOnly() {
+		return enabled() && specular != 0 && !packNormals && !packSpecular;
+	}
+
+	/**
+	 * The built-in materials' default: the ultra preset only (TIER >= 3), so the default Balanced and Quality frames don't
+	 * change: the PBR maps' sampling then reaches every opaque pixel (docs/dev/PBR_SSR.md, built-in materials).
+	 */
+	public static boolean builtinDefault() {
+		return Shade.TIER >= 3;
+	}
+
+	/**
+	 * The built-in materials' specular maps: every sprite of a block whose surface class shines (BuiltinSpecular.green), unless
+	 * the pack already gave it a map (packMaps) or the sprite is not in the atlas. A sprite shared by blocks of different
+	 * classes takes the first block's (registry order).
+	 */
+	private static List<Material> builtin(Atlas a, List<Material> packMaps) {
+		java.util.Set<Identifier> given = new java.util.HashSet<>();
+		for (Material m : packMaps) given.add(m.sprite.name);
+		java.util.Map<Identifier, Sprite> inAtlas = new java.util.HashMap<>();
+		for (Sprite s : a.sprites) inAtlas.put(s.name, s);
+		java.util.Map<Identifier, ShadeGiSurfaces.Surface> classes = new java.util.LinkedHashMap<>();
+		var models = Minecraft.getInstance().getModelManager().getBlockStateModelSet();
+		var parts = new ArrayList<net.minecraft.client.renderer.block.dispatch.BlockStateModelPart>();
+		for (var block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+			String path = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(block).getPath();
+			ShadeGiSurfaces.Surface surface = ShadeGiSurfaces.byName(path, block.defaultBlockState());
+			if (BuiltinSpecular.green(surface) == 0) continue;
+			for (var state : block.getStateDefinition().getPossibleStates()) {
+				try {
+					parts.clear();
+					models.get(state).collectParts(net.minecraft.util.RandomSource.create(42), parts);
+					for (var part : parts) {
+						for (var face : net.minecraft.core.Direction.values())
+							for (var quad : part.getQuads(face)) classes.putIfAbsent(quad.materialInfo().sprite().contents().name(), surface);
+						for (var quad : part.getQuads(null)) classes.putIfAbsent(quad.materialInfo().sprite().contents().name(), surface);
+					}
+				} catch (RuntimeException e) {
+					// a procedural model without readable sprites: no built-in material
+				}
+			}
+		}
+		var manager = Minecraft.getInstance().getResourceManager();
+		List<Material> out = new ArrayList<>();
+		for (var e : classes.entrySet()) {
+			Sprite s = inAtlas.get(e.getKey());
+			if (s == null || given.contains(e.getKey())) continue;
+			int[] albedo = loadOne(manager, s, "");
+			int[] px = albedo == null ? null : BuiltinSpecular.bake(albedo, e.getValue());
+			if (px != null) out.add(new Material(s, px));
+		}
+		return out;
 	}
 
 	public static boolean active() {
@@ -225,6 +323,8 @@ public final class ShadePbr {
 
 	static float strength(String key) {
 		if (!enabled() || normal == 0) return 0;
+		// (built-in materials) no pack normal maps: the flat default would cost the terrain its normal map's taps for nothing
+		if (key.equals("normal") && !packNormals) return 0;
 		float v = Live.f("mcopt.shade.pbr." + key, 1f, 0f, 2f);
 		return key.equals("normal") && Live.b("mcopt.shade.pbr.flipY", false) ? -v : v;
 	}
@@ -486,29 +586,82 @@ public final class ShadePbr {
 		return Math.clamp(Math.round(w * 255f), 0, 255);
 	}
 
+	/**
+	 * A strength of the material model's later parts (mcopt.shade.pbr.KEY, live: metals, porosity, sss, ssr): 0 without loaded
+	 * maps or with the specular maps' strength at 0; else the key's value (true = 1), def when unset.
+	 */
+	static float extra(String key, boolean def) {
+		if (!enabled() || normal == 0 || strength("specular") <= 0f) return 0f;
+		String k = "mcopt.shade.pbr." + key;
+		boolean on = Live.b(k, def); // true / false, or def for a number or nothing
+		return Live.f(k, on ? 1f : 0f, 0f, 2f); // a number wins
+	}
+
+	/** Parallax occlusion mapping's default: the ultra preset, or the Realistic style (its own profile sets ultra). */
+	public static boolean pomDefault() {
+		return Shade.TIER >= 3 || Realistic.style();
+	}
+
+	/** POM's depth in blocks this frame (ShadeLook.pom.x), 0 = off. */
+	private static float pomDepth() {
+		if (strength("normal") == 0f) return 0f;
+		String key = "mcopt.shade.pbr.pom";
+		float k = Live.f(key, Live.b(key, pomDefault()) ? 1f : 0f, 0f, 2f);
+		return k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
+	}
+
+	/**
+	 * POM is on this frame (ShadeLook.pom.x > 0): own terrain's opaque stage then takes the variant with its code
+	 * (ShadeMsl.PBR_POM, ShadeTerrain.frame); without, the code is compiled out.
+	 */
+	public static boolean pomActive() {
+		return pomDepth() > 0f;
+	}
+
+	/**
+	 * (realistic, POM) ShadeLook.pom: x the height map's depth in blocks (0 = off: no loaded normal maps, their strength at 0, or
+	 * mcopt.shade.pbr.pom false; a number there scales mcopt.shade.pbr.pomDepth, 0.25 blocks, labPBR's usual), y the march's
+	 * steps at a grazing view (mcopt.shade.pbr.pomSteps, 32; a quarter of them looking straight on), z the distance it fades out
+	 * by (mcopt.shade.pbr.pomDistance, 24 blocks), w the height map's self-shadowing (mcopt.shade.pbr.pomShadow, 1; 0 = none).
+	 * All live.
+	 */
+	static void pom(float[] out) {
+		out[0] = pomDepth();
+		out[1] = Live.f("mcopt.shade.pbr.pomSteps", 32f, 4f, 64f);
+		out[2] = Live.f("mcopt.shade.pbr.pomDistance", 24f, 4f, 64f);
+		out[3] = Live.f("mcopt.shade.pbr.pomShadow", 1f, 0f, 1f);
+	}
+
 	private static List<Material> load(Atlas a, String suffix) {
 		List<Material> out = new ArrayList<>();
 		var manager = Minecraft.getInstance().getResourceManager();
 		for (Sprite s : a.sprites) {
-			var file = s.name.withPath("textures/" + s.name.getPath() + suffix + ".png");
-			var resource = manager.getResource(file);
-			if (resource.isEmpty()) continue;
-			try (var stream = resource.get().open(); NativeImage img = NativeImage.read(stream)) {
-				// Limit each image too, including animation strips. Resource packs are untrusted inputs.
-				if ((long) img.getWidth() * img.getHeight() > 16L * 1024 * 1024) continue;
-				int[] src = img.getPixelsABGR(), dst = new int[s.w * s.h];
-				int frameH = Math.min(img.getHeight(), Math.max(1, img.getWidth() * s.h / s.w));
-				for (int y = 0; y < s.h; y++) for (int x = 0; x < s.w; x++)
-					{ int v = src[(y * frameH / s.h) * img.getWidth() + x * img.getWidth() / s.w];
-						// Decode the no-emission sentinel before hardware filtering/mips.
-						if (suffix.equals("_s") && (v >>> 24) == 255) v &= 0x00ffffff;
-						dst[y * s.w + x] = v; }
-				out.add(new Material(s, dst));
-			} catch (Exception e) {
-				System.out.println("[mcopt] shade: PBR: skipping " + file + ": " + e);
-			}
+			int[] dst = loadOne(manager, s, suffix);
+			if (dst != null) out.add(new Material(s, dst));
 		}
 		return out;
+	}
+
+	/** The sprite's `<name><suffix>.png` at the sprite's size (an animation strip's first frame), or null without one. */
+	private static int[] loadOne(net.minecraft.server.packs.resources.ResourceManager manager, Sprite s, String suffix) {
+		var file = s.name.withPath("textures/" + s.name.getPath() + suffix + ".png");
+		var resource = manager.getResource(file);
+		if (resource.isEmpty()) return null;
+		try (var stream = resource.get().open(); NativeImage img = NativeImage.read(stream)) {
+			// Limit each image too, including animation strips. Resource packs are untrusted inputs.
+			if ((long) img.getWidth() * img.getHeight() > 16L * 1024 * 1024) return null;
+			int[] src = img.getPixelsABGR(), dst = new int[s.w * s.h];
+			int frameH = Math.min(img.getHeight(), Math.max(1, img.getWidth() * s.h / s.w));
+			for (int y = 0; y < s.h; y++) for (int x = 0; x < s.w; x++)
+				{ int v = src[(y * frameH / s.h) * img.getWidth() + x * img.getWidth() / s.w];
+					// Decode the no-emission sentinel before hardware filtering/mips.
+					if (suffix.equals("_s") && (v >>> 24) == 255) v &= 0x00ffffff;
+					dst[y * s.w + x] = v; }
+			return dst;
+		} catch (Exception e) {
+			System.out.println("[mcopt] shade: PBR: skipping " + file + ": " + e);
+			return null;
+		}
 	}
 
 	private static long create(int w, int h, int mips, String label) {
@@ -519,7 +672,7 @@ public final class ShadePbr {
 		}
 	}
 
-	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00000000; }
+	private static int empty(boolean n) { return n ? 0xffff8080 : 0x00400000; }
 	private static long defaultTexture(boolean n) {
 		long tex = create(1, 1, 1, "mcopt PBR default");
 		ByteBuffer b = MemoryUtil.memAlloc(4);

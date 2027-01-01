@@ -1,4 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "../look_size.h"
 // GPU time of the clouds' shadow on the traced sun (mcopt.shade.ptgi.test.look.cloudSun, GI_LOOK_CLOUD_SUN_COST): the trace
 // stage and the GI total with the switch off and on, in ABBA blocks, on open sunlit ground and in a sunroom (a closed room lit
 // through a roof opening), under a cloud shadow map of a broken deck. Run it alone on an idle GPU (the timing queue).
@@ -38,7 +39,7 @@ static void lookCloudSunFar(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> sce
 	frGrid(&p, 64, o64);
 	FrRaster r = frRaster(&p, 64, o64, false, false);
 	frUpload(enc, s, depth, &r);
-	static float look[1344/4];
+	static float look[SHADE_LOOK_FLOATS];
 	memset(look, 0, sizeof look);
 	float *vp = look + 192/4;
 	// the author's extent (1024 blocks): the distant paths reach far from the camera
@@ -116,7 +117,7 @@ static void lookCloudSunMirror(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 	p.lightDir.xyz = simd_normalize((simd_float3){0, .145f, -1});
 	p.sky = (simd_float4){0};
 	p.sun = (simd_float4){1.3f, .9f, .5f, 0};
-	static float look[1344/4];
+	static float look[SHADE_LOOK_FLOATS];
 	memset(look, 0, sizeof look);
 	float *vp = look + 192/4;
 	vp[0] = 1/1024.f; vp[9] = 1/1024.f; vp[12] = .5f; vp[13] = .5f; vp[15] = 1;
@@ -144,7 +145,7 @@ static void lookCloudSunMirror(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> 
 static void lookCloudSunCost(GiPixel *s, GiState *g, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth, GiPixelParams p,
                              GiCell *cells, GiParams *gp) {
 	int n = gp->info[0];
-	static float look[1344/4];
+	static float look[SHADE_LOOK_FLOATS];
 	memset(look, 0, sizeof look);
 	float *vp = look + 192/4;
 	vp[0] = 1/64.f; vp[9] = 1/64.f; vp[12] = .5f; vp[13] = .5f; vp[15] = 1;

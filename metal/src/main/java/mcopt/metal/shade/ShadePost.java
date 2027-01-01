@@ -917,14 +917,23 @@ public final class ShadePost {
 		}
 		if (out == null) return;
 		long taaDepthTex = taa != null && depth != 0 ? taa.historyDepth() : 0;
+		// Motion blur keeps the input allocation and live sub-rect. Only a resolve or a new tightly sized output fills it.
+		boolean resolvedScene = scene != hdr[frame & 1];
 		long blurred = motion(scene, depth, f, look);
 		if (blurred != scene) {
 			scene = bloomSource = blurred;
-			if (taa != null) srcU = srcV = 1f;
+			if (resolvedScene) srcU = srcV = 1f;
 		}
-		long dofed = ShadeDof.apply(enc, scene, depth, taaDepthTex, liveWidth, liveHeight, scene != hdr[frame & 1], frame);
+		long dofed = ShadeDof.apply(enc, scene, depth, taaDepthTex, liveWidth, liveHeight, resolvedScene, frame);
 		if (dofed != scene) {
 			scene = bloomSource = dofed;
+			resolvedScene = true;
+			srcU = srcV = 1f;
+		}
+		// (mcopt.shade.fx.*, off by default) hurt, low health, water and fire on the screen; nothing encoded when idle
+		long affected = ShadeFx.apply(enc, scene, liveWidth, liveHeight, resolvedScene, frame);
+		if (affected != scene) {
+			scene = bloomSource = affected;
 			srcU = srcV = 1f;
 		}
 		// (fantasy style) post-resolve filters: the painterly brush paints the finished frame (0 when it is off: nothing encoded)
@@ -966,7 +975,7 @@ public final class ShadePost {
 			// (FT2.8, audit idx 45) the exposure histogram of bloom level 2 is dispatched after the final pass, next to the exposure
 			// kernel: here, mid-chain, its ShadeGpu writes made the bloom up passes and the final pass (which bind ShadeGpu) wait for it
 			if (ShadeConfig.AUTO_EXPOSURE && n > 2 && (!ShadeExperimental.PTGI || !ShadePixelGi.active() || ShadePixelGi.debug() == 0)) histogramSource = bloomLevels[2];
-			float spectrum = ShadeSettings.look() == 1 ? 0.9f : ShadeSettings.look() == 2 ? 0.3f : 0.6f;
+			float spectrum = ShadeSettings.look() == 1 ? 0.9f : ShadeSettings.look() == 2 ? 0.3f : Realistic.style() ? 0.2f : 0.6f;
 			float sum = 0f;
 			// U_i = w_i L_i + tent(U_i+1) down to U_1; level 0 (half size) is added in the final pass (w0 L0 + bilinear U1):
 			// one half-size pass less, the biggest one. (2.0.1 opt) For n >= 3 also fold coarsest level (i = n - 1) straight

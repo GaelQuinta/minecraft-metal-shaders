@@ -244,6 +244,8 @@ public final class ShadeFrameUpdater {
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
 		f.thunder = level != null ? level.getThunderLevel(partial) : 0f;
+		f.rainOnCamera = level != null && f.rain > 0f && Live.f("mcopt.shade.fx.droplets", 0f, 0f, 2f) > 0f
+			&& Live.b("mcopt.shade.fx.droplets.rain", true) && level.isRainingAt(camera.blockPos);
 		f.cloudShade = mcopt.metal.shade.clouds.ShadeClouds.groundShade(); // (dark nights) as of last frame
 		f.gameTimeSeconds = ((state.gameTime % 72000L) + partial) / 20f;
 		f.partialTick = partial;
