@@ -320,7 +320,13 @@ else:
             fails.append(f'ShadeLook.java: {name} = {value}, shade_look.metal puts {look_fields[key][0]} at {look_fields[key][1]}')
 sm3 = re.search(r'\bSIZE\s*=\s*[\w.]+\s*\?\s*(\d+)\s*:\s*[\w.]+\s*\?\s*(\d+)\s*:\s*(\d+)\s*;', sl)
 sm2 = None if sm3 else re.search(r'\bSIZE\s*=\s*[\w.]+\s*\?\s*(\d+)\s*:\s*(\d+)\s*;', sl)
-if sm3:
+fixed = re.search(r'\bSIZE\s*=\s*(\d+)\s*;', sl)
+if fixed:
+    for s in ('MslShadeLookPbr', 'MslShadeLookGi', 'MslShadeLookOff'):
+        if int(fixed.group(1)) != size.get(s):
+            fails.append(f"ShadeLook.java: SIZE is {fixed.group(1)}, {s} is {size.get(s)} bytes")
+    covered.append(f'ShadeLook {nlook} offsets and all three sizes')
+elif sm3:
     for value, s, what in ((sm3.group(1), 'MslShadeLookPbr', 'with SHADE_PBR_SSR'), (sm3.group(2), 'MslShadeLookGi', 'with MCOPT_GI'), (sm3.group(3), 'MslShadeLookOff', 'without MCOPT_GI/SHADE_PBR_SSR')):
         if int(value) != size.get(s):
             fails.append(f'ShadeLook.java: SIZE {what} is {value}, shade_look.metal\'s ShadeLook is {size.get(s)} bytes')
@@ -331,7 +337,7 @@ elif sm2:
             fails.append(f'ShadeLook.java: SIZE {what} is {value}, shade_look.metal\'s ShadeLook is {size.get(s)} bytes')
     covered.append(f'ShadeLook {nlook} offsets and both sizes')
 else:
-    fails.append('ShadeLook.java: no "SIZE = ... ? ... : ..."')
+    fails.append('ShadeLook.java: no supported SIZE declaration')
 
 if VERBOSE:
     for x in skipped:

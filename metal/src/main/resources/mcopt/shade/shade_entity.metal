@@ -180,6 +180,20 @@ static inline bool shadeEntityVanilla(constant ShadeFrame &f) {
 #endif
 }
 
+#ifndef MCOPT_HAND
+// Use the available light at the silhouette. In caves, shadow alone can be 1 because the shadow map was skipped.
+static __attribute__((noinline)) float3 shadeEntityRim(float3 n, float3 p, float3 sceneLight, half shadow, half sky,
+                                                      constant ShadeFrame &f, float strength) {
+	float3 toEye = shadeEye(f.invViewProj) - p;
+	float grazing = 1.0 - saturate(dot(n, toEye) * rsqrt(max(dot(toEye, toEye), 1e-8)));
+	float fres = grazing * grazing * grazing * grazing;
+	half gate = f.flags.x == SHADE_DIM_END ? 1.0h : shadeSunGate(sky, f);
+	float3 light = f.sunColor.xyz * float(shadow * gate) + f.ambientSky.xyz * (0.35 * float(shadeSkyCurve(sky)));
+	float share = saturate(shadeLuma(max(sceneLight, 0.0)) * 6.0);
+	return light * (fres * share * strength * 0.6);
+}
+#endif
+
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
                                constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R
@@ -577,6 +591,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
+	// Apply before aerial fog so the rim fades with the entity. Particles are camera-facing quads.
+	if (L.surfaceFx.z > 0.0 && kind != SHADE_ENT_PARTICLE)
+		radiance += shadeEntityRim(n, p, radiance, shadow, sky, f, L.surfaceFx.z);
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
 #ifdef MCOPT_GI
 	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R

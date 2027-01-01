@@ -34,6 +34,11 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
+	/**
+	 * Bytes of struct ShadeLook (shade_look.metal), the same in every variant: the GI and PBR SSR slots are padding where their
+	 * code is not compiled in, so all following fields keep their offsets. The ring slot has 1536 bytes available.
+	 */
+	public static final int SIZE = 1488;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -81,9 +86,11 @@ public final class ShadeLook {
 		// sky is another mod's (ForeignSky), z the air's fog colour for it off screen (three sRGB bytes)
 		WATER_SKY = 1424,
 		// (#193) Held light codes and GI bits.
-		HAND_GLOW = 1440;
-	/** Bytes of ShadeLook in all variants, including GI and SSR padding. The slot ends at ShadeBindings.METEOR_OFFSET. */
-	public static final int SIZE = HAND_GLOW + 16;
+		HAND_GLOW = 1440,
+		// (#142/#185) x specular occlusion with valid AO history, y snow scattering, z entity rim
+		SURFACE_FX = 1456,
+		// (#185) x galaxy brightness, y extra fog at island height, z volumetric fog under the islands
+		END_FX = 1472;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -902,6 +909,12 @@ public final class ShadeLook {
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
 		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), ForeignSky.now() ? 1f : 0f, ForeignSky.now() ? ForeignSky.fog() : 0f, 0f);
 		put4(b, HAND_GLOW, handGlowRight, handGlowLeft, 0f, 0f);
+		// ShadeAo.begin publishes x after validating the previous frame. Clear it on every ring slot reuse.
+		put4(b, SURFACE_FX, 0f, Live.f("mcopt.shade.snowGlow", 0f, 0f, 3f), Live.f("mcopt.shade.entityRim", 0f, 0f, 2f), 0f);
+		if (f.dimension == ShadeFrame.DIM_END) {
+			put4(b, END_FX, Live.f("mcopt.shade.endGalaxies", 0f, 0f, 2f), Live.f("mcopt.shade.dims.endFog", 0f, 0f, 2f),
+				Live.f("mcopt.shade.endVoid", 0f, 0f, 2f), 0f);
+		} else put4(b, END_FX, 0f, 0f, 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

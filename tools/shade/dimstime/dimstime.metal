@@ -7,7 +7,7 @@ fragment half4 t_aurora(ShadeFsOut in [[stage_in]], constant ShadeFrame &f [[buf
 }
 fragment half4 t_endsky(ShadeFsOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]], texture2d<half> mw [[texture(0)]]) {
 	float3 dir = normalize(float3(in.uv.x - 0.5, in.uv.y - 0.5, 0.7));
-	return half4(half3(shadeEndSky(dir, f, L, mw, 0.0004)), 1.0h);
+	return half4(half3(shadeEndSky(dir, f, L, mw, 0.0004, in.position.xy)), 1.0h);
 }
 fragment half4 t_netherfog(ShadeFsOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]], texture2d<half> mw [[texture(0)]]) {
 	float3 wp = float3(in.uv.x - 0.5, in.uv.y - 0.6, 1.0) * 80.0;

@@ -7,6 +7,11 @@ off by default and read at startup (`ShadeSelfLit.SQUID_ON`). Off, its code is n
 lanes are not packed, `ShadeGlowSquidMixin` leaves the game's pipeline alone, and a glow squid is a self-lit mob like the
 others. With both keys off, nothing is marked and the entity shading is main's.
 
+## Entity rim
+
+**Lighting → Entity rim** (`mcopt.shade.entityRim`, live, 0–2, default 0) adds light at grazing angles to mobs, block
+entities and dropped items. It uses available light before aerial fog. Particles and the first-person hand skip it.
+
 ## Own colours (`mcopt.shade.selfLit`)
 
 The game has no emission for mobs. A renderer that wants its mob drawn at full brightness (allay, vex, blaze, magma

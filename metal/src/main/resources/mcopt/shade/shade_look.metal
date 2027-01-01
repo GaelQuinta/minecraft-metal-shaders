@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1456 B = ShadeLook.SIZE in every variant)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1488 B = ShadeLook.SIZE in every variant)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -157,8 +157,10 @@ struct ShadeLook {
 	// shader's, z the air's fog colour for it off screen (three sRGB bytes, r + 256 g + 65536 b)
 	float4 waterSky;       // 1424
 	float4 handGlow;       // 1440 xy held lamps, right and left. x also carries the traced-light flags. zw unused.
+	float4 surfaceFx;      // 1456 x specular occlusion (ShadeAo.begin), y snow glow, z entity rim, w reserved
+	float4 endFx;          // 1472 x galaxies, y layered fog at island height, z volumetric void, w reserved
 };
-static_assert(sizeof(ShadeLook) == 1456, "Keep ShadeLook.SIZE and the probe buffers in sync");
+static_assert(sizeof(ShadeLook) == 1488, "Keep ShadeLook.SIZE and the probe buffers in sync");
 
 // ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.

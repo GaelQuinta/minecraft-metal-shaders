@@ -526,6 +526,11 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 	return hue * (edge * near * gate * lightK * strength * 0.30);
 }
 
+// Lagarde & de Rousiers (2014). Use the same visibility the diffuse term accepted from CORTAO.
+static inline float shadeSpecularVisibility(float nv, float rough, float visibility) {
+	return saturate(pow(nv + visibility, exp2(-16.0 * rough - 1.0)) - 1.0 + visibility);
+}
+
 #ifdef SHADE_AO
 // Both opaque meshes use exactly the same history, depth rejection and lighting weights.
 struct ShadeAoLight {
@@ -584,6 +589,23 @@ static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, const
 }
 #endif
 
+static inline half shadeSunGate(half sky, constant ShadeFrame &f) {
+	return f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+}
+
+// Light scattered back by accumulated snow at grazing angles and through it on the far side of a drift.
+static __attribute__((noinline)) float3 shadeSnowGlow(half3 albedo, half3 n, half snow, half shadow, half sky,
+                                                     constant ShadeFrame &f, float strength) {
+	float nl = dot(float3(n), f.lightDirWorld.xyz);
+	float wrap = saturate((nl + 0.35) / 1.35) - saturate(nl);
+	float through = saturate(-nl);
+	float3 sun = f.sunColor.xyz * float(shadow * shadeSunGate(sky, f));
+	float3 cool = float3(0.40, 0.70, 1.00);
+	float3 glow = sun * (0.55 * wrap) + sun * (0.45 * through) * mix(float3(1.0), cool, saturate(through * 1.5));
+	glow += f.ambientSky.xyz * (0.25 * through * cool * float(shadeSkyCurve(sky)));
+	return glow * (float(snow) * strength * float3(albedo));
+}
+
 // (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
 //
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
@@ -609,7 +631,7 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl) // (1.1) user0.z: leaves' light through them
 		: shadeSunShape(nl, L.fantasy.x); // (fantasy: a soft terminator; 0 = the same max(N.L, 0) as before)
-	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+	half gate = shadeSunGate(sky, f);
 	half3 sun = half3(f.sunColor.xyz);
 	half3 direct = sun * (ndl * shadow * gate);
 	float2 axis = shadeSkyAxis(f);
@@ -740,7 +762,7 @@ static half3 shadeLit2Direct(half3 n, half sky, half shadow, bool thin, bool fol
 	half ndl = thin ? half(0.3) + half(0.5) * abs(nl)
 		: foliage ? half(0.25) + half(0.75) * saturate(nl) + half(0.5 * L.user0.z) * saturate(-nl)
 		: shadeSunShape(nl, L.fantasy.x); // (fantasy: the same soft terminator as shadeLit2)
-	half gate = f.flags.z != 0 ? smoothstep(half(0.3), half(0.8), sky) : sky * sky * sky * sky;
+	half gate = shadeSunGate(sky, f);
 	half3 direct = half3(f.sunColor.xyz) * (ndl * shadow * gate);
 	if (SHADE_CAMERA_UNDERWATER(f)) direct *= half3(0.22h, 0.5h, 0.62h);
 	return direct * (half(1.0) - half(0.06) * abs(n.x) * (half(1.0) - abs(n.y)));
