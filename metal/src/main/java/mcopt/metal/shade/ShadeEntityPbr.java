@@ -6,7 +6,6 @@ package mcopt.metal.shade;
 
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.renderpearl.api.textures.GpuTexture;
-import com.mojang.renderpearl.api.textures.GpuTextureView;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -55,17 +54,18 @@ public final class ShadeEntityPbr {
 	static void reset() {
 		for (long t : OWNED) ShadeNative.textureRelease(t);
 		OWNED.clear();
+		for (long t : CONFIGS.values()) ShadeNative.textureRelease(t);
+		CONFIGS.clear();
 		blockEmissive = 0;
 		CACHE.clear();
 		BY_NAME.clear();
 	}
 
 	/** The four textures for fragment slots 40..43: normals, specular, emissive, settings. */
-	public static long[] maps(GpuTextureView view) {
+	public static long[] maps(GpuTexture texture) {
 		if (dummy == 0) dummy = texel(0);
 		Maps m = NONE;
 		if (ShadePbr.enabled()) {
-			GpuTexture texture = view.texture();
 			m = CACHE.get(texture);
 			if (m == null) {
 				m = find(texture);
@@ -76,7 +76,7 @@ public final class ShadeEntityPbr {
 		long n = m.normal, s = m.specular;
 		int flags = (n != 0 ? 1 : 0) | (s != 0 ? 2 : 0) | (m.emissive != 0 ? 4 : 0)
 			| (Live.b("mcopt.shade.pbr.flipY", false) ? 8 : 0);
-		if ((flags & 7) == 0) flags = 0;
+		if ((flags & 7) == 0) return new long[] {dummy, dummy, dummy, dummy};
 		int emission = byteOf("emission");
 		if (m.mob) {
 			// Entity Texture Features draws a texture's _e layer itself (on the animated model, with Fresh Animations):

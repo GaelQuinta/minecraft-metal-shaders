@@ -21,6 +21,10 @@
 #ifndef MCOPT_SHADE_ENTITY
 #define MCOPT_SHADE_ENTITY
 
+#if defined(MCOPT_HAND_SCENE) && !defined(MCOPT_HAND)
+#define MCOPT_HAND
+#endif
+
 #define SHADE_ENT_ENTITY 0    // mobs, players, block entities, armour, items: real vertex normals
 #define SHADE_ENT_BLOCK 1     // moving / falling blocks (no normal attribute: flat normal from the position's derivatives)
 #define SHADE_ENT_PARTICLE 2  // particles (camera-facing quads: lit as thin two-sided surfaces)
@@ -66,7 +70,7 @@ static inline float shadeEntGgx(float3 n, float3 v, float3 l, float alpha) { // 
 #endif
 
 // The hand's model-view matrix: its vertex positions and normals are not necessarily in view space, this takes them there.
-#ifdef MCOPT_HAND
+#if defined(MCOPT_HAND) && defined(SHADE_ENT_PBR)
 #define SHADE_ENT_HAND_PARAMS , float4x4 handMV
 #else
 #define SHADE_ENT_HAND_PARAMS
@@ -167,34 +171,43 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 #define SHADE_ENT_GI_PARAMS
 #endif
 #endif
+// Vanilla already includes combined glint. Add it back only when replacing the game's shading.
+static inline bool shadeEntityVanilla(constant ShadeFrame &f) {
+#ifdef MCOPT_HAND
+	return f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT);
+#else
+	return (f.flags.x != SHADE_DIM_OVERWORLD && !shadeDimsLit(f)) || shadeDev(f, SHADE_DEV_FLAT_LIGHT);
+#endif
+}
+
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R
+                               SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_PBR_PARAMS SHADE_ENT_HAND_PARAMS
 #ifdef MCOPT_GI
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_PBR_PARAMS SHADE_ENT_HAND_PARAMS SHADE_ENT_GI_PARAMS
+                               SHADE_ENT_GI_PARAMS
 #ifdef MCOPT_GI_ENTITY
                                , thread ShadeEntityGi &gi
 #endif
-                               ) {
-#else
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_PBR_PARAMS SHADE_ENT_HAND_PARAMS) {
 #endif
+                               ) {
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 #ifdef SHADE_ENT_PBR
 	float2 du = dfdx(uvSize.xy), dv = dfdy(uvSize.xy);
 #endif
 #ifdef MCOPT_HAND_SCENE
-	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	if (shadeEntityVanilla(f)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
 	const bool dimsLit = false;
 #elif defined(MCOPT_HAND)
-	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return vanilla;
+	if (shadeEntityVanilla(f)) return vanilla;
 	const bool dimsLit = false;
 #else
 	// Nether / End: the game's colour, unless the dims module (M3 skydims) lights the terrain there per pixel: then entities
 	// and particles take the same light (shadeLitDims) and the final pass fogs them (else they read as dark, unfogged specks
 	// over the dimension's lit haze)
 	bool dimsLit = f.flags.x != SHADE_DIM_OVERWORLD && shadeDimsLit(f);
-	if ((f.flags.x != SHADE_DIM_OVERWORLD && !dimsLit) || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	if (shadeEntityVanilla(f)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
 #endif
 	float3 n;
 	bool thin = kind == SHADE_ENT_PARTICLE;
@@ -290,7 +303,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	float weight = 0;
 	float3 replaced = 0;
 	float transmission = 1;
+#ifdef SHADE_ENT_PBR
 	half3 giScale = half3(1.0h); // what the maps take from the albedo the traced light multiplies
+#endif
 	if (L.giControl.x > .5 && L.giControl.z > .5 && (f.flags.x == SHADE_DIM_OVERWORLD || dimsLit)
 			&& debug == 0 && shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - L.giScene.xyz, edge = min(local, L.giScene.w - local);
@@ -546,15 +561,20 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		selfGlow *= 1.0 / max(selfAlpha, 0.05); // (blended over what is behind: the glow is not thinned with the body)
 	}
 #endif
-	radiance += selfGlow;
 #ifdef SHADE_ENT_PBR
-	if (maps != 0) { // glowing texels in their own colours: a white lamp of the torch's luminance, not the torch's amber
-		float lamp = shadeLuma(f.ambientBlock.xyz) * 4.0 * (cfg.b * 2.0);
-		radiance += max(float3(albedo) * mapS.a, emissive) * lamp;
-	}
+	// An emissive pack texel owns its glow, even at zero gain. Use the held-lamp or mob fallback elsewhere.
+	float3 packGlow = max(float3(albedo) * mapS.a, emissive);
+	if (any(packGlow > 0.0)) {
+		radiance += packGlow * (shadeLuma(f.ambientBlock.xyz) * 4.0 * (cfg.b * 2.0));
+	} else
 #endif
+	{
+		radiance += selfGlow;
 #ifdef MCOPT_HAND
-	if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f); // (mcopt.shade.handGlow)
+		if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f);
+#endif
+	}
+#ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
@@ -571,7 +591,10 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	#ifdef MCOPT_GI_ENTITY
 	if (weight > 0.0 && dot(n, n) > .5) {
 		float3 viewTransmission = transmission * shadeFogTransmission(vanillaFog * f.fogColor.a, f);
-		gi.material = half4(half3(float3(albedo * giScale) * viewTransmission), giPackEntityNormal(n));
+#ifdef SHADE_ENT_PBR
+		albedo *= giScale;
+#endif
+		gi.material = half4(half3(float3(albedo) * viewTransmission), giPackEntityNormal(n));
 		gi.depth = frag.z;
 		gi.replaced = half4(half3(clamp(replaced * (ex * viewTransmission), -60000.0, 60000.0)), half(weight));
 	}

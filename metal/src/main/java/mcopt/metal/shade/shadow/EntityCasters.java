@@ -37,17 +37,24 @@ public final class EntityCasters {
 		&& Boolean.parseBoolean(System.getProperty("mcopt.shade.entityShadows", "true"));
 
 	/** Pipelines that cast, with their alpha cutoff (the game's own: 0.1 for cutouts; 0.5 for translucent ones). */
-	static final Map<String, Float> CASTERS = Map.ofEntries(
+	static final Map<String, Float> CASTERS = withPbrCasters(Map.ofEntries(
 		Map.entry("minecraft:pipeline/entity_solid", 0.1f), Map.entry("minecraft:pipeline/entity_solid_offset_forward", 0.1f),
 		Map.entry("minecraft:pipeline/entity_solid_glint", 0.1f),
 		Map.entry("minecraft:pipeline/entity_cutout", 0.1f), Map.entry("minecraft:pipeline/entity_cutout_cull", 0.1f),
 		Map.entry("minecraft:pipeline/entity_cutout_z_offset", 0.1f), Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0.1f),
 		Map.entry("minecraft:pipeline/entity_translucent", 0.5f), Map.entry("minecraft:pipeline/entity_translucent_cull", 0.5f),
-		Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull", 0.1f), Map.entry("shouldersurfing:pipeline/armor_translucent_no_cull_glint", 0.1f),
 		Map.entry("minecraft:pipeline/armor_cutout_no_cull", 0.1f), Map.entry("minecraft:pipeline/armor_cutout_no_cull_glint", 0.1f),
 		Map.entry("minecraft:pipeline/item_cutout", 0.1f), Map.entry("minecraft:pipeline/item_translucent", 0.5f),
 		Map.entry("minecraft:pipeline/item_translucent_glint", 0.5f),
-		Map.entry("minecraft:pipeline/solid_block", 0.1f), Map.entry("minecraft:pipeline/cutout_block", 0.5f));
+		Map.entry("minecraft:pipeline/solid_block", 0.1f), Map.entry("minecraft:pipeline/cutout_block", 0.5f)));
+
+	private static Map<String, Float> withPbrCasters(Map<String, Float> base) {
+		if (!mcopt.metal.shade.ShadeEntity.PBR) return base;
+		var casters = new java.util.HashMap<>(base);
+		casters.put("shouldersurfing:pipeline/armor_translucent_no_cull", 0.1f);
+		casters.put("shouldersurfing:pipeline/armor_translucent_no_cull_glint", 0.1f);
+		return Map.copyOf(casters);
+	}
 
 	private static long shadow;
 	private static int recorded, dropped;

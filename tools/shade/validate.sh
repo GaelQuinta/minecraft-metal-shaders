@@ -22,7 +22,14 @@ CP="$METAL/build/classes/java/main:$METAL/src/main/resources:$(find ~/.gradle/ca
 "${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java" "$HERE/EntityVariants.java"
 # VALIDATE_PROPS="-Dx=y ...": more switches for the dump (e.g. a startup-only shader variant under test)
 "${JAVA_BIN}java" -Dmcopt.shade=true -Dmcopt.shade.glossy=true $VALIDATE_PROPS -cp "$OUT/classes:$CP" ShadeMslDump "$OUT/variants"  # opt-in features on: the widest variant
-"${JAVA_BIN}java" -Dmcopt.shade=true $VALIDATE_PROPS -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
+# Exercise hand, guide, glint and particle variants even when no game dump is available.
+for pbr in false true; do
+	for gi in false true; do
+		"${JAVA_BIN}java" $VALIDATE_PROPS -Dmcopt.shade=true -Dmcopt.shade.entityPbr=$pbr -Dmcopt.shade.pbr.ssr=true \
+			-Dmcopt.shade.experimental=$gi -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
+	done
+done
+"${JAVA_BIN}java" -Dmcopt.shade=false -Dmcopt.shade.entityPbr=true -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
 cp "$HERE"/gen_*.fs.metal "$OUT/"
 cd "$OUT"
 fail=0

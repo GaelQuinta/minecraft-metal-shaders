@@ -61,7 +61,7 @@ public final class ShadePbr {
 	// so every eligible pixel marches its own ray through the previous frame's depth.
 	static final boolean SSR = ShadeConfig.HDR && ShadeConfig.flag("mcopt.shade.pbr.ssr", false);
 	/** SSR on the first-person hand and held items (only with SSR itself on). Read at startup. */
-	static final boolean SSR_HAND = ShadeConfig.HDR && ShadeConfig.flag("mcopt.shade.pbr.ssrHand", true);
+	static final boolean SSR_HAND = SSR && ShadeEntity.PBR && ShadeConfig.flag("mcopt.shade.pbr.ssrHand", true);
 	private static final boolean SSR_BILATERAL = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.pbr.ssrBilateral", "true").trim());
 	/** March steps per ray plus 3 bisection steps per crossing. */
 	private static final int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
@@ -116,9 +116,10 @@ public final class ShadePbr {
 	public static void atlasUploaded(TextureAtlas atlas) {
 		if (!Shade.ENABLED) return;
 		boolean blocks = atlas.location().getPath().endsWith("atlas/blocks.png");
+		if (!blocks && (!ShadeEntity.PBR || atlas.location().getPath().contains("gui") || atlas.location().getPath().contains("particle"))) return;
 		AtlasDoubleAtlasAccess a = (AtlasDoubleAtlasAccess) atlas;
 		// A stitch means a resource (re)load: the entity module's maps are rebuilt from the new packs on first use.
-		ShadeEntityPbr.reset();
+		if (ShadeEntity.PBR) ShadeEntityPbr.reset();
 		if (!blocks) { // items, chests, shulker boxes, beds, signs...: their layouts, for the maps of what entities draw
 			List<Sprite> list = new ArrayList<>();
 			for (var s : a.mcopt$adSprites()) list.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
