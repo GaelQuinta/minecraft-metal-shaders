@@ -136,9 +136,11 @@ public final class ShadeWater {
 	 */
 	public static final boolean SSR_EXACT = Boolean.parseBoolean(System.getProperty("mcopt.shade.water.ssrExact", "true"));
 	private static final float SSR_EXACT_THICK = Math.clamp(floatProperty("mcopt.shade.water.ssrExactThick", 2f), 0.1f, 64f);
-	// The default hierarchical tracer has its own loop. The explicit developer override still takes precedence.
-	private static int exactBudget(int steps) {
-		return Math.clamp(Integer.getInteger("mcopt.shade.water.ssrExactBudget", steps), 1, 160);
+	// All presets retain the original 32 intervals. An explicit reflection slider applies to both tracers.
+	public static int SSR_EXACT_BUDGET = exactBudget(Integer.getInteger("mcopt.shade.ssrSteps") == null ? 32 : SSR_STEPS);
+
+	public static int exactBudget(int fallback) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.water.ssrExactBudget", fallback), 1, 160);
 	}
 	/**
 	 * 1.2.7 candidate 9 (Gael: particles mirrored as streaks from under water) {@code mcopt.shade.water.ssrThin} (true): a thing under
@@ -415,14 +417,14 @@ public final class ShadeWater {
 
 	/** The MSL that goes after shade_common.metal in front of the translucent terrain fragment: flag defines + water.metal. */
 	public static String prelude() {
-		return prelude(SSR_STEPS, SSR_QUAD, BAKE_SIZE);
+		return prelude(SSR_STEPS, SSR_QUAD, BAKE_SIZE, SSR_EXACT_BUDGET);
 	}
 
-	public static String prelude(int steps, boolean quad, int bakeSize) {
+	public static String prelude(int steps, boolean quad, int bakeSize, int exactBudget) {
 		StringBuilder b = new StringBuilder("#define SHADE_WATER 1\n");
 		if (SSR) b.append("#define SHADE_SSR 1\n");
 		if (quad) b.append("#define SHADE_SSR_QUAD 1\n");
-		if (SSR_EXACT) b.append("#define SHADE_SSR_HIER 1\n#define SHADE_SSRH_THICK ").append(SSR_EXACT_THICK).append("\n#define SHADE_SSRH_BUDGET ").append(exactBudget(steps)).append('\n');
+		if (SSR_EXACT) b.append("#define SHADE_SSR_HIER 1\n#define SHADE_SSRH_THICK ").append(SSR_EXACT_THICK).append("\n#define SHADE_SSRH_BUDGET ").append(exactBudget).append('\n');
 		// (candidate 9, Gael 2026-11-10) small things get no thickness (particles mirrored as streaks)
 		if (SSR_EXACT && SSR_THIN) b.append("#define SHADE_SSRH_THIN 1\n");
 		// (candidate 8) the quad searches together, each pixel finds its own hit (false: one shared hit, re-aimed per pixel)
@@ -537,8 +539,9 @@ public final class ShadeWater {
 		return library();
 	}
 
-	public static void reload(int steps, boolean quad, int bakeSize) {
+	public static void reload(int steps, boolean quad, int bakeSize, int exactBudget) {
 		SSR_STEPS = steps;
+		SSR_EXACT_BUDGET = exactBudget;
 		SSR_QUAD = quad;
 		if (bakeSize == BAKE_SIZE) return;
 		BAKE_SIZE = bakeSize;

@@ -14,7 +14,7 @@ typedef struct {
 	int colorCount;
 	int cutout;
 	id<MTLRenderPipelineState> pso;
-	id<MTLLibrary> stageLibrary; // borrowed, ShadeTerrain keeps each quality variant for the session
+	id<MTLLibrary> stageLibrary; // borrowed until mco_shade_quality clears the shaded layouts
 	int shadeFs;  // mcopt-shade: the shade fragment library's key this state was built with, -1 own's own stages
 	bool waterGi;
 	bool waterReflect; // (the traced water mirror's variant: constant 44, only while mcopt.shade.ptgi.test.reflections runs)
@@ -371,8 +371,8 @@ id<MTLLibrary> mco_library(Own *w) {
 	return w->library;
 }
 
-// mcopt-shade (ShadeTerrain.frame, every frame): the shaded fragment stage's libraries (not retained: Java keeps them for the
-// session) and their variant key; pipeline states are cached per key (ShadeLean: a lean variant changes the stage).
+// mcopt-shade (ShadeTerrain.frame, every frame): the shaded fragment stage's libraries (borrowed until the
+// next quality change) and their variant key; pipeline states are cached per key (ShadeLean: a lean variant changes the stage).
 // mcopt-shade: the shaded pipelines ownPipeline has built so far and the milliseconds they took (render thread), into out[2].
 void mco_shade_built(Own *w, double *out) {
 	out[0] = w->shadeBuilt[0];
@@ -872,6 +872,36 @@ typedef struct { int colorCount; MTLPixelFormat colors[MAX_COLORS]; MTLPixelForm
 static struct { OwnWarmKey key; atomic_int state; id<MTLRenderPipelineState> pso; } ownWarm[OWN_WARM_MAX]; // state: 0 none, 1 building, 2 built (pso nil: failed)
 static int ownWarmCount;
 static os_unfair_lock ownWarmLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t ownWarmGeneration;
+static id wpreLib, cpreLib; // borrowed, only for the depth pre-pass availability tests on the render thread
+
+// Render thread, between frames. Functions and pipeline keys include library addresses, which Metal can reuse
+// after release. Clear those keys before ShadeTerrain drops its references. In-flight compilers retain their library.
+void mco_shade_quality(Own *w) {
+	if (!w || !w->shade) return;
+	w->shadeLib[0] = w->shadeLib[1] = nil;
+	wpreLib = cpreLib = nil;
+	@autoreleasepool {
+		for (NSString *key in w->functions.allKeys)
+			if ([key containsString:@" lib"]) [w->functions removeObjectForKey:key];
+	}
+	int keep = 0;
+	for (int i = 0; i < w->layoutCount; i++) {
+		OwnLayout *layout = &w->layouts[i];
+		if (layout->stageLibrary) [layout->pso release];
+		else w->layouts[keep++] = *layout;
+	}
+	w->layoutCount = keep;
+	os_unfair_lock_lock(&ownWarmLock);
+	ownWarmGeneration++;
+	for (int i = 0; i < ownWarmCount; i++) {
+		[ownWarm[i].pso release];
+		ownWarm[i].pso = nil;
+	}
+	ownWarmCount = 0;
+	os_unfair_lock_unlock(&ownWarmLock);
+}
+
 static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlags, bool capture, id<MTLRenderPipelineState> *built) {
 	*built = nil;
 	OwnWarmKey k;
@@ -897,6 +927,7 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 		os_unfair_lock_unlock(&ownWarmLock);
 		return true; // No worker owns this key. Leave *built nil for the normal compile.
 	}
+	uint64_t generation = ownWarmGeneration;
 	int state = atomic_load(&ownWarm[slot].state);
 	if (state == 0) atomic_store(&ownWarm[slot].state, 1);
 	os_unfair_lock_unlock(&ownWarmLock);
@@ -940,8 +971,14 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 			[fs release];
 		}
 		[lib release];
-		ownWarm[slot].pso = pso; // (kept for the life of the process, as the layouts' own)
-		atomic_store(&ownWarm[slot].state, 2);
+		os_unfair_lock_lock(&ownWarmLock);
+		if (generation == ownWarmGeneration) {
+			ownWarm[slot].pso = pso;
+			atomic_store(&ownWarm[slot].state, 2);
+		} else {
+			[pso release]; // a new quality can already be using this slot
+		}
+		os_unfair_lock_unlock(&ownWarmLock);
 	});
 	return false;
 }
@@ -1370,7 +1407,6 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 		// the water's depth pre-pass: only with this frame's shaded translucent stage, built with the water module (a library without
 		// shade_own_wpre_fs, or none for this target: no pre-pass, the colour draws are then as they were). It only spares work, so
 		// a pipeline that can't be made is no error either: said once, and the layer is drawn without it until the library changes.
-		static id wpreLib;
 		static int wpreKey, wpreHas;
 		int hdrT = enc->colorCount > 0 && enc->colors[0]
 			&& (enc->colors[0].pixelFormat == MTLPixelFormatRGBA16Float || enc->colors[0].pixelFormat == MTLPixelFormatRG11B10Float);
@@ -1391,7 +1427,6 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 	// (cutoutPre) the cutout's depth pre-pass: only with this frame's shaded opaque stage and a library that has shade_own_cpre_fs. A
 	// pre-pass that can't be drawn is said once and skipped, and the colour draws after it (OWN_K_CEQ) are then the plain alpha-tested
 	// cutout draws they replace, until the library changes: never a colour draw with EQUAL against no pre-pass.
-	static id cpreLib;
 	static int cpreKey, cpreHas;
 	if (cutout & (OWN_K_CPRE | OWN_K_CEQ)) {
 		if (cpreLib != w->shadeLib[0] || cpreKey != w->shadeKey) {
@@ -1403,7 +1438,7 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 			&& (enc->colors[0].pixelFormat == MTLPixelFormatRGBA16Float || enc->colors[0].pixelFormat == MTLPixelFormatRG11B10Float);
 		// (four: the path tracer's capture; a fifth R8 is the TAA's particle mask)
 		int guides = enc->colorCount == 4 || (enc->colorCount == 5 && enc->colors[4] && enc->colors[4].pixelFormat == MTLPixelFormatR8Unorm);
-		int usable = cpreHas && (cutout & 15) == 1 && guides && hdrT == w->shadeHdrLib;
+		int usable = w->shadeLib[0] && cpreHas && (cutout & 15) == 1 && guides && hdrT == w->shadeHdrLib;
 		if ((cutout & OWN_K_CPRE) && usable && !ownPipeline(w, enc, cutout, err, errCap)) {
 			fprintf(stderr, "mcopt-own: no pipeline for the cutout's depth pre-pass (%s): cutout is drawn alpha-tested\n", err && errCap > 0 ? err : "");
 			if (err && errCap > 0) err[0] = 0;

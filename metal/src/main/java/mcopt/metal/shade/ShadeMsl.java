@@ -212,7 +212,7 @@ public final class ShadeMsl {
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
 			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent, quality.tier())
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude(quality.steps(), quality.quad(), quality.bakeSize()) : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude(quality.steps(), quality.quad(), quality.bakeSize(), quality.exactBudget()) : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**
@@ -416,7 +416,13 @@ public final class ShadeMsl {
 
 	public static boolean particleFormats(int[] formats) {
 		return (formats.length == 2 || formats.length == 5 && ShadeExperimental.PTGI && ShadePixelGi.captureFormats(formats))
-			&& formats[formats.length - 1] == ShadeRender.R8 && (formats[0] & ~LEAN_MASK) == ShadeConfig.HDR_FORMAT;
+			&& formats[formats.length - 1] == ShadeRender.R8 && hdrFormat(formats[0]);
+	}
+
+	// A queued pipeline may still target the previous preset's format after Apply.
+	private static boolean hdrFormat(int tagged) {
+		int format = tagged & ~LEAN_MASK;
+		return format == ShadeRender.RGBA16F || format == ShadeRender.RG11B10F;
 	}
 
 	private static final String PARTICLE_OUTPUT = "// mcopt: particle coverage\n";
@@ -448,8 +454,7 @@ public final class ShadeMsl {
 	/** Whether colorFormats are an HDR world target's (scene, optional guides and particle mask). */
 	static boolean hdrTarget(int[] colorFormats) {
 		if (colorFormats.length != 1 && !particleFormats(colorFormats) && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
-		int f = colorFormats[0] & ~LEAN_MASK;
-		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
+		return hdrFormat(colorFormats[0]);
 	}
 
 	/** MetalShaderRegistry's format adapter for the HDR world target (see the class comment). */

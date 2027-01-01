@@ -304,7 +304,7 @@ public final class ShadeSettings {
 		changes.putAll(draft);
 		boolean quality = deferred.containsKey(PRESET) || deferred.containsKey("mcopt.shade.shadowRes")
 			|| deferred.containsKey("mcopt.shade.ssrSteps") || deferred.containsKey("mcopt.shade.ssrQuad");
-		if (quality) {
+		if (quality && Shade.ENABLED) {
 			if (!ShadeQuality.apply(menuTier(), () -> write(gameDir, changes))) return false;
 		} else {
 			if (!write(gameDir, changes)) return false;

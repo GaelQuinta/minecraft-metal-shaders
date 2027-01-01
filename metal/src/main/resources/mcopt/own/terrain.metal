@@ -2724,7 +2724,9 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS
 #endif
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
 	float4 vc = getColor(in);
+#ifdef MCOPT_SHADE
 	vc.a = min(vc.a, 1.0f); // (above 1: a sway marker, own_vs F_SWAY)
+#endif
 	float4 color = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize))
 		* vc;
 #ifdef MCOPT_SHADE
@@ -2836,9 +2838,12 @@ fragment float4 own_fs_flat(VOut in [[stage_in]]) {
 fragment void own_fs_alpha(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS_GLOBALS)]], constant Terrain &t [[buffer(OWN_FS_TERRAIN)]], constant Fog &fog [[buffer(OWN_FS_FOG)]],
 	texture2d<float> atlas [[texture(OWN_FS_ATLAS)]], sampler atlasSampler [[sampler(14)]]) {
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
-	// (the vertex alpha above 1 is a sway marker, own_vs F_SWAY: the vertex colour's own alpha is 1 there)
+	float vertexAlpha = getColor(in).a;
+#ifdef MCOPT_SHADE
+	vertexAlpha = min(vertexAlpha, 1.0f); // above 1 is a sway marker, own_vs F_SWAY
+#endif
 	float a = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize)).a
-		* min(getColor(in).a, 1.0f);
+		* vertexAlpha;
 	if (F_RICH) a = mix(fog.FogColor.a * a, a, in.chunkVisibility);
 	if (a < CUTOUT_LIMIT) discard_fragment();
 }

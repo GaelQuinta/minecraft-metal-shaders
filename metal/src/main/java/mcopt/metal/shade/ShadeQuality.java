@@ -13,12 +13,12 @@ import mcopt.metal.shade.water.ShadeWater;
 import mcopt.metal.shade.weather.ShadeWeather;
 
 /** Immutable terrain specialization shared by the render thread and background compilers. */
-public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize) {
+public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize, int exactBudget) {
 	private static final ShadeQuality[] OPAQUE = {
-		new ShadeQuality(0, 0, false, 0), new ShadeQuality(1, 0, false, 0),
-		new ShadeQuality(2, 0, false, 0), new ShadeQuality(3, 0, false, 0)
+		new ShadeQuality(0, 0, false, 0, 0), new ShadeQuality(1, 0, false, 0, 0),
+		new ShadeQuality(2, 0, false, 0, 0), new ShadeQuality(3, 0, false, 0, 0)
 	};
-	private static volatile ShadeQuality active = new ShadeQuality(Shade.TIER, ShadeWater.SSR_STEPS, ShadeWater.SSR_QUAD, ShadeWater.BAKE_SIZE);
+	private static volatile ShadeQuality active = new ShadeQuality(Shade.TIER, ShadeWater.SSR_STEPS, ShadeWater.SSR_QUAD, ShadeWater.BAKE_SIZE, ShadeWater.SSR_EXACT_BUDGET);
 
 	public static ShadeQuality current() {
 		return active;
@@ -30,17 +30,18 @@ public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize) {
 
 	static ShadeQuality requested(int tier) {
 		int steps = new int[] {16, 24, 24, 32}[tier];
+		int budget = 32;
 		String override = ShadeSettings.value("mcopt.shade.ssrSteps");
 		if (override != null) {
 			try {
-				steps = Math.clamp(Integer.decode(override), 4, 64);
+				budget = steps = Math.clamp(Integer.decode(override), 4, 64);
 			} catch (NumberFormatException ignored) {
 				// Same fallback as Integer.getInteger at launch.
 			}
 		}
 		String quad = ShadeSettings.value("mcopt.shade.ssrQuad");
 		int bake = Integer.getInteger("mcopt.shade.waterBakeSize", tier >= 2 ? 1024 : 512);
-		return new ShadeQuality(tier, steps, quad == null ? tier < 3 : Boolean.parseBoolean(quad), bake >= 1024 ? 1024 : 512);
+		return new ShadeQuality(tier, steps, quad == null ? tier < 3 : Boolean.parseBoolean(quad), bake >= 1024 ? 1024 : 512, ShadeWater.exactBudget(budget));
 	}
 
 	/** Called by the menu between frames. Stage resources before committing the file. */
@@ -49,7 +50,8 @@ public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize) {
 		int res = ShadowConfig.resolution(tier, ShadeSettings.value("mcopt.shade.shadowRes"));
 		int tint = ShadeWeather.colorShadowRes(tier);
 		boolean preset = tier != Shade.TIER;
-		boolean terrain = !next.equals(active);
+		ShadeQuality previous = active;
+		boolean terrain = !next.equals(previous);
 		boolean shadows = res != ShadowConfig.RES || tint != ShadeWeather.COLOR_SHADOW_RES;
 		try (var format = new ShadePost.FormatChange(ShadeConfig.hdrFormat(tier))) {
 			if (terrain) ShadeTerrain.prepare(next);
@@ -68,7 +70,7 @@ public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize) {
 				DynLights.reloadPreset(tier);
 			}
 			if (terrain) {
-				ShadeWater.reload(next.steps, next.quad, next.bakeSize);
+				ShadeWater.reload(next.steps, next.quad, next.bakeSize, next.exactBudget);
 				active = next;
 			}
 			if (terrain || shadows) {
@@ -80,6 +82,9 @@ public record ShadeQuality(int tier, int steps, boolean quad, int bakeSize) {
 		} catch (RuntimeException | LinkageError e) {
 			System.err.println("[mcopt] shade: cannot apply quality settings: " + e);
 			return false;
+		} finally {
+			// The active snapshot owns the cache, including after a failed compile, allocation or save.
+			if (terrain) ShadeTerrain.finishQuality(active != previous);
 		}
 	}
 }

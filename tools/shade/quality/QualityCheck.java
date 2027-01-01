@@ -6,6 +6,8 @@ import java.nio.file.Path;
 import mcopt.metal.shade.clouds.CloudConfig;
 import mcopt.metal.shade.shadow.ShadowConfig;
 import mcopt.metal.shade.taa.TaaConfig;
+import mcopt.metal.shade.taa.ShadeTaa;
+import mcopt.metal.shade.terrain.ShadeTerrain;
 import mcopt.metal.shade.vl.VlConfig;
 import mcopt.metal.shade.water.ShadeWater;
 
@@ -18,10 +20,78 @@ public class QualityCheck {
 		return ShadeOptions.all().stream().filter(o -> o.key.equals("mcopt.shade." + key)).findFirst().orElseThrow();
 	}
 
+	// Exercise the real library cache and the two terrain layouts without starting a client or opening a window.
+	private static void terrain(long ctx) throws Exception {
+		var create = Class.forName("mcopt.metal.own.OwnNative").getDeclaredMethod("create",
+			long.class, String.class, boolean.class, boolean.class, boolean.class);
+		create.setAccessible(true);
+		try (var source = QualityCheck.class.getResourceAsStream("/mcopt/own/terrain.metal")) {
+			String text = ShadeTerrain.prefix() + new String(source.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+			long own = (long) create.invoke(null, ctx, text, true, false, true);
+			check(own != 0, "native terrain");
+			int[] kinds = {0x40800, 0x40801, 0x40403, 0x40003}; // solid, cutout, water prepass and translucent
+			String particle = "minecraft:pipeline/opaque_particle";
+			System.setProperty("mcopt.shade.taa.particleMask", "false");
+			for (int[] formats : ShadeMsl.prewarm(particle)) check(!ShadeMsl.particleFormats(formats), "mask off");
+			ShadeTerrain.warmUp(ctx, own, false, kinds);
+			var count = ShadeTerrain.class.getDeclaredMethod("seenLayouts");
+			count.setAccessible(true);
+			check((int) count.invoke(null) == kinds.length, "only plain terrain without the mask");
+			System.clearProperty("mcopt.shade.taa.particleMask");
+			check(java.util.Arrays.stream(ShadeMsl.prewarm(particle)).anyMatch(ShadeMsl::particleFormats), "mask on");
+			var seed = ShadeTerrain.class.getDeclaredMethod("seedLayouts", int[].class);
+			seed.setAccessible(true);
+			seed.invoke(null, kinds);
+			check((int) count.invoke(null) == kinds.length * 2, "HDR and HDR/R8 for every world kind");
+		}
+	}
+
+	private static void checkTerrain() throws Exception {
+		ShadeTerrain.frame(0);
+		var cache = ShadeTerrain.class.getDeclaredField("LIBRARIES");
+		cache.setAccessible(true);
+		var libraries = (java.util.Map<?, ?>) cache.get(null);
+		// With lean variants disabled the map must only own the active opaque and water stages.
+		check(libraries.size() == 2, "stale terrain variants " + libraries.keySet());
+		for (Object library : libraries.values())
+			check((long) ((java.util.concurrent.CompletableFuture<?>) library).join() != 0, "valid stage");
+	}
+
+	private static void checkPacing() throws Exception {
+		check(Boolean.getBoolean("mcopt.metal.vsyncDirect") && Boolean.getBoolean("mcopt.metal.vsyncLimiter")
+			&& "1".equals(System.getProperty("mcopt.metal.vsyncInFlight"))
+			&& "0.96".equals(System.getProperty("mcopt.metal.vsyncMinPace")), "VSync pacing");
+		check(Boolean.getBoolean("mcopt.metal.presentFreshAcquire")
+			&& "0.55".equals(System.getProperty("mcopt.metal.paceMinRatio")), "unlocked pacing");
+		var span = Class.forName("mcopt.metal.shade.taa.DynamicResolution").getDeclaredMethod("spanWeight");
+		span.setAccessible(true);
+		check((float) span.invoke(null) == 0.75f && Live.b("mcopt.shade.drsPauseMenu", true)
+			&& TaaConfig.drsFps() == 120 && TaaConfig.SCALE >= TaaConfig.SCALE_MIN && TaaConfig.SCALE <= TaaConfig.SCALE_MAX, "DRS");
+	}
+
 	public static void main(String[] args) throws Exception {
+		Shade.init();
+		if (args.length == 1 && args[0].equals("disabled")) {
+			check(!Shade.ENABLED && !ShadeBindings.ON && !ShadeConfig.HDR && !ShadeTerrain.ON
+				&& !ShadeTaa.ON && !TaaConfig.particleMask() && !ShadeWater.ON, "disabled modules");
+			ShadeSettings.beginEdit();
+			ShadeOptions.PRESET.set(3);
+			check(ShadeSettings.applyEdit(Path.of("disabled")) && Shade.TIER == 1, "save only while disabled");
+			check(System.getProperty("mcopt.metal.vsyncDirect") == null && System.getProperty("mcopt.metal.presentQueue") == null,
+				"disabled presentation");
+			System.out.println("PASS shading disabled, settings saved without activating shaders or changing presentation");
+			return;
+		}
 		long ctx = mcopt.metal.MetalBridge.createHeadlessContext();
 		check(ShadeBindings.init(ctx) && !ShadeBindings.fallback(), "headless Metal");
 		check(ShadePost.init(), "post processing");
+		terrain(ctx);
+		checkTerrain();
+		checkPacing();
+		check(ShadeWater.SSR_EXACT_BUDGET == 32, "startup SSR budget");
+		System.setProperty("mcopt.shade.water.ssrExactBudget", "28");
+		check(ShadeQuality.requested(0).exactBudget() == 28, "explicit exact budget");
+		System.clearProperty("mcopt.shade.water.ssrExactBudget");
 		// Simulate the first world target without opening a window. The same-size path must notice format changes.
 		var resize = ShadePost.class.getDeclaredMethod("resize", int.class, int.class);
 		resize.setAccessible(true);
@@ -64,6 +134,7 @@ public class QualityCheck {
 		ShadeOptions.PRESET.set(0);
 		check(!ShadeSettings.applyEdit(file), "failed save must report failure");
 		check(Shade.TIER == 1 && hdr[0] == previous && Files.readString(file).equals(original), "failed save leaves preset and file intact");
+		checkTerrain();
 		check(ShadeSettings.applyEdit(dir), "retry");
 		check(hdr[0] != previous, "new HDR allocation");
 		previous = hdr[0];
@@ -88,14 +159,16 @@ public class QualityCheck {
 				failed.setAccessible(true);
 				check(!failed.getBoolean(null), "wave bake after resize");
 			}
-			long water = ShadeRender.library(ShadeMsl.ownFragmentSource(true, 0));
-			mcopt.metal.MetalBridge.release(water);
+			checkTerrain();
+			checkPacing();
+			check(ShadeWater.SSR_EXACT_BUDGET == 32 && ShadeMsl.ownFragmentSource(true, 0).contains("#define SHADE_SSRH_BUDGET 32\n"), "inherited SSR budget");
 			check(Shade.TIER == tier && ShadeConfig.TIER == tier && TaaConfig.PRESET.ordinal() == tier, "tier");
 			check(ShadowConfig.RES == new int[] {1536, 2048, 2048, 3072}[tier], "shadow size");
 			check(CloudConfig.steps() == new int[] {14, 20, 40, 56}[tier], "clouds");
 			check(VlConfig.STEPS == new int[] {8, 12, 16, 24}[tier], "rays");
 			check(ShadeWater.SSR_STEPS == new int[] {16, 24, 24, 32}[tier] && ShadeWater.SSR_QUAD == (tier < 3), "water preset");
 			check(ShadeConfig.HDR_FORMAT == (tier == 0 ? 92 : 115), "scene format");
+			check(ShadeMsl.particleFormats(new int[] {92, 10}) && ShadeMsl.particleFormats(new int[] {115, 10}), "queued HDR formats");
 			check(Files.readString(file).contains("mcopt.shade.preset=" + Shade.PRESET), "explicit preset");
 		}
 		ShadeQuality before = ShadeQuality.current();
@@ -104,6 +177,7 @@ public class QualityCheck {
 		quad.set(1);
 		res.set(4);
 		check(ShadeSettings.applyEdit(dir), "manual override");
+		checkTerrain();
 		check(ShadeQuality.current().opaque().equals(before.opaque()), "opaque stage reuse");
 		String src = ShadeMsl.ownFragmentSource(true, 0);
 		check(src.contains("#define SHADE_SSR_STEPS 48") && src.contains("#define SHADE_SSRH_BUDGET 48") && src.contains("#define SHADE_SSR_QUAD 1"), "water defines");
@@ -116,6 +190,8 @@ public class QualityCheck {
 		steps.reset();
 		quad.reset();
 		check(ShadeSettings.applyEdit(dir) && ShadowConfig.RES == 1536 && ShadeWater.SSR_STEPS == 16, "reset to inherited");
+		checkTerrain();
+		check(ShadeWater.SSR_EXACT_BUDGET == 32, "reset SSR budget");
 		check(!Files.readString(file).contains(res.key), "removed override");
 		ShadeSettings.beginEdit();
 		find("clouds.steps").set(30);
@@ -134,6 +210,6 @@ public class QualityCheck {
 		check(!ShadeToggle.target() && Shade.ENABLED && !Files.readString(file).contains("mcopt.shade=false"), "master switch staged");
 		ShadeSettings.cancelEdit();
 		check(ShadeToggle.target(), "master switch cancelled");
-		System.out.println("PASS preview, cancel, save failure, retry, all presets, manual overrides, reset and shader keys");
+		System.out.println("PASS preview, cancel, save failure, retry, all presets, manual overrides, reset, shader keys, bounded terrain libraries and pacing");
 	}
 }
