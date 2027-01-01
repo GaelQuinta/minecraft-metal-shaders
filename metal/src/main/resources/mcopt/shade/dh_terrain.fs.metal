@@ -265,7 +265,9 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 #else
 		float4 cd = shadeCloudsDome(r, sl, sr.cloudDome);
 #endif
-		refl = mix(skyR * cd.a + cd.rgb, scr, wS);
+		skyR = skyR * cd.a + cd.rgb;
+		if (sl.waterSky.y > 0.5) skyR = shadeForeignSky(r, sf, sl, sg.exposure.x); // (issue #216) another mod's sky, as the near water
+		refl = mix(skyR, scr, wS);
 	}
 	refl *= open;
 	float3 glint = 0.0;

@@ -45,6 +45,14 @@ static inline float shadeExposure(constant ShadeFrame &f, constant ShadeGpu &g) 
 #endif
 }
 
+// (issue #216) Another mod's sky (ShadeLook.waterSky.y) where the picture doesn't hold it, for the water: the game's fog colour at
+// the horizon to its sky colour above. Radiance before exposure.
+static inline float3 shadeForeignSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, float exposure) {
+	uint k = uint(L.waterSky.z);
+	float3 fog = float3(uint3(k, k >> 8, k >> 16) & 255u) * (1.0 / 255.0);
+	return shadeLdrToHdr(mix(fog, f.skyColor.rgb, smoothstep(0.0, 0.5, dir.y)), L) / max(exposure, 1e-6);
+}
+
 // Shaded radiance (linear, not yet exposed) -> what the target stores: pre-exposed radiance (HDR) or M1's tone-mapped sRGB.
 static inline float3 shadeOut(float3 radiance, constant ShadeFrame &f, float ex) {
 #ifdef MCOPT_HDR

@@ -85,6 +85,9 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.water.reflTop` | Ultra (`TIER >= 3`) | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. Defaults on Ultra (`+0.32 ms` on M4 Balanced 1440p over open water); live-overridable (`true`/`false`) on any preset. Read every frame. See "Reflections past the screen on Ultra" below. |
 | `mcopt.shade.water.ssrBelow` | 32 | The water below mirrored in the surface, seen from under it: at most so many samples per pixel in its short search on screen (4 to 64). 0 = the exact march, as before. All presets; only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a short search". |
 | `mcopt.shade.water.mirror` | 1 | The water below mirrored in the surface, seen from under it, read from a map of mirror images made once a frame: the short search's reflection without its two-pixel grain. 0 = the short search (`ssrBelow`; with that at 0, the exact march, this is off too). A surface at another height than the camera's water, and a current's sloped top, keep the search. Dev: 2 marks the map's parts, 3 to 6 price them (`ShadeWater.mirror`). Only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a mirror map". |
+| `mcopt.shade.water.snell` | 1 | (issue #218) Snell's window, seen from under water: 1 = the real one (48.6 degrees, a mirror around it). Lower opens it, 0 = no total reflection. Read every frame. See "Snell's window opened". |
+| `mcopt.shade.foreignSky` | true | (issue #216) With another mod's sky, the water shows that sky and the shader's clouds are not drawn. `false` = the shader's sky and clouds in the water, as before. Read every frame. See "Another mod's sky". |
+| `mcopt.shade.water.cloudsBelow` | true | (issue #216) Minecraft's own clouds (Clouds: Minecraft) in Snell's window. `false` = none there, as before. Read every frame. Same section. |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
@@ -705,6 +708,59 @@ the cave 5.39 / 5.38 / 5.38 -> 5.39 / 5.38 / 5.38.
   Whether wet ground with sky light 1 to 4 shows the sun was not looked at.
 - Far water (`dh_terrain.fs.metal`) has its own glint, and with the shadows off the shadow value says nothing anywhere.
   Neither was looked at.
+
+## Snell's window opened (2027-01-01, issue #218)
+
+From under water the world above fits in a cone of 48.6 degrees, and the surface around it is a mirror with a hard rim: right, but
+some players find it in the way. `mcopt.shade.water.snell` (Water > Snell's window, 100 % by default) moves the index
+`shadeWaterBelow` refracts with from water's 1.333 to the air's 1, in `ShadeLook.waterSky.x` (1 - the setting: a buffer of zeros is
+the real window). The rim moves out to the horizon and the Fresnel ramp inside it widens with it, so there is no step between the
+two looks. At 0 % the view goes up unbent, the sky lines up with the terrain in the scene copy (which was never bent), and only
+Schlick's ramp is left toward the horizon. The mirror's share on a flat surface (`tools/shade/belowcheck/run.sh`, M4):
+
+| Snell | 30 deg from up | 47 | 55 | 70 |
+|---|---|---|---|---|
+| 100 % | 0.021 | 0.302 | 1 | 1 |
+| 75 % | 0.021 | 0.093 | 1 | 1 |
+| 50 % | 0.021 | 0.045 | 0.192 | 1 |
+| 25 % | 0.021 | 0.029 | 0.065 | 1 |
+| 0 % | 0.020 | 0.024 | 0.034 | 0.141 |
+
+At 100 % the probe draws the same bits as the shader before it. Under path tracing the traced refraction assumes the real index, so it
+is left out while the window is opened. Not looked at in the game yet; its GPU cost is in the next section.
+
+## Another mod's sky, and Minecraft's clouds in the window (2027-01-01, issue #216)
+
+**Another mod's sky.** The water computed the shader's own sky (LUT, clouds, sun) for what it mirrors off screen and for all of Snell's
+window, whatever was up there: with a mod that draws its own sky, the window showed a sky and volumetric clouds that didn't exist above. The
+shader's sky lives in the game's sky pipeline, so `ForeignSky` watches for it (`MetalRenderPass.setPipeline`): a frame where the game would
+draw its sky and that pipeline never came up had another mod's sky, or none. The next frame then sets `ShadeLook.waterSky.y`, and
+
+- Snell's window reads the scene copy toward the refracted ray (`shadeWaterSeenSky`, the End's way); off screen, the game's fog colour at the
+  horizon to its sky colour above (`shadeForeignSky`). Under water the game's fog is the water's: the air's last one is kept, scaled by the sky colour.
+- The mirror keeps last frame's picture where it is on screen, and takes that same fallback for the rest. The far sea (DH) too.
+- The stars' share of the mirror is off (they are the shader's stars), and `ShadeClouds` draws nothing: no march, no dome, no shadows on
+  the land. The game's own clouds are no longer held back then.
+
+Frames without a sky (a boss's fog, lava, powder snow, blindness) say nothing and keep the last answer. It can't tell a mod that draws its sky
+through the game's own sky pipeline, nor one that draws over the game's sky: both look like ours. Puddles, glossy materials' cave
+fill and the aurora's texture don't know about it.
+
+**Minecraft's clouds.** The game draws them after the water, so its surface hid them and the window had none. While the eye is under water,
+`ShadeClouds` borrows the blocky march for them (the same cells, height and drift) in the sky pass and in the window; nothing else of the
+march is on then (no shadows, no cover for the exposure, the rainbow or the fog). Without the game's cloud texture it doesn't. The Blocky style
+was already there. Compiling it is part of the startup warm-up, so the first dive doesn't wait for it.
+
+Checked offline (`tools/shade/belowcheck/run.sh`, `BASELINE_JAR` = the build before it): with the shader's sky the window and the End's are the
+same bits, the mirrored sky within 5.7e-5 (half of RGBA16F's step is 2.4e-4); with another mod's, neither changes with the shader's LUT.
+Price of a whole 3024x1964 picture of water, M4, medians of 40, three runs, a bare probe without waves or clouds:
+
+| | before #218 and #216 | after | after, another mod's sky |
+|---|---|---|---|
+| from above | 2.54 ms | 2.55 | 2.04 |
+| from below | 1.27 ms | 1.34 | 1.56 |
+
+Not measured: the borrowed march under water in the game. Not looked at in the game, nor with a real sky mod.
 
 ## A current's ripples turned to noise over a session: the drift bounded (2026-12-10)
 

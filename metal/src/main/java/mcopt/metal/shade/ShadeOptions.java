@@ -455,6 +455,8 @@ public final class ShadeOptions {
 
 		page("Atmósfera", "Atmosphere", "Neblinas, niebla, lluvia y colores del atardecer.", "Haze, mist, fog, rain and sunset colours.",
 			pctInt(U + "haze", "Neblina del aire", "Air haze", "La neblina azulada del aire.", "The bluish haze in the air.", 0, 200, 100),
+			pct(U + "hazeColour", "Neblina neutra", "Neutral haze", "El color de la neblina del aire: 0% = el azul de siempre, 100% = gris neutro, como aire con polvo o humedad. No cambia cuánta hay.",
+				"The air haze's colour: 0% = the usual blue, 100% = a neutral grey, like dusty or humid air. It doesn't change how much there is.", 0, 100, 0),
 			pct(U + "mist", "Neblina del suelo", "Ground mist", "La neblina baja sobre el suelo y el agua.", "The low mist over the ground and water.", 0, 300, 100),
 			pct(U + "morningMist", "Neblina matinal", "Dawn mist", "La neblina extra de la mañana.", "The extra mist in the morning.", 0, 300, 100),
 			pct(U + "distanceHaze", "Neblina a lo lejos", "Distance haze", "Qué tanto se pierde el paisaje lejano en el aire.", "How much far land fades into the air.", 0, 400, 100),
@@ -800,6 +802,11 @@ public final class ShadeOptions {
 			pctOf("mcopt.shade.water.torchCaustics", "Cáusticas antorcha", "Torch caustics", "Las líneas de luz de las antorchas bajo el agua.",
 				"Torch light patterns under water.", 0, 200, () -> 100, 1f),
 			pct(U + "underwaterView", "Vista bajo el agua", "Underwater view", "Qué tan lejos se ve cuando estás bajo el agua.", "How far you can see while under water.", 25, 400, 100),
+			// (issue #218) 1 = the real window; 0 opens it out to the horizon (water.metal shadeWaterBelow)
+			pct("mcopt.shade.water.snell", "Ventana de Snell", "Snell's window",
+				"Bajo el agua, el círculo por donde se ve el cielo, con un espejo alrededor. 100% = como en la realidad; al bajarlo el borde se abre y se suaviza, y en 0% ves hacia arriba sin el espejo.",
+				"Under water, the circle you see the sky through, with a mirror around it. 100% = as in real life; lower opens and softens its edge, and at 0% you see up without the mirror.",
+				0, 100, 100),
 			toggle("mcopt.shade.glossy", "Vidrio reflejante", "Glossy glass", "El vidrio de color, el hielo, el slime y la miel reflejan como el agua.",
 				"Stained glass, ice, slime and honey reflect like water.", false).restart(),
 			choice("mcopt.shade.water.style", "Estilo del agua", "Water style", "Photon: superficie lisa como espejo. Píxeles: ondas en cuadritos.",
