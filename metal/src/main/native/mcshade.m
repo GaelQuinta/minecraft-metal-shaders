@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 21  // entries of ShadeResources (shade_look.metal) through lensFlare
+#define SHADE_RESOURCES 22  // entries of ShadeResources (shade_look.metal) through vlFroxel
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -63,11 +63,17 @@ static id<MTLTexture> resourceSlots[SHADE_RES_RING_MAX][SHADE_RESOURCES];  // re
 static int resourceSlot;
 #define resourceBuffer resourceBuffers[resourceSlot]
 #define resourceTextures resourceSlots[resourceSlot]
-static id<MTLTexture> dummyTexture;
+#define SHADE_FROXEL_SLOT 21
+static id<MTLTexture> dummyTexture, dummyVolume;
+static id<MTLTexture> shadeFallback(int index) {
+	return index == SHADE_FROXEL_SLOT ? dummyVolume : dummyTexture;
+}
 // Borrowed render-thread resources. Metal retains each texture when it is encoded.
 id<MTLTexture> mc_gi_atmosphere(void) { return state && state->lutPipeline ? state->lut : nil; }
 id<MTLTexture> mc_gi_cloud_dome(void) { return resourceTextures[13]; }
 id<MTLTexture> mc_gi_cloud_shadow(void) { return resourceTextures[12]; }
+id<MTLTexture> mc_shade_cloud_screen(void) { return resourceTextures[14]; }
+id<MTLTexture> mc_shade_dummy(void) { return dummyTexture; }
 
 ShadeState *mc_shade_new(Ctx *ctx) {
 	@autoreleasepool {
@@ -219,9 +225,9 @@ static void useResources(id<MTLRenderCommandEncoder> r, MTLRenderStages stages, 
 	for (int i = 0; i < SHADE_RESOURCES; i++) {
 		id<MTLTexture> t = resourceTextures[i];
 		if (!t) {
-			if (dummyAdded || !dummyTexture) continue;
-			t = dummyTexture;
-			dummyAdded = YES;
+			t = shadeFallback(i);
+			if (!t || (t == dummyTexture && dummyAdded)) continue;
+			if (t == dummyTexture) dummyAdded = YES;
 		}
 		if (t == skipTarget) continue;
 		list[n++] = t;
@@ -314,11 +320,16 @@ void mc_shade_set_m2(Ctx *ctx, id<MTLBuffer> look, uint64_t lookOff, id<MTLBuffe
 			td.usage = MTLTextureUsageShaderRead;
 			dummyTexture = [ctx->device newTextureWithDescriptor:td];
 			dummyTexture.label = @"mcopt shade: dummy";
+			// Slot 21 is texture3d even when the VL pass never runs. Match both its ID and its residency.
+			td.textureType = MTLTextureType3D;
+			td.depth = 1;
+			dummyVolume = [ctx->device newTextureWithDescriptor:td];
+			dummyVolume.label = @"mcopt shade: dummy volume";
 			for (int k = 0; k < SHADE_RES_RING_MAX; k++) {
 				resourceBuffers[k] = [ctx->device newBufferWithLength:SHADE_RESOURCES * 8 options:MTLResourceStorageModeShared];
 				resourceBuffers[k].label = @"mcopt shade: ShadeResources";
 				uint64_t *ids = resourceBuffers[k].contents;
-				for (int i = 0; i < SHADE_RESOURCES; i++) ids[i] = dummyTexture.gpuResourceID._impl;
+				for (int i = 0; i < SHADE_RESOURCES; i++) ids[i] = shadeFallback(i).gpuResourceID._impl;
 			}
 		}
 	}
@@ -332,7 +343,7 @@ void mc_shade_resource(int index, id<MTLTexture> texture) {
 	[texture retain];
 	[resourceTextures[index] release];
 	resourceTextures[index] = texture;
-	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : dummyTexture).gpuResourceID._impl;
+	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : shadeFallback(index)).gpuResourceID._impl;
 }
 
 // The next ShadeResources slot (ring of `ring` slots, 2..SHADE_RES_RING_MAX: more than the frames in flight), starting as a

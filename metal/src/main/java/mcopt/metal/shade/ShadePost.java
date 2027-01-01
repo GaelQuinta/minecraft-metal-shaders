@@ -216,6 +216,9 @@ public final class ShadePost {
 	 * same image ~0.25 ms cheaper at 3024x1964 (fewer live registers). mcopt.shade.finalLean (live, true; false = the full pass).
 	 */
 	private static long psoFinalLean, psoFinalXdrLean, psoFinalLean4, psoFinalXdrLean4;
+	// the same passes reading the volumetric light from its froxels (froxelReady)
+	private static long psoFroxel, psoFroxelLean, psoFroxelXdr, psoFroxelXdrLean, psoFroxelHdr, psoFroxelHdrLean;
+	private static boolean froxelFailed;
 	private static boolean loggedLean;
 	private static int xdrWidth, xdrHeight;
 	/**
@@ -256,6 +259,7 @@ public final class ShadePost {
 	private static final ByteBuffer downParams = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 	/** This frame's volumetric light for the final pass (setVolumetric): light + T, its distances, max distance. */
 	private static long vlLight, vlDist;
+	private static boolean vlFroxels;
 	/** (FT2.8) this frame's bloom level the exposure histogram reads, dispatched after the final pass (0: none). */
 	private static long histogramSource;
 	private static float vlMaxDist, vlScaleU = 1f, vlScaleV = 1f, vlAirFloor;
@@ -290,11 +294,17 @@ public final class ShadePost {
 	 */
 	public static void setVolumetric(long light, long dist, float maxDist, float uScale, float vScale, float airFloor) {
 		vlAirFloor = airFloor;
+		vlFroxels = false;
 		vlLight = light;
 		vlDist = dist;
 		vlMaxDist = maxDist;
 		vlScaleU = uScale;
 		vlScaleV = vScale;
+	}
+
+	/** After setVolumetric: this frame's light on surfaces is in ShadeResources.vlFroxel, by distance; light holds the sky's streaks. */
+	public static void setFroxels() {
+		vlFroxels = true;
 	}
 
 	/** TAAU when it drives this frame (on, set up and standing in for the main target), else null. */
@@ -562,6 +572,36 @@ public final class ShadePost {
 		} catch (RuntimeException e) {
 			fullHdrFailed = true;
 			System.out.println("[mcopt] shade: full-scene HDR unavailable, SDR frame instead: " + e);
+			return false;
+		}
+	}
+
+	/**
+	 * Whether the final passes that read the volumetric light from its froxels are there, for the outputs in use: built the first time
+	 * mcopt.shade.vl.froxel asks for them, so nobody else pays for them. false: ShadeVl keeps its march.
+	 */
+	public static boolean froxelReady() {
+		boolean sdr = psoFroxel == 0, xdr = psoFinalXdr != 0 && psoFroxelXdr == 0, hdr = psoFinalHdr != 0 && psoFroxelHdr == 0;
+		if (froxelFailed || library == 0) return false;
+		if (!sdr && !xdr && !hdr) return true;
+		try {
+			long ctx = ShadeBindings.ctx();
+			if (sdr) {
+				psoFroxelLean = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean_froxel", ShadeRender.RGBA8, 0);
+				psoFroxel = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_froxel", ShadeRender.RGBA8, 0);
+			}
+			if (xdr) {
+				psoFroxelXdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_xdr_lean_froxel", ShadeRender.RGBA8, ShadeRender.RG11B10F);
+				psoFroxelXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_xdr_froxel", ShadeRender.RGBA8, ShadeRender.RG11B10F);
+			}
+			if (hdr) {
+				psoFroxelHdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean_froxel", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+				psoFroxelHdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_froxel", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+			}
+			return true;
+		} catch (RuntimeException e) {
+			froxelFailed = true;
+			System.out.println("[mcopt] shade: volumetric light froxels unavailable, using the march: " + e);
 			return false;
 		}
 	}
@@ -986,6 +1026,8 @@ public final class ShadePost {
 		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && (upMode == 1f || upMode == 4f) && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
 		// upsample mode 4 has its own lean variant (*_lean4): mode 4 used to drop to the full pass, +0.9 ms at 2560x1440
 		boolean up4 = lean && upMode == 4f;
+		// The froxel pass samples the volume directly, so its lean variant covers both upsample modes.
+		boolean froxel = vl && vlFroxels;
 		if (lean != loggedLean) {
 			loggedLean = lean;
 			System.out.println("[mcopt] shade: final pass " + (lean ? "lean (mcopt.shade.finalLean)" : "full"));
@@ -1064,13 +1106,13 @@ public final class ShadePost {
 			}
 			if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'mcopt shade: final (XDR)'");
 			long hdrLean = up4 ? psoFinalHdrLean4 : psoFinalHdrLean, xdrLean = up4 ? psoFinalXdrLean4 : psoFinalXdrLean;
-			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
-				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
+			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : froxel && psoFroxelHdr != 0 ? (lean ? psoFroxelHdrLean : psoFroxelHdr) : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
+				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : froxel && psoFroxelXdr != 0 ? (lean ? psoFroxelXdrLean : psoFroxelXdr) : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
 			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, TMP7, params,
 				fullHdr ? "mcopt shade: final (full HDR)" : "mcopt shade: final (XDR)");
 		} else {
 			long leanPso = up4 ? psoFinalLean4 : psoFinalLean;
-			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
+			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : froxel ? (lean ? psoFroxelLean : psoFroxel) : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
 				params, "mcopt shade: final");
 		}
 		if (upscale) {

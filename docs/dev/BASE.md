@@ -329,7 +329,7 @@ stage today (entities: game slots from 0, m3's shade slots buffer 16-19, texture
   `HDR_WATER = WATER_M3 ? 0.6f : 0.45f`, `HDR_CARVE_WATER = WATER_M3 ? 0.62f : 0.55f`. `VlConfig`: m3's `WATER_M3` sits
   after `UNDERWATER`, vl-stable's fields after `FOLD`: no overlap. `vl.metal vlCausticPhases`: identical on both sides. Re-shoot `vl_underwater` after the merge (vl-stable's new clamp box / history-at-depth may want a
   different under-water weight).
-- `vl.metal`: vl-stable (113 lines, temporal) and clouds (`vl_march` takes ShadeLook 17 + ShadeResources 20, cloud shadow
+- `vl.metal`: vl-stable (113 lines, temporal) and clouds (`vl_march` takes ShadeLook 17 + ShadeResources 19, cloud shadow
   in the march, sky mask = cloud transmittance) edit `vl_march`: hand-merge; the VL encoder must bind 17 and 19.
 - `shade_post.metal` / `ShadePost.java`: vl-stable (unjitter, r.w), skydims (XDR final, r.w, `shade_final` signature), weather
   (prevDepth publish in `beginWorld`), m3 (`handRedirect`, `EntityCasters.commit` in `beforeHand`).

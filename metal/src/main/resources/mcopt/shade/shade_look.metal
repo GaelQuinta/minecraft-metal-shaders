@@ -204,6 +204,7 @@ struct ShadeResources {
 	texture2d<half> _slot19;
 #endif
 	texture2d<half> lensFlare;   // 20 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
+	texture3d<half> vlFroxel;    // 21 RGBA16F integrated light and transmittance (vl.metal vl_froxel)
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
