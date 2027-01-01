@@ -447,43 +447,14 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			);
 #else
 #ifdef SHADE_AO
-		// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
-		uint packedScale = uint(sl.bounce.w);
-		half visibility = 1.0h, blockVisibility = 1.0h;
-#ifdef SHADE_SSGI
-		half4 bounceLight = 0.0h;
-#endif
-		if (packedScale != 0) {
-			float4 prev = sf.prevViewProj * float4(p, 1.0);
-			float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
-			float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
-			float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
-			float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
-			constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
-			half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
-#ifdef SHADE_SSGI
-				&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
-#endif
-				) {
-				// A power curve preserves the gradient into a crease. The signed colour correction
-				// and the torch it corrects must share exactly the same block-light attenuation.
-				visibility = pow(saturate(ao.r), half(sl.dimTint.y));
-				blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
-			}
-#ifdef SHADE_SSGI
-			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
-			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
-				bounceLight = ssgiSample;
-#endif
-		}
+		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr);
 #endif
 		radiance = shadeLit2(wetAlbedo, materialN, dims ? half(0.0) : skyLight, blockLight, dims ? half(0.0) : shadow, thin, foliage, sf, sl,
 			shadeLook2Near(p, sl), p, weak, lichen
 #ifdef SHADE_AO
-			, visibility, blockVisibility
+			, aoLight.visibility, aoLight.blockVisibility
 #ifdef SHADE_SSGI
-			, bounceLight
+			, aoLight.bounceLight
 #endif
 #endif
 			, ember);
@@ -493,7 +464,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(blockLight > 0.0h ? emberAlbedo : wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
 #ifdef SHADE_AO
-		colored *= float(blockVisibility);
+		colored *= float(aoLight.blockVisibility);
 #endif
 		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
 		else if (weak > 0.0h) colored *= float(1.0h - weak);
@@ -545,7 +516,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 			float3 moving = float3(heldAlbedo) * dynamicLight;
 			radiance += moving;
 #if defined(MCOPT_GI) && defined(SO_GI_RECEIVER)
-			if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0) gi->replaced += moving;
+			// (not on an untraced plant: its held light stays the raster's)
+			if (gi != nullptr && !gi->far && (uint(sl.giControl.y) & 4u) != 0 && (!thin || (uint(sl.giControl.y) & 8u) != 0)) gi->replaced += moving;
 #endif
 		}
 #endif
@@ -1419,8 +1391,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SO_GI_RECEIVER
 	SoGiReceiver guide = {};
 	float weight = 0.0;
+	// (crossed plants: traced with giControl.y bit 3, else a guide of their own for mcopt.shade.ptgi.test.plantGround)
 	if (SO_GI && sl.giControl.z > 0.5 && (!dims || netherLit || endLit) &&
-		(!thin || (SO_CUTOUT_PASS && (uint(sl.giControl.y) & 8u) != 0)) && debug == 0 &&
+		(!thin || SO_CUTOUT_PASS) && debug == 0 &&
 		shadeFeature(sl, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - sl.giScene.xyz;
 		float3 edge = min(local, sl.giScene.w - local);
@@ -1799,7 +1772,8 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SO_GI_RECEIVER
 	if (SO_GI && weight > 0.0 && any(guide.albedo > 0.0)) {
 		float3 transmission = airTransmission * shadeFogTransmission(fogValue * sf.fogColor.a, sf);
-		half geometry = thin		? giPackPlantGuide(float3(n))
+		bool tracedPlant = (uint(sl.giControl.y) & 8u) != 0;
+		half geometry = thin		? (tracedPlant ? giPackPlantGuide(float3(n)) : giPackPlantGroundGuide(weight))
 						: guide.far ? giPackFarGuide(n, weight, foliage)
 									: giPackGuide(n, weight, foliage);
 		out.albedo = half4(half3(guide.albedo * transmission), guide.mirror ? (guide.rough > 0.0h ? giPackRoughGuide(n, weight, float(guide.rough))
@@ -1810,7 +1784,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		out.rasterDepth = in.fragCoord.z;
 		out.replaced = half4(half3(clamp(guide.replaced * (ex * transmission), -60000.0, 60000.0)),
 							 guide.mirror ? guide.mirrorNormal
-							 : thin		  ? half(weight)
+							 : thin		  ? (tracedPlant ? half(weight) : blockLight)
 										  : half(min(guide.emissionRatio, 60000.0)));
 	}
 #endif

@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import mcopt.metal.MetalBridge;
 import mcopt.metal.MetalHooks;
+import mcopt.metal.shade.dh.ShadeDh;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.joml.Matrix4f;
@@ -123,7 +124,7 @@ public final class ShadePost {
 	private static long library, psoDown0, psoDown, psoUp, psoFinal, psoEncode, psoDecode, psoHistogram, psoExposure, milkyWay;
 	/** M3 XDR (mcopt.shade.xdr, dims.ShadeXdr): the final pass with a second target, the highlights' excess above SDR white. */
 	private static long psoFinalXdr, xdrExcess;
-	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean;
+	private static long psoFinalHdr, psoFinalHdrDims, psoFinalHdrLean, psoFinalHdrLean4;
 	private static boolean fullHdrFailed;
 	private static int xdrFormat;
 	// M3: the final pass with dimension fog, shimmer and camera media, plus the End's separate HDR sky pass.
@@ -137,7 +138,7 @@ public final class ShadePost {
 	 * its upsample modes other than 1, the debug views; shade_post.metal LEAN): picked while those are at their defaults, the
 	 * same image ~0.25 ms cheaper at 3024x1964 (fewer live registers). mcopt.shade.finalLean (live, true; false = the full pass).
 	 */
-	private static long psoFinalLean, psoFinalXdrLean;
+	private static long psoFinalLean, psoFinalXdrLean, psoFinalLean4, psoFinalXdrLean4;
 	private static boolean loggedLean;
 	private static int xdrWidth, xdrHeight;
 	/**
@@ -253,6 +254,7 @@ public final class ShadePost {
 			psoFinal = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final", ShadeRender.RGBA8, 0);
 			psoUpscale = ShadeRender.pipeline(library, "shade_fs_vs", "shade_upscale", ShadeRender.RGBA8, 0);
 			psoFinalLean = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean", ShadeRender.RGBA8, 0);
+			psoFinalLean4 = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean4", ShadeRender.RGBA8, 0);
 			boolean dimsVariant = mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.MEDIA;
 			if (dimsVariant) psoFinalDims = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_dims", ShadeRender.RGBA8, 0);
 			if (mcopt.metal.shade.dims.DimsConfig.DIMS) psoEndSky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", ShadeConfig.HDR_FORMAT, 0);
@@ -260,6 +262,8 @@ public final class ShadePost {
 				psoFinalXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr", ShadeRender.RGBA8,
 					ShadeRender.RG11B10F);
 				psoFinalXdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_lean",
+					ShadeRender.RGBA8, ShadeRender.RG11B10F);
+				psoFinalXdrLean4 = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_lean4",
 					ShadeRender.RGBA8, ShadeRender.RG11B10F);
 				if (dimsVariant) psoFinalXdrDims = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr_dims",
 					ShadeRender.RGBA8, ShadeRender.RG11B10F);
@@ -473,6 +477,7 @@ public final class ShadePost {
 			long t0 = System.nanoTime();
 			long ctx = ShadeBindings.ctx();
 			psoFinalHdrLean = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean", ShadeRender.RGBA8, ShadeRender.RGBA16F);
+			psoFinalHdrLean4 = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_lean4", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			if (psoFinalDims != 0) psoFinalHdrDims = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr_dims", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			psoFinalHdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ctx, library, "shade_fs_vs", "shade_final_hdr", ShadeRender.RGBA8, ShadeRender.RGBA16F);
 			System.out.println(String.format(java.util.Locale.ROOT, "[mcopt] shade: full-scene HDR final passes built (%.0f ms)", (System.nanoTime() - t0) / 1e6));
@@ -501,24 +506,41 @@ public final class ShadePost {
 		if (!world && ShadeEntity.HAND) return handRedirect(d);
 		if (!world || mainColor == null) return null;
 		if (mcopt.metal.shade.dims.DimsDebug.logging()) mcopt.metal.shade.dims.DimsDebug.pass(d, mainColor); // M3.3 dev
-		// DH 3.4.1 usually composites inside Main. Its intermediate passes must never open a bridge on a
+		// DH on 26.4 usually composites inside Main. Its intermediate passes must never open a bridge on a
 		// direct frame. The optional separate DhMcComposite pass targets main and follows the same redirect.
 		String label = d.label().get();
 		var attachment = mcopt.metal.PassAttachments.singleColor(d);
 		boolean intoMain = attachment != null && attachment.textureView().texture() == mainColor && attachment.textureView().baseMipLevel() == 0;
 		boolean dhComposite = label != null && label.startsWith("distantHorizons:");
 		if (dhComposite) {
-			boolean direct = mcopt.metal.shade.dh.ShadeDh.directFrame();
-			if (!direct) {
-				if (ShadeConfig.DH_BRIDGE && !bridgeOpen && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
-				return null;
-			}
+			boolean direct = ShadeDh.directFrame();
+			if (!direct && ShadeConfig.DH_BRIDGE && !bridgeOpen && !mcopt.metal.shade.dims.DimsDebug.noBridge()) openBridge();
 			if (!intoMain) {
-				// 26.4's Main carries the frame's clear itself: an End sky drawn here would be wiped by it (a black sky with Distant
-				// Horizons on). It stays pending, and Main draws it in place of its clear; nothing reads the HDR target before.
-				if (!endSkyPending) applyPendingClear();
+				// Main owns the End sky clear. Keep it pending until Main so it cannot wipe out the sky.
+				if (direct && !endSkyPending) applyPendingClear();
+				// DH's opaque terrain supplies linear depth for AO in both modes. Its own D32, bed codes,
+				// translucent draws and the later composite inside Main keep their original semantics.
+				if (ShadeAo.pending() && "distantHorizons:TerrainRenderer".equals(label) && ShadeDh.aoAvailable()
+					&& attachment != null && attachment.textureView().baseMipLevel() == 0 && mcopt.metal.PassAttachments.depth(d) != null) {
+					var t = attachment.textureView().texture();
+					var area = d.renderArea();
+					if (MetalBridge.textureFormat(t) == ShadeRender.RGBA8 && t.getWidth(0) == liveWidth && t.getHeight(0) == liveHeight
+						&& area.x() == 0 && area.y() == 0 && area.width() == liveWidth && area.height() == liveHeight) {
+						boolean first = !ShadeAo.dhAttached();
+						long z = ShadeAo.captureDh(liveWidth, liveHeight);
+						if (z != 0) {
+							float[] clear = MetalBridge.takePendingColorClear(encoder, t);
+							if (attachment.clearValue() != null) {
+								Vector4fc c = attachment.clearValue().color();
+								clear = new float[] {c.x(), c.y(), c.z(), c.w()};
+							} else if (clear == null && !attachment.load()) clear = MetalBridge.DONT_CARE;
+							return MetalHooks.Redirect.formats(new long[] {MetalBridge.viewHandle(attachment.textureView()), z},
+								new float[][] {clear, first ? new float[4] : null}, liveWidth, liveHeight, new int[] {ShadeRender.RGBA8, ShadeAo.dhFormat()});
+						}
+					}
+				}
 				// DH's full-screen copies overwrite every pixel of their own color target.
-				if (DH_NO_LOAD && attachment != null && attachment.clearValue() == null && attachment.textureView().baseMipLevel() == 0
+				if (direct && DH_NO_LOAD && attachment != null && attachment.clearValue() == null && attachment.textureView().baseMipLevel() == 0
 					&& ("distantHorizons:DhFarFadeRenderer".equals(label) || "distantHorizons:CopyRenderer".equals(label))) {
 					var t = attachment.textureView().texture();
 					MetalBridge.takePendingColorClear(encoder, t);
@@ -527,6 +549,7 @@ public final class ShadePost {
 				}
 				return null;
 			}
+			if (!direct) return null;
 		}
 		if (!intoMain) return null;
 		if (bridgeOpen) closeBridge();
@@ -634,6 +657,14 @@ public final class ShadePost {
 		// frame drops the entire history, even outside the traced volume. The GI stage also has no reader.
 		boolean traced = ShadeExperimental.PTGI && ShadePixelGi.active();
 		ShadeAo.begin(reader && !traced && world && worldDepth != null, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+	}
+
+	public static void dhOpaqueDraw() {
+		ShadeAo.dhOpaqueDraw();
+	}
+
+	public static void beforeSolid() {
+		if (ShadeAo.pending()) ShadeAo.checkSource();
 	}
 
 	/** LevelRenderer.executeSolid RETURN. The main depth is still opaque here, before water writes it. */
@@ -826,8 +857,9 @@ public final class ShadePost {
 		// w: a bit field (as an exact small float): 1 = Distant Horizons drew into this frame (its LODs are where the depth is
 		// empty: the Nether's fog leaves them); 2 (TAAU) = depth and the volumetric light read at the jittered raster's
 		// position of the pixel's scene point (M2.2, mcopt.shade.vl.unjitter); 4 (2.0.1c) = temporally resolved 2-layer TAA depth
-		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes; 16 = the same depth tells the Nether's fog how much of
-		// an edge in front of Distant Horizons' LODs is near terrain
+		// bound at texture(6) for jitter-free haze, VL, and airClamp silhouettes; 8 = the volumetric light was marched along the
+		// unjittered ray (mcopt.shade.vl.stableDepth bits 2 + 4): read at the pixel itself
+		// 16 = the same depth tells Nether fog how much of an edge in front of DH LODs is near terrain.
 		boolean dimsPass = f.dimension != ShadeFrame.DIM_OVERWORLD || f.fogType == ShadeFrame.FOG_LAVA || f.fogType == ShadeFrame.FOG_POWDER_SNOW;
 		float edgeFix = vl && vlAirFloor > 0f ? mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.edgeFix", 0f) : 0f;
 		boolean skyHazeActive = Live.b("mcopt.shade.skyHaze", true) && Math.round(Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f)) == 1;
@@ -836,7 +868,9 @@ public final class ShadePost {
 		boolean useTaaDepth = taaDepthOn && (endAir || (!dimsPass && !skyHazeActive && (int) edgeFix == 0));
 		boolean netherLods = taaDepthOn && dhDrew && f.dimension == ShadeFrame.DIM_NETHER && f.fogType == ShadeFrame.FOG_AIR;
 		params.putFloat(liveWidth).putFloat(liveHeight).putFloat(sharpen)
-			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f) + (netherLods ? 16f : 0f));
+			.putFloat((dhDrew ? 1f : 0f) + (taa != null && depth != 0 && VL_UNJITTER ? 2f : 0f) + (useTaaDepth ? 4f : 0f)
+				+ (vl && taa != null && ((int) mcopt.metal.shade.vl.VlConfig.live("mcopt.shade.vl.stableDepth", 7f) & 6) == 6 ? 8f : 0f)
+				+ (netherLods ? 16f : 0f));
 		// x: highlights = (1, peak, knee, range); full scene = (2, peak, curve b, curve beta)
 		boolean xdr = psoFinalXdr != 0 && mcopt.metal.shade.dims.ShadeXdr.highlights()
 			&& (!mcopt.metal.shade.dims.ShadeXdr.fullScene() || f.debug == 0f);
@@ -858,7 +892,9 @@ public final class ShadePost {
 			.putFloat(fullHdr ? mcopt.metal.shade.dims.ShadeXdr.sceneBrightness() : 0f);
 		params.flip();
 		// (v12-opt + 2.0.1c + 2.0.1h) the lean final pass compiles with useTaaDepth=true and airNegCap=1 as constants
-		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && upMode == 1f && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
+		boolean lean = useTaaDepth && !dimsPass && !skyHazeActive && f.debug == 0f && (upMode == 1f || upMode == 4f) && (int) edgeFix == 0 && airNegCap <= 1f && Live.b("mcopt.shade.finalLean", true);
+		// upsample mode 4 has its own lean variant (*_lean4): mode 4 used to drop to the full pass, +0.9 ms at 2560x1440
+		boolean up4 = lean && upMode == 4f;
 		if (lean != loggedLean) {
 			loggedLean = lean;
 			System.out.println("[mcopt] shade: final pass " + (lean ? "lean (mcopt.shade.finalLean)" : "full"));
@@ -899,12 +935,14 @@ public final class ShadePost {
 				xdrExcess = ShadeRender.texture(format, ow, oh, false, fullHdr ? "mcopt shade: HDR world output" : "mcopt shade: XDR excess");
 			}
 			if (encoder != null && MetalBridge.tracing(encoder)) System.out.println("mcopt-metal trace: shade pass 'mcopt shade: final (XDR)'");
-			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean ? psoFinalHdrLean : psoFinalHdr)
-				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean ? psoFinalXdrLean : psoFinalXdr);
+			long hdrLean = up4 ? psoFinalHdrLean4 : psoFinalHdrLean, xdrLean = up4 ? psoFinalXdrLean4 : psoFinalXdrLean;
+			long finalPso = fullHdr ? (dimsPass && psoFinalHdrDims != 0 ? psoFinalHdrDims : lean && hdrLean != 0 ? hdrLean : psoFinalHdr)
+				: (dimsPass && psoFinalXdrDims != 0 ? psoFinalXdrDims : lean && xdrLean != 0 ? xdrLean : psoFinalXdr);
 			mcopt.metal.shade.dims.ShadeXdr.finalPass(enc, finalPso, finalTarget, xdrExcess, TMP7, params,
 				fullHdr ? "mcopt shade: final (full HDR)" : "mcopt shade: final (XDR)");
 		} else {
-			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && psoFinalLean != 0 ? psoFinalLean : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
+			long leanPso = up4 ? psoFinalLean4 : psoFinalLean;
+			pass(dimsPass && psoFinalDims != 0 ? psoFinalDims : lean && leanPso != 0 ? leanPso : psoFinal, finalTarget, ShadeRender.DONT_CARE, TMP7,
 				params, "mcopt shade: final");
 		}
 		if (upscale) {

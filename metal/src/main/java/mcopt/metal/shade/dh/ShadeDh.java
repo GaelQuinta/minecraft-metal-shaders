@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import mcopt.metal.DhCompat;
+import mcopt.metal.MetalHooks;
 import mcopt.metal.MetalShaderRegistry;
 import mcopt.metal.shade.Live;
 import mcopt.metal.shade.ShadeConfig;
@@ -45,7 +46,7 @@ import mcopt.metal.shade.taa.TaaConfig;
  * own settings back. Live flags, read every frame (the bench's in-session A/B sets them): {@code mcopt.shade.dh.ssao},
  * {@code .aa}, {@code .fog}, {@code .shading} = "off" (default) or "dh" (DH's own setting); {@code mcopt.shade.dh.fade} =
  * "dh" (default: run ft1-1 priced DH's SINGLE_PASS fade at ~0 ms), "NONE", "SINGLE_PASS" or "DOUBLE_PASS". Reflection on DH's internal config entries
- * (Config.Client.Advanced.Graphics; DH 3.4.1 on 26.4): no compile-time dependency on
+ * (Config.Client.Advanced.Graphics; DH 3.4.1 and 3.5.0 on 26.4): no compile-time dependency on
  * DH (LGPL, shipped unmodified). Any failure turns the overrides off for the session and leaves DH's settings alone.
  */
 public final class ShadeDh {
@@ -54,9 +55,35 @@ public final class ShadeDh {
 	public static final DhCompat.Format FORMAT = LOADED ? DhCompat.format(DhCompat.version()) : DhCompat.Format.UNKNOWN;
 	/** Our stages for DH's LOD terrain (registered by {@link #register}). */
 	public static final boolean LIGHT = FORMAT != DhCompat.Format.UNKNOWN && !"false".equals(System.getProperty("mcopt.shade.dh.light"));
-	public static final List<String> PIPELINES = List.of("distanthorizons:opaque_terrain", "distanthorizons:transparent_terrain");
+	public static final String OPAQUE = "distanthorizons:opaque_terrain";
+	public static final List<String> PIPELINES = List.of(OPAQUE, "distanthorizons:transparent_terrain");
 	/** Both use the same fragment interface. The generated vertex stage sets Minecraft's far depth. */
 	public static final List<String> COMPOSITES = List.of("distanthorizons:mc_composite_reverse_z", "distanthorizons:mc_composite_forward_z");
+
+	// Both terrain passes have the same label. Only the opaque registry fragment writes the second target.
+	public static final int AO_DEPTH = ShadeRender.R32F | (1 << MetalHooks.TAG_SHIFT);
+	// Distinct PSO keys for the two readers. MetalHooks strips both tags before pipeline creation.
+	public static final int SSGI_DEPTH = ShadeRender.R32F | (2 << MetalHooks.TAG_SHIFT);
+	private static volatile boolean aoFailed;
+
+	public static boolean aoAvailable() {
+		return LIGHT && !aoFailed;
+	}
+
+	/** Stop attaching the extra target after an allocation or variant failure. */
+	public static void disableAo() {
+		aoFailed = true;
+	}
+
+	public static boolean aoTarget(int[] formats) {
+		return formats.length == 2 && formats[0] == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
+	}
+
+	/** Keep the PSO write mask and the fragment's SHADE_AO define in lockstep. */
+	public static boolean writesAo(String name, boolean registry, int[] formats) {
+		return registry && OPAQUE.equals(name) && aoTarget(formats) && aoAvailable();
+	}
+
 	private static final String CFG = "com.seibel.distanthorizons.core.config.Config$Client$Advanced$Graphics";
 	private static final String USER = "mcopt-shade";
 
@@ -102,7 +129,7 @@ public final class ShadeDh {
 	private static boolean warnedFade;
 	private static Class<?> fadeEnum, shadingEnum;
 	private static boolean failed, resolved, logged;
-	/** DH 3.4.1 composites inside Main. Keep its generated stages for the bridge and DH's own temporal AA. */
+	/** DH on 26.4 composites inside Main. Keep its generated stages for the bridge and DH's own temporal AA. */
 	public static final boolean DIRECT = LIGHT && ShadeConfig.HDR_FORMAT == ShadeRender.RGBA16F
 		&& !"false".equals(System.getProperty("mcopt.shade.dh.direct"));
 	private static volatile boolean directFrame;
@@ -131,10 +158,25 @@ public final class ShadeDh {
 	private ShadeDh() {
 	}
 
+	/** Texels a row of DH 3.5's face records (LodQuadBuilder.RECORD_TEXTURE_WIDTH); a face takes four, so rows never split one. */
+	public static final int RECORD_ROW = 1024;
+
+	/**
+	 * Whether a sampled-only 2D texture of RGBA16_UNORM holds DH 3.5's face records. Nothing else makes textures of that format that no
+	 * pass draws to; one that did would only lie on a buffer without need. Our vertex stage reads the records from that buffer: over a
+	 * million faces that costs the GPU about half of what reading the texels adds to DH 3.4's vertices (docs/dev/DH.md).
+	 */
+	public static boolean quadRecords(int width, int height) {
+		return mcopt.metal.shade.ShadeConfig.HDR && LIGHT && FORMAT == DhCompat.Format.RECORD_35 && (width == RECORD_ROW || height == 1 && width < RECORD_ROW);
+	}
+
 	/** ShadeMsl.register (HDR shading on): our stages for DH's two terrain pipelines. */
 	public static void register() {
 		if (!LIGHT) return;
-		String defines = (FORMAT == DhCompat.Format.MODEL_34 ? "#define SHADE_DH_34\n" : "")
+		boolean records = FORMAT == DhCompat.Format.RECORD_35;
+		String defines = (FORMAT == DhCompat.Format.MODEL_34 || records ? "#define SHADE_DH_34\n" : "")
+			+ (records ? "#define SHADE_DH_35\n" : "") // the uniforms and model faces of 3.4, read from records instead of vertices
+			+ (DhCompat.blockIds() ? "#define SHADE_DH_BLOCKS\n" : "") // the classes of DhBlocks in the material bits
 			+ (Boolean.getBoolean("mcopt.shade.dh.jitter") ? "#define SHADE_DH_JITTER\n" : "") // (audit idx 109: doubles the jitter, DH already copies the jittered projection; dev only, off)
 			+ (Boolean.getBoolean("mcopt.shade.dh.skyHigh") ? "#define SHADE_DH_SKY_HIGH\n" : "")
 			+ (Boolean.getBoolean("mcopt.shade.dh.noclip") ? "#define SHADE_DH_NOCLIP\n" : ""); // (dev, FT2: the cost of the discard)
@@ -144,7 +186,8 @@ public final class ShadeDh {
 			boolean water = name.endsWith("transparent_terrain") && !"false".equals(System.getProperty("mcopt.shade.dh.water"));
 			String fragment = ShadeMsl.prelude() + defines + (water ? ShadeMsl.dhWaterDefines() : "") + ShadeMsl.resource("dh_terrain.fs.metal");
 			MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(generated -> vertex, generated -> fragment,
-				List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
+				records ? List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap", "uQuadRecords", "uModelQuadTable")
+					: List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));
 		}
 		if (DIRECT) {
 			// MetalPipeline retains this separately from the generated fragment and only selects it for RGBA16F.

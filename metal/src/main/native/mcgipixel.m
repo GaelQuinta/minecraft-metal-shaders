@@ -195,6 +195,13 @@ typedef struct {
 	simd_float3 playerSunLo, playerSunHi; // the model's box this frame
 	bool playerSunBox, playerSunDrawn;
 	uint32_t playerSunFrame;
+	// mcopt.shade.ptgi.test.plantGround (mc_gipixel_plant_ground): untraced plants take their ground's traced light
+	// (giPixelPlantGround), into a half-size image composition reads (moverBounds[78].w 1)
+	id<MTLComputePipelineState> plantGroundPipeline;
+	id<MTLTexture> plantGround;
+	bool plantGroundOn, plantGroundDrawn;
+	simd_int4 plantGroundGrid; // the grid (world corner, side) its image's ground keys (grid-local cell indices) were written in
+	uint32_t plantGroundFrame; // the light cache's frame the pass last ran on
 	uint32_t playerLightQuads; // recorded into the GI actors this frame (mcopt.shade.ptgi.test.playerInLight)
 	bool actorShade; // mc_gipixel_entity_shade: GI_RAY_ACTOR_SHADE
 	bool playerFeet; // mc_gipixel_player_feet: GI_RAY_PLAYER_FEET
@@ -635,6 +642,8 @@ static void giPixelReleaseImages(GiPixel *s) {
 	s->composeTapsTried = false;
 	[s->playerSun release];
 	s->playerSun = nil;
+	[s->plantGround release];
+	s->plantGround = nil;
 	[s->highlights release];
 	s->highlights = nil;
 	[s->raw release];
@@ -1546,6 +1555,7 @@ static void giPixelFreeRest(GiPixel *s) {
 	[s->translucentSpare[1] release];
 	[s->prepareCompose release];
 	[s->playerSunPipeline release];
+	[s->plantGroundPipeline release];
 	[s->prepareReceiver release];
 	[s->highlightSlots release];
 	[s->highlightLights release];
@@ -1664,6 +1674,10 @@ static GiPixel *giPixelBuild(id<MTLDevice> device, NSString *source, char *err, 
 		aside(timed(^{
 			id<MTLFunction> sun = [[lib newFunctionWithName:@"gi_player_sun"] autorelease];
 			if (sun) s->playerSunPipeline = [device newComputePipelineStateWithFunction:sun error:NULL];
+		}));
+		aside(timed(^{
+			id<MTLFunction> ground = [[lib newFunctionWithName:@"gi_plant_ground"] autorelease];
+			if (ground) s->plantGroundPipeline = [device newComputePipelineStateWithFunction:ground error:NULL];
 		}));
 		aside(timed(^{
 			id<MTLFunction> environment = [[lib newFunctionWithName:@"gi_prepare_environment"] autorelease];
@@ -4352,6 +4366,53 @@ static bool giPixelPlayerSun(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelP
 	[c endEncoding];
 	return true;
 }
+// mcopt.shade.ptgi.test.plantGround, from Java every frame: on while the switch is and Grass and flowers is off (the plants
+// are not traced). The pass runs only on frames with the light cache's table (giCacheFlag) and its pipeline built.
+void mc_gipixel_plant_ground(GiPixel *s, int on) {
+	if (s) s->plantGroundOn = on != 0;
+}
+// The ground's light under each untraced plant (ptgi_compose.metal gi_plant_ground), into an RGBA16Float image at half the
+// render size that composition reads (moverBounds[78].w 1): the light cache's on the top the plant stands on (five nodes
+// round its cell's centre) and its weight, and the ground's key (the pass's memory of it next frame). Reads the cache (claims and lists nodes for this frame's feed, giCacheFeed) and
+// traces nothing. Timed with the light cache (GI_TIME_CACHE). False when it did not run, and composition is as without it.
+static bool giPixelPlantGround(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> depth, const GiScene *g) {
+	if (!s->plantGroundOn || !s->plantGroundPipeline || !giCacheFlag(s) || p->settings.y != 0) return false;
+	int w = (s->renderW + 1) / 2, h = (s->renderH + 1) / 2;
+	// (the image holds last frame's light and ground key too, which the pass reads before it writes: the memory of a ground.
+	// A new image, an emptied table, a history reset, a moved or grown grid (where a key names another cell) or a frame after
+	// one the pass did not run on (a table emptied or a history reset then went unseen) start without it.)
+	simd_int4 grid = {g->params.worldOrigin[0], g->params.worldOrigin[1], g->params.worldOrigin[2], (int32_t)g->params.info[0]};
+	bool remember = s->plantGround && !s->cache->cleared && !p->control.w && simd_all(s->plantGroundGrid == grid) &&
+	                s->plantGroundFrame + 1 == s->cache->frame;
+	s->plantGroundGrid = grid;
+	if (!s->plantGround || s->plantGround.width != (NSUInteger)w || s->plantGround.height != (NSUInteger)h) {
+		[s->plantGround release];
+		s->plantGround = giPixelTexture(s, MTLPixelFormatRGBA16Float, w, h,
+		                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, @"GI plants' ground light");
+		if (!s->plantGround) return false;
+		remember = false;
+	}
+	// (the pooled samples of its five nodes at which their light takes its whole weight: what five nodes unseen for two seconds
+	// keep of their old mean; negative: no memory this frame)
+	float full = (remember ? 1 : -1) * 5 * GI_CACHE_FADED;
+	MTLComputePassDescriptor *timed = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_CACHE, MTLDispatchTypeSerial) : nil;
+	id<MTLComputeCommandEncoder> c = timed ? [cb computeCommandEncoderWithDescriptor:timed] : [cb computeCommandEncoder];
+	if (!c) return false;
+	c.label = @"GI plants' ground";
+	[c setComputePipelineState:s->plantGroundPipeline];
+	[c setBytes:p length:sizeof(*p) atIndex:0];
+	[c setBytes:&full length:sizeof(full) atIndex:1];
+	[c setBuffer:g->cells offset:0 atIndex:2];
+	giCacheBind(s, c, 25);
+	[c setTexture:s->material atIndex:0];
+	[c setTexture:depth atIndex:1];
+	[c setTexture:s->rasterDepth atIndex:2];
+	[c setTexture:s->plantGround atIndex:3];
+	[c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[c endEncoding];
+	s->plantGroundFrame = s->cache->frame;
+	return true;
+}
 static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelParams *p, id<MTLTexture> scene,
                            id<MTLTexture> depth, id<MTLBuffer> gpu, id<MTLRenderPipelineState> compose,
                            id<MTLTexture> result, GiScene *near, bool wet) {
@@ -4384,12 +4445,14 @@ static void giPixelCompose(GiPixel *s, id<MTLCommandBuffer> cb, const GiPixelPar
 	[r setViewport:(MTLViewport){0, 0, s->renderW, s->renderH, 0, 1}];
 	[r setRenderPipelineState:packed ?: compose];
 	GiPixelParams sunlit;
-	if (s->playerSunDrawn) { // (the player's sun shadow: giPixelPlayerSun)
+	if (s->playerSunDrawn || s->plantGroundDrawn) { // (the player's sun shadow: giPixelPlayerSun; the plants' ground: giPixelPlantGround)
 		sunlit = *p;
-		sunlit.moverBounds[77].w = 1;
+		if (s->playerSunDrawn) sunlit.moverBounds[77].w = 1;
+		if (s->plantGroundDrawn) sunlit.moverBounds[78].w = 1;
 		p = &sunlit;
 	}
 	[r setFragmentTexture:s->playerSunDrawn ? s->playerSun : s->material atIndex:13];
+	[r setFragmentTexture:s->plantGroundDrawn ? s->plantGround : s->material atIndex:14];
 	[r setFragmentBytes:p length:sizeof(*p) atIndex:0];
 	[r setFragmentBuffer:gpu offset:0 atIndex:1];
 	[r setFragmentBuffer:near->cells offset:0 atIndex:2];
@@ -4566,6 +4629,7 @@ static int giPixelResolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scen
 		bool fold = (s->fixedBits & GI_FIXED_ROUGH_FOLD) != 0; // (mcopt.shade.ptgi.test.fixed.roughFold)
 		if (fold) giPixelRoughTrace(s, enc, cb, p, g, depth, scene.pixelFormat, wet);
 		s->playerSunDrawn = giPixelPlayerSun(s, cb, p, depth);
+		s->plantGroundDrawn = giPixelPlantGround(s, cb, p, depth, g);
 		giPixelCompose(s, cb, p, scene, depth, gpu, compose, result, g, wet);
 		if (!fold) giPixelRough(s, enc, cb, p, g, depth, scene, gpu);
 		id<MTLTexture> reflection = giPixelWaterReflect(s, enc, cb, p, g, depth, scene, gpu);

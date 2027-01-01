@@ -322,6 +322,18 @@ id<MTLTexture> mc_texture_new(Ctx *ctx, int format, int width, int height, int l
 	}
 }
 
+// A 2D texture on top of a buffer of its own (mc_texture_backing): rows of bytesPerRow, so a shader can read the texels from memory.
+id<MTLTexture> mc_texture_on_buffer(Ctx *ctx, int format, int width, int height, int bytesPerRow) {
+	@autoreleasepool {
+		id<MTLBuffer> buffer = [[ctx->device newBufferWithLength:(NSUInteger) bytesPerRow * height options:MTLResourceStorageModePrivate] autorelease];
+		MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat) format width:width height:height mipmapped:NO];
+		d.usage = MTLTextureUsageShaderRead;
+		d.storageMode = MTLStorageModePrivate;
+		return [buffer newTextureWithDescriptor:d offset:0 bytesPerRow:bytesPerRow]; // it keeps the buffer
+	}
+}
+id<MTLBuffer> mc_texture_backing(id<MTLTexture> texture) { return texture.buffer; }
+
 id<MTLTexture> mc_texture_view(id<MTLTexture> texture, int baseMip, int mips) {
 	NSUInteger slices = texture.textureType == MTLTextureTypeCube ? 6 : 1;
 	return [texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:texture.textureType

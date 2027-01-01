@@ -520,7 +520,7 @@ id<MTLTexture> mc_shade_ao_texture(Ctx *ctx, int w, int h, int table) {
 // executeSolid and classic transparency can share a logical pass. Store opaque depth and restore
 // the attachments for subsequent draws, just as for the opaque GI resolve.
 int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> target, id<MTLTexture> scene, id<MTLTexture> depth,
-                id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
+                id<MTLTexture> dhDepth, id<MTLTexture> history, id<MTLComputePipelineState> pre, id<MTLTexture> data,
                 id<MTLComputePipelineState> bake, id<MTLTexture> table,
                 id<MTLTexture> light, id<MTLTexture> previousLight,
                 id<MTLRenderPipelineState> filter, id<MTLTexture> filtered, const void *params, int size) {
@@ -551,6 +551,7 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
 			[c setComputePipelineState:pre];
 			[c setTexture:depth atIndex:0];
 			[c setTexture:data atIndex:1];
+			if (dhDepth) [c setTexture:dhDepth atIndex:2];
 			[c setBytes:params length:size atIndex:0];
 			// coLoss reaches 48 texels beyond a receiver. Include every possible 4x4 representative of
 			// that footprint so aoPlane writes the same empty border through mip 2 after a scale change.

@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
  * What mcopt needs to know about Distant Horizons before the game starts, read without loading any DH or Minecraft class:
  * whether it is installed, its version, and the rendering engine its config asks for.
  * <p>
- * DH 3.4.1 on 26.4 draws through the game's renderpearl API ("Blaze3D" engine), which mcopt implements in Metal. The
+ * DH on 26.4 draws through the game's renderpearl API ("Blaze3D" engine), which mcopt implements in Metal. The
  * only thing standing in the way is DH's backend check, which treats every backend that isn't called "Vulkan" as OpenGL
  * and then casts the lightmap to an OpenGL texture. {@code mcopt.metal.mixin.compat.DhRenderApiMixin} answers that check
  * for Metal (idea from mcopt PR #4 by CazzaCoder). It is version-gated: it applies only to the DH versions in
@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
  */
 public final class DhCompat {
 	public static final String MOD_ID = "distanthorizons";
-	public enum Format { LEGACY_33, MODEL_34, UNKNOWN }
+	public enum Format { LEGACY_33, MODEL_34, RECORD_35, UNKNOWN }
 
 	private DhCompat() {
 	}
@@ -62,15 +62,23 @@ public final class DhCompat {
 
 	public static Format format(String v) {
 		if (v == null) return Format.UNKNOWN;
-		// 26.4 ships only DH 3.4.1. Allow build suffixes without guessing a newer layout.
+		// Allow build suffixes without guessing a newer layout.
 		return switch (v.trim().split("[-+]", 2)[0]) {
 			case "3.4.1" -> Format.MODEL_34;
+			case "3.5.0" -> Format.RECORD_35;
 			default -> Format.UNKNOWN;
 		};
 	}
 
+	/** DH 3.5 asks for block ids and our stages, which read them, draw its terrain (mcopt.shade.dh.blocks=false: without them; at startup). */
+	public static boolean blockIds() {
+		return loaded() && format(version()) == Format.RECORD_35 && Boolean.getBoolean("mcopt.shade")
+			&& Boolean.parseBoolean(System.getProperty("mcopt.metal", "true"))
+			&& !"false".equals(System.getProperty("mcopt.shade.dh.light")) && !"false".equals(System.getProperty("mcopt.shade.dh.blocks"));
+	}
+
 	public static String range() {
-		return "3.4.1";
+		return "3.4.1, 3.5.0";
 	}
 
 	/**
@@ -93,8 +101,8 @@ public final class DhCompat {
 	 * makes {@code vanillaFadeMode} NONE in {@code <game dir>/config/DistantHorizons.toml} when it would be DOUBLE_PASS: the
 	 * value in the file, or DH's default when the file or the key is missing. Under mcopt-shade DOUBLE_PASS wipes the near
 	 * world (FT2.8 audit idx 100: only the LODs' dark silhouette is left under the sky), and DH settles the mode at startup,
-	 * so a live override can't fix it (ShadeDh). Preserve explicit modes other than DOUBLE_PASS. DH 3.4 deletes older
-	 * configs before reading any entries. Its v6 retains all v5 keys and types, adding the three Graphics.Model settings
+	 * so a live override can't fix it (ShadeDh). Preserve explicit modes other than DOUBLE_PASS. DH 3.4 and 3.5 delete older
+	 * configs before reading any entries. Their v6 retains all v5 keys and types, adding the three Graphics.Model settings
 	 * that DH fills at load. Upgrade only the known v5 -> v6 pair, leaving comments and unrelated values intact.
 	 */
 	public static String fixVanillaFade(Path gameDir) {
@@ -103,7 +111,7 @@ public final class DhCompat {
 
 	static String fixVanillaFade(Path gameDir, Format format) {
 		if (format == Format.UNKNOWN) return null;
-		int schema = format == Format.MODEL_34 ? 6 : 5;
+		int schema = format == Format.LEGACY_33 ? 5 : 6;
 		Path toml = gameDir.resolve("config").resolve("DistantHorizons.toml");
 		String tableName = "[client.advanced.graphics.quality]";
 		String setting = "\tvanillaFadeMode = \"NONE\"\n";

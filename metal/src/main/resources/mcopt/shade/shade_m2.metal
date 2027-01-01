@@ -430,6 +430,59 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 	return hue * (edge * near * gate * lightK * strength * 0.30);
 }
 
+#ifdef SHADE_AO
+// Both opaque meshes use exactly the same history, depth rejection and lighting weights.
+struct ShadeAoLight {
+	half visibility, blockVisibility;
+#ifdef SHADE_SSGI
+	half4 bounceLight;
+#endif
+};
+
+static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeResources &sr, float dhZ = 0.0) {
+	// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
+	uint packedScale = uint(sl.bounce.w);
+	half visibility = 1.0h, blockVisibility = 1.0h;
+#ifdef SHADE_SSGI
+	half4 bounceLight = 0.0h;
+	bool inRange = dhZ < 80.0 || (sl.dimTint.y > 0.0 && dhZ < 224.0);
+#else
+	bool inRange = dhZ < 224.0;
+#endif
+	if (packedScale != 0 && inRange) {
+		float4 prev = sf.prevViewProj * float4(p, 1.0);
+		float2 uvPrev = prev.xy / max(prev.w, 1e-4) * 0.5 + 0.5;
+		float2 size = float2(sr.aoPrev.get_width(), sr.aoPrev.get_height());
+		float2 live = round(size * float2(packedScale & 4095u, packedScale >> 12) / 4095.0 * 2.0) * 0.5;
+		float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
+		constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
+		half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
+		if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
+#ifdef SHADE_SSGI
+			&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
+#endif
+			) {
+			// A power curve preserves the gradient into a crease. The signed colour correction
+			// and the torch it corrects must share exactly the same block-light attenuation.
+			visibility = pow(saturate(ao.r), half(sl.dimTint.y));
+			blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
+		}
+#ifdef SHADE_SSGI
+		if (dhZ < 80.0) {
+			half4 ssgiSample = sr.ssgiPrev.sample(aoLinear, q);
+			if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < min(0.2, 0.025 * prev.w))
+				bounceLight = ssgiSample;
+		}
+#endif
+	}
+	return {visibility, blockVisibility
+#ifdef SHADE_SSGI
+		, bounceLight
+#endif
+	};
+}
+#endif
+
 // (fantasy) The rim needs the surface's own world position (the direction to the eye), so shadeLit2 takes it.
 //
 // p: camera-relative world position of the fragment. A caller with no position (the water's stand-in, the Nether/End) passes
@@ -957,6 +1010,13 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 	float d = length(p);
 	float3 v = p / max(d, 1e-4);
+	// (issue #184) The border fog fades the land into the sky the sky pass draws behind it: below the horizon shadeSkyLookup
+	// darkens the horizon row with depth. Into the horizon row itself (before 2026-12; mcopt.shade.fogHorizonClamp=true, the
+	// SHADE_FEATURE_FOG_HORIZON_CLAMP bit), land seen from above took the brighter horizon: hills at the render distance's
+	// edge stood as pale ghosts against the darker sky round them, most of all without Distant Horizons. The aerial blend
+	// keeps the horizon row: its colour is the air's own light, the path's length is in apMix. Only the clear sky's share is
+	// darkened: clouds composited over it (seen from above them) keep their own light, as the sky pass draws them
+	float edgeBelow = shadeFeature(L, SHADE_FEATURE_FOG_HORIZON_CLAMP) ? 1.0 : shadeSkyBelow(v.y);
 	bool air = f.fogColor.a < 0.5;
 	bool smoothAir = shadeAirSmooth(L);
 	float ap = shadeAerialAp(d, v.y, f, L);
@@ -980,7 +1040,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 		return radiance;
 	}
-	float3 skyBehind = float3(0.0);
+	float3 skyBehind = float3(0.0), clearSky = float3(0.0);
+	float skyT = 1.0; // how much of clearSky the clouds' composite left in skyBehind
 	// the border fog's amount (applied last, below): computed first, the clouds' lookup needs it
 	float edge = 0.0;
 	if (air) {
@@ -996,7 +1057,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 	bool needSky = apMix > 0.0 || (air && L.fogMisc.z > 0.0 && edge > 0.002);
 	if (needSky) {
 		float3 vs = float3(v.x, max(v.y, 0.0), v.z);
-		skyBehind = shadeSkyLookup(vs, lut, s, f);
+		clearSky = shadeSkyLookup(vs, lut, s, f);
+		skyBehind = clearSky;
 		if (R != nullptr && L.clouds0.w > 0.5) {
 			float wc = v.y >= 0.0 ? 1.0 : smoothstep(0.0, 24.0, L.clouds0.x);
 			if (!shadeCloudDev(L, SHADE_CLOUD_DEV_OLD_FOG)) {
@@ -1035,7 +1097,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 							else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
 						}
 					}
-					skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
+					skyT = mix(1.0, cl.a, wc);
+					skyBehind = skyBehind * skyT + cl.rgb * wc;
 				}
 			}
 		}
@@ -1051,11 +1114,11 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 #ifdef MCOPT_GI
 	if (air && edge > 0.002) {
-		radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+		radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
 		if (hdrTransmission != nullptr) *hdrTransmission *= 1.0 - edge;
 	}
 #else
-	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
 #endif
 	return radiance;
 }

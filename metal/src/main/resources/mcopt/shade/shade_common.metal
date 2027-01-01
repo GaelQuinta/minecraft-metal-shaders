@@ -497,6 +497,9 @@ static inline float3 shadeLutDirection(float2 uv, constant ShadeFrame &f) {
 	return float3(h.x * c, y, h.y * c);
 }
 
+// The darkening below the horizon (1 above it): what shadeSkyLookup multiplies the horizon row by toward dir.y
+static inline float shadeSkyBelow(float y) { return y < 0.0 ? mix(1.0, 0.55, saturate(-y * 3.0)) : 1.0; }
+
 // The atmosphere's radiance toward dir (linear, pre-exposure) from the LUT; directions below the horizon read the horizon
 // row, darkened with depth (the ground's haze). The sky and the terrain's fog both come from here, so they meet exactly.
 // (FT2.12) uMin > 0: the azimuth no nearer the sun than u = uMin (0.7071 = 90 degrees from it), i.e. the sky without its glow
@@ -510,7 +513,7 @@ static inline float3 shadeSkyLookup(float3 dir, texture2d<half> lut, sampler s, 
 	float v = sqrt(saturate(dir.y));
 	float2 uv = (float2(u, v) * float2(SHADE_LUT_W - 1, SHADE_LUT_H - 1) + 0.5) / float2(SHADE_LUT_W, SHADE_LUT_H);
 	float3 sky = float3(lut.sample(s, uv, level(0.0)).rgb);
-	return dir.y < 0.0 ? sky * mix(1.0, 0.55, saturate(-dir.y * 3.0)) : sky;
+	return sky * shadeSkyBelow(dir.y);
 }
 
 // Air fog for lit terrain (pre-exposure): fade into the sky behind it (the LUT toward p), with vanilla's distances

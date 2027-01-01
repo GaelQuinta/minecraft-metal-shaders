@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
+import mcopt.metal.shade.dh.ShadeDh;
 import org.joml.Vector4fc;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryStack;
@@ -374,6 +375,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 		// A redirect that keeps the pass's attachments only hands its pipelines to the delegate (native shading's lite tier).
 		PassDelegate keptDelegate = redirect != null && redirect.keepsAttachments() ? redirect.delegate() : null;
 		if (keptDelegate != null) redirect = null;
+		int[] formats = redirect != null && redirect.delegate() == null ? redirect.colorFormats() : null;
 		List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> passColors = PassAttachments.colors(descriptor);
 		PassAttachments.@Nullable Attachment<OptionalDouble> passDepth = PassAttachments.depth(descriptor);
 		List<PassAttachments.@Nullable Attachment<Optional<Vector4fc>>> colors = redirect != null ? List.of() : passColors;
@@ -470,7 +472,7 @@ final class MetalEncoder implements CommandEncoderBackend {
 			if (mcopt.metal.cpu.Cpu.PASS_AB) mcopt.metal.cpu.Cpu.PASS_TIMER.end();
 			if (mcopt.metal.shade.ShadeBindings.ON && continued == 0) mcopt.metal.shade.ShadeBindings.bind(this.ctx, this.enc); // a new encoder has no bindings
 			this.passLazy = lazy && colorCount <= this.passColors.length;
-			if (this.passLazy) {
+			if (this.passLazy || formats != null && formats.length == 2 && ShadeDh.aoTarget(formats)) {
 				for (int i = 0; i < colorCount; i++) this.passColors[i] = MemoryUtil.memGetAddress(colorHandles + i * 8L);
 				this.passColorCount = colorCount;
 				this.passDepth = depthHandle;
@@ -505,7 +507,6 @@ final class MetalEncoder implements CommandEncoderBackend {
 			}
 			if (continued == 0) this.encoderIndex++;
 		}
-		int[] formats = redirect != null && redirect.delegate() == null ? redirect.colorFormats() : null;
 		this.passFormats = formats;
 		if (redirect != null && redirect.depth() != 0) {
 			this.currentPass = new MetalRenderPass(this, true, 0, 0, sub ? width : redirect.width(), sub ? height : redirect.height(), redirect.delegate(), formats);
@@ -716,18 +717,29 @@ final class MetalEncoder implements CommandEncoderBackend {
 			return;
 		}
 		this.flushClear(t);  // (ends the open render encoder: other attachments)
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			long colors = stack.nmalloc(8, Math.max(1, this.passColorCount) * 8);
-			long clears = stack.ncalloc(4, Math.max(1, this.passColorCount) * 5, 4);  // all zero: load
-			for (int i = 0; i < this.passColorCount; i++) MemoryUtil.memPutAddress(colors + i * 8L, this.passColors[i]);
-			Native.renderBegin(this.enc, this.passColorCount, colors, clears, this.passDepth, 0, 0, this.passWidth, this.passHeight);
-		}
+		this.reloadPass();
 		this.currentPass.restoreAfterSplit();
 		this.lazySplits++;
 		long now = System.nanoTime();
 		if (now - this.lazySplitLog > 10_000_000_000L) {
 			System.out.println("mcopt-metal: lazy clears split a pass " + this.lazySplits + " times so far (" + t.getLabel() + ")");
 			this.lazySplitLog = now;
+		}
+	}
+
+	void dropDhDepth() {
+		this.passFormats = null;
+		this.passColorCount = 1;
+		this.reloadPass();
+		mcopt.metal.shade.ShadeBindings.bind(this.ctx, this.enc);
+	}
+
+	private void reloadPass() {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long colors = stack.nmalloc(8, Math.max(1, this.passColorCount) * 8);
+			long clears = stack.ncalloc(4, Math.max(1, this.passColorCount) * 5, 4);  // all zero: load
+			for (int i = 0; i < this.passColorCount; i++) MemoryUtil.memPutAddress(colors + i * 8L, this.passColors[i]);
+			Native.renderBegin(this.enc, this.passColorCount, colors, clears, this.passDepth, 0, 0, this.passWidth, this.passHeight);
 		}
 	}
 
@@ -875,7 +887,14 @@ final class MetalEncoder implements CommandEncoderBackend {
 		this.trace("writeToTexture", destination, width + "x" + height);
 		this.flushClear(destination);
 		GpuBufferSlice staging = this.transientMemory.uploadGpu(source, 16L, GpuBuffer.USAGE_COPY_SRC);
-		int bytesPerRow = width * destination.getFormat().blockSize();
+		int texel = destination.getFormat().blockSize(), bytesPerRow = width * texel;
+		long records = ((MetalTexture) destination).recordBuffer;
+		if (records != 0) { // the draws read the buffer, so the copy goes to the buffer as well: Metal orders the two
+			for (int row = 0, rows = width == mcopt.metal.shade.dh.ShadeDh.RECORD_ROW ? 1 : height; row < rows; row++)
+				Native.blitBuffer(this.enc, this.use(staging.buffer()).handle, staging.offset() + (long) row * bytesPerRow, records,
+					((y + row) * (long) mcopt.metal.shade.dh.ShadeDh.RECORD_ROW + x) * texel, rows == 1 ? (long) bytesPerRow * height : bytesPerRow);
+			return;
+		}
 		Native.blitBufferToTexture(this.enc, this.use(staging.buffer()).handle, staging.offset(), bytesPerRow, bytesPerRow * height,
 			((MetalTexture) destination).handle, layer, mip, x, y, width, height);
 	}
