@@ -159,10 +159,10 @@ defaults draw the sky as released.
   (about 40 ms of GPU on an M1 Max) and only that one is kept (a dust bake is 16 MiB: 2048x1024 instead of 1024x512); a
   bake that fails leaves the released look.
 - **Deeper night sky** (`mcopt.shade.nightDepth`: off, 10, 20): the night sky's picture 10 or 20 % darker toward the
-  zenith, the horizon unchanged (`shadeNightDepth`; the water's looks at the plain sky take it too, so the mirror matches;
-  the clouds' sky term and the terrain's sky reflections still read the plain table). The light on the land comes from the
-  sky table, which is left alone (the terrain moved by
-  less than 0.02 of a display level in the lab, with a full moon and with none).
+  zenith, the horizon unchanged (`shadeNightDepth`; the looks at the plain sky of the water, the far sea and the puddles take
+  it too, so the mirrors match; the clouds' sky term, labPBR's sky reflections and the sky seen from under water still read
+  the plain table). The light on the land comes from the sky table, which is left alone (the terrain moved by less than 0.02
+  of a display level in the lab, with a full moon and with none).
 
 Cost, M1 Max, the sky function alone over 3840x2160 with every pixel in the star branch (the worst case; a synthetic LUT,
 the old and the new function in one library, alternated, medians of 3 runs x 9 rounds x 25 frames): the defaults +0.010 ms
