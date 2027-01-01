@@ -215,6 +215,10 @@ public final class ShadeFrameUpdater {
 			moonPhaseIndex = phase;
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
+			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			f.meteorShower = level != null && ShadeMeteors.showerNight(Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L), ShadeMeteors.nights(),
+				mcopt.metal.shade.clouds.ShadeClouds.followsWeather() ? mcopt.metal.shade.clouds.CloudConfig.clearDays() : 0f,
+				mcopt.metal.shade.clouds.CloudConfig.SEED) ? 1f : 0f;
 			Vector3fc skyColor = sky.skyColor;
 			if (skyColor != null) {
 				f.skyColor[0] = skyColor.x();
@@ -225,6 +229,7 @@ public final class ShadeFrameUpdater {
 			f.sunDir.set(0f, 1f, 0f);
 			f.moonDir.set(0f, -1f, 0f);
 			f.starBrightness = 0f;
+			f.meteorShower = 0f;
 		}
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
