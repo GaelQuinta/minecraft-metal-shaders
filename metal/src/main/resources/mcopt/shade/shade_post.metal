@@ -733,9 +733,12 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 				// the resolved one, so how much of the pixel is near terrain, the part without fog, comes from the resolved depth too.
 				// This frame's jittered depth alone left dark dots there (#205). Off the edges it decides as before: right away over
 				// a surface that just came or went (the resolved share takes ~14 frames), and without the read for most of the image.
+				// With haze edges on, the Nether already gathered these four depths above (useTaaDepth is false).
+#ifndef SHADE_HAZE_EDGE
 				constexpr sampler gatherClamp(coord::normalized, address::clamp_to_edge, filter::nearest);
 				float2 t0 = floor(clamp(uv * dsize - 0.5, float2(0.0), dsize - 1.001));
 				float4 dq = depth.gather(gatherClamp, (t0 + 1.0) / float2(depth.get_width(), depth.get_height()));
+#endif
 				if (any(dq > 0.0) && any(dq <= 0.0)) {
 					half4 td = taaDepth.read(sp); // (sp: the pixel c came from, the heat shimmer moves it)
 					float vN = float(td.b), vF = float(td.a);
@@ -746,7 +749,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 						d = v > 60000.0 || pz <= 0.0 ? 0.0 : max(pz / max(v, 0.01) - f.proj[2][2], 1e-6);
 						if (d > 0.0) wp = shadeWorldFromDepth(uv, d, f);
 						vlNearD = d;
-						if (lodBehind) {
+						if (lodBehind && td.g < 1.0h) {
 							vlNearW = float(td.g); // (the bloom below weighs the two layers by it too)
 							// The LODs' own colour, from the neighbours past the edge's blend where the resolved depth has nothing near: only
 							// the near part gets the fog. Fog over the mix of both is too dark by w (1 - w) (1 - T) (far - near), a thin

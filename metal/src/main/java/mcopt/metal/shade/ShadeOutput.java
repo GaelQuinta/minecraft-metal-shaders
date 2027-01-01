@@ -75,7 +75,8 @@ public final class ShadeOutput {
 	 * at the render scale of the chosen output, so DH's full-viewport copy still covers exactly the world.
 	 */
 	public static boolean available() {
-		return !taauMode() || ShadeConfig.HDR && !ShadePost.failed() && !ShadeBindings.fallback() && (Live.b("mcopt.shade.output.dhTaau", true) || !mcopt.metal.DhCompat.loaded());
+		return !taauMode() || ShadeConfig.HDR && ShadeBindings.ready() && ShadePost.active() && !ShadeBindings.fallback()
+			&& (Live.b("mcopt.shade.output.dhTaau", true) || !mcopt.metal.DhCompat.loaded());
 	}
 
 	/** The chosen output height (the property read live: a bench phase may set it directly), or -1 for native. */

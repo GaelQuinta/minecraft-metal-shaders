@@ -1,15 +1,22 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 package mcopt.metal.shade;
 
+import java.io.IOException;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import mcopt.metal.MetalBridge;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import static java.lang.foreign.ValueLayout.*;
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /**
  * Path tracing's shaders compiled before they are needed (mcgiwarm.h). With Metal's shader cache cold (the first launch, the
@@ -938,42 +945,61 @@ public final class GiWarmUp {
 		}
 	}
 
-	/**
-	 * With the archive off: the archive files an earlier version wrote in this game directory (mcopt-cache/ptgi/ptgi-*.binarchive,
-	 * up to 1 GiB each) deleted, once a session, on the archive's worker, with the temporary files of saves that did not end
-	 * (ptgi-*.binarchive.<pid>.tmp, or an older build's ptgi-*.binarchive.tmp; kept while that process runs, as
-	 * mc_gipixel_archive_open does). Only those names, only that folder. Never throws.
-	 */
+	/** Open each component from the filesystem root without following links. Keep the directory handle for all deletes. */
+	private static SecureDirectoryStream<Path> openArchiveDirectory(Path dir) throws IOException {
+		if (dir.getParent() == null) {
+			var root = Files.newDirectoryStream(dir);
+			if (root instanceof SecureDirectoryStream<Path> secure) return secure;
+			root.close();
+			throw new IOException("Secure directory operations unavailable");
+		}
+		try (var parent = openArchiveDirectory(dir.getParent())) {
+			return parent.newDirectoryStream(dir.getFileName(), NOFOLLOW_LINKS);
+		}
+	}
+
+	/** Archive off: remove only this game's old archives and abandoned saves, once on the worker. */
 	private static void dropArchives() {
-		try (var files = java.nio.file.Files.list(frameSetPath().getParent())) {
-			long[] dropped = new long[3]; // archives, save leftovers, bytes
-			files.filter(f -> {
-				String name = f.getFileName().toString();
-				if (!name.startsWith("ptgi-") || !java.nio.file.Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false;
-				if (name.endsWith(".binarchive") || name.endsWith(".binarchive.tmp")) return true; // (and an older build's <archive>.tmp)
-				int at = name.lastIndexOf(".binarchive.");
-				if (at < 0 || !name.endsWith(".tmp")) return false;
-				String pid = name.substring(at + ".binarchive.".length(), name.length() - ".tmp".length());
-				try {
-					long p = Long.parseLong(pid);
-					return p > 0 && p != ProcessHandle.current().pid() && ProcessHandle.of(p).isEmpty();
-				} catch (NumberFormatException e) {
-					return false;
-				}
-			}).forEach(f -> {
-				try {
-					long size = java.nio.file.Files.size(f);
-					java.nio.file.Files.delete(f);
-					dropped[f.getFileName().toString().endsWith(".tmp") ? 1 : 0]++;
-					dropped[2] += size;
-				} catch (Throwable t) {
-					// (left as it is)
-				}
-			});
-			if (dropped[0] + dropped[1] > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s) and %d unfinished save(s), %.1f MB",
-				ARCHIVE, dropped[0], dropped[1], dropped[2] / 1048576.0));
+		try {
+			Path dir = frameSetPath().getParent().toAbsolutePath();
+			for (Path part : dir) if (part.toString().equals("..")) return;
+			dropArchives(dir.normalize());
 		} catch (Throwable t) {
-			// (no folder, or it cannot be read: nothing to delete)
+			// No cache or unsafe path: leave it alone.
+		}
+	}
+
+	private static void dropArchives(Path dir) throws IOException {
+		Path cacheRoot = dir.getParent();
+		if (!cacheRoot.endsWith("mcopt-cache") || !dir.endsWith("ptgi")) return;
+		try (var files = openArchiveDirectory(dir)) {
+			Path realRoot = cacheRoot.toRealPath();
+			if (!realRoot.equals(cacheRoot) || !dir.toRealPath().equals(realRoot.resolve("ptgi"))) return;
+			// giArchivePath: shaderHash's eight bytes in hex, GPU and OS (localized, sanitized by mcgiarchive.h).
+			// Saves append .<pid>.tmp, or just .tmp in earlier builds.
+			String field = "[\\p{L}\\p{M}\\p{N}_-]";
+			Pattern archive = Pattern.compile("ptgi-[0-9a-f]{16}-" + field + "+-" + field + "*[0-9]" + field + "*"
+				+ "\\.binarchive(?:\\.(?:([1-9][0-9]{0,9})\\.)?tmp)?");
+			int dropped = 0, saves = 0;
+			long bytes = 0;
+			for (Path entry : files) {
+				Path name = entry.getFileName();
+				var match = archive.matcher(name.toString());
+				if (!match.matches()) continue;
+				try {
+					if (match.group(1) != null && ProcessHandle.of(Integer.parseInt(match.group(1))).isPresent()) continue;
+					var attrs = files.getFileAttributeView(name, BasicFileAttributeView.class, NOFOLLOW_LINKS).readAttributes();
+					if (!attrs.isRegularFile()) continue;
+					files.deleteFile(name);
+					if (name.toString().endsWith(".tmp")) saves++;
+					else dropped++;
+					bytes += attrs.size();
+				} catch (IOException | IllegalArgumentException e) {
+					// A vanished file, an invalid pid or a failed delete: skip it.
+				}
+			}
+			if (dropped + saves > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s) and %d unfinished save(s), %.1f MB",
+				ARCHIVE, dropped, saves, bytes / 1048576.0));
 		}
 	}
 
