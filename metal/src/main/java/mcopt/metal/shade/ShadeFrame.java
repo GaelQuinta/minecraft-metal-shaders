@@ -249,7 +249,9 @@ public final class ShadeFrame {
 		float[] l = this.sky.lightDir;
 		put4(b, LIGHT_DIR_WORLD, l[0], l[1], l[2], this.sky.sunLight ? 1 : 0);
 		float[] c = this.sky.light;
-		put4(b, SUN_COLOR, c[0], c[1], c[2], ShadeSky.luma(c[0], c[1], c[2]));
+		// w (#170): the sky's extra sun aureole's scale (skyAureole). It was the light's luminance, which the shaders only ever
+		// tested for w >= 0.
+		put4(b, SUN_COLOR, c[0], c[1], c[2], skyAureole());
 		// w: live, mcopt.shade.water.swellGlowSky (1): the sun's glow through the swell's crests is weighted by the water's sky light, as
 		// the sun on the terrain is; 0 = as before, the glow wherever the shadow value says lit, which it does in every cave
 		// (water.metal shadeWaterAbove, SHADE_WATER_SWELL)
@@ -315,6 +317,28 @@ public final class ShadeFrame {
 	public void setShadowTexels(float texel0, float texel1) {
 		this.cascadeTexel0 = texel0;
 		this.cascadeTexel1 = texel1;
+	}
+
+	/** (#170) Set by ShadePost once the lens effects' pipelines are built (off the render thread, the first time one is switched
+	 * on): until then the sun glare doesn't draw. */
+	static volatile boolean lensReady;
+
+	/**
+	 * (#170) The scale of the sky's extra sun aureole (shade_m2.metal shadeSkyRadiance2: a Mie lobe on top of the atmosphere's,
+	 * near white out to ~20 degrees around a high sun). 1, the sky as it always was, unless the sun glare's Natural style can
+	 * draw: then it goes down with the glare's strength to half at 100 % and stays there up to 200 %, and the glare's lobes carry
+	 * that light instead (shade_post.metal shadeSunGlare), so they read over the open sky and not only over clouds (lab 535, M1
+	 * Max: the rings 9-18 degrees off the sun within -5..+3 of 255 of the effect off). Not while the pipelines are still being
+	 * built, nor for Diffraction, nor with only the reflections or the ring on; the shader keeps it whole where the glare can't
+	 * draw (the camera in water, lava or powder snow). Reflections that read last frame's image near the sun (water, puddles,
+	 * PBR) mirror the sky as the screen shows it; putting the missing half back in the water's (a prototype, masked where a cloud
+	 * hid it) changed the reflection by under 1/255 with the sun 3 and 5 degrees up (lab 540): not worth a second sky term.
+	 */
+	static float skyAureole() {
+		if (!lensReady) return 1f;
+		float s = Live.f(ShadePost.SUN_GLARE, 0f, 0f, 2f);
+		if (s <= 0f || "diffraction".equals(Live.s(ShadePost.SUN_GLARE_STYLE, "natural"))) return 1f;
+		return 1f - 0.5f * Math.min(s, 1f);
 	}
 
 	private static void put4(ByteBuffer b, int at, float x, float y, float z, float w) {

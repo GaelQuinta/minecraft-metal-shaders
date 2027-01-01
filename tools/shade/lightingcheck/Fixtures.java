@@ -29,7 +29,7 @@ public class Fixtures {
         return f;
     }
     static byte[] pack(ShadeFrame f, ShadeLook l) {
-        ByteBuffer b = ByteBuffer.allocateDirect(ShadeFrame.SIZE + ShadeLook.SIZE + 96).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b = ByteBuffer.allocateDirect(ShadeFrame.SIZE + ShadeLook.SIZE + 112).order(ByteOrder.LITTLE_ENDIAN);
         f.pack(b.slice(0, ShadeFrame.SIZE)); l.pack(b.slice(ShadeFrame.SIZE, ShadeLook.SIZE), f);
         int p = ShadeFrame.SIZE + ShadeLook.SIZE;
         b.putFloat(p+64, 2); b.putFloat(p+68, 4); b.position(p+72); l.putHdrCurve(b, 4); b.putFloat(p+92, 1);

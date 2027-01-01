@@ -20,7 +20,7 @@ working on `m3`, `m3-clouds` and `m3-weather`. When everything is merged and tes
    resources, hand prewarm...). Then the blob row of 8.1: with End shadows, drop the blob where `flags.z != 0 &&
    flags.x != SHADE_DIM_NETHER` (combine with the base agent's UV2 gate).
 2. Merge `m3-clouds` (after its fix agent: Gael's sunset sea lines). Expected conflicts: `vl.metal` / `ShadeVl` (vl-stable's
-   temporal changes vs clouds' `vl_march` with ShadeLook 17 + ShadeResources 19), terrain shadow line (+ cloud shadow),
+   temporal changes vs clouds' `vl_march` with ShadeLook 17 + ShadeResources 20), terrain shadow line (+ cloud shadow),
    fog line (`&sr` variant inside `if (!dims)`), `sky.fs.metal` (aurora, flash before the clouds composite), `water.metal`,
    `mcshade.m SHADE_RESOURCES 16`, `ShadeLook` offsets (8.2). Entities: `shadow *= shadeCloudShadow(...)` (8.6).
 3. Merge `m3-weather` (after its fix agent). ShadeResources 4-6 (weatherNoise, prevDepth, shadowTint), dev bits

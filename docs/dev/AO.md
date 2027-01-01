@@ -216,7 +216,7 @@ map's, through `shadeAoLight` and its depth test. It shades terrain only: entiti
 - **Filter**: a 3 × 3 tent over the texels at the receiver's depth. Both textures are R8 at half resolution.
 - **No history.** The reprojection does not know how a plant sways, so an accumulated edge left one copy of itself per frame
   on moving grass. The march has no per-frame noise either, so there is nothing to accumulate.
-- **Slots**: `ShadeResources` 19. Entries are read by offset, so 18 keeps a placeholder without SSGI. `dimTint.z` carries the
+- **Slots**: `ShadeResources` 20. Entries are read by offset, so 18 keeps a placeholder without SSGI. `dimTint.z` carries the
   block light's share plus twice the strength in percent.
 - A failure to build it switches off the contact shadows alone.
 

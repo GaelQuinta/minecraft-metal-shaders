@@ -156,9 +156,9 @@ static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user
 #define SHADE_FEATURE_CLOUDS 4096  // M3 volumetric clouds (mcopt.shade.clouds): ShadeLook.clouds0.w says whether they draw this frame
 
 struct ShadeGpu {
-	float4 sh[9];          //   0  reserved (M2b: irradiance SH)
-	float4 sunAtCamera;    // 144  reserved
-	float4 moonAtCamera;   // 160  reserved
+	float4 sh[9];          //   0  reserved (M2b: irradiance SH); (#170, shade_flare_vis) [0] / [1]: the lens flare's sun / moon colour, [2].x the sky's share around the sun
+	float4 sunAtCamera;    // 144  (#170 lens flare, shade_flare_vis) the sun's x visibility, y exposed luminance, zw screen uv
+	float4 moonAtCamera;   // 160  (#170) the same for the moon
 	float4 exposure;       // 176  x exposure applied this frame (pre-exposure), y metered target, z last frame's, w log2 of x
 	float4 scene;          // 192  x mean log2 scene luminance (metered), y canopy factor (reserved), z sun visibility (reserved), w frames
 	uint histogram[64];    // 208  log-luminance histogram being accumulated this frame (cleared by the reduce)
@@ -203,6 +203,7 @@ struct ShadeResources {
 #else
 	texture2d<half> _slot19;
 #endif
+	texture2d<half> lensFlare;   // 20 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
