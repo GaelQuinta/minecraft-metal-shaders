@@ -151,6 +151,7 @@ static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user
 #define SHADE_FEATURE_STARS 16     // procedural stars, Milky Way and moon (vanilla's stars and moon are dropped)
 #define SHADE_FEATURE_HAZE 32      // height haze and mist, border fog
 #define SHADE_FEATURE_LIGHT_V2 64  // lighting model v2
+#define SHADE_FEATURE_FOG_HORIZON_CLAMP 2048 // the border fog fades into the horizon row, not the sky drawn below it (shadeFogAir2; old look)
 #define SHADE_FEATURE_CLOUDS 4096  // M3 volumetric clouds (mcopt.shade.clouds): ShadeLook.clouds0.w says whether they draw this frame
 
 struct ShadeGpu {

@@ -957,6 +957,13 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 	float d = length(p);
 	float3 v = p / max(d, 1e-4);
+	// (issue #184) The border fog fades the land into the sky the sky pass draws behind it: below the horizon shadeSkyLookup
+	// darkens the horizon row with depth. Into the horizon row itself (before 2026-12; mcopt.shade.fogHorizonClamp=true, the
+	// SHADE_FEATURE_FOG_HORIZON_CLAMP bit), land seen from above took the brighter horizon: hills at the render distance's
+	// edge stood as pale ghosts against the darker sky round them, most of all without Distant Horizons. The aerial blend
+	// keeps the horizon row: its colour is the air's own light, the path's length is in apMix. Only the clear sky's share is
+	// darkened: clouds composited over it (seen from above them) keep their own light, as the sky pass draws them
+	float edgeBelow = shadeFeature(L, SHADE_FEATURE_FOG_HORIZON_CLAMP) ? 1.0 : shadeSkyBelow(v.y);
 	bool air = f.fogColor.a < 0.5;
 	bool smoothAir = shadeAirSmooth(L);
 	float ap = shadeAerialAp(d, v.y, f, L);
@@ -980,7 +987,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 		return radiance;
 	}
-	float3 skyBehind = float3(0.0);
+	float3 skyBehind = float3(0.0), clearSky = float3(0.0);
+	float skyT = 1.0; // how much of clearSky the clouds' composite left in skyBehind
 	// the border fog's amount (applied last, below): computed first, the clouds' lookup needs it
 	float edge = 0.0;
 	if (air) {
@@ -996,7 +1004,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 	bool needSky = apMix > 0.0 || (air && L.fogMisc.z > 0.0 && edge > 0.002);
 	if (needSky) {
 		float3 vs = float3(v.x, max(v.y, 0.0), v.z);
-		skyBehind = shadeSkyLookup(vs, lut, s, f);
+		clearSky = shadeSkyLookup(vs, lut, s, f);
+		skyBehind = clearSky;
 		if (R != nullptr && L.clouds0.w > 0.5) {
 			float wc = v.y >= 0.0 ? 1.0 : smoothstep(0.0, 24.0, L.clouds0.x);
 			if (!shadeCloudDev(L, SHADE_CLOUD_DEV_OLD_FOG)) {
@@ -1035,7 +1044,8 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 							else cl = mix(float4(0.0, 0.0, 0.0, 1.0), cl, sharp);
 						}
 					}
-					skyBehind = skyBehind * mix(1.0, cl.a, wc) + cl.rgb * wc;
+					skyT = mix(1.0, cl.a, wc);
+					skyBehind = skyBehind * skyT + cl.rgb * wc;
 				}
 			}
 		}
@@ -1051,11 +1061,11 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #endif
 #ifdef MCOPT_GI
 	if (air && edge > 0.002) {
-		radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+		radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
 		if (hdrTransmission != nullptr) *hdrTransmission *= 1.0 - edge;
 	}
 #else
-	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f), edge);
+	if (air && edge > 0.002) radiance = mix(radiance, needSky ? skyBehind - clearSky * (skyT * (1.0 - edgeBelow)) : shadeSkyLookup(float3(v.x, max(v.y, 0.0), v.z), lut, s, f) * edgeBelow, edge);
 #endif
 	return radiance;
 }
