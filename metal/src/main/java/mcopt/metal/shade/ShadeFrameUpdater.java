@@ -216,6 +216,11 @@ public final class ShadeFrameUpdater {
 			int phase = Live.b(ShadeLook.U + "moonPhases", true) ? sky.moonPhase.index() : 0;
 			f.moonPhase = MOON_BRIGHTNESS[Math.floorMod(phase, 8)];
 			moonPhaseIndex = phase;
+			// (blood moon) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			// and the game's own phase: "Moon phases" off draws every moon full, which makes none of them an eclipse
+			long clock = level != null ? level.getDefaultClockTime() : 6000L;
+			ShadeBloodMoon.update(Math.floorDiv(clock - 6000L, 24000L), Math.floorMod(clock, 24000L) >= 6000L,
+				Math.floorMod(sky.moonPhase.index(), 8) == 0, (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI))));
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
 			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
@@ -234,6 +239,7 @@ public final class ShadeFrameUpdater {
 			f.moonDir.set(0f, -1f, 0f);
 			f.starBrightness = 0f;
 			f.meteorShower = 0f;
+			ShadeBloodMoon.clear();
 		}
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
