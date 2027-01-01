@@ -455,6 +455,8 @@ public final class ShadeOptions {
 
 		page("Atmósfera", "Atmosphere", "Neblinas, niebla, lluvia y colores del atardecer.", "Haze, mist, fog, rain and sunset colours.",
 			pctInt(U + "haze", "Neblina del aire", "Air haze", "La neblina azulada del aire.", "The bluish haze in the air.", 0, 200, 100),
+			pct(U + "hazeColour", "Neblina neutra", "Neutral haze", "El color de la neblina del aire: 0% = el azul de siempre, 100% = gris neutro, como aire con polvo o humedad. No cambia cuánta hay.",
+				"The air haze's colour: 0% = the usual blue, 100% = a neutral grey, like dusty or humid air. It doesn't change how much there is.", 0, 100, 0),
 			pct(U + "mist", "Neblina del suelo", "Ground mist", "La neblina baja sobre el suelo y el agua.", "The low mist over the ground and water.", 0, 300, 100),
 			pct(U + "morningMist", "Neblina matinal", "Dawn mist", "La neblina extra de la mañana.", "The extra mist in the morning.", 0, 300, 100),
 			pct(U + "distanceHaze", "Neblina a lo lejos", "Distance haze", "Qué tanto se pierde el paisaje lejano en el aire.", "How much far land fades into the air.", 0, 400, 100),

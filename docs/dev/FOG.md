@@ -166,3 +166,26 @@ ring 15 px wide), old / fix:
 With DH (32 chunks), twelve views (four poses, one of them above the clouds, each at noon and at full and new moon): the
 frame means agree to 0.01 luma, at most 754 pixels differ by more than 6 levels (stars and TAA). The work is the same lookups and
 one multiply, so no cost was looked for.
+
+## The air haze's colour (issue #168)
+
+`mcopt.shade.user.hazeColour` (live, 0 to 1, 0 by default; Shaders... > Atmosphere, "Neutral haze"). The air layer takes blue out
+of a view 4.5 times as fast as red (`ShadeLook.HAZE_SIGMA`) and scatters it back in the same ratio: right for clean air, a blue
+filter over far brown land. The control moves the three extinctions toward their own luminance before they are packed
+(`ShadeLook.hazeSigma`, `fogR.rgb`):
+
+| Colour | Blue / red extinction |
+|---|---|
+| 0 % (as released) | 4.55 |
+| 25 % | 3.09 |
+| 50 % | 2.14 |
+| 100 % | 1.00 |
+
+- The density stays (same luminance, `hazeSigmaLuma` is unchanged), so the god rays' medium and the "Air haze" slider mean the same.
+- It is one uniform. The final pass, the terrain's own fog, Distant Horizons' LODs and the volumetric light all read `fogR`, so
+  the chunks and the LODs change together, and there is no shader change to pay for.
+- What the haze scatters is still the sun's and the sky's light: at 100 % it has the colour of the daylight, not a fixed grey.
+- The aerial blend into the sky behind (`shadeFogAir2`) and the border fog are left alone. They end in the sky that is drawn
+  behind the land; a tint there would make far hills stop short of the horizon's colour.
+
+`tools/shade/lightingcheck/run.sh` checks that 0 packs the released uniforms bit for bit and that only `fogR.rgb` ever moves.

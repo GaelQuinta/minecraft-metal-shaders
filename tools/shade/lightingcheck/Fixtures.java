@@ -64,6 +64,29 @@ public class Fixtures {
         }
         System.out.println("OK independent black hole, single tap and lava controls");
     }
+    /** (issue #168) the air haze's colour: blue as released at 0 and unset, one sigma for every channel at 1, the same luminance all along. */
+    static void hazeColour() {
+        String key = "mcopt.shade.user.hazeColour";
+        byte[] released = snapshot("outdoor");
+        float[] first = null;
+        try {
+            for (float k : new float[] {0f, .25f, .5f, 1f}) {
+                System.setProperty(key, Float.toString(k));
+                byte[] now = snapshot("outdoor");
+                if (k == 0f) check(Arrays.equals(released, now), "haze colour 0 is the released uniform, bit for bit");
+                ByteBuffer b = ByteBuffer.wrap(now).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
+                float r = b.getFloat(ShadeLook.FOG_R), g = b.getFloat(ShadeLook.FOG_R + 4), bl = b.getFloat(ShadeLook.FOG_R + 8);
+                float y = .2126f * r + .7152f * g + .0722f * bl;
+                if (first == null) first = new float[] {bl / r, y};
+                check(Math.abs(y / first[1] - 1) < 1e-4f, "the haze's density stays at colour " + k);
+                check(k < 1f || Math.abs(bl / r - 1) < 1e-4f && Math.abs(g / r - 1) < 1e-4f, "neutral haze");
+                // only the air layer's extinction moves
+                for (int i = 0; i < now.length; i++) check(i >= ShadeFrame.SIZE + ShadeLook.FOG_R && i < ShadeFrame.SIZE + ShadeLook.FOG_R + 12 || now[i] == released[i], "only fogR.rgb moves");
+                System.out.printf(Locale.ROOT, "  haze colour %3.0f%%: blue / red extinction %.2f%n", k * 100, bl / r);
+            }
+        } finally { System.clearProperty(key); }
+        System.out.println("OK air haze colour");
+    }
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]); Files.createDirectories(out);
         boolean baseline = args.length > 1 && args[1].equals("baseline");
@@ -78,6 +101,7 @@ public class Fixtures {
         System.setProperty("mcopt.shade.light2", "true");
         if (baseline) return;
         materialLook(out);
+        hazeColour();
         caveLook(out);
         // Current is the default, and changing the same live option back restores the packed scene.
         ShadeOption option = ShadeOptions.all().stream().filter(o -> o.key.equals(KEY)).findFirst().orElseThrow();

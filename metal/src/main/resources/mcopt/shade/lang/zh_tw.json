@@ -176,6 +176,8 @@
   "Haze, mist, fog, rain and sunset colours.": "霧氣、薄霧、霧、雨和日落色彩。",
   "Air haze": "大氣霧",
   "The bluish haze in the air.": "空氣中偏藍的霧氣。",
+  "Neutral haze": "中性霧色",
+  "The air haze's colour: 0% = the usual blue, 100% = a neutral grey, like dusty or humid air. It doesn't change how much there is.": "大氣霧的顏色：0% = 平時的藍色，100% = 中性灰，像含有灰塵或水氣的空氣。不改變霧的濃度。",
   "Ground mist": "地面薄霧",
   "The low mist over the ground and water.": "地面和水面上的低矮薄霧。",
   "Dawn mist": "晨霧",

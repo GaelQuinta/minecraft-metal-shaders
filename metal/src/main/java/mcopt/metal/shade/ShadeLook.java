@@ -654,7 +654,8 @@ public final class ShadeLook {
 		boolean fogOff = fogMode == ShadeSettings.FOG_OFF;
 		if (fogOff) hazeScale = 0f;
 		hazeScale *= caveAirDensity;
-		put4(b, FOG_R, HAZE_SIGMA[0] * haze * hazeScale, HAZE_SIGMA[1] * haze * hazeScale, HAZE_SIGMA[2] * haze * hazeScale, HAZE_H);
+		float neutral = hazeNeutral();
+		put4(b, FOG_R, hazeSigma(0, neutral) * haze * hazeScale, hazeSigma(1, neutral) * haze * hazeScale, hazeSigma(2, neutral) * haze * hazeScale, HAZE_H);
 		// (FT2.7, audit idx 49) the mist's albedo goes to 0.6 with the rain as its other terms do, linearly: a step at rain 0.5 cut its
 		// in-scatter (aM / (1 - aM / 2)) by half in one frame, the fog popped darker as the rain came in
 		// (fantasy style) the mist layer sits lower and reaches higher, so valleys, rivers and forest floors gather it and the hills
@@ -1091,7 +1092,23 @@ public final class ShadeLook {
 	}
 
 	// ---- values for modules (volumetric light: its open-air medium follows E06's haze and mist) ---------------------------
-	/** Luminance of the haze extinction at its base (1/block), as packed in fogR this frame. */
+	/**
+	 * (issue #168) mcopt.shade.user.hazeColour, live: 0 = the clean air's blue, as released; 1 = a neutral haze, as air with dust
+	 * and moisture in it. It only moves the ratio between the channels of the air layer's extinction (fogR), which everything that
+	 * draws the haze reads (the final pass, the terrain's own fog, Distant Horizons' LODs, the god rays): one value for all of them,
+	 * so no seam between the chunks and the LODs. The aerial blend and the border fog keep the sky's own colour, so far land still
+	 * dissolves into the horizon that is drawn behind it.
+	 */
+	static float hazeNeutral() {
+		return Live.f(U + "hazeColour", 0f, 0f, 1f);
+	}
+
+	/** The air haze's extinction at its base for channel c, moved toward its own luminance: the density (hazeSigmaLuma) stays. */
+	static float hazeSigma(int c, float neutral) {
+		return HAZE_SIGMA[c] + (luma(HAZE_SIGMA[0], HAZE_SIGMA[1], HAZE_SIGMA[2]) - HAZE_SIGMA[c]) * neutral;
+	}
+
+	/** Luminance of the haze extinction at its base (1/block), as packed in fogR this frame (whatever its colour: hazeSigma). */
 	public float hazeSigmaLuma(ShadeFrame f) {
 		return luma(HAZE_SIGMA[0], HAZE_SIGMA[1], HAZE_SIGMA[2]) * (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
 	}
