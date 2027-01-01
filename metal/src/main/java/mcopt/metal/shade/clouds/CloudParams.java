@@ -151,7 +151,8 @@ public final class CloudParams {
 			// below the horizon the colour stays that of the setting sun (the column through the planet's shadow turns pure
 			// red): the light fades out instead
 			ShadeSky.transmittanceAbove(Math.max(mid - SEA, 0f) * CloudConfig.altitudeScale() / 1000f, Math.max(sunY, 0.01f), f.mie, t); // (1.1: live)
-			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
+			// (lunar orbit) multiply by f.sunVisible so clouds dim with the sun during a solar eclipse
+			float k = ShadeSky.SUN_INTENSITY * f.sunVisible * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
 			// (1.2.9 look pass, Look2 clouds) the sun leaves the layer sooner below the horizon (no saturated orange deck in the blue
 			// hour), and its light gets the low sun's pink-gold tint the ground's light gets (ShadeLook, Look2.sunTint)
 			float kc = mcopt.metal.shade.Look2.k("clouds");

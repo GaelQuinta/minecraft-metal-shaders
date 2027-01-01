@@ -26,8 +26,12 @@ import java.nio.ByteBuffer;
  * There is one value, the strength (0 none .. 1 the moon fully turned), and everything follows it: ShadeSky is given the
  * moonlight's colour and amount (its moonTint, moonLight, moonGlowKeep), the shaders get the strength and the tone in two bytes of
  * ShadeFrame.ambientAway.w (packFrame; shade_common.metal shadeBloodMoon), where 0 is every other night: with the key off
- * nothing is written and the picture is the one from before. Whatever else decides when the moon turns and how far (an
- * eclipse on a moon orbit of its own, say) has only this strength to drive.
+ * nothing is written and the picture is the one from before.
+ * <p>
+ * The lunar orbit's eclipses (mcopt.shade.lunar, LunarOrbit) turn the moonlight red the same way, in a copper tone: this
+ * class is the one place a red moon's tint comes from, whichever of the two makes it (update's eclipse). Two things stay the
+ * blood moon's own (turned): its disc (shadeBloodDisc; on the orbit the Earth's shadow crosses the disc pixel by pixel) and
+ * the light it keeps (the orbit has its own share, ShadeFrame.moonLit).
  * <p>
  * Which nights: only a full moon turns (the eclipse a blood moon is happens at the full moon), and among the full moons
  * the share the player chose, by a hash of the night's number as the aurora's nights (a night belongs to the day it starts
@@ -45,6 +49,8 @@ public final class ShadeBloodMoon {
 	static final float[] COPPER = {1.45f, 0.70f, 0.40f}, CRIMSON = {1.50f, 0.22f, 0.18f};
 	/** Where between the two the blood moon's colour sits (mcopt.shade.bloodMoon.tone: 0 copper .. 1 crimson). */
 	static final float TONE = 0.8f;
+	/** The tone of a lunar eclipse's moonlight on the lunar orbit: the copper the Earth's shadow has on the disc (shadeMoonDisc). */
+	static final float ECLIPSE_TONE = 0.32f;
 	/** How much of its light the moon keeps when it has turned (mcopt.shade.bloodMoon.light). */
 	static final float LIGHT = 0.8f;
 	/**
@@ -58,7 +64,7 @@ public final class ShadeBloodMoon {
 
 	/** This frame's strength and tone as the bytes the shaders get, so both sides work with the same numbers. */
 	private static int strengthByte, toneByte;
-	private static float light = 1f, size = 1f, glow = 1f;
+	private static float light = 1f, size = 1f, glow = 1f, turned;
 	/** The night that is a blood moon's, while it lasts (update). */
 	private static long bloodNight = Long.MIN_VALUE;
 
@@ -101,10 +107,11 @@ public final class ShadeBloodMoon {
 	/**
 	 * Once a frame, before the atmosphere (ShadeFrameUpdater). night: the night's number; phaseTonight: the game's phase is
 	 * this night's (the phase moves on at sunrise, the night's number at noon: from sunrise to noon the phase is already the
-	 * next night's); fullMoon: the game's moon is full (its own phase, whatever "Moon phases" draws); dayTime as envelope's.
+	 * next night's); fullMoon: this night's moon is full (LunarOrbit.fullMoonTonight: the game's own phase, whatever "Moon phases"
+	 * draws, or the real orbit's); dayTime as envelope's; eclipse: the share of the disc in the Earth's umbra (ShadeFrame.moonRed).
 	 * mcopt.shade.bloodMoon.strength (dev, live): holds the strength whatever the night, to look at it and time it.
 	 */
-	public static void update(long night, boolean phaseTonight, boolean fullMoon, float dayTime) {
+	public static void update(long night, boolean phaseTonight, boolean fullMoon, float dayTime, float eclipse) {
 		float odds = odds();
 		float held = Live.f(KEY + ".strength", -1f, -1f, 1f);
 		// The night is a blood moon's from its noon to the next: decided while the phase is its own, and after the sunrise
@@ -114,18 +121,24 @@ public final class ShadeBloodMoon {
 		boolean turns = night == bloodNight;
 		float s = held >= 0f ? held : turns ? envelope(dayTime) : 0f;
 		size = held > 0f || (held < 0f && turns) ? Live.f(KEY + ".size", SIZE, 1f, 2f) : 1f;
-		set(s, Live.f(KEY + ".tone", TONE, 0f, 1f), Live.f(KEY + ".light", LIGHT, 0.1f, 2f));
+		turned = s;
+		// the two reds as one: the stronger's strength, the tones weighed by each one's share
+		float e = Math.max(0f, Math.min(1f, eclipse)), tone = Live.f(KEY + ".tone", TONE, 0f, 1f);
+		if (e > 0f) tone = (tone * s + ECLIPSE_TONE * e) / (s + e);
+		set(Math.max(s, e), tone, 1f + (Live.f(KEY + ".light", LIGHT, 0.1f, 2f) - 1f) * s);
 	}
 
 	/** No blood moon (no overworld sky this frame). */
 	public static void clear() {
 		size = 1f;
+		turned = 0f;
 		set(0f, 0f, 1f);
 	}
 
-	private static void set(float strength, float tone, float keep) {
+	/** strength, tone: the tint's; l: the moonlight's amount over a plain night's. */
+	private static void set(float strength, float tone, float l) {
 		int sb = Math.round(Math.max(0f, Math.min(1f, strength)) * 255f), tb = sb == 0 ? 0 : Math.round(tone * 255f);
-		float l = sb == 0 ? 1f : 1f + (keep - 1f) * (sb / 255f);
+		if (sb == 0) l = 1f;
 		if (sb == strengthByte && tb == toneByte && l == light) return;
 		strengthByte = sb;
 		toneByte = tb;
@@ -141,9 +154,14 @@ public final class ShadeBloodMoon {
 		ShadeSky.moonStamp++;
 	}
 
-	/** 0 none .. 1 the moon fully turned. */
+	/** How red the moonlight is, 0..1, whatever turned it. */
 	public static float strength() {
 		return strengthByte / 255f;
+	}
+
+	/** How far a blood moon has turned, 0 none .. 1 (without a lunar eclipse's red): its disc's (ShadeLook celestial[2].w). */
+	public static float turned() {
+		return turned;
 	}
 
 	/** The moon's disc over its usual size, the whole of a blood moon's night. */

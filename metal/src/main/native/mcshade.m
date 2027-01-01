@@ -53,6 +53,8 @@ static id<MTLBuffer> gpuBuffer;
 // (shooting stars, meteor showers: mc_shade_set_meteors) ShadeMeteorBuf, in the frame's ring slot. Not retained either.
 static id<MTLBuffer> meteorBuffer;
 static uint64_t meteorOffset;
+// (real moon map) albedo and normal atlases, retained here; fragment textures 40 and 41 (sky.fs.metal), the dummy while nil.
+static id<MTLTexture> moonMaps[2];
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
@@ -275,6 +277,7 @@ int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
 		[r setVertexBuffer:resourceBuffer offset:0 atIndex:19];
 		[r setFragmentBuffer:resourceBuffer offset:0 atIndex:19];
 		useResources(r, MTLRenderStageVertex | MTLRenderStageFragment, nil);
+		for (int i = 0; i < 2; i++) [r setFragmentTexture:(moonMaps[i] ?: dummyTexture) atIndex:40 + i];
 	}
 	if (meteorBuffer) [r setFragmentBuffer:meteorBuffer offset:meteorOffset atIndex:20];
 	return 1;
@@ -355,6 +358,14 @@ void mc_shade_resource(int index, id<MTLTexture> texture) {
 	[resourceTextures[index] release];
 	resourceTextures[index] = texture;
 	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : shadeFallback(index)).gpuResourceID._impl;
+}
+
+// (real moon map) which: 0 albedo, 1 normal; nil unbinds. Encoders already made keep their own reference.
+void mc_shade_moon_map(int which, id<MTLTexture> texture) {
+	if (which < 0 || which > 1 || moonMaps[which] == texture) return;
+	[texture retain];
+	[moonMaps[which] release];
+	moonMaps[which] = texture;
 }
 
 // The next ShadeResources slot (ring of `ring` slots, 2..SHADE_RES_RING_MAX: more than the frames in flight), starting as a
