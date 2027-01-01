@@ -475,7 +475,8 @@ public final class OwnTerrain {
 		this.encoder = encoder;
 		this.ctx = MetalBridge.ctx(encoder);
 		this.enc = MetalBridge.enc(encoder);
-		this.own = OwnNative.create(this.ctx, (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (OwnWaterMerge.ON ? "#define OWN_WATER_SEAMS " + OwnWaterMerge.SEAM_PX + "\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + (mcopt.metal.shade.terrain.ShadeTerrain.ON ? mcopt.metal.shade.terrain.ShadeTerrain.prefix() : "") + resource("/mcopt/own/terrain.metal"), COMPACT, FAT, CPU_CLIP);
+		long warm = warmed(this.ctx);
+		this.own = warm != 0 ? warm : OwnNative.create(this.ctx, source(), COMPACT, FAT, CPU_CLIP);
 		if (mcopt.metal.shade.terrain.ShadeTerrain.ON) mcopt.metal.shade.terrain.ShadeTerrain.created(this.own, OwnWaterMerge.ON); // mcopt-shade: its slots
 		// -Dmcopt.own.hizTile=true: the per-quad path's pyramid in one tiled pass for its first five levels (padded to 32 texels)
 		applyNativeFlags();
@@ -513,6 +514,75 @@ public final class OwnTerrain {
 		this.pickRing();
 		for (int i = 0; i < FRAMES; i++) this.dirty[i] = new int[256];
 		System.out.println("mcopt-own: near terrain on (arena " + (long) this.arenaPhysicalUnits * ARENA_QUAD / (1 << 20) + " MB" + (COMPACT ? ", compact vertices" : "") + ")");
+	}
+
+	/** The native library's source: terrain.metal behind this session's defines. */
+	private static String source() {
+		return (OwnPosTable.ON ? "#define OWN_EXACT_POS 1\n" : "") + (OwnQrec.ON ? "#define OWN_QREC 1\n" : "") + (VCOUNT ? "#define OWN_VCOUNT 1\n" : "") + (TFLAT ? "#define OWN_TFLAT 1\n" : "") + (OwnWaterMerge.ON ? "#define OWN_WATER_SEAMS " + OwnWaterMerge.SEAM_PX + "\n" : "") + (TPROBE > 0 ? "#define OWN_TPROBE " + TPROBE + "\n" : "") + (OwnFrag.EXACT_SHIFT != 2 ? "#define A1_SH " + OwnFrag.EXACT_SHIFT + "\n" : "") + (mcopt.metal.shade.terrain.ShadeTerrain.ON ? mcopt.metal.shade.terrain.ShadeTerrain.prefix() : "") + resource("/mcopt/own/terrain.metal");
+	}
+
+	/**
+	 * (issue #219) The native part (its library and compute pipelines: 2.5 s with Metal's shader cache empty), built on the shader
+	 * pool from the game's start instead of in the first world's first frame, which takes it over. FutureTask: whichever thread comes
+	 * first builds it, the other waits for that build.
+	 */
+	private static java.util.concurrent.@Nullable FutureTask<Long> warm;
+	private static long warmCtx;
+
+	/**
+	 * ShadeCompile's warm-up task for own's terrain, or null when there is none to do. Called on the thread that creates the Metal
+	 * device: the classes and the source are resolved here, so the pool's thread initializes none of them.
+	 */
+	public static @Nullable Runnable warmUp(long ctx) {
+		if (!FLAG || !mcopt.metal.shade.terrain.ShadeTerrain.ON || warm != null) return null;
+		String source = source();
+		boolean seams = OwnWaterMerge.ON;
+		int[] kinds = worldKinds();
+		int kernels = OwnFrag.warmKernels(), lanes = OwnFrag.warmCullLanes();
+		var task = new java.util.concurrent.FutureTask<>(() -> {
+			long own = OwnNative.create(ctx, source, COMPACT, FAT, CPU_CLIP);
+			try {
+				OwnNative.uoccMake(own);
+				OwnNative.warmKernels(own, kernels, lanes);
+				mcopt.metal.shade.terrain.ShadeTerrain.warmUp(ctx, own, seams, kinds); // (before a waiting world can take own over)
+			} catch (Throwable t) {
+				System.out.println("[mcopt] shade: own terrain's stages not built ahead: " + t);
+			}
+			return own;
+		});
+		warmCtx = ctx;
+		warm = task;
+		return () -> {
+			task.run();
+			try {
+				task.get();
+			} catch (InterruptedException | java.util.concurrent.ExecutionException e) {
+				throw new IllegalStateException(e.getCause() != null ? e.getCause() : e);
+			}
+		};
+	}
+
+	/** The kinds of own's draws in a world with this session's flags (mcown.m's cutout argument), without the probes' and mesh ones. */
+	private static int[] worldKinds() {
+		java.util.List<Integer> kinds = new java.util.ArrayList<>(OwnFrag.worldKinds());
+		if (TRANSLUCENT) for (int lean = 0; lean < (THALF ? 2 : 1); lean++) for (int pre : new int[] {OwnFrag.K_WPRE, 0})
+			kinds.add(3 | (THALF ? OwnFrag.K_HALF : 0) | (lean == 1 ? 1 << 19 : 0) | pre | OwnFrag.tKind());
+		return kinds.stream().mapToInt(Integer::intValue).toArray();
+	}
+
+	/** The warm-up's native part for the terrain being created on ctx; 0: none, or it failed (created as without it, with its error). */
+	private static long warmed(long ctx) {
+		var task = warm;
+		if (task == null || warmCtx != ctx) return 0;
+		task.run(); // (nothing if the pool has started it)
+		try {
+			return task.get();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return 0;
+		} catch (java.util.concurrent.ExecutionException e) {
+			return 0;
+		}
 	}
 
 	private static String resource(String path) {

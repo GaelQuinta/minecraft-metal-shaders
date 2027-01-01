@@ -60,6 +60,11 @@ public final class ShadeCompile {
 	public static final boolean PARALLEL = Shade.ENABLED && Boolean.parseBoolean(System.getProperty("mcopt.shade.compile.parallel", "true"));
 	/** The warm-up of shade's own libraries and pipelines (mcopt.shade.compile.warm, default true; needs PARALLEL). */
 	static final boolean WARM = PARALLEL && Boolean.parseBoolean(System.getProperty("mcopt.shade.compile.warm", "true"));
+	/**
+	 * (issue #219) Also own's terrain and its shaded stages, water included (mcopt.shade.compile.terrain, default true; needs WARM):
+	 * false = built from the first world frame on, as up to 2.0.3, for A/B with Metal's cache empty.
+	 */
+	private static final boolean WARM_TERRAIN = WARM && Boolean.parseBoolean(System.getProperty("mcopt.shade.compile.terrain", "true"));
 	/** Threads (mcopt.shade.compile.threads; default 0 = Metal's maximumConcurrentCompilationTaskCount for the device). */
 	private static final int THREADS = Integer.getInteger("mcopt.shade.compile.threads", 0);
 	/** QoS class of the threads (mcopt.shade.compile.qos): initiated (default), utility or default. */
@@ -70,7 +75,7 @@ public final class ShadeCompile {
 	private static final int PRIORITY_PREWARM = 0, PRIORITY_WARM = 1, PRIORITY_BACKGROUND = 2;
 
 	private static @Nullable ThreadPoolExecutor pool;
-	private static int threads, maxTasks;
+	private static int threads, maxTasks, threadQos;
 	private static final AtomicLong SEQ = new AtomicLong();
 	// warm-up progress
 	private static long startNs, warmDoneNs;
@@ -113,7 +118,7 @@ public final class ShadeCompile {
 		try {
 			maxTasks = ShadeNative.compileSetup(ctx, Boolean.parseBoolean(System.getProperty("mcopt.shade.compile.maximize", "true")) ? 1 : 0);
 			threads = Math.max(1, Math.min(16, THREADS > 0 ? THREADS : maxTasks > 0 ? maxTasks : Runtime.getRuntime().availableProcessors()));
-			int qos = switch (QOS) {
+			int qos = threadQos = switch (QOS) {
 				case "utility" -> 0x11;
 				case "default" -> 0x15;
 				default -> 0x19; // user-initiated
@@ -152,6 +157,53 @@ public final class ShadeCompile {
 		if (pool == null) return false;
 		execute(new Job(r, PRIORITY_BACKGROUND));
 		return true;
+	}
+
+	private static @Nullable List<Runnable> held = new ArrayList<>();
+	/** afterLoad's later builds not started yet, in order, and how many run (at most a third of the pool's threads). */
+	private static final java.util.ArrayDeque<Runnable> LATER = new java.util.ArrayDeque<>();
+	private static int laterRunning;
+
+	/**
+	 * (issue #219) background(r) once the game's own shaders are in ({@link #loaded}): Metal runs only so many compiles at once, and
+	 * with its cache empty own terrain's stages in front of the game's took the resource load from 4 s to 27. first: what a world's
+	 * first frames draw with, on the pool as any; the rest a few at a time and at utility, below the game's workers: at the pool's
+	 * QoS they took the cores from the opening world's data load (9 s instead of 0.6), and with every compile slot taken a pipeline
+	 * the render thread builds itself waited behind them (4 s). False: as background.
+	 */
+	public static synchronized boolean afterLoad(Runnable r, boolean first) {
+		if (pool == null) return false;
+		Runnable go = first ? () -> background(r) : () -> later(r);
+		if (held != null) held.add(go);
+		else go.run();
+		return true;
+	}
+
+	/** The game's shaders are in (ShadeShadersLoadedMixin), or a world is starting anyway: what afterLoad held starts, in its order. */
+	public static synchronized void loaded() {
+		List<Runnable> now = held;
+		held = null;
+		if (now != null) now.forEach(Runnable::run);
+	}
+
+	private static synchronized void later(@Nullable Runnable r) {
+		if (r != null) LATER.add(r);
+		while (laterRunning < Math.max(1, threads / 3) && !LATER.isEmpty()) {
+			Runnable next = LATER.poll();
+			laterRunning++;
+			background(() -> {
+				ShadeNative.compileThreadQos(0x11);
+				try {
+					next.run();
+				} finally {
+					ShadeNative.compileThreadQos(threadQos);
+					synchronized (ShadeCompile.class) {
+						laterRunning--;
+						later(null);
+					}
+				}
+			});
+		}
 	}
 
 	private static void execute(Job job) {
@@ -223,6 +275,14 @@ public final class ShadeCompile {
 	 */
 	private static List<Map.Entry<String, Runnable>> warmUps(long ctx) {
 		List<Map.Entry<String, Runnable>> w = new ArrayList<>();
+		if (WARM_TERRAIN) {
+			try {
+				Runnable terrain = mcopt.metal.own.OwnTerrain.warmUp(ctx);
+				if (terrain != null) w.add(Map.entry("own terrain", terrain)); // (first: the longest, and its stages follow it)
+			} catch (LinkageError e) {
+				// (the offline checks: no game classes)
+			}
+		}
 		// ShadeBindings.init (mc_shade_lut_init: same descriptor as ShadeRender.pipeline with no blending)
 		w.add(Map.entry("sky LUT", () -> warm(ctx, ShadeMsl.lut(), new Pso("shade_lut_vs", "shade_lut_fs", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE))));
 		if (ShadeConfig.HDR) {
@@ -262,6 +322,14 @@ public final class ShadeCompile {
 		if (ShadeConfig.HDR && mcopt.metal.shade.weather.ShadeWeather.ON && (mcopt.metal.shade.weather.ShadeWeather.PUDDLES || mcopt.metal.shade.weather.ShadeWeather.SNOW)) {
 			// ShadeWeather.bakeNoise
 			w.add(Map.entry("weather noise", () -> warm(ctx, mcopt.metal.shade.weather.ShadeWeather.noiseSource(), Pso.fullScreen("shade_wx_noise_fs", ShadeRender.RG16F))));
+		}
+		if (ShadeConfig.HDR && (Live.b("mcopt.shade.ao", false) || Live.b("mcopt.shade.ssgi", false))) {
+			// ShadeAo.allocate (the bounced light's passes only while it is on)
+			w.add(Map.entry("ambient occlusion", () -> {
+				warm(ctx, ShadeAo.source(false), new Pso("ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE), Pso.kernel("cortao_pre"), Pso.kernel("cortao_table"));
+				if (Live.b("mcopt.shade.ssgi", false)) warm(ctx, ShadeAo.source(true), new Pso("ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE),
+					new Pso("ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE));
+			}));
 		}
 		if (ShadeConfig.HDR && mcopt.metal.shade.dims.DimsConfig.AURORA != 0 && !"false".equals(System.getProperty("mcopt.shade.aurora.half"))) {
 			// ShadeAurora.render (the first night with an aurora; 2.0.1 opt: RG11B10F)

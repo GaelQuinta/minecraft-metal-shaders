@@ -115,11 +115,15 @@ final class ShadeAo {
 		return pending;
 	}
 
+	/** The source of the visibility passes, or with bounce of the joint pass and its filter (ShadeCompile's warm-up builds both too). */
+	static String source(boolean bounce) {
+		return ShadeMsl.resource("ao.metal") + (bounce ? "\n#define SSGI_PASS\n" : "") + ShadeMsl.resource("cortao.metal")
+			+ (bounce ? ShadeMsl.resource("ssgi.metal") : "");
+	}
+
 	private static void allocate(int w, int h) {
 		if (ssgi && joint == 0) {
-			String source = ShadeMsl.resource("ao.metal") + "\n#define SSGI_PASS\n"
-				+ ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("ssgi.metal");
-			long lib = ShadeRender.library(source);
+			long lib = ShadeRender.library(source(true));
 			try {
 				joint = ShadeRender.pipeline(lib, "ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE);
 				spatial = ShadeRender.pipeline(lib, "ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE);
@@ -128,10 +132,8 @@ final class ShadeAo {
 			}
 		}
 		if (cortao == 0 || (debug && debugPipeline == 0)) {
-			String source = ShadeMsl.resource("ao.metal");
 			boolean compile = cortao == 0;
-			if (compile) source += ShadeMsl.resource("cortao.metal");
-			long lib = ShadeRender.library(source);
+			long lib = ShadeRender.library(compile ? source(false) : ShadeMsl.resource("ao.metal"));
 			try {
 				if (compile) {
 					cortao = ShadeRender.pipeline(lib, "ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE);
