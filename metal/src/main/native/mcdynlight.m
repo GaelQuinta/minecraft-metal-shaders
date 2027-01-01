@@ -277,7 +277,7 @@ void mc_dl_irr(Enc *enc, DlState *s, int x0, int y0, int z0, int w, int h, int d
 // buffers with each frame's slot lists, and the header the CPU fills every frame (bound by value: vertex bytes 15, compute bytes
 // 0). With the module off or failed, 1-texel stand-ins and an "off" header are bound instead (the shaders still declare the slots).
 #define CL_RING_MAX 8
-#define CL_HEADER 96
+#define CL_HEADER 208 // ShadeColorLights (96) and the coloured glow's sprites (104), rounded up to 16 as MSL does (ColorLights.HEADER)
 typedef struct {
 	id<MTLComputePipelineState> floodPso, clearPso, orePso;
 	id<MTLTexture> fine, coarse, ore, oreDummy;
