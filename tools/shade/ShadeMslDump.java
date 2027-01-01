@@ -76,10 +76,12 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("sunrise.vs.metal"), s3 + ShadeMsl.skyStage("sunrise_sunset.vs.metal"));
 		Files.writeString(out.resolve("stars.vs.metal"), s3 + ShadeMsl.skyStage("stars.vs.metal"));
 		// FT1: Distant Horizons' LOD terrain stages (ShadeDh), with DH's uniform order (shared, unique, lightmap, frag, atlas)
-		String sd = MetalShaderRegistry.slotDefines(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
-		for (boolean model : new boolean[] {false, true}) {
-			String name = model ? "dh_terrain_34" : "dh_terrain";
-			String prefix = sd + ShadeMsl.prelude() + (model ? "#define SHADE_DH_34\n" : "");
+		for (String layout : List.of("", "_34", "_35", "_35_blocks")) {
+			List<String> slots = new java.util.ArrayList<>(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
+			if (layout.startsWith("_35")) slots.addAll(List.of("uQuadRecords", "uModelQuadTable")); // DH 3.5: faces read from a texture and a table
+			String name = "dh_terrain" + layout;
+			String prefix = MetalShaderRegistry.slotDefines(slots) + ShadeMsl.prelude() + (layout.isEmpty() ? "" : "#define SHADE_DH_34\n")
+				+ (layout.startsWith("_35") ? "#define SHADE_DH_35\n" : "") + (layout.endsWith("_blocks") ? "#define SHADE_DH_BLOCKS\n" : ""); // (DhBlocks)
 			Files.writeString(out.resolve(name + ".vs.metal"), prefix + ShadeMsl.resource("dh_terrain.vs.metal"));
 			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));

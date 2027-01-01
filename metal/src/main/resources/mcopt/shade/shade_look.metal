@@ -142,6 +142,7 @@ struct ShadeLook {
 #define SHADE_DH_SHORE 4
 #define SHADE_DH_COVERAGE 8
 #define SHADE_DH_FACES 16
+#define SHADE_DH_GLOW 32
 static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user1.y) >> 1) & bit) != 0; }
 
 #define SHADE_FEATURE_HDR 1        // the world draws into the HDR target (shaders output pre-exposed linear radiance)
