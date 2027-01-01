@@ -56,11 +56,6 @@ constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
 
 #ifdef MCOPT_GI
-// (path tracing's cutout pre-pass) The cutout's colour after its depth pre-pass (mcown.m OWN_K_CEQ, OwnFrag's cutoutPre): depth
-// EQUAL against what shade_own_cpre_fs kept, so no alpha test of its own. With one, the draw would be alpha-tested again: shaded
-// fragment by fragment in order, with no hidden surface removal (OwnFrag.cutoutPre).
-constant bool SO_CEQ_SET [[function_constant(60)]];
-constant bool SO_CEQ = is_function_constant_defined(SO_CEQ_SET) && SO_CEQ_SET;
 // Four color targets only in the path-tracing capture pass. Other variants specialize to
 // their original single target and don't evaluate any receiver data.
 constant bool SO_GI_SET [[function_constant(42)]];
@@ -1050,9 +1045,10 @@ fragment void shade_own_wpre_fs(ShadeOwnIn in [[stage_in]], constant ShadeFrame 
 // cutoutPre, mcown.m OWN_K_CPRE). An alpha-tested draw is shaded in order, fragment by fragment, with no hidden surface removal,
 // and under the capture pass's four targets that overdraw is costly (OwnFrag.cutoutPre has the numbers). This stage writes no
 // colour: it keeps the fragments shade_own_fs's alpha test
-// keeps and drops the rest. The colour draw after it (OWN_K_CEQ, SO_CEQ: depth EQUAL, both with the same one-unit depth bias)
-// then shades one fragment a pixel with no alpha test, so the coverage is this stage's alone: keep it in step with shade_own_fs's
-// (its texture coordinates, its sampling and its vertex colour's alpha).
+// keeps and drops the rest. The colour draw after it (OWN_K_CEQ: depth EQUAL, both with the same one-unit depth bias) then shades
+// only the layers at the depth kept here, one fragment a pixel but where layers share a plane (a firefly bush or an open
+// eyeblossom and its glow). It keeps its alpha test for those: depth EQUAL alone lets the clear texels of one layer cover the
+// other. Keep this stage's test in step with shade_own_fs's (its texture coordinates, its sampling and its vertex colour's alpha).
 fragment void shade_own_cpre_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [[buffer(28)]], constant SoTerrain &t [[buffer(29)]],
 	texture2d<float> atlas [[texture(26)]], sampler atlasSampler [[sampler(14)]], constant ShadeFrame &sf [[buffer(16)]]) {
 	float2 uv = in.texCoord0;
@@ -1212,11 +1208,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_OWN_NONCE
 	if (in.fragCoord.x < -float(SHADE_OWN_NONCE)) discard_fragment(); // (dev: -Dmcopt.shade.terrain.nonce, a cold Metal cache)
 #endif
-#ifdef MCOPT_GI
-	if (SO_CUTOUT && !SO_CEQ && color.a < SO_CUTOUT_LIMIT) discard_fragment();
-#else
 	if (SO_CUTOUT && color.a < SO_CUTOUT_LIMIT) discard_fragment();
-#endif
 #endif
 	float2 envFog = float2(fog.FogEnvironmentalStart, fog.FogEnvironmentalEnd), renderFog = float2(fog.FogRenderDistanceStart, fog.FogRenderDistanceEnd);
 	float4 fogColor = float4(fog.FogColor);

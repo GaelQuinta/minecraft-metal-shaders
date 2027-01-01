@@ -636,7 +636,7 @@ static int ownFlowNormals(int kind, int shadeFs) {
 }
 
 // (path tracing's cutout pre-pass: OwnFrag's cutoutPre) a cutout draw's depth pre-pass, no colour, terrain_own.metal
-// shade_own_cpre_fs; and the cutout's colour after it, with no alpha test (SO_CEQ; drawn with depth EQUAL, kind bit 6)
+// shade_own_cpre_fs; and the cutout's colour after it (shade_own_fs, alpha test and all; drawn with depth EQUAL, kind bit 6)
 #define OWN_K_CPRE (1 << 9)
 #define OWN_K_CEQ (1 << 8)
 static NSString *ownShadeFsName(int kind) {
@@ -774,10 +774,6 @@ static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, 
 		if (shadeHdr & 256) {
 			bool translucentGi = true;  // (the light volume for translucent surfaces, terrain_own.metal TRANSLUCENT_GI_SET)
 			[cv setConstantValue:&translucentGi type:MTLDataTypeBool atIndex:66];
-		}
-		if ((shadeHdr & 2) && (kind & OWN_K_CEQ)) {
-			bool ceq = true;  // (the cutout's colour after its depth pre-pass: no alpha test, terrain_own.metal SO_CEQ_SET)
-			[cv setConstantValue:&ceq type:MTLDataTypeBool atIndex:60];
 		}
 		if ((shadeHdr & 2) && ((unsigned) kind >> 31)) {
 			bool wfar = true;  // (mcopt-shade 1.2.9: kind bit 31, the far water draw: terrain_own.metal SO_WFAR)
@@ -1367,7 +1363,7 @@ int mco_draw(Own *w, Enc *enc, int cutout, const void *frame, int frameLength, i
 	}
 	// (cutoutPre) the cutout's depth pre-pass: only with this frame's shaded opaque stage and a library that has shade_own_cpre_fs. A
 	// pre-pass that can't be drawn is said once and skipped, and the colour draws after it (OWN_K_CEQ) are then the plain alpha-tested
-	// cutout draws they replace, until the library changes: never a colour draw with EQUAL and no alpha test against no pre-pass.
+	// cutout draws they replace, until the library changes: never a colour draw with EQUAL against no pre-pass.
 	static id cpreLib;
 	static int cpreKey, cpreHas;
 	if (cutout & (OWN_K_CPRE | OWN_K_CEQ)) {
