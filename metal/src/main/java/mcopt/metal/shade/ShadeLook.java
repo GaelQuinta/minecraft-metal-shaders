@@ -34,8 +34,8 @@ import org.joml.Matrix4f;
  * Pure maths, no game types: tools can pack it too.
  */
 public final class ShadeLook {
-	/** Span of the active ShadeLook fields. The SSR variant pads the GI slots when GI is absent. */
-	public static final int SIZE = ShadePbr.SSR ? 1360 : ShadeExperimental.PTGI ? 1344 : 1312;
+	/** Size of ShadeLook including the optional GI and SSR slots. */
+	public static final int SIZE = 1376;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -71,7 +71,7 @@ public final class ShadeLook {
 		// (experimental path-traced GI; shade_look.metal has them only under MCOPT_GI) the traced scene's bounds, the capture controls
 		GI_SCENE = 1312, GI_CONTROL = 1328,
 		// labPBR screen-space reflections' per-frame values (shade_look.metal pbrSsr, only in the SSR-compiled terrain variants; ShadePbr.packSsr)
-		PBR_SSR = 1344;
+		PBR_SSR = 1344, PBR2 = 1360;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -812,6 +812,8 @@ public final class ShadeLook {
 		}
 		// x strength, y gate, z roughness cut-off, w blur scale (live when compiled in)
 		if (ShadePbr.SSR) ShadePbr.packSsr(b, PBR_SSR);
+		// The built-in maps vary smoothly across a sprite. One tap instead of RGSS unless explicitly overridden.
+		put4(b, PBR2, 0f, 0f, 0f, Live.b("mcopt.shade.pbr.singleTap", ShadePbr.builtinOnly()) ? 1f : 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
