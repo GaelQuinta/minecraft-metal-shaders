@@ -180,7 +180,7 @@ function after these numbers.
   of fading out with the table's transmittance, which leaves none 8-10 degrees up.
 - **Dark far land** (`shade_m2.metal shadeNightLand`): at night the far land's aerial blend and the air layer's Rayleigh
   in-scatter take 61 % less of the sky behind, so distant hills stand as silhouettes. ShadeFrame works the factor out once
-  a frame into `horizon[1].w`: worked out per pixel in the fog, it cost 0.36 ms over a lake. The border fog is left alone.
+  a frame into `horizon[4].w`: worked out per pixel in the fog, it cost 0.36 ms over a lake. The border fog is left alone.
   What the shadows in the air take back (the haze's sunlit part, the aerial blend's glow) is scaled by the same factor since
   2026-12-23: they took back the full light, more than the darker air had added. It is a small thing: under a full moon behind
   a ridge they took at most 1.5 % of the hills' light before and take 1.1 % now, and two shots of the same settings differ by
@@ -202,7 +202,7 @@ In that build the land's factor had drifted into `ShadeFrame.packShadow` while o
 nothing. Here it is written in `pack`. With the switch on, the sky matches the test build within 0.3 of 255 at the full and
 the new moon (lab 819 / 820, same pose and time); only the land is darker.
 
-**Default.** With the key off none of it runs: the two sky terms are behind the bit, and `horizon[1].w` stays 0, so the land
+**Default.** With the key off none of it runs: the two sky terms are behind the bit, and `horizon[4].w` stays 0, so the land
 is multiplied by exactly 1.
 
 **Cost** (lab 822, M1 Max, 1440p output, Distant Horizons, full moon, looking over far land at the horizon; frame interval,

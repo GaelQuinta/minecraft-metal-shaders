@@ -849,7 +849,7 @@ static inline float3 shadeHazeTransmittance(float3 p, constant ShadeFrame &f, co
 // blend and the air layer's Rayleigh in-scatter), so distant hills stand as silhouettes against the horizon, as in a night
 // photograph. The border fog is left alone (it hides the world's edge). 1 with the key off, by day and in rain.
 static inline float shadeNightLand(constant ShadeFrame &f) {
-	return 1.0 - f.horizon[1].w; // (ShadeFrame.java: the darkening, worked out once a frame)
+	return 1.0 - f.horizon[4].w; // (ShadeFrame.java: the darkening, worked out once a frame)
 }
 static float3 shadeHazeInscatterFrom(float3 p, float yc, constant ShadeFrame &f, constant ShadeLook &L, float sunVis, thread float3 &T,
                                      thread float3 &Ssun) {
