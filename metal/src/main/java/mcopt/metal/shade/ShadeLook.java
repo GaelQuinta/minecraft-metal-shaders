@@ -535,8 +535,9 @@ public final class ShadeLook {
 		// (pack moon) while Minecraft's / the resource pack's moon is kept (mcopt.shade.moon=false, live), z is that texture's disc
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
 		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
-		boolean ownMoon = ownMoon();
-		put4(b, SUN_GEOM, (float) Math.toRadians(ShadeSky.SUN_TILT), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
+		boolean ownMoon = ownMoon(), ownSun = Live.b("mcopt.shade.sun", true);
+		// x (issue #216) while Minecraft's / the resource pack's sun is kept (mcopt.shade.sun=false, live): that sun, for the water (PackSun)
+		put4(b, SUN_GEOM, ownSun ? (float) Math.toRadians(ShadeSky.SUN_TILT) : PackSun.packed(f.rain), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
 		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f));
@@ -727,7 +728,7 @@ public final class ShadeLook {
 		// live: 0 = FT2.10's late ramp, 1 = from the fog's start, 2 = late only toward a low sun)
 		// (candidate 3) mcopt.shade.skyHazeMode (live): 1 = the haze over the sky too (candidates 1-2, +0.23 ms), 2 = default: the
 		// terrain's haze fades out across the border fog instead (no cost on the sky); mcopt.shade.skyHaze=false = 1.2.8
-		put4(b, USER4, Live.b("mcopt.shade.skyHaze", true) ? Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f) : 0f, Live.b("mcopt.shade.sun", true) ? 0f : Live.f("mcopt.shade.sunTexGain", 15f, 1f, 400f),
+		put4(b, USER4, Live.b("mcopt.shade.skyHaze", true) ? Live.f("mcopt.shade.skyHazeMode", 2f, 0f, 2f) : 0f, ownSun ? 0f : Live.f("mcopt.shade.sunTexGain", 15f, 1f, 400f),
 			Math.round(Live.f("mcopt.shade.clouds.fogBlend", 3f, 0f, 3f)), Live.f("mcopt.shade.mistSun", 1f, 0.25f, 4f));
 		// (1.2.9 look pass, Look2) a: x the foliage sheen, y the side faces' extra darkening, z the sheen's share of the plant's hue (shade_m2.metal shadeLit2), w reserved; b: rgb the sky's gain (sky_lut.metal), w reserved
 		// w (candidate 4): the sheen and the side faces' darkening only near the camera (mcopt.shade.look2.nearEnd, live, blocks; 0 = everywhere)

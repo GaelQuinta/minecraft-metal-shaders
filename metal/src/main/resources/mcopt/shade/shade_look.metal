@@ -27,7 +27,7 @@ struct ShadeLook {
 	float4x4 prevViewProjNoJitter; //  64  last frame's, re-based on this frame's camera (camera-relative world now -> last clip)
 	float4x4 celestial;            // 128  rows: world dir -> star space (sun-fixed frame of the tilted sky; stars, Milky Way)
 	float4x4 cloudShadowVP;        // 192  M3 clouds: camera-relative world -> cloud shadow map uv (xy), along the light onto the layer (shade_clouds.metal)
-	float4 sunGeom;    // 256  x sun path tilt (rad), y sun disc angular radius (rad), z moon disc radius (rad), w sun elevation (rad)
+	float4 sunGeom;    // 256  x sun path tilt (rad), or the kept sun, packed, while user4.y > 0 (PackSun; water.metal shadeWaterKeptSun), y sun disc angular radius (rad), z moon disc radius (rad), w sun elevation (rad)
 	float4 rainbow;    // 272  x bit 0 colours (0 legacy), bits 1..9 secondary loss / 511, 10..16 foot fade %, 17..23 cloud shadow %
 	                   //      y strength over land (0 sky only), z near edge (blocks), w (glow squid) its animation's clock (s; shade_selflit.metal)
 	float4 ambientArt; // 288  rgb ambient tint applied to the sky light, w ground-bounce strength
