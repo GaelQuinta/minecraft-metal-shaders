@@ -82,7 +82,9 @@ else fail "MCOPT_GI defined or used somewhere new: $defs| $uses"; fi
 
 # 3. the sway copy against the terrain shader's own lines as they are in this tree (the author may change his sway after base)
 squeeze() { sed -n '/rooted plants: weight by height/,/^[[:space:]]*return d;/p' | code | tr -d ' \t\n'; }
-own=$(squeeze < metal/src/main/resources/mcopt/own/terrain.metal | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
+# (the terrain's TAA-only statements left out: its sway marker swA and last frame's sway, plantStep, which traced grass never needs)
+taaOnly() { grep -vE '^[[:space:]]*(swA = |float st = sw\.prev|float4 pp = |float2 dirP = |float frontP = |float wobP = |plantStep = )' || true; }
+own=$(taaOnly < metal/src/main/resources/mcopt/own/terrain.metal | squeeze | sed -e 's/float(o\.pos\.y)/opposite.y/g' -e 's/float2(o\.pos\.xz)/opposite.xz/g')
 gi=$(squeeze < "$SHADE/ptgi_plant_sway.metal")
 if [ -n "$own" ] && [ "$own" = "$gi" ]; then ok "traced plant sway = the terrain shader's"; else fail "ptgi_plant_sway.metal no longer matches own/terrain.metal's sway"; fi
 

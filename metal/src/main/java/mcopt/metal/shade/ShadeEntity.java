@@ -455,7 +455,7 @@ public final class ShadeEntity {
 			: blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "";
 		String handDefines = handScene ? "#define MCOPT_HAND\n#define MCOPT_HAND_SCENE\n" : hand ? "#define MCOPT_HAND\n" : "";
 		String pbrDefines = !pbr ? "" : "#define SHADE_ENT_PBR\n"
-			+ (ShadePbr.SSR && !capture && (!hand || ShadePbr.SSR_HAND) ? "#define SHADE_PBR\n" + ShadePbr.ssrDefines() : "");
+			+ (ShadePbr.SSR && !capture && (!hand || ShadePbr.SSR_HAND) ? "#define SHADE_PBR\n" + ShadePbr.ssrDefines(ShadeQuality.current().tier()) : "");
 		String source = handGi ? handGiLibrary() : capture || particleGi ? receiverLibrary() : library();
 		return giDefines + "#define MCOPT_HDR\n" + handDefines + pbrDefines + source + patched;
 	}

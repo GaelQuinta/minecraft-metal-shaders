@@ -23,11 +23,14 @@ unsigned mc_gipixel_urgent_qos(void);
 
 typedef struct {
 	id<MTLRenderPipelineState> resolve, resolveNoMovers; // (FT2.8, audit idx 63) resolveNoMovers: TAA_MOVERS_ON false, for frames with no mover
+	id<MTLRenderPipelineState> plain, plainNoMovers; // all #137 holds and particle coverage off
 	NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *output;  // taa_output_fs per destination pixel format
 	id<MTLFunction> vs, outputFs, debugFs;  // debugFs: taau_debug_fs (flags bit 2), else nil
 	NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *debug;  // taau_debug_fs per destination pixel format
 	id<MTLTexture> hist[2], depth[2];
 	id<MTLTexture> noReactive;  // 1x1 R8 zero: bound when no reactive mask is given
+	id<MTLTexture> prevReactive;
+	simd_float4 prevRaster;     // previous mask's live size and jitter, both in input pixels
 	int width, height, cur;     // history size; hist[cur] is the latest
 	bool lossy;                 // history targets use lossy framebuffer compression (Apple8+, guaranteed 2:1)
 	NSString *giSource;         // (experimental path-traced GI) taa.metal, kept for the MCOPT_GI variant; nil once built or not eligible
@@ -96,6 +99,17 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		Taa *t = calloc(1, sizeof(Taa));
 		t->resolve = resolve;
 		t->resolveNoMovers = resolveNo; // nil: the movers variant every frame
+		// Build both specializations before the first frame. A live switch never compiles in the resolve.
+		if (!(flags & 4)) {
+			[fc setConstantValue:&no type:MTLDataTypeBool atIndex:3];
+			[fcNo setConstantValue:&no type:MTLDataTypeBool atIndex:3];
+			pd.label = @"mcopt shade: TAAU without holds";
+			pd.fragmentFunction = [[lib newFunctionWithName:@"taau_fs" constantValues:fc error:&e] autorelease];
+			if (pd.fragmentFunction) t->plain = [ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			pd.fragmentFunction = [[lib newFunctionWithName:@"taau_fs" constantValues:fcNo error:&e] autorelease];
+			if (pd.fragmentFunction) t->plainNoMovers = [ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			if (!t->plain || !t->plainNoMovers) NSLog(@"mcopt shade: TAAU without holds unavailable: %@", e);
+		}
 		t->lossy = (flags & 2) && [ctx->device supportsFamily:MTLGPUFamilyApple8];
 		t->hdr = hdr != 0;
 		t->output = [NSMutableDictionary new];
@@ -229,7 +243,7 @@ int mc_taa_resize(Taa *t, Ctx *ctx, int width, int height) {
 
 // Resolves this frame: color/depth = the jittered world render (textures of any size; params say which sub-rect is live),
 // reactive = an R8 mask in input pixels or NULL, dst = where the sharpened result goes (NULL: only the history is written).
-// params: struct TaaParams of taa.metal (368 bytes: 304 of FT2.8 + leafNow, leafPrev, leafCam, still). Ends whatever encoder is open; encodes into the frame's command buffer.
+// params: struct TaaParams of taa.metal (400 bytes through calm). Ends whatever encoder is open; encodes into the frame's command buffer.
 void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> reactive, id<MTLTexture> dst,
 	const void *params, int paramsLength) {
 	if (!t->hist[0]) return;
@@ -256,6 +270,13 @@ void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth
 		memcpy(&moverCount, t->movers, sizeof moverCount);
 		id<MTLRenderPipelineState> selected = dbg ?: (moverCount == 0 && t->resolveNoMovers ? t->resolveNoMovers : t->resolve);
 		const float *p = params;
+		// TaaParams: ground.x, misc.z, edge.x/z, calm.x and calm.w bits 0/1 (layerKeep, plantSway).
+		// A still camera has calm.x too, but only its stationary pixels use the still blend.
+		if (!dbg && !reactive && paramsLength >= 400 && p[32] == 0 && p[54] == 0 && p[92] == 0 && p[94] == 0
+		    && (p[96] == 0 || p[51] < -.5f) && ((int)p[99] & 3) == 0) {
+			id<MTLRenderPipelineState> plain = moverCount == 0 ? t->plainNoMovers : t->plain;
+			if (plain) selected = plain;
+		}
 		id<MTLTexture> material = nil, rasterDepth = nil;
 		// blend.w < -.5 is the CPU-confirmed stationary camera. jitter.z is the world/output pixel ratio.
 		if (!dbg && t->hdr && paramsLength >= 208 && p[51] < -.5f && p[46] < .99f &&
@@ -283,6 +304,16 @@ void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth
 		[r setFragmentTexture:t->hist[t->cur] atIndex:2];
 		[r setFragmentTexture:t->depth[t->cur] atIndex:3];
 		[r setFragmentTexture:reactive ? reactive : t->noReactive atIndex:4];
+		// ShadePost alternates R8 targets. A cut (blend.w), a frame without a mask or a reused target
+		// leaves no previous coverage. Keep the transform with the mask: DRS can change every frame.
+		bool havePrev = reactive && t->prevReactive && reactive != t->prevReactive && p[51] < .5f;
+		[r setFragmentTexture:havePrev ? t->prevReactive : t->noReactive atIndex:7];
+		simd_float4 raster = havePrev ? t->prevRaster : (simd_float4){0};
+		[r setFragmentBytes:&raster length:sizeof raster atIndex:6];
+		[reactive retain];
+		[t->prevReactive release];
+		t->prevReactive = reactive;
+		t->prevRaster = (simd_float4){p[36], p[37], p[44], p[45]};
 		// history rescale: M2's exposure (x this frame, z the frame the history was made with) straight from ShadeGpu, which
 		// the CPU never sees; otherwise (M1, headless tests) x = the CPU's TaaParams.misc.x over z = 1
 		id<MTLBuffer> gpu = t->hdr ? mc_shade_gpu_buffer() : nil;
@@ -335,6 +366,8 @@ static void taaRelease(Taa *t) {
 	[t->giSource release];
 	[t->giResolve release];
 	[t->giResolveNoMovers release];
+	[t->plain release];
+	[t->plainNoMovers release];
 	[t->resolve release];
 	[t->resolveNoMovers release];
 	[t->output release];
@@ -347,6 +380,7 @@ static void taaRelease(Taa *t) {
 		[t->depth[i] release];
 	}
 	[t->noReactive release];
+	[t->prevReactive release];
 	free(t);
 }
 void mc_taa_free(Taa *t) {

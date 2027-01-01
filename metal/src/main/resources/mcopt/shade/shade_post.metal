@@ -819,7 +819,7 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 		if (abs(handDepth.read(px) - P.h.x) > 1e-7) td = half4(half(P.h.y), 1.0h, half(P.h.y), half(P.h.y)); // (the hand, as near)
 #endif
 		float vN = float(td.b), vF = float(td.a);
-		float wN = float(td.g);
+		float wN = float(td.g) < 0.0 ? -1.0 - float(td.g) : float(td.g); // (-1 - g: a moving plant's mark, taa.metal plantLeave)
 		bool nSky = vN > 60000.0;
 		bool fSky = vF > 60000.0;
 		float pz = f.proj[3][2], p2 = f.proj[2][2];

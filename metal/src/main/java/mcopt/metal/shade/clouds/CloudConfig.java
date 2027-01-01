@@ -31,7 +31,7 @@ import mcopt.metal.shade.Shade;
  * <li>{@code mcopt.shade.clouds.scale}: history resolution relative to the output (P 0.4, B 0.45, Q 0.5, U 0.67).</li>
  * <li>{@code mcopt.shade.clouds.checker} (P 3, B 3, Q 2, U 2): march one pixel of each N x N block per frame, the rest
  * from the reprojected history (1 = every pixel every frame).</li>
- * <li>{@code mcopt.shade.clouds.steps} / {@code .lightSteps}: primary and light samples (P 20/3, B 20/3, Q 40/4, U 56/5).</li>
+ * <li>{@code mcopt.shade.clouds.steps} / {@code .lightSteps}: primary and light samples (P 14/2, B 20/3, Q 40/4, U 56/5).</li>
  * <li>{@code mcopt.shade.clouds.shadows} (true) / {@code .shadowStrength} (0.8): cloud shadows on terrain, water and
  * god rays.</li>
  * <li>{@code mcopt.shade.clouds.dome} (true): the reflection dome (clouds in water reflections of directions off
@@ -53,7 +53,7 @@ import mcopt.metal.shade.Shade;
  * </ul>
  */
 public final class CloudConfig {
-	private static final int TIER = Shade.TIER;
+	private static int TIER;
 	/**
 	 * M3.3 master switch (mcopt.shade.clouds.m33, default true): false = every M3.3 change of the clouds off at once, exactly
 	 * M3.2 (mode bits 0, the M3.2 checkerboard defaults); each change also has its own flag (CLOUDS.md M3.3).
@@ -63,24 +63,28 @@ public final class CloudConfig {
 		&& !Boolean.parseBoolean(System.getProperty("mcopt.lod", "false"));
 	// (candidate 8 had balanced and quality at 0.6: Gael finds 60 a better sweet spot than 45. From startup it cost ~3.5 % of FPS on the
 	// standard route (perfc8b.out: 75.7 -> 73 fps, +0.5 ms), so candidate 9 is back to 0.45 / 0.5 by default; 60 is a menu choice)
-	public static final float SCALE = clamp(floatProperty("mcopt.shade.clouds.scale", new float[] {0.4f, 0.45f, 0.5f, 0.67f}[TIER]), 0.2f, 1f);
+	public static float SCALE;
+	private static final float[] SCALE_DEFAULTS = {0.4f, 0.45f, 0.5f, 0.67f};
 	/**
 	 * Checkerboard N: one pixel of each N x N block is marched per frame (P 3, B 3, Q 2, U 2; 1 = every pixel; M3.3: up to 4,
 	 * a 16-frame cycle with 44 % fewer march rays than 3).
 	 */
-	public static final int CHECKER = clampInt(Integer.getInteger("mcopt.shade.clouds.checker", new int[] {4, 3, 2, 2}[TIER]), 1, 4);
+	public static int CHECKER;
+	private static final int[] CHECKER_DEFAULTS = {4, 3, 2, 2};
 	/** M3.3: the checkerboard dev bit {@link #DEV_CHECKER_ALT} switches to (mcopt.shade.clouds.checkerAlt, 4): in-session pricing. */
 	public static final int CHECKER_ALT = clampInt(Integer.getInteger("mcopt.shade.clouds.checkerAlt", 4), 1, 4);
-	public static final int STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.steps", new int[] {14, 20, 40, 56}[TIER]), 6, 128);
-	public static final int LIGHT_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.lightSteps", new int[] {2, 3, 4, 5}[TIER]), 1, 8);
+	public static int STEPS;
+	private static final int[] STEPS_DEFAULTS = {14, 20, 40, 56};
+	public static int LIGHT_STEPS;
+	private static final int[] LIGHT_STEPS_DEFAULTS = {2, 3, 4, 5};
 	public static final boolean SHADOWS = flag("mcopt.shade.clouds.shadows", true);
 	public static final float SHADOW_STRENGTH = clamp(floatProperty("mcopt.shade.clouds.shadowStrength", 0.8f), 0f, 1f);
 	public static final float SHADOW_EXTENT = clamp(floatProperty("mcopt.shade.clouds.shadowExtent", 1024f), 256f, 4096f);
 	public static final boolean DOME = flag("mcopt.shade.clouds.dome", true);
-	public static final int DOME_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.domeSteps", new int[] {8, 10, 12, 16}[TIER]), 4, 64);
+	public static int DOME_STEPS;
 	public static final int DOME_W = 256, DOME_H = 128;
 	/** Frames between dome updates (4 or 8; mcopt.shade.clouds.domeEvery): M3.1 8 at performance/balanced, else 4; 4 (M3) without lean. */
-	public static final int DOME_EVERY = Integer.getInteger("mcopt.shade.clouds.domeEvery", TIER <= 1 ? 8 : 4) >= 8 ? 8 : 4;
+	public static int DOME_EVERY;
 	public static final boolean CIRRUS = flag("mcopt.shade.clouds.cirrus", true);
 	/**
 	 * Cloud style: volumetric (default) or blocky (vanilla-style 12-block cells, ray-traced and lit: the Storybook look's
@@ -134,7 +138,22 @@ public final class CloudConfig {
 	/** Blocks of world per 1 km of the sky model's air for the light the layer gets (sunset light lingers on the clouds). */
 	public static final float ALTITUDE_SCALE = clamp(floatProperty("mcopt.shade.clouds.altitudeScale", 4f), 0f, 50f);
 	/** Most visits a history pixel averages (its march samples are jittered): fewer with a larger checkerboard (slower visits). */
-	public static final int MAX_AGE = maxAge(CHECKER);
+	public static int MAX_AGE;
+
+	static {
+		reloadPreset();
+	}
+
+	public static void reloadPreset() {
+		TIER = Shade.TIER;
+		SCALE = clamp(floatProperty("mcopt.shade.clouds.scale", SCALE_DEFAULTS[TIER]), 0.2f, 1f);
+		CHECKER = clampInt(Integer.getInteger("mcopt.shade.clouds.checker", CHECKER_DEFAULTS[TIER]), 1, 4);
+		STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.steps", STEPS_DEFAULTS[TIER]), 6, 128);
+		LIGHT_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.lightSteps", LIGHT_STEPS_DEFAULTS[TIER]), 1, 8);
+		DOME_STEPS = clampInt(Integer.getInteger("mcopt.shade.clouds.domeSteps", new int[] {8, 10, 12, 16}[TIER]), 4, 64);
+		DOME_EVERY = Integer.getInteger("mcopt.shade.clouds.domeEvery", TIER <= 1 ? 8 : 4) >= 8 ? 8 : 4;
+		MAX_AGE = maxAge(CHECKER);
+	}
 
 	/** The visit cap for checkerboard n (mcopt.shade.clouds.maxAge overrides): 12 (n <= 2), 10 (3), 8 (4: ~ the same seconds as 3's 10). */
 	public static int maxAge(int n) {
@@ -214,12 +233,12 @@ public final class CloudConfig {
 
 	/** (1.1) live: mcopt.shade.clouds.steps, the march's primary samples ({@link #STEPS}: the preset's, 6..128). */
 	public static int steps() {
-		return clampInt(Live.i("mcopt.shade.clouds.steps", STEPS), 6, 128);
+		return clampInt(Live.i("mcopt.shade.clouds.steps", STEPS_DEFAULTS[TIER]), 6, 128);
 	}
 
 	/** (1.1) live: mcopt.shade.clouds.lightSteps, the light march's samples ({@link #LIGHT_STEPS}: the preset's, 1..8). */
 	public static int lightSteps() {
-		return clampInt(Live.i("mcopt.shade.clouds.lightSteps", LIGHT_STEPS), 1, 8);
+		return clampInt(Live.i("mcopt.shade.clouds.lightSteps", LIGHT_STEPS_DEFAULTS[TIER]), 1, 8);
 	}
 
 	/** (1.1) live: mcopt.shade.clouds.domeSteps, the dome march's samples ({@link #DOME_STEPS}: the preset's, 4..64). */
@@ -246,12 +265,12 @@ public final class CloudConfig {
 	 * 0.2..1). A change resizes the targets (CloudNative.size), which drops the history, as dev bit 4096 already did.
 	 */
 	public static float scale() {
-		return Live.f("mcopt.shade.clouds.scale", SCALE, 0.2f, 1f);
+		return Live.f("mcopt.shade.clouds.scale", SCALE_DEFAULTS[TIER], 0.2f, 1f);
 	}
 
 	/** (1.1) live: mcopt.shade.clouds.checker, the checkerboard N ({@link #CHECKER}: the preset's, 1..4). A change resizes the march and drops the history. */
 	public static int checker() {
-		return clampInt(Live.i("mcopt.shade.clouds.checker", CHECKER), 1, 4);
+		return clampInt(Live.i("mcopt.shade.clouds.checker", CHECKER_DEFAULTS[TIER]), 1, 4);
 	}
 
 	/** (1.1) live: mcopt.shade.clouds.altitudeScale, world blocks per km of the sky model's air for the layer's light ({@link #ALTITUDE_SCALE}, 0..50). */

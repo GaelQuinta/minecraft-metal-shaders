@@ -233,6 +233,12 @@ public final class ShadePost {
 	private static int outScaledWidth, outScaledHeight;
 	private static final ByteBuffer UPSCALE_PARAMS = ByteBuffer.allocateDirect(16).order(ByteOrder.LITTLE_ENDIAN);
 	private static final long[] hdr = new long[2];
+	// Last resolve's particle coverage stays readable while the next frame draws. Like the HDR scene, only the
+	// live sub-rect is written. A frame without the world pass must never hand the resolve a stale mask.
+	private static final long[] particles = new long[2];
+	private static boolean maskParticles;
+	private static long particleMask;
+	private static boolean particleBound, previousParticleBound;
 	private static long[] bloomLevels = new long[0], bloomAccum = new long[0];
 	private static int width, height, frame, bloomWidth, bloomHeight;
 	/** World passes are being redirected (between LevelRenderer.render HEAD and the tone map). */
@@ -384,6 +390,11 @@ public final class ShadePost {
 		}
 	}
 
+	/** Render thread, on binding either pipeline that can write the R8 target. A bind without a draw is harmless. */
+	public static void particlePipelineBound() {
+		particleBound = true;
+	}
+
 	/** Whether the HDR path is live (set up and not failed); shaded pipelines then must be the HDR variants. */
 	public static boolean active() {
 		return initialized && !failed;
@@ -458,6 +469,17 @@ public final class ShadePost {
 		liveWidth = w;
 		liveHeight = h;
 		mcopt.metal.shade.taa.ShadeTaa taa = taa();
+		maskParticles = taa != null && mcopt.metal.shade.taa.TaaConfig.particleMask();
+		particleMask = 0;
+		particleBound = false;
+		if (!maskParticles) {
+			previousParticleBound = false;
+			// switched off live (or no TAAU): give the two R8 masks back (about 16 MiB at 4K) instead of keeping them to a resize
+			for (int i = 0; i < particles.length; i++) {
+				if (particles[i] != 0) retire(particles[i]);
+				particles[i] = 0;
+			}
+		}
 		// A portal can keep the same resolution and camera position. Cut before SSR, the reflection panorama and the
 		// near shadow cascade see the old world, even when TAA is disabled or both levels use the same skybox.
 		ClientLevel level = Minecraft.getInstance().level;
@@ -496,7 +518,55 @@ public final class ShadePost {
 		if (ShadeExperimental.PTGI) ShadePixelGi.begin(enc, width, height, liveWidth, liveHeight, taa != null && !ShadeResolution.fixed());
 	}
 
+	/** Stage only the format-dependent targets and PSOs. A failed allocation or save leaves the active frame intact. */
+	static final class FormatChange implements AutoCloseable {
+		private long sky, decode, a, b;
+		private final int format;
+
+		FormatChange(int format) {
+			this.format = format;
+		}
+
+		void prepare() {
+			if (format == ShadeConfig.HDR_FORMAT || !initialized) return;
+			if (psoEndSky != 0) sky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", format, 0);
+			decode = ShadeRender.pipeline(library, "shade_fs_vs", "shade_bridge_decode", format, 0);
+			if (hdr[0] == 0) return;
+			a = ShadeRender.texture(format, width, height, false, "mcopt shade: HDR world A");
+			if (hdr[1] != hdr[0]) b = ShadeRender.texture(format, width, height, false, "mcopt shade: HDR world B");
+		}
+
+		void commit() {
+			ShadeConfig.HDR_FORMAT = format;
+			if (decode == 0) return;
+			retire(psoEndSky);
+			retire(psoDecode);
+			psoEndSky = sky;
+			psoDecode = decode;
+			sky = decode = 0;
+			if (a == 0) return;
+			retire(hdr[0]);
+			if (hdr[1] != hdr[0]) retire(hdr[1]);
+			hdr[0] = a;
+			hdr[1] = b == 0 ? a : b;
+			a = b = 0;
+			prevWritten = false;
+			ShadeFrameUpdater.LOOK.snapExposure();
+		}
+
+		@Override public void close() {
+			if (sky != 0) MetalBridge.release(sky);
+			if (decode != 0) MetalBridge.release(decode);
+			if (a != 0) MetalBridge.release(a);
+			if (b != 0) MetalBridge.release(b);
+		}
+	}
+
 	private static void resize(int w, int h) {
+		for (int i = 0; i < particles.length; i++) {
+			retire(particles[i]);
+			particles[i] = 0;
+		}
 		retire(hdr[0]);
 		if (hdr[1] != hdr[0]) retire(hdr[1]);
 		prevWritten = false;
@@ -512,20 +582,24 @@ public final class ShadePost {
 
 	/** The bloom pyramid for a w x h source (the HDR world, or the resolver's image); kept while the size stays. */
 	private static void sizeBloom(int w, int h) {
-		if (w == bloomWidth && h == bloomHeight) return;
-		for (long t : bloomLevels) retire(t);
-		for (long t : bloomAccum) retire(t);
+		int n = ShadeConfig.BLOOM ? ShadeConfig.BLOOM_LEVELS : 0;
+		boolean same = w == bloomWidth && h == bloomHeight;
+		if (same && bloomLevels.length == n) return;
+		// Changing tier at the same output size adds or removes only the tail of the pyramid.
+		int keep = same ? Math.min(n, bloomLevels.length) : 0;
+		for (int i = keep; i < bloomLevels.length; i++) retire(bloomLevels[i]);
+		for (int i = Math.max(0, keep - 1); i < bloomAccum.length; i++) retire(bloomAccum[i]);
 		bloomWidth = w;
 		bloomHeight = h;
-		int n = ShadeConfig.BLOOM ? ShadeConfig.BLOOM_LEVELS : 0;
-		bloomLevels = new long[n];
-		bloomAccum = new long[n];
+		bloomLevels = java.util.Arrays.copyOf(bloomLevels, n);
+		bloomAccum = java.util.Arrays.copyOf(bloomAccum, n);
 		int lw = w, lh = h;
 		for (int i = 0; i < n; i++) {
 			lw = Math.max(1, (lw + 1) / 2);
 			lh = Math.max(1, (lh + 1) / 2);
 			// (2.0.1 opt) RG11B10F (4 B/px lossless RGB HDR) + skip coarsest bloomAccum[n - 1] when n >= 3 (folded into bloomAccum[n - 2])
-			bloomLevels[i] = ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom L" + i);
+			if (i < keep - 1) continue;
+			if (i >= keep) bloomLevels[i] = ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom L" + i);
 			bloomAccum[i] = (i == 0 || (n >= 3 && i == n - 1)) ? 0 : ShadeRender.texture(ShadeRender.RG11B10F, lw, lh, false, "mcopt shade: bloom U" + i);
 		}
 		ShadeRender.resource(3, n > 1 ? bloomAccum[1] : 0);
@@ -753,11 +827,27 @@ public final class ShadePost {
 		boolean capture = ShadeExperimental.PTGI && ShadePixelGi.needsResolve(); // (experimental path-traced GI: its guide attachments)
 		int[] formats = capture ? ShadePixelGi.formats(sceneFormat) : new int[] {sceneFormat};
 		long[] targets = capture ? ShadePixelGi.targets(hdr[frame & 1]) : new long[] {hdr[frame & 1]};
-		if (capture && clears != null) clears = java.util.Arrays.copyOf(clears, targets.length);
+		// Both particle pipelines draw in Main (Solid for the opaque ones with OIT). Sky or the direct DH
+		// composite can share its encoder: clear the mask there so Main can load it without a pass break.
+		boolean merge = dhComposite && worldDepth != null && DH_MERGE_MAIN;
+		if (maskParticles && (merge || "Sky".equals(label) || "Main".equals(label) || "Solid".equals(label))) {
+			int slot = targets.length;
+			formats = ShadeMsl.withParticleMask(formats);
+			targets = java.util.Arrays.copyOf(targets, slot + 1);
+			if (particleMask == 0) {
+				int i = frame & 1;
+				if (particles[i] == 0) particles[i] = ShadeRender.texture(ShadeRender.R8, width, height, false, "mcopt shade: particles " + i);
+				particleMask = particles[i];
+				clears = clears == null ? new float[slot + 1][] : java.util.Arrays.copyOf(clears, slot + 1);
+				clears[slot] = new float[4];
+			}
+			targets[slot] = particleMask;
+		}
+		if (clears != null && clears.length != targets.length) clears = java.util.Arrays.copyOf(clears, targets.length);
 		// (FT2.8, audit idx 110) DH's composite (no depth test, no depth write: its own depth is a dummy) on the world's depth,
 		// loaded: the game's 'Main' pass right after it then continues the same encoder instead of storing the HDR target and
 		// loading it again (and the dummy depth's load + store). mcopt.shade.dh.mergeMain=false: on its own depth, as FT2.7
-		if (dhComposite && worldDepth != null && DH_MERGE_MAIN)
+		if (merge)
 			return new MetalHooks.Redirect(targets, clears, width, height, MetalBridge.textureHandle(worldDepth),
 				MetalHooks.Redirect.NO_CLEAR, null, formats);
 		return MetalHooks.Redirect.formats(targets, clears, width, height, formats);
@@ -926,7 +1016,11 @@ public final class ShadePost {
 		if (taa != null && depth != 0) {
 			// TAAU (E18): the jittered internal-resolution world + last frame's history -> this frame's output-size history,
 			// which the final pass tone-maps (sharpened) into the game's real main target, before the hand
-			scene = taa.resolveHdr(scene, depth);
+			// Keep the shared pass layout. After the last particle, resolve one more frame with the
+			// cleared mask so the previous footprint still breaks holds. Then both gathers are zero.
+			boolean empty = particleMask != 0 && !particleBound && !previousParticleBound && Live.b("mcopt.shade.taa.costCut1", true);
+			scene = taa.resolveHdr(scene, depth, empty ? 0 : particleMask);
+			previousParticleBound = particleBound && particleMask != 0;
 			out = taa.outputTarget().getColorTexture();
 			sharpen = mcopt.metal.shade.taa.TaaConfig.sharpen(taa.scale());
 		} else {

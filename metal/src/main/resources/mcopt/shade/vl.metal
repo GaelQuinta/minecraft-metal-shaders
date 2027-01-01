@@ -515,7 +515,8 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 				float nearD = float(hd.b) > 60000.0 ? 1e9 : (float(hd.b) - hO.w) / hD.w, farD = float(hd.a) > 60000.0 ? 1e9 : (float(hd.a) - hO.w) / hD.w;
 				float curD = d <= 0.0 ? 1e9 : dist;
 				bool known = abs(curD - nearD) <= 0.1 * max(curD, nearD) || abs(curD - farD) <= 0.1 * max(curD, farD);
-				float vz = float(hd.g >= 0.5h ? hd.b : hd.a);
+				half hg = hd.g < 0.0h ? -1.0h - hd.g : hd.g; // (-1 - g: a moving plant's mark, taa.metal plantLeave)
+				float vz = float(hg >= 0.5h ? hd.b : hd.a);
 				if (!known) {
 					// this frame shows a third surface: keep its own depth
 				} else if (vz > 60000.0) { d = 0.0; dist = 1e4; }
