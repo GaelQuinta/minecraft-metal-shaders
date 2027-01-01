@@ -105,7 +105,7 @@ The "Already in progress" column lists open work that the item touches.
 |---|---|---|---|
 | 8 | More cloud types by biome | Build on the daily variation in `CloudWeather` with congestus, cumulonimbus, noctilucent and cirrocumulus clouds. The taller types need more march steps. | moderate |
 | 9 | Biome atmospheres; lightning lighting the clouds | Sandstorms, snowstorms, humid jungles and swamps, mostly fog colour and density. | light |
-| 10 | Water that reacts to the player | A small height simulation around the player, as in Eclipse. | light |
+| 10 | Water that reacts to the player | A small height simulation around the player, as in Eclipse. Done, opt-in: `docs/dev/WAKE.md`; needs a look and a price in game. | light |
 | 11 | Night sky: shooting stars, eclipses, blood moon; fireflies | All in the sky pass or as particles. | light |
 | 12 | A richer End sky (black hole with a disk) | Sky pass only. | light |
 | 13 | Seasons: leaf colours, leaves and snow on the ground | Snow cover exists. | light |
