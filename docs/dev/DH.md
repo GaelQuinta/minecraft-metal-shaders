@@ -51,6 +51,10 @@ The LOD clip lies mostly under the chunks, so the visible line follows the last 
   alpha. That is -1 in direct mode 1. With #127's packed distance (mode 2) its negative reciprocal distance already
   marks them. The leaf sway tag (> 1.5) is never overwritten. `terrain_own.metal` then takes the covered DH surface
   where the near water has no opaque depth behind it, and undoes the height haze the final pass adds back.
+  In mode 2 the distance tells DH's water, on the same surface and taken whole, from DH's bed or an underwater wall behind
+  it. Those were drawn dry and sharp over the near water of a deep lake. They now fade with the water in front of them,
+  along the same path and extinction as a bed of the near mesh.
+  Mode 1 (no TAA) carries no distance and still takes any covered surface.
 
 The material test is a proxy. It cannot give exact plant geometry, shadows past the cascades or real depth for
 reflected terrain. Water sprite brightness depends on the resource pack.
