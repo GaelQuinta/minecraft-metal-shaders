@@ -434,6 +434,7 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 // Both opaque meshes use exactly the same history, depth rejection and lighting weights.
 struct ShadeAoLight {
 	half visibility, blockVisibility;
+	half contact; // what the contact shadow leaves of the sun or moon
 #ifdef SHADE_SSGI
 	half4 bounceLight;
 #endif
@@ -442,7 +443,7 @@ struct ShadeAoLight {
 static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, constant ShadeLook &sl, constant ShadeResources &sr, float dhZ = 0.0) {
 	// The history is on the previous jittered grid. Use the same lower-right sample centre as the AO pass.
 	uint packedScale = uint(sl.bounce.w);
-	half visibility = 1.0h, blockVisibility = 1.0h;
+	half visibility = 1.0h, blockVisibility = 1.0h, contact = 1.0h;
 #ifdef SHADE_SSGI
 	half4 bounceLight = 0.0h;
 	bool inRange = dhZ < 80.0 || (sl.dimTint.y > 0.0 && dhZ < 224.0);
@@ -457,7 +458,11 @@ static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, const
 		float2 q = clamp(uvPrev * live - 0.25, 0.5, ceil(live) - 0.5);
 		constexpr sampler aoLinear(coord::pixel, filter::linear, address::clamp_to_edge);
 		half2 ao = sr.aoPrev.sample(aoLinear, q).rg;
-		if (all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w
+		bool same = all(abs(uvPrev - 0.5) <= 0.5) && abs(float(ao.g) - prev.w) < 0.03 * prev.w;
+		// dimTint.z: the block light's share, 0..1, plus twice the contact shadow's strength in percent
+		uint touch = uint(sl.dimTint.z) >> 1;
+		if (same && touch != 0u) contact = mix(1.0h, sr.contactPrev.sample(aoLinear, q).r, half(touch) * 0.01h);
+		if (same
 #ifdef SHADE_SSGI
 			&& sl.dimTint.y > 0.0 // SSGI alone: the AO pass runs for its masks, its visibility is not applied
 #endif
@@ -465,7 +470,7 @@ static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, const
 			// A power curve preserves the gradient into a crease. The signed colour correction
 			// and the torch it corrects must share exactly the same block-light attenuation.
 			visibility = pow(saturate(ao.r), half(sl.dimTint.y));
-			blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z));
+			blockVisibility = mix(1.0h, visibility, half(sl.dimTint.z - float(touch << 1)));
 		}
 #ifdef SHADE_SSGI
 		if (dhZ < 80.0) {
@@ -475,7 +480,7 @@ static inline ShadeAoLight shadeAoLight(float3 p, constant ShadeFrame &sf, const
 		}
 #endif
 	}
-	return {visibility, blockVisibility
+	return {visibility, blockVisibility, contact
 #ifdef SHADE_SSGI
 		, bounceLight
 #endif

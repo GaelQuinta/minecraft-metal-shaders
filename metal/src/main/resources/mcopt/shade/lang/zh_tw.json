@@ -49,6 +49,8 @@
   "How much light from torches and other blocks darkens in corners.": "控制火把及其他方塊發出的光在角落變暗的程度。",
   "AO quality": "遮蔽品質",
   "Low uses less GPU time. High takes more samples and reduces noise in motion.": "低檔佔用更少 GPU 時間。高檔取樣更多，減少移動時的雜點。",
+  "Contact shadows": "接觸陰影",
+  "Small, crisp sun shadows at the feet of grass, flowers and rails. Requires Ambient occlusion or Screen-space bounce.": "草、花和鐵軌底部細小清晰的太陽陰影。需要開啟環境光遮蔽或螢幕空間反射光。",
   "Screen-space bounce": "螢幕空間反射光",
   "Nearby blocks reflect their colour onto other visible blocks. Requires Improved lighting. Off during path tracing.": "附近方塊會將自身顏色反射到其他可見方塊上。需要開啟改進光照。路徑追蹤時自動關閉。",
   "Bounce light strength": "反射光強度",

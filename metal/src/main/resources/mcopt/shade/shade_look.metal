@@ -190,9 +190,18 @@ struct ShadeResources {
 	texture2d<float> oreMask;   // 16 gem ore lookup and grain masks
 #ifdef SHADE_AO
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
-#ifdef SHADE_SSGI
-	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#else
+	texture2d<half> _slot17;
 #endif
+#if defined(SHADE_AO) && defined(SHADE_SSGI)
+	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#else
+	texture2d<half> _slot18;
+#endif
+#ifdef SHADE_AO
+	texture2d<half> contactPrev; // 19 R8 contact shadow, 1 = lit (contact.metal)
+#else
+	texture2d<half> _slot19;
 #endif
 };
 

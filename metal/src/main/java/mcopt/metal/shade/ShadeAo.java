@@ -23,11 +23,15 @@ import org.lwjgl.system.MemoryUtil;
 
 /** CORTAO: half-resolution opaque depth to next frame's ambient visibility. Render thread only. */
 final class ShadeAo {
-	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(160).order(ByteOrder.LITTLE_ENDIAN); // AoParams
+	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(176).order(ByteOrder.LITTLE_ENDIAN); // AoParams, then ContactParams.light
 	private static final long[] HISTORY = new long[2];
 	// The optional RGB history follows the same index, reprojection and reset rules as visibility.
 	private static final long[] LIGHT = new long[2];
 	private static boolean ssgi, normal, lightBound;
+	// mcopt.shade.ao.contact (contact.metal): no history, so one texture for the march and one for the filtered result.
+	private static long march, smooth, marched, touch;
+	private static boolean contact, contactReady, contactBound, contactFailed;
+	private static float contactStrength;
 	private static float gain;
 	private static int radius;
 	private static final Pipelines VANILLA = new Pipelines(), DH = new Pipelines();
@@ -71,6 +75,9 @@ final class ShadeAo {
 			valid = false;
 			logged = false;
 		}
+		contactStrength = !contactFailed && !debug && Live.b("mcopt.shade.ao.contact", false) ? Live.f("mcopt.shade.ao.contact.strength", 1f, 0f, 1f) : 0f;
+		if (contact != contactStrength > 0f) logged = false;
+		contact = contactStrength > 0f;
 		blockLight = ao ? Live.f("mcopt.shade.ao.blockLight", 0.5f, 0f, 1f) : 0f;
 		radius = reach;
 		visibility = ao;
@@ -97,11 +104,18 @@ final class ShadeAo {
 			bound = false;
 			if (lightBound) ShadeRender.resource(18, 0);
 			lightBound = false;
+			if (contactBound) ShadeRender.resource(19, 0);
+			contactBound = false;
 			return;
 		}
 		if (lightBound && !ssgi) {
 			ShadeRender.resource(18, 0);
 			lightBound = false;
+		}
+		boolean touched = contact && contactReady; // the previous frame wrote it
+		if (contactBound && !touched) {
+			ShadeRender.resource(19, 0);
+			contactBound = false;
 		}
 		// Previous live fraction of the allocation, two UNORM12 values exact in one float. Resizing
 		// the DRS viewport leaves both textures allocated and the old depth in its original rectangle.
@@ -111,9 +125,13 @@ final class ShadeAo {
 		look.putFloat(ShadeLook.BOUNCE + 12, scaleX | scaleY << 12);
 		// ShadeDims.pack clears these two lanes in the Overworld. AO never runs in the Nether or End.
 		look.putFloat(ShadeLook.DIM_TINT + 4, EXPONENT * strength); // 100% = visibility squared
-		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight);
+		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight + (touched ? 2 * Math.round(100f * contactStrength) : 0));
 		ShadeRender.resource(17, HISTORY[read]);
 		bound = true;
+		if (touched) {
+			ShadeRender.resource(19, touch);
+			contactBound = true;
+		}
 		if (ssgi) {
 			look.putFloat(ShadeLook.DIM_TINT, gain); // x is fog density in other dimensions only
 			ShadeRender.resource(18, filtered);
@@ -191,7 +209,7 @@ final class ShadeAo {
 				if (prepass == 0) prepass = ShadeRender.computePipeline(lib, "cortao_pre");
 				if (table == 0) {
 					bake = ShadeRender.computePipeline(lib, "cortao_table");
-					table = ShadeNative.aoTexture(24, 24 * 16, true);
+					table = ShadeNative.aoTexture(24, 24 * 16, 1);
 				}
 				if (compile && ssgi) {
 					joint = ShadeRender.pipeline(lib, "ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE);
@@ -218,14 +236,27 @@ final class ShadeAo {
 			}
 			ShadePost.retire(filtered);
 			filtered = 0;
+			ShadePost.retire(marched);
+			ShadePost.retire(touch);
+			marched = touch = 0;
+			contactReady = false;
 		}
-		if (surface == 0) surface = ShadeNative.aoTexture(w, h, false);
+		if (surface == 0) surface = ShadeNative.aoTexture(w, h, 0);
 		if (ssgi && LIGHT[0] == 0) {
 			for (int i = 0; i < 2; i++)
 				LIGHT[i] = ShadeRender.texture(ShadeRender.RGBA16F, w, h, false, "mcopt shade: SSGI history " + i);
 		}
 		if (ssgi && filtered == 0)
 			filtered = ShadeRender.texture(ShadeRender.RGBA16F, w, h, false, "mcopt shade: filtered SSGI");
+		if (contact) {
+			try {
+				allocateContact(w, h);
+			} catch (RuntimeException e) {
+				contact = contactReady = false;
+				contactFailed = true; // the AO and the bounce light carry on without it
+				System.err.println("[mcopt] shade: contact shadows disabled after failure: " + e);
+			}
+		}
 		if (!resized) return;
 		width = w;
 		height = h;
@@ -233,6 +264,20 @@ final class ShadeAo {
 			ShadePost.retire(HISTORY[i]);
 			HISTORY[i] = 0;
 			HISTORY[i] = ShadeRender.texture(ShadeRender.RG16F, w, h, false, "mcopt shade: AO history " + i);
+		}
+	}
+
+	private static void allocateContact(int w, int h) {
+		if (marched == 0) marched = ShadeNative.aoTexture(w, h, 2);
+		if (touch == 0) touch = ShadeNative.aoTexture(w, h, 2);
+		if (smooth == 0) {
+			long lib = ShadeRender.library(ShadeMsl.resource("ao.metal") + ShadeMsl.resource("cortao.metal") + ShadeMsl.resource("contact.metal"));
+			try {
+				march = ShadeRender.computePipeline(lib, "contact_march");
+				smooth = ShadeRender.computePipeline(lib, "contact_filter");
+			} finally {
+				MetalBridge.release(lib);
+			}
 		}
 	}
 
@@ -253,12 +298,16 @@ final class ShadeAo {
 			// Low 12 bits: phase. Above: radius in sixteenths, Normal tier and bounce-only mode.
 			int seed = phase | radius << 12 | (normal ? 1 << 20 : 0) | (visibility ? 0 : 1 << 21);
 			PARAMS.putFloat(phase * 0.618034f % 1f).putFloat(phase * 0.414214f % 1f).putFloat(seed).putFloat(tier);
+			for (int k = 0; k < 3; k++) PARAMS.putFloat(f.sky.lightDir[k]);
+			PARAMS.putFloat(0f);
 			PARAMS.flip();
 			if (ShadeNative.ao(enc, ssgi ? pipes.joint : pipes.cortao, HISTORY[1 - read], ShadePost.sceneTexture(), depth,
 				capturedDh ? dhDepth : 0, HISTORY[read], pipes.prepass, surface, baked ? 0 : bake, table,
 				ssgi ? LIGHT[1 - read] : 0, ssgi ? LIGHT[read] : 0, ssgi ? pipes.spatial : 0, ssgi ? filtered : 0,
+				contact ? march : 0, contact ? marched : 0, contact ? smooth : 0, contact ? touch : 0,
 				MemoryUtil.memAddress(PARAMS), PARAMS.remaining()) == 0) return;
 			baked = true;
+			contactReady = contact;
 			MetalBridge.restorePass(encoder);
 			read = 1 - read;
 			liveW = liveWidth;
@@ -271,7 +320,7 @@ final class ShadeAo {
 			if (!logged || historyDh != capturedDh) {
 				logged = true;
 				System.out.println("[mcopt] shade: AO CORTAO " + TIER_NAMES[tier] + " " + ((liveW + 1) / 2) + "x" + ((liveH + 1) / 2) + " from opaque depth"
-					+ (capturedDh ? " + DH" : "") + (ssgi ? " + SSGI " + (normal ? "Normal" : "Low") : ""));
+					+ (capturedDh ? " + DH" : "") + (ssgi ? " + SSGI " + (normal ? "Normal" : "Low") : "") + (contact ? " + contact" : ""));
 			}
 			historyDh = capturedDh;
 		} catch (RuntimeException e) {
