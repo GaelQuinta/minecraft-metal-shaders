@@ -37,7 +37,7 @@ import java.util.Locale;
  * window reports that size as its framebuffer (ShadeWindowMixin), so everything draws at it, the GUI and the text too, and the
  * compositor stretches the image over the screen, as a monitor of that resolution would show it (F3's "Display" line says
  * it; Distant Horizons too); <b>taau</b>: only the shaded frame (TAAU's output and the final pass) at that size, upscaled into the
- * window by shade_upscale, the hand, GUI and text at the screen's own resolution (HDR frame, no Distant Horizons).
+ * window by shade_upscale, the hand, GUI and text at the screen's own resolution (HDR frame).
  */
 public final class ShadeOutput {
 	/** The choices in menu order: -1 = native (the window), else an output height in pixels. */
@@ -68,12 +68,14 @@ public final class ShadeOutput {
 	}
 
 	/**
-	 * Whether the choice can apply in this session: the window mode always; the taau mode with the HDR frame (M2: its final pass
-	 * writes the output-size image the upscale reads; M1's TAAU writes the window's target directly) and no Distant Horizons
-	 * (it draws its LODs at the window's size).
+	 * The taau mode needs the HDR final pass to feed shade_upscale (configured, set up, and not in the bindings' fallback, which a
+	 * failed sky LUT turns on and which leaves HDR off: after a failed setup M1's resolve
+	 * writes the window's target directly, so the output falls back to the window's size). DH sizes its viewport from GameRenderer.mainRenderTarget(),
+	 * which ShadeTaaGameRendererMixin has already swapped for the world target. FIXED_FOR_DH keeps that whole target live
+	 * at the render scale of the chosen output, so DH's full-viewport copy still covers exactly the world.
 	 */
 	public static boolean available() {
-		return !taauMode() || ShadeConfig.HDR && !mcopt.metal.DhCompat.loaded();
+		return !taauMode() || ShadeConfig.HDR && !ShadePost.failed() && !ShadeBindings.fallback() && (Live.b("mcopt.shade.output.dhTaau", true) || !mcopt.metal.DhCompat.loaded());
 	}
 
 	/** The chosen output height (the property read live: a bench phase may set it directly), or -1 for native. */
@@ -132,8 +134,7 @@ public final class ShadeOutput {
 
 	/** The pause menu's label (short: the button is 204 pixels wide). */
 	public static String label() {
-		int c = CHOICES[index];
-		if (!available()) return ShadeLang.t("Salida: Nativa (DH)", "Output: Native (DH)");
+		int c = available() ? CHOICES[index] : -1;
 		return c < 0 ? ShadeLang.t("Salida: Nativa", "Output: Native") : ShadeLang.t("Salida: ", "Output: ") + c + "p";
 	}
 
