@@ -4,6 +4,7 @@
 #   tools/shade/taatest/run.sh                 correctness: plain vs TAAU error against a 4x4 supersampled truth
 #   tools/shade/taatest/run.sh perf [W H S]    GPU time of the TAAU passes (default 3024 1964 0.67; TAASTILL=1: the still camera's
 #                                              path, TAASTILL=2: with the still cycle)
+#   tools/shade/taatest/run.sh cost off|on|plants [shader ...]   compare HDR resolves, 1920x1080 -> 2560x1440
 #   tools/shade/taatest/run.sh moments         HDR edges, terraces, leaf history, parallax, DH reprojection and missed highlights
 #   tools/shade/taatest/run.sh crease          coverage, lighting changes and geometry rejection across 23 jitter phases
 #   tools/shade/taatest/run.sh compile         both shader variants build and run (validate.sh calls this)
@@ -28,8 +29,27 @@ clang -fno-objc-arc -O1 -arch arm64 -I"$ROOT/metal/src/main/native" -framework F
 if [ "$1" = compile ]; then
 	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" compile
 fi
+if [ "$1" = cost ]; then
+	case "$2" in off|on|plants) mode="$2";; *) echo "cost off|on|plants [shader ...]" >&2; exit 2;; esac
+	shift 2
+	if [ "$#" = 0 ]; then set -- "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal"; fi
+	export TAAHDR=1 NOOUT=1
+	for still in 2 0; do
+		for round in 1 2 3; do
+			for shader do
+				echo "$mode $still $round $shader"
+				TAASTILL=$still "$OUT/taatest" "$shader" perf 2560 1440 0.75 "$mode"
+			done
+		done
+	done
+	exit 0
+fi
 if [ "$1" = perf ]; then
 	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" perf "${2:-3024}" "${3:-1964}" "${4:-0.67}"
+fi
+if [ "$1" = mobghost ]; then
+	shift
+	exec "$OUT/taatest" "$ROOT/metal/src/main/resources/mcopt/shade/taa.metal" mobghost "$@"
 fi
 if [ "$1" = ripple ]; then
 	shift

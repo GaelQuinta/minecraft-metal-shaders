@@ -24,6 +24,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4fc;
@@ -48,6 +49,13 @@ final class ShadeMotion {
 	/** A render-position change above this (blocks per frame) is a teleport: the history is wrong there anyway. */
 	private static final double JUMP = 6;
 	private static final double PAD = 0.3;
+	/**
+	 * Above a dropped item: vanilla's ItemEntityRenderer draws its model from 1/16 above the feet plus its bob (up to 0.2), and
+	 * a flat item lying there is 0.5 tall, so up to 0.76 over a 0.25 block box. With PAD its top stayed outside the box: there
+	 * it was neither followed nor dropped where it left, and a still camera kept a fading stack of it over the sky and the far
+	 * land (seen in game 2026-12-20: a spyglass thrown from the eye).
+	 */
+	private static final double ITEM_TOP = 0.7;
 
 	/** Entity id -> {x, y, z, frame} of its last render position. */
 	private final Map<Integer, double[]> last = new HashMap<>();
@@ -94,7 +102,8 @@ final class ShadeMotion {
 					double ox = x - e.getX() - camera.x, oy = y - e.getY() - camera.y, oz = z - e.getZ() - camera.z;
 					// (FT2.8, audit idx 66: from just above the surface it stands on, no padding below: the ground under a walking mob
 					// was reprojected with its motion and smeared with it)
-					double[] m = {d2, b.minX + ox - PAD, b.minY + oy + 0.02, b.minZ + oz - PAD, b.maxX + ox + PAD, b.maxY + oy + PAD,
+					double top = e instanceof ItemEntity ? ITEM_TOP : PAD;
+					double[] m = {d2, b.minX + ox - PAD, b.minY + oy + 0.02, b.minZ + oz - PAD, b.maxX + ox + PAD, b.maxY + oy + top,
 						b.maxZ + oz + PAD, dx, dy, dz};
 					if (planes == null || onScreen(planes, m)) this.movers.add(m);
 				}
