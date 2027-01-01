@@ -83,7 +83,8 @@ public final class ShadeLook {
 		PBR3 = 1376, OCC_ORIGIN = 1392,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
 		POM = 1408,
-		// (issue #218) the sky seen through the water: x how far Snell's window is opened (0 = the real one)
+		// (issue #218) the sky seen through the water: x how far Snell's window is opened (0 = the real one); (issue #216) y 1 = the
+		// sky is another mod's (ForeignSky), z the air's fog colour for it off screen (three sRGB bytes)
 		WATER_SKY = 1424;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
@@ -857,7 +858,7 @@ public final class ShadeLook {
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
 		ShadePbr.pom(this.pom);
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
-		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), 0f, 0f, 0f);
+		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), ForeignSky.now() ? 1f : 0f, ForeignSky.now() ? ForeignSky.fog() : 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night

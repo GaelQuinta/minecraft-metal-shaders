@@ -306,7 +306,7 @@ public final class CloudParams {
 		put4(b, 608, CloudConfig.altoLayerSoft(), CloudConfig.altoLayerHoles(), intortus,
 			CloudConfig.CIRRUS_SIGMA * w.cirrusDensity * CloudConfig.cirrusDensity());
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
-		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
+		this.shadowStrength = CloudConfig.shadows() && !ShadeClouds.borrowed() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 
 		// ---- ShadeLook ----
 		this.shadowExtent = extent;

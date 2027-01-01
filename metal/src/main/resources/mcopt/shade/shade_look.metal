@@ -153,7 +153,8 @@ struct ShadeLook {
 	// map's self-shadowing (0 = none)
 	float4 pom;            // 1408
 	// (issue #218) the sky seen through the water (water.metal): x how far Snell's window is opened (1 - mcopt.shade.water.snell;
-	// 0 = the real window)
+	// 0 = the real window); (issue #216) y 1 = another mod draws the sky (ForeignSky): the water shows the sky in the picture, not the
+	// shader's, z the air's fog colour for it off screen (three sRGB bytes, r + 256 g + 65536 b)
 	float4 waterSky;       // 1424 (the struct ends at 1440 = ShadeLook.SIZE in every variant)
 };
 static_assert(sizeof(ShadeLook) == 1440, "Keep ShadeLook.SIZE and the probe buffers in sync");

@@ -90,6 +90,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	@Override
 	public void setPipeline(BackendRenderPipeline pipeline) {
 		MetalPipeline p = (MetalPipeline) pipeline;
+		// (issue #216) the shader's sky is drawn in this frame (static final false without shading)
+		if (mcopt.metal.shade.ShadeConfig.HDR && mcopt.metal.shade.ShadeMsl.SKY.equals(p.name)) mcopt.metal.shade.ForeignSky.own();
 		if (this.delegate != null) {
 			this.pipeline = p;
 			this.slots = this.delegate.setPipeline(this.enc, p, p.uniforms);

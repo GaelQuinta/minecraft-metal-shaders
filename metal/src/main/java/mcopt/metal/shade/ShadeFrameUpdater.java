@@ -147,7 +147,8 @@ public final class ShadeFrameUpdater {
 		projectionSet = true;
 	}
 
-	public static void update(CameraRenderState camera) {
+	/** drawsSky: the game draws its sky in this frame (not with a boss's fog). */
+	public static void update(CameraRenderState camera, boolean drawsSky) {
 		Object encoder = MetalBridge.encoder(((FrontendCommandEncoder) RenderSystem.getDevice().createCommandEncoder()).backend());
 		if (encoder == null) return; // not on the Metal backend
 		long enc = MetalBridge.enc(encoder);
@@ -273,6 +274,10 @@ public final class ShadeFrameUpdater {
 			f.fogEnvStart *= uw;
 			f.fogEnvEnd *= uw;
 		}
+		// (issue #216) was last frame's sky another mod's (LevelRenderer.addSkyPass: the frames without a sky)
+		ForeignSky.frame(f.dimension == ShadeFrame.DIM_OVERWORLD,
+			drawsSky && (f.fogType == ShadeFrame.FOG_AIR || f.underwater) && !camera.entityRenderState.doesMobEffectBlockSky,
+			f.fogType == ShadeFrame.FOG_AIR, f.fogColor, f.skyColor);
 		f.fogRenderStart = fog.renderDistanceStart;
 		f.fogRenderEnd = fog.renderDistanceEnd;
 		f.fogSkyEnd = fog.skyEnd;

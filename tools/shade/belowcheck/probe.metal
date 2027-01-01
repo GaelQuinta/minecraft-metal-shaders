@@ -34,3 +34,21 @@ fragment BelowO below_probe(BelowV in [[stage_in]], constant ShadeFrame &f [[buf
 	o.info.w = 1.0;
 	return o;
 }
+// The sky the water mirrors from above (shadeWaterSkyRefl): on screen where the pixel looks, off screen behind the camera.
+fragment BelowO refl_probe(BelowV in [[stage_in]], constant ShadeFrame &f [[buffer(0)]], constant ShadeLook &l [[buffer(1)]], texture2d<half> lut [[texture(0)]],
+		texture2d<half> scene [[texture(1)]], depth2d<float> depth [[texture(2)]]) {
+	constexpr sampler s(filter::linear, address::clamp_to_edge);
+	float4 far = f.invViewProj * float4(in.pos.xy / float2(scene.get_width(), scene.get_height()) * 2.0 - 1.0, 0.5, 1.0);
+	float3 d = normalize(far.xyz / far.w);
+	BelowO o;
+	o.info = float4(d, 1.0);
+	d.y = max(abs(d.y), 0.03);
+#ifdef BELOW_EXPOSURE
+	o.colour = float4(shadeWaterSkyRefl(d, d, float3(0.0), 1.0, 1.0, f, &l, nullptr, lut, s, depth, scene), 1.0);
+	o.info.xyz = shadeWaterSkyRefl(float3(-d.x, d.y, -d.z), float3(-d.x, d.y, -d.z), float3(0.0), 1.0, 1.0, f, &l, nullptr, lut, s, depth, scene);
+#else
+	o.colour = float4(shadeWaterSkyRefl(d, d, float3(0.0), 1.0, f, &l, nullptr, lut, s, depth, scene), 1.0);
+	o.info.xyz = shadeWaterSkyRefl(float3(-d.x, d.y, -d.z), float3(-d.x, d.y, -d.z), float3(0.0), 1.0, f, &l, nullptr, lut, s, depth, scene);
+#endif
+	return o;
+}

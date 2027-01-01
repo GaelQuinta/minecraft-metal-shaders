@@ -787,3 +787,9 @@ none of their code is in it); everything else on that branch was out of date and
   are in both translation tables.
 - **Merged with main's `clouds.metal`**: main's temporal-reprojection reads (`now = cur.read(mp)` only where `mine`, `jump`
   or `drift` need it) are kept; the old branch read it unconditionally.
+
+## Under another mod's sky, and Minecraft's clouds under water (2027-01-01, issue #216)
+
+These clouds are composited by the shader's sky pass. When another mod draws the sky (`ForeignSky`) nothing shows them but the water, so
+`ShadeClouds.update` skips them whole (`mcopt.shade.foreignSky`). With Clouds: Minecraft and the eye under water, it draws the game's clouds with the
+blocky march instead (`ShadeClouds.borrowed`, `mcopt.shade.water.cloudsBelow`). Both are described in `WATER.md`, "Another mod's sky".

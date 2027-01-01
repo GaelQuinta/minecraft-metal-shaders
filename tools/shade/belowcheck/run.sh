@@ -1,7 +1,8 @@
 #!/bin/sh
 # Copyright 2026 mcopt-shade contributors. Apache-2.0.
 # The water's surface seen from below (water.metal shadeWaterBelow), run on this Mac's GPU over a flat surface: Snell's window and
-# its opening (mcopt.shade.water.snell, issue #218). Build first. Also compiles the translucent stage's variants whole.
+# its opening (mcopt.shade.water.snell, issue #218), and another mod's sky in the window and in the water's mirror (ForeignSky,
+# issue #216). Build first. Also compiles the translucent stage's variants whole.
 # Usage: tools/shade/belowcheck/run.sh [OUT_DIR]    BASELINE_JAR=<an earlier build's jar>: the default must draw its exact bits.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -21,9 +22,10 @@ for LW in "${LWJGL_DIR:-}" "$HOME/Library/Application Support/PrismLauncher/libr
 done
 CP="$ROOT/metal/build/classes/java/main:$ROOT/metal/src/main/resources:$DEPS"
 JAVABIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
-"${JAVABIN}javac" -cp "$CP" -d "$OUT/classes" "$HERE/BelowDump.java" "$HERE/../clouds/CloudPreviewFrames.java"
+"${JAVABIN}javac" -cp "$CP" -d "$OUT/classes" "$HERE/BelowDump.java" "$HERE/BelowChecks.java" "$HERE/../clouds/CloudPreviewFrames.java"
 "${JAVABIN}java" --enable-native-access=ALL-UNNAMED -Dmcopt.shade=true -cp "$OUT/classes:$CP" BelowDump "$OUT/src"
 "${JAVABIN}java" --enable-native-access=ALL-UNNAMED -Dmcopt.shade=true -cp "$OUT/classes:$CP" CloudPreviewFrames "$OUT/frames" 480 480 .4 1 noon_up >/dev/null
+"${JAVABIN}java" --enable-native-access=ALL-UNNAMED -Dmcopt.shade=true -cp "$OUT/classes:$CP" BelowChecks
 if [ -n "${BASELINE_JAR:-}" ]; then
 	"${JAVABIN}java" --enable-native-access=ALL-UNNAMED -Dmcopt.shade=true -cp "$OUT/classes:$BASELINE_JAR:$DEPS" BelowDump "$OUT/baseline" probe
 fi

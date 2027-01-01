@@ -1765,10 +1765,11 @@ static __attribute__((noinline)) float3 shadeWaterStarFlat(float3 sF, float2 uvF
 }
 #endif
 
-static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposure, constant ShadeFrame &f, constant ShadeLook *L, constant ShadeResources *R,
+static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float exposure, float prevExposure, constant ShadeFrame &f, constant ShadeLook *L, constant ShadeResources *R,
                                 texture2d<half> lut, sampler lutS, depth2d<float> depth, texture2d<half> prev, float seenK = 1.0, bool haveC = false, float4 cIn = float4(0.0),
                                 float starKeep = 1.0) {
 	bool volumetricClouds = L != nullptr && R != nullptr && L->clouds0.w > 0.5;
+	bool foreign = L != nullptr && L->waterSky.y > 0.5; // (issue #216) another mod's sky: last frame's picture of it, none of the shader's
 #ifdef SHADE_WATER_EDGE_REFL
 	bool domeSides = volumetricClouds && L->clouds1.x > 0.5;
 	float3 rd = rs;
@@ -1824,7 +1825,7 @@ static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposur
 				else if (starKeep < 1.0 && L != nullptr && f.sunDirWorld.w < -0.10 && shadeLuma(scr) > shadeStarGate(f)) // (night only: keep is 1 by day)
 					scr = shadeWaterStarKeep(scr, uvp, rs, lut, lutS, prev, prevExposure, f, *L, starKeep);
 #endif
-				if (z <= 0.0 && rs.y > 0.02 && !volumetricClouds) {
+				if (z <= 0.0 && rs.y > 0.02 && !volumetricClouds && !foreign) {
 					float3 plain = shadeSkyLookup(rs, lut, lutS, f) * (L != nullptr ? shadeNightDepth(rs, f, *L) : 1.0);
 					float ls = shadeLuma(plain);
 					float cloudy = saturate(abs(shadeLuma(scr) - ls) / max(ls, 1e-5) * 4.0);
@@ -1837,6 +1838,7 @@ static float3 shadeWaterSkyRefl(float3 r, float3 rs, float3 o, float prevExposur
 		}
 	}
 	if (wgt >= 0.999) return scr;
+	if (foreign) return mix(shadeForeignSky(r, f, *L, exposure), scr, wgt);
 	float3 sky = shadeSkyLookup(r, lut, lutS, f) * (L != nullptr ? shadeNightDepth(r, f, *L) : 1.0); // (night depth: as the sky drawn)
 #ifdef SHADE_DIMS_AURORA_TEX
 	if (L != nullptr && R != nullptr && shadeDimsBit(*L, SHADE_DIMS_AURORA_TEX) && rd.y > 0.02 && c.w > 1e-4) {
@@ -2823,32 +2825,31 @@ static inline float3 shadeWaterMirrorN(float3 n, float3 nFace, float calm, float
 }
 #endif
 
+// The sky of this frame's opaque HDR copy toward a direction (clip = viewProj x it): rgb its radiance, a how much of it is on screen
+// there (faded out at the screen's edges, 0 behind anything that stands in front of the sky).
+static inline float4 shadeWaterSeenSky(float4 clip, texture2d<half> scene, depth2d<float> depth, float2 size, float2 tex, float exposure) {
+	if (clip.w <= 1e-4) return 0.0;
+	float2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	float2 edge = min(uv, 1.0 - uv);
+	float weight = smoothstep(0.0, 0.06, min(edge.x, edge.y));
+	if (weight <= 0.0) return 0.0;
+	float2 st = clamp(uv * size, 0.5, size - 0.5) / tex;
+	// All four taps must be sky to avoid dragging a bright island edge into the reflection.
+	constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
+	if (any(depth.gather(nearest, st) > 0.0)) return 0.0;
+	return float4(shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, st, level(0.0)).rgb, exposure), weight);
+}
+
 #if !defined(SHADE_LEAN_OW) && !defined(SHADE_LEAN_NETHER)
 // The End sky is already in this frame's opaque HDR copy, including during the dragon fight. Sample only
 // unobstructed sky in the live render rectangle. Terrain reflections belong to the SSR march.
 static inline float3 shadeWaterEndSky(float3 dir, float4 clip, constant ShadeFrame &f, texture2d<half> scene,
                                      depth2d<float> depth, float2 size, float2 tex, float exposure) {
-	float weight = 0.0;
-	float3 seen = 0.0;
-	if (clip.w > 1e-4) {
-		float2 uv = clip.xy / clip.w * 0.5 + 0.5;
-		float2 edge = min(uv, 1.0 - uv);
-		weight = smoothstep(0.0, 0.06, min(edge.x, edge.y));
-		if (weight > 0.0) {
-			float2 px = clamp(uv * size, 0.5, size - 0.5);
-			float2 st = px / tex;
-			// All four taps must be sky to avoid dragging a bright island edge into the reflection.
-			constexpr sampler nearest(coord::normalized, filter::nearest, address::clamp_to_edge);
-			if (any(depth.gather(nearest, st) > 0.0)) weight = 0.0;
-			else {
-				seen = shadeWaterSceneRadiance(scene.sample(shadeWaterLinear, st, level(0.0)).rgb, exposure);
-				if (weight >= 0.999) return seen;
-			}
-		}
-	}
+	float4 seen = shadeWaterSeenSky(clip, scene, depth, size, tex, exposure);
+	if (seen.a >= 0.999) return seen.rgb;
 	// Off screen, soften the rim over the ripples. No stars, curtains or noise lookups per water pixel.
 	float3 sky = shadeEndEclipse(shadeEndGradient(dir.y, f), dir, f, 0.009, false);
-	return mix(sky, seen, weight);
+	return mix(sky, seen.rgb, seen.a);
 }
 #endif
 
@@ -3335,13 +3336,13 @@ static float3 shadeWaterAbove(ShadeWaterIn w, constant ShadeFrame &f, constant S
 #ifdef SHADE_WOFF_REFL
 		refl = 0.0;
 #elif defined(SHADE_WOFF_FAST)
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, 0.0, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.exposure, 0.0, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
 #elif defined(SHADE_PRICE_NOSKY)
 		if (open > 0.001) refl = shadeSkyLookup(rl, lut, lutS, f) * open;
 #elif defined(SHADE_WFAR_SKY)
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, SHADE_FAR_NOSKY ? 0.0 : w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0 - farT, true, dcRr, starKeep) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.exposure, SHADE_FAR_NOSKY ? 0.0 : w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0 - farT, true, dcRr, starKeep) * open;
 #else
-		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
+		if (open > 0.001) refl = shadeWaterSkyRefl(rl, rr, w.p, w.exposure, w.prevExposure, f, w.look, w.res, lut, lutS, depth, prev, 1.0, true, dcRr, starKeep) * open;
 #endif
 		// (FT2.10, w.cave.z) where no sky lights the water, what it mirrors beyond SSR (off screen, behind the camera) was black: the
 		// waves had nothing to show by, and a strip of water in a cave read as flat dark glass next to a lake's rippled sky (Gael
@@ -4227,6 +4228,10 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 		} else if (f.flags.x == SHADE_DIM_END) {
 			above = shadeWaterEndSky(t, f.viewProj * float4(t, 0.0), f, scene, depth, size, tex, w.exposure);
 #endif
+		} else if (w.look != nullptr && w.look->waterSky.y > 0.5) {
+			// (issue #216) another mod drew the sky: what it drew, from the scene copy (the shader's sky, sun and clouds aren't up there)
+			float4 seen = shadeWaterSeenSky(f.viewProj * float4(t, 0.0), scene, depth, size, tex, w.exposure);
+			above = seen.a >= 0.999 ? seen.rgb : mix(shadeForeignSky(t, f, *w.look, w.exposure), seen.rgb, seen.a);
 		} else {
 			float3 sky = shadeSkyLookup(t, lut, lutS, f);
 			float ct = dot(t, f.lightDirWorld.xyz);
@@ -4331,7 +4336,7 @@ static float4 shadeGlossy(float3 radiance, float alpha, float3 p, float3 n, floa
 	float fres = (0.04 + 0.96 * m2 * m2 * m) * wp.tune.z;
 	float open = float(shadeSkyCurve(sky));
 	float3 r = reflect(v, n);
-	float3 refl = shadeWaterSkyRefl(float3(r.x, abs(r.y), r.z), float3(r.x, abs(r.y), r.z), p, prevExposure, f, L, R, lut, lutS, depth, prev) * open;
+	float3 refl = shadeWaterSkyRefl(float3(r.x, abs(r.y), r.z), float3(r.x, abs(r.y), r.z), p, exposure, prevExposure, f, L, R, lut, lutS, depth, prev) * open;
 	float hitWeight = 0.0;
 #ifdef SHADE_SSR
 	if (wp.state.x > 0.5 && wp.tune.y > 0.0 && shadeQuadMax(fres) > 0.03) { // quad-uniform (SSR's lanes work together)

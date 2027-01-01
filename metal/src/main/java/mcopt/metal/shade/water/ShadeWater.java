@@ -116,7 +116,7 @@ public final class ShadeWater {
 
 	/** This frame's water leaves out or moves the stars it mirrors: starRefl below 100, in the overworld, once they are out (water.metal's own test). */
 	public static boolean starsNow() {
-		if (starReflCode() == 0) return false;
+		if (starReflCode() == 0 || mcopt.metal.shade.ForeignSky.now()) return false; // (issue #216: another mod's sky has its own stars)
 		mcopt.metal.shade.ShadeFrame f = Shade.frame();
 		return f.dimension == mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD && f.sunDir.y < -0.08f; // (the shader's -0.10, a little early: the variant is built by then)
 	}
