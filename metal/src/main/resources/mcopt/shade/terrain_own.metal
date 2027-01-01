@@ -143,7 +143,9 @@ struct ShadeOwnIn {
 #if defined(SHADE_WATER) && !defined(SHADE_LEAN_NOFALLS)
 	half3 flowNormal [[flat]]; // ownVertex: both triangles share the quad's plane
 #endif
+#ifdef SHADE_POM
 	float4 shadeRect [[flat]] [[function_constant(SO_VARY)]]; // (POM) the quad's atlas rectangle, min xy max zw (0: unknown)
+#endif
 #ifdef SHADE_COLOR_LIGHT
 	half4 shadeColor [[function_constant(SO_VARY)]];  // (1.2.8) the coloured block light's addition (own/terrain.metal own_vs); a: the weak share, or -1 on a coloured emitter
 #endif

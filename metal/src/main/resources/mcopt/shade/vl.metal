@@ -484,7 +484,6 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	float2 fpos = float2(fpx) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
 	float d = depth.read(fpx);
-	float3 dir = vlDirection(ndc, f);
 	float dist = vlDistance(ndc, d, f);
 	// (issue #137, mcopt.shade.vl.stableDepth, live, bits) 1: march to the TAA history's two-layer depth instead of this frame's
 	// jittered one: on a leaf's rim the jitter moves this texel's depth sample between the leaf and what lies behind it every
@@ -498,7 +497,8 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// final pass follow that unjittered ray too (vlTemporalRaw, ShadeFinalParams r.w bit 8): they still reprojected and read the
 	// jittered one, so a still camera's lookup moved by the jitter every frame.
 	const int stableMode = int(p.air9.w + 0.5);
-	if (VL_HDR && (stableMode & 2) != 0) dir = vlDirection(ndc + f.jitter.xy, f);
+	// Select the ray before unprojection and normalization. Distance still uses the depth sample's raster position.
+	float3 dir = vlDirection(VL_HDR && (stableMode & 2) != 0 ? ndc + f.jitter.xy : ndc, f);
 	// (not on a frame whose VL history was dropped: a teleport or a dimension change; TAA may not have seen the cut yet and its
 	// history depth is then of the old place)
 	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5 && p.temporal.y < 0.5) {

@@ -150,7 +150,8 @@ static inline float shadeLavaValue(float2 p, int period) {
 }
 // The change in heat, about -0.55 (crust) .. +0.3 (melt) at strength 1. w: world position (wrapped), side: a vertical face
 // (a fall: the pattern runs down it), dist: blocks from the camera. The fine patches fade first, the large ones reach furthest.
-static inline float shadeLavaNoise(float3 w, bool side, float dist, float t, float strength, float scale) {
+// Keep the two octaves of integer hashes out of the common terrain path (noise strength zero).
+static __attribute__((noinline)) float shadeLavaNoise(float3 w, bool side, float dist, float t, float strength, float scale) {
 	float nearFade = 1.0 - smoothstep(32.0, 72.0, dist), farFade = 1.0 - smoothstep(128.0, 256.0, dist);
 	if (strength <= 0.0 || farFade <= 0.0) return 0.0;
 	// whole lattice cells per 2048 blocks, so any scale still wraps; the speeds follow, keeping blocks per second the same

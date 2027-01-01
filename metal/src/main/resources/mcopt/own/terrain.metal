@@ -1631,6 +1631,9 @@ constant bool F_SWAY = is_function_constant_defined(F_SWAY_SET) && F_SWAY_SET;
 // Only the shaded translucent variant with moving water needs the other corners.
 constant bool F_FLOW_SET [[function_constant(27)]];
 constant bool F_FLOW = is_function_constant_defined(F_FLOW_SET) && F_FLOW_SET;
+// Match the fragment library's SHADE_POM. Leave the quad fetch and varying out of every other layout.
+constant bool F_POM_SET [[function_constant(29)]];
+constant bool F_POM = is_function_constant_defined(F_POM_SET) && F_POM_SET && F_VARY;
 #endif
 
 // vanilla's linear_fog_value (the same as the fragment stage's below), for F_FV's per-vertex fog
@@ -1669,7 +1672,7 @@ struct VOut {
 	half3 flowNormal [[flat]] [[function_constant(F_FLOW)]];
 	// (realistic, parallax occlusion mapping) the quad's atlas rectangle (its corners' uv: min xy, max zw; 0 = unknown), so the
 	// march can wrap inside the sprite (ownQuadRect)
-	float4 shadeRect [[flat]] [[function_constant(F_VARY)]];
+	float4 shadeRect [[flat]] [[function_constant(F_POM)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half4 shadeColor [[function_constant(F_VARY)]];
@@ -2209,7 +2212,7 @@ static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFr
 			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
 	}
 	// (realistic, parallax occlusion mapping) the solid quad's atlas rectangle, for shade_own_fs' soPom
-	if (F_VARY && COMPACT && !TRANSLUCENT) out.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
+	if (F_POM && COMPACT && !TRANSLUCENT) out.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
 #endif
 	return out;
 }
@@ -2224,7 +2227,7 @@ static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, c
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
 #ifdef MCOPT_SHADE
-	if (F_VARY) o.shadeRect = float4(0.0);
+	if (F_POM) o.shadeRect = float4(0.0);
 #endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {

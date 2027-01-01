@@ -84,8 +84,8 @@ public final class ShadeTerrain {
 	private static MethodHandle shadeFs, shadeBuilt, shadePrewarm, shadePrewarmGi, shadeGiDefer, shadeSeenExport, shadeSeenImport;
 	/**
 	 * -Dmcopt.shade.terrain.prewarmPipelines (true): the pipelines of the layouts own has drawn with so far are built for every
-	 * other stage variant on the compile thread (mcown.m mco_shade_prewarm; at the world's 300th and 3000th frame, after the
-	 * libraries), so a variant met later finds them in Metal's cache instead of building them in the frame that needs it.
+	 * other stage variant on the compile thread (mcown.m mco_shade_prewarm). Frames 30 and 1200 catch layouts that the
+	 * start-up warm-up did not cover, so a variant met later finds them in Metal's cache.
 	 */
 	private static final boolean PREWARM_PIPELINES = !"false".equals(System.getProperty("mcopt.shade.terrain.prewarmPipelines"));
 	private static long frames;
@@ -166,8 +166,8 @@ public final class ShadeTerrain {
 			shadeBuilt = linker.downcallHandle(native_("mco_shade_built"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_LONG));
 			shadePrewarm = linker.downcallHandle(native_("mco_shade_prewarm"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT));
 			shadeSeenImport = linker.downcallHandle(native_("mco_shade_seen_import"), FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT));
+			shadeSeen = linker.downcallHandle(native_("mco_shade_seen"), FunctionDescriptor.of(JAVA_INT));
 			if (mcopt.metal.shade.ShadeExperimental.PTGI) {
-				shadeSeen = linker.downcallHandle(native_("mco_shade_seen"), FunctionDescriptor.of(JAVA_INT));
 				shadePrewarmGi = linker.downcallHandle(native_("mco_shade_prewarm_gi"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT));
 				shadeGiDefer = linker.downcallHandle(native_("mco_shade_gi_defer"), FunctionDescriptor.ofVoid(JAVA_INT));
 				shadeSeenExport = linker.downcallHandle(native_("mco_shade_seen_export"), FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_INT));
@@ -249,6 +249,8 @@ public final class ShadeTerrain {
 						startVariant((k & TRANSLUCENT) != 0, (k & ~TRANSLUCENT) ^ ShadeMsl.SHADOW_PIXEL, VARIANT_AHEAD, false);
 			}
 		}
+		// Prioritize the requested variants even on a frame still drawing with a full stage.
+		int activeOpaque = opaqueBits, activeTranslucent = TRANSLUCENT | translucentBits;
 		if (!gi) {
 			opaqueBits = readyOrFull(false, opaqueBits);
 			translucentBits = readyOrFull(true, translucentBits);
@@ -260,7 +262,7 @@ public final class ShadeTerrain {
 		giVariant = gi;
 		// Native shadeFs must stay nonnegative. Opaque bit 6 is POM, 7 is SSGI.
 		// Bit 17 identifies water stars. A missing stage already uses -1 (mcown.m ownPipeline).
-		int key = stageTag(opaqueBits) | ((opaqueBits & ShadeMsl.PBR_POM) != 0 ? 1 << 6 : 0)
+		int key = stageTag(opaqueBits) | pomTag(opaqueBits)
 			| ((opaqueBits & ShadeMsl.SSGI) != 0 ? 1 << 7 : 0) | translucentTag(translucentBits) | (opaque != 0 ? 1 << 16 : 0)
 			| ((translucentBits & ShadeMsl.WATER_STARS) != 0 ? 1 << 17 : 0) | (pbr != 0 ? 1 << 18 : 0) | (translucentBits >>> ShadeMsl.WOFF_SHIFT & ShadeMsl.WOFF_ALL) << 19
 			| (gi ? 1 << 29 : 0) | ((opaqueBits & ShadeMsl.AO) != 0 ? 1 << 30 : 0);
@@ -271,8 +273,8 @@ public final class ShadeTerrain {
 		}
 		logBuilt(key);
 		frames++;
-		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines(false);
-		else if (PREWARM_PIPELINES && gi) giPrewarmPipelines();
+		if (PREWARM_PIPELINES && (frames == 30 || frames == 1200)) prewarmPipelines(false, activeOpaque, activeTranslucent);
+		else if (PREWARM_PIPELINES && gi) giPrewarmPipelines(activeOpaque, activeTranslucent);
 		if (!said && opaque != 0) {
 			said = true;
 			System.out.println("[mcopt] shade: mcopt's own terrain lit per pixel (" + LIBRARIES.size() + " stage variants building or built)");
@@ -334,6 +336,16 @@ public final class ShadeTerrain {
 		return (bits & 255) | ((bits & ShadeMsl.SHADOW_PIXEL) != 0 ? 1 << 3 : 0);
 	}
 
+	// Match ShadeMsl.ownFragmentSource. Bit 6 is free on opaque terrain (LEAN_DEV is water only).
+	private static int pomTag(int bits) {
+		int pom = ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM;
+		return (bits & pom) == pom ? 1 << 6 : 0;
+	}
+
+	private static int prewarmTag(boolean translucent, int bits) {
+		return translucent ? 1 | translucentTag(bits) : pomTag(bits);
+	}
+
 	// The translucent byte in the pipeline key also selects own_vs' quad normals. Pass the same
 	// byte to prewarm: the library being prepared need not be this frame's variant.
 	private static int translucentTag(int bits) {
@@ -348,6 +360,8 @@ public final class ShadeTerrain {
 
 	/** The start-up warm-up's variants (TRANSLUCENT | lean bits) whose library and pipelines are both done. */
 	private static final java.util.Set<Integer> WARMED = ConcurrentHashMap.newKeySet();
+	/** A late start-up task is claimed once, either by its utility worker or by the frame promoting it. */
+	private static final Map<Integer, Runnable> PENDING = new ConcurrentHashMap<>();
 
 	/**
 	 * (issue #219) bits, or the full stage with the same shadow grid (the same image, only slower), while the start-up warm-up still has bits' library or
@@ -364,6 +378,8 @@ public final class ShadeTerrain {
 			return bits;
 		}
 		if (!warming || (bits & ~(255 | ShadeMsl.SHADOW_PIXEL)) != 0 || WARMED.contains(t | bits) || !LIBRARIES.containsKey(t | bits)) return bits;
+		Runnable pending = PENDING.remove(t | bits);
+		if (pending != null) queue(pending, true);
 		return WARMED.contains(t | full) || built(t | full) && !built(t | bits) ? full : bits; // (its library alone also saves building bits' here)
 	}
 
@@ -397,7 +413,7 @@ public final class ShadeTerrain {
 			if (lib == 0 || VARIANT_READY.contains(key)) return; // (failed: the variant without stays)
 			try {
 				int hdrFlags = (ShadeConfig.HDR ? 1 : 0) | (gi ? 2 : 0);
-				int n = (int) shadePrewarm.invokeExact(own, lib, translucent ? 1 | translucentTag(bits) : 0, hdrFlags);
+				int n = (int) shadePrewarm.invokeExact(own, lib, prewarmTag(translucent, bits), hdrFlags);
 				if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: " + (translucent ? "translucent" : "opaque") + " variant " + Integer.toHexString(bits) + " ready (" + n + " pipelines)");
 			} catch (Throwable t) {
 				System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
@@ -407,7 +423,7 @@ public final class ShadeTerrain {
 		return false;
 	}
 
-	/** A build off the render thread. first: on the pool as any; else, from the start-up warm-up, behind the game's own load and work. */
+	/** A build off the render thread. first: a live request or likely first draw, ahead of speculative work. */
 	private static void queue(Runnable task, boolean first) {
 		if (!(warming ? mcopt.metal.shade.ShadeCompile.afterLoad(task, first) : mcopt.metal.shade.ShadeCompile.background(task))) COMPILER.execute(task);
 	}
@@ -459,7 +475,7 @@ public final class ShadeTerrain {
 			return false;
 		}
 		if (generation != giGeneration) return false;
-		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join(), translucentTag(translucentBits));
+		if (o.join() != 0 && t.join() != 0) return giPipelinesReady(o.join(), t.join(), pomTag(opaqueBits) | translucentTag(translucentBits));
 		// (compile() has logged the compiler's message) without its terrain variant nothing can receive traced light
 		mcopt.metal.shade.ShadePathGi.fail(new IllegalStateException("the terrain shader's path-tracing variant failed to build"));
 		return false;
@@ -616,7 +632,7 @@ public final class ShadeTerrain {
 					// plain twin, which tracing waits for, then (2) the mirror, water-light and light-volume combinations, which a
 					// frame draws without until they are built (mco_shade_gi_defer), in the background (12 December 2026)
 					if (generation != giGeneration) return;
-					built += (int) shadePrewarmGi.invokeExact(own, opaque, 2);
+					built += (int) shadePrewarmGi.invokeExact(own, opaque, 2 | tag);
 					if (generation != giGeneration) return;
 					built += (int) shadePrewarmGi.invokeExact(own, translucent, 1 | 2 | tag);
 				} catch (Throwable t) {
@@ -732,6 +748,8 @@ public final class ShadeTerrain {
 	private static final class StageLibrary extends CompletableFuture<Long> implements Runnable {
 		private final boolean translucent;
 		private final int bits;
+		// ownSeen is append-only. The start-up task covers at least the layouts present when queued.
+		private volatile int coveredLayouts = -1;
 		private final AtomicBoolean claimed = new AtomicBoolean();
 
 		StageLibrary(boolean translucent, int bits) {
@@ -787,8 +805,8 @@ public final class ShadeTerrain {
 			// other until it is built: readyOrFull)
 			int day = ShadeMsl.LEAN_OW | ShadeMsl.LEAN_DRY | ShadeMsl.LEAN_NODL | ShadeMsl.LEAN_ABOVE;
 			sets.add(new int[] {0, day});
-			sets.add(new int[] {1, day});
 			sets.add(new int[] {1, day | ShadeMsl.LEAN_NOFALLS});
+			sets.add(new int[] {1, day});
 			sets.add(new int[] {0, 0});
 			sets.add(new int[] {1, 0});
 			// at the start-up no frame has set a tag: what a session most likely meets first, for a world entered before the queue
@@ -834,24 +852,37 @@ public final class ShadeTerrain {
 			sets.add(new int[] {1, 0});
 		}
 		int at = 0;
+		int seeded = pipelines ? seenLayouts() : -1;
 		for (int[] v : sets) {
 			boolean translucent = v[0] == 1;
 			int bits = v[1] | shadowPixel;
 			int key = (translucent ? TRANSLUCENT : 0) | bits;
 			StageLibrary mine = new StageLibrary(translucent, bits);
+			mine.coveredLayouts = seeded;
 			if (LIBRARIES.putIfAbsent(key, mine) != null) continue;
 			Runnable task = !pipelines ? mine : () -> {
 				mine.run();
 				long lib = mine.join();
 				if (lib == 0) return; // (never WARMED: the full stage stays)
 				try {
-					int n = (int) shadePrewarm.invokeExact(own, lib, translucent ? 1 | translucentTag(bits) : 0, ShadeConfig.HDR ? 1 : 0);
+					mine.coveredLayouts = seenLayouts();
+					int n = (int) shadePrewarm.invokeExact(own, lib, prewarmTag(translucent, bits), ShadeConfig.HDR ? 1 : 0);
+					if (Boolean.getBoolean("mcopt.shade.terrain.log")) System.out.println("[mcopt] shade: start-up terrain variant " + Integer.toHexString(key) + " ready (" + n + " pipelines)");
 				} catch (Throwable t) {
+					mine.coveredLayouts = -1;
 					System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 				}
 				if (ShadeConfig.HDR) WARMED.add(key); // (without HDR the layouts aren't seeded: its pipelines are built as met)
 			};
-			queue(task, at++ < FIRST); // (v12: on the shader pool when there is one)
+			if (at++ < FIRST || !warming) {
+				queue(task, true);
+			} else {
+				PENDING.put(key, task);
+				queue(() -> {
+					Runnable pending = PENDING.remove(key);
+					if (pending != null) pending.run();
+				}, false);
+			}
 		}
 	}
 
@@ -866,14 +897,18 @@ public final class ShadeTerrain {
 	private static int giSeenPrewarmed = -1;
 	private static long giPrewarmFrame;
 
-	private static void giPrewarmPipelines() {
-		if (shadeSeen == null || frames < 1200 || frames - giPrewarmFrame < 600) return;
-		int seen;
+	private static int seenLayouts() {
 		try {
-			seen = (int) shadeSeen.invokeExact();
+			return (int) shadeSeen.invokeExact();
 		} catch (Throwable t) {
-			return;
+			return -1; // cannot verify coverage, keep the catch-up round
 		}
+	}
+
+	private static void giPrewarmPipelines(int activeOpaque, int activeTranslucent) {
+		if (shadeSeen == null || frames < 1200 || frames - giPrewarmFrame < 600) return;
+		int seen = seenLayouts();
+		if (seen < 0) return;
 		if (giSeenPrewarmed < 0) { // (the frame-1200 round covered what was met by then)
 			giSeenPrewarmed = seen;
 			return;
@@ -881,7 +916,7 @@ public final class ShadeTerrain {
 		if (seen <= giSeenPrewarmed || PREWARM_LEFT.get() > 0) return;
 		giSeenPrewarmed = seen;
 		giPrewarmFrame = frames;
-		prewarmPipelines(true);
+		prewarmPipelines(true, activeOpaque, activeTranslucent);
 	}
 
 	private static final java.util.concurrent.atomic.AtomicInteger PREWARM_LEFT = new java.util.concurrent.atomic.AtomicInteger(),
@@ -897,12 +932,18 @@ public final class ShadeTerrain {
 	 * Every stage variant's pipelines for the layouts met so far, built in the background as each variant's library is ready
 	 * (on the shader pool, else the compile thread), then logged once.
 	 */
-	private static void prewarmPipelines(boolean giRound) {
+	private static void prewarmPipelines(boolean giRound, int activeOpaque, int activeTranslucent) {
 		if (PREWARM_LEFT.get() > 0) return; // (the last round is still going)
 		long generation = giGeneration;
 		List<Map.Entry<Integer, CompletableFuture<Long>>> all = new ArrayList<>();
+		int seen = seenLayouts();
 		for (Map.Entry<Integer, CompletableFuture<Long>> e : LIBRARIES.entrySet()) {
-			if (!giRound || (e.getKey() & ShadeMsl.GI) != 0) all.add(e);
+			int key = e.getKey();
+			if (giRound && (key & ShadeMsl.GI) == 0) continue;
+			// Avoid racing the initial warm-up with a second build of the same seeded layouts.
+			if (seen >= 0 && e.getValue() instanceof StageLibrary stage && stage.coveredLayouts >= seen) continue;
+			if (key == activeOpaque || key == activeTranslucent) all.add(0, e);
+			else all.add(e);
 		}
 		if (all.isEmpty()) return;
 		prewarmT0 = System.nanoTime();
@@ -917,8 +958,10 @@ public final class ShadeTerrain {
 			e.getValue().whenComplete((lib, ex) -> {
 				Runnable task = () -> {
 					try {
-						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration)))
-							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, translucent ? 1 | translucentTag(e.getKey()) : 0, hdrFlags));
+						if (lib != null && lib != 0 && (!gi || (giPrewarmed && generation == giGeneration))) {
+							PREWARM_BUILT.addAndGet((int) shadePrewarm.invokeExact(own, (long) lib, prewarmTag(translucent, e.getKey()), hdrFlags));
+							if (e.getValue() instanceof StageLibrary stage) stage.coveredLayouts = Math.max(stage.coveredLayouts, seen);
+						}
 					} catch (Throwable t) {
 						System.out.println("[mcopt] shade: own terrain pipeline prewarm failed: " + t);
 					}
@@ -927,7 +970,9 @@ public final class ShadeTerrain {
 							PREWARM_BUILT.get(), all.size(), (System.nanoTime() - prewarmT0) / 1e9, round));
 					}
 				};
-				if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
+				if (e.getKey() == activeOpaque || e.getKey() == activeTranslucent) queue(task, true);
+				else if (!gi) queue(task, false);
+				else if (!mcopt.metal.shade.ShadeCompile.background(task)) COMPILER.execute(task);
 			});
 		}
 	}

@@ -45,7 +45,8 @@ static inline float shadeEdgeTilt(float d, float w) {
 // (axis-aligned); nMat: the shading normal so far (labPBR's, or n), turned with the edge; dpx/dpy: p's screen derivatives
 // (the band fades out where it is under ~2 pixels wide). Returns nMat where there is no outside edge, the window does not
 // cover the block or the style's strength (ShadeLook.pbr3.y) is 0.
-static half3 shadeEdgeNormal(float3 p, half3 n, half3 nMat, float3 dpx, float3 dpy, device const uint *occ,
+// occOrigin.w is zero with soft edges off. Keep the occupancy lookups behind that uniform branch in shade_own_fs.
+static __attribute__((noinline)) half3 shadeEdgeNormal(float3 p, half3 n, half3 nMat, float3 dpx, float3 dpy, device const uint *occ,
                              constant ShadeFrame &f, constant ShadeLook &L) {
 	float k = L.pbr3.y;
 	if (k <= 0.0 || L.occOrigin.w == 0) return nMat;
