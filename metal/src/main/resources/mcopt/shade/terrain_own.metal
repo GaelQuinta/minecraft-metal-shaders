@@ -1310,7 +1310,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #ifdef SHADE_SHADOW_PIXEL
 	// Check the geometric normal before lighting's broad 0.9 axis snap can admit slopes.
 	// Keep foliage filtered throughout a sway. Rooted plants can tilt without a leaf's swayA mark.
-	bool pixelLocked = sf.horizon[0].w > 0.0 && !thin && !foliage
+	bool pixelLocked = sf.horizon[5].w > 0.0 && !thin && !foliage
 		&& all(n == round(n)) && all(abs(nf - float3(n)) < 0.002);
 	float3 shadowPos = pixelLocked ? shadeShadowCenter(p, n, sf) : p;
 #endif

@@ -131,7 +131,7 @@ On each block atlas reload, `ShadePbr.atlasUploaded` records the width of `minec
 Each frame, Auto takes the smaller of that width and `1 / cascadeTexel0` (the near cascade stores blocks per
 texel), rounds down to a power of two and clamps to 8–32. Balanced covers 64 blocks with 2048 texels, so vanilla
 resolves to 16 and both 32× and 64× packs resolve to 32. Manual settings bypass the cap. `ShadeFrame` writes
-only the resolved value to the spare `horizon[0].w` lane, keeping the frame layout unchanged.
+only the resolved value to the spare `horizon[5].w` lane, keeping the frame layout unchanged.
 
 `terrain_own.metal` checks the geometric face normal, including on water. For axis-aligned faces,
 `shadeShadowCenter` in `shade_common.metal` adds the camera fraction, rounds the two in-plane coordinates down

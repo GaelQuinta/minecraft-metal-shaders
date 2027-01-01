@@ -281,9 +281,9 @@ public final class ShadeFrame {
 		float skyRain = skyRain();
 		put4(b, SKY_COLOR, this.skyColor[0], this.skyColor[1], this.skyColor[2], 1 - skyRain);
 		put3(b, ZENITH_COLOR, this.sky.zenith, this.sunsetAway);
-		// The horizon palette uses RGB only. Its first w holds the shadow grid in texels per block.
+		// The horizon palette uses RGB only. The w of its entry 5 holds the shadow grid in texels per block.
 		int pixel = shadowPixel();
-		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 0 ? pixel : 0);
+		for (int i = 0; i < 8; i++) put3(b, HORIZON + 16 * i, this.sky.horizon[i], i == 5 ? pixel : 0);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);
@@ -304,7 +304,7 @@ public final class ShadeFrame {
 	/** Only the shadow fields, for patching a slot already packed this frame. */
 	void packShadow(ByteBuffer out) {
 		ByteBuffer b = out.duplicate().order(ByteOrder.LITTLE_ENDIAN);
-		b.putFloat(HORIZON + 12, shadowPixel());
+		b.putFloat(HORIZON + 16 * 5 + 12, shadowPixel());
 		this.shadowViewProj[0].get(SHADOW_VIEW_PROJ, b);
 		this.shadowViewProj[1].get(SHADOW_VIEW_PROJ + 64, b);
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);

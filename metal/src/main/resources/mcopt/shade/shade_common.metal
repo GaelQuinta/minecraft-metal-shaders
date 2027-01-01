@@ -71,7 +71,7 @@ struct ShadeFrame {
 	float4 skyColor;            // 656  rgb the game's sky colour (sRGB), a 1 - rain
 	float4 zenithColor;         // 672  rgb atmosphere radiance straight up (linear, pre-exposure), w opposite sunset chroma (1 default)
 	float4 horizon[8];          // 688  rgb atmosphere radiance on the horizon (linear, pre-exposure) for directions with x = -1 .. 1
-	                            //      (index i <-> x = i / 3.5 - 1). horizon[0].w = shadow texels per block (0 disables snapping)
+	                            //      (index i <-> x = i / 3.5 - 1). horizon[5].w = shadow texels per block (0 disables snapping)
 	float4 cascadeSplits;       // 816  x, y distance (blocks) within which cascade 0 / 1 covers every direction; z, w blocks per texel of cascade 0 / 1
 	float4 shadowParams;        // 832  x 1 / map size, y map size (texels), z depth bias (clip z), w normal offset (texels)
 	float4 screen;              // 848  xy render size (pixels: the live sub-rect under TAA dynamic resolution), zw 1 / size
@@ -623,7 +623,7 @@ static inline float2 shadeShadowUV(float3 clip) { return float2(clip.x * 0.5 + 0
 // The integer camera block cancels on an integral grid. Work near the origin even at the world border.
 // Only the two in-plane coordinates move, so a slab, for example, keeps its actual height.
 static inline float3 shadeShadowCenter(float3 p, half3 n, constant ShadeFrame &f) {
-	float grid = f.horizon[0].w;
+	float grid = f.horizon[5].w;
 	float3 center = (floor((p + f.cameraFract.xyz) * grid) + 0.5) / grid - f.cameraFract.xyz;
 	return select(center, p, abs(float3(n)) > 0.5);
 }
@@ -682,8 +682,8 @@ static half shadeShadow(depth2d_array<float> map, sampler cmp, constant ShadeFra
 	float3 dir = thin ? L * 1.5 : float3(n) * 1.15 + L * (0.4 + 0.35 * tanT); // offset per texel of world size
 #ifdef SHADE_SHADOW_PIXEL
 	// Keep the snapped centre, but use the normal PCF bias and taps where the map can't resolve the grid.
-	bool point0 = pixelLocked && f.cascadeSplits.z * f.horizon[0].w <= 1.0;
-	bool point1 = pixelLocked && f.cascadeSplits.w * f.horizon[0].w <= 1.0;
+	bool point0 = pixelLocked && f.cascadeSplits.z * f.horizon[5].w <= 1.0;
+	bool point1 = pixelLocked && f.cascadeSplits.w * f.horizon[5].w <= 1.0;
 	float texelUv = f.shadowParams.x;
 	float m0, m1;
 	float3 offset0 = point0 ? shadeShadowPixelOffset(float3(n), L, nl, f.cascadeSplits.z) : dir * f.cascadeSplits.z;
