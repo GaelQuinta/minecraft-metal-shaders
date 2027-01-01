@@ -55,6 +55,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	private int pushConstantsLength;
 	/** Native shading's water module took its scene copy in this pass (at the first translucent terrain pipeline). */
 	private boolean waterCaptured;
+	/** The uniform index of Sampler0 in a pipeline that takes entity PBR maps, else -1. */
+	private int pbrSampler;
 
 	private final boolean hasDepth;
 	/** Shaderpack runtime: draws this pass's pipelines with its own (see MetalHooks); null on the backend's own path. */
@@ -108,6 +110,17 @@ final class MetalRenderPass implements RenderPassBackend {
 			this.captureWater();
 		this.pipeline = p;
 		this.recording = record ? p : null;
+		if (mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.ShadeEntity.PBR) {
+			this.pbrSampler = -1;
+			if (mcopt.metal.shade.ShadeEntity.wantsMaps(p.name, this.formats)) {
+				for (int i = 0; i < p.uniforms.size(); i++) {
+					if (!p.uniforms.get(i).name().equals("Sampler0")) continue;
+					this.pbrSampler = i;
+					this.bound[i] = null; // same Sampler0 as a previous pipeline, different companion bindings
+					break;
+				}
+			}
+		}
 		this.bindPipeline(p);
 		Arrays.fill(this.pending, 0, p.uniforms.size(), null);
 		this.dirtyUpTo = p.uniforms.size();
@@ -343,6 +356,10 @@ final class MetalRenderPass implements RenderPassBackend {
 				Native.texture(this.enc, i, ((MetalTexture.View) ts.view()).handle, ((MetalSampler) ts.sampler()).handle());
 				if (this.encoder.encLogOn()) this.encoder.encBind(((MetalTexture.View) ts.view()).metalTexture());
 				if (this.delegate != null) this.delegate.texture(this.enc, i, ts.view());
+				else if (mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.ShadeEntity.PBR && index == this.pbrSampler) {
+					long[] maps = mcopt.metal.shade.ShadeEntityPbr.maps(((MetalTexture.View) ts.view()).metalTexture());
+					for (int m = 0; m < maps.length; m++) Native.texture(this.enc, 40 + m, maps[m], 0);
+				}
 			}
 			case TEXEL_BUFFER -> {
 				GpuBufferSlice slice = (GpuBufferSlice) value;

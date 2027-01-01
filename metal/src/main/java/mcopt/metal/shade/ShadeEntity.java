@@ -50,11 +50,71 @@ public final class ShadeEntity {
 	 * tone-mapped in the fragment, no fog).
 	 */
 	public static final boolean HAND = ON && ShadeConfig.flag("mcopt.shade.handLight", true);
+	/** mcopt.shade.entityPbr (default false, read at startup): labPBR _n / _s and _e maps on mobs, items and the hand. */
+	public static final boolean PBR = ON && ShadeConfig.flag("mcopt.shade.entityPbr", false);
+	/** Scene-linear gain of the eye and energy layers (mcopt.shade.entityPbr.eyes, 1 = as the game draws them). */
+	static final float EYES = PBR ? Live.f("mcopt.shade.entityPbr.eyes", 2.5f, 1f, 8f) : 1f;
+
+	/** Whether this pipeline's Sampler0 needs its companion maps bound (MetalRenderPass). */
+	static boolean wantsMaps(String name) {
+		if (!PBR) return false;
+		Integer kind = PIPELINES.get(name);
+		return kind != null && kind != 2;
+	}
+
+	/** Companion maps only on the same redirected targets that can receive an entity fragment. */
+	public static boolean wantsMaps(String name, int @Nullable [] formats) {
+		return formats != null && wantsMaps(name)
+			&& (ShadeMsl.handTarget(formats) || ShadeMsl.handSceneTarget(formats) || ShadeMsl.hdrTarget(formats));
+	}
+
+	/** The unlit glowing layers (spider, enderman eyes, charged creeper...): brighter, so that they glow and bloom. */
+	static String glow(String name, String hdr) {
+		if (!PBR || !(name.contains("eyes") || name.contains("emissive") || name.contains("energy_swirl"))) return hdr;
+		return hdr.replaceFirst("(out\\.(\\w+) = shadeLdrToHdr\\(out\\.\\w+, mcoptShadeLook\\);)", "$1 out.$2.rgb *= " + EYES + ";");
+	}
+
 	/** The hand's redirect format: RGBA8Unorm with variant tag 1 (MetalHooks.TAG_SHIFT). */
-	public static final int HAND_FORMAT = ShadeRender.RGBA8 | (1 << mcopt.metal.MetalHooks.TAG_SHIFT);
+	private static final int HAND_TAG = 1 << mcopt.metal.MetalHooks.TAG_SHIFT;
+	public static final int HAND_FORMAT = ShadeRender.RGBA8 | HAND_TAG;
+	/**
+	 * mcopt.shade.handInScene (live; unset, see handAuto): the "Item in hand" pass draws into the HDR image after TAA
+	 * and before bloom and the tone map (ShadePost.handRedirect), through variants tagged {@link #HAND_SCENE_FORMAT}: the same
+	 * hand lighting, its radiance left pre-exposed like the world's (shade_entity.metal MCOPT_HAND_SCENE).
+	 */
+	public static final String SCENE_KEY = "mcopt.shade.handInScene";
+	/** Startup prewarm hint. The resolved scene may change format after motion blur, DoF, gameplay effects or a filter. */
+	public static final int HAND_SCENE_FORMAT = handSceneFormat(ShadeConfig.HDR_FORMAT);
+
+	static int handSceneFormat(int format) {
+		return format == ShadeRender.RGBA16F || format == ShadeRender.RG11B10F ? format | HAND_TAG : 0;
+	}
+
+	/** Whether the hand goes into the HDR scene this frame: the key as set, read live, else {@link #handAuto}. */
+	public static boolean inScene() {
+		return HAND && Live.b(SCENE_KEY, handAuto());
+	}
+
+	/**
+	 * The default of mcopt.shade.handInScene and mcopt.shade.handGlow (ShadeHandGlow.on) while the player has set neither, and
+	 * of their rows: on while path tracing is on at its Balanced preset or higher, off otherwise. A "true" or "false" from the
+	 * config or the row always wins. New looks start off; these follow path tracing instead, itself an opt-in, so a default
+	 * install is unchanged. For plain off, return false here.
+	 * The level is the preset chosen on path tracing's page (ShadeGiQuality.level; "Same as shaders" resolves by the shader
+	 * preset, fixed for the run), not what the frame budget lowers in play, so the hand does not switch with the budget.
+	 * "None" (every setting by hand) counts as below Balanced.
+	 */
+	static boolean handAuto() {
+		if (!ShadeExperimental.PTGI) return false;
+		try {
+			return ShadePathGi.enabled() && ShadeGiQuality.level() >= GiBudget.BALANCED;
+		} catch (Throwable t) { // (a tool that loads the options without the game)
+			return false;
+		}
+	}
 
 	/** Patched pipelines: kind 0 entity (vertex normals), 1 moving block (flat normal), 2 particle. */
-	static final Map<String, Integer> PIPELINES = Map.ofEntries(
+	static final Map<String, Integer> PIPELINES = withPbrPipelines(Map.ofEntries(
 		Map.entry("minecraft:pipeline/entity_solid", 0), Map.entry("minecraft:pipeline/entity_solid_offset_forward", 0),
 		Map.entry("minecraft:pipeline/entity_cutout", 0), Map.entry("minecraft:pipeline/entity_cutout_cull", 0),
 		Map.entry("minecraft:pipeline/entity_cutout_z_offset", 0), Map.entry("minecraft:pipeline/entity_cutout_dissolve", 0),
@@ -63,7 +123,19 @@ public final class ShadeEntity {
 		Map.entry("minecraft:pipeline/armor_translucent", 0), Map.entry("minecraft:pipeline/banner_pattern", 0),
 		Map.entry("minecraft:pipeline/item_cutout", 0), Map.entry("minecraft:pipeline/item_translucent", 0),
 		Map.entry("minecraft:pipeline/solid_block", 1), Map.entry("minecraft:pipeline/cutout_block", 1), Map.entry("minecraft:pipeline/translucent_block", 1),
-		Map.entry("minecraft:pipeline/opaque_particle", 2), Map.entry("minecraft:pipeline/translucent_particle", 2));
+		Map.entry("minecraft:pipeline/opaque_particle", 2), Map.entry("minecraft:pipeline/translucent_particle", 2)));
+
+	private static Map<String, Integer> withPbrPipelines(Map<String, Integer> base) {
+		if (!PBR) return base;
+		var pipelines = new java.util.HashMap<>(base);
+		// Combined armour and item glint. Shoulder Surfing also fades armour near the camera.
+		pipelines.put("minecraft:pipeline/armor_cutout_no_cull_glint", 0);
+		pipelines.put("minecraft:pipeline/entity_solid_glint", 0);
+		pipelines.put("minecraft:pipeline/item_translucent_glint", 0);
+		pipelines.put("shouldersurfing:pipeline/armor_translucent_no_cull", 0);
+		pipelines.put("shouldersurfing:pipeline/armor_translucent_no_cull_glint", 0);
+		return Map.copyOf(pipelines);
+	}
 
 	/**
 	 * Whether the variant being built on this thread had its vertex stage patched (MetalPipeline.variant adapts the vertex,
@@ -90,6 +162,7 @@ public final class ShadeEntity {
 			case "minecraft:pipeline/entity_solid", "minecraft:pipeline/entity_solid_offset_forward",
 				"minecraft:pipeline/entity_cutout", "minecraft:pipeline/entity_cutout_cull", "minecraft:pipeline/entity_cutout_z_offset",
 				"minecraft:pipeline/entity_cutout_dissolve", "minecraft:pipeline/armor_cutout_no_cull",
+				"minecraft:pipeline/armor_cutout_no_cull_glint", "minecraft:pipeline/entity_solid_glint",
 				"minecraft:pipeline/item_cutout", "minecraft:pipeline/solid_block", "minecraft:pipeline/cutout_block",
 				// (the same pipelines under the game's later names; none of these exists in 26.3)
 				"minecraft:pipeline/entity_armor_cutout_no_cull", "minecraft:pipeline/block_solid", "minecraft:pipeline/block_cutout" -> true;
@@ -123,8 +196,13 @@ public final class ShadeEntity {
 		String l = library;
 		if (l == null) library = l = ShadeMsl.prelude()
 			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
-			+ ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n" + ShadeMsl.resource("shade_entity.metal") + "\n";
+			+ ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n" + entitySource() + "\n";
 		return l;
+	}
+
+	/** Both raster and traced hands can read the previous frame. Captured world surfaces use receiverLibrary instead. */
+	private static String entitySource() {
+		return (PBR && ShadePbr.SSR ? ShadeMsl.resource("pbr_ssr.metal") + "\n" : "") + ShadeMsl.resource("shade_entity.metal");
 	}
 
 	private static final Pattern PROJECT = Pattern.compile("out\\.gl_Position = \\(_\\w+\\.ProjMat \\* _\\w+\\.ModelViewMat\\) \\* float4\\(([\\w.]+(?: \\+ _\\w+\\.ModelOffset)?), 1\\.0\\);");
@@ -147,6 +225,10 @@ public final class ShadeEntity {
 	private static void log(String name, String why) {
 		if (LOGGED.add(name + why)) System.out.println("[mcopt] shade: entity lighting skips " + name + " (" + why + ")");
 	}
+
+	/** The game's own glint lookup in a combined "item and glint" fragment, and its strength uniform. */
+	private static final Pattern GLINT_SAMPLE = Pattern.compile("GlintSampler\\.sample\\(GlintSamplerSmplr, [\\w.]+\\)");
+	private static final Pattern GLINT_ALPHA = Pattern.compile("\\b\\w+\\.GlintAlpha\\b");
 
 	/** The HDR variant's vertex stage for pipelineName, patched, or null to keep msl as it is. */
 	static @Nullable String vertex(String pipelineName, String msl) {
@@ -219,6 +301,26 @@ public final class ShadeEntity {
 		return fragmentPatch(pipelineName, msl, hand, capture && opaqueReceiver(pipelineName));
 	}
 
+	/** The hand's variant for the HDR scene (mcopt.shade.handInScene), patched, or null to take the M2 path. */
+	static @Nullable String sceneHandFragment(String pipelineName, String msl) {
+		boolean[] lit = VERTEX_LIT.get();
+		if (!ON || !lit[0]) return null;
+		lit[0] = false;
+		return fragmentPatch(pipelineName, msl, true, false, false, false, true);
+	}
+
+	private static volatile @Nullable String handGiLibrary;
+
+	/** The hand's library in the scene with path tracing: library() plus ptgi_guides.metal (the light volume's reader). */
+	private static String handGiLibrary() {
+		String l = handGiLibrary;
+		if (l == null) handGiLibrary = l = ShadeMsl.prelude()
+			+ (mcopt.metal.shade.light.DynLightMsl.COLOR ? "#define SHADE_COLOR_LIGHT\n" + ShadeMsl.resource("colorlight.metal") + "\n" : "")
+			+ ShadeMsl.resource("ptgi_guides.metal") + "\n" + ShadeSelfLit.defines() + ShadeMsl.resource("shade_selflit.metal") + "\n"
+			+ entitySource() + "\n";
+		return l;
+	}
+
 	static @Nullable String fragmentPatch(String pipelineName, String msl) {
 		return fragmentPatch(pipelineName, msl, false);
 	}
@@ -239,17 +341,49 @@ public final class ShadeEntity {
 
 	/** particleGi: a particle stage in the traced world pass, which also takes the light volume at texture 38. */
 	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend, boolean particleGi) {
+		return fragmentPatch(pipelineName, msl, hand, capture, blend, particleGi, false);
+	}
+
+	/**
+	 * handScene: the hand's variant in the HDR scene. With path tracing available (mcopt.shade.handInScene): it also takes the light
+	 * volume at texture 38 (shade_entity.metal MCOPT_HAND_GI), read only while ShadeLook.handGlow.x carries bit 512.
+	 */
+	static @Nullable String fragmentPatch(String pipelineName, String msl, boolean hand, boolean capture, boolean blend, boolean particleGi,
+		boolean handScene) {
 		if (!PIPELINES.containsKey(pipelineName)) return null;
+		hand |= handScene;
+		boolean handGi = handScene && ShadeExperimental.PTGI;
+		boolean volume = particleGi || handGi;
+		boolean pbr = wantsMaps(pipelineName);
 		blend &= capture;
 		String in = struct(msl, "main0_in"), outS = struct(msl, "main0_out");
 		Matcher dt = DT_PARAM.matcher(msl), fog = FOG_PARAM.matcher(msl), color = FRAG_COLOR.matcher(outS == null ? "" : outS);
 		int sig = msl.indexOf(FRAGMENT_ENTRY);
 		if (in == null || sig < 0 || !color.find() || !msl.contains("texture2d<float> Sampler0 [[texture(") || !in.contains(" texCoord0 [[user(")
-			|| msl.contains("GlintSampler") || msl.contains("[[position]]")) {
+			|| (!pbr && msl.contains("GlintSampler")) || msl.contains("[[position]]")) {
 			log(pipelineName, "fragment shape");
 			return null;
 		}
 		boolean hasDt = dt.find(sig), hasFog = fog.find(sig);
+		// Combined glint: our lighting replaces the game's colour, so the glint has to be added back. A shader whose glint
+		// lookup is not recognised is left alone, as before.
+		String glintSample = null;
+		if (pbr && msl.contains("GlintSampler")) {
+			Matcher glint = GLINT_SAMPLE.matcher(msl);
+			if (glint.find(sig)) glintSample = glint.group();
+			else {
+				// A helper may own the lookup. Only rebuild it when the entry has all its inputs.
+				int brace = msl.indexOf('{', sig);
+				String entry = brace < 0 ? "" : msl.substring(sig, brace);
+				if (entry.contains("GlintSampler [[texture(") && entry.contains("GlintSamplerSmplr [[sampler(")
+					&& in.contains(" texCoordGlint [[user(") && GLINT_ALPHA.matcher(msl).find(sig))
+					glintSample = "GlintSampler.sample(GlintSamplerSmplr, in.texCoordGlint)";
+				else {
+					log(pipelineName, "glint shape");
+					return null;
+				}
+			}
+		}
 		int open = sig + FRAGMENT_ENTRY.length() - 1, depth = 0, close = -1;
 		for (int i = open; i < msl.length(); i++) {
 			char c = msl.charAt(i);
@@ -273,13 +407,15 @@ public final class ShadeEntity {
 			.append(", texture2d<half> mcoptLut [[texture(17)]], sampler mcoptLutSmplr [[sampler(13)]], float4 mcoptFrag [[position]]");
 		if (front.equals("mcoptFront")) params.append(", bool mcoptFront [[front_facing]]");
 		if (blend) params.append(", half4 mcoptGiMaterialIn [[color(1)]], float mcoptGiDepthIn [[color(2)]], half4 mcoptGiReplacedIn [[color(3)]]");
-		if (particleGi) params.append(", texture3d<half> mcoptGiVolume [[texture(38)]]");
 		// M3 dynamic lights (shade_entity.metal SHADE_ENT_DL_PARAMS): the module's light list and irradiance volume
 		if (mcopt.metal.shade.light.DynLightMsl.ON) params.append("\n#ifdef SHADE_DYNLIGHT\n, constant ShadeDynLights& mcoptDL [[buffer(24)]], "
 			+ "texture3d<half> mcoptDLIrr [[texture(24)]], texture3d<half> mcoptDLDir [[texture(25)]]\n#endif\n");
 		if (!hand && mcopt.metal.shade.light.DynLightMsl.COLOR)
 			params.append(", constant ShadeColorLights& mcoptCL [[buffer(15)]], texture3d<float> mcoptCLFine [[texture(33)]], texture3d<float> mcoptCLOre [[texture(39)]]");
 		int kind = hand ? 3 : PIPELINES.get(pipelineName);
+		if (pbr) params.append(", texture2d<float> mcoptPbrN [[texture(40)]], texture2d<float> mcoptPbrS [[texture(41)]]")
+			.append(", texture2d<float> mcoptPbrE [[texture(42)]], texture2d<float> mcoptPbrCfg [[texture(43)]]");
+		if (volume) params.append(", texture3d<half> mcoptGiVolume [[texture(38)]]");
 		String overlay = in.contains(" overlayColor [[user(") ? "in.overlayColor" : "float4(0.0, 0.0, 0.0, 1.0)";
 		String modulator = hasDt ? dt.group(1) + ".ColorModulator" : "float4(1.0)";
 		String fogV = hasFog ? "float4(" + fog.group(1) + ".FogEnvironmentalStart, " + fog.group(1) + ".FogEnvironmentalEnd, " + fog.group(1)
@@ -287,8 +423,15 @@ public final class ShadeEntity {
 		String shade = (capture ? "ShadeEntityGi gi = {};\n    " : "") + "out." + member + " = shadeEntityShade(out." + member + ", Sampler0.sample(Sampler0Smplr, in.texCoord0) * in.mcoptColor * " + modulator + ", "
 			+ "float4(in.texCoord0, float(Sampler0.get_width()), float(Sampler0.get_height())), " // (shade_selflit.metal: the glow squid's look is per texel)
 			+ overlay + ", in.mcoptPos, in.mcoptNrm, in.mcoptLight, " + front + ", mcoptFrag, " + kind + ", " + fogV
-			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS" + (particleGi ? ", mcoptGiVolume" : "")
-			+ (capture ? ", gi" : "") + ");\n    ";
+			+ ", mcoptLut, mcoptLutSmplr, mcoptShadow, mcoptShadowCmp, mcoptSF, mcoptSL, mcoptSG, mcoptSR SHADE_ENT_DL_ARGS SHADE_ENT_CL_ARGS SHADE_ENT_PBR_ARGS"
+			+ (hand && pbr ? ", " + (hasDt ? dt.group(1) + ".ModelViewMat" : "float4x4(1.0)") : "") // (shade_entity.metal SHADE_ENT_HAND_PARAMS)
+			+ (volume ? ", mcoptGiVolume" : "") + (capture ? ", gi" : "") + ");\n    ";
+		if (glintSample != null) {
+			Matcher ga = GLINT_ALPHA.matcher(msl);
+			String g = "mcoptGlint";
+			shade += "if (!shadeEntityVanilla(mcoptSF)) { float3 " + g + " = " + glintSample + ".rgb" + (ga.find(sig) ? " * " + ga.group() : "") + ";\n    " + g + " *= " + g + ";\n    "
+				+ "out." + member + ".rgb += " + (hand && !handScene ? g : "shadeLdrToHdr(float4(" + g + ", 1.0), mcoptSL).rgb") + "; }\n    ";
+		}
 		if (blend) {
 			// the layer's albedo and replaced light over the receiver's below, with its colour's blend (translucent: source alpha);
 			// the receiver's normal, coverage and depth are kept. Only on the receiver this layer lies on (same depth, guided).
@@ -307,8 +450,14 @@ public final class ShadeEntity {
 			int end = patched.indexOf("};", patched.indexOf("struct main0_out\n{"));
 			patched = patched.substring(0, end) + "    half4 mcoptGiMaterial [[color(1)]];\n    float mcoptGiDepth [[color(2)]];\n    half4 mcoptGiReplaced [[color(3)]];\n" + patched.substring(end);
 		}
-		if (particleGi) return PARTICLE_GI_SOURCE + "#define MCOPT_HDR\n" + receiverLibrary() + patched;
-		return (blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "") + "#define MCOPT_HDR\n" + (hand ? "#define MCOPT_HAND\n" : "") + (capture ? receiverLibrary() : library()) + patched;
+		// Keep the GI prefix first: MetalPipeline uses it to choose the guide write masks.
+		String giDefines = handGi ? ShadeMsl.GI_DEFINE + "#define MCOPT_HAND_GI\n" : particleGi ? PARTICLE_GI_SOURCE
+			: blend ? GI_BLEND_SOURCE : capture ? GI_SOURCE : "";
+		String handDefines = handScene ? "#define MCOPT_HAND\n#define MCOPT_HAND_SCENE\n" : hand ? "#define MCOPT_HAND\n" : "";
+		String pbrDefines = !pbr ? "" : "#define SHADE_ENT_PBR\n"
+			+ (ShadePbr.SSR && !capture && (!hand || ShadePbr.SSR_HAND) ? "#define SHADE_PBR\n" + ShadePbr.ssrDefines() : "");
+		String source = handGi ? handGiLibrary() : capture || particleGi ? receiverLibrary() : library();
+		return giDefines + "#define MCOPT_HDR\n" + handDefines + pbrDefines + source + patched;
 	}
 
 }

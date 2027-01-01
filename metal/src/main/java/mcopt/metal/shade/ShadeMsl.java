@@ -406,6 +406,12 @@ public final class ShadeMsl {
 		return colorFormats.length == 1 && colorFormats[0] == ShadeEntity.HAND_FORMAT;
 	}
 
+	/** Whether colorFormats are the hand's tagged HDR format in the scene (ShadeEntity.HAND_SCENE_FORMAT, mcopt.shade.handInScene). */
+	static boolean handSceneTarget(int[] colorFormats) {
+		return colorFormats.length == 1 && (colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RGBA16F)
+			|| colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RG11B10F));
+	}
+
 	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
 	static boolean hdrTarget(int[] colorFormats) {
 		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
@@ -420,6 +426,11 @@ public final class ShadeMsl {
 			ShadeEntity.beginVariant(); // M3: this variant's fragment follows its own vertex stage (MetalPipeline.variant)
 			if (handTarget(colorFormats)) { // M3: the lit first-person hand (ShadeEntity.HAND)
 				String lit = registry ? null : ShadeEntity.vertex(pipelineName, msl);
+				return lit != null ? lit : msl;
+			}
+			if (handSceneTarget(colorFormats)) { // the hand in the HDR scene (mcopt.shade.handInScene): lit as the hand, kept in HDR
+				if (registry) return "#define MCOPT_HDR\n" + msl;
+				String lit = ShadeEntity.vertex(pipelineName, msl);
 				return lit != null ? lit : msl;
 			}
 			if (!hdrTarget(colorFormats)) return msl;
@@ -443,15 +454,20 @@ public final class ShadeMsl {
 				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
 			}
+			if (handSceneTarget(colorFormats)) {
+				if (registry) return "#define MCOPT_HDR\n" + msl;
+				String lit = ShadeEntity.sceneHandFragment(pipelineName, msl);
+				return lit != null ? lit : hdrFragment(msl); // (glint and the rest: vanilla's colour as scene radiance)
+			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
 			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
-			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			return lit != null ? lit : ShadeEntity.glow(pipelineName, ShadeBeacon.fragment(pipelineName, msl));
 		}
 
 		@Override
 		public @org.jspecify.annotations.Nullable String plainFragment(String msl, int[] colorFormats) {
-			return handTarget(colorFormats) ? msl : hdrTarget(colorFormats) ? hdrFragment(msl) : null;
+			return handTarget(colorFormats) ? msl : handSceneTarget(colorFormats) || hdrTarget(colorFormats) ? hdrFragment(msl) : null;
 		}
 
 		@Override
@@ -497,7 +513,9 @@ public final class ShadeMsl {
 			|| n.contains("animate_sprite") || n.contains("crosshair") || n.contains("distanthorizons") || n.contains("post/")) return null;
 		// M3: the lit hand's tagged variants too (the "Item in hand" pass: arm, held items and their glint), so its first frame
 		// doesn't compile ~80 KB fragments on the render thread
-		if (ShadeEntity.HAND && (ShadeEntity.PIPELINES.containsKey(name) || n.contains("glint"))) return new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}};
+		if (ShadeEntity.HAND && (ShadeEntity.PIPELINES.containsKey(name) || n.contains("glint")))
+			return ShadeEntity.inScene() ? new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}, {ShadeEntity.HAND_SCENE_FORMAT}} // (mcopt.shade.handInScene on at start)
+				: new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}};
 		// M3.1: the Sodium terrain's eight lean variants (ShadeLean), so a change of tag never compiles on the render thread
 		if (ShadeLean.SKY && SKY.equals(name)) return new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeConfig.HDR_FORMAT | LEAN_NOAURORA << LEAN_SHIFT}};
 		if (ShadeLean.ON && leanTerrain(name)) {

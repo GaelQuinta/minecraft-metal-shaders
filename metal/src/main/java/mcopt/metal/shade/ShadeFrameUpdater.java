@@ -392,6 +392,7 @@ public final class ShadeFrameUpdater {
 			else if (!ShadePost.active()) ShadePost.init();
 		}
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
+		if (ShadeEntity.HAND) ShadeHandGlow.frame(); // (mcopt.shade.handGlow) the held lamps, for LOOK's handGlow.x / y
 		LOOK.pack(ShadeBindings.currentLook(), f);
 		ShadeMeteors.frame(ShadeBindings.currentSlot(), ShadeBindings.METEOR_OFFSET, f, LOOK.starBrightness); // (shooting stars, meteor showers) this frame's
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);

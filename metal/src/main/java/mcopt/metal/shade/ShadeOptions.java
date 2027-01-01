@@ -114,6 +114,16 @@ public final class ShadeOptions {
 			"Donde el agua cercana no muestra su fondo, en los últimos chunks, usa el agua de DH.",
 			"Where nearby water shows no bed, in the last chunks, DH's water is used instead.", true));
 
+	private static final ShadeOption ENTITY_PBR = toggle("mcopt.shade.entityPbr", "PBR en mobs y objetos", "PBR on mobs and items",
+		"Relieve, brillo y emisivos del pack en criaturas, objetos y la mano.",
+		"The pack's normal, specular and emissive maps on mobs, items and the hand.", false).restart();
+	private static final ShadeOption ENTITY_EMISSION = pct("mcopt.shade.entityPbr.emission", "Emisión en criaturas", "Mob emission",
+		"Brillo de los píxeles emisivos del pack en criaturas. 0 si otro mod ya dibuja los ojos.",
+		"Glow of the pack's emissive pixels on mobs. 0 if another mod already draws the eyes.", 0, 200, 100);
+	private static final ShadeOption EYE_BRIGHTNESS = pct("mcopt.shade.entityPbr.eyes", "Brillo de ojos", "Eye brightness",
+		"Brillo de los ojos y capas de energía. 100 = como el juego.",
+		"Brightness of eye and energy layers. 100 = as the game draws them.", 100, 800, 250).restart();
+
 	public static final List<Page> PAGES = new ArrayList<>();
 
 	private static Page page(String es, String en, String tipEs, String tipEn, Object... items) {
@@ -258,6 +268,7 @@ public final class ShadeOptions {
 				"Reflections and highlights from the pack's materials.", 0, 200, 100),
 			pct("mcopt.shade.pbr.emission", "Emisión PBR", "PBR emission", "Brillo propio de los píxeles emisivos del pack.",
 				"Self-light from the pack's emissive pixels.", 0, 200, 100),
+			ENTITY_PBR, ENTITY_EMISSION, EYE_BRIGHTNESS,
 			toggle("mcopt.shade.pbr.ssr", "SSR PBR", "PBR SSR",
 				"Los materiales brillantes (metales, pulidos) reflejan lo que se ve en pantalla, difuminado según su rugosidad.",
 				"Shiny materials (metals, polished blocks) mirror what is on screen, blurred by their roughness.", false).restart(),
@@ -1129,6 +1140,16 @@ public final class ShadeOptions {
 				"Mobs, items and particles lit by the shader.", true).restart(),
 			toggle("mcopt.shade.handLight", "Mano iluminada", "Lit hand", "Tu mano iluminada por el shader.", "Your hand lit by the shader.", true)
 				.restart(),
+			// (live; unset, on with path tracing at Balanced or higher: ShadeEntity.handAuto; greyed out while the hand isn't lit,
+			// and the scene's hand without TAA, where it would draw as before: ShadePost.beforeHand)
+			toggle(ShadeEntity.SCENE_KEY, "Mano en la escena", "Hand in the scene",
+				"Tu mano pasa por el resplandor, el mapeo de tonos y el HDR igual que el mundo, y con la iluminación trazada recibe su luz. Se activa sola con la iluminación trazada en Balanceado o más. Requiere Mano iluminada.",
+				"Your hand goes through bloom, tone mapping and HDR like the world; with path-traced lighting it takes traced light. On by itself with path-traced lighting at Balanced or higher. Requires Lit hand.",
+				ShadeEntity::handAuto).automatic().needs(() -> ShadeEntity.HAND && mcopt.metal.shade.taa.ShadeTaa.ON),
+			toggle(ShadeHandGlow.KEY, "Brillo en la mano", "Held lamps glow",
+				"Las partes luminosas de una lámpara en tu mano brillan como las de una colocada. Se activa solo con la iluminación trazada en Balanceado o más. Requiere Mano iluminada.",
+				"The glowing parts of a lamp in your hand glow like placed ones. On by itself with path-traced lighting at Balanced or higher. Requires Lit hand.",
+				ShadeEntity::handAuto).automatic().needs(() -> ShadeEntity.HAND),
 			// (1.1.1, macOS 27) for players who see tearing or black/white blocks: MetalSurface.PACE_SYNC (on by default with
 			// shading, Shade.init) and mc_math_mode (MetalDevice)
 			h("Compatibilidad", "Compatibility"),

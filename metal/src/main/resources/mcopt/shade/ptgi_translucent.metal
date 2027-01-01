@@ -27,7 +27,8 @@ struct GiTranslucentVolume {
 	                 // volume, bit 1: estimate each face at the cell's side it faces away from (the young prior's surfaces),
 	                 // bit 2: only glass reads it (mcopt.shade.ptgi.test.paneLight without the translucents preview: the
 	                 // corner texel's w is 2, giTranslucentFaceLight in ptgi_guides.metal), bit 3: and only near glass
-	                 // (no young prior), so texels with no glass within a cell are not estimated
+	                 // (no young prior), so texels with no glass within a cell are not estimated, bit 4: but those within bits
+	                 // 8-15 half blocks of the camera on every axis are (mcopt.shade.handInScene: the first-person hand reads them)
 };
 constant float GI_TRANSLUCENT_EDIT_SHARE = .05;
 // Whether a lamp change can account for at least GI_TRANSLUCENT_EDIT_SHARE of the light at the texel whose faces hold `held`
@@ -106,9 +107,10 @@ kernel void gi_translucent_volume(
 	// GI_PANE_FAR, 8 blocks, giTranslucentFaceLight). It is not estimated: all six faces 0 with a validity and a count of 0,
 	// every frame, so it holds nothing stale when it is needed again (then all six faces are estimated at once). The stage
 	// then costs in proportion to the glass near the camera.
+	// Bit 4: the texels the first-person hand can read, within its reach of the camera, are estimated without the glass test.
 	if (v.shift.w & 8) {
 		float3 off = abs(origin + p.grid.xyz);
-		bool far = true;
+		bool far = !((v.shift.w & 16) && max3(off.x, off.y, off.z) <= .5 * float((v.shift.w >> 8) & 255));
 		for (int k = 0; k < 27 && far && max3(off.x, off.y, off.z) <= 10.5; k++)
 			far = giTranslucentGlass(cells, side, cell + int3(k % 3, (k / 3) % 3, k / 9) - 1, glassIds) == 0u;
 		if (far || !open) {
