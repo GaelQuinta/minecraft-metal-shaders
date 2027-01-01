@@ -692,6 +692,11 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				// Approximate the local reflected fill from the lighting already evaluated above (torches, held lights,
 				// cave minimum). A conductor in a lit cave must not become black just because it sees no sky.
 				env += materialLit / max(float3(wetAlbedo), 0.02) * ((1.0 - open) * 0.5);
+#ifdef SHADE_AO
+				// Occlude only the environment. Screen hits replace it below and direct highlights keep their own shadows.
+				if (sl.surfaceFx.x > 0.0 && aoLight.visibility < 1.0h)
+					env *= shadeSpecularVisibility(nv, rough, float(aoLight.visibility));
+#endif
 #ifdef SHADE_PBR_SSR
 				// Use the same reflection ray, Fresnel and matte suppression as the environment (#102).
 				if (sl.pbrSsr.x > 0.0 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && sg.exposure.z > 0.0 && envRoughVis > 0.0 && !thin && !foliage) {

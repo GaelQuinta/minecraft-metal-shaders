@@ -17,6 +17,13 @@ kernel void displayProbe(device float4 *result [[buffer(0)]], constant ShadeFina
 }
 
 #ifdef LIGHTINGCHECK_CURRENT_CAVES
+kernel void specularProbe(device float4 *result [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    float nv = max(0.05, float(id % 16) / 15.0);
+    float rough = max(0.0025, float(id / 16) / 23.0);
+    result[id] = float4(shadeSpecularVisibility(nv, rough, 0.0), shadeSpecularVisibility(nv, rough, 0.25),
+                        shadeSpecularVisibility(nv, rough, 0.75), shadeSpecularVisibility(nv, rough, 1.0));
+}
+
 // Compare the full terrain path against the original glow with no noise or range adjustment.
 kernel void lavaProbe(device float4 *result [[buffer(0)]], constant ShadeLook &L [[buffer(17)]],
                       uint id [[thread_position_in_grid]]) {

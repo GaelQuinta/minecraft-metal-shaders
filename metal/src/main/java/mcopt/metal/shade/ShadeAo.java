@@ -126,6 +126,7 @@ final class ShadeAo {
 		// ShadeDims.pack clears these two lanes in the Overworld. AO never runs in the Nether or End.
 		look.putFloat(ShadeLook.DIM_TINT + 4, EXPONENT * strength); // 100% = visibility squared
 		look.putFloat(ShadeLook.DIM_TINT + 8, blockLight + (touched ? 2 * Math.round(100f * contactStrength) : 0));
+		if (strength > 0f && Live.b("mcopt.shade.ao.specular", false)) look.putFloat(ShadeLook.SURFACE_FX, 1f);
 		ShadeRender.resource(17, HISTORY[read]);
 		bound = true;
 		if (touched) {

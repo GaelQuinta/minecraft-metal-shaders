@@ -49,6 +49,8 @@
   "How much light from torches and other blocks darkens in corners.": "控制火把及其他方块发出的光在角落变暗的程度。",
   "AO quality": "遮蔽质量",
   "Low uses less GPU time. High takes more samples and reduces noise in motion.": "低档占用更少 GPU 时间。高档采样更多，减少移动时的噪点。",
+  "Specular occlusion": "镜面光遮蔽",
+  "Darkens environment reflections in corners. Requires Ambient occlusion and PBR materials.": "减弱角落里的环境反射。需要开启环境光遮蔽并使用 PBR 材质。",
   "Contact shadows": "接触阴影",
   "Small, crisp sun shadows at the feet of grass, flowers and rails. Requires Ambient occlusion or Screen-space bounce.": "草、花和铁轨底部细小清晰的太阳阴影。需要开启环境光遮蔽或屏幕空间反射光。",
   "Screen-space bounce": "屏幕空间反射光",

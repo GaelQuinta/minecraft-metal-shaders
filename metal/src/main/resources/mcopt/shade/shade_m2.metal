@@ -518,6 +518,11 @@ static inline float3 shadeFantasyRim(half3 n, float3 viewDir, half sky, float di
 	return hue * (edge * near * gate * lightK * strength * 0.30);
 }
 
+// Lagarde & de Rousiers (2014). Use the same visibility the diffuse term accepted from CORTAO.
+static inline float shadeSpecularVisibility(float nv, float rough, float visibility) {
+	return saturate(pow(nv + visibility, exp2(-16.0 * rough - 1.0)) - 1.0 + visibility);
+}
+
 #ifdef SHADE_AO
 // Both opaque meshes use exactly the same history, depth rejection and lighting weights.
 struct ShadeAoLight {

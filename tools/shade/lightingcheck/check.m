@@ -62,6 +62,12 @@ int main(int argc,const char **argv){@autoreleasepool{
  id<MTLComputePipelineState> old=baseline?pipeline(oldlib,@"probe"):nil,oldMeter=baseline?pipeline(oldlib,@"shade_exposure"):nil;
  id<MTLBuffer> result=[dev newBufferWithLength:COUNT*16 options:MTLResourceStorageModeShared],gpu=[dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
  check(LOOK==SHADE_LOOK_BYTES,"ShadeLook probe header matches Metal reflection");
+ render(pipeline(lib,@"specularProbe"),readData([folder stringByAppendingPathComponent:@"outdoor-current.bin"]),result,COUNT,nil);
+ for(int i=0;i<COUNT;i++){
+  const float *v=(const float *)result.contents+i*4;
+  check(v[0]==0 && v[0]<=v[1] && v[1]<v[2] && v[2]<=v[3] && v[3]==1,"specular visibility increases from closed to open");
+ }
+ printf("OK %d specular visibility cases, open and closed limits preserved\n",COUNT);
  id<MTLComputePipelineState> lava=pipeline(lib,@"lavaProbe");
  for(int noise=0;noise<=1;noise++){
   render(lava,readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"lava-%d.bin",noise]]),result,COUNT,nil);

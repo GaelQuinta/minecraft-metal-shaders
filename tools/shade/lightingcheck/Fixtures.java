@@ -51,7 +51,7 @@ public class Fixtures {
                 System.setProperty(keys[3], Integer.toString(noise));
                 byte[] data = snapshot("outdoor");
                 ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
-                check(ShadeLook.SIZE == ShadeLook.POM + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
+                check(ShadeLook.SIZE >= ShadeLook.SURFACE_FX + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
                 check(b.getFloat(ShadeLook.LOOK_EM + 8) == .0698f && b.getFloat(ShadeLook.LOOK_EM + 12) == 1.75f, "black hole lanes");
                 check(b.getFloat(ShadeLook.PBR2 + 12) == 1 && b.getFloat(ShadeLook.PBR3) == noise, "single tap and lava noise");
                 check(b.getFloat(ShadeLook.PBR3 + 12) == noise * (100 + 256 * 25 + 65536 * 26), "lava range");
