@@ -8,6 +8,9 @@ One pass in pre-exposed linear HDR after TAAU / motion blur / DoF, before the po
 enters the TAA history. The hand and HUD are drawn later, so they are not affected. No pass is encoded while there is
 nothing to show; with every setting at 0 the texture is released. With shaders off `beforeHand` never reaches it.
 
+When dynamic resolution uses only part of a texture, all reads stay inside the active texel centres.
+Changing worlds or players resets the effect history.
+
 ## Behaviour
 - Hurt: 0.5 s red wash, weighted to the edges; restarts when `hurtTime` goes up.
 - Low health: desaturation that spares reds, edge veins on a double-thump heartbeat that speeds up.

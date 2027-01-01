@@ -556,7 +556,7 @@ public final class ShadeLook {
 	/** pbr3.w: lava's darkest and brightest (% of its own glow) and the noise's patch scale, float-exact (&lt; 2^24). */
 	static float lavaRange() {
 		int min = Math.round(Live.f("mcopt.shade.lava.min", 1f, 0f, 2f) * 100f);
-		int max = Math.round(Live.f("mcopt.shade.lava.max", 0.85f, 0f, 2f) * 100f);
+		int max = Math.round(Live.f("mcopt.shade.lava.max", 1f, 0f, 2f) * 100f);
 		int scale = Math.round(Live.f("mcopt.shade.lava.scale", 1.3f, 0.25f, 4f) * 20f);
 		return min + 256 * max + 65536 * scale;
 	}
@@ -847,7 +847,8 @@ public final class ShadeLook {
 		// (realistic) the soft block edges (shade_edges.metal): strength and width, and the occupancy window they read (0 = off)
 		mcopt.metal.shade.light.OccWindow.get(this.occWindow);
 		float edges = this.occWindow[3] != 0 ? Realistic.edges() : 0f;
-		put4(b, PBR3, Live.f("mcopt.shade.lava.noise", 0f, 0f, 2f), edges, Realistic.edgeWidth(), lavaRange());
+		float noise = Live.f("mcopt.shade.lava.noise", 0f, 0f, 2f);
+		put4(b, PBR3, noise, edges, Realistic.edgeWidth(), noise > 0f ? lavaRange() : 0f);
 		b.putInt(OCC_ORIGIN, this.occWindow[0]).putInt(OCC_ORIGIN + 4, this.occWindow[1]).putInt(OCC_ORIGIN + 8, this.occWindow[2])
 			.putInt(OCC_ORIGIN + 12, edges > 0f ? 1 : 0);
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)

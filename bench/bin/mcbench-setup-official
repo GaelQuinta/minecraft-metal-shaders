@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # Copyright 2026 mcopt-shade contributors. Licensed under the Apache License, Version 2.0. Dev tool, not part of the mod.
-"""Create the "mcopt DEV" bench instance on a Mac WITHOUT Prism, from the official launcher's installed 26.3 + Fabric.
+"""Create the "mcopt DEV" bench instance on a Mac WITHOUT Prism, from the official launcher's installed game + Fabric.
 
-Usage: mcbench-setup-official [--fabric fabric-loader-X-26.3]
+Usage: mcbench-setup-official [--fabric fabric-loader-X-VERSION]
+Uses the Minecraft version from mcbench/gradle.properties. The 26.4 instance is named "mcopt DEV-26.4".
 
-For a machine that has the official Minecraft launcher (with 26.3 and a Fabric loader for it installed, e.g. by the Fabric
+For a machine that has the official Minecraft launcher (with Minecraft and a Fabric loader for it installed, e.g. by the Fabric
 installer) but no Prism and no bench/instances-backup (what mcbench-setup-instances needs). It writes:
   - ~/Library/Application Support/PrismLauncher/instances/mcopt DEV/  (the path mcbench-run expects; no Prism is needed):
       minecraft/options.txt (the bench settings of mcbench-setup-instances), minecraft/config/mcopt.properties
       (profile=indie), natives/ (LWJGL's extraction dir), assets/ (symlinks to the launcher's indexes and objects, so the
       game never writes into the launcher's folder);
   - bench/.mcbench/mcopt DEV.direct-template: the java command line (the launcher's own Java runtime, the version's JVM
-    arguments for macOS, the classpath of Fabric + 26.3 libraries + the client jar), for `mcbench-run --direct`.
+    arguments for macOS, the classpath of Fabric + Minecraft libraries + the client jar), for `mcbench-run --direct`.
 Reads the official launcher's folder only (versions/, libraries/, runtime/, assets/); never its saves, options or mods.
 Launch only through mcbench-run, which runs it offline (mcbench-direct: no Microsoft login).
 """
@@ -22,8 +23,11 @@ OFFICIAL = os.path.join(HOME, "Library/Application Support/minecraft")
 INST_ROOT = os.path.join(HOME, "Library/Application Support/PrismLauncher/instances")
 BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE = os.path.join(BENCH, ".mcbench")
-NAME = "mcopt DEV"
-MC = "26.3"
+with open(os.path.join(BENCH, "mcbench", "gradle.properties")) as properties:
+    MC = next(line.split("=", 1)[1].strip() for line in properties if line.startswith("minecraft_version="))
+if MC not in ("26.3", "26.4"):
+    sys.exit("unsupported bench version: " + MC)
+NAME = "mcopt DEV" if MC == "26.3" else "mcopt DEV-26.4"
 
 
 def setup_module():
@@ -64,6 +68,8 @@ def main():
         if not cands:
             sys.exit(f"no fabric-loader-*-{MC} in {versions}: install Fabric for {MC} with the Fabric installer first")
         fabric = cands[-1]
+    if not fabric.endswith("-" + MC):
+        sys.exit(f"{fabric} does not match Minecraft {MC}")
     vjson = json.load(open(os.path.join(versions, MC, MC + ".json")))
     fjson = json.load(open(os.path.join(versions, fabric, fabric + ".json")))
     libs_dir = os.path.join(OFFICIAL, "libraries")

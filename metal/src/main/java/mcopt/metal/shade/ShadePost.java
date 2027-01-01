@@ -927,18 +927,21 @@ public final class ShadePost {
 		}
 		if (out == null) return;
 		long taaDepthTex = taa != null && depth != 0 ? taa.historyDepth() : 0;
+		// Motion blur keeps the input allocation and live sub-rect. Only a resolve or a new tightly sized output fills it.
+		boolean resolvedScene = scene != hdr[frame & 1];
 		long blurred = motion(scene, depth, f, look);
 		if (blurred != scene) {
 			scene = bloomSource = blurred;
-			if (taa != null) srcU = srcV = 1f;
+			if (resolvedScene) srcU = srcV = 1f;
 		}
-		long dofed = ShadeDof.apply(enc, scene, depth, taaDepthTex, liveWidth, liveHeight, scene != hdr[frame & 1], frame);
+		long dofed = ShadeDof.apply(enc, scene, depth, taaDepthTex, liveWidth, liveHeight, resolvedScene, frame);
 		if (dofed != scene) {
 			scene = bloomSource = dofed;
+			resolvedScene = true;
 			srcU = srcV = 1f;
 		}
 		// (mcopt.shade.fx.*, off by default) hurt, low health, water and fire on the screen; nothing encoded when idle
-		long affected = ShadeFx.apply(enc, scene, liveWidth, liveHeight, scene != hdr[frame & 1], frame);
+		long affected = ShadeFx.apply(enc, scene, liveWidth, liveHeight, resolvedScene, frame);
 		if (affected != scene) {
 			scene = bloomSource = affected;
 			srcU = srcV = 1f;

@@ -1,4 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "../look_size.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -85,7 +86,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     unsigned char *mask=malloc(W*H);
     float (^render)(int,NSString *)=^float(int camera,NSString *dump) {
         NSData *u=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"camera%d.bin",camera]]];
-        NSUInteger LOOK=u.length-FRAME; require(LOOK==1312 || LOOK==1344 || LOOK==1360,@"Uniform layout changed: update the test bindings");
+        NSUInteger LOOK=u.length-FRAME; require(LOOK==SHADE_LOOK_BYTES,@"Uniform layout changed: update the test bindings");
         id<MTLCommandBuffer> cb=[queue commandBuffer];
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture=raw; rp.colorAttachments[1].texture=sky;

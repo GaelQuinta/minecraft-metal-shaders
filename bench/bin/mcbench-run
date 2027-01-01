@@ -210,9 +210,12 @@ if [ -n "$RESOURCEPACK" ]; then
 		set_opt resourcePacks '["vanilla"]'; set_opt incompatibleResourcePacks '[]'
 	else
 		RP_NAME="$(basename "$RESOURCEPACK")"
+		case "$RP_NAME" in ""|"."|".."|"/") die "invalid resource pack name" ;; esac
 		mkdir -p "$MCDIR/resourcepacks"
-		rm -rf "$MCDIR/resourcepacks/$RP_NAME"
-		cp -R "$RESOURCEPACK" "$MCDIR/resourcepacks/$RP_NAME"
+		if ! [ "$RESOURCEPACK" -ef "$MCDIR/resourcepacks/$RP_NAME" ]; then
+			rm -rf "$MCDIR/resourcepacks/$RP_NAME"
+			cp -R "$RESOURCEPACK" "$MCDIR/resourcepacks/$RP_NAME"
+		fi
 		set_opt resourcePacks "[\"vanilla\",\"file/$RP_NAME\"]"; set_opt incompatibleResourcePacks '[]'
 	fi
 fi

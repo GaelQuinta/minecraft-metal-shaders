@@ -40,6 +40,30 @@ public class Fixtures {
         ShadeFrame f = frame(name); ShadeLook l = new ShadeLook(); f.updateAtmosphere(0, true); l.update(f, 0, 1f/60); l.snapExposure();
         return pack(f, l);
     }
+    static void materialLook(Path out) throws Exception {
+        String[] keys = {"mcopt.shade.blackHole", "mcopt.shade.user.blackHoleDisk", "mcopt.shade.pbr.singleTap",
+                         "mcopt.shade.lava.noise", "mcopt.shade.lava.max"};
+        String[] values = {"large", "1.75", "true", "0", "0.25"};
+        String[] previous = new String[keys.length];
+        for (int i = 0; i < keys.length; i++) previous[i] = System.setProperty(keys[i], values[i]);
+        try {
+            for (int noise = 0; noise <= 1; noise++) {
+                System.setProperty(keys[3], Integer.toString(noise));
+                byte[] data = snapshot("outdoor");
+                ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
+                check(ShadeLook.SIZE == ShadeLook.POM + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
+                check(b.getFloat(ShadeLook.LOOK_EM + 8) == .0698f && b.getFloat(ShadeLook.LOOK_EM + 12) == 1.75f, "black hole lanes");
+                check(b.getFloat(ShadeLook.PBR2 + 12) == 1 && b.getFloat(ShadeLook.PBR3) == noise, "single tap and lava noise");
+                check(b.getFloat(ShadeLook.PBR3 + 12) == noise * (100 + 256 * 25 + 65536 * 26), "lava range");
+                Files.write(out.resolve("lava-" + noise + ".bin"), data);
+            }
+        } finally {
+            for (int i = 0; i < keys.length; i++) {
+                if (previous[i] == null) System.clearProperty(keys[i]); else System.setProperty(keys[i], previous[i]);
+            }
+        }
+        System.out.println("OK independent black hole, single tap and lava controls");
+    }
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]); Files.createDirectories(out);
         boolean baseline = args.length > 1 && args[1].equals("baseline");
@@ -53,6 +77,7 @@ public class Fixtures {
         }
         System.setProperty("mcopt.shade.light2", "true");
         if (baseline) return;
+        materialLook(out);
         caveLook(out);
         // Current is the default, and changing the same live option back restores the packed scene.
         ShadeOption option = ShadeOptions.all().stream().filter(o -> o.key.equals(KEY)).findFirst().orElseThrow();

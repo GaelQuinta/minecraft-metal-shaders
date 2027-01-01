@@ -42,6 +42,11 @@ public final class ShadeBindings {
 	static final int METEOR_OFFSET = 2560;
 	private static final int SLOT_SIZE = METEOR_OFFSET + ShadeMeteors.SIZE;
 
+	static {
+		if (ShadeFrame.SIZE > LOOK_OFFSET || LOOK_OFFSET + ShadeLook.SIZE > METEOR_OFFSET)
+			throw new IllegalStateException("Overlapping shade uniforms");
+	}
+
 	private static long ctx, state, compareSampler, dummyShadow, shadowMap, gpuBuffer;
 	private static ByteBuffer gpuView;
 	private static final long[] buffers = new long[RING];

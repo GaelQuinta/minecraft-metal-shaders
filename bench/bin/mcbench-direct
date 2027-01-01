@@ -39,7 +39,11 @@ EOF
 fi
 
 inst="$1"
-case "$inst" in "mcopt DEV"|"mcopt DEV-IRIS"|"mcopt DEV-DH") ;; *) echo "mcbench-direct: dev instances only" >&2; exit 2 ;; esac
+case "$inst" in
+	"mcopt DEV"|"mcopt DEV-IRIS"|"mcopt DEV-DH") version=26.3 ;;
+	"mcopt DEV-26.4"|"mcopt DEV-DH-26.4") version=26.4 ;;
+	*) echo "mcbench-direct: dev instances only" >&2; exit 2 ;;
+esac
 tpl="$STATE/$inst.direct-template"
 [ -f "$tpl" ] || { echo "mcbench-direct: no template $tpl (make one with --template)" >&2; exit 2; }
 mcdir="$PRISM/instances/$inst/minecraft"
@@ -53,10 +57,12 @@ uuid="$(ls "$mcdir/saves/mcbench-world/players/data/" 2>/dev/null | sed -n 's/\.
 # assets: Prism's, or (an instance made by mcbench-setup-official, no Prism) the meta file it wrote next to the template
 meta="$STATE/$inst.direct-meta.json"
 if [ -f "$meta" ]; then
+	recorded="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$meta")"
+	[ "$recorded" = "$version" ] || { echo "mcbench-direct: $inst requires $version, found $recorded" >&2; exit 2; }
 	index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex'])" "$meta")"
 	assets="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetsDir'])" "$meta")"
 else
-	index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex']['id'])" "$PRISM/meta/net.minecraft/26.3.json")"
+	index="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['assetIndex']['id'])" "$PRISM/meta/net.minecraft/$version.json")"
 	assets="$PRISM/assets"
 fi
 args=()
@@ -64,6 +70,6 @@ while IFS= read -r l || [ -n "$l" ]; do [ -n "$l" ] && args+=("$l"); done < "$tp
 cd "$mcdir"
 export INST_ID="$inst" INST_MC_DIR="$mcdir" INST_NAME="$inst"
 nohup "$W/bin/mcbench-wrap" "${args[@]}" net.fabricmc.loader.impl.launch.knot.KnotClient \
-	--username "$name" --version 26.3 --gameDir "$mcdir" --assetsDir "$assets" --assetIndex "$index" \
+	--username "$name" --version "$version" --gameDir "$mcdir" --assetsDir "$assets" --assetIndex "$index" \
 	--uuid "$uuid" --accessToken 0 --versionType release >/dev/null 2>&1 &
 echo $!

@@ -260,7 +260,7 @@ public final class ShadePbr {
 
 	/**
 	 * The maps hold only the built-in materials (no pack map at all): one tap for the specular map instead of RGSS's four
-	 * (ShadeLook.pbr3.w), the built-in maps vary smoothly across a sprite; mcopt.shade.pbr.singleTap still wins either way.
+	 * (ShadeLook.pbr2.w), the built-in maps vary smoothly across a sprite; mcopt.shade.pbr.singleTap still wins either way.
 	 */
 	static boolean builtinOnly() {
 		return enabled() && specular != 0 && !packNormals && !packSpecular;
@@ -604,8 +604,9 @@ public final class ShadePbr {
 
 	/** POM's depth in blocks this frame (ShadeLook.pom.x), 0 = off. */
 	private static float pomDepth() {
-		boolean on = enabled() && normal != 0 && strength("normal") != 0f && Live.b("mcopt.shade.pbr.pom", pomDefault());
-		float k = on ? Live.f("mcopt.shade.pbr.pom", 1f, 0f, 2f) : 0f;
+		if (strength("normal") == 0f) return 0f;
+		String key = "mcopt.shade.pbr.pom";
+		float k = Live.f(key, Live.b(key, pomDefault()) ? 1f : 0f, 0f, 2f);
 		return k * Live.f("mcopt.shade.pbr.pomDepth", 0.25f, 0f, 1f);
 	}
 

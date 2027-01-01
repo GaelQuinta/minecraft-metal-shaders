@@ -1383,10 +1383,11 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #else
 #if defined(MCOPT_HDR) && defined(SHADE_PBR) && defined(SHADE_POM) && !defined(SHADE_OWN_TRANSLUCENT)
 	// (realistic) parallax occlusion mapping (soPom): every atlas read below (colour, labPBR maps, wetness) takes the shifted uv;
-	// not on crossed plants and other slanted cutouts (a slope of the natural terrain carries its smooth normal: it does). Only in
+	// Keep cutouts on their original UVs, including the GI depth-equal pass. The pre-pass and the firefly discard
+	// both use the undisplaced atlas coverage. Only in
 	// the SHADE_POM variant (ShadeMsl.PBR_POM, while POM is on): the code alone cost every opaque pixel registers
 	float pomShadow = 1.0;
-	if (sl.pom.x > 0.0 && !skipTex && in.shadeRect.z > in.shadeRect.x) {
+	if (!SO_CUTOUT_PASS && sl.pom.x > 0.0 && !skipTex && all(in.shadeRect.zw > in.shadeRect.xy)) {
 		float3 gn = nf * rsqrt(max(dot(nf, nf), 1e-30));
 		if (dot(gn, p) > 0.0) gn = -gn;
 		float3 ga = abs(gn);

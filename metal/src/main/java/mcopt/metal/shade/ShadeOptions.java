@@ -280,7 +280,7 @@ public final class ShadeOptions {
 			pct("mcopt.shade.lava.min", "Mínimo de lava", "Lava minimum", "Cuánto brilla la costra más oscura de la lava.",
 				"How bright lava's darkest crust is.", 0, 200, 100),
 			pct("mcopt.shade.lava.max", "Máximo de lava", "Lava maximum", "Cuánto brilla la parte más caliente de la lava.",
-				"How bright lava's hottest parts are.", 0, 200, 85),
+				"How bright lava's hottest parts are.", 0, 200, 100),
 			h("Luz en la mano", "Held light"),
 			pctOf("mcopt.shade.dynLights.strength", "Intensidad", "Strength", "Luz de las antorchas y linternas que llevas o que llevan los mobs.",
 				"Light from torches and lanterns you or mobs hold.", 0, 400, () -> 100, 1f),

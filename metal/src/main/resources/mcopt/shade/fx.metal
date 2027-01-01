@@ -247,17 +247,21 @@ fragment float4 shade_fx_fs(ShadeFxOut in [[stage_in]], texture2d<float> scene [
 		glint = max(glint, dropGlint);
 	}
 
-	float2 suv = clamp(in.uv + float2(off.x / aspect, -off.y), 0.0, 1.0);
-	float3 c = scene.sample(linearClamp, suv * float2(p.size.x, p.size.y)).xyz;
+	// Clamp all five bilinear reads to active texel centres. clamp_to_edge alone sees the whole allocation under DRS.
+	float2 activeRect = p.size.xy;
+	float2 halfTexel = 0.5 / float2(scene.get_width(), scene.get_height());
+	float2 activeUvMax = max(halfTexel, activeRect - halfTexel);
+	float2 suv = clamp(in.uv + float2(off.x / aspect, -off.y), 0.0, 1.0) * activeRect;
+	float3 c = scene.sample(linearClamp, clamp(suv, halfTexel, activeUvMax)).xyz;
 	if (drop > 0.0) { // a faint colour fringe inside the drops
 		float2 fringe = float2(off.x / aspect, -off.y) * 0.06;
-		c.x = scene.sample(linearClamp, clamp(suv + fringe, 0.0, 1.0) * float2(p.size.x, p.size.y)).x;
-		c.z = scene.sample(linearClamp, clamp(suv - fringe, 0.0, 1.0) * float2(p.size.x, p.size.y)).z;
+		c.x = scene.sample(linearClamp, clamp(suv + fringe * activeRect, halfTexel, activeUvMax)).x;
+		c.z = scene.sample(linearClamp, clamp(suv - fringe * activeRect, halfTexel, activeUvMax)).z;
 	}
 	if (soft > 0.0) { // seen through the film, the world is a little out of focus
 		float2 spread = float2(0.006 / aspect, 0.006);
-		float3 around = scene.sample(linearClamp, clamp(suv + spread, 0.0, 1.0) * float2(p.size.x, p.size.y)).xyz
-			+ scene.sample(linearClamp, clamp(suv - spread, 0.0, 1.0) * float2(p.size.x, p.size.y)).xyz;
+		float3 around = scene.sample(linearClamp, clamp(suv + spread * activeRect, halfTexel, activeUvMax)).xyz
+			+ scene.sample(linearClamp, clamp(suv - spread * activeRect, halfTexel, activeUvMax)).xyz;
 		c = mix(c, (c + around) / 3.0, soft);
 	}
 	c *= 1.0 + lift - 0.3 * rim;

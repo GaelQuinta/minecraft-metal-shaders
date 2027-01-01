@@ -15,12 +15,14 @@
  */
 package mcopt.metal.shade;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Iterator;
 import mcopt.metal.MetalBridge;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
@@ -43,7 +45,8 @@ final class ShadeFx {
 	private static final long[] TMP = new long[1];
 
 	// what the player went through, tracked between frames (render thread only)
-	private static LocalPlayer lastPlayer;
+	private static WeakReference<LocalPlayer> lastPlayer = new WeakReference<>(null);
+	private static WeakReference<ClientLevel> lastLevel = new WeakReference<>(null);
 	private static long lastNanos;
 	private static int lastHurtTime;
 	private static boolean wasUnder;
@@ -57,9 +60,11 @@ final class ShadeFx {
 		return Live.f("mcopt.shade.fx." + name, 0f, 0f, 2f);
 	}
 
-	private static void reset(LocalPlayer player, boolean under) {
-		lastPlayer = player;
-		lastHurtTime = player == null ? 0 : player.hurtTime;
+	private static void reset(LocalPlayer player, ClientLevel level, boolean under) {
+		lastPlayer = new WeakReference<>(player);
+		lastLevel = new WeakReference<>(level);
+		lastNanos = 0;
+		lastHurtTime = player.hurtTime;
 		wasUnder = under;
 		hurtAge = HURT_SECONDS;
 		rippleAge = RIPPLE_SECONDS;
@@ -136,12 +141,17 @@ final class ShadeFx {
 		float poisonSet = setting("poison"), witherSet = setting("wither");
 		if (failed || hurtSet + lowSet + rippleSet + dropSet + fireSet + poisonSet + witherSet <= 0f) {
 			if (outTex != 0) release(frame);
-			lastPlayer = null;
+			lastPlayer.clear();
+			lastLevel.clear();
 			return scene;
 		}
 		Minecraft mc = Minecraft.getInstance();
-		LocalPlayer player = mc.player;
-		if (player == null) return scene;
+		LocalPlayer player = mc == null ? null : mc.player;
+		if (player == null || mc.level == null || player.level() != mc.level) {
+			lastPlayer.clear();
+			lastLevel.clear();
+			return scene;
+		}
 		if (!ensurePipeline()) return scene;
 		int w = resolved ? ShadeRender.width(scene) : liveW;
 		int h = resolved ? ShadeRender.height(scene) : liveH;
@@ -150,10 +160,10 @@ final class ShadeFx {
 
 		ShadeFrame f = ShadeFrameUpdater.FRAME;
 		boolean under = f.underwater;
+		if (player != lastPlayer.get() || mc.level != lastLevel.get()) reset(player, mc.level, under);
 		long now = System.nanoTime();
 		float dt = lastNanos == 0 || mc.isPaused() ? 0f : Math.min((now - lastNanos) * 1e-9f, 0.1f);
 		lastNanos = now;
-		if (player != lastPlayer) reset(player, under); // joined, respawned or changed dimension
 		time = (time + dt) % 600f;
 
 		// hurt: hurtTime jumps up on each hit, then counts down in ticks
@@ -204,7 +214,7 @@ final class ShadeFx {
 
 		// drops on the lens: left by a dive, or landing while the camera stands in the rain
 		if (dropSet > 0f) {
-			boolean inRain = !under && f.rainOnCamera && Live.b("mcopt.shade.fx.droplets.rain", true);
+			boolean inRain = !under && f.rainOnCamera;
 			DROPS.update(dt, inRain ? f.rain : 0f, f.thunder, dropSet, aspect, Live.b("mcopt.shade.fx.droplets.sag", false));
 		} else {
 			DROPS.clear();

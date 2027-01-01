@@ -185,7 +185,7 @@ static inline float3 shadeLavaGlow2(float3 lin, float2 wxz, float t, float churn
 		float n = sin(q.x * 112.0 + t * 0.060 + sin(q.y * 87.0 + t * 0.13)) * sin(q.y * 131.0 - t * 0.055 - sin(q.x * 75.0 - t * 0.083));
 		heat = saturate(heat + churn * 0.16 * n);
 	}
-	heat = saturate(heat + noise);
+	if (noise != 0.0) heat = saturate(heat + noise);
 	// the texture's own hue, a little more orange: its crust is linear 1 : .125-.17 : .01, raised to g/r ~ .15-.2 (lv4 A/B: .2-.25
 	// read 30-33 degrees on screen under epic's highlight keep; the target is 15-25), its veins paler still
 	float3 hue = shadeHueHold(lin, mix(0.9, 0.7, heat));
@@ -276,8 +276,9 @@ static inline float3 shadeLavaGlow(float3 srgb, float2 wxz, float churnFade, flo
 	float k = (netherLit ? 1.15 : 1.0) * L.user0.w;
 	if (shadeEmLook(L, SHADE_EM_LAVA)) {
 		float3 lin = float3(shadeToLinear(half3(srgb)));
-		return shadeLavaGlow2(lin, wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L), noise)
-			* (k * shadeLavaRange(lin, noise, L));
+		// At zero noise even the dark crust keeps its original glow, independent of the range controls.
+		if (L.pbr3.x > 0.0) k *= shadeLavaRange(lin, noise, L);
+		return shadeLavaGlow2(lin, wxz, L.clock2.x, shadeLavaChurn(L) * churnFade, shadeLavaCore(L), noise) * k;
 	}
 	half heat = saturate((shadeLumaH(half3(srgb)) - 0.22h) * 1.85h);
 	float h2 = float(heat * heat);

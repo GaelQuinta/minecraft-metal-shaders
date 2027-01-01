@@ -307,13 +307,13 @@ public final class Profile {
 			# Metal Shaders (mcopt-shade): lighting, shadows, sky, clouds, water, god rays. false = mcopt's plain Metal renderer.
 			mcopt.shade=true
 			# Quality preset: performance, balanced, quality or ultra.
-			mcopt.shade.preset=balanced
+			mcopt.shade.preset=%s
 			# Art style: epic, storybook, natural, fantasy or realistic.
-			mcopt.shade.look=epic
+			mcopt.shade.look=%s
 			#
 			# Far terrain (EXPERIMENTAL, off by default; for Macs with 10 or more GPU cores): remove the # below.
 			#mcopt.lod=true
-			""".formatted(name);
+			""".formatted(name, name.equals("realistic") ? "ultra" : "balanced", name.equals("realistic") ? "realistic" : "epic");
 		try {
 			Files.createDirectories(cfg.getParent());
 			Files.writeString(cfg, text, StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE);

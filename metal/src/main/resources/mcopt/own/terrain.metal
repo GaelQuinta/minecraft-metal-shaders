@@ -1780,7 +1780,8 @@ static float3 ownQrecPos(device const void *arenaRaw, uint r, uint c) {
 	return OWN_POS3(arenaRaw, x, y, z);
 }
 
-// (realistic, parallax occlusion mapping) the atlas rectangle of the solid / cutout quad whose corner vi is: min / max of its
+#ifdef MCOPT_SHADE
+// (realistic, parallax occlusion mapping) the atlas rectangle of the solid quad whose corner vi is: min / max of its
 // 4 corners' uv (a record's two u and two v codes; a stub's or a compact quad's 4 vertices), for shade_own_fs' soPom
 static float4 ownQuadRect(device const void *arenaRaw, uint vi, bool rec) {
 	device const CVtx *k;
@@ -1802,6 +1803,7 @@ static float4 ownQuadRect(device const void *arenaRaw, uint vi, bool rec) {
 	}
 	return float4(lo, hi) / 65536.0;
 }
+#endif
 
 #ifdef OWN_QREC
 constant bool OWN_REC = true;
@@ -2206,7 +2208,7 @@ static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFr
 			float3(ownFetch(q + 2, arenaRaw, true).pos), float3(ownFetch(q + 3, arenaRaw, true).pos),
 			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
 	}
-	// (realistic, parallax occlusion mapping) the solid / cutout quad's atlas rectangle, for shade_own_fs' soPom
+	// (realistic, parallax occlusion mapping) the solid quad's atlas rectangle, for shade_own_fs' soPom
 	if (F_VARY && COMPACT && !TRANSLUCENT) out.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
 #endif
 	return out;

@@ -127,9 +127,9 @@ The **PTGI terrain variant excludes PBR SSR** and uses its own reflection path. 
 the startup choice applies again. Translucent terrain, water and wet film retain their own reflection paths.
 Rain can therefore add a second reflection over a polished block.
 
-`ShadeLook` is 1392 bytes in every variant (the Realistic fields follow at 1328, `REALISTIC.md`). The SSR shader
-reads strength, threshold, cut-off and blur from the float4 at byte 1312; without the SSR compiled in it is padding,
-and so are the GI fields at 1280 without PTGI.
+`ShadeLook` is 1424 bytes in every variant (the Realistic fields follow at 1360, `REALISTIC.md`). The SSR shader
+reads strength, threshold, cut-off and blur from the float4 at byte 1344; without the SSR compiled in it is padding,
+and so are the GI fields at 1312 without PTGI.
 
 History can lag moving objects by a frame. Off-screen geometry is unavailable, and thin fences or panes can leak
 background colour. The first frame after history invalidation uses the environment alone.

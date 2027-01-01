@@ -153,6 +153,7 @@ struct ShadeLook {
 	// map's self-shadowing (0 = none)
 	float4 pom;            // 1408 (the struct ends at 1424 = ShadeLook.SIZE in every variant)
 };
+static_assert(sizeof(ShadeLook) == 1424, "Keep ShadeLook.SIZE and the probe buffers in sync");
 
 // ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.

@@ -1,4 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "../look_size.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -10,7 +11,7 @@ static void ok(BOOL b, NSString *s) {
 	}
 }
 
-enum { Samples = 160, LegacyScenes = 7, Styles = 3, LookBytes = 1424 };
+enum { Samples = 160, LegacyScenes = 7, Styles = 3, LookBytes = SHADE_LOOK_BYTES };
 
 int main(int argc, const char **argv) {
 	@autoreleasepool {

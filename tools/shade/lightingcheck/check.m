@@ -1,4 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "../look_size.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -60,6 +61,18 @@ int main(int argc,const char **argv){@autoreleasepool{
  id<MTLLibrary> oldlib=baseline?library(baselineFolder,probe,NO):nil;
  id<MTLComputePipelineState> old=baseline?pipeline(oldlib,@"probe"):nil,oldMeter=baseline?pipeline(oldlib,@"shade_exposure"):nil;
  id<MTLBuffer> result=[dev newBufferWithLength:COUNT*16 options:MTLResourceStorageModeShared],gpu=[dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+ check(LOOK==SHADE_LOOK_BYTES,"ShadeLook probe header matches Metal reflection");
+ id<MTLComputePipelineState> lava=pipeline(lib,@"lavaProbe");
+ for(int noise=0;noise<=1;noise++){
+  render(lava,readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"lava-%d.bin",noise]]),result,COUNT,nil);
+  const float *diff=result.contents; float peak=0;
+  for(int i=0;i<COUNT;i++){
+   check(diff[i*4+3]==1.75f,"black hole disk survives material controls");
+   for(int c=0;c<3;c++){float d=diff[i*4+c]; check(isfinite(d),"finite lava"); peak=fmaxf(peak,d);}
+  }
+  check(noise ? peak>0.1f : peak==0,"lava range is active only with noise");
+ }
+ printf("OK %d lava samples per setting, exact glow with noise off\n",COUNT);
  NSMutableArray *measurements=[NSMutableArray array];
  NSArray *names=@[@"outdoor",@"interior",@"cave",@"night",@"rain",@"storm",@"nightvision",@"underwater",@"nether",@"end",@"sunset",@"oldlight"];
  for(NSString *name in names){
