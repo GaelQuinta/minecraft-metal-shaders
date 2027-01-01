@@ -623,7 +623,7 @@ public final class ShadeTerrain {
 		@Override public void run() {
 			if (!claimed.compareAndSet(false, true)) return;
 			if (generation != giGeneration) discard();
-			else complete(compile((key & TRANSLUCENT) != 0, key & ~TRANSLUCENT));
+			else compile(this, (key & TRANSLUCENT) != 0, key & ~TRANSLUCENT);
 		}
 
 		void cancelQueued() {
@@ -671,11 +671,11 @@ public final class ShadeTerrain {
 		}
 
 		@Override public void run() {
-			if (claimed.compareAndSet(false, true)) complete(compile(this.translucent, this.bits));
+			if (claimed.compareAndSet(false, true)) compile(this, this.translucent, this.bits);
 		}
 	}
 
-	private static long compile(boolean translucent, int bits) {
+	private static void compile(CompletableFuture<Long> result, boolean translucent, int bits) {
 		long t0 = System.nanoTime();
 		try {
 			String source = ShadeMsl.ownFragmentSource(translucent, bits, waterSeams);
@@ -684,15 +684,16 @@ public final class ShadeTerrain {
 				System.out.println(String.format("[mcopt] shade: own terrain stage %s lean %d built in %.0f ms", translucent ? "translucent" : "opaque", bits,
 					(System.nanoTime() - t0) / 1e6));
 			}
-			return lib;
-		} catch (RuntimeException e) {
+			result.complete(lib);
+		} catch (Throwable e) {
+			// A claimed job cannot be retried. Unblock join() even on an Error, before diagnostics can fail.
+			result.complete(0L);
 			if (!failedSaid) {
 				failedSaid = true;
 				System.out.println("[mcopt] shade: own terrain's shaded stage (" + (translucent ? "translucent" : "opaque") + ", lean " + bits
 					+ ") failed to build, " + (bits != 0 ? "using the full stage" : "vanilla's look") + ": "
 					+ String.valueOf(e.getMessage()).lines().limit(8).reduce((a, b) -> a + " | " + b).orElse(""));
 			}
-			return 0;
 		}
 	}
 
