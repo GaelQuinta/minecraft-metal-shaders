@@ -17,6 +17,15 @@ kernel void displayProbe(device float4 *result [[buffer(0)]], constant ShadeFina
 }
 
 #ifdef LIGHTINGCHECK_CURRENT_CAVES
+// Probe both galaxy centres, the void, and the key light. The sky is evaluated with and without lensing.
+kernel void endProbe(device float4 *result [[buffer(0)]], constant ShadeFrame &f [[buffer(16)]],
+                     constant ShadeLook &L [[buffer(17)]], texture2d<half> noise [[texture(0)]], uint id [[thread_position_in_grid]]) {
+    float3 dir = id == 0 ? float3(.927, .375, 0) : id == 1 ? float3(-.966, -.139, .483)
+               : id == 2 ? float3(.1, -1, .1) : float3(.6, .8, .1);
+    float3 sky = shadeEndSky(normalize(dir), f, L, noise, .0004, float2(23.5, 41.5));
+    result[id] = float4(sky, L.surfaceFx.z);
+}
+
 kernel void specularProbe(device float4 *result [[buffer(0)]], uint id [[thread_position_in_grid]]) {
     float nv = max(0.05, float(id % 16) / 15.0);
     float rough = max(0.0025, float(id / 16) / 23.0);

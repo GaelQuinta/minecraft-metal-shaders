@@ -68,6 +68,28 @@ int main(int argc,const char **argv){@autoreleasepool{
   check(v[0]==0 && v[0]<=v[1] && v[1]<v[2] && v[2]<=v[3] && v[3]==1,"specular visibility increases from closed to open");
  }
  printf("OK %d specular visibility cases, open and closed limits preserved\n",COUNT);
+ id<MTLComputePipelineState> end=pipeline(lib,@"endProbe");
+ MTLTextureDescriptor *nd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+ id<MTLTexture> noiseTex=[dev newTextureWithDescriptor:nd];
+ const uint16_t texel[4]={0,0,0,0x3800}; // 0.5 in the noise channel
+ [noiseTex replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:texel bytesPerRow:8];
+ float sky[8][4];
+ for(int i=0;i<8;i++){
+  NSData *u=readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"end-%d.bin",i]]);
+  renderWithTexture(end,u,result,4,nil,noiseTex);
+  for(int ray=0;ray<4;ray++){
+   const float *c=(const float *)result.contents+4*ray;
+   for(int k=0;k<3;k++)check(isfinite(c[k])&&c[k]>=0,"finite nonnegative End radiance");
+   check(c[3]==(i==0?0:0.5f),"entity rim in its own lane");
+   sky[i][ray]=lum(c);
+  }
+ }
+ for(int hole=0;hole<=4;hole+=4){
+  for(int ray=0;ray<2;ray++)check(sky[hole+1][ray]>sky[hole][ray],"both galaxies brighten their centres");
+  for(int g=0;g<2;g++)check(fabsf(sky[hole+g+2][2]-sky[hole+g][2])>.001f,"void composed in front of both skies");
+ }
+ check(fabsf(sky[4][3]-sky[0][3])>.001f,"existing black hole still replaces the eclipse");
+ printf("OK 8 combinations of End galaxies, void and black hole across 4 directions\n");
  id<MTLComputePipelineState> lava=pipeline(lib,@"lavaProbe");
  for(int noise=0;noise<=1;noise++){
   render(lava,readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"lava-%d.bin",noise]]),result,COUNT,nil);

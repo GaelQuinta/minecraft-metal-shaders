@@ -43,7 +43,7 @@ fragment float4 shade_end_sky(ShadeFsOut in [[stage_in]], constant ShadeFrame &f
 	float2 uv = in.position.xy * f.screen.zw;
 	float3 dir = normalize(shadeViewRay(uv * 2.0 - 1.0, f.invViewProj));
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
-	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle);
+	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle, in.position.xy);
 	return float4(min(max(sky, 0.0) * g.exposure.x, 60000.0), 1.0);
 }
 
@@ -744,7 +744,9 @@ static __attribute__((noinline)) void shadeHazeEdgeSlow(float2 uv, float2 dsize,
 // A sky layer (also DH's already-fogged LODs) passes that colour through unchanged.
 static inline float4 shadeEndFogLayer(float3 c, float3 p, float d, constant ShadeFrame &f, constant ShadeLook &L, float ex, texture2d<half> mw) {
 	if (d <= 0.0) return float4(c, 1.0);
-	return float4(shadeDimsFog(c, p, true, f, L, ex, true, mw), exp(-L.dimTint.x * length(p)));
+	float glowT;
+	float3 fog = shadeDimsFog(c, p, true, f, L, ex, true, mw, true, &glowT);
+	return float4(fog, glowT);
 }
 
 // The air's light between the eye and distance t, from the froxels (vl.metal vl_froxel; the slices' spacing is vlFroxelT's, linear share 0.5)
@@ -1023,8 +1025,9 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 				}
 			}
 			float3 cNear = max(c - (1.0 - vlNearW) * cFar, 0.0) / max(vlNearW, 0.015);
-			c = mix(cFar, shadeDimsFog(cNear, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay), vlNearW);
-			T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
+			float glowT;
+			c = mix(cFar, shadeDimsFog(cNear, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay, true, &glowT), vlNearW);
+			T = float3(glowT);
 		}
 	}
 	// M3: the camera inside lava or powder snow (E26)

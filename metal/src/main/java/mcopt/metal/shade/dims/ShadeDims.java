@@ -301,6 +301,13 @@ public final class ShadeDims {
 		copy3(side, f.sky.ambientAway);
 		float[] fog = srgbLin(0x1A1030);
 		setLuma(fog, END_FOG / E_REF);
+		// Deepen the island haze only with the layered End fog. Above 100% only its density increases.
+		float layers = Live.f("mcopt.shade.dims.endFog", 0f, 0f, 1f);
+		if (layers > 0f) {
+			float[] violet = srgbLin(0x2A0F38);
+			setLuma(violet, 0.042f / E_REF);
+			for (int c = 0; c < 3; c++) fog[c] += (violet[c] - fog[c]) * layers;
+		}
 		copy3(fog, f.sky.horizon[0]);
 		// Use the same submerged colour for distant geometry and the underside of the water. Keep the game's
 		// fog range, alpha and status effects. The End has no skylight from which to infer the water's brightness.

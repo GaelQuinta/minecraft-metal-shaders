@@ -152,9 +152,10 @@ struct ShadeLook {
 	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
 	// map's self-shadowing (0 = none)
 	float4 pom;            // 1408
-	float4 surfaceFx;      // 1424 x specular occlusion (ShadeAo.begin), yzw reserved
+	float4 surfaceFx;      // 1424 x specular occlusion (ShadeAo.begin), y snow glow, z entity rim, w reserved
+	float4 endFx;          // 1440 x galaxies, y layered fog at island height, z volumetric void, w reserved
 };
-static_assert(sizeof(ShadeLook) == 1440, "Keep ShadeLook.SIZE and the probe buffers in sync");
+static_assert(sizeof(ShadeLook) == 1456, "Keep ShadeLook.SIZE and the probe buffers in sync");
 
 // ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.

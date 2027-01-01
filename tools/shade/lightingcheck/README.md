@@ -17,6 +17,8 @@ At 50%, Natural changes the light balance and exposure without changing the appr
 
 ## Checks and outputs
 
+- 384 view-angle and roughness pairs for specular occlusion, from fully occluded to fully visible.
+- Eight combinations of End galaxies, void and black hole across four sky directions with a synthetic palette and noise texture. Also checks that the End controls clear in the Overworld.
 - Real `ShadeFrame` / `ShadeLook` packing, option persistence/reset, live return to Current, exposure bounds and transitions.
 - 24 scene/mode fixtures × 384 surface samples through production `shadeLit2`, `shade_exposure`, and `shadeFullHdr` on the GPU. Torch contribution, finite output, peak bounds, daylight/interior contrast, small bright-source rejection and broad-window metering are checked.
 - Optional previous-jar comparison: Current's uniforms and exposure match exactly; lighting permits half-precision compiler rounding (0.3% relative tolerance, with measured errors printed).

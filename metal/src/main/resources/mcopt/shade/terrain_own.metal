@@ -539,6 +539,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 #endif
+#if defined(SHADE_WEATHER) && !defined(SHADE_LEAN_DRY)
+		if (sl.surfaceFx.y > 0.0 && wet.snow > 0.0h && !dims)
+			radiance += shadeSnowGlow(wetAlbedo, materialN, wet.snow, shadow, skyLight, sf, sl.surfaceFx.y);
+#endif
 #ifdef SHADE_COLOR_LIGHT
 		// (1.2.8) placed lights of a colour of their own light in it (colorlight.metal, per vertex)
 		float3 colored = float3(blockLight > 0.0h ? emberAlbedo : wetAlbedo) * sf.ambientBlock.xyz * float3(shadeColor.rgb);
