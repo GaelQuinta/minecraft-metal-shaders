@@ -134,6 +134,9 @@ public final class ShadeEntity {
 	private static final String OUT_MEMBERS = "    float3 mcoptPos [[user(locn12)]];\n    float3 mcoptNrm [[user(locn13)]];\n    float4 mcoptColor [[user(locn14)]];\n"
 		+ "    float2 mcoptLight [[user(locn15)]];\n";
 
+	/** The locations OUT_MEMBERS takes. */
+	private static final Pattern TAKEN = Pattern.compile("user\\(locn1[2-5]\\)");
+
 	private static @Nullable String struct(String msl, String name) {
 		int a = msl.indexOf("struct " + name + "\n{");
 		if (a < 0) return null;
@@ -164,6 +167,13 @@ public final class ShadeEntity {
 		Matcher m = PROJECT.matcher(msl);
 		if (in == null || out == null || !m.find() || !msl.contains(FLIP) || !msl.contains(VERTEX_ENTRY) || !out.contains("float4 gl_Position [[position]];")) {
 			log(pipelineName, "vertex shape");
+			return null;
+		}
+		// A resource pack's own stage (Wynncraft's server pack: outputs up to location 12 and 17) can use the locations of the four outputs added
+		// here, and two members at one location do not compile. Such a stage also does its own colouring, which shadeEntityShade
+		// would replace with texture x vertex colour: it keeps the pack's colour, converted to the HDR target (M2).
+		if (TAKEN.matcher(out).find()) {
+			log(pipelineName, "a resource pack's shader uses its outputs");
 			return null;
 		}
 		if (!in.contains(" Color [[attribute(") || !in.contains(" UV2 [[attribute(")) {

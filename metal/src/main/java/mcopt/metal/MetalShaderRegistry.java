@@ -66,6 +66,15 @@ public final class MetalShaderRegistry {
 		default int[] canonical(String pipelineName, int[] colorFormats) {
 			return colorFormats;
 		}
+
+		/**
+		 * The fragment stage with only its colour converted to colorFormats, for the pipeline's own vertex stage: what a game
+		 * pipeline is built from when its rewritten stages do not compile (a resource pack's shader of another shape). Null:
+		 * no such conversion.
+		 */
+		default @Nullable String plainFragment(String msl, int[] colorFormats) {
+			return null;
+		}
 	}
 
 	private static volatile @Nullable FormatAdapter adapter;
