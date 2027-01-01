@@ -513,7 +513,7 @@ public final class ShadeMsl {
 		int[][] sets = prewarmWorld(name);
 		if (sets == null) return null;
 		boolean capture = ShadeExperimental.PTGI && (ShadePathGi.running() || GiWarmUp.prewarmCapture());
-		boolean mask = mcopt.metal.shade.taa.TaaConfig.ENABLED && mcopt.metal.shade.taa.TaaConfig.particleMask();
+		boolean mask = mcopt.metal.shade.taa.TaaConfig.particleMask();
 		if (!capture && !mask) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.

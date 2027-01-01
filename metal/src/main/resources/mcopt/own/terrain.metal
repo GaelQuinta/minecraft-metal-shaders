@@ -1946,7 +1946,7 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	if (k == 2 && abs(base - 0.25) < 0.04 && abs(abs(dy) - 0.75) < 0.04) return float3(0);
 	// (TAA, mcopt.shade.taa.plantSway) every vertex of a waving plant, its feet too: the resolve can't follow this sway (it has no
 	// motion vectors) and must not hold such a pixel's history as if it stood still
-	swA = -1.0;
+	if (trackStep) swA = -1.0;
 	float blockFloor = yq - base;
 	float floorY = blockFloor + (base >= 0.78 && yhi > blockFloor + 1.001 ? 1.0 : 0.0);
 	float h = abs(dy) >= 0.95 ? (dy > 0.0 ? 1.0 : 0.0) : saturate(p.y - floorY);

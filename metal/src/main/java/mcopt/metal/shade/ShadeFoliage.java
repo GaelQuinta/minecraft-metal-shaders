@@ -281,13 +281,14 @@ public final class ShadeFoliage {
 			int n = push && haveMap && level != null ? pushers(level, camX, camY, camZ, partial, b) : 0;
 			boolean any = haveMap && (leaves > 0 || plants > 0 || n > 0);
 			// Negative map height requests the TAA tag even with sway off (width zero). Keep lighting and motion gated by width.
-			boolean ground = haveMap && ShadeConfig.HDR && ShadeConfig.HDR_FORMAT == 115 && TaaConfig.ENABLED && TaaConfig.groundHold() > 0f;
+			boolean codes = haveMap && ShadeConfig.HDR && ShadeConfig.HDR_FORMAT == ShadeRender.RGBA16F && TaaConfig.ENABLED;
+			boolean ground = codes && TaaConfig.groundHold() > 0f;
 			b.putFloat(48, any ? mapW : 0).putFloat(52, ground ? -mapH : any ? mapH : 0).putFloat(56, n).putFloat(60, push ? 1f : 0f);
 			b.putFloat(224, (float) leaf0).putFloat(228, (float) leaf1).putFloat(232, (float) leaf2).putFloat(236, (float) leaf3);
 			// (TAA plantMotion) the plants' phase step, and last frame's wind direction and strength (as a share of this frame's):
 			// own_vs rebuilds last frame's sway from them
 			float pa = Float.isNaN(prevAngle) ? angle : prevAngle, ps = Float.isNaN(prevStrength) ? strength : prevStrength;
-			b.putFloat(240, (float) (dt * speed)).putFloat(244, (float) Math.cos(pa)).putFloat(248, (float) Math.sin(pa)).putFloat(252, ps / strength);
+			b.putFloat(240, (float) (dt * speed)).putFloat(244, (float) Math.cos(pa)).putFloat(248, (float) Math.sin(pa)).putFloat(252, codes && TaaConfig.plantSway() ? ps / strength : -1f);
 			prevAngle = angle;
 			prevStrength = strength;
 			leafNow[0] = (float) leaf0; leafNow[1] = (float) leaf1; leafNow[2] = (float) leaf2; leafNow[3] = (float) leaf3;

@@ -473,6 +473,7 @@ public final class ShadePost {
 		particleMask = 0;
 		particleBound = false;
 		if (!maskParticles) {
+			previousParticleBound = false;
 			// switched off live (or no TAAU): give the two R8 masks back (about 16 MiB at 4K) instead of keeping them to a resize
 			for (int i = 0; i < particles.length; i++) {
 				if (particles[i] != 0) retire(particles[i]);

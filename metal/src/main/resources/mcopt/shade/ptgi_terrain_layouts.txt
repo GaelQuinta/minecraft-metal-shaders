@@ -6,7 +6,7 @@
 # with 0x800) and translucent (0x40003, with the pre-pass bit 0x400 and the lean bit) into an RGBA16Float target with
 # Depth32Float, the default configuration's whole set; then the same into RG11B10Float, the performance preset's HDR format
 # (mcopt.shade.hdrFormat). A line for a layout a world never draws only costs a pipeline nobody draws with. The lines with 2
-# colours are the solid and cutout kinds with TAAU's particle mask (R8Unorm, 10) beside the scene (mcopt.shade.taa.particleMask,
+# colours are the solid, cutout and translucent kinds with TAAU's particle mask (R8Unorm, 10) beside the scene (mcopt.shade.taa.particleMask,
 # default on), for both formats.
 1 115 0 0 0 252 264192 1
 1 115 0 0 0 252 788480 1
@@ -28,7 +28,15 @@
 2 115 10 0 0 252 788480 1
 2 115 10 0 0 252 264193 1
 2 115 10 0 0 252 788481 1
+2 115 10 0 0 252 263171 1
+2 115 10 0 0 252 787459 1
+2 115 10 0 0 252 262147 1
+2 115 10 0 0 252 786435 1
 2 92 10 0 0 252 264192 1
 2 92 10 0 0 252 788480 1
 2 92 10 0 0 252 264193 1
 2 92 10 0 0 252 788481 1
+2 92 10 0 0 252 263171 1
+2 92 10 0 0 252 787459 1
+2 92 10 0 0 252 262147 1
+2 92 10 0 0 252 786435 1

@@ -809,7 +809,7 @@ static NSString *ownLayerName(int kind) {
 
 // kind cutout's colour and depth attachments (writes, vanilla's translucent blending), as ownPipeline sets them (mcopt-shade:
 // shared with mco_shade_prewarm, which must describe the same states)
-static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture) {
+static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture, bool shaded) {
 	for (int c = 0; c < colorCount; c++) {
 		if (colors[c] == MTLPixelFormatInvalid) continue;
 		pd.colorAttachments[c].pixelFormat = colors[c];
@@ -826,7 +826,7 @@ static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colo
 			// (mcopt-shade, the RGBA16F scene) the glass's or water's own alpha replaces what was there: the scene's alpha below
 			// carries the TAA's codes (a leaf's sway, a waving plant's step, terrain_own.metal), and blended they read as other
 			// codes (stained glass at 0.25 over a still plant, then 1519, made 1140: a step of ~16 pixels)
-			pd.colorAttachments[c].destinationAlphaBlendFactor = colors[c] == MTLPixelFormatRGBA16Float ? MTLBlendFactorZero : MTLBlendFactorOneMinusSourceAlpha;
+			pd.colorAttachments[c].destinationAlphaBlendFactor = shaded && colors[c] == MTLPixelFormatRGBA16Float ? MTLBlendFactorZero : MTLBlendFactorOneMinusSourceAlpha;
 			pd.colorAttachments[c].alphaBlendOperation = MTLBlendOperationAdd;
 		}
 	}
@@ -859,7 +859,7 @@ extern id<MTLTexture> mc_water_gi_refraction(void);
 extern int mc_water_gi_caustics(void);
 extern id<MTLTexture> mc_water_gi_columns(void);
 
-static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture);
+static void ownAttachments(MTLRenderPipelineDescriptor *pd, int cutout, int colorCount, const MTLPixelFormat *colors, MTLPixelFormat depth, bool capture, bool shaded);
 // (experimental path-traced GI) Variants that only add a preview (the refracted view, fragment bit 128; the caustics, 512; the
 // sun under water bent, 1024; the translucent light volume, 256) are first built off the render thread: until that build has
 // finished, ownPipeline draws without them, as with their switches off, so turning one on, water coming into view or the
@@ -916,7 +916,7 @@ static bool ownWarmReady(Own *w, Enc *enc, int cutout, int shadeFs, int fragFlag
 				pd.label = ownLayerName(k.cutout);
 				pd.vertexFunction = mesh ? nil : vs;
 				pd.fragmentFunction = fs;
-				ownAttachments(pd, k.cutout, k.colorCount, k.colors, k.depth, k.capture);
+				ownAttachments(pd, k.cutout, k.colorCount, k.colors, k.depth, k.capture, true);
 				if (mesh) {
 					MTLMeshRenderPipelineDescriptor *md = [[MTLMeshRenderPipelineDescriptor new] autorelease];
 					md.label = pd.label;
@@ -1081,7 +1081,7 @@ static id<MTLRenderPipelineState> ownPipeline(Own *w, Enc *enc, int cutout, char
 		seen.refractSun = refractSun;
 		seen.translucentGi = translucentGi;
 		seen.farRange = capture && farRange;
-		ownAttachments(pd, cutout, enc->colorCount, seen.colors, seen.depth, capture);
+		ownAttachments(pd, cutout, enc->colorCount, seen.colors, seen.depth, capture, w->shade);
 		NSError *e = nil;
 		id<MTLRenderPipelineState> pso;
 		if (md) {
@@ -1164,7 +1164,7 @@ int mco_shade_prewarm(Own *w, id<MTLLibrary> lib, int tag, int hdrLib) {
 				pd.label = ownLayerName(k->cutout);
 				pd.vertexFunction = vs;
 				pd.fragmentFunction = fs;
-				ownAttachments(pd, k->cutout, k->colorCount, k->colors, k->depth, k->capture);
+				ownAttachments(pd, k->cutout, k->colorCount, k->colors, k->depth, k->capture, true);
 				id<MTLRenderPipelineState> pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
 				if (pso) built++;
 				[pso release];
@@ -1221,8 +1221,8 @@ int mco_shade_prewarm_gi(Own *w, id<MTLLibrary> lib, int translucent) {
 					pd.label = ownLayerName(kinds[j]);
 					pd.vertexFunction = vs;
 					pd.fragmentFunction = fs;
-					if (alone) ownAttachments(pd, kinds[j], k->colorCount, k->colors, k->depth, false);
-					else ownAttachments(pd, kinds[j], mask ? 5 : 4, colors, k->depth, true);
+					if (alone) ownAttachments(pd, kinds[j], k->colorCount, k->colors, k->depth, false, true);
+					else ownAttachments(pd, kinds[j], mask ? 5 : 4, colors, k->depth, true, true);
 					id<MTLRenderPipelineState> pso = [w->ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
 					if (pso) atomic_fetch_add(&built, 1);
 					[pso release];

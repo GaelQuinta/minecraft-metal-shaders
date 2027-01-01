@@ -129,6 +129,10 @@ constant bool taaHdr = is_function_constant_defined(TAA_HDR) && TAA_HDR;
 // mover: -0.025 ms at Retina 0.8, taatest perf TAAHDR=1); unset: with it
 constant bool TAA_MOVERS_ON [[function_constant(1)]];
 constant bool taaMoversOn = !is_function_constant_defined(TAA_MOVERS_ON) || TAA_MOVERS_ON;
+// The no-holds variant also eliminates both R8 gathers and the mover-box test for a vacated edge.
+// Keep the defaults for debug, GI and offline callers which only specialize constants 0..2.
+constant bool TAA_HOLDS [[function_constant(3)]];
+constant bool taaHolds = !is_function_constant_defined(TAA_HOLDS) || TAA_HOLDS;
 #ifdef MCOPT_GI
 // A stationary PTGI upscale may reconstruct the actual coverage of two certified terrain planes.
 constant bool TAA_GI_CREASES [[function_constant(2)]];
@@ -280,7 +284,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			if (dx == 1 && dy == 1) centreAlpha = s.a;
 #endif
 			alphas[dx] = s.a;
-			leafCount += ushort(s.a > 1.5h && s.a < 8.0h);
+			leafCount += ushort(s.a > 1.5h && (!taaHolds || s.a < 8.0h));
 			half3 c = taaCompress(clamp(s.rgb, 0.0h, 60000.0h));
 			row += c * wx[dx];
 			// Center both moments on the first tap. Otherwise FP16 cancellation in one
@@ -290,7 +294,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			m1 += offset;
 			m2 += offset * offset;
 		}
-		if (dy == pickY) la = pickX == 0 ? alphas.x : pickX == 1 ? alphas.y : alphas.z;
+		if (taaHolds && dy == pickY) la = pickX == 0 ? alphas.x : pickX == 1 ? alphas.y : alphas.z;
 		sum += row * wy[dy];
 	}
 	if (taaLeafW(p.leafCam.w) <= 0.5) leafCount = 0u;
@@ -324,6 +328,9 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	float iw = 1.0 / dot(invWRow, v4);
 	float viewDepth = iw;
 	float3 moved = float3(0.0);
+	// Without plant and ground codes only a pixel near a leaf needs the winning tap.
+	if (!taaHolds && leafCount > 0u && zmax > 0.0)
+		la = cur.read(uint2(base + int2(pickX, pickY) - 1)).a;
 	bool leafMoved = la > 1.5h && la < 8.0h && taaLeafW(p.leafCam.w) > 0.5;
 	// the leaf's sway since last frame (world blocks), and (mcopt.shade.taa.leafMinPx, leafCam.w = 1 + it) a leaf that moves less than
 	// that many output px is resolved as still: the moving resolve made still autumn canopies sparkle under /tick freeze
@@ -343,12 +350,12 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// Only plantMotion adds its step to the reprojection.
 	// calm.w (an integer, TaaConfig): bit 0 layerKeep, 1 plantSway, 2 plantMotion, 3 unused, bits 4-9 plantHold, 10-15 plantMinPx
 	// in 0.05 px, 16-21 plantNear in blocks, 22-23 plantLeave
-	int plantBits = int(p.calm.w);
+	int plantBits = taaHolds ? int(p.calm.w) : 0;
 	// (particle mask) a particle over the plant here this frame: its blended alpha is no plant's step (a translucent one over a
 	// still blade made a false code), so the pixel is resolved as the particle's, not reprojected by a step
-	half coverageNow = p.misc.z > 0.0 ? taaCoverage(reactive, pin, p.input.xy) : 0.0h;
+	half coverageNow = taaHolds && p.misc.z > 0.0 ? taaCoverage(reactive, pin, p.input.xy) : 0.0h;
 	bool plantFlag = taaPlantCode(la) && (plantBits & 2) != 0 && coverageNow == 0.0h;
-	half plantLeave = half((plantBits >> 22) & 3);
+	half plantLeave = (plantBits & 2) != 0 ? half((plantBits >> 22) & 3) : 0.0h;
 	float2 plantNdc = float2(0.0);
 	bool plantPx = false;
 	half plantCap = 1024.0h;
@@ -394,7 +401,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// second; the last frames of a stop) is resolved like a still one, the history still reprojected: the still cycle's soft
 	// clip and running average and the wider box, faded out by the pixel's own motion. In the moving resolve such a drift made
 	// thin far detail (grass tips) blink every jitter cycle, 30 times as often as at rest (lab, 2026-12-15). 1 on still pixels.
-	half calm = stillPx ? 1.0h : (p.calm.x > 0.0 && !leafMoved && !plantPx && all(moved == float3(0.0))
+	half calm = stillPx ? 1.0h : (taaHolds && p.calm.x > 0.0 && !leafMoved && !plantPx && all(moved == float3(0.0))
 		? half(saturate(1.0 - motionPx / max(p.calm.y, 1e-3))) : 0.0h);
 	TaaOut o;
 	bool skyNow = zmax <= 0.0;
@@ -404,7 +411,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// A falling leaf can have the depth of the grass behind it. Reject its colour where it was as
 	// well as where it is, even if it crossed several pixels or vanished between frames.
 	half coverage = 0.0h, coverageBoth = 0.0h;
-	if (p.misc.z > 0.0) {
+	if (taaHolds && p.misc.z > 0.0) {
 		coverage = coverageNow;
 		if (valid && prevRaster.x > 0.0) {
 			half then = taaCoverage(prevReactive, uvPrev * prevRaster.xy + prevRaster.zw, prevRaster.xy);
@@ -481,7 +488,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			// (calm.w, TaaConfig.layerKeep) the depth found is one of the history's two layers (#137): the jitter picked a grass
 			// blade or the ground behind it, which the single stored depth calls a disocclusion. Sideways walk through grass, far
 			// grass band: 99 -> 73 blinks a frame (lab, 2026-12-15)
-			if (disocclusion > 0.0h && !skyNow && !skyThen && (int(p.calm.w) & 1) != 0
+			if (disocclusion > 0.0h && !skyNow && !skyThen && (plantBits & 1) != 0
 				// (not only a two-layer history (pTwo): a flower or blade half a block before the ground keeps its layers closer than
 				// that, and requiring it brought back the shimmer after walking, in game 2026-12-16)
 				&& (taaSameLayer(prev.w, float(pd.b)) || taaSameLayer(prev.w, float(pd.a)))) disocclusion = 0.0h;
@@ -523,7 +530,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 			// With neither edge, only a new layer can get here. Only lock
 			// candidates need the comparison against the old far surface.
 			freshLayer = !pTwo && !isEdgeNow && !skyNow && !skyThen;
-			if (pTwo && !stillPx && !plantPx && !leftPlant && p.edge.z > 0.0 && disocclusion < 0.25h)
+			if (pTwo && !stillPx && !plantPx && !leftPlant && taaHolds && p.edge.z > 0.0 && disocclusion < 0.25h)
 				lockLayers = sameNear || taaSameLayer(vdNear, pF);
 			float cN = vdNear, cF = vdNear, cCen = vdNear;
 			half curW = 1.0h;
@@ -686,7 +693,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// keeps thin detail stable.
 	// Small lit tops of LOD steps can disappear for a jitter phase. Give
 	// their reprojected history room to survive the alternating samples.
-	half3 extent = (lod ? 2.0h : half(p.blend.y + (stillPx ? 0.0 : p.calm.z * float(calm)))) * sigma + 0.002h;
+	half3 extent = (lod ? 2.0h : half(p.blend.y + (stillPx || !taaHolds ? 0.0 : p.calm.z * float(calm)))) * sigma + 0.002h;
 	half3 v = history - mean;
 #ifdef TAA_DH_SKY
 	// Viewed edge-on, a sunlit block top can slip between samples for a
@@ -757,7 +764,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// its history was made of is gone for good, not missed by one jitter phase, and the hold below kept a ghost of it where it
 	// had stood for a second (seen in game 2026-12-19: a skeleton knocked back). Where that near surface lay in a mover's box
 	// last frame, no edge hold and no lock: the clip is taken at once and the age starts again from still.y.
-	bool edgeCand = p.edge.x > 0.0 && stillPx && o.depth.z != o.depth.w && !leftPlant;
+	bool edgeCand = taaHolds && p.edge.x > 0.0 && stillPx && o.depth.z != o.depth.w && !leftPlant;
 	bool lockCand = lockLayers && o.depth.z != o.depth.w;
 	bool moverLeft = (edgeCand || lockCand) && hasMovers && histNear > 0.0 && histNear < 60000.0
 		&& taaMoverLeft((p.invCur * v4).xyz * iw * (histNear / iw), movers);
@@ -802,7 +809,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// the confidence that an input sample actually landed near this output pixel (upscaling: output pixels between input
 	// samples rely on the history), raised where the history had to be clipped hard (something changed: anti-ghosting)
 	// and where the reactive mask says the input is not reprojectable (particles, animated translucents).
-	half weight = max(1.0h / (age + 1.0h), mix(half(p.blend.x), half(p.still.z), calm));
+	half weight = max(1.0h / (age + 1.0h), taaHolds ? mix(half(p.blend.x), half(p.still.z), calm) : half(stillPx ? p.still.z : p.blend.x));
 	// Distant terraces alternate lit tops and dark sides over a jitter cycle even when
 	// the history fits the box. A settled LOD can keep averaging through a
 	// strafe now that its translation is known. Keep the normal motion floor,
@@ -831,7 +838,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// fell to half at a quarter pixel and the petals blinked for seconds) and fades out by ground.z px a frame, where a held
 	// history would smear. Leave the global setting intact.
 	float strength = p.input.z;
-	if (p.ground.x > 0.0 && taaGroundCode(la) && coverage == 0.0h) {
+	if (taaHolds && p.ground.x > 0.0 && taaGroundCode(la) && coverage == 0.0h) {
 		float g = stillPx ? 1.0 : saturate((p.ground.z - motionPx) / max(p.ground.z - p.ground.y, 1e-3));
 		strength = max(strength, p.ground.x * g);
 	}
@@ -850,7 +857,8 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	// stability in motion, where shimmer is far less visible than smear.
 	half floorW = 0.0h;
 	if (!stillPx) {
-		floorW = half(saturate(motionPx * 2.0)) * (1.0h - lock) * (1.0h - calm);
+		floorW = half(saturate(motionPx * 2.0));
+		if (taaHolds) floorW = floorW * (1.0h - lock) * (1.0h - calm);
 		if (p.sharpen.w > 0.0) {
 			float2 px = 1.0 - abs(2.0 * fract(uvPrev * p.output.xy) - 1.0);
 			floorW *= half(mix(1.0, 1.0 - sqrt(px.x * px.y), p.sharpen.w));
@@ -881,7 +889,7 @@ static inline TaaOut taauResolve(float2 q, constant TaaParams &p, constant float
 	half3 resolved = mix(clipped, current, saturate(alpha));
 	float3 rgb = taaExpand(float3(resolved));
 	half newAge = min(age + 1.0h, half(p.blend.z));
-	if (p.edge.x > 0.0 && stillPx) newAge = freshLayer ? 1.0h : min(max(persist, age) + 1.0h, half(p.blend.z));
+	if (taaHolds && p.edge.x > 0.0 && stillPx) newAge = freshLayer ? 1.0h : min(max(persist, age) + 1.0h, half(p.blend.z));
 	if (edgeHere && changeNow) newAge = min(newAge, persistE);
 	if (lockHere && changeNow) newAge = min(newAge, ageL);
 	if (moverLeft) newAge = min(newAge, half(p.still.y));

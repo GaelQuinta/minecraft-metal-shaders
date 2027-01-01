@@ -198,7 +198,7 @@ public final class TaaConfig {
 
 	/** Live, sampled at the start of the HDR frame so the world pass and resolve agree. */
 	public static boolean particleMask() {
-		return Live.b("mcopt.shade.taa.particleMask", true);
+		return ENABLED && mcopt.metal.shade.ShadeConfig.HDR && Live.b("mcopt.shade.taa.particleMask", true);
 	}
 
 	/** The camera counts as still (the still-camera resolve: no reprojection, the wider clip, the still jitter cycle) when its

@@ -743,3 +743,21 @@ keep their square-root spacing up to 0.02 NDC (12 levels instead of 15 a side). 
   (`particleMask`, `plantSway`, `plantMotion`, `layerKeep`, `edgeSoft`, `lock`, `groundHold`, `calmPx`) is mostly the resolve
   itself: the stretch of the frame it runs in is 0.4 ms longer, and every pixel pays for the longer code. A cheaper resolve is
   open work.
+
+## Integrating #137 with terrain warm-up and water stars
+
+The live particle mask defaults to on. With it off the HDR world uses one colour target (four during GI capture).
+There is no R8 allocation, clear, store or particle output. With it on, warm both layouts for every solid, cutout
+and translucent kind, including water pre-passes. Keep the kind flags and POM vertex specialization unchanged.
+The depth and colour histories of the resolve itself are always required.
+
+For a headless comparison use `tools/shade/taatest/run.sh cost off`. Without coverage, layerKeep, plantSway,
+edgeSoft, lock, groundHold or drift blending, Metal specializes those branches out of the regular resolve.
+Debug and GI crease draws keep the general shader. Decode leafMinPx after stripping +16 for reflected stars.
+All two-layer updates collapse weights above 0.985 or below 0.015 before writing depth. Only then may plantLeave
+encode the coverage sign. VL, DOF and the final pass decode the sign before use.
+
+**Port to v204-264.** In `dh_composite.fs.metal` line 59 change only the mode 1 shore guard from
+`dst.a <= 1.5` to `dst.a <= 1.004`, matching `dh_copy.fs.metal`. Keep `!sky`, `!u.coverageAlpha`,
+`keep == 1.0`, the shore flag and the mode 2 distance encoding. Otherwise the shore marker -1 erases
+ground cover at 1.4375. Leaf and plant motion codes must also survive this pass.

@@ -35,6 +35,7 @@ import mcopt.metal.shade.ShadeLean;
 import mcopt.metal.shade.ShadeMsl;
 import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.taa.ShadeTaa;
+import mcopt.metal.shade.taa.TaaConfig;
 
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
@@ -145,12 +146,15 @@ public final class ShadeTerrain {
 		prewarm();
 	}
 
-	/** The layouts of own's draws into the HDR world target, one for each of kinds. */
+	/** Keep worldKinds order and all kind bits. Main can draw every layer with R8, other passes still use HDR alone. */
 	private static void seedLayouts(int[] kinds) {
 		try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-			java.nio.IntBuffer b = stack.mallocInt(8 * kinds.length);
+			boolean mask = TaaConfig.particleMask();
+			int rows = kinds.length * (mask ? 2 : 1);
+			java.nio.IntBuffer b = stack.mallocInt(8 * rows);
+			if (mask) for (int kind : kinds) b.put(new int[] {2, ShadeConfig.HDR_FORMAT, ShadeRender.R8, 0, 0, 252, kind, 1});
 			for (int kind : kinds) b.put(new int[] {1, ShadeConfig.HDR_FORMAT, 0, 0, 0, 252, kind, 1});
-			shadeSeenImport.invokeExact(org.lwjgl.system.MemoryUtil.memAddress(b.flip()), kinds.length);
+			shadeSeenImport.invokeExact(org.lwjgl.system.MemoryUtil.memAddress(b.flip()), rows);
 		} catch (Throwable t) {
 			throw new IllegalStateException("mcopt-shade: own terrain's layouts", t);
 		}
@@ -519,7 +523,8 @@ public final class ShadeTerrain {
 			// (no seed shipped)
 		}
 		List<int[]> rows = new ArrayList<>();
-		// (the colour count too: with TAAU's particle mask the solid and cutout kinds come as 1 and as 2 colours)
+		// Each terrain kind can be drawn with or without R8. Never seed mask variants when the option is off.
+		boolean mask = TaaConfig.particleMask();
 		var kinds = new java.util.HashSet<Long>();
 		int skipped = 0;
 		var lines = text.toString().lines().iterator();
@@ -533,11 +538,12 @@ public final class ShadeTerrain {
 				for (int i = 0; i < 8; i++) r[i] = Integer.parseInt(f[i]);
 				// only the colour format this session draws into: another's twins (and the prewarm rounds' pipelines for
 				// them, in every stage variant) only took compile time from the first traced frame (12 December 2026)
-				int kind = r[6] & ~0x80000;
+				int frag = r[6] & 15;
 				// (also the scene with TAAU's particle mask beside it: 2 colours, the second R8Unorm = 10)
-				boolean colours = r[0] == 1 ? r[2] == 0 : r[0] == 2 && r[2] == 10;
+				boolean colours = r[0] == 1 ? r[2] == 0 : mask && r[0] == 2 && r[2] == ShadeRender.R8;
 				if (!colours || r[7] != 1 || (r[1] != 115 && r[1] != 92) || r[3] != 0 || r[4] != 0 || r[5] != 252) continue;
-				if (kind != 0x40800 && kind != 0x40801 && kind != 0x40403 && kind != 0x40003) continue;
+				// Match mco_shade_seen_import, including grouped, exact, pre-pass, fog, half, lean and tight.
+				if ((frag != 0 && frag != 1 && frag != 3) || (r[6] & ~(15 | (0x3f << 10) | (3 << 18) | (1 << 25))) != 0) continue;
 				if (r[1] != ShadeConfig.HDR_FORMAT) skipped++;
 				else if (kinds.add((long) r[0] << 32 | (r[6] & 0xffffffffL))) rows.add(r); // only the kind and the mask can vary here
 			} catch (NumberFormatException e) {

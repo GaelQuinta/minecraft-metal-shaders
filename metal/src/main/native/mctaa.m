@@ -23,6 +23,7 @@ unsigned mc_gipixel_urgent_qos(void);
 
 typedef struct {
 	id<MTLRenderPipelineState> resolve, resolveNoMovers; // (FT2.8, audit idx 63) resolveNoMovers: TAA_MOVERS_ON false, for frames with no mover
+	id<MTLRenderPipelineState> plain, plainNoMovers; // all #137 holds and particle coverage off
 	NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *output;  // taa_output_fs per destination pixel format
 	id<MTLFunction> vs, outputFs, debugFs;  // debugFs: taau_debug_fs (flags bit 2), else nil
 	NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *debug;  // taau_debug_fs per destination pixel format
@@ -98,6 +99,17 @@ Taa *mc_taa_new(Ctx *ctx, const char *source, int flags, char *err, int errCap) 
 		Taa *t = calloc(1, sizeof(Taa));
 		t->resolve = resolve;
 		t->resolveNoMovers = resolveNo; // nil: the movers variant every frame
+		// Build both specializations before the first frame. A live switch never compiles in the resolve.
+		if (!(flags & 4)) {
+			[fc setConstantValue:&no type:MTLDataTypeBool atIndex:3];
+			[fcNo setConstantValue:&no type:MTLDataTypeBool atIndex:3];
+			pd.label = @"mcopt shade: TAAU without holds";
+			pd.fragmentFunction = [[lib newFunctionWithName:@"taau_fs" constantValues:fc error:&e] autorelease];
+			if (pd.fragmentFunction) t->plain = [ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			pd.fragmentFunction = [[lib newFunctionWithName:@"taau_fs" constantValues:fcNo error:&e] autorelease];
+			if (pd.fragmentFunction) t->plainNoMovers = [ctx->device newRenderPipelineStateWithDescriptor:pd error:&e];
+			if (!t->plain || !t->plainNoMovers) NSLog(@"mcopt shade: TAAU without holds unavailable: %@", e);
+		}
 		t->lossy = (flags & 2) && [ctx->device supportsFamily:MTLGPUFamilyApple8];
 		t->hdr = hdr != 0;
 		t->output = [NSMutableDictionary new];
@@ -258,6 +270,13 @@ void mc_taa_resolve(Enc *enc, Taa *t, id<MTLTexture> color, id<MTLTexture> depth
 		memcpy(&moverCount, t->movers, sizeof moverCount);
 		id<MTLRenderPipelineState> selected = dbg ?: (moverCount == 0 && t->resolveNoMovers ? t->resolveNoMovers : t->resolve);
 		const float *p = params;
+		// TaaParams: ground.x, misc.z, edge.x/z, calm.x and calm.w bits 0/1 (layerKeep, plantSway).
+		// A still camera has calm.x too, but only its stationary pixels use the still blend.
+		if (!dbg && !reactive && paramsLength >= 400 && p[32] == 0 && p[54] == 0 && p[92] == 0 && p[94] == 0
+		    && (p[96] == 0 || p[51] < -.5f) && ((int)p[99] & 3) == 0) {
+			id<MTLRenderPipelineState> plain = moverCount == 0 ? t->plainNoMovers : t->plain;
+			if (plain) selected = plain;
+		}
 		id<MTLTexture> material = nil, rasterDepth = nil;
 		// blend.w < -.5 is the CPU-confirmed stationary camera. jitter.z is the world/output pixel ratio.
 		if (!dbg && t->hdr && paramsLength >= 208 && p[51] < -.5f && p[46] < .99f &&
@@ -347,6 +366,8 @@ static void taaRelease(Taa *t) {
 	[t->giSource release];
 	[t->giResolve release];
 	[t->giResolveNoMovers release];
+	[t->plain release];
+	[t->plainNoMovers release];
 	[t->resolve release];
 	[t->resolveNoMovers release];
 	[t->output release];
