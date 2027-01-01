@@ -67,6 +67,9 @@ public final class ShadeFrameUpdater {
 		return LOOK;
 	}
 
+	/** 1 / 0: mcopt.shade.fireflies as the chunks were last meshed with it (ShadeFireflies.ownLight); -1 not seen yet. */
+	private static int firefliesMeshed = -1;
+
 	/** Every chunk meshed again (F3+A), e.g. after the face shade setting changed. */
 	static void rebuildChunks() {
 		Minecraft mc = Minecraft.getInstance();
@@ -340,6 +343,11 @@ public final class ShadeFrameUpdater {
 			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
+		int fireflies = ShadeFireflies.on() ? 1 : 0; // (the firefly bush's points are meshed with or without their emission)
+		if (fireflies != firefliesMeshed) {
+			if (firefliesMeshed >= 0) rebuildChunks();
+			firefliesMeshed = fireflies;
+		}
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
