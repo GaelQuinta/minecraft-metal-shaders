@@ -83,6 +83,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.debug` | 0 | 7 (was 4 before the m2 merge; 4 is the base's log luminance) = footprint / flow / distance, 5 = SSR hit weight (r) / Fresnel (g), 6 = refracted path (r) / depth (g) / no floor (b). |
 | `mcopt.shade.dev` bit 8 | | Pricing: water module off but the copy still taken (= copy cost). |
 | `mcopt.shade.water.reflTop` | Ultra (`TIER >= 3`) | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. Defaults on Ultra (`+0.32 ms` on M4 Balanced 1440p over open water); live-overridable (`true`/`false`) on any preset. Read every frame. See "Reflections past the screen on Ultra" below. |
+| `mcopt.shade.water.ssrBelow` | 32 | The water below mirrored in the surface, seen from under it: at most so many samples per pixel in its short search on screen (4 to 64). 0 = the exact march, as before. All presets; only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a short search". |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
@@ -326,6 +327,47 @@ edges, along a line that swept over the water as the view tilted or turned. Thre
   nothing there. Distances are read one texel at a time; the colour stays linear where the texels around hold the same thing.
 
 What the view has not shown yet still mirrors as the sky.
+
+## The surface seen from below: a short search (2026-12-25)
+
+From a sea floor in kelp, looking up, half of the frame was the mirrored water below. The exact march (`shadeSsrTraceQuadOwn`) opens
+up to 32 intervals of 16 pixels, and in kelp nearly every interval holds something, so every pixel spent all of them. Priced on a
+test build at 0.8 of the render scale: the search took about 13 of the reflection's 15 ms, the colour of its hits 2.
+
+`shadeSsrBelow` (water.metal) replaces it for the camera under water only, on every preset (Ultra's march per pixel too). The quad
+shares 4 n samples of the depth copy along its mean ray (n = `mcopt.shade.water.ssrBelow`, fewer where the ray is short on screen: one
+every 4 pixels on average), then each pixel looks for the crossing on its own ray (`shadeSsrBelowHit`). The ray is short (28 blocks, as
+before), which is what makes a fixed number of samples enough; the march from above is not touched.
+
+What it needed to look like the march:
+
+- **A fixed offset per quad.** One per frame made the hits blink: 11 times the pixels changing from frame to frame.
+- **The colour of a silhouette from the hit's own texel**, since a filtered read mixed the water behind into the kelp (teal kelp); but
+  **on one surface the crossing's place between the two reads and a filtered colour**, as the march does. With the texel alone a thin
+  bright ledge mirrored as a fine comb that flickered, twice the march's flicker over a stone slope.
+- **The small-thing test** (`shadeSsrhSmall`, from the march). Without it the drifting particles are mirrored as dotted streaks.
+- **Going on.** A pixel whose own ray does not have the quad's crossing, or only passed behind the thing, walks on along its ray (up to
+  24 growing steps) instead of giving up.
+- **The second half in a call** (`SHADE_COLD`): inline it cost 0.4 to 1.4 ms more in the three views from below (separate launches).
+
+GPU ms per frame, M1 Max, 3840x2036 native, Distant Horizons, still camera, ticks frozen, 3 s phases, two of each in a run
+(`main` in a run of its own):
+
+| | `main` | `ssrBelow` 0 | `ssrBelow` 32 | Ultra, 0 | Ultra, 32 |
+|---|---|---|---|---|---|
+| sea floor in kelp, looking up | 52.5 / 53.0 | 52.7 / 52.7 | 33.1 / 32.9 | 80.2 / 78.4 | 38.0 / 38.2 |
+| stone slope | 36.4 / 36.1 | 36.4 / 36.3 | 30.5 / 30.5 | 43.3 / 43.5 | 35.7 / 35.8 |
+| close under the surface, open sea | 26.8 / 26.9 | 27.2 / 26.9 | 28.2 / 27.9 | 33.9 / 34.1 | 33.3 / 33.1 |
+| the sea from above | 42.1 / 42.1 | 42.3 / 42.6 | 42.0 / 42.4 | | |
+
+Close under the surface in open water, where the march finds its intervals empty at once, the fixed samples cost 1 ms (not on Ultra).
+
+Flicker, pixels changing by more than 8 levels from one recorded frame to the next (mean, of 7.8 million; the march twice, the search
+once): the stone slope 840 / 833 -> 609, the kelp 99 / 101 -> 198. Take the mean: the recording repeats frames, and the median jumps
+between 0 and 1000 with their share. The picture: a mean difference of 0.7 to 1.3 levels of 255 against the march. Far thin kelp is a
+little weaker, greener and speckled at its rims, and a mirrored ledge a few pixels high keeps some of the comb, visible at 100 %.
+
+Tried instead, on the march: a budget of 8 or 16 intervals, or a ray of 14 blocks. Both lose part of the mirrored kelp.
 
 ## Known issues / next
 
