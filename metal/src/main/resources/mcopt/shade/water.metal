@@ -4179,6 +4179,11 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	up = normalize(float3(up.x * 1.8, up.y, up.z * 1.8)); // from below the ripples bend the light more visibly
 	float3 n = -up; // toward the camera
 	float3 t = refract(v, n, 1.333);
+	// (issue #218, mcopt.shade.water.snell) the window opened: the water's index goes from 1.333 to the air's, so the window's rim
+	// moves from 48.6 degrees out to the horizon and its Fresnel ramp widens with it, until nothing is totally reflected and the
+	// view goes up unbent. 0 = the real window, and the bits it had
+	float open = w.look != nullptr ? saturate(w.look->waterSky.x) : 0.0;
+	if (open > 0.0) t = refract(v, n, mix(1.333, 1.0, open));
 	bool tir = dot(t, t) < 1e-6;
 	float fres = tir ? 1.0 : shadeWaterFresnel(dot(t, up));
 	float2 tex = float2(scene.get_width(), scene.get_height());
@@ -4193,7 +4198,7 @@ static float3 shadeWaterBelow(ShadeWaterIn w, constant ShadeFrame &f, constant S
 	ShadeWaterRefracted window, whole;
 	window.on = window.lit = window.sky = whole.on = whole.lit = 0.0;
 	float bendScale = w.look != nullptr ? max(w.look->user1.w, 0.0) : 1.0;
-	if (waterRefractEnabled && bendScale > 0.0) {
+	if (waterRefractEnabled && bendScale > 0.0 && open <= 0.0) { // (its rays are traced for the real window)
 		window = shadeWaterRefractRead(waterRefract, w.pixel, size, pe.y, false);
 		whole = shadeWaterRefractRead(waterRefract, w.pixel, size, pe.y, true);
 		window.fade *= bendScale;

@@ -51,7 +51,7 @@ public class Fixtures {
                 System.setProperty(keys[3], Integer.toString(noise));
                 byte[] data = snapshot("outdoor");
                 ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
-                check(ShadeLook.SIZE == ShadeLook.POM + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
+                check(ShadeLook.SIZE == ShadeLook.WATER_SKY + 16 && ShadeLook.WATER_SKY == ShadeLook.POM + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
                 check(b.getFloat(ShadeLook.LOOK_EM + 8) == .0698f && b.getFloat(ShadeLook.LOOK_EM + 12) == 1.75f, "black hole lanes");
                 check(b.getFloat(ShadeLook.PBR2 + 12) == 1 && b.getFloat(ShadeLook.PBR3) == noise, "single tap and lava noise");
                 check(b.getFloat(ShadeLook.PBR3 + 12) == noise * (100 + 256 * 25 + 65536 * 26), "lava range");
@@ -87,6 +87,22 @@ public class Fixtures {
         } finally { System.clearProperty(key); }
         System.out.println("OK air haze colour");
     }
+    /** (issue #218) Snell's window under water: 0 in the shader's units (the real window) as released and unset, open at 0 %. */
+    static void snellWindow() {
+        String key = "mcopt.shade.water.snell";
+        byte[] released = snapshot("underwater");
+        int at = ShadeFrame.SIZE + ShadeLook.WATER_SKY;
+        try {
+            for (float k : new float[] {1f, .75f, .25f, 0f}) {
+                System.setProperty(key, Float.toString(k));
+                byte[] now = snapshot("underwater");
+                check(k < 1f || Arrays.equals(released, now), "Snell 100 % is the released uniform, bit for bit");
+                check(ByteBuffer.wrap(now).order(ByteOrder.LITTLE_ENDIAN).getFloat(at) == 1f - k, "window opening at " + k);
+                for (int i = 0; i < now.length; i++) check(i >= at && i < at + 4 || now[i] == released[i], "only waterSky.x moves");
+            }
+        } finally { System.clearProperty(key); }
+        System.out.println("OK Snell's window");
+    }
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]); Files.createDirectories(out);
         boolean baseline = args.length > 1 && args[1].equals("baseline");
@@ -102,6 +118,7 @@ public class Fixtures {
         if (baseline) return;
         materialLook(out);
         hazeColour();
+        snellWindow();
         caveLook(out);
         // Current is the default, and changing the same live option back restores the packed scene.
         ShadeOption option = ShadeOptions.all().stream().filter(o -> o.key.equals(KEY)).findFirst().orElseThrow();

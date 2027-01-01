@@ -85,6 +85,7 @@ the water bindings, `ShadeBindings.rebind`) after drawing.
 | `mcopt.shade.water.reflTop` | Ultra (`TIER >= 3`) | The reflections' panorama (what the view has shown) also stands in for mirrored rays that leave through the top of the screen, not only the sides. Defaults on Ultra (`+0.32 ms` on M4 Balanced 1440p over open water); live-overridable (`true`/`false`) on any preset. Read every frame. See "Reflections past the screen on Ultra" below. |
 | `mcopt.shade.water.ssrBelow` | 32 | The water below mirrored in the surface, seen from under it: at most so many samples per pixel in its short search on screen (4 to 64). 0 = the exact march, as before. All presets; only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a short search". |
 | `mcopt.shade.water.mirror` | 1 | The water below mirrored in the surface, seen from under it, read from a map of mirror images made once a frame: the short search's reflection without its two-pixel grain. 0 = the short search (`ssrBelow`; with that at 0, the exact march, this is off too). A surface at another height than the camera's water, and a current's sloped top, keep the search. Dev: 2 marks the map's parts, 3 to 6 price them (`ShadeWater.mirror`). Only with `mcopt.shade.water.ssrExact`. Read every frame. See "The surface seen from below: a mirror map". |
+| `mcopt.shade.water.snell` | 1 | (issue #218) Snell's window, seen from under water: 1 = the real one (48.6 degrees, a mirror around it). Lower opens it, 0 = no total reflection. Read every frame. See "Snell's window opened". |
 | `mcopt.shade.water.prepass` | true | (issue #109) The water's depth before the translucent layer's colour: only the nearest water layer of a pixel is shaded. `false` = every layer, as before. See "Hidden water layers" below. |
 
 ## Performance (M4 10-core GPU, 3024x1964 native, mcbench perf scenes, GPU ms/frame, same-session A/B)
@@ -705,6 +706,26 @@ the cave 5.39 / 5.38 / 5.38 -> 5.39 / 5.38 / 5.38.
   Whether wet ground with sky light 1 to 4 shows the sun was not looked at.
 - Far water (`dh_terrain.fs.metal`) has its own glint, and with the shadows off the shadow value says nothing anywhere.
   Neither was looked at.
+
+## Snell's window opened (2027-01-01, issue #218)
+
+From under water the world above fits in a cone of 48.6 degrees, and the surface around it is a mirror with a hard rim: right, but
+some players find it in the way. `mcopt.shade.water.snell` (Water > Snell's window, 100 % by default) moves the index
+`shadeWaterBelow` refracts with from water's 1.333 to the air's 1, in `ShadeLook.waterSky.x` (1 - the setting: a buffer of zeros is
+the real window). The rim moves out to the horizon and the Fresnel ramp inside it widens with it, so there is no step between the
+two looks. At 0 % the view goes up unbent, the sky lines up with the terrain in the scene copy (which was never bent), and only
+Schlick's ramp is left toward the horizon. The mirror's share on a flat surface (`tools/shade/belowcheck/run.sh`, M4):
+
+| Snell | 30 deg from up | 47 | 55 | 70 |
+|---|---|---|---|---|
+| 100 % | 0.021 | 0.302 | 1 | 1 |
+| 75 % | 0.021 | 0.093 | 1 | 1 |
+| 50 % | 0.021 | 0.045 | 0.192 | 1 |
+| 25 % | 0.021 | 0.029 | 0.065 | 1 |
+| 0 % | 0.020 | 0.024 | 0.034 | 0.141 |
+
+At 100 % the probe draws the same bits as the shader before it. Under path tracing the traced refraction assumes the real index, so it
+is left out while the window is opened. Not looked at in the game yet, and its GPU cost is not measured.
 
 ## A current's ripples turned to noise over a session: the drift bounded (2026-12-10)
 

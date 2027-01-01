@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1424 B = ShadeLook.SIZE in every variant)
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1440 B = ShadeLook.SIZE in every variant)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
 // HDR CONVENTION (mcopt.shade.hdr=true): the world renders into an RGBA16Float target holding PRE-EXPOSED linear Rec.709
@@ -151,9 +151,12 @@ struct ShadeLook {
 	// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom; ShadePbr.pom): x the height map's
 	// depth in blocks (0 = off), y the march's steps at a grazing view, z the distance it fades out by (blocks), w the height
 	// map's self-shadowing (0 = none)
-	float4 pom;            // 1408 (the struct ends at 1424 = ShadeLook.SIZE in every variant)
+	float4 pom;            // 1408
+	// (issue #218) the sky seen through the water (water.metal): x how far Snell's window is opened (1 - mcopt.shade.water.snell;
+	// 0 = the real window)
+	float4 waterSky;       // 1424 (the struct ends at 1440 = ShadeLook.SIZE in every variant)
 };
-static_assert(sizeof(ShadeLook) == 1424, "Keep ShadeLook.SIZE and the probe buffers in sync");
+static_assert(sizeof(ShadeLook) == 1440, "Keep ShadeLook.SIZE and the probe buffers in sync");
 
 // ShadeLook.tier.y feature bits (bits 23-29 are no feature: mcopt.shade.user.starTwinkle, shade_m2.metal shadeStarTwinkle)
 // DH 3.3.x. The two debug views show coverage and up-facing terrain for matched comparisons.

@@ -36,10 +36,10 @@ import org.joml.Matrix4f;
 public final class ShadeLook {
 	/**
 	 * Bytes of struct ShadeLook (shade_look.metal), the same in every variant: the GI and PBR SSR slots are padding where their
-	 * code is not compiled in, so the realistic fields after them keep their offsets (pom at 1408 ends at 1424; the ring slot's
+	 * code is not compiled in, so the realistic fields after them keep their offsets (waterSky at 1424 ends at 1440; the ring slot's
 	 * room, ShadeBindings, is 1536).
 	 */
-	public static final int SIZE = 1424;
+	public static final int SIZE = 1440;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -82,7 +82,9 @@ public final class ShadeLook {
 		// OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1376, OCC_ORIGIN = 1392,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
-		POM = 1408;
+		POM = 1408,
+		// (issue #218) the sky seen through the water: x how far Snell's window is opened (0 = the real one)
+		WATER_SKY = 1424;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -855,6 +857,7 @@ public final class ShadeLook {
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
 		ShadePbr.pom(this.pom);
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
+		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), 0f, 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
