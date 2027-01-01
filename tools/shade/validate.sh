@@ -30,12 +30,22 @@ done
 # (v12, mcopt 0.3: no Sodium terrain variants when its sources are gone; own terrain is tools/shade/own/check.sh)
 [ -f variants/shade_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/shade_translucentnowater.vs.metal variants/shade_translucentnowater.fs.metal || fail=1; }
 # Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word)
-# (by DH layout: 3.3, 3.4 and 3.5, whose faces come from a texture instead of vertex attributes)
-for l in dh_terrain dh_terrain_34 dh_terrain_35 dh_terrain_35_blocks; do
-	kind=auto; case $l in dh_terrain_35*) kind=none ;; esac
-	for v in "$l" "${l}_jitter"; do
-		for fs in "$l" "${l}_water"; do
-			PIPECHECK_HDR= ./pipecheck $kind "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+# Both passes carry the extra attachment. Only opaque writes it.
+# DH 3.5 pulls records from a texture and a table, with no vertex descriptor.
+for layout in dh33 dh34 dh35 dh35_blocks; do
+	case "$layout" in
+		dh33) v=dh_terrain ;;
+		dh34) v=dh_terrain_34 ;;
+		dh35) v=dh_terrain_35 ;;
+		dh35_blocks) v=dh_terrain_35_blocks ;;
+	esac
+	for vs in "$v" "${v}_jitter"; do
+		for fs in "${v}_ao" "${v}_ssgi"; do
+			PIPECHECK_DH_AO=1 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+		done
+		for fs in "$v" "${v}_water"; do
+			PIPECHECK_DH_AO=0 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+			./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
 		done
 	done
 done
@@ -106,6 +116,7 @@ if [ -n "$MCOPT_GEN_DIR" ]; then
 fi
 # AO compiles the same standalone source as the game and checks it on synthetic opaque depth.
 "$HERE/aocheck.sh" || fail=1
+"$HERE/ssgicheck.sh" dh || fail=1
 # TAAU passes (mctaa.m + taa.metal): both TAA_HDR variants, real resolve + output pipelines
 TMPDIR="$OUT" "$HERE/taatest/run.sh" compile || fail=1
 echo "validate: $([ $fail = 0 ] && echo ALL OK || echo FAILURES) ($OUT)"

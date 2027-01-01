@@ -98,6 +98,7 @@ fragment SsgiResult ssgi_fs(float4 pos [[position]], constant AoParams &a [[buff
 	uint packedData = data.read(xy).r;
 	if (!packedData) return {half2(1, 0), half4(0)};
 	float z = as_type<float>(packedData & ~1023u);
+	if (z >= 80.0 && ssgiOnly(a)) return {half2(1, 0), half4(0)};
 	float3 n = coNormal(packedData);
 	float2 scale = 2.0 / a.size.xy;
 	float2 ndc = min(2.0 * float2(xy) + 1.5, a.size.xy - 0.5) * scale - 1.0;
@@ -116,7 +117,7 @@ fragment SsgiResult ssgi_fs(float4 pos [[position]], constant AoParams &a [[buff
 	uint config = uint(a.sampling.z) >> 12;
 	float radius = float(config & 255u) / 16.0;
 	if (radius > 0.0 && z < 80.0) {
-		light += config >= 256u
+		light += (config & 256u) != 0u
 			? ssgiWide<2, 5>(a, data, scene, inv, xy, ray, dx, dy, z, n, radius, covered)
 			: ssgiWide<1, 3>(a, data, scene, inv, xy, ray, dx, dy, z, n, radius, covered);
 		// The sparse estimate of uncovered directions can fluctuate. Bound the combined weight.

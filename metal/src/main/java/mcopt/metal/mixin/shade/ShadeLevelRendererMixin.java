@@ -36,6 +36,11 @@ abstract class ShadeLevelRendererMixin {
 		ShadeFrameUpdater.update(cameraState);
 	}
 
+	@Inject(method = "executeSolid", at = @At("HEAD"))
+	private void mcopt$beforeSolid(CallbackInfo ci) {
+		ShadePost.beforeSolid();
+	}
+
 	@Inject(method = "executeSolid", at = @At("RETURN"))
 	private void mcopt$opaqueAo(CallbackInfo ci) {
 		ShadePost.opaqueAo();

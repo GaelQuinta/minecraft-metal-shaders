@@ -324,18 +324,28 @@ public final class ShadeCompile {
 			w.add(Map.entry("weather noise", () -> warm(ctx, mcopt.metal.shade.weather.ShadeWeather.noiseSource(), Pso.fullScreen("shade_wx_noise_fs", ShadeRender.RG16F))));
 		}
 		if (ShadeConfig.HDR && (Live.b("mcopt.shade.ao", false) || Live.b("mcopt.shade.ssgi", false))) {
-			// ShadeAo.allocate (the bounced light's passes only while it is on)
-			w.add(Map.entry("ambient occlusion", () -> {
-				warm(ctx, ShadeAo.source(false), new Pso("ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE), Pso.kernel("cortao_pre"), Pso.kernel("cortao_table"));
-				if (Live.b("mcopt.shade.ssgi", false)) warm(ctx, ShadeAo.source(true), new Pso("ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE),
-					new Pso("ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE));
-			}));
+			// Match ShadeAo.Pipelines.prepare, including the prepass and table in the joint library.
+			boolean bounce = Live.b("mcopt.shade.ssgi", false);
+			w.add(Map.entry("ambient occlusion", () -> warmAo(ctx, bounce, false)));
+			if (mcopt.metal.shade.dh.ShadeDh.aoAvailable())
+				w.add(Map.entry("DH ambient occlusion", () -> warmAo(ctx, bounce, true)));
 		}
 		if (ShadeConfig.HDR && mcopt.metal.shade.dims.DimsConfig.AURORA != 0 && !"false".equals(System.getProperty("mcopt.shade.aurora.half"))) {
 			// ShadeAurora.render (the first night with an aurora; 2.0.1 opt: RG11B10F)
 			w.add(Map.entry("aurora", () -> warm(ctx, mcopt.metal.shade.dims.ShadeAurora.source(), Pso.fullScreen("shade_aurora_pass", ShadeRender.RG11B10F))));
 		}
 		return w;
+	}
+
+	private static void warmAo(long ctx, boolean bounce, boolean dh) {
+		String source = ShadeAo.source(bounce, dh);
+		Pso pre = Pso.kernel("cortao_pre"), table = Pso.kernel("cortao_table");
+		if (bounce) {
+			warm(ctx, source, pre, table, new Pso("ao_vs", "ssgi_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE),
+				new Pso("ao_vs", "ssgi_filter", ShadeRender.RGBA16F, ShadeRender.BLEND_NONE));
+		} else {
+			warm(ctx, source, pre, table, new Pso("ao_vs", "cortao_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE));
+		}
 	}
 
 	/** (dev tools: tools/shade/compilecheck) The warm-up's tasks for ctx by module, to run and time one at a time. */
