@@ -150,6 +150,12 @@ void mc_water_params(WaterState *s, const float *p) {
 		s->params.far[2] += 4096.0f * 3.0f;
 		s->mirrorWant = 0;
 	}
+	// WaterFrame passes zero surface height above water. Drop the full-resolution map before
+	// binding this frame's dummy. Previously submitted command buffers retain their own references.
+	if (s->mirror && (!s->mirrorWant || s->params.state[1] <= 0.0f || s->params.tune[1] <= 0.0f)) {
+		[s->mirror release];
+		s->mirror = nil;
+	}
 	s->rhCur ^= 1;
 	s->params.rhist[1] = s->rhCaptured && s->rh[0] && s->rh[1] ? 1.0f : 0.0f;
 	s->params.rhist[2] = s->rhCur ? 1.0f : -1.0f;

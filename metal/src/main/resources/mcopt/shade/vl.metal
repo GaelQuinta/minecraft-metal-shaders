@@ -1019,7 +1019,7 @@ kernel void vl_froxel(uint2 tid [[thread_position_in_grid]], constant ShadeFrame
 	// what turns each layer's sums into light
 	float glow = 1.0 + sl.fogMisc.w;
 	float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
-	float3 kR = E * sigR * (0.0596831 * (1.0 + mu * mu) * 2.0 * p.air2.z);
+	float3 kR = E * sigR * (0.0596831 * (1.0 + mu * mu) * 2.0 * p.air2.z * shadeNightLand(f));
 	float3 kM = E * ((0.8 * shadeHG(mu, SHADE_HAZE_MIE_G) + 0.2 * shadeHG(mu, -0.2)) * glow * alM / (1.0 - 0.5 * alM) * p.air2.z);
 	float phF = 0.0, octave = 1.0, aniso = 1.0;
 	if (p.air4.y > 0.0) phF = 1.875 * ((1.0 - p.air4.z) * vlHG(mu, p.air4.y) + p.air4.z * 0.0795775);
@@ -1034,7 +1034,7 @@ kernel void vl_froxel(uint2 tid [[thread_position_in_grid]], constant ShadeFrame
 	float3 apG = float3(0.0);
 	if (!shadeCloudDev(sl, SHADE_CLOUD_DEV_AP_SUN) && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_AP) && shadeFeature(sl, SHADE_FEATURE_HAZE) && dot(dir.xz, shadeSkyAxis(f)) > 0.0) {
 		float3 vs = float3(dir.x, max(dir.y, 0.0), dir.z);
-		apG = max(shadeSkyLookup(vs, skyLut, lutS, f) - shadeSkyLookup(vs, skyLut, lutS, f, 0.7071068), 0.0) * p.air2.z;
+		apG = max(shadeSkyLookup(vs, skyLut, lutS, f) - shadeSkyLookup(vs, skyLut, lutS, f, 0.7071068), 0.0) * (p.air2.z * shadeNightLand(f));
 	}
 	bool apOn = any(apG > 0.0);
 	// the sky behind this column (the last slice): the forest air, and the golden-hour mist (air8.y) by the clouds in front (air9.x)

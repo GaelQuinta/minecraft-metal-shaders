@@ -735,6 +735,10 @@ static id<MTLFunction> ownStageMake(Own *w, id<MTLLibrary> lib, NSString *name, 
 		[cv setConstantValue:&cut type:MTLDataTypeBool atIndex:0];
 		[cv setConstantValue:&limit type:MTLDataTypeFloat atIndex:5];
 		[cv setConstantValue:&lvl type:MTLDataTypeBool atIndex:6];
+		if ((shadeHdr & 2) && (kind & OWN_K_CEQ)) {
+			bool ceq = true; // colour at the cutout pre-pass depth (terrain_own.metal SO_CEQ)
+			[cv setConstantValue:&ceq type:MTLDataTypeBool atIndex:28];
+		}
 		if (shadeHdr & 1) {
 			bool hdr = true;
 			[cv setConstantValue:&hdr type:MTLDataTypeBool atIndex:40];  // (mcopt-shade: terrain.metal SHADE_OWN_HDR)

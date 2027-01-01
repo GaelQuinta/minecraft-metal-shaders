@@ -54,6 +54,12 @@ constant bool SO_FLOATCOLOR = !SO_HALF && SO_VARY;
 constant bool SO_HALFCOLOR = SO_HALF && SO_VARY;
 // the cutout pass (leaves, vines, plants): cutout at vanilla's 0.5
 constant bool SO_CUTOUT_PASS = SO_CUTOUT && SO_CUTOUT_LIMIT > 0.25;
+#ifdef MCOPT_GI
+constant bool SO_CEQ_SET [[function_constant(28)]];
+constant bool SO_CEQ = is_function_constant_defined(SO_CEQ_SET) && SO_CEQ_SET;
+#else
+constant bool SO_CEQ = false;
+#endif
 
 #ifdef MCOPT_GI
 // Four color targets only in the path-tracing capture pass. Other variants specialize to
@@ -707,7 +713,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		if (firefly) {
 			float lit = shadeFireflyLit(uv, p + sf.cameraFract.xyz + fmod(sf.cameraBlock.xyz, 1024.0), sf.time.y, sl);
 			float3 own = shadeFireflyGlow(float3(shadeToLinear(half3(texel.rgb))), sl) * (lit * sl.user0.w);
-			// (nothing to show, own 0: cut away already, beside shade_own_fs's alpha test)
+			// A resting point over the pre-pass stays leaf-coloured. Other passes already discarded it.
 			// What the light the plant gets leaves on the texel, as much as on a leaf's (the glowing texels are near white,
 			// linear 0.9, the leaf's under them 0.04 to 0.1), in the firefly's hue: under the bush's own block light, or a
 			// torch's, the pale texel came up amber for a moment before its glow covered it.
@@ -1218,7 +1224,8 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	// (mcopt.shade.fireflies) A firefly's texel with nothing to show is cut away here, beside the alpha test, and the leaf under it
 	// shows. Not in shadeOwnOther after the lighting: this GPU settles a pixel's depth at the last discard a shader may take, so a
 	// late one had every leaf and blade hidden behind another lit in full, +2.5 ms in a forest, with the key off too.
-	if (SO_CUTOUT_PASS && shadeFireflyBushAt(uv, sl)) {
+	// The equal-depth colour pass must keep the pre-pass's coverage. It still shades the bush below.
+	if (SO_CUTOUT_PASS && !SO_CEQ && shadeFireflyBushAt(uv, sl)) {
 		float lit = shadeFireflyLit(uv, p + sf.cameraFract.xyz + fmod(sf.cameraBlock.xyz, 1024.0), sf.time.y, sl);
 		float3 own = shadeFireflyGlow(float3(shadeToLinear(half3(texel.rgb))), sl) * (lit * sl.user0.w);
 		if (own.r + own.g + own.b <= 0.0) discard_fragment();

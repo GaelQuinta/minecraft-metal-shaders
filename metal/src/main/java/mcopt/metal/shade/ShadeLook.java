@@ -798,10 +798,14 @@ public final class ShadeLook {
 		// z, w: (black hole) its shadow's angular radius (rad, 0 = none) and its disk's brightness (shade_m2.metal shadeBlackHole)
 		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), blackHoleRadius(),
 			Live.f(U + "blackHoleDisk", 1f, 0f, 4f));
-		put4(b, FIREFLY_LOOK, ShadeFireflies.packedColour(), ShadeFireflies.packedLevel(), ShadeFireflies.speed(), 0f);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
-		if (ShadeFireflies.on()) put4(b, FIREFLY_BUSH, this.fireflyBushU0, this.fireflyBushV0, this.fireflyBushU1, this.fireflyBushV1);
-		else put4(b, FIREFLY_BUSH, 0f, 0f, 0f, 0f);
+		if (ShadeFireflies.on()) {
+			put4(b, FIREFLY_BUSH, this.fireflyBushU0, this.fireflyBushV0, this.fireflyBushU1, this.fireflyBushV1);
+			put4(b, FIREFLY_LOOK, ShadeFireflies.packedColour(), ShadeFireflies.packedLevel(), ShadeFireflies.speed(), 0f);
+		} else {
+			put4(b, FIREFLY_BUSH, 0f, 0f, 0f, 0f);
+			put4(b, FIREFLY_LOOK, 0f, 0f, 0f, 0f);
+		}
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);

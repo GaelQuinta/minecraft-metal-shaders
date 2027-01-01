@@ -74,13 +74,15 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool waterGi) {
 	int frag = kind & 15;
 	bool wpre = (kind >> 10) & 1;  // (mcown.m OWN_K_WPRE: the water's depth pre-pass)
-	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : @"shade_own_fs";
+	bool cpre = (kind & (1 << 9)) != 0, ceq = (kind & (1 << 8)) != 0;
+	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : cpre ? @"shade_own_cpre_fs" : @"shade_own_fs";
 	gShade = shade;
 	int hdr = shade && (color == MTLPixelFormatRGBA16Float || color == MTLPixelFormatRG11B10Float);
 	NSString *fname = frag == 6 ? @"own_fs_alpha" : frag == 2 ? @"own_fs_flat" : @"own_fs";
 	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 	pd.vertexFunction = fnc(@"own_vs", stageConstants(kind, 1, 0));
 	MTLFunctionConstantValues *fragmentConstants = stageConstants(kind, 0, hdr);
+	if (ceq) [fragmentConstants setConstantValue:&ceq type:MTLDataTypeBool atIndex:28];
 	if (capture) [fragmentConstants setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
 	if (waterGi) [fragmentConstants setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
 	pd.fragmentFunction = fragLib ? fncIn(fragLib, shadeName, fragmentConstants) : fnc(fname, fragmentConstants);
@@ -91,8 +93,8 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool wa
 		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
 		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
 	}
-	pd.colorAttachments[0].writeMask = frag == 6 || wpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
-	if (wpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
+	pd.colorAttachments[0].writeMask = frag == 6 || wpre || cpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	if (wpre || cpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
 	if (frag == 3) {
 		pd.colorAttachments[0].blendingEnabled = YES;
 		pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -224,6 +226,10 @@ int main(int argc, const char **argv) {
 					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
 					pso(ks[k], formats[f], 1, true, false);
 					if (translucent) pso(ks[k], formats[f], 1, true, true);
+					else if ((ks[k] & 15) == 1) {
+						pso(ks[k] | 1 << 9, formats[f], 1, true, false);
+						pso(ks[k] | 1 << 8, formats[f], 1, true, false);
+					}
 					if (wpre) {
 						pso(ks[k] | 1 << 10, formats[f], 1, true, false);
 						pso(ks[k] | 1 << 10, formats[f], 1, true, true);

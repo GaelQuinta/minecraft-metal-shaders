@@ -50,7 +50,7 @@ public final class ShadeFireflies {
 	 * {@code mcopt.shade.selfLit}. Without those the bush's points alone turned green, beside fireflies still amber.
 	 */
 	public static boolean on() {
-		return Live.b(KEY, false) && ShadeEntity.ON && ShadeSelfLit.self();
+		return Shade.ENABLED && Live.b(KEY, false) && ShadeEntity.ON && ShadeSelfLit.self();
 	}
 
 	/** Reads the colour key (parsed again only when its text changes). Call before red(), green(), blue(). */
@@ -163,7 +163,7 @@ public final class ShadeFireflies {
 	 * key changes.
 	 */
 	public static boolean ownLight(Object contents) {
-		return contents == bushSprite && Shade.ENABLED && on();
+		return contents == bushSprite && on();
 	}
 
 	/** The animation of the bush's glowing sprite in the block atlas (the game's state object) and its frame count. */

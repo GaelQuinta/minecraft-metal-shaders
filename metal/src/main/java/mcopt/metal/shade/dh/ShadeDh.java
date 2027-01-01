@@ -74,7 +74,8 @@ public final class ShadeDh {
 	}
 
 	public static boolean aoTarget(int[] formats) {
-		return formats.length == 2 && formats[0] == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
+		// The tagged transparent PSO still carries the depth attachment, with its write mask off.
+		return formats.length == 2 && (formats[0] & ~STARS) == ShadeRender.RGBA8 && (formats[1] == AO_DEPTH || formats[1] == SSGI_DEPTH);
 	}
 
 	/** Keep the PSO write mask and the fragment's SHADE_AO define in lockstep. */

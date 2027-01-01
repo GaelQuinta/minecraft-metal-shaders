@@ -23,7 +23,7 @@ static id<MTLRenderPipelineState> pipeline(NSString *folder,NSString *name,BOOL 
  id<MTLRenderPipelineState> p=[dev newRenderPipelineStateWithDescriptor:pd error:&err];check(p!=nil,err.description.UTF8String);return p;
 }
 static void render(id<MTLRenderPipelineState> p,float boost,float distance,float fogAlpha,float *color,float *result) {
- float look[272]={0},fog[12]={.12,.2,.3,fogAlpha,100,200,300,400,500,500},dt[40]={0};
+ float look[1360/4]={0},fog[12]={.12,.2,.3,fogAlpha,100,200,300,400,500,500},dt[40]={0};
  for(int k=0;k<3;k++){look[912/4+k*5]=1;look[960/4+k*5]=1;look[368/4+k]=1;}
  look[384/4]=1.6;look[384/4+1]=.92;look[384/4+2]=1;look[384/4+3]=1;
  look[400/4+3]=.8;look[1056/4+1]=boost;

@@ -173,7 +173,7 @@ static inline bool shadeSeaLanternAt(float2 uv, constant ShadeLook &L) {
 // three glowing texels sit 0.2 blocks or more inside their block, so a swaying plant does not leave it. (A phase linear
 // in the world position, the first version, put bushes a diagonal step apart in step: 391 + 635 = 1024 + 2.)
 static inline bool shadeFireflyBushAt(float2 uv, constant ShadeLook &L) {
-	return shadeInRect(uv, L.fireflyBush);
+	return L.fireflyBush.z > 0.0 && shadeInRect(uv, L.fireflyBush);
 }
 // The fireflies' colour, scene-linear.
 static inline float3 shadeFireflyColour(constant ShadeLook &L) {

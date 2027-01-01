@@ -52,7 +52,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     id<MTLArgumentEncoder> ae=[fs newArgumentEncoderWithBufferIndex:19];
     id<MTLBuffer> resources=[dev newBufferWithLength:ae.encodedLength options:MTLResourceStorageModeShared];
     [ae setArgumentBuffer:resources offset:0];
-    for (int i=0;i<16;i++) [ae setTexture:lut atIndex:i];
+    for (int i=0;i<21;i++) [ae setTexture:lut atIndex:i];
+    [ae setTexture:grid atIndex:21];
     MTLSamplerDescriptor *cs=[MTLSamplerDescriptor new]; cs.compareFunction=MTLCompareFunctionGreaterEqual;
     id<MTLSamplerState> cmp=[dev newSamplerStateWithDescriptor:cs];
     cs.compareFunction=MTLCompareFunctionNever; cs.minFilter=cs.magFilter=MTLSamplerMinMagFilterLinear;
@@ -84,7 +85,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     unsigned char *mask=malloc(W*H);
     float (^render)(int,NSString *)=^float(int camera,NSString *dump) {
         NSData *u=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"camera%d.bin",camera]]];
-        NSUInteger LOOK=u.length-FRAME; require(LOOK==1088 || LOOK==1120,@"Uniform layout changed: update the test bindings");
+        NSUInteger LOOK=u.length-FRAME; require(LOOK==1312 || LOOK==1344 || LOOK==1360,@"Uniform layout changed: update the test bindings");
         id<MTLCommandBuffer> cb=[queue commandBuffer];
         MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture=raw; rp.colorAttachments[1].texture=sky;
@@ -98,6 +99,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         [e setFragmentBytes:(const char*)u.bytes+FRAME length:LOOK atIndex:17];
         [e setFragmentBytes:p length:528 atIndex:0]; [e setFragmentBytes:state length:16 atIndex:1];
         [e setFragmentBuffer:resources offset:0 atIndex:19]; [e useResource:lut usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [e useResource:grid usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
         [e setFragmentTexture:depth atIndex:0]; [e setFragmentTexture:prev atIndex:1];
         [e setFragmentTexture:grid atIndex:2]; [e setFragmentTexture:shadow atIndex:16]; [e setFragmentTexture:lut atIndex:17];
         [e setFragmentSamplerState:cmp atIndex:12]; [e setFragmentSamplerState:lin atIndex:13];

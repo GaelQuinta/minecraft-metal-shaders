@@ -293,7 +293,7 @@ public final class ShadeOptions {
 			choice("mcopt.shade.shadowPixel", "Sombras por píxel", "Pixel-locked shadows",
 				"Define los bordes de las sombras del sol en píxeles por bloque. Automático usa la resolución de tus texturas hasta el límite del mapa de sombras.",
 				"Sets sharp sun shadow edges in pixels per block. Auto follows your texture pack, up to what the shadow map can show.",
-				new String[] {"0", "-1", "8", "16", "32"}, new String[] {"No", "Automático", "8", "16", "32"},
+				new String[] {"0", "-1", "8", "16", "32"}, new String[] {"No", "Auto", "8", "16", "32"},
 				new String[] {"Off", "Auto", "8", "16", "32"}, () -> 0),
 			num("mcopt.shade.shadowDist", "Distancia", "Distance", "Hasta dónde hay sombras. Más lejos = un poco menos de detalle.",
 				"How far shadows reach. Farther = a little less detail.", 64, 512, () -> 128, 1, ShadeOption.BLOCKS),

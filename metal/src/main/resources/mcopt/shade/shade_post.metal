@@ -693,9 +693,10 @@ static __attribute__((noinline)) void shadeHazeEdgeSlow(float2 uv, float2 dsize,
 	float aM = L.fogM.w;
 	float msGain = L.user4.w > 0.0 ? L.user4.w : 1.0;
 	float aMScale = aM / (1.0 - 0.5 * aM);
-	float3 sR = (E * phR + skyE) * 2.0;
+	float nightLand = shadeNightLand(f);
+	float3 sR = (E * phR + skyE) * (2.0 * nightLand);
 	float3 sM = (E * phM * glow * msGain + skyE) * aMScale;
-	float3 sunR = E * (phR * 2.0), sunM = E * (phM * glow * msGain * aMScale);
+	float3 sunR = E * (phR * 2.0 * nightLand), sunM = E * (phM * glow * msGain * aMScale);
 	float cave = (1.0 - airSun) * L.eye.x * f.ambientBlock.w;
 	Ts = 0.0; Ss = 0.0; Us = 0.0;
 	for (int k = 0; k < 4; k++) {
