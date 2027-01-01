@@ -223,7 +223,12 @@ static bool giWindPose(GiPixel *s, GiScene *view, const GiPixelParams *p, id<MTL
 	MTLComputePassDescriptor *posing = mc_gi_timing_on ? mc_gi_time_compute(cb, GI_TIME_PLANTS, MTLDispatchTypeSerial) : nil;
 	id<MTLComputeCommandEncoder> c = posing ? [cb computeCommandEncoderWithDescriptor:posing] : [cb computeCommandEncoder];
 	[c setComputePipelineState:s->windPipeline];
-	[c setBytes:sway length:240 atIndex:3];
+	static id<MTLBuffer> windSway[8];
+	static int windSlot;
+	windSlot = (windSlot + 1) % 8;
+	if (!windSway[windSlot]) windSway[windSlot] = [c.device newBufferWithLength:74464 options:MTLResourceStorageModeShared];
+	memcpy(windSway[windSlot].contents, sway, 74464);
+	[c setBuffer:windSway[windSlot] offset:0 atIndex:3];
 	[c setBuffer:slot->posedFaces offset:0 atIndex:4];
 	[updated enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) {
 	  GiWindSource *source = slot->sources[i];

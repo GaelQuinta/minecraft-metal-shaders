@@ -107,6 +107,8 @@ typedef struct {
 #define SHADOW_TIME_RING 4
 #define SHADOW_TIME_KINDS 4  // 0 near cascade, 1 far cascade (whole), 2 far cascade (one spread part), 3 tint pass
 
+void mc_flora_cast(id<MTLRenderCommandEncoder> r, const void *cascade, int cascadeBytes, MTLPixelFormat format); // mcgrass.m
+
 static void copyErr(NSError *e, const char *fallback, char *err, int errCap) {
 	strlcpy(err, e ? e.description.UTF8String : fallback, errCap);
 }
@@ -518,6 +520,7 @@ int mc_shadow_render_ex(Enc *enc, Shadow *s, int layer, const void *cascade, int
 				[r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:d->quads * 6];
 			}
 		}
+		if (layer == 0) mc_flora_cast(r, cascade, cascadeBytes, map.pixelFormat); // 3D grass and plants
 		[r endEncoding];
 	}
 	return profiled;

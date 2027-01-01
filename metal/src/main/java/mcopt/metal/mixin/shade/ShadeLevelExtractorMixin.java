@@ -16,6 +16,8 @@
 package mcopt.metal.mixin.shade;
 
 import mcopt.metal.shade.ShadeEntityCull;
+import mcopt.metal.shade.ShadeGrass;
+import mcopt.metal.shade.ShadePlants;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -51,5 +53,12 @@ abstract class ShadeLevelExtractorMixin {
 		if (cir.getReturnValue() && ShadeEntityCull.ON && ShadeEntityCull.isEntityOccluded(this.level, entity, camX, camY, camZ)) {
 			cir.setReturnValue(false);
 		}
+	}
+
+	/** 3D grass: rescan a section as soon as vanilla marks it dirty, so blades follow placed and broken blocks. */
+	@Inject(method = "setSectionDirty(IIIZ)V", at = @At("HEAD"))
+	private void mcopt$grassDirty(int sectionX, int sectionY, int sectionZ, boolean playerChanged, CallbackInfo ci) {
+		ShadeGrass.sectionDirty(sectionX, sectionY, sectionZ, playerChanged);
+		ShadePlants.sectionDirty(sectionX, sectionY, sectionZ);
 	}
 }

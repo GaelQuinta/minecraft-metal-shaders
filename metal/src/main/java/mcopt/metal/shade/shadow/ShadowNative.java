@@ -27,6 +27,23 @@ final class ShadowNative {
 	private static final MethodHandle ENT_COMMIT = fn("mc_shadow_entity_commit", null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle ENT_RESET = fn("mc_shadow_entity_reset", null, JAVA_LONG);
 	private static final MethodHandle ENT_SHIFT = fn("mc_shadow_entity_shift", null, JAVA_LONG, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT);
+	private static final MethodHandle FLORA_SHIFT = fn("mc_flora_shift", null, JAVA_FLOAT, JAVA_FLOAT, JAVA_FLOAT, JAVA_INT);
+	private static double floraX, floraY, floraZ;
+
+	/** The 3D grass and plants cast last frame's geometry: tell them how far the camera has moved since. */
+	static void floraShift(double x, double y, double z) {
+		double dx = floraX - x, dy = floraY - y, dz = floraZ - z;
+		floraX = x;
+		floraY = y;
+		floraZ = z;
+		boolean on = mcopt.metal.shade.Live.b("mcopt.shade.flora.castShadows", true) && dx * dx + dy * dy + dz * dz < 64 * 64;
+		try {
+			FLORA_SHIFT.invokeExact((float) dx, (float) dy, (float) dz, on ? 1 : 0);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
 	private static final MethodHandle ENT_COUNT = fn("mc_shadow_entity_count", JAVA_INT, JAVA_LONG);
 	private static final MethodHandle BIND = fn("mc_shadow_bind", null, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
 	private static final MethodHandle TINT_INIT = fn("mc_shadow_tint_init", JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT);

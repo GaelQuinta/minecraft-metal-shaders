@@ -652,7 +652,10 @@ public final class ShadePost {
 
 	/** LevelRenderer.executeSolid RETURN. The main depth is still opaque here, before water writes it. */
 	public static void opaqueAo() {
-		if (!world || !ShadeAo.pending() || bridgeOpen || worldDepth == null) return;
+		if (!world || bridgeOpen || worldDepth == null) return;
+		ShadeGrass.render(encoder, enc, hdr[frame & 1], MetalBridge.textureHandle(worldDepth), liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
+		ShadePlants.render(encoder, enc, hdr[frame & 1], MetalBridge.textureHandle(worldDepth), liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
+		if (!ShadeAo.pending()) return;
 		ShadeAo.render(encoder, enc, MetalBridge.textureHandle(worldDepth), width, height, liveWidth, liveHeight, ShadeFrameUpdater.FRAME);
 	}
 

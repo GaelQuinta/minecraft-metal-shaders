@@ -761,6 +761,7 @@ public final class ShadowPass {
 			}
 		}
 		this.timing = ShadowConfig.times() && ShadowNative.timesFrame(this.shadow, this.frames) == 0;
+		ShadowNative.floraShift(this.camX, this.camY, this.camZ);
 		if (this.draw[0]) EntityCasters.prepareCast(this.frames, this.camX, this.camY, this.camZ); // M3: last frame's entities, onto this camera
 		int faceMask = ShadowCasters.faceMask(this.light, ShadowConfig.ALL_FACES);
 		long t0 = ShadowConfig.STATS ? System.nanoTime() : 0;

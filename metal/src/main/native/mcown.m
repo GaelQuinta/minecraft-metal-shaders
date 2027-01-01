@@ -298,7 +298,21 @@ void mco_shade(Own *w, int on) {
 // the class map over the block atlas (retained here; a 1x1 zero map stands in until there is one, so the binding always exists).
 // own_vs reads them under F_SWAY (every opaque kind's vertex stage while shading is on; only the cutout kinds get the moving
 // frame, ownSwayMoves), own_shadow_vs on its flags bit 2.
-#define OWN_SWAY_BYTES 240 // (candidate 7: + leafPhase)
+#define OWN_SWAY_BYTES 74464 // (ShadeFoliage.BYTES: + leafPhase, trample map)
+// ShadeSway carries the trample map: too big for setBytes, so each upload takes the next of a ring of buffers
+#define SWAY_RING 8
+static id<MTLBuffer> swayRingNext(id<MTLBuffer> *ring, int *slot, id<MTLDevice> device, const void *bytes, NSUInteger len) {
+	*slot = (*slot + 1) % SWAY_RING;
+	if (!ring[*slot] || ring[*slot].length < len) {
+		[ring[*slot] release];
+		ring[*slot] = [device newBufferWithLength:len options:MTLResourceStorageModeShared];
+	}
+	memcpy(ring[*slot].contents, bytes, len);
+	return ring[*slot];
+}
+static id<MTLBuffer> ownSwayRing[SWAY_RING], ownShadowRing[SWAY_RING], ownSwayNow, ownShadowNow, ownOffBuffer;
+static int ownSwaySlot, ownShadowSlot;
+static bool ownSwayDirty = true;
 static uint8_t ownSwayFrame[OWN_SWAY_BYTES];
 // (1.2.7 candidate 7) the shadow pass's copy: leaves and vines at ShadeFoliage's shadow share (the float after the frame's
 // OWN_SWAY_BYTES, ShadeSway itself unchanged). A canopy that sways in its own shadow map re-dapples itself every frame: sunlit specks
@@ -313,6 +327,7 @@ const void *mco_gi_plant_sway(void) {
 }
 void mco_sway_frame(const void *bytes) {
 	memcpy(ownSwayFrame, bytes, OWN_SWAY_BYTES);
+	ownSwayDirty = true;
 	const float *f = (const float *) ownSwayFrame;
 	ownSwayOn = ownSwayTex && f[12] >= 1.0f && (f[8] > 0 || f[9] > 0 || f[10] > 0 || f[11] > 0 || (f[14] > 0 && f[15] > 0));  // (info.x: a map; amp; pushers)
 	float share;
@@ -341,9 +356,14 @@ int mco_sway_bind(id<MTLRenderCommandEncoder> r, int b, int t, int moves) {
 		uint32_t zero = 0;
 		[ownSwayZero replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&zero bytesPerRow:4];
 	}
-	static const uint8_t off[OWN_SWAY_BYTES];
 	int on = moves == 2 ? ownSwayTex != nil : ownSwayOn && moves;
-	[r setVertexBytes:on ? (moves == 2 ? ownSwayShadow : ownSwayFrame) : off length:OWN_SWAY_BYTES atIndex:(NSUInteger) b]; // (2: the shadow pass's)
+	if (!ownOffBuffer) ownOffBuffer = [r.device newBufferWithLength:OWN_SWAY_BYTES options:MTLResourceStorageModeShared]; // zeroed
+	if (ownSwayDirty) { // once a frame, however many passes bind it
+		ownSwayNow = swayRingNext(ownSwayRing, &ownSwaySlot, r.device, ownSwayFrame, OWN_SWAY_BYTES);
+		ownShadowNow = swayRingNext(ownShadowRing, &ownShadowSlot, r.device, ownSwayShadow, OWN_SWAY_BYTES);
+		ownSwayDirty = false;
+	}
+	[r setVertexBuffer:on ? (moves == 2 ? ownShadowNow : ownSwayNow) : ownOffBuffer offset:0 atIndex:(NSUInteger) b]; // (2: the shadow pass's)
 	[r setVertexTexture:on ? ownSwayTex : ownSwayZero atIndex:(NSUInteger) t];
 	return on;
 }

@@ -234,6 +234,13 @@ const void *mc_shade_frame_bytes(void) {
 	return frameBuffer ? (const char *) frameBuffer.contents + frameOffset : NULL;
 }
 
+// this frame's ShadeFrame, for mcgrass.m to keep for its shadow casters
+const char *mc_shade_frame_copy(NSUInteger *len) {
+	if (!frameBuffer || !frameBuffer.contents || frameOffset >= frameBuffer.length) return NULL;
+	*len = frameBuffer.length - frameOffset;
+	return (const char *) frameBuffer.contents + frameOffset;
+}
+
 // The same for a render encoder of our own (post passes such as mcvl.m's): 1 if the globals were bound, 0 if not set yet.
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
 	if (!r || !frameBuffer) return 0;

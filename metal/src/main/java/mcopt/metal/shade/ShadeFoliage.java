@@ -49,7 +49,7 @@ import org.lwjgl.system.MemoryUtil;
  * <ul>
  * <li>When the block atlas is uploaded (ShadePbr.atlasUploaded): a class per foliage sprite, by name, into a small map over the
  * atlas (a texel per {@code cell} atlas pixels, the class in red) that the vertex stage reads at a quad's centre.</li>
- * <li>Every frame ({@link #frame}): ShadeSway's 240 bytes (mcown.m mco_sway_frame): the wobble phases (accumulated here in double,
+ * <li>Every frame ({@link #frame}): ShadeSway (mcown.m mco_sway_frame; layout in docs/dev/GRASS.md): the wobble phases (accumulated here in double,
  * so they never jump), the wind's direction (the rain's, ShadeWeather) and strength, the amplitudes from the settings, and up
  * to eight pushers, nearest first.</li>
  * </ul>
@@ -59,7 +59,7 @@ import org.lwjgl.system.MemoryUtil;
 public final class ShadeFoliage {
 	/** The classes (terrain.metal ownSway). */
 	static final int LEAVES = 1, PLANT = 2, DOUBLE_LOWER = 3, DOUBLE_UPPER = 4, VINE = 5, CROP = 6;
-	private static final int BYTES = 240, MAX_PUSHERS = 8; // (candidate 7: + leafPhase at 224)
+	private static final int BYTES = TrampleMap.BYTES, MAX_PUSHERS = 8; // push at 64, pushH at 576, leafPhase at 704
 	/** Amplitudes at 100 % (blocks; the shader scales them by the weather's strength and the sky light). */
 	private static final float LEAVES_AMP = 0.075f, VINE_AMP = 0.035f, PLANT_AMP = 0.2f, CROP_AMP = 0.12f;
 
@@ -72,6 +72,22 @@ public final class ShadeFoliage {
 	private static double phase0, phase1, phase2, phase3, gustPhase, leaf0, leaf1, leaf2, leaf3;
 	/** (candidate 7) the leaves' wobble phases the terrain drew this frame and last frame, for the TAA (ShadeTaa: taa.metal taaLeafSway). */
 	private static final float[] leafNow = new float[4], leafPrev = new float[4];
+	/** This frame's ShadeSway for the 3D blades: wind phases, gusts, entity pushers and their trample map. */
+	private static final ByteBuffer SWAY_COPY = ByteBuffer.allocateDirect(BYTES).order(ByteOrder.nativeOrder());
+
+	/** The 3D plants' copy (PLANTS) and the 3D blades' (BLADES): same wind and live pushers, their own footprints. */
+	private static final ByteBuffer PLANTS_COPY = ByteBuffer.allocateDirect(BYTES).order(ByteOrder.nativeOrder());
+
+	/** This frame's foliage ShadeSway before mcown.m takes it: too big, with its trample map, for the memory stack. */
+	private static final ByteBuffer SWAY_FOLIAGE = ByteBuffer.allocateDirect(BYTES + 4).order(ByteOrder.nativeOrder());
+
+	static long swayAddress(int kind) {
+		return MemoryUtil.memAddress(kind == PLANTS ? PLANTS_COPY : SWAY_COPY);
+	}
+
+	static int swayBytes() {
+		return BYTES;
+	}
 
 	public static float[] leafNow() {
 		return leafNow;
@@ -268,15 +284,30 @@ public final class ShadeFoliage {
 		leaf3 = (leaf3 + dt * 6.1 * ls) % TAU;
 		float angle = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.windAngle() : 0.6f;
 
-		try (MemoryStack stack = MemoryStack.stackPush()) {
-			ByteBuffer b = stack.calloc(BYTES + 4).order(ByteOrder.nativeOrder());
+		{
+			ByteBuffer b = SWAY_FOLIAGE;
+			MemoryUtil.memSet(MemoryUtil.memAddress(b), 0, TrampleMap.HEADER + 16);
 			b.putFloat(0, (float) phase0).putFloat(4, (float) phase1).putFloat(8, (float) phase2).putFloat(12, (float) phase3);
 			b.putFloat(16, (float) Math.cos(angle)).putFloat(20, strength).putFloat(24, (float) Math.sin(angle)).putFloat(28, (float) gustPhase);
 			b.putFloat(32, LEAVES_AMP * leaves).putFloat(36, PLANT_AMP * plants).putFloat(40, VINE_AMP * leaves).putFloat(44, CROP_AMP * plants);
-			int n = push && haveMap && level != null ? pushers(level, camX, camY, camZ, partial, b) : 0;
+			int n = push && (haveMap || ShadeGrass.enabled() || ShadePlants.enabled()) && level != null ? pushers(level, camX, camY, camZ, partial, dt, b) : 0;
+			// the three kinds share everything up to here; each then gets the trample map read by its own setting
+			boolean walking = push && level != null;
+			if (walking) TrampleMap.stamp(level, camX, camY, camZ, partial, dt);
+			for (int kind = PLANTS; kind <= BLADES; kind++) {
+				ByteBuffer copy = kind == PLANTS ? PLANTS_COPY : SWAY_COPY;
+				MemoryUtil.memCopy(MemoryUtil.memAddress(b), MemoryUtil.memAddress(copy), TrampleMap.HEADER + 16);
+				if (walking) TrampleMap.write(STYLE_KEYS[kind], copy, camX, camY, camZ);
+			}
+			if (walking) TrampleMap.write(STYLE_KEYS[FOLIAGE], b, camX, camY, camZ);
 			boolean any = haveMap && (leaves > 0 || plants > 0 || n > 0);
 			b.putFloat(48, any ? mapW : 0).putFloat(52, any ? mapH : 0).putFloat(56, n).putFloat(60, push ? 1f : 0f);
-			b.putFloat(224, (float) leaf0).putFloat(228, (float) leaf1).putFloat(232, (float) leaf2).putFloat(236, (float) leaf3);
+			b.putFloat(704, (float) leaf0).putFloat(708, (float) leaf1).putFloat(712, (float) leaf2).putFloat(716, (float) leaf3);
+			for (int kind = PLANTS; kind <= BLADES; kind++) {
+				ByteBuffer copy = kind == PLANTS ? PLANTS_COPY : SWAY_COPY;
+				copy.putFloat(48, any ? mapW : 0).putFloat(52, any ? mapH : 0).putFloat(56, n).putFloat(60, push ? 1f : 0f);
+				copy.putFloat(704, (float) leaf0).putFloat(708, (float) leaf1).putFloat(712, (float) leaf2).putFloat(716, (float) leaf3);
+			}
 			leafNow[0] = (float) leaf0; leafNow[1] = (float) leaf1; leafNow[2] = (float) leaf2; leafNow[3] = (float) leaf3;
 			// (candidate 7) after the frame: the leaves' and vines' share of the sway in the shadow pass (mcopt.shade.foliage.shadowSway,
 			// live, 0..1; 1 = candidates 3-6). A canopy swaying in its own shadow map re-dapples itself every frame: sunlit specks
@@ -287,7 +318,7 @@ public final class ShadeFoliage {
 	}
 
 	/** The nearest living entities (the player included, spectators not) within 24 blocks, into ShadeSway.push / pushH. */
-	private static int pushers(ClientLevel level, double camX, double camY, double camZ, float partial, ByteBuffer b) {
+	private static int pushers(ClientLevel level, double camX, double camY, double camZ, float partial, double dt, ByteBuffer b) {
 		Entity[] best = new Entity[MAX_PUSHERS];
 		double[] dist = new double[MAX_PUSHERS];
 		int n = 0;
@@ -295,6 +326,7 @@ public final class ShadeFoliage {
 			if (!(e instanceof LivingEntity) || e.isSpectator() || e.isRemoved()) continue;
 			double dx = e.getX() - camX, dy = e.getY() - camY, dz = e.getZ() - camZ, d = dx * dx + dy * dy + dz * dz;
 			if (d > 24 * 24) continue;
+			if (e == net.minecraft.client.Minecraft.getInstance().player) d = 0; // the player always has a place
 			int i = n < MAX_PUSHERS ? n++ : MAX_PUSHERS;
 			if (i == MAX_PUSHERS) {
 				if (d >= dist[MAX_PUSHERS - 1]) continue;
@@ -308,15 +340,76 @@ public final class ShadeFoliage {
 			best[i] = e;
 			dist[i] = d;
 		}
-		for (int i = 0; i < n; i++) {
+		return eased(level, best, n, camX, camY, camZ, partial, dt, b);
+	}
+
+	/** An entity's pusher as the plants feel it: it follows the entity closely and fades in and out. */
+	private static final class Soft {
+		double x, y, z, w;
+		float reach, height;
+		boolean chosen;
+	}
+
+	private static final java.util.HashMap<Entity, Soft> SOFT = new java.util.HashMap<>();
+	private static ClientLevel softLevel;
+	/** Entities that just left the nearest MAX_PUSHERS still need a slot while they fade out. */
+	private static final int MAX_EASED = MAX_PUSHERS + 4;
+
+	private static int eased(ClientLevel level, Entity[] best, int chosen, double camX, double camY, double camZ, float partial,
+			double dt, ByteBuffer b) {
+		if (softLevel != level) {
+			SOFT.clear();
+			softLevel = level;
+		}
+		for (Soft s : SOFT.values()) s.chosen = false;
+		double follow = 1 - Math.exp(-dt / 0.07), in = 1 - Math.exp(-dt / 0.12), out = 1 - Math.exp(-dt / 0.2);
+		int n = 0;
+		for (int i = 0; i < chosen; i++) {
 			Entity e = best[i];
 			Vec3 p = e.getPosition(partial);
-			int o = 64 + i * 16;
-			b.putFloat(o, (float) (p.x - camX)).putFloat(o + 4, (float) (p.y - camY)).putFloat(o + 8, (float) (p.z - camZ))
-				.putFloat(o + 12, e.getBbWidth() * 0.5f + 0.85f); // (the reach: plants within ~half a block of its side bend)
-			b.putFloat(192 + i * 4, e.getBbHeight());
+			Soft s = SOFT.get(e);
+			if (s == null || (p.x - s.x) * (p.x - s.x) + (p.y - s.y) * (p.y - s.y) + (p.z - s.z) * (p.z - s.z) > 9) {
+				s = new Soft(); // new here, or teleported: start flat where it is and ease in
+				s.x = p.x;
+				s.y = p.y;
+				s.z = p.z;
+				SOFT.put(e, s);
+			}
+			s.chosen = true;
+			s.x += (p.x - s.x) * follow;
+			s.y += (p.y - s.y) * follow;
+			s.z += (p.z - s.z) * follow;
+			s.w += (1 - s.w) * in;
+			s.reach = (e.getBbWidth() * 0.5f + 0.85f) * (e instanceof net.minecraft.world.entity.player.Player ? 1.15f : 1f); // (the reach: plants within ~half a block of its side bend)
+			s.height = e.getBbHeight();
+			n = writeSoft(s, n, camX, camY, camZ, b);
+		}
+		for (java.util.Iterator<Soft> it = SOFT.values().iterator(); it.hasNext();) {
+			Soft s = it.next();
+			if (s.chosen) continue;
+			s.w -= s.w * out;
+			if (s.w < 0.01) it.remove();
+			else if (n < MAX_EASED) n = writeSoft(s, n, camX, camY, camZ, b);
 		}
 		return n;
+	}
+
+	private static int writeSoft(Soft s, int n, double camX, double camY, double camZ, ByteBuffer b) {
+		double dx = s.x - camX, dy = s.y - camY, dz = s.z - camZ;
+		double w = s.w * (1 - smooth((Math.sqrt(dx * dx + dy * dy + dz * dz) - 20) / 4));
+		int o = 64 + n * 16;
+		b.putFloat(o, (float) dx).putFloat(o + 4, (float) dy).putFloat(o + 8, (float) dz).putFloat(o + 12, s.reach);
+		b.putFloat(576 + n * 4, Math.round((1 - w) * 512) * 64 + Math.min(s.height, 60f));
+		return n + 1;
+	}
+
+	/** The trampling setting of each kind of foliage: vanilla foliage, 3D plants, 3D grass blades. */
+	static final int FOLIAGE = 0, PLANTS = 1, BLADES = 2;
+	private static final String[] STYLE_KEYS = {"mcopt.shade.foliage.pushStyle", "mcopt.shade.plants3d.pushStyle", "mcopt.shade.grass3d.pushStyle"};
+
+	private static double smooth(double x) {
+		double c = Math.max(0, Math.min(1, x));
+		return c * c * (3 - 2 * c);
 	}
 
 	private static void upload(Pending p) {
