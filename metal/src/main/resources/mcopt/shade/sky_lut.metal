@@ -19,6 +19,22 @@ vertex ShadeLutOut shade_lut_vs(uint vid [[vertex_id]]) {
 	return out;
 }
 
+// (night horizon) mcopt.shade.nightHorizon: the low night sky toward a clear night's blue (a night photograph's horizon) in
+// place of the table's lilac grey, at the same luminance, in the lowest ~16 degrees. Baked into this table, so the sky, the
+// water's reflections, the border fog and the far clouds all fade into the same colour (applied to the sky's picture alone it
+// left the reflections and the border fog lilac: a pale ghost round far terrain). Moonlight turns it a deeper blue, with a
+// tenth of the moon's share greyed (both nothing at the new moon). Not in rain; fades in with the night.
+static inline float3 shadeNightGlow(float3 sky, float3 dir, constant ShadeFrame &f) {
+	float k = smoothstep(0.10, 0.22, -f.sunDirWorld.w) * (1.0 - f.weather.x);
+	if (k <= 0.0) return sky;
+	float low = 1.0 - smoothstep(0.0, 0.28, abs(dir.y));
+	float moon = f.moonDirWorld.w * smoothstep(-0.05, 0.25, f.moonDirWorld.y); // the moon's phase and height
+	float3 base = mix(float3(0.10, 0.85, 1.0), float3(0.10, 0.42, 1.0), 0.60 + 0.42 * moon); // teal, bluer by moonlight
+	base /= shadeLuma(base);
+	float3 o = mix(sky, shadeLuma(sky) * base, k * low);
+	return mix(o, float3(shadeLuma(o)), 0.10 * moon * low * k);
+}
+
 fragment half4 shade_lut_fs(ShadeLutOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]]) {
 	float2 uv = (in.position.xy - 0.5) / float2(SHADE_LUT_W - 1, SHADE_LUT_H - 1);
 	float3 transmittance;
@@ -48,6 +64,7 @@ fragment half4 shade_lut_fs(ShadeLutOut in [[stage_in]], constant ShadeFrame &f 
 	// Deepen the high sky as moonlight takes over, leaving the horizon and its fog match alone.
 	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
 	sky *= 1.0 - 0.22 * night * smoothstep(0.08, 1.0, dir.y);
+	if ((L.tier.y & SHADE_FEATURE_NIGHT_HORIZON) != 0) sky = shadeNightGlow(sky, dir, f);
 	// (fantasy style) The pastel sky (Fantasy.pct("pastelSky"), ShadeLook.fantasyPost.w). A sky's two dials are how bright it is
 	// and how much colour it carries, and pastel is the one corner every other control here moves away from: the gold, rose and
 	// blue-hour terms all push CHROMA, so a high, soft storybook sky had no way to be asked for.
