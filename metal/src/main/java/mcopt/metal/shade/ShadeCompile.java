@@ -228,7 +228,7 @@ public final class ShadeCompile {
 		if (ShadeConfig.HDR) {
 			// ShadePost.init (without the XDR final passes; 2.0.1 opt: bloom in RG11B10F)
 			List<Pso> post = new ArrayList<>(List.of(Pso.fullScreen("shade_bloom_down0", ShadeRender.RG11B10F), Pso.fullScreen("shade_bloom_down", ShadeRender.RG11B10F),
-				Pso.fullScreen("shade_bloom_up", ShadeRender.RG11B10F), Pso.fullScreen("shade_final", ShadeRender.RGBA8), Pso.fullScreen("shade_final_lean", ShadeRender.RGBA8),
+				Pso.fullScreen("shade_bloom_up", ShadeRender.RG11B10F), Pso.fullScreen("shade_final", ShadeRender.RGBA8), Pso.fullScreen("shade_final_lean", ShadeRender.RGBA8), Pso.fullScreen("shade_final_lean4", ShadeRender.RGBA8),
 				Pso.fullScreen("shade_upscale", ShadeRender.RGBA8)));
 			if (mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.MEDIA) post.add(Pso.fullScreen("shade_final_dims", ShadeRender.RGBA8));
 			post.addAll(List.of(Pso.fullScreen("shade_bridge_encode", ShadeRender.RGBA8), Pso.fullScreen("shade_bridge_decode", ShadeConfig.HDR_FORMAT),
