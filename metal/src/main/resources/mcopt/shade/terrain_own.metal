@@ -748,7 +748,13 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				}
 				// the drift fades out before Distant Horizons' terrain takes over (none there)
 				float2 wxz = p.xz + sf.cameraFract.xz + fmod(sf.cameraBlock.xz, 2048.0);
-				glow = shadeLavaGlow(texel.rgb, wxz, 1.0 - smoothstep(48.0, 96.0, length(p)), netherLit, sl);
+				float noise = 0.0;
+				if (sl.lookEm.z > 0.0) {
+					// half a texel's worth inside the block, so a face on a block boundary snaps to one side
+					float3 w = float3(wxz.x, p.y + sf.cameraFract.y + fmod(sf.cameraBlock.y, 2048.0), wxz.y) - float3(n) * 0.02;
+					noise = shadeLavaNoise(w, abs(float(n.y)) < 0.5, length(p), sl.clock2.x, sl.lookEm.z, shadeLavaScale(sl));
+				}
+				glow = shadeLavaGlow(texel.rgb, wxz, 1.0 - smoothstep(48.0, 96.0, length(p)), noise, netherLit, sl);
 			} else if (blockLight > 0.90h && texel.r > 0.86) {
 				half luma = shadeLumaH(half3(texel.rgb));
 				float warmCov = smoothstep(0.90, 0.94, float(blockLight))

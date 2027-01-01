@@ -506,6 +506,14 @@ public final class ShadeLook {
 		return bits + 4 * churn + 4096 * core + 1048576 * ember;
 	}
 
+	/** lookEm.w: lava's darkest and brightest (% of its own glow) and the noise's patch scale, float-exact (&lt; 2^24). */
+	static float lavaRange() {
+		int min = Math.round(Live.f("mcopt.shade.lava.min", 1f, 0f, 2f) * 100f);
+		int max = Math.round(Live.f("mcopt.shade.lava.max", 0.85f, 0f, 2f) * 100f);
+		int scale = Math.round(Live.f("mcopt.shade.lava.scale", 1.3f, 0.25f, 4f) * 20f);
+		return min + 256 * max + 65536 * scale;
+	}
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		// Restrict the look to low sky access at the eye. Raw skylight clears it on exit while entry follows the smoothed eye.
@@ -754,7 +762,8 @@ public final class ShadeLook {
 		put4(b, LAVA_STILL, this.lavaStillU0, this.lavaStillV0, this.lavaStillU1, this.lavaStillV1);
 		put4(b, LAVA_FLOW, this.lavaFlowU0, this.lavaFlowV0, this.lavaFlowU1, this.lavaFlowV1);
 		// y: (grade.hueKeep) the final pass's hue-keeping display transform (shade_look.metal shadeDisplayFinal; 0 = the old look)
-		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
+		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f),
+			Live.f("mcopt.shade.lava.noise", 0f, 0f, 2f), lavaRange());
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);

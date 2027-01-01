@@ -1027,5 +1027,13 @@
   "Profile 16": "预设 16",
   "Profile 17": "预设 17",
   "Profile 18": "预设 18",
-  "Profile 19": "预设 19"
+  "Profile 19": "预设 19",
+  "Lava noise": "熔岩纹理变化",
+  "Patches of dark crust and hot melt so lava does not repeat. 0 % is off.": "用暗色硬壳和炽热熔流打破熔岩的重复纹理。0% 为关闭。",
+  "Noise size": "熔岩纹理大小",
+  "How big the lava's patches are. Only with lava noise on.": "熔岩斑块的大小。仅在开启熔岩纹理变化时有效。",
+  "Lava minimum": "熔岩最低亮度",
+  "How bright lava's darkest crust is.": "熔岩最暗硬壳的亮度。",
+  "Lava maximum": "熔岩最高亮度",
+  "How bright lava's hottest parts are.": "熔岩最热部分的亮度。"
 }
