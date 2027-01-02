@@ -28,6 +28,7 @@ static void sizes(id<MTLLibrary> lib,NSData *packed){NSError *error=nil;MTLCompu
  check(FRAME>0&&LOOK>0,"ShadeFrame and ShadeLook among the probe's buffers");
  if(packed.length!=FRAME+LOOK+112){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 112 are %d + %d + 112\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
 }
+static id<MTLTexture> noise3dTex;
 static double renderWithTexture(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu,id<MTLTexture> tex){
  const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+112,"uniform size");
  id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
@@ -73,6 +74,11 @@ int main(int argc,const char **argv){@autoreleasepool{
  id<MTLTexture> noiseTex=[dev newTextureWithDescriptor:nd];
  const uint16_t texel[4]={0,0,0,0x3800}; // 0.5 in the noise channel
  [noiseTex replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:texel bytesPerRow:8];
+ MTLTextureDescriptor *nd3=[MTLTextureDescriptor new];nd3.textureType=MTLTextureType3D;nd3.pixelFormat=MTLPixelFormatRGBA16Float;
+ nd3.width=nd3.height=nd3.depth=1;nd3.storageMode=MTLStorageModeShared;nd3.usage=MTLTextureUsageShaderRead;
+ noise3dTex=[dev newTextureWithDescriptor:nd3];
+ const uint16_t texel3[4]={0x3800,0x3800,0,0x3C00};
+ [noise3dTex replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:0 withBytes:texel3 bytesPerRow:8 bytesPerImage:8];
  float sky[8][4];
  for(int i=0;i<8;i++){
   NSData *u=readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"end-%d.bin",i]]);

@@ -461,15 +461,15 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	// dynamic level at the player.
 #ifdef MCOPT_GI
 	if (kind != SHADE_ENT_HAND) {
-		float3 moving = float3(albedo) * shadeCaveDynamicColor(sky, f, L) * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+		float3 moving = shadeStormDynamic(float3(albedo) * shadeCaveDynamicColor(sky, f, L) * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block), L);
 		radiance += moving;
 #ifdef MCOPT_GI_ENTITY
 		if (weight > 0.0 && (uint(L.giControl.y) & 4u) != 0) replaced += moving;
 #endif
 	}
 #else
-	if (kind != SHADE_ENT_HAND) radiance += float3(albedo) * shadeCaveDynamicColor(sky, f, L)
-		* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block);
+	if (kind != SHADE_ENT_HAND) radiance += shadeStormDynamic(float3(albedo) * shadeCaveDynamicColor(sky, f, L)
+		* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, n, thin, block), L);
 #endif
 #endif
 #if defined(SHADE_COLOR_LIGHT) && !defined(MCOPT_HAND)

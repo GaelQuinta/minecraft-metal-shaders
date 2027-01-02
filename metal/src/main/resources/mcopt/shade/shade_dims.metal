@@ -39,6 +39,7 @@ static inline bool shadeDimsLit(constant ShadeFrame &f) { return f.flags.x != SH
 #define SHADE_DIMS_MOTES 1        // Nether: dark suspended particles lifted to a luminance floor (mcopt.shade.dims.motes)
 #define SHADE_DIMS_AURORA_TEX 2   // overworld: the sky pass samples the reduced-resolution aurora (ShadeResources.aurora; mcopt.shade.aurora.half)
 #define SHADE_DIMS_DH_SKY 4       // End + Distant Horizons: the final pass paints the End sky where the clear colour still shows (mcopt.shade.dhClear)
+#define SHADE_DIMS_END_VOID 8     // End: the sky pass reads the half-resolution endVoid pass (ShadeResources.endVoid; ShadeEndVoid)
 static inline int shadeDimKind(constant ShadeLook &L) { return int(L.dimTint.w) & 3; }
 static inline bool shadeDimsBit(constant ShadeLook &L, int b) { return ((int(L.dimTint.w) >> 2) & b) != 0; }
 
@@ -84,6 +85,20 @@ static inline float shadeDimsNoise(texture2d<half> mw, float2 p) {
 	constexpr sampler rep(filter::linear, address::repeat);
 	return float(mw.sample(rep, p * float2(1.0 / 16.0, 1.0 / 8.0), level(0.0)).a);
 }
+
+// (mcopt.shade.endStorm) The tileable 3D storm noise (64^3 RGBA8, R cloud field, G eye-boundary field; tiles every 1 in
+// each axis), sampled in texture tiles: base octave 4 cells per tile, so p = world / 48 gives ~12-block billows with finer
+// octaves inside.
+static inline float shadeDimsNoise3d(texture3d<half> tex, float3 p) {
+	constexpr sampler rep(filter::linear, address::repeat);
+	return float(tex.sample(rep, p).r);
+}
+static inline float2 shadeDimsNoise3d2(texture3d<half> tex, float3 p) {
+	constexpr sampler rep(filter::linear, address::repeat);
+	half4 v = tex.sample(rep, p);
+	return float2(float(v.r), float(v.g));
+}
+
 
 // ---- lighting in the Nether and the End (E24, E25) ---------------------------------------------------------------------------
 // shadeLit2 with no sky light and no sun gives the block light, the cave floor (and anything later modules add there);
@@ -204,52 +219,187 @@ static __attribute__((noinline)) float3 shadeEndGalaxies(float3 dir, float t, fl
 	return g;
 }
 
-// In front of the sky, along the original camera ray. Use the existing tileable noise and the sky's slow clock.
-// Keeping the march out of line lets a disabled void skip all noise lookups, jitter and scattering work.
-static __attribute__((noinline)) float3 shadeEndVoid(float3 sky, float3 dir, constant ShadeFrame &f, constant ShadeLook &L,
-                                                    texture2d<half> mw, float2 pixel) {
+static inline float shadeEndSwell(texture2d<half> mw, float2 q, float t) {
+	return shadeDimsNoise(mw, q * float2(0.0115, 0.0089) + t * float2(0.020, 0.011)); // 0..1
+}
+
+// Henyey-Greenstein phase (g > 0 forward-peaked): an internal plasma core lights the cloud wall from inside, so the
+// cyclone's top glows where the view looks toward the core.
+static inline float shadeEndHG(float cosTheta, float g) {
+	float g2 = g * g;
+	float d = max(1.0 + g2 - 2.0 * g * cosTheta, 0.001);
+	return (1.0 - g2) / (12.5663706 * d * sqrt(d));
+}
+
+// Cyclone funnel radius: narrow around the island, flaring outward as it climbs (tornado/anvil profile), still open in
+// the eye so the rising plasma balls over the island centre are the visible top.
+static inline float shadeEndFunnelR(float y) {
+	return mix(78.0, 128.0, smoothstep(60.0, 420.0, y));
+}
+
+// Returns float4(sum, transmittance): the sky colour behind the void (c) becomes c * transmittance + sum. The half-resolution
+// pass (shade_post.metal shade_end_void_volume, ShadeEndVoid) runs this once per half-resolution pixel and the sky samples it
+// with one bilinear tap; the inline shadeEndVoid below is the fallback when that pass is off or failed.
+static float4 shadeEndVoidVolume(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw,
+                                 texture3d<half> n3, float2 pixel) {
+	float w = L.endFx.z;
+	// Same gate as shadeEndStorm (endVoid x dims.endFog): with the layered air off there is no storm volume either, so the
+	// sky look and the clouds can never disagree (the clouds alone over the warm galaxy light read orange).
+	if (w <= 0.0 || L.endFx.y <= 0.0) return float4(0.0, 0.0, 0.0, 1.0);
 	float3 eye = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
 	float far = L.dimTint.z > 1.0 ? min(L.dimTint.z, 220.0) : 180.0;
-	// Even the unmodulated height envelope is below the density cutoff above this altitude.
-	if (min(eye.y, eye.y + dir.y * far) > 108.0) return sky;
 	float t = L.clock2.x;
-	float2 drift = t * float2(0.020, 0.011);
-	float2 swellScale = float2(0.0115, 0.0089);
-	// Choose the deep hue once per ray. A per-step hue would jump as the dominant sample changes.
-	float hue = shadeDimsNoise(mw, (eye + dir * 60.0).xz * swellScale + drift);
-	float3 deepCol = mix(float3(0.30, 0.055, 0.24), float3(0.10, 0.17, 0.26), 0.5 + 0.66 * (hue - 0.5));
-	float ign = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
-	float3 sum = 0.0;
-	float tau = 0.0, T = 1.0, s = 1.5;
-	for (int i = 0; i < 12 && s < far && T >= 0.008; ++i) {
-		// Clip the last step to the view distance instead of losing a whole interval at the boundary.
-		float ds = min(max(2.0, s * 0.45), far - s);
+	// The air is everywhere, at every y: what changes with height is how much of it a ray crosses, and the haze above the
+	// islands is thin enough (exp(-0.028 * 220) of the floor's) that only a ray that never comes near the world needs the
+	// reject below.
+	if (min(eye.y, eye.y + dir.y * far) > 900.0) return float4(0.0, 0.0, 0.0, 1.0);
+	// Bliss-style storm palette, grayer and less saturated than the old violet/magenta: slate gray clouds with cool grey mist.
+	float3 high = float3(0.17, 0.18, 0.21);
+	float3 deepA = float3(0.10, 0.10, 0.13); // dark storm core
+	float3 deepB = float3(0.14, 0.16, 0.19); // cold gray mist
+	// Extinction per block at full density. 0.115 (was 0.085): the storm must close the far view.
+	const float kExt = 0.115;
+	// The field's cell, in blocks: the structure the eye reads is the density in the nearest cell or two, so a cell has to be
+	// small enough that several of them fit across the patch it is seen through, and coarse enough that twelve steps don't
+	// integrate it away. True 3D noise (ShadeResources.endNoise3d): 2D noise sheared with height extruded its features
+	// along a slanted 3D direction, which read as diagonal wisps that slid as the camera moved.
+	const float kStormScale = 1.0 / 48.0; // tiles per block: 4-cell base octave -> ~12-block storms billows
+	// How much of the air's own light reaches the eye, and how much of the far air's does. The tail is denser than the march's
+	// own average — it stands for everything past the last sample — but it is *depth*, not glow: its light is a fraction of
+	// the near mass's, or it flattens the whole view into its own colour.
+	const float kGlow = 1.05, kTail = 2.6, kTailGlow = 0.35;
+	// Step jitter: an animated interleaved-gradient offset (frame-shifted, like shadeNoise). The march output is denoised
+	// by ShadeEndVoid's separable blur before the final composite, and the final sampler is linear, so the jitter reads as
+	// smooth gradients instead of a fixed diagonal grid.
+	float ign = shadeNoise(pixel, f.flags2.x);
+	float3 sum = float3(0.0);
+	float tau = 0.0;
+	// Transmittance to the sample being shaded. Every step's light is weighted by how much air stands between it and the eye;
+	// without that weight the sum grows with the *length* of the late steps (their extinction is ∝ the step), so the far air
+	// counts as much as the near and anything that truncates the march — the early-out, the render distance, a thin ray's
+	// last step — steps the brightness and draws the flat, hard-edged patches the march is not otherwise capable of.
+	float T = 1.0;
+	// Which of the two deep colours a ray shows, as one value for the whole ray: the mass is optically thick, so what the eye
+	// gets is the colour at the sample that dominates it, and *which* sample that is jumps by a whole step from one pixel to
+	// the next — a hue that is chosen per sample therefore snaps back and forth across a step boundary, which is what drew
+	// the last hard-edged bands. Sixty blocks out is smooth in direction and has no pole, so the hue has neither.
+	float hueMix = saturate(0.5 + 0.66 * (shadeEndSwell(mw, (eye + dir * 60.0).xz, t) - 0.5));
+	float s = 1.5;
+	// The tail: the last sample's density carried to the end of the ray, so the mass is *closed*. Without it the steps stopped
+	// about 30 blocks out and the void below them was never sampled at all — the gap under the fog.
+	float lastDens = 0.0;
+	float3 lastLit = float3(0.0);
+	// 16 steps growing 24 % each (near air finely, far mass closed by the tail), jittered inside each step: low step count
+	// without banded contours. The plasma core sits at the vortex top above the island centre and lights the wall with
+	// forward scattering; its emission is integrated directly (turbulent tendrils perturb its distance).
+	float3 blueCore = float3(0.0, 220.0 + 14.0 * sin(t * 0.45), 0.0);
+	float3 blueCol = float3(0.28, 0.50, 1.00);
+	float3 yellowCol = float3(1.00, 0.78, 0.34);
+	float3 yellowCore = float3(14.0 * cos(t * 0.13), 220.0 + 55.0 * sin(t * 0.27 + 1.7), 14.0 * sin(t * 0.13));
+	for (int i = 0; i < 16; ++i) {
+		float ds = max(1.5, s * 0.24);
 		float3 p = eye + dir * (s + ds * ign);
 		s += ds;
-		if (p.y > 108.0) continue;
-		float swell = shadeDimsNoise(mw, p.xz * swellScale + drift) - 0.5;
-		float voidHeight = 30.0 + 14.0 * swell;
-		float h = exp(-max(p.y - 4.0, 0.0) * 0.060) * mix(1.0, 0.30, smoothstep(voidHeight + 10.0, voidHeight + 110.0, p.y));
+		// A saturated ray needs nothing past it — and it must not *add* its tail either: the tail is the rest of the ray's
+		// extinction, so paying it here would step tau (and so the sky behind) at whatever step the break lands on, which is
+		// where the quantised rectangles in earlier versions came from.
+		if (T < 0.008) { lastDens = 0.0; break; }
+		if (s > far) break;
+		// Hurricane eye: the main island and its arena are clear; the vortex wall ramps up outside r ~55..105 blocks.
+		// Swirling cyclone around the main island at (0, 0): polar coordinates with the angle twisted by radius and a slow
+		// spin (t * 0.08), so the tileable 3D fbm's billows rotate around the island instead of drifting linearly.
+		float rXZ = length(p.xz);
+		float angle = atan2(p.z, p.x);
+		// Raging cyclone: the twist grows with height and spins visibly fast (was a nearly static 0.08 rad/s), and the noise
+		// drifts upward (the updraft) so the wall boils instead of sitting like a texture.
+		float swirl = angle + rXZ * 0.018 + p.y * 0.006 - t * 0.34;
+		float2 swirlXZ = float2(cos(swirl), sin(swirl)) * rXZ;
+		float3 q = float3(swirlXZ, p.y) * kStormScale + float3(t * 0.030, -t * 0.020, -t * 0.045);
+		float2 ns = shadeDimsNoise3d2(n3, q);
+		float n = ns.x;
+		// Funnel wall: radius grows with height (shadeEndFunnelR), noise-displaced from the independent G field, with the
+		// arena/eye below kept clear.
+		float funnelR = shadeEndFunnelR(p.y);
+		float ring = rXZ < 28.0 ? 0.0 : smoothstep(funnelR - 28.0, funnelR + 28.0, rXZ + (ns.y - 0.5) * 44.0);
+		ring *= smoothstep(36.0, 62.0, rXZ);
+		// No storm ceiling: the cyclone wall rises indefinitely (the old shoulder capped it into a dome at ~175 blocks and
+		// thinned to 15 % overhead, which read as wisps running into a lid). The low void fog sea still stays low.
+		float hStorm = 1.0;
+		float hVoid = exp(-max(p.y - 12.0, 0.0) * 0.075) * (1.0 - smoothstep(45.0, 70.0, p.y));
+		float h = hStorm * ring + hVoid * (1.0 - ring);
 		if (h <= 0.002) continue;
-		// Shear the field with height to avoid horizontal bands. The sample above lights the billow tops.
-		float2 a = float2(dot(p.xz, float2(0.0152, 0.0107)) * 7.0, p.y * 0.085) + float2(0.031, -0.013) * p.y
-			+ t * float2(0.042, 0.018);
-		float n = shadeDimsNoise(mw, a);
-		float nUp = shadeDimsNoise(mw, a + float2(0.0, 12.0 * 0.085));
-		float dens = h * (0.25 + 0.75 * smoothstep(0.22, 0.85, n));
-		float ext = dens * ds * 0.110 * L.endFx.z;
-		float Ts = exp(-ext);
+		// Keep the storm above the camera visible when looking up (the march above uses far, up to 180 blocks).
+		// The mass twelve blocks above the sample, in the same world field: what stands between it and the light. A thick fog
+		// shows its *surface*, and a surface is lit by what is over it — the integral of a smooth density field along a ray is
+		// smooth in every direction and has no shape in it at all, so this one read is where the billows come from.
+		float nUp = shadeDimsNoise3d(n3, q + float3(0.0, 0.0, 12.0 * kStormScale));
+		// Cloud field: the 3D fbm already carries its detail octaves; a narrow threshold makes ~half the field clear gaps and
+		// the rest dense billows with crisp edges. The per-ray hueMix sweeps 0.35..1.45 across spiral arms; farther out the
+		// wall thickens another 1.5x so the far islands hide.
+		float field = n;
+		float core = smoothstep(0.36, 0.68, field);
+		float arm = mix(0.45, 1.35, hueMix);
+		float wall = 1.0 + 0.8 * smoothstep(70.0, 160.0, rXZ);
+		// Modest gray fog floor (16 %) throughout the storm air: with the eye boundary decorrelated from the density noise
+		// this no longer reads as a smooth shell, and it closes the see-through gaps left between low-density billows.
+		float floorDens = 0.16;
+		float dens = h * (floorDens + (1.0 - floorDens) * core) * arm * wall;
+		float ext = dens * ds * kExt * w;
+		float Ts = exp(-ext); // the light that survives this step
 		tau += ext;
+		// Two-tone by *depth crossed*, not by height alone: the deeper the ray has already sunk into the mass, the deeper the
+		// purple it shows through it (the wisps keep the sky's indigo), which is what makes the levels read as depths of light.
 		float deep = saturate(max(tau * 1.5, (1.0 - smoothstep(4.0, 44.0, p.y)) * 0.45));
-		float3 lit = mix(float3(0.18, 0.12, 0.32), deepCol, deep);
-		lit *= mix(1.0, 0.62, smoothstep(0.30, 0.85, n));
-		lit *= 0.35 + 0.65 * exp(-2.2 * smoothstep(0.15, 0.85, nUp));
-		lit += float3(0.55, 0.7, 1.0) * (L.flash.w * 0.35 * deep);
-		// Front-to-back integration. More distant samples only contribute through the air in front.
-		sum += lit * (T * (1.0 - Ts)) * 1.05;
+		float3 lit = mix(high, mix(deepA, deepB, hueMix), deep);
+		// Strong body/edge contrast: dark dense cores, bright thin crests, plus height lighting from the plasma top (upper
+		// billows bright, lower storm floor dark).
+		float body = smoothstep(0.20, 0.70, field);
+		lit *= mix(1.55, 0.32, body);
+		// The tops of the billows are lit and the air under them is not (stronger overhead shadow).
+		lit *= 0.12 + 0.88 * exp(-3.2 * smoothstep(0.20, 0.70, nUp));
+		lit *= mix(0.65, 1.25, smoothstep(55.0, 110.0, p.y));
+		// (mcopt.shade.endStorm.flashes) Storm lightning illuminates the whole cloud volume, brighter toward the flash's
+		// direction in the sky, with the crest factor above shaping lit billows out of dark ones.
+		if (L.flash.w > 0.0) {
+			float3 fl = normalize(L.flash.xyz);
+			float phase = 0.35 + 0.65 * saturate(dot(dir, fl) * 0.5 + 0.5);
+			lit += float3(0.68, 0.82, 0.98) * (L.flash.w * 0.85 * phase * smoothstep(0.15, 0.80, field));
+		}
+		// Top plasma core: blue dominant directly above the island centre (with turbulent tendrils), yellow crossing it.
+		// Forward scattering (Henyey-Greenstein g=0.65) lights the cloud wall from the inside toward the cores; direct
+		// emission is added below weighted by T * ds.
+		float3 toBlue = blueCore - p;
+		float dB = max(length(toBlue), 0.001);
+		float3 toYellow = yellowCore - p;
+		float dY = max(length(toYellow), 0.001);
+		float coreNoise = shadeDimsNoise3d(n3, q * 1.9 + float3(0.0, 0.0, t * 0.3));
+		float effB = max(0.0, dB - coreNoise * 18.0);
+		float effY = max(0.0, dY - (1.0 - coreNoise) * 12.0);
+		float pulse = 0.78 + 0.22 * sin(t * 1.7 + p.y * 0.03);
+		float3 emission = blueCol * (0.09 * pulse * L.endFx.w / (1.0 + effB * effB * 0.006))
+			+ yellowCol * (0.04 * pulse * (0.7 + 0.3 * sin(t * 1.1 + 1.0)) * L.endFx.w / (1.0 + effY * effY * 0.008));
+		float phB = shadeEndHG(dot(dir, toBlue / dB), 0.65);
+		float phY = shadeEndHG(dot(dir, toYellow / dY), 0.65);
+		lit += blueCol * (phB * 2.4 / (1.0 + dB * 0.04)) + yellowCol * (phY * 1.1 / (1.0 + dY * 0.05));
+		// single scattering: the sample's own extinction, weighted by the air in front of it, plus the core emission
+		sum += lit * (T * (1.0 - Ts)) * kGlow + emission * (T * ds * 0.35);
 		T *= Ts;
+		lastDens = dens;
+		lastLit = lit;
 	}
-	return sky * T + sum;
+	float rem = max(far - s, 0.0) + 4.0; // + the step the loop's last sample stood for
+	float close = lastDens * rem * kExt * kTail * w;
+	float Tc = exp(-close);
+	tau += close;
+	sum += lastLit * (T * (1.0 - Tc)) * (kGlow * kTailGlow); // the far void is depth: its light is a fraction of the mass's
+	return float4(sum, exp(-tau));
+}
+
+// Inline wrapper (the fallback, and the harness): the sky seen through the void.
+static float3 shadeEndVoid(float3 c, float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw,
+                           texture3d<half> n3, float2 pixel) {
+	float4 v = shadeEndVoidVolume(dir, f, L, mw, n3, pixel);
+	return c * v.a + v.rgb;
 }
 
 // Shared with the water's off-screen sky. The void below the islands is darker.
@@ -284,10 +434,62 @@ static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame
 	return sky + silver * (1.6 * rim) + violet * (0.42 * visible * tail * tail * plume);
 }
 
+// (Bliss-style End storm) 0..1: active when both the End void medium (endFx.z, mcopt.shade.endVoid) and the
+// End layered air (endFx.y, mcopt.shade.dims.endFog) are on, and endFx.w (stormInside) is 1 inside the storm. 0 keeps the earlier sky (galaxies, black hole, indigo
+// zenith); 1 gives the slate-indigo zenith, subtle nebula/stars and hides the bright black hole and galaxies that would
+// compete with the storm flashes.
+static inline float shadeEndStorm(constant ShadeLook &L) {
+	// endFx.w (ShadeDims.stormInside) is 1 inside the storm and fades to 0 above its ceiling: the storm sky look and blue
+	// plasma fade out as the camera exits, restoring the normal End sky (galaxies, black hole, stars).
+	return saturate(min(L.endFx.y, L.endFx.z)) * saturate(L.endFx.w);
+}
+
+// (mcopt.shade.endStorm) Yellow and blue plasma balls rising above the End island's centre, passing up through each other:
+// three blue balls dominate the central column (the sky straight over the island) and two yellow ones cross that column
+// as they all climb and wrap at different speeds. Bright cores + halos, pre-exposed radiance (bloom catches them). They are
+// the storm's top: the cyclone wall has no lid; cloud tops in shadeEndVoidVolume take the same yellow/blue plasma glow.
+static float3 shadeEndPlasmaOrbs(float3 dir, constant ShadeFrame &f, float t) {
+	float3 eye = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
+	float3 c = float3(0.0);
+	for (int i = 0; i < 5; ++i) {
+		float fi = float(i);
+		bool blue = i < 3;
+		float speed = 18.0 + 5.0 * fi;
+		float span = 760.0; // y 100..860: climbs far above the island, wrapping at the ends with an envelope fade
+		float phase = fi * 0.211 + 0.37 * sin(fi * 2.0);
+		float u = fract(t * speed / span + phase);
+		float y = 100.0 + u * span;
+		float env = smoothstep(0.0, 0.10, u) * (1.0 - smoothstep(0.90, 1.0, u));
+		float2 off;
+		if (blue) {
+			// Blue: directly above the island centre (a few blocks of stagger so they pass through each other).
+			off = float2(2.5 * sin(t * 0.11 + fi * 2.1), 2.5 * cos(t * 0.09 + fi * 1.7));
+		} else {
+			// Yellow: circle the blue column a little wider and cross it on the way up.
+			float ja = fi * 1.37 + 0.25 * sin(fi * 1.3);
+			off = float2(12.0 * cos(t * 0.13 + ja), 12.0 * sin(t * 0.13 + ja));
+		}
+		float3 pos = float3(off.x, y, off.y);
+		float3 to = pos - eye;
+		float dist = max(length(to), 1.0);
+		float3 od = to / dist;
+		float sd = length(dir - od);
+		float radius = (blue ? 22.0 : 15.0) * (0.85 + 0.15 * sin(t * 1.1 + fi * 2.3));
+		float a = min(radius / dist, 0.12);
+		float core = 1.0 - smoothstep(a * 0.55, a * 1.08, sd);
+		float halo = exp(-sd / max(a * 3.2, 1e-4)) * 0.55 + exp(-sd / max(a * 1.15, 1e-4)) * 0.45;
+		float pulse = 0.75 + 0.25 * sin(t * (1.3 + 0.5 * fi) + fi * 2.1);
+		float3 col = blue ? float3(0.28, 0.50, 1.00) : float3(1.00, 0.78, 0.34);
+		c += col * ((core * 6.0 + halo * 0.8) * pulse * env * (blue ? 1.15 : 0.85));
+	}
+	return c;
+}
+
 // Deep indigo gradient, a slowly turning nebula (two hues, domain-warped noise in an equirectangular map: the longitude
 // multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
 // island, brightening with the End flash. Pre-exposure radiance.
-static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle, float2 pixel) {
+static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, texture3d<half> n3,
+                          float pixelAngle, float2 pixel) {
 	float3 viewRay = dir;
 	// (black hole, mcopt.shade.blackHole; ShadeLook.lookEm.z its shadow's radius, 0 = the eclipse) the dead star is a black hole:
 	// the distant sky is looked up along the bent ray. The local void uses viewRay. Its disk is scaled
@@ -298,7 +500,15 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 	if (blackHole) hole = shadeBlackHole(dir, f.lightDirWorld.xyz, float3(0.0, 1.0, 0.0), L.lookEm.z, L.lookEm.w, L.clock2.x);
 	float y = clamp(dir.y, -1.0, 1.0);
 	float e = asin(y);
+	float storm = shadeEndStorm(L);
 	float3 sky = shadeEndGradient(y, f);
+	if (storm > 0.0) {
+		float hz = saturate(1.0 - abs(y));
+		float3 horizon = mix(f.horizon[3].rgb, float3(0.17, 0.18, 0.21), 0.7);
+		float3 stormSky = mix(float3(0.045, 0.048, 0.055), horizon, hz * hz * hz);
+		stormSky *= (y < 0.0 ? mix(1.0, 0.3, saturate(-y * 1.6)) : 1.0);
+		sky = mix(sky, stormSky, storm);
+	}
 	float t = L.clock2.x; // the sky's slow real-time clock (smooth; FT2.8: no jump at the water clock's 4096-s wrap)
 	float lon = atan2(dir.z, dir.x) * 0.15915494 + 0.5; // 0..1
 	float lat = e * 0.31830989 + 0.5;
@@ -312,12 +522,21 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 	float below = mix(1.0, 0.15, smoothstep(0.0, 0.45, -e));
 	if (L.endFx.x > 0.0) {
 		float3 core = mix(f.horizon[7].rgb, float3(1.0, 0.92, 0.86) * length(f.horizon[4].rgb), 0.10);
-		sky += shadeEndGalaxies(dir, t, core, f.horizon[6].rgb, L.endFx.x * mix(1.0, 0.35, smoothstep(0.0, 0.45, -e)));
+		sky += shadeEndGalaxies(dir, t, core, f.horizon[6].rgb,
+			L.endFx.x * mix(1.0, 0.15, storm) * mix(1.0, 0.35, smoothstep(0.0, 0.45, -e)));
 	}
-	sky += mix(f.horizon[6].rgb, f.horizon[7].rgb, smoothstep(0.3, 0.75, w)) * (neb * 0.55 * below);
+	// Storm mode: blue plasma glow from the storm's top overhead plus yellow/blue plasma balls orbiting high in the eye,
+	// fading out with storm as the camera exits.
+	if (storm > 0.0) {
+		float up = saturate(dir.y);
+		float plasma = smoothstep(0.08, 0.55, up) * (0.45 + 0.55 * smoothstep(0.35, 0.80, w));
+		sky += float3(0.18, 0.36, 0.72) * (plasma * 0.65 * storm);
+		sky += shadeEndPlasmaOrbs(dir, f, L.clock2.x) * storm;
+	}
+	sky += mix(f.horizon[6].rgb, f.horizon[7].rgb, smoothstep(0.3, 0.75, w)) * (neb * 0.55 * below * mix(1.0, 0.45, storm));
 	// stars (the overworld's field, brighter and denser looking: no atmosphere)
 	float sigma = clamp(0.7 * pixelAngle / (1.5707963 / 420.0), 0.25, 0.8);
-	sky += shadeEndStars(dir, sigma) * (0.8 * (1.0 - 0.6 * neb) * below);
+	sky += shadeEndStars(dir, sigma) * (0.8 * (1.0 - 0.6 * neb) * below * mix(1.0, 0.55, storm));
 	// beams: ridged noise around the horizon, rising from below it
 	float flash = L.flash.w;
 	float az = lon;
@@ -337,9 +556,14 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 		float c = saturate(dot(dir, L.flash.xyz));
 		sky += float3(0.55, 0.7, 1.0) * (flash * (pow(c, 96.0) * 14.0 + pow(c, 6.0) * 0.5)) * length(f.horizon[4].rgb);
 	}
+	// Inside the storm the key light comes from overhead, so the galaxy-direction black hole / eclipse disc and its rim
+	// are faded out with storm (they sat high in the storm sky as a dark artifact).
+	float3 preFx = sky;
 	if (blackHole) sky = sky * hole.a + hole.rgb * (1.5 * length(f.horizon[4].rgb));
 	else sky = shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
-	if (L.endFx.z > 0.0) sky = shadeEndVoid(sky, viewRay, f, L, mw, pixel);
+	if (storm > 0.0) sky = mix(sky, preFx, storm);
+	// The half-resolution endVoid pass is composited after TAA in shadeFinalScene; only the inline fallback marches here.
+	if (L.endFx.z > 0.0 && !shadeDimsBit(L, SHADE_DIMS_END_VOID)) sky = shadeEndVoid(sky, viewRay, f, L, mw, n3, pixel);
 	return sky;
 }
 
@@ -432,8 +656,14 @@ static inline float3 shadeAuroraTex(float3 dir, constant ShadeFrame &f, constant
 // drew its LODs where the depth is empty (leave those pixels). Returns the exposed colour.
 // (FT2.8, border false: Distant Horizons' LODs, audit idx 101: the medium without the render distance's closing border, whose r^4
 // would turn every LOD into flat smoke)
+static inline float shadeDimsSlab(float y, float y0, float y1, float H) {
+	float rise = y < y0 ? exp((y - y0) / H) : 1.0;
+	float fall = y > y1 ? exp(-(y - y1) / H) : 1.0;
+	return rise * fall;
+}
+
 static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f, constant ShadeLook &L, float ex, bool keepSky,
-                           texture2d<half> mw, bool border = true, thread float *glowT = nullptr) {
+                           texture2d<half> mw, texture3d<half> n3, bool border = true, thread float *glowT = nullptr) {
 	float sigma = L.dimTint.x;
 	bool nether = shadeDimKind(L) == 1;
 	float yc = f.cameraBlock.y + f.cameraFract.y;
@@ -447,28 +677,77 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 	}
 	float d = length(wp);
 	float3 v = wp / max(d, 1e-4);
-	float tau = sigma * d;
-	float3 mid = float3(f.cameraBlock.xyz) + f.cameraFract.xyz + wp * 0.5;
-	// A denser band around the End islands, falling off exponentially above and below.
-	if (!nether && L.endFx.y > 0.0) {
-		float outside = max(6.0 - mid.y, max(mid.y - 58.0, 0.0));
-		tau *= 1.0 + L.endFx.y * 1.5 * exp(-outside / 42.0);
-	}
-	if (glowT) *glowT = exp(-tau); // smooth transmission before the noise and the Nether's lava haze
-	if (nether) tau += sigma * 1.0 * shadeLayerDepth(yc, v.y, d, L.dimTint.y + 6.0, 16.0);
-	float n = shadeDimsNoise(mw, mid.xz * (1.0 / 40.0) + float2(mid.y * (1.0 / 70.0), 0.0) + L.clock2.x * float2(0.004, 0.0017)); // (FT2.8: the sky's slow clock, no jump)
-	tau *= 0.6 + 0.8 * n;
-	float T = exp(-tau);
+	float3 eyeW = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
+	float3 mid = eyeW + wp * 0.5;
+	float3 pw = eyeW + wp;
+	bool stormFog = !nether && L.endFx.y > 0.0 && L.endFx.z > 0.0;
+	float T;
 	float3 Sc = S;
-	if (nether) {
-		float ym = yc + wp.y * 0.5;
-		float g = exp(-max(ym - L.dimTint.y, 0.0) / 30.0);
-		Sc = S * (0.8 + 0.4 * n) + lava * (0.065 * g); // less lava glow in the haze: less of an orange wash over the lava sea
+	if (stormFog) {
+		// (End storm) World-space march of the storm medium from the camera to the surface: the same cyclone cloud field as
+		// shadeEndVoidVolume (height band, noise-displaced eye, billows). Before this a single endpoint sample multiplied by
+		// the camera distance drew the fog as a radial shell that followed the player; integrating density *along the ray*
+		// makes the banks world-fixed: flying into one thickens the fog around the camera, flying out thins it.
+		const int steps = 4;
+		float ds = d / float(steps);
+		float tau = 0.0;
+		float tClock = L.clock2.x;
+		float stormK = 0.075 * L.endFx.y; // extinction per block at full cloud density (same palette/scale as the sky)
+		float3 p = eyeW + wp * (0.5 / float(steps));
+		float3 dp = wp / float(steps);
+		float lastN = 0.5;
+		for (int i = 0; i < steps; ++i) {
+			float rXZ = length(p.xz);
+			float2 nq2 = shadeDimsNoise3d2(n3, p * (1.0 / 56.0) + float3(tClock * 0.030, -tClock * 0.045, -tClock * 0.020));
+			float funnelR = shadeEndFunnelR(p.y);
+			float ring = rXZ < 28.0 ? 0.0 : smoothstep(funnelR - 28.0, funnelR + 28.0, rXZ + (nq2.y - 0.5) * 44.0);
+			ring *= smoothstep(36.0, 62.0, rXZ);
+			float slab = shadeDimsSlab(p.y, 0.0, 1000.0, 100.0);
+			float core = smoothstep(0.36, 0.68, nq2.x);
+			float floorD = 0.16;
+			float wall = 1.0 + 0.8 * smoothstep(70.0, 160.0, rXZ);
+			float dens = slab * ring * (floorD + (1.0 - floorD) * core) * wall;
+			tau += (sigma + stormK * dens) * ds;
+			lastN = nq2.x;
+			p += dp;
+		}
+		if (glowT) *glowT = T;
+		T = exp(-tau);
+		float layer = smoothstep(0.0, 35.0, pw.y) * (1.0 - smoothstep(70.0, 100.0, pw.y));
+		float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), L.endFx.y);
+		float3 baseSc = S + lit * (S.g * layer * (0.7 + 0.6 * lastN));
+		// Slate in-scatter matched to the storm void and sky palette (about sRGB 90-120 at the End exposure), lit cold
+		// cyan-white by the End flash: dark blue-grey banks instead of a bright veil.
+		float3 storm = float3(0.095, 0.110, 0.155);
+		if (L.flash.w > 0.0) {
+			float phase = 0.40 + 0.60 * saturate(dot(v, normalize(L.flash.xyz)) * 0.5 + 0.5);
+			storm += float3(0.65, 0.78, 0.95) * (L.flash.w * 0.65 * phase * (0.45 + 0.55 * layer));
+		}
+		Sc = mix(baseSc, storm, saturate(L.endFx.y * 0.80));
 	} else {
-		float layer = smoothstep(0.0, 35.0, mid.y) * (1.0 - smoothstep(70.0, 100.0, mid.y));
-		float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), saturate(L.endFx.y));
-		Sc += lit * (S.g * layer * (0.7 + 0.6 * n));
-		if (L.endFx.y > 0.0) Sc *= mix(1.0, 0.3, (1.0 - smoothstep(0.0, 34.0, mid.y)) * saturate(L.endFx.y));
+		float tau = sigma * d;
+		if (!nether && L.endFx.y > 0.0) {
+			float outside = max(6.0 - mid.y, max(mid.y - 58.0, 0.0));
+			tau *= 1.0 + L.endFx.y * 1.5 * exp(-outside / 42.0);
+		}
+		float n = shadeDimsNoise(mw, mid.xz * (1.0 / 40.0) + float2(mid.y * (1.0 / 70.0), 0.0) + L.clock2.x * float2(0.004, 0.0017));
+		if (nether) tau += sigma * 1.0 * shadeLayerDepth(yc, v.y, d, L.dimTint.y + 6.0, 16.0);
+		tau *= 0.6 + 0.8 * n;
+		if (glowT) *glowT = T;
+		T = exp(-tau);
+		if (nether) {
+			float ym = yc + wp.y * 0.5;
+			float g = exp(-max(ym - L.dimTint.y, 0.0) / 30.0);
+			Sc = S * (0.8 + 0.4 * n) + lava * (0.065 * g); // less lava glow in the haze: less of an orange wash over the lava sea
+		} else {
+			// Light around island height. Only the scattered colour changes, so both depth layers keep the same T.
+			float layer = smoothstep(0.0, 35.0, pw.y) * (1.0 - smoothstep(70.0, 100.0, pw.y));
+			// (endFog) violet, from the palette's own fog colour, instead of the old cool blue: the End's distances fade into the
+			// dimension, not into the sky. 0 keeps the blue.
+			float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), saturate(L.endFx.y));
+			Sc += lit * (S.g * layer * (0.7 + 0.6 * n));
+			if (L.endFx.y > 0.0) Sc *= mix(1.0, 0.3, (1.0 - smoothstep(0.0, 34.0, mid.y)) * saturate(L.endFx.y));
+		}
 	}
 	float3 o = c * T + Sc * ex * (1.0 - T);
 	if (border && L.dimTint.z > 0.0) {

@@ -28,8 +28,9 @@ public class LookLamps {
 		GiLampLight t = GiLampLight.parse(Files.readString(Path.of(a[0])));
 		float[] torch = {3.8f, 1.62f, .38f};
 		// ColorLights.EMITTER_COLORS (the trace's colours without the switch: palettes normalised to their peak channel)
-		float[][] palette = {{1f, 1.62f / 3.8f, .38f / 3.8f}, {.110f, .760f, 1f}, {1f, .120f, .060f}, {.560f, 1f, .340f}, {.680f, .420f, 1f}, {.535f, 1f, .470f},
+		float[][] palette = {{1f, 1.62f / 3.8f, .38f / 3.8f}, {.110f, .760f, 1f}, {1f, .120f, .060f}, {.560f, 1f, .340f}, {.620f, .260f, 1f}, {.535f, 1f, .470f},
 			{1f, .608f, .896f}, {.631f, .841f, 1f}};
+		// (the purple class: the nether portal, the End's portal, gateway and rods, crying obsidian, amethyst: ColorLights.sourceOf)
 		String[] names = {"torch-coloured (0)", "soul (1)", "redstone (2)", "copper (3)", "purple (4)", "verdant froglight (5)",
 			"pearlescent froglight (6)", "sea lantern, conduit (7)"};
 		int[] levels = {14, 10, 7, 14, 11, 15, 15, 15};

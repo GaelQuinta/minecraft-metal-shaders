@@ -74,7 +74,9 @@ public final class ShadeDims {
 
 	// tuning (luminance after exposure E_REF: what a white surface / the fog shows)
 	static final float NETHER_AMBIENT = 0.26f, NETHER_FOG_GAIN = 3.0f, NETHER_LAVA_UP = 0.55f, NETHER_LAVA_Y = 31f, NETHER_SIGMA = 1.2f;
-	static final float END_KEY = 0.72f, END_AMBIENT = 0.135f, END_FOG = 0.05f, END_FOG_SIGMA = 0.0045f;
+	// (Bliss-style End storm, 2026-12-31) The base haze stays at 0.0045 so the island's eye is readable even at high user.endFog;
+	// the thick storm wall is the radial band in shadeDimsFog (x8 outside the eye) plus the endVoid volume.
+	static final float END_KEY = 0.72f, END_AMBIENT = 0.135f, END_FOG = 0.042f, END_FOG_SIGMA = 0.0045f;
 	static final float END_ELEVATION = 55f, END_AZIMUTH = 30f;
 
 	private static final float[] netherW = {1f, 0f, 0f, 0f, 0f};
@@ -82,6 +84,15 @@ public final class ShadeDims {
 	/** (1.1) mcopt.shade.user.auroraBrightness this frame (1 = as released, 0..3): on NIGHT.z and the aurora's green in the ambient. */
 	private static float auroraGain = 1f;
 	private static final Vector3f flashDir = new Vector3f(0, 1, 0);
+	// (mcopt.shade.endStorm.flashes) Procedural End storm flashes: a scheduled event has 2-3 sharp pulses over ~0.7 s and a
+	// random direction above the horizon; they add to / override the vanilla End flash while the End storm is on.
+	private static float stormFlash, stormPeak;
+	private static double stormClock, stormNext, stormEventStart;
+	private static final double[] stormPulseAt = new double[3];
+	private static final float[] stormPulseW = new float[3];
+	private static final Vector3f stormDir = new Vector3f(0, 1, 0);
+	private static final java.util.Random STORM_RNG = new java.util.Random(0x5EEDC0DEL);
+	private static boolean stormActive;
 	private static int sampleTick;
 	private static int lastDim = -1;
 	/** Vanilla's environmental fog end in this dimension (before DimsFogMixin pushed it away). */
@@ -90,6 +101,8 @@ public final class ShadeDims {
 	private static boolean dimsLit;
 	private static boolean entitiesLit;
 	private static final float[] endLight = endDirection();
+	/** This frame's End key light direction: the storm's overhead plasma while inside, else {@link #endLight}. */
+	private static final float[] lightNow = endLight.clone();
 
 	private ShadeDims() {
 	}
@@ -97,6 +110,11 @@ public final class ShadeDims {
 	/** The End key light's direction (unit, toward the light); the shadow pass draws its map from it. */
 	public static float[] endLight() {
 		return endLight;
+	}
+
+	/** (mcopt.shade.endStorm) This frame's End key light: overhead inside the storm, the fixed galaxy key above it. */
+	public static float[] endLightNow() {
+		return lightNow;
 	}
 
 	private static float[] endDirection() {
@@ -198,8 +216,17 @@ public final class ShadeDims {
 	public static void update(ShadeFrame f, ClientLevel level, SkyRenderState sky, BlockPos camera, float dt, boolean snap) {
 		boolean changed = lastDim != f.dimension;
 		lastDim = f.dimension;
-		if (changed) bossFogWeight = 0f;
+		if (changed) {
+			bossFogWeight = 0f;
+			// reset the storm's flash schedule when the dimension changes
+			stormActive = false;
+			stormFlash = 0f;
+			stormClock = 0.0;
+			stormNext = 0.0;
+			flash = 0f;
+		}
 		float k = snap || changed ? 1f : 1f - (float) Math.exp(-Math.max(dt, 0f) / 3f);
+		if (f.dimension != ShadeFrame.DIM_END) System.arraycopy(endLight, 0, lightNow, 0, 3);
 		dimsLit = on() && (f.dimension == ShadeFrame.DIM_NETHER || f.dimension == ShadeFrame.DIM_END);
 		// (1.1) mcopt.shade.endShadows live
 		endDropsBlob = dimsLit && f.dimension == ShadeFrame.DIM_END && DimsConfig.endShadows() && !"false".equals(System.getProperty("mcopt.shade.dims.endBlob"));
@@ -208,11 +235,20 @@ public final class ShadeDims {
 			overworld(f, level, camera, dt, snap || changed);
 			// M3.3: the reduced-resolution aurora pass this frame (mcopt.shade.aurora.half); (1.1) by the strength as packed
 			ShadeAurora.decide(aurora * auroraGain);
+			ShadeEndVoid.off();
+			stormInside = 0f;
 			return;
 		}
 		aurora = 0f;
 		ShadeAurora.off();
-		if (!dimsLit) return;
+		if (!dimsLit) {
+			ShadeEndVoid.off();
+			stormInside = 0f;
+			System.arraycopy(endLight, 0, lightNow, 0, 3);
+			return;
+		}
+		if (f.dimension == ShadeFrame.DIM_END) ShadeEndVoid.decide(f); else ShadeEndVoid.off();
+		if (f.dimension == ShadeFrame.DIM_NETHER) stormInside = 0f;
 		fogEnd += (Math.max(vanillaFogEnd, 8f) - fogEnd) * k;
 		if (f.fogType == ShadeFrame.FOG_AIR && replaceAirFog(f.fogEnvEnd,
 			Minecraft.getInstance().gameRenderer.gameRenderState().levelRenderState.cameraRenderState.entityRenderState.doesMobEffectBlockSky)) {
@@ -274,6 +310,8 @@ public final class ShadeDims {
 	private static float fogDensity;
 	private static boolean bossFog;
 	private static float bossFogWeight;
+	/** (mcopt.shade.endStorm) 1 inside the End storm (below its ceiling), 0 above it; written into ShadeLook.endStorm by pack. */
+	private static float stormInside;
 
 	private static void end(ShadeFrame f, SkyRenderState sky, float k, float dt) {
 		float[] key = srgbLin(0xC7B8FF);
@@ -283,23 +321,65 @@ public final class ShadeDims {
 		// (1.1) the player's End light (mcopt.shade.user.endLight, live; 1 = as released): the key light and the ambient
 		float light = DimsConfig.user("mcopt.shade.user.endLight");
 		scale(key, END_KEY * light / E_REF);
-		copy3(key, f.sky.light);
-		f.sky.sunLight = true;
-		System.arraycopy(endLight, 0, f.sky.lightDir, 0, 3);
 		float[] amb = srgbLin(0xB4A1E0);
 		float ambientY = END_AMBIENT * light / E_REF;
 		setLuma(amb, ambientY);
-		copy3(amb, f.sky.ambientSky);
 		float[] ground = amb.clone();
 		scale(ground, 0.55f);
-		copy3(ground, f.sky.ambientGround);
 		// Warm bounce from the island contributes 12% of the side light at the same luminance.
 		float[] side = srgbLin(0xFFE1B8);
 		setLuma(side, ambientY);
 		for (int c = 0; c < 3; c++) side[c] = 0.8f * (0.88f * amb[c] + 0.12f * side[c]);
+		// (mcopt.shade.endStorm) While the camera is inside the storm, the key light and ambient come chiefly from a blue
+		// plasma glow above the storm top instead of the ivory/lavender galaxy key (and its warm island bounce, which made
+		// the storm-lit End read warm); above the ceiling (y ~110-160) they blend back to the normal End key light so
+		// exiting the storm returns the galaxy/black-hole look.
+		boolean stormLook = Live.f("mcopt.shade.endVoid", 1f, 0f, 2f) > 0f && Live.f("mcopt.shade.dims.endFog", 1f, 0f, 2f) > 0f;
+		float camY = (float) f.cameraY;
+		stormInside = stormLook ? 1f - smooth(110f, 160f, camY) : 0f;
+		if (stormInside > 0f) {
+			float s = stormInside;
+			// Blue-slate plasma: chosen so blue dominates red and green after the yellow end-stone albedo (~0.72, 0.75, 0.35
+			// linear) multiplies it, cooling the stone to grey-blue instead of reading green (0.42, 0.55, 0.78 gave a green
+			// cast on end stone) or warm/yellow. Desaturated enough to read as plasma, not neon.
+			float[] plasmaKey = {0.36f, 0.44f, 0.95f};
+			setLuma(plasmaKey, END_KEY * light / E_REF);
+			float[] plasmaAmb = {0.34f, 0.42f, 0.92f};
+			setLuma(plasmaAmb, ambientY * 1.05f);
+			float[] plasmaGround = plasmaAmb.clone();
+			scale(plasmaGround, 0.62f);
+			float[] plasmaSide = plasmaAmb.clone();
+			scale(plasmaSide, 0.85f);
+			for (int c = 0; c < 3; c++) {
+				key[c] += (plasmaKey[c] - key[c]) * s;
+				amb[c] += (plasmaAmb[c] - amb[c]) * s;
+				ground[c] += (plasmaGround[c] - ground[c]) * s;
+				side[c] += (plasmaSide[c] - side[c]) * s;
+			}
+		}
+		copy3(key, f.sky.light);
+		f.sky.sunLight = true;
+		// Direction switches once, near the storm ceiling's midpoint: the shadow map's far cascade is cached for a fixed
+		// direction, and the colour blend already hides the switch. Inside the storm the plasma comes from overhead (a few
+		// degrees off the vertical along the galaxy key's azimuth).
+		if (stormInside > 0.5f) {
+			float px = endLight[0] * 0.18f, py = 1.0f, pz = endLight[2] * 0.18f;
+			float pl = (float) Math.sqrt(px * px + py * py + pz * pz);
+			f.sky.lightDir[0] = px / pl;
+			f.sky.lightDir[1] = py / pl;
+			f.sky.lightDir[2] = pz / pl;
+		} else {
+			System.arraycopy(endLight, 0, f.sky.lightDir, 0, 3);
+		}
+		System.arraycopy(f.sky.lightDir, 0, lightNow, 0, 3);
+		copy3(amb, f.sky.ambientSky);
+		copy3(ground, f.sky.ambientGround);
 		copy3(side, f.sky.ambientToward);
 		copy3(side, f.sky.ambientAway);
-		float[] fog = srgbLin(0x1A1030);
+		// The air's own colour: a deep violet (red three fifths of the blue in linear, green down to an eighth), so the
+		// distances fade into the dimension rather than into the sky's indigo. END_FOG keeps it a dark violet: the haze is
+		// well under the lit stone's luminance (END_FOG vs E_REF, the reference the islands read pale lilac-white at).
+		float[] fog = srgbLin(0x2A0F38);
 		setLuma(fog, END_FOG / E_REF);
 		// Deepen the island haze only with the layered End fog. Above 100% only its density increases.
 		float layers = Live.f("mcopt.shade.dims.endFog", 0f, 0f, 1f);
@@ -328,12 +408,60 @@ public final class ShadeDims {
 		bossFog = Minecraft.getInstance().gui.hud.getBossOverlay().shouldCreateWorldFog();
 		bossFogWeight += ((bossFog ? 1f : 0f) - bossFogWeight) * (1f - (float) Math.exp(-Math.max(dt, 0f) / 1.5f));
 		fogDensity = END_FOG_SIGMA * DimsConfig.user("mcopt.shade.user.endFog") * (1f + 0.5f * bossFogWeight);
-		// the End flash (26.x): direction from the sky state's angles, as SkyRenderer places its sprite
+		// the End flash (26.x): direction from the sky state's angles, as SkyRenderer places its sprite; plus
+		// (mcopt.shade.endStorm.flashes, live default true) procedural storm lightning flashes while the End storm is on
+		boolean stormOn = Live.b("mcopt.shade.endStorm.flashes", true)
+			&& Live.f("mcopt.shade.endVoid", 1f, 0f, 2f) > 0f && Live.f("mcopt.shade.dims.endFog", 1f, 0f, 2f) > 0f;
+		stormFlash = 0f;
+		if (stormOn) {
+			double step = Math.min(Math.max(dt, 0f), 0.1f);
+			if (!stormActive) {
+				stormActive = true;
+				stormClock = 0.0;
+				stormNext = 0.8 + STORM_RNG.nextDouble() * 2.0; // first flash within ~3 s of entering
+				stormEventStart = -10.0;
+			}
+			stormClock += step;
+			if (stormClock >= stormNext) {
+				double az = STORM_RNG.nextDouble() * Math.PI * 2.0;
+				double el = Math.toRadians(8.0 + STORM_RNG.nextDouble() * 55.0); // above the horizon, over the storm wall
+				stormDir.set((float) (Math.cos(el) * Math.sin(az)), (float) Math.sin(el), (float) (Math.cos(el) * Math.cos(az))).normalize();
+				stormPeak = 0.7f + STORM_RNG.nextFloat() * 0.8f;
+				stormEventStart = stormClock;
+				stormPulseAt[0] = 0.0;
+				stormPulseAt[1] = 0.06 + STORM_RNG.nextDouble() * 0.05;
+				stormPulseAt[2] = 0.14 + STORM_RNG.nextDouble() * 0.09;
+				stormPulseW[0] = 1.0f;
+				stormPulseW[1] = 0.55f + STORM_RNG.nextFloat() * 0.30f;
+				stormPulseW[2] = 0.30f + STORM_RNG.nextFloat() * 0.25f;
+				stormNext = stormClock + 2.8 + STORM_RNG.nextDouble() * 4.5; // next event start, 2.8-7.3 s later
+			}
+			double e = stormClock - stormEventStart;
+			if (e >= 0.0 && e < 0.75) {
+				for (int i = 0; i < 3; i++) {
+					double p = e - stormPulseAt[i];
+					if (p < 0.0) continue;
+					float shape = p < 0.025 ? (float) (p / 0.025) : (float) Math.exp(-(p - 0.025) / 0.085);
+					stormFlash = Math.max(stormFlash, stormPulseW[i] * shape * stormPeak);
+				}
+			}
+		} else {
+			stormActive = false;
+		}
 		float target = sky.endFlashIntensity;
-		flash += (target - flash) * Math.min(1f, k * 6f);
+		boolean stormHit = stormOn && stormFlash > target;
+		if (stormHit) target = stormFlash;
+		// fast attack, ~0.1 s decay for the storms; the vanilla flash keeps its slower smoothing
+		float rate = target > flash ? 1f - (float) Math.exp(-Math.max(dt, 0f) * (stormHit ? 55f : 18f))
+			: 1f - (float) Math.exp(-Math.max(dt, 0f) * 10f);
+		flash += (target - flash) * rate;
 		if (target > 1e-4f) {
-			Matrix3f m = new Matrix3f().rotateY((float) Math.toRadians(180f - sky.endFlashYAngle)).rotateX((float) Math.toRadians(-90f - sky.endFlashXAngle));
-			m.transform(new Vector3f(0, 1, 0), flashDir).normalize();
+			if (stormHit) {
+				flashDir.set(stormDir);
+			} else {
+				Matrix3f m = new Matrix3f().rotateY((float) Math.toRadians(180f - sky.endFlashYAngle)).rotateX((float) Math.toRadians(-90f - sky.endFlashXAngle));
+				m.transform(new Vector3f(0, 1, 0), flashDir).normalize();
+			}
 		}
 	}
 
@@ -393,9 +521,11 @@ public final class ShadeDims {
 		if (DimsConfig.media()) features |= FEATURE_MEDIA; // (1.1) live
 		if (on && DimsConfig.netherShimmer()) features |= FEATURE_SHIMMER; // (1.1) live
 		L.putInt(ShadeLook.TIER + 4, features);
+		L.putFloat(ShadeLook.END_FX + 12, stormInside); // (mcopt.shade.endStorm) endFx.w: 1 inside the End storm, 0 above it
 		L.putFloat(ShadeLook.NIGHT + 8, aurora * auroraGain); // (1.1) x mcopt.shade.user.auroraBrightness (emission: linear in it)
 		// M3.3: dimTint.w = kind + 4 x these bits (shade_dims.metal SHADE_DIMS_*), live per frame
-		int dimBits = (!"false".equals(System.getProperty("mcopt.shade.dims.motes")) ? 1 : 0) | (ShadeAurora.active() ? 2 : 0);
+		int dimBits = (!"false".equals(System.getProperty("mcopt.shade.dims.motes")) ? 1 : 0) | (ShadeAurora.active() ? 2 : 0)
+			| (ShadeEndVoid.active() ? 8 : 0); // bit 8: SHADE_DIMS_END_VOID, the sky reads ShadeResources.endVoid
 		// pack runs even when skydims is off or both dims and aurora skipped update. Match the effective frame
 		// dimension (including DIM_VANILLA fallback) and the exact per-pixel lighting decision the GPU receives.
 		boolean nether = f.dimension == ShadeFrame.DIM_NETHER;

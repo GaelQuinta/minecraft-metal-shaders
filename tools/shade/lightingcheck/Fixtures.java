@@ -113,6 +113,7 @@ public class Fixtures {
             for (int mode = 0; mode < 8; mode++) {
                 for (int i = 0; i < 3; i++) {
                     if ((mode & (1 << i)) != 0) System.setProperty(keys[i], i == 2 ? "large" : "1");
+                    else if (i < 2) System.setProperty(keys[i], "0"); // galaxies/storm default on in this branch: 0 is off
                     else System.clearProperty(keys[i]);
                 }
                 if (mode == 1) {
@@ -124,7 +125,7 @@ public class Fixtures {
                 ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
                 int e = ShadeFrame.SIZE + ShadeLook.END_FX, s = ShadeFrame.SIZE + ShadeLook.SURFACE_FX;
                 check(b.getFloat(e) == (mode & 1) && b.getFloat(e + 8) == ((mode >> 1) & 1), "galaxies and void independent");
-                check(b.getFloat(e + 4) == (mode == 0 ? 0f : 2f), "layered fog default and upper limit");
+                check(b.getFloat(e + 4) == (mode == 0 ? 1f : 2f), "layered fog default and upper limit");
                 check(b.getFloat(s) == 0 && b.getFloat(s + 4) == (mode == 0 ? 0f : 1.5f)
                     && b.getFloat(s + 8) == (mode == 0 ? 0f : 0.5f), "surface controls independent");
                 // Stand in for the game's End palette, key light and camera at island height.

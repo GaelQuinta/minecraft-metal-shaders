@@ -1110,7 +1110,7 @@ public final class ShadeOptions {
 			pct(U + "endSky", "Cielo del End", "End sky", "Brillo del cielo del End.", "How bright the End's sky is.", 0, 300, 100),
 			pct("mcopt.shade.endGalaxies", "Galaxias del End", "End galaxies",
 				"Brillo de dos galaxias que giran lentamente en el cielo del End.",
-				"Brightness of two slowly turning galaxies in the End sky.", 0, 200, 0),
+				"Brightness of two slowly turning galaxies in the End sky.", 0, 200, 100),
 			choice("mcopt.shade.blackHole", "Agujero negro", "Black hole",
 				"La estrella oscura del End se vuelve un agujero negro, con su disco de acreción y la luz que curva.",
 				"The End's dark star becomes a black hole, with its accretion disk and the light it bends.", new String[] {"off", "small", "large"},
@@ -1128,12 +1128,18 @@ public final class ShadeOptions {
 			toggle("mcopt.shade.netherShimmer", "Calor sobre la lava", "Heat shimmer", "El aire caliente ondula a lo lejos.", "Hot air shimmers in the distance.", () -> ShadeSettings.menuTier() >= 2),
 			h("End", "End"),
 			pct(U + "endFog", "Niebla del End", "End fog", "Qué tan espesa es la niebla del End.", "How thick the End's fog is.", 0, 300, 100),
-			pct("mcopt.shade.dims.endFog", "Niebla en capas", "Layered fog",
-				"Densifica la niebla violeta a la altura de las islas y la oscurece por debajo.",
-				"Thickens the violet fog at island height and darkens it below.", 0, 200, 0),
-			pct("mcopt.shade.endVoid", "Vacío del End", "End void",
-				"Llena el vacío bajo las islas con bancos de niebla. Mirar hacia abajo puede costar unos 7 ms por cuadro en 4K.",
-				"Fills the void below the islands with rolling fog. Looking down can cost about 7 ms per frame at 4K.", 0, 200, 0));
+			pct("mcopt.shade.dims.endFog", "Aire del End", "End void air",
+				"El aire del End en capas: morado oscuro a la altura de las islas y apagado por debajo, para que el vacío tenga "
+					+ "profundidad. 0 = el aire liso de antes.",
+				"The End's air in layers: dark purple at island height, fading below them, so the void reads deep. "
+					+ "0 = the flat air of before.",
+				0, 200, 100),
+			pct("mcopt.shade.endVoid", "Tormenta del End", "End storm",
+				"La tormenta del End: nubes y jirones de gris pizarra e índigo que giran alrededor de la isla principal, cubren "
+					+ "los pilares y disuelven las islas lejanas. Cuesta unos 6 ms de la pasada del cielo a 4K. 0 = sin ella.",
+				"The End's storm: slate and indigo clouds and wisps swirling around the main island, wrapping the pillars and "
+					+ "dissolving the outer islands. Costs about 6 ms of the sky pass at 4K. 0 = none.",
+				0, 200, 100));
 
 		page("Rendimiento", "Performance", "Resolución dinámica, FPS objetivo, calidad de reflejos y compatibilidad.",
 			"Dynamic resolution, target FPS, reflection quality and compatibility.",

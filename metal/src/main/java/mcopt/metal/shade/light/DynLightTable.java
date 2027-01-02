@@ -55,7 +55,7 @@ public final class DynLightTable {
 	static final float[] BERRY = {0.90f, 1.32f, 1.87f};
 	static final float[] TEAL = {0.19f, 1.14f, 4.49f};
 	static final float[] COPPER = {0.34f, 1.43f, 2.08f};
-	static final float[] VIOLET = {0.69f, 1.00f, 10.15f};
+	static final float[] VIOLET = {1.02f, 1.00f, 16.40f};
 	static final float[] WHITE = {0.74f, 1.66f, 6.73f};
 	static final float[] BLAZE = {1.01f, 1.40f, 1.87f};
 	static final float[] MAGMA = {1.05f, 0.79f, 0.93f};

@@ -209,7 +209,7 @@ public final class ShadePost {
 	private static boolean fullHdrFailed;
 	private static int xdrFormat;
 	// M3: the final pass with dimension fog, shimmer and camera media, plus the End's separate HDR sky pass.
-	private static long psoFinalDims, psoFinalXdrDims, psoEndSky;
+	private static long psoFinalDims, psoFinalXdrDims, psoEndSky, psoEndVoid, psoEndVoidBlur;
 	private static long psoMotion, motionTarget;
 	private static int motionW, motionH, motionFormat;
 	private static boolean motionFailed;
@@ -354,7 +354,17 @@ public final class ShadePost {
 			psoFinalLean4 = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_lean4", ShadeRender.RGBA8, 0);
 			boolean dimsVariant = mcopt.metal.shade.dims.DimsConfig.DIMS || mcopt.metal.shade.dims.DimsConfig.MEDIA;
 			if (dimsVariant) psoFinalDims = ShadeRender.pipeline(library, "shade_fs_vs", "shade_final_dims", ShadeRender.RGBA8, 0);
-			if (mcopt.metal.shade.dims.DimsConfig.DIMS) psoEndSky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", ShadeConfig.HDR_FORMAT, 0);
+			if (mcopt.metal.shade.dims.DimsConfig.DIMS) {
+				psoEndSky = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_sky", ShadeConfig.HDR_FORMAT, 0);
+				// (mcopt.shade.endVoid) the End void's half-resolution march pass (ShadeEndVoid); failure falls back to the inline march
+				try {
+					psoEndVoid = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_void_volume", ShadeRender.RGBA16F, 0);
+					psoEndVoidBlur = ShadeRender.pipeline(library, "shade_fs_vs", "shade_end_void_blur", ShadeRender.RGBA16F, 0);
+				} catch (RuntimeException e) {
+					psoEndVoid = psoEndVoidBlur = 0;
+					System.out.println("[mcopt] shade: End void pass unavailable, the sky pass marches it inline: " + e);
+				}
+			}
 			if (mcopt.metal.shade.dims.ShadeXdr.active()) {
 				psoFinalXdr = mcopt.metal.shade.dims.ShadeXdr.pipeline2(ShadeBindings.ctx(), library, "shade_fs_vs", "shade_final_xdr", ShadeRender.RGBA8,
 					ShadeRender.RG11B10F);
@@ -398,6 +408,16 @@ public final class ShadePost {
 	/** Whether the HDR path is live (set up and not failed); shaded pipelines then must be the HDR variants. */
 	public static boolean active() {
 		return initialized && !failed;
+	}
+
+	/** (mcopt.shade.endVoid) The End void half-resolution march pipeline (0 when dims is off or it failed). */
+	public static long endVoidPipeline() {
+		return psoEndVoid;
+	}
+
+	/** (mcopt.shade.endStorm) The separable denoise blur for the End void buffer (0 when dims is off or it failed). */
+	public static long endVoidBlurPipeline() {
+		return psoEndVoidBlur;
 	}
 
 	/**
@@ -938,7 +958,8 @@ public final class ShadePost {
 		// ShadePixelGi.begin has now decided whether the resolve will replace raster ambient. A traced
 		// frame drops the entire history, even outside the traced volume. The GI stage also has no reader.
 		boolean traced = ShadeExperimental.PTGI && ShadePixelGi.active();
-		ShadeAo.begin(reader && !traced && world && worldDepth != null, prevWritten, width, height, ShadeFrameUpdater.FRAME);
+		boolean active = reader && !traced && world && worldDepth != null;
+		ShadeAo.begin(active, prevWritten, width, height, ShadeFrameUpdater.FRAME);
 	}
 
 	public static void dhOpaqueDraw() {

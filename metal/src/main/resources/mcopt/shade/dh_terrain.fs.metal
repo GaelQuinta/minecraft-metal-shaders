@@ -638,7 +638,7 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 	float3 c = min(max(radiance, 0.0) * ex, 60000.0);
 	// (FT2.8, audit idx 101) the Nether's / End's medium on the LODs too (the final pass gives it to the near terrain from the main
 	// depth, which holds no LODs): sharp unhazed LOD terrain stood behind a wall of smoke at the render distance
-	if (!overworld) c = shadeDimsFog(c, p, true, sf, sl, ex, false, sr.milkyWay, false);
+	if (!overworld) c = shadeDimsFog(c, p, true, sf, sl, ex, false, sr.milkyWay, sr.endNoise3d, false);
 	// the game's own fog (under water, in lava / powder snow, blindness; outside the overworld) over the environmental range
 	float a = sf.fogColor.a * saturate((d - sf.fogRange.x) / max(sf.fogRange.y - sf.fogRange.x, 1.0));
 	if (a > 0.0) {

@@ -912,8 +912,8 @@ public final class ShadeLook {
 		// ShadeAo.begin publishes x after validating the previous frame. Clear it on every ring slot reuse.
 		put4(b, SURFACE_FX, 0f, Live.f("mcopt.shade.snowGlow", 0f, 0f, 3f), Live.f("mcopt.shade.entityRim", 0f, 0f, 2f), 0f);
 		if (f.dimension == ShadeFrame.DIM_END) {
-			put4(b, END_FX, Live.f("mcopt.shade.endGalaxies", 0f, 0f, 2f), Live.f("mcopt.shade.dims.endFog", 0f, 0f, 2f),
-				Live.f("mcopt.shade.endVoid", 0f, 0f, 2f), 0f);
+			put4(b, END_FX, Live.f("mcopt.shade.endGalaxies", 1f, 0f, 2f), Live.f("mcopt.shade.dims.endFog", 1f, 0f, 2f),
+				Live.f("mcopt.shade.endVoid", 1f, 0f, 2f), 0f); // w: stormInside (ShadeDims.pack)
 		} else put4(b, END_FX, 0f, 0f, 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the

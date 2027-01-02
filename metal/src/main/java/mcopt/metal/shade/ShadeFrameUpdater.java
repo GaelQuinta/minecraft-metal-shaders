@@ -28,6 +28,7 @@ import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
@@ -65,6 +66,21 @@ public final class ShadeFrameUpdater {
 	/** The art layer of the frame being packed (tools and modules: its CPU display transform and inverse). */
 	public static ShadeLook look() {
 		return LOOK;
+	}
+
+	/**
+	 * This frame's skybox. SkyRenderState.skybox is filled by SkyRenderer.extractRenderState, which LevelExtractor skips while
+	 * LevelRenderer.skyRenderer is null; that object is built lazily by the sky pass. In the End's dragon fight the game skips
+	 * the sky pass (BossOverlay.shouldCreateWorldFog), so the skybox stayed NONE and the End was taken for the Nether (orange
+	 * palette). When the extraction did not run, the level's own dimension is authoritative.
+	 */
+	public static DimensionType.Skybox skybox(SkyRenderState sky, ClientLevel level) {
+		DimensionType.Skybox box = sky.skybox;
+		if (box == DimensionType.Skybox.NONE && level != null) {
+			if (level.dimension() == Level.OVERWORLD) box = DimensionType.Skybox.OVERWORLD;
+			else if (level.dimension() == Level.END) box = DimensionType.Skybox.END;
+		}
+		return box;
 	}
 
 	/** 1 / 0: mcopt.shade.fireflies as the chunks were last meshed with it (ShadeFireflies.ownLight); -1 not seen yet. */
@@ -204,8 +220,9 @@ public final class ShadeFrameUpdater {
 		}
 
 		// sky, dimension
-		f.dimension = sky.skybox == DimensionType.Skybox.OVERWORLD ? ShadeFrame.DIM_OVERWORLD
-			: sky.skybox == DimensionType.Skybox.END ? ShadeFrame.DIM_END : ShadeFrame.DIM_NETHER;
+		DimensionType.Skybox box = skybox(sky, level);
+		f.dimension = box == DimensionType.Skybox.OVERWORLD ? ShadeFrame.DIM_OVERWORLD
+			: box == DimensionType.Skybox.END ? ShadeFrame.DIM_END : ShadeFrame.DIM_NETHER;
 		if (f.dimension == ShadeFrame.DIM_OVERWORLD) {
 			// SkyRenderer: RotY(-90) * RotX(angle) * (0, 1, 0); (1.2.7) the angles through SunClock (no once-a-second step back)
 			double sunAngle = SunClock.angle(sky.sunAngle, 0);
@@ -399,8 +416,10 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
 		ShadeDiag.frame(); // (1.2.5) a latest.log line a minute: hitches, GC, thermal state
 		ShadeBindings.publish();
+		ShadeRender.resource(23, ShadeRender.stormNoise()); // (mcopt.shade.endStorm) the storm's 3D noise (ShadeResources 23)
 		ShadeBindings.renderSkyLut(enc);
 		mcopt.metal.shade.dims.ShadeAurora.render(enc); // M3.3 (dims): the reduced-resolution aurora the sky pass reads
+		mcopt.metal.shade.dims.ShadeEndVoid.render(enc, f); // (mcopt.shade.endVoid) the End void's half-resolution march
 		// M3 clouds: shadow map, march, resolve and reflection dome before the sky pass composites them (needs the LUT)
 		if (mcopt.metal.shade.clouds.ShadeClouds.ON && ShadeConfig.HDR && !ShadeBindings.fallback()) {
 			mcopt.metal.shade.clouds.ShadeClouds.update(ShadeBindings.ctx(), enc, f, ShadeBindings.currentLook());

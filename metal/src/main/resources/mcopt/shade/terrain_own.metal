@@ -433,7 +433,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		lit = max(lit + colored, 0.0); // a tint never takes away more than the light there is
 #endif
 #ifdef SHADE_DYNLIGHT
-		lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
+		lit += shadeStormDynamic(sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight), sl);
 #endif
 		float4 w = shadeWater(lit, tint, shadeLumaH(half3(texel.rgb)), alpha, p, skyLight, shadow, skyLut, skyLutSmplr, sf);
 		radiance = w.rgb;
@@ -563,6 +563,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #ifdef SHADE_AO
 		colored *= float(aoLight.blockVisibility);
 #endif
+		if (dims) colored = shadeStormDynamic(colored, sl);
 		if (lichen) colored *= float(shadeCaveLichenOrdinary(blockLight));
 		else if (weak > 0.0h) colored *= float(1.0h - weak);
 		radiance = max(radiance + colored, 0.0);
@@ -598,8 +599,8 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 		}
 #endif
 #ifdef SHADE_DYNLIGHT
-		float3 dynamicLight = shadeCaveDynamicColor(skyLight, sf, sl)
-			* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight);
+		float3 dynamicLight = shadeStormDynamic(shadeCaveDynamicColor(skyLight, sf, sl)
+			* shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(materialN), thin, blockLight), sl);
 		if (any(dynamicLight > 0.0)) {
 			// a held flame on a plant as a placed one (ember); a held light of its own colour (soul torch: little red over blue) keeps the plant's
 			half3 heldAlbedo = wetAlbedo;
@@ -794,7 +795,7 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 				carried = max(carried, shadeCaveDynamicColor(skyLight, sf, sl) * hand.color.rgb
 					* (glint * dl.params.y * saturate(8.0 * sl.gradeInInv[1].w)));
 			}
-			incident += carried;
+			incident += shadeStormDynamic(carried, sl);
 #endif
 			incident *= oreFx.z;
 			float visibility = smoothstep(0.008, 0.035, max3(incident.r, incident.g, incident.b));
@@ -1832,7 +1833,7 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		wi.blockLight = blockLight;
 		wi.lightMask = n.y > 0.5h ? shadeDlMask(dl, p) : uint2(0u);
 		if (!underBelow && n.y <= 0.5h && dl.info.x > 0u)
-			wi.lit += sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight);
+			wi.lit += shadeStormDynamic(sf.ambientBlock.xyz * shadeDynamicLightsVol(dl, dlIrr, dlDir, p, float3(n), false, blockLight), sl);
 #endif
 		wi.exposure = ex;
 #ifdef MCOPT_HDR

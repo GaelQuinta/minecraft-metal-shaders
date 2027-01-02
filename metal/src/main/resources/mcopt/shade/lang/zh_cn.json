@@ -341,7 +341,6 @@
   "The glow around the moon.": "月亮周围的光晕。",
   "Blood moon": "血月",
   "On some full moon nights the moon turns red and its light colours the land.": "在某些满月之夜，月亮会变红，月光把大地染成红色。",
-  "Often": "经常",
   "Every full moon": "每个满月",
   "Shader sky": "光影天空",
   "The shader's stars and Milky Way. Off = Minecraft's stars (and its moon too, unless you set Shader moon).": "光影自带的星星和银河。关 = 使用原版的星星（月亮也一样，除非另行设置“光影月亮”）。",
@@ -462,10 +461,6 @@
   "Nether fog, layered End fog and the void beneath the islands.": "下界的雾、末地的分层雾和岛屿下方的虚空。",
   "Nether": "下界",
   "End": "末地",
-  "Layered fog": "分层雾",
-  "Thickens the violet fog at island height and darkens it below.": "在岛屿高度加厚紫雾，使岛屿下方的雾更暗。",
-  "End void": "末地虚空",
-  "Fills the void below the islands with rolling fog. Looking down can cost about 7 ms per frame at 4K.": "在岛屿下方的虚空中生成翻滚的雾。4K 分辨率下向下看时，每帧可能多耗时约 7 毫秒。",
   "Nether fog": "下界雾",
   "How thick the Nether's fog is.": "下界雾的浓度。",
   "Fog glow": "雾光",
@@ -1208,5 +1203,9 @@
   "Lava minimum": "熔岩最低亮度",
   "How bright lava's darkest crust is.": "熔岩最暗硬壳的亮度。",
   "Lava maximum": "熔岩最高亮度",
-  "How bright lava's hottest parts are.": "熔岩最热部分的亮度。"
+  "How bright lava's hottest parts are.": "熔岩最热部分的亮度。",
+  "End void air": "末地空气",
+  "The End's air in layers: dark purple at island height, fading below them, so the void reads deep. 0 = the flat air of before.": "末地的空气分层：岛屿高度是深紫色，往岛下渐渐变暗，让虚空更有纵深。0 = 保持原来的均匀空气。",
+  "End storm": "末地风暴",
+  "The End's storm: slate and indigo clouds and wisps swirling around the main island, wrapping the pillars and dissolving the outer islands. Costs about 6 ms of the sky pass at 4K. 0 = none.": "末地的风暴：石板灰与靛蓝的云团和薄絮围绕主岛旋转，包裹黑曜石柱并吞没外围岛屿。4K 下大约耗时 6 毫秒。0 = 关闭。"
 }

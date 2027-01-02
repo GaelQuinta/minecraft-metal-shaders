@@ -112,6 +112,17 @@ static inline float3 shadeCaveDynamicColor(half sky, constant ShadeFrame &f, con
 	return cave > 0.0h ? f.ambientBlock.xyz * float3(shadeCaveTorchTint(cave)) : f.ambientBlock.xyz;
 }
 
+// (mcopt.shade.endStorm) Inside the End storm the blue plasma key is the chief light: dynamic/entity lights (the elytra
+// firework's trail, the End crystals around the pillars, a held torch) are cooled and cut to a quarter, so their warm amber
+// base (SHADE_DL_WARM) cannot paint the island orange while the storm is on. endFx.w = 0 outside the storm and in every
+// other dimension: the exact old numbers.
+static inline float3 shadeStormDynamic(float3 c, constant ShadeLook &L) {
+	float storm = saturate(L.endFx.w);
+	if (storm <= 0.0) return c;
+	float y = max(dot(c, float3(0.2126, 0.7152, 0.0722)), 0.0);
+	return mix(c, float3(y) * float3(0.70, 0.84, 1.18), storm) * mix(1.0, 0.25, storm);
+}
+
 constant half SHADE_LICHEN_LIGHT = half(7.0 / 15.0);
 
 static inline bool shadeInRect(float2 uv, float4 r) {
@@ -657,6 +668,7 @@ static float3 shadeLit2(half3 albedo, half3 n, half sky, half block, half shadow
 		}
 	}
 	if (cave > 0.0h) torch = shadeCaveBlockResponse(torch, block, cave, weak, lichen, L);
+	if (L.endFx.w > 0.0) torch = half3(shadeStormDynamic(float3(torch), L));
 	half3 minimum = half(f.ambientBlock.w) * mix(half3(0.94h, 0.98h, 1.08h), half3(1.0h), g); // caves: subtle cool-neutral floor
 	if (L.user3.x > 0.0) {
 		// Use the surface's skylight, never the camera's: a bright garden seen through a doorway stays bright.

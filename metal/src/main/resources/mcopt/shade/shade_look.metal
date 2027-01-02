@@ -237,6 +237,8 @@ struct ShadeResources {
 #endif
 	texture2d<half> lensFlare;   // 20 (#170) RG11B10F the lens flare at half the output's size (shade_flare_pass), added by the final pass
 	texture3d<half> vlFroxel;    // 21 RGBA16F integrated light and transmittance (vl.metal vl_froxel)
+	texture2d<half> endVoid;     // 22 (mcopt.shade.endVoid) RGBA16F rgb in-scatter, a transmittance of the End void march
+	texture3d<half> endNoise3d;  // 23 (mcopt.shade.endVoid) 64^3 tileable 3D fbm: the End storm's world-anchored cloud density
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of
