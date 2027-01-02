@@ -81,7 +81,7 @@ struct ShadeLook {
 	float4 exposureRef;   // 1008 x reference exposure E_ref (CPU, linear), y metering share lambda, z metering key, w 1 = jump (no adaptation)
 	// (1.1) the player's settings (ShadeLook.USER0..3, the settings screen; 1 = as released unless noted)
 	float4 user0;         // 1024 x soft shadows' sun radius (rad), y vignette strength (0.12), z leaves' / plants' light through them, w glowing blocks
-	float4 user1;         // 1040 x Distant Horizons' far water reflection strength, y bit 0 its screen-space part on / off, bits 1-5 the DH seam flags (ShadeLook.dhFlags, shadeDh), z foam, w refraction
+	float4 user1;         // 1040 x Distant Horizons' far water reflection strength, y bit 0 its screen-space part on / off, bits 1-6 the DH flags and 17-22 the seam views (ShadeLook.dhFlags, shadeDh), 8-16 the star bits, z foam, w refraction
 	float4 user2;         // 1056 x the sun's glint on water, y beacon radiance multiplier, z (cand. 6) Distant Horizons' sea swell, w its mirrored share
 	float4 user3;         // 1072 x Natural lighting daylight strength 0..2 (0 = Current, 1 = original Natural), y signed normal strength (negative flips Y), z specular, w emission (0 without PBR)
 	float4 user4;         // 1088 (1.2.9) x 1 = the haze and mist over the sky too, up to the border fog's radius (mcopt.shade.skyHaze; shade_post.metal shadeHazeSkyEnd), y > 0 = Minecraft's own sun texture instead of the sky's disc, at this HDR gain (issue #67, mcopt.shade.sun=false, mcopt.shade.sunTexGain; celestial.fs.metal), z the border fog's clouds behind terrain: 0 late ramp, 1 from the fog's start, 2 late only toward a low sun (mcopt.shade.clouds.fogBlend), w the mist's sunlit part's multiple-scattering gain (mcopt.shade.mistSun, 1 = before; shadeHazeInscatterFrom)
@@ -170,8 +170,23 @@ static_assert(sizeof(ShadeLook) == 1488, "Keep ShadeLook.SIZE and the probe buff
 #define SHADE_DH_COVERAGE 8
 #define SHADE_DH_FACES 16
 #define SHADE_DH_GLOW 32
+// (builds with SHADE_DH_DIAG: mcopt.shade.dh.debug 4 or more at start-up) one bit per seam view, above the star bits of
+// user1.y, and the bit that leaves the LODs drawn under the chunks for same-ray comparisons
+#define SHADE_DH_ALBEDO (1 << 16)
+#define SHADE_DH_LIT (1 << 17)
+#define SHADE_DH_FOG (1 << 18)
+#define SHADE_DH_SKY (1 << 19)
+#define SHADE_DH_RANGE (1 << 20)
+#define SHADE_DH_UNDER (1 << 21)
 static inline bool shadeDh(constant ShadeLook &L, int bit) { return ((int(L.user1.y) >> 1) & bit) != 0; }
+#ifdef SHADE_DH_DIAG
+// Grayscale sRGB codes: 15 per sky light level or 1 per block of radial distance.
+static inline float3 shadeDhProbe(constant ShadeLook &L, half sky, float3 p) {
+	return float3(min(shadeDh(L, SHADE_DH_SKY) ? float(sky) * 225.0 : length(p), 240.0) / 255.0);
+}
+#endif
 
+// ShadeLook.tier.y feature bits
 #define SHADE_FEATURE_HDR 1        // the world draws into the HDR target (shaders output pre-exposed linear radiance)
 #define SHADE_FEATURE_BLOOM 2
 #define SHADE_FEATURE_AUTO_EXPOSURE 4

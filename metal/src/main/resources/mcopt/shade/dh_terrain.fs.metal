@@ -482,6 +482,9 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 	float ex = max(sg.exposure.x, 1e-6);
 	float3 radiance;
 	half outAlpha = opacity;
+#ifdef SHADE_DH_DIAG
+	if (shadeDh(sl, SHADE_DH_SKY | SHADE_DH_RANGE)) return DH_RESULT(float4(shadeDhProbe(sl, sky, p), outAlpha));
+#endif
 	// In direct mode the far fade only asks whether alpha is positive. Between DH's opaque and
 	// translucent draws use codes 1..254 for bed heights -64..189, keeping 0 for empty pixels.
 	bool useBed = shadeDh(sl, SHADE_DH_ABSORPTION) && sl.waterShadow.y > 0.5 && overworld && sf.flags.y == 0;
@@ -492,6 +495,9 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 	if (useBed && in.color.a >= 0.99h) outAlpha = half(clamp(yWorld + 65.0, 1.0, 254.0) / 255.0);
 #endif
 	if (!overworld) {
+#ifdef SHADE_DH_DIAG
+		if (shadeDh(sl, SHADE_DH_ALBEDO)) return DH_RESULT(float4(shadeLinearToSrgbExact(float3(albedo)), outAlpha));
+#endif
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
 		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, shadeLook2Near(p, sl), p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
@@ -527,6 +533,10 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 			if (om > 0.0h) albedo = pow(max(albedo, half3(1e-4h)), half3(1.0h + 0.65h * om)) * (1.0h - 0.08h * om);
 			if (snow > 0.0h) albedo = mix(albedo, half3(0.86h, 0.88h, 0.92h), snow);
 		}
+#endif
+#ifdef SHADE_DH_DIAG
+		// Display the actual lighting input, including wetness and snow. The HDR copy inverts this sRGB as for near terrain.
+		if (shadeDh(sl, SHADE_DH_ALBEDO)) return DH_RESULT(float4(shadeLinearToSrgbExact(float3(albedo)), outAlpha));
 #endif
 #ifdef SHADE_DH_TRANSLUCENT
 		// (1.1) the player's water colour (ShadeSettings; ShadeLook.vl: linear, weight in w): the LODs' water takes its hue and keeps
@@ -628,6 +638,15 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 			}
 		}
 #endif
+	}
+#ifdef SHADE_DH_DIAG
+	bool beforeFog = shadeDh(sl, SHADE_DH_LIT);
+	// Fog over black isolates the added light without retaining a second colour across the fog stage.
+	if (shadeDh(sl, SHADE_DH_FOG)) radiance = 0.0;
+#else
+	const bool beforeFog = false;
+#endif
+	if (overworld && !beforeFog) {
 		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
 #ifndef SHADE_DH_TRANSLUCENT
 		radiance = shadeRainbowFog(radiance, p, sf, sl);
@@ -638,10 +657,10 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 	float3 c = min(max(radiance, 0.0) * ex, 60000.0);
 	// (FT2.8, audit idx 101) the Nether's / End's medium on the LODs too (the final pass gives it to the near terrain from the main
 	// depth, which holds no LODs): sharp unhazed LOD terrain stood behind a wall of smoke at the render distance
-	if (!overworld) c = shadeDimsFog(c, p, true, sf, sl, ex, false, sr.milkyWay, false);
+	if (!overworld && !beforeFog) c = shadeDimsFog(c, p, true, sf, sl, ex, false, sr.milkyWay, false);
 	// the game's own fog (under water, in lava / powder snow, blindness; outside the overworld) over the environmental range
 	float a = sf.fogColor.a * saturate((d - sf.fogRange.x) / max(sf.fogRange.y - sf.fogRange.x, 1.0));
-	if (a > 0.0) {
+	if (a > 0.0 && !beforeFog) {
 		float3 t = sf.flags.y == 1 ? pow(1.0 - a, float3(2.6, 1.25, 1.0)) : float3(1.0 - a);
 		c = c * t + shadeLdrToHdr(sf.fogColor.rgb, sl) * (1.0 - t);
 	}

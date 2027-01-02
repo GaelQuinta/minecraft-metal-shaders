@@ -786,6 +786,14 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
                               texture2d<half> skyLut, sampler lutS) {
 	uint2 px = uint2(in.position.xy);
 	float ex = max(g.exposure.x, 1e-6);
+#ifdef SHADE_DH_DIAG
+	// (mcopt.shade.dh.debug 4, 5, 7, 8) the seam views that show the terrain before any fog: the resolved scene as it is, on both meshes
+	if (shadeDh(L, SHADE_DH_ALBEDO | SHADE_DH_LIT | SHADE_DH_SKY | SHADE_DH_RANGE)) {
+		float3 c = float3(scene.read(px).rgb);
+		lum = shadeLuma(c) / ex;
+		return c;
+	}
+#endif
 	// height haze and mist (E06) from depth, once per pixel (the shaded pipelines skip it in the HDR target): surfaces in the
 	// air only (under water / in lava the game's fog owns it), not the sky (the atmosphere has its own) nor Distant Horizons'
 	// LODs (not in this depth; DH fogs them). Depth may be smaller than the image (a resolver's output over the internal world).

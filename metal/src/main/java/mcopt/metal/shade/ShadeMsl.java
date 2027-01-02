@@ -183,6 +183,19 @@ public final class ShadeMsl {
 		return b.toString();
 	}
 
+	/**
+	 * (DH seam diagnostic) The seam views of mcopt.shade.dh.debug (4 to 8, and + 16 for the exposed LODs) are compiled in only
+	 * when the game starts with the key at 4 or more: as uniform branches in the opaque terrain and DH fragments and in the
+	 * final pass they cost ~0.17 ms a frame on an M1 Max even when not taken. Read once, because the three are built at
+	 * different times (the terrain's variants on first use): a key raised later would reach some of them and not the others.
+	 * In such a session the views then switch live; without it ShadeLook.dhFlags sends none of their bits.
+	 */
+	public static final boolean DH_DIAG = Integer.getInteger("mcopt.shade.dh.debug", 0) >= 4;
+
+	public static String dhDiagDefine() {
+		return DH_DIAG ? "#define SHADE_DH_DIAG\n" : "";
+	}
+
 	public static String ownFragmentSource(boolean translucent, int leanBits) {
 		return ownFragmentSource(translucent, leanBits, false);
 	}
@@ -204,6 +217,7 @@ public final class ShadeMsl {
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
+			+ (!translucent ? dhDiagDefine() : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines(quality.tier()) : "")
 			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
 			+ ((leanBits & SHADOW_PIXEL) != 0 ? "#define SHADE_SHADOW_PIXEL\n" : "")
@@ -235,7 +249,7 @@ public final class ShadeMsl {
 
 	/** The post chain's library (ShadePost): the prelude + shade_post.metal. */
 	public static String post() {
-		return prelude() + resource("shade_post.metal");
+		return dhDiagDefine() + prelude() + resource("shade_post.metal");
 	}
 
 	/**

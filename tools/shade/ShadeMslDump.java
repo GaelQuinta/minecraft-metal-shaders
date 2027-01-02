@@ -86,6 +86,9 @@ public class ShadeMslDump {
 			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_ao.fs.metal"), "#define SHADE_AO\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_ssgi.fs.metal"), "#define SHADE_AO\n#define SHADE_SSGI\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			// mcopt.shade.dh.debug 4 or more at start-up: the seam views, without and with the AO's extra attachment
+			Files.writeString(out.resolve(name + "_diag.fs.metal"), "#define SHADE_DH_DIAG\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_ao_diag.fs.metal"), "#define SHADE_DH_DIAG\n#define SHADE_AO\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water_stars.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + "#define SHADE_WATER_STARS 1\n" + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
@@ -108,6 +111,7 @@ public class ShadeMslDump {
 		}
 		// M2 post chain (one library: bloom, final, bridge, exposure kernels, Milky Way bake)
 		Files.writeString(out.resolve("post.metal"), ShadeMsl.post());
+		Files.writeString(out.resolve("post_diag.metal"), "#define SHADE_DH_DIAG\n" + ShadeMsl.post()); // the final pass with the seam views
 		Files.writeString(out.resolve("motion_blur.metal"), ShadeMsl.prelude() + ShadeMsl.resource("motion_blur.metal"));
 		Files.writeString(out.resolve("dof.metal"), ShadeMsl.prelude() + ShadeMsl.resource("dof.metal"));
 		Files.writeString(out.resolve("fx.metal"), ShadeMsl.resource("fx.metal"));

@@ -199,7 +199,9 @@ public final class ShadeDh {
 		for (String name : PIPELINES) {
 			// FT2.5: the translucent pipeline's water mirrors the sky (mcopt.shade.dh.water=false: lit as terrain, FT2's look)
 			boolean water = name.endsWith("transparent_terrain") && !"false".equals(System.getProperty("mcopt.shade.dh.water"));
-			String fragment = ShadeMsl.prelude() + defines + (water ? ShadeMsl.dhWaterDefines() : "") + ShadeMsl.resource("dh_terrain.fs.metal");
+			// (mcopt.shade.dh.debug 4 or more at start-up) the seam views, in the opaque pass only
+			String diag = name.endsWith("opaque_terrain") ? ShadeMsl.dhDiagDefine() : "";
+			String fragment = diag + ShadeMsl.prelude() + defines + (water ? ShadeMsl.dhWaterDefines() : "") + ShadeMsl.resource("dh_terrain.fs.metal");
 			MetalShaderRegistry.register(name, new MetalShaderRegistry.Variant(generated -> vertex, generated -> fragment,
 				records ? List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap", "uQuadRecords", "uModelQuadTable")
 					: List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "fragUniformBlock", "uBlockAtlas", "uLightMap")));

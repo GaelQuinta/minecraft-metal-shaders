@@ -467,6 +467,10 @@ static SO_OTHER_ATTR float3 shadeOwnOther(thread float &alpha, bool water, float
 #else
 		half3 wetAlbedo = albedo;
 #endif
+#ifdef SHADE_DH_DIAG
+		// Return the lighting input in the same slot as radiance, before lighting can change it.
+		if (shadeDh(sl, SHADE_DH_ALBEDO)) return float3(wetAlbedo);
+#endif
 		// Nether/End (dims module): shadeLit2 without sky light and sun, plus the dimension's own light (shadeLitDimsExtra)
 		bool lichen = SO_CUTOUT_PASS && shadeCaveLichen(uv, sl) && shadeCaveSurface(skyLight, sl) > 0.0h;
 		half weak = lichen ? 0.0h : saturate(shadeCaveWeakBlend(skyLight, shadeColor.a, sl)); // (a is -1 on a coloured emitter: 0)
@@ -1368,6 +1372,9 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 	}
 	float3 dpx = dfdx(p), dpy = dfdy(p);
 	float3 nf = cross(dpx, dpy); // before any discard: the whole 2x2 quad takes part
+#ifdef SHADE_DH_DIAG
+	if (shadeDh(sl, SHADE_DH_UNDER) && dot(p, p) > 96.0 * 96.0) discard_fragment();
+#endif
 #ifdef SHADE_WATER
 	float waterFootprint = max(length(dpx), length(dpy));
 #endif
@@ -1967,6 +1974,18 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 		, traced
 #endif
 		);
+#ifdef SHADE_DH_DIAG
+	if (shadeDh(sl, SHADE_DH_ALBEDO | SHADE_DH_SKY | SHADE_DH_RANGE)) {
+		// Match the sRGB that DH's RGBA8 copy decodes into the HDR target. Preserve leaf motion tags.
+		float3 probe = shadeDh(sl, SHADE_DH_ALBEDO) ? shadeLinearToSrgbExact(radiance) : shadeDhProbe(sl, skyLight, p);
+		float4 result = float4(shadeVanillaOut(probe, sl), swayA > 0.0 ? 2.0 + swayA : alpha);
+#ifdef MCOPT_GI
+		return soColor(result);
+#else
+		return result;
+#endif
+	}
+#endif
 #if defined(MCOPT_HDR) && defined(SHADE_COLOR_LIGHT) && !defined(SHADE_OWN_TRANSLUCENT)
 	if (!water && debug == 0 && cl.ore.w > 0.0 && oreDistSq < SHADE_CL_ORE_FAR_SQ) {
 		// Sample just off the receiving face into the adjacent open voxel so walls never leak behind solid stone. (The distance
@@ -2007,10 +2026,22 @@ fragment float4 shade_own_fs(ShadeOwnIn in [[stage_in]], constant SoGlobals &g [
 #endif
 	float fogValue = (SO_LEAN && sf.fogColor.a <= 0.0 && sl.fogMisc.z <= 0.0) ? 0.0 : SHADE_FOG_VALUE;
 #undef SHADE_FOG_VALUE
-#ifdef SHADE_PRICE_NOWFOG
-	if (!dims && !waterFull) {
+#ifndef SHADE_DH_DIAG
+	const bool beforeFog = false;
 #else
-	if (!dims && !(waterFull && SHADE_WDEV_IS(sf, SHADE_WDEV_NO_FOG))) { // Nether/End: the final pass fogs
+	bool beforeFog = shadeDh(sl, SHADE_DH_LIT);
+	if (beforeFog) fogValue = 0.0; // shadeFinish2 and the GI transmission
+	if (shadeDh(sl, SHADE_DH_FOG)) {
+		radiance = 0.0; // measure in-scatter over black, including height haze in shadeFinalScene
+#ifdef SO_GI_RECEIVER
+		weight = 0.0; // no traced light added back over black
+#endif
+	}
+#endif
+#ifdef SHADE_PRICE_NOWFOG
+	if (!beforeFog && !dims && !waterFull) {
+#else
+	if (!beforeFog && !dims && !(waterFull && SHADE_WDEV_IS(sf, SHADE_WDEV_NO_FOG))) { // Nether/End: the final pass fogs
 #endif
 #ifdef MCOPT_HDR
 #ifdef MCOPT_GI

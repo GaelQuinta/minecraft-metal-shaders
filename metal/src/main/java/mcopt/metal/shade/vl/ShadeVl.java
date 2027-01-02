@@ -174,7 +174,8 @@ public final class ShadeVl {
 		ShadeFrame f = Shade.frame();
 		Minecraft mc = Minecraft.getInstance();
 		ClientLevel level = mc.level;
-		if (level == null || f.dimension != ShadeFrame.DIM_OVERWORLD) {
+		// With vl.fold=false the composite would fog the scene before the final pass can bypass it.
+		if (level == null || f.dimension != ShadeFrame.DIM_OVERWORLD || (!VlConfig.FOLD && look != null && look.dhBeforeFog)) {
 			hasPrevious = false;
 			return;
 		}

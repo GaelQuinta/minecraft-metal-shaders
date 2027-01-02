@@ -192,6 +192,10 @@ public final class ShadeFog {
 		ShadeFrame f = c.frame();
 		ShadeLook look = c.look();
 		if (look == null || f.dimension != ShadeFrame.DIM_OVERWORLD) return;
+		if (look.dhBeforeFog) {
+			hasPrevious = false;
+			return;
+		}
 		long noise = ShadeClouds.noise();
 		long weather = ShadeClouds.weather();
 		if (noise == 0 || weather == 0) return;

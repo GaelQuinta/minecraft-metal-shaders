@@ -13,10 +13,39 @@ terrain") and are read each frame through `ShadeLook.dhFlags`.
 | `mcopt.shade.dh.blocks` | true | At startup, DH 3.5: supply the block ids. false: the grass by its colour, no glow. |
 | `mcopt.shade.dh.absorption` | true | DH water absorbs along the real path down to its bed, as the near water does (direct mode). |
 | `mcopt.shade.dh.shore` | true | Where the near water's ray runs off the end of the last chunk's mesh, the DH surface behind it is used. |
-| `mcopt.shade.dh.debug` | 0 | 1: DH opaque magenta, DH translucent cyan, near water over full coverage green. 2: up faces and thin cutouts green on both meshes. 3: the block classes (plant green, warm lamp yellow, sea lantern or water blue). |
+| `mcopt.shade.dh.debug` | 0 | 1: DH opaque magenta, DH translucent cyan, near water over full coverage green. 2: up faces and thin cutouts green on both meshes. 3: the block classes (plant green, warm lamp yellow, sea lantern or water blue). On both opaque meshes (cutouts included), in a game started with the key at 4 or more: 4 shows lighting albedo, 5 lit terrain before fog, 6 fog over black, 7 the sky light (15 codes a level), 8 the radial distance (1 code a block); add 16 to leave the LODs drawn under the chunks. |
 
-The flags are bits 1–6 of `ShadeLook.user1.y` (`shadeDh`). Bit 0 stays the far water's screen-space switch, which every
+The flags are bits 1–6 of `ShadeLook.user1.y` (`shadeDh`), and the seam views have one bit each in bits 17–22, above the star bits. Bit 0 stays the far water's screen-space switch, which every
 reader tests as `int(user1.y) & 1`. Absorption and shore need `mcopt.shade.dh.water` (startup) as well.
+
+Start with `-Dmcopt.shade.dh.debug=4` (or more) to compile the diagnostics into **both** meshes and the final pass
+(`ShadeMsl.DH_DIAG`, read once). Then switch views live. A game started below 4 has none of these branches, and
+setting the key to 4 or more in it does nothing.
+View 4 displays the linear input to lighting as sRGB, including wetness, snow and the chunks' baked vertex AO.
+View 5 keeps normal exposure and the display curve. Both skip the fullscreen fog and final scene effects for the
+whole frame, so measure only opaque pixels. View 6 feeds zero radiance into the usual fog and post passes to
+isolate added light. It shows no loss of surface light from extinction. Compare 0 with 5 for the combined change.
+
+Views 7 and 8 show grayscale sRGB codes for sky light (15 per level, 225 at full sky) and radial distance
+(one per block, capped at 240). Add 16 to a view number to discard opaque chunk fragments beyond 96 blocks
+(bit 22). For a same-ray comparison, select opaque chunks in view 1 that turn magenta in view 17. Compare
+views 8 and 24 to reject depth changes, then 4 and 20 for albedo, 5 and 21 for lighting. Use fixed exposure.
+Exclude water, silhouettes and holes where DH clipped the underlying mesh.
+
+## DH 3.4.1 daylight check
+
+At the seam pose below, Balanced, 8 chunks, 75% scale, 2940 × 1846 recording, frozen clouds and fixed exposure,
+the last opaque chunk pixels and the first visible LODs sample different slopes. In 16-pixel strips (offsets 3–18)
+the mean ranges were about 139 and 161 blocks. View 7 read 222.8 and 222.7 in the recording, both effectively
+full sky. View 2 classified 53.5% of chunk pixels and 33.9% of DH pixels as tops or thin plants (green > 132).
+The lit means were 93.7 and 77.0. Weighting DH's top and side means (131.4 and 49.1) by the chunk proportions
+gives 93.1. Reducing sunlight to 20% in a repeat narrowed the raw lit gap from 17.3 to 1.9 levels.
+
+Comparing the same rays through the chunk strip instead (30,451 opaque pairs within three blocks of each
+other, mean range 140) gave 93.1 and 93.6 lit, 56.8 and 60.5 fog over black, final B/G 0.961 and 0.987.
+In a repeat, comparing face interiors at 125–175 blocks with albedo Y within five levels and a two-pixel
+margin inside matching top or side masks (31,911 pairs), lit Y was 133.7 and 133.1. Disabling DH grass
+raised the latter to 139.6. Keep grass on. The occlusion edge alone would overestimate a lighting correction.
 
 ## Reproducing the line
 
