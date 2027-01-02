@@ -67,9 +67,10 @@ public final class ShadeSelfLit {
 		GREEN = 0.5f, PULSE = 0.6f, WAVE = 0.5f, RIM = 0.6f, SPEED = 1f, BLUR = 0.6f;
 	/**
 	 * Tags in the sky coordinate's low nibble: a self-lit mob; a glow squid is TAG_SQUID + phase (+ SQUID_PHASES in water:
-	 * 2 .. 13; its lights are on where its renderer's level is 15).
+	 * 2 .. 13; its lights are on where its renderer's level is 15); {@link #TAG_MOTE} marks the Nether's dark suspended
+	 * particles (warped spores, ash) so {@code shadeDimsMote} lifts only them and not block-breaking or other particles.
 	 */
-	public static final int TAG_SELF = 1, TAG_SQUID = 2, SQUID_PHASES = 6;
+	public static final int TAG_SELF = 1, TAG_SQUID = 2, SQUID_PHASES = 6, TAG_MOTE = 14;
 
 	/** The clock of the frame packed last: for the light the squid casts (DynLights), which breathes with its body. */
 	private static volatile double clock;
@@ -110,6 +111,11 @@ public final class ShadeSelfLit {
 	/** The packed light with the world's block light and a tag in the two low nibbles. */
 	public static int mark(int packed, int worldBlock, int tag) {
 		return packed & ~0x000F000F | worldBlock & 15 | (tag & 15) << 16;
+	}
+
+	/** The packed light with {@link #TAG_MOTE} in the sky coordinate's low nibble (block light left alone). */
+	public static int markMote(int packed) {
+		return packed & ~0x000F0000 | (TAG_MOTE & 15) << 16;
 	}
 
 	/** The glow squid's tag: its phase (from the entity's id) and whether it is in water. */

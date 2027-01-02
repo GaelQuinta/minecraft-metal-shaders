@@ -235,10 +235,6 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	}
 	half3 c = half3(saturate(mix(overlay.rgb, albedoSrgb.rgb, overlay.a)));
 	half3 albedo = shadeToLinear(c);
-#ifndef MCOPT_HAND
-	// M3.3 (mcopt.shade.dims.motes): the Nether's dark suspended particles (warped spores, ash) lifted to a luminance floor
-	if (kind == SHADE_ENT_PARTICLE && dimsLit && shadeDimKind(L) == 1 && shadeDimsBit(L, SHADE_DIMS_MOTES)) albedo = shadeDimsMote(albedo);
-#endif
 	int debug = f.flags.w;
 #ifdef SHADE_ENT_PBR
 	float4 cfg = pbrCfg.read(uint2(0));
@@ -277,10 +273,19 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	bool selfWet = false; // a glow squid in water
 	half selfSky = 0.0h;  // its sky light (whether the water above it is open to the sky)
 	int selfKind = 0;
+	bool selfMote = false;
 	if (kind == SHADE_ENT_ENTITY || kind == SHADE_ENT_PARTICLE) {
 		ShadeSelf self = shadeSelfRead(light, L);
 		selfKind = self.kind;
-		if (self.kind != 0) {
+		selfMote = self.mote;
+		if (self.mote) {
+			block = self.block;
+			sky = self.sky;
+#ifndef MCOPT_HAND
+			// M3.3 (mcopt.shade.dims.motes): the Nether's dark suspended particles (warped spores, ash) lifted to a luminance floor
+			if (kind == SHADE_ENT_PARTICLE && dimsLit && shadeDimKind(L) == 1 && shadeDimsBit(L, SHADE_DIMS_MOTES)) albedo = shadeDimsMote(albedo);
+#endif
+		} else if (self.kind != 0) {
 			block = self.block;
 			sky = self.sky;
 			// (a particle faces the camera: no face shading)
@@ -305,7 +310,7 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	float ex = shadeExposure(f, g);
 	// full-bright particles (flames, lava drips, sparks, enchanting glyphs: the game gives them lightmap 15/15) glow; not the
 	// marked glow particles, whose coordinates reach 15/15 too (their own light is added below, in their own colours)
-	if (kind == SHADE_ENT_PARTICLE && selfKind == 0 && light.x > 0.99 && light.y > 0.99) {
+	if (kind == SHADE_ENT_PARTICLE && selfKind == 0 && !selfMote && light.x > 0.99 && light.y > 0.99) {
 		float3 rad = albedo.b > albedo.r * 1.35h
 			? float3(albedo) * 7.5
 			: float3(albedo) * float3(f.ambientBlock.xyz) * 3.8 + float3(albedo) * 0.9;
