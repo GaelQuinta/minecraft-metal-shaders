@@ -15,11 +15,13 @@
 // ShadeSelfLitMixin marks those mobs in the lightmap coordinates' low nibbles (the game's own values are multiples of 16):
 //   block coordinate = 16 x the renderer's level + the world's block light where the mob stands,
 //   sky coordinate   = 16 x the sky light + a tag: 1 a self-lit mob, 2..7 a glow squid out of the water in one of six
-//                      phases, 8..13 the same squid in water.
+//                      phases, 8..13 the same squid in water, 14 a Nether ambient mote (warped spore, ash; ShadeSelfLit.TAG_MOTE).
 // shadeEntityShade then lights the mob with the world's light like any other, and adds its own as emission: in the mob's own
 // colours (the light a white lamp of the torch's luminance would give), or, for the glow squid, the look below.
 #ifndef MCOPT_SHADE_SELFLIT
 #define MCOPT_SHADE_SELFLIT
+
+#define SHADE_SELF_MOTE_TAG 14
 
 struct ShadeSelf {
 	int kind;    // 0 not marked, 1 a self-lit mob, 2 a glow squid with its look
@@ -28,6 +30,7 @@ struct ShadeSelf {
 	half own;    // its own light, 0..1: the renderer's level through the game's brightness curve
 	float phase; // a glow squid: where this one is in the animation's cycles, 0..1
 	bool wet;    // a glow squid: it is in water
+	bool mote;   // a Nether ambient mote (warped spore, ash) for shadeDimsMote
 };
 
 // Three bytes packed in one float lane (ShadeSelfLit.pack3), each back to 0..1. The lane holds a whole number below 2^24,
@@ -46,6 +49,7 @@ static inline ShadeSelf shadeSelfNone() {
 	s.own = 0.0h;
 	s.phase = 0.0;
 	s.wet = false;
+	s.mote = false;
 	return s;
 }
 
@@ -59,6 +63,11 @@ static inline ShadeSelf shadeSelfRead(float2 light, constant ShadeLook &L) {
 	int tag = int(lo.y);
 	if (tag == 0) return s;
 	s.sky = half(saturate(hi.y * (1.0 / 15.0)));
+	if (tag == SHADE_SELF_MOTE_TAG) {
+		s.block = half(saturate(light.x));
+		s.mote = true;
+		return s;
+	}
 #ifdef SHADE_GLOW_SQUID
 	s.kind = tag >= 2 && L.gradeOut[1].w > 0.0 ? 2 : 1;
 #else

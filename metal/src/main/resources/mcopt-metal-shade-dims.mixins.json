@@ -3,6 +3,6 @@
 	"package": "mcopt.metal.shade.dims.mixin",
 	"plugin": "mcopt.metal.shade.dims.mixin.DimsMixinPlugin",
 	"compatibilityLevel": "JAVA_25",
-	"client": ["DimsFogMixin"],
+	"client": ["DimsFogMixin", "DimsMoteParticleMixin"],
 	"injectors": { "defaultRequire": 1 }
 }

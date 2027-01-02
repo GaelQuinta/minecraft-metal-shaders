@@ -89,6 +89,7 @@ public final class ShadeDims {
 	private static float fogEnd = 96f;
 	private static boolean dimsLit;
 	private static boolean entitiesLit;
+	private static volatile boolean netherPerPixel;
 	private static final float[] endLight = endDirection();
 
 	private ShadeDims() {
@@ -110,6 +111,14 @@ public final class ShadeDims {
 	 */
 	public static boolean entitiesLit() {
 		return entitiesLit;
+	}
+
+	/**
+	 * The shader lights the Nether per pixel this frame (shade_entity.metal): ambient Nether motes (warped spores, ash) are
+	 * tagged for {@code shadeDimsMote} only then (DimsMoteParticleMixin).
+	 */
+	public static boolean netherPerPixel() {
+		return netherPerPixel;
 	}
 
 	/** DimsFogMixin: vanilla's fog distances in the Nether / End before they are pushed away (our fog scales with them). */
@@ -401,6 +410,7 @@ public final class ShadeDims {
 		boolean nether = f.dimension == ShadeFrame.DIM_NETHER;
 		boolean perPixel = dimsLit && (!nether || !netherVanillaLight());
 		entitiesLit = f.dimension == ShadeFrame.DIM_OVERWORLD || perPixel;
+		netherPerPixel = nether && perPixel;
 		if (dimsLit) {
 			// M3.3: the vanilla-light Nether (mcopt.shade.dims.netherLight=vanilla) keeps vanilla's lightmapped colours (no
 			// FLAG_DIMS_LIT: terrain, entities and particles take their M2.1 path) under our fog

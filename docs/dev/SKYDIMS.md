@@ -46,9 +46,12 @@ with jar `m3.3-dims-252f407` (R5 = DEV-DH End/Nether, R4 = DEV shots + 16 price 
 
 - **1. Nether specks: DONE.** They are warped spores (`opaque_particle`, vanilla colour 0.1/0.1/0.3) and soul-valley ash,
   already lit by `shadeLitDims` and fogged: dark because vanilla made them navy for its black fog. `mcopt.shade.dims.motes`
-  (live, default true): Nether particles' albedo luminance lifted to a floor of 0.16, hue kept. r3 shots: spores now blue
+  (live, default true): ambient Nether motes' albedo luminance lifted to a floor of 0.16, hue kept. r3 shots: spores now blue
   specks instead of black dots (`work/release/M3.3-screenshots/dims_nether_warped_before.png` / `_after.png`, full-res crops);
-  basalt's white ash unchanged (no dark specks in either).
+  basalt's white ash unchanged (no dark specks in either). Originally applied to every `SHADE_ENT_PARTICLE` in the Nether,
+  which also boosted dark block-breaking particles (`TerrainParticle`, darkened by 0.6x vertex colour) to a uniform bright
+  floor (e.g. glowing red Netherrack debris); `DimsMoteParticleMixin` now tags only `SuspendedParticle` and `AshParticle`
+  with `ShadeSelfLit.TAG_MOTE` (14) in `UV2.y`'s low nibble so `shadeDimsMote` runs only on them.
 - **2. End blob** (`mcopt.shade.dims.endBlob`, live, default true): r3's `end_mobs` could not show it (the mobs stood in a
   pillar's shadow, camera above them). mcbench a423879 moves them to x = -18 (out of the pillars' shadows under the key
   light from +x +z at 55 degrees), 3 blocks apart. Shots in R4.
