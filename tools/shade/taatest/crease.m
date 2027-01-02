@@ -8,12 +8,14 @@
 
 typedef struct {
 	simd_float4x4 invCur, prevVP;
-	simd_float4 row, input, output, jitter, blend, misc, sharpen;
+	simd_float4 ground, input, output, jitter, blend, misc, sharpen;
 	simd_float4x4 reproj;
 	simd_float4 leaf[3];
 	simd_float4 still; // TaaParams.still: xyz still cycle, w DH stability
+	simd_float4 edge; // TaaParams.edge (#137): 0 = as before
+	simd_float4 calm; // TaaParams.calm (TaaConfig.calmPx, layerKeep, plantSway): 0 = off
 } Params;
-_Static_assert(sizeof(Params) == 368, "TaaParams shader ABI");
+_Static_assert(sizeof(Params) == 400, "TaaParams shader ABI");
 typedef struct { simd_float4 size, geometry, lower, upper; uint32_t mode; } Scene;
 
 static void require(id value, NSError *error) {
@@ -69,7 +71,7 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	p.invCur = p.prevVP = p.reproj = matrix_identity_float4x4;
 	float distance = gi ? 1.f : 160.f;
 	p.invCur.columns[3].w = 1.f / distance;
-	p.prevVP.columns[3].w = p.row.w = distance;
+	p.prevVP.columns[3].w = distance;
 	p.input = simd_make_float4(side, side, 0, 5);
 	p.output = simd_make_float4(side, side, 1.f/side, 1.f/side);
 	p.jitter = simd_make_float4(.32578125f, -.44685185f, 1, 1);
@@ -96,7 +98,8 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 	[setup commit];
 
 	// Two adjacent representable red values, with both greens held constant.
-	enum { redA, redB, distant, leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky, dhShore, dhMin, dhMax,
+	enum { redA, redB, distant, groundOff, groundOn, groundGlobal, groundMoving, groundBehind,
+	       leafStill, leafMoving, smallParallax, largeParallax, dhNear, dhFar, sky, dhShore, dhMin, dhMax,
 	       dhMiss, dhHold, dhOutline, dhChange, dhStop, dhStopBaseChange, dhStopChange, cases };
 	simd_float4 result[cases];
 	simd_half4 terraceDepth = {0};
@@ -105,13 +108,17 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		float alpha = 1;
 		// Repeat the second patch with the reduced-scale still cycle enabled.
 		p.still.x = test == distant ? .18f : 0.f;
+		bool ground = test >= groundOff && test <= groundBehind;
+		p.input.z = test == groundGlobal ? 1 : 0;
+		p.ground.x = ground && test != groundOff && test != groundGlobal ? 1 : 0;
+		if (ground) p.blend.w = test == groundMoving ? 0 : -1;
 		if (test == leafStill || test == leafMoving) {
 			// A leaf at 8 blocks replaces a far sample through a cutout. Only
 			// the stationary camera may keep history across that depth jump.
 			alpha = 2.02f;
 			p.leaf[2].w = 1;
 			p.invCur.columns[3].w = 1.f / 8;
-			p.prevVP.columns[3].w = p.row.w = 8;
+			p.prevVP.columns[3].w = 8;
 			p.blend.w = test == leafStill ? -1 : 0;
 		}
 		if (test == smallParallax || test == largeParallax) {
@@ -121,7 +128,6 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 			p.leaf[2].w = 0;
 			p.invCur.columns[2] = simd_make_float4(0, 0, 0, .02f);
 			p.invCur.columns[3] = simd_make_float4(0, 0, 1, 0);
-			p.row = simd_make_float4(0, 0, 1, 0);
 			p.prevVP.columns[2] = simd_make_float4(0, 0, 0, 1);
 			p.prevVP.columns[3] = simd_make_float4(tx, 0, 50, 0);
 			p.reproj = simd_mul(p.prevVP, p.invCur);
@@ -171,6 +177,11 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		simd_half4 patch[side * side];
 		for (int k = 0; k < side*side; k++) {
 			patch[k] = k < side ? (simd_half4){red, .4325, .0801, alpha} : (simd_half4){.534, .1511, .0867, alpha};
+			if (ground) {
+				// A wide box around history. Only the nearest tap at (2,0) changes owner.
+				patch[k] = k < side ? (simd_half4){1.5, .81, .20, 1.4375} : (simd_half4){.29, .16, .04, 1.4375};
+				if (test == groundBehind && k == 2) patch[k].w = 1;
+			}
 			// A narrow lit step slipped between samples. A sky tap at the
 			// silhouette or a large colour change should still reject history.
 			if (test >= dhMiss) patch[k] = (simd_half4){.602, .305, .081, alpha};
@@ -179,6 +190,21 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		}
 		[current replaceRegion:MTLRegionMake2D(0,0,side,side) mipmapLevel:0 withBytes:patch bytesPerRow:side*sizeof(patch[0])];
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		if (test == groundOff) {
+			// Reversed Z. Restore the uniform depth before the following leaf cases.
+			id<MTLTexture> near = target(device, MTLPixelFormatDepth32Float, 1, 1);
+			MTLRenderPassDescriptor *one = [MTLRenderPassDescriptor renderPassDescriptor];
+			one.depthAttachment.texture = near;
+			one.depthAttachment.loadAction = MTLLoadActionClear;
+			one.depthAttachment.storeAction = MTLStoreActionStore;
+			one.depthAttachment.clearDepth = .75;
+			[[cb renderCommandEncoderWithDescriptor:one] endEncoding];
+			id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+			[blit copyFromTexture:near sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(1,1,1)
+				toTexture:depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(2,0,0)];
+			[blit endEncoding];
+		}
+		if (test == leafStill) [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
 		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 		pass.colorAttachments[0].texture = resolved;
 		pass.colorAttachments[1].texture = nextDepth;
@@ -193,9 +219,9 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		[enc setFragmentBytes:&p length:sizeof p atIndex:0];
 		[enc setFragmentBytes:&exposure length:sizeof exposure atIndex:1];
 		[enc setFragmentBytes:empty length:sizeof empty atIndex:2];
-		for (unsigned i = 3; i <= 5; i++) [enc setFragmentBytes:empty length:sizeof empty[0] atIndex:i];
-		id<MTLTexture> inputs[] = {current, depth, history, historyDepth, zero, zero, opaque};
-		[enc setFragmentTextures:inputs withRange:NSMakeRange(0,7)];
+		for (unsigned i = 3; i <= 6; i++) [enc setFragmentBytes:empty length:sizeof empty[0] atIndex:i];
+		id<MTLTexture> inputs[] = {current, depth, history, historyDepth, zero, zero, opaque, zero};
+		[enc setFragmentTextures:inputs withRange:NSMakeRange(0,8)];
 		[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 		[enc endEncoding];
 		[cb commit];
@@ -223,6 +249,13 @@ static bool checkMomentContinuity(id<MTLDevice> device, id<MTLCommandQueue> queu
 		float ratio = (.338f - result[distant].y) / (.338f - result[redB].y);
 		bool steady = ratio > .4f && ratio < .6f && result[distant].w == 17;
 		printf("%s distant edge response %.3f\n", steady ? "OK" : "FAIL", ratio);
+		bool local = fabsf(result[groundOn].x - result[groundOff].x) > .002f &&
+			result[groundOn].x == result[groundGlobal].x && result[groundOff].x == result[groundBehind].x &&
+			fabsf(result[groundMoving].x - result[groundOff].x) < .001f;
+		printf("%s ground hold red: off %.5f, local %.5f, global %.5f, moving %.5f, occluded %.5f\n",
+			local ? "OK" : "FAIL", result[groundOff].x, result[groundOn].x, result[groundGlobal].x,
+			result[groundMoving].x, result[groundBehind].x);
+		ok &= local;
 		bool leaf = result[leafStill].w == 17 && result[leafMoving].w == 1;
 		printf("%s leaf history age: still %.1f, moving %.1f\n", leaf ? "OK" : "FAIL", result[leafStill].w, result[leafMoving].w);
 		bool parallax = result[smallParallax].w == 17 && result[largeParallax].w == 1;

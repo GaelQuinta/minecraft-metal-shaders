@@ -65,7 +65,7 @@ int main(int argc, const char **argv) {
 		float y = powf((128/255.f + 0.055f) / 1.055f, 2.4f);
 		float radiance = y / (1 - y / 2);
 		// Synthetic homogeneous point: (0, 0, scale * ndc.z, w). The clear has a distinct HDR alpha.
-		struct Case { const char *name; int rev, zero, mode, fade, aa; float z, scale, w, keep, alpha; uint8_t coverage; bool occluded, shore, leaf; } cases[] = {
+		struct Case { const char *name; int rev, zero, mode, fade, aa; float z, scale, w, keep, alpha; uint8_t coverage; bool occluded, shore, leaf; float dstAlpha; } cases[] = {
 			{"reverse sky", 1,1,2,0,0, 0,100,1, 0,0.75, 0,false},
 			{"forward sky", 0,1,2,0,0, 1,100,1, 0,0.75, 0,false},
 			{"reverse 0..1", 1,1,2,0,0, 0.25,652,1, 1,-1.f/163, 0,false},
@@ -79,6 +79,7 @@ int main(int argc, const char **argv) {
 			{"shore partial AA", 1,1,1,0,1, 0.5,400,1, 128.f/255,0.75, 128,false, .shore=true},
 			{"shore full AA", 1,1,1,0,1, 0.5,400,1, 1,0.75, 255,false, .shore=true},
 			{"shore leaf", 0,1,1,0,0, 0.5,400,1, 1,2, 0,false, .shore=true, .leaf=true},
+			{"shore plant", 0,1,1,0,0, 0.5,400,1, 1,1.4375f, 0,false, .shore=true, .dstAlpha=1.4375f},
 			{"shore sky", 1,1,1,0,0, 0,400,1, 0,0.75, 0,false, .shore=true},
 			{"shore with TAA depth", 1,1,2,0,0, 0.5,400,1, 1,-1.f/200, 0,false, .shore=true},
 			{"no DH coverage", 1,1,2,0,1, 0.5,400,1, 0,0.75, 0,false},
@@ -116,7 +117,7 @@ int main(int argc, const char **argv) {
 			pass.colorAttachments[0].texture = dst;
 			pass.colorAttachments[0].loadAction = MTLLoadActionClear;
 			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-			pass.colorAttachments[0].clearColor = MTLClearColorMake(2, 2, 2, t.leaf ? 2 : 0.75);
+			pass.colorAttachments[0].clearColor = MTLClearColorMake(2, 2, 2, t.dstAlpha != 0 ? t.dstAlpha : (t.leaf ? 2 : 0.75));
 			id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
 			[enc setRenderPipelineState:pso];
 			[enc setDepthStencilState:t.rev ? reverse : forward];

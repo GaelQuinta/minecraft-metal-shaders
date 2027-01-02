@@ -116,7 +116,7 @@ public final class ShadeWater {
 
 	/** This frame's water leaves out or moves the stars it mirrors: starRefl below 100, in the overworld, once they are out (water.metal's own test). */
 	public static boolean starsNow() {
-		if (starReflCode() == 0) return false;
+		if (starReflCode() == 0 || mcopt.metal.shade.ForeignSky.now()) return false; // (issue #216: another mod's sky has its own stars)
 		mcopt.metal.shade.ShadeFrame f = Shade.frame();
 		return f.dimension == mcopt.metal.shade.ShadeFrame.DIM_OVERWORLD && f.sunDir.y < -0.08f; // (the shader's -0.10, a little early: the variant is built by then)
 	}
@@ -125,8 +125,8 @@ public final class ShadeWater {
 	public static final boolean ON = Shade.ENABLED && MODULE;
 	public static final boolean SSR = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssr", "true"));
 	/** Preset defaults (Shade.TIER): quad-shared (half-resolution) SSR except ultra; steps 16 / 24 / 24 / 32 (TAAU integrates the per-frame step jitter). */
-	public static final boolean SSR_QUAD = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssrQuad", Shade.TIER >= 3 ? "false" : "true"));
-	public static final int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.ssrSteps", new int[] {16, 24, 24, 32}[Shade.TIER]), 4, 64);
+	public static boolean SSR_QUAD = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssrQuad", Shade.TIER >= 3 ? "false" : "true"));
+	public static int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.ssrSteps", new int[] {16, 24, 24, 32}[Shade.TIER]), 4, 64);
 	/**
 	 * 1.2.7 candidate 8 {@code mcopt.shade.water.ssrExact} (true; Gael: the mirrored trees and houses flicker): every pixel traces its
 	 * own mirrored ray to the pixel, without jitter, through a small pyramid of the depth copy (water.metal SHADE_SSR_HIER) instead
@@ -136,7 +136,12 @@ public final class ShadeWater {
 	 */
 	public static final boolean SSR_EXACT = Boolean.parseBoolean(System.getProperty("mcopt.shade.water.ssrExact", "true"));
 	private static final float SSR_EXACT_THICK = Math.clamp(floatProperty("mcopt.shade.water.ssrExactThick", 2f), 0.1f, 64f);
-	private static final int SSR_EXACT_BUDGET = Math.clamp(Integer.getInteger("mcopt.shade.water.ssrExactBudget", 32), 1, 160);
+	// All presets retain the original 32 intervals. An explicit reflection slider applies to both tracers.
+	public static int SSR_EXACT_BUDGET = exactBudget(Integer.getInteger("mcopt.shade.ssrSteps") == null ? 32 : SSR_STEPS);
+
+	public static int exactBudget(int fallback) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.water.ssrExactBudget", fallback), 1, 160);
+	}
 	/**
 	 * 1.2.7 candidate 9 (Gael: particles mirrored as streaks from under water) {@code mcopt.shade.water.ssrThin} (true): a thing under
 	 * about half a block on screen gets no thickness in the exact march and never stands in for what a ray passed behind
@@ -177,7 +182,7 @@ public final class ShadeWater {
 	 * The baked wave texture's size (mcopt.shade.waterBakeSize; preset default 512 for performance and balanced, 1024 for
 	 * quality and ultra): 512 still gives the shortest wave (0.62 blocks) about 5 texels, at a quarter of the bake's cost.
 	 */
-	public static final int BAKE_SIZE = Integer.getInteger("mcopt.shade.waterBakeSize", Shade.TIER >= 2 ? 1024 : 512) >= 1024 ? 1024 : 512;
+	public static int BAKE_SIZE = Integer.getInteger("mcopt.shade.waterBakeSize", Shade.TIER >= 2 ? 1024 : 512) >= 1024 ? 1024 : 512;
 	public static final boolean SSR_PREV = Boolean.parseBoolean(System.getProperty("mcopt.shade.ssrPrev", "true"));
 	/**
 	 * M2.1: fine ripples (a second, smaller and rotated sample of the baked waves), a pixel-scale ripple pattern near the camera
@@ -390,7 +395,7 @@ public final class ShadeWater {
 
 	private static long state;
 	private static boolean failed;
-	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(176).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
+	private static final ByteBuffer PARAMS = ByteBuffer.allocateDirect(192).order(ByteOrder.nativeOrder()); // water.metal ShadeWaterParams
 	private static int captures;
 
 	/** Render thread only. The model may remap either water sprite, or publish zero rectangles during reload. */
@@ -413,16 +418,20 @@ public final class ShadeWater {
 
 	/** The MSL that goes after shade_common.metal in front of the translucent terrain fragment: flag defines + water.metal. */
 	public static String prelude() {
+		return prelude(SSR_STEPS, SSR_QUAD, BAKE_SIZE, SSR_EXACT_BUDGET);
+	}
+
+	public static String prelude(int steps, boolean quad, int bakeSize, int exactBudget) {
 		StringBuilder b = new StringBuilder("#define SHADE_WATER 1\n");
 		if (SSR) b.append("#define SHADE_SSR 1\n");
-		if (SSR_QUAD) b.append("#define SHADE_SSR_QUAD 1\n");
-		if (SSR_EXACT) b.append("#define SHADE_SSR_HIER 1\n#define SHADE_SSRH_THICK ").append(SSR_EXACT_THICK).append("\n#define SHADE_SSRH_BUDGET ").append(SSR_EXACT_BUDGET).append('\n');
+		if (quad) b.append("#define SHADE_SSR_QUAD 1\n");
+		if (SSR_EXACT) b.append("#define SHADE_SSR_HIER 1\n#define SHADE_SSRH_THICK ").append(SSR_EXACT_THICK).append("\n#define SHADE_SSRH_BUDGET ").append(exactBudget).append('\n');
 		// (candidate 9, Gael 2026-11-10) small things get no thickness (particles mirrored as streaks)
 		if (SSR_EXACT && SSR_THIN) b.append("#define SHADE_SSRH_THIN 1\n");
 		// (candidate 8) the quad searches together, each pixel finds its own hit (false: one shared hit, re-aimed per pixel)
 		if (SSR_EXACT && Boolean.parseBoolean(System.getProperty("mcopt.shade.water.ssrOwn", "true"))) b.append("#define SHADE_SSRH_OWN 1\n");
 		if (SSR_EXACT && Boolean.getBoolean("mcopt.shade.water.ssrExactDebug")) b.append("#define SHADE_SSRH_DEBUG 1\n"); // (-Dmcopt.shade.debug=10 shows the per-pixel march's work, without ssrQuad)
-		b.append("#define SHADE_SSR_STEPS ").append(SSR_STEPS).append('\n');
+		b.append("#define SHADE_SSR_STEPS ").append(steps).append('\n');
 		if (CAUSTICS) b.append("#define SHADE_CAUSTICS 1\n");
 		if (FOAM) b.append("#define SHADE_FOAM 1\n");
 		if (GLOSSY) b.append("#define SHADE_GLOSSY 1\n");
@@ -445,7 +454,7 @@ public final class ShadeWater {
 		// in the lake spin, price5c)
 		if (Boolean.getBoolean("mcopt.shade.wdev")) b.append("#define SHADE_WDEV_ON 1\n");
 		if (EDGE_REFL) b.append("#define SHADE_WATER_EDGE_REFL 1\n");
-		if (SMOOTH && SSR_QUAD && Boolean.parseBoolean(System.getProperty("mcopt.shade.water.ssrLane", "true"))) b.append("#define SHADE_SSR_LANE 1\n");
+		if (SMOOTH && quad && Boolean.parseBoolean(System.getProperty("mcopt.shade.water.ssrLane", "true"))) b.append("#define SHADE_SSR_LANE 1\n");
 		if (SMOOTH) b.append("#define SHADE_WATER_SMOOTH 1\n"); // (2026-11-02: calm and ripple are read every frame, ShadeWaterParams.swell2.zw)
 		if (GLINT_GRAZE) b.append("#define SHADE_WATER_GLINT_GRAZE 1\n");
 		if (SWELL_CODE) {
@@ -454,7 +463,7 @@ public final class ShadeWater {
 				b.append("#define SHADE_WATER_SWELL_BAKED 1\n");
 		}
 		if (GLITTER_CODE) b.append("#define SHADE_WATER_GLITTER 1\n");
-		if (BAKE) b.append("#define SHADE_WAVE_BAKE 1\n#define SHADE_WAVE_BAKE_SIZE ").append(BAKE_SIZE).append('\n');
+		if (BAKE) b.append("#define SHADE_WAVE_BAKE 1\n#define SHADE_WAVE_BAKE_SIZE ").append(bakeSize).append('\n');
 		// TAAU (mcopt.shade.taa): the world draws into a live sub-rect of fixed-size targets (so do the copies), and the SSR
 		// jitter changes per frame for the temporal resolve to integrate. The sub-rect mapping is exact without TAAU too
 		// (ShadeFrame.screen = the copy's size then).
@@ -480,7 +489,7 @@ public final class ShadeWater {
 	}
 
 	/** Lazily creates the native state (first bind or frame). False after a failure: the shaders then fall back by themselves. */
-	private static boolean ready(long ctx) {
+	static boolean ready(long ctx) {
 		if (state != 0) return true;
 		if (failed || ctx == 0) return false;
 		try {
@@ -521,7 +530,11 @@ public final class ShadeWater {
 	/** (2.0.1 opt) ShadeResources entry for the baked 256^2 mipmapped sea swell texture (shade_look.metal waterSwell). */
 	static final int RES_SWELL = 15;
 
-	/** The module's own passes (wave bake, coarse depth): prelude + post (shade_fs_vs) + this prelude. */
+	/** (WaterWake) the wake sim's current texture, bound at texture(44). */
+	static void setWake(long tex) {
+		if (state != 0) WaterNative.setWake(state, tex);
+	}
+
 	/** How many scene copies so far. Dry translucent draws may skip capture. */
 	static int captures() {
 		return captures;
@@ -531,6 +544,19 @@ public final class ShadeWater {
 		return library();
 	}
 
+	public static void reload(int steps, boolean quad, int bakeSize, int exactBudget) {
+		SSR_STEPS = steps;
+		SSR_EXACT_BUDGET = exactBudget;
+		SSR_QUAD = quad;
+		if (bakeSize == BAKE_SIZE) return;
+		BAKE_SIZE = bakeSize;
+		bakedOnce = false;
+		if (bakePso != 0) mcopt.metal.MetalBridge.release(bakePso);
+		bakePso = 0;
+		if (library != 0) mcopt.metal.MetalBridge.release(library);
+		library = 0;
+	}
+
 	private static long library() {
 		if (library == 0) library = mcopt.metal.shade.ShadeRender.library(librarySource());
 		return library;
@@ -538,7 +564,7 @@ public final class ShadeWater {
 
 	/** The module's own passes' source: prelude + post (shade_fs_vs) + this prelude. */
 	public static String librarySource() {
-		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + prelude();
+		return mcopt.metal.shade.ShadeRender.prelude() + mcopt.metal.shade.ShadeRender.postSource() + WaterWake.prelude() + prelude();
 	}
 
 	/**
@@ -567,6 +593,7 @@ public final class ShadeWater {
 				mcopt.metal.shade.ShadeCompile.setup("water", t0);
 			}
 			long tex = WaterNative.waves(ctx, state, BAKE_SIZE);
+			if (tex == 0) throw new IllegalStateException("Cannot allocate baked waves");
 			mcopt.metal.shade.ShadeRender.pass(enc, bakePso, tex, mcopt.metal.shade.ShadeRender.DONT_CARE, null, null, "mcopt shade water: wave bake");
 			if (DETAIL) {
 				// M2.1: the fine-ripple layer (water.metal shade_water_bake_detail_fs: the same waves, faster), texture(22)
@@ -775,6 +802,7 @@ public final class ShadeWater {
 		p.putFloat(144, far).putFloat(148, far > 0f ? Math.clamp(mcopt.metal.shade.Live.f("mcopt.shade.water.farBand", 24f), 1f, far - 1f) : 0f)
 			.putFloat(152, Math.clamp(Integer.getInteger("mcopt.shade.water.devSsr", 0), 0, 7) + 8 * ssrBelow() + 4096 * mirror() + starReflCode() / 256f).putFloat(156, 0f); // (z: SSR flags, samples, mirror mode and fractional star code; w: mcwater.m)
 		drift(p, waterTime); // (2026-12-10) a current's drift
+		WaterWake.params(p, 176); // (WaterWake) the player's wake
 		WaterNative.params(state, MemoryUtil.memAddress(p));
 	}
 }

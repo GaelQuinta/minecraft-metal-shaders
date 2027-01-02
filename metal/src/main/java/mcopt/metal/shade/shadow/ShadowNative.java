@@ -17,6 +17,8 @@ final class ShadowNative {
 
 	private static final MethodHandle NEW = fn("mc_shadow_new", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle FREE = fn("mc_shadow_free", null, JAVA_LONG);
+	private static final MethodHandle MAPS = fn("mc_shadow_maps", JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT);
+	private static final MethodHandle FINISH = fn("mc_shadow_maps_finish", null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle TEXTURE = fn("mc_shadow_texture", JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle COMPARE_SAMPLER = fn("mc_shadow_compare_sampler", JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle RENDER = fn("mc_shadow_render", JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_LONG,
@@ -80,6 +82,22 @@ final class ShadowNative {
 	static void free(long shadow) {
 		try {
 			FREE.invokeExact(shadow);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static long maps(long shadow, int resolution, int tint) {
+		try {
+			return (long) MAPS.invokeExact(shadow, resolution, tint);
+		} catch (Throwable t) {
+			throw rethrow(t);
+		}
+	}
+
+	static void finish(long shadow, long maps) {
+		try {
+			FINISH.invokeExact(shadow, maps);
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}

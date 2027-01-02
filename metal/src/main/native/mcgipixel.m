@@ -352,6 +352,8 @@ typedef struct {
 	uint32_t translucentFrame;
 	bool translucents, leafLight, translucentLeaves, translucentSurfaces; // (translucentSurfaces: mcgiyoung.h's prior alone)
 	bool paneLight; // mcopt.shade.ptgi.test.paneLight (mc_gipixel_pane_light): the volume for glass faces alone
+	bool handLight; // mcopt.shade.handInScene (mc_gipixel_pane_light 2): the volume for the first-person hand too
+	float handReach; // (mc_gipixel_hand_reach) with handLight: the texels within this many blocks of the camera, 0 every texel
 	bool translucentNear; // the volume last kept only the texels near glass and the camera (mcgitranslucent.h, bit 3)
 	float leafTransmit, translucentLeafShare; // (the share as set, and as the volume's estimates last used it)
 	uint64_t translucentSerial; // the scene publication the volume last saw (its changed lamps restart texels once)
@@ -4674,7 +4676,9 @@ int mc_gipixel_resolve(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, 
 // and renderer state so water refraction, glass and particles consume the lit opaque scene.
 int mc_gipixel_resolve_opaque(GiPixel *s, GiState *gi, Enc *enc, id<MTLTexture> scene, id<MTLTexture> depth,
                               const GiPixelParams *p) {
-	if (!s || !enc || !enc->render || enc->colorCount != 4 || enc->colors[0] != scene || enc->depth != depth ||
+	// The optional TAA particle mask follows the guides and is loaded again by mc_render_reopen.
+	if (!s || !enc || !enc->render || (enc->colorCount != 4 && !(enc->colorCount == 5 && enc->colors[4].pixelFormat == MTLPixelFormatR8Unorm)) ||
+	    enc->colors[0] != scene || enc->depth != depth ||
 	    enc->colors[1] != s->material || enc->colors[2] != s->rasterDepth || enc->colors[3] != s->replaced)
 		return -1;
 	@try {

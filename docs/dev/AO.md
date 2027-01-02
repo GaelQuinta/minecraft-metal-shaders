@@ -12,6 +12,7 @@ default, and every setting is live. The occlusion comes from CORTAO, a screen-sp
 | `mcopt.shade.ao.strength` | `1` | 0–2, shown as 0–200%. The reader raises visibility to the power 2 × strength. Zero skips the effect |
 | `mcopt.shade.ao.quality` | `normal` | `low`, `normal` or `high`: 4, 6 or 12 depth samples a pixel, 32 rays each |
 | `mcopt.shade.ao.blockLight` | `0.5` | 0–1: how much of the block (torch) light the occlusion also darkens. Half by default: the full share looked right next to torches too, and the effect as a whole is off by default |
+| `mcopt.shade.ao.specular` | `false` | Attenuate the environment reflection on labPBR and built-in materials with the same CORTAO visibility |
 | `mcopt.shade.ao.contact` | `false` | Contact shadows (below). Needs the AO or the bounce light on |
 | `mcopt.shade.ao.contact.strength` | `1` | 0–1, no menu entry |
 | `mcopt.shade.ao.debug` | `false` | Shows the visibility buffer as the image (no menu entry) |
@@ -25,12 +26,13 @@ default, and every setting is live. The occlusion comes from CORTAO, a screen-sp
 2. `ShadePost.beginAo` publishes the previous RG16F history in `ShadeResources` slot 17 (R visibility, G linear view depth
    in blocks). `ShadeLook.bounce.w` carries the previous live width and height as two 12-bit fractions (below 2²⁴; zero =
    no history); `dimTint.y` / `dimTint.z` carry the exponent and the block-light share (`ShadeDims.pack` clears both in
-   the Overworld; AO never runs elsewhere). No uniform block grew.
+   the Overworld; AO never runs elsewhere). With valid AO, `surfaceFx.x` enables specular occlusion when requested.
 3. `shadeAoLight` (`shade_m2.metal`) reprojects the camera-relative position with `ShadeFrame.prevViewProj` (camera
    translation and last frame's jitter included), takes one linear sample and accepts it inside the view at a depth error
-   under 3%; otherwise visibility is 1. `shadeLit2` raises it to the exponent and multiplies sky ambient and bounce fill
+   under 3%; otherwise visibility is 1. After the exponent, `shadeLit2` attenuates sky ambient and bounce fill
    (and the block light by the `blockLight` share). Direct sun and moon, the cave floor, vanilla AO and labPBR AO keep
-   their own paths.
+   their own paths. Specular occlusion uses the Lagarde and de Rousiers fit from #142 by @bmachek, before screen-space
+   hits replace the environment. It adds no texture reads and compiles out of terrain variants without AO.
 4. At `LevelRenderer.executeSolid` return the opaque depth is complete and water has not written it yet. `mc_shade_ao`
    stores the attachments, runs a compute prepass and one full-screen triangle, then reopens with load and restores the
    frontend bindings. SSGI adds a second output to the draw and a spatial filter before reopening.

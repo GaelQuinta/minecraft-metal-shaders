@@ -170,6 +170,88 @@ static float3 shadeEndStars(float3 s, float sigmaCells) {
 }
 
 // ---- the End sky (E25) ---------------------------------------------------------------------------------------------------------
+// World-fixed spiral galaxies. The two tilted discs turn independently in the End's nebula palette.
+static float3 shadeEndGalaxy(float3 d, float3 centre, float3 axis, float2 radii, float arms, float spin, float3 coreCol,
+                            float3 armCol, float share) {
+	if (share <= 0.0) return float3(0.0);
+	float along = dot(d, centre);
+	if (along <= 0.35) return float3(0.0); // more than ~70 degrees from the centre: nothing to see, and no maths
+	float3 up = abs(axis.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+	float3 e1 = normalize(cross(axis, up));
+	float3 e2 = cross(axis, e1);
+	float3 perp = d - centre * along;
+	float2 q = float2(dot(perp, e1), dot(perp, e2)) / radii; // disc coordinates: r is 1 at the disc's edge
+	float r = length(q);
+	if (r > 1.5) return float3(0.0);
+	float theta = r > 1e-5 ? atan2(q.y, q.x) : 0.0;
+	float warp = 0.55 * sin(theta * 2.0 + r * 5.0 + spin);
+	float spiral = 0.5 + 0.5 * sin(arms * (theta + log(max(r, 0.02)) * 4.2) + spin + warp);
+	float discFade = exp(-r * 1.8);
+	float bulge = exp(-r * r * 45.0);
+	float dust = pow(1.0 - spiral, 3.0) * discFade * smoothstep(0.05, 0.4, r);
+	// Suppress the spiral in the bulge, where the logarithmic arms converge.
+	float armsOn = smoothstep(0.13, 0.42, r);
+	float3 c = coreCol * (bulge * 1.15) + armCol * (mix(0.55, pow(spiral, 3.0), armsOn) * discFade * 1.3);
+	c *= 1.0 - 0.85 * dust;
+	return c * ((1.0 - smoothstep(0.95, 1.5, r)) * share);
+}
+
+static __attribute__((noinline)) float3 shadeEndGalaxies(float3 dir, float t, float3 coreCol, float3 armCol, float share) {
+	float3 g = shadeEndGalaxy(dir, normalize(float3(0.927, 0.375, 0.0)), normalize(float3(0.30, 0.88, 0.36)), float2(0.24, 0.16),
+		2.0, t * 0.0025, coreCol, armCol, share);
+	g += shadeEndGalaxy(dir, normalize(float3(-0.966, -0.139, 0.483)), normalize(float3(-0.20, 0.86, 0.46)), float2(0.15, 0.10),
+		2.0, t * 0.0016 + 1.7, coreCol, armCol, share);
+	return g;
+}
+
+// In front of the sky, along the original camera ray. Use the existing tileable noise and the sky's slow clock.
+// Keeping the march out of line lets a disabled void skip all noise lookups, jitter and scattering work.
+static __attribute__((noinline)) float3 shadeEndVoid(float3 sky, float3 dir, constant ShadeFrame &f, constant ShadeLook &L,
+                                                    texture2d<half> mw, float2 pixel) {
+	float3 eye = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
+	float far = L.dimTint.z > 1.0 ? min(L.dimTint.z, 220.0) : 180.0;
+	// Even the unmodulated height envelope is below the density cutoff above this altitude.
+	if (min(eye.y, eye.y + dir.y * far) > 108.0) return sky;
+	float t = L.clock2.x;
+	float2 drift = t * float2(0.020, 0.011);
+	float2 swellScale = float2(0.0115, 0.0089);
+	// Choose the deep hue once per ray. A per-step hue would jump as the dominant sample changes.
+	float hue = shadeDimsNoise(mw, (eye + dir * 60.0).xz * swellScale + drift);
+	float3 deepCol = mix(float3(0.30, 0.055, 0.24), float3(0.10, 0.17, 0.26), 0.5 + 0.66 * (hue - 0.5));
+	float ign = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y));
+	float3 sum = 0.0;
+	float tau = 0.0, T = 1.0, s = 1.5;
+	for (int i = 0; i < 12 && s < far && T >= 0.008; ++i) {
+		// Clip the last step to the view distance instead of losing a whole interval at the boundary.
+		float ds = min(max(2.0, s * 0.45), far - s);
+		float3 p = eye + dir * (s + ds * ign);
+		s += ds;
+		if (p.y > 108.0) continue;
+		float swell = shadeDimsNoise(mw, p.xz * swellScale + drift) - 0.5;
+		float voidHeight = 30.0 + 14.0 * swell;
+		float h = exp(-max(p.y - 4.0, 0.0) * 0.060) * mix(1.0, 0.30, smoothstep(voidHeight + 10.0, voidHeight + 110.0, p.y));
+		if (h <= 0.002) continue;
+		// Shear the field with height to avoid horizontal bands. The sample above lights the billow tops.
+		float2 a = float2(dot(p.xz, float2(0.0152, 0.0107)) * 7.0, p.y * 0.085) + float2(0.031, -0.013) * p.y
+			+ t * float2(0.042, 0.018);
+		float n = shadeDimsNoise(mw, a);
+		float nUp = shadeDimsNoise(mw, a + float2(0.0, 12.0 * 0.085));
+		float dens = h * (0.25 + 0.75 * smoothstep(0.22, 0.85, n));
+		float ext = dens * ds * 0.110 * L.endFx.z;
+		float Ts = exp(-ext);
+		tau += ext;
+		float deep = saturate(max(tau * 1.5, (1.0 - smoothstep(4.0, 44.0, p.y)) * 0.45));
+		float3 lit = mix(float3(0.18, 0.12, 0.32), deepCol, deep);
+		lit *= mix(1.0, 0.62, smoothstep(0.30, 0.85, n));
+		lit *= 0.35 + 0.65 * exp(-2.2 * smoothstep(0.15, 0.85, nUp));
+		lit += float3(0.55, 0.7, 1.0) * (L.flash.w * 0.35 * deep);
+		// Front-to-back integration. More distant samples only contribute through the air in front.
+		sum += lit * (T * (1.0 - Ts)) * 1.05;
+		T *= Ts;
+	}
+	return sky * T + sum;
+}
+
 // Shared with the water's off-screen sky. The void below the islands is darker.
 static inline float3 shadeEndGradient(float y, constant ShadeFrame &f) {
 	float h = saturate(1.0 - abs(y));
@@ -205,9 +287,10 @@ static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame
 // Deep indigo gradient, a slowly turning nebula (two hues, domain-warped noise in an equirectangular map: the longitude
 // multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
 // island, brightening with the End flash. Pre-exposure radiance.
-static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle) {
+static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle, float2 pixel) {
+	float3 viewRay = dir;
 	// (black hole, mcopt.shade.blackHole; ShadeLook.lookEm.z its shadow's radius, 0 = the eclipse) the dead star is a black hole:
-	// everything here lies behind it (no air in the End), so the whole sky is looked up along the bent ray. Its disk is scaled
+	// the distant sky is looked up along the bent ray. The local void uses viewRay. Its disk is scaled
 	// with the beams' colour, as the End flash is: it follows the End sky's brightness and exposure (about twice the
 	// eclipse rim it replaces)
 	float4 hole = float4(0.0, 0.0, 0.0, 1.0);
@@ -227,6 +310,10 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 	// below the horizon the nebula and the stars fade out (a hint in the void, not clouds under the island; 15 % at 25
 	// degrees down): the beams rise from there
 	float below = mix(1.0, 0.15, smoothstep(0.0, 0.45, -e));
+	if (L.endFx.x > 0.0) {
+		float3 core = mix(f.horizon[7].rgb, float3(1.0, 0.92, 0.86) * length(f.horizon[4].rgb), 0.10);
+		sky += shadeEndGalaxies(dir, t, core, f.horizon[6].rgb, L.endFx.x * mix(1.0, 0.35, smoothstep(0.0, 0.45, -e)));
+	}
 	sky += mix(f.horizon[6].rgb, f.horizon[7].rgb, smoothstep(0.3, 0.75, w)) * (neb * 0.55 * below);
 	// stars (the overworld's field, brighter and denser looking: no atmosphere)
 	float sigma = clamp(0.7 * pixelAngle / (1.5707963 / 420.0), 0.25, 0.8);
@@ -250,8 +337,10 @@ static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook
 		float c = saturate(dot(dir, L.flash.xyz));
 		sky += float3(0.55, 0.7, 1.0) * (flash * (pow(c, 96.0) * 14.0 + pow(c, 6.0) * 0.5)) * length(f.horizon[4].rgb);
 	}
-	if (blackHole) return sky * hole.a + hole.rgb * (1.5 * length(f.horizon[4].rgb));
-	return shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
+	if (blackHole) sky = sky * hole.a + hole.rgb * (1.5 * length(f.horizon[4].rgb));
+	else sky = shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
+	if (L.endFx.z > 0.0) sky = shadeEndVoid(sky, viewRay, f, L, mw, pixel);
+	return sky;
 }
 
 // ---- aurora (E04) -----------------------------------------------------------------------------------------------------------
@@ -344,10 +433,11 @@ static inline float3 shadeAuroraTex(float3 dir, constant ShadeFrame &f, constant
 // (FT2.8, border false: Distant Horizons' LODs, audit idx 101: the medium without the render distance's closing border, whose r^4
 // would turn every LOD into flat smoke)
 static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f, constant ShadeLook &L, float ex, bool keepSky,
-                           texture2d<half> mw, bool border = true) {
+                           texture2d<half> mw, bool border = true, thread float *glowT = nullptr) {
 	float sigma = L.dimTint.x;
 	bool nether = shadeDimKind(L) == 1;
 	float yc = f.cameraBlock.y + f.cameraFract.y;
+	if (glowT) *glowT = 0.0;
 	float3 S = f.horizon[SHADE_DP_FOG].rgb;
 	float3 lava = f.horizon[SHADE_DP_LAVA].rgb;
 	if (!geo) {
@@ -358,8 +448,14 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 	float d = length(wp);
 	float3 v = wp / max(d, 1e-4);
 	float tau = sigma * d;
-	if (nether) tau += sigma * 1.0 * shadeLayerDepth(yc, v.y, d, L.dimTint.y + 6.0, 16.0);
 	float3 mid = float3(f.cameraBlock.xyz) + f.cameraFract.xyz + wp * 0.5;
+	// A denser band around the End islands, falling off exponentially above and below.
+	if (!nether && L.endFx.y > 0.0) {
+		float outside = max(6.0 - mid.y, max(mid.y - 58.0, 0.0));
+		tau *= 1.0 + L.endFx.y * 1.5 * exp(-outside / 42.0);
+	}
+	if (glowT) *glowT = exp(-tau); // smooth transmission before the noise and the Nether's lava haze
+	if (nether) tau += sigma * 1.0 * shadeLayerDepth(yc, v.y, d, L.dimTint.y + 6.0, 16.0);
 	float n = shadeDimsNoise(mw, mid.xz * (1.0 / 40.0) + float2(mid.y * (1.0 / 70.0), 0.0) + L.clock2.x * float2(0.004, 0.0017)); // (FT2.8: the sky's slow clock, no jump)
 	tau *= 0.6 + 0.8 * n;
 	float T = exp(-tau);
@@ -369,9 +465,10 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 		float g = exp(-max(ym - L.dimTint.y, 0.0) / 30.0);
 		Sc = S * (0.8 + 0.4 * n) + lava * (0.065 * g); // less lava glow in the haze: less of an orange wash over the lava sea
 	} else {
-		// Cool light around island height. Only the scattered colour changes, so both depth layers keep the same T.
 		float layer = smoothstep(0.0, 35.0, mid.y) * (1.0 - smoothstep(70.0, 100.0, mid.y));
-		Sc += float3(0.10, 0.30, 0.52) * (S.g * layer * (0.7 + 0.6 * n));
+		float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), saturate(L.endFx.y));
+		Sc += lit * (S.g * layer * (0.7 + 0.6 * n));
+		if (L.endFx.y > 0.0) Sc *= mix(1.0, 0.3, (1.0 - smoothstep(0.0, 34.0, mid.y)) * saturate(L.endFx.y));
 	}
 	float3 o = c * T + Sc * ex * (1.0 - T);
 	if (border && L.dimTint.z > 0.0) {

@@ -20,9 +20,10 @@ The photographic end of the engine, for play with a labPBR resource pack. It is 
 The Realistic profile enables CORTAO. The four quality presets keep their own settings. POM runs on solid faces.
 Cutouts keep the original atlas UVs for the depth pre-pass, alpha test and firefly mask.
 
-Every shader variant uses the same 1424-byte `ShadeLook`. Fireflies occupy 1280 and 1296, GI 1312 and 1328,
+Every shader variant uses the same 1488-byte `ShadeLook`. Fireflies occupy 1280 and 1296, GI 1312 and 1328,
 PBR SSR 1344, `pbr2` 1360, `pbr3` 1376, `occOrigin` 1392 and `pom` 1408. The End black hole keeps
-`lookEm.zw`. The single-tap switch uses `pbr2.w`. Lava noise strength and range use `pbr3.xw`.
+`lookEm.zw`. `waterSky` occupies 1424, `handGlow` 1440, `surfaceFx` 1456, and `endFx` 1472.
+The single-tap switch uses `pbr2.w`. Lava noise strength and range use `pbr3.xw`.
 The lava range only applies with noise above zero. The following sections describe earlier revisions.
 
 ## Rebased onto `main` (2026-12-17, `15ec1a40`)

@@ -22,6 +22,7 @@ import mcopt.metal.shade.ShadePost;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
@@ -29,10 +30,15 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 /** Native shading's per-frame values, at the top of the level's frame (before its sky and terrain passes). */
 @Mixin(LevelRenderer.class)
 abstract class ShadeLevelRendererMixin {
+	@Shadow
+	private boolean shouldRenderSky() {
+		throw new AssertionError();
+	}
+
 	@Inject(method = "render", at = @At("HEAD"))
 	private void mcopt$shadeFrame(GraphicsResourceAllocator resourceAllocator, boolean renderOutline, CameraRenderState cameraState, GpuBufferSlice fogBuffer,
 		boolean consistentDepthRequired, CallbackInfo ci) {
-		ShadeFrameUpdater.update(cameraState);
+		ShadeFrameUpdater.update(cameraState, this.shouldRenderSky());
 	}
 
 	@Inject(method = "executeSolid", at = @At("HEAD"))

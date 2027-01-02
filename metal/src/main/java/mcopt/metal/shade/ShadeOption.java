@@ -44,7 +44,11 @@ public final class ShadeOption {
 	private final ToIntFunction<String> fromProp;
 	/** CHOICE: the names shown, by position. */
 	final String[] namesEs, namesEn;
-	boolean restart;
+	boolean restart, deferred;
+	/** null, or while it gives false the row is greyed out: the setting can't act in this run (see {@link #needs}). */
+	java.util.function.@org.jspecify.annotations.Nullable BooleanSupplier needs;
+	/** The default follows a state that changes in play (see {@link #automatic}). */
+	boolean automatic;
 
 	private ShadeOption(String key, Kind kind, String es, String en, String tipEs, String tipEn, int min, int max, IntSupplier def,
 		IntFunction<String> toProp, ToIntFunction<String> fromProp, IntFunction<String> display, String[] namesEs, String[] namesEn) {
@@ -134,10 +138,30 @@ public final class ShadeOption {
 		return this;
 	}
 
+	/** Greyed out on the page while ok gives false (read when the page opens): what it needs is off in this run. */
+	ShadeOption needs(java.util.function.BooleanSupplier ok) {
+		this.needs = ok;
+		return this;
+	}
+
+	/**
+	 * The default follows a state that changes in play (path tracing, for the hand's rows): a choice from the row is kept and
+	 * saved as made, also when it equals the default now, and Reset clears the property, so the setting follows that state again.
+	 */
+	ShadeOption automatic() {
+		this.automatic = true;
+		return this;
+	}
+
+	ShadeOption onApply() {
+		this.deferred = true;
+		return this;
+	}
+
 	/** A preset-dependent default: values by tier (performance, balanced, quality, ultra). */
 	static IntSupplier tier(int p, int b, int q, int u) {
 		int[] v = {p, b, q, u};
-		return () -> v[Shade.TIER];
+		return () -> v[ShadeSettings.menuTier()];
 	}
 
 	// ---- values --------------------------------------------------------------------------------------------------------
@@ -147,7 +171,7 @@ public final class ShadeOption {
 
 	/** The position the property holds now (its default when unset or unreadable). */
 	public int pos() {
-		String v = System.getProperty(this.key);
+		String v = ShadeSettings.value(this.key);
 		if (v == null) return defaultPos();
 		int p;
 		try {
@@ -158,17 +182,26 @@ public final class ShadeOption {
 		return p == Integer.MIN_VALUE ? defaultPos() : clamp(p);
 	}
 
-	/** Sets the property (now; restart options take effect at the next start) and records it for config/mcopt.properties. */
+	/** Preview ordinary edits and stage expensive or startup changes until Apply. */
 	public void set(int pos) {
 		int p = clamp(pos);
 		String text = this.toProp.apply(p);
+		boolean inherit = p == defaultPos() && !this.automatic && !ShadeSettings.PRESET.equals(this.key);
+		if ((deferred || restart) && ShadeSettings.defer(key, inherit ? null : text)) return;
+		ShadeSettings.remember(key);
 		// Only GI knobs need a fresh identity for ShadeGiQuality.adopt. Other settings cache the String instance.
 		System.setProperty(this.key, ShadeExperimental.PTGI && this.key.startsWith("mcopt.shade.ptgi.") ? new String(text) : text);
 		if (ShadeExperimental.PTGI && ShadePathGi.KEY.equals(this.key) && "false".equalsIgnoreCase(text)) GiWarmUp.cancel();
-		ShadeSettings.changed(this.key, p == defaultPos() ? null : text);
+		ShadeSettings.changed(this.key, inherit ? null : text);
 	}
 
 	public void reset() {
+		if (this.automatic) {
+			ShadeSettings.remember(this.key);
+			System.clearProperty(this.key);
+			ShadeSettings.changed(this.key, null);
+			return;
+		}
 		set(defaultPos());
 	}
 
@@ -198,6 +231,10 @@ public final class ShadeOption {
 
 	public String tooltip() {
 		String t = this.tipEs == null ? null : ShadeLang.t(this.tipEs, this.tipEn);
+		if (deferred) {
+			String hint = ShadeLang.t("Se actualiza al pulsar Aplicar.", "Updates on Apply.");
+			return t == null ? hint : t + "\n" + hint;
+		}
 		if (!this.restart) return t;
 		String r = ShadeLang.t("* Se aplica al reiniciar el juego.", "* Applies after restarting the game.");
 		return t == null ? r : t + "\n" + r;

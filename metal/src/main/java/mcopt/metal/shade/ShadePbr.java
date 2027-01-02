@@ -42,9 +42,9 @@ public final class ShadePbr {
 	private static final int ORE_MASK_SLOT = 16, ORE_CELL = 16, MAX_ORE_SIZE = 128;
 	/** Sparkle grains across an ore sprite, whatever the pack's resolution (terrain_own.metal soOreEffects: grainScale). */
 	private static final int GEM_GRAINS = 16;
-	private record Sprite(Identifier name, int x, int y, int pad, int w, int h) {}
-	private record Atlas(int w, int h, int mips, List<Sprite> sprites) {}
-	private record Material(Sprite sprite, int[] pixels) {}
+	record Sprite(Identifier name, int x, int y, int pad, int w, int h) {}
+	record Atlas(int w, int h, int mips, List<Sprite> sprites) {}
+	record Material(Sprite sprite, int[] pixels) {}
 	private record GemMask(Sprite sprite, int[] pixels) {}
 	private static Atlas pending, current;
 	private static long normal, specular;
@@ -55,24 +55,30 @@ public final class ShadePbr {
 	private static boolean packSpecular;
 	/** The atlases were built with the built-in materials (builtinWanted() then); a change rebuilds them. */
 	private static boolean builtinBuilt;
-	private static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
+	static boolean enabled() { return Shade.ENABLED && ShadeConfig.HDR && Live.b("mcopt.shade.pbr", true); }
 
 	// Opaque labPBR reflections are opt-in at startup. Cutout pixels may already have discarded neighbours,
 	// so every eligible pixel marches its own ray through the previous frame's depth.
 	static final boolean SSR = ShadeConfig.HDR && ShadeConfig.flag("mcopt.shade.pbr.ssr", false);
+	/** SSR on the first-person hand and held items (only with SSR itself on). Read at startup. */
+	static final boolean SSR_HAND = SSR && ShadeEntity.PBR && ShadeConfig.flag("mcopt.shade.pbr.ssrHand", true);
 	private static final boolean SSR_BILATERAL = !"false".equalsIgnoreCase(System.getProperty("mcopt.shade.pbr.ssrBilateral", "true").trim());
 	/** March steps per ray plus 3 bisection steps per crossing. */
-	private static final int SSR_STEPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
-		new int[] {8, 12, 16, 24}[Shade.TIER]), 4, 64);
+	private static int ssrSteps(int tier) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrSteps",
+			new int[] {8, 12, 16, 24}[tier]), 4, 64);
+	}
 	/** Taps of the roughness-sized filter at the hit (0 = mirror-sharp reflections whatever the roughness). */
-	private static final int SSR_TAPS = Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrTaps", new int[] {4, 6, 8, 10}[Shade.TIER]), 0, 16);
+	private static int ssrTaps(int tier) {
+		return Math.clamp(Integer.getInteger("mcopt.shade.pbr.ssrTaps", new int[] {4, 6, 8, 10}[tier]), 0, 16);
+	}
 	private static final float SSR_DIST = Math.clamp(Live.f("mcopt.shade.pbr.ssrDist", 96f), 8f, 256f);
 
 	/** The defines of pbr_ssr.metal for the opaque PBR variants (ShadeMsl.ownFragmentSource); empty with the module off. */
-	static String ssrDefines() {
+	static String ssrDefines(int tier) {
 		if (!SSR) return "";
-		return "#define SHADE_PBR_SSR\n#define SHADE_PBR_SSR_STEPS " + SSR_STEPS + "\n#define SHADE_PBR_SSR_DIST " + String.format(Locale.ROOT, "%.1f", SSR_DIST)
-			+ "\n#define SHADE_PBR_SSR_TAPS " + SSR_TAPS + "\n" + (SSR_BILATERAL ? "#define SHADE_PBR_SSR_BILATERAL\n" : "");
+		return "#define SHADE_PBR_SSR\n#define SHADE_PBR_SSR_STEPS " + ssrSteps(tier) + "\n#define SHADE_PBR_SSR_DIST " + String.format(Locale.ROOT, "%.1f", SSR_DIST)
+			+ "\n#define SHADE_PBR_SSR_TAPS " + ssrTaps(tier) + "\n" + (SSR_BILATERAL ? "#define SHADE_PBR_SSR_BILATERAL\n" : "");
 	}
 
 	/**
@@ -112,8 +118,19 @@ public final class ShadePbr {
 	}
 
 	public static void atlasUploaded(TextureAtlas atlas) {
-		if (!Shade.ENABLED || !atlas.location().getPath().endsWith("atlas/blocks.png")) return;
+		if (!Shade.ENABLED) return;
+		boolean blocks = atlas.location().getPath().endsWith("atlas/blocks.png");
+		if (!blocks && (!ShadeEntity.PBR || atlas.location().getPath().contains("gui") || atlas.location().getPath().contains("particle"))) return;
 		AtlasDoubleAtlasAccess a = (AtlasDoubleAtlasAccess) atlas;
+		// A stitch means a resource (re)load: the entity module's maps are rebuilt from the new packs on first use.
+		if (ShadeEntity.PBR) ShadeEntityPbr.reset();
+		if (!blocks) { // items, chests, shulker boxes, beds, signs...: their layouts, for the maps of what entities draw
+			List<Sprite> list = new ArrayList<>();
+			for (var s : a.mcopt$adSprites()) list.add(new Sprite(s.contents().name(), s.getX(), s.getY(),
+				((AtlasDoubleSpriteAccess) s).mcopt$adPadding(), s.contents().width(), s.contents().height()));
+			ShadeEntityPbr.atlas(atlas.location(), new Atlas(a.mcopt$adWidth(), a.mcopt$adHeight(), a.mcopt$adMaxMip() + 1, List.copyOf(list)));
+			return;
+		}
 		if (mcopt.metal.shade.water.ShadeWater.ON && !mcopt.metal.shade.water.ShadeWater.GLOSSY && TextureAtlas.LOCATION_BLOCKS.equals(atlas.location()))
 			mcopt.metal.own.OwnTerrain.translucentAtlas(a.mcopt$adSprites());
 		List<Sprite> sprites = new ArrayList<>();
@@ -155,6 +172,11 @@ public final class ShadePbr {
 		for (Sprite s : sprites) foliage.add(new ShadeFoliage.Sprite(s.name().getPath(), s.x() + s.pad(), s.y() + s.pad(), s.w(), s.h()));
 		ShadeFoliage.atlasUploaded(pending.w(), pending.h(), foliage);
 	}
+
+	/** For ShadeEntityPbr: block items and moving blocks reuse the terrain's maps. 0 = none. */
+	static long blockNormals() { return current != null && pending == null ? normal : 0; }
+	static long blockSpecular() { return current != null && pending == null ? specular : 0; }
+	static Atlas blockAtlas() { return pending != null ? pending : current; }
 
 	/** Called after the resource ring advances, before the frame's strengths are packed. */
 	static void frame() {
@@ -632,7 +654,7 @@ public final class ShadePbr {
 		out[3] = Live.f("mcopt.shade.pbr.pomShadow", 1f, 0f, 1f);
 	}
 
-	private static List<Material> load(Atlas a, String suffix) {
+	static List<Material> load(Atlas a, String suffix) {
 		List<Material> out = new ArrayList<>();
 		var manager = Minecraft.getInstance().getResourceManager();
 		for (Sprite s : a.sprites) {
@@ -646,6 +668,14 @@ public final class ShadePbr {
 	private static int[] loadOne(net.minecraft.server.packs.resources.ResourceManager manager, Sprite s, String suffix) {
 		var file = s.name.withPath("textures/" + s.name.getPath() + suffix + ".png");
 		var resource = manager.getResource(file);
+		if (ShadeEntity.PBR && resource.isEmpty() && !s.name.getPath().startsWith("block/") && !s.name.getPath().startsWith("item/")) {
+			// Armour atlases can name their sprites relative to a folder.
+			for (String folder : new String[] {"textures/entity/", "textures/entity/equipment/"}) {
+				file = s.name.withPath(folder + s.name.getPath() + suffix + ".png");
+				resource = manager.getResource(file);
+				if (resource.isPresent()) break;
+			}
+		}
 		if (resource.isEmpty()) return null;
 		try (var stream = resource.get().open(); NativeImage img = NativeImage.read(stream)) {
 			// Limit each image too, including animation strips. Resource packs are untrusted inputs.
@@ -664,7 +694,7 @@ public final class ShadePbr {
 		}
 	}
 
-	private static long create(int w, int h, int mips, String label) {
+	static long create(int w, int h, int mips, String label) {
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			long tex = ShadeNative.textureCpu(ShadeBindings.ctx(), w, h, mips, MemoryUtil.memAddress(stack.UTF8(label)));
 			if (tex == 0) throw new IllegalStateException("PBR texture allocation failed");
@@ -682,7 +712,7 @@ public final class ShadePbr {
 		return tex;
 	}
 
-	private static long upload(Atlas a, List<Material> maps, boolean n, Map<Sprite, int[]> normals) {
+	static long upload(Atlas a, List<Material> maps, boolean n, Map<Sprite, int[]> normals) {
 		long tex = create(a.w, a.h, a.mips, n ? "mcopt labPBR normals" : "mcopt labPBR specular");
 		try {
 			List<MipChain> chains = new ArrayList<>(maps.size());

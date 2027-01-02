@@ -5,6 +5,21 @@ and what an integrator merging it with the other M3 branches has to watch. Every
 its own flags; with `mcopt.shade=false` nothing here loads (the mixin plugin, the registry entry and the MetalSurface hook
 all test `Shade.ENABLED`, a `static final false`).
 
+## Optional End effects
+
+The Nether/End fog page groups the existing Nether density, glow and heat shimmer controls with End fog.
+All three additions from #185 by @Psipheron are live, range from 0 to 2 and default to zero.
+
+| Page | Property | Effect |
+|---|---|---|
+| Nether and End | `mcopt.shade.endGalaxies` | Two slowly turning spiral galaxies behind the eclipse or the [black hole](BLACKHOLE.md) |
+| Nether/End fog | `mcopt.shade.dims.endFog` | Violet fog around island height. Scales the existing `mcopt.shade.user.endFog` density on geometry, including DH |
+| Nether/End fog | `mcopt.shade.endVoid` | Volumetric fog across open sky beneath the islands. An earlier 12-step version cost about 7 ms per frame looking down at 4K in the contributor's measurements |
+
+Both sky paths use the same composition during and outside the dragon fight. The black hole bends the background
+including the galaxies. The fog in front follows the original camera ray and reuses the noise baked into the Milky Way.
+At zero the shader skips the march. The regular End fog pass leaves these sky pixels alone.
+
 ## M3.3 Status (2026-10-08 11:50, resumed session, merged in m3-int) - DONE
 
 - **R5** (`bench-results/*-dims-dh5`, DEV-DH, jar 252f407): End + Distant Horizons: v1 (= M3.2) coloured-noise rims and a black

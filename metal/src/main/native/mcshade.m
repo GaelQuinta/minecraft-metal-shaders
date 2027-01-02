@@ -53,6 +53,8 @@ static id<MTLBuffer> gpuBuffer;
 // (shooting stars, meteor showers: mc_shade_set_meteors) ShadeMeteorBuf, in the frame's ring slot. Not retained either.
 static id<MTLBuffer> meteorBuffer;
 static uint64_t meteorOffset;
+// (real moon map) albedo and normal atlases, retained here; fragment textures 40 and 41 (sky.fs.metal), the dummy while nil.
+static id<MTLTexture> moonMaps[2];
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
@@ -201,8 +203,10 @@ void mc_shade_set(id<MTLBuffer> frame, uint64_t offset, id<MTLTexture> shadow, i
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r);
 
 // Binds the globals into enc's open render encoder (nothing when none is open or nothing is set yet).
+static bool bindGiVolume;
+void mc_water_bind_volume(id<MTLRenderCommandEncoder> r, id<MTLTexture> fallback);
 void mc_shade_bind(Enc *enc) {
-	mc_shade_bind_render(enc->render);
+	if (mc_shade_bind_render(enc->render) && bindGiVolume) mc_water_bind_volume(enc->render, dummyVolume);
 }
 
 void mc_water_bind(Enc *enc);  // mcwater.m
@@ -217,7 +221,9 @@ static void reopenBind(Enc *enc) {
 
 // mcopt 0.3 port (ShadeBindings.init): from now on every pass the backend splits and reopens in the middle of its draws
 // (mcopt's own terrain: its occlusion test, mc_tl_restart) gets the globals back before the next draw (mcmetal.m mc_reopen_hook).
-void mc_shade_reopen_hook(int on) {
+void mc_shade_reopen_hook(int on, int giVariants) {
+	// Compile-time capability, independent of whether tracing is currently running.
+	bindGiVolume = on && giVariants;
 	mc_reopen_hook = on ? reopenBind : NULL;
 }
 
@@ -275,6 +281,7 @@ int mc_shade_bind_render(id<MTLRenderCommandEncoder> r) {
 		[r setVertexBuffer:resourceBuffer offset:0 atIndex:19];
 		[r setFragmentBuffer:resourceBuffer offset:0 atIndex:19];
 		useResources(r, MTLRenderStageVertex | MTLRenderStageFragment, nil);
+		for (int i = 0; i < 2; i++) [r setFragmentTexture:(moonMaps[i] ?: dummyTexture) atIndex:40 + i];
 	}
 	if (meteorBuffer) [r setFragmentBuffer:meteorBuffer offset:meteorOffset atIndex:20];
 	return 1;
@@ -355,6 +362,14 @@ void mc_shade_resource(int index, id<MTLTexture> texture) {
 	[resourceTextures[index] release];
 	resourceTextures[index] = texture;
 	((uint64_t *)resourceBuffer.contents)[index] = (texture ? texture : shadeFallback(index)).gpuResourceID._impl;
+}
+
+// (real moon map) which: 0 albedo, 1 normal; nil unbinds. Encoders already made keep their own reference.
+void mc_shade_moon_map(int which, id<MTLTexture> texture) {
+	if (which < 0 || which > 1 || moonMaps[which] == texture) return;
+	[texture retain];
+	[moonMaps[which] release];
+	moonMaps[which] = texture;
 }
 
 // The next ShadeResources slot (ring of `ring` slots, 2..SHADE_RES_RING_MAX: more than the frames in flight), starting as a
@@ -550,7 +565,9 @@ int mc_shade_ao(Enc *enc, id<MTLRenderPipelineState> pipeline, id<MTLTexture> ta
                 id<MTLComputePipelineState> smooth, id<MTLTexture> contact, const void *params, int size) {
 	@autoreleasepool {
 		// mc_frame_cmd ends the encoder. Only split the current HDR world pass with readable opaque depth.
-		if (!enc || mc_tl_restart_ok(enc) != 0 || enc->colorCount != 1 || enc->colors[0] != scene ||
+		// (the TAA's particle mask, an R8 second colour in Main / Solid, rides along: mc_render_reopen restores every colour)
+		bool maskOnly = enc && enc->colorCount == 2 && enc->colors[1] && enc->colors[1].pixelFormat == MTLPixelFormatR8Unorm;
+		if (!enc || mc_tl_restart_ok(enc) != 0 || (enc->colorCount != 1 && !maskOnly) || enc->colors[0] != scene ||
 		    enc->depth != depth || depth.textureType != MTLTextureType2D || !(depth.usage & MTLTextureUsageShaderRead)) return 0;
 		// AoParams.size.xy (ShadeAo.render): full-resolution live DRS rectangle after the two matrices.
 		if (!pipeline || !target || !params || size < 160) return 0;

@@ -5,6 +5,11 @@ Shader bible E13 (rain, wetness, puddles, ripples, snow) and E08's coloured shad
 are M2.1's (the weather prelude is empty), and `mcopt.shade=false` is upstream.
 
 
+## Snow glow
+
+**Weather → Snow glow** (`mcopt.shade.snowGlow`, live, 0–3, default 0) scatters sunlight through accumulated
+snow, especially at sunset. It uses the existing weather cover and shadow visibility. Dry terrain variants skip it.
+
 ## Status (2026-10-07 23:20) — finished, ready to merge into M3
 
 **Done in the last round (22:45-23:20, head after this doc commit):**

@@ -44,7 +44,9 @@ struct ShadeDofParams {
 
 inline float dofViewDepthTaa(texture2d<half> taaDepth, float2 uv) {
 	half4 td = taaDepth.sample(dofPoint, clamp(uv, 0.0, 1.0));
-	float v = float(td.g) < 0.5 ? float(td.a) : float(td.b);
+	// (g: the near layer's coverage; a moving plant's history stores it as -1 - g, taa.metal plantLeave)
+	float g = float(td.g) < 0.0 ? -1.0 - float(td.g) : float(td.g);
+	float v = g < 0.5 ? float(td.a) : float(td.b);
 	return (isnan(v) || isinf(v) || v <= 0.0) ? 65000.0 : v;
 }
 

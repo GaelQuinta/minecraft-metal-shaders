@@ -36,10 +36,9 @@ import org.joml.Matrix4f;
 public final class ShadeLook {
 	/**
 	 * Bytes of struct ShadeLook (shade_look.metal), the same in every variant: the GI and PBR SSR slots are padding where their
-	 * code is not compiled in, so the realistic fields after them keep their offsets (pom at 1408 ends at 1424; the ring slot's
-	 * room, ShadeBindings, is 1536).
+	 * code is not compiled in, so all following fields keep their offsets. The ring slot has 1536 bytes available.
 	 */
-	public static final int SIZE = 1424;
+	public static final int SIZE = 1488;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -82,7 +81,16 @@ public final class ShadeLook {
 		// OCC_ORIGIN: int4, the block occupancy window's min block corner, w 1 = valid
 		PBR3 = 1376, OCC_ORIGIN = 1392,
 		// (realistic) parallax occlusion mapping (ShadePbr.pom): x depth in blocks (0 = off), y steps, z fade distance, w self-shadow
-		POM = 1408;
+		POM = 1408,
+		// (issue #218) the sky seen through the water: x how far Snell's window is opened (0 = the real one); (issue #216) y 1 = the
+		// sky is another mod's (ForeignSky), z the air's fog colour for it off screen (three sRGB bytes)
+		WATER_SKY = 1424,
+		// (#193) Held light codes and GI bits.
+		HAND_GLOW = 1440,
+		// (#142/#185) x specular occlusion with valid AO history, y snow scattering, z entity rim
+		SURFACE_FX = 1456,
+		// (#185) x galaxy brightness, y extra fog at island height, z volumetric fog under the islands
+		END_FX = 1472;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -434,14 +442,25 @@ public final class ShadeLook {
 		this.eyeSky += (f.eyeSkyLight / 15f - this.eyeSky) * (1f - (float) Math.exp(-this.dt / 1.5f));
 		// NIGHT.xy are independent gains. The sky shader applies the shared night and weather fade from ShadeFrame.weather.
 		this.starBrightness = Live.f(U + "stars", 1f, 0f, 4f);
-		this.moonPhaseAngle = (float) Math.toRadians(45.0 * Math.floorMod(moonPhaseIndex, 8));
+		// (lunar orbit) the phase angle from the true sun-moon angle while the orbit drives the moon; else vanilla's step of 45 degrees
+		this.moonPhaseAngle = LunarOrbit.active() && LunarOrbit.current().realPhase ? (float) LunarOrbit.current().phaseAngle : (float) Math.toRadians(45.0 * Math.floorMod(moonPhaseIndex, 8));
 		// celestial frame: e1 = the sun direction, e3 = the (tilted) pole of its path, e2 = e3 x e1
 		float t = (float) Math.toRadians(ShadeSky.SUN_TILT);
 		float px = 0f, py = (float) -Math.sin(t), pz = (float) Math.cos(t);
 		float sx = f.sunDir.x, sy = f.sunDir.y, sz = f.sunDir.z;
 		float ex = py * sz - pz * sy, ey = pz * sx - px * sz, ez = px * sy - py * sx;
 		// stored so that the shader's celestial[i] (a column in MSL) is e(i+1): it reads them as rows of the world -> star space map
-		this.celestial.set(sx, sy, sz, 0, ex, ey, ez, 0, px, py, pz, 0, 0, 0, 0, 1);
+		// (lunar orbit) the lanes the rotation leaves free: 0.w the daytime moon's gain, 1.w the real moon map's atlas size (0 = none), 3.xyz the libration (longitude, latitude, rad)
+		// and the mode (1 = the orbit drives the moon: real phase side and eclipses; 0 = vanilla's), 3.w the craters' relief
+		LunarOrbit.State lo = LunarOrbit.current();
+		boolean lunar = LunarOrbit.active();
+		float dayMoon = lunar ? 1f + 3f * Live.f(U + "dayMoon", 1f, 0f, 3f) * smooth(-0.05f, 0.3f, sy) : 1f;
+		// 3.z = mode + roll: 0 vanilla's moon, 1 ROTATION (vanilla's phase, the face rolled), 2 the true phase and the Earth's shadow, 3 the same with the
+		// real orbit's discs drawn bigger (REALISTIC: the shadow is drawn farther from the moon by the same factor, shadeMoonDisc); the
+		// roll rides on it as +-0.4 of its half turn (shade_m2.metal shadeMoonMode / shadeMoonRoll). 2.w: how far a blood moon has turned (shadeBloodDisc)
+		float modeLane = !lunar ? 0f : (lo.realPhase ? (lo.mode == LunarOrbit.MODE_REALISTIC ? 3f : 2f) : 1f) + 0.4f * (float) Math.max(-1.0, Math.min(1.0, lo.roll / Math.PI));
+		this.celestial.set(sx, sy, sz, dayMoon, ex, ey, ez, ShadeMoonMap.size(), px, py, pz, Math.max(0f, Math.min(1f, f.moonRedExt)),
+			lunar ? (float) lo.libLon : 0f, lunar ? (float) lo.libLat : 0f, modeLane, Live.f(U + "moonRelief", 1f, 0f, 3f));
 		// border fog radius: vanilla's render distance fog end, unless something moved it away (Distant Horizons: start >= end)
 		this.borderRadius = f.fogRenderStart < f.fogRenderEnd && f.fogRenderEnd < 1e5f ? Math.max(f.fogRenderEnd - 8f, 16f) : 0f;
 		int bits = 0;
@@ -466,6 +485,20 @@ public final class ShadeLook {
 	 * drawn in HDR behind the clouds (celestial.fs.metal). Unset, it follows "Shader sky" (mcopt.shade.stars), which decided the
 	 * moon too before this option existed: a player who had turned the shader's sky off keeps Minecraft's moon.
 	 */
+	/** (lunar orbit) The sun's and the moon's disc radii in the sky now (rad), at the player's Sun size / Moon size. */
+	static float sunDisc() {
+		return SUN_DISC * Live.f(U + "sunSize", 1f, 0.25f, 4f);
+	}
+
+	static float moonDisc() {
+		return MOON_DISC * moonScale();
+	}
+
+	/** Moon size (user.moonSize), times a blood moon's night's: the disc the sky draws and the one the orbit's eclipses are worked out with. */
+	static float moonScale() {
+		return Live.f(U + "moonSize", 1f, 0.25f, 4f) * ShadeBloodMoon.size();
+	}
+
 	public static boolean ownMoon() {
 		return Live.b("mcopt.shade.moon", Live.b("mcopt.shade.stars", ShadeConfig.STARS));
 	}
@@ -561,6 +594,21 @@ public final class ShadeLook {
 		return min + 256 * max + 65536 * scale;
 	}
 
+	/**
+	 * (mcopt.shade.handGlow) handGlow.x / y: what the item in the first-person hand on the screen's right / left side gives off
+	 * (ShadeHandGlow.frame, set each frame before the pack; 0 = nothing, and always 0 while the setting is off).
+	 * shade_entity.metal shadeHandGlow reads it. Float-exact (< 2^24):
+	 * <pre>
+	 * bits 0-3   the item's light level (DynLightTable, the placed block's own level for a block item)
+	 * bit 4      its light is blue against the torch's, bit 5 green, bit 6 red (as the colour-light volume's addition would be)
+	 * bit 7      a lava bucket (its lava texels glow as lava)
+	 * bit 8      a sea lantern (its pale texels glow in their own aqua)
+	 * bit 9      traced volume available this frame (right word only, set after resolve)
+	 * bits 10-13 light level of held lamps at the player (right word only)
+	 * </pre>
+	 */
+	static volatile float handGlowRight, handGlowLeft;
+
 	/** Writes the struct (SIZE bytes) at out's position 0. */
 	public void pack(ByteBuffer out, ShadeFrame f) {
 		// Restrict the look to low sky access at the eye. Raw skylight clears it on exit while entry follows the smoothed eye.
@@ -589,8 +637,12 @@ public final class ShadeLook {
 		// (PackMoon): the sky hides the stars behind it; the kept quads take the same Sun size / Moon size (USER5)
 		float sunSize = Live.f(U + "sunSize", 1f, 0.25f, 4f), moonSize = Live.f(U + "moonSize", 1f, 0.25f, 4f);
 		boolean ownMoon = ownMoon(), ownSun = Live.b("mcopt.shade.sun", true);
+		// (real moon) in the lunar orbit's REALISTIC mode the discs are the ephemeris's as it has them now (0.2666 and 0.259 degrees on
+		// average, each with its distance), drawn at the game's size (LunarOrbit.REALISTIC_DISC_SCALE), times Sun size / Moon size
+		boolean realDiscs = ownMoon && LunarOrbit.exactActive();
 		// x (issue #216) while Minecraft's / the resource pack's sun is kept (mcopt.shade.sun=false, live): that sun, for the water (PackSun)
-		put4(b, SUN_GEOM, ownSun ? (float) Math.toRadians(ShadeSky.SUN_TILT) : PackSun.packed(f.rain), SUN_DISC * sunSize, ownMoon ? MOON_DISC * moonSize * ShadeBloodMoon.size() : PackMoon.discRadius(moonSize),
+		put4(b, SUN_GEOM, ownSun ? (float) Math.toRadians(ShadeSky.SUN_TILT) : PackSun.packed(f.rain), realDiscs ? (float) LunarOrbit.current().sunRadius : SUN_DISC * sunSize,
+			realDiscs ? (float) LunarOrbit.current().moonRadius : ownMoon ? moonDisc() * LunarOrbit.sizeScale() : PackMoon.discRadius(moonSize),
 			(float) Math.toRadians(this.elevation));
 		// w (moon halo): the glow around the moon (user.moonHalo, live; 0 = none, as before)
 		put4(b, USER5, ownMoon ? 0f : Live.f("mcopt.shade.moonTexGain", 1f, 0.1f, 10f), sunSize, moonSize, Live.f(U + "moonHalo", 1f, 0f, 4f) * ShadeBloodMoon.glow());
@@ -654,7 +706,8 @@ public final class ShadeLook {
 		boolean fogOff = fogMode == ShadeSettings.FOG_OFF;
 		if (fogOff) hazeScale = 0f;
 		hazeScale *= caveAirDensity;
-		put4(b, FOG_R, HAZE_SIGMA[0] * haze * hazeScale, HAZE_SIGMA[1] * haze * hazeScale, HAZE_SIGMA[2] * haze * hazeScale, HAZE_H);
+		float neutral = hazeNeutral();
+		put4(b, FOG_R, hazeSigma(0, neutral) * haze * hazeScale, hazeSigma(1, neutral) * haze * hazeScale, hazeSigma(2, neutral) * haze * hazeScale, HAZE_H);
 		// (FT2.7, audit idx 49) the mist's albedo goes to 0.6 with the rain as its other terms do, linearly: a step at rain 0.5 cut its
 		// in-scatter (aM / (1 - aM / 2)) by half in one frame, the fog popped darker as the rain came in
 		// (fantasy style) the mist layer sits lower and reaches higher, so valleys, rivers and forest floors gather it and the hills
@@ -770,7 +823,7 @@ public final class ShadeLook {
 		// (1.1) the player's settings for the shaders (shade_look.metal user0..3)
 		// user0: x the soft shadows' sun radius (rad: the real sun's x user.shadowSoftness; shade_m2 PCSS), y the vignette's strength
 		// (0.12 as released, x user.vignette), z leaves' and plants' light through them (user.leafLight), w glowing blocks (user.emissive)
-		put4(b, USER0, SUN_RADIUS * Live.f(U + "shadowSoftness", 1f, 0.25f, 4f), 0.12f * Live.f(U + "vignette", 1f, 0f, 4f),
+		put4(b, USER0, SUN_RADIUS * Live.f(U + "shadowSoftness", 1f, 0.25f, 4f) * ShadeSky.eclipseSharpness(f.sunVisible, Live.f(U + "eclipseSharp", 1f, 0f, 1f)), 0.12f * Live.f(U + "vignette", 1f, 0f, 4f),
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
@@ -796,7 +849,7 @@ public final class ShadeLook {
 		// w (candidate 4): the sheen and the side faces' darkening only near the camera (mcopt.shade.look2.nearEnd, live, blocks; 0 = everywhere)
 		put4(b, LOOK2A, this.l2Sheen, this.l2Face, Look2.v("sheenHue", 0.75f, 0f, 1f), Look2.v("nearEnd", 80f, 0f, 512f));
 		// w (candidate 8): the soft shadows' smallest penumbra, blocks (mcopt.shade.shadowMinBlur, live; 0 = 1.2.8's crisp contact shadows)
-		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f));
+		put4(b, LOOK2B, this.l2Sky[0], this.l2Sky[1], this.l2Sky[2], Live.f("mcopt.shade.shadowMinBlur", 0.1f, 0f, 0.5f) * ShadeSky.eclipseSharpness(f.sunVisible, Live.f(U + "eclipseSharp", 1f, 0f, 1f))); // (eclipse light) sharper with the crescent
 		// (fantasy style, shade_m2.metal) x the soft terminator's softness, y the violet fill the shaded side keeps, z the block
 		// light's extra reach (all 0 with another style: its exact numbers)
 		put4(b, FANTASY, Fantasy.k("softness") * Fantasy.v("terminator", 0.85f, 0f, 1f),
@@ -854,6 +907,14 @@ public final class ShadeLook {
 		// (realistic) parallax occlusion mapping with the labPBR height (terrain_own.metal soPom)
 		ShadePbr.pom(this.pom);
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
+		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), ForeignSky.now() ? 1f : 0f, ForeignSky.now() ? ForeignSky.fog() : 0f, 0f);
+		put4(b, HAND_GLOW, handGlowRight, handGlowLeft, 0f, 0f);
+		// ShadeAo.begin publishes x after validating the previous frame. Clear it on every ring slot reuse.
+		put4(b, SURFACE_FX, 0f, Live.f("mcopt.shade.snowGlow", 0f, 0f, 3f), Live.f("mcopt.shade.entityRim", 0f, 0f, 2f), 0f);
+		if (f.dimension == ShadeFrame.DIM_END) {
+			put4(b, END_FX, Live.f("mcopt.shade.endGalaxies", 0f, 0f, 2f), Live.f("mcopt.shade.dims.endFog", 0f, 0f, 2f),
+				Live.f("mcopt.shade.endVoid", 0f, 0f, 2f), 0f);
+		} else put4(b, END_FX, 0f, 0f, 0f, 0f);
 		mcopt.metal.shade.weather.ShadeWeather.pack(b); // M3 weather: wet, wind, flash
 		// (dark nights) a lightning flash is light, not something the eye adapts to in a quarter of a second: as strong on the
 		// picture as it was before the eye opened up for the storm night
@@ -888,6 +949,7 @@ public final class ShadeLook {
 	/** (dark nights) This night's clear midnight, the moon at its highest: its own result, so it keeps its own cache (ShadeSky.compute). */
 	private final ShadeSky.Result midnight = new ShadeSky.Result();
 	private ShadeSky.Sky midnightSky;
+	private final LunarOrbit.State midnightState = new LunarOrbit.State(); // (lunar orbit) tonight's midnight moon
 
 	/**
 	 * (dark nights) Stops of exposure the eye gains while the land under the open sky is darker than its night. Every night's
@@ -910,10 +972,22 @@ public final class ShadeLook {
 	private float darkNightEv(ShadeFrame f, float rain, float thunder, float nightEv) {
 		float amount = Live.f(U + "darkAdapt", 1f, 0f, 2f);
 		if (this.outdoor <= 0f || amount <= 0f || f.dimension != ShadeFrame.DIM_OVERWORLD) return 0f;
-		if (this.midnightSky == null || this.midnightSky.moonPhase() != f.moonPhase) {
-			double[] sun = new double[3];
-			ShadeSky.celestial(Math.PI, sun); // the sun straight under, the moon opposite it
-			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) -sun[0], (float) -sun[1], (float) -sun[2], f.moonPhase, 0f, 0f);
+		// the night's clear midnight: the sun straight under and the moon where it stands at that midnight. Opposite the sun for vanilla's;
+		// on the lunar orbit (true phase) where the orbit puts it tonight, lit as it will be, so a moonless night has its own reference and
+		// the eclipse (moonLit) stays in it (exposure doesn't lift it back); so does the red of it or of a blood moon (ShadeSky.moonTint)
+		double[] sun = new double[3];
+		ShadeSky.celestial(Math.PI, sun);
+		double[] md = {-sun[0], -sun[1], -sun[2]};
+		float midPhase = f.moonPhase;
+		if (LunarOrbit.active() && LunarOrbit.current().realPhase) {
+			LunarOrbit.midnight(LunarOrbit.current(), this.midnightState);
+			md = this.midnightState.dir;
+			midPhase = (float) (this.midnightState.lit * f.moonLit);
+		}
+		if (this.midnightSky == null || this.midnightSky.moonPhase() != midPhase || this.midnightSky.moonLit() != f.moonLit
+			|| Math.abs(this.midnightSky.moonX() - md[0]) > 1e-4 || Math.abs(this.midnightSky.moonY() - md[1]) > 1e-4 || Math.abs(this.midnightSky.moonZ() - md[2]) > 1e-4) {
+			this.midnightSky = new ShadeSky.Sky((float) sun[0], (float) sun[1], (float) sun[2], (float) md[0], (float) md[1], (float) md[2], midPhase, 0f, 0f,
+				1f, f.moonLit);
 		}
 		ShadeSky.Result s = f.sky, m = this.midnight;
 		ShadeSky.compute(this.midnightSky, m);
@@ -1091,7 +1165,23 @@ public final class ShadeLook {
 	}
 
 	// ---- values for modules (volumetric light: its open-air medium follows E06's haze and mist) ---------------------------
-	/** Luminance of the haze extinction at its base (1/block), as packed in fogR this frame. */
+	/**
+	 * (issue #168) mcopt.shade.user.hazeColour, live: 0 = the clean air's blue, as released; 1 = a neutral haze, as air with dust
+	 * and moisture in it. It only moves the ratio between the channels of the air layer's extinction (fogR), which everything that
+	 * draws the haze reads (the final pass, the terrain's own fog, Distant Horizons' LODs, the god rays): one value for all of them,
+	 * so no seam between the chunks and the LODs. The aerial blend and the border fog keep the sky's own colour, so far land still
+	 * dissolves into the horizon that is drawn behind it.
+	 */
+	static float hazeNeutral() {
+		return Live.f(U + "hazeColour", 0f, 0f, 1f);
+	}
+
+	/** The air haze's extinction at its base for channel c, moved toward its own luminance: the density (hazeSigmaLuma) stays. */
+	static float hazeSigma(int c, float neutral) {
+		return HAZE_SIGMA[c] + (luma(HAZE_SIGMA[0], HAZE_SIGMA[1], HAZE_SIGMA[2]) - HAZE_SIGMA[c]) * neutral;
+	}
+
+	/** Luminance of the haze extinction at its base (1/block), as packed in fogR this frame (whatever its colour: hazeSigma). */
 	public float hazeSigmaLuma(ShadeFrame f) {
 		return luma(HAZE_SIGMA[0], HAZE_SIGMA[1], HAZE_SIGMA[2]) * (1f + 1.0f * this.rainFog) * ShadeSettings.haze();
 	}

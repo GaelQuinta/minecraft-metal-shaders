@@ -15,6 +15,7 @@
 		"ShadePauseScreenMixin",
 		"ShadeOitMixin",
 		"ShadeImprovedFogMixin",
+		"ShadeCommandMixin",
 		"ShadeDebugMixin",
 		"ShadeWindowMixin",
 		"ShadeWindowAccessor",

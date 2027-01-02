@@ -64,6 +64,14 @@ public final class ShadeFrame {
 	public final Vector3f sunDir = new Vector3f(0, 1, 0), moonDir = new Vector3f(0, -1, 0);
 	private final Vector3f scratchSunView = new Vector3f();
 	public float moonPhase = 1f;
+	/** (lunar orbit) The share of the sun's light an eclipse leaves (1 = none covered), and of the moonlight the Earth's shadow leaves. */
+	public float sunVisible = 1f, moonLit = 1f;
+	/**
+	 * (red moon) What turns the moon red this frame: moonRed the lunar orbit's eclipse (the share of the disc in the Earth's umbra),
+	 * moonRedExt the blood moon (#174; ShadeBloodMoon.turned). ShadeBloodMoon makes one tint of the two for the moonlight, the sky and
+	 * the glow; the disc takes them apart (the eclipse's shadow is drawn on it per pixel, the blood moon is shadeBloodDisc).
+	 */
+	public float moonRed, moonRedExt;
 	public final ShadeSky.Result sky = new ShadeSky.Result();
 	public float sunIntensity, moonIntensity, mie = 1f;
 	public final float[] blockLight = {3.8f, 1.62f, 0.38f}; // torches: rich warm amber (~2200 K), hot core, steep falloff (shadeBlockCurve)
@@ -175,8 +183,11 @@ public final class ShadeFrame {
 	public void updateAtmosphere(float dtSeconds, boolean snap) {
 		float skyRain = skyRain();
 		ShadeSky.sunsetAway = this.sunsetAway = Live.f(ShadeLook.U + "sunsetAway", 1f, 0f, 1f);
+		// (eclipse light) the menu's strengths (user.eclipseGlow, user.eclipseMetal): 1 = as designed, 0 = off
+		ShadeSky.eclipseGlowAmount = Live.f(ShadeLook.U + "eclipseGlow", 1f, 0f, 3f);
+		ShadeSky.eclipseMetalAmount = Live.f(ShadeLook.U + "eclipseMetal", 1f, 0f, 3f);
 		ShadeSky.Sky s = new ShadeSky.Sky(this.sunDir.x, this.sunDir.y, this.sunDir.z, this.moonDir.x, this.moonDir.y, this.moonDir.z, this.moonPhase,
-			skyRain, this.thunder);
+			skyRain, this.thunder, this.sunVisible, this.moonLit);
 		ShadeSky.compute(s, this.sky);
 		this.sunIntensity = s.sunIntensity();
 		this.moonIntensity = s.moonIntensity();
@@ -301,6 +312,15 @@ public final class ShadeFrame {
 		// shadeNightLand; 0 = as before), once a frame here: worked out per pixel in the fog it cost 0.36 ms over a lake
 		if (ShadeLook.nightHorizon() && this.dimension == DIM_OVERWORLD)
 			b.putFloat(HORIZON + 28, NIGHT_LAND * ShadeSky.smoothstep(0.10f, 0.22f, -this.sunDir.y) * (1f - skyRain));
+		// (lunar orbit) horizon[2..5].w, a solar eclipse's: the totality glow's and the metallic light's strength (shade_common.metal
+		// shadeEclipseSky), the corona's seed, and whether the soft shadows throw crescents this frame (shade_m2.metal shadeCrescent;
+		// only while the moon covers part of the sun, so that every other frame leaves it at the first test)
+		b.putFloat(HORIZON + 44, ShadeSky.eclipseGlowAmount).putFloat(HORIZON + 60, ShadeSky.eclipseMetalAmount);
+		if (LunarOrbit.active()) {
+			LunarOrbit.State lunar = LunarOrbit.current();
+			b.putFloat(HORIZON + 76, lunar.coronaSeed);
+			b.putFloat(HORIZON + 92, lunar.sunCover > 0 && Live.b(ShadeLook.U + "eclipseCrescents", true) ? 1f : 0f);
+		}
 		put4(b, CASCADE_SPLITS, this.cascadeSplit0, this.cascadeSplit1, this.cascadeTexel0, this.cascadeTexel1);
 		put4(b, SHADOW_PARAMS, 1f / this.shadowResolution, this.shadowResolution, this.shadowDepthBias, this.shadowNormalOffset);
 		put4(b, SCREEN, this.width, this.height, 1f / this.width, 1f / this.height);

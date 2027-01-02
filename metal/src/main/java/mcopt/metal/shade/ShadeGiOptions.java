@@ -213,6 +213,7 @@ final class ShadeGiOptions {
 	private static void setCatchUp(int p) {
 		CATCH_UP.set(p);
 		if (System.getProperty(ShadePixelGi.YOUNG_PATHS) != null) {
+			ShadeSettings.remember(ShadePixelGi.YOUNG_PATHS);
 			System.clearProperty(ShadePixelGi.YOUNG_PATHS);
 			ShadeSettings.changed(ShadePixelGi.YOUNG_PATHS, null);
 		}
