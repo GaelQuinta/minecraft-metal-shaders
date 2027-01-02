@@ -109,6 +109,8 @@ public final class DynLights {
 	/** The occupancy's CPU bits and the generation last copied to the GPU. */
 	private static long occAddress;
 	private static int occUploaded = Integer.MIN_VALUE;
+	/** (realistic, soft edges) The window's min block corner of the copy last uploaded (what the GPU's bits belong to); w 1 = set. */
+	private static final int[] occUploadedOrigin = new int[4];
 	private static final ByteBuffer[] ring = new ByteBuffer[RING];
 	private static int slot;
 	private static Occupancy occupancy;
@@ -256,7 +258,7 @@ public final class DynLights {
 				long err = stack.nmalloc(1, 4096);
 				MemoryUtil.memPutByte(err, (byte) 0);
 				long t0 = mcopt.metal.shade.ShadeCompile.now();
-				state = DynLightNative.create(ctx, MemoryUtil.memAddress(src), BYTES, RING, Math.max(1, DynLightConfig.VOLUMES), Occupancy.BYTES, IRR_X, IRR_Y, IRR_Z, err, 4096);
+				state = DynLightNative.create(ctx, MemoryUtil.memAddress(src), BYTES, RING, DynLightConfig.CAPACITY, Occupancy.BYTES, IRR_X, IRR_Y, IRR_Z, err, 4096);
 				mcopt.metal.shade.ShadeCompile.setup("dynamic lights", t0);
 				if (state == 0) throw new IllegalStateException(MemoryUtil.memUTF8(err));
 				flood = DynLightNative.hasFlood(state);
@@ -285,6 +287,15 @@ public final class DynLights {
 			}
 			return false;
 		}
+	}
+
+	/** The occupancy's bits into the next GPU slot when they changed since the last copy (and the window it belongs to). */
+	private static void uploadOccupancy() {
+		if (occupancy.generation == occUploaded) return;
+		DynLightNative.occupancy(state, occAddress);
+		occUploaded = occupancy.generation;
+		occupancy.origin(occUploadedOrigin);
+		OccWindow.set(occUploadedOrigin[0], occUploadedOrigin[1], occUploadedOrigin[2], !fallback && occUploadedOrigin[3] != 0);
 	}
 
 	// ---- the CPU side of a frame ----------------------------------------------------------------------------------------
@@ -364,8 +375,15 @@ public final class DynLights {
 				s.wantVolume = want;
 			}
 			// (2.0.1 opt) only update block occupancy when at least one light actually needs a visibility volume!
+			// (realistic) or when the soft block edges read it (shade_edges.metal): then every change goes up this frame
+			boolean edges = mcopt.metal.shade.Realistic.edges() > 0f;
+			if (edges && volumes == 0) {
+				occupancy.update(level, camX, camY, camZ, DynLightConfig.OCC_BUDGET_US * 1000L);
+				uploadOccupancy();
+			}
 			if (volumes > 0) {
 				occupancy.update(level, camX, camY, camZ, DynLightConfig.OCC_BUDGET_US * 1000L);
+				if (edges) uploadOccupancy();
 				int gen = occupancy.generation;
 				for (int i = 0; i < count; i++) {
 					Src s = ACTIVE.get(i);
@@ -415,7 +433,7 @@ public final class DynLights {
 		int gz0 = Math.floorDiv((int) Math.floor(camZ) + 4, CELL) * CELL - GRID_Z * CELL / 2;
 		b.putInt(0, count).putInt(4, volumes).putInt(8, frame).putInt(12, fastOmni ? 1 : 0);
 		b.putFloat(16, (float) (gx0 - camX)).putFloat(20, (float) (gy0 - camY)).putFloat(24, (float) (gz0 - camZ)).putFloat(28, 1f / CELL);
-		b.putFloat(32, Math.max(1, DynLightConfig.VOLUMES)).putFloat(36, DynLightConfig.strength()).putFloat(40, DynLightConfig.spec()).putFloat(44, DynLightConfig.entity());
+		b.putFloat(32, DynLightConfig.CAPACITY).putFloat(36, DynLightConfig.strength()).putFloat(40, DynLightConfig.spec()).putFloat(44, DynLightConfig.entity());
 		int ix0 = (int) Math.floor(camX) - IRR_X / 2, iy0 = (int) Math.floor(camY) - IRR_Y / 2, iz0 = (int) Math.floor(camZ) - IRR_Z / 2;
 		b.putFloat(48, (float) (ix0 - camX)).putFloat(52, (float) (iy0 - camY)).putFloat(56, (float) (iz0 - camZ)).putFloat(60, count > 0 && !fastOmni ? 1f : 0f);
 		// (2.0.1 opt) skip zeroing + uploading 24 KB cells grid when count == 0 (shaders early-exit on info.x == 0)
@@ -462,10 +480,7 @@ public final class DynLights {
 			b.position(0);
 		}
 		if (dirty > 0) {
-			if (occupancy.generation != occUploaded) {
-				DynLightNative.occupancy(state, occAddress);
-				occUploaded = occupancy.generation;
-			}
+			uploadOccupancy();
 			DynLightNative.vis(enc, state, visParams, VIS_PARAMS, dirty);
 		}
 		if (count > 0 && !fastOmni) {
@@ -498,7 +513,15 @@ public final class DynLights {
 		}
 	}
 
-	private static final boolean[] SLAB_USED = new boolean[Math.max(1, DynLightConfig.VOLUMES)];
+	private static final boolean[] SLAB_USED = new boolean[DynLightConfig.CAPACITY];
+
+	public static void reloadPreset(int tier) {
+		int count = DynLightConfig.volumes(tier);
+		if (count < DynLightConfig.VOLUMES) {
+			for (Src s : SOURCES.values()) if (s.slab >= count) freeSlab(s);
+		}
+		DynLightConfig.VOLUMES = count;
+	}
 
 	private static int allocSlab() {
 		for (int i = 0; i < DynLightConfig.VOLUMES; i++) {

@@ -16,11 +16,20 @@ JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
 rm -rf "$OUT" && mkdir -p "$OUT/classes"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/pipecheck.m" -o "$OUT/pipecheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/vlcheck.m" -o "$OUT/vlcheck"
+clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/fxcheck.m" -o "$OUT/fxcheck"
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/cloudcheck.m" -o "$OUT/cloudcheck"
 CP="$METAL/build/classes/java/main:$METAL/src/main/resources:$(find ~/.gradle/caches -name 'jspecify-*.jar' | grep -v sources | head -1)"
-"${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java"
+"${JAVA_BIN}javac" -d "$OUT/classes" -cp "$CP" "$HERE/ShadeMslDump.java" "$HERE/EntityVariants.java"
 # VALIDATE_PROPS="-Dx=y ...": more switches for the dump (e.g. a startup-only shader variant under test)
 "${JAVA_BIN}java" -Dmcopt.shade=true -Dmcopt.shade.glossy=true $VALIDATE_PROPS -cp "$OUT/classes:$CP" ShadeMslDump "$OUT/variants"  # opt-in features on: the widest variant
+# Exercise hand, guide, glint and particle variants even when no game dump is available.
+for pbr in false true; do
+	for gi in false true; do
+		"${JAVA_BIN}java" $VALIDATE_PROPS -Dmcopt.shade=true -Dmcopt.shade.entityPbr=$pbr -Dmcopt.shade.pbr.ssr=true \
+			-Dmcopt.shade.experimental=$gi -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
+	done
+done
+"${JAVA_BIN}java" -Dmcopt.shade=false -Dmcopt.shade.entityPbr=true -cp "$OUT/classes:$CP" mcopt.metal.shade.EntityVariants "$OUT/variants"
 cp "$HERE"/gen_*.fs.metal "$OUT/"
 cd "$OUT"
 fail=0
@@ -30,9 +39,23 @@ done
 # (v12, mcopt 0.3: no Sodium terrain variants when its sources are gone; own terrain is tools/shade/own/check.sh)
 [ -f variants/shade_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/shade_translucentnowater.vs.metal variants/shade_translucentnowater.fs.metal || fail=1; }
 # Distant Horizons' LOD terrain: our vertex and fragment stages agree (FT2.8: the packed flat word)
-for v in dh_terrain dh_terrain_jitter; do
-	for fs in dh_terrain dh_terrain_water; do
-		PIPECHECK_HDR= ./pipecheck auto "variants/$v.vs.metal" "variants/$fs.fs.metal" || fail=1
+# Both passes carry the extra attachment. Only opaque writes it.
+# DH 3.5 pulls records from a texture and a table, with no vertex descriptor.
+for layout in dh33 dh34 dh35 dh35_blocks; do
+	case "$layout" in
+		dh33) v=dh_terrain ;;
+		dh34) v=dh_terrain_34 ;;
+		dh35) v=dh_terrain_35 ;;
+		dh35_blocks) v=dh_terrain_35_blocks ;;
+	esac
+	for vs in "$v" "${v}_jitter"; do
+		for fs in "${v}_ao" "${v}_ssgi"; do
+			PIPECHECK_DH_AO=1 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+		done
+		for fs in "$v" "${v}_water" "${v}_water_stars"; do
+			PIPECHECK_DH_AO=0 ./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+			./pipecheck "$layout" "variants/$vs.vs.metal" "variants/$fs.fs.metal" || fail=1
+		done
 	done
 done
 [ -f variants/hdr_translucentnowater.vs.metal ] && { ./pipecheck sodium variants/hdr_translucentnowater.vs.metal variants/hdr_translucentnowater.fs.metal || fail=1; }
@@ -45,6 +68,7 @@ for k in solid cutout translucent; do
 done
 ./pipecheck compile variants/motion_blur.metal || fail=1
 ./pipecheck compile variants/dof.metal || fail=1
+./fxcheck variants/fx.metal || fail=1
 for i in 0 1; do ./pipecheck pos variants/sky$i.vs.metal variants/sky$i.fs.metal || fail=1; ./pipecheck pos variants/hdrsky$i.vs.metal variants/hdrsky$i.fs.metal || fail=1; done
 # M3.3 (dims): the sky's lean variant and the reduced-resolution aurora pass (ShadeAurora, RGBA16F target)
 for i in 0 1; do ./pipecheck pos variants/hdrsky$i.vs.metal variants/hdrskylean$i.fs.metal || fail=1; done
@@ -55,7 +79,11 @@ for i in 0 1; do ./pipecheck postexcolor variants/endsky$i.vs.metal variants/end
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr || fail=1
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr_dims || fail=1
 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr_lean || fail=1 # (v12-opt) the lean final pass
-for fn in shade_final_hdr shade_final_hdr_dims shade_final_hdr_lean; do
+./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs shade_final_xdr_lean4 || fail=1 # the lean pass with upsample mode 4
+for fn in shade_final_xdr_froxel shade_final_xdr_lean_froxel; do # reading the volumetric light from its froxels
+	./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs $fn || fail=1
+done
+for fn in shade_final_hdr shade_final_hdr_dims shade_final_hdr_lean shade_final_hdr_lean4 shade_final_hdr_froxel shade_final_hdr_lean_froxel; do
 	PIPECHECK_FULL_HDR=1 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs "$fn" || fail=1
 done
 ./pipecheck compile variants/post.metal || fail=1
@@ -103,6 +131,7 @@ if [ -n "$MCOPT_GEN_DIR" ]; then
 fi
 # AO compiles the same standalone source as the game and checks it on synthetic opaque depth.
 "$HERE/aocheck.sh" || fail=1
+"$HERE/ssgicheck.sh" dh || fail=1
 # TAAU passes (mctaa.m + taa.metal): both TAA_HDR variants, real resolve + output pipelines
 TMPDIR="$OUT" "$HERE/taatest/run.sh" compile || fail=1
 echo "validate: $([ $fail = 0 ] && echo ALL OK || echo FAILURES) ($OUT)"

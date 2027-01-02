@@ -33,7 +33,12 @@ abstract class ShadeLevelRendererMixin {
 	@Inject(method = "render", at = @At("HEAD"))
 	private void mcopt$shadeFrame(GraphicsResourceAllocator resourceAllocator, boolean renderOutline, CameraRenderState cameraState, GpuBufferSlice terrainFog,
 		Vector4f fogColor, boolean shouldRenderSky, boolean consistentDepthRequired, CallbackInfo ci) {
-		ShadeFrameUpdater.update(cameraState);
+		ShadeFrameUpdater.update(cameraState, shouldRenderSky);
+	}
+
+	@Inject(method = "executeSolid", at = @At("HEAD"))
+	private void mcopt$beforeSolid(CallbackInfo ci) {
+		ShadePost.beforeSolid();
 	}
 
 	@Inject(method = "executeSolid", at = @At("RETURN"))

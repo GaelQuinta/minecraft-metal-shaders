@@ -1,15 +1,22 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
 package mcopt.metal.shade;
 
+import java.io.IOException;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import mcopt.metal.MetalBridge;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import static java.lang.foreign.ValueLayout.*;
+import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /**
  * Path tracing's shaders compiled before they are needed (mcgiwarm.h). With Metal's shader cache cold (the first launch, the
@@ -27,11 +34,14 @@ import static java.lang.foreign.ValueLayout.*;
 public final class GiWarmUp {
 	static final String KEY = "mcopt.shade.ptgi.test.warmup";
 	/**
-	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), on by
-	 * default: opened in the background at the first compile, written back only when pipelines were added to it, a few seconds
-	 * after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's hash, the GPU and the OS
-	 * build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that cannot be read is
-	 * replaced.
+	 * A per-machine binary archive of the ray and composition pipelines under the game directory (mcgiarchive.h), off by
+	 * default since 18 December 2026: opened in the background at the first compile, written back only when pipelines were
+	 * added to it, a few seconds after a warm-up ends or path tracing stops (saveArchive). Its name carries the shader source's
+	 * hash, the GPU and the OS build, so a mod, GPU or macOS change starts a new one (the old ones are deleted) and a file that
+	 * cannot be read is replaced. Off because every archive given a pipeline leaves a working folder of its size (hundreds of
+	 * MB) in the user's cache (com.apple.gpuarchiver under the Java process's cache folder) that Metal removes neither when
+	 * the archive is released nor when the process exits (macOS 27.2), one or two a session; and Metal's own shader cache
+	 * already keeps the same pipelines. Off, the files an earlier version wrote are deleted (dropArchives).
 	 */
 	static final String ARCHIVE = "mcopt.shade.ptgi.test.archive";
 	/**
@@ -40,7 +50,7 @@ public final class GiWarmUp {
 	 * false: every slot, no gate, as before.
 	 */
 	static final String GATE = "mcopt.shade.ptgi.test.warmGate";
-	private static boolean configured, lowered, titleTried, archiveTried;
+	private static boolean configured, lowered, titleTried, archiveTried, archiveDropped;
 	private static volatile boolean archiveOpen;
 	// A file read this session and not yet written anew (mcgiarchive.h); and whether a warm-up completed its full list
 	private static volatile boolean archiveRead, warmDone;
@@ -320,6 +330,11 @@ public final class GiWarmUp {
 	public static void worldLeft() {
 		firstWorldNs = startUpNs = screenClosedNs = 0;
 		timelineSaid = false;
+		synchronized (GiWarmUp.class) { // (the compile notice watched for again)
+			noticeOpen = true;
+			noticeShown = false;
+			compilingNs = idleNs = 0;
+		}
 		NOT_TRACED.clear();
 	}
 
@@ -482,6 +497,87 @@ public final class GiWarmUp {
 			mc.player.sendOverlayMessage(net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
 				net.minecraft.network.chat.Component.literal(debugPart())));
 		}
+		try {
+			notice(mc.player);
+		} catch (Throwable t) {
+			// (no notice)
+		}
+	}
+
+	// ---- the chat notice while shaders compile in a world just joined (18 December 2026) ---------------------------------
+	/**
+	 * A chat line when a world is joined while path tracing's shaders are still compiling where the frames wait for them
+	 * (default true, read live): the tracer's preparation not done, or builds the frames asked for still waiting while the
+	 * warm-up compiles (or is switched off), for over a second. The warm-up running in the background is not enough on its
+	 * own: once the frames' pipelines are in Metal's cache it does not make them stutter, however long it runs (with the
+	 * cache warm the preparation and each frame's build take milliseconds, and nothing is said). "shaders ready" once the
+	 * warm-up has ended, nothing waits and traced light has been on screen for two seconds, only if the first line was said.
+	 * Once per world joined (a dimension change is not a join) and never again in that world: closed, the first line not
+	 * said, once traced light has been on screen for two seconds with nothing waiting. Path tracing switched off and on
+	 * again in play starts the warm-up anew and makes the frames wait for the tracer with every shader compiled; that
+	 * said the line and "shaders ready" right after it (seen in play, 19 December 2026), and is the progress bar's to show.
+	 */
+	static final String NOTICE = "mcopt.shade.ptgi.compileNotice";
+	/** Whether the notice is watched for (from a world joined until it closes), and whether it was said. */
+	private static boolean noticeOpen = true, noticeShown;
+	private static long compilingNs, idleNs;
+
+	/** worldFrame, render thread: the notice, then its ready line, said at most once each per world joined. */
+	private static void notice(net.minecraft.client.player.LocalPlayer player) {
+		if (!Live.b(NOTICE, true)) return;
+		boolean warming = running && !stopping;
+		if (!noticeOpen) return;
+		if (failed() || ShadePathGi.failed()) { // (the action bar says the failure)
+			noticeOpen = false;
+			return;
+		}
+		long now = System.nanoTime();
+		if (!ShadePixelGi.tracerReady() || ((warming || !on()) && framesWaiting())) { // (a wait with nothing compiling is not this)
+			idleNs = 0;
+			if (compilingNs == 0) compilingNs = now;
+			if (noticeShown || now - compilingNs < 1_000_000_000L) return;
+			noticeShown = true;
+			String text = warming && total > 0 && built > 0
+				? String.format(Locale.ROOT, ShadeLang.t("los sombreadores se compilan en segundo plano (%d de %d). Puede haber tirones durante uno o dos minutos.",
+					"shaders are compiling in the background (%d of %d). Expect stuttering for the first minute or two."), built, total)
+				: ShadeLang.t("los sombreadores se compilan en segundo plano. Puede haber tirones durante uno o dos minutos.",
+					"shaders are compiling in the background. Expect stuttering for the first minute or two.");
+			say(player, text);
+			return;
+		}
+		compilingNs = 0;
+		if (!tracedRecently() || (noticeShown && warming)) { // (said: ready only once the warm-up has ended)
+			idleNs = 0;
+			return;
+		}
+		if (idleNs == 0) idleNs = now;
+		if (now - idleNs < 2_000_000_000L) return;
+		if (noticeShown) say(player, ShadeLang.t("sombreadores listos", "shaders ready"));
+		noticeOpen = false;
+	}
+
+	/** Whether builds the frames asked for are still waiting (needed(), read without allocating): the notice, per frame. */
+	private static boolean framesWaiting() {
+		try (MemoryStack stack = MemoryStack.stackPush()) {
+			long out = stack.nmalloc(8, 12 * 8);
+			Native.URGENT.invokeExact(out);
+			double asked = MemoryUtil.memGetDouble(out + 8) + MemoryUtil.memGetDouble(out + 16) + MemoryUtil.memGetDouble(out + 24);
+			return MemoryUtil.memGetDouble(out + 80) < asked;
+		} catch (Throwable t) {
+			return false;
+		}
+	}
+
+	/**
+	 * The line in the chat, and in the log: the game logs a chat line ("[CHAT]") only when the chat shows it, and with the
+	 * chat hidden (Chat: Hidden, chatVisibility:2) it shows and logs none, this one included.
+	 */
+	private static void say(net.minecraft.client.player.LocalPlayer player, String text) {
+		var line = net.minecraft.client.Options.genericValueLabel(net.minecraft.network.chat.Component.literal(ShadeGiOptions.PATH_TRACING.caption()),
+			net.minecraft.network.chat.Component.literal(text));
+		player.sendSystemMessage(line);
+		boolean hidden = net.minecraft.client.Minecraft.getInstance().options.chatVisibility().get() == net.minecraft.world.entity.player.ChatVisiblity.HIDDEN;
+		System.out.println("[mcopt] PTGI: chat notice" + (hidden ? " (the chat is hidden: not shown)" : "") + ": " + line.getString());
 	}
 
 	// ---- the progress bar at the bottom of the screen (12 December 2026) ---------------------------------------------------
@@ -591,7 +687,11 @@ public final class GiWarmUp {
 
 	/** Before a preparation or a warm-up: the preparation queue's QoS, utility with the warm-up on (once it changes). */
 	static synchronized void configure() throws Throwable {
-		if (!archiveTried && Live.b(ARCHIVE, true)) openArchive();
+		if (!archiveTried && Live.b(ARCHIVE, false)) openArchive();
+		else if (!archiveTried && !archiveDropped) {
+			archiveDropped = true;
+			ARCHIVE_WORKER.execute(GiWarmUp::dropArchives);
+		}
 		// the first frame's set (mcgihold.h, giFrameSet): these settings, the last session's at them read once
 		int features = features();
 		Native.FRAME_FEATURES.invokeExact(features, ShadeConfig.HDR_FORMAT);
@@ -928,6 +1028,64 @@ public final class GiWarmUp {
 			if (r == 0 || detailLog()) System.out.println("[mcopt] PTGI shaders: binary archive " + (r == 1 ? "read" : r == 2 ? "started" : "unavailable") + " (" + ARCHIVE + ")");
 		} catch (Throwable t) {
 			System.out.println("[mcopt] PTGI shaders: no binary archive: " + t);
+		}
+	}
+
+	/** Open each component from the filesystem root without following links. Keep the directory handle for all deletes. */
+	private static SecureDirectoryStream<Path> openArchiveDirectory(Path dir) throws IOException {
+		if (dir.getParent() == null) {
+			var root = Files.newDirectoryStream(dir);
+			if (root instanceof SecureDirectoryStream<Path> secure) return secure;
+			root.close();
+			throw new IOException("Secure directory operations unavailable");
+		}
+		try (var parent = openArchiveDirectory(dir.getParent())) {
+			return parent.newDirectoryStream(dir.getFileName(), NOFOLLOW_LINKS);
+		}
+	}
+
+	/** Archive off: remove only this game's old archives and abandoned saves, once on the worker. */
+	private static void dropArchives() {
+		try {
+			Path dir = frameSetPath().getParent().toAbsolutePath();
+			for (Path part : dir) if (part.toString().equals("..")) return;
+			dropArchives(dir.normalize());
+		} catch (Throwable t) {
+			// No cache or unsafe path: leave it alone.
+		}
+	}
+
+	private static void dropArchives(Path dir) throws IOException {
+		Path cacheRoot = dir.getParent();
+		if (!cacheRoot.endsWith("mcopt-cache") || !dir.endsWith("ptgi")) return;
+		try (var files = openArchiveDirectory(dir)) {
+			Path realRoot = cacheRoot.toRealPath();
+			if (!realRoot.equals(cacheRoot) || !dir.toRealPath().equals(realRoot.resolve("ptgi"))) return;
+			// giArchivePath: shaderHash's eight bytes in hex, GPU and OS (localized, sanitized by mcgiarchive.h).
+			// Saves append .<pid>.tmp, or just .tmp in earlier builds.
+			String field = "[\\p{L}\\p{M}\\p{N}_-]";
+			Pattern archive = Pattern.compile("ptgi-[0-9a-f]{16}-" + field + "+-" + field + "*[0-9]" + field + "*"
+				+ "\\.binarchive(?:\\.(?:([1-9][0-9]{0,9})\\.)?tmp)?");
+			int dropped = 0, saves = 0;
+			long bytes = 0;
+			for (Path entry : files) {
+				Path name = entry.getFileName();
+				var match = archive.matcher(name.toString());
+				if (!match.matches()) continue;
+				try {
+					if (match.group(1) != null && ProcessHandle.of(Integer.parseInt(match.group(1))).isPresent()) continue;
+					var attrs = files.getFileAttributeView(name, BasicFileAttributeView.class, NOFOLLOW_LINKS).readAttributes();
+					if (!attrs.isRegularFile()) continue;
+					files.deleteFile(name);
+					if (name.toString().endsWith(".tmp")) saves++;
+					else dropped++;
+					bytes += attrs.size();
+				} catch (IOException | IllegalArgumentException e) {
+					// A vanished file, an invalid pid or a failed delete: skip it.
+				}
+			}
+			if (dropped + saves > 0) System.out.println(String.format(Locale.ROOT, "[mcopt] PTGI shaders: binary archive off (%s): deleted %d earlier archive file(s) and %d unfinished save(s), %.1f MB",
+				ARCHIVE, dropped, saves, bytes / 1048576.0));
 		}
 	}
 

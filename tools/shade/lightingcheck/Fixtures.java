@@ -29,7 +29,7 @@ public class Fixtures {
         return f;
     }
     static byte[] pack(ShadeFrame f, ShadeLook l) {
-        ByteBuffer b = ByteBuffer.allocateDirect(ShadeFrame.SIZE + ShadeLook.SIZE + 96).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer b = ByteBuffer.allocateDirect(ShadeFrame.SIZE + ShadeLook.SIZE + 112).order(ByteOrder.LITTLE_ENDIAN);
         f.pack(b.slice(0, ShadeFrame.SIZE)); l.pack(b.slice(ShadeFrame.SIZE, ShadeLook.SIZE), f);
         int p = ShadeFrame.SIZE + ShadeLook.SIZE;
         b.putFloat(p+64, 2); b.putFloat(p+68, 4); b.position(p+72); l.putHdrCurve(b, 4); b.putFloat(p+92, 1);
@@ -39,6 +39,113 @@ public class Fixtures {
         System.setProperty("mcopt.shade.light2", name.equals("oldlight") ? "false" : "true");
         ShadeFrame f = frame(name); ShadeLook l = new ShadeLook(); f.updateAtmosphere(0, true); l.update(f, 0, 1f/60); l.snapExposure();
         return pack(f, l);
+    }
+    static void materialLook(Path out) throws Exception {
+        String[] keys = {"mcopt.shade.blackHole", "mcopt.shade.user.blackHoleDisk", "mcopt.shade.pbr.singleTap",
+                         "mcopt.shade.lava.noise", "mcopt.shade.lava.max"};
+        String[] values = {"large", "1.75", "true", "0", "0.25"};
+        String[] previous = new String[keys.length];
+        for (int i = 0; i < keys.length; i++) previous[i] = System.setProperty(keys[i], values[i]);
+        try {
+            for (int noise = 0; noise <= 1; noise++) {
+                System.setProperty(keys[3], Integer.toString(noise));
+                byte[] data = snapshot("outdoor");
+                ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
+                check(ShadeLook.WATER_SKY == 1424 && ShadeLook.HAND_GLOW == 1440 && ShadeLook.SURFACE_FX == 1456 && ShadeLook.END_FX == 1472, "merged ShadeLook offsets");
+                check(ShadeLook.SIZE == 1488 && ShadeLook.SIZE == ShadeLook.END_FX + 16 && ShadeLook.SIZE <= 1536, "look ring slot");
+                check(b.getLong(ShadeLook.HAND_GLOW) == 0L, "no held lamps by default");
+                check(b.getFloat(ShadeLook.LOOK_EM + 8) == .0698f && b.getFloat(ShadeLook.LOOK_EM + 12) == 1.75f, "black hole lanes");
+                check(b.getFloat(ShadeLook.PBR2 + 12) == 1 && b.getFloat(ShadeLook.PBR3) == noise, "single tap and lava noise");
+                check(b.getFloat(ShadeLook.PBR3 + 12) == noise * (100 + 256 * 25 + 65536 * 26), "lava range");
+                Files.write(out.resolve("lava-" + noise + ".bin"), data);
+            }
+        } finally {
+            for (int i = 0; i < keys.length; i++) {
+                if (previous[i] == null) System.clearProperty(keys[i]); else System.setProperty(keys[i], previous[i]);
+            }
+        }
+        System.out.println("OK independent black hole, single tap and lava controls");
+    }
+    /** (issue #168) the air haze's colour: blue as released at 0 and unset, one sigma for every channel at 1, the same luminance all along. */
+    static void hazeColour() {
+        String key = "mcopt.shade.user.hazeColour";
+        byte[] released = snapshot("outdoor");
+        float[] first = null;
+        try {
+            for (float k : new float[] {0f, .25f, .5f, 1f}) {
+                System.setProperty(key, Float.toString(k));
+                byte[] now = snapshot("outdoor");
+                if (k == 0f) check(Arrays.equals(released, now), "haze colour 0 is the released uniform, bit for bit");
+                ByteBuffer b = ByteBuffer.wrap(now).order(ByteOrder.LITTLE_ENDIAN).position(ShadeFrame.SIZE).slice().order(ByteOrder.LITTLE_ENDIAN);
+                float r = b.getFloat(ShadeLook.FOG_R), g = b.getFloat(ShadeLook.FOG_R + 4), bl = b.getFloat(ShadeLook.FOG_R + 8);
+                float y = .2126f * r + .7152f * g + .0722f * bl;
+                if (first == null) first = new float[] {bl / r, y};
+                check(Math.abs(y / first[1] - 1) < 1e-4f, "the haze's density stays at colour " + k);
+                check(k < 1f || Math.abs(bl / r - 1) < 1e-4f && Math.abs(g / r - 1) < 1e-4f, "neutral haze");
+                // only the air layer's extinction moves
+                for (int i = 0; i < now.length; i++) check(i >= ShadeFrame.SIZE + ShadeLook.FOG_R && i < ShadeFrame.SIZE + ShadeLook.FOG_R + 12 || now[i] == released[i], "only fogR.rgb moves");
+                System.out.printf(Locale.ROOT, "  haze colour %3.0f%%: blue / red extinction %.2f%n", k * 100, bl / r);
+            }
+        } finally { System.clearProperty(key); }
+        System.out.println("OK air haze colour");
+    }
+    /** (issue #218) Snell's window under water: 0 in the shader's units (the real window) as released and unset, open at 0 %. */
+    static void snellWindow() {
+        String key = "mcopt.shade.water.snell";
+        byte[] released = snapshot("underwater");
+        int at = ShadeFrame.SIZE + ShadeLook.WATER_SKY;
+        try {
+            for (float k : new float[] {1f, .75f, .25f, 0f}) {
+                System.setProperty(key, Float.toString(k));
+                byte[] now = snapshot("underwater");
+                check(k < 1f || Arrays.equals(released, now), "Snell 100 % is the released uniform, bit for bit");
+                check(ByteBuffer.wrap(now).order(ByteOrder.LITTLE_ENDIAN).getFloat(at) == 1f - k, "window opening at " + k);
+                for (int i = 0; i < now.length; i++) check(i >= at && i < at + 4 || now[i] == released[i], "only waterSky.x moves");
+            }
+        } finally { System.clearProperty(key); }
+        System.out.println("OK Snell's window");
+    }
+    static void endLook(Path out) throws Exception {
+        String[] keys = {"mcopt.shade.endGalaxies", "mcopt.shade.endVoid", "mcopt.shade.blackHole",
+                         "mcopt.shade.dims.endFog", "mcopt.shade.snowGlow", "mcopt.shade.entityRim"};
+        String[] previous = Arrays.stream(keys).map(System::clearProperty).toArray(String[]::new);
+        try {
+            for (int mode = 0; mode < 8; mode++) {
+                for (int i = 0; i < 3; i++) {
+                    if ((mode & (1 << i)) != 0) System.setProperty(keys[i], i == 2 ? "large" : "1");
+                    else if (i < 2) System.setProperty(keys[i], "0"); // galaxies/storm default on in this branch: 0 is off
+                    else System.clearProperty(keys[i]);
+                }
+                if (mode == 1) {
+                    System.setProperty(keys[3], "2");
+                    System.setProperty(keys[4], "1.5");
+                    System.setProperty(keys[5], "0.5");
+                }
+                byte[] data = snapshot("end");
+                ByteBuffer b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+                int e = ShadeFrame.SIZE + ShadeLook.END_FX, s = ShadeFrame.SIZE + ShadeLook.SURFACE_FX;
+                check(b.getFloat(e) == (mode & 1) && b.getFloat(e + 8) == ((mode >> 1) & 1), "galaxies and void independent");
+                check(b.getFloat(e + 4) == (mode == 0 ? 1f : 2f), "layered fog default and upper limit");
+                check(b.getFloat(s) == 0 && b.getFloat(s + 4) == (mode == 0 ? 0f : 1.5f)
+                    && b.getFloat(s + 8) == (mode == 0 ? 0f : 0.5f), "surface controls independent");
+                // Stand in for the game's End palette, key light and camera at island height.
+                b.putFloat(ShadeFrame.CAMERA_BLOCK + 4, 64f);
+                b.putFloat(ShadeFrame.LIGHT_DIR_WORLD, .6f).putFloat(ShadeFrame.LIGHT_DIR_WORLD + 4, .8f)
+                    .putFloat(ShadeFrame.LIGHT_DIR_WORLD + 8, 0f);
+                for (int i = 0; i < 8; i++) {
+                    int c = ShadeFrame.HORIZON + 16 * i;
+                    b.putFloat(c, .12f).putFloat(c + 4, .06f).putFloat(c + 8, .28f);
+                }
+                Files.write(out.resolve("end-" + mode + ".bin"), data);
+            }
+            ByteBuffer overworld = ByteBuffer.wrap(snapshot("outdoor")).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < 4; i++) check(overworld.getFloat(ShadeFrame.SIZE + ShadeLook.END_FX + 4 * i) == 0,
+                "End controls cleared in the Overworld");
+        } finally {
+            for (int i = 0; i < keys.length; i++) {
+                if (previous[i] == null) System.clearProperty(keys[i]); else System.setProperty(keys[i], previous[i]);
+            }
+        }
     }
     public static void main(String[] args) throws Exception {
         Path out = Path.of(args[0]); Files.createDirectories(out);
@@ -53,6 +160,10 @@ public class Fixtures {
         }
         System.setProperty("mcopt.shade.light2", "true");
         if (baseline) return;
+        materialLook(out);
+        hazeColour();
+        snellWindow();
+        endLook(out);
         caveLook(out);
         // Current is the default, and changing the same live option back restores the packed scene.
         ShadeOption option = ShadeOptions.all().stream().filter(o -> o.key.equals(KEY)).findFirst().orElseThrow();

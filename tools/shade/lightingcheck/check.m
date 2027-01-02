@@ -1,4 +1,5 @@
 // Copyright 2026 mcopt-shade contributors. Apache-2.0.
+#include "../look_size.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -25,12 +26,13 @@ static void sizes(id<MTLLibrary> lib,NSData *packed){NSError *error=nil;MTLCompu
  check([dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"probe"] options:MTLPipelineOptionBindingInfo|MTLPipelineOptionBufferTypeInfo reflection:&r error:&error]!=nil,error.description.UTF8String);
  for(id<MTLBinding> b in r.bindings)if(b.type==MTLBindingTypeBuffer){int n=(int)((id<MTLBufferBinding>)b).bufferDataSize;if(b.index==16)FRAME=n;else if(b.index==17)LOOK=n;}
  check(FRAME>0&&LOOK>0,"ShadeFrame and ShadeLook among the probe's buffers");
- if(packed.length!=FRAME+LOOK+96){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 96 are %d + %d + 96\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
+ if(packed.length!=FRAME+LOOK+112){fprintf(stderr,"FAIL uniform size: the fixtures pack %lu bytes, the shader's ShadeFrame + ShadeLook + 112 are %d + %d + 112\n",(unsigned long)packed.length,FRAME,LOOK);exit(1);}
 }
+static id<MTLTexture> noise3dTex;
 static double renderWithTexture(id<MTLComputePipelineState> p,NSData *uniforms,id<MTLBuffer> out,int count,id<MTLBuffer> gpu,id<MTLTexture> tex){
- const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+96,"uniform size");
+ const char *u=uniforms.bytes;check(uniforms.length==FRAME+LOOK+112,"uniform size");
  id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
- [e setComputePipelineState:p];[e setBuffer:out offset:0 atIndex:0];[e setBytes:u+FRAME+LOOK length:96 atIndex:1];
+ [e setComputePipelineState:p];[e setBuffer:out offset:0 atIndex:0];[e setBytes:u+FRAME+LOOK length:112 atIndex:1];
  [e setBytes:u length:FRAME atIndex:16];[e setBytes:u+FRAME length:LOOK atIndex:17];if(gpu)[e setBuffer:gpu offset:0 atIndex:18];
  if(tex)[e setTexture:tex atIndex:0];
  [e dispatchThreads:MTLSizeMake(count,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];[e endEncoding];complete(cb);
@@ -60,6 +62,51 @@ int main(int argc,const char **argv){@autoreleasepool{
  id<MTLLibrary> oldlib=baseline?library(baselineFolder,probe,NO):nil;
  id<MTLComputePipelineState> old=baseline?pipeline(oldlib,@"probe"):nil,oldMeter=baseline?pipeline(oldlib,@"shade_exposure"):nil;
  id<MTLBuffer> result=[dev newBufferWithLength:COUNT*16 options:MTLResourceStorageModeShared],gpu=[dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+ check(LOOK==SHADE_LOOK_BYTES,"ShadeLook probe header matches Metal reflection");
+ render(pipeline(lib,@"specularProbe"),readData([folder stringByAppendingPathComponent:@"outdoor-current.bin"]),result,COUNT,nil);
+ for(int i=0;i<COUNT;i++){
+  const float *v=(const float *)result.contents+i*4;
+  check(v[0]==0 && v[0]<=v[1] && v[1]<v[2] && v[2]<=v[3] && v[3]==1,"specular visibility increases from closed to open");
+ }
+ printf("OK %d specular visibility cases, open and closed limits preserved\n",COUNT);
+ id<MTLComputePipelineState> end=pipeline(lib,@"endProbe");
+ MTLTextureDescriptor *nd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO];
+ id<MTLTexture> noiseTex=[dev newTextureWithDescriptor:nd];
+ const uint16_t texel[4]={0,0,0,0x3800}; // 0.5 in the noise channel
+ [noiseTex replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:texel bytesPerRow:8];
+ MTLTextureDescriptor *nd3=[MTLTextureDescriptor new];nd3.textureType=MTLTextureType3D;nd3.pixelFormat=MTLPixelFormatRGBA16Float;
+ nd3.width=nd3.height=nd3.depth=1;nd3.storageMode=MTLStorageModeShared;nd3.usage=MTLTextureUsageShaderRead;
+ noise3dTex=[dev newTextureWithDescriptor:nd3];
+ const uint16_t texel3[4]={0x3800,0x3800,0,0x3C00};
+ [noise3dTex replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:0 withBytes:texel3 bytesPerRow:8 bytesPerImage:8];
+ float sky[8][4];
+ for(int i=0;i<8;i++){
+  NSData *u=readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"end-%d.bin",i]]);
+  renderWithTexture(end,u,result,4,nil,noiseTex);
+  for(int ray=0;ray<4;ray++){
+   const float *c=(const float *)result.contents+4*ray;
+   for(int k=0;k<3;k++)check(isfinite(c[k])&&c[k]>=0,"finite nonnegative End radiance");
+   check(c[3]==(i==0?0:0.5f),"entity rim in its own lane");
+   sky[i][ray]=lum(c);
+  }
+ }
+ for(int hole=0;hole<=4;hole+=4){
+  for(int ray=0;ray<2;ray++)check(sky[hole+1][ray]>sky[hole][ray],"both galaxies brighten their centres");
+  for(int g=0;g<2;g++)check(fabsf(sky[hole+g+2][2]-sky[hole+g][2])>.001f,"void composed in front of both skies");
+ }
+ check(fabsf(sky[4][3]-sky[0][3])>.001f,"existing black hole still replaces the eclipse");
+ printf("OK 8 combinations of End galaxies, void and black hole across 4 directions\n");
+ id<MTLComputePipelineState> lava=pipeline(lib,@"lavaProbe");
+ for(int noise=0;noise<=1;noise++){
+  render(lava,readData([folder stringByAppendingPathComponent:[NSString stringWithFormat:@"lava-%d.bin",noise]]),result,COUNT,nil);
+  const float *diff=result.contents; float peak=0;
+  for(int i=0;i<COUNT;i++){
+   check(diff[i*4+3]==1.75f,"black hole disk survives material controls");
+   for(int c=0;c<3;c++){float d=diff[i*4+c]; check(isfinite(d),"finite lava"); peak=fmaxf(peak,d);}
+  }
+  check(noise ? peak>0.1f : peak==0,"lava range is active only with noise");
+ }
+ printf("OK %d lava samples per setting, exact glow with noise off\n",COUNT);
  NSMutableArray *measurements=[NSMutableArray array];
  NSArray *names=@[@"outdoor",@"interior",@"cave",@"night",@"rain",@"storm",@"nightvision",@"underwater",@"nether",@"end",@"sunset",@"oldlight"];
  for(NSString *name in names){

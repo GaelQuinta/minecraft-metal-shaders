@@ -83,6 +83,9 @@ public final class ShadeFrameUpdater {
 		return box;
 	}
 
+	/** 1 / 0: mcopt.shade.fireflies as the chunks were last meshed with it (ShadeFireflies.ownLight); -1 not seen yet. */
+	private static int firefliesMeshed = -1;
+
 	/** Every chunk meshed again (F3+A), e.g. after the face shade setting changed. */
 	static void rebuildChunks() {
 		Minecraft mc = Minecraft.getInstance();
@@ -160,7 +163,8 @@ public final class ShadeFrameUpdater {
 		projectionSet = true;
 	}
 
-	public static void update(CameraRenderState camera) {
+	/** drawsSky: the game draws its sky in this frame (not with a boss's fog). */
+	public static void update(CameraRenderState camera, boolean drawsSky) {
 		Object encoder = MetalBridge.encoder(((FrontendCommandEncoder) RenderSystem.getDevice().createCommandEncoder()).backend());
 		if (encoder == null) return; // not on the Metal backend
 		long enc = MetalBridge.enc(encoder);
@@ -230,8 +234,35 @@ public final class ShadeFrameUpdater {
 			int phase = Live.b(ShadeLook.U + "moonPhases", true) ? sky.moonPhase.index() : 0;
 			f.moonPhase = MOON_BRIGHTNESS[Math.floorMod(phase, 8)];
 			moonPhaseIndex = phase;
+			f.sunVisible = 1f;
+			f.moonLit = 1f;
+			f.moonRed = 0f;
+			// (lunar orbit) the moon on its own orbit: its place, its lit share from the true sun-moon angle, and the two eclipses'
+			// shares of light (LunarOrbit); vanilla's moon opposite the sun above stays the answer while the orbit is off
+			ShadeMoonMap.ensure(); // (real moon map) loads the NASA maps once, when they are installed
+			LunarOrbit.State lunar = LunarOrbit.update(sunAngle, phase, state.gameTime + (double) partial);
+			if (lunar.valid()) {
+				f.moonDir.set((float) lunar.dir[0], (float) lunar.dir[1], (float) lunar.dir[2]);
+				if (lunar.realPhase) f.moonPhase = (float) (lunar.lit * lunar.moonLit); // ROTATION keeps vanilla's phase (and its brightness)
+				f.moonLit = (float) lunar.moonLit;
+				f.sunVisible = (float) lunar.sunVisible;
+				f.moonRed = (float) lunar.moonRed;
+			}
+			// (blood moon) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			// and the game's own phase: "Moon phases" off draws every moon full, which makes none of them an eclipse. On the real
+			// orbit, which the game's phase says nothing about, the orbit's own full moon. The orbit's lunar eclipse goes in too
+			// (moonRed): one tint for both
+			long clock = level != null ? level.getDefaultClockTime() : 6000L;
+			ShadeBloodMoon.update(Math.floorDiv(clock - 6000L, 24000L), Math.floorMod(clock, 24000L) >= 6000L,
+				LunarOrbit.fullMoonTonight(sky.moonPhase.index()), (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI))), f.moonRed);
+			f.moonRedExt = ShadeBloodMoon.turned();
 			f.starBrightness = sky.starBrightness;
 			f.dayTime = (float) (sunAngle / (2 * Math.PI) - Math.floor(sunAngle / (2 * Math.PI)));
+			// (meteor showers) tonight's, from the night's number as the aurora's (ShadeDims: a night belongs to the day it starts in)
+			f.meteorNight = level != null ? Math.floorDiv(level.getDefaultClockTime() - 6000L, 24000L) : 0L;
+			f.meteorShower = level != null && ShadeMeteors.showerNight(f.meteorNight, ShadeMeteors.nights(),
+				mcopt.metal.shade.clouds.ShadeClouds.followsWeather() ? mcopt.metal.shade.clouds.CloudConfig.clearDays() : 0f,
+				mcopt.metal.shade.clouds.CloudConfig.SEED) ? 1f : 0f;
 			Vector3fc skyColor = sky.skyColor;
 			if (skyColor != null) {
 				f.skyColor[0] = skyColor.x();
@@ -241,11 +272,18 @@ public final class ShadeFrameUpdater {
 		} else {
 			f.sunDir.set(0f, 1f, 0f);
 			f.moonDir.set(0f, -1f, 0f);
+			f.sunVisible = f.moonLit = 1f;
+			f.moonRed = f.moonRedExt = 0f;
+			LunarOrbit.off();
 			f.starBrightness = 0f;
+			f.meteorShower = 0f;
+			ShadeBloodMoon.clear();
 		}
 		if (ShadeBindings.fallback()) f.dimension = ShadeFrame.DIM_VANILLA;
 		f.rain = level != null ? level.getRainLevel(partial) : 0f;
 		f.thunder = level != null ? level.getThunderLevel(partial) : 0f;
+		f.rainOnCamera = level != null && f.rain > 0f && Live.f("mcopt.shade.fx.droplets", 0f, 0f, 2f) > 0f
+			&& Live.b("mcopt.shade.fx.droplets.rain", true) && level.isRainingAt(camera.blockPos);
 		f.cloudShade = mcopt.metal.shade.clouds.ShadeClouds.groundShade(); // (dark nights) as of last frame
 		f.gameTimeSeconds = ((state.gameTime % 72000L) + partial) / 20f;
 		f.partialTick = partial;
@@ -273,6 +311,10 @@ public final class ShadeFrameUpdater {
 			f.fogEnvStart *= uw;
 			f.fogEnvEnd *= uw;
 		}
+		// (issue #216) was last frame's sky another mod's (LevelRenderer.addSkyPass: the frames without a sky)
+		ForeignSky.frame(f.dimension == ShadeFrame.DIM_OVERWORLD,
+			drawsSky && (f.fogType == ShadeFrame.FOG_AIR || f.underwater) && !camera.entityRenderState.doesMobEffectBlockSky,
+			f.fogType == ShadeFrame.FOG_AIR, f.fogColor, f.skyColor);
 		f.fogRenderStart = fog.renderDistanceStart;
 		f.fogRenderEnd = fog.renderDistanceEnd;
 		f.fogSkyEnd = fog.skyEnd;
@@ -348,9 +390,14 @@ public final class ShadeFrameUpdater {
 		if (mcopt.metal.shade.water.ShadeWater.ON) {
 			// M3 weather: the rain that actually falls here (none in deserts, snow is not rain), smoothed
 			float waterRain = mcopt.metal.shade.weather.ShadeWeather.ON ? mcopt.metal.shade.weather.ShadeWeather.rainIntensity() : f.rain;
-			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime);
+			mcopt.metal.shade.water.WaterFrame.update(ShadeBindings.ctx(), level, x, y, z, f.underwater, waterRain, f.waterTime, partial);
 		}
 		ShadeFoliage.frame(level, x, y, z, f.rain, f.thunder, partial); // (1.2.7) waving foliage
+		int fireflies = ShadeFireflies.on() ? 1 : 0; // (the firefly bush's points are meshed with or without their emission)
+		if (fireflies != firefliesMeshed) {
+			if (firefliesMeshed >= 0) rebuildChunks();
+			firefliesMeshed = fireflies;
+		}
 		f.pack(ShadeBindings.nextSlot());
 		ShadePbr.frame();
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.publishOpen(); // (after nextSlot: this frame's slot)
@@ -362,12 +409,14 @@ public final class ShadeFrameUpdater {
 			else if (!ShadePost.active()) ShadePost.init();
 		}
 		if (mcopt.metal.shade.dh.ShadeDh.LOADED) mcopt.metal.shade.dh.ShadeDh.frame(hdr && ShadePost.active());
+		if (ShadeEntity.HAND) ShadeHandGlow.frame(); // (mcopt.shade.handGlow) the held lamps, for LOOK's handGlow.x / y
 		LOOK.pack(ShadeBindings.currentLook(), f);
+		ShadeMeteors.frame(ShadeBindings.currentSlot(), ShadeBindings.METEOR_OFFSET, f, LOOK.starBrightness); // (shooting stars, meteor showers) this frame's
 		mcopt.metal.shade.dims.ShadeDims.pack(ShadeBindings.currentLook(), ShadeBindings.currentSlot(), f);
 		if (mcopt.metal.shade.dims.ShadeXdr.active()) mcopt.metal.shade.dims.ShadeXdr.frame(Math.min(dt, 0.25f));
 		ShadeDiag.frame(); // (1.2.5) a latest.log line a minute: hitches, GC, thermal state
 		ShadeBindings.publish();
-		ShadeRender.resource(21, ShadeRender.stormNoise()); // (mcopt.shade.endStorm) the storm's 3D noise (ShadeResources 21)
+		ShadeRender.resource(23, ShadeRender.stormNoise()); // (mcopt.shade.endStorm) the storm's 3D noise (ShadeResources 23)
 		ShadeBindings.renderSkyLut(enc);
 		mcopt.metal.shade.dims.ShadeAurora.render(enc); // M3.3 (dims): the reduced-resolution aurora the sky pass reads
 		mcopt.metal.shade.dims.ShadeEndVoid.render(enc, f); // (mcopt.shade.endVoid) the End void's half-resolution march
@@ -385,6 +434,7 @@ public final class ShadeFrameUpdater {
 		boolean aoReader = mcopt.metal.shade.terrain.ShadeTerrain.ON
 			&& mcopt.metal.shade.terrain.ShadeTerrain.frame(hdr ? ShadeAo.requested(f) : 0);
 		if (mcopt.metal.shade.water.ShadeWater.ON) mcopt.metal.shade.water.ShadeWater.bake(ShadeBindings.ctx(), enc);
+		if (mcopt.metal.shade.water.ShadeWater.ON && mcopt.metal.shade.water.WaterWake.active()) mcopt.metal.shade.water.WaterWake.simulate(ShadeBindings.ctx(), enc); // the player's wake, after the bake
 		if (ShadeConfig.HDR && !ShadeBindings.fallback()) mcopt.metal.shade.weather.ShadeWeather.bakeNoise(enc);
 		if (hdr && ShadeExperimental.PTGI) ShadePost.beginWorld(encoder, enc, target);
 		ShadePost.beginAo(aoReader);

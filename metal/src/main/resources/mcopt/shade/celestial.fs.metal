@@ -40,6 +40,8 @@ fragment float4 main0(CelestialOut in [[stage_in]], constant ShadeFrame& sf [[bu
 		// (pack moon) a white texel is as bright as the sky's own full moon at its brightest (shade_m2.metal shadeMoonDisc: albedo
 		// 0.17 x 3.2 x 0.9) and fades in rain as that disc does; the texture brings its own phase and colour
 		rad = (0.5 * sl.user5.x * (1.0 - 0.85 * sf.weather.x)) * tex * above;
+		// (blood moon) the kept texture turns with the sky's own disc: its colour over the plain disc's
+		if (shadeBloodMoon(sf).x > 0.0) rad *= shadeMoonDiscTint(sf) / float3(0.92, 0.96, 1.05);
 	}
 	float4 clouds = shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_SKY) ? float4(0.0, 0.0, 0.0, 1.0) : shadeCloudsScreen(dir, sl, sr.cloudScreen);
 	return float4(shadeOut(rad * clouds.a, sf, shadeExposure(sf, sg)), color.a * dt.ColorModulator.a);

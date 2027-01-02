@@ -188,7 +188,7 @@ public final class ShadeRender {
 		ShadeNative.resource(index, texture);
 	}
 
-	/** (mcopt.shade.endStorm) ShadeResources slot 21: the tileable 64^3 storm noise texture (created once). */
+	/** (mcopt.shade.endStorm) ShadeResources slot 23: the tileable 64^3 storm noise texture (created once). */
 	private static long stormNoise;
 	public static long stormNoise() {
 		if (stormNoise == 0) stormNoise = ShadeNative.noise3d(ShadeBindings.ctx());

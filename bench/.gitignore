@@ -1,0 +1,6 @@
+# local, never committed: downloaded resource packs (their own licences), run results and the runner state
+packs/
+bench-results/
+.mcbench/
+.gamelock/
+.gamelock-queue/

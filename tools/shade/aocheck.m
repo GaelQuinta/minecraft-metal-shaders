@@ -204,7 +204,7 @@ static id<MTLComputePipelineState> compute(id<MTLLibrary> lib, NSString *name) {
 	return p;
 }
 
-static Method method(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter) {
+static Method buildMethod(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter, BOOL dh) {
 	Method m = {0};
 	snprintf(m.label,sizeof(m.label),"%s",name);
 	m.tier = tier;
@@ -215,6 +215,7 @@ static Method method(const char *name, int tier, int rays, int samples, BOOL ana
 	if (filter) [s appendString:filterSource];
 	MTLCompileOptions *options = [MTLCompileOptions new];
 	options.languageVersion = MTLLanguageVersion3_0;
+	if (dh) options.preprocessorMacros = @{@"CORTAO_DH": @1};
 	options.mathMode = MTLMathModeFast;
 	NSError *error = nil;
 	id<MTLLibrary> lib = [dev newLibraryWithSource:s options:options error:&error];
@@ -235,9 +236,13 @@ static Method method(const char *name, int tier, int rays, int samples, BOOL ana
 	return m;
 }
 
+static Method method(const char *name, int tier, int rays, int samples, BOOL analytic, BOOL filter) {
+	return buildMethod(name,tier,rays,samples,analytic,filter,NO);
+}
+
 typedef struct {
 	int w,h;
-	Texture depth, surface, history[2], filtered;
+	Texture depth, dh, surface, history[2], filtered;
 	id<MTLBuffer> upload;
 } Targets;
 
@@ -252,14 +257,18 @@ static Targets targets(int w, int h, BOOL shared) {
 	return t;
 }
 
-static AoParams prepare(Targets *t, int scene, BOOL reference) {
-	AoParams a = renderScene(scene,t->w,t->h,t->upload.contents,reference ? truth[scene] : NULL);
+static void uploadDepth(Targets *t) {
 	Command cb = [queue commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 	[blit copyFromBuffer:t->upload sourceOffset:0 sourceBytesPerRow:4*t->w sourceBytesPerImage:4*t->w*t->h
 		sourceSize:MTLSizeMake(t->w,t->h,1) toTexture:t->depth destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
 	[blit endEncoding];
 	complete(cb);
+}
+
+static AoParams prepare(Targets *t, int scene, BOOL reference) {
+	AoParams a = renderScene(scene,t->w,t->h,t->upload.contents,reference ? truth[scene] : NULL);
+	uploadDepth(t);
 	return a;
 }
 
@@ -290,6 +299,7 @@ static Texture draw(Command cb, Targets *t, Method *m, AoParams a, int frame) {
 		[c setComputePipelineState:m->pre];
 		[c setTexture:t->depth atIndex:0];
 		[c setTexture:t->surface atIndex:1];
+		if (t->dh) [c setTexture:t->dh atIndex:2];
 		[c setBytes:&a length:sizeof(a) atIndex:0];
 		[c dispatchThreads:MTLSizeMake(t->w/2,t->h/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 		[c endEncoding];
@@ -356,6 +366,239 @@ static void gate(Targets *t, Method *m) {
 			case REJECT: check("depth rejection",mean>.995,mean); break;
 		}
 	}
+}
+
+// A one-block step across the old cutoff. Split horizontally through its crease, including
+// an overlapping, closer LOD behind vanilla coverage. The composite always gives vanilla priority.
+static double dhStep(Targets *t, Method *m, float z, BOOL split) {
+	float *world = t->upload.contents;
+	static float lod[H][W];
+	for (int y=0; y<H; y++) for (int x=0; x<W; x++) {
+		float surface = x < W/2 ? z : z-1;
+		BOOL far = split && y >= H/2;
+		world[y*W+x] = far ? 0 : .05f/surface;
+		lod[y][x] = far ? surface : z-10;
+	}
+	uploadDepth(t);
+	[t->dh replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:lod bytesPerRow:W*4];
+	// Keep the same projected footprint when testing the fade.
+	float sx = W/(12*z), sy = H/(12*z);
+	AoParams a = {
+		.inverse = {sx,0,0,0, 0,sy,0,0, 0,0,0,20, 0,0,1,0},
+		.previous = {1/sx,0,0,0, 0,1/sy,0,0, 0,0,0,1, 0,0,.05,0},
+		.size = {W,H,0,0}
+	};
+	Command cb = [queue commandBuffer];
+	Texture out = nil;
+	for (int f=0; f<32; f++) out = draw(cb,t,m,a,f);
+	complete(cb);
+	readback(out);
+	double mean=0;
+	for (int y=H/4; y<H/2; y++) mean += result[y*W/2+W/4-1].visibility;
+	return mean/(H/4);
+}
+
+static void dhGate(Targets *t) {
+	Method m = buildMethod("DH",1,32,0,NO,NO,YES);
+	t->dh = texture(W,H,MTLPixelFormatR32Float,1,YES);
+	dhStep(t,&m,128,NO);
+	memcpy(last,result,sizeof(last));
+	double v = dhStep(t,&m,128,YES), delta=0;
+	int bad=0;
+	for (int i=0; i<N; i++) {
+		if (result[i].z != last[i].z || result[i].z != (i%(W/2) < W/4 ? 128 : 127)) bad++;
+		delta = fmax(delta,fabs(result[i].visibility-last[i].visibility));
+	}
+	check("DH opaque ownership",bad==0,bad);
+	check("DH split vs continuous max delta",delta<.001,delta);
+	check("DH crease at 128",v>.1 && v<.98,v);
+	double mid = dhStep(t,&m,184,YES);
+	check("DH half fade at 184",fabs(mid-(1+v)/2)<.025,mid);
+	double end = dhStep(t,&m,224,YES);
+	check("DH fade end at 224",end==1,end);
+	t->dh = nil;
+}
+
+// contact.metal against rays traced through the same boxes. The light comes from behind the block, over the ground in front.
+// A leaf turned 45 degrees with the light behind it must not shade itself: its packed normal is 4 degrees off (contact.metal).
+static void backlitGate(void) {
+	enum { BW = 960, BH = 508 };
+	NSError *error = nil;
+	NSString *text = [[source(@"ao.metal") stringByAppendingString:source(@"cortao.metal")] stringByAppendingString:source(@"contact.metal")];
+	id<MTLLibrary> lib = [dev newLibraryWithSource:text options:nil error:&error];
+	id<MTLComputePipelineState> march = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"contact_march"] error:&error] : nil;
+	if (!march) { NSLog(@"FAIL AO contact backlit %@",error); exit(1); }
+	Targets t = targets(2*BW,2*BH,YES);
+	Method m = buildMethod("backlit",1,32,0,NO,NO,NO);
+	Texture raw = texture(BW,BH,MTLPixelFormatR8Unorm,1,YES);
+	unsigned char *lit = malloc(BW*BH);
+	float *world = t.upload.contents, sy = (float)BH/BW;
+	int dark = 0, seen = 0;
+	for (int k=0; k<12; k++) {
+		// One infinite plane through (0,0,2), 45 degrees to the axes, with nothing else to cast a shadow.
+		float turn = k%2 ? M_PI/4 : -M_PI/4, tilt = .1f*(k/2);
+		V n = {sinf(turn),0,-cosf(turn)}, l = simd_normalize((V){-n.x + tilt,.4f + .1f*tilt,-n.z});
+		struct { AoParams a; float light[4]; } p = {{.inverse = {1,0,0,0, 0,sy,0,0, 0,0,0,20, 0,0,1,0}, .previous = {1,0,0,0, 0,1,0,0, 0,0,0,1, 0,0,1,0}, .size = {2*BW,2*BH,0,0}}, {l.x,l.y,l.z,0}};
+		for (int y=0; y<2*BH; y++) for (int x=0; x<2*BW; x++) {
+			V ray = {(2.f*x+1-2*BW)/(2*BW),(2.f*y+1-2*BH)/(2*BW),1};
+			float z = simd_dot(n,(V){0,0,2})/simd_dot(n,ray);
+			world[y*2*BW+x] = z > 0 && z < 40 ? .05f/z : 0;
+		}
+		uploadDepth(&t);
+		Command cb = [queue commandBuffer];
+		draw(cb,&t,&m,p.a,0);
+		id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+		[e setComputePipelineState:march];
+		[e setBytes:&p length:sizeof(p) atIndex:0];
+		[e setTexture:t.surface atIndex:0];
+		[e setTexture:raw atIndex:1];
+		[e dispatchThreads:MTLSizeMake(BW,BH,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		[e endEncoding];
+		complete(cb);
+		[raw getBytes:lit bytesPerRow:BW fromRegion:MTLRegionMake2D(0,0,BW,BH) mipmapLevel:0];
+		for (int i=0; i<BW*BH; i++) { dark += lit[i] < 250; seen++; }
+	}
+	check("contact backlit leaf does not shade itself",dark<.001*seen,(double)dark/seen);
+	free(lit);
+}
+
+static void contactGate(Targets *t) {
+	NSError *error = nil;
+	NSString *text = [[source(@"ao.metal") stringByAppendingString:source(@"cortao.metal")] stringByAppendingString:source(@"contact.metal")];
+	id<MTLLibrary> lib = [dev newLibraryWithSource:text options:nil error:&error];
+	if (!lib) { NSLog(@"FAIL AO contact compile %@",error); exit(1); }
+	id<MTLComputePipelineState> march = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"contact_march"] error:&error];
+	id<MTLComputePipelineState> filter = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"contact_filter"] error:&error];
+	if (!march || !filter) { NSLog(@"FAIL AO contact pipeline %@",error); exit(1); }
+	Method m = buildMethod("contact",1,32,0,NO,NO,NO);
+	Texture raw = texture(W/2,H/2,MTLPixelFormatR8Unorm,1,YES), out = texture(W/2,H/2,MTLPixelFormatR8Unorm,1,YES);
+	static unsigned char lit[N];
+	V l = simd_normalize((V){.2f,.5f,.84f});
+	for (int scene=PLANE; scene<=GRAZE; scene+=GRAZE-PLANE) {
+		struct { AoParams a; float light[4]; } p = {prepare(t,scene,NO), {l.x,l.y,scene==PLANE ? -l.z : l.z,0}};
+		// The block's foot through a long lens: a texel is about a hundredth of a block, as a few blocks away in the game.
+		Scene s = makeScene(scene);
+		float k = .12f, sy = (float)H/W, pitch = atanf(1.62f/6.7f), c = cosf(pitch), sn = sinf(pitch);
+		if (scene != PLANE) {
+			AoParams near = {.inverse = {k,0,0,0, 0,c*sy*k,sn*sy*k,0, 0,0,0,20, 0,-sn,c,0}, .previous = {1,0,0,0, 0,1,0,0, 0,0,0,1, 0,0,1,0}, .size = {W,H,0,0}};
+			p.a = near;
+			float *world = t->upload.contents;
+			for (int y=0; y<H; y++) for (int x=0; x<W; x++) {
+				V ray = (V){k*(2*x+1-W)/W,0,0} + (V){0,-sn,c} + (V){0,c,sn} * (k*(2*y+1-H)/W);
+				float d = INFINITY;
+				for (int j=0; j<s.count; j++) d = fminf(d,intersect(s.boxes[j],(V){0,0,0},1.f/ray,NULL));
+				world[y*W+x] = .05f/d;
+			}
+			uploadDepth(t);
+		}
+		Command cb = [queue commandBuffer];
+		draw(cb,t,&m,p.a,0); // its prepass writes the surfaces
+		id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+		[e setComputePipelineState:march];
+		[e setBytes:&p length:sizeof(p) atIndex:0];
+		[e setTexture:t->surface atIndex:0];
+		[e setTexture:raw atIndex:1];
+		[e dispatchThreads:MTLSizeMake(W/2,H/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		[e setComputePipelineState:filter];
+		[e setTexture:out atIndex:2];
+		[e dispatchThreads:MTLSizeMake(W/2,H/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+		[e endEncoding];
+		complete(cb);
+		[out getBytes:lit bytesPerRow:W/2 fromRegion:MTLRegionMake2D(0,0,W/2,H/2) mipmapLevel:0];
+		if (scene==PLANE) {
+			int dark=0;
+			for (int i=0; i<N; i++) dark += lit[i] != 255;
+			check("contact open plane stays lit",dark==0,dark);
+			continue;
+		}
+		double errorIn=0, errorOut=0;
+		int in=0, away=0;
+		for (int y=0; y<H/2; y++) for (int x=0; x<W/2; x++) {
+			V ray = (V){k*(4*x+3-W)/W,0,0} + (V){0,-sn,c} + (V){0,c,sn} * (k*(4*y+3-H)/W);
+			if (ray.y >= 0) continue;
+			V q = ray * (-1.62f/ray.y); // on the ground, in front of the block
+			if (q.z >= 6.98f || q.z < 3) continue;
+			V origin = q + (V){0,.0001f,0};
+			float hit = intersect(s.boxes[1],origin,1.f/l,NULL), u = simd_clamp((hit/.6f-.12f)/.88f,0.f,1.f);
+			double d = fabs(lit[y*W/2+x]/255.-(hit > .6f ? 1 : u*u*(3-2*u)));
+			if (hit > .6f) { errorOut += d; away++; } else { errorIn += d; in++; }
+		}
+		printf("contact ground texels %d in the shadow, %d outside\n",in,away);
+		check("contact shadow against traced rays",in>200 && errorIn/in<.06,errorIn/in);
+		check("contact outside the shadow",errorOut/away<.004,errorOut/away);
+	}
+}
+
+// Leaves a pixel's width thin, a block away at the game's resolution, against the same march at a quarter of a texel.
+static void bladeGate(void) {
+	enum { BW = 1920, BH = 1018 };
+	Targets t = targets(2*BW,2*BH,YES);
+	Scene s = {0};
+	add(&s, (V){-100,-3,-10}, (V){100,-.9f,100});
+	for (int i=0; i<8; i++) {
+		float x = -.9f + i*.25f, z = .75f + .17f*((i*5)%8), h = -.9f + .3f + .06f*((i*3)%8);
+		if (i&1) add(&s, (V){x,-.9f,z}, (V){x+.0625f,h,z+.001f}); else add(&s, (V){x,-.9f,z}, (V){x+.001f,h,z+.0625f});
+	}
+	float pitch = .6f, c = cosf(pitch), sn = sinf(pitch), k = 1.1f, sy = (float)BH/BW;
+	V l = simd_normalize((V){.55f,.6f,.45f});
+	struct { AoParams a; float light[4]; } p = {{.inverse = {k,0,0,0, 0,c*sy*k,sn*sy*k,0, 0,0,0,20, 0,-sn,c,0}, .previous = {1,0,0,0, 0,1,0,0, 0,0,0,1, 0,0,1,0}, .size = {2*BW,2*BH,0,0}}, {l.x,l.y,l.z,0}};
+	float *world = t.upload.contents;
+	dispatch_apply(2*BH, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^(size_t y) {
+		for (int x=0; x<2*BW; x++) {
+			V ray = (V){k*(2*x+1-2*BW)/(2*BW),0,0} + (V){0,-sn,c} + (V){0,c,sn} * (k*(2.f*y+1-2*BH)/(2*BW));
+			float d = INFINITY;
+			for (int j=0; j<s.count; j++) d = fminf(d,intersect(s.boxes[j],(V){0,0,0},1.f/ray,NULL));
+			world[y*2*BW+x] = isinf(d) ? 0 : .05f/d;
+		}
+	});
+	uploadDepth(&t);
+	Method m = buildMethod("blades",1,32,0,NO,NO,NO);
+	NSString *text = [[source(@"ao.metal") stringByAppendingString:source(@"cortao.metal")] stringByAppendingString:source(@"contact.metal")];
+	Texture raw = texture(BW,BH,MTLPixelFormatR8Unorm,1,YES), out = texture(BW,BH,MTLPixelFormatR8Unorm,1,YES);
+	unsigned char *image[2] = {malloc(BW*BH), malloc(BW*BH)};
+	for (int dense=0; dense<2; dense++) {
+		NSError *error = nil;
+		MTLCompileOptions *options = [MTLCompileOptions new];
+		if (dense) options.preprocessorMacros = @{@"CONTACT_DENSE": @1};
+		id<MTLLibrary> lib = [dev newLibraryWithSource:text options:options error:&error];
+		id<MTLComputePipelineState> march = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"contact_march"] error:&error] : nil;
+		id<MTLComputePipelineState> filter = lib ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"contact_filter"] error:&error] : nil;
+		if (!march || !filter) { NSLog(@"FAIL AO contact blades %@",error); exit(1); }
+		double best = 1e9;
+		for (int run=0; run<(dense ? 1 : 8); run++) {
+			Command cb = [queue commandBuffer];
+			draw(cb,&t,&m,p.a,0);
+			complete(cb);
+			cb = [queue commandBuffer];
+			id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+			[e setComputePipelineState:march];
+			[e setBytes:&p length:sizeof(p) atIndex:0];
+			[e setTexture:t.surface atIndex:0];
+			[e setTexture:raw atIndex:1];
+			[e dispatchThreads:MTLSizeMake(BW,BH,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+			[e setComputePipelineState:filter];
+			[e setTexture:out atIndex:2];
+			[e dispatchThreads:MTLSizeMake(BW,BH,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
+			[e endEncoding];
+			complete(cb);
+			best = fmin(best,cb.GPUEndTime-cb.GPUStartTime);
+		}
+		if (!dense) printf("contact blades %.3f ms\n",best*1e3);
+		[out getBytes:image[dense] bytesPerRow:BW fromRegion:MTLRegionMake2D(0,0,BW,BH) mipmapLevel:0];
+		const char *dump = getenv("AOCHECK_DUMP");
+		if (dump) {
+			FILE *f = fopen([NSString stringWithFormat:@"%s-%d.pgm",dump,dense].UTF8String,"wb");
+			if (f) { fprintf(f,"P5 %d %d 255\n",BW,BH); fwrite(image[dense],1,BW*BH,f); fclose(f); }
+		}
+	}
+	int shadow=0, wrong=0;
+	for (int i=0; i<BW*BH; i++) {
+		if (image[1][i] < 230) shadow++;
+		if (abs(image[0][i]-image[1][i]) > 40) wrong++;
+	}
+	check("contact thin blades shadow texels",shadow>5000,shadow);
+	check("contact thin blades against a dense march",wrong<.05*shadow,(double)wrong/shadow);
+	free(image[0]); free(image[1]);
 }
 
 static void compareScene(Targets *t, int scene, Method *methods, int count) {
@@ -454,6 +697,10 @@ int main(int argc, const char **argv) {
 		Targets t=targets(W,H,YES);
 		if (!compare) {
 			for (int i=0; i<count; i++) gate(&t,&methods[i]);
+			dhGate(&t);
+			contactGate(&t);
+			bladeGate();
+			backlitGate();
 		} else {
 			printf("AO %d cosine rays, radius 1.75. Columns MAE bias at frames 1, 4, %d. Positive means too bright.\n",RAYS,FRAMES);
 			for (int scene=0; scene<SCENES; scene++) compareScene(&t,scene,methods,count);

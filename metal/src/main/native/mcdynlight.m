@@ -212,6 +212,10 @@ void mc_dl_bind(Enc *enc) {
 	[r setFragmentTexture:s->vis atIndex:23];
 	[r setFragmentTexture:s->irr atIndex:24];
 	[r setFragmentTexture:s->dir atIndex:25];
+	// (realistic, soft edges: SHADE_DL_OCC) the block occupancy copy the CPU wrote last, at fragment buffer 22; the fallback
+	// state has none: its zeroed light buffer stands in (ShadeLook.occOrigin.w is 0 then, so the shader never reads it)
+	id<MTLBuffer> occ = s->occupancy[s->occSlot] ? s->occupancy[s->occSlot] : b;
+	[r setFragmentBuffer:occ offset:0 atIndex:22];
 }
 
 // (FT2.11) 1 when the flood fill's pipeline exists (DlVisParams.info.y = 1 is honoured), else 0.
@@ -277,7 +281,7 @@ void mc_dl_irr(Enc *enc, DlState *s, int x0, int y0, int z0, int w, int h, int d
 // buffers with each frame's slot lists, and the header the CPU fills every frame (bound by value: vertex bytes 15, compute bytes
 // 0). With the module off or failed, 1-texel stand-ins and an "off" header are bound instead (the shaders still declare the slots).
 #define CL_RING_MAX 8
-#define CL_HEADER 96
+#define CL_HEADER 208 // ShadeColorLights (96) and the coloured glow's sprites (104), rounded up to 16 as MSL does (ColorLights.HEADER)
 typedef struct {
 	id<MTLComputePipelineState> floodPso, clearPso, orePso;
 	id<MTLTexture> fine, coarse, ore, oreDummy;

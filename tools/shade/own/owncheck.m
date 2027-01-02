@@ -26,7 +26,7 @@ static id<MTLFunction> fnc(NSString *name, MTLFunctionConstantValues *cv) { retu
 
 // (1.2.7) the shaded library's pipelines: every opaque kind's own_vs has F_SWAY (the cutout ones wave), as mcown.m ownSwayKind
 static int gShade;
-static bool gFlow;
+static bool gFlow, gPom;
 
 // ownStage's constants for kind (vertex 1: own_vs, 0: the fragment stage)
 static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) {
@@ -52,6 +52,7 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 	if (group) [cv setConstantValue:&group type:MTLDataTypeBool atIndex:25];
 	if (vertex == 1 && gShade && frag != 3) { bool t = true; [cv setConstantValue:&t type:MTLDataTypeBool atIndex:26]; }
 	if (vertex == 1 && translucent && gFlow) [cv setConstantValue:&gFlow type:MTLDataTypeBool atIndex:27];
+	if (vertex == 1 && !translucent && gPom) [cv setConstantValue:&gPom type:MTLDataTypeBool atIndex:29];
 	if (vertex) {
 		bool cmp = true, fatv = false, clipv = false, tr = translucent != 0;
 		[cv setConstantValue:&cmp type:MTLDataTypeBool atIndex:1];
@@ -74,13 +75,15 @@ static MTLFunctionConstantValues *stageConstants(int kind, int vertex, int hdr) 
 static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool waterGi) {
 	int frag = kind & 15;
 	bool wpre = (kind >> 10) & 1;  // (mcown.m OWN_K_WPRE: the water's depth pre-pass)
-	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : @"shade_own_fs";
+	bool cpre = (kind & (1 << 9)) != 0, ceq = (kind & (1 << 8)) != 0;
+	NSString *shadeName = wpre ? @"shade_own_wpre_fs" : cpre ? @"shade_own_cpre_fs" : @"shade_own_fs";
 	gShade = shade;
 	int hdr = shade && (color == MTLPixelFormatRGBA16Float || color == MTLPixelFormatRG11B10Float);
 	NSString *fname = frag == 6 ? @"own_fs_alpha" : frag == 2 ? @"own_fs_flat" : @"own_fs";
 	MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
 	pd.vertexFunction = fnc(@"own_vs", stageConstants(kind, 1, 0));
 	MTLFunctionConstantValues *fragmentConstants = stageConstants(kind, 0, hdr);
+	if (ceq) [fragmentConstants setConstantValue:&ceq type:MTLDataTypeBool atIndex:28];
 	if (capture) [fragmentConstants setConstantValue:&capture type:MTLDataTypeBool atIndex:42];
 	if (waterGi) [fragmentConstants setConstantValue:&waterGi type:MTLDataTypeBool atIndex:43];
 	pd.fragmentFunction = fragLib ? fncIn(fragLib, shadeName, fragmentConstants) : fnc(fname, fragmentConstants);
@@ -91,8 +94,8 @@ static void pso(int kind, MTLPixelFormat color, int shade, bool capture, bool wa
 		pd.colorAttachments[2].pixelFormat = MTLPixelFormatR32Float;
 		pd.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA16Float;
 	}
-	pd.colorAttachments[0].writeMask = frag == 6 || wpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
-	if (wpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
+	pd.colorAttachments[0].writeMask = frag == 6 || wpre || cpre ? MTLColorWriteMaskNone : MTLColorWriteMaskAll;
+	if (wpre || cpre) for (int c = 1; c < (capture ? 4 : 1); c++) pd.colorAttachments[c].writeMask = MTLColorWriteMaskNone;
 	if (frag == 3) {
 		pd.colorAttachments[0].blendingEnabled = YES;
 		pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
@@ -212,18 +215,28 @@ int main(int argc, const char **argv) {
 			fragLib = [dev newLibraryWithSource:fsrc options:o error:&e];
 			if (!fragLib) { printf("FAIL compile %s\n%s\n", argv[a], e.localizedDescription.UTF8String); fails++; continue; }
 			double fms = -[t1 timeIntervalSinceNow] * 1000;
-			bool translucent = strstr(argv[a], "_t_") != NULL;
+			NSString *file = [@(argv[a]) lastPathComponent];
+			bool translucent = [file containsString:@"_t_"];
 			bool wpre = translucent && [fragLib.functionNames containsObject:@"shade_own_wpre_fs"];  // (as mcown.m mco_draw asks)
 			gFlow = wpre && ![fsrc containsString:@"#define SHADE_LEAN_NOFALLS"];
+			gPom = [fsrc containsString:@"#define SHADE_POM\n"];
+			if (gPom != [file containsString:@"_pom_"] || (gPom && translucent)) {
+				printf("FAIL unexpected POM specialization for %s\n", argv[a]);
+				fails++;
+			}
 			int *ks = translucent ? tKinds : oKinds;
 			int nk = translucent ? (int) (sizeof tKinds / sizeof tKinds[0]) : (int) (sizeof oKinds / sizeof oKinds[0]);
 			for (int k = 0; k < nk; k++)
 				for (int f = 0; f < 2; f++) {
 					pso(ks[k], formats[f], 1, false, false);
 					if (wpre) pso(ks[k] | 1 << 10, formats[f], 1, false, false);
-					if (!strstr(argv[a], "_gi_")) continue; // (path-traced GI's variants: with its guide attachments too)
+					if (![file containsString:@"_gi_"]) continue; // (path-traced GI's variants: with its guide attachments too)
 					pso(ks[k], formats[f], 1, true, false);
 					if (translucent) pso(ks[k], formats[f], 1, true, true);
+					else if ((ks[k] & 15) == 1) {
+						pso(ks[k] | 1 << 9, formats[f], 1, true, false);
+						pso(ks[k] | 1 << 8, formats[f], 1, true, false);
+					}
 					if (wpre) {
 						pso(ks[k] | 1 << 10, formats[f], 1, true, false);
 						pso(ks[k] | 1 << 10, formats[f], 1, true, true);

@@ -51,7 +51,9 @@ surface mips and its existing render-pass split. CORTAO attribution and licence 
    Let `h` be the hit fraction, `B` the incoming RGB and `s` the strength in `dimTint.x`. After AO,
    use `k = min(s, 0.95 / max(h, 0.001))` and `fill = fill × (1 − min(k, 1) × h) + k × B`. This bounds
    the return from uniform diffuse radiance to 0.95 before albedo, including at 200%. The explicit sky,
-   direct sun, cave minimum and torch equations are unchanged. Entities and distant terrain have no reader.
+   direct sun, cave minimum and torch equations are unchanged. Entities have no reader. Opaque
+   [Distant Horizons terrain](AO.md#distant-horizons-terrain-138) shares the reader and merged depth,
+   including when SSGI runs alone. The bounce fade still ends at 80 blocks.
 
 In play the source includes the previous return. The result approximates multiple bounces and can include
 specular, emissive and fog contributions. The reference comparison freezes the source for a single bounce.

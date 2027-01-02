@@ -94,6 +94,11 @@ final class ShadeGiQuality {
 		return GiBudget.levelValue(level(), knob);
 	}
 
+	// The budget overlays effective values. Cancel must restore the underlying player choices.
+	static void snapshot(java.util.Map<String, String> out) {
+		for (int i = 0; i < N; i++) out.put(GiBudget.KNOBS[i], playerValue(i));
+	}
+
 	/** The player's own value of a knob now (null: none): the property, unless this class wrote it. */
 	private static String playerValue(int i) {
 		String now = System.getProperty(GiBudget.KNOBS[i]);

@@ -99,6 +99,7 @@ static inline float2 shadeDimsNoise3d2(texture3d<half> tex, float3 p) {
 	return float2(float(v.r), float(v.g));
 }
 
+
 // ---- lighting in the Nether and the End (E24, E25) ---------------------------------------------------------------------------
 // shadeLit2 with no sky light and no sun gives the block light, the cave floor (and anything later modules add there);
 // shadeLitDimsExtra is what the dimension adds on top: its ambient (up / down / sides), the Nether's lava up-light (warm
@@ -184,13 +185,7 @@ static float3 shadeEndStars(float3 s, float sigmaCells) {
 }
 
 // ---- the End sky (E25) ---------------------------------------------------------------------------------------------------------
-// (mcopt.shade.endGalaxies) One galaxy on the End's sky: an exponential disc with a bright bulge, logarithmic spiral arms and a
-// dust lane between them, seen at an arbitrary tilt. Everything is analytic on the direction (no texture, no pass): the End's
-// sky is drawn once per frame, and only there.
-//   d: the view direction, centre: the disc's centre, axis: the disc's normal, radii: its angular size across and along the
-//   tilt (radians), arms: how many spiral arms, spin: the disc's own phase (its arms turn slowly), below: the void's share.
-// The colours come from the dimension's own palette (f.horizon 6 and 7 are its two nebula hues), so the styles keep
-// controlling what the End looks like.
+// World-fixed spiral galaxies. The two tilted discs turn independently in the End's nebula palette.
 static float3 shadeEndGalaxy(float3 d, float3 centre, float3 axis, float2 radii, float arms, float spin, float3 coreCol,
                             float3 armCol, float share) {
 	if (share <= 0.0) return float3(0.0);
@@ -203,29 +198,20 @@ static float3 shadeEndGalaxy(float3 d, float3 centre, float3 axis, float2 radii,
 	float2 q = float2(dot(perp, e1), dot(perp, e2)) / radii; // disc coordinates: r is 1 at the disc's edge
 	float r = length(q);
 	if (r > 1.5) return float3(0.0);
-	float theta = atan2(q.y, q.x);
-	// The arms: a logarithmic spiral (the angle opens with log r, as the density-wave arms of a real disc do) with a warp that
-	// keeps it from reading as a pinwheel. spin turns it, slowly: a whole turn takes about half an hour of game time.
+	float theta = r > 1e-5 ? atan2(q.y, q.x) : 0.0;
 	float warp = 0.55 * sin(theta * 2.0 + r * 5.0 + spin);
 	float spiral = 0.5 + 0.5 * sin(arms * (theta + log(max(r, 0.02)) * 4.2) + spin + warp);
-	// Two scales: a wide disc that dies at the rim, and the bulge. The arms are strongest between them, which is where a real
-	// disc's arms are.
 	float discFade = exp(-r * 1.8);
 	float bulge = exp(-r * r * 45.0);
-	// The dust lane sits between the arms and is darker than either: what makes a galaxy read as a disc rather than a smudge
 	float dust = pow(1.0 - spiral, 3.0) * discFade * smoothstep(0.05, 0.4, r);
-	// Inside the bulge there are no arms. A log spiral winds without limit as r falls, and left in it drew a bullseye of
-	// rings around the nucleus; armsOn hands the bulge a smooth, slightly arm-biased disc instead.
+	// Suppress the spiral in the bulge, where the logarithmic arms converge.
 	float armsOn = smoothstep(0.13, 0.42, r);
 	float3 c = coreCol * (bulge * 1.15) + armCol * (mix(0.55, pow(spiral, 3.0), armsOn) * discFade * 1.3);
 	c *= 1.0 - 0.85 * dust;
-	// No hard edge at the disc's rim
 	return c * ((1.0 - smoothstep(0.95, 1.5, r)) * share);
 }
 
-// The two galaxies, in the world-fixed frame the End's stars sit in (the dimension has no sun, so its sky does not turn: the
-// discs turn on their own instead). One high enough to see looking up, one down in the void past the islands' edge.
-static float3 shadeEndGalaxies(float3 dir, float t, float3 coreCol, float3 armCol, float share) {
+static __attribute__((noinline)) float3 shadeEndGalaxies(float3 dir, float t, float3 coreCol, float3 armCol, float share) {
 	float3 g = shadeEndGalaxy(dir, normalize(float3(0.927, 0.375, 0.0)), normalize(float3(0.30, 0.88, 0.36)), float2(0.24, 0.16),
 		2.0, t * 0.0025, coreCol, armCol, share);
 	g += shadeEndGalaxy(dir, normalize(float3(-0.966, -0.139, 0.483)), normalize(float3(-0.20, 0.86, 0.46)), float2(0.15, 0.10),
@@ -233,94 +219,6 @@ static float3 shadeEndGalaxies(float3 dir, float t, float3 coreCol, float3 armCo
 	return g;
 }
 
-// Shared with the water's off-screen sky. The void below the islands is darker.
-static inline float3 shadeEndGradient(float y, constant ShadeFrame &f) {
-	float h = saturate(1.0 - abs(y));
-	float3 sky = mix(f.horizon[2].rgb, f.horizon[3].rgb, h * h * h);
-	return sky * (y < 0.0 ? mix(1.0, 0.3, saturate(-y * 1.6)) : 1.0);
-}
-
-// A dark disc in front of the key light. Chord lengths 2 sin(angle / 2) avoid acos at the limb.
-// The water's fallback keeps a soft ring and a smooth corona, without evaluating the nebula.
-// (mcopt.shade.endBlackHole) The black hole's frame (the disk's plane, from its spin axis and the key light) and how brightly
-// the side of the disk at this offset is beamed: the side turning toward the eye is the bright one, and it turns.
-static inline float shadeEndHoleBeam(float3 offset, float3 light, constant ShadeFrame &f, thread float2 &q) {
-	float3 axis = normalize(float3(0.18, 0.94, 0.29));
-	float3 e1 = normalize(cross(axis, light));
-	float3 e2 = cross(light, e1);
-	q = float2(dot(offset, e1), dot(offset, e2) * 3.2); // squashed across the tilt: the disk seen nearly edge-on
-	return atan2(q.y, q.x) + f.sunPath.w * 0.06;
-}
-
-static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame &f, float pixelAngle, bool detailed,
-                                    float w = 0.5, float nb = 0.5, float hole = 0.0) {
-	float3 light = f.lightDirWorld.xyz;
-	const float disc = 0.07851963, limb = 0.08375131, extent = 0.17431149; // 4.5, 4.8, 10 degrees
-	// (mcopt.shade.endBlackHole) The accretion disk reaches about three and a half horizon radii, so the centrepiece is drawn
-	// out to 19 degrees; everything inside 10 degrees is still only what the dark disc's own terms put there.
-	float reach = hole > 0.0 ? 0.94551858 : 0.98480775; // cos(19), cos(10) degrees
-	if (dot(dir, light) <= reach) return sky;
-	float3 offset = dir - light;
-	float d = length(offset);
-	float aa = max(0.65 * pixelAngle, 1e-5);
-	float visible = smoothstep(disc - aa, disc + aa, d);
-	float rim = visible - smoothstep(limb - aa, limb + aa, d);
-	float tail = saturate((extent - d) / (extent - disc));
-	float plume = 1.0;
-	if (detailed) {
-		// A longer, torn fan on one side. Reuse the sky's two slowly drifting noise samples.
-		float flank = saturate(0.5 + 5.0 * offset.x - 2.0 * offset.z);
-		plume = (0.55 + 0.90 * flank) * (0.45 + 0.75 * w + 0.65 * nb);
-	}
-	float3 violet = f.horizon[4].rgb;
-	float3 silver = mix(float3(violet.b), f.horizon[5].rgb, 0.15);
-	sky = mix(f.horizon[2].rgb * 0.06, sky, visible);
-	// (mcopt.shade.endBlackHole) The black hole the dimension's key light comes from: a tilted accretion disk in the plane its
-	// spin axis defines, brightest at its inner edge and beamed on the side turning toward the eye, and the photon ring, the
-	// thin bright circle the lensed light piles up on just outside the horizon. It is worked out before the horizon's own rim
-	// because that rim is additive light: the disk's near side has to HIDE it, and the only way an additive term can hide
-	// another is by taking it away before it is added. Left whole, the rim read as the outline of an eye.
-	float3 disk = float3(0.0), ringCol = float3(0.0);
-	float occl = 0.0;
-	if (hole > 0.0 && detailed) {
-		float2 q = float2(0.0);
-		float phase = shadeEndHoleBeam(offset, light, f, q);
-		float r = length(q) / disc;                            // in horizon radii
-		float beam = 1.0 + 0.55 * sin(phase);                  // the approaching side is the bright one, and it turns
-		float band = smoothstep(1.05, 1.75, r) * (1.0 - smoothstep(2.7, 3.7, r));
-		float heat = saturate((3.4 - r) / 2.2);
-		// Magenta across most of the disk, white-hot only at its inner edge: white everywhere made the disk the picture's
-		// subject instead of the horizon it is spinning into.
-		float3 hot = mix(float3(1.0, 0.28, 0.58), float3(1.0, 0.93, 0.84), heat * heat * heat);
-		disk = hot * (band * beam * (0.12 + 0.55 * heat) * hole);
-		ringCol = mix(float3(1.0, 0.62, 0.80), float3(1.0, 0.92, 0.86), 0.35) * (exp(-pow((r - 2.55) / 0.13, 2.0)) * 0.50 * beam * hole);
-		occl = saturate(band * beam);                          // how much of the rim the disk in front of it covers
-	}
-	sky += silver * (1.6 * rim * (1.0 - 0.92 * occl)) + violet * (0.42 * visible * tail * tail * plume);
-	return sky + disk + ringCol;
-}
-
-// (mcopt.shade.endVoid) The void under the islands, marched: the air the islands float over, as a
-// medium rather than as a film on their geometry. shadeDimsFog can only touch pixels that have geometry (the final pass hands
-// the sky through), so before this the space under the islands was empty sky whatever colour the haze was.
-//
-// The field is Bliss-shaped (lib/end_fog.glsl): an exponential height envelope that is near-opaque at the old void floor,
-// feathers out around the islands' undersides and is capped below the player's eye level; 3D fbm carved into it and scrolled
-// slowly in world space, stretched across the ray and compressed vertically, so it reads as billows rather than as haze;
-// two-tone scattering — indigo/violet where the wisps are high and thin, magenta and pale cyan deep down, which is the glow
-// the islands' undersides catch. Twelve jittered steps over a hundred and thirty blocks (interleaved gradient noise, each
-// step's offset a fraction of its own length), a tail that closes the ray behind them, and an early-out once the air is
-// optically solid.
-//
-// shadeEndSwell is the height the mass's top swells to, in units of the baked noise (0..1, twelve blocks a cell): the same
-// texture read through a much coarser coordinate, drifting a couple of blocks a second. A texture read and not sines — three
-// of them per step cost more than the rest of the march put together (17.9 ms against 9.1 for the version this replaces).
-//
-// Everything in here is a function of *where along the ray* the sample is. Two things in the first version were functions of
-// the ray instead, and the screen showed both: the top of the mass was one number per ray, taken 90 blocks out from the eye
-// (one value carried over the whole column of air, so it shaded as strips drawn along the rays), and the swirl that shaped it
-// was an atan2 of that same point — which has a pole wherever the point crosses the eye's own x, z, and the pole drew strips
-// radiating from a single point on screen. The noise has neither: no pole, no shared value.
 static inline float shadeEndSwell(texture2d<half> mw, float2 q, float t) {
 	return shadeDimsNoise(mw, q * float2(0.0115, 0.0089) + t * float2(0.020, 0.011)); // 0..1
 }
@@ -344,10 +242,10 @@ static inline float shadeEndFunnelR(float y) {
 // with one bilinear tap; the inline shadeEndVoid below is the fallback when that pass is off or failed.
 static float4 shadeEndVoidVolume(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw,
                                  texture3d<half> n3, float2 pixel) {
-	float w = L.lookExtra2.w;
+	float w = L.endFx.z;
 	// Same gate as shadeEndStorm (endVoid x dims.endFog): with the layered air off there is no storm volume either, so the
 	// sky look and the clouds can never disagree (the clouds alone over the warm galaxy light read orange).
-	if (w <= 0.0 || L.lookExtra.w <= 0.0) return float4(0.0, 0.0, 0.0, 1.0);
+	if (w <= 0.0 || L.endFx.y <= 0.0) return float4(0.0, 0.0, 0.0, 1.0);
 	float3 eye = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
 	float far = L.dimTint.z > 1.0 ? min(L.dimTint.z, 220.0) : 180.0;
 	float t = L.clock2.x;
@@ -478,8 +376,8 @@ static float4 shadeEndVoidVolume(float3 dir, constant ShadeFrame &f, constant Sh
 		float effB = max(0.0, dB - coreNoise * 18.0);
 		float effY = max(0.0, dY - (1.0 - coreNoise) * 12.0);
 		float pulse = 0.78 + 0.22 * sin(t * 1.7 + p.y * 0.03);
-		float3 emission = blueCol * (0.09 * pulse * L.endStorm.x / (1.0 + effB * effB * 0.006))
-			+ yellowCol * (0.04 * pulse * (0.7 + 0.3 * sin(t * 1.1 + 1.0)) * L.endStorm.x / (1.0 + effY * effY * 0.008));
+		float3 emission = blueCol * (0.09 * pulse * L.endFx.w / (1.0 + effB * effB * 0.006))
+			+ yellowCol * (0.04 * pulse * (0.7 + 0.3 * sin(t * 1.1 + 1.0)) * L.endFx.w / (1.0 + effY * effY * 0.008));
 		float phB = shadeEndHG(dot(dir, toBlue / dB), 0.65);
 		float phY = shadeEndHG(dot(dir, toYellow / dY), 0.65);
 		lit += blueCol * (phB * 2.4 / (1.0 + dB * 0.04)) + yellowCol * (phY * 1.1 / (1.0 + dY * 0.05));
@@ -504,18 +402,46 @@ static float3 shadeEndVoid(float3 c, float3 dir, constant ShadeFrame &f, constan
 	return c * v.a + v.rgb;
 }
 
-// Deep indigo gradient, a slowly turning nebula (two hues, domain-warped noise in an equirectangular map: the longitude
-// multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
-// island, brightening with the End flash. Pre-exposure radiance. shadeEndSkyBase is the sky before the void's medium:
-// shadeEndSky wraps it with the inline march, shadeEndSkyTex with the half-resolution pass when its bit is set.
-// (Bliss-style End storm) 0..1: active when both the End void medium (lookExtra2.w, mcopt.shade.endVoid) and the
-// End layered air (lookExtra.w, mcopt.shade.dims.endFog) are on. 0 keeps the earlier sky (galaxies, black hole, indigo
+// Shared with the water's off-screen sky. The void below the islands is darker.
+static inline float3 shadeEndGradient(float y, constant ShadeFrame &f) {
+	float h = saturate(1.0 - abs(y));
+	float3 sky = mix(f.horizon[2].rgb, f.horizon[3].rgb, h * h * h);
+	return sky * (y < 0.0 ? mix(1.0, 0.3, saturate(-y * 1.6)) : 1.0);
+}
+
+// A dark disc in front of the key light. Chord lengths 2 sin(angle / 2) avoid acos at the limb.
+// The water's fallback keeps a soft ring and a smooth corona, without evaluating the nebula.
+static inline float3 shadeEndEclipse(float3 sky, float3 dir, constant ShadeFrame &f, float pixelAngle, bool detailed,
+                                    float w = 0.5, float nb = 0.5) {
+	float3 light = f.lightDirWorld.xyz;
+	if (dot(dir, light) <= 0.98480775) return sky; // cos(10 degrees)
+	const float disc = 0.07851963, limb = 0.08375131, extent = 0.17431149; // 4.5, 4.8, 10 degrees
+	float3 offset = dir - light;
+	float d = length(offset);
+	float aa = max(0.65 * pixelAngle, 1e-5);
+	float visible = smoothstep(disc - aa, disc + aa, d);
+	float rim = visible - smoothstep(limb - aa, limb + aa, d);
+	float tail = saturate((extent - d) / (extent - disc));
+	float plume = 1.0;
+	if (detailed) {
+		// A longer, torn fan on one side. Reuse the sky's two slowly drifting noise samples.
+		float flank = saturate(0.5 + 5.0 * offset.x - 2.0 * offset.z);
+		plume = (0.55 + 0.90 * flank) * (0.45 + 0.75 * w + 0.65 * nb);
+	}
+	float3 violet = f.horizon[4].rgb;
+	float3 silver = mix(float3(violet.b), f.horizon[5].rgb, 0.15);
+	sky = mix(f.horizon[2].rgb * 0.06, sky, visible);
+	return sky + silver * (1.6 * rim) + violet * (0.42 * visible * tail * tail * plume);
+}
+
+// (Bliss-style End storm) 0..1: active when both the End void medium (endFx.z, mcopt.shade.endVoid) and the
+// End layered air (endFx.y, mcopt.shade.dims.endFog) are on, and endFx.w (stormInside) is 1 inside the storm. 0 keeps the earlier sky (galaxies, black hole, indigo
 // zenith); 1 gives the slate-indigo zenith, subtle nebula/stars and hides the bright black hole and galaxies that would
 // compete with the storm flashes.
 static inline float shadeEndStorm(constant ShadeLook &L) {
-	// endStorm.x (ShadeDims.stormInside) is 1 inside the storm and fades to 0 above its ceiling: the storm sky look and blue
+	// endFx.w (ShadeDims.stormInside) is 1 inside the storm and fades to 0 above its ceiling: the storm sky look and blue
 	// plasma fade out as the camera exits, restoring the normal End sky (galaxies, black hole, stars).
-	return saturate(min(L.lookExtra.w, L.lookExtra2.w)) * saturate(L.endStorm.x);
+	return saturate(min(L.endFx.y, L.endFx.z)) * saturate(L.endFx.w);
 }
 
 // (mcopt.shade.endStorm) Yellow and blue plasma balls rising above the End island's centre, passing up through each other:
@@ -559,14 +485,24 @@ static float3 shadeEndPlasmaOrbs(float3 dir, constant ShadeFrame &f, float t) {
 	return c;
 }
 
-static float3 shadeEndSkyBase(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, float pixelAngle) {
+// Deep indigo gradient, a slowly turning nebula (two hues, domain-warped noise in an equirectangular map: the longitude
+// multipliers are whole numbers so it wraps), sharp stars, and luminous curtains ("beams") rising from the void around the
+// island, brightening with the End flash. Pre-exposure radiance.
+static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, texture3d<half> n3,
+                          float pixelAngle, float2 pixel) {
+	float3 viewRay = dir;
+	// (black hole, mcopt.shade.blackHole; ShadeLook.lookEm.z its shadow's radius, 0 = the eclipse) the dead star is a black hole:
+	// the distant sky is looked up along the bent ray. The local void uses viewRay. Its disk is scaled
+	// with the beams' colour, as the End flash is: it follows the End sky's brightness and exposure (about twice the
+	// eclipse rim it replaces)
+	float4 hole = float4(0.0, 0.0, 0.0, 1.0);
+	bool blackHole = L.lookEm.z > 0.0;
+	if (blackHole) hole = shadeBlackHole(dir, f.lightDirWorld.xyz, float3(0.0, 1.0, 0.0), L.lookEm.z, L.lookEm.w, L.clock2.x);
 	float y = clamp(dir.y, -1.0, 1.0);
 	float e = asin(y);
 	float storm = shadeEndStorm(L);
 	float3 sky = shadeEndGradient(y, f);
 	if (storm > 0.0) {
-		// Storm mode: a deep slate zenith so the storm clouds (high = 0.17, 0.18, 0.21) read brighter against it; the
-		// horizon colour blends toward the same slate/indigo the geometry fog uses, so silhouettes meet the sky seamlessly.
 		float hz = saturate(1.0 - abs(y));
 		float3 horizon = mix(f.horizon[3].rgb, float3(0.17, 0.18, 0.21), 0.7);
 		float3 stormSky = mix(float3(0.045, 0.048, 0.055), horizon, hz * hz * hz);
@@ -584,12 +520,10 @@ static float3 shadeEndSkyBase(float3 dir, constant ShadeFrame &f, constant Shade
 	// below the horizon the nebula and the stars fade out (a hint in the void, not clouds under the island; 15 % at 25
 	// degrees down): the beams rise from there
 	float below = mix(1.0, 0.15, smoothstep(0.0, 0.45, -e));
-	// (mcopt.shade.endGalaxies) the discs: added before the stars, which sit in front of them. In the void they keep a third of
-	// their light (they are further than the nebula's own fading, not part of it).
-	if (L.lookExtra.z > 0.0) {
-		float3 galaxyCore = mix(f.horizon[7].rgb, float3(1.0, 0.92, 0.86), 0.10);
-		sky += shadeEndGalaxies(dir, t, galaxyCore, f.horizon[6].rgb,
-			L.lookExtra.z * mix(1.0, 0.15, storm) * mix(1.0, 0.35, smoothstep(0.0, 0.45, -e)));
+	if (L.endFx.x > 0.0) {
+		float3 core = mix(f.horizon[7].rgb, float3(1.0, 0.92, 0.86) * length(f.horizon[4].rgb), 0.10);
+		sky += shadeEndGalaxies(dir, t, core, f.horizon[6].rgb,
+			L.endFx.x * mix(1.0, 0.15, storm) * mix(1.0, 0.35, smoothstep(0.0, 0.45, -e)));
 	}
 	// Storm mode: blue plasma glow from the storm's top overhead plus yellow/blue plasma balls orbiting high in the eye,
 	// fading out with storm as the camera exits.
@@ -599,7 +533,6 @@ static float3 shadeEndSkyBase(float3 dir, constant ShadeFrame &f, constant Shade
 		sky += float3(0.18, 0.36, 0.72) * (plasma * 0.65 * storm);
 		sky += shadeEndPlasmaOrbs(dir, f, L.clock2.x) * storm;
 	}
-	// Storm mode keeps only a subtle dark nebula and faint stars behind the clouds.
 	sky += mix(f.horizon[6].rgb, f.horizon[7].rgb, smoothstep(0.3, 0.75, w)) * (neb * 0.55 * below * mix(1.0, 0.45, storm));
 	// stars (the overworld's field, brighter and denser looking: no atmosphere)
 	float sigma = clamp(0.7 * pixelAngle / (1.5707963 / 420.0), 0.25, 0.8);
@@ -623,29 +556,15 @@ static float3 shadeEndSkyBase(float3 dir, constant ShadeFrame &f, constant Shade
 		float c = saturate(dot(dir, L.flash.xyz));
 		sky += float3(0.55, 0.7, 1.0) * (flash * (pow(c, 96.0) * 14.0 + pow(c, 6.0) * 0.5)) * length(f.horizon[4].rgb);
 	}
-	// Storm mode hides the black hole's bright disk and photon ring; inside the storm the key light comes from overhead, so
-	// the galaxy-direction eclipse disc and its rim are faded out too (they sat high in the storm sky as a dark artifact).
-	return storm < 0.999
-		? mix(sky, shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb, L.lookExtra2.x * (1.0 - storm)), 1.0 - storm)
-		: sky;
-}
-
-// (mcopt.shade.endVoid) the air under the islands: a medium the sky is seen through, in front of everything above.
-static float3 shadeEndSky(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> mw, texture3d<half> n3,
-                          float pixelAngle, float2 pixel = float2(0.0)) {
-	return shadeEndVoid(shadeEndSkyBase(dir, f, L, mw, pixelAngle), dir, f, L, mw, n3, pixel);
-}
-
-// The game's sky passes: sample the half-resolution void volume (ShadeEndVoid) when this frame's pass ran, else march inline.
-static float3 shadeEndSkyTex(float3 dir, constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources &sr, float pixelAngle,
-                             float2 pixel) {
-	float3 sky = shadeEndSkyBase(dir, f, L, sr.milkyWay, pixelAngle);
-	// When the half-resolution void pass ran, its texture is composited AFTER TAA in shadeFinalScene over depthless (sky)
-	// pixels. It is finite-distance geometry around the island, not an infinite sky: applying it in the sky pass let TAA's
-	// sky reprojection (rotation only) anchor it to screen direction and smear it into haze when moving. Only the inline
-	// fallback (bit off / pass failed) runs here, before TAA, as before.
-	if (shadeDimsBit(L, SHADE_DIMS_END_VOID)) return sky;
-	return shadeEndVoid(sky, dir, f, L, sr.milkyWay, sr.endNoise3d, pixel);
+	// Inside the storm the key light comes from overhead, so the galaxy-direction black hole / eclipse disc and its rim
+	// are faded out with storm (they sat high in the storm sky as a dark artifact).
+	float3 preFx = sky;
+	if (blackHole) sky = sky * hole.a + hole.rgb * (1.5 * length(f.horizon[4].rgb));
+	else sky = shadeEndEclipse(sky, dir, f, pixelAngle, true, w, nb);
+	if (storm > 0.0) sky = mix(sky, preFx, storm);
+	// The half-resolution endVoid pass is composited after TAA in shadeFinalScene; only the inline fallback marches here.
+	if (L.endFx.z > 0.0 && !shadeDimsBit(L, SHADE_DIMS_END_VOID)) sky = shadeEndVoid(sky, viewRay, f, L, mw, n3, pixel);
+	return sky;
 }
 
 // ---- aurora (E04) -----------------------------------------------------------------------------------------------------------
@@ -737,9 +656,6 @@ static inline float3 shadeAuroraTex(float3 dir, constant ShadeFrame &f, constant
 // drew its LODs where the depth is empty (leave those pixels). Returns the exposed colour.
 // (FT2.8, border false: Distant Horizons' LODs, audit idx 101: the medium without the render distance's closing border, whose r^4
 // would turn every LOD into flat smoke)
-// (mcopt.shade.dims.endFog) A height band: 1 between y0 and y1, falling off exponentially over H outside it. The End's air is
-// a layer around the islands, not a half-space: above it the void the discs hang in stays clear, below it the void the islands
-// float over fills with haze. (The Nether's is a half-space, shadeLayerDepth: its smoke starts at the lava sea and goes up.)
 static inline float shadeDimsSlab(float y, float y0, float y1, float H) {
 	float rise = y < y0 ? exp((y - y0) / H) : 1.0;
 	float fall = y > y1 ? exp(-(y - y1) / H) : 1.0;
@@ -747,10 +663,11 @@ static inline float shadeDimsSlab(float y, float y0, float y1, float H) {
 }
 
 static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f, constant ShadeLook &L, float ex, bool keepSky,
-                           texture2d<half> mw, texture3d<half> n3, bool border = true) {
+                           texture2d<half> mw, texture3d<half> n3, bool border = true, thread float *glowT = nullptr) {
 	float sigma = L.dimTint.x;
 	bool nether = shadeDimKind(L) == 1;
 	float yc = f.cameraBlock.y + f.cameraFract.y;
+	if (glowT) *glowT = 0.0;
 	float3 S = f.horizon[SHADE_DP_FOG].rgb;
 	float3 lava = f.horizon[SHADE_DP_LAVA].rgb;
 	if (!geo) {
@@ -763,7 +680,7 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 	float3 eyeW = float3(f.cameraBlock.xyz) + f.cameraFract.xyz;
 	float3 mid = eyeW + wp * 0.5;
 	float3 pw = eyeW + wp;
-	bool stormFog = !nether && L.lookExtra.w > 0.0;
+	bool stormFog = !nether && L.endFx.y > 0.0 && L.endFx.z > 0.0;
 	float T;
 	float3 Sc = S;
 	if (stormFog) {
@@ -775,7 +692,7 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 		float ds = d / float(steps);
 		float tau = 0.0;
 		float tClock = L.clock2.x;
-		float stormK = 0.075 * L.lookExtra.w; // extinction per block at full cloud density (same palette/scale as the sky)
+		float stormK = 0.075 * L.endFx.y; // extinction per block at full cloud density (same palette/scale as the sky)
 		float3 p = eyeW + wp * (0.5 / float(steps));
 		float3 dp = wp / float(steps);
 		float lastN = 0.5;
@@ -794,9 +711,10 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 			lastN = nq2.x;
 			p += dp;
 		}
+		if (glowT) *glowT = T;
 		T = exp(-tau);
 		float layer = smoothstep(0.0, 35.0, pw.y) * (1.0 - smoothstep(70.0, 100.0, pw.y));
-		float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), L.lookExtra.w);
+		float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), L.endFx.y);
 		float3 baseSc = S + lit * (S.g * layer * (0.7 + 0.6 * lastN));
 		// Slate in-scatter matched to the storm void and sky palette (about sRGB 90-120 at the End exposure), lit cold
 		// cyan-white by the End flash: dark blue-grey banks instead of a bright veil.
@@ -805,12 +723,17 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 			float phase = 0.40 + 0.60 * saturate(dot(v, normalize(L.flash.xyz)) * 0.5 + 0.5);
 			storm += float3(0.65, 0.78, 0.95) * (L.flash.w * 0.65 * phase * (0.45 + 0.55 * layer));
 		}
-		Sc = mix(baseSc, storm, saturate(L.lookExtra.w * 0.80));
+		Sc = mix(baseSc, storm, saturate(L.endFx.y * 0.80));
 	} else {
 		float tau = sigma * d;
+		if (!nether && L.endFx.y > 0.0) {
+			float outside = max(6.0 - mid.y, max(mid.y - 58.0, 0.0));
+			tau *= 1.0 + L.endFx.y * 1.5 * exp(-outside / 42.0);
+		}
 		float n = shadeDimsNoise(mw, mid.xz * (1.0 / 40.0) + float2(mid.y * (1.0 / 70.0), 0.0) + L.clock2.x * float2(0.004, 0.0017));
 		if (nether) tau += sigma * 1.0 * shadeLayerDepth(yc, v.y, d, L.dimTint.y + 6.0, 16.0);
 		tau *= 0.6 + 0.8 * n;
+		if (glowT) *glowT = T;
 		T = exp(-tau);
 		if (nether) {
 			float ym = yc + wp.y * 0.5;
@@ -821,8 +744,9 @@ static float3 shadeDimsFog(float3 c, float3 wp, bool geo, constant ShadeFrame &f
 			float layer = smoothstep(0.0, 35.0, pw.y) * (1.0 - smoothstep(70.0, 100.0, pw.y));
 			// (endFog) violet, from the palette's own fog colour, instead of the old cool blue: the End's distances fade into the
 			// dimension, not into the sky. 0 keeps the blue.
-			float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), L.lookExtra.w);
+			float3 lit = mix(float3(0.10, 0.30, 0.52), float3(0.34, 0.09, 0.46), saturate(L.endFx.y));
 			Sc += lit * (S.g * layer * (0.7 + 0.6 * n));
+			if (L.endFx.y > 0.0) Sc *= mix(1.0, 0.3, (1.0 - smoothstep(0.0, 34.0, mid.y)) * saturate(L.endFx.y));
 		}
 	}
 	float3 o = c * T + Sc * ex * (1.0 - T);

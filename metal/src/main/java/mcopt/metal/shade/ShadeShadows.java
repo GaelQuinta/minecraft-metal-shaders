@@ -49,6 +49,11 @@ public final class ShadeShadows {
 		}
 	}
 
+	public static void clearBinding() {
+		boundMap = 0;
+		ShadeBindings.setShadowMap(0);
+	}
+
 	/** Right after ShadowPass.renderFrame (before the level's frame graph opens its first world pass). */
 	public static void afterRender() {
 		if (!Shade.ENABLED || !ShadowConfig.SHADOWS) return;

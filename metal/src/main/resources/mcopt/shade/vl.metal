@@ -139,7 +139,9 @@ struct VlParams {
 	                  //     depth; 0 = additive only, FT2.3; mcvl.m makes it negative on a frame whose od history is stale), w the
 	                  //     temporal pass's spatial filter, its neighbours' weight (1 = as before, 0 = the texel alone)
 	float4 air9;      // 512 (2026-11 clouds) x the golden-hour sky mist's share over the volumetric clouds, by their transmittance
-	                  //     (1 = everywhere, round 1; 0 = clear sky only: the clouds keep their own sunset colours), yzw reserved
+	                  //     (1 = everywhere, round 1; 0 = clear sky only: the clouds keep their own sunset colours), y the air march's step
+	                  //     multiplier on silhouettes (> 1: on; mcopt.shade.vl.airEdgeSteps, vl_march), z what counts as one (the depth's
+	                  //     second difference over the largest depth around; mcopt.shade.vl.airEdgeTol), w bits: 1 march to the TAA history's depth, 2 unjittered ray, 4 unjittered history (mcopt.shade.vl.stableDepth), 8 froxels
 #ifdef MCOPT_GI
 	float4 traced;    // 528 (path-traced lighting's light-shaft preview, its march only: mcvl.m sends 544 bytes then) x indoor
 	                  //     (mcopt.shade.ptgi.test.shafts.indoor), yzw the traced volume's corner (blocks, camera-relative)
@@ -482,8 +484,51 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	float2 fpos = float2(fpx) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
 	float d = depth.read(fpx);
-	float3 dir = vlDirection(ndc, f);
 	float dist = vlDistance(ndc, d, f);
+	// (issue #137, mcopt.shade.vl.stableDepth, live, bits) 1: march to the TAA history's two-layer depth instead of this frame's
+	// jittered one: on a leaf's rim the jitter moves this texel's depth sample between the leaf and what lies behind it every
+	// frame, so the march length (a few blocks or tens of them) and with it the light flipped; with TAA off the same march is
+	// still. The history keeps a near and a far layer and how much of the pixel the near one covers, which moves slowly; the
+	// dominant layer is the one marched, and only while this frame's depth is one of the two (a trunk strafed past, a teleport:
+	// this frame's own depth). 2: the ray through the texel's pixel centre without the TAA jitter: the jittered ray crosses the
+	// leaf gaps at another place every frame, and each air step's sun test is binary. Each alone gained ~nothing, both together
+	// (3, the default) took a sunlit cherry grove from 293 to 80 flashing pixels (rays off: 81-92; +0.25 ms with
+	// airEdgeSteps 3 and upMode 4, M1 Max 2560x1440, VL_FLICKER.md). 4 (with 2; 7 is the default): the temporal passes and the
+	// final pass follow that unjittered ray too (vlTemporalRaw, ShadeFinalParams r.w bit 8): they still reprojected and read the
+	// jittered one, so a still camera's lookup moved by the jitter every frame.
+	const int stableMode = int(p.air9.w + 0.5);
+	// Select the ray before unprojection and normalization. Distance still uses the depth sample's raster position.
+	float3 dir = vlDirection(VL_HDR && (stableMode & 2) != 0 ? ndc + f.jitter.xy : ndc, f);
+	// (not on a frame whose VL history was dropped: a teleport or a dimension change; TAA may not have seen the cut yet and its
+	// history depth is then of the old place)
+	if (VL_HDR && (stableMode & 1) != 0 && sl.ssr.y > 0.5 && p.temporal.y < 0.5) {
+		// a surface's own point, so the camera's move since last frame (parallax) is in the lookup; the sky by its direction.
+		// Along this ray last frame's view depth is hD.w t + hO.w, so a depth z of that history lies at t = (z - hO.w) / hD.w.
+		bool surf = d > 0.0;
+		float4 hD = sl.prevViewProjNoJitter * float4(dir, 0.0), hO = surf ? sl.prevViewProjNoJitter[3] : float4(0.0);
+		float4 hc = surf ? hD * dist + hO : hD;
+		if (hc.w > 1e-4 && hD.w > 1e-4) {
+			float2 uvS = hc.xy / hc.w * 0.5 + 0.5;
+			if (min(min(uvS.x, 1.0 - uvS.x), min(uvS.y, 1.0 - uvS.y)) > 0.002) {
+				constexpr sampler nearestS(filter::nearest, address::clamp_to_edge);
+				half4 hd = sr.prevDepth.sample(nearestS, uvS);
+				float nearD = float(hd.b) > 60000.0 ? 1e9 : (float(hd.b) - hO.w) / hD.w, farD = float(hd.a) > 60000.0 ? 1e9 : (float(hd.a) - hO.w) / hD.w;
+				float curD = d <= 0.0 ? 1e9 : dist;
+				bool known = abs(curD - nearD) <= 0.1 * max(curD, nearD) || abs(curD - farD) <= 0.1 * max(curD, farD);
+				half hg = hd.g < 0.0h ? -1.0h - hd.g : hd.g; // (-1 - g: a moving plant's mark, taa.metal plantLeave)
+				float vz = float(hg >= 0.5h ? hd.b : hd.a);
+				if (!known) {
+					// this frame shows a third surface: keep its own depth
+				} else if (vz > 60000.0) { d = 0.0; dist = 1e4; }
+				else { dist = min(max((vz - hO.w) / hD.w, 0.05), 1e4); if (d <= 0.0) d = 1e-7; }
+			}
+		}
+	}
+	// (air9.w bit 8, mcopt.shade.vl.froxel) the air's light is in the froxels (vl_froxel): every texel is taken as sky and only the
+	// streaks around the sun are left to this pass, for the sky's pixels
+	const bool skyLayer = VL_HDR && (stableMode & 8) != 0 && p.air.x > 0.5;
+	const bool realSky = d <= 0.0;
+	if (skyLayer) { d = 0.0; dist = 1e4; }
 	// Step jitter: a per-frame offset (R1 sequence, integrated by the temporal pass) plus a quarter-step IGN spread across
 	// pixels. Neighbouring rays then sample nearly the same depths, so their shadow-map fetches stay in cache: full
 	// per-pixel jitter made the march 2-3x slower on a real (blocky, 16 MB) shadow map (tools/shade/vlbench.sh).
@@ -529,7 +574,9 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	// (2.0.1 opt) fetch sky cloud transmittance ONCE and reuse for both golden-hour skyMistK and crepuscular sky mask
 	half skyT = d <= 0.0 ? (VL_HDR && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_VL) ? half(shadeCloudsScreen(dir, sl, sr.cloudScreen).a) : 1.0h) : 0.0h;
 
-	if (VL_HDR && (vlAirOnly || (!underwater && p.air.x > 0.5))) {
+	if (skyLayer) {
+		// the air in front of the sky is in the froxels' last slice (vl_froxel)
+	} else if (VL_HDR && (vlAirOnly || (!underwater && p.air.x > 0.5))) {
 		float yc = f.cameraBlock.y + f.cameraFract.y;
 		float3 sigR = sl.fogR.rgb;
 		float invHR = 1.442695 / max(sl.fogR.w, 1e-4), y0R = sl.fogMisc.x;
@@ -543,6 +590,22 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float litK = 1.0 / max(p.air3.y - p.air3.x, 1e-3);
 		float D = min(dist, p.air2.x);
 		int na = clamp(int(p.air.y + p.air.z * D), 2, int(max(p.air.w, 2.0)));
+		// (air9.y > 1, mcopt.shade.vl.airEdgeSteps, live) a texel on a silhouette (a grass blade, a leaf's rim: its neighbours one
+		// texel away are much nearer or farther) gets this many times the steps: the TAAU jitter flips its depth from frame to frame,
+		// so the history filter keeps little of it and its few steps' sunlit share shows as a flicker; elsewhere the steps stay
+		if (p.air9.y > 1.0) {
+			// a break in the surface, not a slope: the depth buffer (reversed Z) is affine on screen over a plane, so its second
+			// difference across the texel is ~0 on any plane, ground seen at a grazing angle included, and large where a nearer
+			// blade stands in front of what is behind it (the first difference flagged far ground too: the march's cost everywhere)
+			int2 hiF = int2(p.size.zw) - 1;
+			int sxx = max(int(scale.x + 0.5), 1), syy = max(int(scale.y + 0.5), 1);
+			float dl = depth.read(uint2(clamp(int2(fpx) + int2(-sxx, 0), int2(0), hiF)));
+			float dr = depth.read(uint2(clamp(int2(fpx) + int2(sxx, 0), int2(0), hiF)));
+			float du = depth.read(uint2(clamp(int2(fpx) + int2(0, -syy), int2(0), hiF)));
+			float dd = depth.read(uint2(clamp(int2(fpx) + int2(0, syy), int2(0), hiF)));
+			float bend = max(abs(dl + dr - 2.0 * d), abs(du + dd - 2.0 * d));
+			if (bend > p.air9.z * max(max(d, max(max(dl, dr), max(du, dd))), 1e-6)) na = min(int(float(na) * p.air9.y + 0.5), 64);
+		}
 		float invN = 1.0 / float(na);
 		float lin = saturate(p.air8.x);
 		float trans = 1.0, mistAll = 0.0, mistLit = 0.0, forestLit = 0.0, forestAll = 0.0;
@@ -649,7 +712,8 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 		float phM = 0.8 * shadeHG(mu, SHADE_HAZE_MIE_G) + 0.2 * shadeHG(mu, -0.2);
 		float glow = 1.0 + sl.fogMisc.w;
 		float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
-		float3 shadowed = E * ((hL - hA) * (phR * 2.0) + (mistLit - mistAll) * (phM * glow * alM / (1.0 - 0.5 * alM)));
+		// (shadeNightLand: the shadows take back only what the haze and the aerial blend added, shadeHazeInscatterFrom)
+		float3 shadowed = E * ((hL - hA) * (phR * 2.0 * shadeNightLand(f)) + (mistLit - mistAll) * (phM * glow * alM / (1.0 - 0.5 * alM)));
 #ifdef MCOPT_GI
 		shadowed += vlTracedIndoor(shadeAirSun(sl), p.traced.x, f.sunColor.rgb, hazeIn * sigR, mistIn, phR, phM * glow * alM / (1.0 - 0.5 * alM));
 #endif
@@ -826,8 +890,10 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 			float4 pcP = f.prevViewProj * float4(dir, 0.0), pcS = f.prevViewProj * float4(L, 0.0);
 			maskValid = pcP.w > 1e-4 && pcS.w > 1e-4;
 			if (maskValid) {
-				fv = (pcP.xy / pcP.w * 0.5 + 0.5) * prevLiveV;
-				toV = (pcS.xy / pcS.w * 0.5 + 0.5) * prevLiveV - fv;
+				// (stableMode bit 2) the mask was written along the unjittered ray: last frame's jitter comes off, as in the temporal fold
+				float2 pj = VL_HDR && (stableMode & 2) != 0 ? f.jitter.zw : float2(0.0);
+				fv = ((pcP.xy / pcP.w - pj) * 0.5 + 0.5) * prevLiveV;
+				toV = ((pcS.xy / pcS.w - pj) * 0.5 + 0.5) * prevLiveV - fv;
 				liveV = prevLiveV;
 			}
 		}
@@ -896,9 +962,147 @@ fragment VlMarchOut vl_march(VlOut in [[stage_in]], constant ShadeFrame &f [[buf
 	o.light = half4(half3(clamp(scatter, -30000.0, 30000.0)), half(dist));
 	// the sky mask: how open the sky is here; M3: the volumetric clouds' transmittance there, so next frame's crepuscular
 	// taps toward the sun see the clouds (dark rays across the aureole from the clouds around the sun)
-	o.sky = skyT;
+	o.sky = skyLayer && !realSky ? 0.0h : skyT;
 	o.od = half(min(od, 30.0));
 	return o;
+}
+
+// ---- the air's light by distance (froxels) ---------------------------------------------------------------------------------
+// A camera-aligned grid: each column is marched once from the eye, front to back, and every slice keeps the light scattered in
+// between the eye and its far side (rgb) and the forest air's transmittance over it (a). A pixel then reads the light at its own
+// distance with one filtered fetch: no depth of a coarse texel stands for a leaf's rim, so nothing to compare or to flip there.
+// The medium, the phases and the shadow test are vl_march's air mode. The last slice is the light in front of the sky (no aerial
+// haze to shade there, the golden-hour mist instead). Slices get thicker with
+// distance (vlFroxelT). Not followed: the keys airLinear, airSkyCut, farShadow and soft (VL.md: its per-step offset, seen a column
+// at a time, was a fine check pattern on near surfaces).
+constant float VL_FROXEL_LIN = 0.5; // the spacing's linear share (shade_post.metal shadeVlFroxel has its inverse)
+static inline float vlFroxelT(float w, float D) { return D * w * mix(w, 1.0, VL_FROXEL_LIN); }
+static inline float vlFroxelW(float t, float D) {
+	const float a = 1.0 - VL_FROXEL_LIN;
+	return (sqrt(VL_FROXEL_LIN * VL_FROXEL_LIN + 4.0 * a * saturate(t / D)) - VL_FROXEL_LIN) / (2.0 * a);
+}
+kernel void vl_froxel(uint2 tid [[thread_position_in_grid]], constant ShadeFrame &f [[buffer(16)]], constant VlParams &p [[buffer(0)]],
+                      constant VlState &st [[buffer(1)]], depth2d_array<float> map [[texture(16)]], texture2d<half> cloudShadow [[texture(3)]],
+                      texture2d<half> cloudScreen [[texture(4)]],
+                      constant ShadeLook &sl [[buffer(17)]],
+                      texture3d<half> shadeGrid [[texture(2)]], texture2d<half> skyLut [[texture(17)]],
+                      texture3d<half, access::write> out [[texture(0)]], texture3d<half> prev [[texture(1)]]) {
+	// (compute encoders get no global samplers or resource table)
+	constexpr sampler cmp(coord::normalized, filter::linear, address::clamp_to_edge, compare_func::greater_equal);
+	constexpr sampler lutS(filter::linear, address::clamp_to_edge);
+	constexpr sampler lin3(filter::linear, address::clamp_to_edge);
+	constexpr sampler gridLin(filter::linear, address::repeat);
+	float3 dim = float3(out.get_width(), out.get_height(), out.get_depth());
+	int N = int(dim.z);
+	float2 ndc = (float2(tid) + 0.5) / dim.xy * 2.0 - 1.0;
+	// the volume stays put under the TAA jitter: its rays, last frame's position and the final pass's read are the unjittered ones
+	float3 dir = vlDirection(ndc + f.jitter.xy, f);
+	float3 L = f.lightDirWorld.xyz;
+	float mu = dot(dir, L), D = p.air2.x, invN = 1.0 / float(N);
+	float canopy = p.gate.z >= 0.0 ? p.gate.z : max(st.canopy.x, p.tune.x);
+	float xi = fract(p.temporal.z * 0.6180339887 + 0.25 * vlNoise(float2(tid) + 0.5, 0.0));
+	float3 c1o = (f.shadowViewProj[1] * float4(0.0, 0.0, 0.0, 1.0)).xyz, c1d = (f.shadowViewProj[1] * float4(dir, 0.0)).xyz;
+	bool shadows = f.flags.z != 0;
+	bool vlClouds = sl.clouds0.z > 0.0 && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_VL);
+	ShadeCloudRay cloudRay = {};
+	if (vlClouds) cloudRay = shadeCloudRay(dir, sl);
+	float cloudHeld = 1.0;
+	int cloudAt = -8;
+	float yc = f.cameraBlock.y + f.cameraFract.y;
+	float3 sigR = sl.fogR.rgb;
+	float invHR = 1.442695 / max(sl.fogR.w, 1e-4), y0R = sl.fogMisc.x;
+	float sigM = sl.fogM.x, invHM = 1.442695 / max(sl.fogM.y, 1e-4), y0M = sl.fogM.z, alM = sl.fogM.w;
+	float lumR = dot(sigR, float3(0.2126, 0.7152, 0.0722));
+	float local = p.light.w * mix(p.air5.z, 1.0, saturate(canopy));
+	float3 gridSpan = p.grid.w * float3(VL_GRID_X, VL_GRID_Y, VL_GRID_Z), invGridSpan = 1.0 / gridSpan;
+	float3 gridWrap = p.grid2.xyz / float3(VL_GRID_X, VL_GRID_Y, VL_GRID_Z);
+	float litK = 1.0 / max(p.air3.y - p.air3.x, 1e-3);
+	// what turns each layer's sums into light
+	float glow = 1.0 + sl.fogMisc.w;
+	float3 E = f.sunColor.rgb * (3.14159265 * shadeAirSun(sl));
+	float3 kR = E * sigR * (0.0596831 * (1.0 + mu * mu) * 2.0 * p.air2.z * shadeNightLand(f));
+	float3 kM = E * ((0.8 * shadeHG(mu, SHADE_HAZE_MIE_G) + 0.2 * shadeHG(mu, -0.2)) * glow * alM / (1.0 - 0.5 * alM) * p.air2.z);
+	float phF = 0.0, octave = 1.0, aniso = 1.0;
+	if (p.air4.y > 0.0) phF = 1.875 * ((1.0 - p.air4.z) * vlHG(mu, p.air4.y) + p.air4.z * 0.0795775);
+	else for (int k = 0; k < 4; k++) {
+		phF += octave * (0.7 * vlHG(mu, 0.5 * aniso) + 0.3 * vlHG(mu, -0.2 * aniso));
+		octave *= 0.5;
+		aniso *= 0.7;
+	}
+	float gF = p.air2.w * p.shape.x;
+	float3 kF = p.light.rgb * (3.14159265 * phF * glow * gF), kA = f.ambientSky.rgb * (0.9 * p.air3.w * shadeAirSky(sl) * gF);
+	// the aerial blend's glow around the sun (shadeAerialSunGlow): its colour is the column's, its share the distance's
+	float3 apG = float3(0.0);
+	if (!shadeCloudDev(sl, SHADE_CLOUD_DEV_AP_SUN) && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_AP) && shadeFeature(sl, SHADE_FEATURE_HAZE) && dot(dir.xz, shadeSkyAxis(f)) > 0.0) {
+		float3 vs = float3(dir.x, max(dir.y, 0.0), dir.z);
+		apG = max(shadeSkyLookup(vs, skyLut, lutS, f) - shadeSkyLookup(vs, skyLut, lutS, f, 0.7071068), 0.0) * (p.air2.z * shadeNightLand(f));
+	}
+	bool apOn = any(apG > 0.0);
+	// the sky behind this column (the last slice): the forest air, and the golden-hour mist (air8.y) by the clouds in front (air9.x)
+	float skyMistK = p.air8.y;
+	if (skyMistK > 0.0 && p.air9.x < 1.0 && !shadeCloudDev(sl, SHADE_CLOUD_DEV_NO_VL))
+		skyMistK *= mix(max(p.air9.x, 0.0), 1.0, float(shadeCloudsScreen(dir, sl, cloudScreen).a));
+	float3 kMs = kM * (skyMistK / max(p.air2.z, 1e-6)), kMa = f.ambientSky.rgb * (0.9 * shadeAirSky(sl) * alM / (1.0 - 0.5 * alM) * skyMistK);
+	float3 skySum = float3(0.0);
+	float mistOD = 0.0;
+	bool hist = p.temporal.y < 0.5;
+	float hw = p.temporal.x;
+	float3 eye = shadeEye(f.invViewProj);
+	float4 pO = f.prevViewProj * float4(eye, 1.0), pD = f.prevViewProj * float4(dir, 0.0);
+	float3 sum = float3(0.0);
+	float trans = 1.0, od = 0.0, prevB = 0.0, apAll = 0.0, apLit = 0.0;
+	for (int i = 0; i < N; i++) {
+		float b1 = vlFroxelT(float(i + 1) * invN, D), t = vlFroxelT((float(i) + xi) * invN, D), dt = b1 - prevB;
+		prevB = b1;
+		float y = yc + dir.y * t;
+		float fR = float(exp2(half(-max(y - y0R, 0.0) * invHR)));
+		float dM = sigM * float(exp2(half(-max(y - y0M, 0.0) * invHM)));
+		float dF = 0.0;
+		if (local > 0.0) {
+			float3 g = (dir * t - p.grid.xyz) * invGridSpan;
+			float3 edge = min(g, 1.0 - g) * gridSpan;
+			float inGrid = saturate(min(edge.x, min(edge.y, edge.z)) * 0.125);
+			float shade = p.air4.x;
+			if (inGrid > 0.0) shade = mix(p.air4.x, max(saturate((p.air3.y - float(shadeGrid.sample(gridLin, g + gridWrap).r)) * litK), p.air4.x), inGrid);
+			dF = local * shade * (p.air3.z > 0.0 ? saturate(t / p.air3.z) : 1.0);
+			if (p.air5.y > p.air5.x) dF *= 1.0 - smoothstep(p.air5.x, p.air5.y, t);
+		}
+		half midT = exp2(half(-0.7213475 * (lumR * fR + dM + dF * p.mist.w) * dt));
+		float vis = shadows ? vlShadow(map, cmp, float3(0.0), c1o + c1d * t, true) : 1.0;
+		if (vlClouds && vis > 0.0) {
+			if (i - cloudAt >= 4) {
+				cloudHeld = shadeCloudShadowRay(cloudRay, t, sl, cloudShadow);
+				cloudAt = i;
+			}
+			vis *= cloudHeld;
+		}
+		float seg = trans * float(midT) * dt;
+		sum += kR * ((vis - 1.0) * fR * seg) + kM * ((vis - 1.0) * dM * seg) + (kF * vis + kA) * (dF * seg);
+		skySum += (kF * vis + kA) * (dF * seg) + (kMs * vis + kMa) * (dM * seg);
+		mistOD += dM * dt;
+		od += dF * dt;
+		apAll += dt;
+		apLit += vis * dt;
+		trans *= float(midT * midT);
+		float3 light = sum;
+		if (apOn && apLit < apAll * 0.999) light -= apG * (shadeAerialMix(b1, dir.y, f, sl) * (1.0 - apLit / apAll));
+		bool last = i == N - 1;
+		if (last) light = skySum;
+		float4 cur = float4(clamp(light, -30000.0, 30000.0), exp2(-1.442695 * min(od * abs(p.air8.z) + (last && p.air8.z != 0.0 ? skyMistK * mistOD : 0.0), 30.0)));
+		if (shadeBad(half4(cur))) cur = float4(0.0, 0.0, 0.0, 1.0);
+		if (hist) {
+			float4 pc = last ? pD : pO + pD * b1;
+			if (pc.w > 1e-4) {
+				float2 puv = (pc.xy / pc.w - f.jitter.zw) * 0.5 + 0.5;
+				if (all(puv >= 0.0) && all(puv <= 1.0)) {
+					float pw = last ? 1.0 - 0.5 * invN : min(vlFroxelW(length(dir * b1 + p.camDelta.xyz), D) - 0.5 * invN, 1.0 - 1.5 * invN);
+					half4 h = prev.sample(lin3, float3(puv, pw));
+					if (!shadeBad(h)) cur = mix(cur, float4(h), hw);
+				}
+			}
+		}
+		out.write(half4(cur), uint3(tid, uint(i)));
+	}
 }
 
 // ---- temporal -------------------------------------------------------------------------------------------------------------
@@ -944,13 +1148,17 @@ static inline half4 vlTemporalRaw(VlOut in, constant ShadeFrame &f, constant VlP
 	float2 scale = p.size.zw / p.size.xy;
 	float2 fpos = floor(in.position.xy * scale) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
-	float3 dir = vlDirection(ndc, f);
+	// (mcopt.shade.vl.stableDepth bits 2 + 4) the march took the ray without the TAA jitter: the history is found along that
+	// ray and at last frame's unjittered position (f.jitter.zw), not where the jittered ray landed: reprojecting the jittered
+	// one moved a still camera's lookup by this frame's and last frame's jitter every frame
+	const bool unjit = (int(p.air9.w + 0.5) & 6) == 6;
+	float3 dir = vlDirection(unjit ? ndc + f.jitter.xy : ndc, f);
 	bool sky = d >= 9000.0;
 	// (the point from the eye, where the march starts: view bobbing moves it up to 0.1 block, ~0.5 degrees at 10 blocks; from
 	// the camera's origin the history trailed the bob while walking, 2026-10-09)
 	float4 pc = sky ? f.prevViewProj * float4(dir, 0.0) : f.prevViewProj * float4(shadeEye(f.invViewProj) + dir * d, 1.0);
 	if (pc.w <= 1e-4) return half4(half3(cur), half(d));
-	float2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+	float2 puv = (pc.xy / pc.w - (unjit ? f.jitter.zw : float2(0.0))) * 0.5 + 0.5;
 	if (any(puv < 0.0) || any(puv > 1.0)) return half4(half3(cur), half(d));
 	// the history covers the live part of its target that last frame used (TAAU dynamic resolution: carve.zw)
 	float2 hs = p.carve.z > 0.0 ? p.carve.zw : float2(1.0);
@@ -1109,13 +1317,15 @@ static inline half4 vlTemporalFoldCore(VlOut in, constant ShadeFrame &f, constan
 	float2 scale = p.size.zw / p.size.xy;
 	float2 fpos = floor(in.position.xy * scale) + 0.5;
 	float2 ndc = fpos / p.size.zw * 2.0 - 1.0;
-	float3 dir = vlDirection(ndc, f);
+	// (stableDepth bits 2 + 4) the march's unjittered ray and last frame's unjittered position, as vlTemporalRaw
+	const bool unjit = (int(p.air9.w + 0.5) & 6) == 6;
+	float3 dir = vlDirection(unjit ? ndc + f.jitter.xy : ndc, f);
 	dirOut = dir;
 	if (p.temporal.y > 0.5) return half4(cur, half(d));
 	bool sky = d >= 9000.0;
 	float4 pc = sky ? f.prevViewProj * float4(dir, 0.0) : f.prevViewProj * float4(shadeEye(f.invViewProj) + dir * d, 1.0);
 	if (pc.w <= 1e-4) return half4(curDisocc, half(d));
-	float2 puv = (pc.xy / pc.w) * 0.5 + 0.5;
+	float2 puv = (pc.xy / pc.w - (unjit ? f.jitter.zw : float2(0.0))) * 0.5 + 0.5;
 	if (any(puv < 0.0) || any(puv > 1.0)) return half4(curDisocc, half(d));
 	float2 hs = p.carve.z > 0.0 ? p.carve.zw : float2(1.0);
 	float2 hdim = float2(history.get_width(), history.get_height());

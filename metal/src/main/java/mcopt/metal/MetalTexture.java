@@ -17,6 +17,11 @@ class MetalTexture extends BaseGpuTexture {
 	long residentBytes;
 	/** Created with ShaderWrite usage (a compute kernel may write it). */
 	boolean shaderWrite;
+	/**
+	 * DH 3.5's face records (ShadeDh.quadRecords): the MTLBuffer the texture lies on, texel after texel; 0 for every other texture.
+	 * Written through the buffer (MetalEncoder.writeToTexture) and bound as one where our vertex stage reads it.
+	 */
+	long recordBuffer;
 	private final MetalEncoder encoder;
 	private boolean closed;
 

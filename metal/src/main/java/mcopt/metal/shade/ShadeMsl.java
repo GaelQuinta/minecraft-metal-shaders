@@ -24,6 +24,7 @@ import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import mcopt.metal.MetalShaderRegistry;
+import mcopt.metal.shade.dh.ShadeDh;
 import mcopt.metal.shade.water.ShadeWater;
 import mcopt.metal.shade.weather.ShadeWeather;
 
@@ -104,7 +105,8 @@ public final class ShadeMsl {
 				+ resource("shade_m2.metal") + "\n"
 				+ resource("shade_dims.metal") + "\n" // M3 sky / dimensions (skydims)
 				+ mcopt.metal.shade.light.DynLightMsl.prelude() // M3 dynamic lights (empty when off)
-				+ resource("shade_dynlight.metal") + "\n";
+				+ resource("shade_dynlight.metal") + "\n"
+				+ resource("shade_edges.metal") + "\n"; // (realistic) soft block edges, from the dynamic lights' occupancy
 		}
 		return prelude;
 	}
@@ -149,6 +151,21 @@ public final class ShadeMsl {
 	public static final int AO = 1 << 10;
 	/** Opaque raster only. SSGI shares the AO projection and can run with or without AO. */
 	public static final int SSGI = 1 << 11;
+	/**
+	 * (realistic) Own-terrain opaque-only variant bit, with PBR_MATERIALS: parallax occlusion mapping compiled in (SHADE_POM), only
+	 * while it is on (ShadePbr.pomActive). Its code alone weighed on every opaque pixel even with POM off (registers): 0.9 ms at
+	 * ultra, 3024x1964, M4 Pro, 0.8 of it in the part of the frame that doesn't shrink with the render scale (docs/dev/REALISTIC.md).
+	 */
+	public static final int PBR_POM = 1 << 12;
+	/**
+	 * Own translucent stage only: the stars' share in the water's mirror (mcopt.shade.water.starRefl below 100), only while
+	 * there are stars (ShadeWater.starsNow). Skipped by a uniform, that code still cost 1.6 ms over a sea by day (docs/dev/WATER.md).
+	 */
+	public static final int WATER_STARS = 1 << 13;
+	/** Both terrain stages. The grid size stays live in ShadeFrame. */
+	public static final int SHADOW_PIXEL = 1 << 14;
+	/** Translucent only. An idle or disabled wake must not cost water fragments registers or a texture. */
+	public static final int WATER_WAKE = 1 << 15;
 
 	/**
 	 * (1.2.9, issue #68: water settings that are off must cost nothing) Own-terrain translucent-only variant bits from WOFF_SHIFT up
@@ -175,6 +192,10 @@ public final class ShadeMsl {
 	 * then knows a seam's mark and maps the stand-in's sprite by the block (SHADE_WATER_SEAMS).
 	 */
 	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams) {
+		return ownFragmentSource(translucent, leanBits, waterSeams, ShadeQuality.current());
+	}
+
+	public static String ownFragmentSource(boolean translucent, int leanBits, boolean waterSeams, ShadeQuality quality) {
 		boolean gi = (leanBits & GI) != 0;
 		// (2.1) labPBR screen-space reflections (pbr_ssr.metal): the opaque layers' PBR variants only (the translucent stage is
 		// register-bound by the water; its materials keep the sky and the cave fill). Never with path-traced GI: the traced
@@ -183,14 +204,18 @@ public final class ShadeMsl {
 		return (gi ? GI_DEFINE : "") + (ShadeConfig.HDR ? "#define MCOPT_HDR\n" : "") + (OWN_NONCE != null ? "#define SHADE_OWN_NONCE " + OWN_NONCE + "\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 ? "#define SHADE_AO\n" : "")
 			+ (!translucent && !gi && ShadeConfig.HDR && (leanBits & AO) != 0 && (leanBits & SSGI) != 0 ? "#define SHADE_SSGI\n" : "")
-			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines() : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 ? "#define SHADE_PBR\n" : "") + (pbrSsr ? ShadePbr.ssrDefines(quality.tier()) : "")
+			+ ((leanBits & PBR_MATERIALS) != 0 && (leanBits & PBR_POM) != 0 && !translucent ? "#define SHADE_POM\n" : "")
+			+ ((leanBits & SHADOW_PIXEL) != 0 ? "#define SHADE_SHADOW_PIXEL\n" : "")
 			+ leanDefines((leanBits & 255) << LEAN_SHIFT) + LEAN_TEST
 			+ (translucent ? "#define SHADE_OWN_TRANSLUCENT\n" + waterOffDefines(leanBits >>> WOFF_SHIFT) : "")
+			+ (translucent && (leanBits & WATER_STARS) != 0 ? "#define SHADE_WATER_STARS 1\n" : "")
+			+ (translucent && (leanBits & WATER_WAKE) != 0 ? mcopt.metal.shade.water.WaterWake.prelude() : "")
 			+ (translucent && waterSeams && ShadeWater.MODULE ? "#define SHADE_WATER_SEAMS 1\n" : "")
 			// (1.2.8) the opaque layers' caustics seen from under water (the water module's parameters are bound to every encoder)
 			+ (!translucent && ShadeWater.MODULE && ShadeWater.CAUSTICS ? "#define SHADE_UW_CAUSTICS\n" : "")
-			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent)
-			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude() : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
+			+ prelude() + (gi ? resource("ptgi_guides.metal") + "\n" : "") + ShadeWeather.prelude(translucent, quality.tier())
+			+ (translucent && ShadeWater.MODULE ? ShadeWater.prelude(quality.steps(), quality.quad(), quality.bakeSize(), quality.exactBudget()) : "") + (pbrSsr ? resource("pbr_ssr.metal") : "") + resource("terrain_own.metal");
 	}
 
 	/**
@@ -228,7 +253,8 @@ public final class ShadeMsl {
 		// before the water module (whose surface uses its ripples)
 		String weather = source.contains("fragment main0_out main0(") ? ShadeWeather.prelude(source.startsWith(TRANSLUCENT_DEFINE)) : "";
 		String lean = source.contains("fragment main0_out main0(") ? LEAN_TEST : "";
-		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather + ShadeWater.prelude() + source;
+		if (water && source.startsWith(TRANSLUCENT_DEFINE) && source.contains("fragment main0_out main0(")) return lean + prelude() + weather
+			+ (ShadeWater.starReflCode() != 0 ? "#define SHADE_WATER_STARS 1\n" : "") + ShadeWater.prelude() + source;
 		return lean + prelude() + weather + source;
 	}
 
@@ -384,11 +410,60 @@ public final class ShadeMsl {
 		return colorFormats.length == 1 && colorFormats[0] == ShadeEntity.HAND_FORMAT;
 	}
 
-	/** Whether colorFormats are an HDR world target's (one color attachment of the HDR format). */
+	/** Whether colorFormats are the hand's tagged HDR format in the scene (ShadeEntity.HAND_SCENE_FORMAT, mcopt.shade.handInScene). */
+	static boolean handSceneTarget(int[] colorFormats) {
+		return colorFormats.length == 1 && (colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RGBA16F)
+			|| colorFormats[0] == ShadeEntity.handSceneFormat(ShadeRender.RG11B10F));
+	}
+
+	/** The particle mask follows the scene and any GI guides. Keep their indices unchanged. */
+	static int[] withParticleMask(int[] formats) {
+		int[] masked = java.util.Arrays.copyOf(formats, formats.length + 1);
+		masked[formats.length] = ShadeRender.R8;
+		return masked;
+	}
+
+	public static boolean particleFormats(int[] formats) {
+		return (formats.length == 2 || formats.length == 5 && ShadeExperimental.PTGI && ShadePixelGi.captureFormats(formats))
+			&& formats[formats.length - 1] == ShadeRender.R8 && hdrFormat(formats[0]);
+	}
+
+	// A queued pipeline may still target the previous preset's format after Apply.
+	private static boolean hdrFormat(int tagged) {
+		int format = tagged & ~LEAN_MASK;
+		return format == ShadeRender.RGBA16F || format == ShadeRender.RG11B10F;
+	}
+
+	private static final String PARTICLE_OUTPUT = "// mcopt: particle coverage\n";
+
+	/** Only enable writes on a successfully patched stage, including when entity lighting is off. */
+	public static boolean writesParticleMask(String source) {
+		return source.startsWith(PARTICLE_OUTPUT);
+	}
+
+	public static boolean particlePipeline(String name) {
+		return ShadeEntity.PIPELINES.getOrDefault(name, -1) == 2;
+	}
+
+	// Patch the final HDR stage so both the lit and vanilla paths keep their own cutout and alpha.
+	// The render target takes the maximum across overlapping particles, independently of the scene blend.
+	static String particleFragment(String name, String msl, int slot) {
+		if (!particlePipeline(name)) return msl;
+		int out = msl.indexOf("struct main0_out");
+		int end = out < 0 ? -1 : msl.indexOf("};", out);
+		int entry = msl.indexOf(FRAGMENT_ENTRY);
+		if (end < 0 || entry < end || msl.indexOf("return out;", entry) < 0) return msl;
+		Matcher color = COLOR0.matcher(msl).region(out, end);
+		if (!color.find() || msl.substring(out, end).contains("[[color(" + slot + ")]]")) return msl;
+		String coverage = name.equals("minecraft:pipeline/opaque_particle") ? "1.0h" : "half(out." + color.group(1) + ".a)";
+		return PARTICLE_OUTPUT + msl.substring(0, end) + "    half mcoptParticle [[color(" + slot + ")]];\n"
+			+ msl.substring(end, entry) + msl.substring(entry).replace("return out;", "{ out.mcoptParticle = " + coverage + "; return out; }");
+	}
+
+	/** Whether colorFormats are an HDR world target's (scene, optional guides and particle mask). */
 	static boolean hdrTarget(int[] colorFormats) {
-		if (colorFormats.length != 1 && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
-		int f = colorFormats[0] & ~LEAN_MASK;
-		return f == ShadeRender.RGBA16F || f == ShadeRender.RG11B10F;
+		if (colorFormats.length != 1 && !particleFormats(colorFormats) && !(ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats))) return false;
+		return hdrFormat(colorFormats[0]);
 	}
 
 	/** MetalShaderRegistry's format adapter for the HDR world target (see the class comment). */
@@ -398,6 +473,11 @@ public final class ShadeMsl {
 			ShadeEntity.beginVariant(); // M3: this variant's fragment follows its own vertex stage (MetalPipeline.variant)
 			if (handTarget(colorFormats)) { // M3: the lit first-person hand (ShadeEntity.HAND)
 				String lit = registry ? null : ShadeEntity.vertex(pipelineName, msl);
+				return lit != null ? lit : msl;
+			}
+			if (handSceneTarget(colorFormats)) { // the hand in the HDR scene (mcopt.shade.handInScene): lit as the hand, kept in HDR
+				if (registry) return "#define MCOPT_HDR\n" + msl;
+				String lit = ShadeEntity.vertex(pipelineName, msl);
 				return lit != null ? lit : msl;
 			}
 			if (!hdrTarget(colorFormats)) return msl;
@@ -414,14 +494,28 @@ public final class ShadeMsl {
 
 		@Override
 		public String fragment(String pipelineName, String msl, boolean registry, int[] colorFormats) {
+			if (colorFormats.length == 2 && ShadeDh.writesAo(pipelineName, registry, colorFormats))
+				return "#define SHADE_AO\n" + (colorFormats[1] == ShadeDh.SSGI_DEPTH ? "#define SHADE_SSGI\n" : "") + msl;
+			if (registry && ShadeDh.WATER.equals(pipelineName) && (colorFormats[0] & ShadeDh.STARS) != 0) return "#define SHADE_WATER_STARS 1\n" + msl;
 			if (handTarget(colorFormats)) {
 				String lit = registry ? null : ShadeEntity.fragment(pipelineName, msl, true, false);
 				return lit != null ? lit : msl;
 			}
+			if (handSceneTarget(colorFormats)) {
+				if (registry) return "#define MCOPT_HDR\n" + msl;
+				String lit = ShadeEntity.sceneHandFragment(pipelineName, msl);
+				return lit != null ? lit : hdrFragment(msl); // (glint and the rest: vanilla's colour as scene radiance)
+			}
 			if (!hdrTarget(colorFormats)) return msl;
 			if (registry) return "#define MCOPT_HDR\n" + leanDefines(colorFormats[0]) + msl; // (M3.1 lean terrain tags: canonical keeps them only for the terrain)
 			String lit = ShadeEntity.fragment(pipelineName, msl, false, ShadeExperimental.PTGI && ShadePixelGi.captureFormats(colorFormats));
-			return lit != null ? lit : ShadeBeacon.fragment(pipelineName, msl);
+			String hdr = lit != null ? lit : ShadeEntity.glow(pipelineName, ShadeBeacon.fragment(pipelineName, msl));
+			return particleFormats(colorFormats) ? particleFragment(pipelineName, hdr, colorFormats.length - 1) : hdr;
+		}
+
+		@Override
+		public @org.jspecify.annotations.Nullable String plainFragment(String msl, int[] colorFormats) {
+			return handTarget(colorFormats) ? msl : handSceneTarget(colorFormats) || hdrTarget(colorFormats) ? hdrFragment(msl) : null;
 		}
 
 		@Override
@@ -445,15 +539,25 @@ public final class ShadeMsl {
 	 */
 	static int @org.jspecify.annotations.Nullable [] @org.jspecify.annotations.Nullable [] prewarm(String name) {
 		int[][] sets = prewarmWorld(name);
-		if (sets == null || !ShadeExperimental.PTGI || !(ShadePathGi.running() || GiWarmUp.prewarmCapture())) return sets;
+		if (sets == null) return null;
+		boolean capture = ShadeExperimental.PTGI && (ShadePathGi.running() || GiWarmUp.prewarmCapture());
+		boolean mask = mcopt.metal.shade.taa.TaaConfig.particleMask();
+		if (!capture && !mask) return sets;
 		// The same pipeline may draw before the scene is ready, during capture, and after a live
 		// toggle. Prepare both world layouts on the existing worker; the hand keeps its own pass.
 		// (GiWarmUp.prewarmCapture: also at the start-up reload when path tracing is switched on, so that the first traced
 		// frames do not build these on the render thread: with Metal's cache cold 0.2 to 0.8 s each, 6 to 19 of them.)
 		java.util.List<int[]> expanded = new java.util.ArrayList<>(sets.length * 2);
 		for (int[] formats : sets) {
+			boolean hdr = hdrTarget(formats);
+			// both layouts: only some HDR passes (sky, main, solid, the merged DH composite) carry the particle mask
 			expanded.add(formats);
-			if (hdrTarget(formats)) expanded.add(ShadePixelGi.formats(formats[0]));
+			if (mask && hdr) expanded.add(withParticleMask(formats));
+			if (hdr && capture) {
+				int[] guides = ShadePixelGi.formats(formats[0]);
+				expanded.add(guides);
+				if (mask) expanded.add(withParticleMask(guides));
+			}
 		}
 		return expanded.toArray(int[][]::new);
 	}
@@ -467,7 +571,9 @@ public final class ShadeMsl {
 			|| n.contains("animate_sprite") || n.contains("crosshair") || n.contains("distanthorizons") || n.contains("post/")) return null;
 		// M3: the lit hand's tagged variants too (the "Item in hand" pass: arm, held items and their glint), so its first frame
 		// doesn't compile ~80 KB fragments on the render thread
-		if (ShadeEntity.HAND && (ShadeEntity.PIPELINES.containsKey(name) || n.contains("glint"))) return new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}};
+		if (ShadeEntity.HAND && (ShadeEntity.PIPELINES.containsKey(name) || n.contains("glint")))
+			return ShadeEntity.inScene() ? new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}, {ShadeEntity.handSceneFormat(ShadeConfig.HDR_FORMAT)}} // (mcopt.shade.handInScene on at start)
+				: new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeEntity.HAND_FORMAT}};
 		// M3.1: the Sodium terrain's eight lean variants (ShadeLean), so a change of tag never compiles on the render thread
 		if (ShadeLean.SKY && SKY.equals(name)) return new int[][] {{ShadeConfig.HDR_FORMAT}, {ShadeConfig.HDR_FORMAT | LEAN_NOAURORA << LEAN_SHIFT}};
 		if (ShadeLean.ON && leanTerrain(name)) {
@@ -522,7 +628,7 @@ public final class ShadeMsl {
 				List.of("DynamicTransforms", "Projection", "Sampler0")));
 		}
 		if (ShadeConfig.HDR) {
-			mcopt.metal.shade.dh.ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
+			ShadeDh.register(); // FT1: Distant Horizons' LOD terrain lit by the shade model
 			MetalShaderRegistry.setFormatAdapter(FORMAT_ADAPTER);
 			MetalShaderRegistry.setPrewarm(ShadeMsl::prewarm);
 		}

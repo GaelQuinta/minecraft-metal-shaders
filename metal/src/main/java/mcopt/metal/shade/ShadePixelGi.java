@@ -23,6 +23,7 @@ public final class ShadePixelGi {
 	/** mc_gipixel_resolve's answer for a frame drawn without path tracing while a pipeline builds (GI_RESOLVE_WAITING). */
 	private static final int RESOLVE_WAITING = 4;
 	private static int movingLightMode;
+	private static boolean handVolume;
 	private static int sequence, lastOptions, previousSide, lastResolveMethod;
 	private static long frameTraceSize, lastTraceSize;
 	private static double prevX, prevY, prevZ;
@@ -43,6 +44,9 @@ public final class ShadePixelGi {
 			END_PREPARE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_end_prepare").orElseThrow(), FunctionDescriptor.ofVoid(JAVA_LONG)),
 			MIRRORS = function("mc_gipixel_mirrors", JAVA_INT, JAVA_LONG),
 			TRANSLUCENT_VOLUME = function("mc_gipixel_translucent_ready", JAVA_INT, JAVA_LONG),
+			HAND_VOLUME = function("mc_gipixel_hand_volume", JAVA_INT, JAVA_LONG),
+			HAND_REACH = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_hand_reach").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			LEAF_TRANSMIT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_leaf_transmit").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_FLOAT)),
 			PANE_LIGHT = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_pane_light").orElseThrow(),
@@ -64,6 +68,8 @@ public final class ShadePixelGi {
 			LIGHT_CACHE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_light_cache").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)),
 			BOUNCE_SCALE = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_bounce_scale").orElseThrow(),
+				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
+			PLANT_GROUND = Linker.nativeLinker().downcallHandle(MetalBridge.library().find("mc_gipixel_plant_ground").orElseThrow(),
 				FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT)),
 			BEGIN = function("mc_gipixel_begin_scaled", JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT),
 			TARGET = function("mc_gipixel_target", JAVA_LONG, JAVA_LONG, JAVA_INT),
@@ -131,7 +137,8 @@ public final class ShadePixelGi {
 	}
 
 	public static boolean captureFormats(int[] formats) {
-		return formats.length == 4 && formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
+		return (formats.length == 4 || formats.length == 5 && formats[4] == ShadeRender.R8)
+			&& formats[1] == MATERIAL_FORMAT && formats[2] == RASTER_DEPTH_FORMAT && formats[3] == MATERIAL_FORMAT;
 	}
 
 	private enum TraceScale {
@@ -427,6 +434,11 @@ public final class ShadePixelGi {
 	// trace grid's texels that trace bounce each frame, 100 (off, the default), 50, 25, 11 or 6; read live. A change keeps the
 	// lighting history.
 	static final String BOUNCE_SCALE = "mcopt.shade.ptgi.test.bounceScale";
+	// Plants the trace leaves out (Grass and flowers off) keep their raster light only as far as the traced light of the
+	// ground they stand on supports it, read from the light cache (gi_plant_ground, PTGI_ISOLATION.md, test switches): on by
+	// default, read live, no option on the page. Only with the light cache; it changes composition alone, so a toggle keeps
+	// the lighting history.
+	static final String PLANT_GROUND = "mcopt.shade.ptgi.test.plantGround";
 
 	/** The bounce lattice's share in percent (100: off). */
 	static int bounceScale() {
@@ -531,6 +543,11 @@ public final class ShadePixelGi {
 		Native.SHAFTS.invokeExact(state, on ? 1 : 0, indoor);
 		if (on && indoor > 0) shaftsIndoorFrame = System.nanoTime();
 	}
+	/** Whether the light shafts with traced visibility are asked for (the volumetric light then keeps its march: ShadeVl). */
+	public static boolean tracedShafts() {
+		return Live.b(GiTestKey.SHAFTS, false);
+	}
+
 	/**
 	 * ShadeVl: the volumetric light keeps running its air march where the camera's sky light would switch it off, while the
 	 * light-shaft preview opens the air's sun indoors (it ran in the last quarter second).
@@ -688,7 +705,7 @@ public final class ShadePixelGi {
 			float[] fill = frame.sky.ambientSky;
 			if (daylight && Live.b(GiTestKey.SKY_BLEND, true)) {
 				ShadeGiSky.fill(new ShadeSky.Sky(frame.sunDir.x, frame.sunDir.y, frame.sunDir.z, frame.moonDir.x, frame.moonDir.y, frame.moonDir.z,
-					frame.moonPhase, frame.rain, frame.thunder), frame.sky.ambientSky, tracedFill);
+					frame.moonPhase, frame.rain, frame.thunder, frame.sunVisible, frame.moonLit), frame.sky.ambientSky, tracedFill);
 				fill = tracedFill;
 			}
 			// Test switch mcopt.shade.ptgi.test.look.nightSky (off by default; look.sky, when on, already applies the whole tint): the
@@ -808,7 +825,13 @@ public final class ShadePixelGi {
 			// Glass panes take the light volume's light on each face (on by default): vanilla's flood fill lights both sides alike.
 			// Only while a section within 16 blocks of the camera holds a pane: with none the volume costs nothing.
 			boolean paneLight = Live.b(PANE_LIGHT, true) && ShadeChunkGi.panesNear(frame.cameraX, frame.cameraY, frame.cameraZ, 16);
-			Native.PANE_LIGHT.invokeExact(state, paneLight ? 1 : 0);
+			// (mcopt.shade.handInScene) the first-person hand in the HDR scene takes its traced light from the same
+			// volume (2: glass alone reads it in the world); handInScene.traced=false keeps the raster's. Only the texels within
+			// handInScene.reach blocks of the camera (10.5, the reach of mode 1's texels near glass) are estimated besides those
+			// near glass; 0 estimates every texel, the first form.
+			handVolume = ShadeEntity.inScene() && Live.b(ShadeEntity.SCENE_KEY + ".traced", true);
+			if (handVolume) Native.HAND_REACH.invokeExact(state, Live.f(ShadeEntity.SCENE_KEY + ".reach", 10.5f, 0f, 64f));
+			Native.PANE_LIGHT.invokeExact(state, handVolume ? 2 : paneLight ? 1 : 0);
 			// On by default at strength 1 (also for true); false or 0 turns it off; another number is the strength itself.
 			Native.YOUNG_CLAMP.invokeExact(state, Live.b(YOUNG_CLAMP, true) ? Live.f(YOUNG_CLAMP, 1f, 0f, 16f) : 0f);
 			Native.YOUNG_TILES.invokeExact(state, Live.b(YOUNG_TILES, true) ? 1 : 0);
@@ -820,6 +843,7 @@ public final class ShadePixelGi {
 			Native.LAMP_EDIT_REACH.invokeExact(state, Live.b(LAMP_EDIT_REACH, true) ? 1 : 0);
 			Native.LIGHT_CACHE.invokeExact(state, (Live.b(LIGHT_CACHE, false) ? 1 : 0) | (lightCacheBounce() ? 2 : 0), cacheWorld);
 			Native.BOUNCE_SCALE.invokeExact(state, bounceScale());
+			Native.PLANT_GROUND.invokeExact(state, Live.b(PLANT_GROUND, true) && !Live.b(ShadeGiArchitecture.PLANT_KEY, false) ? 1 : 0);
 			p.putInt(320, samples | extra << 8 | emitterPaths << 16 | (secondaryEmitters ? 1 << 21 : 0) | tries).putInt(324, bounces).putInt(328, sequence).putInt(332, reset ? 1 : 0);
 			p.putFloat(336, c.width()).putFloat(340, c.height());
 			p.putFloat(352, Live.f("mcopt.shade.ptgi.strength", 1, 0, 4)).putFloat(356, view).putFloat(360, frameFilter).putFloat(364, lights ? (Live.b("mcopt.shade.ptgi.orientedLights", true) ? 3 : 2) : 0);
@@ -921,6 +945,12 @@ public final class ShadePixelGi {
 			if (mark > 0) {
 				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
 				look.putFloat(ShadeLook.GI_CONTROL + 4, (float) Math.floor(look.getFloat(ShadeLook.GI_CONTROL + 4)) + mark);
+			}
+			// The hand's variant reads the volume where handGlow.x carries bit 512 (shade_entity.metal MCOPT_HAND_GI), and keeps
+			// the raster's block light where bits 10 to 13, the level the held lamps give, are its block light
+			if (handVolume && (int) Native.HAND_VOLUME.invokeExact(state) != 0) {
+				ByteBuffer look = ShadeBindings.currentLook().order(ByteOrder.LITTLE_ENDIAN);
+				look.putFloat(ShadeLook.HAND_GLOW, (float) ((int) look.getFloat(ShadeLook.HAND_GLOW) | 512 | ShadeHandGlow.heldLevel() << 10));
 			}
 			if (reference) {
 				long reason = stack.nmalloc(4, 4);

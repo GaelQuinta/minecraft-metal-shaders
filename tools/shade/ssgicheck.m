@@ -270,7 +270,7 @@ static Method method(id<MTLLibrary> lib, const char *name, int tier, BOOL march,
 
 typedef struct {
 	int w,h;
-	Texture depth, scene, surface, bounds, ao[2], history[2], filtered;
+	Texture depth, dh, scene, surface, bounds, ao[2], history[2], filtered;
 	id<MTLBuffer> upload;
 	float exposure;
 } Targets;
@@ -294,6 +294,17 @@ static Targets targets(int w, int h, BOOL shared) {
 static AoParams prepare(Targets *t, int scene, BOOL reference) {
 	Sample *pixels = t->w==W ? direct : malloc(t->w*t->h*sizeof(Sample));
 	AoParams a = renderScene(scene,t->w,t->h,t->upload.contents,pixels,reference);
+	if (t->dh) {
+		// Move the right half to the linear depth texture, retaining the same composite colour.
+		float *depth=t->upload.contents;
+		static float lod[H][W];
+		for (int y=0; y<H; ++y) for (int x=W/2; x<W; ++x) {
+			float d=depth[y*W+x];
+			lod[y][x]=d>0 ? 1.f/(20.f*d) : 0;
+			depth[y*W+x]=0;
+		}
+		[t->dh replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:lod bytesPerRow:W*4];
+	}
 	t->exposure=1;
 	[t->scene replaceRegion:MTLRegionMake2D(0,0,t->w,t->h) mipmapLevel:0 withBytes:pixels bytesPerRow:t->w*sizeof(Sample)];
 	if (pixels!=direct) free(pixels);
@@ -312,12 +323,13 @@ static Texture draw(Command cb, Targets *t, Method *m, AoParams a, int frame) {
 	a.sampling[0] = fmodf(frame*.618034f,1);
 	a.sampling[1] = fmodf(frame*.414214f,1);
 	int radius = 4*16;
-	a.sampling[2] = frame + (m->wide ? (radius + (m->wide==2 ? 256 : 0))*4096 : 0);
+	a.sampling[2] += frame + (m->wide ? (radius + (m->wide==2 ? 256 : 0))*4096 : 0);
 	a.sampling[3] = m->tier;
 	id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
 	[c setComputePipelineState:m->pre];
 	[c setTexture:t->depth atIndex:0];
 	[c setTexture:t->surface atIndex:1];
+	if (t->dh) [c setTexture:t->dh atIndex:2];
 	[c setBytes:&a length:sizeof(a) atIndex:0];
 	[c dispatchThreads:MTLSizeMake(t->w/2,t->h/2,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
 	if (m->bounds) {
@@ -369,6 +381,52 @@ static V readback(Texture texture) {
 		sum+=(V){h.x,h.y,h.z};
 	}
 	return sum/N;
+}
+
+// Exercise the joint draw, temporal accumulation and depth-weighted spatial filter across a DH seam.
+static void dhGate(Targets *t, Method *base, Method *dh) {
+	static Sample continuous[N];
+	for (int split=0; split<=1; ++split) {
+		if (split) t->dh=texture(W,H,MTLPixelFormatR32Float,1,YES);
+		AoParams a=prepare(t,WALL,NO);
+		Command cb=[queue commandBuffer];
+		Texture tex=nil;
+		for (int f=0; f<FRAMES; ++f) tex=draw(cb,t,split ? dh : base,a,f);
+		complete(cb);
+		readback(tex);
+		if (!split) memcpy(continuous,result,sizeof(continuous));
+	}
+	double green=0, delta=0;
+	for (int i=0; i<N; ++i) {
+		if (i%(W/2)>=W/4) green+=result[i].y;
+		for (int j=0; j<4; ++j) delta+=fabs(result[i][j]-continuous[i][j]);
+	}
+	check("DH filtered green bounce",green/(N/2)>.004,green/(N/2));
+	check("DH split vs continuous mean absolute RGBA error",delta/(4*N)<.0001,delta/(4*N));
+
+	// The joint pass stores receiver depth in G. Bounce alone skips receivers from 80 on.
+	Targets range=*t;
+	range.ao[0]=texture(W/2,H/2,MTLPixelFormatRG16Float,1,YES);
+	AoParams a=prepare(&range,WALL,NO);
+	static float z[H][W];
+	for (int y=0; y<H; ++y) for (int x=W/2; x<W; ++x)
+		z[y][x]=x<5*W/8 ? 79 : x<6*W/8 ? 80 : x<7*W/8 ? 82 : 128;
+	[range.dh replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:z bytesPerRow:W*4];
+	for (int only=0; only<=1; ++only) {
+		a.sampling[2]=only<<21;
+		Command cb=[queue commandBuffer];
+		draw(cb,&range,dh,a,0);
+		complete(cb);
+		simd_half2 row[W/2];
+		[range.ao[0] getBytes:row bytesPerRow:sizeof(row) fromRegion:MTLRegionMake2D(0,H/4,W/2,1) mipmapLevel:0];
+		int bad=0;
+		for (int x=W/4; x<W/2; ++x) {
+			float depth=z[H/2][2*x+1];
+			if (row[x].y!=(only && depth>=80 ? 0 : depth)) ++bad;
+		}
+		check(only ? "DH bounce-only cutoff errors" : "DH joint receiver depth errors",bad==0,bad);
+	}
+	t->dh=nil;
 }
 
 static void gate(Targets *t, Method *m) {
@@ -532,7 +590,8 @@ static void timings(Method *methods, int count) {
 int main(int argc, const char **argv) {
 	@autoreleasepool {
 		BOOL compare = argc==4 && !strcmp(argv[3],"compare");
-		if (argc!=3 && !compare) return 2;
+		BOOL dhOnly = argc==4 && !strcmp(argv[3],"dh");
+		if (argc!=3 && !compare && !dhOnly) return 2;
 		dev = MTLCreateSystemDefaultDevice();
 		queue = [dev newCommandQueue];
 		if (!queue) { fprintf(stderr,"FAIL SSGI needs Metal\n"); return 1; }
@@ -576,6 +635,13 @@ int main(int argc, const char **argv) {
 			for (int scene=CHANNEL; scene<END; scene++) compareScene(&game,scene,methods,5);
 			timings(methods,count);
 		} else {
+			options.preprocessorMacros = @{@"CORTAO_DH": @1};
+			id<MTLLibrary> dhLib = [dev newLibraryWithSource:s options:options error:&error];
+			if (!dhLib) { NSLog(@"FAIL DH SSGI compile %@",error); return 1; }
+			Method dh=method(dhLib,"DH wide-normal",1,NO,YES);
+			dh.wide=2;
+			dhGate(&t,&methods[count-1],&dh);
+			if (dhOnly) return failures ? 1 : 0;
 			methods[count]=method(lib,"standalone-low",0,NO,YES);
 			methods[count++].wide=1;
 			for (int i=0; i<count; i++) if (methods[i].wide) gate(&t,&methods[i]);

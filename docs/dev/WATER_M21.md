@@ -65,6 +65,13 @@ Runs: `bench-results/20261007-045718-w21-m2-rec` (M2 jar, water shots + a 1512x9
   cell snap; see "lattice" below).
 - **From below**: `shadeWaterBelow` uses the ripples at 0.6x; the terrain fragment computes them for the underside
   (`n.y < -0.5` with the camera under water). Snell's-window edge is now finely broken (pixel steps) instead of large blobs.
+  The sun in that window (2026-12-26, issue #216): the sky's own round disc, or, with `mcopt.shade.sun=false`, Minecraft's or
+  the resource pack's sun. The texture isn't bound in the water: `PackSun` measures its bright body once per stitched atlas
+  (size, square or round, mean colour), and `shadeWaterKeptSun` draws it flat along the sun's path at `sunTexGain`. Before,
+  the round disc stayed there whatever the sky showed.
+  Cost, M1 Max, 2560x1440 native, looking up at the sun from under water, against `main`, three runs each: 8.05 / 8.10 ms with
+  the shader sun, 8.15 / 8.09 ms with the kept one (one build's runs spread by up to 0.18 ms). Left out: the drawing inside
+  the texture and its faint glow.
 - **Refraction**: shift `0.16 x depth (<= 4)` instead of `0.4 x depth (<= 6)`: underwater block edges stay straight.
 - **SSR to the sides**: the segment only ends at the top/bottom edges (sides at NDC +-2); past a side the march reads the
   clamped edge column, which stands in for what is just off screen; hits have no side fade (only top). Past a side the hit

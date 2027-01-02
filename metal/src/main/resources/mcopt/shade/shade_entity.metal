@@ -21,6 +21,10 @@
 #ifndef MCOPT_SHADE_ENTITY
 #define MCOPT_SHADE_ENTITY
 
+#if defined(MCOPT_HAND_SCENE) && !defined(MCOPT_HAND)
+#define MCOPT_HAND
+#endif
+
 #define SHADE_ENT_ENTITY 0    // mobs, players, block entities, armour, items: real vertex normals
 #define SHADE_ENT_BLOCK 1     // moving / falling blocks (no normal attribute: flat normal from the position's derivatives)
 #define SHADE_ENT_PARTICLE 2  // particles (camera-facing quads: lit as thin two-sided surfaces)
@@ -45,15 +49,108 @@
 #define SHADE_ENT_CL_ARGS
 #endif
 
+// labPBR (_n, _s) and OptiFine-style emissive (_e) maps of the texture in Sampler0 (ShadeEntityPbr binds them per draw).
+// cfg is one RGBA8 texel: normal, specular and emission strength / 2; a = flags / 255 (1 normals, 2 specular, 4 emissive,
+// 8 flip the normals' Y).
+#ifdef SHADE_ENT_PBR
+#define SHADE_ENT_PBR_PARAMS , texture2d<float> pbrN, texture2d<float> pbrS, texture2d<float> pbrE, texture2d<float> pbrCfg
+#define SHADE_ENT_PBR_ARGS , mcoptPbrN, mcoptPbrS, mcoptPbrE, mcoptPbrCfg
+constexpr sampler shadeEntPbrSampler(filter::nearest, mip_filter::linear, address::clamp_to_edge);
+
+static inline float shadeEntGgx(float3 n, float3 v, float3 l, float alpha) { // v points from the eye to the surface
+	float3 h = normalize(l - v);
+	float nh = saturate(dot(n, h)), nl = saturate(dot(n, l)), nv = max(dot(n, -v), 1e-3);
+	float a2 = alpha * alpha, dd = nh * nh * (a2 - 1.0) + 1.0;
+	float gv = nl * sqrt(nv * nv * (1.0 - a2) + a2), gl = nv * sqrt(nl * nl * (1.0 - a2) + a2);
+	return a2 / (dd * dd) * (0.5 / max(gv + gl, 1e-5)) * nl;
+}
+#else
+#define SHADE_ENT_PBR_PARAMS
+#define SHADE_ENT_PBR_ARGS
+#endif
+
+// The hand's model-view matrix: its vertex positions and normals are not necessarily in view space, this takes them there.
+#if defined(MCOPT_HAND) && defined(SHADE_ENT_PBR)
+#define SHADE_ENT_HAND_PARAMS , float4x4 handMV
+#else
+#define SHADE_ENT_HAND_PARAMS
+#endif
+
 // MCOPT_HAND: the hand draws after the final pass into the display-referred main target: shade in HDR, then the same display
 // transform as the world (Shade Filmic + grade, shadeDisplay) and the sRGB encoding; no fog (bible E17).
+// MCOPT_HAND_SCENE (mcopt.shade.handInScene): the hand draws into the HDR scene after TAA, before bloom and the
+// tone map, and keeps its radiance pre-exposed like the world's.
 static inline float4 shadeEntityOut(float3 preExposed, float alpha, constant ShadeLook &L) {
-#ifdef MCOPT_HAND
+#if defined(MCOPT_HAND) && !defined(MCOPT_HAND_SCENE)
 	return float4(shadeLinearToSrgbExact(saturate(shadeDisplayFinal(preExposed, L))), alpha);
 #else
 	return float4(preExposed, alpha);
 #endif
 }
+
+#ifdef MCOPT_HAND
+// (mcopt.shade.handGlow, live; ShadeHandGlow.on) A lamp held in the first-person hand glows as the placed block does. The hand's
+// light coordinates are the player's, not the lamp's own level, so ShadeLook.handGlow.x / y carry what the item on the screen's
+// right / left side gives off (ShadeHandGlow: its light level, the kind of its light; 0 = nothing, always 0 while off). With
+// that level in place of the texel's block light, the same tests and gains as the placed block's (terrain_own.metal): which
+// texels glow, the share of their own light they keep, their glow's colour and strength. The lava bucket's lava and the sea
+// lantern are found by colour here (the terrain keys them by their atlas sprites; an item draws from its own sprite).
+// texel: the item's colour as drawn (display-encoded); p: the stage's position, camera-relative and world-aligned.
+static inline float3 shadeHandGlow(float3 radiance, float3 texel, float3 p, constant ShadeLook &L, constant ShadeFrame &f) {
+	// 26.3's renderItemInHand turns the pose by the inverse view rotation and the model-view by the view rotation, so the
+	// side of the screen is the view-space x, not p.x (that is the world's x: the side then followed the way the player
+	// faced). Bits 9 and up of handGlow.x are the hand in the scene's (ShadePixelGi), not the item's.
+	int code = int((f.view * float4(p, 0.0)).x >= 0.0 ? L.handGlow.x : L.handGlow.y) & 511;
+	if (code == 0 || L.user0.w <= 0.0) return radiance;
+	float blockLight = float(code & 15) * (1.0 / 15.0);
+	if (blockLight <= 0.42) return radiance;
+	float3 glow = float3(0.0);
+	float keep = 1.0;
+	if ((code & 128) != 0) {
+		// the lava bucket: its orange texels, not the iron's grey
+		float cov = smoothstep(0.25, 0.40, texel.r - texel.b) * smoothstep(0.55, 0.70, texel.r);
+		if (cov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_LAVA)) keep = mix(1.0, 0.15, cov);
+			glow = shadeLavaGlow(texel, float2(0.0), 0.0, 0.0, false, L) * cov;
+		}
+	} else if (blockLight > 0.90 && texel.r > 0.86) {
+		half luma = shadeLumaH(half3(texel));
+		float warmCov = smoothstep(0.90, 0.94, blockLight)
+			* smoothstep(0.86, 0.93, texel.r)
+			* smoothstep(0.10, 0.20, texel.r - texel.b)
+			* smoothstep(0.58, 0.78, float(luma));
+		if (warmCov > 0.0) {
+			if (shadeEmLook(L, SHADE_EM_WARM)) keep = 1.0 - 0.65 * warmCov;
+			glow = shadeWarmGlow(texel, luma, warmCov, false, L);
+		}
+	}
+	if (all(glow == 0.0) && blockLight > 0.96 && shadeEmLook(L, SHADE_EM_TINT) && (code & 256) != 0
+		&& texel.b >= texel.r - 0.02 && texel.g > 0.55) {
+		float cov = smoothstep(0.96, 0.99, blockLight) * smoothstep(0.55, 0.70, texel.g);
+		keep = 1.0 - 0.85 * cov;
+		glow = shadeCoolGlow(float3(shadeToLinear(half3(texel))), cov) * L.user0.w;
+	}
+#ifdef SHADE_COLOR_LIGHT
+	// the coloured flames (soul, copper, redstone), as the terrain's colour-light branches, the light's colour from the item
+	if (all(glow == 0.0)) {
+		if (blockLight > 0.58 && (code & 16) != 0 && texel.b > 0.72 && texel.b > texel.r + 0.12 && texel.g > texel.r) {
+			half cHot = smoothstep(0.60h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.72, 0.88, texel.b) * smoothstep(0.12, 0.24, texel.b - texel.r);
+			glow = mix(float3(0.10, 0.85, 1.0), float3(0.75, 0.98, 1.0), float(cHot)) * (cov * 8.5 * L.user0.w);
+		} else if (blockLight > 0.82 && (code & 32) != 0 && texel.g > 0.76 && texel.g > texel.r + 0.12) {
+			half gHot = smoothstep(0.65h, 0.92h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.76, 0.90, texel.g) * smoothstep(0.12, 0.24, texel.g - texel.r);
+			glow = mix(float3(0.18, 1.0, 0.45), float3(0.75, 1.0, 0.85), float(gHot)) * (cov * 6.5 * L.user0.w);
+		} else if ((code & 64) != 0 && texel.r > 0.78 && texel.r > texel.g + 0.28) {
+			half rHot = smoothstep(0.50h, 0.85h, shadeLumaH(half3(texel)));
+			float cov = smoothstep(0.78, 0.92, texel.r) * smoothstep(0.28, 0.44, texel.r - texel.g);
+			glow = mix(float3(1.0, 0.12, 0.05), float3(1.0, 0.55, 0.40), float(rHot)) * (cov * 5.5 * L.user0.w);
+		}
+	}
+#endif
+	return radiance * keep + glow;
+}
+#endif
 
 // vanilla: the game's final colour (display-referred sRGB, fogged), only its alpha is kept (and its colour outside the
 // overworld); albedoSrgb: texture x raw vertex colour x ColorModulator (display-encoded, as vanilla multiplies it); overlay:
@@ -68,54 +165,63 @@ struct ShadeEntityGi { half4 material; float depth; half4 replaced; };
 // The particles' GI variant (ShadeEntity, capture formats): the light volume of mcopt.shade.ptgi.test.translucents at
 // fragment texture 38, read only while giControl.y carries a half above its bits (ShadePixelGi, after the resolve that
 // filled it); otherwise the particle is lit exactly as without it.
-#ifdef MCOPT_GI_PARTICLE
+#if defined(MCOPT_GI_PARTICLE) || defined(MCOPT_HAND_GI)
 #define SHADE_ENT_GI_PARAMS , texture3d<half> giVolume
 #else
 #define SHADE_ENT_GI_PARAMS
 #endif
 #endif
-// (mcopt.shade.entityRim) The light that grazes a silhouette: what separates a mob, a block entity or a dropped item from the
-// dark behind it. Two rules from the terrain's iridescent rim (shade_m2.metal shadeFantasyRim) hold here too, and both were
-// learnt the hard way there:
-//   - it is a FRACTION of the light the surface already receives, never a fixed radiance: a fixed one turns every face seen
-//     at a grazing angle white as soon as the scene behind it is dark, and reads as the glitch moving when the view turns;
-//   - the light it carries is the key light's where it reaches and the sky's where it does not, so a rim reads at noon, at
-//     midnight and in a cave without a second curve.
-// n: the surface's normal, p: camera-relative position, sceneLight: everything radiance already holds for this fragment.
-static inline float3 shadeEntityRim(float3 n, float3 p, float3 sceneLight, half shadow, half sky, constant ShadeFrame &f, constant ShadeLook &L) {
-	float k = L.lookExtra.y;
-	if (k <= 0.0) return float3(0.0);
-	float3 toEye = normalize(shadeEye(f.invViewProj) - p);
-	float grazing = 1.0 - saturate(dot(n, toEye));
-	float fres = grazing * grazing * grazing * grazing; // (1 - N.V)^4: the last degrees before the silhouette
-	if (fres <= 0.0) return float3(0.0);
-	float3 light = f.sunColor.xyz * float(shadow) + f.ambientSky.xyz * (0.35 * float(shadeSkyCurve(sky)));
-	float share = saturate(shadeLuma(max(sceneLight, 0.0)) * 6.0);
-	return light * (fres * share * k * 0.6);
+// Vanilla already includes combined glint. Add it back only when replacing the game's shading.
+static inline bool shadeEntityVanilla(constant ShadeFrame &f) {
+#ifdef MCOPT_HAND
+	return f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT);
+#else
+	return (f.flags.x != SHADE_DIM_OVERWORLD && !shadeDimsLit(f)) || shadeDev(f, SHADE_DEV_FLAT_LIGHT);
+#endif
 }
+
+#ifndef MCOPT_HAND
+// Use the available light at the silhouette. In caves, shadow alone can be 1 because the shadow map was skipped.
+static __attribute__((noinline)) float3 shadeEntityRim(float3 n, float3 p, float3 sceneLight, half shadow, half sky,
+                                                      constant ShadeFrame &f, float strength) {
+	float3 toEye = shadeEye(f.invViewProj) - p;
+	float grazing = 1.0 - saturate(dot(n, toEye) * rsqrt(max(dot(toEye, toEye), 1e-8)));
+	float fres = grazing * grazing * grazing * grazing;
+	half gate = f.flags.x == SHADE_DIM_END ? 1.0h : shadeSunGate(sky, f);
+	float3 light = f.sunColor.xyz * float(shadow * gate) + f.ambientSky.xyz * (0.35 * float(shadeSkyCurve(sky)));
+	float share = saturate(shadeLuma(max(sceneLight, 0.0)) * 6.0);
+	return light * (fres * share * strength * 0.6);
+}
+#endif
 
 static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize, float4 overlay, float3 p, float3 nv, float2 light, bool front, float4 frag,
                                int kind, float4 fog, texture2d<half> lut, sampler lutS, depth2d_array<float> shadowMap, sampler cmp,
+                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R
+                               SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_PBR_PARAMS SHADE_ENT_HAND_PARAMS
 #ifdef MCOPT_GI
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS SHADE_ENT_GI_PARAMS
+                               SHADE_ENT_GI_PARAMS
 #ifdef MCOPT_GI_ENTITY
                                , thread ShadeEntityGi &gi
 #endif
-                               ) {
-#else
-                               constant ShadeFrame &f, constant ShadeLook &L, constant ShadeGpu &g, constant ShadeResources &R SHADE_ENT_DL_PARAMS SHADE_ENT_CL_PARAMS) {
 #endif
+                               ) {
 	// flat normal for formats without one (before any early return: the whole 2x2 quad takes part)
 	float3 dpx = dfdx(p), dpy = dfdy(p);
-#ifdef MCOPT_HAND
-	if (f.flags.x != SHADE_DIM_OVERWORLD || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return vanilla;
+#ifdef SHADE_ENT_PBR
+	float2 du = dfdx(uvSize.xy), dv = dfdy(uvSize.xy);
+#endif
+#ifdef MCOPT_HAND_SCENE
+	if (shadeEntityVanilla(f)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	const bool dimsLit = false;
+#elif defined(MCOPT_HAND)
+	if (shadeEntityVanilla(f)) return vanilla;
 	const bool dimsLit = false;
 #else
 	// Nether / End: the game's colour, unless the dims module (M3 skydims) lights the terrain there per pixel: then entities
 	// and particles take the same light (shadeLitDims) and the final pass fogs them (else they read as dark, unfogged specks
 	// over the dimension's lit haze)
 	bool dimsLit = f.flags.x != SHADE_DIM_OVERWORLD && shadeDimsLit(f);
-	if ((f.flags.x != SHADE_DIM_OVERWORLD && !dimsLit) || shadeDev(f, SHADE_DEV_FLAT_LIGHT)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
+	if (shadeEntityVanilla(f)) return float4(shadeVanillaOut(vanilla.rgb, L), vanilla.a);
 #endif
 	float3 n;
 	bool thin = kind == SHADE_ENT_PARTICLE;
@@ -134,6 +240,32 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	if (kind == SHADE_ENT_PARTICLE && dimsLit && shadeDimKind(L) == 1 && shadeDimsBit(L, SHADE_DIMS_MOTES)) albedo = shadeDimsMote(albedo);
 #endif
 	int debug = f.flags.w;
+#ifdef SHADE_ENT_PBR
+	float4 cfg = pbrCfg.read(uint2(0));
+	uint maps = debug == 0 ? uint(cfg.a * 255.0 + 0.5) : 0u;
+	float3 mapN = n, emissive = float3(0.0);
+	float4 mapS = float4(0.0);
+	float mapAo = 1.0;
+	if ((maps & 1u) != 0 && cfg.r > 0.0) {
+		float4 nm = pbrN.sample(shadeEntPbrSampler, uvSize.xy, gradient2d(du, dv));
+		float2 xy = nm.rg * 2.0 - 1.0;
+		if (all(abs(nm.rg - 128.0 / 255.0) < 0.001)) xy = float2(0.0);
+		if ((maps & 8u) != 0) xy.y = -xy.y;
+		xy *= cfg.r * 2.0;
+		float3 nn = normalize(float3(xy, sqrt(max(1.0 - dot(xy, xy), 0.001))));
+		float det = du.x * dv.y - du.y * dv.x;
+		float3 T = (dpx * dv.y - dpy * du.y) * sign(det), B = (dpy * du.x - dpx * dv.x) * sign(det);
+		T -= n * dot(T, n);
+		B -= n * dot(B, n);
+		if (dot(T, T) > 1e-20 && dot(B, B) > 1e-20) mapN = normalize(normalize(T) * nn.x + normalize(B) * nn.y + n * nn.z);
+		mapAo = mix(1.0, nm.b, saturate(cfg.r * 2.0));
+	}
+	if ((maps & 2u) != 0) mapS = pbrS.sample(shadeEntPbrSampler, uvSize.xy, gradient2d(du, dv));
+	if ((maps & 4u) != 0) {
+		float4 e = pbrE.sample(shadeEntPbrSampler, uvSize.xy, level(0.0));
+		emissive = float3(shadeToLinear(half3(e.rgb))) * e.a;
+	}
+#endif
 	if (debug == 3) albedo = half3(0.45h);
 	half block = half(saturate(light.x)), sky = half(saturate(light.y));
 	// Self-lit mobs, the glow squid and the glow particles (shade_selflit.metal; marked by ShadeSelfLitMixin and
@@ -185,6 +317,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	float weight = 0;
 	float3 replaced = 0;
 	float transmission = 1;
+#ifdef SHADE_ENT_PBR
+	half3 giScale = half3(1.0h); // what the maps take from the albedo the traced light multiplies
+#endif
 	if (L.giControl.x > .5 && L.giControl.z > .5 && (f.flags.x == SHADE_DIM_OVERWORLD || dimsLit)
 			&& debug == 0 && shadeFeature(L, SHADE_FEATURE_LIGHT_V2)) {
 		float3 local = p - L.giScene.xyz, edge = min(local, L.giScene.w - local);
@@ -200,6 +335,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	if (dimsLit) { // the Nether (no shadows) / the End (its key light's shadow map)
 		shadow = f.flags.x == SHADE_DIM_END ? shadeShadow(shadowMap, cmp, f, ps, hn, thin) : half(1.0);
+#ifdef SHADE_ENT_PBR
+		hn = half3(mapN);
+#endif
 #ifdef MCOPT_GI
 		radiance = shadeLitDims(albedo, hn, block, shadow, thin, false, p, f, L
 #ifdef MCOPT_GI_ENTITY
@@ -211,6 +349,9 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 #endif
 	} else {
 		shadow = sky <= 0.3h ? half(1.0) : shadeShadow(shadowMap, cmp, f, ps, hn, thin);
+#ifdef SHADE_ENT_PBR
+		hn = half3(mapN);
+#endif
 #ifndef MCOPT_HAND
 		// M3 clouds: the volumetric clouds' shadow on mobs like on the terrain (1 when the clouds are off; not the hand: hand-space p)
 		if (sky > 0.3h && shadow > 0.0h) shadow *= half(shadeCloudShadow(p, L, R.cloudShadow));
@@ -227,7 +368,28 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 			particleTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
 		}
 #endif
-#ifdef MCOPT_HAND
+#ifdef MCOPT_HAND_GI
+		// (mcopt.shade.handInScene with path tracing) The traced light where the hand is, for its facing, from the light volume
+		// over the near scene (giTranslucentLight, as the particles take it) in place of the raster's sky, fill and block light;
+		// the sun stays the raster's with its shadow map. Read only while handGlow.x carries bit 512 (ShadePixelGi: this frame's
+		// volume exists and is bound at texture 38). p and n are camera-relative and world-aligned.
+		float3 handReplaced = 0;
+		float4 handTraced = 0;
+		if ((int(L.handGlow.x) & 512) != 0 && L.giControl.z > .5 && debug == 0 && !SHADE_CAMERA_UNDERWATER(f) && shadeFeature(L, SHADE_FEATURE_LIGHT_V2))
+			handTraced = giTranslucentLight(giVolume, L.giScene.xyz, p, n);
+		// The volume holds no moving light (its estimates sample placed lamps, sky and bounce only), so a held lamp's light,
+		// which reaches the hand as its block light (DynLightEntityRendererMixin raises the player's light to it), stays the
+		// raster's: handGlow.x bits 10 to 13 carry the level the player's held lamps give where it stands (ShadePixelGi, with
+		// bit 512; 0 when nothing held glows). While a lamp is held and the volume is read, the hand's block light is that
+		// level alone and is not replaced: the held lamp's light from the raster, every placed lamp's from the volume on top.
+		// (Not "where that level is the hand's block light": beside placed lamps brighter than a soul lantern the hand's
+		// block light is theirs, it was replaced, and the lamp in the hand went dark again.)
+		int handLevel = (int(L.handGlow.x) >> 10) & 15;
+		bool handHeld = handLevel > 0 && handTraced.w > 0.0;
+		radiance = shadeLit2(albedo, hn, sky, handHeld ? half(float(handLevel) / 15.0) : block, shadow, thin, false, f, L, 1.0, float3(0.0), 0.0h, false, 0.0h,
+			handTraced.w > 0.0 ? &handReplaced : nullptr, L.giControl.w > .5 && !handHeld);
+		if (handTraced.w > 0.0) radiance = max(radiance + handTraced.w * (float3(albedo) * handTraced.rgb - handReplaced), 0.0);
+#elif defined(MCOPT_HAND)
 		radiance = shadeLit2(albedo, hn, sky, block, shadow, thin, false, f, L
 #ifdef MCOPT_GI_ENTITY
 			, 1.0, float3(0.0), 0.0h, false, 0.0h, weight > 0.0 ? &replaced : nullptr, L.giControl.w > .5
@@ -314,6 +476,92 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	if (cl.ore.w > 0.0 && debug == 0)
 		radiance += float3(albedo) * shadeOreLightAt(cl, clOre, int3(f.cameraBlock.xyz), f.cameraFract.xyz, p, sky);
 #endif
+#ifdef SHADE_ENT_PBR
+	if (maps != 0) {
+		radiance *= mapAo;
+#ifdef MCOPT_GI_ENTITY
+		replaced *= mapAo;
+		giScale = half3(half(mapAo));
+#endif
+		// labPBR 1.3, as the terrain reads it (terrain_own.metal shadeOwnOther): r smoothness, g F0 (230+ a metal), a emission
+		bool metal = mapS.g * 255.0 > 229.5;
+		float3 F0 = metal ? float3(albedo) : float3(mapS.g);
+		float strength = cfg.g * 2.0;
+		if (strength > 0.0 && max3(F0.r, F0.g, F0.b) > 0.0) {
+			float perRough = clamp(1.0 - mapS.r, 0.045, 1.0);
+			float rough = max(perRough * perRough, 0.0025);
+			float3 N = mapN, gN = n;
+#ifdef MCOPT_HAND
+			float3 V = normalize(p);
+#else
+			float3 V = normalize(p - shadeEye(f.invViewProj));
+#endif
+			if (dot(N, -V) < 0.05) N = normalize(mix(N, gN, saturate((0.05 - dot(N, -V)) * 4.0)));
+			float nv = max(dot(N, -V), 0.05);
+			float3 F_env = F0 + (max(float3(1.0 - perRough), F0) - F0) * pow(1.0 - nv, 5.0);
+			float envRoughVis = metal ? 1.0 : (1.0 - smoothstep(0.25, 0.72, perRough));
+			float3 refl = reflect(V, N);
+			float rn = dot(refl, gN);
+			if (rn < 0.02) refl = normalize(refl + gN * (0.02 - rn));
+			float3 world = refl;
+#ifdef MCOPT_HAND
+			// hand space -> view space (handMV) -> world (the camera's axes), for the direction, the face normal and the position
+			float4 c0 = f.invViewProj * float4(0.0, 0.0, 0.5, 1.0), cx = f.invViewProj * float4(1.0, 0.0, 0.5, 1.0),
+				cy = f.invViewProj * float4(0.0, 1.0, 0.5, 1.0);
+			float3 w0 = c0.xyz / c0.w, right = normalize(cx.xyz / cx.w - w0), up = normalize(cy.xyz / cy.w - w0);
+			float3 fwd = normalize(w0 - shadeEye(f.invViewProj));
+			float3x3 toWorld = float3x3(right, up, -fwd);
+			float3x3 handRot = float3x3(handMV[0].xyz, handMV[1].xyz, handMV[2].xyz);
+			world = normalize(toWorld * (handRot * refl));
+#endif
+			float open = float(shadeSkyCurve(sky));
+			float3 env = mix(shadeSkyLookup(float3(world.x, max(world.y, 0.0), world.z), lut, lutS, f),
+				f.ambientSky.rgb * L.ambientArt.rgb, saturate(perRough * 1.4));
+			if (dimsLit) env = mix(f.ambientGround.rgb, f.ambientSky.rgb, saturate(world.y * 0.5 + 0.5));
+			else {
+				if (world.y > 0.005 && open > 0.001) { // the clouds, on screen or not
+					float4 dc = shadeCloudsDome(world, L, R.cloudDome);
+					env = mix(env, env * dc.a + dc.rgb, (1.0 - smoothstep(0.12, 0.55, perRough)) * saturate(open));
+				}
+				env = mix(f.ambientGround.rgb * L.ambientArt.rgb, env, smoothstep(-0.15, 0.15, world.y)) * open;
+			}
+			env += radiance / max(float3(albedo), 0.02) * ((1.0 - open) * 0.5); // caves: metals stay lit
+#ifdef SHADE_PBR_SSR
+			if (L.pbrSsr.x > 0.0 && L.ssr.x > 0.5 && L.ssr.y > 0.5 && g.exposure.z > 0.0 && envRoughVis > 0.0) {
+				float visibility = max3(F_env.r, F_env.g, F_env.b) * envRoughVis * min(strength, 1.0);
+				float gate = (1.0 - smoothstep(L.pbrSsr.z * 0.6, L.pbrSsr.z, rough)) * smoothstep(L.pbrSsr.y, L.pbrSsr.y * 1.8, visibility);
+				if (gate > 0.0) {
+#ifdef MCOPT_HAND
+					// the march is in the camera-relative world; the hand is not in last frame's image, so it cannot hit itself
+					float3 wp = shadeEye(f.invViewProj) + toWorld * (handMV * float4(p, 1.0)).xyz;
+					ShadePbrSsrIn si = {wp, world, normalize(toWorld * (handRot * gN)), frag.xy, rough, gate};
+#else
+					ShadePbrSsrIn si = {p, refl, gN, frag.xy, rough, gate};
+#endif
+					float4 hit = shadePbrSsr(si, g.exposure.z, f, L, R.prevScene, R.prevDepth);
+					env = mix(env, hit.rgb, saturate(hit.w * L.pbrSsr.x));
+				}
+			}
+#endif
+			float3 direct = float3(0.0), F_dir = F0;
+#ifndef MCOPT_HAND
+			if (!dimsLit) {
+				float3 Ldir = f.lightDirWorld.xyz, H = normalize(Ldir - V);
+				F_dir = F0 + (1.0 - F0) * pow(1.0 - saturate(dot(Ldir, H)), 5.0);
+				direct = f.sunColor.rgb * min(shadeEntGgx(N, V, Ldir, rough), 60.0) * float(shadow)
+					* float(smoothstep(0.3h, 0.8h, sky)) * (1.0 - L.wet.w);
+			}
+#endif
+			float k = min(strength, 1.0);
+			float3 share = metal ? float3(1.0 - k) : (1.0 - k * F_env * envRoughVis);
+			radiance = radiance * share + (env * F_env * envRoughVis * mapAo + direct * F_dir) * strength;
+#ifdef MCOPT_GI_ENTITY
+			replaced *= share;
+			giScale *= half3(share);
+#endif
+		}
+	}
+#endif
 #ifdef SHADE_GLOW_SQUID
 	float selfOwn = 0.0; // how much of what one sees of the glow squid's clear body is its own light, not the world's
 	if (selfClear) {
@@ -327,10 +575,25 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 		selfGlow *= 1.0 / max(selfAlpha, 0.05); // (blended over what is behind: the glow is not thinned with the body)
 	}
 #endif
-	radiance += selfGlow;
+#ifdef SHADE_ENT_PBR
+	// An emissive pack texel owns its glow, even at zero gain. Use the held-lamp or mob fallback elsewhere.
+	float3 packGlow = max(float3(albedo) * mapS.a, emissive);
+	if (any(packGlow > 0.0)) {
+		radiance += packGlow * (shadeLuma(f.ambientBlock.xyz) * 4.0 * (cfg.b * 2.0));
+	} else
+#endif
+	{
+		radiance += selfGlow;
+#ifdef MCOPT_HAND
+		if (debug == 0) radiance = shadeHandGlow(radiance, saturate(albedoSrgb.rgb), p, L, f);
+#endif
+	}
 #ifdef MCOPT_HAND
 	float vanillaFog = 0.0; // the hand gets no fog
 #else
+	// Apply before aerial fog so the rim fades with the entity. Particles are camera-facing quads.
+	if (L.surfaceFx.z > 0.0 && kind != SHADE_ENT_PARTICLE)
+		radiance += shadeEntityRim(n, p, radiance, shadow, sky, f, L.surfaceFx.z);
 	float vanillaFog = shadeVanillaFog(p, fog.xy, fog.zw);
 #ifdef MCOPT_GI
 	if (!dimsLit) radiance = shadeFogAir2(radiance, p, vanillaFog, 0.0, lut, lutS, f, L, &R
@@ -345,15 +608,13 @@ static float4 shadeEntityShade(float4 vanilla, float4 albedoSrgb, float4 uvSize,
 	#ifdef MCOPT_GI_ENTITY
 	if (weight > 0.0 && dot(n, n) > .5) {
 		float3 viewTransmission = transmission * shadeFogTransmission(vanillaFog * f.fogColor.a, f);
+#ifdef SHADE_ENT_PBR
+		albedo *= giScale;
+#endif
 		gi.material = half4(half3(float3(albedo) * viewTransmission), giPackEntityNormal(n));
 		gi.depth = frag.z;
 		gi.replaced = half4(half3(clamp(replaced * (ex * viewTransmission), -60000.0, 60000.0)), half(weight));
 	}
-#endif
-#ifndef MCOPT_HAND
-	// (mcopt.shade.entityRim) added last, on the finished light, so the rim is a share of exactly what the fragment has. Not
-	// particles: they are two-sided quads facing the eye, where a silhouette rim has nothing to outline.
-	if (kind != SHADE_ENT_PARTICLE) radiance += shadeEntityRim(n, p, radiance, shadow, sky, f, L);
 #endif
 	float3 rgb = shadeFinish2(radiance, vanillaFog, f, L, ex);
 #if !defined(MCOPT_HAND) && defined(SHADE_GLOW_SQUID)

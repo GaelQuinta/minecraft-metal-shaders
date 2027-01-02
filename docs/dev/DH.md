@@ -3,17 +3,19 @@
 Issue #116: a line where the game's chunks end and DH's terrain begins. On `main`, 9c99b87c already matches the far
 water's Fresnel and roughness to the near water's, gives the far sea the near water's deep-water limit (from the view
 angle and the distance) and gives DH terrain the outer-cascade sky-light shadow. What this note adds sits on top of that.
-There are three switches, all on by default and all live. They are in the menu (Distant Horizons, "Edge with distant
+There are four switches, all on by default and all live. They are in the menu (Distant Horizons, "Edge with distant
 terrain") and are read each frame through `ShadeLook.dhFlags`.
 
 | Key | Default | Behaviour |
 | --- | --- | --- |
-| `mcopt.shade.dh.grass` | true | DH's green grass tops get the light of a crossed grass blade, fading out over 190–360 blocks. |
+| `mcopt.shade.dh.grass` | true | DH's grass tops get the light of a crossed grass blade, fading out over 190–360 blocks. By colour (green only) up to DH 3.4, by block from 3.5. |
+| `mcopt.shade.dh.glow` | true | Lamps glow in DH's terrain as in the chunks (DH 3.5: see "Block ids"). |
+| `mcopt.shade.dh.blocks` | true | At startup, DH 3.5: supply the block ids. false: the grass by its colour, no glow. |
 | `mcopt.shade.dh.absorption` | true | DH water absorbs along the real path down to its bed, as the near water does (direct mode). |
 | `mcopt.shade.dh.shore` | true | Where the near water's ray runs off the end of the last chunk's mesh, the DH surface behind it is used. |
-| `mcopt.shade.dh.debug` | 0 | 1: DH opaque magenta, DH translucent cyan, near water over full coverage green. 2: up faces and thin cutouts green on both meshes. |
+| `mcopt.shade.dh.debug` | 0 | 1: DH opaque magenta, DH translucent cyan, near water over full coverage green. 2: up faces and thin cutouts green on both meshes. 3: the block classes (plant green, warm lamp yellow, sea lantern or water blue). |
 
-The flags are bits 1–5 of `ShadeLook.user1.y` (`shadeDh`). Bit 0 stays the far water's screen-space switch, which every
+The flags are bits 1–6 of `ShadeLook.user1.y` (`shadeDh`). Bit 0 stays the far water's screen-space switch, which every
 reader tests as `int(user1.y) & 1`. Absorption and shore need `mcopt.shade.dh.water` (startup) as well.
 
 ## Reproducing the line
@@ -51,6 +53,10 @@ The LOD clip lies mostly under the chunks, so the visible line follows the last 
   alpha. That is -1 in direct mode 1. With #127's packed distance (mode 2) its negative reciprocal distance already
   marks them. The leaf sway tag (> 1.5) is never overwritten. `terrain_own.metal` then takes the covered DH surface
   where the near water has no opaque depth behind it, and undoes the height haze the final pass adds back.
+  In mode 2 the distance tells DH's water, on the same surface and taken whole, from DH's bed or an underwater wall behind
+  it. Those were drawn dry and sharp over the near water of a deep lake. They now fade with the water in front of them,
+  along the same path and extinction as a bed of the near mesh.
+  Mode 1 (no TAA) carries no distance and still takes any covered surface.
 
 The material test is a proxy. It cannot give exact plant geometry, shadows past the cascades or real depth for
 reflected terrain. Water sprite brightness depends on the resource pack.
@@ -117,6 +123,108 @@ which is the second call's result except for the fantasy look's twilight fill.
 The grass's look is unchanged: the mean change it makes to the DH grass pixels (on minus off, in one launch for each
 build, four poses) agreed between main and the fix within 0.5 of a display level per channel. The bed read in the
 translucent pass and the shore's lookup cost about 0.3 ms together (main with all three removed: 10.50 ms).
+
+## DH 3.5: faces read from records
+
+DH 3.5.0 (API 7.4.0) dropped the vertex attributes of its terrain on 26.3. A face is one 32-byte record in a 1024-texel-wide
+RGBA16 texture (`uQuadRecords`), indexed by `vertex_id / 4`, and the corners of block models are shared through a texel
+buffer (`uModelQuadTable`, RGBA32_UINT, four texels a face). DH documents both in `EDhApiTerrainVertexFormat`. Pipeline names,
+uniform blocks, pass labels, config schema (v6), the settings we override and the LOD database are those of 3.4.1.
+
+- `DhCompat.Format.RECORD_35` picks the layout. An unknown DH version (a later patch too) still falls back to OpenGL without
+  the shaders: see `Profile.distantHorizons`.
+- The texture lies on a buffer of ours (`MetalDevice.createTexture`, `ShadeDh.quadRecords`): uploads go to the buffer and the vertex
+  stage reads it there, see "Where 3.5's time goes".
+- `dh_terrain.vs.metal` decodes the record itself (`dhCorner`, under `SHADE_DH_35`). `SHADE_DH_34` stays defined with it, for the
+  uniform blocks and the model faces, so the fragment stage is that of 3.4 except for glass.
+- `MetalPipeline.dhTerrainLayout` wants no vertex input and both resources, by name and type.
+- DH 3.5 gives translucent faces their texture's opacity, so a pane has a frame and a clear middle. Ours does the same, except on
+  water (material 12), whose body and absorption need DH's own alpha.
+
+Checked against DH's GLSL decoder on 1,048,576 random corners (GPU, both decoders in one kernel): light, colour, material, face,
+tile, flags, UV and micro offset equal on all. Position differs on 95 corners of waterlogged models, by 1/256 block (a tie in the
+rounding of the lowered surface).
+
+Cost and memory with the records still read from the texture, this branch on both versions, M1 Max, 2560x1440 at render scale 0.80, LOD radius 64, DH quality MEDIUM, clouds
+frozen. Three launches of each, alternated, each pose timed twice for 8 s in mirrored order; medians of the GPU time per frame:
+
+| Pose | 3.4.1 | 3.5.0 | |
+|---|---|---|---|
+| hills and the seam | 9.76 ms | 9.97 ms | +0.21 |
+| river | 9.85 ms | 10.02 ms | +0.17 |
+| plain, eye level | 8.70 ms | 9.00 ms | +0.30 |
+| from y 260 | 7.90 ms | 8.04 ms | +0.14 |
+
+GPU memory of the whole game (the 60 s diagnostic line): 1309-1368 MB with 3.4.1, 1109-1167 MB with 3.5.0.
+
+### Where 3.5's time goes
+
+GPU timestamps on every encoder (`mcopt.own.int.encLog`), one launch each, the poses above: the added time is in the vertex stage of
+DH's terrain pass, +0.10 to +0.19 ms. Its fragment stage moved by 0.06 ms at most and the draws are the same (286 and 287 from y 260).
+Triangles are within 1 % (1.8 to 2.1 million), except on the plain: 1.83 million against 1.70.
+
+A bench of that vertex stage alone (1,024,000 faces in 250 draws, half of them model faces, a record texture a draw; medians of 7):
+
+| Records read from | GPU time | over 3.4's vertices |
+|---|---|---|
+| 3.4's vertex attributes | 0.692 ms | |
+| the texture, as DH's stage does | 0.806 ms | +0.114 |
+| the texture, uncompressed / linear | 0.789 / 0.785 ms | +0.097 / +0.092 |
+| the texture, through an integer view | 0.765 ms | +0.072 |
+| a buffer | 0.743 ms | +0.050 |
+| a buffer, the model table too | 0.743 ms | +0.051 |
+
+Reading the third texel only for the faces that need it was slower in every mix (+0.18 against +0.10 ms in an earlier run).
+
+In the game, a test build that switched between the two readings live (5 s phases, buffer texture texture buffer, twice; three launches):
+
+| Pose | texture -> buffer, each launch | median |
+|---|---|---|
+| hills and the seam | -0.133, -0.141, -0.161 ms | -0.14 |
+| plain, eye level | -0.152, -0.129, +0.023 ms (one phase of 9.65 ms among 8.9 to 9.1) | -0.13 |
+| from y 260 | -0.177, -0.124, -0.139 ms | -0.14 |
+
+Pictures of the two readings in one run differ as much as two pictures of the same reading. GPU memory: 1081-1084 MB, against
+1108-1130 MB with the texture and 1324-1338 MB with 3.4.1, same day. What is left over 3.4.1 was not settled: nine separate launches
+that day drifted by up to 0.5 ms (other programs on the CPU) and did not even show the gain above. Compare by switching inside one run.
+
+### Block ids
+
+A record also holds a 24-bit block id, which a shader mod supplies through
+`AbstractDhApiRenderDefinition.getBlockId(IDhApiBlockStateWrapper)` (0 by default; called from DH's workers;
+`clearRenderDataCache()` when the ids change). DH merges two faces only when their ids are equal (`BufferQuad.tryMerge`), so an id
+for each block would split faces and give back the memory 3.5 saves. `DhBlocks` gives four classes instead, through
+`DhBlockIdMixin`: 0 (everything lit alike), plant, warm lamp, sea lantern. They travel in the four material bits of
+`DhOut.pk`, where our stages only read water (12), so there is no new varying.
+
+- **Plants.** DH's folded grass keeps the id of the grass itself, not of the block under it (seen with `dh.debug=3`). The colour test
+  it replaces wanted green over red: the grass of savannas and badlands never passed it and stayed flat and pale.
+  Leaf litter, petals and wildflowers are vegetation to the game too, but lie flat: they stay at 0 (`DhBlocks.kind`).
+- **Lamps.** The chunks find a lamp's hot texels by their colour. Far away the texture is close to its mean and has none left, so a
+  lamp takes the mean of that glow over its texture. Computed from the game's sprites with the formulas of `terrain_own.metal`, it
+  is the mean linear colour times 1.1 to 1.9 (glowstone 1.1, shroomlight 1.3, redstone lamp 1.5, ochre froglight 1.9 in red): one
+  factor, (1.25, 1.25, 0.7), and 0.76 of the light received. Lit pumpkins are left out: they glow on one face and an id can't say which.
+- **Night.** DH's target is 8 bits and ends at display white. Lamps passed it, red stopped there while green went on, and orange
+  turned yellow, with or without the glow. `dh_terrain.fs` now scales a lamp's colour to 0.98 of display white.
+
+Mean display colour of a 10 x 12 wall of each block, 95 blocks away in the chunks and 155 away in DH's terrain (more air in between):
+
+| | chunks | DH, glow | DH, no glow |
+|---|---|---|---|
+| shroomlight, noon | 215 149 99 | 206 150 103 | 197 127 95 |
+| glowstone, noon | 187 133 92 | 175 136 99 | 161 112 92 |
+| sea lantern, noon | 107 142 145 | 135 144 137 | 161 155 139 |
+| shroomlight, midnight | 252 171 80 | 229 149 32 | 229 168 27 |
+| ochre froglight, midnight | 252 238 199 | 227 212 147 | 227 223 140 |
+| sea lantern, midnight | 194 216 215 | 208 211 190 | 221 215 151 |
+
+- **Lava, tried and dropped.** `shadeLavaGlow` made far lava worse at night: 228 159 42 against 241 140 5 in the chunks and 230 141 10
+  without it (the hold above keeps the blue that the chunks' display curve takes out). At noon it was better: 204 147 96 against
+  209 138 83, and 229 152 94 without it. Compare lava inside one run: its texture is animated, two runs show different frames.
+
+Cost, with the classes (lava still among them) against a build without the code, both on 3.5.0, set up as above, three alternated
+launches of each: hills 9.86 -> 9.97 ms, river 9.94 -> 10.03, plain 8.98 -> 9.01, from y 260 8.03 -> 8.14. GPU memory did not move
+(1109-1139 MB and 1109-1130 MB).
 
 ## Open
 

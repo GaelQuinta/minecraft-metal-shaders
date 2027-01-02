@@ -381,6 +381,13 @@ public final class ShadeDims {
 		// well under the lit stone's luminance (END_FOG vs E_REF, the reference the islands read pale lilac-white at).
 		float[] fog = srgbLin(0x2A0F38);
 		setLuma(fog, END_FOG / E_REF);
+		// Deepen the island haze only with the layered End fog. Above 100% only its density increases.
+		float layers = Live.f("mcopt.shade.dims.endFog", 0f, 0f, 1f);
+		if (layers > 0f) {
+			float[] violet = srgbLin(0x2A0F38);
+			setLuma(violet, 0.042f / E_REF);
+			for (int c = 0; c < 3; c++) fog[c] += (violet[c] - fog[c]) * layers;
+		}
 		copy3(fog, f.sky.horizon[0]);
 		// Use the same submerged colour for distant geometry and the underside of the water. Keep the game's
 		// fog range, alpha and status effects. The End has no skylight from which to infer the water's brightness.
@@ -514,7 +521,7 @@ public final class ShadeDims {
 		if (DimsConfig.media()) features |= FEATURE_MEDIA; // (1.1) live
 		if (on && DimsConfig.netherShimmer()) features |= FEATURE_SHIMMER; // (1.1) live
 		L.putInt(ShadeLook.TIER + 4, features);
-		L.putFloat(ShadeLook.END_STORM, stormInside); // (mcopt.shade.endStorm) 1 inside the End storm, 0 above it
+		L.putFloat(ShadeLook.END_FX + 12, stormInside); // (mcopt.shade.endStorm) endFx.w: 1 inside the End storm, 0 above it
 		L.putFloat(ShadeLook.NIGHT + 8, aurora * auroraGain); // (1.1) x mcopt.shade.user.auroraBrightness (emission: linear in it)
 		// M3.3: dimTint.w = kind + 4 x these bits (shade_dims.metal SHADE_DIMS_*), live per frame
 		int dimBits = (!"false".equals(System.getProperty("mcopt.shade.dims.motes")) ? 1 : 0) | (ShadeAurora.active() ? 2 : 0)

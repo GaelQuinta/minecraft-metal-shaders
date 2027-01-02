@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # Copyright 2026 mcopt-shade contributors. Licensed under the Apache License, Version 2.0. Dev tool, not part of the mod.
 # Offline check of mcopt's own terrain library (v12 port): builds the classes first (./gradlew :metal:build), then
 #   tools/shade/own/check.sh [OUT_DIR]
@@ -15,5 +15,6 @@ CP="$ROOT/metal/build/classes/java/main:$ROOT/metal/src/main/resources:$(find ~/
 clang -fobjc-arc -O1 -framework Foundation -framework Metal "$HERE/owncheck.m" -o "$OUT/owncheck"
 "$JH/bin/javac" -d "$OUT/classes" -cp "$CP" "$HERE/OwnDump.java"
 "$JH/bin/java" -Dmcopt.shade=true -cp "$OUT/classes:$CP" OwnDump "$OUT/src"
+set -o pipefail
 "$OUT/owncheck" "$OUT/src/own_plain.metal" | grep -v '^OK   pso'
 OWNCHECK_SHADOW="$ROOT/metal/src/main/resources/mcopt/shade/shadow.metal" "$OUT/owncheck" "$OUT/src/own_shade.metal" shade "$OUT"/src/frag_*.metal | grep -v '^OK   pso'

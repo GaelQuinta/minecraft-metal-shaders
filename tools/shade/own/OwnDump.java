@@ -23,8 +23,21 @@ public class OwnDump {
 			ShadeMsl.LEAN_NETHER | dry, ShadeMsl.LEAN_NETHER | dry | nodl};
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b));
+		// Pixel-locked sun shadows, including the full water stage and GI refraction.
+		int pixel = ShadeMsl.SHADOW_PIXEL;
+		Files.writeString(out.resolve("frag_o_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel));
+		Files.writeString(out.resolve("frag_o_gi_pixel.metal"), ShadeMsl.ownFragmentSource(false, pixel | ShadeMsl.GI));
+		Files.writeString(out.resolve("frag_t_pixel.metal"), ShadeMsl.ownFragmentSource(true, pixel, true));
+		Files.writeString(out.resolve("frag_t_pixel_above.metal"), ShadeMsl.ownFragmentSource(true, pixel | ow | ShadeMsl.LEAN_ABOVE, true));
 		// the translucent stage that knows a lake's seams (OwnWaterMerge: SHADE_WATER_SEAMS)
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b, true));
+		// the stars in the water (ShadeMsl.WATER_STARS), as at night from above, from below and under path tracing
+		for (int b : new int[] {ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS, ow | ShadeMsl.LEAN_ABOVE, ow, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.GI})
+			Files.writeString(out.resolve("frag_t_stars_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.WATER_STARS, true));
+		// The same stages can be active together after a live pixel-shadow toggle.
+		Files.writeString(out.resolve("frag_t_pixel_stars.metal"), ShadeMsl.ownFragmentSource(true, pixel | ShadeMsl.WATER_STARS | ow | ShadeMsl.LEAN_ABOVE, true));
+		Files.writeString(out.resolve("frag_t_gi_pixel_stars.metal"), ShadeMsl.ownFragmentSource(true, pixel | ShadeMsl.WATER_STARS | ShadeMsl.GI, true));
+		Files.writeString(out.resolve("frag_o_pixel_ssgi.metal"), ShadeMsl.ownFragmentSource(false, pixel | ShadeMsl.AO | ShadeMsl.SSGI));
 		// labPBR: validate the same terrain variants with data-map sampling/shading enabled.
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.PBR_MATERIALS));
@@ -40,6 +53,32 @@ public class OwnDump {
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI, true));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_pbr_seams_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS, true));
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pbr_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS));
+		// (realistic) with parallax occlusion mapping compiled in (SHADE_POM: its own variant, only while POM is on)
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
+		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_pom_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI | ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM));
+		// POM and the active AO/SSGI or GI layout must survive a pixel-shadow toggle. POM is opaque only.
+		int pom = ShadeMsl.PBR_MATERIALS | ShadeMsl.PBR_POM;
+		for (int b : new int[] {ShadeMsl.AO, ShadeMsl.AO | ShadeMsl.SSGI | pixel, ShadeMsl.GI | pixel}) {
+			String src = ShadeMsl.ownFragmentSource(false, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | pom | b);
+			if (!src.contains("#define SHADE_POM\n")) throw new AssertionError("POM missing from opaque source");
+			Files.writeString(out.resolve(((b & ShadeMsl.GI) != 0 ? "frag_o_gi_pom_mix_" : "frag_o_pom_mix_") + b + ".metal"), src);
+		}
+		String water = ShadeMsl.ownFragmentSource(true, ow | pom | pixel | ShadeMsl.WATER_STARS, true);
+		if (water.contains("#define SHADE_POM\n") || !water.contains("#define SHADE_WATER_STARS 1") || !water.contains("#define SHADE_SHADOW_PIXEL\n"))
+			throw new AssertionError("Translucent material flags");
+		Files.writeString(out.resolve("frag_t_pbr_pixel_stars.metal"), water);
+		// Wake is opt-in and translucent only. Exercise it alone and with the other water variant bits.
+		String wakeDefine = "#define SHADE_WATER_WAKE 1";
+		if (water.contains(wakeDefine) || ShadeMsl.ownFragmentSource(false, ShadeMsl.WATER_WAKE).contains(wakeDefine))
+			throw new AssertionError("Wake leaked into ordinary water or opaque terrain");
+		if (mcopt.metal.shade.water.WaterWake.CODE) {
+			for (int b : new int[] {0, ow | dry | nodl | ShadeMsl.LEAN_ABOVE | ShadeMsl.LEAN_NOFALLS,
+					pixel | ShadeMsl.WATER_STARS | ShadeMsl.PBR_MATERIALS | ShadeMsl.GI}) {
+				String src = ShadeMsl.ownFragmentSource(true, b | ShadeMsl.WATER_WAKE, true);
+				if (!src.contains(wakeDefine) || !src.contains("waterWake [[texture(44)]]")) throw new AssertionError("Wake ABI");
+				Files.writeString(out.resolve(((b & ShadeMsl.GI) != 0 ? "frag_t_gi_wake_" : "frag_t_wake_") + b + ".metal"), src);
+			}
+		}
 		System.out.println("prefix " + prefix.length() + " chars, terrain " + terrain.length());
 	}
 }

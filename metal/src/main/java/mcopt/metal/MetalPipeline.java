@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.pipeline.ColorTargetState;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PolygonMode;
 import com.mojang.renderpearl.api.pipeline.ShaderType;
+import com.mojang.renderpearl.api.pipeline.UniformType;
 import com.mojang.renderpearl.backend.api.BackendRenderPipeline;
 import com.mojang.renderpearl.backend.api.SpvModule;
 import java.io.IOException;
@@ -19,6 +20,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import mcopt.metal.shade.ShadeBindings;
+import mcopt.metal.shade.ShadeMsl;
+import mcopt.metal.shade.ShadeRender;
 import mcopt.metal.shade.dh.ShadeDh;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.PointerBuffer;
@@ -69,7 +73,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 	private final @Nullable CreateInfo info;
 	private final @Nullable String vertexMsl, fragmentMsl, pulledMsl, vertexEntry, fragmentEntry;
 	/** Whether the registry replaced the vertex / fragment stage (told to MetalShaderRegistry's format adapter). */
-	private final boolean registryVertex, registryFragment;
+	final boolean registryVertex, registryFragment;
 	/** The pipeline's declared color targets. A GI world pass can append read-only guide attachments. */
 	private final int colorTargets;
 	/** variant() PSOs by key, released with the pipeline. */
@@ -293,7 +297,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 		if (variant == null) return null;
 		if (info.name().startsWith("distanthorizons:") && ShadeDh.PIPELINES.contains(info.name()) && !dhTerrainLayout(info, ShadeDh.FORMAT)) {
 			if (SKIPPED.add(info.name())) System.out.println("mcopt-metal: registry MSL for " + info.name()
-				+ " skipped, unexpected vertex layout for " + ShadeDh.FORMAT + ": " + info.vertexBuffers() + " " + info.attribBindings());
+				+ " skipped, unexpected vertex layout for " + ShadeDh.FORMAT + ": " + info.vertexBuffers() + " " + info.attribBindings() + " " + info.uniforms());
 			return null;
 		}
 		for (String required : variant.required()) {
@@ -307,6 +311,12 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/** DH reuses its pipeline names across incompatible layouts. Check the complete descriptor before creating a Metal PSO. */
 	private static boolean dhTerrainLayout(CreateInfo info, DhCompat.Format format) {
+		if (format == DhCompat.Format.RECORD_35) { // no vertex input: the stage reads the faces from a texture and a texel buffer
+			return info.vertexBuffers().isEmpty() && info.attribBindings().isEmpty()
+				&& info.uniforms().stream().anyMatch(u -> u.name().equals("uQuadRecords") && u.type() == UniformType.COMBINED_IMAGE_SAMPLER)
+				&& info.uniforms().stream().anyMatch(u -> u.name().equals("uModelQuadTable") && u.type() == UniformType.TEXEL_BUFFER
+					&& u.gpuFormat() == GpuFormat.RGBA32_UINT);
+		}
 		if (info.vertexBuffers().size() != 1) return false;
 		CreateInfo.VertexBuffer vb = info.vertexBuffers().getFirst();
 		if (vb.bufferSlot() != 0 || vb.stepRate() != 0) return false;
@@ -324,7 +334,7 @@ final class MetalPipeline implements BackendRenderPipeline {
 				new CreateInfo.AttribBinding(0, 2, 12, GpuFormat.RGBA8_UINT),
 				new CreateInfo.AttribBinding(0, 3, 16, GpuFormat.RGBA8_UINT),
 				new CreateInfo.AttribBinding(0, 4, 20, GpuFormat.RGBA8_UINT)).equals(info.attribBindings());
-			case UNKNOWN -> false;
+			case RECORD_35, UNKNOWN -> false;
 		};
 	}
 
@@ -406,11 +416,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/** Packs the pipeline layout into the int array mc_pipeline_new reads (see mcmetal.m); no vertex input for shaders that pull their own. */
 	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput) {
-		return describe(stack, info, hasDepth, vertexInput, null, false);
+		return describe(stack, info, hasDepth, vertexInput, null, false, false);
 	}
 
-	/** colorFormats: MTLPixelFormat per color target in place of the pipeline's own (with optional GI guides), or null to keep them. */
-	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats, boolean writeGuides) {
+	/** colorFormats: the redirected targets (with optional GI guides, DH view depth or particle mask), or null to keep the pipeline's own. */
+	private static long describe(MemoryStack stack, CreateInfo info, boolean hasDepth, boolean vertexInput, int @Nullable [] colorFormats, boolean writeExtra, boolean writeParticles) {
 		int targetCount = colorFormats != null ? colorFormats.length : info.colorTargetStates().size();
 		IntBuffer d = stack.mallocInt(5 + info.vertexBuffers().size() * 3 + info.attribBindings().size() * 4 + targetCount * 9);
 		List<CreateInfo.VertexBuffer> buffers = vertexInput ? info.vertexBuffers() : List.of();
@@ -431,6 +441,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 			}
 			// MTLColorWriteMask is ABGR-ordered (red = 8), renderpearl's is RGBA-ordered (red = 1).
 			int mask = (c.writeRed() ? 8 : 0) | (c.writeGreen() ? 4 : 0) | (c.writeBlue() ? 2 : 0) | (c.writeAlpha() ? 1 : 0);
+			// (mcopt.shade) The RGBA16F scene's alpha holds a waving plant's step (terrain_own.metal, taa.metal taaPlantStep). A rain
+			// streak blended over it, alpha 0.1, turned a resting blade's 1336 into 1202, a step of 7 x 10 px: rain and snow leave it.
+			if (ShadeBindings.ON && index == 0 && colorFormats != null && colorFormats[0] == ShadeRender.RGBA16F && mcopt.metal.shade.ShadeMsl.WEATHER.equals(info.name())) mask &= ~1;
 			d.put(colorFormats != null ? colorFormats[index] : MetalConst.pixelFormat(c.format())).put(mask);
 			if (c.blendFunction().isPresent()) {
 				var b = c.blendFunction().get();
@@ -443,8 +456,14 @@ final class MetalPipeline implements BackendRenderPipeline {
 		// World pipelines (sky, particles, entities) share the render pass with terrain. Metal requires
 		// their PSOs to describe every attachment, even where these fragment shaders write nothing.
 		while (target < targetCount) {
-			d.put(colorFormats[target++]).put(writeGuides ? 15 : 0);
-			d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
+			int format = colorFormats[target++];
+			if (format == ShadeRender.R8 && writeParticles) {
+				// Red only, MTLBlendOperationMax: a faint particle over a solid one cannot erase its coverage.
+				d.put(format).put(8).put(new int[] {1, 1, 1, 4, 1, 1, 4});
+			} else {
+				d.put(format).put(writeExtra && format != ShadeRender.R8 ? 15 : 0);
+				d.put(new int[] {0, 1, 0, 0, 1, 0, 0});
+			}
 		}
 		d.put(hasDepth ? MetalConst.pixelFormat(com.mojang.renderpearl.api.GpuFormat.D32_FLOAT) : 0);
 		d.put(MetalConst.topologyClass(info.primitiveTopology()));
@@ -576,6 +595,11 @@ final class MetalPipeline implements BackendRenderPipeline {
 	 * recompile cheap) and cached until the pipeline closes. Needs RETAIN (-Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true).
 	 */
 	long variant(int[] colorFormats, boolean depth, boolean pulled) {
+		return this.variant(colorFormats, depth, pulled, false);
+	}
+
+	/** plain: the pipeline's own stages with only the colour converted (FormatAdapter.plainFragment), kept under the same key. */
+	private long variant(int[] colorFormats, boolean depth, boolean pulled, boolean plain) {
 		if (this.info == null) throw new IllegalStateException("MetalPipeline.variant needs -Dmcopt.shade=true or -Dmcopt.metal.retainMsl=true");
 		if (!acceptsFormats(colorFormats)) {
 			throw new IllegalArgumentException(this.name + " has " + this.info.colorTargetStates().size() + " color targets, not " + colorFormats.length);
@@ -596,7 +620,9 @@ final class MetalPipeline implements BackendRenderPipeline {
 			long err = stack.nmalloc(1, 4096);
 			String vsrc = pulled ? this.pulledMsl : this.vertexMsl, fsrc = this.fragmentMsl;
 			MetalShaderRegistry.FormatAdapter adapter = MetalShaderRegistry.formatAdapter();
-			if (adapter != null) {
+			if (plain) {
+				fsrc = adapter.plainFragment(fsrc, colorFormats);
+			} else if (adapter != null) {
 				vsrc = adapter.vertex(this.name, vsrc, this.registryVertex || pulled, colorFormats);
 				fsrc = adapter.fragment(this.name, fsrc, this.registryFragment, colorFormats);
 			}
@@ -605,14 +631,16 @@ final class MetalPipeline implements BackendRenderPipeline {
 			flib = libraryNew(ctx, stack, fsrc, err);
 			if (flib == 0) throw new IllegalStateException(this.name + " variant fragment: " + MemoryUtil.memUTF8(err));
 			long vname = MemoryUtil.memAddress(stack.UTF8(this.vertexEntry)), fname = MemoryUtil.memAddress(stack.UTF8(this.fragmentEntry));
-			boolean writeGuides = false;
+			boolean writeExtra = colorFormats.length == 2 && ShadeDh.writesAo(this.name, this.registryFragment, colorFormats);
 			if (mcopt.metal.shade.ShadeExperimental.PTGI && mcopt.metal.shade.ShadeEntity.writesGiGuides(fsrc)) {
 				var primary = this.info.colorTargetStates().getFirst();
 				var depthState = this.info.depthStencilState();
-				writeGuides = depth && depthState != null && primary != null
+				writeExtra = depth && depthState != null && primary != null
 					&& (depthState.writeDepth() && primary.blendFunction().isEmpty() || mcopt.metal.shade.ShadeEntity.blendsGiGuides(fsrc));
 			}
-			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled, MetalHooks.pixelFormats(colorFormats), writeGuides), err, 4096);
+			boolean writeParticles = ShadeBindings.ON && ShadeMsl.particleFormats(colorFormats) && ShadeMsl.writesParticleMask(fsrc);
+			pso = pipelineNewCounted(ctx, vlib, vname, flib, fname, describe(stack, this.info, depth, !pulled,
+				MetalHooks.pixelFormats(colorFormats), writeExtra, writeParticles), err, 4096);
 			if (pso == 0) throw new IllegalStateException(this.name + " variant " + key + ": " + MemoryUtil.memUTF8(err));
 		} finally {
 			if (vlib != 0) Native.release(vlib);
@@ -629,21 +657,75 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	/**
 	 * The PSO to draw with in a pass whose color attachments have formats (null: this pipeline's own), with or without
-	 * depth. A variant that can't be built (logged once) falls back to the pipeline's own state.
+	 * depth. Zero for a DH redirect tells the pass to drop R32F before binding the original PSO.
 	 */
 	long state(int @Nullable [] formats, boolean depth) {
 		long own = depth ? this.withDepth : this.withoutDepth;
-		if (formats == null || this.info == null || !acceptsFormats(formats)) return own;
+		if (this.registryFragment && ShadeDh.WATER.equals(this.name) && mcopt.metal.shade.water.ShadeWater.starReflCode() != 0) {
+			// (built the first time the far sea is drawn, day or night, so that it is there when the stars come out)
+			long stars = this.background(formats, depth, ShadeDh.STARS);
+			if (stars != 0 && mcopt.metal.shade.water.ShadeWater.starsNow()) return stars;
+		}
+		if (formats == null) return own;
+		boolean dh = formats.length == 2 && ShadeDh.aoTarget(formats);
+		if (this.info == null || !acceptsFormats(formats)) {
+			if (!dh) return own;
+			ShadeDh.disableAo();
+			return 0;
+		}
+		if (dh && ShadeDh.OPAQUE.equals(this.name) && !this.registryFragment) ShadeDh.disableAo();
+		// Count a possible writer on bind, including cache hits. variant() also runs on prewarm workers.
+		if (ShadeBindings.ON && ShadeMsl.particleFormats(formats) && ShadeMsl.particlePipeline(this.name))
+			mcopt.metal.shade.ShadePost.particlePipelineBound();
 		try {
 			return this.variant(formats, depth, false);
 		} catch (RuntimeException e) {
 			if (FAILED_VARIANTS.add(this.name)) System.out.println("mcopt-metal: no " + java.util.Arrays.toString(formats) + " variant of " + this.name + ": " + firstLine(e));
-			return own;
+			if (dh) {
+				boolean retry = ShadeDh.writesAo(this.name, this.registryFragment, formats);
+				ShadeDh.disableAo();
+				if (retry) {
+					// Retry the ordinary opaque fragment with the second write mask off.
+					try {
+						return this.variant(formats, depth, false);
+					} catch (RuntimeException ignored) {
+						// Reopen on the original attachments below.
+					}
+				}
+				return 0;
+			}
+			if (!this.canBePlain(formats, e)) return own;
+			try {
+				return this.variant(formats, depth, false, true);
+			} catch (RuntimeException again) {
+				if (FAILED_VARIANTS.add(this.name + "+plain")) System.out.println("mcopt-metal: no plain variant of " + this.name + ": " + firstLine(again));
+				return own;
+			}
 		}
+	}
+
+	/**
+	 * Whether the adapter's rewritten stages failed on their source (a resource pack's shader of another shape), so that the
+	 * pipeline's own stages are worth building with only the colour converted: its own state writes display-referred colours
+	 * at another format. Not after a crash of Metal's compiler service: the next try builds the real variant.
+	 */
+	private boolean canBePlain(int[] formats, RuntimeException e) {
+		MetalShaderRegistry.FormatAdapter adapter = MetalShaderRegistry.formatAdapter();
+		return adapter != null && !this.registryVertex && !this.registryFragment && sourceError(e) && adapter.plainFragment(this.fragmentMsl, formats) != null;
+	}
+
+	private static boolean sourceError(RuntimeException e) {
+		return String.valueOf(e.getMessage()).lines().anyMatch(l -> l.contains("program_source:") && l.contains(" error: "));
+	}
+
+	boolean writesDhDepth(int @Nullable [] formats) {
+		return formats != null && formats.length == 2 && ShadeDh.writesAo(this.name, this.registryFragment, formats);
 	}
 
 	private boolean acceptsFormats(int[] formats) {
 		return formats.length == this.colorTargets
+			|| this.colorTargets == 1 && formats.length == 2 && ShadeDh.aoTarget(formats)
+			|| ShadeBindings.ON && this.colorTargets == 1 && ShadeMsl.particleFormats(formats)
 			|| mcopt.metal.shade.ShadeExperimental.PTGI && this.colorTargets == 1 && mcopt.metal.shade.ShadePixelGi.captureFormats(formats);
 	}
 
@@ -661,9 +743,36 @@ final class MetalPipeline implements BackendRenderPipeline {
 
 	private static final java.util.Set<String> FAILED_VARIANTS = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+	/** The message's first line, then the compiler's first error: Metal lists its warnings first, so the first line alone can be one. */
 	private static String firstLine(RuntimeException e) {
-		return String.valueOf(e.getMessage()).lines().findFirst().orElse("");
+		String message = String.valueOf(e.getMessage()), first = message.lines().findFirst().orElse("");
+		if (first.contains("error:")) return first;
+		return message.lines().filter(l -> l.contains("error:")).findFirst().map(l -> first + " ... " + l.strip()).orElse(first);
 	}
+
+	/** The variant for formats (null: this pipeline's own) with tag on the first one, or 0 while the background still builds it. */
+	private long background(int @Nullable [] formats, boolean depth, int tag) {
+		if (this.info == null) return 0;
+		int[] tagged = formats != null ? formats.clone() : new int[] {MetalConst.pixelFormat(this.info.colorTargetStates().getFirst().format())};
+		tagged[0] |= tag;
+		String key = java.util.Arrays.toString(tagged) + (depth ? "+d" : "");
+		synchronized (this) {
+			Long v = this.variants.get(key);
+			if (v != null) return v;
+			if (!acceptsFormats(tagged) || !this.started.add(key)) return 0;
+		}
+		Runnable build = () -> {
+			try {
+				this.variant(tagged, depth, false);
+			} catch (RuntimeException e) {
+				if (FAILED_VARIANTS.add(this.name + key)) System.out.println("mcopt-metal: no " + key + " variant of " + this.name + ": " + firstLine(e));
+			}
+		};
+		if (!mcopt.metal.shade.ShadeCompile.background(build)) build.run();
+		return 0;
+	}
+
+	private final java.util.Set<String> started = new java.util.HashSet<>(2); // (background: under this pipeline's lock)
 
 	/**
 	 * Builds the variants MetalShaderRegistry asks to have ready (prewarmFormats), on the compile thread, so the first

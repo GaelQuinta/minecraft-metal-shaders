@@ -101,6 +101,18 @@ public final class ShadeClouds {
 		}
 	}
 
+	/**
+	 * (issue #216) This frame draws Minecraft's own clouds (the "Minecraft" choice) with the blocky march, because the eye is under
+	 * water: the game draws them after the water, whose surface then hides them, and Snell's window showed a sky without clouds. The
+	 * march has the same cells at the same place, in the sky pass and in the water's view of it. Nothing else of these clouds
+	 * is on in that frame: no shadows, no cover for the exposure, the rainbow or the fog. mcopt.shade.water.cloudsBelow (live, on).
+	 */
+	private static boolean borrowed;
+
+	static boolean borrowed() {
+		return borrowed;
+	}
+
 	/** Whether vanilla's clouds are replaced this frame (MetalRenderPass skips its draw). */
 	public static boolean replacesVanilla() {
 		return ON && (active || userOff);
@@ -112,13 +124,16 @@ public final class ShadeClouds {
 	 * density shapes instead of merely resembling each other: that is the whole reason the fog is not an analytic sheet.
 	 */
 	public static long noise() {
-		return active ? noiseTexture : 0L;
+		return fogField ? noiseTexture : 0L;
 	}
 
 	/** The 512^2 weather map the cumulus cells come from (0 when the clouds are off): the fog's banks are its cells. */
 	public static long weather() {
-		return active ? weatherTexture : 0L;
+		return fogField ? weatherTexture : 0L;
 	}
+
+	/** The fog may march the clouds' textures this frame: the player's clouds are on, drawn or (issue #216) under another mod's sky. */
+	private static boolean fogField;
 
 	/** (1.1) The settings screen's "Clouds: Off" this frame (in the overworld): neither ours nor vanilla's draw. */
 	private static boolean userOff;
@@ -171,7 +186,7 @@ public final class ShadeClouds {
 	/** (1.1) The blocky style this frame (ShadeSettings "Clouds: Blocky", live; was CloudConfig.BLOCKY at startup). */
 	/** (v12-opt) The style the specialized passes are built for: CloudParams.art.w with the startup setting (blocky: the game's cells). */
 	static float leanStyle() {
-		return blocky() ? 2f : 0f;
+		return blocky() || mcopt.metal.shade.ShadeSettings.clouds() == mcopt.metal.shade.ShadeSettings.CLOUDS_VANILLA ? 2f : 0f; // (vanilla's: borrowed under water)
 	}
 
 	/**
@@ -186,7 +201,7 @@ public final class ShadeClouds {
 	}
 
 	public static boolean blocky() {
-		return mcopt.metal.shade.ShadeSettings.clouds() == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY;
+		return borrowed || mcopt.metal.shade.ShadeSettings.clouds() == mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY;
 	}
 
 	/**
@@ -194,7 +209,7 @@ public final class ShadeClouds {
 	 * they don't (vanilla's clouds, or none): for weather.Rainbow, which runs before update in the frame.
 	 */
 	public static float skyCoverage() {
-		return ON && !failed && wasActive ? WEATHER.coverage : Float.NaN;
+		return ON && !failed && wasActive && !borrowed ? WEATHER.coverage : Float.NaN;
 	}
 
 	/**
@@ -202,7 +217,7 @@ public final class ShadeClouds {
 	 * place among the clouds (ShadeLook.user6.y).
 	 */
 	public static float layerBase() {
-		return ON && !failed && wasActive ? PARAMS.base : Float.NaN;
+		return ON && !failed && wasActive && !borrowed ? PARAMS.base : Float.NaN;
 	}
 
 	/**
@@ -212,7 +227,7 @@ public final class ShadeClouds {
 	 * last frame, for ShadeFrame.cloudShade.
 	 */
 	public static float groundShade() {
-		if (!(ON && !failed && wasActive) || !CloudConfig.shadows()) return 0f;
+		if (!(ON && !failed && wasActive) || borrowed || !CloudConfig.shadows()) return 0f;
 		return CloudConfig.shadowStrength() * CloudConfig.userOpacity() * Math.min(Math.max(WEATHER.coverage, 0f), 1f);
 	}
 
@@ -224,6 +239,8 @@ public final class ShadeClouds {
 		active = false;
 		over = false;
 		userOff = false;
+		borrowed = false;
+		fogField = false;
 		if (failed) {
 			dhClouds(false);
 			PARAMS.packLook(look, false);
@@ -244,7 +261,17 @@ public final class ShadeClouds {
 			boolean want = level != null && f.dimension == ShadeFrame.DIM_OVERWORLD && option && ARGB.alpha(game.levelRenderState.cloudColor) > 0
 				&& !Boolean.getBoolean("mcopt.shade.clouds.pause") && userMode <= mcopt.metal.shade.ShadeSettings.CLOUDS_BLOCKY;
 			dhClouds(want || userOff);
-			if (!want) {
+			// (issue #216) under another mod's sky nothing shows these clouds (the shader's sky pass composites them), only the water
+			// did, and their shadows: not drawn, and the game's own are left alone
+			boolean foreign = mcopt.metal.shade.ForeignSky.now();
+			fogField = want && noiseTexture != 0;
+			if (want && foreign) want = false;
+			// (without the game's cloud texture the march has cells of its own, not the ones over the water: none then)
+			borrowed = !(vanillaTried && !vanillaMask) && userMode == mcopt.metal.shade.ShadeSettings.CLOUDS_VANILLA && f.underwater && !foreign && level != null
+				&& f.dimension == ShadeFrame.DIM_OVERWORLD && game.optionsRenderState.cloudStatus != CloudStatus.OFF
+				&& ARGB.alpha(game.levelRenderState.cloudColor) > 0 && !Boolean.getBoolean("mcopt.shade.clouds.pause")
+				&& mcopt.metal.shade.Live.b("mcopt.shade.water.cloudsBelow", true);
+			if (!want && !borrowed) {
 				wasActive = false;
 				PARAMS.packLook(look, false);
 				return;
@@ -345,7 +372,7 @@ public final class ShadeClouds {
 				// frame moved blocky cloud shadows backward on time packets (issue #22). Initialise from the game once,
 				// then integrate; pausing/freezing the cloud field must freeze both its image and its shadows.
 				double period = vanillaW * 12.0;
-				double step = Double.isNaN(lastVanillaX) ? 0.0 : move * 0.6 * CloudConfig.wind();
+				double step = Double.isNaN(lastVanillaX) ? 0.0 : move * 0.6 * (borrowed ? 1f : CloudConfig.wind());
 				double drift = Double.isNaN(lastVanillaX)
 					? ((level.getGameTime() % (vanillaW * 400L)) + f.partialTick) * 0.03
 					: (lastVanillaX + step) % period;
@@ -359,7 +386,7 @@ public final class ShadeClouds {
 			}
 			// (1.1: the base, the thickness and the blocky slab live; a change of the setting drops the history like a teleport, the
 			// clouds it holds stand at the old height. Not a change of vanilla's own cloud height: that kept the history before too)
-			float baseSet = CloudConfig.base();
+			float baseSet = borrowed ? Float.NaN : CloudConfig.base();
 			float thickness = blocky() ? CloudConfig.blockThickness(cells) : CloudConfig.thickness();
 			if (Float.compare(baseSet, lastBase) != 0 || thickness != lastThickness) modeChanged = true;
 			lastBase = baseSet;
@@ -390,7 +417,7 @@ public final class ShadeClouds {
 			p.domeValid = domeOn && domeFrames > 0;
 			p.domeUpdates = domeFrames;
 			// (1.1: the player's mcopt.shade.user.cloudOpacity, live; 1 = as released. CloudParams scales the shadows by it too)
-			p.opacity = CloudConfig.userOpacity();
+			p.opacity = borrowed ? 1f : CloudConfig.userOpacity();
 			p.dev = dev;
 			p.mode = mode;
 			// (2.0.1 opt) time-sliced 4-strip dome update (zero frame-time spikes, keeps sharp 256x128 night reflections)
@@ -399,7 +426,7 @@ public final class ShadeClouds {
 			boolean domeFull = domeOn && p.reset;
 			boolean domeSliced = domeOn && !p.reset && (domeStep == 1 || (p.frame % domeStep) == 1);
 			// (2.0.1 opt) 8-frame shadow map cadence + skip completely when sun/moon shadowStrength <= 0.001
-			boolean shadows = CloudConfig.shadows();
+			boolean shadows = CloudConfig.shadows() && !borrowed;
 			float shadowStr = shadows ? CloudConfig.shadowStrength() * CloudParams.smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * p.opacity : 0f;
 			p.shadowUpdate = shadows && shadowStr > 0.001f && ((p.frame & 7) == 7 || p.reset || !lastShadows);
 			lastShadows = shadows;
@@ -432,10 +459,11 @@ public final class ShadeClouds {
 				noiseTexture = CloudNative.noise(state);
 				weatherTexture = CloudNative.weather(state);
 			}
+			fogField = !borrowed;
 			active = true;
 			wasActive = true;
 			// up at (or above) the cloud layer, clouds stand in front of the world too: composited before the tone map
-			over = f.cameraY > p.base - 48.0;
+			over = !borrowed && f.cameraY > p.base - 48.0;
 			if (!hooked && ShadePost.active()) {
 				hooked = true;
 				ShadePost.addBeforeTonemap(HOOK_ORDER, ShadeClouds::beforeTonemap);
@@ -455,6 +483,8 @@ public final class ShadeClouds {
 		} catch (Throwable t) {
 			failed = true;
 			active = false;
+			borrowed = false;
+			fogField = false;
 			System.out.println("[mcopt] shade: clouds failed, vanilla clouds from now on: " + t);
 			t.printStackTrace();
 			PARAMS.packLook(look, false);

@@ -41,10 +41,54 @@ gone), one-frame blinks there 53 / 57 vs 55 / 64.5 (TAA already held most of the
 FaithfulPBR 64x on a grass field no visible change. Bake time unchanged (~0.6-0.7 s for an 8192x4096 atlas). No runtime
 cost: only the texture data changes.
 
+## Built-in materials (#141, 2026-12-17)
+
+Without a labPBR pack the whole PBR path stayed off, so polished stone, metal blocks and gems were as matte as dirt
+(shader bible E12; pack comparison 2026-12, tier 1 item 2). `mcopt.shade.pbr.builtin` (live: a change rebuilds the
+maps; menu "Built-in materials" under PBR) gives them specular maps of their own:
+
+- **What.** When `ShadePbr.frame` builds the atlas' PBR maps, every sprite of a block whose surface class should shine
+  gets a specular map made from its own texture, wherever the pack has none (a pack's map wins, sprite by sprite). The
+  classes are `ShadeGiSurfaces`' table, the one path tracing reads: polished stones, quartz, glazed terracotta, iron,
+  gold, copper with its oxidation stages and wax, netherite, diamond, emerald, obsidian, amethyst. Water, ice and glass
+  get none (translucent, reflections of their own); terracotta, concrete and mud stay matte, as the table says.
+- **The bake** (`BuiltinSpecular`, game-free, checked by `tools/shade/pbrcheck.sh`): R smoothness = the class'
+  1 - roughness, moved by each texel's luminance against the sprite's mean (at most +0.08 for brighter texels, -0.20 for
+  cracks, seams and rivets); G linear F0 x 255, labPBR's ids for iron 230 / gold 231 / copper 234 (the albedo as F0),
+  255 for netherite and weathered copper; B porosity 8 / 64 for the polished dielectrics, 0 for metals; A no emission. A
+  built-in map whose sprite has the pack's normal map takes its variance (Toksvig, above), as a pack's map would.
+- **Cheap sampling.** Without the pack's normal maps the normal strength is 0 (the terrain skips the normal map), and while
+  only built-in maps are loaded the specular map takes one tap where the colour takes RGSS's four (`ShadePbr.builtinOnly`
+  into `ShadeLook.pbr2.w`; `mcopt.shade.pbr.singleTap` wins either way): the built-in maps vary smoothly across a sprite.
+- **Default:** on with the ultra preset only (`ShadePbr.builtinDefault`, `Shade.TIER >= 3`), so the default Balanced and
+  Quality frames don't change (Gael's review). Off while path tracing runs with its own built-in materials
+  (`mcopt.shade.ptgi.test.materials`, from path tracing's Quality level up): those and its highlights read the same table,
+  and a raster highlight on top would count the sun twice. With that switch off, path tracing takes these maps as it takes
+  a pack's specular maps (Liam Huth's review).
+
+Measured on `main` 15ec1a40 (run `rb141a`: M4 Pro on AC, ultra, 3024x1964, DRS off, vanilla textures, no labPBR pack):
+- **Cost** (the route, 3 alternated phases of 20 s each, against `mcopt.shade.pbr.builtin=false`): GPU 17.449 / 17.410 /
+  17.429 vs 16.669 / 16.618 / 16.640 ms, medians **17.43 vs 16.64 ms, +0.79 ms**. The first version, on top of #140's
+  branch, cost +1.46 ms: it took the flat default normal map's four RGSS taps and four for the specular map; with the cheap
+  sampling above it was +0.88 ms there.
+- **The bake:** 117 sprites without a pack, 296 ms on the first build at world load, 15-28 ms on a rebuild (the toggle).
+  With Optimum Realism 64x it added 20, the sprites the pack lacks (measured on #140's branch).
+- **Seen** (a wall of ten materials and a polished andesite floor that the bench builds and removes, `variantSetup` /
+  `variantTeardown`; on / off in one run): at noon straight on, iron, gold and copper turn darker and reflect the sky
+  instead of showing a diffuse colour (metals have none), PSNR 24.8 dB; quartz and andesite hardly change. Along the wall
+  at 10500 the floor takes the sky's sheen toward the horizon and obsidian a glassy one (PSNR 25.0 dB); facing the wall
+  at 10500, 28.9 dB.
+- **With path tracing** (run `rb141pt`, same setup with experimental features, the wall facing it at 10500, 12 s hold
+  per shot): at path tracing's Balanced level the maps stay (the log keeps "117 built-in"), and the metals keep their sky
+  reflection under the traced light (PSNR 24.4 dB against `mcopt.shade.pbr.builtin=false`); at its Quality level they go
+  off ("0 built-in") and path tracing's own materials take over.
+
 ## Per-pixel trace
 
 1. Require valid colour and depth history (`ShadeLook.ssr.xy`), positive previous exposure and positive SSR strength.
-   Visibility is `max(F_env) × envRoughVis × min(specular, 1)`. The weight rises smoothly from zero at `ssrGate`
+   Plants and leaves never trace (thin or foliage surfaces: crossed blades show no mirror image, and a pack's glossy
+   grass cost 4.8 ms at native before this gate, `REALISTIC.md`). Visibility is
+   `max(F_env) × envRoughVis × min(specular, 1) × material AO`. The weight rises smoothly from zero at `ssrGate`
    to one at `1.8 × ssrGate`, then fades with GGX alpha from `0.6 × ssrRough` to `ssrRough`. A zero weight skips the trace.
 2. Each eligible pixel traces its own ray in `pbr_ssr.metal`. Cutout fragments can discard neighbours, so this path
    uses no quad shuffles. The ray starts 0.02 blocks above the face and follows the normal map's reflection direction
@@ -67,6 +111,7 @@ Preset values run from Performance through Balanced and Quality to Ultra.
 | Key | Default | When read | Effect |
 |---|---|---|---|
 | `ssr` | false | Startup | Compile the SSR variant. Restart after changing this switch. |
+| `ssrHand` | true | Startup | Also reflect on the first-person hand and held items (needs `ssr`). |
 | `ssrStrength` | 1 | Live | Blend strength from 0 to 2. Zero bypasses the trace. |
 | `ssrBlur` | 1 | Live | Radius multiplier from 0.25 to 4. |
 | `ssrRough` | 0.55 | Live | GGX alpha cut-off from 0.1 to 1. |
@@ -83,8 +128,9 @@ The **PTGI terrain variant excludes PBR SSR** and uses its own reflection path. 
 the startup choice applies again. Translucent terrain, water and wet film retain their own reflection paths.
 Rain can therefore add a second reflection over a polished block.
 
-`ShadeLook` uses 1248 bytes normally and 1280 with the experimental GI fields. With PBR SSR compiled in, the
-CPU reserves 1296 bytes. The SSR shader reads strength, threshold, cut-off and blur from a float4 at byte 1280.
+`ShadeLook` is 1488 bytes in every variant. See [Realistic](REALISTIC.md) for the fields from byte 1360. The SSR shader
+reads strength, threshold, cut-off and blur from the float4 at byte 1344; without the SSR compiled in it is padding,
+and so are the GI fields at 1312 without PTGI.
 
 History can lag moving objects by a frame. Off-screen geometry is unavailable, and thin fences or panes can leak
 background colour. The first frame after history invalidation uses the environment alone.
@@ -95,36 +141,3 @@ Compare identical mcbench views with `mcopt.shade.pbr.ssr` off and on in separat
 Include a matte scene and a close view of polished blocks. Within an enabled run, setting `ssrStrength=0` isolates
 the trace and filter cost. Restart with `ssrTaps=0` to isolate filtering. Each filtered hit costs one centre colour
 read plus the extra colour taps and, when bilateral weighting is enabled, one depth read per extra tap.
-
-## Parallax occlusion mapping: built, proved, dropped (2026-12)
-
-Asked for, implemented, then dropped before it reached a commit at the author's request. Recorded here so the next session
-neither re-derives it nor repeats the two faults the offline probe found.
-
-**What existed already:** real runtime tangent-space normal mapping on the terrain (`terrain_own.metal:978-995` in the
-version of that day): `sr.pbrNormal` sampled, a TBN from the screen-space derivatives, `materialN` feeding `shadeLit2`,
-the dynamic lights and the reflections. On by default (`mcopt.shade.pbr`, `pbr.normal` 100). The note in
-`PTGI_HIGHLIGHTS.md` — "face normals only" — is about the **path-traced** path, which carries no normals into its cells;
-the raster path has them. The height channel (labPBR: the normal map's alpha) was sampled there and thrown away.
-
-**What POM would have been:** `shadePomMarch` (pure maths on a sampler: march the view ray through the height field in
-tangent space, bisect the hit, then march the field toward the light for its own shadow) in `shade_m2.metal`, called from
-one `soPbrLanding` helper that both terrain material paths would have shared, shifting the normal and specular samples and
-scaling the sun's shadow. Cost: 8 + 3 taps for the depth, 6 for the shadow, on close-up material pixels only (a fade from
-16 to 26 blocks).
-
-**The two faults the probe found** (a throwaway harness that ran the march over synthetic fields: a plateau, a step, and
-no height at all, against analytic answers):
-
-1. **A ray that never meets the field still needs its shadow.** On a flat, deepest part of a field (height 0) the ray
-   descends into nothing and the march returns "no hit" — and the first version returned there, so the floor beside a
-   step was never shadowed by it. The shadow march has to run whether or not the ray met anything: that floor is exactly
-   what the step shadows.
-2. **The shadow probes must nearly reach the top of the climb.** Probes at 1/2 ... 1 of the climb are wasted at its top
-   (the ray has left the field there, so no texel can stand above it), and with 4/5 as the highest probe a low sun's
-   shadow just past a step was missed. Probes strictly inside, at j/(n+1) with n = 6, fixed it (the marginal case: a step
-   at 45 degrees, a point 0.04 uv inside its shadow, read lit with the old spacing and shadowed with the new).
-
-After both fixes every case passed, including the analytic shift of a 0.5-height plateau at 17 and 37 degrees
-(0.0013 and 0.0012 of uv from the exact answer with 8 steps and 3 bisections). If it is ever revived, those two faults are
-the ones to keep fixed.

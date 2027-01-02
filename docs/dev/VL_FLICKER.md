@@ -140,3 +140,78 @@ unjitter, history fast path, edge and crepSmooth off · `6434a16` edge-blend cod
   checkerboard depth for the VL texels, variance clipping, fewer/more near steps, VL resolution relative to the output
   instead of the render scale (at DRS 0.64 the VL buffer is only ~0.21 of the output).
 - The metric counts intended motion too (the caustic curtains sway under water, clouds drift).
+
+## 2026-12: grass and leaves flickering inside sunlit shafts (#137)
+
+Report (2026-12-14, issue #137): in a cherry grove at noon, with `/tick freeze` and a still camera, grass blades and leaf rims
+inside the canopy-mist shafts flash from frame to frame; turning the god rays off removes it. This is the air mode (godrays
+v3), which M2.2's work above predates.
+
+**How it was measured.** mcbench `variantShots` at the reported pose, ticks frozen, foliage sway off, 400 frames per variant
+recorded with `-Dmcopt.rec.everyFrame=true` (1358x720), live keys switched between holds; metric = pixels whose luma jumps
+more than 12 levels and back on 3+ frames (one-frame peaks), ROI = the whole frame. Rays off: 42-55. Gotchas:
+the first variant's hold is not in the `shot` phase (add a dummy first variant); launches differ 3x unless cloud shadows are
+off (`mcopt.shade.clouds.shadows=false`), because a cloud shadow over the grove dims the shaft.
+
+**Bisect by component** (`upMode=2`, plain bilinear, so the final pass's depth test cannot hide anything; pixels with 3+
+peaks): default 4950; `vl.airGain=0` 56 (= rays off); `vl.air=0` 981; `crepGain=0`, `farShadow=0`, `mist=0`, `spatial`,
+`stepsLive`, `nearStepsLive`, `soft=0` unchanged. Startup flags `still`, `histDepth`, `nearDither`, `unjitter` unchanged once
+the cloud shadows were controlled (an earlier "gain" from `unjitter` / `nearDither` was the cloud shadow).
+
+**Cause.** The air march takes `airMin 8 + airGrowth 0.1 x distance` steps (at most `airSteps`, 20 on balanced): about 9 to a
+blade 15 blocks away. Each step's sun visibility is lit or shadowed (a leaf's shadow), and its offset is new every frame.
+Elsewhere the temporal filter averages that out. On a silhouette it cannot: the texel's depth flips with the TAAU jitter,
+the clamp box has few neighbours at its depth, and the history is clamped to this frame's noisy value.
+
+**What did not work.** History weight 0.95 / 0.97 (a live experiment): no change, the clamp decides. A stable march depth
+(farthest / nearest of the 3x3): no change in the VL texture, worse after the upsample. A wider soft-shadow footprint
+(`soft` 0.4 / 0.8 / 1.5): 1385 / 1876 / 2516 against 1018 (its rotation is random per frame, so it adds noise).
+`still` 2 / 4: 447 -> ~320 (upMode 4), but it widens the clamp everywhere.
+
+**Fix.** `mcopt.shade.vl.airEdgeSteps` (live, default 2): a texel whose depth bends across it (the second difference of the
+reversed-Z depth one texel each way, over the depth around it, above `airEdgeTol` 0.02; zero on any plane, grazing ground
+included) marches that many times the steps (at most 64). A first-difference test flagged far ground too and cost the same
+everywhere. Measured within one launch (`-Dmcopt.shade.vl.gpuTimer=true`, M1 Max, 1440p output at render scale 0.8, VL
+922x540, march ms; flicker at the reported pose, upMode 1):
+
+| | flicker (3+ peaks) | grove (cherry) | grove (test world) | hilltop | trunk steps |
+|---|---|---|---|---|---|
+| before (`airEdgeSteps=1`) | 1004-1019 | 0.36 | 0.36 | 0.36 | 0.34 |
+| **x2 (default)** | **286-288** | – | **0.54** | **0.44** | **0.47** |
+| x3 | 209-215 | 0.66 | 0.70 | 0.52 | 0.62 |
+| airMin 16 instead | 416 | 0.56 | – | – | – |
+| rays off | 51-55 | – | – | – | – |
+
+The picture does not change (mean 0.03 levels; a texel's mean light is the same with more steps). With `upMode=4` on top the
+remaining flicker halves again (x3: 338 -> 137); its cost in the final pass was not measured, so it stays a key. At the golden
+hour (time 12300, same pose, x3 and the first-difference test) 422 -> 262 (rays off 131). Foliage-heavy views cost the most:
+a SIMD group with one silhouette texel marches the longer loop for all of its lanes.
+
+## Unjittered history (#137 follow-up, 2026-12-16)
+
+`mcopt.shade.vl.stableDepth` bit 2 marches the ray through the texel's pixel centre without the TAA jitter, but the two
+temporal passes still reprojected the jittered ray with the jittered last-frame matrix, and the final pass still read the
+light at `uv + jitter.xy / 2` (`unjitter`, bit 2 of `r.w`, which is right for a jittered march). On a still camera the
+history lookup and the final read moved by the jitter every frame. Bit 4 (default `stableDepth=7`) reprojects along the
+unjittered ray to last frame's unjittered position (`f.jitter.zw`) and reads the light at the pixel itself (`r.w` bit 8;
+the depth keeps the jittered position).
+
+Lab, M1 Max, bench world, a leaf wall in front of the sunrise (t300), 75 %, ticks frozen, still camera, 2940x1846
+recording, 8 s phases alternated three times in one run (`vl-unjit-ab2`): pixels changing by more than 8 levels from one
+frame to the next, per frame: 3 = 1583 / 1589 / 1585, 7 = 1126 / 1128 / 1123, god rays off 1509. Per-pixel temporal std
+p99 2.10 -> 2.02. Mean images of 3 and 7 differ as much as two phases of 3 (0.28 vs 0.26 levels): same picture. Cost: a
+vector add per texel.
+
+The dark rays (2026-12-23): their march toward the sun reads last frame's mask, which is written along that unjittered ray too,
+but both ends of the march were still looked up with last frame's jitter in them, up to a quarter of a mask texel off and at
+another place every frame. With bit 2 the jitter comes off there as well. Found in the code; no picture was compared.
+
+Cost in a forest (2026-12-23), M1 Max, output 3840x2036 at 75 %, Distant Horizons, AO High, still camera, frame interval,
+`airEdgeSteps` 2 against 1 switched live, alternated twice in one game (6 s phases, equal ones within 0.02 ms):
+
+| | 1 | 2 (default) | |
+|---|---|---|---|
+| under the trees, noon | 18.01 | 18.33 | +0.32 ms |
+| over the open sea, noon | 27.01 | 27.04 | +0.03 ms |
+
+With the edge steps off, everything else here takes about 0.1 ms under the trees (`main`'s jar: 17.88 ms before and after).

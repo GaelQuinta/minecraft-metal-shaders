@@ -282,6 +282,19 @@ static void giCacheOffer(constant GiCacheArgs &c, float3 local, float3 normal, f
 	atomic_fetch_max_explicit(&c.nodes[slot].touched, 2 * c.frame, memory_order_relaxed);
 	giCacheAdd(c.nodes[slot], max(lamp, 0.0), max(onward, 0.0), max(daylight, 0.0), c.level, 1);
 }
+// The light of the one node nearest a point (lamp + onward per unit albedo, as giCacheGather's), and its samples (count, 0
+// without any), the node claimed and listed for the feed as giCacheGather's are. For a reader whose points lie on the lattice
+// (the plants' ground, gi_plant_ground: a cell's centre on a block top and the nodes a quarter block from it), where
+// giCacheGather would claim three more nodes that take no weight.
+static float3 giCacheNodeLight(constant GiCacheArgs &c, float3 local, float3 normal, thread float &count) {
+	count = 0;
+	GiCachePlace at;
+	if (!giCachePlace(local, normal, at)) return 0;
+	uint slot = giCacheClaim(c, giCacheKey(c, at, int(round(at.u)), int(round(at.v))));
+	if (slot == ~0u) return 0;
+	giCacheList(c, slot);
+	return giCacheMean(c, c.nodes[slot], count);
+}
 
 // Whether an 8x8 tile's first-bounce vertices trace on and refresh their nodes this frame (GI_CACHE_BOUNCE): once in each
 // `refresh` frames, at a phase hashed per tile that turns back by one each `refresh` frames. A fixed phase with an even

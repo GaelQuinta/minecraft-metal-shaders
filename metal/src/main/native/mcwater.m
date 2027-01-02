@@ -17,7 +17,8 @@
 //  2. The bindings, fragment stage only, on every render encoder native shading binds (ShadeBindings.bind):
 //       texture(18)  sceneCopy  texture2d<half>  the copy of colour attachment 0 (a 1x1 dummy until the first capture)
 //       texture(19)  depthCopy  depth2d<float>   the copy of the depth attachment (a 1x1 dummy until the first capture)
-//       buffer(23)   ShadeWaterParams (176 bytes, setFragmentBytes): this frame's water sprite rectangles and state; its
+//       texture(44)  (WaterWake) the player's wake, RGBA16F (only while params.wake[0] > 0)
+//       buffer(23)   ShadeWaterParams (192 bytes, setFragmentBytes): this frame's water sprite rectangles and state; its
 //                    state.x is 1 only after this frame's capture, so shaders never trust last frame's copies.
 //       texture(29)  (2026-11-06, water.metal SHADE_WATER_RHIST; only while its code is compiled in: params.rhist.w > 0) the
 //                    reflection's own history last frame wrote (RGBA16F, the world target's size), texture(30) this frame's
@@ -28,6 +29,7 @@
 #import "mcmetal.h"
 
 const void *mc_shade_frame_bytes(void);
+int mc_shade_bind_compute(id<MTLComputeCommandEncoder> c); // mcshade.m: ShadeFrame at buffer(16) (ShadeLook 17, ShadeGpu 18)
 int mc_shade_bind_render(id<MTLRenderCommandEncoder> r); // mcshade.m: the shade globals (ShadeFrame at buffer(16)) on an encoder of our own
 
 typedef struct {
@@ -42,11 +44,13 @@ typedef struct {
 	float mirror[4]; // (2026-11-06) x the ripple-aware mirror normal's strength, y the reflection filter, z the panorama, w (1.2.8) the caustics' gain from above
 	float far[4];    // (1.2.9) the far water: x its distance (0 = off), y the near draw's fade band
 	float drift[4];  // (2026-12-10) a current's drift (ShadeWater.drift): x the shown layer's distance (blocks), y the next layer's further on, z / w their weights
+	float wake[4];   // (WaterWake) x the player's wake strength (0 = the sim isn't running: slot 44 unused), y 1 / the grid's size in blocks, zw the eye from the grid's corner
 } WaterParams;
 
 typedef struct {
 	id<MTLTexture> color, depth;            // the copies (recreated when the attachments' size or format change)
 	id<MTLTexture> dummyColor, dummyDepth;  // bound until the first capture
+	id<MTLTexture> wake;                    // (WaterWake) the player's wake sim's current state, owned by Java (ShadeRender.texture); retained here
 	id<MTLTexture> waves;                   // the baked wave field (RGBA16F 512^2 or 1024^2 by preset, mipmapped), rendered by ShadeWater.bake
 	id<MTLTexture> detail;                  // M2.1: the fine-ripple layer (same format, the waves baked faster), texture(22)
 	id<MTLTexture> swell;                   // (2.0.1 opt) baked sea swell (RGBA16F 256^2, mipmapped), published as ShadeResources.waterSwell (15)
@@ -66,6 +70,13 @@ typedef struct {
 	id<MTLTexture> rh[2], dummyRh;
 	int rhCur, rhCaptured;
 	int dev; // (1.2.9 pricing, ShadeWater.frame: state.x as Java sends it) bit 0: no depth pyramid (-Dmcopt.shade.water.devNoPyr)
+	// (2026-12-25, mcopt.shade.water.mirror) the mirrored scene's depth map for the surface seen from below (water.metal
+	// shade_water_mirror: its layout), made after each copy while the camera is under water; fragment buffer(21). mirrorWant: the
+	// key as Java sent it this frame (far.z's 4096s, which only a capture that made the map puts back). dummyMirror: bound before.
+	id<MTLBuffer> mirror, dummyMirror;
+	id<MTLComputePipelineState> mirrorPso, mirrorClosePso;
+	int mirrorWant;
+	float farZ; // (far.z without them)
 } WaterState;
 
 // The one state mc_water_bind binds from (set by mc_water_new).
@@ -93,6 +104,8 @@ WaterState *mc_water_new(Ctx *ctx) {
 		td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
 		s->dummyRh = [ctx->device newTextureWithDescriptor:td];
 		s->dummyRh.label = @"mcopt shade water: no reflection history";
+		s->dummyMirror = [ctx->device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+		s->dummyMirror.label = @"mcopt shade water: no mirror map";
 		water = s;
 		return s;
 	}
@@ -105,6 +118,7 @@ void mc_water_free(WaterState *s) {
 	[s->depth release];
 	[s->dummyColor release];
 	[s->dummyDepth release];
+	[s->wake release];
 	[s->waves release];
 	[s->detail release];
 	[s->swell release];
@@ -119,16 +133,33 @@ void mc_water_free(WaterState *s) {
 	[s->rh[0] release];
 	[s->rh[1] release];
 	[s->dummyRh release];
+	[s->mirror release];
+	[s->dummyMirror release];
+	[s->mirrorPso release];
+	[s->mirrorClosePso release];
 	free(s);
 }
 
-// This frame's parameters (44 floats, including far and drift). state.x (copies valid) is cleared until the
+// This frame's parameters (48 floats, including far, drift and wake). state.x (copies valid) is cleared until the
 // capture. Called once per frame, before anything draws: the reflection history's pair swaps roles here (rhist.y: what is now last
 // frame's was written by a capture last frame; rhist.z: the tag this frame's texels get, the opposite of last frame's).
 void mc_water_params(WaterState *s, const float *p) {
 	memcpy(&s->params, p, sizeof(WaterParams));
 	s->dev = (int) s->params.state[0];
 	s->params.state[0] = 0.0f;
+	s->mirrorWant = (int) s->params.far[2] >> 12;
+	s->params.far[2] -= 4096.0f * s->mirrorWant;
+	s->farZ = s->params.far[2];
+	if (s->mirrorWant == 3) { // (dev pricing: no reflection from below at all; no map either)
+		s->params.far[2] += 4096.0f * 3.0f;
+		s->mirrorWant = 0;
+	}
+	// WaterFrame passes zero surface height above water. Drop the full-resolution map before
+	// binding this frame's dummy. Previously submitted command buffers retain their own references.
+	if (s->mirror && (!s->mirrorWant || s->params.state[1] <= 0.0f || s->params.tune[1] <= 0.0f)) {
+		[s->mirror release];
+		s->mirror = nil;
+	}
 	s->rhCur ^= 1;
 	s->params.rhist[1] = s->rhCaptured && s->rh[0] && s->rh[1] ? 1.0f : 0.0f;
 	s->params.rhist[2] = s->rhCur ? 1.0f : -1.0f;
@@ -193,13 +224,16 @@ id<MTLTexture> mc_water_gi_glass(void) {
 	return water && water->params.state[0] > 0.5f ? mc_gipixel_glass_reflection() : nil;
 }
 
+// Called with the shade globals, including on reopened encoders and when water is off. The hand and particle
+// variants still declare a 3D texture during warm-up, on skipped resolves and after a live PTGI toggle.
+void mc_water_bind_volume(id<MTLRenderCommandEncoder> r, id<MTLTexture> fallback) {
+	id<MTLTexture> translucent = mc_gipixel_translucent_volume() ?: fallback;
+	[r setFragmentTexture:translucent atIndex:38];
+}
+
 void mc_water_bind(Enc *enc) {
 	id<MTLRenderCommandEncoder> r = enc->render;
 	WaterState *s = water;
-	// The light volume for translucent surfaces and particles (mcopt.shade.ptgi.test.translucents, mcgitranslucent.h), with
-	// or without the water module.
-	id<MTLTexture> translucent = r ? mc_gipixel_translucent_volume() : nil;
-	if (translucent) [r setFragmentTexture:translucent atIndex:38];
 	if (!r || !s) return;
 	int valid = s->params.state[0] > 0.5f;
 	[r setFragmentTexture:valid ? s->color : s->dummyColor atIndex:18];
@@ -226,7 +260,12 @@ void mc_water_bind(Enc *enc) {
 	[r setFragmentTexture:s->params.state[3] > 0.5f ? (s->detailBaked && s->detail ? s->detail : s->waves) : s->dummyColor atIndex:22];
 	[r setFragmentTexture:valid && s->pyr && s->pyrPso && s->pyr2Pso ? s->pyr : valid && s->hz && s->hzPso ? s->hz : s->dummyHz atIndex:21];
 	if (s->pyrPso && s->hzPso) [r setFragmentTexture:valid && s->hz ? s->hz : s->dummyHz atIndex:31]; // (dev: both marches)
-	[r setFragmentBytes:&s->params length:sizeof(WaterParams) atIndex:23];
+	// The wake is the optional final float4. Preserve the original binding size when the simulation is idle.
+	BOOL wake = s->params.wake[0] > 0.0f;
+	[r setFragmentBytes:&s->params length:(wake ? sizeof(WaterParams) : offsetof(WaterParams, wake)) atIndex:23];
+	// (read only while far.z says this frame's was made)
+	[r setFragmentBuffer:s->mirror ? s->mirror : s->dummyMirror offset:0 atIndex:21];
+	if (wake) [r setFragmentTexture:s->wake ?: s->dummyColor atIndex:44]; // (WaterWake)
 	if (s->params.rhist[3] > 0.0f) { // (2026-11-06) the reflection history's code is compiled in (SHADE_WATER_RHIST)
 		int have = s->rh[0] && s->rh[1];
 		[r setFragmentTexture:have ? s->rh[s->rhCur ^ 1] : s->dummyColor atIndex:29];
@@ -420,6 +459,40 @@ int mc_water_capture(Enc *enc, WaterState *s) {
 				}];
 			}
 		}
+		// (2026-12-25, mcopt.shade.water.mirror) the mirrored scene's depth map, from the depth copy: cleared, every pixel under the
+		// surface's plane projected to its image's place, one-pixel holes closed
+		if (s->mirrorWant > 0 && s->mirrorPso && s->mirrorClosePso && mc_shade_frame_bytes() && s->params.state[1] > 0.0f && s->params.tune[1] > 0.0f) {
+			// (water.metal's layout: the images, their nearest per 8 x 8 and per 128 x 128, the picture's three edges)
+			NSUInteger longest = MAX(depth.width, depth.height);
+			NSUInteger words = depth.width * depth.height + ((depth.width + 7) / 8) * ((depth.height + 7) / 8) + ((depth.width + 127) / 128) * ((depth.height + 127) / 128)
+				+ 3 * (2 * ((longest + 15) / 16) + (longest + 127) / 128);
+			if (!s->mirror || s->mirror.length != words * 4) {
+				[s->mirror release];
+				s->mirror = [enc->ctx->device newBufferWithLength:words * 4 options:MTLResourceStorageModePrivate];
+				s->mirror.label = @"mcopt shade water: mirror map";
+			}
+			if (s->mirror) {
+				id<MTLBlitCommandEncoder> mb = [cb blitCommandEncoder];
+				mb.label = @"mcopt shade water: mirror map clear";
+				[mb fillBuffer:s->mirror range:NSMakeRange(0, words * 4) value:0xff];
+				[mb endEncoding];
+				id<MTLComputeCommandEncoder> mc = [cb computeCommandEncoder];
+				mc.label = @"mcopt shade water: mirror map";
+				float plane[4] = { s->params.state[1], fminf(s->params.tune[1], 28.0f), 0.0f, 0.0f };
+				MTLSize groups = MTLSizeMake((cw + 15) / 16, (ch + 15) / 16, 1), group = MTLSizeMake(16, 16, 1);
+				if (mc_shade_bind_compute(mc)) {
+					[mc setComputePipelineState:s->mirrorPso];
+					[mc setTexture:s->depth atIndex:0];
+					[mc setBytes:plane length:sizeof plane atIndex:0];
+					[mc setBuffer:s->mirror offset:0 atIndex:1];
+					[mc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+					[mc setComputePipelineState:s->mirrorClosePso];
+					[mc dispatchThreadgroups:groups threadsPerThreadgroup:group];
+					s->params.far[2] = s->farZ + 4096.0f * s->mirrorWant;
+				}
+				[mc endEncoding];
+			}
+		}
 		// reopenBind copies WaterParams by value. Publish validity before it binds the scene, depth and GI textures.
 		s->params.state[0] = 1.0f;
 		mc_reopen_why = "after water copy";
@@ -435,6 +508,17 @@ void mc_water_set_hz(WaterState *s, id<MTLRenderPipelineState> pso) {
 	[pso retain];
 	[s->hzPso release];
 	s->hzPso = pso;
+}
+
+// (2026-12-25, mcopt.shade.water.mirror) the mirror map's kernels (ShadeRender compute pipeline handles: water.metal shade_water_mirror
+// and shade_water_mirror_close); retained. Without them no map is made and the surface seen from below keeps its search.
+void mc_water_set_mirror(WaterState *s, id<MTLComputePipelineState> pso, id<MTLComputePipelineState> close) {
+	[pso retain];
+	[close retain];
+	[s->mirrorPso release];
+	[s->mirrorClosePso release];
+	s->mirrorPso = pso;
+	s->mirrorClosePso = close;
 }
 
 // (candidate 8) the exact march's depth pyramid pipelines (water.metal shade_water_pyr_fs / _pyr2_fs into RG16Float); retained. With it set the
@@ -463,7 +547,12 @@ static id<MTLTexture> wavesTexture(Ctx *ctx, int size, NSString *label) {
 }
 
 id<MTLTexture> mc_water_waves(Ctx *ctx, WaterState *s, int size) {
-	if (!s->waves) s->waves = wavesTexture(ctx, size, @"mcopt shade water: baked waves");
+	if (!s->waves || s->waves.width != (NSUInteger)size) {
+		id<MTLTexture> next = wavesTexture(ctx, size, @"mcopt shade water: baked waves");
+		if (!next) return nil;
+		[s->waves release];
+		s->waves = next;
+	}
 	s->swellBaked = 0;
 	return s->waves;
 }
@@ -508,3 +597,11 @@ void mc_water_waves_keep(WaterState *s) {
 
 id<MTLTexture> mc_water_scene_copy(WaterState *s) { return s->color; }
 id<MTLTexture> mc_water_depth_copy(WaterState *s) { return s->depth; }
+
+// (WaterWake) the player's wake sim's texture for this frame (RGBA16F, made and stepped by Java); retained, bound at texture(44).
+void mc_water_set_wake(WaterState *s, id<MTLTexture> tex) {
+	if (s->wake == tex) return;
+	[tex retain];
+	[s->wake release];
+	s->wake = tex;
+}

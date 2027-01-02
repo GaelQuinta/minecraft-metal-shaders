@@ -135,3 +135,57 @@ and the other is not.
 - The hook is registered once and then runs EVERY frame, so its own guard (`if (!owns) return;`) matters: without it the
   pass would run in lava, with the medium composited on top of the lava fog and the analytic haze back on as well - two fog
   systems at once.
+
+## The border fog below the horizon (issue #184)
+
+Not this module: the analytic haze's border fog. `shadeFogAir2` (shade_m2.metal) fades lit land at the render distance's
+edge into the sky behind it. Until 2026-12 it read that sky at the horizon row, `float3(v.x, max(v.y, 0.0), v.z)`, whatever
+the land's direction, while the sky pass draws the directions below the horizon with the same lookup unclamped, the
+horizon row darkened with depth (`shadeSkyBelow`: to 0.55 about 20 degrees down). Seen from above, land deep in the border
+fog took the horizon's colour while the sky drawn round it was darker: without Distant Horizons the hills at the edge stood
+as pale ghosts, their outline a flat lighter wall. With DH vanilla's border fog is off and nothing changes.
+
+The border fog now darkens the clear sky's share of its target by `shadeSkyBelow(v.y)`, as the sky pass does; clouds
+composited over it (seen from above them) keep their own light. The aerial blend keeps the horizon row: its colour is the
+air's own light, the path's length is already in `apMix`. A first version darkened the aerial blend too; a review pointed
+out that it also dimmed every steep view down (with DH, 4 luma at noon from 250 blocks up, where the border fog plays no
+part) and left `shadeAerialSunGlow` (which takes the blend's glow back out in the VL air mode and the final pass) reading
+the horizon row. `mcopt.shade.fogHorizonClamp=true` (live, ShadeLook tier.y bit 2048, `SHADE_FEATURE_FOG_HORIZON_CLAMP`)
+keeps the old target, for an A/B in one run.
+
+Lab, 3840 x 2036, frozen clouds, one run each. Without DH, luma of the pixels that change against the sky round them (a
+ring 15 px wide), old / fix:
+
+| View | Land in the fog | Sky round it |
+|---|---|---|
+| High, night (new moon) | 30.5 / 17.5 | 19.7 / 19.6 |
+| High, night (full moon) | 59.2 / 37.8 | 43.0 / 42.8 |
+| High, noon | 187.3 / 158.6 | 161.7 / 160.9 |
+| Lower, over a valley, noon | 164.3 / 142.6 | 143.4 / 142.5 |
+
+With DH (32 chunks), twelve views (four poses, one of them above the clouds, each at noon and at full and new moon): the
+frame means agree to 0.01 luma, at most 754 pixels differ by more than 6 levels (stars and TAA). The work is the same lookups and
+one multiply, so no cost was looked for.
+
+## The air haze's colour (issue #168)
+
+`mcopt.shade.user.hazeColour` (live, 0 to 1, 0 by default; Shaders... > Atmosphere, "Neutral haze"). The air layer takes blue out
+of a view 4.5 times as fast as red (`ShadeLook.HAZE_SIGMA`) and scatters it back in the same ratio: right for clean air, a blue
+filter over far brown land. The control moves the three extinctions toward their own luminance before they are packed
+(`ShadeLook.hazeSigma`, `fogR.rgb`):
+
+| Colour | Blue / red extinction |
+|---|---|
+| 0 % (as released) | 4.55 |
+| 25 % | 3.09 |
+| 50 % | 2.14 |
+| 100 % | 1.00 |
+
+- The density stays (same luminance, `hazeSigmaLuma` is unchanged), so the god rays' medium and the "Air haze" slider mean the same.
+- It is one uniform. The final pass, the terrain's own fog, Distant Horizons' LODs and the volumetric light all read `fogR`, so
+  the chunks and the LODs change together, and there is no shader change to pay for.
+- What the haze scatters is still the sun's and the sky's light: at 100 % it has the colour of the daylight, not a fixed grey.
+- The aerial blend into the sky behind (`shadeFogAir2`) and the border fog are left alone. They end in the sky that is drawn
+  behind the land; a tint there would make far hills stop short of the horizon's colour.
+
+`tools/shade/lightingcheck/run.sh` checks that 0 packs the released uniforms bit for bit and that only `fogR.rgb` ever moves.

@@ -127,6 +127,14 @@ final class MetalDevice implements GpuDeviceBackend {
 		if (MetalTerrain.OCC && format == GpuFormat.D32_FLOAT) mtlUsage |= 1;
 		if (mcopt.metal.own.AnimCopy.creatingAnimatedAtlas) mtlUsage |= 2;  // ShaderWrite (-Dmcopt.own.int.atlasWrite)
 		boolean cube = (usage & GpuTexture.USAGE_CUBEMAP_COMPATIBLE) != 0;
+		if (format == GpuFormat.RGBA16_UNORM && mtlUsage == 1 && !cube && layers == 1 && mips == 1 && mcopt.metal.shade.dh.ShadeDh.quadRecords(width, height)) {
+			// one row, or rows of the full width: the texels follow each other without gaps
+			long on = Native.textureOnBuffer(this.ctx, MetalConst.pixelFormat(format), width, height, mcopt.metal.shade.dh.ShadeDh.RECORD_ROW * format.blockSize());
+			if (on == 0) throw new IllegalStateException("Couldn't create " + width + "x" + height + " " + format + " texture " + label);
+			MetalTexture records = new MetalTexture(this.encoder, on, usage, label == null ? "" : label, format, width, height, layers, mips);
+			records.recordBuffer = Native.textureBacking(on);
+			return records;
+		}
 		long handle = Native.textureNew(this.ctx, MetalConst.pixelFormat(format), width, height, layers, mips, Math.max(1, mtlUsage), cube ? 1 : 0);
 		if (handle == 0) throw new IllegalStateException("Couldn't create " + width + "x" + height + " " + format + " texture " + label);
 		MetalTexture texture = new MetalTexture(this.encoder, handle, usage, label == null ? "" : label, format, width, height, layers, mips);

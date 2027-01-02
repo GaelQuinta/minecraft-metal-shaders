@@ -76,13 +76,18 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("sunrise.vs.metal"), s3 + ShadeMsl.skyStage("sunrise_sunset.vs.metal"));
 		Files.writeString(out.resolve("stars.vs.metal"), s3 + ShadeMsl.skyStage("stars.vs.metal"));
 		// FT1: Distant Horizons' LOD terrain stages (ShadeDh), with DH's uniform order (shared, unique, lightmap, frag, atlas)
-		String sd = MetalShaderRegistry.slotDefines(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
-		for (boolean model : new boolean[] {false, true}) {
-			String name = model ? "dh_terrain_34" : "dh_terrain";
-			String prefix = sd + ShadeMsl.prelude() + (model ? "#define SHADE_DH_34\n" : "");
+		for (String layout : List.of("", "_34", "_35", "_35_blocks")) {
+			List<String> slots = new java.util.ArrayList<>(List.of("vertSharedUniformBlock", "vertUniqueUniformBlock", "uLightMap", "fragUniformBlock", "uBlockAtlas"));
+			if (layout.startsWith("_35")) slots.addAll(List.of("uQuadRecords", "uModelQuadTable")); // DH 3.5: faces read from a texture and a table
+			String name = "dh_terrain" + layout;
+			String prefix = MetalShaderRegistry.slotDefines(slots) + ShadeMsl.prelude() + (layout.isEmpty() ? "" : "#define SHADE_DH_34\n")
+				+ (layout.startsWith("_35") ? "#define SHADE_DH_35\n" : "") + (layout.endsWith("_blocks") ? "#define SHADE_DH_BLOCKS\n" : ""); // (DhBlocks)
 			Files.writeString(out.resolve(name + ".vs.metal"), prefix + ShadeMsl.resource("dh_terrain.vs.metal"));
 			Files.writeString(out.resolve(name + ".fs.metal"), prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_ao.fs.metal"), "#define SHADE_AO\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_ssgi.fs.metal"), "#define SHADE_AO\n#define SHADE_SSGI\n" + prefix + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_water.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + ShadeMsl.resource("dh_terrain.fs.metal"));
+			Files.writeString(out.resolve(name + "_water_stars.fs.metal"), prefix + ShadeMsl.dhWaterDefines() + "#define SHADE_WATER_STARS 1\n" + ShadeMsl.resource("dh_terrain.fs.metal"));
 			Files.writeString(out.resolve(name + "_jitter.vs.metal"), prefix + "#define SHADE_DH_JITTER\n#define SHADE_DH_SKY_HIGH\n" + ShadeMsl.resource("dh_terrain.vs.metal"));
 		}
 		// FT2: DH's far fade and copy (ShadeDh.DIRECT), DH's uniform orders; the copy also as the HDR target's variant
@@ -105,8 +110,9 @@ public class ShadeMslDump {
 		Files.writeString(out.resolve("post.metal"), ShadeMsl.post());
 		Files.writeString(out.resolve("motion_blur.metal"), ShadeMsl.prelude() + ShadeMsl.resource("motion_blur.metal"));
 		Files.writeString(out.resolve("dof.metal"), ShadeMsl.prelude() + ShadeMsl.resource("dof.metal"));
+		Files.writeString(out.resolve("fx.metal"), ShadeMsl.resource("fx.metal"));
 		// the water module's own passes (wave bake, SSR coarse depth): ShadeWater.library
-		Files.writeString(out.resolve("water_passes.metal"), ShadeMsl.post() + mcopt.metal.shade.water.ShadeWater.prelude());
+		Files.writeString(out.resolve("water_passes.metal"), mcopt.metal.shade.water.ShadeWater.librarySource());
 		// M3 weather: the puddle/snow noise bake (ShadeWeather.bakeNoise)
 		Files.writeString(out.resolve("weather_noise.metal"), ShadeMsl.post() + "#define SHADE_WX_NOISE_BAKE\n" + mcopt.metal.shade.weather.ShadeWeather.prelude());
 		Files.writeString(out.resolve("vl.metal"), mcopt.metal.shade.vl.VlConfig.source()); // volumetric light (mcvl.m)

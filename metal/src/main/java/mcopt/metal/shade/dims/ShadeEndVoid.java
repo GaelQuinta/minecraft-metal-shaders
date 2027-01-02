@@ -25,7 +25,7 @@ import mcopt.metal.shade.ShadeRender;
  * (mcopt.shade.endVoid) The End void's medium in its own pass at half the world's live render size (SCALE, or
  * mcopt.shade.endVoid.scale 0.25..1), before the world passes: the march in shade_dims.metal (shadeEndVoidVolume, sixteen
  * jittered steps) runs per half-resolution pixel, then two separable 7-tap Gaussian blur passes (shade_end_void_blur)
- * denoise it and the result is written as rgba = (in-scatter rgb, transmittance) into ShadeResources.endVoid (slot 20).
+ * denoise it and the result is written as rgba = (in-scatter rgb, transmittance) into ShadeResources.endVoid (slot 22).
  * The sky passes (end_sky.fs, shade_post.metal's shade_end_sky) sample it with one
  * bilinear tap (shadeEndSkyTex) when ShadeLook bit SHADE_DIMS_END_VOID is set, otherwise they run the same march inline
  * (pass off, failed, or a frame before the post chain set the pipeline up). The medium is low frequency, so half resolution
@@ -33,8 +33,8 @@ import mcopt.metal.shade.ShadeRender;
  * mention needs the scene depth, which the pre-world pass does not have, and is left for a later pass. Render thread only.
  */
 public final class ShadeEndVoid {
-	/** ShadeResources entry (shade_look.metal: endVoid). */
-	static final int RESOURCE = 20;
+	/** ShadeResources entry (shade_look.metal: endVoid; after upstream lensFlare 20 / vlFroxel 21). */
+	static final int RESOURCE = 22;
 	/** The texture's size as a fraction of the world's live render size: half by default. Live (0.25..1). */
 	static final float SCALE = 0.5f;
 

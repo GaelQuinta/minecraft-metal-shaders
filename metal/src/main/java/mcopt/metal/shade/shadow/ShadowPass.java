@@ -233,6 +233,44 @@ public final class ShadowPass {
 		ShadowNative.bind(enc, p.shadow, TEXTURE_SLOT, SAMPLER_SLOT);
 	}
 
+	/** Called between frames. Preserve shaders, caster buffers, samplers and the optional 512px tint map. */
+	public static boolean resize(int resolution, int tint, java.util.function.BooleanSupplier save) {
+		ShadowPass p = instance;
+		boolean depthChanged = ShadowConfig.RES != resolution;
+		boolean tintChanged = mcopt.metal.shade.weather.ShadeWeather.COLOR_SHADOW_RES != tint;
+		long maps = 0;
+		if (p != null && p.shadow != 0 && (depthChanged || tintChanged && p.tintMap != 0)) {
+			maps = ShadowNative.maps(p.shadow, resolution, tint);
+			if (maps == 0) throw new IllegalStateException("Cannot allocate shadow maps at " + resolution);
+		}
+		try {
+			if (!save.getAsBoolean()) return false;
+			ShadowConfig.RES = resolution;
+			mcopt.metal.shade.weather.ShadeWeather.COLOR_SHADOW_RES = tint;
+			if (p == null || maps == 0) return true;
+			if (depthChanged) mcopt.metal.shade.ShadeShadows.clearBinding();
+			if (tintChanged && p.tintMap != 0) {
+				mcopt.metal.shade.ShadeRender.resource(mcopt.metal.shade.weather.ShadeWeather.RES_SHADOW_TINT, 0);
+				mcopt.metal.shade.ShadeBindings.setShadowTint(0, 1f, 1f, -1f, -1f);
+			}
+			ShadowNative.finish(p.shadow, maps);
+			maps = 0;
+			p.texture = ShadowNative.texture(p.shadow);
+			p.tintMap = ShadowNative.tintTexture(p.shadow);
+			p.tintRes = tint;
+			p.preparedToken = -1;
+			p.prepared = false;
+			if (depthChanged) {
+				p.cascades[1].valid = false;
+				p.backPart = -1;
+				p.spreadReady = p.spreadFailed = false;
+			}
+			return true;
+		} finally {
+			if (maps != 0) ShadowNative.finish(0, maps);
+		}
+	}
+
 	// ---- frame hooks (ShadowLevelRendererMixin) ----
 
 	/**
@@ -321,7 +359,13 @@ public final class ShadowPass {
 		// near: every frame, pushed ahead of the view so more of it covers what's on screen ((1.1) its half-width read live)
 		Vector3f f = cam.orientation.transform(new Vector3f(0, 0, -1));
 		double near = ShadowConfig.near(), shift = 0.4 * near;
-		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, casterReach);
+		// (mcopt.shade.tintSnap, live) the center moves in whole texels of the tint map too (see ShadowCascade.fit): 2 depth
+		// texels with balanced's 2048 / 1024, 3 with ultra's 3072 / 2048. A hand-set shadowRes sharing few factors with the
+		// tint map (2047, 2500) would need a step of many tint texels, which moves the cascade away from the view: there it
+		// keeps the plain depth-texel snap
+		int tr = Math.max(1, this.tintRes), g = gcd(res, tr);
+		int snap = mcopt.metal.shade.Live.b("mcopt.shade.tintSnap", true) && tr / g <= 2 ? res / g : 1;
+		this.cascades[0].fit(this.light, x + f.x * shift, y + f.y * shift, z + f.z * shift, near, res, NEAR_BACK, DEPTH_FRONT, casterReach, snap);
 		this.draw[0] = true;
 		// far: kept between redraws, anchored in the world
 		ShadowCascade far = this.cascades[1];
@@ -388,10 +432,15 @@ public final class ShadowPass {
 		// the same switch as the shade sky (ShadeSky.compute: the moon once the sun is 0.06 below the horizon), so the light
 		// the terrain is lit by and the one the map is drawn from are always the same
 		boolean useMoon = Math.cos(sunAngle) * Math.cos(Math.toRadians(mcopt.metal.shade.Shade.SUN_TILT)) < -0.06;
-		double raw = useMoon ? moonAngle : sunAngle;
+		// (lunar orbit) the moon casts from where its orbit puts it (hour angle and latitude off the sun's path, each quantized), not
+		// from vanilla's place opposite the sun; the sun, and the moon with the orbit off, as before
+		boolean lunar = useMoon && mcopt.metal.shade.LunarOrbit.active();
+		double raw = lunar ? mcopt.metal.shade.LunarOrbit.current().hourAngle : useMoon ? moonAngle : sunAngle;
 		double a = quantize(raw, this.sunStep(raw));
+		double lat = lunar ? quantize(mcopt.metal.shade.LunarOrbit.current().lat, Math.toRadians(0.05)) : 0;
 		double[] d = this.dirScratch;
-		mcopt.metal.shade.Shade.celestial(a, d); // vanilla's direction, tilted by the shared sun path tilt
+		if (lunar) mcopt.metal.shade.LunarOrbit.direction(a, lat, Math.toRadians(mcopt.metal.shade.Shade.SUN_TILT), d);
+		else mcopt.metal.shade.Shade.celestial(a, d); // vanilla's direction, tilted by the shared sun path tilt
 		double lx = d[0], ly = d[1], lz = d[2];
 		if (ly < MIN_ELEVATION) { // keep the projection sane at the horizon (direct light is ~0 there anyway)
 			double h = Math.sqrt(1 - MIN_ELEVATION * MIN_ELEVATION), n = Math.sqrt(lx * lx + lz * lz);
@@ -408,7 +457,7 @@ public final class ShadowPass {
 		this.light[1] = ly;
 		this.light[2] = lz;
 		this.lightIsMoon = useMoon;
-		this.lightKey = Double.doubleToLongBits(a) ^ (useMoon ? 1L : 0L);
+		this.lightKey = Double.doubleToLongBits(a) ^ (useMoon ? 1L : 0L) ^ (lunar ? Double.doubleToLongBits(lat) * 31L : 0L);
 	}
 
 	/** This frame's maps weren't drawn: say so to receivers, and refit (redraw) the far cascade next frame. */
@@ -439,6 +488,15 @@ public final class ShadowPass {
 		int n = 0;
 		while (n < 8 && base / (1 << n) > allowed) n++;
 		return base / (1 << n);
+	}
+
+	private static int gcd(int a, int b) {
+		while (b != 0) {
+			int t = a % b;
+			a = b;
+			b = t;
+		}
+		return a;
 	}
 
 	private static double quantize(double angle, double step) {

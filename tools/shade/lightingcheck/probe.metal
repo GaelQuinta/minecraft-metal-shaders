@@ -17,6 +17,37 @@ kernel void displayProbe(device float4 *result [[buffer(0)]], constant ShadeFina
 }
 
 #ifdef LIGHTINGCHECK_CURRENT_CAVES
+static_assert(__builtin_offsetof(ShadeLook, waterSky) == 1424, "waterSky offset");
+static_assert(__builtin_offsetof(ShadeLook, handGlow) == 1440, "hand light offset");
+static_assert(__builtin_offsetof(ShadeLook, surfaceFx) == 1456, "surfaceFx offset");
+static_assert(__builtin_offsetof(ShadeLook, endFx) == 1472, "endFx offset");
+static_assert(sizeof(ShadeLook) == 1488, "ShadeLook size");
+
+// Probe both galaxy centres, the void, and the key light. The sky is evaluated with and without lensing.
+kernel void endProbe(device float4 *result [[buffer(0)]], constant ShadeFrame &f [[buffer(16)]],
+                     constant ShadeLook &L [[buffer(17)]], texture2d<half> noise [[texture(0)]],
+                     texture3d<half> noise3d [[texture(1)]], uint id [[thread_position_in_grid]]) {
+    float3 dir = id == 0 ? float3(.927, .375, 0) : id == 1 ? float3(-.966, -.139, .483)
+               : id == 2 ? float3(.1, -1, .1) : float3(.6, .8, .1);
+    float3 sky = shadeEndSky(normalize(dir), f, L, noise, noise3d, .0004, float2(23.5, 41.5));
+    result[id] = float4(sky, L.surfaceFx.z);
+}
+
+kernel void specularProbe(device float4 *result [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+    float nv = max(0.05, float(id % 16) / 15.0);
+    float rough = max(0.0025, float(id / 16) / 23.0);
+    result[id] = float4(shadeSpecularVisibility(nv, rough, 0.0), shadeSpecularVisibility(nv, rough, 0.25),
+                        shadeSpecularVisibility(nv, rough, 0.75), shadeSpecularVisibility(nv, rough, 1.0));
+}
+// Compare the full terrain path against the original glow with no noise or range adjustment.
+kernel void lavaProbe(device float4 *result [[buffer(0)]], constant ShadeLook &L [[buffer(17)]],
+                      uint id [[thread_position_in_grid]]) {
+    float3 texel = float3(1.0, 0.45, 0.1) * (float(id + 1) / 384.0);
+    float2 pos = float2(id, 3.0);
+    float3 base = shadeLavaGlow2(float3(shadeToLinear(half3(texel))), pos, L.clock2.x, shadeLavaChurn(L), shadeLavaCore(L), 0.0) * L.user0.w;
+    float3 actual = shadeLavaGlow(texel, pos, 1.0, 0.0, false, L);
+    result[id] = float4(abs(actual - base), L.lookEm.w);
+}
 kernel void caveGlowProbe(device float4 *result [[buffer(0)]], constant ShadeFrame &f [[buffer(16)]],
                           constant ShadeLook &L [[buffer(17)]], uint id [[thread_position_in_grid]]) {
 	half block = id == 2 ? 0.0h : id >= 3 ? half(14.0 / 15.0) : half(7.0 / 15.0);

@@ -7,7 +7,7 @@ import mcopt.metal.shade.clouds.*;
 
 /**
  * Writes, per scenario, the bytes the cloud passes and the preview composite read: <name>.frame (ShadeFrame, 1008 B),
- * <name>.look (ShadeLook, 1024 B, clouds fields on) and <name>.params (FRAMES x CloudParams, one per frame: checkerboard
+ * <name>.look (ShadeLook, ShadeLook.SIZE bytes, clouds fields on) and <name>.params (FRAMES x CloudParams, one per frame: checkerboard
  * slot, frame counter, wind). Args: out dir, output width, height, cloud scale, frames.
  * Scenario columns: name, sun angle (deg, 0 noon), rain, thunder, yaw (deg), pitch (deg), day (weather), coverage (-1 daily).
  */

@@ -1631,6 +1631,9 @@ constant bool F_SWAY = is_function_constant_defined(F_SWAY_SET) && F_SWAY_SET;
 // Only the shaded translucent variant with moving water needs the other corners.
 constant bool F_FLOW_SET [[function_constant(27)]];
 constant bool F_FLOW = is_function_constant_defined(F_FLOW_SET) && F_FLOW_SET;
+// Match the fragment library's SHADE_POM. Leave the quad fetch and varying out of every other layout.
+constant bool F_POM_SET [[function_constant(29)]];
+constant bool F_POM = is_function_constant_defined(F_POM_SET) && F_POM_SET && F_VARY;
 #endif
 
 // vanilla's linear_fog_value (the same as the fragment stage's below), for F_FV's per-vertex fog
@@ -1666,7 +1669,13 @@ struct VOut {
 	// camera-relative position and the block / sky light 0..1; vertexColor then leaves the lightmap out
 	float3 shadePos [[function_constant(F_VARY)]];
 	half2 shadeLight [[function_constant(F_VARY)]];
+	// (TAA, mcopt.shade.taa.plantMotion) a waving plant's step on the screen since last frame, NDC x and y (1,0 on ground cover, 0 elsewhere):
+	// shade_own_fs hands it to the TAA in the scene's alpha
+	half2 plantStep [[function_constant(F_VARY)]];
 	half3 flowNormal [[flat]] [[function_constant(F_FLOW)]];
+	// (realistic, parallax occlusion mapping) the quad's atlas rectangle (its corners' uv: min xy, max zw; 0 = unknown), so the
+	// march can wrap inside the sprite (ownQuadRect)
+	float4 shadeRect [[flat]] [[function_constant(F_POM)]];
 #ifdef SHADE_COLOR_LIGHT
 	// (mcopt-shade 1.2.8) the coloured block light's addition per vertex (colorlight.metal shadeColorLightAt; own_vs fills it)
 	half4 shadeColor [[function_constant(F_VARY)]];
@@ -1777,6 +1786,31 @@ static float3 ownQrecPos(device const void *arenaRaw, uint r, uint c) {
 	return OWN_POS3(arenaRaw, x, y, z);
 }
 
+#ifdef MCOPT_SHADE
+// (realistic, parallax occlusion mapping) the atlas rectangle of the solid quad whose corner vi is: min / max of its
+// 4 corners' uv (a record's two u and two v codes; a stub's or a compact quad's 4 vertices), for shade_own_fs' soPom
+static float4 ownQuadRect(device const void *arenaRaw, uint vi, bool rec) {
+	device const CVtx *k;
+	if (rec) {
+		device const uint *w = ((device const uint *) arenaRaw) + (vi >> 2) * 10;
+		if ((w[0] & 0x80000000u) == 0) {
+			float2 a = float2(float(w[4] & 0xffffu), float(w[5] & 0xffffu)), b = float2(float(w[4] >> 16), float(w[5] >> 16));
+			return float4(min(a, b), max(a, b)) / 65536.0;
+		}
+		k = ((device const CVtx *) arenaRaw) + w[1] * 4;
+	} else {
+		k = ((device const CVtx *) arenaRaw) + (vi & ~3u);
+	}
+	float2 lo = float2(float(k[0].u), float(k[0].v)), hi = lo;
+	for (uint c = 1; c < 4; c++) {
+		float2 t = float2(float(k[c].u), float(k[c].v));
+		lo = min(lo, t);
+		hi = max(hi, t);
+	}
+	return float4(lo, hi) / 65536.0;
+}
+#endif
+
 #ifdef OWN_QREC
 constant bool OWN_REC = true;
 #else
@@ -1800,10 +1834,11 @@ struct ShadeSway {
 	float4 phase;   // the wobble terms' time phases (radians)
 	float4 wind;    // x, z the wind's direction (unit), y its strength (weather included), w the gusts' time phase
 	float4 amp;     // amplitudes in blocks: x leaves, y plants, z vines, w crops (all 0: off)
-	float4 info;    // x, y the class map's size in texels, z pushers in use (0..8), w push strength (0..1)
+	float4 info;    // x, |y| map size (x=0: sway off, y<0: tag ground cover), z pushers in use (0..8), w push strength (0..1)
 	float4 push[8]; // pushers: camera-relative feet centre xyz, w radius (blocks)
 	float4 pushH[2];// their heights (blocks), four a vector
 	float4 leafPhase; // (1.2.7 candidate 7) the leaves' and vines' own wobble phases (ShadeFoliage: mcopt.shade.foliage.leafSpeed)
+	float4 prev;      // (TAA, mcopt.shade.taa.plantMotion) x the plants' phase step since last frame (each phase's rate times it), yz last frame's wind direction (as wind.xz), w last frame's strength over this frame's
 };
 
 static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = false) {
@@ -1828,25 +1863,49 @@ static Vtx ownFetch(uint vi, device const void *arenaRaw, bool translucent = fal
 	return v;
 }
 
+// Last frame's lean for the colour pass. The shadow caster only needs the current displacement.
+static inline float2 ownPreviousLean(constant ShadeSway &sw, float2 cxz, float ph, float amp, float w) {
+	float st = sw.prev.x;
+	float4 pp = sw.phase - st * float4(1.7, 2.9, 4.3, 6.1);
+	float2 dirP = sw.prev.yz, sideP = float2(-dirP.y, dirP.x);
+	float frontP = 0.5 + 0.5 * sin(sw.wind.w - 0.8 * st - dot(dirP, cxz) * (6.2831853 / 24.0));
+	float wobP = sin(pp.y + ph) + 0.4 * sin(pp.w + 2.0 * ph);
+	return (dirP * (0.3 + 0.7 * frontP * frontP + 0.3 * wobP) + sideP * 0.3 * sin(pp.x + 1.7 * ph)) * (amp * w * sw.prev.w);
+}
+
 // The camera-relative displacement of arena vertex vi of the section at origin (cam: the section origin minus the camera,
 // so v.pos + cam is the vertex's camera-relative position).
-// swA (candidate 7): the leaves' / vines' amplitude this vertex used (amp / 1.5, the gate included), 0 for everything else.
+// swA (candidate 7): the leaves' / vines' amplitude (amp / 1.5, gate included), -1 for plants, 0 otherwise.
 // nonFoliage (issue #105): true when the class map marks this cutout sprite as non-foliage (e.g. grass_block_side_overlay, ladders).
 static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void *arenaRaw, constant ShadeSway &sw, texture2d<float> cls,
-                      thread float &swA, thread bool &nonFoliage, float shorten = 0.0) {
+                      thread float &swA, thread bool &nonFoliage, thread float2 &plantStep, bool trackStep, float shorten = 0.0) {
 	swA = 0.0;
+	plantStep = float2(0.0);
 	nonFoliage = false;
-	if (sw.info.x < 1.0 && shorten == 0.0) return float3(0);
+	bool tagGround = sw.info.y < 0.0;
+	if (sw.info.x < 1.0 && !tagGround && shorten == 0.0) return float3(0);
 	float3 p = float3(v.pos);
 	// still past 48 blocks (fading from 24): sub-pixel motion there only shimmers under TAAU, and the far shadow cascade (opaque,
 	// unwaved leaves) takes over around there; still under cover (sky light under ~8; full from ~13.5).
-	float fade = 1.0 - smoothstep(24.0, 48.0, length(p + cam));
-	if (fade <= 0.0 && shorten == 0.0) return float3(0);
+	float dv = length(p + cam);
+	// (no quad reaches 2 blocks from its centre: past 50 the whole quad is past 48, and most of the world returns here, before
+	// the second vertex fetch; the per-quad test below fetched it for every vertex, shadow pass included, and cost fps. A
+	// shortened shadow caster goes on: its low-sun shortening applies at any distance)
+	if (dv >= 50.0 && shorten == 0.0) return float3(0);
+	// (fade reaches 0 only past 48 blocks, inside the 46..50 band that the per-quad test below decides: a corner past 48 of a
+	// quad whose centre is nearer keeps its marker and just doesn't move)
+	float fade = 1.0 - smoothstep(24.0, 48.0, dv);
 	Vtx o = ownFetch(vi ^ 2u, arenaRaw);
+	// (TAA) still or not decided per quad, from its centre: a plant quad across the 48-block line with some corners marked and
+	// some not blended its alpha marker (5) with 1 into the leaf and non-foliage bands (a ring of grass read as leaves there)
+	if (dv > 46.0 && shorten == 0.0 && length(0.5 * (p + float3(o.pos)) + cam) >= 48.0) return float3(0);
 	float2 mid = (float2(v.uv0) + float2(o.uv0)) * 0.5;
 	// Shadows still need the sprite past the wind's range and with all animation disabled.
-	float2 size = sw.info.x >= 1.0 ? sw.info.xy : float2(cls.get_width(), cls.get_height());
+	float2 size = sw.info.x >= 1.0 ? abs(sw.info.xy) : float2(cls.get_width(), cls.get_height());
 	uint k = uint(cls.read(uint2(clamp(mid * size, float2(0), size - 1.0))).r * 255.0 + 0.5);
+	// Class 7 stays in the old non-foliage path. Its unused step carries a tag without changing vertex alpha.
+	if (k == 7 && tagGround) plantStep.x = 1.0;
+	if (sw.info.x < 1.0 && shorten == 0.0) return float3(0);
 	if (k == 0 || k > 6) { nonFoliage = true; return float3(0); }
 	float3 a = float3(origin & 1023) + p;  // (wrapped: every wavelength below divides 1024)
 	float sky01 = saturate(float(v.uv2.y) / 240.0);
@@ -1885,6 +1944,9 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	// 3. Only full-height crosses (|dy| >= 0.95) snap to 0/1; 3D pieces use continuous p.y - floorY so stems join canopies seamlessly.
 	float yq = min(p.y, float(o.pos.y)), yhi = max(p.y, float(o.pos.y)), base = fract(yq);
 	if (k == 2 && abs(base - 0.25) < 0.04 && abs(abs(dy) - 0.75) < 0.04) return float3(0);
+	// (TAA, mcopt.shade.taa.plantSway) every vertex of a waving plant, its feet too: the resolve can't follow this sway (it has no
+	// motion vectors) and must not hold such a pixel's history as if it stood still
+	if (trackStep) swA = -1.0;
 	float blockFloor = yq - base;
 	float floorY = blockFloor + (base >= 0.78 && yhi > blockFloor + 1.001 ? 1.0 : 0.0);
 	float h = abs(dy) >= 0.95 ? (dy > 0.0 ? 1.0 : 0.0) : saturate(p.y - floorY);
@@ -1905,6 +1967,8 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 		float front = 0.5 + 0.5 * sin(sw.wind.w - dot(dir, cxz) * (6.2831853 / 24.0));
 		float wob = sin(sw.phase.y + ph) + 0.4 * sin(sw.phase.w + 2.0 * ph);
 		d.xz = (dir * (0.3 + 0.7 * front * front + 0.3 * wob) + side * 0.3 * sin(sw.phase.x + 1.7 * ph)) * (amp * w);
+		// Previous wind only. Pushers affect the position but never the step.
+		plantStep = trackStep ? d.xz - ownPreviousLean(sw, cxz, ph, amp, w) : float2(0.0);
 	}
 	// pushed aside by nearby entities (indoors too)
 	int n = int(sw.info.z);
@@ -1933,6 +1997,24 @@ static float3 ownSway(uint vi, Vtx v, int3 origin, float3 cam, device const void
 	return d;
 }
 
+#if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
+// Vertex buffer 15: the colour volume's header, then the sprites the coloured glow is for (ShadePbr.GLOW_SPRITES: u0, v0, u1, v1
+// x 65535, rounded outward, all 0 where the atlas lacks one).
+constant int OWN_GLOW_SPRITES = 13;
+struct OwnColorLights {
+	ShadeColorLights base;
+	ushort4 glow[OWN_GLOW_SPRITES];
+};
+static bool ownGlowSprite(float2 mid, constant OwnColorLights &c) {
+	float2 q = mid * 65535.0;
+	for (int i = 0; i < OWN_GLOW_SPRITES; i++) {
+		float4 r = float4(c.glow[i]);
+		if (all(q > r.xy) && all(q < r.zw)) return true;
+	}
+	return false;
+}
+#endif
+
 vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant DrawFrame &df [[buffer(20)]],
 	device const void *arenaRaw [[buffer(16)]], device const Section *sections [[buffer(17)]], device const Rec *recs [[buffer(18)]],
 	device const uint *lists [[buffer(19)]], constant Projection &proj [[buffer(21)]], constant Globals &g [[buffer(22)]],
@@ -1942,7 +2024,7 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	constant Fog &fogV [[buffer(24), function_constant(F_FOGVERT_ANY)]], constant uint4 &grp [[buffer(29), function_constant(F_GROUP)]],
 	constant ShadeSway &sway [[buffer(30), function_constant(F_SWAY)]], texture2d<float> swayCls [[texture(28), function_constant(F_SWAY)]]
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
-	, texture3d<float> clFine [[texture(33)]], texture3d<float> clCoarse [[texture(34)]], constant ShadeColorLights &clh [[buffer(15)]]
+	, texture3d<float> clFine [[texture(33)]], texture3d<float> clCoarse [[texture(34)]], constant OwnColorLights &clGlow [[buffer(15)]]
 #endif
 #ifdef OWN_VCOUNT
 	, device atomic_uint *vcount [[buffer(28)]]
@@ -2067,7 +2149,9 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	// (mcopt-shade 1.2.7) waving foliage: the cutout kinds' displacement, camera-relative
 	float swA = 0.0;
 	bool nonFoliage = false;
-	float3 disp = F_SWAY ? ownSway(vi, v, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage) : float3(0);
+	float2 plantStep = float2(0.0);
+	float3 disp = F_SWAY ? ownSway(vi, v, origin, float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset), arenaRaw, sway, swayCls, swA, nonFoliage,
+		plantStep, F_VARY && sway.prev.w >= 0.0) : float3(0);
 #ifdef OWN_WATER_SEAMS
 	// (OwnWaterMerge) a lake's seam: a quad of the units listed apart, meta bit 19 (ownShade draws it a fraction of a pixel wide)
 	bool seam = TRANSLUCENT && !QUADS && (meta & (1u << 19)) != 0;
@@ -2083,11 +2167,16 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	VOut ov = ownVertex(vi, v, origin, uploadMs, df, arenaRaw, proj, g, t, lightmap, lightSampler, rel, disp, seam);
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	// (mcopt-shade 1.2.8) the coloured block light at this vertex (only where vanilla's block light reaches)
+	constant ShadeColorLights &clh = clGlow.base;
 	if (F_VARY && ov.shadeLight.x >= 0.02h) {
 		float3 w = ov.shadePos - float3(g.CameraOffset);
 		float3 fw = floor(w);
 		ov.shadeColor = half4(clamp(shadeColorLightAt(clh, clFine, clCoarse, int3(fw) + int3(g.CameraBlockPos), w - fw,
 			float(ov.shadeLight.x), float(ov.shadeLight.y)), -16.0, 16.0));
+		// (issue #179) a quad of a soul, copper or verdant emitter (its centre: a corner may lie on two sprites' edge): a = -1 lets
+		// shade_own_fs glow it. Not tested there: the same tests in the fragment stage cost 0.1 to 0.3 ms with none in view (docs/dev/EMISSIVE.md).
+		if (any(abs(ov.shadeColor.rgb) > 0.02h)
+			&& ownGlowSprite((float2(v.uv0) + float2(ownFetch(vi ^ 2u, arenaRaw, TRANSLUCENT).uv0)) * 0.5, clGlow)) ov.shadeColor.a = -1.0h;
 	} else if (F_VARY && clh.tune.w > 0.0) {
 		// The weak curve already goes to zero with UV2. Keep its share at one so
 		// a triangle ending at level zero cannot pick up a torch tail by interpolation.
@@ -2099,6 +2188,9 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 	// (issue #105) non-foliage cutout quads (e.g. grass_block_side_overlay) ride above 3 (4.0) so they are not backlit as leaves,
 	// while always staying >= 1.0 so interpolation can never trigger a cutout discard.
 	if (F_SWAY) {
+#ifdef MCOPT_SHADE
+		if (F_VARY && swA == 0.0) ov.plantStep = half2(plantStep);
+#endif
 		if (swA > 0.0) {
 			float4 c = getColor(ov);
 			c.a = 1.0 + 2.0 * swA;
@@ -2107,6 +2199,22 @@ vertex VOut own_vs(uint vid [[vertex_id]], uint iid [[instance_id]], constant Dr
 			float4 c = getColor(ov);
 			c.a = 4.0;
 			putColor(ov, c);
+		} else if (swA < 0.0) {
+			// a waving plant (ownSway): 5.0, and its step since last frame, which shade_own_fs hands to the TAA (plantMotion)
+			float4 c = getColor(ov);
+			c.a = 5.0;
+			putColor(ov, c);
+#ifdef MCOPT_SHADE
+			// ownShade already wrote zero for fixed feet and frames without a step.
+			if (F_VARY && any(plantStep != float2(0.0))) {
+				// the step on the screen (NDC, the game's clip before the row flip): this frame's corner and where last frame's sway
+				// had it, through this frame's matrices (the camera's own move is the TAA's depth reprojection)
+				float4x4 m = CPU_CLIP ? df.clip : proj.ProjMat * t.ModelViewMat;
+				float4 c0 = float4(ov.pos.x, -ov.pos.y, ov.pos.z, ov.pos.w);
+				float4 c1 = c0 - m * float4(plantStep.x, 0.0, plantStep.y, 0.0);
+				ov.plantStep = c0.w > 1e-3 && c1.w > 1e-3 ? half2(c0.xy / c0.w - c1.xy / c1.w) : half2(0.0h);
+			}
+#endif
 		}
 	}
 	if (F_FV) {
@@ -2157,6 +2265,8 @@ static VOut ownVertex(uint vi, Vtx v, int3 origin, int uploadMs, constant DrawFr
 			float3(ownFetch(q + 2, arenaRaw, true).pos), float3(ownFetch(q + 3, arenaRaw, true).pos),
 			float3(origin - int3(g.CameraBlockPos)) + float3(g.CameraOffset));
 	}
+	// (realistic, parallax occlusion mapping) the solid quad's atlas rectangle, for shade_own_fs' soPom
+	if (F_POM && COMPACT && !TRANSLUCENT) out.shadeRect = ownQuadRect(arenaRaw, vi, OWN_REC);
 #endif
 	return out;
 }
@@ -2170,6 +2280,10 @@ static VOut ownVertex(uint vi, int3 origin, int uploadMs, constant DrawFrame &df
 static VOut ownShade(Vtx v, int3 origin, int uploadMs, constant DrawFrame &df, constant Projection &proj, constant Globals &g,
 	constant Terrain &t, texture2d<float> lightmap, sampler lightSampler, thread float3 &rel, float3 disp, bool seam) {
 	VOut o;
+#ifdef MCOPT_SHADE
+	if (F_POM) o.shadeRect = float4(0.0);
+	if (F_VARY) o.plantStep = half2(0.0h);
+#endif
 #if defined(MCOPT_SHADE) && defined(SHADE_COLOR_LIGHT)
 	if (F_VARY) {
 		o.shadeColor = half4(0.0h);
@@ -2609,8 +2723,12 @@ fragment float4 own_fs(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS
 		return sampleNearest(atlas, atlasSampler, in.texCoord0, 1.0f / float2(t.TextureSize)) * getColor(in);
 #endif
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
+	float4 vc = getColor(in);
+#ifdef MCOPT_SHADE
+	vc.a = min(vc.a, 1.0f); // (above 1: a sway marker, own_vs F_SWAY)
+#endif
 	float4 color = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize))
-		* getColor(in);
+		* vc;
 #ifdef MCOPT_SHADE
 	if (F_VARY) color *= shadeLightmap.sample(shadeLightSampler, clamp(float2(in.shadeLight) * (240.0 / 256.0) + 0.5 / 16.0, float2(0.5 / 16.0), float2(15.5 / 16.0)), level(0.0));
 #endif
@@ -2720,8 +2838,12 @@ fragment float4 own_fs_flat(VOut in [[stage_in]]) {
 fragment void own_fs_alpha(VOut in [[stage_in]], constant Globals &g [[buffer(OWN_FS_GLOBALS)]], constant Terrain &t [[buffer(OWN_FS_TERRAIN)]], constant Fog &fog [[buffer(OWN_FS_FOG)]],
 	texture2d<float> atlas [[texture(OWN_FS_ATLAS)]], sampler atlasSampler [[sampler(14)]]) {
 	float2 pixelSize = 1.0f / float2(t.TextureSize);
+	float vertexAlpha = getColor(in).a;
+#ifdef MCOPT_SHADE
+	vertexAlpha = min(vertexAlpha, 1.0f); // above 1 is a sway marker, own_vs F_SWAY
+#endif
 	float a = (g.UseRgss == 1 ? sampleRGSS(atlas, atlasSampler, in.texCoord0, pixelSize) : sampleNearest(atlas, atlasSampler, in.texCoord0, pixelSize)).a
-		* getColor(in).a;
+		* vertexAlpha;
 	if (F_RICH) a = mix(fog.FogColor.a * a, a, in.chunkVisibility);
 	if (a < CUTOUT_LIMIT) discard_fragment();
 }
@@ -3886,7 +4008,8 @@ static OwnShadowOut ownShadowVertex(uint vid, uint iid, constant OwnShadowFrame 
 		// an eleven-block stripe. Shorten its caster only, smoothly back to full height by ~14.5 degrees.
 		float3 z = float3(c.viewProj[0][2], c.viewProj[1][2], c.viewProj[2][2]);
 		float shorten = 1.0 - smoothstep(0.08, 0.25, normalize(z).y);
-		p += ownSway(vi, v, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, shorten);
+		float2 plantStep;
+		p += ownSway(vi, v, origin, cam, arenaRaw, sway, swayCls, swA, nonFoliage, plantStep, false, shorten);
 	}
 	o.pos = c.viewProj * float4(p, 1.0);
 	o.pos.z -= c.depthBias * o.pos.w;

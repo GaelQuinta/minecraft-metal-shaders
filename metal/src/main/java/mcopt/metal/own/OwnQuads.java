@@ -754,6 +754,8 @@ public final class OwnQuads {
 	/** A block model quad, as VertexConsumer.putBlockBakedQuad + BufferBuilder (BLOCK format) would write it. */
 	public void put(int layer, float x, float y, float z, BakedQuad quad, QuadInstance instance) {
 		int emission = quad.materialInfo().lightEmission();
+		// (mcopt.shade.fireflies) the firefly bush's glowing points keep the plant's own light; their glow is the shader's
+		if (emission != 0 && mcopt.metal.shade.ShadeFireflies.ownLight(quad.materialInfo().sprite().contents())) emission = 0;
 		float[] p = this.p, uv = this.uv;
 		int[] abgr = this.abgr, light = this.light;
 		for (int v = 0; v < 4; v++) {

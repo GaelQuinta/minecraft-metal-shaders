@@ -32,7 +32,7 @@ final class ShadeNative {
 	private static final MethodHandle COMPARE_SAMPLER = fn("mc_shade_compare_sampler", true, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle SET = fn("mc_shade_set", true, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle BIND = fn("mc_shade_bind", true, null, JAVA_LONG);
-	private static final MethodHandle REOPEN_HOOK = fn("mc_shade_reopen_hook", true, null, JAVA_INT); // mcopt 0.3 port
+	private static final MethodHandle REOPEN_HOOK = fn("mc_shade_reopen_hook", true, null, JAVA_INT, JAVA_INT); // mcopt 0.3 port
 	private static final MethodHandle LUT_INIT = fn("mc_shade_lut_init", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle LUT_RENDER = fn("mc_shade_lut_render", false, null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle LUT_TEXTURE = fn("mc_shade_lut_texture", true, JAVA_LONG, JAVA_LONG);
@@ -41,7 +41,9 @@ final class ShadeNative {
 	private static final MethodHandle SWAY_CLASSES = fn("mco_sway_classes", false, null, JAVA_LONG);
 	// M2
 	private static final MethodHandle SET_M2 = fn("mc_shade_set_m2", true, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
+	private static final MethodHandle SET_METEORS = fn("mc_shade_set_meteors", true, null, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle RESOURCE = fn("mc_shade_resource", true, null, JAVA_INT, JAVA_LONG);
+	private static final MethodHandle MOON_MAP = fn("mc_shade_moon_map", true, null, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle RESOURCES_ADVANCE = fn("mc_shade_resources_advance", true, null, JAVA_INT);
 	private static final MethodHandle LIBRARY = fn("mc_shade_library", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle PSO = fn("mc_shade_pso", false, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT);
@@ -50,8 +52,9 @@ final class ShadeNative {
 	private static final MethodHandle BUFFER = fn("mc_shade_buffer", false, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle PASS = fn("mc_shade_pass", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle AO_TEXTURE = fn("mc_shade_ao_texture", false, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT);
-	private static final MethodHandle AO = fn("mc_shade_ao", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
-		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
+	private static final MethodHandle AO = fn("mc_shade_ao", false, JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+		JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT);
 	private static final MethodHandle PASS_PLAIN = fn("mc_shade_pass_plain", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_LONG);
 	private static final MethodHandle EXPOSURE_RUN = fn("mc_shade_exposure_run", false, null, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG);
 	private static final MethodHandle DISPATCH = fn("mc_shade_dispatch", false, null, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG, JAVA_INT, JAVA_LONG);
@@ -88,12 +91,14 @@ final class ShadeNative {
 	static long compareSampler(long state) { try { return (long) COMPARE_SAMPLER.invokeExact(state); } catch (Throwable t) { throw rethrow(t); } }
 	static void set(long frame, long offset, long shadow, long sampler) { try { SET.invokeExact(frame, offset, shadow, sampler); } catch (Throwable t) { throw rethrow(t); } }
 	static void bind(long enc) { try { BIND.invokeExact(enc); } catch (Throwable t) { throw rethrow(t); } }
-	static void reopenHook(boolean on) { try { REOPEN_HOOK.invokeExact(on ? 1 : 0); } catch (Throwable t) { throw rethrow(t); } }
+	static void reopenHook(boolean on) { try { REOPEN_HOOK.invokeExact(on ? 1 : 0, ShadeExperimental.PTGI ? 1 : 0); } catch (Throwable t) { throw rethrow(t); } }
 	static int lutInit(long state, long ctx, long source, int width, int height, long err, int errCap) { try { return (int) LUT_INIT.invokeExact(state, ctx, source, width, height, err, errCap); } catch (Throwable t) { throw rethrow(t); } }
 	static long lutTexture(long state) { try { return (long) LUT_TEXTURE.invokeExact(state); } catch (Throwable t) { throw rethrow(t); } }
 	static void lutRender(long enc, long state) { try { LUT_RENDER.invokeExact(enc, state); } catch (Throwable t) { throw rethrow(t); } }
 	static void setM2(long ctx, long look, long lookOffset, long gpu) { try { SET_M2.invokeExact(ctx, look, lookOffset, gpu); } catch (Throwable t) { throw rethrow(t); } }
+	static void setMeteors(long buffer, long offset) { try { SET_METEORS.invokeExact(buffer, offset); } catch (Throwable t) { throw rethrow(t); } }
 	static void resource(int index, long texture) { try { RESOURCE.invokeExact(index, texture); } catch (Throwable t) { throw rethrow(t); } }
+	static void moonMap(int which, long texture) { try { MOON_MAP.invokeExact(which, texture); } catch (Throwable t) { throw rethrow(t); } }
 	static void resourcesAdvance(int ring) { try { RESOURCES_ADVANCE.invokeExact(ring); } catch (Throwable t) { throw rethrow(t); } }
 	static long library(long ctx, long source, long err, int errCap) { try { return (long) LIBRARY.invokeExact(ctx, source, err, errCap); } catch (Throwable t) { throw rethrow(t); } }
 	static long pso(long ctx, long lib, long vs, long fs, int format, int blend, long err, int errCap) { try { return (long) PSO.invokeExact(ctx, lib, vs, fs, format, blend, err, errCap); } catch (Throwable t) { throw rethrow(t); } }
@@ -101,20 +106,21 @@ final class ShadeNative {
 	static long texture(long ctx, int format, int w, int h, int lossy, long label) { try { return (long) TEXTURE.invokeExact(ctx, format, w, h, lossy, label); } catch (Throwable t) { throw rethrow(t); } }
 	static long buffer(long ctx, long size) { try { return (long) BUFFER.invokeExact(ctx, size); } catch (Throwable t) { throw rethrow(t); } }
 	static void pass(long enc, long pso, long target, int load, long textures, int count, long bytes, int length, long label) { try { PASS.invokeExact(enc, pso, target, load, textures, count, bytes, length, label); } catch (Throwable t) { throw rethrow(t); } }
-	static long aoTexture(int w, int h, boolean table) {
+	static long aoTexture(int w, int h, int kind) {
 		try {
-			long handle = (long) AO_TEXTURE.invokeExact(ShadeBindings.ctx(), w, h, table ? 1 : 0);
+			long handle = (long) AO_TEXTURE.invokeExact(ShadeBindings.ctx(), w, h, kind);
 			if (handle == 0) throw new IllegalStateException("AO texture allocation failed");
 			return handle;
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}
 	}
-	static int ao(long enc, long pipeline, long target, long scene, long depth, long history, long pre, long data, long bake, long table,
-			long light, long previousLight, long filter, long filtered, long params, int size) {
+	static int ao(long enc, long pipeline, long target, long scene, long depth, long dhDepth, long history, long pre, long data, long bake, long table,
+			long light, long previousLight, long filter, long filtered,
+			long march, long marched, long smooth, long contact, long params, int size) {
 		try {
-			return (int) AO.invokeExact(enc, pipeline, target, scene, depth, history, pre, data, bake, table,
-				light, previousLight, filter, filtered, params, size);
+			return (int) AO.invokeExact(enc, pipeline, target, scene, depth, dhDepth, history, pre, data, bake, table,
+				light, previousLight, filter, filtered, march, marched, smooth, contact, params, size);
 		} catch (Throwable t) {
 			throw rethrow(t);
 		}

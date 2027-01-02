@@ -141,9 +141,8 @@ For reference on the same M4 MacBook Pro: **Iris + Complementary Reimagined (Ope
   experimental far terrain, `mcopt.lod`, turns it off) and **Shaders → Lighting → Improved lighting**. Turn on Shaders → Experimental → Experimental features
   and restart; it then has its own settings page there. It adds light reflected from loaded terrain and nearby emitters. Press K in a world
   to toggle it. The feature defaults to off. With it on, the game compiles the path tracer's shader pipelines for your Mac,
-  for every quality level, from the title screen on (a line at the top left shows the progress), and keeps them: in macOS's
-  shader cache and in a file in `mcopt-cache/ptgi` in the game folder (safe to delete; a few hundred MB, rebuilt after a mod,
-  GPU or macOS update). The first time, and once after such an update, that takes about 40 seconds on an M4 Pro; later
+  for every quality level, from the title screen on (a line at the top left shows the progress), and keeps them in macOS's
+  shader cache (rebuilt after a mod, GPU or macOS update). The first time, and once after such an update, that takes about 40 seconds on an M4 Pro; later
   launches take a few seconds. Enter a world sooner and a bar at the bottom of the screen shows the shaders being prepared;
   the world shows the normal lighting until traced light is ready. A shader that fails to build is reported in the log and on screen. It is still experimental: if you try it, please report what you see in an
   [issue](https://github.com/GaelQuinta/minecraft-metal-shaders/issues) with your Mac model, the path-tracing preset and a screenshot.
@@ -198,12 +197,15 @@ compatible with Sodium. There isn't one, and none is needed: **remove Sodium** (
 along with the mods that need it (Iris, Sodium Extra, Reese's Sodium Options...). Since 1.2, Metal Shaders draws the
 terrain itself.
 
-**Settings:** pause the game and press **Shaders...** (above the Resolution and Output buttons). Changes show at once behind
-the menu; the ones marked with `*` apply after restarting the game. **Reset page** / **Reset all** bring back the defaults.
+**Settings:** pause the game and press **Shaders...** (above the Resolution and Output buttons). Most changes preview behind
+the menu. **Back** keeps your draft across pages. **Apply** saves all pages and switches the preset, shadow resolution,
+water reflection quality and fast reflections together. The first use of a new shader variant can briefly pause rendering.
+**Cancel** or Escape on the main settings page discards all previews. **Reset page** and **Reset all** also wait for Apply
+before saving. Options marked `*`, the main Shaders switch and Experimental features still need a restart.
 The **Fabulous** graphics preset works too (since 1.2.2; before, it made the water invisible).
 **General → Shaders: On/Off** (since 1.2.1) turns the shaders off after a restart, so the game runs plain mcopt 0.3 (Metal
 without effects, more FPS); the pause menu keeps its **Shaders...** button to turn them back on.
-Everything you change is saved in `config/mcopt.properties` in your game folder (written on the first launch), where you can
+Applied settings are saved in `config/mcopt.properties` in your game folder (written on the first launch), where you can
 also edit it by hand:
 
 | Key | Values | Default |
@@ -217,7 +219,7 @@ also edit it by hand:
 
 For the most FPS: Video Settings → VSync off, Max Framerate unlimited. To see your FPS, press **F3**.
 
-**Distant Horizons** (optional): add Distant Horizons 3.3.4 or 3.4.x (3.4.0–3.4.1) for 26.3 and Fabric API to the mods folder. It runs on Metal
+**Distant Horizons** (optional): add Distant Horizons 3.3.4, 3.4.x (3.4.0–3.4.1) or 3.5.0 for 26.3 and Fabric API to the mods folder. It runs on Metal
 too, and its far terrain is lit by the same shaders (DH's own SSAO, anti-aliasing and fog are turned off while they run).
 Since **1.2.2**, **Shaders... → Performance → Distant Horizons** picks DH's distance and detail from presets tested with the
 shaders (DH's own / Performance 32 chunks / Balanced 64, the default / Quality 96 / Ultra 128 / Custom; on an M4 at 1080p with 8 normal
@@ -290,9 +292,11 @@ junto con los mods que lo necesitan (Iris, Sodium Extra, Reese's Sodium Options.
 
 **Ajustes:** pausa el juego y entra a **Shaders...**: unos 120 ajustes en 11 páginas (iluminación, sombras, color y cámara,
 atmósfera, rayos de sol, nubes, cielo de noche, agua, clima, Nether y End, rendimiento), en español e inglés según el idioma del
-juego. Casi todos se ven al momento; los marcados con `*` se aplican al reiniciar. Nubes: volumétricas, **cuadradas** (las de
+juego. Casi todos se ven al momento. Atrás conserva los cambios entre páginas. Aplicar guarda los cambios y activa el
+preset, la resolución de sombras y la calidad de los reflejos sin reiniciar. Cancelar descarta los cambios de todas las páginas.
+Los marcados con `*` se aplican al reiniciar. Nubes: volumétricas, **cuadradas** (las de
 Minecraft con volumen, luz y sombras), las normales del juego, o ninguna. **General → Shaders: Sí/No** (desde la 1.2.1) los apaga al reiniciar para usar mcopt 0.3 tal cual (más FPS); el botón **Shaders...** sigue en el menú de pausa para volver a prenderlos. Desde la 1.2.5 (aportes de LiamHuth): HDR de **escena completa** opcional (Shaders... → Color y cámara → Pantalla HDR → Modo HDR), iluminación **Natural** opcional (Iluminación → Modo de iluminación), brillo del haz del faro y salida 2160p para monitores 4K. La resolución de salida se cambia con el botón
-**"Salida"** del menú de pausa, y la interna con **"Resolución"** (desde la 1.2.4, en % de la salida: 85, 75, 67, 59 o 50 %, o Auto; también en **Shaders... → Rendimiento**). Compatible con Distant Horizons 3.3.4 o 3.4.x + Fabric API (opcional); desde la 1.2.2, en **Shaders... → Rendimiento → Distant Horizons** eliges presets de DH probados con los shaders (Rendimiento, Balanceado, Calidad, Ultra, Personalizado), y el agua lejana de DH siempre tiene los reflejos de los shaders. El preset gráfico **Fabulous** ya funciona (antes el agua se volvía invisible). Desde la 1.2.3, cuando estás alto (a la altura de las nubes o arriba de ellas), los bordes de las nubes ya no se ven a través de las lomas y los árboles que tienes enfrente; con DH, una nube detrás de una montaña lejana de DH, por debajo del horizonte, todavía puede verse encima de ella. Si con DH la mitad de
+**"Salida"** del menú de pausa, y la interna con **"Resolución"** (desde la 1.2.4, en % de la salida: 85, 75, 67, 59 o 50 %, o Auto; también en **Shaders... → Rendimiento**). Compatible con Distant Horizons 3.3.4, 3.4.x o 3.5.0 + Fabric API (opcional); desde la 1.2.2, en **Shaders... → Rendimiento → Distant Horizons** eliges presets de DH probados con los shaders (Rendimiento, Balanceado, Calidad, Ultra, Personalizado), y el agua lejana de DH siempre tiene los reflejos de los shaders. El preset gráfico **Fabulous** ya funciona (antes el agua se volvía invisible). Desde la 1.2.3, cuando estás alto (a la altura de las nubes o arriba de ellas), los bordes de las nubes ya no se ven a través de las lomas y los árboles que tienes enfrente; con DH, una nube detrás de una montaña lejana de DH, por debajo del horizonte, todavía puede verse encima de ella. Si con DH la mitad de
 abajo de la pantalla se ve oscura (versión 1.0-alpha): en `config/DistantHorizons.toml` pon `vanillaFadeMode = "NONE"` y
 reinicia el juego; desde la 1.0-alpha.2 el mod lo hace solo.
 

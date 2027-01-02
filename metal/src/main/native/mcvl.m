@@ -14,6 +14,9 @@
 // VL-resolution targets are private RenderTarget|ShaderRead RGBA16Float (compressible; lossy with -Dmcopt.shade.vl.lossy).
 // Manual retain/release (the dylib builds with -fno-objc-arc).
 #import "mcmetal.h"
+extern id<MTLTexture> mc_gi_cloud_shadow(void);
+extern id<MTLTexture> mc_shade_cloud_screen(void);
+extern id<MTLTexture> mc_shade_dummy(void);
 // Path-traced lighting (mcgishafts.h, GI-only): the march that reads the sun's visibility traced through the near scene, or nil.
 id<MTLTexture> mc_gipixel_vl_traced(int airFar, id<MTLRenderPipelineState> *pipeline, float traced[4]);
 
@@ -29,6 +32,9 @@ typedef struct {
 	int compositeHdr;
 	id<MTLComputePipelineState> canopy;
 	id<MTLComputePipelineState> shadeGridK;  // (godrays v3) the shade grid for the air mode (vl_shade_grid; HDR only, optional)
+	id<MTLComputePipelineState> froxelK; // the air's light by distance (vl_froxel, HDR only, optional)
+	id<MTLTexture> froxel[2];
+	int froxelCur, froxelRan;
 	id<MTLTexture> shadeGrid;                // its 3D R8 target (VL_GRID_X x Y x Z, vl.metal), made with the kernel
 	id<MTLTexture> raw, hist[2], sky[2]; // sky: R8 sky masks (march output, read by the next frame's crepuscular taps)
 	id<MTLTexture> lightT;               // fold: light (before exposure) + canopy mist transmittance, for ShadePost's final pass
@@ -39,7 +45,7 @@ typedef struct {
 	int histOnly;                        // (FT2.8) the fold wrote no light + T this frame (T = 1): mc_vl_outputs hands the history out
 	// (2026-11, VlParams.air8.z) the forest air dims the scene: the march's optical depth (R16F, its third target) and the fold's
 	// filtered one (ping-pong with hist: its history)
-	id<MTLTexture> od, odHist[2];
+	id<MTLTexture> od, odHist[2], odDiscard;
 	int odRan;                           // the fold kept an od history last frame (else air8.z goes negative: none to read)
 	int width, height, cur, lossy;
 	id<MTLBuffer> state;  // VlState: the canopy factor (GPU-written, read by the march)
@@ -147,6 +153,9 @@ VlState *mc_vl_new(Ctx *ctx, const char *source, int flags, char *err, int errCa
 			NSError *e3 = nil;
 			id<MTLFunction> g = [[lib newFunctionWithName:@"vl_shade_grid" constantValues:fc error:&e3] autorelease];
 			s->shadeGridK = g ? [ctx->device newComputePipelineStateWithFunction:g error:&e3] : nil;
+			id<MTLFunction> fk = [[lib newFunctionWithName:@"vl_froxel" constantValues:fc error:&e3] autorelease];
+			s->froxelK = fk ? [ctx->device newComputePipelineStateWithFunction:fk error:&e3] : nil;
+			if (!s->froxelK) fprintf(stderr, "[mcopt] vl_froxel: %s\n", e3 ? e3.localizedDescription.UTF8String : "missing");
 			if (s->shadeGridK) {
 				MTLTextureDescriptor *td = [MTLTextureDescriptor new];
 				td.textureType = MTLTextureType3D;
@@ -193,6 +202,9 @@ void mc_vl_free(VlState *s) {
 	[s->canopy release];
 	[s->shadeGridK release];
 	[s->shadeGrid release];
+	[s->froxelK release];
+	[s->froxel[0] release];
+	[s->froxel[1] release];
 	[s->raw release];
 	[s->lightT release];
 	[s->veil[0] release];
@@ -201,6 +213,7 @@ void mc_vl_free(VlState *s) {
 	[s->hist[1] release];
 	[s->sky[0] release];
 	[s->sky[1] release];
+	[s->odDiscard release];
 	[s->od release];
 	[s->odHist[0] release];
 	[s->odHist[1] release];
@@ -356,8 +369,9 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			s->veil[0] = s->veil[1] = nil;
 			[s->lightR release];
 			s->lightR = nil;
+			[s->odDiscard release];
 			[s->od release];
-			s->od = nil;
+			s->odDiscard = s->od = nil;
 			[s->odHist[0] release];
 			[s->odHist[1] release];
 			s->odHist[0] = s->odHist[1] = nil;
@@ -393,10 +407,28 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 			s->odHist[1] = target(dev, MTLPixelFormatR16Float, vlWidth, vlHeight, 0, @"mcopt shade: VL scene dimming od history B");
 			s->odRan = 0;
 		}
-		int dim = dimWant && s->od && s->odHist[0];
+		if (dimWant && (!s->od || !s->odHist[0] || !s->odHist[1])) {
+			snprintf(err, errCap, "VL: OD textures unavailable");
+			return -1;
+		}
+		int dim = dimWant;
+		// The march and fold always write color(2). Share a discard-only target until OD is first needed.
+		if ((!s->od || (fold && (!s->odHist[0] || !s->odHist[1]))) && !s->odDiscard) {
+			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+				width:vlWidth height:vlHeight mipmapped:NO];
+			td.usage = MTLTextureUsageRenderTarget;
+			td.storageMode = [dev supportsFamily:MTLGPUFamilyApple1] ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+			s->odDiscard = [dev newTextureWithDescriptor:td];
+			if (!s->odDiscard) {
+				snprintf(err, errCap, "VL: OD discard target unavailable");
+				return -1;
+			}
+		}
 		// (FT2.8, audit idx 6) the canopy factor (1 threadgroup, writes the state buffer) and the shade grid (writes the grid
 		// texture) are independent: one concurrent encoder, so the tiny canopy group overlaps the grid's instead of a pass of its own
-		if ((flags & 1) || runGrid) {
+		int froxelOn = air && s->froxelK && paramBytes >= 132 * 4 && (((int) (local[131] + 0.5f)) & 8);
+		if (!froxelOn && paramBytes >= 132 * 4) local[131] = (float) (((int) (local[131] + 0.5f)) & ~8); // no froxels: the march does it all
+		if ((flags & 1) || runGrid || froxelOn) {
 			id<MTLComputeCommandEncoder> c = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 			c.label = runGrid ? @"mcopt shade: VL canopy + shade grid" : @"mcopt shade: VL canopy";
 			mc_shade_bind_compute(c);
@@ -413,7 +445,39 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 				int all = paramBytes >= 112 * 4 && local[111] < 0.0f;
 				[c dispatchThreadgroups:MTLSizeMake(64 / 8, 32 / 8, all ? 64 : 64 / 8) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
 			}
+			if (froxelOn) {
+				const int fw = 240, fh = 136, fd = 64;
+				if (!s->froxel[0]) {
+					MTLTextureDescriptor *td = [[MTLTextureDescriptor new] autorelease];
+					td.textureType = MTLTextureType3D;
+					td.pixelFormat = MTLPixelFormatRGBA16Float;
+					td.width = fw; td.height = fh; td.depth = fd;
+					td.storageMode = MTLStorageModePrivate;
+					td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+					for (int i = 0; i < 2; i++) { s->froxel[i] = [dev newTextureWithDescriptor:td]; s->froxel[i].label = @"mcopt shade: VL froxels"; }
+					s->froxelRan = 0;
+				}
+				float keep = local[37];
+				if (!s->froxelRan) local[37] = 1.0f;
+				int to = 1 - s->froxelCur;
+				[c memoryBarrierWithScope:MTLBarrierScopeTextures | MTLBarrierScopeBuffers];
+				[c setBytes:params length:paramBytes atIndex:0];
+				[c setBuffer:s->state offset:0 atIndex:1];
+				[c setComputePipelineState:s->froxelK];
+				[c setTexture:s->froxel[to] atIndex:0];
+				[c setTexture:s->froxel[s->froxelCur] atIndex:1];
+				[c setTexture:s->shadeGrid atIndex:2];
+				[c setTexture:mc_gi_cloud_shadow() ?: mc_shade_dummy() atIndex:3]; // (no clouds: bound, not read)
+				[c setTexture:mc_shade_cloud_screen() ?: mc_shade_dummy() atIndex:4];
+				[c dispatchThreads:MTLSizeMake(s->froxel[to].width, s->froxel[to].height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+				local[37] = keep;
+				s->froxelCur = to;
+			}
 			[c endEncoding];
+		}
+		s->froxelRan = froxelOn;
+		if ((flags & 32) && s->froxel[0]) { // the key is off: their 33 MB too (a frame in flight holds its own reference)
+			for (int i = 0; i < 2; i++) { [s->froxel[i] release]; s->froxel[i] = nil; }
 		}
 		int next = 1 - s->cur;
 		id<MTLCounterSampleBuffer> times = nil;
@@ -436,7 +500,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 		id<MTLRenderPipelineState> tracedMarch = nil;
 		id<MTLTexture> traced = s->marchAirFar && paramBytes == 132 * 4 ? mc_gipixel_vl_traced(useAirFar, &tracedMarch, local + 132) : nil;
 		pass(cb, s->raw, s->sky[next], MTLLoadActionDontCare, traced ? tracedMarch : useAirFar ? s->marchAirFar : s->march, @"mcopt shade: VL march", params, traced ? paramBytes + 16 : paramBytes, s->state, depth, s->sky[s->cur],
-			times, base, liveW, liveH, s->shadeGrid, s->od, dim, traced, nil);
+			times, base, liveW, liveH, s->shadeGrid, s->od ?: s->odDiscard, dim, traced, nil);
 		if (fold) {
 			// M2 fold: no full-resolution pass here; ShadePost's final pass upsamples lightT (mc_vl_outputs)
 			int hp = s->veilBlurV && paramBytes >= 80 * 4 && local[79] > 0.5f;
@@ -465,7 +529,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 				// (2026-11) no od history kept last frame (dim just came on, a resize): air8.z negative, the fold uses this frame's od
 				if (dim && !s->odRan && local[126] > 0.0f) local[126] = -local[126];
 				pass(cb, s->hist[next], s->lightT, MTLLoadActionDontCare, s->temporalFold, @"mcopt shade: VL temporal", params, paramBytes, s->state,
-					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next], dim, s->od, s->odHist[s->cur]);
+					s->raw, s->hist[s->cur], times, base + 2, liveW, liveH, s->veil[0], s->odHist[next] ?: s->odDiscard, dim, s->od, s->odHist[s->cur]);
 			}
 			s->odRan = dim && !s->histOnly;
 			if (hp) {
@@ -502,6 +566,7 @@ int mc_vl_render(Enc *enc, VlState *s, id<MTLTexture> color, id<MTLTexture> dept
 void mc_vl_outputs(VlState *s, uint64_t *out) {
 	out[0] = (uint64_t) (s->histOnly ? s->hist[s->cur] : s->radialRan ? s->lightR : s->lightT);
 	out[1] = (uint64_t) s->hist[s->cur];
+	out[2] = (uint64_t) (s->froxelRan ? s->froxel[s->froxelCur] : nil);
 }
 
 // The canopy factor the GPU wrote (smoothed, raw shadowed fraction) as of the last completed frame, for logs and tests.

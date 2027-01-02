@@ -35,7 +35,8 @@ makes a quick-to-read copy).
 
 ```
 mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS" --mods <jar> [--mods <jar> ...] [--jvm "<extra jvm args>"]
-            [--label <name>] [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none] [--timeout-min N]
+            [--label <name>] [--scenes all|perf|shots] [--seconds N] [--shaderpack <zip>|none]
+            [--resourcepack <zip|dir>|none] [--timeout-min N]
             [--display builtin|main|keep|<name>] [--fullscreen|--windowed] [--window WxH]
             [--env KEY=VAL] [--no-gpu-times] [--fresh-world] [--wait-user-min N] [--direct]
 ```
@@ -49,6 +50,7 @@ mcbench-run --instance "mcopt DEV"|"mcopt DEV-IRIS" --mods <jar> [--mods <jar> .
 | `--scenes` | `all` | `perf` (spin + flight), `shots` (5 screenshots), `all` (perf first, then shots). |
 | `--seconds` | 20 | Length of **each** perf segment (spin, then flight). |
 | `--shaderpack` | untouched | Copies the zip into `shaderpacks/` and writes `config/iris.properties` (enabled). `none` disables shaders. |
+| `--resourcepack` | untouched | Copies the pack (a zip or a folder) into `resourcepacks/` and enables it over vanilla in `options.txt` (`resourcePacks`; `incompatibleResourcePacks` is cleared: listing a compatible pack there makes the game drop it from the list and leave it unselected for that launch). A pack the game finds incompatible is dropped. `none` = vanilla only. Use it for labPBR packs (`mcopt.shade.pbr`). The pack stays enabled for later runs of the instance until another `--resourcepack`. |
 | `--timeout-min` | 15 | Kill the game after this; the in-game watchdog fires 30 s earlier and writes `error.txt`. |
 | `--display` | `builtin` | Where the game ends up: the built-in Retina panel, `main` (macOS main display), `keep`, or a display-name substring (e.g. `XZ3020`). |
 | `--fullscreen` / `--windowed` | fullscreen | Fullscreen on the target display (exclusive mode; built-in = 1512x982@120 = **3024x1964** framebuffer). |
@@ -270,6 +272,15 @@ Created by `bin/mcbench-setup-instances` in `~/Library/Application Support/Prism
 Prism instance ID = name). Same `mmc-pack.json` as "mcopt Metal 26.3" (MC 26.3, Fabric 0.19.5, intermediary 26.3,
 LWJGL 3.4.3), same Java (Prism's java-runtime-epsilon, 25.0.1), `AutomaticJava=true`, 6 GB heap, Prism console off.
 
+**Without Prism** (a Mac with only the official launcher, e.g. no `bench/instances-backup`): `bin/mcbench-setup-official`
+creates **mcopt DEV** at the same path from the official launcher's installed 26.3 and Fabric loader (install Fabric for
+26.3 with the Fabric installer first). It reads the launcher's `versions/`, `libraries/`, `runtime/` and `assets/` only
+(assets through symlinks in the instance's own `assets/`, so the game never writes there; never its saves, options or
+mods), writes the bench `options.txt`, `config/mcopt.properties` (`profile=indie`), a minimal `instance.cfg`, and
+`.mcbench/mcopt DEV.direct-template` + `.direct-meta.json` (Java, JVM args, classpath; asset index and dir) for `--direct`
+runs, the only kind such an instance has. Mods come with `--mods` (mcopt's own renderer needs no Sodium). Run results,
+the runner's state and downloaded packs (`bench/packs/`) are git-ignored (`bench/.gitignore`).
+
 - **mcopt DEV** — Metal. Default mods: upstream mcopt 0.2.0-alpha.3 + Sodium 0.9.3-alpha.1 (runner usually replaces them).
 - **mcopt DEV-DH** (FT0, opt-in: `bin/mcbench-setup-instances --only "mcopt DEV-DH"`) — Metal + Distant Horizons
   3.3.4-26.3 + Fabric API 0.161.0+26.3 (unmodified Modrinth jars, sha512-checked, in `work/packs/dh/`). Its
@@ -305,6 +316,10 @@ panel = 1920x1080 framebuffer (the user's external XZ3020 1920x1080@144 monitor 
   so e.g. `-Dmcopt.rec=<project>/notes/x.mp4` breaks the launch ("game exited without results.json", `jvm-args.txt` shows
   the path cut at the spaces). Write such files to a path without spaces (the session scratchpad, `/tmp`) and copy them
   into the project afterwards (`notes/bob-2026-10-08/bob2.sh`).
+- **The mouse stays free (2026-12-08):** while mcbench runs, the game never grabs or warps the OS cursor (mixins `MouseFreeMixin`,
+  `MouseHandlerMixin`): the pointer can leave the game's display during a run, and its moves, clicks and scrolls never reach the
+  game (no camera turn, no click on an entity). `--jvm "-Dmcbench.grabMouse=true"` brings vanilla's grab back. The keyboard still
+  goes to the game while it has focus (stray keys, 8e).
 - **Never launch Minecraft any other way** than `mcbench-run`; never touch the user's instances. The script refuses
   other instance names and waits while the user plays.
 - **Prism caches instance.cfg while it runs** and splits `JvmArgs` on spaces. So per-run args go through

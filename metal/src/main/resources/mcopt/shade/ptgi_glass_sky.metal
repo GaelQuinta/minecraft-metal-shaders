@@ -52,7 +52,7 @@ fragment float4 gi_glass_sky_fs(GiGlassSkyVertex in [[stage_in]], float4 texel [
 #if defined(MCOPT_HDR) && defined(SHADE_SSR_PREV)
 	prevExposure = L.ssr.x > 0.5 ? g.exposure.z : 0.0;
 #endif
-	float3 sky = shadeWaterSkyRefl(rs, rs, eye + v * distance, prevExposure, f, &L, &R, lut, lutS, depth, R.prevScene);
+	float3 sky = shadeWaterSkyRefl(rs, rs, eye + v * distance, g.exposure.x, prevExposure, f, &L, &R, lut, lutS, depth, R.prevScene);
 	float m = 1.0 - saturate(dot(-v, n)), m2 = m * m;
 	float fresnel = 0.04 + 0.96 * m2 * m2 * m;
 	float3 glint = f.sunColor.rgb * min(shadeGgxSpec(n, v, f.lightDirWorld.xyz, 0.03), 40.0)

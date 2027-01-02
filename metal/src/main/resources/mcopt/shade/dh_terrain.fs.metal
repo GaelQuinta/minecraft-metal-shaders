@@ -90,6 +90,52 @@ static inline float2 dhWaterSwellMask(float2 s, float3 v, float k) {
 	return s + vh * (max(al, -k * (-v.y) * rsqrt(max(1.0 - v.y * v.y, 1e-6))) - al);
 }
 
+#ifdef SHADE_WATER_STARS // (ShadeDh.STARS: the far sea's variant while there are stars and their share is below 100)
+// (mcopt.shade.water.starRefl) water.metal shadeWaterStarKeep for the far sea (that library is not in this one): the stars' share of
+// the mirrored screen sky, packed above bit 7 of ShadeLook user1.y (ShadeLook.java). The star is the sky's own catalogue toward
+// rf (shade_m2.metal shadeStarsSeen), its spots twice as wide: the far sea's image of a star, softened by the TAA and spread by the
+// swell, is wider than the near water's. The moon's disc is already left out of scr here.
+// The flat sea's star (mcopt.shade.water.starReflFixed), as water.metal shadeWaterStarFlat: the star in last frame's image toward
+// rflat, the mirror direction of a sea with no swell. The swell's own image of a star is a column of dashes, one per wave, that
+// changes with every step of the camera; this one is a point that stays where the sky is. The caller reads sF at uvF and
+// compares both with shadeStarGate first; here, each must also stand above last frame's image 4 px to either side.
+// The one call the stars make in dhWaterReflection: the swell's image cut (cut: scr past the gate) and the flat sea's star
+// (flat: sF past the gate), returned in star. One call and not two: a second call site in this stage slowed every far pixel,
+// star or not (+0.19 ms over a far sea at 4K, the call taken by one pixel in a thousand; docs/dev/WATER.md).
+static __attribute__((noinline)) float3 dhWaterStar(float3 scr, float2 uvp, float3 rf, float keep, bool cut, float3 sF, float2 uvF, float3 rflat,
+                                                    float keepFlat, bool flat, texture2d<half> lut, sampler lutS, texture2d<half> prev,
+                                                    texture2d<half> prevDepth, float prevExposure, constant ShadeFrame &f, constant ShadeLook &L,
+                                                    thread float3 &star) {
+	// one body for both, run once or twice: two copies of it made this stage slower for every far pixel
+	constexpr sampler lin(filter::linear, address::clamp_to_edge, coord::normalized);
+	float night = smoothstep(0.10, 0.22, -f.sunDirWorld.w);
+	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
+	float2 px = float2(4.0 / float(prev.get_width()), 0.0);
+	for (int i = cut ? 0 : 1, n = flat ? 2 : 1; i < n; i++) {
+		bool fl = i == 1;
+		float3 c = fl ? sF : scr, d = fl ? rflat : rf;
+		float2 uv = fl ? uvF : uvp;
+		float side = max(shadeLuma(float3(prev.sample(lin, saturate(uv + px), level(0.0)).rgb)),
+		                 shadeLuma(float3(prev.sample(lin, saturate(uv - px), level(0.0)).rgb))) / prevExposure;
+		if (shadeLuma(c) <= side * 1.15) continue;
+		float4 atmo = shadeSkyLookupRGBA(d, lut, lutS, f);
+		float3 st = min(max(c - atmo.rgb, 0.0), shadeStarsSeen(d, f, L, atmo.a, pixelAngle, fl ? 1.6 : 2.0));
+		if (fl) {
+			// the sky was there (or a LOD, which the depth does not hold: darker than the sky at night, nothing above the LUT)
+			constexpr sampler nearestClamp(filter::nearest, address::clamp_to_edge, coord::normalized);
+			half4 dz = prevDepth.gather(nearestClamp, uvF);
+			float far = smoothstep(400.0, 600.0, float(min(min(dz.x, dz.y), min(dz.z, dz.w))));
+			float2 edge = saturate(min(uvF, 1.0 - uvF) * 8.0);
+			float rm = L.sunGeom.z;
+			star = st * (keepFlat * night * far * edge.x * edge.y * (1.0 - smoothstep(cos(rm * 4.0), cos(rm * 2.0), dot(rflat, f.moonDirWorld.xyz))));
+		} else {
+			scr -= st * (1.0 - mix(1.0, keep, night));
+		}
+	}
+	return scr;
+}
+#endif
+
 // RGB is the reflected radiance times Fresnel plus glint. Alpha is Fresnel, used to attenuate the body.
 static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half sky, half shadow, constant ShadeFrame &sf,
 	constant ShadeLook &sl, constant ShadeGpu &sg, constant ShadeResources &sr, texture2d<half> skyLut, sampler skyLutSmplr) {
@@ -125,6 +171,15 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 	// (FT2.8, audit idx 115) the screen-space part first; the sky LUT and the clouds' dome only where it doesn't cover it all
 	float3 scr = float3(0.0);
 	float wS = 0.0;
+	// (mcopt.shade.water.starRefl / .starReflFixed) the stars' share, and whether they are drawn once, where a flat sea mirrors them
+#ifdef SHADE_WATER_STARS
+	uint q = (uint(sl.user1.y) >> 8) & 255u;
+	bool starFixed = q != 0u && ((int(sl.user1.y) >> 16) & 1) != 0;
+	float3 starFlat = float3(0.0), sF = float3(0.0);
+	float2 uvS = float2(0.0), uvF = float2(0.0);
+	float keepS = 1.0, frF = 0.0;
+	bool cutS = false, flatS = false;
+#endif
 	// w3 (Gael: the far sea's reflections looked low quality, a flat colour): where the flat mirror direction is on
 	// screen, the rendered sky there (last frame's HDR image, as the near water's shadeWaterSkyRefl does): the clouds at
 	// full resolution, the sunset's colours, the far islands (LODs are not in the depth: they count as sky). Anything the
@@ -152,22 +207,67 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 			wgt *= 1.0 - smoothstep(cos(4.0 * sl.sunGeom.z), cos(1.5 * sl.sunGeom.z), dot(rf, sf.moonDirWorld.xyz));
 			if (wgt > 0.0) {
 				scr = float3(sr.prevScene.sample(lin, uvp).rgb) / max(sg.exposure.z, 1e-6);
+#ifdef SHADE_WATER_STARS
+				if (q != 0u) {
+					bool soft = q >= 101u;
+					float keep = float(soft ? q - 101u : q) * 0.01;
+					// soft: the swell's tilt of the mirror (and, far out, the slope it no longer resolves) spreads a star
+					if (starFixed) keep = 0.0;
+					else if (soft) {
+						float3 rsS = reflect(v, ns);
+						rsS.y = abs(rsS.y);
+						float sp2 = (length_squared(rsS - rf) + 4.0 * lost) / (0.06 * 0.06);
+						keep /= 1.0 + sp2;
+					}
+					cutS = keep < 1.0 && sf.sunDirWorld.w < -0.10 && shadeLuma(scr) > shadeStarGate(sf); // (night only)
+					keepS = keep;
+					uvS = uvp;
+				}
+#endif
 				wS = wgt;
 			}
 		}
 	}
+#ifdef SHADE_WATER_STARS
+	if (starFixed && sf.sunDirWorld.w < -0.10 && sl.ssr.x > 0.5 && sl.ssr.y > 0.5 && (int(sl.user1.y) & 1) != 0) {
+		// the flat sea's own Fresnel: the swell's would make the star wink as each wave passes under it. No read where the
+		// mirror returns too little of a star to show (as water.metal)
+		float mF = 1.0 - saturate(max(-v.y, 0.02));
+		float frS = min((0.0204 + 0.9796 * mF * mF * mF * mF * mF) * sl.user1.x, 1.0);
+		float show = frS * (float(q >= 101u ? q - 101u : q) * 0.01) * 80.0 - 1.0;
+		if (show > 0.0) {
+			float3 rflat = normalize(float3(v.x, max(-v.y, 0.01), v.z));
+			float4 pf = sl.prevViewProjNoJitter * float4(rflat, 0.0);
+			uvF = pf.xy / max(pf.w, 1e-4) * 0.5 + 0.5;
+			if (pf.w > 1e-4 && all(uvF > 0.0) && all(uvF < 1.0)) {
+				constexpr sampler linF(filter::linear, address::clamp_to_edge, coord::normalized);
+				sF = float3(sr.prevScene.sample(linF, uvF, level(0.0)).rgb) / max(sg.exposure.z, 1e-6);
+				// twice the cut's gate: a star's core, not its skirt (see docs/dev/WATER.md for what the skirt cost)
+				flatS = shadeLuma(sF) > 2.0 * shadeStarGate(sf);
+				frF = frS * open * saturate(show);
+			}
+		}
+	}
+	if (cutS || flatS) {
+		scr = dhWaterStar(scr, uvS, rf, keepS, cutS, sF, uvF, normalize(float3(v.x, max(-v.y, 0.01), v.z)), float(q >= 101u ? q - 101u : q) * 0.01, flatS,
+			skyLut, skyLutSmplr, sr.prevScene, sr.prevDepth, max(sg.exposure.z, 1e-6), sf, sl, starFlat);
+		starFlat *= frF;
+	}
+#endif
 	float3 refl = scr;
 	if (wS < 1.0) {
 		float3 rs = reflect(v, ns);
 		rs.y = abs(rs.y);
 		float3 r = normalize(mix(rs, rf, 0.6));
-		float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf);
+		float3 skyR = shadeSkyLookup(r, skyLut, skyLutSmplr, sf) * shadeNightDepth(r, sf, sl); // (night depth: as the sky drawn)
 #ifdef SHADE_WATER_EDGE_REFL
 		float4 cd = shadeCloudsDome(rf, sl, sr.cloudDome);
 #else
 		float4 cd = shadeCloudsDome(r, sl, sr.cloudDome);
 #endif
-		refl = mix(skyR * cd.a + cd.rgb, scr, wS);
+		skyR = skyR * cd.a + cd.rgb;
+		if (sl.waterSky.y > 0.5) skyR = shadeForeignSky(r, sf, sl, sg.exposure.x); // (issue #216) another mod's sky, as the near water
+		refl = mix(skyR, scr, wS);
 	}
 	refl *= open;
 	float3 glint = 0.0;
@@ -188,7 +288,27 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 		float spec = a2 / (dd * dd) * vis * nl * (0.0204 + 0.9796 * mh * mh * mh * mh * mh);
 		glint = sf.sunColor.rgb * min(spec, 60.0) * (mask * shadeGlintClouds(l, sl, sr.cloudDome));
 	}
+#ifdef SHADE_WATER_STARS
+	return float4(refl * fr + glint + starFlat, fr);
+#else
 	return float4(refl * fr + glint, fr);
+#endif
+}
+#endif
+
+#ifdef SHADE_DH_BLOCKS
+// The class of the block (DhBlocks.java), in the bits of DH's material.
+#define SHADE_DH_KIND_PLANT 1u
+#define SHADE_DH_KIND_WARM 2u
+#define SHADE_DH_KIND_COOL 3u
+
+// Lamps glow as in the chunks (terrain_own.metal): most of the light they get goes, their own takes its place. A far
+// face is close to its texture's mean, where the hot texels the chunks look for are gone, so a lamp takes the mean of their glow
+// over its texture (glowstone, shroomlight, redstone lamp, ochre froglight; sea lantern): docs/dev/DH.md.
+static float3 dhGlow(float3 lit, half3 srgb, uint kind, bool netherLit, constant ShadeLook &L) {
+	float3 lin = float3(shadeToLinear(srgb));
+	if (kind == SHADE_DH_KIND_COOL) return shadeEmLook(L, SHADE_EM_TINT) ? lit * 0.36 + shadeCoolGlow(lin, 1.25) * L.user0.w : lit;
+	return lit * (shadeEmLook(L, SHADE_EM_WARM) ? 0.76 : 1.0) + lin * float3(1.25, 1.25, 0.7) * ((netherLit ? 1.25 : 1.0) * L.user0.w);
 }
 #endif
 
@@ -199,7 +319,11 @@ static float4 dhWaterReflection(float3 p, float3 v, float d, float4 pdxz, half s
 // rounding. A second shadeLit2 call slowed every DH pixel even with the key off (16.8 -> 10.9 ms a frame at a shore
 // over DH land, M1 Max, 2560x1440 at 0.8, docs/dev/DH.md).
 static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, constant ShadeFrame &f, constant ShadeLook &L,
+#ifdef SHADE_AO
+		float look2Near, ShadeAoLight aoLight) {
+#else
 		float look2Near) {
+#endif
 	bool v2 = shadeFeature(L, SHADE_FEATURE_LIGHT_V2);
 	float3 Ld = f.lightDirWorld.xyz;
 	half nlUp = half(Ld.y), nlBlade = half(float(0.707h) * (Ld.x + Ld.z));
@@ -234,6 +358,16 @@ static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, c
 		ambient *= half3(0.35h, 0.62h, 0.8h);
 		fill *= half3(0.3h, 0.55h, 0.7h);
 	}
+#ifdef SHADE_AO
+	// The ground already includes the attenuated torch. Only the blade's ambient and fill deltas need AO.
+	ambient *= aoLight.visibility;
+	fill *= aoLight.visibility;
+#ifdef SHADE_SSGI
+	// Both normals receive the same bounce RGB. Only the unreplaced share of warm fill differs.
+	half hit = aoLight.bounceLight.a;
+	fill *= 1.0h - min(min(half(L.dimTint.x), 1.0h) * hit, 0.95h);
+#endif
+#endif
 	float3 lit = ground + float3(albedo) * float3(direct + ambient + fill);
 	if (v2) {
 		// The up face's factor is 1. Thin blades skip the look's extra side darkening.
@@ -245,7 +379,20 @@ static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, c
 	return max(lit, float3(0.0));
 }
 
-fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
+#ifdef SHADE_AO
+// The existing depth test and discards select the visible opaque fragment. Store its linear
+// depth in the same units as the AO history, without touching DH's colour, alpha or D32.
+struct DhResult {
+	float4 color [[color(0)]];
+	float z [[color(1)]];
+};
+#define DH_RESULT(c) DhResult{c, viewZ}
+#else
+#define DhResult float4
+#define DH_RESULT(c) c
+#endif
+
+fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SLOT_fragUniformBlock)]],
                       texture2d<float> atlas [[texture(MCOPT_SLOT_uBlockAtlas)]], sampler atlasSmplr [[sampler(MCOPT_SLOT_uBlockAtlas)]],
                       constant ShadeFrame &sf [[buffer(16)]], constant ShadeLook &sl [[buffer(17)]], constant ShadeGpu &sg [[buffer(18)]],
                       constant ShadeResources &sr [[buffer(19)]], texture2d<half> skyLut [[texture(17)]], sampler skyLutSmplr [[sampler(13)]],
@@ -264,6 +411,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	half2 light = half2(half(l >> 4), half(l & 15u)) / 15.0h; // x block light, y sky light, 0..1
 #endif
 	float3 p = in.p;
+#ifdef SHADE_AO
+	float viewZ = (sf.viewProj * float4(p, 1.0)).w;
+#endif
 	float d = length(p);
 	// the tile's mip gradients, before any discard (the whole 2x2 quad takes part), as at native resolution under TAAU
 	// (cameraBlock.w: the render scale, mip bias log2(scale), like Sodium's terrain)
@@ -285,6 +435,7 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 	// albedo: the block's colour, with the tile's detail around it (the tile stores the texture relative to its mean,
 	// 0.5 = the mean: x2), weighed by the tile's alpha
 	half3 srgb = in.color.rgb;
+	half opacity = in.color.a;
 	if (tile != 0u) {
 		float2 cellOrigin = float2(float(tile & 255u), float(tile >> 8)) * 16.0;
 		float2 asz = float2(atlas.get_width(), atlas.get_height());
@@ -297,6 +448,10 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #endif
 		float4 t = atlas.sample(atlasSmplr, (cellOrigin + tuv * 16.0) / asz, gradient2d(tdx / asz, tdy / asz));
 		srgb = mix(srgb, saturate(srgb * half3(t.rgb) * 2.0h), half(t.a));
+#if defined(SHADE_DH_35) && defined(SHADE_DH_TRANSLUCENT)
+		// (DH 3.5) glass has its texture's own opacity: a solid frame around a clear pane. Water keeps DH's, which its body needs.
+		if (opacity < 0.998h && (in.pk >> 28) != 12u) opacity = half(t.a);
+#endif
 	}
 	// not lit by the shade model (Nether / End without the dims module's light, the setup fallback's vanilla frames): the
 	// game's lightmap, as DH draws it, and the game's fog colour over the environmental range
@@ -304,24 +459,29 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// the game's lightmap at those levels (u = block light, v = sky light, texel centres), as DH draws it
 		float3 v = float3(srgb) * lightMap.sample(lightMapSmplr, (float2(light) * 15.0 + 0.5) / 16.0, level(0.0)).rgb;
 		float fa = saturate((d - sf.fogRange.x) / max(sf.fogRange.y - sf.fogRange.x, 1.0)) * sf.fogColor.a;
-		return float4(mix(v, sf.fogColor.rgb, fa), in.color.a);
+		return DH_RESULT(float4(mix(v, sf.fogColor.rgb, fa), opacity));
 	}
 	half3 n = dhNormal(face);
 	half block = light.x, sky = light.y;
 	half3 albedo = shadeToLinear(srgb);
 	uint mat = in.pk >> 28; // DH material (dh_terrain.vs)
-	if (shadeDh(sl, SHADE_DH_FACES)) return float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0);
+#ifdef SHADE_DH_BLOCKS
+	bool glows = (mat == SHADE_DH_KIND_WARM || mat == SHADE_DH_KIND_COOL) && shadeDh(sl, SHADE_DH_GLOW) && sl.user0.w > 0.0;
+	if (shadeDh(sl, SHADE_DH_COVERAGE) && shadeDh(sl, SHADE_DH_FACES))
+		return DH_RESULT(mat == 0u ? float4(0.25, 0.25, 0.25, 1.0) : float4(mat == SHADE_DH_KIND_WARM, mat == SHADE_DH_KIND_PLANT || mat == SHADE_DH_KIND_WARM, mat >= SHADE_DH_KIND_COOL, 1.0));
+#endif
+	if (shadeDh(sl, SHADE_DH_FACES)) return DH_RESULT(float4(0.05, face == 1u ? 0.8 : 0.05, 0.85, 1.0));
 	if (shadeDh(sl, SHADE_DH_COVERAGE)) {
 #ifdef SHADE_DH_TRANSLUCENT
-		return float4(0.0, 0.9, 0.9, 1.0);
+		return DH_RESULT(float4(0.0, 0.9, 0.9, 1.0));
 #else
-		return float4(0.9, 0.0, 0.9, 1.0);
+		return DH_RESULT(float4(0.9, 0.0, 0.9, 1.0));
 #endif
 	}
 	bool overworld = sf.flags.x == SHADE_DIM_OVERWORLD;
 	float ex = max(sg.exposure.x, 1e-6);
 	float3 radiance;
-	half outAlpha = in.color.a;
+	half outAlpha = opacity;
 	// In direct mode the far fade only asks whether alpha is positive. Between DH's opaque and
 	// translucent draws use codes 1..254 for bed heights -64..189, keeping 0 for empty pixels.
 	bool useBed = shadeDh(sl, SHADE_DH_ABSORPTION) && sl.waterShadow.y > 0.5 && overworld && sf.flags.y == 0;
@@ -335,6 +495,9 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 		// Nether / End with the dims module: the dimension's own light (shade_dims.metal), as Sodium's terrain without sky light
 		radiance = shadeLit2(albedo, n, half(0.0), block, half(0.0), false, false, sf, sl, shadeLook2Near(p, sl), p);
 		radiance += shadeLitDimsExtra(albedo, n, half(1.0), false, false, p, sf, sl);
+#ifdef SHADE_DH_BLOCKS
+		if (glows) radiance = dhGlow(radiance, srgb, mat, sf.flags.x == SHADE_DIM_NETHER, sl);
+#endif
 	} else {
 #ifdef SHADE_DH_TRANSLUCENT
 		bool water = face == 1u && (in.pk >> 28) == 12u; // DH material, not alpha: glass and ice also have translucent tops
@@ -378,20 +541,45 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #endif
 		// Water uses the same white receiver as terrain_own.metal; absorption supplies its colour below.
 		half3 receiver = water ? half3(1.0h) : albedo;
+#ifdef SHADE_AO
+		ShadeAoLight aoLight = shadeAoLight(p, sf, sl, sr, viewZ);
+#ifndef SHADE_DH_TRANSLUCENT
+		shadow *= aoLight.contact; // the surfaces it marched include the LODs: no step at the chunks' edge
+#endif
+		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), p,
+			0.0h, false, aoLight.visibility, aoLight.blockVisibility
+#ifdef SHADE_SSGI
+			, aoLight.bounceLight
+#endif
+			);
+#else
 		radiance = shadeLit2(receiver, n, sky, block, shadow, false, false, sf, sl, shadeLook2Near(p, sl), water ? float3(0.0) : p);
+#endif
 #ifndef SHADE_DH_TRANSLUCENT
 		// DH folds short grass into the colour of the block under it. Those tops arrive as UNKNOWN (0)
 		// alongside bare GRASS (13). Use the crossed plant's light in the middle of each such green cell.
 		// The footprint softens the square edges and fades back to the tile mean in the distance.
+#ifdef SHADE_DH_BLOCKS
+		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == SHADE_DH_KIND_PLANT && d < 360.0) {
+			const half green = 1.0h; // the block says so: dry grass and flowers too
+#else
 		if (shadeDh(sl, SHADE_DH_GRASS) && face == 1u && mat == 0u && d < 360.0) {
 			half green = smoothstep(0.0h, 0.065h, in.color.g - max(in.color.r, in.color.b));
+#endif
 			if (green > 0.0h) {
 				float2 q = fract(in.cell) - 0.5;
 				float cover = (1.16 - smoothstep(0.13, 0.37, dot(q, q))) * (1.0 - smoothstep(190.0, 360.0, d));
+#ifdef SHADE_AO
+				float3 grass = dhGrassLight(radiance, albedo, sky, shadow, sf, sl, shadeLook2Near(p, sl), aoLight);
+#else
 				float3 grass = dhGrassLight(radiance, albedo, sky, shadow, sf, sl, shadeLook2Near(p, sl));
+#endif
 				radiance = mix(radiance, grass * 0.88, saturate(cover * float(green)));
 			}
 		}
+#endif
+#ifdef SHADE_DH_BLOCKS
+		if (glows) radiance = dhGlow(radiance, srgb, mat, false, sl);
 #endif
 		// (FT2.7, audit idx 74) a lightning flash lights the LODs like the terrain (shadeWxFlash): no dark seam at the chunks' edge
 		if (sl.flash.w > 0.0) {
@@ -460,5 +648,13 @@ fragment float4 main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_SL
 #ifdef SHADE_DH_TRANSLUCENT
 	if (any(bedWeight > 0.0002)) c = mix(c, shadeLdrToHdr(bed.rgb, sl), bedWeight);
 #endif
-	return float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha);
+#ifdef SHADE_DH_BLOCKS
+	// DH's target ends at display white. A lamp at night is past it, and its red stopping there while its green goes on made
+	// orange yellow: hold the brightest channel just below, the other two in proportion.
+	if (glows) {
+		float3 top = shadeLdrToHdr(float3(0.98), sl);
+		c *= min(1.0, min(top.r, min(top.g, top.b)) / max(max(c.r, max(c.g, c.b)), 1e-4));
+	}
+#endif
+	return DH_RESULT(float4(shadeLinearToSrgbExact(saturate(shadeDisplay(c, sl))), outAlpha));
 }

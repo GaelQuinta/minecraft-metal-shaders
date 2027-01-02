@@ -55,6 +55,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	private int pushConstantsLength;
 	/** Native shading's water module took its scene copy in this pass (at the first translucent terrain pipeline). */
 	private boolean waterCaptured;
+	/** The uniform index of Sampler0 in a pipeline that takes entity PBR maps, else -1. */
+	private int pbrSampler;
 
 	private final boolean hasDepth;
 	/** Shaderpack runtime: draws this pass's pipelines with its own (see MetalHooks); null on the backend's own path. */
@@ -63,7 +65,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	private int @Nullable [] slots;
 
 	/** A format redirect's color formats (MetalHooks.Redirect.formats): pipelines draw through their variants for them; null otherwise. */
-	private final int @Nullable [] formats;
+	private int @Nullable [] formats;
+	private boolean firstDhDraw;
 
 	MetalRenderPass(MetalEncoder encoder, boolean hasDepth, int x, int y, int width, int height, @Nullable PassDelegate delegate, int @Nullable [] formats) {
 		this.encoder = encoder;
@@ -89,6 +92,8 @@ final class MetalRenderPass implements RenderPassBackend {
 	@Override
 	public void setPipeline(BackendRenderPipeline pipeline) {
 		MetalPipeline p = (MetalPipeline) pipeline;
+		// (issue #216) the shader's sky is drawn in this frame (static final false without shading)
+		if (mcopt.metal.shade.ShadeConfig.HDR && mcopt.metal.shade.ShadeMsl.SKY.equals(p.name)) mcopt.metal.shade.ForeignSky.own();
 		if (this.delegate != null) {
 			this.pipeline = p;
 			this.slots = this.delegate.setPipeline(this.enc, p, p.uniforms);
@@ -105,7 +110,18 @@ final class MetalRenderPass implements RenderPassBackend {
 			this.captureWater();
 		this.pipeline = p;
 		this.recording = record ? p : null;
-		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
+		if (mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.ShadeEntity.PBR) {
+			this.pbrSampler = -1;
+			if (mcopt.metal.shade.ShadeEntity.wantsMaps(p.name, this.formats)) {
+				for (int i = 0; i < p.uniforms.size(); i++) {
+					if (!p.uniforms.get(i).name().equals("Sampler0")) continue;
+					this.pbrSampler = i;
+					this.bound[i] = null; // same Sampler0 as a previous pipeline, different companion bindings
+					break;
+				}
+			}
+		}
+		this.bindPipeline(p);
 		Arrays.fill(this.pending, 0, p.uniforms.size(), null);
 		this.dirtyUpTo = p.uniforms.size();
 	}
@@ -125,7 +141,19 @@ final class MetalRenderPass implements RenderPassBackend {
 			this.slots = this.delegate.setPipeline(this.enc, p, p.uniforms);
 			return;
 		}
-		Native.pipeline(this.enc, p.state(this.formats, this.hasDepth), p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
+		this.bindPipeline(p);
+	}
+
+	private void bindPipeline(MetalPipeline p) {
+		long state = p.state(this.formats, this.hasDepth);
+		if (state == 0 && this.formats != null && mcopt.metal.shade.dh.ShadeDh.aoTarget(this.formats)) {
+			this.encoder.dropDhDepth();
+			this.formats = null;
+			this.restoreBindingsAfterSplit();
+			state = p.state(null, this.hasDepth);
+		}
+		this.firstDhDraw = p.writesDhDepth(this.formats);
+		Native.pipeline(this.enc, state, p.depthState, p.cull ? 1 : 0, p.wireframe ? 1 : 0, p.depthBiasConstant, p.depthBiasSlope, p.primitive);
 	}
 
 	/** Called by the encoder when the frontend ends the pass. */
@@ -134,9 +162,13 @@ final class MetalRenderPass implements RenderPassBackend {
 		if (this.delegate != null) this.delegate.end(this.enc);
 	}
 
-	/** With a delegate: false when this draw must not be encoded (pipeline not taken over, or the delegate says so). */
-	private boolean delegated() {
-		return this.delegate == null || this.slots != null && this.delegate.beforeDraw(this.enc);
+	private boolean beforeDraw(int count) {
+		if (this.delegate != null) return this.slots != null && this.delegate.beforeDraw(this.enc);
+		if (this.firstDhDraw && count > 0) {
+			this.firstDhDraw = false;
+			mcopt.metal.shade.ShadePost.dhOpaqueDraw();
+		}
+		return true;
 	}
 
 	/**
@@ -244,7 +276,7 @@ final class MetalRenderPass implements RenderPassBackend {
 			return;
 		}
 		Native.bytes(this.enc, MetalConst.PUSH_CONSTANTS_INDEX, MemoryUtil.memAddress(value), value.remaining());
-		if (MetalTerrain.OCC && value.remaining() <= this.pushConstants.length) {
+		if ((MetalTerrain.OCC || this.formats != null && this.formats.length == 2 && mcopt.metal.shade.dh.ShadeDh.aoTarget(this.formats)) && value.remaining() <= this.pushConstants.length) {
 			this.pushConstantsLength = value.remaining();
 			value.get(value.position(), this.pushConstants, 0, this.pushConstantsLength);
 		}
@@ -316,9 +348,18 @@ final class MetalRenderPass implements RenderPassBackend {
 			}
 			case COMBINED_IMAGE_SAMPLER -> {
 				TextureViewAndSampler ts = (TextureViewAndSampler) value;
+				long records = ((MetalTexture.View) ts.view()).metalTexture().recordBuffer;
+				if (records != 0 && this.delegate == null && Objects.requireNonNull(this.pipeline).registryVertex) { // dh_terrain.vs reads the buffer
+					Native.buffer(this.enc, i, records, 0);
+					return;
+				}
 				Native.texture(this.enc, i, ((MetalTexture.View) ts.view()).handle, ((MetalSampler) ts.sampler()).handle());
 				if (this.encoder.encLogOn()) this.encoder.encBind(((MetalTexture.View) ts.view()).metalTexture());
 				if (this.delegate != null) this.delegate.texture(this.enc, i, ts.view());
+				else if (mcopt.metal.shade.ShadeBindings.ON && mcopt.metal.shade.ShadeEntity.PBR && index == this.pbrSampler) {
+					long[] maps = mcopt.metal.shade.ShadeEntityPbr.maps(((MetalTexture.View) ts.view()).metalTexture());
+					for (int m = 0; m < maps.length; m++) Native.texture(this.enc, 40 + m, maps[m], 0);
+				}
 			}
 			case TEXEL_BUFFER -> {
 				GpuBufferSlice slice = (GpuBufferSlice) value;
@@ -337,7 +378,7 @@ final class MetalRenderPass implements RenderPassBackend {
 
 	@Override
 	public void drawIndexed(int indexCount, int instanceCount, int firstIndex, int vertexOffset, int firstInstance) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(instanceCount > 0 ? indexCount : 0)) return;
 		this.bindUniforms(1);
 		this.indices += (long) indexCount * instanceCount;
 		String name = Objects.requireNonNull(this.pipeline).name;
@@ -395,14 +436,14 @@ final class MetalRenderPass implements RenderPassBackend {
 
 	@Override
 	public void multiDrawIndexed(IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(instanceCount > 0 ? drawCount : 0)) return;
 		this.bindUniforms(drawCount);
 		Native.multiDrawIndexed(this.enc, MemoryUtil.memAddress(drawParameters), drawCount, instanceCount, firstInstance);
 	}
 
 	@Override
 	public void multiDrawIndexed(PointerBuffer firstIndexOffsets, IntBuffer indexCounts, IntBuffer vertexOffsets, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(drawCount)) return;
 		this.bindUniforms(drawCount);
 		if (this.encoder.tracing()) for (int i = 0; i < drawCount; i++) this.indices += indexCounts.get(indexCounts.position() + i);
 		if (this.recording != null) {
@@ -415,14 +456,14 @@ final class MetalRenderPass implements RenderPassBackend {
 
 	@Override
 	public void drawIndexedIndirect(GpuBufferSlice commands, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(drawCount)) return;
 		this.bindUniforms(drawCount);
 		Native.drawIndexedIndirect(this.enc, this.encoder.use(commands.buffer()).handle, commands.offset(), drawCount);
 	}
 
 	@Override
 	public void draw(int vertexCount, int instanceCount, int firstVertex, int firstInstance) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(instanceCount > 0 ? vertexCount : 0)) return;
 		this.bindUniforms(1);
 		this.indices += (long) vertexCount * instanceCount;
 		if (vertexCount <= 0 || instanceCount <= 0) return; // an empty draw (Metal's validation rejects zero counts)
@@ -431,21 +472,21 @@ final class MetalRenderPass implements RenderPassBackend {
 
 	@Override
 	public void multiDraw(IntBuffer drawParameters, int instanceCount, int firstInstance, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(instanceCount > 0 ? drawCount : 0)) return;
 		this.bindUniforms(drawCount);
 		Native.multiDraw(this.enc, MemoryUtil.memAddress(drawParameters), drawCount, instanceCount, firstInstance);
 	}
 
 	@Override
 	public void multiDraw(IntBuffer firstVertices, IntBuffer vertexCounts, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(drawCount)) return;
 		this.bindUniforms(drawCount);
 		Native.multiDrawSeparate(this.enc, MemoryUtil.memAddress(firstVertices), MemoryUtil.memAddress(vertexCounts), drawCount);
 	}
 
 	@Override
 	public void drawIndirect(GpuBufferSlice commands, int drawCount) {
-		if (!this.delegated()) return;
+		if (!this.beforeDraw(drawCount)) return;
 		this.bindUniforms(drawCount);
 		Native.drawIndirect(this.enc, this.encoder.use(commands.buffer()).handle, commands.offset(), drawCount);
 	}

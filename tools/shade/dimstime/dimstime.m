@@ -2,6 +2,7 @@
 // (http://www.apache.org/licenses/LICENSE-2.0). Dev tool for mcopt native shading, not part of the mod.
 // GPU cost of the M3 sky/dimension shader functions over a full 3024x1964 target (worst case: every pixel pays):
 // dimstime <library.metal>  (the library: prelude + shade_post.metal + dimstime.metal, see run.sh)
+#include "../look_size.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 int main(int argc, const char **argv) {
@@ -47,7 +48,7 @@ int main(int argc, const char **argv) {
 			[cb waitUntilCompleted];
 		}
 		id<MTLBuffer> frame = [dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
-		id<MTLBuffer> look = [dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+		id<MTLBuffer> look = [dev newBufferWithLength:SHADE_LOOK_BYTES options:MTLResourceStorageModeShared];
 		float *F = frame.contents, *L = look.contents;
 		// ShadeFrame: invViewProj identity-ish, horizon palette, sunPath.w time, flags (dimension in flags.x set per test)
 		for (int i = 0; i < 4; i++) { F[192 / 4 + i * 5] = 1; F[128 / 4 + i * 5] = 1; F[64 / 4 + i * 5] = 1; F[i * 5] = 1; }

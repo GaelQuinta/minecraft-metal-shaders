@@ -70,6 +70,11 @@ final class ShadeDof {
 		return Live.b("mcopt.shade.dof.keepHand", true);
 	}
 
+	/** Whether afterHand may blur the hand under the current settings (mcopt.shade.handInScene keeps the late hand then under XDR). */
+	static boolean blursHand() {
+		return strength() > 0f && !keepHandSharp() && !failed && !handFailed;
+	}
+
 	private static float focusSpeed() {
 		return Live.f("mcopt.shade.dof.focusSpeed", 1f, 0.25f, 4f);
 	}

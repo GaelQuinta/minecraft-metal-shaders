@@ -25,6 +25,13 @@ the light into a 2-slice depth array texture. The game's world passes ("Sky", "M
   - The cascade box is a fixed-size square in light space. Turning the camera never changes its size.
   - Its center is snapped to whole texels of a grid fixed in light space, and the depth range snaps the same way.
   - So static geometry keeps its texels while the camera moves. That gives no shimmer when walking or turning.
+  - The near cascade's center sits ahead of the view, so turning moves it too. It snaps to whole texels of the tint map
+    as well (`mcopt.shade.tintSnap`, live, default on): `res / gcd(res, tintRes)` depth texels, 2 with balanced's 2048 /
+    1024, 3 with ultra's 3072 / 2048 (a hand-set `shadowRes` whose step would span more than 2 tint texels keeps the
+    plain snap). With one depth texel the tint map's grid moved by half its texel on odd steps and
+    coloured shadows' edges hopped by a sixteenth of a block while turning (2026-12-16, a player's report). Stills of a
+    stained-glass shadow at 12 view angles 0.05 degrees apart, balanced: edge steps of -0.8 to -1.0 px per step with it,
+    +-21.5 to 23.5 px every other step without it.
   - Shimmer only steps when the quantized sun moves: every 0.1°, about every 0.33 s of game time.
 - **Light:** the sun, or the moon while the sun is below the horizon.
   - Direction: vanilla's celestial transform `RotY(-90°)·RotX(angle)·(0,1,0) = (-sin a, cos a, 0)`, using
@@ -121,6 +128,72 @@ float vis = shade_shadow(map, cmp, posCam, normalWorld, lightDir,
 - The far cascade fades to lit at its edge.
 - It returns 0 for N·L ≤ 0. For two-sided foliage, pass a light-facing normal.
 - `shade_shadow_cascade(...)` gives one cascade alone.
+
+### Pixel-locked shadows (#144)
+
+**Shadows → Pixel-locked shadows** sets `mcopt.shade.shadowPixel` live. Off (0, the default) keeps the usual
+filters. Choose Auto (−1) or a fixed grid of 8, 16 or 32 texels per block.
+
+On each block atlas reload, `ShadePbr.atlasUploaded` records the width of `minecraft:block/stone` (16 if absent).
+Each frame, Auto takes the smaller of that width and `1 / cascadeTexel0` (the near cascade stores blocks per
+texel), rounds down to a power of two and clamps to 8–32. Balanced covers 64 blocks with 2048 texels, so vanilla
+resolves to 16 and both 32× and 64× packs resolve to 32. Manual settings bypass the cap. `ShadeFrame` writes
+only the resolved value to the spare `horizon[0].w` lane, keeping the frame layout unchanged.
+
+`terrain_own.metal` checks the geometric face normal, including on water. For axis-aligned faces,
+`shadeShadowCenter` in `shade_common.metal` adds the camera fraction, rounds the two in-plane coordinates down
+to the texel and moves to its centre, then subtracts the fraction. The integer camera block cancels, even at
+negative coordinates. Slopes, entities and foliage keep their filters. The foliage check covers rooted plants
+as well as leaves and vines, even when the plant has no sway amplitude in vertex alpha. This keeps the grid
+from sliding across moving faces or switching on and off as the face tilts. It also leaves still foliage filtered.
+
+Terrain and water choose the filter separately for each cascade. For a cascade texel size `t` in blocks,
+`t × grid ≤ 1` selects one nearest depth comparison. Coarser maps keep the four linear PCF taps and normal
+PCF bias at the snapped point. At the default 32/8 texels per block, grid 16 and 32 use nearest only in the
+near map, while grid 8 uses it in both. The results blend over the existing 0.85–1.0 band of the near
+square. The outer fade stays the same.
+
+For nearest, the receiver offset in blocks is
+`0.75 t N + min((0.5 + 0.75 min(tan θ, 12)) t, 1/16) L`. The nearest sample can be half a texel diagonal
+away in the light plane, at most `sqrt(0.5) sin θ` texels along the face normal. The 0.75 normal offset
+alone clears a planar receiver. In an orthographic map moving along L only changes depth, so an uncapped
+9.5-texel shift could skip a blocker 0.297 or 1.188 blocks away on the default near or far map. The cap
+limits that extra depth to 2 near or 0.5 far texels whenever nearest is active.
+
+The GI refraction preview measures the water column at the original receiver, then shifts the already snapped
+receiver for refraction: the shift is the same across a flat floor, so each floor texel keeps one lookup and the
+cells stay on its texels as the sun moves. Glass tint in `weather_surface.metal` uses the snapped centre and
+0.75-texel normal offset with linear sampling. The camera-relative tint rectangle can move across the block grid,
+so a nearest tint sample would jump between texels at a pane's edge.
+
+Checked in game (2026-12-16, M1 Max, 2940×1846, Balanced, vanilla textures, Off against 16 in one run): no acne on
+flat grass or still water at dawn and dusk; the shadow meets a wall's foot at about 10 and 45–60 blocks with a low
+sun (1/16 block into the shadow, the two modes differ by at most one 8-bit level); no line where the near map hands
+over to the far one; sharper kelp and seagrass shadows on a sunlit lake floor. Auto matched 16 with vanilla
+textures and 8 with `shadowNear=96` (2048 / 192 ≈ 10.7 texels per block). Then played in a survival world with a 64× pack
+(Auto = 32) with no problem seen. Not checked in game: the GI refraction
+preview (it needs ray-tracing hardware).
+
+Cost (same session, M1 Max, Balanced, render scale 75 % of a 1440p output, uncapped, a hilltop over trees at noon,
+Off and 16 alternated four times, 8 s each): median frame 13.30 ms off, 13.32 ms at 16; the pairs differ by
+-0.06 to +0.09 ms, inside the drift between pairs (up to 1.4 ms). Both modes used the same shader.
+
+Against main (`15ec1a40`), that shader (`e0468000`) with Off cost +0.77 ms GPU at noon and +1.13 ms at night
+under water, about 10 blocks down looking up 34° through a lake. Above the lake looking down it cost +0.04 ms,
+on grass −0.01 ms (M1 Max, 3840×2160, TAA scale 0.8, uncapped, four samples each). The full translucent
+stage includes the view from below even when a uniform skips pixel locking.
+
+`ShadeTerrain` now prewarms only the selected mode. Off omits `SHADE_SHADOW_PIXEL` in both terrain stages,
+including the extra arguments to the out-of-line functions. On a live toggle the two stages switch together
+after background compilation. Off sets the grid to zero immediately. Auto and 8/16/32 share one shader.
+After it (same poses, main / `e0468000` / this alternated, mirrored, four samples each): under water +0.03 ms at
+noon and +0.11 ms at night against main, where `e0468000` cost +1.05 / +1.24 ms in that run; above the lake +0.10
+(`e0468000` +0.35), grass +0.10 (+0.15), all inside the run's spread (0.13-0.36 ms). Off -> 16 -> 8 -> Off switched
+live within a 10 s hold each, with the pixel cells in the 16 and 8 shots and the soft edges back after.
+
+After a live toggle the other terrain variants met so far (a torch in the hand, rain, under water) are now built for the new
+mode in the background too (`ShadeTerrain.frame`). Only the two in use were, and each other one was compiled in the frame that
+first needed it. Found in the code (2026-12-23); that stall was not timed.
 
 ## 4. Java API (`mcopt.metal.shade.shadow.ShadowPass`, render thread)
 

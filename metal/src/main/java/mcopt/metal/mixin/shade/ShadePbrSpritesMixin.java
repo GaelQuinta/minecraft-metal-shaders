@@ -23,7 +23,9 @@ public class ShadePbrSpritesMixin {
 
 	@ModifyVariable(method = "stitch", at = @At("HEAD"), argsOnly = true)
 	private List<SpriteContents> mcopt$pbrMaps(List<SpriteContents> sprites) {
-		if (!location.getPath().endsWith("atlas/blocks.png")) return sprites;
+		if (!mcopt.metal.shade.Shade.ENABLED) return sprites;
+		if (!location.getPath().endsWith("atlas/blocks.png") && (!mcopt.metal.shade.ShadeEntity.PBR
+			|| location.getPath().contains("gui") || location.getPath().contains("particle"))) return sprites;
 		var names = new HashSet<Identifier>();
 		for (var s : sprites) names.add(s.name());
 		var kept = new ArrayList<SpriteContents>(sprites.size());

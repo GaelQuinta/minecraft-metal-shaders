@@ -151,7 +151,8 @@ public final class CloudParams {
 			// below the horizon the colour stays that of the setting sun (the column through the planet's shadow turns pure
 			// red): the light fades out instead
 			ShadeSky.transmittanceAbove(Math.max(mid - SEA, 0f) * CloudConfig.altitudeScale() / 1000f, Math.max(sunY, 0.01f), f.mie, t); // (1.1: live)
-			float k = ShadeSky.SUN_INTENSITY * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
+			// (lunar orbit) multiply by f.sunVisible so clouds dim with the sun during a solar eclipse
+			float k = ShadeSky.SUN_INTENSITY * f.sunVisible * smoothstep(-0.1f, 0.0f, sunY) * (1f - 0.55f * skyRain) * (1f - 0.5f * f.thunder);
 			// (1.2.9 look pass, Look2 clouds) the sun leaves the layer sooner below the horizon (no saturated orange deck in the blue
 			// hour), and its light gets the low sun's pink-gold tint the ground's light gets (ShadeLook, Look2.sunTint)
 			float kc = mcopt.metal.shade.Look2.k("clouds");
@@ -306,7 +307,7 @@ public final class CloudParams {
 		put4(b, 608, CloudConfig.altoLayerSoft(), CloudConfig.altoLayerHoles(), intortus,
 			CloudConfig.CIRRUS_SIGMA * w.cirrusDensity * CloudConfig.cirrusDensity());
 		// (1.1: shadows on/off and their strength live; off = 0, the consumers read 1, ShadeClouds skips the map's pass)
-		this.shadowStrength = CloudConfig.shadows() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
+		this.shadowStrength = CloudConfig.shadows() && !ShadeClouds.borrowed() ? CloudConfig.shadowStrength() * smoothstep(0.04f, 0.18f, f.sky.lightDir[1]) * this.opacity : 0f;
 
 		// ---- ShadeLook ----
 		this.shadowExtent = extent;
