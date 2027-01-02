@@ -203,6 +203,8 @@ public final class ShadeLook {
 	public final float[] ambientTint = new float[3], wbGain = new float[3];
 	public float toneB, toneBeta, inset, exposureRef;
 	public float starBrightness, moonPhaseAngle, borderRadius;
+	/** (mcopt.shade.dh.debug 4, 5, 7, 8) A seam view that shows the terrain before any fog is on: the fog passes stand aside too (ShadeFog, ShadeVl). */
+	public boolean dhBeforeFog;
 	/**
 	 * (cloudlike fog, the morning burn-off) How much of a dawn fog is still standing, 0..1: 1 from before dawn through roughly an
 	 * hour after sunrise, down to 0 by the time the sun reaches {@link #FOG_BURN_TOP} degrees, and 1 again from dusk onward. It
@@ -827,7 +829,7 @@ public final class ShadeLook {
 			Live.f(U + "leafLight", 1f, 0f, 3f), Live.f(U + "emissive", 1f, 0f, 3f));
 		// user1: x Distant Horizons' far water: its reflections' strength (= the near water's, user waterReflect), y its screen-space
 		// part (1 on, 0 = the player's "sky only"), z the near water's foam (user.foam), w its refraction (user.refraction)
-		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags() + 256f * dhStarRefl() + 65536f * starFixed(), // y: bit 0 the far water's screen-space part, bits 1-5 dhFlags, 8-15 dhStarRefl
+		put4(b, USER1, ShadeSettings.reflect(), (ShadeSettings.ssr() ? 1f : 0f) + 2f * dhFlags() + 256f * dhStarRefl() + 65536f * starFixed(), // y: bit 0 the far water's screen-space part, bits 1-6 dhFlags, 8-15 dhStarRefl, 17-22 the seam views (dhFlags)
 			Live.f(U + "foam", 1f, 0f, 3f), Live.f(U + "refraction", 1f, 0f, 3f));
 		// user2: x the sun's glint on water (user.glint), y beacon radiance, z (candidate 6) Distant Horizons' sea: the swell's strength
 		// (ShadeWater.dhSwell, 0 = flat), w its share in the mirrored direction (= the near water's mcopt.shade.water.swellRefl)
@@ -932,14 +934,20 @@ public final class ShadeLook {
 	}
 
 	/** Live flags in user1.y above its bit 0 (an exact small float), shared by the two terrain libraries and DH's HDR copy (shade_look.metal). */
-	private static int dhFlags() {
+	private int dhFlags() {
 		if (!mcopt.metal.shade.dh.ShadeDh.LIGHT) return 0;
 		boolean water = Live.b("mcopt.shade.dh.water", true);
+		int debug = Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 31);
+		int view = debug & 15; // 1-3 the released views; 4 albedo, 5 lit, 6 fog, 7 sky light, 8 range (+ 16: the LODs under the chunks)
+		if (view >= 4 && !ShadeMsl.DH_DIAG) view = 0; // not compiled in: no bit of theirs, and the fog passes stay
+		this.dhBeforeFog = view == 4 || view == 5 || view == 7 || view == 8;
 		return (Live.b("mcopt.shade.dh.grass", true) ? 1 : 0)
 			| (water && Live.b("mcopt.shade.dh.absorption", true) ? 2 : 0)
 			| (water && Live.b("mcopt.shade.dh.shore", true) ? 4 : 0)
-			| (Math.clamp(Live.i("mcopt.shade.dh.debug", 0), 0, 3) << 3)
-			| (Live.b("mcopt.shade.dh.glow", true) ? 32 : 0);
+			| ((view <= 3 ? view : 0) << 3)
+			| (Live.b("mcopt.shade.dh.glow", true) ? 32 : 0)
+			| (view >= 4 && view <= 8 ? 1 << (12 + view) : 0) // the seam views, one bit each from 1 << 16 (shade_look.metal)
+			| (debug >= 16 && ShadeMsl.DH_DIAG ? 1 << 21 : 0); // expose the underlying LODs for same-ray comparisons
 	}
 
 	private final float[] pom = new float[4];

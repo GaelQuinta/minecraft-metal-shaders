@@ -46,6 +46,10 @@ public class OwnDump {
 			Files.writeString(out.resolve("frag_o_ao_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.AO));
 		for (int b : new int[] {0, ow | dry | nodl, ow | ShadeMsl.PBR_MATERIALS})
 			Files.writeString(out.resolve("frag_o_ssgi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.AO | ShadeMsl.SSGI));
+		// (DH seam diagnostic) a game started with mcopt.shade.dh.debug at 4 or more compiles SHADE_DH_DIAG into the opaque stage
+		// (ShadeMsl.DH_DIAG, read once: the define is put here by hand): plain, AO and GI
+		for (int b : new int[] {0, ow | dry | nodl, ow | ShadeMsl.AO, ow | ShadeMsl.GI})
+			Files.writeString(out.resolve("frag_o_diag_" + b + ".metal"), "#define SHADE_DH_DIAG\n" + ShadeMsl.ownFragmentSource(false, b));
 		// (experimental path-traced GI) its variants of the same stages: the receiver guides and the capture attachments
 		for (int b : opaque) Files.writeString(out.resolve("frag_o_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(false, b | ShadeMsl.GI));
 		for (int b : translucent) Files.writeString(out.resolve("frag_t_gi_" + b + ".metal"), ShadeMsl.ownFragmentSource(true, b | ShadeMsl.GI));
