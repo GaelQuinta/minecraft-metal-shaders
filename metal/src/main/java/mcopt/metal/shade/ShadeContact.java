@@ -67,7 +67,11 @@ final class ShadeContact {
 	/** Called with the AO pass's own begin: same targets, same history rules. */
 	static void begin(boolean active, boolean sameWorld, int w, int h, ShadeFrame f) {
 		pending = active && strength > 0f && !failed;
-		if (!pending) return;
+		if (!pending) {
+			if (bound) ShadeRender.resource(19, 0);
+			bound = false;
+			return;
+		}
 		valid &= sameWorld && width == (w + 1) / 2 && height == (h + 1) / 2 && lastFrame + 1 == f.frameIndex
 			&& Math.abs(f.cameraX - x) + Math.abs(f.cameraY - y) + Math.abs(f.cameraZ - z) <= 8;
 		if (!valid) {
@@ -143,7 +147,8 @@ final class ShadeContact {
 		if (pipeline == 0) {
 			long lib = ShadeRender.library(ShadeMsl.resource("contact.metal"));
 			try {
-				pipeline = ShadeRender.pipeline(lib, "contact_vs", "contact_fs", ShadeRender.R16F, ShadeRender.BLEND_NONE);
+				// RG (not R): R visibility, G the receiver's linear view depth for the reader's history rejection.
+				pipeline = ShadeRender.pipeline(lib, "contact_vs", "contact_fs", ShadeRender.RG16F, ShadeRender.BLEND_NONE);
 			} finally {
 				MetalBridge.release(lib);
 			}
@@ -158,6 +163,6 @@ final class ShadeContact {
 			height = h;
 		}
 		for (int i = 0; i < 2; i++)
-			if (HISTORY[i] == 0) HISTORY[i] = ShadeRender.texture(ShadeRender.R16F, w, h, false, "mcopt shade: contact shadows " + i);
+			if (HISTORY[i] == 0) HISTORY[i] = ShadeRender.texture(ShadeRender.RG16F, w, h, false, "mcopt shade: contact shadows " + i);
 	}
 }

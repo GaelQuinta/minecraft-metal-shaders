@@ -197,8 +197,8 @@ pass's, deliberately, and so is every consequence of it:
 |---|---|
 | Where it runs | `ShadePost.opaqueAo` (the opaque stage has finished, the depth buffer is this frame's), half resolution, one fullscreen pass |
 | What it reads | the opaque depth as `depth2d<float>`, and `ContactParams` alone — no `ShadeFrame` and no `ShadeLook`, so the kernel compiles on its own like CORTAO's (`ShadeContact.render` works the camera out on the CPU: the light's screen direction, its depth recession per pixel of the march, the bias and the thickness) |
-| What it writes | R16F, the light's visibility, two textures alternating as the history |
-| Who reads it | `terrain_own.metal`'s `SHADE_AO` stage, slot 19 (`ShadeResources.contactPrev`), reprojected with `prevViewProj` exactly as the AO history is — a pass cannot read the depth buffer the terrain drew into, so this result is one frame old and reprojected, and a camera that jumps drops it |
+| What it writes | RG16F, two textures alternating as the history: R the light's visibility, G the receiver's linear view depth in blocks (2026-12-31) |
+| Who reads it | `terrain_own.metal`'s `SHADE_AO` stage, slot 19 (`ShadeResources.contactPrev`), reprojected with `prevViewProj` exactly as the AO history is — a pass cannot read the depth buffer the terrain drew into, so this result is one frame old and reprojected, and a camera that jumps drops it. The reader takes the sample only where G matches the fragment's current view depth (3 %, as the AO history does), so a moved camera or a newly revealed surface does not pick up its neighbour's contact shadow. |
 | What it multiplies | the direct sun and moon only (`shadeLit2`'s `sunContact`, `direct = sun * (ndl * shadow * gate * sunContact)`): the ambient, the bounce, the block light and vanilla/labPBR AO are untouched, so it cannot darken a room |
 | Gates | `mcopt.shade.contactShadows` (strength 0-200 %), `.strength`, `.steps` (4-16, 10), `.range` (8-96 px, 40); Overworld + native HDR + Improved lighting only, and the whole thing is off with path tracing (which has its own traced contact) |
 | Where its lanes live | `ShadeLook.lookExtra2.y` (strength), `.z` (the live rectangle as two 12-bit fractions, the AO history's convention) — the End's black hole left those free, so no uniform block grew |
@@ -218,3 +218,12 @@ as they should. That is the AO pass's order of cost, and it is why the feature i
 screen direction is `-proj.m11 * lightView.y` in texture rows, Metal's row 0 at the top of the screen; if it reads inverted,
 the sign of `dirY` in `ShadeContact.render` is the single line to flip), and whether a 0.6-block thickness leaves a gap under
 a leaf canopy, where the caster is further than that from the receiver.
+
+**Fixes while optimising this branch (2026-12-31).** `ShadeResources.contactPrev` was never bound: `mcshade.m`'s
+`SHADE_RESOURCES` was still 19 entries (indices 0–18), so `ShadeRender.resource(19, ...)` was silently ignored and the
+terrain always sampled the 1 × 1 dummy. The count is 20 for the branch's slot 19; it is 21 with `endVoid` at slot 20, and
+the shader struct pads its conditional AO/SSGI fields so `contactPrev` keeps id 19 with or without `SHADE_SSGI` (without
+that padding the AO-only variant put it at 18). The pass now writes RG16F (visibility, linear view depth) and the reader
+rejects a history sample whose depth disagrees with the current fragment by more than 3 %, which removes the one-frame
+ghost a moved camera left at silhouettes. The resource is also cleared when the effect switches off or its history is
+invalidated.

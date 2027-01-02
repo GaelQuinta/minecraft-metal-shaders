@@ -42,8 +42,32 @@ fragment float4 shade_end_sky(ShadeFsOut in [[stage_in]], constant ShadeFrame &f
 	float2 uv = in.position.xy * f.screen.zw;
 	float3 dir = normalize(shadeViewRay(uv * 2.0 - 1.0, f.invViewProj));
 	float pixelAngle = 2.0 * atan(1.0 / max(abs(f.proj[1][1]), 1e-3)) * f.screen.w;
-	float3 sky = shadeEndSky(dir, f, L, sr.milkyWay, pixelAngle, in.position.xy);
+	float3 sky = shadeEndSkyTex(dir, f, L, sr, pixelAngle, in.position.xy);
 	return float4(min(max(sky, 0.0) * g.exposure.x, 60000.0), 1.0);
+}
+
+// (mcopt.shade.endVoid) The End void's medium at half the world render size (ShadeEndVoid, before the world pass): rgb the
+// in-scatter, a the transmittance of the sky behind it. The sky passes then sample it with one bilinear tap (shadeEndSkyTex).
+// The march is low frequency; paying its twelve steps per half-resolution pixel instead of per sky pixel is the 4x saving.
+fragment half4 shade_end_void_volume(ShadeFsOut in [[stage_in]], constant ShadeFrame &f [[buffer(16)]], constant ShadeLook &L [[buffer(17)]],
+                                     constant ShadeResources &sr [[buffer(19)]]) {
+	if (!shadeDimsLit(f) || f.flags.x != SHADE_DIM_END || L.lookExtra2.w <= 0.0) return half4(0.0h, 0.0h, 0.0h, 1.0h);
+	float3 dir = normalize(shadeViewRay(in.uv * 2.0 - 1.0, f.invViewProj));
+	float4 v = shadeEndVoidVolume(dir, f, L, sr.milkyWay, sr.endNoise3d, f.screen.xy * in.uv);
+	return half4(half3(v.rgb), half(v.a));
+}
+
+// (mcopt.shade.endStorm) Separable 7-tap Gaussian blur (binomial 1 6 15 20 15 6 1 / 64), run H then V on the half-res End
+// void buffer: the 16-step jittered march needs a denoise before compositing, otherwise its interleaved-gradient offsets
+// show as a diagonal pixel grid. The final composite only uses the buffer over sky pixels (d <= 0) and samples it with a
+// linear filter, so no depth test is needed here.
+fragment half4 shade_end_void_blur(ShadeFsOut in [[stage_in]], texture2d<half> src [[texture(0)]], constant float4 &p [[buffer(0)]]) {
+	float2 d = p.xy;
+	half4 c = src.sample(shadeLinearClamp, in.uv) * 0.3125h;
+	c += (src.sample(shadeLinearClamp, in.uv + d) + src.sample(shadeLinearClamp, in.uv - d)) * 0.234375h;
+	c += (src.sample(shadeLinearClamp, in.uv + d * 2.0) + src.sample(shadeLinearClamp, in.uv - d * 2.0)) * 0.09375h;
+	c += (src.sample(shadeLinearClamp, in.uv + d * 3.0) + src.sample(shadeLinearClamp, in.uv - d * 3.0)) * 0.015625h;
+	return c;
 }
 
 // 13 taps: a 4x4 box from 4 bilinear taps in the middle, and 4 overlapping 2x2 boxes at the corners and edges.
@@ -511,9 +535,10 @@ static __attribute__((noinline)) void shadeHazeEdgeSlow(float2 uv, float2 dsize,
 // The two layers share one resolved HDR colour. shadeDimsFog is affine in it: mixing the two fogged colours blends
 // both transmission and in-scatter, including noise and the border. Alpha carries the usual transmission for fog glow.
 // A sky layer (also DH's already-fogged LODs) passes that colour through unchanged.
-static inline float4 shadeEndFogLayer(float3 c, float3 p, float d, constant ShadeFrame &f, constant ShadeLook &L, float ex, texture2d<half> mw) {
+static inline float4 shadeEndFogLayer(float3 c, float3 p, float d, constant ShadeFrame &f, constant ShadeLook &L, float ex,
+                                      texture2d<half> mw, texture3d<half> n3) {
 	if (d <= 0.0) return float4(c, 1.0);
-	return float4(shadeDimsFog(c, p, true, f, L, ex, true, mw), exp(-L.dimTint.x * length(p)));
+	return float4(shadeDimsFog(c, p, true, f, L, ex, true, mw, n3), exp(-L.dimTint.x * length(p)));
 }
 
 // Everything of the final pass before the display transform: the exposed scene colour (haze, the dimension fogs, camera
@@ -609,6 +634,15 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	}
 	float3 c = float3(c0);
 	float3 T = float3(1.0);
+	// (mcopt.shade.endVoid) The End storm volume is finite-distance geometry around the island; compositing it here, after
+	// TAA and only over depthless pixels, keeps it moving with the world instead of being anchored to screen direction by
+	// the sky's rotation-only reprojection. It sits before the dimension fog (which skips sky pixels anyway).
+	if (DIMS && f.flags.x == SHADE_DIM_END && d <= 0.0 && shadeDimsBit(L, SHADE_DIMS_END_VOID)) {
+		constexpr sampler endVoidFinal(filter::linear, address::clamp_to_edge);
+		half4 ev = sr.endVoid.sample(endVoidFinal, in.uv);
+		// The volume pass stores pre-exposed radiance like the sky pass did before it; c is already exposed by ex.
+		c = c * float(ev.a) + float3(ev.rgb) * ex;
+	}
 	bool hazeOn = (L.tier.y & SHADE_FEATURE_HAZE) != 0 && f.flags.x == SHADE_DIM_OVERWORLD && f.fogColor.a < 0.5;
 	// (FT2.9, mcopt.shade.caveAir) the haze from the camera on, not from 2 blocks: the VL's air mode takes the shadowed sun glow out
 	// of the whole ray, so within 2 blocks it darkened the pixel and past them the glow came in at once: in a cave (high exposure)
@@ -718,16 +752,16 @@ static float3 shadeFinalScene(ShadeFsOut in, texture2d<half> scene, texture2d<ha
 	// The End sky is already in the HDR scene. Only fog belongs here, after the temporal resolve.
 	if (dims && f.flags.y == 0) {
 		if (endTaaDepth) {
-			float4 fog = shadeEndFogLayer(c, wp, d, f, L, ex, sr.milkyWay);
+			float4 fog = shadeEndFogLayer(c, wp, d, f, L, ex, sr.milkyWay, sr.endNoise3d);
 			if (vlNearW < 0.985) {
-				float4 farFog = shadeEndFogLayer(c, pFar, vlFarD, f, L, ex, sr.milkyWay);
+				float4 farFog = shadeEndFogLayer(c, pFar, vlFarD, f, L, ex, sr.milkyWay, sr.endNoise3d);
 				fog = mix(farFog, fog, vlNearW);
 			}
 			c = fog.rgb;
 			T = float3(fog.a);
 		} else {
 			bool dhDrew = (rw & 1) != 0;
-			c = shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay);
+			c = shadeDimsFog(c, wp, d > 0.0, f, L, ex, dhDrew, sr.milkyWay, sr.endNoise3d);
 			T = float3(d > 0.0 ? exp(-L.dimTint.x * length(wp)) : 0.0);
 		}
 	}

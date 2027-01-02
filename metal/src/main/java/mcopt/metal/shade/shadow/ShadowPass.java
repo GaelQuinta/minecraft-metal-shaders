@@ -293,17 +293,20 @@ public final class ShadowPass {
 		Minecraft mc = Minecraft.getInstance();
 		if (mc.level == null || !cam.initialized) return;
 		SkyRenderState sky = mc.gameRenderer.gameRenderState().levelRenderState.skyRenderState;
-		this.overworld = sky.skybox == DimensionType.Skybox.OVERWORLD;
-		if (sky.skybox == DimensionType.Skybox.NONE) return; // no sun: Nether
-		if (sky.skybox == DimensionType.Skybox.END) {
-			// M3 (mcopt.shade.endShadows; (1.1) live): the End's fixed key light (ShadeDims), so the far cascade stays cached
+		DimensionType.Skybox box = mcopt.metal.shade.ShadeFrameUpdater.skybox(sky, mc.level);
+		this.overworld = box == DimensionType.Skybox.OVERWORLD;
+		if (box == DimensionType.Skybox.NONE) return; // no sun: Nether
+		if (box == DimensionType.Skybox.END) {
+			// M3 (mcopt.shade.endShadows; (1.1) live): the End's key light (ShadeDims): the fixed galaxy key outside the storm,
+			// the overhead plasma inside it (mcopt.shade.endStorm). Only two directions, so the far cascade refits only on
+			// the entry/exit switch and stays cached otherwise.
 			if (!mcopt.metal.shade.dims.DimsConfig.endShadows() || mcopt.metal.shade.dims.ShadeDims.paused()) return;
-			float[] e = mcopt.metal.shade.dims.ShadeDims.endLight();
+			float[] e = mcopt.metal.shade.dims.ShadeDims.endLightNow();
 			this.light[0] = e[0];
 			this.light[1] = e[1];
 			this.light[2] = e[2];
 			this.lightIsMoon = false;
-			this.lightKey = 0x456e64L; // constant: never forces a far redraw
+			this.lightKey = 0x456e64L ^ (e[1] > 0.98f ? 1L : 0L);
 		} else {
 			this.chooseLight(mcopt.metal.shade.SunClock.angle(sky.sunAngle, 0), mcopt.metal.shade.SunClock.angle(sky.moonAngle, 1));
 		}

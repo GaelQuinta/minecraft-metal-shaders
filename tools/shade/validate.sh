@@ -59,6 +59,8 @@ for fn in shade_final_hdr shade_final_hdr_dims shade_final_hdr_lean; do
 	PIPECHECK_FULL_HDR=1 ./pipecheck mrt variants/post.metal variants/post.metal shade_fs_vs "$fn" || fail=1
 done
 ./pipecheck compile variants/post.metal || fail=1
+# (mcopt.shade.endVoid) the half-resolution End void pass (RGBA16F, no depth; lut layout is that descriptor)
+./pipecheck lut variants/post.metal variants/post.metal shade_fs_vs shade_end_void_volume || fail=1
 ./pipecheck compile "$METAL/src/main/resources/mcopt/shade/shadow.metal" || fail=1 # shadow pass + coloured-shadow tint pass
 ./pipecheck postex variants/celestial.vs.metal gen_position_tex.fs.metal || fail=1
 ./pipecheck postex variants/celestial.vs.metal variants/celestial.fs.metal || fail=1 # the mod's own fragment: a kept sun / moon

@@ -1046,6 +1046,6 @@
   "Density, glow and air of the Nether's and the End's fog.": "地獄與終界霧的密度、光暈與空氣。",
   "Nether": "地獄",
   "End": "終界",
-  "Air under the islands": "島嶼下方的空氣",
-  "The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of empty sky. Costs about 6 ms of the sky pass at 4K. 0 = none.": "終界虛空作為一種真實介質：紫色雲團與薄絮填滿島嶼下方的空間，而不是空白天空。4K 下大約耗時 6 毫秒。0 = 關閉。"
+  "End storm": "終界風暴",
+  "The End's storm: slate and indigo clouds and wisps swirling around the main island, wrapping the pillars and dissolving the outer islands. Costs about 6 ms of the sky pass at 4K. 0 = none.": "終界的風暴：石板灰與靛藍的雲團和薄絮圍繞主島旋轉，包裹黑曜石柱並吞沒外圍島嶼。4K 下大約耗時 6 毫秒。0 = 關閉。"
 }

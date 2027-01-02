@@ -52,7 +52,7 @@ static id<MTLBuffer> gpuBuffer;
 
 // ShadeGpu for passes encoded elsewhere (mctaa.m's resolve reads the exposure ratio from it); nil before mc_shade_set_m2.
 id<MTLBuffer> mc_shade_gpu_buffer(void) { return gpuBuffer; }
-#define SHADE_RESOURCES 19  // entries of ShadeResources (shade_look.metal) through ssgiPrev
+#define SHADE_RESOURCES 22  // entries of ShadeResources (shade_look.metal) through endNoise3d (0..21; 17-19 AO/SSGI/contact, 20 End void, 21 storm noise 3D)
 // ShadeResources is a ring like ShadeFrame (mc_shade_resources_advance moves to the next slot once per frame, in step with
 // ShadeBindings.nextSlot): a frame still in flight keeps reading the IDs it was encoded with, and the slot keeps its
 // textures retained (and so alive and resident on that frame's encoders) until the ring comes back to it, by which time
@@ -447,6 +447,73 @@ void mc_shade_texture_upload(id<MTLTexture> t, int mip, int x, int y, int w, int
 // Drops a texture made by mc_shade_texture or mc_shade_texture_cpu (the ShadeResources ring keeps its own reference while named).
 void mc_shade_texture_release(id<MTLTexture> t) {
 	[t release];
+}
+
+// (mcopt.shade.endStorm) A 64^3 tileable 3D fbm (RGBA8, R channel): the storm's world-anchored cloud density. A 2D noise
+// sheared with height extruded its features into diagonal sheets ("wisps"); this has true vertical structure.
+static inline uint32_t mcStormHash(int x, int y, int z, uint32_t salt) {
+	uint32_t h = (uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ (uint32_t)z * 0xcb1ab31fu ^ salt * 0x9e3779b9u;
+	h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
+	return h & 0x00ffffffu;
+}
+static float mcStormValue3(int x, int y, int z, int period, uint32_t salt) {
+	x = ((x % period) + period) % period; y = ((y % period) + period) % period; z = ((z % period) + period) % period;
+	return (float)mcStormHash(x, y, z, salt) / 16777215.0f;
+}
+static float mcStormSample3(float x, float y, float z, int period, uint32_t salt) {
+	float gx = floorf(x), gy = floorf(y), gz = floorf(z);
+	int ix = (int)gx, iy = (int)gy, iz = (int)gz;
+	float fx = x - gx, fy = y - gy, fz = z - gz;
+	float ux = fx * fx * (3.0f - 2.0f * fx), uy = fy * fy * (3.0f - 2.0f * fy), uz = fz * fz * (3.0f - 2.0f * fz);
+	float c000 = mcStormValue3(ix, iy, iz, period, salt), c100 = mcStormValue3(ix + 1, iy, iz, period, salt);
+	float c010 = mcStormValue3(ix, iy + 1, iz, period, salt), c110 = mcStormValue3(ix + 1, iy + 1, iz, period, salt);
+	float c001 = mcStormValue3(ix, iy, iz + 1, period, salt), c101 = mcStormValue3(ix + 1, iy, iz + 1, period, salt);
+	float c011 = mcStormValue3(ix, iy + 1, iz + 1, period, salt), c111 = mcStormValue3(ix + 1, iy + 1, iz + 1, period, salt);
+	float a = c000 + (c100 - c000) * ux, b = c010 + (c110 - c010) * ux;
+	float c = c001 + (c101 - c001) * ux, d = c011 + (c111 - c011) * ux;
+	float e = a + (b - a) * uy, f = c + (d - c) * uy;
+	return e + (f - e) * uz;
+}
+id<MTLTexture> mc_shade_noise3d(Ctx *ctx) {
+	@autoreleasepool {
+		if (!ctx || !ctx->device) return nil;
+		const int N = 64;
+		MTLTextureDescriptor *td = [[MTLTextureDescriptor new] autorelease];
+		td.textureType = MTLTextureType3D;
+		td.pixelFormat = MTLPixelFormatRGBA8Unorm;
+		td.width = td.height = td.depth = N;
+		td.mipmapLevelCount = 1;
+		td.storageMode = MTLStorageModeShared;
+		td.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> t = [ctx->device newTextureWithDescriptor:td];
+		if (!t) return nil;
+		t.label = @"mcopt shade: End storm noise 3D";
+		uint8_t *bytes = (uint8_t *)malloc((size_t)N * N * N * 4);
+		if (!bytes) return t;
+		for (int z = 0; z < N; z++) for (int y = 0; y < N; y++) for (int x = 0; x < N; x++) {
+			float fx = ((float)x + 0.5f) / N, fy = ((float)y + 0.5f) / N, fz = ((float)z + 0.5f) / N;
+			// R: dense cloud field (4 octaves); G: independent 2-octave field for the eye boundary, so a clear gap in the
+			// clouds never also pulls the storm's inner wall inward (that correlation punched see-through holes).
+			float sr = 0.0f, sg = 0.0f, amp = 0.5f;
+			int period = 4;
+			for (int o = 0; o < 4; o++) {
+				sr += amp * mcStormSample3(fx * period, fy * period, fz * period, period, 0x51a7u + (uint32_t)o * 977u);
+				amp *= 0.5f; period *= 2;
+			}
+			amp = 0.5f; period = 4;
+			for (int o = 0; o < 2; o++) {
+				sg += amp * mcStormSample3(fx * period, fy * period, fz * period, period, 0x9e37u + (uint32_t)o * 613u);
+				amp *= 0.5f; period *= 2;
+			}
+			float vr = (sr / 0.9375f - 0.5f) * 1.9f + 0.5f, vg = (sg / 0.75f - 0.5f) * 1.9f + 0.5f;
+			vr = vr < 0.0f ? 0.0f : vr > 1.0f ? 1.0f : vr; vg = vg < 0.0f ? 0.0f : vg > 1.0f ? 1.0f : vg;
+			size_t i = (((size_t)z * N + y) * N + x) * 4;
+			bytes[i] = (uint8_t)(vr * 255.0f + 0.5f); bytes[i + 1] = (uint8_t)(vg * 255.0f + 0.5f); bytes[i + 2] = 0; bytes[i + 3] = 255;
+		}
+		[t replaceRegion:MTLRegionMake3D(0, 0, 0, N, N, N) mipmapLevel:0 slice:0 withBytes:bytes bytesPerRow:N * 4 bytesPerImage:N * N * 4];
+		free(bytes);
+		return t;
+	}
 }
 
 // A shared buffer of size bytes, zeroed.

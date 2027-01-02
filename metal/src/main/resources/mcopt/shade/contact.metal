@@ -46,14 +46,16 @@ static inline float contactZ(constant ContactParams &p, depth2d<float> depth, in
 	return 1.0 / max(w, 1e-5);
 }
 
-// 1 = nothing between this pixel and the light; less = a contact shadow. Output: the visibility in R.
-fragment half contact_fs(float4 pos [[position]], constant ContactParams &p [[buffer(0)]], depth2d<float> depth [[texture(0)]]) {
+// Output: R = visibility (1 = nothing between this pixel and the light, less = a contact shadow), G = the receiver's linear
+// view depth in blocks, for the reader's rejection of a reprojected history on different geometry (as ao.metal keeps its
+// history's depth in G).
+fragment half2 contact_fs(float4 pos [[position]], constant ContactParams &p [[buffer(0)]], depth2d<float> depth [[texture(0)]]) {
 	int2 full = int2(p.size.xy) - 1;
 	int2 start = int2(pos.xy) * 2; // this half-resolution pixel's first full-resolution pixel, as the AO pass pairs them
-	if (any(start > full) || any(start < 0)) return 1.0h;
+	if (any(start > full) || any(start < 0)) return half2(1.0h, 0.0h);
 	start = min(start + 1, full);
 	float z0 = contactZ(p, depth, start);
-	if (z0 <= 0.0) return 1.0h; // sky, or the depth buffer is not there yet
+	if (z0 <= 0.0) return half2(1.0h, 0.0h); // sky, or the depth buffer is not there yet
 	int steps = int(max(p.march.x, 1.0));
 	float bias = max(p.march.z, 1e-4) * (1.0 + 0.02 * z0); // the depth buffer's own error grows with distance
 	float thickness = max(p.march.w, bias * 2.0);
@@ -74,7 +76,7 @@ fragment half contact_fs(float4 pos [[position]], constant ContactParams &p [[bu
 			occluded = max(occluded, 1.0 - float(i - 1) / float(steps));
 		}
 	}
-	return half(saturate(1.0 - occluded * saturate(p.geometry.w)));
+	return half2(half(saturate(1.0 - occluded * saturate(p.geometry.w))), half(z0));
 }
 
 #endif

@@ -38,7 +38,7 @@ public final class ShadeLook {
 	 * Span of the active ShadeLook fields, one size for the three variants: the MSL struct pads the GI and the PBR SSR slots
 	 * where they are absent, so every field keeps its byte and {@link #LOOK_EXTRA} is at 1328 in all of them.
 	 */
-	public static final int SIZE = 1360;
+	public static final int SIZE = 1376;
 	public static final String CAVE_LOOK_KEY = "mcopt.shade.caveLook", CAVE_GLOW_KEY = "mcopt.shade.caveGlow";
 	// Byte offsets of struct ShadeLook (shade_look.metal).
 	public static final int VIEW_PROJ = 0, PREV_VIEW_PROJ = 64, CELESTIAL = 128, CLOUD_SHADOW_VP = 192, SUN_GEOM = 256, RAINBOW = 272, AMBIENT_ART = 288,
@@ -74,8 +74,11 @@ public final class ShadeLook {
 		PBR_SSR = 1312,
 		// (snow & entities & the End) x the snow cover's glow (snowGlow), y the entities' rim light (entityRim), z the End's galaxies, w its layered air (dims.endFog)
 		LOOK_EXTRA = 1328,
-		// (the End's sky) x the black hole behind its key light (endBlackHole), y kept 0
-		LOOK_EXTRA2 = 1344;
+		// (the End's sky) x the black hole behind its key light (endBlackHole), y/z contact shadows, w the End storm
+		LOOK_EXTRA2 = 1344,
+		// (the End storm) x 1 inside the storm (below its ceiling), 0 above it: storm sky look and plasma key light fade out as
+		// the camera exits; written by ShadeDims.pack after this class packs its defaults
+		END_STORM = 1360;
 	/** (1.1) Prefix of the player's multipliers (Live: 1 = as released, unless a comment says otherwise). */
 	static final String U = "mcopt.shade.user.";
 
@@ -764,8 +767,6 @@ public final class ShadeLook {
 		put4(b, LOOK_EM, emissiveLook(), Live.f("mcopt.shade.grade.hueKeep", PRESET_HUE_KEEP[ShadeSettings.look()], 0f, 1f), 0f, 0f);
 		put4(b, SEA_LANTERN, this.seaLanternU0, this.seaLanternV0, this.seaLanternU1, this.seaLanternV1);
 		// x: (snowGlow) the snow cover's own scattering, 1 = as released; y: (entityRim) the rim light on entities, block
-		// entities and dropped items. Live and independent of the modules: at 0 each one's shader skips it with one compare.
-		// x: (snowGlow) the snow cover's own scattering, 1 = as released; y: (entityRim) the rim light on entities, block
 		// entities and dropped items; z: (endGalaxies) the two discs on the End's sky; w: (dims.endFog) the End's layered air
 		// with its purple band. Live and independent of the modules: at 0 each one's shader skips it with one compare.
 		put4(b, LOOK_EXTRA, Live.f("mcopt.shade.snowGlow", 1f, 0f, 3f), Live.f("mcopt.shade.entityRim", 1f, 0f, 2f),
@@ -773,6 +774,7 @@ public final class ShadeLook {
 		// x: (endBlackHole) the End's centrepiece, 1 = as released, 0 = the bare dark disc it was; y the contact shadows' strength
 		// and z their live rectangle (ShadeContact writes both after this, per frame); w: (endVoid) the air under the islands
 		put4(b, LOOK_EXTRA2, Live.f("mcopt.shade.endBlackHole", 1f, 0f, 2f), 0f, 0f, Live.f("mcopt.shade.endVoid", 1f, 0f, 2f));
+		put4(b, END_STORM, 0f, 0f, 0f, 0f); // ShadeDims.pack writes the camera's storm immersion after this
 		if (ShadeExperimental.PTGI) { // publication and capture opt this frame in after packing: a recycled ring slot starts inactive
 			put4(b, GI_SCENE, 0f, 0f, 0f, 0f);
 			put4(b, GI_CONTROL, 0f, 0f, 0f, 0f);

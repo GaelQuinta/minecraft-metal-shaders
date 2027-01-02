@@ -947,11 +947,11 @@ public final class ShadeOptions {
 				"The End's air in layers: dark purple at island height, fading below them, so the void reads deep. "
 					+ "0 = the flat air of before.",
 				0, 200, 100),
-			pct("mcopt.shade.endVoid", "Aire bajo las islas", "Air under the islands",
-				"El vacío del End como un medio de verdad: bancos y jirones morados que llenan el hueco bajo las islas, en vez de "
-					+ "cielo vacío. Cuesta unos 7 ms de la pasada del cielo a 4K. 0 = sin él.",
-				"The End's void as a medium of its own: purple banks and wisps that fill the space under the islands instead of "
-					+ "empty sky. Costs about 6 ms of the sky pass at 4K. 0 = none.",
+			pct("mcopt.shade.endVoid", "Tormenta del End", "End storm",
+				"La tormenta del End: nubes y jirones de gris pizarra e índigo que giran alrededor de la isla principal, cubren "
+					+ "los pilares y disuelven las islas lejanas. Cuesta unos 6 ms de la pasada del cielo a 4K. 0 = sin ella.",
+				"The End's storm: slate and indigo clouds and wisps swirling around the main island, wrapping the pillars and "
+					+ "dissolving the outer islands. Costs about 6 ms of the sky pass at 4K. 0 = none.",
 				0, 200, 100));
 
 		page("Rendimiento", "Performance", "Resolución dinámica, FPS objetivo, calidad de reflejos y compatibilidad.",

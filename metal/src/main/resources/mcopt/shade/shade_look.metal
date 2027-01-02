@@ -11,7 +11,7 @@
 // prepended to shade_common.metal, and on its own to the game's pipelines when they draw into the HDR target (their
 // display-referred colours are converted to scene-linear there, see shadeLdrToHdr).
 //
-//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1344 B in
+//   buffer(17)  constant ShadeLook&   CPU-written per frame (mcopt.metal.shade.ShadeLook packs this exact layout, 1376 B in
 //                                      every variant = ShadeLook.SIZE: the GI and PBR SSR slots are padded where absent)
 //   buffer(18)  ShadeGpu              GPU-written (auto-exposure); read by the next frame
 //
@@ -145,8 +145,11 @@ struct ShadeLook {
 	// band (mcopt.shade.dims.endFog; shade_dims.metal shadeDimsFog). Live, like every player setting: ShadeLook.java packs them.
 	float4 lookExtra;      // 1328
 	// (the End's sky) x the black hole behind the dimension's key light (mcopt.shade.endBlackHole; shade_dims.metal
-	// shadeEndEclipse: horizon, photon ring and accretion disk), y kept 0 for the next one
+	// shadeEndEclipse: horizon, photon ring and accretion disk), y contact strength, z contact live rect, w endVoid
 	float4 lookExtra2;     // 1344
+	// (the End storm) x 1 inside the storm (below its ceiling), 0 above it: the storm sky and blue-plasma key light fade out
+	// as the camera exits; ShadeDims.pack writes it each frame
+	float4 endStorm;       // 1360
 };
 
 // ShadeLook.tier.y feature bits
@@ -204,9 +207,15 @@ struct ShadeResources {
 	texture2d<half> aoPrev;      // 17 AO history, RG16F visibility and linear depth
 #ifdef SHADE_SSGI
 	texture2d<half> ssgiPrev;    // 18 RGBA16F incident diffuse RGB and cosine-weighted hit fraction
+#else
+	texture2d<half> _ssgiSlot;   // 18 padding: contactPrev and endVoid keep their argument-buffer ids without SHADE_SSGI
 #endif
-	texture2d<half> contactPrev; // 19 (mcopt.shade.contactShadows) R16F the light's visibility from the screen-space march
+	texture2d<half> contactPrev; // 19 (mcopt.shade.contactShadows) RG16F: light visibility, linear view depth of the receiver
+#else
+	texture2d<half> _aoSlots[3]; // 17-19 padding: endVoid stays id 20 in every variant
 #endif
+	texture2d<half> endVoid;     // 20 (mcopt.shade.endVoid) RGBA16F: rgb in-scatter, a transmittance of the End void march
+	texture3d<half> endNoise3d;  // 21 (mcopt.shade.endStorm) 64^3 tileable 3D fbm: the storm's world-anchored cloud density
 };
 
 // (cloudlike fog) Before the blue motes moved into the fog's own march (fog.metal fogMoteGlow), the final pass needed a copy of

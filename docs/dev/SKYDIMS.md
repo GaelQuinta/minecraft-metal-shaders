@@ -446,3 +446,395 @@ tileable tile (the clouds module already bakes one; R8 in L1 on Apple GPUs is ch
 **Seen offline only.** The preview harness renders `shadeEndSky` from a hand-set palette and a synthetic fbm, at a fixed
 camera; it shows the sea of fog, its billowing top, the two-tone and the filled void, but not the motion, the depth-buffer
 contact, or the temporal resolve's handling of the jitter. Not verified in game.
+
+### 7.3 Half-resolution End void pass (2026-12-31)
+
+The march above (twelve steps, three noise reads a step) was paid per full-resolution sky pixel: ~5.9 ms at 3024x1964
+when every pixel marched. It now runs in its own pass at **half the world's live render size**
+(`ShadeEndVoid.java`, `shade_post.metal` `shade_end_void_volume`, `shade_dims.metal` `shadeEndVoidVolume`), before the
+world passes, into `ShadeResources.endVoid` (slot 20, RGBA16F: in-scatter rgb, transmittance a). The sky passes
+(`end_sky.fs` and `shade_post.metal`'s `shade_end_sky`) call `shadeEndSkyTex`: with `SHADE_DIMS_END_VOID` (bit 8 of
+`ShadeLook.dimTint.w`, set only while the pass ran) they take one bilinear tap and compute `sky * a + rgb`; otherwise they
+run the old inline march (`shadeEndSky` / `shadeEndVoid`), so the pass failing or being off is pixel-identical to before.
+The texture size follows `mcopt.shade.endVoid.scale` (live, 0.25–1, default 0.5), in live render pixels (the TAAU
+sub-rect), so DRS resolution changes reallocate only the small volume texture and no window resize is needed. The medium
+is low-frequency, so half resolution keeps the look (the depth-weighted bilateral upsample and the scene-depth clamp
+from the notes above still need a depth-aware pass and remain next). Inside the march, `shadeEndSwell` is skipped for
+samples with `p.y <= 26`: `voidHeight` is at least 16, so `smoothstep(voidHeight + 10, ...)` is exactly zero there and h
+is independent of the swell read — the same image with one fewer texture read per deep step. The pipeline is built with
+the post chain in `ShadePost.init` (`shade_end_void_volume`, RGBA16F) and a failure leaves the inline fallback in place.
+`ShadeResources` grew to 21 entries (`mcshade.m SHADE_RESOURCES`): the new `endVoid` is id 20, with padding in
+`shade_look.metal` so both `contactPrev` (19) and `endVoid` (20) keep their ids in the variants without `SHADE_AO` or
+`SHADE_SSGI` (checked with Metal reflection: milkyWay 0, aoPrev 17, ssgiPrev 18, contactPrev 19, endVoid 20).
+
+Not measured in game: the GPU saving (expect ~4x less marched work, roughly 5.9 -> 1.5 ms of the full-screen worst case,
+plus ~0.1 ms for the upsample) and the half-resolution edge on the void's visible billows. Check with the End sky view and
+`mcopt.shade.endVoid.scale=1` as the inline-resolution reference.
+
+### 7.4 Bliss-style End storm (2026-12-31)
+
+The End look is now a storm wrapped around the main island instead of a quiet sea below it. It is gated by the two
+existing live keys: `mcopt.shade.endVoid` (0..2) and `mcopt.shade.dims.endFog` (0..2); at their defaults (1) the storm
+is on, setting either to 0 restores the earlier look.
+
+- **Height**: `shadeEndVoidVolume` anchors at island level: `voidHeight = 85 + 25 * (swell - 0.5)` (72.5–97.5),
+  `shoulder = mix(1, 0.15, smoothstep(voidHeight, voidHeight + 90, y))`, `h = exp(-max(y - 64, 0) * 0.018) * shoulder`.
+  Full density now covers the island and obsidian pillars (y 60–110) and the shoulder thins over 90 blocks so straight
+  up still shows a faint opening (~15 %). The old `y <= 26` swell skip is removed; the exact replacement skips the
+  swell read only when `y <= 72` (below the minimum `voidHeight` the shoulder is 1 for every swell).
+- **Swirl**: noise coordinates use polar twist about the island: `r = length(p.xz)`, `angle = atan2(p.z, p.x)`,
+  `swirl = angle + r * 0.012 - t * 0.08`, `swirlXZ = (cos(swirl), sin(swirl)) * r`; `p.y` scale 0.065, time drift
+  `(0.025, 0.012)`. A 2x density wall multiplies `smoothstep(35, 110, r)` outside the central arena.
+- **Palette / flash**: `high = (0.14, 0.15, 0.22)`, `deepA = (0.09, 0.08, 0.16)`, `deepB = (0.12, 0.16, 0.24)`;
+  the End flash adds `(0.62, 0.80, 1.0) * flash.w * 0.55 * smoothstep(0.2, 0.8, n)` across the whole volume instead of
+  only the deep layer.
+- **Geometry fog**: `shadeDimsFog` End band is now `shadeDimsSlab(mid.y, 0, 115, 55)` (pillars inside the dense band)
+  and `END_FOG_SIGMA = 0.015` (was 0.0045), so outer islands dissolve. The below-y-34 0.3 in-scatter darkening is gone;
+  `Sc` blends (75 % at `endFog = 1`) toward slate-indigo `(0.12, 0.14, 0.21) * (0.85 + 0.30 n)` plus the cold flash
+  term, matching the skybox storm.
+- **Sky** (`shadeEndSkyBase`, storm factor `saturate(min(endFog, endVoid))`): zenith gradient becomes deep slate-indigo
+  `(0.03, 0.035, 0.06)` blending to the storm horizon; galaxies drop to 15 %, nebula to 45 % and stars to 55 %; the
+  black hole's accretion disk/photon ring (`lookExtra2.x`) is hidden (the dark eclipse disc that anchors the key light
+  stays); above the storm the 15 % shoulder keeps a faint starry opening.
+- **Behind terrain only**: the void pass still runs before the world passes (behind terrain and pillars), not composited
+  in front of them; a depth-aware composite would need the scene depth after the opaque pre-pass and a separate pass.
+
+### 7.4.1 Visible billows and storm flashes (2026-12-31)
+
+The first storm pass read as a smooth haze rather than clouds: the 0.25 density floor plus a 2x outer wall and
+`kExt = 0.110` made every ray opaque in a few blocks (only the first noise cell was ever seen), the body/overhead shading
+was low contrast, and the colour ramp saturated as soon as `tau` passed ~0.7. Changes:
+
+- Density now has gaps and arms: `core = smoothstep(0.38, 0.80, n)`, `arm = mix(0.55, 1.35, hueMix)`,
+  `dens = h * (0.05 + 0.95 * core) * arm * (1 + 0.6 * smoothstep(35, 110, r))`; `kExt = 0.085` (still opaque through the
+  wall, but several billows are visible before it). Body/edge contrast: `lit *= mix(1.30, 0.42, smoothstep(0.25, 0.80, n))`
+  and overhead shadow `0.18 + 0.82 * exp(-2.8 * smoothstep(0.10, 0.80, nUp))`.
+- **Storm flashes** (`mcopt.shade.endStorm.flashes`, live, default true): the End had no weather lightning, only vanilla's
+  `sky.endFlashIntensity` (dragon/End event), so the previous flash terms almost never fired in normal play. `ShadeDims`
+  now schedules procedural flashes while the End storm is on: every 2.8–7.3 s, a 2–3 pulse event over 0.75 s (attack
+  25 ms, decay ~85 ms), random azimuth, elevation 8–63°, peak 0.7–1.5 (plus the vanilla End flash, whichever is stronger).
+  It drives `ShadeLook.flash.w` and `flash.xyz`, lighting the storm volume (directional phase toward the flash), the
+  geometry fog (`Sc`), the End sky flash and End terrain (`shadeLitDimsExtra`).
+
+### 7.4.2 Storm lighting: blue plasma inside, galaxy key outside (2026-12-31)
+
+The storm blocks the End's normal sky, so the old ivory/lavender galaxy key light and its 12 % warm island bounce lit the
+yellow end stone alone and the storm read warm/orange. Lighting now follows the camera's immersion in the storm:
+
+- `ShadeLook.endStorm.x` (new field at byte 1360, `ShadeDims.stormInside`) is `1 - smoothstep(110, 160, cameraY)` while
+  `endVoid` and `dims.endFog` are on: **1 inside** the storm, **0 above its ceiling**.
+- **Inside**: the End key light and ambient blend (by `stormInside`) to a **blue plasma key** `(0.18, 0.52, 1.00)` at
+  1.10× the old key luma, direction mostly straight down from the storm top (slight tilt along the old key's azimuth);
+  ambient `(0.18, 0.44, 1.00)`, ground 0.62×, sides 0.85×, no warm bounce. Terrain in the storm is lit cool blue; the
+  End stone stops reading orange. The End flash/storm flashes remain cyan-white and still add on top.
+- **Plasma glow**: `shadeEndVoidVolume` adds `(0.10, 0.38, 1.00) * 0.55 * topGlow * (0.35 + 0.65 smoothstep(0.2, 0.8,
+  nUp))` in the upper storm volume (p.y 55–150, fading at 210), and `shadeEndSkyBase` adds an overhead plasma glow
+  (`0.10, 0.38, 1.00`, `smoothstep(0.08, 0.55, dir.y)`, noise-modulated) in storm sky. Both fade with `storm` / `endStorm.x`.
+- **Exiting** (y 110–160): `endStorm.x` and `shadeEndStorm` fade to 0, so the key light/direction blend back to the
+  galaxy/black-hole End key (`endLight`, lavender-white + ambient), the storm sky gradient/plasma/galaxy-dim/black-hole-hide
+  fade out, and the normal End sky with galaxies, nebula, stars and the eclipse disc returns; the void medium's height
+  envelope already thins above the island, so looking down from above still shows the storm below.
+
+### 7.4.3 Cloud structure instead of a veil (2026-12-31)
+
+The 7.4.1 field still integrated to a smooth veil: a 0.05 floor, wide `smoothstep(0.38,0.80)`, cell ~7.7 blocks and
+full-step IGN jitter (which TAA averaged into haze while moving). Now:
+
+- `kFieldXz = 10` (~6.6-block cells), `kNoiseY = 0.080`, plus a detail octave `nd = noise(a * 2.4 + (11.3, 4.7))`;
+  `field = n + 0.22 * (nd - 0.5)`, `core = smoothstep(0.46, 0.68, field)` (narrow: clear gaps + crisp dense cores),
+  floor 0.02, arms 0.35–1.45, outer wall 1.8x.
+- Step jitter in the central half of each step (`0.25 + 0.5 * ign`) instead of the whole step: the moving-camera
+  noise that TAA smeared into haze drops, while still frames keep noise instead of a step-lattice contour.
+- Shading: `body = smoothstep(0.20, 0.70, field)`, `lit *= mix(1.55, 0.32, body)`, overhead `0.12 + 0.88 exp(-3.2 *
+  smoothstep(0.20, 0.70, nUp))`, height lighting `mix(0.65, 1.25, smoothstep(55, 110, p.y))`, stronger top plasma glow
+  (`0.10, 0.42, 1.00 * 0.90`), flash term ×0.85 on `field`.
+- Geometry fog (`shadeDimsFog`) gets the same higher-contrast modulation in storm mode: `tau *= mix(0.35, 1.65,
+  smoothstep(0.35, 0.72, n))` and storm colour `× (0.55 + 0.90 * nShape)`, so distant terrain fades through patchy banks
+  rather than uniform fog.
+
+### 7.4.4 Hurricane eye around the main island (2026-12-31)
+
+The raised envelope (`h` full below y=64) covered the main island itself and dragged the old low void sea up to it. Now:
+
+- **Radial eye**: `ring = smoothstep(55, 105, r)` from the island centre; the storm (height envelope and wall) only exists
+  in the ring (and beyond, thickening 1.5x out to 170). The main island/arena (r < 55) and the obsidian pillars inside it
+  are clear of storm cloud.
+- **Low void sea stays low**: inside the eye the density is a separate low layer `hVoid = exp(-max(y - 12, 0) * 0.075) *
+  (1 - smoothstep(45, 70, y))` — full only below y≈12 and gone by island height y≈70 — so the bottom void fog no longer
+  sits up in the island. Outside the ring the storm wall (`hStorm * ring`) covers island height and the pillar and sky
+  band; above the eye the 15 % shoulder opening still shows faint stars.
+- All cloud structure, swirl, plasma, flash and lighting work unchanged; `shadeDimsFog` geometry fog still closes distant
+  islands from the outside.
+
+### 7.4.5 Gray denser fog, sky composite after TAA, world-anchored dither (2026-12-31)
+
+Three problems from the first in-game look:
+
+- **Too blue / too bright plasma**: storm palette is now gray-slate `high = (0.17, 0.18, 0.21)`, `deepA = (0.10, 0.10, 0.13)`,
+  `deepB = (0.14, 0.16, 0.19)`; storm sky zenith/horizon gray (`(0.045, 0.048, 0.055)` to `(0.17, 0.18, 0.21)`), plasma key
+  desaturated `(0.42, 0.55, 0.78)`, ambient `(0.40, 0.50, 0.70)`, plasma glow `(0.18, 0.36, 0.72)` at reduced strength.
+- **Could see past it**: extinction back up (`kExt = 0.115`), a 12 % gray fog floor between billows
+  (`dens = h * (0.12 + 0.88 * core) * arm * wall`), wider core (`smoothstep(0.42, 0.70, field)`), stronger outer wall
+  (1.8× from r 70–160) and higher-contrast geometry fog remain so the wall closes long views.
+- **Pixelated, pixels fixed to the screen**: two causes:
+  1. The End void was composited in the sky pass, so TAA reprojected the finite storm volume with its rotation-only sky
+     reprojection, anchoring/lagging it to screen direction and smearing it while moving. The half-res `endVoid` volume is now
+     composited in `shadeFinalScene` **after TAA**, only over depthless (sky) pixels and before the dimension fog;
+     `shadeEndSkyTex` emits only the base sky when the pass bit is set, still the inline fallback when it is not.
+  2. The step dither hashed the screen pixel (`pixel.x/y`), a fixed screen-space grain. It now hashes the first sample's
+     world position (`eye + dir * 1.5`), so the grain moves with the camera and world.
+
+Not measured in game: the look at End exposure, the storm's cost at 4K (same half-resolution march; the swirl adds
+`atan2`/`cos`/`sin` per step) and the interaction of the new fog density with Distant Horizons in the End.
+
+### 7.4.6 Orange/blue fixes: blue-slate plasma, exposure on the volume, storm light direction (2026-12-31)
+
+- **Plasma key/ambient**: `(0.42, 0.55, 0.78)` / `(0.40, 0.50, 0.70)` multiplied the yellow end-stone albedo
+  (~0.72, 0.75, 0.35 linear) to a **green-cast** grey (simulated top face ~(167, 183, 160)); it no longer read orange but was
+  not blue either. The plasma key/ambient are now `(0.36, 0.44, 0.95)` / `(0.34, 0.42, 0.92)`, chosen so blue dominates red
+  and green after the albedo product; the simulated lit end stone is cold grey-blue (~(166, 180, 180) at the storm's
+  exposure), and side faces only get the blue ambient.
+- **Exposure on the storm volume**: the post-TAA composite added `sr.endVoid.rgb` (pre-exposed radiance) to `c` (exposed
+  scene radiance) without multiplying by `ex`, so the storm clouds were up to `1/ex` too dark against the sky and terrain.
+  Now `c = c * ev.a + ev.rgb * ex`, matching the inline sky path `shadeOut(sky * a + sum)`.
+- **Storm light direction**: `ShadeDims.end` blended the key direction toward overhead inside the storm, but
+  `ShadeShadows.beforePack` overwrote `f.sky.lightDir` with `ShadowPass.lightDir` (always the fixed 55-degree
+  `endLight()`), so the terrain still shaded from the side. `ShadeDims.endLightNow()` now exposes the storm's overhead
+  direction (a few degrees off vertical) to `ShadowPass.prepare`, which uses it for the End shadow map; only two directions
+  exist (overhead inside, fixed galaxy key above), switched at `stormInside > 0.5` so the far cascade stays cached except
+  on entry/exit.
+- **Consistent storm gate**: `shadeEndVoidVolume` now checks `lookExtra.w` (`mcopt.shade.dims.endFog`) like the sky/lighting
+  gate does, and `ShadeEndVoid.decide` skips the pass when it is off. Before, with `dims.endFog = 0` the clouds still drew
+  while the storm sky and plasma key did not, leaving the old warm galaxy key under grey clouds.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`. Not verified in game; the sRGB numbers above are CPU simulations of the palette and grade, not
+captures.
+
+### 7.4.7 The orange was the firework light and the fog slid with the camera (2026-12-31)
+
+In-game report after 7.4.6: the End was still orange on the island (it stopped over the void) and the fog "teleported".
+
+- **Orange = the elytra firework's dynamic light**: the 22:13 player save shows the tester was flying with elytra + firework
+  rockets (`minecraft:firework_rocket` + elytra). `FireworkRocketEntity` is a level-13 `ROCKET` dynamic light at the player
+  whose amber base `SHADE_DL_WARM` × tint `(0.90,1.58,4.13)` is warm white: on end stone it adds a strong orange radiance
+  that swamps the plasma key within its 13-block reach — and with `mcopt.shade.user.endFog=3` (the tester's slider) the
+  dense fog left only that near terrain visible, so the island glowed orange and the void (no terrain in reach) did not.
+  End crystals and held torches did the same on a smaller scale.
+  Fix: `shadeStormDynamic(c, L)` in `shade_m2.metal` cools a local dynamic light to luma × `(0.70, 0.84, 1.18)` and cuts it
+  to 25 % inside the storm (`L.endStorm.x`), applied to terrain dynamic light (opaque, water, glint, GI-received), entity
+  dynamic light, and `shadeLit2`'s `torch` term in the End storm. Outside the storm and in the other dimensions `endStorm.x`
+  is 0 and the old numbers are returned exactly. Verified offline through the production shader: plasma-lit end stone
+  displays sRGB ~(185,195,196); adding a 2-block firework light gives (189,199,198) cooled vs (205,207,201) uncooled.
+- **Fog sliding/teleporting**: the storm's opacity/colour field was sampled at `mid` = camera + 0.5 × (surface - camera),
+  so for a fixed piece of terrain the noise point moved at half the camera's speed; with the 3× user fog setting and the
+  0.35..1.65 `nShape` modulation the fog banks visibly swept across the island while flying. The storm field now samples
+  `pw` = the fragment's world position (`camera + wp`), and the height band uses `pw.y`. The radial band also now
+  multiplies by the ray distance `d` (the old `1.5 * slab` term was a constant, not extinction per block) and is scaled to
+  `8 * d` outside the eye (`ring = smoothstep(55, 105, r)`), with only 15 % inside the eye; `END_FOG_SIGMA` is back to the
+  original 0.0045 so the base haze doesn't choke the arena (the tester's 3× slider had become 10× thicker with 0.015).
+  Storm in-scatter is `(0.095, 0.110, 0.155) * (0.55 + 0.90 nShape)`, matched to the storm sky/void (~sRGB 90-120 instead
+  of the previous bright grey ~160). Offline shader check at the End exposure: inside the eye at 15 blocks ~(175,186,187)
+  (near the lit stone), fully fogged outside ~(93,90,123), storm sky ~(92,95,107), storm void ~(53,72,101).
+- **Void volume jitter removed**: the half-resolution volume is composited after TAA, so its per-pixel step jitter was never
+  temporally filtered; the "world-anchored" hash used `eye + dir * 1.5`, a point 1.5 blocks from the camera, so it churned
+  several cycles per block of flight. Steps now sample their midpoints deterministically (same image, no temporal noise).
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`.
+
+### 7.4.8 The orange while the dragon boss bar was up was the Nether palette (2027-01-01)
+
+Report after 7.4.7: the End was still orange, but only until the boss bar disappeared; coming back afterwards was fine.
+
+Root cause: `ShadeFrameUpdater` took the dimension from `SkyRenderState.skybox`, which is filled by
+`SkyRenderer.extractRenderState`. `LevelExtractor` only calls that when `LevelRenderer.skyRenderer` is non-null, and that
+object is built lazily by `addSkyPass` — the pass the game does not add while `BossOverlay.shouldCreateWorldFog()` is true
+(the Ender Dragon fight). So during the fight `SkyRenderState.skybox` stayed `NONE` (its reset value) for the whole time;
+`ShadeFrameUpdater` mapped `NONE` to `DIM_NETHER`, and the End was shaded with the Nether palette (orange fog, lava
+up-light, warm ambient; `cloudlike fog idle: dimension 1` in the log, no `End void`, no End diagnostics). As soon as the
+dragon died the boss bar vanished, `renderSky` came back, `SkyRenderer` was built and the skybox became `END`; on later
+visits `SkyRenderer` already existed, so only the fight was orange. `ShadowPass.prepare` had the same dependency (no End
+shadows during the fight).
+
+Fix: `ShadeFrameUpdater.skybox(sky, level)` falls back to `ClientLevel.dimension()` when `SkyRenderState.skybox` is
+`NONE` (Overworld / End; NONE in the Nether stays NONE). Both `ShadeFrameUpdater.update` and `ShadowPass.prepare` use it.
+Temporary End diagnostics removed.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`. Not verified in game yet.
+
+### 7.4.9 The storm fog read as a spherical shell around the player (2027-01-01)
+
+Report after 7.4.8: the fog was "really spherical around the player" once the End storm showed during the dragon fight.
+
+Cause: both storm fogs used a clean radial eye around the island origin: `shadeEndVoidVolume` multiplied the storm height
+envelope by `ring = smoothstep(55, 105, rXZ)` with a 12 % density floor, and `shadeDimsFog` multiplied the storm
+extinction by `mix(0.15, 1, ring(smoothstep(55, 105, length(pw.xz))))` with only a `0.35..1.65` noise modulation. The
+dragon fight is on the main island, inside that eye, so the smooth radial ramp surrounded the player as a round haze
+shell; the density floor made the inner wall an even translucent sphere instead of cloud billows, and the geometry fog
+multiplied the radial shape by `d` and the noise by `0.35..1.65`, so it stayed a uniform shell around the camera.
+
+Fix: the eye boundary now follows the cloud field at the sample (`n` in the volume, `nStorm` in geometry fog):
+`ring = smoothstep(52, 105, r + (n - 0.5) * 34)`, with r < 28 fully clear in the volume. In the volume the 12 % floor
+fades in only from r 95 to 150 (`floorDens`), so the inner wall is made of cloud cores, not a smooth haze shell. In
+geometry fog the bank modulation is now `mix(0.08, 1.9, nShape)` (clear gaps between dense cores) and the storm
+in-scatter contrast is `(0.68 + 0.64 * nShape)`. Long views still close in the outer wall (`floorDens` from r 95-150,
+the volume's outer wall factor).
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`. Not verified in game yet.
+
+### 7.4.10 Geometry fog marched through the world storm field (2027-01-01)
+
+Report after 7.4.9: the fog still read as spherical and tied to the player rather than the world.
+
+Cause: `shadeDimsFog` still evaluated the storm at the fragment endpoint only and multiplied by camera distance
+(`tau = sigma * L.lookExtra.w * 8 * d * shape(pw)`), with `sigma` already including `endFog` and the dragon's 1.5x
+multiplier. So optical depth grew with the distance from the camera in every direction, not with the amount of storm air
+between camera and fragment; moving the player moved the whole clear/fogged ball around them. The 8x factor was also on
+top of `sigma` (endFog applied twice in that term), which made the ball opaque at ~10 blocks with the tester's slider.
+
+Fix: `shadeDimsFog`'s End-storm path is now a 4-step world-space march from the camera to the fragment (`p = eyeW + wp *
+(i + 0.5) / 4`), sampling the same world storm field as the sky volume (world-anchored 3D-ish noise, noise-displaced eye
+`ring = smoothstep(52, 105, r + (n - 0.5) * 34)`, height band `shadeDimsSlab(y, 0, 115, 55)`, billow `core =
+smoothstep(0.42, 0.70, n)`, outer floor from r 95-150, wall thickening). Optical depth is the line integral of
+`sigma + stormK * density` (`stormK = 0.075 * endFog` per block at full density), so banks stay fixed in the world:
+flying into one thickens the fog, clear gaps stay clear, and the fog no longer forms a shell around the camera. The storm
+in-scatter is a single slate colour (no endpoint noise patchwork) plus the flash term; the old non-storm End/Nether paths
+are unchanged.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`. Not verified in game yet; the march adds 4 baked-noise reads per End terrain pixel in the final
+pass (not yet measured in ms).
+
+### 7.4.11 The sky storm read as strips (2027-01-01)
+
+Report after 7.4.10: the fog still moved out of the way when approached (the geometry fog was still distance-keyed in the
+build being tested; 7.4.10's world march addresses that), and the storm read as strips, not fog.
+
+Cause of the strips: `shadeEndVoidVolume` folded the two horizontal coordinates into one before the 2D noise read:
+`a = float2(dot(swirlXZ, float2(0.0152, 0.0107)) * kFieldXz, p.y * kNoiseY) + ...`. The noise was therefore constant along
+the horizontal direction perpendicular to the dot vector, extruded into long (swirled) spiral sheets: stripes across the
+sky. Fix: read the baked noise over both horizontal axes as a true 2D fbm and shear it with height:
+`a = swirlXZ * 0.152 + p.y * float2(0.062, 0.055) + t * float2(0.025, 0.012)` (cells ~6.6 blocks horizontally, layers
+~12 blocks vertically), and `nUp` samples `a + kFieldShear * 12.0`. The geometry-fog march uses the same construction
+(2D horizontal noise, cell ~20 blocks, vertical shear `p.y * (0.035, 0.028)`).
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/own/check.sh`, `tools/shade/lightingcheck/run.sh`,
+`tools/lang/check.py`. Not verified in game yet.
+
+### 7.4.12 True 3D storm noise (2027-01-01)
+
+Report after 7.4.11: viewed from inside the island the storm still read as diagonal wisps from bottom-left to top-right,
+and they slid upward as the camera moved toward them.
+
+Cause: both storm fields were a 2D noise sampled on a plane sheared with height (`q = xz * scale + y * shear`). Level sets
+of that construction are extruded along a slanted 3D direction: on the cylindrical wall around the island it draws
+parallel diagonal sheets, and moving horizontally shifts the samples along the extrusion, so the wisps slide. Changing the
+shear direction only changed the direction of the wisps.
+
+Fix: a real 3D tileable noise texture, independent of the clouds module: `mc_shade_noise3d` in `native/mcshade.m`
+builds a 64^3 RGBA8 4-octave value fbm (tileable, periods 4/8/16/32) once, exposed as `ShadeResources` slot 21
+(`texture3d<half> endNoise3d`; `SHADE_RESOURCES` 22, published in `ShadeFrameUpdater`). `shade_dims.metal` samples it
+through `shadeDimsNoise3d`:
+- `shadeEndVoidVolume`: `q = float3(swirlXZ, p.y) * (1/48) + drift`, `n = noise3d(q)`, `nUp = noise3d(q + y*12/48)`;
+  the 2D detail read is gone (the 3D fbm has its own octaves), and the eye/height/shading formulas are unchanged.
+- `shadeDimsFog` storm march: `nq = noise3d(p * (1/48) + drift)` at each of the four ray samples.
+The geometry-fog and sky fields are now genuine world-space 3D densities: no diagonal extrusion, and approaching the wall
+gives normal perspective rather than a slide.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/lightingcheck/run.sh`, `tools/lang/check.py`.
+Not verified in game yet.
+
+### 7.4.13 See-through gaps, weird top (2027-01-01)
+
+Report after 7.4.12: parts of the storm were still see-through, and the top part looked weird.
+
+- **See-through**: the eye ring used the same noise sample `n` as the cloud density, so a low-density gap also pulled the
+  inner wall inward; combined with the removed density floor and the tighter `core` threshold there were holes. The 3D
+  noise texture now bakes an independent field in G (`mc_shade_noise3d`, 2 octaves), the eye ring uses `G` (`±22` blocks)
+  while the clouds use `R`, the core threshold is `smoothstep(0.36, 0.68)`, and a 16 % fog floor is back throughout the
+  storm air (no smooth shell now: the boundary is noise-displaced and decorrelated from the density).
+- **Weird top**: two causes. `nUp` added its 12-block offset to `q.y` (a horizontal axis, because `q = (swirlXZ, y)` puts
+  height in `q.z`), so the overhead lighting read a horizontal neighbour; it now offsets `q.z`. And the End eclipse disc
+  and rim (at the galaxy key direction, 55 degrees up) were kept in the storm sky although the storm's key light is
+  overhead; `shadeEndSkyBase` now fades the whole eclipse out with storm (`mix(sky, eclipse, 1 - storm)`), so the upper
+  sky holds only storm clouds/plasma. Geometry fog samples the 3D texture at `p / 56` (14-block banks) for the 4-step
+  ray march.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/lightingcheck/run.sh`, `tools/lang/check.py`.
+Not verified in game yet.
+
+### 7.4.14 Infinite cyclone, plasma balls at the top (2027-01-01)
+
+Report after 7.4.13: the top still looked like a static texture/wisps running into the top of a dome; wanted a raging cyclone
+going infinitely high, with yellow and blue plasma balls at the top for light/ambience.
+
+- **No ceiling**: `shadeEndVoidVolume` dropped the `shadeEndSwell` shoulder and the `exp(-(y-64)*0.018)` loss; `hStorm = 1`
+  (the wall of the eye goes up indefinitely). The upper-hemisphere reject moved from y 240 to 900, and the End geometry
+  fog's slab is now `shadeDimsSlab(y, 0, 1000, 100)` instead of capping at 115.
+- **Raging motion**: cyclone twist grows with height (`angle + r*0.018 + y*0.006 - t*0.34`, was `- t*0.08`), and the 3D
+  noise drifts faster with an updraft (`x +0.030, y(horizontal) -0.020, height -0.045` tiles/s; geometry fog uses the same
+  drift) so the wall boils instead of sitting like a texture.
+- **Plasma balls**: `shadeEndPlasmaOrbs(dir, t)` draws four orbiting yellow `(1.0, 0.80, 0.36)` / blue `(0.30, 0.52, 1.0)`
+  glowing cores with halos and independent pulses high in the eye (above the storm, pre-exposed radiance so bloom catches
+  them). The upper storm volume's glow is now the same yellow/blue plasma mix, pulsing with the cloud field (`topGlow`
+  from y 70 up, no ceiling fade), replacing the old blue-only glow; terrain key/ambient stay blue-slate.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK), `tools/shade/lightingcheck/run.sh`, `tools/lang/check.py`.
+Not verified in game yet.
+
+### 7.4.15 Plasma balls rise over the island centre and cross each other (2027-01-01)
+
+Follow-up look: the plasma balls should move upward and pass through each other, with blue dominant directly above the End
+island's centre, and the storm has no top because those balls are the top.
+
+- `shadeEndPlasmaOrbs(dir, f, t)` is now a world-space set of five balls over the island centre, not sky directions: three
+  blue (`0.28, 0.50, 1.00`, radius 22, stagger within 2.5 blocks of x/z = 0, 1.15x gain) climb the central column, two
+  yellow (`1.00, 0.78, 0.34`, radius 15, circling ~12 blocks around it) climb at different speeds (18-38 blocks/s) over
+  y = 100..860 and cross/overlap the blue ones on the way; each wraps with an envelope fade at the ends. Rendered from
+  the camera's world position with angular-size cores and halos, so they have real parallax and bloom.
+- The upper storm's plasma glow is biased blue directly above the island centre (`centreBlue = 1 - smoothstep(20, 75, rXZ)`
+  added to the noise mix), yellow further out, and slightly stronger (`1.05`), so the top of the infinite cyclone reads
+  as those plasma balls.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK). Not verified in game yet.
+
+### 7.4.16 Funnel cyclone, plasma top core with HG scattering, jittered 16-step march (2027-01-01)
+
+Implemented the suggested raymarch/cyclone structure in the existing half-resolution End void pass (`shadeEndVoidVolume`):
+
+- **Funnel wall**: `shadeEndFunnelR(y)` widens the vortex from 78 blocks at the island to 128 blocks by y 420 (anvil flare),
+  still noise-displaced from the independent G field and kept open over the arena (`ring *= smoothstep(36, 62, rXZ)`).
+  Geometry fog uses the same funnel radius.
+- **16-step jittered march**: 16 steps growing 24 % each (covers ~190 blocks + tail), each jittered inside its step by a
+  spatial interleaved-gradient offset (`ign`, static rather than animated because the volume is composited after TAA).
+- **Plasma top core**: a blue core hangs over the island centre at y ~220 (`blueCore`, gentle vertical bob, turbulent
+  tendrils perturbing its distance with the 3D noise) and a yellow core crosses it (`yellowCore`, orbiting 14 blocks and
+  bobbing ±55 blocks). Direct emission is integrated along the ray (`emission * T * ds`), and each cloud step is lit by
+  Henyey-Greenstein forward scattering (`shadeEndHG`, g = 0.65) from both cores (blue stronger, yellow weaker), so the
+  inside of the cyclone wall glows toward the top. The sky layer still draws the rising yellow/blue balls that pass through
+  each other above the island centre.
+- The volume stays a pre-world half-res pass composited after TAA over sky pixels; terrain still gets the depth-aware
+  side of the storm through `shadeDimsFog`'s world march (a depth-aware volume composite remains the documented
+  follow-up).
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK). Not verified in game yet.
+
+### 7.4.17 Denoise pass for the jittered End void march (2027-01-01)
+
+Report: the 16-step jittered storm showed a diagonal grid/dithered grain.
+
+Cause: the interleaved-gradient step jitter was static and the half-res `endVoid` buffer was composited raw in
+`shadeFinalScene`, so the screen-space offset pattern read as a fixed diagonal pixel grid.
+
+Fix:
+- `shade_end_void_blur` in `shade_post.metal`: separable 7-tap Gaussian (binomial 1 6 15 20 15 6 1 / 64), run H then V at
+  half resolution into a second RGBA16F target (`ShadeEndVoid.blurred`, `ShadePost.endVoidBlurPipeline`), and the result
+  is what `ShadeResources.endVoid` publishes. The final composite already samples it with `filter::linear` and only over
+  sky pixels (`d <= 0`), so no depth test is needed in this blur; terrain keeps the depth-aware fog path.
+- Jitter is now animated per frame (`shadeNoise(pixel, f.flags2.x)`) so the residual noise is temporal rather than a fixed
+  grid, and the blur averages it spatially before compositing.
+
+Checked: `:metal:build`, `tools/shade/validate.sh` (ALL OK). Not verified in game yet.
