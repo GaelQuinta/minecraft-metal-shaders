@@ -1161,13 +1161,14 @@ static inline float3 shadeFantasyMistGlow(float3 p, constant ShadeFrame &f, cons
 static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float chunkFade, texture2d<half> lut, sampler s,
 #ifdef MCOPT_GI
                            constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false,
-                           thread float *hdrTransmission = nullptr) {
+                           thread float *hdrTransmission = nullptr, float hazeSun = 1.0) {
 	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) {
 		float scale = L.dt.z > 0.0 ? shadeCaveAerialScale(p.y / max(length(p), 1e-4), L) : 1.0;
 		return shadeFogAir(radiance, p, vanillaFog, lut, s, f, scale, hdrTransmission);
 	}
 #else
-                           constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false) {
+                           constant ShadeFrame &f, constant ShadeLook &L, constant ShadeResources *R = nullptr, bool leanFog = false,
+                           float hazeSun = 1.0) {
 	if (!shadeFeature(L, SHADE_FEATURE_HAZE)) {
 		float scale = L.dt.z > 0.0 ? shadeCaveAerialScale(p.y / max(length(p), 1e-4), L) : 1.0;
 		return shadeFogAir(radiance, p, vanillaFog, lut, s, f, scale);
@@ -1199,7 +1200,7 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 #ifndef MCOPT_HDR
 		if (air && (smoothAir || d > 2.0)) {
 			float3 T;
-			float3 S = shadeHazeInscatter(p, f, L, 1.0, T);
+			float3 S = shadeHazeInscatter(p, f, L, hazeSun, T);
 			radiance = radiance * T + S;
 		}
 #endif
@@ -1271,9 +1272,10 @@ static float3 shadeFogAir2(float3 radiance, float3 p, float vanillaFog, float ch
 	if (apMix > 0.0) radiance = mix(radiance, skyBehind * shadeNightLand(f), apMix);
 #ifndef MCOPT_HDR
 	// (in the HDR target the final pass applies the haze once per pixel, from depth: no cost per overdrawn fragment)
+	// (hazeSun: the sun's share of it, 1 unless the caller knows how much of the ray's air is in shadow: the LODs, #167)
 	if (air && (smoothAir || d > 2.0)) {
 		float3 T;
-		float3 S = shadeHazeInscatter(p, f, L, 1.0, T);
+		float3 S = shadeHazeInscatter(p, f, L, hazeSun, T);
 		radiance = radiance * T + S;
 	}
 #endif

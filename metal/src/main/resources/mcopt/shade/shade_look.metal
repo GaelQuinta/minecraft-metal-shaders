@@ -156,7 +156,7 @@ struct ShadeLook {
 	// 0 = the real window); (issue #216) y 1 = another mod draws the sky (ForeignSky): the water shows the sky in the picture, not the
 	// shader's, z the air's fog colour for it off screen (three sRGB bytes, r + 256 g + 65536 b)
 	float4 waterSky;       // 1424
-	float4 handGlow;       // 1440 xy held lamps, right and left. x also carries the traced-light flags. zw unused.
+	float4 handGlow;       // 1440 xy held lamps, right and left. x also carries the traced-light flags. z unused. w (#167) the clouds' shadow on the haze of Distant Horizons' LODs: the air mode's gain, 0 = none (ShadeLook.dhHaze)
 	float4 surfaceFx;      // 1456 x specular occlusion (ShadeAo.begin), y snow glow, z entity rim, w reserved
 	float4 endFx;          // 1472 x galaxies, y layered fog at island height, z volumetric void, w reserved
 };

@@ -379,6 +379,45 @@ static float3 dhGrassLight(float3 ground, half3 albedo, half sky, half shadow, c
 	return max(lit, float3(0.0));
 }
 
+// (#167) The sun's share of the haze a LOD adds. The near terrain gets its haze from the final pass with the sun whole, and
+// the VL's air mode then takes back out the glow of the air that lies in shadow (vl.metal: hazeLit against hazeAll along
+// the ray; over open land that is the clouds' shadow). The LODs are not in that pass's depth, so they kept the haze with
+// the sun whole and stood brighter and bluer than the chunks beside them under a broken sky. Here: the shadowed share of
+// the ray's air, from DH_HAZE_TAPS taps of the clouds' shadow map over the part of the ray the map covers, each weighted by
+// the air layer's density at its height as the march weights its steps; the air past the map counts as lit, with the
+// density at its middle (the map says nothing there, and the terrain's own cloud shadow reads 1 there too). Times the air
+// mode's own gain (ShadeLook.handGlow.w, 0 while it is not running: ShadeLook.dhHaze).
+// A tap is kept to one fetch and one exp2: the map's edge fade of shadeCloudShadowRay is not needed (the taps stay on the
+// map). What was tried and left out, with its numbers in docs/dev/DH.md: the aerial blend's glow around the sun, which the
+// air mode shadows too (twice the cost for one view in five); the mist layer's density in the weights and an end at the
+// air march's own (neither came closer to the chunks); noinline (three times the cost, key on or off).
+#ifndef DH_HAZE_TAPS
+#define DH_HAZE_TAPS 3
+#endif
+static inline float dhHazeSun(float3 p, float d, constant ShadeFrame &f, constant ShadeLook &L, texture2d<half> map) {
+	if (L.clouds0.z <= 0.0 || d < 1.0 || shadeCloudDev(L, SHADE_CLOUD_DEV_NO_VL)) return 1.0;
+	float3 v = p / d;
+	ShadeCloudRay r = shadeCloudRay(v, L);
+	// where the ray leaves the map (the camera is at its middle)
+	float2 left = select(r.uv0, 1.0 - r.uv0, r.duv > 0.0) / max(abs(r.duv), 1e-7);
+	float n = min(d, max(min(left.x, left.y), 0.0));
+	// the air layer's density along the ray: exp2(-max(h0 + dh * t, 0))
+	float invH = 1.442695 / max(L.fogR.w, 1e-4);
+	float h0 = (f.cameraBlock.y + f.cameraFract.y - L.fogMisc.x) * invH, dh = v.y * invH;
+	float seg = n / float(DH_HAZE_TAPS);
+	float dark = 0.0, all = 0.0;
+	for (int i = 0; i < DH_HAZE_TAPS; i++) {
+		float t = seg * (float(i) + 0.5);
+		float w = exp2(-max(h0 + dh * t, 0.0));
+		// (shadeCloudShadowRay's fade for air up in the cloud layer and above it)
+		float under = 1.0 - smoothstep(L.clouds0.x - 16.0, L.clouds0.x + 40.0, r.dy * t);
+		dark += w * under * (1.0 - float(map.sample(shadeCloudSampler, r.uv0 + r.duv * t, level(0.0)).r));
+		all += w;
+	}
+	float past = (d - n) * exp2(-max(h0 + dh * (0.5 * (d + n)), 0.0));
+	return max(1.0 - L.handGlow.w * L.clouds0.z * dark * seg / max(all * seg + past, 1e-9), 0.0);
+}
+
 #ifdef SHADE_AO
 // The existing depth test and discards select the visible opaque fragment. Store its linear
 // depth in the same units as the AO history, without touching DH's colour, alpha or D32.
@@ -628,7 +667,8 @@ fragment DhResult main0(DhIn in [[stage_in]], constant DhFrag &u [[buffer(MCOPT_
 			}
 		}
 #endif
-		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr);
+		float hazeSun = sl.handGlow.w > 0.0 ? dhHazeSun(p, d, sf, sl, sr.cloudShadow) : 1.0;
+		radiance = shadeFogAir2(radiance, p, 0.0, 0.0, skyLut, skyLutSmplr, sf, sl, &sr, false, hazeSun);
 #ifndef SHADE_DH_TRANSLUCENT
 		radiance = shadeRainbowFog(radiance, p, sf, sl);
 #endif
