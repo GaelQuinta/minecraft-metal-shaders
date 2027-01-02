@@ -13,6 +13,7 @@ terrain") and are read each frame through `ShadeLook.dhFlags`.
 | `mcopt.shade.dh.blocks` | true | At startup, DH 3.5: supply the block ids. false: the grass by its colour, no glow. |
 | `mcopt.shade.dh.absorption` | true | DH water absorbs along the real path down to its bed, as the near water does (direct mode). |
 | `mcopt.shade.dh.shore` | true | Where the near water's ray runs off the end of the last chunk's mesh, the DH surface behind it is used. |
+| `mcopt.shade.dh.hazeShadow` | true | The haze a LOD adds takes the clouds' shadow on the air, as the near terrain's does through the volumetric light's air mode (#167, below). Not in the menu. |
 | `mcopt.shade.dh.debug` | 0 | 1: DH opaque magenta, DH translucent cyan, near water over full coverage green. 2: up faces and thin cutouts green on both meshes. 3: the block classes (plant green, warm lamp yellow, sea lantern or water blue). |
 
 The flags are bits 1–6 of `ShadeLook.user1.y` (`shadeDh`). Bit 0 stays the far water's screen-space switch, which every
@@ -225,6 +226,67 @@ Mean display colour of a 10 x 12 wall of each block, 95 blocks away in the chunk
 Cost, with the classes (lava still among them) against a build without the code, both on 3.5.0, set up as above, three alternated
 launches of each: hills 9.86 -> 9.97 ms, river 9.94 -> 10.03, plain 8.98 -> 9.01, from y 260 8.03 -> 8.14. GPU memory did not move
 (1109-1139 MB and 1109-1130 MB).
+
+## The haze on the LODs (#167)
+
+Same rays on both meshes (the seam views of `mcopt.shade.dh.debug`, #228) had shown the lighting equal and the haze a LOD
+adds brighter than the haze over the chunk in front of it. The cause: the near terrain gets its haze in the final pass
+with the sun whole, and the volumetric light's air mode then takes out of it the glow of the air that lies in shadow,
+under a broken sky the clouds' shadow; the LODs are not in that pass's depth, so nothing took it out of theirs.
+
+`dhHazeSun` (`dh_terrain.fs.metal`, `mcopt.shade.dh.hazeShadow`) gives the LODs the lit share of their ray's air from
+three taps of the clouds' shadow map, each weighted by the air layer's density as the march weights its steps and faded
+for air up in the cloud layer as `shadeCloudShadowRay` fades it. Air past the map counts as lit. The share is scaled by
+the air mode's own gain (`mcopt.shade.vl.airShadow`), which `ShadeVl` hands to `ShadeLook` each frame it runs and which
+travels in `handGlow.w`: 0 while the air mode is not running (two frames' memory), so the chunks and the LODs keep the sun
+whole together then, and 0 while the march cuts the sky's haze itself (`mcopt.shade.vl.airSkyCut` above 0 without the
+froxels, which do not follow that key: the LODs are sky to the march). The clouds' dev switch that takes their shadow out
+of the march takes it out here too.
+
+Not the same as the chunks with `mcopt.shade.mistSun` away from 1: the share scales the haze's whole sun term, the mist's
+gain included, while the air mode takes the mist's sun part back without that gain. Not measured; at the default of 1 the
+two agree.
+
+DH − chunks over the same rays, fog over black, then the final picture (M1 Max, 2560 × 1440, Balanced, 8 chunks, DH 3.4.1,
+frozen clouds, fixed exposure, about 83,000 pairs at a mean range of 120 blocks, 283,000 in the down view; one launch, the
+key switched between shots; % of the chunks' luma; two shots of one setting differ by up to about 1 point):
+
+| View | Fog over black, off | on | Final picture, off | on |
+| --- | ---: | ---: | ---: | ---: |
+| hilltop, noon | +16.9 | +2.3 | +6.6 | +2.6 |
+| hilltop, 1000, toward the sun | +25.4 | +8.5 | +16.9 | +7.4 |
+| hilltop, 9000 | +27.4 | −0.2 | +15.7 | +3.7 |
+| hilltop, 11500 | +38.7 | +12.4 | +30.0 | +14.6 |
+| from above, noon, looking down 35° | +20.3 | +3.0 | +11.7 | +8.1 |
+
+- At 11500 the terrain's own long shadows darken the chunks' air. A LOD has no shadow map to read, so that part stays.
+  With the clouds' shadows switched off altogether (`mcopt.shade.clouds.shadows=false`) the difference there was +21.9 %
+  in an earlier launch: that is the terrain's shadows alone.
+- Toward the morning sun what stays is the aerial blend's glow around the sun (`shadeAerialSunGlow`), which the air mode
+  shadows on the chunks too. Taking its share out of the LODs as well was tried: fog over black went from +8.6 % to −6.9 %
+  there (the final picture from +7.5 % to −1.6 %), the other four views moved by less than 1 point, and the cost on top
+  of `main` about doubled (0.35 to 0.61 ms in the three views below). Left out.
+- What is left of the final picture's difference in the down view is lighting, not haze.
+- Two taps left +3.6 % of fog at noon, four +2.6 % against three's +2.5 % (an earlier launch, on the earlier `main`).
+- Tried and left out, since neither came closer to the chunks than the noise between shots: the mist layer's density
+  added to the weights (fog over black +3.7 against +2.7 at noon, +14.4 against +13.5 at 11500, the final picture within
+  0.4 everywhere), and ending the taps where the air march ends (measured at render distance 12:
+  +2.2 against +1.7 at noon, +1.3 against +0.8 at 9000, +2.9 against +2.5 looking down).
+
+Cost, GPU ms a frame, same settings, three still views, uncapped: three launches of this branch alternated with three of
+`main` (bca5f867), and inside each launch the key off and on in alternated 6-second phases.
+
+| View | `main` | key off | key on | on − off in each launch |
+| --- | ---: | ---: | ---: | --- |
+| from above (y 200, down 15°), noon | 9.12 | 8.97 | 9.25 | +0.28, +0.29, +0.25 |
+| hilltop, noon | 10.62 | 10.42 | 10.62 | +0.20, +0.21, +0.17 |
+| hilltop, 1000, toward the sun | 10.93 | 10.93 | 11.13 | +0.19, +0.19, +0.13 |
+
+Against `main` the launches themselves differ by as much as the key does (`main`'s three gave 9.09 to 9.16, 10.59 to 10.63
+and 10.84 to 11.07), so the columns say only that the key off is not dearer than `main`; the cost is the last column.
+
+The same function marked `noinline` (an earlier form of it) cost +0.90, +0.58 and +0.61 ms with the key on and +0.55,
++0.39 and +0.36 ms with it off (four launches against four of `main`): a call in this fragment is dearer than the code.
 
 ## Open
 

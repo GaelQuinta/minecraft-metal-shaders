@@ -269,7 +269,11 @@ public final class ShadeVl {
 			}
 			// (2026-11 godrays, C4) the air mode shadowed the haze this frame: the art layer may make the golden-hour mist denser
 			// (mcopt.shade.vl.goldenMist; it stops two frames after the air mode does: VL off, under water, a cave, a failure)
-			if (airActive && look != null) look.markVlAir();
+			if (airActive && look != null) {
+				look.markVlAir();
+				// (#167) what the LODs' haze has to repeat of this march (the froxels do not follow airSkyCut: vl.metal vl_froxel)
+				look.vlAirGain(!froxels && VlConfig.live("mcopt.shade.vl.airSkyCut", 0f) > 0f ? 0f : VlConfig.live("mcopt.shade.vl.airShadow", 1f));
+			}
 		}
 		prevLiveW = lw;
 		prevLiveH = lh;

@@ -267,6 +267,29 @@ public final class ShadeLook {
 		this.vlAirFrame = this.frames;
 	}
 
+	/** (#167) The gain of what the air mode's shadows take out of the haze, as it last ran (ShadeVl). */
+	private float vlAirGain;
+
+	/**
+	 * (#167) ShadeVl, with {@link #markVlAir}: the gain of the air mode's shadows this frame (mcopt.shade.vl.airShadow; 0 when
+	 * its march also cuts the sky's haze, mcopt.shade.vl.airSkyCut: Distant Horizons' LODs are sky to it, so it shadows their
+	 * haze itself then).
+	 */
+	public void vlAirGain(float gain) {
+		this.vlAirGain = gain;
+	}
+
+	/**
+	 * (#167, mcopt.shade.dh.hazeShadow, live) handGlow.w: the haze Distant Horizons' LODs add takes the clouds' shadow on the
+	 * air as the near terrain's does through the air mode (dh_terrain.fs.metal dhHazeSun), with the same gain. 0 while the air
+	 * mode is not running (the same two-frame memory as the golden-hour mist): the chunks and the LODs keep the sun whole
+	 * together then.
+	 */
+	private float dhHaze() {
+		if (!mcopt.metal.shade.dh.ShadeDh.LIGHT || !Live.b("mcopt.shade.dh.hazeShadow", true) || this.frames - this.vlAirFrame > 2) return 0f;
+		return Math.clamp(this.vlAirGain, 0f, 8f);
+	}
+
 	/**
 	 * The art layer for this frame, from f (atmosphere already updated: f.sky, f.exposure). Grades f.sky.light in place
 	 * (call before f.pack). moonPhaseIndex: vanilla's (0 full .. 4 new .. 7). dtSeconds: since the last frame.
@@ -908,7 +931,7 @@ public final class ShadeLook {
 		ShadePbr.pom(this.pom);
 		put4(b, POM, this.pom[0], this.pom[1], this.pom[2], this.pom[3]);
 		put4(b, WATER_SKY, 1f - Live.f("mcopt.shade.water.snell", 1f, 0f, 1f), ForeignSky.now() ? 1f : 0f, ForeignSky.now() ? ForeignSky.fog() : 0f, 0f);
-		put4(b, HAND_GLOW, handGlowRight, handGlowLeft, 0f, 0f);
+		put4(b, HAND_GLOW, handGlowRight, handGlowLeft, 0f, dhHaze());
 		// ShadeAo.begin publishes x after validating the previous frame. Clear it on every ring slot reuse.
 		put4(b, SURFACE_FX, 0f, Live.f("mcopt.shade.snowGlow", 0f, 0f, 3f), Live.f("mcopt.shade.entityRim", 0f, 0f, 2f), 0f);
 		if (f.dimension == ShadeFrame.DIM_END) {
